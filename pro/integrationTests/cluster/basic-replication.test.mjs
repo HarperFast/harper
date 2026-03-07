@@ -9,6 +9,7 @@ import { setupHarper, teardownHarper } from '../../core/integrationTests/utils/h
 import { join } from 'node:path';
 import { targz } from '../../core/integrationTests/utils/targz.ts';
 import { getNextAvailableLoopbackAddress } from '../../core/integrationTests/utils/loopbackAddressPool.ts';
+import { sendOperation, fetchWithRetry } from './cluster-shared.mjs';
 
 process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
 	import.meta.dirname ?? module.path,
@@ -18,16 +19,6 @@ process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
 	'bin',
 	'harper.js'
 );
-async function sendOperation(node, operation) {
-	const response = await fetch(node.operationsAPIURL, {
-		method: 'POST',
-		headers: { 'Content-Type': 'application/json' },
-		body: JSON.stringify(operation),
-	});
-	const responseData = await response.json();
-	equal(response.status, 200, JSON.stringify(responseData));
-	return responseData;
-}
 
 const NODE_COUNT = 4;
 suite('Cluster Replication', { timeout: 120000 }, (ctx) => {
@@ -260,18 +251,3 @@ suite('Cluster Replication', { timeout: 120000 }, (ctx) => {
 		});
 	});
 });
-
-function fetchWithRetry(url, options) {
-	console.log('doing fetch to', url);
-	let retries = options?.retries ?? 20;
-	let response = fetch(url, options);
-	if (retries > 0) {
-		response = response.catch(() => {
-			console.log('fetch failed, retrying...');
-			options ??= {};
-			options.retries = retries - 1;
-			return sleep(500).then(() => fetchWithRetry(url, options));
-		});
-	}
-	return response;
-}
