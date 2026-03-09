@@ -181,9 +181,8 @@ suite('Cluster Replication', { timeout: 120000 }, (ctx) => {
 			records: [{ id: '1', name: 'test2' }],
 			replicatedConfirmation: NODE_COUNT - 1,
 		});
-		for (let i = 0; i < NODE_COUNT; i++)
-		{
-			let response = await sendOperation(ctx.nodes[0], {
+		for (let i = 0; i < NODE_COUNT; i++) {
+			let response = await sendOperation(ctx.nodes[i], {
 				operation: 'search_by_id',
 				table: 'test',
 				get_attributes: ['id', 'name'],
