@@ -133,8 +133,8 @@ jobs:
           - name: 'decode-drop-recovery'
             file: 'pro/integrationTests/cluster/decodeDropRecovery.test.mjs'
             env_vars: ''
-          - name: 'send-log-break-recovery'
-            file: 'pro/integrationTests/cluster/sendLogBreakRecovery.test.mjs'
+          - name: 'poisoned-copy-cursor-data-loss'
+            file: 'pro/integrationTests/cluster/poisonedCopyCursorDataLoss.test.mjs'
             env_vars: ''
     steps:
       - name: Checkout code

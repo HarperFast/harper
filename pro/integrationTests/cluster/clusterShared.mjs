@@ -333,8 +333,32 @@ export async function stopNodeProcess(node, { timeoutMs = 15000 } = {}) {
 }
 
 /**
- * `after()` for a suite that restarts nodes: `stopNodeProcess` then `teardownHarper` on each node.
- * Every step is attempted on every node, and every error is rethrown together rather than logged.
+ * Poll `cluster_status` until the node answers, tolerating the connection errors of a
+ * node that is mid-restart.
+ *
+ * @param {Object} node
+ * @param {Object} [opts]
+ * @param {number} [opts.retries=60]
+ * @param {number} [opts.intervalMs=2000]
+ * @returns {Promise<Object>} the first successful cluster_status response
+ */
+export async function pollHealth(node, { retries = 60, intervalMs = 2000 } = {}) {
+	for (let i = 0; i < retries; i++) {
+		try {
+			const status = await sendOperation(node, { operation: 'cluster_status' });
+			if (status) return status;
+		} catch {
+			/* transient during restart */
+		}
+		await delay(intervalMs);
+	}
+	throw new Error(`node ${node.hostname} did not come healthy in time`);
+}
+
+/**
+ * Poll `cluster_status` on `receiver` until it reports a `lastReceivedVersion` for
+ * `source` greater than the version captured *now* on `source` itself. Returns the
+ * final receiver-side version when caught up, throws on timeout.
  *
  * @param {Array<Object|undefined>} nodes - unstarted (undefined) entries are skipped
  */
