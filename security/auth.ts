@@ -59,7 +59,8 @@ import {
 	type InPlaceRejectionCause,
 	ownsAuthenticationChallenge,
 } from './deferredAuthentication.ts';
-import { hdbErrors } from '../utility/errors/hdbError.ts';
+import { hdbErrors, ClientError, VersionConflictError } from '../utility/errors/hdbError.ts';
+import { VERSION_REUSED } from '../resources/RecordEncoder.ts';
 import { corsAccessListAllows } from '../utility/corsAccessList.ts';
 const { AUTHENTICATION_ERROR_MSGS, HTTP_STATUS_CODES } = hdbErrors;
 import { onStartup } from '../utility/lifecycle.ts';
@@ -83,6 +84,7 @@ let ENABLE_SESSIONS: boolean = true;
 let AUTHORIZE_LOCAL: any = envFlag(process.env.AUTHENTICATION_AUTHORIZELOCAL) ?? envFlag(process.env.DEV_MODE);
 let LOG_AUTH_SUCCESSFUL: boolean = false;
 let LOG_AUTH_FAILED: boolean = false;
+const COMMITTED_SESSION_READ = { uncachedRead: true };
 
 function getSessionTable() {
 	return _sessionTable;
@@ -254,6 +256,20 @@ export async function authentication(request, nextHandler) {
 				}
 			}
 			request.session = session ? { ...session } : (session = {});
+			if (
+				typeof session.getUpdatedTime === 'function' &&
+				!Object.prototype.hasOwnProperty.call(request.session, 'version')
+			) {
+				Object.defineProperty(request.session, 'version', {
+					get: () => session.getUpdatedTime?.(),
+					set: (value) => {
+						delete (request.session as any).version;
+						(request.session as any).version = value;
+					},
+					enumerable: false,
+					configurable: true,
+				});
+			}
 		}
 
 		if (
@@ -686,7 +702,36 @@ interface SessionState {
 	signingIn?: any;
 }
 
-function updateSession(this: SessionState, updatedSession) {
+function updateSession(this: SessionState, updatedSession, options?: { ifVersion: number }) {
+	let ifVersion: number | undefined;
+	if (options !== undefined) {
+		if (options === null || typeof options !== 'object' || !('ifVersion' in options)) {
+			throw new ClientError('session.update(data, options) requires options.ifVersion', 400);
+		}
+		ifVersion = options.ifVersion;
+		if (typeof ifVersion !== 'number' || !Number.isFinite(ifVersion)) {
+			throw new ClientError('session.update ifVersion must be a finite number', 400);
+		}
+		if (!this.sessionId)
+			return Promise.reject(new VersionConflictError(getSessionTable().tableName, ifVersion, undefined, true));
+		try {
+			// Bypass the request's retained snapshot after an external refresh wait.
+			const store = getSessionTable().primaryStore;
+			store.resetReadTxn?.();
+			const entry = store.getEntry(this.sessionId, COMMITTED_SESSION_READ);
+			const liveEntry = entry?.value != null && !(entry.expiresAt != null && entry.expiresAt < Date.now());
+			if (!liveEntry || entry.version !== ifVersion)
+				return Promise.reject(
+					new VersionConflictError(getSessionTable().tableName, ifVersion, liveEntry ? entry.version : undefined, true)
+				);
+			if (entry.metadataFlags & VERSION_REUSED)
+				return Promise.reject(
+					new VersionConflictError(getSessionTable().tableName, ifVersion, entry.version, false, 'version reused')
+				);
+		} catch (error) {
+			return Promise.reject(error);
+		}
+	}
 	const { request, headers, origin, pendingPrincipal, endingSession, publishAfterWrite, signingIn } = this;
 	this.pendingPrincipal = this.endingSession = this.signingIn = undefined;
 	this.publishAfterWrite = false;
@@ -747,7 +792,7 @@ function updateSession(this: SessionState, updatedSession) {
 		}
 	};
 	// a login sends no cookie for a session that was not stored
-	if (!publishAfterWrite) publish();
+	if (!publishAfterWrite && ifVersion === undefined) publish();
 	updatedSession.id = this.sessionId;
 	let expiresAt = expires ? Date.now() + convertToMS(expires) : undefined;
 	let signsOut = false;
@@ -785,7 +830,12 @@ function updateSession(this: SessionState, updatedSession) {
 			if (signsOut) this.providerExpiresAt = undefined;
 		});
 	} else written = sessions.put(updatedSession, { expiresAt });
-	return publishAfterWrite ? Promise.resolve(written).then(publish) : written;
+	if (publishAfterWrite) return Promise.resolve(written).then(publish);
+	if (ifVersion === undefined) return written;
+	return Promise.resolve(written).then((result) => {
+		publish();
+		return result;
+	});
 }
 
 async function startProviderSession(this: SessionState, user: ProviderPrincipal) {
