@@ -85,6 +85,13 @@ let AUTHORIZE_LOCAL: any = envFlag(process.env.AUTHENTICATION_AUTHORIZELOCAL) ??
 let LOG_AUTH_SUCCESSFUL: boolean = false;
 let LOG_AUTH_FAILED: boolean = false;
 const COMMITTED_SESSION_READ = { uncachedRead: true };
+const loadedSessions = new WeakMap<object, any>();
+const SESSION_VERSION = {
+	get: getSessionVersion,
+	set: setSessionVersion,
+	enumerable: false,
+	configurable: true,
+};
 
 function getSessionTable() {
 	return _sessionTable;
@@ -260,15 +267,8 @@ export async function authentication(request, nextHandler) {
 				typeof session.getUpdatedTime === 'function' &&
 				!Object.prototype.hasOwnProperty.call(request.session, 'version')
 			) {
-				Object.defineProperty(request.session, 'version', {
-					get: () => session.getUpdatedTime?.(),
-					set: (value) => {
-						delete (request.session as any).version;
-						(request.session as any).version = value;
-					},
-					enumerable: false,
-					configurable: true,
-				});
+				loadedSessions.set(request.session, session);
+				Object.defineProperty(request.session, 'version', SESSION_VERSION);
 			}
 		}
 
@@ -681,6 +681,15 @@ function authAuditLog(request, sessionId: string | undefined, username, status, 
 	else authEventLog.error?.(log);
 }
 
+function getSessionVersion(this: object) {
+	return loadedSessions.get(this)?.getUpdatedTime();
+}
+
+function setSessionVersion(this: object, value: any) {
+	Object.defineProperty(this, 'version', { value, writable: true, enumerable: true, configurable: true });
+	loadedSessions.delete(this);
+}
+
 interface SessionState {
 	request: any;
 	headers: any;
@@ -792,7 +801,7 @@ function updateSession(this: SessionState, updatedSession, options?: { ifVersion
 		}
 	};
 	// a login sends no cookie for a session that was not stored
-	if (!publishAfterWrite && ifVersion === undefined) publish();
+	if (!publishAfterWrite) publish();
 	updatedSession.id = this.sessionId;
 	let expiresAt = expires ? Date.now() + convertToMS(expires) : undefined;
 	let signsOut = false;
@@ -830,12 +839,7 @@ function updateSession(this: SessionState, updatedSession, options?: { ifVersion
 			if (signsOut) this.providerExpiresAt = undefined;
 		});
 	} else written = sessions.put(updatedSession, { expiresAt });
-	if (publishAfterWrite) return Promise.resolve(written).then(publish);
-	if (ifVersion === undefined) return written;
-	return Promise.resolve(written).then((result) => {
-		publish();
-		return result;
-	});
+	return publishAfterWrite ? Promise.resolve(written).then(publish) : written;
 }
 
 async function startProviderSession(this: SessionState, user: ProviderPrincipal) {
