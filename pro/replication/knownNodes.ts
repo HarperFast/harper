@@ -23,9 +23,7 @@ import {
 	resetReplicationSharedStatus,
 } from './sharedStatusSlots.ts';
 import { createBackoff } from './backoff.ts';
-import { countSendingTo } from './residencyTopology.ts';
-import { RECORD_LOCKS_CONFIGURED } from './recordLockConfig.ts';
-import { PING_TIMEOUT } from './replicationConnection.ts';
+import { deriveRegionTopology, topologyAllowsDirect, validRegion, type RegionTopology } from './regionTopology.ts';
 
 type MaybePromise<T> = T | Promise<T>;
 
@@ -445,7 +443,7 @@ function storeRecordRangeVisible(store: any, name: string): boolean {
 	}
 }
 
-async function processNodeUpdateEvent(event: any, listener: (node: any, id: string) => void) {
+export async function processNodeUpdateEvent(event: any, listener: (node: any, id: string) => void) {
 	if (event.type === 'reload') {
 		// A copyApply base copy back-filled hdb_nodes as snapshots with no per-row change events
 		// (harper-pro#489). Re-scan the whole table and fire the listener for every node so outbound
@@ -454,22 +452,35 @@ async function processNodeUpdateEvent(event: any, listener: (node: any, id: stri
 		rebuildKnownNodes(listener);
 		return;
 	}
-	const id = event.id ?? event.value?.name;
-	logger.debug?.('hdb_nodes', event.type, 'for', id, 'on node', getThisNodeName(), 'process', process.pid);
-	notifyNodeListener(listener, publishKnownNodes(event), id, isGenuineNodeDeletion(event.type));
-}
-
-// Row names each listener was last told exist: a row can enter or leave the scan without an event of its own
-// (one missed while the watcher resubscribed), and the listener still has to hear of it.
-const deliveredNodeNames = new WeakMap<(node: any, id: string) => void, Set<string>>();
-
-function notifyOne(listener: (node: any, id: string) => void, node: any, name: string): boolean {
-	try {
-		listener(node, name);
-		return true;
-	} catch (error) {
-		logger.error?.('Error handling hdb_nodes row', name, error);
-		return false;
+	// remove any nodes that have been updated or deleted
+	const node_name = event?.value?.name || event?.id;
+	logger.debug?.('adding node', node_name, 'on  node', getThisNodeName(), ' on process', process.pid);
+	// Capture the prior in-memory node before we drop it, so a transient decode miss can be
+	// reconstructed WITH its connection fields (url/shard/ca/etc.) instead of a bare {name}
+	// (harper-pro#460 review). name + replicates from the reconstruct still win on merge.
+	const oldNode = server.nodes.find((node) => node && node.name !== undefined && node.name === node_name);
+	server.nodes = server.nodes.filter((node) => node && node.name !== node_name);
+	if (event.type === 'put' && node_name !== getThisNodeName()) {
+		// add any new nodes
+		if (event.value) server.nodes.push(event.value);
+		else {
+			// put event with no decodable value — reconstruct a minimal descriptor from the key so
+			// server.nodes (and the outbound subscription fired below) still reflect the peer
+			// (harper-pro#460). A genuine delete is handled separately via isGenuineNodeDeletion.
+			let reconstructed = reconstructNodeFromKey(node_name);
+			if (reconstructed) reconstructed = mergeReconstructedNode(reconstructed, oldNode);
+			// Cast: this is a deliberate partial recovery descriptor (name + replicates, plus any
+			// enriched fields from oldNode); the next decodable update supplies the rest.
+			if (reconstructed) server.nodes.push(reconstructed as any);
+			else console.error('Invalid node update event', event);
+		}
+	} else if (event.type === 'patch' && node_name !== getThisNodeName()) {
+		// A patch carries only its own fields (add_node's { isLeader: true }, a node republishing its
+		// region), and the node was just filtered out above; read the merged record back in. Sync read
+		// (getSync): RocksDB get() is a MaybePromise (Promise on a block-cache miss); an un-awaited
+		// get() here would push a pending Promise into server.nodes. See selfNodeReplicates.
+		const fullRecord = getHDBNodeTable().primaryStore.getSync(node_name);
+		if (fullRecord) server.nodes.push(fullRecord as any);
 	}
 }
 
@@ -528,10 +539,51 @@ function publishKnownNodes(event?: any): Map<string, any> {
 	}
 	server.nodes = nodes;
 	server.shards = shards;
-	publishedRows = rows;
-	return rows;
+	if (event.type === 'put' || event.type === 'delete') {
+		if (event.value != null) {
+			// normal upsert with a decoded value
+			listener(event.value, event.id);
+		} else if (isGenuineNodeDeletion(event.type)) {
+			// genuine deletion — forward the nullish value so the listener tears the node down
+			listener(event.value, event.id);
+		} else {
+			// A put/patch with no decodable value is a transient decode failure (e.g. stale
+			// msgpackr shared-structures, harper#1163) — NOT a node removal. We must NOT forward the
+			// nullish value (onNodeUpdate would treat it as a deletion and unsubscribe the peer from
+			// every database). But dropping it entirely left a put-event-driven peer with no outbound
+			// subscription (harper-pro#460). Reconstruct a minimal descriptor from the key and forward
+			// THAT instead, so the outbound subscription is (re)created; the next decodable event
+			// replaces it with the full record.
+			let reconstructed = reconstructNodeFromKey(event.id);
+			if (reconstructed) reconstructed = mergeReconstructedNode(reconstructed, oldNode);
+			if (reconstructed) {
+				logger.warn?.(
+					'hdb_nodes change event for',
+					event.id,
+					'had no decodable value; subscribing to the peer by name so outbound replication is not lost (see harper-pro#460), treating it as a transient decode failure (see harper#1163), not a node deletion'
+				);
+				listener(reconstructed, event.id);
+			} else {
+				logger.warn?.(
+					'hdb_nodes change event for',
+					event.id,
+					'had no decodable value and no usable key; treating as a transient decode failure (see harper#1163), not a node deletion'
+				);
+			}
+		}
+	} else if (event.type === 'patch' && (event.value?.isLeader !== undefined || patchesTopology(event.value))) {
+		// isLeader patches drive subscription bootstrap, and topology patches change which peers link; pass the merged record.
+		// Sync read (getSync) — RocksDB get() is a MaybePromise; see selfNodeReplicates.
+		const fullRecord = getHDBNodeTable().primaryStore.getSync(event.id);
+		if (fullRecord) listener(fullRecord, event.id);
+	}
 }
-
+function patchesTopology(value: any): boolean {
+	return (
+		value != null &&
+		(Object.hasOwn(value, 'region') || Object.hasOwn(value, 'gateway') || Object.hasOwn(value, 'replicates'))
+	);
+}
 /**
  * Distinguish a genuine `remove_node` tombstone from a transient decode failure for a range-visible
  * hdb_nodes row whose scan value was nullish (harper-pro#460 review). A deleted node leaves a row
@@ -1106,7 +1158,97 @@ export function filterReplicationRecipients(nodes: any[], selfReplicates: any, d
  */
 export function getReplicationRecipients(databaseName: string) {
 	const selfReplicates = selfNodeReplicates(getHDBNodeTable().primaryStore, getThisNodeName());
-	return filterReplicationRecipients(server.nodes, selfReplicates, databaseName);
+	const recipients = filterReplicationRecipients(server.nodes, selfReplicates, databaseName);
+	const topology = regionTopologyFor(databaseName);
+	return topology ? topologyRecipients(topology, recipients) : recipients;
+}
+
+const STORAGE_IS_ROCKSDB = (process.env.HARPER_STORAGE_ENGINE || env.get(CONFIG_PARAMS.STORAGE_ENGINE)) !== 'lmdb';
+let warnedRegionOnLmdb = false;
+
+/**
+ * This node's labels as it publishes them. A node on LMDB publishes no region: supplier switches resume from
+ * per-origin cursors, which only RocksDB keeps, and one unlabeled member keeps the whole cluster on full mesh.
+ */
+export function selfTopologyLabels(): { region: string | null; gateway: boolean | null } {
+	let region = validRegion(env.get(CONFIG_PARAMS.REPLICATION_REGION)) ?? null;
+	if (region !== null && !STORAGE_IS_ROCKSDB) {
+		if (!warnedRegionOnLmdb) {
+			warnedRegionOnLmdb = true;
+			logger.warn?.('replication.region is not published on LMDB; region topology needs RocksDB');
+		}
+		region = null;
+	}
+	const gateway = env.get(CONFIG_PARAMS.REPLICATION_GATEWAY);
+	return { region, gateway: typeof gateway === 'boolean' ? gateway : null };
+}
+
+const TOPOLOGY_CACHE_MS = 5_000;
+let topologyCache:
+	| { nodes: unknown; count: number; at: number; topology: RegionTopology; recipients: WeakMap<object, any[]> }
+	| undefined;
+
+/**
+ * Members come from the `hdb_nodes` table itself: `server.nodes` is built incrementally from change events (a full
+ * rescan appends to it while calling the listener, which reads this), so it can lag a row the table already holds.
+ * The cache is keyed on `server.nodes`, which every event replaces, and lives at most `TOPOLOGY_CACHE_MS`, so the
+ * inactive path costs a compare and a clock read.
+ */
+export function currentRegionTopology(): RegionTopology {
+	const nodes = server.nodes;
+	const now = Date.now();
+	if (
+		topologyCache?.nodes === nodes &&
+		topologyCache.count === nodes.length &&
+		now - topologyCache.at < TOPOLOGY_CACHE_MS
+	)
+		return topologyCache.topology;
+	const selfName = getThisNodeName();
+	const self = {
+		name: selfName,
+		...selfTopologyLabels(),
+		replicates: selfNodeReplicates(getHDBNodeTable().primaryStore, selfName),
+	};
+	const members: any[] = [self];
+	for (const row of getHDBNodeTable().search([])) if (row?.name && row.name !== selfName) members.push(row);
+	const topology = deriveRegionTopology(members);
+	const previous = topologyCache?.topology;
+	if (
+		self.region !== null &&
+		(previous?.active !== topology.active || previous?.inactiveReason !== topology.inactiveReason)
+	)
+		logger.info?.(topology.active ? 'Region topology active' : `Region topology off: ${topology.inactiveReason}`);
+	topologyCache = { nodes, count: nodes.length, at: now, topology, recipients: new WeakMap() };
+	return topology;
+}
+
+/** Relays forward residency partials as they hold them, so a database with residency keeps full mesh. */
+function databaseUsesResidency(databaseName: string): boolean {
+	const database = databases[databaseName];
+	for (const tableName in database) if (database[tableName]?.residency) return true;
+	const configured = env.get(CONFIG_PARAMS.REPLICATION_DATABASES);
+	return (
+		Array.isArray(configured) &&
+		configured.some((entry) => entry?.name === databaseName && (entry.sharded || entry.replicateTo !== undefined))
+	);
+}
+
+/** The topology governing `databaseName` here, or undefined when it replicates as a full mesh. */
+export function regionTopologyFor(databaseName: string): RegionTopology | undefined {
+	const topology = currentRegionTopology();
+	return topology.active && !databaseUsesResidency(databaseName) ? topology : undefined;
+}
+
+/** Peers whose own link rule subscribes them to this node: only they acknowledge its writes. */
+function topologyRecipients(topology: RegionTopology, nodes: any[]): any[] {
+	const cache = topologyCache?.topology === topology ? topologyCache.recipients : undefined;
+	let recipients = cache?.get(nodes);
+	if (!recipients) {
+		const selfName = getThisNodeName();
+		recipients = nodes.filter((node) => topologyAllowsDirect(topology, node.name, selfName));
+		cache?.set(nodes, recipients);
+	}
+	return recipients;
 }
 
 /**
@@ -1388,6 +1530,8 @@ export type Route = {
 				receives?: boolean;
 				receivesFrom?: (RouteEntry | string)[];
 		  };
+	/** The route states its own replication; otherwise it is a seed, and region topology decides the link. */
+	explicitReplication?: boolean;
 };
 export type Node = {
 	name: string;
@@ -1553,6 +1697,12 @@ export function* iterateRoutes(options: { routes: (Route | any)[] }) {
 		}
 		yield {
 			replicates,
+			explicitReplication:
+				typeof route === 'object' &&
+				(route.replicates !== undefined ||
+					route.sendsTo !== undefined ||
+					route.receivesFrom !== undefined ||
+					route.subscriptions !== undefined),
 			name: host,
 			url,
 			port: route.port,

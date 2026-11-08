@@ -840,6 +840,7 @@ export function subscribeToNode(request: any) {
 		// The session reads it when building SUBSCRIPTION_REQUEST's excluded list; only overwrite when the
 		// request carries one, so a re-subscribe from a path without the set keeps the last known value.
 		if (request.exclusionOrigins) connection.exclusionOrigins = request.exclusionOrigins;
+		if (request.topology !== undefined) applyTopologyLink(connection, request.topology);
 		connection.subscribe(
 			request.nodes.filter((node) => {
 				return shouldReplicateFromNode(node, request.database);
@@ -911,12 +912,55 @@ export function releaseSharedStatusOnUnsubscribe(connection) {
 // Apply a recomputed exclusion-origin set (an update-exclusion-origins message from the main thread's
 // subscriptionManager broadcast) to every live subscription connection for the database. Each session
 // diffs against the list it last sent, so a set that changes nothing sends nothing.
-export function updateExclusionOrigins({ database, origins }: { database: string; origins: string[] }) {
+export interface TopologyLink {
+	excluded: string[];
+	borrow?: Record<string, string | null>;
+}
+
+/** Region-topology exclusions for one database (harper-pro#1291): each primary link's by its URL; `managed` for a failover link. */
+export interface TopologyLinks {
+	byUrl: Record<string, TopologyLink>;
+	managed: string[];
+}
+
+function applyTopologyLink(connection: any, link: TopologyLink | null) {
+	connection.topologyExcluded = link?.excluded;
+	connection.topologyBorrow = link?.borrow;
+}
+
+export function updateExclusionOrigins({
+	database,
+	origins,
+	topology,
+}: {
+	database: string;
+	origins: string[];
+	topology?: TopologyLinks | null;
+}) {
 	for (const dbConnections of connections.values()) {
 		const connection = dbConnections.get(database);
 		if (!connection) continue;
-		connection.exclusionOrigins = origins;
-		connection.emit('exclusion-origins-updated', origins);
+		// One connection failing must not stop its siblings: it rebuilds from the state just assigned instead.
+		try {
+			connection.exclusionOrigins = origins;
+			const proxied = connection.subscriptionUrl !== undefined && connection.subscriptionUrl !== connection.url;
+			applyTopologyLink(
+				connection,
+				topology
+					? proxied
+						? { excluded: topology.managed }
+						: (topology.byUrl[connection.url] ?? { excluded: [] })
+					: null
+			);
+			connection.emit('exclusion-origins-updated', origins);
+		} catch (error) {
+			logger.error('Error applying exclusion origins for', database, connection.url, error);
+			try {
+				connection.forceReconnect();
+			} catch (reconnectError) {
+				logger.error('Error reconnecting after an exclusion update failed', connection.url, reconnectError);
+			}
+		}
 	}
 }
 
