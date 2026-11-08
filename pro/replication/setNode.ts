@@ -11,7 +11,8 @@ import Joi from 'joi';
 import { get } from '../../utility/environment/environmentManager.js';
 import { CONFIG_PARAMS } from '../../utility/hdbTerms.ts';
 import { ensureNode, computeSelfReplicates, getConfiguredRoutes } from './subscriptionManager.ts';
-import { getHDBNodeTable } from './knownNodes.ts';
+import { getHDBNodeTable, selfTopologyLabels } from './knownNodes.ts';
+import { validRegion } from './regionTopology.ts';
 import { sendOperationToNode, urlToNodeName } from './replicator.ts';
 import { getThisNodeName, hostnameToUrl, getThisNodeUrl } from '../../server/nodeName.ts';
 import * as hdbLogger from '../../utility/logging/harper_logger.js';
@@ -42,6 +43,15 @@ const validationSchema = Joi.object({
 const ISO_8601_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/;
 
 const REMOVE_NODE_BACK_TIMEOUT_MS = 30_000;
+
+/** A peer's region labels as it sent them, validated; a peer that sent none (an older build) is left unlabeled. */
+function peerTopologyLabels(source: any): { region?: string | null; gateway?: boolean | null } {
+	if (!source || !('region' in source || 'gateway' in source)) return {};
+	return {
+		region: validRegion(source.region) ?? null,
+		gateway: typeof source.gateway === 'boolean' ? source.gateway : null,
+	};
+}
 
 /**
  * Resolve the `replicates` value to write for THIS node's own hdb_nodes row from add_node/set_node.
@@ -144,9 +154,7 @@ export async function setNode(req: any) {
 		joining: req.operation !== 'update_node',
 	};
 	if (get(CONFIG_PARAMS.REPLICATION_SHARD) !== undefined) targetAddNodeObj.shard = get(CONFIG_PARAMS.REPLICATION_SHARD);
-	const privateUrls = ownPrivateUrls();
-	// sent even when empty, so a peer clears an advertisement this node no longer has
-	targetAddNodeObj.private_urls = privateUrls ?? null;
+	Object.assign(targetAddNodeObj, selfTopologyLabels());
 
 	if (req.subscriptions) {
 		targetAddNodeObj.subscriptions = req.subscriptions.map(reverseSubscription);
@@ -231,11 +239,7 @@ export async function setNode(req: any) {
 	if (req.revoked_certificates) nodeRecord.revoked_certificates = req.revoked_certificates;
 	if (targetNodeResponse?.shard !== undefined) nodeRecord.shard = targetNodeResponse.shard;
 	else if (req.shard !== undefined) nodeRecord.shard = req.shard;
-	const peerPrivateUrls = receivedPrivateUrls(
-		targetNodeResponse,
-		getHDBNodeTable().primaryStore.getSync(targetNodeResponse?.nodeName ?? nodeRecord.name ?? urlToNodeName(url))
-	);
-	if (peerPrivateUrls !== undefined) nodeRecord.private_urls = peerPrivateUrls;
+	if (targetNodeResponse) Object.assign(nodeRecord, peerTopologyLabels(targetNodeResponse));
 	// isLeader is LOCAL-ONLY: it means "this peer is my leader; request a full-table copy from it".
 	// It must NOT be forwarded to the peer via targetAddNodeObj — doing so would cause the peer
 	// to treat this node as its leader and attempt to full-copy in the wrong direction.
@@ -261,8 +265,7 @@ export async function setNode(req: any) {
 			subscriptions: null,
 		};
 		if (get(CONFIG_PARAMS.REPLICATION_SHARD) !== undefined) thisNode.shard = get(CONFIG_PARAMS.REPLICATION_SHARD);
-		const ownPrivate = ownRowPrivateUrls(privateUrls);
-		if (ownPrivate !== undefined) thisNode.private_urls = ownPrivate;
+		Object.assign(thisNode, selfTopologyLabels());
 
 		if (req.retain_authorization) thisNode.authorization = req.authorization;
 		if (req.start_time) thisNode.start_time = req.start_time;
@@ -334,11 +337,7 @@ export async function addNodeBack(req) {
 	if (req.start_time) nodeRecord.start_time = req.start_time;
 	if (req.authorization) nodeRecord.authorization = req.authorization;
 	if (req.shard !== undefined) nodeRecord.shard = req.shard;
-	const peerPrivateUrls = receivedPrivateUrls(req, getHDBNodeTable().primaryStore.getSync(req.hostname));
-	if (peerPrivateUrls !== undefined) nodeRecord.private_urls = peerPrivateUrls;
-
-	const privateUrls = ownPrivateUrls();
-	certs.private_urls = privateUrls ?? null;
+	Object.assign(nodeRecord, peerTopologyLabels(req));
 
 	const rep = await getReplicationCert();
 	if (!rep && (req.csr || req.url?.startsWith('wss:'))) {
@@ -358,8 +357,8 @@ export async function addNodeBack(req) {
 			thisNode.shard = get(CONFIG_PARAMS.REPLICATION_SHARD);
 			certs.shard = thisNode.shard;
 		}
-		const ownPrivate = ownRowPrivateUrls(privateUrls);
-		if (ownPrivate !== undefined) thisNode.private_urls = ownPrivate;
+		Object.assign(thisNode, selfTopologyLabels());
+		Object.assign(certs, selfTopologyLabels());
 
 		if (req.start_time) thisNode.start_time = req.start_time;
 		if (req.authorization) thisNode.authorization = req.authorization;
