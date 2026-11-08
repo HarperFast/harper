@@ -531,6 +531,8 @@ export function configValidator(configJson, skipFsValidation = false) {
 			replayTimeout: number.min(1).optional().empty(null),
 			confirmation: number.integer().min(0).max(Number.MAX_SAFE_INTEGER).optional().empty(null),
 			recordLockConfirmation: number.integer().min(0).max(Number.MAX_SAFE_INTEGER).optional().empty(null),
+			region: string.allow('').optional().empty(null),
+			gateway: boolean.optional().empty(null),
 		}).optional(),
 		node: Joi.object({
 			hostname: bareHostConstraints,
