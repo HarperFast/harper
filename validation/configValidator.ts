@@ -532,7 +532,8 @@ export function configValidator(configJson, skipFsValidation = false) {
 			confirmation: number.integer().min(0).max(Number.MAX_SAFE_INTEGER).optional().empty(null),
 			recordLockConfirmation: number.integer().min(0).max(Number.MAX_SAFE_INTEGER).optional().empty(null),
 			region: string.allow('').optional().empty(null),
-			gateway: boolean.optional().empty(null),
+			// a quoted "false" must not pass as a string the runtime reads as unset: validateConfig keeps replication values as given
+			gateway: boolean.optional().empty(null).prefs({ convert: false }),
 		}).optional(),
 		node: Joi.object({
 			hostname: bareHostConstraints,
