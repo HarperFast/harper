@@ -796,7 +796,6 @@ export const CONFIG_PARAMS = {
 	REPLICATION_SHARDS: 'replication_shards',
 	REPLICATION_SPARESHARDS: 'replication_spareShards',
 	REPLICATION_REGION: 'replication_region',
-	REPLICATION_GATEWAY: 'replication_gateway',
 	REPLICATION_EXPERIMENTALATTRIBUTESLOTS: 'replication_experimentalAttributeSlots',
 	REPLICATION_BLOBTIMEOUT: 'replication_blobTimeout',
 	REPLICATION_CONFIRMATION: 'replication_confirmation',
