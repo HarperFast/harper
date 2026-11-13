@@ -1126,7 +1126,9 @@ describe('level-2 certificates (harper-pro#922 items 3–4)', () => {
 		);
 		assert.strictEqual(routeState.size, 4);
 		const retry = await commit();
-		assert.deepStrictEqual(retry.originRouteStates, [
+		// each origin's states in the order sent; origins in any order
+		const byOrigin = (states) => [...states].sort((a, b) => a[0] - b[0]);
+		assert.deepStrictEqual(byOrigin(retry.originRouteStates), [
 			[1, undefined, true, undefined, 'g1'],
 			[2, undefined, undefined, true, 'g2'],
 			[4, undefined, true, undefined, 'g4'],
@@ -1169,24 +1171,54 @@ describe('level-2 certificates (harper-pro#922 items 3–4)', () => {
 		assert.strictEqual(routeState.hasUnverifiedBatches(), false);
 	});
 
-	it('PendingRouteState does not restore a partialHistory a newer settled one superseded', async () => {
-		// a copy pass's start mark fails after its finish's restore settled: the row holds partialHistory: false, and no
-		// later pass would clear a true sent again
-		const routeState = new PendingRouteState(() => {});
-		const commit = async () => {
-			const event = { remoteNodeIds: [1] };
-			routeState.attachTo(event);
-			await event.onCommit();
-			return event;
+	describe('PendingRouteState restoring a partialHistory a newer settled one superseded', () => {
+		const setup = () => {
+			const routeState = new PendingRouteState(() => {});
+			const commit = async () => {
+				const event = { remoteNodeIds: [1] };
+				routeState.attachTo(event);
+				await event.onCommit();
+				return event;
+			};
+			return { routeState, commit };
 		};
-		routeState.partialHistory(1, true, 'g1');
-		const start = await commit();
-		routeState.partialHistory(1, false, 'g1');
-		await commit();
-		start.onFailure(new Error('the start mark did not land'), 0, true);
-		assert.strictEqual(routeState.hasPendingPartialHistory(1), false);
-		// the certification clear it carried is still sent
-		assert.strictEqual(routeState.hasPending(), true);
+		const partialFlags = (event) =>
+			(event.originRouteStates ?? []).filter((state) => state[0] === 1).map((state) => state[2]);
+
+		it("re-sends a copy pass's start clear after its finish settled, ending false as the row does", async () => {
+			const { routeState, commit } = setup();
+			routeState.partialHistory(1, true, 'g1');
+			const start = await commit();
+			routeState.partialHistory(1, false, 'g1');
+			await commit();
+			start.onFailure(new Error('the start mark did not land'), 0, true);
+			assert.strictEqual(routeState.hasPendingPartialHistory(1), false);
+			const retry = await commit();
+			assert.deepEqual(partialFlags(retry), [true, false]);
+		});
+
+		it('sends nothing over a newer pass still copying, which sent its own clear', async () => {
+			const { routeState, commit } = setup();
+			routeState.partialHistory(1, true, 'g1');
+			const first = await commit();
+			routeState.partialHistory(1, true, 'g1');
+			await commit();
+			first.onFailure(new Error('the first start mark did not land'), 0, true);
+			assert.strictEqual(routeState.hasPending(), false);
+		});
+
+		it('keeps a hole the superseded mark carried, without its partialHistory or clear', async () => {
+			const { routeState, commit } = setup();
+			routeState.partialHistory(1, true, 'g1');
+			routeState.hole(1, 'g1');
+			const first = await commit();
+			routeState.partialHistory(1, true, 'g1');
+			await commit();
+			first.onFailure(new Error('the first batch did not land'), 0, true);
+			const retry = await commit();
+			assert.deepEqual(partialFlags(retry), [undefined]);
+			assert.strictEqual(retry.originRouteStates.find((state) => state[0] === 1)[3], true);
+		});
 	});
 
 	it("PendingRouteState verifyPersisted counts a newer partialHistory only within the older mark's generation", async () => {
