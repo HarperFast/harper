@@ -513,8 +513,10 @@ export function assertRestartRestoreActionable(
 	action: 'resume' | 'cancel'
 ): void {
 	const read = readRestoreReceipt(databaseDir);
-	if (action === 'resume') resumableReceipt(databaseName, read, { archive: true });
-	else assertCancellable(databaseName, read);
+	if (action === 'resume') {
+		resumableReceipt(databaseName, read, { archive: true });
+		assertRestoreTargetNotLmdb(databaseDir, databaseName);
+	} else assertCancellable(databaseName, read);
 }
 
 export async function resumeRestartRestore(
