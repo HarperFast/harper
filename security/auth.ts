@@ -535,13 +535,8 @@ export async function authentication(request, nextHandler) {
 					request.session = {};
 				}
 				if (LOG_AUTH_FAILED) authAuditLog(request, session.user, AUTH_AUDIT_STATUS.FAILURE, 'Session');
-				if (
-					rejectedStoredSession &&
-					request.isOperationsServer &&
-					request._nodeRequest &&
-					request.method === 'POST' &&
-					request.pathname === '/'
-				) {
+				if (rejectedStoredSession && request.isOperationsServer && request._nodeRequest) {
+					// Fastify settles the rejection at authorize(), leaving public Studio assets reachable.
 					deferCredentialRejection(request, error, 'Session');
 				} else {
 					const failureResponse = settleAuthFailure(request, error, 'Session');
@@ -710,6 +705,11 @@ function updateSession(this: SessionState, updatedSession) {
 	const { request, headers, origin, pendingPrincipal, endingSession, publishAfterWrite, signingIn } = this;
 	this.pendingPrincipal = this.endingSession = this.signingIn = undefined;
 	this.publishAfterWrite = false;
+	if (this.rejectedStoredSession && updatedSession.user !== null) {
+		// Sign-out clears the presented ID. Other updates start a new session.
+		this.sessionId = undefined;
+		this.rejectedStoredSession = false;
+	}
 	const expires = env.get(CONFIG_PARAMS.AUTHENTICATION_COOKIE_EXPIRES);
 	const useSecure =
 		request.protocol === 'https' ||
@@ -870,8 +870,6 @@ async function loginWithSession(this: SessionState, username: string, password?:
 		this.sessionId = undefined;
 		this.providerExpiresAt = undefined;
 		this.endingSession = previousSessionId;
-	} else if (this.rejectedStoredSession) {
-		this.sessionId = undefined;
 	}
 	this.publishAfterWrite = true;
 	this.signingIn = user;
