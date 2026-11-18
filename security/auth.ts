@@ -224,6 +224,7 @@ export async function authentication(request, nextHandler) {
 			}
 		}
 		let sessionId;
+		let rejectedStoredSession = false;
 		let session;
 		let principalRow;
 		let principalFault;
@@ -528,10 +529,9 @@ export async function authentication(request, nextHandler) {
 				}
 				request.user = user;
 			} catch (error) {
-				const rejectedStoredSession = missingSessionUser || isInactiveUserRejection(error);
+				rejectedStoredSession = missingSessionUser || isInactiveUserRejection(error);
 				if (rejectedStoredSession) {
 					request.session = {};
-					sessionId = undefined;
 				}
 				if (LOG_AUTH_FAILED) authAuditLog(request, session.user, AUTH_AUDIT_STATUS.FAILURE, 'Session');
 				if (
@@ -561,6 +561,7 @@ export async function authentication(request, nextHandler) {
 				request,
 				headers,
 				sessionId,
+				rejectedStoredSession,
 				origin,
 				responseHeaders,
 				response: undefined,
@@ -690,6 +691,7 @@ interface SessionState {
 	request: any;
 	headers: any;
 	sessionId: string | undefined;
+	rejectedStoredSession: boolean;
 	origin: string | undefined;
 	// the authentication middleware's pending response headers until it has applied them
 	responseHeaders: any[] | null;
@@ -871,6 +873,8 @@ async function loginWithSession(this: SessionState, username: string, password?:
 		this.sessionId = undefined;
 		this.providerExpiresAt = undefined;
 		this.endingSession = previousSessionId;
+	} else if (this.rejectedStoredSession) {
+		this.sessionId = undefined;
 	}
 	this.publishAfterWrite = true;
 	this.signingIn = user;
