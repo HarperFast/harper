@@ -42,7 +42,7 @@ Real-time, peer-to-peer replication of table data across cluster nodes via persi
 
 A persistent connection to one remote node. Owns the WebSocket lifecycle, reconnection (initial delay `INITIAL_RETRY_TIME`), latency tracking, and per-subscription state. **Inspect this when debugging connection drops or auth failures.**
 
-### `replicateOverWS(ws, options, authorization)` (`replicationConnection.ts`)
+### `replicateOverWS(ws, options, authorization, mode?)` (`replicationConnection.ts`)
 
 The protocol decoder. Reads incoming binary commands — each is a top-level named const in the same file:
 
@@ -66,7 +66,7 @@ The protocol decoder. Reads incoming binary commands — each is a top-level nam
 | `OWN_ORIGIN_SENT`                          | 151       | Sender → receiver: the receiver's own-origin recovery range was sent in full; see invariant 39 (harper-pro#1364) |
 | `CONFIRMATION_MARKER` / `_ACK`             | 152 / 153 | `replicatedConfirmation` delivery proof; see "Removing a live node"; to `confirmationMarkers` peers only         |
 
-A code this build does not know falls to the switch's `default:`, which counts it on the connection and warns through a throttle shared by every socket in that worker thread, then keeps processing. It does **not** close: an unknown code means the peer is running a NEWER build, so closing would hard-loop the link — the reconnect replays the same frame. Note the consequence: the durable resume cursor still advances past a frame this build did not understand. Sender-side gating (below) is the invariant that makes that safe.
+Replication sessions count unknown codes in `default:` and warn through a worker-wide throttle. They keep processing so a reconnect does not replay the same frame in a loop. The durable cursor can advance past an unknown frame, so senders gate codes by peer capability (below).
 
 `replicateOverWS` settles authorization before database setup or frame dispatch. A node name, `replicates` grant, or `super_user` permission admits the socket.
 
@@ -402,7 +402,7 @@ A read never relocates (#436 step 1). The GET_RECORD response resolver hands the
 
 ## Non-obvious behaviors
 
-1. **Auth failures close with 1008.** Operation-only outbound sockets accept operation replies and DISCONNECT. The local caller selects that mode in `sendOperationToNode`.
+1. **Auth failures close with 1008.** Setup sends the close frame directly so the dialing replication peer retries. `sendOperationToNode` opens sockets that accept `OPERATION_RESPONSE` and `DISCONNECT`. Other frames close with 1008. Decode errors close with 1011.
 
 2. **A skipped record still advances the peer's cursor.** `sendAuditRecord` skips a record the subscriber must not receive (`LOCAL_ONLY`, a gated lock control entry, an unsubscribed or excluded table, an origin the subscription does not cover, a residency omission). Every skip branch returns `skipAuditRecord()`, which consults the shared send budget (note 28) and, at most once per `SKIPPED_MESSAGE_SEQUENCE_UPDATE_DELAY` (300 ms), sends a `SEQUENCE_ID_UPDATE` when the last sent sequence id has fallen behind, so a long skipped run still moves the peer's resume cursor.
 
