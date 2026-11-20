@@ -10341,9 +10341,16 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							if (!invalidationEntry && encodeCopy) auditRecord.encoded = encodeCopy();
 							const typedStructs = encoder.typedStructs;
 							const structures = encoder.structures;
-							if (typedStructs?.length != tableEntry.typed_length || structures.length != tableEntry.structure_length) {
+							// A table stamped since its structure went out (an upgraded node's unstamped generation, judged newer than
+							// a drop) is sent again: the peer refused the unstamped one and skips its records until it sees the stamp.
+							if (
+								typedStructs?.length != tableEntry.typed_length ||
+								structures.length != tableEntry.structure_length ||
+								table.createdTime !== tableEntry.createdTime
+							) {
 								tableEntry.typed_length = typedStructs?.length;
 								tableEntry.structure_length = structures.length;
+								tableEntry.createdTime = table.createdTime;
 								// the structure used for encoding records has changed, so we need to send the new structure
 								logger.debug?.(connectionId, 'send table struct', tableEntry.typed_length, tableEntry.structure_length);
 								if (!tableEntry.sentName) {
