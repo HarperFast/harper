@@ -652,6 +652,24 @@ export function shouldFireStallKick(args: {
 export function hasDeadOwner(entry: { worker?: any }, replicationPool: any[]): boolean {
 	return Boolean(entry.worker) && !replicationPool.includes(entry.worker);
 }
+
+/**
+ * Main thread: the live workers that own a (peer, `database`) subscription, each once, in first-seen order.
+ * Peers of one database are placed round-robin, so they can be spread over several workers. Empty in
+ * single-thread mode, where the subscriptions run on this thread (harper-pro#684).
+ */
+export function subscriptionOwnersOfDatabase(
+	database: string,
+	replicationPool: any[] = replicationWorkers(),
+	connectionMap: Map<string, DBReplicationStatusMap> = connectionReplicationMap
+): any[] {
+	const owners = new Set<any>();
+	for (const dbReplicationWorkers of connectionMap.values()) {
+		const entry = dbReplicationWorkers.get(database);
+		if (entry?.worker && !entry.unsubscribed && replicationPool.includes(entry.worker)) owners.add(entry.worker);
+	}
+	return [...owners];
+}
 export function findStaleNodeUrls(
 	connectionMap: Map<string, DBReplicationStatusMap>,
 	replicationPool: any[]

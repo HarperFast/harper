@@ -2452,6 +2452,13 @@ export function describeBlobGapEscalation(
 	);
 }
 
+// In-place repairs (#699) by the blob the stored record references, to when that repair settles; a failed
+// one settles too, so the caller re-checks the file (harper-pro#684).
+const inPlaceRepairSettled = new WeakMap<object, Promise<unknown>>();
+export function whenInPlaceRepairSettles(blob: object): Promise<unknown> | undefined {
+	return inPlaceRepairSettled.get(blob);
+}
+
 /**
  * For an incoming record that is a provable identity-tie DUPLICATE of the locally stored record
  * (same version AND same source node — the exact condition core's apply loop uses to drop it),
@@ -9649,7 +9656,15 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					}
 					case GET_RECORD_RESPONSE: {
 						// this is a response to a record request, we need to resolve the promise
-						const { resolve, reject, tableId, key, table: requestedTable } = awaitingResponse.get(message[1]);
+						const {
+							resolve,
+							reject,
+							tableId,
+							key,
+							table: requestedTable,
+							repairTargets,
+							repairVersion,
+						} = awaitingResponse.get(message[1]);
 						const entry = message[2];
 						if (entry?.error) reject(new Error(entry.error));
 						else if (entry && (!tableDecoders[tableId]?.decoder || peerGenerationRefused(tableDecoders[tableId]))) {
@@ -9660,6 +9675,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							);
 						} else if (entry) {
 							let blobsToDelete: any[];
+							// The sweep's in-place repair (harper-pro#684): only the same version's bytes may go into the
+							// stored record's file. Any other version is saved fresh, which the stored row never references.
+							const inPlaceTargets = repairTargets && entry.version === repairVersion ? repairTargets : undefined;
+							let repairIndex = 0;
 							decodeBlobsWithWrites(
 								() => {
 									const record = tableDecoders[tableId].decoder.decode(entry.value);
@@ -9687,7 +9706,13 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 								},
 								auditStore?.rootStore,
 								(remoteBlob) => {
-									const localBlob = receiveBlobs(remoteBlob, key, undefined, undefined, tableDecoders[tableId]?.name);
+									const localBlob = receiveBlobs(
+										remoteBlob,
+										key,
+										undefined,
+										inPlaceTargets?.[repairIndex++],
+										tableDecoders[tableId]?.name
+									);
 									// track the blobs that were written in case we need to delete them if the record is not kept as a replica
 									if (!blobsToDelete) blobsToDelete = [];
 									blobsToDelete.push(localBlob);
@@ -13559,6 +13584,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				});
 			(tracked as any).blobId = blobId;
 			outstandingBlobsToFinish.push(tracked);
+			if (inPlaceRepairedBlobs.has(localBlob)) inPlaceRepairSettled.set(localBlob, tracked);
 		}
 		return localBlob;
 	}
@@ -14742,6 +14768,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					tableId,
 					key: request.id,
 					table: request.table,
+					repairTargets: request.repairTargets,
+					repairVersion: request.repairVersion,
 					resolve(entry) {
 						const { table, entry: existingEntry, blobRepairOnly } = request;
 						// we can immediately resolve this because the data is available.

@@ -9,10 +9,8 @@
  * (3) later records replicate; (4) after `restartNode(B)` the source does NOT resend the bad delivery
  * while a later record still replicates — the persisted cursor is past it; (5) repairability: B's read
  * of the skipped record's blob classifies as unavailable (never served as bytes), and once the source is
- * healed `repair_blob_data` on B selects that record. The sweep's fetch itself cannot be asserted here:
- * the operation runs on the main thread, which owns no subscription connections (`noConnection` in its
- * summary — a pre-existing #388 limitation), so the exact-bytes check is made only when the sweep
- * reports a repair.
+ * healed `repair_blob_data` on B repairs that record: the main thread routes the sweep to the worker that
+ * owns B's subscription to A (harper-pro#684), and B then serves the exact bytes.
  */
 
 import { suite, test, before, after } from 'node:test';
@@ -300,11 +298,38 @@ suite('Blob-gap escalation budget bounds a 503-forever source (#432)', { timeout
 			timeoutMs: 15000,
 			description: 'the source to heal its stamped blob',
 		});
+		// An authoritative table cannot re-source, so this read is served from B's own blob file: the aborted
+		// save left a PENDING stub (unlinked later by the retention sweep), which core refuses to serve.
+		const readBlobOnB = async () => {
+			const response = await fetchWithRetry(B.httpURL + '/AuthLocationImage/' + recordId, { retries: 2 }).catch(
+				(error) => ({ ok: false, status: `fetch failed: ${error?.cause?.message ?? error?.message}` })
+			);
+			const bytes = response.ok ? Buffer.from(await response.arrayBuffer()) : Buffer.alloc(0);
+			return {
+				status: response.status,
+				length: bytes.length,
+				intact: bytes.length === BLOB_SIZE && bytes.equals(expectedBytesForId(recordId)),
+			};
+		};
+		const beforeRepair = await readBlobOnB();
+		const bBlobDir = join(B.dataRootDir, 'blobs', 'data').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+		const classifiedUnavailable = new RegExp(
+			`BlobReadError: (Blob pending replication|Blob file not found) for ${bBlobDir}`
+		).test(await readLog(B));
+		console.log(
+			`[#432] record ${recordId} blob on B before the sweep: HTTP ${beforeRepair.status}, ${beforeRepair.length} bytes, intact=${beforeRepair.intact}, classifiedUnavailable=${classifiedUnavailable}`
+		);
+		ok(
+			!beforeRepair.intact && classifiedUnavailable,
+			`the skipped record's blob must classify as unavailable on B until repaired (intact=${beforeRepair.intact}, classifiedUnavailable=${classifiedUnavailable})`
+		);
+
 		await sendOperation(B, { operation: 'repair_blob_data', database: 'data' });
 		const summary = await waitForCondition(
 			async () => {
+				// The main thread's total over every worker's pass, not one worker's "Blob repair complete" line.
 				const m = (await readLog(B)).match(
-					/Blob repair complete for data.*?checked[^\d]*(\d+).*?repaired[^\d]*(\d+).*?failed[^\d]*(\d+)/s
+					/Blob repair finished for data.*?checked[^\d]*(\d+).*?repaired[^\d]*(\d+).*?failed[^\d]*(\d+)/s
 				);
 				return m ? { checked: Number(m[1]), repaired: Number(m[2]), failed: Number(m[3]) } : false;
 			},
@@ -312,27 +337,11 @@ suite('Blob-gap escalation budget bounds a 503-forever source (#432)', { timeout
 		);
 		console.log(`[#432] repair sweep on B: ${JSON.stringify(summary)}`);
 		ok(summary.checked >= 1, `the repair sweep did not select the skipped record: ${JSON.stringify(summary)}`);
-		// An authoritative table cannot re-source, so this read is served from B's own blob file: the aborted
-		// save left a PENDING stub (unlinked later by the retention sweep), which core refuses to serve.
-		const blobResp = await fetchWithRetry(B.httpURL + '/AuthLocationImage/' + recordId, { retries: 2 }).catch(
-			(error) => ({ ok: false, status: `fetch failed: ${error?.cause?.message ?? error?.message}` })
-		);
-		const bytes = blobResp.ok ? Buffer.from(await blobResp.arrayBuffer()) : Buffer.alloc(0);
-		const intact = bytes.length === BLOB_SIZE && bytes.equals(expectedBytesForId(recordId));
-		const bBlobDir = join(B.dataRootDir, 'blobs', 'data').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-		const classifiedUnavailable = new RegExp(
-			`BlobReadError: (Blob pending replication|Blob file not found) for ${bBlobDir}`
-		).test(await readLog(B));
+		ok(summary.repaired >= 1, `the repair sweep on B repaired nothing: ${JSON.stringify(summary)}`);
+		const afterRepair = await readBlobOnB();
 		console.log(
-			`[#432] record ${recordId} blob on B after the sweep: HTTP ${blobResp.status}, ${bytes.length} bytes, intact=${intact}, classifiedUnavailable=${classifiedUnavailable}`
+			`[#432] record ${recordId} blob on B after the sweep: HTTP ${afterRepair.status}, ${afterRepair.length} bytes`
 		);
-		if (summary.repaired >= 1) {
-			ok(intact, `the sweep reported a repair but B does not serve the exact bytes for record ${recordId}`);
-		} else {
-			ok(
-				!intact && classifiedUnavailable,
-				`the skipped record's blob must classify as unavailable on B until repaired (intact=${intact}, classifiedUnavailable=${classifiedUnavailable})`
-			);
-		}
+		ok(afterRepair.intact, `the sweep reported a repair but B does not serve the exact bytes for record ${recordId}`);
 	});
 });
