@@ -48,7 +48,6 @@ export class HeldLocationWrite extends Resource {
 	}
 }
 
-// [recordId, logKey] pairs in append order
 export class LargeLocationLogOrder extends Resource {
 	static loadAsInstance = false;
 	get() {
