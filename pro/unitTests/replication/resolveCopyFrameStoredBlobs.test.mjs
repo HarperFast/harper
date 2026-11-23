@@ -100,6 +100,57 @@ describe('resolveCopyFrameStoredBlobs', () => {
 		});
 	});
 
+	it('skips a tie on a stored blob this receiver is still saving, without probing it', async () => {
+		const decoder = countingDecoder(() => ({ version: 5, nodeId: 2, value: { x: blobA } }));
+		const probe = countingProbe(true);
+		const verify = countingProbe(false);
+		const saving = [];
+		const result = await resolveCopyFrameStoredBlobs(decoder, 'k', 5, 2, probe, {}, verify, (blob) => {
+			saving.push(blob);
+			return true;
+		});
+		expect(result).to.deep.equal({ tie: true, repairTargets: null });
+		expect(saving).to.deep.equal([blobA]);
+		expect(probe.calls + verify.calls).to.equal(0);
+	});
+
+	it('repairs or skips as usual when no stored blob is saving', async () => {
+		const decoder = countingDecoder(() => ({ version: 5, nodeId: 2, value: { x: blobA } }));
+		const notSaving = () => false;
+		expect(await resolveCopyFrameStoredBlobs(decoder, 'k', 5, 2, async () => true, {}, torn, notSaving)).to.deep.equal({
+			tie: false,
+			repairTargets: [blobA],
+		});
+		expect(await resolveCopyFrameStoredBlobs(decoder, 'k', 5, 2, async () => true, {}, whole, notSaving)).to.deep.equal(
+			{ tie: true, repairTargets: null }
+		);
+	});
+
+	it('never skips a newer or foreign write because a stored blob is saving', async () => {
+		let savingCalls = 0;
+		const savingPredicate = () => {
+			savingCalls++;
+			return true;
+		};
+		for (const row of [
+			{ version: 4, nodeId: 2, value: { x: blobA } },
+			{ version: 5, nodeId: 3, value: { x: blobA } },
+		])
+			expect(
+				await resolveCopyFrameStoredBlobs(
+					countingDecoder(() => row),
+					'k',
+					5,
+					2,
+					async () => true,
+					{},
+					torn,
+					savingPredicate
+				)
+			).to.deep.equal({ tie: false, repairTargets: null });
+		expect(savingCalls).to.equal(0);
+	});
+
 	it('counts a throwing or rejected read and lets the record flow', async () => {
 		const declines = {};
 		const throwing = {
