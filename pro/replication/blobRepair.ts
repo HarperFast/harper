@@ -95,7 +95,7 @@ export async function repairBlobs(
 				)
 			: null;
 		if (!repairTargets || repairOrigin == null) {
-			if (!stored || declines.healthy) continue; // deleted or healed since the scan
+			if (!stored || declines.healthy) continue;
 			if (repairTargets) declines['origin-unnamed'] = 1;
 			failed++;
 			logger.warn?.('Cannot repair blob in place for record', recordId, 'in', tableName, declines);
