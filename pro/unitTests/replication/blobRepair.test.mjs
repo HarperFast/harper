@@ -1,5 +1,8 @@
 import assert from 'node:assert';
-import { repairBlobsWhereConnected } from '#src/pro/replication/blobRepair';
+import { EventEmitter } from 'node:events';
+import { Worker } from 'node:worker_threads';
+import { repairBlobsWhereConnected, repairOnWorker, startBlobRepair } from '#src/pro/replication/blobRepair';
+import { sweepRepairTargets } from '#src/pro/replication/replicationConnection';
 
 describe('repairBlobsWhereConnected (harper-pro#684)', () => {
 	const result = (checked, repaired, noConnection = 0) => ({
@@ -45,7 +48,7 @@ describe('repairBlobsWhereConnected (harper-pro#684)', () => {
 			},
 		});
 		assert.deepEqual(order, [1, 2, 3]);
-		assert.deepEqual(total, { checked: 5, repaired: 3, failed: 2, noConnection: 0 });
+		assert.deepEqual(total, { checked: 5, repaired: 3, failed: 2, noConnection: 0, workersFailed: 0 });
 	});
 
 	it('goes on to the next worker when one fails or exits mid-sweep', async () => {
@@ -59,6 +62,88 @@ describe('repairBlobsWhereConnected (harper-pro#684)', () => {
 			},
 		});
 		assert.deepEqual(order, [1, 2]);
-		assert.deepEqual(total, { checked: 4, repaired: 4, failed: 0, noConnection: 0 });
+		assert.deepEqual(total, { checked: 4, repaired: 4, failed: 0, noConnection: 0, workersFailed: 1 });
+	});
+
+	it('reports the last completed pass as failed, not records that healed or were deleted', async () => {
+		const passes = [result(5, 1), { checked: 4, repaired: 1, failed: 2, noConnection: 0 }];
+		const total = await repairBlobsWhereConnected('data', {
+			owners: () => [{ threadId: 1 }, { threadId: 2 }],
+			runOnWorker: async () => passes.shift(),
+		});
+		assert.deepEqual(total, { checked: 5, repaired: 2, failed: 2, noConnection: 0, workersFailed: 0 });
+	});
+});
+
+describe('repairOnWorker (harper-pro#684)', () => {
+	function fakeWorker(postMessage = () => {}) {
+		const worker = new EventEmitter();
+		worker.threadId = 7;
+		worker.postMessage = postMessage;
+		return worker;
+	}
+
+	it('rejects at once for a worker that exited while an earlier pass ran', async () => {
+		const worker = new Worker('process.exit(0)', { eval: true });
+		await new Promise((resolve) => worker.once('exit', resolve));
+		assert.equal(worker.threadId, -1);
+		await assert.rejects(repairOnWorker(worker, 'data'), /exited before blob repair of data/);
+	});
+
+	it('rejects when the worker exits mid-sweep, and stops listening for its exit', async () => {
+		const worker = fakeWorker();
+		const pending = repairOnWorker(worker, 'data');
+		assert.equal(worker.listenerCount('exit'), 1);
+		worker.emit('exit', 1);
+		await assert.rejects(pending, /exited during blob repair of data/);
+		assert.equal(worker.listenerCount('exit'), 0);
+	});
+
+	it('rejects and cleans up when the request cannot be posted', async () => {
+		const worker = fakeWorker(() => {
+			throw new Error('port closed');
+		});
+		await assert.rejects(repairOnWorker(worker, 'data'), /port closed/);
+		assert.equal(worker.listenerCount('exit'), 0);
+	});
+});
+
+describe('startBlobRepair (harper-pro#684)', () => {
+	it('refuses a second sweep of a database while one runs, and allows one after it ends', async () => {
+		let finish;
+		const runs = [];
+		const run = (db) => {
+			runs.push(db);
+			return new Promise((resolve) => (finish = resolve));
+		};
+		startBlobRepair('data', run);
+		assert.throws(
+			() => startBlobRepair('data', run),
+			(error) => error.statusCode === 409
+		);
+		startBlobRepair('other', async (db) => runs.push(db));
+		finish();
+		await new Promise((resolve) => setImmediate(resolve));
+		startBlobRepair('data', async (db) => runs.push(db));
+		assert.deepEqual(runs, ['data', 'other', 'data']);
+	});
+});
+
+describe('sweepRepairTargets (harper-pro#684)', () => {
+	const targets = [{ stored: true }];
+
+	it('streams into the stored file only for the same version from the same origin', () => {
+		assert.equal(sweepRepairTargets({ version: 5, originNode: 'a' }, targets, 5, 'a'), targets);
+	});
+
+	it('saves fresh for another version or another origin at the same version', () => {
+		assert.equal(sweepRepairTargets({ version: 6, originNode: 'a' }, targets, 5, 'a'), undefined);
+		assert.equal(sweepRepairTargets({ version: 5, originNode: 'b' }, targets, 5, 'a'), undefined);
+	});
+
+	it('fails closed when either side of the tie is unknown', () => {
+		assert.equal(sweepRepairTargets({ version: undefined, originNode: 'a' }, targets, undefined, 'a'), undefined);
+		assert.equal(sweepRepairTargets({ version: 5, originNode: undefined }, targets, 5, undefined), undefined);
+		assert.equal(sweepRepairTargets({ version: 5, originNode: 'a' }, undefined, 5, 'a'), undefined);
 	});
 });

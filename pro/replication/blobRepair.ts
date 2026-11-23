@@ -10,6 +10,8 @@ import { createBackoff, type Backoff } from './backoff.ts';
 import { parentPort } from 'node:worker_threads';
 import { onMessageByType } from '../../server/threads/manageThreads.js';
 import { subscriptionOwnersOfDatabase } from './subscriptionManager.ts';
+import { getNodeNameForId } from '../../resources/nodeIdMapping.ts';
+import { ClientError } from '../../utility/errors/hdbError.js';
 
 const logger = harperLogger.forComponent('blob-repair').conditional as Logger;
 
@@ -81,7 +83,9 @@ export async function repairBlobs(
 					stored
 				)
 			: null;
-		if (!repairTargets) {
+		// Names, not ids: the peer numbers nodes its own way.
+		const repairOrigin = stored && getNodeNameForId(table.auditStore, stored.nodeId ?? 0, true);
+		if (!repairTargets || repairOrigin === undefined) {
 			if (!stored || declines.healthy) continue; // deleted or healed since the scan
 			failed++;
 			logger.warn?.('Cannot repair blob in place for record', recordId, 'in', tableName, declines);
@@ -100,17 +104,16 @@ export async function repairBlobs(
 					blobRepairOnly: true,
 					repairTargets,
 					repairVersion: stored.version,
+					repairOrigin,
 				});
 				if (!entry?.value) continue; // peer doesn't have the record
 
-				// Unset when the peer answered another version, or sent no blob data.
 				const settling = whenInPlaceRepairSettles(target);
 				if (!settling) continue;
 				await settling;
 
-				// Verify the stored record's file is now complete — the peer may have sent empty bytes if its own
-				// copy was also incomplete, or the repair may have been declined.
-				if (!(await isBlobComplete(target))) continue; // try next peer
+				// The peer may have sent empty bytes if its own copy was also incomplete, or the repair was declined.
+				if (!(await isBlobComplete(target))) continue;
 
 				repaired++;
 				peerRepaired = true;
@@ -156,11 +159,10 @@ export async function repairBlobs(
 const REPAIR_REQUEST = 'repair-blob-data';
 const REPAIR_RESULT = 'repair-blob-data-done';
 
-// Keyed by request id: two repair_blob_data calls can each be waiting on a worker at once.
 const repairResolvers = new Map<number, { resolve: (result: RepairResult) => void; reject: (error: Error) => void }>();
 let nextRepairRequestId = 1;
+const sweepsRunning = new Set<string>();
 
-// Main thread: answers from the worker that ran a sweep.
 onMessageByType(REPAIR_RESULT, (message) => {
 	const pending = repairResolvers.get(message.requestId);
 	if (!pending) return;
@@ -169,7 +171,6 @@ onMessageByType(REPAIR_RESULT, (message) => {
 	else pending.resolve(message.result);
 });
 
-// Worker: sweep with this thread's subscription connections and report back.
 onMessageByType(REPAIR_REQUEST, async (message) => {
 	let reply: { result?: RepairResult; error?: string };
 	try {
@@ -180,39 +181,38 @@ onMessageByType(REPAIR_REQUEST, async (message) => {
 	parentPort?.postMessage({ type: REPAIR_RESULT, requestId: message.requestId, ...reply });
 });
 
-/** Main thread: runs one sweep of `dbName` on `worker`; rejects if the worker exits before it answers. */
-function repairOnWorker(worker: any, dbName: string): Promise<RepairResult> {
+export function repairOnWorker(worker: any, dbName: string): Promise<RepairResult> {
+	// A worker that exited while an earlier pass ran will never emit 'exit' again or answer.
+	if (worker.threadId === -1) return Promise.reject(new Error(`worker exited before blob repair of ${dbName}`));
 	const requestId = nextRepairRequestId++;
 	return new Promise((resolve, reject) => {
-		const onExit = () => {
+		const settle = (outcome: () => void) => {
 			repairResolvers.delete(requestId);
-			reject(new Error(`worker ${worker.threadId} exited during blob repair of ${dbName}`));
+			worker.off('exit', onExit);
+			outcome();
 		};
+		const onExit = () =>
+			settle(() => reject(new Error(`worker ${worker.threadId} exited during blob repair of ${dbName}`)));
 		worker.once('exit', onExit);
 		repairResolvers.set(requestId, {
-			resolve: (result) => {
-				worker.off('exit', onExit);
-				resolve(result);
-			},
-			reject: (error) => {
-				worker.off('exit', onExit);
-				reject(error);
-			},
+			resolve: (result) => settle(() => resolve(result)),
+			reject: (error) => settle(() => reject(error)),
 		});
-		worker.postMessage({ type: REPAIR_REQUEST, requestId, database: dbName });
+		try {
+			worker.postMessage({ type: REPAIR_REQUEST, requestId, database: dbName });
+		} catch (error) {
+			settle(() => reject(error));
+		}
 	});
 }
 
 /**
- * Runs the repair sweep where the subscription connections are. The operation executes on the main thread,
- * but each (peer, database) connection lives on the worker that owns that subscription, and one database's
- * peers can be spread over several workers (harper-pro#684). So each owning worker sweeps in turn, with its
- * own peers. One at a time, so two threads never write the same record's blob, and a record an earlier pass
- * repaired is no longer incomplete for the next. With no owning worker (single-thread mode, where the
- * subscriptions run on this thread) the sweep runs here.
+ * The operation executes on the main thread, but each (peer, database) subscription connection lives on the
+ * worker that owns it, and one database's peers can be spread over several workers (harper-pro#684). Each
+ * owning worker sweeps in turn: one at a time, so two threads never repair the same record's blob. With no
+ * owning worker (single-thread mode) the sweep runs here.
  *
- * The total: `checked` is the most records any pass checked, `repaired` the sum, and `failed` how many of
- * those were still not repaired.
+ * `failed` is the last completed pass's: the records no earlier pass repaired either.
  */
 export async function repairBlobsWhereConnected(
 	dbName: string,
@@ -221,27 +221,42 @@ export async function repairBlobsWhereConnected(
 		runLocal?: (dbName: string) => Promise<RepairResult>;
 		runOnWorker?: (worker: any, dbName: string) => Promise<RepairResult>;
 	} = {}
-): Promise<RepairResult> {
+): Promise<RepairResult & { workersFailed?: number }> {
 	const owners = (deps.owners ?? subscriptionOwnersOfDatabase)(dbName);
 	if (!owners.length) return (deps.runLocal ?? repairBlobs)(dbName);
 	const runOnWorker = deps.runOnWorker ?? repairOnWorker;
 	let checked = 0;
 	let repaired = 0;
+	let failed = 0;
 	let noConnection = 0;
+	let workersFailed = 0;
 	for (const worker of owners) {
 		try {
 			const result = await runOnWorker(worker, dbName);
 			checked = Math.max(checked, result.checked);
 			repaired += result.repaired;
+			failed = result.failed;
 			noConnection += result.noConnection;
 		} catch (error) {
-			// The next worker's peers may still have a complete copy.
+			workersFailed++;
 			logger.error?.('Blob repair failed on worker', worker.threadId, 'for', dbName, error);
 		}
 	}
-	const total = { checked, repaired, failed: Math.max(0, checked - repaired), noConnection };
+	const total = { checked, repaired, failed, noConnection, workersFailed };
 	logger.warn?.('Blob repair finished for', dbName, 'on', owners.length, 'worker(s)', total);
 	return total;
+}
+
+/** Starts a sweep unless one is already running for `dbName`; the sweep can take hours. */
+export function startBlobRepair(
+	dbName: string,
+	run: (dbName: string) => Promise<unknown> = repairBlobsWhereConnected
+): void {
+	if (sweepsRunning.has(dbName)) throw new ClientError(`Blob repair is already running for database '${dbName}'`, 409);
+	sweepsRunning.add(dbName);
+	run(dbName)
+		.catch((error) => logger.error?.('Blob repair failed', dbName, error))
+		.finally(() => sweepsRunning.delete(dbName));
 }
 
 server.registerOperation?.({
@@ -250,8 +265,7 @@ server.registerOperation?.({
 		if (!request.database) throw new Error('Must provide "database" name for blob repair');
 		const dbName = request.database;
 		if (!(databases as any)[dbName]) throw new Error(`Unknown database '${dbName}'`);
-		// fire and forget — repair can take hours on large datasets
-		repairBlobsWhereConnected(dbName).catch((err) => logger.error?.('Blob repair failed', dbName, err));
+		startBlobRepair(dbName);
 		return { message: 'Blob repair started, check logs for progress' };
 	},
 	httpMethod: 'POST',

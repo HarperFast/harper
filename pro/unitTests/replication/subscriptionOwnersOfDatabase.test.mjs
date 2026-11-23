@@ -1,8 +1,3 @@
-/**
- * `subscriptionOwnersOfDatabase` tells the main thread which workers hold a database's (peer, database)
- * subscription connections, so `repair_blob_data` can sweep where those connections are (harper-pro#684).
- */
-
 import { expect } from 'chai';
 import { subscriptionOwnersOfDatabase } from '#src/pro/replication/subscriptionManager';
 

@@ -2452,8 +2452,21 @@ export function describeBlobGapEscalation(
 	);
 }
 
-// In-place repairs (#699) by the blob the stored record references, to when that repair settles; a failed
-// one settles too, so the caller re-checks the file (harper-pro#684).
+/**
+ * The stored blobs a repair_blob_data answer may stream into: only an identity tie (same version and origin
+ * node, by name since peers number nodes differently) may overwrite the stored record's file (#699).
+ */
+export function sweepRepairTargets(
+	answer: { version?: number; originNode?: string },
+	repairTargets: any[] | undefined,
+	repairVersion: number | undefined,
+	repairOrigin: string | undefined
+): any[] | undefined {
+	if (!repairTargets || repairVersion === undefined || repairOrigin === undefined) return undefined;
+	return answer.version === repairVersion && answer.originNode === repairOrigin ? repairTargets : undefined;
+}
+
+// Settles on failure too: the sweep re-checks the stored file either way (harper-pro#684).
 const inPlaceRepairSettled = new WeakMap<object, Promise<unknown>>();
 export function whenInPlaceRepairSettles(blob: object): Promise<unknown> | undefined {
 	return inPlaceRepairSettled.get(blob);
@@ -9662,8 +9675,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							tableId,
 							key,
 							table: requestedTable,
+							blobRepairOnly,
 							repairTargets,
 							repairVersion,
+							repairOrigin,
 						} = awaitingResponse.get(message[1]);
 						const entry = message[2];
 						if (entry?.error) reject(new Error(entry.error));
@@ -9675,9 +9690,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							);
 						} else if (entry) {
 							let blobsToDelete: any[];
-							// The sweep's in-place repair (harper-pro#684): only the same version's bytes may go into the
-							// stored record's file. Any other version is saved fresh, which the stored row never references.
-							const inPlaceTargets = repairTargets && entry.version === repairVersion ? repairTargets : undefined;
+							const inPlaceTargets = sweepRepairTargets(entry, repairTargets, repairVersion, repairOrigin);
 							let repairIndex = 0;
 							decodeBlobsWithWrites(
 								() => {
@@ -9711,7 +9724,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 										key,
 										undefined,
 										inPlaceTargets?.[repairIndex++],
-										tableDecoders[tableId]?.name
+										tableDecoders[tableId]?.name,
+										undefined,
+										blobRepairOnly
 									);
 									// track the blobs that were written in case we need to delete them if the record is not kept as a replica
 									if (!blobsToDelete) blobsToDelete = [];
@@ -13292,7 +13307,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		copyFrameIndex?: number,
 		repairTarget?: any,
 		tableName?: string,
-		originId?: number
+		originId?: number,
+		sweepDelivery?: boolean
 	) {
 		// write the blob to the blob store
 		const blobId = getFileId(remoteBlob);
@@ -13325,6 +13341,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		// saving fresh would let the tie-skipped record keep its damaged reference while the cursor advances.
 		let localBlob: any;
 		let finished: Promise<void> | undefined;
+		let repairingInPlace = false;
 		if (repairTarget && !stream.blob) {
 			const sizesMatch =
 				repairTarget.size === undefined || remoteBlob.size === undefined || repairTarget.size === remoteBlob.size;
@@ -13354,6 +13371,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			}
 			localBlob = repairTarget;
 			inPlaceRepairedBlobs.add(repairTarget);
+			repairingInPlace = true;
 		}
 		if (!localBlob) {
 			// the receiver's own compression config does not apply to a stored-codec transfer (no recompress)
@@ -13404,6 +13422,13 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					// `await Promise.all(outstandingBlobsToFinish)` is waiting on; we deliberately do NOT tear
 					// down here. Classify the failure to decide whether the resume cursor holds or advances.
 					saveFailed = true;
+					if (sweepDelivery) {
+						// A repair_blob_data fetch is outside the stream: its failure must not hold this link's cursor,
+						// charge its gap budget or withhold its markers (harper-pro#684).
+						logger.warn?.(connectionId, `Blob repair fetch of ${blobId} for record ${id} failed`, err);
+						if (!inPlaceRepairedBlobs.has(localBlob)) deleteBlob(localBlob);
+						return;
+					}
 					if (isReplicationConnectionClosedError(err)) {
 						// The connection closed mid-blob (e.g. a peer worker restart in the deploy_component
 						// lifecycle). Clamp like any transient gap so the reconnect re-requests it, but skip the
@@ -13524,7 +13549,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					}
 				})
 				.finally(() => {
-					if (saveFailed && !copyBlobGapped && copyCertification) {
+					if (saveFailed && !copyBlobGapped && copyCertification && !sweepDelivery) {
 						try {
 							const table = getDatabases()[databaseName]?.[tableName];
 							if (
@@ -13584,7 +13609,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				});
 			(tracked as any).blobId = blobId;
 			outstandingBlobsToFinish.push(tracked);
-			if (inPlaceRepairedBlobs.has(localBlob)) inPlaceRepairSettled.set(localBlob, tracked);
+			if (repairingInPlace && sweepDelivery) inPlaceRepairSettled.set(localBlob, tracked);
 		}
 		return localBlob;
 	}
@@ -14768,8 +14793,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					tableId,
 					key: request.id,
 					table: request.table,
+					blobRepairOnly: request.blobRepairOnly,
 					repairTargets: request.repairTargets,
 					repairVersion: request.repairVersion,
+					repairOrigin: request.repairOrigin,
 					resolve(entry) {
 						const { table, entry: existingEntry, blobRepairOnly } = request;
 						// we can immediately resolve this because the data is available.

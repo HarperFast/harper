@@ -327,7 +327,6 @@ suite('Blob-gap escalation budget bounds a 503-forever source (#432)', { timeout
 		await sendOperation(B, { operation: 'repair_blob_data', database: 'data' });
 		const summary = await waitForCondition(
 			async () => {
-				// The main thread's total over every worker's pass, not one worker's "Blob repair complete" line.
 				const m = (await readLog(B)).match(
 					/Blob repair finished for data.*?checked[^\d]*(\d+).*?repaired[^\d]*(\d+).*?failed[^\d]*(\d+)/s
 				);
