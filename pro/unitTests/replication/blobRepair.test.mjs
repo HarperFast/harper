@@ -5,6 +5,7 @@ import { repairBlobsWhereConnected, repairOnWorker, startBlobRepair } from '#src
 import { sweepRepairTargets } from '#src/pro/replication/replicationConnection';
 
 describe('repairBlobsWhereConnected (harper-pro#684)', () => {
+	const twoWorkers = [{ threadId: 1 }, { threadId: 2 }];
 	const result = (checked, repaired, noConnection = 0) => ({
 		checked,
 		repaired,
@@ -54,7 +55,7 @@ describe('repairBlobsWhereConnected (harper-pro#684)', () => {
 	it('goes on to the next worker when one fails or exits mid-sweep', async () => {
 		const order = [];
 		const total = await repairBlobsWhereConnected('data', {
-			owners: () => [{ threadId: 1 }, { threadId: 2 }],
+			owners: () => twoWorkers,
 			runOnWorker: async (worker) => {
 				order.push(worker.threadId);
 				if (worker.threadId === 1) throw new Error('worker 1 exited during blob repair of data');
@@ -68,19 +69,34 @@ describe('repairBlobsWhereConnected (harper-pro#684)', () => {
 	it('reports the last completed pass as failed, not records that healed or were deleted', async () => {
 		const passes = [result(5, 1), { checked: 4, repaired: 1, failed: 2, noConnection: 0 }];
 		const total = await repairBlobsWhereConnected('data', {
-			owners: () => [{ threadId: 1 }, { threadId: 2 }],
+			owners: () => twoWorkers,
 			runOnWorker: async () => passes.shift(),
 		});
 		assert.deepEqual(total, { checked: 5, repaired: 2, failed: 2, noConnection: 0, workersFailed: 0 });
 	});
 
+	it('sweeps a worker that took over the subscriptions mid-sweep, once each', async () => {
+		const [w1, w2, w3] = [{ threadId: 1 }, { threadId: 2 }, { threadId: 3 }];
+		let current = [w1, w2];
+		const order = [];
+		await repairBlobsWhereConnected('data', {
+			owners: () => current,
+			runOnWorker: async (worker) => {
+				order.push(worker.threadId);
+				if (worker === w1) current = [w1, w3]; // w2 restarted as w3
+				return result(1, 0);
+			},
+		});
+		assert.deepEqual(order, [1, 3]);
+	});
+
 	it('keeps the failed count of the last pass that ran to the end', async () => {
-		const passes = [result(10, 2), { checked: 1, repaired: 0, failed: 0, noConnection: 1 }];
+		const passes = [result(10, 2), { checked: 5, repaired: 4, failed: 0, noConnection: 1 }];
 		const total = await repairBlobsWhereConnected('data', {
-			owners: () => [{ threadId: 1 }, { threadId: 2 }],
+			owners: () => twoWorkers,
 			runOnWorker: async () => passes.shift(),
 		});
-		assert.deepEqual(total, { checked: 10, repaired: 2, failed: 8, noConnection: 1, workersFailed: 0 });
+		assert.deepEqual(total, { checked: 10, repaired: 6, failed: 4, noConnection: 1, workersFailed: 0 });
 	});
 });
 

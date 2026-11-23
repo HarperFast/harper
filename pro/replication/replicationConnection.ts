@@ -2452,10 +2452,7 @@ export function describeBlobGapEscalation(
 	);
 }
 
-/**
- * The stored blobs a repair_blob_data answer may stream into: only an identity tie (same version and origin
- * node, by name since peers number nodes differently) may overwrite the stored record's file (#699).
- */
+// Origin by name, since peers number nodes differently.
 export function sweepRepairTargets(
 	answer: { version?: number; originNode?: string },
 	repair: { repairTargets?: any[]; repairVersion?: number; repairOrigin?: string }
@@ -2468,7 +2465,9 @@ export function sweepRepairTargets(
 // Settles on failure too: the sweep re-checks the stored file either way (harper-pro#684).
 const inPlaceRepairSettled = new WeakMap<object, Promise<unknown>>();
 export function whenInPlaceRepairSettles(blob: object): Promise<unknown> | undefined {
-	return inPlaceRepairSettled.get(blob);
+	const settling = inPlaceRepairSettled.get(blob);
+	inPlaceRepairSettled.delete(blob); // a later peer's answer must not read this one's
+	return settling;
 }
 
 /**
@@ -9679,7 +9678,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 								new Error(`No usable structure for table id ${tableId}; the peer's generation of the table was refused`)
 							);
 						} else if (entry && repair && !inPlaceTargets) {
-							// Not the stored record's identity: its bytes are of no use to the sweep.
 							if (entry.value)
 								discardRecordBlobs({ getBinaryValue: () => entry.value, recordId: key } as any, tableDecoders[tableId]);
 							resolve(undefined);
@@ -13295,6 +13293,18 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		const budget = options.connection?.blobGapBudget;
 		if (budget && budget.size > 0) budget.resolve(blobGapDeliveryKey(blobId, id, tableName), blobGapGeneration);
 	}
+	// A live delivery that joins a sweep's in-place write holds the cursor as its own save would have.
+	function holdForSweepRepair(stream: any) {
+		const held = stream.sweepSettled.then(() => {
+			if (stream.sweepFailed) {
+				hasBlobGap = true;
+				blobGapReconnectTimer?.arm();
+			}
+			const index = outstandingBlobsToFinish.indexOf(held);
+			if (index > -1) outstandingBlobsToFinish.splice(index, 1);
+		});
+		outstandingBlobsToFinish.push(held);
+	}
 	function receiveBlobs(
 		remoteBlob: Blob,
 		id: string | number,
@@ -13308,6 +13318,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		const blobId = getFileId(remoteBlob);
 		const transferId = getBlobTransferId(remoteBlob);
 		const streamKey = getBlobTransferKey(blobId, transferId);
+		if (sweepDelivery && (!repairTarget || blobsInFlight.get(streamKey)?.connectedToBlob)) {
+			// Nothing of the sweep's to write, or a live delivery already owns these bytes.
+			discardIncomingBlobStream(remoteBlob);
+			return remoteBlob;
+		}
 		// A record that IS being applied always outranks a tombstone for the same transfer. A matching
 		// file id alone is insufficient: adjacent copy records can share an id while requiring distinct
 		// transfers, and clearing either one's tombstone would route the other record's chunks incorrectly.
@@ -13327,7 +13342,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		stream.recordId = id;
 		if (remoteBlob.size === undefined && stream.expectedSize !== undefined)
 			(remoteBlob as any).size = stream.expectedSize;
-		if (stream.blob && inPlaceRepairedBlobs.has(stream.blob)) return stream.blob;
+		if (stream.blob && inPlaceRepairedBlobs.has(stream.blob)) {
+			if (!sweepDelivery && stream.sweepSettled) holdForSweepRepair(stream);
+			return stream.blob;
+		}
 		// In-place dangling-reference repair (#699): this record is an identity-tie duplicate and
 		// `repairTarget` is the stored record's damaged blob — stream the re-delivered bytes INTO its
 		// existing fileId instead of minting a fresh one the tie-skipped record would never reference.
@@ -13420,6 +13438,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						// A repair_blob_data fetch is outside the stream: it must not hold this link's cursor, charge its
 						// gap budget, withhold its markers or count against its copy (harper-pro#684).
 						logger.warn?.(connectionId, `Blob repair fetch of ${blobId} for record ${id} failed`, err);
+						stream.sweepFailed = true;
 						if (!inPlaceRepairedBlobs.has(localBlob)) deleteBlob(localBlob);
 						return;
 					}
@@ -13606,7 +13625,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					flushDurableCopyCursor();
 				});
 			if (sweepDelivery) {
-				if (repairingInPlace) inPlaceRepairSettled.set(localBlob, tracked);
+				if (repairingInPlace) {
+					inPlaceRepairSettled.set(localBlob, tracked);
+					stream.sweepSettled = tracked;
+				}
 			} else {
 				(tracked as any).blobId = blobId;
 				outstandingBlobsToFinish.push(tracked);
@@ -14794,7 +14816,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					tableId,
 					key: request.id,
 					table: request.table,
-					repair: request.blobRepairOnly ? request : undefined,
+					repair: request.blobRepairOnly && request.repairTargets ? request : undefined,
 					resolve(entry) {
 						const { table, entry: existingEntry, blobRepairOnly } = request;
 						// we can immediately resolve this because the data is available.

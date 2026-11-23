@@ -70,7 +70,14 @@ export async function repairBlobs(
 
 		// The peer's bytes must land in the file the stored record references, not a fresh one it never would
 		// (harper-pro#684). Same pairing rule as a re-delivered copy frame (#699): one damaged blob per row.
-		const stored = await table.primaryStore.getEntry(recordId);
+		let stored: any;
+		try {
+			stored = await table.primaryStore.getEntry(recordId);
+		} catch (error) {
+			failed++;
+			logger.warn?.('Could not read record', recordId, 'in', tableName, 'for blob repair', error);
+			continue;
+		}
 		const declines: Record<string, number> = {};
 		const repairTargets = stored
 			? await collectBlobRepairTargets(
@@ -88,6 +95,7 @@ export async function repairBlobs(
 			stored && (stored.nodeId ? getNodeNameForId(table.auditStore, stored.nodeId, true) : server.hostname);
 		if (!repairTargets || repairOrigin == null) {
 			if (!stored || declines.healthy) continue; // deleted or healed since the scan
+			if (repairTargets) declines['origin-unnamed'] = 1;
 			failed++;
 			logger.warn?.('Cannot repair blob in place for record', recordId, 'in', tableName, declines);
 			continue;
@@ -177,18 +185,23 @@ onMessageByType(REPAIR_REQUEST, async (message) => {
 		const result = await repairBlobs(message.database);
 		parentPort?.postMessage({ type: REPAIR_RESULT, requestId: message.requestId, result });
 	} catch (error) {
-		const reply = {
-			type: REPAIR_RESULT,
-			requestId: message.requestId,
-			error: (error as Error)?.message ?? String(error),
-		};
-		parentPort?.postMessage(reply);
+		try {
+			const reply = {
+				type: REPAIR_RESULT,
+				requestId: message.requestId,
+				error: (error as Error)?.message ?? String(error),
+			};
+			parentPort?.postMessage(reply);
+		} catch (postError) {
+			logger.error?.('Could not report blob repair failure for', message.database, error, postError);
+		}
 	}
 });
 
 export function repairOnWorker(worker: any, dbName: string): Promise<RepairResult> {
 	// A worker that exited while an earlier pass ran will never emit 'exit' again or answer.
-	if (worker.threadId === -1) return Promise.reject(new Error(`worker exited before blob repair of ${dbName}`));
+	const { threadId } = worker;
+	if (threadId === -1) return Promise.reject(new Error(`worker exited before blob repair of ${dbName}`));
 	const requestId = nextRepairRequestId++;
 	return new Promise((resolve, reject) => {
 		const settle = (outcome: () => void) => {
@@ -196,8 +209,7 @@ export function repairOnWorker(worker: any, dbName: string): Promise<RepairResul
 			worker.off('exit', onExit);
 			outcome();
 		};
-		const onExit = () =>
-			settle(() => reject(new Error(`worker ${worker.threadId} exited during blob repair of ${dbName}`)));
+		const onExit = () => settle(() => reject(new Error(`worker ${threadId} exited during blob repair of ${dbName}`)));
 		worker.once('exit', onExit);
 		repairResolvers.set(requestId, {
 			resolve: (result) => settle(() => resolve(result)),
@@ -220,29 +232,33 @@ export async function repairBlobsWhereConnected(
 		runOnWorker?: (worker: any, dbName: string) => Promise<RepairResult>;
 	} = {}
 ): Promise<RepairResult & { workersFailed?: number }> {
-	const owners = (deps.owners ?? subscriptionOwnersOfDatabase)(dbName);
-	if (!owners.length) return (deps.runLocal ?? repairBlobs)(dbName);
+	const owners = deps.owners ?? subscriptionOwnersOfDatabase;
+	if (!owners(dbName).length) return (deps.runLocal ?? repairBlobs)(dbName);
 	const runOnWorker = deps.runOnWorker ?? repairOnWorker;
 	let checked = 0;
 	let repaired = 0;
 	let failed = 0;
 	let noConnection = 0;
 	let workersFailed = 0;
-	for (const worker of owners) {
+	// Re-read before each pass: a worker restarted mid-sweep hands its subscriptions to a new one.
+	const swept = new Set<any>();
+	for (let worker; (worker = owners(dbName).find((owner) => !swept.has(owner)));) {
+		swept.add(worker);
+		const { threadId } = worker;
 		try {
 			const result = await runOnWorker(worker, dbName);
 			checked = Math.max(checked, result.checked);
 			repaired += result.repaired;
 			// A pass that stopped for want of a connection did not try the rest.
-			if (!result.noConnection) failed = result.failed;
+			failed = result.noConnection ? Math.max(failed - result.repaired, result.failed) : result.failed;
 			noConnection += result.noConnection;
 		} catch (error) {
 			workersFailed++;
-			logger.error?.('Blob repair failed on worker', worker.threadId, 'for', dbName, error);
+			logger.error?.('Blob repair failed on worker', threadId, 'for', dbName, error);
 		}
 	}
 	const total = { checked, repaired, failed, noConnection, workersFailed };
-	logger.warn?.('Blob repair finished for', dbName, 'on', owners.length, 'worker(s)', total);
+	logger.warn?.('Blob repair finished for', dbName, 'on', swept.size, 'worker(s)', total);
 	return total;
 }
 
