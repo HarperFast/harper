@@ -71,8 +71,12 @@ export async function repairBlobs(
 		// The peer's bytes must land in the file the stored record references, not a fresh one it never would
 		// (harper-pro#684). Same pairing rule as a re-delivered copy frame (#699): one damaged blob per row.
 		let stored: any;
+		let repairOrigin: string | undefined;
 		try {
 			stored = await table.primaryStore.getEntry(recordId);
+			// Names, not ids: the peer numbers nodes its own way, and names its own writes `server.hostname`.
+			repairOrigin =
+				stored && (stored.nodeId ? getNodeNameForId(table.auditStore, stored.nodeId, true) : server.hostname);
 		} catch (error) {
 			failed++;
 			logger.warn?.('Could not read record', recordId, 'in', tableName, 'for blob repair', error);
@@ -90,9 +94,6 @@ export async function repairBlobs(
 					stored
 				)
 			: null;
-		// Names, not ids: the peer numbers nodes its own way, and names its own writes `server.hostname`.
-		const repairOrigin =
-			stored && (stored.nodeId ? getNodeNameForId(table.auditStore, stored.nodeId, true) : server.hostname);
 		if (!repairTargets || repairOrigin == null) {
 			if (!stored || declines.healthy) continue; // deleted or healed since the scan
 			if (repairTargets) declines['origin-unnamed'] = 1;
@@ -176,7 +177,7 @@ onMessageByType(REPAIR_RESULT, (message) => {
 	const pending = repairResolvers.get(message.requestId);
 	if (!pending) return;
 	repairResolvers.delete(message.requestId);
-	if (message.error) pending.reject(new Error(message.error));
+	if (message.error !== undefined) pending.reject(new Error(message.error || 'blob repair failed on the worker'));
 	else pending.resolve(message.result);
 });
 

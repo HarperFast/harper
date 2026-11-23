@@ -90,7 +90,16 @@ describe('repairBlobsWhereConnected (harper-pro#684)', () => {
 		assert.deepEqual(order, [1, 3]);
 	});
 
-	it('keeps the failed count of the last pass that ran to the end', async () => {
+	it('keeps earlier failures that a pass stopped for want of a connection did not retry', async () => {
+		const passes = [result(10, 2), { checked: 1, repaired: 0, failed: 0, noConnection: 1 }];
+		const total = await repairBlobsWhereConnected('data', {
+			owners: () => twoWorkers,
+			runOnWorker: async () => passes.shift(),
+		});
+		assert.deepEqual(total, { checked: 10, repaired: 2, failed: 8, noConnection: 1, workersFailed: 0 });
+	});
+
+	it('takes what a stopped pass repaired off the earlier failures', async () => {
 		const passes = [result(10, 2), { checked: 5, repaired: 4, failed: 0, noConnection: 1 }];
 		const total = await repairBlobsWhereConnected('data', {
 			owners: () => twoWorkers,

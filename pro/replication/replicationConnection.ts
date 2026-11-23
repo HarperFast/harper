@@ -2452,7 +2452,6 @@ export function describeBlobGapEscalation(
 	);
 }
 
-// Origin by name, since peers number nodes differently.
 export function sweepRepairTargets(
 	answer: { version?: number; originNode?: string },
 	repair: { repairTargets?: any[]; repairVersion?: number; repairOrigin?: string }
@@ -9677,10 +9676,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							reject(
 								new Error(`No usable structure for table id ${tableId}; the peer's generation of the table was refused`)
 							);
-						} else if (entry && repair && !inPlaceTargets) {
-							if (entry.value)
-								discardRecordBlobs({ getBinaryValue: () => entry.value, recordId: key } as any, tableDecoders[tableId]);
-							resolve(undefined);
 						} else if (entry) {
 							let blobsToDelete: any[];
 							let repairIndex = 0;
@@ -13302,8 +13297,41 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			}
 			const index = outstandingBlobsToFinish.indexOf(held);
 			if (index > -1) outstandingBlobsToFinish.splice(index, 1);
+			drainSettledBlob();
 		});
 		outstandingBlobsToFinish.push(held);
+	}
+	// Runs after an outstanding blob leaves `outstandingBlobsToFinish`.
+	function drainSettledBlob() {
+		if (copyCompleteReceived) noteCopyFinalizeProgress();
+		// Advance the durable watermark when the LAST in-flight blob settles without a held gap. The
+		// splice above runs first so the length check sees the post-removal count. A local/transient
+		// save FAILURE set `hasBlobGap` in the `.catch` (which runs before this `.finally`), so the
+		// `!hasBlobGap` guard keeps the watermark pinned until a reconnect re-streams it. A clean drain
+		// — OR an unrecoverable source-missing blob that was skipped (which intentionally leaves
+		// `hasBlobGap` unset, see the `.catch`) — lets the watermark catch up to the highest committed
+		// sequence, which the next end_txn/sequence-update persists as the resume cursor.
+		if (outstandingBlobsToFinish.length === 0 && !hasBlobGap) {
+			advanceDurableWatermark();
+			// The last in-flight blob is now durable. Any resume-cursor update we sent earlier while it
+			// was outstanding was clamped to the pre-drain watermark (cursorBlockedByBlob() at the
+			// REMOTE_SEQUENCE_UPDATE / SEQUENCE_ID_UPDATE sites). Re-emit an end_txn at the now-durable
+			// received sequence so core persists the advance. Without this, a copy that completes and
+			// then goes quiescent — no later sequence-update to carry the clamp forward — would leave the
+			// persisted resume cursor below copyStartTime and force a needless base copy on restart (#426).
+			// Safe: at drain with no gap, every received record (incl. blobs) through lastSequenceIdReceived
+			// is durable, and core applies this end_txn after the records already enqueued ahead of it, so
+			// the cursor never advances past an uncommitted/undurable point. max() keeps it monotonic.
+			if (frameOpen) drainEndTxnDeferred = true;
+			else
+				tableSubscriptionToReplicator.send(
+					seqUpdateEndTxn(Math.max(lastSequenceIdReceived ?? 0, lastDurableSequenceId), undefined, true)
+				);
+		}
+		// In copy mode, the last blob draining is also what makes the staged key-based copy cursor
+		// durable: persist it (and finish the copy if COPY_COMPLETE already arrived). No-op outside
+		// copy mode or while blobs/gaps remain. This is the copy analog of the watermark advance above.
+		flushDurableCopyCursor();
 	}
 	function receiveBlobs(
 		remoteBlob: Blob,
@@ -13318,11 +13346,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		const blobId = getFileId(remoteBlob);
 		const transferId = getBlobTransferId(remoteBlob);
 		const streamKey = getBlobTransferKey(blobId, transferId);
-		if (sweepDelivery && (!repairTarget || blobsInFlight.get(streamKey)?.connectedToBlob)) {
-			// Nothing of the sweep's to write, or a live delivery already owns these bytes.
-			discardIncomingBlobStream(remoteBlob);
-			return remoteBlob;
-		}
+		// A live delivery already owns these bytes.
+		if (sweepDelivery && blobsInFlight.get(streamKey)?.connectedToBlob) return blobsInFlight.get(streamKey).blob;
 		// A record that IS being applied always outranks a tombstone for the same transfer. A matching
 		// file id alone is insufficient: adjacent copy records can share an id while requiring distinct
 		// transfers, and clearing either one's tombstone would route the other record's chunks incorrectly.
@@ -13594,35 +13619,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					copyWatermark.settleBlob(copyFrameIndex, copyBlobGapped);
 					const index = outstandingBlobsToFinish.indexOf(tracked);
 					if (index > -1) outstandingBlobsToFinish.splice(index, 1);
-					if (copyCompleteReceived) noteCopyFinalizeProgress();
-					// Advance the durable watermark when the LAST in-flight blob settles without a held gap. The
-					// splice above runs first so the length check sees the post-removal count. A local/transient
-					// save FAILURE set `hasBlobGap` in the `.catch` (which runs before this `.finally`), so the
-					// `!hasBlobGap` guard keeps the watermark pinned until a reconnect re-streams it. A clean drain
-					// — OR an unrecoverable source-missing blob that was skipped (which intentionally leaves
-					// `hasBlobGap` unset, see the `.catch`) — lets the watermark catch up to the highest committed
-					// sequence, which the next end_txn/sequence-update persists as the resume cursor.
-					if (outstandingBlobsToFinish.length === 0 && !hasBlobGap) {
-						advanceDurableWatermark();
-						// The last in-flight blob is now durable. Any resume-cursor update we sent earlier while it
-						// was outstanding was clamped to the pre-drain watermark (cursorBlockedByBlob() at the
-						// REMOTE_SEQUENCE_UPDATE / SEQUENCE_ID_UPDATE sites). Re-emit an end_txn at the now-durable
-						// received sequence so core persists the advance. Without this, a copy that completes and
-						// then goes quiescent — no later sequence-update to carry the clamp forward — would leave the
-						// persisted resume cursor below copyStartTime and force a needless base copy on restart (#426).
-						// Safe: at drain with no gap, every received record (incl. blobs) through lastSequenceIdReceived
-						// is durable, and core applies this end_txn after the records already enqueued ahead of it, so
-						// the cursor never advances past an uncommitted/undurable point. max() keeps it monotonic.
-						if (frameOpen) drainEndTxnDeferred = true;
-						else
-							tableSubscriptionToReplicator.send(
-								seqUpdateEndTxn(Math.max(lastSequenceIdReceived ?? 0, lastDurableSequenceId), undefined, true)
-							);
-					}
-					// In copy mode, the last blob draining is also what makes the staged key-based copy cursor
-					// durable: persist it (and finish the copy if COPY_COMPLETE already arrived). No-op outside
-					// copy mode or while blobs/gaps remain. This is the copy analog of the watermark advance above.
-					flushDurableCopyCursor();
+					drainSettledBlob();
 				});
 			if (sweepDelivery) {
 				if (repairingInPlace) {
@@ -14818,10 +14815,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					table: request.table,
 					repair: request.blobRepairOnly && request.repairTargets ? request : undefined,
 					resolve(entry) {
-						const { table, entry: existingEntry, blobRepairOnly } = request;
+						const { table, entry: existingEntry, blobRepairOnly, repairTargets } = request;
 						// we can immediately resolve this because the data is available.
 						resolve(entry);
-						if (blobRepairOnly || !entry) return Promise.resolve(Boolean(blobRepairOnly));
+						// Not kept for a sweep: the cleanup spares the stored row's own (in-place) file and removes the rest.
+						if (blobRepairOnly || !entry) return Promise.resolve(Boolean(blobRepairOnly) && !repairTargets);
 						return new Promise<boolean>((kept) => kept(table._storeReplica(existingEntry, entry))).catch((error) => {
 							logger.warn?.(connectionId, 'Could not keep a replica of', request.id, 'from', remoteNodeName, error);
 							return false;
