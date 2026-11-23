@@ -2458,11 +2458,10 @@ export function describeBlobGapEscalation(
  */
 export function sweepRepairTargets(
 	answer: { version?: number; originNode?: string },
-	repairTargets: any[] | undefined,
-	repairVersion: number | undefined,
-	repairOrigin: string | undefined
+	repair: { repairTargets?: any[]; repairVersion?: number; repairOrigin?: string }
 ): any[] | undefined {
-	if (!repairTargets || repairVersion === undefined || repairOrigin === undefined) return undefined;
+	const { repairTargets, repairVersion, repairOrigin } = repair;
+	if (!repairTargets || repairVersion == null || repairOrigin == null) return undefined;
 	return answer.version === repairVersion && answer.originNode === repairOrigin ? repairTargets : undefined;
 }
 
@@ -9669,18 +9668,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					}
 					case GET_RECORD_RESPONSE: {
 						// this is a response to a record request, we need to resolve the promise
-						const {
-							resolve,
-							reject,
-							tableId,
-							key,
-							table: requestedTable,
-							blobRepairOnly,
-							repairTargets,
-							repairVersion,
-							repairOrigin,
-						} = awaitingResponse.get(message[1]);
+						const { resolve, reject, tableId, key, table: requestedTable, repair } = awaitingResponse.get(message[1]);
 						const entry = message[2];
+						const inPlaceTargets = repair && entry && sweepRepairTargets(entry, repair);
 						if (entry?.error) reject(new Error(entry.error));
 						else if (entry && (!tableDecoders[tableId]?.decoder || peerGenerationRefused(tableDecoders[tableId]))) {
 							if (tableDecoders[tableId]?.decoder && entry.value)
@@ -9688,9 +9678,13 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							reject(
 								new Error(`No usable structure for table id ${tableId}; the peer's generation of the table was refused`)
 							);
+						} else if (entry && repair && !inPlaceTargets) {
+							// Not the stored record's identity: its bytes are of no use to the sweep.
+							if (entry.value)
+								discardRecordBlobs({ getBinaryValue: () => entry.value, recordId: key } as any, tableDecoders[tableId]);
+							resolve(undefined);
 						} else if (entry) {
 							let blobsToDelete: any[];
-							const inPlaceTargets = sweepRepairTargets(entry, repairTargets, repairVersion, repairOrigin);
 							let repairIndex = 0;
 							decodeBlobsWithWrites(
 								() => {
@@ -9726,7 +9720,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 										inPlaceTargets?.[repairIndex++],
 										tableDecoders[tableId]?.name,
 										undefined,
-										blobRepairOnly
+										repair !== undefined
 									);
 									// track the blobs that were written in case we need to delete them if the record is not kept as a replica
 									if (!blobsToDelete) blobsToDelete = [];
@@ -13423,8 +13417,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					// down here. Classify the failure to decide whether the resume cursor holds or advances.
 					saveFailed = true;
 					if (sweepDelivery) {
-						// A repair_blob_data fetch is outside the stream: its failure must not hold this link's cursor,
-						// charge its gap budget or withhold its markers (harper-pro#684).
+						// A repair_blob_data fetch is outside the stream: it must not hold this link's cursor, charge its
+						// gap budget, withhold its markers or count against its copy (harper-pro#684).
 						logger.warn?.(connectionId, `Blob repair fetch of ${blobId} for record ${id} failed`, err);
 						if (!inPlaceRepairedBlobs.has(localBlob)) deleteBlob(localBlob);
 						return;
@@ -13549,7 +13543,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					}
 				})
 				.finally(() => {
-					if (saveFailed && !copyBlobGapped && copyCertification && !sweepDelivery) {
+					if (sweepDelivery) {
+						unregisterBlobReceiveInFlight(blobId, auditStore?.rootStore);
+						return;
+					}
+					if (saveFailed && !copyBlobGapped && copyCertification) {
 						try {
 							const table = getDatabases()[databaseName]?.[tableName];
 							if (
@@ -13607,9 +13605,12 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					// copy mode or while blobs/gaps remain. This is the copy analog of the watermark advance above.
 					flushDurableCopyCursor();
 				});
-			(tracked as any).blobId = blobId;
-			outstandingBlobsToFinish.push(tracked);
-			if (repairingInPlace && sweepDelivery) inPlaceRepairSettled.set(localBlob, tracked);
+			if (sweepDelivery) {
+				if (repairingInPlace) inPlaceRepairSettled.set(localBlob, tracked);
+			} else {
+				(tracked as any).blobId = blobId;
+				outstandingBlobsToFinish.push(tracked);
+			}
 		}
 		return localBlob;
 	}
@@ -14793,10 +14794,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					tableId,
 					key: request.id,
 					table: request.table,
-					blobRepairOnly: request.blobRepairOnly,
-					repairTargets: request.repairTargets,
-					repairVersion: request.repairVersion,
-					repairOrigin: request.repairOrigin,
+					repair: request.blobRepairOnly ? request : undefined,
 					resolve(entry) {
 						const { table, entry: existingEntry, blobRepairOnly } = request;
 						// we can immediately resolve this because the data is available.

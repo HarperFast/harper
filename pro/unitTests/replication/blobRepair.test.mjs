@@ -73,6 +73,15 @@ describe('repairBlobsWhereConnected (harper-pro#684)', () => {
 		});
 		assert.deepEqual(total, { checked: 5, repaired: 2, failed: 2, noConnection: 0, workersFailed: 0 });
 	});
+
+	it('keeps the failed count of the last pass that ran to the end', async () => {
+		const passes = [result(10, 2), { checked: 1, repaired: 0, failed: 0, noConnection: 1 }];
+		const total = await repairBlobsWhereConnected('data', {
+			owners: () => [{ threadId: 1 }, { threadId: 2 }],
+			runOnWorker: async () => passes.shift(),
+		});
+		assert.deepEqual(total, { checked: 10, repaired: 2, failed: 8, noConnection: 1, workersFailed: 0 });
+	});
 });
 
 describe('repairOnWorker (harper-pro#684)', () => {
@@ -133,17 +142,47 @@ describe('sweepRepairTargets (harper-pro#684)', () => {
 	const targets = [{ stored: true }];
 
 	it('streams into the stored file only for the same version from the same origin', () => {
-		assert.equal(sweepRepairTargets({ version: 5, originNode: 'a' }, targets, 5, 'a'), targets);
+		assert.equal(
+			sweepRepairTargets(
+				{ version: 5, originNode: 'a' },
+				{ repairTargets: targets, repairVersion: 5, repairOrigin: 'a' }
+			),
+			targets
+		);
 	});
 
 	it('saves fresh for another version or another origin at the same version', () => {
-		assert.equal(sweepRepairTargets({ version: 6, originNode: 'a' }, targets, 5, 'a'), undefined);
-		assert.equal(sweepRepairTargets({ version: 5, originNode: 'b' }, targets, 5, 'a'), undefined);
+		assert.equal(
+			sweepRepairTargets(
+				{ version: 6, originNode: 'a' },
+				{ repairTargets: targets, repairVersion: 5, repairOrigin: 'a' }
+			),
+			undefined
+		);
+		assert.equal(
+			sweepRepairTargets(
+				{ version: 5, originNode: 'b' },
+				{ repairTargets: targets, repairVersion: 5, repairOrigin: 'a' }
+			),
+			undefined
+		);
 	});
 
 	it('fails closed when either side of the tie is unknown', () => {
-		assert.equal(sweepRepairTargets({ version: undefined, originNode: 'a' }, targets, undefined, 'a'), undefined);
-		assert.equal(sweepRepairTargets({ version: 5, originNode: undefined }, targets, 5, undefined), undefined);
-		assert.equal(sweepRepairTargets({ version: 5, originNode: 'a' }, undefined, 5, 'a'), undefined);
+		assert.equal(
+			sweepRepairTargets({ version: undefined, originNode: 'a' }, { repairTargets: targets, repairOrigin: 'a' }),
+			undefined
+		);
+		assert.equal(
+			sweepRepairTargets(
+				{ version: 5, originNode: null },
+				{ repairTargets: targets, repairVersion: 5, repairOrigin: null }
+			),
+			undefined
+		);
+		assert.equal(
+			sweepRepairTargets({ version: 5, originNode: 'a' }, { repairVersion: 5, repairOrigin: 'a' }),
+			undefined
+		);
 	});
 });

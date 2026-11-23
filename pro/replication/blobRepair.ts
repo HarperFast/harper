@@ -83,9 +83,10 @@ export async function repairBlobs(
 					stored
 				)
 			: null;
-		// Names, not ids: the peer numbers nodes its own way.
-		const repairOrigin = stored && getNodeNameForId(table.auditStore, stored.nodeId ?? 0, true);
-		if (!repairTargets || repairOrigin === undefined) {
+		// Names, not ids: the peer numbers nodes its own way, and names its own writes `server.hostname`.
+		const repairOrigin =
+			stored && (stored.nodeId ? getNodeNameForId(table.auditStore, stored.nodeId, true) : server.hostname);
+		if (!repairTargets || repairOrigin == null) {
 			if (!stored || declines.healthy) continue; // deleted or healed since the scan
 			failed++;
 			logger.warn?.('Cannot repair blob in place for record', recordId, 'in', tableName, declines);
@@ -172,13 +173,17 @@ onMessageByType(REPAIR_RESULT, (message) => {
 });
 
 onMessageByType(REPAIR_REQUEST, async (message) => {
-	let reply: { result?: RepairResult; error?: string };
 	try {
-		reply = { result: await repairBlobs(message.database) };
+		const result = await repairBlobs(message.database);
+		parentPort?.postMessage({ type: REPAIR_RESULT, requestId: message.requestId, result });
 	} catch (error) {
-		reply = { error: (error as Error)?.message ?? String(error) };
+		const reply = {
+			type: REPAIR_RESULT,
+			requestId: message.requestId,
+			error: (error as Error)?.message ?? String(error),
+		};
+		parentPort?.postMessage(reply);
 	}
-	parentPort?.postMessage({ type: REPAIR_RESULT, requestId: message.requestId, ...reply });
 });
 
 export function repairOnWorker(worker: any, dbName: string): Promise<RepairResult> {
@@ -206,14 +211,7 @@ export function repairOnWorker(worker: any, dbName: string): Promise<RepairResul
 	});
 }
 
-/**
- * The operation executes on the main thread, but each (peer, database) subscription connection lives on the
- * worker that owns it, and one database's peers can be spread over several workers (harper-pro#684). Each
- * owning worker sweeps in turn: one at a time, so two threads never repair the same record's blob. With no
- * owning worker (single-thread mode) the sweep runs here.
- *
- * `failed` is the last completed pass's: the records no earlier pass repaired either.
- */
+// One owning worker at a time, so two threads never repair the same record's blob (harper-pro#684).
 export async function repairBlobsWhereConnected(
 	dbName: string,
 	deps: {
@@ -235,7 +233,8 @@ export async function repairBlobsWhereConnected(
 			const result = await runOnWorker(worker, dbName);
 			checked = Math.max(checked, result.checked);
 			repaired += result.repaired;
-			failed = result.failed;
+			// A pass that stopped for want of a connection did not try the rest.
+			if (!result.noConnection) failed = result.failed;
 			noConnection += result.noConnection;
 		} catch (error) {
 			workersFailed++;
@@ -247,7 +246,6 @@ export async function repairBlobsWhereConnected(
 	return total;
 }
 
-/** Starts a sweep unless one is already running for `dbName`; the sweep can take hours. */
 export function startBlobRepair(
 	dbName: string,
 	run: (dbName: string) => Promise<unknown> = repairBlobsWhereConnected
