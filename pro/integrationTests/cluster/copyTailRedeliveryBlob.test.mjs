@@ -1,24 +1,9 @@
 /**
- * A base copy's post-walk tail must not replace a blob the walk already copied (harper-pro#936).
+ * A base copy's post-walk tail must not save again a blob row the walk already copied (harper-pro#936).
  *
- * Since harper-pro#878 the leader anchors a copy at its last committed log key and, after the walk, replays
- * its log in append order from there. A transaction created before that key but committed after it is
- * appended after it, so the tail re-delivers it as an ordinary frame even though the walk already copied
- * the row it wrote. Without an identity-tie decision on that frame the receiver decodes it, mints a fresh
- * blob save, and core can re-point the row at it. If that save fails once the copy has finalized, nothing
- * re-sends it, since resume is by key and the entry's key is below it, and the row answers 503 for good.
- *
- * Setup: A writes one record in a transaction held open (the fixture's HeldLocationWrite) while every other
- * record is seeded and committed, then releases it, so A's log ends with a lower-keyed entry appended after the
- * highest key. B joins (add_node → base copy A→B) with every blob save held in flight
- * (HARPER_TEST_BLOB_SLOW_MS) and the held record's second fresh save scheduled to fail
- * (HARPER_TEST_BLOB_FAIL_SAVES): the walk's save is its first, a re-delivery's would be its second.
- *
- * Oracles:
- *  1. The tail did re-deliver the held record and B skipped it as an identity tie (trace line).
- *  2. B never started a second fresh save of it, so no fault was injected.
- *  3. The copy converges and every record serves its exact payload, the held one included, and still does
- *     after the copy has had time to finalize.
+ * A writes one record in a transaction held open while every other record commits, so A's log appends that
+ * lower-keyed entry after its highest key and the copy's tail re-delivers it. B holds every blob save in flight
+ * and fails the held record's second fresh save, which only a re-delivery could start.
  */
 
 import { suite, test, before, after } from 'node:test';
