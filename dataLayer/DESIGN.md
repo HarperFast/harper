@@ -111,15 +111,16 @@ lock blocks a claim until it has.
   no owner, expiry or sweep. A marked `target_database` is proved this source's debris by the marker's
   `source` line (`assertTargetClaimable`), never by a pin, except a marker that predates the line
   (harper#3106). `assertRestoreTargetNotLmdb` checks for a sibling `.mdb` at admission on each restore route,
-  before any in-place or recovery exemption; an in-place RocksDB restore is admitted, and any
-  repository may claim a target whose whole replaced footprint (directory, plus blob roots when the
-  backup restores blobs) is empty. The existence check and the pin are one step under the management
-  lock. A rerun over an interrupted attempt, marked or only recorded, `immutable_source` too, carries
-  that receipt's pins (`inheritedPins`) and retires them (`superseded_pin_ids`) only once its own
-  source has proved: until then the earlier backup may be the blocked database's only recovery source,
-  and a pin dropped from the trail would re-arm the next time the target is blocked. The exception is a
-  claim that fails before it marks the target: the database is intact, so it releases its own and the
-  inherited pins (`abandonOrRelease`).
+  before any in-place or recovery exemption; `resumableReceipt` first requires an eligible restart
+  receipt for resume, so a nonexistent resume never claims a target. An in-place RocksDB restore is
+  admitted, and any repository may claim a target whose whole replaced footprint (directory, plus blob
+  roots when the backup restores blobs) is empty. The existence check and the pin are one step under
+  the management lock. A rerun over an interrupted attempt, marked or only recorded, `immutable_source`
+  too, carries that receipt's pins (`inheritedPins`) and retires them (`superseded_pin_ids`) only once
+  its own source has proved: until then the earlier backup may be the blocked database's only recovery
+  source, and a pin dropped from the trail would re-arm the next time the target is blocked. The
+  exception is a claim that fails before it marks the target: the database is intact, so it releases
+  its own and the inherited pins (`abandonOrRelease`).
 - **The restoring marker is an exclusion, not a check.** `withRestoreExclusion` holds the restore lock
   shared across the marker check and the open; `checkRestoreState` probes shared. On an unwritable root
   it degrades to the marker check and warns once.
