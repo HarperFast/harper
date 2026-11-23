@@ -9701,7 +9701,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 												} catch {
 													// the table is gone: no row of it can hold these files
 												}
-												for (const blob of blobsToDelete) if (!retained?.has(getFileId(blob))) deleteBlob(blob);
+												for (const blob of blobsToDelete)
+													if (!retained?.has(getFileId(blob)) && (!repair || sweepMintedBlobs.has(blob)))
+														deleteBlob(blob);
 											}, 60000).unref();
 										}
 									});
@@ -13414,6 +13416,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		}
 		if (!localBlob) {
 			if (sweepDelivery && !stream.blob) sweepMinted = true;
+			else if (!sweepDelivery && stream.blob) sweepMintedBlobs.delete(stream.blob); // a live record now owns it
 			// the receiver's own compression config does not apply to a stored-codec transfer (no recompress)
 			localBlob =
 				stream.blob ??
@@ -14822,7 +14825,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						const { table, entry: existingEntry, blobRepairOnly, repairTargets } = request;
 						// we can immediately resolve this because the data is available.
 						resolve(entry);
-						// Not kept for a sweep: the cleanup spares the stored row's own (in-place) file and removes the rest.
+						// Not kept for a sweep, so the fresh files it saved are cleaned up.
 						if (blobRepairOnly || !entry) return Promise.resolve(Boolean(blobRepairOnly) && !repairTargets);
 						return new Promise<boolean>((kept) => kept(table._storeReplica(existingEntry, entry))).catch((error) => {
 							logger.warn?.(connectionId, 'Could not keep a replica of', request.id, 'from', remoteNodeName, error);
