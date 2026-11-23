@@ -30,12 +30,12 @@ import {
 	DEFAULT_RESTORE_MAX_ATTEMPTS,
 	describeRestoreSource,
 	inheritedStagingDirs,
-	interruptedArchiveRestoreReceipt,
 	isStagedReceipt,
 	newRestoreReceipt,
 	readRestoreReceipt,
 	removeRestoreReceipt,
 	removeUnreadableRestoreReceipt,
+	resumableReceipt,
 	writeRestoreReceipt,
 	type RestoreReceipt,
 	type RestoreReceiptRead,
@@ -469,26 +469,6 @@ export async function requestRestartRestore(request: RestartRestoreRequest): Pro
 		receipt,
 		`Restore of database '${databaseName}' from ${describeRestoreSource(receipt)} runs at the next startup; restarting now`
 	);
-}
-
-/**
- * `archive` admits an interrupted online or offline archive restore too, which the request routes to its
- * own resume; the restart resume, under the lock, never takes one, since startup does not retry that route.
- */
-function resumableReceipt(databaseName: string, read: RestoreReceiptRead, { archive = false } = {}): RestoreReceipt {
-	if (archive && read.kind === 'valid' && interruptedArchiveRestoreReceipt(read.receipt)) return read.receipt;
-	if (
-		read.kind !== 'valid' ||
-		read.receipt.route !== 'on_restart' ||
-		read.receipt.state === 'committed' ||
-		read.receipt.record_lost
-	) {
-		throw new ClientError(
-			`Database '${databaseName}' has no restore to resume: no restart restore is pending and no archive restore was interrupted`,
-			404
-		);
-	}
-	return read.receipt;
 }
 
 /** A record that cannot be read is cancellable: removing it is what cancel is for. */
