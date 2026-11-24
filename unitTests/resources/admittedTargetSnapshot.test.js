@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('node:assert');
-const { admittedTargetSnapshot, cloneRequestTarget } = require('#src/resources/Resource');
+const { admittedTargetSnapshot, admissionKey, cloneRequestTarget } = require('#src/resources/Resource');
 const { RequestTarget } = require('#src/resources/RequestTarget');
 
 function target(path, properties = {}) {
@@ -96,20 +96,59 @@ describe('admittedTargetSnapshot', () => {
 		assert.strictEqual(aliased.limit, aliased.offset, 'the copy keeps the alias');
 	});
 
-	it('gives an oversized, deeply nested or string-conditioned target a clone of its own, without throwing', () => {
+	it('gives an oversized, deeply nested, resumed or string-conditioned target a clone of its own, without throwing', () => {
 		let nested = {};
 		for (let depth = 0; depth < 2000; depth++) nested = { a: nested };
 		const unshareable = [
 			() => target('/large', { limit: 'x'.repeat(100_000) }),
+			() => target('/large', { ['k'.repeat(100_000)]: 1 }),
+			() => target(`/large?a=${'x'.repeat(100_000)}`),
 			() => target('/large', { conditions: nested }),
 			// someRelationshipPath replaces it with an array, which a frozen snapshot would refuse
 			() => target('/large', { conditions: 'abc' }),
+			() => target('/resumed', { startTime: 1 }),
+			() => target('/resumed', { resume: { key: 1 } }),
 		];
 		for (const make of unshareable) {
 			const first = admittedTargetSnapshot(make());
 			assert.notStrictEqual(admittedTargetSnapshot(make()), first);
 			assert.ok(!Object.isFrozen(first));
 		}
+	});
+
+	// equal keys must mean equal copies, or one subscription's recheck would run against another's target
+	it('gives two targets one key only when cloneRequestTarget copies them alike', () => {
+		const tagged = Symbol('tag');
+		const nearMisses = [
+			[target('/pair?a=1'), target('/pair?a=2')],
+			[target('/pair'), Object.assign(target('/pair'), { [tagged]: 1 })],
+			[target('/pair'), Object.defineProperty(target('/pair'), 'hidden', { value: 1, enumerable: false })],
+			[target('/pair', { sparse: new Array(3) }), target('/pair', { sparse: [] })],
+			[target('/pair', { list: [1] }), target('/pair', { list: Object.assign([1], { extra: true }) })],
+			[target('/pair', { list: [1, 2] }), target('/pair', { list: { 0: 1, 1: 2 } })],
+			[target('/pair', { bare: {} }), target('/pair', { bare: Object.create(null) })],
+			[target('/pair', { value: 0 }), target('/pair', { value: -0 })],
+			[target('/pair', { value: 1 }), target('/pair', { value: 1n })],
+			[target('/pair', { value: NaN }), target('/pair', { value: NaN })],
+			[target('/pair', { value: undefined }), target('/pair')],
+			[target('/pair', { a: 1, b: 2 }), target('/pair', { b: 2, a: 1 })],
+			[target('/pair', { a: 'x,"b":n1' }), target('/pair', { a: 'x', b: 1 })],
+			[target('/pair', { checkPermission: true }), target('/pair')],
+			[target('/pair/'), target('/pair')],
+			[target('/pair'), Object.assign(Object.create(null), { id: 'pair' })],
+		];
+		let shared = 0;
+		for (const [first, second] of nearMisses) {
+			const keys = [admissionKey(first), admissionKey(second)];
+			assert.ok(keys[0] !== undefined && keys[1] !== undefined, `${keys} should both be keyed`);
+			if (keys[0] !== keys[1]) continue;
+			shared++;
+			const copies = [cloneRequestTarget(first), cloneRequestTarget(second)];
+			assert.deepStrictEqual(copies[0], copies[1], `one key, ${keys[0]}, for two different copies`);
+			assert.strictEqual(copies[0].toString(), copies[1].toString());
+		}
+		// symbol and non-enumerable properties, holes, NaN and checkPermission are not copied apart
+		assert.strictEqual(shared, 5);
 	});
 
 	it('copies a shared target as cloneRequestTarget would', () => {
@@ -141,10 +180,10 @@ describe('admittedTargetSnapshot', () => {
 	it('keeps only the most recently admitted targets', () => {
 		const hot = admittedTargetSnapshot(target('/hot'));
 		const first = admittedTargetSnapshot(target('/cold-0'));
-		for (let index = 1; index < 300; index++) {
+		for (let index = 1; index < 1100; index++) {
 			admittedTargetSnapshot(target(`/cold-${index}`));
 			// a target admitted again stays shared
-			if (index % 100 === 0) assert.strictEqual(admittedTargetSnapshot(target('/hot')), hot);
+			if (index % 500 === 0) assert.strictEqual(admittedTargetSnapshot(target('/hot')), hot);
 		}
 		assert.strictEqual(admittedTargetSnapshot(target('/hot')), hot);
 		const readmitted = admittedTargetSnapshot(target('/cold-0'));

@@ -152,7 +152,7 @@ describe('Benchmark: live subscription re-authorization at scale', function () {
 		}
 		await testUtils.seedUsers(users);
 
-		// the garbage seeding the users left would otherwise be counted against the subscriptions
+		// garbage left by seeding the users would otherwise be freed during registration, hiding subscription heap
 		global.gc();
 		const heapBefore = process.memoryUsage().heapUsed;
 		const registrationStart = performance.now();

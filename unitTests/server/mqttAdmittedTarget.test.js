@@ -8,7 +8,6 @@ require('#src/server/serverHelpers/serverUtilities');
 
 const userNamed = (username) => ({ username, role: { permission: { super_user: true } } });
 
-// Re-authorization keeps the target each subscription was admitted with; an MQTT fan-out admits the same one many times.
 describe('MQTT subscriptions keeping their admitted target', function () {
 	this.timeout(30_000);
 	before(() => {
