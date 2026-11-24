@@ -1051,7 +1051,12 @@ function transactional(
 			const runAction = (data: any) => {
 				// Capture the complete target after the initial allowRead has narrowed it, but before
 				// subscribe/connect implementations can mutate it. Every later recheck gets a fresh clone.
-				const admittedTarget = isSubscribeAction ? admittedTargetSnapshot(query) : undefined;
+				// A principal that is never rechecked keeps its target out of the shared cache.
+				const admittedTarget = isSubscribeAction
+					? isReauthorized(context?.user)
+						? admittedTargetSnapshot(query)
+						: cloneRequestTarget(query)
+					: undefined;
 				// getResource creates a fresh receiver for this dispatch. Marking that receiver, rather
 				// than caller-owned target identity, preserves the static (target, message) signature when
 				// an override copies the target or delegates asynchronously after its own return settles.
@@ -1186,7 +1191,6 @@ export function cloneRequestTarget(source: any): RequestTarget {
 // frozen: a recheck clones it (readEvaluator) and _referencesRelationship only reads it. The cache is bounded
 // rather than weak, so a workload of distinct targets keeps no more per subscription than one snapshot.
 const sharedSnapshots = new Map<string, RequestTarget>();
-// a hit on the newest entry has nothing to reorder
 let newestSnapshotKey: string | undefined;
 // beyond this many targets subscribed in a cycle, a least-recently-used cache would never hit
 const MAX_SHARED_SNAPSHOTS = 1024;
@@ -1363,6 +1367,12 @@ function isLatched(admission: object | undefined, context: any): boolean {
 const resolveUser = (_scope: unknown, username: string) =>
 	securityUser!.findAndValidateUser(username, undefined, false);
 
+// Internal watchers and replication have no user principal, and no record backs the local principal — nothing to
+// re-authorize.
+function isReauthorized(user: any): boolean {
+	return Boolean(user?.username) && !userRuntimeModule.isLocalPrincipal(user);
+}
+
 /** Returns `subscription`, or a promise of it once a principal stale at admission has been rechecked. */
 function registerLiveSubscriptionForContext(
 	subscription: any,
@@ -1374,9 +1384,7 @@ function registerLiveSubscriptionForContext(
 	const user: any = context?.user;
 	const username = user?.username;
 	securityUser ??= userRuntimeModule;
-	// Internal watchers and replication have no user principal, and no record backs the local
-	// principal — nothing to re-authorize.
-	if (!username || securityUser!.isLocalPrincipal(user)) return subscription;
+	if (!isReauthorized(user)) return subscription;
 	// no subscription, or one already closed (a refused resume): nothing will be delivered to revoke
 	if (!subscription || typeof subscription !== 'object' || subscription.closed) return subscription;
 	const {
