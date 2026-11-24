@@ -359,6 +359,13 @@ Options (all optional; prefer setting these via `@table` schema directives):
 | `eviction`     | Seconds after expiration before physical removal |
 | `scanInterval` | Seconds between eviction scans                   |
 
+<VersionBadge type="changed" version="v5.4.2" /> A query also fetches a record the table has not cached when the query names that record's primary key:
+
+- A query whose only condition is equality on the primary key, such as REST `GET /MyCache/?id=12` or GraphQL `{ MyCache(id: "12") { id } }`, or an `or` of such conditions.
+- A selected `@relationship(from: ...)` attribute whose related table is a caching table, such as `parent` in `select(id,parent)` or `{ MyCache(id: "12") { parent { id } } }`.
+
+The fetch is the one `get` makes, so the record is cached for later reads. A record the source does not return, or a 404 or 410 the source throws, is left out of the results. Other queries return only cached records, because they do not name the records to fetch. These include queries on other attributes, `@relationship(to: ...)` lists, and a primary key equality combined with other conditions, which are checked against the cached record. A read with `onlyIfCached` or `ensureLoaded: false` also returns only cached records. Before v5.4.2 only `get` by primary key fetched a missing record from the source.
+
 Harper automatically serializes concurrent requests for the same missing or stale record — all waiting requests share a single upstream fetch, preventing cache stampedes.
 
 <VersionBadge type="changed" version="v5.4.1" /> A fetch holds the record for at most 10 seconds. If it is still running then, the next waiting request starts a fresh fetch while the first one finishes; a late result is cached only if nothing newer was cached meanwhile. At most one fetch at a time holds the record, and only that fetch releases it.

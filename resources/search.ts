@@ -3,7 +3,7 @@ import { when } from '../utility/when.ts';
 import { OVERFLOW_MARKER, MAX_SEARCH_KEY_LENGTH, SEARCH_TYPES } from '../utility/lmdb/terms.ts';
 import { compareKeys, MAXIMUM_KEY, writeKey } from 'ordered-binary';
 import { SKIP, ExtendedIterable } from '@harperfast/extended-iterable';
-import { INVALIDATED, EVICTED, freezeRecord } from './Table.ts';
+import { INVALIDATED, EVICTED, freezeRecord, uncachedEntry } from './Table.ts';
 import type { DirectCondition, Id } from './ResourceInterface.ts';
 import { RequestTarget } from './RequestTarget.ts';
 import { lastMetadata } from './RecordEncoder.ts';
@@ -176,6 +176,8 @@ export function executeConditions(
 			disableSnapshot: request.snapshot === false,
 			leaseHost: filtered,
 			covered,
+			// the query's own table, not a related one a join reaches, so the read transform can load the key
+			readsUncachedKey: request.ensureLoaded !== false && !context?.onlyIfCached && table.isCaching,
 			minResults:
 				request.limit === 0 ? 0 : request.limit !== undefined ? (request.offset || 0) + request.limit : undefined,
 			resultOffset: request.offset || 0,
@@ -1123,6 +1125,9 @@ export function searchByIndex(
 		leaseHost?: any;
 		leaseContext?: any;
 		covered?: CoveredSelect;
+		// A primary key equality on a caching table yields a key the store lacks as an uncached entry, which the
+		// read transform loads from the source (harper#1293).
+		readsUncachedKey?: boolean;
 	} = {}
 ): AsyncIterable<Id | { key: Id; value: any }> {
 	// A stale positional caller passes `allowFullScan` here. Type checking only covers .ts callers, so
@@ -1140,6 +1145,7 @@ export function searchByIndex(
 		disableSnapshot,
 		leaseHost,
 		covered,
+		readsUncachedKey,
 	} = options;
 	const leaseContext = options.leaseContext ?? context;
 	const group: any = isRelationshipGroup(searchCondition) ? searchCondition : undefined;
@@ -1443,6 +1449,13 @@ export function searchByIndex(
 			recordRead(entry);
 			return entry;
 		};
+		if (readsUncachedKey && scansOneIndexedValue && !filter) {
+			// an equality names its one key, so a miss is that key, not an empty range
+			const entry = index.getEntry(value, { transaction });
+			const results: any = new ExtendedIterable([entry && admits(entry) ? toEntry(entry) : uncachedEntry(value)]);
+			results.hasEntries = true;
+			return results;
+		}
 		const results = index.getRange(rangeOptions).map(function (entry) {
 			if (this?.isSync) return toEntry(entry);
 			// we intentionally yield the event turn so that scanning queries do not hog resources
