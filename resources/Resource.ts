@@ -1172,9 +1172,10 @@ export function cloneRequestTarget(source: any): RequestTarget {
 // A fan-out admits thousands of subscriptions with the same target (an MQTT topic), and each one keeps its
 // snapshot for its whole life, so the snapshots of recently admitted targets are shared. A shared snapshot is
 // frozen: a recheck clones it (readEvaluator) and _referencesRelationship only reads it. The cache is bounded
-// rather than weak, so a workload of distinct targets pays nothing per subscription for it.
+// rather than weak, so a workload of distinct targets keeps no more per subscription than one snapshot.
 const sharedSnapshots = new Map<string, RequestTarget>();
-const MAX_SHARED_SNAPSHOTS = 256;
+// beyond this many targets subscribed in a cycle, a least-recently-used cache would never hit
+const MAX_SHARED_SNAPSHOTS = 1024;
 // a target this large is rare and shared by few; its key would cost more than its own snapshot
 const MAX_ADMISSION_KEY_LENGTH = 1024;
 
@@ -1208,12 +1209,18 @@ interface AdmissionKeyBuilder {
  * search, and the same keys in the same order with equal primitives or plain objects and arrays. Undefined
  * for a source the copy would share a value of by reference (a `rowFilter`, a class instance), that aliases
  * an object, or whose key is too long.
+ * @internal
  */
-function admissionKey(source: any): string | undefined {
+export function admissionKey(source: any): string | undefined {
 	// someRelationshipPath replaces an iterable non-array `conditions` with an array, which a frozen snapshot refuses
 	if (typeof source?.conditions === 'string') return undefined;
+	// a resumed subscription's position is its own, so its target is never admitted again
+	if (source?.startTime != null || source?.resume != null) return undefined;
 	const builder: AdmissionKeyBuilder = { source, parts: [], length: 0 };
-	if (source instanceof URLSearchParams && !appendKeyPart(builder, `?${JSON.stringify(source.toString())}`))
+	if (
+		source instanceof URLSearchParams &&
+		!(appendKeyPart(builder, '?') && appendKeyString(builder, source.toString()))
+	)
 		return undefined;
 	// a key built by concatenation is retained as its whole chain of pieces; join makes it one flat string
 	return appendKeyProperties(builder, source) ? builder.parts.join('') : undefined;
@@ -1226,10 +1233,16 @@ function appendKeyPart(builder: AdmissionKeyBuilder, part: string): boolean {
 	return true;
 }
 
+// checked before stringifying, which may grow it sixfold
+function appendKeyString(builder: AdmissionKeyBuilder, value: string): boolean {
+	return value.length < MAX_ADMISSION_KEY_LENGTH - builder.length && appendKeyPart(builder, JSON.stringify(value));
+}
+
 function appendKeyProperties(builder: AdmissionKeyBuilder, value: any): boolean {
 	for (const name of Object.keys(value ?? {})) {
 		if (name === 'checkPermission') continue;
-		if (!appendKeyPart(builder, `${JSON.stringify(name)}:`) || !appendKeyValue(builder, value[name])) return false;
+		if (!appendKeyString(builder, name) || !appendKeyPart(builder, ':') || !appendKeyValue(builder, value[name]))
+			return false;
 		if (!appendKeyPart(builder, ',')) return false;
 	}
 	return true;
@@ -1238,7 +1251,7 @@ function appendKeyProperties(builder: AdmissionKeyBuilder, value: any): boolean 
 function appendKeyValue(builder: AdmissionKeyBuilder, value: any): boolean {
 	switch (typeof value) {
 		case 'string':
-			return value.length < MAX_ADMISSION_KEY_LENGTH - builder.length && appendKeyPart(builder, JSON.stringify(value));
+			return appendKeyString(builder, value);
 		case 'number':
 			return appendKeyPart(builder, Object.is(value, -0) ? 'n-0' : `n${value}`);
 		case 'bigint':
