@@ -160,10 +160,15 @@ describe('legacy SQL row selection for deep and IS NOT NULL predicates', functio
 
 		it('still refuses a SELECT, UPDATE or DELETE whose WHERE holds a subquery, and writes nothing', async () => {
 			await reseed();
-			const subquery = `id IN (SELECT id FROM ${TABLE} WHERE id < 5)`;
-			await assert.rejects(sql('legacy', `SELECT id FROM ${TABLE} WHERE ${subquery}`), /problem performing this search/);
-			await assert.rejects(sql('legacy', `UPDATE ${TABLE} SET note = 'hit' WHERE ${subquery}`), /problem performing this search/);
-			await assert.rejects(sql('legacy', `DELETE FROM ${TABLE} WHERE ${subquery}`), /problem performing this search/);
+			const refused = /problem performing this search/;
+			for (const subquery of [
+				`id IN (SELECT id FROM ${TABLE} WHERE id < 5)`,
+				`EXISTS (SELECT id FROM ${TABLE} WHERE id < 5)`,
+			]) {
+				await assert.rejects(sql('legacy', `SELECT id FROM ${TABLE} WHERE ${subquery}`), refused);
+				await assert.rejects(sql('legacy', `UPDATE ${TABLE} SET note = 'hit' WHERE ${subquery}`), refused);
+				await assert.rejects(sql('legacy', `DELETE FROM ${TABLE} WHERE ${subquery}`), refused);
+			}
 			const notes = await storedNotes();
 			assert.deepStrictEqual(Object.keys(notes).length, ROWS);
 			assert.ok(Object.values(notes).every((note) => note === 'seed'));
