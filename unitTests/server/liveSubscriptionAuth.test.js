@@ -1170,7 +1170,7 @@ describe('liveSubscriptionAuth.ts registerLiveSubscription', () => {
 			let recheckedTargets = 0;
 			const Writing = class extends Docs {
 				allowRead(user, target) {
-					// a frozen, shared snapshot would throw here, and the recheck would revoke
+					// rechecks run on a copy: a write to the frozen snapshot would throw and revoke
 					target.select = ['value'];
 					recheckedTargets++;
 					return true;
