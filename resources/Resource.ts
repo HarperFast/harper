@@ -1039,7 +1039,6 @@ function transactional(
 			const runAction = (data: any) => {
 				// Capture the complete target after the initial allowRead has narrowed it, but before
 				// subscribe/connect implementations can mutate it. Every later recheck gets a fresh clone.
-				// A principal that is never rechecked keeps its target out of the shared cache.
 				const admittedTarget = isSubscribeAction
 					? isReauthorized(context?.user)
 						? admittedTargetSnapshot(query)
@@ -1185,10 +1184,7 @@ const MAX_SHARED_SNAPSHOTS = 1024;
 // room for the select a role with attribute permissions writes; past it, a target keeps a clone of its own
 const MAX_ADMISSION_KEY_LENGTH = 4096;
 
-/**
- * A frozen snapshot shared with recent admissions `cloneRequestTarget` copies alike, or a clone of its own.
- * @internal
- */
+/** @internal */
 export function admittedTargetSnapshot(query: any): RequestTarget {
 	const key = admissionKey(query);
 	if (key === undefined) return cloneRequestTarget(query);
@@ -1285,7 +1281,6 @@ function appendKeyValue(builder: AdmissionKeyBuilder, value: any): boolean {
 	let opening: string;
 	if (Array.isArray(value)) {
 		// a select is a list of names: one stringify, rather than a part per index and name
-		// each element adds at least three characters either way
 		if (3 * value.length >= MAX_ADMISSION_KEY_LENGTH - builder.length) return false;
 		const stringified = stringifiedStringsLength(value, MAX_ADMISSION_KEY_LENGTH - builder.length);
 		if (stringified === Infinity) return false;
