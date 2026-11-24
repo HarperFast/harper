@@ -255,7 +255,8 @@ function refreshLoadFailures(): Promise<LoadFailureCollection> {
 			if (loadFailuresRefresh !== refresh) return { statuses, message: loadFailureMessage(collected) };
 			const failed = complete || !loadFailures ? collected : [...new Set([...loadFailures.failed, ...collected])];
 			const message = loadFailureMessage(failed);
-			loadFailures = { failed, message, at: performance.now() };
+			// A first collection some thread did not answer is served, but refreshed on the next read.
+			loadFailures = { failed, message, at: complete || loadFailures ? performance.now() : -Infinity };
 			return { statuses, message };
 		})
 		.finally(() => {
@@ -265,7 +266,8 @@ function refreshLoadFailures(): Promise<LoadFailureCollection> {
 	return refresh;
 }
 
-// A thread slow to answer must not stall a health probe, so a stale result is served while refreshing.
+// Once a result is cached, a thread slow to answer must not stall a health probe, so the stale result
+// is served while refreshing.
 function currentLoadFailures(): string | undefined | Promise<string | undefined> {
 	if (!loadFailures) return refreshLoadFailures().then(({ message }) => message);
 	if (!loadFailuresRefresh && performance.now() - loadFailures.at > LOAD_FAILURES_TTL_MS)
