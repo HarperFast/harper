@@ -71,11 +71,13 @@ describe('availability with drainOnLoadFailure', () => {
 		let collections = 0;
 		let threadStatuses = [];
 		let complete = true;
+		let heldCollection;
 		const entry = (level, extra) => ({ status: level, lastChecked: new Date(), ...extra });
 
 		before(() => {
 			crossThreadCollector.collectReport = async () => {
 				collections++;
+				if (heldCollection) return heldCollection.promise;
 				return { statuses: new Map(threadStatuses), complete };
 			};
 		});
@@ -84,6 +86,7 @@ describe('availability with drainOnLoadFailure', () => {
 			collections = 0;
 			threadStatuses = [];
 			complete = true;
+			heldCollection = undefined;
 		});
 
 		after(() => {
@@ -169,6 +172,21 @@ describe('availability with drainOnLoadFailure', () => {
 			await availability();
 			await delay(0);
 			assert.strictEqual((await availability())?.status, 'Available');
+		});
+
+		it('drops a collection that finishes after a newer one was recorded', async () => {
+			const older = (heldCollection = Promise.withResolvers());
+			const olderRead = freshAvailability();
+			while (collections === 0) await delay(0);
+			heldCollection = undefined;
+
+			threadStatuses = [['app.jsResource@worker-1', entry('error', { loadFailed: true })]];
+			await status.get({});
+			older.resolve({ statuses: new Map(), complete: true });
+
+			assert.strictEqual((await olderRead)?.status, 'Unavailable');
+			assert.strictEqual((await availability())?.status, 'Unavailable');
+			assert.strictEqual(collections, 2);
 		});
 
 		it('passes the no-id records through unchanged when nothing failed to load', async () => {
