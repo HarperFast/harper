@@ -1155,6 +1155,42 @@ describe('liveSubscriptionAuth.ts registerLiveSubscription', () => {
 			assert.strictEqual(_liveSubscriptionCount(), 2, 'both still authorize');
 		});
 
+		it('keeps one admitted target for every subscription to the same topic, and rechecks each on a copy', async () => {
+			await testUtils.seedUsers([
+				{ username: 'snapshot_a', active: true, role: readRole('snapshot_role') },
+				{ username: 'snapshot_b', active: true, role: readRole('snapshot_role') },
+			]);
+			const admitted = [];
+			const Recording = class extends Docs {
+				static _referencesRelationship(target) {
+					admitted.push(target);
+					return super._referencesRelationship(target);
+				}
+			};
+			let recheckedTargets = 0;
+			const Writing = class extends Docs {
+				allowRead(user, target) {
+					// a frozen, shared snapshot would throw here, and the recheck would revoke
+					target.select = ['value'];
+					recheckedTargets++;
+					return true;
+				}
+			};
+			for (const username of ['snapshot_a', 'snapshot_a', 'snapshot_b']) {
+				const user = await resolve(username);
+				await subscribe(Recording, user);
+				await subscribe(Writing, user);
+			}
+			assert.strictEqual(admitted.length, 3);
+			assert.strictEqual(admitted[0], admitted[1]);
+			assert.strictEqual(admitted[0], admitted[2], 'another user with the same target shares it too');
+			assert.ok(Object.isFrozen(admitted[0]));
+			recheckedTargets = 0;
+			await _sweepNow();
+			assert.strictEqual(recheckedTargets, 3);
+			assert.strictEqual(_liveSubscriptionCount(), 6, 'every subscription still authorizes');
+		});
+
 		it('evaluates an overridden allowRead per subscription, on every tick', async () => {
 			await testUtils.seedUsers([{ username: 'override_user', active: true, role: readRole('override_role') }]);
 			const user = await resolve('override_user');
