@@ -137,10 +137,11 @@ class SelectValidator {
 
 		// A named aggregate's argument is both its `expression` and `args[0]`, and the walk may reach it through either.
 		const aggregateArguments = new Set();
-		for (let { node, path } of iterator) {
+		for (let step of iterator) {
+			let node = step.node;
 			if (node?.aggregatorid && Array.isArray(node.args)) node.args.forEach((arg) => aggregateArguments.add(arg));
 			//we check the path to make sure the '*' is not wrapped in some form of expression like count(*)
-			if (node && node.columnid === '*' && path.indexOf('expression') < 0 && !aggregateArguments.has(node)) {
+			if (node && node.columnid === '*' && step.path.indexOf('expression') < 0 && !aggregateArguments.has(node)) {
 				this.setColumnsForTable(node.tableid);
 			}
 		}
