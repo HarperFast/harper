@@ -1186,6 +1186,8 @@ export function cloneRequestTarget(source: any): RequestTarget {
 // frozen: a recheck clones it (readEvaluator) and _referencesRelationship only reads it. The cache is bounded
 // rather than weak, so a workload of distinct targets keeps no more per subscription than one snapshot.
 const sharedSnapshots = new Map<string, RequestTarget>();
+// a hit on the newest entry has nothing to reorder
+let newestSnapshotKey: string | undefined;
 // beyond this many targets subscribed in a cycle, a least-recently-used cache would never hit
 const MAX_SHARED_SNAPSHOTS = 1024;
 // room for the select a role with attribute permissions writes; past it, a target keeps a clone of its own
@@ -1199,13 +1201,15 @@ export function admittedTargetSnapshot(query: any): RequestTarget {
 	const key = admissionKey(query);
 	if (key === undefined) return cloneRequestTarget(query);
 	let snapshot = sharedSnapshots.get(key);
-	if (snapshot) sharedSnapshots.delete(key);
-	else {
+	if (snapshot) {
+		if (key === newestSnapshotKey) return snapshot;
+		sharedSnapshots.delete(key);
+	} else {
 		snapshot = deepFreeze(cloneRequestTarget(query));
-		// the evicted snapshot stays with the subscriptions that hold it
 		if (sharedSnapshots.size >= MAX_SHARED_SNAPSHOTS) sharedSnapshots.delete(sharedSnapshots.keys().next().value!);
 	}
 	sharedSnapshots.set(key, snapshot);
+	newestSnapshotKey = key;
 	return snapshot;
 }
 
@@ -1288,9 +1292,13 @@ function appendKeyValue(builder: AdmissionKeyBuilder, value: any): boolean {
 	let opening: string;
 	if (Array.isArray(value)) {
 		// a select is a list of names: one stringify, rather than a part per index and name
-		const strings = denseStringsLength(value);
-		if (strings >= 0)
-			return strings < MAX_ADMISSION_KEY_LENGTH - builder.length && appendKeyPart(builder, `S${JSON.stringify(value)}`);
+		// each element adds at least three characters either way
+		if (3 * value.length >= MAX_ADMISSION_KEY_LENGTH - builder.length) return false;
+		const stringified = stringifiedStringsLength(value);
+		if (stringified >= 0)
+			return (
+				stringified < MAX_ADMISSION_KEY_LENGTH - builder.length && appendKeyPart(builder, `S${JSON.stringify(value)}`)
+			);
 		opening = '[';
 	} else {
 		const prototype = Object.getPrototypeOf(value);
@@ -1301,18 +1309,21 @@ function appendKeyValue(builder: AdmissionKeyBuilder, value: any): boolean {
 	return appendKeyPart(builder, opening) && appendKeyProperties(builder, value) && appendKeyPart(builder, '}');
 }
 
-/** The total length of an array of strings with no holes or other properties, or -1. */
-function denseStringsLength(array: any[]): number {
-	const names = Object.keys(array);
+/**
+ * The least length JSON.stringify gives an array of strings with no holes or other properties, or -1 for any other
+ * array: a relationship's select is a list of names that also carries its `name`.
+ */
+function stringifiedStringsLength(array: any[]): number {
 	const { length } = array;
-	// index names come first, ascending, so all of them are present when the last is
-	if (names.length !== length || (length > 0 && names[length - 1] !== String(length - 1))) return -1;
-	let total = 0;
+	let total = 2 + 3 * length;
 	for (let index = 0; index < length; index++) {
 		const element = array[index];
 		if (typeof element !== 'string') return -1;
 		total += element.length;
 	}
+	const names = Object.keys(array);
+	// index names come first, ascending, so all of them are present when the last is
+	if (names.length !== length || (length > 0 && names[length - 1] !== String(length - 1))) return -1;
 	return total;
 }
 
