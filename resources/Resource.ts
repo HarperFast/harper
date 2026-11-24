@@ -1138,7 +1138,8 @@ function authorizeSearchResult(result: any, user: any) {
 		: result;
 }
 
-function cloneRequestTarget(source: any): RequestTarget {
+/** @internal */
+export function cloneRequestTarget(source: any): RequestTarget {
 	const clone = new RequestTarget(source instanceof URLSearchParams ? source.toString() : undefined);
 	const seen = new WeakMap<object, any>();
 	const cloneValue = (value: any): any => {
@@ -1169,27 +1170,37 @@ function cloneRequestTarget(source: any): RequestTarget {
 }
 
 // A fan-out admits thousands of subscriptions with the same target (an MQTT topic), and each one keeps its
-// snapshot for its whole life, so identical snapshots are one shared object. It is frozen: a recheck clones it
-// (readEvaluator) and _referencesRelationship only reads it. Held weakly, so the last subscription to end
-// releases it.
-const admittedSnapshots = new Map<string, WeakRef<RequestTarget>>();
-const releasedSnapshots = new FinalizationRegistry<string>((key) => {
-	// a snapshot made since for the same key replaces the collected one's entry
-	if (admittedSnapshots.get(key)?.deref() === undefined) admittedSnapshots.delete(key);
-});
+// snapshot for its whole life, so the snapshots of recently admitted targets are shared. A shared snapshot is
+// frozen: a recheck clones it (readEvaluator) and _referencesRelationship only reads it. The cache is bounded
+// rather than weak, so a workload of distinct targets pays nothing per subscription for it.
+const sharedSnapshots = new Map<string, RequestTarget>();
+const MAX_SHARED_SNAPSHOTS = 256;
 // a target this large is rare and shared by few; its key would cost more than its own snapshot
-const MAX_ADMISSION_KEY_LENGTH = 2048;
+const MAX_ADMISSION_KEY_LENGTH = 1024;
 
-/** The frozen snapshot shared by every admission `cloneRequestTarget` copies alike, or a clone of its own. */
+/**
+ * A frozen snapshot shared with recent admissions `cloneRequestTarget` copies alike, or a clone of its own.
+ * @internal
+ */
 export function admittedTargetSnapshot(query: any): RequestTarget {
 	const key = admissionKey(query);
 	if (key === undefined) return cloneRequestTarget(query);
-	const shared = admittedSnapshots.get(key)?.deref();
-	if (shared) return shared;
-	const snapshot = deepFreeze(cloneRequestTarget(query));
-	admittedSnapshots.set(key, new WeakRef(snapshot));
-	releasedSnapshots.register(snapshot, key);
+	let snapshot = sharedSnapshots.get(key);
+	if (snapshot) sharedSnapshots.delete(key);
+	else {
+		snapshot = deepFreeze(cloneRequestTarget(query));
+		// evicts the least recently admitted; its subscriptions keep it
+		if (sharedSnapshots.size >= MAX_SHARED_SNAPSHOTS) sharedSnapshots.delete(sharedSnapshots.keys().next().value!);
+	}
+	sharedSnapshots.set(key, snapshot);
 	return snapshot;
+}
+
+interface AdmissionKeyBuilder {
+	source: any;
+	parts: string[];
+	length: number;
+	seen?: Set<object>;
 }
 
 /**
@@ -1199,59 +1210,62 @@ export function admittedTargetSnapshot(query: any): RequestTarget {
  * an object, or whose key is too long.
  */
 function admissionKey(source: any): string | undefined {
-	const seen = new Set<object>([source]);
-	let key = source instanceof URLSearchParams ? `?${JSON.stringify(source.toString())}` : '';
-	const appendProperties = (value: any): boolean => {
-		for (const name of Object.keys(value ?? {})) {
-			if (name === 'checkPermission') continue;
-			key += `${JSON.stringify(name)}:`;
-			if (!appendValue(value[name]) || key.length > MAX_ADMISSION_KEY_LENGTH) return false;
-			key += ',';
-		}
-		return true;
-	};
-	const appendValue = (value: any): boolean => {
-		switch (typeof value) {
-			case 'string':
-				key += JSON.stringify(value);
-				return true;
-			case 'number':
-				key += Object.is(value, -0) ? 'n-0' : `n${value}`;
-				return true;
-			case 'bigint':
-				key += `b${value}`;
-				return true;
-			case 'boolean':
-				key += value ? 't' : 'f';
-				return true;
-			case 'undefined':
-				key += 'u';
-				return true;
-			case 'object':
-				break;
-			default:
-				// a function or symbol is named only by its identity
-				return false;
-		}
-		if (value === null) {
-			key += 'z';
-			return true;
-		}
-		// the copy keeps an alias (or cycle) as one object, which a key of values cannot express
-		if (seen.has(value)) return false;
-		seen.add(value);
-		if (Array.isArray(value)) key += '[';
-		else {
-			const prototype = Object.getPrototypeOf(value);
-			if (prototype === Object.prototype) key += '{';
-			else if (prototype === null) key += '{0';
-			else return false;
-		}
-		if (!appendProperties(value)) return false;
-		key += '}';
-		return true;
-	};
-	return appendProperties(source) ? key : undefined;
+	// someRelationshipPath replaces an iterable non-array `conditions` with an array, which a frozen snapshot refuses
+	if (typeof source?.conditions === 'string') return undefined;
+	const builder: AdmissionKeyBuilder = { source, parts: [], length: 0 };
+	if (source instanceof URLSearchParams && !appendKeyPart(builder, `?${JSON.stringify(source.toString())}`))
+		return undefined;
+	// a key built by concatenation is retained as its whole chain of pieces; join makes it one flat string
+	return appendKeyProperties(builder, source) ? builder.parts.join('') : undefined;
+}
+
+function appendKeyPart(builder: AdmissionKeyBuilder, part: string): boolean {
+	builder.length += part.length;
+	if (builder.length > MAX_ADMISSION_KEY_LENGTH) return false;
+	builder.parts.push(part);
+	return true;
+}
+
+function appendKeyProperties(builder: AdmissionKeyBuilder, value: any): boolean {
+	for (const name of Object.keys(value ?? {})) {
+		if (name === 'checkPermission') continue;
+		if (!appendKeyPart(builder, `${JSON.stringify(name)}:`) || !appendKeyValue(builder, value[name])) return false;
+		if (!appendKeyPart(builder, ',')) return false;
+	}
+	return true;
+}
+
+function appendKeyValue(builder: AdmissionKeyBuilder, value: any): boolean {
+	switch (typeof value) {
+		case 'string':
+			return value.length < MAX_ADMISSION_KEY_LENGTH - builder.length && appendKeyPart(builder, JSON.stringify(value));
+		case 'number':
+			return appendKeyPart(builder, Object.is(value, -0) ? 'n-0' : `n${value}`);
+		case 'bigint':
+			return appendKeyPart(builder, `b${value}`);
+		case 'boolean':
+			return appendKeyPart(builder, value ? 't' : 'f');
+		case 'undefined':
+			return appendKeyPart(builder, 'u');
+		case 'object':
+			break;
+		default:
+			// a function or symbol is named only by its identity
+			return false;
+	}
+	if (value === null) return appendKeyPart(builder, 'z');
+	// the copy keeps an alias (or cycle) as one object, which a key of values cannot express
+	if (value === builder.source || builder.seen?.has(value)) return false;
+	(builder.seen ??= new Set()).add(value);
+	let opening: string;
+	if (Array.isArray(value)) opening = '[';
+	else {
+		const prototype = Object.getPrototypeOf(value);
+		if (prototype === Object.prototype) opening = '{';
+		else if (prototype === null) opening = '{0';
+		else return false;
+	}
+	return appendKeyPart(builder, opening) && appendKeyProperties(builder, value) && appendKeyPart(builder, '}');
 }
 
 function deepFreeze<T>(value: T): T {
