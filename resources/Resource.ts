@@ -1205,7 +1205,7 @@ export function admittedTargetSnapshot(query: any): RequestTarget {
 		if (key === newestSnapshotKey) return snapshot;
 		sharedSnapshots.delete(key);
 	} else {
-		snapshot = deepFreeze(cloneRequestTarget(query));
+		snapshot = userRuntimeModule.deepFreeze(cloneRequestTarget(query));
 		if (sharedSnapshots.size >= MAX_SHARED_SNAPSHOTS) sharedSnapshots.delete(sharedSnapshots.keys().next().value!);
 	}
 	sharedSnapshots.set(key, snapshot);
@@ -1260,6 +1260,8 @@ const NEEDS_NO_ESCAPE = /^[\x20\x21\x23-\x5b\x5d-\x7e]*$/;
 function appendKeyProperties(builder: AdmissionKeyBuilder, value: any): boolean {
 	for (const name of Object.keys(value ?? {})) {
 		if (name === 'checkPermission') continue;
+		// the copy assigns it through the setter, making a prototype deepFreeze never reaches
+		if (name === '__proto__') return false;
 		if (!appendKeyString(builder, name) || !appendKeyPart(builder, ':') || !appendKeyValue(builder, value[name]))
 			return false;
 		if (!appendKeyPart(builder, ',')) return false;
@@ -1294,11 +1296,9 @@ function appendKeyValue(builder: AdmissionKeyBuilder, value: any): boolean {
 		// a select is a list of names: one stringify, rather than a part per index and name
 		// each element adds at least three characters either way
 		if (3 * value.length >= MAX_ADMISSION_KEY_LENGTH - builder.length) return false;
-		const stringified = stringifiedStringsLength(value);
-		if (stringified >= 0)
-			return (
-				stringified < MAX_ADMISSION_KEY_LENGTH - builder.length && appendKeyPart(builder, `S${JSON.stringify(value)}`)
-			);
+		const stringified = stringifiedStringsLength(value, MAX_ADMISSION_KEY_LENGTH - builder.length);
+		if (stringified === Infinity) return false;
+		if (stringified >= 0) return appendKeyPart(builder, `S${JSON.stringify(value)}`);
 		opening = '[';
 	} else {
 		const prototype = Object.getPrototypeOf(value);
@@ -1310,29 +1310,22 @@ function appendKeyValue(builder: AdmissionKeyBuilder, value: any): boolean {
 }
 
 /**
- * The least length JSON.stringify gives an array of strings with no holes or other properties, or -1 for any other
- * array: a relationship's select is a list of names that also carries its `name`.
+ * The least length JSON.stringify gives an array of strings with no holes or other properties, Infinity once that
+ * reaches `budget`, or -1 for any other array: a relationship's select is a list of names that also carries its `name`.
  */
-function stringifiedStringsLength(array: any[]): number {
+function stringifiedStringsLength(array: any[], budget: number): number {
 	const { length } = array;
 	let total = 2 + 3 * length;
 	for (let index = 0; index < length; index++) {
 		const element = array[index];
 		if (typeof element !== 'string') return -1;
 		total += element.length;
+		if (total >= budget) return Infinity;
 	}
 	const names = Object.keys(array);
 	// index names come first, ascending, so all of them are present when the last is
 	if (names.length !== length || (length > 0 && names[length - 1] !== String(length - 1))) return -1;
 	return total;
-}
-
-function deepFreeze<T>(value: T): T {
-	if (value !== null && typeof value === 'object' && !Object.isFrozen(value)) {
-		Object.freeze(value);
-		for (const key of Object.keys(value)) deepFreeze((value as any)[key]);
-	}
-	return value;
 }
 
 function hasPermissionControl(value: any, seen = new WeakSet<object>()): boolean {
