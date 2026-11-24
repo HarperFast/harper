@@ -34,7 +34,6 @@ interface GetAnalyticsRequest {
 	end_time?: number;
 	get_attributes?: string[];
 	coalesce_time?: boolean;
-	// Fold the rows into one per (`bucket_ms` epoch bucket, node, series); see `bucketResults`.
 	bucket_ms?: number;
 	conditions?: Conditions;
 	// Convenience filter for the rocksdb-txnlog-stats metric: restrict results to a single
@@ -160,21 +159,39 @@ async function* mergeAnalyticsFromPeers(
 	}
 }
 
-// Attributes that tell one stored series from another; a bucket folds rows of one series only.
 const SERIES_ATTRIBUTES = ['metric', 'path', 'method', 'type', 'thread', 'database', 'table', 'log', 'series'];
-const SERIES_ATTRIBUTE_SET = new Set(SERIES_ATTRIBUTES);
-// What folding reads besides the caller's attributes; dropped from the folded row unless selected.
+// Read for folding even when the caller's `get_attributes` leaves them out, then projected away.
 const BUCKET_INPUT_ATTRIBUTES = [...SERIES_ATTRIBUTES, 'count', 'total', 'cumulative'];
-// Statistics of single observations, so a row weighs in by how many observations it summarizes.
-const PER_OBSERVATION_MEASURE = /^(mean|median|p\d+)$/;
+const NEWEST = 0;
+const MAX = 1;
+// a statistic of single observations (Σtotal/Σcount for `ratio`), so weighted by `count`
+const PER_OBSERVATION = 2;
+const PER_ROW = 3;
+const measureKinds = new Map<string, number>();
+
+function measureKind(attribute: string): number {
+	let kind = measureKinds.get(attribute);
+	if (kind === undefined) {
+		if (attribute === 'time' || attribute === 'node' || SERIES_ATTRIBUTES.includes(attribute)) kind = NEWEST;
+		else if (MAX_MEASURE_NAME.test(attribute)) kind = MAX;
+		else if (/^(mean|median|ratio|p\d+)$/.test(attribute)) kind = PER_OBSERVATION;
+		else kind = PER_ROW;
+		if (measureKinds.size < 4096) measureKinds.set(attribute, kind);
+	}
+	return kind;
+}
+
+function selectsAll(getAttributes: string[] | undefined): boolean {
+	return !getAttributes?.length || getAttributes.includes('*');
+}
 
 function withBucketInputs(getAttributes: string[] | undefined): string[] | undefined {
-	if (!getAttributes?.length) return getAttributes;
+	if (selectsAll(getAttributes)) return getAttributes;
 	return [...new Set([...getAttributes, ...BUCKET_INPUT_ATTRIBUTES])];
 }
 
 function projectBucketedRow(row: Metric, getAttributes: string[] | undefined): Metric {
-	if (!getAttributes?.length) return row;
+	if (selectsAll(getAttributes)) return row;
 	for (const attribute in row) {
 		if (attribute !== 'id' && attribute !== 'bucketRows' && !getAttributes.includes(attribute)) delete row[attribute];
 	}
@@ -190,24 +207,23 @@ interface BucketAccumulator {
 }
 
 /**
- * Folds analytics rows into one row per (`bucketMs` epoch bucket, node, series): the mean of the rows
- * it replaces, so a per-period counter averaged with `period` keeps its rate. Per-observation
- * statistics weigh in by `count`, peak measures take the max, `ratio` is total over count, a
- * `cumulative` series keeps its newest row, and `bucketRows` is the number of stored rows folded.
- * Input is stored rows (`id` = [time, nodeId]) or a peer's response (`id` = time, with `node`), which
- * may already be bucketed. Unless `ordered`, a bucket can recur later in the stream, so every
- * bucket is held until the end.
+ * Folds rows into one per (`bucketMs` epoch bucket, node, series), as described in DESIGN.md. Rows are
+ * stored rows (`id` = [time, nodeId]) or a peer's response (`id` = time, with `node`). With
+ * `ordered`, the rows must arrive in time order; otherwise every bucket is held until the end.
  */
-async function* bucketResults(
+export async function* bucketResults(
 	rows: AsyncIterable<Metric> | Iterable<Metric>,
 	bucketMs: number,
 	ordered: boolean
 ): AsyncGenerator<Metric> {
 	let open = new Map<string, BucketAccumulator>();
 	let openBucket: number | undefined;
+	const keyParts: unknown[] = [];
 	for await (const input of rows) {
+		if (input === null || typeof input !== 'object') continue;
 		const stored = Array.isArray(input.id);
 		const time: number = stored ? input.id[0] : input.id;
+		if (!Number.isFinite(time)) continue;
 		const nodeKey = stored ? input.id[1] : input.node;
 		const bucket = Math.floor(time / bucketMs) * bucketMs;
 		if (ordered && bucket !== openBucket) {
@@ -215,11 +231,10 @@ async function* bucketResults(
 			open = new Map();
 			openBucket = bucket;
 		}
-		const key = JSON.stringify([
-			bucket,
-			nodeKey ?? null,
-			...SERIES_ATTRIBUTES.map((attribute) => input[attribute] ?? null),
-		]);
+		keyParts.length = 0;
+		keyParts.push(bucket, nodeKey ?? null);
+		for (const attribute of SERIES_ATTRIBUTES) keyParts.push(input[attribute] ?? null);
+		const key = JSON.stringify(keyParts);
 		let accumulator = open.get(key);
 		if (!accumulator) {
 			accumulator = {
@@ -237,33 +252,34 @@ async function* bucketResults(
 }
 
 function foldIntoBucket(accumulator: BucketAccumulator, input: Metric, time: number) {
-	const { row, sums, weights } = accumulator;
-	const weight = typeof input.bucketRows === 'number' && input.bucketRows > 0 ? input.bucketRows : 1;
-	const observations = typeof input.count === 'number' && input.count > 0 ? input.count * weight : 0;
-	const cumulative = input.cumulative === true;
+	const weight = Number.isFinite(input.bucketRows) && input.bucketRows > 0 ? input.bucketRows : 1;
 	const isLatest = time >= accumulator.latest;
 	if (isLatest) accumulator.latest = time;
 	accumulator.rows += weight;
+	if (input.cumulative === true) {
+		if (isLatest) {
+			const { bucketRows: _bucketRows, ...newest } = input;
+			accumulator.row = { ...newest, id: accumulator.row.id };
+		}
+		return;
+	}
+	const { row, sums, weights } = accumulator;
+	const observations = Number.isFinite(input.count) && input.count > 0 ? input.count * weight : 0;
 	for (const attribute in input) {
 		if (attribute === 'id' || attribute === 'bucketRows') continue;
 		const value = input[attribute];
-		if (
-			cumulative ||
-			attribute === 'time' ||
-			SERIES_ATTRIBUTE_SET.has(attribute) ||
-			typeof value !== 'number' ||
-			!Number.isFinite(value)
-		) {
+		const kind = measureKind(attribute);
+		if (kind === NEWEST || typeof value !== 'number' || !Number.isFinite(value)) {
 			if (isLatest) row[attribute] = value;
 			continue;
 		}
-		if (MAX_MEASURE_NAME.test(attribute)) {
+		if (kind === MAX) {
 			row[attribute] = typeof row[attribute] === 'number' ? Math.max(row[attribute], value) : value;
 			continue;
 		}
 		// the newest value stands in when no row weighs in, e.g. a percentile with no `count`
 		if (isLatest) row[attribute] = value;
-		const measureWeight = PER_OBSERVATION_MEASURE.test(attribute) ? observations : weight;
+		const measureWeight = kind === PER_OBSERVATION ? observations : weight;
 		if (measureWeight === 0) continue;
 		sums[attribute] = (sums[attribute] ?? 0) + value * measureWeight;
 		weights[attribute] = (weights[attribute] ?? 0) + measureWeight;
@@ -272,7 +288,6 @@ function foldIntoBucket(accumulator: BucketAccumulator, input: Metric, time: num
 
 function finishBucket({ row, rows, sums, weights }: BucketAccumulator): Metric {
 	for (const attribute in sums) row[attribute] = sums[attribute] / weights[attribute];
-	if (typeof row.ratio === 'number' && sums.total !== undefined && sums.count) row.ratio = sums.total / sums.count;
 	row.bucketRows = rows;
 	return row;
 }
@@ -319,7 +334,9 @@ interface GetAnalyticsOpts {
 }
 
 export async function get(metric: string, opts?: GetAnalyticsOpts): Promise<GetAnalyticsResponse> {
-	const { getAttributes, startTime, endTime, additionalConditions, log: logName, bucketMs } = opts ?? {};
+	const { getAttributes, startTime, additionalConditions, log: logName, bucketMs } = opts ?? {};
+	// A bucketed read streams only when the window pins the scan to time order, so an open end is closed.
+	const endTime = opts?.endTime ?? (bucketMs && startTime != null ? Number.MAX_SAFE_INTEGER : undefined);
 
 	// A two-sided time window bounds the primary-key (`id` = [time, nodeId]) range on both ends. When we
 	// have one, lead with it and pin execution order (below) so it drives the scan. `Table.search`
@@ -387,7 +404,6 @@ export async function get(metric: string, opts?: GetAnalyticsOpts): Promise<GetA
 	};
 
 	if (bucketMs) {
-		// a two-sided window leads the scan in primary-key order (see above), so buckets arrive in order
 		return projectBuckets(bucketResults(searchResults, bucketMs, boundedWindow), getAttributes, toResult);
 	}
 	let results = searchResults.map(toResult);
