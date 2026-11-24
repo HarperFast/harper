@@ -9,6 +9,7 @@ import { tokenize } from '../sqlTranslator/parser/lexer.ts';
 import { generatedName, isLiteralData } from '../sqlTranslator/legacySqlText.ts';
 import { astNodes } from '../sqlTranslator/sql_statement_bucket.ts';
 import clone from 'clone';
+import { walkAst } from '../sqlTranslator/walkAst.ts';
 import log from '../utility/logging/harper_logger.ts';
 import * as commonUtils from '../utility/common_utils.ts';
 import harperBridge from './harperBridge/harperBridge.ts';
@@ -203,7 +204,7 @@ class SQLSearch {
 	 * @private
 	 */
 	_getColumns() {
-		let iterator = commonUtils.astStates(this.statement);
+		let iterator = walkAst(this.statement);
 		for (let { node, path } of iterator) {
 			if (node && node.columnid) {
 				if (!this.columns[path[0]]) {
@@ -262,7 +263,7 @@ class SQLSearch {
 
 		//check for OR statement (see not above) and update numeric hash values set as strings in the statement to evaluate the table data
 		// correctly as numbers in alasql which evaluates based on data types
-		for (let { node } of commonUtils.astStates(this.statement.where)) {
+		for (let { node } of walkAst(this.statement.where)) {
 			if (node && node.op && node.op === 'OR') {
 				totalIgnore = true;
 			}
@@ -1189,7 +1190,7 @@ class SQLSearch {
 		}
 
 		let allColumns = [];
-		let iterator = commonUtils.astStates(this.columns);
+		let iterator = walkAst(this.columns);
 		for (let { node } of iterator) {
 			if (node && node.columnid) {
 				let found = this._findColumn(node);

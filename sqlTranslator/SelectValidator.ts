@@ -1,5 +1,6 @@
 'use strict';
 
+import { walkAst } from './walkAst.ts';
 import * as sqlAst from './parser/ast.ts';
 import clone from 'clone';
 import * as commonUtils from '../utility/common_utils.ts';
@@ -67,7 +68,7 @@ class SelectValidator {
 	 */
 	hasColumns() {
 		let hasColumns = false;
-		let iterator = commonUtils.astStates(this.statement);
+		let iterator = walkAst(this.statement);
 		for (let { node } of iterator) {
 			if (node && node.columnid) {
 				hasColumns = true;
@@ -132,7 +133,7 @@ class SelectValidator {
 	 * detects * in the select, if found adds all columns to the select
 	 */
 	checkColumnsForAsterisk() {
-		let iterator = commonUtils.astStates(this.statement.columns);
+		let iterator = walkAst(this.statement.columns);
 
 		// A named aggregate's argument is both its `expression` and `args[0]`, and the walk may reach it through either.
 		const aggregateArguments = new Set();
@@ -187,7 +188,7 @@ class SelectValidator {
 			return;
 		}
 
-		let iterator = commonUtils.astStates(segment);
+		let iterator = walkAst(segment);
 		let attributes = [];
 		for (let { node } of iterator) {
 			if (!commonUtils.isEmpty(node) && !commonUtils.isEmpty(node.columnid) && node.columnid !== '*') {

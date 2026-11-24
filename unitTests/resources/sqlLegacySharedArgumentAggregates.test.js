@@ -4,7 +4,7 @@ const { setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { evaluateSQL, convertSQLToAST } = require('#src/sqlTranslator/index');
-const { astStates } = require('#src/utility/common_utils');
+const { walkAst } = require('#src/sqlTranslator/walkAst');
 const SelectValidator = require('#src/sqlTranslator/SelectValidator').default;
 const { runWithOperationAuthorizationBypass } = require('#src/server/serverHelpers/operationAuthorizationState');
 const configUtils = require('#src/config/configUtils');
@@ -84,12 +84,12 @@ describe('legacy SQL: aggregates whose argument the parser shares between two fi
 		}
 	}
 
-	it('the parser shares the argument node, and astStates enters it once', () => {
+	it('the parser shares the argument node, and walkAst yields it once', () => {
 		const statement = convertSQLToAST(`SELECT MEDIAN(score) FROM ${TABLE}`).ast.statements[0];
 		const column = statement.columns[0];
 		assert.strictEqual(column.expression, column.args[0]);
 		let visits = 0;
-		for (const { node } of astStates(statement.columns)) {
+		for (const { node } of walkAst(statement.columns)) {
 			if (node === column.expression) visits++;
 		}
 		assert.strictEqual(visits, 1);
