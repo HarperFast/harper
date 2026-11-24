@@ -1051,7 +1051,7 @@ function transactional(
 			const runAction = (data: any) => {
 				// Capture the complete target after the initial allowRead has narrowed it, but before
 				// subscribe/connect implementations can mutate it. Every later recheck gets a fresh clone.
-				const admittedTarget = isSubscribeAction ? cloneRequestTarget(query) : undefined;
+				const admittedTarget = isSubscribeAction ? admittedTargetSnapshot(query) : undefined;
 				// getResource creates a fresh receiver for this dispatch. Marking that receiver, rather
 				// than caller-owned target identity, preserves the static (target, message) signature when
 				// an override copies the target or delegates asynchronously after its own return settles.
@@ -1178,6 +1178,100 @@ function cloneRequestTarget(source: any): RequestTarget {
 		if (key !== 'checkPermission') (clone as any)[key] = cloneValue(source[key]);
 	}
 	return clone;
+}
+
+// A fan-out admits thousands of subscriptions with the same target (an MQTT topic), and each one keeps its
+// snapshot for its whole life, so identical snapshots are one shared object. It is frozen: a recheck clones it
+// (readEvaluator) and _referencesRelationship only reads it. Held weakly, so the last subscription to end
+// releases it.
+const admittedSnapshots = new Map<string, WeakRef<RequestTarget>>();
+const releasedSnapshots = new FinalizationRegistry<string>((key) => {
+	// a snapshot made since for the same key replaces the collected one's entry
+	if (admittedSnapshots.get(key)?.deref() === undefined) admittedSnapshots.delete(key);
+});
+// a target this large is rare and shared by few; its key would cost more than its own snapshot
+const MAX_ADMISSION_KEY_LENGTH = 2048;
+
+/** The frozen snapshot shared by every admission `cloneRequestTarget` copies alike, or a clone of its own. */
+export function admittedTargetSnapshot(query: any): RequestTarget {
+	const key = admissionKey(query);
+	if (key === undefined) return cloneRequestTarget(query);
+	const shared = admittedSnapshots.get(key)?.deref();
+	if (shared) return shared;
+	const snapshot = deepFreeze(cloneRequestTarget(query));
+	admittedSnapshots.set(key, new WeakRef(snapshot));
+	releasedSnapshots.register(snapshot, key);
+	return snapshot;
+}
+
+/**
+ * A string equal for two sources exactly when `cloneRequestTarget` makes the same copy of each: the same
+ * search, and the same keys in the same order with equal primitives or plain objects and arrays. Undefined
+ * for a source the copy would share a value of by reference (a `rowFilter`, a class instance), that aliases
+ * an object, or whose key is too long.
+ */
+function admissionKey(source: any): string | undefined {
+	const seen = new Set<object>([source]);
+	let key = source instanceof URLSearchParams ? `?${JSON.stringify(source.toString())}` : '';
+	const appendProperties = (value: any): boolean => {
+		for (const name of Object.keys(value ?? {})) {
+			if (name === 'checkPermission') continue;
+			key += `${JSON.stringify(name)}:`;
+			if (!appendValue(value[name]) || key.length > MAX_ADMISSION_KEY_LENGTH) return false;
+			key += ',';
+		}
+		return true;
+	};
+	const appendValue = (value: any): boolean => {
+		switch (typeof value) {
+			case 'string':
+				key += JSON.stringify(value);
+				return true;
+			case 'number':
+				key += Object.is(value, -0) ? 'n-0' : `n${value}`;
+				return true;
+			case 'bigint':
+				key += `b${value}`;
+				return true;
+			case 'boolean':
+				key += value ? 't' : 'f';
+				return true;
+			case 'undefined':
+				key += 'u';
+				return true;
+			case 'object':
+				break;
+			default:
+				// a function or symbol is named only by its identity
+				return false;
+		}
+		if (value === null) {
+			key += 'z';
+			return true;
+		}
+		// the copy keeps an alias (or cycle) as one object, which a key of values cannot express
+		if (seen.has(value)) return false;
+		seen.add(value);
+		if (Array.isArray(value)) key += '[';
+		else {
+			const prototype = Object.getPrototypeOf(value);
+			if (prototype === Object.prototype) key += '{';
+			else if (prototype === null) key += '{0';
+			else return false;
+		}
+		if (!appendProperties(value)) return false;
+		key += '}';
+		return true;
+	};
+	return appendProperties(source) ? key : undefined;
+}
+
+function deepFreeze<T>(value: T): T {
+	if (value !== null && typeof value === 'object' && !Object.isFrozen(value)) {
+		Object.freeze(value);
+		for (const key of Object.keys(value)) deepFreeze((value as any)[key]);
+	}
+	return value;
 }
 
 function hasPermissionControl(value: any, seen = new WeakSet<object>()): boolean {
