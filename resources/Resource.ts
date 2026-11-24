@@ -1247,8 +1247,11 @@ function appendKeyPart(builder: AdmissionKeyBuilder, part: string): boolean {
 
 // checked before stringifying, which may grow it sixfold
 function appendKeyString(builder: AdmissionKeyBuilder, value: string): boolean {
-	return value.length < MAX_ADMISSION_KEY_LENGTH - builder.length && appendKeyPart(builder, JSON.stringify(value));
+	if (value.length >= MAX_ADMISSION_KEY_LENGTH - builder.length) return false;
+	// JSON.stringify of a printable ASCII string with no quote or backslash is that string quoted, and far cheaper
+	return appendKeyPart(builder, NEEDS_NO_ESCAPE.test(value) ? `"${value}"` : JSON.stringify(value));
 }
+const NEEDS_NO_ESCAPE = /^[\x20\x21\x23-\x5b\x5d-\x7e]*$/;
 
 function appendKeyProperties(builder: AdmissionKeyBuilder, value: any): boolean {
 	for (const name of Object.keys(value ?? {})) {
@@ -1283,14 +1286,34 @@ function appendKeyValue(builder: AdmissionKeyBuilder, value: any): boolean {
 	if (value === builder.source || builder.seen?.has(value)) return false;
 	(builder.seen ??= new Set()).add(value);
 	let opening: string;
-	if (Array.isArray(value)) opening = '[';
-	else {
+	if (Array.isArray(value)) {
+		// a select is a list of names: one stringify, rather than a part per index and name
+		const strings = denseStringsLength(value);
+		if (strings >= 0)
+			return strings < MAX_ADMISSION_KEY_LENGTH - builder.length && appendKeyPart(builder, `S${JSON.stringify(value)}`);
+		opening = '[';
+	} else {
 		const prototype = Object.getPrototypeOf(value);
 		if (prototype === Object.prototype) opening = '{';
 		else if (prototype === null) opening = '{0';
 		else return false;
 	}
 	return appendKeyPart(builder, opening) && appendKeyProperties(builder, value) && appendKeyPart(builder, '}');
+}
+
+/** The total length of an array of strings with no holes or other properties, or -1. */
+function denseStringsLength(array: any[]): number {
+	const names = Object.keys(array);
+	const { length } = array;
+	// index names come first, ascending, so all of them are present when the last is
+	if (names.length !== length || (length > 0 && names[length - 1] !== String(length - 1))) return -1;
+	let total = 0;
+	for (let index = 0; index < length; index++) {
+		const element = array[index];
+		if (typeof element !== 'string') return -1;
+		total += element.length;
+	}
+	return total;
 }
 
 function deepFreeze<T>(value: T): T {

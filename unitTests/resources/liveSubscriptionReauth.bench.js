@@ -30,6 +30,8 @@ const ROUNDS = 3;
 const TABLE_NAME = 'ReauthBench';
 // every user subscribes to the same topics (MQTT fan-out), or with REAUTH_BENCH_UNIQUE_TOPICS each to its own
 const UNIQUE_TOPICS = Boolean(process.env.REAUTH_BENCH_UNIQUE_TOPICS);
+// with REAUTH_BENCH_ATTRIBUTES, the role reads all but one of that many attributes, so allowRead writes a select
+const ATTRIBUTES = Array.from({ length: Number(process.env.REAUTH_BENCH_ATTRIBUTES) || 0 }, (_, i) => `attribute_${i}`);
 const topic = (userIndex, n) => (UNIQUE_TOPICS ? `topic-${userIndex}-${n}` : `topic-${n}`);
 
 const roleId = (index) => `reauth_bench_role_${index}`;
@@ -43,7 +45,18 @@ function benchRole(index) {
 			super_user: false,
 			test: {
 				tables: {
-					[TABLE_NAME]: { read: true, insert: false, update: false, delete: false, attribute_permissions: [] },
+					[TABLE_NAME]: {
+						read: true,
+						insert: false,
+						update: false,
+						delete: false,
+						attribute_permissions: ATTRIBUTES.map((name, i) => ({
+							attribute_name: name,
+							read: i > 0,
+							insert: false,
+							update: false,
+						})),
+					},
 				},
 			},
 		},
@@ -139,7 +152,7 @@ describe('Benchmark: live subscription re-authorization at scale', function () {
 		const Table = table({
 			table: TABLE_NAME,
 			database: 'test',
-			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'value' }],
+			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'value' }, ...ATTRIBUTES.map((name) => ({ name }))],
 		});
 		Bench = class extends Table {
 			subscribe() {
