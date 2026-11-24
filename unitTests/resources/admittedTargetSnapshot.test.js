@@ -142,6 +142,15 @@ describe('admittedTargetSnapshot', () => {
 			[target('/pair', { checkPermission: true }), target('/pair')],
 			[target('/pair/'), target('/pair')],
 			[target('/pair'), Object.assign(Object.create(null), { id: 'pair' })],
+			// a relationship's select is a list of names that also carries the relationship's name
+			[
+				target('/pair', { select: ['id', ['name']] }),
+				target('/pair', { select: ['id', Object.assign(['name'], { name: 'brand' })] }),
+			],
+			[
+				target('/pair', { select: ['id', Object.assign(['name'], { name: 'brand' })] }),
+				target('/pair', { select: ['id', Object.assign(['name'], { name: 'owner' })] }),
+			],
 		];
 		let shared = 0;
 		for (const [first, second] of nearMisses) {
