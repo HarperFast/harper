@@ -1284,7 +1284,6 @@ function appendKeyValue(builder: AdmissionKeyBuilder, value: any): boolean {
 		case 'object':
 			break;
 		default:
-			// a function or symbol is named only by its identity
 			return false;
 	}
 	if (value === null) return appendKeyPart(builder, 'z');
