@@ -28,6 +28,9 @@ const SUBSCRIPTIONS_PER_USER = Number(process.env.REAUTH_BENCH_SUBS_PER_USER) ||
 const ROLES = 50;
 const ROUNDS = 3;
 const TABLE_NAME = 'ReauthBench';
+// every user subscribes to the same topics (MQTT fan-out), or with REAUTH_BENCH_UNIQUE_TOPICS each to its own
+const UNIQUE_TOPICS = Boolean(process.env.REAUTH_BENCH_UNIQUE_TOPICS);
+const topic = (userIndex, n) => (UNIQUE_TOPICS ? `topic-${userIndex}-${n}` : `topic-${n}`);
 
 const roleId = (index) => `reauth_bench_role_${index}`;
 const username = (index) => `reauth_bench_user_${index}`;
@@ -149,14 +152,14 @@ describe('Benchmark: live subscription re-authorization at scale', function () {
 		}
 		await testUtils.seedUsers(users);
 
-		// a sweep's garbage and the users above would otherwise be counted against the subscriptions
+		// the garbage seeding the users left would otherwise be counted against the subscriptions
 		global.gc();
 		const heapBefore = process.memoryUsage().heapUsed;
 		const registrationStart = performance.now();
 		for (let index = 0; index < USERS; index++) {
 			const user = await userModule.findAndValidateUser(username(index), undefined, false);
 			for (let n = 0; n < SUBSCRIPTIONS_PER_USER; n++) {
-				await Bench.subscribe(`topic-${n}`, undefined, countingContext(user));
+				await Bench.subscribe(topic(index, n), undefined, countingContext(user));
 			}
 		}
 		const registrationTime = performance.now() - registrationStart;
