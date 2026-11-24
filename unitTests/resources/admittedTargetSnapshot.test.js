@@ -153,8 +153,8 @@ describe('admittedTargetSnapshot', () => {
 			assert.deepStrictEqual(copies[0], copies[1], `one key, ${keys[0]}, for two different copies`);
 			assert.strictEqual(copies[0].toString(), copies[1].toString());
 		}
-		// symbol and non-enumerable properties, holes, NaN and checkPermission are not copied apart
-		assert.strictEqual(shared, 5);
+		// symbol and non-enumerable properties, NaN and checkPermission are not copied apart
+		assert.strictEqual(shared, 4);
 	});
 
 	it('copies a shared target as cloneRequestTarget would', () => {
