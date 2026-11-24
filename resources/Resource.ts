@@ -1138,7 +1138,7 @@ function authorizeSearchResult(result: any, user: any) {
 		: result;
 }
 
-/** @internal */
+/** @internal admissionKey encodes exactly what this copies, so a change here changes it too. */
 export function cloneRequestTarget(source: any): RequestTarget {
 	const clone = new RequestTarget(source instanceof URLSearchParams ? source.toString() : undefined);
 	const seen = new WeakMap<object, any>();
@@ -1176,8 +1176,8 @@ export function cloneRequestTarget(source: any): RequestTarget {
 const sharedSnapshots = new Map<string, RequestTarget>();
 // beyond this many targets subscribed in a cycle, a least-recently-used cache would never hit
 const MAX_SHARED_SNAPSHOTS = 1024;
-// a target this large is rare and shared by few; its key would cost more than its own snapshot
-const MAX_ADMISSION_KEY_LENGTH = 1024;
+// room for the select a role with attribute permissions writes; past it, a target keeps a clone of its own
+const MAX_ADMISSION_KEY_LENGTH = 4096;
 
 /**
  * A frozen snapshot shared with recent admissions `cloneRequestTarget` copies alike, or a clone of its own.
@@ -1190,7 +1190,7 @@ export function admittedTargetSnapshot(query: any): RequestTarget {
 	if (snapshot) sharedSnapshots.delete(key);
 	else {
 		snapshot = deepFreeze(cloneRequestTarget(query));
-		// evicts the least recently admitted; its subscriptions keep it
+		// the evicted snapshot stays with the subscriptions that hold it
 		if (sharedSnapshots.size >= MAX_SHARED_SNAPSHOTS) sharedSnapshots.delete(sharedSnapshots.keys().next().value!);
 	}
 	sharedSnapshots.set(key, snapshot);

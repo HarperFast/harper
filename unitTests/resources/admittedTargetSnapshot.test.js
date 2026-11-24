@@ -19,6 +19,12 @@ describe('admittedTargetSnapshot', () => {
 		assert.ok(Object.isFrozen(first) && Object.isFrozen(first.select) && Object.isFrozen(first.conditions[0]));
 	});
 
+	it('shares the select a role with attribute permissions writes', () => {
+		const select = () => Array.from({ length: 100 }, (_, index) => `readable_attribute_${index}`);
+		const first = admittedTargetSnapshot(target('/narrowed', { select: select() }));
+		assert.strictEqual(admittedTargetSnapshot(target('/narrowed', { select: select() })), first);
+	});
+
 	it('does not share the caller’s objects, or freeze them', () => {
 		const select = ['a'];
 		const query = target('/unshared', { select });
@@ -182,7 +188,6 @@ describe('admittedTargetSnapshot', () => {
 		const first = admittedTargetSnapshot(target('/cold-0'));
 		for (let index = 1; index < 1100; index++) {
 			admittedTargetSnapshot(target(`/cold-${index}`));
-			// a target admitted again stays shared
 			if (index % 500 === 0) assert.strictEqual(admittedTargetSnapshot(target('/hot')), hot);
 		}
 		assert.strictEqual(admittedTargetSnapshot(target('/hot')), hot);
