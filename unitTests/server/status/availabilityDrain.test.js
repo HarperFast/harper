@@ -70,22 +70,24 @@ describe('availability with drainOnLoadFailure', () => {
 	describe('across threads', () => {
 		let collections = 0;
 		let threadStatuses = [];
+		let complete = true;
 		const entry = (level, extra) => ({ status: level, lastChecked: new Date(), ...extra });
 
 		before(() => {
-			crossThreadCollector.collect = async () => {
+			crossThreadCollector.collectReport = async () => {
 				collections++;
-				return new Map(threadStatuses);
+				return { statuses: new Map(threadStatuses), complete };
 			};
 		});
 
 		beforeEach(() => {
 			collections = 0;
 			threadStatuses = [];
+			complete = true;
 		});
 
 		after(() => {
-			delete crossThreadCollector.collect;
+			delete crossThreadCollector.collectReport;
 		});
 
 		it('drains on a load failure only another thread recorded', async () => {
@@ -146,6 +148,36 @@ describe('availability with drainOnLoadFailure', () => {
 			assert.strictEqual(collections, 2);
 			await delay(0);
 			assert.strictEqual((await availability())?.status, 'Available');
+		});
+
+		it('keeps a known failure through a collection a thread did not answer, and clears it on a complete one', async () => {
+			threadStatuses = [['app.jsResource@worker-1', entry('error', { loadFailed: true })]];
+			assert.strictEqual((await freshAvailability())?.status, 'Unavailable');
+
+			complete = false;
+			threadStatuses = [['app.other@worker-2', entry('healthy', { loadFailed: true })]];
+			await delay(2100);
+			await availability();
+			await delay(0);
+			const partial = await availability();
+			assert.strictEqual(partial?.status, 'Unavailable');
+			assert.strictEqual(partial.message, 'Failed to load: app.jsResource, app.other');
+
+			complete = true;
+			threadStatuses = [];
+			await delay(2100);
+			await availability();
+			await delay(0);
+			assert.strictEqual((await availability())?.status, 'Available');
+		});
+
+		it('passes the no-id records through unchanged when nothing failed to load', async () => {
+			const all = await status.get({});
+			assert.strictEqual(collections, 1);
+			assert.ok(!Array.isArray(all.systemStatus));
+			const records = [];
+			for await (const record of all.systemStatus) records.push(record);
+			assert.strictEqual(records.find((record) => record.id === 'availability')?.status, 'Available');
 		});
 
 		it('the no-id response derives availability from the same single collection', async () => {

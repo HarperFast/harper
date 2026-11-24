@@ -4,7 +4,7 @@ import { loggerWithTag } from '../../utility/logging/logger.ts';
 import { validateStatus } from '../../validation/statusValidator.ts';
 import { type StatusId, type StatusValueMap, type StatusRecord, DEFAULT_STATUS_ID } from './definitions.ts';
 import { internal as statusInternal, type AggregatedComponentStatus } from '../../components/status/index.ts';
-import type { ComponentStatusAbnormality } from '../../components/status/types.ts';
+import type { ComponentStatusAbnormality, ComponentStatusSummary } from '../../components/status/types.ts';
 import { buildHierarchy, type StatusNode } from '../../components/status/hierarchy.ts';
 import { restartNeeded } from '../../components/requestRestart.ts';
 import { sendItcEvent } from '../threads/itc.ts';
@@ -174,11 +174,11 @@ async function getAllStatus({ components, middleware }: Partial<StatusRequestBod
 	statusLogger.debug?.('getAllStatus');
 	const statusRecords = getStatusTable().search([]);
 
-	const threadStatuses = drainOnLoadFailure()
-		? await statusInternal.crossThreadCollector.collect(statusInternal.componentStatusRegistry)
+	const collection = drainOnLoadFailure()
+		? await statusInternal.crossThreadCollector.collectReport(statusInternal.componentStatusRegistry)
 		: undefined;
-	const aggregatedStatuses = threadStatuses
-		? statusInternal.StatusAggregator.aggregate(threadStatuses)
+	const aggregatedStatuses = collection
+		? statusInternal.StatusAggregator.aggregate(collection.statuses)
 		: await statusInternal.query.allThreads();
 	const componentStatusArray: AggregatedComponentStatusWithName[] = Array.from(aggregatedStatuses.entries()).map(
 		([name, status]) => ({
@@ -193,13 +193,11 @@ async function getAllStatus({ components, middleware }: Partial<StatusRequestBod
 
 	// Get restart flag status
 	const restartRequired = restartNeeded();
+	const failureMessage = collection ? recordLoadFailures(collection) : undefined;
 
 	const summary: AllStatusSummary = {
-		systemStatus: threadStatuses
-			? await systemStatusWithAvailability(
-					statusRecords,
-					loadFailureMessage(statusInternal.failedLoads(threadStatuses))
-				)
+		systemStatus: failureMessage
+			? await systemStatusWithAvailability(statusRecords, failureMessage)
 			: (statusRecords as Promise<AsyncIterable<StatusRecord>>),
 		componentStatus: componentStatusArray,
 		restartRequired,
@@ -243,18 +241,32 @@ async function systemStatusWithAvailability(
 }
 
 const LOAD_FAILURES_TTL_MS = 2000;
-let loadFailures: { message: string | undefined; at: number } | undefined;
+let loadFailures: { failed: string[]; message: string | undefined; at: number } | undefined;
 let loadFailuresRefresh: Promise<string | undefined> | undefined;
+
+// A collection some thread did not answer cannot show that thread recovered, so it adds failures but
+// clears none; only a complete one does.
+function recordLoadFailures(collection: {
+	statuses: Map<string, ComponentStatusSummary>;
+	complete: boolean;
+}): string | undefined {
+	const collected = statusInternal.failedLoads(collection.statuses);
+	const failed =
+		collection.complete || !loadFailures ? collected : [...new Set([...loadFailures.failed, ...collected])];
+	const message = loadFailureMessage(failed);
+	loadFailures = { failed, message, at: performance.now() };
+	return message;
+}
 
 function refreshLoadFailures(): Promise<string | undefined> {
 	if (loadFailuresRefresh) return loadFailuresRefresh;
 	const refresh: Promise<string | undefined> = statusInternal.crossThreadCollector
-		.collect(statusInternal.componentStatusRegistry)
-		.then((threadStatuses) => {
-			const message = loadFailureMessage(statusInternal.failedLoads(threadStatuses));
-			if (loadFailuresRefresh === refresh) loadFailures = { message, at: performance.now() };
-			return message;
-		})
+		.collectReport(statusInternal.componentStatusRegistry)
+		.then((collection) =>
+			loadFailuresRefresh === refresh
+				? recordLoadFailures(collection)
+				: loadFailureMessage(statusInternal.failedLoads(collection.statuses))
+		)
 		.finally(() => {
 			if (loadFailuresRefresh === refresh) loadFailuresRefresh = undefined;
 		});
@@ -262,8 +274,7 @@ function refreshLoadFailures(): Promise<string | undefined> {
 	return refresh;
 }
 
-// After the first collection a stale result is served while the next one runs, so a thread slow to
-// answer cannot stall a health probe.
+// A thread slow to answer must not stall a health probe, so a stale result is served while refreshing.
 function currentLoadFailures(): string | undefined | Promise<string | undefined> {
 	if (!loadFailures) return refreshLoadFailures();
 	if (!loadFailuresRefresh && performance.now() - loadFailures.at > LOAD_FAILURES_TTL_MS)

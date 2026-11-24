@@ -152,9 +152,6 @@ export const lifecycle = {
 		componentStatusRegistry.markLoaded(componentName, message);
 	},
 
-	/**
-	 * Mark a load complete while keeping a status the component reported during it
-	 */
 	completed(componentName: string): void {
 		componentStatusRegistry.markLoadSucceeded(componentName);
 	},

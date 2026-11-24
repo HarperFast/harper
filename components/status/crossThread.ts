@@ -136,6 +136,17 @@ export class CrossThreadStatusCollector {
 	 * Returns a Map with component names namespaced by worker index
 	 */
 	public async collect(registry: ComponentStatusRegistry): Promise<Map<string, ComponentStatusSummary>> {
+		return (await this.collectReport(registry)).statuses;
+	}
+
+	/**
+	 * Like collect(), and also says whether every expected thread answered: a timeout or a failed
+	 * broadcast resolves with the answers that did arrive, or with this thread's statuses alone.
+	 */
+	public async collectReport(
+		registry: ComponentStatusRegistry
+	): Promise<{ statuses: Map<string, ComponentStatusSummary>; complete: boolean }> {
+		let timedOut = false;
 		try {
 			// Ensure listener is attached
 			this.attachListener();
@@ -171,6 +182,7 @@ export class CrossThreadStatusCollector {
 				const timeoutHandle = setTimeout(() => {
 					if (!resolved) {
 						resolved = true;
+						timedOut = true;
 						const collectedResponses = this.awaitingResponses.get(requestId) || new Map();
 						this.awaitingResponses.delete(requestId);
 						// Log timeout with diagnostic info
@@ -226,7 +238,7 @@ export class CrossThreadStatusCollector {
 			}
 
 			logger.debug?.(`Collected component status from ${collectedResponses.length + 1} threads (including local)`);
-			return aggregatedStatuses;
+			return { statuses: aggregatedStatuses, complete: !timedOut };
 		} catch (error) {
 			if (error instanceof ITCError) {
 				logger.error?.(`ITC failure during component status collection: ${error.message}`);
@@ -240,7 +252,7 @@ export class CrossThreadStatusCollector {
 			);
 
 			// Fallback to local status only
-			return this.getLocalStatusOnly(registry);
+			return { statuses: this.getLocalStatusOnly(registry), complete: false };
 		}
 	}
 

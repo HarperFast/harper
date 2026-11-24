@@ -1,7 +1,4 @@
 /**
- * The failure happens on an HTTP worker while get_status runs on the main thread, which never runs
- * the failing plugin.
- *
  * Skipped on Windows: restart_service http_workers crashes Harper on Windows (HarperFast/harper#549).
  */
 import { suite, test, before, after } from 'node:test';
@@ -33,9 +30,10 @@ suite('drainOnLoadFailure', { skip: process.platform === 'win32' }, (ctx: Contex
 		const dataRootDir = await mkdtemp(
 			join(process.env.HARPER_INTEGRATION_TEST_INSTALL_PARENT_DIR || tmpdir(), 'harper-integration-test-')
 		);
+		// Set before anything can throw, so teardownHarper removes the root whatever fails next.
+		ctx.harper = { dataRootDir };
 		componentsDir = join(dataRootDir, 'components');
 		await cp(BROKEN_FIXTURE, join(componentsDir, BROKEN_APP), { recursive: true, dereference: true });
-		ctx.harper = { dataRootDir };
 		await startHarper(ctx, { config: { threads: { count: 1 }, status: { drainOnLoadFailure: true } } });
 	});
 
