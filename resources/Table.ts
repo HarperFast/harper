@@ -825,6 +825,12 @@ export const INVALIDATED = 1;
 // entries are independent of the cached body. Exclusive with INVALIDATED; placement metadata stays.
 export const REPLICA = 4;
 export const EVICTED = 8; // note that 2 is reserved for timestamps
+// Marks the stand-in entry for a key a query on a caching table names but the local store lacks; selecting it
+// reads the key from the source, as get() does on a miss (harper#1293).
+export const UNCACHED_KEY = Symbol('uncached-key');
+export function uncachedEntry(key: Id): Partial<Entry> {
+	return { key, value: null, [UNCACHED_KEY]: true } as Partial<Entry>;
+}
 export { FULL_WRITE_HEAD };
 /**
  * The log key of a flagged row's head write, which with the writer identifies that write on every node that
@@ -10321,7 +10327,7 @@ export function makeTable(options): TableResourceClass {
 					let lastGroupingValue: any;
 					let firstEntry = true;
 					function collect(entry): Promise<unknown> | undefined {
-						if (prepareForSort && entry.metadataFlags & (INVALIDATED | EVICTED)) {
+						if (prepareForSort && (entry.metadataFlags & (INVALIDATED | EVICTED) || entry[UNCACHED_KEY])) {
 							const prepared = prepareForSort(entry);
 							// the read can close during the reload, or synchronously from a stale-while-revalidate hook
 							if (prepared?.then) return prepared.then((prepared) => (stopped() ? undefined : collectKeys(prepared)));
@@ -10633,11 +10639,27 @@ export function makeTable(options): TableResourceClass {
 			const asyncLoadOptions = { transaction: readTxn, lazy, ensureLoaded: checkLoaded, async: true };
 			// so the materializer does not consult the stale-while-revalidate hook a second time
 			let staleKept: WeakSet<Entry>;
+			// The cold-miss read get() makes; an origin's not-found is no row, as an absent key is to any query
+			const loadUncached = (id: Id): MaybePromise<Entry | typeof SKIP | undefined> => {
+				if (!ensure_loaded || context?.onlyIfCached || !hasSourceGet) return canSkip ? SKIP : undefined;
+				return when(
+					ensureLoadedFromSource(source, id, undefined, context) as MaybePromise<Entry>,
+					(loaded) => (selectionStopped ? SKIP : loaded?.value != null ? loaded : canSkip ? SKIP : undefined),
+					(error) => {
+						if (isNotFoundFailure(error)) return canSkip ? SKIP : undefined;
+						throw error;
+					}
+				) as MaybePromise<Entry | typeof SKIP | undefined>;
+			};
 			// Transform an entry to a record. Note that *this* instance is intended to be the iterator.
 			const transform = function (entry: Entry) {
 				if (selectionStopped) return SKIP;
 				let record;
 				if (context?.transaction?.stale) context.transaction.stale = false;
+				if (hasSourceGet && entry?.[UNCACHED_KEY]) {
+					const loaded = loadUncached(entry.key);
+					return when(loaded, (loaded) => (loaded && loaded !== SKIP ? transform.call(this, loaded) : loaded));
+				}
 				if (entry != undefined) {
 					record = entry.deref ? entry.deref() : entry.value;
 					if (checkLoaded && entry.metadataFlags & REPLICA && record) refreshReplicaOnRead(entry);
@@ -10726,6 +10748,8 @@ export function makeTable(options): TableResourceClass {
 								}
 							} else if (resolver.loadEntries && !this?.isSync) {
 								value = resolver.loadEntries(record, context);
+								if (resolver.from && ensure_loaded && !context?.onlyIfCached)
+									value = when(value, (loaded) => markUncachedTargets(resolver, record, loaded));
 							} else {
 								value = resolver(record, context, entry, true, sort);
 							}
@@ -10881,6 +10905,8 @@ export function makeTable(options): TableResourceClass {
 			if (ensure_loaded && (hasSourceGet || sourceLoad))
 				(transform as any).prepareForSort = (entry: Entry) => {
 					if (selectionStopped) return SKIP;
+					if (entry[UNCACHED_KEY])
+						return when(loadUncached(entry.key), (loaded) => loaded ?? { key: entry.key, value: null });
 					if (!(entry.metadataFlags & (INVALIDATED | EVICTED)) || context?.onlyIfCached) return entry;
 					const id = entry.key;
 					if (hasSourceGet && !context?.noCache && !needsResidentLoad(entry, context)) {
@@ -15328,6 +15354,22 @@ export function makeTable(options): TableResourceClass {
 		if (TableResource.loadAsInstance === false) for (const entry of entries) freezeRecord(entry?.value);
 		return filterMissing ? entries.filter(exists) : entries;
 	}
+	// A forward relationship holds its targets' keys, so a target its caching table lacks is read from the source like a
+	// get() of that key; a filterMissing edge has already dropped those positions, so it reads only what is cached
+	function markUncachedTargets(resolver: any, record: any, loaded: any) {
+		const relatedTable = resolver.definition?.tableClass;
+		if (!relatedTable?.isCaching || resolver.filterMissing) return loaded;
+		const ids = record[resolver.from];
+		if (ids == null) return loaded;
+		if (!resolver.toMany) return isUncachedTarget(loaded) ? uncachedEntry(ids) : loaded;
+		if (!Array.isArray(loaded)) return loaded;
+		const keys = Array.isArray(ids) ? ids : [ids];
+		let marked: any[];
+		for (let i = 0; i < loaded.length; i++) {
+			if (isUncachedTarget(loaded[i]) && keys[i] != null) (marked ??= loaded.slice())[i] = uncachedEntry(keys[i]);
+		}
+		return marked ?? loaded;
+	}
 	function markRelatedReadUncacheable(context: Context) {
 		const ctx = context ?? contextStorage.getStore();
 		if (ctx && !('replacingVersion' in ctx)) ctx.lastModified = UNCACHEABLE_TIMESTAMP;
@@ -18090,6 +18132,10 @@ const RELATED_READS_IN_FLIGHT = 16;
 // for filtering
 function exists(value) {
 	return value != null;
+}
+// what a get() of the key would fetch: no record, and none an invalidation or eviction left for the read transform
+function isUncachedTarget(entry: any): boolean {
+	return entry?.value == null && !(entry?.metadataFlags & (INVALIDATED | EVICTED));
 }
 
 function stringify(value) {
