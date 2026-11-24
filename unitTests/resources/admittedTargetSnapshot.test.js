@@ -1,10 +1,8 @@
 'use strict';
 
 const assert = require('node:assert');
-const { admittedTargetSnapshot } = require('#src/resources/Resource');
+const { admittedTargetSnapshot, cloneRequestTarget } = require('#src/resources/Resource');
 const { RequestTarget } = require('#src/resources/RequestTarget');
-
-const turn = () => new Promise((resolve) => setImmediate(resolve));
 
 function target(path, properties = {}) {
 	return Object.assign(new RequestTarget(path), properties);
@@ -98,17 +96,59 @@ describe('admittedTargetSnapshot', () => {
 		assert.strictEqual(aliased.limit, aliased.offset, 'the copy keeps the alias');
 	});
 
-	it('holds a snapshot only while an admission references it', async () => {
-		let snapshot = admittedTargetSnapshot(target('/released', { select: ['a'] }));
-		const reference = new WeakRef(snapshot);
-		snapshot = undefined;
-		for (let attempt = 0; attempt < 5 && reference.deref(); attempt++) {
-			await turn();
-			global.gc();
+	it('gives an oversized, deeply nested or string-conditioned target a clone of its own, without throwing', () => {
+		let nested = {};
+		for (let depth = 0; depth < 2000; depth++) nested = { a: nested };
+		const unshareable = [
+			() => target('/large', { limit: 'x'.repeat(100_000) }),
+			() => target('/large', { conditions: nested }),
+			// someRelationshipPath replaces it with an array, which a frozen snapshot would refuse
+			() => target('/large', { conditions: 'abc' }),
+		];
+		for (const make of unshareable) {
+			const first = admittedTargetSnapshot(make());
+			assert.notStrictEqual(admittedTargetSnapshot(make()), first);
+			assert.ok(!Object.isFrozen(first));
 		}
-		assert.strictEqual(reference.deref(), undefined, 'the cache kept the snapshot alive');
-		const replacement = admittedTargetSnapshot(target('/released', { select: ['a'] }));
-		assert.deepStrictEqual(replacement.select, ['a']);
-		assert.strictEqual(admittedTargetSnapshot(target('/released', { select: ['a'] })), replacement);
+	});
+
+	it('copies a shared target as cloneRequestTarget would', () => {
+		const fixtures = [
+			target('/copy?a=1&b=2'),
+			target('/copy/', { select: ['a', { name: 'b', select: ['c'] }] }),
+			target('/copy', {
+				conditions: [
+					{ attribute: 'a', value: -0 },
+					{ attribute: 'b', value: 1n },
+				],
+			}),
+			target('/copy', {
+				sparse: Object.assign(new Array(3), { 0: 1, 2: 3 }),
+				keyed: Object.assign([1], { extra: true }),
+			}),
+			target('/copy', { sort: { attribute: 'a', next: { attribute: 'b', descending: true } } }),
+			target('/copy', { bare: Object.assign(Object.create(null), { a: null, b: undefined }) }),
+			Object.assign(Object.create(null), { id: 'plain', select: ['a'] }),
+		];
+		for (const fixture of fixtures) {
+			const snapshot = admittedTargetSnapshot(fixture);
+			assert.ok(Object.isFrozen(snapshot), 'the fixture should be shareable');
+			assert.deepStrictEqual(snapshot, cloneRequestTarget(fixture));
+			assert.strictEqual(snapshot.toString(), cloneRequestTarget(fixture).toString());
+		}
+	});
+
+	it('keeps only the most recently admitted targets', () => {
+		const hot = admittedTargetSnapshot(target('/hot'));
+		const first = admittedTargetSnapshot(target('/cold-0'));
+		for (let index = 1; index < 300; index++) {
+			admittedTargetSnapshot(target(`/cold-${index}`));
+			// a target admitted again stays shared
+			if (index % 100 === 0) assert.strictEqual(admittedTargetSnapshot(target('/hot')), hot);
+		}
+		assert.strictEqual(admittedTargetSnapshot(target('/hot')), hot);
+		const readmitted = admittedTargetSnapshot(target('/cold-0'));
+		assert.notStrictEqual(readmitted, first, 'an evicted target gets a new snapshot');
+		assert.deepStrictEqual(readmitted, first);
 	});
 });
