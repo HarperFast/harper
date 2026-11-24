@@ -361,10 +361,18 @@ Options (all optional; prefer setting these via `@table` schema directives):
 
 <VersionBadge type="changed" version="v5.4.2" /> A query also fetches a record the table has not cached when the query names that record's primary key:
 
-- A query whose only condition is equality on the primary key, such as REST `GET /MyCache/?id=12` or GraphQL `{ MyCache(id: "12") { id } }`, or an `or` of such conditions.
-- A selected `@relationship(from: ...)` attribute whose related table is a caching table, such as `parent` in `select(id,parent)` or `{ MyCache(id: "12") { parent { id } } }`.
+- A query whose only condition is equality on the primary key, such as REST `GET /MyCache/?id=12` or GraphQL `{ MyCache(id: "12") { id } }`. In an `or`, each branch that is such an equality fetches its key.
+- A selected `@relationship(from: ...)` attribute whose related table is a caching table, such as `parent` in `select(id,parent)` or `{ MyCache(id: "12") { parent { id } } }`. A relationship declared with `filterMissing` leaves a target the table has not cached out of the results instead.
 
-The fetch is the one `get` makes, so the record is cached for later reads. A record the source does not return, or a 404 or 410 the source throws, is left out of the results. Other queries return only cached records, because they do not name the records to fetch. These include queries on other attributes, `@relationship(to: ...)` lists, and a primary key equality combined with other conditions, which are checked against the cached record. A read with `onlyIfCached` or `ensureLoaded: false` also returns only cached records. Before v5.4.2 only `get` by primary key fetched a missing record from the source.
+The fetch is the one `get` makes, so the record is cached for later reads. A record the source does not return, or a 404 or 410 the source throws, is left out of the results, and a relationship to it is `undefined`. Other queries return only cached records, because they do not name the records to fetch. These include:
+
+- queries on other attributes and `@relationship(to: ...)` lists
+- a primary key equality combined with other conditions, which are checked against the cached record
+- a search on a table whose `allowRead` sets a `rowFilter`
+- a delete by query, which deletes only cached records
+- a read with `onlyIfCached` or `ensureLoaded: false`
+
+Before v5.4.2 only `get` by primary key fetched a missing record from the source.
 
 Harper automatically serializes concurrent requests for the same missing or stale record — all waiting requests share a single upstream fetch, preventing cache stampedes.
 
