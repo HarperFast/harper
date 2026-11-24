@@ -174,19 +174,39 @@ describe('availability with drainOnLoadFailure', () => {
 			assert.strictEqual((await availability())?.status, 'Available');
 		});
 
-		it('drops a collection that finishes after a newer one was recorded', async () => {
-			const older = (heldCollection = Promise.withResolvers());
-			const olderRead = freshAvailability();
+		it('a summary during a refresh joins it rather than collecting again', async () => {
+			const held = (heldCollection = Promise.withResolvers());
+			const probe = freshAvailability();
 			while (collections === 0) await delay(0);
 			heldCollection = undefined;
+			const summary = status.get({});
+			await delay(0);
+			assert.strictEqual(collections, 1);
 
-			threadStatuses = [['app.jsResource@worker-1', entry('error', { loadFailed: true })]];
-			await status.get({});
-			older.resolve({ statuses: new Map(), complete: true });
+			held.resolve({
+				statuses: new Map([['app.jsResource@worker-1', entry('error', { loadFailed: true })]]),
+				complete: true,
+			});
+			assert.strictEqual((await probe)?.status, 'Unavailable');
+			const all = await summary;
+			assert.strictEqual(all.systemStatus.find((record) => record.id === 'availability')?.status, 'Unavailable');
+			assert.strictEqual(collections, 1);
+		});
 
-			assert.strictEqual((await olderRead)?.status, 'Unavailable');
-			assert.strictEqual((await availability())?.status, 'Unavailable');
-			assert.strictEqual(collections, 2);
+		it('drops a collection still running when the cache was reset', async () => {
+			const held = (heldCollection = Promise.withResolvers());
+			const stale = freshAvailability();
+			while (collections === 0) await delay(0);
+			heldCollection = undefined;
+			status.resetLoadFailuresCache();
+			assert.strictEqual((await availability())?.status, 'Available');
+
+			held.resolve({
+				statuses: new Map([['app.jsResource@worker-1', entry('error', { loadFailed: true })]]),
+				complete: true,
+			});
+			assert.strictEqual((await stale)?.status, 'Unavailable');
+			assert.strictEqual((await availability())?.status, 'Available');
 		});
 
 		it('passes the no-id records through unchanged when nothing failed to load', async () => {
