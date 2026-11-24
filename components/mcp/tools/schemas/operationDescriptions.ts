@@ -95,7 +95,7 @@ export const OPERATION_DESCRIPTIONS: Record<string, string> = {
 		'Returns one entry from the in-memory status KV that components publish health and progress to. With no id, returns aggregated status across threads; pass components:true to include the component status tree with parent status rollups, or middleware:true to include the resolved HTTP/upgrade/WebSocket middleware chain order per port. Safe to poll. Use system_information for server-level health.',
 	// get_analytics: resources/analytics/read.ts:44 — Metric series read with filtering + windowing.
 	get_analytics:
-		'Returns analytics metric values with optional attribute filtering, time windowing, and result coalescing. Pair with list_metrics to discover available metrics.',
+		'Returns analytics metric values with optional attribute filtering, time windowing, time bucketing (bucket_ms), and result coalescing. Pair with list_metrics to discover available metrics.',
 	// system_information: utility/environment/systemInformation.ts:695 — Host + process metrics snapshot.
 	system_information:
 		'Snapshot of host metrics: CPU, memory, disk, network, replication lag, process stats, table sizes, database metrics. Heavy — scope with the `attributes` argument (e.g. ["memory","replication"]). Do not poll faster than 10s.',

@@ -35,6 +35,7 @@ const getAnalyticsSchema = Joi.object({
 	end_time: Joi.number().greater(0),
 	get_attributes: Joi.array().items(Joi.string()),
 	coalesce_time: Joi.boolean(),
+	bucket_ms: Joi.number().integer().greater(0),
 	conditions: Joi.array().items(Joi.alternatives(groupConditionSchema, directConditionSchema)),
 	log: Joi.string(),
 	replicated: Joi.boolean(),

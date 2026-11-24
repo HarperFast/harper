@@ -15,7 +15,7 @@ import { CONFIG_PARAMS, MAX_SET_TIMEOUT_MS } from '../../utility/hdbTerms.ts';
 import { server } from '../../server/Server.ts';
 import * as fs from 'node:fs';
 import { getAnalyticsHostnameTable, nodeIds, stableNodeId } from './hostnames.ts';
-import { METRIC } from './metadata.ts';
+import { MAX_MEASURE_NAME, METRIC } from './metadata.ts';
 import { acceptsFullTextTelemetryRow, setFullTextAnalyticsEnabled } from './fullTextTelemetryRuntime.ts';
 import {
 	readEventLoopDelay,
@@ -1090,8 +1090,6 @@ export async function runAggregationCycle(fromPeriod, toPeriod = 60000) {
 	}
 }
 
-// A mean of per-sample peaks is not a peak, so peak-named measures fold with max.
-const MAX_MEASURE_NAME = /^max[A-Z]/;
 const PER_THREAD_METRICS = new Map<string, string>([['duration', METRIC.DURATION_BY_THREAD]]);
 
 async function aggregation(fromPeriod, toPeriod = 60000) {
