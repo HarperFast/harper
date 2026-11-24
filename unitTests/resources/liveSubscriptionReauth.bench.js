@@ -7,6 +7,7 @@
  * - a backstop sweep of every subscription
  * - the work one hdb_user write triggers (its notification and the recheck pass it schedules)
  * - the work one hdb_role write triggers
+ * and, at registration, the heap each subscription keeps.
  *
  * Uses only APIs that predate the scaling change (`_sweepNow`, `onUserChange`), so the same file runs
  * against an older build for a before/after comparison.
@@ -148,6 +149,9 @@ describe('Benchmark: live subscription re-authorization at scale', function () {
 		}
 		await testUtils.seedUsers(users);
 
+		// a sweep's garbage and the users above would otherwise be counted against the subscriptions
+		global.gc();
+		const heapBefore = process.memoryUsage().heapUsed;
 		const registrationStart = performance.now();
 		for (let index = 0; index < USERS; index++) {
 			const user = await userModule.findAndValidateUser(username(index), undefined, false);
@@ -155,10 +159,14 @@ describe('Benchmark: live subscription re-authorization at scale', function () {
 				await Bench.subscribe(`topic-${n}`, undefined, countingContext(user));
 			}
 		}
+		const registrationTime = performance.now() - registrationStart;
+		global.gc();
+		const heapPerSubscription = (process.memoryUsage().heapUsed - heapBefore) / USERS / SUBSCRIPTIONS_PER_USER;
 		const registered = _liveSubscriptionCount();
 		assert.strictEqual(registered, USERS * SUBSCRIPTIONS_PER_USER);
 		console.log(
-			`\n  ${registered} subscriptions across ${USERS} users and ${ROLES} roles registered in ${(performance.now() - registrationStart).toFixed(0)} ms`
+			`\n  ${registered} subscriptions across ${USERS} users and ${ROLES} roles registered in ${registrationTime.toFixed(0)} ms, ` +
+				`${heapPerSubscription.toFixed(0)} bytes of heap each (with its stand-in subscription and context)`
 		);
 	});
 
