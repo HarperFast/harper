@@ -4,6 +4,7 @@ const { setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { waitFor } = require('../waitFor.js');
+const { RequestTarget } = require('#src/resources/RequestTarget');
 
 // harper#1293: a query that names one primary key, or a forward relationship's target, reads a key the cache lacks
 // from the source the way get() does; a query that only describes a set reads what is cached.
@@ -33,10 +34,13 @@ describe('Source fills from search', function () {
 				{ name: 'rank', type: 'Int' },
 				{ name: 'parent', relationship: { from: 'parentId' }, type: 'Node', definition: {} },
 				{ name: 'children', relationship: { to: 'parentId' }, elements: { type: 'Node', definition: {} } },
+				{ name: 'relatedIds', type: 'Array', elements: { type: 'ID' } },
+				{ name: 'related', relationship: { from: 'relatedIds' }, elements: { type: 'Node', definition: {} } },
 			],
 		});
 		Node.attributes.find((attribute) => attribute.name === 'parent').definition.tableClass = Node;
 		Node.attributes.find((attribute) => attribute.name === 'children').elements.definition.tableClass = Node;
+		Node.attributes.find((attribute) => attribute.name === 'related').elements.definition.tableClass = Node;
 		Node.updatedAttributes();
 		Node.sourcedFrom({
 			get(id) {
@@ -77,6 +81,39 @@ describe('Source fills from search', function () {
 		});
 		assert.deepEqual(results.map((record) => record.id).sort(), ['u1', 'u2']);
 		assert.deepEqual(calls.sort(), ['u1', 'u2']);
+	});
+
+	it('a deleted key is read from the source, as get() reads it', async () => {
+		await Node.put('t1', { id: 't1', name: 'local' });
+		await Node.delete('t1');
+		assert.deepEqual(await search({ conditions: [{ attribute: 'id', value: 't1' }] }), [originRecord('t1')]);
+		assert.deepEqual(calls, ['t1']);
+	});
+
+	it('a null primary key does not go to the source', async () => {
+		await assert.rejects(search({ conditions: [{ attribute: 'id', value: null }] }), /not indexed for nulls/);
+		assert.deepEqual(calls, []);
+	});
+
+	it('a query delete does not fetch a key the cache lacks', async () => {
+		const target = new RequestTarget('?id=undeleted');
+		target.isCollection = true;
+		await Node.delete(target);
+		assert.deepEqual(calls, []);
+	});
+
+	it('a union sorted by an entry attribute loads its uncached keys before ordering', async () => {
+		const results = await search({
+			operator: 'or',
+			conditions: [
+				{ attribute: 'id', value: 's1' },
+				{ attribute: 'id', value: 's2' },
+			],
+			select: ['id'],
+			sort: { attribute: '$updatedtime' },
+		});
+		assert.deepEqual(results.map((record) => record.id).sort(), ['s1', 's2']);
+		assert.deepEqual(calls.sort(), ['s1', 's2']);
 	});
 
 	it('a key the source does not have is no row', async () => {
@@ -157,6 +194,16 @@ describe('Source fills from search', function () {
 		assert.deepEqual(await search(query, { onlyIfCached: true }), [{ id: 'c6', parent: undefined }]);
 		assert.deepEqual(await search({ ...query, ensureLoaded: false }), [{ id: 'c6', parent: undefined }]);
 		assert.deepEqual(calls, []);
+	});
+
+	it('a forward relationship to many reads each uncached target from the source', async () => {
+		await Node.put('m1', { id: 'm1', name: 'many', relatedIds: ['r1', 'r2'] });
+		const query = {
+			conditions: [{ attribute: 'id', value: 'm1' }],
+			select: ['id', { name: 'related', select: ['id'] }],
+		};
+		assert.deepEqual(await search(query), [{ id: 'm1', related: [{ id: 'r1' }, { id: 'r2' }] }]);
+		assert.deepEqual(calls.sort(), ['r1', 'r2']);
 	});
 
 	it('a forward relationship to a key the source lacks is empty', async () => {

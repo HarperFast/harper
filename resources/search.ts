@@ -177,7 +177,7 @@ export function executeConditions(
 			disableSnapshot: request.snapshot === false,
 			leaseHost: filtered,
 			covered,
-			// the query's own table, not a related one a join reaches, so the read transform can load the key
+			// not a join's related table: a stand-in must not reach its join map
 			readsUncachedKey: request.ensureLoaded !== false && !context?.onlyIfCached && table.isCaching,
 			minResults:
 				request.limit === 0 ? 0 : request.limit !== undefined ? (request.offset || 0) + request.limit : undefined,
@@ -1120,8 +1120,8 @@ export function searchByIndex(
 		leaseHost?: any;
 		leaseContext?: any;
 		covered?: CoveredSelect;
-		// A primary key equality on a caching table yields a key the store lacks as an uncached entry, which the
-		// read transform loads from the source (harper#1293).
+		// a primary key equality on a caching table yields a stand-in for a key the store lacks, which the read
+		// transform loads from the source
 		readsUncachedKey?: boolean;
 	} = {}
 ): AsyncIterable<Id | { key: Id; value: any }> {
@@ -1444,10 +1444,11 @@ export function searchByIndex(
 			recordRead(entry);
 			return entry;
 		};
-		if (readsUncachedKey && scansOneIndexedValue && !filter) {
-			// an equality names its one key, so a miss is that key, not an empty range
+		if (readsUncachedKey && scansOneIndexedValue && !filter && value != null) {
 			const entry = index.getEntry(value, { transaction });
-			const results: any = new ExtendedIterable([entry && admits(entry) ? toEntry(entry) : uncachedEntry(value)]);
+			const results: any = new ExtendedIterable([
+				entry && admits(entry) ? toEntry(entry) : uncachedEntry(value, entry ?? undefined),
+			]);
 			results.hasEntries = true;
 			return results;
 		}
