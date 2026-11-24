@@ -32,21 +32,21 @@ describe('MQTT subscriptions keeping their admitted target', function () {
 		}
 		Resources.resources.set('AdmittedTargetTopic', Recording, { mqtt: true });
 		const sessions = [];
-		for (const [index, [topic, qos]] of [
-			['t0', 0],
-			['t0', 1],
-			['t1', 0],
-		].entries()) {
-			const session = await getSession({
-				clientId: `admitted-target-${index}`,
-				user: userNamed(`admitted-target-${index}`),
-				clean: true,
-			});
-			session.setListener(() => true);
-			await session.addSubscription({ topic: `AdmittedTargetTopic/${topic}`, qos, rh: 2 }, qos > 0);
-			sessions.push(session);
-		}
 		try {
+			for (const [index, [topic, qos]] of [
+				['t0', 0],
+				['t0', 1],
+				['t1', 0],
+			].entries()) {
+				const session = await getSession({
+					clientId: `admitted-target-${index}`,
+					user: userNamed(`admitted-target-${index}`),
+					clean: true,
+				});
+				sessions.push(session);
+				session.setListener(() => true);
+				await session.addSubscription({ topic: `AdmittedTargetTopic/${topic}`, qos, rh: 2 }, qos > 0);
+			}
 			assert.strictEqual(admitted.length, 3);
 			assert.strictEqual(admitted[1], admitted[0], 'two sessions on one topic kept a target each');
 			assert.ok(Object.isFrozen(admitted[0]));
@@ -54,6 +54,7 @@ describe('MQTT subscriptions keeping their admitted target', function () {
 			assert.strictEqual(admitted[2].id, 't1');
 		} finally {
 			for (const session of sessions) session.disconnect(true);
+			Resources.resources.delete('AdmittedTargetTopic');
 		}
 	});
 });
