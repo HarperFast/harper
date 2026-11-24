@@ -89,6 +89,8 @@ describe('admittedTargetSnapshot', () => {
 			() => target('/own', { limit: Symbol.for('own') }),
 			() => target('/own', { limit: shared, offset: shared }),
 			() => target('/own', { limit: cyclic }),
+			// an own __proto__ becomes the copy's prototype, which freezing the copy would not reach
+			() => target('/own', { conditions: [JSON.parse('{"__proto__": {"attribute": "a"}}')] }),
 			() => target('/own', { select: Array.from({ length: 500 }, (_, index) => `attribute_${index}`) }),
 		];
 		for (const make of unkeyable) {
