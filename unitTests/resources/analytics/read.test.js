@@ -40,8 +40,10 @@ async function collect(result) {
 describe('listMetrics', () => {
 	let searchStub;
 	let mockAsyncIterable;
+	let originalDatabases;
 
 	beforeEach(() => {
+		originalDatabases = global.databases;
 		mockAsyncIterable = {
 			[Symbol.asyncIterator]: async function* () {},
 		};
@@ -60,7 +62,7 @@ describe('listMetrics', () => {
 
 	afterEach(() => {
 		sinon.restore();
-		delete global.databases;
+		global.databases = originalDatabases;
 	});
 
 	it('should return built-in metrics by default', async () => {
@@ -240,8 +242,10 @@ describe('describeMetric', () => {
 	let mockSearchResults;
 	let searchStub;
 	let mockAsyncIterable;
+	let originalDatabases;
 
 	beforeEach(() => {
+		originalDatabases = global.databases;
 		// Create a default mock result
 		mockSearchResults = {
 			id: [1234567890, 1],
@@ -275,7 +279,7 @@ describe('describeMetric', () => {
 
 	afterEach(() => {
 		sinon.restore();
-		delete global.databases;
+		global.databases = originalDatabases;
 	});
 
 	it('should return empty object when no metrics are found', async () => {
@@ -598,6 +602,17 @@ describe('getOp (time-window condition order, #1796)', () => {
 		);
 	});
 
+	it('closes an open end for a bucketed read so the window leads in time order', async () => {
+		await collect(await getOp({ metric: 'utilization', start_time: 1000, bucket_ms: 60000 }));
+
+		assert.deepEqual(capturedRequest.conditions[0], {
+			attribute: 'id',
+			comparator: 'between',
+			value: [1000, Number.MAX_SAFE_INTEGER],
+		});
+		assert.equal(capturedRequest.enforceExecutionOrder, true);
+	});
+
 	it('leaves reordering on (metric leads) when no time window is given', async () => {
 		await collect(await getOp({ metric: 'utilization' }));
 
@@ -634,6 +649,22 @@ describe('bucketResults', () => {
 		assert.equal(pulled, 3);
 	});
 
+	it('starts a series over from its newest row when it turns cumulative or stops being', async () => {
+		const rows = [
+			{ id: [HOUR, 1], metric: 'm', value: 1, gauge: 5 },
+			{ id: [HOUR + 1, 1], metric: 'm', cumulative: true, value: '9007199254740993' },
+			{ id: [2 * HOUR, 1], metric: 'm', cumulative: true, value: '7', stale: 1 },
+			{ id: [2 * HOUR + 1, 1], metric: 'm', value: 3 },
+		];
+
+		const folded = await collect(bucketResults(rows, HOUR, true));
+
+		assert.deepEqual(folded, [
+			{ id: [HOUR, 1], metric: 'm', cumulative: true, value: '9007199254740993', bucketRows: 2 },
+			{ id: [2 * HOUR, 1], metric: 'm', value: 3, bucketRows: 2 },
+		]);
+	});
+
 	it('skips a malformed element instead of failing the stream', async () => {
 		const rows = [null, 'x', { id: HOUR, metric: 'm', node: 'peer', value: 1, bucketRows: Infinity }];
 
@@ -658,8 +689,8 @@ describe('getOp (bucket_ms, replicated)', () => {
 			// a peer that predates bucket_ms returns its stored rows
 			'old-peer': {
 				results: [
-					{ id: HOUR + 1, metric: 'm', node: 'old-peer', value: 1, count: 10, ratio: 0.5 },
-					{ id: HOUR + 2, metric: 'm', node: 'old-peer', value: 3, count: 90, ratio: 0 },
+					{ id: HOUR + 1, metric: 'm', node: 'old-peer', value: 1, count: 10, total: 5, ratio: 0.5 },
+					{ id: HOUR + 2, metric: 'm', node: 'old-peer', value: 3, count: 90, total: 0, ratio: 0 },
 					null,
 				],
 			},

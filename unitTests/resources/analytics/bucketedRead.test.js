@@ -14,6 +14,7 @@ const BASE = Math.floor((Date.now() - 30 * DAY) / DAY) * DAY;
 const SIZE = 'bucketed-read-size';
 const DURATION = 'bucketed-read-duration';
 const FULLTEXT = 'bucketed-read-fulltext';
+const SUCCESS = 'bucketed-read-success';
 
 async function collect(result) {
 	const rows = [];
@@ -74,6 +75,9 @@ describe('get_analytics bucket_ms over stored rows', function () {
 				droppedGauge: '7',
 				activeHandles: 4,
 			}),
+			// a period with a single sample is stored without a ratio
+			analyticsTable.put([BASE + 30, localNode], { metric: SUCCESS, count: 10, total: 10 }),
+			analyticsTable.put([BASE + 31, localNode], { metric: SUCCESS, count: 100, total: 0, ratio: 0 }),
 			analyticsTable.put([BASE + 25, localNode], {
 				metric: FULLTEXT,
 				path: 'idx',
@@ -163,7 +167,21 @@ describe('get_analytics bucket_ms over stored rows', function () {
 		assert.strictEqual(row.bucketRows, 2);
 	});
 
-	it('closes an open end so the read streams, and ignores coalesce_time', async function () {
+	it('takes ratio as total over count, including periods stored without one', async function () {
+		const [row] = await collect(
+			await getOp({
+				metric: SUCCESS,
+				start_time: BASE,
+				end_time: BASE + HOUR,
+				bucket_ms: HOUR,
+				get_attributes: ['ratio'],
+			})
+		);
+
+		assert.deepStrictEqual(row, { id: BASE, ratio: 10 / 110, bucketRows: 2 });
+	});
+
+	it('reads to the newest row without end_time, and ignores coalesce_time', async function () {
 		const rows = await collect(
 			await getOp({ metric: DURATION, start_time: BASE, bucket_ms: HOUR, coalesce_time: true })
 		);
