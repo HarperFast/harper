@@ -108,13 +108,15 @@ The environment variable `HTTP_DOMAINSOCKETSERVER=node` does the same.
 
 ## Timeouts and Limits
 
+<VersionBadge type="changed" version="v5.5.0" /> These values must be whole numbers, not quoted strings. Harper rejects a value Node.js would refuse when the configuration is set or loaded, rather than failing to start the server: a negative or fractional number, a quoted number, or a timeout above 2147483647 ms (about 24.8 days, the longest timer Node.js schedules). The operations API takes any `operationsApi.network` timeout it does not set from these, and is held to the same rules.
+
 ### `http.headersTimeout`
 
 Type: `integer`
 
 Default: `60000` (ms)
 
-Maximum time in milliseconds the server waits to receive the complete HTTP headers for a request, from the request's first byte (or, for a connection's first request, from when it connected).
+Maximum time in milliseconds the server waits to receive the complete HTTP headers for a request, from the request's first byte (or, for a connection's first request, from when it connected). At least `1`, and no more than `http.timeout` unless either is `0`; with `http.timeout` unset, no more than Node.js's default request timeout of `300000`.
 
 ### `http.keepAliveTimeout`
 
@@ -122,7 +124,7 @@ Type: `integer`
 
 Default: `30000` (ms)
 
-Milliseconds of inactivity after which the server closes an idle keep-alive connection.
+Milliseconds of inactivity after which the server closes an idle keep-alive connection. `0` turns the timeout off. At most `2147482647`: Node.js adds one second before arming the timer.
 
 ### `http.timeout`
 
@@ -130,7 +132,7 @@ Type: `integer`
 
 Default: `120000` (ms)
 
-Maximum time in milliseconds the server waits to receive a whole request, headers and body, from its start, including time a handler spends not reading the body. A slow upload is not cut off before then.
+Maximum time in milliseconds the server waits to receive a whole request, headers and body, from its start, including time a handler spends not reading the body. A slow upload is not cut off before then. `0` turns the timeout off. On the operations API, it also bounds how long an operation forwarded to another thread may take.
 
 ### `http.maxHeaderSize`
 
