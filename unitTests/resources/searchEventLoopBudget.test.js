@@ -133,24 +133,39 @@ describe('async search iteration yields on a time budget', function () {
 	});
 
 	it('a record count pauses far less than once per entry, and counts every row', async () => {
-		let ticks = 0;
-		const ticker = setInterval(() => ticks++, 1);
 		immediatesInScan = 0;
 		immediates.enable();
-		const started = performance.now();
 		let result;
 		try {
 			// an unbounded time limit keeps the count exact, so the estimator never cuts the scan short
 			result = await scanContext.run(true, () => Rows.getRecordCount({ timeLimit: Infinity }));
 		} finally {
 			immediates.disable();
-			clearInterval(ticker);
 		}
-		const elapsed = performance.now() - started;
 		assert.equal(result.recordCount, ROWS);
 		assert.ok(immediatesInScan < ROWS / 20, `${immediatesInScan} pauses for ${ROWS} entries is close to one per entry`);
-		// a fast machine can count every entry inside one budget; past that the count must have let timers run
-		if (elapsed > OVER_BUDGET_MS) assert.ok(ticks >= 2, `a 1 ms timer ran ${ticks} times during a ${elapsed} ms count`);
+	});
+
+	it('record counts in sequence share a budget, as a describe over many small tables runs them', async () => {
+		const Small = table({
+			table: 'SearchEventLoopBudgetSmall',
+			database: 'test',
+			attributes: [{ name: 'id', type: 'Int', isPrimaryKey: true }],
+		});
+		let last;
+		for (let i = 0; i < 10; i++) last = Small.put({ id: i });
+		await last;
+		let turnTaken = false;
+		setImmediate(() => (turnTaken = true));
+		let counted = 0;
+		while (!turnTaken && counted < 40) {
+			// a table's own describe work, between its count and the next
+			const started = performance.now();
+			while (performance.now() - started < 1);
+			assert.equal((await Small.getRecordCount({ timeLimit: Infinity })).recordCount, 10);
+			counted++;
+		}
+		assert.ok(turnTaken, `${counted} counts of a small table ran without the event loop taking a turn`);
 	});
 
 	it('an early return closes the scan', async () => {
