@@ -50,7 +50,7 @@ import type {
 	Operator,
 } from '../../resources/ResourceInterface.ts';
 import { collapseData } from '../../resources/tracked.ts';
-import { EventLoopBudget } from '../../utility/eventLoopBudget.ts';
+import { BUDGET_EVERY_STAGE, CHECKS_BUDGET, EventLoopBudget } from '../../utility/eventLoopBudget.ts';
 import { errorToString } from '../../utility/logging/harper_logger.ts';
 import { RocksDatabase } from '@harperfast/rocksdb-js';
 import { boundedAuditPruneEnd, raiseAuditFloor } from '../../resources/auditStore.ts';
@@ -821,26 +821,29 @@ function getRecords(searchObject, returnKeyValue?) {
 	const ids = searchObject.ids || searchObject.hash_values;
 	let i = 0;
 	let closed = false;
-	const budget = new EventLoopBudget();
+	const budget = BUDGET_EVERY_STAGE ? new EventLoopBudget() : undefined;
 	return {
+		[CHECKS_BUDGET]: Boolean(budget),
 		[Symbol.asyncIterator]() {
 			return {
 				async next() {
-					const pause = budget.pause();
+					const pause = budget?.pause();
 					if (pause) await pause;
-					// return() settled the iteration's transaction while this read waited for its turn
+					// return() settled the iteration's transaction while this read waited
 					if (closed) return { done: true };
 					if (i < ids.length) {
 						const id = ids[i++];
 						let record;
 						try {
 							record = await table.get({ id, lazy, select } as any, context);
+							if (closed) return { done: true };
 							record = record && collapseData(record);
 						} catch (error) {
 							if (
 								error instanceof DatabaseShardingHeldError ||
 								(error instanceof DatabaseClosingError && error.code === 'DATABASE_SHARDING_BLOCKED')
 							) {
+								closed = true;
 								finishedIteration();
 								throw error;
 							}
@@ -854,6 +857,7 @@ function getRecords(searchObject, returnKeyValue?) {
 							};
 						else return { value: record };
 					} else {
+						closed = true;
 						finishedIteration();
 						return { done: true };
 					}

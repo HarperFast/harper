@@ -88,7 +88,9 @@ function startHarper() {
 		child.stdout.on('data', onData);
 		child.stderr.on('data', onData);
 		child.on('exit', (code) => reject(new Error(`Harper exited (${code}) before starting:\n${output}`)));
-		setTimeout(() => reject(new Error(`Harper did not start in 120s:\n${output}`)), 120_000).unref();
+		setTimeout(() => {
+			stopHarper(child).then(() => reject(new Error(`Harper did not start in 120s:\n${output}`)));
+		}, 120_000).unref();
 	});
 }
 

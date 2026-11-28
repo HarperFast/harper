@@ -9283,12 +9283,12 @@ export function makeTable(options): TableResourceClass {
 						const page: any = [];
 						let scanned = 0;
 						let exact = true;
-						const budget = new EventLoopBudget();
+						const budget = results[CHECKS_BUDGET] ? undefined : new EventLoopBudget();
 						try {
 							for await (const record of results) {
 								if (scanned >= offset && scanned < pageEnd) page.push(record);
 								scanned++;
-								const pause = budget.pause();
+								const pause = budget?.pause();
 								if (pause) await pause;
 								// The page window [offset, pageEnd) is always collected in full first — the guardrail
 								// only ever abandons the running TOTAL, never truncates the page body.
@@ -9430,6 +9430,7 @@ export function makeTable(options): TableResourceClass {
 			let transformReadTxn;
 			const active = new Set<() => void>();
 			let selectionStopped = false;
+			let candidateBudget: EventLoopBudget;
 			const relationshipSelection = (record, entry?, isSync = false) => {
 				if (selectionStopped) return undefined;
 				const filterMap: any = relationshipRestriction(filtered, attribute.name);
@@ -9499,7 +9500,7 @@ export function makeTable(options): TableResourceClass {
 								});
 							});
 						});
-					const budget = isSync ? undefined : new EventLoopBudget();
+					const budget = isSync ? undefined : (candidateBudget ??= new EventLoopBudget());
 					candidates = candidates.map((candidate) => {
 						const pause = budget?.pause();
 						return pause ? pause.then(() => readCandidate(candidate)) : readCandidate(candidate);
@@ -9986,8 +9987,8 @@ export function makeTable(options): TableResourceClass {
 							return { done: false, value: ordered[sortedPositions[sortedIndex++]] };
 						return { done: true, value: undefined };
 					}
-					const budget = options?.async ? new EventLoopBudget() : undefined;
-					const collectionChecks = BUDGET_EVERY_STAGE && !entries[CHECKS_BUDGET];
+					const budget = options?.async && BUDGET_EVERY_STAGE ? new EventLoopBudget() : undefined;
+					const collectionChecks = !entries[CHECKS_BUDGET];
 					return {
 						async next() {
 							try {
@@ -15110,12 +15111,15 @@ export function makeTable(options): TableResourceClass {
 			const checked = Array.isArray(ids) || Boolean(ids[CHECKS_BUDGET]) || (filtersLength === 0 && !BUDGET_EVERY_STAGE);
 			let budget: EventLoopBudget;
 			let checkActive: (() => void) | undefined;
+			let closed = false;
 			let results = ids.map(function admitEntry(this: any, idOrEntry) {
 				if (!checked && !this?.isSync) {
 					const pause = (budget ??= new EventLoopBudget()).pause();
 					if (pause) {
 						checkActive ??= getReadTransactionGuard(readTxn) ?? (() => {});
 						return pause.then(() => {
+							// another iterator can keep the snapshot alive after this one returned
+							if (closed) return SKIP;
 							checkActive();
 							return admitEntry.call(this, idOrEntry);
 						});
@@ -15137,7 +15141,10 @@ export function makeTable(options): TableResourceClass {
 				return loadLocalRecord(idOrEntry, context, loadOptions, Boolean(this?.isSync), process);
 			});
 			if (Array.isArray(ids)) results = results.filter((entry) => entry !== SKIP);
-			else if (!checked || ids[CHECKS_BUDGET]) results[CHECKS_BUDGET] = true;
+			else {
+				if (!checked || ids[CHECKS_BUDGET]) results[CHECKS_BUDGET] = true;
+				if (!checked) results.onDone = () => (closed = true);
+			}
 			results.hasEntries = true;
 			return results;
 		}

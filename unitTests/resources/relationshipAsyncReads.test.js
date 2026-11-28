@@ -539,7 +539,7 @@ describe('Queries read related records asynchronously', () => {
 			// iterator; the transaction releases the read snapshot under it. A scan waiting on a related read
 			// then fails the way a range read over a released snapshot does, with the expired-snapshot error.
 			// RocksDB only: a released LMDB read transaction is not detectable here, and LMDB range reads drain on.
-			async function tearDownAfterFirstNext(Table, query) {
+			async function tearDownAfterFirstNext(Table, query, readsSoFar = () => 0) {
 				const context = {};
 				let pending;
 				await assert.rejects(
@@ -549,19 +549,22 @@ describe('Queries read related records asynchronously', () => {
 					}),
 					/handler failed/
 				);
+				const readsAtTeardown = readsSoFar();
 				await assert.rejects(pending, { name: 'ReadSnapshotExpiredError', statusCode: 503 });
+				return readsAtTeardown;
 			}
 
 			it('a sort by a related attribute reads no more related records', async function () {
 				if (isLMDB) return this.skip();
-				await tearDownAfterFirstNext(ColdParent, {
-					conditions: [firstFourParents],
-					sort: { attribute: ['child', 'label'] },
-					select: ['id'],
-				});
+				const childReadCount = () => childReads.async + childReads.sync;
+				const readsAtTeardown = await tearDownAfterFirstNext(
+					ColdParent,
+					{ conditions: [firstFourParents], sort: { attribute: ['child', 'label'] }, select: ['id'] },
+					childReadCount
+				);
 				// the first row's key read can start before the teardown's own microtasks release the snapshot
-				const read = childReads.async + childReads.sync;
-				assert(read <= 1, `only a read already in flight before teardown completes (${read} reads)`);
+				assert(readsAtTeardown <= 1, `${readsAtTeardown} sort keys read before teardown completed`);
+				assert.equal(childReadCount(), readsAtTeardown, 'no sort key was read after teardown');
 			});
 
 			it('a leading one-to-many join stops scanning', async function () {

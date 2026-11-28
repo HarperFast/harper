@@ -179,7 +179,12 @@ describe('async search iteration yields on a time budget', function () {
 			);
 
 		it('a full-table SELECT merges every column of every row', async () => {
-			const rows = await sql('SELECT id, name, score FROM test.SearchEventLoopBudget');
+			let ticks = 0;
+			const ticker = setInterval(() => ticks++, 1);
+			const rows = await sql('SELECT id, name, score FROM test.SearchEventLoopBudget').finally(() =>
+				clearInterval(ticker)
+			);
+			assert.ok(ticks >= 2, `a 1 ms timer ran ${ticks} times while the statement ran`);
 			assert.deepStrictEqual(
 				rows,
 				ALL_IDS.map((i) => ({ id: i, name: 'n' + i, score: scoreOf(i) }))

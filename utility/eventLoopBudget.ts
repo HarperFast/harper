@@ -1,17 +1,10 @@
 import { isMainThread } from 'node:worker_threads';
 
-/**
- * Cooperative time budget for long async loops on a shared event loop: a loop checks once per row and pauses only
- * after EVENT_LOOP_BUDGET_MS of continuous work, instead of yielding on every row or never. See utility/DESIGN.md.
- */
+// utility/DESIGN.md: async read loops pause on a shared time budget
 export const EVENT_LOOP_BUDGET_MS = 2;
-/**
- * Whether the stages every read passes through (record transform, JSON serializer) check too. Only the main thread
- * pays that per-row clock read: it serves the operations domain socket and analytics; a worker's scans still pause
- * where they skip rows.
- */
+// the main thread serves the operations domain socket and analytics, so there every stage of a read checks
 export const BUDGET_EVERY_STAGE = isMainThread;
-/** Marks an iterable whose own iteration checks the budget once per row, so a stage reading it need not check again. */
+// on an iterable whose own iteration checks once per row
 export const CHECKS_BUDGET = Symbol('checks event-loop budget');
 
 let drainedAt = 0;
@@ -37,10 +30,7 @@ function waitForTurn(resolve: () => void) {
 
 export class EventLoopBudget {
 	#since = 0;
-	/**
-	 * Returns undefined while the current run is within budget; otherwise a promise that resolves on the reader's next
-	 * turn. Callers branch on the result, so a run within budget allocates nothing and awaits nothing.
-	 */
+	/** Undefined within budget, so a caller awaits only when one is due. */
 	pause(): Promise<void> | undefined {
 		const now = performance.now();
 		if (this.#since === 0) {

@@ -21,8 +21,6 @@ function streamError(error) {
 	return record;
 }
 
-const nothing = () => '';
-
 export function streamAsJSON(value) {
 	return new JSONStream({ value });
 }
@@ -37,6 +35,7 @@ class JSONStream extends Readable {
 	failed?: boolean;
 	failure?: Error;
 	budget?: EventLoopBudget;
+	pendingPause?: Promise<void>;
 
 	constructor(options) {
 		// Calls the stream.Readable(options) constructor
@@ -61,7 +60,6 @@ class JSONStream extends Readable {
 				let first = true;
 				if ((hasAsyncIterator || hasIterator) && !(object instanceof Array)) {
 					const iterator = hasAsyncIterator ? object[Symbol.asyncIterator]() : object[Symbol.iterator]();
-					// a search already pauses once per row, so the serializer need not check again
 					const checkedSource = Boolean(object[CHECKS_BUDGET]) || !BUDGET_EVERY_STAGE;
 					this.activeIterators.push(iterator);
 					let iteratorResult;
@@ -107,7 +105,7 @@ class JSONStream extends Readable {
 							yield* this.serialize(iteratorResult.value);
 							if (!checkedSource) {
 								const pause = (this.budget ??= new EventLoopBudget()).pause();
-								if (pause) yield pause.then(nothing);
+								if (pause) yield (this.pendingPause = pause);
 							}
 						}
 					}
@@ -120,7 +118,7 @@ class JSONStream extends Readable {
 					yield* this.serialize(element);
 					if (BUDGET_EVERY_STAGE) {
 						const pause = (this.budget ??= new EventLoopBudget()).pause();
-						if (pause) yield pause.then(nothing);
+						if (pause) yield (this.pendingPause = pause);
 					}
 				}
 				yield ']';
@@ -237,6 +235,12 @@ class JSONStream extends Readable {
 				if (nextString == null) {
 					nextString = 'null';
 				} else {
+					if (nextString === this.pendingPause) {
+						this.pendingPause = undefined;
+						// a full readable resumes the serializer through _read; a flowing one on its next turn
+						if (this.bufferSize > 0 && !this.flush()) return false;
+						return nextString.then(() => (this.destroyed ? false : this.readIterator(iterator)));
+					}
 					if (nextString.then) {
 						this.flush();
 						// an iterator step never rejects, so a rejection here is an element's: a promise row or a deferred stringify

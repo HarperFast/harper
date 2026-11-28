@@ -60,14 +60,17 @@ if (isMainThread && socketPath) {
 					)
 				);
 			} else if (command.startsWith('profile-stop ')) {
+				if (!session) return socket.end('error: no profile started');
 				session.post('Profiler.stop', (error, result) => {
-					fs.writeFileSync(
-						command.slice('profile-stop '.length),
-						JSON.stringify({ ...result.profile, gaps: profileGaps })
-					);
+					if (!error)
+						fs.writeFileSync(
+							command.slice('profile-stop '.length),
+							JSON.stringify({ ...result.profile, gaps: profileGaps })
+						);
 					profileGaps = undefined;
 					session.disconnect();
-					socket.end('ok');
+					session = undefined;
+					socket.end(error ? `error: ${error.message}` : 'ok');
 				});
 			} else if (command === 'ping') {
 				socket.end('ok');
@@ -75,6 +78,7 @@ if (isMainThread && socketPath) {
 				longGaps = [];
 				gcPauses = [];
 				lastTick = performance.now();
+				lastTickHr = process.hrtime.bigint();
 				socket.end('ok');
 			} else {
 				socket.end(JSON.stringify(summarize()));

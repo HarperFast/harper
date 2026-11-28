@@ -432,6 +432,40 @@ describe('Test JSONStream module ', () => {
 			assert.strictEqual(out, '[{"n":0},{"error":"Error: boom"}');
 		});
 
+		it('stops pulling at a pause once the readable is full, until it is read', async function () {
+			const ROW_COUNT = 50;
+			let pulled = 0;
+			const iterable = {
+				[Symbol.iterator]() {
+					return {
+						next() {
+							if (pulled === ROW_COUNT) return { done: true };
+							pulled++;
+							return {
+								done: false,
+								value: {
+									toJSON() {
+										spin(OVER_BUDGET_MS / 5);
+										return { text: 'x'.repeat(6000) };
+									},
+								},
+							};
+						},
+					};
+				},
+			};
+			const stream = streamAsJSON(iterable);
+			stream.read(0);
+			await new Promise((resolve) => setTimeout(resolve, 100));
+			const bytesPerRow = 6000;
+			assert.ok(
+				pulled * bytesPerRow < stream.readableHighWaterMark + 3 * bytesPerRow + 10_000,
+				`${pulled} rows pulled into an unread stream`
+			);
+			const output = await streamToJSON(stream);
+			assert.strictEqual(output.length, ROW_COUNT);
+		});
+
 		it('pulls no further row once destroyed during a pause', async function () {
 			const ROW_COUNT = 50;
 			let pulled = 0;
