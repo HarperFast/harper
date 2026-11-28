@@ -2,7 +2,7 @@ require('../testUtils');
 const assert = require('node:assert');
 const { setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
-const { describeTable } = require('#src/dataLayer/schemaDescribe');
+const { describeSchema, describeTable } = require('#src/dataLayer/schemaDescribe');
 const { setMainIsWorker, getWorkerIndex } = require('#js/server/threads/manageThreads');
 
 describe('Table.getRecordCount caller impact', () => {
@@ -176,5 +176,28 @@ describe('Table.getRecordCount caller impact', () => {
 		} finally {
 			EstimatorTable.getRecordCount = original;
 		}
+	});
+
+	it('a describe over many small tables lets the event loop take turns between them', async () => {
+		const database = 'record_count_describe_turns';
+		const TABLES = 12;
+		for (let i = 0; i < TABLES; i++) {
+			const small = table({ table: 'Small' + i, database, attributes: [{ name: 'id', isPrimaryKey: true }] });
+			await small.put({ id: 'k-0' });
+			const original = small.getRecordCount;
+			// each table's own describe work, so the describe outlasts one budget however fast the machine
+			small.getRecordCount = function (...args) {
+				const until = performance.now() + 1;
+				while (performance.now() < until);
+				return original.apply(this, args);
+			};
+		}
+		await new Promise(setImmediate);
+		let turnTaken = false;
+		setImmediate(() => (turnTaken = true));
+		const described = await describeSchema({ database });
+		assert.equal(Object.keys(described).length, TABLES);
+		assert.equal(described.Small0.record_count, 1);
+		assert.ok(turnTaken, `the describe ran all ${TABLES} tables without the event loop taking a turn`);
 	});
 });

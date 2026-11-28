@@ -13,6 +13,7 @@ const getDatabases = _getDatabases;
 import fs from 'fs-extra';
 import * as envMngr from '../utility/environment/environmentManager.ts';
 import { isOperationAuthorizationBypassed } from '../server/serverHelpers/operationAuthorizationState.ts';
+import { EventLoopBudget } from '../utility/eventLoopBudget.ts';
 
 try {
 	envMngr.initSync();
@@ -42,11 +43,15 @@ export async function describeAll(opObj: any = {}) {
 		const exact_count = opObj?.exact_count;
 		const skip_record_count = opObj?.skip_record_count;
 		const include_computed = opObj?.include_computed;
+		// a table's count checks its own budget, so counts too short to pause would carry the describe through every table
+		const budget = new EventLoopBudget();
 		for (let schema in databases) {
 			schemaList[schema] = true;
 			if (!sysCall && !isSu && !bypassAuth) schemaPerms[schema] = opObj.hdb_user?.role?.permission[schema]?.describe;
 			let tables = databases[schema];
 			for (let table in tables) {
+				const pause = budget.pauseNow();
+				if (pause) await pause;
 				try {
 					let desc;
 					if (sysCall || isSu || bypassAuth) {
@@ -350,7 +355,10 @@ export async function describeSchema(describeSchemaObject: any) {
 		);
 	}
 	let results = Object.create(null);
+	const budget = new EventLoopBudget();
 	for (let tableName in schema) {
+		const pause = budget.pauseNow();
+		if (pause) await pause;
 		let table_perms;
 		if (schemaPerms && schemaPerms.tables[tableName]) {
 			table_perms = schemaPerms.tables[tableName];

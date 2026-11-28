@@ -483,9 +483,6 @@ const LONG_SORT_ROWS = 256;
 const MIN_ESTIMATOR_SAMPLE = 1_000;
 // Budget intervals the forward scan may spend before it must estimate rather than keep scanning.
 const MAX_ESTIMATE_CHECKPOINTS = 20;
-// shared by every record count: a describe awaits one count per table with no turn between them, so a tracker
-// per count would grant each small table a fresh slice
-const recordCountBudget = new EventLoopBudget();
 // A store estimate's `count`, or 0 when the store answered with a shape that cannot be trusted --
 // DESIGN.md's invariant for this API family is that such an answer degrades rather than poisons.
 function usableCount(estimate: any): number {
@@ -12069,11 +12066,12 @@ export function makeTable(options): TableResourceClass {
 			let lastKey;
 			let limit: number;
 			let nextCheckAt = start + TIME_LIMIT;
+			const budget = new EventLoopBudget();
 			for (const { key, value } of store.getRange({ start: true, lazy: true, snapshot: false })) {
 				if (value != null) recordCount++;
 				entriesScanned++;
 				lastKey = key;
-				const pause = recordCountBudget.pause();
+				const pause = budget.pause();
 				if (pause) await pause;
 				// a table too small to reach the floor is small enough to finish exactly
 				if (exactCount || entriesScanned < MIN_ESTIMATOR_SAMPLE) continue;
@@ -12185,7 +12183,7 @@ export function makeTable(options): TableResourceClass {
 					}
 					if (value != null) recordCount++;
 					reverseScanned++;
-					const pause = recordCountBudget.pause();
+					const pause = budget.pause();
 					if (pause) await pause;
 					if (reverseScanned >= reverseLimit) break;
 				}

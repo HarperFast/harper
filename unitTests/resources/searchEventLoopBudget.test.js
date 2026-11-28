@@ -143,29 +143,8 @@ describe('async search iteration yields on a time budget', function () {
 			immediates.disable();
 		}
 		assert.equal(result.recordCount, ROWS);
+		assert.ok(immediatesInScan > 0, 'the count paused');
 		assert.ok(immediatesInScan < ROWS / 20, `${immediatesInScan} pauses for ${ROWS} entries is close to one per entry`);
-	});
-
-	it('record counts in sequence share a budget, as a describe over many small tables runs them', async () => {
-		const Small = table({
-			table: 'SearchEventLoopBudgetSmall',
-			database: 'test',
-			attributes: [{ name: 'id', type: 'Int', isPrimaryKey: true }],
-		});
-		let last;
-		for (let i = 0; i < 10; i++) last = Small.put({ id: i });
-		await last;
-		let turnTaken = false;
-		setImmediate(() => (turnTaken = true));
-		let counted = 0;
-		while (!turnTaken && counted < 40) {
-			// a table's own describe work, between its count and the next
-			const started = performance.now();
-			while (performance.now() - started < 1);
-			assert.equal((await Small.getRecordCount({ timeLimit: Infinity })).recordCount, 10);
-			counted++;
-		}
-		assert.ok(turnTaken, `${counted} counts of a small table ran without the event loop taking a turn`);
 	});
 
 	it('an early return closes the scan', async () => {
