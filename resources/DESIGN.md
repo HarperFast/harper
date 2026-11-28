@@ -178,6 +178,7 @@ An async read loop calls `EventLoopBudget.pause()` (`utility/eventLoopBudget.ts`
 - **Not bounded**: single synchronous calls over every row — an in-memory sort, an AlaSQL pass, `Object.values` of the legacy merge map (`_simpleSQLQuery` uses `Object.keys` instead), MessagePack's or CBOR's encoding of a materialized array — GC, and loops that drain inside one `next()`: `scanRelated`'s relationship join and the hash join's build side (bounded only by the scan feeding it). Legacy SQL's concurrent `Promise.all` merge (`IN` lists) does not pause: interleaving it would reorder string-keyed rows.
 
 Tests: `unitTests/utility/eventLoopBudget.test.js`, `unitTests/resources/searchEventLoopBudget.test.js` (Immediates attributed to the scan through an AsyncLocalStorage marker), the budget cases in `unitTests/server/serverHelpers/JSONStream.test.js`. Main-thread measurements: `benchmarks/ops-event-loop/`.
+
 ## A read reference belongs to the handle acquisition it was taken on
 
 lmdb-js reuses `Txn` objects, so `doneReadTxn(generation)` ignores earlier acquisitions. Gap: `disregardReadTxn()` is unstamped (#3308; `detachedReadRefs.test.js`).
