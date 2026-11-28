@@ -475,7 +475,8 @@ function countPageApplies(target: RequestTarget): boolean {
 	);
 }
 const COUNT_YIELD_INTERVAL = 2_048;
-// past this many rows a sort's own time is worth a clock read on a worker (EventLoopBudget.pauseNow)
+// past this many rows a sort's own time is worth a clock read on a worker (EventLoopBudget.pauseNow); an
+// index-ordered lead sorts one small group at a time, and the next row's check covers those
 const LONG_SORT_ROWS = 256;
 // Smallest forward sample `getRecordCount` will extrapolate a record rate from; below it the scan runs
 // to completion and reports an exact count.
@@ -9509,7 +9510,12 @@ export function makeTable(options): TableResourceClass {
 					const budget = isSync ? undefined : (candidateBudget ??= new EventLoopBudget());
 					candidates = candidates.map((candidate) => {
 						const pause = budget?.pause();
-						return pause ? pause.then(() => readCandidate(candidate)) : readCandidate(candidate);
+						if (!pause) return readCandidate(candidate);
+						return pause.then(() => {
+							if (stopped) return SKIP;
+							checkActive?.();
+							return readCandidate(candidate);
+						});
 					});
 					if (budget) candidates[CHECKS_BUDGET] = true;
 					let select = attribute.select || (Array.isArray(attribute) ? attribute : undefined);
@@ -9910,7 +9916,6 @@ export function makeTable(options): TableResourceClass {
 			if (sort) {
 				const skipInvalidated = canSkip && context?.replicateFrom === false;
 				// there might be some situations where we don't need to transform to entries for sorting, not sure
-				// closed by this iterator's return() or throw(), or by the search's onDone (a transaction teardown)
 				const closeScans: (() => void)[] = searchCloseScans ?? [];
 				entries = transformToEntries(entries, select, context, readTxn, null, closeScans);
 				// Sort keys are resolved as entries are collected, so comparison never dereferences a record: a
@@ -10085,8 +10090,7 @@ export function makeTable(options): TableResourceClass {
 									for (let i = 0; i < ordered.length; i++) sortedPositions.push(i);
 									sortedPositions.sort(comparePositions);
 									sortedIndex = 0;
-									// an index-ordered lead sorts one group at a time; a group that small sorts in no time
-									const afterSort = ordered.length > LONG_SORT_ROWS ? budget?.pauseNow() : budget?.pause();
+									const afterSort = ordered.length > LONG_SORT_ROWS ? budget?.pauseNow() : undefined;
 									if (afterSort) {
 										await afterSort;
 										if (stopped()) return { done: true, value: undefined };
@@ -15099,6 +15103,7 @@ export function makeTable(options): TableResourceClass {
 			return entry;
 		}
 		function processEntryMaybeAsync(entry: Entry, id?) {
+			if (closed) return SKIP;
 			const record = entry?.value;
 			if (!record && !(entry?.metadataFlags & (INVALIDATED | EVICTED))) return SKIP;
 			return applyFilters(record, entry, id, id === undefined ? entry.key : id, 0);

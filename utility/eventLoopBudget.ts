@@ -15,7 +15,7 @@ function drain() {
 	drainScheduled = waiting.length > 0;
 	if (drainScheduled) setImmediate(drain);
 	drainedAt = performance.now();
-	resume();
+	resume?.();
 }
 
 function waitForTurn(resolve: () => void) {

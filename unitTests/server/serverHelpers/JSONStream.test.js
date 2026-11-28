@@ -557,7 +557,10 @@ describe('Test JSONStream module ', () => {
 				stream.read(0);
 				const fillBy = Date.now() + 5000;
 				while (!release) {
-					if (Date.now() > fillBy) throw new Error('the readable never filled');
+					if (Date.now() > fillBy) {
+						stream.destroy();
+						throw new Error('the readable never filled');
+					}
 					await new Promise((resolve) => setImmediate(resolve));
 				}
 				release();
@@ -576,26 +579,36 @@ describe('Test JSONStream module ', () => {
 			}
 		});
 
-		it('observes running promises later in an array while it waits on a pause', async function () {
+		it('observes a promise row held back by a full readable', async function () {
 			const unhandled = [];
 			const onUnhandled = (reason) => unhandled.push(reason);
 			process.on('unhandledRejection', onUnhandled);
+			let stream;
 			try {
-				const failing = new Promise((_, reject) => setImmediate(() => reject(new Error('late element failed'))));
-				const slow = {
-					toJSON() {
-						spin(OVER_BUDGET_MS);
-						return 'slow';
-					},
-				};
-				const stream = streamAsJSON(['cheap', slow, failing]);
+				const row = { text: 'x'.repeat(9000) };
+				let heldBack = false;
+				stream = streamAsJSON(
+					asyncRows(
+						40,
+						() =>
+							new Promise((resolve) =>
+								setImmediate(() => {
+									if (heldBack || stream.readableLength < stream.readableHighWaterMark)
+										return resolve({ done: false, value: row });
+									heldBack = true;
+									const failing = new Promise((_, reject) => setTimeout(() => reject(new Error('row failed')), 20));
+									resolve({ done: false, value: failing });
+								})
+							)
+					)
+				);
 				stream.on('error', () => {});
-				const closed = new Promise((resolve) => stream.on('close', resolve));
-				stream.resume();
-				await closed;
-				await new Promise((resolve) => setImmediate(resolve));
+				stream.read(0);
+				await new Promise((resolve) => setTimeout(resolve, 100));
+				assert.strictEqual(heldBack, true, 'a row was held back by the full readable');
 				assert.deepStrictEqual(unhandled, []);
 			} finally {
+				stream?.destroy();
 				process.off('unhandledRejection', onUnhandled);
 			}
 		});

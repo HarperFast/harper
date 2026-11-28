@@ -85,7 +85,10 @@ function startHarper() {
 		const startup = setTimeout(() => {
 			timedOut = true;
 			const failure = new Error(`Harper did not start in 120s:\n${output}`);
-			stopHarper(child).then(() => reject(failure), reject);
+			stopHarper(child).then(
+				() => reject(failure),
+				(error) => reject(new AggregateError([failure, error], failure.message))
+			);
 		}, 120_000);
 		const onData = (chunk) => {
 			output += chunk;
@@ -364,7 +367,12 @@ async function driveRest([path, extraHeaders, total], seconds, concurrency) {
 			bytes = (await response.arrayBuffer()).byteLength;
 			if (!response.ok) failed++;
 			// the count's time cap can end it early with an unknown total, which did less work
-			else if (total !== undefined && !response.headers.get('content-range')?.endsWith(`/${total}`)) inexact++;
+			else if (
+				total !== undefined &&
+				(response.headers.get('preference-applied') !== extraHeaders?.prefer ||
+					!response.headers.get('content-range')?.endsWith(`/${total}`))
+			)
+				inexact++;
 			else latencies.push(performance.now() - started);
 		}
 	};

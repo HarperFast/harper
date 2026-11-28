@@ -78,6 +78,8 @@ class JSONStream extends Readable {
 										// don't send anything here, assign the iteratorResult and continue
 										// with the serialization loop
 										iteratorResult = result;
+										// a full readable can hold this row back, and a promise row must not reject unobserved meanwhile
+										if (result?.value instanceof Promise) result.value.catch(noop);
 										return ''; // return nothing now and serialization will continue below
 									},
 									(error) => {
@@ -114,24 +116,14 @@ class JSONStream extends Readable {
 						}
 					}
 				}
-				let index = 0;
-				let observed = false;
 				for (const element of object) {
-					index++;
 					if (first) first = false;
 					else {
 						yield ',';
 					}
 					yield* this.serialize(element);
 					const pause = (this.budget ??= new EventLoopBudget()).pause();
-					if (pause) {
-						// a later element already running must not reject unobserved while the serializer waits
-						if (!observed) {
-							observed = true;
-							for (let i = index; i < object.length; i++) if (object[i] instanceof Promise) object[i].catch(noop);
-						}
-						yield (this.pendingPause = pause);
-					}
+					if (pause) yield (this.pendingPause = pause);
 				}
 				yield ']';
 				return;
@@ -258,8 +250,8 @@ class JSONStream extends Readable {
 						return nextString.then(() => (this.destroyed ? false : this.readIterator(iterator)));
 					}
 					if (nextString.then) {
-						const canPushMore = this.flush();
 						this.readRequested = false;
+						const canPushMore = this.flush();
 						// an iterator step never rejects, so a rejection here is an element's: a promise row or a deferred stringify
 						return Promise.resolve(nextString).then((resolved) => {
 							// destroy() has already closed the iterators this would pull from
@@ -267,7 +259,6 @@ class JSONStream extends Readable {
 							if (resolved === STEP_FAILED) return this.readIterator(iterator);
 							if (resolved && typeof resolved.return === 'function') iterator.childIterator = resolved;
 							else if (!this.push(resolved + '')) return false;
-							// a full readable calls _read once drained, or already did while the row was pending
 							if (!canPushMore && !this.readRequested) return false;
 							this.readRequested = false;
 							return this.readIterator(iterator);
