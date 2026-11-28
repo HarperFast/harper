@@ -1,6 +1,7 @@
 import { Readable } from 'stream';
 import * as harperLogger from '../../utility/logging/harper_logger.ts';
 import { when } from '../../utility/when.ts';
+import { EventLoopBudget } from '../../utility/eventLoopBudget.ts';
 import JSONbig from 'json-bigint-fixes';
 const JSONbigint = JSONbig({ useNativeBigInt: true });
 const BUFFER_SIZE = 10000;
@@ -20,6 +21,8 @@ function streamError(error) {
 	return record;
 }
 
+const nothing = () => '';
+
 export function streamAsJSON(value) {
 	return new JSONStream({ value });
 }
@@ -27,12 +30,13 @@ export function streamAsJSON(value) {
 class JSONStream extends Readable {
 	buffer: (string | Buffer)[];
 	bufferSize: number;
-	jsonIterator: Iterator<string | Buffer> | AsyncIterator<string | Buffer>;
+	jsonIterator: Iterator<string | Buffer | Promise<unknown>> | AsyncIterator<string | Buffer>;
 	activeIterators: (Iterator<any> | AsyncIterator<any>)[];
 	_amReading?: boolean;
 	done?: boolean;
 	failed?: boolean;
 	failure?: Error;
+	budget?: EventLoopBudget;
 
 	constructor(options) {
 		// Calls the stream.Readable(options) constructor
@@ -43,7 +47,10 @@ class JSONStream extends Readable {
 		this.activeIterators = [];
 	}
 
-	*serialize(object: any, _topLevel?: boolean): Generator<string | Buffer, string | Buffer | void, unknown> {
+	*serialize(
+		object: any,
+		_topLevel?: boolean
+	): Generator<string | Buffer | Promise<unknown>, string | Buffer | void, unknown> {
 		// using a generator to serialize JSON for convenience of recursive pause and resume functionality
 		// serialize a value to an iterator that can be consumed by streaming API
 		if (object && typeof object === 'object') {
@@ -96,6 +103,8 @@ class JSONStream extends Readable {
 								yield ',';
 							}
 							yield* this.serialize(iteratorResult.value);
+							const pause = (this.budget ??= new EventLoopBudget()).pause();
+							if (pause) yield pause.then(nothing);
 						}
 					}
 				}
@@ -105,6 +114,8 @@ class JSONStream extends Readable {
 						yield ',';
 					}
 					yield* this.serialize(element);
+					const pause = (this.budget ??= new EventLoopBudget()).pause();
+					if (pause) yield pause.then(nothing);
 				}
 				yield ']';
 				return;
@@ -224,6 +235,8 @@ class JSONStream extends Readable {
 						this.flush();
 						// an iterator step never rejects, so a rejection here is an element's: a promise row or a deferred stringify
 						return Promise.resolve(nextString).then((resolved) => {
+							// destroy() has already closed the iterators this would pull from
+							if (this.destroyed) return false;
 							if (resolved && typeof resolved.return === 'function') {
 								iterator.childIterator = resolved;
 								return this.readIterator(iterator);

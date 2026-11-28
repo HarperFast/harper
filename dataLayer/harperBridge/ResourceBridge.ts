@@ -50,6 +50,7 @@ import type {
 	Operator,
 } from '../../resources/ResourceInterface.ts';
 import { collapseData } from '../../resources/tracked.ts';
+import { EventLoopBudget } from '../../utility/eventLoopBudget.ts';
 import { errorToString } from '../../utility/logging/harper_logger.ts';
 import { RocksDatabase } from '@harperfast/rocksdb-js';
 import { boundedAuditPruneEnd, raiseAuditFloor } from '../../resources/auditStore.ts';
@@ -819,10 +820,16 @@ function getRecords(searchObject, returnKeyValue?) {
 	transaction(context, () => new Promise((resolve) => (finishedIteration = resolve)));
 	const ids = searchObject.ids || searchObject.hash_values;
 	let i = 0;
+	let closed = false;
+	const budget = new EventLoopBudget();
 	return {
 		[Symbol.asyncIterator]() {
 			return {
 				async next() {
+					const pause = budget.pause();
+					if (pause) await pause;
+					// return() settled the iteration's transaction while this read waited for its turn
+					if (closed) return { done: true };
 					if (i < ids.length) {
 						const id = ids[i++];
 						let record;
@@ -852,6 +859,7 @@ function getRecords(searchObject, returnKeyValue?) {
 					}
 				},
 				return(value) {
+					closed = true;
 					finishedIteration();
 					return {
 						value,
@@ -860,6 +868,7 @@ function getRecords(searchObject, returnKeyValue?) {
 				},
 				// eslint-disable-next-line no-unused-vars
 				throw(error) {
+					closed = true;
 					finishedIteration();
 					return {
 						done: true,

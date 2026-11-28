@@ -366,6 +366,118 @@ describe('Test JSONStream module ', () => {
 			}));
 		});
 	});
+
+	describe('Serialization pauses on the event-loop budget', function () {
+		// well past the 2 ms budget, without importing it, so this suite also runs against a build that predates it
+		const OVER_BUDGET_MS = 10;
+		function spin(milliseconds) {
+			const until = performance.now() + milliseconds;
+			while (performance.now() < until);
+		}
+		// a 'data' listener takes every chunk as it is pushed, so the readable never applies backpressure
+		async function serializeWhileTicking(value) {
+			let ticks = 0;
+			const ticker = setInterval(() => ticks++, 1);
+			try {
+				const output = await streamToJSON(streamAsJSON(value));
+				return { output, ticks };
+			} finally {
+				clearInterval(ticker);
+			}
+		}
+		const rows = Array.from({ length: 100_000 }, (_, i) => ({ i, name: 'row-' + i, tags: ['a', 'b'] }));
+
+		it('lets timers run while a large array serializes', async function () {
+			this.timeout(30000);
+			const { output, ticks } = await serializeWhileTicking(rows);
+			assert.deepStrictEqual(output, rows);
+			assert.ok(ticks >= 2, `a 1 ms timer ran ${ticks} times during serialization`);
+		});
+
+		it('lets timers run while an async iterable that settles synchronously serializes', async function () {
+			this.timeout(30000);
+			const iterable = {
+				[Symbol.asyncIterator]() {
+					let i = 0;
+					return { next: () => (i < rows.length ? { done: false, value: rows[i++] } : { done: true }) };
+				},
+			};
+			const { output, ticks } = await serializeWhileTicking(iterable);
+			assert.deepStrictEqual(output, rows);
+			assert.ok(ticks >= 2, `a 1 ms timer ran ${ticks} times during serialization`);
+		});
+
+		it('fails with the diagnostic when the row after a pause throws', async function () {
+			function* rows() {
+				yield {
+					toJSON() {
+						spin(OVER_BUDGET_MS);
+						return { n: 0 };
+					},
+				};
+				throw new Error('boom');
+			}
+			const stream = streamAsJSON(rows());
+			let out = '';
+			let error;
+			let ended = false;
+			await new Promise((resolve) => {
+				stream.on('data', (chunk) => (out += chunk));
+				stream.on('error', (streamError) => (error = streamError));
+				stream.on('end', () => (ended = true));
+				stream.on('close', resolve);
+			});
+			assert.strictEqual(ended, false);
+			assert.strictEqual(error?.message, 'boom');
+			assert.strictEqual(out, '[{"n":0},{"error":"Error: boom"}');
+		});
+
+		it('pulls no further row once destroyed during a pause', async function () {
+			const ROW_COUNT = 50;
+			let pulled = 0;
+			let pulledWhenDestroyed;
+			let returned = false;
+			let stream;
+			const iterable = {
+				[Symbol.iterator]() {
+					return {
+						next() {
+							if (pulled === ROW_COUNT) return { done: true };
+							pulled++;
+							return {
+								done: false,
+								value: {
+									toJSON() {
+										spin(OVER_BUDGET_MS);
+										// runs once the pause that follows this row is pending, before it resumes
+										queueMicrotask(() => {
+											if (stream.destroyed) return;
+											pulledWhenDestroyed = pulled;
+											stream.destroy();
+										});
+										return { n: pulled };
+									},
+								},
+							};
+						},
+						return() {
+							returned = true;
+							return { done: true };
+						},
+					};
+				},
+			};
+			stream = streamAsJSON(iterable);
+			stream.on('error', () => {});
+			const closed = new Promise((resolve) => stream.on('close', resolve));
+			stream.resume();
+			await closed;
+			await new Promise((resolve) => setImmediate(() => setImmediate(resolve)));
+			assert.ok(pulledWhenDestroyed < ROW_COUNT, `destroyed after ${pulledWhenDestroyed} of ${ROW_COUNT} rows`);
+			assert.strictEqual(pulled, pulledWhenDestroyed);
+			assert.strictEqual(returned, true);
+		});
+	});
 });
 
 function delay(ms) {

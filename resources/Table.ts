@@ -69,6 +69,7 @@ import {
 	NOT_HANDLED,
 } from './Resource.ts';
 import { settleBeforeDeadline, when, promiseNormalize } from '../utility/when.ts';
+import { EventLoopBudget } from '../utility/eventLoopBudget.ts';
 import { assertNestedQueryOptions, hasNestedQueryOptions } from './Resource.ts';
 import {
 	DatabaseTransaction,
@@ -473,8 +474,7 @@ function countPageApplies(target: RequestTarget): boolean {
 		offset + pageLimit <= MAX_EXACT_COUNT_SCAN
 	);
 }
-// How often the exact-count drain yields to the macrotask queue (must be a power of two for the bit-mask
-// check). Keeps a large scan from monopolizing the event loop without adding a yield per row.
+// How often the replica tally yields to the macrotask queue.
 const COUNT_YIELD_INTERVAL = 2_048;
 // Smallest forward sample `getRecordCount` will extrapolate a record rate from; below it the scan runs
 // to completion and reports an exact count.
@@ -9283,15 +9283,13 @@ export function makeTable(options): TableResourceClass {
 						const page: any = [];
 						let scanned = 0;
 						let exact = true;
+						const budget = new EventLoopBudget();
 						try {
 							for await (const record of results) {
 								if (scanned >= offset && scanned < pageEnd) page.push(record);
 								scanned++;
-								// A store whose async iterator settles synchronously (the common indexed-scan case) would
-								// otherwise let this drain spin as one uninterrupted microtask run, blocking the event loop
-								// for the whole count. Yield to the macrotask queue periodically so concurrent requests and
-								// I/O still make progress during a large exact scan.
-								if ((scanned & (COUNT_YIELD_INTERVAL - 1)) === 0) await new Promise((resolve) => setImmediate(resolve));
+								const pause = budget.pause();
+								if (pause) await pause;
 								// The page window [offset, pageEnd) is always collected in full first — the guardrail
 								// only ever abandons the running TOTAL, never truncates the page body.
 								if (scanned >= pageEnd) {
@@ -9497,11 +9495,10 @@ export function makeTable(options): TableResourceClass {
 								});
 							});
 						});
-					let examined = 0;
+					const budget = isSync ? undefined : new EventLoopBudget();
 					candidates = candidates.map((candidate) => {
-						if (!isSync && (++examined & (COUNT_YIELD_INTERVAL - 1)) === 0)
-							return new Promise((resolve) => setImmediate(resolve)).then(() => readCandidate(candidate));
-						return readCandidate(candidate);
+						const pause = budget?.pause();
+						return pause ? pause.then(() => readCandidate(candidate)) : readCandidate(candidate);
 					});
 					let select = attribute.select || (Array.isArray(attribute) ? attribute : undefined);
 					const sort = typeof attribute.sort === 'object' && attribute.sort;
@@ -9984,10 +9981,13 @@ export function makeTable(options): TableResourceClass {
 							return { done: false, value: ordered[sortedPositions[sortedIndex++]] };
 						return { done: true, value: undefined };
 					}
+					const budget = options?.async ? new EventLoopBudget() : undefined;
 					return {
 						async next() {
 							try {
 								for (;;) {
+									const pause = budget?.pause();
+									if (pause) await pause;
 									if (stopped()) return { done: true, value: undefined };
 									let iteration: IteratorResult<any>;
 									if (sortedPositions) {
@@ -10013,6 +10013,8 @@ export function makeTable(options): TableResourceClass {
 									}
 									// need to load all the entries into ordered
 									do {
+										const pause = budget?.pause();
+										if (pause) await pause;
 										if (stopped()) return { done: true, value: undefined };
 										iteration = await dbIterator.next();
 										if (stopped()) return { done: true, value: undefined };
@@ -10065,6 +10067,11 @@ export function makeTable(options): TableResourceClass {
 									for (let i = 0; i < ordered.length; i++) sortedPositions.push(i);
 									sortedPositions.sort(comparePositions);
 									sortedIndex = 0;
+									const afterSort = budget?.pause();
+									if (afterSort) {
+										await afterSort;
+										if (stopped()) return { done: true, value: undefined };
+									}
 									iteration = nextSorted();
 									if (!iteration.done) {
 										const value = await transformToRecord.call(this, iteration.value);
@@ -10129,11 +10136,11 @@ export function makeTable(options): TableResourceClass {
 					if (options?.async && entries[Symbol.asyncIterator]) return entries[Symbol.asyncIterator]();
 					else return entries[Symbol.iterator]();
 				};
-				results = results.map(function (entry) {
+				const transformEntry = (source: any, entry) => {
 					try {
 						// because this is a part of a stream of results, we will often be continuing to iterate over the results when there are errors,
 						// but to improve the legibility of the error, we attach the primary key to the error
-						const result = transformToRecord.call(this, entry);
+						const result = transformToRecord.call(source, entry);
 						// if it is a catchable thenable (promise)
 						if (typeof result?.catch === 'function')
 							return result.catch((error) => {
@@ -10145,6 +10152,18 @@ export function makeTable(options): TableResourceClass {
 						error.partialObject = { [primaryKey]: entry?.key ?? entry };
 						throw error;
 					}
+				};
+				let budget: EventLoopBudget;
+				let checkActive: (() => void) | undefined;
+				results = results.map(function (entry) {
+					if (this?.isSync) return transformEntry(this, entry);
+					const pause = (budget ??= new EventLoopBudget()).pause();
+					if (!pause) return transformEntry(this, entry);
+					checkActive ??= getReadTransactionGuard(readTxn) ?? (() => {});
+					return pause.then(() => {
+						checkActive();
+						return transformEntry(this, entry);
+					});
 				});
 			}
 			return results;
@@ -15077,8 +15096,9 @@ export function makeTable(options): TableResourceClass {
 			return entry;
 		}
 		if (filtersLength > 0 || !ids.hasEntries) {
-			let results = ids.map(function (this: any, idOrEntry) {
-				const process = matchers && !this?.isSync && !Array.isArray(ids) ? processEntryMaybeAsync : processEntry;
+			const eager = Array.isArray(ids);
+			const admit = (source: any, idOrEntry) => {
+				const process = matchers && !source?.isSync && !eager ? processEntryMaybeAsync : processEntry;
 				if (typeof idOrEntry === 'object' && idOrEntry?.key !== undefined)
 					return filtersLength > 0 ? process(idOrEntry) : idOrEntry; // already an entry
 				if (idOrEntry == undefined) {
@@ -15091,9 +15111,22 @@ export function makeTable(options): TableResourceClass {
 					if (keyTest && !keyTest(idOrEntry)) return SKIP; // didn't match filters
 				}
 				// a synchronous iteration cannot take the Promise an async entry read can return
-				return loadLocalRecord(idOrEntry, context, loadOptions, Boolean(this?.isSync), process);
+				return loadLocalRecord(idOrEntry, context, loadOptions, Boolean(source?.isSync), process);
+			};
+			let budget: EventLoopBudget;
+			let checkActive: (() => void) | undefined;
+			let results = ids.map(function (this: any, idOrEntry) {
+				// an eager array map would hand the SKIP filter below a promise
+				if (eager || this?.isSync) return admit(this, idOrEntry);
+				const pause = (budget ??= new EventLoopBudget()).pause();
+				if (!pause) return admit(this, idOrEntry);
+				checkActive ??= getReadTransactionGuard(readTxn) ?? (() => {});
+				return pause.then(() => {
+					checkActive();
+					return admit(this, idOrEntry);
+				});
 			});
-			if (Array.isArray(ids)) results = results.filter((entry) => entry !== SKIP);
+			if (eager) results = results.filter((entry) => entry !== SKIP);
 			results.hasEntries = true;
 			return results;
 		}

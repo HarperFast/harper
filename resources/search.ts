@@ -7,6 +7,7 @@ import { INVALIDATED, EVICTED, freezeRecord } from './Table.ts';
 import type { DirectCondition, Id } from './ResourceInterface.ts';
 import { RequestTarget } from './RequestTarget.ts';
 import { lastMetadata } from './RecordEncoder.ts';
+import { EventLoopBudget } from '../utility/eventLoopBudget.ts';
 import { writeKeyId, getReadTransactionGuard } from './DatabaseTransaction.ts';
 import { recordAction } from './analytics/write.ts';
 import { RocksDatabase } from '@harperfast/rocksdb-js';
@@ -977,6 +978,7 @@ function overflowResolver(
 			record != null ? overflowedValue(record[attributeName], entry.key, attributeName, matches) : undefined;
 		return entry.recovered === undefined ? SKIP : entry;
 	};
+	let budget: EventLoopBudget;
 	return (sync: boolean, entry) => {
 		if (sync) return recover(entry, Table.primaryStore.getEntry(entry.value, { transaction })?.value);
 		const load = () => {
@@ -986,15 +988,8 @@ function overflowResolver(
 			);
 		};
 		if (!filter) return load();
-		return new Promise((resolve, reject) =>
-			setImmediate(() => {
-				try {
-					resolve(load());
-				} catch (error) {
-					reject(error);
-				}
-			})
-		);
+		const pause = (budget ??= new EventLoopBudget()).pause();
+		return pause ? pause.then(load) : load();
 	};
 }
 
@@ -1008,6 +1003,8 @@ function admitCoveredEntries(
 	sorting: boolean,
 	resolveOverflow: (sync: boolean, entry: any) => any
 ) {
+	let budget: EventLoopBudget;
+	const admit = (entry) => (filter({ [attributeName]: entry.key }) ? entry : SKIP);
 	return range.map(function (entry) {
 		const { key, value: primaryKey } = entry;
 		if (negativeZeroShape(key, primaryKey)) entry.uncovered = true;
@@ -1018,16 +1015,9 @@ function admitCoveredEntries(
 		)
 			return resolveOverflow(this?.isSync, entry);
 		if (!filter) return entry;
-		if (this?.isSync) return filter({ [attributeName]: key }) ? entry : SKIP;
-		return new Promise((resolve, reject) =>
-			setImmediate(() => {
-				try {
-					resolve(filter({ [attributeName]: key }) ? entry : SKIP);
-				} catch (error) {
-					reject(error);
-				}
-			})
-		);
+		if (this?.isSync) return admit(entry);
+		const pause = (budget ??= new EventLoopBudget()).pause();
+		return pause ? pause.then(() => admit(entry)) : admit(entry);
 	});
 }
 
@@ -1443,18 +1433,11 @@ export function searchByIndex(
 			recordRead(entry);
 			return entry;
 		};
+		let budget: EventLoopBudget;
 		const results = index.getRange(rangeOptions).map(function (entry) {
 			if (this?.isSync) return toEntry(entry);
-			// we intentionally yield the event turn so that scanning queries do not hog resources
-			return new Promise((resolve, reject) =>
-				setImmediate(() => {
-					try {
-						resolve(toEntry(entry));
-					} catch (error) {
-						reject(error);
-					}
-				})
-			);
+			const pause = (budget ??= new EventLoopBudget()).pause();
+			return pause ? pause.then(() => toEntry(entry)) : toEntry(entry);
 		});
 		results.hasEntries = true;
 		return results;
@@ -1607,6 +1590,7 @@ export function searchByIndex(
 		const dedupe = !scansOneIndexedValue && Boolean(findAttribute(Table.attributes, attribute_name)?.elements);
 		const resolveOverflow =
 			coverEntries && overflowResolver(Table, searchCondition, attribute_name, filter, filtered, transaction);
+		let budget: EventLoopBudget;
 		const admit = coverEntries && (filter !== undefined || dedupe);
 		const scanned = coverEntries
 			? admit
@@ -1628,17 +1612,9 @@ export function searchByIndex(
 									recordMatcher = Table.primaryStore.getSync(value);
 								} else recordMatcher = { [attribute_name]: key };
 								if (this.isSync) return filter(recordMatcher) ? value : SKIP;
-								// for filter operations, we intentionally yield the event turn so that scanning queries
-								// do not hog resources
-								return new Promise((resolve, reject) =>
-									setImmediate(() => {
-										try {
-											resolve(filter(recordMatcher) ? value : SKIP);
-										} catch (error) {
-											reject(error);
-										}
-									})
-								);
+								const pause = (budget ??= new EventLoopBudget()).pause();
+								if (pause) return pause.then(() => (filter(recordMatcher) ? value : SKIP));
+								return filter(recordMatcher) ? value : SKIP;
 							}
 						: ({ value }) => value
 				);
@@ -1652,26 +1628,17 @@ export function searchByIndex(
 			? coverIndexEntries(distinct, Table, attribute_name, coverAttribute, covered, admit ? undefined : resolveOverflow)
 			: distinct;
 	} else {
+		let budget: EventLoopBudget;
+		const admit = (entry) => {
+			recordRead(entry);
+			return entry.value && filter(entry.value) ? entry.key : SKIP;
+		};
 		return Table.primaryStore
 			.getRange(reverse ? { end: true, transaction, reverse: true } : { start: true, transaction })
 			.map(function (entry) {
-				const { key, value } = entry;
-				if (this.isSync) {
-					recordRead(entry);
-					return value && filter(value) ? key : SKIP;
-				}
-				// for filter operations, we intentionally yield the event turn so that scanning queries
-				// do not hog resources
-				return new Promise((resolve, reject) =>
-					setImmediate(() => {
-						try {
-							recordRead(entry);
-							resolve(value && filter(value) ? key : SKIP);
-						} catch (error) {
-							reject(error);
-						}
-					})
-				);
+				if (this.isSync) return admit(entry);
+				const pause = (budget ??= new EventLoopBudget()).pause();
+				return pause ? pause.then(() => admit(entry)) : admit(entry);
 			});
 	}
 	function recordRead(entry) {
