@@ -16,6 +16,7 @@ This directory contains single-node storage and throughput benchmarks for Harper
 | WebSocket scale     | [`ws-scale/`](ws-scale/README.md)                    | Memory and CPU per WebSocket connection, subscription and delivered message; write rates that drive fan-out |
 | Lockdown            | `lockdown/`                                          | Per-mode `applications.lockdown` cost in a worker: holey-array string building, msgpackr decode             |
 | Full-text admission | [`full-text-admission.cjs`](full-text-admission.cjs) | Table query preparation with optional scoring and per-field authorization                                   |
+| Ops-API event loop  | [`ops-event-loop/`](ops-event-loop/README.md)        | Longest main-thread event-loop block per operations-API read over the domain socket; worker REST cost       |
 
 The three new benchmarks (ST-1, ST-2, ST-5) address gaps called out in §6.3 of the
 Harper Release Testing Strategy and §5 of the v5 Integration Test Plan.

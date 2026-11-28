@@ -15106,8 +15106,8 @@ export function makeTable(options): TableResourceClass {
 			return entry;
 		}
 		if (filtersLength > 0 || !ids.hasEntries) {
-			// an eager array map would hand the SKIP filter below a promise
-			const checked = Array.isArray(ids) || Boolean(ids[CHECKS_BUDGET]) || !BUDGET_EVERY_STAGE;
+			// an eager array map would hand the SKIP filter below a promise; with filters this can skip most rows
+			const checked = Array.isArray(ids) || Boolean(ids[CHECKS_BUDGET]) || (filtersLength === 0 && !BUDGET_EVERY_STAGE);
 			let budget: EventLoopBudget;
 			let checkActive: (() => void) | undefined;
 			let results = ids.map(function admitEntry(this: any, idOrEntry) {
@@ -15137,7 +15137,7 @@ export function makeTable(options): TableResourceClass {
 				return loadLocalRecord(idOrEntry, context, loadOptions, Boolean(this?.isSync), process);
 			});
 			if (Array.isArray(ids)) results = results.filter((entry) => entry !== SKIP);
-			else if (BUDGET_EVERY_STAGE || ids[CHECKS_BUDGET]) results[CHECKS_BUDGET] = true;
+			else if (!checked || ids[CHECKS_BUDGET]) results[CHECKS_BUDGET] = true;
 			results.hasEntries = true;
 			return results;
 		}
