@@ -78,8 +78,11 @@ class JSONStream extends Readable {
 										// don't send anything here, assign the iteratorResult and continue
 										// with the serialization loop
 										iteratorResult = result;
-										// a full readable can hold this row back, and a promise row must not reject unobserved meanwhile
-										if (result?.value instanceof Promise) result.value.catch(noop);
+										if (!result.done) {
+											// a full readable can hold this row back, and a promise row must not reject unobserved meanwhile
+											const value = result.value;
+											if (value instanceof Promise) value.catch(noop);
+										}
 										return ''; // return nothing now and serialization will continue below
 									},
 									(error) => {
@@ -201,6 +204,7 @@ class JSONStream extends Readable {
 	push(content) {
 		if (content === null || content instanceof Buffer) {
 			if (this.bufferSize > 0) this.flush();
+			this.readRequested = false;
 			return super.push(content);
 		}
 		this.bufferSize += content.length || content.toString().length;
@@ -212,6 +216,8 @@ class JSONStream extends Readable {
 	}
 
 	flush() {
+		// a push answers any demand recorded before it, and a _read it triggers records demand afresh
+		this.readRequested = false;
 		const pushResult = super.push(this.buffer.join(''));
 		this.buffer = [];
 		this.bufferSize = 0;
@@ -250,7 +256,6 @@ class JSONStream extends Readable {
 						return nextString.then(() => (this.destroyed ? false : this.readIterator(iterator)));
 					}
 					if (nextString.then) {
-						this.readRequested = false;
 						const canPushMore = this.flush();
 						// an iterator step never rejects, so a rejection here is an element's: a promise row or a deferred stringify
 						return Promise.resolve(nextString).then((resolved) => {

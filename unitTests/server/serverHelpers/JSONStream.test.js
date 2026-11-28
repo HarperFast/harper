@@ -507,11 +507,13 @@ describe('Test JSONStream module ', () => {
 				},
 			};
 		}
-		const withinSeconds = (promise, seconds, what) =>
-			Promise.race([
-				promise,
-				new Promise((_, reject) => setTimeout(() => reject(new Error(`${what} within ${seconds} s`)), seconds * 1000)),
-			]);
+		function withinSeconds(promise, seconds, what) {
+			let timer;
+			const late = new Promise((_, reject) => {
+				timer = setTimeout(() => reject(new Error(`${what} within ${seconds} s`)), seconds * 1000);
+			});
+			return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+		}
 
 		it('fails at once when a row step rejects while the readable is full', async function () {
 			let stream;
@@ -529,8 +531,12 @@ describe('Test JSONStream module ', () => {
 			);
 			const failed = new Promise((resolve) => stream.on('error', resolve));
 			stream.read(0);
-			const error = await withinSeconds(failed, 5, 'the stream failed');
-			assert.match(error.message, /row step failed/);
+			try {
+				const error = await withinSeconds(failed, 5, 'the stream failed');
+				assert.match(error.message, /row step failed/);
+			} finally {
+				stream.destroy();
+			}
 		});
 
 		it('streams to the end when a read arrives while the row that filled the readable settles', async function () {
@@ -568,13 +574,17 @@ describe('Test JSONStream module ', () => {
 				const chunks = [];
 				let chunk;
 				while ((chunk = stream.read()) !== null) chunks.push(chunk);
-				await withinSeconds(
-					(async () => {
-						for await (const chunk of stream) chunks.push(chunk);
-					})(),
-					5,
-					`the stream ended (${hops} hops)`
-				);
+				try {
+					await withinSeconds(
+						(async () => {
+							for await (const chunk of stream) chunks.push(chunk);
+						})(),
+						5,
+						`the stream ended (${hops} hops)`
+					);
+				} finally {
+					stream.destroy();
+				}
 				assert.strictEqual(JSON.parse(Buffer.concat(chunks)).length, ROW_COUNT);
 			}
 		});
@@ -587,6 +597,7 @@ describe('Test JSONStream module ', () => {
 			try {
 				const row = { text: 'x'.repeat(9000) };
 				let heldBack = false;
+				let rejected = false;
 				stream = streamAsJSON(
 					asyncRows(
 						40,
@@ -596,7 +607,12 @@ describe('Test JSONStream module ', () => {
 									if (heldBack || stream.readableLength < stream.readableHighWaterMark)
 										return resolve({ done: false, value: row });
 									heldBack = true;
-									const failing = new Promise((_, reject) => setTimeout(() => reject(new Error('row failed')), 20));
+									const failing = new Promise((_, reject) =>
+										setTimeout(() => {
+											rejected = true;
+											reject(new Error('row failed'));
+										}, 20)
+									);
 									resolve({ done: false, value: failing });
 								})
 							)
@@ -604,8 +620,12 @@ describe('Test JSONStream module ', () => {
 				);
 				stream.on('error', () => {});
 				stream.read(0);
-				await new Promise((resolve) => setTimeout(resolve, 100));
+				const settleBy = Date.now() + 5000;
+				while (!rejected && Date.now() < settleBy) await new Promise((resolve) => setTimeout(resolve, 5));
 				assert.strictEqual(heldBack, true, 'a row was held back by the full readable');
+				assert.strictEqual(rejected, true, 'the held-back row rejected');
+				// unhandled rejections are reported once the microtasks after the rejection have run
+				await new Promise((resolve) => setImmediate(resolve));
 				assert.deepStrictEqual(unhandled, []);
 			} finally {
 				stream?.destroy();

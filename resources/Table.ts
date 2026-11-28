@@ -9488,9 +9488,11 @@ export function makeTable(options): TableResourceClass {
 					const readOptions = isSync ? { transaction: readTxn } : { transaction: readTxn, async: true };
 					const checkActive = getReadTransactionGuard(readTxn);
 					const matchCandidate = predicate && (isSync ? predicate : (predicate.maybeAsync ?? predicate));
-					const readCandidate = (candidate) =>
-						when(candidate, (candidate) => {
+					const readCandidate = (pending) =>
+						when(pending, (candidate) => {
 							if (stopped) return SKIP;
+							// a candidate that settled later reads on a snapshot that may have retired meanwhile
+							if (pending !== candidate) checkActive?.();
 							if (candidate == null) return predicate || skipMissing ? SKIP : candidate;
 							const entry =
 								typeof candidate === 'object' && candidate.key !== undefined

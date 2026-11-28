@@ -12,18 +12,22 @@ let drainScheduled = false;
 // one paused reader per check phase, in arrival order, so the readers waiting never add up to more than one budget
 function drain() {
 	const resume = waiting.shift();
-	drainScheduled = waiting.length > 0;
-	if (drainScheduled) setImmediate(drain);
+	drainScheduled = false;
+	scheduleDrain();
 	drainedAt = performance.now();
 	resume?.();
 }
 
+// marked scheduled only once setImmediate has returned, so a throw there cannot strand the queue
+function scheduleDrain() {
+	if (drainScheduled || waiting.length === 0) return;
+	setImmediate(drain);
+	drainScheduled = true;
+}
+
 function waitForTurn(resolve: () => void) {
 	waiting.push(resolve);
-	if (!drainScheduled) {
-		drainScheduled = true;
-		setImmediate(drain);
-	}
+	scheduleDrain();
 }
 
 export class EventLoopBudget {

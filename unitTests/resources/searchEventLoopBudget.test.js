@@ -3,7 +3,7 @@ const assert = require('node:assert');
 const { AsyncLocalStorage, createHook } = require('node:async_hooks');
 const { setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
-const { setMainIsWorker } = require('#src/server/threads/manageThreads');
+const { getWorkerIndex, setMainIsWorker } = require('#src/server/threads/manageThreads');
 const harperBridge = require('#src/dataLayer/harperBridge/harperBridge').default;
 const { evaluateSQL } = require('#src/sqlTranslator/index');
 const { runWithOperationAuthorizationBypass } = require('#src/server/serverHelpers/operationAuthorizationState');
@@ -27,9 +27,11 @@ const immediates = createHook({
 describe('async search iteration yields on a time budget', function () {
 	this.timeout(120000);
 	let Rows;
+	let previousMainIsWorker;
 
 	before(async () => {
 		setupTestDBPath();
+		previousMainIsWorker = getWorkerIndex() === 0;
 		setMainIsWorker(true);
 		Rows = table({
 			table: 'SearchEventLoopBudget',
@@ -49,6 +51,8 @@ describe('async search iteration yields on a time budget', function () {
 		await last;
 		if (Rows.indexingOperation) await Rows.indexingOperation;
 	});
+
+	after(() => setMainIsWorker(previousMainIsWorker));
 
 	async function scan(request, iterate = (request) => Rows.search(request)) {
 		let ticks = 0;
