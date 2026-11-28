@@ -9184,7 +9184,7 @@ export function makeTable(options): TableResourceClass {
 				boundRowFilter || typeof target.vectorFilter === 'function'
 					? { rowFilter: boundRowFilter, vectorFilter: target.vectorFilter }
 					: undefined;
-			let searchDone = false;
+			const closeScans: (() => void)[] = [];
 			try {
 				const coveredAttribute =
 					select !== undefined &&
@@ -9202,7 +9202,7 @@ export function makeTable(options): TableResourceClass {
 					target,
 					context,
 					(results: any[], filters: Function[]) =>
-						transformToEntries(results, select, context, readTxn, filters, () => searchDone),
+						transformToEntries(results, select, context, readTxn, filters, closeScans),
 					filtered,
 					recordAccess,
 					undefined,
@@ -9359,7 +9359,7 @@ export function makeTable(options): TableResourceClass {
 				}
 				results.onDone = () => {
 					results.onDone = null; // ensure that it isn't called twice
-					searchDone = true;
+					for (const closeScan of closeScans) closeScan();
 					try {
 						(transformToRecord as any).return?.();
 						txn.unregisterReadIterator(results);
@@ -15061,7 +15061,7 @@ export function makeTable(options): TableResourceClass {
 		}
 		return false;
 	}
-	function transformToEntries(ids, select, context, readTxn, filters?, isDone?: () => boolean) {
+	function transformToEntries(ids, select, context, readTxn, filters?, closeScans?: (() => void)[]) {
 		// TODO: Test and ensure that we break out of these loops when a connection is lost
 		const filtersLength = filters?.length ?? 0;
 		const loadOptions = {
@@ -15122,12 +15122,14 @@ export function makeTable(options): TableResourceClass {
 						checkActive ??= getReadTransactionGuard(readTxn) ?? (() => {});
 						return pause.then(() => {
 							// another iterator can keep the snapshot alive after this one returned
-							if (closed || isDone?.()) return SKIP;
+							if (closed) return SKIP;
 							checkActive();
 							return admitEntry.call(this, idOrEntry);
 						});
 					}
 				}
+				// an in-flight step keeps scanning past rejected rows after the search ended
+				if (closed) return SKIP;
 				const process = matchers && !this?.isSync && !Array.isArray(ids) ? processEntryMaybeAsync : processEntry;
 				if (typeof idOrEntry === 'object' && idOrEntry?.key !== undefined)
 					return filtersLength > 0 ? process(idOrEntry) : idOrEntry; // already an entry
@@ -15147,6 +15149,7 @@ export function makeTable(options): TableResourceClass {
 			else {
 				if (!checked || ids[CHECKS_BUDGET]) results[CHECKS_BUDGET] = true;
 				if (!checked) results.onDone = () => (closed = true);
+				closeScans?.push(() => (closed = true));
 			}
 			results.hasEntries = true;
 			return results;

@@ -31,6 +31,7 @@ class JSONStream extends Readable {
 	jsonIterator: Iterator<string | Buffer | Promise<unknown>> | AsyncIterator<string | Buffer>;
 	activeIterators: (Iterator<any> | AsyncIterator<any>)[];
 	_amReading?: boolean;
+	readRequested?: boolean;
 	done?: boolean;
 	failed?: boolean;
 	failure?: Error;
@@ -147,7 +148,8 @@ class JSONStream extends Readable {
 	_read() {
 		if (this.failed) return;
 		if (this._amReading) {
-			// I don't know why _read is called from within a push call, but if we are already reading, ignore the call
+			// a pending row resumes the stream when it arrives
+			this.readRequested = true;
 			return;
 		}
 		this._amReading = true;
@@ -235,22 +237,21 @@ class JSONStream extends Readable {
 				} else {
 					if (nextString === this.pendingPause) {
 						this.pendingPause = undefined;
-						// a full readable resumes the serializer through _read; a flowing one on its next turn
 						if (this.bufferSize > 0 && !this.flush()) return false;
 						return nextString.then(() => (this.destroyed ? false : this.readIterator(iterator)));
 					}
 					if (nextString.then) {
-						this.flush();
+						const canPushMore = this.flush();
+						this.readRequested = false;
 						// an iterator step never rejects, so a rejection here is an element's: a promise row or a deferred stringify
 						return Promise.resolve(nextString).then((resolved) => {
 							// destroy() has already closed the iterators this would pull from
 							if (this.destroyed) return false;
-							if (resolved && typeof resolved.return === 'function') {
-								iterator.childIterator = resolved;
-								return this.readIterator(iterator);
-							} else if (this.push(resolved + '')) {
-								return this.readIterator(iterator);
-							} // else return false
+							if (resolved && typeof resolved.return === 'function') iterator.childIterator = resolved;
+							else if (!this.push(resolved + '')) return false;
+							// a full readable calls _read once drained; a _read ignored while the row was pending will not come again
+							if (!canPushMore && !this.readRequested) return false;
+							return this.readIterator(iterator);
 						}, rethrowElementFailure);
 					}
 					if (typeof nextString.return === 'function') {

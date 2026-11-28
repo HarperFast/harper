@@ -1,4 +1,5 @@
-rest: true
+rest:
+  exactCount: true
 graphqlSchema:
   files: '*.graphql'
 jsResource:

@@ -466,6 +466,34 @@ describe('Test JSONStream module ', () => {
 			assert.strictEqual(output.length, ROW_COUNT);
 		});
 
+		it('stops pulling rows that arrive asynchronously once the readable is full, until it is read', async function () {
+			const ROW_COUNT = 2000;
+			const ROW_BYTES = 100;
+			let pulled = 0;
+			const iterable = {
+				[Symbol.asyncIterator]() {
+					return {
+						next() {
+							if (pulled === ROW_COUNT) return Promise.resolve({ done: true });
+							pulled++;
+							return new Promise((resolve) =>
+								setImmediate(() => resolve({ done: false, value: { text: 'x'.repeat(ROW_BYTES - 12) } }))
+							);
+						},
+					};
+				},
+			};
+			const stream = streamAsJSON(iterable);
+			stream.read(0);
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			assert.ok(
+				pulled * ROW_BYTES < stream.readableHighWaterMark + 10_000,
+				`${pulled} of ${ROW_COUNT} rows pulled into an unread stream`
+			);
+			const output = await streamToJSON(stream);
+			assert.strictEqual(output.length, ROW_COUNT);
+		});
+
 		it('pulls no further row once destroyed during a pause', async function () {
 			const ROW_COUNT = 50;
 			let pulled = 0;

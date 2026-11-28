@@ -38,15 +38,15 @@ A block of up to about 5 ms is one event-loop iteration holding two slices: a re
 
 ## Worker REST cost (`--rest-seconds`)
 
-The same instance with `app/schema.graphql`'s exported `RestRows` (10,000 rows) and `RestGroup` (100 groups of 100 rows) tables, 16 keep-alive clients for 8 s per route, served by the worker. Three rounds, the third in reverse order (a gap whose sign flips with the order is drift), req/s:
+The same instance with `app/schema.graphql`'s exported `RestRows` (10,000 rows) and `RestGroup` (100 groups of 100 rows) tables on a mount with `exactCount` enabled, 16 keep-alive clients for 8 s per route, served by the worker. Runs alternate base, branch, branch, base (a gap whose sign flips with the order is drift); req/s of the final code:
 
 | route                                                      | base          | branch        |
 | ---------------------------------------------------------- | ------------- | ------------- |
-| `/RestRows/?category=c1&limit(100)`                        | 5,892–6,068   | 5,841–5,996   |
-| `/RestRows/?category=c1&score=gt=0.5&limit(100)`           | 3,429–3,896   | 3,433–3,703   |
-| `/RestRows/?category=c1&limit(100)`, `Prefer: count=exact` | 4,742–5,335   | 4,727–5,204   |
-| `/RestGroup/?kind=k&select(id,rows{id,score})&limit(5)`    | 1,891–1,930   | 1,853–1,899   |
-| `/RestRows/?id=ge=0&limit(100)`                            | 1,063–1,127   | 4,302–4,769   |
-| `/RestRows/5`                                              | 33,388–33,515 | 33,514–33,722 |
+| `/RestRows/?category=c1&limit(100)`                        | 5,834–5,983   | 5,799–5,952   |
+| `/RestRows/?category=c1&score=gt=0.5&limit(100)`           | 3,450–3,476   | 3,421–3,446   |
+| `/RestRows/?category=c1&limit(100)`, `Prefer: count=exact` | 2,168–2,200   | 2,022–2,174   |
+| `/RestGroup/?kind=k&select(id,rows{id,score})&limit(5)`    | 1,904–1,932   | 1,890–1,947   |
+| `/RestRows/?id=ge=0&limit(100)`                            | 1,025–1,115   | 4,106–4,409   |
+| `/RestRows/5`                                              | 33,521–33,660 | 33,415–33,679 |
 
-The first four routes take no per-row turn on base, so any per-row check is pure added cost there: an indexed lead, a filter on an unindexed attribute, an exact count, and 500 relationship candidates per request. Each is inside run-to-run noise, because a worker reads the clock on every 32nd check: a check there costs about 1.7 ns, against 22 ns for one with a clock read (on the main thread), and one clock read per row measured about 4% of the indexed route. The primary-key route paid a `setImmediate` per row on base.
+The first four routes take no per-row turn on base, so any per-row check is pure added cost there: an indexed lead, a filter on an unindexed attribute, an exact count over 500 matches, and 500 relationship candidates per request. Their base-branch-branch-base means differ by −0.7%, −0.9%, −2.2% (−1.8% without the one 2,022 run) and +0.2%, inside the branch's own run-to-run spread. A worker reads the clock on every 32nd check: a check there costs about 1.7 ns, against 22 ns for one with a clock read (every check on the main thread), and one clock read per row measured about 4% of the indexed route. A closure call per row to test for a finished search measured about 1.5% of the filtered route, so that latch is a local flag the search's `onDone` sets. The primary-key route paid a `setImmediate` per row on base.

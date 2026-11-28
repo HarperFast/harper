@@ -52,7 +52,12 @@ if (isMainThread && socketPath) {
 				session = new inspector.Session();
 				session.connect();
 				const step = (method, params, next) =>
-					session.post(method, params, (error) => (error ? socket.end(`error: ${error.message}`) : next()));
+					session.post(method, params, (error) => {
+						if (!error) return next();
+						session.disconnect();
+						session = undefined;
+						socket.end(`error: ${error.message}`);
+					});
 				step('Profiler.enable', {}, () =>
 					step('Profiler.setSamplingInterval', { interval: 200 }, () =>
 						step('Profiler.start', {}, () => {

@@ -81,12 +81,14 @@ function startHarper() {
 	});
 	let output = '';
 	return new Promise((resolve, reject) => {
+		let timedOut = false;
 		const startup = setTimeout(() => {
+			timedOut = true;
 			stopHarper(child).then(() => reject(new Error(`Harper did not start in 120s:\n${output}`)));
 		}, 120_000);
 		const onData = (chunk) => {
 			output += chunk;
-			if (!output.includes('successfully started')) return;
+			if (timedOut || !output.includes('successfully started')) return;
 			clearTimeout(startup);
 			child.stdout.off('data', onData);
 			child.stderr.off('data', onData);
@@ -164,7 +166,7 @@ function probe(command) {
 		const socket = net.connect(probeSocket);
 		let text = '';
 		socket.on('data', (chunk) => (text += chunk));
-		socket.on('end', () => resolve(text));
+		socket.on('end', () => (text.startsWith('error') ? reject(new Error(`probe ${command}: ${text}`)) : resolve(text)));
 		socket.on('error', reject);
 		socket.end(command);
 	});
@@ -254,7 +256,6 @@ async function seedAnalytics(now) {
 	).record_count;
 	if (count >= analyticsRowCount) return;
 	const BATCH = 5000;
-	// spread over the last seven days, cycling through the metrics
 	const step = Math.floor((7 * 24 * 3600 * 1000) / analyticsRowCount);
 	for (let start = 0; start < analyticsRowCount; start += BATCH) {
 		const records = [];
@@ -389,6 +390,15 @@ async function measureRest() {
 	const concurrency = Number(options['rest-concurrency']);
 	for (const route of REST_ROUTES) {
 		if (options.only && !route[0].includes(options.only)) continue;
+		const [path, extraHeaders] = route;
+		const response = await fetch(`http://127.0.0.1:${portBase + 26}${path}`, {
+			headers: { authorization: AUTH, ...extraHeaders },
+		});
+		await response.arrayBuffer();
+		const applied = response.headers.get('preference-applied');
+		if (!response.ok) throw new Error(`${path} failed (${response.status})`);
+		if (extraHeaders?.prefer && applied !== extraHeaders.prefer)
+			throw new Error(`${path}: asked for ${extraHeaders.prefer}, served ${applied}`);
 		await driveRest(route, 3, concurrency); // warm
 		for (let i = 0; i < Number(options.repeat); i++)
 			console.log(`OPS_EVENT_LOOP_REST ${JSON.stringify(await driveRest(route, seconds, concurrency))}`);
