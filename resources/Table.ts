@@ -9513,6 +9513,8 @@ export function makeTable(options): TableResourceClass {
 					candidates = candidates.map((candidate) => {
 						const pause = budget?.pause();
 						if (!pause) return readCandidate(candidate);
+						// a pending read held across the pause must not reject unobserved if the scan stops meanwhile
+						if (candidate instanceof Promise) candidate.catch(noop);
 						return pause.then(() => {
 							if (stopped) return SKIP;
 							checkActive?.();
@@ -15163,7 +15165,7 @@ export function makeTable(options): TableResourceClass {
 			});
 			if (Array.isArray(ids)) results = results.filter((entry) => entry !== SKIP);
 			else {
-				if (!checked || ids[CHECKS_BUDGET]) results[CHECKS_BUDGET] = true;
+				results[CHECKS_BUDGET] = true;
 				if (!checked) results.onDone = () => (closed = true);
 				closeScans?.push(() => (closed = true));
 			}

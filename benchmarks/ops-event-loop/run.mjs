@@ -351,7 +351,6 @@ async function seedRestRows() {
 	}
 }
 
-// keep-alive GET loops against the worker's HTTP port: requests per second and latency percentiles
 async function driveRest([path, extraHeaders, total], seconds, concurrency) {
 	const latencies = [];
 	let failed = 0;
@@ -418,7 +417,7 @@ async function measureRest() {
 			throw new Error(`${path}: asked for ${extraHeaders.prefer}, served ${applied}`);
 		const range = response.headers.get('content-range');
 		if (total !== undefined && !range?.endsWith(`/${total}`)) throw new Error(`${path}: Content-Range ${range}`);
-		await driveRest(route, 3, concurrency); // warm
+		await driveRest(route, 3, concurrency);
 		for (let i = 0; i < Number(options.repeat); i++)
 			console.log(`OPS_EVENT_LOOP_REST ${JSON.stringify(await driveRest(route, seconds, concurrency))}`);
 	}

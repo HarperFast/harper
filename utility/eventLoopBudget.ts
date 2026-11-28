@@ -13,9 +13,10 @@ let drainScheduled = false;
 function drain() {
 	const resume = waiting.shift();
 	drainScheduled = false;
-	scheduleDrain();
 	drainedAt = performance.now();
+	// resolving runs no code yet, so the reader is released before anything here can throw
 	resume?.();
+	scheduleDrain();
 }
 
 // marked scheduled only once setImmediate has returned, so a throw there cannot strand the queue

@@ -67,8 +67,15 @@ class JSONStream extends Readable {
 					const checkedSource = Boolean(object[CHECKS_BUDGET]);
 					this.activeIterators.push(iterator);
 					let iteratorResult;
+					let row;
 					let failed = false;
 					let failure;
+					// a full readable can hold a row back, and a promise row must not reject unobserved meanwhile
+					const takeRow = (result) => {
+						if (result.done) return;
+						row = result.value;
+						if (row instanceof Promise) row.catch(noop);
+					};
 					while (true) {
 						try {
 							iteratorResult = iterator.next();
@@ -78,11 +85,7 @@ class JSONStream extends Readable {
 										// don't send anything here, assign the iteratorResult and continue
 										// with the serialization loop
 										iteratorResult = result;
-										if (!result.done) {
-											// a full readable can hold this row back, and a promise row must not reject unobserved meanwhile
-											const value = result.value;
-											if (value instanceof Promise) value.catch(noop);
-										}
+										takeRow(result);
 										return ''; // return nothing now and serialization will continue below
 									},
 									(error) => {
@@ -91,7 +94,7 @@ class JSONStream extends Readable {
 										return STEP_FAILED;
 									}
 								);
-							}
+							} else takeRow(iteratorResult);
 						} catch (error) {
 							failed = true;
 							failure = error;
@@ -111,7 +114,7 @@ class JSONStream extends Readable {
 							} else {
 								yield ',';
 							}
-							yield* this.serialize(iteratorResult.value);
+							yield* this.serialize(row);
 							if (!checkedSource) {
 								const pause = (this.budget ??= new EventLoopBudget()).pause();
 								if (pause) yield (this.pendingPause = pause);

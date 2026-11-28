@@ -633,6 +633,35 @@ describe('Test JSONStream module ', () => {
 			}
 		});
 
+		it('observes a promise row from a synchronous iterator held back by a full readable', async function () {
+			const unhandled = [];
+			const onUnhandled = (reason) => unhandled.push(reason);
+			process.on('unhandledRejection', onUnhandled);
+			const JSONStream = streamAsJSON([]).constructor;
+			let rejected = false;
+			const failing = new Promise((_, reject) =>
+				setTimeout(() => {
+					rejected = true;
+					reject(new Error('row failed'));
+				}, 10)
+			);
+			// '[' and the first row fill the 10,000-byte batch exactly, so the comma before the promise row flushes into
+			// a full readable and the serializer stops holding that row
+			const stream = new JSONStream({ value: ['x'.repeat(9997), failing][Symbol.iterator](), highWaterMark: 1 });
+			stream.on('error', () => {});
+			try {
+				stream.read(0);
+				const settleBy = Date.now() + 5000;
+				while (!rejected && Date.now() < settleBy) await new Promise((resolve) => setTimeout(resolve, 5));
+				await new Promise((resolve) => setImmediate(resolve));
+				assert.strictEqual(rejected, true, 'the held-back row rejected');
+				assert.deepStrictEqual(unhandled, []);
+			} finally {
+				stream.destroy();
+				process.off('unhandledRejection', onUnhandled);
+			}
+		});
+
 		it('pulls no further row once destroyed during a pause', async function () {
 			const ROW_COUNT = 50;
 			let pulled = 0;
