@@ -133,6 +133,8 @@ describe('async search iteration yields on a time budget', function () {
 	});
 
 	it('a record count pauses far less than once per entry, and counts every row', async () => {
+		// a drain still armed for an earlier reader would take this count's pauses without creating an Immediate
+		await new Promise(setImmediate);
 		immediatesInScan = 0;
 		immediates.enable();
 		let result;
