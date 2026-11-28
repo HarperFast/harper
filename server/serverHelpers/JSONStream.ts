@@ -7,6 +7,7 @@ const JSONbigint = JSONbig({ useNativeBigInt: true });
 const BUFFER_SIZE = 10000;
 // an iterator step that rejected: the serializer resumes at once to throw it, whatever the backpressure
 const STEP_FAILED = Symbol('iterator step failed');
+const noop = () => {};
 const BIGINT_SERIALIZATION = { message: 'Cannot serialize BigInt to JSON' };
 (BigInt.prototype as any).toJSON = function () {
 	throw BIGINT_SERIALIZATION;
@@ -113,14 +114,24 @@ class JSONStream extends Readable {
 						}
 					}
 				}
+				let index = 0;
+				let observed = false;
 				for (const element of object) {
+					index++;
 					if (first) first = false;
 					else {
 						yield ',';
 					}
 					yield* this.serialize(element);
 					const pause = (this.budget ??= new EventLoopBudget()).pause();
-					if (pause) yield (this.pendingPause = pause);
+					if (pause) {
+						// a later element already running must not reject unobserved while the serializer waits
+						if (!observed) {
+							observed = true;
+							for (let i = index; i < object.length; i++) if (object[i] instanceof Promise) object[i].catch(noop);
+						}
+						yield (this.pendingPause = pause);
+					}
 				}
 				yield ']';
 				return;

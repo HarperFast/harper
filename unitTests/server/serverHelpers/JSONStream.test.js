@@ -555,7 +555,11 @@ describe('Test JSONStream module ', () => {
 					)
 				);
 				stream.read(0);
-				while (!release) await new Promise((resolve) => setImmediate(resolve));
+				const fillBy = Date.now() + 5000;
+				while (!release) {
+					if (Date.now() > fillBy) throw new Error('the readable never filled');
+					await new Promise((resolve) => setImmediate(resolve));
+				}
 				release();
 				for (let i = 0; i < hops; i++) await Promise.resolve();
 				const chunks = [];
@@ -569,6 +573,30 @@ describe('Test JSONStream module ', () => {
 					`the stream ended (${hops} hops)`
 				);
 				assert.strictEqual(JSON.parse(Buffer.concat(chunks)).length, ROW_COUNT);
+			}
+		});
+
+		it('observes running promises later in an array while it waits on a pause', async function () {
+			const unhandled = [];
+			const onUnhandled = (reason) => unhandled.push(reason);
+			process.on('unhandledRejection', onUnhandled);
+			try {
+				const failing = new Promise((_, reject) => setImmediate(() => reject(new Error('late element failed'))));
+				const slow = {
+					toJSON() {
+						spin(OVER_BUDGET_MS);
+						return 'slow';
+					},
+				};
+				const stream = streamAsJSON(['cheap', slow, failing]);
+				stream.on('error', () => {});
+				const closed = new Promise((resolve) => stream.on('close', resolve));
+				stream.resume();
+				await closed;
+				await new Promise((resolve) => setImmediate(resolve));
+				assert.deepStrictEqual(unhandled, []);
+			} finally {
+				process.off('unhandledRejection', onUnhandled);
 			}
 		});
 

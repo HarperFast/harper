@@ -474,8 +474,9 @@ function countPageApplies(target: RequestTarget): boolean {
 		offset + pageLimit <= MAX_EXACT_COUNT_SCAN
 	);
 }
-// How often the replica tally yields to the macrotask queue.
 const COUNT_YIELD_INTERVAL = 2_048;
+// past this many rows a sort's own time is worth a clock read on a worker (EventLoopBudget.pauseNow)
+const LONG_SORT_ROWS = 256;
 // Smallest forward sample `getRecordCount` will extrapolate a record rate from; below it the scan runs
 // to completion and reports an exact count.
 const MIN_ESTIMATOR_SAMPLE = 1_000;
@@ -1583,7 +1584,8 @@ interface TableResourceClass {
 		context: Context,
 		readTxn: any,
 		transformToRecord: Function,
-		canSkip?: boolean
+		canSkip?: boolean,
+		closeScans?: (() => void)[]
 	): any;
 	/**
 	 * This is responsible for select()ing the attributes/properties from returned entries
@@ -9242,7 +9244,8 @@ export function makeTable(options): TableResourceClass {
 					context,
 					readTxn,
 					transformToRecord,
-					true
+					true,
+					closeScans
 				);
 				const offset = target.offset || 0;
 				const end = target.limit !== undefined ? offset + (target.limit as number) : undefined;
@@ -9900,13 +9903,15 @@ export function makeTable(options): TableResourceClass {
 			context: Context,
 			readTxn: any,
 			transformToRecord: Function,
-			canSkip = false
+			canSkip = false,
+			searchCloseScans?: (() => void)[]
 		) {
 			let results = new ExtendedIterable();
 			if (sort) {
 				const skipInvalidated = canSkip && context?.replicateFrom === false;
 				// there might be some situations where we don't need to transform to entries for sorting, not sure
-				const closeScans: (() => void)[] = [];
+				// closed by this iterator's return() or throw(), or by the search's onDone (a transaction teardown)
+				const closeScans: (() => void)[] = searchCloseScans ?? [];
 				entries = transformToEntries(entries, select, context, readTxn, null, closeScans);
 				// Sort keys are resolved as entries are collected, so comparison never dereferences a record: a
 				// cached entry holds its record only weakly, and a re-read per comparison is what this avoids.
@@ -10080,7 +10085,8 @@ export function makeTable(options): TableResourceClass {
 									for (let i = 0; i < ordered.length; i++) sortedPositions.push(i);
 									sortedPositions.sort(comparePositions);
 									sortedIndex = 0;
-									const afterSort = budget?.pauseNow();
+									// an index-ordered lead sorts one group at a time; a group that small sorts in no time
+									const afterSort = ordered.length > LONG_SORT_ROWS ? budget?.pauseNow() : budget?.pause();
 									if (afterSort) {
 										await afterSort;
 										if (stopped()) return { done: true, value: undefined };
@@ -15072,6 +15078,7 @@ export function makeTable(options): TableResourceClass {
 			lazy: filtersLength > 0 || typeof select === 'string' || select?.length < 4,
 			alwaysPrefetch: true,
 		};
+		let closed = false;
 		// for filter operations, we intentionally use async and yield the event turn so that scanning queries
 		// do not hog resources and give more processing opportunity for more efficient index-driven queries.
 		// this also gives an opportunity to prefetch and ensure any page faults happen in a different thread
@@ -15106,7 +15113,7 @@ export function makeTable(options): TableResourceClass {
 				if (!record) return SKIP;
 				const matches = matchers[i](record, entry);
 				if (matches?.then)
-					return matches.then((matches) => (matches ? applyFilters(record, entry, id, key, i + 1) : SKIP));
+					return matches.then((matches) => (matches && !closed ? applyFilters(record, entry, id, key, i + 1) : SKIP));
 				if (!matches) return SKIP;
 			}
 			if (id !== undefined) entry.key = id;
@@ -15117,7 +15124,6 @@ export function makeTable(options): TableResourceClass {
 			const checked = Array.isArray(ids) || Boolean(ids[CHECKS_BUDGET]);
 			let budget: EventLoopBudget;
 			let checkActive: (() => void) | undefined;
-			let closed = false;
 			let results = ids.map(function admitEntry(this: any, idOrEntry) {
 				if (!checked && !this?.isSync) {
 					const pause = (budget ??= new EventLoopBudget()).pause();

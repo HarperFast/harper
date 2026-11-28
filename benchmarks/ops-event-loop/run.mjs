@@ -84,7 +84,8 @@ function startHarper() {
 		let timedOut = false;
 		const startup = setTimeout(() => {
 			timedOut = true;
-			stopHarper(child).then(() => reject(new Error(`Harper did not start in 120s:\n${output}`)));
+			const failure = new Error(`Harper did not start in 120s:\n${output}`);
+			stopHarper(child).then(() => reject(failure), reject);
 		}, 120_000);
 		const onData = (chunk) => {
 			output += chunk;
@@ -112,8 +113,11 @@ function startHarper() {
 function stopHarper(child) {
 	if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
 	const exited = new Promise((resolve) => child.once('exit', resolve));
-	const within = (ms) =>
-		Promise.race([exited.then(() => true), new Promise((resolve) => setTimeout(resolve, ms, false))]);
+	const within = (ms) => {
+		let timer;
+		const timedOut = new Promise((resolve) => (timer = setTimeout(resolve, ms, false)));
+		return Promise.race([exited.then(() => true), timedOut]).finally(() => clearTimeout(timer));
+	};
 	try {
 		process.kill(-child.pid, 'SIGTERM');
 	} catch {}
@@ -358,17 +362,18 @@ async function driveRest([path, extraHeaders, total], seconds, concurrency) {
 			const started = performance.now();
 			const response = await fetch(url, { headers });
 			bytes = (await response.arrayBuffer()).byteLength;
-			if (response.ok) latencies.push(performance.now() - started);
-			else failed++;
-			// the count's time cap can end it early with an unknown total
-			if (total !== undefined && !response.headers.get('content-range')?.endsWith(`/${total}`)) inexact++;
+			if (!response.ok) failed++;
+			// the count's time cap can end it early with an unknown total, which did less work
+			else if (total !== undefined && !response.headers.get('content-range')?.endsWith(`/${total}`)) inexact++;
+			else latencies.push(performance.now() - started);
 		}
 	};
 	const startedAt = Date.now();
 	await Promise.all(Array.from({ length: concurrency }, loop));
 	const elapsed = (Date.now() - startedAt) / 1000;
 	latencies.sort((a, b) => a - b);
-	const percentile = (q) => latencies[Math.min(latencies.length - 1, Math.floor(q * latencies.length))].toFixed(3);
+	const percentile = (q) =>
+		latencies.length ? latencies[Math.min(latencies.length - 1, Math.floor(q * latencies.length))].toFixed(3) : '-';
 	return {
 		path: extraHeaders ? `${path} ${JSON.stringify(extraHeaders)}` : path,
 		reqPerSec: Math.round(latencies.length / elapsed),
@@ -425,7 +430,7 @@ async function measureOperations() {
 		if (options.profile) {
 			mkdirSync(options.profile, { recursive: true });
 			await probe('profile-start');
-			await operation(body);
+			await ok(body);
 			await probe(`profile-stop ${join(options.profile, name.replace(/[^a-z0-9]+/gi, '-') + '.cpuprofile')}`);
 		}
 		const runs = [];

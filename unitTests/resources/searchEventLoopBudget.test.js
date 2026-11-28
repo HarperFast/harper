@@ -1,5 +1,3 @@
-// harper#3241: an async scan pauses on a time budget, not once per row and not never
-
 require('../testUtils');
 const assert = require('node:assert');
 const { AsyncLocalStorage, createHook } = require('node:async_hooks');
