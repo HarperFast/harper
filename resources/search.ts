@@ -7,7 +7,7 @@ import { INVALIDATED, EVICTED, freezeRecord } from './Table.ts';
 import type { DirectCondition, Id } from './ResourceInterface.ts';
 import { RequestTarget } from './RequestTarget.ts';
 import { lastMetadata } from './RecordEncoder.ts';
-import { EventLoopBudget } from '../utility/eventLoopBudget.ts';
+import { CHECKS_BUDGET, EventLoopBudget } from '../utility/eventLoopBudget.ts';
 import { writeKeyId, getReadTransactionGuard } from './DatabaseTransaction.ts';
 import { recordAction } from './analytics/write.ts';
 import { RocksDatabase } from '@harperfast/rocksdb-js';
@@ -1440,6 +1440,7 @@ export function searchByIndex(
 			return pause ? pause.then(() => toEntry(entry)) : toEntry(entry);
 		});
 		results.hasEntries = true;
+		results[CHECKS_BUDGET] = true;
 		return results;
 	} else if (index && !skipIndex) {
 		if (index.customIndex) {
@@ -1618,6 +1619,7 @@ export function searchByIndex(
 							}
 						: ({ value }) => value
 				);
+		if (filter && !coverEntries) scanned[CHECKS_BUDGET] = true;
 		// Collapsing AFTER the map is required, not incidental: the condition's own filter tests one
 		// element at a time, so a record whose first entry fails it and whose second passes must
 		// still be reached. Collapsing first would settle that record on the failing entry and drop
@@ -1633,13 +1635,15 @@ export function searchByIndex(
 			recordRead(entry);
 			return entry.value && filter(entry.value) ? entry.key : SKIP;
 		};
-		return Table.primaryStore
+		const scanned = Table.primaryStore
 			.getRange(reverse ? { end: true, transaction, reverse: true } : { start: true, transaction })
 			.map(function (entry) {
 				if (this.isSync) return admit(entry);
 				const pause = (budget ??= new EventLoopBudget()).pause();
 				return pause ? pause.then(() => admit(entry)) : admit(entry);
 			});
+		scanned[CHECKS_BUDGET] = true;
+		return scanned;
 	}
 	function recordRead(entry) {
 		if ((Table.databaseName !== 'system' || Table.name === 'hdb_analytics') && entry?.value) {

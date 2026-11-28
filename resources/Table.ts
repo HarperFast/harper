@@ -69,7 +69,7 @@ import {
 	NOT_HANDLED,
 } from './Resource.ts';
 import { settleBeforeDeadline, when, promiseNormalize } from '../utility/when.ts';
-import { EventLoopBudget } from '../utility/eventLoopBudget.ts';
+import { BUDGET_EVERY_STAGE, CHECKS_BUDGET, EventLoopBudget } from '../utility/eventLoopBudget.ts';
 import { assertNestedQueryOptions, hasNestedQueryOptions } from './Resource.ts';
 import {
 	DatabaseTransaction,
@@ -9350,7 +9350,11 @@ export function makeTable(options): TableResourceClass {
 					})() as any;
 				}
 				// apply any offset/limit after all the sorting and filtering
-				if (target.offset || target.limit !== undefined) results = results.slice(offset, end);
+				if (target.offset || target.limit !== undefined) {
+					const checked = results[CHECKS_BUDGET];
+					results = results.slice(offset, end);
+					if (checked) results[CHECKS_BUDGET] = true;
+				}
 				results.onDone = () => {
 					results.onDone = null; // ensure that it isn't called twice
 					try {
@@ -9500,6 +9504,7 @@ export function makeTable(options): TableResourceClass {
 						const pause = budget?.pause();
 						return pause ? pause.then(() => readCandidate(candidate)) : readCandidate(candidate);
 					});
+					if (budget) candidates[CHECKS_BUDGET] = true;
 					let select = attribute.select || (Array.isArray(attribute) ? attribute : undefined);
 					const sort = typeof attribute.sort === 'object' && attribute.sort;
 					let nestedSort = false;
@@ -9982,6 +9987,7 @@ export function makeTable(options): TableResourceClass {
 						return { done: true, value: undefined };
 					}
 					const budget = options?.async ? new EventLoopBudget() : undefined;
+					const collectionChecks = BUDGET_EVERY_STAGE && !entries[CHECKS_BUDGET];
 					return {
 						async next() {
 							try {
@@ -10013,8 +10019,10 @@ export function makeTable(options): TableResourceClass {
 									}
 									// need to load all the entries into ordered
 									do {
-										const pause = budget?.pause();
-										if (pause) await pause;
+										if (collectionChecks) {
+											const pause = budget?.pause();
+											if (pause) await pause;
+										}
 										if (stopped()) return { done: true, value: undefined };
 										iteration = await dbIterator.next();
 										if (stopped()) return { done: true, value: undefined };
@@ -10136,11 +10144,24 @@ export function makeTable(options): TableResourceClass {
 					if (options?.async && entries[Symbol.asyncIterator]) return entries[Symbol.asyncIterator]();
 					else return entries[Symbol.iterator]();
 				};
-				const transformEntry = (source: any, entry) => {
+				let budget: EventLoopBudget;
+				let checkActive: (() => void) | undefined;
+				const checked = Boolean(entries[CHECKS_BUDGET]) || !BUDGET_EVERY_STAGE;
+				results = results.map(function transformEntry(entry) {
+					if (!checked && !this?.isSync) {
+						const pause = (budget ??= new EventLoopBudget()).pause();
+						if (pause) {
+							checkActive ??= getReadTransactionGuard(readTxn) ?? (() => {});
+							return pause.then(() => {
+								checkActive();
+								return transformEntry.call(this, entry);
+							});
+						}
+					}
 					try {
 						// because this is a part of a stream of results, we will often be continuing to iterate over the results when there are errors,
 						// but to improve the legibility of the error, we attach the primary key to the error
-						const result = transformToRecord.call(source, entry);
+						const result = transformToRecord.call(this, entry);
 						// if it is a catchable thenable (promise)
 						if (typeof result?.catch === 'function')
 							return result.catch((error) => {
@@ -10152,20 +10173,9 @@ export function makeTable(options): TableResourceClass {
 						error.partialObject = { [primaryKey]: entry?.key ?? entry };
 						throw error;
 					}
-				};
-				let budget: EventLoopBudget;
-				let checkActive: (() => void) | undefined;
-				results = results.map(function (entry) {
-					if (this?.isSync) return transformEntry(this, entry);
-					const pause = (budget ??= new EventLoopBudget()).pause();
-					if (!pause) return transformEntry(this, entry);
-					checkActive ??= getReadTransactionGuard(readTxn) ?? (() => {});
-					return pause.then(() => {
-						checkActive();
-						return transformEntry(this, entry);
-					});
 				});
 			}
+			if (BUDGET_EVERY_STAGE || entries[CHECKS_BUDGET]) results[CHECKS_BUDGET] = true;
 			return results;
 		}
 		/**
@@ -15096,9 +15106,22 @@ export function makeTable(options): TableResourceClass {
 			return entry;
 		}
 		if (filtersLength > 0 || !ids.hasEntries) {
-			const eager = Array.isArray(ids);
-			const admit = (source: any, idOrEntry) => {
-				const process = matchers && !source?.isSync && !eager ? processEntryMaybeAsync : processEntry;
+			// an eager array map would hand the SKIP filter below a promise
+			const checked = Array.isArray(ids) || Boolean(ids[CHECKS_BUDGET]) || !BUDGET_EVERY_STAGE;
+			let budget: EventLoopBudget;
+			let checkActive: (() => void) | undefined;
+			let results = ids.map(function admitEntry(this: any, idOrEntry) {
+				if (!checked && !this?.isSync) {
+					const pause = (budget ??= new EventLoopBudget()).pause();
+					if (pause) {
+						checkActive ??= getReadTransactionGuard(readTxn) ?? (() => {});
+						return pause.then(() => {
+							checkActive();
+							return admitEntry.call(this, idOrEntry);
+						});
+					}
+				}
+				const process = matchers && !this?.isSync && !Array.isArray(ids) ? processEntryMaybeAsync : processEntry;
 				if (typeof idOrEntry === 'object' && idOrEntry?.key !== undefined)
 					return filtersLength > 0 ? process(idOrEntry) : idOrEntry; // already an entry
 				if (idOrEntry == undefined) {
@@ -15111,22 +15134,10 @@ export function makeTable(options): TableResourceClass {
 					if (keyTest && !keyTest(idOrEntry)) return SKIP; // didn't match filters
 				}
 				// a synchronous iteration cannot take the Promise an async entry read can return
-				return loadLocalRecord(idOrEntry, context, loadOptions, Boolean(source?.isSync), process);
-			};
-			let budget: EventLoopBudget;
-			let checkActive: (() => void) | undefined;
-			let results = ids.map(function (this: any, idOrEntry) {
-				// an eager array map would hand the SKIP filter below a promise
-				if (eager || this?.isSync) return admit(this, idOrEntry);
-				const pause = (budget ??= new EventLoopBudget()).pause();
-				if (!pause) return admit(this, idOrEntry);
-				checkActive ??= getReadTransactionGuard(readTxn) ?? (() => {});
-				return pause.then(() => {
-					checkActive();
-					return admit(this, idOrEntry);
-				});
+				return loadLocalRecord(idOrEntry, context, loadOptions, Boolean(this?.isSync), process);
 			});
-			if (eager) results = results.filter((entry) => entry !== SKIP);
+			if (Array.isArray(ids)) results = results.filter((entry) => entry !== SKIP);
+			else if (BUDGET_EVERY_STAGE || ids[CHECKS_BUDGET]) results[CHECKS_BUDGET] = true;
 			results.hasEntries = true;
 			return results;
 		}

@@ -1,7 +1,7 @@
 import { Readable } from 'stream';
 import * as harperLogger from '../../utility/logging/harper_logger.ts';
 import { when } from '../../utility/when.ts';
-import { EventLoopBudget } from '../../utility/eventLoopBudget.ts';
+import { BUDGET_EVERY_STAGE, CHECKS_BUDGET, EventLoopBudget } from '../../utility/eventLoopBudget.ts';
 import JSONbig from 'json-bigint-fixes';
 const JSONbigint = JSONbig({ useNativeBigInt: true });
 const BUFFER_SIZE = 10000;
@@ -61,6 +61,8 @@ class JSONStream extends Readable {
 				let first = true;
 				if ((hasAsyncIterator || hasIterator) && !(object instanceof Array)) {
 					const iterator = hasAsyncIterator ? object[Symbol.asyncIterator]() : object[Symbol.iterator]();
+					// a search already pauses once per row, so the serializer need not check again
+					const checkedSource = Boolean(object[CHECKS_BUDGET]) || !BUDGET_EVERY_STAGE;
 					this.activeIterators.push(iterator);
 					let iteratorResult;
 					let failed = false;
@@ -103,8 +105,10 @@ class JSONStream extends Readable {
 								yield ',';
 							}
 							yield* this.serialize(iteratorResult.value);
-							const pause = (this.budget ??= new EventLoopBudget()).pause();
-							if (pause) yield pause.then(nothing);
+							if (!checkedSource) {
+								const pause = (this.budget ??= new EventLoopBudget()).pause();
+								if (pause) yield pause.then(nothing);
+							}
 						}
 					}
 				}
@@ -114,8 +118,10 @@ class JSONStream extends Readable {
 						yield ',';
 					}
 					yield* this.serialize(element);
-					const pause = (this.budget ??= new EventLoopBudget()).pause();
-					if (pause) yield pause.then(nothing);
+					if (BUDGET_EVERY_STAGE) {
+						const pause = (this.budget ??= new EventLoopBudget()).pause();
+						if (pause) yield pause.then(nothing);
+					}
 				}
 				yield ']';
 				return;
