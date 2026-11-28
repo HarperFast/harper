@@ -132,6 +132,27 @@ describe('async search iteration yields on a time budget', function () {
 		assertBudgeted(result, ROWS);
 	});
 
+	it('a record count pauses far less than once per entry, and counts every row', async () => {
+		let ticks = 0;
+		const ticker = setInterval(() => ticks++, 1);
+		immediatesInScan = 0;
+		immediates.enable();
+		const started = performance.now();
+		let result;
+		try {
+			// an unbounded time limit keeps the count exact, so the estimator never cuts the scan short
+			result = await scanContext.run(true, () => Rows.getRecordCount({ timeLimit: Infinity }));
+		} finally {
+			immediates.disable();
+			clearInterval(ticker);
+		}
+		const elapsed = performance.now() - started;
+		assert.equal(result.recordCount, ROWS);
+		assert.ok(immediatesInScan < ROWS / 20, `${immediatesInScan} pauses for ${ROWS} entries is close to one per entry`);
+		// a fast machine can count every entry inside one budget; past that the count must have let timers run
+		if (elapsed > OVER_BUDGET_MS) assert.ok(ticks >= 2, `a 1 ms timer ran ${ticks} times during a ${elapsed} ms count`);
+	});
+
 	it('an early return closes the scan', async () => {
 		const found = [];
 		for await (const record of Rows.search({

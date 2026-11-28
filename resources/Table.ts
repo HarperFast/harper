@@ -12066,11 +12066,14 @@ export function makeTable(options): TableResourceClass {
 			let lastKey;
 			let limit: number;
 			let nextCheckAt = start + TIME_LIMIT;
+			// a turn per entry would wait out every paused read's slice, entry after entry
+			const budget = new EventLoopBudget();
 			for (const { key, value } of store.getRange({ start: true, lazy: true, snapshot: false })) {
 				if (value != null) recordCount++;
 				entriesScanned++;
 				lastKey = key;
-				await rest();
+				const pause = budget.pause();
+				if (pause) await pause;
 				// a table too small to reach the floor is small enough to finish exactly
 				if (exactCount || entriesScanned < MIN_ESTIMATOR_SAMPLE) continue;
 				const now = performance.now();
@@ -12181,7 +12184,8 @@ export function makeTable(options): TableResourceClass {
 					}
 					if (value != null) recordCount++;
 					reverseScanned++;
-					await rest();
+					const pause = budget.pause();
+					if (pause) await pause;
 					if (reverseScanned >= reverseLimit) break;
 				}
 				// the samples met, so between them they covered every entry

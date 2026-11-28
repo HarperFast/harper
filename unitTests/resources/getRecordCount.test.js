@@ -544,7 +544,7 @@ describe('Table.getRecordCount', () => {
 		// a within-budget scan returns the exact count directly and must not pay for it. The source is
 		// engine-dependent -- getKeysCount() (a full key scan) on RocksDB, getStats().entryCount on LMDB
 		// (the resources suite runs under both) -- so spy on whichever the store exposes.
-		// `primaryStore` is shared and the scan yields once per entry, so an absolute call count is not a
+		// `primaryStore` is shared and the scan can pause, so an absolute call count is not a
 		// count of what this call did: the analytics aggregation timer sweeps every table's getStats()
 		// every half aggregate period (storeRocksDBStatsMetrics, or Table.getSize via
 		// storeTableSizeMetrics under LMDB) and lands inside the window at random.
@@ -568,24 +568,28 @@ describe('Table.getRecordCount', () => {
 			});
 		}
 		try {
-			// Positive control for the attribution, in the shape of the analytics sweep: queued before the
-			// scan's first `await rest()`, so it runs while the scan is suspended. Contained and reported
-			// here rather than left to escape the immediate, which would abort the run.
+			// Positive control for the attribution, in the shape of the analytics sweep: a store call from
+			// outside the scan's context, awaited below so it always lands. Contained and reported here
+			// rather than left to escape the immediate, which would abort the run.
 			let foreignError;
-			setImmediate(() => {
-				try {
-					store.getStats();
-				} catch (error) {
-					foreignError = error;
-				}
-			});
+			const foreignCall = new Promise((resolve) =>
+				setImmediate(() => {
+					try {
+						store.getStats();
+					} catch (error) {
+						foreignError = error;
+					}
+					resolve();
+				})
+			);
 			const completed = await underTest.run(true, () =>
 				RecordCountTable.getRecordCount({ timeLimit: WITHIN_BUDGET_TIME_LIMIT })
 			);
-			assert.equal(foreignError, undefined, 'the interleaved foreign call must not throw');
+			await foreignCall;
+			assert.equal(foreignError, undefined, 'the foreign call must not throw');
 			assert.equal(completed.recordCount, 30);
 			assert.equal(completed.estimatedRange, undefined);
-			assert.ok(foreignCalls >= 1, 'the interleaved foreign call must reach the spy, or it proves nothing');
+			assert.ok(foreignCalls >= 1, 'the foreign call must reach the spy, or it proves nothing');
 			assert.equal(calls, 0, 'entry-count source should not be consulted when the scan finishes within budget');
 
 			calls = 0;
