@@ -1,10 +1,9 @@
 import { isMainThread } from 'node:worker_threads';
 
-// utility/DESIGN.md: async read loops pause on a shared time budget
+// see utility/DESIGN.md
 export const EVENT_LOOP_BUDGET_MS = 2;
-// the main thread serves the operations domain socket and analytics, so there every stage of a read checks
-export const BUDGET_EVERY_STAGE = isMainThread;
-// on an iterable whose own iteration checks once per row
+// one clock read per row cost about 4% of an indexed 100-row REST query on a worker
+const CHECKS_PER_CLOCK_READ = isMainThread ? 1 : 32;
 export const CHECKS_BUDGET = Symbol('checks event-loop budget');
 
 let drainedAt = 0;
@@ -30,8 +29,11 @@ function waitForTurn(resolve: () => void) {
 
 export class EventLoopBudget {
 	#since = 0;
+	#unread = 0;
 	/** Undefined within budget, so a caller awaits only when one is due. */
 	pause(): Promise<void> | undefined {
+		if (--this.#unread > 0) return;
+		this.#unread = CHECKS_PER_CLOCK_READ;
 		const now = performance.now();
 		if (this.#since === 0) {
 			// a stage first checked inside a drained run shares that run's budget

@@ -1,7 +1,7 @@
 import { Readable } from 'stream';
 import * as harperLogger from '../../utility/logging/harper_logger.ts';
 import { when } from '../../utility/when.ts';
-import { BUDGET_EVERY_STAGE, CHECKS_BUDGET, EventLoopBudget } from '../../utility/eventLoopBudget.ts';
+import { CHECKS_BUDGET, EventLoopBudget } from '../../utility/eventLoopBudget.ts';
 import JSONbig from 'json-bigint-fixes';
 const JSONbigint = JSONbig({ useNativeBigInt: true });
 const BUFFER_SIZE = 10000;
@@ -60,7 +60,7 @@ class JSONStream extends Readable {
 				let first = true;
 				if ((hasAsyncIterator || hasIterator) && !(object instanceof Array)) {
 					const iterator = hasAsyncIterator ? object[Symbol.asyncIterator]() : object[Symbol.iterator]();
-					const checkedSource = Boolean(object[CHECKS_BUDGET]) || !BUDGET_EVERY_STAGE;
+					const checkedSource = Boolean(object[CHECKS_BUDGET]);
 					this.activeIterators.push(iterator);
 					let iteratorResult;
 					let failed = false;
@@ -116,10 +116,8 @@ class JSONStream extends Readable {
 						yield ',';
 					}
 					yield* this.serialize(element);
-					if (BUDGET_EVERY_STAGE) {
-						const pause = (this.budget ??= new EventLoopBudget()).pause();
-						if (pause) yield (this.pendingPause = pause);
-					}
+					const pause = (this.budget ??= new EventLoopBudget()).pause();
+					if (pause) yield (this.pendingPause = pause);
 				}
 				yield ']';
 				return;

@@ -179,12 +179,23 @@ describe('async search iteration yields on a time budget', function () {
 			);
 
 		it('a full-table SELECT merges every column of every row', async () => {
-			let ticks = 0;
-			const ticker = setInterval(() => ticks++, 1);
-			const rows = await sql('SELECT id, name, score FROM test.SearchEventLoopBudget').finally(() =>
-				clearInterval(ticker)
-			);
-			assert.ok(ticks >= 2, `a 1 ms timer ran ${ticks} times while the statement ran`);
+			// required here, so the rest of this suite still loads on a build that predates the helper
+			const { EventLoopBudget } = require('#src/utility/eventLoopBudget');
+			const pause = EventLoopBudget.prototype.pause;
+			let mergePauses = 0;
+			// the caller's frame tells the merge loops' pauses from the column scans' own
+			EventLoopBudget.prototype.pause = function () {
+				const paused = pause.call(this);
+				if (paused && /SQLSearch\.[jt]s/.test(new Error().stack.split('\n')[2])) mergePauses++;
+				return paused;
+			};
+			let rows;
+			try {
+				rows = await sql('SELECT id, name, score FROM test.SearchEventLoopBudget');
+			} finally {
+				EventLoopBudget.prototype.pause = pause;
+			}
+			assert.ok(mergePauses > 0, 'the merge loops paused');
 			assert.deepStrictEqual(
 				rows,
 				ALL_IDS.map((i) => ({ id: i, name: 'n' + i, score: scoreOf(i) }))

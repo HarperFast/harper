@@ -81,16 +81,29 @@ function startHarper() {
 	});
 	let output = '';
 	return new Promise((resolve, reject) => {
+		const startup = setTimeout(() => {
+			stopHarper(child).then(() => reject(new Error(`Harper did not start in 120s:\n${output}`)));
+		}, 120_000);
 		const onData = (chunk) => {
 			output += chunk;
-			if (output.includes('successfully started')) resolve(child);
+			if (!output.includes('successfully started')) return;
+			clearTimeout(startup);
+			child.stdout.off('data', onData);
+			child.stderr.off('data', onData);
+			child.stdout.resume();
+			child.stderr.resume();
+			resolve(child);
 		};
 		child.stdout.on('data', onData);
 		child.stderr.on('data', onData);
-		child.on('exit', (code) => reject(new Error(`Harper exited (${code}) before starting:\n${output}`)));
-		setTimeout(() => {
-			stopHarper(child).then(() => reject(new Error(`Harper did not start in 120s:\n${output}`)));
-		}, 120_000).unref();
+		child.on('error', (error) => {
+			clearTimeout(startup);
+			reject(error);
+		});
+		child.on('exit', (code) => {
+			clearTimeout(startup);
+			reject(new Error(`Harper exited (${code}) before starting:\n${output}`));
+		});
 	});
 }
 
@@ -311,7 +324,10 @@ function cases(now) {
 }
 
 const REST_ROWS = 10_000;
+const REST_GROUPS = 100;
 async function seedRestRows() {
+	const groups = Array.from({ length: REST_GROUPS }, (_, i) => ({ id: 'g' + i, kind: 'k' }));
+	await ok({ operation: 'upsert', database: 'bench', table: 'RestGroup', records: groups });
 	const BATCH = 2000;
 	for (let start = 0; start < REST_ROWS; start += BATCH) {
 		const records = [];
@@ -319,6 +335,7 @@ async function seedRestRows() {
 			records.push({
 				id: i,
 				category: 'c' + (i % 20),
+				groupId: 'g' + (i % REST_GROUPS),
 				score: ((i * 7919) % REST_ROWS) / REST_ROWS,
 				payload: 'p'.repeat(100),
 			});
@@ -327,17 +344,18 @@ async function seedRestRows() {
 }
 
 // keep-alive GET loops against the worker's HTTP port: requests per second and latency percentiles
-async function driveRest(path, seconds, concurrency) {
+async function driveRest([path, extraHeaders], seconds, concurrency) {
 	const latencies = [];
 	let failed = 0;
+	let bytes = 0;
 	const until = Date.now() + seconds * 1000;
 	const url = `http://127.0.0.1:${portBase + 26}${path}`;
-	const headers = { authorization: AUTH };
+	const headers = { authorization: AUTH, ...extraHeaders };
 	const loop = async () => {
 		while (Date.now() < until) {
 			const started = performance.now();
 			const response = await fetch(url, { headers });
-			await response.arrayBuffer();
+			bytes = (await response.arrayBuffer()).byteLength;
 			if (response.ok) latencies.push(performance.now() - started);
 			else failed++;
 		}
@@ -348,22 +366,32 @@ async function driveRest(path, seconds, concurrency) {
 	latencies.sort((a, b) => a - b);
 	const percentile = (q) => latencies[Math.min(latencies.length - 1, Math.floor(q * latencies.length))].toFixed(3);
 	return {
-		path,
+		path: extraHeaders ? `${path} ${JSON.stringify(extraHeaders)}` : path,
 		reqPerSec: Math.round(latencies.length / elapsed),
 		p50: percentile(0.5),
 		p99: percentile(0.99),
+		bytes,
 		failed,
 	};
 }
 
+const REST_ROUTES = [
+	['/RestRows/?category=c1&limit(100)'],
+	['/RestRows/?category=c1&score=gt=0.5&limit(100)'],
+	['/RestRows/?category=c1&limit(100)', { prefer: 'count=exact' }],
+	['/RestGroup/?kind=k&select(id,rows{id,score})&limit(5)'],
+	['/RestRows/?id=ge=0&limit(100)'],
+	['/RestRows/5'],
+];
 async function measureRest() {
 	await seedRestRows();
 	const seconds = Number(options['rest-seconds']);
 	const concurrency = Number(options['rest-concurrency']);
-	for (const path of ['/RestRows/?category=c1&limit(100)', '/RestRows/?id=ge=0&limit(100)', '/RestRows/5']) {
-		await driveRest(path, 3, concurrency); // warm
+	for (const route of REST_ROUTES) {
+		if (options.only && !route[0].includes(options.only)) continue;
+		await driveRest(route, 3, concurrency); // warm
 		for (let i = 0; i < Number(options.repeat); i++)
-			console.log(`OPS_EVENT_LOOP_REST ${JSON.stringify(await driveRest(path, seconds, concurrency))}`);
+			console.log(`OPS_EVENT_LOOP_REST ${JSON.stringify(await driveRest(route, seconds, concurrency))}`);
 	}
 }
 

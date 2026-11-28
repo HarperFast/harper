@@ -928,6 +928,7 @@ function distinctRecords(entries: any, primaryKeyOf?: (entry: any) => Id): Async
 			})
 			.iterate(options);
 	};
+	if (entries[CHECKS_BUDGET]) distinct[CHECKS_BUDGET] = true;
 	return distinct as any;
 }
 
@@ -1005,7 +1006,7 @@ function admitCoveredEntries(
 ) {
 	let budget: EventLoopBudget;
 	const admit = (entry) => (filter({ [attributeName]: entry.key }) ? entry : SKIP);
-	return range.map(function (entry) {
+	const admitted = range.map(function (entry) {
 		const { key, value: primaryKey } = entry;
 		if (negativeZeroShape(key, primaryKey)) entry.uncovered = true;
 		else if (
@@ -1019,6 +1020,8 @@ function admitCoveredEntries(
 		const pause = (budget ??= new EventLoopBudget()).pause();
 		return pause ? pause.then(() => admit(entry)) : admit(entry);
 	});
+	if (filter) admitted[CHECKS_BUDGET] = true;
+	return admitted;
 }
 
 function coverIndexEntries(
@@ -1047,7 +1050,7 @@ function coverIndexEntries(
 			: { [primaryKeyName]: id };
 		return entry;
 	};
-	return entries.map(function (entry) {
+	const projected = entries.map(function (entry) {
 		if (resolveOverflow) {
 			if (negativeZeroShape(entry.key, entry.value)) return entry.value;
 			if (coverAttribute && typeof entry.key === 'string' && entry.key.length > MAX_SEARCH_KEY_LENGTH) {
@@ -1057,6 +1060,8 @@ function coverIndexEntries(
 		} else if (entry.uncovered) return entry.value;
 		return project(entry);
 	});
+	if (entries[CHECKS_BUDGET]) projected[CHECKS_BUDGET] = true;
+	return projected;
 }
 
 function overflowedValue(stored: any, key: string, attributeName: string, filter?: (record: any) => boolean) {

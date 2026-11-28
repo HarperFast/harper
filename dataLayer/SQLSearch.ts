@@ -28,7 +28,7 @@ import {
 } from '../utility/errors/hdbError.ts';
 import { getDatabases } from '../resources/databases.ts';
 import { relatedRecordData } from '../resources/Table.ts';
-import { BUDGET_EVERY_STAGE, EventLoopBudget } from '../utility/eventLoopBudget.ts';
+import { EventLoopBudget } from '../utility/eventLoopBudget.ts';
 
 const WHERE_CLAUSE_IS_NULL = 'IS NULL';
 const SEARCH_ERROR_MSG = 'There was a problem performing this search. Please check the logs and try again.';
@@ -92,7 +92,7 @@ class SQLSearch {
 	has_ordinal: boolean;
 	has_outer_join: boolean;
 	hdb_user: any;
-	budget = BUDGET_EVERY_STAGE ? new EventLoopBudget() : undefined;
+	budget = new EventLoopBudget();
 	/**
 	 * Constructor for FileSearch class
 	 *
@@ -730,7 +730,7 @@ class SQLSearch {
 						const attributeValues = await harperBridge.getDataByHash(searchObject);
 
 						for (const hashVal of searchObject.hash_values) {
-							const pause = this.budget?.pause();
+							const pause = this.budget.pause();
 							if (pause) await pause;
 							if (attributeValues.get(hashVal) && !this.data[schemaTable].__mergedData[hashVal]) {
 								this.data[schemaTable].__mergedData[hashVal] = [...fetchAttrRowTemplates[schemaTable]];
@@ -789,7 +789,7 @@ class SQLSearch {
 
 						if (isHash) {
 							for (const [hashVal] of matchingData) {
-								const pause = this.budget?.pause();
+								const pause = this.budget.pause();
 								if (pause) await pause;
 								if (!this.data[schemaTable].__mergedData[hashVal]) {
 									this.data[schemaTable].__mergedData[hashVal] = [...fetchAttrRowTemplates[schemaTable]];
@@ -798,7 +798,7 @@ class SQLSearch {
 							}
 						} else {
 							for (const [hashVal, record] of matchingData) {
-								const pause = this.budget?.pause();
+								const pause = this.budget.pause();
 								if (pause) await pause;
 								if (!this.data[schemaTable].__mergedData[hashVal]) {
 									this.data[schemaTable].__mergedData[hashVal] = [...fetchAttrRowTemplates[schemaTable]];
@@ -826,7 +826,7 @@ class SQLSearch {
 
 					if (isHash) {
 						for (const [hashVal] of matchingData) {
-							const pause = this.budget?.pause();
+							const pause = this.budget.pause();
 							if (pause) await pause;
 							if (!this.data[schemaTable].__mergedData[hashVal]) {
 								this.data[schemaTable].__mergedData[hashVal] = [...fetchAttrRowTemplates[schemaTable]];
@@ -835,7 +835,7 @@ class SQLSearch {
 						}
 					} else {
 						for (const [hashVal, record] of matchingData) {
-							const pause = this.budget?.pause();
+							const pause = this.budget.pause();
 							if (pause) await pause;
 							if (!this.data[schemaTable].__mergedData[hashVal]) {
 								this.data[schemaTable].__mergedData[hashVal] = [...fetchAttrRowTemplates[schemaTable]];
@@ -1099,7 +1099,7 @@ class SQLSearch {
 		//collect returned hash values and remove others from table's __mergedData
 		if (joined && joined.length > 0) {
 			for (let i = 0, len = joined.length; i < len; i++) {
-				const pause = this.budget?.pause();
+				const pause = this.budget.pause();
 				if (pause) await pause;
 				const row = joined[i];
 				hashAttributes.forEach((hash) => {
@@ -1116,7 +1116,7 @@ class SQLSearch {
 					[...hash.keys].map((key) => key.toString())
 				);
 				for (let i = 0, len = deleteKeys.length; i < len; i++) {
-					const pause = this.budget?.pause();
+					const pause = this.budget.pause();
 					if (pause) await pause;
 					const key = deleteKeys[i];
 					delete this.data[`${hash.schema}_${hash.table}`].__mergedData[key];
@@ -1200,7 +1200,7 @@ class SQLSearch {
 				const mergedData = this.data[schemaTable].__mergedData;
 				const mergedHashKeys = [];
 				for (let key in mergedData) {
-					const pause = this.budget?.pause();
+					const pause = this.budget.pause();
 					if (pause) await pause;
 					mergedHashKeys.push(mergedData[key][0]);
 				}
@@ -1222,7 +1222,7 @@ class SQLSearch {
 				const asData = relationshipColumns && table.columns.map((column) => relationshipColumns.has(column));
 
 				for (let i = 0, len = mergedHashKeys.length; i < len; i++) {
-					const pause = this.budget?.pause();
+					const pause = this.budget.pause();
 					if (pause) await pause;
 					const theId = mergedHashKeys[i];
 					const theRow = searchResult.get(theId);
@@ -1472,7 +1472,7 @@ class SQLSearch {
 				const matchingData = await harperBridge.getDataByValue(searchObject);
 
 				for (const [hashVal, record] of matchingData) {
-					const pause = this.budget?.pause();
+					const pause = this.budget.pause();
 					if (pause) await pause;
 					if (!this.data[schemaTable].__mergedData[hashVal]) {
 						if (record[attribute.attribute] === undefined) record[attribute.attribute] = null;
@@ -1492,7 +1492,7 @@ class SQLSearch {
 		const mergedData = Object.values(this.data)[0].__mergedData;
 		const rows = [];
 		for (const hashVal of Object.keys(mergedData)) {
-			const pause = this.budget?.pause();
+			const pause = this.budget.pause();
 			if (pause) await pause;
 			rows.push(mergedData[hashVal]);
 		}

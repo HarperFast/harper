@@ -1,6 +1,13 @@
 type RestRows @table(database: "bench") @export {
 	id: Int @primaryKey
 	category: String @indexed
+	groupId: String @indexed
 	score: Float
 	payload: String
+}
+
+type RestGroup @table(database: "bench") @export {
+	id: String @primaryKey
+	kind: String @indexed
+	rows: [RestRows] @relationship(to: groupId)
 }

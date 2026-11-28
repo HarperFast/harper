@@ -69,7 +69,7 @@ import {
 	NOT_HANDLED,
 } from './Resource.ts';
 import { settleBeforeDeadline, when, promiseNormalize } from '../utility/when.ts';
-import { BUDGET_EVERY_STAGE, CHECKS_BUDGET, EventLoopBudget } from '../utility/eventLoopBudget.ts';
+import { CHECKS_BUDGET, EventLoopBudget } from '../utility/eventLoopBudget.ts';
 import { assertNestedQueryOptions, hasNestedQueryOptions } from './Resource.ts';
 import {
 	DatabaseTransaction,
@@ -9184,6 +9184,7 @@ export function makeTable(options): TableResourceClass {
 				boundRowFilter || typeof target.vectorFilter === 'function'
 					? { rowFilter: boundRowFilter, vectorFilter: target.vectorFilter }
 					: undefined;
+			let searchDone = false;
 			try {
 				const coveredAttribute =
 					select !== undefined &&
@@ -9200,7 +9201,8 @@ export function makeTable(options): TableResourceClass {
 					readTxn,
 					target,
 					context,
-					(results: any[], filters: Function[]) => transformToEntries(results, select, context, readTxn, filters),
+					(results: any[], filters: Function[]) =>
+						transformToEntries(results, select, context, readTxn, filters, () => searchDone),
 					filtered,
 					recordAccess,
 					undefined,
@@ -9357,6 +9359,7 @@ export function makeTable(options): TableResourceClass {
 				}
 				results.onDone = () => {
 					results.onDone = null; // ensure that it isn't called twice
+					searchDone = true;
 					try {
 						(transformToRecord as any).return?.();
 						txn.unregisterReadIterator(results);
@@ -9987,7 +9990,7 @@ export function makeTable(options): TableResourceClass {
 							return { done: false, value: ordered[sortedPositions[sortedIndex++]] };
 						return { done: true, value: undefined };
 					}
-					const budget = options?.async && BUDGET_EVERY_STAGE ? new EventLoopBudget() : undefined;
+					const budget = options?.async ? new EventLoopBudget() : undefined;
 					const collectionChecks = !entries[CHECKS_BUDGET];
 					return {
 						async next() {
@@ -10147,7 +10150,7 @@ export function makeTable(options): TableResourceClass {
 				};
 				let budget: EventLoopBudget;
 				let checkActive: (() => void) | undefined;
-				const checked = Boolean(entries[CHECKS_BUDGET]) || !BUDGET_EVERY_STAGE;
+				const checked = Boolean(entries[CHECKS_BUDGET]);
 				results = results.map(function transformEntry(entry) {
 					if (!checked && !this?.isSync) {
 						const pause = (budget ??= new EventLoopBudget()).pause();
@@ -10176,7 +10179,7 @@ export function makeTable(options): TableResourceClass {
 					}
 				});
 			}
-			if (BUDGET_EVERY_STAGE || entries[CHECKS_BUDGET]) results[CHECKS_BUDGET] = true;
+			results[CHECKS_BUDGET] = true;
 			return results;
 		}
 		/**
@@ -15058,7 +15061,7 @@ export function makeTable(options): TableResourceClass {
 		}
 		return false;
 	}
-	function transformToEntries(ids, select, context, readTxn, filters?) {
+	function transformToEntries(ids, select, context, readTxn, filters?, isDone?: () => boolean) {
 		// TODO: Test and ensure that we break out of these loops when a connection is lost
 		const filtersLength = filters?.length ?? 0;
 		const loadOptions = {
@@ -15108,7 +15111,7 @@ export function makeTable(options): TableResourceClass {
 		}
 		if (filtersLength > 0 || !ids.hasEntries) {
 			// an eager array map would hand the SKIP filter below a promise; with filters this can skip most rows
-			const checked = Array.isArray(ids) || Boolean(ids[CHECKS_BUDGET]) || (filtersLength === 0 && !BUDGET_EVERY_STAGE);
+			const checked = Array.isArray(ids) || Boolean(ids[CHECKS_BUDGET]);
 			let budget: EventLoopBudget;
 			let checkActive: (() => void) | undefined;
 			let closed = false;
@@ -15119,7 +15122,7 @@ export function makeTable(options): TableResourceClass {
 						checkActive ??= getReadTransactionGuard(readTxn) ?? (() => {});
 						return pause.then(() => {
 							// another iterator can keep the snapshot alive after this one returned
-							if (closed) return SKIP;
+							if (closed || isDone?.()) return SKIP;
 							checkActive();
 							return admitEntry.call(this, idOrEntry);
 						});

@@ -51,9 +51,11 @@ if (isMainThread && socketPath) {
 				const inspector = require('node:inspector');
 				session = new inspector.Session();
 				session.connect();
-				session.post('Profiler.enable', () =>
-					session.post('Profiler.setSamplingInterval', { interval: 200 }, () =>
-						session.post('Profiler.start', () => {
+				const step = (method, params, next) =>
+					session.post(method, params, (error) => (error ? socket.end(`error: ${error.message}`) : next()));
+				step('Profiler.enable', {}, () =>
+					step('Profiler.setSamplingInterval', { interval: 200 }, () =>
+						step('Profiler.start', {}, () => {
 							profileGaps = [];
 							socket.end('ok');
 						})
@@ -61,12 +63,18 @@ if (isMainThread && socketPath) {
 				);
 			} else if (command.startsWith('profile-stop ')) {
 				if (!session) return socket.end('error: no profile started');
-				session.post('Profiler.stop', (error, result) => {
-					if (!error)
-						fs.writeFileSync(
-							command.slice('profile-stop '.length),
-							JSON.stringify({ ...result.profile, gaps: profileGaps })
-						);
+				session.post('Profiler.stop', (stopError, result) => {
+					let error = stopError;
+					if (!error) {
+						try {
+							fs.writeFileSync(
+								command.slice('profile-stop '.length),
+								JSON.stringify({ ...result.profile, gaps: profileGaps })
+							);
+						} catch (writeError) {
+							error = writeError;
+						}
+					}
 					profileGaps = undefined;
 					session.disconnect();
 					session = undefined;

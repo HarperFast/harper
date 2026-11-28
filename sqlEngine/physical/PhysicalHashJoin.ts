@@ -20,7 +20,7 @@ import type { ExprNode } from '../parser/ast.ts';
 import type { PhysicalOp } from './op.ts';
 import type { Row, SqlEngineContext } from '../types.ts';
 import { compileExpr, compilePredicate, neverEqual } from '../expressions/compile.ts';
-import { BUDGET_EVERY_STAGE, EventLoopBudget } from '../../utility/eventLoopBudget.ts';
+import { EventLoopBudget } from '../../utility/eventLoopBudget.ts';
 import { EngineUnsupportedError } from '../errors.ts';
 
 export interface HashJoinOptions {
@@ -55,7 +55,7 @@ export function physicalHashJoin(left: PhysicalOp, right: PhysicalOp, opts: Hash
 				else buckets.set(key, [rrow]);
 			}
 
-			const budget = BUDGET_EVERY_STAGE ? new EventLoopBudget() : undefined;
+			const budget = new EventLoopBudget();
 			for await (const lrow of left.execute(ctx)) {
 				const key = keyTuple(leftKeyEvals, lrow);
 				let matched = false;
@@ -63,7 +63,7 @@ export function physicalHashJoin(left: PhysicalOp, right: PhysicalOp, opts: Hash
 					const bucket = buckets.get(key);
 					if (bucket) {
 						for (const rrow of bucket) {
-							const pause = budget?.pause();
+							const pause = budget.pause();
 							if (pause) await pause;
 							const merged = { ...lrow, ...rrow };
 							if (residual && !residual(merged)) continue;

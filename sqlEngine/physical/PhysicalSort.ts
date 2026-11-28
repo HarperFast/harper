@@ -12,7 +12,7 @@ import type { SortNode } from '../parser/ast.ts';
 import type { PhysicalOp } from './op.ts';
 import type { Row, SqlEngineContext } from '../types.ts';
 import { compileExpr } from '../expressions/compile.ts';
-import { BUDGET_EVERY_STAGE, EventLoopBudget } from '../../utility/eventLoopBudget.ts';
+import { EventLoopBudget } from '../../utility/eventLoopBudget.ts';
 import { EngineUnsupportedError } from '../errors.ts';
 import { getSqlEngineConfig } from '../config.ts';
 
@@ -23,8 +23,8 @@ export function physicalSort(child: PhysicalOp, keys: SortNode[], qualified = fa
 		async *execute(ctx: SqlEngineContext): AsyncIterable<Row> {
 			const cap = getSqlEngineConfig().maxSortRows;
 			const buf: Row[] = [];
-			const budget = BUDGET_EVERY_STAGE ? new EventLoopBudget() : undefined;
-			budget?.pause();
+			const budget = new EventLoopBudget();
+			budget.pause();
 			for await (const row of child.execute(ctx)) {
 				if (buf.length >= cap) {
 					throw new EngineUnsupportedError(`in-memory sort exceeded maxSortRows (${cap})`);
@@ -41,7 +41,7 @@ export function physicalSort(child: PhysicalOp, keys: SortNode[], qualified = fa
 				return 0;
 			});
 			for (const row of buf) {
-				const pause = budget?.pause();
+				const pause = budget.pause();
 				if (pause) await pause;
 				yield row;
 			}

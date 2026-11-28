@@ -1,6 +1,8 @@
 'use strict';
 
 const assert = require('node:assert');
+const { once } = require('node:events');
+const { Worker } = require('node:worker_threads');
 const { EventLoopBudget, EVENT_LOOP_BUDGET_MS } = require('#src/utility/eventLoopBudget');
 
 function spin(milliseconds) {
@@ -91,5 +93,53 @@ describe('EventLoopBudget', () => {
 		const stage = new EventLoopBudget();
 		assert.strictEqual(stage.pause(), undefined);
 		assert.strictEqual(stage.pause(), undefined);
+	});
+
+	// the count runs with no await, so the replaced clock never outlives the loop it measures
+	function countClockReads(budget, checks) {
+		const now = performance.now;
+		let reads = 0;
+		performance.now = function () {
+			reads++;
+			return now.call(this);
+		};
+		try {
+			for (let i = 0; i < checks; i++) budget.pause();
+		} finally {
+			performance.now = now;
+		}
+		return reads;
+	}
+
+	it('reads the clock on every check on the main thread', () => {
+		assert.strictEqual(countClockReads(new EventLoopBudget(), 320), 320);
+	});
+
+	it('reads the clock on every 32nd check off the main thread, and still pauses once over budget', async () => {
+		const worker = new Worker(
+			`
+			const { parentPort, workerData } = require('node:worker_threads');
+			const { EventLoopBudget } = require(workerData.path);
+			${countClockReads.toString()}
+			const budget = new EventLoopBudget();
+			const reads = countClockReads(budget, 3200);
+			const until = performance.now() + workerData.overBudget;
+			while (performance.now() < until);
+			let checksToPause = 1;
+			while (!budget.pause()) checksToPause++;
+			parentPort.postMessage({ reads, checksToPause });
+			`,
+			{
+				eval: true,
+				workerData: { path: require.resolve('#src/utility/eventLoopBudget'), overBudget: EVENT_LOOP_BUDGET_MS + 1 },
+			}
+		);
+		try {
+			const [{ reads, checksToPause }] = await once(worker, 'message');
+			assert.strictEqual(reads, 100);
+			assert.ok(checksToPause <= 32, `paused ${checksToPause} checks after the budget ran out`);
+		} finally {
+			await worker.terminate();
+		}
 	});
 });
