@@ -110,20 +110,19 @@ function startHarper() {
 }
 
 function stopHarper(child) {
+	if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+	const exited = new Promise((resolve) => child.once('exit', resolve));
+	const within = (ms) =>
+		Promise.race([exited.then(() => true), new Promise((resolve) => setTimeout(resolve, ms, false))]);
 	try {
 		process.kill(-child.pid, 'SIGTERM');
 	} catch {}
-	return new Promise((resolve) => {
-		const timer = setTimeout(() => {
-			try {
-				process.kill(-child.pid, 'SIGKILL');
-			} catch {}
-			resolve();
-		}, 10_000);
-		child.once('exit', () => {
-			clearTimeout(timer);
-			resolve();
-		});
+	return within(10_000).then(async (stopped) => {
+		if (stopped) return;
+		try {
+			process.kill(-child.pid, 'SIGKILL');
+		} catch {}
+		if (!(await within(10_000))) throw new Error(`Harper (pid ${child.pid}) did not exit after SIGKILL`);
 	});
 }
 
@@ -185,6 +184,7 @@ function startPings() {
 		}
 	};
 	const done = loop();
+	done.catch(() => {}); // reported when the measurement stops the loop
 	return async () => {
 		running = false;
 		await done;
@@ -345,9 +345,10 @@ async function seedRestRows() {
 }
 
 // keep-alive GET loops against the worker's HTTP port: requests per second and latency percentiles
-async function driveRest([path, extraHeaders], seconds, concurrency) {
+async function driveRest([path, extraHeaders, total], seconds, concurrency) {
 	const latencies = [];
 	let failed = 0;
+	let inexact = 0;
 	let bytes = 0;
 	const until = Date.now() + seconds * 1000;
 	const url = `http://127.0.0.1:${portBase + 26}${path}`;
@@ -359,6 +360,8 @@ async function driveRest([path, extraHeaders], seconds, concurrency) {
 			bytes = (await response.arrayBuffer()).byteLength;
 			if (response.ok) latencies.push(performance.now() - started);
 			else failed++;
+			// the count's time cap can end it early with an unknown total
+			if (total !== undefined && !response.headers.get('content-range')?.endsWith(`/${total}`)) inexact++;
 		}
 	};
 	const startedAt = Date.now();
@@ -373,13 +376,14 @@ async function driveRest([path, extraHeaders], seconds, concurrency) {
 		p99: percentile(0.99),
 		bytes,
 		failed,
+		...(total !== undefined && { inexact }),
 	};
 }
 
 const REST_ROUTES = [
 	['/RestRows/?category=c1&limit(100)'],
 	['/RestRows/?category=c1&score=gt=0.5&limit(100)'],
-	['/RestRows/?category=c1&limit(100)', { prefer: 'count=exact' }],
+	['/RestRows/?category=c1&limit(100)', { prefer: 'count=exact' }, REST_ROWS / 20],
 	['/RestGroup/?kind=k&select(id,rows{id,score})&limit(5)'],
 	['/RestRows/?id=ge=0&limit(100)'],
 	['/RestRows/5'],
@@ -390,7 +394,7 @@ async function measureRest() {
 	const concurrency = Number(options['rest-concurrency']);
 	for (const route of REST_ROUTES) {
 		if (options.only && !route[0].includes(options.only)) continue;
-		const [path, extraHeaders] = route;
+		const [path, extraHeaders, total] = route;
 		const response = await fetch(`http://127.0.0.1:${portBase + 26}${path}`, {
 			headers: { authorization: AUTH, ...extraHeaders },
 		});
@@ -399,6 +403,8 @@ async function measureRest() {
 		if (!response.ok) throw new Error(`${path} failed (${response.status})`);
 		if (extraHeaders?.prefer && applied !== extraHeaders.prefer)
 			throw new Error(`${path}: asked for ${extraHeaders.prefer}, served ${applied}`);
+		const range = response.headers.get('content-range');
+		if (total !== undefined && !range?.endsWith(`/${total}`)) throw new Error(`${path}: Content-Range ${range}`);
 		await driveRest(route, 3, concurrency); // warm
 		for (let i = 0; i < Number(options.repeat); i++)
 			console.log(`OPS_EVENT_LOOP_REST ${JSON.stringify(await driveRest(route, seconds, concurrency))}`);
@@ -411,11 +417,11 @@ async function measureOperations() {
 	await seedAnalytics(now);
 	const repeat = Number(options.repeat);
 	const rows = [];
-	for (const json of options.setup ?? []) await operation(JSON.parse(json));
+	for (const json of options.setup ?? []) await ok(JSON.parse(json));
 	const selected = options.case ? options.case.map((json) => [json, JSON.parse(json)]) : cases(now);
 	for (const [name, body] of selected) {
 		if (options.only && !name.includes(options.only)) continue;
-		await operation(body); // warm
+		await ok(body);
 		if (options.profile) {
 			mkdirSync(options.profile, { recursive: true });
 			await probe('profile-start');
@@ -426,7 +432,13 @@ async function measureOperations() {
 		for (let i = 0; i < repeat; i++) {
 			await probe('reset');
 			const stopPings = options.pings ? startPings() : async () => 0;
-			const result = await operation(body);
+			let result;
+			try {
+				result = await operation(body);
+			} catch (error) {
+				await stopPings().catch(() => {});
+				throw error;
+			}
 			const maxPing = await stopPings();
 			const sample = JSON.parse(await probe('read'));
 			if (result.status >= 300) throw new Error(`${name} failed (${result.status}): ${result.text.slice(0, 300)}`);

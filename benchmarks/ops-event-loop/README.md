@@ -42,11 +42,11 @@ The same instance with `app/schema.graphql`'s exported `RestRows` (10,000 rows) 
 
 | route                                                      | base          | branch        |
 | ---------------------------------------------------------- | ------------- | ------------- |
-| `/RestRows/?category=c1&limit(100)`                        | 5,834–5,983   | 5,799–5,952   |
+| `/RestRows/?category=c1&limit(100)`                        | 5,834–6,023   | 5,799–6,016   |
 | `/RestRows/?category=c1&score=gt=0.5&limit(100)`           | 3,450–3,476   | 3,421–3,446   |
-| `/RestRows/?category=c1&limit(100)`, `Prefer: count=exact` | 2,168–2,200   | 2,022–2,174   |
+| `/RestRows/?category=c1&limit(100)`, `Prefer: count=exact` | 2,168–2,321   | 2,022–2,268   |
 | `/RestGroup/?kind=k&select(id,rows{id,score})&limit(5)`    | 1,904–1,932   | 1,890–1,947   |
 | `/RestRows/?id=ge=0&limit(100)`                            | 1,025–1,115   | 4,106–4,409   |
 | `/RestRows/5`                                              | 33,521–33,660 | 33,415–33,679 |
 
-The first four routes take no per-row turn on base, so any per-row check is pure added cost there: an indexed lead, a filter on an unindexed attribute, an exact count over 500 matches, and 500 relationship candidates per request. Their base-branch-branch-base means differ by −0.7%, −0.9%, −2.2% (−1.8% without the one 2,022 run) and +0.2%, inside the branch's own run-to-run spread. A worker reads the clock on every 32nd check: a check there costs about 1.7 ns, against 22 ns for one with a clock read (every check on the main thread), and one clock read per row measured about 4% of the indexed route. A closure call per row to test for a finished search measured about 1.5% of the filtered route, so that latch is a local flag the search's `onDone` sets. The primary-key route paid a `setImmediate` per row on base.
+The first four routes take no per-row turn on base, so any per-row check is pure added cost there: an indexed lead, a filter on an unindexed attribute, an exact count over 500 matches, and 500 relationship candidates per request. Across two base-branch-branch-base sets their means differ by −0.7% and −1.5%, −0.9%, −2.2% and −0.6%, and +0.2%, inside each build's own run-to-run spread; every exact-count response carried the full total (`Content-Range` ending `/500`), which the driver checks. A worker reads the clock on every 32nd check: a check there costs about 1.7 ns, against 22 ns for one with a clock read (every check on the main thread), and one clock read per row measured about 4% of the indexed route. A closure call per row to test for a finished search measured about 1.5% of the filtered route, so that latch is a local flag the search's `onDone` sets. The primary-key route paid a `setImmediate` per row on base.

@@ -857,7 +857,6 @@ function getRecords(searchObject, returnKeyValue?) {
 							};
 						else return { value: record };
 					} else {
-						closed = true;
 						finishedIteration();
 						return { done: true };
 					}

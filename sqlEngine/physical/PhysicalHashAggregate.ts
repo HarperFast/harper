@@ -131,6 +131,8 @@ async function* runAggregate(
 		return;
 	}
 
+	const aggregated = budget.pauseNow();
+	if (aggregated) await aggregated;
 	for (const { keys, accs } of groups.values()) {
 		const pause = budget.pause();
 		if (pause) await pause;

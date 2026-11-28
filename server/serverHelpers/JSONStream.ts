@@ -5,6 +5,8 @@ import { CHECKS_BUDGET, EventLoopBudget } from '../../utility/eventLoopBudget.ts
 import JSONbig from 'json-bigint-fixes';
 const JSONbigint = JSONbig({ useNativeBigInt: true });
 const BUFFER_SIZE = 10000;
+// an iterator step that rejected: the serializer resumes at once to throw it, whatever the backpressure
+const STEP_FAILED = Symbol('iterator step failed');
 const BIGINT_SERIALIZATION = { message: 'Cannot serialize BigInt to JSON' };
 (BigInt.prototype as any).toJSON = function () {
 	throw BIGINT_SERIALIZATION;
@@ -80,7 +82,7 @@ class JSONStream extends Readable {
 									(error) => {
 										failed = true;
 										failure = error;
-										return '';
+										return STEP_FAILED;
 									}
 								);
 							}
@@ -148,7 +150,7 @@ class JSONStream extends Readable {
 	_read() {
 		if (this.failed) return;
 		if (this._amReading) {
-			// a pending row resumes the stream when it arrives
+			// Node calls _read once per demand, so one that arrives mid-read is replayed when the read ends
 			this.readRequested = true;
 			return;
 		}
@@ -164,6 +166,10 @@ class JSONStream extends Readable {
 					this.push(null);
 				} else {
 					this._amReading = false;
+					if (this.readRequested && !this.destroyed) {
+						this.readRequested = false;
+						this._read();
+					}
 				}
 			},
 			(error) => this.fail(error)
@@ -247,10 +253,12 @@ class JSONStream extends Readable {
 						return Promise.resolve(nextString).then((resolved) => {
 							// destroy() has already closed the iterators this would pull from
 							if (this.destroyed) return false;
+							if (resolved === STEP_FAILED) return this.readIterator(iterator);
 							if (resolved && typeof resolved.return === 'function') iterator.childIterator = resolved;
 							else if (!this.push(resolved + '')) return false;
-							// a full readable calls _read once drained; a _read ignored while the row was pending will not come again
+							// a full readable calls _read once drained, or already did while the row was pending
 							if (!canPushMore && !this.readRequested) return false;
+							this.readRequested = false;
 							return this.readIterator(iterator);
 						}, rethrowElementFailure);
 					}

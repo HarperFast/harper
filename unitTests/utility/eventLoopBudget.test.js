@@ -127,7 +127,13 @@ describe('EventLoopBudget', () => {
 			while (performance.now() < until);
 			let checksToPause = 1;
 			while (!budget.pause()) checksToPause++;
-			parentPort.postMessage({ reads, checksToPause });
+			const afterStep = new EventLoopBudget();
+			afterStep.pause();
+			for (let i = 0; i < 4; i++) afterStep.pause();
+			const stepUntil = performance.now() + workerData.overBudget;
+			while (performance.now() < stepUntil);
+			const pausedAfterStep = Boolean(afterStep.pauseNow());
+			parentPort.postMessage({ reads, checksToPause, pausedAfterStep });
 			`,
 			{
 				eval: true,
@@ -135,9 +141,10 @@ describe('EventLoopBudget', () => {
 			}
 		);
 		try {
-			const [{ reads, checksToPause }] = await once(worker, 'message');
+			const [{ reads, checksToPause, pausedAfterStep }] = await once(worker, 'message');
 			assert.strictEqual(reads, 100);
 			assert.ok(checksToPause <= 32, `paused ${checksToPause} checks after the budget ran out`);
+			assert.strictEqual(pausedAfterStep, true, 'pauseNow reads the clock between samples');
 		} finally {
 			await worker.terminate();
 		}

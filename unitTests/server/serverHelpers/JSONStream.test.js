@@ -494,6 +494,84 @@ describe('Test JSONStream module ', () => {
 			assert.strictEqual(output.length, ROW_COUNT);
 		});
 
+		function asyncRows(count, step) {
+			let pulled = 0;
+			return {
+				[Symbol.asyncIterator]() {
+					return {
+						next() {
+							if (pulled === count) return Promise.resolve({ done: true });
+							return step(pulled++);
+						},
+					};
+				},
+			};
+		}
+		const withinSeconds = (promise, seconds, what) =>
+			Promise.race([
+				promise,
+				new Promise((_, reject) => setTimeout(() => reject(new Error(`${what} within ${seconds} s`)), seconds * 1000)),
+			]);
+
+		it('fails at once when a row step rejects while the readable is full', async function () {
+			let stream;
+			const row = { text: 'x'.repeat(5000) };
+			stream = streamAsJSON(
+				asyncRows(10_000, () => {
+					return new Promise((resolve, reject) =>
+						setImmediate(() =>
+							stream.readableLength >= stream.readableHighWaterMark
+								? reject(new Error('row step failed'))
+								: resolve({ done: false, value: row })
+						)
+					);
+				})
+			);
+			const failed = new Promise((resolve) => stream.on('error', resolve));
+			stream.read(0);
+			const error = await withinSeconds(failed, 5, 'the stream failed');
+			assert.match(error.message, /row step failed/);
+		});
+
+		it('streams to the end when a read arrives while the row that filled the readable settles', async function () {
+			const ROW_COUNT = 40;
+			const row = { text: 'x'.repeat(9000) };
+			// each hop count lands the read at a different microtask after the held row resolves, one of them
+			// between the serializer stopping and its read ending
+			for (let hops = 0; hops < 12; hops++) {
+				let stream;
+				let release;
+				stream = streamAsJSON(
+					asyncRows(
+						ROW_COUNT,
+						() =>
+							new Promise((resolve) =>
+								setImmediate(() => {
+									const next = () => resolve({ done: false, value: row });
+									if (!release && stream.readableLength >= stream.readableHighWaterMark) release = next;
+									else next();
+								})
+							)
+					)
+				);
+				stream.read(0);
+				while (!release) await new Promise((resolve) => setImmediate(resolve));
+				release();
+				for (let i = 0; i < hops; i++) await Promise.resolve();
+				const chunks = [];
+				let chunk;
+				while ((chunk = stream.read()) !== null) chunks.push(chunk);
+				await withinSeconds(
+					(async () => {
+						for await (const chunk of stream) chunks.push(chunk);
+					})(),
+					5,
+					`the stream ended (${hops} hops)`
+				);
+				assert.strictEqual(JSON.parse(Buffer.concat(chunks)).length, ROW_COUNT);
+			}
+		});
+
 		it('pulls no further row once destroyed during a pause', async function () {
 			const ROW_COUNT = 50;
 			let pulled = 0;

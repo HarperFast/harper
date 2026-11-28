@@ -40,6 +40,8 @@ export function physicalSort(child: PhysicalOp, keys: SortNode[], qualified = fa
 				}
 				return 0;
 			});
+			const sorted = budget.pauseNow();
+			if (sorted) await sorted;
 			for (const row of buf) {
 				const pause = budget.pause();
 				if (pause) await pause;

@@ -9906,7 +9906,8 @@ export function makeTable(options): TableResourceClass {
 			if (sort) {
 				const skipInvalidated = canSkip && context?.replicateFrom === false;
 				// there might be some situations where we don't need to transform to entries for sorting, not sure
-				entries = transformToEntries(entries, select, context, readTxn, null);
+				const closeScans: (() => void)[] = [];
+				entries = transformToEntries(entries, select, context, readTxn, null, closeScans);
 				// Sort keys are resolved as entries are collected, so comparison never dereferences a record: a
 				// cached entry holds its record only weakly, and a re-read per comparison is what this avoids.
 				const clauses: Sort[] = [];
@@ -10079,7 +10080,7 @@ export function makeTable(options): TableResourceClass {
 									for (let i = 0; i < ordered.length; i++) sortedPositions.push(i);
 									sortedPositions.sort(comparePositions);
 									sortedIndex = 0;
-									const afterSort = budget?.pause();
+									const afterSort = budget?.pauseNow();
 									if (afterSort) {
 										await afterSort;
 										if (stopped()) return { done: true, value: undefined };
@@ -10108,11 +10109,13 @@ export function makeTable(options): TableResourceClass {
 						},
 						return() {
 							closed = true;
+							for (const closeScan of closeScans) closeScan();
 							if (results.onDone) results.onDone();
 							return dbIterator.return?.() ?? { done: true, value: undefined };
 						},
 						throw(error) {
 							closed = true;
+							for (const closeScan of closeScans) closeScan();
 							if (results.onDone) results.onDone();
 							if (dbIterator.throw) return dbIterator.throw(error);
 							throw error;

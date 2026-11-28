@@ -42,4 +42,9 @@ export class EventLoopBudget {
 		if (now - (drainedAt > this.#since ? drainedAt : this.#since) < EVENT_LOOP_BUDGET_MS) return;
 		return new Promise(waitForTurn);
 	}
+	/** pause(), reading the clock on every thread: the check after a long synchronous step. */
+	pauseNow(): Promise<void> | undefined {
+		this.#unread = 0;
+		return this.pause();
+	}
 }
