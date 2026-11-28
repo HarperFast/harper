@@ -69,7 +69,7 @@ import {
 	NOT_HANDLED,
 } from './Resource.ts';
 import { settleBeforeDeadline, when, promiseNormalize } from '../utility/when.ts';
-import { CHECKS_BUDGET, EventLoopBudget } from '../utility/eventLoopBudget.ts';
+import { CHECKS_BUDGET, EventLoopBudget, observePending } from '../utility/eventLoopBudget.ts';
 import { assertNestedQueryOptions, hasNestedQueryOptions } from './Resource.ts';
 import {
 	DatabaseTransaction,
@@ -9514,7 +9514,7 @@ export function makeTable(options): TableResourceClass {
 						const pause = budget?.pause();
 						if (!pause) return readCandidate(candidate);
 						// a pending read held across the pause must not reject unobserved if the scan stops meanwhile
-						if (candidate instanceof Promise) candidate.catch(noop);
+						observePending(candidate);
 						return pause.then(() => {
 							if (stopped) return SKIP;
 							checkActive?.();

@@ -1,13 +1,12 @@
 import { Readable } from 'stream';
 import * as harperLogger from '../../utility/logging/harper_logger.ts';
 import { when } from '../../utility/when.ts';
-import { CHECKS_BUDGET, EventLoopBudget } from '../../utility/eventLoopBudget.ts';
+import { CHECKS_BUDGET, EventLoopBudget, observePending } from '../../utility/eventLoopBudget.ts';
 import JSONbig from 'json-bigint-fixes';
 const JSONbigint = JSONbig({ useNativeBigInt: true });
 const BUFFER_SIZE = 10000;
 // an iterator step that rejected: the serializer resumes at once to throw it, whatever the backpressure
 const STEP_FAILED = Symbol('iterator step failed');
-const noop = () => {};
 const BIGINT_SERIALIZATION = { message: 'Cannot serialize BigInt to JSON' };
 (BigInt.prototype as any).toJSON = function () {
 	throw BIGINT_SERIALIZATION;
@@ -67,25 +66,29 @@ class JSONStream extends Readable {
 					const checkedSource = Boolean(object[CHECKS_BUDGET]);
 					this.activeIterators.push(iterator);
 					let iteratorResult;
+					let stepDone;
 					let row;
 					let failed = false;
 					let failure;
-					// a full readable can hold a row back, and a promise row must not reject unobserved meanwhile
+					// each field read once; a full readable can hold a row back, and a promise row must not reject unobserved
 					const takeRow = (result) => {
-						if (result.done) return;
+						stepDone = result.done;
+						if (stepDone) return;
 						row = result.value;
-						if (row instanceof Promise) row.catch(noop);
+						observePending(row);
 					};
 					while (true) {
+						let asyncStep = false;
 						try {
 							iteratorResult = iterator.next();
 							if (iteratorResult.then) {
+								asyncStep = true;
 								yield iteratorResult.then(
 									(result) => {
 										// don't send anything here, assign the iteratorResult and continue
 										// with the serialization loop
 										iteratorResult = result;
-										takeRow(result);
+										if (!this.destroyed) takeRow(result);
 										return ''; // return nothing now and serialization will continue below
 									},
 									(error) => {
@@ -94,7 +97,7 @@ class JSONStream extends Readable {
 										return STEP_FAILED;
 									}
 								);
-							} else takeRow(iteratorResult);
+							}
 						} catch (error) {
 							failed = true;
 							failure = error;
@@ -104,7 +107,9 @@ class JSONStream extends Readable {
 							// thrown rather than yielded, so backpressure cannot stall between the element and the failure
 							throw new StreamFailure(failure, (first ? '' : ',') + stringify(streamError(failure)));
 						}
-						if (iteratorResult.done) {
+						// outside the step's try: a throwing field fails the stream with the iterator still tracked for cleanup
+						if (!asyncStep) takeRow(iteratorResult);
+						if (stepDone) {
 							this.untrackIterator(iterator);
 							yield ']';
 							return;

@@ -24,13 +24,14 @@ export function physicalSort(child: PhysicalOp, keys: SortNode[], qualified = fa
 			const cap = getSqlEngineConfig().maxSortRows;
 			const buf: Row[] = [];
 			const budget = new EventLoopBudget();
-			budget.pause();
 			for await (const row of child.execute(ctx)) {
 				if (buf.length >= cap) {
 					throw new EngineUnsupportedError(`in-memory sort exceeded maxSortRows (${cap})`);
 				}
 				buf.push(row);
 			}
+			// started here, so the read after the sort measures the sort and not the child's I/O
+			budget.pause();
 			buf.sort((a, b) => {
 				for (const k of compiled) {
 					const av = k.get(a);

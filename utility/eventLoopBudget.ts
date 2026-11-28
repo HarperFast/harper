@@ -1,3 +1,4 @@
+import { types } from 'node:util';
 import { isMainThread } from 'node:worker_threads';
 
 // invariants: resources/DESIGN.md, Per-row read work on RocksDB index scans
@@ -20,16 +21,30 @@ function drain() {
 	scheduleDrain();
 }
 
-// marked scheduled only once setImmediate has returned, so a throw there cannot strand the queue
 function scheduleDrain() {
 	if (drainScheduled || waiting.length === 0) return;
-	setImmediate(drain);
+	try {
+		setImmediate(drain);
+	} catch {
+		// with no turn to wait for, the waiting readers resume rather than hang
+		for (const resume of waiting.splice(0)) resume();
+		return;
+	}
 	drainScheduled = true;
 }
 
 function waitForTurn(resolve: () => void) {
 	waiting.push(resolve);
 	scheduleDrain();
+}
+
+const noop = () => {};
+/**
+ * Marks a promise held across a pause as observed, so a rejection meanwhile is not reported as unhandled; its
+ * consumer still sees it. A promise from another realm (a component's VM context) counts, a custom thenable does not.
+ */
+export function observePending(value: unknown) {
+	if (typeof (value as any)?.then === 'function' && types.isPromise(value)) Promise.prototype.catch.call(value, noop);
 }
 
 export class EventLoopBudget {
