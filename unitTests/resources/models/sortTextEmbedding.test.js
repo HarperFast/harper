@@ -1989,6 +1989,44 @@ describe('Vector search by sort text on an @embed attribute', () => {
 			}
 		});
 
+		it('keeps both open until a promised stream closes', async () => {
+			const { contentTypes } = require('#src/server/serverHelpers/contentTypes');
+			const { Readable } = require('node:stream');
+			const type = 'application/x-sort-text-promised-stream';
+			contentTypes.set(type, { serializeStream: (rows) => Promise.resolve(Readable.from(rowStrings(rows))) });
+			try {
+				const { seen, request } = concatenating();
+				const response = await request('GET', '/SortTextEmbedDoc/', undefined, { accept: type });
+				const body = await response.body;
+				await new Promise((resolve) => setImmediate(resolve));
+				assert.deepEqual(seen.closed, []);
+				body.destroy();
+				await assertClosed(seen);
+			} finally {
+				contentTypes.delete(type);
+			}
+		});
+
+		it('closes both when it answers a HEAD in a format whose body is a synchronous iterable', async () => {
+			const { contentTypes } = require('#src/server/serverHelpers/contentTypes');
+			const type = 'application/x-sort-text-lines';
+			contentTypes.set(type, {
+				serializeStream: () => ({
+					*[Symbol.iterator]() {
+						yield 'rows';
+					},
+				}),
+			});
+			try {
+				const { seen, request } = concatenating();
+				const response = await request('HEAD', '/SortTextEmbedDoc/', undefined, { accept: type });
+				assert.equal(response.status ?? 200, 200);
+				await assertClosed(seen);
+			} finally {
+				contentTypes.delete(type);
+			}
+		});
+
 		it('closes a frozen result an async allowRead granted when it fails before serializing it', async function () {
 			if (!observesSnapshot) this.skip();
 			let transaction;
