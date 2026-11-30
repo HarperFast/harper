@@ -355,20 +355,46 @@ describe('Source fill timeout', function () {
 		}
 	});
 
-	it("gives a fetch it starts after waiting on another thread's fill only the rest of its timeout", async function () {
+	it("gives a fetch it starts after waiting on another thread's fill a full timeout, which a read joining it shares", async function () {
 		if (isLmdb) this.skip();
 		const otherThread = new RocksDatabase(TimeoutTable.primaryStore.rootStore.path).open();
 		try {
-			assert.equal(otherThread.tryLock('elsewhere-then-silent'), true);
-			const started = performance.now();
-			const waiting = settled(read('elsewhere-then-silent'));
+			assert.equal(otherThread.tryLock('elsewhere-then-slow'), true);
+			const leader = read('elsewhere-then-slow');
 			await delay((TIMEOUT * 2) / 3);
-			otherThread.unlock('elsewhere-then-silent');
-			const { reason, at } = await waiting;
+			otherThread.unlock('elsewhere-then-slow');
+			await waitFor(() => sourceCalls === 1);
+			const joiner = read('elsewhere-then-slow');
+			await waitFor(() => parked === 2);
+			await delay(TIMEOUT / 2);
+			pendingCalls[0].resolve({ id: 'elsewhere-then-slow', name: 'slow answer' });
+			assert.equal((await leader).name, 'slow answer');
+			assert.equal((await joiner).name, 'slow answer');
+			assert.equal(sourceCalls, 1);
+		} finally {
+			otherThread.close();
+		}
+	});
+
+	it("adds its record context once to a timed-out wait on another thread's fill that an outer table rethrows", async function () {
+		if (isLmdb) this.skip();
+		const Outer = table({
+			table: 'SourceFillTimeoutOuter',
+			database: 'test',
+			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'name' }],
+		});
+		getDatabases();
+		Outer.sourcedFrom({ get: (id) => TimeoutTable.get(id) }, { timeout: 0 });
+		const otherThread = new RocksDatabase(TimeoutTable.primaryStore.rootStore.path).open();
+		try {
+			assert.equal(otherThread.tryLock('nested-elsewhere'), true);
+			const waiting = settled(read('nested-elsewhere', undefined, Outer));
+			await delay(TIMEOUT + 50);
+			otherThread.unlock('nested-elsewhere');
+			const { reason } = await waiting;
 			assert.equal(reason?.statusCode, 504);
-			assert.match(reason.message, timedOutMessage('elsewhere-then-silent'));
-			assert.equal(sourceCalls, 1, 'the read fetched for itself');
-			assert.ok(at - started < TIMEOUT + 150, `failed after ${at - started}ms`);
+			assert.match(reason.message, timedOutMessage('nested-elsewhere'));
+			assert.equal(sourceCalls, 0);
 		} finally {
 			otherThread.close();
 		}
