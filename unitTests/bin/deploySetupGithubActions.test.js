@@ -861,6 +861,12 @@ jobs:
 				passesTargetToDeployAction(withTarget(`https://cluster.example.com:9925/vars.${NAME}/`), NAME),
 				false
 			);
+			// A target computed from the variable is not the variable, whatever the action makes of it.
+			assert.strictEqual(passesTargetToDeployAction(withTarget(`https://\${{ vars.${NAME} }}/`), NAME), false);
+			assert.strictEqual(
+				passesTargetToDeployAction(withTarget(`\${{ format('https://{0}/', vars.${NAME}) }}`), NAME),
+				false
+			);
 		});
 
 		it('follows the target through an env entry of the step, job or workflow', () => {
