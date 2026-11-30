@@ -53,6 +53,8 @@ Each element gets its own target (`elementTargetFactory`) without `checkPermissi
 
 **No readable copy keeps its source's generation; a collection position resumes only in the current generation, with a finite cursor >= the resume floor** (`isResumablePosition`, RocksDB); below the floor a single-record resume needs a complete history walk. Rechecked at each replay yield (pruning raises the floor before deleting); checkpoint only after `resumeVerified`. Gaps: filesystem copies, base-copy back-fill before `reload`, commits below a recorded position (#2928; `databaseGeneration.test.js`).
 
+**A `portablePositions` resume names no generation, so it is admitted only at or above where this node's history of the table begins** (`portableHistoryStart`): the generation `epoch` (a log-carrying restore resets the resume floor to 0), the table's `createdTime` here, and every copy bound (reserved before a copy writes history-less rows), plus the resume floor for a collection; floor and bounds are rechecked at each yield. Also keeps the reload and failed-live-event closes (`closesOnGap`). Gaps (#4676): clock skew against those stamps, replication holes, a node behind a drop (`subscribeResume.test.js`).
+
 ## Origin-closed timestamp floor
 
 **Nothing appends to `local` below the certified floor `F`** (`originClosedFloor.ts`, harper-pro#922).

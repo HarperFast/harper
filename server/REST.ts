@@ -30,7 +30,7 @@ import {
 } from '../security/deferredAuthentication.ts';
 import { toCloseReason } from './serverHelpers/webSocketCloseReason.ts';
 import { completeMultipartBody, cancelMultipartBody } from './serverHelpers/multipartForm.ts';
-import { resumeTableEventStream } from './serverHelpers/eventStreamResume.ts';
+import { EVENT_STREAM_RESUME_MODES, resumeTableEventStream } from './serverHelpers/eventStreamResume.ts';
 
 import { Request } from '../server/serverHelpers/Request.ts';
 import { RequestTarget } from '../resources/RequestTarget.ts';
@@ -564,7 +564,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 					return completeMultipartBody(request.data, undefined);
 				case 'CONNECT':
 					// websockets? and event-stream
-					if (isSse) resumeTableEventStream(resource, target, request);
+					if (isSse) resumeTableEventStream(resource, target, request, httpOptions.eventStreamResume);
 					return completeMultipartBody(
 						request.data,
 						resource.connect ? resource.connect(target, null, request) : missingMethod(resource, 'connect')
@@ -861,6 +861,12 @@ function reportConnections(metrics) {
 
 export function handleApplication(scope: import('../components/Scope.ts').Scope) {
 	const httpOptions = scope.options.getAll();
+	const eventStreamResume = (httpOptions as any).eventStreamResume;
+	if (eventStreamResume !== undefined && !EVENT_STREAM_RESUME_MODES.includes(eventStreamResume)) {
+		throw new Error(
+			`rest.eventStreamResume must be one of ${EVENT_STREAM_RESUME_MODES.join(', ')}, not ${JSON.stringify(eventStreamResume)}`
+		);
+	}
 	if ((httpOptions as any).includeExpensiveRecordCountEstimates) {
 		// If they really want to enable expensive record count estimates
 		(Request.prototype as any).includeExpensiveRecordCountEstimates = true;

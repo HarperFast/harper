@@ -10,7 +10,7 @@ const { transaction } = require('#src/resources/transaction');
 const { persistOriginClosedFloor, raiseAuditFloor } = require('#src/resources/auditStore');
 const { certifyOriginFloor, publishOriginFloor, getOriginClosedFloor } = require('#src/resources/originClosedFloor');
 const { setOriginCaptureIntervalForTests } = require('#src/resources/transactionBroadcast');
-const { membersDigest } = require('#src/resources/subscriptionCheckpoint');
+const { membersDigest, writeCopyBounds } = require('#src/resources/subscriptionCheckpoint');
 const { setMainIsWorker } = require('#js/server/threads/manageThreads');
 const { handleApplication } = require('#src/server/REST');
 const { Headers } = require('#src/server/serverHelpers/Headers');
@@ -35,11 +35,11 @@ function tableInOwnDatabase() {
 	});
 }
 
-function rest(resources) {
+function rest(resources, options = {}) {
 	let handler;
 	handleApplication({
 		resources,
-		options: { getAll: () => ({ webSocket: false }) },
+		options: { getAll: () => ({ webSocket: false, ...options }) },
 		routeFor: () => ({ urlPath: `/event-stream-resume-${sequence++}` }),
 		server: { http: (listener) => (handler = listener) },
 	});
@@ -836,6 +836,191 @@ describe('Table event stream resume (harper#515)', function () {
 			assert.strictEqual(atFloor.status, 200);
 			await waitFor(() => atFloor.frameOf('c'));
 			assert.deepStrictEqual(atFloor.values(), ['b', 'c']);
+		});
+	});
+
+	describe('in position mode (harper#4676)', function () {
+		const PORTABLE_ID = isRocksDB ? /^\d+(\.\d+)?@[0-9a-f]{16}$/ : /^\d+(\.\d+)?$/;
+		let positions;
+		function servedBoth(Class) {
+			const path = `Served${++sequence}`;
+			resources.set(path, Class, { rest: true, sse: true });
+			return `/${path}/`;
+		}
+		before(() => {
+			positions = rest(resources, { eventStreamResume: 'position' });
+		});
+
+		it('refuses a value that is not a mode when the REST component starts', () => {
+			assert.throws(() => rest(resources, { eventStreamResume: 'positions' }), /eventStreamResume must be one of/);
+		});
+
+		it('gives every logged event a position from the first one, and never sends a checkpoint', async () => {
+			const T = tableInOwnDatabase();
+			const url = servedBoth(T);
+			await T.put('seed', { value: 'seed' });
+			const stream = await connect(positions, url);
+			const control = await connect(request, url);
+			await waitFor(() => stream.frameOf('seed') && control.frameOf('seed'));
+			for (const value of ['a', 'b', 'c']) await T.put(value, { value });
+			await waitFor(() => stream.frameOf('c'));
+			if (isRocksDB) {
+				// the checkpoint stream on the same table gets a token in the same window
+				await certifiedToken(T, control);
+				await sleep(1100);
+			}
+			await T.put('d', { value: 'd' });
+			await waitFor(() => stream.frameOf('d'));
+			assert.deepStrictEqual(stream.tokens(), []);
+			assert.strictEqual(stream.frameOf('seed').id, undefined);
+			for (const value of ['a', 'b', 'c', 'd']) assert.match(stream.frameOf(value).id, PORTABLE_ID, value);
+		});
+
+		it('resumes a position on a node with another database generation, and refuses it on a checkpoint stream', async () => {
+			const T = tableInOwnDatabase();
+			const url = servedBoth(T);
+			const first = await connect(positions, url);
+			await T.put('a', { value: 'a' });
+			await waitFor(() => first.frameOf('a'));
+			const id = first.lastEventId;
+			first.close();
+			await T.put('b', { value: 'b' });
+			await T.put('c', { value: 'c' });
+			const own = T.auditStore.databaseGeneration;
+			// another node: the same table and log keys, its own genesis generation
+			if (isRocksDB) T.auditStore.databaseGeneration = { id: 'f'.repeat(32), epoch: 0 };
+			try {
+				const resumed = await connect(positions, url, id);
+				assert.strictEqual(resumed.status, 200);
+				await waitFor(() => resumed.frameOf('c'));
+				assert.deepStrictEqual(resumed.values(), ['a', 'b', 'c']);
+				assert.ok(resumed.frames.every((frame) => !frame.data?.fromScan));
+				const single = await connect(positions, `${url}b`, id);
+				assert.strictEqual(single.status, 200);
+				await waitFor(() => single.frameOf('b'));
+			} finally {
+				T.auditStore.databaseGeneration = own;
+			}
+			if (isRocksDB) assert.strictEqual((await connect(request, url, id)).status, 409);
+		});
+
+		if (!isRocksDB) return;
+
+		it("refuses an id of another table, a checkpoint token or a checkpoint stream's position with 409", async () => {
+			const T = tableInOwnDatabase();
+			const url = servedBoth(T);
+			const other = tableInOwnDatabase();
+			const otherStream = await connect(positions, servedBoth(other));
+			await other.put('x', { value: 'x' });
+			await waitFor(() => otherStream.frameOf('x'));
+			const control = await connect(request, url);
+			await T.put('a', { value: 'a' });
+			await waitFor(() => control.frameOf('a'));
+			const generationScoped = control.frameOf('a').id;
+			const token = await certifiedToken(T, control);
+			for (const id of [otherStream.lastEventId, token, generationScoped, generationScoped.split('@')[0]]) {
+				const refused = await connect(positions, url, id);
+				assert.strictEqual(refused.status, 409, id);
+			}
+		});
+
+		it('refuses a position below the resume floor with 410, and resumes one at it', async () => {
+			const T = tableInOwnDatabase();
+			const url = servedBoth(T);
+			const stream = await connect(positions, url);
+			await T.put('a', { value: 'a' });
+			await waitFor(() => stream.frameOf('a'));
+			const pruned = stream.frameOf('a').id;
+			await T.put('b', { value: 'b' });
+			await waitFor(() => stream.frameOf('b'));
+			const retained = stream.frameOf('b').id;
+			stream.close();
+			raiseAuditFloor(T.auditStore, (parseFloat(pruned) + parseFloat(retained)) / 2);
+			await T.put('c', { value: 'c' });
+			const refused = await connect(positions, url, pruned);
+			assert.strictEqual(refused.status, 410);
+			assert.strictEqual(refused.frames[0].data.code, 'RESUME_HISTORY_UNAVAILABLE');
+			const resumed = await connect(positions, url, retained);
+			assert.strictEqual(resumed.status, 200);
+			await waitFor(() => resumed.frameOf('c'));
+			assert.deepStrictEqual(resumed.values(), ['b', 'c']);
+		});
+
+		it('refuses with 410 a position from before this generation began or the table was created here', async () => {
+			const T = tableInOwnDatabase();
+			const url = servedBoth(T);
+			const stream = await connect(positions, url);
+			await T.put('a', { value: 'a' });
+			await waitFor(() => stream.frameOf('a'));
+			const id = stream.lastEventId;
+			const key = parseFloat(id);
+			stream.close();
+			const own = T.auditStore.databaseGeneration;
+			// a copy or a restore, stamped after the position
+			T.auditStore.databaseGeneration = { id: 'e'.repeat(32), epoch: key + 1 };
+			try {
+				for (const path of [url, `${url}a`]) {
+					const refused = await connect(positions, path, id);
+					assert.strictEqual(refused.status, 410, path);
+				}
+			} finally {
+				T.auditStore.databaseGeneration = own;
+			}
+			const createdTime = T.createdTime;
+			// the table was dropped and created again here after the position
+			T.createdTime = key + 1;
+			try {
+				for (const path of [url, `${url}a`]) assert.strictEqual((await connect(positions, path, id)).status, 410, path);
+			} finally {
+				T.createdTime = createdTime;
+			}
+			assert.strictEqual((await connect(positions, url, id)).status, 200);
+		});
+
+		it('refuses with 410 a position below a copy bound, and issues none at or below it', async () => {
+			const T = tableInOwnDatabase();
+			const url = servedBoth(T);
+			const stream = await connect(positions, url);
+			await T.put('a', { value: 'a' });
+			await waitFor(() => stream.frameOf('a'));
+			const id = stream.lastEventId;
+			stream.close();
+			// a base copy from a peer reserves its bound before it writes rows that have no history here
+			await writeCopyBounds(T.primaryStore.rootStore, 91, { raise: new Map([[0, parseFloat(id) + 1]]) });
+			for (const path of [url, `${url}a`]) assert.strictEqual((await connect(positions, path, id)).status, 410, path);
+			await writeCopyBounds(T.primaryStore.rootStore, 91, { raise: new Map([[0, Date.now() + 3_600_000]]) });
+			const fresh = await connect(positions, url);
+			await waitFor(() => fresh.frameOf('a'));
+			await T.put('b', { value: 'b' });
+			await waitFor(() => fresh.frameOf('b'));
+			assert.strictEqual(fresh.frameOf('b').id, undefined, 'a resume from it would be refused');
+		});
+
+		it('ends a live stream at a reload marker with harper-error and an empty id', async () => {
+			const T = tableInOwnDatabase();
+			const stream = await connect(positions, servedBoth(T));
+			await T.put('a', { value: 'a' });
+			await waitFor(() => stream.frameOf('a'));
+			assert.match(stream.lastEventId, PORTABLE_ID);
+			await T.writeReloadMarker();
+			await stream.ended();
+			const last = stream.frames.at(-1);
+			assert.strictEqual(last.event, 'harper-error');
+			assert.strictEqual(last.data.status, 410);
+			assert.strictEqual(stream.lastEventId, '');
+		});
+
+		it('refuses a resume whose replay meets a reload marker with 410', async () => {
+			const T = tableInOwnDatabase();
+			const url = servedBoth(T);
+			const stream = await connect(positions, url);
+			await T.put('a', { value: 'a' });
+			await waitFor(() => stream.frameOf('a'));
+			const id = stream.lastEventId;
+			stream.close();
+			await T.writeReloadMarker();
+			await T.put('a', { value: 'again' });
+			assert.strictEqual((await connect(positions, url, id)).status, 410);
 		});
 	});
 });

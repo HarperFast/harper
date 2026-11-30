@@ -134,6 +134,7 @@ import {
 	checkpointScope,
 	encodeCheckpoint,
 	positionBefore,
+	readCopyBounds,
 	readOriginStateEpoch,
 	resumeBoundary,
 	validateCheckpoint,
@@ -947,6 +948,8 @@ const RELOAD_REFUSAL =
  */
 export const RESENDS_RELOAD_IN_BAND = Symbol('resendsReloadInBand');
 const RESEND_FAILURE = 'The current records could not be sent again after a bulk reload; resubscribe to resynchronize';
+const PORTABLE_HISTORY_REFUSAL =
+	'This node holds no complete history of the table after this resume position; resubscribe to resynchronize';
 const UNREADABLE_LOG_REFUSAL =
 	'Part of the transaction log after this resume position could not be read; resubscribe to resynchronize';
 const ID_ALLOCATION_KEY = Symbol.for('id_allocation');
@@ -2228,6 +2231,8 @@ type SubscriberState = {
 	reportingProgress: boolean;
 	resendsReloadInBand: boolean;
 	endsAtReload: boolean;
+	/** A reload marker or a failed live event ends the subscription, since a later position would pass it. */
+	closesOnGap: boolean;
 };
 
 type ProgressState = {
@@ -2351,6 +2356,19 @@ function resumeRefusal(auditStore: any, generationId: string | undefined, cursor
 	return getDatabaseGeneration(auditStore)?.id === generationId
 		? new ResumeHistoryUnavailableError()
 		: new DatabaseGenerationChangedError();
+}
+
+/**
+ * Where this node's history of a table begins, for a position another node may have issued: the start of its
+ * database generation, the table's creation here, or a copy bound, above which a copy wrote rows with no history.
+ */
+function portableHistoryStart(auditStore: any, dbisDb: any, createdTime: number | undefined): number {
+	const generation = getDatabaseGeneration(auditStore);
+	if (!generation) return Infinity;
+	let start = generation.epoch;
+	if (createdTime > start) start = createdTime;
+	for (const bound of readCopyBounds(dbisDb).values()) if (bound > start) start = bound;
+	return start;
 }
 
 function projectPlainValue(transformCache: Map<any, (value: any) => any>, attribute: any, value: any) {
@@ -10698,9 +10716,27 @@ export function makeTable(options): TableResourceClass {
 			}
 			const resumeGeneration = request.databaseGeneration;
 			const resuming = resumeGeneration !== undefined || request.checkRetention === true;
+			const portable = request.portablePositions === true;
+			const portableResume = resuming && portable && isRocksDB && resumeGeneration === undefined;
+			let historyStart: number | undefined;
+			let historyStartEpoch: number | undefined;
+			// a copy bound written since the last read bumps the origin-state epoch
+			const portableRefusal = (cursor: number, collection: boolean): Error | undefined => {
+				try {
+					const epoch = readOriginStateEpoch(auditStore.rootStore);
+					if (historyStart === undefined || epoch !== historyStartEpoch) {
+						historyStart = portableHistoryStart(auditStore, TableResource.dbisDB, TableResource.createdTime);
+						historyStartEpoch = epoch;
+					}
+				} catch (error) {
+					return error;
+				}
+				if (!(cursor >= historyStart)) return new ResumeHistoryUnavailableError(PORTABLE_HISTORY_REFUSAL);
+				if (collection && !(cursor >= getAuditResumeFloor(auditStore))) return new ResumeHistoryUnavailableError();
+			};
 			if (resuming) {
 				// the floor alone cannot tell a replaced database, which a generation does
-				if (resumeGeneration === undefined && isRocksDB) {
+				if (resumeGeneration === undefined && isRocksDB && !portable) {
 					throw new ClientError(
 						'checkRetention without databaseGeneration is for LMDB; name the generation on RocksDB'
 					);
@@ -10712,8 +10748,9 @@ export function makeTable(options): TableResourceClass {
 					throw new ClientError('previousCount can not be combined with a resume position');
 				}
 				// a record's own history walk proves its replay complete, so only a collection needs the floor here
-				const refusal =
-					(request.isCollection ?? thisId == null)
+				const refusal = portableResume
+					? portableRefusal(request.startTime, request.isCollection ?? thisId == null)
+					: (request.isCollection ?? thisId == null)
 						? resumeRefusal(auditStore, resumeGeneration, request.startTime)
 						: resumeGeneration === undefined || getDatabaseGeneration(auditStore)?.id === resumeGeneration
 							? undefined
@@ -10749,6 +10786,7 @@ export function makeTable(options): TableResourceClass {
 				reportingProgress: false,
 				resendsReloadInBand: inBand && resendCoversScope,
 				endsAtReload: inBand && !resendCoversScope,
+				closesOnGap: portable,
 			};
 			const { getFullRecord, includeSuperseded } = state;
 			const resnapshotsReload = !request.rawEvents && databaseName !== 'system';
@@ -10779,7 +10817,7 @@ export function makeTable(options): TableResourceClass {
 			const isActive = () => isSubscriptionActive(subscription);
 			const send = (event: any, alreadyFiltered = false) => sendSubscriptionEvent(state, event, alreadyFiltered);
 			if (request.reportProgress && subscription.reportsProgress) {
-				state.reportingProgress = true;
+				state.reportingProgress = state.closesOnGap = true;
 				trackSubscriptionProgress(
 					subscription,
 					request,
@@ -10789,6 +10827,16 @@ export function makeTable(options): TableResourceClass {
 					scope(),
 					Boolean(rowFilter || eventFilter) && !request.filterKey
 				);
+			} else if (portable && isRocksDB) {
+				// an id this node would refuse to resume from is not issued
+				let start: number;
+				try {
+					start = portableHistoryStart(auditStore, TableResource.dbisDB, TableResource.createdTime);
+				} catch {
+					start = Infinity;
+				}
+				const reloadedThrough = unresumableThrough(auditStore.rootStore);
+				subscription.unresumableThrough = reloadedThrough > start ? reloadedThrough : start;
 			}
 			let settleResume: ((verified: boolean) => void) | undefined;
 			if (resuming || plan) subscription.resumeVerified = new Promise<boolean>((resolve) => (settleResume = resolve));
@@ -10797,13 +10845,16 @@ export function makeTable(options): TableResourceClass {
 			let resumeCheckedThrough = request.startTime;
 			const checkResume = resuming
 				? (refusal?: Error): boolean => {
-						refusal ??= resumeRefusal(auditStore, resumeGeneration, resumeCheckedThrough);
+						refusal ??= portableResume
+							? portableRefusal(resumeCheckedThrough, true)
+							: resumeRefusal(auditStore, resumeGeneration, resumeCheckedThrough);
 						return refusal ? refuseReplay(subscription, tableName, refusal) : true;
 					}
 				: undefined;
 			// request.reportProgress, not reportingProgress: an LMDB consumer keeps positions it gets no certificate for
 			const replayRefusesReload =
-				checkResume !== undefined || (resnapshotsReload && request.reportProgress && !state.resendsReloadInBand);
+				checkResume !== undefined ||
+				(resnapshotsReload && (request.reportProgress || portable) && !state.resendsReloadInBand);
 			// Attach the request.listener BEFORE invoking the IIFE so that sync sends from the
 			// IIFE's prologue go directly to the listener via emit('data') instead of accumulating
 			// in subscription.queue. Without this, the IIFE can fill the queue past
@@ -13266,8 +13317,8 @@ export function makeTable(options): TableResourceClass {
 		try {
 			if (isLockControlType(auditRecord.type)) return;
 			if (auditRecord.type === 'reload' && !state.rawEvents && databaseName !== 'system') {
-				// back-filled rows have no history, so a progress certificate cannot pass the marker
-				if ((state.reportingProgress && !state.resendsReloadInBand) || state.endsAtReload)
+				// back-filled rows have no history, so no later position or certificate can pass the marker
+				if ((state.closesOnGap && !state.resendsReloadInBand) || state.endsAtReload)
 					return void this.close(new ResumeHistoryUnavailableError(RELOAD_REFUSAL));
 				fenceReload(state, txnLogKey);
 				if (state.pendingRealTimeQueue) return void (state.reloadPending = true);
@@ -13291,8 +13342,8 @@ export function makeTable(options): TableResourceClass {
 			}
 		} catch (error) {
 			logger.error?.(error);
-			// a certificate cannot pass an event it failed to deliver
-			if (state.reportingProgress) this.close(error);
+			// a later position or certificate cannot pass an event it failed to deliver
+			if (state.closesOnGap) this.close(error);
 		}
 	}
 	/**
