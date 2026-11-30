@@ -952,6 +952,7 @@ export class FullTextQueryIndex {
 					return existing;
 				} else {
 					const binding = await this.#getBinding();
+					if (this.#closed) throw new ServerError('Full-text index is closed', 503);
 					reader = await binding.openNativeFullTextReader(this.#nativeOptions);
 					try {
 						if (typeof reader.searchPage !== 'function')

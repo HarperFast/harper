@@ -1713,7 +1713,7 @@ describe('FullTextQueryIndex', () => {
 			assert.strictEqual(closes, 1);
 		});
 
-		it(`drains a cold reader when closed during scoring initialization (wait ${waitForIndexMilliseconds})`, async () => {
+		it(`does not open a reader when closed during scoring initialization (wait ${waitForIndexMilliseconds})`, async () => {
 			const auditStore = sharedStore();
 			const readinessId = `cold-scoring-close-${waitForIndexMilliseconds}`;
 			publishDerivedIndexReadiness(auditStore, readinessId, 'ready');
@@ -1753,8 +1753,8 @@ describe('FullTextQueryIndex', () => {
 				const closing = index.close();
 				bindingReady.resolve();
 				await Promise.all([closing, rejected]);
-				assert.strictEqual(opens, 1);
-				assert.strictEqual(closes, 1);
+				assert.strictEqual(opens, 0);
+				assert.strictEqual(closes, 0);
 				assert.strictEqual(searches, 0);
 			} finally {
 				bindingReady.resolve();
