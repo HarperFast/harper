@@ -51,6 +51,8 @@ const DEFAULT_ENVIRONMENT = 'production';
 const POLICY_ID_PATTERN = /^[A-Za-z0-9_.-]{1,128}$/;
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const CHILD_PROCESS_TIMEOUT_MS = 15_000;
+/** The hosts HarperFast/deploy-action lets an http:// target name (`src/inputs.ts`). */
+export const LOOPBACK_HOST = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])$/;
 const TARGET_VARIABLE = 'HARPER_CLI_TARGET';
 
 function cliError(message: string): Error {
@@ -783,8 +785,8 @@ export function assertGithubVariableSettable(
 	name: string,
 	audience: string,
 	allowUnverified: boolean,
-	/** Set when what reads the variable takes only a URL, not the CLI's `host:port` shorthand: says what that is. */
-	urlOnly?: string
+	/** Set when the variable reaches HarperFast/deploy-action, which takes less than the CLI does: says how. */
+	deployAction?: string
 ): void {
 	const { fullName, canPush } = repository;
 	let current = readGithubVariable(fullName, name);
@@ -803,11 +805,11 @@ export function assertGithubVariableSettable(
 				`  gh variable set ${name} --repo ${fullName} --body ${audience}\nNothing was changed.`
 		);
 	}
-	const stored = (current as { value?: string }).value;
-	if (action === 'keep' && urlOnly && !/^https?:\/\//.test(stored)) {
+	if (action === 'keep' && deployAction && !deployActionTakes((current as { value: string }).value)) {
 		throw cliError(
-			`The ${name} variable on ${fullName} is ${withoutCredentials(stored)}, but ${urlOnly}. Set it to the same ` +
-				`cluster's URL with:\n  gh variable set ${name} --repo ${fullName} --body ${audience}\nNothing was changed.`
+			`The ${name} variable on ${fullName} names this cluster as ${withoutCredentials((current as { value: string }).value)}, ` +
+				`but ${deployAction}, which takes only a URL, https:// unless the host is a loopback address, with no user ` +
+				`or password in it. Set it with:\n  gh variable set ${name} --repo ${fullName} --body ${audience}\nNothing was changed.`
 		);
 	}
 	if (action === 'unknown' && !allowUnverified) {
@@ -815,6 +817,17 @@ export function assertGithubVariableSettable(
 			`Setup could not read the ${name} variable on ${fullName} (${(current as { reason: string }).reason}). Fix that, ` +
 				'or pass allow_unverified=true to set it yourself afterwards. Nothing was changed.'
 		);
+	}
+}
+
+/** The target rules of the pinned HarperFast/deploy-action (`src/inputs.ts`), which are narrower than the CLI's. */
+function deployActionTakes(target: string): boolean {
+	try {
+		const url = new URL(target);
+		if (url.username || url.password) return false;
+		return url.protocol === 'https:' || (url.protocol === 'http:' && LOOPBACK_HOST.test(url.hostname));
+	} catch {
+		return false;
 	}
 }
 
