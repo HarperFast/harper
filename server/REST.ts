@@ -904,8 +904,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 			request.isWebSocket ? undefined : http(request, nextHandler, resources, httpOptions, mountKey),
 		{ after: 'authentication', ...(httpOptions as any) }
 	);
-	// only once the route's handler is registered: after a failed registration the next application on the route
-	// registers it, rather than joining a route with no handler and declaring its mode there
+	// after a failed registration, the next application on the route registers it
 	startedMounts.add(mountKey);
 	declareResumeMode();
 	if ((httpOptions as any).webSocket === false) return;
