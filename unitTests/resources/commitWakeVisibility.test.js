@@ -3,7 +3,8 @@ const assert = require('node:assert');
 const { Worker } = require('node:worker_threads');
 const { setTimeout: delay } = require('node:timers/promises');
 const { setupTestDBPath } = require('../testUtils');
-const { table } = require('#src/resources/databases');
+const { closeDatabase, table } = require('#src/resources/databases');
+const { DatabaseClosingError } = require('#src/utility/errors/hdbError');
 const { addSubscription, whenNextTransaction } = require('#src/resources/transactionBroadcast');
 
 const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
@@ -245,6 +246,13 @@ describe('whenNextTransaction wakes for another thread’s commit', function () 
 			second?.end();
 			first.end();
 		}
+	});
+
+	it('waiting on a closed audit store throws instead of returning a promise nothing settles', async () => {
+		const database = 'commitWakeClosed';
+		const { auditStore } = table({ database, table: TABLE, audit: true, attributes: ATTRIBUTES });
+		await closeDatabase(database, { requireClosed: true });
+		assert.throws(() => whenNextTransaction(auditStore), DatabaseClosingError);
 	});
 
 	it('another thread’s commit wakes a waiter on a thread whose same-thread pass ran first', async () => {
