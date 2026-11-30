@@ -176,9 +176,12 @@ describe('whenNextTransaction wakes for another thread’s commit', function () 
 		const subscription = await Records.subscribe({ isCollection: true });
 		let resolveTaken;
 		const taken = new Promise((resolve) => (resolveTaken = resolve));
+		let notices = 0;
+		let awaitingCommitOne = false;
 		// runs after the subscriber's listener scheduled commit 1's pass, and before that pass
 		auditStore.on('committed', () => {
-			if (subscription.closed) return;
+			notices++;
+			if (!awaitingCommitOne || subscription.closed) return;
 			auditStore.resetReadTxn?.();
 			if (newestKeyOf(auditStore, 1) === undefined) return;
 			const wake = whenNextTransaction(auditStore);
@@ -186,6 +189,12 @@ describe('whenNextTransaction wakes for another thread’s commit', function () 
 			resolveTaken({ wake });
 		});
 		await request({ arm: true, database: 'commitWakeDrain' }, 'armed');
+		// the worker went quiet; so must this thread, or an older notice could stand in for commit 1's
+		for (let seen = -1; seen !== notices;) {
+			seen = notices;
+			await delay(20);
+		}
+		awaitingCommitOne = true;
 		await request({ database: 'commitWakeDrain', id: 1 }, 'committed');
 		const taking = await Promise.race([taken, delay(WAKE_TIMEOUT_MS).then(() => undefined), workerFailure]);
 		assert.ok(taking, 'commit 1 was announced');
