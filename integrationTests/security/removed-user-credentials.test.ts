@@ -213,10 +213,11 @@ suite('Stored user credential revocation', (ctx: ContextWithHarper) => {
 			);
 			strictEqual(JSON.parse(await expectStatus(admitted, 200)).username, credentials.username);
 			await expectStatus(await operation({ operation: 'user_info' }, session), 401);
+			await addUser('retired_session_user');
+			await expectStatus(await operation({ operation: 'user_info' }, session), 401);
 			const loggedOut = await operation({ operation: 'logout' }, session);
 			await expectStatus(loggedOut, 200);
 			strictEqual(loggedOut.headers.get('set-cookie'), null);
-			await addUser('retired_session_user');
 			await expectStatus(await operation({ operation: 'user_info' }, session), 401);
 		}
 	);
@@ -267,10 +268,7 @@ suite('Stored user credential revocation', (ctx: ContextWithHarper) => {
 					await addUser(retired);
 					await addUser(replacement);
 					const stale = await issueCookie(retired);
-					await waitFor(async () => (await rest('/Private/', stale)).username === retired, {
-						timeout: 5000,
-						message: 'expected the live session to authenticate on the application port',
-					});
+					strictEqual((await rest('/Private/', stale)).username, retired, 'login returns after its session is stored');
 					await expectStatus(await operation({ ...mutation, username: retired }, admin), 200);
 
 					const denied = await rest('/Private/', stale);
@@ -303,10 +301,7 @@ suite('Stored user credential revocation', (ctx: ContextWithHarper) => {
 			await addUser('audit_retained_cookie');
 			const referer = `${origin}/retained-cookie-audit`;
 			const stale = { ...(await issueCookie('audit_retained_cookie')), Referer: referer };
-			await waitFor(async () => (await rest('/Private/', stale)).username === 'audit_retained_cookie', {
-				timeout: 5000,
-				message: 'expected the live session to authenticate on the application port',
-			});
+			strictEqual((await rest('/Private/', stale)).username, 'audit_retained_cookie');
 			await expectStatus(await operation({ operation: 'drop_user', username: 'audit_retained_cookie' }, admin), 200);
 			for (let request = 0; request < 5; request++) strictEqual((await rest('/WhoAmI/', stale)).username, null);
 
