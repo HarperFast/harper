@@ -14,7 +14,8 @@ function releaseIfDue() {
 		return;
 	const due = pending;
 	pending = undefined;
-	// waiting for quiet keeps a baseline one too low from releasing before the last write's notification
+	// Notifications carry no commit identity, so a late setup notification can leave the baseline one too low; waiting
+	// for quiet covers that unless notifications run more than 20 ms late, and then only the waiter test can fail.
 	whenQuiet(due.database).then(() => {
 		const flag = new Int32Array(due.settled);
 		Atomics.store(flag, 0, due.error ? 2 : 1);
