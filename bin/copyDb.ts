@@ -63,9 +63,14 @@ export async function compactOnStart() {
 	>();
 	const databases = getDatabases();
 
-	// Consume the saved request before attempting compaction so a boot retry does not repeat it.
-	updateConfigValue(CONFIG_PARAMS.STORAGE_COMPACTONSTART, false);
-	updateConfigObject(CONFIG_PARAMS.STORAGE_COMPACTONSTART, false);
+	try {
+		// Consume the saved request before attempting compaction so a boot retry does not repeat it.
+		updateConfigValue(CONFIG_PARAMS.STORAGE_COMPACTONSTART, false);
+		updateConfigObject(CONFIG_PARAMS.STORAGE_COMPACTONSTART, false);
+	} catch (error) {
+		hdbLogger.warn('Skipping compaction because the startup flag could not be cleared', error);
+		return;
+	}
 
 	let sourceCloseFailed = false;
 	try {
@@ -149,19 +154,25 @@ export async function compactOnStart() {
 
 		let canReopenSources = !sourceCloseFailed;
 		for (const { dbPath, copyDest, backupDest, copyCreated, backedUp } of compactedDb.values()) {
+			if (copyCreated) {
+				try {
+					await remove(copyDest);
+				} catch (error) {
+					canReopenSources = false;
+					hdbLogger.error('Could not remove staged compaction file', copyDest, error);
+				}
+				await remove(copyDest + '-lock').catch((error) => hdbLogger.warn('Could not remove compaction lock', error));
+			}
 			try {
 				if (backedUp) {
 					console.error('Moving backup database', backupDest, 'back to', dbPath);
 					await move(backupDest, dbPath, { overwrite: true });
 				}
-				if (copyCreated) await remove(copyDest);
 				if (!existsSync(dbPath) || existsSync(copyDest)) canReopenSources = false;
 			} catch (error) {
 				canReopenSources = false;
-				hdbLogger.error('Could not restore source database after compaction', dbPath, error);
+				hdbLogger.error('Could not restore source database after compaction', dbPath, 'from', backupDest, error);
 			}
-			if (copyCreated)
-				await remove(copyDest + '-lock').catch((error) => hdbLogger.warn('Could not remove compaction lock', error));
 		}
 		if (!canReopenSources) throw err;
 		resetDatabases();
@@ -201,7 +212,7 @@ async function getTotalDBRecordCount(database: string) {
 		let total = 0;
 		let scanned = 0;
 		for (const table of Object.values(getDatabases()[database])) {
-			for (const { key, value } of table.primaryStore.getRange({ start: null, lazy: true })) {
+			for (const { key, value } of table.primaryStore.getRange({ start: null, lazy: true, snapshot: false })) {
 				if (typeof key !== 'symbol' && value != null) total++;
 				if (++scanned % 10_000 === 0) await yieldToEventLoop();
 			}
@@ -403,19 +414,20 @@ async function copyDbEnvironment(
 	const targetEnv = (loadNativePackage('lmdb') as typeof import('lmdb')).open(
 		new OpenEnvironmentObject(targetDatabasePath)
 	);
-	const targetDbisDb = targetEnv.openDB(INTERNAL_DBIS_NAME, catalogDbiOptions() as any);
-	(targetDbisDb as any).encoder.useVersions = false;
-	let written;
-	let observedWrite;
-	let writeFailure;
-	let outstandingWrites = 0;
-	// One cutoff for the whole copy so a long copy classifies every tombstone against the same instant
-	const tombstoneCutoff = Date.now() - auditRetention;
-	// we use a single transaction to get a snapshot, also we can't use snapshot: false on dupsort dbs
-	const transaction = sourceDbisDb.useReadTransaction();
-	// written after the data and audit log they describe, so an interrupted copy claims none of it
-	const symbolKeyedRows: { key: any; value: unknown }[] = [];
+	let transaction;
 	try {
+		const targetDbisDb = targetEnv.openDB(INTERNAL_DBIS_NAME, catalogDbiOptions() as any);
+		(targetDbisDb as any).encoder.useVersions = false;
+		let written;
+		let observedWrite;
+		let writeFailure;
+		let outstandingWrites = 0;
+		// One cutoff for the whole copy so a long copy classifies every tombstone against the same instant
+		const tombstoneCutoff = Date.now() - auditRetention;
+		// we use a single transaction to get a snapshot, also we can't use snapshot: false on dupsort dbs
+		transaction = sourceDbisDb.useReadTransaction();
+		// written after the data and audit log they describe, so an interrupted copy claims none of it
+		const symbolKeyedRows: { key: any; value: unknown }[] = [];
 		// lmdb-js's default start skips Symbol keys
 		for (const { key, value: attribute } of sourceDbisDb.getRange({ start: null, transaction })) {
 			if (catalogSymbolName(key) !== undefined) {
@@ -604,8 +616,11 @@ async function copyDbEnvironment(
 		await written;
 		console.log('copied database ' + sourceDatabase + ' to ' + targetDatabasePath);
 	} finally {
-		transaction.done();
-		await targetEnv.close();
+		try {
+			transaction?.done();
+		} finally {
+			await targetEnv.close();
+		}
 	}
 }
 

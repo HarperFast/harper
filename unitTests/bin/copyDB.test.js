@@ -165,11 +165,12 @@ describe('Test database copy and compact', () => {
 			database: 'copy-test',
 			attributes: [{ name: 'id', isPrimaryKey: true }],
 		});
-		const id = [false, 'source-only'];
-		await MissingFromCopy.put({ id });
+		let written;
+		for (let index = 0; index < 10_001; index++) written = MissingFromCopy.put({ id: [false, index] });
+		await written;
 		// The live catalog counts this table. The copy reads the on-disk catalog and omits it.
 		assert.ok(MissingFromCopy.dbisDB.removeSync('MissingFromCopy/'));
-		assert.ok(await MissingFromCopy.get(id));
+		assert.ok(await MissingFromCopy.get([false, 10_000]));
 		const { ino } = await fs.stat(test_db_path);
 
 		await copyDB.compactOnStart();
