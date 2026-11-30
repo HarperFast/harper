@@ -310,6 +310,7 @@ function gatedReaderIndex(auditStore, readinessId) {
 					},
 					async close() {
 						state.closes++;
+						return state.onClose?.(state.closes);
 					},
 				});
 			},
@@ -1700,6 +1701,46 @@ describe('FullTextQueryIndex', () => {
 			await index.close();
 		}
 	});
+
+	for (const cleanup of ['reject-once', 'cleanup-error'])
+		it(`tracks cleanup of a late native reader (${cleanup})`, async () => {
+			const auditStore = sharedStore();
+			const readinessId = `late-native-reader-${cleanup}`;
+			const { index, state } = gatedReaderIndex(auditStore, readinessId);
+			const cleanupError = new Error(`late-native-reader-cleanup-${cleanup}-${process.pid}`);
+			state.onClose = (attempt) => {
+				if (cleanup === 'reject-once' && attempt === 1) throw cleanupError;
+				if (cleanup === 'cleanup-error') return { cleanupError };
+			};
+			state.openGate = Promise.withResolvers();
+			const pending = index.search(
+				{
+					attribute: readinessId,
+					comparator: 'matches',
+					value: 'shoe',
+					fullTextQuery: { operator: 'boost', boost: 2, clause: { text: 'shoe', mode: 'any' } },
+				},
+				{},
+				{ minResults: 1 }
+			);
+			const rejected = assert.rejects(pending, (error) => error.statusCode === 503 && /closed/.test(error.message));
+			try {
+				await waitFor(() => state.opens === 1);
+				const closing = index.close();
+				state.openGate.resolve();
+				await Promise.all([closing, rejected]);
+				assert.strictEqual(state.closes, 1);
+				assert.strictEqual(state.searches, 0);
+				await index.close();
+				assert.strictEqual(state.closes, cleanup === 'reject-once' ? 2 : 1);
+				const fs = require('node:fs');
+				const { getLogFilePath } = require('#src/utility/logging/harper_logger');
+				await waitFor(() => fs.readFileSync(getLogFilePath(), 'utf8').includes(cleanupError.message));
+			} finally {
+				state.openGate.resolve();
+				await index.close();
+			}
+		});
 
 	for (const scoring of [false, true])
 		it(`reports unknown strict coverage before cold binding settles (scoring ${scoring})`, async () => {

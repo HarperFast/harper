@@ -112,6 +112,8 @@ type ReaderSlot = {
 	reloadFailures: number;
 };
 
+type ReaderRetirement = Pick<ReaderSlot, 'reader' | 'active' | 'retired' | 'closeOperation' | 'idleWaiters'>;
+
 type CandidateGate = {
 	complete: boolean;
 	maxReadsPerCandidate: number;
@@ -160,7 +162,7 @@ export class FullTextQueryIndex {
 	#readerSlot?: ReaderSlot;
 	#quietIdentity: DerivedIndexQuietIdentity;
 	#readerOperation?: Promise<ReaderSlot>;
-	#retiredReaderSlots = new Set<ReaderSlot>();
+	#retiredReaderSlots = new Set<ReaderRetirement>();
 	#maxSearchWindow?: number;
 	#maxFilteredRawPageSize?: number;
 	#maxAutocompleteResults?: number;
@@ -956,8 +958,11 @@ export class FullTextQueryIndex {
 					const binding = await this.#getBinding();
 					if (this.#closed) throw new ServerError('Full-text index is closed', 503);
 					reader = await binding.openNativeFullTextReader(this.#nativeOptions);
+					if (this.#closed) {
+						this.#retireReaderSlot({ reader, active: 0, retired: false });
+						throw new ServerError('Full-text index is closed', 503);
+					}
 					try {
-						if (this.#closed) throw new ServerError('Full-text index is closed', 503);
 						if (typeof reader.searchPage !== 'function')
 							throw new TypeError('@harperfast/fulltext/native reader does not support traversal');
 						publication = this.#decodeReaderPublication(reader);
@@ -1055,7 +1060,7 @@ export class FullTextQueryIndex {
 		}
 	}
 
-	#retireReaderSlot(slot: ReaderSlot): void {
+	#retireReaderSlot(slot: ReaderRetirement): void {
 		if (slot.retired) return;
 		slot.retired = true;
 		this.#retiredReaderSlots.add(slot);
@@ -1063,7 +1068,7 @@ export class FullTextQueryIndex {
 		if (slot.active === 0) this.#closeReaderSlot(slot).catch((error) => this.#warnReaderClose(error));
 	}
 
-	#closeReaderSlot(slot: ReaderSlot): Promise<void> {
+	#closeReaderSlot(slot: ReaderRetirement): Promise<void> {
 		if (!slot.closeOperation) {
 			const operation = Promise.resolve()
 				.then(() => {
@@ -1119,7 +1124,7 @@ export class FullTextQueryIndex {
 		for (const index of indexes) index.resume(this.#options.readinessId, ownerEpoch);
 	}
 
-	async #closeWhenIdle(slot: ReaderSlot): Promise<void> {
+	async #closeWhenIdle(slot: ReaderRetirement): Promise<void> {
 		if (slot.active > 0) await new Promise<void>((resolve) => (slot.idleWaiters ??= []).push(resolve));
 		await this.#closeReaderSlot(slot).catch((error) => this.#warnReaderClose(error));
 	}
