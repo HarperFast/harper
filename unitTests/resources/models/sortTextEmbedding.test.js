@@ -1852,35 +1852,40 @@ describe('Vector search by sort text on an @embed attribute', () => {
 			await assertClosed(seen);
 		});
 
-		for (const [ending, method, end] of [
-			['it answers a HEAD', 'HEAD', (response) => assert.equal(response.status ?? 200, 200)],
-			[
-				'its client disconnects after the first row',
-				'GET',
-				async (response) => {
-					await response.body[Symbol.asyncIterator]().next();
-					response.body.destroy();
-				},
-			],
+		const rowStrings = (rows) => ({
+			async *[Symbol.asyncIterator]() {
+				for await (const row of rows) yield JSON.stringify(row);
+			},
+		});
+		for (const [format, serializeStream] of [
+			['an async iterable', rowStrings],
+			['a Web stream', (rows) => ReadableStream.from(rowStrings(rows))],
+			['a promise of an async iterable', (rows) => Promise.resolve(rowStrings(rows))],
 		])
-			it(`closes both when ${ending} in a format whose body is not a stream`, async () => {
-				const { contentTypes } = require('#src/server/serverHelpers/contentTypes');
-				const type = 'application/x-sort-text-rows';
-				contentTypes.set(type, {
-					serializeStream: (rows) => ({
-						async *[Symbol.asyncIterator]() {
-							for await (const row of rows) yield JSON.stringify(row);
-						},
-					}),
+			for (const [ending, method, end] of [
+				['it answers a HEAD', 'HEAD', (response) => assert.equal(response.status ?? 200, 200)],
+				[
+					'its client disconnects after the first row',
+					'GET',
+					async (response) => {
+						const body = await response.body;
+						await body[Symbol.asyncIterator]().next();
+						body.destroy();
+					},
+				],
+			])
+				it(`closes both when ${ending} in a format whose body is ${format}`, async () => {
+					const { contentTypes } = require('#src/server/serverHelpers/contentTypes');
+					const type = 'application/x-sort-text-rows';
+					contentTypes.set(type, { serializeStream });
+					try {
+						const { seen, request } = concatenating();
+						await end(await request(method, '/SortTextEmbedDoc/', undefined, { accept: type }));
+						await assertClosed(seen);
+					} finally {
+						contentTypes.delete(type);
+					}
 				});
-				try {
-					const { seen, request } = concatenating();
-					await end(await request(method, '/SortTextEmbedDoc/', undefined, { accept: type }));
-					await assertClosed(seen);
-				} finally {
-					contentTypes.delete(type);
-				}
-			});
 
 		it('closes both when its client disconnects after the first chunk', async () => {
 			const { seen, request } = concatenating();
@@ -1904,6 +1909,34 @@ describe('Vector search by sort text on an @embed attribute', () => {
 			);
 			assert.equal(response.statusCode ?? response.status, 406);
 			await assertClosed(seen);
+		});
+
+		it('does not open an operand again after the response read it to its end', async () => {
+			let opened = 0;
+			const counted = {
+				[Symbol.asyncIterator]() {
+					opened++;
+					return (function* () {
+						yield { id: 'counted' };
+					})();
+				},
+			};
+			const { seen, request } = concatenating((joined) => joined.concat(counted));
+			const response = await request('GET', '/SortTextEmbedDoc/', undefined, { accept: 'application/x-ndjson' });
+			assert.match(await bodyOf(response), /counted/);
+			await assertClosed(seen);
+			await new Promise((resolve) => setImmediate(resolve));
+			assert.equal(opened, 1);
+		});
+
+		it('closes an operand of a nested concatenation once, though both concatenations are released', () => {
+			let closes = 0;
+			const tail = Object.assign([], { onDone: () => closes++ });
+			const inner = Doc.search({ sort: { attribute: 'embedding', text: 'red fruit' } }, {}).concat(tail);
+			const outer = inner.concat(Doc.search({ sort: { attribute: 'embedding', text: 'orchard fruit' } }, {}));
+			releaseSearchOpening(searchOpening(inner));
+			releaseSearchOpening(searchOpening(outer));
+			assert.equal(closes, 1);
 		});
 
 		it('closes each search once, though the response ends more than one way', async () => {

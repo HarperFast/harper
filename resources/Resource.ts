@@ -59,9 +59,10 @@ export function searchOpening(result: any): (Promise<unknown> & { release?: () =
 	);
 }
 
-export function releaseSearchOpening(opening: any): void {
+/** `readToEnd`: the consumer read the result to its end, so a cursor it opened has already closed. */
+export function releaseSearchOpening(opening: any, readToEnd?: boolean): void {
 	try {
-		opening.release?.()?.then?.(null, logReleaseFailure);
+		opening.release?.(readToEnd)?.then?.(null, logReleaseFailure);
 	} catch (error) {
 		logReleaseFailure(error);
 	}
