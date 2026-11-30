@@ -253,14 +253,17 @@ describe('Crash replay over rows that already hold the replayed writes', () => {
 		const { Table } = auditedTable();
 		const short = ['pair', 1];
 		const long = ['pair', 1, null];
+		const notANumber = ['pair', NaN];
 		await transaction({}, async () => {
 			await Table.put(short, { name: 'short', count: 1 });
 			await Table.put(long, { name: 'long', count: 1 });
+			await Table.put(notANumber, { name: 'nan', count: 1 });
 		});
 		const key = Table.primaryStore.getEntry(long).localTime;
 		// a decoded trailing null reads back as '', so compare element counts
 		assert.equal(Table.auditStore.getSync(key, Table.tableId, long, 0, true)?.recordId.length, 3);
 		assert.equal(Table.auditStore.getSync(key, Table.tableId, short, 0, true)?.recordId.length, 2);
+		assert.ok(Number.isNaN(Table.auditStore.getSync(key, Table.tableId, notANumber, 0, true)?.recordId[1]));
 	});
 
 	it('does not take a row version for the log key of a different write', async () => {
