@@ -6,6 +6,7 @@ import {
 } from '@harperfast/rocksdb-js';
 import { isReservedForLocalAppend } from './originClosedFloor.ts';
 import { ExtendedIterable } from '@harperfast/extended-iterable';
+import { compareKeys } from 'ordered-binary';
 import { exportIdMapping, getIdOfRemoteNode, getNodeNameForId } from './nodeIdMapping.ts';
 import { Decoder, readAuditEntry, ENTRY_DATAVIEW, type AuditRecord, createAuditEntry } from './auditStore.ts';
 import { HAS_STRUCTURE_UPDATE } from './RecordEncoder.ts';
@@ -261,7 +262,12 @@ export class RocksTransactionLogStore extends EventEmitter {
 				readUncommitted: followingCommittedRef,
 			})) {
 				if (entry.txnLogKey !== key) return; // no longer in this transaction
-				if (entry.recordId === recordId && entry.tableId === tableId && (!sharedLog || entry.nodeId === nodeId)) {
+				if (
+					entry.tableId === tableId &&
+					(entry.recordId === recordId ||
+						(typeof recordId === 'object' && recordId !== null && compareKeys(entry.recordId, recordId) === 0)) &&
+					(!sharedLog || entry.nodeId === nodeId)
+				) {
 					return entry;
 				}
 			}

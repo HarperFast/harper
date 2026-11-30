@@ -5,6 +5,7 @@ const assert = require('node:assert');
 const { table, databases } = require('#src/resources/databases');
 const { replayLogs } = require('#src/resources/replayLogs');
 const { VERSION_REUSED } = require('#src/resources/RecordEncoder');
+const { INVALIDATED } = require('#src/resources/Table');
 const { asBinary } = require('#src/resources/asBinary');
 const { transaction } = require('#src/resources/transaction');
 const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
@@ -17,8 +18,6 @@ const { supportsPublishedFullTextBinding } = require('./fullTextNativePlatform')
 const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 const DAY = 86400 * 1000;
 
-// Crash replay starts at the transaction log's recorded flush position, which can trail what the
-// store already holds. Replaying a write the committed row already holds must leave the row as it was.
 describe('Crash replay over rows that already hold the replayed writes', () => {
 	let tables = 0;
 	function auditedTable() {
@@ -138,7 +137,66 @@ describe('Crash replay over rows that already hold the replayed writes', () => {
 			{ version: now + DAY, nodeId: origin }
 		);
 		await applyUpdate(Table, 'resequenced', { name: 'older' }, { version: now + DAY - 1000, nodeId: origin });
+		const second = getIdOfRemoteNode('replay-held-second', Table.auditStore);
+		const folded = now + 2 * DAY;
+		await applyUpdate(
+			Table,
+			'folded',
+			{ id: 'folded', name: 'put', count: 1 },
+			{
+				version: folded,
+				nodeId: origin,
+				fullUpdate: true,
+			}
+		);
+		await applyUpdate(Table, 'folded', { name: 'patched' }, { version: folded + 3000, nodeId: origin });
+		await applyUpdate(
+			Table,
+			'folded',
+			{ count: { __op__: 'add', value: 1 } },
+			{ version: folded + 1000, nodeId: origin }
+		);
+		await applyUpdate(Table, 'folded', { name: 'last' }, { version: folded + 4000, nodeId: origin });
+		// two origins' increments at one version, each logged under its own key
+		const tied = now + 3 * DAY;
+		await applyUpdate(
+			Table,
+			'tied',
+			{ id: 'tied', name: 'tied', count: 1 },
+			{
+				version: tied - 5000,
+				nodeId: origin,
+				fullUpdate: true,
+			}
+		);
+		await applyUpdate(
+			Table,
+			'tied',
+			{ count: { __op__: 'add', value: 1 } },
+			{
+				version: tied,
+				logKey: tied + 100,
+				nodeId: origin,
+			}
+		);
+		await applyUpdate(
+			Table,
+			'tied',
+			{ count: { __op__: 'add', value: 1 } },
+			{
+				version: tied,
+				logKey: tied + 200,
+				nodeId: second,
+			}
+		);
+		const composite = ['composite', 1];
+		await Table.put(composite, { name: 'composite', count: 1 });
+		await Table.patch(composite, { count: { __op__: 'add', value: 1 } });
+		await Table.patch(composite, { name: 'last' });
 		const ids = [
+			composite,
+			'folded',
+			'tied',
 			'put',
 			'patched',
 			'added',
@@ -155,6 +213,13 @@ describe('Crash replay over rows that already hold the replayed writes', () => {
 		];
 		const before = Object.fromEntries(ids.map((id) => [id, stored(Table, id)]));
 		assert.equal(before.added.value.count, 2);
+		assert.equal(before.folded.value.count, 2);
+		assert.equal(before.tied.value.count, 3);
+		assert.equal(before[composite].value.count, 2);
+		assert.ok(
+			!before.folded.additionalAuditRefs?.some((ref) => ref.version === folded + 1000),
+			'premise: a later write moved the folded increment off the row'
+		);
 		for (const id of ['put', 'patched', 'added', 'published'])
 			assert.equal(before[id].metadataFlags & VERSION_REUSED, 0, `premise: ${id} is not resequenced`);
 		assert.ok(before.resequenced.metadataFlags & VERSION_REUSED, 'premise: a genuine resequence reuses its version');
@@ -163,6 +228,85 @@ describe('Crash replay over rows that already hold the replayed writes', () => {
 		await replay();
 
 		for (const id of ids) assert.deepStrictEqual(stored(Table, id), before[id], id);
+
+		// a completed replay keeps its lock for the process; a second crash would replay the same log again
+		Table.primaryStore.rootStore.unlock('replayLogs');
+		await replay();
+
+		for (const id of ids) assert.deepStrictEqual(stored(Table, id), before[id], id);
+	});
+
+	it('does not take a row version for the log key of a different write', async () => {
+		const { Table, replay } = auditedTable();
+		const origin = getIdOfRemoteNode('replay-held-origin', Table.auditStore);
+		const base = Date.now() + DAY;
+		await applyUpdate(
+			Table,
+			'split',
+			{ id: 'split', name: 'put', count: 1 },
+			{
+				version: base,
+				nodeId: origin,
+				fullUpdate: true,
+			}
+		);
+		await applyUpdate(Table, 'split', { name: 'head' }, { version: base + 2000, logKey: base + 3000, nodeId: origin });
+		assert.ok(
+			Table.primaryStore.getEntry('split').additionalAuditRefs?.some((ref) => ref.version === base + 3000),
+			'premise: the head names its own log key in a ref'
+		);
+		const beforeLost = Table.primaryStore.getBinarySync('split');
+		// logged under the key that equals the head's version
+		await applyUpdate(
+			Table,
+			'split',
+			{ count: { __op__: 'add', value: 1 } },
+			{
+				version: base + 1000,
+				logKey: base + 2000,
+				nodeId: origin,
+			}
+		);
+		const expected = stored(Table, 'split').value;
+		assert.equal(expected.count, 2);
+		Table.primaryStore.putSync('split', asBinary(beforeLost));
+
+		await replay();
+
+		assert.deepStrictEqual(stored(Table, 'split').value, expected);
+	});
+
+	it('restores a full put over an owner stub that carries its identity', async () => {
+		const { Table, replay } = auditedTable();
+		const origin = getIdOfRemoteNode('replay-held-origin', Table.auditStore);
+		const version = Date.now() + DAY;
+		// a base copy stores the stub with no audit entry
+		await fromOrigin(
+			Table,
+			'owned',
+			(resource) => resource._writeInvalidate('owned', { id: 'owned' }, { nodeId: origin, version, isCopyApply: true }),
+			version
+		);
+		const stub = Table.primaryStore.getBinarySync('owned');
+		await applyUpdate(
+			Table,
+			'owned',
+			{ id: 'owned', name: 'body', count: 1 },
+			{
+				version,
+				nodeId: origin,
+				fullUpdate: true,
+			}
+		);
+		assert.equal(Table.primaryStore.getEntry('owned').value?.name, 'body', 'premise: the put filled the stub');
+		Table.primaryStore.putSync('owned', asBinary(stub));
+		assert.ok(Table.primaryStore.getEntry('owned').metadataFlags & INVALIDATED, 'premise: the stub is back');
+
+		await replay();
+
+		const after = Table.primaryStore.getEntry('owned');
+		assert.equal(after.value?.name, 'body');
+		assert.equal(after.metadataFlags & INVALIDATED, 0);
 	});
 
 	it('still applies what the row lost', async () => {
@@ -215,6 +359,7 @@ describe('Full-text search after crash replay over rows the store already holds'
 		if (Product) Product.derivedIndexRuntime = undefined;
 		if (runtime) await runtime.close();
 		setFullTextNativeBindingForTests(undefined);
+		setMainIsWorker(false);
 	});
 
 	it('keeps returning the replayed records', async () => {
