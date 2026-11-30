@@ -91,9 +91,11 @@ function elicitationUrlProblem(value: unknown): string | undefined {
 	// `https:host` parses, but a client that resolves the raw string can read it as a relative path
 	const authority = url.protocol.length + 2;
 	if (value.slice(url.protocol.length, authority) !== '//' || value[authority] === '/') return required;
-	// the raw host must already be canonical (`127.1` and `%2E` parse, but another client may read them otherwise)
-	if (value.slice(authority, authority + url.host.length).toLowerCase() !== url.host)
-		return 'must spell its host in canonical form';
+	// the raw authority must be the canonical host (`127.1`, `%2E`, `127.0.0.1.` and `:0443` parse, but another client
+	// may read them otherwise)
+	let authorityEnd = authority;
+	while (authorityEnd < value.length && !'/?#'.includes(value[authorityEnd])) authorityEnd++;
+	if (value.slice(authority, authorityEnd).toLowerCase() !== url.host) return 'must spell its host in canonical form';
 	return undefined;
 }
 
