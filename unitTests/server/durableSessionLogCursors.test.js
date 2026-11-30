@@ -348,6 +348,36 @@ describe('MQTT durable sessions with a position per transaction log (harper#3790
 		await end(second);
 	});
 
+	it('holds an uncertified start below an unacknowledged delivery while positions cannot be read', async () => {
+		const { T, name } = topicTable();
+		await T.put('seed', { value: 0 });
+		const clientId = `unread-${name}`;
+		// the late key, 50 ms below the start, stays above the seed's
+		await sleep(100);
+		const peer = getIdOfRemoteNode(`peer-${name}`, T.auditStore);
+		// a range that already recorded a failed read reports no positions and certifies nothing
+		const attach = await T.subscribe({ omitCurrent: true });
+		T.auditStore.subscriptionLogRange.failedLogs.add('unreadable');
+		const first = await connect(clientId);
+		let lateKey;
+		try {
+			await first.session.addSubscription({ topic: `${name}/#`, qos: 1, rh: 2 }, true);
+			lateKey = (await stored(clientId)).subscriptions[0].startTime - 50;
+			await applyFromOrigin(T, peer, lateKey, 'late');
+			await waitFor(() => values(first.received).includes('late'));
+			await end(first);
+		} finally {
+			T.auditStore.subscriptionLogRange.failedLogs.delete('unreadable');
+			attach.end();
+		}
+		const entry = (await stored(clientId)).subscriptions[0];
+		assert.strictEqual(entry.cursors, undefined);
+		assert.ok(entry.startTime < lateKey, 'the start is held below the delivery');
+		const second = await resumed(T, clientId);
+		assert.deepStrictEqual(values(second.received), ['late', 'after']);
+		await end(second);
+	});
+
 	it('sends again an unacknowledged late delivery that a received key range saved with it covers', async () => {
 		const { T, topic, clientId, peer, lateKey, first } = await savedSession(1, { disconnect: false });
 		// as left by acknowledgements compacted above the position before the late delivery held it there
