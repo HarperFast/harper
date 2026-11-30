@@ -92,13 +92,17 @@ export async function acquireMembershipFence(timeoutMs = MEMBERSHIP_DRAIN_TIMEOU
 export function listReplicationPeers({ routesOnly = false }: { routesOnly?: boolean } = {}): string[] {
 	const peers: string[] = [];
 	const known = new Set<string>();
+	const addAliases = (label: unknown) => {
+		if (typeof label === 'string') for (const alias of peerAliases(label)) known.add(alias);
+	};
 	if (!routesOnly) {
 		const thisNode = getThisNodeName();
-		known.add(thisNode);
+		addAliases(thisNode);
 		forEachNodeRow((key, value) => {
 			if (value != null) {
-				known.add(String(key));
-				if (typeof (value as any).host === 'string') known.add((value as any).host);
+				addAliases(String(key));
+				addAliases((value as any).host);
+				addAliases((value as any).url);
 				if (key !== thisNode) peers.push(String(key));
 			}
 		});
@@ -108,13 +112,23 @@ export function listReplicationPeers({ routesOnly = false }: { routesOnly?: bool
 		for (const route of routes) {
 			const label = typeof route === 'string' ? route : (route?.hostname ?? route?.host ?? route?.url);
 			if (label == null) peers.push('a configured route');
-			else if (!known.has(label)) {
-				known.add(label);
+			else if (!peerAliases(String(label)).some((alias) => known.has(alias))) {
+				addAliases(String(label));
 				peers.push(`route ${label}`);
 			}
 		}
 	}
 	return peers;
+}
+
+/** A node row or route can name the same peer by its key, a URL, or `host:port`. */
+function peerAliases(label: string): string[] {
+	try {
+		const url = new URL(label.includes('//') ? label : `ws://${label}`);
+		return [label, url.hostname, url.host];
+	} catch {
+		return [label];
+	}
 }
 
 /**

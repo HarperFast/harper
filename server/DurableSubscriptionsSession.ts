@@ -142,6 +142,7 @@ async function settleOrphan(id: string | [string, string], publish: boolean, sto
 	// Every connection writes a key of its own, so once a process has gone, only holders of this lock
 	// write its rows: a plain delete cannot remove a replacement.
 	try {
+		if (stopping?.()) return false;
 		const row = await wills.get(id, {});
 		if (!row || stopping?.() || row.processIncarnation === processIncarnation) return false;
 		if (publish) await replayLastWill(row, stopping);
@@ -1099,7 +1100,6 @@ class SubscriptionsSession {
 			await getLastWill().delete(willId, {});
 		}
 	}
-	/** The shutdown drain passes `confirmations`: the number of peers that must have the will before it resolves. */
 	async publishWill(willId: [string, string], confirmations?: number, signal?: AbortSignal) {
 		const will = await getLastWill().get(willId, {});
 		if (signal?.aborted) return false;
@@ -1115,7 +1115,7 @@ class SubscriptionsSession {
 				return context;
 			};
 			if (confirmations === undefined) await publishMessage(will, will.data, contextFor());
-			else await publishShutdownWill(will, contextFor, confirmations);
+			else await publishShutdownWill(will, contextFor, confirmations, signal);
 		}
 		return true;
 	}
@@ -1145,14 +1145,20 @@ async function publishStoredWill(message: any, data: any, context: any) {
 	}
 }
 
-async function publishShutdownWill(will: any, contextFor: (confirmations: number) => any, confirmations: number) {
+async function publishShutdownWill(
+	will: any,
+	contextFor: (confirmations: number) => any,
+	confirmations: number,
+	signal?: AbortSignal
+) {
 	try {
 		await publishStoredWill(will, will.data, contextFor(confirmations));
 	} catch (error) {
 		// Only the peers' acknowledgement failed: the will is already published here.
 		if (error?.replicationUnconfirmed) return warn('MQTT will published without replication confirmation', error);
-		// Replication refuses, before committing, a count above the peers this topic's database replicates to.
-		if (!confirmations || error?.statusCode !== 400) throw error;
+		// Replication refuses, before committing, a count above the peers that hold this topic's records.
+		if (!confirmations || error?.statusCode !== 400 || signal?.aborted) throw error;
+		warn('Publishing an MQTT will without replication confirmation', error);
 		await publishStoredWill(will, will.data, contextFor(0));
 	}
 }

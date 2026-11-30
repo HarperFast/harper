@@ -182,6 +182,25 @@ describe('MQTT will replay at startup', function () {
 			assert.strictEqual((await T.get('fewer-peers')).value, 4);
 			await session.deleteShutdownWill(session.willId);
 		});
+
+		it('does not retry a refused shutdown will once the drain deadline has passed', async () => {
+			const { T, name } = topicTable();
+			const session = await connectWithWill(name, 'refused-at-deadline', 5);
+			const stop = new AbortController();
+			let attempts = 0;
+			replicationConfirmation(
+				() => Promise.resolve(),
+				() => {
+					attempts++;
+					stop.abort();
+					throw new ClientError('Cannot confirm replication to more nodes than this database has');
+				}
+			);
+			await assert.rejects(session.publishWill(session.willId, 2, stop.signal), { statusCode: 400 });
+			assert.strictEqual(attempts, 1);
+			assert.equal(await T.get('refused-at-deadline'), null);
+			await session.deleteShutdownWill(session.willId);
+		});
 	});
 
 	it('keeps the shutdown publisher in charge if the client drops during its will delay', async () => {
@@ -220,18 +239,28 @@ describe('MQTT will replay at startup', function () {
 			});
 		const name = 'will-confirmation-peer';
 		const host = 'will-peer.example:9932';
+		const urlNode = 'will-url-peer';
 		const previous = env.get('replication_routes');
 		try {
 			await nodes.put({ name, host });
-			env.setProperty('replication_routes', [name, host, host, 'second-peer', 'second-peer']);
+			await nodes.put({ name: urlNode, url: 'wss://will-url-peer.example:9933' });
+			env.setProperty('replication_routes', [
+				name,
+				host,
+				host,
+				'wss://will-url-peer.example:9933',
+				{ hostname: 'will-url-peer.example', port: 9933 },
+				'second-peer',
+				'second-peer',
+			]);
 			const peers = listReplicationPeers();
-			assert(peers.includes(name));
-			assert(peers.includes('route second-peer'));
-			assert(!peers.includes('route ' + name));
-			assert(!peers.includes('route ' + host));
-			assert.strictEqual(peers.filter((peer) => peer === 'route second-peer').length, 1);
+			assert.deepStrictEqual(
+				peers.filter((peer) => peer.includes('will-') || peer.includes('second-peer')).sort(),
+				['route second-peer', name, urlNode].sort()
+			);
 		} finally {
 			await nodes.delete(name);
+			await nodes.delete(urlNode);
 			env.setProperty('replication_routes', previous);
 		}
 	});
