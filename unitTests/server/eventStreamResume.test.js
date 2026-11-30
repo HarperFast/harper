@@ -13,6 +13,8 @@ const { setOriginCaptureIntervalForTests } = require('#src/resources/transaction
 const { membersDigest, writeCopyBounds } = require('#src/resources/subscriptionCheckpoint');
 const { setMainIsWorker } = require('#js/server/threads/manageThreads');
 const { handleApplication } = require('#src/server/REST');
+const env = require('#src/utility/environment/environmentManager');
+const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 const { Headers } = require('#src/server/serverHelpers/Headers');
 const { setEventStreamCheckpointIntervalForTests } = require('#src/server/serverHelpers/eventStreamResume');
 const { IterableEventQueue } = require('#src/resources/IterableEventQueue');
@@ -902,22 +904,35 @@ describe('Table event stream resume (harper#515)', function () {
 			for (const value of ['a', 'b', 'c', 'd']) assert.match(stream.frameOf(value).id, PORTABLE_ID, value);
 		});
 
-		it('keeps generation-bound ids for a table that does not replicate', async () => {
-			const name = `EventStreamLocal${++sequence}`;
-			const T = table({
-				table: name,
-				database: `event_stream_${name}`,
-				audit: true,
-				replicate: false,
-				attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'value' }],
-			});
-			const stream = await connect(positions, servedBoth(T));
-			await T.put('a', { value: 'a' });
-			await waitFor(() => stream.frameOf('a'));
-			const id = stream.frameOf('a').id;
-			if (isRocksDB) assert.match(id, /^\d+(\.\d+)?@[0-9a-f]{32}\.[0-9a-f]{16}$/);
-			else assert.match(id, PORTABLE_ID);
-			stream.close();
+		it('keeps generation-bound ids for a table the cluster does not replicate', async () => {
+			const localTable = (options) => {
+				const name = `EventStreamLocal${++sequence}`;
+				return table({
+					table: name,
+					database: `event_stream_${name}`,
+					audit: true,
+					attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'value' }],
+					...options,
+				});
+			};
+			const configured = env.get(CONFIG_PARAMS.REPLICATION_DATABASES);
+			try {
+				for (const [T, databases] of [
+					[localTable({ replicate: false }), undefined],
+					[localTable(), ['another_database']],
+				]) {
+					env.setProperty(CONFIG_PARAMS.REPLICATION_DATABASES, databases);
+					const stream = await connect(positions, servedBoth(T));
+					await T.put('a', { value: 'a' });
+					await waitFor(() => stream.frameOf('a'));
+					const id = stream.frameOf('a').id;
+					if (isRocksDB) assert.match(id, /^\d+(\.\d+)?@[0-9a-f]{32}\.[0-9a-f]{16}$/, T.databaseName);
+					else assert.match(id, PORTABLE_ID);
+					stream.close();
+				}
+			} finally {
+				env.setProperty(CONFIG_PARAMS.REPLICATION_DATABASES, configured);
+			}
 		});
 
 		it('resumes a position on a node with another database generation, and refuses it on a checkpoint stream', async () => {
