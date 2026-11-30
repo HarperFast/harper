@@ -998,7 +998,6 @@ describe('Vector search by sort text on an @embed attribute', () => {
 					.concat(Doc.search({ sort: { attribute: 'embedding', text: 'yellow fruit' }, select }, context));
 				await waitFor(() => firstAnswered);
 				await noSnapshot('the first search opened before anyone awaited the concatenation');
-				// as REST does, after the first model answered
 				const opening = Promise.resolve(searchOpening(joined));
 				await noSnapshot('the first search opened while the second model was still running');
 				secondModel.resolve();
@@ -1810,6 +1809,91 @@ describe('Vector search by sort text on an @embed attribute', () => {
 			assert.deepEqual(byText, byTarget);
 			// RocksDB reads a scope's own staged writes; LMDB does not
 			if (process.env.HARPER_STORAGE_ENGINE !== 'lmdb') assert.deepEqual(byText, [{ id: 11 }]);
+		});
+	});
+
+	describe('a REST response that ends before reading each text search it concatenates', () => {
+		function concatenating(shape = (joined) => joined) {
+			const seen = { closed: [] };
+			class TwoTextSearches extends Doc {
+				static loadAsInstance = false;
+				get(target) {
+					seen.transaction = this.getContext().transaction;
+					const [first, second] = ['red fruit', 'orchard fruit'].map((text) => {
+						const results = super.search({ ...target, sort: { attribute: 'embedding', text } });
+						const close = results.onDone;
+						results.onDone = function () {
+							seen.closed.push(text);
+							return close.call(this);
+						};
+						return results;
+					});
+					return shape(first.concat(second));
+				}
+			}
+			return { seen, request: rest([TwoTextSearches]) };
+		}
+		async function assertClosed(seen) {
+			await waitFor(() => seen.closed.length === 2, { message: () => `closed only ${seen.closed}` });
+			if (!observesSnapshot) return;
+			await waitFor(
+				() => {
+					for (let link = seen.transaction; link; link = link.next) if (link.readTxnsUsed) return false;
+					return true;
+				},
+				{ message: 'a read snapshot is still held' }
+			);
+		}
+
+		it('closes both when it answers a HEAD', async () => {
+			const { seen, request } = concatenating();
+			const response = await request('HEAD', '/SortTextEmbedDoc/', undefined, { accept: 'application/json' });
+			assert.equal(response.status ?? 200, 200);
+			await assertClosed(seen);
+		});
+
+		it('closes both when it answers a HEAD in a format whose body is not a stream', async () => {
+			const { contentTypes } = require('#src/server/serverHelpers/contentTypes');
+			const type = 'application/x-sort-text-rows';
+			contentTypes.set(type, {
+				serializeStream: (rows) => ({
+					async *[Symbol.asyncIterator]() {
+						for await (const row of rows) yield JSON.stringify(row);
+					},
+				}),
+			});
+			try {
+				const { seen, request } = concatenating();
+				const response = await request('HEAD', '/SortTextEmbedDoc/', undefined, { accept: type });
+				assert.equal(response.status ?? 200, 200);
+				await assertClosed(seen);
+			} finally {
+				contentTypes.delete(type);
+			}
+		});
+
+		it('closes both when its client disconnects after the first chunk', async () => {
+			const { seen, request } = concatenating();
+			const response = await request('GET', '/SortTextEmbedDoc/', undefined, { accept: 'application/x-ndjson' });
+			await response.body[Symbol.asyncIterator]().next();
+			response.body.destroy();
+			await assertClosed(seen);
+		});
+
+		it('closes both when it reads a slice of the concatenation to its end', async () => {
+			const { seen, request } = concatenating((joined) => joined.slice(0, 1));
+			const response = await request('GET', '/SortTextEmbedDoc/', undefined, { accept: 'application/x-ndjson' });
+			assert.equal((await bodyOf(response)).trim().split('\n').length, 1);
+			await assertClosed(seen);
+		});
+
+		it('closes both when it fails before serializing them', async () => {
+			const { seen, request } = concatenating();
+			const response = await request('GET', '/SortTextEmbedDoc/', undefined, { accept: 'application/x-unknown' }).catch(
+				(error) => error
+			);
+			assert.equal(response.statusCode ?? response.status, 406);
+			await assertClosed(seen);
 		});
 	});
 
