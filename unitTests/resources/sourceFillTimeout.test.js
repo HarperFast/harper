@@ -167,8 +167,17 @@ describe('Source fill timeout', function () {
 		pendingCalls[1].resolve({ id: 'revalidated', name: 'second fill' });
 		assert.equal((await second).name, 'second fill');
 		await waitFor(() => TimeoutTable.primaryStore.getEntry('revalidated')?.value?.name === 'second fill');
-		pendingCalls[0].resolve(undefined);
-		await delay(50);
+		const traces = [];
+		const originalTrace = logger.trace;
+		logger.trace = (...args) => traces.push(String(args[0]));
+		try {
+			pendingCalls[0].resolve(undefined);
+			await waitFor(() =>
+				traces.some((trace) => trace.startsWith('Discarding resolved record from source with id: revalidated'))
+			);
+		} finally {
+			logger.trace = originalTrace;
+		}
 		await TimeoutTable.primaryStore.committed;
 		assert.equal(TimeoutTable.primaryStore.getEntry('revalidated')?.value?.name, 'second fill');
 	});
@@ -309,6 +318,23 @@ describe('Source fill timeout', function () {
 			assert.equal(sourceCalls, 0, 'the read started no fill of its own');
 			assert.ok(at - started < 2 * TIMEOUT, `failed after ${at - started}ms`);
 		} finally {
+			otherThread.close();
+		}
+	});
+
+	it('stops waiting at its timeout while another thread still holds the record', async function () {
+		if (isLmdb) this.skip();
+		const otherThread = new RocksDatabase(TimeoutTable.primaryStore.rootStore.path).open();
+		try {
+			assert.equal(otherThread.tryLock('held-elsewhere'), true);
+			const started = performance.now();
+			const { reason, at } = await settled(read('held-elsewhere'));
+			assert.equal(reason?.statusCode, 504);
+			assert.ok(at - started < TIMEOUT + 200, `failed after ${at - started}ms`);
+			assert.equal(otherThread.hasLock('held-elsewhere'), true, 'the other thread still holds the record');
+			assert.equal(sourceCalls, 0);
+		} finally {
+			otherThread.unlock('held-elsewhere');
 			otherThread.close();
 		}
 	});
