@@ -451,6 +451,7 @@ const EVICTION_BATCH_SIZE = 100;
 const COMMITTED_READ = { uncachedRead: true };
 const UNRESOLVED = Symbol('unresolved');
 const DROPPED_SOURCE_CALL = Symbol('droppedSourceCall');
+const callFunction = Function.prototype.call;
 // when an opted-out fill failed with each error: a fill running then (its source read that table) keeps it unshared
 const unsharedFailures = new WeakMap<object, number>();
 // the fill that gave each failure its record context; an outer fill (another table's, or one started earlier) adds
@@ -2488,7 +2489,7 @@ export function makeTable(options): TableResourceClass {
 	let sourceLoad: any; // if a source has a load function (replicator), record it here
 	let hasSourceGet: any;
 	let sourceFills: Map<unknown, SourceFill> | undefined;
-	// keyed by source: sibling subclasses of a table can each register their own
+	// keyed by source object: sibling subclasses can each register their own, and classes sharing one object share its timeout
 	const sourceTimeouts = new WeakMap<object, number>();
 	let primaryKeyAttribute: Attribute | undefined;
 	let lastEvictionCompletion: Promise<void> = Promise.resolve();
@@ -3457,7 +3458,7 @@ export function makeTable(options): TableResourceClass {
 				if (this.source) {
 					if (this.source.name === source.name) {
 						// if we are adding a source that is already set, we don't add it again
-						if (options?.timeout !== undefined) sourceTimeouts.set(source, timeoutMs);
+						if (options?.timeout !== undefined) sourceTimeouts.set(this.source, timeoutMs);
 						return;
 					}
 					throw new Error('Can not have multiple sources');
@@ -13332,7 +13333,7 @@ export function makeTable(options): TableResourceClass {
 			if (source && source.get && (!source.get.reliesOnPrototype || source.prototype.get)) {
 				const available = source.available;
 				if (available) {
-					const allowed = Reflect.apply(available, source, [existingEntry]) !== false;
+					const allowed = callFunction.call(available, source, existingEntry) !== false;
 					if (fill.deadline !== undefined && performance.now() >= fill.deadline) throw DROPPED_SOURCE_CALL;
 					if (!allowed) return;
 				}
@@ -15912,7 +15913,10 @@ export function makeTable(options): TableResourceClass {
 						timer = setTimeout(recheck, recheckDelay(waitUntil, now));
 					else resolve();
 				};
-				timer = setTimeout(recheck, recheckDelay(waitUntil, waitStart));
+				timer = setTimeout(
+					recheck,
+					recheckDelay(waitUntil, waitingSince === undefined ? waitStart : performance.now())
+				);
 			});
 			clearTimeout(timer);
 			if (heldFill) heldFill.waiters--;
@@ -15962,8 +15966,13 @@ export function makeTable(options): TableResourceClass {
 			}
 		}
 		// lock acquired — this request will actually load from source
-		const deadline = sourceTimeouts.get(source) ?? DEFAULT_SOURCE_TIMEOUT;
+		const sourceTimeout = sourceTimeouts.get(source) ?? DEFAULT_SOURCE_TIMEOUT;
 		const start = performance.now();
+		// a request that waited on a fill it could not share has only the rest of its budget left
+		const deadline =
+			sourceTimeout && waitingSince !== undefined && waitBudget
+				? Math.min(sourceTimeout, Math.max(waitingSince + waitBudget - start, 1))
+				: sourceTimeout;
 		const fill: SourceFill = { source, deadline: deadline ? start + deadline : undefined };
 		(sourceFills ??= new Map()).set(fillKey, fill);
 		let tenure: ReturnType<typeof setTimeout>;
@@ -15985,18 +15994,20 @@ export function makeTable(options): TableResourceClass {
 			let responseHeaders: any;
 			// publishes before the release that wakes the waiters, and settles before anything that can throw
 			const expireFill = deadline
-				? () => {
-						const early = fill.deadline - performance.now();
-						if (early > 0) {
-							tenure = setTimeout(expireFill, early);
-							tenure.unref?.();
-							return;
+				? (pastDeadline?: boolean) => {
+						if (!pastDeadline) {
+							const early = fill.deadline - performance.now();
+							if (early > 0) {
+								tenure = setTimeout(expireFill, early);
+								tenure.unref?.();
+								return;
+							}
 						}
 						try {
 							if (fill.outcome || fill.failure || fill.expired) return;
 							fill.expired = true;
 							const error = new ServerError(
-								`Timed out after ${deadline / 1000} seconds waiting for the record from its source`,
+								`Timed out after ${(deadline < sourceTimeout ? waitBudget : deadline) / 1000} seconds waiting for the record from its source`,
 								504
 							);
 							const leaderWaiting = !settled;
@@ -16023,7 +16034,7 @@ export function makeTable(options): TableResourceClass {
 						}
 					}
 				: undefined;
-			// without a deadline, a fill that outlives its tenure lets the next request have the key; a late release is a no-op
+			// without a deadline, a fill that outlives its tenure lets the next request have the key
 			tenure = setTimeout(expireFill ?? releaseFill, deadline || sourceFillLockTimeout);
 			tenure.unref?.();
 			try {
@@ -16220,7 +16231,7 @@ export function makeTable(options): TableResourceClass {
 					}
 					const resolveDuration = performance.now() - start;
 					// an answer past the deadline is the deadline's, even if its timer has not run yet
-					if (deadline && resolveDuration >= deadline) expireFill();
+					if (deadline && resolveDuration >= deadline) expireFill(true);
 					if (!settled) {
 						try {
 							recordAction(resolveDuration, 'cache-resolution', tableName, null, 'success');
@@ -16237,7 +16248,7 @@ export function makeTable(options): TableResourceClass {
 					settled = true;
 					resolve(resolvedEntry);
 				} catch (error) {
-					if (error === DROPPED_SOURCE_CALL || (deadline && performance.now() - start >= deadline)) expireFill();
+					if (error === DROPPED_SOURCE_CALL || (deadline && performance.now() - start >= deadline)) expireFill(true);
 					if (settled) {
 						sourceContext.transaction.abort();
 						return;
@@ -16480,7 +16491,7 @@ export function makeTable(options): TableResourceClass {
 			when(
 				commitPromise,
 				() => {
-					if (deadline && (!settled || fill.waiters) && performance.now() - start >= deadline) expireFill();
+					if (deadline && (!settled || fill.waiters) && performance.now() - start >= deadline) expireFill(true);
 					if (sharedEntry && !fill.expired && (!stagedWrite || stagedWrite.skipped === false)) {
 						fill.outcome = sharedEntry;
 						fill.unstoredRecord = !stagedWrite && (sharedEntry.value != null || existingEntry != null);
@@ -16496,7 +16507,7 @@ export function makeTable(options): TableResourceClass {
 					}
 				},
 				(error) => {
-					if (deadline && (!settled || fill.waiters) && performance.now() - start >= deadline) expireFill();
+					if (deadline && (!settled || fill.waiters) && performance.now() - start >= deadline) expireFill(true);
 					const dropped = disposed && error?.code === 'ERR_COLUMN_FAMILY_DROPPED';
 					if (!dropped && !fill.expired) warnWaitersOfFailedFill(fill, id, error);
 					releaseFill();
