@@ -69,8 +69,9 @@ A handful of design points are non-obvious and easy to break:
 
 - **Session creation is bounded per client, not by what the client sends.** The application profile accepts
   anonymous `initialize`, and each session is a `system.mcp_session` row kept for the idle timeout. So
-  `initialize` persists only the capability names `METHOD_CAPABILITY` gates on (as `{}`), never the client's
-  object, and `tryAdmitInitialize` throttles creation per client identity — on by default, unlike the
+  `initialize` persists only the capability names `METHOD_CAPABILITY` gates on (as `{}`, or `elicitation: { url: {} }`
+  for URL mode), never the client's object, and `tryAdmitInitialize` throttles creation per client identity — on by
+  default, unlike the
   `tools/call` per-client bucket, because creation is what writes to disk. This bounds sessions created and
   then abandoned; a client that keeps N sessions alive pays a request per session per idle window, like any
   request flood. A fixed lifetime for anonymous sessions would bound that too, at the cost of breaking every
@@ -99,6 +100,22 @@ A handful of design points are non-obvious and easy to break:
   rejected: replication is asynchronous, so the request after `initialize` can reach a node the row has not; every
   request would write a replicated row (`touchSession`); and the subscription fences in `subscriptionState.ts`
   assume one owning node.
+
+- **An `mcpTools` URL elicitation is the one throw answered with a JSON-RPC error (#4678).** `UrlElicitationRequiredError`
+  (`elicitation.ts`) carries a brand (`Symbol.for`, since an application may load its own copy of the module);
+  `makeCustomMethodHandler` rethrows it, and the transport validates it again, then replies with -32042 and
+  `data.elicitations[]` (spec 2025-11-25) or with an `isError` result carrying the same links. It is the call's own
+  reply, so nothing is kept between the call and the client's retry, and a stateless profile can send it. Which reply
+  is `urlElicitationDelivery`. A session's declared `elicitation.url` decides (the declaration, not the negotiated
+  version: URL mode is 2025-11-25 and Harper negotiates 2025-06-18); `mcp.application.urlElicitation: error` only fills
+  in where capabilities are unknown, which is every stateless call, so it never overrides a client's declaration;
+  `result` always sends the result. Always sending -32042 was rejected: the spec forbids a mode the client did not
+  declare, and a client that lacks it drops the links with the error's `data`. Reading
+  `_meta["io.modelcontextprotocol/clientCapabilities"]` was rejected too: that is the 2026-07-28 era (#1548), which
+  must not emit -32042 and which Harper does not serve. There, URL mode is an `input_required` result whose
+  `inputRequests` hold `elicitation/create` `{ mode: 'url', url, message }`, answered by a retry; the thrown error
+  maps onto it with `elicitationId` as the key, and the tool re-checks its own state, so no `requestState` is needed.
+  Harper sends no `notifications/elicitation/complete`, which needs a stream to the client and is gone in 2026-07-28.
 
 - **Application tools must be rebuilt after JS resources register, not just on schema changes.** The
   application-profile tool scan (`registerApplicationTools`) runs at MCP component boot and on schema-change

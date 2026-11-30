@@ -723,6 +723,7 @@ export const CONFIG_PARAMS = {
 	MCP_APPLICATION_DENY: 'mcp_application_deny',
 	MCP_APPLICATION_GENERATEDTOOLS: 'mcp_application_generatedTools',
 	MCP_APPLICATION_STATELESS: 'mcp_application_stateless',
+	MCP_APPLICATION_URLELICITATION: 'mcp_application_urlElicitation',
 	MCP_APPLICATION_INSTRUCTIONS: 'mcp_application_instructions',
 	MCP_APPLICATION_SERVERCARD_NAME: 'mcp_application_serverCard_name',
 	MCP_APPLICATION_SERVERCARD_TITLE: 'mcp_application_serverCard_title',

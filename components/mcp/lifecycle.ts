@@ -9,6 +9,7 @@
  */
 import { createSession, patchSession, type McpSessionRecord } from './session.ts';
 import { GATED_CLIENT_CAPABILITIES } from './serverRequests.ts';
+import { clientSupportsUrlElicitation } from './elicitation.ts';
 import { packageJson } from '../../utility/packageUtils.js';
 import { applicationInstructions } from './applicationInfo.ts';
 import type { McpProfile } from './transport.ts';
@@ -119,8 +120,9 @@ export async function handleInitialize(
 }
 
 /**
- * Keep only presence of the capabilities Harper gates on, so the persisted
- * session row's size does not depend on what an (often anonymous) client sends.
+ * Keep only presence of the capabilities Harper gates on, plus whether elicitation declared `url` mode
+ * (`clientSupportsUrlElicitation`), so the persisted session row's size does not depend on what an (often anonymous)
+ * client sends.
  */
 function pickClientCapabilities(capabilities: unknown): Record<string, unknown> | undefined {
 	if (!capabilities || typeof capabilities !== 'object' || Array.isArray(capabilities)) return undefined;
@@ -128,6 +130,7 @@ function pickClientCapabilities(capabilities: unknown): Record<string, unknown> 
 	for (const name of GATED_CLIENT_CAPABILITIES) {
 		if ((capabilities as Record<string, unknown>)[name]) (picked ??= {})[name] = {};
 	}
+	if (clientSupportsUrlElicitation(capabilities as Record<string, unknown>)) picked.elicitation = { url: {} };
 	return picked;
 }
 

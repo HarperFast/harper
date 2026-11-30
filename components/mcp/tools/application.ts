@@ -60,6 +60,7 @@ import { notifyPromptsListChanged, notifyResourcesListChanged, notifyToolsListCh
 import { decodeCursor, encodeCursor } from '../pagination.ts';
 import { resolveAttributes } from '../../../resources/jsonSchemaTypes.ts';
 import { serializesToArray, wrapToolResult } from './results.ts';
+import { isUrlElicitationRequired } from '../elicitation.ts';
 import { compileNameFilter, readNameList } from './nameFilter.ts';
 import {
 	type AttributePermissionEntry,
@@ -127,6 +128,8 @@ interface ResourceClassLike {
 	 * ONLY when the call streams (client sent `_meta.progressToken` +
 	 * `Accept: text/event-stream`), so guard them: `context.progress?.(…)`.
 	 * Methods that declare only `(args)` keep working — the extra arg is ignored.
+	 * A method that needs the person to finish a step in a browser first throws
+	 * `UrlElicitationRequiredError` (`../elicitation.ts`).
 	 */
 	mcpTools?: ReadonlyArray<{
 		name: string;
@@ -1362,6 +1365,8 @@ function makeCustomMethodHandler(toolName: string, path: string, capturedClass: 
 			const data = await method.call(instance, args ?? {}, mcpContext);
 			return wrapToolResult(data ?? { ok: true });
 		} catch (err) {
+			// Not a failure: the transport answers it (components/mcp/DESIGN.md).
+			if (isUrlElicitationRequired(err)) throw err;
 			return wrapError(toolName, err);
 		}
 	};

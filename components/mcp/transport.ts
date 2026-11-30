@@ -22,16 +22,26 @@ import {
 	buildSuccess,
 	isClientFireAndForget,
 	parseMessage,
+	type JsonRpcErrorObject,
+	type JsonRpcErrorResponse,
 	type JsonRpcId,
 	type JsonRpcMessage,
+	type JsonRpcSuccessResponse,
 } from './jsonrpc.ts';
+import {
+	auditedElicitations,
+	readUrlElicitationRequired,
+	urlElicitationDelivery,
+	urlElicitationErrorObject,
+	urlElicitationFallbackResult,
+} from './elicitation.ts';
 import {
 	handleInitialize,
 	handleInitialized,
 	SUPPORTED_PROTOCOL_VERSIONS,
 	type InitializeOutcome,
 } from './lifecycle.ts';
-import { emitAuditEntry } from './audit.ts';
+import { emitAuditEntry, type AuditEntry } from './audit.ts';
 import { emitMcpLogToSession, isValidMcpLogLevel, setSessionLogLevel } from './logging.ts';
 import { decodeCursor } from './pagination.ts';
 import { seedSessionSnapshot } from './listChanged.ts';
@@ -646,15 +656,17 @@ async function dispatchToolsCall(
 	if (sessionId) registerCall(sessionId, messageId, controller);
 
 	// Invoke the handler, normalize errors to an isError tool result, release the
-	// rate-limit slot, and emit the audit entry. `progress` is wired only on the
-	// streaming path; absent here it's a no-op.
+	// rate-limit slot, emit the audit entry, and build the JSON-RPC response.
+	// `progress` is wired only on the streaming path; absent here it's a no-op.
 	const invoke = async (
 		progress?: ToolCallContext['progress'],
 		serverRequest?: ToolCallContext['serverRequest']
-	): Promise<ToolResult> => {
+	): Promise<JsonRpcSuccessResponse | JsonRpcErrorResponse> => {
 		let toolResult: ToolResult;
-		let status: 'ok' | 'isError' = 'ok';
+		let rpcError: JsonRpcErrorObject | undefined;
+		let status: AuditEntry['status'] = 'ok';
 		let errorMessage: string | undefined;
+		let elicitations: AuditEntry['elicitations'];
 		try {
 			toolResult = await tool.handler(args, {
 				user,
@@ -666,23 +678,44 @@ async function dispatchToolsCall(
 			});
 			if (toolResult?.isError) status = 'isError';
 		} catch (err) {
-			// Per MCP §server/tools → Error Handling: tool-execution errors come
-			// back as a successful JSON-RPC result with isError:true so the LLM
-			// can see and adapt. Stack traces stay in the server log; only the
-			// message goes to the wire (Harper-style hygiene).
-			const errMsg = (err as Error).message ?? 'tool execution failed';
-			harperLogger.warn(`MCP tools/call ${name} threw: ${(err as Error).stack ?? errMsg}`);
-			errorMessage = errMsg;
-			status = 'isError';
-			toolResult = {
-				isError: true,
-				content: [
-					{
-						type: 'text',
-						text: JSON.stringify({ kind: 'harper_error', message: errMsg }),
-					},
-				],
-			};
+			// An application `mcpTools` URL elicitation is the one throw answered with a JSON-RPC error.
+			const elicitation = request.profile === 'application' ? readUrlElicitationRequired(err) : undefined;
+			if (elicitation?.ok === true) {
+				status = 'url_elicitation_required';
+				elicitations = auditedElicitations(elicitation.elicitations);
+				const delivery = urlElicitationDelivery(
+					env.get(CONFIG_PARAMS.MCP_APPLICATION_URLELICITATION),
+					request.stateless === true,
+					session?.clientCapabilities
+				);
+				if (delivery === 'error') rpcError = urlElicitationErrorObject(elicitation.message, elicitation.elicitations);
+				else toolResult = urlElicitationFallbackResult(name, elicitation.message, elicitation.elicitations);
+			} else {
+				// Per MCP §server/tools → Error Handling: tool-execution errors come
+				// back as a successful JSON-RPC result with isError:true so the LLM
+				// can see and adapt. Stack traces stay in the server log; only the
+				// message goes to the wire (Harper-style hygiene).
+				let errMsg: string;
+				if (elicitation) {
+					errMsg = `${name} raised an invalid URL elicitation: ${(elicitation as { problem: string }).problem}`;
+					// the thrown value's own fields already failed to read cleanly, so log only the problem
+					harperLogger.warn(`MCP tools/call ${errMsg}`);
+				} else {
+					errMsg = (err as Error).message ?? 'tool execution failed';
+					harperLogger.warn(`MCP tools/call ${name} threw: ${(err as Error).stack ?? errMsg}`);
+				}
+				errorMessage = errMsg;
+				status = 'isError';
+				toolResult = {
+					isError: true,
+					content: [
+						{
+							type: 'text',
+							text: JSON.stringify({ kind: 'harper_error', message: errMsg }),
+						},
+					],
+				};
+			}
 		} finally {
 			decision.release();
 		}
@@ -696,8 +729,11 @@ async function dispatchToolsCall(
 			status,
 			durationMs: Date.now() - callStartedAt,
 			...(errorMessage ? { errorMessage } : {}),
+			...(elicitations ? { elicitations } : {}),
 		});
-		return toolResult;
+		return rpcError
+			? buildError(messageId, rpcError.code, rpcError.message, rpcError.data)
+			: buildSuccess(messageId, toolResult);
 	};
 
 	// Stream the response (#1349 §3.4) only when the client both supplied a
@@ -709,8 +745,7 @@ async function dispatchToolsCall(
 
 	if (!wantsStream) {
 		try {
-			const toolResult = await invoke();
-			return jsonResponse(200, buildSuccess(messageId, toolResult));
+			return jsonResponse(200, await invoke());
 		} finally {
 			if (sessionId) unregisterCall(sessionId, messageId);
 		}
@@ -765,8 +800,7 @@ async function dispatchToolsCall(
 	setImmediate(() => {
 		void (async () => {
 			try {
-				const toolResult = await invoke(emitProgress, serverRequest);
-				queue.send({ event: 'message', data: buildSuccess(messageId, toolResult) });
+				queue.send({ event: 'message', data: await invoke(emitProgress, serverRequest) });
 			} catch (err) {
 				// `invoke` normalizes handler errors to an isError result, so reaching here
 				// means something unexpected threw outside that (e.g. emitAuditEntry or

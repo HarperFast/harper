@@ -99,6 +99,23 @@ describe('mcp/lifecycle', () => {
 			assert.equal(outcome.ok, false);
 		});
 
+		it('keeps the gated capabilities and whether elicitation declared url mode, and nothing else (#4678)', async () => {
+			for (const [declared, kept] of [
+				[{ elicitation: { form: {}, url: { pad: 'x'.repeat(1000) } } }, { elicitation: { url: {} } }],
+				[{ elicitation: { url: {} } }, { elicitation: { url: {} } }],
+				[{ elicitation: {} }, { elicitation: {} }],
+				[
+					{ elicitation: { other: {} }, roots: { listChanged: true } },
+					{ elicitation: {}, roots: {} },
+				],
+				[{ experimental: { x: {} } }, undefined],
+			]) {
+				const outcome = await handleInitialize({ protocolVersion: '2025-06-18', capabilities: declared }, 'alice');
+				const saved = await loadSession(outcome.session.id);
+				assert.deepEqual(saved.clientCapabilities, kept, JSON.stringify(declared));
+			}
+		});
+
 		it('rejects a non-string protocolVersion', async () => {
 			const outcome = await handleInitialize({ protocolVersion: 1 }, 'alice');
 			assert.equal(outcome.ok, false);

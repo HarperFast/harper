@@ -19,9 +19,11 @@ export interface AuditEntry {
 	tool: string;
 	user: string;
 	args: object;
-	status: 'ok' | 'isError' | 'rate_limited' | 'quota_exceeded' | 'protocol_error';
+	status: 'ok' | 'isError' | 'rate_limited' | 'quota_exceeded' | 'protocol_error' | 'url_elicitation_required';
 	durationMs: number;
 	errorMessage?: string;
+	/** A URL elicitation the tool raised; each URL without its query string or fragment. */
+	elicitations?: Array<{ elicitationId: string; url: string }>;
 }
 
 // Both secret tools carry all three fields, not just the ones each declares: MCP forwards arguments

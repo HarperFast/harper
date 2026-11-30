@@ -25,6 +25,9 @@ export { markCredentialRejection, credentialRejectionError } from './security/cr
 // handle is the live, registered table class with per-verb shapes inferred from the definition.
 export { defineTable, types } from './resources/defineTable.ts';
 
+// Thrown by an application MCP tool that needs the person to open a URL (approve, pay, sign in) before it can finish.
+export { UrlElicitationRequiredError, type UrlElicitation } from './components/mcp/elicitation.ts';
+
 // The per-method request contract. `defineResource`/`Resource.withSchema` type
 // handlers from a runtime contract and feed validation + OpenAPI + MCP from one declaration; `t` and
 // `schemaOf` are the built-in query/body vocabulary (both reduce to a JsonSchemaFragment).
