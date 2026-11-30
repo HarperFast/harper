@@ -251,7 +251,10 @@ function isDeferredRead(data): boolean {
 
 function discardReadResponse(response, sourceData) {
 	try {
+		const opening = searchOpening(sourceData);
 		if (typeof sourceData?.onDone === 'function') ownDiscard(sourceData.onDone());
+		// a concatenation's cursor reaches only its first search
+		else if (opening?.release) releaseSearchOpening(opening);
 		else if (!closesSourceOnDiscard(response.body) && isDeferredRead(sourceData)) {
 			// A serializer that never started never opened the source; return() on a fresh iterator is how one
 			// without onDone (a transform of search results) releases what it holds.
@@ -265,6 +268,11 @@ function discardReadResponse(response, sourceData) {
 	} finally {
 		discardSerializedStream(response.body);
 	}
+}
+
+// An awaited opening started every search a concatenation joined, and its cursor closes only the one it is reading.
+function releaseWithBody(body, opening) {
+	if (opening && typeof body?.once === 'function') body.once('close', () => releaseSearchOpening(opening));
 }
 
 function ownDiscard(result) {
@@ -347,6 +355,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 	const conditionalRead =
 		preconditionsEnabled && (method === 'GET' || method === 'HEAD') && hasPreconditions(headersObject);
 	let writeCondition;
+	let openedSearch;
 	// declared outside the try so a thrown Response is serialized against the same target
 	let target: RequestTarget;
 	let resource: typeof Resource;
@@ -622,15 +631,8 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 		}
 		// a write has committed, and a failure status would deny it
 		if (method === 'GET' || method === 'HEAD' || method === 'QUERY') {
-			const opening = searchOpening(responseData);
-			if (opening) {
-				try {
-					await opening;
-				} catch (error) {
-					releaseSearchOpening(opening);
-					throw error;
-				}
-			}
+			openedSearch = searchOpening(responseData);
+			if (openedSearch) await openedSearch;
 		}
 		let status = request.response.status;
 		let lastModification = request.lastModified;
@@ -655,6 +657,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 				target,
 				resource
 			);
+			releaseWithBody(response.body, openedSearch);
 			const startup = readStreamStartup(response.body, request.method, method);
 			if (startup) await startup;
 			if (deferred) {
@@ -738,6 +741,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 				serializationTarget(method, target, responseObject.status),
 				resource
 			);
+			releaseWithBody(responseObject.body, openedSearch);
 			const startup = readStreamStartup(responseObject.body, request.method, method);
 			if (startup) await startup;
 			if (deferredRead) {
@@ -759,6 +763,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 		return response;
 	} catch (error) {
 		cancelMultipartBody(request.data);
+		if (openedSearch) releaseSearchOpening(openedSearch);
 		error ??= new Error('Unknown error occurred');
 		// a thrown Response short-circuits as the response, the same as returning one
 		if (error instanceof Response) {

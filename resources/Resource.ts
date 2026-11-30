@@ -49,7 +49,7 @@ export const SEARCH_AUTHORIZATION = Symbol.for('harper.searchAuthorization');
 export const SEARCH_OPENING = Symbol.for('harper.searchOpening');
 export const WRITE_CONDITION = Symbol('writeCondition');
 
-export function searchOpening(result: any): Promise<unknown> | undefined {
+export function searchOpening(result: any): (Promise<unknown> & { release?: () => unknown }) | undefined {
 	return result?.[SEARCH_OPENING] ?? (result?.headers ? result.data?.[SEARCH_OPENING] : undefined);
 }
 

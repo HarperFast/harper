@@ -9171,7 +9171,6 @@ export function makeTable(options): TableResourceClass {
 			let results: any;
 			let discarded = false;
 			let started: Promise<any> | undefined;
-			// a model call has no deadline, so the read starts only once a reader or a caller awaiting the opening asks for it
 			const start = () => {
 				if (started) return started;
 				started = embedding.sort
