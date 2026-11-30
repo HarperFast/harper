@@ -361,12 +361,15 @@ describe('Source fill timeout', function () {
 		try {
 			assert.equal(otherThread.tryLock('elsewhere-then-slow'), true);
 			const leader = read('elsewhere-then-slow');
+			await waitFor(() => parked === 1);
+			const parkedAt = performance.now();
 			await delay((TIMEOUT * 2) / 3);
 			otherThread.unlock('elsewhere-then-slow');
 			await waitFor(() => sourceCalls === 1);
 			const joiner = read('elsewhere-then-slow');
 			await waitFor(() => parked === 2);
-			await delay(TIMEOUT / 2);
+			// answer once the leader has spent its whole first timeout, well within the timeout of the fill it leads
+			await delay(Math.max(0, parkedAt + TIMEOUT + 20 - performance.now()));
 			pendingCalls[0].resolve({ id: 'elsewhere-then-slow', name: 'slow answer' });
 			assert.equal((await leader).name, 'slow answer');
 			assert.equal((await joiner).name, 'slow answer');
