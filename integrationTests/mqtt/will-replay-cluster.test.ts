@@ -72,28 +72,31 @@ suite('MQTT wills across two replication peers', { skip: !hasReplication || proc
 						},
 		});
 
-	before(async () => {
-		await startNode(a);
-		await startNode(b);
-		const result = await sendOperation(a.harper, {
-			operation: 'add_node',
-			url: 'ws://' + b.harper.hostname + ':9932',
-			retain_authorization: true,
-			authorization: { username: DEFAULT_ADMIN_USERNAME, password: DEFAULT_ADMIN_PASSWORD },
-		});
-		ok(!result.error, JSON.stringify(result));
-		const probe = '/WillTopic/replication-ready';
-		ok(
-			(
-				await fetch(a.harper.httpURL + probe, {
-					method: 'PUT',
-					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({ value: 1 }),
-				})
-			).ok
-		);
-		await until(async () => (await fetch(b.harper.httpURL + probe)).ok, 'peer received the readiness write');
-	});
+	before(
+		async () => {
+			await startNode(a);
+			await startNode(b);
+			const result = await sendOperation(a.harper, {
+				operation: 'add_node',
+				url: 'ws://' + b.harper.hostname + ':9932',
+				retain_authorization: true,
+				authorization: { username: DEFAULT_ADMIN_USERNAME, password: DEFAULT_ADMIN_PASSWORD },
+			});
+			ok(!result.error, String(result.error));
+			const probe = '/WillTopic/replication-ready';
+			ok(
+				(
+					await fetch(a.harper.httpURL + probe, {
+						method: 'PUT',
+						headers: { 'Content-Type': 'application/json' },
+						body: JSON.stringify({ value: 1 }),
+					})
+				).ok
+			);
+			await until(async () => (await fetch(b.harper.httpURL + probe)).ok, 'peer received the readiness write');
+		},
+		{ timeout: 120_000 }
+	);
 	after(async () => {
 		await Promise.all([teardownHarper(a), teardownHarper(b)]);
 	});
