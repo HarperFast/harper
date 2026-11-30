@@ -338,6 +338,52 @@ describe('Crash replay over rows that already hold the replayed writes', () => {
 		assert.equal(after.metadataFlags & INVALIDATED, 0);
 	});
 
+	it('applies a delete or invalidate the row does not show at its own key and version', async () => {
+		const { Table, replay } = auditedTable();
+		const origin = getIdOfRemoteNode('replay-held-origin', Table.auditStore);
+		const version = Date.now() + DAY;
+		const copied = {};
+		for (const id of ['deleted', 'invalidated']) {
+			// a base copy at the version the origin's later write carries, with no audit entry
+			await fromOrigin(
+				Table,
+				id,
+				(resource) =>
+					resource._writeUpdate(id, { id, name: 'copy', count: 1 }, true, {
+						isNotification: true,
+						nodeId: origin,
+						version,
+						isCopyApply: true,
+					}),
+				version
+			);
+			copied[id] = Table.primaryStore.getBinarySync(id);
+		}
+		await fromOrigin(
+			Table,
+			'deleted',
+			(resource) => resource._writeDelete('deleted', { nodeId: origin, version }),
+			version
+		);
+		await fromOrigin(
+			Table,
+			'invalidated',
+			(resource) => resource._writeInvalidate('invalidated', { id: 'invalidated' }, { nodeId: origin, version }),
+			version
+		);
+		assert.equal(Table.primaryStore.getEntry('deleted')?.value, null, 'premise: the delete applied');
+		assert.ok(
+			Table.primaryStore.getEntry('invalidated').metadataFlags & INVALIDATED,
+			'premise: the invalidate applied'
+		);
+		for (const id of ['deleted', 'invalidated']) Table.primaryStore.putSync(id, asBinary(copied[id]));
+
+		await replay();
+
+		assert.equal(Table.primaryStore.getEntry('deleted')?.value, null);
+		assert.ok(Table.primaryStore.getEntry('invalidated').metadataFlags & INVALIDATED);
+	});
+
 	it('applies a write whose predecessor two origins logged at one key and version', async () => {
 		const { Table, replay } = auditedTable();
 		const first = getIdOfRemoteNode('replay-collide-a', Table.auditStore);

@@ -928,7 +928,7 @@ const MAX_OUT_OF_ORDER_AUDIT_DEPTH = 1000;
 // key is read that far and not used for proof
 const MAX_REPLAY_SCAN_ENTRIES = 100_000;
 // a log's scan at a key that read over REREAD_COUNTED_ENTRIES entries and was evicted this many times in one run is
-// not read again; cheaper scans are re-read freely, so the count stays bounded by the log's size
+// not read again; cheaper scans are re-read freely, and past MAX_REPLAY_COUNTED_EVICTIONS keys the oldest count is dropped
 const MAX_REPLAY_KEY_SCANS = 3;
 const REREAD_COUNTED_ENTRIES = 1000;
 const MAX_REPLAY_COUNTED_EVICTIONS = 10_000;
@@ -5799,7 +5799,16 @@ export function makeTable(options): TableResourceClass {
 							committedBy?.isReplay &&
 							isRocksDB &&
 							audit &&
-							replayRowHolds(write, existingEntry, committedBy, txnLogKey, options?.nodeId, txnTime)) ||
+							replayRowHolds(
+								write,
+								existingEntry,
+								committedBy,
+								txnLogKey,
+								options?.nodeId,
+								txnTime,
+								false,
+								'invalidate'
+							)) ||
 						((!priorStagedOp || priorStagedOp.stagedEntry.unchanged) &&
 							precedesExisting === 0 &&
 							existingEntry?.value &&
@@ -8824,7 +8833,7 @@ export function makeTable(options): TableResourceClass {
 						committedBy?.isReplay &&
 						isRocksDB &&
 						audit &&
-						replayRowHolds(write, existingEntry, committedBy, txnLogKey, options?.nodeId, txnTime, true)
+						replayRowHolds(write, existingEntry, committedBy, txnLogKey, options?.nodeId, txnTime, true, 'delete')
 					) {
 						write.skipped = true;
 						return;
@@ -15218,7 +15227,8 @@ export function makeTable(options): TableResourceClass {
 		txnLogKey: number,
 		nodeId: number | undefined,
 		version: number,
-		fillsStub = false
+		fillsStub = false,
+		ends?: 'delete' | 'invalidate'
 	): boolean {
 		// the store holds a transaction whole: once this record's earlier write in it re-applied, the later ones must
 		if (followsAppliedWrite(write)) return false;
@@ -15227,8 +15237,18 @@ export function makeTable(options): TableResourceClass {
 		const origin = nodeId ?? 0;
 		const id = write.key;
 		const recordKey = replayRecordKey(id);
-		if (fillsStub && needsOwnerBody(id, row) && !invalidatedByOwnFrame(committedBy, txnLogKey, origin, recordKey))
+		if (fillsStub && needsOwnerBody(id, row) && frameEnd(committedBy, txnLogKey, origin, recordKey) !== 'invalidate')
 			return false;
+		// a row the write's own transaction left shows how that transaction ended for the record; live apply logs a
+		// delete or invalidate at a tie with a row that does not, such as a base copy at the same identity
+		const showsFrameEnd = () => {
+			if (!ends) return true;
+			const end = frameEnd(committedBy, txnLogKey, origin, recordKey);
+			if (end === 'delete') return row.value == null;
+			if (end === 'invalidate') return Boolean(row.metadataFlags & INVALIDATED);
+			return end === 'put';
+		};
+		let atRow = true;
 		const budget = { steps: MAX_OUT_OF_ORDER_AUDIT_DEPTH };
 		let unreadable = false;
 		const lookup = (key: number, keyNodeId: number | undefined, wanted?: number) => {
@@ -15253,9 +15273,10 @@ export function makeTable(options): TableResourceClass {
 			const key = head.txnLogKey;
 			const keyOrigin = head.nodeId;
 			// with no refs the head's key is its version, and the replayed write at that key and version wrote the row:
-			// live apply discards a peer's write at its own ref-less identity without logging it, and a local key is
-			// minted once, never from a caller's value (reserveLocalKey)
-			if (!refs?.length && key === txnLogKey && keyOrigin === origin && version === headVersion) return true;
+			// live apply discards a peer's update or relocate at its own ref-less identity without logging it, and a
+			// local key is minted once, never from a caller's value (reserveLocalKey)
+			if (!refs?.length && key === txnLogKey && keyOrigin === origin && version === headVersion)
+				return !atRow || showsFrameEnd();
 			if (--budget.steps < 0) return false;
 			let entry = head.entry;
 			if (!entry && keyOrigin == null) {
@@ -15266,8 +15287,9 @@ export function makeTable(options): TableResourceClass {
 				);
 			}
 			if (!entry) return false;
-			if (key === txnLogKey && (keyOrigin ?? entry.nodeId ?? 0) === origin) return true;
+			if (key === txnLogKey && (keyOrigin ?? entry.nodeId ?? 0) === origin) return !atRow || showsFrameEnd();
 			if (!(entry.version >= version)) return false;
+			atRow = false;
 			refs = entry.previousAdditionalAuditRefs;
 			headVersion = entry.previousVersion;
 			headNodeId = entry.previousNodeId;
@@ -15320,19 +15342,20 @@ export function makeTable(options): TableResourceClass {
 		return true;
 	}
 
-	/** Whether this write's transaction ends by invalidating the record after its last put or delete, leaving a stub. */
-	function invalidatedByOwnFrame(
+	/** The last put, delete or invalidate of the record in a write's transaction; null when its log could not be read. */
+	function frameEnd(
 		committedBy: DatabaseTransaction,
 		txnLogKey: number,
 		origin: number,
 		recordKey: string
-	) {
-		let invalidated = false;
-		for (const entry of replayLoggedEntries(committedBy, txnLogKey, origin, recordKey) ?? []) {
-			if (entry.type === 'invalidate') invalidated = true;
-			else if (entry.type === 'put' || entry.type === 'delete') invalidated = false;
+	): string | null | undefined {
+		const entries = replayLoggedEntries(committedBy, txnLogKey, origin, recordKey);
+		if (entries === null) return null;
+		let end: string | undefined;
+		for (const entry of entries ?? []) {
+			if (entry.type === 'put' || entry.type === 'delete' || entry.type === 'invalidate') end = entry.type;
 		}
-		return invalidated;
+		return end;
 	}
 
 	/**
@@ -15444,7 +15467,8 @@ export function makeTable(options): TableResourceClass {
 			cache.scans.delete(key);
 			cache.entries -= evicted.size;
 			if (evicted.read > REREAD_COUNTED_ENTRIES) {
-				if (cache.evictions.size >= MAX_REPLAY_COUNTED_EVICTIONS) cache.evictions.clear();
+				if (cache.evictions.size >= MAX_REPLAY_COUNTED_EVICTIONS && !cache.evictions.has(key))
+					cache.evictions.delete(cache.evictions.keys().next().value);
 				cache.evictions.set(key, (cache.evictions.get(key) ?? 0) + 1);
 			}
 		}
