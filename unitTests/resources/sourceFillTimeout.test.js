@@ -9,9 +9,11 @@ const { table, getDatabases, __setReadOnlyModeForTest } = require('#src/resource
 const { setSourceFillLockTimeoutForTesting } = require('#src/resources/Table');
 const { setMainIsWorker } = require('#js/server/threads/manageThreads');
 const { logger } = require('#src/utility/logging/logger');
+const { RocksDatabase } = require('@harperfast/rocksdb-js');
 
 describe('Source fill timeout', function () {
 	const TIMEOUT = 300;
+	const isLmdb = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 	this.timeout(20 * TIMEOUT);
 	let TimeoutTable;
 	let sourceCalls;
@@ -290,6 +292,41 @@ describe('Source fill timeout', function () {
 		assert.equal(first.reason?.message, 'response headers unreadable');
 		assert.equal(second.value?.name, 'fetched by the waiter');
 		assert.ok(second.at - started < TIMEOUT, `the waiter answered after ${second.at - started}ms`);
+	});
+
+	it("fails a read that waited out its timeout on another thread's fill rather than starting another", async function () {
+		if (isLmdb) this.skip();
+		const otherThread = new RocksDatabase(TimeoutTable.primaryStore.rootStore.path).open();
+		try {
+			assert.equal(otherThread.tryLock('elsewhere'), true);
+			const started = performance.now();
+			const waiting = settled(read('elsewhere'));
+			await delay(TIMEOUT + 50);
+			otherThread.unlock('elsewhere');
+			const { reason, at } = await waiting;
+			assert.equal(reason?.statusCode, 504);
+			assert.match(reason.message, timedOutMessage('elsewhere'));
+			assert.equal(sourceCalls, 0, 'the read started no fill of its own');
+			assert.ok(at - started < 2 * TIMEOUT, `failed after ${at - started}ms`);
+		} finally {
+			otherThread.close();
+		}
+	});
+
+	it("fetches for itself when another thread's fill ends early with nothing shared", async function () {
+		if (isLmdb) this.skip();
+		answer = (id) => ({ id, name: 'fetched here' });
+		const otherThread = new RocksDatabase(TimeoutTable.primaryStore.rootStore.path).open();
+		try {
+			assert.equal(otherThread.tryLock('elsewhere-briefly'), true);
+			const waiting = read('elsewhere-briefly');
+			await delay(TIMEOUT / 3);
+			otherThread.unlock('elsewhere-briefly');
+			assert.equal((await waiting).name, 'fetched here');
+			assert.equal(sourceCalls, 1);
+		} finally {
+			otherThread.close();
+		}
 	});
 
 	it('does not call the source for a call still queued when its fill times out', async function () {
