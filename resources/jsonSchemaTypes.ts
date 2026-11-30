@@ -401,7 +401,7 @@ export interface SchemaEmitOptions {
 	 * the traversal around them is shared. The attribute is passed so a diagnostic can name the
 	 * property the type was declared on, rather than whatever the recursion started from.
 	 */
-	mapPrimitive: (type: string | undefined, attr: AttributeLike) => JsonSchemaFragment;
+	mapPrimitive: (type: string | undefined, attr: AttributeLike) => JsonSchemaFragment | undefined;
 	/**
 	 * Emit the attribute even when it is `hidden`. Only for the primary key, which verb tools surface
 	 * as the `id` addressing argument rather than as a field — `@hidden` suppresses a field from the

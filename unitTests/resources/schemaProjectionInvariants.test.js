@@ -41,6 +41,31 @@ describe('programmatic schema projection invariants', () => {
 		});
 	}
 
+	for (const [attribute, expected] of [
+		[
+			{ name: 'value', types: ['array', 'Unknown'], elements: { name: '', type: 'string' } },
+			{ type: 'array', items: { type: 'string' } },
+		],
+		[
+			{
+				name: 'value',
+				types: ['object', 'Unknown'],
+				properties: [{ name: 'label', type: 'string' }],
+				required: ['label'],
+				additionalProperties: false,
+			},
+			{ type: 'object', properties: { label: { type: 'string' } }, required: ['label'], additionalProperties: false },
+		],
+	]) {
+		it(`preserves structural keywords when a union collapses to ${expected.type}`, () => {
+			const schema = attributeToSchema(attribute, {
+				dialect: 'openapi-3.0.3',
+				mapPrimitive: (type) => (type === 'Unknown' ? undefined : { type }),
+			});
+			assert.deepStrictEqual(JSON.parse(JSON.stringify(schema)), expected);
+		});
+	}
+
 	it('treats a missing primitive mapping as an unconstrained schema', () => {
 		assert.deepStrictEqual(
 			attributeToSchema({ name: 'value', type: 'Any' }, { dialect: 'json-schema', mapPrimitive: () => undefined }),
