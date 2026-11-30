@@ -397,6 +397,29 @@ describe('Source fill timeout', function () {
 			}
 			assert.equal(Table.source, undefined);
 			assert.equal(Table.sourceOptions, undefined);
+			freshTable().sourcedFrom({ get() {} }, { timeout: '1e13' });
+		});
+
+		it('bounds a read queued on a fill that started under a longer timeout by the current one', async function () {
+			const Table = freshTable();
+			getDatabases();
+			const source = {
+				get() {
+					sourceCalls++;
+					return new Promise((resolve, reject) => pendingCalls.push({ resolve, reject }));
+				},
+			};
+			Table.sourcedFrom(source, { timeout: 60 });
+			const first = read('lowered', undefined, Table).catch(() => {});
+			await waitFor(() => sourceCalls === 1);
+			Table.sourcedFrom(source, { timeout: 0.05 });
+			const started = performance.now();
+			const { reason, at } = await settled(read('lowered', undefined, Table));
+			assert.equal(reason?.statusCode, 504);
+			assert.ok(at - started < 1000, `failed after ${at - started}ms`);
+			pendingCalls[0].resolve(undefined);
+			await first;
+			await waitFor(() => !Table.primaryStore.hasLock('lowered'));
 		});
 
 		it('applies the timeout of a repeated registration of the same source, and keeps it when one omits it', async function () {
