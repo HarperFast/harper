@@ -381,6 +381,29 @@ describe('Source fill timeout', function () {
 		}
 	});
 
+	it("keeps a read that waited on another thread's fill on the fill its own thread starts next", async function () {
+		if (isLmdb) this.skip();
+		const otherThread = new RocksDatabase(TimeoutTable.primaryStore.rootStore.path).open();
+		try {
+			assert.equal(otherThread.tryLock('elsewhere-then-joined'), true);
+			const first = settled(read('elsewhere-then-joined'));
+			const second = settled(read('elsewhere-then-joined'));
+			await waitFor(() => parked === 2);
+			const parkedAt = performance.now();
+			await delay((TIMEOUT * 2) / 3);
+			otherThread.unlock('elsewhere-then-joined');
+			await waitFor(() => sourceCalls === 1 && parked === 3);
+			// answer once both reads have spent their first timeout, within the timeout of the fill one of them leads
+			await delay(Math.max(0, parkedAt + TIMEOUT + 20 - performance.now()));
+			pendingCalls[0].resolve({ id: 'elsewhere-then-joined', name: 'joined' });
+			assert.equal((await first).value?.name, 'joined');
+			assert.equal((await second).value?.name, 'joined');
+			assert.equal(sourceCalls, 1);
+		} finally {
+			otherThread.close();
+		}
+	});
+
 	it("adds its record context once to a timed-out wait on another thread's fill that an outer table rethrows", async function () {
 		if (isLmdb) this.skip();
 		const Outer = table({
