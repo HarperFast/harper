@@ -636,6 +636,15 @@ function readGithubVariable(repository: string, name: string): VariableState {
 
 /** A target can carry `user:password@`, with or without a scheme; the value is printed, so that part is dropped. */
 export function withoutCredentials(value: string): string {
+	try {
+		// The URL parser finds userinfo in spellings the pattern below misses, such as `https:///user:password@host`.
+		const url = new URL(value);
+		if (url.username || url.password) {
+			url.username = '';
+			url.password = '';
+			return url.href;
+		}
+	} catch {}
 	return value.replace(/^((?:[a-z][a-z0-9+.-]*:)?\/\/)?[^/?#@]*@/i, '$1');
 }
 
@@ -807,9 +816,7 @@ export function assertGithubVariableSettable(
 	}
 	if (action === 'keep' && deployAction && !deployActionTakes((current as { value: string }).value)) {
 		throw cliError(
-			`The ${name} variable on ${fullName} names this cluster as ${withoutCredentials((current as { value: string }).value)}, ` +
-				`but ${deployAction}, which takes only a URL, https:// unless the host is a loopback address, with no user ` +
-				`or password in it. Set it with:\n  gh variable set ${name} --repo ${fullName} --body ${audience}\nNothing was changed.`
+			`${untakenTarget(name, fullName, (current as { value: string }).value, audience, deployAction)}\nNothing was changed.`
 		);
 	}
 	if (action === 'unknown' && !allowUnverified) {
@@ -818,6 +825,37 @@ export function assertGithubVariableSettable(
 				'or pass allow_unverified=true to set it yourself afterwards. Nothing was changed.'
 		);
 	}
+}
+
+function untakenTarget(name: string, fullName: string, value: string, audience: string, deployAction: string): string {
+	return (
+		`The ${name} variable on ${fullName} names this cluster as ${withoutCredentials(value)}, but ${deployAction}, ` +
+		'which takes only a URL, https:// unless the host is a loopback address, with no user or password in it. ' +
+		`Set it with:\n  gh variable set ${name} --repo ${fullName} --body ${audience}`
+	);
+}
+
+/** Thrown once setup has found the variable naming another cluster, which is where the workflow's runs then go. */
+export class VariableNamesAnotherCluster extends Error {
+	statusCode = 400;
+}
+
+/** Whether a step of the workflow runs HarperFast/deploy-action with the variable as its `target`. */
+export function passesTargetToDeployAction(content: string, name: string): boolean {
+	const { workflow } = parseWorkflow(content);
+	const reference = new RegExp(String.raw`\bvars\s*(?:\.\s*${name}\b|\[\s*(['"])${name}\1\s*\])`, 'i');
+	const jobs = workflow?.jobs && typeof workflow.jobs === 'object' ? Object.values(workflow.jobs) : [];
+	return jobs.some(
+		(job: any) =>
+			Array.isArray(job?.steps) &&
+			job.steps.some(
+				(step: any) =>
+					typeof step?.uses === 'string' &&
+					/^HarperFast\/deploy-action@/i.test(step.uses.trim()) &&
+					typeof step.with?.target === 'string' &&
+					reference.test(step.with.target)
+			)
+	);
 }
 
 /** The target rules of the pinned HarperFast/deploy-action (`src/inputs.ts`), which are narrower than the CLI's. */
@@ -832,7 +870,7 @@ function deployActionTakes(target: string): boolean {
 }
 
 /** Sets a repository variable to the cluster's target unless it already names one; throws, after the cluster part, when it can't. */
-export function setupGithubVariable(fullName: string, name: string, audience: string): void {
+export function setupGithubVariable(fullName: string, name: string, audience: string, deployAction?: string): void {
 	const setCommand = `  gh variable set ${name} --repo ${fullName} --body ${audience}`;
 	let current = readGithubVariable(fullName, name);
 	let action = variableAction(current, audience);
@@ -848,12 +886,17 @@ export function setupGithubVariable(fullName: string, name: string, audience: st
 			}
 		}
 	}
+	if (action === 'keep' && deployAction && !deployActionTakes((current as { value: string }).value)) {
+		throw cliError(
+			`The cluster is set up. ${untakenTarget(name, fullName, (current as { value: string }).value, audience, deployAction)}`
+		);
+	}
 	if (action === 'keep') {
 		console.log(chalk.green(`✓ The ${name} variable on ${fullName} is already ${audience}.`));
 		return;
 	}
 	if (action === 'conflict') {
-		throw cliError(
+		throw new VariableNamesAnotherCluster(
 			`The cluster is set up, but the ${name} variable on ${fullName} is ` +
 				`${withoutCredentials((current as { value: string }).value)}, so its workflows deploy there; setup left it as it is. ` +
 				`To deploy to ${audience} instead, set it with:\n${setCommand}`
