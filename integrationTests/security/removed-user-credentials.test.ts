@@ -3,9 +3,9 @@
  */
 import { ok, strictEqual } from 'node:assert';
 import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { after, before, suite, test } from 'node:test';
-import { startHarper, teardownHarper, type ContextWithHarper } from '@harperfast/integration-testing';
+import { setupHarperWithFixture, teardownHarper, type ContextWithHarper } from '@harperfast/integration-testing';
 import { waitFor } from '../../unitTests/waitFor.js';
 
 const initialize = {
@@ -18,6 +18,7 @@ const initialize = {
 		clientInfo: { name: 'removed-user-credentials', version: '1' },
 	},
 };
+const FIXTURE_PATH = resolve(import.meta.dirname, 'fixtures', 'removed-user-credentials');
 const password = 'Credential-revocation-test!';
 const skipOperationsLogin =
 	process.env.HARPER_RUNTIME === 'bun' && 'Bun Operations API does not provide the login session helper';
@@ -27,7 +28,7 @@ suite('Stored user credential revocation', (ctx: ContextWithHarper) => {
 	let origin: string;
 
 	before(async () => {
-		await startHarper(ctx, {
+		await setupHarperWithFixture(ctx, FIXTURE_PATH, {
 			config: {
 				authentication: { authorizeLocal: false },
 				logging: { auditAuthEvents: { logFailed: true } },
@@ -55,6 +56,25 @@ suite('Stored user credential revocation', (ctx: ContextWithHarper) => {
 			headers: { 'Content-Type': 'application/json', ...headers },
 			body: JSON.stringify(body),
 		});
+	}
+
+	async function rest(pathname: string, headers: Record<string, string>, body?: Record<string, unknown>) {
+		const response = await fetch(new URL(pathname, ctx.harper.httpURL), {
+			method: body ? 'POST' : 'GET',
+			headers: body ? { 'Content-Type': 'application/json', ...headers } : headers,
+			body: body && JSON.stringify(body),
+		});
+		const text = await response.text();
+		const username: string | null | undefined =
+			response.status === 200 && text.startsWith('{') ? JSON.parse(text).username : undefined;
+		return { status: response.status, username, text, cookies: response.headers.getSetCookie() };
+	}
+
+	async function failedAuthenticationEvents(marker: string): Promise<string[]> {
+		const log = await readFile(join(ctx.harper.logDir ?? join(ctx.harper.dataRootDir, 'log'), 'hdb.log'), 'utf8');
+		return log
+			.split(/(?=^\d{4}-\d{2}-\d{2}T)/m)
+			.filter((entry) => entry.includes('[auth-event]') && entry.includes(marker));
 	}
 
 	function mcp(headers: Record<string, string>) {
@@ -218,19 +238,89 @@ suite('Stored user credential revocation', (ctx: ContextWithHarper) => {
 			);
 			await expectStatus(denied, 401);
 			strictEqual(denied.headers.get('set-cookie'), null, 'the unrelated cookie should be left alone');
-			const logPath = join(ctx.harper.logDir ?? join(ctx.harper.dataRootDir, 'log'), 'hdb.log');
-			const auditEvent = await waitFor(
+			const [auditEvent] = (await waitFor(
 				async () => {
-					const log = await readFile(logPath, 'utf8');
-					return log
-						.split(/(?=^\d{4}-\d{2}-\d{2}T)/m)
-						.find((entry) => entry.includes('[auth-event]') && entry.includes(referer));
+					const events = await failedAuthenticationEvents(referer);
+					return events.length > 0 && events;
 				},
 				{ timeout: 5000, message: 'expected a failed authentication audit event' }
-			);
+			)) as string[];
 			const sessionId = session.Cookie.slice(session.Cookie.indexOf('=') + 1);
-			ok(typeof auditEvent === 'string');
 			ok(!auditEvent.includes(sessionId), 'authentication audit events must not contain a raw session ID');
+		}
+	);
+
+	for (const [change, mutation, restore] of [
+		['dropped', { operation: 'drop_user' }, { operation: 'add_user', password, role: 'credential_test', active: true }],
+		['deactivated', { operation: 'alter_user', active: false }, { operation: 'alter_user', active: true }],
+	] as const) {
+		for (const [surface, signInPath] of [
+			['the built-in login resource', '/login'],
+			['a custom sign-in Resource', '/SignIn/'],
+		] as const) {
+			test(
+				`${surface} replaces the session of a ${change} user on the application port`,
+				{ skip: skipOperationsLogin },
+				async () => {
+					const retired = `retired_${change}_${signInPath.replace(/\W/g, '').toLowerCase()}`;
+					const replacement = `replacement_${change}_${signInPath.replace(/\W/g, '').toLowerCase()}`;
+					await addUser(retired);
+					await addUser(replacement);
+					const stale = await issueCookie(retired);
+					await waitFor(async () => (await rest('/Private/', stale)).username === retired, {
+						timeout: 5000,
+						message: 'expected the live session to authenticate on the application port',
+					});
+					await expectStatus(await operation({ ...mutation, username: retired }, admin), 200);
+
+					const denied = await rest('/Private/', stale);
+					strictEqual(denied.status, 401, denied.text);
+					const anonymous = await rest('/WhoAmI/', stale);
+					strictEqual(anonymous.status, 200);
+					strictEqual(anonymous.username, null, 'the stale cookie is no credential');
+
+					const signedIn = await rest(signInPath, stale, { username: replacement, password });
+					strictEqual(signedIn.status, 200, signedIn.text);
+					const cookieName = stale.Cookie.split('=')[0];
+					const fresh = signedIn.cookies
+						.map((value) => value.split(';')[0])
+						.find((value) => value.startsWith(`${cookieName}=`));
+					ok(fresh && fresh !== stale.Cookie, 'expected a fresh session ID');
+					strictEqual((await rest('/Private/', { ...stale, Cookie: fresh })).username, replacement);
+
+					await expectStatus(await operation({ ...restore, username: retired }, admin), 200);
+					strictEqual((await rest('/WhoAmI/', stale)).username, null, 'the superseded session must stay retired');
+					strictEqual((await rest('/Private/', stale)).status, 401);
+				}
+			);
+		}
+	}
+
+	test(
+		'a retained rejected cookie writes one failed authentication audit event',
+		{ skip: skipOperationsLogin },
+		async () => {
+			await addUser('audit_retained_cookie');
+			const referer = `${origin}/retained-cookie-audit`;
+			const stale = { ...(await issueCookie('audit_retained_cookie')), Referer: referer };
+			await waitFor(async () => (await rest('/Private/', stale)).username === 'audit_retained_cookie', {
+				timeout: 5000,
+				message: 'expected the live session to authenticate on the application port',
+			});
+			await expectStatus(await operation({ operation: 'drop_user', username: 'audit_retained_cookie' }, admin), 200);
+			for (let request = 0; request < 5; request++) strictEqual((await rest('/WhoAmI/', stale)).username, null);
+
+			// one worker writes its log in order, so this later failure proves the earlier ones are on disk
+			const flushed = `${origin}/retained-cookie-audit-flushed`;
+			const unknown = `Basic ${Buffer.from('audit_flush_marker:x').toString('base64')}`;
+			strictEqual((await rest('/WhoAmI/', { Authorization: unknown, Referer: flushed })).status, 401);
+			await waitFor(async () => (await failedAuthenticationEvents(flushed)).length > 0, {
+				timeout: 5000,
+				message: 'expected the flush marker audit event',
+			});
+			const events = await failedAuthenticationEvents(`${referer}'`);
+			strictEqual(events.length, 1, events.join('\n'));
+			ok(events[0].includes("auth_strategy: 'Session'"), events[0]);
 		}
 	);
 });
