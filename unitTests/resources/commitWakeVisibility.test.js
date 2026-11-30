@@ -189,8 +189,10 @@ describe('whenNextTransaction wakes for another thread’s commit', function () 
 			resolveTaken({ wake });
 		});
 		await request({ arm: true, database: 'commitWakeDrain' }, 'armed');
-		// the worker went quiet; so must this thread, or an older notice could stand in for commit 1's
-		for (let seen = -1; seen !== notices;) {
+		// the worker went quiet; so must this thread, with the marker's notice in, or an older notice could stand in
+		const deadline = Date.now() + WAKE_TIMEOUT_MS;
+		for (let seen = -1; seen !== notices || notices === 0;) {
+			assert.ok(Date.now() < deadline, 'the marker write was announced on this thread');
 			seen = notices;
 			await delay(20);
 		}
