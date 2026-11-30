@@ -356,7 +356,7 @@ describe('harper preview setup (harper#3609)', () => {
 			assert.strictEqual(await wasPosted(), false);
 			assert.match(
 				printed(),
-				/preview\.yaml on main is not the starter it writes\. Commit the starter to main, then run setup again\./
+				/preview\.yaml on main is not the starter it writes\. Either commit the starter there in its place and run setup again, or check every job of the copy there and create the policy yourself\./
 			);
 			assert.ok((await ghCalls()).some((call) => /contents\/\.github\/workflows\/preview\.yaml\?ref=main/.test(call)));
 		});
@@ -456,7 +456,7 @@ describe('harper preview setup (harper#3609)', () => {
 			assert.match(printed(), /Setup created none: GitHub did not show the rules of policy "Mystery"\./);
 		});
 
-		it("creates none when GitHub will not show a policy's details, and prints the steps and the command", async () => {
+		it("creates none, and prints no command, when GitHub will not show a policy's details", async () => {
 			await fakeGh({
 				list: policyList([policy({ source_type: 'Organization', source: 'acme', name: 'Org rules', hidden: true })]),
 			});
@@ -466,10 +466,10 @@ describe('harper preview setup (harper#3609)', () => {
 				printed(),
 				/Setup could not read its Actions policies \(GitHub did not show the details of organization policy "Org rules" \(acme\) \(gh: Not Found \(HTTP 404\)\)\), so it created none\./
 			);
-			assert.match(printed(), /printf '%s' /);
+			assert.doesNotMatch(printed(), /printf/);
 		});
 
-		it('falls back to the steps and the command when GitHub refuses, without failing setup', async () => {
+		it('falls back to the steps, and the command once it read every policy, when GitHub refuses, without failing setup', async () => {
 			await fakeGh({ list: { script: forbidden } });
 			await setup({ actions_policy: true });
 			let text = printed();
@@ -479,16 +479,7 @@ describe('harper preview setup (harper#3609)', () => {
 			);
 			assert.match(text, /make sure an Active policy targets only \.github\/workflows\/preview\.yaml/);
 			assert.ok(text.includes(ACTIONS_POLICY_DOCS));
-			assert.ok(
-				text.includes(
-					`printf '%s' '${JSON.stringify({
-						name: POLICY_NAME,
-						enforcement: 'active',
-						conditions: { workflow_path: { include: ['.github/workflows/preview.yaml'], exclude: [] } },
-						rules: [{ type: 'restrict_action_events', parameters: { allowed_events: ['pull_request_target'] } }],
-					})}' | gh api --hostname github.com --method POST -H 'X-GitHub-Api-Version: 2026-03-10' repos/acme/shop/actions/policies --input -`
-				)
-			);
+			assert.doesNotMatch(text, /printf/);
 			assert.match(text, /Set the HARPER_PREVIEW_TARGET variable on acme\/shop/);
 
 			output.length = 0;
@@ -498,7 +489,16 @@ describe('harper preview setup (harper#3609)', () => {
 			text = printed();
 			assert.ok(await wasPosted());
 			assert.match(text, /Setup could not create the policy \(gh: Must have admin rights to Repository\. \(HTTP 403\)/);
-			assert.match(text, /Or, as an admin of acme\/shop:\n {2}printf '%s' /);
+			assert.ok(
+				text.includes(
+					`Or, as an admin of acme/shop:\n  printf '%s' '${JSON.stringify({
+						name: POLICY_NAME,
+						enforcement: 'active',
+						conditions: { workflow_path: { include: ['.github/workflows/preview.yaml'], exclude: [] } },
+						rules: [{ type: 'restrict_action_events', parameters: { allowed_events: ['pull_request_target'] } }],
+					})}' | gh api --hostname github.com --method POST -H 'X-GitHub-Api-Version: 2026-03-10' repos/acme/shop/actions/policies --input -`
+				)
+			);
 			assert.match(text, /Set the HARPER_PREVIEW_TARGET variable on acme\/shop/);
 			assert.match(
 				text,
