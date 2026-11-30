@@ -565,7 +565,6 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 	subscriptions.passYielded = false;
 	try {
 		try {
-			// rocksdb will pass this in, but with lmdb, we have to re-create the iterable
 			if (!auditLogIterable)
 				auditLogIterable = auditStore.getRange({
 					start: subscriptions.lastTxnTime,

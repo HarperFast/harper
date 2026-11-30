@@ -12,10 +12,27 @@ let pending;
 function releaseIfDue() {
 	if (!pending || !pending.done || (!pending.error && notifications.get(pending.database) < pending.notifications))
 		return;
-	const flag = new Int32Array(pending.settled);
-	Atomics.store(flag, 0, pending.error ? 2 : 1);
-	Atomics.notify(flag, 0);
+	const due = pending;
 	pending = undefined;
+	// waiting for quiet keeps a baseline one too low from releasing before the last write's notification
+	whenQuiet(due.database).then(() => {
+		const flag = new Int32Array(due.settled);
+		Atomics.store(flag, 0, due.error ? 2 : 1);
+		Atomics.notify(flag, 0);
+	});
+}
+
+async function whenQuiet(database) {
+	let seen = notifications.get(database);
+	let quietSince = Date.now();
+	while (Date.now() - quietSince < 20) {
+		await new Promise((resolve) => setTimeout(resolve, 1));
+		if (notifications.get(database) !== seen) {
+			seen = notifications.get(database);
+			quietSince = Date.now();
+		}
+	}
+	return seen;
 }
 
 async function handle(message) {
@@ -35,21 +52,14 @@ async function handle(message) {
 			notifications.set(database, notifications.get(database) + 1);
 			releaseIfDue();
 		});
-		// A setup commit's notification can still arrive after arming. Counting only once notifications go quiet makes
-		// that unlikely; if it happens anyway, the release comes early and the snapshot tests fail rather than pass.
+		// a setup commit's notification can arrive after arming; sampling once quiet makes counting one unlikely
 		await Records.put('arm-marker', { name: 'arm marker' });
 		const deadline = Date.now() + 5000;
-		let seen = 0;
-		let quietSince = Date.now();
-		while (seen === 0 || Date.now() - quietSince < 20) {
+		while (notifications.get(database) === 0) {
 			if (Date.now() > deadline) throw new Error('the marker write was never announced');
 			await new Promise((resolve) => setTimeout(resolve, 1));
-			if (notifications.get(database) !== seen) {
-				seen = notifications.get(database);
-				quietSince = Date.now();
-			}
 		}
-		baselines.set(database, seen);
+		baselines.set(database, await whenQuiet(database));
 		return { armed: database };
 	}
 	const { id, settled } = message;
