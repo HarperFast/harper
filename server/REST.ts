@@ -290,7 +290,7 @@ function releaseWithBody(response, opening, serialized: boolean) {
 	if (watched !== body) response.body = watched;
 }
 
-// A transport streams an iterable through Readable.from; adapting one REST serialized here lets the release see it end.
+// A transport adapts an iterable body to a stream; adapting one REST serialized here lets the release see it end.
 function watchBody(body, opening, serialized: boolean) {
 	if (serialized && isStreamedIterable(body)) body = Readable.from(body);
 	if (typeof body?.once === 'function') body.once('close', () => releaseSearchOpening(opening, body.readableEnded));
