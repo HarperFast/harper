@@ -267,6 +267,8 @@ Tables share logs and purges delete whole files, so a table-scoped purge is 400 
 
 Replay reads bases with `uncachedRead`: cached WeakRefs kept the backlog alive (#2950). Its guards prove neither durability nor peer completeness: copy and verify before re-cloning (#2951).
 
+Replay starts at the recorded flush position, which can trail the store, so it re-delivers writes rows already hold. Re-applying one at its own version sets `VERSION_REUSED` (full-text search then drops the row) and folds an `add` twice. The replayed entry is in the log either way, so a log lookup proves nothing (`isReDeliveredDuplicate`); `replayRowHolds` takes proof from the committed row only: its identity or refs (`isAuditEntryWrite`), or its predecessor chain reaching the write's key from its origin, where an edge recorded without one counts only if a single origin logged that key. Without proof the write applies as before (`replayHeldWrites.test.js`).
+
 ## Query-plan range estimation blends statistical estimates by confidence
 
 - **The estimated range is the executed range**: `getRange` and `estimateCount` share `translateIndexBounds` (`searchBooleanFalseIndex.test.js`).
