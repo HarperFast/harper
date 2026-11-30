@@ -6,7 +6,7 @@ import {
 } from '@harperfast/rocksdb-js';
 import { isReservedForLocalAppend } from './originClosedFloor.ts';
 import { ExtendedIterable } from '@harperfast/extended-iterable';
-import { compareKeys } from 'ordered-binary';
+import { toBufferKey } from 'ordered-binary';
 import { exportIdMapping, getIdOfRemoteNode, getNodeNameForId } from './nodeIdMapping.ts';
 import { Decoder, readAuditEntry, ENTRY_DATAVIEW, type AuditRecord, createAuditEntry } from './auditStore.ts';
 import { HAS_STRUCTURE_UPDATE } from './RecordEncoder.ts';
@@ -255,6 +255,8 @@ export class RocksTransactionLogStore extends EventEmitter {
 			}
 			// this is a request for a transaction log entry by a timestamp
 			const sharedLog = typeof nodeId === 'number' && nodeId !== 0 && !this.logById(nodeId);
+			// decoding builds a new array on each read, so a composite id matches by its stored bytes
+			const recordBytes = typeof recordId === 'object' && recordId !== null ? toBufferKey(recordId) : undefined;
 			for (const entry of this.getRange({
 				start: key,
 				exactStart: true,
@@ -264,8 +266,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 				if (entry.txnLogKey !== key) return; // no longer in this transaction
 				if (
 					entry.tableId === tableId &&
-					(entry.recordId === recordId ||
-						(typeof recordId === 'object' && recordId !== null && compareKeys(entry.recordId, recordId) === 0)) &&
+					(recordBytes ? sameRecordBytes(entry, recordBytes) : entry.recordId === recordId) &&
 					(!sharedLog || entry.nodeId === nodeId)
 				) {
 					return entry;
@@ -793,4 +794,9 @@ export class RocksTransactionLogStore extends EventEmitter {
 
 	/** Removes nothing: a transaction log loses entries only as whole files (`purgeLogs`). */
 	async remove() {}
+}
+
+function sameRecordBytes(entry: any, recordBytes: Buffer): boolean {
+	const stored = entry.getBinaryRecordId?.();
+	return stored !== undefined && Buffer.compare(stored, recordBytes) === 0;
 }

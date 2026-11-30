@@ -924,6 +924,8 @@ const UNREACHED_LOG_LIMIT_MS = 5000;
 // buffer the entire backward chain per record, synchronously, on every worker — pinning the JS heap
 // until the worker OOMs (issue #1114). Beyond this depth we fall back to a bounded reconciliation.
 const MAX_OUT_OF_ORDER_AUDIT_DEPTH = 1000;
+// frames a replay transaction keeps scanned for its row proofs
+const MAX_REPLAY_FRAME_SCANS = 16;
 // Cap on audit records inspected while backfilling a subscription's `previousCount` history,
 // independent of `count` (the number of accepted events collected). `count` only decrements on
 // records that pass a rowFilter, so an all-deny predicate would otherwise force
@@ -2403,11 +2405,8 @@ export function makeTable(options): TableResourceClass {
 	let lastEvictionCompletion: Promise<void> = Promise.resolve();
 	let recordExpirationCompletion: Promise<void> = Promise.resolve();
 	const maintenanceCommits = new Set<Promise<unknown>>();
-	// soleEntryAt's per-replay-transaction scan of one log key
-	const replayKeyScans = new WeakMap<
-		DatabaseTransaction,
-		{ txnLogKey: number; byId: Map<any, any>; composite: any[] }
-	>();
+	// a replay transaction's transaction-log frames, by log and key, each indexed by stored record key
+	const replayFrameScans = new WeakMap<DatabaseTransaction, Map<string, Map<string, any[]> | null>>();
 	let maintenanceClosed = false;
 	let droppingTable = false;
 	let createdTimeProperty: Attribute | undefined,
@@ -7373,7 +7372,15 @@ export function makeTable(options): TableResourceClass {
 							replaying &&
 							isRocksDB &&
 							audit &&
-							replayRowHolds(write, existingEntry, committedBy, appendedLogKey, options?.nodeId, txnTime, fullUpdate)
+							replayRowHolds(
+								write,
+								existingEntry,
+								committedBy,
+								appendedLogKey,
+								options?.nodeId,
+								txnTime,
+								fullUpdate && precedesExisting === 0
+							)
 						) {
 							write.skipped = true;
 							return;
@@ -15174,32 +15181,43 @@ export function makeTable(options): TableResourceClass {
 		txnLogKey: number,
 		nodeId: number | undefined,
 		version: number,
-		needsBody = false
+		fillsStub = false
 	): boolean {
+		// once an earlier write of this frame re-applied, the row no longer shows what the rest did
+		if (followsAppliedWrite(write)) return false;
 		const row = identityBase(write, existingEntry, committedBy);
-		if (!row || (needsBody && needsOwnerBody(write.key, row))) return false;
+		if (!row) return false;
 		const origin = nodeId ?? 0;
 		const id = write.key;
+		// the store holds a transaction whole, so an owner stub at this write's key came from this frame only if
+		// the frame's last write to the record invalidated it
+		if (fillsStub && needsOwnerBody(id, row)) {
+			const frameEntries = replayLoggedEntries(committedBy, txnLogKey, origin, id);
+			if (frameEntries?.[frameEntries.length - 1]?.type !== 'invalidate') return false;
+		}
 		const budget = { steps: MAX_OUT_OF_ORDER_AUDIT_DEPTH };
 		let refs = row.additionalAuditRefs;
-		let previous = boundedAuditHead(id, row.version, row.nodeId, refs, budget);
+		let headVersion = row.version;
+		let headNodeId = row.nodeId;
 		for (let atRow = true; ; atRow = false) {
 			if (refs?.length && auditRefIndex(refs, txnLogKey, origin) >= 0) return true;
-			// a version is a log key only when no refs can name a different head
-			if (!previous || (refs?.length && !previous.entry) || previous.txnLogKey == null) return false;
-			const key = previous.txnLogKey;
-			const keyOrigin = atRow ? (previous.nodeId ?? 0) : previous.nodeId;
+			const head = boundedAuditHead(id, headVersion, headNodeId, refs, budget);
+			if (!head || head.txnLogKey == null) return false;
+			if (refs?.length && !replayHeadVerified(head, refs, id, committedBy, budget)) return false;
+			const key = head.txnLogKey;
+			const keyOrigin = atRow ? (head.nodeId ?? 0) : head.nodeId;
 			if (key === txnLogKey && keyOrigin === origin) return true;
 			if (--budget.steps < 0) return false;
 			const entry =
 				keyOrigin == null
 					? soleEntryAt(key, id, committedBy)
-					: (previous.entry ?? auditStore.getSync(key, tableId, id, keyOrigin, true));
+					: (head.entry ?? replayLoggedEntries(committedBy, key, keyOrigin, id)?.[0]);
 			if (!entry) return false;
 			if (key === txnLogKey && (entry.nodeId ?? 0) === origin) return true;
 			if (!(entry.version >= version)) return false;
 			refs = entry.previousAdditionalAuditRefs;
-			previous = boundedAuditHead(id, entry.previousVersion, entry.previousNodeId, refs, budget);
+			headVersion = entry.previousVersion;
+			headNodeId = entry.previousNodeId;
 		}
 	}
 
@@ -15219,36 +15237,102 @@ export function makeTable(options): TableResourceClass {
 		return result.value;
 	}
 
+	/** A version stands in for its head's log key only when no ref's entry, which could be the head, is missing. */
+	function replayHeadVerified(
+		head: { txnLogKey: number | undefined; nodeId: number | undefined; entry?: any },
+		refs: Array<{ version: number; nodeId: number }>,
+		id: Id,
+		committedBy: DatabaseTransaction,
+		budget: { steps: number }
+	): boolean {
+		if (!head.entry) return false;
+		if (auditRefIndex(refs, head.txnLogKey, head.nodeId) >= 0) return true;
+		for (const ref of refs) {
+			if (--budget.steps < 0 || !replayLoggedEntries(committedBy, ref.version, ref.nodeId ?? 0, id)?.length)
+				return false;
+		}
+		return true;
+	}
+
+	/** This record's entries in one origin's transaction at a log key, as `getSync` finds them; null if unreadable. */
+	function replayLoggedEntries(committedBy: DatabaseTransaction, txnLogKey: number, origin: number, id: Id) {
+		const ownLog = Boolean(auditStore.logById(origin));
+		if (!ownLog && !auditStore.isLocalOrigin(origin)) return;
+		const frame = replayFrame(committedBy, txnLogKey, origin);
+		if (frame === null) return null;
+		const entries = frame.get(storedRecordKey(id));
+		return ownLog ? entries : entries?.filter((entry) => (entry.nodeId ?? 0) === origin);
+	}
+
 	/**
 	 * This record's entry at a log key no origin was recorded for, when exactly one origin logged one there and no
-	 * prune can have removed another. A replay transaction scans a key once for all its records.
+	 * prune can have removed another.
 	 */
 	function soleEntryAt(txnLogKey: number, id: Id, committedBy: DatabaseTransaction): any {
 		if (!(txnLogKey >= getAuditFloor(auditStore))) return;
-		let scan = replayKeyScans.get(committedBy);
-		if (scan?.txnLogKey !== txnLogKey) {
-			scan = { txnLogKey, byId: new Map(), composite: [] };
-			for (const entry of auditStore.getRange({ start: txnLogKey, exactStart: true, readUncommitted: true })) {
-				if (entry.txnLogKey !== txnLogKey) break;
-				if (entry.tableId !== tableId) continue;
-				const recordId = entry.recordId;
-				if (typeof recordId === 'object' && recordId !== null) scan.composite.push(entry);
-				else scan.byId.set(recordId, soleOrigin(scan.byId.get(recordId), entry));
-			}
-			replayKeyScans.set(committedBy, scan);
-		}
-		if (typeof id !== 'object' || id === null) return scan.byId.get(id) ?? undefined;
+		const recordKey = storedRecordKey(id);
+		const logs = auditStore.loadLogs();
 		let found: any;
-		for (const entry of scan.composite) {
-			if (compareKeys(entry.recordId, id) === 0) found = soleOrigin(found, entry);
+		for (let logId = 0; logId < logs.length; logId++) {
+			if (!logs[logId]) continue;
+			const frame = replayFrame(committedBy, txnLogKey, logId);
+			if (frame === null) return;
+			for (const entry of frame.get(recordKey) ?? []) {
+				if (found && (found.nodeId ?? 0) !== (entry.nodeId ?? 0)) return;
+				found ??= entry;
+			}
 		}
-		return found ?? undefined;
+		return found;
 	}
 
-	/** null once two origins logged an entry for the record at the same key */
-	function soleOrigin(found: any, entry: any): any {
-		if (found === undefined) return entry;
-		return found && (found.nodeId ?? 0) === (entry.nodeId ?? 0) ? found : null;
+	/** One log's transaction at a log key, this table's entries by stored record key; null if any is undecodable. */
+	function replayFrame(committedBy: DatabaseTransaction, txnLogKey: number, logId: number) {
+		let scans = replayFrameScans.get(committedBy);
+		if (!scans) replayFrameScans.set(committedBy, (scans = new Map()));
+		const scanKey = `${logId}:${txnLogKey}`;
+		let frame = scans.get(scanKey);
+		if (frame !== undefined) {
+			// least recently used goes first: a batch's frame stays while each record's own frame passes through
+			scans.delete(scanKey);
+			scans.set(scanKey, frame);
+			return frame;
+		}
+		frame = new Map<string, any[]>();
+		try {
+			for (const entry of auditStore.getRange({
+				start: txnLogKey,
+				exactStart: true,
+				log: logId,
+				readUncommitted: true,
+			})) {
+				if (entry.txnLogKey !== txnLogKey) break;
+				if (entry.tableId !== tableId) {
+					if (entry.tableId !== undefined) continue;
+					frame = null;
+					break;
+				}
+				const recordBytes = entry.getBinaryRecordId?.();
+				if (!recordBytes) {
+					frame = null;
+					break;
+				}
+				const recordKey = Buffer.from(recordBytes.buffer, recordBytes.byteOffset, recordBytes.byteLength).toString(
+					'latin1'
+				);
+				const entries = frame.get(recordKey);
+				if (entries) entries.push(entry);
+				else frame.set(recordKey, [entry]);
+			}
+		} catch {
+			frame = null;
+		}
+		if (scans.size >= MAX_REPLAY_FRAME_SCANS) scans.delete(scans.keys().next().value);
+		scans.set(scanKey, frame);
+		return frame;
+	}
+
+	function storedRecordKey(id: Id): string {
+		return toBufferKey(id).toString('latin1');
 	}
 
 	/**

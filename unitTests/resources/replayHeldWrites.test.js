@@ -11,7 +11,7 @@ const { transaction } = require('#src/resources/transaction');
 const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
 const { fullTextDerivedIndexReadiness, setFullTextNativeBindingForTests } = require('#src/resources/derivedIndexes');
 const { loadFullTextNativeBinding } = require('#src/resources/indexes/fullTextNativeBinding');
-const { setMainIsWorker } = require('#src/server/threads/manageThreads');
+const { setMainIsWorker, getWorkerIndex } = require('#src/server/threads/manageThreads');
 const { waitFor } = require('../waitFor');
 const { supportsPublishedFullTextBinding } = require('./fullTextNativePlatform');
 
@@ -193,7 +193,18 @@ describe('Crash replay over rows that already hold the replayed writes', () => {
 		await Table.put(composite, { name: 'composite', count: 1 });
 		await Table.patch(composite, { count: { __op__: 'add', value: 1 } });
 		await Table.patch(composite, { name: 'last' });
+		await transaction({}, async () => {
+			await Table.put('putInvalidated', { name: 'put', count: 1 });
+			await Table.invalidate('putInvalidated');
+		});
+		await Table.put('twoPatches', { name: 'before', count: 1 });
+		await transaction({}, async () => {
+			await Table.patch('twoPatches', { name: 'first' });
+			await Table.patch('twoPatches', { count: { __op__: 'add', value: 1 } });
+		});
 		const ids = [
+			'putInvalidated',
+			'twoPatches',
 			composite,
 			'folded',
 			'tied',
@@ -216,6 +227,8 @@ describe('Crash replay over rows that already hold the replayed writes', () => {
 		assert.equal(before.folded.value.count, 2);
 		assert.equal(before.tied.value.count, 3);
 		assert.equal(before[composite].value.count, 2);
+		assert.equal(before.twoPatches.value.count, 2);
+		assert.ok(before.putInvalidated.metadataFlags & INVALIDATED, 'premise: the frame ends invalidated');
 		assert.ok(
 			!before.folded.additionalAuditRefs?.some((ref) => ref.version === folded + 1000),
 			'premise: a later write moved the folded increment off the row'
@@ -234,6 +247,20 @@ describe('Crash replay over rows that already hold the replayed writes', () => {
 		await replay();
 
 		for (const id of ids) assert.deepStrictEqual(stored(Table, id), before[id], id);
+	});
+
+	it('finds a composite id in the log by its stored bytes', async () => {
+		const { Table } = auditedTable();
+		const short = ['pair', 1];
+		const long = ['pair', 1, null];
+		await transaction({}, async () => {
+			await Table.put(short, { name: 'short', count: 1 });
+			await Table.put(long, { name: 'long', count: 1 });
+		});
+		const key = Table.primaryStore.getEntry(long).localTime;
+		// a decoded trailing null reads back as '', so compare element counts
+		assert.equal(Table.auditStore.getSync(key, Table.tableId, long, 0, true)?.recordId.length, 3);
+		assert.equal(Table.auditStore.getSync(key, Table.tableId, short, 0, true)?.recordId.length, 2);
 	});
 
 	it('does not take a row version for the log key of a different write', async () => {
@@ -321,31 +348,54 @@ describe('Crash replay over rows that already hold the replayed writes', () => {
 			await Table.publish('frame', { name: 'message' });
 			await Table.patch('frame', { count: { __op__: 'add', value: 1 } });
 		});
-		const expected = Object.fromEntries(['lost', 'behind', 'frame'].map((id) => [id, stored(Table, id)]));
+		await Table.put('invalidatedFrame', { name: 'first', count: 1 });
+		const invalidatedFrameFirst = Table.primaryStore.getBinarySync('invalidatedFrame');
+		await transaction({}, async () => {
+			await Table.put('invalidatedFrame', { name: 'second', count: 2 });
+			await Table.invalidate('invalidatedFrame');
+		});
+		await Table.put('patchFrame', { name: 'first', count: 1 });
+		const patchFrameFirst = Table.primaryStore.getBinarySync('patchFrame');
+		await transaction({}, async () => {
+			await Table.patch('patchFrame', { name: 'second' });
+			await Table.patch('patchFrame', { count: { __op__: 'add', value: 1 } });
+		});
+		const ids = ['lost', 'behind', 'frame', 'invalidatedFrame', 'patchFrame'];
+		const expected = Object.fromEntries(ids.map((id) => [id, stored(Table, id)]));
 		assert.equal(expected.frame.value.count, 2);
+		assert.equal(expected.patchFrame.value.count, 2);
+		assert.ok(expected.invalidatedFrame.metadataFlags & INVALIDATED, 'premise: the frame ends invalidated');
 		// what a crash leaves when the store held one write and not those after it
 		Table.primaryStore.removeSync('lost');
 		Table.primaryStore.putSync('behind', asBinary(behindFirst));
 		Table.primaryStore.putSync('frame', asBinary(frameFirst));
+		Table.primaryStore.putSync('invalidatedFrame', asBinary(invalidatedFrameFirst));
+		Table.primaryStore.putSync('patchFrame', asBinary(patchFrameFirst));
 		assert.equal(Table.primaryStore.getEntry('behind').value.count, 1, 'premise: the row is back at its first write');
 		assert.equal(Table.primaryStore.getEntry('frame').value.count, 1, 'premise: the row is back at its first write');
 
 		await replay();
 
-		for (const id of ['lost', 'behind', 'frame']) {
+		for (const id of ids) {
 			const after = stored(Table, id);
 			assert.deepStrictEqual(after.value, expected[id].value, id);
 			assert.equal(after.version, expected[id].version, id);
-			assert.equal(after.metadataFlags & VERSION_REUSED, expected[id].metadataFlags & VERSION_REUSED, id);
+			assert.equal(
+				after.metadataFlags & (VERSION_REUSED | INVALIDATED),
+				expected[id].metadataFlags & (VERSION_REUSED | INVALIDATED),
+				id
+			);
 		}
 	});
 });
 
 describe('Full-text search after crash replay over rows the store already holds', () => {
 	let Product;
+	let wasMainWorker;
 
 	before(async function () {
 		if (isLMDB || !(await supportsPublishedFullTextBinding())) this.skip();
+		wasMainWorker = getWorkerIndex() === 0;
 		setMainIsWorker(true);
 		setFullTextNativeBindingForTests({
 			binding: await loadFullTextNativeBinding(),
@@ -355,11 +405,15 @@ describe('Full-text search after crash replay over rows the store already holds'
 	});
 
 	after(async () => {
-		const runtime = Product?.derivedIndexRuntime;
-		if (Product) Product.derivedIndexRuntime = undefined;
-		if (runtime) await runtime.close();
-		setFullTextNativeBindingForTests(undefined);
-		setMainIsWorker(false);
+		if (wasMainWorker === undefined) return;
+		try {
+			const runtime = Product?.derivedIndexRuntime;
+			if (Product) Product.derivedIndexRuntime = undefined;
+			if (runtime) await runtime.close();
+		} finally {
+			setFullTextNativeBindingForTests(undefined);
+			setMainIsWorker(wasMainWorker);
+		}
 	});
 
 	it('keeps returning the replayed records', async () => {
