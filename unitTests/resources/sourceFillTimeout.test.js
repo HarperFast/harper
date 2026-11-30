@@ -289,7 +289,7 @@ describe('Source fill timeout', function () {
 			assert.equal(Table.sourceOptions, undefined);
 		});
 
-		it('applies the timeout of a repeated registration of the same source', async function () {
+		it('applies the timeout of a repeated registration of the same source, and keeps it when one omits it', async function () {
 			const Table = freshTable();
 			getDatabases();
 			const source = {
@@ -300,6 +300,7 @@ describe('Source fill timeout', function () {
 			};
 			Table.sourcedFrom(source, { timeout: 60 });
 			Table.sourcedFrom(source, { timeout: '0.05' });
+			Table.sourcedFrom(source, { expiration: 60 });
 			const started = performance.now();
 			const { reason, at } = await settled(read('repeated', undefined, Table));
 			assert.equal(reason.statusCode, 504);
