@@ -85,22 +85,113 @@ describe('authentication session helpers', function () {
 		await databases.system.hdb_session.delete(sessionIdOf(cookie));
 	});
 
-	it('rejects the built-in missing-user view even when an override delegates the session lookup', async () => {
+	describe('a session whose stored user is missing', () => {
 		const username = 'missing_session_user';
-		const { response } = await authenticate(remoteRequest(), (request) => request.session.update({ user: username }));
-		const cookie = sessionCookie(response);
-		const getUser = server.getUser;
-		server.getUser = (...args) => getUser.apply(server, args);
-		try {
+		let cookie;
+
+		beforeEach(async () => {
+			const { response } = await authenticate(remoteRequest(), (request) =>
+				request.session.update({ user: username, cart: ['widget'] })
+			);
+			cookie = sessionCookie(response);
 			await waitFor(async () => (await storedSession(cookie))?.user === username);
-			const request = remoteRequest({ cookie });
+		});
+
+		afterEach(() => databases.system.hdb_session.delete(sessionIdOf(cookie)));
+
+		it('carries no credential on application HTTP, even when an override delegates the lookup', async () => {
+			const getUser = server.getUser;
+			server.getUser = (...args) => getUser.apply(server, args);
+			try {
+				const request = remoteRequest({ cookie });
+				let session;
+				const { user, response } = await authenticate(request, (authenticated) => {
+					session = { ...authenticated.session };
+				});
+				assert.strictEqual(response.status, 200, 'the route decides, as for a request with no cookie');
+				assert.strictEqual(user, undefined);
+				assert.deepStrictEqual(Object.keys(session), ['update'], 'the refused session exposes none of its fields');
+				assert.strictEqual(getDeferredCredentialRejection(request), undefined);
+			} finally {
+				server.getUser = getUser;
+			}
+		});
+
+		it('keeps the rejection for a WebSocket upgrade', async () => {
+			const request = { ...remoteRequest({ cookie }), isWebSocket: true };
 			const { user } = await authenticate(request);
-			assert.strictEqual(user, undefined, 'middleware must not see the rejected principal');
+			assert.strictEqual(user, undefined);
 			assert.strictEqual(getDeferredCredentialRejection(request)?.status, 401);
-		} finally {
-			server.getUser = getUser;
-			await databases.system.hdb_session.delete(sessionIdOf(cookie));
-		}
+		});
+
+		it('answers 401 in place on the Operations API', async () => {
+			let reached = false;
+			const { response } = await authenticate({ ...remoteRequest({ cookie }), isOperationsServer: true }, () => {
+				reached = true;
+			});
+			assert.strictEqual(response.status, 401);
+			assert.strictEqual(reached, false);
+		});
+
+		it('retires the refused row when a sign-in replaces it', async () => {
+			const { user, response } = await authenticate(remoteRequest({ cookie }), (request) =>
+				request.login('admin', 'password')
+			);
+			assert.strictEqual(user, undefined, 'the handler starts with no principal');
+			const replacement = sessionCookie(response);
+			assert.notStrictEqual(replacement, cookie);
+			try {
+				assert.strictEqual(
+					(await storedSession(replacement))?.user,
+					'admin',
+					'login returns after its session is stored'
+				);
+				assert.ok(!(await storedSession(cookie)), 'the superseded binding must not outlive the sign-in');
+			} finally {
+				await databases.system.hdb_session.delete(sessionIdOf(replacement));
+			}
+		});
+
+		it('retires the refused row when the sign-in follows another write in the same request', async () => {
+			const { response } = await authenticate(remoteRequest({ cookie }), async (request) => {
+				await request.session.update({ cart: ['gadget'] });
+				await request.login('admin', 'password');
+			});
+			const replacement = sessionCookie(response);
+			try {
+				assert.strictEqual((await storedSession(replacement))?.user, 'admin');
+				assert.ok(!(await storedSession(cookie)), 'the earlier write must not make the sign-in forget the refused ID');
+			} finally {
+				await databases.system.hdb_session.delete(sessionIdOf(replacement));
+			}
+		});
+
+		it('leaves the refused row alone when a write sets no user', async () => {
+			const { response } = await authenticate(remoteRequest({ cookie }), (request) =>
+				request.session.update({ ...request.session, cart: ['gadget'] })
+			);
+			const replacement = sessionCookie(response);
+			assert.notStrictEqual(replacement, cookie);
+			try {
+				assert.deepStrictEqual((await storedSession(replacement)).cart, ['gadget']);
+				assert.strictEqual((await storedSession(replacement)).user, undefined);
+				assert.strictEqual(
+					(await storedSession(cookie)).user,
+					username,
+					'a replica that still has the user keeps its session'
+				);
+			} finally {
+				await databases.system.hdb_session.delete(sessionIdOf(replacement));
+			}
+		});
+
+		it('clears the presented row on sign-out', async () => {
+			const { response } = await authenticate(remoteRequest({ cookie }), (request) =>
+				request.session.update({ user: null })
+			);
+			assert.strictEqual(response.headers.get('Set-Cookie'), undefined);
+			assert.strictEqual((await storedSession(cookie)).user, null);
+		});
 	});
 
 	it('accepts a session principal supplied by the override without a stored user', async () => {
