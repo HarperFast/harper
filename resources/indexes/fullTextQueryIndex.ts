@@ -275,6 +275,7 @@ export class FullTextQueryIndex {
 						throw new DerivedIndexLagError('Timed out waiting for the local full-text query host; retry this query');
 					host = await this.#waitForDerivedHost(remaining, context?.signal);
 				}
+				context?.signal?.throwIfAborted();
 				if (this.#closed) throw new ServerError('Full-text index is closed', 503);
 				const state = host?.readiness().state;
 				if (state !== 'ready')
@@ -404,7 +405,7 @@ export class FullTextQueryIndex {
 		let abortListener: (() => void) | undefined;
 		const abort = context?.signal
 			? new Promise<never>((_resolve, reject) => {
-					abortListener = () => reject(context.signal.reason ?? new Error('Full-text search aborted'));
+					abortListener = () => reject(context.signal.reason);
 					if (context.signal.aborted) abortListener();
 					else context.signal.addEventListener('abort', abortListener, { once: true });
 				})

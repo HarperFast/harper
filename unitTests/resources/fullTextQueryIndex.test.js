@@ -2002,6 +2002,59 @@ describe('FullTextQueryIndex', () => {
 		});
 	}
 
+	for (const phase of ['binding', 'host']) {
+		it(`preserves explicit null cancellation during cold scoring ${phase} acquisition`, async () => {
+			const auditStore = sharedStore();
+			const readinessId = `null-cancellation-${phase}`;
+			publishDerivedIndexReadiness(auditStore, readinessId, 'ready');
+			const bindingReady = Promise.withResolvers();
+			let bindingStarted = false;
+			let searches = 0;
+			const { index } = simpleQueryIndex({
+				auditStore,
+				readinessId,
+				payload: publicationPayload(),
+				hits: () => [],
+				bindingReady: bindingReady.promise,
+				onBinding: () => {
+					bindingStarted = true;
+				},
+				onSearch: () => searches++,
+			});
+			if (phase === 'binding') attachCurrentCoverage(index, auditStore, readinessId);
+			const controller = new AbortController();
+			try {
+				const pending = index.search(
+					{
+						attribute: readinessId,
+						comparator: 'matches',
+						value: 'shoe',
+						waitForIndexMilliseconds: 5000,
+						fullTextQuery: { operator: 'boost', boost: 2, clause: { text: 'shoe', mode: 'any' } },
+					},
+					{ signal: controller.signal },
+					{ minResults: 1 }
+				);
+				const outcome = pending.then(
+					() => ({ fulfilled: true }),
+					(reason) => ({ reason })
+				);
+				if (phase === 'binding') await waitFor(() => bindingStarted);
+				else await waitFor(() => getEventListeners(controller.signal, 'abort').length > 0);
+				if (phase === 'host') attachCurrentCoverage(index, auditStore, readinessId);
+				controller.abort(null);
+				const closing = phase === 'host' ? index.close() : undefined;
+				assert.deepStrictEqual(await outcome, { reason: null });
+				await closing;
+				assert.strictEqual(searches, 0);
+				assert.strictEqual(getEventListeners(controller.signal, 'abort').length, 0);
+			} finally {
+				bindingReady.resolve();
+				await index.close();
+			}
+		});
+	}
+
 	it('observes a binding rejection after a scoring request is cancelled', async function () {
 		this.timeout(2000);
 		const auditStore = sharedStore();
