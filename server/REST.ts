@@ -780,14 +780,16 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 			error = new ClientError('The resource did not apply the write precondition', 501);
 			statusCode = 501;
 		}
+		// one error can answer several requests (a cache fill's failure is shared), so it is not modified here
+		let titleSuffix = '';
 		if (statusCode) {
 			if (statusCode === 500) harperLogger.warn(errorForLog(error));
 			else harperLogger.info(errorForLog(error));
 			if (statusCode === 405) {
-				if (error.method) error.message += ` to handle HTTP method ${error.method.toUpperCase() || ''}`;
+				if (error.method) titleSuffix = ` to handle HTTP method ${error.method.toUpperCase() || ''}`;
 				if (error.allow) {
-					error.allow.push('trace', 'head', 'options');
-					headers.setIfNone('Allow', error.allow.map((method) => method.toUpperCase()).join(', '));
+					const allow = [...error.allow, 'trace', 'head', 'options'];
+					headers.setIfNone('Allow', allow.map((method) => method.toUpperCase()).join(', '));
 				}
 			}
 		} else harperLogger.error(errorForLog(error));
@@ -809,7 +811,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 		const problemDetail = {
 			type: `error:${code}`, // eventually we want this to be a resolvable URI to our docs
 			code,
-			title: error.message ?? error.toString(),
+			title: (error.message ?? error.toString()) + titleSuffix,
 			status,
 			detail: error.detail,
 			instance: request.url,

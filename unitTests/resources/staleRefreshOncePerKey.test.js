@@ -52,7 +52,8 @@ describe('Stale-while-revalidate refreshes', function () {
 			],
 		});
 		getDatabases();
-		StaleTable.sourcedFrom(heldSource);
+		// without a deadline: a refresh that outlives its hold is covered in sourceFillTimeout.test.js
+		StaleTable.sourcedFrom(heldSource, { timeout: 0 });
 		StaleQueryTable.sourcedFrom(heldSource);
 		StaleQueryTable.prototype.allowStaleWhileRevalidate = () => true;
 		StaleAllowed = class extends StaleTable {
