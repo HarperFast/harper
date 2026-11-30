@@ -455,9 +455,9 @@ const DROPPED_SOURCE_CALL = Symbol('droppedSourceCall');
 // running then (one whose source read that table) does not share it either, while a source's reused error is
 // shared again by later fills
 const unsharedFailures = new WeakMap<object, number>();
-// when each failure was first shared with a fill's waiters: a fill already running then (an outer fill that
-// receives it) adds no context of its own, which would reach every other request holding it
-const sharedFailures = new WeakMap<object, number>();
+// when, and by which table, each failure was shared with its context: a fill of another table already running then
+// (an outer fill that receives it) adds no context of its own, which would reach every other request holding it
+const sharedFailures = new WeakMap<object, { at: number; table: unknown }>();
 const STALE_IF_ERROR_STATUSES = new Set([500, 502, 503, 504]);
 // Cap on eviction-batch commits in flight at once, so commit I/O overlaps scan/staging without
 // letting an unbounded number of open transactions (and their snapshots) accumulate.
@@ -922,7 +922,10 @@ export function ttlSecondsOf(table: string, field: string, value: unknown): numb
 function sourceTimeoutMsOf(table: string, value: unknown): number {
 	if (value === undefined) return DEFAULT_SOURCE_TIMEOUT;
 	if (value === null) throw new ClientError(`timeout of '${table}' must be a non-negative number of seconds, got null`);
-	const seconds = ttlSecondsOf(table, 'timeout', value);
+	const seconds =
+		typeof value === 'number' && Number.isFinite(value) && value > MAX_TTL_SECONDS
+			? MAX_TTL_SECONDS
+			: ttlSecondsOf(table, 'timeout', value);
 	return seconds === 0 ? 0 : Math.min(Math.ceil(seconds * 1000), MAX_SET_TIMEOUT_MS);
 }
 /** A TTL field as the catalog holds it: absent unless a valid positive number of seconds. */
@@ -13328,6 +13331,8 @@ export function makeTable(options): TableResourceClass {
 			// call the data source if it exists and will fulfill our request for data
 			if (source && source.get && (!source.get.reliesOnPrototype || source.prototype.get)) {
 				if (source.available?.(existingEntry) !== false) {
+					if (source.available && fill.deadline !== undefined && performance.now() >= fill.deadline)
+						throw DROPPED_SOURCE_CALL;
 					sourceContext.source = source;
 					const resolvedData = await source.get(id, sourceContext);
 					if (resolvedData) return resolvedData;
@@ -15892,11 +15897,18 @@ export function makeTable(options): TableResourceClass {
 				wake = resolve;
 				// only the fill holding the lock releases it; this thread's closed handle never hears of another
 				// thread's release, and its hasLock() throws, so a wait still settles
+				// and a wait no fill on this thread will settle ends at its budget even while the lock is held
+				const budgeted = waitStart !== undefined && heldFill?.source !== source;
+				const recheckIn = () =>
+					budgeted
+						? Math.min(sourceFillLockTimeout, Math.max(waitStart + budget - performance.now(), 0))
+						: sourceFillLockTimeout;
 				const recheck = () => {
-					if (recordLockHeld(id)) timer = setTimeout(recheck, sourceFillLockTimeout);
+					if (recordLockHeld(id) && !(budgeted && performance.now() - waitStart >= budget))
+						timer = setTimeout(recheck, recheckIn());
 					else resolve();
 				};
-				timer = setTimeout(recheck, sourceFillLockTimeout);
+				timer = setTimeout(recheck, recheckIn());
 			});
 			clearTimeout(timer);
 			if (heldFill) heldFill.waiters--;
@@ -15986,11 +15998,12 @@ export function makeTable(options): TableResourceClass {
 							}
 							if (TableResource.getResource !== unavailableResource) fill.failure = error;
 							appendErrorContext(error, ` while resolving record ${id} for ${tableName}`);
-							sharedFailures.set(error, performance.now());
+							sharedFailures.set(error, { at: performance.now(), table: TableResource });
 							if (leaderWaiting) {
-								recordAction(deadline, 'cache-resolution', tableName, null, 'fail');
+								const elapsed = performance.now() - start;
+								recordAction(elapsed, 'cache-resolution', tableName, null, 'fail');
 								if (responseHeaders)
-									appendHeader(responseHeaders, 'Server-Timing', `cache-resolve;dur=${deadline}`, true);
+									appendHeader(responseHeaders, 'Server-Timing', `cache-resolve;dur=${elapsed.toFixed(2)}`, true);
 							}
 						} catch (error) {
 							logger.error?.(`Error timing out a source fill of ${tableName}`, error);
@@ -16011,6 +16024,7 @@ export function makeTable(options): TableResourceClass {
 				reject(error);
 				return;
 			}
+			const presetNoCacheStore = issuanceFailed || droppingTable || isReadOnlyMode();
 			// it is important to remember that this is _NOT_ part of the current transaction; nothing is changing
 			// with the canonical data, we are simply fulfilling our local copy of the canonical data.
 			// we create a new context for the source, we want to determine the timestamp and don't want to
@@ -16024,7 +16038,7 @@ export function makeTable(options): TableResourceClass {
 				// Once dropTable() has started, no new source-fill write may begin; still resolve the
 				// caller's read with fresh source data, just don't cache it into a table that's going away.
 				// No write can commit on a read-only node, so a fill there is served but never staged.
-				noCacheStore: issuanceFailed || droppingTable || isReadOnlyMode(),
+				noCacheStore: presetNoCacheStore,
 				source: null,
 				transaction: undefined,
 				expiresAt: undefined,
@@ -16197,9 +16211,13 @@ export function makeTable(options): TableResourceClass {
 					// an answer past the deadline is the deadline's, even if its timer has not run yet
 					if (deadline && resolveDuration >= deadline) expireFill();
 					if (!settled) {
-						recordAction(resolveDuration, 'cache-resolution', tableName, null, 'success');
-						if (responseHeaders)
-							appendHeader(responseHeaders, 'Server-Timing', `cache-resolve;dur=${resolveDuration.toFixed(2)}`, true);
+						try {
+							recordAction(resolveDuration, 'cache-resolution', tableName, null, 'success');
+							if (responseHeaders)
+								appendHeader(responseHeaders, 'Server-Timing', `cache-resolve;dur=${resolveDuration.toFixed(2)}`, true);
+						} catch (error) {
+							logger.trace?.(`Could not record the cache resolution of ${tableName}`, error);
+						}
 					}
 					if (!issuanceFailed && !sourceContext.noCacheStore) {
 						sharedEntry = resolvedEntry;
@@ -16219,16 +16237,17 @@ export function makeTable(options): TableResourceClass {
 					// AbortSignal.timeout). Leaving this promise unsettled hangs the caller forever,
 					// so every path here has to end in resolve() or reject().
 					try {
-						if (!(sharedFailures.get(error) >= start))
-							appendErrorContext(error, ` while resolving record ${id} for ${tableName}`);
+						const sharedBy = sharedFailures.get(error);
+						const annotate = !(sharedBy?.at >= start && sharedBy.table !== TableResource);
 						// Not a thrown Response: REST serves it as the response, reading its body once and merging into its headers.
 						if (utilTypes.isNativeError(error)) {
-							if (issuanceFailed || sourceContext.noCacheStore) unsharedFailures.set(error, performance.now());
+							if (presetNoCacheStore || sourceContext.noCacheStore) unsharedFailures.set(error, performance.now());
 							else if (TableResource.getResource !== unavailableResource && !(unsharedFailures.get(error) >= start)) {
 								fill.failure = error;
-								sharedFailures.set(error, performance.now());
+								if (annotate) sharedFailures.set(error, { at: performance.now(), table: TableResource });
 							}
 						}
+						if (annotate) appendErrorContext(error, ` while resolving record ${id} for ${tableName}`);
 						const stale = staleOnError(error, context, id, existingRecord, existingVersion, existingIdentityRefs);
 						if (stale) {
 							resolve(stale);
@@ -16447,6 +16466,7 @@ export function makeTable(options): TableResourceClass {
 			when(
 				commitPromise,
 				() => {
+					if (deadline && performance.now() - start >= deadline) expireFill();
 					if (sharedEntry && !fill.expired && (!stagedWrite || stagedWrite.skipped === false)) {
 						fill.outcome = sharedEntry;
 						fill.unstoredRecord = !stagedWrite && (sharedEntry.value != null || existingEntry != null);
@@ -16462,6 +16482,7 @@ export function makeTable(options): TableResourceClass {
 					}
 				},
 				(error) => {
+					if (deadline && performance.now() - start >= deadline) expireFill();
 					const dropped = disposed && error?.code === 'ERR_COLUMN_FAMILY_DROPPED';
 					if (!dropped && !fill.expired) warnWaitersOfFailedFill(fill, id, error);
 					releaseFill();

@@ -151,6 +151,20 @@ describe('Concurrent source misses on one key', function () {
 		}
 	});
 
+	it('do not share a failure on a read-only node, where a fill shares nothing', async function () {
+		respond = () => {
+			throw sourceError(500);
+		};
+		__setReadOnlyModeForTest(true);
+		try {
+			const results = await concurrentGets(CoalescingTable, 'failing-read-only');
+			assert.equal(sourceCalls, 20);
+			assert.equal(new Set(results.map(({ reason }) => reason)).size, 20);
+		} finally {
+			__setReadOnlyModeForTest(undefined);
+		}
+	});
+
 	it('share one source call and cache the record when the source returns one', async function () {
 		respond = (id) => ({ id, name: 'cached ' + id });
 		const results = await concurrentGets(CoalescingTable, 'cached');
