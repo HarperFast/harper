@@ -157,7 +157,6 @@ describe('Crash replay over rows that already hold the replayed writes', () => {
 			{ version: folded + 1000, nodeId: origin }
 		);
 		await applyUpdate(Table, 'folded', { name: 'last' }, { version: folded + 4000, nodeId: origin });
-		// two origins' increments at one version, each logged under its own key
 		const tied = now + 3 * DAY;
 		await applyUpdate(
 			Table,
@@ -286,7 +285,6 @@ describe('Crash replay over rows that already hold the replayed writes', () => {
 			'premise: the head names its own log key in a ref'
 		);
 		const beforeLost = Table.primaryStore.getBinarySync('split');
-		// logged under the key that equals the head's version
 		await applyUpdate(
 			Table,
 			'split',

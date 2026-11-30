@@ -924,10 +924,14 @@ const UNREACHED_LOG_LIMIT_MS = 5000;
 // buffer the entire backward chain per record, synchronously, on every worker — pinning the JS heap
 // until the worker OOMs (issue #1114). Beyond this depth we fall back to a bounded reconciliation.
 const MAX_OUT_OF_ORDER_AUDIT_DEPTH = 1000;
-// a replay transaction keeps its log-key scans up to this many entries; a larger key is read again each time
-const MAX_REPLAY_SCAN_ENTRIES = 20_000;
-/** null when a log or an entry at the key could not be read */
-type ReplayKeyRecords = Map<string, Array<{ logId: number; entry: any }>> | null;
+// a replay run keeps this many entries from its log-key scans; a key with more is not read for proof
+const MAX_REPLAY_SCAN_ENTRIES = 100_000;
+interface ReplayKeyScan {
+	size: number;
+	records: Map<string, Array<{ logId: number; entry: any }>>;
+	/** logs whose entries at the key could not all be read; `true` for a key over the bound */
+	unreadable: Set<number> | true;
+}
 // Cap on audit records inspected while backfilling a subscription's `previousCount` history,
 // independent of `count` (the number of accepted events collected). `count` only decrements on
 // records that pass a rowFilter, so an all-deny predicate would otherwise force
@@ -2407,10 +2411,8 @@ export function makeTable(options): TableResourceClass {
 	let lastEvictionCompletion: Promise<void> = Promise.resolve();
 	let recordExpirationCompletion: Promise<void> = Promise.resolve();
 	const maintenanceCommits = new Set<Promise<unknown>>();
-	const replayKeyScans = new WeakMap<
-		DatabaseTransaction,
-		{ entries: number; scans: Map<number, { size: number; records: ReplayKeyRecords }> }
-	>();
+	// a replay run's log-key scans, least recently used first
+	const replayKeyScans = new WeakMap<object, { entries: number; scans: Map<number, ReplayKeyScan> }>();
 	let maintenanceClosed = false;
 	let droppingTable = false;
 	let createdTimeProperty: Attribute | undefined,
@@ -15216,19 +15218,20 @@ export function makeTable(options): TableResourceClass {
 			replayLoggedEntries(committedBy, key, keyNodeId, id)?.[0];
 		let refs = row.additionalAuditRefs;
 		let headVersion = row.version;
-		let headNodeId = row.nodeId;
-		for (let atRow = true; ; atRow = false) {
+		let headNodeId = row.nodeId ?? 0;
+		for (;;) {
 			if (refs?.length && auditRefIndex(refs, txnLogKey, origin) >= 0) return true;
 			const head = boundedAuditHead(id, headVersion, headNodeId, refs, budget, lookup);
 			if (!head || head.txnLogKey == null) return false;
-			if (refs?.length && !replayHeadVerified(head, headVersion, refs, id, committedBy, budget)) return false;
+			if (refs?.length && !replayHeadVerified(head, headVersion, headNodeId, refs, id, committedBy, budget))
+				return false;
 			const key = head.txnLogKey;
-			const keyOrigin = atRow ? (head.nodeId ?? 0) : head.nodeId;
+			const keyOrigin = head.nodeId;
 			if (key === txnLogKey && keyOrigin === origin) return true;
 			if (--budget.steps < 0) return false;
 			const entry = keyOrigin == null ? soleEntryAt(key, id, committedBy) : (head.entry ?? lookup(key, keyOrigin));
 			if (!entry) return false;
-			if (key === txnLogKey && (entry.nodeId ?? 0) === origin) return true;
+			if (keyOrigin == null && key === txnLogKey && (entry.nodeId ?? 0) === origin) return true;
 			if (!(entry.version >= version)) return false;
 			refs = entry.previousAdditionalAuditRefs;
 			headVersion = entry.previousVersion;
@@ -15260,6 +15263,7 @@ export function makeTable(options): TableResourceClass {
 	function replayHeadVerified(
 		head: { txnLogKey: number | undefined; nodeId: number | undefined; entry?: any },
 		headVersion: number | undefined,
+		headNodeId: number | undefined,
 		refs: Array<{ version: number; nodeId: number }>,
 		id: Id,
 		committedBy: DatabaseTransaction,
@@ -15270,7 +15274,11 @@ export function makeTable(options): TableResourceClass {
 		for (const ref of refs) {
 			if (--budget.steps < 0) return false;
 			const entries = replayLoggedEntries(committedBy, ref.version, ref.nodeId ?? 0, id);
-			if (!entries?.length || entries.some((entry) => entry.version === headVersion)) return false;
+			if (
+				!entries?.length ||
+				entries.some((entry) => entry.version === headVersion && (entry.nodeId ?? 0) === (headNodeId ?? 0))
+			)
+				return false;
 		}
 		return true;
 	}
@@ -15292,16 +15300,18 @@ export function makeTable(options): TableResourceClass {
 		origin: number | undefined,
 		id: Id
 	): any[] | null | undefined {
-		const records = replayKeyScan(committedBy, txnLogKey);
-		if (records === null) return null;
-		const logged = records.get(storedRecordKey(id));
-		if (!logged) return;
-		if (origin == null) return logged.map(({ entry }) => entry);
+		const scan = replayKeyScan(committedBy, txnLogKey);
+		if (origin == null) {
+			if (scan.unreadable === true || scan.unreadable.size) return null;
+			return scan.records.get(storedRecordKey(id))?.map(({ entry }) => entry);
+		}
 		const ownLog = Boolean(auditStore.logById(origin));
 		if (!ownLog && !auditStore.isLocalOrigin(origin)) return;
 		const logId = ownLog ? origin : 0;
-		return logged
-			.filter((read) => read.logId === logId && (ownLog || (read.entry.nodeId ?? 0) === origin))
+		if (scan.unreadable === true || scan.unreadable.has(logId)) return null;
+		return scan.records
+			.get(storedRecordKey(id))
+			?.filter((read) => read.logId === logId && (logId !== 0 || (read.entry.nodeId ?? 0) === origin))
 			.map(({ entry }) => entry);
 	}
 
@@ -15319,64 +15329,63 @@ export function makeTable(options): TableResourceClass {
 		return found;
 	}
 
-	/** Every log's transactions at a log key, read once per replay transaction within `MAX_REPLAY_SCAN_ENTRIES`. */
-	function replayKeyScan(committedBy: DatabaseTransaction, txnLogKey: number): ReplayKeyRecords {
-		let cache = replayKeyScans.get(committedBy);
-		if (!cache) replayKeyScans.set(committedBy, (cache = { entries: 0, scans: new Map() }));
+	/** Every log's transactions at a log key, read once per replay run. */
+	function replayKeyScan(committedBy: DatabaseTransaction, txnLogKey: number): ReplayKeyScan {
+		const run = committedBy.replayRun ?? committedBy;
+		let cache = replayKeyScans.get(run);
+		if (!cache) replayKeyScans.set(run, (cache = { entries: 0, scans: new Map() }));
 		const cached = cache.scans.get(txnLogKey);
 		if (cached) {
 			cache.scans.delete(txnLogKey);
 			cache.scans.set(txnLogKey, cached);
-			return cached.records;
+			return cached;
 		}
-		let records: ReplayKeyRecords = new Map();
-		let size = 1;
+		const scan: ReplayKeyScan = { size: 1, records: new Map(), unreadable: new Set() };
 		const logs = auditStore.loadLogs();
 		scan: for (let logId = 0; logId < logs.length; logId++) {
 			if (!logs[logId]) continue;
-			const range = auditStore.getRange({ start: txnLogKey, exactStart: true, log: logId, readUncommitted: true });
 			try {
+				const range = auditStore.getRange({ start: txnLogKey, exactStart: true, log: logId, readUncommitted: true });
 				for (const entry of range) {
 					if (entry.txnLogKey !== txnLogKey) break;
 					if (entry.tableId !== tableId) {
 						if (entry.tableId !== undefined) continue;
-						records = null;
-						break scan;
+						(scan.unreadable as Set<number>).add(logId);
+						continue scan;
 					}
 					const recordBytes = entry.getBinaryRecordId?.();
 					if (!recordBytes) {
-						records = null;
+						(scan.unreadable as Set<number>).add(logId);
+						continue scan;
+					}
+					if (++scan.size > MAX_REPLAY_SCAN_ENTRIES) {
+						scan.records = new Map();
+						scan.unreadable = true;
+						scan.size = 1;
 						break scan;
 					}
 					const recordKey = Buffer.from(recordBytes.buffer, recordBytes.byteOffset, recordBytes.byteLength).toString(
 						'latin1'
 					);
-					const logged = records.get(recordKey);
+					const logged = scan.records.get(recordKey);
 					if (logged) logged.push({ logId, entry });
-					else records.set(recordKey, [{ logId, entry }]);
-					size++;
+					else scan.records.set(recordKey, [{ logId, entry }]);
 				}
+				// a corrupt frame ends a log's iteration as if it were done
+				if (range.corruptFrameStop?.breaks > 0 || range.failedLogs?.size > 0)
+					(scan.unreadable as Set<number>).add(logId);
 			} catch {
-				records = null;
-				break;
-			}
-			// a corrupt frame ends a log's iteration as if it were done
-			if (range.corruptFrameStop?.breaks > 0 || range.failedLogs?.size > 0) {
-				records = null;
-				break;
+				(scan.unreadable as Set<number>).add(logId);
 			}
 		}
-		if (records === null) size = 1;
-		if (size <= MAX_REPLAY_SCAN_ENTRIES) {
-			cache.scans.set(txnLogKey, { size, records });
-			cache.entries += size;
-			for (const [key, scan] of cache.scans) {
-				if (cache.entries <= MAX_REPLAY_SCAN_ENTRIES) break;
-				cache.scans.delete(key);
-				cache.entries -= scan.size;
-			}
+		cache.scans.set(txnLogKey, scan);
+		cache.entries += scan.size;
+		for (const [key, evicted] of cache.scans) {
+			if (cache.entries <= MAX_REPLAY_SCAN_ENTRIES) break;
+			cache.scans.delete(key);
+			cache.entries -= evicted.size;
 		}
-		return records;
+		return scan;
 	}
 
 	function storedRecordKey(id: Id): string {
