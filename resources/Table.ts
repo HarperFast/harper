@@ -15233,7 +15233,7 @@ export function makeTable(options): TableResourceClass {
 		let unreadable = false;
 		const lookup = (key: number, keyNodeId: number | undefined, wanted?: number) => {
 			if (keyNodeId == null) {
-				const found = originLessEntry(committedBy, key, recordKey, wanted, successorNodeId);
+				const found = originLessEntry(committedBy, key, recordKey, wanted);
 				if (found === null) unreadable = true;
 				return found ?? undefined;
 			}
@@ -15244,8 +15244,6 @@ export function makeTable(options): TableResourceClass {
 		let refs = row.additionalAuditRefs;
 		let headVersion = row.version;
 		let headNodeId: number | undefined = row.nodeId ?? 0;
-		// the origin of the entry whose predecessor is being resolved, where an origin-less predecessor most likely is
-		let successorNodeId: number | undefined;
 		for (;;) {
 			if (refs?.length && auditRefIndex(refs, txnLogKey, origin) >= 0) return true;
 			const head = boundedAuditHead(id, headVersion, headNodeId, refs, budget, lookup);
@@ -15254,13 +15252,14 @@ export function makeTable(options): TableResourceClass {
 				return false;
 			const key = head.txnLogKey;
 			const keyOrigin = head.nodeId;
-			// with no refs, only an entry at the version shows the version is the head's log key; the replayed write is
-			// one when its own version is the head's
+			// with no refs the head's key is its version, and the replayed write at that key and version wrote the row:
+			// live apply discards a peer's write at its own ref-less identity without logging it, and a local key is
+			// minted once, never from a caller's value (reserveLocalKey)
 			if (!refs?.length && key === txnLogKey && keyOrigin === origin && version === headVersion) return true;
 			if (--budget.steps < 0) return false;
 			let entry = head.entry;
 			if (!entry && keyOrigin == null) {
-				entry = originLessEntry(committedBy, key, recordKey, headVersion, successorNodeId);
+				entry = originLessEntry(committedBy, key, recordKey, headVersion);
 			} else if (!entry) {
 				entry = replayLoggedEntries(committedBy, key, keyOrigin, recordKey)?.find(
 					(logged) => logged.version === headVersion
@@ -15272,7 +15271,6 @@ export function makeTable(options): TableResourceClass {
 			refs = entry.previousAdditionalAuditRefs;
 			headVersion = entry.previousVersion;
 			headNodeId = entry.previousNodeId;
-			successorNodeId = entry.nodeId ?? 0;
 		}
 	}
 
@@ -15367,28 +15365,27 @@ export function makeTable(options): TableResourceClass {
 	}
 
 	/**
-	 * This record's entry at a log key no origin was recorded for, carrying the version its successor recorded: from
-	 * the successor's origin when it logged one there, else from every log read at once. Null when a log read for it
-	 * could not be read; nothing below the audit floor, where pruning can have removed the real one.
+	 * This record's entry at a log key no origin was recorded for, carrying the version its successor recorded, read
+	 * from every log at once as `getSync` reads such a key. None when two origins logged one there, since either could
+	 * be the predecessor, or below the audit floor, where pruning can have removed the real one; null when a log could
+	 * not be read.
 	 */
 	function originLessEntry(
 		committedBy: DatabaseTransaction,
 		txnLogKey: number,
 		recordKey: string,
-		version: number | undefined,
-		preferredOrigin: number | undefined
+		version: number | undefined
 	): any {
 		if (!(txnLogKey >= readAuditFloorForReplay())) return;
-		const atVersion = (entries: any[] | null | undefined) => entries?.find((entry) => entry.version === version);
-		if (preferredOrigin != null) {
-			const entries = replayLoggedEntries(committedBy, txnLogKey, preferredOrigin, recordKey);
-			if (entries === null) return null;
-			const found = atVersion(entries);
-			if (found) return found;
-		}
-		// then every log at once, as getSync reads a key with no origin; a miss only declines the proof
 		const scan = replayLogScan(committedBy, txnLogKey, undefined);
-		return scan === null ? null : atVersion(scan.get(recordKey));
+		if (scan === null) return null;
+		let found: any;
+		for (const entry of scan.get(recordKey) ?? []) {
+			if (entry.version !== version) continue;
+			if (found && (found.nodeId ?? 0) !== (entry.nodeId ?? 0)) return;
+			found ??= entry;
+		}
+		return found;
 	}
 
 	/** One log's transactions at a log key, or every log's, by table and record key, kept for the run within its bound. */

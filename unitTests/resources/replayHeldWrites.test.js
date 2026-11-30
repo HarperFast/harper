@@ -338,6 +338,40 @@ describe('Crash replay over rows that already hold the replayed writes', () => {
 		assert.equal(after.metadataFlags & INVALIDATED, 0);
 	});
 
+	it('applies a write whose predecessor two origins logged at one key and version', async () => {
+		const { Table, replay } = auditedTable();
+		const first = getIdOfRemoteNode('replay-collide-a', Table.auditStore);
+		const second = getIdOfRemoteNode('replay-collide-b', Table.auditStore);
+		const third = getIdOfRemoteNode('replay-collide-c', Table.auditStore);
+		const base = Date.now() + DAY;
+		await applyUpdate(
+			Table,
+			'collided',
+			{ id: 'collided', name: 'put', count: 1 },
+			{ version: base, nodeId: third, fullUpdate: true }
+		);
+		await applyUpdate(Table, 'collided', { name: 'second' }, { version: base + 1000, nodeId: second });
+		// replay starts after these
+		await Table.primaryStore.rootStore.flush();
+		// records the second origin's write as its predecessor, with no origin
+		await applyUpdate(Table, 'collided', { name: 'later' }, { version: base + 2000, nodeId: first });
+		const beforeLost = Table.primaryStore.getBinarySync('collided');
+		// arrives late, at the second origin's log key and version
+		await applyUpdate(
+			Table,
+			'collided',
+			{ count: { __op__: 'add', value: 1 } },
+			{ version: base + 1000, nodeId: first }
+		);
+		assert.equal(stored(Table, 'collided').value.count, 2, 'premise: the late add applied');
+		Table.primaryStore.putSync('collided', asBinary(beforeLost));
+
+		await replay();
+
+		// either entry could be the predecessor, so proof declines and the add applies
+		assert.equal(stored(Table, 'collided').value.count, 2);
+	});
+
 	it('still applies what the row lost', async () => {
 		const { Table, replay } = auditedTable();
 		await Table.put('lost', { name: 'lost', count: 1 });
