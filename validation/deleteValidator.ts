@@ -4,7 +4,7 @@ import { hdbTable, hdbDatabase } from './common_validators.ts';
 
 function isKeyPart(value: unknown): boolean {
 	const type = typeof value;
-	return type === 'string' || type === 'number' || type === 'bigint';
+	return type === 'string' || type === 'bigint' || (type === 'number' && value === value);
 }
 
 /**
@@ -12,16 +12,15 @@ function isKeyPart(value: unknown): boolean {
  * Null and booleans are key parts only beside another part.
  */
 export function isRecordId(id: unknown): boolean {
-	if (!Array.isArray(id)) return isKeyPart(id) && id === id;
-	if (id.length < 2) return id.length === 1 && isKeyPart(id[0]) && id[0] === id[0];
+	if (!Array.isArray(id)) return isKeyPart(id);
+	if (id.length < 2) return id.length === 1 && isKeyPart(id[0]);
 	for (let i = 0; i < id.length; i++) {
 		const part = id[i];
-		if (part != null && typeof part !== 'boolean' && !isKeyPart(part)) return false;
+		if (part !== null && typeof part !== 'boolean' && !isKeyPart(part)) return false;
 	}
 	return true;
 }
 
-// `{#label}` resolves to the offending field/index (e.g. `hash_values[0]` or `ids[0]`).
 const hashValue = Joi.any()
 	.custom((value, helpers) =>
 		isRecordId(value) ? value : helpers.error(value == null ? 'recordId.null' : 'recordId.invalid')
