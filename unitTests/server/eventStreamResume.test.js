@@ -127,6 +127,17 @@ async function certifiedToken(T, stream) {
 	return id;
 }
 
+/** A base copy: rows stored with no audit entry, then the table's reload marker. Resolves with the marker's key. */
+async function copyInto(T, ids) {
+	for (const id of ids) await T.primaryStore.put(id, { id, value: id });
+	await T.writeReloadMarker();
+	let markerKey;
+	for (const entry of T.auditStore.getRange({ start: 1 })) {
+		if (entry.type === 'reload' && entry.tableId === T.tableId) markerKey = entry.txnLogKey;
+	}
+	return markerKey;
+}
+
 // its writes take its log key now, so it commits below whatever commits before the returned function is called
 async function heldTransaction(T, ...ids) {
 	let commit;
@@ -597,20 +608,42 @@ describe('Table event stream resume (harper#515)', function () {
 			assert.strictEqual(refused.frames[0].data.code, 'RESUME_HISTORY_UNAVAILABLE');
 		});
 
-		it('ends a stream whose position is voided with harper-error and an empty id', async () => {
+		it('re-sends the current records when a copy lands under the stream, which stays open', async () => {
 			const T = tableInOwnDatabase();
-			const stream = await connect(request, served(T));
+			const url = served(T);
+			const stream = await connect(request, url);
 			await T.put('a', { value: 'a' });
 			await waitFor(() => stream.frameOf('a'));
-			assert.match(stream.lastEventId, SCALAR_ID);
-			// a base copy back-fills rows with no history, so no position can pass its marker
-			await T.writeReloadMarker();
-			await stream.ended();
-			const last = stream.frames.at(-1);
-			assert.strictEqual(last.event, 'harper-error');
-			assert.strictEqual(last.data.status, 410);
-			assert.strictEqual(last.id, '', 'an EventSource reconnects without Last-Event-ID');
-			assert.strictEqual(stream.lastEventId, '');
+			const beforeCopy = stream.lastEventId;
+			assert.match(beforeCopy, SCALAR_ID);
+			const copiedFrom = stream.frames.length;
+			const markerKey = await copyInto(T, ['c1', 'c2', 'c3']);
+			await T.put('after', { value: 'after' });
+			// the write the id came from is superseded, so the marker is the first entry a replay from it acts on
+			await T.put('a', { value: 'again' });
+			await waitFor(() => ['c1', 'c2', 'c3', 'after', 'again'].every((value) => stream.frameOf(value)));
+			const sinceCopy = stream.frames.slice(copiedFrom);
+			assert.strictEqual(
+				sinceCopy.find((frame) => frame.event === 'harper-error'),
+				undefined
+			);
+			assert.ok(
+				sinceCopy.every((frame) => frame.id === undefined || frame.event === 'harper-checkpoint'),
+				'no log position after the copy: a live write can be sent ahead of rows still being re-sent'
+			);
+			const refused = await connect(request, url, beforeCopy);
+			assert.strictEqual(refused.status, 410, 'a position before the copy is not resumed past rows with no history');
+
+			const token = await certifiedToken(T, stream);
+			const tokenAt = stream.frames.findIndex((frame) => frame.id === token);
+			assert.ok(tokenAt > stream.frames.indexOf(stream.frameOf('c3')), 'the token follows the re-sent rows');
+			const { time, overlap } = decodeToken(token);
+			assert.ok(time - overlap > markerKey);
+			stream.close();
+			await T.put('away', { value: 'away' });
+			const resumed = await connect(request, url, token);
+			assert.strictEqual(resumed.status, 200);
+			await waitFor(() => resumed.frameOf('away'));
 		});
 
 		it('issues no token at or below a reload marker to a stream opened after it, so every id it holds resumes', async () => {
@@ -709,6 +742,27 @@ describe('Table event stream resume (harper#515)', function () {
 			assert.strictEqual((await connect(request, url, token)).status, 409);
 			// a RocksDB log key names a database generation, which this engine has none of
 			assert.strictEqual((await connect(request, url, `1@${'a'.repeat(32)}.${'b'.repeat(16)}`)).status, 409);
+		});
+
+		it('re-sends the current records when a copy lands under the stream, and issues no log position after it', async () => {
+			const T = tableInOwnDatabase();
+			const url = served(T);
+			const stream = await connect(request, url);
+			await T.put('a', { value: 'a' });
+			await waitFor(() => stream.frameOf('a'));
+			const beforeCopy = stream.lastEventId;
+			await copyInto(T, ['c1']);
+			await T.put('after', { value: 'after' });
+			await T.put('a', { value: 'again' });
+			await waitFor(() => ['c1', 'after', 'again'].every((value) => stream.frameOf(value)));
+			assert.strictEqual(stream.frameOf('after').id, undefined);
+			assert.strictEqual(stream.frameOf('again').id, undefined);
+			assert.strictEqual(stream.lastEventId, beforeCopy);
+			assert.strictEqual(
+				stream.frames.find((frame) => frame.event === 'harper-error'),
+				undefined
+			);
+			assert.strictEqual((await connect(request, url, beforeCopy)).status, 410);
 		});
 
 		it('refuses a log position whose history was pruned with 410, and resumes a retained one', async () => {

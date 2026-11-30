@@ -22,6 +22,8 @@ const {
 	writeCopyBounds,
 } = require('#src/resources/subscriptionCheckpoint');
 const { suspendDatabaseCommits } = require('#src/resources/DatabaseTransaction');
+const { RESENDS_RELOAD_IN_BAND } = require('#src/resources/Table');
+const { tableEventSerializer } = require('#src/server/serverHelpers/eventStreamIds');
 const { setMainIsWorker } = require('#js/server/threads/manageThreads');
 const { waitFor } = require('../waitFor');
 require('#src/server/serverHelpers/serverUtilities');
@@ -499,6 +501,119 @@ describe('Per-origin subscription checkpoints (harper-pro#922 items 3–4)', fun
 			resume.end();
 			subscription.end();
 			sibling.end();
+		});
+
+		describe('an in-band consumer that a reload reaches', () => {
+			const inBand = { omitCurrent: true, reportProgress: true, [RESENDS_RELOAD_IN_BAND]: true };
+			function lastMarkerKey(T) {
+				let markerKey;
+				for (const entry of T.auditStore.getRange({ start: 1 })) {
+					if (entry.type === 'reload' && entry.tableId === T.tableId) markerKey = entry.txnLogKey;
+				}
+				return markerKey;
+			}
+			/** Rows stored without an audit entry, as a base copy leaves them. */
+			async function backfill(T, count) {
+				for (let i = 0; i < count; i++)
+					await T.primaryStore.put(`copied${i}`, { id: `copied${i}`, value: `copied${i}` });
+			}
+
+			it('stays open, and issues no position until every re-sent row is queued ahead of it', async () => {
+				const T = tableInOwnDatabase();
+				const subscription = await T.subscribe({ ...inBand, checkpointInterval: 3_600_000 });
+				// the stream's serializer, which takes each event as the consumer reads it
+				const serialize = tableEventSerializer(subscription, { holdsToken: false, logKeyScope: '' }, (frame) => frame);
+				const taken = [];
+				const frames = [];
+				const take = () => {
+					for (let event; (event = subscription.getNextMessage());) {
+						taken.push(event);
+						frames.push(serialize(event));
+					}
+					return taken;
+				};
+				const hasId = (value) => frames.some((frame) => frame.id !== undefined && frame.data?.value?.value === value);
+				await T.put('a', { value: 'a' });
+				await waitFor(() => take().some((event) => event.value?.value === 'a'));
+				assert.ok(hasId('a'));
+				const beforeReload = await certifiedCheckpoint(T, subscription);
+
+				// more rows than the queue's high-water mark, so the re-send waits for its consumer
+				await backfill(T, 300);
+				await T.writeReloadMarker();
+				await waitFor(() => subscription.queue?.length > 100);
+				// a second marker while the first re-send waits re-arms it
+				await T.writeReloadMarker();
+				const markerKey = lastMarkerKey(T);
+				await T.put('live', { value: 'live' });
+				await waitFor(() => subscription.queue.some((event) => event.value?.value === 'live'));
+				const liveKey = subscription.queue.find((event) => event.value?.value === 'live').localTime;
+				assert.ok(liveKey > markerKey);
+				await sleep(2);
+				const floor = certify(T);
+				assert.ok(floor > liveKey);
+				await waitFor(() => certifiedFloors(subscription)?.origins.get(0).floor >= floor);
+				assert.strictEqual(subscription.checkpoint(), undefined, 'rows queued behind the live write hold no boundary');
+				assert.strictEqual(subscription.checkpointFloor(), undefined);
+				subscription.progressState.emitCheckpoint();
+				assert.ok(!subscription.queue.some((event) => event.type === 'checkpoint'));
+
+				let tokenAt;
+				await waitFor(
+					() => {
+						take();
+						const firstScan = taken.findIndex((event) => event.fromScan);
+						tokenAt = taken.findIndex((event, index) => index > firstScan && event.type === 'checkpoint');
+						return tokenAt > 0;
+					},
+					{ timeout: 15_000, message: () => `took ${taken.length} events, none a checkpoint after the re-send` }
+				);
+				assert.strictEqual(subscription.closed, false);
+				const resent = new Set(taken.filter((event) => event.fromScan).map((event) => event.id));
+				for (let i = 0; i < 300; i++) assert.ok(resent.has(`copied${i}`), `copied${i} was re-sent`);
+				assert.ok(
+					taken.findLastIndex((event) => event.fromScan) < tokenAt,
+					'the token is queued behind every re-sent row'
+				);
+				assert.ok(!hasId('live'), 'a live write the re-send interleaves with carries no log position');
+				assert.strictEqual(subscription.unresumableThrough, Infinity);
+				const token = taken[tokenAt].checkpoint;
+				assert.ok(token.time - token.overlap > markerKey);
+
+				await T.put('after', { value: 'after' });
+				const resumed = collector();
+				const resume = await T.subscribe({ resume: token, omitCurrent: true, listener: resumed });
+				await waitFor(() => resumed.values().includes('after'));
+				assert.strictEqual(await resume.resumeVerified, true);
+				const refused = collector();
+				const stale = await T.subscribe({ resume: beforeReload, omitCurrent: true, listener: refused });
+				await waitFor(() => stale.closed);
+				assert.strictEqual(refused.events.at(-1).code, 'RESUME_HISTORY_UNAVAILABLE');
+				resume.end();
+				subscription.end();
+			});
+
+			it('issues no checkpoint at or below the marker once the re-send is done', async () => {
+				const T = tableInOwnDatabase();
+				const listener = collector();
+				const subscription = await T.subscribe({ ...inBand, listener });
+				await T.put('a', { value: 'a' });
+				await waitFor(() => listener.values().includes('a'));
+				await certifiedCheckpoint(T, subscription);
+				await backfill(T, 1);
+				await T.writeReloadMarker();
+				const markerKey = lastMarkerKey(T);
+				await waitFor(() => listener.events.some((event) => event.fromScan && event.id === 'copied0'));
+				await waitFor(() => !subscription.state.reloadResnapshotRunning);
+				assert.strictEqual(subscription.checkpoint(), undefined, 'the certified floor is still below the marker');
+				await sleep(2);
+				assert.ok(certify(T) > markerKey);
+				let checkpoint;
+				await waitFor(() => (checkpoint = subscription.checkpoint()) !== undefined);
+				assert.ok(checkpoint.time - checkpoint.overlap > markerKey);
+				assert.strictEqual(subscription.closed, false);
+				subscription.end();
+			});
 		});
 
 		it('sends no checkpoint event while a resumed replay is still running', async () => {

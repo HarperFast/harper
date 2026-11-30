@@ -188,5 +188,32 @@ suite(
 			ok(!resumed.values().includes('seed'), 'a resume replays the log and takes no snapshot');
 			resumed.close();
 		});
+
+		test('a bulk copy is re-sent on the open stream, and an id from before it is refused', async () => {
+			const stream = await connect('/ResumeFeed/');
+			await put('before-copy');
+			await waitFor(() => frameOf(stream, 'before-copy'), 'a live event');
+			const beforeCopy = await waitFor(() => stream.lastEventId(), 'an event id');
+			const copied = ['copied-1', 'copied-2', 'copied-3'];
+			const response = await fetch(`${restBase}/BaseCopy/`, {
+				method: 'POST',
+				headers: { ...headers, 'Content-Type': 'application/json' },
+				body: JSON.stringify({ ids: copied }),
+			});
+			ok(response.ok, `POST /BaseCopy/ answered ${response.status}`);
+			await put('after-copy');
+			await waitFor(
+				() => [...copied, 'after-copy'].every((value) => frameOf(stream, value)),
+				'the copied rows and a later write'
+			);
+			ok(!stream.frames().some((frame) => frame.event === 'harper-error'), 'the stream stays open');
+			strictEqual(frameOf(stream, 'after-copy')!.id, undefined, 'no log position after the copy');
+			// superseded, so a replay from its position acts on the copy's marker first
+			await put('before-copy');
+			const refused = await connect('/ResumeFeed/', beforeCopy);
+			strictEqual(refused.status, 410);
+			refused.close();
+			stream.close();
+		});
 	}
 );
