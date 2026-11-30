@@ -5769,6 +5769,11 @@ export function makeTable(options): TableResourceClass {
 							isRocksDB &&
 							!followsAppliedWrite(write) &&
 							isStubLeftBy(identityBase(write, existingEntry, committedBy), txnLogKey, options?.nodeId)) ||
+						(precedesExisting === 0 &&
+							committedBy?.isReplay &&
+							isRocksDB &&
+							audit &&
+							replayRowHolds(write, existingEntry, committedBy, txnLogKey, options?.nodeId, txnTime)) ||
 						((!priorStagedOp || priorStagedOp.stagedEntry.unchanged) &&
 							precedesExisting === 0 &&
 							existingEntry?.value &&
@@ -5914,7 +5919,12 @@ export function makeTable(options): TableResourceClass {
 							committedBy?.sourceApply &&
 							isRocksDB &&
 							txnLogKey === txnTime &&
-							isHeadIdentity(identityBase(write, existingEntry, committedBy), txnTime, options?.nodeId))
+							isHeadIdentity(identityBase(write, existingEntry, committedBy), txnTime, options?.nodeId)) ||
+						(precedesExisting === 0 &&
+							committedBy?.isReplay &&
+							isRocksDB &&
+							audit &&
+							replayRowHolds(write, existingEntry, committedBy, txnLogKey, options?.nodeId, txnTime))
 					) {
 						write.skipped = true;
 						return;
@@ -7331,6 +7341,15 @@ export function makeTable(options): TableResourceClass {
 							write.skipped = true;
 							return;
 						}
+						if (
+							replaying &&
+							isRocksDB &&
+							audit &&
+							replayRowHolds(write, existingEntry, committedBy, appendedLogKey, options?.nodeId, txnTime)
+						) {
+							write.skipped = true;
+							return;
+						}
 						// This block is to handle the case of saving an update where the transaction timestamp is older than the
 						// existing timestamp, which means that we received updates out of order, and must resequence the application
 						// of the updates to the record to ensure consistency across the cluster
@@ -8726,7 +8745,7 @@ export function makeTable(options): TableResourceClass {
 					(this.constructor as any).source?.delete && !(context as any)?.source
 						? (this.constructor as any).source.delete.bind((this.constructor as any).source, id, undefined, context)
 						: undefined,
-				commit: (txnTime, existingEntry, retry, transaction: any) => {
+				commit: (txnTime, existingEntry, retry, transaction: any, committedBy?: DatabaseTransaction) => {
 					write.stagedEntry = undefined; // reset per round; set below once the removal is applied
 					write.superseded = false; // reset per round, as in the update path
 					write.skipped = false;
@@ -8762,6 +8781,16 @@ export function makeTable(options): TableResourceClass {
 							outranksBoundary(txnTime, options?.nodeId, existingEntry.copiedDeleteBoundary)
 						)
 							rewriteRecordMetadata(id, existingEntry, { version: txnTime, nodeId: options?.nodeId ?? 0 }, transaction);
+						write.skipped = true;
+						return;
+					}
+					if (
+						precedesExisting === 0 &&
+						committedBy?.isReplay &&
+						isRocksDB &&
+						audit &&
+						replayRowHolds(write, existingEntry, committedBy, txnLogKey, options?.nodeId, txnTime)
+					) {
 						write.skipped = true;
 						return;
 					}
@@ -11460,12 +11489,23 @@ export function makeTable(options): TableResourceClass {
 						write.skipped = true;
 						return;
 					}
+					// A reserved handle's admitted key; an unreserved one is a remote apply keyed by its context.
+					const appendedLogKey = reservedLocalKey(transaction) ?? (context as any)?.timestamp ?? txnTime;
+					if (
+						committedBy?.isReplay &&
+						isRocksDB &&
+						audit &&
+						keyed &&
+						precedes <= 0 &&
+						replayRowHolds(write, existingEntry, committedBy, appendedLogKey, options?.nodeId, txnTime)
+					) {
+						write.skipped = true;
+						return;
+					}
 					if (existingEntry === undefined && trackDeletes && !audit) {
 						scheduleCleanup();
 					}
 					logger.trace?.(`Publishing message to id: ${id}, timestamp: ${new Date(txnTime).toISOString()}`);
-					// A reserved handle's admitted key; an unreserved one is a remote apply keyed by its context.
-					const appendedLogKey = reservedLocalKey(transaction) ?? (context as any)?.timestamp ?? txnTime;
 					const priorStagedOp = keyed ? priorStagedWrite(write) : undefined;
 					const base = priorStagedOp?.stagedEntry ?? existingEntry;
 					const value = base?.value ?? null;
@@ -15119,6 +15159,56 @@ export function makeTable(options): TableResourceClass {
 	 */
 	function isStubLeftBy(entry: Partial<Entry> | undefined, txnLogKey: number, nodeId: number | undefined): boolean {
 		return Boolean(entry?.metadataFlags & INVALIDATED) && isAuditEntryWrite(entry, { txnLogKey, nodeId });
+	}
+
+	/**
+	 * Whether the committed row already holds a write that crash replay is re-delivering. Replay starts at the
+	 * recorded flush position, which can trail the store, and the replayed entry is in the log either way, so
+	 * only the row is evidence: its head identity or refs, or a recorded predecessor chain from its head that
+	 * reaches this write's log key from its origin. Without that proof the write applies as it would have.
+	 */
+	function replayRowHolds(
+		write: any,
+		existingEntry: Entry | undefined,
+		committedBy: DatabaseTransaction | undefined,
+		txnLogKey: number,
+		nodeId: number | undefined,
+		version: number
+	): boolean {
+		const row = identityBase(write, existingEntry, committedBy);
+		if (!row) return false;
+		const origin = nodeId ?? 0;
+		if (isAuditEntryWrite(row, { txnLogKey, nodeId: origin })) return true;
+		if (!(row.version > version)) return false;
+		const id = write.key;
+		const head = resolveAuditHead(id, row.version, row.nodeId, row.additionalAuditRefs);
+		let key = head.txnLogKey;
+		let keyOrigin: number | undefined = head.nodeId ?? 0;
+		for (let steps = 0; key != null && steps < MAX_OUT_OF_ORDER_AUDIT_DEPTH; steps++) {
+			const entry = keyOrigin == null ? soleEntryAt(key, id) : auditStore.getSync(key, tableId, id, keyOrigin, true);
+			if (!entry) return false;
+			if (key === txnLogKey && (entry.nodeId ?? 0) === origin) return true;
+			if (!(entry.version > version)) return false;
+			const previousRefs = entry.previousAdditionalAuditRefs;
+			const previous = previousRefs?.length
+				? resolveAuditHead(id, entry.previousVersion, entry.previousNodeId, previousRefs)
+				: { txnLogKey: entry.previousVersion, nodeId: entry.previousNodeId };
+			key = previous.txnLogKey;
+			keyOrigin = previous.nodeId;
+		}
+		return false;
+	}
+
+	/** The entry for this record at a log key no origin was recorded for, when only one origin's log holds one. */
+	function soleEntryAt(txnLogKey: number, id: Id): any {
+		let found: any;
+		for (const entry of auditStore.getRange({ start: txnLogKey, exactStart: true, readUncommitted: true })) {
+			if (entry.txnLogKey !== txnLogKey) break;
+			if (entry.tableId !== tableId || entry.recordId !== id) continue;
+			if (found && (found.nodeId ?? 0) !== (entry.nodeId ?? 0)) return;
+			found ??= entry;
+		}
+		return found;
 	}
 
 	/**
