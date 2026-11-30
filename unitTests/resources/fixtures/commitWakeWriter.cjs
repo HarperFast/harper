@@ -1,47 +1,61 @@
 require('../../testUtils');
-const { parentPort, workerData } = require('node:worker_threads');
+const { parentPort } = require('node:worker_threads');
 const { setupTestDBPath } = require('../../testUtils');
 const { table } = require('#src/resources/databases');
 
-const { database, tableName, attributes } = workerData;
 setupTestDBPath();
-const Records = table({ database, table: tableName, audit: true, attributes });
-
-let notifications = 0;
+const tables = new Map();
+const notifications = new Map();
 let pending;
+
 function releaseIfDue() {
-	if (!pending || notifications < pending.notifications || !pending.done) return;
+	if (!pending || !pending.done || (!pending.error && notifications.get(pending.database) < pending.notifications))
+		return;
 	const flag = new Int32Array(pending.settled);
 	Atomics.store(flag, 0, pending.error ? 2 : 1);
 	Atomics.notify(flag, 0);
 	pending = undefined;
 }
 
-parentPort.on('message', async (message) => {
+async function handle(message) {
+	const { database } = message;
+	if (message.open) {
+		const Records = table({ database, table: message.table, audit: true, attributes: message.attributes });
+		tables.set(database, Records);
+		// no setup commit may land after arming, or it would count toward a notification threshold
+		await Records.primaryStore.committed;
+		return { opened: database };
+	}
+	const Records = tables.get(database);
 	if (message.arm) {
 		// Registered after the parent's listener, so a notification reaching this one is already queued for the parent's
+		notifications.set(database, 0);
 		Records.auditStore.on('committed', () => {
-			notifications++;
+			notifications.set(database, notifications.get(database) + 1);
 			releaseIfDue();
 		});
-		parentPort.postMessage({ armed: true });
-		return;
+		return { armed: database };
 	}
-	const { id, settled, notifications: awaitedNotifications } = message;
-	if (settled) pending = { settled, notifications: awaitedNotifications, done: false };
-	let error;
+	const { id, settled } = message;
+	if (settled) pending = { database, settled, notifications: message.notifications, done: false };
 	try {
 		await Records.put(id, { name: `commit ${id}` });
-	} catch (caught) {
-		error = caught?.stack ?? String(caught);
+	} catch (error) {
+		if (settled) pending.error = true;
+		throw error;
+	} finally {
+		if (settled) {
+			pending.done = true;
+			releaseIfDue();
+		}
 	}
-	if (settled) {
-		// the parent is blocked in Atomics.wait on this; a failure releases it too
-		pending.done = true;
-		pending.error = error;
-		if (error) pending.notifications = 0;
-		releaseIfDue();
-	}
-	parentPort.postMessage(error ? { error } : { committed: id });
-});
+	return { committed: id };
+}
+
+parentPort.on('message', (message) =>
+	handle(message).then(
+		(reply) => parentPort.postMessage(reply),
+		(error) => parentPort.postMessage({ error: error?.stack ?? String(error) })
+	)
+);
 parentPort.postMessage({ ready: true });

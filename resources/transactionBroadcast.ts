@@ -113,14 +113,7 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 					// No per-key listeners; skip the expensive audit-log iteration entirely. But still
 					// rotate the nextTransaction promise so any whenNextTransaction() waiter (used by
 					// outbound replication on databases with no local subscribers) wakes up.
-					if (auditStore.nextTransaction) {
-						// The waiter must read this commit, but lmdb-js resets this thread's snapshot after another thread's
-						// commit only on a timer, which the next notification in the same dispatch can beat. Reading a
-						// closing store throws, and this runs from a native callback.
-						const status = (auditStore.rootStore ?? auditStore).status;
-						if (status !== 'closing' && status !== 'closed') auditStore.resetReadTxn?.();
-						nextTransaction(auditStore);
-					}
+					if (auditStore.nextTransaction) wakeCommitWaiters(auditStore);
 					return;
 				}
 				if (databaseSubscriptions.notifyScheduled) return;
@@ -532,21 +525,21 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 		subscriptions.pendingTxnSubscribers = null; // discard any carry-over from a yielded run
 		subscriptions.passYielded = false;
 		if (allowYield) subscriptions.notifyScheduled = false;
+		// the last subscriber can end between a commit scheduling this pass and the pass running
+		if (subscriptions.auditStore?.nextTransaction) wakeCommitWaiters(subscriptions.auditStore);
 		return;
 	}
 	const auditStore = subscriptions.auditStore;
-	nextTransaction(auditStore);
+	wakeCommitWaiters(auditStore);
 	// A commit notification can arrive while or after its store closes (LMDB flushes pending writes during close and
 	// delivers the notification from native code). This store's subscriptions end when the database reopens; reading
 	// it now throws out of setImmediate, and on LMDB arms a read-txn reset timer that throws again.
-	const status = auditStore.rootStore?.status;
-	if (status === 'closing' || status === 'closed') {
+	if (storeClosing(auditStore)) {
 		subscriptions.pendingTxnSubscribers = null;
 		subscriptions.passYielded = false;
 		if (allowYield) subscriptions.notifyScheduled = false;
 		return;
 	}
-	auditStore.resetReadTxn?.();
 	// subscribersWithTxns is carried across batches so the end_txn signal fires only once the
 	// iterator truly drains, not at each yield point.
 	let subscribersWithTxns = subscriptions.pendingTxnSubscribers;
@@ -814,8 +807,28 @@ function nextTransaction(auditStore) {
 	auditStore.nextTransaction.resolve = nextResolve;
 }
 
+/** A standalone legacy LMDB audit root has no `rootStore`; reading a closing store throws. */
+function storeClosing(auditStore): boolean {
+	const status = (auditStore.rootStore ?? auditStore).status;
+	return status === 'closing' || status === 'closed';
+}
+
+/**
+ * Wakes `whenNextTransaction()` waiters for a commit, after dropping this thread's cached LMDB read snapshot so the
+ * reads they begin see it: lmdb-js resets that snapshot after another thread's commit only on a timer, which the next
+ * notification in the same dispatch can beat. This can run from a native callback, so the wake survives a failed reset.
+ */
+function wakeCommitWaiters(auditStore) {
+	try {
+		if (auditStore.resetReadTxn && !storeClosing(auditStore)) auditStore.resetReadTxn();
+	} finally {
+		nextTransaction(auditStore);
+	}
+}
+
 export function whenNextTransaction(auditStore) {
-	if (!auditStore.nextTransaction) {
+	// keyed on the listener, not the promise: a same-thread pass creates the promise without the cross-thread listener
+	if (!auditStore.hasSubscriptionCommitListener)
 		addSubscription(
 			{
 				primaryStore: auditStore,
@@ -826,7 +839,6 @@ export function whenNextTransaction(auditStore) {
 			0,
 			{ scope: 'full-database' }
 		);
-		nextTransaction(auditStore);
-	}
+	if (!auditStore.nextTransaction) nextTransaction(auditStore);
 	return auditStore.nextTransaction;
 }
