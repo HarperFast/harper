@@ -2189,8 +2189,9 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 			// the scalar and the log positions are saved as of one moment, so neither moves without the other
 			const positions = this.readCursors(state);
 			if (positions === null) {
-				// holding an uncertified start below an unacknowledged delivery needs no positions, and binds nothing
-				if (state.entry.databaseGeneration === undefined) {
+				// a start no node certified, saved with no positions, is still lowered; nothing else moves
+				const { databaseGeneration, foreignGeneration } = state.entry;
+				if ((databaseGeneration ?? foreignGeneration) === undefined && !state.cursors) {
 					const next = this.nextPosition(state);
 					if (next < state.entry.startTime) {
 						state.entry.startTime = next;
