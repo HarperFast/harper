@@ -382,14 +382,17 @@ function beforeDeadline<T>(promise: Promise<T>, deadline: number, protocolVersio
 }
 let shutdownDisconnectRegistered = false;
 
-/** v3.1.1 has no server-to-client DISCONNECT, so those connections are only closed. */
 let preparingWills: Promise<() => Promise<void>>;
 function prepareWills(deadlineMs: number, signal?: AbortSignal, workerRestart = false) {
 	return (preparingWills ??= prepareShutdownWills(deadlineMs, signal, workerRestart));
 }
-export async function disconnectClientsForShutdown(deadlineMs = Date.now() + 5000, signal?: AbortSignal) {
-	const close = await prepareWills(deadlineMs, signal);
-	await close();
+let closingClients: Promise<void>;
+export function disconnectClientsForShutdown(
+	deadlineMs = Date.now() + 5000,
+	signal?: AbortSignal,
+	workerRestart = false
+) {
+	return (closingClients ??= prepareWills(deadlineMs, signal, workerRestart).then((close) => close()));
 }
 
 async function prepareShutdownWills(
@@ -464,7 +467,6 @@ async function prepareShutdownWills(
 		session.willId = undefined;
 	}
 	return async () => {
-		if (closed) return;
 		closed = true;
 		const disconnectPacket = generate({ cmd: 'disconnect', reasonCode: SERVER_SHUTTING_DOWN } as any, {
 			protocolVersion: 5,
@@ -496,10 +498,7 @@ function registerShutdownDisconnect() {
 		// The five-second MQTT budget fits the normal worker backstop. A will alone must
 		// never extend that backstop to the ten-minute blob drain ceiling.
 		hasWork: () => false,
-		async drain(deadline, signal) {
-			const close = await prepareWills(deadline, signal, true);
-			await close();
-		},
+		drain: (deadline, signal) => disconnectClientsForShutdown(deadline, signal, true),
 	});
 }
 
