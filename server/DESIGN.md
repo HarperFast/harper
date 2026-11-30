@@ -277,6 +277,8 @@ So a rejection is recorded rather than answered:
   and it does not leak through request copies or serialization.
 - **An internal authentication fault** — unreadable or malformed JWT key material, a storage failure,
   an unexpected error type — is never deferred, and fails closed with the in-line 401.
+- **A session cookie whose stored user is missing or inactive** is no credential on application HTTP: the request
+  continues anonymously, so sign-in can replace the session. An upgrade still records the rejection.
 - **The operations API** usually settles rejections in line. The native Fastify listener defers a stored user's session
   rejection to `authorize` on protected routes. Public Studio assets and independently credentialed login remain reachable.
   Login replaces the rejected session ID, while logout can clear the session under its presented ID.

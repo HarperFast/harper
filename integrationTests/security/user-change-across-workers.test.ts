@@ -5,7 +5,7 @@
  * authorization cache is primed first, so a worker serving a stale cached principal fails the suite.
  */
 import { suite, test, before, after } from 'node:test';
-import { strictEqual, ok } from 'node:assert';
+import { strictEqual, deepStrictEqual, ok } from 'node:assert';
 import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { setupHarperWithFixture, teardownHarper, type ContextWithHarper } from '@harperfast/integration-testing';
@@ -24,7 +24,9 @@ const DROP_ITERATIONS = 10;
 
 type WhoAmI = { threadId: number; username: string | null; superUser: boolean };
 type Credential = Record<string, string>;
-type Probe = readonly [label: string, credential: Credential];
+type Answer = { status: number; body?: WhoAmI };
+// `anonymous`: a removed user's session is no credential, which the anonymous-readable WhoAmI answers 200
+type Probe = { label: string; credential: Credential; anonymous: boolean };
 type PinnedConnection = { threadId: number; connection: Client; connects: number; probe: Probe };
 
 suite(
@@ -40,7 +42,7 @@ suite(
 			Authorization: 'Basic ' + Buffer.from(`${username}:${secret}`).toString('base64'),
 		});
 
-		async function whoAmI(credential: Credential): Promise<{ status: number; body?: WhoAmI }> {
+		async function whoAmI(credential: Credential): Promise<Answer> {
 			const response = await fetchOnNewConnection(`${httpURL}/WhoAmI/`, { headers: credential });
 			if (response.status !== 200) {
 				await response.text().catch(() => undefined);
@@ -62,12 +64,20 @@ suite(
 			);
 		}
 
-		async function rejectedEverywhere(credential: Credential, label = 'the credential'): Promise<void> {
-			const responses = await Promise.all(Array.from({ length: WORKER_COUNT * 8 }, () => whoAmI(credential)));
-			for (const { status, body } of responses) {
-				strictEqual(status, 401, `worker ${body?.threadId} still accepted ${label}`);
-			}
+		function assertRefused({ label, anonymous }: Probe, { status, body }: Answer, threadId = body?.threadId): void {
+			deepStrictEqual(
+				[status, body?.username],
+				anonymous ? [200, null] : [401, undefined],
+				`worker ${threadId} answered ${label} with ${status} as ${body?.username}`
+			);
 		}
+
+		async function refusedEverywhere(probe: Probe): Promise<void> {
+			const answers = await Promise.all(Array.from({ length: WORKER_COUNT * 8 }, () => whoAmI(probe.credential)));
+			for (const answer of answers) assertRefused(probe, answer);
+		}
+
+		const rejected = (credential: Credential): Probe => ({ label: 'the credential', credential, anonymous: false });
 
 		async function operationToken(username: string, secret: string): Promise<Credential> {
 			const { body } = await client
@@ -96,7 +106,7 @@ suite(
 			return credential;
 		}
 
-		async function ask(connection: Client, credential: Credential): Promise<{ status: number; body?: WhoAmI }> {
+		async function ask(connection: Client, credential: Credential): Promise<Answer> {
 			const response = await connection.request({ path: '/WhoAmI/', method: 'GET', headers: credential });
 			const text = await response.body.text();
 			return { status: response.statusCode, body: response.statusCode === 200 ? JSON.parse(text) : undefined };
@@ -124,7 +134,7 @@ suite(
 
 		async function rejectedOnPinnedConnection(pinned: PinnedConnection, kept: Credential): Promise<void> {
 			const { threadId, connection, probe } = pinned;
-			strictEqual((await ask(connection, probe[1])).status, 401, `worker ${threadId} still accepted ${probe[0]}`);
+			assertRefused(probe, await ask(connection, probe.credential), threadId);
 			const { status, body } = await ask(connection, kept);
 			strictEqual(status, 200, `worker ${threadId} refused the kept user`);
 			strictEqual(body!.threadId, threadId, 'the pinned connection changed workers');
@@ -178,14 +188,14 @@ suite(
 			const previous = password;
 			password = 'ucaw-password-2';
 			await client.req().send({ operation: 'alter_user', username: USERNAME, password }).expect(200);
-			await rejectedEverywhere(basic(previous));
+			await refusedEverywhere(rejected(basic(previous)));
 			await onEveryWorker(basic(password));
 		});
 
 		test('a deactivation', async () => {
 			await onEveryWorker(basic(password));
 			await client.req().send({ operation: 'alter_user', username: USERNAME, active: false }).expect(200);
-			await rejectedEverywhere(basic(password));
+			await refusedEverywhere(rejected(basic(password)));
 		});
 
 		// https://github.com/HarperFast/harper/issues/4124
@@ -205,11 +215,19 @@ suite(
 						.expect(200);
 				}
 				const dropped: Probe[] = [
-					[`${droppedUser}'s operation token`, await operationToken(droppedUser, secret)],
-					[`${droppedUser}'s session cookie`, await sessionCookie(droppedUser, secret)],
+					{
+						label: `${droppedUser}'s operation token`,
+						credential: await operationToken(droppedUser, secret),
+						anonymous: false,
+					},
+					{
+						label: `${droppedUser}'s session cookie`,
+						credential: await sessionCookie(droppedUser, secret),
+						anonymous: true,
+					},
 				];
 				const kept = [await operationToken(keptUser, secret), await sessionCookie(keptUser, secret)];
-				for (const [, credential] of dropped) await onEveryWorker(credential, droppedUser);
+				for (const { credential } of dropped) await onEveryWorker(credential, droppedUser);
 				for (const credential of kept) await onEveryWorker(credential, keptUser);
 
 				const pinned: PinnedConnection[] = [];
@@ -218,7 +236,7 @@ suite(
 					await client.req().send({ operation: 'drop_user', username: droppedUser }).expect(200);
 					await Promise.all([
 						...pinned.map((entry) => rejectedOnPinnedConnection(entry, kept[0])),
-						...dropped.map(([label, credential]) => rejectedEverywhere(credential, label)),
+						...dropped.map(refusedEverywhere),
 					]);
 				} finally {
 					await Promise.all(pinned.map(({ connection }) => connection.close()));
