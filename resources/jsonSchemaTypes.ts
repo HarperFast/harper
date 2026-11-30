@@ -463,6 +463,36 @@ export function attributeToSchema(attr: AttributeLike, options: SchemaEmitOption
 	return emitAttributeSchema(attr, options, new WeakSet(), 0);
 }
 
+const PRIMITIVE_SCHEMA_KEYWORDS: ReadonlySet<string> = new Set([
+	'type',
+	'format',
+	'contentEncoding',
+	'description',
+	'nullable',
+	'enum',
+	'const',
+]);
+const STRUCTURAL_SCHEMA_KEYWORDS: ReadonlySet<string> = new Set([
+	...PRIMITIVE_SCHEMA_KEYWORDS,
+	'items',
+	'properties',
+	'required',
+	'additionalProperties',
+	'anyOf',
+]);
+
+function copySchemaKeywords(
+	target: JsonSchemaFragment,
+	source: JsonSchemaFragment | undefined,
+	keywords = PRIMITIVE_SCHEMA_KEYWORDS
+): JsonSchemaFragment {
+	if (source == null) return target;
+	const targetFields = target as Record<string, unknown>;
+	const sourceFields = source as Record<string, unknown>;
+	for (const key of Object.keys(source)) if (keywords.has(key)) targetFields[key] = sourceFields[key];
+	return target;
+}
+
 function emitAttributeSchema(
 	attr: AttributeLike,
 	options: SchemaEmitOptions,
@@ -517,7 +547,7 @@ function emitAttributeSchema(
 					depth + 1
 				);
 			}
-			return options.mapPrimitive(member, attr);
+			return copySchemaKeywords({}, options.mapPrimitive(member, attr));
 		};
 
 		if (unionTypes && unionTypes.length > 1) {
@@ -530,7 +560,7 @@ function emitAttributeSchema(
 				).values(),
 			];
 			if (mapped.length === 1) {
-				Object.assign(fragment, mapped[0]);
+				copySchemaKeywords(fragment, mapped[0], STRUCTURAL_SCHEMA_KEYWORDS);
 			} else if (mapped.length > 1) {
 				const onlyTypes = mapped.every((schema) => Object.keys(schema).length === 1 && schema.type !== undefined);
 				if (options.dialect === 'json-schema' && onlyTypes) {
@@ -550,7 +580,7 @@ function emitAttributeSchema(
 						Object.hasOwn(DATA_TYPES, attr.type) ||
 						Object.hasOwn(UNMAPPED_HARPER_TYPES, attr.type)))
 			) {
-				if (attr.type !== undefined) Object.assign(fragment, options.mapPrimitive(attr.type, attr));
+				if (attr.type !== undefined) copySchemaKeywords(fragment, options.mapPrimitive(attr.type, attr));
 			} else fragment.type = 'object';
 			fragment.properties = Object.create(null);
 			const suppressedNames = new Set<string>();
@@ -580,9 +610,9 @@ function emitAttributeSchema(
 			if (options.dialect === 'openapi-3.0.3' && fragment.items === undefined) fragment.items = {};
 		} else {
 			if (attr.types?.every((member) => member === 'null')) {
-				Object.assign(fragment, options.mapPrimitive('null', attr));
+				copySchemaKeywords(fragment, options.mapPrimitive('null', attr));
 			} else {
-				Object.assign(fragment, options.mapPrimitive(attr.type, attr));
+				copySchemaKeywords(fragment, options.mapPrimitive(attr.type, attr));
 			}
 		}
 

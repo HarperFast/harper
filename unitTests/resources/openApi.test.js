@@ -709,3 +709,76 @@ describe('openApi — type-optional request contracts', () => {
 		});
 	}
 });
+
+describe('openApi — nullable values validated by a consumer', () => {
+	const nodePath = require('node:path');
+	const sdkDir = nodePath.dirname(require.resolve('@modelcontextprotocol/sdk/package.json'));
+	const Ajv = require(require.resolve('ajv', { paths: [sdkDir] }));
+	const ajv = new Ajv({ strict: false, validateFormats: false });
+
+	function applyOpenApiNullability(schema) {
+		if (schema.type === undefined) delete schema.nullable;
+		for (const child of Object.values(schema.properties ?? {})) applyOpenApiNullability(child);
+		if (schema.items) applyOpenApiNullability(schema.items);
+		for (const child of schema.anyOf ?? []) applyOpenApiNullability(child);
+		return schema;
+	}
+
+	const properties = {
+		maybe: { type: ['string', 'null'] },
+		nullableEnum: { type: 'string', nullable: true, enum: ['a', 'b'] },
+		nullableConst: { type: 'string', nullable: true, const: 'fixed' },
+		unionEnum: { type: ['string', 'integer', 'null'], enum: ['a', 1] },
+		nothing: { type: ['null'] },
+		mixedMaybe: { type: ['string', 'integer', 'null'] },
+		tags: { type: ['array', 'null'], items: { type: 'string' } },
+		nested: { type: 'object', properties: { deepNull: { type: ['null'] } } },
+	};
+
+	for (const surface of ['static properties', 'request contract']) {
+		it(`validates ${surface} nulls with nullable applying only beside an explicit type`, () => {
+			let ResourceClass;
+			if (surface === 'request contract') {
+				ResourceClass = defineResource(
+					{ post: { body: schemaOf({ type: 'object', properties }) } },
+					{
+						post(_target, data) {
+							return data;
+						},
+					}
+				);
+			} else {
+				ResourceClass = class NullableResource {};
+				ResourceClass.properties = properties;
+				ResourceClass.prototype.post = function () {};
+			}
+			const resources = new Map([['Nullable', { path: 'nullable', Resource: ResourceClass }]]);
+			resources.allTypes = new Map();
+			const document = JSON.parse(JSON.stringify(generateJsonApi(resources, 'https://harper.fast')));
+			const schema =
+				surface === 'request contract'
+					? document.paths['/nullable'].post.requestBody.content['application/json'].schema
+					: document.components.schemas.nullable;
+			const validate = ajv.compile(applyOpenApiNullability(schema));
+			for (const [field, accepted, rejected] of [
+				['maybe', [null, 'x'], [5, true]],
+				['nullableEnum', [null, 'a'], ['c', 5]],
+				['nullableConst', ['fixed'], [null, 'other']],
+				['unionEnum', ['a', 1], [null, 'b', 2]],
+				['nothing', [null], ['x', 5]],
+				['mixedMaybe', [null, 'x', 1], [true, 1.5]],
+				['tags', [null, ['x']], [[1], {}]],
+				['nested', [{ deepNull: null }], [{ deepNull: 'x' }]],
+			]) {
+				for (const value of accepted)
+					assert.strictEqual(
+						validate({ [field]: value }),
+						true,
+						`${field}: ${JSON.stringify(value)}: ${ajv.errorsText(validate.errors)}`
+					);
+				for (const value of rejected)
+					assert.strictEqual(validate({ [field]: value }), false, `${field} must reject ${JSON.stringify(value)}`);
+			}
+		});
+	}
+});
