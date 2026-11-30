@@ -339,6 +339,8 @@ import {
 	RequestTarget,
 	dispatchTarget,
 	copyQueryTarget,
+	cloneConditions,
+	copySelection,
 	copyQueryConditions,
 	setLoadedFromSource,
 } from './RequestTarget.ts';
@@ -1834,39 +1836,6 @@ interface TableResourceClass {
  * Instances of the returned class are Resource instances, intended to provide a consistent view or transaction of the table
  * @param options
  */
-// Shallow-clone each condition entry (recursing into nested `and`/`or` groups) so
-// query planning never writes through to the caller's objects (harper#1572).
-// Array-form entries (`[attribute, value]`) and primitives pass through as-is;
-// `chainedConditions` sub-entries are intentionally left shared: planning only
-// reads them (collapsing into the parent's value/comparator), never writes them.
-// Module-scoped (stateless) so it isn't re-created on every search().
-function cloneConditions(conditions: any[]): any[] {
-	return conditions.map((condition) => {
-		if (condition == null || typeof condition !== 'object') return condition;
-		if (Array.isArray(condition)) {
-			// array-form entry (`[attribute, value]`) may also carry named props
-			// (comparator, estimated_count); preserve both.
-			return Object.assign(condition.slice(), condition);
-		}
-		const copy = { ...condition };
-		if (copy.conditions) copy.conditions = cloneConditions(copy.conditions);
-		return copy;
-	});
-}
-
-function copySelection(select) {
-	if (Array.isArray(select)) {
-		const copy = Object.assign([], select);
-		for (let index = 0; index < copy.length; index++) copy[index] = copySelection(copy[index]);
-		return copy;
-	}
-	if (!select || typeof select !== 'object') return select;
-	const copy = { ...select };
-	if (copy.select) copy.select = copySelection(copy.select);
-	if (copy.sort && typeof copy.sort === 'object') copy.sort = copySelection(copy.sort);
-	if (copy.next) copy.next = copySelection(copy.next);
-	return copy;
-}
 
 function withIdCondition(conditions: any[], id: any): any[] {
 	return id

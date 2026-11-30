@@ -1422,7 +1422,7 @@ Trusted server-side calls skip table authorization by default. When delegating a
 
 <VersionBadge type="changed" version="v5.5.0" />
 
-Harper authorizes a copy of a caller-supplied query object. You can reuse an application template across requests and users: each call checks its own `context.user`, including attribute and related-table permissions. Targets created by the transport are narrowed in place for their dispatch. If you observe `loadedFromSource` after a `get`, use a per-get target and read the flag on the object you passed in.
+Harper authorizes a copy of a caller-supplied query object. You can reuse an application template across requests and users: each call checks its own `context.user`, including attribute and related-table permissions. REST, MQTT and MCP targets created by the transport are narrowed in place for their dispatch. GraphQL currently copies its generated query objects. If you observe `loadedFromSource` after a `get`, use a per-get target and read the flag on the object you passed in.
 
 A delegate may forward an admitted query, or a spread copy with `checkPermission: true`, to another authorized call. The supplied selection is an upper bound: a broader receiving principal cannot restore fields or enumerable relationships that the first admission removed. Start from the original application template when the next caller needs its own full projection.
 
@@ -1442,7 +1442,7 @@ class Query {
 	}
 
 	restrict = () => {
-		this.conditions = [{ attribute: 'id', value: this.#recordId }];
+		this.conditions.push({ attribute: 'id', value: this.#recordId });
 	};
 
 	[CLONE_QUERY]() {
@@ -1451,11 +1451,11 @@ class Query {
 }
 ```
 
-An admission hook can call `target.restrict()` on the fresh query. The factory must synchronously construct an equivalent instance with the same prototype, correctly initialized private state, and new helpers bound to that instance. It must not mutate the original, return it, cache a clone, or return a Promise. Harper preserves the source's public data controls, filters and authorization ceilings on the result. Control setters receive those values; a getter-only control must already return the same value, otherwise cloning fails rather than shadowing private storage. Constructor defaults cannot replace supplied predicates, selection, record identity or query bounds.
+An admission hook can call `target.restrict()` on the fresh query. The factory must synchronously construct an equivalent instance with the same prototype, correctly initialized private state, and new helpers bound to that instance. It must not mutate the original, return it, cache a clone, or return a Promise. Harper preserves the source's public data controls and authorization ceilings on the result. It copies condition entries, nested condition groups, selection containers and sort chains; array-valued bounds get independent array shells. It does not recursively clone arbitrary record values or application metadata. Control setters receive the copied values and must preserve their contents. Getter-only read controls can stay live when the factory returns equivalent data. `id`, `property`, `select` and `checkPermission` must be writable, and iterable `conditions` need a setter so admission can normalize them. Constructor defaults cannot replace supplied predicates, selection, record identity or query bounds.
 
-The factory may run more than once during a dispatch, for each copied relationship selector, and during live subscription rechecks. Keep it inexpensive and free of side effects. The framework does not deep-clone arbitrary application state; the factory owns equivalent private state and independent mutable helper state. If an application replaces helpers dynamically, its factory must reproduce those replacements with correct receivers too. `RequestTarget` subclasses and helper-bearing relationship selectors use the same hook.
+The factory may run more than once during a dispatch, for each copied relationship selector, and during live subscription rechecks. Keep it inexpensive and free of side effects. The framework does not deep-clone arbitrary application state; the factory owns equivalent private state and independent mutable helper state. Factories keep their freshly constructed functions, including filter callbacks, and non-array iterable conditions so their receivers refer to the fresh instance. They must reproduce externally supplied callbacks, iterable predicates and dynamic helper replacements explicitly; missing callbacks or iterable predicates are rejected. Array conditions are copied from the source. Do not share mutable private state or closures between the original and its clone. `RequestTarget` subclasses and helper-bearing relationship selectors use the same hook.
 
-Without the hook, application methods, bound functions, arrow helpers and stringification overrides are unsupported and fail closed when copied or accessed. Root copy failures report a descriptive `500`; failures inside an `allowRead` hook retain its `403` denial behavior. Standard iterators and the documented `rowFilter`, `vectorFilter`, `eventFilter` and subscription `listener` callbacks keep their existing contracts; they do not need this hook. Data-only getters read from the original instance and must not write admission restrictions. Transport-owned targets are authorized in place and do not invoke the factory.
+Without the hook, application methods, bound functions, arrow helpers and stringification overrides are unsupported and fail closed when copied or accessed. Root copy failures report a descriptive `500`; failures inside an `allowRead` hook retain its `403` denial behavior. Standard iterators and callbacks on plain objects or native query targets retain their existing contracts. Callbacks must use their documented record/event and context arguments, without depending on mutable template state. Class-based callbacks need the cloning hook so their receivers and private state remain correct. Application state setters also need a hook; data-only query-control setters retain copy-local writes. Data-only getters read from the original instance and must not write admission restrictions. Transport-owned targets are authorized in place and do not invoke the factory.
 
 When predicates change, return a fresh iterator. Resetting and returning the same iterator object replays its first snapshot.
 

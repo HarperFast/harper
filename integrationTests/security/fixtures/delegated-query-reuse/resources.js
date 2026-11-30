@@ -1,4 +1,4 @@
-import { CLONE_QUERY } from 'harper';
+import { CLONE_QUERY, RequestTarget } from 'harper';
 import { threadId } from 'node:worker_threads';
 
 const employeeSelect = () => ['id', 'name', { name: 'department', select: ['id', 'label', 'secret'] }];
@@ -75,7 +75,7 @@ class HelperQuery {
 	checkPermission = true;
 	restrict = () => {
 		if (this === helperTemplate) throw new Error('admission used the shared query');
-		this.conditions = [{ attribute: 'id', value: this.#recordId }];
+		this.conditions.push({ attribute: 'id', value: this.#recordId });
 	};
 	[CLONE_QUERY]() {
 		return new HelperQuery();
@@ -90,8 +90,32 @@ class HelperEmployee extends tables.ReuseEmployee {
 }
 export class ClonedHelpers extends Resource {
 	static loadAsInstance = false;
-	get() {
-		return HelperEmployee.search(helperTemplate, this.getContext());
+	async get() {
+		const records = [];
+		for await (const record of HelperEmployee.search(helperTemplate, this.getContext())) records.push(record);
+		if (helperTemplate.conditions.length !== 0) throw new Error('shared helper conditions changed');
+		return records;
+	}
+}
+
+const appendTemplate = new RequestTarget('/');
+appendTemplate.conditions = [{ attribute: 'name', value: 'Ada' }];
+appendTemplate.select = employeeSelect();
+appendTemplate.checkPermission = true;
+class AppendEmployee extends tables.ReuseEmployee {
+	allowRead(user, target, context) {
+		target.append('id', 'e1');
+		return super.allowRead(user, target, context);
+	}
+}
+export class AppendHelpers extends Resource {
+	static loadAsInstance = false;
+	async get() {
+		const records = [];
+		for await (const record of AppendEmployee.search(appendTemplate, this.getContext())) records.push(record);
+		if (appendTemplate.conditions.length !== 1 || appendTemplate.size !== 0)
+			throw new Error('shared append query changed');
+		return records;
 	}
 }
 

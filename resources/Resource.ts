@@ -901,9 +901,14 @@ function transactional(
 					// get the id part from an iterable query
 					id = [];
 					isCollection = true;
-					for (const part of copyQueryConditions(idOrQuery)) {
-						if (typeof part === 'object' && part) break;
-						id.push(part);
+					try {
+						for (const part of copyQueryConditions(idOrQuery)) {
+							if (typeof part === 'object' && part) break;
+							id.push(part);
+						}
+					} catch (error) {
+						if (typeof data?.then === 'function') data.then(undefined, () => {});
+						throw error;
 					}
 					if (id.length === 0) id = null;
 					else {
