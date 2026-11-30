@@ -94,11 +94,12 @@ export function listReplicationPeers({ routesOnly = false }: { routesOnly?: bool
 	const known = new Set<string>();
 	if (!routesOnly) {
 		const thisNode = getThisNodeName();
+		known.add(thisNode);
 		forEachNodeRow((key, value) => {
-			if (value != null && key !== thisNode) {
-				peers.push(String(key));
+			if (value != null) {
 				known.add(String(key));
 				if (typeof (value as any).host === 'string') known.add((value as any).host);
+				if (key !== thisNode) peers.push(String(key));
 			}
 		});
 	}
