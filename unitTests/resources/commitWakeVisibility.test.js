@@ -81,7 +81,6 @@ describe('whenNextTransaction wakes for another thread’s commit', function () 
 		const settled = new Int32Array(new SharedArrayBuffer(4));
 		let staleBeforeSecondWake;
 		let resetTimerRan = false;
-		// another commit can wake the first waiter; commit 1's wake is the one that shows it
 		const waitForCommitOne = () =>
 			whenNextTransaction(auditStore).then(() => {
 				const afterFirst = newestKeyOf(auditStore, 1);
@@ -150,7 +149,7 @@ describe('whenNextTransaction wakes for another thread’s commit', function () 
 		}
 	});
 
-	it('the first wait on a thread that already has the listener sees a commit announced before it', async () => {
+	it('the first wait on a thread that already has the listener drops a snapshot renewed before a commit', async () => {
 		const database = 'commitWakeFirstWait';
 		const Records = await openTable(database);
 		const { auditStore } = Records;
@@ -186,6 +185,7 @@ describe('whenNextTransaction wakes for another thread’s commit', function () 
 			subscription.end();
 			resolveTaken({ wake });
 		});
+		await request({ arm: true, database: 'commitWakeDrain' }, 'armed');
 		await request({ database: 'commitWakeDrain', id: 1 }, 'committed');
 		const taking = await Promise.race([taken, delay(WAKE_TIMEOUT_MS).then(() => undefined), workerFailure]);
 		assert.ok(taking, 'commit 1 was announced');

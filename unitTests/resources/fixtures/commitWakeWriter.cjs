@@ -41,7 +41,6 @@ async function handle(message) {
 	if (message.open) {
 		const Records = table({ database, table: message.table, audit: true, attributes: message.attributes });
 		tables.set(database, Records);
-		// no setup commit may land after arming, or it would count toward a notification threshold
 		await Records.primaryStore.committed;
 		return { opened: database };
 	}
