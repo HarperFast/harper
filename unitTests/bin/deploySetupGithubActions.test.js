@@ -846,6 +846,7 @@ jobs:
 			assert.strictEqual(passesTargetToDeployAction(starter, NAME), true);
 			assert.strictEqual(passesTargetToDeployAction(withTarget(`\${{ vars['${NAME}'] }}`), NAME), true);
 			assert.strictEqual(passesTargetToDeployAction(withTarget(`\${{ vars["${NAME}"] }}`), NAME), true);
+			assert.strictEqual(passesTargetToDeployAction(withTarget(`\${{ ((vars.${NAME})) }}`), NAME), true);
 		});
 
 		it("does not count the variable anywhere but the action's target", () => {
