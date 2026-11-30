@@ -135,7 +135,7 @@ describe('whenNextTransaction wakes for another thread’s commit', function () 
 		const subscription = await Records.subscribe({ isCollection: true });
 		try {
 			subscription.on('data', (event) => {
-				if (event.id === 1) timerRanBeforeDelivery = resetTimerRan;
+				if (event.id === 2) timerRanBeforeDelivery = resetTimerRan;
 			});
 			const second = delivery(subscription, 2);
 			await request({ arm: true, database }, 'armed');
@@ -143,7 +143,7 @@ describe('whenNextTransaction wakes for another thread’s commit', function () 
 			const delivered = await Promise.race([second, delay(WAKE_TIMEOUT_MS).then(() => false), workerFailure]);
 			if (isLMDB) {
 				assert.ok(staleBeforePass, 'the snapshot renewed after commit 1 does not show commit 2');
-				assert.equal(timerRanBeforeDelivery, false, "the pass ran before lmdb-js's own reset could");
+				assert.equal(timerRanBeforeDelivery, false, "commit 2 was delivered before lmdb-js's own reset could run");
 			}
 			assert.equal(delivered, true, 'commit 2 was delivered with no later commit');
 		} finally {

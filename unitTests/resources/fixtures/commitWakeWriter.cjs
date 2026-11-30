@@ -35,14 +35,21 @@ async function handle(message) {
 			notifications.set(database, notifications.get(database) + 1);
 			releaseIfDue();
 		});
-		// a setup notification normally precedes this one; the test's timer check catches one that lands after it
+		// A setup commit's notification can still arrive after arming. Counting only once notifications go quiet makes
+		// that unlikely; if it happens anyway, the release comes early and the snapshot tests fail rather than pass.
 		await Records.put('arm-marker', { name: 'arm marker' });
 		const deadline = Date.now() + 5000;
-		while (notifications.get(database) === 0) {
+		let seen = 0;
+		let quietSince = Date.now();
+		while (seen === 0 || Date.now() - quietSince < 20) {
 			if (Date.now() > deadline) throw new Error('the marker write was never announced');
 			await new Promise((resolve) => setTimeout(resolve, 1));
+			if (notifications.get(database) !== seen) {
+				seen = notifications.get(database);
+				quietSince = Date.now();
+			}
 		}
-		baselines.set(database, notifications.get(database));
+		baselines.set(database, seen);
 		return { armed: database };
 	}
 	const { id, settled } = message;

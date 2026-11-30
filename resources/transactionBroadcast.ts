@@ -538,8 +538,8 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 	}
 	const auditStore = subscriptions.auditStore;
 	subscriptions.wakeOwed = false;
-	resetReadSnapshot(auditStore); // this pass scans with the thread's snapshot, waiter or not
-	wakeCommitWaiters(auditStore);
+	if (auditStore.nextTransaction) wakeCommitWaiters(auditStore);
+	else resetReadSnapshot(auditStore);
 	// A commit notification can arrive while or after its store closes (LMDB flushes pending writes during close and
 	// delivers the notification from native code). This store's subscriptions end when the database reopens; reading
 	// it now throws out of setImmediate, and on LMDB arms a read-txn reset timer that throws again.
@@ -573,7 +573,6 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 				});
 			iterator = auditLogIterable[Symbol.iterator]?.() ?? auditLogIterable;
 		} catch (error) {
-			// LMDB opens a cursor here, which can run out of reader slots
 			if (registrationDrain) throw error;
 			warn('Audit log iterator failed during broadcast; stopping this pass', error);
 			if (trackProgress) stopProgress(subscriptions);
@@ -862,7 +861,6 @@ export function whenNextTransaction(auditStore) {
 			0,
 			{ scope: 'full-database' }
 		);
-	// registration skips a closed or replaced handle
 	if (!auditStore.hasSubscriptionCommitListener) throw closingError(auditStore, auditStore.path);
 	if (!auditStore.nextTransaction) nextTransaction(auditStore);
 	return auditStore.nextTransaction;
