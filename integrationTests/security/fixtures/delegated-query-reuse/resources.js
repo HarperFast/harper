@@ -36,6 +36,27 @@ function sharedGetRoot(key) {
 export class GetBroadFirst extends sharedGetRoot('GetBroadFirst') {}
 export class GetRestrictedFirst extends sharedGetRoot('GetRestrictedFirst') {}
 
+function forwardedSearch(copy) {
+	return class extends tables.ReuseEmployee {
+		search(target) {
+			const query = copy ? { ...target } : target;
+			query.checkPermission = true;
+			return tables.ReuseEmployee.search(query, this.getContext());
+		}
+	};
+}
+export class ForwardedQuery extends forwardedSearch(false) {}
+export class ForwardedSpread extends forwardedSearch(true) {}
+
+export class ForwardedBroader extends tables.ReuseEmployee {
+	get(target) {
+		const user = {
+			role: { permission: { data: { tables: { ReuseEmployee: { read: true }, ReuseDepartment: { read: true } } } } },
+		};
+		return tables.ReuseEmployee.get({ ...target, checkPermission: true }, { ...this.getContext(), user });
+	}
+}
+
 export class SearchFreshRoot extends Resource {
 	static loadAsInstance = false;
 	get() {

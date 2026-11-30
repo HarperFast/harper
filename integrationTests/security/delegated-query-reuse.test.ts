@@ -18,6 +18,7 @@ const expectedFor = (user: string) => ({
 	...EMPLOYEE,
 	department: user === RESTRICTED ? NARROW_DEPARTMENT : FULL_DEPARTMENT,
 });
+const NO_RELATIONSHIP = 'reuse_query_no_relationship';
 const AUTHORED_SELECT = ['id', 'name', { name: 'department', select: ['id', 'label', 'secret'] }];
 
 function basic(user: string, password = PASSWORD) {
@@ -54,7 +55,7 @@ suite('Delegated reads reusing one query object', (ctx: ContextWithHarper) => {
 		assert.ok(Array.isArray(body) && body.length === 1, `one row: ${JSON.stringify(body)}`);
 		return body[0];
 	}
-	async function addUser(role: string, readableAttributes: string[] | undefined) {
+	async function addUser(role: string, readableAttributes: string[] | undefined, departmentRead = true) {
 		const withoutSecret = () => ({
 			read: true,
 			insert: false,
@@ -77,7 +78,7 @@ suite('Delegated reads reusing one query object', (ctx: ContextWithHarper) => {
 				data: {
 					tables: {
 						ReuseEmployee: { read: true, insert: false, update: false, delete: false, attribute_permissions: [] },
-						ReuseDepartment: withoutSecret(),
+						ReuseDepartment: { ...withoutSecret(), read: departmentRead },
 						ReuseCachedLabel: withoutSecret(),
 					},
 				},
@@ -101,6 +102,7 @@ suite('Delegated reads reusing one query object', (ctx: ContextWithHarper) => {
 		});
 		await addUser(BROAD, undefined);
 		await addUser(RESTRICTED, ['id', 'label']);
+		await addUser(NO_RELATIONSHIP, undefined, false);
 		const deadline = Date.now() + 120_000;
 		for (;;) {
 			const probe = await fetch(`${ctx.harper.httpURL}/SearchFreshRoot/`, {
@@ -189,6 +191,44 @@ suite('Delegated reads reusing one query object', (ctx: ContextWithHarper) => {
 		assert.deepStrictEqual(await getOne('GetRestrictedFirst', basic(BROAD)), expectedFor(BROAD));
 		assert.deepStrictEqual(await getOne('GetRestrictedFirst', basic(RESTRICTED)), expectedFor(RESTRICTED));
 	});
+
+	test('REST forwarding to a broader principal keeps denied enumerable relationships absent', async () => {
+		const { body } = await rest('/ForwardedBroader/e1', basic(NO_RELATIONSHIP));
+		assert.deepStrictEqual(body, { ...EMPLOYEE, departmentId: 'd1' });
+	});
+
+	test('REST forwarding a property path to a broader principal preserves its shape and fields', async () => {
+		const { body } = await rest('/ForwardedBroader/e1/department', basic(RESTRICTED));
+		assert.deepStrictEqual(body, NARROW_DEPARTMENT);
+	});
+
+	for (const resource of ['ForwardedQuery', 'ForwardedSpread']) {
+		test(`REST reauthorizes ${resource} under each principal`, async () => {
+			for (const user of [RESTRICTED, BROAD, RESTRICTED]) {
+				const response = await rest(`/${resource}/?id=e1&select(id,name,department{id,label,secret})`, basic(user));
+				assert.deepStrictEqual(response.body, [expectedFor(user)]);
+			}
+		});
+
+		test(`GraphQL reauthorizes ${resource} under each principal`, async () => {
+			for (const user of [RESTRICTED, BROAD, RESTRICTED]) {
+				const response = await fetch(`${ctx.harper.httpURL}/graphql`, {
+					method: 'POST',
+					headers: {
+						'Authorization': basic(user),
+						'Content-Type': 'application/json',
+						'Accept': 'application/graphql-response+json',
+					},
+					body: JSON.stringify({ query: `{ ${resource}(id: "e1") { id name department { id label secret } } }` }),
+					signal: AbortSignal.timeout(45_000),
+				});
+				const body = await response.json();
+				assert.strictEqual(response.status, 200, JSON.stringify(body));
+				assert.deepStrictEqual(body.errors, undefined, JSON.stringify(body));
+				assert.deepStrictEqual(body.data, { [resource]: [expectedFor(user)] });
+			}
+		});
+	}
 
 	test('a trusted read sharing a nested selector with a user-facing resource keeps its projection', async () => {
 		assert.deepStrictEqual((await rest('/TrustedRead/', admin)).body, expectedFor('admin'));

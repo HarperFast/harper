@@ -1,7 +1,6 @@
 import type { UserRoleDatabasePermissions } from '../security/user.ts';
 import type { Conditions, Context, DirectCondition, Id, Select, Sort } from './ResourceInterface.ts';
 import { parseQuery } from './search.ts';
-import { ServerError } from '../utility/errors/hdbError.ts';
 
 export const AUTHORIZATION_SELECT = Symbol.for('harper.authorizationSelect');
 
@@ -318,9 +317,5 @@ function copyQueryTargetShell<T>(source: T): T {
 /** Authorization writes only on a target this dispatch owns, so a caller's query object stays reusable. */
 export function dispatchTarget<T>(target: T): T {
 	if (isDispatchTarget(target)) return target;
-	if ((target as any)[AUTHORIZATION_SELECT])
-		throw new ServerError(
-			'Can not authorize a query object that an earlier authorization already narrowed; pass a query object that has not been authorized'
-		);
 	return copyQueryTarget(target);
 }

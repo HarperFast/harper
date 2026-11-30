@@ -14138,12 +14138,17 @@ export function makeTable(options): TableResourceClass {
 			return true;
 		}
 		let select: any = target?.select;
+		const previouslyAuthorized = Boolean((target as any)?.[AUTHORIZATION_SELECT]);
+		const relationshipsListed = Boolean(select?.[RELATIONSHIPS_LISTED]);
+		const propertySelection = previouslyAuthorized && select && !Array.isArray(select);
 		const canListRelationships = () =>
 			enumerableRelationshipNames.length > 0 &&
 			!(attribute_permissions?.length > 0) &&
 			!TableResource._readableInFull(user, target);
 		const listRelationships =
-			(select == null || select === '*' || (Array.isArray(select) && select.includes('*'))) && canListRelationships();
+			!relationshipsListed &&
+			(select == null || select === '*' || (Array.isArray(select) && select.includes('*'))) &&
+			canListRelationships();
 		if (listRelationships && select == null) select = '*';
 		if (attribute_permissions?.length > 0 || (hasRelationships && select)) {
 			// If attribute permissions are defined, we need to ensure there is a select that only returns the attributes the user has permission to
@@ -14176,7 +14181,7 @@ export function makeTable(options): TableResourceClass {
 					listEnumerableRelationships(authorizedSelect, user, (target as any).checkPermission, context);
 				// Braced sub-selects (`related{name}`) are parsed as Array instances; when all listed fields
 				// in a braced sub-select are denied, fall back to the role's default projection for the table.
-				if (Array.isArray(target) && authorizedSelect.length === 0) {
+				if (Array.isArray(target) && authorizedSelect.length === 0 && !previouslyAuthorized) {
 					if (attrsForType) {
 						authorizedSelect = permittedScalarAttributes(attribute_permissions);
 					} else if (canListRelationships()) {
@@ -14190,12 +14195,21 @@ export function makeTable(options): TableResourceClass {
 						return true;
 					}
 				}
-				(target as any).select = authorizedSelect;
+				if (relationshipsListed) (authorizedSelect as any)[RELATIONSHIPS_LISTED] = true;
+				if (propertySelection && authorizedSelect.length === 0) return false;
+				(target as any).select = propertySelection ? authorizedSelect[0] : authorizedSelect;
 			} else {
 				target.select = permittedScalarAttributes(attribute_permissions);
 			}
 			(target as any)[AUTHORIZATION_SELECT] = true;
-			if (attribute_permissions?.length > 0) (target as any)[ATTRIBUTE_PERMISSION_SELECT] = true;
+			if (attribute_permissions?.length > 0) {
+				const previous = (target as any)[ATTRIBUTE_PERMISSION_SELECT];
+				(target as any)[ATTRIBUTE_PERMISSION_SELECT] = Array.isArray(previous)
+					? attribute_permissions.filter((attribute) =>
+							previous.some((allowed) => allowed.read && allowed.attribute_name === attribute.attribute_name)
+						)
+					: true;
+			}
 			return true;
 		} else {
 			return true;

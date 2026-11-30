@@ -3,3 +3,4 @@ graphqlSchema:
 jsResource:
   files: resources.js
 rest: true
+graphql: true

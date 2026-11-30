@@ -8,7 +8,7 @@ type ReuseEmployee @table @export {
 	id: ID @primaryKey
 	name: String
 	departmentId: ID @indexed
-	department: ReuseDepartment @relationship(from: "departmentId")
+	department: ReuseDepartment @relationship(from: "departmentId") @enumerable
 }
 
 type ReuseCachedLabel @table(expiration: 3600) {

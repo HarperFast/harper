@@ -1,4 +1,5 @@
 const assert = require('node:assert');
+const { runInNewContext } = require('node:vm');
 const { setTimeout: delay } = require('node:timers/promises');
 const { cloneDeep } = require('lodash');
 const { setupTestDBPath } = require('../testUtils.js');
@@ -69,19 +70,16 @@ function assertAuthored(root) {
 	assert.deepStrictEqual(plain(root.select), authoredSelect(), 'select');
 	assert.deepStrictEqual(Object.getOwnPropertySymbols(root), [], 'authorization symbols');
 }
-function refusedAsStale(error) {
-	return error.statusCode === 500 && /already narrowed/.test(error.message);
-}
 
 describe('delegated reads reusing one query object', function () {
 	this.timeout(30000);
-	let Employee, FalseModeEmployee, Label, FalseModeLabel, DelegatingLabel, previousMainIsWorker;
+	let Department, Employee, FalseModeEmployee, Label, FalseModeLabel, DelegatingLabel, previousMainIsWorker;
 	let sourceLoads = 0;
 	before(async function () {
 		setupTestDBPath();
 		previousMainIsWorker = getWorkerIndex() === 0;
 		setMainIsWorker(true);
-		const Department = table({
+		Department = table({
 			database,
 			table: 'Department',
 			attributes: [
@@ -593,6 +591,405 @@ describe('delegated reads reusing one query object', function () {
 				assert.deepStrictEqual([...root.conditions], [{ attribute: 'id', value: 'e1' }]);
 			});
 
+			it('reauthorizes a forwarded plain dispatch copy', async function () {
+				const Store = getTable();
+				class Forwarding extends Store {
+					get(target) {
+						target.checkPermission = true;
+						return Store.get(target, this.getContext());
+					}
+				}
+				const root = { id: 'e1', select: authoredSelect(), checkPermission: true };
+				for (const user of [restrictedUser, broadUser, restrictedUser])
+					assert.deepStrictEqual(plain(await Forwarding.get(root, { user })), expected(user));
+				assertAuthored(root);
+			});
+
+			for (const foreignRealm of [false, true]) {
+				it(`applies method-assigned restrictions on the copy (${foreignRealm ? 'foreign' : 'current'} realm)`, async function () {
+					class Query {
+						conditions = [];
+						select = ['id'];
+						checkPermission = true;
+						restrict() {
+							this.conditions = [{ attribute: 'id', value: 'e1' }];
+						}
+					}
+					const root = foreignRealm ? runInNewContext(`new (${Query.toString()})()`) : new Query();
+					class Gated extends getTable() {
+						allowRead(user, target, context) {
+							target.restrict();
+							return super.allowRead(user, target, context);
+						}
+					}
+					assert.deepStrictEqual(await rows(Gated.search(root, { user: broadUser })), [{ id: 'e1' }]);
+					assert.deepStrictEqual(plain(root.conditions), []);
+				});
+			}
+
+			it('fails closed when an admission hook calls an unbound private helper', async function () {
+				class Query {
+					#owner = 'application';
+					conditions = [];
+					select = ['id'];
+					checkPermission = true;
+					owner() {
+						return this.#owner;
+					}
+				}
+				class Gated extends getTable() {
+					allowRead(user, target, context) {
+						target.owner();
+						return super.allowRead(user, target, context);
+					}
+				}
+				const root = new Query();
+				await assert.rejects(async () => rows(Gated.search(root, { user: broadUser })), { statusCode: 403 });
+				assert.deepStrictEqual(root.conditions, []);
+			});
+
+			for (const Base of [class {}, RequestTarget]) {
+				it(`preserves explicitly bound private query helpers on ${Base === RequestTarget ? 'RequestTarget subclasses' : 'classes'}`, async function () {
+					class Query extends Base {
+						#owner;
+						constructor(owner = 'application') {
+							super();
+							this.#owner = owner;
+							for (const name of ['owner', 'ownOwner', 'asyncOwner', 'owners']) this[name] = this[name].bind(this);
+						}
+						conditions = [{ attribute: 'id', value: 'e1' }];
+						select = authoredSelect();
+						checkPermission = true;
+						ownOwner = function () {
+							return this.#owner;
+						};
+						owner() {
+							return this.#owner;
+						}
+						async asyncOwner() {
+							return this.#owner;
+						}
+						get accessorOwner() {
+							return this.owner;
+						}
+						*owners() {
+							yield this.#owner;
+						}
+					}
+					class Gated extends getTable() {
+						async allowRead(user, target, context) {
+							assert.strictEqual(target.owner(), 'application');
+							assert.strictEqual(target.constructor, Query);
+							assert.strictEqual(target.owner, target.owner);
+							assert.strictEqual(target.owner.name, 'bound owner');
+							assert.strictEqual(target.owner.call(new Query('alternate')), 'application');
+							assert.strictEqual(target.asyncOwner.constructor.name, 'AsyncFunction');
+							assert.strictEqual(target.accessorOwner(), 'application');
+							assert.strictEqual(target.owners.constructor.name, 'GeneratorFunction');
+							assert.deepStrictEqual([...target.owners()], ['application']);
+							const alternate = copyQueryTarget(new Query('alternate'));
+							assert.notStrictEqual(target.owner, alternate.owner);
+							assert.strictEqual(alternate.owner(), 'alternate');
+							assert.strictEqual(target.ownOwner(), 'application');
+							assert.strictEqual(await target.asyncOwner(), 'application');
+							return super.allowRead(user, target, context);
+						}
+					}
+					const root = new Query();
+					for (const user of [restrictedUser, broadUser, restrictedUser])
+						assert.deepStrictEqual(await one(Gated.search(root, { user })), expected(user));
+					assertAuthored(root);
+				});
+			}
+
+			it('keeps denied enumerable relationships outside a forwarded wildcard ceiling', async function () {
+				const tableName = `Ceiling${mode.replaceAll(/[^a-z]/gi, '')}`;
+				const Parent = table({
+					database,
+					table: tableName,
+					attributes: [
+						{ name: 'id', isPrimaryKey: true },
+						{ name: 'departmentId' },
+						{
+							name: 'department',
+							relationship: { from: 'departmentId' },
+							definition: { tableClass: Department },
+							enumerable: true,
+						},
+					],
+				});
+				class Store extends Parent {
+					static loadAsInstance = getTable().loadAsInstance;
+				}
+				await Parent.put('p1', { id: 'p1', departmentId: 'd1' });
+				const denied = { role: { permission: { [database]: { tables: { [tableName]: { read: true } } } } } };
+				for (const template of [broadUser, restrictedUser]) {
+					const recipient = cloneDeep(template);
+					recipient.role.permission[database].tables[tableName] = { read: true };
+					const root = { id: 'p1', checkPermission: true };
+					assert.strictEqual(new Store(null, { user: denied }).allowRead(denied, root, {}), true);
+					const first = plain(await Store.get(root, { user: denied }));
+					assert.deepStrictEqual(first, { id: 'p1', departmentId: 'd1' });
+					assert.deepStrictEqual(
+						plain(await Store.get({ ...root, checkPermission: true }, { user: recipient })),
+						first
+					);
+				}
+			});
+
+			it('does not replace denied fields with defaults when reauthorizing a braced selector', async function () {
+				const firstUser = cloneDeep(broadUser);
+				firstUser.role.permission[database].tables.Department.attribute_permissions = [
+					{ attribute_name: 'secret', read: true },
+				];
+				const nextUser = cloneDeep(broadUser);
+				nextUser.role.permission[database].tables.Department.attribute_permissions = [
+					{ attribute_name: 'id', read: true },
+				];
+				const root = new RequestTarget('/e1?select(department{secret})');
+				root.checkPermission = true;
+				assert.strictEqual(new Employee(null, { user: firstUser }).allowRead(firstUser, root, {}), true);
+				const record = plain(await getTable().get(root, { user: nextUser }));
+				assert.deepStrictEqual(record.department, {}, JSON.stringify(record));
+			});
+
+			it('preserves the response shape when forwarding a relationship property', async function () {
+				const Store = getTable();
+				class Forwarding extends Store {
+					get(target) {
+						return Store.get({ ...target, checkPermission: true }, this.getContext());
+					}
+				}
+				const root = { id: 'e1', property: 'department', checkPermission: true };
+				for (const user of [restrictedUser, broadUser]) {
+					const department = expected(user).department;
+					assert.deepStrictEqual(plain(await Forwarding.get(root, { user })), department);
+				}
+				assert.strictEqual(root.property, 'department');
+				assert.strictEqual(root.select, undefined);
+				assert.strictEqual(root.checkPermission, true);
+			});
+
+			it('preserves bound private helpers through three authorized delegation hops', async function () {
+				class Query {
+					#owner = 'application';
+					constructor() {
+						this.owner = this.owner.bind(this);
+					}
+					id = 'e1';
+					select = authoredSelect();
+					checkPermission = true;
+					owner() {
+						return this.#owner;
+					}
+				}
+				class Gated extends getTable() {
+					allowRead(user, target, context) {
+						assert.strictEqual(target.owner(), 'application');
+						return super.allowRead(user, target, context);
+					}
+				}
+				const forward = (Next) =>
+					class extends Next {
+						get(target) {
+							target.checkPermission = true;
+							return Next.get(target, this.getContext());
+						}
+					};
+				const Forwarding = forward(forward(Gated));
+				const root = new Query();
+				const first = copyQueryTarget(root);
+				const second = copyQueryTarget(first);
+				const third = copyQueryTarget(second);
+				assert.strictEqual(first.owner, second.owner);
+				assert.strictEqual(second.owner, third.owner);
+				assert.strictEqual(third.owner(), 'application');
+				for (const user of [restrictedUser, broadUser, restrictedUser])
+					assert.deepStrictEqual(plain(await Forwarding.get(root, { user })), expected(user));
+				assertAuthored(root);
+			});
+
+			it('preserves bound private helpers on copied relationship selectors', async function () {
+				let admissions = 0;
+				class Related extends Department {
+					allowRead(user, target, context) {
+						if (target.name === 'department') {
+							assert.strictEqual(target.owner(), 'selector');
+							admissions++;
+						}
+						return super.allowRead(user, target, context);
+					}
+				}
+				const tableName = `MethodSelection${mode.replaceAll(/[^a-z]/gi, '')}`;
+				const Parent = table({
+					database,
+					table: tableName,
+					attributes: [
+						{ name: 'id', isPrimaryKey: true },
+						{ name: 'departmentId', type: 'ID' },
+						{
+							name: 'department',
+							type: 'Department',
+							relationship: { from: 'departmentId' },
+							definition: { tableClass: Related },
+						},
+					],
+				});
+				class Store extends Parent {
+					static loadAsInstance = getTable().loadAsInstance;
+				}
+				await Parent.put('p1', { id: 'p1', departmentId: 'd1' });
+				class Selection {
+					#owner = 'selector';
+					constructor() {
+						this.owner = this.owner.bind(this);
+					}
+					name = 'department';
+					select = ['id', 'label', 'secret'];
+					owner() {
+						return this.#owner;
+					}
+				}
+				const selection = new Selection();
+				const root = {
+					conditions: [{ attribute: 'id', value: 'p1' }],
+					select: ['id', selection],
+					checkPermission: true,
+				};
+				for (const user of [restrictedUser, broadUser]) {
+					const principal = cloneDeep(user);
+					principal.role.permission[database].tables[tableName] = { read: true };
+					assert.deepStrictEqual(await one(Store.search(root, { user: principal })), {
+						id: 'p1',
+						department: expected(user).department,
+					});
+				}
+				assert.ok(admissions >= 2);
+				assert.deepStrictEqual(selection.select, ['id', 'label', 'secret']);
+				assert.strictEqual(selection.checkPermission, undefined);
+			});
+
+			it('ordinary query methods read narrowed fields from the dispatch copy', async function () {
+				class Query {
+					conditions = [{ attribute: 'id', value: 'e1' }];
+					select = authoredSelect();
+					checkPermission = true;
+					fields() {
+						return this.select;
+					}
+					self() {
+						return this;
+					}
+				}
+				class Gated extends getTable() {
+					allowRead(user, target, context) {
+						const allowed = super.allowRead(user, target, context);
+						assert.deepStrictEqual(plain(target.select[2].select), ['id', 'label']);
+						assert.deepStrictEqual(plain(target.fields()), plain(target.select));
+						assert.strictEqual(target.self(), target);
+						assert.notStrictEqual(target.self(), root);
+						return allowed;
+					}
+				}
+				const root = new Query();
+				assert.deepStrictEqual(await one(Gated.search(root, { user: restrictedUser })), expected(restrictedUser));
+				assertAuthored(root);
+			});
+
+			it('preserves plain query callback identity during admission', async function () {
+				const rowFilter = (record) => record.id === 'e1';
+				class Gated extends getTable() {
+					allowRead(user, target, context) {
+						assert.strictEqual(target.rowFilter, rowFilter);
+						return super.allowRead(user, target, context);
+					}
+				}
+				const root = { conditions: [], select: ['id'], checkPermission: true, rowFilter };
+				assert.deepStrictEqual(await rows(Gated.search(root, { user: broadUser })), [{ id: 'e1' }]);
+			});
+
+			it('keeps class query filters detached from their query receiver', async function () {
+				class Query {
+					rowFilter(record) {
+						assert.strictEqual(this, undefined);
+						return record.id === 'e1';
+					}
+				}
+				const root = Object.assign(new Query(), { conditions: [], select: ['id'], checkPermission: true });
+				assert.strictEqual(copyQueryTarget(root).rowFilter, root.rowFilter);
+				assert.deepStrictEqual(await rows(getTable().search(root, { user: broadUser })), [{ id: 'e1' }]);
+			});
+
+			it('refuses asynchronous class filters even when no rows match', async function () {
+				class Query {
+					async rowFilter() {
+						return true;
+					}
+				}
+				const root = Object.assign(new Query(), {
+					conditions: [{ attribute: 'id', value: 'missing' }],
+					select: ['id'],
+					checkPermission: true,
+				});
+				await assert.rejects(
+					async () => rows(getTable().search(root, { user: broadUser })),
+					/rowFilter must be synchronous/
+				);
+			});
+
+			it('keeps method replacements local to an authorization copy', async function () {
+				class Query {
+					#owner = 'application';
+					conditions = [{ attribute: 'id', value: 'e1' }];
+					select = authoredSelect();
+					checkPermission = true;
+					ownOwner = function () {
+						return this.#owner;
+					};
+					owner() {
+						return this.#owner;
+					}
+					get accessorOwner() {
+						return this.owner;
+					}
+					tagValue() {
+						return this.tag;
+					}
+				}
+				class Gated extends getTable() {
+					allowRead(user, target, context) {
+						target.tag = 'dispatch';
+						for (const name of ['owner', 'ownOwner', 'accessorOwner']) {
+							target[name] = function () {
+								return this.tag;
+							};
+							assert.strictEqual(target[name](), 'dispatch');
+							const forwarded = copyQueryTarget(target);
+							assert.strictEqual(forwarded[name], target[name]);
+							assert.strictEqual(forwarded[name](), 'dispatch');
+						}
+						target.owner = Query.prototype.tagValue;
+						Object.defineProperty(target, 'accessorOwner', {
+							configurable: true,
+							get() {
+								return Query.prototype.tagValue;
+							},
+						});
+						const forwarded = copyQueryTarget(target);
+						assert.strictEqual(forwarded.owner, Query.prototype.tagValue);
+						assert.strictEqual(forwarded.owner(), 'dispatch');
+						assert.strictEqual(forwarded.accessorOwner(), 'dispatch');
+						return super.allowRead(user, target, context);
+					}
+				}
+				const root = new Query();
+				assert.deepStrictEqual(await one(Gated.search(root, { user: restrictedUser })), expected(restrictedUser));
+				assert.strictEqual(root.owner(), 'application');
+				assert.strictEqual(root.ownOwner(), 'application');
+				assert.strictEqual(root.tag, undefined);
+				assertAuthored(root);
+			});
+
 			it('copies a frozen query object of a class', async function () {
 				class FrozenQuery {
 					constructor() {
@@ -730,33 +1127,98 @@ describe('delegated reads reusing one query object', function () {
 		};
 		const stampedRoot = (extra) => stamp(searchRoot(extra));
 		const stampedRecordRoot = () => stamp({ id: 'e1', select: authoredSelect(), checkPermission: true });
+		const deniedUser = { role: { permission: {} } };
 		const entries = {
-			'search': (user) => rows(Employee.search(stampedRoot(), { user })),
-			'get': (user) => Employee.get(stampedRecordRoot(), { user }),
-			'false-mode search': (user) => rows(FalseModeEmployee.search(stampedRoot(), { user })),
-			'false-mode get': (user) => FalseModeEmployee.get(stampedRecordRoot(), { user }),
-			'subscribe': (user) => Employee.subscribe(stampedRecordRoot(), undefined, { user }),
-			'false-mode subscribe': (user) => FalseModeEmployee.subscribe(stampedRecordRoot(), undefined, { user }),
-			'direct instance search': (user) =>
-				rows(new Employee(null, { user, transaction: undefined }).search(stampedRoot())),
+			'search': [stampedRoot, (root, user) => one(Employee.search(root, { user }))],
+			'get': [stampedRecordRoot, (root, user) => Employee.get(root, { user })],
+			'false-mode search': [stampedRoot, (root, user) => one(FalseModeEmployee.search(root, { user }))],
+			'false-mode get': [stampedRecordRoot, (root, user) => FalseModeEmployee.get(root, { user })],
+			'direct instance search': [
+				stampedRoot,
+				(root, user) => one(new Employee(null, { user, transaction: undefined }).search(root)),
+			],
 		};
-		for (const [entry, run] of Object.entries(entries)) {
-			it(`is refused when ${entry} is asked to authorize it`, async function () {
-				await assert.rejects(async () => run(broadUser), refusedAsStale);
-				await assert.rejects(async () => run(restrictedUser), refusedAsStale);
+		for (const [entry, [create, run]] of Object.entries(entries)) {
+			it(`reauthorizes ${entry} without widening the supplied selection`, async function () {
+				const root = create();
+				if (entry.endsWith('search')) root.isCollection = true;
+				const snapshot = plain(root);
+				for (const user of [restrictedUser, broadUser, restrictedUser])
+					assert.deepStrictEqual(plain(await run(root, user)), expected(restrictedUser));
+				await assert.rejects(async () => run(root, deniedUser), AccessViolation);
+				assert.deepStrictEqual(plain(root), snapshot);
+				assert.strictEqual(root[AUTHORIZATION_SELECT], true);
 			});
 		}
 
-		it('refuses a delegate reauthorizing a spread of its narrowed transport target', async function () {
+		for (const [mode, Store] of [
+			['default', () => Employee],
+			['false', () => FalseModeEmployee],
+		]) {
+			for (const property of [undefined, 'department']) {
+				it(`reauthorizes a narrowed ${mode}-mode ${property ? 'property ' : ''}subscription`, async function () {
+					const principal = cloneDeep(restrictedUser);
+					principal.role.permission[database].tables.Employee.attribute_permissions = [
+						{ attribute_name: 'id', read: true },
+						{ attribute_name: 'name', read: true },
+						...(property ? [{ attribute_name: 'department', read: true }] : []),
+					];
+					const root = { id: 'e1', checkPermission: true, ...(property ? { property } : {}) };
+					new Employee(null, { user: principal }).allowRead(principal, root, {});
+					const snapshot = plain(root);
+					const narrower = cloneDeep(principal);
+					narrower.role.permission[database].tables.Employee.attribute_permissions = [
+						{ attribute_name: 'id', read: true },
+						...(property ? [{ attribute_name: 'department', read: true }] : []),
+					];
+					for (const user of [principal, broadUser, narrower]) {
+						const subscription = await Store().subscribe(root, undefined, { user });
+						const deadline = new AbortController();
+						try {
+							const next = await Promise.race([
+								subscription[Symbol.asyncIterator]().next(),
+								delay(5000, undefined, { signal: deadline.signal }).then(() => {
+									throw new Error('subscription did not deliver its current record');
+								}),
+							]);
+							assert.strictEqual(next.done, false);
+							assert.deepStrictEqual(
+								plain(next.value.value),
+								user === narrower ? { id: 'e1' } : { id: 'e1', name: 'Ada' }
+							);
+						} finally {
+							deadline.abort();
+							subscription.end();
+						}
+					}
+					await assert.rejects(async () => Store().subscribe(root, undefined, { user: deniedUser }), AccessViolation);
+					assert.deepStrictEqual(plain(root), snapshot);
+				});
+			}
+		}
+
+		it('reauthorizes a spread transport target for the receiving principal', async function () {
+			let recipient;
 			class Forwarding extends Employee {
 				get(target) {
-					return Employee.get({ ...target, checkPermission: true }, this.getContext());
+					return Employee.get({ ...target, checkPermission: true }, { ...this.getContext(), user: recipient });
 				}
 			}
+			for (const [outer, inner] of [
+				[broadUser, restrictedUser],
+				[restrictedUser, broadUser],
+			]) {
+				recipient = inner;
+				const target = markDispatchTarget(new RequestTarget('/e1'));
+				target.select = authoredSelect();
+				target.checkPermission = true;
+				assert.deepStrictEqual(plain(await Forwarding.get(target, { user: outer })), expected(restrictedUser));
+			}
+			recipient = deniedUser;
 			const target = markDispatchTarget(new RequestTarget('/e1'));
 			target.select = authoredSelect();
 			target.checkPermission = true;
-			await assert.rejects(async () => Forwarding.get(target, { user: restrictedUser }), refusedAsStale);
+			await assert.rejects(async () => Forwarding.get(target, { user: broadUser }), AccessViolation);
 		});
 
 		it('is still served to a trusted read that asks for no authorization', async function () {
@@ -764,38 +1226,71 @@ describe('delegated reads reusing one query object', function () {
 			assert.deepStrictEqual(await one(Employee.search(root, {})), expected(restrictedUser));
 		});
 
-		it('is refused only after a pending body settles, and a rejected body keeps its own error', async function () {
+		it('observes a rejected body before attempting a query copy', async function () {
+			let copies = 0;
+			let actions = 0;
+			class Recording extends Employee {
+				put() {
+					actions++;
+				}
+			}
+			const root = new Proxy(stampedRecordRoot(), {
+				ownKeys() {
+					copies++;
+					throw new Error('copy attempted');
+				},
+			});
+			let rejectBody;
+			const body = new Promise((_resolve, reject) => (rejectBody = reject));
+			const pending = Recording.put(root, body, { user: broadUser });
+			assert.strictEqual(copies, 0);
+			rejectBody(new Error('bad body'));
+			await assert.rejects(pending, /bad body/);
+			assert.strictEqual(copies, 0);
+			await assert.rejects(
+				async () => Recording.put(root, Promise.resolve({ id: 'e1' }), { user: broadUser }),
+				/copy attempted/
+			);
+			assert.strictEqual(copies, 1);
+			assert.strictEqual(actions, 0);
+		});
+
+		it('reauthorizes only after a pending body settles and preserves body rejection', async function () {
 			const unhandled = [];
 			const onUnhandled = (reason) => unhandled.push(reason);
 			process.on('unhandledRejection', onUnhandled);
 			try {
-				let actionRan = false;
+				let actions = 0;
+				let admissions = 0;
+				const data = { id: 'e9', name: 'Body' };
 				class Recording extends Employee {
-					put() {
-						actionRan = true;
+					allowCreate(user, body) {
+						admissions++;
+						assert.strictEqual(body, data);
+						return user === broadUser;
+					}
+					put(body) {
+						actions++;
+						assert.strictEqual(body, data);
 					}
 				}
 				const root = stampedRoot({ id: 'e9' });
+				let resolveBody;
+				const body = new Promise((resolve) => (resolveBody = resolve));
+				const pending = Recording.put(root, body, { user: broadUser });
+				assert.strictEqual(admissions, 0);
+				assert.strictEqual(actions, 0);
+				resolveBody(data);
+				await pending;
+				assert.strictEqual(admissions, 1);
+				assert.strictEqual(actions, 1);
 				await assert.rejects(
-					async () =>
-						Recording.put(
-							root,
-							delay(10).then(() => ({ id: 'e9', name: 'Body' })),
-							{ user: broadUser }
-						),
-					refusedAsStale
-				);
-				await assert.rejects(
-					async () =>
-						Recording.put(
-							root,
-							delay(10).then(() => Promise.reject(new Error('bad body'))),
-							{ user: broadUser }
-						),
+					async () => Recording.put(root, Promise.reject(new Error('bad body')), { user: broadUser }),
 					/bad body/
 				);
-				await delay(50);
-				assert.strictEqual(actionRan, false);
+				await new Promise(setImmediate);
+				assert.strictEqual(admissions, 1);
+				assert.strictEqual(actions, 1);
 				assert.deepStrictEqual(unhandled, []);
 			} finally {
 				process.off('unhandledRejection', onUnhandled);
@@ -838,6 +1333,14 @@ describe('delegated reads reusing one query object', function () {
 				await assert.rejects(async () => Gated.get(root, context), AccessViolation);
 				assert.strictEqual(root.checkPermission, true);
 			});
+		});
+
+		it('allows trusted code to explicitly clear persistent arming', async function () {
+			const root = { id: 'e1' };
+			await assert.rejects(async () => Gated.get(root, { user: restrictedUser, authorize: true }), AccessViolation);
+			assert.strictEqual(root.checkPermission, true);
+			root.checkPermission = false;
+			assert.strictEqual((await Gated.get(root, {})).id, 'e1');
 		});
 
 		it('fails on a frozen unarmed target without leaving its pending body unobserved', async function () {
