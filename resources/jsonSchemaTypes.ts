@@ -71,7 +71,7 @@ export function isSunsetDate(value: unknown): value is string {
 	lastDayOfMonth.setUTCFullYear(year, month, 0);
 	if (month < 1 || month > 12 || day < 1 || day > lastDayOfMonth.getUTCDate()) return false;
 	if (match[4] === undefined) return true;
-	if (hour > 23 || minute > 59 || second > 60 || (second === 60 && minute !== 59)) return false;
+	if (hour > 23 || minute > 59 || second > 60) return false;
 	return match[7] === undefined || (offsetHour <= 23 && offsetMinute <= 59);
 }
 
@@ -178,7 +178,7 @@ export function attributeToFragment(attr: AttributeLike): JsonSchemaFragment {
 	if (attr.assignUpdatedTime) fragment.assignUpdatedTime = true;
 	if (attr.hidden) fragment.hidden = true;
 	if (attr.nullable && !attr.types?.includes('null')) fragment.nullable = true;
-	if (attr.deprecated) {
+	if (attr.deprecated && !attr.isPrimaryKey) {
 		fragment.deprecated = true;
 		if (attr.deprecated.reason !== undefined) fragment.deprecationReason = attr.deprecated.reason;
 		if (attr.deprecated.sunset !== undefined) fragment.sunset = attr.deprecated.sunset;
@@ -700,7 +700,6 @@ function emitAttributeSchema(
 		}
 		// `hidden` / `primaryKey` / `assignCreatedTime` / `assignUpdatedTime` are Harper directives, not
 		// schema vocabulary — they never belong in an emitted document.
-		// as in a GraphQL schema, a client cannot stop sending the key it addresses records by
 		return markDeprecated(fragment, attr.isPrimaryKey ? undefined : attr.deprecated);
 	} finally {
 		ancestors.delete(attr);

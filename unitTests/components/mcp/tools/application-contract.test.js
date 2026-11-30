@@ -154,7 +154,7 @@ describe('mcp/tools/application — contract nullability in JSON Schema 2020-12 
 
 	const table = {
 		attributes: [
-			{ name: 'id', type: 'String', isPrimaryKey: true },
+			{ name: 'id', type: 'String', isPrimaryKey: true, deprecated: { reason: 'never marked' } },
 			{
 				name: 'meta',
 				type: 'Meta',
@@ -197,6 +197,12 @@ describe('mcp/tools/application — contract nullability in JSON Schema 2020-12 
 					properties: {
 						limit: { type: 'integer', nullable: true },
 						ids: { type: 'array', items: { type: 'integer', nullable: true } },
+						mode: {
+							anyOf: [
+								{ type: 'string', deprecated: true, deprecationReason: 'use limit', sunset: 'soon' },
+								{ type: 'integer' },
+							],
+						},
 					},
 				},
 			},
@@ -245,6 +251,15 @@ describe('mcp/tools/application — contract nullability in JSON Schema 2020-12 
 			deprecated: true,
 			description: 'Deprecated (sunset 2027-06-01): use meta.label',
 		});
+		assert.strictEqual(tool.inputSchema.properties.id.deprecated, undefined, 'a primary key is never marked');
+	});
+
+	it('marks a deprecated anyOf member and drops a sunset that is not a date', () => {
+		const tool = [...toolsByName().values()].find((t) => t.name.startsWith('get_'));
+		assert.deepStrictEqual(tool.inputSchema.properties.mode.anyOf, [
+			{ type: 'string', deprecated: true, description: 'Deprecated: use limit' },
+			{ type: 'integer' },
+		]);
 	});
 
 	it('converts nested nullability in the output schema but keeps its root an object', () => {

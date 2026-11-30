@@ -577,7 +577,7 @@ type Product @table @export {
 
 An argument given as `null` is the same as leaving it out. Harper's `schema.graphql` declares the `sunset` argument, so editors that validate against it accept it.
 
-The field reads, writes, and indexes as before. The declaration is kept on the attribute, as `deprecated: { reason, sunset }` in `Table.attributes` and as `deprecated: true` with `deprecationReason` and `sunset` in [`Table.properties`](../resources/resource-api.md#static-properties-recordstring-jsonschemafragment), and survives restarts. The [OpenAPI document](#openapi-specification) and MCP tool schemas mark the property `deprecated: true` and append the reason and sunset to its description; the OpenAPI document also marks the field's query parameter `deprecated`.
+The field reads, writes, and indexes as before. The declaration is kept on the attribute as `deprecated: { reason, sunset }` in `Table.attributes`, and survives restarts. A table's own fields also carry it in [`Table.properties`](../resources/resource-api.md#static-properties-recordstring-jsonschemafragment), as `deprecated: true` with `deprecationReason` and `sunset`. The [OpenAPI document](#openapi-specification) and MCP tool schemas mark the property `deprecated: true` and append the reason and sunset to its description; the OpenAPI document also marks the field's query parameter `deprecated`.
 
 A schema fails to load if `@deprecated` appears twice on a field, has an argument other than `reason` and `sunset`, has an argument that is neither a string nor `null`, or has a `sunset` that is not a valid date. On the primary key, which clients must keep sending, `@deprecated` is ignored with a warning.
 
