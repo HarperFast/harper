@@ -351,19 +351,20 @@ Configure a table to use another resource as its data source. When a record is n
 tables.MyCache.sourcedFrom(MyDataSource);
 ```
 
-Options (all optional; prefer setting these via `@table` schema directives):
+Options (all optional; prefer setting `expiration`, `eviction` and `scanInterval` via `@table` schema directives):
 
-| Option         | Description                                      |
-| -------------- | ------------------------------------------------ |
-| `expiration`   | Seconds until a record goes stale                |
-| `eviction`     | Seconds after expiration before physical removal |
-| `scanInterval` | Seconds between eviction scans                   |
+| Option         | Description                                                                                                                     |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `expiration`   | Seconds until a record goes stale                                                                                               |
+| `eviction`     | Seconds after expiration before physical removal                                                                                |
+| `scanInterval` | Seconds between eviction scans                                                                                                  |
+| `timeout`      | <VersionBadge version="v5.4.3" /> Seconds a fetch from the source may take (default `30`, `0` for no limit); `sourcedFrom` only |
 
 Harper automatically serializes concurrent requests for the same missing or stale record — all waiting requests share a single upstream fetch, preventing cache stampedes.
 
-<VersionBadge type="changed" version="v5.4.1" /> A fetch holds the record for at most 10 seconds. If it is still running then, the next waiting request starts a fresh fetch while the first one finishes; a late result is cached only if nothing newer was cached meanwhile. At most one fetch at a time holds the record, and only that fetch releases it.
+<VersionBadge type="changed" version="v5.4.3" /> A fetch holds the record for at most `timeout` seconds, 30 by default. If the record is not ready by then, every request waiting on the fetch in the same worker thread fails with a `504` error, and so does the request that started it if the source has not answered; a request that sent `Cache-Control: stale-if-error` (the `staleIfError` context option) receives the stale cached record instead. The next request calls the source again. The fetch itself is not cancelled: if the source answers later, its record is still cached unless something newer was cached meanwhile, and a call still queued in Harper when the timeout passes is not made. A stale-while-revalidate refresh has the same timeout, and its failure is logged. This is a backstop: give the source's own requests a shorter timeout where you can, and a larger `timeout` to a source whose fetches can take longer than 30 seconds. With `timeout: 0` there is no limit, and a fetch holds the record for at most 10 seconds; if it is still running then, the next waiting request starts a fresh fetch while the first one finishes. At most one fetch at a time holds the record, and only that fetch releases it. Before v5.4.3 a fetch had no limit and held the record for 10 seconds, as with `timeout: 0`.
 
-<VersionBadge type="changed" version="v5.4.1" /> If the source throws an `Error` whose `statusCode` (or `status`) is 404 or 410 (as an HTTP client that throws on any non-2xx response does), the requests waiting on that fetch in the same worker thread receive that same error object instead of calling the source again, so anything one of them adds to it, such as a nested source's record context in its message, shows on all of them. This does not apply to a thrown `Response` or other non-`Error` value, when the source sets `noCacheStore` on its context, on a read-only node, or while the table is being dropped. After any other failure, the waiting requests fetch again in turn. A failure is never cached, so the next request after them calls the source again.
+<VersionBadge type="changed" version="v5.4.3" /> If the fetch fails, the requests waiting on it in the same worker thread receive that same error object instead of calling the source again, whatever it is: a 500 from the origin, a refused connection, a timeout, a 404. Anything one of them adds to it, such as a nested source's record context in its message, shows on all of them. Each waiting request still applies its own stale-on-error rule: after a connection failure (`ECONNRESET`, `ECONNREFUSED` or `EAI_AGAIN`) it receives the stale cached record unless it must revalidate, and after a 500, 502, 503 or 504 it receives it if it sent `stale-if-error`. A source's error is not shared when it is a thrown `Response` or other non-`Error` value, when the source sets `noCacheStore` on its context, on a read-only node, or while the table is being dropped; the waiting requests then fetch again in turn. These exceptions do not apply to the timeout. A source whose failure depends on who asked, such as a `403` from forwarding the requester's credentials, must set `noCacheStore`, as for a record that depends on who asked. A failure is never cached, so the next request after them calls the source again. Before v5.4.3 only a thrown 404 or 410 was shared (v5.4.1), and after any other failure the waiting requests fetched again in turn.
 
 <VersionBadge type="changed" version="v5.4.2" /> Waiters report `loadedFromSource: false` when receiving a shared error. After `drop_table` or a schema unload retires the table on this worker, already-waiting requests receive the table's 404 error instead; the admitted source request still completes, and failed fills stop issuing waiter warnings for the retired table.
 
@@ -384,7 +385,7 @@ console.log(target.loadedFromSource); // true = own foreground fill attempt, fal
 
 The flag settles as follows:
 
-- `true` — the get attempted its own foreground fill. This includes fetching a record, source unavailability or admission failure, and serving a stale cached record after a source error (`staleIfError`). It does not guarantee that a source request ran or that the returned data is fresh.
+- `true` — the get attempted its own foreground fill. This includes fetching a record, source unavailability, admission failure or timeout, and serving a stale cached record after a source error (`staleIfError`). It does not guarantee that a source request ran or that the returned data is fresh.
 - `false` — the get settled without its own foreground fill attempt: fresh cache hits, `onlyIfCached` cache hits, stale-while-revalidate responses (the source fetch continues in the background), and waiters that reuse another request's fill result or shared error. A waiter also reports `false` when it receives a table-retirement 404. A waiter that instead starts its own foreground fill reports `true`. Waiting for another request can still take as long as an upstream fetch.
 
 An error raised before cache disposition is determined, such as a cache-only miss that returns 504, can leave this property unset or retain a reused target's earlier value.

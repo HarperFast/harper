@@ -32,12 +32,16 @@ describe('Source fill lock tenure', function () {
 			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'name' }],
 		});
 		getDatabases();
-		TenureTable.sourcedFrom({
-			get() {
-				sourceCalls++;
-				return new Promise((resolve, reject) => pendingCalls.push({ resolve, reject }));
+		// without a deadline, which sourceFillTimeout.test.js covers
+		TenureTable.sourcedFrom(
+			{
+				get() {
+					sourceCalls++;
+					return new Promise((resolve, reject) => pendingCalls.push({ resolve, reject }));
+				},
 			},
-		});
+			{ timeout: 0 }
+		);
 		setSourceFillLockTimeoutForTesting(TENURE);
 	});
 	after(function () {
