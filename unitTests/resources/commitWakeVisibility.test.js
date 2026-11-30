@@ -32,7 +32,6 @@ function delivery(subscription, id) {
 	return new Promise((resolve) => subscription.on('data', (event) => event.id === id && resolve(true)));
 }
 
-// Each test has its own database, so a subscriber or listener one test adds cannot route another's commits.
 describe('whenNextTransaction wakes for another thread’s commit', function () {
 	this.timeout(30000);
 	let worker;
@@ -151,15 +150,46 @@ describe('whenNextTransaction wakes for another thread’s commit', function () 
 		}
 	});
 
+	it('the first wait on a thread that already has the listener sees a commit announced before it', async () => {
+		const database = 'commitWakeFirstWait';
+		const Records = await openTable(database);
+		const { auditStore } = Records;
+		(await Records.subscribe({ isCollection: true })).end();
+		assert.ok(auditStore.hasSubscriptionCommitListener && !auditStore.nextTransaction, 'listener but no promise');
+		await request({ arm: true, database }, 'armed');
+		await request({ database, id: 1 }, 'committed');
+		const settled = new Int32Array(new SharedArrayBuffer(4));
+		auditStore.resetReadTxn?.();
+		const afterFirst = newestKeyOf(auditStore, 1);
+		worker.postMessage({ database, id: 2, settled: settled.buffer, notifications: 2 });
+		assert.notEqual(Atomics.wait(settled, 0, 0, 10000), 'timed-out', 'commit 2 settled');
+		assert.equal(Atomics.load(settled, 0), 1, 'commit 2 succeeded');
+		const staleBeforeWait = !recordIdsAfter(auditStore, afterFirst).includes(2);
+		whenNextTransaction(auditStore);
+		const seen = recordIdsAfter(auditStore, afterFirst);
+		if (isLMDB) assert.ok(staleBeforeWait, 'the snapshot renewed after commit 1 does not show commit 2');
+		assert.deepEqual(seen, [2]);
+	});
+
 	it('a commit still wakes the waiter when the last subscriber ends before its scheduled pass runs', async () => {
 		const Records = await openTable('commitWakeDrain');
 		const { auditStore } = Records;
 		const subscription = await Records.subscribe({ isCollection: true });
-		const wake = whenNextTransaction(auditStore);
-		// runs after the subscriber listener that scheduled the pass, and before that pass
-		auditStore.on('committed', () => subscription.end());
+		let resolveTaken;
+		const taken = new Promise((resolve) => (resolveTaken = resolve));
+		// runs after the subscriber's listener scheduled commit 1's pass, and before that pass
+		auditStore.on('committed', () => {
+			if (subscription.closed) return;
+			auditStore.resetReadTxn?.();
+			if (newestKeyOf(auditStore, 1) === undefined) return;
+			const wake = whenNextTransaction(auditStore);
+			subscription.end();
+			resolveTaken({ wake });
+		});
 		await request({ database: 'commitWakeDrain', id: 1 }, 'committed');
-		assert.equal(await Promise.race([wokenWithin(wake), workerFailure]), true);
+		const taking = await Promise.race([taken, delay(WAKE_TIMEOUT_MS).then(() => undefined), workerFailure]);
+		assert.ok(taking, 'commit 1 was announced');
+		assert.equal(await Promise.race([wokenWithin(taking.wake), workerFailure]), true);
 	});
 
 	it('a pass that cannot open the log still lets the next commit wake a waiter', async function () {

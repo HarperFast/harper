@@ -53,7 +53,6 @@ async function handle(message) {
 			notifications.set(database, notifications.get(database) + 1);
 			releaseIfDue();
 		});
-		// a setup commit's notification can arrive after arming; sampling once quiet makes counting one unlikely
 		await Records.put('arm-marker', { name: 'arm marker' });
 		const deadline = Date.now() + 5000;
 		while (notifications.get(database) === 0) {

@@ -115,7 +115,6 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 					return;
 				}
 				if (databaseSubscriptions.notifyScheduled) {
-					// coalesced into the scheduled pass; if that pass yielded, its continuation owes this commit a wake
 					databaseSubscriptions.wakeOwed = true;
 					return;
 				}
@@ -861,6 +860,10 @@ export function whenNextTransaction(auditStore) {
 			{ scope: 'full-database' }
 		);
 	if (!auditStore.hasSubscriptionCommitListener) throw closingError(auditStore, auditStore.path);
-	if (!auditStore.nextTransaction) nextTransaction(auditStore);
+	if (!auditStore.nextTransaction) {
+		// a commit announced before this first wait woke nothing, so nothing reset the snapshot for it
+		resetReadSnapshot(auditStore);
+		nextTransaction(auditStore);
+	}
 	return auditStore.nextTransaction;
 }
