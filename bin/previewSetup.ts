@@ -11,6 +11,7 @@ import {
 	readCheckoutWorkflow,
 	resolveGithubRepository,
 	resolveSetupTarget,
+	LOOPBACK_HOST,
 	setupGithubVariable,
 } from './deploySetupGithubActions.ts';
 import { ACTIONS_POLICY_DOCS, createActionsPolicy, prepareActionsPolicy } from './actionsEventPolicy.ts';
@@ -187,11 +188,7 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 				})));
 	}
 	const target = new URL(audience);
-	if (
-		writeWorkflow &&
-		target.protocol === 'http:' &&
-		!/^(?:localhost|127\.\d+\.\d+\.\d+|\[::1\])$/i.test(target.hostname)
-	) {
+	if (writeWorkflow && target.protocol === 'http:' && !LOOPBACK_HOST.test(target.hostname)) {
 		throw usageError(
 			`The starter ${workflow} runs HarperFast/deploy-action, which refuses an http:// target other than a loopback ` +
 				`address, so it could never reach ${audience}. Set up previews against the cluster's https:// URL, or write ` +
@@ -228,7 +225,11 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 		shared: dataMode === 'shared',
 	});
 	const starter = writeWorkflow && checkout ? starterWorkflow : undefined;
-	const runsStarter = (starter ?? checkout?.content)?.replace(/\r\n/g, '\n') === starterWorkflow;
+	const runs = starter ?? checkout?.content;
+	const passesToDeployAction =
+		runs !== undefined &&
+		/\bHarperFast\/deploy-action@/i.test(runs) &&
+		runs.includes(`vars.${PREVIEW_TARGET_VARIABLE}`);
 	const actionsPolicy = await prepareActionsPolicy({
 		repository,
 		workflow,
@@ -242,7 +243,7 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 		PREVIEW_TARGET_VARIABLE,
 		audience,
 		args.allow_unverified === true,
-		runsStarter ? `the starter ${workflow} passes it to HarperFast/deploy-action, which takes only a URL` : undefined
+		passesToDeployAction ? `${workflow} passes it to HarperFast/deploy-action` : undefined
 	);
 	// Before anything is written: a cluster without secret custody cannot hold the credential.
 	const secretsKey = credential ? await fetchSecretsPublicKey(transport) : undefined;
@@ -306,8 +307,8 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 		} catch (error) {
 			unfinished.push(
 				error instanceof SecretNotGranted
-					? `The cluster is set up and holds the GitHub credential as secret "${error.secretName}", but grant_secret ` +
-							`failed (${error.message}), so previews cannot use it yet. Run setup again with credential=true to grant it.`
+					? `The cluster is set up and holds the GitHub credential as secret "${error.secretName}", but granting it to ` +
+							`previews failed (${error.message}), so they may not be able to use it. Run setup again with credential=true to grant it.`
 					: `The cluster is set up, but the GitHub credential was not stored (${(error as Error).message}). ` +
 							'Run setup again with credential=true to seal it.'
 			);
@@ -348,7 +349,6 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 			`The Actions event policy was not created, since it allows the events of the ${workflow} setup did not write.`
 		);
 	}
-	// Said last, so it comes after any policy step it has to wait for.
 	if (starter && workflowWritten && unfinished.length === 0) {
 		console.log(
 			!policyPending
@@ -356,7 +356,7 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 				: chalk.yellow(
 						actionsPolicy.afterCommit
 							? `  Commit ${workflow} to ${branch} in place of the copy there, then run setup again to create its Actions event policy.`
-							: `  Commit ${workflow} to ${branch} once an Actions event policy allows pull_request_target for it, as above: GitHub blocks its runs until then.`
+							: `  Commit ${workflow} once an Actions event policy allows pull_request_target for it, as above: GitHub blocks its runs until then.`
 					)
 		);
 	}

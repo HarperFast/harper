@@ -837,8 +837,6 @@ jobs:
 		let operations;
 
 		beforeEach(async () => {
-			directory = await fs.mkdtemp(path.join(os.tmpdir(), 'deploy-setup-variable-'));
-			await fs.mkdir(path.join(directory, 'bin'));
 			Object.assign(saved, {
 				cliOperations: cliOperationsModule.cliOperations,
 				PATH: process.env.PATH,
@@ -846,6 +844,9 @@ jobs:
 				fetch: globalThis.fetch,
 				cwd: process.cwd(),
 			});
+			directory = undefined;
+			directory = await fs.mkdtemp(path.join(os.tmpdir(), 'deploy-setup-variable-'));
+			await fs.mkdir(path.join(directory, 'bin'));
 			globalThis.fetch = async () => {
 				throw new Error('offline');
 			};
@@ -867,7 +868,7 @@ jobs:
 			console.log = saved.log;
 			globalThis.fetch = saved.fetch;
 			process.chdir(saved.cwd);
-			await fs.rm(directory, { recursive: true, force: true });
+			if (directory) await fs.rm(directory, { recursive: true, force: true });
 		});
 
 		const writeGh = (variable) =>

@@ -122,17 +122,31 @@ describe('harper preview setup (harper#3609)', () => {
 		assert.strictEqual(await workflowPresent(), false);
 	});
 
-	it('refuses, changing nothing, a variable in host:port form when the workflow is the starter deploy-action runs', async () => {
+	it('refuses, changing nothing, a variable deploy-action would reject when the workflow passes it there', async () => {
+		const refusal = (shown) =>
+			new RegExp(
+				`HARPER_PREVIEW_TARGET variable on acme/shop names this cluster as ${shown}, but \\.github/workflows/preview\\.yaml ` +
+					'passes it to HarperFast/deploy-action, which takes only a URL, https:// unless the host is a loopback address, ' +
+					'with no user or password in it\\. Set it with:\\n {2}gh variable set HARPER_PREVIEW_TARGET --repo acme/shop ' +
+					'--body https://cluster\\.example\\.com:9925/\\nNothing was changed\\.'
+			);
 		await writeGh('echo cluster.example.com:9925');
-		const refusal =
-			/HARPER_PREVIEW_TARGET variable on acme\/shop is cluster\.example\.com:9925, but the starter \.github\/workflows\/preview\.yaml passes it to HarperFast\/deploy-action, which takes only a URL\. Set it to the same cluster's URL with:\n {2}gh variable set HARPER_PREVIEW_TARGET --repo acme\/shop --body https:\/\/cluster\.example\.com:9925\/\nNothing was changed\./;
-		await assert.rejects(setup(), refusal);
+		await assert.rejects(setup(), refusal('cluster\\.example\\.com:9925'));
 		assert.strictEqual(enabled(), false);
 		assert.strictEqual(await workflowPresent(), false);
 
+		await writeGh('echo https://placeholder@cluster.example.com:9925/');
+		await assert.rejects(setup(), refusal('https://cluster\\.example\\.com:9925/'));
+		assert.strictEqual(enabled(), false);
+
+		// A starter written for other options passes the variable to the action just the same.
 		await fs.mkdir(path.dirname(path.join(directory, WORKFLOW)), { recursive: true });
-		await fs.writeFile(path.join(directory, WORKFLOW), starterPreviewWorkflow({ app: 'shop', branch: 'main' }));
-		await assert.rejects(setup({ write_workflow: undefined }), refusal);
+		await fs.writeFile(
+			path.join(directory, WORKFLOW),
+			starterPreviewWorkflow({ app: 'shop', branch: 'main', shared: true })
+		);
+		await writeGh('echo cluster.example.com:9925');
+		await assert.rejects(setup({ write_workflow: undefined }), refusal('cluster\\.example\\.com:9925'));
 		assert.strictEqual(enabled(), false);
 
 		await writeGh('echo https://cluster.example.com:9925');
@@ -564,7 +578,7 @@ describe('harper preview setup (harper#3609)', () => {
 			assert.match(text, /Set the HARPER_PREVIEW_TARGET variable on acme\/shop/);
 			assert.match(
 				text,
-				/Commit \.github\/workflows\/preview\.yaml to main once an Actions event policy allows pull_request_target for it, as above: GitHub blocks its runs until then\./
+				/Commit \.github\/workflows\/preview\.yaml once an Actions event policy allows pull_request_target for it, as above: GitHub blocks its runs until then\./
 			);
 		});
 
@@ -735,7 +749,7 @@ describe('harper preview setup (harper#3609)', () => {
 					set_secret:
 						/The cluster is set up, but the GitHub credential was not stored \(the secrets store is read-only\)\. Run setup again with credential=true to seal it\./,
 					grant_secret:
-						/The cluster is set up and holds the GitHub credential as secret "deploy\.shop-pr-_\.git\.github\.com", but grant_secret failed \(the secrets store is read-only\), so previews cannot use it yet\. Run setup again with credential=true to grant it\./,
+						/The cluster is set up and holds the GitHub credential as secret "deploy\.shop-pr-_\.git\.github\.com", but granting it to previews failed \(the secrets store is read-only\), so they may not be able to use it\. Run setup again with credential=true to grant it\./,
 				};
 				for (const [operation, failure] of Object.entries(failures)) {
 					failOn = operation;
@@ -805,7 +819,7 @@ describe('harper preview setup (harper#3609)', () => {
 			assert.match(text, /Setup creates the policy with actions_policy=true\./);
 			assert.match(
 				text,
-				/Commit \.github\/workflows\/preview\.yaml to main once an Actions event policy allows pull_request_target for it/
+				/Commit \.github\/workflows\/preview\.yaml once an Actions event policy allows pull_request_target for it/
 			);
 			assert.match(text, /\| gh api --hostname github\.com --method POST/);
 			assert.ok(text.indexOf('is public') < text.indexOf('can deploy previews of shop'));
