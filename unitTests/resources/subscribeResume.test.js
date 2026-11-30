@@ -665,6 +665,7 @@ describe('Resuming a subscription with a retention check and no generation', fun
 			for (const request of [
 				{ reportProgress: true },
 				{ databaseGeneration: getDatabaseGeneration(T.auditStore).id },
+				{ rawEvents: true },
 			]) {
 				await assert.rejects(
 					resumeChecked(T, positions[0], { portablePositions: true, ...request }),

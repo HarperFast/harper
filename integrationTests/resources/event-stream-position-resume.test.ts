@@ -111,8 +111,8 @@ suite('Event stream resume from log positions', { skip: process.platform === 'wi
 		strictEqual(resumed.status, 200);
 		await resumed.waitForValue('c');
 		deepStrictEqual(
-			// a transport can send comment blocks (keep-alives), which carry no data
-			resumed.frames.filter((frame) => frame.data !== undefined).map((frame) => frame.data.value?.value),
+			// a transport can send comment blocks (keep-alives), which parse to no field at all
+			resumed.frames.filter((frame) => Object.keys(frame).length > 0).map((frame) => frame.data?.value?.value),
 			['b', 'c'],
 			'the replay starts at the id and takes no snapshot'
 		);
