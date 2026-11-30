@@ -856,8 +856,9 @@ export function passesTargetToDeployAction(content: string, name: string): boole
 		if (variable.test(expression)) return true;
 		const entry = envEntry.exec(expression);
 		const key = entry?.[1] ?? entry?.[3];
-		const scope = key && scopes.find((env) => env && typeof env === 'object' && Object.hasOwn(env, key));
-		return Boolean(scope) && depth < 3 && passes(scope[key], scopes, depth + 1);
+		// An entry reads the environment it inherits: a step's from its job's and the workflow's, and so on out.
+		const index = key ? scopes.findIndex((env) => env && typeof env === 'object' && Object.hasOwn(env, key)) : -1;
+		return index >= 0 && depth < 3 && passes(scopes[index][key], scopes.slice(index + 1), depth + 1);
 	};
 	const jobs = workflow?.jobs && typeof workflow.jobs === 'object' ? Object.values(workflow.jobs) : [];
 	return jobs.some(
