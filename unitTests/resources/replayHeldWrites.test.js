@@ -343,7 +343,7 @@ describe('Crash replay over rows that already hold the replayed writes', () => {
 		const origin = getIdOfRemoteNode('replay-held-origin', Table.auditStore);
 		const version = Date.now() + DAY;
 		const copied = {};
-		for (const id of ['deleted', 'invalidated', 'recreated']) {
+		for (const id of ['deleted', 'invalidated', 'recreated', 'patched']) {
 			// a base copy at the version the origin's later write carries, with no audit entry
 			await fromOrigin(
 				Table,
@@ -384,19 +384,41 @@ describe('Crash replay over rows that already hold the replayed writes', () => {
 			},
 			version
 		);
+		// the copy equals the frame's put, and a patch follows it
+		await fromOrigin(
+			Table,
+			'patched',
+			async (resource) => {
+				await resource._writeDelete('patched', { nodeId: origin, version });
+				await resource._writeUpdate('patched', { id: 'patched', name: 'copy', count: 1 }, true, {
+					isNotification: true,
+					nodeId: origin,
+					version,
+				});
+				await resource._writeUpdate('patched', { count: { __op__: 'add', value: 1 } }, false, {
+					isNotification: true,
+					nodeId: origin,
+					version,
+				});
+			},
+			version
+		);
+		assert.equal(Table.primaryStore.getEntry('patched').value.count, 2, 'premise: the patch applied');
 		assert.equal(Table.primaryStore.getEntry('deleted')?.value, null, 'premise: the delete applied');
 		assert.equal(Table.primaryStore.getEntry('recreated').value.name, 'again', 'premise: the put applied');
 		assert.ok(
 			Table.primaryStore.getEntry('invalidated').metadataFlags & INVALIDATED,
 			'premise: the invalidate applied'
 		);
-		for (const id of ['deleted', 'invalidated', 'recreated']) Table.primaryStore.putSync(id, asBinary(copied[id]));
+		for (const id of ['deleted', 'invalidated', 'recreated', 'patched'])
+			Table.primaryStore.putSync(id, asBinary(copied[id]));
 
 		await replay();
 
 		assert.equal(Table.primaryStore.getEntry('deleted')?.value, null);
 		assert.ok(Table.primaryStore.getEntry('invalidated').metadataFlags & INVALIDATED);
 		assert.equal(Table.primaryStore.getEntry('recreated').value.name, 'again');
+		assert.equal(Table.primaryStore.getEntry('patched').value.count, 2);
 	});
 
 	it('applies a write whose predecessor two origins logged at one key and version', async () => {

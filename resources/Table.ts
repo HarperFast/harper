@@ -934,6 +934,10 @@ const REREAD_COUNTED_ENTRIES = 1000;
 const MAX_REPLAY_COUNTED_EVICTIONS = 10_000;
 /** A log's entries at one key by table id and stored record key; null when they could not all be read. */
 type ReplayLogScan = Map<string, any[]> | null;
+// a struct record (randomAccessFields) keeps its fields on prototype accessors
+function plainRecord(record: any) {
+	return typeof record.toJSON === 'function' ? record.toJSON() : { ...record };
+}
 // one database's replay run: its key scans, least recently used first, how often each large one was evicted, and
 // the ones refused for good
 const replayRunScans = new WeakMap<
@@ -15250,12 +15254,14 @@ export function makeTable(options): TableResourceClass {
 			const end = frameEnd(committedBy, txnLogKey, origin, recordKey);
 			if (end?.type === 'delete') return row.value == null;
 			if (end?.type === 'invalidate') return Boolean(row.metadataFlags & INVALIDATED);
-			return (
-				end?.type === 'put' &&
-				row.value != null &&
-				!(row.metadataFlags & INVALIDATED) &&
-				isDeepStrictEqual({ ...row.value }, { ...end.getValue(primaryStore) })
-			);
+			if (end?.type !== 'put' || end.patchedAfter || row.value == null || row.metadataFlags & INVALIDATED) return false;
+			let put: any;
+			try {
+				put = end.entry.getValue(primaryStore);
+			} catch {
+				return false;
+			}
+			return put != null && typeof put === 'object' && isDeepStrictEqual(plainRecord(row.value), plainRecord(put));
 		};
 		let atRow = true;
 		const budget = { steps: MAX_OUT_OF_ORDER_AUDIT_DEPTH };
@@ -15351,13 +15357,23 @@ export function makeTable(options): TableResourceClass {
 		return true;
 	}
 
-	/** The last put, delete or invalidate of the record in a write's transaction; null when its log could not be read. */
-	function frameEnd(committedBy: DatabaseTransaction, txnLogKey: number, origin: number, recordKey: string): any {
+	/**
+	 * The last put, delete or invalidate of the record in a write's transaction, and whether another write followed
+	 * it; null when its log could not be read.
+	 */
+	function frameEnd(
+		committedBy: DatabaseTransaction,
+		txnLogKey: number,
+		origin: number,
+		recordKey: string
+	): { type: string; entry: any; patchedAfter: boolean } | null | undefined {
 		const entries = replayLoggedEntries(committedBy, txnLogKey, origin, recordKey);
 		if (entries === null) return null;
-		let end: any;
+		let end: { type: string; entry: any; patchedAfter: boolean } | undefined;
 		for (const entry of entries ?? []) {
-			if (entry.type === 'put' || entry.type === 'delete' || entry.type === 'invalidate') end = entry;
+			if (entry.type === 'put' || entry.type === 'delete' || entry.type === 'invalidate')
+				end = { type: entry.type, entry, patchedAfter: false };
+			else if (end && entry.type !== 'message') end.patchedAfter = true;
 		}
 		return end;
 	}
@@ -15437,7 +15453,7 @@ export function makeTable(options): TableResourceClass {
 		let read = 0;
 		// over the bound, a corrupt frame or an undecodable entry stays so for the run; a thrown read may not
 		let permanent = false;
-		if (cache.refused.has(scanKey) || (cache.evictions.get(scanKey) ?? 0) >= MAX_REPLAY_KEY_SCANS) records = null;
+		if (cache.refused.has(scanKey)) records = null;
 		else {
 			try {
 				const range = auditStore.getRange({ start: txnLogKey, exactStart: true, log: logId, readUncommitted: true });
@@ -15463,8 +15479,9 @@ export function makeTable(options): TableResourceClass {
 			}
 		}
 		if (records === null) {
+			if (!permanent) return null;
 			size = 1;
-			if (permanent) cache.refused.add(scanKey);
+			cache.refused.add(scanKey);
 		}
 		for (const [key, evicted] of cache.scans) {
 			if (cache.entries + size <= MAX_REPLAY_SCAN_ENTRIES) break;
@@ -15473,7 +15490,11 @@ export function makeTable(options): TableResourceClass {
 			if (evicted.read > REREAD_COUNTED_ENTRIES) {
 				if (cache.evictions.size >= MAX_REPLAY_COUNTED_EVICTIONS && !cache.evictions.has(key))
 					cache.evictions.delete(cache.evictions.keys().next().value);
-				cache.evictions.set(key, (cache.evictions.get(key) ?? 0) + 1);
+				const evictions = (cache.evictions.get(key) ?? 0) + 1;
+				if (evictions >= MAX_REPLAY_KEY_SCANS) {
+					cache.evictions.delete(key);
+					cache.refused.add(key);
+				} else cache.evictions.set(key, evictions);
 			}
 		}
 		cache.scans.set(scanKey, { size, read, records });
