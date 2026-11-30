@@ -324,14 +324,16 @@ export interface SubscriptionRequest extends RequestTarget {
 	 */
 	checkRetention?: boolean;
 	/**
-	 * The consumer resumes from the log position of the last event it received, on this or another node, without
-	 * `reportProgress`: a reload marker or a failure to build a live event ends the subscription, and no position
-	 * this node would refuse is issued (`unresumableThrough`). On RocksDB, `checkRetention` without
-	 * `databaseGeneration` then checks the position against this node's own history of the table rather than a
-	 * generation, and refuses it with a 410 when it is below the start of this database generation, the table's
-	 * creation here, or a copy bound (rows a copy wrote with no history), or, for a collection, below the resume
-	 * floor. A write that committed or arrived with a key below the position is not replayed. Refused with a 400
-	 * together with `reportProgress`, `resume`, `databaseGeneration` or `rawEvents`, and on an application branch.
+	 * The consumer resumes from the log position of the last event it received without `reportProgress` (on RocksDB,
+	 * on this or another node): a reload marker or a failure to build a live event ends the subscription, and no
+	 * position is issued at or below where this node's history began when it opened (`unresumableThrough`; a copy
+	 * bound raised while it is open is not re-read, so a resume from a later id can be refused). On RocksDB,
+	 * `checkRetention` without `databaseGeneration` then checks the position against this node's own history of the
+	 * table rather than a generation, and refuses it with a 410 when it is below the start of this database
+	 * generation, the table's creation here, or a copy bound (rows a copy wrote with no history), or, for a collection,
+	 * below the resume floor. A write that committed or arrived with a key below the position is not replayed. Refused
+	 * with a 400 together with `reportProgress`, `resume`, `databaseGeneration` or `rawEvents`, and on an application
+	 * branch.
 	 */
 	portablePositions?: boolean;
 	/**
