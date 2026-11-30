@@ -15838,9 +15838,7 @@ export function makeTable(options): TableResourceClass {
 		let fillKey: unknown;
 		let sourceTimestamp: number;
 		let issuanceFailed = false;
-		let responseHeaders: any;
 		try {
-			responseHeaders = (context as any)?.responseHeaders;
 			inheritedTimestamp = context?.timestamp || context?.transaction?.timestamp;
 			fillKey = writeKeyId(id);
 			sourceTimestamp = inheritedTimestamp;
@@ -15943,33 +15941,13 @@ export function makeTable(options): TableResourceClass {
 			releaseRecordLock(id);
 		};
 
-		// it is important to remember that this is _NOT_ part of the current transaction; nothing is changing
-		// with the canonical data, we are simply fulfilling our local copy of the canonical data.
-		// we create a new context for the source, we want to determine the timestamp and don't want to
-		// attribute this to the current user
-		const sourceContext = {
-			requestContext: context,
-			// provide access to previous data
-			replacingRecord: existingRecord,
-			replacingEntry: existingEntry,
-			replacingVersion: existingVersion,
-			// Once dropTable() has started, no new source-fill write may begin; still resolve the
-			// caller's read with fresh source data, just don't cache it into a table that's going away.
-			// No write can commit on a read-only node, so a fill there is served but never staged.
-			noCacheStore: issuanceFailed || droppingTable || isReadOnlyMode(),
-			source: null,
-			transaction: undefined,
-			expiresAt: undefined,
-			lastModified: undefined,
-			// a fill is a copy the source can supply again, so a configured confirmation default does not apply
-			replicatedConfirmation: 0,
-		};
 		return new Promise((resolve, reject) => {
 			// we don't want to wait for the transaction because we want to return as fast as possible
 			// and let the transaction commit in the background
 			let resolved, settled, sharedEntry: Entry;
 			let stagedWrite: any;
 			let removedRecordWithBlobs;
+			let responseHeaders: any;
 			// publishes before the release that wakes the waiters, and settles before anything that can throw
 			const expireFill = deadline
 				? () => {
@@ -16005,6 +15983,28 @@ export function makeTable(options): TableResourceClass {
 			// without a deadline, a fill that outlives its tenure lets the next request have the key; a late release is a no-op
 			tenure = setTimeout(expireFill ?? releaseFill, deadline || sourceFillLockTimeout);
 			tenure.unref?.();
+			responseHeaders = (context as any)?.responseHeaders;
+			// it is important to remember that this is _NOT_ part of the current transaction; nothing is changing
+			// with the canonical data, we are simply fulfilling our local copy of the canonical data.
+			// we create a new context for the source, we want to determine the timestamp and don't want to
+			// attribute this to the current user
+			const sourceContext = {
+				requestContext: context,
+				// provide access to previous data
+				replacingRecord: existingRecord,
+				replacingEntry: existingEntry,
+				replacingVersion: existingVersion,
+				// Once dropTable() has started, no new source-fill write may begin; still resolve the
+				// caller's read with fresh source data, just don't cache it into a table that's going away.
+				// No write can commit on a read-only node, so a fill there is served but never staged.
+				noCacheStore: issuanceFailed || droppingTable || isReadOnlyMode(),
+				source: null,
+				transaction: undefined,
+				expiresAt: undefined,
+				lastModified: undefined,
+				// a fill is a copy the source can supply again, so a configured confirmation default does not apply
+				replicatedConfirmation: 0,
+			};
 			const commitPromise = transaction(sourceContext, async (_txn) => {
 				const start = performance.now();
 				let updatedRecord, createdTimeToAssign, sourceVersion;
