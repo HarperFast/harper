@@ -153,7 +153,7 @@ export class Plans extends Resource {
 		if (request.status !== 'approved') {
 			throw new UrlElicitationRequiredError({
 				elicitationId: requestId,
-				url: `https://studio.example.com/change-requests/${requestId}`,
+				url: `https://studio.example.com/change-requests/${encodeURIComponent(requestId)}`,
 				message: 'Approve the new plan and its price, then come back here.',
 			});
 		}

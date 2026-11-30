@@ -656,8 +656,8 @@ async function dispatchToolsCall(
 	if (sessionId) registerCall(sessionId, messageId, controller);
 
 	// Invoke the handler, normalize errors to an isError tool result, release the
-	// rate-limit slot, emit the audit entry, and build the JSON-RPC response.
-	// `progress` is wired only on the streaming path; absent here it's a no-op.
+	// rate-limit slot, and emit the audit entry. `progress` is wired only on the
+	// streaming path; absent here it's a no-op.
 	const invoke = async (
 		progress?: ToolCallContext['progress'],
 		serverRequest?: ToolCallContext['serverRequest']
