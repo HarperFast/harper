@@ -529,8 +529,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 		subscriptions.pendingTxnSubscribers = null; // discard any carry-over from a yielded run
 		subscriptions.passYielded = false;
 		if (allowYield) subscriptions.notifyScheduled = false;
-		// the last subscriber can end between a commit scheduling this pass and the pass running; a continuation
-		// already woke for its own commit, so it wakes only for commits coalesced during its yield
+		// a continuation's entry already woke for the commit that scheduled it
 		if (!subscriptions.sameThread && (!continuation || subscriptions.wakeOwed)) {
 			subscriptions.wakeOwed = false;
 			wakeCommitWaiters(subscriptions.auditStore);
@@ -539,6 +538,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 	}
 	const auditStore = subscriptions.auditStore;
 	subscriptions.wakeOwed = false;
+	resetReadSnapshot(auditStore); // this pass scans with the thread's snapshot, waiter or not
 	wakeCommitWaiters(auditStore);
 	// A commit notification can arrive while or after its store closes (LMDB flushes pending writes during close and
 	// delivers the notification from native code). This store's subscriptions end when the database reopens; reading
@@ -573,12 +573,11 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 				});
 			iterator = auditLogIterable[Symbol.iterator]?.() ?? auditLogIterable;
 		} catch (error) {
-			// LMDB opens its cursor here, which can fail (out of reader slots)
-			if (registrationDrain) throw error; // the subscriber must not go live over entries this drain did not read
+			// LMDB opens a cursor here, which can run out of reader slots
+			if (registrationDrain) throw error;
 			warn('Audit log iterator failed during broadcast; stopping this pass', error);
 			if (trackProgress) stopProgress(subscriptions);
-			// open transactions stay pending for the next pass, which reads on from lastTxnTime
-			return;
+			return; // before end_txn: open transactions finish in a later pass
 		}
 		if (freshPass) {
 			if (trackProgress) captureCeiling(subscriptions, auditStore);
@@ -835,17 +834,19 @@ function storeClosing(auditStore): boolean {
 	return status === 'closing' || status === 'closed';
 }
 
-/** See resources/DESIGN.md. */
-function wakeCommitWaiters(auditStore) {
-	if (!auditStore?.nextTransaction) return; // nothing waits; whenNextTransaction creates the promise
-	if (auditStore.resetReadTxn && !storeClosing(auditStore)) {
-		// runs from a native callback or a scheduled pass, neither of which may stop before the wake
-		try {
-			auditStore.resetReadTxn();
-		} catch (error) {
-			warn('Could not reset the read snapshot before waking commit waiters', error);
-		}
+function resetReadSnapshot(auditStore) {
+	if (!auditStore.resetReadTxn || storeClosing(auditStore)) return;
+	// callers are native callbacks and scheduled passes, which must still wake and scan
+	try {
+		auditStore.resetReadTxn();
+	} catch (error) {
+		warn('Could not reset the read snapshot', error);
 	}
+}
+
+function wakeCommitWaiters(auditStore) {
+	if (!auditStore?.nextTransaction) return;
+	resetReadSnapshot(auditStore);
 	nextTransaction(auditStore);
 }
 
@@ -861,7 +862,7 @@ export function whenNextTransaction(auditStore) {
 			0,
 			{ scope: 'full-database' }
 		);
-	// a closed or replaced handle gets no listener, so nothing would ever rotate its promise
+	// registration skips a closed or replaced handle
 	if (!auditStore.hasSubscriptionCommitListener) throw closingError(auditStore, auditStore.path);
 	if (!auditStore.nextTransaction) nextTransaction(auditStore);
 	return auditStore.nextTransaction;

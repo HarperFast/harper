@@ -28,6 +28,10 @@ function wokenWithin(wake) {
 	return Promise.race([wake.then(() => true), delay(WAKE_TIMEOUT_MS).then(() => false)]);
 }
 
+function delivery(subscription, id) {
+	return new Promise((resolve) => subscription.on('data', (event) => event.id === id && resolve(true)));
+}
+
 // Each test has its own database, so a subscriber or listener one test adds cannot route another's commits.
 describe('whenNextTransaction wakes for another thread’s commit', function () {
 	this.timeout(30000);
@@ -105,6 +109,48 @@ describe('whenNextTransaction wakes for another thread’s commit', function () 
 		assert.deepEqual(seen, [2]);
 	});
 
+	it('a pass on a thread with no waiter delivers a commit announced after this thread renewed its snapshot', async () => {
+		const database = 'commitWakePassSnapshot';
+		const Records = await openTable(database);
+		const { auditStore } = Records;
+		const settled = new Int32Array(new SharedArrayBuffer(4));
+		let staleBeforePass;
+		let resetTimerRan = false;
+		let timerRanBeforeDelivery;
+		let fired = false;
+		// Registered before the subscription's listener, so that listener receives commit 2 in the same dispatch as
+		// commit 1, and the pass commit 1 schedules runs with the snapshot this listener renewed.
+		auditStore.on('committed', () => {
+			if (fired) return;
+			auditStore.resetReadTxn?.();
+			const afterFirst = newestKeyOf(auditStore, 1);
+			if (afterFirst === undefined) return;
+			fired = true;
+			setTimeout(() => (resetTimerRan = true), 0);
+			worker.postMessage({ database, id: 2, settled: settled.buffer, notifications: 2 });
+			assert.notEqual(Atomics.wait(settled, 0, 0, 10000), 'timed-out', 'commit 2 settled');
+			assert.equal(Atomics.load(settled, 0), 1, 'commit 2 succeeded');
+			staleBeforePass = !recordIdsAfter(auditStore, afterFirst).includes(2);
+		});
+		const subscription = await Records.subscribe({ isCollection: true });
+		try {
+			subscription.on('data', (event) => {
+				if (event.id === 1) timerRanBeforeDelivery = resetTimerRan;
+			});
+			const second = delivery(subscription, 2);
+			await request({ arm: true, database }, 'armed');
+			worker.postMessage({ database, id: 1 });
+			const delivered = await Promise.race([second, delay(WAKE_TIMEOUT_MS).then(() => false), workerFailure]);
+			if (isLMDB) {
+				assert.ok(staleBeforePass, 'the snapshot renewed after commit 1 does not show commit 2');
+				assert.equal(timerRanBeforeDelivery, false, "the pass ran before lmdb-js's own reset could");
+			}
+			assert.equal(delivered, true, 'commit 2 was delivered with no later commit');
+		} finally {
+			subscription.end();
+		}
+	});
+
 	it('a commit still wakes the waiter when the last subscriber ends before its scheduled pass runs', async () => {
 		const Records = await openTable('commitWakeDrain');
 		const { auditStore } = Records;
@@ -160,14 +206,14 @@ describe('whenNextTransaction wakes for another thread’s commit', function () 
 		}
 	});
 
-	it('another thread’s commit wakes a waiter whose promise a same-thread pass created', async () => {
+	it('another thread’s commit wakes a waiter on a thread whose same-thread pass ran first', async () => {
 		const Records = await openTable('commitWakeSameThread');
 		const { auditStore } = Records;
 		const subscription = await Records.subscribe({ isCollection: true, crossThreads: false });
 		try {
-			// on base this pass created the promise, and the waiter below then skipped the cross-thread listener
+			const first = delivery(subscription, 1);
 			await Records.put(1, { name: 'commit 1' });
-			await delay(50);
+			assert.equal(await Promise.race([first, delay(WAKE_TIMEOUT_MS).then(() => false)]), true, 'the pass ran');
 			assert.ok(!auditStore.hasSubscriptionCommitListener, 'no cross-thread listener before the waiter');
 			const wake = whenNextTransaction(auditStore);
 			await request({ database: 'commitWakeSameThread', id: 2 }, 'committed');

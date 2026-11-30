@@ -1292,8 +1292,7 @@ describe('Subscription replay', () => {
 			// scope: 'full-database' subscription that intentionally does not increment activeCount.
 			// The 'committed' listener must still rotate the nextTransaction promise so the waiter
 			// wakes — otherwise outbound replication hangs whenever a database has no local
-			// per-key subscriptions. That the woken reader also sees the commit is
-			// commitWakeVisibility.test.js.
+			// per-key subscriptions.
 			const { whenNextTransaction } = require('#src/resources/transactionBroadcast');
 			const T = table({
 				table: 'WhenNextTxnIdle',
