@@ -31,7 +31,7 @@ Declarations compile to `fullTextIndexes`, never `attributes` (no stored value).
 
 ## Request admission authorizes exactly what the dispatch runs
 
-`transactional()` drops client `checkPermission` and gives a QUERY `select` to `allowRead`; only that projection is searched (`permissions.test.js`). In false mode `search`/`query`/`get` await `Table.search`'s `SEARCH_AUTHORIZATION` verdict, so a denial is never a truncated success (`asyncAllowReadSearchResults.test.js`); array PUT, query DELETE and publish take one each (`staticResourceDispatch.ts`). `rowFilter` is rechecked on the materialized record, before `limit`.
+`transactional()` drops client `checkPermission` and gives a QUERY `select` to `allowRead`; only that projection is searched (`permissions.test.js`). In false mode `search`/`query`/`get` await `Table.search`'s `SEARCH_AUTHORIZATION` verdict, so a denial is never a truncated success (`asyncAllowReadSearchResults.test.js`); array PUT, query DELETE and publish take one each (`staticResourceDispatch.ts`). `rowFilter` is rechecked on the materialized record, before `limit`. A sort's `text` reaches the model only after admission (`embedSortTexts`), so a denied read never calls a paid backend. A streaming `Table.search` result stays synchronous (`dataLayer/search.ts` `for await`s it), so `#searchAfterEmbedding` returns a deferred iterable and runs `#searchSorted` in its own `transaction()`: a model call has no deadline, and the monitor tears down a snapshot reserved across one (`sortTextEmbedding.test.js`). REST reads and `search_by_conditions` await its `SEARCH_OPENING` (`searchOpening`) before choosing a status, since a failure after the first byte can only cut the response off; a write keeps its status, which must not deny what it committed. Refusals that need no plan come before the call; which sort leads is the plan's choice, so a leading index's checks (`searchDistance`) run first only when no condition can lead.
 
 ## Array PUT is a collection dispatch that settles every element before it fails
 
@@ -235,7 +235,7 @@ A bare `<table>/` row may lack `name` and `isPrimaryKey` (#3225), so use `isPrim
 
 ## Per-origin subscription checkpoints
 
-`checkpoint()` encodes one boundary per origin. **If any known origin lacks a qualifying floor, there is no checkpoint.** A floor publishes only after its pass drains; a live certified subscription is `ungated`: the `startTime` gate drops late lower-key commits. Only `updateRecordedSequenceId` writes `[seq, P]` rows (`subscribeCheckpoint.test.js`).
+`checkpoint()` encodes one boundary per origin. **If any known origin lacks a qualifying floor, there is no checkpoint.** A floor publishes only after its pass drains; a live certified subscription is `ungated`: the `startTime` gate drops late lower-key commits. Only `updateRecordedSequenceId` writes `[seq, P]` rows. A `checkpointInterval` event is queued behind what it covers, the first at `goLive` and none before it: a replay's boundaries can name origins the client's token did not. A capture of equal floors keeps its object (`sameCertifiedFloors`), so an idle tick is one identity check (`subscribeCheckpoint.test.js`). **No checkpoint starts the local log at or below a `reload` marker appended before the subscription registered**; its replay would be refused there. `writeReloadMarker` raises `WORD_UNRESUMABLE` to the marker's key before staging it, the process's first open of a log that holds entries seeds the word with a clock sample (`seedUnresumableThrough`), and a subscription samples it once on registering, since a later marker reaches its listener. `liveBoundaries` compares the sample with `resumeBoundary`: the fold can start the local log `MAX_OVERLAP_MS` below the local floor (`originFloorRestart.test.js`).
 
 ## Subscription version selection
 
@@ -297,6 +297,10 @@ A read transaction belongs to one database, so a related read uses the related t
 ## Closing an LMDB database closes its environment, never its dbis
 
 Closing a dbi after its environment is a use-after-free, so `closeDatabase` closes only the root, once; only `closed` counts (`lmdbCloseCompletion.test.js`). lmdb-js double-frees on a failed open: **every `.mdb` under the storage paths must be LMDB** (#2669).
+
+## A root whose handles are closing is never handed out
+
+For the whole of a `closeDatabaseGraph` call its roots and names are counted in `closingDatabaseRoots` and `closingDatabaseNames`: a rescan skips them (`databaseRootUnavailable`, `openUnlessBlocked`) but keeps the database and its `definedDatabases` root mapping for the close to unregister, and `openDatabaseRoot` throws `DatabaseClosingError`, so nothing outside the captured graph attaches to it. A close that throws after its handles began closing hands its roots to `incompleteDatabaseCloses` before the counts drop, and `openDatabaseRoot` refuses that record's names too, since an alias's computed path is not its root's. An LMDB root's `close()` frees its read transaction before the environment closes, and a read in between renews the freed transaction (`closingDatabaseRoot.test.js`).
 
 ## RocksDB teardown closes every wrapper the database opened
 
