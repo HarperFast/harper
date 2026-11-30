@@ -234,10 +234,10 @@ describe('a replay that crosses a reload marker', () => {
 		return { subscription, events };
 	}
 
-	const delivered = (events) =>
-		events
-			.filter((event) => !(event instanceof Error) && event.type !== 'checkpoint')
-			.map((event) => event.value?.value);
+	const delivered = (events) => events.filter((event) => !(event instanceof Error)).map((event) => event.value?.value);
+	// an in-band consumer is also sent the event that moves its position to the marker
+	const rows = (events) => events.filter((event) => event.type !== 'checkpoint');
+	const movesPosition = (events) => events.some((event) => event.type === 'checkpoint');
 	const errors = (events) => events.filter((event) => event instanceof Error);
 	const saw = (events) => () =>
 		`saw ${JSON.stringify(events.map((event) => (event instanceof Error ? `${event.name}: ${event.message}` : [event.type, event.id, event.value?.value])))}`;
@@ -274,17 +274,20 @@ describe('a replay that crosses a reload marker', () => {
 			it(`re-delivers the current ${label} scope after a startTime replay across the marker${consumer}`, async () => {
 				const { T, startTime } = await reloadedAfterPosition(undefined, id);
 				const { subscription, events } = await subscribed(T, { startTime, ...request, ...scope });
-				await waitFor(() => backfilled.every((value) => delivered(events).includes(value)), { message: saw(events) });
-				await waitFor(() => delivered(events).includes('after'), { message: saw(events) });
+				await waitFor(() => backfilled.every((value) => delivered(rows(events)).includes(value)), {
+					message: saw(events),
+				});
+				await waitFor(() => delivered(rows(events)).includes('after'), { message: saw(events) });
 				if (label !== 'root') {
 					assert.ok(
-						!delivered(events).some((value) => String(value).startsWith('other')),
+						!delivered(rows(events)).some((value) => String(value).startsWith('other')),
 						'the re-delivery keeps to the scope'
 					);
 				}
 				assert.ok(!events.some((event) => event.type === 'reload'), 'the marker is not delivered as an event');
 				assert.deepStrictEqual(errors(events), []);
 				assert.strictEqual(subscription.closed, false);
+				assert.strictEqual(movesPosition(events), Boolean(request[RESENDS_RELOAD_IN_BAND]));
 				if (request[RESENDS_RELOAD_IN_BAND]) assert.strictEqual(subscription.unresumableThrough, Infinity);
 				subscription.end();
 			});
@@ -309,11 +312,14 @@ describe('a replay that crosses a reload marker', () => {
 				const slots = label === 'root' ? 3 : 2;
 				const history = label === 'root' ? ['before', 'after', 'other-after'] : ['before', 'after'];
 				const { subscription, events } = await subscribed(T, { previousCount: slots, ...request, ...scope });
-				await waitFor(() => backfilled.every((value) => delivered(events).includes(value)), { message: saw(events) });
-				await waitFor(() => delivered(events).length >= history.length, { message: saw(events) });
-				assert.deepStrictEqual(delivered(events).slice(0, history.length), history);
+				await waitFor(() => backfilled.every((value) => delivered(rows(events)).includes(value)), {
+					message: saw(events),
+				});
+				await waitFor(() => delivered(rows(events)).length >= history.length, { message: saw(events) });
+				assert.deepStrictEqual(delivered(rows(events)).slice(0, history.length), history);
 				assert.ok(!events.some((event) => event.type === 'reload'));
 				assert.deepStrictEqual(errors(events), []);
+				assert.strictEqual(movesPosition(events), Boolean(request[RESENDS_RELOAD_IN_BAND]));
 				if (request[RESENDS_RELOAD_IN_BAND]) assert.strictEqual(subscription.unresumableThrough, Infinity);
 				subscription.end();
 			});
@@ -494,7 +500,6 @@ describe('a replay that crosses a reload marker', () => {
 			const subscription = live ?? (await T.subscribe({ startTime, listener }));
 			await waitFor(() => subscription.closed);
 			assert.match(String(subscription.closedWith), closedWith);
-			// a stream reads a 410 as its position gone, and resynchronizes
 			if (request[RESENDS_RELOAD_IN_BAND]) assert.strictEqual(subscription.closedWith.statusCode, 410);
 			if (!replayed) return;
 			const { subscription: resumed, events } = await subscribed(T, { startTime: subscription.startTime });

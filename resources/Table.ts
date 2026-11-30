@@ -2263,7 +2263,6 @@ function fenceReload(state: SubscriberState, markerKey: number) {
 		progress.emitCheckpoint = undefined;
 		subscription.send = progress.queueSend;
 	}
-	// the position the consumer holds can be past the marker (another node's clock runs ahead of this one's)
 	subscription.send({ type: 'checkpoint', reloadedAt: markerKey });
 }
 
@@ -13524,6 +13523,7 @@ export function makeTable(options): TableResourceClass {
 	// omitCurrent initial-snapshot scan.
 	async function* currentScopeRecords(state: SubscriberState) {
 		const { thisId, subscription } = state;
+		if (!isSubscriptionActive(subscription)) return;
 		if (state.isCollection) {
 			let sinceYield = 0;
 			let now = Date.now();
@@ -13543,7 +13543,8 @@ export function makeTable(options): TableResourceClass {
 				if (isHiddenExpiry(expiresAt, now)) continue;
 				yield { id, localTime, value, version, type: 'put', size, fromScan: true };
 				if (subscription.queue?.length > EVENT_HIGH_WATER_MARK) {
-					if ((await subscription.waitForDrain()) === false) return;
+					// the queue can drain and then close before this resumes
+					if ((await subscription.waitForDrain()) === false || !isSubscriptionActive(subscription)) return;
 					now = Date.now();
 				}
 			}
