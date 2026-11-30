@@ -630,7 +630,7 @@ describe('Table event stream resume (harper#515)', function () {
 			assert.strictEqual(refused.frames[0].data.code, 'RESUME_HISTORY_UNAVAILABLE');
 		});
 
-		it('re-sends the current records when a copy lands under the stream, which stays open', async () => {
+		it('re-sends the current records when a copy lands under the stream, which stays open with no position after it', async () => {
 			const T = tableInOwnDatabase();
 			const url = served(T);
 			const stream = await connect(request, url);
@@ -662,31 +662,36 @@ describe('Table event stream resume (harper#515)', function () {
 				assert.strictEqual(refused.status, 410, 'a resume from it would skip rows with no history');
 			}
 
-			const token = await certifiedToken(T, stream);
-			const tokenAt = stream.frames.findIndex((frame) => frame.id === token);
-			assert.ok(tokenAt > stream.frames.indexOf(stream.frameOf('c3')), 'the token follows the re-sent rows');
-			const { time, overlap } = decodeToken(token);
-			assert.ok(time - overlap > markerKey);
-			stream.close();
-			await T.put('away', { value: 'away' });
-			const resumed = await connect(request, url, token);
-			assert.strictEqual(resumed.status, 200);
-			await waitFor(() => resumed.frameOf('away'));
+			// the copy may also have removed records, which the re-send cannot report, so no token follows it either
+			await sleep(2);
+			assert.ok(certify(T) > markerKey);
+			await sleep(1500); // longer than the checkpoint interval: a non-event
+			assert.deepStrictEqual(
+				stream.frames.slice(copiedFrom).filter((frame) => frame.event === 'harper-checkpoint'),
+				[]
+			);
 		});
 
-		it('ends a string-prefix stream at a copy with harper-error and an empty id, since its re-send would miss rows', async () => {
+		it('ends a resumed stream whose replay reaches a copy with harper-error and an empty id', async () => {
 			const T = tableInOwnDatabase();
-			const stream = await connect(request, `${served(T)}team/`);
-			await T.put('team/a', { value: 'a' });
+			const url = served(T);
+			const stream = await connect(request, url);
+			await T.put('a', { value: 'a' });
 			await waitFor(() => stream.frameOf('a'));
-			assert.match(stream.lastEventId, SCALAR_ID);
-			await copyInto(T, ['team/copied']);
-			await stream.ended();
-			const last = stream.frames.at(-1);
+			const id = stream.lastEventId;
+			stream.close();
+			// more events than the queue's high-water mark, so the stream starts before the replay reaches the marker
+			for (let i = 0; i < 150; i++) await T.put(`b${i}`, { value: `b${i}` });
+			await copyInto(T, ['copied']);
+			const resumed = await connect(request, url, id);
+			assert.strictEqual(resumed.status, 200);
+			await resumed.ended();
+			assert.ok(resumed.frameOf('b0'));
+			const last = resumed.frames.at(-1);
 			assert.strictEqual(last.event, 'harper-error');
 			assert.strictEqual(last.data.status, 410);
 			assert.strictEqual(last.id, '', 'an EventSource reconnects without Last-Event-ID');
-			assert.strictEqual(stream.lastEventId, '');
+			assert.strictEqual(resumed.lastEventId, '');
 		});
 
 		it('issues no token at or below a reload marker to a stream opened after it, so every id it holds resumes', async () => {

@@ -518,9 +518,9 @@ describe('Per-origin subscription checkpoints (harper-pro#922 items 3–4)', fun
 					await T.primaryStore.put(`copied${i}`, { id: `copied${i}`, value: `copied${i}` });
 			}
 
-			it('stays open, and issues no position until every re-sent row is queued ahead of it', async () => {
+			it('stays open, re-sends every row, and issues no position after the marker', async () => {
 				const T = tableInOwnDatabase();
-				const subscription = await T.subscribe({ ...inBand, checkpointInterval: 3_600_000 });
+				const subscription = await T.subscribe({ ...inBand, checkpointInterval: 1000 });
 				const serialize = tableEventSerializer(subscription, { holdsToken: false, logKeyScope: '' }, (frame) => frame);
 				const taken = [];
 				const frames = [];
@@ -531,12 +531,10 @@ describe('Per-origin subscription checkpoints (harper-pro#922 items 3–4)', fun
 					}
 					return taken;
 				};
-				const hasId = (value) => frames.some((frame) => frame.id !== undefined && frame.data?.value?.value === value);
 				await T.put('a', { value: 'a' });
 				await waitFor(() => take().some((event) => event.value?.value === 'a'));
-				assert.ok(hasId('a'));
 				const beforeReload = await certifiedCheckpoint(T, subscription);
-				const framesBeforeReload = frames.length;
+				const takenBeforeReload = taken.length;
 
 				// more rows than the queue's high-water mark, so the re-send waits for its consumer
 				await backfill(T, 300);
@@ -548,78 +546,50 @@ describe('Per-origin subscription checkpoints (harper-pro#922 items 3–4)', fun
 				await T.put('live', { value: 'live' });
 				await waitFor(() => subscription.queue.some((event) => event.value?.value === 'live'));
 				const liveKey = subscription.queue.find((event) => event.value?.value === 'live').localTime;
-				assert.ok(liveKey > markerKey);
 				await sleep(2);
 				const floor = certify(T);
 				assert.ok(floor > liveKey);
 				await waitFor(() => certifiedFloors(subscription)?.origins.get(0).floor >= floor);
-				assert.strictEqual(subscription.checkpoint(), undefined, 'rows queued behind the live write hold no boundary');
+				assert.strictEqual(subscription.checkpoint(), undefined, 'no position passes rows the copy removed');
 				assert.strictEqual(subscription.checkpointFloor(), undefined);
-				subscription.progressState.emitCheckpoint();
-				assert.ok(!subscription.queue.some((event) => event.type === 'checkpoint'));
 
-				let tokenAt;
 				await waitFor(
 					() => {
-						take();
-						const firstScan = taken.findIndex((event) => event.fromScan);
-						tokenAt = taken.findIndex((event, index) => index > firstScan && event.type === 'checkpoint');
-						return tokenAt > 0;
+						const resent = new Set(
+							take()
+								.filter((event) => event.fromScan)
+								.map((event) => event.id)
+						);
+						return resent.size >= 302 && !subscription.state.reloadResnapshotRunning && !subscription.queue?.length;
 					},
-					{ timeout: 15_000, message: () => `took ${taken.length} events, none a checkpoint after the re-send` }
+					{ timeout: 15_000, message: () => `took ${taken.length} events` }
 				);
+				await T.put('after', { value: 'after' });
+				await waitFor(() => take().some((event) => event.value?.value === 'after'));
+				await sleep(2);
+				certify(T);
+				// longer than the checkpoint interval: a non-event
+				await sleep(1500);
+				take();
+				assert.deepStrictEqual(
+					taken.slice(takenBeforeReload).filter((event) => event.type === 'checkpoint'),
+					[]
+				);
+				assert.strictEqual(subscription.checkpoint(), undefined);
 				assert.strictEqual(subscription.closed, false);
-				const resent = new Set(taken.filter((event) => event.fromScan).map((event) => event.id));
-				for (let i = 0; i < 300; i++) assert.ok(resent.has(`copied${i}`), `copied${i} was re-sent`);
-				assert.ok(
-					taken.findLastIndex((event) => event.fromScan) < tokenAt,
-					'the token is queued behind every re-sent row'
-				);
-				assert.ok(!hasId('live'), 'a live write the re-send interleaves with carries no log position');
 				assert.deepStrictEqual(
 					frames
-						.slice(framesBeforeReload)
+						.slice(takenBeforeReload)
 						.filter((frame) => frame.data?.localTime !== undefined)
 						.map((frame) => frame.id),
 					[String(markerKey)],
-					'the log key the client held moves to the newest marker'
+					'the log key the client held moves to the newest marker, and none follows it'
 				);
-				assert.strictEqual(subscription.unresumableThrough, Infinity);
-				const token = taken[tokenAt].checkpoint;
-				assert.ok(token.time - token.overlap > markerKey);
 
-				await T.put('after', { value: 'after' });
-				const resumed = collector();
-				const resume = await T.subscribe({ resume: token, omitCurrent: true, listener: resumed });
-				await waitFor(() => resumed.values().includes('after'));
-				assert.strictEqual(await resume.resumeVerified, true);
 				const refused = collector();
 				const stale = await T.subscribe({ resume: beforeReload, omitCurrent: true, listener: refused });
 				await waitFor(() => stale.closed);
 				assert.strictEqual(refused.events.at(-1).code, 'RESUME_HISTORY_UNAVAILABLE');
-				resume.end();
-				subscription.end();
-			});
-
-			it('issues no checkpoint at or below the marker once the re-send is done', async () => {
-				const T = tableInOwnDatabase();
-				const listener = collector();
-				const subscription = await T.subscribe({ ...inBand, listener });
-				await T.put('a', { value: 'a' });
-				await waitFor(() => listener.values().includes('a'));
-				await certifiedCheckpoint(T, subscription);
-				await backfill(T, 1);
-				await T.writeReloadMarker();
-				const markerKey = lastMarkerKey(T);
-				await waitFor(() => listener.events.some((event) => event.fromScan && event.id === 'copied0'));
-				await waitFor(() => !subscription.state.reloadResnapshotRunning);
-				assert.strictEqual(subscription.checkpoint(), undefined, 'the certified floor is still below the marker');
-				await sleep(2);
-				assert.ok(certify(T) > markerKey);
-				let checkpoint;
-				await waitFor(() => (checkpoint = subscription.checkpoint()) !== undefined);
-				assert.ok(checkpoint.time - checkpoint.overlap > markerKey);
-				assert.strictEqual(subscription.closed, false);
 				subscription.end();
 			});
 		});

@@ -937,8 +937,8 @@ const RELOAD_REFUSAL =
 	'A bulk reload after this resume position left rows with no history; resubscribe to resynchronize';
 /**
  * Marks a subscription request whose consumer takes its positions only from the subscription's own events, as a
- * table's event stream does: a reload re-sends the current records instead of ending a progress report, and no
- * position is issued that a resume could start at without the rows the re-send queued ahead of it.
+ * table's event stream does: a reload re-sends the current records instead of ending a progress report, and the
+ * subscription issues no position after it.
  */
 export const RESENDS_RELOAD_IN_BAND = Symbol('resendsReloadInBand');
 const UNREADABLE_LOG_REFUSAL =
@@ -2247,15 +2247,20 @@ function isSubscriptionActive(subscription: any): boolean {
 	return !subscription.closed && Boolean(subscription.subscriptions);
 }
 
-/** A reload an in-band consumer is re-sent: no position it is issued from here may pass the marker. */
+/**
+ * A reload an in-band consumer is re-sent ends its positions: the copy also removed rows without a history, which
+ * the re-send cannot report, so a resume must send the client back to resynchronize rather than pass the marker.
+ */
 function fenceReload(state: SubscriberState, markerKey: number) {
 	if (!state.resendsReloadInBand) return;
 	const { subscription } = state;
-	// for the rest of the stream: a live event the re-send interleaves with is serialized ahead of rows queued after it
 	subscription.unresumableThrough = Infinity;
 	if (!(subscription.reloadedAt >= markerKey)) subscription.reloadedAt = markerKey;
 	const progress: ProgressState | undefined = subscription.progressState;
-	if (progress && !(progress.unresumableThrough >= markerKey)) progress.unresumableThrough = markerKey;
+	if (progress) {
+		progress.unresumableThrough = Infinity;
+		progress.emitCheckpoint = undefined;
+	}
 }
 
 function failSubscription(subscription: any, error: any) {
@@ -10637,11 +10642,7 @@ export function makeTable(options): TableResourceClass {
 				reloadResnapshotPending: false,
 				reloadPending: false,
 				reportingProgress: false,
-				// the re-send reads no string-path descendants of a string prefix (harper#3481), so it would issue a
-				// position past rows it never sent: such a stream still ends at a reload
-				resendsReloadInBand:
-					(request as any)[RESENDS_RELOAD_IN_BAND] === true &&
-					!((request.isCollection ?? thisId == null) && typeof thisId === 'string'),
+				resendsReloadInBand: (request as any)[RESENDS_RELOAD_IN_BAND] === true,
 			};
 			const { getFullRecord, includeSuperseded } = state;
 			const resnapshotsReload = !request.rawEvents && databaseName !== 'system';
@@ -13266,8 +13267,8 @@ export function makeTable(options): TableResourceClass {
 				}
 			};
 			const timer = setInterval(() => {
-				if (!isSubscriptionActive(subscription)) return clearInterval(timer);
-				progress.emitCheckpoint!();
+				if (!isSubscriptionActive(subscription) || !progress.emitCheckpoint) return clearInterval(timer);
+				progress.emitCheckpoint();
 			}, request.checkpointInterval);
 			timer.unref?.();
 			subscription.on('close', () => clearInterval(timer));
@@ -13351,9 +13352,6 @@ export function makeTable(options): TableResourceClass {
 		return progress.plan.boundaries;
 	}
 	function liveBoundaries(subscription: any, holds?: Map<number, number>): Map<string, MemberBoundary> | undefined {
-		const state: SubscriberState = subscription.state;
-		// a re-sent row holds no boundary, so none is issued until the re-send has queued every row
-		if (state.reloadResnapshotRunning || state.reloadResnapshotPending) return;
 		const certified = certifiedFloors(subscription);
 		if (!certified) return;
 		// an event handed to the queue and not yet taken holds its origin's boundary
@@ -13554,7 +13552,6 @@ export function makeTable(options): TableResourceClass {
 	async function runReloadResnapshot(state: SubscriberState) {
 		const { subscription } = state;
 		state.reloadResnapshotRunning = true;
-		let sentScope = false;
 		try {
 			await rest(); // defer off the broadcast listener's stack before scanning
 			while (state.reloadResnapshotPending) {
@@ -13565,7 +13562,6 @@ export function makeTable(options): TableResourceClass {
 				if (!subscription.subscriptions) return;
 				if (!(await sendCurrentScope(state))) return;
 			}
-			sentScope = true;
 		} catch (error) {
 			// left open, it would stay past rows it never received
 			failSubscription(subscription, error);
@@ -13574,8 +13570,6 @@ export function makeTable(options): TableResourceClass {
 			// A marker that landed after the last pending-check but before we cleared the flag would
 			// otherwise be dropped — re-arm if so (unless the subscription has since closed).
 			if (subscription.subscriptions && state.reloadResnapshotPending) scheduleReloadResnapshot(state);
-			// queued behind the last re-sent row, which is what lets it pass the marker
-			else if (sentScope) subscription.progressState?.emitCheckpoint?.();
 		}
 	}
 	async function sendCurrentScope(state: SubscriberState): Promise<boolean> {
