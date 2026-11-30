@@ -7,12 +7,13 @@ export function listReplicationPeers(): string[] {
 	const peers: string[] = [];
 	const known = new Set<string>();
 	const thisNode = getThisNodeName();
+	known.add(thisNode);
 	const nodes = getDatabases()[SYSTEM_SCHEMA_NAME]?.[SYSTEM_TABLE_NAMES.NODE_TABLE_NAME] as any;
 	for (const { key, value } of nodes?.primaryStore?.getRange({}) ?? []) {
-		if (value != null && key !== thisNode) {
-			peers.push(String(key));
+		if (value != null) {
 			known.add(String(key));
 			if (typeof (value as any).host === 'string') known.add((value as any).host);
+			if (key !== thisNode) peers.push(String(key));
 		}
 	}
 	const routes = envGet(CONFIG_PARAMS.REPLICATION_ROUTES);

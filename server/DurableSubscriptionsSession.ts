@@ -180,12 +180,12 @@ export async function replayLastWill(
 		// A scoped token's username is attribution only; never rehydrate it by name (that could
 		// substitute a real principal). The will carries the token's own downgraded role.
 		if (!isWillFromExpiredScopedToken(message)) {
-			await publishMessage(message, data, message);
+			await publishStoredWill(message, data, message);
 		} else warn('Dropping will from an expired scoped token');
 	} else {
 		if (message.user?.username) message.user = await (server as any).getUser(message.user.username);
 		if (stopping?.()) return;
-		await publishMessage(message, data, message);
+		await publishStoredWill(message, data, message);
 	}
 	await getLastWill().delete(will.id, { [DELETE_IF_VERSION]: version });
 }
@@ -576,11 +576,11 @@ class SubscriptionsSession {
 	setListener(listener: (topic, message, messageId, subscription, version?) => any) {
 		this.listener = listener;
 	}
-	disconnect(clientTerminated) {
+	disconnect(clientTerminated, drainOwnsWill = false) {
 		if (this.keepaliveTimer) clearTimeout(this.keepaliveTimer);
 		const willId = this.willId;
-		this.willId = undefined;
-		if (willId) {
+		if (willId && !drainOwnsWill) {
+			this.willId = undefined;
 			this.settleWill(willId, !clientTerminated).catch((error) => {
 				warn(`Error publishing MQTT will for ${this.sessionId}`, error);
 			});
@@ -608,7 +608,7 @@ class SubscriptionsSession {
 			// A scoped will authorizes under its own embedded role, never the disconnecting
 			// session's user (which may be a later same-clientId reconnect).
 			if (will.user?._scopedToken) context.user = will.user;
-			await publishMessage(will, will.data, context, committed);
+			await publishStoredWill(will, will.data, context, committed);
 		}
 		return true;
 	}
@@ -625,6 +625,15 @@ class SubscriptionsSession {
 		}
 	}
 }
+async function publishStoredWill(message: any, data: any, context: any, committed?: Map<string, number>) {
+	try {
+		await publishMessage(message, data, context, committed);
+	} catch (error) {
+		if (![401, 403, 404].includes(error?.statusCode)) throw error;
+		warn('Dropping MQTT will rejected by its target', error.statusCode);
+	}
+}
+
 async function publishMessage(message: any, data: any, context: any, committed?: Map<string, number>) {
 	const { topic, retain } = message;
 	message = { ...message, data, async: true };
@@ -1158,12 +1167,12 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 			warn(`Failed to delete the reset MQTT session ${this.sessionId}`, deleteError)
 		);
 	}
-	disconnect(clientTerminated) {
+	disconnect(clientTerminated, drainOwnsWill = false) {
 		clearInterval(this.checkpointTimer);
 		// ending a subscription clears its queue, which would read as idle, so positions are taken first
 		const changed = !this.terminated && this.advancePositions();
 		this.terminated = true;
-		super.disconnect(clientTerminated);
+		super.disconnect(clientTerminated, drainOwnsWill);
 		if ((changed || this.dirty) && !this.discarded) this.persist().catch(() => {});
 		// a SUBSCRIBE still in flight would otherwise save after a reconnect has claimed the record
 		this.sealed = true;

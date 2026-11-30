@@ -310,15 +310,19 @@ let shutdownDisconnectRegistered = false;
 
 /** v3.1.1 has no server-to-client DISCONNECT, so those connections are only closed. */
 let preparingWills: Promise<() => Promise<void>>;
-function prepareWills(deadlineMs: number, signal?: AbortSignal) {
-	return (preparingWills ??= prepareShutdownWills(deadlineMs, signal));
+function prepareWills(deadlineMs: number, signal?: AbortSignal, workerRestart = false) {
+	return (preparingWills ??= prepareShutdownWills(deadlineMs, signal, workerRestart));
 }
 export async function disconnectClientsForShutdown(deadlineMs = Date.now() + 5000, signal?: AbortSignal) {
 	const close = await prepareWills(deadlineMs, signal);
 	await close();
 }
 
-async function prepareShutdownWills(deadlineMs: number, signal?: AbortSignal): Promise<() => Promise<void>> {
+async function prepareShutdownWills(
+	deadlineMs: number,
+	signal: AbortSignal | undefined,
+	workerRestart: boolean
+): Promise<() => Promise<void>> {
 	draining = true;
 	if (liveConnections.size === 0) return async () => {};
 	const deadline = Math.min(deadlineMs, Date.now() + 5000);
@@ -335,6 +339,8 @@ async function prepareShutdownWills(deadlineMs: number, signal?: AbortSignal): P
 	try {
 		const publications = wills.map(async (connection) => {
 			const session = connection.session;
+			// A replacement worker shares this process generation and cannot recover a timed-out will.
+			if (workerRestart) settled.push({ session, id: session.willId });
 			connection.drainingWill = true;
 			clearTimeout(session.keepaliveTimer);
 			session.keepalive = 0;
@@ -344,7 +350,7 @@ async function prepareShutdownWills(deadlineMs: number, signal?: AbortSignal): P
 			const id = session.willId;
 			if (!id || finished) return;
 			session.willId = undefined;
-			if (await session.publishWill(id, committed, stop.signal)) {
+			if ((await session.publishWill(id, committed, stop.signal)) && !workerRestart) {
 				if (closed) await session.deleteShutdownWill(id);
 				else settled.push({ session, id });
 			}
@@ -403,7 +409,8 @@ async function prepareShutdownWills(deadlineMs: number, signal?: AbortSignal): P
 			}
 		}
 		liveConnections.clear();
-		await Promise.all(settled.map(({ session, id }) => session.deleteShutdownWill(id)));
+		for (const result of await Promise.allSettled(settled.map(({ session, id }) => session.deleteShutdownWill(id))))
+			if (result.status === 'rejected') mqttLog.warn('Failed to remove a settled MQTT shutdown will', result.reason);
 	};
 }
 
@@ -415,7 +422,10 @@ function registerShutdownDisconnect() {
 		// The five-second MQTT budget fits the normal worker backstop. A will alone must
 		// never extend that backstop to the ten-minute blob drain ceiling.
 		hasWork: () => false,
-		drain: disconnectClientsForShutdown,
+		async drain(deadline, signal) {
+			const close = await prepareWills(deadline, signal, true);
+			await close();
+		},
 	});
 }
 
@@ -494,7 +504,7 @@ function onSocket(socket, send, request, user, mqttSettings) {
 		liveConnections.delete(connection);
 		if (!disconnected) {
 			disconnected = true;
-			session?.disconnect?.(false);
+			session?.disconnect?.(false, connection.drainingWill);
 			emitEvent('disconnected', session, socket);
 			mqttSettings.sessions.delete(session);
 			releaseClientSession(session);

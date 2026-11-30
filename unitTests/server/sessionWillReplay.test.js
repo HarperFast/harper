@@ -132,6 +132,24 @@ describe('MQTT will replay at startup', function () {
 		});
 	}
 
+	it('keeps the shutdown publisher in charge if the client drops during its will delay', async () => {
+		const { T, name } = topicTable();
+		const session = await connectWithWill(name, 'during-drain', 7);
+		const id = session.willId;
+		session.disconnect(false, true);
+		assert.deepStrictEqual(session.willId, id);
+		assert.equal(await T.get('during-drain'), null);
+		assert(await session.publishWill(id));
+		await session.deleteShutdownWill(id);
+		assert.strictEqual((await T.get('during-drain')).value, 7);
+	});
+
+	it('settles a crashed will rejected by a missing target', async () => {
+		await crashedConnection('AbsentWillReplayTarget', 'no-target', 1);
+		assert(await replayOrphanedWills());
+		assert.deepStrictEqual(await willRows('no-target'), []);
+	});
+
 	it('does not start a shutdown publication after the drain deadline', async () => {
 		const { T, name } = topicTable();
 		const session = await connectWithWill(name, 'past-deadline', 1);
