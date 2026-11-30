@@ -120,9 +120,8 @@ export async function handleInitialize(
 }
 
 /**
- * Keep only presence of the capabilities Harper gates on, plus whether elicitation declared `url` mode
- * (`clientSupportsUrlElicitation`), so the persisted session row's size does not depend on what an (often anonymous)
- * client sends.
+ * Keep only presence of the capabilities Harper gates on, and elicitation's URL mode, so the persisted session row's
+ * size does not depend on what an (often anonymous) client sends.
  */
 function pickClientCapabilities(capabilities: unknown): Record<string, unknown> | undefined {
 	if (!capabilities || typeof capabilities !== 'object' || Array.isArray(capabilities)) return undefined;

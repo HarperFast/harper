@@ -73,10 +73,11 @@ function elicitationUrlProblem(value: unknown): string | undefined {
 	const required = 'must be an absolute https URL (http only for a loopback host)';
 	if (typeof value !== 'string' || value.length === 0) return required;
 	if (value.length > MAX_URL_LENGTH) return `must be at most ${MAX_URL_LENGTH} characters`;
-	// URL parsing drops tabs and newlines, trims spaces and reads `\` as `/`, so a client could show one URL and open another.
+	// URL parsing drops tabs and newlines, trims spaces and reads `\` as `/`, and invisible or bidi characters can
+	// disguise a path, so a client could show one URL and open another.
 	for (let i = 0; i < value.length; i++) {
 		const code = value.charCodeAt(i);
-		if (code <= 0x20 || code === 0x7f) return 'must not contain whitespace or control characters';
+		if (code < 0x21 || code > 0x7e) return 'must contain only printable ASCII (percent-encode anything else)';
 		if (code === 0x5c) return 'must not contain a backslash';
 	}
 	let url: URL;
@@ -129,14 +130,9 @@ export function clientSupportsUrlElicitation(clientCapabilities: Record<string, 
 	const elicitation = clientCapabilities?.elicitation;
 	if (!elicitation || typeof elicitation !== 'object') return false;
 	const url = (elicitation as Record<string, unknown>).url;
-	return !!url && typeof url === 'object';
+	return !!url && typeof url === 'object' && !Array.isArray(url);
 }
 
-/**
- * `error` is the -32042 reply, `result` the `isError` result with the links. A session's declared capability decides,
- * except that `mcp.application.urlElicitation: result` always sends the result. A stateless profile keeps no
- * capabilities, so there `error` sends the error and anything else the result.
- */
 export function urlElicitationDelivery(
 	setting: unknown,
 	stateless: boolean,

@@ -74,9 +74,20 @@ describe('mcp/elicitation (#4678)', () => {
 			['a data: URL', { ...CONFIRM, url: 'data:text/html,hi' }, /absolute https URL/],
 			['a URL with credentials', { ...CONFIRM, url: 'https://user:pw@studio.example.com/' }, /credentials/],
 			['a URL with a username only', { ...CONFIRM, url: 'https://user@studio.example.com/' }, /credentials/],
-			['a URL with a newline', { ...CONFIRM, url: 'https://evil.example\n.com/' }, /whitespace or control/],
-			['a URL with a space', { ...CONFIRM, url: ' https://studio.example.com/' }, /whitespace or control/],
-			['a URL with a tab', { ...CONFIRM, url: 'https://studio.example.com/\tx' }, /whitespace or control/],
+			['a URL with a newline', { ...CONFIRM, url: 'https://evil.example\n.com/' }, /printable ASCII/],
+			['a URL with a space', { ...CONFIRM, url: ' https://studio.example.com/' }, /printable ASCII/],
+			['a URL with a tab', { ...CONFIRM, url: 'https://studio.example.com/\tx' }, /printable ASCII/],
+			[
+				'a URL with a no-break space',
+				{ ...CONFIRM, url: 'https://studio.example.com/confirm\u00a0x' },
+				/printable ASCII/,
+			],
+			[
+				'a URL with a bidi override',
+				{ ...CONFIRM, url: 'https://studio.example.com/\u202egpj.exe' },
+				/printable ASCII/,
+			],
+			['a URL with a raw Unicode host', { ...CONFIRM, url: 'https://bücher.example/' }, /printable ASCII/],
 			['a non-string URL', { ...CONFIRM, url: new URL('https://studio.example.com/') }, /absolute https URL/],
 			[
 				'a URL without // after the scheme',
@@ -181,6 +192,7 @@ describe('mcp/elicitation (#4678)', () => {
 				[{ elicitation: { url: 'false' } }, false],
 				[{ elicitation: { url: 1 } }, false],
 				[{ elicitation: { url: null } }, false],
+				[{ elicitation: { url: [] } }, false],
 				[{ elicitation: { url: {} } }, true],
 				[{ elicitation: { form: {}, url: {} } }, true],
 			]) {

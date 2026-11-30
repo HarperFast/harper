@@ -24,7 +24,6 @@ export function isValidChallengeUrl(value: unknown): value is string {
 	return url.protocol === 'http:' && isLoopbackHostname(url.hostname);
 }
 
-/** True for a parsed URL's `hostname` that names this machine: `localhost`, `[::1]` or `127.x.x.x`. */
 export function isLoopbackHostname(hostname: string): boolean {
 	return LOOPBACK_HOSTNAMES.has(hostname) || IPV4_LOOPBACK.test(hostname);
 }
