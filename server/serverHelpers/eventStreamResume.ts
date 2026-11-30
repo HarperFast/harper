@@ -7,11 +7,7 @@ import { positionBefore, validateCheckpoint } from '../../resources/subscription
 import { ClientError, DatabaseGenerationChangedError } from '../../utility/errors/hdbError.ts';
 import { EVENT_STREAM_CURSOR, parseEventId, type EventStreamCursor } from './eventStreamIds.ts';
 
-/**
- * How a table's event stream resumes (`rest.eventStreamResume`): from checkpoint tokens, or from the log position of
- * each event, which any node of the cluster can resume and which misses a write keyed below it (RocksDB; on LMDB
- * both are positions in the issuing node's log).
- */
+/** `rest.eventStreamResume`: `position` misses a write keyed below the id, in exchange for any node resuming it. */
 export type EventStreamResume = 'checkpoint' | 'position';
 export const EVENT_STREAM_RESUME_MODES: readonly EventStreamResume[] = ['checkpoint', 'position'];
 
@@ -30,7 +26,7 @@ export function setEventStreamCheckpointIntervalForTests(milliseconds: number = 
 function logKeyScope(tableClass: any, portable: boolean): string | undefined {
 	if (tableClass.storageEngine !== 'rocksdb') return '';
 	const generation = getDatabaseGeneration(tableClass.auditStore)?.id;
-	// a portable position is still admitted here, and refused by the history check, which issues none either
+	// without a generation a portable id still parses, so the history check can answer it with a 410
 	if (!generation && !portable) return;
 	const table = createHash('sha256')
 		.update(
@@ -50,9 +46,8 @@ function idOfAnotherStream(): ClientError {
 }
 
 /**
- * Makes the subscription behind a built-in Table event stream report its progress, or in `position` mode keep
- * portable positions, and admits the request's `Last-Event-ID` as the position it resumes from. The subscription
- * itself refuses a position it cannot serve.
+ * Admits the request's `Last-Event-ID` as the position a built-in Table event stream resumes from; the
+ * subscription itself refuses a position it cannot serve.
  */
 function prepareTableSubscription(resource: any, target: any, request: any, mode: EventStreamResume): void {
 	// a branch is a node-local copy under its base's names, so its positions stay bound to its generation

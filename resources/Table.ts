@@ -10864,7 +10864,6 @@ export function makeTable(options): TableResourceClass {
 					Boolean(rowFilter || eventFilter) && !request.filterKey
 				);
 			} else if (portable && isRocksDB) {
-				// no id is issued that this node would refuse to resume from
 				const start = historyStart ?? portableHistoryStart(TableResource);
 				const reloadedThrough = unresumableThrough(auditStore.rootStore);
 				subscription.unresumableThrough = reloadedThrough > start ? reloadedThrough : start;
@@ -11550,7 +11549,7 @@ export function makeTable(options): TableResourceClass {
 						if (!send(currentRecordEvent(thisId, entry))) return;
 					}
 				}
-				// a record's walk checks no copy bound, and a collection's last check may predate a copy
+				// a record's walk reads no copy bound, and a copy can land after a collection's last check
 				if (!isActive()) return;
 				const lateRefusal = portableRefusal?.();
 				if (lateRefusal) return void refuseReplay(subscription, tableName, lateRefusal);
