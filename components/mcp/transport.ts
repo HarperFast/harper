@@ -655,9 +655,9 @@ async function dispatchToolsCall(
 	const controller = new AbortController();
 	if (sessionId) registerCall(sessionId, messageId, controller);
 
-	// Invoke the handler, normalize errors to an isError tool result, release the
-	// rate-limit slot, and emit the audit entry. `progress` is wired only on the
-	// streaming path; absent here it's a no-op.
+	// Invoke the handler, normalize errors to an isError tool result (or, for a URL
+	// elicitation, a JSON-RPC error), release the rate-limit slot, and emit the audit
+	// entry. `progress` is wired only on the streaming path; absent here it's a no-op.
 	const invoke = async (
 		progress?: ToolCallContext['progress'],
 		serverRequest?: ToolCallContext['serverRequest']
@@ -802,7 +802,7 @@ async function dispatchToolsCall(
 			try {
 				queue.send({ event: 'message', data: await invoke(emitProgress, serverRequest) });
 			} catch (err) {
-				// `invoke` normalizes handler errors to an isError result, so reaching here
+				// `invoke` normalizes handler errors to a response, so reaching here
 				// means something unexpected threw outside that (e.g. emitAuditEntry or
 				// queue.send). Log and push a JSON-RPC error frame so the stream carries a
 				// terminal response instead of just closing; never let it become an

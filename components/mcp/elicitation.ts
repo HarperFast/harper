@@ -88,7 +88,8 @@ function elicitationUrlProblem(value: unknown): string | undefined {
 	}
 	if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLoopbackHostname(url.hostname))) return required;
 	// `https:host` parses, but a client that resolves the raw string can read it as a relative path
-	if (value.slice(url.protocol.length, url.protocol.length + 2) !== '//') return required;
+	const authority = url.protocol.length + 2;
+	if (value.slice(url.protocol.length, authority) !== '//' || value[authority] === '/') return required;
 	if (url.username || url.password) return 'must not carry credentials';
 	return undefined;
 }

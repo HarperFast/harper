@@ -94,6 +94,11 @@ describe('mcp/elicitation (#4678)', () => {
 				{ ...CONFIRM, url: 'https:studio.example.com/confirm' },
 				/absolute https URL/,
 			],
+			[
+				'a URL with an empty authority',
+				{ ...CONFIRM, url: 'https:///studio.example.com/confirm' },
+				/absolute https URL/,
+			],
 			['a URL with backslashes for slashes', { ...CONFIRM, url: 'https:\\\\evil.example/' }, /backslash/],
 			[
 				'a URL with a backslash before @',

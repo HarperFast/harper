@@ -46,7 +46,6 @@ function makeFakeTable() {
 	};
 }
 
-/** An application Resource whose `static mcpTools` exercise the real application-profile wrapper. */
 class Billing {
 	async confirmPlan(args) {
 		if (args?.confirmed) return { confirmed: true };
@@ -72,7 +71,6 @@ Billing.mcpTools = [
 	{ name: 'plain_failure', method: 'plainFailure', description: 'Fails', inputSchema: { type: 'object' } },
 ];
 
-/** A table-like Resource whose generated `get_` tool reaches a static `get` that raises the elicitation. */
 class Plan {
 	get() {}
 	static async get() {
@@ -114,7 +112,6 @@ function post(body, overrides = {}) {
 	});
 }
 
-/** Initialize a stateful session declaring `capabilities`; returns a function that posts on it. */
 async function openSession(capabilities, profile = 'application') {
 	const init = await post(rpc(1, 'initialize', { protocolVersion: '2025-06-18', capabilities }), { profile });
 	const sessionId = init.headers['Mcp-Session-Id'];
