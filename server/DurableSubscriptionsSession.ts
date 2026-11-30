@@ -1,21 +1,23 @@
-import { table } from '../resources/databases.ts';
+import { DELETE_IF_VERSION } from '../resources/Table.ts';
+import { databases, table } from '../resources/databases.ts';
+import { setTimeout as delay } from 'node:timers/promises';
+import { MAXIMUM_KEY } from 'ordered-binary';
+import { processIncarnation } from './threads/processIncarnation.ts';
+import { listReplicationPeers } from './replicationMembership.ts';
+import { registerShutdownDrain } from '../components/shutdownDrain.ts';
 import { onStartup } from '../utility/lifecycle.ts';
 import { keyArrayToString, resources } from '../resources/Resources.ts';
 import { getNextMonotonicTime } from '../utility/lmdb/commonUtility.ts';
 import { warn, trace } from '../utility/logging/harper_logger.ts';
 import { contextStorage, transaction } from '../resources/transaction.ts';
 import { getWorkerIndex } from '../server/threads/manageThreads.ts';
-import { processIncarnation } from './threads/processIncarnation.ts';
 import { whenComponentsLoaded } from '../server/threads/threadServer.ts';
-import { registerShutdownDrain } from '../components/shutdownDrain.ts';
-import { declareWillClaimTable, ENDED_CLAIM_LIFETIME_MS } from './willClaimTable.ts';
 import { server } from '../server/Server.ts';
 import { RequestTarget } from '../resources/RequestTarget.ts';
 import { randomBytes } from 'node:crypto';
 import { AsyncResource } from 'node:async_hooks';
 import { IterableEventQueue } from '../resources/IterableEventQueue.ts';
 import { auditRetention, getDatabaseGeneration, isResumablePosition } from '../resources/auditStore.ts';
-import { ORIGIN_FLOOR_TICK_MS } from '../resources/originClosedFloor.ts';
 import { exportIdMapping, getNodeNameForId } from '../resources/nodeIdMapping.ts';
 import { getThisNodeName } from './nodeName.ts';
 import { ClientError, ServerError } from '../utility/errors/hdbError.ts';
@@ -23,7 +25,6 @@ import { isLocalPrincipal, localPrincipal, type UserProvenance } from '../securi
 import {
 	ORIGIN_ID,
 	admitCheckpoint,
-	certifiedPeerFloors,
 	positionBefore,
 	validateCheckpoint,
 	type SubscriptionCheckpoint,
@@ -107,12 +108,61 @@ function getLastWill() {
 	}
 	return _LastWill;
 }
-let _WillClaim: any;
-function getWillClaim() {
-	return (_WillClaim ??= declareWillClaimTable());
+// Each worker caches this word after first opening the process-local native store.
+let replayComplete: Int32Array;
+function replayState() {
+	return (replayComplete ??= new Int32Array(
+		getLastWill().primaryStore.getUserSharedBuffer('mqtt-will-replay-complete', new ArrayBuffer(4))
+	));
 }
-// Defer to startup so `whenComponentsLoaded` (an `export const` in threadServer.ts)
-// is past TDZ — this module is loaded inside threadServer's static-graph SCC.
+
+async function settleOrphan(id: string | [string, string], publish: boolean, stopping?: () => boolean) {
+	const wills = getLastWill();
+	const store = wills.primaryStore;
+	const key = [Symbol.for('mqtt-recover-will'), ...(Array.isArray(id) ? id : [id])];
+	await new Promise<void>((resolve, reject) => {
+		let expired = false;
+		const timeout = setTimeout(() => {
+			expired = true;
+			reject(new ServerError('Timed out waiting for MQTT will recovery', 503));
+		}, 10_000);
+		function attempt() {
+			if (expired) return;
+			try {
+				if (!store.tryLock(key, attempt)) return;
+				clearTimeout(timeout);
+				resolve();
+			} catch (error) {
+				clearTimeout(timeout);
+				expired = true;
+				reject(error);
+			}
+		}
+		attempt();
+	});
+	try {
+		const version = store.getEntry(id)?.version;
+		const row = await wills.get(id, {});
+		if (!row || stopping?.() || row.processIncarnation === processIncarnation) return false;
+		if (version === undefined || store.getEntry(id)?.version !== version) return false;
+		if (publish) await replayLastWill(row, version, stopping);
+		else await wills.delete(id, { [DELETE_IF_VERSION]: version });
+		return true;
+	} finally {
+		store.unlock(key);
+	}
+}
+
+async function cancelOrphanedWills(clientId: string) {
+	const wills = databases.system?.hdb_session_will as any;
+	if (!clientId || !processIncarnation || !wills || Atomics.load(replayState(), 0)) return;
+	// The scalar legacy key and this client's [id, incarnation] keys are contiguous.
+	for (const id of wills.primaryStore.getKeys({ start: clientId, end: [clientId, MAXIMUM_KEY] })) {
+		if ((Array.isArray(id) ? id[0] : id) !== clientId) continue;
+		await settleOrphan(id, false);
+	}
+}
+
 onStartup(() => {
 	if (getWorkerIndex() !== 0) return;
 	let stopping = false;
@@ -124,146 +174,60 @@ onStartup(() => {
 	});
 	(async () => {
 		await whenComponentsLoaded;
-		await new Promise((resolve) => setTimeout(resolve, 2000));
-		if (!stopping) await replayOrphanedWills(() => stopping);
+		await delay(2000);
+		if (!stopping && (await replayOrphanedWills(() => stopping))) Atomics.store(replayState(), 0, 1);
 	})()
-		.catch((error) => warn('MQTT will replay failed', error))
+		.catch((error) => warn('MQTT will recovery failed', error))
 		.finally(unregister);
 });
 
-/**
- * Publishes the wills a previous process left behind, except one whose client has connected again since, here
- * or on a peer: that one is deleted unpublished. The running process's rows belong to live connections, which
- * settle their own (server/DESIGN.md, "The boot replay").
- */
-export async function replayOrphanedWills(stopping: () => boolean = () => false): Promise<void> {
-	// without an incarnation a live row cannot be told from a dead one
-	if (processIncarnation === undefined) return;
-	if (!(await peersCertify(Date.now(), stopping))) return;
-	for await (const will of getLastWill().search({})) {
-		if (will.processIncarnation === processIncarnation) continue;
-		if (stopping()) return;
-		try {
-			let message;
-			if (!(await isSuperseded(will))) {
-				message = await willMessage(will);
-				if (stopping()) return;
-				// a CONNECT can land while the principal resolves
-				if (message && (await isSuperseded(will))) message = undefined;
-				if (message) await publishMessage(message, message.data, message);
-			}
-			if (!message) trace(`Not publishing the MQTT will left for ${will.id[0]}`);
-			await settleWillRow(will);
-		} catch {
-			// One will's publish/delete failure must not abort replay of the rest; the row stays and
-			// is retried on the next restart.
-			warn('Failed to publish will', will.data);
-		}
-	}
-}
-
-/**
- * A peer still not caught up by then is taken as unreachable: it holds no live connection, so a client whose newer
- * connection was there is disconnected now, and its old will states a true offline.
- */
-const PEER_CATCH_UP_LIMIT_MS = 60_000;
-let peerCheckIntervalMs = ORIGIN_FLOOR_TICK_MS;
-let peerCatchUpLimitMs = PEER_CATCH_UP_LIMIT_MS;
-/** Test-only: how often the replay re-reads peers' floors, and how long it waits for them. */
-export function setWillReplayPeerWaitForTests(intervalMs = ORIGIN_FLOOR_TICK_MS, limitMs = PEER_CATCH_UP_LIMIT_MS) {
-	peerCheckIntervalMs = intervalMs;
-	peerCatchUpLimitMs = limitMs;
-}
-
-/**
- * Waits until every peer whose replication carries a certified floor for the system database has advanced it past
- * both `since` and the floor it had when the wait began (a floor from before this process could pass `since` on a
- * clock that leads), so the claims of any connection a peer accepted before then are here. A peer that carries no
- * floor cannot certify and is not waited for. False once `stopping` turns true.
- */
-async function peersCertify(since: number, stopping: () => boolean): Promise<boolean> {
-	const claims = getWillClaim();
-	const readFloors = () => {
-		try {
-			return certifiedPeerFloors(claims.auditStore, claims.dbisDB);
-		} catch (error) {
-			trace('MQTT will replay cannot read replication floors', error);
-			return new Map<string, number>();
-		}
-	};
-	const initial = readFloors();
-	const deadline = Date.now() + peerCatchUpLimitMs;
-	for (;;) {
+export async function replayOrphanedWills(stopping = () => false) {
+	if (!processIncarnation) return false;
+	const clustered = listReplicationPeers().length > 0;
+	let dropped = 0;
+	let complete = true;
+	for await (const row of getLastWill().search({})) {
 		if (stopping()) return false;
-		const floors = readFloors();
-		const caughtUp = (name: string) => {
-			const floor = floors.get(name);
-			return floor === undefined || (floor >= since && !(initial.get(name) >= floor));
-		};
-		const behind = (server.nodes ?? []).map(({ name }) => name).filter((name) => !caughtUp(name));
-		if (behind.length === 0) return true;
-		if (Date.now() >= deadline) {
-			warn(`MQTT will replay proceeds without ${behind.join(', ')} catching up`);
-			return true;
+		if (row.processIncarnation === processIncarnation) continue;
+		try {
+			if ((await settleOrphan(row.id, !clustered, stopping)) && clustered) dropped++;
+		} catch (error) {
+			complete = false;
+			warn('Failed to recover an MQTT will', error);
 		}
-		await new Promise((resolve) => setTimeout(resolve, peerCheckIntervalMs).unref?.());
 	}
+	if (dropped) warn(`Dropped ${dropped} leftover MQTT will(s) after restart on a node with replication peers`);
+	return complete;
 }
 
-/** Whether a connection of the will's client id began after the will's own, on this node or a peer. */
-async function isSuperseded(will: any): Promise<boolean> {
-	const [clientId, incarnation] = will.id;
-	if (!clientId) return false;
-	for await (const claim of getWillClaim().search([{ attribute: 'clientId', value: clientId }], {})) {
-		if (claim.id[1] === incarnation) continue;
-		// a row written before connections were claimed is older than every claim
-		if (will.connectedAt === undefined || claim.connectedAt > will.connectedAt) return true;
-	}
-	return false;
-}
-
-/** Deletes the will row and marks its connection's claim ended, in one transaction. */
-async function settleWillRow(will: { id: [string, string]; connectedAt?: number }) {
-	const context: any = {};
-	await transaction(context, async () => {
-		await getLastWill().delete(will.id, context);
-		// a row written before connections were claimed has no claim
-		if (will.id[0] && will.connectedAt !== undefined) await endClaim(will.id, will.connectedAt, context);
-	});
-}
-
-function endClaim(id: [string, string], connectedAt: number, context: any) {
-	context.expiresAt = Date.now() + ENDED_CLAIM_LIFETIME_MS;
-	return getWillClaim().put({ id, clientId: id[0], connectedAt, ended: true }, context);
-}
-
-export async function replayLastWill(will: any): Promise<void> {
-	const message = await willMessage(will);
-	if (message) await publishMessage(message, message.data, message);
-	await settleWillRow(will);
-}
-
-/** The will as the message to publish, under the principal it publishes as; undefined when it must be dropped. */
-async function willMessage(will: any): Promise<any> {
+export async function replayLastWill(
+	will: any,
+	version = getLastWill().primaryStore.getEntry(will.id)?.version,
+	stopping?: () => boolean
+): Promise<void> {
+	if (version === undefined || stopping?.()) return;
 	const data = will.data;
 	const message = { ...will };
 	if (message.user?._scopedToken) {
 		// A scoped token's username is attribution only; never rehydrate it by name (that could
 		// substitute a real principal). The will carries the token's own downgraded role.
-		if (!isWillFromExpiredScopedToken(message)) return message;
-		warn('Dropping will from an expired scoped token', data);
+		if (!isWillFromExpiredScopedToken(message)) {
+			await publishMessage(message, data, message);
+		} else warn('Dropping will from an expired scoped token');
 	} else if (isPastBearerExpiry(message.user)) {
-		warn('Dropping will from an expired bearer token', data);
+		warn('Dropping will from an expired bearer token');
 	} else if (isLocalPrincipal(message.user)) {
 		message.user = localPrincipal();
-		return message;
+		await publishMessage(message, data, message);
 	} else {
 		const persistedUser = message.user;
 		if (persistedUser?.username) message.user = await (server as any).getUser(persistedUser.username);
-		// the lookup can outlast a bearer token
-		if (!isPastBearerExpiry(persistedUser)) return message;
-		warn('Dropping will from an expired bearer token', data);
+		// The lookup can outlast the bearer or the worker.
+		if (stopping?.()) return;
+		if (isPastBearerExpiry(persistedUser)) warn('Dropping will from an expired bearer token');
+		else await publishMessage(message, data, message);
 	}
+	await getLastWill().delete(will.id, { [DELETE_IF_VERSION]: version });
 }
 
 /**
@@ -336,11 +300,9 @@ export async function getSession({
 		session = new SubscriptionsSession(sessionId, user);
 	}
 	if (will) {
+		will.processIncarnation = processIncarnation;
 		// keyed by connection, so a connection that is closing can never publish or delete a newer one's will
 		will.id = [sessionId, session.incarnation];
-		// the boot replay leaves the running process's rows to their own connections
-		will.processIncarnation = processIncarnation;
-		will.connectedAt = Date.now();
 		// A scoped-token bearer's will must carry the token's own role and expiry: its username is
 		// attribution only and cannot be rehydrated from hdb_user at replay time. Persist only the
 		// durable permission fields — not the runtime-only _expandedOperations Set, which is rebuilt
@@ -365,18 +327,15 @@ export async function getSession({
 		// mqtt.ts send CONNACK). Otherwise a client that connects and then disconnects abruptly
 		// (no DISCONNECT packet) can race ahead of this write: SubscriptionsSession.disconnect()
 		// reads this same record back to publish the will, finds nothing, and silently drops it.
-		// declared outside the transaction: LMDB cannot read a table opened after the transaction's snapshot
-		if (sessionId) getWillClaim();
-		// a live connection's claim never expires
-		const context: any = { expiresAt: -1 };
-		await transaction(context, async () => {
-			await getLastWill().put(will, context);
-			if (sessionId) await claimConnection(session, will.connectedAt, context);
-		});
+		await getLastWill().put(will);
 		session.willId = will.id;
-	} else if (sessionId && (await hasClaims(sessionId))) {
-		// an older connection's will a crash left behind must not outlive this connection
-		await claimConnection(session, Date.now(), { expiresAt: -1 });
+		session.willDelayMs = (will.properties?.willDelayInterval ?? 0) * 1000;
+	}
+	try {
+		await cancelOrphanedWills(sessionId);
+	} catch (error) {
+		if (session.willId) await getLastWill().delete(session.willId, {});
+		throw error;
 	}
 	if (keepalive) {
 		// keep alive is the interval in seconds that the client will send a ping to the server
@@ -386,16 +345,6 @@ export async function getSession({
 		session.receivedPacket(); // start the keepalive timer
 	}
 	return session;
-}
-function claimConnection(session: SubscriptionsSession, connectedAt: number, context: any) {
-	session.claimId = [session.sessionId, session.incarnation];
-	session.connectedAt = connectedAt;
-	return getWillClaim().put({ id: session.claimId, clientId: session.sessionId, connectedAt }, context);
-}
-
-async function hasClaims(clientId: string): Promise<boolean> {
-	for await (const _claim of getWillClaim().search([{ attribute: 'clientId', value: clientId }], {})) return true;
-	return false;
 }
 /**
  * Every subscription's delivery loop on this thread draws on one budget per event turn, so a fan-out to many
@@ -649,9 +598,7 @@ class SubscriptionsSession {
 	terminated = false;
 	incarnation = randomBytes(8).toString('hex');
 	willId: [string, string] | undefined;
-	/** Set once this connection's claim is written; its settle marks the claim ended. */
-	claimId: [string, string] | undefined;
-	connectedAt: number | undefined;
+	willDelayMs: number;
 	/** Closes the transport; mqtt.ts supplies it, and sends a v5 DISCONNECT carrying `error` first. */
 	closeConnection?: (error?: Error) => void;
 	/** Hold the packets sent until released, to write them together; mqtt.ts supplies them for a Node socket. */
@@ -1140,11 +1087,9 @@ class SubscriptionsSession {
 			this.keepaliveTimer = undefined;
 		}
 		const willId = this.willId;
-		const claimId = this.claimId;
 		this.willId = undefined;
-		this.claimId = undefined;
-		if (willId || claimId) {
-			this.settleWill(willId, claimId, !clientTerminated).catch((error) => {
+		if (willId) {
+			this.settleWill(willId, !clientTerminated).catch((error) => {
 				warn(`Error publishing MQTT will for ${this.sessionId}`, error);
 			});
 		}
@@ -1155,26 +1100,27 @@ class SubscriptionsSession {
 		this.subscriptions = [];
 	}
 	/** The will row is session bookkeeping on contexts of its own; only the publish runs as the session (server/DESIGN.md). */
-	async settleWill(willId: [string, string] | undefined, claimId: [string, string] | undefined, publish: boolean) {
+	async settleWill(willId: [string, string], publish: boolean) {
 		try {
-			if (publish && willId) {
-				const will = await getLastWill().get(willId, {});
-				if (will && !isWillFromExpiredScopedToken(will) && !isPastBearerExpiry(will.user)) {
-					const context = this.createContext();
-					// A scoped will authorizes under its own embedded role, never the disconnecting
-					// session's user (which may be a later same-clientId reconnect).
-					if (will.user?._scopedToken) context.user = will.user;
-					else if (isLocalPrincipal(will.user)) context.user = localPrincipal();
-					await publishMessage(will, will.data, context);
-				}
-			}
+			if (publish) await this.publishWill(willId);
 		} finally {
-			const context: any = {};
-			await transaction(context, async () => {
-				if (willId) await getLastWill().delete(willId, context);
-				if (claimId) await endClaim(claimId, this.connectedAt, context);
-			});
+			await getLastWill().delete(willId, {});
 		}
+	}
+	async publishWill(willId: [string, string], committed?: Map<string, number>, signal?: AbortSignal) {
+		const will = await getLastWill().get(willId, {});
+		if (will && !isWillFromExpiredScopedToken(will) && !isPastBearerExpiry(will.user)) {
+			const context = this.createContext();
+			if (signal) context.signal = signal;
+			// A scoped will authorizes under its own embedded role, never the disconnecting
+			// session's user (which may be a later same-clientId reconnect).
+			if (will.user?._scopedToken) context.user = will.user;
+			else if (isLocalPrincipal(will.user)) context.user = localPrincipal();
+			await publishMessage(will, will.data, context, committed);
+		}
+	}
+	deleteShutdownWill(willId: [string, string]) {
+		return getLastWill().delete(willId, {});
 	}
 	receivedPacket() {
 		if (this.keepalive) {
@@ -1190,7 +1136,7 @@ class SubscriptionsSession {
 		}
 	}
 }
-async function publishMessage(message: any, data: any, context: any) {
+async function publishMessage(message: any, data: any, context: any, committed?: Map<string, number>) {
 	const { topic, retain } = message;
 	message = { ...message, data, async: true };
 	context.authorize = true;
@@ -1211,7 +1157,10 @@ async function publishMessage(message: any, data: any, context: any) {
 
 	const resource = entry.Resource;
 
-	return transaction(context, () => {
+	return transaction(context, (transaction) => {
+		if (committed)
+			(transaction as import('../resources/DatabaseTransaction.ts').DatabaseTransaction).committedReplicationPositions =
+				committed;
 		return retain
 			? data === undefined
 				? resource.delete(target, context)

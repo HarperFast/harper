@@ -89,7 +89,7 @@ export async function acquireMembershipFence(timeoutMs = MEMBERSHIP_DRAIN_TIMEOU
  * replication, so it answers before any plugin has loaded. Routes come from the configuration this
  * process started with: `set_configuration` writes the file and takes effect at the next restart.
  */
-function listReplicationPeers({ routesOnly = false }: { routesOnly?: boolean } = {}): string[] {
+export function listReplicationPeers({ routesOnly = false }: { routesOnly?: boolean } = {}): string[] {
 	const peers: string[] = [];
 	if (!routesOnly) {
 		const thisNode = getThisNodeName();

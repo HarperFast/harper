@@ -28,8 +28,7 @@ import { waitForRouteReady } from '../apiTests/utils/lifecycle.mjs';
 
 const FIXTURE_PATH = resolve(import.meta.dirname, 'will-authorization');
 const CONFIG = { threads: { count: 2 }, mqtt: { requireAuthentication: false } };
-// mqtt.js's WebSocket transport doesn't complete CONNACK on Bun, the same skip the sibling suites carry
-const skipSuite = process.env.HARPER_RUNTIME === 'bun' || process.platform === 'win32';
+const skipSuite = process.platform === 'win32';
 // worker 0 replays stored wills 2 s after its components load
 const REPLAY_DELAY_MS = 2_000;
 
@@ -108,8 +107,7 @@ suite('MQTT will replay after a crash (harper#3034, harper#4427)', { skip: skipS
 	}
 
 	function useURL() {
-		const httpURL = ctx.harper.httpURL;
-		mqttURL = `${httpURL.replace(/^https?/, httpURL.startsWith('https') ? 'wss' : 'ws')}/mqtt`;
+		mqttURL = `mqtt://${ctx.harper.hostname}:1883`;
 	}
 
 	before(async () => {

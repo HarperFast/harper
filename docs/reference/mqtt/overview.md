@@ -99,11 +99,15 @@ Durable subscriptions with QoS 1 or 2 explicitly include superseded record versi
 
 <VersionBadge version="v4.3.0" />
 
-Harper supports the MQTT Last Will and Testament feature. If a client disconnects unexpectedly, the broker publishes the configured will message on its behalf. Will messages are persisted in the `hdb_session_will` system table at CONNECT time, so they survive a broker restart and fire reliably on unexpected disconnect.
+Harper supports the MQTT Last Will and Testament feature. If a client disconnects unexpectedly, the broker publishes the configured will message on its behalf. At CONNECT, Harper saves the will in the node-local `hdb_session_will` system table.
 
 As of v5.4.0, each connection's will is kept separately, so a connection that closes after a newer one with the same client ID has connected publishes only its own will. When the newer connection takes a durable session over, the older connection is closed and publishes its will then, as MQTT v5 specifies.
 
-When Harper starts after a crash, or after a shutdown that left wills unpublished, it publishes those wills about two seconds after its components load. A will whose client has connected again since, to this node or another node in the cluster, is discarded instead, since the client is no longer gone, and the will of the client's new connection is kept. Connections are recorded in the replicated `hdb_session_will_claim` system table, and an ended connection's record is kept for seven days. In a cluster, the restarting node first waits, for up to a minute, until it has received each peer's writes from before the replay began, so a reconnection to a peer is seen before any will is published.
+During a graceful stop or restart, Harper publishes connected clients' wills before it closes their sockets. It honors a Will Delay Interval that fits within the shutdown window and starts publication immediately for a longer delay. Harper waits up to five seconds for the publications and peer confirmations, subject to the remaining shutdown time. If this wait times out, Harper logs a warning and closes the connections. A peer can then receive a delayed will after the client has reconnected.
+
+After a process crash, a node with configured replication peers discards leftover wills and logs how many it discarded. This protects clients that have reconnected to another node. A device that went offline when its node crashed can consequently go offline without a will. A standalone node recovers a previous process's wills after components load. A client that reconnects before its old will is recovered cancels it, including when the new connection has no will. Connections in the running process keep their own wills.
+
+Existing will rows without a process identifier, including older rows keyed only by client ID, follow the same crash-recovery rules on upgrade.
 
 ## Content Negotiation
 
@@ -174,7 +178,7 @@ Available events:
 | Last Will                                     | ✅                                                           |
 | MQTT V5 Subscribe retain handling             | ✅ (added v4.3.0)                                            |
 | MQTT V5 User properties                       | Not supported                                                |
-| MQTT V5 Will properties                       | Not supported                                                |
+| MQTT V5 Will properties                       | Will Delay Interval during graceful shutdown                 |
 | MQTT V5 Connection properties                 | Not supported                                                |
 | MQTT V5 Connection acknowledgement properties | Not supported                                                |
 | MQTT V5 Publish properties                    | Not supported                                                |

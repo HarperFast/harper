@@ -23,6 +23,9 @@ import { loggerWithTag } from '../utility/logging/logger.ts';
 import { forComponent as loggerForComponent } from '../utility/logging/harper_logger.ts';
 import { EventEmitter } from 'node:events';
 import { verifyCertificate } from '../security/certificateVerification/index.ts';
+import { setTimeout as delay } from 'node:timers/promises';
+import { registeredReplicationConfirmation } from '../resources/DatabaseTransaction.ts';
+import { listReplicationPeers } from './replicationMembership.ts';
 import { registerShutdownDrain } from '../components/shutdownDrain.ts';
 import { onStartup } from '../utility/lifecycle.ts';
 import { toCloseReason } from './serverHelpers/webSocketCloseReason.ts';
@@ -302,7 +305,15 @@ function boundedReasonString(message: unknown): string {
  * Every live MQTT connection on this worker, so a shutdown can announce itself: a bare socket close
  * is indistinguishable to the client from a network failure.
  */
-const liveConnections = new Set<{ mqttOptions: { protocolVersion: number }; send: (data: any) => void; socket: any }>();
+interface MqttConnection {
+	mqttOptions: { protocolVersion: number };
+	send: (data: any) => void;
+	socket: any;
+	session?: DurableSubscriptionsSession;
+	publishing?: Set<Promise<unknown>>;
+}
+const liveConnections = new Set<MqttConnection>();
+let draining = false;
 /** Settles once every CONNECT so far for each client id on this thread has finished or given up its turn. */
 const connecting = new Map<string, Promise<void>>();
 /**
@@ -369,8 +380,64 @@ function beforeDeadline<T>(promise: Promise<T>, deadline: number, protocolVersio
 let shutdownDisconnectRegistered = false;
 
 /** v3.1.1 has no server-to-client DISCONNECT, so those connections are only closed. */
-export function disconnectClientsForShutdown() {
+export async function disconnectClientsForShutdown(deadlineMs = Date.now() + 5000, signal?: AbortSignal) {
+	draining = true;
 	if (liveConnections.size === 0) return;
+	const deadline = Math.min(deadlineMs, Date.now() + 5000);
+	const committed = new Map<string, number>();
+	const settled: { session: DurableSubscriptionsSession; id: [string, string] }[] = [];
+	let closed = false;
+	const stop = new AbortController();
+	const abort = () => stop.abort();
+	signal?.addEventListener('abort', abort, { once: true });
+	const timer = setTimeout(abort, Math.max(0, deadline - Date.now()));
+	if (signal?.aborted) abort();
+	const wills = Array.from(liveConnections).filter((connection) => connection.session?.willId);
+	try {
+		const publications = wills.map(async (connection) => {
+			const session = connection.session;
+			if (session.willDelayMs > 0 && Date.now() + session.willDelayMs < deadline)
+				await delay(session.willDelayMs, undefined, { signal: stop.signal });
+			if (connection.publishing?.size) await Promise.allSettled(connection.publishing);
+			const id = session.willId;
+			if (!id || closed) return;
+			session.willId = undefined;
+			try {
+				await session.publishWill(id, committed, stop.signal);
+			} finally {
+				if (closed) await session.deleteShutdownWill(id);
+				else settled.push({ session, id });
+			}
+		});
+		const confirm = async () => {
+			for (const result of await Promise.allSettled(publications))
+				if (result.status === 'rejected' && !stop.signal.aborted)
+					mqttLog.warn('MQTT shutdown will failed', result.reason);
+			if (!committed.size || closed) return;
+			const peers = listReplicationPeers();
+			if (!peers.length) return;
+			const confirmReplication = registeredReplicationConfirmation();
+			if (!confirmReplication) throw new Error('No replication confirmation available for an MQTT will');
+			await Promise.all(
+				Array.from(committed, ([database, position]) => confirmReplication(database, position, peers.length))
+			);
+		};
+		await Promise.race([
+			confirm(),
+			new Promise<void>((resolve) => {
+				if (stop.signal.aborted) resolve();
+				else stop.signal.addEventListener('abort', () => resolve(), { once: true });
+			}),
+		]);
+		if (stop.signal.aborted && wills.length)
+			mqttLog.warn('MQTT shutdown timed out waiting for will publication and replication');
+	} catch (error) {
+		mqttLog.warn('Could not confirm MQTT shutdown wills', error);
+	} finally {
+		closed = true;
+		clearTimeout(timer);
+		signal?.removeEventListener('abort', abort);
+	}
 	const disconnectPacket = generate({ cmd: 'disconnect', reasonCode: SERVER_SHUTTING_DOWN } as any, {
 		protocolVersion: 5,
 	});
@@ -388,15 +455,15 @@ export function disconnectClientsForShutdown() {
 		}
 	}
 	liveConnections.clear();
+	await Promise.all(settled.map(({ session, id }) => session.deleteShutdownWill(id)));
 }
 
 function registerShutdownDisconnect() {
 	if (shutdownDisconnectRegistered) return;
 	shutdownDisconnectRegistered = true;
 	registerShutdownDrain({
-		// Notifying clients is bounded and synchronous; it must never extend the shutdown deadline.
-		hasWork: () => false,
-		drain: async () => disconnectClientsForShutdown(),
+		hasWork: () => Array.from(liveConnections).some((connection) => Boolean(connection.session?.willId)),
+		drain: disconnectClientsForShutdown,
 	});
 }
 
@@ -513,7 +580,12 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	let aborted = false;
 	numberOfConnections++;
 	const mqttOptions = { protocolVersion: 4 };
-	const connection = { mqttOptions, send, socket };
+	if (draining) {
+		closeSocket(socket);
+		numberOfConnections--;
+		return { onMessage() {}, onClose() {} };
+	}
+	const connection: MqttConnection = { mqttOptions, send, socket };
 	liveConnections.add(connection);
 	let session: DurableSubscriptionsSession;
 	function closeConnection(error?: Error) {
@@ -746,6 +818,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 			else socket?.terminate();
 			return;
 		}
+		if (draining && command !== 'disconnect') return;
 		const topic = (packet as any).topic;
 		const slashIndex = topic?.indexOf('/', 1);
 		const generalTopic = slashIndex > 0 ? topic.slice(0, slashIndex) : topic;
@@ -869,6 +942,11 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 							})() as any;
 							session = await session;
 							if (!session) return;
+							if (draining) {
+								session.disconnect(true);
+								return;
+							}
+							connection.session = session;
 							session.closeConnection = closeConnection;
 							session.userProvenance = userProvenance;
 							if (send.hold) {
@@ -987,11 +1065,15 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 					return;
 				}
 				case 'publish': {
-					const acknowledgement =
-						packet.qos === 2
-							? await session.receiveExactlyOnce(packet.messageId, () => publish(packet))
-							: await publish(packet);
-					if (acknowledgement) generateAndSendPacket(acknowledgement, packet.topic);
+					const publication =
+						packet.qos === 2 ? session.receiveExactlyOnce(packet.messageId, () => publish(packet)) : publish(packet);
+					if (session.willId) (connection.publishing ??= new Set()).add(publication);
+					try {
+						const acknowledgement = await publication;
+						if (acknowledgement) generateAndSendPacket(acknowledgement, packet.topic);
+					} finally {
+						connection.publishing?.delete(publication);
+					}
 					break;
 				}
 				case 'pubrec': {
