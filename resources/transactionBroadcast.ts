@@ -58,7 +58,7 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 	const generationId = table.auditStore?.databaseGeneration?.id ?? null;
 	const current = currentHandles.get(path);
 	const replaced = current !== undefined && table.auditStore?.[HANDLE_TOKEN] !== current.token;
-	if (replaced || table.auditStore?.rootStore?.status === 'closed') {
+	if (replaced || storeStatus(table.auditStore) === 'closed') {
 		if (options?.scope === 'full-database') return;
 		throw replaced && generationChanged(generationId, current.generationId, current.tracksGeneration)
 			? new DatabaseGenerationChangedError()
@@ -72,7 +72,7 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 		startBound = (options.crossThreads === false ? threadStartBound : localStartBound)(table.primaryStore.rootStore);
 	} else if (options?.reportProgress && table.auditStore && !startTime) {
 		// a read during a close flush arms a read-txn reset that throws on the next tick
-		if (table.auditStore.rootStore?.status === 'closing') throw closingError(table.auditStore, path);
+		if (storeStatus(table.auditStore) === 'closing') throw closingError(table.auditStore, path);
 		committedThrough = newestCommittedKey(table.auditStore);
 	}
 	if (options?.crossThreads === false) {
@@ -91,8 +91,7 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 			if (auditStore.reusableIterable) auditStore.subscriptionLogRange = auditStore.getRange({ peekAhead: true });
 			// LMDB passes read from lastTxnTime, which no pass advanced while nothing was subscribed
 			else if (committedThrough !== undefined) databaseSubscriptions.lastTxnTime = committedThrough;
-			else if (auditStore.rootStore?.status !== 'closing' && auditStore.rootStore?.status !== 'closed')
-				databaseSubscriptions.lastTxnTime = newestCommittedKey(auditStore);
+			else if (!storeClosing(auditStore)) databaseSubscriptions.lastTxnTime = newestCommittedKey(auditStore);
 		} else if (!databaseSubscriptions.passYielded && !databaseSubscriptions.dispatching) {
 			notifyFromTransactionData(
 				databaseSubscriptions,
@@ -102,7 +101,6 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 			);
 		}
 		if (!auditStore.hasSubscriptionCommitListener) {
-			auditStore.hasSubscriptionCommitListener = true;
 			// Coalesce 'committed' bursts: instead of iterating the audit log synchronously inside the
 			// commit microtask (which pegs the event loop during replication backlog catch-up), defer
 			// to setImmediate. Multiple commits within the same turn collapse into one notify pass.
@@ -120,6 +118,7 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 				databaseSubscriptions.notifyScheduled = true;
 				setImmediate(() => notifyFromTransactionData(databaseSubscriptions, auditStore.subscriptionLogRange, true));
 			});
+			auditStore.hasSubscriptionCommitListener = true;
 		}
 	}
 	databaseSubscriptions.auditStore = table.auditStore;
@@ -526,7 +525,8 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 		subscriptions.passYielded = false;
 		if (allowYield) subscriptions.notifyScheduled = false;
 		// the last subscriber can end between a commit scheduling this pass and the pass running
-		if (subscriptions.auditStore?.nextTransaction) wakeCommitWaiters(subscriptions.auditStore);
+		if (!subscriptions.sameThread && subscriptions.auditStore?.nextTransaction)
+			wakeCommitWaiters(subscriptions.auditStore);
 		return;
 	}
 	const auditStore = subscriptions.auditStore;
@@ -807,27 +807,31 @@ function nextTransaction(auditStore) {
 	auditStore.nextTransaction.resolve = nextResolve;
 }
 
-/** A standalone legacy LMDB audit root has no `rootStore`; reading a closing store throws. */
+/** A standalone legacy LMDB audit root has no `rootStore`. */
+function storeStatus(auditStore): string | undefined {
+	return auditStore && (auditStore.rootStore ?? auditStore).status;
+}
+
 function storeClosing(auditStore): boolean {
-	const status = (auditStore.rootStore ?? auditStore).status;
+	const status = storeStatus(auditStore);
 	return status === 'closing' || status === 'closed';
 }
 
-/**
- * Wakes `whenNextTransaction()` waiters for a commit, after dropping this thread's cached LMDB read snapshot so the
- * reads they begin see it: lmdb-js resets that snapshot after another thread's commit only on a timer, which the next
- * notification in the same dispatch can beat. This can run from a native callback, so the wake survives a failed reset.
- */
+/** Every `nextTransaction` rotation for a commit goes through here; see resources/DESIGN.md. */
 function wakeCommitWaiters(auditStore) {
-	try {
-		if (auditStore.resetReadTxn && !storeClosing(auditStore)) auditStore.resetReadTxn();
-	} finally {
-		nextTransaction(auditStore);
+	if (auditStore.resetReadTxn && !storeClosing(auditStore)) {
+		// runs from a native callback or a scheduled pass, neither of which may stop before the wake
+		try {
+			auditStore.resetReadTxn();
+		} catch (error) {
+			warn('Could not reset the read snapshot before waking commit waiters', error);
+		}
 	}
+	nextTransaction(auditStore);
 }
 
 export function whenNextTransaction(auditStore) {
-	// keyed on the listener, not the promise: a same-thread pass creates the promise without the cross-thread listener
+	// a same-thread pass can create the promise without this listener
 	if (!auditStore.hasSubscriptionCommitListener)
 		addSubscription(
 			{

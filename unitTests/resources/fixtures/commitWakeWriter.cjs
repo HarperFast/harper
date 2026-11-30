@@ -37,7 +37,14 @@ async function handle(message) {
 		return { armed: database };
 	}
 	const { id, settled } = message;
-	if (settled) pending = { database, settled, notifications: message.notifications, done: false };
+	// a notification counted before this request (a late setup commit) cannot stand in for this commit's own
+	if (settled)
+		pending = {
+			database,
+			settled,
+			notifications: Math.max(message.notifications, notifications.get(database) + 1),
+			done: false,
+		};
 	try {
 		await Records.put(id, { name: `commit ${id}` });
 	} catch (error) {

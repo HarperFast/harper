@@ -95,7 +95,6 @@ describe('whenNextTransaction wakes for another thread’s commit', function () 
 		await request({ arm: true, database }, 'armed');
 		worker.postMessage({ database, id: 1 });
 		const seen = await Promise.race([secondWakeScan, workerFailure]);
-		// without a stale snapshot to start from, this proves nothing
 		if (isLMDB) assert.ok(staleBeforeSecondWake, 'the snapshot renewed after commit 1 does not show commit 2');
 		assert.deepEqual(seen, [2]);
 	});
