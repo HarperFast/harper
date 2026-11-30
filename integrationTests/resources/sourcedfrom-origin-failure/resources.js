@@ -12,7 +12,6 @@ for (const Table of [OriginCache, HangingOriginCache]) {
 		return acquired;
 	};
 }
-// a burst's first source call waits until the rest of the burst is parked on the record lock
 async function holdFirstCall(id) {
 	if (!id.startsWith('burst-') || held.has(id)) return;
 	held.add(id);
