@@ -2210,6 +2210,7 @@ type SubscriberState = {
 	reloadPending: boolean;
 	reportingProgress: boolean;
 	resendsReloadInBand: boolean;
+	endsAtReload: boolean;
 };
 
 type ProgressState = {
@@ -10631,6 +10632,10 @@ export function makeTable(options): TableResourceClass {
 				TableResource.assertSchemaMutable('enable auditing for a subscription');
 				table({ table: tableName, database: databaseName, schemaDefined, attributes, audit: true });
 			}
+			const inBand = (request as any)[RESENDS_RELOAD_IN_BAND] === true;
+			// a record's re-send cannot report that the copy removed it, and a string prefix's reads none of its
+			// string-path descendants (harper#3481), so those end at a reload, on LMDB too
+			const resendCoversScope = (request.isCollection ?? thisId == null) && typeof thisId !== 'string';
 			const state: SubscriberState = {
 				subscription: undefined,
 				thisId,
@@ -10645,12 +10650,8 @@ export function makeTable(options): TableResourceClass {
 				reloadResnapshotPending: false,
 				reloadPending: false,
 				reportingProgress: false,
-				// a record's re-send cannot report that the copy removed it, and a string prefix's reads none of its
-				// string-path descendants (harper#3481), so those still end at a reload
-				resendsReloadInBand:
-					(request as any)[RESENDS_RELOAD_IN_BAND] === true &&
-					(request.isCollection ?? thisId == null) &&
-					typeof thisId !== 'string',
+				resendsReloadInBand: inBand && resendCoversScope,
+				endsAtReload: inBand && !resendCoversScope,
 			};
 			const { getFullRecord, includeSuperseded } = state;
 			const resnapshotsReload = !request.rawEvents && databaseName !== 'system';
@@ -13167,7 +13168,7 @@ export function makeTable(options): TableResourceClass {
 			if (isLockControlType(auditRecord.type)) return;
 			if (auditRecord.type === 'reload' && !state.rawEvents && databaseName !== 'system') {
 				// back-filled rows have no history, so a progress certificate cannot pass the marker
-				if (state.reportingProgress && !state.resendsReloadInBand)
+				if ((state.reportingProgress && !state.resendsReloadInBand) || state.endsAtReload)
 					return void this.close(new ResumeHistoryUnavailableError(RELOAD_REFUSAL));
 				fenceReload(state, txnLogKey);
 				if (state.pendingRealTimeQueue) return void (state.reloadPending = true);
@@ -13571,11 +13572,6 @@ export function makeTable(options): TableResourceClass {
 				if (!(await sendCurrentScope(state))) return;
 			}
 		} catch (error) {
-			if (state.resendsReloadInBand) {
-				// an event stream sends its client what the subscription closes with, and a fault's message is the server's
-				logger.error?.(`Error re-sending ${tableName} after a reload:`, error);
-				error = new ServerError(RESEND_FAILURE);
-			}
 			// left open, it would stay past rows it never received
 			failSubscription(subscription, error);
 		} finally {
@@ -13586,8 +13582,16 @@ export function makeTable(options): TableResourceClass {
 		}
 	}
 	async function sendCurrentScope(state: SubscriberState): Promise<boolean> {
-		for await (const record of currentScopeRecords(state)) {
-			if (!sendSubscriptionEvent(state, record)) return false;
+		try {
+			for await (const record of currentScopeRecords(state)) {
+				if (!sendSubscriptionEvent(state, record)) return false;
+			}
+		} catch (error) {
+			if (!state.resendsReloadInBand) throw error;
+			// An event stream sends its client what the subscription closes with, and a fault's message is the
+			// server's. The client's position is void either way: the records it was owed did not all arrive.
+			logger.error?.(`Error re-sending ${tableName} after a reload:`, error);
+			throw new ResumeHistoryUnavailableError(RESEND_FAILURE);
 		}
 		return isSubscriptionActive(state.subscription);
 	}

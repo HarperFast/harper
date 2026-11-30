@@ -192,6 +192,7 @@ suite(
 
 		test('a bulk copy is re-sent on the open stream, and an id from before it is refused', async () => {
 			const stream = await connect('/ResumeFeed/');
+			await put('removed-by-copy');
 			await put('before-copy');
 			await waitFor(() => frameOf(stream, 'before-copy'), 'a live event');
 			const beforeCopy = await waitFor(() => stream.lastEventId(), 'an event id');
@@ -200,7 +201,7 @@ suite(
 			const response = await fetch(`${restBase}/BaseCopy/`, {
 				method: 'POST',
 				headers: { ...headers, 'Content-Type': 'application/json' },
-				body: JSON.stringify({ ids: copied }),
+				body: JSON.stringify({ ids: copied, remove: ['removed-by-copy'] }),
 			});
 			ok(response.ok, `POST /BaseCopy/ answered ${response.status}`);
 			await put('after-copy');
@@ -225,6 +226,11 @@ suite(
 				strictEqual(refused.status, 410, id);
 				refused.close();
 			}
+			// the stream that replaces it starts from the current records, without the one the copy removed
+			const fresh = await connect('/ResumeFeed/');
+			await waitFor(() => copied.every((value) => frameOf(fresh, value)), "a new stream's current records");
+			ok(!frameOf(fresh, 'removed-by-copy'));
+			fresh.close();
 			stream.close();
 		});
 	}

@@ -481,8 +481,7 @@ describe('a replay that crosses a reload marker', () => {
 	for (const [label, replayed, request, closedWith] of [
 		['a replay', true, {}, /the consumer failed/],
 		['a live subscription', false, {}, /the consumer failed/],
-		// an event stream sends what it closes with to its client
-		['a live in-band progress subscription', false, inBand, /^Error: The current records could not be sent again/],
+		['a live in-band progress subscription', false, inBand, /The current records could not be sent again/],
 	]) {
 		it(`ends ${label} whose re-delivery fails, rather than leaving it open past the marker`, async () => {
 			const T = reloadTable();
@@ -496,6 +495,8 @@ describe('a replay that crosses a reload marker', () => {
 			const subscription = live ?? (await T.subscribe({ startTime, listener }));
 			await waitFor(() => subscription.closed);
 			assert.match(String(subscription.closedWith), closedWith);
+			// a stream reads a 410 as its position gone, and resynchronizes
+			if (request[RESENDS_RELOAD_IN_BAND]) assert.strictEqual(subscription.closedWith.statusCode, 410);
 			if (!replayed) return;
 			const { subscription: resumed, events } = await subscribed(T, { startTime: subscription.startTime });
 			await waitFor(() => delivered(events).includes('back'), { message: saw(events) });
@@ -507,8 +508,7 @@ describe('a replay that crosses a reload marker', () => {
 		['a single record', { id: 'team/back' }],
 		['a string prefix', { id: 'team/', isCollection: true }],
 	]) {
-		it(`ends a live in-band subscription to ${label}, whose re-send cannot cover what the copy changed`, async function () {
-			if (isLMDB) return this.skip(); // LMDB reports no progress, so its subscriptions re-send as before
+		it(`ends a live in-band subscription to ${label}, whose re-send cannot cover what the copy changed`, async () => {
 			const T = reloadTable();
 			await T.put('team/back', { value: 'before' });
 			const { subscription, events } = await subscribed(T, { omitCurrent: true, ...inBand, ...scope });

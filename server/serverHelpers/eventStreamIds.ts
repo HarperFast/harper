@@ -67,21 +67,23 @@ export function tableEventSerializer(
 	let verified = subscription.resumeVerified === undefined;
 	subscription.resumeVerified?.then((resumeVerified: boolean) => (verified = resumeVerified));
 	return (message) => {
-		if (message?.type === 'checkpoint' && message.reloadedAt !== undefined) {
-			// A reload reached the stream. A log key the client holds can be past the marker, so a resume from it
-			// would skip the records sent again; it moves to the marker's own, which a resume refuses. A token
-			// issued before the marker certifies a floor below it, so a resume from that is refused already.
-			if (cursor.holdsToken || cursor.logKeyScope === undefined) return ':\n\n';
-			return serialize({ event: CHECKPOINT_EVENT, data: {}, id: message.reloadedAt + cursor.logKeyScope });
-		}
-		if (message?.type === 'checkpoint' && message.checkpoint) {
-			const id = encodeCheckpointId(message.checkpoint);
-			// too long to come back in a request header, so the client keeps the id it has
-			if (!id) return ':\n\n';
-			// Firefox and WebKit record an id only from a block that has data
-			const frame = serialize({ event: CHECKPOINT_EVENT, data: {}, id });
-			cursor.holdsToken = true;
-			return frame;
+		if (message?.type === 'checkpoint') {
+			if (message.reloadedAt !== undefined) {
+				// A reload reached the stream. A log key the client holds can be past the marker, so a resume from it
+				// would skip the records sent again; it moves to the marker's own, which a resume refuses. A token
+				// issued before the marker certifies a floor below it, so a resume from that is refused already.
+				if (cursor.holdsToken || cursor.logKeyScope === undefined) return ':\n\n';
+				return serialize({ event: CHECKPOINT_EVENT, data: {}, id: message.reloadedAt + cursor.logKeyScope });
+			}
+			if (message.checkpoint) {
+				const id = encodeCheckpointId(message.checkpoint);
+				// too long to come back in a request header, so the client keeps the id it has
+				if (!id) return ':\n\n';
+				// Firefox and WebKit record an id only from a block that has data
+				const frame = serialize({ event: CHECKPOINT_EVENT, data: {}, id });
+				cursor.holdsToken = true;
+				return frame;
+			}
 		}
 		const key = message?.localTime;
 		if (typeof key !== 'number' || message.fromScan || cursor.holdsToken || !verified) return serialize(message);
