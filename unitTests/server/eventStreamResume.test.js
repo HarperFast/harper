@@ -35,12 +35,13 @@ function tableInOwnDatabase() {
 	});
 }
 
-function rest(resources, options = {}) {
+function rest(resources, options = {}, { urlPath = `/event-stream-resume-${sequence++}`, appName = 'app' } = {}) {
 	let handler;
 	handleApplication({
 		resources,
+		appName,
 		options: { getAll: () => ({ webSocket: false, ...options }) },
-		routeFor: () => ({ urlPath: `/event-stream-resume-${sequence++}` }),
+		routeFor: () => ({ urlPath }),
 		server: { http: (listener) => (handler = listener) },
 	});
 	const send = (url, headers = {}) => {
@@ -853,6 +854,31 @@ describe('Table event stream resume (harper#515)', function () {
 
 		it('refuses a value that is not a mode when the REST component starts', () => {
 			assert.throws(() => rest(resources, { eventStreamResume: 'positions' }), /eventStreamResume must be one of/);
+		});
+
+		it('takes the mode for a route from whichever application sets it, in either order', async () => {
+			const T = tableInOwnDatabase();
+			const path = servedBoth(T);
+			for (const order of [
+				[{}, { eventStreamResume: 'position' }],
+				[{ eventStreamResume: 'position' }, {}],
+			]) {
+				const urlPath = `/shared-route-${++sequence}`;
+				// the route's handler is the first application's
+				const shared = rest(resources, order[0], { urlPath, appName: 'first' });
+				rest(resources, order[1], { urlPath, appName: 'second' });
+				const stream = await connect(shared, path);
+				await T.put(`r${sequence}`, { value: `r${sequence}` });
+				await waitFor(() => stream.frameOf(`r${sequence}`));
+				assert.match(stream.frameOf(`r${sequence}`).id, PORTABLE_ID, JSON.stringify(order));
+				stream.close();
+			}
+			const urlPath = `/shared-route-${++sequence}`;
+			rest(resources, { eventStreamResume: 'position' }, { urlPath, appName: 'first' });
+			assert.throws(
+				() => rest(resources, { eventStreamResume: 'checkpoint' }, { urlPath, appName: 'second' }),
+				/checkpoint in second but position in first/
+			);
 		});
 
 		it('gives every logged event a position from the first one, and never sends a checkpoint', async () => {

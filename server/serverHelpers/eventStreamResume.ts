@@ -12,7 +12,7 @@ import { EVENT_STREAM_CURSOR, parseEventId, type EventStreamCursor } from './eve
  * each event, which any node of the cluster can resume and which misses a write keyed below it (RocksDB; on LMDB
  * both are positions in the issuing node's log).
  */
-type EventStreamResume = 'checkpoint' | 'position';
+export type EventStreamResume = 'checkpoint' | 'position';
 export const EVENT_STREAM_RESUME_MODES: readonly EventStreamResume[] = ['checkpoint', 'position'];
 
 // floors are captured once per tick, so a shorter interval finds nothing new
