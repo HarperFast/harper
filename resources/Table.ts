@@ -15900,8 +15900,8 @@ export function makeTable(options): TableResourceClass {
 			await new Promise<void>((resolve) => {
 				wake = resolve;
 				// only the fill holding the lock releases it; this thread's closed handle never hears of another
-				// thread's release, and its hasLock() throws, so a wait still settles, and a wait that no fill on this
-				// thread settles in time ends at its budget even while the lock is held
+				// thread's release, and its hasLock() throws, so a wait still settles; one no fill here settles in time
+				// ends at its budget
 				const waitUntil =
 					waitStart !== undefined &&
 					!(heldFill?.source === source && heldFill.deadline !== undefined && heldFill.deadline <= waitStart + budget)
@@ -15945,13 +15945,13 @@ export function makeTable(options): TableResourceClass {
 					if (stale) return stale;
 					throw heldFill.failure;
 				}
-				// the fill it waited on shared nothing (another thread's, or a different source's), so a request waits at
-				// most one timeout across its retries
+				// threads share no fill
 				if (waitStart !== undefined && performance.now() - waitStart >= budget) {
 					const error = new ServerError(
 						`Timed out after ${budget / 1000} seconds waiting for the record from its source`,
 						504
 					);
+					annotatedFailures.set(error, { start: waitStart, table: TableResource });
 					appendRecordContext(error, id);
 					const stale = staleOnError(error, context, id, entry?.value, entry?.version, entry?.receivedIdentityRefs);
 					if (stale) return stale;
@@ -15966,13 +15966,9 @@ export function makeTable(options): TableResourceClass {
 			}
 		}
 		// lock acquired — this request will actually load from source
-		const sourceTimeout = sourceTimeouts.get(source) ?? DEFAULT_SOURCE_TIMEOUT;
+		// a full timeout even after a wait, since the waiters that join this fill share its deadline
+		const deadline = sourceTimeouts.get(source) ?? DEFAULT_SOURCE_TIMEOUT;
 		const start = performance.now();
-		// a request that waited on a fill it could not share has only the rest of its budget left
-		const deadline =
-			sourceTimeout && waitingSince !== undefined && waitBudget
-				? Math.min(sourceTimeout, Math.max(waitingSince + waitBudget - start, 1))
-				: sourceTimeout;
 		const fill: SourceFill = { source, deadline: deadline ? start + deadline : undefined };
 		(sourceFills ??= new Map()).set(fillKey, fill);
 		let tenure: ReturnType<typeof setTimeout>;
@@ -16007,7 +16003,7 @@ export function makeTable(options): TableResourceClass {
 							if (fill.outcome || fill.failure || fill.expired) return;
 							fill.expired = true;
 							const error = new ServerError(
-								`Timed out after ${(deadline < sourceTimeout ? waitBudget : deadline) / 1000} seconds waiting for the record from its source`,
+								`Timed out after ${deadline / 1000} seconds waiting for the record from its source`,
 								504
 							);
 							const leaderWaiting = !settled;
