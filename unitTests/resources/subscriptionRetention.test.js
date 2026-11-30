@@ -1,6 +1,6 @@
 const assert = require('node:assert');
 const { fork } = require('node:child_process');
-const { rmSync } = require('node:fs');
+const { rmSync, writeSync } = require('node:fs');
 const path = require('node:path');
 const { ENV_DIR_PATH } = require('../perPidRoot.js');
 
@@ -11,6 +11,7 @@ const { ENV_DIR_PATH } = require('../perPidRoot.js');
 const COUNT = 2000;
 const CEILING_BYTES = 1000;
 const CHILD_TIMEOUT_MS = 60_000;
+const STDERR_TAIL = 64 * 1024;
 
 const heapUsed = () => {
 	global.gc();
@@ -61,39 +62,44 @@ async function measureInThisProcess() {
 	process.send({ collection, record }, () => process.exit(0));
 }
 
-// heapUsed() covers the whole process, and a mocha process is never idle: once a minute the analytics
-// aggregation leaves an unawaited metric write per table in flight, megabytes at a shard's table count. A
-// process doing nothing but this measurement keeps that, and every other suite's work, out of the delta.
+// A heap delta measured in the mocha process includes every other suite's work: unitTests/AGENTS.md, Remedy 3.
 function measureInChildProcess() {
-	const child = fork(__filename, { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
-	let stderr = '';
-	let measured;
-	child.stderr.on('data', (chunk) => (stderr += chunk));
-	child.on('message', (message) => (measured = message));
+	// as a mocha run starts: the child's mocha.init.js gives it a root of its own, and nothing opens the parent's
+	const env = { ...process.env };
+	delete env.ROOTPATH;
 	return new Promise((resolve, reject) => {
-		const timer = setTimeout(() => child.kill('SIGKILL'), CHILD_TIMEOUT_MS);
-		const settle = (error) => {
+		const child = fork(__filename, { env, stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
+		let stderr = '';
+		let measured;
+		let timedOut = false;
+		child.once('error', (error) => {
+			if (child.pid === undefined) reject(error);
+		});
+		child.stderr?.on('data', (chunk) => (stderr = (stderr + chunk).slice(-STDERR_TAIL)));
+		child.on('message', (message) => (measured = message));
+		const timer = setTimeout(() => {
+			timedOut = true;
+			child.kill('SIGKILL');
+		}, CHILD_TIMEOUT_MS);
+		// close, not exit: the report and stderr are complete only once the child's streams close
+		child.once('close', (code, signal) => {
 			clearTimeout(timer);
-			// after the child's own exit, which flushes its storage into this root, and after a kill, which skips that
-			if (child.pid) rmSync(path.join(ENV_DIR_PATH, String(child.pid)), { recursive: true, force: true });
-			if (error) reject(error);
-			else resolve(measured);
-		};
-		child.once('error', settle);
-		child.once('exit', (code, signal) => {
+			try {
+				rmSync(path.join(ENV_DIR_PATH, String(child.pid)), { recursive: true, force: true });
+			} catch {
+				// mocha.init.js's stale-root sweep reclaims it
+			}
 			const reported = Number.isFinite(measured?.collection) && Number.isFinite(measured?.record);
-			settle(
-				code === 0 && reported
-					? undefined
-					: new Error(`retention measurement exited with ${signal ?? code}:\n${stderr}`)
-			);
+			if (code === 0 && reported) return resolve(measured);
+			const ending = timedOut ? `was killed at its ${CHILD_TIMEOUT_MS} ms deadline` : `exited with ${signal ?? code}`;
+			reject(new Error(`retention measurement ${ending}:\n${stderr}`));
 		});
 	});
 }
 
 if (require.main === module) {
 	measureInThisProcess().catch((error) => {
-		process.stderr.write(`${error.stack ?? error}\n`);
+		writeSync(2, `${error.stack ?? error}\n`);
 		process.exit(1);
 	});
 } else {
