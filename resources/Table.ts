@@ -927,14 +927,20 @@ const MAX_OUT_OF_ORDER_AUDIT_DEPTH = 1000;
 // a replay run keeps at most this many log entries from its key scans, all keys together; a log that would pass it at a
 // key is read that far and not used for proof
 const MAX_REPLAY_SCAN_ENTRIES = 100_000;
-// a key evicted this many times in one run is not read again
+// a log's scan at a key that read over REREAD_COUNTED_ENTRIES entries and was evicted this many times in one run is
+// not read again; cheaper scans are re-read freely, so the count stays bounded by the log's size
 const MAX_REPLAY_KEY_SCANS = 3;
+const REREAD_COUNTED_ENTRIES = 1000;
 /** A log's entries at one key by table id and stored record key; null when they could not all be read. */
 type ReplayLogScan = Map<string, any[]> | null;
 // one database's replay run: its per-log key scans, least recently used first, and how often each was evicted
 const replayRunScans = new WeakMap<
 	object,
-	{ entries: number; scans: Map<string, { size: number; records: ReplayLogScan }>; evictions: Map<string, number> }
+	{
+		entries: number;
+		scans: Map<string, { size: number; read: number; records: ReplayLogScan }>;
+		evictions: Map<string, number>;
+	}
 >();
 // Cap on audit records inspected while backfilling a subscription's `previousCount` history,
 // independent of `count` (the number of accepted events collected). `count` only decrements on
@@ -2775,7 +2781,7 @@ export function makeTable(options): TableResourceClass {
 		version: number | undefined,
 		nodeId: number | undefined,
 		refs?: Array<{ version: number; nodeId: number }>,
-		lookup?: (key: number, keyNodeId: number | undefined) => any
+		lookup?: (key: number, keyNodeId: number | undefined, version: number | undefined) => any
 	) {
 		if (!refs?.length) return { txnLogKey: version, nodeId };
 		const visited = new Set<string>();
@@ -2789,7 +2795,7 @@ export function makeTable(options): TableResourceClass {
 				visited.add(identity);
 				yield;
 				const entry = lookup
-					? lookup(ref.version, ref.nodeId)
+					? lookup(ref.version, ref.nodeId, version)
 					: auditStore.getSync(ref.version, tableId, id, ref.nodeId, true);
 				if (!entry) continue;
 				if (entry.version === version && (nodeId == null || (entry.nodeId ?? 0) === nodeId))
@@ -2804,7 +2810,9 @@ export function makeTable(options): TableResourceClass {
 		if (referencedHead) return referencedHead;
 		if (version != null) {
 			yield;
-			const directHead = lookup ? lookup(version, nodeId) : auditStore.getSync(version, tableId, id, nodeId, true);
+			const directHead = lookup
+				? lookup(version, nodeId, version)
+				: auditStore.getSync(version, tableId, id, nodeId, true);
 			if (directHead?.version === version && (nodeId == null || (directHead.nodeId ?? 0) === nodeId))
 				return { txnLogKey: version, nodeId, entry: directHead };
 		}
@@ -15220,17 +15228,21 @@ export function makeTable(options): TableResourceClass {
 			return false;
 		const budget = { steps: MAX_OUT_OF_ORDER_AUDIT_DEPTH };
 		let unreadable = false;
-		const lookup = (key: number, keyNodeId: number | undefined) => {
-			const entries =
-				keyNodeId == null
-					? soleOriginEntries(key, recordKey, committedBy)
-					: replayLoggedEntries(committedBy, key, keyNodeId, recordKey);
+		const lookup = (key: number, keyNodeId: number | undefined, wanted?: number) => {
+			if (keyNodeId == null) {
+				const found = originLessEntry(committedBy, key, recordKey, wanted, undefined);
+				if (found === null) unreadable = true;
+				return found ?? undefined;
+			}
+			const entries = replayLoggedEntries(committedBy, key, keyNodeId, recordKey);
 			if (entries === null) unreadable = true;
-			return entries?.[0];
+			return entries?.find((entry) => entry.version === wanted) ?? entries?.[0];
 		};
 		let refs = row.additionalAuditRefs;
 		let headVersion = row.version;
-		let headNodeId = row.nodeId ?? 0;
+		let headNodeId: number | undefined = row.nodeId ?? 0;
+		// the origin of the entry whose predecessor is being resolved, where an origin-less predecessor most likely is
+		let successorNodeId: number | undefined;
 		for (;;) {
 			if (refs?.length && auditRefIndex(refs, txnLogKey, origin) >= 0) return true;
 			const head = boundedAuditHead(id, headVersion, headNodeId, refs, budget, lookup);
@@ -15239,21 +15251,25 @@ export function makeTable(options): TableResourceClass {
 				return false;
 			const key = head.txnLogKey;
 			const keyOrigin = head.nodeId;
+			// with no refs, only an entry at the version shows the version is the head's log key; the replayed write is
+			// one when its own version is the head's
+			if (!refs?.length && key === txnLogKey && keyOrigin === origin && version === headVersion) return true;
 			if (--budget.steps < 0) return false;
-			const entries =
-				keyOrigin == null
-					? soleOriginEntries(key, recordKey, committedBy)
-					: head.entry
-						? [head.entry]
-						: replayLoggedEntries(committedBy, key, keyOrigin, recordKey);
-			// with no refs, only an entry at the version shows the version is the head's log key
-			const entry = refs?.length ? entries?.[0] : entries?.find((logged) => logged.version === headVersion);
+			let entry = head.entry;
+			if (!entry && keyOrigin == null) {
+				entry = originLessEntry(committedBy, key, recordKey, headVersion, successorNodeId);
+			} else if (!entry) {
+				entry = replayLoggedEntries(committedBy, key, keyOrigin, recordKey)?.find(
+					(logged) => logged.version === headVersion
+				);
+			}
 			if (!entry) return false;
 			if (key === txnLogKey && (keyOrigin ?? entry.nodeId ?? 0) === origin) return true;
 			if (!(entry.version >= version)) return false;
 			refs = entry.previousAdditionalAuditRefs;
 			headVersion = entry.previousVersion;
 			headNodeId = entry.previousNodeId;
+			successorNodeId = entry.nodeId ?? 0;
 		}
 	}
 
@@ -15263,7 +15279,7 @@ export function makeTable(options): TableResourceClass {
 		nodeId: number | undefined,
 		refs: Array<{ version: number; nodeId: number }> | undefined,
 		budget: { steps: number },
-		lookup: (key: number, keyNodeId: number | undefined) => any
+		lookup: (key: number, keyNodeId: number | undefined, version: number | undefined) => any
 	): { txnLogKey: number | undefined; nodeId: number | undefined; entry?: any } | undefined {
 		const steps = resolveAuditHeadSteps(id, version, nodeId, refs, lookup);
 		let result = steps.next();
@@ -15330,10 +15346,12 @@ export function makeTable(options): TableResourceClass {
 	): any[] | null | undefined {
 		const ownLog = Boolean(auditStore.logById(origin));
 		if (!ownLog && !auditStore.isLocalOrigin(origin)) return;
-		const scan = replayLogScan(committedBy, txnLogKey, ownLog ? origin : 0);
+		const logId = ownLog ? origin : 0;
+		const scan = replayLogScan(committedBy, txnLogKey, logId);
 		if (scan === null) return null;
 		const entries = scan.get(recordKey);
-		return ownLog ? entries : entries?.filter((entry) => (entry.nodeId ?? 0) === origin);
+		// local also holds the entries of origins without a log of their own
+		return logId !== 0 ? entries : entries?.filter((entry) => (entry.nodeId ?? 0) === origin);
 	}
 
 	function readAuditFloorForReplay(): number {
@@ -15345,27 +15363,35 @@ export function makeTable(options): TableResourceClass {
 	}
 
 	/**
-	 * This record's entries at a log key no origin was recorded for, when every log's scan there shows one origin
-	 * and no prune can have removed another.
+	 * This record's entry at a log key no origin was recorded for, carrying the version its successor recorded: from
+	 * the successor's origin when it logged one there, else the first log that did. Null when no log had it and one
+	 * could not be read; nothing below the audit floor, where pruning can have removed the real one.
 	 */
-	function soleOriginEntries(
+	function originLessEntry(
+		committedBy: DatabaseTransaction,
 		txnLogKey: number,
 		recordKey: string,
-		committedBy: DatabaseTransaction
-	): any[] | undefined {
+		version: number | undefined,
+		preferredOrigin: number | undefined
+	): any {
 		if (!(txnLogKey >= readAuditFloorForReplay())) return;
+		const atVersion = (entries: any[] | null | undefined) => entries?.find((entry) => entry.version === version);
+		let unreadable = false;
+		if (preferredOrigin != null) {
+			const entries = replayLoggedEntries(committedBy, txnLogKey, preferredOrigin, recordKey);
+			if (entries === null) unreadable = true;
+			const found = atVersion(entries);
+			if (found) return found;
+		}
 		const logs = auditStore.loadLogs();
-		let found: any[] | undefined;
 		for (let logId = 0; logId < logs.length; logId++) {
 			if (!logs[logId]) continue;
 			const scan = replayLogScan(committedBy, txnLogKey, logId);
-			if (scan === null) return;
-			for (const entry of scan.get(recordKey) ?? []) {
-				if (found && (found[0].nodeId ?? 0) !== (entry.nodeId ?? 0)) return;
-				(found ??= []).push(entry);
-			}
+			if (scan === null) unreadable = true;
+			const found = atVersion(scan?.get(recordKey));
+			if (found) return found;
 		}
-		return found;
+		return unreadable ? null : undefined;
 	}
 
 	/** One log's transactions at a log key, every table's entries by record key, kept for the run within its bound. */
@@ -15382,6 +15408,7 @@ export function makeTable(options): TableResourceClass {
 		}
 		let records: ReplayLogScan = new Map();
 		let size = 1;
+		let read = 0;
 		if ((cache.evictions.get(scanKey) ?? 0) >= MAX_REPLAY_KEY_SCANS) records = null;
 		else {
 			try {
@@ -15389,6 +15416,7 @@ export function makeTable(options): TableResourceClass {
 				for (const entry of range) {
 					if (entry.txnLogKey !== txnLogKey) break;
 					const recordBytes = entry.tableId === undefined ? undefined : entry.getBinaryRecordId?.();
+					read++;
 					if (!recordBytes || ++size > MAX_REPLAY_SCAN_ENTRIES) {
 						records = null;
 						break;
@@ -15409,9 +15437,9 @@ export function makeTable(options): TableResourceClass {
 			if (cache.entries + size <= MAX_REPLAY_SCAN_ENTRIES) break;
 			cache.scans.delete(key);
 			cache.entries -= evicted.size;
-			cache.evictions.set(key, (cache.evictions.get(key) ?? 0) + 1);
+			if (evicted.read > REREAD_COUNTED_ENTRIES) cache.evictions.set(key, (cache.evictions.get(key) ?? 0) + 1);
 		}
-		cache.scans.set(scanKey, { size, records });
+		cache.scans.set(scanKey, { size, read, records });
 		cache.entries += size;
 		return records;
 	}
