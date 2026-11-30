@@ -131,6 +131,16 @@ function readWorkflowOnBranch(
 	return { reason: result.reason };
 }
 
+function readDefaultBranch(repository: string): { branch: string } | { reason: string } {
+	const result = gh([`repos/${repository}`]);
+	if ('reason' in result) return { reason: result.reason };
+	try {
+		const branch = JSON.parse(result.stdout)?.default_branch;
+		if (typeof branch === 'string' && branch) return { branch };
+	} catch {}
+	return { reason: 'GitHub answered without one' };
+}
+
 const strings = (value: unknown): string[] =>
 	Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : [];
 
@@ -437,6 +447,19 @@ export function createActionsPolicy(repository: GithubRepository, workflow: stri
 		printPlan(repository, workflow, before);
 		return before.action === 'allowed';
 	}
+	// The trust policies pin the default branch setup started with, and pull_request_target runs from the current one.
+	const now = readDefaultBranch(repository.fullName);
+	if ('reason' in now || now.branch !== planned.branch) {
+		printFallback(
+			repository,
+			workflow,
+			'reason' in now
+				? `Setup created none: it could not read ${repository.fullName}'s default branch again (${now.reason}). Run setup again.`
+				: `Setup created none: ${repository.fullName}'s default branch changed from ${planned.branch} to ${now.branch} ` +
+						`while setup ran, and the trust policies pin ${planned.branch}. Run harper preview teardown, then setup again.`
+		);
+		return false;
+	}
 	// Consent covered the events of the copy read then; one changed since may run on others.
 	const onBranch = readWorkflowOnBranch(repository.fullName, workflow, planned.branch);
 	const live = 'content' in onBranch ? normalized(onBranch.content) : undefined;
@@ -464,14 +487,15 @@ export function createActionsPolicy(repository: GithubRepository, workflow: stri
 		);
 		return true;
 	}
-	// A request that timed out may still have created it.
+	// A request that timed out or lost its connection may still have created it, and may yet, after this reads none.
 	const after = replan();
 	if (!('readFailure' in after) && after.action === 'allowed') {
 		printPlan(repository, workflow, after);
 		return true;
 	}
 	const why = `Setup could not create the policy (${policyFailure(result)}).`;
-	if ('readFailure' in after || after.action !== 'create') {
+	const rejected = result.status !== undefined && result.status >= 400 && result.status < 500;
+	if (!rejected || 'readFailure' in after || after.action !== 'create') {
 		printFallback(
 			repository,
 			workflow,

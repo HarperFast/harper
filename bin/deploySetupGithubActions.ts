@@ -782,7 +782,9 @@ export function assertGithubVariableSettable(
 	repository: GithubRepository,
 	name: string,
 	audience: string,
-	allowUnverified: boolean
+	allowUnverified: boolean,
+	/** Set when what reads the variable takes only a URL, not the CLI's `host:port` shorthand: says what that is. */
+	urlOnly?: string
 ): void {
 	const { fullName, canPush } = repository;
 	let current = readGithubVariable(fullName, name);
@@ -799,6 +801,13 @@ export function assertGithubVariableSettable(
 			`The ${name} variable on ${fullName} is ${withoutCredentials((current as { value: string }).value)}, so its ` +
 				`workflows deploy there. To deploy to ${audience} instead, set it with:\n` +
 				`  gh variable set ${name} --repo ${fullName} --body ${audience}\nNothing was changed.`
+		);
+	}
+	const stored = (current as { value?: string }).value;
+	if (action === 'keep' && urlOnly && !/^https?:\/\//.test(stored)) {
+		throw cliError(
+			`The ${name} variable on ${fullName} is ${withoutCredentials(stored)}, but ${urlOnly}. Set it to the same ` +
+				`cluster's URL with:\n  gh variable set ${name} --repo ${fullName} --body ${audience}\nNothing was changed.`
 		);
 	}
 	if (action === 'unknown' && !allowUnverified) {
