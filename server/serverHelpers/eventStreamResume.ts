@@ -12,7 +12,7 @@ import { EVENT_STREAM_CURSOR, parseEventId, type EventStreamCursor } from './eve
  * each event, which any node of the cluster can resume and which misses a write keyed below it (RocksDB; on LMDB
  * both are positions in the issuing node's log).
  */
-export type EventStreamResume = 'checkpoint' | 'position';
+type EventStreamResume = 'checkpoint' | 'position';
 export const EVENT_STREAM_RESUME_MODES: readonly EventStreamResume[] = ['checkpoint', 'position'];
 
 // floors are captured once per tick, so a shorter interval finds nothing new
@@ -30,7 +30,8 @@ export function setEventStreamCheckpointIntervalForTests(milliseconds: number = 
 function logKeyScope(tableClass: any, portable: boolean): string | undefined {
 	if (tableClass.storageEngine !== 'rocksdb') return '';
 	const generation = getDatabaseGeneration(tableClass.auditStore)?.id;
-	if (!generation) return;
+	// a portable position is still admitted here, and refused by the history check, which issues none either
+	if (!generation && !portable) return;
 	const table = createHash('sha256')
 		.update(
 			portable

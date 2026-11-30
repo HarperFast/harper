@@ -944,6 +944,11 @@ describe('Table event stream resume (harper#515)', function () {
 			assert.strictEqual(resumed.status, 200);
 			await waitFor(() => resumed.frameOf('c'));
 			assert.deepStrictEqual(resumed.values(), ['b', 'c']);
+			// a prune that stops at b's own key has removed nothing from b on
+			raiseAuditFloor(T.auditStore, parseFloat(retained));
+			const atFloor = await connect(positions, url, retained);
+			assert.strictEqual(atFloor.status, 200);
+			await waitFor(() => atFloor.frameOf('c'));
 		});
 
 		it('refuses with 410 a position from before this generation began or the table was created here', async () => {
@@ -966,13 +971,15 @@ describe('Table event stream resume (harper#515)', function () {
 			} finally {
 				T.auditStore.databaseGeneration = own;
 			}
-			const createdTime = T.createdTime;
-			// the table was dropped and created again here after the position
-			T.createdTime = key + 1;
+			// the table was dropped and created again here after the position: its stamp on disk is later
+			const catalogKey = `${T.tableName}/`;
+			const row = T.dbisDB.getSync(catalogKey);
+			assert.ok(Number.isFinite(row?.createdTime), 'precondition: the table carries a creation stamp');
+			await T.dbisDB.put(catalogKey, { ...row, createdTime: key + 1 });
 			try {
 				for (const path of [url, `${url}a`]) assert.strictEqual((await connect(positions, path, id)).status, 410, path);
 			} finally {
-				T.createdTime = createdTime;
+				await T.dbisDB.put(catalogKey, row);
 			}
 			assert.strictEqual((await connect(positions, url, id)).status, 200);
 		});
