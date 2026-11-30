@@ -71,8 +71,7 @@ export function isSunsetDate(value: unknown): value is string {
 	lastDayOfMonth.setUTCFullYear(year, month, 0);
 	if (month < 1 || month > 12 || day < 1 || day > lastDayOfMonth.getUTCDate()) return false;
 	if (match[4] === undefined) return true;
-	// 60 is a leap second
-	if (hour > 23 || minute > 59 || second > 60) return false;
+	if (hour > 23 || minute > 59 || second > 60 || (second === 60 && minute !== 59)) return false;
 	return match[7] === undefined || (offsetHour <= 23 && offsetMinute <= 59);
 }
 
@@ -338,8 +337,7 @@ function fragmentToAttribute(
 		if (normalizedEnum) attr.enum = [...normalizedEnum.values()];
 		if (fragment.format) attr.format = fragment.format;
 		const deprecation = fragmentDeprecation(name, fragment);
-		// as in a GraphQL schema, a client cannot stop sending the key it addresses records by
-		if (deprecation && !attr.isPrimaryKey) attr.deprecated = deprecation;
+		if (deprecation) attr.deprecated = deprecation;
 		return attr;
 	} finally {
 		ancestors.delete(fragment);
@@ -702,7 +700,8 @@ function emitAttributeSchema(
 		}
 		// `hidden` / `primaryKey` / `assignCreatedTime` / `assignUpdatedTime` are Harper directives, not
 		// schema vocabulary — they never belong in an emitted document.
-		return markDeprecated(fragment, attr.deprecated);
+		// as in a GraphQL schema, a client cannot stop sending the key it addresses records by
+		return markDeprecated(fragment, attr.isPrimaryKey ? undefined : attr.deprecated);
 	} finally {
 		ancestors.delete(attr);
 	}

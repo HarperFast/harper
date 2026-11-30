@@ -1,6 +1,4 @@
 /**
- * A schema's `@deprecated` field directive reaches the OpenAPI document and MCP tool schemas (#4681).
- *
  * Skipped on Windows for the same reason as the sibling static-properties suite: `restart_service
  * http_workers` after a component install crashes Harper on the single-worker model (HarperFast/harper#549).
  */

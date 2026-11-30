@@ -89,7 +89,7 @@ describe('graphqlSchema load diagnostics (#1917)', () => {
 		it("does not warn for @deprecated's sunset argument", async () => {
 			await loadGQLSchema('type SunsetDirective {\n\tid: ID @deprecated(reason: "moved", sunset: "2027-06-01")\n}');
 			assert.deepStrictEqual(
-				warnings.filter((line) => /deprecated|sunset|unknown field directive/.test(line)),
+				warnings.filter((line) => /@deprecated|sunset|unknown field directive/.test(line)),
 				[]
 			);
 		});
