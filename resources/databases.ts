@@ -1057,8 +1057,10 @@ export function isNodeLocalTable(table: { replicate?: boolean; dbisDB: any; tabl
 	return replicateIsFalse(primaryCatalogRowFor(table)?.value, table);
 }
 /**
- * Whether the cluster replicates this table, by the rule replication applies: a table not declared node-local, in a
- * database `replication.databases` names (every database when it is unset or `*`), or declared `replicate: true`.
+ * Whether every node of the cluster holds this table's whole history, conservatively: a table not declared
+ * node-local whose records reside on every node, in a database `replication.databases` names without a shard
+ * restriction (every database when it is unset or `*`). An explicit `replicate: true` in a database left out does not
+ * count, since a node receives only the databases it replicates.
  */
 export function isClusterReplicatedTable(table: {
 	replicate?: boolean;
@@ -1066,14 +1068,15 @@ export function isClusterReplicatedTable(table: {
 	databaseName: string;
 	tableName: string;
 	primaryKey?: string;
+	residesOnSubset?: () => boolean;
 }): boolean {
-	if (isNodeLocalTable(table)) return false;
-	if (table.replicate === true) return true;
+	if (isNodeLocalTable(table) || table.residesOnSubset?.() !== false) return false;
 	const configured: any = envGet(CONFIG_PARAMS.REPLICATION_DATABASES);
 	if (configured == null || configured === '*') return true;
-	return Array.isArray(configured)
-		? configured.some((entry) => entry === table.databaseName || entry?.name === table.databaseName)
-		: false;
+	return (
+		Array.isArray(configured) &&
+		configured.some((entry) => entry === table.databaseName || (entry?.name === table.databaseName && !entry.sharded))
+	);
 }
 /**
  * A declared `replicate` is persisted on the primary catalog row, which another thread may have redeclared since this

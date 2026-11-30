@@ -1714,6 +1714,7 @@ interface TableResourceClass {
 	 * with `setComputedAttribute` exists only on threads that ran the application.
 	 */
 	unresolvedComputedIndexes(): string[];
+	residesOnSubset(): boolean;
 	requiresApplicationCodeToReplicate(): boolean;
 	/**
 	 * Override the default embedder for an `@embed` attribute. Return the vector to
@@ -10703,10 +10704,10 @@ export function makeTable(options): TableResourceClass {
 					'portablePositions can not be combined with reportProgress, resume, databaseGeneration or rawEvents'
 				);
 			}
-			// a branch, and a table the cluster does not replicate, has its own history on each node under the same names
+			// a branch, and a table not held whole on every node, differs between nodes under the same names
 			if (portable && (isBranch || !isClusterReplicatedTable(TableResource)))
 				throw new ClientError(
-					'portablePositions is not supported on an application branch or a table the cluster does not replicate'
+					'portablePositions is not supported on an application branch or a table not replicated whole to every node'
 				);
 			const checkpointToken = request.resume === undefined ? undefined : validateCheckpoint(request.resume);
 			let plan: ResumePlan | undefined;
@@ -12799,6 +12800,15 @@ export function makeTable(options): TableResourceClass {
 			primaryStore.encoder.resolvedAttributeNames = resolvedAttributeNamesSet;
 			primaryStore.encoder.resolvedAttributeNamesList = resolvedAttributeNames;
 			primaryStore.encoder.surfacedToJSON = primaryStore.encoder.structPrototype.toJSON;
+		}
+		/** Whether a record can reside on only some nodes: a residency policy or hook, or the database's `replicateTo`. */
+		static residesOnSubset(): boolean {
+			return Boolean(
+				residencyPolicy ||
+				TableResource.getResidency !== defaultGetResidency ||
+				TableResource.getResidencyById ||
+				replicateToCount >= 0
+			);
 		}
 		static requiresApplicationCodeToReplicate(): boolean {
 			if (TableResource.getResidency !== defaultGetResidency || TableResource.getResidencyById) return true;
