@@ -940,6 +940,7 @@ const replayRunScans = new WeakMap<
 		entries: number;
 		scans: Map<string, { size: number; read: number; records: ReplayLogScan }>;
 		evictions: Map<string, number>;
+		refused: Set<string>;
 	}
 >();
 // Cap on audit records inspected while backfilling a subscription's `previousCount` history,
@@ -15230,7 +15231,7 @@ export function makeTable(options): TableResourceClass {
 		let unreadable = false;
 		const lookup = (key: number, keyNodeId: number | undefined, wanted?: number) => {
 			if (keyNodeId == null) {
-				const found = originLessEntry(committedBy, key, recordKey, wanted, undefined);
+				const found = originLessEntry(committedBy, key, recordKey, wanted, successorNodeId);
 				if (found === null) unreadable = true;
 				return found ?? undefined;
 			}
@@ -15351,7 +15352,8 @@ export function makeTable(options): TableResourceClass {
 		if (scan === null) return null;
 		const entries = scan.get(recordKey);
 		// local also holds the entries of origins without a log of their own
-		return logId !== 0 ? entries : entries?.filter((entry) => (entry.nodeId ?? 0) === origin);
+		if (logId !== 0 || !entries || entries.every((entry) => (entry.nodeId ?? 0) === origin)) return entries;
+		return entries.filter((entry) => (entry.nodeId ?? 0) === origin);
 	}
 
 	function readAuditFloorForReplay(): number {
@@ -15376,30 +15378,26 @@ export function makeTable(options): TableResourceClass {
 	): any {
 		if (!(txnLogKey >= readAuditFloorForReplay())) return;
 		const atVersion = (entries: any[] | null | undefined) => entries?.find((entry) => entry.version === version);
-		let unreadable = false;
 		if (preferredOrigin != null) {
-			const entries = replayLoggedEntries(committedBy, txnLogKey, preferredOrigin, recordKey);
-			if (entries === null) unreadable = true;
-			const found = atVersion(entries);
+			const found = atVersion(replayLoggedEntries(committedBy, txnLogKey, preferredOrigin, recordKey));
 			if (found) return found;
 		}
-		const logs = auditStore.loadLogs();
-		for (let logId = 0; logId < logs.length; logId++) {
-			if (!logs[logId]) continue;
-			const scan = replayLogScan(committedBy, txnLogKey, logId);
-			if (scan === null) unreadable = true;
-			const found = atVersion(scan?.get(recordKey));
-			if (found) return found;
-		}
-		return unreadable ? null : undefined;
+		// then every log at once, as getSync reads a key with no origin; a miss only declines the proof
+		const scan = replayLogScan(committedBy, txnLogKey, undefined);
+		return scan === null ? null : atVersion(scan.get(recordKey));
 	}
 
 	/** One log's transactions at a log key, every table's entries by record key, kept for the run within its bound. */
-	function replayLogScan(committedBy: DatabaseTransaction, txnLogKey: number, logId: number): ReplayLogScan {
+	function replayLogScan(
+		committedBy: DatabaseTransaction,
+		txnLogKey: number,
+		logId: number | undefined
+	): ReplayLogScan {
 		const run = committedBy.replayRun ?? committedBy;
 		let cache = replayRunScans.get(run);
-		if (!cache) replayRunScans.set(run, (cache = { entries: 0, scans: new Map(), evictions: new Map() }));
-		const scanKey = `${logId}:${txnLogKey}`;
+		if (!cache)
+			replayRunScans.set(run, (cache = { entries: 0, scans: new Map(), evictions: new Map(), refused: new Set() }));
+		const scanKey = `${logId ?? '*'}:${txnLogKey}`;
 		const cached = cache.scans.get(scanKey);
 		if (cached) {
 			cache.scans.delete(scanKey);
@@ -15409,7 +15407,7 @@ export function makeTable(options): TableResourceClass {
 		let records: ReplayLogScan = new Map();
 		let size = 1;
 		let read = 0;
-		if ((cache.evictions.get(scanKey) ?? 0) >= MAX_REPLAY_KEY_SCANS) records = null;
+		if (cache.refused.has(scanKey) || (cache.evictions.get(scanKey) ?? 0) >= MAX_REPLAY_KEY_SCANS) records = null;
 		else {
 			try {
 				const range = auditStore.getRange({ start: txnLogKey, exactStart: true, log: logId, readUncommitted: true });
@@ -15432,7 +15430,11 @@ export function makeTable(options): TableResourceClass {
 				records = null;
 			}
 		}
-		if (records === null) size = 1;
+		if (records === null) {
+			size = 1;
+			// over the bound or damaged: never worth reading again in this run
+			if (read) cache.refused.add(scanKey);
+		}
 		for (const [key, evicted] of cache.scans) {
 			if (cache.entries + size <= MAX_REPLAY_SCAN_ENTRIES) break;
 			cache.scans.delete(key);
