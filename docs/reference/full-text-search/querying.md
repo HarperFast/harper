@@ -261,7 +261,7 @@ for await (const product of Product.search({
 
 <VersionBadge type="changed" version="v5.5.0" />
 
-Scoring and ordinary queries use the same coverage and reader-acquisition path. Unknown coverage on a non-waiting query returns a retryable lag error without waiting for native initialization. Reader acquisition, including cold binding loading, has a 30-second limit independent of `waitForIndexMilliseconds`; its timeout returns a generic 503. There is no separate scoring-capability wait.
+Unknown coverage on a non-waiting query returns a retryable lag error without waiting for native initialization. Reader acquisition, including cold binding loading, has a 30-second limit independent of `waitForIndexMilliseconds`; its timeout returns a generic 503.
 
 All full-text conditions combined into one query must use the same freshness values. Harper returns `400` when combined conditions specify different values.
 

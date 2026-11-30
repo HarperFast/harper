@@ -252,6 +252,7 @@ export class FullTextQueryIndex {
 		const waiting = waitForIndexMilliseconds > 0;
 		let coverage: DerivedIndexCoverage | undefined;
 		const execute = async () => {
+			context?.signal?.throwIfAborted();
 			const query = condition.fullTextQuery ?? leafDescriptor(condition);
 			assertQueryPolicy(query, getFullTextQueryPolicy().maxFuzzyDistance);
 			if (this.#closed) throw new ServerError('Full-text index is closed', 503);
@@ -262,6 +263,7 @@ export class FullTextQueryIndex {
 			if (waiting) {
 				await context?.indexSearchStart;
 				context?.signal?.throwIfAborted();
+				if (this.#closed) throw new ServerError('Full-text index is closed', 503);
 				const waitDeadline = performance.now() + waitForIndexMilliseconds;
 				const started = derivedIndexTime(this.#options.Table.primaryStore.rootStore);
 				let host = this.#derivedHost;
@@ -955,6 +957,7 @@ export class FullTextQueryIndex {
 					if (this.#closed) throw new ServerError('Full-text index is closed', 503);
 					reader = await binding.openNativeFullTextReader(this.#nativeOptions);
 					try {
+						if (this.#closed) throw new ServerError('Full-text index is closed', 503);
 						if (typeof reader.searchPage !== 'function')
 							throw new TypeError('@harperfast/fulltext/native reader does not support traversal');
 						publication = this.#decodeReaderPublication(reader);
