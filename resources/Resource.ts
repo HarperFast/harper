@@ -890,9 +890,10 @@ function transactional(
 					}
 					if (id.length === 0) id = null;
 					else {
-						if (id.length === 1) id = id[0];
+						const idPartCount = id.length;
+						if (idPartCount === 1) id = id[0];
 						if (query.slice) {
-							query = query.slice(id.length, query.length);
+							query = query.slice(idPartCount, query.length);
 							if (query.length === 0) {
 								query = new RequestTarget();
 								query.id = id;
