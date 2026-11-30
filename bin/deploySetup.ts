@@ -25,7 +25,7 @@
 import chalk from 'chalk';
 import { prompts } from '../utility/interactivePrompts.ts';
 import { execFileSync } from 'node:child_process';
-import { cliOperations, transportContext } from './cliOperations.ts';
+import { CliOperationFailure, cliOperations, transportContext } from './cliOperations.ts';
 import { setupGithubActions } from './deploySetupGithubActions.ts';
 import { encryptEnvelope } from '../utility/secretEnvelope.ts';
 import { ENV_ENCRYPTED_PREFIX } from '../utility/envFile.ts';
@@ -146,12 +146,25 @@ export async function storeSealedSecret(
 	await cliOperations({ ...transport, operation: 'set_secret', name: secretName, envelope, processEnv: false }, true, {
 		exit,
 	});
-	const granted: any = await cliOperations(
-		{ ...transport, operation: 'grant_secret', name: secretName, component },
-		true,
-		{ exit }
-	);
+	let granted: any;
+	try {
+		granted = await cliOperations({ ...transport, operation: 'grant_secret', name: secretName, component }, true, {
+			exit,
+		});
+	} catch (error) {
+		if (error instanceof CliOperationFailure) throw new SecretNotGranted(secretName, error.message);
+		throw error;
+	}
 	return Array.isArray(granted?.grants) ? granted.grants : [component];
+}
+
+/** With `exit` false: `set_secret` stored the envelope, then `grant_secret` failed, so nothing can resolve it yet. */
+export class SecretNotGranted extends CliOperationFailure {
+	secretName: string;
+	constructor(secretName: string, message: string) {
+		super(message);
+		this.secretName = secretName;
+	}
 }
 
 /**
