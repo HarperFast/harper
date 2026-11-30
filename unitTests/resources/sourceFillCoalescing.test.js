@@ -423,6 +423,7 @@ describe('Concurrent source misses on one key', function () {
 			if (id.startsWith('outer-same')) return CoalescingTable.get('inner-same');
 			throw sourceError(500);
 		};
+		holdFirstCall('inner-same', 1);
 		const results = await Promise.allSettled([
 			CoalescingTable.get('outer-same-a'),
 			CoalescingTable.get('outer-same-b'),
