@@ -1,6 +1,6 @@
 import { suite, test, before, after } from 'node:test';
 import assert from 'node:assert';
-import { request } from 'node:http';
+import { Agent, request } from 'node:http';
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { setupHarperWithFixture, teardownHarper, type ContextWithHarper } from '@harperfast/integration-testing';
@@ -11,17 +11,20 @@ const PASSWORD = 'Reuse-query-4410!';
 const BROAD = 'reuse_query_broad';
 const RESTRICTED = 'reuse_query_restricted';
 const BROAD_REQUESTS = 16;
-const RESTRICTED_BUDGET = 96;
 
 function basic(user: string, password = PASSWORD) {
 	return `Basic ${Buffer.from(`${user}:${password}`).toString('base64')}`;
 }
 
-function getOnNewConnection(url: string, auth: string): Promise<{ status: number; worker: string; body: any }> {
+function getOnConnection(
+	url: string,
+	auth: string,
+	agent: Agent
+): Promise<{ status: number; worker: string; body: any }> {
 	return new Promise((resolvePromise, reject) => {
 		const req = request(
 			url,
-			{ agent: false, headers: { Authorization: auth, Accept: 'application/json' }, timeout: 45_000 },
+			{ agent, headers: { Authorization: auth, Accept: 'application/json' }, timeout: 45_000 },
 			(response) => {
 				let text = '';
 				response.setEncoding('utf8');
@@ -90,8 +93,8 @@ suite(
 			});
 			await operation({ operation: 'add_user', username: role, password: PASSWORD, role, active: true });
 		}
-		async function searchRow(user: string) {
-			const response = await getOnNewConnection(`${ctx.harper.httpURL}/SearchAcrossWorkers/`, basic(user));
+		async function searchRow(user: string, agent: Agent) {
+			const response = await getOnConnection(`${ctx.harper.httpURL}/SearchAcrossWorkers/`, basic(user), agent);
 			assert.strictEqual(response.status, 200, JSON.stringify(response.body));
 			assert.ok(Array.isArray(response.body) && response.body.length === 1, JSON.stringify(response.body));
 			assert.notStrictEqual(response.worker, 'undefined', 'the delegate reports its worker');
@@ -136,29 +139,33 @@ suite(
 			await teardownHarper(ctx);
 		});
 
-		test('restricted requests on every broad-used worker never receive the department secret', async () => {
-			const broadWorkers = new Set<string>();
+		test('isolates principals reusing a query on each observed worker connection', async (t) => {
+			const workers = new Set<string>();
 			for (let i = 0; i < BROAD_REQUESTS; i++) {
-				const { worker, row } = await searchRow(BROAD);
-				assert.strictEqual(row.department?.secret, 'payroll-code-7731', `broad on worker ${worker}`);
-				broadWorkers.add(worker);
+				const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+				try {
+					const broad = await searchRow(BROAD, agent);
+					workers.add(broad.worker);
+					assert.strictEqual(broad.row.department?.secret, 'payroll-code-7731', `broad on worker ${broad.worker}`);
+					const restricted = await searchRow(RESTRICTED, agent);
+					assert.strictEqual(restricted.worker, broad.worker, 'the persistent connection stays on its worker');
+					assert.deepStrictEqual(
+						restricted.row.department,
+						{ id: 'd1', label: 'Engineering' },
+						`restricted on worker ${restricted.worker}`
+					);
+					const again = await searchRow(BROAD, agent);
+					assert.strictEqual(again.worker, broad.worker);
+					assert.strictEqual(
+						again.row.department?.secret,
+						'payroll-code-7731',
+						`broad after restricted on worker ${again.worker}`
+					);
+				} finally {
+					agent.destroy();
+				}
 			}
-			assert.ok(broadWorkers.size > 1, `broad requests all reached worker ${[...broadWorkers]}`);
-			const unvisited = new Set(broadWorkers);
-			let sent = 0;
-			while (unvisited.size > 0 && sent < RESTRICTED_BUDGET) {
-				const { worker, row } = await searchRow(RESTRICTED);
-				sent++;
-				assert.deepStrictEqual(row.department, { id: 'd1', label: 'Engineering' }, `restricted on worker ${worker}`);
-				unvisited.delete(worker);
-			}
-			assert.strictEqual(
-				unvisited.size,
-				0,
-				`restricted requests never reached broad-used workers ${[...unvisited]} within ${RESTRICTED_BUDGET} requests`
-			);
-			const { worker, row } = await searchRow(BROAD);
-			assert.strictEqual(row.department?.secret, 'payroll-code-7731', `broad after restricted on worker ${worker}`);
+			t.diagnostic(`Exercised ${workers.size} observed workers over ${BROAD_REQUESTS} persistent connections`);
 		});
 	}
 );

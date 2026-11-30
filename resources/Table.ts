@@ -8633,17 +8633,17 @@ export function makeTable(options): TableResourceClass {
 				if ((target as any).checkPermission && (this.constructor as any).loadAsInstance === false) {
 					// False mode keeps model hooks at request scope. Authorize the destructive operation
 					// once before its scan, then prevent search() from substituting allowRead.
+					scanTarget = copyQueryTarget(target);
 					const context = this.getContext() as any;
 					let allowed;
 					try {
-						allowed = await this.allowDelete(context?.user, target as any, context);
+						allowed = await this.allowDelete(context?.user, scanTarget as any, context);
 					} catch {
 						throw new AccessViolation(context?.user);
 					}
 					if (!allowed) throw new AccessViolation(context?.user);
 					// The delete's internal scan is private dispatch state. Do not mutate or mark the
 					// caller target: another concurrent search using that identity must still run allowRead.
-					scanTarget = copyQueryTarget(target);
 					(scanTarget as any).checkPermission = false;
 				}
 				(scanTarget as any).select = ['$id']; // just get the primary key of each record so we can delete them

@@ -902,7 +902,7 @@ function transactional(
 					id = [];
 					isCollection = true;
 					try {
-						for (const part of copyQueryConditions(idOrQuery)) {
+						for (const part of Array.isArray(idOrQuery) ? idOrQuery : copyQueryConditions(idOrQuery)) {
 							if (typeof part === 'object' && part) break;
 							id.push(part);
 						}
@@ -1065,7 +1065,9 @@ function transactional(
 				let result = action(resource, query, context, data);
 				if (options.method === 'get' && callerTarget !== query)
 					result = when(result, (value: any) => {
-						if (query.loadedFromSource !== undefined) setLoadedFromSource(callerTarget, query.loadedFromSource);
+						const loadedFromSource = query.loadedFromSource;
+						if (loadedFromSource !== undefined && callerTarget.loadedFromSource !== loadedFromSource)
+							setLoadedFromSource(callerTarget, loadedFromSource);
 						return value;
 					});
 				if (!isSubscribeAction) return result;

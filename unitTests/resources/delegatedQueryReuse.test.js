@@ -798,6 +798,26 @@ describe('delegated reads reusing one query object', function () {
 				});
 			});
 
+			it('isolates restrictions added by query delete hooks', async function () {
+				const tableName = `ReuseDelete${mode.replaceAll(/[^a-z]/gi, '')}`;
+				const Base = table({ database, table: tableName, attributes: [{ name: 'id', isPrimaryKey: true }] });
+				class Store extends Base {
+					static loadAsInstance = getTable().loadAsInstance;
+					allowDelete(user, target) {
+						target.conditions.push({ attribute: 'id', value: user.recordId });
+						return true;
+					}
+				}
+				await Store.put('a', { id: 'a' });
+				await Store.put('b', { id: 'b' });
+				const target = { conditions: [], checkPermission: true };
+				for (const recordId of ['a', 'b']) {
+					await Store.delete(target, { user: { recordId } });
+					assert.deepStrictEqual(target.conditions, []);
+					assert.strictEqual(await Store.get(recordId), null);
+				}
+			});
+
 			it('preserves accessor-backed bounds on a cloned query delete', async function () {
 				const tableName = `CloneDelete${mode.replaceAll(/[^a-z]/gi, '')}`;
 				const Base = table({ database, table: tableName, attributes: [{ name: 'id', isPrimaryKey: true }] });
@@ -868,6 +888,7 @@ describe('delegated reads reusing one query object', function () {
 					conditions = [{ attribute: 'id', value: 'e1' }];
 					select = authoredSelect();
 					checkPermission = true;
+					rowFilter = () => true;
 					[CLONE_QUERY]() {
 						const copy = new Query();
 						copy.rowFilter = this.rowFilter;
@@ -1238,6 +1259,25 @@ describe('delegated reads reusing one query object', function () {
 				for (const user of [broadUser, restrictedUser])
 					assert.deepStrictEqual(await rows(Gated.search(root, { user })), [{ id: 'e1' }]);
 				assert.strictEqual(root.owner, undefined);
+			});
+
+			it('preserves a replaced default iterable through an explicit factory', async function () {
+				class Query {
+					conditions = (function* () {})();
+					select = ['id'];
+					checkPermission = true;
+					[CLONE_QUERY]() {
+						const copy = new Query();
+						copy.conditions = this.conditions;
+						return copy;
+					}
+				}
+				const root = new Query();
+				root.conditions = (function* () {
+					yield { attribute: 'id', value: 'e1' };
+				})();
+				for (const query of [root, root, copyQueryTarget(root)])
+					assert.deepStrictEqual(await rows(getTable().search(query, { user: broadUser })), [{ id: 'e1' }]);
 			});
 
 			it('requires factories to reconstruct externally supplied iterable predicates', async function () {
@@ -1997,6 +2037,33 @@ describe('delegated reads reusing one query object', function () {
 			assert.doesNotThrow(() => setLoadedFromSource(target, true));
 			assert.doesNotThrow(() => setLoadedFromSource(target, false));
 		});
+
+		for (const [mode, getTable] of [
+			['default', () => Label],
+			['false', () => FalseModeLabel],
+			['delegate', () => DelegatingLabel],
+		]) {
+			it(`reports each cache disposition once for a ${mode} target`, async function () {
+				const id = `count-status-${mode}`;
+				for (const expected of [true, false]) {
+					let status;
+					const writes = [];
+					const target = {
+						id,
+						checkPermission: true,
+						get loadedFromSource() {
+							return status;
+						},
+						set loadedFromSource(value) {
+							status = value;
+							writes.push(value);
+						},
+					};
+					await getTable().get(target, { user: restrictedUser });
+					assert.deepStrictEqual(writes, [expected]);
+				}
+			});
+		}
 
 		for (const [shape, lock] of [
 			[

@@ -1,4 +1,5 @@
-import { isDeepStrictEqual, types as utilTypes } from 'node:util';
+import { types as utilTypes } from 'node:util';
+import isEqual from 'lodash/isEqual.js';
 import harperLogger from '../utility/logging/harper_logger.ts';
 import { ServerError } from '../utility/errors/hdbError.ts';
 import type { UserRoleDatabasePermissions } from '../security/user.ts';
@@ -11,6 +12,10 @@ const clonedQueries = new WeakSet<object>();
 const failedQueryFactories = new WeakSet<object>();
 const materializingSetters = new WeakSet<Function>();
 const generatorPrototype = Object.getPrototypeOf(Object.getPrototypeOf((function* () {})()));
+const iteratorConstructor = Object.getOwnPropertyDescriptor(
+	Object.getPrototypeOf(generatorPrototype),
+	'constructor'
+)?.get;
 const iteratorPrototypes = [
 	generatorPrototype,
 	Object.getPrototypeOf(generatorPrototype),
@@ -77,6 +82,7 @@ export function copyQueryConditions(value: any): any {
 		: value;
 }
 
+// Planning leaves chainedConditions shared because it only reads their entries.
 export function cloneConditions(conditions: any[], admission = false): any[] {
 	return Array.prototype.map.call(conditions, (condition: any) => {
 		if (condition == null || typeof condition !== 'object') return condition;
@@ -222,10 +228,6 @@ function copyQueryFields(source: any, stop = Object.prototype, skipArrayIndices 
 					configurable: true,
 				};
 			} else {
-				const iteratorConstructor = Object.getOwnPropertyDescriptor(
-					Object.getPrototypeOf(generatorPrototype),
-					'constructor'
-				)?.get;
 				const nativeConstructor =
 					name === 'constructor' &&
 					object !== source &&
@@ -642,16 +644,13 @@ function cloneQueryInstance<T>(source: T, factory: any): T {
 		if (descriptor && !('value' in descriptor) && !descriptor.set) {
 			if (typeof name === 'string' && writableQueryControls.has(name))
 				throw new ServerError(`CLONE_QUERY requires writable query control ${String(name)}`);
-			if (!isDeepStrictEqual(Reflect.get(copy, name), original, { skipPrototype: true }))
+			if (!isEqual(Reflect.get(copy, name), original))
 				throw new ServerError(`CLONE_QUERY must preserve readonly query control ${String(name)}`);
 			return;
 		}
 		const value = copyQueryField(name, original);
 		if (descriptor && !('value' in descriptor)) {
-			if (
-				!Reflect.set(copy, name, value) ||
-				!isDeepStrictEqual(Reflect.get(copy, name), value, { skipPrototype: true })
-			)
+			if (!Reflect.set(copy, name, value) || !isEqual(Reflect.get(copy, name), value))
 				throw new ServerError(`CLONE_QUERY cannot preserve ${String(name)}`);
 		} else Object.defineProperty(copy, name, { value, writable: true, enumerable, configurable: true });
 	};
