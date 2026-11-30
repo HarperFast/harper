@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { PREPARE_DEFAULT_SUBSCRIPTION, Resource } from '../../resources/Resource.ts';
 import { isTableSubscribe, RESENDS_RELOAD_IN_BAND } from '../../resources/Table.ts';
 import { getDatabaseGeneration } from '../../resources/auditStore.ts';
-import { isNodeLocalTable } from '../../resources/databases.ts';
+import { isClusterReplicatedTable } from '../../resources/databases.ts';
 import { ORIGIN_FLOOR_TICK_MS } from '../../resources/originClosedFloor.ts';
 import { positionBefore, validateCheckpoint } from '../../resources/subscriptionCheckpoint.ts';
 import { ClientError, DatabaseGenerationChangedError } from '../../utility/errors/hdbError.ts';
@@ -10,7 +10,7 @@ import { EVENT_STREAM_CURSOR, parseEventId, type EventStreamCursor } from './eve
 
 /**
  * `rest.eventStreamResume`: `position` misses a write keyed below the id, in exchange for any node resuming it (RocksDB,
- * outside an application branch; LMDB positions stay the issuing node's).
+ * a replicated table outside an application branch; LMDB positions stay the issuing node's).
  */
 export type EventStreamResume = 'checkpoint' | 'position';
 export const EVENT_STREAM_RESUME_MODES: readonly EventStreamResume[] = ['checkpoint', 'position'];
@@ -54,11 +54,10 @@ function idOfAnotherStream(): ClientError {
  * subscription itself refuses a position it cannot serve.
  */
 function prepareTableSubscription(resource: any, target: any, request: any, mode: EventStreamResume): void {
-	// a branch is a node-local copy under its base's names, and a table that does not replicate has its own history on
-	// each node, so their positions stay bound to this node's generation
+	// a branch, and a table the cluster does not replicate, has its own history on each node under the same names
 	const table = resource.constructor;
 	const portable =
-		mode === 'position' && table.storageEngine === 'rocksdb' && !table.isBranch && !isNodeLocalTable(table);
+		mode === 'position' && table.storageEngine === 'rocksdb' && !table.isBranch && isClusterReplicatedTable(table);
 	const cursor: EventStreamCursor = { holdsToken: false, logKeyScope: logKeyScope(table, portable) };
 	if (portable) target.portablePositions = true;
 	else {

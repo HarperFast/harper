@@ -1057,6 +1057,25 @@ export function isNodeLocalTable(table: { replicate?: boolean; dbisDB: any; tabl
 	return replicateIsFalse(primaryCatalogRowFor(table)?.value, table);
 }
 /**
+ * Whether the cluster replicates this table, by the rule replication applies: a table not declared node-local, in a
+ * database `replication.databases` names (every database when it is unset or `*`), or declared `replicate: true`.
+ */
+export function isClusterReplicatedTable(table: {
+	replicate?: boolean;
+	dbisDB: any;
+	databaseName: string;
+	tableName: string;
+	primaryKey?: string;
+}): boolean {
+	if (isNodeLocalTable(table)) return false;
+	if (table.replicate === true) return true;
+	const configured: any = envGet(CONFIG_PARAMS.REPLICATION_DATABASES);
+	if (configured == null || configured === '*') return true;
+	return Array.isArray(configured)
+		? configured.some((entry) => entry === table.databaseName || entry?.name === table.databaseName)
+		: false;
+}
+/**
  * A declared `replicate` is persisted on the primary catalog row, which another thread may have redeclared since this
  * class loaded; only a runtime exclusion (a non-replicating system table) lives on the class alone.
  */

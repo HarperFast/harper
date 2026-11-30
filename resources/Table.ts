@@ -179,6 +179,7 @@ import {
 	recordTableDrop,
 	replicateIsFalse,
 	isNodeLocalTable,
+	isClusterReplicatedTable,
 	OMIT_LIFECYCLE_STAMPS_FOR_TEST,
 	sweepDroppedTableBlobs,
 	storeNameFor,
@@ -10702,11 +10703,10 @@ export function makeTable(options): TableResourceClass {
 					'portablePositions can not be combined with reportProgress, resume, databaseGeneration or rawEvents'
 				);
 			}
-			// a branch is a copy under its base's names, and a table that does not replicate has its own history on each
-			// node, so another node's position would pass the checks
-			if (portable && (isBranch || isNodeLocalTable(TableResource)))
+			// a branch, and a table the cluster does not replicate, has its own history on each node under the same names
+			if (portable && (isBranch || !isClusterReplicatedTable(TableResource)))
 				throw new ClientError(
-					'portablePositions is not supported on an application branch or a table that does not replicate'
+					'portablePositions is not supported on an application branch or a table the cluster does not replicate'
 				);
 			const checkpointToken = request.resume === undefined ? undefined : validateCheckpoint(request.resume);
 			let plan: ResumePlan | undefined;
