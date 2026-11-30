@@ -77,7 +77,7 @@ type RelOrg @table(database: "${DATABASE}") {
 type RelMember @table(database: "${DATABASE}") {
 	id: ID @primaryKey
 	orgId: ID @indexed
-	org: RelOrg @relationship(from: orgId)
+	org: RelOrg @relationship(from: orgId) @deprecated(reason: "use orgId")
 }`;
 
 describe('A local schema declaration persists what it declares into the attribute catalog', function () {
@@ -205,6 +205,7 @@ describe('A local schema declaration persists what it declares into the attribut
 				primaryKeyNullable: false,
 				primaryKeyType: 'ID',
 				nameDeprecated: { reason: 'use title' },
+				orgDeprecated: { reason: 'use orgId' },
 				createdTime: true,
 				updatedTime: true,
 				orgIndexRegistered: false,
@@ -220,6 +221,7 @@ describe('A local schema declaration persists what it declares into the attribut
 				primaryKeyNullable: false,
 				primaryKeyType: 'ID',
 				nameDeprecated: { reason: 'use title' },
+				orgDeprecated: { reason: 'use orgId' },
 				createdTime: true,
 				updatedTime: true,
 				orgIndexRegistered: false,
@@ -326,6 +328,29 @@ describe('A local schema declaration persists what it declares into the attribut
 			resetDatabases();
 			assert.strictEqual(liveAttribute('Retiring', 'label').deprecated, undefined);
 			assert.deepStrictEqual(await searchIds(databases[DATABASE].Retiring, 'label', 'one'), ['r1']);
+		});
+
+		it("keeps a relationship's deprecation on the primary row across a reload", async function () {
+			const declare = (directive) =>
+				loadGQLSchema(`
+				type RetiringLink @table(database: "${DATABASE}") {
+					id: ID @primaryKey
+					parentId: ID @indexed
+					parent: RetiringLink @relationship(from: parentId) ${directive}
+				}`);
+			const relationshipRow = () =>
+				catalogRow('RetiringLink').relationships.find((relationship) => relationship.name === 'parent');
+			await declare('@deprecated(reason: "use parentId")');
+			await committed('RetiringLink');
+			assert.deepStrictEqual(relationshipRow().deprecated, { reason: 'use parentId' });
+			resetDatabases();
+			assert.deepStrictEqual(liveAttribute('RetiringLink', 'parent').deprecated, { reason: 'use parentId' });
+
+			await declare('');
+			await committed('RetiringLink');
+			assert.strictEqual(relationshipRow().deprecated, undefined);
+			resetDatabases();
+			assert.strictEqual(liveAttribute('RetiringLink', 'parent').deprecated, undefined);
 		});
 
 		it("keeps the primary key's declared fields beside the table settings", async function () {

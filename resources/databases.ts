@@ -143,7 +143,7 @@ import {
 	type FullTextDefinition,
 	type FullTextIndexGenerations,
 } from './fullTextSchema.ts';
-import { projectAttributesToProperties } from './jsonSchemaTypes.ts';
+import { type AttributeDeprecation, projectAttributesToProperties } from './jsonSchemaTypes.ts';
 import {
 	definitionsEqual,
 	mergePeerFullTextDefinitions,
@@ -230,6 +230,7 @@ type PersistedRelationship = {
 	elements?: { type: string };
 	relationship: { from?: string; to?: string; filterMissing?: boolean };
 	target: RelationshipTarget;
+	deprecated?: AttributeDeprecation;
 };
 
 type RelationshipHydration = {
@@ -264,6 +265,7 @@ function normalizeRelationships(attributes: any[]): PersistedRelationship[] {
 			target: { database: target.database, table: target.table },
 		};
 		if (attribute.type === 'array') definition.elements = { type: attribute.elements?.type };
+		if (attribute.deprecated) definition.deprecated = attribute.deprecated;
 		relationships.push(definition);
 	}
 	return relationships;
@@ -278,7 +280,8 @@ function relationshipEquals(left: any, right: any): boolean {
 		left?.relationship?.to === right?.relationship?.to &&
 		left?.relationship?.filterMissing === right?.relationship?.filterMissing &&
 		left?.target?.database === right?.target?.database &&
-		left?.target?.table === right?.target?.table
+		left?.target?.table === right?.target?.table &&
+		JSON.stringify(left?.deprecated) === JSON.stringify(right?.deprecated)
 	);
 }
 
@@ -1796,6 +1799,7 @@ function createCatalogRelationship(definition: PersistedRelationship, targetTabl
 		relationship: { ...definition.relationship },
 		target: { ...definition.target },
 	};
+	if (definition.deprecated) attribute.deprecated = { ...definition.deprecated };
 	const targetDefinition = {
 		tableClass: targetTable,
 		type: targetTable.tableName,

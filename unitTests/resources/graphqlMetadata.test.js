@@ -394,8 +394,25 @@ describe('GraphQL parser — metadata capture (#1095)', () => {
 				['name: String @deprecated(sunset: "2027-02-30")', /RFC 3339 date/],
 				['name: String @deprecated(sunset: "2027/06/01")', /RFC 3339 date/],
 				['name: String @deprecated(sunset: "2027-06-01T12:00")', /RFC 3339 date/],
+				['name: String @deprecated(sunset: "2027-06-01T24:00:00Z")', /RFC 3339 date/],
+				['name: String @deprecated(sunset: "2027-06-01T12:00:00+24:00")', /RFC 3339 date/],
+				['name: String @deprecated(sunset: "2027-13-01")', /RFC 3339 date/],
 			])
 				await assert.rejects(declare(field), (error) => error.statusCode === 400 && message.test(error.message), field);
+		});
+
+		it('accepts every RFC 3339 form of a sunset', () => {
+			const { isSunsetDate } = require('#src/resources/jsonSchemaTypes');
+			for (const sunset of [
+				'2028-02-29',
+				'2027-06-01T12:00:00Z',
+				'2027-06-01t12:00:00z',
+				'2027-06-01T12:00:00.25-05:30',
+				'2016-12-31T23:59:60Z',
+			])
+				assert.strictEqual(isSunsetDate(sunset), true, sunset);
+			for (const sunset of ['2027-02-29', '2027-04-31', '2027-06-01T12:60:00Z', '2027-06-01 12:00:00Z', 20270601])
+				assert.strictEqual(isSunsetDate(sunset), false, String(sunset));
 		});
 
 		it('reads a deprecation from a static properties declaration', () => {
@@ -406,6 +423,8 @@ describe('GraphQL parser — metadata capture (#1095)', () => {
 			assert.deepStrictEqual(plain.deprecated, {});
 			assert.deepStrictEqual(detailed.deprecated, { reason: 'gone', sunset: '2027-06-01' });
 			assert.strictEqual(projectPropertiesToAttributes({ live: { deprecated: false } })[0].deprecated, undefined);
+			const [key] = projectPropertiesToAttributes({ id: { type: 'string', primaryKey: true, deprecated: true } });
+			assert.strictEqual(key.deprecated, undefined, 'a primary key is never marked deprecated');
 			for (const [fragment, message] of [
 				[{ deprecated: 'yes' }, /"bad\.deprecated" must be a boolean/],
 				[{ deprecated: true, deprecationReason: 5 }, /"bad\.deprecationReason" must be a string/],

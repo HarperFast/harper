@@ -152,10 +152,6 @@ function parseDecideDirective(directive: DirectiveNode, property: any): DecideCo
 	return config;
 }
 
-/**
- * `@deprecated(reason, sunset)`: the spec directive, plus `sunset`, a Harper argument naming the RFC 3339
- * date or date-time after which the field may be removed.
- */
 function parseDeprecatedDirective(directive: DirectiveNode, fieldName: string): AttributeDeprecation {
 	const target = `@deprecated on "${fieldName}"`;
 	const args: { reason?: string; sunset?: string } = {};

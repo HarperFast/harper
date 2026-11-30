@@ -22,6 +22,7 @@ function run() {
 			createdTime: attribute(PeerStamped, 'createdAt')?.assignCreatedTime,
 			updatedTime: attribute(PeerStamped, 'updatedAt')?.assignUpdatedTime,
 			nameDeprecated: attribute(PeerStamped, 'name')?.deprecated,
+			orgDeprecated: attribute(RelMember, 'org')?.deprecated,
 			orgIndexRegistered: Boolean(RelMember?.indices.org),
 			memberOrg: member?.org?.id ?? null,
 			orgMembers: org?.members?.map((related) => related.id) ?? null,

@@ -673,6 +673,15 @@ describe('openApi — declared dialect compliance (3.0.3)', () => {
 					required: ['kind'],
 				},
 			},
+			get: {
+				query: {
+					type: 'object',
+					properties: {
+						current: { type: 'string' },
+						retired: { type: 'string', deprecated: true, deprecationReason: 'use current' },
+					},
+				},
+			},
 		};
 		Contract.outputSchemas = { post: { type: 'object', properties: { tag: { type: 'string', const: 'ok' } } } };
 
@@ -772,6 +781,11 @@ describe('openApi — declared dialect compliance (3.0.3)', () => {
 			description: 'Deprecated: use kind',
 			deprecated: true,
 		});
+		const parameters = doc.paths['/contract'].get.parameters;
+		const retired = parameters.find((parameter) => parameter.name === 'retired');
+		expect(retired.deprecated, 'a deprecated contract query parameter').to.equal(true);
+		expect(retired.schema).to.deep.equal({ type: 'string', description: 'Deprecated: use current', deprecated: true });
+		expect(parameters.find((parameter) => parameter.name === 'current')).to.not.have.property('deprecated');
 	});
 
 	it('emits the properties under test (guards the walk assertions against an empty document)', () => {

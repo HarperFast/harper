@@ -322,6 +322,21 @@ directive @relationship(
 ) on FIELD_DEFINITION
 
 """
+The GraphQL specification's @deprecated, with Harper's optional sunset argument.
+OpenAPI and MCP tool schemas mark a deprecated field and show its reason and sunset.
+"""
+directive @deprecated(
+	"""
+	Why the field is deprecated and what to use instead.
+	"""
+	reason: String = "No longer supported"
+	"""
+	The RFC 3339 date (2027-06-01) or date-time after which the field may be removed.
+	"""
+	sunset: String
+) on FIELD_DEFINITION | ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION | ENUM_VALUE
+
+"""
 Hash the primary key to a fixed slot, whose database map names a shard.
 slots is database-wide, optional, and 1..65536; omitted adopts the map count or defaults to 1024.
 by and slotFrom are not supported yet (harper-pro#1178).

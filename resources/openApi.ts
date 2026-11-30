@@ -229,11 +229,7 @@ export function generateJsonApi(resources: Resources, serverHttpURL: string) {
 					if (attr.description && !props[name].description) props[name].description = attr.description;
 					props[name] = deprecatedSchema(props[name], attr.deprecated);
 				}
-				if (!isUndeclaredRequiredAttribute(attr)) {
-					const parameter = new Parameter(name, 'query', props[name]);
-					if (attr.deprecated) parameter.deprecated = true;
-					queryParamsArray.push(parameter);
-				}
+				if (!isUndeclaredRequiredAttribute(attr)) queryParamsArray.push(new Parameter(name, 'query', props[name]));
 			}
 		}
 
@@ -644,6 +640,8 @@ function Parameter(name, i, type) {
 	this.name = name;
 	this.in = i;
 	this.schema = type;
+	// a Parameter Object has its own `deprecated`; OpenAPI does not infer it from the schema's
+	if (type?.deprecated) this.deprecated = true;
 }
 
 /**

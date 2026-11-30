@@ -52,23 +52,28 @@ export interface JsonSchemaFragment {
 	sunset?: string;
 }
 
-/** A field's `@deprecated` declaration. Metadata only: reads, writes and indexing are unchanged. */
 export interface AttributeDeprecation {
 	reason?: string;
 	/** An RFC 3339 full-date (`2027-06-01`) or date-time, as declared. */
 	sunset?: string;
 }
 
-const SUNSET_PATTERN = /^(\d{4})-(\d{2})-(\d{2})(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))?$/;
+const SUNSET_PATTERN =
+	/^(\d{4})-(\d{2})-(\d{2})(?:[Tt](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|[+-](\d{2}):(\d{2})))?$/;
 
+/** RFC 3339 §5.6: a full-date, or a date-time whose time-offset is required. */
 export function isSunsetDate(value: unknown): value is string {
 	if (typeof value !== 'string') return false;
 	const match = SUNSET_PATTERN.exec(value);
-	if (!match || Number.isNaN(Date.parse(value))) return false;
-	// Date.parse rolls an impossible day such as 2027-02-30 over into the next month instead of rejecting it
-	const [, year, month, day] = match.map(Number);
-	const date = new Date(Date.UTC(year, month - 1, day));
-	return date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+	if (!match) return false;
+	const [year, month, day, hour, minute, second, offsetHour, offsetMinute] = match.slice(1).map(Number);
+	const lastDayOfMonth = new Date(0);
+	lastDayOfMonth.setUTCFullYear(year, month, 0);
+	if (month < 1 || month > 12 || day < 1 || day > lastDayOfMonth.getUTCDate()) return false;
+	if (match[4] === undefined) return true;
+	// 60 is a leap second
+	if (hour > 23 || minute > 59 || second > 60) return false;
+	return match[7] === undefined || (offsetHour <= 23 && offsetMinute <= 59);
 }
 
 /**
@@ -333,7 +338,8 @@ function fragmentToAttribute(
 		if (normalizedEnum) attr.enum = [...normalizedEnum.values()];
 		if (fragment.format) attr.format = fragment.format;
 		const deprecation = fragmentDeprecation(name, fragment);
-		if (deprecation) attr.deprecated = deprecation;
+		// as in a GraphQL schema, a client cannot stop sending the key it addresses records by
+		if (deprecation && !attr.isPrimaryKey) attr.deprecated = deprecation;
 		return attr;
 	} finally {
 		ancestors.delete(fragment);
@@ -702,10 +708,7 @@ function emitAttributeSchema(
 	}
 }
 
-/**
- * Mark an emitted schema `deprecated` (a JSON Schema and OpenAPI 3.0 keyword) and append the reason and
- * sunset to its description, which neither vocabulary has a keyword for.
- */
+/** JSON Schema and OpenAPI 3.0 have a `deprecated` keyword but none for a reason or sunset. */
 export function markDeprecated(
 	fragment: JsonSchemaFragment,
 	deprecation: AttributeDeprecation | undefined

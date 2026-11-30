@@ -164,6 +164,7 @@ describe('mcp/tools/application — contract nullability in JSON Schema 2020-12 
 				],
 			},
 			{ name: 'tags', type: 'array', elements: { type: 'String' } },
+			{ name: 'nick', type: 'String', deprecated: { reason: 'use meta.label', sunset: '2027-06-01' } },
 		],
 	};
 
@@ -235,6 +236,15 @@ describe('mcp/tools/application — contract nullability in JSON Schema 2020-12 
 		const validate = strict2020(tool.inputSchema);
 		assert.ok(validate({ id: '1', meta: { label: 'a', count: null }, tags: [null] }), JSON.stringify(validate.errors));
 		assert.ok(!validate({ id: '1', meta: { label: null } }), 'nullable:false nested field must reject null');
+	});
+
+	it('moves a projected deprecation reason and sunset into the description', () => {
+		const tool = [...toolsByName().values()].find((t) => t.name.startsWith('create_'));
+		assert.deepStrictEqual(tool.inputSchema.properties.nick, {
+			type: ['string', 'null'],
+			deprecated: true,
+			description: 'Deprecated (sunset 2027-06-01): use meta.label',
+		});
 	});
 
 	it('converts nested nullability in the output schema but keeps its root an object', () => {

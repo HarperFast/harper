@@ -656,7 +656,7 @@ export class ProductInventory extends Resource {
 
 For complex types and nested structures, JSON Schema vocabulary applies (`type`, `enum`, `required`, `additionalProperties`, etc.). Per-property `description` flows into both MCP `inputSchema.properties[*].description` and OpenAPI `components.schemas[*].properties[*].description`.
 
-To mark a property deprecated, set `deprecated: true`, optionally with `deprecationReason` (a string) and `sunset` (an RFC 3339 date or date-time), the same declaration a schema's [`@deprecated`](../database/schema.md#deprecated) directive makes <VersionBadge version="v5.5.0" />. MCP and OpenAPI mark the property `deprecated: true` and append the reason and sunset to its description. A `deprecationReason` or `sunset` without `deprecated: true` makes the declaration invalid.
+A programmatic Resource marks a property deprecated with `deprecated: true`, optionally with `deprecationReason` (a string) and `sunset` (an RFC 3339 date or date-time), the same declaration a schema's [`@deprecated`](../database/schema.md#deprecated) directive makes <VersionBadge version="v5.5.0" />. MCP and OpenAPI mark the property `deprecated: true` and append the reason and sunset to its description. A `deprecationReason` or `sunset` without `deprecated: true` makes the declaration invalid, and a deprecated primary key is not marked.
 
 **Inheritance composes naturally.** Extend a `@table @export` Resource and override individual entries with spread:
 
