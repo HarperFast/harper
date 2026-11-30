@@ -376,31 +376,31 @@ export class ResourceBridge extends BridgeMethods {
 		});
 	}
 
-	/**
-	 * @param storedKeys the ids were read back from storage, so each is dispatched as that exact key
-	 */
+	/** `storedKeys`: the ids were read back from storage (`records` always are). */
 	async deleteRecords(deleteObj, storedKeys = false) {
 		const Table: any = getTable(deleteObj);
+		const suppliedIds = deleteObj.ids || deleteObj.hash_values;
+		const ids: Id[] = suppliedIds
+			? Array.isArray(suppliedIds)
+				? suppliedIds
+				: Array.from(suppliedIds)
+			: deleteObj.records.map((record) => record[Table.primaryKey]);
+		const exactKeys = storedKeys || !suppliedIds;
+		// Table.delete(id) reads an id that is not a key value as a query: null and `{}` match the whole
+		// table. Joi does not cover the SQL and internal callers.
+		for (let i = 0; i < ids.length; i++) {
+			const id = ids[i];
+			if (id == null) throw new ClientError('Invalid primary key of null', 400);
+			if (!exactKeys && !isRecordId(id)) throw new ClientError(`Invalid primary key at index ${i}`, 400);
+		}
 		const context: Context = { user: deleteObj.hdb_user };
 		if (deleteObj.replicateTo) context.replicateTo = deleteObj.replicateTo;
 		if (deleteObj.replicatedConfirmation != null) context.replicatedConfirmation = deleteObj.replicatedConfirmation;
 		return transaction(context, async (transaction) => {
-			const suppliedIds: Id[] = deleteObj.ids || deleteObj.hash_values;
-			const ids: Id[] = suppliedIds || deleteObj.records.map((record) => record[Table.primaryKey]);
-			// `records` come from a SQL selection, so they are stored keys too.
-			const exactKeys = storedKeys || !suppliedIds;
-			// An id that is not a key value must never reach Table.delete(id): it is read as a query
-			// target and deletes every record it matches (null and `{}` match the whole table). Reject
-			// the batch before touching anything; Joi does not cover the SQL and internal callers.
-			for (let i = 0; i < ids.length; i++) {
-				const id = ids[i];
-				if (id == null) throw new ClientError('Invalid primary key of null', 400);
-				if (!exactKeys && !isRecordId(id)) throw new ClientError(`Invalid primary key at index ${i}`, 400);
-			}
 			const deleted = [];
 			const skipped = [];
 			for (const id of ids) {
-				// A stored key is its own identity: as a bare argument `['k1']` would address `'k1'`.
+				// As a bare argument the stored key `[5]` would address `5`.
 				if (await Table.delete(exactKeys ? { id } : id, context)) deleted.push(id);
 				else skipped.push(id);
 			}

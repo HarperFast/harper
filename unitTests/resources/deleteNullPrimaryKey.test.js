@@ -59,8 +59,6 @@ describe('ResourceBridge.deleteRecords rejects a null primary key', () => {
 	});
 });
 
-// An element of `hash_values`/`ids` names one record. Table.delete(id) reads anything else as a
-// query target, so the bridge rejects the whole batch before its first delete.
 describe('ResourceBridge.deleteRecords accepts only primary key values as ids', () => {
 	const SEED = ['k1', 'k2', 5, [1, 2], ['tenantA', 1], ['tenantA', null], 12345678901234567890n];
 	const target = { schema: 'data', table: 'IdShapeDelete' };
@@ -125,6 +123,22 @@ describe('ResourceBridge.deleteRecords accepts only primary key values as ids', 
 			});
 		}
 	}
+
+	it('rejects ids in an iterable that is not an array', async () => {
+		await assert.rejects(
+			() => harperBridge.deleteRecords({ ...target, ids: new Set(['k2', {}]) }),
+			/Invalid primary key at index 1/
+		);
+		await assertOnlyDeleted([]);
+	});
+
+	it('a composite key too large to encode is a 400, and the valid id before it is not deleted', async () => {
+		await assert.rejects(
+			() => harperBridge.deleteRecords({ ...target, ids: ['k2', ['a', 'x'.repeat(100000)]] }),
+			(error) => error instanceof ClientError && error.statusCode === 400
+		);
+		await assertOnlyDeleted([]);
+	});
 
 	it('deletes exactly the records named by scalar and composite keys', async () => {
 		const ids = ['k1', 5, ['tenantA', null], 12345678901234567890n];
@@ -203,10 +217,15 @@ describe('ResourceBridge.deleteRecords accepts only primary key values as ids', 
 
 		it('an array of one null is a 400, not a TypeError', async () => {
 			await assert.rejects(
-				transaction((context) => Table.delete([null], context)),
-				(error) => error instanceof ClientError && error.statusCode === 400
+				transaction(async (context) => Table.delete([null], context)),
+				/Using an argument with a value of null for delete, is not allowed/
 			);
 			await assertOnlyDeleted([]);
+		});
+
+		it('Table.get(array) resolves the same way', async () => {
+			assert.strictEqual((await Table.get([5])).id, 5);
+			assert.throws(() => Table.get([null]), /Using an argument with a value of null for get, is not allowed/);
 		});
 
 		it('an id part followed by a query part does not delete the id', async () => {

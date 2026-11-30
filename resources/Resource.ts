@@ -895,6 +895,11 @@ function transactional(
 						if (query.slice) {
 							query = query.slice(idPartCount, query.length);
 							if (query.length === 0) {
+								if (id == null && (options.method === 'get' || options.method === 'delete')) {
+									throw new ClientError(
+										`Using an argument with a value of ${id} for ${options.method}, is not allowed`
+									);
+								}
 								query = new RequestTarget();
 								query.id = id;
 							}
