@@ -30,7 +30,11 @@ import {
 } from '../security/deferredAuthentication.ts';
 import { toCloseReason } from './serverHelpers/webSocketCloseReason.ts';
 import { completeMultipartBody, cancelMultipartBody } from './serverHelpers/multipartForm.ts';
-import { EVENT_STREAM_RESUME_MODES, resumeTableEventStream } from './serverHelpers/eventStreamResume.ts';
+import {
+	EVENT_STREAM_RESUME_MODES,
+	resumeTableEventStream,
+	type EventStreamResume,
+} from './serverHelpers/eventStreamResume.ts';
 
 import { Request } from '../server/serverHelpers/Request.ts';
 import { RequestTarget } from '../resources/RequestTarget.ts';
@@ -332,7 +336,7 @@ function applyReadPreconditions(response, request, method: string, lastModified?
 	return response;
 }
 
-async function http(request: Request, nextHandler, resources: Resources, httpOptions: any) {
+async function http(request: Request, nextHandler, resources: Resources, httpOptions: any, mountKey: string) {
 	const headersObject = request.headers.asObject;
 	const isSse = headersObject.accept === 'text/event-stream';
 	const method = isSse ? 'CONNECT' : request.method;
@@ -564,7 +568,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 					return completeMultipartBody(request.data, undefined);
 				case 'CONNECT':
 					// websockets? and event-stream
-					if (isSse) resumeTableEventStream(resource, target, request, httpOptions.eventStreamResume);
+					if (isSse) resumeTableEventStream(resource, target, request, mountResumeModes.get(mountKey)?.mode);
 					return completeMultipartBody(
 						request.data,
 						resource.connect ? resource.connect(target, null, request) : missingMethod(resource, 'connect')
@@ -848,6 +852,9 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 // enable `rest` under different root-config mounts each need their own chain — a single global
 // `started` flag registered only the first, silently 404ing the other application's REST API.
 const startedMounts = new Set<string>();
+// The route's handler serves every application's tables, but registers with the first one's options, so the
+// resume mode is the route's: whichever application sets it, read when a stream opens.
+const mountResumeModes = new Map<string, { mode: EventStreamResume; application: string }>();
 let addedMetrics;
 let connectionCount = 0;
 function reportConnections(metrics) {
@@ -881,11 +888,20 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 	// plugin's raw urlPath did collide (mount '/a' + 'bc' and mount '/ab' + 'c' both gave '/abc').
 	const route = scope.routeFor(httpOptions as any);
 	const mountKey = `${route.host ?? ''}|${route.urlPath ?? ''}`;
+	if (eventStreamResume !== undefined) {
+		const routeMode = mountResumeModes.get(mountKey);
+		if (routeMode !== undefined && routeMode.mode !== eventStreamResume) {
+			throw new Error(
+				`rest.eventStreamResume is ${eventStreamResume} in ${scope.appName} but ${routeMode.mode} in ${routeMode.application}, which serves the same route; it applies to every table the route serves, so set it once`
+			);
+		}
+		mountResumeModes.set(mountKey, { mode: eventStreamResume, application: scope.appName });
+	}
 	if (startedMounts.has(mountKey)) return;
 	startedMounts.add(mountKey);
 	scope.server.http(
 		(request: any, nextHandler) =>
-			request.isWebSocket ? undefined : http(request, nextHandler, resources, httpOptions),
+			request.isWebSocket ? undefined : http(request, nextHandler, resources, httpOptions, mountKey),
 		{ after: 'authentication', ...(httpOptions as any) }
 	);
 	if ((httpOptions as any).webSocket === false) return;

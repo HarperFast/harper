@@ -28,7 +28,7 @@
 							"type": "string",
 							"enum": ["checkpoint", "position"],
 							"default": "checkpoint",
-							"description": "How a table's Server-Sent Events stream resumes from Last-Event-ID on RocksDB. checkpoint: checkpoint tokens that account for out-of-order and late replicated writes. position: change events carry log positions as their ids (with exceptions the reference lists), any node of the cluster can resume it, and no checkpoint events are sent; a resume skips a write that committed or arrived with an earlier log position while the client was away."
+							"description": "How the Server-Sent Events streams of every table on this REST route resume from Last-Event-ID on RocksDB; applications sharing a route must not set different values. checkpoint: checkpoint tokens that account for out-of-order and late replicated writes. position: change events carry log positions as their ids (with exceptions the reference lists), any node of the cluster can resume it, and no checkpoint events are sent; a resume skips a write that committed or arrived with an earlier log position while the client was away."
 						}
 					}
 				}
