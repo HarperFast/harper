@@ -2,6 +2,9 @@ const { setupTestDBPath } = require('../testUtils');
 const { loadGQLSchema } = require('#src/resources/graphql');
 const harperBridge = require('#src/dataLayer/harperBridge/harperBridge').default;
 const { transaction } = require('#src/resources/transaction');
+const { deleteRecord } = require('#src/dataLayer/delete');
+const { ClientError } = require('#src/utility/errors/hdbError');
+const { inspect } = require('node:util');
 const assert = require('node:assert');
 
 // The Operations API `delete` is guarded up front by deleteValidator, but the SQL `DELETE` path
@@ -53,5 +56,169 @@ describe('ResourceBridge.deleteRecords rejects a null primary key', () => {
 
 	after(async () => {
 		await tables.NullPkDelete?.indexingOperation;
+	});
+});
+
+// An element of `hash_values`/`ids` names one record. Table.delete(id) reads anything else as a
+// query target, so the bridge rejects the whole batch before its first delete.
+describe('ResourceBridge.deleteRecords accepts only primary key values as ids', () => {
+	const SEED = ['k1', 'k2', 5, [1, 2], ['tenantA', 1], ['tenantA', null], 12345678901234567890n];
+	const target = { schema: 'data', table: 'IdShapeDelete' };
+	let Table;
+
+	before(async () => {
+		setupTestDBPath();
+		await loadGQLSchema(`
+		type IdShapeDelete @table {
+			id: Any @primaryKey
+			name: String @indexed
+		}`);
+		Table = tables.IdShapeDelete;
+	});
+
+	beforeEach(async () => {
+		await transaction((context) => Table.delete({}, context));
+		await transaction(async (context) => {
+			for (const id of SEED) await Table.put({ id, name: 'a' }, context);
+		});
+		assert.strictEqual((await liveIds()).length, SEED.length);
+	});
+
+	async function liveIds() {
+		const ids = [];
+		for await (const record of Table.search({})) ids.push(record.id);
+		return ids;
+	}
+
+	async function assertOnlyDeleted(deletedIds) {
+		const expected = SEED.filter((id) => !deletedIds.some((deleted) => inspect(deleted) === inspect(id)));
+		assert.deepStrictEqual((await liveIds()).map(inspect).sort(), expected.map(inspect).sort());
+	}
+
+	const notKeyValues = [
+		['an empty object', {}],
+		['a conditions object', { conditions: [{ attribute: 'name', value: 'a' }] }],
+		['a limit object', { limit: 1 }],
+		['an object carrying an id', { id: 'k1' }],
+		['an empty array', []],
+		['an array of one null', [null]],
+		['a nested null array', [[null]]],
+		['an array with an object part', ['k1', {}]],
+		['a Buffer, which names the composite key of its bytes', Buffer.from([1, 2])],
+		['a Date', new Date(5)],
+		['a boolean', true],
+		['NaN', NaN],
+	];
+	for (const field of ['hash_values', 'ids']) {
+		for (const [label, id] of notKeyValues) {
+			it(`rejects ${label} in ${field}, after a valid id, and deletes nothing`, async () => {
+				await assert.rejects(
+					() => harperBridge.deleteRecords({ ...target, [field]: ['k2', id] }),
+					(error) => {
+						assert.ok(error instanceof ClientError, `expected a ClientError, got ${error}`);
+						assert.strictEqual(error.statusCode, 400);
+						assert.strictEqual(error.message, 'Invalid primary key at index 1');
+						return true;
+					}
+				);
+				await assertOnlyDeleted([]);
+			});
+		}
+	}
+
+	it('deletes exactly the records named by scalar and composite keys', async () => {
+		const ids = ['k1', 5, ['tenantA', null], 12345678901234567890n];
+		const result = await harperBridge.deleteRecords({ ...target, hash_values: ids });
+		assert.deepStrictEqual(result.deleted_hashes, ids);
+		assert.deepStrictEqual(result.skipped_hashes, []);
+		await assertOnlyDeleted(ids);
+	});
+
+	it('a caller-supplied one-element array addresses its element', async () => {
+		await harperBridge.deleteRecords({ ...target, ids: [['k2']] });
+		await assertOnlyDeleted(['k2']);
+	});
+
+	// `[5]` and `5` are different stored keys (`['k1']` and `'k1'` encode to the same one).
+	describe('stored keys', () => {
+		beforeEach(() => transaction((context) => Table.put({ id: [5], name: 'a' }, context)));
+		afterEach(() => transaction((context) => Table.delete({ id: [5] }, context)));
+
+		it('`records` hold stored keys: a one-element array key is deleted as itself, not as its element', async () => {
+			const result = await harperBridge.deleteRecords({ ...target, records: [{ id: [5] }] });
+			assert.deepStrictEqual(result.deleted_hashes, [[5]]);
+			assert.ok((await Table.get({ id: [5] })) == null);
+			await assertOnlyDeleted([]);
+		});
+
+		it('ids flagged as stored keys are deleted as themselves', async () => {
+			await harperBridge.deleteRecords({ ...target, ids: [[5], [1, 2]] }, true);
+			assert.ok((await Table.get({ id: [5] })) == null);
+			await assertOnlyDeleted([[1, 2]]);
+		});
+
+		it('a caller-supplied one-element array addresses its element', async () => {
+			await harperBridge.deleteRecords({ ...target, ids: [[5]] });
+			assert.ok((await Table.get({ id: [5] })) != null);
+			assert.ok((await Table.get(5)) == null);
+		});
+	});
+
+	it('the `delete` operation rejects a query-shaped id with a 400 and deletes nothing', async () => {
+		for (const field of ['hash_values', 'ids']) {
+			await assert.rejects(
+				() => deleteRecord({ operation: 'delete', ...target, [field]: ['k2', {}] }),
+				(error) => {
+					assert.strictEqual(error.statusCode, 400);
+					assert.strictEqual(
+						error.message,
+						`'${field}[1]' must be a primary key value: a string, a number, or an array of key parts`
+					);
+					return true;
+				}
+			);
+		}
+		await assertOnlyDeleted([]);
+		const result = await deleteRecord({ operation: 'delete', ...target, ids: ['k2'] });
+		assert.strictEqual(result.message, '1 of 1 record successfully deleted');
+		await assertOnlyDeleted(['k2']);
+	});
+
+	it('Table.delete(query) from JavaScript still deletes by query', async () => {
+		await transaction((context) => Table.delete({}, context));
+		assert.deepStrictEqual(await liveIds(), []);
+		await transaction(async (context) => {
+			await Table.put({ id: 'k1', name: 'a' }, context);
+			await Table.put({ id: 'other', name: 'b' }, context);
+		});
+		await transaction((context) => Table.delete({ conditions: [{ attribute: 'name', value: 'a' }] }, context));
+		assert.deepStrictEqual(await liveIds(), ['other']);
+	});
+
+	describe('Table.delete(array) resolves a one-part id by the number of parts', () => {
+		it('a one-element array addresses its element, whatever its type', async () => {
+			await transaction((context) => Table.delete([5], context));
+			await assertOnlyDeleted([5]);
+		});
+
+		it('an array of one null is a 400, not a TypeError', async () => {
+			await assert.rejects(
+				transaction((context) => Table.delete([null], context)),
+				(error) => error instanceof ClientError && error.statusCode === 400
+			);
+			await assertOnlyDeleted([]);
+		});
+
+		it('an id part followed by a query part does not delete the id', async () => {
+			await assert.rejects(
+				transaction((context) => Table.delete(['k1', {}], context)),
+				(error) => error instanceof ClientError && error.statusCode === 400
+			);
+			await assertOnlyDeleted([]);
+		});
+	});
+
+	after(async () => {
+		await Table?.indexingOperation;
 	});
 });

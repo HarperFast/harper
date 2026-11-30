@@ -295,6 +295,8 @@ Deletes records by primary key values.
 }
 ```
 
+Each item of `ids` (or its alias `hash_values`) is a primary key value: a string, a number, or, for a composite key, an array of key parts. A one-element array names the same record as its element. Any other item, such as `null` or an object, is rejected with a `400` and no record is deleted.
+
 ### `search_by_id`
 
 Returns records matching the given primary key values. Use `"get_attributes": ["*"]` to return all attributes.

@@ -3,6 +3,7 @@ import {
 	validateFullTextScoringOptions,
 } from '../../resources/indexes/fullTextQueryProtocol.ts';
 import searchValidator from '../../validation/searchValidator.ts';
+import { isRecordId } from '../../validation/deleteValidator.ts';
 import { randomUUID } from 'node:crypto';
 import { threadId } from 'node:worker_threads';
 import {
@@ -375,25 +376,32 @@ export class ResourceBridge extends BridgeMethods {
 		});
 	}
 
-	async deleteRecords(deleteObj) {
+	/**
+	 * @param storedKeys the ids were read back from storage, so each is dispatched as that exact key
+	 */
+	async deleteRecords(deleteObj, storedKeys = false) {
 		const Table: any = getTable(deleteObj);
 		const context: Context = { user: deleteObj.hdb_user };
 		if (deleteObj.replicateTo) context.replicateTo = deleteObj.replicateTo;
 		if (deleteObj.replicatedConfirmation != null) context.replicatedConfirmation = deleteObj.replicatedConfirmation;
 		return transaction(context, async (transaction) => {
-			const ids: Id[] =
-				deleteObj.ids || deleteObj.hash_values || deleteObj.records.map((record) => record[Table.primaryKey]);
-			// A null/undefined hash value must never reach Table.delete: with no key bound it is coerced
-			// into a whole-collection target and silently deletes EVERY record in the table (reported as
-			// "1 of 1 record successfully deleted"). Reject before touching anything, mirroring the
-			// primary-key guard search_by_id already enforces. See HarperFast/studio#1199.
-			for (const id of ids) {
+			const suppliedIds: Id[] = deleteObj.ids || deleteObj.hash_values;
+			const ids: Id[] = suppliedIds || deleteObj.records.map((record) => record[Table.primaryKey]);
+			// `records` come from a SQL selection, so they are stored keys too.
+			const exactKeys = storedKeys || !suppliedIds;
+			// An id that is not a key value must never reach Table.delete(id): it is read as a query
+			// target and deletes every record it matches (null and `{}` match the whole table). Reject
+			// the batch before touching anything; Joi does not cover the SQL and internal callers.
+			for (let i = 0; i < ids.length; i++) {
+				const id = ids[i];
 				if (id == null) throw new ClientError('Invalid primary key of null', 400);
+				if (!exactKeys && !isRecordId(id)) throw new ClientError(`Invalid primary key at index ${i}`, 400);
 			}
 			const deleted = [];
 			const skipped = [];
 			for (const id of ids) {
-				if (await Table.delete(id, context)) deleted.push(id);
+				// A stored key is its own identity: as a bare argument `['k1']` would address `'k1'`.
+				if (await Table.delete(exactKeys ? { id } : id, context)) deleted.push(id);
 				else skipped.push(id);
 			}
 			return createDeleteResponse(deleted, skipped, (transaction as any).timestamp);
@@ -435,11 +443,14 @@ export class ResourceBridge extends BridgeMethods {
 		let i = 0;
 		let ids = [];
 		const chunkDelete = async () => {
-			const deleteRes = await this.deleteRecords({
-				schema: deleteObj.schema,
-				table: deleteObj.table,
-				ids,
-			});
+			const deleteRes = await this.deleteRecords(
+				{
+					schema: deleteObj.schema,
+					table: deleteObj.table,
+					ids,
+				},
+				true
+			);
 			deletedIds.push(...deleteRes.deleted_hashes);
 			skippedIds.push(...deleteRes.skipped_hashes);
 			await asyncSetTimeout(DELETE_PAUSE_MS);
