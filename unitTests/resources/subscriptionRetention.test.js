@@ -18,7 +18,15 @@ const STDERR_TAIL = 64 * 1024;
 function measureInChildProcess() {
 	// the overrides mocha.init.js scrubs, so a preload in the child cannot reach the parent's storage before it runs
 	const env = { ...process.env };
-	for (const name of ['ROOTPATH', 'STORAGE_PATH', 'SCHEMAS_DATA_PATH']) delete env[name];
+	for (const name of [
+		'ROOTPATH',
+		'STORAGE_PATH',
+		'SCHEMAS_DATA_PATH',
+		'HARPER_DEFAULT_CONFIG',
+		'HARPER_CONFIG',
+		'HARPER_SET_CONFIG',
+	])
+		delete env[name];
 	return new Promise((resolve, reject) => {
 		const child = fork(path.join(__dirname, 'fixtures/subscriptionRetention.cjs'), [String(CHILD_DEADLINE_MS)], {
 			env,
@@ -34,7 +42,8 @@ function measureInChildProcess() {
 		}, KILL_AFTER_MS);
 		child.on('error', (error) => {
 			childError ??= error;
-			if (child.pid === undefined) {
+			// a failed spawn, or a kill that failed, so no close is coming
+			if (child.pid === undefined || killed) {
 				clearTimeout(timer);
 				reject(error);
 			}
