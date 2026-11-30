@@ -6,7 +6,7 @@ section: Authentication
 
 After you drop a user, Harper returns HTTP 401 for their [operation tokens](/reference/v5/security/jwt-authentication), even before the tokens expire. Their session cookies stop identifying them too: the built-in session lookup requires an active stored user. Applications that establish sessions for external identities can supply those principals through `server.getUser`.
 
-A request that carries the session cookie of a dropped or deactivated user is handled as an anonymous request, and local trust (`authentication.authorizeLocal`) does not apply to it. The Operations API and routes that require a user answer 401. A WebSocket connection is closed after the handshake with close code 3000. A Resource that allows anonymous access answers as it does for any anonymous request.
+A request that carries the session cookie of a dropped or deactivated user is handled as an anonymous request, and local trust (`authentication.authorizeLocal`) does not apply to it. Protected Operations API routes and operations, and application routes that require a user, answer 401. A WebSocket connection is closed after the handshake with close code 3000. A Resource that allows anonymous access answers as it does for any anonymous request.
 
 Sign-in keeps working with that cookie attached. The Operations API `login`, the built-in `login` component, and a Resource that calls [`context.login`](/reference/v5/resources/resource-api#session-and-login-from-a-resource) verify the new credentials, issue a new session ID, and remove the old session. `login` now returns after the session is stored.
 
