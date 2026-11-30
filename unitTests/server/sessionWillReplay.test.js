@@ -8,8 +8,11 @@ const env = require('#src/utility/environment/environmentManager');
 const { localPrincipal } = require('#src/security/user');
 const { setMainIsWorker } = require('#js/server/threads/manageThreads');
 const { waitFor } = require('../waitFor');
+const { setTimeout: delay } = require('node:timers/promises');
 
 const { listReplicationPeers } = require('#src/server/replicationMembership');
+const { replicationConfirmation } = require('#src/resources/DatabaseTransaction');
+const { ClientError } = require('#src/utility/errors/hdbError');
 
 const PREVIOUS_PROCESS = 'previous-process';
 const LOCAL_WILL_USER = { username: 'local', _localPrincipal: true };
@@ -83,10 +86,10 @@ describe('MQTT will replay at startup', function () {
 		await waitFor(async () => (await willRows('back')).length === 0, { message: 'its row is deleted' });
 	});
 
-	it('retains a replacement written to the scanned key while the old will is publishing', async () => {
+	it('holds a reconnect until the old will it races has been published and removed', async () => {
 		const { name, T } = topicTable();
-		const clientId = 'replaced-during-publication';
-		const dead = await crashedConnection(name, clientId, 1);
+		const clientId = 'reconnect-during-publication';
+		await crashedConnection(name, clientId, 1);
 		const started = Promise.withResolvers();
 		const resume = Promise.withResolvers();
 		class DelayedTopic extends T {
@@ -98,35 +101,88 @@ describe('MQTT will replay at startup', function () {
 		}
 		Resources.resources.set(name, DelayedTopic, { mqtt: true });
 		const replay = replayOrphanedWills();
+		let connected = false;
+		let reconnect;
 		try {
 			await started.promise;
-			const old = await wills().get(dead.willId);
-			await wills().put({ ...old, processIncarnation, data: { value: 2 } });
+			reconnect = connectWithWill(name, clientId, 2).then((session) => {
+				connected = true;
+				return session;
+			});
+			await delay(100);
+			assert.strictEqual(connected, false, 'CONNECT waits while the old will publishes');
 		} finally {
 			resume.resolve();
 			await replay;
+			Resources.resources.set(name, T, { mqtt: true });
 		}
-		assert.strictEqual((await wills().get(dead.willId)).data.value, 2);
+		const live = await reconnect;
+		assert.strictEqual((await T.get(clientId)).value, 1);
+		assert.deepStrictEqual(
+			(await willRows(clientId)).map((row) => row.id),
+			[live.willId]
+		);
 	});
 
-	for (const retain of [false, true]) {
-		it(`collects the committed replication position of a ${retain ? 'retained' : 'transient'} shutdown will`, async () => {
-			const { T, name } = topicTable();
-			const session = await getSession({
-				clientId: 'confirm',
-				user: localPrincipal(),
-				clean: true,
-				will: { ...willFor(name, 'confirm', 1), retain },
+	describe('shutdown confirmation', () => {
+		afterEach(() => replicationConfirmation(undefined));
+
+		for (const retain of [false, true]) {
+			it(`waits for every peer to confirm a ${retain ? 'retained' : 'transient'} shutdown will`, async () => {
+				const { T, name } = topicTable();
+				const clientId = `confirm-${retain}`;
+				const session = await getSession({
+					clientId,
+					user: localPrincipal(),
+					clean: true,
+					will: { ...willFor(name, clientId, 1), retain },
+				});
+				const requested = [];
+				const confirmed = Promise.withResolvers();
+				replicationConfirmation((database, version, count) => {
+					requested.push({ database, version, count });
+					return confirmed.promise;
+				});
+				let settled = false;
+				const publication = session.publishWill(session.willId, 2).then(() => (settled = true));
+				await waitFor(() => requested.length === 1, { message: 'the will commit waits for confirmation' });
+				const audit = [...T.auditStore.getRange({ start: 1 })].find((entry) => entry.recordId === clientId);
+				assert(audit, 'the topic database contains the published will');
+				assert.deepStrictEqual(requested[0], { database: T.databaseName, version: audit.txnLogKey, count: 2 });
+				assert.strictEqual(settled, false, 'the publication waits for its peers');
+				confirmed.resolve();
+				await publication;
+				if (retain) assert.strictEqual((await T.get(clientId)).value, 1);
+				await session.deleteShutdownWill(session.willId);
 			});
-			const positions = new Map();
-			await session.publishWill(session.willId, positions);
-			const publication = [...T.auditStore.getRange({ start: 1 })].find((entry) => entry.recordId === 'confirm');
-			assert(publication, 'the topic database contains the published will');
-			const logPosition = publication.txnLogKey;
-			assert.strictEqual(positions.get(T.databaseName), logPosition, 'confirm the will publication in its database');
+		}
+
+		it('keeps a shutdown will published when its peers never confirm it', async () => {
+			const { T, name } = topicTable();
+			const session = await connectWithWill(name, 'unconfirmed', 3);
+			replicationConfirmation(() => Promise.reject(new Error('no peer answered')));
+			assert(await session.publishWill(session.willId, 1));
+			assert.strictEqual((await T.get('unconfirmed')).value, 3);
 			await session.deleteShutdownWill(session.willId);
 		});
-	}
+
+		it('publishes a shutdown will unconfirmed when its database replicates to fewer peers', async () => {
+			const { T, name } = topicTable();
+			const session = await connectWithWill(name, 'fewer-peers', 4);
+			const counts = [];
+			replicationConfirmation(
+				() => Promise.resolve(),
+				(_database, count) => {
+					counts.push(count);
+					if (count > 1) throw new ClientError('Cannot confirm replication to more nodes than this database has');
+				}
+			);
+			assert(await session.publishWill(session.willId, 3));
+			assert.deepStrictEqual(counts, [3]);
+			assert.strictEqual((await T.get('fewer-peers')).value, 4);
+			await session.deleteShutdownWill(session.willId);
+		});
+	});
 
 	it('keeps the shutdown publisher in charge if the client drops during its will delay', async () => {
 		const { T, name } = topicTable();
@@ -149,10 +205,8 @@ describe('MQTT will replay at startup', function () {
 	it('does not start a shutdown publication after the drain deadline', async () => {
 		const { T, name } = topicTable();
 		const session = await connectWithWill(name, 'past-deadline', 1);
-		const positions = new Map();
-		await session.publishWill(session.willId, positions, AbortSignal.abort());
+		assert.strictEqual(await session.publishWill(session.willId, 0, AbortSignal.abort()), false);
 		assert.equal(await T.get('past-deadline'), null);
-		assert.strictEqual(positions.size, 0);
 		await session.deleteShutdownWill(session.willId);
 	});
 

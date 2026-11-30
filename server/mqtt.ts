@@ -24,7 +24,6 @@ import { forComponent as loggerForComponent } from '../utility/logging/harper_lo
 import { EventEmitter } from 'node:events';
 import { verifyCertificate } from '../security/certificateVerification/index.ts';
 import { setTimeout as delay } from 'node:timers/promises';
-import { registeredReplicationConfirmation } from '../resources/DatabaseTransaction.ts';
 import { listReplicationPeers } from './replicationMembership.ts';
 import { registerMqttProcessDrain } from './threads/mqttProcessShutdown.ts';
 import { registerShutdownDrain } from '../components/shutdownDrain.ts';
@@ -403,7 +402,6 @@ async function prepareShutdownWills(
 	draining = true;
 	if (liveConnections.size === 0) return async () => {};
 	const deadline = Math.min(deadlineMs, Date.now() + 5000);
-	const committed = new Map<string, number>();
 	const settled: { session: DurableSubscriptionsSession; id: [string, string] }[] = [];
 	let closed = false;
 	let finished = false;
@@ -413,6 +411,12 @@ async function prepareShutdownWills(
 	const timer = setTimeout(abort, Math.max(0, deadline - Date.now()));
 	if (signal?.aborted) abort();
 	const wills = Array.from(liveConnections).filter((connection) => connection.session?.willId);
+	let confirmations = 0;
+	try {
+		confirmations = listReplicationPeers().length;
+	} catch (error) {
+		mqttLog.warn('Could not read replication peers to confirm MQTT shutdown wills', error);
+	}
 	try {
 		const publications = wills.map(async (connection) => {
 			const session = connection.session;
@@ -427,26 +431,17 @@ async function prepareShutdownWills(
 			const id = session.willId;
 			if (!id || finished) return;
 			session.willId = undefined;
-			if ((await session.publishWill(id, committed, stop.signal)) && !workerRestart) {
+			if ((await session.publishWill(id, confirmations, stop.signal)) && !workerRestart) {
 				if (closed) await session.deleteShutdownWill(id);
 				else settled.push({ session, id });
 			}
 		});
-		const confirm = async () => {
-			for (const result of await Promise.allSettled(publications))
-				if (result.status === 'rejected' && !stop.signal.aborted)
-					mqttLog.warn('MQTT shutdown will failed', result.reason);
-			if (!committed.size || finished) return;
-			const peers = listReplicationPeers();
-			if (!peers.length) return;
-			const confirmReplication = registeredReplicationConfirmation();
-			if (!confirmReplication) throw new Error('No replication confirmation available for an MQTT will');
-			await Promise.all(
-				Array.from(committed, ([database, position]) => confirmReplication(database, position, peers.length))
-			);
-		};
 		await Promise.race([
-			confirm(),
+			Promise.allSettled(publications).then((results) => {
+				for (const result of results)
+					if (result.status === 'rejected' && !stop.signal.aborted)
+						mqttLog.warn('MQTT shutdown will failed', result.reason);
+			}),
 			new Promise<void>((resolve) => {
 				if (stop.signal.aborted) resolve();
 				else stop.signal.addEventListener('abort', () => resolve(), { once: true });

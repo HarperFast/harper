@@ -1,4 +1,3 @@
-import { DELETE_IF_VERSION } from '../resources/Table.ts';
 import { getDatabases, table } from '../resources/databases.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 import { MAXIMUM_KEY } from 'ordered-binary';
@@ -140,13 +139,13 @@ async function settleOrphan(id: string | [string, string], publish: boolean, sto
 		}
 		attempt();
 	});
+	// Every connection writes a key of its own, so once a process has gone, only holders of this lock
+	// write its rows: a plain delete cannot remove a replacement.
 	try {
-		const version = store.getEntry(id)?.version;
 		const row = await wills.get(id, {});
 		if (!row || stopping?.() || row.processIncarnation === processIncarnation) return false;
-		if (version === undefined || store.getEntry(id)?.version !== version) return false;
-		if (publish) await replayLastWill(row, version, stopping);
-		else await wills.delete(id, { [DELETE_IF_VERSION]: version });
+		if (publish) await replayLastWill(row, stopping);
+		else await wills.delete(id, {});
 		return true;
 	} finally {
 		store.unlock(key);
@@ -202,12 +201,8 @@ export async function replayOrphanedWills(stopping = () => false) {
 	return complete && !stopping();
 }
 
-export async function replayLastWill(
-	will: any,
-	version = getLastWill().primaryStore.getEntry(will.id)?.version,
-	stopping?: () => boolean
-): Promise<void> {
-	if (version === undefined || stopping?.()) return;
+export async function replayLastWill(will: any, stopping?: () => boolean): Promise<void> {
+	if (stopping?.()) return;
 	const data = will.data;
 	const message = { ...will };
 	if (message.user?._scopedToken) {
@@ -229,7 +224,7 @@ export async function replayLastWill(
 		if (isPastBearerExpiry(persistedUser)) warn('Dropping will from an expired bearer token');
 		else await publishStoredWill(message, data, message);
 	}
-	await getLastWill().delete(will.id, { [DELETE_IF_VERSION]: version });
+	await getLastWill().delete(will.id, {});
 }
 
 /**
@@ -1104,18 +1099,23 @@ class SubscriptionsSession {
 			await getLastWill().delete(willId, {});
 		}
 	}
-	async publishWill(willId: [string, string], committed?: Map<string, number>, signal?: AbortSignal) {
+	/** The shutdown drain passes `confirmations`: the number of peers that must have the will before it resolves. */
+	async publishWill(willId: [string, string], confirmations?: number, signal?: AbortSignal) {
 		const will = await getLastWill().get(willId, {});
 		if (signal?.aborted) return false;
 		if (will && !isWillFromExpiredScopedToken(will) && !isPastBearerExpiry(will.user)) {
-			const context = this.createContext();
-			if (signal) context.signal = signal;
-			// A scoped will authorizes under its own embedded role, never the disconnecting
-			// session's user (which may be a later same-clientId reconnect).
-			if (will.user?._scopedToken) context.user = will.user;
-			else if (isLocalPrincipal(will.user)) context.user = localPrincipal();
-			const publish = committed ? publishStoredWill : publishMessage;
-			await publish(will, will.data, context, committed);
+			const contextFor = (replicatedConfirmation?: number) => {
+				const context = this.createContext();
+				if (signal) context.signal = signal;
+				if (replicatedConfirmation !== undefined) context.replicatedConfirmation = replicatedConfirmation;
+				// A scoped will authorizes under its own embedded role, never the disconnecting
+				// session's user (which may be a later same-clientId reconnect).
+				if (will.user?._scopedToken) context.user = will.user;
+				else if (isLocalPrincipal(will.user)) context.user = localPrincipal();
+				return context;
+			};
+			if (confirmations === undefined) await publishMessage(will, will.data, contextFor());
+			else await publishShutdownWill(will, contextFor, confirmations);
 		}
 		return true;
 	}
@@ -1136,16 +1136,28 @@ class SubscriptionsSession {
 		}
 	}
 }
-async function publishStoredWill(message: any, data: any, context: any, committed?: Map<string, number>) {
+async function publishStoredWill(message: any, data: any, context: any) {
 	try {
-		await publishMessage(message, data, context, committed);
+		await publishMessage(message, data, context);
 	} catch (error) {
 		if (![401, 403, 404].includes(error?.statusCode)) throw error;
 		warn('Dropping MQTT will rejected by its target', error.statusCode);
 	}
 }
 
-async function publishMessage(message: any, data: any, context: any, committed?: Map<string, number>) {
+async function publishShutdownWill(will: any, contextFor: (confirmations: number) => any, confirmations: number) {
+	try {
+		await publishStoredWill(will, will.data, contextFor(confirmations));
+	} catch (error) {
+		// Only the peers' acknowledgement failed: the will is already published here.
+		if (error?.replicationUnconfirmed) return warn('MQTT will published without replication confirmation', error);
+		// Replication refuses, before committing, a count above the peers this topic's database replicates to.
+		if (!confirmations || error?.statusCode !== 400) throw error;
+		await publishStoredWill(will, will.data, contextFor(0));
+	}
+}
+
+async function publishMessage(message: any, data: any, context: any) {
 	const { topic, retain } = message;
 	message = { ...message, data, async: true };
 	context.authorize = true;
@@ -1166,12 +1178,7 @@ async function publishMessage(message: any, data: any, context: any, committed?:
 
 	const resource = entry.Resource;
 
-	return transaction(context, (transaction) => {
-		if (committed) {
-			const tx = transaction as import('../resources/DatabaseTransaction.ts').DatabaseTransaction;
-			tx.committedReplicationPositions = committed;
-			tx.replicatedConfirmation = 0; // The shutdown batch confirms after local commit. Owner requirements still apply.
-		}
+	return transaction(context, () => {
 		return retain
 			? data === undefined
 				? resource.delete(target, context)

@@ -341,8 +341,7 @@ export class LMDBTransaction extends DatabaseTransaction {
 			// will fail and retry due to contention. This is used to determine when to give up on optimistic writes and
 			// use a real (async) transaction to get exclusive access to the data
 			if (db?.retryRisk) db.retryRisk *= 0.99; // gradually decay the retry risk
-			const positions = (this.root ?? this).committedReplicationPositions;
-			const requiresAbortableCommit = this.requestedConfirmationCount || this.hasExclusiveWrites || positions;
+			const requiresAbortableCommit = this.requestedConfirmationCount || this.hasExclusiveWrites;
 			if (!requiresAbortableCommit && this.writes.length + (db?.retryRisk || 0) < MAX_OPTIMISTIC_SIZE >> retries) {
 				this.markNativeCommitSubmitted();
 				nextCondition();
@@ -371,7 +370,7 @@ export class LMDBTransaction extends DatabaseTransaction {
 						doWrite(write);
 					}
 					this.refuseUnconfirmable();
-					if (this.confirmationCount || positions) {
+					if (this.confirmationCount) {
 						const afterPosition = latestAuditPosition(auditStore);
 						// This child holds the writer lock: a new audit key belongs to this batch, even
 						// when non-owner placement omitted every primary row.
@@ -395,8 +394,6 @@ export class LMDBTransaction extends DatabaseTransaction {
 						const store = this.writes[0]?.store;
 						if (store) completions.push(store.flushed);
 					}
-					const positions = (this.root ?? this).committedReplicationPositions;
-					if (positions) this.recordReplicationPosition(positions, committedLogPosition);
 					let confirmation: Promise<void>;
 					if (this.confirmationCount) {
 						// if we want to wait for replication confirmation, we need to track the transaction times

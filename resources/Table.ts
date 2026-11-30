@@ -496,7 +496,6 @@ try {
 	/* tolerate ESM cycle TDZ; bin entry will re-call later */
 }
 const LMDB_PREFETCH_WRITES = envMngr.get(CONFIG_PARAMS.STORAGE_PREFETCHWRITES);
-export const DELETE_IF_VERSION = Symbol('deleteIfVersion');
 const LOCK_TIMEOUT = 10000;
 let sourceFillLockTimeout = LOCK_TIMEOUT;
 /** Tests only: how long a source fill's record lock is held before it is released; `undefined` restores it. */
@@ -8735,11 +8734,6 @@ export function makeTable(options): TableResourceClass {
 					// from the indices here, not the pre-transaction record (harper#1968)
 					const priorStagedOp = priorStagedWrite(write);
 					const priorStaged = priorStagedOp?.stagedEntry;
-					const expected = (context as any)?.[DELETE_IF_VERSION];
-					if (expected !== undefined && expected !== (priorStaged ?? existingEntry)?.version) {
-						write.skipped = true;
-						return;
-					}
 					const existingRecord = priorStaged ? priorStaged.value : existingEntry?.value;
 					const txnLogKey = isRocksDB
 						? (reservedLocalKey(transaction) ?? (context as any)?.timestamp ?? txnTime)
