@@ -531,6 +531,8 @@ function emitAttributeSchema(
 	ancestors.add(attr);
 	try {
 		const fragment: JsonSchemaFragment = {};
+		// a client cannot stop sending the key it addresses records by
+		const deprecation = attr.isPrimaryKey ? undefined : attr.deprecated;
 		const reference = attr.relationship;
 		if (reference) {
 			const target = attr.relationshipReference;
@@ -543,12 +545,12 @@ function emitAttributeSchema(
 						items: {},
 						...(attr.description || label ? { description: attr.description || `Reference to ${label}.` } : {}),
 					},
-					attr.deprecated
+					deprecation
 				);
 			}
 			return markDeprecated(
 				attr.description || label ? { description: attr.description || `Reference to ${label}.` } : {},
-				attr.deprecated
+				deprecation
 			);
 		}
 		// `ignoreHidden` applies to this attribute only — a hidden sub-property of a surfaced primary key
@@ -700,7 +702,7 @@ function emitAttributeSchema(
 		}
 		// `hidden` / `primaryKey` / `assignCreatedTime` / `assignUpdatedTime` are Harper directives, not
 		// schema vocabulary — they never belong in an emitted document.
-		return markDeprecated(fragment, attr.isPrimaryKey ? undefined : attr.deprecated);
+		return markDeprecated(fragment, deprecation);
 	} finally {
 		ancestors.delete(attr);
 	}
@@ -713,8 +715,9 @@ export function markDeprecated(
 ): JsonSchemaFragment {
 	if (!deprecation) return fragment;
 	fragment.deprecated = true;
-	if (deprecation.reason || deprecation.sunset) {
-		const note = `Deprecated${deprecation.sunset ? ` (sunset ${deprecation.sunset})` : ''}${deprecation.reason ? `: ${deprecation.reason}` : ''}`;
+	const sunset = isSunsetDate(deprecation.sunset) ? deprecation.sunset : undefined;
+	if (deprecation.reason || sunset) {
+		const note = `Deprecated${sunset ? ` (sunset ${sunset})` : ''}${deprecation.reason ? `: ${deprecation.reason}` : ''}`;
 		fragment.description = fragment.description ? `${fragment.description}\n\n${note}` : note;
 	}
 	return fragment;

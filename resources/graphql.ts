@@ -509,8 +509,8 @@ async function processGraphQLSchema(
 							);
 						}
 					}
-					// A client cannot stop sending the key it addresses records by. This is valid GraphQL that loaded
-					// before @deprecated was kept, so it warns instead of failing the load.
+					// A client cannot stop sending the key it addresses records by; this is valid GraphQL, so it
+					// warns rather than failing the load.
 					if (property.deprecated && property.isPrimaryKey) {
 						logger.warn?.(
 							`@deprecated is ignored on the primary key "${property.name}", at ${describeLocation(field.loc)} in ${filePath}`

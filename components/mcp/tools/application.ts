@@ -58,12 +58,7 @@ import {
 } from '../customResourceRegistry.ts';
 import { notifyPromptsListChanged, notifyResourcesListChanged, notifyToolsListChanged } from '../listChanged.ts';
 import { decodeCursor, encodeCursor } from '../pagination.ts';
-import {
-	isSunsetDate,
-	markDeprecated,
-	resolveAttributes,
-	type JsonSchemaFragment,
-} from '../../../resources/jsonSchemaTypes.ts';
+import { markDeprecated, resolveAttributes, type JsonSchemaFragment } from '../../../resources/jsonSchemaTypes.ts';
 import { serializesToArray, wrapToolResult } from './results.ts';
 import { compileNameFilter, readNameList } from './nameFilter.ts';
 import {
@@ -245,8 +240,7 @@ function pathParamNames(path?: string): string[] {
  * Contract fragments mark nulls with OpenAPI 3.0's `nullable: true`, which JSON Schema 2020-12 (the MCP
  * tool-schema dialect) ignores. Rewrite it at every depth as a `"null"` member of `type` (and of `enum`).
  * A tool's root schema must stay `type: 'object'`, so a root `nullable` is dropped, not converted; so is
- * every `nullable` under `allowNull: false` (query params, since a URL cannot carry null). Harper's
- * `deprecationReason` and `sunset` move into the description, as in the table tools' schemas.
+ * every `nullable` under `allowNull: false` (query params, since a URL cannot carry null).
  */
 function toJsonSchemaNullability(schema: unknown, root = false, allowNull = true): unknown {
 	if (!schema || typeof schema !== 'object' || Array.isArray(schema)) return schema;
@@ -255,7 +249,7 @@ function toJsonSchemaNullability(schema: unknown, root = false, allowNull = true
 	else if (out.deprecated === true)
 		markDeprecated(out as JsonSchemaFragment, {
 			reason: typeof deprecationReason === 'string' ? deprecationReason : undefined,
-			sunset: isSunsetDate(sunset) ? sunset : undefined,
+			sunset: typeof sunset === 'string' ? sunset : undefined,
 		});
 	if (out.properties && typeof out.properties === 'object') {
 		out.properties = Object.fromEntries(

@@ -248,6 +248,7 @@ describe('test openApi module', () => {
 				},
 				{ type: 'Int', name: 'legacyCode', deprecated: {} },
 				{ type: 'String', name: 'note', deprecated: { reason: 'unused' } },
+				{ type: 'String', name: 'stale', deprecated: { reason: 'gone', sunset: 'soon' } },
 			]);
 			const { properties } = api.components.schemas.Dog;
 			assert.deepStrictEqual(properties.nick, {
@@ -257,6 +258,11 @@ describe('test openApi module', () => {
 			});
 			assert.deepStrictEqual(properties.legacyCode, { type: 'integer', format: 'Int', deprecated: true });
 			assert.deepStrictEqual(properties.note, { type: 'string', description: 'Deprecated: unused', deprecated: true });
+			assert.deepStrictEqual(
+				properties.stale,
+				{ type: 'string', description: 'Deprecated: gone', deprecated: true },
+				'a sunset that is not a date is left out'
+			);
 			assert.strictEqual(properties.name.deprecated, undefined);
 		});
 
