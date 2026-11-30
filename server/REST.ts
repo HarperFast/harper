@@ -899,13 +899,14 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 			mountResumeModes.set(mountKey, { mode: eventStreamResume, application: scope.appName });
 	};
 	if (startedMounts.has(mountKey)) return declareResumeMode();
-	startedMounts.add(mountKey);
 	scope.server.http(
 		(request: any, nextHandler) =>
 			request.isWebSocket ? undefined : http(request, nextHandler, resources, httpOptions, mountKey),
 		{ after: 'authentication', ...(httpOptions as any) }
 	);
-	// only once the route's handler is registered, so a failed registration declares nothing
+	// only once the route's handler is registered: after a failed registration the next application on the route
+	// registers it, rather than joining a route with no handler and declaring its mode there
+	startedMounts.add(mountKey);
 	declareResumeMode();
 	if ((httpOptions as any).webSocket === false) return;
 	scope.server.ws(

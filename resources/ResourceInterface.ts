@@ -330,7 +330,8 @@ export interface SubscriptionRequest extends RequestTarget {
 	 * `databaseGeneration` then checks the position against this node's own history of the table rather than a
 	 * generation, and refuses it with a 410 when it is below the start of this database generation, the table's
 	 * creation here, or a copy bound (rows a copy wrote with no history), or, for a collection, below the resume
-	 * floor. A write that committed or arrived with a key below the position is not replayed.
+	 * floor. A write that committed or arrived with a key below the position is not replayed. Refused with a 400
+	 * together with `reportProgress`, `resume`, `databaseGeneration` or `rawEvents`, and on an application branch.
 	 */
 	portablePositions?: boolean;
 	/**
