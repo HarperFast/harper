@@ -70,7 +70,7 @@ The option applies to every table served on the same REST route, which by defaul
 
 What this mode gives up, compared with checkpoint tokens:
 
-- A resume skips a write that committed, or arrived by replication, with a log position below the id while the client was away. A connected stream still delivers such a write when it arrives, unless the stream itself resumed and has already read past the write's position. An id resumes the stream it came from: sent to another URL of the same table, it is not refused, and that stream does not send its current records first.
+- A resume skips a write that committed, or arrived by replication, with a log position below the id while the client was away. A connected stream still delivers such a write when it arrives, unless the stream itself resumed and has already read past the write's position. An id resumes the stream it came from: sent to another URL of the same table, it is not refused, and that stream replays from the position instead of sending its current records first (a single record's stream sends the record's current state only when the record has no change after the position).
 - Resuming on another node widens that window to the replication lag: a write the first node had not received yet, which the second node already holds below the position, is skipped.
 - A quiet collection stream keeps an old position, which the retention floor can pass, and its resume is then refused with `410`.
 - The checks for a restore and for a table created after the position compare timestamps taken on different nodes, so they rely on the nodes' clocks agreeing. A gap in a node's replicated history, or a node that has not yet applied a table's drop and re-creation, is not detected.
