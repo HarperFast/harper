@@ -1,13 +1,28 @@
-// Child process half of subscriptionRetention.test.js: the heap is measured in a process that does nothing else.
+// Child half of subscriptionRetention.test.js.
+const deadline = Number(process.argv[2]);
+// armed before the requires, so a slow cold load counts against it
+const deadlineTimer = setTimeout(() => {
+	report({
+		error: `no measurement after ${deadline} ms; still active: ${process.getActiveResourcesInfo().join(', ')}`,
+	});
+}, deadline);
+let reported = false;
+function report(message) {
+	if (reported) return;
+	reported = true;
+	clearTimeout(deadlineTimer);
+	process.send(message, (error) => process.exit(error || message.error ? 1 : 0));
+}
+
 require('../../mocha.init.js');
 const { setupTestDBPath } = require('../../testUtils');
+const { assertNativeCoreTree } = require('../../perFileDatabaseTeardown.js');
 const { table } = require('#src/resources/databases');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { RequestTarget } = require('#src/resources/RequestTarget');
 const { setAnalyticsEnabled } = require('#src/resources/analytics/write');
 
 const COUNT = 2000;
-const deadline = Number(process.argv[2]);
 
 const heapUsed = () => {
 	global.gc();
@@ -50,16 +65,9 @@ async function measure() {
 		return target;
 	});
 	const record = await retainedPerSubscription(T, (i) => new RequestTarget(`/r${i % 10}`));
+	// the check mocha's file teardown runs on the native lane, which this process never reaches
+	assertNativeCoreTree();
 	return { collection, record };
 }
 
-function report(message) {
-	process.send(message, (error) => process.exit(error || message.error ? 1 : 0));
-}
-
-setTimeout(() => {
-	report({
-		error: `no measurement after ${deadline} ms; still active: ${process.getActiveResourcesInfo().join(', ')}`,
-	});
-}, deadline);
-measure().then(report, (error) => report({ error: error.stack ?? String(error) }));
+measure().then(report, (error) => report({ error: error?.stack ?? String(error) }));

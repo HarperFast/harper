@@ -68,9 +68,10 @@ just below it.
 A `process.memoryUsage()` delta has no identity to filter by, and on LMDB it has no synchronous
 window either: each `Table.subscribe()` leaves an lmdb-js read-transaction renewal timer that is
 released only on a timers-phase turn, the same turn in which the analytics aggregation can leave
-megabytes of unawaited writes in flight. Fork the test file and measure in the child, which does
-nothing else. Worked example: `measureInChildProcess()` in
-[`unitTests/resources/subscriptionRetention.test.js`](resources/subscriptionRetention.test.js).
+megabytes of unawaited writes in flight. Fork a child fixture that measures and does nothing else.
+Worked example: `measureInChildProcess()` in
+[`unitTests/resources/subscriptionRetention.test.js`](resources/subscriptionRetention.test.js), forking
+[`fixtures/subscriptionRetention.cjs`](resources/fixtures/subscriptionRetention.cjs).
 
 ### Candidates to convert (not confirmed flaky — do not describe as known-flaky)
 

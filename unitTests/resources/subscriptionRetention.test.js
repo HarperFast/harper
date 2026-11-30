@@ -13,20 +13,20 @@ const CHILD_DEADLINE_MS = 60_000;
 // the child reports a hang itself; this is for one whose event loop is blocked
 const KILL_AFTER_MS = CHILD_DEADLINE_MS + 10_000;
 const STDERR_TAIL = 64 * 1024;
+// the storage and config overrides mocha.init.js deletes, which the child must not see before it runs that
+const PARENT_OVERRIDES = new Set([
+	'ROOTPATH',
+	'STORAGE_PATH',
+	'SCHEMAS_DATA_PATH',
+	'HARPER_DEFAULT_CONFIG',
+	'HARPER_CONFIG',
+	'HARPER_SET_CONFIG',
+]);
 
 // A heap delta measured in the mocha process includes every other suite's work: unitTests/AGENTS.md, Remedy 3.
 function measureInChildProcess() {
-	// the overrides mocha.init.js scrubs, so a preload in the child cannot reach the parent's storage before it runs
 	const env = { ...process.env };
-	for (const name of [
-		'ROOTPATH',
-		'STORAGE_PATH',
-		'SCHEMAS_DATA_PATH',
-		'HARPER_DEFAULT_CONFIG',
-		'HARPER_CONFIG',
-		'HARPER_SET_CONFIG',
-	])
-		delete env[name];
+	for (const name of Object.keys(env)) if (PARENT_OVERRIDES.has(name.toUpperCase())) delete env[name];
 	return new Promise((resolve, reject) => {
 		const child = fork(path.join(__dirname, 'fixtures/subscriptionRetention.cjs'), [String(CHILD_DEADLINE_MS)], {
 			env,
@@ -34,35 +34,40 @@ function measureInChildProcess() {
 		});
 		let stderr = '';
 		let report;
-		let killed = false;
+		let deadlinePassed = false;
 		let childError;
+		let cleanupError;
 		const timer = setTimeout(() => {
-			killed = true;
+			// a descendant can hold stderr open after the child exits, and close waits for it
+			child.stderr?.destroy();
+			if (child.exitCode !== null || child.signalCode !== null) return;
+			deadlinePassed = true;
 			child.kill('SIGKILL');
 		}, KILL_AFTER_MS);
 		child.on('error', (error) => {
 			childError ??= error;
-			// a failed spawn, or a kill that failed, so no close is coming
-			if (child.pid === undefined || killed) {
+			// a failed spawn, or a failed kill at the deadline: close may never come
+			if (child.pid === undefined || deadlinePassed) {
 				clearTimeout(timer);
 				reject(error);
 			}
 		});
 		child.stderr?.on('data', (chunk) => (stderr = (stderr + chunk).slice(-STDERR_TAIL)));
 		child.on('message', (message) => (report = message));
-		// close, not exit: the report and stderr are complete only once the child's streams close
-		child.once('close', (code, signal) => {
-			clearTimeout(timer);
-			if (child.pid === undefined) return;
-			let cleanupError;
+		child.once('exit', () => {
 			try {
 				rmSync(path.join(ENV_DIR_PATH, String(child.pid)), { recursive: true, force: true, maxRetries: 5 });
 			} catch (error) {
 				cleanupError = error;
 			}
+		});
+		// close, not exit: the report and stderr are complete only once the child's streams close
+		child.once('close', (code, signal) => {
+			clearTimeout(timer);
+			if (child.pid === undefined) return;
 			const measured = Number.isFinite(report?.collection) && Number.isFinite(report?.record);
-			if (!killed && code === 0 && measured && !cleanupError) return resolve(report);
-			const ending = killed ? `was killed after ${KILL_AFTER_MS} ms` : `exited with ${signal ?? code}`;
+			if (!deadlinePassed && code === 0 && measured && !cleanupError) return resolve(report);
+			const ending = deadlinePassed ? `passed its ${KILL_AFTER_MS} ms deadline` : `exited with ${signal ?? code}`;
 			const cause =
 				report?.error ??
 				childError?.message ??
