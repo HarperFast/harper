@@ -211,15 +211,18 @@ suite('MQTT will replay after a crash (harper#3034, harper#4427)', { skip: skipS
 				await closed;
 				ok(Date.now() - since >= 2000, 'the old socket stayed open for the will delay');
 				let next: MqttClient;
-				ok(await waitFor(async () => {
-					try {
-						next = await connect({ clientId: id });
-						return true;
-					} catch (error) {
-						if ((error as NodeJS.ErrnoException).code !== 'ECONNREFUSED') throw error;
-						return false;
-					}
-				}, 30_000), 'a replacement worker bound the MQTT listener');
+				ok(
+					await waitFor(async () => {
+						try {
+							next = await connect({ clientId: id });
+							return true;
+						} catch (error) {
+							if ((error as NodeJS.ErrnoException).code !== 'ECONNREFUSED') throw error;
+							return false;
+						}
+					}, 30_000),
+					'a replacement worker bound the MQTT listener'
+				);
 				try {
 					await publish(next, id, 2);
 				} finally {
