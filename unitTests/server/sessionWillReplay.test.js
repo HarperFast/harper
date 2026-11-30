@@ -118,7 +118,10 @@ describe('MQTT will replay at startup', function () {
 			});
 			const positions = new Map();
 			await session.publishWill(session.willId, positions);
-			assert(positions.get(T.databaseName) > 0, 'a peer must confirm the topic database log');
+			const publication = [...T.auditStore.getRange({ start: 1 })].find((entry) => entry.recordId === 'confirm');
+			assert(publication, 'the topic database contains the published will');
+			const logPosition = publication.txnLogKey;
+			assert.strictEqual(positions.get(T.databaseName), logPosition, 'confirm the will publication in its database');
 			await session.deleteShutdownWill(session.willId);
 		});
 	}
