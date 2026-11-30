@@ -1,6 +1,6 @@
 import { databaseLiveHoldReason } from './databaseLiveGuard.ts';
 export { databaseLiveHoldReason } from './databaseLiveGuard.ts';
-import { cleanupUnusedBlobs, collectRetainedFileIds } from './blob.ts';
+import { cleanupUnusedBlobs, collectRetainedFileIds, withRestagedBlobSizes } from './blob.ts';
 import type { Transaction as LMDBTransaction } from 'lmdb';
 import { getNextMonotonicTime } from '../utility/lmdb/commonUtility.ts';
 import {
@@ -19,7 +19,7 @@ import { collapseChanges } from './tracked.ts';
 import * as harperLogger from '../utility/logging/harper_logger.ts';
 import type { Context, Id } from './ResourceInterface.ts';
 import * as envMngr from '../utility/environment/environmentManager.ts';
-import { CONFIG_PARAMS } from '../utility/hdbTerms.ts';
+import { CONFIG_PARAMS, SYSTEM_SCHEMA_NAME } from '../utility/hdbTerms.ts';
 import { onStartup } from '../utility/lifecycle.ts';
 import { convertToMS } from '../utility/common_utils.ts';
 import { settleBeforeDeadline, when } from '../utility/when.ts';
@@ -35,7 +35,7 @@ import {
 	localIssuanceFloor,
 	rekeyLocalRetry,
 	releaseLocalKey,
-	reserveLocalKey,
+	reserveLocalWriteKey,
 	reservedLocalKey,
 	transferLocalKey,
 } from './originClosedFloor.ts';
@@ -531,12 +531,15 @@ export function confirmingOwnerNames(store: any, owners: readonly string[], coun
 
 let confirmReplication;
 let confirmationFeasibility:
-	((databaseName: string, confirmationCount: number, residentPeerLists?: string[][]) => void) | undefined;
+	| ((databaseName: string, confirmationCount: number, residentPeerLists?: string[][], lockGoverned?: boolean) => void)
+	| undefined;
 /**
  * Register the replication layer's confirmation waiter, and optionally a check that runs before native
  * submission and throws when the requested confirmation can never be met, so the write never lands.
  * The registered waiter owns the explicit/automatic timeout configuration; core wraps post-commit
  * failures as uncertain outcomes and supplies the automatic-confirmation flag as its fifth argument.
+ * Both get a trailing `lockGoverned` flag: the record-lock minimum, not a requested count, sets how
+ * this commit is checked and awaited, so neither may stall it on peers that are gone.
  */
 export function replicationConfirmation(callback, feasibility?: typeof confirmationFeasibility) {
 	confirmReplication = callback;
@@ -544,6 +547,47 @@ export function replicationConfirmation(callback, feasibility?: typeof confirmat
 }
 export function registeredReplicationConfirmation() {
 	return confirmReplication;
+}
+
+let defaultWriteConfirmation = 0;
+let defaultRecordLockConfirmation = 0;
+/** Harper Pro registers these from `replication.confirmation` and `replication.recordLockConfirmation`. */
+export function setReplicationConfirmationDefaults(defaults: { writes?: number; recordLocks?: number }): void {
+	const writes = defaults.writes ?? 0;
+	const recordLocks = defaults.recordLocks ?? 0;
+	for (const [name, value] of [
+		['writes', writes],
+		['recordLocks', recordLocks],
+	] as const)
+		if (!Number.isSafeInteger(value) || value < 0)
+			throw new TypeError(`A replication confirmation default must be a non-negative integer, but ${name} is ${value}`);
+	defaultWriteConfirmation = writes;
+	defaultRecordLockConfirmation = recordLocks;
+}
+
+/** Harper Pro's tests read this to see what its registration set. */
+export function confirmationDefaultsConfigured(): boolean {
+	return defaultWriteConfirmation > 0 || defaultRecordLockConfirmation > 0;
+}
+
+/**
+ * Whether a commit's settlement must allow for a confirmation a later link arms after this one decides.
+ * Any later link may arm the lock minimum: a held lock's deferred write is bound before it is saved.
+ */
+function laterLinkMayArmConfirmation(link: DatabaseTransaction): boolean {
+	return defaultWriteConfirmation > 0 || (defaultRecordLockConfirmation > 0 && link.next != null);
+}
+
+/** LMDB has no cluster-granted locks, so only the write default can arm a later link. */
+export function writeConfirmationDefaultConfigured(): boolean {
+	return defaultWriteConfirmation > 0;
+}
+
+/** An explicitly set count, or undefined when none was set. A numeric string counts; any other non-number is unset. */
+export function explicitConfirmation(value: unknown): number | undefined {
+	const count = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
+	if (typeof count !== 'number' || Number.isNaN(count)) return undefined;
+	return count > 0 ? count : 0;
 }
 
 export function confirmReplicationAfterCommit(callback: () => unknown): Promise<void> {
@@ -855,8 +899,24 @@ export type TransactionWrite = {
 	instanceClosed?: boolean;
 };
 
-export function confirmsNothing(write: TransactionWrite): boolean {
-	return write.skipReplicationConfirmation || write.stagedAudit === 'none' || write.stagedAudit === 'local';
+// the replication sender skips a table declared `replicate: false`, so no peer acknowledges its writes
+const nodeLocalStores = new WeakMap<object, () => boolean>();
+export function registerStoreTable(store: object, isNodeLocal: () => boolean): void {
+	nodeLocalStores.set(store, isNodeLocal);
+}
+
+/**
+ * `classified` is the commit's own record of which stores are node-local, filled from the catalog once
+ * per table, so its feasibility check and its confirmation waiter agree.
+ */
+export function confirmsNothing(write: TransactionWrite, classified?: Map<object, boolean>): boolean {
+	if (write.skipReplicationConfirmation || write.stagedAudit === 'none' || write.stagedAudit === 'local') return true;
+	const isNodeLocal = nodeLocalStores.get(write.store);
+	if (!isNodeLocal) return false;
+	if (!classified) return isNodeLocal();
+	let nodeLocal = classified.get(write.store);
+	if (nodeLocal === undefined) classified.set(write.store, (nodeLocal = isNodeLocal()));
+	return nodeLocal;
 }
 
 export function closeWriteInstance(operation: TransactionWrite | null | undefined): void {
@@ -934,7 +994,16 @@ type RocksTransactionWithRetry = RocksTransaction & {
 	commitInFlight?: boolean;
 	committed?: boolean;
 	immediateCommit?: boolean;
+	// the record-lock minimum, decided before submission: the batch's locks are released before its
+	// confirmation waiter starts, and a logged retry reuses the handle
+	lockConfirmation?: number;
+	nodeLocalByStore?: Map<object, boolean>;
+	blobsAwaitingSize?: Blob[];
 };
+
+function lockConfirmationOf(transaction: RocksTransaction | undefined): number {
+	return (transaction as RocksTransactionWithRetry | undefined)?.lockConfirmation ?? 0;
+}
 
 // Crash-recovery replay sets `isRetry` before `save()`, so `hasStagedLog` is never set there.
 function hasDurableLog(transaction: RocksTransaction | null | undefined, error?: { hasLog?: boolean }): boolean {
@@ -1166,19 +1235,54 @@ export class DatabaseTransaction implements Transaction {
 	replicatedConfirmation: number;
 	declare requiresOwnerConfirmation?: boolean;
 	get requestedConfirmationCount(): number {
-		return this.replicatedConfirmation || 0;
+		return explicitConfirmation(this.replicatedConfirmation) ?? this.configuredConfirmation();
+	}
+	/**
+	 * A root's explicit count of 0 opts its other links out too; a positive one still reaches only the
+	 * first database, so the default covers the rest.
+	 */
+	configuredConfirmation(): number {
+		if (!defaultWriteConfirmation) return 0;
+		const root = this.root ?? this;
+		if (root !== this && explicitConfirmation(root.replicatedConfirmation) === 0) return 0;
+		if (this.sourceApply || this.isReplay || root.sourceApply || root.isReplay) return 0;
+		const databaseName =
+			(this.db as any)?.databaseName ?? this.writes.find((write) => write)?.store.rootStore.databaseName;
+		return databaseName === SYSTEM_SCHEMA_NAME ? 0 : defaultWriteConfirmation;
+	}
+	requestedConfirmationFor(transaction?: RocksTransaction): number {
+		return Math.max(this.requestedConfirmationCount, lockConfirmationOf(transaction));
+	}
+	confirmationCountFor(transaction?: RocksTransaction): number {
+		return Math.max(this.confirmationCount, lockConfirmationOf(transaction));
+	}
+	/**
+	 * Whether the record-lock minimum governs this commit: it holds a cluster-granted lock and no explicit
+	 * per-write count meets the minimum. An explicit count that does keeps its own semantics; the configured
+	 * write default does not count as explicit, so it never takes a locked commit out of governance.
+	 */
+	lockGoverned(transaction?: RocksTransaction): boolean {
+		const minimum = lockConfirmationOf(transaction);
+		return minimum > 0 && (explicitConfirmation(this.replicatedConfirmation) ?? 0) < minimum;
 	}
 	get confirmationCount(): number {
 		return Math.max(
 			this.requestedConfirmationCount,
 			this.requiresOwnerConfirmation &&
-				this.writes.some((write) => write?.saved && !confirmsNothing(write) && write.requiresOwnerConfirmation)
+				this.writes.some(
+					(write) => write?.saved && write.requiresOwnerConfirmation && !confirmsNothing(write, this.nodeLocalByStore)
+				)
 				? 1
 				: 0
 		);
 	}
 	checkedResidentPeerLists?: string[][] | null;
 	checkedFor?: RocksTransaction;
+	// LMDB submits with no native handle, so its commit's classification lives here
+	declare nodeLocalByStore?: Map<object, boolean>;
+	classifiedStores(transaction?: RocksTransaction): Map<object, boolean> | undefined {
+		return (transaction as RocksTransactionWithRetry | undefined)?.nodeLocalByStore ?? this.nodeLocalByStore;
+	}
 	// Set when this transaction is applying data from a canonical source of truth (replication peer
 	// or external caching source); its commits retry transient conflicts without the request-path
 	// retry cap. Propagated to chained (multi-store) transactions in txnForContext.
@@ -2415,17 +2519,21 @@ export class DatabaseTransaction implements Transaction {
 				? this.residentPeerLists(committedTransaction)
 				: (this.checkedResidentPeerLists ?? undefined);
 		this.checkedResidentPeerLists = undefined;
-		if (!this.requestedConfirmationCount && !residentPeerLists) return;
+		if (!this.requestedConfirmationFor(committedTransaction) && !residentPeerLists) return;
 		// writes that lost to newer entries appended nothing at the key, which peers would then pass only
 		// when some later write replicates
+		const classified = this.classifiedStores(committedTransaction);
 		let version = this.writes.some(
-			(write) => write?.saved && !confirmsNothing(write) && write.appendedTo === committedTransaction
+			(write) => write?.saved && !confirmsNothing(write, classified) && write.appendedTo === committedTransaction
 		)
 			? committedLogKey
 			: undefined;
+		// A skipped write landed nothing, and the key's version may be another node's, which this node's
+		// peers never acknowledge; under the lock minimum such a write has nothing to protect.
+		const skipLanded = version === undefined && this.lockGoverned(committedTransaction);
 		for (let i = this.writes.length - 1; i >= 0 && version === undefined; i--) {
 			const write = this.writes[i];
-			if (!write?.saved || confirmsNothing(write)) continue;
+			if (!write?.saved || confirmsNothing(write, classified) || (skipLanded && write.skipped)) continue;
 			version = write.store.getEntry(write.key)?.version;
 		}
 		if (version === undefined) return;
@@ -2438,11 +2546,13 @@ export class DatabaseTransaction implements Transaction {
 	 * adds no list: N confirmations from any list already come from N distinct peers.
 	 */
 	residentPeerLists(submitted?: RocksTransaction): string[][] | undefined {
-		const count = this.confirmationCount;
+		const count = this.confirmationCountFor(submitted);
+		const requested = this.requestedConfirmationFor(submitted);
+		const classified = this.classifiedStores(submitted);
 		let lists: Map<number | readonly string[], string[]> | undefined;
 		for (const write of this.writes) {
-			if (!write?.saved || confirmsNothing(write)) continue;
-			if (!this.requestedConfirmationCount && !write.requiresOwnerConfirmation) continue;
+			if (!write?.saved || confirmsNothing(write, classified)) continue;
+			if (!requested && !write.requiresOwnerConfirmation) continue;
 			if (write.residencyOwners) {
 				if (submitted && write.appendedTo !== submitted) continue;
 				(lists ??= new Map()).set(
@@ -2472,16 +2582,27 @@ export class DatabaseTransaction implements Transaction {
 		if ((transaction as RocksTransactionWithRetry)?.isRetry) return;
 		this.checkedResidentPeerLists = undefined;
 		this.checkedFor = transaction;
+		if (transaction) this.noteLockConfirmation(transaction);
 		try {
 			if (this.hasExclusiveWrites)
 				for (const write of this.writes) if (write?.saved && !write.skipped) write.checkResidency?.();
-			if (!this.confirmationCount || !this.writes.some((write) => write?.saved && !confirmsNothing(write))) return;
+			const confirmationCount = this.confirmationCountFor(transaction);
+			if (!confirmationCount) return;
+			const classified = new Map<object, boolean>();
+			if (transaction) (transaction as RocksTransactionWithRetry).nodeLocalByStore = classified;
+			else this.nodeLocalByStore = classified;
+			if (!this.writes.some((write) => write?.saved && !confirmsNothing(write, classified))) return;
 
 			const residentPeerLists = this.residentPeerLists(transaction);
-			if (!this.requestedConfirmationCount && !residentPeerLists) return;
+			if (!this.requestedConfirmationFor(transaction) && !residentPeerLists) return;
 			const databaseName = this.writes.find((write) => write)?.store.rootStore.databaseName;
 			if (databaseName) {
-				const result: any = confirmationFeasibility?.(databaseName, this.confirmationCount, residentPeerLists);
+				const result: any = confirmationFeasibility?.(
+					databaseName,
+					confirmationCount,
+					residentPeerLists,
+					this.lockGoverned(transaction)
+				);
 				if (result?.then) {
 					result.then(null, () => {});
 					throw new TypeError('A replication confirmation feasibility check must be synchronous');
@@ -2503,6 +2624,39 @@ export class DatabaseTransaction implements Transaction {
 			}
 			throw error;
 		}
+	}
+
+	/**
+	 * The record-lock minimum applies when this link holds a live cluster-granted lock, or the batch writes
+	 * a key through one, live or not (a hold handle can come from another transaction; the commit fence
+	 * refuses a write through a lapsed one). Only a batch that appends a write has anything to protect: a
+	 * lock-only commit, or a write that lost to a newer entry, would otherwise wait on the key's current
+	 * version, which can be another node's and which this node's peers never acknowledge.
+	 */
+	private noteLockConfirmation(transaction: RocksTransaction): void {
+		const txn = transaction as RocksTransactionWithRetry;
+		const applies =
+			defaultRecordLockConfirmation > 0 &&
+			Boolean(this.recordLocks || this.hasLeaseProtectedWrite) &&
+			this.writes.some((write) => write?.saved && write.appendedTo === transaction) &&
+			this.holdsClusterLock(transaction);
+		if (applies) txn.lockConfirmation = defaultRecordLockConfirmation;
+		else if (txn.lockConfirmation !== undefined) txn.lockConfirmation = undefined;
+	}
+
+	private holdsClusterLock(transaction: RocksTransaction): boolean {
+		if (this.recordLocks)
+			for (const storeMap of this.recordLocks.values())
+				for (const handle of storeMap.values()) if (handle.clusterTsR !== undefined && !handle.isExpired()) return true;
+		if (this.hasLeaseProtectedWrite)
+			for (const write of this.writes)
+				if (
+					write?.saved &&
+					write.lockHandle?.clusterTsR !== undefined &&
+					(!write.stagedOn || write.stagedOn === transaction)
+				)
+					return true;
+		return false;
 	}
 
 	/**
@@ -2877,7 +3031,7 @@ export class DatabaseTransaction implements Transaction {
 						}
 					}
 				}
-				const key = reserveLocalKey(operation.store.rootStore, transaction, txnTime || undefined);
+				const key = reserveLocalWriteKey(operation.store.rootStore, transaction, txnTime || undefined);
 				if (!txnTime) {
 					txnTime = key;
 					if (!concurrentClosedWrite) this.timestamp = key;
@@ -2972,7 +3126,15 @@ export class DatabaseTransaction implements Transaction {
 				let result: Promise<void> = (operation.before && runCommitHook(this, operation)) as Promise<void>;
 				if (result?.then) this.stageCompletion(result, transaction);
 				result = operation.beforeIntermediate?.() as Promise<void>;
-				if (result?.then) this.stageCompletion(result, transaction);
+				if (result?.then) {
+					this.stageCompletion(result, transaction);
+					// Not a source apply, as a policy until harper#4329: most of its writes do not await their blobs
+					if (operation.savedBlobs !== undefined && !this.sourceApply && !this.isReplay) {
+						for (const blob of operation.savedBlobs) {
+							if (blob.size == null) ((transaction as RocksTransactionWithRetry).blobsAwaitingSize ??= []).push(blob);
+						}
+					}
+				}
 			} else if (shouldStampStagedOn) operation.stagedOn = transaction;
 			if (lockHandle || this.recordLocks) operation.trackRecordVersion = true;
 			appliedByPriorAttempt = operation.appliedRecordVersion;
@@ -3386,6 +3548,118 @@ export class DatabaseTransaction implements Transaction {
 		return Boolean((this.root ?? this).committingWrites) && this.isChainCommitting();
 	}
 
+	/**
+	 * A fresh handle to re-stage `transaction`'s writes onto, taking over its log-key reservation and
+	 * active-commit slot. Not an isRetry round: the original never attempts a commit, so its log batch is
+	 * never written and the re-staged entries append to the new handle's own batch (installing its own
+	 * commit hook). Commit handlers re-base on entries reloaded through it, as on a retry.
+	 */
+	private openReplayTransaction(
+		transaction: RocksTransaction | undefined,
+		timestamp: number | undefined
+	): RocksTransactionWithRetry {
+		const original = transaction as RocksTransactionWithRetry | undefined;
+		const replayTransaction = new RocksTransaction((this.writes[0].store.store ?? this.db.store) as RocksStore, {
+			coordinatedRetry: true,
+		}) as RocksTransactionWithRetry;
+		if (original?.immediateCommit) replayTransaction.immediateCommit = true;
+		if (original?.blobsAwaitingSize) replayTransaction.blobsAwaitingSize = original.blobsAwaitingSize;
+		if (timestamp) replayTransaction.setTimestamp(timestamp);
+		transferLocalKey(transaction, replayTransaction);
+		const retries = (original?.retries ?? this.retries) + 1;
+		replayTransaction.retries = retries;
+		if (!replayTransaction.immediateCommit || this.open !== TRANSACTION_STATE.OPEN) this.retries = retries;
+		const prevStagedTxnTime = this.getHandleStagedTxnTime(transaction);
+		if (transaction) this.releaseActiveCommitHandle(transaction);
+		this.trackActiveCommitHandle(replayTransaction);
+		if (prevStagedTxnTime) this.setHandleStagedTxnTime(replayTransaction, prevStagedTxnTime);
+		return replayTransaction;
+	}
+
+	private restageOnto(
+		replayTransaction: RocksTransactionWithRetry,
+		options: CommitOptions,
+		writes: TransactionWrite[],
+		blobs: Blob[] | undefined
+	): void {
+		try {
+			withRestagedBlobSizes(blobs, () => {
+				for (const operation of writes) {
+					if (operation?.saved) this.save(operation, replayTransaction, true, options);
+				}
+			});
+		} catch (error) {
+			abortNativeTransaction(
+				replayTransaction,
+				'aborting a replay transaction whose re-save threw',
+				this.writes[0]?.store ?? this.db,
+				this.startedFrom
+			);
+			this.releaseActiveCommitHandle(replayTransaction);
+			this.abort(
+				false,
+				true,
+				replayTransaction.immediateCommit || this.hasSiblingCommitInFlight(replayTransaction)
+					? replayTransaction
+					: undefined
+			);
+			throw error;
+		}
+	}
+
+	private stagedBeforeBlobSizes(transaction: RocksTransaction): boolean {
+		const awaiting = (transaction as RocksTransactionWithRetry).blobsAwaitingSize;
+		return awaiting !== undefined && !hasDurableLog(transaction) && awaiting.some((blob) => blob.size != null);
+	}
+
+	private restageForBlobSizes(
+		original: RocksTransaction,
+		replayTransaction: RocksTransactionWithRetry,
+		options: CommitOptions,
+		isImmediateCommit: boolean
+	): void {
+		try {
+			const writes: TransactionWrite[] = [];
+			for (const write of this.writes) {
+				if (!write?.saved) continue;
+				if (isImmediateCommit ? write.stagedOn !== original : write.stagedOn && write.stagedOn !== original) continue;
+				if (write.stagedOn) write.stagedOn = replayTransaction;
+				writes.push(write);
+			}
+			this.restageOnto(replayTransaction, options, writes, (original as RocksTransactionWithRetry).blobsAwaitingSize);
+		} finally {
+			abortNativeTransaction(
+				original,
+				'releasing a transaction re-staged once its blob sizes were known',
+				this.writes[0]?.store ?? this.db,
+				this.startedFrom
+			);
+		}
+	}
+
+	private saveForCommit(
+		transaction: RocksTransaction | undefined,
+		options: CommitOptions,
+		retryRound: boolean,
+		isImmediateCommit: boolean
+	): RocksTransaction | undefined {
+		for (let i = 0; i < this.writes.length; i++) {
+			const operation = this.writes[i];
+			if (
+				!operation ||
+				(isImmediateCommit
+					? !retryRound || !operation.saved || operation.stagedOn !== transaction
+					: retryRound
+						? !operation.saved || (Boolean(operation.stagedOn) && operation.stagedOn !== transaction)
+						: Boolean(operation.saved) || (this.saveCommits && Boolean(operation.deferSave)))
+			)
+				continue;
+			this.save(operation, transaction, Boolean(operation.saved) || i < this.validated, options);
+			if (!transaction) transaction = this.transaction;
+		}
+		return transaction;
+	}
+
 	// A state this handles specially must also send a final commit away from endsScopeUnwritten()'s fast path.
 	protected performCommit(options: CommitOptions = {}): MaybePromise<CommitResolution> {
 		// reused across retries — the native layer resets it in place (fresh snapshot) on IsBusy/TryAgain —
@@ -3397,20 +3671,13 @@ export class DatabaseTransaction implements Transaction {
 			if (retryRound && this.activeCommitHandle && this.activeCommitHandle !== transaction) {
 				this.backfillActiveHandleWrites(this.activeCommitHandle);
 			}
-			for (let i = 0; i < this.writes.length; i++) {
-				let operation = this.writes[i];
-				if (
-					!operation ||
-					(isImmediateCommit
-						? !retryRound || !operation.saved || operation.stagedOn !== transaction
-						: retryRound
-							? !operation.saved || (Boolean(operation.stagedOn) && operation.stagedOn !== transaction)
-							: Boolean(operation.saved) || (this.saveCommits && Boolean(operation.deferSave)))
-				)
-					continue;
-				this.save(operation, transaction, Boolean(operation.saved) || i < this.validated, options);
-				if (!transaction) transaction = this.transaction;
-			}
+			const retrySizes = retryRound ? (transaction as RocksTransactionWithRetry).blobsAwaitingSize : undefined;
+			transaction =
+				retrySizes === undefined
+					? this.saveForCommit(transaction, options, retryRound, isImmediateCommit)
+					: withRestagedBlobSizes(retrySizes, () =>
+							this.saveForCommit(transaction, options, retryRound, isImmediateCommit)
+						);
 			if (transaction && (this.writes.length > 0 || hasDurableLog(transaction)))
 				this.trackActiveCommitHandle(transaction);
 		} catch (error) {
@@ -3517,40 +3784,10 @@ export class DatabaseTransaction implements Transaction {
 							// attempt already wrote its log batch). The original handle here never attempts a
 							// commit, so the replayed stagings must re-append their entries into the replay
 							// transaction's own batch — which also installs the replay's own commit hook.
-							const replayTransaction = new RocksTransaction(
-								(this.writes[0].store.store ?? this.db.store) as RocksStore,
-								{ coordinatedRetry: true }
-							);
-							if (this.timestamp) replayTransaction.setTimestamp(this.timestamp);
-							transferLocalKey(transaction, replayTransaction);
-							const retries = ((transaction as RocksTransactionWithRetry | undefined)?.retries ?? this.retries) + 1;
-							(replayTransaction as RocksTransactionWithRetry).retries = retries;
-							this.retries = retries; // a replay round: commit handlers re-base on the reloaded entries
-							const prevStagedTxnTime = this.getHandleStagedTxnTime(transaction);
-							if (transaction) this.releaseActiveCommitHandle(transaction);
-							this.trackActiveCommitHandle(replayTransaction);
-							if (prevStagedTxnTime) this.setHandleStagedTxnTime(replayTransaction, prevStagedTxnTime);
+							const retainedBlobs = (transaction as RocksTransactionWithRetry | undefined)?.blobsAwaitingSize;
+							const replayTransaction = this.openReplayTransaction(transaction, this.timestamp);
 							transaction = replayTransaction;
-							try {
-								for (const operation of this.writes) {
-									if (!operation?.saved) continue;
-									this.save(operation, replayTransaction, true, options);
-								}
-							} catch (error) {
-								abortNativeTransaction(
-									replayTransaction,
-									'aborting a replay transaction whose re-save threw',
-									this.writes[0]?.store ?? this.db,
-									this.startedFrom
-								);
-								this.releaseActiveCommitHandle(replayTransaction);
-								this.abort(
-									false,
-									true,
-									this.hasSiblingCommitInFlight(replayTransaction) ? replayTransaction : undefined
-								);
-								throw error;
-							}
+							this.restageOnto(replayTransaction, options, this.writes, retainedBlobs);
 						}
 						// with options.transaction set this is a retry round — the save loop above already
 						// re-staged the writes into it
@@ -3586,6 +3823,11 @@ export class DatabaseTransaction implements Transaction {
 					if (transaction) {
 						this.writes = this.writes.filter((write) => write); // filter out removed entries
 						if (this.hasSavedWriteForHandle(transaction, isImmediateCommit) || hasDurableLog(transaction)) {
+							if (!retryRound && this.stagedBeforeBlobSizes(transaction)) {
+								const original = transaction;
+								transaction = this.openReplayTransaction(original, original.getTimestamp());
+								this.restageForBlobSizes(original, transaction, options, isImmediateCommit);
+							}
 							// Commit retries can construct fresh ranges on this live handle after read ownership ends.
 							(transaction as OwnedHandle)[READ_OWNER] = undefined;
 							// Re-fence before submitting: the loop above skips operations already marked saved, so
@@ -3710,7 +3952,7 @@ export class DatabaseTransaction implements Transaction {
 								return this.commit({ ...options, transaction });
 							}
 							const committedTxnKey = reservedLocalKey(transaction);
-							const committedLogKey = this.confirmationCount ? committedTxnKey : undefined;
+							const committedLogKey = this.confirmationCountFor(transaction) ? committedTxnKey : undefined;
 							const committedTransaction = transaction;
 							const committedImmediate = Boolean(
 								(committedTransaction as RocksTransactionWithRetry | undefined)?.immediateCommit
@@ -3744,6 +3986,7 @@ export class DatabaseTransaction implements Transaction {
 									: !this.saveCommits || !this.hasSiblingCommitInFlight(committedTransaction)
 							)
 								this.releaseRecordLocks();
+							const laterLinkMayConfirm = laterLinkMayArmConfirmation(this);
 							if (this.next && !committedImmediate) {
 								// never forward options.transaction (a retry/replay round's HEAD-store handle) to
 								// the next store — it must commit its own writes through its own transaction
@@ -3762,7 +4005,8 @@ export class DatabaseTransaction implements Transaction {
 								if (store) completions.push(store.flushed);
 							}
 							let confirmation: Promise<void>;
-							if (this.confirmationCount) {
+							const confirmationCount = this.confirmationCountFor(committedTransaction);
+							if (confirmationCount) {
 								// if we want to wait for replication confirmation, we need to track the transaction times
 								// and when replication notifications come in, we count the number of confirms until we reach the desired number
 								const databaseName = this.writes[0]?.store.rootStore.databaseName;
@@ -3777,9 +4021,10 @@ export class DatabaseTransaction implements Transaction {
 											confirmReplication(
 												databaseName,
 												target.version,
-												this.confirmationCount,
+												confirmationCount,
 												target.residentPeerLists,
-												!this.requestedConfirmationCount
+												!this.requestedConfirmationFor(committedTransaction),
+												this.lockGoverned(committedTransaction)
 											)
 										);
 									}
@@ -3828,7 +4073,7 @@ export class DatabaseTransaction implements Transaction {
 							)
 								this.timestamp = 0; // reset the timestamp as well
 							const completed =
-								confirmation || (this.root ?? this).confirmationCount
+								confirmation || laterLinkMayConfirm || (this.root ?? this).confirmationCount
 									? settleCommitCompletions(completions, confirmation)
 									: Promise.all(completions);
 							return completed.then(

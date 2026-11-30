@@ -21,6 +21,10 @@ What an acknowledged write survives on a single node:
 
 For durability against machine, OS, power, or storage failure in a multi-node (Harper Pro) cluster, Harper relies on **replication confirmation** rather than local disk `fsync`. In production failures such as host failure or storage hardware loss, a local disk fails or becomes unreachable together with the rest of the machine, whereas an acknowledgement from a peer node on an independent machine means the write has been committed off-host. Because confirming RocksDB peers also commit to their own OS page cache without `fsync` and confirmation counts any `<k>` responding peers, surviving a power outage or site-wide failure requires peers in separate power or failure domains and setting `<k>` greater than the number of peers that share the writer's failure domain.
 
+Replication confirmation protects the cluster's copy of a write, not the writing node's own copy. After an OS crash or power loss, the writer can restart without its most recent commits even though peers confirmed them.
+
+<VersionBadge version="v5.5.0" /> On RocksDB, a Harper Pro node asks each peer, when it restarts, for the writes it originated that it may have lost, and applies the ones it is missing. Where Harper Pro cluster record locks are enabled (`replication.recordLocks`), a lock on that node that depends on its writes from before the restart waits until every peer has answered; if a peer does not answer before the lock's timeout (for example, because it is stopped), the lock fails with a 503 and can be retried once that peer is back. Writes made on that node without a record lock before recovery completes are not held back: an unlocked read-modify-write can still read the stale value.
+
 To require confirmation from `<k>` peer nodes before a write returns, use [replication confirmation](../replication/sharding.md):
 
 - **Operations API**: Set [`replicatedConfirmation: <k>`](../replication/sharding.md#replication-control-via-operations-api) in the operation payload. Omit `replicateTo` to use the database's configured replication (every node by default, unless [`replication.databases[].replicateTo`](../replication/sharding.md#replication-count) is set), or set `replicateTo` only when you also want to limit residency (dynamic sharding) to a fixed set of nodes.
@@ -492,7 +496,7 @@ Type: `number`
 
 Default: `100000`
 
-Tunes the heuristic used to evict entries early when reclamation priority is high. The heuristic considers each entry's remaining time-to-expiration, record size, and how long ago it was last refreshed. Lowering this evicts more aggressively when free space is critical; raising it preserves entries longer.
+Tunes the heuristic used to evict entries early when reclamation priority is high. The heuristic considers each entry's remaining time-to-expiration, record size, and how long ago it was last refreshed. Raising this evicts more aggressively when free space is critical; lowering it preserves entries longer.
 
 ```yaml
 storage:
@@ -506,17 +510,19 @@ For a deeper discussion of how `sourcedFrom` interacts with reclamation, see [Re
 
 ### Local replicas under storage pressure
 
-<VersionBadge version="v5.4.0" />
+<VersionBadge version="v5.4.0" /> <VersionBadge type="changed" version="v5.5.0" />
 
 <EngineBadge engines="RocksDB" />
 
-A [local replica](./schema.md#replicaexpiration-and-replicarefreshfraction) is a copy of a record owned by another node, so dropping one loses nothing: the next read fetches the record again. When free space is below the threshold, each reclamation check demotes replicas back to their indexed stubs, oldest deadline first, instead of waiting for `replicaExpiration` to pass.
+A [local replica](./schema.md#replicaexpiration-and-replicarefreshfraction) is a copy of a record owned by another node, so dropping one loses nothing: the next read fetches the record again. When free space is below the threshold, each reclamation check demotes replicas back to their indexed stubs, in primary-key order within the deadline cutoff, instead of waiting for `replicaExpiration` to pass.
 
-The _priority_ is the threshold divided by the free-space ratio. At priority `p`, a replica is kept for about `replicaExpiration / p`. With a threshold of `0.4` and 20% free, the priority is `2`, so a one-hour lifetime becomes about 30 minutes; on a full volume every replica older than 30 seconds is demoted. A record written in the last 30 seconds stays at any pressure, because it may be this node's own write that its owner has not received yet, and a `replicaExpiration` of 30 seconds or less is not shortened. A replica whose deadline is left from a longer earlier `replicaExpiration` goes last, at any pressure. Records this node owns and existing stubs are not touched. When free space is back above the threshold, replicas expire at their normal deadlines.
+The _priority_ is the threshold divided by the free-space ratio. At priority `p`, a replica is kept for about `replicaExpiration / p`. With a threshold of `0.4` and 20% free, the priority is `2`, so a one-hour lifetime becomes about 30 minutes; on a full volume every replica older than 30 seconds is demoted. A record written in the last 30 seconds stays at any pressure, because it may be this node's own write that its owner has not received yet, and a `replicaExpiration` of 30 seconds or less is not shortened. A replica whose deadline is left from a longer earlier `replicaExpiration` also qualifies at any pressure above the threshold. Records this node owns and existing stubs are not touched. When free space is back above the threshold, replicas expire at their normal deadlines.
 
-Replicas are only demoted when `storage.reclamation.interval` runs a check, and each check spends about a minute at most on a table (one batch at least, however long it takes), then moves on; what is left waits for the next check. A check also waits for a sweep already running on the table, and the first check after a restart can walk the table's rows once, if the normal sweep has not done so yet. Lower the interval if replicas accumulate faster than one run per interval can demote them.
+Replicas are only demoted when `storage.reclamation.interval` runs a check, and each check spends about a minute at most on a table (one batch at least, however long it takes), then moves on; what is left waits for the next check. Cleanup walks primary keys and rechecks free space as it goes. When its time budget expires, the next pressure check resumes at the next key. Lower the interval if replicas accumulate faster than one run per interval can demote them.
 
 Demoting a replica does not free disk at once. It replaces the row with a smaller stub, and RocksDB returns the space when compaction rewrites the old version, which ongoing writes trigger over time. Free space may not rise during a check, and on a volume with no room left the demotions themselves can fail to write. Reclamation slows the growth of a node's cache and shrinks it over time; it does not replace keeping enough free space for the data the node owns.
+
+While an indexed table holds replicas, periodic cleanup walks its local primary rows, including owned rows and stubs. The default one-hour replica lifetime schedules a pass every 15 minutes. An empty pass lets replica cleanup stand down. Renewing a replica rewrites the full primary value at its existing version. For example, keeping a hot 1 MiB inline value at the default half-lifetime refresh threshold writes about 1 MiB per renewal per node, before compression and compaction. File-backed blobs retain their existing files.
 
 To see how much of a table is cache, use the `replica_count` and `replica_size_estimate` fields of [`describe_table`](../operations-api/operations.md#replicas).
 
@@ -542,12 +548,14 @@ Retains the pre-compaction backup files after `compactOnStart` runs. Recommended
 
 **Write-heavy ingest, durability via replication:**
 
-On RocksDB (the default), commits already avoid local disk `fsync`; pair a higher queue-time threshold in `harper-config.yaml` with per-write [replication confirmation](../replication/sharding.md) (`replicatedConfirmation` in the Operations or Resource API, or `X-Replicate-To: *;confirm=<k>` over REST — set on each write operation or request, not in `harper-config.yaml`) when writes must be confirmed by peer nodes before returning (on legacy LMDB databases, also add `writeAsync: true`):
+On RocksDB (the default), commits already avoid local disk `fsync`. When writes must be confirmed by peer nodes before returning, pair a higher queue-time threshold in `harper-config.yaml` with [replication confirmation](../replication/sharding.md). Set it on each write (`replicatedConfirmation` in the Operations or Resource API, or `X-Replicate-To: *;confirm=<k>` over REST), or, from v5.5, for every write with `replication.confirmation` in `harper-config.yaml` on Harper Pro (see [`replication`](../configuration/options.md#replication)). On legacy LMDB databases, also add `writeAsync: true`:
 
 ```yaml
 storage:
   prefetchWrites: true
   maxTransactionQueueTime: 60s
+replication:
+  confirmation: 1
 ```
 
 **Read-heavy cache layer with large blobs:**

@@ -13,7 +13,7 @@ Index of every design note: [DESIGN.md](../DESIGN.md).
 `getVersionUpdateInfo()` (`dataLayer/hdbInfoController.ts`) compares the store's `data_version_num` (latest `system.hdb_info` record) with the binary's version on every start. Data newer by a **major** is refused; newer by a **minor**, `forceDowngradePrompt()` asks, and yes records the data version down and boots (upgrade directives are additive and downgrade-compatible — see [Struct mode is gated to primary DBIs](../resources/DESIGN.md#struct-mode-is-gated-to-primary-dbis-downgrade-compatibility) and `patchHdbSecretIsHashAttribute` in `upgrade/directives/5-2-0.ts`).
 
 - `CONFIRM_DOWNGRADE` (env var or `--CONFIRM_DOWNGRADE`; argv wins, `assignCMDENVVariables`) answers non-interactively. With no override and no TTY the prompt throws rather than blocking (#2046). `upgradeCertsPrompt()` has the same guard, honoring `GENERATE_CERTS` first. Upgrades never prompt (`bin/upgrade.ts`).
-- Enforced by `integrationTests/upgrade/minor-downgrade.test.ts` against each release in `HARPER_PREVIOUS_MINOR_PATH`. Known exception (#3102): a table created on 5.3.0+ reads as empty on 5.2.x, and rows 5.2.x writes to it vanish on re-upgrade.
+- Enforced by `integrationTests/upgrade/minor-downgrade.test.ts` against each release in `HARPER_PREVIOUS_MINOR_PATH`. Known exception (#3102): a table created on 5.3.0+ reads as empty on 5.2.x, and rows 5.2.x writes to it vanish on re-upgrade. Before a downgrade from 5.5, [drain replicas](../docs/reference/database/schema.md#replicaexpiration-and-replicarefreshfraction) on each node. Older builds misread the deadline field in their row headers.
 - A suite that sets the override through `process.argv` leaks it to later files in the same mocha process; save and restore it (`unitTests/dataLayer/hdbInfoController.test.js`).
 
 ## Opening a source LMDB DBI for migration must thread through `compression`
@@ -21,6 +21,12 @@ Index of every design note: [DESIGN.md](../DESIGN.md).
 When `migrateOnStart` opens a source LMDB primary store for the RocksDB copy, it must set `dbiInit.compression = attribute.compression` from the `__dbis__` entry before `sourceRootStore.openDB(key, dbiInit)`, as `databases.ts` does. Without it lmdb-js installs no decompression layer, msgpackr misreads compressed bytes in `0x40–0x7F` as shared-structure refs, and `loadStructures` recurses into a stack overflow.
 
 The persisted `compression` is LMDB-shaped: falsy (`''`, `false`, `null`) when disabled, `{ startingOffset, threshold, dictionary? }` when enabled. rocksdb-js >= 2.6 rejects `''` and booleans and treats unset as "keep the family's codec, or lz4". So every RocksDB open takes the one per-process codec, `getRocksCompression()` (inside `openRocksDatabase`; see [The RocksDB codec is a deployment setting, resolved once per process](../resources/DESIGN.md#the-rocksdb-codec-is-a-deployment-setting-resolved-once-per-process)), derived by `toRocksCompression()`; never pass persisted attribute compression to a RocksDB open. `bin/copyDb.ts`'s `openRocksDb` applies the same codec, because a full migration is the one moment the whole dataset is written, and files written uncompressed stay so until rewritten.
+
+### Migration carries every header field and catalog row
+
+`copyDbToRocks` re-encodes every primary record through `setNextEncoding`, so each header field a decoded record can carry must be passed there, the audit refs included. `RecordEncoder.encode` refuses a payload flag (`PAYLOAD_FLAGS`, plus `HAS_REPLICA_DEADLINE`) without its payload: a flag alone makes `decode` read body bytes as header, so a field added without migration plumbing fails the migration instead of corrupting it. The copier writes with `putSync` (rocksdb-js's `put` only wraps it in a promise) and fails on any record or index entry it could not write (a record: `migrationAuditRefs.test.js`); a read error resumes at the last key read. Refs over the target header's budget are trimmed as on any RocksDB write.
+
+Both `__dbis__` walks pass `start: null`: lmdb-js's default start skips Symbol keys. Compaction copies every Symbol-keyed row but the structures dictionary, last, so an interrupted copy claims no coverage. A migration keeps only `LOG_INDEPENDENT_CATALOG_KEYS`: `[seq, …]` and `[copyBound, …]` rows certify coverage of a transaction log the migration does not carry (`readOriginStates`). Both targets use the runtime catalog codec: a plain encoder writes 32–63 as a fixint the runtime reads as a struct (`copyDbCatalogSymbols.test.js`).
 
 ## System table bootstrap: `systemSchema.json` + upgrade directive
 
@@ -72,10 +78,10 @@ What keeps that safe:
   other's. Lifting it discards queued reclamations (their paths are reused) unless the restore aborted
   before destruction, and precedes the reload's rescan, whose replay saves blobs.
 - **A component-held database cannot be restored online.** rocksdb-js counts handles per path with no
-  owner, so `verifyDatabaseClosed` waits `DATABASE_CLOSE_WAIT_MS`, then 409s naming the offline CLI;
-  `system` is refused online up front. The CLI falls back offline only when the local server is
-  stopped, and a saved loopback `last_target` does not prove this install, so destructive operations
-  refuse rather than fall back (harper#2032).
+  owner, so `verifyDatabaseClosed` waits `DATABASE_CLOSE_WAIT_MS`, then 409s naming `on_restart=true`
+  and the offline CLI; `system` is refused online up front. The CLI falls back offline only when the
+  local server is stopped, and a saved loopback `last_target` does not prove this install, so
+  destructive operations refuse rather than fall back (harper#2032).
 - **Job workers close their handles on exit** (`closeLoadedDatabases` in `jobProcess`), or every
   restore after a `create_backup` job would fail its closure check.
 - **The child stamps a new generation before proving it** (`stampDatabaseDirectory`,
@@ -130,7 +136,9 @@ restored generation is usable.
   is the publication boundary: before it a failure leaves the target blocked and rerunnable; after it
   the restore is only finished, by the next claim (`finishOutstandingRestore`) or startup, never
   re-applied. Online, the job reads `COMPLETE` only after the reload broadcast returns. A receipt not
-  committed, or unreadable, reserves its database as a marker does.
+  committed, or unreadable, reserves its database: no thread opens it. A readable one leaves a handle a
+  thread already holds loaded through a rescan (`databasesBlockedByRestore`), since `on_restart`
+  reserves a database every thread still serves; only a marker or the restore's own close unloads it.
 - **The proof.** Required column families are checked against `requiredStoreNames`
   (`openRestoredGeneration`); replay runs with `policy: 'restore'`, failing on any skipped entry, torn
   transaction or corrupt frame; `assessBlobReferences` decodes every record strictly, and a reference
@@ -147,9 +155,59 @@ restored generation is usable.
   exclusive from its peer check to the boundary. Startup finalizers publish without it (#4043). This
   relies on harper-pro's `add_node_back` also running through `chooseOperation`.
 - **Startup.** `finishCommittedRestoresBeforeStartup` (`bin/run.ts`) finishes committed receipts with
-  no job row before `system` loads, and drops `applying` receipts with no marker.
-  `recoverRestoresAtStartup` runs once, before any component, settling the rest. Without directory
-  fsync (Windows) the evidence says `durability: 'no-directory-fsync'`.
+  no job row before `system` loads, and drops `applying` receipts with no marker (never a restart
+  receipt, which is its request). `recoverRestoresAtStartup` runs once, first on the main thread in
+  `loadRootComponents` (before secret custody, application install or any component, never from a
+  worker-replacing reload), settling the rest and running restart restores. Without directory fsync
+  (Windows) the evidence says `durability: 'no-directory-fsync'`.
+
+### Restart restores (`dataLayer/restoreIntent.ts`)
+
+A database a component holds cannot be closed while the server runs, so `on_restart=true` records the
+restore and the next startup applies it, before anything can open the target.
+
+- **Request.** Under the membership fence and the target's lock: a `pending` receipt with its source
+  pinned under its own operation id (`restore-intent-<id>`). The job returns a `DeferredJobCompletion`:
+  the row stays `IN_PROGRESS` with `deferred_to`, and the drained restart is requested only after that
+  row is written. A supersede (another `backup_id` with `on_restart`) inherits the displaced receipt's
+  pins as `superseded_pin_ids`, retired only when the successor commits, and its rollback copy, both
+  only from its own repository (`rollbackCopyToInherit`): pins in another lapse with the receipt.
+- **Job ownership.** The receipt, not the row, decides the outcome. The boot sweep skips the job ids
+  `recoverRestoresAtStartup` returns, as its last scan finds them owned, while a receipt still owns them, and `settleAbandonedJob` skips a `deferred_to` row only while
+  `restoreReceiptOwnsJob` finds a receipt that settles it (`receiptSettlesJob`, committed ones
+  included), so a crash between receipt and row cannot strand a job. A `cancel` with Harper stopped (`cancelRestartRestoreOffline`) can reach neither
+  the row nor a restart; it changes the files only, and the next boot settles the row.
+- **A throwing receipt write or removal may have landed.** `writeFileDurably` renames and
+  `removeFileDurably` unlinks before the directory flush, so after a throw the record re-read under the
+  held lock decides (`writeReceiptReconciled`, `removeReceiptReconciled`, `runRestartAttempt`'s catch);
+  a cancel names an unconfirmed removal in its `message`, since a power loss can bring that restore back.
+  `failAttempt` never writes over a `committed` receipt.
+- **Drain.** `bin/restart.ts` with `drain` runs `shutdownProcess(deadline)`, the path a SIGTERM takes,
+  so main-thread components flush too (`threads.count=0`); the exit watchdog adds
+  `threads.shutdownTimeout`.
+- **Attempt.** Counted before any native work. Peers are re-checked under the fence (`terminal` if
+  any). A `pending` receipt with `retain_previous` takes the pre-restore backup in the restore child
+  (`createPreRestoreBackup`, the one backup allowed past the reservation; `pre_restore_for` lets a
+  retry, or this attempt once its child fails after the manifest, adopt it) and pins it. Only the copy's
+  own failure, a conflict aside, is terminal (`preRestoreBackupFailed`); a pin failure uses the budget. Then `applyProveAndCommit`, the step online and offline restores share,
+  with the engine-lock probe on: it aborts only on a lock conflict, so a corrupt old directory stays
+  replaceable.
+- **Failure never exits.** The receipt keeps its error and the target stays blocked; the next restart
+  or `resume` retries, and at `max_attempts` it is `terminal`. A `terminal` restart receipt, one whose
+  marker shows destruction began, or one whose rollback copy has started but is not applied starts that boot in safe
+  mode (`unpublishedRestoreBlocksComponents`): a component that opens RocksDB itself ignores the
+  marker, and a write it makes after the copy would be replaced uncaptured by the next attempt. A
+  marker alone never does: older versions leave one, and it blocks only its database.
+  `cancel` removes a receipt, keeping marker and pins once destruction began (an unreadable one is then
+  replaced by a `record_lost` terminal receipt, so safe mode holds); if this boot started without the
+  database, it then restarts (`JobCompletion`) so the components that loaded without it load, as a
+  withdrawn resume or supersede does, unless another restore would keep them off the next boot too
+  (`restartAfterWithdrawal`). That hold is recorded, never inferred from `attempts` (an attempt
+  can fail before counting): `recoverRestoresOnce` ends by publishing the receipts it left reserved as
+  worker environment data, which job workers inherit and a relaunched process lacks (`restoreHeldAtBoot`).
+  An online restore after which nothing keeps components off restarts too, published or failed (the
+  error carries `afterRecorded`), since safe mode stays latched on every thread until a restart
+  (`restoreSafeModeLifted`).
 
 ## RocksDB managed backups: blob snapshots (`dataLayer/blobBackup.ts`)
 

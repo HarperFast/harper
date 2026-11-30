@@ -1,5 +1,5 @@
 import { ClientError } from '../utility/errors/hdbError.ts';
-import { credentialRejectionError, isCredentialRejection } from './credentialRejection.ts';
+import { credentialRejectionError, isCredentialRejection, rejectingValidatorMetadata } from './credentialRejection.ts';
 import { serializeMessage, findBestSerializer } from '../server/serverHelpers/contentTypes.ts';
 import { Headers } from '../server/serverHelpers/Headers.ts';
 
@@ -11,6 +11,7 @@ export type DeferredCredentialRejection = {
 	readonly status: number;
 	readonly message: string;
 	readonly strategy: string;
+	readonly validatorResourceMetadata?: string | null;
 };
 
 const CREDENTIAL_REJECTION_STATUS = 401;
@@ -24,10 +25,12 @@ const CREDENTIAL_REJECTION_STATUS = 401;
  */
 export function deferCredentialRejection(request: any, error: { message?: string }, strategy: string): void {
 	if (getDeferredCredentialRejection(request)) return;
+	const validatorResourceMetadata = rejectingValidatorMetadata(request, error);
 	const deferred: DeferredCredentialRejection = Object.freeze({
 		status: CREDENTIAL_REJECTION_STATUS,
 		message: error?.message ?? 'Unauthorized',
 		strategy,
+		...(validatorResourceMetadata === undefined ? {} : { validatorResourceMetadata }),
 	});
 	Object.defineProperty(request, DEFERRED_CREDENTIAL_REJECTION, {
 		value: deferred,
@@ -85,6 +88,22 @@ export function settleDeferredCredentialRejection(
 	const deferred = getDeferredCredentialRejection(request);
 	if (!deferred) return undefined;
 	return credentialRejectionResponse(request, deferred.status, deferred.message, deferred.strategy, true);
+}
+
+const OWNED_CHALLENGE = Symbol('harper.ownedAuthenticationChallenge');
+
+/**
+ * Marks a 401 whose route set the challenge it means, so `security/auth.ts` neither replaces its
+ * `WWW-Authenticate` nor turns it into a login redirect. Opt-in per response: an unmarked route 401 is
+ * rewritten as before.
+ */
+export function ownAuthenticationChallenge<R extends object>(response: R): R {
+	Object.defineProperty(response, OWNED_CHALLENGE, { value: true, enumerable: false, configurable: true });
+	return response;
+}
+
+export function ownsAuthenticationChallenge(response: unknown): boolean {
+	return (response as Record<symbol, unknown> | null | undefined)?.[OWNED_CHALLENGE] === true;
 }
 
 const CHALLENGE = Symbol('harper.authenticationChallenge');

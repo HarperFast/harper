@@ -9,6 +9,7 @@ const {
 	credentialRejectionError,
 	settleDeferredCredentialRejection,
 	assertNoDeferredCredentialRejection,
+	ownAuthenticationChallenge,
 } = require('#src/security/deferredAuthentication');
 const { ClientError, ServerError } = require('#src/utility/errors/hdbError');
 const serverModule = require('#src/server/Server');
@@ -492,6 +493,63 @@ describe('deferred credential rejection through the app-port middleware chain', 
 			assert.strictEqual(response.status, 401);
 			assert.strictEqual(response.headers.get('WWW-Authenticate'), 'Basic realm="Harper"');
 		});
+
+		it('keeps the challenge of a 401 marked as owning it, for an uncredentialed request (#4344)', async () => {
+			const challenge = 'Bearer resource_metadata="https://app.example.com/.well-known/oauth-protected-resource/mcp"';
+			catchAllResponse = () =>
+				ownAuthenticationChallenge({
+					status: 401,
+					headers: new Headers({ 'WWW-Authenticate': challenge }),
+					body: '{}',
+				});
+
+			const { response } = await send(APP_OWNED, undefined);
+
+			assert.strictEqual(response.status, 401);
+			assert.strictEqual(response.headers.get('WWW-Authenticate'), challenge);
+			assert.strictEqual(response.headers.get('Cache-Control'), 'private, no-cache');
+		});
+
+		it('does not redirect a browser over a 401 marked as owning its challenge (#4344)', async () => {
+			resourcesModule.resources.loginPath = () => '/login';
+			catchAllResponse = () =>
+				ownAuthenticationChallenge({
+					status: 401,
+					headers: new Headers({ 'WWW-Authenticate': 'Bearer resource_metadata="https://app.example.com/prm"' }),
+					body: '{}',
+				});
+
+			const { response } = await sendBrowser(APP_OWNED, undefined);
+
+			assert.strictEqual(response.status, 401);
+			assert.strictEqual(response.headers.get('Location') ?? null, null);
+		});
+
+		it('still redirects a browser over an unmarked route 401 that set its own challenge', async () => {
+			resourcesModule.resources.loginPath = () => '/login';
+			catchAllResponse = () => ({
+				status: 401,
+				headers: new Headers({ 'WWW-Authenticate': 'Basic realm="app"' }),
+				body: '{}',
+			});
+
+			const { response } = await sendBrowser(APP_OWNED, undefined);
+
+			assert.strictEqual(response.status, 302);
+			assert.strictEqual(response.headers.get('Location'), '/login');
+		});
+
+		it('still replaces the challenge of an unmarked uncredentialed route 401', async () => {
+			catchAllResponse = () => ({
+				status: 401,
+				headers: new Headers({ 'WWW-Authenticate': 'Basic realm="app"' }),
+				body: '{}',
+			});
+
+			const { response } = await send(APP_OWNED, undefined);
+
+			assert.strictEqual(response.headers.get('WWW-Authenticate'), 'Basic realm="Harper"');
+		});
 	});
 });
 
@@ -932,6 +990,38 @@ describe('server.registerBearerValidator (#oauth/279)', () => {
 		assert.throws(() => serverModule.server.registerBearerValidator({}), TypeError);
 	});
 
+	it('stores a challenge only when its resourceMetadata is a header-safe https (or loopback http) URL (#4344)', () => {
+		const resourceMetadata = 'https://auth.example.com/.well-known/oauth-protected-resource/mcp';
+		registerValidator(() => null, { challenge: { resourceMetadata } });
+		const entry = serverModule.getBearerValidators().at(-1);
+		assert.deepStrictEqual(entry.challenge, { resourceMetadata });
+		assert.ok(Object.isFrozen(entry.challenge));
+
+		registerValidator(() => null);
+		assert.strictEqual(serverModule.getBearerValidators().at(-1).challenge, undefined);
+
+		registerValidator(() => null, { challenge: { resourceMetadata: 'http://localhost:9926/prm' } });
+
+		for (const challenge of [
+			null,
+			{},
+			{ resourceMetadata: '/.well-known/oauth-protected-resource' },
+			{ resourceMetadata: 'ftp://auth.example.com/prm' },
+			{ resourceMetadata: 'http://auth.example.com/prm' },
+			{ resourceMetadata: 'https://auth.example.com/prm#fragment' },
+			{ resourceMetadata: 'https://auth.example.com/prm", error="x' },
+			{ resourceMetadata: 'https://auth.example.com/prm\r\nSet-Cookie: x=1' },
+			{ resourceMetadata: 'https://auth.example.com/a b' },
+			{ resourceMetadata: 'https://auth.example.com/\\prm' },
+		]) {
+			assert.throws(
+				() => serverModule.server.registerBearerValidator(() => null, { challenge }),
+				TypeError,
+				`expected TypeError for challenge ${JSON.stringify(challenge)}`
+			);
+		}
+	});
+
 	it('accepts a non-Harper Bearer token via a registered validator as the user server.getUser resolves', async () => {
 		let seenToken;
 		let seenRequest;
@@ -1152,6 +1242,49 @@ describe('server.registerBearerValidator (#oauth/279)', () => {
 		const harperRes = await send(HARPER_OWNED, 'Bearer revoked-oauth-token');
 		assert.strictEqual(harperRes.response.status, 401);
 		assert.deepStrictEqual(harperRes.body, { error: 'OAuth token revoked' });
+	});
+
+	it('records which validator refused a token, and the metadata it declared, on the deferred rejection (#4352)', async () => {
+		const { getDeferredCredentialRejection } = require('#src/security/deferredAuthentication');
+		const REFUSING = 'https://refusing.example/.well-known/oauth-protected-resource/mcp';
+		const CLAIMING = 'https://claiming.example/.well-known/oauth-protected-resource/mcp';
+		registerValidator(
+			async (token) => {
+				if (token === 'refused-by-first') throw credentialRejectionError('token revoked', 401);
+			},
+			{ challenge: { resourceMetadata: REFUSING } }
+		);
+		registerValidator(
+			async (token) => {
+				if (token === 'claimed-for-unknown-user') return { username: 'no-such-oauth-subject' };
+			},
+			{ challenge: { resourceMetadata: CLAIMING } }
+		);
+		registerValidator(async (token) => {
+			if (token === 'refused-by-undeclared') throw credentialRejectionError('token revoked', 401);
+		});
+		const FROZEN = 'https://frozen.example/.well-known/oauth-protected-resource/mcp';
+		registerValidator(
+			async (token) => {
+				if (token === 'refused-frozen') throw Object.freeze(credentialRejectionError('token revoked', 401));
+			},
+			{ challenge: { resourceMetadata: FROZEN } }
+		);
+
+		for (const [token, expected] of [
+			['refused-frozen', FROZEN],
+			['refused-by-first', REFUSING],
+			['claimed-for-unknown-user', CLAIMING],
+			['refused-by-undeclared', null],
+			['claimed-by-nobody', undefined],
+		]) {
+			const { request, body } = await send(APP_OWNED, `Bearer ${token}`);
+			assert.strictEqual(body.servedBy, 'catch-all', token);
+			const deferred = getDeferredCredentialRejection(request);
+			assert.ok(deferred, token);
+			assert.strictEqual(deferred.validatorResourceMetadata, expected, token);
+			assert.ok(Object.isFrozen(deferred), token);
+		}
 	});
 
 	it('fails closed in place with generic Login failed when a validator throws an untagged error', async () => {
@@ -2133,5 +2266,38 @@ describe('server.registerBearerValidator (#oauth/279)', () => {
 			await databases.system.hdb_user.delete('memo_backed_user');
 			await databases.system.hdb_role.delete('memo_role');
 		}
+	});
+});
+
+describe('rejecting-validator provenance is per request (#4352)', () => {
+	const {
+		credentialRejectionError: rejection,
+		deferCredentialRejection,
+		getDeferredCredentialRejection,
+	} = require('#src/security/deferredAuthentication');
+	const { markRejectingValidator } = require('#src/security/credentialRejection');
+
+	it('does not carry one request tag to another request deferring the same shared error', () => {
+		const shared = Object.freeze(rejection('token revoked', 401));
+		const first = {};
+		const second = {};
+		markRejectingValidator(first, shared, 'https://first.example/prm');
+		markRejectingValidator(second, shared, 'https://second.example/prm');
+		const third = {};
+		deferCredentialRejection(first, shared, 'Bearer');
+		deferCredentialRejection(second, shared, 'Bearer');
+		deferCredentialRejection(third, shared, 'Bearer');
+
+		assert.strictEqual(getDeferredCredentialRejection(first).validatorResourceMetadata, 'https://first.example/prm');
+		assert.strictEqual(getDeferredCredentialRejection(second).validatorResourceMetadata, 'https://second.example/prm');
+		assert.strictEqual('validatorResourceMetadata' in getDeferredCredentialRejection(third), false);
+	});
+
+	it('ignores a tag recorded for a different error on the same request', () => {
+		const request = {};
+		markRejectingValidator(request, rejection('first', 401), 'https://first.example/prm');
+		const other = rejection('other', 401);
+		deferCredentialRejection(request, other, 'Bearer');
+		assert.strictEqual('validatorResourceMetadata' in getDeferredCredentialRejection(request), false);
 	});
 });

@@ -4,6 +4,8 @@ import fs from 'fs-extra';
 import Joi from 'joi';
 import { resolveFullTextSearchLimits, resolveFullTextQueryLimits } from '../resources/indexes/fullTextSearchLimits.ts';
 import { validateHeaderValue } from 'node:http';
+import { isValidChallengeUrl } from '../security/challengeUrl.ts';
+import { MAX_INSTRUCTIONS_LENGTH, serverCardProblem } from '../components/mcp/applicationInfo.ts';
 import * as os from 'node:os';
 const { boolean, string, number, array } = Joi.types();
 const v8Flag = string.trim().allow('').pattern(/^--/, 'V8 flag starting with --');
@@ -385,15 +387,19 @@ export function configValidator(configJson, skipFsValidation = false) {
 	// MCP — sub-issue #613 lands the config surface ahead of the transport (#614).
 	// A profile is on when its sub-block exists, unless it sets `enabled: false`.
 	// `enabled: true` lets env-var config (where `{}` is dropped as "no overrides")
-	// create the block.
+	// create the block. Every block below refuses unknown keys: a misspelled key would
+	// otherwise be dropped with no error, which for `authentication` leaves the mount anonymous.
 	const mcpRateLimitSchema = Joi.object({
 		perToolPerSecond: number.min(0).optional(),
 		perToolBurst: number.min(0).optional(),
 		sessionConcurrency: number.min(0).optional(),
 		sessionPerSecond: number.min(0).optional(),
+		perClientPerSecond: number.min(0).optional(),
+		perClientBurst: number.min(0).optional(),
+		identityHeader: string.optional(),
 		initializePerSecond: number.min(0).optional(),
 		initializeBurst: number.min(1).optional(),
-	});
+	}).unknown(false);
 	const mcpOperationsSchema = Joi.object({
 		// `convert: false` — validateConfig() doesn't write coerced mcp values back, so a quoted
 		// "false" would pass here and still leave the profile on.
@@ -403,19 +409,39 @@ export function configValidator(configJson, skipFsValidation = false) {
 		deny: array.items(string).optional(),
 		maxTools: number.min(1).optional(),
 		rateLimit: mcpRateLimitSchema.optional(),
-	});
+	}).unknown(false);
 	const mcpApplicationSchema = mcpOperationsSchema.keys({
 		searchMaxResults: number.min(1).optional(),
+		generatedTools: boolean.optional().prefs({ convert: false }),
+		stateless: boolean.optional().prefs({ convert: false }),
+		instructions: string.max(MAX_INSTRUCTIONS_LENGTH).optional(),
+		serverCard: Joi.object()
+			.custom((value, helpers: any) => {
+				const problem = serverCardProblem(value);
+				return problem ? helpers.message(`{{#label}} ${problem}`) : value;
+			})
+			.optional(),
+		authentication: Joi.object({
+			required: boolean.optional().prefs({ convert: false }),
+			resourceMetadata: string
+				.custom((value, helpers) => (isValidChallengeUrl(value) ? value : helpers.error('string.challengeUrl')))
+				.messages({
+					'string.challengeUrl': '{#label} must be an https URL (http only for a loopback host) with no fragment',
+				})
+				.optional(),
+		})
+			.unknown(false)
+			.optional(),
 	});
 	const mcpSessionSchema = Joi.object({
 		idleTimeoutSeconds: number.min(1).optional(),
 		allowClientDelete: boolean.optional(),
-	});
+	}).unknown(false);
 	const mcpSchema = Joi.object({
 		operations: mcpOperationsSchema.optional(),
 		application: mcpApplicationSchema.optional(),
 		session: mcpSessionSchema.optional(),
-	});
+	}).unknown(false);
 
 	// `convert: false` — validateConfig() only writes the coerced value back into configDoc for
 	// threads/componentsRoot/logging/storage/operationsApi, not sql, so leaving Joi's default
@@ -502,6 +528,8 @@ export function configValidator(configJson, skipFsValidation = false) {
 			copyCursorFlushBytes: number.min(1).optional().empty(null),
 			copyCursorFlushIntervalMs: number.min(1).optional().empty(null),
 			replayTimeout: number.min(1).optional().empty(null),
+			confirmation: number.integer().min(0).max(Number.MAX_SAFE_INTEGER).optional().empty(null),
+			recordLockConfirmation: number.integer().min(0).max(Number.MAX_SAFE_INTEGER).optional().empty(null),
 		}).optional(),
 		node: Joi.object({
 			hostname: bareHostConstraints,

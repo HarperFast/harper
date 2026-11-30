@@ -28,6 +28,14 @@ export {
 	canRetryChangedUser,
 	hasRecordProvenance,
 	isRecordlessPrincipal,
+	isRecordBacked,
+	isInactiveUserRejection,
+	certificatePrincipal,
+	isCertificatePrincipal,
+	certificateAdmission,
+	withCertificateAdmission,
+	latchRoleRequirement,
+	isRoleRequirementLatched,
 	userRecordVersions,
 	trackUserRecords,
 	cloneUserView,
@@ -126,7 +134,7 @@ import { server } from '../server/Server.ts';
 import * as terms from '../utility/hdbTerms.ts';
 import { expandOperationsPerms } from '../utility/operationPermissions.ts';
 import { activeSuperUserRemains } from './superUserGuard.ts';
-import { credentialRejectionError } from './credentialRejection.ts';
+import { credentialRejectionError, isCredentialRejection } from './credentialRejection.ts';
 import { databases, getDatabases, onUpdatedTable, onRemovedTable } from '../resources/databases.ts';
 import { VERSION_REUSED } from '../resources/RecordEncoder.ts';
 import { contextStorage } from '../resources/transaction.ts';
@@ -603,6 +611,8 @@ const PROVENANCE = Symbol('record provenance');
 const trackedProvenance = new WeakMap<User, Map<unknown, UserProvenance>>();
 // bounds the login names one memoized user keeps a first lookup for; its own name's is never dropped
 const MAX_TRACKED_NAMES = 64;
+const MAX_WARNED_ROLE_MISMATCHES = 1024;
+let warnedRoleMismatches = new Set<string>();
 
 function provenanceOf(username: string, entries: UserEntries): UserProvenance {
 	return {
@@ -685,7 +695,14 @@ function userRecordVersions(username: string): UserProvenance {
  * it the first lookup.
  */
 function trackUserRecords(user: User, versions: UserProvenance): UserProvenance | undefined {
-	if (!user || typeof user !== 'object' || (user as any)[PROVENANCE]) return undefined;
+	if (!user || typeof user !== 'object') return undefined;
+	const built: UserProvenance | undefined = (user as any)[PROVENANCE];
+	if (built) {
+		// an override may hand back the built-in lookup's view with its role swapped
+		if (!warnedRoleMismatches.has(user.username))
+			warnOnStoredRoleMismatch(user, built.username === user.username ? built : undefined);
+		return undefined;
+	}
 	const table = systemTable(USER_TABLE_NAME);
 	const store = table.primaryStore;
 	const sameName = user.username === versions.username;
@@ -710,6 +727,7 @@ function trackUserRecords(user: User, versions: UserProvenance): UserProvenance 
 			else provenance.recordless = true;
 		}
 	}
+	const read = provenance;
 	if (!firsts) trackedProvenance.set(user, (firsts = new Map()));
 	const first = firsts.get(provenance.username);
 	if (!first) {
@@ -730,7 +748,28 @@ function trackUserRecords(user: User, versions: UserProvenance): UserProvenance 
 	} else if (first.userStamp !== null && (provenance.userStamp === null || provenance.userStamp === UNREAD_RECORD))
 		provenance = first;
 	else provenance.recordless = false;
+	if (!provenance.recordless && !warnedRoleMismatches.has(user.username))
+		warnOnStoredRoleMismatch(user, read.username === user.username ? read : undefined);
 	return provenance;
+}
+
+function warnOnStoredRoleMismatch(user: User, seen?: UserProvenance): void {
+	const admittedRoleId = user.role?.id;
+	if (seen && admittedRoleId === seen.roleId) return;
+	// `seen` may have been read before server.getUser resolved, so a mismatch is confirmed against a fresh read
+	const own = userRecordVersions(user.username);
+	// no live user or role record to re-read: re-authorization revokes it instead
+	if (own.userStamp === null || own.userStamp === UNREAD_RECORD || own.roleStamp === null) return;
+	if (admittedRoleId === own.roleId) return;
+	harperLogger.warn(
+		`server.getUser returned user '${printable(user.username)}' with role '${printable(admittedRoleId)}', but its hdb_user record has role '${printable(own.roleId)}': live subscriptions and MCP sessions re-authorize it by name and use role '${printable(own.roleId)}'`
+	);
+	if (warnedRoleMismatches.size >= MAX_WARNED_ROLE_MISMATCHES) warnedRoleMismatches = new Set();
+	warnedRoleMismatches.add(user.username);
+}
+
+function printable(value: unknown): unknown {
+	return typeof value === 'string' || typeof value === 'number' ? value : typeof value;
 }
 
 /**
@@ -748,10 +787,12 @@ function firstLookup(user: User, name: unknown = user?.username): UserProvenance
  * `isCurrentUser` checks it against `provenance`, what `trackUserRecords` returned for this lookup, or else
  * against the records `user` was built from.
  */
-function cloneUserView(user: User & { role: UserRole }, provenance?: UserProvenance): User {
-	const clone: User = { ...user, role: { ...user.role, permission: { ...user.role.permission } } };
+function cloneUserView(user: User, provenance?: UserProvenance, admission?: object): User {
+	const clone: User = { ...user };
+	if (user.role) clone.role = { ...user.role, permission: { ...user.role.permission } };
 	provenance ??= (clone as any)[PROVENANCE] ?? firstLookup(user);
 	if (provenance) (clone as any)[PROVENANCE] = provenance;
+	if (admission) (clone as any)[CERTIFICATE_PRINCIPAL] = admission;
 	return clone;
 }
 
@@ -818,6 +859,102 @@ function hasRecordProvenance(user: User, admitted?: UserProvenance): boolean {
  */
 function isRecordlessPrincipal(user: User, admitted?: UserProvenance): boolean {
 	return recordedProvenance(user, admitted)?.recordless === true;
+}
+
+/**
+ * Whether an hdb_user record backed `user` when it was resolved, its own or the login name's that admitted it
+ * (`admitted`, as for `hasRecordProvenance`); undefined when it has no record provenance (a scoped token, or a user
+ * resolved outside this module and not tracked).
+ */
+function isRecordBacked(user: User, admitted?: UserProvenance): boolean | undefined {
+	const provenance = recordedProvenance(user, admitted);
+	return provenance && provenance.userStamp !== null;
+}
+
+/** Whether `error` is `findAndValidateUser` refusing an inactive user, which proves a record had the name. */
+function isInactiveUserRejection(error: unknown): boolean {
+	return isCredentialRejection(error) && (error as Error).message === AUTHENTICATION_ERROR_MSGS.USER_INACTIVE;
+}
+
+// holds the admission: the principal a certificate named, shared by every view of it
+const CERTIFICATE_PRINCIPAL = Symbol('certificate principal');
+
+/**
+ * `user` marked as named by a verified client certificate, which live-subscription rechecks exempt from the role
+ * requirement (#4062). The mark holds the admission, the principal it was set on, so every view of it shares one
+ * identity; a by-name re-resolve that replaces such a principal must carry the admission to the fresh view
+ * (`cloneUserView`, `withCertificateAdmission`), or it fails closed. Only the built-in resolver's view, new per call,
+ * is marked in place: an override may hand the same object to a session or password lookup, so its result is copied,
+ * and only when a copy loses nothing (`isPlainObject`).
+ */
+function certificatePrincipal<T>(user: T, getUser?: unknown): T {
+	if (!user || typeof user !== 'object') return user;
+	if (getUser === getUserImpl && (user as any)[PROVENANCE]) {
+		(user as any)[CERTIFICATE_PRINCIPAL] = user;
+		return user;
+	}
+	if (!isPlainObject(user) || hasHiddenProperty(user)) return user;
+	const view: any = { ...user };
+	view[CERTIFICATE_PRINCIPAL] = view;
+	if (!view[PROVENANCE]) {
+		const tracked = firstLookup(user as unknown as User, view.username);
+		if (tracked) view[PROVENANCE] = tracked;
+	}
+	return view;
+}
+
+const nativeObjectSource = Function.prototype.toString.call(Object);
+
+/**
+ * An object literal, or an object with a null prototype. A literal's prototype is its realm's Object.prototype, and a
+ * vm module loader's context has its own, recognized by its native Object constructor; a class's prototype, even one
+ * that extends null, has its own constructor.
+ */
+function isPlainObject(value: object): boolean {
+	const prototype = Object.getPrototypeOf(value);
+	if (prototype === null || prototype === Object.prototype) return true;
+	if (Object.getPrototypeOf(prototype) !== null || !Object.hasOwn(prototype, 'constructor')) return false;
+	const constructor = prototype.constructor;
+	return (
+		typeof constructor === 'function' &&
+		constructor.prototype === prototype &&
+		Function.prototype.toString.call(constructor) === nativeObjectSource
+	);
+}
+
+// a spread copies only own enumerable properties, so it would drop a non-enumerable authExpiresAt or role
+function hasHiddenProperty(value: object): boolean {
+	for (const key of Reflect.ownKeys(value)) if (!Object.prototype.propertyIsEnumerable.call(value, key)) return true;
+	return false;
+}
+
+function isCertificatePrincipal(user: unknown): boolean {
+	return certificateAdmission(user) !== undefined;
+}
+
+function certificateAdmission(user: unknown): object | undefined {
+	const admission = (user as any)?.[CERTIFICATE_PRINCIPAL];
+	return typeof admission === 'object' && admission !== null ? admission : undefined;
+}
+
+function withCertificateAdmission<T>(view: T, from: unknown): T {
+	const admission = certificateAdmission(from);
+	if (!admission || !view || typeof view !== 'object') return view;
+	if (isRecordBacked(view as unknown as User) === true) roleRequirements.add(admission);
+	return { ...view, [CERTIFICATE_PRINCIPAL]: admission };
+}
+
+// Certificate admissions a record was seen behind, and the subscription contexts that used them: every later
+// subscription of such an admission, by any view of it (an MQTT session reuses its principal for every SUBSCRIBE; a
+// recheck or an MCP refresh installs a new view), or on such a context needs a role, even once the record is dropped.
+const roleRequirements = new WeakSet<object>();
+
+function latchRoleRequirement(key: object): void {
+	roleRequirements.add(key);
+}
+
+function isRoleRequirementLatched(key: unknown): boolean {
+	return typeof key === 'object' && key !== null && roleRequirements.has(key);
 }
 
 /**

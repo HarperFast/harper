@@ -52,7 +52,12 @@ function refuseWriteInReadOnlyMode(...args: any[]): Promise<never> {
 
 const RELATIONSHIPS_LISTED = Symbol.for('harper.relationshipsListed');
 export const SEARCH_AUTHORIZATION = Symbol.for('harper.searchAuthorization');
+export const SEARCH_OPENING = Symbol.for('harper.searchOpening');
 export const WRITE_CONDITION = Symbol('writeCondition');
+
+export function searchOpening(result: any): Promise<unknown> | undefined {
+	return result?.[SEARCH_OPENING] ?? (result?.headers ? result.data?.[SEARCH_OPENING] : undefined);
+}
 
 const EXTENSION_TYPES = {
 	json: 'application/json',
@@ -60,6 +65,13 @@ const EXTENSION_TYPES = {
 	msgpack: 'application/x-msgpack',
 	csv: 'text/csv',
 };
+
+/**
+ * A transport sets this on the request context to shape the subscription the default `connect()` makes. It is
+ * called with the resolved resource and the subscription request, so it can tell which `connect` and
+ * `subscribe` are about to run.
+ */
+export const PREPARE_DEFAULT_SUBSCRIPTION = Symbol('prepareDefaultSubscription');
 
 /**
  * This is the main class that can be extended for any resource in Harper and provides the essential reusable
@@ -568,6 +580,7 @@ export class Resource<Record extends object = any> implements ResourceInterface<
 		const query = (this.constructor as any).loadAsInstance === false ? target : incomingMessages;
 		if ((query as any)?.subscribe !== false) {
 			// subscribing is the default action, but can be turned off
+			(this.getContext() as any)?.[PREPARE_DEFAULT_SUBSCRIPTION]?.(this, query);
 			return this.subscribe?.(query as any) as any;
 		}
 		return new IterableEventQueue();
@@ -577,6 +590,7 @@ export class Resource<Record extends object = any> implements ResourceInterface<
 	/** @deprecated Override the resource operation to perform application authorization with the complete request. */
 	// eslint-disable-next-line no-unused-vars
 	allowRead(user: User, target: RequestTarget, context: Context): boolean | Promise<boolean> {
+		// reads nothing from `this`: a live subscription's recheck runs it without the instance (readEvaluator)
 		return user?.role.permission.super_user;
 	}
 	/** @deprecated Override the resource operation to perform application authorization with the complete request. */
@@ -1140,6 +1154,13 @@ function authorizeSearchResult(result: any, user: any) {
 						if (result.headers && result.data === gate) {
 							if (Object.isFrozen(result)) return { ...result, data: state.results };
 							result.data = state.results;
+						} else {
+							const opening = searchOpening(state.results);
+							const derived = result.headers ? result.data : result;
+							if (opening && derived && typeof derived === 'object') {
+								if (!Object.isExtensible(derived)) return opening.then(() => result);
+								derived[SEARCH_OPENING] ??= opening;
+							}
 						}
 					}
 				} else if (!state) throw new AccessViolation(user);
@@ -1189,6 +1210,27 @@ function hasPermissionControl(value: any, seen = new WeakSet<object>()): boolean
 }
 
 let securityUser: typeof import('../security/user.ts') | undefined;
+// module-level, so the closure each subscription keeps holds nothing more for it
+function recordProvenBy(error: unknown, username: string): boolean {
+	return securityUser!.isInactiveUserRejection(error) || securityUser!.userRecordVersions(username).userStamp !== null;
+}
+
+// the latch's rules are in security/DESIGN.md, under a certificate's principal
+function latchRecordBacked(admission: object, context: any, username: string): void {
+	const { latchRoleRequirement, certificateAdmission } = securityUser!;
+	latchRoleRequirement(admission);
+	if (!context) return;
+	latchRoleRequirement(context);
+	const current = context.user;
+	if (current?.username !== username) return;
+	const held = certificateAdmission(current);
+	if (held) latchRoleRequirement(held);
+}
+
+function isLatched(admission: object | undefined, context: any): boolean {
+	const { isRoleRequirementLatched } = securityUser!;
+	return isRoleRequirementLatched(admission) || isRoleRequirementLatched(context);
+}
 
 const resolveUser = (_scope: unknown, username: string) =>
 	securityUser!.findAndValidateUser(username, undefined, false);
@@ -1209,22 +1251,39 @@ function registerLiveSubscriptionForContext(
 	if (!username || securityUser!.isLocalPrincipal(user)) return subscription;
 	// no subscription, or one already closed (a refused resume): nothing will be delivered to revoke
 	if (!subscription || typeof subscription !== 'object' || subscription.closed) return subscription;
-	const { cloneUserView, hasRecordProvenance, isCurrentUser, isRecordlessPrincipal } = securityUser!;
+	const {
+		cloneUserView,
+		hasRecordProvenance,
+		certificateAdmission,
+		isCurrentUser,
+		isRecordBacked,
+		isRecordlessPrincipal,
+	} = securityUser!;
 	// a memoizing server.getUser's user does not carry what an MQTT connection's own CONNECT recorded
 	const session = (context as any)?.session;
 	const admitted = session?.user === user ? session.userProvenance : undefined;
 	const fixedPrincipal = Boolean(user._scopedToken) || isRecordlessPrincipal(user, admitted);
+	// #1414 requires a role of a principal re-read by name; #4062 exempts a certificate naming no hdb_user
+	const admission = certificateAdmission(user);
+	// an admission that arrived with a role or a record, or whose record a recheck found since, requires a role of every
+	// view of it, such as one an MCP refresh built after the record was dropped
+	const latched =
+		admission !== undefined &&
+		(isLatched(admission, context) ||
+			(admission !== user && Boolean(isRecordBacked(admission as any) === true || (admission as any).role)));
+	let roleRequired = admission === undefined || latched || Boolean(isRecordBacked(user, admitted) || user.role);
 	// Without a caller's select or a condition or sort through a relationship, the default allowRead only
 	// narrows what it returns, so its verdict depends on the role's permission for this table alone.
 	const sharedDecision =
 		!selectedByCaller &&
 		defaultAllowReads.has(resource.allowRead) &&
 		!resource.constructor._referencesRelationship?.(admittedTarget);
-	const evaluate = (principal: any) => {
-		const reTarget: any = cloneRequestTarget(admittedTarget);
-		reTarget.checkPermission = principal.role?.permission;
-		return resource.allowRead(principal, reTarget, context);
-	};
+	const resourceClass = resource.constructor;
+	// No closure here may name `resource`: it would keep the instance, and the record it loaded, alive for as
+	// long as the subscription, while a shared decision's stock allowRead reads nothing from its instance.
+	const evaluate = sharedDecision
+		? readEvaluator(resource.allowRead, undefined, admittedTarget, context)
+		: readEvaluator(resource.allowRead, resource, admittedTarget, context);
 	const handle = registerLiveSubscription({
 		subscription,
 		username,
@@ -1245,22 +1304,43 @@ function registerLiveSubscriptionForContext(
 			} else {
 				// Re-read current user state from hdb_user/hdb_role, once per username per pass, so a dropped
 				// or role-stripped user no longer authorizes.
-				fresh = await pass.memo(resolveUser, username, resolveUser);
-				if (!fresh?.role) return false;
+				try {
+					fresh = await pass.memo(resolveUser, username, resolveUser);
+				} catch (error) {
+					// an inactive record still backs the name; its refusal proves one, even if it was dropped since
+					if (admission !== undefined && recordProvenBy(error, username)) {
+						roleRequired = true;
+						latchRecordBacked(admission, context, username);
+					}
+					throw error;
+				}
+				if (!fresh) return false;
+				if (admission !== undefined) {
+					// whatever its context required: a later subscription of this admission may use another context
+					if (isRecordBacked(fresh)) {
+						roleRequired = true;
+						latchRecordBacked(admission, context, username);
+					}
+					// another subscription's recheck may have latched it since it registered
+					else if (!roleRequired && isLatched(admission, context)) roleRequired = true;
+				}
+				if (!fresh.role && roleRequired) return false;
 				// Advance the subscription's context to the fresh user so downstream checks — context.user
 				// and getCurrentUser() (which reads the resource's context) — evaluate against current state,
 				// not the stale user captured at subscribe time. Each context gets its own view, which its
-				// code may modify.
-				viewer = cloneUserView(fresh);
+				// code may modify; a certificate principal's carries its admission, so a later subscription by
+				// it is admitted, and latched, as the same certificate.
+				viewer = cloneUserView(fresh, undefined, admission);
 				if (context) (context as any).user = viewer;
 			}
 			// Re-run the same operation-level allowRead that granted the subscription.
-			return !!(await (sharedDecision ? pass.memo(fresh, resource.constructor, evaluate) : evaluate(viewer)));
+			return !!(await (sharedDecision ? pass.memo(fresh, resourceClass, evaluate) : evaluate(viewer)));
 		},
 	});
 	let stale: boolean;
 	try {
-		stale = !fixedPrincipal && !isCurrentUser(user, admitted);
+		// a latched principal with no role would otherwise deliver until its first recheck
+		stale = !fixedPrincipal && ((latched && !user.role) || !isCurrentUser(user, admitted));
 	} catch {
 		stale = true;
 	}
@@ -1272,6 +1352,18 @@ function registerLiveSubscriptionForContext(
 		// closed by its owner meanwhile, perhaps with a terminal error the caller acts on
 		return subscription;
 	});
+}
+
+/**
+ * `resource` is retained for as long as the subscription lives, so a decision shared across subscribers passes
+ * undefined; only an allowRead that reads nothing from `this` may be shared.
+ */
+function readEvaluator(allowRead: Function, resource: any, admittedTarget: any, context: Context) {
+	return (principal: any) => {
+		const reTarget: any = cloneRequestTarget(admittedTarget);
+		reTarget.checkPermission = principal.role?.permission ?? {};
+		return allowRead.call(resource, principal, reTarget, context);
+	};
 }
 
 const KNOWN_METHODS = ['get', 'head', 'put', 'post', 'delete', 'patch', 'query', 'move', 'copy'];
@@ -1337,6 +1429,10 @@ export function assertNestedQueryOptions(select, resource) {
 			(!resource?._prepareRelationshipSelection || !related)
 		)
 			throw new ClientError('Nested query constraints require a relationship attribute');
+		for (let order = typeof property.sort === 'object' && property.sort; order; order = order.next) {
+			if (order.text !== undefined)
+				throw new ClientError(`The select of "${property.name}" can not sort by text; sort it by a target vector`);
+		}
 		assertNestedQueryOptions(property.select || (Array.isArray(property) ? property : undefined), related);
 	}
 }

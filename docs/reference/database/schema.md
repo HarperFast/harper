@@ -141,7 +141,7 @@ Eviction removes non-indexed record data, but it does _not_ remove a record from
 
 #### `replicaExpiration` and `replicaRefreshFraction`
 
-<VersionBadge version="v5.4.0" />
+<VersionBadge version="v5.4.0" /> <VersionBadge type="changed" version="v5.5.0" />
 
 <EngineBadge engines="RocksDB" />
 
@@ -155,6 +155,8 @@ On a table whose records live on specific nodes (see [sharding](../replication/s
 - **`replicaRefreshFraction`** — A read of a replica after this fraction of `replicaExpiration` has passed renews the lifetime, so records that stay in use stay local. Must be greater than `0` and at most `1`; `1` gives every replica a fixed lifetime.
 
 [Schema-defined sharding](../replication/residency.md#ownership-reads-and-writes) tables with secondary indexes can retain replicas for key-derived slots. With positive `replicaExpiration`, a non-owner writer also keeps its complete write as a temporary replica under the same expiry and replacement rules. This local copy never counts as owner confirmation. Setting the lifetime to `0` does not drain existing replicas; see the [rollback procedure](../replication/residency.md#rollback).
+
+Before rolling back to a build that predates replica header deadlines, drain the replicas on each node while it still runs the newer build. Pause reads and writes that admit or renew replicas, leave a positive replica lifetime configured, and wait for cleanup. For each eligible table, verify that `describe_table` with `exact_count: true` reports `replica_count: 0` before starting the older executable. For a table that formerly had indexes or used explicit row residency, describe can omit the replica count. If you cannot verify that all replicas have drained, restore a backup taken before the upgrade for the rollback. The older decoder cannot read a row carrying the deadline field. A legacy deadline column family, if present, retains its old entries until the table is dropped.
 
 ```graphql
 # Keep fetched records for a day; a read after six hours renews them
@@ -404,6 +406,8 @@ Write semantics:
 - <VersionBadge type="changed" version="v5.3.0" /> On a read-only node the embedding is not computed: writes cannot commit there, and a caching table serves a record filled from its source without computing the vector or caching the row.
 
 Multiple `@embed` attributes on one type are computed concurrently.
+
+<VersionBadge version="v5.5.0" /> To search by similarity to a text, pass the text in the vector `sort` and Harper embeds it with the same model, as a query: see [Searching by Text](#searching-by-text).
 
 ### `@fullText`
 
@@ -809,7 +813,7 @@ This example assumes report IDs are created with the same `encodeURIComponent(us
 
 `eventFilter` receives a shallow read-only view of every non-control event and the live context. It has the same synchronous and fail-closed requirements as `rowFilter` and is composed with it for authoritative row events. When a subscription has a `rowFilter`, non-row events are withheld unless an `eventFilter` explicitly accepts them. Transaction and reload control events continue to pass so the subscription remains coherent.
 
-Live subscriptions are periodically re-authorized with a freshly loaded user. A user that a component's `server.getUser` override builds from a password or token for a name with no `hdb_user` record is not reloaded: the recheck runs `allowRead` against the user it admitted, and the subscription ends when the connection closes, or at the user's `authExpiresAt` (epoch seconds) if the override sets one. This recheck reruns the operation-level `allowRead` grant; it does not call a custom `subscribe()` override again. The `rowFilter` and `eventFilter` callbacks receive the refreshed context for subsequent events. If an application-specific connection grant must terminate an existing stream when revoked, keep that revocable grant in an `allowRead` override composed with `super.allowRead`; admission logic that runs only in `subscribe()` cannot provide that teardown behavior.
+Live subscriptions are periodically re-authorized with a freshly loaded user. A user that a component's `server.getUser` override builds from a password, a token or an MQTT-over-TLS client certificate for a name with no `hdb_user` record is not reloaded: the recheck runs `allowRead` against the user it admitted, and the subscription ends when the connection closes, or at the user's `authExpiresAt` (epoch seconds) if the override sets one. Any other principal with no role is revoked, including after `drop_user`, except a client authenticated by a certificate that names no `hdb_user`, that arrived with no role, and that `server.getUser` returned as a plain object, as the built-in one does: `allowRead` alone admitted it, so `allowRead` alone rechecks it, until a recheck finds an `hdb_user` record for that name. From then on its connection needs a role, even if the record is dropped; a new connection is admitted afresh. This recheck reruns the operation-level `allowRead` grant; it does not call a custom `subscribe()` override again. The `rowFilter` and `eventFilter` callbacks receive the refreshed context for subsequent events. If an application-specific connection grant must terminate an existing stream when revoked, keep that revocable grant in an `allowRead` override composed with `super.allowRead`; admission logic that runs only in `subscribe()` cannot provide that teardown behavior.
 
 The legacy `allowRead`, `allowUpdate`, `allowCreate`, and `allowDelete` hooks are deprecated operation-level gates. When permission checking is active, Harper's standard instance flow evaluates the relevant hook once for the operation rather than once per row. Built-in table handlers with `loadAsInstance = false` likewise use one request/collection-scoped verdict; custom false-mode handlers remain responsible for authorization unless they delegate to those built-in handlers.
 
@@ -866,6 +870,42 @@ let results = Document.search({
 ```
 
 `$distance` is available in both `sort`-based ranking and `conditions`-based threshold queries. It is not set by a threshold condition that another condition drives, or by one on a relationship path; add a `sort` on the vector with the same `target` to select it for the queried table's own vector.
+
+### Searching by Text
+
+<VersionBadge version="v5.5.0" />
+
+On an attribute with [`@embed`](#embed), a `sort` can carry `text` instead of `target`. Harper embeds the text with that attribute's model as a search query (`inputType: 'query'`; the write side embeds documents with `'document'`), then runs the same nearest-neighbor search with the resulting vector:
+
+```javascript
+let results = Document.search({
+	select: ['title', '$distance'],
+	sort: { attribute: 'embedding', text: 'what is harper?' },
+	limit: 5,
+});
+```
+
+The operations API takes the same `sort` on `search_by_value` and `search_by_conditions`:
+
+```json
+{
+	"operation": "search_by_value",
+	"database": "data",
+	"table": "Document",
+	"attribute": "id",
+	"value": "*",
+	"sort": { "attribute": "embedding", "text": "what is harper?" },
+	"get_attributes": ["title", "$distance"],
+	"limit": 5
+}
+```
+
+- `text` must be a non-empty string, and one search embeds at most 8 texts. A sort with both `text` and `target`, a `model` key, or `text` on an attribute without `@embed` or without a vector index (including one reached through a relationship) is rejected with a 400, before the model is called. So is `text` in the `sort` of a relationship in the `select`; sort those by `target`. The model is always the attribute's own, because vectors from another model do not compare with the stored ones.
+- A failure to compute the embedding fails the search with a 502, or with a 400 when the text is too long for the model. The error's `cause` holds the model's error for code that calls `search()` directly. REST reads (`GET`, `HEAD`, `QUERY`) and `search_by_conditions` wait for the embedding before they send a status, so this failure, or an error the search raises as it opens, is the response's status rather than a cut-off stream. An error the index raises once the search is open, such as a native index still behind after `waitForIndexMilliseconds`, still ends a streamed response, as it does for a search by `target`. A condition on an undefined attribute or with an invalid operator is refused before the model is called, as is an undefined or unindexed sort head that has nothing else to lead, and so, in a search with no conditions, is what its leading vector index refuses (a `descending` order, a `distance` a `nativePlane` index does not use, or an out-of-range index wait). A failure found only as the search runs, such as an unknown comparator or a condition its index cannot answer, still costs the call, and is the response's status.
+- Every search with `text` calls the model. Read permission on the table is enough to run one. Code that repeats one query can embed it once with [`models.embed(text, { model, inputType: 'query' })`](../models/api.md#embed), using the attribute's `@embed` model, and pass `Array.from(vector)` as `target`.
+- Outside a transaction you opened, the search reads from a snapshot taken after the text is embedded, so a slow model call holds none open. Inside one, it reads in that transaction, like any search. Iterate its results with `for await`, and `await` the plan of an `explain: true` search.
+- A threshold condition (`comparator: 'lt'`) still needs a `target`. A text sort can not be combined with a condition on its own attribute, which would order the search in its place.
+- A custom embedder set with `setEmbedAttribute` must produce vectors in the same space as the attribute's model, since search embeds the text with that model.
 
 ### Per-Query Search Options
 

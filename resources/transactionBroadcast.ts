@@ -1,12 +1,13 @@
 import { basename } from 'node:path';
 import { warn } from '../utility/logging/harper_logger.ts';
 import { DatabaseClosingError, DatabaseGenerationChangedError } from '../utility/errors/hdbError.ts';
-import { IterableEventQueue } from './IterableEventQueue.ts';
+import { IterableEventQueue, CLOSES_WHEN_ENDED } from './IterableEventQueue.ts';
 import { ORIGIN_FLOOR_TICK_MS, localStartBound, threadStartBound } from './originClosedFloor.ts';
 import {
 	captureCertifiedFloors,
 	positionBefore,
 	readOriginStateEpoch,
+	sameCertifiedFloors,
 	type CertifiedFloors,
 } from './subscriptionCheckpoint.ts';
 import { keyArrayToString } from './Resources.ts';
@@ -57,7 +58,7 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 	const generationId = table.auditStore?.databaseGeneration?.id ?? null;
 	const current = currentHandles.get(path);
 	const replaced = current !== undefined && table.auditStore?.[HANDLE_TOKEN] !== current.token;
-	if (replaced || table.auditStore?.rootStore?.status === 'closed') {
+	if (replaced || storeStatus(table.auditStore) === 'closed') {
 		if (options?.scope === 'full-database') return;
 		throw replaced && generationChanged(generationId, current.generationId, current.tracksGeneration)
 			? new DatabaseGenerationChangedError()
@@ -71,7 +72,7 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 		startBound = (options.crossThreads === false ? threadStartBound : localStartBound)(table.primaryStore.rootStore);
 	} else if (options?.reportProgress && table.auditStore && !startTime) {
 		// a read during a close flush arms a read-txn reset that throws on the next tick
-		if (table.auditStore.rootStore?.status === 'closing') throw closingError(table.auditStore, path);
+		if (storeStatus(table.auditStore) === 'closing') throw closingError(table.auditStore, path);
 		committedThrough = newestCommittedKey(table.auditStore);
 	}
 	if (options?.crossThreads === false) {
@@ -90,8 +91,7 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 			if (auditStore.reusableIterable) auditStore.subscriptionLogRange = auditStore.getRange({ peekAhead: true });
 			// LMDB passes read from lastTxnTime, which no pass advanced while nothing was subscribed
 			else if (committedThrough !== undefined) databaseSubscriptions.lastTxnTime = committedThrough;
-			else if (auditStore.rootStore?.status !== 'closing' && auditStore.rootStore?.status !== 'closed')
-				databaseSubscriptions.lastTxnTime = newestCommittedKey(auditStore);
+			else if (!storeClosing(auditStore)) databaseSubscriptions.lastTxnTime = newestCommittedKey(auditStore);
 		} else if (!databaseSubscriptions.passYielded && !databaseSubscriptions.dispatching) {
 			notifyFromTransactionData(
 				databaseSubscriptions,
@@ -101,7 +101,6 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 			);
 		}
 		if (!auditStore.hasSubscriptionCommitListener) {
-			auditStore.hasSubscriptionCommitListener = true;
 			// Coalesce 'committed' bursts: instead of iterating the audit log synchronously inside the
 			// commit microtask (which pegs the event loop during replication backlog catch-up), defer
 			// to setImmediate. Multiple commits within the same turn collapse into one notify pass.
@@ -112,13 +111,17 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 					// No per-key listeners; skip the expensive audit-log iteration entirely. But still
 					// rotate the nextTransaction promise so any whenNextTransaction() waiter (used by
 					// outbound replication on databases with no local subscribers) wakes up.
-					if (auditStore.nextTransaction) nextTransaction(auditStore);
+					wakeCommitWaiters(auditStore);
 					return;
 				}
-				if (databaseSubscriptions.notifyScheduled) return;
+				if (databaseSubscriptions.notifyScheduled) {
+					databaseSubscriptions.wakeOwed = true;
+					return;
+				}
 				databaseSubscriptions.notifyScheduled = true;
 				setImmediate(() => notifyFromTransactionData(databaseSubscriptions, auditStore.subscriptionLogRange, true));
 			});
+			auditStore.hasSubscriptionCommitListener = true;
 		}
 	}
 	databaseSubscriptions.auditStore = table.auditStore;
@@ -200,7 +203,10 @@ function startOriginTracking(databaseSubscriptions: any, dbisDb: any) {
 			return;
 		}
 		try {
-			databaseSubscriptions.capturedFloors = captureCertifiedFloors(auditStore, dbisDb) ?? null;
+			const captured = captureCertifiedFloors(auditStore, dbisDb);
+			// equal floors keep their object, so a subscription tells an unchanged capture by identity
+			if (!sameCertifiedFloors(captured, databaseSubscriptions.capturedFloors))
+				databaseSubscriptions.capturedFloors = captured ?? null;
 		} catch (error) {
 			warn('Could not read the origin floors for subscription checkpoints', error);
 			databaseSubscriptions.capturedFloors = null;
@@ -399,6 +405,9 @@ export function endSubscriptionsFromEarlierHandles(auditStore: any, tracksGenera
 	}
 }
 
+function endSubscription(this: Subscription) {
+	this.end();
+}
 /**
  * The range the broadcast reads, which a replay reads `until` so the two meet at one log position: every entry
  * below it is the replay's, every entry at or above it the broadcast's. Undefined keeps a replay on the key gate:
@@ -421,33 +430,42 @@ export function isDispatching(subscription: any): boolean {
  */
 class Subscription extends IterableEventQueue {
 	listener: (recordId: Id, auditEntry: any, txnLogKey: number, beginTxn: boolean) => void;
+	/** What the subscriber's listener, called with `this` bound to the subscription, keeps about it. */
+	state: any;
 	subscriptions: any;
 	startTime?: number;
 	databaseGeneration?: string;
-	resumeVerified?: Promise<boolean>;
-	reportsProgress?: boolean;
-	registeredThrough?: number;
+	includeDescendants?: boolean;
+	// set only for a resumed, progress-reporting, checkpointed or transactional subscription, so not defined on every one
+	declare resumeVerified?: Promise<boolean>;
+	declare reportsProgress?: boolean;
+	declare registeredThrough?: number;
+	declare unresumableThrough?: number;
 	/**
 	 * With no `registeredThrough`: an exclusive start that skips no local key reserved (LMDB: committed) when it
 	 * registered or later.
 	 */
-	localResumeStart?: number;
-	sentCount?: number;
-	lowestLateUnconsumed?: (consumed: number) => number | undefined;
-	progress?: () => number | undefined;
-	checkpoint?: (holds?: Map<number, number>) => any;
-	checkpointFloor?: (holds?: Map<number, number>) => number | undefined;
+	declare localResumeStart?: number;
+	declare sentCount?: number;
+	declare lowestLateUnconsumed?: (consumed: number) => number | undefined;
+	declare progress?: () => number | undefined;
+	declare checkpoint?: (holds?: Map<number, number>) => any;
+	declare checkpointFloor?: (holds?: Map<number, number>) => number | undefined;
 	/** A checkpoint-resumed subscription takes every live entry: its replay seeks per log, so no key gate applies. */
-	ungated?: boolean;
+	declare ungated?: boolean;
 	/** A collection replay's resume cursor (exclusive), apart from `startTime`, which gates live delivery. */
-	replayedThrough?: number;
-	includeDescendants?: boolean;
-	supportsTransactions?: boolean;
-	onlyChildren?: boolean;
+	declare replayedThrough?: number;
+	declare supportsTransactions?: boolean;
+	declare onlyChildren?: boolean;
+	/**
+	 * Set by a consumer that never writes to an event (the MQTT session): a table's live listener then hands it the
+	 * event object it built for the record's other such subscriptions, rather than building one of its own.
+	 */
+	declare sharesLiveEvents?: boolean;
 	constructor(listener) {
 		super();
 		this.listener = listener;
-		this.on('close', () => this.end());
+		this.on('close', endSubscription);
 	}
 	end() {
 		const subscriptions = this.subscriptions;
@@ -474,6 +492,8 @@ class Subscription extends IterableEventQueue {
 		return { name: 'subscription' };
 	}
 }
+// end() always closes the queue, which emits 'close'
+Subscription.prototype[CLOSES_WHEN_ENDED] = true;
 function endTraversal(keySubscriptions) {
 	if (--keySubscriptions.traversals === 0 && keySubscriptions.hasEnded) {
 		keySubscriptions.hasEnded = false;
@@ -504,35 +524,34 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 	// If no real subscribers are attached, skip the iteration. The reusable iterator preserves its
 	// position and will pick up from where we left it once a subscriber is added.
 	if (!subscriptions.activeCount) {
+		const continuation = subscriptions.passYielded;
 		subscriptions.pendingTxnSubscribers = null; // discard any carry-over from a yielded run
 		subscriptions.passYielded = false;
 		if (allowYield) subscriptions.notifyScheduled = false;
+		// a continuation's entry already woke for the commit that scheduled it
+		if (!subscriptions.sameThread && (!continuation || subscriptions.wakeOwed)) {
+			subscriptions.wakeOwed = false;
+			wakeCommitWaiters(subscriptions.auditStore);
+		}
 		return;
 	}
 	const auditStore = subscriptions.auditStore;
-	nextTransaction(auditStore);
+	subscriptions.wakeOwed = false;
+	if (auditStore.nextTransaction) wakeCommitWaiters(auditStore);
+	else resetReadSnapshot(auditStore);
 	// A commit notification can arrive while or after its store closes (LMDB flushes pending writes during close and
 	// delivers the notification from native code). This store's subscriptions end when the database reopens; reading
 	// it now throws out of setImmediate, and on LMDB arms a read-txn reset timer that throws again.
-	const status = auditStore.rootStore?.status;
-	if (status === 'closing' || status === 'closed') {
+	if (storeClosing(auditStore)) {
 		subscriptions.pendingTxnSubscribers = null;
 		subscriptions.passYielded = false;
 		if (allowYield) subscriptions.notifyScheduled = false;
 		return;
 	}
-	auditStore.resetReadTxn?.();
 	// subscribersWithTxns is carried across batches so the end_txn signal fires only once the
 	// iterator truly drains, not at each yield point.
 	let subscribersWithTxns = subscriptions.pendingTxnSubscribers;
-	if (!auditLogIterable) {
-		// rocksdb will pass this in, but with lmdb, we have to re-create the iterable
-		auditLogIterable = auditStore.getRange({
-			start: subscriptions.lastTxnTime,
-			exclusiveStart: true,
-		});
-	}
-	const iterator = auditLogIterable[Symbol.iterator]?.() ?? auditLogIterable;
+	let iterator;
 	let processed = 0;
 	let yielded = false;
 	let iteratorFailed = false;
@@ -544,6 +563,19 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 	subscriptions.dispatching = true;
 	subscriptions.passYielded = false;
 	try {
+		try {
+			if (!auditLogIterable)
+				auditLogIterable = auditStore.getRange({
+					start: subscriptions.lastTxnTime,
+					exclusiveStart: true,
+				});
+			iterator = auditLogIterable[Symbol.iterator]?.() ?? auditLogIterable;
+		} catch (error) {
+			if (registrationDrain) throw error;
+			warn('Audit log iterator failed during broadcast; stopping this pass', error);
+			if (trackProgress) stopProgress(subscriptions);
+			return; // before end_txn: open transactions finish in a later pass
+		}
 		if (freshPass) {
 			if (trackProgress) captureCeiling(subscriptions, auditStore);
 			else subscriptions.passCeiling = undefined;
@@ -789,8 +821,34 @@ function nextTransaction(auditStore) {
 	auditStore.nextTransaction.resolve = nextResolve;
 }
 
+/** A standalone legacy LMDB audit root has no `rootStore`. */
+function storeStatus(auditStore): string | undefined {
+	return auditStore && (auditStore.rootStore ?? auditStore).status;
+}
+
+function storeClosing(auditStore): boolean {
+	const status = storeStatus(auditStore);
+	return status === 'closing' || status === 'closed';
+}
+
+function resetReadSnapshot(auditStore) {
+	if (!auditStore.resetReadTxn || storeClosing(auditStore)) return;
+	// callers are native callbacks and scheduled passes, which must still wake and scan
+	try {
+		auditStore.resetReadTxn();
+	} catch (error) {
+		warn('Could not reset the read snapshot', error);
+	}
+}
+
+function wakeCommitWaiters(auditStore) {
+	if (!auditStore?.nextTransaction) return;
+	resetReadSnapshot(auditStore);
+	nextTransaction(auditStore);
+}
+
 export function whenNextTransaction(auditStore) {
-	if (!auditStore.nextTransaction) {
+	if (!auditStore.hasSubscriptionCommitListener)
 		addSubscription(
 			{
 				primaryStore: auditStore,
@@ -801,6 +859,10 @@ export function whenNextTransaction(auditStore) {
 			0,
 			{ scope: 'full-database' }
 		);
+	if (!auditStore.hasSubscriptionCommitListener) throw closingError(auditStore, auditStore.path);
+	if (!auditStore.nextTransaction) {
+		// a commit announced before this first wait woke nothing, so nothing reset the snapshot for it
+		resetReadSnapshot(auditStore);
 		nextTransaction(auditStore);
 	}
 	return auditStore.nextTransaction;

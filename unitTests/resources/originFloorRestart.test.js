@@ -70,6 +70,24 @@ describe('a restart behind the persisted origin floor (harper#2629)', function (
 		assert.ok(restarted.worker.putKey > bound, "a worker's first write is above the bound");
 	}
 
+	it('a persisted write fence is restored at open, before any write, and clears when cancelled', async () => {
+		const { target } = await run({ mode: 'fenceSeed', database: 'restartFence' }).reply;
+		const restarted = await run({ mode: 'fenceRestart', database: 'restartFence' }).reply;
+		assert.strictEqual(restarted.fenced, true);
+		assert.deepStrictEqual(restarted.record, { epoch: 'e1', target, state: 'fenced' });
+		assert.strictEqual(restarted.refusal?.statusCode, 503);
+		assert.match(restarted.refusal.message, /being removed from its cluster/);
+		assert.strictEqual(restarted.cleared, null);
+	});
+
+	it('a fence record that came with a copy of the database fences nothing on the copy', async () => {
+		const { before, after } = await run({ mode: 'fenceCopied', database: 'copiedFence' }).reply;
+		assert.strictEqual(before?.epoch, 'e2');
+		assert.strictEqual(after, null);
+		const opened = await run({ mode: 'openedCopy', database: 'copiedFence' }).reply;
+		assert.strictEqual(opened.fenced, false);
+	});
+
 	it('keys every later local entry above a persisted origin-closed floor', async () => {
 		const { seeded, restarted } = await restartAfter({ floorLead: LEAD_MS });
 		assert.ok(seeded.floor > seeded.ceiling);
@@ -88,6 +106,18 @@ describe('a restart behind the persisted origin floor (harper#2629)', function (
 		assert.strictEqual(errors.length, 2);
 		for (const message of errors)
 			assert.match(message ?? 'opened', /persisted transaction-log bounds cannot be restored/);
+	});
+
+	it('voids every position at or below a reload marker another thread or an earlier process wrote', async () => {
+		const seeded = await run({ mode: 'reloadSeed', database: 'reloadFloor' }).reply;
+		assert.strictEqual(seeded.atOpen, Number.MIN_VALUE, 'a log this process started holds no earlier marker');
+		assert.strictEqual(seeded.beforeMarker, seeded.atOpen);
+		assert.ok(seeded.markerKey > 0);
+		assert.strictEqual(seeded.afterMarker, seeded.markerKey, 'a worker thread wrote the marker');
+		const restarted = await run({ mode: 'reloadRestart', database: 'reloadFloor' }).reply;
+		assert.strictEqual(restarted.markerKey, seeded.markerKey, 'the marker is still in the log');
+		assert.ok(restarted.atOpen > seeded.markerKey, 'the open took a sample above every key minted before it');
+		assert.strictEqual(restarted.sampled, restarted.atOpen);
 	});
 
 	it("covers another database's key minted ahead of the wall clock, so it alone restarts above it", async () => {
