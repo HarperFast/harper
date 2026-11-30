@@ -261,7 +261,7 @@ function printFallback(repository: GithubRepository, workflow: string, why: stri
 	console.log(chalk.yellow(lines.join('\n')));
 }
 
-function printPlan(repository: GithubRepository, workflow: string, plan: PolicyPlan, body: ActionsPolicyBody): void {
+function printPlan(repository: GithubRepository, workflow: string, plan: PolicyPlan): void {
 	if (plan.action === 'allowed') {
 		console.log(
 			chalk.green(
@@ -277,7 +277,7 @@ function printPlan(repository: GithubRepository, workflow: string, plan: PolicyP
 			)
 		);
 	} else if (plan.action === 'unknown') {
-		printFallback(repository, workflow, `Setup created none: ${plan.reason}.`, body);
+		printFallback(repository, workflow, `Setup created none: ${plan.reason}.`);
 	}
 }
 
@@ -338,7 +338,9 @@ function verifiedEvents(
 	if ('absent' in onBranch) return { events, branch };
 	if (normalized(onBranch.content) !== normalized(checkoutWorkflow)) {
 		return {
-			reason: `Setup created none: ${workflow} on ${branch} is not the starter it writes. Commit the starter to ${branch}, then run setup again.`,
+			reason:
+				`Setup created none: ${workflow} on ${branch} is not the starter it writes. Either commit the starter there in ` +
+				'its place and run setup again, or check every job of the copy there and create the policy yourself.',
 		};
 	}
 	return { events, branch, live: normalized(onBranch.content) };
@@ -372,14 +374,13 @@ export async function prepareActionsPolicy(
 		printFallback(
 			repository,
 			workflow,
-			`Setup could not read its Actions policies (${read.reason}), so it created none.`,
-			body
+			`Setup could not read its Actions policies (${read.reason}), so it created none.`
 		);
 		return { pending: true };
 	}
 	const plan = planActionsPolicy(read.policies, repository.fullName, workflow, verified.events);
 	if (plan.action !== 'create') {
-		printPlan(repository, workflow, plan, body);
+		printPlan(repository, workflow, plan);
 		return { pending: plan.action !== 'allowed' };
 	}
 	if (repository.canAdminister === false) {
@@ -419,6 +420,21 @@ export async function prepareActionsPolicy(
 export function createActionsPolicy(repository: GithubRepository, workflow: string, planned: PlannedPolicy): boolean {
 	const { body } = planned;
 	const events = body.rules[0].parameters.allowed_events;
+	const replan = (): PolicyPlan | { readFailure: string } => {
+		const read = readActionsPolicies(repository.fullName);
+		if ('reason' in read) return { readFailure: read.reason };
+		return planActionsPolicy(read.policies, repository.fullName, workflow, events);
+	};
+	const before = replan();
+	if ('readFailure' in before) {
+		const why = `Setup could not read its Actions policies again (${before.readFailure}), so it created none.`;
+		printFallback(repository, workflow, why);
+		return false;
+	}
+	if (before.action !== 'create') {
+		printPlan(repository, workflow, before);
+		return before.action === 'allowed';
+	}
 	// Consent covered the events of the copy read then; one changed since may run on others.
 	const onBranch = readWorkflowOnBranch(repository.fullName, workflow, planned.branch);
 	const live = 'content' in onBranch ? normalized(onBranch.content) : undefined;
@@ -429,21 +445,6 @@ export function createActionsPolicy(repository: GithubRepository, workflow: stri
 			`Setup created none: ${workflow} on ${planned.branch} ${'reason' in onBranch ? `could not be read again (${onBranch.reason})` : 'changed while setup ran'}. Run setup again.`
 		);
 		return false;
-	}
-	const replan = (): PolicyPlan | { readFailure: string } => {
-		const read = readActionsPolicies(repository.fullName);
-		if ('reason' in read) return { readFailure: read.reason };
-		return planActionsPolicy(read.policies, repository.fullName, workflow, events);
-	};
-	const before = replan();
-	if ('readFailure' in before) {
-		const why = `Setup could not read its Actions policies again (${before.readFailure}), so it created none.`;
-		printFallback(repository, workflow, why, body);
-		return false;
-	}
-	if (before.action !== 'create') {
-		printPlan(repository, workflow, before, body);
-		return before.action === 'allowed';
 	}
 	const result = gh(
 		['-H', API_VERSION_HEADER, '--method', 'POST', `repos/${repository.fullName}/actions/policies`, '--input', '-'],
@@ -464,7 +465,7 @@ export function createActionsPolicy(repository: GithubRepository, workflow: stri
 	// A request that timed out may still have created it.
 	const after = replan();
 	if (!('readFailure' in after) && after.action === 'allowed') {
-		printPlan(repository, workflow, after, body);
+		printPlan(repository, workflow, after);
 		return true;
 	}
 	const why = `Setup could not create the policy (${policyFailure(result)}).`;

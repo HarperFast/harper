@@ -1,7 +1,7 @@
 import chalk from 'chalk';
 import { randomBytes } from 'node:crypto';
 import { accessSync, constants, existsSync, linkSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import { prompts } from '../utility/interactivePrompts.ts';
 import { cliOperations, transportContext } from './cliOperations.ts';
 import {
@@ -306,7 +306,7 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 	let workflowWritten = true;
 	if (starter && checkout) {
 		// Written whole under a name only this run uses, then linked into place, which fails rather than replace a file.
-		const staged = `${checkout.path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+		const staged = join(dirname(checkout.path), `.harper-starter-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
 		try {
 			writeFileSync(staged, starter, { flag: 'wx' });
 			linkSync(staged, checkout.path);
@@ -351,7 +351,9 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 	}
 	if (unfinished.length > 0) {
 		if (starter && workflowWritten) {
-			unfinished.push(`Setup wrote ${workflow}: commit it once the steps above are done.`);
+			unfinished.push(
+				`Setup wrote ${workflow}: commit it once the steps above are done${policyPending ? ', and an Actions event policy allows pull_request_target for it' : ''}.`
+			);
 		}
 		throw usageError(unfinished.join('\n'));
 	}
