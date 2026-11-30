@@ -14,9 +14,7 @@ describe('Test database copy and compact', () => {
 	const sandbox = sinon.createSandbox();
 	let TestTable;
 	let storage_path;
-	let storage_before_test;
-	let root_before_test;
-	let keep_backup_before_test;
+	let previous_config;
 	let stat_before_compact;
 	let console_error_spy;
 	let update_config_stub;
@@ -29,15 +27,23 @@ describe('Test database copy and compact', () => {
 		console_error_spy = sandbox.spy(console, 'error');
 		sandbox.spy(console, 'log');
 		update_config_stub = sandbox.stub(config_utils, 'updateConfigValue');
-		storage_before_test = env_mgr.get('storage_path');
-		root_before_test = env_mgr.get(CONFIG_PARAMS.ROOTPATH);
-		keep_backup_before_test = env_mgr.get(CONFIG_PARAMS.STORAGE_COMPACTONSTARTKEEPBACKUP);
-		storage_path = path.join(root_before_test, 'copyTest');
+		previous_config = {
+			storage: env_mgr.get(CONFIG_PARAMS.STORAGE_PATH),
+			root: env_mgr.get(CONFIG_PARAMS.ROOTPATH),
+			base: env_mgr.getHdbBasePath(),
+			databases: env_mgr.get(CONFIG_PARAMS.DATABASES),
+			compact: env_mgr.get(CONFIG_PARAMS.STORAGE_COMPACTONSTART),
+			keepBackup: env_mgr.get(CONFIG_PARAMS.STORAGE_COMPACTONSTARTKEEPBACKUP),
+		};
+		storage_path = path.join(previous_config.root, 'copyTest');
 		test_db_path = path.join(storage_path, 'copy-test.mdb');
-		test_db_backup_path = path.join(root_before_test, 'copy-test.mdb');
+		test_db_backup_path = path.join(previous_config.root, 'copy-test.mdb');
 		delete databases.copyTest; // delete/cleanup the wrong db from memory
 		env_mgr.setProperty('storage_path', storage_path);
 		env_mgr.setProperty('rootPath', storage_path);
+		env_mgr.setProperty(CONFIG_PARAMS.DATABASES, {});
+		env_mgr.setHdbBasePath(storage_path);
+		resetDatabases();
 		setMainIsWorker(true);
 		let value = '';
 		for (let x = 0; x < 100; x++) {
@@ -83,13 +89,20 @@ describe('Test database copy and compact', () => {
 
 	after(async () => {
 		sandbox.restore();
-		await closeDatabase('copy-test', { requireClosed: true });
-		await fs.remove(storage_path);
-		await fs.remove(test_db_backup_path);
-		env_mgr.setProperty('storage_path', storage_before_test);
-		env_mgr.setProperty(CONFIG_PARAMS.ROOTPATH, root_before_test);
-		env_mgr.setProperty(CONFIG_PARAMS.STORAGE_COMPACTONSTARTKEEPBACKUP, keep_backup_before_test);
-		resetDatabases();
+		if (!previous_config) return;
+		try {
+			await closeDatabase('copy-test', { requireClosed: true });
+			if (storage_path) await fs.remove(storage_path);
+			if (test_db_backup_path) await fs.remove(test_db_backup_path);
+		} finally {
+			env_mgr.setProperty(CONFIG_PARAMS.STORAGE_PATH, previous_config.storage);
+			env_mgr.setProperty(CONFIG_PARAMS.ROOTPATH, previous_config.root);
+			env_mgr.setProperty(CONFIG_PARAMS.DATABASES, previous_config.databases);
+			env_mgr.setHdbBasePath(previous_config.base);
+			env_mgr.setProperty(CONFIG_PARAMS.STORAGE_COMPACTONSTART, previous_config.compact);
+			env_mgr.setProperty(CONFIG_PARAMS.STORAGE_COMPACTONSTARTKEEPBACKUP, previous_config.keepBackup);
+			resetDatabases();
+		}
 	});
 
 	it('Test copyDB copies and compacts a DB', async () => {
@@ -152,10 +165,11 @@ describe('Test database copy and compact', () => {
 			database: 'copy-test',
 			attributes: [{ name: 'id', isPrimaryKey: true }],
 		});
-		await MissingFromCopy.put({ id: 'source-only' });
+		const id = [false, 'source-only'];
+		await MissingFromCopy.put({ id });
 		// The live catalog counts this table. The copy reads the on-disk catalog and omits it.
 		assert.ok(MissingFromCopy.dbisDB.removeSync('MissingFromCopy/'));
-		assert.strictEqual((await MissingFromCopy.getRecordCount()).recordCount, 1);
+		assert.ok(await MissingFromCopy.get(id));
 		const { ino } = await fs.stat(test_db_path);
 
 		await copyDB.compactOnStart();
@@ -174,6 +188,50 @@ describe('Test database copy and compact', () => {
 		assert(!console_error_spy.called);
 		assert(stat_after.size <= stat_before_compact.size);
 		assert(await fs.exists(path.join(storage_path, 'backup', 'copy-test.mdb')));
+	});
+
+	it('reopens the writable source and removes the staged copy when backup fails', async () => {
+		const backup_path = path.join(storage_path, 'backup');
+		await fs.remove(backup_path);
+		await fs.writeFile(backup_path, 'blocks creation of the backup directory');
+		try {
+			await copyDB.compactOnStart();
+			assert.ok(!(await fs.pathExists(path.join(storage_path, 'database', 'copy-test-copy.mdb'))));
+			const ReopenedTestTable = getDatabases()['copy-test'].TestTable;
+			assert.notStrictEqual(ReopenedTestTable, TestTable);
+			assert.ok((await ReopenedTestTable.get(1)).notIndexed);
+			await ReopenedTestTable.put({ id: 105, name: 'After failed compaction' });
+			assert.strictEqual((await ReopenedTestTable.get(105)).name, 'After failed compaction');
+		} finally {
+			await fs.remove(backup_path);
+		}
+	});
+
+	it('skips a root also open through a symlinked storage directory', async () => {
+		const alias_path = path.join(storage_path, 'alias');
+		const database_configs = env_mgr.get(CONFIG_PARAMS.DATABASES);
+		await fs.symlink(storage_path, alias_path, 'junction');
+		try {
+			env_mgr.setProperty(CONFIG_PARAMS.DATABASES, { ...database_configs, 'copy-alias': { path: alias_path } });
+			resetDatabases();
+			const AliasTable = getDatabases()['copy-alias'].TestTable;
+			assert.notStrictEqual(AliasTable.primaryStore.rootStore, TestTable.primaryStore.rootStore);
+			const alias_file = path.join(alias_path, 'copy-test.mdb');
+			const { ino } = await fs.stat(test_db_path);
+			assert.strictEqual((await fs.stat(alias_file)).ino, ino);
+
+			await copyDB.compactOnStart();
+
+			assert.strictEqual((await fs.stat(test_db_path)).ino, ino);
+			assert.strictEqual(getDatabases()['copy-test'].TestTable, TestTable);
+			await TestTable.put({ id: 105 });
+			assert.ok(await AliasTable.get(105));
+		} finally {
+			await closeDatabase('copy-alias', { requireClosed: true });
+			env_mgr.setProperty(CONFIG_PARAMS.DATABASES, database_configs);
+			await fs.unlink(alias_path);
+			resetDatabases();
+		}
 	});
 
 	it('does not delete a database whose name matches another database compaction target', async () => {
