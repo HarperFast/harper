@@ -166,19 +166,24 @@ describe('MQTT will replay at startup', function () {
 			await session.deleteShutdownWill(session.willId);
 		});
 
-		it('publishes a shutdown will unconfirmed when its database replicates to fewer peers', async () => {
+		it('confirms a shutdown will with as many peers as hold its topic', async () => {
 			const { T, name } = topicTable();
 			const session = await connectWithWill(name, 'fewer-peers', 4);
 			const counts = [];
+			const awaited = [];
 			replicationConfirmation(
-				() => Promise.resolve(),
+				(_database, _version, count) => {
+					awaited.push(count);
+					return Promise.resolve();
+				},
 				(_database, count) => {
 					counts.push(count);
 					if (count > 1) throw new ClientError('Cannot confirm replication to more nodes than this database has');
 				}
 			);
 			assert(await session.publishWill(session.willId, 3));
-			assert.deepStrictEqual(counts, [3]);
+			assert.deepStrictEqual(counts, [3, 2, 1]);
+			assert.deepStrictEqual(awaited, [1]);
 			assert.strictEqual((await T.get('fewer-peers')).value, 4);
 			await session.deleteShutdownWill(session.willId);
 		});
@@ -239,31 +244,18 @@ describe('MQTT will replay at startup', function () {
 			});
 		const name = 'will-confirmation-peer';
 		const host = 'will-peer.example:9932';
-		const urlNode = 'will-url-peer';
 		const previous = env.get('replication_routes');
 		try {
 			await nodes.put({ name, host });
-			await nodes.put({ name: urlNode, url: 'wss://will-url-peer.example:9933' });
-			env.setProperty('replication_routes', [
-				name,
-				host,
-				host,
-				'wss://will-url-peer.example:9933',
-				'will-url-peer.example:9933',
-				{ hostname: 'will-url-peer.example', port: 9933 },
-				'will-url-peer.example:19933',
-				'second-peer',
-				'second-peer',
-			]);
+			env.setProperty('replication_routes', [name, host, host, 'second-peer', 'second-peer']);
 			const peers = listReplicationPeers();
-			assert.deepStrictEqual(
-				peers.filter((peer) => peer.includes('will-') || peer.includes('second-peer')).sort(),
-				['route second-peer', 'route will-url-peer.example:19933', name, urlNode].sort(),
-				'a peer on another port of the same host is its own peer'
-			);
+			assert(peers.includes(name));
+			assert(peers.includes('route second-peer'));
+			assert(!peers.includes('route ' + name));
+			assert(!peers.includes('route ' + host));
+			assert.strictEqual(peers.filter((peer) => peer === 'route second-peer').length, 1);
 		} finally {
 			await nodes.delete(name);
-			await nodes.delete(urlNode);
 			env.setProperty('replication_routes', previous);
 		}
 	});

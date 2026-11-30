@@ -92,17 +92,13 @@ export async function acquireMembershipFence(timeoutMs = MEMBERSHIP_DRAIN_TIMEOU
 export function listReplicationPeers({ routesOnly = false }: { routesOnly?: boolean } = {}): string[] {
 	const peers: string[] = [];
 	const known = new Set<string>();
-	const addAliases = (label: unknown) => {
-		if (typeof label === 'string') for (const alias of peerAliases(label)) known.add(alias);
-	};
 	if (!routesOnly) {
 		const thisNode = getThisNodeName();
-		addAliases(thisNode);
+		known.add(thisNode);
 		forEachNodeRow((key, value) => {
 			if (value != null) {
-				addAliases(String(key));
-				addAliases((value as any).host);
-				addAliases((value as any).url);
+				known.add(String(key));
+				if (typeof (value as any).host === 'string') known.add((value as any).host);
 				if (key !== thisNode) peers.push(String(key));
 			}
 		});
@@ -110,30 +106,15 @@ export function listReplicationPeers({ routesOnly = false }: { routesOnly?: bool
 	const routes = envGet(CONFIG_PARAMS.REPLICATION_ROUTES);
 	if (Array.isArray(routes)) {
 		for (const route of routes) {
-			const host = route?.hostname ?? route?.host;
-			const label =
-				typeof route === 'string'
-					? route
-					: host != null && route.port != null && !String(host).includes(':')
-						? `${host}:${route.port}`
-						: (host ?? route?.url);
+			const label = typeof route === 'string' ? route : (route?.hostname ?? route?.host ?? route?.url);
 			if (label == null) peers.push('a configured route');
-			else if (!peerAliases(String(label)).some((alias) => known.has(alias))) {
-				addAliases(String(label));
+			else if (!known.has(label)) {
+				known.add(label);
 				peers.push(`route ${label}`);
 			}
 		}
 	}
 	return peers;
-}
-
-/** A node row or route names a peer by its key or by its URL's `host[:port]`; co-located peers differ by port. */
-function peerAliases(label: string): string[] {
-	try {
-		return [label, new URL(label.includes('//') ? label : `ws://${label}`).host];
-	} catch {
-		return [label];
-	}
 }
 
 /**

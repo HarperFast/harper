@@ -1151,15 +1151,15 @@ async function publishShutdownWill(
 	confirmations: number,
 	signal?: AbortSignal
 ) {
-	try {
-		await publishStoredWill(will, will.data, contextFor(confirmations));
-	} catch (error) {
-		// Only the peers' acknowledgement failed: the will is already published here.
-		if (error?.replicationUnconfirmed) return warn('MQTT will published without replication confirmation');
-		// Replication refuses, before committing, a count above the peers that hold this topic's records.
-		if (!confirmations || error?.statusCode !== 400 || signal?.aborted) throw error;
-		warn('Replication refused to confirm an MQTT will; publishing it unconfirmed');
-		await publishStoredWill(will, will.data, contextFor(0));
+	for (let count = confirmations; ; count--) {
+		try {
+			return await publishStoredWill(will, will.data, contextFor(count));
+		} catch (error) {
+			// Only the peers' acknowledgement failed: the will is already published here.
+			if (error?.replicationUnconfirmed) return warn('MQTT will published without replication confirmation');
+			// Replication refuses, before committing, a count above the peers that hold this topic's records.
+			if (count === 0 || error?.statusCode !== 400 || signal?.aborted) throw error;
+		}
 	}
 }
 
