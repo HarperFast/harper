@@ -69,9 +69,9 @@ export function tableEventSerializer(
 	return (message) => {
 		if (message?.type === 'checkpoint') {
 			if (message.reloadedAt !== undefined) {
-				// A reload reached the stream. A log key the client holds can be past the marker, so a resume from it
-				// would skip the records sent again; it moves to the marker's own, which a resume refuses. A token
-				// issued before the marker certifies a floor below it, so a resume from that is refused already.
+				// A log key the client holds can be past the marker, when another node's clock runs ahead of this one's,
+				// so it moves to the marker's own, which a resume refuses. A token issued before the marker certifies a
+				// floor below it, so a resume from that is refused already.
 				if (cursor.holdsToken || cursor.logKeyScope === undefined) return ':\n\n';
 				return serialize({ event: CHECKPOINT_EVENT, data: {}, id: message.reloadedAt + cursor.logKeyScope });
 			}

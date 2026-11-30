@@ -226,9 +226,12 @@ suite(
 				strictEqual(refused.status, 410, id);
 				refused.close();
 			}
-			// the stream that replaces it starts from the current records, without the one the copy removed
 			const fresh = await connect('/ResumeFeed/');
-			await waitFor(() => copied.every((value) => frameOf(fresh, value)), "a new stream's current records");
+			// `seed` sorts after the removed key, so its row shows the scan has passed it
+			await waitFor(
+				() => [...copied, 'seed'].every((value) => frameOf(fresh, value)),
+				"a new stream's current records"
+			);
 			ok(!frameOf(fresh, 'removed-by-copy'));
 			fresh.close();
 			stream.close();
