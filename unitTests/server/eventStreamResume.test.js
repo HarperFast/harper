@@ -904,7 +904,7 @@ describe('Table event stream resume (harper#515)', function () {
 			for (const value of ['a', 'b', 'c', 'd']) assert.match(stream.frameOf(value).id, PORTABLE_ID, value);
 		});
 
-		it('keeps generation-bound ids for a table the cluster does not replicate', async () => {
+		it('keeps generation-bound ids for a table not replicated whole to every node', async () => {
 			const localTable = (options) => {
 				const name = `EventStreamLocal${++sequence}`;
 				return table({
@@ -917,12 +917,16 @@ describe('Table event stream resume (harper#515)', function () {
 			};
 			const configured = env.get(CONFIG_PARAMS.REPLICATION_DATABASES);
 			try {
-				for (const [T, databases] of [
+				for (const [T, databases, residesOnSubset] of [
 					[localTable({ replicate: false }), undefined],
 					[localTable(), ['another_database']],
+					[localTable(), undefined, true],
 				]) {
 					env.setProperty(CONFIG_PARAMS.REPLICATION_DATABASES, databases);
+					// placement is read when the stream opens; the write below is then placed on this node
+					if (residesOnSubset) T.setResidencyById(() => 0);
 					const stream = await connect(positions, servedBoth(T));
+					if (residesOnSubset) T.setResidencyById();
 					await T.put('a', { value: 'a' });
 					await waitFor(() => stream.frameOf('a'));
 					const id = stream.frameOf('a').id;

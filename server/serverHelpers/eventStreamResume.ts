@@ -10,7 +10,7 @@ import { EVENT_STREAM_CURSOR, parseEventId, type EventStreamCursor } from './eve
 
 /**
  * `rest.eventStreamResume`: `position` misses a write keyed below the id, in exchange for any node resuming it (RocksDB,
- * a replicated table outside an application branch; LMDB positions stay the issuing node's).
+ * a table every node holds whole, outside an application branch; LMDB positions stay the issuing node's).
  */
 export type EventStreamResume = 'checkpoint' | 'position';
 export const EVENT_STREAM_RESUME_MODES: readonly EventStreamResume[] = ['checkpoint', 'position'];
@@ -54,7 +54,7 @@ function idOfAnotherStream(): ClientError {
  * subscription itself refuses a position it cannot serve.
  */
 function prepareTableSubscription(resource: any, target: any, request: any, mode: EventStreamResume): void {
-	// a branch, and a table the cluster does not replicate, has its own history on each node under the same names
+	// a branch, and a table not held whole on every node, differs between nodes under the same names
 	const table = resource.constructor;
 	const portable =
 		mode === 'position' && table.storageEngine === 'rocksdb' && !table.isBranch && isClusterReplicatedTable(table);

@@ -333,7 +333,7 @@ export interface SubscriptionRequest extends RequestTarget {
 	 * generation, the table's creation here, or a copy bound (rows a copy wrote with no history), or, for a collection,
 	 * below the resume floor. A write that committed or arrived with a key below the position is not replayed. Refused
 	 * with a 400 together with `reportProgress`, `resume`, `databaseGeneration` or `rawEvents`, and on an application
-	 * branch or a table the cluster does not replicate.
+	 * branch or a table not replicated whole to every node.
 	 */
 	portablePositions?: boolean;
 	/**
