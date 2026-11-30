@@ -2208,7 +2208,6 @@ type SubscriberState = {
 	/** A re-snapshot waits for the history or snapshot in progress, whose older values would overwrite it. */
 	reloadPending: boolean;
 	reportingProgress: boolean;
-	/** Requested with `RESENDS_RELOAD_IN_BAND`. */
 	resendsReloadInBand: boolean;
 };
 
@@ -2254,6 +2253,7 @@ function fenceReload(state: SubscriberState, markerKey: number) {
 	const { subscription } = state;
 	// for the rest of the stream: a live event the re-send interleaves with is serialized ahead of rows queued after it
 	subscription.unresumableThrough = Infinity;
+	if (!(subscription.reloadedAt >= markerKey)) subscription.reloadedAt = markerKey;
 	const progress: ProgressState | undefined = subscription.progressState;
 	if (progress && !(progress.unresumableThrough >= markerKey)) progress.unresumableThrough = markerKey;
 }
@@ -10637,7 +10637,11 @@ export function makeTable(options): TableResourceClass {
 				reloadResnapshotPending: false,
 				reloadPending: false,
 				reportingProgress: false,
-				resendsReloadInBand: (request as any)[RESENDS_RELOAD_IN_BAND] === true,
+				// the re-send reads no string-path descendants of a string prefix (harper#3481), so it would issue a
+				// position past rows it never sent: such a stream still ends at a reload
+				resendsReloadInBand:
+					(request as any)[RESENDS_RELOAD_IN_BAND] === true &&
+					!((request.isCollection ?? thisId == null) && typeof thisId === 'string'),
 			};
 			const { getFullRecord, includeSuperseded } = state;
 			const resnapshotsReload = !request.rawEvents && databaseName !== 'system';

@@ -194,6 +194,7 @@ suite(
 			await put('before-copy');
 			await waitFor(() => frameOf(stream, 'before-copy'), 'a live event');
 			const beforeCopy = await waitFor(() => stream.lastEventId(), 'an event id');
+			const framesBeforeCopy = stream.frames().length;
 			const copied = ['copied-1', 'copied-2', 'copied-3'];
 			const response = await fetch(`${restBase}/BaseCopy/`, {
 				method: 'POST',
@@ -207,12 +208,19 @@ suite(
 				'the copied rows and a later write'
 			);
 			ok(!stream.frames().some((frame) => frame.event === 'harper-error'), 'the stream stays open');
-			strictEqual(frameOf(stream, 'after-copy')!.id, undefined, 'no log position after the copy');
+			const positions = stream
+				.frames()
+				.slice(framesBeforeCopy)
+				.filter((frame) => frame.id !== undefined && frame.event !== 'harper-checkpoint');
+			ok(positions.length <= 1, 'at most the move to the copy, and no log position after it');
+			const afterCopy = stream.lastEventId()!;
 			// superseded, so a replay from its position acts on the copy's marker first
 			await put('before-copy');
-			const refused = await connect('/ResumeFeed/', beforeCopy);
-			strictEqual(refused.status, 410);
-			refused.close();
+			for (const id of new Set([beforeCopy, afterCopy])) {
+				const refused = await connect('/ResumeFeed/', id);
+				strictEqual(refused.status, 410, id);
+				refused.close();
+			}
 			stream.close();
 		});
 	}

@@ -5,7 +5,6 @@ export class Cursor extends Resource {
 	}
 }
 
-/** Stands in for a replication base copy: rows stored with no audit entry, then the table's reload marker. */
 export class BaseCopy extends Resource {
 	static async post(_target, data) {
 		const { ids } = await data;

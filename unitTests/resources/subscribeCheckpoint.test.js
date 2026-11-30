@@ -521,7 +521,6 @@ describe('Per-origin subscription checkpoints (harper-pro#922 items 3–4)', fun
 			it('stays open, and issues no position until every re-sent row is queued ahead of it', async () => {
 				const T = tableInOwnDatabase();
 				const subscription = await T.subscribe({ ...inBand, checkpointInterval: 3_600_000 });
-				// the stream's serializer, which takes each event as the consumer reads it
 				const serialize = tableEventSerializer(subscription, { holdsToken: false, logKeyScope: '' }, (frame) => frame);
 				const taken = [];
 				const frames = [];
@@ -537,6 +536,7 @@ describe('Per-origin subscription checkpoints (harper-pro#922 items 3–4)', fun
 				await waitFor(() => take().some((event) => event.value?.value === 'a'));
 				assert.ok(hasId('a'));
 				const beforeReload = await certifiedCheckpoint(T, subscription);
+				const framesBeforeReload = frames.length;
 
 				// more rows than the queue's high-water mark, so the re-send waits for its consumer
 				await backfill(T, 300);
@@ -576,6 +576,14 @@ describe('Per-origin subscription checkpoints (harper-pro#922 items 3–4)', fun
 					'the token is queued behind every re-sent row'
 				);
 				assert.ok(!hasId('live'), 'a live write the re-send interleaves with carries no log position');
+				assert.deepStrictEqual(
+					frames
+						.slice(framesBeforeReload)
+						.filter((frame) => frame.data?.localTime !== undefined)
+						.map((frame) => frame.id),
+					[String(markerKey)],
+					'the log key the client held moves to the newest marker'
+				);
 				assert.strictEqual(subscription.unresumableThrough, Infinity);
 				const token = taken[tokenAt].checkpoint;
 				assert.ok(token.time - token.overlap > markerKey);

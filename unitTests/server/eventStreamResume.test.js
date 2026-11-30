@@ -435,6 +435,28 @@ describe('Table event stream resume (harper#515)', function () {
 			assert.strictEqual(cursor.holdsToken, true);
 			assert.strictEqual(serializeEvent(event), serialize(event));
 		});
+		it('moves the log key a client holds to a reload marker the stream re-sends, even one below it', () => {
+			const subscription = { unresumableThrough: 0 };
+			const serializeEvent = tableEventSerializer(subscription, { holdsToken: false, logKeyScope: '@g' }, serialize);
+			// a write another node keyed ahead of this node's clock
+			const ahead = { id: 'a', localTime: 9, value: {} };
+			assert.strictEqual(serializeEvent(ahead), serialize({ data: ahead, id: '9@g' }));
+			// what fenceReload leaves for a marker keyed below it
+			subscription.unresumableThrough = Infinity;
+			subscription.reloadedAt = 7;
+			const resent = { id: 'b', localTime: 3, value: {}, fromScan: true };
+			assert.strictEqual(serializeEvent(resent), serialize({ data: resent, id: '7@g' }));
+			const live = { id: 'c', localTime: 10, value: {} };
+			assert.strictEqual(serializeEvent(live), serialize(live));
+			subscription.reloadedAt = 8;
+			assert.strictEqual(serializeEvent(live), serialize({ data: live, id: '8@g' }));
+		});
+		it('leaves a token the client holds in place at a reload, since a resume from it reads the marker', () => {
+			const subscription = { unresumableThrough: Infinity, reloadedAt: 7 };
+			const serializeEvent = tableEventSerializer(subscription, { holdsToken: true, logKeyScope: '@g' }, serialize);
+			const event = { id: 'a', localTime: 9, value: {}, fromScan: true };
+			assert.strictEqual(serializeEvent(event), serialize(event));
+		});
 		it('issues no log key where the engine has generations and this database has none to name', () => {
 			const serializeEvent = tableEventSerializer({}, { holdsToken: false, logKeyScope: undefined }, serialize);
 			const event = { id: 'a', localTime: 7, value: {} };
@@ -627,12 +649,18 @@ describe('Table event stream resume (harper#515)', function () {
 				sinceCopy.find((frame) => frame.event === 'harper-error'),
 				undefined
 			);
-			assert.ok(
-				sinceCopy.every((frame) => frame.id === undefined || frame.event === 'harper-checkpoint'),
-				'no log position after the copy: a live write can be sent ahead of rows still being re-sent'
+			const atMarker = markerKey + beforeCopy.slice(beforeCopy.indexOf('@'));
+			assert.deepStrictEqual(
+				sinceCopy
+					.filter((frame) => frame.id !== undefined && frame.event !== 'harper-checkpoint')
+					.map((frame) => frame.id),
+				[atMarker],
+				'the client is moved to the marker, and given no log position after it'
 			);
-			const refused = await connect(request, url, beforeCopy);
-			assert.strictEqual(refused.status, 410, 'a position before the copy is not resumed past rows with no history');
+			for (const id of [beforeCopy, atMarker]) {
+				const refused = await connect(request, url, id);
+				assert.strictEqual(refused.status, 410, 'a resume from it would skip rows with no history');
+			}
 
 			const token = await certifiedToken(T, stream);
 			const tokenAt = stream.frames.findIndex((frame) => frame.id === token);
@@ -644,6 +672,21 @@ describe('Table event stream resume (harper#515)', function () {
 			const resumed = await connect(request, url, token);
 			assert.strictEqual(resumed.status, 200);
 			await waitFor(() => resumed.frameOf('away'));
+		});
+
+		it('ends a string-prefix stream at a copy with harper-error and an empty id, since its re-send would miss rows', async () => {
+			const T = tableInOwnDatabase();
+			const stream = await connect(request, `${served(T)}team/`);
+			await T.put('team/a', { value: 'a' });
+			await waitFor(() => stream.frameOf('a'));
+			assert.match(stream.lastEventId, SCALAR_ID);
+			await copyInto(T, ['team/copied']);
+			await stream.ended();
+			const last = stream.frames.at(-1);
+			assert.strictEqual(last.event, 'harper-error');
+			assert.strictEqual(last.data.status, 410);
+			assert.strictEqual(last.id, '', 'an EventSource reconnects without Last-Event-ID');
+			assert.strictEqual(stream.lastEventId, '');
 		});
 
 		it('issues no token at or below a reload marker to a stream opened after it, so every id it holds resumes', async () => {
@@ -751,18 +794,24 @@ describe('Table event stream resume (harper#515)', function () {
 			await T.put('a', { value: 'a' });
 			await waitFor(() => stream.frameOf('a'));
 			const beforeCopy = stream.lastEventId;
-			await copyInto(T, ['c1']);
+			const copiedFrom = stream.frames.length;
+			const markerKey = await copyInto(T, ['c1']);
 			await T.put('after', { value: 'after' });
 			await T.put('a', { value: 'again' });
 			await waitFor(() => ['c1', 'after', 'again'].every((value) => stream.frameOf(value)));
-			assert.strictEqual(stream.frameOf('after').id, undefined);
-			assert.strictEqual(stream.frameOf('again').id, undefined);
-			assert.strictEqual(stream.lastEventId, beforeCopy);
+			assert.deepStrictEqual(
+				stream.frames
+					.slice(copiedFrom)
+					.filter((frame) => frame.id !== undefined)
+					.map((frame) => frame.id),
+				[String(markerKey)]
+			);
 			assert.strictEqual(
 				stream.frames.find((frame) => frame.event === 'harper-error'),
 				undefined
 			);
-			assert.strictEqual((await connect(request, url, beforeCopy)).status, 410);
+			for (const id of [beforeCopy, String(markerKey)])
+				assert.strictEqual((await connect(request, url, id)).status, 410);
 		});
 
 		it('refuses a log position whose history was pruned with 410, and resumes a retained one', async () => {
