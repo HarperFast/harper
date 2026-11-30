@@ -540,7 +540,7 @@ export async function authentication(request, nextHandler) {
 					if (rejectedStoredSession) failedSessions.add(sessionId);
 					authAuditLog(request, session.user, AUTH_AUDIT_STATUS.FAILURE, 'Session');
 				}
-				// On application HTTP a refused stored session is no credential, so sign-in stays reachable (security/DESIGN.md).
+				// sign-in must stay reachable on application HTTP (security/DESIGN.md)
 				if (!rejectedStoredSession || request.isOperationsServer || request.isWebSocket) {
 					if (!failed)
 						rejection = credentialRejectionError(
@@ -701,7 +701,6 @@ interface SessionState {
 	request: any;
 	headers: any;
 	sessionId: string | undefined;
-	// kept until a sign-in retires the row
 	refusedSession: { id: string; user: string } | undefined;
 	origin: string | undefined;
 	// the authentication middleware's pending response headers until it has applied them
