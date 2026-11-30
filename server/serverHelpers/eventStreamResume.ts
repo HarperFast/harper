@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { PREPARE_DEFAULT_SUBSCRIPTION, Resource } from '../../resources/Resource.ts';
-import { isTableSubscribe } from '../../resources/Table.ts';
+import { isTableSubscribe, RESENDS_RELOAD_IN_BAND } from '../../resources/Table.ts';
 import { getDatabaseGeneration } from '../../resources/auditStore.ts';
 import { ORIGIN_FLOOR_TICK_MS } from '../../resources/originClosedFloor.ts';
 import { positionBefore } from '../../resources/subscriptionCheckpoint.ts';
@@ -35,6 +35,7 @@ function prepareTableSubscription(resource: any, target: any, request: any): voi
 	const cursor: EventStreamCursor = { holdsToken: false, logKeyScope: logKeyScope(resource.constructor) };
 	target.reportProgress = true;
 	target.checkpointInterval = checkpointInterval;
+	target[RESENDS_RELOAD_IN_BAND] = true;
 	if (request.lastEventId) {
 		const id = parseEventId(request.lastEventId);
 		// the id is where the client is now, whatever replay a parameter of the route first asked for

@@ -22,6 +22,8 @@ const {
 	writeCopyBounds,
 } = require('#src/resources/subscriptionCheckpoint');
 const { suspendDatabaseCommits } = require('#src/resources/DatabaseTransaction');
+const { RESENDS_RELOAD_IN_BAND } = require('#src/resources/Table');
+const { tableEventSerializer } = require('#src/server/serverHelpers/eventStreamIds');
 const { setMainIsWorker } = require('#js/server/threads/manageThreads');
 const { waitFor } = require('../waitFor');
 require('#src/server/serverHelpers/serverUtilities');
@@ -499,6 +501,97 @@ describe('Per-origin subscription checkpoints (harper-pro#922 items 3–4)', fun
 			resume.end();
 			subscription.end();
 			sibling.end();
+		});
+
+		describe('an in-band consumer that a reload reaches', () => {
+			const inBand = { omitCurrent: true, reportProgress: true, [RESENDS_RELOAD_IN_BAND]: true };
+			function lastMarkerKey(T) {
+				let markerKey;
+				for (const entry of T.auditStore.getRange({ start: 1 })) {
+					if (entry.type === 'reload' && entry.tableId === T.tableId) markerKey = entry.txnLogKey;
+				}
+				return markerKey;
+			}
+			async function backfill(T, count) {
+				for (let i = 0; i < count; i++)
+					await T.primaryStore.put(`copied${i}`, { id: `copied${i}`, value: `copied${i}` });
+			}
+
+			it('stays open, re-sends every row, and issues no position after the marker', async () => {
+				const T = tableInOwnDatabase();
+				// more rows than the queue's high-water mark, so the re-send waits for its consumer
+				await backfill(T, 300);
+				// no interval tick lands in the test: a token before the marker would change what the client holds
+				const subscription = await T.subscribe({ ...inBand, checkpointInterval: 3_600_000 });
+				const serialize = tableEventSerializer(subscription, { holdsToken: false, logKeyScope: '' }, (frame) => frame);
+				const taken = [];
+				const frames = [];
+				const take = () => {
+					for (let event; (event = subscription.getNextMessage());) {
+						taken.push(event);
+						frames.push(serialize(event));
+					}
+					return taken;
+				};
+				await T.put('a', { value: 'a' });
+				await waitFor(() => take().some((event) => event.value?.value === 'a'));
+				const beforeReload = await certifiedCheckpoint(T, subscription);
+				const takenBeforeReload = taken.length;
+
+				await T.writeReloadMarker();
+				const firstMarkerKey = lastMarkerKey(T);
+				await waitFor(() => subscription.queue?.length > 100);
+				// a second marker while the first re-send waits re-arms it
+				await T.writeReloadMarker();
+				const markerKey = lastMarkerKey(T);
+				await T.put('live', { value: 'live' });
+				await waitFor(() => subscription.queue.some((event) => event.value?.value === 'live'));
+				const liveKey = subscription.queue.find((event) => event.value?.value === 'live').localTime;
+				await sleep(2);
+				const floor = certify(T);
+				assert.ok(floor > liveKey);
+				await waitFor(() => certifiedFloors(subscription)?.origins.get(0).floor >= floor);
+				assert.strictEqual(subscription.checkpoint(), undefined, 'no position passes rows the copy removed');
+				assert.strictEqual(subscription.checkpointFloor(), undefined);
+
+				await waitFor(
+					() => {
+						const resent = new Set(
+							take()
+								.filter((event) => event.fromScan)
+								.map((event) => event.id)
+						);
+						return resent.size >= 302 && !subscription.state.reloadResnapshotRunning && !subscription.queue?.length;
+					},
+					{ timeout: 15_000, message: () => `took ${taken.length} events` }
+				);
+				await T.put('after', { value: 'after' });
+				await waitFor(() => take().some((event) => event.value?.value === 'after'));
+				await sleep(2);
+				certify(T);
+				assert.strictEqual(subscription.progressState.emitCheckpoint, undefined, 'its checkpoint events stop');
+				take();
+				assert.deepStrictEqual(
+					taken.slice(takenBeforeReload).filter((event) => event.checkpoint),
+					[]
+				);
+				assert.strictEqual(subscription.checkpoint(), undefined);
+				assert.strictEqual(subscription.closed, false);
+				assert.deepStrictEqual(
+					frames
+						.slice(takenBeforeReload)
+						.filter((frame) => frame.id !== undefined && (frame.event || frame.data?.localTime !== undefined))
+						.map((frame) => frame.id),
+					[String(firstMarkerKey), String(markerKey)],
+					'each marker moves the log key the client holds to its own, and no position follows'
+				);
+
+				const refused = collector();
+				const stale = await T.subscribe({ resume: beforeReload, omitCurrent: true, listener: refused });
+				await waitFor(() => stale.closed);
+				assert.strictEqual(refused.events.at(-1).code, 'RESUME_HISTORY_UNAVAILABLE');
+				subscription.end();
+			});
 		});
 
 		it('sends no checkpoint event while a resumed replay is still running', async () => {
