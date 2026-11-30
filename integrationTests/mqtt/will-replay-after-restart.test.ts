@@ -160,9 +160,8 @@ suite('MQTT will replay after a crash (harper#3034, harper#4427)', { skip: skipS
 			await waitFor(() => received.some(([id, value]) => id === goneId && value === 1)),
 			'the will of the client that stayed away is published'
 		);
-		const reconnectedFirst =
-			received.findIndex(([id, value]) => id === backId && value === 30) <
-			received.findIndex(([id, value]) => id === goneId && value === 1);
+		const online = received.findIndex(([id, value]) => id === backId && value === 30);
+		const reconnectedFirst = online >= 0 && online < received.findIndex(([id, value]) => id === goneId && value === 1);
 		ok(reconnectedFirst, 'precondition: the client reconnected before the replay reached it');
 		ok(await waitFor(async () => (await willRows(goneId)).length === 0), 'the stayed-away client’s row is deleted');
 		// both old rows were read by the time the replay published the first one; give the second a moment
@@ -191,4 +190,43 @@ suite('MQTT will replay after a crash (harper#3034, harper#4427)', { skip: skipS
 			'each published will arrives exactly once'
 		);
 	});
+	test(
+		'a worker restart releases its listener after a delayed will and accepts the next connection',
+		{ timeout: 90000 },
+		async () => {
+			const id = 'reload-' + suffix;
+			const first = await connect({
+				clientId: id,
+				will: { ...willFor(id, 1), retain: true, properties: { willDelayInterval: 2 } },
+			});
+			const closed = new Promise<void>((resolve) => first.once('close', resolve));
+			try {
+				const since = Date.now();
+				const result = await sendOperation(ctx.harper, { operation: 'restart_service', service: 'http' });
+				ok(!result.error, String(result.error));
+				await closed;
+				ok(Date.now() - since >= 2000, 'the old socket stayed open for the will delay');
+				let next: MqttClient;
+				ok(
+					await waitFor(async () => {
+						try {
+							next = await connect({ clientId: id });
+							return true;
+						} catch (error) {
+							if ((error as NodeJS.ErrnoException).code !== 'ECONNREFUSED') throw error;
+							return false;
+						}
+					}, 30_000),
+					'a replacement worker bound the MQTT listener'
+				);
+				try {
+					await publish(next, id, 2);
+				} finally {
+					await next.endAsync();
+				}
+			} finally {
+				first.end(true);
+			}
+		}
+	);
 });

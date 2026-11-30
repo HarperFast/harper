@@ -1213,7 +1213,11 @@ export class DatabaseTransaction implements Transaction {
 	protected recordReplicationPosition(positions: Map<string, number>, position: number, native?: RocksTransaction) {
 		if (position === undefined) return;
 		const write = this.writes.find(
-			(write) => write?.saved && !write.skipped && !confirmsNothing(write) && (!native || write.appendedTo === native)
+			(write) =>
+				write?.saved &&
+				!write.skipped &&
+				!confirmsNothing(write, this.nodeLocalByStore) &&
+				(!native || write.appendedTo === native)
 		);
 		const database = write?.store.rootStore.databaseName;
 		if (database && !(positions.get(database) >= position)) positions.set(database, position);

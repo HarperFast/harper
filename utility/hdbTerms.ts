@@ -1131,6 +1131,7 @@ export const JWT_ENUM = {
 
 /** ITC Channel Event types */
 export const ITC_EVENT_TYPES = {
+	DRAIN_MQTT_WILLS: 'drain-mqtt-wills',
 	SHUTDOWN: 'shutdown',
 	CHILD_STARTED: 'child_started',
 	CHILD_STARTUP_PHASE: 'child_startup_phase',

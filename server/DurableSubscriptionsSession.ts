@@ -1,5 +1,5 @@
 import { DELETE_IF_VERSION } from '../resources/Table.ts';
-import { databases, table } from '../resources/databases.ts';
+import { getDatabases, table } from '../resources/databases.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 import { MAXIMUM_KEY } from 'ordered-binary';
 import { processIncarnation } from './threads/processIncarnation.ts';
@@ -154,13 +154,15 @@ async function settleOrphan(id: string | [string, string], publish: boolean, sto
 }
 
 async function cancelOrphanedWills(clientId: string) {
-	const wills = databases.system?.hdb_session_will as any;
-	if (!clientId || !processIncarnation || !wills || Atomics.load(replayState(), 0)) return;
-	// The scalar legacy key and this client's [id, incarnation] keys are contiguous.
+	if (!clientId || !processIncarnation || (replayComplete && Atomics.load(replayComplete, 0))) return;
+	const wills = getDatabases().system?.hdb_session_will as any;
+	if (!wills || Atomics.load(replayState(), 0)) return;
+	// Finish the native cursor before an asynchronous settlement mutates this range.
+	const ids = [];
 	for (const id of wills.primaryStore.getKeys({ start: clientId, end: [clientId, MAXIMUM_KEY] })) {
-		if ((Array.isArray(id) ? id[0] : id) !== clientId) continue;
-		await settleOrphan(id, false);
+		if ((Array.isArray(id) ? id[0] : id) === clientId) ids.push(id);
 	}
+	for (const id of ids) await settleOrphan(id, false);
 }
 
 onStartup(() => {
@@ -197,7 +199,7 @@ export async function replayOrphanedWills(stopping = () => false) {
 		}
 	}
 	if (dropped) warn(`Dropped ${dropped} leftover MQTT will(s) after restart on a node with replication peers`);
-	return complete;
+	return complete && !stopping();
 }
 
 export async function replayLastWill(
@@ -299,6 +301,7 @@ export async function getSession({
 		}
 		session = new SubscriptionsSession(sessionId, user);
 	}
+	await cancelOrphanedWills(sessionId);
 	if (will) {
 		will.processIncarnation = processIncarnation;
 		// keyed by connection, so a connection that is closing can never publish or delete a newer one's will
@@ -330,12 +333,6 @@ export async function getSession({
 		await getLastWill().put(will);
 		session.willId = will.id;
 		session.willDelayMs = (will.properties?.willDelayInterval ?? 0) * 1000;
-	}
-	try {
-		await cancelOrphanedWills(sessionId);
-	} catch (error) {
-		if (session.willId) await getLastWill().delete(session.willId, {});
-		throw error;
 	}
 	if (keepalive) {
 		// keep alive is the interval in seconds that the client will send a ping to the server
@@ -1109,6 +1106,7 @@ class SubscriptionsSession {
 	}
 	async publishWill(willId: [string, string], committed?: Map<string, number>, signal?: AbortSignal) {
 		const will = await getLastWill().get(willId, {});
+		if (signal?.aborted) return false;
 		if (will && !isWillFromExpiredScopedToken(will) && !isPastBearerExpiry(will.user)) {
 			const context = this.createContext();
 			if (signal) context.signal = signal;
@@ -1118,6 +1116,7 @@ class SubscriptionsSession {
 			else if (isLocalPrincipal(will.user)) context.user = localPrincipal();
 			await publishMessage(will, will.data, context, committed);
 		}
+		return true;
 	}
 	deleteShutdownWill(willId: [string, string]) {
 		return getLastWill().delete(willId, {});
@@ -1158,9 +1157,11 @@ async function publishMessage(message: any, data: any, context: any, committed?:
 	const resource = entry.Resource;
 
 	return transaction(context, (transaction) => {
-		if (committed)
-			(transaction as import('../resources/DatabaseTransaction.ts').DatabaseTransaction).committedReplicationPositions =
-				committed;
+		if (committed) {
+			const tx = transaction as import('../resources/DatabaseTransaction.ts').DatabaseTransaction;
+			tx.committedReplicationPositions = committed;
+			tx.replicatedConfirmation = 0; // The shutdown batch confirms after local commit. Owner requirements still apply.
+		}
 		return retain
 			? data === undefined
 				? resource.delete(target, context)

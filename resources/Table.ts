@@ -8735,7 +8735,7 @@ export function makeTable(options): TableResourceClass {
 					// from the indices here, not the pre-transaction record (harper#1968)
 					const priorStagedOp = priorStagedWrite(write);
 					const priorStaged = priorStagedOp?.stagedEntry;
-					const expected = (context as any)[DELETE_IF_VERSION];
+					const expected = (context as any)?.[DELETE_IF_VERSION];
 					if (expected !== undefined && expected !== (priorStaged ?? existingEntry)?.version) {
 						write.skipped = true;
 						return;

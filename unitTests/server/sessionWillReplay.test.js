@@ -9,6 +9,8 @@ const { localPrincipal } = require('#src/security/user');
 const { setMainIsWorker } = require('#js/server/threads/manageThreads');
 const { waitFor } = require('../waitFor');
 
+const { listReplicationPeers } = require('#src/server/replicationMembership');
+
 const PREVIOUS_PROCESS = 'previous-process';
 const LOCAL_WILL_USER = { username: 'local', _localPrincipal: true };
 
@@ -126,6 +128,42 @@ describe('MQTT will replay at startup', function () {
 		});
 	}
 
+	it('does not start a shutdown publication after the drain deadline', async () => {
+		const { T, name } = topicTable();
+		const session = await connectWithWill(name, 'past-deadline', 1);
+		const positions = new Map();
+		await session.publishWill(session.willId, positions, AbortSignal.abort());
+		assert.equal(await T.get('past-deadline'), null);
+		assert.strictEqual(positions.size, 0);
+		await session.deleteShutdownWill(session.willId);
+	});
+
+	it('counts a configured route to a known node once for shutdown confirmation', async () => {
+		const nodes =
+			databases.system?.hdb_nodes ||
+			table({
+				database: 'system',
+				table: 'hdb_nodes',
+				attributes: [{ name: 'name', isPrimaryKey: true }],
+			});
+		const name = 'will-confirmation-peer';
+		const host = 'will-peer.example:9932';
+		const previous = env.get('replication_routes');
+		try {
+			await nodes.put({ name, host });
+			env.setProperty('replication_routes', [name, host, host, 'second-peer', 'second-peer']);
+			const peers = listReplicationPeers();
+			assert(peers.includes(name));
+			assert(peers.includes('route second-peer'));
+			assert(!peers.includes('route ' + name));
+			assert(!peers.includes('route ' + host));
+			assert.strictEqual(peers.filter((peer) => peer === 'route second-peer').length, 1);
+		} finally {
+			await nodes.delete(name);
+			env.setProperty('replication_routes', previous);
+		}
+	});
+
 	it('drops dead process rows without publication when a peer route is configured', async () => {
 		const { T, name } = topicTable();
 		await crashedConnection(name, 'peer', 1);
@@ -167,7 +205,7 @@ describe('MQTT will replay at startup', function () {
 		await waitFor(async () => (await T.get('live'))?.value === 1, { message: 'its own disconnect publishes it' });
 	});
 
-	it('replays a row written before connections were claimed unless its client has connected since', async () => {
+	it('recovers an unstamped will from an older release unless its client has reconnected', async () => {
 		const { T, name } = topicTable();
 		await wills().put({ id: ['legacy', 'old-connection'], ...willFor(name, 'legacy', 1), user: LOCAL_WILL_USER });
 		await wills().put({
