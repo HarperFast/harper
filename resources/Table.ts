@@ -915,7 +915,6 @@ export function ttlSecondsOf(table: string, field: string, value: unknown): numb
 		`${field} of '${table}' must be a non-negative number of seconds, got ${describeTtlValue(value)}`
 	);
 }
-/** A `sourcedFrom` `timeout` in milliseconds: the default when not given, 0 for none. */
 function sourceTimeoutMsOf(table: string, value: unknown): number {
 	if (value === undefined) return DEFAULT_SOURCE_TIMEOUT;
 	const seconds = ttlSecondsOf(table, 'timeout', value);
@@ -15927,7 +15926,6 @@ export function makeTable(options): TableResourceClass {
 			}
 		}
 		// lock acquired — this request will actually load from source
-		setLoadedFromSource(target, true);
 		const deadline = sourceTimeoutMs;
 		const fill: SourceFill = { source, deadline: deadline ? performance.now() + deadline : undefined };
 		(sourceFills ??= new Map()).set(fillKey, fill);
@@ -15983,7 +15981,15 @@ export function makeTable(options): TableResourceClass {
 			// without a deadline, a fill that outlives its tenure lets the next request have the key; a late release is a no-op
 			tenure = setTimeout(expireFill ?? releaseFill, deadline || sourceFillLockTimeout);
 			tenure.unref?.();
-			responseHeaders = (context as any)?.responseHeaders;
+			try {
+				setLoadedFromSource(target, true);
+				responseHeaders = (context as any)?.responseHeaders;
+			} catch (error) {
+				settled = true;
+				releaseFill();
+				reject(error);
+				return;
+			}
 			// it is important to remember that this is _NOT_ part of the current transaction; nothing is changing
 			// with the canonical data, we are simply fulfilling our local copy of the canonical data.
 			// we create a new context for the source, we want to determine the timestamp and don't want to
@@ -16005,7 +16011,7 @@ export function makeTable(options): TableResourceClass {
 				// a fill is a copy the source can supply again, so a configured confirmation default does not apply
 				replicatedConfirmation: 0,
 			};
-			const commitPromise = transaction(sourceContext, async (_txn) => {
+			const fillFromSource = async () => {
 				const start = performance.now();
 				let updatedRecord, createdTimeToAssign, sourceVersion;
 				let reusedCachedRecord = false;
@@ -16403,7 +16409,16 @@ export function makeTable(options): TableResourceClass {
 				sourceWrite.beforeIntermediate = preCommitBlobsForRecordBefore(sourceWrite, updatedRecord);
 				dbTxn.addWrite(sourceWrite);
 				stagedWrite = sourceWrite;
-			});
+			};
+			let commitPromise;
+			try {
+				commitPromise = transaction(sourceContext, fillFromSource);
+			} catch (error) {
+				settled = true;
+				releaseFill();
+				reject(error);
+				return;
+			}
 			when(
 				commitPromise,
 				() => {
@@ -16452,7 +16467,7 @@ export function makeTable(options): TableResourceClass {
 			))
 				return;
 		} catch {
-			return; // a throwing accessor allows no stale record
+			return;
 		}
 		return { key: id, version, value: record, receivedIdentityRefs: audit ? undefined : identityRefs } as any;
 	}
