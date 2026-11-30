@@ -2,6 +2,7 @@ import * as registeredOperationsRuntimeModule from '../serverHelpers/registeredO
 import * as fullTextQueryIndexRuntimeModule from '../../resources/indexes/fullTextQueryIndex.ts';
 import * as indexRuntimeModule from '../../components/status/index.ts';
 import * as manageThreadsRuntimeModule from '../threads/manageThreads.ts';
+import { drainMqttInThread } from '../threads/mqttProcessShutdown.ts';
 import * as ResourcesRuntimeModule from '../../resources/Resources.ts';
 import * as openApiRuntimeModule from '../../resources/openApi.ts';
 import * as httpRuntimeModule from '../http.ts';
@@ -43,7 +44,7 @@ const resumeBlobSavesForRestore = _resumeBlobSavesForRestore;
  */
 const serverItcHandlers: any = {
 	[hdbTerms.ITC_EVENT_TYPES.DRAIN_MQTT_WILLS]: (event) =>
-		require('../threads/mqttProcessShutdown.ts').drainMqttInThread(event.message.deadline, event.message.closeSockets),
+		drainMqttInThread(event.message.deadline, event.message.closeSockets),
 	[hdbTerms.ITC_EVENT_TYPES.SCHEMA]: schemaHandler,
 	[hdbTerms.ITC_EVENT_TYPES.COMPONENT_STATUS_REQUEST]: componentStatusRequestHandler,
 	[hdbTerms.ITC_EVENT_TYPES.RESOURCE_OPENAPI_REQUEST]: resourceOpenApiRequestHandler,
