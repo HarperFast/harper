@@ -72,7 +72,7 @@ function queryLimits() {
 	};
 }
 
-function queryIndex(Table, id, shared, { queryApiVersion, hits = () => [], waitForCoverage = async () => {} } = {}) {
+function queryIndex(Table, id, shared, { hits = () => [], waitForCoverage = async () => {} } = {}) {
 	const index = new FullTextQueryIndex({
 		Table: { tableId: Table.tableId, primaryStore: Table.primaryStore, _readTxnForContext: () => undefined },
 		definition: {
@@ -93,7 +93,7 @@ function queryIndex(Table, id, shared, { queryApiVersion, hits = () => [], waitF
 		limits: {},
 		binding: {
 			async runtimeInfo() {
-				return { queryApiVersion, queryClassIsolationMinimumSearchThreads: 1, limits: queryLimits() };
+				return { queryClassIsolationMinimumSearchThreads: 1, limits: queryLimits() };
 			},
 			async openNativeFullTextReader() {
 				shared.readerOpens++;
@@ -299,7 +299,7 @@ describe('An idle full-text index searched by a worker with no reader yet', () =
 			runtimes,
 			epoch: () => readDerivedIndexReadiness(auditStore, id).ownerEpoch,
 			coldIndex(options) {
-				const index = queryIndex(Product, id, shared, { queryApiVersion: 8, hits, ...options });
+				const index = queryIndex(Product, id, shared, { hits, ...options });
 				indexes.push(index);
 				return index;
 			},

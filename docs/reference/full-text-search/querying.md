@@ -259,7 +259,7 @@ for await (const product of Product.search({
 }
 ```
 
-Cold scoring-capability loading and reader acquisition each have their own 30-second limit, independent of `waitForIndexMilliseconds`. These stages are additional to coverage waiting and native query execution. A capability-loading timeout is retryable and returns HTTP 503 with `code: "FULL_TEXT_INITIALIZATION_TIMEOUT"`. The operations API also includes `retryable: true`; REST clients should use the code. Coverage waiting starts after capability loading finishes. Reader-acquisition timeouts retain a generic 503 without this retry code.
+Scoring and ordinary queries use the same coverage and reader-acquisition path. Unknown coverage on a non-waiting query returns a retryable lag error without waiting for native initialization. Reader acquisition, including cold binding loading, has a 30-second limit independent of `waitForIndexMilliseconds`; its timeout returns a generic 503. There is no separate scoring-capability wait.
 
 All full-text conditions combined into one query must use the same freshness values. Harper returns `400` when combined conditions specify different values.
 

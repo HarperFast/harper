@@ -1,8 +1,5 @@
 const assert = require('node:assert');
-const {
-	validateFullTextScoringOptions,
-	validateFullTextScoringRuntime,
-} = require('#src/resources/indexes/fullTextQueryProtocol');
+const { validateFullTextScoringOptions } = require('#src/resources/indexes/fullTextQueryProtocol');
 const { validateFullTextRuntimeVersions } = require('#src/resources/indexes/fullTextNativeBinding');
 
 describe('full-text scoring contract', () => {
@@ -45,18 +42,6 @@ describe('full-text scoring contract', () => {
 				() => validateFullTextScoringOptions({ should }, 'any'),
 				(error) => error.statusCode === 400
 			);
-	});
-
-	it('explicitly rejects scoring on old runtimes', () => {
-		validateFullTextScoringRuntime(8);
-		assert.throws(
-			() => validateFullTextScoringRuntime(7),
-			(error) =>
-				error.statusCode === 503 &&
-				error.code === 'FULL_TEXT_SCORING_UNSUPPORTED' &&
-				error.retryable === false &&
-				/query API 8/.test(error.message)
-		);
 	});
 
 	it('accepts only supported ABI and query API pairs', () => {

@@ -39,7 +39,6 @@ import {
 	fullTextHitsAdvance,
 	fullTextFuzzyOptions,
 	validateFullTextFuzzyOptions,
-	validateFullTextScoringRuntime,
 } from './fullTextQueryProtocol.ts';
 export {
 	FULL_TEXT_QUERY_PAUSE_OPERATION,
@@ -74,7 +73,6 @@ const MAX_RELOAD_FAILURES_BEFORE_REOPEN = 3;
 const HIGHLIGHT_BLOB_READ_TIMEOUT_MILLISECONDS = 5_000;
 const READER_DRAIN_GRACE_MILLISECONDS = 1_000;
 const READER_ACQUISITION_TIMEOUT_MILLISECONDS = 30_000;
-const CAPABILITY_LOADING_TIMEOUT_MILLISECONDS = 30_000;
 const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
 const logger = loggerWithTag('fulltext-query-index');
 
@@ -142,7 +140,6 @@ export type FullTextQueryIndexOptions = {
 	telemetryLabel?: string;
 	limits: NativeFullTextIndexConfiguration['limits'];
 	binding?: NativeFullTextModule | (() => Promise<NativeFullTextModule>);
-	capabilityLoadingTimeoutMilliseconds?: number;
 };
 
 export class FullTextQueryIndex {
@@ -160,7 +157,6 @@ export class FullTextQueryIndex {
 	#definitionSnapshot: string;
 	#configurationRevision = 0;
 	#binding?: NativeFullTextModule;
-	#queryApiVersion?: number;
 	#readerSlot?: ReaderSlot;
 	#quietIdentity: DerivedIndexQuietIdentity;
 	#readerOperation?: Promise<ReaderSlot>;
@@ -257,24 +253,13 @@ export class FullTextQueryIndex {
 		let coverage: DerivedIndexCoverage | undefined;
 		const execute = async () => {
 			const query = condition.fullTextQuery ?? leafDescriptor(condition);
-			const scoring = assertQueryPolicy(query, getFullTextQueryPolicy().maxFuzzyDistance);
+			assertQueryPolicy(query, getFullTextQueryPolicy().maxFuzzyDistance);
+			if (this.#closed) throw new ServerError('Full-text index is closed', 503);
 			assertReady(
 				readDerivedIndexReadiness(this.#options.auditStore, this.#options.readinessId),
 				this.#definition.name
 			);
 			if (waiting) {
-				if (scoring) {
-					if (!this.#binding) {
-						await waitForBinding(
-							this.#getBinding(),
-							this.#options.capabilityLoadingTimeoutMilliseconds ?? CAPABILITY_LOADING_TIMEOUT_MILLISECONDS,
-							context?.signal
-						);
-						context?.signal?.throwIfAborted();
-					}
-					if (this.#closed) throw new ServerError('Full-text index is closed', 503);
-					validateFullTextScoringRuntime(this.#queryApiVersion);
-				}
 				await context?.indexSearchStart;
 				context?.signal?.throwIfAborted();
 				const waitDeadline = performance.now() + waitForIndexMilliseconds;
@@ -286,6 +271,7 @@ export class FullTextQueryIndex {
 						throw new DerivedIndexLagError('Timed out waiting for the local full-text query host; retry this query');
 					host = await this.#waitForDerivedHost(remaining, context?.signal);
 				}
+				if (this.#closed) throw new ServerError('Full-text index is closed', 503);
 				const state = host?.readiness().state;
 				if (state !== 'ready')
 					throw new ServerError(
@@ -306,29 +292,7 @@ export class FullTextQueryIndex {
 				this.#incompletePageFailureLogged = false;
 				return result;
 			}
-			if (scoring) {
-				if (this.#binding) validateFullTextScoringRuntime(this.#queryApiVersion);
-				let coverageError: unknown;
-				try {
-					coverage = this.#queryCoverage(maxIndexLagMilliseconds, false);
-				} catch (error) {
-					coverageError = error;
-				}
-				if (!this.#binding) {
-					await waitForBinding(
-						this.#getBinding(),
-						this.#options.capabilityLoadingTimeoutMilliseconds ?? CAPABILITY_LOADING_TIMEOUT_MILLISECONDS,
-						context?.signal
-					);
-					context?.signal?.throwIfAborted();
-					validateFullTextScoringRuntime(this.#queryApiVersion);
-				}
-				if (this.#closed) throw new ServerError('Full-text index is closed', 503);
-				if (coverageError) {
-					this.#refreshReader(true);
-					throw coverageError;
-				}
-			} else coverage = this.#queryCoverage(maxIndexLagMilliseconds);
+			coverage = this.#queryCoverage(maxIndexLagMilliseconds);
 			const result = await this.#search(condition, context, options);
 			this.#unexpectedSearchFailureWarned = false;
 			this.#incompletePageFailureLogged = false;
@@ -1199,14 +1163,13 @@ export class FullTextQueryIndex {
 		this.#maxSearchBudgetMilliseconds = info.limits.maxSearchBudgetMilliseconds;
 		this.#maxTraceRecords = info.limits.maxTraceRecords;
 		this.#maxTraceSourceBytes = info.limits.maxTraceSourceBytes;
-		this.#queryApiVersion = runtime.queryApiVersion;
 		return (this.#binding = binding);
 	}
 
-	#queryCoverage(maxLagMilliseconds: number, refreshOnUnknown = true): DerivedIndexCoverage {
+	#queryCoverage(maxLagMilliseconds: number): DerivedIndexCoverage {
 		const coverage = this.#readCoverage(maxLagMilliseconds);
 		if (!coverage || coverage.state === 'unknown') {
-			if (refreshOnUnknown) this.#refreshReader(true);
+			this.#refreshReader(true);
 			const age = coverage?.lagUpperBoundMilliseconds;
 			throw new DerivedIndexLagError(
 				`Cannot certify full-text index coverage within ${maxLagMilliseconds} ms` +
@@ -1529,7 +1492,7 @@ function withTimeout<T>(
 	]).finally(() => clearTimeout(timer));
 }
 
-function assertQueryPolicy(expression: NativeFullTextSearchExpression, maximum: number): boolean {
+function assertQueryPolicy(expression: NativeFullTextSearchExpression, maximum: number): void {
 	if ('text' in expression) {
 		validateFullTextFuzzyOptions(expression, expression.mode);
 		if (
@@ -1537,40 +1500,14 @@ function assertQueryPolicy(expression: NativeFullTextSearchExpression, maximum: 
 			(expression.fuzzyDistance ?? 1) > maximum
 		)
 			throw new ClientError('Full-text fuzzy distance exceeds storage.fullText.query.maxFuzzyDistance', 400);
-		return false;
+		return;
 	}
-	if (expression.operator === 'not') return assertQueryPolicy(expression.clause, maximum);
-	if (expression.operator === 'boost') {
-		assertQueryPolicy(expression.clause, maximum);
-		return true;
-	}
+	if (expression.operator === 'not' || expression.operator === 'boost')
+		return assertQueryPolicy(expression.clause, maximum);
 	if (expression.operator === 'optional') {
 		assertQueryPolicy(expression.required, maximum);
 		for (const clause of expression.optional) assertQueryPolicy(clause, maximum);
-		return true;
+		return;
 	}
-	let scoring = false;
-	for (const clause of expression.clauses) if (assertQueryPolicy(clause, maximum)) scoring = true;
-	return scoring;
-}
-
-async function waitForBinding<T>(binding: Promise<T>, milliseconds: number, signal?: AbortSignal): Promise<T> {
-	let abort: (() => void) | undefined;
-	const cancelled = signal
-		? new Promise<never>((_, reject) => {
-				abort = () => reject(signal.reason);
-				if (signal.aborted) abort();
-				else signal.addEventListener('abort', abort, { once: true });
-			})
-		: undefined;
-	try {
-		return await withTimeout(cancelled ? Promise.race([binding, cancelled]) : binding, milliseconds, () =>
-			Object.assign(new ServerError('Full-text capability loading timed out', 503), {
-				code: 'FULL_TEXT_INITIALIZATION_TIMEOUT',
-				retryable: true,
-			})
-		);
-	} finally {
-		if (abort) signal!.removeEventListener('abort', abort);
-	}
+	for (const clause of expression.clauses) assertQueryPolicy(clause, maximum);
 }
