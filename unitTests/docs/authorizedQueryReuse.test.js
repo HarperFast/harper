@@ -26,7 +26,7 @@ describe('documented private-state query admission', function () {
 		await Records.put('e2', { id: 'e2' });
 	});
 	after(function () {
-		setMainIsWorker(previousMainIsWorker);
+		if (previousMainIsWorker !== undefined) setMainIsWorker(previousMainIsWorker);
 	});
 
 	for (const loadAsInstance of [true, false]) {
