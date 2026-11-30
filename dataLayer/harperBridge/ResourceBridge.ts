@@ -383,9 +383,11 @@ export class ResourceBridge extends BridgeMethods {
 		if (suppliedIds && (typeof suppliedIds === 'string' || typeof suppliedIds[Symbol.iterator] !== 'function')) {
 			throw new ClientError('The ids to delete must be an array', 400);
 		}
-		const ids: Id[] = suppliedIds
-			? Array.from(suppliedIds)
-			: deleteObj.records.map((record) => record[Table.primaryKey]);
+		const ids: Id[] = !suppliedIds
+			? deleteObj.records.map((record) => record[Table.primaryKey])
+			: Array.isArray(suppliedIds)
+				? suppliedIds
+				: Array.from(suppliedIds);
 		const exactKeys = storedKeys || !suppliedIds;
 		// Table.delete(id) reads an id that is not a key value as a query, and `{}` matches the whole
 		// table. Joi does not cover the SQL and internal callers.
