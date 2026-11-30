@@ -41,7 +41,8 @@ describe('Crash replay over rows that already hold the replayed writes', () => {
 			value: entry?.value == null ? entry?.value : { ...entry.value },
 		};
 	}
-	// what a replicated apply does: the origin's record version, logged under the origin's log key
+	// what a replicated apply does: the origin's record version, logged under the origin's log key, which an origin
+	// mints once per transaction
 	function fromOrigin(Table, id, write, logKey) {
 		const context = { source: {}, sourceApply: true, timestamp: logKey };
 		return transaction(context, async () => write(await Table.getResource(id, context, { ensureLoaded: false })));
@@ -105,20 +106,20 @@ describe('Crash replay over rows that already hold the replayed writes', () => {
 			Table,
 			'late',
 			{ id: 'late', name: 'late', count: 1 },
-			{ version: now + DAY, nodeId: origin, fullUpdate: true }
+			{ version: now + DAY + 100, nodeId: origin, fullUpdate: true }
 		);
-		await applyPublish(Table, 'late', { name: 'late message' }, { version: now + DAY - 1000, nodeId: origin });
+		await applyPublish(Table, 'late', { name: 'late message' }, { version: now + DAY - 900, nodeId: origin });
 		await applyUpdate(
 			Table,
 			'relocated',
 			{ id: 'relocated', name: 'relocated', count: 1 },
 			{
-				version: now + DAY,
+				version: now + DAY + 200,
 				nodeId: origin,
 				fullUpdate: true,
 			}
 		);
-		await applyRelocate(Table, 'relocated', { version: now + DAY + 1000, nodeId: origin });
+		await applyRelocate(Table, 'relocated', { version: now + DAY + 1200, nodeId: origin });
 		await applyUpdate(
 			Table,
 			'filled',
@@ -134,9 +135,9 @@ describe('Crash replay over rows that already hold the replayed writes', () => {
 			Table,
 			'resequenced',
 			{ count: { __op__: 'add', value: 1 } },
-			{ version: now + DAY, nodeId: origin }
+			{ version: now + DAY + 300, nodeId: origin }
 		);
-		await applyUpdate(Table, 'resequenced', { name: 'older' }, { version: now + DAY - 1000, nodeId: origin });
+		await applyUpdate(Table, 'resequenced', { name: 'older' }, { version: now + DAY - 700, nodeId: origin });
 		const second = getIdOfRemoteNode('replay-held-second', Table.auditStore);
 		const folded = now + 2 * DAY;
 		await applyUpdate(
