@@ -931,9 +931,11 @@ const MAX_REPLAY_SCAN_ENTRIES = 100_000;
 // not read again; cheaper scans are re-read freely, so the count stays bounded by the log's size
 const MAX_REPLAY_KEY_SCANS = 3;
 const REREAD_COUNTED_ENTRIES = 1000;
+const MAX_REPLAY_COUNTED_EVICTIONS = 10_000;
 /** A log's entries at one key by table id and stored record key; null when they could not all be read. */
 type ReplayLogScan = Map<string, any[]> | null;
-// one database's replay run: its per-log key scans, least recently used first, and how often each was evicted
+// one database's replay run: its key scans, least recently used first, how often each large one was evicted, and
+// the ones refused for good
 const replayRunScans = new WeakMap<
 	object,
 	{
@@ -15366,7 +15368,7 @@ export function makeTable(options): TableResourceClass {
 
 	/**
 	 * This record's entry at a log key no origin was recorded for, carrying the version its successor recorded: from
-	 * the successor's origin when it logged one there, else the first log that did. Null when no log had it and one
+	 * the successor's origin when it logged one there, else from every log read at once. Null when a log read for it
 	 * could not be read; nothing below the audit floor, where pruning can have removed the real one.
 	 */
 	function originLessEntry(
@@ -15379,7 +15381,9 @@ export function makeTable(options): TableResourceClass {
 		if (!(txnLogKey >= readAuditFloorForReplay())) return;
 		const atVersion = (entries: any[] | null | undefined) => entries?.find((entry) => entry.version === version);
 		if (preferredOrigin != null) {
-			const found = atVersion(replayLoggedEntries(committedBy, txnLogKey, preferredOrigin, recordKey));
+			const entries = replayLoggedEntries(committedBy, txnLogKey, preferredOrigin, recordKey);
+			if (entries === null) return null;
+			const found = atVersion(entries);
 			if (found) return found;
 		}
 		// then every log at once, as getSync reads a key with no origin; a miss only declines the proof
@@ -15387,7 +15391,7 @@ export function makeTable(options): TableResourceClass {
 		return scan === null ? null : atVersion(scan.get(recordKey));
 	}
 
-	/** One log's transactions at a log key, every table's entries by record key, kept for the run within its bound. */
+	/** One log's transactions at a log key, or every log's, by table and record key, kept for the run within its bound. */
 	function replayLogScan(
 		committedBy: DatabaseTransaction,
 		txnLogKey: number,
@@ -15407,6 +15411,8 @@ export function makeTable(options): TableResourceClass {
 		let records: ReplayLogScan = new Map();
 		let size = 1;
 		let read = 0;
+		// over the bound, a corrupt frame or an undecodable entry stays so for the run; a thrown read may not
+		let permanent = false;
 		if (cache.refused.has(scanKey) || (cache.evictions.get(scanKey) ?? 0) >= MAX_REPLAY_KEY_SCANS) records = null;
 		else {
 			try {
@@ -15417,6 +15423,7 @@ export function makeTable(options): TableResourceClass {
 					read++;
 					if (!recordBytes || ++size > MAX_REPLAY_SCAN_ENTRIES) {
 						records = null;
+						permanent = true;
 						break;
 					}
 					const recordKey = `${entry.tableId}:${Buffer.from(recordBytes.buffer, recordBytes.byteOffset, recordBytes.byteLength).toString('latin1')}`;
@@ -15425,21 +15432,24 @@ export function makeTable(options): TableResourceClass {
 					else records.set(recordKey, [entry]);
 				}
 				// a corrupt frame ends a log's iteration as if it were done
-				if (range.corruptFrameStop?.breaks > 0 || range.failedLogs?.size > 0) records = null;
+				if (range.corruptFrameStop?.breaks > 0) permanent = true;
+				if (permanent || range.failedLogs?.size > 0) records = null;
 			} catch {
 				records = null;
 			}
 		}
 		if (records === null) {
 			size = 1;
-			// over the bound or damaged: never worth reading again in this run
-			if (read) cache.refused.add(scanKey);
+			if (permanent) cache.refused.add(scanKey);
 		}
 		for (const [key, evicted] of cache.scans) {
 			if (cache.entries + size <= MAX_REPLAY_SCAN_ENTRIES) break;
 			cache.scans.delete(key);
 			cache.entries -= evicted.size;
-			if (evicted.read > REREAD_COUNTED_ENTRIES) cache.evictions.set(key, (cache.evictions.get(key) ?? 0) + 1);
+			if (evicted.read > REREAD_COUNTED_ENTRIES) {
+				if (cache.evictions.size >= MAX_REPLAY_COUNTED_EVICTIONS) cache.evictions.clear();
+				cache.evictions.set(key, (cache.evictions.get(key) ?? 0) + 1);
+			}
 		}
 		cache.scans.set(scanKey, { size, read, records });
 		cache.entries += size;
