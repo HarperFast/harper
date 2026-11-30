@@ -922,6 +922,7 @@ describe('Table event stream resume (harper#515)', function () {
 				const refused = await connect(positions, url, id);
 				assert.strictEqual(refused.status, 409, id);
 			}
+			assert.strictEqual((await connect(positions, url, encodeToken(null))).status, 400, 'not a token at all');
 		});
 
 		it('refuses a position below the resume floor with 410, and resumes one at it', async () => {

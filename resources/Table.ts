@@ -1387,6 +1387,7 @@ interface TableResourceClass {
 	storageGeneration: any;
 	/** Undefined for a table that predates the stamps. */
 	createdTime: number | undefined;
+	isBranch: boolean;
 	auditStore: any;
 	primaryKey: any;
 	tableName: any;
@@ -3319,6 +3320,8 @@ export function makeTable(options): TableResourceClass {
 		}
 		static databasePath = databasePath;
 		static databaseName = databaseName;
+		/** An application branch: its store is a copy of the base database under the base's logical name. */
+		static isBranch = Boolean(isBranch);
 		static attributes = attributes;
 		static description = description;
 		static properties = properties;
@@ -10687,6 +10690,15 @@ export function makeTable(options): TableResourceClass {
 					onlyChildren: request.onlyChildren,
 					filterKey: request.filterKey,
 				});
+			const portable = request.portablePositions === true;
+			if (
+				portable &&
+				(request.reportProgress || request.resume !== undefined || request.databaseGeneration !== undefined)
+			) {
+				throw new ClientError(
+					'portablePositions can not be combined with reportProgress, resume or databaseGeneration'
+				);
+			}
 			const checkpointToken = request.resume === undefined ? undefined : validateCheckpoint(request.resume);
 			let plan: ResumePlan | undefined;
 			let admittedEpoch = 0;
@@ -10725,12 +10737,6 @@ export function makeTable(options): TableResourceClass {
 			}
 			const resumeGeneration = request.databaseGeneration;
 			const resuming = resumeGeneration !== undefined || request.checkRetention === true;
-			const portable = request.portablePositions === true;
-			if (portable && (request.reportProgress || checkpointToken || resumeGeneration !== undefined)) {
-				throw new ClientError(
-					'portablePositions can not be combined with reportProgress, resume or databaseGeneration'
-				);
-			}
 			const portableResume = resuming && portable && isRocksDB;
 			let historyStart: number | undefined;
 			let historyStartEpoch: number | undefined;
@@ -10739,16 +10745,23 @@ export function makeTable(options): TableResourceClass {
 			// the replay has read. `floorThrough` is undefined where a record's own history walk stands for the floor.
 			const portableRefusal = portableResume
 				? (floorThrough?: number): Error | undefined => {
-						// sampled before the read, so a bound written during it is read again at the next check
-						const epoch = readOriginStateEpoch(auditStore.rootStore);
-						if (historyStart === undefined || epoch !== historyStartEpoch) {
-							historyStart = portableHistoryStart(TableResource);
-							historyStartEpoch = epoch;
+						let floor = -Infinity;
+						try {
+							// sampled before the read, so a bound written during it is read again at the next check
+							const epoch = readOriginStateEpoch(auditStore.rootStore);
+							if (historyStart === undefined || epoch !== historyStartEpoch) {
+								historyStart = portableHistoryStart(TableResource);
+								historyStartEpoch = epoch;
+							}
+							if (floorThrough !== undefined) floor = getAuditResumeFloor(auditStore);
+						} catch (error) {
+							logger.warn?.(`Could not check a resume position of ${tableName} against this node's history`, error);
+							return new ResumeHistoryUnavailableError(PORTABLE_HISTORY_REFUSAL);
 						}
 						if (!(request.startTime >= historyStart))
 							return new ResumeHistoryUnavailableError(PORTABLE_HISTORY_REFUSAL);
 						// the position is exclusive, so a floor on the next key has removed nothing after it
-						if (floorThrough !== undefined && !(floorThrough >= positionBefore(getAuditResumeFloor(auditStore))))
+						if (floorThrough !== undefined && !(floorThrough >= positionBefore(floor)))
 							return new ResumeHistoryUnavailableError();
 					}
 				: undefined;
@@ -11533,6 +11546,7 @@ export function makeTable(options): TableResourceClass {
 					}
 				}
 				// a record's walk checks no copy bound, and a collection's last check may predate a copy
+				if (!isActive()) return;
 				const lateRefusal = portableRefusal?.();
 				if (lateRefusal) return void refuseReplay(subscription, tableName, lateRefusal);
 				// now send any queued messages

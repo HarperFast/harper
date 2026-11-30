@@ -3,7 +3,7 @@ import { PREPARE_DEFAULT_SUBSCRIPTION, Resource } from '../../resources/Resource
 import { isTableSubscribe, RESENDS_RELOAD_IN_BAND } from '../../resources/Table.ts';
 import { getDatabaseGeneration } from '../../resources/auditStore.ts';
 import { ORIGIN_FLOOR_TICK_MS } from '../../resources/originClosedFloor.ts';
-import { positionBefore } from '../../resources/subscriptionCheckpoint.ts';
+import { positionBefore, validateCheckpoint } from '../../resources/subscriptionCheckpoint.ts';
 import { ClientError, DatabaseGenerationChangedError } from '../../utility/errors/hdbError.ts';
 import { EVENT_STREAM_CURSOR, parseEventId, type EventStreamCursor } from './eventStreamIds.ts';
 
@@ -55,7 +55,9 @@ function idOfAnotherStream(): ClientError {
  * itself refuses a position it cannot serve.
  */
 function prepareTableSubscription(resource: any, target: any, request: any, mode: EventStreamResume): void {
-	const portable = mode === 'position' && resource.constructor.storageEngine === 'rocksdb';
+	// a branch is a node-local copy under its base's names, so its positions stay bound to its generation
+	const portable =
+		mode === 'position' && resource.constructor.storageEngine === 'rocksdb' && !resource.constructor.isBranch;
 	const cursor: EventStreamCursor = { holdsToken: false, logKeyScope: logKeyScope(resource.constructor, portable) };
 	if (portable) target.portablePositions = true;
 	else {
@@ -68,7 +70,10 @@ function prepareTableSubscription(resource: any, target: any, request: any, mode
 		// the id is where the client is now, whatever replay a parameter of the route first asked for
 		target.previousCount = undefined;
 		if ('checkpoint' in id) {
-			if (portable) throw idOfAnotherStream();
+			if (portable) {
+				validateCheckpoint(id.checkpoint);
+				throw idOfAnotherStream();
+			}
 			target.startTime = target.databaseGeneration = undefined;
 			target.resume = id.checkpoint;
 			cursor.holdsToken = true;

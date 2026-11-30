@@ -48,7 +48,11 @@ suite('Event stream resume from log positions', { skip: process.platform === 'wi
 		open.add(controller);
 		const headers: Record<string, string> = { Authorization: auth, Accept: 'text/event-stream' };
 		if (lastEventId) headers['Last-Event-ID'] = lastEventId;
-		const response = await fetch(`${base}/PositionFeed/`, { headers, signal: controller.signal });
+		// the response goes out with the first frame, so a stream that sends none must not hold the test
+		const headersDue = setTimeout(() => controller.abort(), 15_000);
+		const response = await fetch(`${base}/PositionFeed/`, { headers, signal: controller.signal }).finally(() =>
+			clearTimeout(headersDue)
+		);
 		const frames: Frame[] = [];
 		if (response.status === 200 && response.body) {
 			const decoder = new TextDecoder();
