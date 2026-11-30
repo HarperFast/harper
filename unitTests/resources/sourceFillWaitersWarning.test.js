@@ -27,7 +27,6 @@ describe('Requests waiting on one source fill', function () {
 		logger.warn = originalWarn;
 	});
 
-	// a fill's Error is shared with its waiters, so only an unshared failure sends them back to the source
 	function setUpTable({ optOut = false, timeout } = {}) {
 		const fixture = { name: `SourceFillWaiters${tableIndex++}`, sourceCalls: 0, pending: [], parked: 0 };
 		fixture.WaitTable = table({

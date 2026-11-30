@@ -382,6 +382,28 @@ describe('Concurrent source misses on one key', function () {
 		assert.equal(first.reason.statusCode, 404);
 	});
 
+	it('keep only the failed fetch context on a nested failure that outer reads share', async function () {
+		const OuterTable = table({
+			table: 'SourceFillCoalescingContextOuterTable',
+			database: 'test',
+			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'name' }],
+		});
+		OuterTable.sourcedFrom({
+			get: () => CoalescingTable.get('nested-failing'),
+		});
+		respond = () => {
+			throw sourceError(500);
+		};
+		holdFirstCall('nested-failing', 2);
+		const results = await Promise.allSettled(['outer-a', 'outer-b', 'outer-c'].map((id) => OuterTable.get(id)));
+		assert.equal(sourceCalls, 1);
+		assert.equal(new Set(results.map(({ reason }) => reason)).size, 1);
+		assert.equal(
+			results[0].reason.message,
+			'origin answered 500 while resolving record nested-failing for SourceFillCoalescingTable'
+		);
+	});
+
 	it('do not share a nested source failure that the nested source kept to its own request', async function () {
 		const OuterTable = table({
 			table: 'SourceFillCoalescingPrivateOuterTable',
