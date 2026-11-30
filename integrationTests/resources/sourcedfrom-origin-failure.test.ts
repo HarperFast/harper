@@ -1,7 +1,4 @@
-/**
- * One worker thread: requests on different threads share no fill, so each thread's waiters call the origin again
- * after another thread's fill fails, which this test does not cover.
- */
+// one worker thread, since requests on different threads share no fill
 import { suite, test, before, after } from 'node:test';
 import { deepStrictEqual, ok, strictEqual } from 'node:assert';
 import { resolve } from 'node:path';
