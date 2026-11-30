@@ -12,7 +12,9 @@ import {
 	resolveGithubRepository,
 	resolveSetupTarget,
 	LOOPBACK_HOST,
+	passesTargetToDeployAction,
 	setupGithubVariable,
+	VariableNamesAnotherCluster,
 } from './deploySetupGithubActions.ts';
 import { ACTIONS_POLICY_DOCS, createActionsPolicy, prepareActionsPolicy } from './actionsEventPolicy.ts';
 import { fetchSecretsPublicKey, resolveDeployToken, sealDeployCredential, SecretNotGranted } from './deploySetup.ts';
@@ -187,14 +189,19 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 					default: true,
 				})));
 	}
+	// The starter passes HARPER_PREVIEW_TARGET to deploy-action, whose target rules are narrower than the CLI's.
+	const passesToDeployAction =
+		writeWorkflow ||
+		(checkout?.content !== undefined && passesTargetToDeployAction(checkout.content, PREVIEW_TARGET_VARIABLE));
 	const target = new URL(audience);
-	if (writeWorkflow && target.protocol === 'http:' && !LOOPBACK_HOST.test(target.hostname)) {
+	if (passesToDeployAction && target.protocol === 'http:' && !LOOPBACK_HOST.test(target.hostname)) {
 		throw usageError(
-			`The starter ${workflow} runs HarperFast/deploy-action, which refuses an http:// target other than a loopback ` +
-				`address, so it could never reach ${audience}. Set up previews against the cluster's https:// URL, or write ` +
-				'your own workflow. Nothing was changed.'
+			`${writeWorkflow ? `The starter ${workflow}` : workflow} runs HarperFast/deploy-action, which refuses an http:// ` +
+				`target other than a loopback address, so it could never reach ${audience}. Set up previews against the ` +
+				`cluster's https:// URL, or ${writeWorkflow ? 'write your own workflow' : `change ${workflow}`}. Nothing was changed.`
 		);
 	}
+	const deployAction = passesToDeployAction ? `${workflow} passes it to HarperFast/deploy-action` : undefined;
 	if ((!checkout || (checkout.content === undefined && !writeWorkflow)) && args.allow_unverified !== true) {
 		throw usageError(
 			`Setup could not check ${workflow} ${checkout ? 'because it is not in this checkout' : `from a checkout of ${repository.fullName}`}, ` +
@@ -225,11 +232,6 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 		shared: dataMode === 'shared',
 	});
 	const starter = writeWorkflow && checkout ? starterWorkflow : undefined;
-	const runs = starter ?? checkout?.content;
-	const passesToDeployAction =
-		runs !== undefined &&
-		/\bHarperFast\/deploy-action@/i.test(runs) &&
-		runs.includes(`vars.${PREVIEW_TARGET_VARIABLE}`);
 	const actionsPolicy = await prepareActionsPolicy({
 		repository,
 		workflow,
@@ -243,7 +245,7 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 		PREVIEW_TARGET_VARIABLE,
 		audience,
 		args.allow_unverified === true,
-		passesToDeployAction ? `${workflow} passes it to HarperFast/deploy-action` : undefined
+		deployAction
 	);
 	// Before anything is written: a cluster without secret custody cannot hold the credential.
 	const secretsKey = credential ? await fetchSecretsPublicKey(transport) : undefined;
@@ -336,17 +338,21 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 		}
 	}
 	for (const note of notes) console.log(chalk.yellow(`  ${note}`));
+	let anotherCluster = false;
 	try {
-		setupGithubVariable(repository.fullName, PREVIEW_TARGET_VARIABLE, audience);
+		setupGithubVariable(repository.fullName, PREVIEW_TARGET_VARIABLE, audience, deployAction);
 	} catch (error) {
+		anotherCluster = error instanceof VariableNamesAnotherCluster;
 		unfinished.push((error as Error).message);
 	}
 	let policyPending = actionsPolicy.pending;
-	if (actionsPolicy.planned && workflowWritten) {
+	if (actionsPolicy.planned && workflowWritten && !anotherCluster) {
 		policyPending = !createActionsPolicy(repository, workflow, actionsPolicy.planned);
 	} else if (actionsPolicy.planned) {
 		unfinished.push(
-			`The Actions event policy was not created, since it allows the events of the ${workflow} setup did not write.`
+			anotherCluster
+				? `The Actions event policy was not created, since ${PREVIEW_TARGET_VARIABLE} names another cluster, where the workflow's runs would deploy.`
+				: `The Actions event policy was not created, since it allows the events of the ${workflow} setup did not write.`
 		);
 	}
 	if (starter && workflowWritten && unfinished.length === 0) {
