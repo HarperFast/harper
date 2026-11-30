@@ -106,6 +106,24 @@ describe('Source fill timeout', function () {
 		assert.ok(Math.max(...times) - Math.min(...times) < 100, 'the reads time out together');
 	});
 
+	for (const outcome of ['answer', 'failure']) {
+		it(`times out a read whose source ${outcome} lands after the timeout but before its timer runs`, async function () {
+			// the source settles in an immediate that runs past the deadline, before the next timers phase
+			answer = (id) =>
+				new Promise((resolve, reject) =>
+					setImmediate(() => {
+						const until = performance.now() + TIMEOUT + 50;
+						while (performance.now() < until);
+						if (outcome === 'answer') resolve({ id, name: 'just too late' });
+						else reject(Object.assign(new Error('origin broke just too late'), { statusCode: 503 }));
+					})
+				);
+			const { reason } = await settled(read('just-too-late-' + outcome));
+			assert.equal(reason?.statusCode, 504);
+			assert.match(reason.message, timedOutMessage('just-too-late-' + outcome));
+		});
+	}
+
 	it('caches an answer that arrives after the timeout', async function () {
 		const { reason } = await settled(read('late'));
 		assert.equal(reason.statusCode, 504);
