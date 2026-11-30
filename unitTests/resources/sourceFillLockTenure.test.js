@@ -32,7 +32,6 @@ describe('Source fill lock tenure', function () {
 			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'name' }],
 		});
 		getDatabases();
-		// without a deadline, which sourceFillTimeout.test.js covers
 		TenureTable.sourcedFrom(
 			{
 				get() {
