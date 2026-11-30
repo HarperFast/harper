@@ -1,0 +1,251 @@
+const assert = require('node:assert');
+const { setupTestDBPath } = require('../testUtils');
+const { table, databases } = require('#src/resources/databases');
+const Resources = require('#src/resources/Resources');
+const { getSession, replayOrphanedWills } = require('#src/server/DurableSubscriptionsSession');
+const { processIncarnation } = require('#js/server/threads/manageThreads');
+const env = require('#src/utility/environment/environmentManager');
+const { setMainIsWorker } = require('#js/server/threads/manageThreads');
+const { waitFor } = require('../waitFor');
+
+const { listReplicationPeers } = require('#src/server/replicationMembership');
+
+const PREVIOUS_PROCESS = 'previous-process';
+const LOCAL_WILL_USER = {
+	username: 'will-test',
+	_scopedToken: true,
+	authExpiresAt: Math.floor(Date.now() / 1000) + 3600,
+	role: { permission: { super_user: true } },
+};
+
+let sequence = 0;
+function topicTable() {
+	const name = `WillReplayTopic${++sequence}`;
+	const T = table({
+		table: name,
+		database: `will_replay_${name}`,
+		attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'value' }],
+	});
+	Resources.resources.set(name, T, { mqtt: true });
+	return { T, name };
+}
+
+const wills = () => databases.system.hdb_session_will;
+
+async function willRows(clientId) {
+	const rows = [];
+	for await (const will of wills().search({})) if (will.id[0] === clientId) rows.push(will);
+	return rows;
+}
+
+const willFor = (name, clientId, value) => ({ topic: `${name}/${clientId}`, data: { value }, qos: 0, retain: true });
+
+const connectWithWill = (name, clientId, value) =>
+	getSession({ clientId, user: LOCAL_WILL_USER, clean: true, will: willFor(name, clientId, value) });
+
+/** A stored will from a previous process. */
+async function crashedConnection(name, clientId, value) {
+	const session = await connectWithWill(name, clientId, value);
+	const [row] = await willRows(clientId);
+	assert.strictEqual(row.processIncarnation, processIncarnation, 'a will row records the process that wrote it');
+	await wills().put({ ...row, processIncarnation: PREVIOUS_PROCESS });
+	return session;
+}
+
+describe('MQTT will replay at startup', function () {
+	this.timeout(30_000);
+	before(() => {
+		setupTestDBPath();
+		setMainIsWorker(true);
+		if (!Resources.resources) Resources.resetResources();
+	});
+
+	it('publishes the will a crashed process left once, when its client has not connected since', async () => {
+		const { T, name } = topicTable();
+		await crashedConnection(name, 'gone', 1);
+		await replayOrphanedWills();
+		assert.strictEqual((await T.get('gone'))?.value, 1);
+		assert.deepStrictEqual(await willRows('gone'), []);
+		await replayOrphanedWills();
+		assert.deepStrictEqual(await willRows('gone'), []);
+	});
+
+	it('discards the old will of a client that reconnected here, and leaves the new connection’s will alone', async () => {
+		const { T, name } = topicTable();
+		await crashedConnection(name, 'back', 1);
+		const live = await connectWithWill(name, 'back', 2);
+		await replayOrphanedWills();
+		assert.equal(await T.get('back'), null, 'neither will is published while the client is connected');
+		assert.deepStrictEqual(
+			(await willRows('back')).map((row) => row.id),
+			[['back', live.incarnation]]
+		);
+		live.disconnect(false);
+		await waitFor(async () => (await T.get('back'))?.value === 2, {
+			message: 'the new connection’s will is published',
+		});
+		await waitFor(async () => (await willRows('back')).length === 0, { message: 'its row is deleted' });
+	});
+
+	it('retains a replacement written to the scanned key while the old will is publishing', async () => {
+		const { name, T } = topicTable();
+		const clientId = 'replaced-during-publication';
+		const dead = await crashedConnection(name, clientId, 1);
+		const started = Promise.withResolvers();
+		const resume = Promise.withResolvers();
+		class DelayedTopic extends T {
+			static async put(...args) {
+				started.resolve();
+				await resume.promise;
+				return super.put(...args);
+			}
+		}
+		Resources.resources.set(name, DelayedTopic, { mqtt: true });
+		const replay = replayOrphanedWills();
+		try {
+			await started.promise;
+			const old = await wills().get(dead.willId);
+			await wills().put({ ...old, processIncarnation, data: { value: 2 } });
+		} finally {
+			resume.resolve();
+			await replay;
+		}
+		assert.strictEqual((await wills().get(dead.willId)).data.value, 2);
+	});
+
+	for (const retain of [false, true]) {
+		it(`collects the committed replication position of a ${retain ? 'retained' : 'transient'} shutdown will`, async () => {
+			const { T, name } = topicTable();
+			const session = await getSession({
+				clientId: 'confirm',
+				user: LOCAL_WILL_USER,
+				clean: true,
+				will: { ...willFor(name, 'confirm', 1), retain },
+			});
+			const positions = new Map();
+			await session.publishWill(session.willId, positions);
+			const publication = [...T.auditStore.getRange({ start: 1 })].find((entry) => entry.recordId === 'confirm');
+			assert(publication, 'the topic database contains the published will');
+			const logPosition = publication.txnLogKey;
+			assert.strictEqual(positions.get(T.databaseName), logPosition, 'confirm the will publication in its database');
+			await session.deleteShutdownWill(session.willId);
+		});
+	}
+
+	it('does not start a shutdown publication after the drain deadline', async () => {
+		const { T, name } = topicTable();
+		const session = await connectWithWill(name, 'past-deadline', 1);
+		const positions = new Map();
+		await session.publishWill(session.willId, positions, AbortSignal.abort());
+		assert.equal(await T.get('past-deadline'), null);
+		assert.strictEqual(positions.size, 0);
+		await session.deleteShutdownWill(session.willId);
+	});
+
+	it('counts a configured route to a known node once for shutdown confirmation', async () => {
+		const nodes =
+			databases.system?.hdb_nodes ||
+			table({
+				database: 'system',
+				table: 'hdb_nodes',
+				attributes: [{ name: 'name', isPrimaryKey: true }],
+			});
+		const name = 'will-confirmation-peer';
+		const host = 'will-peer.example:9932';
+		const previous = env.get('replication_routes');
+		try {
+			await nodes.put({ name, host });
+			env.setProperty('replication_routes', [name, host, host, 'second-peer', 'second-peer']);
+			const peers = listReplicationPeers();
+			assert(peers.includes(name));
+			assert(peers.includes('route second-peer'));
+			assert(!peers.includes('route ' + name));
+			assert(!peers.includes('route ' + host));
+			assert.strictEqual(peers.filter((peer) => peer === 'route second-peer').length, 1);
+		} finally {
+			await nodes.delete(name);
+			env.setProperty('replication_routes', previous);
+		}
+	});
+
+	it('drops dead process rows without publication when a peer route is configured', async () => {
+		const { T, name } = topicTable();
+		await crashedConnection(name, 'peer', 1);
+		const live = await connectWithWill(name, 'sibling', 2);
+		const previous = env.get('replication_routes');
+		try {
+			env.setProperty('replication_routes', ['peer']);
+			await replayOrphanedWills();
+		} finally {
+			env.setProperty('replication_routes', previous);
+		}
+		assert.equal(await T.get('peer'), null);
+		assert.deepStrictEqual(await willRows('peer'), []);
+		assert.deepStrictEqual(
+			(await willRows('sibling')).map((row) => row.id),
+			[live.willId]
+		);
+	});
+
+	it('a will-less reconnect cancels a scalar will left by an earlier release', async () => {
+		const { T, name } = topicTable();
+		await wills().put({ id: 'legacy-scalar', ...willFor(name, 'legacy-scalar', 1), user: LOCAL_WILL_USER });
+		await getSession({ clientId: 'legacy-scalar', clean: true, user: LOCAL_WILL_USER });
+		await replayOrphanedWills();
+		assert.equal(await T.get('legacy-scalar'), null);
+		assert.equal(await wills().get('legacy-scalar'), null);
+	});
+
+	it('never touches a will row the running process wrote', async () => {
+		const { T, name } = topicTable();
+		const live = await connectWithWill(name, 'live', 1);
+		await replayOrphanedWills();
+		assert.equal(await T.get('live'), null);
+		assert.deepStrictEqual(
+			(await willRows('live')).map((row) => row.id),
+			[['live', live.incarnation]]
+		);
+		live.disconnect(false);
+		await waitFor(async () => (await T.get('live'))?.value === 1, { message: 'its own disconnect publishes it' });
+	});
+
+	it('recovers an unstamped will from an older release unless its client has reconnected', async () => {
+		const { T, name } = topicTable();
+		await wills().put({ id: ['legacy', 'old-connection'], ...willFor(name, 'legacy', 1), user: LOCAL_WILL_USER });
+		await wills().put({
+			id: ['legacy-back', 'old-connection'],
+			...willFor(name, 'legacy-back', 2),
+			user: LOCAL_WILL_USER,
+		});
+		const live = await connectWithWill(name, 'legacy-back', 3);
+		await replayOrphanedWills();
+		assert.strictEqual((await T.get('legacy'))?.value, 1);
+		assert.equal(await T.get('legacy-back'), null);
+		assert.deepStrictEqual(await willRows('legacy'), []);
+		assert.deepStrictEqual(
+			(await willRows('legacy-back')).map((row) => row.id),
+			[['legacy-back', live.incarnation]]
+		);
+	});
+
+	it('replays a crashed connection’s will that has no client id', async () => {
+		const { T, name } = topicTable();
+		await wills().put({
+			id: ['', 'anonymous-connection'],
+			processIncarnation: PREVIOUS_PROCESS,
+			...willFor(name, 'anonymous', 1),
+			user: LOCAL_WILL_USER,
+		});
+		await replayOrphanedWills();
+		assert.strictEqual((await T.get('anonymous'))?.value, 1);
+		assert.deepStrictEqual(await willRows(''), []);
+	});
+
+	it('leaves an orphan for the next boot when recovery is stopping', async () => {
+		const { T, name } = topicTable();
+		await crashedConnection(name, 'stopping', 1);
+		await replayOrphanedWills(() => true);
+		assert.equal(await T.get('stopping'), null);
+		assert.strictEqual((await willRows('stopping')).length, 1);
+	});
+});

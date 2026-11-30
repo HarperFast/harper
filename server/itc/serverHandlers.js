@@ -27,6 +27,8 @@ const { blockBlobSavesForRestore, resumeBlobSavesAfterRestore } = require('../..
  * @type {{schema: ((function(*): Promise<void>)|*), job: ((function(*): Promise<void>)|*)}}
  */
 const serverItcHandlers = {
+	[hdbTerms.ITC_EVENT_TYPES.DRAIN_MQTT_WILLS]: (event) =>
+		require('../threads/mqttProcessShutdown.ts').drainMqttInThread(event.message.deadline, event.message.closeSockets),
 	[hdbTerms.ITC_EVENT_TYPES.SCHEMA]: schemaHandler,
 	[hdbTerms.ITC_EVENT_TYPES.COMPONENT_STATUS_REQUEST]: componentStatusRequestHandler,
 	[hdbTerms.ITC_EVENT_TYPES.RESOURCE_OPENAPI_REQUEST]: resourceOpenApiRequestHandler,

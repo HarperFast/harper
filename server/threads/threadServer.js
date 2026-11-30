@@ -20,6 +20,7 @@ const {
 	restartNumber,
 	getWorkerIndex,
 	extendShutdownDeadline,
+	notifyListenersClosing,
 	restoreShutdownDeadline,
 } = require('./manageThreads.js');
 const {
@@ -120,6 +121,7 @@ function closeServers() {
 			}
 		}
 		// Give pending requests time to finish, then exit
+		notifyListenersClosing();
 		return new Promise((resolve) => setTimeout(resolve, 5000).unref());
 	}
 	const promises = [];
@@ -172,6 +174,7 @@ function closeServers() {
 			})
 		);
 	}
+	notifyListenersClosing();
 	return Promise.all(promises);
 }
 

@@ -422,6 +422,9 @@ export function getTransactionQueueDepths() {
 }
 
 let confirmReplication;
+export function registeredReplicationConfirmation() {
+	return confirmReplication;
+}
 export function replicationConfirmation(callback) {
 	confirmReplication = callback;
 }
@@ -798,6 +801,17 @@ export class DatabaseTransaction implements Transaction {
 	declare next: DatabaseTransaction;
 	// The head of this multi-store chain, set when the link is created; absent on the head itself.
 	declare root?: DatabaseTransaction;
+	/** Collect locally committed log keys for a caller that confirms a batch after its last commit. */
+	declare committedReplicationPositions?: Map<string, number>;
+
+	protected recordReplicationPosition(positions: Map<string, number>, position: number, native?: RocksTransaction) {
+		if (position === undefined) return;
+		const write = this.writes.find(
+			(write) => write?.saved && !write.skipped && (!native || write.appendedTo === native)
+		);
+		const database = write?.store.rootStore.databaseName;
+		if (database && !(positions.get(database) >= position)) positions.set(database, position);
+	}
 	// When this logical commit first reached the storage engine, held on the chain root so every
 	// retry round and every chained store measures ONE elapsed wait (issue #2450). Deliberately not
 	// the per-attempt clock trackOutstandingCommit() keeps: that one drives thread-wide load
@@ -2771,6 +2785,9 @@ export class DatabaseTransaction implements Transaction {
 								return this.commit({ ...options, transaction });
 							}
 							const committedTransaction = transaction;
+							const positions = (this.root ?? this).committedReplicationPositions;
+							if (positions)
+								this.recordReplicationPosition(positions, this.getHandleStagedTxnTime(transaction), transaction);
 							const committedImmediate = Boolean(
 								(committedTransaction as RocksTransactionWithRetry | undefined)?.immediateCommit
 							);

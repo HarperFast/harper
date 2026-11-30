@@ -297,6 +297,7 @@ function usableCount(estimate: any): number {
 }
 envMngr.initSync();
 const LMDB_PREFETCH_WRITES = envMngr.get(CONFIG_PARAMS.STORAGE_PREFETCHWRITES);
+export const DELETE_IF_VERSION = Symbol('deleteIfVersion');
 const LOCK_TIMEOUT = 10000;
 export const UPDATE_ATTRIBUTES_LOCK_TIMEOUT = 10000;
 const UPDATE_ATTRIBUTES_LOCK = 'update-attributes';
@@ -5499,6 +5500,11 @@ export function makeTable(options): TableResourceClass {
 					// from the indices here, not the pre-transaction record (harper#1968)
 					const priorStagedOp = priorStagedWrite(write);
 					const priorStaged = priorStagedOp?.stagedEntry;
+					const expected = (context as any)?.[DELETE_IF_VERSION];
+					if (expected !== undefined && expected !== (priorStaged ?? existingEntry)?.version) {
+						write.skipped = true;
+						return;
+					}
 					const existingRecord = priorStaged ? priorStaged.value : existingEntry?.value;
 					const txnLogKey =
 						isRocksDB && options?.version != null ? (transaction?.getTimestamp?.() ?? txnTime) : txnTime;

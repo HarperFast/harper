@@ -24,6 +24,7 @@ import minimist from 'minimist';
 import * as keys from '../security/keys.ts';
 import { startHTTPThreads } from '../server/threads/socketRouter.ts';
 import { beginProcessShutdown } from '../server/threads/manageThreads.js';
+import { drainMqttBeforeProcessExit } from '../server/threads/mqttProcessShutdown.ts';
 import * as hdbInfoController from '../dataLayer/hdbInfoController.ts';
 import { isReadOnlyMode } from '../resources/databases.ts';
 import { declareTokenUseTable } from '../security/authn/oidc/tokenUseTable.ts';
@@ -65,10 +66,14 @@ function addExitListeners() {
 			beginProcessShutdown();
 			removeHdbPid();
 		});
-		const exit = () => {
+		const exit = async () => {
 			beginProcessShutdown();
-			removeHdbPid();
-			process.exit(0);
+			try {
+				await drainMqttBeforeProcessExit();
+			} finally {
+				removeHdbPid();
+				process.exit(0);
+			}
 		};
 		process.on('SIGINT', exit);
 		process.on('SIGQUIT', exit);

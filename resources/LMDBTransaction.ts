@@ -1,5 +1,6 @@
 import {
 	DatabaseTransaction,
+	replicationConfirmation as registerConfirmation,
 	closeWriteInstance,
 	deferForCommitInFlight,
 	validateWrite,
@@ -20,6 +21,9 @@ import type { RootDatabaseKind } from './databases.ts';
 
 const MAX_OPTIMISTIC_SIZE = 100;
 const trackedTxns = new Set<DatabaseTransaction>();
+function latestAuditPosition(store: any): number | undefined {
+	if (store) for (const key of store.getKeys({ start: Infinity, end: 1, reverse: true, limit: 1 })) return key;
+}
 export const TRANSACTION_STATE = {
 	CLOSED: 0, // the transaction has been committed or aborted and can no longer be used for writes (if read txn is active, it can be used for reads)
 	OPEN: 1, // the transaction is open and can be used for reads and writes
@@ -28,6 +32,7 @@ export const TRANSACTION_STATE = {
 let confirmReplication;
 export function replicationConfirmation(callback) {
 	confirmReplication = callback;
+	registerConfirmation(callback);
 }
 
 export class LMDBTransaction extends DatabaseTransaction {
@@ -248,6 +253,8 @@ export class LMDBTransaction extends DatabaseTransaction {
 		const completions = [];
 		let commitCompletions: Promise<void>[];
 		let writeIndex = 0;
+		const positions = (this.root ?? this).committedReplicationPositions;
+		let committedLogPosition: number;
 		this.writes = this.writes.filter((write) => write); // filter out removed entries
 		const doWrite = (write) => {
 			let completion;
@@ -297,7 +304,7 @@ export class LMDBTransaction extends DatabaseTransaction {
 			// will fail and retry due to contention. This is used to determine when to give up on optimistic writes and
 			// use a real (async) transaction to get exclusive access to the data
 			if (db?.retryRisk) db.retryRisk *= 0.99; // gradually decay the retry risk
-			if (this.writes.length + (db?.retryRisk || 0) < MAX_OPTIMISTIC_SIZE >> retries) {
+			if (!positions && this.writes.length + (db?.retryRisk || 0) < MAX_OPTIMISTIC_SIZE >> retries) {
 				this.markNativeCommitSubmitted();
 				nextCondition();
 				if (commitCompletions) {
@@ -315,10 +322,16 @@ export class LMDBTransaction extends DatabaseTransaction {
 				// a real LMDB transaction to get exclusive access to reading and writing
 				this.markNativeCommitSubmitted();
 				const transactionResolution = this.writes[0].store.transaction(() => {
+					const audit = this.writes[0].store.rootStore.auditStore;
+					const before = positions && latestAuditPosition(audit);
 					for (const write of this.writes) {
 						// we load latest data while in the transaction
 						write.entry = write.store.getEntry(write.key);
 						doWrite(write);
+					}
+					if (positions) {
+						const after = latestAuditPosition(audit);
+						if (after !== before) committedLogPosition = after;
 					}
 					return true; // success. always success
 				});
@@ -337,6 +350,10 @@ export class LMDBTransaction extends DatabaseTransaction {
 					if (options?.flush) {
 						const store = this.writes[0]?.store;
 						if (store) completions.push(store.flushed);
+					}
+					if (positions && committedLogPosition !== undefined) {
+						const name = this.writes[0].store.rootStore.databaseName;
+						if (name && !(positions.get(name) >= committedLogPosition)) positions.set(name, committedLogPosition);
 					}
 					if (this.replicatedConfirmation) {
 						// if we want to wait for replication confirmation, we need to track the transaction times

@@ -65,7 +65,7 @@ export interface ShutdownDrain {
 	 * passed. `deadlineMs` is an epoch timestamp (same clock as `Date.now()`); the hook must not run
 	 * past it.
 	 */
-	drain(deadlineMs: number): Promise<void>;
+	drain(deadlineMs: number, signal?: AbortSignal): Promise<void>;
 }
 
 const drains = new Set<ShutdownDrain>();
@@ -96,9 +96,10 @@ export function shutdownDrainsHaveWork(): boolean {
  */
 export async function runShutdownDrains(deadlineMs: number): Promise<void> {
 	if (drains.size === 0) return;
+	const stop = new AbortController();
 	const settled = [...drains].map((drain) =>
 		Promise.resolve()
-			.then(() => drain.drain(deadlineMs))
+			.then(() => drain.drain(deadlineMs, stop.signal))
 			.catch((error) => harperLogger.error('Error draining before shutdown', error))
 	);
 	const remaining = Math.max(0, deadlineMs - Date.now());
@@ -106,7 +107,10 @@ export async function runShutdownDrains(deadlineMs: number): Promise<void> {
 	await Promise.race([
 		Promise.all(settled),
 		new Promise<void>((resolve) => {
-			timer = setTimeout(resolve, remaining);
+			timer = setTimeout(() => {
+				stop.abort();
+				resolve();
+			}, remaining);
 			timer.unref();
 		}),
 	])

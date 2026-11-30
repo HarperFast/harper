@@ -1,15 +1,20 @@
-import { table } from '../resources/databases.ts';
+import { MAXIMUM_KEY } from 'ordered-binary';
+import { setTimeout as delay } from 'node:timers/promises';
+import { DELETE_IF_VERSION } from '../resources/Table.ts';
+import { listReplicationPeers } from './replicationMembership.ts';
+import { registerShutdownDrain } from '../components/shutdownDrain.ts';
+import { getDatabases, table } from '../resources/databases.ts';
 import { keyArrayToString, resources } from '../resources/Resources.ts';
 import { getNextMonotonicTime } from '../utility/lmdb/commonUtility.ts';
 import { warn, trace } from '../utility/logging/harper_logger.ts';
 import { transaction } from '../resources/transaction.ts';
-import { getWorkerIndex } from '../server/threads/manageThreads.js';
+import { getWorkerIndex, processIncarnation } from '../server/threads/manageThreads.js';
 import { whenComponentsLoaded } from '../server/threads/threadServer.js';
 import { server } from '../server/Server.ts';
 import { RequestTarget } from '../resources/RequestTarget';
 import { randomBytes } from 'node:crypto';
 import { auditRetention, getDatabaseGeneration, isResumablePosition } from '../resources/auditStore.ts';
-import { ClientError } from '../utility/errors/hdbError.ts';
+import { ClientError, ServerError } from '../utility/errors/hdbError.ts';
 
 const AWAITING_ACKS_HIGH_WATER_MARK = 100;
 let _DurableSession: any;
@@ -70,32 +75,119 @@ function getLastWill() {
 	}
 	return _LastWill;
 }
-if (getWorkerIndex() === 0) {
-	(async () => {
-		await whenComponentsLoaded;
-		await new Promise((resolve) => setTimeout(resolve, 2000));
-		for await (const will of getLastWill().search({})) {
-			const data = will.data;
-			const message = { ...will };
+// Each worker caches this word after first opening the process-local native store.
+let replayComplete: Int32Array;
+function replayState() {
+	return (replayComplete ??= new Int32Array(
+		getLastWill().primaryStore.getUserSharedBuffer('mqtt-will-replay-complete', new ArrayBuffer(4))
+	));
+}
+
+async function settleOrphan(id: string | [string, string], publish: boolean, stopping?: () => boolean) {
+	const wills = getLastWill();
+	const store = wills.primaryStore;
+	const key = [Symbol.for('mqtt-recover-will'), ...(Array.isArray(id) ? id : [id])];
+	await new Promise<void>((resolve, reject) => {
+		let expired = false;
+		const timeout = setTimeout(() => {
+			expired = true;
+			reject(new ServerError('Timed out waiting for MQTT will recovery', 503));
+		}, 10_000);
+		function attempt() {
+			if (expired) return;
 			try {
-				if (message.user?._scopedToken) {
-					// A scoped token's username is attribution only; never rehydrate it by name (that could
-					// substitute a real principal). The will carries the token's own downgraded role.
-					if (!isWillFromExpiredScopedToken(message)) {
-						await publishMessage(message, data, message);
-					} else warn('Dropping will from an expired scoped token', data);
-				} else {
-					if (message.user?.username) message.user = await (server as any).getUser(message.user.username);
-					await publishMessage(message, data, message);
-				}
-				await getLastWill().delete(will.id);
-			} catch {
-				// One will's publish/delete failure must not abort replay of the rest; the row stays and
-				// is retried on the next restart.
-				warn('Failed to publish will', data);
+				if (!store.tryLock(key, attempt)) return;
+				clearTimeout(timeout);
+				resolve();
+			} catch (error) {
+				clearTimeout(timeout);
+				expired = true;
+				reject(error);
 			}
 		}
-	})();
+		attempt();
+	});
+	try {
+		const version = store.getEntry(id)?.version;
+		const row = await wills.get(id, {});
+		if (!row || stopping?.() || row.processIncarnation === processIncarnation) return false;
+		if (version === undefined || store.getEntry(id)?.version !== version) return false;
+		if (publish) await replayLastWill(row, version, stopping);
+		else await wills.delete(id, { [DELETE_IF_VERSION]: version });
+		return true;
+	} finally {
+		store.unlock(key);
+	}
+}
+
+async function cancelOrphanedWills(clientId: string) {
+	if (!clientId || !processIncarnation || (replayComplete && Atomics.load(replayComplete, 0))) return;
+	const wills = getDatabases().system?.hdb_session_will as any;
+	if (!wills || Atomics.load(replayState(), 0)) return;
+	// Finish the native cursor before an asynchronous settlement mutates this range.
+	const ids = [];
+	for (const id of wills.primaryStore.getKeys({ start: clientId, end: [clientId, MAXIMUM_KEY] })) {
+		if ((Array.isArray(id) ? id[0] : id) === clientId) ids.push(id);
+	}
+	for (const id of ids) await settleOrphan(id, false);
+}
+
+if (getWorkerIndex() === 0) {
+	let stopping = false;
+	const unregister = registerShutdownDrain({
+		hasWork: () => false,
+		drain: async () => {
+			stopping = true;
+		},
+	});
+	(async () => {
+		await whenComponentsLoaded;
+		await delay(2000);
+		if (!stopping && (await replayOrphanedWills(() => stopping))) Atomics.store(replayState(), 0, 1);
+	})()
+		.catch((error) => warn('MQTT will recovery failed', error))
+		.finally(unregister);
+}
+
+export async function replayOrphanedWills(stopping = () => false) {
+	if (!processIncarnation) return false;
+	const clustered = listReplicationPeers().length > 0;
+	let dropped = 0;
+	let complete = true;
+	for await (const row of getLastWill().search({})) {
+		if (stopping()) return false;
+		if (row.processIncarnation === processIncarnation) continue;
+		try {
+			if ((await settleOrphan(row.id, !clustered, stopping)) && clustered) dropped++;
+		} catch (error) {
+			complete = false;
+			warn('Failed to recover an MQTT will', error);
+		}
+	}
+	if (dropped) warn(`Dropped ${dropped} leftover MQTT will(s) after restart on a node with replication peers`);
+	return complete && !stopping();
+}
+
+export async function replayLastWill(
+	will: any,
+	version = getLastWill().primaryStore.getEntry(will.id)?.version,
+	stopping?: () => boolean
+): Promise<void> {
+	if (version === undefined || stopping?.()) return;
+	const data = will.data;
+	const message = { ...will };
+	if (message.user?._scopedToken) {
+		// A scoped token's username is attribution only; never rehydrate it by name (that could
+		// substitute a real principal). The will carries the token's own downgraded role.
+		if (!isWillFromExpiredScopedToken(message)) {
+			await publishMessage(message, data, message);
+		} else warn('Dropping will from an expired scoped token');
+	} else {
+		if (message.user?.username) message.user = await (server as any).getUser(message.user.username);
+		if (stopping?.()) return;
+		await publishMessage(message, data, message);
+	}
+	await getLastWill().delete(will.id, { [DELETE_IF_VERSION]: version });
 }
 
 /**
@@ -167,7 +259,9 @@ export async function getSession({
 		}
 		session = new SubscriptionsSession(sessionId, user);
 	}
+	await cancelOrphanedWills(sessionId);
 	if (will) {
+		will.processIncarnation = processIncarnation;
 		// keyed by connection, so a connection that is closing can never publish or delete a newer one's will
 		will.id = [sessionId, session.incarnation];
 		// A scoped-token bearer's will must carry the token's own role and expiry: its username is
@@ -192,6 +286,7 @@ export async function getSession({
 		// reads this same record back to publish the will, finds nothing, and silently drops it.
 		await getLastWill().put(will);
 		session.willId = will.id;
+		session.willDelayMs = (will.properties?.willDelayInterval ?? 0) * 1000;
 	}
 	if (keepalive) {
 		// keep alive is the interval in seconds that the client will send a ping to the server
@@ -229,6 +324,7 @@ class SubscriptionsSession {
 	terminated = false;
 	incarnation = randomBytes(8).toString('hex');
 	willId: [string, string] | undefined;
+	willDelayMs: number;
 	/** Closes the transport; mqtt.ts supplies it, and sends a v5 DISCONNECT carrying `error` first. */
 	closeConnection?: (error?: Error) => void;
 	constructor(sessionId, user) {
@@ -498,19 +594,26 @@ class SubscriptionsSession {
 	/** The will row is session bookkeeping on contexts of its own; only the publish runs as the session (server/DESIGN.md). */
 	async settleWill(willId: [string, string], publish: boolean) {
 		try {
-			if (publish) {
-				const will = await getLastWill().get(willId, {});
-				if (will && !isWillFromExpiredScopedToken(will)) {
-					const context = this.createContext();
-					// A scoped will authorizes under its own embedded role, never the disconnecting
-					// session's user (which may be a later same-clientId reconnect).
-					if (will.user?._scopedToken) context.user = will.user;
-					await publishMessage(will, will.data, context);
-				}
-			}
+			if (publish) await this.publishWill(willId);
 		} finally {
 			await getLastWill().delete(willId, {});
 		}
+	}
+	async publishWill(willId: [string, string], committed?: Map<string, number>, signal?: AbortSignal) {
+		const will = await getLastWill().get(willId, {});
+		if (signal?.aborted) return false;
+		if (will && !isWillFromExpiredScopedToken(will)) {
+			const context = this.createContext();
+			if (signal) context.signal = signal;
+			// A scoped will authorizes under its own embedded role, never the disconnecting
+			// session's user (which may be a later same-clientId reconnect).
+			if (will.user?._scopedToken) context.user = will.user;
+			await publishMessage(will, will.data, context, committed);
+		}
+		return true;
+	}
+	deleteShutdownWill(willId: [string, string]) {
+		return getLastWill().delete(willId, {});
 	}
 	receivedPacket() {
 		if (this.keepalive) {
@@ -522,7 +625,7 @@ class SubscriptionsSession {
 		}
 	}
 }
-async function publishMessage(message: any, data: any, context: any) {
+async function publishMessage(message: any, data: any, context: any, committed?: Map<string, number>) {
 	const { topic, retain } = message;
 	message = { ...message, data, async: true };
 	context.authorize = true;
@@ -543,7 +646,12 @@ async function publishMessage(message: any, data: any, context: any) {
 
 	const resource = entry.Resource;
 
-	return transaction(context, () => {
+	return transaction(context, (transaction) => {
+		if (committed) {
+			const tx = transaction as import('../resources/DatabaseTransaction.ts').DatabaseTransaction;
+			tx.committedReplicationPositions = committed;
+			tx.replicatedConfirmation = 0; // The shutdown batch confirms after local commit. Owner requirements still apply.
+		}
 		return retain
 			? data === undefined
 				? resource.delete(target, context)
