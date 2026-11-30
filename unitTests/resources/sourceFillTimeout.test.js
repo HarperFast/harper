@@ -310,6 +310,7 @@ describe('Source fill timeout', function () {
 			assert.equal(otherThread.tryLock('elsewhere'), true);
 			const started = performance.now();
 			const waiting = settled(read('elsewhere'));
+			await waitFor(() => parked === 1);
 			await delay(TIMEOUT + 50);
 			otherThread.unlock('elsewhere');
 			const { reason, at } = await waiting;
@@ -346,6 +347,7 @@ describe('Source fill timeout', function () {
 		try {
 			assert.equal(otherThread.tryLock('elsewhere-briefly'), true);
 			const waiting = read('elsewhere-briefly');
+			await waitFor(() => parked === 1);
 			await delay(TIMEOUT / 3);
 			otherThread.unlock('elsewhere-briefly');
 			assert.equal((await waiting).name, 'fetched here');
@@ -387,11 +389,13 @@ describe('Source fill timeout', function () {
 			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'name' }],
 		});
 		getDatabases();
-		Outer.sourcedFrom({ get: (id) => TimeoutTable.get(id) }, { timeout: 0 });
+		// a distinct outer key: on RocksDB, record locks span the database (harper#4670)
+		Outer.sourcedFrom({ get: () => TimeoutTable.get('nested-elsewhere') }, { timeout: 0 });
 		const otherThread = new RocksDatabase(TimeoutTable.primaryStore.rootStore.path).open();
 		try {
 			assert.equal(otherThread.tryLock('nested-elsewhere'), true);
-			const waiting = settled(read('nested-elsewhere', undefined, Outer));
+			const waiting = settled(read('outer-of-nested', undefined, Outer));
+			await waitFor(() => parked === 1);
 			await delay(TIMEOUT + 50);
 			otherThread.unlock('nested-elsewhere');
 			const { reason } = await waiting;
