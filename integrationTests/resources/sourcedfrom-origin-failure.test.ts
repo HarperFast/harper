@@ -1,0 +1,113 @@
+/**
+ * One worker thread: requests on different threads share no fill, so each thread's waiters call the origin again
+ * after another thread's fill fails, which this test does not cover.
+ */
+import { suite, test, before, after } from 'node:test';
+import { deepStrictEqual, ok, strictEqual } from 'node:assert';
+import { resolve } from 'node:path';
+import * as http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { setupHarperWithFixture, teardownHarper, type ContextWithHarper } from '@harperfast/integration-testing';
+// @ts-expect-error utils/client.mjs has no type declarations; runtime resolves fine
+import { createApiClient } from '../apiTests/utils/client.mjs';
+
+const FIXTURE_PATH = resolve(import.meta.dirname, 'sourcedfrom-origin-failure');
+const CONCURRENCY = 50;
+const TIMEOUT_SECONDS = 2;
+
+suite('sourcedFrom origin failures over REST', (ctx: ContextWithHarper) => {
+	const originRequests = new Map<string, number>();
+	let origin: http.Server;
+	let restURL: string;
+	let headers: Record<string, string>;
+
+	before(async () => {
+		origin = http.createServer((req, res) => {
+			const id = decodeURIComponent(/^\/item\/(.+)$/.exec(req.url ?? '')?.[1] ?? '');
+			originRequests.set(id, (originRequests.get(id) ?? 0) + 1);
+			if (id.includes('hang')) return; // never answers
+			if (id.includes('fail')) res.writeHead(500, { 'content-type': 'text/plain' }).end('origin broke');
+			else res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ id, name: 'from origin' }));
+		});
+		await new Promise<void>((listening) => origin.listen(0, '127.0.0.1', listening));
+		await setupHarperWithFixture(ctx, FIXTURE_PATH, {
+			config: { threads: { count: 1 } },
+			env: {
+				ORIGIN_FAILURE_PORT: String((origin.address() as AddressInfo).port),
+				ORIGIN_FAILURE_BURST_WAITERS: String(CONCURRENCY - 1),
+				ORIGIN_FAILURE_TIMEOUT: String(TIMEOUT_SECONDS),
+			},
+		});
+		const client = createApiClient(ctx.harper);
+		restURL = client.restURL.replace(/\/$/, '');
+		headers = client.headers;
+	});
+
+	after(async () => {
+		try {
+			await teardownHarper(ctx);
+		} finally {
+			origin.closeAllConnections();
+			await new Promise((closed) => origin.close(closed));
+		}
+	});
+
+	const get = async (table: string, id: string) => {
+		const started = performance.now();
+		const response = await fetch(`${restURL}/${table}/${id}`, { headers, signal: AbortSignal.timeout(20_000) });
+		const body = await response.text();
+		const finished = performance.now();
+		return { status: response.status, body, elapsed: finished - started, finished };
+	};
+	const concurrentGets = (table: string, id: string) =>
+		Promise.all(Array.from({ length: CONCURRENCY }, () => get(table, id)));
+	const titleOf = (body: string) => JSON.parse(body).title;
+
+	test('a read whose origin never responds answers 504 once the timeout passes', async () => {
+		const { status, body, elapsed } = await get('HangingOriginCache', 'hang-alone');
+		strictEqual(status, 504, body);
+		ok(elapsed >= TIMEOUT_SECONDS * 1000 - 50, `answered after ${elapsed}ms`);
+		ok(elapsed < TIMEOUT_SECONDS * 1000 + 3000, `answered after ${elapsed}ms`);
+		strictEqual(originRequests.get('hang-alone'), 1, 'the origin was called');
+	});
+
+	test('concurrent cold reads of a failing origin make one origin call and all get its error', async () => {
+		const results = await concurrentGets('OriginCache', 'burst-fail');
+		strictEqual(originRequests.get('burst-fail'), 1);
+		deepStrictEqual(
+			results.map(({ status }) => status),
+			Array(CONCURRENCY).fill(500)
+		);
+		for (const { body } of results) ok(titleOf(body).startsWith('The origin answered 500: origin broke'), body);
+	});
+
+	test('a read after a failed fill calls the origin again', async () => {
+		const { status } = await get('OriginCache', 'burst-fail');
+		strictEqual(status, 500);
+		strictEqual(originRequests.get('burst-fail'), 2);
+	});
+
+	test('concurrent cold reads of a hanging origin make one origin call and time out together', async () => {
+		const results = await concurrentGets('HangingOriginCache', 'burst-hang');
+		strictEqual(originRequests.get('burst-hang'), 1);
+		deepStrictEqual(
+			results.map(({ status }) => status),
+			Array(CONCURRENCY).fill(504)
+		);
+		const finished = results.map((result) => result.finished);
+		ok(Math.max(...finished) - Math.min(...finished) < 1000, 'the reads time out together');
+		ok(
+			results.every(({ elapsed }) => elapsed < TIMEOUT_SECONDS * 1000 + 3000),
+			'no read waited past the timeout'
+		);
+	});
+
+	test('concurrent cold reads of a working origin make one origin call', async () => {
+		const results = await concurrentGets('OriginCache', 'burst-ok');
+		strictEqual(originRequests.get('burst-ok'), 1);
+		deepStrictEqual(
+			results.map(({ status, body }) => (status === 200 ? JSON.parse(body).name : `${status} ${body}`)),
+			Array(CONCURRENCY).fill('from origin')
+		);
+	});
+});

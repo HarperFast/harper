@@ -164,32 +164,23 @@ describe('Concurrent source misses on one key', function () {
 		assert.equal(sourceCalls, 1);
 	});
 
-	it('do not share a failed source call', async function () {
+	it('share a failed source call with the reads queued behind it', async function () {
 		respond = (id, attempt) => {
 			if (attempt === 1) throw new Error('first fill fails');
 			return { id, name: 'retried ' + id };
 		};
-		const results = outcomes(await concurrentGets(CoalescingTable, 'retried'), (record) => record?.name);
-		assert.equal(sourceCalls, 2);
-		assert.equal(results.filter((outcome) => outcome?.startsWith('first fill fails')).length, 1);
-		assert.equal(results.filter((outcome) => outcome === 'retried retried').length, 19);
-	});
-
-	it('share the retry, not the failure, when a failed call is followed by an absent record', async function () {
-		respond = (id, attempt) => {
-			if (attempt === 1) throw new Error('first fill fails');
-		};
-		const results = outcomes(await concurrentGets(CoalescingTable, 'retried-missing'));
-		assert.equal(sourceCalls, 2);
-		assert.equal(results.filter((outcome) => outcome?.startsWith('first fill fails')).length, 1);
-		assert.equal(results.filter((outcome) => outcome == null).length, 19);
+		const reasons = (await concurrentGets(CoalescingTable, 'retried')).map(({ reason }) => reason);
+		assert.equal(sourceCalls, 1);
+		assert.equal(tryLocks, 20, 'no queued read went back for the lock');
+		assert.equal(new Set(reasons).size, 1, 'every read rejects with the error the source threw');
+		assert.match(reasons[0].message, /^first fill fails while resolving record retried for SourceFillCoalescingTable$/);
 	});
 
 	class OriginError extends Error {}
 	const sourceError = (statusCode) =>
 		Object.assign(new OriginError(`origin answered ${statusCode}`), { statusCode, code: 'ORIGIN_' + statusCode });
 
-	for (const statusCode of [404, 410]) {
+	for (const statusCode of [404, 410, 500, 503, 403]) {
 		it(`share a ${statusCode} the source throws with the reads queued behind it`, async function () {
 			respond = () => {
 				throw sourceError(statusCode);
@@ -451,36 +442,81 @@ describe('Concurrent source misses on one key', function () {
 		assert.equal(sourceCalls, 2);
 	});
 
-	it('share the retry, not a transient failure the source throws with a status', async function () {
-		respond = (id, attempt) => {
-			if (attempt === 1) throw sourceError(503);
+	it('call the source again for a failure on the next burst', async function () {
+		respond = () => {
+			throw sourceError(500);
 		};
-		const results = outcomes(await concurrentGets(CoalescingTable, 'unavailable'));
+		await concurrentGets(CoalescingTable, 'failed-twice');
+		await settle('failed-twice');
+		await concurrentGets(CoalescingTable, 'failed-twice');
 		assert.equal(sourceCalls, 2);
-		assert.equal(results.filter((outcome) => outcome?.startsWith('origin answered 503')).length, 1);
-		assert.equal(results.filter((outcome) => outcome == null).length, 19);
 	});
 
-	it('do not share a thrown not-found from a source that opted out of the cache', async function () {
-		respond = (id, attempt, context) => {
-			context.noCacheStore = true;
-			throw sourceError(404);
-		};
-		const results = await concurrentGets(CoalescingTable, 'private-thrown');
-		assert.equal(sourceCalls, 20);
-		assert.equal(new Set(results.map(({ reason }) => reason)).size, 20);
-	});
+	for (const statusCode of [404, 403]) {
+		it(`do not share a thrown ${statusCode} from a source that opted out of the cache`, async function () {
+			respond = (id, attempt, context) => {
+				context.noCacheStore = true;
+				throw sourceError(statusCode);
+			};
+			const results = await concurrentGets(CoalescingTable, `private-thrown-${statusCode}`);
+			assert.equal(sourceCalls, 20);
+			assert.equal(new Set(results.map(({ reason }) => reason)).size, 20);
+		});
+	}
 
-	it('do not share a fill that failed after the source answered', async function () {
+	it('share a fill that failed after the source answered, and never its record', async function () {
 		respond = (id, attempt) => {
 			const record = { id, name: 'attempt ' + attempt };
 			// a non-extensible record cannot take the record prototype, so the first fill rejects
 			return attempt === 1 ? Object.preventExtensions(record) : record;
 		};
-		const results = outcomes(await concurrentGets(CoalescingTable, 'non-extensible'), (record) => record?.name);
-		assert.equal(sourceCalls, 2);
-		assert.equal(results.filter((outcome) => outcome === 'attempt 1').length, 0);
-		assert.equal(results.filter((outcome) => outcome === 'attempt 2').length, 19);
+		const results = await concurrentGets(CoalescingTable, 'non-extensible');
+		assert.equal(sourceCalls, 1);
+		assert.ok(results.every(({ status }) => status === 'rejected'));
+		assert.equal(new Set(results.map(({ reason }) => reason)).size, 1);
+	});
+
+	const unreachable = () => Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED', statusCode: 502 });
+	const expire = (id) => CoalescingTable.put(id, { id, name: 'stale ' + id }, { expiresAt: 1 });
+
+	it('serve each queued read the stale record its own context allows for a shared failure', async function () {
+		await expire('unreachable');
+		respond = () => {
+			throw unreachable();
+		};
+		holdFirstCall('unreachable', 19);
+		const contexts = [...Array(10).fill(undefined), ...Array(10).fill({ mustRevalidate: true })];
+		const results = await Promise.allSettled(
+			contexts.map((context) => CoalescingTable.get('unreachable', context && { ...context }))
+		);
+		assert.equal(sourceCalls, 1);
+		assert.deepEqual(
+			outcomes(results, (record) => record?.name),
+			[
+				...Array(10).fill('stale unreachable'),
+				...Array(10).fill('connect ECONNREFUSED while resolving record unreachable for SourceFillCoalescingTable'),
+			]
+		);
+	});
+
+	it('serve the stale record to the queued reads that accept stale-if-error for a shared 503', async function () {
+		await expire('unavailable');
+		respond = () => {
+			throw sourceError(503);
+		};
+		holdFirstCall('unavailable', 19);
+		const contexts = [...Array(10).fill(undefined), ...Array(10).fill({ staleIfError: true })];
+		const results = await Promise.allSettled(
+			contexts.map((context) => CoalescingTable.get('unavailable', context && { ...context }))
+		);
+		assert.equal(sourceCalls, 1);
+		assert.deepEqual(
+			outcomes(results, (record) => record?.name ?? record),
+			[
+				...Array(10).fill('origin answered 503 while resolving record unavailable for SourceFillCoalescingTable'),
+				...Array(10).fill('stale unavailable'),
+			]
+		);
 	});
 
 	it('do not share a record whose headers a response would merge into in place', async function () {
