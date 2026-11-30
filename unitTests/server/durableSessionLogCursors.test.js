@@ -543,7 +543,8 @@ describe('MQTT durable sessions with a position per transaction log (harper#3790
 			first.session.supersede();
 			const database = `cursor_${name}`;
 			await asSavedElsewhere(record, database);
-			return { T, name, clientId, database, second: await resumed(T, clientId) };
+			const moved = (await stored(clientId)).subscriptions[0];
+			return { T, name, clientId, database, moved, second: await resumed(T, clientId) };
 		}
 
 		it('resumes from its checkpoint as before, whatever positions came with the record, and saves its own from then on', async () => {
@@ -562,11 +563,14 @@ describe('MQTT durable sessions with a position per transaction log (harper#3790
 		});
 
 		it('saves no positions while a delivery of the checkpoint replay is not yet taken', async () => {
-			const { name, second } = await movedSession();
+			const { name, clientId, moved, second } = await movedSession();
 			const state = second.session.topics.get(`${name}/#`);
 			await waitFor(() => state.verified && state.subscription.logCursors() instanceof Map);
 			// the replay read past the broadcast, so where its deliveries lie in a log relative to a live one is not known
 			assert.strictEqual(second.session.readCursors(state), null);
+			const held = (await save(second.session, clientId)).subscriptions[0];
+			assert.strictEqual(held.startTime, moved.startTime, "the other node's position is saved back unchanged");
+			assert.strictEqual(held.databaseGeneration, moved.databaseGeneration);
 			const replayed = second.received.filter(({ message }) => message.value !== 'after');
 			assert.deepStrictEqual(values(replayed).sort(), ['local', 'taken']);
 			await take(second.session, replayed, 1);
