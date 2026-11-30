@@ -450,31 +450,39 @@ export async function authentication(request, nextHandler) {
 
 			request.user = newUser;
 		} else if (session?.user) {
-			let missingSessionUser = false;
+			let failed = false;
+			let rejection;
 			try {
 				const user = await server.getUser(session.user, null, request);
-				missingSessionUser = isMissingUserView(user);
-				if (missingSessionUser) {
-					throw credentialRejectionError(AUTHENTICATION_ERROR_MSGS.GENERIC_AUTH_FAIL, HTTP_STATUS_CODES.UNAUTHORIZED);
-				}
-				request.user = user;
+				if (isMissingUserView(user)) rejectedStoredSession = true;
+				else request.user = user;
 			} catch (error) {
-				rejectedStoredSession = missingSessionUser || isInactiveUserRejection(error);
-				if (rejectedStoredSession) {
-					request.session = {};
-				}
+				failed = true;
+				rejection = error;
+				rejectedStoredSession = isInactiveUserRejection(error);
+			}
+			if (rejectedStoredSession) request.session = {};
+			if (rejectedStoredSession || failed) {
 				if (LOG_AUTH_FAILED && !(rejectedStoredSession && failedSessions.has(sessionId))) {
 					if (rejectedStoredSession) failedSessions.add(sessionId);
 					authAuditLog(request, session.user, AUTH_AUDIT_STATUS.FAILURE, 'Session');
 				}
-				if (rejectedStoredSession && request.isOperationsServer && request._nodeRequest) {
-					// Fastify settles the rejection at authorize(), leaving public Studio assets reachable.
-					deferCredentialRejection(request, error, 'Session');
-				} else if (!rejectedStoredSession || request.isOperationsServer || request.isWebSocket) {
-					const failureResponse = settleAuthFailure(request, error, 'Session');
-					if (failureResponse) return applyResponseHeaders(request, failureResponse, responseHeaders, wasUnauthorized);
+				// On application HTTP a refused stored session is no credential, so sign-in stays reachable (security/DESIGN.md).
+				if (!rejectedStoredSession || request.isOperationsServer || request.isWebSocket) {
+					if (!failed)
+						rejection = credentialRejectionError(
+							AUTHENTICATION_ERROR_MSGS.GENERIC_AUTH_FAIL,
+							HTTP_STATUS_CODES.UNAUTHORIZED
+						);
+					if (rejectedStoredSession && request.isOperationsServer && request._nodeRequest) {
+						// Fastify settles the rejection at authorize(), leaving public Studio assets reachable.
+						deferCredentialRejection(request, rejection, 'Session');
+					} else {
+						const failureResponse = settleAuthFailure(request, rejection, 'Session');
+						if (failureResponse)
+							return applyResponseHeaders(request, failureResponse, responseHeaders, wasUnauthorized);
+					}
 				}
-				// Otherwise application HTTP continues with no credential, so sign-in stays reachable (security/DESIGN.md).
 			}
 		} else if (
 			(AUTHORIZE_LOCAL && authorizeAllAsLocal) || // explicit bypass (test mode)
@@ -490,7 +498,7 @@ export async function authentication(request, nextHandler) {
 				request,
 				headers,
 				sessionId,
-				refusedSessionId: rejectedStoredSession ? sessionId : undefined,
+				refusedSession: rejectedStoredSession ? { id: sessionId, user: session.user } : undefined,
 				origin,
 				responseHeaders,
 				response: undefined,
@@ -603,8 +611,8 @@ interface SessionState {
 	request: any;
 	headers: any;
 	sessionId: string | undefined;
-	// the presented ID whose stored user was refused, until a sign-in retires its row
-	refusedSessionId: string | undefined;
+	// kept until a sign-in retires the row
+	refusedSession: { id: string; user: string } | undefined;
 	origin: string | undefined;
 	// the authentication middleware's pending response headers until it has applied them
 	responseHeaders: any[] | null;
@@ -614,7 +622,7 @@ interface SessionState {
 interface SessionChange {
 	record: any;
 	sessionId: string;
-	supersededId: string | undefined;
+	superseded: SessionState['refusedSession'];
 	cookie: string | undefined;
 	useSecure: boolean;
 	expires: any;
@@ -627,10 +635,10 @@ interface SessionChange {
 function prepareSessionChange(state: SessionState, updatedSession, principal): SessionChange {
 	const { request, headers, origin } = state;
 	let sessionId = state.sessionId;
-	const refusedId = state.refusedSessionId;
-	// Sign-out clears the refused ID and a sign-in retires it. Any other write leaves it for a replica that still has the user.
-	if (refusedId && sessionId === refusedId && updatedSession.user !== null) sessionId = undefined;
-	const supersededId = updatedSession.user != null ? refusedId : undefined;
+	const refused = state.refusedSession;
+	// A write that sets no user leaves the refused row for a replica that still has its user.
+	if (refused && sessionId === refused.id && updatedSession.user !== null) sessionId = undefined;
+	const superseded = updatedSession.user != null ? refused : undefined;
 	const expires = env.get(CONFIG_PARAMS.AUTHENTICATION_COOKIE_EXPIRES);
 	const useSecure =
 		request.protocol === 'https' ||
@@ -671,12 +679,11 @@ function prepareSessionChange(state: SessionState, updatedSession, principal): S
 		(isLocalPrincipal(principal) && updatedSession.user === principal.username)
 	)
 		delete updatedSession.user;
-	return { record: updatedSession, sessionId, supersededId, cookie, useSecure, expires };
+	return { record: updatedSession, sessionId, superseded, cookie, useSecure, expires };
 }
 
-function publishSessionChange(state: SessionState, { sessionId, supersededId, cookie, useSecure }: SessionChange) {
+function publishSessionChange(state: SessionState, { sessionId, cookie, useSecure }: SessionChange) {
 	state.sessionId = sessionId;
-	if (supersededId) state.refusedSessionId = undefined;
 	const { origin, responseHeaders, response } = state;
 	if (cookie) {
 		if (responseHeaders) {
@@ -699,19 +706,22 @@ function publishSessionChange(state: SessionState, { sessionId, supersededId, co
 	}
 }
 
-function storeSessionChange({ record, supersededId, expires }: SessionChange) {
+async function storeSessionChange(state: SessionState, { record, superseded, expires }: SessionChange) {
 	const context = { expiresAt: expires ? Date.now() + convertToMS(expires) : undefined };
-	if (!supersededId) return getSessionTable().put(record, context);
-	return transaction(context, async () => {
-		await getSessionTable().delete(supersededId, context);
+	if (!superseded) return getSessionTable().put(record, context);
+	await transaction(context, async () => {
+		// another request may have rebound the row since this one was refused
+		if ((await getSessionTable().get(superseded.id, context))?.user === superseded.user)
+			await getSessionTable().delete(superseded.id, context);
 		return getSessionTable().put(record, context);
 	});
+	if (state.refusedSession === superseded) state.refusedSession = undefined;
 }
 
 function updateSession(this: SessionState, updatedSession) {
 	const change = prepareSessionChange(this, updatedSession, this.request.user);
 	publishSessionChange(this, change);
-	return storeSessionChange(change);
+	return storeSessionChange(this, change);
 }
 
 async function loginWithSession(this: SessionState, username: string, password?: string, token?: string) {
@@ -720,7 +730,7 @@ async function loginWithSession(this: SessionState, username: string, password?:
 		? await validateLoginToken(token)
 		: await server.authenticateUser(username, password, request);
 	const change = prepareSessionChange(this, { user: user && (user.getId?.() ?? user.username) }, user);
-	await storeSessionChange(change);
+	await storeSessionChange(this, change);
 	publishSessionChange(this, change);
 	request.user = user;
 }
