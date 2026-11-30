@@ -86,6 +86,19 @@ describe('graphqlSchema load diagnostics (#1917)', () => {
 			);
 		});
 
+		it("does not warn for @deprecated's sunset argument", async () => {
+			await loadGQLSchema('type SunsetDirective {\n\tid: ID @deprecated(reason: "moved", sunset: "2027-06-01")\n}');
+			assert.deepStrictEqual(warnings, []);
+		});
+
+		it('warns for @deprecated on a primary key and leaves the key undeprecated', async () => {
+			await loadGQLSchema('type DeprecatedKey @table {\n\tid: ID @deprecated @primaryKey\n}');
+			const warned = warnings.find((line) => line.includes('@deprecated is ignored on the primary key "id"'));
+			assert.ok(warned, `expected a primary-key warning, got: ${JSON.stringify(warnings)}`);
+			assert.match(warned, /line 2, column 2/);
+			assert.strictEqual(tables.DeprecatedKey.attributes.find((a) => a.name === 'id').deprecated, undefined);
+		});
+
 		it('does not warn for a directive the schema declares itself', async () => {
 			await loadGQLSchema('directive @audit on FIELD_DEFINITION\ntype SelfDeclared {\n\tid: ID @audit\n}');
 			assert.deepStrictEqual(

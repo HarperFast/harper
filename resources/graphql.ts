@@ -13,7 +13,12 @@ import { thisThreadOwnsApplication } from '../server/threads/isolatedApplication
 import { Resources } from './Resources.ts';
 import type { DirectiveNode, NamedTypeNode, StringValueNode, ValueNode } from 'graphql';
 import { ClientError } from '../utility/errors/hdbError.ts';
-import { attributeToFragment, type JsonSchemaFragment } from './jsonSchemaTypes.ts';
+import {
+	attributeToFragment,
+	isSunsetDate,
+	type AttributeDeprecation,
+	type JsonSchemaFragment,
+} from './jsonSchemaTypes.ts';
 import harperLogger from '../utility/logging/harper_logger.ts';
 import { compileFullTextDefinitions, compileFullTextFields } from './fullTextSchema.ts';
 import { validateDecisionSchema } from './models/decision.ts';
@@ -145,6 +150,38 @@ function parseDecideDirective(directive: DirectiveNode, property: any): DecideCo
 	if (args.decision) config.decision = args.decision;
 	if (args.instructions) config.instructions = args.instructions;
 	return config;
+}
+
+/**
+ * `@deprecated(reason, sunset)`: the spec directive, plus `sunset`, a Harper argument naming the RFC 3339
+ * date or date-time after which the field may be removed.
+ */
+function parseDeprecatedDirective(directive: DirectiveNode, fieldName: string): AttributeDeprecation {
+	const target = `@deprecated on "${fieldName}"`;
+	const args: { reason?: string; sunset?: string } = {};
+	const seen = new Set<string>();
+	for (const arg of directive.arguments || []) {
+		const name = arg.name.value;
+		if (name !== 'reason' && name !== 'sunset')
+			throw new ClientError(`${target} has an unknown argument "${name}"`, 400);
+		if (seen.has(name)) throw new ClientError(`${target} declares "${name}" more than once`, 400);
+		seen.add(name);
+		// the spec types `reason` as a nullable String, so an explicit null is a valid declaration of no reason
+		if (arg.value.kind === 'NullValue') continue;
+		if (arg.value.kind !== 'StringValue')
+			throw new ClientError(`@deprecated(${name}: ...) on "${fieldName}" expects a string literal`, 400);
+		args[name] = arg.value.value;
+	}
+	if (args.sunset !== undefined && !isSunsetDate(args.sunset))
+		throw new ClientError(
+			`@deprecated(sunset: ...) on "${fieldName}" expects an RFC 3339 date such as "2027-06-01" or a date-time`,
+			400
+		);
+	// built in a fixed key order: the catalog compares rows by JSON, so reordered arguments are no change
+	const deprecation: AttributeDeprecation = {};
+	if (args.reason !== undefined) deprecation.reason = args.reason;
+	if (args.sunset !== undefined) deprecation.sunset = args.sunset;
+	return deprecation;
 }
 
 if (!server.knownGraphQLDirectives) {
@@ -466,11 +503,23 @@ async function processGraphQLSchema(
 									authorizedRoles.push((arg.value as StringValueNode).value);
 								}
 							}
+						} else if (directiveName === 'deprecated') {
+							if (property.deprecated)
+								throw new ClientError(`@deprecated is declared more than once on "${property.name}"`, 400);
+							property.deprecated = parseDeprecatedDirective(directive, property.name);
 						} else if (!recognizedDirectives.has(directiveName)) {
 							logger.warn?.(
 								`@${directiveName} is an unknown field directive, at ${describeLocation(directive.loc)} in ${filePath}`
 							);
 						}
+					}
+					// A client cannot stop sending the key it addresses records by. This is valid GraphQL that loaded
+					// before @deprecated was kept, so it warns instead of failing the load.
+					if (property.deprecated && property.isPrimaryKey) {
+						logger.warn?.(
+							`@deprecated is ignored on the primary key "${property.name}", at ${describeLocation(field.loc)} in ${filePath}`
+						);
+						delete property.deprecated;
 					}
 					// @embed targets a vector column and auto-indexes it with HNSW; resolved after all
 					// directives so an explicit @indexed (in any order) is honored. The target must be an

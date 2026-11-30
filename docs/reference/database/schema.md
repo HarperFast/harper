@@ -557,6 +557,28 @@ type Customer @table {
 
 `@hidden` is a metadata-visibility directive, not access control: `attribute_permissions` on roles remains the field-level data-access enforcement mechanism. To prevent a role from reading a field value, configure `attribute_permissions` as a whitelist: list every permitted field and omit the restricted field (or list it with `read: false`). Also account for the [filter side-channel on exported Resources](../users-and-roles/overview.md#filter-side-channel-for-read-restricted-attributes).
 
+### `@deprecated`
+
+<VersionBadge version="v5.5.0" />
+
+Marks a field as deprecated, so API consumers and generated clients can move off it before it is removed. This is the GraphQL specification's `@deprecated` directive, with an optional `sunset` argument added by Harper.
+
+```graphql
+type Product @table @export {
+	sku: String! @primaryKey
+	title: String
+	name: String @deprecated(reason: "renamed to title", sunset: "2027-06-01")
+	legacyCode: String @deprecated
+}
+```
+
+- `reason` - Optional. Why the field is deprecated and what to use instead.
+- `sunset` - Optional. The date after which the field may be removed, as an RFC 3339 date (`2027-06-01`) or date-time (`2027-06-01T00:00:00Z`).
+
+The field reads, writes, and indexes as before. The declaration is kept on the attribute, as `deprecated: { reason, sunset }` in `Table.attributes` and as `deprecated: true` with `deprecationReason` and `sunset` in [`Table.properties`](../resources/resource-api.md#static-properties-recordstring-jsonschemafragment), and survives restarts. The [OpenAPI document](#openapi-specification) and MCP tool schemas mark the property `deprecated: true` and append the reason and sunset to its description; the OpenAPI document also marks the field's query parameter `deprecated`.
+
+A schema fails to load if `@deprecated` appears twice on a field, has an argument other than `reason` and `sunset`, has a non-string argument, or has a `sunset` that is not a valid date. On the primary key, which clients must keep sending, `@deprecated` is ignored with a warning.
+
 ## Relationships
 
 <VersionBadge version="v4.3.0" />

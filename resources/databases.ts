@@ -811,6 +811,7 @@ const DECLARED_METADATA_FIELDS = [
 	'description',
 	'enum',
 	'authorizedRoles',
+	'deprecated',
 ];
 // A declared primary key keeps its own fields on the table's settings row.
 const PRIMARY_KEY_DECLARED_FIELDS = ['nullable', ...DECLARED_METADATA_FIELDS];

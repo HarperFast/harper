@@ -316,4 +316,103 @@ describe('GraphQL parser — metadata capture (#1095)', () => {
 			assert.deepStrictEqual(nothing.types, ['null']);
 		});
 	});
+
+	describe('@deprecated directive', () => {
+		const { projectPropertiesToAttributes, projectAttributesToProperties } = require('#src/resources/jsonSchemaTypes');
+		const attribute = (table, name) => tables[table].attributes.find((a) => a.name === name);
+
+		before(async () => {
+			await loadGQLSchema(`
+				type DeprecatedProduct @table {
+					sku: String! @primaryKey
+					"""The display name."""
+					name: String @deprecated(reason: "renamed to title")
+					title: String
+					legacyCode: String @deprecated
+					oldPrice: Int @deprecated(sunset: "2027-06-01", reason: "use priceCents")
+					clearance: Boolean @deprecated(reason: null, sunset: "2027-06-01T12:00:00Z")
+					tags: [String] @indexed @deprecated(reason: "use labels")
+				}
+			`);
+		});
+
+		it('keeps the reason on Attribute.deprecated', () => {
+			assert.deepStrictEqual(attribute('DeprecatedProduct', 'name').deprecated, { reason: 'renamed to title' });
+			assert.strictEqual(attribute('DeprecatedProduct', 'name').description, 'The display name.');
+			assert.strictEqual(attribute('DeprecatedProduct', 'title').deprecated, undefined);
+		});
+
+		it('keeps a bare @deprecated as an empty declaration', () => {
+			assert.deepStrictEqual(attribute('DeprecatedProduct', 'legacyCode').deprecated, {});
+		});
+
+		it('keeps the sunset, in a fixed key order whatever the argument order', () => {
+			const { deprecated } = attribute('DeprecatedProduct', 'oldPrice');
+			assert.deepStrictEqual(deprecated, { reason: 'use priceCents', sunset: '2027-06-01' });
+			assert.deepStrictEqual(Object.keys(deprecated), ['reason', 'sunset']);
+		});
+
+		it('accepts a null reason and a date-time sunset', () => {
+			assert.deepStrictEqual(attribute('DeprecatedProduct', 'clearance').deprecated, {
+				sunset: '2027-06-01T12:00:00Z',
+			});
+		});
+
+		it('combines with other field directives', () => {
+			const tags = attribute('DeprecatedProduct', 'tags');
+			assert.deepStrictEqual(tags.deprecated, { reason: 'use labels' });
+			assert.ok(tags.indexed);
+		});
+
+		it('projects the declaration onto Table.properties and back', () => {
+			const { properties } = tables.DeprecatedProduct;
+			assert.deepStrictEqual(properties.oldPrice, {
+				type: 'integer',
+				deprecated: true,
+				deprecationReason: 'use priceCents',
+				sunset: '2027-06-01',
+			});
+			assert.deepStrictEqual(properties.legacyCode, { type: 'string', deprecated: true });
+			assert.strictEqual(properties.title.deprecated, undefined);
+			const byName = Object.fromEntries(projectPropertiesToAttributes(properties).map((a) => [a.name, a]));
+			for (const name of ['name', 'legacyCode', 'oldPrice', 'clearance', 'tags'])
+				assert.deepStrictEqual(byName[name].deprecated, attribute('DeprecatedProduct', name).deprecated, name);
+			assert.deepStrictEqual(
+				JSON.parse(JSON.stringify(projectAttributesToProperties(Object.values(byName)))),
+				JSON.parse(JSON.stringify(properties))
+			);
+		});
+
+		it('rejects a malformed declaration', async () => {
+			const declare = (field) => loadGQLSchema(`type BadDeprecation @table { id: ID @primaryKey ${field} }`);
+			for (const [field, message] of [
+				['name: String @deprecated(since: "5.4")', /unknown argument "since"/],
+				['name: String @deprecated(reason: 5)', /expects a string literal/],
+				['name: String @deprecated(reason: "a", reason: "b")', /declares "reason" more than once/],
+				['name: String @deprecated @deprecated', /declared more than once on "name"/],
+				['name: String @deprecated(sunset: "next year")', /RFC 3339 date/],
+				['name: String @deprecated(sunset: "2027-02-30")', /RFC 3339 date/],
+				['name: String @deprecated(sunset: "2027/06/01")', /RFC 3339 date/],
+				['name: String @deprecated(sunset: "2027-06-01T12:00")', /RFC 3339 date/],
+			])
+				await assert.rejects(declare(field), (error) => error.statusCode === 400 && message.test(error.message), field);
+		});
+
+		it('reads a deprecation from a static properties declaration', () => {
+			const [plain, detailed] = projectPropertiesToAttributes({
+				plain: { type: 'string', deprecated: true },
+				detailed: { type: 'string', deprecated: true, deprecationReason: 'gone', sunset: '2027-06-01' },
+			});
+			assert.deepStrictEqual(plain.deprecated, {});
+			assert.deepStrictEqual(detailed.deprecated, { reason: 'gone', sunset: '2027-06-01' });
+			assert.strictEqual(projectPropertiesToAttributes({ live: { deprecated: false } })[0].deprecated, undefined);
+			for (const [fragment, message] of [
+				[{ deprecated: 'yes' }, /"bad\.deprecated" must be a boolean/],
+				[{ deprecated: true, deprecationReason: 5 }, /"bad\.deprecationReason" must be a string/],
+				[{ deprecated: true, sunset: 'soon' }, /"bad\.sunset" must be an RFC 3339 date/],
+				[{ sunset: '2027-06-01' }, /without deprecated: true/],
+			])
+				assert.throws(() => projectPropertiesToAttributes({ bad: fragment }), message);
+		});
+	});
 });

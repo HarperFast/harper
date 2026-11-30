@@ -5,11 +5,13 @@ import { Resource } from './Resource.ts';
 import {
 	DATA_TYPES,
 	JSON_SCHEMA_SCALAR_TYPES,
+	type AttributeDeprecation,
 	type AttributeLike,
 	type JsonSchemaFragment,
 	attributeToSchema,
 	isProgrammaticSchema,
 	isUndeclaredRequiredAttribute,
+	markDeprecated,
 	projectPropertiesToAttributes,
 	resolveAttributes,
 	resolveDeclaredType,
@@ -146,7 +148,7 @@ export function generateJsonApi(resources: Resources, serverHttpURL: string) {
 				}
 				if (entry) {
 					if (prop.description) entry.description = prop.description;
-					defProps[prop.name] = entry;
+					defProps[prop.name] = deprecatedSchema(entry, prop.deprecated);
 				}
 				if (prop.nullable === false) {
 					defRequired.push(prop.name);
@@ -223,7 +225,15 @@ export function generateJsonApi(resources: Resources, serverHttpURL: string) {
 				if (type === 'array' && attr.description && (relationship || def)) {
 					props[name].description = attr.description;
 				}
-				if (!isUndeclaredRequiredAttribute(attr)) queryParamsArray.push(new Parameter(name, 'query', props[name]));
+				if ((relationship || def) && attr.deprecated) {
+					if (attr.description && !props[name].description) props[name].description = attr.description;
+					props[name] = deprecatedSchema(props[name], attr.deprecated);
+				}
+				if (!isUndeclaredRequiredAttribute(attr)) {
+					const parameter = new Parameter(name, 'query', props[name]);
+					if (attr.deprecated) parameter.deprecated = true;
+					queryParamsArray.push(parameter);
+				}
 			}
 		}
 
@@ -609,6 +619,16 @@ function Type(type, format?) {
 			this.format = format;
 		}
 	}
+}
+
+/** OpenAPI 3.0.3 ignores the siblings of a `$ref`, so a deprecated reference is wrapped to carry them. */
+function deprecatedSchema(schema: any, deprecation: AttributeDeprecation | undefined): any {
+	if (!deprecation) return schema;
+	if (schema.$ref) {
+		const { $ref, ...siblings } = schema;
+		schema = { allOf: [{ $ref }], ...siblings };
+	}
+	return markDeprecated(schema, deprecation);
 }
 
 function Ref(ref: string) {

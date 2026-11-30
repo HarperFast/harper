@@ -64,7 +64,7 @@ function startCatalogReader() {
 const PEER_SCHEMA = `
 type PeerStamped @table(database: "${DATABASE}") {
 	id: ID! @primaryKey
-	name: String
+	name: String @deprecated(reason: "use title")
 	createdAt: String @createdTime
 	updatedAt: String @updatedTime
 	validUntil: Float @expiresAt
@@ -204,6 +204,7 @@ describe('A local schema declaration persists what it declares into the attribut
 			assert.deepStrictEqual(await warmReader.report(), {
 				primaryKeyNullable: false,
 				primaryKeyType: 'ID',
+				nameDeprecated: { reason: 'use title' },
 				createdTime: true,
 				updatedTime: true,
 				orgIndexRegistered: false,
@@ -218,6 +219,7 @@ describe('A local schema declaration persists what it declares into the attribut
 			assert.deepStrictEqual(await coldReader.report(), {
 				primaryKeyNullable: false,
 				primaryKeyType: 'ID',
+				nameDeprecated: { reason: 'use title' },
 				createdTime: true,
 				updatedTime: true,
 				orgIndexRegistered: false,
@@ -288,6 +290,42 @@ describe('A local schema declaration persists what it declares into the attribut
 				['label', 'hidden'],
 			])
 				assert.strictEqual(liveAttribute('Stamped', name)[field], undefined, `${name}.${field} is gone`);
+		});
+
+		it('keeps a deprecation added, changed or removed across a reload', async function () {
+			const declare = (directive) =>
+				loadGQLSchema(`
+				type Retiring @table(database: "${DATABASE}") {
+					id: ID @primaryKey
+					label: String @indexed ${directive}
+				}`);
+			await declare('');
+			await databases[DATABASE].Retiring.put('r1', { id: 'r1', label: 'one' });
+			await declare('@deprecated(reason: "use title", sunset: "2027-06-01")');
+			await committed('Retiring');
+			const declared = { reason: 'use title', sunset: '2027-06-01' };
+			assert.deepStrictEqual(catalogRow('Retiring', 'label').deprecated, declared);
+			resetDatabases();
+			assert.deepStrictEqual(liveAttribute('Retiring', 'label').deprecated, declared);
+			assert.deepStrictEqual(await searchIds(databases[DATABASE].Retiring, 'label', 'one'), ['r1']);
+			const schemaVersion = databases[DATABASE].Retiring.schemaVersion;
+			await declare('@deprecated(sunset: "2027-06-01", reason: "use title")');
+			assert.strictEqual(
+				databases[DATABASE].Retiring.schemaVersion,
+				schemaVersion,
+				'reordered arguments change nothing'
+			);
+
+			await declare('@deprecated');
+			await committed('Retiring');
+			resetDatabases();
+			assert.deepStrictEqual(liveAttribute('Retiring', 'label').deprecated, {});
+
+			await declare('');
+			await committed('Retiring');
+			resetDatabases();
+			assert.strictEqual(liveAttribute('Retiring', 'label').deprecated, undefined);
+			assert.deepStrictEqual(await searchIds(databases[DATABASE].Retiring, 'label', 'one'), ['r1']);
 		});
 
 		it("keeps the primary key's declared fields beside the table settings", async function () {

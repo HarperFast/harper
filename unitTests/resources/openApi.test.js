@@ -219,6 +219,102 @@ describe('test openApi module', () => {
 		});
 	});
 
+	describe('deprecated attributes', () => {
+		const ownerType = {
+			type: 'Owner',
+			attributes: [
+				{ type: 'String', name: 'id', nullable: false },
+				{ type: 'String', name: 'nickname', deprecated: { reason: 'use displayName' } },
+				{ type: 'Address', name: 'address', properties: [], deprecated: {} },
+			],
+		};
+		const addressType = { type: 'Address', attributes: [{ type: 'String', name: 'street' }] };
+		ownerType.attributes[2].definition = addressType;
+
+		function build(attributes) {
+			resources.allTypes.set('Owner', ownerType);
+			resources.allTypes.set('Address', addressType);
+			resources.get('Dog').Resource.attributes.push(...attributes);
+			return JSON.parse(JSON.stringify(generateJsonApi(resources, serverURL)));
+		}
+
+		it('marks the property deprecated and appends the reason and sunset to its description', () => {
+			const api = build([
+				{
+					type: 'String',
+					name: 'nick',
+					description: "The dog's old name.",
+					deprecated: { reason: 'renamed to name', sunset: '2027-06-01' },
+				},
+				{ type: 'Int', name: 'legacyCode', deprecated: {} },
+				{ type: 'String', name: 'note', deprecated: { reason: 'unused' } },
+			]);
+			const { properties } = api.components.schemas.Dog;
+			assert.deepStrictEqual(properties.nick, {
+				type: 'string',
+				description: "The dog's old name.\n\nDeprecated (sunset 2027-06-01): renamed to name",
+				deprecated: true,
+			});
+			assert.deepStrictEqual(properties.legacyCode, { type: 'integer', format: 'Int', deprecated: true });
+			assert.deepStrictEqual(properties.note, { type: 'string', description: 'Deprecated: unused', deprecated: true });
+			assert.strictEqual(properties.name.deprecated, undefined);
+		});
+
+		it('marks the query parameter for a deprecated property deprecated', () => {
+			const api = build([{ type: 'String', name: 'nick', deprecated: { reason: 'renamed to name' } }]);
+			const parameters = api.paths['/Dog/'].get.parameters;
+			assert.strictEqual(parameters.find((parameter) => parameter.name === 'nick').deprecated, true);
+			assert.strictEqual(parameters.find((parameter) => parameter.name === 'name').deprecated, undefined);
+		});
+
+		it('wraps a deprecated reference in allOf, since OpenAPI 3.0 ignores the siblings of a $ref', () => {
+			const api = build([
+				{
+					type: 'Owner',
+					name: 'owner',
+					definition: ownerType,
+					relationship: { from: 'ownerId' },
+					description: 'Who owns the dog.',
+					deprecated: { reason: 'use owners' },
+				},
+				{
+					type: 'array',
+					name: 'formerOwners',
+					elements: { type: 'Owner', definition: ownerType },
+					relationship: { to: 'dogId' },
+					deprecated: { sunset: '2027-06-01' },
+				},
+			]);
+			const { properties } = api.components.schemas.Dog;
+			assert.deepStrictEqual(properties.owner, {
+				allOf: [{ $ref: '#/components/schemas/Owner' }],
+				description: 'Who owns the dog.\n\nDeprecated: use owners',
+				deprecated: true,
+			});
+			assert.deepStrictEqual(properties.formerOwners, {
+				type: 'array',
+				items: { $ref: '#/components/schemas/Owner' },
+				description: 'Deprecated (sunset 2027-06-01)',
+				deprecated: true,
+			});
+		});
+
+		it('marks deprecated properties of a nested type', () => {
+			const api = build([{ type: 'Owner', name: 'owner', definition: ownerType, relationship: { from: 'ownerId' } }]);
+			const { properties } = api.components.schemas.Owner;
+			assert.deepStrictEqual(properties.nickname, {
+				type: 'string',
+				description: 'Deprecated: use displayName',
+				deprecated: true,
+			});
+			assert.deepStrictEqual(properties.address, {
+				allOf: [{ $ref: '#/components/schemas/Address' }],
+				deprecated: true,
+			});
+			assert.strictEqual(properties.id.deprecated, undefined);
+		});
+	});
+
 	describe('parameterised routes', () => {
 		it('emits a parameterised route as a templated path with path parameters', () => {
 			const paramResources = new Resources();
@@ -549,6 +645,7 @@ describe('openApi — declared dialect compliance (3.0.3)', () => {
 			secret: { type: 'string', hidden: true },
 			when: { type: 'Date', format: 'date-time' },
 			bytes: { type: 'Bytes' },
+			retired: { type: 'string', deprecated: true, deprecationReason: 'use kind', sunset: '2027-06-01' },
 		};
 		Widget.prototype.get = function () {};
 		// A request-contract resource alongside the table-shaped one: its schemas are author-written
@@ -571,6 +668,7 @@ describe('openApi — declared dialect compliance (3.0.3)', () => {
 						nothing: { type: 'null' },
 						emptyRequired: { type: 'object', properties: { value: { type: 'string' } }, required: [] },
 						status: { type: 'string', enum: ['a', 'b'], nullable: true },
+						retired: { type: 'string', deprecated: true, deprecationReason: 'use kind' },
 					},
 					required: ['kind'],
 				},
@@ -619,7 +717,14 @@ describe('openApi — declared dialect compliance (3.0.3)', () => {
 	it('never leaks a Harper directive into the emitted document', () => {
 		// `hidden`/`primaryKey`/the timestamp flags drive Harper behavior; they are not schema vocabulary
 		// and a consumer parsing this document has no meaning for them.
-		const DIRECTIVES = ['hidden', 'primaryKey', 'assignCreatedTime', 'assignUpdatedTime'];
+		const DIRECTIVES = [
+			'hidden',
+			'primaryKey',
+			'assignCreatedTime',
+			'assignUpdatedTime',
+			'deprecationReason',
+			'sunset',
+		];
 		const offenders = [];
 		walk(buildDocument(), (node, path) => {
 			for (const key of DIRECTIVES) if (Object.hasOwn(node, key)) offenders.push(`${path}.${key}`);
@@ -662,11 +767,26 @@ describe('openApi — declared dialect compliance (3.0.3)', () => {
 		expect(body.properties.nothing).to.deep.equal({ nullable: true, enum: [null] });
 		expect(body.properties.emptyRequired).to.not.have.property('required');
 		expect(body.properties.status.enum, 'nullable enum admits null').to.deep.equal(['a', 'b', null]);
+		expect(body.properties.retired).to.deep.equal({
+			type: 'string',
+			description: 'Deprecated: use kind',
+			deprecated: true,
+		});
 	});
 
 	it('emits the properties under test (guards the walk assertions against an empty document)', () => {
 		const props = buildDocument().components.schemas.Widget.properties;
-		for (const key of ['kind', 'nothing', 'maybe', 'nested', 'list', 'nullableEnum', 'nullableConst', 'when']) {
+		for (const key of [
+			'kind',
+			'nothing',
+			'maybe',
+			'nested',
+			'list',
+			'nullableEnum',
+			'nullableConst',
+			'when',
+			'retired',
+		]) {
 			expect(props, `fixture property ${key} missing — walk assertions would pass vacuously`).to.have.property(key);
 		}
 	});

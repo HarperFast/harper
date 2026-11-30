@@ -45,6 +45,30 @@ export interface JsonSchemaFragment {
 	anyOf?: JsonSchemaFragment[];
 	/** Binary encoding of a string-typed value. Emitted on the MCP surface only — not a 3.0.3 keyword. */
 	contentEncoding?: string;
+	deprecated?: boolean;
+	/** Harper metadata beside `deprecated: true`; consumer surfaces fold it into `description`. */
+	deprecationReason?: string;
+	/** Harper metadata beside `deprecated: true`: an RFC 3339 date or date-time. */
+	sunset?: string;
+}
+
+/** A field's `@deprecated` declaration. Metadata only: reads, writes and indexing are unchanged. */
+export interface AttributeDeprecation {
+	reason?: string;
+	/** An RFC 3339 full-date (`2027-06-01`) or date-time, as declared. */
+	sunset?: string;
+}
+
+const SUNSET_PATTERN = /^(\d{4})-(\d{2})-(\d{2})(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))?$/;
+
+export function isSunsetDate(value: unknown): value is string {
+	if (typeof value !== 'string') return false;
+	const match = SUNSET_PATTERN.exec(value);
+	if (!match || Number.isNaN(Date.parse(value))) return false;
+	// Date.parse rolls an impossible day such as 2027-02-30 over into the next month instead of rejecting it
+	const [, year, month, day] = match.map(Number);
+	const date = new Date(Date.UTC(year, month - 1, day));
+	return date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
 }
 
 /**
@@ -109,6 +133,7 @@ export interface AttributeLike {
 	relationship?: unknown;
 	relationshipReference?: { database?: string; table?: string };
 	definition?: unknown;
+	deprecated?: AttributeDeprecation;
 }
 
 /**
@@ -149,6 +174,11 @@ export function attributeToFragment(attr: AttributeLike): JsonSchemaFragment {
 	if (attr.assignUpdatedTime) fragment.assignUpdatedTime = true;
 	if (attr.hidden) fragment.hidden = true;
 	if (attr.nullable && !attr.types?.includes('null')) fragment.nullable = true;
+	if (attr.deprecated) {
+		fragment.deprecated = true;
+		if (attr.deprecated.reason !== undefined) fragment.deprecationReason = attr.deprecated.reason;
+		if (attr.deprecated.sunset !== undefined) fragment.sunset = attr.deprecated.sunset;
+	}
 	// NOTE: enum/format/const are deliberately NOT emitted here. This projector feeds the canonical,
 	// front-end-neutral `Table.properties` Record, where a code-first `types.enum` column must stay
 	// identical to its GraphQL `String` equivalent (types.enum is advisory — see defineTable.ts). The
@@ -302,10 +332,31 @@ function fragmentToAttribute(
 		if (fragment.nullable !== undefined) attr.nullable = fragment.nullable;
 		if (normalizedEnum) attr.enum = [...normalizedEnum.values()];
 		if (fragment.format) attr.format = fragment.format;
+		const deprecation = fragmentDeprecation(name, fragment);
+		if (deprecation) attr.deprecated = deprecation;
 		return attr;
 	} finally {
 		ancestors.delete(fragment);
 	}
+}
+
+function fragmentDeprecation(name: string, fragment: JsonSchemaFragment): AttributeDeprecation | undefined {
+	const { deprecated, deprecationReason, sunset } = fragment;
+	if (deprecated !== undefined && typeof deprecated !== 'boolean')
+		throw new TypeError(`Schema property "${name}.deprecated" must be a boolean`);
+	if (deprecationReason !== undefined && typeof deprecationReason !== 'string')
+		throw new TypeError(`Schema property "${name}.deprecationReason" must be a string`);
+	if (sunset !== undefined && !isSunsetDate(sunset))
+		throw new TypeError(`Schema property "${name}.sunset" must be an RFC 3339 date or date-time`);
+	if (!deprecated) {
+		if (deprecationReason !== undefined || sunset !== undefined)
+			throw new TypeError(`Schema property "${name}" declares a deprecation reason or sunset without deprecated: true`);
+		return undefined;
+	}
+	const deprecation: AttributeDeprecation = {};
+	if (deprecationReason !== undefined) deprecation.reason = deprecationReason;
+	if (sunset !== undefined) deprecation.sunset = sunset;
+	return deprecation;
 }
 
 /**
@@ -482,13 +533,19 @@ function emitAttributeSchema(
 			const targetType = attr.type === 'array' ? attr.elements?.type : attr.type;
 			const label = [target?.database, target?.table ?? targetType].filter(Boolean).join('.');
 			if (attr.type === 'array') {
-				return {
-					type: 'array',
-					items: {},
-					...(attr.description || label ? { description: attr.description || `Reference to ${label}.` } : {}),
-				};
+				return markDeprecated(
+					{
+						type: 'array',
+						items: {},
+						...(attr.description || label ? { description: attr.description || `Reference to ${label}.` } : {}),
+					},
+					attr.deprecated
+				);
 			}
-			return attr.description || label ? { description: attr.description || `Reference to ${label}.` } : {};
+			return markDeprecated(
+				attr.description || label ? { description: attr.description || `Reference to ${label}.` } : {},
+				attr.deprecated
+			);
 		}
 		// `ignoreHidden` applies to this attribute only — a hidden sub-property of a surfaced primary key
 		// is still a hidden field and stays suppressed.
@@ -639,10 +696,27 @@ function emitAttributeSchema(
 		}
 		// `hidden` / `primaryKey` / `assignCreatedTime` / `assignUpdatedTime` are Harper directives, not
 		// schema vocabulary — they never belong in an emitted document.
-		return fragment;
+		return markDeprecated(fragment, attr.deprecated);
 	} finally {
 		ancestors.delete(attr);
 	}
+}
+
+/**
+ * Mark an emitted schema `deprecated` (a JSON Schema and OpenAPI 3.0 keyword) and append the reason and
+ * sunset to its description, which neither vocabulary has a keyword for.
+ */
+export function markDeprecated(
+	fragment: JsonSchemaFragment,
+	deprecation: AttributeDeprecation | undefined
+): JsonSchemaFragment {
+	if (!deprecation) return fragment;
+	fragment.deprecated = true;
+	if (deprecation.reason || deprecation.sunset) {
+		const note = `Deprecated${deprecation.sunset ? ` (sunset ${deprecation.sunset})` : ''}${deprecation.reason ? `: ${deprecation.reason}` : ''}`;
+		fragment.description = fragment.description ? `${fragment.description}\n\n${note}` : note;
+	}
+	return fragment;
 }
 
 function applyNullability(fragment: JsonSchemaFragment, dialect: SchemaDialect): void {
