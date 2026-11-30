@@ -110,7 +110,13 @@ export function listReplicationPeers({ routesOnly = false }: { routesOnly?: bool
 	const routes = envGet(CONFIG_PARAMS.REPLICATION_ROUTES);
 	if (Array.isArray(routes)) {
 		for (const route of routes) {
-			const label = typeof route === 'string' ? route : (route?.hostname ?? route?.host ?? route?.url);
+			const host = route?.hostname ?? route?.host;
+			const label =
+				typeof route === 'string'
+					? route
+					: host != null && route.port != null && !String(host).includes(':')
+						? `${host}:${route.port}`
+						: (host ?? route?.url);
 			if (label == null) peers.push('a configured route');
 			else if (!peerAliases(String(label)).some((alias) => known.has(alias))) {
 				addAliases(String(label));
@@ -121,11 +127,10 @@ export function listReplicationPeers({ routesOnly = false }: { routesOnly?: bool
 	return peers;
 }
 
-/** A node row or route can name the same peer by its key, a URL, or `host:port`. */
+/** A node row or route names a peer by its key or by its URL's `host[:port]`; co-located peers differ by port. */
 function peerAliases(label: string): string[] {
 	try {
-		const url = new URL(label.includes('//') ? label : `ws://${label}`);
-		return [label, url.hostname, url.host];
+		return [label, new URL(label.includes('//') ? label : `ws://${label}`).host];
 	} catch {
 		return [label];
 	}

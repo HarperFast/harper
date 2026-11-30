@@ -249,14 +249,17 @@ describe('MQTT will replay at startup', function () {
 				host,
 				host,
 				'wss://will-url-peer.example:9933',
+				'will-url-peer.example:9933',
 				{ hostname: 'will-url-peer.example', port: 9933 },
+				'will-url-peer.example:19933',
 				'second-peer',
 				'second-peer',
 			]);
 			const peers = listReplicationPeers();
 			assert.deepStrictEqual(
 				peers.filter((peer) => peer.includes('will-') || peer.includes('second-peer')).sort(),
-				['route second-peer', name, urlNode].sort()
+				['route second-peer', 'route will-url-peer.example:19933', name, urlNode].sort(),
+				'a peer on another port of the same host is its own peer'
 			);
 		} finally {
 			await nodes.delete(name);

@@ -1155,10 +1155,10 @@ async function publishShutdownWill(
 		await publishStoredWill(will, will.data, contextFor(confirmations));
 	} catch (error) {
 		// Only the peers' acknowledgement failed: the will is already published here.
-		if (error?.replicationUnconfirmed) return warn('MQTT will published without replication confirmation', error);
+		if (error?.replicationUnconfirmed) return warn('MQTT will published without replication confirmation');
 		// Replication refuses, before committing, a count above the peers that hold this topic's records.
 		if (!confirmations || error?.statusCode !== 400 || signal?.aborted) throw error;
-		warn('Publishing an MQTT will without replication confirmation', error);
+		warn('Replication refused to confirm an MQTT will; publishing it unconfirmed');
 		await publishStoredWill(will, will.data, contextFor(0));
 	}
 }
