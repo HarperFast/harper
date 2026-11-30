@@ -466,6 +466,10 @@ describe('Concurrent source misses on one key', function () {
 			assert.equal(sourceCalls, 2);
 			assert.equal(first.reason.statusCode, 403);
 			assert.notEqual(first.reason, second.reason);
+			assert.equal(
+				first.reason.message,
+				'origin answered 403 while resolving record nested-private for SourceFillCoalescingTable'
+			);
 		} finally {
 			OuterTable.primaryStore.tryLock = outerTryLock;
 		}
