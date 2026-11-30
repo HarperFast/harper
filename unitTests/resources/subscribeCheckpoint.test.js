@@ -539,6 +539,7 @@ describe('Per-origin subscription checkpoints (harper-pro#922 items 3–4)', fun
 				// more rows than the queue's high-water mark, so the re-send waits for its consumer
 				await backfill(T, 300);
 				await T.writeReloadMarker();
+				const firstMarkerKey = lastMarkerKey(T);
 				await waitFor(() => subscription.queue?.length > 100);
 				// a second marker while the first re-send waits re-arms it
 				await T.writeReloadMarker();
@@ -572,7 +573,7 @@ describe('Per-origin subscription checkpoints (harper-pro#922 items 3–4)', fun
 				await sleep(1500);
 				take();
 				assert.deepStrictEqual(
-					taken.slice(takenBeforeReload).filter((event) => event.type === 'checkpoint'),
+					taken.slice(takenBeforeReload).filter((event) => event.checkpoint),
 					[]
 				);
 				assert.strictEqual(subscription.checkpoint(), undefined);
@@ -580,10 +581,10 @@ describe('Per-origin subscription checkpoints (harper-pro#922 items 3–4)', fun
 				assert.deepStrictEqual(
 					frames
 						.slice(takenBeforeReload)
-						.filter((frame) => frame.data?.localTime !== undefined)
+						.filter((frame) => frame.id !== undefined && (frame.event || frame.data?.localTime !== undefined))
 						.map((frame) => frame.id),
-					[String(markerKey)],
-					'the log key the client held moves to the newest marker, and none follows it'
+					[String(firstMarkerKey), String(markerKey)],
+					'each marker moves the log key the client holds to its own, and no position follows'
 				);
 
 				const refused = collector();

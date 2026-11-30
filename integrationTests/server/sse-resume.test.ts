@@ -104,8 +104,9 @@ suite(
 			ok(response.ok, `PUT ${id} answered ${response.status}`);
 		}
 
-		const frameOf = (stream: Stream, value: string) =>
-			stream.frames().find((frame) => frame.data && !frame.event && JSON.parse(frame.data).value?.value === value);
+		const frameValue = (frame: Record<string, string>) =>
+			frame.data && !frame.event ? JSON.parse(frame.data).value?.value : undefined;
+		const frameOf = (stream: Stream, value: string) => stream.frames().find((frame) => frameValue(frame) === value);
 
 		before(async () => {
 			await setupHarperWithFixture(ctx, FIXTURE_PATH, { config: { threads: { count: 1 } }, env: {} });
@@ -208,11 +209,14 @@ suite(
 				'the copied rows and a later write'
 			);
 			ok(!stream.frames().some((frame) => frame.event === 'harper-error'), 'the stream stays open');
-			const positions = stream
-				.frames()
-				.slice(framesBeforeCopy)
-				.filter((frame) => frame.id !== undefined && frame.event !== 'harper-checkpoint');
-			ok(positions.length <= 1, 'at most the move to the copy, and no log position after it');
+			const all = stream.frames();
+			const firstCopied = all.findIndex(
+				(frame, index) => index >= framesBeforeCopy && copied.includes(frameValue(frame))
+			);
+			// what the client holds when the re-sent records start: a token, or its log position moved to the copy's own
+			const held = all.slice(0, firstCopied).findLast((frame) => frame.id !== undefined)!;
+			ok(TOKEN_ID.test(held.id) || held.event === 'harper-checkpoint', `held ${JSON.stringify(held)}`);
+			ok(!all.slice(firstCopied).some((frame) => frame.id !== undefined), 'no position after the copy');
 			const afterCopy = stream.lastEventId()!;
 			// superseded, so a replay from its position acts on the copy's marker first
 			await put('before-copy');

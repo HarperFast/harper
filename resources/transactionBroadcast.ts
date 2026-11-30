@@ -439,8 +439,6 @@ class Subscription extends IterableEventQueue {
 	declare reportsProgress?: boolean;
 	declare registeredThrough?: number;
 	declare unresumableThrough?: number;
-	/** The key of the newest reload marker re-sent to an in-band consumer (`RESENDS_RELOAD_IN_BAND`). */
-	declare reloadedAt?: number;
 	/**
 	 * With no `registeredThrough`: an exclusive start that skips no local key reserved (LMDB: committed) when it
 	 * registered or later.

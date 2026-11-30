@@ -941,6 +941,7 @@ const RELOAD_REFUSAL =
  * subscription issues no position after it.
  */
 export const RESENDS_RELOAD_IN_BAND = Symbol('resendsReloadInBand');
+const RESEND_FAILURE = 'The current records could not be sent again after a bulk reload; resubscribe to resynchronize';
 const UNREADABLE_LOG_REFUSAL =
 	'Part of the transaction log after this resume position could not be read; resubscribe to resynchronize';
 const ID_ALLOCATION_KEY = Symbol.for('id_allocation');
@@ -2255,12 +2256,14 @@ function fenceReload(state: SubscriberState, markerKey: number) {
 	if (!state.resendsReloadInBand) return;
 	const { subscription } = state;
 	subscription.unresumableThrough = Infinity;
-	if (!(subscription.reloadedAt >= markerKey)) subscription.reloadedAt = markerKey;
 	const progress: ProgressState | undefined = subscription.progressState;
 	if (progress) {
 		progress.unresumableThrough = Infinity;
 		progress.emitCheckpoint = undefined;
+		subscription.send = progress.queueSend;
 	}
+	// the position the consumer holds can be past the marker (another node's clock runs ahead of this one's)
+	subscription.send({ type: 'checkpoint', reloadedAt: markerKey });
 }
 
 function failSubscription(subscription: any, error: any) {
@@ -10642,7 +10645,12 @@ export function makeTable(options): TableResourceClass {
 				reloadResnapshotPending: false,
 				reloadPending: false,
 				reportingProgress: false,
-				resendsReloadInBand: (request as any)[RESENDS_RELOAD_IN_BAND] === true,
+				// a record's re-send cannot report that the copy removed it, and a string prefix's reads none of its
+				// string-path descendants (harper#3481), so those still end at a reload
+				resendsReloadInBand:
+					(request as any)[RESENDS_RELOAD_IN_BAND] === true &&
+					(request.isCollection ?? thisId == null) &&
+					typeof thisId !== 'string',
 			};
 			const { getFullRecord, includeSuperseded } = state;
 			const resnapshotsReload = !request.rawEvents && databaseName !== 'system';
@@ -13563,6 +13571,11 @@ export function makeTable(options): TableResourceClass {
 				if (!(await sendCurrentScope(state))) return;
 			}
 		} catch (error) {
+			if (state.resendsReloadInBand) {
+				// an event stream sends its client what the subscription closes with, and a fault's message is the server's
+				logger.error?.(`Error re-sending ${tableName} after a reload:`, error);
+				error = new ServerError(RESEND_FAILURE);
+			}
 			// left open, it would stay past rows it never received
 			failSubscription(subscription, error);
 		} finally {

@@ -15,8 +15,6 @@ export interface EventStreamCursor {
 	 * which has no generation. Undefined when RocksDB has no generation to name, so no log key is issued.
 	 */
 	logKeyScope: string | undefined;
-	/** The subscription's `reloadedAt` the client's id was last moved to. */
-	reloadedAt?: number;
 }
 
 export const EVENT_STREAM_CURSOR = Symbol('event-stream-cursor');
@@ -69,6 +67,13 @@ export function tableEventSerializer(
 	let verified = subscription.resumeVerified === undefined;
 	subscription.resumeVerified?.then((resumeVerified: boolean) => (verified = resumeVerified));
 	return (message) => {
+		if (message?.type === 'checkpoint' && message.reloadedAt !== undefined) {
+			// A reload reached the stream. A log key the client holds can be past the marker, so a resume from it
+			// would skip the records sent again; it moves to the marker's own, which a resume refuses. A token
+			// issued before the marker certifies a floor below it, so a resume from that is refused already.
+			if (cursor.holdsToken || cursor.logKeyScope === undefined) return ':\n\n';
+			return serialize({ event: CHECKPOINT_EVENT, data: {}, id: message.reloadedAt + cursor.logKeyScope });
+		}
 		if (message?.type === 'checkpoint' && message.checkpoint) {
 			const id = encodeCheckpointId(message.checkpoint);
 			// too long to come back in a request header, so the client keeps the id it has
@@ -79,15 +84,8 @@ export function tableEventSerializer(
 			return frame;
 		}
 		const key = message?.localTime;
-		if (typeof key !== 'number' || cursor.holdsToken || cursor.logKeyScope === undefined) return serialize(message);
-		// A reload reached the stream. The log key the client holds can be past the marker (another node's clock
-		// runs ahead of this one's), so a resume from it would skip the rows being re-sent: it moves to the marker.
-		const reloadedAt = subscription.reloadedAt;
-		if (reloadedAt !== cursor.reloadedAt) {
-			cursor.reloadedAt = reloadedAt;
-			return serialize({ data: message, id: reloadedAt + cursor.logKeyScope });
-		}
-		if (message.fromScan || !verified) return serialize(message);
+		if (typeof key !== 'number' || message.fromScan || cursor.holdsToken || !verified) return serialize(message);
+		if (cursor.logKeyScope === undefined) return serialize(message);
 		// a write that took its key before a reload marker and committed after it: a replay from it reads the marker
 		if (key <= subscription.unresumableThrough) return serialize(message);
 		// the event may be shared with other subscribers, so the id goes on an envelope

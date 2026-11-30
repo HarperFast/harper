@@ -435,27 +435,19 @@ describe('Table event stream resume (harper#515)', function () {
 			assert.strictEqual(cursor.holdsToken, true);
 			assert.strictEqual(serializeEvent(event), serialize(event));
 		});
-		it('moves the log key a client holds to a reload marker the stream re-sends, even one below it', () => {
-			const subscription = { unresumableThrough: 0 };
-			const serializeEvent = tableEventSerializer(subscription, { holdsToken: false, logKeyScope: '@g' }, serialize);
+		it('moves the log key a client holds to a reload marker, even one below it', () => {
+			const serializeEvent = tableEventSerializer({}, { holdsToken: false, logKeyScope: '@g' }, serialize);
 			// a write another node keyed ahead of this node's clock
 			const ahead = { id: 'a', localTime: 9, value: {} };
 			assert.strictEqual(serializeEvent(ahead), serialize({ data: ahead, id: '9@g' }));
-			// what fenceReload leaves for a marker keyed below it
-			subscription.unresumableThrough = Infinity;
-			subscription.reloadedAt = 7;
-			const resent = { id: 'b', localTime: 3, value: {}, fromScan: true };
-			assert.strictEqual(serializeEvent(resent), serialize({ data: resent, id: '7@g' }));
-			const live = { id: 'c', localTime: 10, value: {} };
-			assert.strictEqual(serializeEvent(live), serialize(live));
-			subscription.reloadedAt = 8;
-			assert.strictEqual(serializeEvent(live), serialize({ data: live, id: '8@g' }));
+			assert.strictEqual(
+				serializeEvent({ type: 'checkpoint', reloadedAt: 7 }),
+				serialize({ event: 'harper-checkpoint', data: {}, id: '7@g' })
+			);
 		});
 		it('leaves a token the client holds in place at a reload, since a resume from it reads the marker', () => {
-			const subscription = { unresumableThrough: Infinity, reloadedAt: 7 };
-			const serializeEvent = tableEventSerializer(subscription, { holdsToken: true, logKeyScope: '@g' }, serialize);
-			const event = { id: 'a', localTime: 9, value: {}, fromScan: true };
-			assert.strictEqual(serializeEvent(event), serialize(event));
+			const serializeEvent = tableEventSerializer({}, { holdsToken: true, logKeyScope: '@g' }, serialize);
+			assert.strictEqual(serializeEvent({ type: 'checkpoint', reloadedAt: 7 }), ':\n\n');
 		});
 		it('issues no log key where the engine has generations and this database has none to name', () => {
 			const serializeEvent = tableEventSerializer({}, { holdsToken: false, logKeyScope: undefined }, serialize);
@@ -651,11 +643,9 @@ describe('Table event stream resume (harper#515)', function () {
 			);
 			const atMarker = markerKey + beforeCopy.slice(beforeCopy.indexOf('@'));
 			assert.deepStrictEqual(
-				sinceCopy
-					.filter((frame) => frame.id !== undefined && frame.event !== 'harper-checkpoint')
-					.map((frame) => frame.id),
-				[atMarker],
-				'the client is moved to the marker, and given no log position after it'
+				sinceCopy.filter((frame) => frame.id !== undefined).map((frame) => [frame.event, frame.id]),
+				[['harper-checkpoint', atMarker]],
+				'the client is moved to the marker, and given no position after it'
 			);
 			for (const id of [beforeCopy, atMarker]) {
 				const refused = await connect(request, url, id);
@@ -667,7 +657,7 @@ describe('Table event stream resume (harper#515)', function () {
 			assert.ok(certify(T) > markerKey);
 			await sleep(1500); // longer than the checkpoint interval: a non-event
 			assert.deepStrictEqual(
-				stream.frames.slice(copiedFrom).filter((frame) => frame.event === 'harper-checkpoint'),
+				stream.frames.slice(copiedFrom).filter((frame) => TOKEN_ID.test(frame.id ?? '')),
 				[]
 			);
 		});
