@@ -851,8 +851,9 @@ export function passesTargetToDeployAction(content: string, name: string): boole
 	const variable = new RegExp(String.raw`^\s*vars\s*(?:\.\s*${name}|\[\s*(['"])${name}\1\s*\])\s*$`, 'i');
 	const envEntry = /^\s*env\s*(?:\.\s*([A-Za-z_][\w-]*)|\[\s*(['"])([^'"]+)\2\s*\])\s*$/;
 	const passes = (value: unknown, scopes: any[], depth: number): boolean => {
-		const expression = typeof value === 'string' ? /^\s*\$\{\{([\s\S]*?)\}\}\s*$/.exec(value)?.[1] : undefined;
-		if (expression === undefined) return false;
+		const whole = typeof value === 'string' ? /^\s*\$\{\{([\s\S]*?)\}\}\s*$/.exec(value)?.[1] : undefined;
+		if (whole === undefined) return false;
+		const expression = withoutEnclosingParentheses(whole);
 		if (variable.test(expression)) return true;
 		const entry = envEntry.exec(expression);
 		const key = entry?.[1] ?? entry?.[3];
