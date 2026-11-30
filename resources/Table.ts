@@ -2420,7 +2420,7 @@ export function makeTable(options): TableResourceClass {
 	let sourceLoad: any; // if a source has a load function (replicator), record it here
 	let hasSourceGet: any;
 	let sourceFills: Map<unknown, SourceFill> | undefined;
-	// keyed by source object: sibling subclasses can each register their own, and classes sharing one object share its timeout
+	// keyed by source object, as fills are: classes registering one object share its fills, so they share its timeout
 	const sourceTimeouts = new WeakMap<object, number>();
 	let primaryKeyAttribute: Attribute | undefined;
 	let lastEvictionCompletion: Promise<void> = Promise.resolve();
