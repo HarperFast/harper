@@ -1852,25 +1852,35 @@ describe('Vector search by sort text on an @embed attribute', () => {
 			await assertClosed(seen);
 		});
 
-		it('closes both when it answers a HEAD in a format whose body is not a stream', async () => {
-			const { contentTypes } = require('#src/server/serverHelpers/contentTypes');
-			const type = 'application/x-sort-text-rows';
-			contentTypes.set(type, {
-				serializeStream: (rows) => ({
-					async *[Symbol.asyncIterator]() {
-						for await (const row of rows) yield JSON.stringify(row);
-					},
-				}),
+		for (const [ending, method, end] of [
+			['it answers a HEAD', 'HEAD', (response) => assert.equal(response.status ?? 200, 200)],
+			[
+				'its client disconnects after the first row',
+				'GET',
+				async (response) => {
+					await response.body[Symbol.asyncIterator]().next();
+					response.body.destroy();
+				},
+			],
+		])
+			it(`closes both when ${ending} in a format whose body is not a stream`, async () => {
+				const { contentTypes } = require('#src/server/serverHelpers/contentTypes');
+				const type = 'application/x-sort-text-rows';
+				contentTypes.set(type, {
+					serializeStream: (rows) => ({
+						async *[Symbol.asyncIterator]() {
+							for await (const row of rows) yield JSON.stringify(row);
+						},
+					}),
+				});
+				try {
+					const { seen, request } = concatenating();
+					await end(await request(method, '/SortTextEmbedDoc/', undefined, { accept: type }));
+					await assertClosed(seen);
+				} finally {
+					contentTypes.delete(type);
+				}
 			});
-			try {
-				const { seen, request } = concatenating();
-				const response = await request('HEAD', '/SortTextEmbedDoc/', undefined, { accept: type });
-				assert.equal(response.status ?? 200, 200);
-				await assertClosed(seen);
-			} finally {
-				contentTypes.delete(type);
-			}
-		});
 
 		it('closes both when its client disconnects after the first chunk', async () => {
 			const { seen, request } = concatenating();
