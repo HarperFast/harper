@@ -14204,11 +14204,12 @@ export function makeTable(options): TableResourceClass {
 			(target as any)[AUTHORIZATION_SELECT] = true;
 			if (attribute_permissions?.length > 0) {
 				const previous = (target as any)[ATTRIBUTE_PERMISSION_SELECT];
-				(target as any)[ATTRIBUTE_PERMISSION_SELECT] = Array.isArray(previous)
-					? attribute_permissions.filter((attribute) =>
-							previous.some((allowed) => allowed.read && allowed.attribute_name === attribute.attribute_name)
-						)
-					: true;
+				if (Array.isArray(previous)) {
+					const readable = attributesAsObject(previous, 'read');
+					(target as any)[ATTRIBUTE_PERMISSION_SELECT] = attribute_permissions.filter(
+						(attribute) => readable[attribute.attribute_name]
+					);
+				} else (target as any)[ATTRIBUTE_PERMISSION_SELECT] = true;
 			}
 			return true;
 		} else {
