@@ -445,9 +445,10 @@ const EVICTION_BATCH_SIZE = 100;
 const COMMITTED_READ = { uncachedRead: true };
 const UNRESOLVED = Symbol('unresolved');
 const DROPPED_SOURCE_CALL = Symbol('droppedSourceCall');
-// failures a fill did not share because its source context was opted out of the cache, so a fill whose source read
-// that table does not share them either
-const unsharedFailures = new WeakSet<object>();
+// when a fill whose source context was opted out of the cache failed with each error, so a fill that was already
+// running then (one whose source read that table) does not share it either, while a source's reused error is
+// shared again by later fills
+const unsharedFailures = new WeakMap<object, number>();
 const STALE_IF_ERROR_STATUSES = new Set([500, 502, 503, 504]);
 // Cap on eviction-batch commits in flight at once, so commit I/O overlaps scan/staging without
 // letting an unbounded number of open transactions (and their snapshots) accumulate.
@@ -15689,8 +15690,8 @@ export function makeTable(options): TableResourceClass {
 						appendErrorContext(error, ` while resolving record ${id} for ${tableName}`);
 						// Not a thrown Response: REST serves it as the response, reading its body once and merging into its headers.
 						if (utilTypes.isNativeError(error)) {
-							if (issuanceFailed || sourceContext.noCacheStore) unsharedFailures.add(error);
-							else if (TableResource.getResource !== unavailableResource && !unsharedFailures.has(error))
+							if (issuanceFailed || sourceContext.noCacheStore) unsharedFailures.set(error, performance.now());
+							else if (TableResource.getResource !== unavailableResource && !(unsharedFailures.get(error) >= start))
 								fill.failure = error;
 						}
 						const stale = staleOnError(error, context, id, existingRecord, existingVersion, existingIdentityRefs);
