@@ -827,6 +827,7 @@ jobs:
 				withoutCredentials('https:///admin:secret@other.example.com:9925/'),
 				'https://other.example.com:9925/'
 			);
+			assert.strictEqual(withoutCredentials('admin:se@cret@other.example.com:9925'), 'other.example.com:9925');
 		});
 
 		it('leaves anything else as it is', () => {
@@ -856,6 +857,27 @@ jobs:
 				false
 			);
 			assert.strictEqual(passesTargetToDeployAction('not: [valid', NAME), false);
+			assert.strictEqual(
+				passesTargetToDeployAction(withTarget(`https://cluster.example.com:9925/vars.${NAME}/`), NAME),
+				false
+			);
+		});
+
+		it('follows the target through an env entry of the step, job or workflow', () => {
+			const viaEnv = (env) =>
+				withTarget('${{ env.PREVIEW_URL }}').replace('\non:\n', `\nenv:\n  PREVIEW_URL: ${env}\non:\n`);
+			assert.strictEqual(passesTargetToDeployAction(viaEnv(`\${{ vars.${NAME} }}`), NAME), true);
+			assert.strictEqual(passesTargetToDeployAction(viaEnv('https://cluster.example.com:9925/'), NAME), false);
+			assert.strictEqual(
+				passesTargetToDeployAction(
+					withTarget("${{ env['PREVIEW_URL'] }}").replace(
+						'\non:\n',
+						`\nenv:\n  PREVIEW_URL: \${{ vars.${NAME} }}\non:\n`
+					),
+					NAME
+				),
+				true
+			);
 		});
 	});
 
