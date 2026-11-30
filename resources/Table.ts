@@ -10702,8 +10702,12 @@ export function makeTable(options): TableResourceClass {
 					'portablePositions can not be combined with reportProgress, resume, databaseGeneration or rawEvents'
 				);
 			}
-			// a branch is a copy under its base's names, so a position from the base would pass its checks
-			if (portable && isBranch) throw new ClientError('portablePositions is not supported on an application branch');
+			// a branch is a copy under its base's names, and a table that does not replicate has its own history on each
+			// node, so another node's position would pass the checks
+			if (portable && (isBranch || isNodeLocalTable(TableResource)))
+				throw new ClientError(
+					'portablePositions is not supported on an application branch or a table that does not replicate'
+				);
 			const checkpointToken = request.resume === undefined ? undefined : validateCheckpoint(request.resume);
 			let plan: ResumePlan | undefined;
 			let admittedEpoch = 0;

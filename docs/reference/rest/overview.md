@@ -40,7 +40,7 @@ rest:
   eventStreamResume: position # resume event streams from log positions instead of checkpoint tokens
 ```
 
-<VersionBadge version="v5.5.0" /> `eventStreamResume` (default `checkpoint`) applies to every table served on the same route, whichever application sets it (on RocksDB, except an application branch), and chooses how a table's [Server-Sent Events stream resumes after a reconnect](./server-sent-events.md#resuming-a-dropped-stream): from checkpoint tokens, or with `position` from the log position each change event carries, which any node of the cluster can resume but which skips a write that committed with an earlier position while the client was away. See [Resuming From Log Positions Only](./server-sent-events.md#resuming-from-log-positions-only).
+<VersionBadge version="v5.5.0" /> `eventStreamResume` (default `checkpoint`) applies to every table served on the same route, whichever application sets it (on RocksDB, except an application branch or a table declared with `replicate: false`), and chooses how a table's [Server-Sent Events stream resumes after a reconnect](./server-sent-events.md#resuming-a-dropped-stream): from checkpoint tokens, or with `position` from the log position each change event carries, which any node of the cluster can resume but which skips a write that committed with an earlier position while the client was away. See [Resuming From Log Positions Only](./server-sent-events.md#resuming-from-log-positions-only).
 
 `preconditionLocks` (default `true`) decides whether a [conditional write](./headers.md#conditional-writes) is checked under the record's lock, one request at a time. See [Conditional Writes](./headers.md#conditional-writes) for what that guarantees on each kind of table.
 
