@@ -359,6 +359,11 @@ describe('harper preview setup (harper#3609)', () => {
 				/preview\.yaml on main is not the starter it writes\. Either commit the starter there in its place and run setup again, or check every job of the copy there and create the policy yourself\./
 			);
 			assert.ok((await ghCalls()).some((call) => /contents\/\.github\/workflows\/preview\.yaml\?ref=main/.test(call)));
+			assert.match(
+				printed(),
+				/Commit \.github\/workflows\/preview\.yaml to main in place of the copy there, then run setup again to create its Actions event policy\./
+			);
+			assert.doesNotMatch(printed(), /once an Actions event policy allows/);
 		});
 
 		it('creates none when the default branch copy changed while setup ran', async () => {
