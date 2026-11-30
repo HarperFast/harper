@@ -25,8 +25,9 @@ suite('sourcedFrom origin failures over REST', (ctx: ContextWithHarper) => {
 		origin = http.createServer((req, res) => {
 			const id = decodeURIComponent(/^\/item\/(.+)$/.exec(req.url ?? '')?.[1] ?? '');
 			originRequests.set(id, (originRequests.get(id) ?? 0) + 1);
-			if (id.includes('hang')) return; // never answers
+			if (id.includes('hang')) return;
 			if (id.includes('fail')) res.writeHead(500, { 'content-type': 'text/plain' }).end('origin broke');
+			else if (id.includes('not-allowed')) res.writeHead(405, { 'content-type': 'text/plain' }).end('not here');
 			else res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ id, name: 'from origin' }));
 		});
 		await new Promise<void>((listening) => origin.listen(0, '127.0.0.1', listening));
@@ -57,7 +58,13 @@ suite('sourcedFrom origin failures over REST', (ctx: ContextWithHarper) => {
 		const response = await fetch(`${restURL}/${table}/${id}`, { headers, signal: AbortSignal.timeout(20_000) });
 		const body = await response.text();
 		const finished = performance.now();
-		return { status: response.status, body, elapsed: finished - started, finished };
+		return {
+			status: response.status,
+			body,
+			allow: response.headers.get('allow'),
+			elapsed: finished - started,
+			finished,
+		};
 	};
 	const concurrentGets = (table: string, id: string) =>
 		Promise.all(Array.from({ length: CONCURRENCY }, () => get(table, id)));
@@ -100,6 +107,16 @@ suite('sourcedFrom origin failures over REST', (ctx: ContextWithHarper) => {
 			results.every(({ elapsed }) => elapsed < TIMEOUT_SECONDS * 1000 + 3000),
 			'no read waited past the timeout'
 		);
+	});
+
+	test('concurrent reads that share one 405 each describe it once', async () => {
+		const results = await concurrentGets('OriginCache', 'burst-not-allowed');
+		strictEqual(originRequests.get('burst-not-allowed'), 1);
+		for (const { status, body, allow } of results) {
+			strictEqual(status, 405, body);
+			ok(titleOf(body).endsWith(' for OriginCache to handle HTTP method GET'), titleOf(body));
+			strictEqual(allow, 'GET, PUT, TRACE, HEAD, OPTIONS');
+		}
 	});
 
 	test('concurrent cold reads of a working origin make one origin call', async () => {
