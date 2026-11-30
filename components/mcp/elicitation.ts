@@ -87,10 +87,13 @@ function elicitationUrlProblem(value: unknown): string | undefined {
 		return required;
 	}
 	if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLoopbackHostname(url.hostname))) return required;
+	if (url.username || url.password) return 'must not carry credentials';
 	// `https:host` parses, but a client that resolves the raw string can read it as a relative path
 	const authority = url.protocol.length + 2;
 	if (value.slice(url.protocol.length, authority) !== '//' || value[authority] === '/') return required;
-	if (url.username || url.password) return 'must not carry credentials';
+	// the raw host must already be canonical (`127.1` and `%2E` parse, but another client may read them otherwise)
+	if (value.slice(authority, authority + url.host.length).toLowerCase() !== url.host)
+		return 'must spell its host in canonical form';
 	return undefined;
 }
 

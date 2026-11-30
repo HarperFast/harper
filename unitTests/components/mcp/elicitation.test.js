@@ -99,6 +99,9 @@ describe('mcp/elicitation (#4678)', () => {
 				{ ...CONFIRM, url: 'https:///studio.example.com/confirm' },
 				/absolute https URL/,
 			],
+			['a shortened loopback address', { ...CONFIRM, url: 'http://127.1/confirm' }, /canonical/],
+			['a hex loopback address', { ...CONFIRM, url: 'http://0x7f.0.0.1/confirm' }, /canonical/],
+			['a percent-encoded host', { ...CONFIRM, url: 'https://studio%2Eexample.com/confirm' }, /canonical/],
 			['a URL with backslashes for slashes', { ...CONFIRM, url: 'https:\\\\evil.example/' }, /backslash/],
 			[
 				'a URL with a backslash before @',
@@ -132,6 +135,7 @@ describe('mcp/elicitation (#4678)', () => {
 				'http://127.0.0.1/confirm',
 				'http://[::1]:8080/',
 				'HTTPS://studio.example.com/confirm',
+				'https://Studio.Example.com:443/confirm',
 			]) {
 				const [entry] = normalizeUrlElicitations({ ...CONFIRM, url });
 				assert.equal(entry.url, url);
