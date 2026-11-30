@@ -449,6 +449,9 @@ const DROPPED_SOURCE_CALL = Symbol('droppedSourceCall');
 // running then (one whose source read that table) does not share it either, while a source's reused error is
 // shared again by later fills
 const unsharedFailures = new WeakMap<object, number>();
+// failures already shared with a fill's waiters: an outer fill that receives one adds no context of its own, which
+// would reach every other request holding it
+const sharedFailures = new WeakSet<object>();
 const STALE_IF_ERROR_STATUSES = new Set([500, 502, 503, 504]);
 // Cap on eviction-batch commits in flight at once, so commit I/O overlaps scan/staging without
 // letting an unbounded number of open transactions (and their snapshots) accumulate.
@@ -912,6 +915,7 @@ export function ttlSecondsOf(table: string, field: string, value: unknown): numb
 }
 function sourceTimeoutMsOf(table: string, value: unknown): number {
 	if (value === undefined) return DEFAULT_SOURCE_TIMEOUT;
+	if (value === null) throw new ClientError(`timeout of '${table}' must be a non-negative number of seconds, got null`);
 	const seconds = ttlSecondsOf(table, 'timeout', value);
 	return seconds === 0 ? 0 : Math.min(Math.ceil(seconds * 1000), MAX_SET_TIMEOUT_MS);
 }
@@ -15413,7 +15417,7 @@ export function makeTable(options): TableResourceClass {
 		}
 		// lock acquired — this request will actually load from source
 		const deadline = sourceTimeoutMs;
-		const fill: SourceFill = { source, deadline: deadline ? performance.now() + deadline : undefined };
+		const fill: SourceFill = { source, deadline: undefined };
 		(sourceFills ??= new Map()).set(fillKey, fill);
 		let tenure: ReturnType<typeof setTimeout>;
 		let lockReleased = false;
@@ -15442,7 +15446,6 @@ export function makeTable(options): TableResourceClass {
 								`Timed out after ${deadline / 1000} seconds waiting for the record from its source`,
 								504
 							);
-							if (TableResource.getResource !== unavailableResource) fill.failure = error;
 							const leaderWaiting = !settled;
 							if (leaderWaiting) {
 								settled = true;
@@ -15451,7 +15454,9 @@ export function makeTable(options): TableResourceClass {
 								if (stale) resolve(stale);
 								else reject(error);
 							}
+							if (TableResource.getResource !== unavailableResource) fill.failure = error;
 							appendErrorContext(error, ` while resolving record ${id} for ${tableName}`);
+							sharedFailures.add(error);
 							if (leaderWaiting) {
 								recordAction(deadline, 'cache-resolution', tableName, null, 'fail');
 								if (responseHeaders)
@@ -15499,6 +15504,7 @@ export function makeTable(options): TableResourceClass {
 			};
 			const fillFromSource = async () => {
 				const start = performance.now();
+				if (deadline) fill.deadline = start + deadline;
 				let updatedRecord, createdTimeToAssign, sourceVersion;
 				let reusedCachedRecord = false;
 				let hasChanges, invalidated;
@@ -15687,12 +15693,14 @@ export function makeTable(options): TableResourceClass {
 					// AbortSignal.timeout). Leaving this promise unsettled hangs the caller forever,
 					// so every path here has to end in resolve() or reject().
 					try {
-						appendErrorContext(error, ` while resolving record ${id} for ${tableName}`);
+						if (!sharedFailures.has(error)) appendErrorContext(error, ` while resolving record ${id} for ${tableName}`);
 						// Not a thrown Response: REST serves it as the response, reading its body once and merging into its headers.
 						if (utilTypes.isNativeError(error)) {
 							if (issuanceFailed || sourceContext.noCacheStore) unsharedFailures.set(error, performance.now());
-							else if (TableResource.getResource !== unavailableResource && !(unsharedFailures.get(error) >= start))
+							else if (TableResource.getResource !== unavailableResource && !(unsharedFailures.get(error) >= start)) {
 								fill.failure = error;
+								sharedFailures.add(error);
+							}
 						}
 						const stale = staleOnError(error, context, id, existingRecord, existingVersion, existingIdentityRefs);
 						if (stale) {

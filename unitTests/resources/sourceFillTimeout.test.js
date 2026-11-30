@@ -308,7 +308,7 @@ describe('Source fill timeout', function () {
 
 		it('rejects a timeout that is not a non-negative number of seconds before changing the table', function () {
 			const Table = freshTable();
-			for (const timeout of [-1, 'soon', '', NaN, Infinity, {}]) {
+			for (const timeout of [-1, 'soon', '', NaN, Infinity, null, {}]) {
 				assert.throws(
 					() => Table.sourcedFrom({ get() {} }, { timeout, expiration: 60 }),
 					/timeout of 'SourceFillTimeoutOption\d+' must be a non-negative number of seconds, got /
@@ -316,7 +316,6 @@ describe('Source fill timeout', function () {
 			}
 			assert.equal(Table.source, undefined);
 			assert.equal(Table.sourceOptions, undefined);
-			Table.sourcedFrom({ get() {} }, { timeout: null });
 		});
 
 		it('applies the timeout of a repeated registration of the same source, and keeps it when one omits it', async function () {

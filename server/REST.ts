@@ -807,7 +807,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 		const problemDetail = {
 			type: `error:${code}`, // eventually we want this to be a resolvable URI to our docs
 			code,
-			title: (error.message ?? error.toString()) + titleSuffix,
+			title: titleSuffix ? (error.message ?? error.toString()) + titleSuffix : (error.message ?? error.toString()),
 			status,
 			detail: error.detail,
 			instance: request.url,
