@@ -989,7 +989,10 @@ function joinOpenings(opening: any, other: any, operand: any) {
 		catch: (onRejected?: any) => joined.then(undefined, onRejected),
 		finally: (onFinally?: any) => (started ??= startJoinedOpening(joined)).finally(onFinally),
 	};
+	let released = false;
 	joined.release = () => {
+		if (released) return;
+		released = true;
 		// a recursive walk overflows the stack on a deep chain, and a reused result is reached more than once
 		const pending = [joined];
 		const seen = new Set();

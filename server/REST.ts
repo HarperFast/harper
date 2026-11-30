@@ -253,7 +253,6 @@ function discardReadResponse(response, sourceData) {
 	try {
 		const opening = searchOpening(sourceData);
 		if (typeof sourceData?.onDone === 'function') ownDiscard(sourceData.onDone());
-		// a concatenation's cursor reaches only its first search
 		else if (opening?.release) releaseSearchOpening(opening);
 		else if (!closesSourceOnDiscard(response.body) && isDeferredRead(sourceData)) {
 			// A serializer that never started never opened the source; return() on a fresh iterator is how one
@@ -272,7 +271,15 @@ function discardReadResponse(response, sourceData) {
 
 // An awaited opening started every search a concatenation joined, and its cursor closes only the one it is reading.
 function releaseWithBody(body, opening) {
-	if (opening && typeof body?.once === 'function') body.once('close', () => releaseSearchOpening(opening));
+	if (!opening) return;
+	if (typeof body?.once === 'function') body.once('close', () => releaseSearchOpening(opening));
+	else if (typeof body?.then === 'function')
+		body.then(
+			(settled) => releaseWithBody(settled, opening),
+			() => releaseSearchOpening(opening)
+		);
+	// nothing reads the searches after a complete body, or none
+	else if (body == null || typeof body === 'string' || body instanceof Uint8Array) releaseSearchOpening(opening);
 }
 
 function ownDiscard(result) {
