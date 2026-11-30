@@ -885,6 +885,17 @@ jobs:
 				true
 			);
 		});
+
+		it('reads a step env entry against the environment it inherits, as the runner does', () => {
+			const shadowed = withTarget('${{ env.PREVIEW_URL }}')
+				.replace('\non:\n', `\nenv:\n  PREVIEW_URL: \${{ vars.${NAME} }}\non:\n`)
+				.replaceAll(
+					'        uses: HarperFast/deploy-action@',
+					'        env:\n          PREVIEW_URL: ${{ env.PREVIEW_URL }}\n        uses: HarperFast/deploy-action@'
+				);
+			assert.match(shadowed, /env:\n {10}PREVIEW_URL/);
+			assert.strictEqual(passesTargetToDeployAction(shadowed, NAME), true);
+		});
 	});
 
 	describe('the HARPER_CLI_TARGET variable, read before anything is created (harper#3806)', () => {
