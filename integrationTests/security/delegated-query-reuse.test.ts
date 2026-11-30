@@ -126,6 +126,12 @@ suite('Delegated reads reusing one query object', (ctx: ContextWithHarper) => {
 		}
 	});
 
+	test('a component imports CLONE_QUERY and isolates private arrow helpers across principals', async () => {
+		for (const user of [BROAD, RESTRICTED, BROAD, RESTRICTED]) {
+			assert.deepStrictEqual(await searchOne('ClonedHelpers', basic(user)), expectedFor(user));
+		}
+	});
+
 	for (const permission of ['object', 'true']) {
 		test(`MCP delegated reads isolate shared selectors with checkPermission ${permission}`, async () => {
 			const clients = new Map<string, Client>();

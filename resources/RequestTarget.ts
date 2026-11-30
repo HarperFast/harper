@@ -1,12 +1,29 @@
+import { ServerError } from '../utility/errors/hdbError.ts';
 import type { UserRoleDatabasePermissions } from '../security/user.ts';
 import type { Conditions, Context, DirectCondition, Id, Select, Sort } from './ResourceInterface.ts';
 import { parseQuery } from './search.ts';
+
+export const CLONE_QUERY = Symbol.for('harper.cloneQuery');
+
+const clonedQueries = new WeakSet<object>();
+const queryCallbacks = new Set<string | symbol>([
+	Symbol.iterator,
+	'rowFilter',
+	'vectorFilter',
+	'eventFilter',
+	'listener',
+]);
+
+function requireCloneHook(name: string | symbol): never {
+	throw new ServerError(`Query helper ${String(name)} requires a [CLONE_QUERY]() factory`);
+}
 
 export const AUTHORIZATION_SELECT = Symbol.for('harper.authorizationSelect');
 
 export let markDispatchTarget: (target: RequestTarget) => RequestTarget;
 let isDispatchTarget: (target: any) => boolean;
 let copyRequestTarget: (source: RequestTarget) => RequestTarget;
+let copyRequestTargetPath: (source: RequestTarget, copy: RequestTarget) => void;
 
 // Reusing a caller-owned query must not lose predicates when its iterator has already been consumed.
 const iteratorSnapshots = new WeakMap<object, { values?: any[]; error?: unknown }>();
@@ -38,10 +55,20 @@ export function copyQueryConditions(value: any): any {
 		: value;
 }
 
+function isObjectPrototype(object: any): boolean {
+	if (Object.getPrototypeOf(object) !== null) return false;
+	const constructor = Object.getOwnPropertyDescriptor(object, 'constructor')?.value;
+	return (
+		typeof constructor === 'function' &&
+		Function.prototype.toString.call(constructor) === Function.prototype.toString.call(Object)
+	);
+}
+
 function copyQueryFields(source: any, stop = Object.prototype, skipArrayIndices = false): PropertyDescriptorMap {
 	const descriptors: PropertyDescriptorMap = Object.create(null);
 	const seen = new Set<string | symbol>();
 	for (let object = source; object && object !== stop; object = Object.getPrototypeOf(object)) {
+		if (object !== source && isObjectPrototype(object)) break;
 		for (const name of Reflect.ownKeys(object)) {
 			if (
 				skipArrayIndices &&
@@ -54,6 +81,12 @@ function copyQueryFields(source: any, stop = Object.prototype, skipArrayIndices 
 			const descriptor = Object.getOwnPropertyDescriptor(object, name);
 			if (!descriptor) continue;
 			if ('value' in descriptor) {
+				if (
+					typeof descriptor.value === 'function' &&
+					(name !== 'constructor' || object === source) &&
+					!queryCallbacks.has(name)
+				)
+					requireCloneHook(name);
 				if (name === Symbol.iterator && typeof descriptor.value === 'function') {
 					descriptors[name] = {
 						value: () => replayIterator(source),
@@ -67,6 +100,7 @@ function copyQueryFields(source: any, stop = Object.prototype, skipArrayIndices 
 				descriptors[name] = { ...descriptor, writable: true, configurable: true };
 			} else {
 				const materialize = (receiver: any, value: any) => {
+					if (typeof value === 'function' && !queryCallbacks.has(name)) requireCloneHook(name);
 					if (name === Symbol.iterator && typeof value === 'function') {
 						const iteratorMethod = value;
 						value = () => replayIterator(source, iteratorMethod);
@@ -96,6 +130,7 @@ function copyQueryFields(source: any, stop = Object.prototype, skipArrayIndices 
 }
 
 export class RequestTarget extends URLSearchParams {
+	declare [CLONE_QUERY]?: () => this;
 	#target?: string;
 	#dispatchOwned?: boolean;
 	static {
@@ -104,6 +139,9 @@ export class RequestTarget extends URLSearchParams {
 			return target;
 		};
 		isDispatchTarget = (target) => #dispatchOwned in target && target.#dispatchOwned === true;
+		copyRequestTargetPath = (source, copy) => {
+			copy.#target = source.#target;
+		};
 		copyRequestTarget = (source) => {
 			const copy = new RequestTarget();
 			for (const [name, value] of URLSearchParams.prototype.entries.call(source))
@@ -294,6 +332,8 @@ export function copyQueryTarget<T>(source: T): T {
 }
 
 function copyQueryTargetShell<T>(source: T): T {
+	const factory = (source as any)[CLONE_QUERY];
+	if (factory !== undefined) return cloneQueryInstance(source, factory);
 	if (source instanceof RequestTarget) return copyRequestTarget(source) as T;
 	const prototype = Object.getPrototypeOf(source);
 	if (source instanceof URLSearchParams) {
@@ -312,6 +352,85 @@ function copyQueryTargetShell<T>(source: T): T {
 		return Object.setPrototypeOf(Object.defineProperties([], descriptors), prototype);
 	}
 	return Object.create(prototype, copyQueryFields(source));
+}
+
+function cloneQueryInstance<T>(source: T, factory: any): T {
+	if (typeof factory !== 'function') throw new ServerError('CLONE_QUERY must be a synchronous factory');
+	let copy: any;
+	try {
+		copy = factory.call(source);
+	} catch {
+		throw new ServerError('CLONE_QUERY failed to construct a query');
+	}
+	if (copy && typeof copy.then === 'function') {
+		Promise.resolve(copy).catch(() => {});
+		throw new ServerError('CLONE_QUERY must return a query synchronously');
+	}
+	if (
+		!copy ||
+		typeof copy !== 'object' ||
+		copy === source ||
+		clonedQueries.has(copy) ||
+		Object.getPrototypeOf(copy) !== Object.getPrototypeOf(source) ||
+		isDispatchTarget(copy)
+	)
+		throw new ServerError('CLONE_QUERY must return a fresh query with the same prototype');
+	clonedQueries.add(copy);
+	const seen = new Set<string | symbol>();
+	const transfer = (name: string | symbol, value: any, enumerable = true) => {
+		let descriptor: PropertyDescriptor | undefined;
+		for (let object = copy; object; object = Object.getPrototypeOf(object)) {
+			descriptor = Object.getOwnPropertyDescriptor(object, name);
+			if (descriptor) break;
+		}
+		if (descriptor && !('value' in descriptor)) {
+			if (descriptor.set) {
+				if (!Reflect.set(copy, name, value)) throw new ServerError(`CLONE_QUERY cannot preserve ${String(name)}`);
+			} else if (!Object.is(Reflect.get(copy, name), value)) {
+				throw new ServerError(`CLONE_QUERY must preserve readonly query control ${String(name)}`);
+			}
+		} else Object.defineProperty(copy, name, { value, writable: true, enumerable, configurable: true });
+	};
+	for (let object: any = source; object && object !== Object.prototype; object = Object.getPrototypeOf(object)) {
+		if (object !== source && isObjectPrototype(object)) break;
+		if (object === RequestTarget.prototype || object === URLSearchParams.prototype || object === Array.prototype) break;
+		for (const name of Reflect.ownKeys(object)) {
+			if (seen.has(name)) continue;
+			seen.add(name);
+			if (name === CLONE_QUERY || name === 'constructor' || (name === 'length' && Array.isArray(source))) continue;
+			const descriptor = Object.getOwnPropertyDescriptor(object, name)!;
+			const value = 'value' in descriptor ? descriptor.value : Reflect.get(source as any, name);
+			if (typeof value !== 'function' || (name !== Symbol.iterator && queryCallbacks.has(name)))
+				transfer(name, value, descriptor.enumerable);
+		}
+	}
+	for (const name of [
+		'id',
+		'property',
+		'isCollection',
+		'name',
+		'checkPermission',
+		'conditions',
+		'select',
+		'limit',
+		'offset',
+		'operator',
+		'sort',
+	]) {
+		if (!seen.has(name)) transfer(name, (source as any)[name]);
+	}
+	if (Array.isArray(source)) copy.length = source.length;
+	if (source instanceof URLSearchParams) {
+		for (const name of new Set(URLSearchParams.prototype.keys.call(copy)))
+			URLSearchParams.prototype.delete.call(copy, name);
+		for (const [name, value] of URLSearchParams.prototype.entries.call(source))
+			URLSearchParams.prototype.append.call(copy, name, value);
+	}
+	if (source instanceof RequestTarget) {
+		copyRequestTargetPath(source, copy);
+		markDispatchTarget(copy);
+	}
+	return copy;
 }
 
 /** Authorization writes only on a target this dispatch owns, so a caller's query object stays reusable. */

@@ -1426,26 +1426,36 @@ Harper authorizes a copy of a caller-supplied query object. You can reuse an app
 
 A delegate may forward an admitted query, or a spread copy with `checkPermission: true`, to another authorized call. The supplied selection is an upper bound: a broader receiving principal cannot restore fields or enumerable relationships that the first admission removed. Start from the original application template when the next caller needs its own full projection.
 
-Ordinary methods on a copied query use the copy as `this`, so top-level assignments during admission affect the query that runs. JavaScript private fields are not copied. An unbound method that accesses them can fail admission with `403`; expose private state through a read-only getter and assign restrictions on the copied target:
+Data-only queries can use read-only getters backed by private state. Queries with application helper methods need an explicit `[CLONE_QUERY]()` factory so helpers run on a real, fresh instance, including their private fields and bound or arrow receivers:
 
 ```javascript
+import { CLONE_QUERY } from 'harper';
+
 class Query {
-	#recordId = 'e1';
+	#recordId;
 	conditions = [];
 	select = ['id'];
 	checkPermission = true;
 
-	get recordId() {
-		return this.#recordId;
+	constructor(recordId = 'e1') {
+		this.#recordId = recordId;
 	}
 
-	restrict() {
-		this.conditions = [{ attribute: 'id', value: this.recordId }];
+	restrict = () => {
+		this.conditions = [{ attribute: 'id', value: this.#recordId }];
+	};
+
+	[CLONE_QUERY]() {
+		return new Query(this.#recordId);
 	}
 }
 ```
 
-An admission hook can call `target.restrict()` on this query. Getters read from the source instance. An explicitly bound helper or arrow function also retains its source receiver; use those only for source-owned work, not to write admission restrictions or read the copy's narrowed projection. The framework does not deep-clone arbitrary application state.
+An admission hook can call `target.restrict()` on the fresh query. The factory must synchronously construct an equivalent instance with the same prototype, correctly initialized private state, and new helpers bound to that instance. It must not mutate the original, return it, cache a clone, or return a Promise. Harper preserves the source's public data controls, filters and authorization ceilings on the result. Control setters receive those values; a getter-only control must already return the same value, otherwise cloning fails rather than shadowing private storage. Constructor defaults cannot replace supplied predicates, selection, record identity or query bounds.
+
+The factory may run more than once during a dispatch, for each copied relationship selector, and during live subscription rechecks. Keep it inexpensive and free of side effects. The framework does not deep-clone arbitrary application state; the factory owns equivalent private state and independent mutable helper state. If an application replaces helpers dynamically, its factory must reproduce those replacements with correct receivers too. `RequestTarget` subclasses and helper-bearing relationship selectors use the same hook.
+
+Without the hook, application methods, bound functions, arrow helpers and stringification overrides are unsupported and fail closed when copied or accessed. Root copy failures report a descriptive `500`; failures inside an `allowRead` hook retain its `403` denial behavior. Standard iterators and the documented `rowFilter`, `vectorFilter`, `eventFilter` and subscription `listener` callbacks keep their existing contracts; they do not need this hook. Data-only getters read from the original instance and must not write admission restrictions. Transport-owned targets are authorized in place and do not invoke the factory.
 
 When predicates change, return a fresh iterator. Resetting and returning the same iterator object replays its first snapshot.
 

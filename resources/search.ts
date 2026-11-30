@@ -3528,6 +3528,10 @@ function toSortEntry(sort) {
 }
 
 class Query {
+	[Symbol.for('harper.cloneQuery')]() {
+		return new Query();
+	}
+
 	declare conditions: { attribute: string; value: any; comparator: string }[];
 	declare limit: number;
 	declare offset: number;

@@ -22,7 +22,7 @@ const hdbLogger = require('#js/utility/logging/harper_logger');
 const userModule = require('#src/security/user');
 const { databases, table } = require('#src/resources/databases');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
-const { RequestTarget } = require('#src/resources/RequestTarget');
+const { RequestTarget, CLONE_QUERY } = require('#src/resources/RequestTarget');
 const { waitFor } = require('../waitFor');
 const { CLOSES_WHEN_ENDED } = require('#src/resources/IterableEventQueue');
 
@@ -1153,6 +1153,55 @@ describe('liveSubscriptionAuth.ts registerLiveSubscription', () => {
 			assert.ok(!(await collected()), 'an overridden allowRead keeps the instance it runs on');
 			await _sweepNow();
 			assert.strictEqual(_liveSubscriptionCount(), 2, 'both still authorize');
+		});
+
+		it('clones private query helpers for each live admission recheck', async () => {
+			await testUtils.seedUsers([{ username: 'clone_user', active: true, role: readRole('clone_role') }]);
+			const user = await resolve('clone_user');
+			const receivers = new Set();
+			let allowed = true;
+			let originalEnd;
+			class Query {
+				#conditions = [];
+				id = 'topic';
+				checkPermission = true;
+				get conditions() {
+					return this.#conditions;
+				}
+				set conditions(value) {
+					this.#conditions = value;
+				}
+				restrict = () => {
+					this.#conditions = [{ attribute: 'id', value: 'topic' }];
+				};
+				[CLONE_QUERY]() {
+					return new Query();
+				}
+			}
+			class Guarded extends Docs {
+				subscribe() {
+					const subscription = super.subscribe();
+					originalEnd = subscription.end;
+					return subscription;
+				}
+				allowRead(principal, target, context) {
+					assert.ok(!receivers.has(target));
+					receivers.add(target);
+					target.restrict();
+					assert.strictEqual(target.conditions[0].value, 'topic');
+					return allowed && super.allowRead(principal, target, context);
+				}
+			}
+			const root = new Query();
+			const subscription = await Guarded.subscribe(root, undefined, { user });
+			handles.push({ unregister: () => subscription.end() });
+			await _sweepNow();
+			assert.strictEqual(receivers.size, 2);
+			assert.strictEqual(originalEnd.calls.length, 0);
+			allowed = false;
+			await _sweepNow();
+			assert.strictEqual(originalEnd.calls.length, 1);
+			assert.deepStrictEqual(root.conditions, []);
 		});
 
 		it('evaluates an overridden allowRead per subscription, on every tick', async () => {

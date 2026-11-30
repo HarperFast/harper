@@ -10,7 +10,8 @@ const page = readFileSync(resolve(__dirname, '../../docs/reference/resources/res
 const section = page.slice(page.indexOf('### `checkPermission`'), page.indexOf('## RequestTarget'));
 const example = section.match(/```javascript\n([\s\S]*?)```/);
 assert.ok(example, 'query reuse documents an executable example');
-const Query = runInNewContext(`${example[1]}\nQuery`, {}, { timeout: 1000 });
+const { CLONE_QUERY } = require('#src/index');
+const Query = runInNewContext(`${example[1].replace(/^import .*;\n/m, '')}\nQuery`, { CLONE_QUERY }, { timeout: 1000 });
 
 const database = 'authorized_query_docs';
 const user = { role: { permission: { [database]: { tables: { Records: { read: true } } } } } };

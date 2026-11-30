@@ -1,6 +1,6 @@
 import { Resource } from '../resources/Resource.ts';
 import { contextStorage, transaction } from '../resources/transaction.ts';
-import { RequestTarget } from '../resources/RequestTarget.ts';
+import { RequestTarget, CLONE_QUERY } from '../resources/RequestTarget.ts';
 import { tables, databases, scopedTableFactory } from '../resources/databases.ts';
 import { _assignPackageExport } from '../globals.js';
 import { models as harperModelsSingleton } from '../resources/models/Models.ts';
@@ -1109,6 +1109,7 @@ function getHarperExports(scope: ApplicationScope) {
 		models: harperModelsSingleton,
 		createBlob,
 		RequestTarget,
+		CLONE_QUERY,
 		getContext,
 		transaction,
 		getResponse,

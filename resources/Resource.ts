@@ -25,6 +25,8 @@ import { transaction, contextStorage } from './transaction.ts';
 import { parseQuery } from './search.ts';
 import {
 	AUTHORIZATION_SELECT,
+	CLONE_QUERY,
+	copyQueryTarget,
 	RequestTarget,
 	copyQueryConditions,
 	dispatchTarget,
@@ -1050,7 +1052,7 @@ function transactional(
 			const runAction = (data: any) => {
 				// Capture the complete target after the initial allowRead has narrowed it, but before
 				// subscribe/connect implementations can mutate it. Every later recheck gets a fresh clone.
-				const admittedTarget = isSubscribeAction ? cloneRequestTarget(query) : undefined;
+				const admittedTarget = isSubscribeAction ? cloneRequestTarget(query, true) : undefined;
 				// getResource creates a fresh receiver for this dispatch. Marking that receiver, rather
 				// than caller-owned target identity, preserves the static (target, message) signature when
 				// an override copies the target or delegates asynchronously after its own return settles.
@@ -1169,7 +1171,8 @@ function authorizeSearchResult(result: any, user: any) {
 		: result;
 }
 
-function cloneRequestTarget(source: any): RequestTarget {
+function cloneRequestTarget(source: any, admission = false): RequestTarget {
+	if (admission && source?.[CLONE_QUERY] !== undefined) return copyQueryTarget(source);
 	const clone = new RequestTarget(source instanceof URLSearchParams ? source.toString() : undefined);
 	const seen = new WeakMap<object, any>();
 	const cloneValue = (value: any): any => {
@@ -1360,7 +1363,7 @@ function registerLiveSubscriptionForContext(
  */
 function readEvaluator(allowRead: Function, resource: any, admittedTarget: any, context: Context) {
 	return (principal: any) => {
-		const reTarget: any = cloneRequestTarget(admittedTarget);
+		const reTarget: any = cloneRequestTarget(admittedTarget, true);
 		reTarget.checkPermission = principal.role?.permission ?? {};
 		return allowRead.call(resource, principal, reTarget, context);
 	};

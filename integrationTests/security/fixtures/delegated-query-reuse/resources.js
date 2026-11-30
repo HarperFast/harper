@@ -1,3 +1,4 @@
+import { CLONE_QUERY } from 'harper';
 import { threadId } from 'node:worker_threads';
 
 const employeeSelect = () => ['id', 'name', { name: 'department', select: ['id', 'label', 'secret'] }];
@@ -64,6 +65,33 @@ export class SearchFreshRoot extends Resource {
 			{ conditions: [{ attribute: 'id', value: 'e1' }], select: employeeSelect(), checkPermission: true },
 			this.getContext()
 		);
+	}
+}
+
+class HelperQuery {
+	#recordId = 'e1';
+	conditions = [];
+	select = employeeSelect();
+	checkPermission = true;
+	restrict = () => {
+		if (this === helperTemplate) throw new Error('admission used the shared query');
+		this.conditions = [{ attribute: 'id', value: this.#recordId }];
+	};
+	[CLONE_QUERY]() {
+		return new HelperQuery();
+	}
+}
+const helperTemplate = new HelperQuery();
+class HelperEmployee extends tables.ReuseEmployee {
+	allowRead(user, target, context) {
+		target.restrict();
+		return super.allowRead(user, target, context);
+	}
+}
+export class ClonedHelpers extends Resource {
+	static loadAsInstance = false;
+	get() {
+		return HelperEmployee.search(helperTemplate, this.getContext());
 	}
 }
 

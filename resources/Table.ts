@@ -14209,7 +14209,7 @@ export function makeTable(options): TableResourceClass {
 					(target as any)[ATTRIBUTE_PERMISSION_SELECT] = attribute_permissions.filter(
 						(attribute) => readable[attribute.attribute_name]
 					);
-				} else (target as any)[ATTRIBUTE_PERMISSION_SELECT] = true;
+				} else (target as any)[ATTRIBUTE_PERMISSION_SELECT] = propertySelection ? attribute_permissions : true;
 			}
 			return true;
 		} else {
