@@ -512,7 +512,6 @@ describe('Per-origin subscription checkpoints (harper-pro#922 items 3–4)', fun
 				}
 				return markerKey;
 			}
-			/** Rows stored without an audit entry, as a base copy leaves them. */
 			async function backfill(T, count) {
 				for (let i = 0; i < count; i++)
 					await T.primaryStore.put(`copied${i}`, { id: `copied${i}`, value: `copied${i}` });
