@@ -421,6 +421,52 @@ describe('Crash replay over rows that already hold the replayed writes', () => {
 		assert.equal(Table.primaryStore.getEntry('patched').value.count, 2);
 	});
 
+	it('replays a recreation whose computed attribute cannot be computed', async () => {
+		const name = `ReplayHeldComputed${++tables}`;
+		const database = `replayHeld_${name}`;
+		const Table = table({
+			table: name,
+			database,
+			attributes: [
+				{ name: 'id', isPrimaryKey: true },
+				{ name: 'name' },
+				{ name: 'count' },
+				{ name: 'upper', computed: { from: (record) => record.name.toUpperCase() }, enumerable: true },
+			],
+			audit: true,
+		});
+		const origin = getIdOfRemoteNode('replay-held-origin', Table.auditStore);
+		const version = Date.now() + DAY;
+		await applyUpdate(
+			Table,
+			'recreated',
+			{ id: 'recreated', name: 'first', count: 1 },
+			{ version: version - 1000, nodeId: origin, fullUpdate: true }
+		);
+		// recreated without the field the computed attribute reads
+		await fromOrigin(
+			Table,
+			'recreated',
+			async (resource) => {
+				await resource._writeDelete('recreated', { nodeId: origin, version });
+				await resource._writeUpdate('recreated', { id: 'recreated', count: 2 }, true, {
+					isNotification: true,
+					nodeId: origin,
+					version,
+				});
+			},
+			version
+		);
+		const expected = stored(Table, 'recreated');
+		assert.equal(expected.additionalAuditRefs, undefined, 'premise: the row has no refs');
+
+		await replayLogs(Table.primaryStore.rootStore, databases[database], true);
+
+		const after = stored(Table, 'recreated');
+		assert.deepStrictEqual(after.value, expected.value);
+		assert.equal(after.metadataFlags & VERSION_REUSED, expected.metadataFlags & VERSION_REUSED);
+	});
+
 	it('applies a write whose predecessor two origins logged at one key and version', async () => {
 		const { Table, replay } = auditedTable();
 		const first = getIdOfRemoteNode('replay-collide-a', Table.auditStore);

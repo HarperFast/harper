@@ -27,6 +27,7 @@ import {
 	ResidencyPlacementError,
 } from './residencyMaps.ts';
 import { isDeepStrictEqual, types as utilTypes } from 'node:util';
+import { SOURCE_SYMBOL } from 'structon';
 import { createHash, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -934,9 +935,10 @@ const REREAD_COUNTED_ENTRIES = 1000;
 const MAX_REPLAY_COUNTED_EVICTIONS = 10_000;
 /** A log's entries at one key by table id and stored record key; null when they could not all be read. */
 type ReplayLogScan = Map<string, any[]> | null;
-// a struct record (randomAccessFields) keeps its fields on prototype accessors
-function plainRecord(record: any) {
-	return typeof record.toJSON === 'function' ? record.toJSON() : { ...record };
+// a struct record (randomAccessFields) keeps its stored fields on accessors; any other record's toJSON may be the
+// table's response serializer, which runs resolvers
+function storedFields(record: any) {
+	return record[SOURCE_SYMBOL] !== undefined && typeof record.toJSON === 'function' ? record.toJSON() : { ...record };
 }
 // one database's replay run: its key scans, least recently used first, how often each large one was evicted, and
 // the ones refused for good
@@ -15252,16 +15254,16 @@ export function makeTable(options): TableResourceClass {
 		const showsFrameEnd = () => {
 			if (!ends) return true;
 			const end = frameEnd(committedBy, txnLogKey, origin, recordKey);
-			if (end?.type === 'delete') return row.value == null;
-			if (end?.type === 'invalidate') return Boolean(row.metadataFlags & INVALIDATED);
-			if (end?.type !== 'put' || end.patchedAfter || row.value == null || row.metadataFlags & INVALIDATED) return false;
-			let put: any;
+			if (!end || end.patchedAfter) return false;
+			if (end.type === 'delete') return row.value == null;
+			if (end.type === 'invalidate') return Boolean(row.metadataFlags & INVALIDATED);
+			if (row.value == null || row.metadataFlags & INVALIDATED) return false;
 			try {
-				put = end.entry.getValue(primaryStore);
+				const put = end.entry.getValue(primaryStore);
+				return put != null && typeof put === 'object' && isDeepStrictEqual(storedFields(row.value), storedFields(put));
 			} catch {
 				return false;
 			}
-			return put != null && typeof put === 'object' && isDeepStrictEqual(plainRecord(row.value), plainRecord(put));
 		};
 		let atRow = true;
 		const budget = { steps: MAX_OUT_OF_ORDER_AUDIT_DEPTH };
@@ -15479,8 +15481,13 @@ export function makeTable(options): TableResourceClass {
 			}
 		}
 		if (records === null) {
-			if (!permanent) return null;
+			// a failure that may not last is retried, up to the re-read limit
+			if (!permanent && (cache.evictions.get(scanKey) ?? 0) + 1 < MAX_REPLAY_KEY_SCANS) {
+				cache.evictions.set(scanKey, (cache.evictions.get(scanKey) ?? 0) + 1);
+				return null;
+			}
 			size = 1;
+			cache.evictions.delete(scanKey);
 			cache.refused.add(scanKey);
 		}
 		for (const [key, evicted] of cache.scans) {
