@@ -15307,7 +15307,8 @@ export function makeTable(options): TableResourceClass {
 		existingEntry: Entry,
 		context: Context,
 		target?,
-		lockHeld?: boolean
+		lockHeld?: boolean,
+		waitingSince?: number
 	): Promise<Entry> {
 		const metadataFlags = existingEntry?.metadataFlags;
 
@@ -15360,6 +15361,8 @@ export function makeTable(options): TableResourceClass {
 		const lockAcquired = lockHeld || primaryStore.tryLock(id, () => wake());
 
 		if (!lockAcquired) {
+			const budget = sourceTimeoutMs;
+			const waitStart = budget ? (waitingSince ?? performance.now()) : undefined;
 			let timer: ReturnType<typeof setTimeout>;
 			if (heldFill) heldFill.waiters = (heldFill.waiters ?? 0) + 1;
 			await new Promise<void>((resolve) => {
@@ -15403,8 +15406,19 @@ export function makeTable(options): TableResourceClass {
 					if (stale) return stale;
 					throw heldFill.failure;
 				}
+				// a fill on another thread shares nothing here, so a request waits at most one timeout across its retries
+				if (waitStart !== undefined && performance.now() - waitStart >= budget) {
+					const error = new ServerError(
+						`Timed out after ${budget / 1000} seconds waiting for the record from its source`,
+						504
+					);
+					appendErrorContext(error, ` while resolving record ${id} for ${tableName}`);
+					const stale = staleOnError(error, context, id, entry?.value, entry?.version, entry?.receivedIdentityRefs);
+					if (stale) return stale;
+					throw error;
+				}
 				// try again — entry still not valid, need to actually fetch from source
-				return getFromSource(source, id, primaryStore.getEntry(id), context, target);
+				return getFromSource(source, id, primaryStore.getEntry(id), context, target, false, waitStart);
 			} else {
 				// served from cache after waiting for another request to resolve
 <<<<<<< HEAD
