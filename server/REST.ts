@@ -888,22 +888,25 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 	// plugin's raw urlPath did collide (mount '/a' + 'bc' and mount '/ab' + 'c' both gave '/abc').
 	const route = scope.routeFor(httpOptions as any);
 	const mountKey = `${route.host ?? ''}|${route.urlPath ?? ''}`;
-	if (eventStreamResume !== undefined) {
-		const routeMode = mountResumeModes.get(mountKey);
-		if (routeMode !== undefined && routeMode.mode !== eventStreamResume) {
-			throw new Error(
-				`rest.eventStreamResume is ${eventStreamResume} in ${scope.appName} but ${routeMode.mode} in ${routeMode.application}, which serves the same route; it applies to every table the route serves, so set it once`
-			);
-		}
-		mountResumeModes.set(mountKey, { mode: eventStreamResume, application: scope.appName });
+	const routeMode = mountResumeModes.get(mountKey);
+	if (eventStreamResume !== undefined && routeMode !== undefined && routeMode.mode !== eventStreamResume) {
+		throw new Error(
+			`rest.eventStreamResume is ${eventStreamResume} in ${scope.appName} but ${routeMode.mode} in ${routeMode.application}, which serves the same route; it applies to every table the route serves, so set it once`
+		);
 	}
-	if (startedMounts.has(mountKey)) return;
+	const declareResumeMode = () => {
+		if (eventStreamResume !== undefined && !routeMode)
+			mountResumeModes.set(mountKey, { mode: eventStreamResume, application: scope.appName });
+	};
+	if (startedMounts.has(mountKey)) return declareResumeMode();
 	startedMounts.add(mountKey);
 	scope.server.http(
 		(request: any, nextHandler) =>
 			request.isWebSocket ? undefined : http(request, nextHandler, resources, httpOptions, mountKey),
 		{ after: 'authentication', ...(httpOptions as any) }
 	);
+	// only once the route's handler is registered, so a failed registration declares nothing
+	declareResumeMode();
 	if ((httpOptions as any).webSocket === false) return;
 	scope.server.ws(
 		async (ws, request: any, chainCompletion) => {

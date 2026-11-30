@@ -10693,12 +10693,17 @@ export function makeTable(options): TableResourceClass {
 			const portable = request.portablePositions === true;
 			if (
 				portable &&
-				(request.reportProgress || request.resume !== undefined || request.databaseGeneration !== undefined)
+				(request.reportProgress ||
+					request.resume !== undefined ||
+					request.databaseGeneration !== undefined ||
+					request.rawEvents)
 			) {
 				throw new ClientError(
-					'portablePositions can not be combined with reportProgress, resume or databaseGeneration'
+					'portablePositions can not be combined with reportProgress, resume, databaseGeneration or rawEvents'
 				);
 			}
+			// a branch is a copy under its base's names, so a position from the base would pass its checks
+			if (portable && isBranch) throw new ClientError('portablePositions is not supported on an application branch');
 			const checkpointToken = request.resume === undefined ? undefined : validateCheckpoint(request.resume);
 			let plan: ResumePlan | undefined;
 			let admittedEpoch = 0;
@@ -10761,7 +10766,7 @@ export function makeTable(options): TableResourceClass {
 						if (!(request.startTime >= historyStart))
 							return new ResumeHistoryUnavailableError(PORTABLE_HISTORY_REFUSAL);
 						// the position is exclusive, so a floor on the next key has removed nothing after it
-						if (floorThrough !== undefined && !(floorThrough >= positionBefore(floor)))
+						if (floorThrough !== undefined && !(floor < Infinity && floorThrough >= positionBefore(floor)))
 							return new ResumeHistoryUnavailableError();
 					}
 				: undefined;
