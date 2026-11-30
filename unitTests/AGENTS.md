@@ -63,6 +63,15 @@ Worked example: `shedLinesFor()` in
 with the positive control in `injectForeignErrorLines()` / `assertForeignLinesWereCaptured()`
 just below it.
 
+### Remedy 3 — measure the heap in a process of its own
+
+A `process.memoryUsage()` delta has no identity to filter by, and on LMDB it has no synchronous
+window either: each `Table.subscribe()` leaves an lmdb-js read-transaction renewal timer that is
+released only on a timers-phase turn, the same turn in which the analytics aggregation can leave
+megabytes of unawaited writes in flight. Fork the test file and measure in the child, which does
+nothing else. Worked example: `measureInChildProcess()` in
+[`unitTests/resources/subscriptionRetention.test.js`](resources/subscriptionRetention.test.js).
+
 ### Candidates to convert (not confirmed flaky — do not describe as known-flaky)
 
 A grep for the same shape (a global logger swap followed by an absolute `.length` assertion)
