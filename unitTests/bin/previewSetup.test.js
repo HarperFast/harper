@@ -107,7 +107,19 @@ describe('harper preview setup (harper#3609)', () => {
 		);
 		assert.ok(await workflowPresent());
 
-		await assert.rejects(setup({ write_workflow: undefined }), (error) => !/Setup wrote/.test(error.message));
+		await assert.rejects(
+			setup({ write_workflow: undefined }),
+			(error) => /repository variable was not set/.test(error.message) && !/Setup wrote/.test(error.message)
+		);
+	});
+
+	it('refuses, changing nothing, a branch= other than the default branch pull_request_target runs from', async () => {
+		await assert.rejects(
+			setup({ branch: 'release' }),
+			/runs the workflow from the default branch, main, so trust policies pinned at branch=release could never match its runs\. Leave branch= out\. Nothing was changed\./
+		);
+		assert.strictEqual(enabled(), false);
+		assert.strictEqual(await workflowPresent(), false);
 	});
 
 	it('does not take a 404 for an absent variable on a repository it could not see', async () => {
@@ -214,6 +226,31 @@ describe('harper preview setup (harper#3609)', () => {
 		});
 		const notFound = 'echo "gh: Not Found (HTTP 404)" >&2; exit 1';
 		const forbidden = 'echo "gh: Must have admin rights to Repository. (HTTP 403)" >&2; exit 1';
+		// GitHub lists summaries; each policy's conditions and rules come from its own URL, at the scope that owns it.
+		const summaryOf = (entry) => {
+			const scope =
+				entry.source_type === 'Organization'
+					? `orgs/${entry.source}`
+					: entry.source_type === 'Enterprise'
+						? `enterprises/${entry.source}`
+						: 'repos/acme/shop';
+			return {
+				id: entry.id,
+				name: entry.name,
+				source_type: entry.source_type,
+				source: entry.source,
+				_links: { self: { href: `https://api.github.com/${scope}/actions/policies/${entry.id}` } },
+			};
+		};
+		const writeAnswer = async (name, value) => {
+			if (Array.isArray(value?.policies)) {
+				for (const entry of value.policies) {
+					if (!entry.hidden) await fs.writeFile(file(`detail-${entry.id}.answer`), JSON.stringify(entry));
+				}
+				value = { ...value, policies: value.policies.map(summaryOf) };
+			}
+			await fs.writeFile(file(`${name}.answer`), typeof value === 'string' ? value : JSON.stringify(value));
+		};
 		async function fakeGh({
 			repositoryAnswer = publicRepository(),
 			list = policyList([]),
@@ -226,7 +263,7 @@ describe('harper preview setup (harper#3609)', () => {
 			const answers = { repository: repositoryAnswer, list, page2, contents };
 			for (const [name, value] of Object.entries(answers)) {
 				if (value === undefined || value.script) continue;
-				await fs.writeFile(file(`${name}.answer`), typeof value === 'string' ? value : JSON.stringify(value));
+				await writeAnswer(name, value);
 			}
 			const answer = (name, fallback) =>
 				answers[name] === undefined ? fallback : (answers[name].script ?? `cat '${file(`${name}.answer`)}'`);
@@ -236,6 +273,8 @@ describe('harper preview setup (harper#3609)', () => {
 					'  auth*) exit 1 ;;\n' +
 					`  *POST*actions/policies*) cat > '${file('posted.json')}'; ${create} ;;\n` +
 					`  *actions/policies*page=2*) ${answer('page2', notFound)} ;;\n` +
+					`  *actions/policies/[0-9]*) for a; do last=$a; done; id=\${last##*/}; ` +
+					`if [ -f '${file('detail-')}'"$id".answer ]; then cat '${file('detail-')}'"$id".answer; else ${notFound}; fi ;;\n` +
 					`  *actions/policies*) ${answer('list', notFound)} ;;\n` +
 					`  *contents/*) ${answer('contents', notFound)} ;;\n` +
 					`  *POST*) ${variableCreate} ;;\n` +
@@ -293,45 +332,64 @@ describe('harper preview setup (harper#3609)', () => {
 			);
 			assert.ok(text.indexOf('can deploy previews of shop') < text.indexOf('Created the Actions event policy'));
 			assert.ok(text.indexOf('Set the HARPER_PREVIEW_TARGET') < text.indexOf('Created the Actions event policy'));
+			assert.doesNotMatch(text, /once an Actions event policy allows/);
+			assert.deepStrictEqual(await fs.readdir(path.dirname(path.join(directory, WORKFLOW))), ['preview.yaml']);
 		});
 
-		it('allows every event the workflow runs on, read from the default branch', async () => {
+		it('creates none for a workflow other than its starter, and prints only the steps', async () => {
 			await writeCheckoutWorkflow(dispatchWorkflow());
-			await fakeGh({ contents: dispatchWorkflow() });
-			await setup({ write_workflow: undefined, actions_policy: true });
-			assert.deepStrictEqual((await posted()).rules[0].parameters.allowed_events, [
-				'workflow_dispatch',
-				'pull_request_target',
-			]);
-			assert.ok((await ghCalls()).some((call) => /contents\/\.github\/workflows\/preview\.yaml\?ref=main/.test(call)));
-		});
-
-		it('creates none when the default branch runs the workflow on other events than this checkout', async () => {
-			await writeCheckoutWorkflow(starterPreviewWorkflow({ app: 'shop', branch: 'main' }));
 			await fakeGh({ contents: dispatchWorkflow() });
 			await setup({ write_workflow: undefined, actions_policy: true });
 			assert.strictEqual(await wasPosted(), false);
 			assert.match(
 				printed(),
-				/preview\.yaml on main runs on workflow_dispatch, pull_request_target, and the copy here on pull_request_target\. Make the copy here and the one on main agree, then run setup again\./
+				/Setup creates one only for the starter workflow it writes, since the policy lets every job in \.github\/workflows\/preview\.yaml run on pull_request_target\./
 			);
 			assert.doesNotMatch(printed(), /printf/);
+			assert.deepStrictEqual(await policyCalls(), []);
 			assert.strictEqual(enabled(), true);
 		});
 
-		it('changes nothing when an Active policy already allows the event, and names any event it leaves out', async () => {
-			await writeCheckoutWorkflow(dispatchWorkflow());
-			await fakeGh({ contents: dispatchWorkflow(), list: policyList([policy({ name: 'Allow Harper previews' })]) });
-			await setup({ write_workflow: undefined, actions_policy: true });
+		it('creates none when the default branch has another copy of the workflow than its starter', async () => {
+			await fakeGh({ contents: dispatchWorkflow() });
+			await setup({ actions_policy: true });
+			assert.strictEqual(await wasPosted(), false);
+			assert.match(
+				printed(),
+				/preview\.yaml on main is not the starter it writes\. Commit the starter to main, then run setup again\./
+			);
+			assert.ok((await ghCalls()).some((call) => /contents\/\.github\/workflows\/preview\.yaml\?ref=main/.test(call)));
+		});
+
+		it('creates none when the default branch copy changed while setup ran', async () => {
+			const changed = file('changed.answer');
+			await fs.writeFile(changed, dispatchWorkflow());
+			const marker = file('enabled.marker');
+			await fakeGh({ contents: { script: `if [ -f '${marker}' ]; then cat '${changed}'; else ${notFound}; fi` } });
+			const stub = cliOperationsModule.cliOperations;
+			cliOperationsModule.cliOperations = async (request, ...rest) => {
+				if (request.operation === 'enable_previews') await fs.writeFile(marker, '');
+				return stub(request, ...rest);
+			};
+			await setup({ actions_policy: true });
+			assert.strictEqual(await wasPosted(), false);
+			assert.match(
+				printed(),
+				/Setup created none: \.github\/workflows\/preview\.yaml on main changed while setup ran\. Run setup again\./
+			);
+			assert.doesNotMatch(printed(), /printf/);
+		});
+
+		it('changes nothing when an Active policy already allows the event', async () => {
+			await fakeGh({ list: policyList([policy({ name: 'Allow Harper previews' })]) });
+			await setup({ actions_policy: true });
 			assert.strictEqual(await wasPosted(), false);
 			assert.match(
 				printed(),
 				/✓ The Actions event policy "Allow Harper previews" on acme\/shop already allows pull_request_target for \.github\/workflows\/preview\.yaml\./
 			);
-			assert.match(
-				printed(),
-				/The policy "Allow Harper previews" leaves out workflow_dispatch, which \.github\/workflows\/preview\.yaml also runs on, so those runs are blocked/
-			);
+			assert.ok((await policyCalls()).some((call) => call.endsWith('repos/acme/shop/actions/policies/1')));
+			assert.doesNotMatch(printed(), /once an Actions event policy allows/);
 		});
 
 		it('leaves a disabled policy for the file, or one that leaves the event out, as it is and says what to change', async () => {
@@ -366,6 +424,7 @@ describe('harper preview setup (harper#3609)', () => {
 			await fakeGh({ list: policyList([organization]) });
 			await setup({ actions_policy: true });
 			assert.strictEqual(await wasPosted(), false);
+			assert.ok((await policyCalls()).some((call) => call.endsWith('orgs/acme/actions/policies/1')));
 			assert.match(
 				printed(),
 				/The organization policy "Previews" \(acme\) is Active for \.github\/workflows\/preview\.yaml, through a pattern, and its Restrict events leaves out pull_request_target: its owner has to allow pull_request_target for acme\/shop and \.github\/workflows\/preview\.yaml\./
@@ -394,7 +453,20 @@ describe('harper preview setup (harper#3609)', () => {
 			await fakeGh({ list: policyList([withoutRules]) });
 			await setup({ actions_policy: true });
 			assert.strictEqual(await wasPosted(), false);
-			assert.match(printed(), /Setup created none: GitHub did not list the rules of policy "Mystery"\./);
+			assert.match(printed(), /Setup created none: GitHub did not show the rules of policy "Mystery"\./);
+		});
+
+		it("creates none when GitHub will not show a policy's details, and prints the steps and the command", async () => {
+			await fakeGh({
+				list: policyList([policy({ source_type: 'Organization', source: 'acme', name: 'Org rules', hidden: true })]),
+			});
+			await setup({ actions_policy: true });
+			assert.strictEqual(await wasPosted(), false);
+			assert.match(
+				printed(),
+				/Setup could not read its Actions policies \(GitHub did not show the details of organization policy "Org rules" \(acme\) \(gh: Not Found \(HTTP 404\)\)\), so it created none\./
+			);
+			assert.match(printed(), /printf '%s' /);
 		});
 
 		it('falls back to the steps and the command when GitHub refuses, without failing setup', async () => {
@@ -428,12 +500,16 @@ describe('harper preview setup (harper#3609)', () => {
 			assert.match(text, /Setup could not create the policy \(gh: Must have admin rights to Repository\. \(HTTP 403\)/);
 			assert.match(text, /Or, as an admin of acme\/shop:\n {2}printf '%s' /);
 			assert.match(text, /Set the HARPER_PREVIEW_TARGET variable on acme\/shop/);
+			assert.match(
+				text,
+				/Commit \.github\/workflows\/preview\.yaml once an Actions event policy allows pull_request_target for it, as above: GitHub blocks its runs until then\./
+			);
 		});
 
 		it('reports a policy a failed request created rather than asking for another', async () => {
 			const allowing = file('allowing.answer');
-			await fs.writeFile(allowing, JSON.stringify(policyList([policy({ name: POLICY_NAME })])));
 			await fakeGh({ create: 'echo "gh: context deadline exceeded" >&2; exit 1' });
+			await writeAnswer('allowing', policyList([policy({ name: POLICY_NAME })]));
 			const script = await fs.readFile(path.join(directory, 'bin', 'gh'), 'utf8');
 			await fs.writeFile(
 				path.join(directory, 'bin', 'gh'),
@@ -468,35 +544,8 @@ describe('harper preview setup (harper#3609)', () => {
 			assert.doesNotMatch(printed(), /printf '%s'/);
 		});
 
-		it('vouches for the default branch copy before it allows events for it', async () => {
-			const unsafe = starterPreviewWorkflow({ app: 'shop', branch: 'main' }).replace(
-				"    if: vars.HARPER_PREVIEW_TARGET != '' && github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository\n",
-				''
-			);
-			assert.notStrictEqual(unsafe, starterPreviewWorkflow({ app: 'shop', branch: 'main' }));
-			await fakeGh({ contents: unsafe });
-			await setup({ actions_policy: true });
-			assert.strictEqual(await wasPosted(), false);
-			assert.match(
-				printed(),
-				/preview\.yaml on main is not the copy here, and setup cannot vouch for it: job "deploy" runs for pull requests from forks.*Make the copy here and the one on main agree, then run setup again\./
-			);
-			assert.doesNotMatch(printed(), /printf/);
-		});
-
-		it('reads the workflow from the default branch, whatever branch= says', async () => {
-			await setup({ branch: 'release', actions_policy: true });
-			const reads = (await ghCalls()).filter((call) => call.includes('contents/'));
-			assert.deepStrictEqual(
-				reads.map((call) => /\?ref=(\S+)/.exec(call)?.[1]),
-				['main']
-			);
-		});
-
-		it('creates its own policy beside one that covers the file through a pattern, naming the events that one blocks', async () => {
-			await writeCheckoutWorkflow(dispatchWorkflow());
+		it('creates its own policy beside one that only a pattern says covers the file', async () => {
 			await fakeGh({
-				contents: dispatchWorkflow(),
 				list: policyList([
 					policy({
 						name: 'Broad',
@@ -504,12 +553,9 @@ describe('harper preview setup (harper#3609)', () => {
 					}),
 				]),
 			});
-			await setup({ write_workflow: undefined, actions_policy: true });
+			await setup({ actions_policy: true });
 			assert.ok(await wasPosted());
-			assert.match(
-				printed(),
-				/The policy "Broad", through a pattern, leaves out workflow_dispatch, which \.github\/workflows\/preview\.yaml also runs on/
-			);
+			assert.doesNotMatch(printed(), /already allows/);
 		});
 
 		it('does not take an exclude pattern as leaving the file out of a blocking policy', async () => {
@@ -530,7 +576,7 @@ describe('harper preview setup (harper#3609)', () => {
 			await fakeGh({ list: policyList([withoutRules]) });
 			await setup({ actions_policy: true });
 			assert.strictEqual(await wasPosted(), false);
-			assert.match(printed(), /GitHub did not list the rules of policy "Off"/);
+			assert.match(printed(), /GitHub did not show the rules of policy "Off"/);
 		});
 
 		it('does not count a policy for every workflow as allowing the file when an exclude pattern may leave it out', async () => {
@@ -566,7 +612,7 @@ describe('harper preview setup (harper#3609)', () => {
 			await fakeGh({ list: policyList([summary]) });
 			await setup({ actions_policy: true });
 			assert.strictEqual(await wasPosted(), false);
-			assert.match(printed(), /GitHub did not list the rules of policy "Summary"/);
+			assert.match(printed(), /GitHub did not show the rules of policy "Summary"/);
 		});
 
 		it('does not create the policy when it cannot read the policies again just before', async () => {
@@ -638,6 +684,7 @@ describe('harper preview setup (harper#3609)', () => {
 					/The cluster is set up, but \.github\/workflows\/preview\.yaml appeared while setup ran, so setup did not write it\. Run setup again to check it\.\nThe Actions event policy was not created/
 				);
 				assert.strictEqual(await fs.readFile(path.join(directory, WORKFLOW), 'utf8'), 'someone else wrote this\n');
+				assert.deepStrictEqual(await fs.readdir(path.dirname(path.join(directory, WORKFLOW))), ['preview.yaml']);
 				assert.strictEqual(await wasPosted(), false);
 				assert.ok(await variableCreated());
 			});
@@ -679,6 +726,10 @@ describe('harper preview setup (harper#3609)', () => {
 			assert.strictEqual(await wasPosted(), false);
 			assert.match(text, /acme\/shop is public: from December 2, 2026, GitHub Actions blocks pull_request_target/);
 			assert.match(text, /Setup creates the policy with actions_policy=true\./);
+			assert.match(
+				text,
+				/Commit \.github\/workflows\/preview\.yaml once an Actions event policy allows pull_request_target for it/
+			);
 			assert.match(text, /\| gh api --hostname github\.com --method POST/);
 			assert.ok(text.indexOf('is public') < text.indexOf('can deploy previews of shop'));
 		});

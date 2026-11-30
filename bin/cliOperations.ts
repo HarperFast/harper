@@ -806,12 +806,8 @@ export async function resolveRequestOptions(req: any, exit = true): Promise<{ op
 		// is running and that we can communicate with it.
 		console.error(`Connecting to local ${PRODUCT_NAME} instance`);
 		initConfig();
-		if (!getHdbPid()) {
-			console.error(LOCAL_NOT_RUNNING_MESSAGE);
-			process.exit(1);
-		}
-
-		if (!fs.existsSync(getConfigPath(terms.CONFIG_PARAMS.OPERATIONSAPI_NETWORK_DOMAINSOCKET))) {
+		if (!getHdbPid() || !fs.existsSync(getConfigPath(terms.CONFIG_PARAMS.OPERATIONSAPI_NETWORK_DOMAINSOCKET))) {
+			if (!exit) throw new CliOperationFailure(LOCAL_NOT_RUNNING_MESSAGE);
 			console.error(LOCAL_NOT_RUNNING_MESSAGE);
 			process.exit(1);
 		}
