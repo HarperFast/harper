@@ -645,7 +645,8 @@ export function withoutCredentials(value: string): string {
 			return url.href;
 		}
 	} catch {}
-	return value.replace(/^((?:[a-z][a-z0-9+.-]*:)?\/\/)?[^/?#@]*@/i, '$1');
+	// To the last `@` of the authority, as the URL parser reads it: a password can hold one too.
+	return value.replace(/^((?:[a-z][a-z0-9+.-]*:)?\/\/)?[^/?#]*@/i, '$1');
 }
 
 /**
@@ -840,10 +841,27 @@ export class VariableNamesAnotherCluster extends Error {
 	statusCode = 400;
 }
 
-/** Whether a step of the workflow runs HarperFast/deploy-action with the variable as its `target`. */
+/**
+ * Whether a step of the workflow runs HarperFast/deploy-action with the variable as its `target`: named in an
+ * expression there, or in an `env` entry of the step, job or workflow that such an expression reads.
+ */
 export function passesTargetToDeployAction(content: string, name: string): boolean {
 	const { workflow } = parseWorkflow(content);
-	const reference = new RegExp(String.raw`\bvars\s*(?:\.\s*${name}\b|\[\s*(['"])${name}\1\s*\])`, 'i');
+	const variable = new RegExp(String.raw`\bvars\s*(?:\.\s*${name}\b|\[\s*(['"])${name}\1\s*\])`, 'i');
+	const envEntry = /\benv\s*(?:\.\s*([A-Za-z_][\w-]*)|\[\s*(['"])([^'"]+)\2\s*\])/g;
+	const expressions = (value: unknown): string[] =>
+		typeof value === 'string' ? [...value.matchAll(/\$\{\{([\s\S]*?)\}\}/g)].map((match) => match[1]) : [];
+	const reaches = (value: unknown, scopes: any[], depth: number): boolean =>
+		expressions(value).some(
+			(expression) =>
+				variable.test(expression) ||
+				(depth < 3 &&
+					[...expression.matchAll(envEntry)].some((match) => {
+						const key = match[1] ?? match[3];
+						const scope = scopes.find((env) => env && typeof env === 'object' && Object.hasOwn(env, key));
+						return scope !== undefined && reaches(scope[key], scopes, depth + 1);
+					}))
+		);
 	const jobs = workflow?.jobs && typeof workflow.jobs === 'object' ? Object.values(workflow.jobs) : [];
 	return jobs.some(
 		(job: any) =>
@@ -852,8 +870,7 @@ export function passesTargetToDeployAction(content: string, name: string): boole
 				(step: any) =>
 					typeof step?.uses === 'string' &&
 					/^HarperFast\/deploy-action@/i.test(step.uses.trim()) &&
-					typeof step.with?.target === 'string' &&
-					reference.test(step.with.target)
+					reaches(step.with?.target, [step.env, job.env, workflow?.env], 0)
 			)
 	);
 }
