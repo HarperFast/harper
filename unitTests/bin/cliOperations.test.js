@@ -1964,6 +1964,29 @@ describe('cliOperations', () => {
 			assert.deepStrictEqual(exits, []);
 		});
 
+		it('throws, rather than exits, when no local Harper is running', async () => {
+			// The block's saved login would make this a remote call; the local path is the one under test.
+			fs.removeSync(path.join(testDir, '.harperdb'));
+			commonUtilsModule.httpRequest = async () => {
+				throw new Error('no request expected');
+			};
+			const original = { initConfig: configUtilsModule.initConfig, getHdbPid: processManagementModule.getHdbPid };
+			configUtilsModule.initConfig = () => {};
+			processManagementModule.getHdbPid = () => undefined;
+			try {
+				await assert.rejects(
+					cliOperationsModule.cliOperations({ operation: 'describe_all' }, true, { exit: false }),
+					(error) => error instanceof cliOperationsModule.CliOperationFailure && /is not running/.test(error.message)
+				);
+				assert.deepStrictEqual(exits, []);
+				await assert.rejects(cliOperationsModule.cliOperations({ operation: 'describe_all' }, true), ProcessExitSignal);
+				assert.deepStrictEqual(exits.slice(0, 1), [1]);
+			} finally {
+				configUtilsModule.initConfig = original.initConfig;
+				processManagementModule.getHdbPid = original.getHdbPid;
+			}
+		});
+
 		it('throws a connection failure in the words it would have printed', async () => {
 			commonUtilsModule.httpRequest = async () => {
 				throw Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' });

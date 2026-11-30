@@ -19,7 +19,7 @@ const PAGE_SIZE = 100;
 const MAX_PAGES = 10;
 const PATTERN_CHARACTERS = /[*?[\]{}()!+@]/;
 
-export interface ActionsPolicyBody {
+interface ActionsPolicyBody {
 	name: string;
 	enforcement: 'active';
 	conditions: { workflow_path: { include: string[]; exclude: string[] } };
@@ -54,9 +54,36 @@ function policyFailure(result: { reason: string; status?: number }): string {
 		: result.reason;
 }
 
-function listActionsPolicies(repository: string): { policies: any[] } | { reason: string } {
-	const policies: any[] = [];
-	for (let page = 1; page <= MAX_PAGES; page++) {
+const isRepositoryLevel = (policy: any) => (policy?.source_type ?? 'Repository') === 'Repository';
+
+function policyLabel(policy: any): string {
+	if (isRepositoryLevel(policy)) return `policy "${policy?.name}"`;
+	return `${String(policy.source_type).toLowerCase()} policy "${policy?.name}"${policy.source ? ` (${policy.source})` : ''}`;
+}
+
+/** The list holds summaries; a policy's conditions and rules come from its own URL, under the scope that owns it. */
+function readPolicyDetails(summary: any): { policy: any } | { reason: string } {
+	const href = summary?._links?.self?.href;
+	let path: string | undefined;
+	try {
+		const url = new URL(href);
+		if (url.protocol === 'https:' && url.hostname === 'api.github.com') path = url.pathname.slice(1);
+	} catch {}
+	if (!path) return { reason: `GitHub did not link the details of ${policyLabel(summary)}` };
+	const result = gh(['-H', API_VERSION_HEADER, path]);
+	if ('reason' in result)
+		return { reason: `GitHub did not show the details of ${policyLabel(summary)} (${result.reason})` };
+	try {
+		return { policy: { ...summary, ...JSON.parse(result.stdout) } };
+	} catch {
+		return { reason: `GitHub answered the details of ${policyLabel(summary)} with something other than JSON` };
+	}
+}
+
+function readActionsPolicies(repository: string): { policies: any[] } | { reason: string } {
+	const summaries: any[] = [];
+	let listed = false;
+	for (let page = 1; page <= MAX_PAGES && !listed; page++) {
 		const result = gh([
 			'-H',
 			API_VERSION_HEADER,
@@ -70,13 +97,22 @@ function listActionsPolicies(repository: string): { policies: any[] } | { reason
 			return { reason: 'GitHub answered with something other than JSON' };
 		}
 		if (!Array.isArray(body?.policies)) return { reason: 'GitHub answered without a list of policies' };
-		policies.push(...body.policies);
+		summaries.push(...body.policies);
 		// A page can come back shorter than asked, so the total decides when GitHub gives one.
 		const total = Number.isSafeInteger(body.total_count) ? body.total_count : undefined;
-		if (total === undefined ? body.policies.length < PAGE_SIZE : policies.length >= total) return { policies };
-		if (body.policies.length === 0) return { reason: `GitHub listed ${policies.length} of ${total} policies` };
+		listed = total === undefined ? body.policies.length < PAGE_SIZE : summaries.length >= total;
+		if (!listed && body.policies.length === 0) {
+			return { reason: `GitHub listed ${summaries.length} of ${total} policies` };
+		}
 	}
-	return { reason: `it lists more than ${MAX_PAGES * PAGE_SIZE} policies` };
+	if (!listed) return { reason: `it lists more than ${MAX_PAGES * PAGE_SIZE} policies` };
+	const policies: any[] = [];
+	for (const summary of summaries) {
+		const details = readPolicyDetails(summary);
+		if ('reason' in details) return details;
+		policies.push(details.policy);
+	}
+	return { policies };
 }
 
 function readWorkflowOnBranch(
@@ -121,30 +157,22 @@ function coverage(policy: any, workflow: string): 'every' | 'path' | 'pattern' |
 	return covered && exclude.some(matches) ? 'pattern' : covered;
 }
 
-const isRepositoryLevel = (policy: any) => (policy?.source_type ?? 'Repository') === 'Repository';
-
-function policyLabel(policy: any): string {
-	if (isRepositoryLevel(policy)) return `policy "${policy?.name}"`;
-	return `${String(policy.source_type).toLowerCase()} policy "${policy?.name}"${policy.source ? ` (${policy.source})` : ''}`;
-}
-
 type PolicyPlan =
-	| { action: 'create'; notes: string[] }
-	| { action: 'allowed'; by: string[]; notes: string[] }
+	| { action: 'create' }
+	| { action: 'allowed'; by: string[] }
 	| { action: 'conflict'; problems: string[] }
 	| { action: 'unknown'; reason: string };
 
 /**
  * Only an Active policy allows or blocks, and an event runs only if every Active event policy covering the file lists
- * it. One that covers the file only through a pattern can block, and can leave other events out, but never counts as
- * allowing. A policy someone made for the file and turned off is theirs to change, so setup adds none beside it.
+ * it. One that covers the file only through a pattern can block but never counts as allowing. A policy someone made
+ * for the file and turned off is theirs to change, so setup adds none beside it.
  */
 function planActionsPolicy(policies: any[], repository: string, workflow: string, events: string[]): PolicyPlan {
 	const blocking: string[] = [];
 	const inactive: string[] = [];
 	const unreadable: string[] = [];
 	const allowing: string[] = [];
-	const notes: string[] = [];
 	for (const policy of policies) {
 		const covers = coverage(policy, workflow);
 		if (!covers) continue;
@@ -171,13 +199,6 @@ function planActionsPolicy(policies: any[], repository: string, workflow: string
 			);
 		} else if (active) {
 			if (covers !== 'pattern') allowing.push(policyLabel(policy));
-			const leftOut = events.filter((event) => !allows(event));
-			if (leftOut.length > 0) {
-				notes.push(
-					`The ${policyLabel(policy)}${through} leaves out ${leftOut.join(', ')}, which ${workflow} also runs on, so ` +
-						'those runs are blocked; add them to its allowed events if they should run.'
-				);
-			}
 		} else if (ownedForFile) {
 			inactive.push(
 				`Policy "${policy.name}" targets ${workflow} but is ${policy.enforcement === 'evaluate' ? 'in evaluate mode' : 'disabled'}, ` +
@@ -188,11 +209,11 @@ function planActionsPolicy(policies: any[], repository: string, workflow: string
 	}
 	if (blocking.length > 0) return { action: 'conflict', problems: blocking };
 	if (unreadable.length > 0) {
-		return { action: 'unknown', reason: `GitHub did not list the rules of ${unreadable.join(', ')}` };
+		return { action: 'unknown', reason: `GitHub did not show the rules of ${unreadable.join(', ')}` };
 	}
-	if (allowing.length > 0) return { action: 'allowed', by: allowing, notes };
+	if (allowing.length > 0) return { action: 'allowed', by: allowing };
 	if (inactive.length > 0) return { action: 'conflict', problems: inactive };
-	return { action: 'create', notes };
+	return { action: 'create' };
 }
 
 function previewActionsPolicy(workflow: string, events: string[]): ActionsPolicyBody {
@@ -240,10 +261,6 @@ function printFallback(repository: GithubRepository, workflow: string, why: stri
 	console.log(chalk.yellow(lines.join('\n')));
 }
 
-function printNotes(notes: string[]): void {
-	for (const note of notes) console.log(chalk.yellow(`  ${note}`));
-}
-
 function printPlan(repository: GithubRepository, workflow: string, plan: PolicyPlan, body: ActionsPolicyBody): void {
 	if (plan.action === 'allowed') {
 		console.log(
@@ -251,7 +268,6 @@ function printPlan(repository: GithubRepository, workflow: string, plan: PolicyP
 				`✓ The Actions event ${plan.by.join(', ')} on ${repository.fullName} already allows pull_request_target for ${workflow}.`
 			)
 		);
-		printNotes(plan.notes);
 	} else if (plan.action === 'conflict') {
 		console.log(
 			chalk.yellow(
@@ -267,37 +283,51 @@ function printPlan(repository: GithubRepository, workflow: string, plan: PolicyP
 
 const normalized = (content: string) => content.replace(/\r\n/g, '\n');
 
-function sameEvents(left: string[], right: string[]): boolean {
-	return left.length === right.length && left.every((event) => right.includes(event));
-}
-
-export interface ActionsPolicySetup {
+interface ActionsPolicySetup {
 	repository: GithubRepository;
 	workflow: string;
+	/** What the checkout has at the workflow path, or the starter setup is about to write there. */
 	checkoutWorkflow?: string;
-	workflowProblems: (content: string) => string[];
+	/** The starter setup writes for these arguments, the only workflow it creates a policy for. */
+	starterWorkflow: string;
 	/** The policy lowers GitHub's default protection for the file, so creating it takes a yes. */
 	consent?: boolean;
 	interactive: boolean;
 }
 
+/** The policy to create, and the copy of the workflow on the default branch that consent was given for. */
+interface PlannedPolicy {
+	body: ActionsPolicyBody;
+	branch: string;
+	live: string | undefined;
+}
+
 /**
- * `pull_request_target` runs the copy on the default branch, so the policy allows that copy's events, and only for a
- * copy setup can vouch for: the one it checked here, or one that passes the same check. When the default branch has
- * no copy yet, the one here is what will run once committed.
+ * The policy lets every job in the file run on `pull_request_target`, and setup's workflow check covers only the jobs
+ * that hold the preview identity, so setup creates one only for the starter it writes. It has to be what the default
+ * branch runs, since `pull_request_target` runs that copy, or what it will run once committed when there is none yet.
  */
-function verifiedEvents(setup: ActionsPolicySetup): { events: string[] } | { reason: string } {
+function verifiedEvents(
+	setup: ActionsPolicySetup
+): { events: string[]; branch: string; live?: string } | { reason: string } {
 	const { repository, workflow, checkoutWorkflow } = setup;
 	if (PATTERN_CHARACTERS.test(workflow)) {
 		return {
 			reason: `Setup created none: a policy reads ${workflow} as a pattern, which can take in other workflows.`,
 		};
 	}
-	const checkoutEvents = checkoutWorkflow === undefined ? undefined : workflowTriggerEvents(checkoutWorkflow);
-	if (!checkoutEvents?.includes(PULL_REQUEST_TARGET)) {
+	if (checkoutWorkflow === undefined) return { reason: `Setup created none: it did not read ${workflow} here.` };
+	if (normalized(checkoutWorkflow) !== normalized(setup.starterWorkflow)) {
 		return {
-			reason: `Setup created none: it did not read ${workflow} here, and the policy has to allow every event that file runs on.`,
+			reason:
+				`Setup creates one only for the starter workflow it writes, since the policy lets every job in ${workflow} ` +
+				"run on pull_request_target. Check that no job in it runs a pull request's code with the repository's " +
+				'token or secrets before you allow the event.',
 		};
+	}
+	const events = workflowTriggerEvents(checkoutWorkflow);
+	if (!events?.includes(PULL_REQUEST_TARGET)) {
+		return { reason: `Setup created none: ${workflow} does not run on pull_request_target.` };
 	}
 	const branch = repository.defaultBranch;
 	if (!branch) return { reason: `Setup created none: it did not learn ${repository.fullName}'s default branch.` };
@@ -305,65 +335,53 @@ function verifiedEvents(setup: ActionsPolicySetup): { events: string[] } | { rea
 	if ('reason' in onBranch) {
 		return { reason: `Setup could not read ${workflow} on ${branch} (${onBranch.reason}), so it created none.` };
 	}
-	if ('absent' in onBranch) return { events: checkoutEvents };
-	const commitAndRerun = `Make the copy here and the one on ${branch} agree, then run setup again.`;
+	if ('absent' in onBranch) return { events, branch };
 	if (normalized(onBranch.content) !== normalized(checkoutWorkflow)) {
-		let problems: string[];
-		try {
-			problems = setup.workflowProblems(onBranch.content);
-		} catch (error) {
-			problems = [(error as Error).message];
-		}
-		if (problems.length > 0) {
-			return {
-				reason: `Setup created none: ${workflow} on ${branch} is not the copy here, and setup cannot vouch for it: ${problems.join('; ')}. ${commitAndRerun}`,
-			};
-		}
-	}
-	const live = workflowTriggerEvents(onBranch.content);
-	if (!live || !sameEvents(live, checkoutEvents)) {
 		return {
-			reason:
-				`Setup created none: ${workflow} on ${branch} runs on ${live?.join(', ') ?? 'events setup cannot read'}, and ` +
-				`the copy here on ${checkoutEvents.join(', ')}. ${commitAndRerun}`,
+			reason: `Setup created none: ${workflow} on ${branch} is not the starter it writes. Commit the starter to ${branch}, then run setup again.`,
 		};
 	}
-	return { events: live };
+	return { events, branch, live: normalized(onBranch.content) };
 }
 
-export async function prepareActionsPolicy(setup: ActionsPolicySetup): Promise<ActionsPolicyBody | undefined> {
+/**
+ * Runs before anything changes. `pending` is whether the workflow still needs a policy that is not in place, so a
+ * starter written in this run should wait for one.
+ */
+export async function prepareActionsPolicy(
+	setup: ActionsPolicySetup
+): Promise<{ planned?: PlannedPolicy; pending: boolean }> {
 	const { repository, workflow } = setup;
-	if (repository.private === true) return undefined;
+	if (repository.private === true) return { pending: false };
 	if (repository.private !== false) {
 		printFallback(repository, workflow, '');
-		return undefined;
+		return { pending: false };
 	}
 	if (setup.consent === false) {
 		printFallback(repository, workflow, 'Setup did not create one (actions_policy=false).');
-		return undefined;
+		return { pending: true };
 	}
 	const verified = verifiedEvents(setup);
 	if ('reason' in verified) {
 		printFallback(repository, workflow, verified.reason);
-		return undefined;
+		return { pending: true };
 	}
 	const body = previewActionsPolicy(workflow, verified.events);
-	const listed = listActionsPolicies(repository.fullName);
-	if ('reason' in listed) {
+	const read = readActionsPolicies(repository.fullName);
+	if ('reason' in read) {
 		printFallback(
 			repository,
 			workflow,
-			`Setup could not read its Actions policies (${listed.reason}), so it created none.`,
+			`Setup could not read its Actions policies (${read.reason}), so it created none.`,
 			body
 		);
-		return undefined;
+		return { pending: true };
 	}
-	const plan = planActionsPolicy(listed.policies, repository.fullName, workflow, verified.events);
+	const plan = planActionsPolicy(read.policies, repository.fullName, workflow, verified.events);
 	if (plan.action !== 'create') {
 		printPlan(repository, workflow, plan, body);
-		return undefined;
+		return { pending: plan.action !== 'allowed' };
 	}
-	printNotes(plan.notes);
 	if (repository.canAdminister === false) {
 		printFallback(
 			repository,
@@ -371,7 +389,7 @@ export async function prepareActionsPolicy(setup: ActionsPolicySetup): Promise<A
 			`Setup created none: the gh account is not an admin of ${repository.fullName}, which a policy takes.`,
 			body
 		);
-		return undefined;
+		return { pending: true };
 	}
 	let consent: boolean | undefined = setup.consent;
 	if (consent === undefined && setup.interactive) {
@@ -391,28 +409,41 @@ export async function prepareActionsPolicy(setup: ActionsPolicySetup): Promise<A
 				: 'Setup did not create one.',
 			body
 		);
-		return undefined;
+		return { pending: true };
 	}
 	console.log(chalk.gray(`Setup will create the Actions event policy "${body.name}" once previews are enabled.`));
-	return body;
+	return { planned: { body, branch: verified.branch, live: verified.live }, pending: true };
 }
 
-export function createActionsPolicy(repository: GithubRepository, workflow: string, body: ActionsPolicyBody): void {
+/** Returns whether a policy now allows the event. */
+export function createActionsPolicy(repository: GithubRepository, workflow: string, planned: PlannedPolicy): boolean {
+	const { body } = planned;
 	const events = body.rules[0].parameters.allowed_events;
-	const replan = (): PolicyPlan | { listFailure: string } => {
-		const listed = listActionsPolicies(repository.fullName);
-		if ('reason' in listed) return { listFailure: listed.reason };
-		return planActionsPolicy(listed.policies, repository.fullName, workflow, events);
+	// Consent covered the events of the copy read then; one changed since may run on others.
+	const onBranch = readWorkflowOnBranch(repository.fullName, workflow, planned.branch);
+	const live = 'content' in onBranch ? normalized(onBranch.content) : undefined;
+	if ('reason' in onBranch || live !== planned.live) {
+		printFallback(
+			repository,
+			workflow,
+			`Setup created none: ${workflow} on ${planned.branch} ${'reason' in onBranch ? `could not be read again (${onBranch.reason})` : 'changed while setup ran'}. Run setup again.`
+		);
+		return false;
+	}
+	const replan = (): PolicyPlan | { readFailure: string } => {
+		const read = readActionsPolicies(repository.fullName);
+		if ('reason' in read) return { readFailure: read.reason };
+		return planActionsPolicy(read.policies, repository.fullName, workflow, events);
 	};
 	const before = replan();
-	if ('listFailure' in before) {
-		const why = `Setup could not read its Actions policies again (${before.listFailure}), so it created none.`;
+	if ('readFailure' in before) {
+		const why = `Setup could not read its Actions policies again (${before.readFailure}), so it created none.`;
 		printFallback(repository, workflow, why, body);
-		return;
+		return false;
 	}
 	if (before.action !== 'create') {
 		printPlan(repository, workflow, before, body);
-		return;
+		return before.action === 'allowed';
 	}
 	const result = gh(
 		['-H', API_VERSION_HEADER, '--method', 'POST', `repos/${repository.fullName}/actions/policies`, '--input', '-'],
@@ -428,23 +459,23 @@ export function createActionsPolicy(repository: GithubRepository, workflow: stri
 						'under Settings > Actions > Policies, shows what was blocked.'
 				)
 		);
-		return;
+		return true;
 	}
 	// A request that timed out may still have created it.
 	const after = replan();
-	if (!('listFailure' in after) && after.action === 'allowed') {
+	if (!('readFailure' in after) && after.action === 'allowed') {
 		printPlan(repository, workflow, after, body);
-		return;
+		return true;
 	}
-	const unverified = 'listFailure' in after || after.action !== 'create';
 	const why = `Setup could not create the policy (${policyFailure(result)}).`;
-	if (unverified) {
+	if ('readFailure' in after || after.action !== 'create') {
 		printFallback(
 			repository,
 			workflow,
 			`${why} It may have been created anyway: look in Settings > Actions > Policies.`
 		);
-		return;
+		return false;
 	}
 	printFallback(repository, workflow, why, body);
+	return false;
 }

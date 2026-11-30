@@ -1,5 +1,6 @@
 import chalk from 'chalk';
-import { accessSync, constants, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { accessSync, constants, existsSync, linkSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { prompts } from '../utility/interactivePrompts.ts';
 import { cliOperations, transportContext } from './cliOperations.ts';
@@ -132,6 +133,12 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 	const notes: string[] = [];
 	const repository = await resolveGithubRepository(args, interactive, notes);
 	const branch = rawStringArg(args, 'branch') ?? repository.defaultBranch ?? 'main';
+	if (repository.defaultBranch && branch !== repository.defaultBranch) {
+		throw usageError(
+			`pull_request_target runs the workflow from the default branch, ${repository.defaultBranch}, so trust policies ` +
+				`pinned at branch=${branch} could never match its runs. Leave branch= out. Nothing was changed.`
+		);
+	}
 	if (!rawStringArg(args, 'branch') && !repository.defaultBranch) {
 		notes.push(
 			`The repository's default branch was not looked up; the policies pin "${branch}" (pass branch= if not).`
@@ -212,25 +219,20 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 			);
 		}
 	}
-	const starter =
-		writeWorkflow && checkout
-			? starterPreviewWorkflow({
-					app,
-					branch,
-					environment,
-					domain: domain === defaultDomain ? undefined : domain,
-					credential,
-					shared: dataMode === 'shared',
-				})
-			: undefined;
+	const starterWorkflow = starterPreviewWorkflow({
+		app,
+		branch,
+		environment,
+		domain: domain === defaultDomain ? undefined : domain,
+		credential,
+		shared: dataMode === 'shared',
+	});
+	const starter = writeWorkflow && checkout ? starterWorkflow : undefined;
 	const actionsPolicy = await prepareActionsPolicy({
 		repository,
 		workflow,
 		checkoutWorkflow: starter ?? checkout?.content,
-		workflowProblems: (content) => {
-			const check = checkPreviewWorkflowFile(content, branch, environment, PREVIEW_CLEANUP_ENVIRONMENT);
-			return [...check.problems, ...(check.unsafe ?? [])];
-		},
+		starterWorkflow,
 		consent: args.actions_policy,
 		interactive,
 	});
@@ -303,8 +305,11 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 	}
 	let workflowWritten = true;
 	if (starter && checkout) {
+		// Written whole under a name only this run uses, then linked into place, which fails rather than replace a file.
+		const staged = `${checkout.path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
 		try {
-			writeFileSync(checkout.path, starter, { flag: 'wx' });
+			writeFileSync(staged, starter, { flag: 'wx' });
+			linkSync(staged, checkout.path);
 			console.log(
 				chalk.green(
 					`✓ Wrote ${workflow}. Once setup finishes, commit it to ${branch}: pull_request_target runs it from there.`
@@ -312,16 +317,15 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 			);
 		} catch (error) {
 			workflowWritten = false;
-			if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
-				try {
-					rmSync(checkout.path, { force: true });
-				} catch {}
-			}
 			unfinished.push(
 				(error as NodeJS.ErrnoException).code === 'EEXIST'
 					? `The cluster is set up, but ${workflow} appeared while setup ran, so setup did not write it. Run setup again to check it.`
 					: `The cluster is set up, but ${workflow} was not written (${(error as Error).message}). Run setup again with write_workflow=true to write it.`
 			);
+		} finally {
+			try {
+				rmSync(staged, { force: true });
+			} catch {}
 		}
 	}
 	for (const note of notes) console.log(chalk.yellow(`  ${note}`));
@@ -330,10 +334,19 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 	} catch (error) {
 		unfinished.push((error as Error).message);
 	}
-	if (actionsPolicy && workflowWritten) createActionsPolicy(repository, workflow, actionsPolicy);
-	else if (actionsPolicy) {
+	let policyPending = actionsPolicy.pending;
+	if (actionsPolicy.planned && workflowWritten) {
+		policyPending = !createActionsPolicy(repository, workflow, actionsPolicy.planned);
+	} else if (actionsPolicy.planned) {
 		unfinished.push(
 			`The Actions event policy was not created, since it allows the events of the ${workflow} setup did not write.`
+		);
+	}
+	if (starter && workflowWritten && policyPending && unfinished.length === 0) {
+		console.log(
+			chalk.yellow(
+				`  Commit ${workflow} once an Actions event policy allows pull_request_target for it, as above: GitHub blocks its runs until then.`
+			)
 		);
 	}
 	if (unfinished.length > 0) {
