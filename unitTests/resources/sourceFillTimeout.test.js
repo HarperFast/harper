@@ -355,6 +355,47 @@ describe('Source fill timeout', function () {
 		}
 	});
 
+	it("gives a fetch it starts after waiting on another thread's fill only the rest of its timeout", async function () {
+		if (isLmdb) this.skip();
+		const otherThread = new RocksDatabase(TimeoutTable.primaryStore.rootStore.path).open();
+		try {
+			assert.equal(otherThread.tryLock('elsewhere-then-silent'), true);
+			const started = performance.now();
+			const waiting = settled(read('elsewhere-then-silent'));
+			await delay((TIMEOUT * 2) / 3);
+			otherThread.unlock('elsewhere-then-silent');
+			const { reason, at } = await waiting;
+			assert.equal(reason?.statusCode, 504);
+			assert.match(reason.message, timedOutMessage('elsewhere-then-silent'));
+			assert.equal(sourceCalls, 1, 'the read fetched for itself');
+			assert.ok(at - started < TIMEOUT + 150, `failed after ${at - started}ms`);
+		} finally {
+			otherThread.close();
+		}
+	});
+
+	it('ends a wait at its timeout when another thread takes the record again as it retries', async function () {
+		if (isLmdb) this.skip();
+		const otherThread = new RocksDatabase(TimeoutTable.primaryStore.rootStore.path).open();
+		try {
+			assert.equal(otherThread.tryLock('taken-again'), true);
+			const started = performance.now();
+			const waiting = settled(read('taken-again'));
+			await waitFor(() => parked === 1);
+			await delay((TIMEOUT * 2) / 3);
+			otherThread.unlock('taken-again');
+			assert.equal(otherThread.tryLock('taken-again'), true);
+			await waitFor(() => parked === 2);
+			const { reason, at } = await waiting;
+			assert.equal(reason?.statusCode, 504);
+			assert.equal(sourceCalls, 0);
+			assert.ok(at - started < TIMEOUT + 150, `failed after ${at - started}ms`);
+		} finally {
+			otherThread.unlock('taken-again');
+			otherThread.close();
+		}
+	});
+
 	it('does not call the source for a call still queued when its fill times out', async function () {
 		// each blocking call holds the event loop while the call to the source queues behind it,
 		// one dispatch per event loop turn, until long after the queued fill's timeout
@@ -464,6 +505,25 @@ describe('Source fill timeout', function () {
 			assert.equal(reason.statusCode, 504);
 			assert.ok(at - started < 1000, `failed after ${at - started}ms`);
 			await waitFor(() => !Table.primaryStore.hasLock('repeated'));
+		});
+
+		it('applies the timeout of a repeated registration that passes another object of the same name', async function () {
+			const Table = freshTable();
+			getDatabases();
+			const hanging = () => ({
+				name: 'Origin',
+				get() {
+					sourceCalls++;
+					return new Promise((resolve, reject) => pendingCalls.push({ resolve, reject }));
+				},
+			});
+			Table.sourcedFrom(hanging(), { timeout: 60 });
+			Table.sourcedFrom(hanging(), { timeout: 0.05 });
+			const started = performance.now();
+			const { reason, at } = await settled(read('renamed', undefined, Table));
+			assert.equal(reason?.statusCode, 504);
+			assert.ok(at - started < 1000, `failed after ${at - started}ms`);
+			await waitFor(() => !Table.primaryStore.hasLock('renamed'));
 		});
 	});
 });
