@@ -15426,7 +15426,6 @@ export function makeTable(options): TableResourceClass {
 					if (stale) return stale;
 					throw heldFill.failure;
 				}
-				// threads share no fill
 				if (waitStart !== undefined && performance.now() - waitStart >= budget) {
 					const error = new ServerError(
 						`Timed out after ${budget / 1000} seconds waiting for the record from its source`,
