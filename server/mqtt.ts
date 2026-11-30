@@ -957,7 +957,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 									const deadline = Date.now() + takeoverTimeout;
 									if (previous) await beforeDeadline(previous, deadline, packet.protocolVersion);
 									// a client that left while it waited takes nothing over
-									if (disconnected) return;
+									if (disconnected || draining) return;
 									// a durable session has one owner: an older connection for this client on this thread gives
 									// way, to a clean start too, and its last save lands before this one reads or deletes
 									const older = clientSessionsOf(clientId);
@@ -968,7 +968,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 											deadline,
 											packet.protocolVersion
 										);
-										if (disconnected) return;
+										if (disconnected || draining) return;
 									}
 								}
 								return getSession({
@@ -977,11 +977,15 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 								} as any);
 							})() as any;
 							session = await session;
-							if (!session) return;
 							if (draining) {
-								session.disconnect(true);
+								// Packets waiting on CONNECT must see that this session was never admitted.
+								const rejected = session;
+								session = undefined;
+								rejected?.disconnect(true);
+								if (!disconnected) closeSocket(socket);
 								return;
 							}
+							if (!session) return;
 							connection.session = session;
 							session.closeConnection = closeConnection;
 							session.userProvenance = userProvenance;
