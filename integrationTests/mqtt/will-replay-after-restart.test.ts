@@ -213,7 +213,8 @@ suite('MQTT will replay after a crash (harper#3034, harper#4427)', { skip: skipS
 							next = await connect({ clientId: id });
 							return true;
 						} catch (error) {
-							if ((error as NodeJS.ErrnoException).code !== 'ECONNREFUSED') throw error;
+							const code = (error as NodeJS.ErrnoException).code;
+							if (code !== 'ECONNREFUSED' && code !== 'ECONNRESET') throw error;
 							return false;
 						}
 					}, 30_000),
