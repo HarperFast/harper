@@ -59,10 +59,10 @@ export function searchOpening(result: any): (Promise<unknown> & { release?: () =
 	);
 }
 
-/** `readToEnd`: the consumer read the result to its end, so a cursor it opened has already closed. */
-export function releaseSearchOpening(opening: any, readToEnd?: boolean): void {
+/** `consumed`: the consumer may have read an operand to its end, and such an operand can refuse a new cursor. */
+export function releaseSearchOpening(opening: any, consumed?: boolean): void {
 	try {
-		opening.release?.(readToEnd)?.then?.(null, logReleaseFailure);
+		opening.release?.(consumed)?.then?.(null, logReleaseFailure);
 	} catch (error) {
 		logReleaseFailure(error);
 	}
@@ -1138,7 +1138,7 @@ function authorizeSearchResult(result: any, user: any) {
 							const derived = result.headers ? result.data : result;
 							if (opening && derived && typeof derived === 'object') {
 								if (Object.isExtensible(derived)) derived[SEARCH_OPENING] ??= opening;
-								else if (!(sealedOpenings ??= new WeakMap()).has(derived)) sealedOpenings.set(derived, opening);
+								else if (!derived[SEARCH_OPENING]) (sealedOpenings ??= new WeakMap()).set(derived, opening);
 							}
 						}
 					}

@@ -963,7 +963,6 @@ const AUTHORIZATION_TRANSFORM_METHODS = ['map', 'filter', 'concat', 'flatMap', '
 const SEARCH_OPENING_TRANSFORMS = Symbol('searchOpeningTransforms');
 const JOINED_OPENING = Symbol('joinedOpening');
 const OPENING_EMBEDDED = Symbol('openingEmbedded');
-// a join nested in another is reached by both walks
 const releasedJoins = new WeakSet<object>();
 /** A text search starts its read when its opening is awaited, so a join starts none until every joined model call answers. */
 function startJoinedOpening(joined: any): Promise<undefined> {
@@ -991,8 +990,7 @@ function joinOpenings(opening: any, other: any, operand: any) {
 		catch: (onRejected?: any) => joined.then(undefined, onRejected),
 		finally: (onFinally?: any) => (started ??= startJoinedOpening(joined)).finally(onFinally),
 	};
-	// after a read to the end, an operand without its own onDone is not opened again only to be closed
-	joined.release = (readToEnd?: boolean) => {
+	joined.release = (consumed?: boolean) => {
 		// a recursive walk overflows the stack on a deep chain, and a reused result is reached more than once
 		const pending = [joined];
 		const seen = new Set();
@@ -1011,7 +1009,7 @@ function joinOpenings(opening: any, other: any, operand: any) {
 			if (part.other) pending.push(part.other);
 			else if (!seen.has(part.operand)) {
 				seen.add(part.operand);
-				closeUnread(part.operand, !readToEnd);
+				closeUnread(part.operand, true, consumed);
 			}
 		}
 	};
@@ -1033,14 +1031,18 @@ function logCleanupFailure(error: unknown) {
  * A transform of a search result has no `onDone`; its opening's `release` reaches every search a concatenation
  * joined, where an iterator's return reaches only the first.
  */
-function closeUnread(results: any, openIterators = true) {
+function closeUnread(results: any, openIterators = true, consumed = false) {
 	if (!results || typeof results !== 'object') return;
 	cleanUp(() => {
 		if (results.onDone !== undefined) return results.onDone?.();
 		const release = results[SEARCH_OPENING]?.release;
 		if (release) return release();
-		if (openIterators && (results.iterate || results[Symbol.asyncIterator] || results[Symbol.iterator]))
-			return openIterator(results, { async: true }).return?.();
+		if (!openIterators || !(results.iterate || results[Symbol.asyncIterator] || results[Symbol.iterator])) return;
+		if (!consumed) return openIterator(results, { async: true }).return?.();
+		// a source read to its end can refuse a new cursor (LMDB: its transaction is done), and then holds nothing
+		try {
+			Promise.resolve(openIterator(results, { async: true }).return?.()).catch(() => {});
+		} catch {}
 	});
 }
 function openIterator(results: any, options: any) {
