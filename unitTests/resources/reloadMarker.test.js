@@ -247,7 +247,6 @@ describe('a replay that crosses a reload marker', () => {
 	};
 
 	const inBand = { reportProgress: true, [RESENDS_RELOAD_IN_BAND]: true };
-	// a string prefix's re-send reads none of its string-path descendants (harper#3481), so it stays refused
 	const resending = (label) =>
 		label === 'root'
 			? [

@@ -54,9 +54,9 @@ function encodeCheckpointId(checkpoint: SubscriptionCheckpoint): string | undefi
 
 /**
  * The per-event serializer of a built-in Table event stream. A checkpoint event, which the subscription queues
- * behind every event it covers, becomes a `harper-checkpoint` event whose `id` is the token. Until the client
- * holds one, each logged event carries its own log key as the id; a snapshot row never does, since it is state
- * and not a position.
+ * behind every event it covers, becomes a `harper-checkpoint` event whose `id` is the token, or, for one that
+ * names a reload marker, the marker's key. Until the client holds a token, each logged event carries its own log
+ * key as the id; a snapshot row never does, since it is state and not a position.
  */
 export function tableEventSerializer(
 	subscription: any,

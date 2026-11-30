@@ -520,7 +520,10 @@ describe('Per-origin subscription checkpoints (harper-pro#922 items 3–4)', fun
 
 			it('stays open, re-sends every row, and issues no position after the marker', async () => {
 				const T = tableInOwnDatabase();
-				const subscription = await T.subscribe({ ...inBand, checkpointInterval: 1000 });
+				// more rows than the queue's high-water mark, so the re-send waits for its consumer
+				await backfill(T, 300);
+				// no interval tick lands in the test: a token before the marker would change what the client holds
+				const subscription = await T.subscribe({ ...inBand, checkpointInterval: 3_600_000 });
 				const serialize = tableEventSerializer(subscription, { holdsToken: false, logKeyScope: '' }, (frame) => frame);
 				const taken = [];
 				const frames = [];
@@ -536,8 +539,6 @@ describe('Per-origin subscription checkpoints (harper-pro#922 items 3–4)', fun
 				const beforeReload = await certifiedCheckpoint(T, subscription);
 				const takenBeforeReload = taken.length;
 
-				// more rows than the queue's high-water mark, so the re-send waits for its consumer
-				await backfill(T, 300);
 				await T.writeReloadMarker();
 				const firstMarkerKey = lastMarkerKey(T);
 				await waitFor(() => subscription.queue?.length > 100);
@@ -569,8 +570,7 @@ describe('Per-origin subscription checkpoints (harper-pro#922 items 3–4)', fun
 				await waitFor(() => take().some((event) => event.value?.value === 'after'));
 				await sleep(2);
 				certify(T);
-				// longer than the checkpoint interval: a non-event
-				await sleep(1500);
+				assert.strictEqual(subscription.progressState.emitCheckpoint, undefined, 'its checkpoint events stop');
 				take();
 				assert.deepStrictEqual(
 					taken.slice(takenBeforeReload).filter((event) => event.checkpoint),
