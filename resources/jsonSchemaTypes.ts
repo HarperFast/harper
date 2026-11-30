@@ -48,34 +48,27 @@ export interface JsonSchemaFragment {
 	deprecated?: boolean;
 	/** Harper metadata beside `deprecated: true`; consumer surfaces fold it into `description`. */
 	deprecationReason?: string;
-	/** Harper metadata beside `deprecated: true`: an RFC 3339 date or date-time. */
+	/** Harper metadata beside `deprecated: true`: an ISO 8601 date, `YYYY-MM-DD`. */
 	sunset?: string;
 }
 
 export interface AttributeDeprecation {
 	reason?: string;
-	/** An RFC 3339 full-date (`2027-06-01`) or date-time, as declared. */
+	/** An ISO 8601 date, `YYYY-MM-DD`. */
 	sunset?: string;
 }
 
-const SUNSET_PATTERN =
-	/^(\d{4})-(\d{2})-(\d{2})(?:[Tt](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|([+-])(\d{2}):(\d{2})))?$/;
+const SUNSET_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
 
-/** RFC 3339 §5.6: a full-date, or a date-time whose time-offset is required. */
+/** An ISO 8601 calendar date, `YYYY-MM-DD`. */
 export function isSunsetDate(value: unknown): value is string {
 	if (typeof value !== 'string') return false;
 	const match = SUNSET_PATTERN.exec(value);
 	if (!match) return false;
-	const [year, month, day, hour, minute, second] = match.slice(1, 7).map(Number);
+	const [year, month, day] = match.slice(1).map(Number);
 	const lastDayOfMonth = new Date(0);
 	lastDayOfMonth.setUTCFullYear(year, month, 0);
-	if (month < 1 || month > 12 || day < 1 || day > lastDayOfMonth.getUTCDate()) return false;
-	if (match[4] === undefined) return true;
-	const [offsetHour, offsetMinute] = match[7] === undefined ? [0, 0] : [Number(match[8]), Number(match[9])];
-	if (hour > 23 || minute > 59 || second > 60 || offsetHour > 23 || offsetMinute > 59) return false;
-	const offset = (match[7] === '-' ? -1 : 1) * (offsetHour * 60 + offsetMinute);
-	// §5.7: a leap second is only ever 23:59:60 UTC
-	return second < 60 || (((hour * 60 + minute - offset) % 1440) + 1440) % 1440 === 1439;
+	return month >= 1 && month <= 12 && day >= 1 && day <= lastDayOfMonth.getUTCDate();
 }
 
 /**
@@ -354,7 +347,7 @@ function fragmentDeprecation(name: string, fragment: JsonSchemaFragment): Attrib
 	if (deprecationReason !== undefined && typeof deprecationReason !== 'string')
 		throw new TypeError(`Schema property "${name}.deprecationReason" must be a string`);
 	if (sunset !== undefined && !isSunsetDate(sunset))
-		throw new TypeError(`Schema property "${name}.sunset" must be an RFC 3339 date or date-time`);
+		throw new TypeError(`Schema property "${name}.sunset" must be an ISO 8601 date (YYYY-MM-DD)`);
 	if (!deprecated) {
 		if (deprecationReason !== undefined || sunset !== undefined)
 			throw new TypeError(`Schema property "${name}" declares a deprecation reason or sunset without deprecated: true`);
@@ -534,7 +527,6 @@ function emitAttributeSchema(
 	ancestors.add(attr);
 	try {
 		const fragment: JsonSchemaFragment = {};
-		// a client cannot stop sending the key it addresses records by
 		const deprecation = attr.isPrimaryKey ? undefined : attr.deprecated;
 		const reference = attr.relationship;
 		if (reference) {

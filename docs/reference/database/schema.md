@@ -573,7 +573,7 @@ type Product @table @export {
 ```
 
 - `reason` - Optional. Why the field is deprecated and what to use instead.
-- `sunset` - Optional. The date after which the field may be removed, as an RFC 3339 date (`2027-06-01`) or date-time (`2027-06-01T00:00:00Z`).
+- `sunset` - Optional. The date after which the field may be removed, as an ISO 8601 date such as `2027-06-01`.
 
 An argument given as `null` is the same as leaving it out. Harper's `schema.graphql` declares the `sunset` argument, so editors that validate against it accept it.
 

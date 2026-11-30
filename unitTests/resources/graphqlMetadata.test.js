@@ -330,7 +330,7 @@ describe('GraphQL parser — metadata capture (#1095)', () => {
 					title: String
 					legacyCode: String @deprecated
 					oldPrice: Int @deprecated(sunset: "2027-06-01", reason: "use priceCents")
-					clearance: Boolean @deprecated(reason: null, sunset: "2027-06-01T12:00:00Z")
+					clearance: Boolean @deprecated(reason: null, sunset: "2027-12-31")
 					tags: [String] @indexed @deprecated(reason: "use labels")
 				}
 			`);
@@ -352,9 +352,9 @@ describe('GraphQL parser — metadata capture (#1095)', () => {
 			assert.deepStrictEqual(Object.keys(deprecated), ['reason', 'sunset']);
 		});
 
-		it('accepts a null reason and a date-time sunset', () => {
+		it('accepts a null reason', () => {
 			assert.deepStrictEqual(attribute('DeprecatedProduct', 'clearance').deprecated, {
-				sunset: '2027-06-01T12:00:00Z',
+				sunset: '2027-12-31',
 			});
 		});
 
@@ -390,38 +390,21 @@ describe('GraphQL parser — metadata capture (#1095)', () => {
 				['name: String @deprecated(reason: 5)', /expects a string literal/],
 				['name: String @deprecated(reason: "a", reason: "b")', /declares "reason" more than once/],
 				['name: String @deprecated @deprecated', /declared more than once on "name"/],
-				['name: String @deprecated(sunset: "next year")', /RFC 3339 date/],
-				['name: String @deprecated(sunset: "2027-02-30")', /RFC 3339 date/],
-				['name: String @deprecated(sunset: "2027/06/01")', /RFC 3339 date/],
-				['name: String @deprecated(sunset: "2027-06-01T12:00")', /RFC 3339 date/],
-				['name: String @deprecated(sunset: "2027-06-01T24:00:00Z")', /RFC 3339 date/],
-				['name: String @deprecated(sunset: "2027-06-01T12:00:00+24:00")', /RFC 3339 date/],
-				['name: String @deprecated(sunset: "2027-13-01")', /RFC 3339 date/],
+				['name: String @deprecated(sunset: "next year")', /ISO 8601 date/],
+				['name: String @deprecated(sunset: "2027-02-30")', /ISO 8601 date/],
+				['name: String @deprecated(sunset: "2027/06/01")', /ISO 8601 date/],
+				['name: String @deprecated(sunset: "2027-06-01T12:00")', /ISO 8601 date/],
+				['name: String @deprecated(sunset: "2027-06-01T12:00:00Z")', /ISO 8601 date/],
+				['name: String @deprecated(sunset: "2027-13-01")', /ISO 8601 date/],
 			])
 				await assert.rejects(declare(field), (error) => error.statusCode === 400 && message.test(error.message), field);
 		});
 
-		it('accepts every RFC 3339 form of a sunset', () => {
+		it('accepts only a calendar date as a sunset', () => {
 			const { isSunsetDate } = require('#src/resources/jsonSchemaTypes');
-			for (const sunset of [
-				'2028-02-29',
-				'2027-06-01T12:00:00Z',
-				'2027-06-01t12:00:00z',
-				'2027-06-01T12:00:00.25-05:30',
-				'2016-12-31T23:59:60Z',
-				'2017-01-01T05:29:60+05:30',
-			])
+			for (const sunset of ['2028-02-29', '2027-06-01', '2027-12-31'])
 				assert.strictEqual(isSunsetDate(sunset), true, sunset);
-			for (const sunset of [
-				'2027-02-29',
-				'2027-04-31',
-				'2027-06-01T12:60:00Z',
-				'2027-06-01T12:00:00',
-				'2016-12-31T12:34:60Z',
-				'2016-12-31T23:59:60+01:00',
-				'2027-06-01 12:00:00Z',
-				20270601,
-			])
+			for (const sunset of ['2027-02-29', '2027-04-31', '2027-00-10', '2027-06-01T12:00:00Z', '27-06-01', 20270601])
 				assert.strictEqual(isSunsetDate(sunset), false, String(sunset));
 		});
 
@@ -446,7 +429,7 @@ describe('GraphQL parser — metadata capture (#1095)', () => {
 			for (const [fragment, message] of [
 				[{ deprecated: 'yes' }, /"bad\.deprecated" must be a boolean/],
 				[{ deprecated: true, deprecationReason: 5 }, /"bad\.deprecationReason" must be a string/],
-				[{ deprecated: true, sunset: 'soon' }, /"bad\.sunset" must be an RFC 3339 date/],
+				[{ deprecated: true, sunset: 'soon' }, /"bad\.sunset" must be an ISO 8601 date/],
 				[{ sunset: '2027-06-01' }, /without deprecated: true/],
 			])
 				assert.throws(() => projectPropertiesToAttributes({ bad: fragment }), message);

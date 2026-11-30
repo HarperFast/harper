@@ -331,7 +331,7 @@ directive @deprecated(
 	"""
 	reason: String = "No longer supported"
 	"""
-	The RFC 3339 date (2027-06-01) or date-time after which the field may be removed.
+	The ISO 8601 date (YYYY-MM-DD) after which the field may be removed.
 	"""
 	sunset: String
 ) on FIELD_DEFINITION | ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION | ENUM_VALUE

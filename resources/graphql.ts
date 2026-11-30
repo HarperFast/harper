@@ -170,7 +170,7 @@ function parseDeprecatedDirective(directive: DirectiveNode, fieldName: string): 
 	}
 	if (args.sunset !== undefined && !isSunsetDate(args.sunset))
 		throw new ClientError(
-			`@deprecated(sunset: ...) on "${fieldName}" expects an RFC 3339 date such as "2027-06-01" or a date-time`,
+			`@deprecated(sunset: ...) on "${fieldName}" expects an ISO 8601 date such as "2027-06-01"`,
 			400
 		);
 	// built in a fixed key order: the catalog compares rows by JSON, so reordered arguments are no change

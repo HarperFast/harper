@@ -782,16 +782,21 @@ describe('openApi — declared dialect compliance (3.0.3)', () => {
 		expect(body.properties.nothing).to.deep.equal({ nullable: true, enum: [null] });
 		expect(body.properties.emptyRequired).to.not.have.property('required');
 		expect(body.properties.status.enum, 'nullable enum admits null').to.deep.equal(['a', 'b', null]);
-		expect(body.properties.retired).to.deep.equal({
+		assert.deepStrictEqual(body.properties.retired, {
 			type: 'string',
 			description: 'Deprecated: use kind',
 			deprecated: true,
 		});
 		const parameters = doc.paths['/contract'].get.parameters;
 		const retired = parameters.find((parameter) => parameter.name === 'retired');
-		expect(retired.deprecated, 'a deprecated contract query parameter').to.equal(true);
-		expect(retired.schema).to.deep.equal({ type: 'string', description: 'Deprecated: use current', deprecated: true });
-		expect(parameters.find((parameter) => parameter.name === 'current')).to.not.have.property('deprecated');
+		assert.ok(retired, 'the contract query parameter is emitted');
+		assert.strictEqual(retired.deprecated, true, 'a deprecated contract query parameter');
+		assert.deepStrictEqual(retired.schema, {
+			type: 'string',
+			description: 'Deprecated: use current',
+			deprecated: true,
+		});
+		assert.strictEqual(parameters.find((parameter) => parameter.name === 'current').deprecated, undefined);
 	});
 
 	it('emits the properties under test (guards the walk assertions against an empty document)', () => {
