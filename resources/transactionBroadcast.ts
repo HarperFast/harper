@@ -543,14 +543,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 	// subscribersWithTxns is carried across batches so the end_txn signal fires only once the
 	// iterator truly drains, not at each yield point.
 	let subscribersWithTxns = subscriptions.pendingTxnSubscribers;
-	if (!auditLogIterable) {
-		// rocksdb will pass this in, but with lmdb, we have to re-create the iterable
-		auditLogIterable = auditStore.getRange({
-			start: subscriptions.lastTxnTime,
-			exclusiveStart: true,
-		});
-	}
-	const iterator = auditLogIterable[Symbol.iterator]?.() ?? auditLogIterable;
+	let iterator;
 	let processed = 0;
 	let yielded = false;
 	let iteratorFailed = false;
@@ -562,11 +555,26 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 	subscriptions.dispatching = true;
 	subscriptions.passYielded = false;
 	try {
+		try {
+			// rocksdb will pass this in, but with lmdb, we have to re-create the iterable
+			if (!auditLogIterable)
+				auditLogIterable = auditStore.getRange({
+					start: subscriptions.lastTxnTime,
+					exclusiveStart: true,
+				});
+			iterator = auditLogIterable[Symbol.iterator]?.() ?? auditLogIterable;
+		} catch (error) {
+			// LMDB opens its cursor here (a reader slot can run out); outside this try a throw would skip the
+			// finally that clears notifyScheduled, and every later commit would coalesce into a pass that never runs
+			warn('Audit log iterator failed during broadcast; stopping this pass', error);
+			iteratorFailed = true;
+			if (trackProgress) stopProgress(subscriptions);
+		}
 		if (freshPass) {
 			if (trackProgress) captureCeiling(subscriptions, auditStore);
 			else subscriptions.passCeiling = undefined;
 		}
-		while (true) {
+		while (!iteratorFailed) {
 			let result;
 			try {
 				result = iterator.next();
@@ -843,6 +851,9 @@ export function whenNextTransaction(auditStore) {
 			0,
 			{ scope: 'full-database' }
 		);
+	// registration skips a closed handle, and a promise no listener rotates would never settle
+	if (!auditStore.hasSubscriptionCommitListener && storeStatus(auditStore) === 'closed')
+		throw closingError(auditStore, auditStore.path);
 	if (!auditStore.nextTransaction) nextTransaction(auditStore);
 	return auditStore.nextTransaction;
 }

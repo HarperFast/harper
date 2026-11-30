@@ -110,6 +110,30 @@ describe('whenNextTransaction wakes for another thread’s commit', function () 
 		assert.equal(await Promise.race([wokenWithin(wake), workerFailure]), true);
 	});
 
+	it('a pass that cannot open the log still lets the next commit wake a waiter', async function () {
+		// the pass opens an LMDB range itself; RocksDB passes in its reusable one
+		if (!isLMDB) this.skip();
+		const Records = await openTable('commitWakeOpenFailure');
+		const { auditStore } = Records;
+		const subscription = await Records.subscribe({ isCollection: true });
+		try {
+			const getRange = auditStore.getRange;
+			auditStore.getRange = function () {
+				auditStore.getRange = getRange;
+				throw new Error('injected range failure');
+			};
+			const first = whenNextTransaction(auditStore);
+			await request({ database: 'commitWakeOpenFailure', id: 1 }, 'committed');
+			assert.equal(await Promise.race([wokenWithin(first), workerFailure]), true, 'the failed pass wakes');
+			assert.equal(auditStore.getRange, getRange, 'the pass tried to open the log');
+			const second = whenNextTransaction(auditStore);
+			await request({ database: 'commitWakeOpenFailure', id: 2 }, 'committed');
+			assert.equal(await Promise.race([wokenWithin(second), workerFailure]), true, 'the next commit wakes');
+		} finally {
+			subscription.end();
+		}
+	});
+
 	it('another thread’s commit wakes a waiter whose promise a same-thread pass created', async () => {
 		const Records = await openTable('commitWakeSameThread');
 		const { auditStore } = Records;
