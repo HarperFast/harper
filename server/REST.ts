@@ -781,7 +781,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 			else harperLogger.info(errorForLog(error));
 			if (statusCode === 405) {
 				if (error.method) titleSuffix = ` to handle HTTP method ${error.method.toUpperCase() || ''}`;
-				if (error.allow) {
+				if (Array.isArray(error.allow)) {
 					const allow = [...error.allow, 'trace', 'head', 'options'];
 					headers.setIfNone('Allow', allow.map((method) => method.toUpperCase()).join(', '));
 				}
