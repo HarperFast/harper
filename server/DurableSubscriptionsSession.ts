@@ -608,7 +608,8 @@ class SubscriptionsSession {
 			// A scoped will authorizes under its own embedded role, never the disconnecting
 			// session's user (which may be a later same-clientId reconnect).
 			if (will.user?._scopedToken) context.user = will.user;
-			await publishStoredWill(will, will.data, context, committed);
+			const publish = committed ? publishStoredWill : publishMessage;
+			await publish(will, will.data, context, committed);
 		}
 		return true;
 	}
