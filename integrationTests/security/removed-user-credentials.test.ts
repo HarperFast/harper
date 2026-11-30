@@ -222,6 +222,17 @@ suite('Stored user credential revocation', (ctx: ContextWithHarper) => {
 		}
 	);
 
+	test('Operations API logout clears a session that is still refused', { skip: skipOperationsLogin }, async () => {
+		await addUser('logout_refused_session');
+		const session = await issueCookie('logout_refused_session');
+		await expectStatus(await operation({ operation: 'drop_user', username: 'logout_refused_session' }, admin), 200);
+		const loggedOut = await operation({ operation: 'logout' }, session);
+		await expectStatus(loggedOut, 200);
+		strictEqual(loggedOut.headers.get('set-cookie'), null);
+		await addUser('logout_refused_session');
+		await expectStatus(await operation({ operation: 'user_info' }, session), 401);
+	});
+
 	test(
 		'a rejected token request leaves the accompanying cookie out of the audit event',
 		{ skip: skipOperationsLogin },
