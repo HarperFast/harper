@@ -511,6 +511,8 @@ describe('a replay that crosses a reload marker', () => {
 	for (const [label, scope] of [
 		['a single record', { id: 'team/back' }],
 		['a string prefix', { id: 'team/', isCollection: true }],
+		// its scan range also takes in other keys
+		['a numeric prefix', { id: 5, isCollection: true }],
 	]) {
 		it(`ends a live in-band subscription to ${label}, whose re-send cannot cover what the copy changed`, async () => {
 			const T = reloadTable();

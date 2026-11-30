@@ -10632,13 +10632,15 @@ export function makeTable(options): TableResourceClass {
 				table({ table: tableName, database: databaseName, schemaDefined, attributes, audit: true });
 			}
 			const inBand = (request as any)[RESENDS_RELOAD_IN_BAND] === true;
-			// a record's re-send cannot report that the copy removed it, and a string prefix's reads none of its
-			// string-path descendants (harper#3481), so those end at a reload, on LMDB too
-			const resendCoversScope = (request.isCollection ?? thisId == null) && typeof thisId !== 'string';
+			// Only a whole table's re-send covers what a copy changed: a record's cannot report that the copy removed
+			// it, and a prefix's scan range is not its scope (string-path descendants are missed, harper#3481, and other
+			// keys can fall inside it). Those end at a reload, on LMDB too.
+			const isCollection = request.isCollection ?? thisId == null;
+			const resendCoversScope = isCollection && thisId == null;
 			const state: SubscriberState = {
 				subscription: undefined,
 				thisId,
-				isCollection: request.isCollection ?? thisId == null,
+				isCollection,
 				rawEvents: Boolean(request.rawEvents),
 				getFullRecord: !request.rawEvents,
 				includeSuperseded: request.includeSuperseded ?? request.rawEvents ?? false,
@@ -10941,6 +10943,7 @@ export function makeTable(options): TableResourceClass {
 								if (resnapshots) {
 									state.reloadPending = true;
 									fenceReload(state, auditRecord.txnLogKey);
+									if (!isActive()) return;
 								} else if (thisId == null || isReload || isDescendantId(thisId, id)) {
 									// as live delivery converts it: a live entry dropped during the replay is delivered only here
 									const event = eventFromAudit(
@@ -11037,6 +11040,7 @@ export function makeTable(options): TableResourceClass {
 											);
 										state.reloadPending = true;
 										fenceReload(state, auditRecord.txnLogKey);
+										if (!isActive()) return;
 										continue;
 									}
 									const historyEntry = eventFromAudit(
