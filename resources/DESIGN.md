@@ -243,7 +243,7 @@ A bare `<table>/` row may lack `name` and `isPrimaryKey` (#3225), so use `isPrim
 
 ## Audit-store `'committed'` notification batching (`transactionBroadcast.ts`)
 
-**Registration is the delivery boundary**, except a backlog over one batch, a subscribe inside a dispatch, or an entry behind an uncommitted transaction (#2928; `subscriptionRegistrationBoundary.test.js`). Passes never share an iterator and skip a closing store. **The ancestor key walk must strictly shrink** (#2687; `transactionBroadcastKeyWalk.test.js`). **Ending a subscription never reshapes an array a loop walks** (`transactionBroadcastEndDuringDelivery.test.js`).
+**Registration is the delivery boundary**, except a backlog over one batch, a subscribe inside a dispatch, or an entry behind an uncommitted transaction (#2928; `subscriptionRegistrationBoundary.test.js`). Passes never share an iterator and skip a closing store. **The ancestor key walk must strictly shrink** (#2687; `transactionBroadcastKeyWalk.test.js`). **Ending a subscription never reshapes an array a loop walks** (`transactionBroadcastEndDuringDelivery.test.js`). **A wake shows its commit**: both branches reset the thread's LMDB read snapshot before rotating `nextTransaction`, since lmdb-js resets it after another thread's commit only on a timer that the next notification in the same dispatch can beat (`commitWakeVisibility.test.js`).
 
 ## `createBlob(readable)` and `table.put()` don't synchronously drain the source
 

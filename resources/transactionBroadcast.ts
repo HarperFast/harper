@@ -113,7 +113,14 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 					// No per-key listeners; skip the expensive audit-log iteration entirely. But still
 					// rotate the nextTransaction promise so any whenNextTransaction() waiter (used by
 					// outbound replication on databases with no local subscribers) wakes up.
-					if (auditStore.nextTransaction) nextTransaction(auditStore);
+					if (auditStore.nextTransaction) {
+						// The waiter must read this commit, but lmdb-js resets this thread's snapshot after another thread's
+						// commit only on a timer, which the next notification in the same dispatch can beat. Reading a
+						// closing store throws, and this runs from a native callback.
+						const status = (auditStore.rootStore ?? auditStore).status;
+						if (status !== 'closing' && status !== 'closed') auditStore.resetReadTxn?.();
+						nextTransaction(auditStore);
+					}
 					return;
 				}
 				if (databaseSubscriptions.notifyScheduled) return;
