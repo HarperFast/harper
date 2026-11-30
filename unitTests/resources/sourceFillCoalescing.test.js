@@ -418,6 +418,23 @@ describe('Concurrent source misses on one key', function () {
 		);
 	});
 
+	it('keep only the failed fetch context when a source reads another key of its own table', async function () {
+		respond = (id) => {
+			if (id.startsWith('outer-same')) return CoalescingTable.get('inner-same');
+			throw sourceError(500);
+		};
+		const results = await Promise.allSettled([
+			CoalescingTable.get('outer-same-a'),
+			CoalescingTable.get('outer-same-b'),
+		]);
+		assert.equal(sourceCalls, 3);
+		assert.equal(results[0].reason, results[1].reason);
+		assert.equal(
+			results[0].reason.message,
+			'origin answered 500 while resolving record inner-same for SourceFillCoalescingTable'
+		);
+	});
+
 	it('do not share a nested source failure that the nested source kept to its own request', async function () {
 		const OuterTable = table({
 			table: 'SourceFillCoalescingPrivateOuterTable',

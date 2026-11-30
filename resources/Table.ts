@@ -449,9 +449,10 @@ const DROPPED_SOURCE_CALL = Symbol('droppedSourceCall');
 // running then (one whose source read that table) does not share it either, while a source's reused error is
 // shared again by later fills
 const unsharedFailures = new WeakMap<object, number>();
-// when, and by which table, each failure was shared with its context: a fill of another table already running then
-// (an outer fill that receives it) adds no context of its own, which would reach every other request holding it
-const sharedFailures = new WeakMap<object, { at: number; table: unknown }>();
+// the fill that gave each shared failure its record context: a fill of another table, or one that started before it
+// (an outer fill whose source read that record), adds no context of its own, which would reach every other request
+// holding it; a later fill of the same table annotates a reused error again
+const sharedFailures = new WeakMap<object, { start: number; table: unknown }>();
 const STALE_IF_ERROR_STATUSES = new Set([500, 502, 503, 504]);
 // Cap on eviction-batch commits in flight at once, so commit I/O overlaps scan/staging without
 // letting an unbounded number of open transactions (and their snapshots) accumulate.
@@ -916,8 +917,9 @@ export function ttlSecondsOf(table: string, field: string, value: unknown): numb
 function sourceTimeoutMsOf(table: string, value: unknown): number {
 	if (value === undefined) return DEFAULT_SOURCE_TIMEOUT;
 	if (value === null) throw new ClientError(`timeout of '${table}' must be a non-negative number of seconds, got null`);
+	const number = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
 	const seconds =
-		typeof value === 'number' && Number.isFinite(value) && value > MAX_TTL_SECONDS
+		typeof number === 'number' && Number.isFinite(number) && number > MAX_TTL_SECONDS
 			? MAX_TTL_SECONDS
 			: ttlSecondsOf(table, 'timeout', value);
 	return seconds === 0 ? 0 : Math.min(Math.ceil(seconds * 1000), MAX_SET_TIMEOUT_MS);
@@ -13176,13 +13178,14 @@ export function makeTable(options): TableResourceClass {
 				throw DROPPED_SOURCE_CALL;
 			// call the data source if it exists and will fulfill our request for data
 			if (source && source.get && (!source.get.reliesOnPrototype || source.prototype.get)) {
-				if (source.available?.(existingEntry) !== false) {
-					if (source.available && fill.deadline !== undefined && performance.now() >= fill.deadline)
-						throw DROPPED_SOURCE_CALL;
-					sourceContext.source = source;
-					const resolvedData = await source.get(id, sourceContext);
-					if (resolvedData) return resolvedData;
+				if (source.available) {
+					const available = source.available(existingEntry) !== false;
+					if (fill.deadline !== undefined && performance.now() >= fill.deadline) throw DROPPED_SOURCE_CALL;
+					if (!available) return;
 				}
+				sourceContext.source = source;
+				const resolvedData = await source.get(id, sourceContext);
+				if (resolvedData) return resolvedData;
 			}
 		},
 		() => {
@@ -15375,7 +15378,9 @@ export function makeTable(options): TableResourceClass {
 				// only the fill holding the lock releases it; this thread's closed handle never hears of another
 				// thread's release, and its hasLock() throws, so a wait still settles
 				// and a wait no fill on this thread will settle ends at its budget even while the lock is held
-				const budgeted = waitStart !== undefined && heldFill?.source !== source;
+				const budgeted =
+					waitStart !== undefined &&
+					!(heldFill?.source === source && heldFill.deadline !== undefined && heldFill.deadline <= waitStart + budget);
 				const recheckIn = () =>
 					budgeted
 						? Math.min(sourceFillLockTimeout, Math.max(waitStart + budget - performance.now(), 0))
@@ -15418,7 +15423,8 @@ export function makeTable(options): TableResourceClass {
 					if (stale) return stale;
 					throw heldFill.failure;
 				}
-				// a fill on another thread shares nothing here, so a request waits at most one timeout across its retries
+				// the fill it waited on shared nothing (another thread's, or a different source's), so a request waits at
+				// most one timeout across its retries
 				if (waitStart !== undefined && performance.now() - waitStart >= budget) {
 					const error = new ServerError(
 						`Timed out after ${budget / 1000} seconds waiting for the record from its source`,
@@ -15482,8 +15488,8 @@ export function makeTable(options): TableResourceClass {
 								else reject(error);
 							}
 							if (TableResource.getResource !== unavailableResource) fill.failure = error;
-							appendErrorContext(error, ` while resolving record ${id} for ${tableName}`);
-							sharedFailures.set(error, { at: performance.now(), table: TableResource });
+							sharedFailures.set(error, { start, table: TableResource });
+							appendRecordContext(error, id);
 							if (leaderWaiting) {
 								const elapsed = performance.now() - start;
 								recordAction(elapsed, 'cache-resolution', tableName, null, 'fail');
@@ -15710,7 +15716,7 @@ export function makeTable(options): TableResourceClass {
 							logger.trace?.(`Could not record the cache resolution of ${tableName}`, error);
 						}
 					}
-					if (!issuanceFailed && !sourceContext.noCacheStore) {
+					if (!presetNoCacheStore && !sourceContext.noCacheStore) {
 						sharedEntry = resolvedEntry;
 						if (!requesterPin) moveClockPast(requesterLink?.transaction, resolvedVersion);
 					}
@@ -15729,17 +15735,17 @@ export function makeTable(options): TableResourceClass {
 					// AbortSignal.timeout). Leaving this promise unsettled hangs the caller forever,
 					// so every path here has to end in resolve() or reject().
 					try {
-						const sharedBy = sharedFailures.get(error);
-						const annotate = !(sharedBy?.at >= start && sharedBy.table !== TableResource);
+						const annotatedBy = sharedFailures.get(error);
+						const annotate = !(annotatedBy && (annotatedBy.table !== TableResource || annotatedBy.start > start));
 						// Not a thrown Response: REST serves it as the response, reading its body once and merging into its headers.
 						if (utilTypes.isNativeError(error)) {
 							if (presetNoCacheStore || sourceContext.noCacheStore) unsharedFailures.set(error, performance.now());
 							else if (TableResource.getResource !== unavailableResource && !(unsharedFailures.get(error) >= start)) {
 								fill.failure = error;
-								if (annotate) sharedFailures.set(error, { at: performance.now(), table: TableResource });
+								if (annotate) sharedFailures.set(error, { start, table: TableResource });
 							}
 						}
-						if (annotate) appendErrorContext(error, ` while resolving record ${id} for ${tableName}`);
+						if (annotate) appendRecordContext(error, id);
 						const stale = staleOnError(error, context, id, existingRecord, existingVersion, existingIdentityRefs);
 						if (stale) {
 							resolve(stale);
@@ -15756,7 +15762,7 @@ export function makeTable(options): TableResourceClass {
 					sourceContext.transaction.abort();
 					return;
 				}
-				if (issuanceFailed || context?.noCacheStore || sourceContext.noCacheStore || droppingTable) {
+				if (presetNoCacheStore || context?.noCacheStore || sourceContext.noCacheStore || droppingTable) {
 					// abort before we write any change. droppingTable is re-checked live (not just
 					// the noCacheStore snapshot taken at call start) because a call admitted before
 					// dropTable() began can still be sitting here after it started - the await above
@@ -15985,6 +15991,11 @@ export function makeTable(options): TableResourceClass {
 		});
 	}
 
+	function appendRecordContext(error: unknown, id: Id): void {
+		try {
+			appendErrorContext(error, ` while resolving record ${id} for ${tableName}`);
+		} catch {} // a key that cannot be stringified leaves the message as it is
+	}
 	function staleOnError(
 		error: any,
 		context: Context,
