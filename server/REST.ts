@@ -780,10 +780,10 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 			if (statusCode === 500) harperLogger.warn(errorForLog(error));
 			else harperLogger.info(errorForLog(error));
 			if (statusCode === 405) {
-				if (error.method) titleSuffix = ` to handle HTTP method ${error.method.toUpperCase() || ''}`;
+				if (error.method) titleSuffix = ` to handle HTTP method ${String(error.method).toUpperCase()}`;
 				if (Array.isArray(error.allow)) {
 					const allow = [...error.allow, 'trace', 'head', 'options'];
-					headers.setIfNone('Allow', allow.map((method) => method.toUpperCase()).join(', '));
+					headers.setIfNone('Allow', allow.map((method) => String(method).toUpperCase()).join(', '));
 				}
 			}
 		} else harperLogger.error(errorForLog(error));

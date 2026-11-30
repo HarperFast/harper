@@ -445,6 +445,9 @@ const EVICTION_BATCH_SIZE = 100;
 const COMMITTED_READ = { uncachedRead: true };
 const UNRESOLVED = Symbol('unresolved');
 const DROPPED_SOURCE_CALL = Symbol('droppedSourceCall');
+// failures a fill did not share because its source context was opted out of the cache, so a fill whose source read
+// that table does not share them either
+const unsharedFailures = new WeakSet<object>();
 const STALE_IF_ERROR_STATUSES = new Set([500, 502, 503, 504]);
 // Cap on eviction-batch commits in flight at once, so commit I/O overlaps scan/staging without
 // letting an unbounded number of open transactions (and their snapshots) accumulate.
@@ -906,15 +909,10 @@ export function ttlSecondsOf(table: string, field: string, value: unknown): numb
 		`${field} of '${table}' must be a non-negative number of seconds, got ${describeTtlValue(value)}`
 	);
 }
-/** A `sourcedFrom` `timeout` (seconds, or a numeric string) in milliseconds: the default when not given, 0 for none. */
+/** A `sourcedFrom` `timeout` in milliseconds: the default when not given, 0 for none. */
 function sourceTimeoutMsOf(table: string, value: unknown): number {
 	if (value === undefined) return DEFAULT_SOURCE_TIMEOUT;
-	const seconds =
-		typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN;
-	if (!(Number.isFinite(seconds) && seconds >= 0))
-		throw new ClientError(
-			`timeout of '${table}' must be a non-negative number of seconds, got ${describeTtlValue(value)}`
-		);
+	const seconds = ttlSecondsOf(table, 'timeout', value);
 	return seconds === 0 ? 0 : Math.min(Math.ceil(seconds * 1000), MAX_SET_TIMEOUT_MS);
 }
 /** A TTL field as the catalog holds it: absent unless a valid positive number of seconds. */
@@ -13167,7 +13165,8 @@ export function makeTable(options): TableResourceClass {
 		async (source, id, sourceContext, existingEntry, fill: SourceFill) => {
 			// a call queued past its fill's deadline has no request left to answer; the queue can dispatch it before
 			// the deadline's timer runs
-			if (fill.expired || performance.now() >= fill.deadline) throw DROPPED_SOURCE_CALL;
+			if (fill.expired || (fill.deadline !== undefined && performance.now() >= fill.deadline))
+				throw DROPPED_SOURCE_CALL;
 			// call the data source if it exists and will fulfill our request for data
 			if (source && source.get && (!source.get.reliesOnPrototype || source.prototype.get)) {
 				if (source.available?.(existingEntry) !== false) {
@@ -15470,7 +15469,8 @@ export function makeTable(options): TableResourceClass {
 							const leaderWaiting = !settled;
 							if (leaderWaiting) {
 								settled = true;
-								const stale = staleOnError(error, context, id, existingRecord, existingVersion, existingIdentityRefs);
+								const stale =
+									!lockHeld && staleOnError(error, context, id, existingRecord, existingVersion, existingIdentityRefs);
 								if (stale) resolve(stale);
 								else reject(error);
 							}
@@ -15671,7 +15671,6 @@ export function makeTable(options): TableResourceClass {
 				} catch (error) {
 					if (error === DROPPED_SOURCE_CALL) expireFill?.();
 					if (settled) {
-						// the deadline answered the requests
 						sourceContext.transaction.abort();
 						return;
 					}
@@ -15683,13 +15682,11 @@ export function makeTable(options): TableResourceClass {
 					try {
 						appendErrorContext(error, ` while resolving record ${id} for ${tableName}`);
 						// Not a thrown Response: REST serves it as the response, reading its body once and merging into its headers.
-						if (
-							utilTypes.isNativeError(error) &&
-							!issuanceFailed &&
-							!sourceContext.noCacheStore &&
-							TableResource.getResource !== unavailableResource
-						)
-							fill.failure = error;
+						if (utilTypes.isNativeError(error)) {
+							if (issuanceFailed || sourceContext.noCacheStore) unsharedFailures.add(error);
+							else if (TableResource.getResource !== unavailableResource && !unsharedFailures.has(error))
+								fill.failure = error;
+						}
 						const stale = staleOnError(error, context, id, existingRecord, existingVersion, existingIdentityRefs);
 						if (stale) {
 							resolve(stale);
@@ -15937,7 +15934,10 @@ export function makeTable(options): TableResourceClass {
 			const code = error?.code;
 			if (!(
 				((code === 'ECONNRESET' || code === 'ECONNREFUSED' || code === 'EAI_AGAIN') && !context?.mustRevalidate) ||
-				(context?.staleIfError && STALE_IF_ERROR_STATUSES.has(error?.statusCode ?? error?.status))
+				(context?.staleIfError &&
+					STALE_IF_ERROR_STATUSES.has(
+						error?.statusCode ?? (utilTypes.isNativeError(error) ? (error as any).status : undefined)
+					))
 			))
 				return;
 		} catch {

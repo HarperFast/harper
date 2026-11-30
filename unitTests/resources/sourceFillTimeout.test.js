@@ -245,6 +245,19 @@ describe('Source fill timeout', function () {
 		assert.equal(sourceCalls, 2);
 	});
 
+	it('reports a timed-out background refresh even when the read that started it accepts stale-if-error', async function () {
+		const StaleAllowed = class extends TimeoutTable {
+			allowStaleWhileRevalidate() {
+				return true;
+			}
+		};
+		await TimeoutTable.put('refreshed-quietly', { id: 'refreshed-quietly', name: 'stale' }, { expiresAt: 1 });
+		assert.equal((await read('refreshed-quietly', { staleIfError: true }, StaleAllowed)).name, 'stale');
+		await waitFor(() => warnings.some((warning) => timedOutMessage('refreshed-quietly').test(warning)), {
+			message: 'the timed-out refresh was not reported',
+		});
+	});
+
 	it('does not call the source for a call still queued when its fill times out', async function () {
 		// each blocking call holds the event loop while the call to the source queues behind it,
 		// one dispatch per event loop turn, until long after the queued fill's timeout
@@ -279,7 +292,7 @@ describe('Source fill timeout', function () {
 
 		it('rejects a timeout that is not a non-negative number of seconds before changing the table', function () {
 			const Table = freshTable();
-			for (const timeout of [-1, 'soon', '', NaN, Infinity, null, {}]) {
+			for (const timeout of [-1, 'soon', '', NaN, Infinity, {}]) {
 				assert.throws(
 					() => Table.sourcedFrom({ get() {} }, { timeout, expiration: 60 }),
 					/timeout of 'SourceFillTimeoutOption\d+' must be a non-negative number of seconds, got /
@@ -287,6 +300,7 @@ describe('Source fill timeout', function () {
 			}
 			assert.equal(Table.source, undefined);
 			assert.equal(Table.sourceOptions, undefined);
+			Table.sourcedFrom({ get() {} }, { timeout: null });
 		});
 
 		it('applies the timeout of a repeated registration of the same source, and keeps it when one omits it', async function () {
