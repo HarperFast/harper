@@ -15237,16 +15237,25 @@ export function makeTable(options): TableResourceClass {
 		const origin = nodeId ?? 0;
 		const id = write.key;
 		const recordKey = replayRecordKey(id);
-		if (fillsStub && needsOwnerBody(id, row) && frameEnd(committedBy, txnLogKey, origin, recordKey) !== 'invalidate')
+		if (
+			fillsStub &&
+			needsOwnerBody(id, row) &&
+			frameEnd(committedBy, txnLogKey, origin, recordKey)?.type !== 'invalidate'
+		)
 			return false;
 		// a row the write's own transaction left shows how that transaction ended for the record; live apply logs a
 		// delete or invalidate at a tie with a row that does not, such as a base copy at the same identity
 		const showsFrameEnd = () => {
 			if (!ends) return true;
 			const end = frameEnd(committedBy, txnLogKey, origin, recordKey);
-			if (end === 'delete') return row.value == null;
-			if (end === 'invalidate') return Boolean(row.metadataFlags & INVALIDATED);
-			return end === 'put';
+			if (end?.type === 'delete') return row.value == null;
+			if (end?.type === 'invalidate') return Boolean(row.metadataFlags & INVALIDATED);
+			return (
+				end?.type === 'put' &&
+				row.value != null &&
+				!(row.metadataFlags & INVALIDATED) &&
+				isDeepStrictEqual({ ...row.value }, { ...end.getValue(primaryStore) })
+			);
 		};
 		let atRow = true;
 		const budget = { steps: MAX_OUT_OF_ORDER_AUDIT_DEPTH };
@@ -15343,17 +15352,12 @@ export function makeTable(options): TableResourceClass {
 	}
 
 	/** The last put, delete or invalidate of the record in a write's transaction; null when its log could not be read. */
-	function frameEnd(
-		committedBy: DatabaseTransaction,
-		txnLogKey: number,
-		origin: number,
-		recordKey: string
-	): string | null | undefined {
+	function frameEnd(committedBy: DatabaseTransaction, txnLogKey: number, origin: number, recordKey: string): any {
 		const entries = replayLoggedEntries(committedBy, txnLogKey, origin, recordKey);
 		if (entries === null) return null;
-		let end: string | undefined;
+		let end: any;
 		for (const entry of entries ?? []) {
-			if (entry.type === 'put' || entry.type === 'delete' || entry.type === 'invalidate') end = entry.type;
+			if (entry.type === 'put' || entry.type === 'delete' || entry.type === 'invalidate') end = entry;
 		}
 		return end;
 	}
