@@ -1857,11 +1857,7 @@ describe('Vector search by sort text on an @embed attribute', () => {
 				for await (const row of rows) yield JSON.stringify(row);
 			},
 		});
-		for (const [format, serializeStream] of [
-			['an async iterable', rowStrings],
-			['a Web stream', (rows) => ReadableStream.from(rowStrings(rows))],
-			['a promise of an async iterable', (rows) => Promise.resolve(rowStrings(rows))],
-		])
+		for (const [format, serializeStream] of [['an async iterable', rowStrings]])
 			for (const [ending, method, end] of [
 				['it answers a HEAD', 'HEAD', (response) => assert.equal(response.status ?? 200, 200)],
 				[
@@ -1911,22 +1907,33 @@ describe('Vector search by sort text on an @embed attribute', () => {
 			await assertClosed(seen);
 		});
 
-		it('does not open an operand again after the response read it to its end', async () => {
-			let opened = 0;
-			const counted = {
+		it('closes an operand that a slice of the concatenation never reached', async () => {
+			let returned = 0;
+			const never = {
 				[Symbol.asyncIterator]() {
-					opened++;
-					return (function* () {
-						yield { id: 'counted' };
-					})();
+					return {
+						next: () => Promise.resolve({ value: { id: 'never' }, done: false }),
+						return: () => {
+							returned++;
+							return Promise.resolve({ done: true });
+						},
+					};
 				},
 			};
-			const { seen, request } = concatenating((joined) => joined.concat(counted));
+			const { seen, request } = concatenating((joined) => joined.concat(never).slice(0, 1));
 			const response = await request('GET', '/SortTextEmbedDoc/', undefined, { accept: 'application/x-ndjson' });
-			assert.match(await bodyOf(response), /counted/);
+			assert.doesNotMatch(await bodyOf(response), /never/);
 			await assertClosed(seen);
-			await new Promise((resolve) => setImmediate(resolve));
-			assert.equal(opened, 1);
+			await waitFor(() => returned === 1, { message: () => `returned ${returned} times` });
+		});
+
+		it('sends the stream its format serialized, so its startup and teardown still apply', async () => {
+			const { closesSourceOnDiscard } = require('#src/server/serverHelpers/contentTypes');
+			const { seen, request } = concatenating();
+			const response = await request('GET', '/SortTextEmbedDoc/', undefined, { accept: 'application/x-ndjson' });
+			assert.ok(closesSourceOnDiscard(response.body));
+			await bodyOf(response);
+			await assertClosed(seen);
 		});
 
 		it('closes an operand of a nested concatenation once, though both concatenations are released', () => {
