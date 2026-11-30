@@ -6,7 +6,6 @@ const { table } = require('#src/resources/databases');
 setupTestDBPath();
 const tables = new Map();
 const notifications = new Map();
-// the count when the first write after arming was requested, so a stray earlier notification cannot count toward a write
 const baselines = new Map();
 let pending;
 
@@ -36,10 +35,17 @@ async function handle(message) {
 			notifications.set(database, notifications.get(database) + 1);
 			releaseIfDue();
 		});
+		// notifications arrive in commit order, so once this write's is counted every setup commit's has been too
+		await Records.put('arm-marker', { name: 'arm marker' });
+		const deadline = Date.now() + 5000;
+		while (notifications.get(database) === 0) {
+			if (Date.now() > deadline) throw new Error('the marker write was never announced');
+			await new Promise((resolve) => setTimeout(resolve, 1));
+		}
+		baselines.set(database, notifications.get(database));
 		return { armed: database };
 	}
 	const { id, settled } = message;
-	if (!baselines.has(database)) baselines.set(database, notifications.get(database));
 	// `notifications` counts the writes requested since arming, this one included
 	if (settled)
 		pending = { database, settled, notifications: baselines.get(database) + message.notifications, done: false };
