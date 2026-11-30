@@ -1,5 +1,6 @@
 import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import {
 	serialize,
 	serializeMessage,
@@ -270,12 +271,20 @@ function discardReadResponse(response, sourceData) {
 }
 
 // An awaited opening started every search a concatenation joined, and its cursor closes only the one it is reading.
-function releaseWithBody(body, opening) {
+function releaseWithBody(response, opening) {
 	if (!opening) return;
+	const body = response.body;
+	// every transport adapts an async iterable to this stream (and a Web stream itself), so watch the one it sends
+	if (body?.[Symbol.asyncIterator] && typeof body.once !== 'function' && !(body instanceof ReadableStream))
+		response.body = Readable.from(body);
+	releaseAfterBody(response.body, opening);
+}
+
+function releaseAfterBody(body, opening) {
 	if (typeof body?.once === 'function') body.once('close', () => releaseSearchOpening(opening));
 	else if (typeof body?.then === 'function')
 		body.then(
-			(settled) => releaseWithBody(settled, opening),
+			(settled) => releaseAfterBody(settled, opening),
 			() => releaseSearchOpening(opening)
 		);
 	// nothing reads the searches after a complete body, or none
@@ -664,7 +673,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 				target,
 				resource
 			);
-			releaseWithBody(response.body, openedSearch);
+			releaseWithBody(response, openedSearch);
 			const startup = readStreamStartup(response.body, request.method, method);
 			if (startup) await startup;
 			if (deferred) {
@@ -748,7 +757,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 				serializationTarget(method, target, responseObject.status),
 				resource
 			);
-			releaseWithBody(responseObject.body, openedSearch);
+			releaseWithBody(responseObject, openedSearch);
 			const startup = readStreamStartup(responseObject.body, request.method, method);
 			if (startup) await startup;
 			if (deferredRead) {
