@@ -380,13 +380,14 @@ export class ResourceBridge extends BridgeMethods {
 	async deleteRecords(deleteObj, storedKeys = false) {
 		const Table: any = getTable(deleteObj);
 		const suppliedIds = deleteObj.ids || deleteObj.hash_values;
+		if (suppliedIds && (typeof suppliedIds === 'string' || typeof suppliedIds[Symbol.iterator] !== 'function')) {
+			throw new ClientError('The ids to delete must be an array', 400);
+		}
 		const ids: Id[] = suppliedIds
-			? Array.isArray(suppliedIds)
-				? suppliedIds
-				: Array.from(suppliedIds)
+			? Array.from(suppliedIds)
 			: deleteObj.records.map((record) => record[Table.primaryKey]);
 		const exactKeys = storedKeys || !suppliedIds;
-		// Table.delete(id) reads an id that is not a key value as a query: null and `{}` match the whole
+		// Table.delete(id) reads an id that is not a key value as a query, and `{}` matches the whole
 		// table. Joi does not cover the SQL and internal callers.
 		for (let i = 0; i < ids.length; i++) {
 			const id = ids[i];
@@ -400,7 +401,7 @@ export class ResourceBridge extends BridgeMethods {
 			const deleted = [];
 			const skipped = [];
 			for (const id of ids) {
-				// As a bare argument the stored key `[5]` would address `5`.
+				// A bare array argument is split at its first object part, so a stored key goes in a target.
 				if (await Table.delete(exactKeys ? { id } : id, context)) deleted.push(id);
 				else skipped.push(id);
 			}

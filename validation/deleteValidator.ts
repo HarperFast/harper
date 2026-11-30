@@ -8,9 +8,8 @@ function isKeyPart(value: unknown): boolean {
 }
 
 /**
- * Whether a caller-supplied id names one record: a string, number or bigint, a one-element array of
- * one (it addresses its element), or a longer array of key parts, where null and booleans are parts
- * too. `Table.delete(id)` reads other values as a query, or as a different key (resources/DESIGN.md).
+ * `Table.delete(id)` reads any other value as a query or as a different key (resources/DESIGN.md).
+ * Null and booleans are key parts only beside another part.
  */
 export function isRecordId(id: unknown): boolean {
 	if (!Array.isArray(id)) return isKeyPart(id) && id === id;

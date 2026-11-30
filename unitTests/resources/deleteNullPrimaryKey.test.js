@@ -129,6 +129,12 @@ describe('ResourceBridge.deleteRecords accepts only primary key values as ids', 
 			() => harperBridge.deleteRecords({ ...target, ids: new Set(['k2', {}]) }),
 			/Invalid primary key at index 1/
 		);
+		for (const ids of [{ length: 1, 0: 'k2' }, 'k2']) {
+			await assert.rejects(
+				() => harperBridge.deleteRecords({ ...target, ids }),
+				(error) => error instanceof ClientError && error.statusCode === 400
+			);
+		}
 		await assertOnlyDeleted([]);
 	});
 
@@ -171,10 +177,18 @@ describe('ResourceBridge.deleteRecords accepts only primary key values as ids', 
 			await assertOnlyDeleted([[1, 2]]);
 		});
 
-		it('a caller-supplied one-element array addresses its element', async () => {
+		it('a caller-supplied one-element array names that key, not its element', async () => {
 			await harperBridge.deleteRecords({ ...target, ids: [[5]] });
-			assert.ok((await Table.get({ id: [5] })) != null);
-			assert.ok((await Table.get(5)) == null);
+			assert.ok((await Table.get({ id: [5] })) == null);
+			await assertOnlyDeleted([]);
+		});
+
+		it('`records` hold stored keys: a key with a binary part is deleted', async () => {
+			const id = ['t', Buffer.from([1])];
+			await transaction((context) => Table.put({ id, name: 'a' }, context));
+			await harperBridge.deleteRecords({ ...target, records: [{ id }] });
+			assert.ok((await Table.get({ id })) == null);
+			assert.strictEqual((await liveIds()).length, SEED.length + 1);
 		});
 	});
 
@@ -209,23 +223,24 @@ describe('ResourceBridge.deleteRecords accepts only primary key values as ids', 
 		assert.deepStrictEqual(await liveIds(), ['other']);
 	});
 
-	describe('Table.delete(array) resolves a one-part id by the number of parts', () => {
-		it('a one-element array addresses its element, whatever its type', async () => {
-			await transaction((context) => Table.delete([5], context));
-			await assertOnlyDeleted([5]);
+	describe('an array argument to Table.delete and Table.get', () => {
+		it('a one-part string array addresses the string key', async () => {
+			assert.strictEqual((await Table.get(['k1'])).id, 'k1');
+			await transaction((context) => Table.delete(['k1'], context));
+			await assertOnlyDeleted(['k1']);
 		});
 
-		it('an array of one null is a 400, not a TypeError', async () => {
-			await assert.rejects(
-				transaction(async (context) => Table.delete([null], context)),
-				/Using an argument with a value of null for delete, is not allowed/
-			);
+		it('a one-part number array addresses that array key, not the number', async () => {
+			await transaction((context) => Table.put({ id: [5], name: 'a' }, context));
+			assert.deepStrictEqual((await Table.get([5])).id, [5]);
+			await transaction((context) => Table.delete([5], context));
+			assert.ok((await Table.get({ id: [5] })) == null);
 			await assertOnlyDeleted([]);
 		});
 
-		it('Table.get(array) resolves the same way', async () => {
-			assert.strictEqual((await Table.get([5])).id, 5);
-			assert.throws(() => Table.get([null]), /Using an argument with a value of null for get, is not allowed/);
+		it('an array of one null does not throw a TypeError and deletes nothing', async () => {
+			await transaction((context) => Table.delete([null], context));
+			await assertOnlyDeleted([]);
 		});
 
 		it('an id part followed by a query part does not delete the id', async () => {
