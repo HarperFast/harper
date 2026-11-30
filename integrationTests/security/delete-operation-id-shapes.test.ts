@@ -1,7 +1,6 @@
 /**
- * The `delete` operation deletes by primary key. An element of `hash_values`/`ids` that is not a
- * key value used to be read as a query target, so a role holding only table-level delete could
- * empty the table (`[{}]`) or delete by a predicate on attributes it cannot read.
+ * The `delete` operation deletes by primary key. An item of `hash_values`/`ids` that is not a key
+ * value must not act as a query: the role here holds only table-level delete.
  */
 import { suite, test, before, after } from 'node:test';
 import assert from 'node:assert';

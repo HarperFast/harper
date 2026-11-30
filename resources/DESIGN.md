@@ -10,7 +10,7 @@ Declarations compile to `fullTextIndexes`, never `attributes` (no stored value).
 
 `transactional()` 400s a bare `null`/`undefined` id (a bare-null delete once emptied a table). Gaps: `{ id: undefined }`, function-form `defineResource` (`deleteNullResourceApi.test.js`).
 
-`Table.delete(x)` stays overloaded for JS callers: an object is a query (`{}` and a `Date` match the whole table), a typed array is a composite key of its bytes, an array with an object part is an id prefix plus a query. The `delete` operation promises delete-by-key behind table-level delete only, so `ResourceBridge.deleteRecords` admits a caller-supplied id only through `isRecordId`, before its first delete (Joi misses the SQL and internal callers). **A key read back from storage is dispatched as `{ id }`** (`records`, `deleteRecordsBefore`, the SQL engine's `runDelete`): the bare-array form addresses `[5]` as `5`, a different stored key (`deleteNullPrimaryKey.test.js`).
+`Table.delete(x)` stays overloaded for JS callers: an object is a query (`{}` and a `Date` match the whole table), a typed array is a composite key of its bytes. The `delete` operation promises delete-by-key behind table-level delete only, so `ResourceBridge.deleteRecords` admits a caller-supplied id only through `isRecordId`, before its first delete (Joi misses the SQL and internal callers). **A key read back from storage is dispatched as `{ id }`** (`records`, `deleteRecordsBefore`, the SQL engine's `runDelete`): the bare-array form addresses `[5]` as `5`, a different stored key (`deleteNullPrimaryKey.test.js`).
 
 ## A primitive-id static get skips instance dispatch only behind its gate
 

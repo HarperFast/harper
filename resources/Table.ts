@@ -13679,7 +13679,13 @@ export function makeTable(options): TableResourceClass {
 		}
 		// otherwise it is difficult to determine if the key size is too large
 		// without actually attempting to serialize it
-		const length = writeKey(id, TEST_WRITE_KEY_BUFFER, 0);
+		let length: number;
+		try {
+			length = writeKey(id, TEST_WRITE_KEY_BUFFER, 0);
+		} catch (error) {
+			if (error instanceof RangeError) throw new ClientError('Primary key size is too large', 400);
+			throw error;
+		}
 		if (length > MAX_KEY_BYTES) throw new ClientError('Primary key size is too large: ' + id.length, 400);
 		return true;
 	}
