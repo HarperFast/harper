@@ -382,6 +382,42 @@ describe('Concurrent source misses on one key', function () {
 		assert.equal(first.reason.statusCode, 404);
 	});
 
+	it('do not share a nested source failure that the nested source kept to its own request', async function () {
+		const OuterTable = table({
+			table: 'SourceFillCoalescingPrivateOuterTable',
+			database: 'test',
+			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'name' }],
+		});
+		OuterTable.sourcedFrom({
+			get: () => CoalescingTable.get('nested-private'),
+		});
+		let outerParked = 0;
+		const outerTryLock = OuterTable.primaryStore.tryLock;
+		OuterTable.primaryStore.tryLock = function (key, onUnlocked) {
+			const acquired = outerTryLock.call(this, key, onUnlocked);
+			if (!acquired) outerParked++;
+			return acquired;
+		};
+		let releaseFirst;
+		const firstHeld = new Promise((resolve) => (releaseFirst = resolve));
+		respond = async (id, attempt, context) => {
+			context.noCacheStore = true;
+			if (attempt === 1) await firstHeld;
+			throw sourceError(403);
+		};
+		try {
+			const reading = Promise.allSettled([OuterTable.get('outer'), OuterTable.get('outer')]);
+			await waitFor(() => outerParked >= 1);
+			releaseFirst();
+			const [first, second] = await reading;
+			assert.equal(sourceCalls, 2);
+			assert.equal(first.reason.statusCode, 403);
+			assert.notEqual(first.reason, second.reason);
+		} finally {
+			OuterTable.primaryStore.tryLock = outerTryLock;
+		}
+	});
+
 	it('serve a record written while the source was failing instead of the failure', async function () {
 		let written;
 		respond = async () => {
@@ -509,6 +545,18 @@ describe('Concurrent source misses on one key', function () {
 		assert.deepEqual(
 			outcomes(results, (record) => record?.name),
 			Array(20).fill('stale unavailable-status')
+		);
+	});
+
+	it('pass a thrown Response through under stale-if-error, since REST serves it as the response', async function () {
+		await expire('thrown-response-stale');
+		const thrown = new Response('down', { status: 503 });
+		respond = () => {
+			throw thrown;
+		};
+		await assert.rejects(
+			CoalescingTable.get('thrown-response-stale', { staleIfError: true }),
+			(reason) => reason === thrown
 		);
 	});
 
