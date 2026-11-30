@@ -467,7 +467,7 @@ export async function authentication(request, nextHandler) {
 					if (rejectedStoredSession) failedSessions.add(sessionId);
 					authAuditLog(request, session.user, AUTH_AUDIT_STATUS.FAILURE, 'Session');
 				}
-				// On application HTTP a refused stored session is no credential, so sign-in stays reachable (security/DESIGN.md).
+				// sign-in must stay reachable on application HTTP (security/DESIGN.md)
 				if (!rejectedStoredSession || request.isOperationsServer || request.isWebSocket) {
 					if (!failed)
 						rejection = credentialRejectionError(
@@ -611,7 +611,6 @@ interface SessionState {
 	request: any;
 	headers: any;
 	sessionId: string | undefined;
-	// kept until a sign-in retires the row
 	refusedSession: { id: string; user: string } | undefined;
 	origin: string | undefined;
 	// the authentication middleware's pending response headers until it has applied them
@@ -706,16 +705,21 @@ function publishSessionChange(state: SessionState, { sessionId, cookie, useSecur
 	}
 }
 
-async function storeSessionChange(state: SessionState, { record, superseded, expires }: SessionChange) {
+function storeSessionChange(state: SessionState, { record, superseded, expires }: SessionChange) {
 	const context = { expiresAt: expires ? Date.now() + convertToMS(expires) : undefined };
 	if (!superseded) return getSessionTable().put(record, context);
-	await transaction(context, async () => {
+	return storeAndRetire(state, record, superseded, context);
+}
+
+async function storeAndRetire(state: SessionState, record, superseded: { id: string; user: string }, context) {
+	const stored = await transaction(context, async () => {
 		// another request may have rebound the row since this one was refused
 		if ((await getSessionTable().get(superseded.id, context))?.user === superseded.user)
 			await getSessionTable().delete(superseded.id, context);
 		return getSessionTable().put(record, context);
 	});
 	if (state.refusedSession === superseded) state.refusedSession = undefined;
+	return stored;
 }
 
 function updateSession(this: SessionState, updatedSession) {

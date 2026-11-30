@@ -24,7 +24,6 @@ const DROP_ITERATIONS = 10;
 type WhoAmI = { threadId: number; username: string | null; superUser: boolean };
 type Credential = Record<string, string>;
 type Answer = { status: number; body?: WhoAmI };
-// `anonymous`: a removed user's session is no credential, which the anonymous-readable WhoAmI answers 200
 type Probe = { label: string; credential: Credential; anonymous: boolean };
 type PinnedConnection = { threadId: number; connection: Client; connects: number; probe: Probe };
 
