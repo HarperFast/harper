@@ -258,6 +258,22 @@ describe('Source fill timeout', function () {
 		});
 	});
 
+	it('releases the record at once when the fill fails to start, so a queued read fetches for itself', async function () {
+		answer = (id) => ({ id, name: 'fetched by the waiter' });
+		const failing = {
+			get responseHeaders() {
+				throw new Error('response headers unreadable');
+			},
+		};
+		const started = performance.now();
+		const leader = settled(read('setup-fails', failing));
+		const waiter = settled(read('setup-fails'));
+		const [first, second] = await Promise.all([leader, waiter]);
+		assert.equal(first.reason?.message, 'response headers unreadable');
+		assert.equal(second.value?.name, 'fetched by the waiter');
+		assert.ok(second.at - started < TIMEOUT, `the waiter answered after ${second.at - started}ms`);
+	});
+
 	it('does not call the source for a call still queued when its fill times out', async function () {
 		// each blocking call holds the event loop while the call to the source queues behind it,
 		// one dispatch per event loop turn, until long after the queued fill's timeout
