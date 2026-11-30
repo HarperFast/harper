@@ -83,9 +83,11 @@ One narrow exception: if the copy immediately replaces its own source in place â
 
 <VersionBadge type="changed" version="v5.3.0" /> <EngineBadge engines="LMDB" />
 
-Compacts eligible LMDB databases when Harper starts, before it serves requests. During a restart, the previous process exits before compaction begins. Harper backs up each database and replaces it with the compacted copy. It removes the backup after the record counts match unless `compactOnStartKeepBackup` is enabled. If a count differs or is unavailable, Harper keeps the original database file under a unique name in `<rootPath>/backup/` and logs its path.
+Compacts eligible LMDB databases when Harper starts, before it serves requests. During a restart, the previous process exits before compaction begins. Harper backs up each database and scans its tables before and after replacement to verify the record counts. It removes the backup when the counts match unless `compactOnStartKeepBackup` is enabled. If the counts differ or a count is unavailable, Harper keeps the original database file under a unique name in `<rootPath>/backup/` and logs its path.
 
-Compact on start replaces each database in place under its own name, so the blob roots keep resolving and no blob companion directory is involved. It skips RocksDB, the system database, and databases whose storage cannot be replaced as one LMDB file. This includes databases that share storage with the system database or with an alias that spans multiple environments.
+If compaction fails, Harper logs the error and starts with the original databases when it can restore and reopen them safely.
+
+Compact on start replaces each database in place under its own name, so the blob roots keep resolving and no blob companion directory is involved. Harper skips RocksDB, the system database, and databases whose storage cannot be replaced as one LMDB file. This includes files opened through more than one filesystem path and databases that share storage with the system database or an alias spanning multiple environments. Harper logs each storage skip and continues with the eligible databases.
 
 > **Note:** the backup `compactOnStartKeepBackup` retains is the pre-compaction database file only. It carries no blobs, and blob files are shared by database name, so blobs deleted or superseded after the compaction are gone from that backup's point of view. Treat it as a rollback for the compaction itself, not as a point-in-time backup. For that, an LMDB database needs a volume snapshot covering the database file and its blob roots together, or a `copy-db` copy kept with its blob companion directory â€” [`get_backup`](../backups/operations.md#get_backup) on an LMDB database streams the `.mdb` file only.
 
@@ -105,12 +107,12 @@ STORAGE_COMPACTONSTART=true STORAGE_COMPACTONSTARTKEEPBACKUP=true harper
 
 ### Options
 
-| Option                     | Type    | Default | Description                                                                     |
-| -------------------------- | ------- | ------- | ------------------------------------------------------------------------------- |
-| `compactOnStart`           | Boolean | `false` | Compact all databases at startup. Automatically reset to `false` after running. |
-| `compactOnStartKeepBackup` | Boolean | `false` | Retain the backup copy created during compact on start                          |
+| Option                     | Type    | Default | Description                                                                       |
+| -------------------------- | ------- | ------- | --------------------------------------------------------------------------------- |
+| `compactOnStart`           | Boolean | `false` | Compact eligible LMDB databases at startup. Resets to `false` before the attempt. |
+| `compactOnStartKeepBackup` | Boolean | `false` | Retain the backup copy created during compact on start                            |
 
-> **Note:** `compactOnStart` is automatically set back to `false` after it runs, so compaction only happens on the next start if you explicitly re-enable it.
+> **Note:** Re-enable `compactOnStart` in the configuration file for each startup where you want it to run. An environment override can request compaction on every startup.
 
 ## Related Documentation
 

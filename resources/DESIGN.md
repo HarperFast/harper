@@ -298,7 +298,7 @@ A read transaction belongs to one database, so a related read uses the related t
 
 Closing a dbi after its environment is a use-after-free, so `closeDatabase` closes only the root, once; only `closed` counts (`lmdbCloseCompletion.test.js`). lmdb-js double-frees on a failed open: **every `.mdb` under the storage paths must be LMDB** (#2669).
 
-Startup compaction closes and unregisters the source graph before replacing the LMDB file. `prepareLmdbCompaction` requires a single root outside `system`, so the catalog reload opens new stores and table classes without disturbing other roots.
+Startup compaction closes and unregisters the source graph before replacing the LMDB file. `prepareLmdbCompaction` requires a single root outside `system` and checks that no other registered root opens the same inode. The catalog reload then opens new stores and table classes without disturbing other roots.
 
 ## A root whose handles are closing is never handed out
 
