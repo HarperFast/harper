@@ -70,7 +70,7 @@ describe('authentication session helpers', function () {
 	it('loads the session and its user from the session cookie', async () => {
 		const login = await authenticate(remoteRequest(), (request) => request.login('admin', 'password'));
 		const cookie = sessionCookie(login.response);
-		await waitFor(async () => (await storedSession(cookie))?.user === 'admin');
+		assert.strictEqual((await storedSession(cookie))?.user, 'admin', 'login returns after its session is stored');
 		let session;
 		const { user, response } = await authenticate(remoteRequest({ cookie: `other=1; ${cookie}` }), (request) => {
 			session = request.session;
@@ -161,6 +161,20 @@ describe('authentication session helpers', function () {
 			try {
 				assert.strictEqual((await storedSession(replacement))?.user, 'admin');
 				assert.ok(!(await storedSession(cookie)), 'the earlier write must not make the sign-in forget the refused ID');
+			} finally {
+				await databases.system.hdb_session.delete(sessionIdOf(replacement));
+			}
+		});
+
+		it('keeps a row that another request rebound while the sign-in was pending', async () => {
+			const { response } = await authenticate(remoteRequest({ cookie }), async (request) => {
+				await databases.system.hdb_session.put({ id: sessionIdOf(cookie), user: 'admin' });
+				await request.login('admin', 'password');
+			});
+			const replacement = sessionCookie(response);
+			try {
+				assert.notStrictEqual(replacement, cookie);
+				assert.strictEqual((await storedSession(cookie))?.user, 'admin');
 			} finally {
 				await databases.system.hdb_session.delete(sessionIdOf(replacement));
 			}

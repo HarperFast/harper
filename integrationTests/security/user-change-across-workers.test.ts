@@ -14,7 +14,6 @@ import { Client } from 'undici';
 import { createApiClient } from '../apiTests/utils/client.mjs';
 import { WORKER_COUNT, NO_FULL_WORKER_COVERAGE, assertEveryWorkerStarted } from '../database/recordCachingWorkers.ts';
 import { fetchOnNewConnection, observeEveryWorker } from '../utils/connectionPerRequest.ts';
-import { waitFor } from '../../unitTests/waitFor.js';
 
 const FIXTURE_PATH = resolve(import.meta.dirname, 'fixtures', 'user-change-across-workers');
 const ROLE = 'ucaw_role';
@@ -97,13 +96,7 @@ suite(
 				?.map((value) => value.split(';')[0])
 				.find((value) => value.includes('-hdb-session='));
 			ok(cookie, 'expected a session cookie');
-			const credential = { Cookie: cookie, Origin: origin };
-			// login acknowledges before its session write commits
-			await waitFor(async () => (await whoAmI(credential)).body?.username === username, {
-				timeout: 10_000,
-				message: `the session for ${username} never authenticated`,
-			});
-			return credential;
+			return { Cookie: cookie, Origin: origin };
 		}
 
 		async function ask(connection: Client, credential: Credential): Promise<Answer> {
@@ -142,7 +135,6 @@ suite(
 		}
 
 		before(async () => {
-			// No loopback trust: a request authenticates by the credential it presents or not at all.
 			await setupHarperWithFixture(ctx, FIXTURE_PATH, {
 				config: { threads: { count: WORKER_COUNT }, authentication: { authorizeLocal: false } },
 				env: { AUTHENTICATION_AUTHORIZELOCAL: 'false' },
