@@ -418,6 +418,22 @@ describe('Concurrent source misses on one key', function () {
 		}
 	});
 
+	it('share a reused error once a fill that kept it private is over', async function () {
+		const reused = sourceError(404);
+		let optOut = true;
+		respond = (id, attempt, context) => {
+			if (optOut) context.noCacheStore = true;
+			throw reused;
+		};
+		await assert.rejects(CoalescingTable.get('reused-private'), (reason) => reason === reused);
+		await settle('reused-private');
+		optOut = false;
+		sourceCalls = 0;
+		const reasons = (await concurrentGets(CoalescingTable, 'reused-shared')).map(({ reason }) => reason);
+		assert.equal(sourceCalls, 1);
+		assert.ok(reasons.every((reason) => reason === reused));
+	});
+
 	it('serve a record written while the source was failing instead of the failure', async function () {
 		let written;
 		respond = async () => {
