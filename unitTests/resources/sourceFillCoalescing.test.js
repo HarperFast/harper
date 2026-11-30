@@ -499,6 +499,19 @@ describe('Concurrent source misses on one key', function () {
 		);
 	});
 
+	it('serve the stale record under stale-if-error for a failure that carries its status as status', async function () {
+		await expire('unavailable-status');
+		respond = () => {
+			throw Object.assign(new Error('origin down'), { status: 503 });
+		};
+		const results = await concurrentGets(CoalescingTable, 'unavailable-status', { staleIfError: true });
+		assert.equal(sourceCalls, 1);
+		assert.deepEqual(
+			outcomes(results, (record) => record?.name),
+			Array(20).fill('stale unavailable-status')
+		);
+	});
+
 	it('serve the stale record to the queued reads that accept stale-if-error for a shared 503', async function () {
 		await expire('unavailable');
 		respond = () => {
