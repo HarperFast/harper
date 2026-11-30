@@ -7,7 +7,10 @@ import { positionBefore, validateCheckpoint } from '../../resources/subscription
 import { ClientError, DatabaseGenerationChangedError } from '../../utility/errors/hdbError.ts';
 import { EVENT_STREAM_CURSOR, parseEventId, type EventStreamCursor } from './eventStreamIds.ts';
 
-/** `rest.eventStreamResume`: `position` misses a write keyed below the id, in exchange for any node resuming it. */
+/**
+ * `rest.eventStreamResume`: `position` misses a write keyed below the id, in exchange for any node resuming it (RocksDB,
+ * outside an application branch; LMDB positions stay the issuing node's).
+ */
 export type EventStreamResume = 'checkpoint' | 'position';
 export const EVENT_STREAM_RESUME_MODES: readonly EventStreamResume[] = ['checkpoint', 'position'];
 
@@ -74,7 +77,6 @@ function prepareTableSubscription(resource: any, target: any, request: any, mode
 			cursor.holdsToken = true;
 		} else {
 			if (id.scope !== cursor.logKeyScope) {
-				// a generation-scoped id's scope is 50 characters, a portable one's 17
 				throw portable || id.scope.length === 17 ? idOfAnotherStream() : new DatabaseGenerationChangedError();
 			}
 			// every record of a transaction can share the key, and the replay starts after its position
