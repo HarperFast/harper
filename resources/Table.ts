@@ -455,10 +455,10 @@ const DROPPED_SOURCE_CALL = Symbol('droppedSourceCall');
 // running then (one whose source read that table) does not share it either, while a source's reused error is
 // shared again by later fills
 const unsharedFailures = new WeakMap<object, number>();
-// the fill that gave each shared failure its record context: a fill of another table, or one that started before it
-// (an outer fill whose source read that record), adds no context of its own, which would reach every other request
-// holding it; a later fill of the same table annotates a reused error again
-const sharedFailures = new WeakMap<object, { start: number; table: unknown }>();
+// the fill that gave each failure its record context: a fill of another table, or one that started before it (an outer
+// fill whose source read that record), adds none, which would reach every other request holding it; a later fill of
+// the same table annotates a reused error again
+const annotatedFailures = new WeakMap<object, { start: number; table: unknown }>();
 const STALE_IF_ERROR_STATUSES = new Set([500, 502, 503, 504]);
 // Cap on eviction-batch commits in flight at once, so commit I/O overlaps scan/staging without
 // letting an unbounded number of open transactions (and their snapshots) accumulate.
@@ -13332,10 +13332,11 @@ export function makeTable(options): TableResourceClass {
 				throw DROPPED_SOURCE_CALL;
 			// call the data source if it exists and will fulfill our request for data
 			if (source && source.get && (!source.get.reliesOnPrototype || source.prototype.get)) {
-				if (source.available) {
-					const available = source.available(existingEntry) !== false;
+				const available = source.available;
+				if (available) {
+					const allowed = available.call(source, existingEntry) !== false;
 					if (fill.deadline !== undefined && performance.now() >= fill.deadline) throw DROPPED_SOURCE_CALL;
-					if (!available) return;
+					if (!allowed) return;
 				}
 				sourceContext.source = source;
 				const resolvedData = await source.get(id, sourceContext);
@@ -15839,7 +15840,8 @@ export function makeTable(options): TableResourceClass {
 		context: Context,
 		target?,
 		lockHeld?: boolean,
-		waitingSince?: number
+		waitingSince?: number,
+		waitBudget?: number
 	): Promise<Entry> {
 		const metadataFlags = existingEntry?.metadataFlags;
 
@@ -15892,28 +15894,26 @@ export function makeTable(options): TableResourceClass {
 		const lockAcquired = lockHeld || primaryStore.tryLock(id, () => wake());
 
 		if (!lockAcquired) {
-			const budget = sourceTimeoutMs;
+			const budget = waitBudget ?? sourceTimeoutMs;
 			const waitStart = budget ? (waitingSince ?? performance.now()) : undefined;
 			let timer: ReturnType<typeof setTimeout>;
 			if (heldFill) heldFill.waiters = (heldFill.waiters ?? 0) + 1;
 			await new Promise<void>((resolve) => {
 				wake = resolve;
 				// only the fill holding the lock releases it; this thread's closed handle never hears of another
-				// thread's release, and its hasLock() throws, so a wait still settles
-				// and a wait no fill on this thread will settle ends at its budget even while the lock is held
-				const budgeted =
+				// thread's release, and its hasLock() throws, so a wait still settles, and a wait that no fill on this
+				// thread settles in time ends at its budget even while the lock is held
+				const waitUntil =
 					waitStart !== undefined &&
-					!(heldFill?.source === source && heldFill.deadline !== undefined && heldFill.deadline <= waitStart + budget);
-				const recheckIn = () =>
-					budgeted
-						? Math.min(sourceFillLockTimeout, Math.max(waitStart + budget - performance.now(), 0))
-						: sourceFillLockTimeout;
+					!(heldFill?.source === source && heldFill.deadline !== undefined && heldFill.deadline <= waitStart + budget)
+						? waitStart + budget
+						: undefined;
 				const recheck = () => {
-					if (recordLockHeld(id) && !(budgeted && performance.now() - waitStart >= budget))
-						timer = setTimeout(recheck, recheckIn());
+					if (recordLockHeld(id) && !(waitUntil !== undefined && performance.now() >= waitUntil))
+						timer = setTimeout(recheck, recheckDelay(waitUntil));
 					else resolve();
 				};
-				timer = setTimeout(recheck, recheckIn());
+				timer = setTimeout(recheck, recheckDelay(waitUntil));
 			});
 			clearTimeout(timer);
 			if (heldFill) heldFill.waiters--;
@@ -15949,13 +15949,13 @@ export function makeTable(options): TableResourceClass {
 						`Timed out after ${budget / 1000} seconds waiting for the record from its source`,
 						504
 					);
-					appendErrorContext(error, ` while resolving record ${id} for ${tableName}`);
+					appendRecordContext(error, id);
 					const stale = staleOnError(error, context, id, entry?.value, entry?.version, entry?.receivedIdentityRefs);
 					if (stale) return stale;
 					throw error;
 				}
 				// try again — entry still not valid, need to actually fetch from source
-				return getFromSource(source, id, primaryStore.getEntry(id), context, target, false, waitStart);
+				return getFromSource(source, id, primaryStore.getEntry(id), context, target, false, waitStart, budget);
 			} else {
 				// served from cache after waiting for another request to resolve
 				advanceClockPast(clockLink(context), entry.version);
@@ -16003,7 +16003,7 @@ export function makeTable(options): TableResourceClass {
 								else reject(error);
 							}
 							if (TableResource.getResource !== unavailableResource) fill.failure = error;
-							sharedFailures.set(error, { start, table: TableResource });
+							annotatedFailures.set(error, { start, table: TableResource });
 							appendRecordContext(error, id);
 							if (leaderWaiting) {
 								const elapsed = performance.now() - start;
@@ -16243,17 +16243,20 @@ export function makeTable(options): TableResourceClass {
 					// AbortSignal.timeout). Leaving this promise unsettled hangs the caller forever,
 					// so every path here has to end in resolve() or reject().
 					try {
-						const annotatedBy = sharedFailures.get(error);
+						const annotatedBy = annotatedFailures.get(error);
 						const annotate = !(annotatedBy && (annotatedBy.table !== TableResource || annotatedBy.start > start));
 						// Not a thrown Response: REST serves it as the response, reading its body once and merging into its headers.
 						if (utilTypes.isNativeError(error)) {
 							if (presetNoCacheStore || sourceContext.noCacheStore) unsharedFailures.set(error, performance.now());
 							else if (TableResource.getResource !== unavailableResource && !(unsharedFailures.get(error) >= start)) {
 								fill.failure = error;
-								if (annotate) sharedFailures.set(error, { start, table: TableResource });
 							}
 						}
-						if (annotate) appendRecordContext(error, id);
+						if (annotate) {
+							if (typeof error === 'object' && error !== null)
+								annotatedFailures.set(error, { start, table: TableResource });
+							appendRecordContext(error, id);
+						}
 						const stale = staleOnError(error, context, id, existingRecord, existingVersion, existingIdentityRefs);
 						if (stale) {
 							resolve(stale);
@@ -16499,6 +16502,11 @@ export function makeTable(options): TableResourceClass {
 		});
 	}
 
+	function recheckDelay(waitUntil: number | undefined): number {
+		return waitUntil === undefined
+			? sourceFillLockTimeout
+			: Math.min(sourceFillLockTimeout, Math.max(waitUntil - performance.now(), 0));
+	}
 	function appendRecordContext(error: unknown, id: Id): void {
 		try {
 			appendErrorContext(error, ` while resolving record ${id} for ${tableName}`);
