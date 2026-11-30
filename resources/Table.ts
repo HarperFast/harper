@@ -186,6 +186,7 @@ import {
 	liveStoreNamesFor,
 	isReadOnlyMode,
 	requestComputedIndexRepair,
+	catalogCreatedTime,
 	type StorageEngine,
 } from './databases.ts';
 import { notifyReplicatedApplyFailure } from './replicatedApplyFailure.ts';
@@ -2361,13 +2362,21 @@ function resumeRefusal(auditStore: any, generationId: string | undefined, cursor
 /**
  * Where this node's history of a table begins, for a position another node may have issued: the start of its
  * database generation, the table's creation here, or a copy bound, above which a copy wrote rows with no history.
+ * A copy bound that cannot be read is an unknown start.
  */
-function portableHistoryStart(auditStore: any, dbisDb: any, createdTime: number | undefined): number {
-	const generation = getDatabaseGeneration(auditStore);
+function portableHistoryStart(table: any): number {
+	const generation = getDatabaseGeneration(table.auditStore);
 	if (!generation) return Infinity;
 	let start = generation.epoch;
-	if (createdTime > start) start = createdTime;
-	for (const bound of readCopyBounds(dbisDb).values()) if (bound > start) start = bound;
+	try {
+		// the class on this thread may predate a stamp another thread wrote
+		const createdTime = catalogCreatedTime(table) ?? table.createdTime;
+		if (createdTime > start) start = createdTime;
+		for (const bound of readCopyBounds(table.dbisDB).values()) if (bound > start) start = bound;
+	} catch (error) {
+		harperLogger.warn?.(`Could not read where the history of ${table.tableName} begins on this node`, error);
+		return Infinity;
+	}
 	return start;
 }
 
@@ -10717,23 +10726,32 @@ export function makeTable(options): TableResourceClass {
 			const resumeGeneration = request.databaseGeneration;
 			const resuming = resumeGeneration !== undefined || request.checkRetention === true;
 			const portable = request.portablePositions === true;
-			const portableResume = resuming && portable && isRocksDB && resumeGeneration === undefined;
+			if (portable && (request.reportProgress || checkpointToken || resumeGeneration !== undefined)) {
+				throw new ClientError(
+					'portablePositions can not be combined with reportProgress, resume or databaseGeneration'
+				);
+			}
+			const portableResume = resuming && portable && isRocksDB;
 			let historyStart: number | undefined;
 			let historyStartEpoch: number | undefined;
-			// a copy bound written since the last read bumps the origin-state epoch
-			const portableRefusal = (cursor: number, collection: boolean): Error | undefined => {
-				try {
-					const epoch = readOriginStateEpoch(auditStore.rootStore);
-					if (historyStart === undefined || epoch !== historyStartEpoch) {
-						historyStart = portableHistoryStart(auditStore, TableResource.dbisDB, TableResource.createdTime);
-						historyStartEpoch = epoch;
+			// A copy may begin during the replay and fill in history-less rows anywhere after the position, so the start
+			// is held against the position itself; a prune only removes from below, so the floor is held against what
+			// the replay has read. `floorThrough` is undefined where a record's own history walk stands for the floor.
+			const portableRefusal = portableResume
+				? (floorThrough?: number): Error | undefined => {
+						// sampled before the read, so a bound written during it is read again at the next check
+						const epoch = readOriginStateEpoch(auditStore.rootStore);
+						if (historyStart === undefined || epoch !== historyStartEpoch) {
+							historyStart = portableHistoryStart(TableResource);
+							historyStartEpoch = epoch;
+						}
+						if (!(request.startTime >= historyStart))
+							return new ResumeHistoryUnavailableError(PORTABLE_HISTORY_REFUSAL);
+						// the position is exclusive, so a floor on the next key has removed nothing after it
+						if (floorThrough !== undefined && !(floorThrough >= positionBefore(getAuditResumeFloor(auditStore))))
+							return new ResumeHistoryUnavailableError();
 					}
-				} catch (error) {
-					return error;
-				}
-				if (!(cursor >= historyStart)) return new ResumeHistoryUnavailableError(PORTABLE_HISTORY_REFUSAL);
-				if (collection && !(cursor >= getAuditResumeFloor(auditStore))) return new ResumeHistoryUnavailableError();
-			};
+				: undefined;
 			if (resuming) {
 				// the floor alone cannot tell a replaced database, which a generation does
 				if (resumeGeneration === undefined && isRocksDB && !portable) {
@@ -10748,8 +10766,8 @@ export function makeTable(options): TableResourceClass {
 					throw new ClientError('previousCount can not be combined with a resume position');
 				}
 				// a record's own history walk proves its replay complete, so only a collection needs the floor here
-				const refusal = portableResume
-					? portableRefusal(request.startTime, request.isCollection ?? thisId == null)
+				const refusal = portableRefusal
+					? portableRefusal((request.isCollection ?? thisId == null) ? request.startTime : undefined)
 					: (request.isCollection ?? thisId == null)
 						? resumeRefusal(auditStore, resumeGeneration, request.startTime)
 						: resumeGeneration === undefined || getDatabaseGeneration(auditStore)?.id === resumeGeneration
@@ -10828,13 +10846,8 @@ export function makeTable(options): TableResourceClass {
 					Boolean(rowFilter || eventFilter) && !request.filterKey
 				);
 			} else if (portable && isRocksDB) {
-				// an id this node would refuse to resume from is not issued
-				let start: number;
-				try {
-					start = portableHistoryStart(auditStore, TableResource.dbisDB, TableResource.createdTime);
-				} catch {
-					start = Infinity;
-				}
+				// no id is issued that this node would refuse to resume from
+				const start = historyStart ?? portableHistoryStart(TableResource);
 				const reloadedThrough = unresumableThrough(auditStore.rootStore);
 				subscription.unresumableThrough = reloadedThrough > start ? reloadedThrough : start;
 			}
@@ -10845,8 +10858,8 @@ export function makeTable(options): TableResourceClass {
 			let resumeCheckedThrough = request.startTime;
 			const checkResume = resuming
 				? (refusal?: Error): boolean => {
-						refusal ??= portableResume
-							? portableRefusal(resumeCheckedThrough, true)
+						refusal ??= portableRefusal
+							? portableRefusal(resumeCheckedThrough)
 							: resumeRefusal(auditStore, resumeGeneration, resumeCheckedThrough);
 						return refusal ? refuseReplay(subscription, tableName, refusal) : true;
 					}
@@ -11519,6 +11532,9 @@ export function makeTable(options): TableResourceClass {
 						if (!send(currentRecordEvent(thisId, entry))) return;
 					}
 				}
+				// a record's walk checks no copy bound, and a collection's last check may predate a copy
+				const lateRefusal = portableRefusal?.();
+				if (lateRefusal) return void refuseReplay(subscription, tableName, lateRefusal);
 				// now send any queued messages
 				if (state.pendingRealTimeQueue) {
 					for (const event of state.pendingRealTimeQueue) {

@@ -659,6 +659,20 @@ describe('Resuming a subscription with a retention check and no generation', fun
 			record.end();
 		});
 
+		it('refuses portablePositions combined with reportProgress or a generation with 400', async () => {
+			const T = tableInOwnDatabase();
+			const positions = await writeEach(T, 1);
+			for (const request of [
+				{ reportProgress: true },
+				{ databaseGeneration: getDatabaseGeneration(T.auditStore).id },
+			]) {
+				await assert.rejects(
+					resumeChecked(T, positions[0], { portablePositions: true, ...request }),
+					(error) => error instanceof ClientError && error.statusCode === 400
+				);
+			}
+		});
+
 		it('with portablePositions, ends with the 410 when a prune reaches history the replay has not read', async () => {
 			const T = tableInOwnDatabase();
 			const positions = await writeEach(T, 250);
