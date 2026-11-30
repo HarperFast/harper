@@ -15372,6 +15372,8 @@ export function makeTable(options): TableResourceClass {
 		if (!lockAcquired) {
 			const budget = waitBudget ?? sourceTimeouts.get(source) ?? DEFAULT_SOURCE_TIMEOUT;
 			const waitStart = budget ? (waitingSince ?? performance.now()) : undefined;
+			// a retry joins a fill of its own thread that ends within a full budget from now, as it would one it led
+			const parkedAt = waitStart !== undefined && waitingSince !== undefined ? performance.now() : waitStart;
 			let timer: ReturnType<typeof setTimeout>;
 			if (heldFill) heldFill.waiters = (heldFill.waiters ?? 0) + 1;
 			await new Promise<void>((resolve) => {
@@ -15381,7 +15383,7 @@ export function makeTable(options): TableResourceClass {
 				// ends at its budget
 				const waitUntil =
 					waitStart !== undefined &&
-					!(heldFill?.source === source && heldFill.deadline !== undefined && heldFill.deadline <= waitStart + budget)
+					!(heldFill?.source === source && heldFill.deadline !== undefined && heldFill.deadline <= parkedAt + budget)
 						? waitStart + budget
 						: undefined;
 				const recheck = () => {
@@ -15390,10 +15392,7 @@ export function makeTable(options): TableResourceClass {
 						timer = setTimeout(recheck, recheckDelay(waitUntil, now));
 					else resolve();
 				};
-				timer = setTimeout(
-					recheck,
-					recheckDelay(waitUntil, waitingSince === undefined ? waitStart : performance.now())
-				);
+				timer = setTimeout(recheck, recheckDelay(waitUntil, parkedAt));
 			});
 			clearTimeout(timer);
 			if (heldFill) heldFill.waiters--;
