@@ -422,6 +422,31 @@ describe('Source fill timeout', function () {
 			await waitFor(() => !Table.primaryStore.hasLock('lowered'));
 		});
 
+		it('keeps each subclass source to its own timeout', async function () {
+			const Base = freshTable();
+			getDatabases();
+			const hanging = () => ({
+				get() {
+					sourceCalls++;
+					return new Promise((resolve, reject) => pendingCalls.push({ resolve, reject }));
+				},
+			});
+			const Short = class extends Base {};
+			const Long = class extends Base {};
+			Short.sourcedFrom(hanging(), { timeout: 0.05 });
+			Long.sourcedFrom(hanging(), { timeout: 60 });
+			const started = performance.now();
+			const short = await settled(read('short', undefined, Short));
+			assert.equal(short.reason?.statusCode, 504);
+			assert.ok(short.at - started < 1000, `failed after ${short.at - started}ms`);
+			const long = read('long', undefined, Long).catch((error) => error);
+			await waitFor(() => sourceCalls === 2);
+			await delay(150);
+			pendingCalls[1].resolve({ id: 'long', name: 'answered' });
+			assert.equal((await long).name, 'answered');
+			await waitFor(() => !Base.primaryStore.hasLock('short') && !Base.primaryStore.hasLock('long'));
+		});
+
 		it('applies the timeout of a repeated registration of the same source, and keeps it when one omits it', async function () {
 			const Table = freshTable();
 			getDatabases();
