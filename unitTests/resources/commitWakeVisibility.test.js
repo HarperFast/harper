@@ -77,11 +77,14 @@ describe('whenNextTransaction wakes for another thread’s commit', function () 
 		const { auditStore } = await openTable(database);
 		const settled = new Int32Array(new SharedArrayBuffer(4));
 		let staleBeforeSecondWake;
+		let resetTimerRan = false;
 		// another commit can wake the first waiter; commit 1's wake is the one that shows it
 		const waitForCommitOne = () =>
 			whenNextTransaction(auditStore).then(() => {
 				const afterFirst = newestKeyOf(auditStore, 1);
 				if (afterFirst === undefined) return waitForCommitOne();
+				// due with the reset lmdb-js scheduled when that read renewed the snapshot
+				setTimeout(() => (resetTimerRan = true), 0);
 				// That read renewed this thread's snapshot after commit 1. Holding this turn until commit 2's notification
 				// is queued here gets it dispatched before lmdb-js's own timer can reset that snapshot.
 				const secondWake = whenNextTransaction(auditStore);
@@ -89,13 +92,16 @@ describe('whenNextTransaction wakes for another thread’s commit', function () 
 				assert.notEqual(Atomics.wait(settled, 0, 0, 10000), 'timed-out', 'commit 2 settled');
 				assert.equal(Atomics.load(settled, 0), 1, 'commit 2 succeeded');
 				staleBeforeSecondWake = !recordIdsAfter(auditStore, afterFirst).includes(2);
-				return secondWake.then(() => recordIdsAfter(auditStore, afterFirst));
+				return secondWake.then(() => ({ seen: recordIdsAfter(auditStore, afterFirst), resetTimerRan }));
 			});
 		const secondWakeScan = waitForCommitOne();
 		await request({ arm: true, database }, 'armed');
 		worker.postMessage({ database, id: 1 });
-		const seen = await Promise.race([secondWakeScan, workerFailure]);
-		if (isLMDB) assert.ok(staleBeforeSecondWake, 'the snapshot renewed after commit 1 does not show commit 2');
+		const { seen, resetTimerRan: timerRanBeforeWake } = await Promise.race([secondWakeScan, workerFailure]);
+		if (isLMDB) {
+			assert.ok(staleBeforeSecondWake, 'the snapshot renewed after commit 1 does not show commit 2');
+			assert.ok(!timerRanBeforeWake, "commit 2's wake arrived before lmdb-js's own reset could run");
+		}
 		assert.deepEqual(seen, [2]);
 	});
 
@@ -159,10 +165,9 @@ describe('whenNextTransaction wakes for another thread’s commit', function () 
 		const { auditStore } = Records;
 		const subscription = await Records.subscribe({ isCollection: true, crossThreads: false });
 		try {
+			// on base this pass created the promise, and the waiter below then skipped the cross-thread listener
 			await Records.put(1, { name: 'commit 1' });
-			const deadline = Date.now() + WAKE_TIMEOUT_MS;
-			while (!auditStore.nextTransaction && Date.now() < deadline) await delay(10);
-			assert.ok(auditStore.nextTransaction, 'the same-thread pass created the promise');
+			await delay(50);
 			assert.ok(!auditStore.hasSubscriptionCommitListener, 'no cross-thread listener before the waiter');
 			const wake = whenNextTransaction(auditStore);
 			await request({ database: 'commitWakeSameThread', id: 2 }, 'committed');

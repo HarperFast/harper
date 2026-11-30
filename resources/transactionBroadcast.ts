@@ -111,10 +111,14 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 					// No per-key listeners; skip the expensive audit-log iteration entirely. But still
 					// rotate the nextTransaction promise so any whenNextTransaction() waiter (used by
 					// outbound replication on databases with no local subscribers) wakes up.
-					if (auditStore.nextTransaction) wakeCommitWaiters(auditStore);
+					wakeCommitWaiters(auditStore);
 					return;
 				}
-				if (databaseSubscriptions.notifyScheduled) return;
+				if (databaseSubscriptions.notifyScheduled) {
+					// coalesced into the scheduled pass; if that pass yielded, its continuation owes this commit a wake
+					databaseSubscriptions.wakeOwed = true;
+					return;
+				}
 				databaseSubscriptions.notifyScheduled = true;
 				setImmediate(() => notifyFromTransactionData(databaseSubscriptions, auditStore.subscriptionLogRange, true));
 			});
@@ -521,15 +525,20 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 	// If no real subscribers are attached, skip the iteration. The reusable iterator preserves its
 	// position and will pick up from where we left it once a subscriber is added.
 	if (!subscriptions.activeCount) {
+		const continuation = subscriptions.passYielded;
 		subscriptions.pendingTxnSubscribers = null; // discard any carry-over from a yielded run
 		subscriptions.passYielded = false;
 		if (allowYield) subscriptions.notifyScheduled = false;
-		// the last subscriber can end between a commit scheduling this pass and the pass running
-		if (!subscriptions.sameThread && subscriptions.auditStore?.nextTransaction)
+		// the last subscriber can end between a commit scheduling this pass and the pass running; a continuation
+		// already woke for its own commit, so it wakes only for commits coalesced during its yield
+		if (!subscriptions.sameThread && (!continuation || subscriptions.wakeOwed)) {
+			subscriptions.wakeOwed = false;
 			wakeCommitWaiters(subscriptions.auditStore);
+		}
 		return;
 	}
 	const auditStore = subscriptions.auditStore;
+	subscriptions.wakeOwed = false;
 	wakeCommitWaiters(auditStore);
 	// A commit notification can arrive while or after its store closes (LMDB flushes pending writes during close and
 	// delivers the notification from native code). This store's subscriptions end when the database reopens; reading
@@ -826,8 +835,9 @@ function storeClosing(auditStore): boolean {
 	return status === 'closing' || status === 'closed';
 }
 
-/** Every `nextTransaction` rotation for a commit goes through here; see resources/DESIGN.md. */
+/** See resources/DESIGN.md. */
 function wakeCommitWaiters(auditStore) {
+	if (!auditStore?.nextTransaction) return; // nothing waits; whenNextTransaction creates the promise
 	if (auditStore.resetReadTxn && !storeClosing(auditStore)) {
 		// runs from a native callback or a scheduled pass, neither of which may stop before the wake
 		try {
@@ -840,7 +850,6 @@ function wakeCommitWaiters(auditStore) {
 }
 
 export function whenNextTransaction(auditStore) {
-	// a same-thread pass can create the promise without this listener
 	if (!auditStore.hasSubscriptionCommitListener)
 		addSubscription(
 			{
@@ -852,7 +861,7 @@ export function whenNextTransaction(auditStore) {
 			0,
 			{ scope: 'full-database' }
 		);
-	// registration skips a closed or replaced handle, whose promise nothing would rotate
+	// a closed or replaced handle gets no listener, so nothing would ever rotate its promise
 	if (!auditStore.hasSubscriptionCommitListener) throw closingError(auditStore, auditStore.path);
 	if (!auditStore.nextTransaction) nextTransaction(auditStore);
 	return auditStore.nextTransaction;

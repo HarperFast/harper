@@ -35,7 +35,7 @@ async function handle(message) {
 			notifications.set(database, notifications.get(database) + 1);
 			releaseIfDue();
 		});
-		// notifications arrive in commit order, so once this write's is counted every setup commit's has been too
+		// a setup notification normally precedes this one; the test's timer check catches one that lands after it
 		await Records.put('arm-marker', { name: 'arm marker' });
 		const deadline = Date.now() + 5000;
 		while (notifications.get(database) === 0) {
@@ -46,7 +46,6 @@ async function handle(message) {
 		return { armed: database };
 	}
 	const { id, settled } = message;
-	// `notifications` counts the writes requested since arming, this one included
 	if (settled)
 		pending = { database, settled, notifications: baselines.get(database) + message.notifications, done: false };
 	try {
