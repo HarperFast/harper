@@ -564,17 +564,18 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 				});
 			iterator = auditLogIterable[Symbol.iterator]?.() ?? auditLogIterable;
 		} catch (error) {
-			// LMDB opens its cursor here (a reader slot can run out); outside this try a throw would skip the
-			// finally that clears notifyScheduled, and every later commit would coalesce into a pass that never runs
+			// LMDB opens its cursor here, which can fail (out of reader slots)
+			if (registrationDrain) throw error; // the subscriber must not go live over entries this drain did not read
 			warn('Audit log iterator failed during broadcast; stopping this pass', error);
-			iteratorFailed = true;
 			if (trackProgress) stopProgress(subscriptions);
+			// open transactions stay pending for the next pass, which reads on from lastTxnTime
+			return;
 		}
 		if (freshPass) {
 			if (trackProgress) captureCeiling(subscriptions, auditStore);
 			else subscriptions.passCeiling = undefined;
 		}
-		while (!iteratorFailed) {
+		while (true) {
 			let result;
 			try {
 				result = iterator.next();
@@ -851,9 +852,8 @@ export function whenNextTransaction(auditStore) {
 			0,
 			{ scope: 'full-database' }
 		);
-	// registration skips a closed handle, and a promise no listener rotates would never settle
-	if (!auditStore.hasSubscriptionCommitListener && storeStatus(auditStore) === 'closed')
-		throw closingError(auditStore, auditStore.path);
+	// registration skips a closed or replaced handle, whose promise nothing would rotate
+	if (!auditStore.hasSubscriptionCommitListener) throw closingError(auditStore, auditStore.path);
 	if (!auditStore.nextTransaction) nextTransaction(auditStore);
 	return auditStore.nextTransaction;
 }

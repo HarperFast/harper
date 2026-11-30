@@ -4,7 +4,7 @@ const { Worker } = require('node:worker_threads');
 const { setTimeout: delay } = require('node:timers/promises');
 const { setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
-const { whenNextTransaction } = require('#src/resources/transactionBroadcast');
+const { addSubscription, whenNextTransaction } = require('#src/resources/transactionBroadcast');
 
 const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 const TABLE = 'CommitWake';
@@ -131,6 +131,26 @@ describe('whenNextTransaction wakes for another thread’s commit', function () 
 			assert.equal(await Promise.race([wokenWithin(second), workerFailure]), true, 'the next commit wakes');
 		} finally {
 			subscription.end();
+		}
+	});
+
+	it('a subscribe whose drain cannot open the log still fails', async function () {
+		if (!isLMDB) this.skip();
+		const Records = await openTable('commitWakeRegistrationFailure');
+		const { auditStore } = Records;
+		const first = await Records.subscribe({ isCollection: true });
+		const getRange = auditStore.getRange;
+		let second;
+		try {
+			auditStore.getRange = function () {
+				auditStore.getRange = getRange;
+				throw new Error('injected range failure');
+			};
+			assert.throws(() => (second = addSubscription(Records, null, () => {}, 0, {})), /injected range failure/);
+		} finally {
+			auditStore.getRange = getRange;
+			second?.end();
+			first.end();
 		}
 	});
 

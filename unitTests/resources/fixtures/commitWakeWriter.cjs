@@ -6,6 +6,8 @@ const { table } = require('#src/resources/databases');
 setupTestDBPath();
 const tables = new Map();
 const notifications = new Map();
+// the count when the first write after arming was requested, so a stray earlier notification cannot count toward a write
+const baselines = new Map();
 let pending;
 
 function releaseIfDue() {
@@ -37,13 +39,10 @@ async function handle(message) {
 		return { armed: database };
 	}
 	const { id, settled } = message;
-	if (settled) {
-		// every earlier commit's notification is counted first, so a late one cannot stand in for this commit's own
-		const deadline = Date.now() + 5000;
-		while (notifications.get(database) < message.notifications - 1 && Date.now() < deadline)
-			await new Promise((resolve) => setTimeout(resolve, 1));
-		pending = { database, settled, notifications: notifications.get(database) + 1, done: false };
-	}
+	if (!baselines.has(database)) baselines.set(database, notifications.get(database));
+	// `notifications` counts the writes requested since arming, this one included
+	if (settled)
+		pending = { database, settled, notifications: baselines.get(database) + message.notifications, done: false };
 	try {
 		await Records.put(id, { name: `commit ${id}` });
 	} catch (error) {
