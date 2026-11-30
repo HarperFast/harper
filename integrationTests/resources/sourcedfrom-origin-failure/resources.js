@@ -29,9 +29,11 @@ const origin = {
 		const response = await fetch(`http://127.0.0.1:${process.env.ORIGIN_FAILURE_PORT}/item/${encodeURIComponent(id)}`);
 		if (!response.ok) {
 			const body = await response.text();
-			throw Object.assign(new Error(`The origin answered ${response.status}: ${body}`), {
+			const error = Object.assign(new Error(`The origin answered ${response.status}: ${body}`), {
 				statusCode: response.status,
 			});
+			if (response.status === 405) Object.assign(error, { method: 'get', allow: ['get', 'put'] });
+			throw error;
 		}
 		return response.json();
 	},
