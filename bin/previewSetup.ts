@@ -345,14 +345,16 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 	if (starter && workflowWritten && policyPending && unfinished.length === 0) {
 		console.log(
 			chalk.yellow(
-				`  Commit ${workflow} once an Actions event policy allows pull_request_target for it, as above: GitHub blocks its runs until then.`
+				actionsPolicy.afterCommit
+					? `  Commit ${workflow} to ${branch} in place of the copy there, then run setup again to create its Actions event policy.`
+					: `  Commit ${workflow} once an Actions event policy allows pull_request_target for it, as above: GitHub blocks its runs until then.`
 			)
 		);
 	}
 	if (unfinished.length > 0) {
 		if (starter && workflowWritten) {
 			unfinished.push(
-				`Setup wrote ${workflow}: commit it once the steps above are done${policyPending ? ', and an Actions event policy allows pull_request_target for it' : ''}.`
+				`Setup wrote ${workflow}: commit it once the steps above are done${policyPending && !actionsPolicy.afterCommit ? ', and an Actions event policy allows pull_request_target for it' : ''}.`
 			);
 		}
 		throw usageError(unfinished.join('\n'));

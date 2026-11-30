@@ -309,7 +309,7 @@ interface PlannedPolicy {
  */
 function verifiedEvents(
 	setup: ActionsPolicySetup
-): { events: string[]; branch: string; live?: string } | { reason: string } {
+): { events: string[]; branch: string; live?: string } | { reason: string; afterCommit?: boolean } {
 	const { repository, workflow, checkoutWorkflow } = setup;
 	if (PATTERN_CHARACTERS.test(workflow)) {
 		return {
@@ -341,6 +341,7 @@ function verifiedEvents(
 			reason:
 				`Setup created none: ${workflow} on ${branch} is not the starter it writes. Either commit the starter there in ` +
 				'its place and run setup again, or check every job of the copy there and create the policy yourself.',
+			afterCommit: true,
 		};
 	}
 	return { events, branch, live: normalized(onBranch.content) };
@@ -348,11 +349,12 @@ function verifiedEvents(
 
 /**
  * Runs before anything changes. `pending` is whether the workflow still needs a policy that is not in place, so a
- * starter written in this run should wait for one.
+ * starter written in this run should wait for one; `afterCommit`, that setup can create it only once the starter is
+ * committed in place of another copy.
  */
 export async function prepareActionsPolicy(
 	setup: ActionsPolicySetup
-): Promise<{ planned?: PlannedPolicy; pending: boolean }> {
+): Promise<{ planned?: PlannedPolicy; pending: boolean; afterCommit?: boolean }> {
 	const { repository, workflow } = setup;
 	if (repository.private === true) return { pending: false };
 	if (repository.private !== false) {
@@ -366,7 +368,7 @@ export async function prepareActionsPolicy(
 	const verified = verifiedEvents(setup);
 	if ('reason' in verified) {
 		printFallback(repository, workflow, verified.reason);
-		return { pending: true };
+		return { pending: true, afterCommit: verified.afterCommit };
 	}
 	const body = previewActionsPolicy(workflow, verified.events);
 	const read = readActionsPolicies(repository.fullName);
