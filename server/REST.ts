@@ -271,24 +271,41 @@ function discardReadResponse(response, sourceData) {
 }
 
 // An awaited opening started every search a concatenation joined, and its cursor closes only the one it is reading.
-function releaseWithBody(response, opening) {
+function releaseWithBody(response, opening, serialized: boolean) {
 	if (!opening) return;
 	const body = response.body;
-	// every transport adapts an async iterable to this stream (and a Web stream itself), so watch the one it sends
-	if (body?.[Symbol.asyncIterator] && typeof body.once !== 'function' && !(body instanceof ReadableStream))
-		response.body = Readable.from(body);
-	releaseAfterBody(response.body, opening);
+	if (typeof body?.then === 'function') {
+		const watched = body.then(
+			(settled) => watchBody(settled, opening, serialized),
+			(error) => {
+				releaseSearchOpening(opening);
+				throw error;
+			}
+		);
+		if (serialized) response.body = watched;
+		else watched.catch(() => {});
+		return;
+	}
+	const watched = watchBody(body, opening, serialized);
+	if (watched !== body) response.body = watched;
 }
 
-function releaseAfterBody(body, opening) {
-	if (typeof body?.once === 'function') body.once('close', () => releaseSearchOpening(opening));
-	else if (typeof body?.then === 'function')
-		body.then(
-			(settled) => releaseAfterBody(settled, opening),
-			() => releaseSearchOpening(opening)
-		);
-	// nothing reads the searches after a complete body, or none
-	else if (body == null || typeof body === 'string' || body instanceof Uint8Array) releaseSearchOpening(opening);
+// A transport streams an iterable through Readable.from; adapting one REST serialized here lets the release see it end.
+function watchBody(body, opening, serialized: boolean) {
+	if (serialized && isStreamedIterable(body)) body = Readable.from(body);
+	if (typeof body?.once === 'function') body.once('close', () => releaseSearchOpening(opening, body.readableEnded));
+	else if (!isStreamedIterable(body)) releaseSearchOpening(opening);
+	return body;
+}
+
+function isStreamedIterable(body): boolean {
+	return Boolean(
+		body &&
+		typeof body === 'object' &&
+		!(body instanceof Uint8Array) &&
+		!Array.isArray(body) &&
+		(body[Symbol.asyncIterator] || body[Symbol.iterator])
+	);
 }
 
 function ownDiscard(result) {
@@ -673,7 +690,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 				target,
 				resource
 			);
-			releaseWithBody(response, openedSearch);
+			releaseWithBody(response, openedSearch, !responseData.body);
 			const startup = readStreamStartup(response.body, request.method, method);
 			if (startup) await startup;
 			if (deferred) {
@@ -757,7 +774,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 				serializationTarget(method, target, responseObject.status),
 				resource
 			);
-			releaseWithBody(responseObject, openedSearch);
+			releaseWithBody(responseObject, openedSearch, true);
 			const startup = readStreamStartup(responseObject.body, request.method, method);
 			if (startup) await startup;
 			if (deferredRead) {
