@@ -44,20 +44,47 @@ Last-Event-ID: eyJ2IjoxLCJzY29wZSI6...
 Treat the id as opaque: store it and send it back unchanged. There are two kinds.
 
 - **A checkpoint token** arrives as the `id` of an event named `harper-checkpoint`, whose `data` is an empty object. An `EventSource` records the id; the event fires no `message` event and needs no listener. A client that parses the stream itself must skip this event, since its `data` is not a change. The token marks a position in each node's transaction log, so another node of the cluster can resume it too when that node can certify and serve the history of every node the token names (it refuses the token with `409` or `410` otherwise), and it accounts for transactions that were still open when it was issued. Tokens are issued on RocksDB, by a database whose log positions are certified; the first usually arrives within ten seconds of connecting, and later ones as those positions advance. A stream that resumed from an id sends none until it has replayed what the client missed.
-- **A log position** arrives on each change event until the stream has issued a token (the current records a collection's stream sends first carry none), and for the whole stream when it cannot issue one: on LMDB, and while a cluster node's history is not certified. None follows a copy into the database (below). It names a position in this node's log only. A transaction that commits after the event the id came from, but took its place in the log before it, is not delivered on resume. On RocksDB the id also names the database and the table, so another node, a restored database or a table that was dropped and created again refuses it. LMDB checks only that the history after the position is still retained, so it does not notice a restored database. On both engines that check depends on the stream: a collection's stream is refused with `410` once the database has pruned history after the position, while a single record's stream is refused only when one of that record's own versions after the position is missing. A single record's stream that resumes from a log position does not notice another node's data having been copied into the database while it was away, which a collection's stream refuses with `410` when its replay reaches the copy (one exception is below).
+- **A log position** arrives on each change event until the stream has issued a token (the current records a collection's stream sends first carry none), and for the whole stream when it cannot issue one: on LMDB, and while a cluster node's history is not certified. None follows a copy into the database (below). It names a position in this node's log only. A transaction that commits after the event the id came from, but took its place in the log before it, is not delivered on resume. On RocksDB the id also names the database and the table, so another node, a restored database or a table that was dropped and created again refuses it (unless the application resumes from [log positions only](#resuming-from-log-positions-only)). LMDB checks only that the history after the position is still retained, so it does not notice a restored database. On both engines that check depends on the stream: a collection's stream is refused with `410` once the database has pruned history after the position, while a single record's stream is refused only when one of that record's own versions after the position is missing. A single record's stream that resumes from a log position does not notice another node's data having been copied into the database while it was away, which a collection's stream refuses with `410` when its replay reaches the copy (one exception is below).
 
 Once a stream has issued a token, its events carry no id of their own, so the client keeps the token.
 
 A resume replays the log from the position, so it does not send the current records again, and it can repeat events the client already has. Ignore an event whose `version` is older than the one held for that record `id`, and apply the rest: two events can carry the same `version` and differ, when a change that committed late was merged into the record. The rule also covers a write that commits while a collection's current records are being sent: its event can arrive after the record's newer state. For a record that changed more than once while the client was away, the replay delivers its current state rather than each change.
 
+### Resuming From Log Positions Only
+
+<VersionBadge version="v5.5.0" />
+
+An application can have its tables' streams resume from log positions instead of checkpoint tokens, by setting `eventStreamResume` in its [REST configuration](./overview.md#configuration):
+
+```yaml
+rest:
+  eventStreamResume: position # the default is checkpoint
+```
+
+This applies on RocksDB; on LMDB a stream issues log positions either way. In this mode:
+
+- Every change event carries its log position as its `id`, from the first event on, and the stream sends no `harper-checkpoint` events. The current records a collection's stream sends first still carry none.
+- The id names the database and the table, not the node, so a reconnect that reaches another node of the cluster resumes it. That node checks the position against its own history and refuses it with `410` when it cannot serve what follows: the history after the position is no longer retained (for a collection's stream; a single record's stream is judged by that record's own versions), the database was restored or copied after it, the table was created on that node after it, or rows were copied into the database from another node above it.
+- An id issued in the other mode, including a checkpoint token, is refused with `409`, so changing the option makes clients that hold an id load the current state again.
+- When another node's data is copied into the database underneath an open stream, the stream ends with `harper-error` and an empty `id` rather than [sending the current records again](#when-a-position-cannot-be-resumed), so the client reconnects and loads the current state.
+
+What this mode gives up, compared with checkpoint tokens:
+
+- A resume skips a write that committed, or arrived by replication, with a log position below the id while the client was away. A connected stream still delivers such a write when it arrives.
+- Resuming on another node widens that window to the replication lag: a write the first node had not received yet, which the second node already holds below the position, is skipped.
+- A quiet collection stream keeps an old position, which the retention floor can pass, and its resume is then refused with `410`.
+- The checks for a restore and for a table created after the position compare timestamps taken on different nodes, so they rely on the nodes' clocks agreeing. A gap in a node's replicated history, or a node that has not yet applied a table's drop and re-creation, is not detected.
+
+It suits tables written sequentially, by one node or one writer, and clients that re-read state or can miss an intermediate change.
+
 ### When a Position Cannot Be Resumed
 
 Harper never answers a reconnect it cannot resume by silently starting from now. What happens depends on when it finds out:
 
-| When                     | Response                                                                                                                                                   | What an `EventSource` does                                      |
-| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
-| Before the stream starts | `400` (not an id this resource issued), `409` (issued for another table, database or engine), `410` (the history after the position is no longer retained) | Stops reconnecting and fires `error` with `readyState` `CLOSED` |
-| After the stream started | An `event: harper-error` event whose `data.status` is `409` or `410` and whose `id` is empty, then the stream ends                                         | Forgets its id and reconnects, which starts a new subscription  |
+| When                     | Response                                                                                                                                                                                | What an `EventSource` does                                      |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| Before the stream starts | `400` (not an id this resource issued), `409` (issued for another table, database or engine, or in the other resume mode), `410` (the history after the position is no longer retained) | Stops reconnecting and fires `error` with `readyState` `CLOSED` |
+| After the stream started | An `event: harper-error` event whose `data.status` is `409` or `410` and whose `id` is empty, then the stream ends                                                                      | Forgets its id and reconnects, which starts a new subscription  |
 
 In both cases the events in between are lost to this client, so it must load the current state again rather than keep what it has: a new subscription to a collection sends each current record, but not the records deleted in the meantime.
 

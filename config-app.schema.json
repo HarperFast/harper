@@ -23,6 +23,12 @@
 						"lastModified": {
 							"type": "boolean",
 							"description": "Include Last-Modified response headers for versioned records."
+						},
+						"eventStreamResume": {
+							"type": "string",
+							"enum": ["checkpoint", "position"],
+							"default": "checkpoint",
+							"description": "How a table's Server-Sent Events stream resumes from Last-Event-ID on RocksDB. checkpoint: checkpoint tokens that account for out-of-order and late replicated writes. position: every change event carries its log position, any node of the cluster can resume it, and no checkpoint events are sent; a resume skips a write that committed or arrived with an earlier log position while the client was away."
 						}
 					}
 				}
