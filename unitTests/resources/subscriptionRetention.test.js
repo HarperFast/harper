@@ -59,40 +59,49 @@ async function measureInThisProcess() {
 		return target;
 	});
 	const record = await retainedPerSubscription(T, (i) => new RequestTarget(`/r${i % 10}`));
-	process.send({ collection, record }, () => process.exit(0));
+	process.send({ collection, record }, (error) => {
+		if (error) writeSync(2, `${error.stack ?? error}\n`);
+		process.exit(error ? 1 : 0);
+	});
 }
 
 // A heap delta measured in the mocha process includes every other suite's work: unitTests/AGENTS.md, Remedy 3.
 function measureInChildProcess() {
-	// as a mocha run starts: the child's mocha.init.js gives it a root of its own, and nothing opens the parent's
+	// the overrides mocha.init.js scrubs, so a preload in the child cannot reach the parent's storage before it runs
 	const env = { ...process.env };
-	delete env.ROOTPATH;
+	for (const name of ['ROOTPATH', 'STORAGE_PATH', 'SCHEMAS_DATA_PATH']) delete env[name];
 	return new Promise((resolve, reject) => {
 		const child = fork(__filename, { env, stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
 		let stderr = '';
 		let measured;
 		let timedOut = false;
-		child.once('error', (error) => {
-			if (child.pid === undefined) reject(error);
-		});
-		child.stderr?.on('data', (chunk) => (stderr = (stderr + chunk).slice(-STDERR_TAIL)));
-		child.on('message', (message) => (measured = message));
+		let childError;
 		const timer = setTimeout(() => {
 			timedOut = true;
 			child.kill('SIGKILL');
 		}, CHILD_TIMEOUT_MS);
+		child.on('error', (error) => {
+			childError ??= error;
+			if (child.pid === undefined) {
+				clearTimeout(timer);
+				reject(error);
+			}
+		});
+		child.stderr?.on('data', (chunk) => (stderr = (stderr + chunk).slice(-STDERR_TAIL)));
+		child.on('message', (message) => (measured = message));
 		// close, not exit: the report and stderr are complete only once the child's streams close
 		child.once('close', (code, signal) => {
 			clearTimeout(timer);
+			if (child.pid === undefined) return;
 			try {
-				rmSync(path.join(ENV_DIR_PATH, String(child.pid)), { recursive: true, force: true });
+				rmSync(path.join(ENV_DIR_PATH, String(child.pid)), { recursive: true, force: true, maxRetries: 5 });
 			} catch {
 				// mocha.init.js's stale-root sweep reclaims it
 			}
 			const reported = Number.isFinite(measured?.collection) && Number.isFinite(measured?.record);
-			if (code === 0 && reported) return resolve(measured);
+			if (!timedOut && code === 0 && reported) return resolve(measured);
 			const ending = timedOut ? `was killed at its ${CHILD_TIMEOUT_MS} ms deadline` : `exited with ${signal ?? code}`;
-			reject(new Error(`retention measurement ${ending}:\n${stderr}`));
+			reject(new Error(`retention measurement ${ending}${childError ? ` (${childError.message})` : ''}:\n${stderr}`));
 		});
 	});
 }
