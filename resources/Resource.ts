@@ -49,8 +49,14 @@ export const SEARCH_AUTHORIZATION = Symbol.for('harper.searchAuthorization');
 export const SEARCH_OPENING = Symbol.for('harper.searchOpening');
 export const WRITE_CONDITION = Symbol('writeCondition');
 
+// a result that can not take a property keeps its opening here; created on first use, so other reads skip it
+let sealedOpenings: WeakMap<object, any> | undefined;
 export function searchOpening(result: any): (Promise<unknown> & { release?: () => unknown }) | undefined {
-	return result?.[SEARCH_OPENING] ?? (result?.headers ? result.data?.[SEARCH_OPENING] : undefined);
+	return (
+		result?.[SEARCH_OPENING] ??
+		(result?.headers ? result.data?.[SEARCH_OPENING] : undefined) ??
+		sealedOpenings?.get(result?.headers ? result.data : result)
+	);
 }
 
 export function releaseSearchOpening(opening: any): void {
@@ -1132,15 +1138,8 @@ function authorizeSearchResult(result: any, user: any) {
 							const opening = searchOpening(state.results);
 							const derived = result.headers ? result.data : result;
 							if (opening && derived && typeof derived === 'object') {
-								if (!Object.isExtensible(derived))
-									return opening.then(
-										() => result,
-										(error) => {
-											releaseSearchOpening(opening);
-											throw error;
-										}
-									);
-								derived[SEARCH_OPENING] ??= opening;
+								if (Object.isExtensible(derived)) derived[SEARCH_OPENING] ??= opening;
+								else if (!(sealedOpenings ??= new WeakMap()).has(derived)) sealedOpenings.set(derived, opening);
 							}
 						}
 					}

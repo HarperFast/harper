@@ -1895,6 +1895,76 @@ describe('Vector search by sort text on an @embed attribute', () => {
 			assert.equal(response.statusCode ?? response.status, 406);
 			await assertClosed(seen);
 		});
+
+		it('closes each search once, though the response ends more than one way', async () => {
+			let closes = 0;
+			const tail = Object.assign([], { onDone: () => closes++ });
+			const { seen, request } = concatenating((joined) => joined.concat(tail));
+			await request('HEAD', '/SortTextEmbedDoc/', undefined, { accept: 'application/json' });
+			await assertClosed(seen);
+			// the discarded body closes on a later tick
+			await new Promise((resolve) => setImmediate(resolve));
+			assert.equal(closes, 1);
+		});
+
+		for (const [answer, headers, status] of [
+			['its own body', {}, 200],
+			['a 304 to a conditional read', { 'if-none-match': '"v1"' }, 304],
+		])
+			it(`closes both when a resource answers with ${answer}`, async () => {
+				const { seen, request } = concatenating((joined) => {
+					const envelope = { headers: new Headers(), data: joined, body: 'fixed' };
+					envelope.headers.set('ETag', '"v1"');
+					return envelope;
+				});
+				const response = await request('GET', '/SortTextEmbedDoc/', undefined, {
+					accept: 'application/json',
+					...headers,
+				});
+				assert.equal(response.status, status);
+				await assertClosed(seen);
+			});
+
+		it('closes both when a format answers with a promise of the body', async () => {
+			const { contentTypes } = require('#src/server/serverHelpers/contentTypes');
+			const type = 'application/x-sort-text-promised';
+			contentTypes.set(type, { serialize: () => Promise.resolve('rows') });
+			try {
+				const { seen, request } = concatenating();
+				const response = await request('GET', '/SortTextEmbedDoc/', undefined, { accept: type });
+				assert.equal(await response.body, 'rows');
+				await assertClosed(seen);
+			} finally {
+				contentTypes.delete(type);
+			}
+		});
+
+		it('closes a frozen result an async allowRead granted when it fails before serializing it', async function () {
+			if (!observesSnapshot) this.skip();
+			let transaction;
+			class FrozenGatedDoc extends Doc {
+				static loadAsInstance = false;
+				async allowRead() {
+					return true;
+				}
+				get(target) {
+					transaction = this.getContext().transaction;
+					target.sort = { attribute: 'embedding', text: 'red fruit' };
+					return Object.freeze(this.search(target).map((row) => row));
+				}
+			}
+			const response = await rest([FrozenGatedDoc])('GET', '/SortTextEmbedDoc/', undefined, {
+				accept: 'application/x-unknown',
+			}).catch((error) => error);
+			assert.equal(response.statusCode ?? response.status, 406);
+			await waitFor(
+				() => {
+					for (let link = transaction; link; link = link.next) if (link.readTxnsUsed) return false;
+					return true;
+				},
+				{ message: 'a read snapshot is still held' }
+			);
+		});
 	});
 
 	// a JS index answers synchronously, so a row error throws from a step; a native one rejects the step
