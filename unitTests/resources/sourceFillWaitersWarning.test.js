@@ -27,7 +27,8 @@ describe('Requests waiting on one source fill', function () {
 		logger.warn = originalWarn;
 	});
 
-	function setUpTable() {
+	// a fill's Error is shared with its waiters, so only an unshared failure sends them back to the source
+	function setUpTable({ optOut = false, timeout } = {}) {
 		const fixture = { name: `SourceFillWaiters${tableIndex++}`, sourceCalls: 0, pending: [], parked: 0 };
 		fixture.WaitTable = table({
 			table: fixture.name,
@@ -35,12 +36,16 @@ describe('Requests waiting on one source fill', function () {
 			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'name' }],
 		});
 		getDatabases();
-		fixture.WaitTable.sourcedFrom({
-			get() {
-				fixture.sourceCalls++;
-				return new Promise((resolve, reject) => fixture.pending.push({ resolve, reject }));
+		fixture.WaitTable.sourcedFrom(
+			{
+				get(id, context) {
+					fixture.sourceCalls++;
+					if (optOut) context.noCacheStore = true;
+					return new Promise((resolve, reject) => fixture.pending.push({ resolve, reject }));
+				},
 			},
-		});
+			{ timeout }
+		);
 		const { primaryStore } = fixture.WaitTable;
 		const tryLock = primaryStore.tryLock;
 		primaryStore.tryLock = function (key, onUnlocked) {
@@ -53,6 +58,7 @@ describe('Requests waiting on one source fill', function () {
 	const reads = (fixture, id, count) =>
 		Array.from({ length: count }, () => fixture.WaitTable.get(id).catch((error) => error));
 	const warningsFor = (fixture) => warnings.filter((warning) => warning.includes(fixture.name));
+	const unavailable = () => new Response('origin unavailable', { status: 503 });
 
 	const failedFillWarning = (key, failure) =>
 		new RegExp(
@@ -82,13 +88,13 @@ describe('Requests waiting on one source fill', function () {
 		const fixture = setUpTable();
 		const hot = reads(fixture, 'failing', 60);
 		await waitFor(() => fixture.parked >= 59);
-		fixture.pending.shift().reject(Object.assign(new Error('origin unavailable'), { statusCode: 503 }));
+		fixture.pending.shift().reject(unavailable());
 		await waitFor(() => fixture.sourceCalls === 2);
 		assert.equal(warningsFor(fixture).length, 1);
 		assert.match(warningsFor(fixture)[0], failedFillWarning('failing', 503));
 		assert.match(warningsFor(fixture)[0], / while 59 requests /);
 
-		fixture.pending.shift().reject(Object.assign(new Error('origin unavailable'), { statusCode: 503 }));
+		fixture.pending.shift().reject(unavailable());
 		await waitFor(() => fixture.sourceCalls === 3);
 		assert.equal(warningsFor(fixture).length, 1, 'one warning per table per interval');
 		await settle(fixture, hot);
@@ -98,7 +104,7 @@ describe('Requests waiting on one source fill', function () {
 		const fixture = setUpTable();
 		const few = reads(fixture, 'few', 10);
 		await waitFor(() => fixture.parked >= 9);
-		fixture.pending.shift().reject(Object.assign(new Error('origin unavailable'), { statusCode: 503 }));
+		fixture.pending.shift().reject(unavailable());
 		await waitFor(() => fixture.sourceCalls === 2);
 		assert.deepEqual(warningsFor(fixture), []);
 		await settle(fixture, few);
@@ -117,17 +123,17 @@ describe('Requests waiting on one source fill', function () {
 			fixture.WaitTable.get('cached', { noCache: true }).catch((error) => error)
 		);
 		await waitFor(() => fixture.parked >= parkedBefore + 59 && fixture.pending.length === 1);
-		fixture.pending.shift().reject(Object.assign(new Error('origin unavailable'), { statusCode: 503 }));
+		fixture.pending.shift().reject(unavailable());
 		const results = await Promise.all(revalidations);
 		assert.equal(fixture.sourceCalls, 2);
-		assert.equal(results.filter((result) => result?.statusCode === 503).length, 1);
+		assert.equal(results.filter((result) => result?.status === 503).length, 1);
 		assert.equal(results.filter((result) => result?.name === 'cached').length, 59);
 		assert.deepEqual(warningsFor(fixture), []);
 
 		const parkedForMiss = fixture.parked;
 		const misses = reads(fixture, 'missing', 60);
 		await waitFor(() => fixture.parked >= parkedForMiss + 59 && fixture.pending.length === 1);
-		fixture.pending.shift().reject(Object.assign(new Error('origin unavailable'), { statusCode: 503 }));
+		fixture.pending.shift().reject(unavailable());
 		await waitFor(() => warningsFor(fixture).length > 0);
 		assert.match(warningsFor(fixture)[0], failedFillWarning('missing', 503), 'the skipped warning left the cooldown');
 		await settle(fixture, misses);
@@ -140,6 +146,17 @@ describe('Requests waiting on one source fill', function () {
 		fixture.pending.shift().reject(Object.assign(new Error('not found'), { statusCode: 404 }));
 		const results = await Promise.all(hot);
 		assert.ok(results.every((result) => result?.statusCode === 404));
+		assert.equal(fixture.sourceCalls, 1);
+		assert.deepEqual(warningsFor(fixture), []);
+	});
+
+	it('stays quiet when a failure is shared with many waiting', async function () {
+		const fixture = setUpTable();
+		const hot = reads(fixture, 'broken', 60);
+		await waitFor(() => fixture.parked >= 59);
+		fixture.pending.shift().reject(Object.assign(new Error('origin broke'), { statusCode: 500 }));
+		const results = await Promise.all(hot);
+		assert.ok(results.every((result) => result?.statusCode === 500));
 		assert.equal(fixture.sourceCalls, 1);
 		assert.deepEqual(warningsFor(fixture), []);
 	});
@@ -170,12 +187,12 @@ describe('Requests waiting on one source fill', function () {
 		};
 		const hot = reads(fixture, 'loud', 60);
 		await waitFor(() => fixture.parked >= 59);
-		fixture.pending.shift().reject(Object.assign(new Error('origin unavailable'), { statusCode: 503 }));
+		fixture.pending.shift().reject(unavailable());
 		await waitFor(() => fixture.sourceCalls === 2);
 		fixture.pending.shift().resolve({ name: 'loud' });
 		const results = await Promise.all(hot);
-		assert.equal(results.filter((result) => result?.statusCode === 503).length, 1);
-		assert.ok(results.filter((result) => result?.statusCode !== 503).every((result) => result?.name === 'loud'));
+		assert.equal(results.filter((result) => result?.status === 503).length, 1);
+		assert.ok(results.filter((result) => result?.status !== 503).every((result) => result?.name === 'loud'));
 	});
 
 	it('releases the record when the warning throws after a failed cache write', async function () {
@@ -211,7 +228,7 @@ describe('Requests waiting on one source fill', function () {
 				" failed with 'ECONNREFUSED' while ",
 			],
 		]) {
-			const fixture = setUpTable();
+			const fixture = setUpTable({ optOut: true });
 			const hot = reads(fixture, key, 60);
 			await waitFor(() => fixture.parked >= 59);
 			fixture.pending.shift().reject(reason);
@@ -224,11 +241,11 @@ describe('Requests waiting on one source fill', function () {
 	it('does not report waiters that moved on to a later fill', async function () {
 		setSourceFillLockTimeoutForTesting(200);
 		try {
-			const fixture = setUpTable();
+			const fixture = setUpTable({ timeout: 0 });
 			const hot = reads(fixture, 'handed-over', 60);
 			await waitFor(() => fixture.parked >= 59);
 			await waitFor(() => fixture.sourceCalls >= 2 && fixture.parked >= 59 + 58);
-			fixture.pending.shift().reject(Object.assign(new Error('origin unavailable'), { statusCode: 503 }));
+			fixture.pending.shift().reject(unavailable());
 			await new Promise((resolve) => setTimeout(resolve, 20));
 			assert.deepEqual(warningsFor(fixture), []);
 			fixture.pending.shift().resolve({ name: 'handed-over' });
@@ -243,7 +260,7 @@ describe('Requests waiting on one source fill', function () {
 		const longKey = 'k'.repeat(1_500);
 		const waiting = reads(fixture, longKey, 60);
 		await waitFor(() => fixture.parked >= 59);
-		fixture.pending.shift().reject(Object.assign(new Error('origin unavailable'), { statusCode: 503 }));
+		fixture.pending.shift().reject(unavailable());
 		await waitFor(() => warningsFor(fixture).length > 0);
 		const [warning] = warningsFor(fixture);
 		assert.ok(warning.length < 400, `the warning is ${warning.length} characters long`);
