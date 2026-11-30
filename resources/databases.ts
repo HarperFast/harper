@@ -3918,6 +3918,16 @@ export async function closeDatabase(
 	return closeDatabaseGraph(databaseName, collectDatabaseGraph(databaseName), requireClosed);
 }
 
+export function prepareLmdbCompaction(
+	databaseName: string,
+	rootStore: LMDBRootDatabase
+): (() => Promise<boolean>) | undefined {
+	const graph = collectDatabaseGraph(databaseName);
+	if (graph.rootStores.size !== 1 || !graph.rootStores.has(rootStore) || databaseUsesRootStore('system', rootStore))
+		return;
+	return () => closeDatabaseGraph(databaseName, graph, true);
+}
+
 /**
  * Close every root this thread still has registered at `rootPath` that no loaded name reaches. A rescan
  * that finds the directory held by a restore drops its tables from the catalog, but cannot close their

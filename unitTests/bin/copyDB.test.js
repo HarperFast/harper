@@ -3,11 +3,10 @@ const assert = require('assert');
 const path = require('path');
 const sinon = require('sinon');
 const env_mgr = require('#src/utility/environment/environmentManager');
-const { table, getDatabases } = require('#src/resources/databases');
+const { table, getDatabases, closeDatabase, resetDatabases } = require('#src/resources/databases');
 const { setMainIsWorker } = require('#js/server/threads/manageThreads');
 const config_utils = require('#src/config/configUtils');
 const copyDB = require('#src/bin/copyDb');
-const { resetDatabases } = require('#src/resources/databases');
 const { get: envGet } = require('#src/utility/environment/environmentManager');
 const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 
@@ -16,6 +15,8 @@ describe('Test database copy and compact', () => {
 	let TestTable;
 	let storage_path;
 	let storage_before_test;
+	let root_before_test;
+	let keep_backup_before_test;
 	let stat_before_compact;
 	let console_error_spy;
 	let update_config_stub;
@@ -28,10 +29,12 @@ describe('Test database copy and compact', () => {
 		console_error_spy = sandbox.spy(console, 'error');
 		sandbox.spy(console, 'log');
 		update_config_stub = sandbox.stub(config_utils, 'updateConfigValue');
-		storage_path = path.resolve(__dirname, '../envDir/copyTest');
 		storage_before_test = env_mgr.get('storage_path');
+		root_before_test = env_mgr.get(CONFIG_PARAMS.ROOTPATH);
+		keep_backup_before_test = env_mgr.get(CONFIG_PARAMS.STORAGE_COMPACTONSTARTKEEPBACKUP);
+		storage_path = path.join(root_before_test, 'copyTest');
 		test_db_path = path.join(storage_path, 'copy-test.mdb');
-		test_db_backup_path = path.resolve(__dirname, '../envDir/copy-test.mdb');
+		test_db_backup_path = path.join(root_before_test, 'copy-test.mdb');
 		delete databases.copyTest; // delete/cleanup the wrong db from memory
 		env_mgr.setProperty('storage_path', storage_path);
 		env_mgr.setProperty('rootPath', storage_path);
@@ -70,16 +73,23 @@ describe('Test database copy and compact', () => {
 
 	beforeEach(async () => {
 		sandbox.resetHistory();
+		await closeDatabase('copy-test', { requireClosed: true });
 		await fs.copy(test_db_backup_path, test_db_path, { overwrite: true });
 		resetDatabases();
+		TestTable = getDatabases()['copy-test'].TestTable;
+		env_mgr.setProperty(CONFIG_PARAMS.STORAGE_COMPACTONSTARTKEEPBACKUP, false);
 		delete databases.copyTest; // delete/cleanup the wrong db from memory
 	});
 
 	after(async () => {
 		sandbox.restore();
+		await closeDatabase('copy-test', { requireClosed: true });
 		await fs.remove(storage_path);
 		await fs.remove(test_db_backup_path);
 		env_mgr.setProperty('storage_path', storage_before_test);
+		env_mgr.setProperty(CONFIG_PARAMS.ROOTPATH, root_before_test);
+		env_mgr.setProperty(CONFIG_PARAMS.STORAGE_COMPACTONSTARTKEEPBACKUP, keep_backup_before_test);
+		resetDatabases();
 	});
 
 	it('Test copyDB copies and compacts a DB', async () => {
@@ -117,9 +127,43 @@ describe('Test database copy and compact', () => {
 			stat_after.size <= stat_before_compact.size,
 			'after size ' + stat_after.size + ' should not exceed before size ' + stat_before_compact.size
 		);
+		const ReopenedTestTable = getDatabases()['copy-test'].TestTable;
 		let readable = 0;
-		for (let i = 0; i < 100; i++) if ((await TestTable.get(i))?.notIndexed) readable++;
+		for (let i = 0; i < 100; i++) if ((await ReopenedTestTable.get(i))?.notIndexed) readable++;
 		assert.equal(readable, 100, 'every record should still be readable after compaction');
+		await ReopenedTestTable.put({ id: 105, name: 'After compaction' });
+		const search = async () => {
+			const ids = [];
+			for await (const entry of ReopenedTestTable.search({
+				conditions: [{ attribute: 'name', value: 'After compaction' }],
+			}))
+				ids.push(entry.id);
+			return ids;
+		};
+		assert.deepStrictEqual(await search(), [105]);
+		await ReopenedTestTable.delete(105);
+		assert.deepStrictEqual(await search(), []);
+	});
+
+	it('keeps the pre-compaction backup when the replacement has fewer records', async () => {
+		const backup_dir = path.join(storage_path, 'backup');
+		const MissingFromCopy = table({
+			table: 'MissingFromCopy',
+			database: 'copy-test',
+			attributes: [{ name: 'id', isPrimaryKey: true }],
+		});
+		await MissingFromCopy.put({ id: 'source-only' });
+		// The live catalog counts this table. The copy reads the on-disk catalog and omits it.
+		assert.ok(MissingFromCopy.dbisDB.removeSync('MissingFromCopy/'));
+		assert.strictEqual((await MissingFromCopy.getRecordCount()).recordCount, 1);
+		const { ino } = await fs.stat(test_db_path);
+
+		await copyDB.compactOnStart();
+
+		assert.strictEqual(getDatabases()['copy-test'].MissingFromCopy, undefined);
+		const retained_backups = (await fs.readdir(backup_dir)).filter((name) => name.startsWith('copy-test-'));
+		assert.strictEqual(retained_backups.length, 1, 'the backup must still exist after the count mismatch');
+		assert.strictEqual((await fs.stat(path.join(backup_dir, retained_backups[0]))).ino, ino);
 	});
 
 	it('Test compactOnStart compacts and overwrites DB and keeps backups', async () => {

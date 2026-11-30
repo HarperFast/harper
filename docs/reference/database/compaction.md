@@ -83,9 +83,9 @@ One narrow exception: if the copy immediately replaces its own source in place â
 
 <VersionBadge type="changed" version="v5.3.0" /> <EngineBadge engines="LMDB" />
 
-Automatically compacts all non-system databases when Harper starts. Harper will not start until compaction is complete. Under the hood, it loops through all user databases, creates a backup of each, compacts it, replaces the original with the compacted copy, and removes the backup.
+Compacts eligible LMDB databases when Harper starts, before it serves requests. During a restart, the previous process exits before compaction begins. Harper backs up each database and replaces it with the compacted copy. It removes the backup after the record counts match unless `compactOnStartKeepBackup` is enabled. If a count differs or is unavailable, Harper keeps the original database file under a unique name in `<rootPath>/backup/` and logs its path.
 
-Compact on start replaces each database in place under its own name, so the blob roots keep resolving and no blob companion directory is involved. It skips RocksDB databases, and skips a database whose tables span more than one storage environment (table-specific paths), which compaction cannot replace as a single file. Both skips are logged and the remaining databases still compact.
+Compact on start replaces each database in place under its own name, so the blob roots keep resolving and no blob companion directory is involved. It skips RocksDB, the system database, and databases whose storage cannot be replaced as one LMDB file. This includes databases that share storage with the system database or with an alias that spans multiple environments.
 
 > **Note:** the backup `compactOnStartKeepBackup` retains is the pre-compaction database file only. It carries no blobs, and blob files are shared by database name, so blobs deleted or superseded after the compaction are gone from that backup's point of view. Treat it as a rollback for the compaction itself, not as a point-in-time backup. For that, an LMDB database needs a volume snapshot covering the database file and its blob roots together, or a `copy-db` copy kept with its blob companion directory â€” [`get_backup`](../backups/operations.md#get_backup) on an LMDB database streams the `.mdb` file only.
 

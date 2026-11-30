@@ -1,8 +1,11 @@
 import { suite, test, before, after } from 'node:test';
 import { deepStrictEqual, ok, strictEqual } from 'node:assert';
-import { resolve } from 'node:path';
+import { once } from 'node:events';
+import { stat } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import {
 	setupHarperWithFixture,
+	sendOperation,
 	startHarper,
 	killHarper,
 	teardownHarper,
@@ -16,6 +19,7 @@ const RESIDENCY_ID = 70000;
 const NEXT_TABLE_ID = 50;
 const BOOT_TIMEOUT_MS = 300_000;
 const READY_TIMEOUT_MS = 60_000;
+const LMDB_ENV = { HARPER_STORAGE_ENGINE: 'lmdb', HARPER_EXIT_ON_RESTART: 'true' };
 
 interface Verification {
 	engine: string;
@@ -37,7 +41,7 @@ const expectedRecords = () =>
 		])
 	);
 
-// compactOnStart cannot move the open LMDB file aside on Windows (EBUSY on rename)
+// migrateOnStart renames the open LMDB file, which fails on Windows.
 suite(
 	'compaction and migration keep audit refs and catalog rows',
 	{ skip: process.platform === 'win32' },
@@ -81,11 +85,25 @@ suite(
 			strictEqual(result.nextTableId, NEXT_TABLE_ID, `next-table-id ${label}`);
 		}
 
+		async function restartLmdb() {
+			const databasePath = join(ctx.harper.dataRootDir, 'database', 'data.mdb');
+			const { ino } = await stat(databasePath);
+			const exited = once(ctx.harper.process, 'exit', { signal: AbortSignal.timeout(READY_TIMEOUT_MS) });
+			const [, exit] = await Promise.all([sendOperation(ctx.harper, { operation: 'restart' }), exited]);
+			deepStrictEqual(exit, [0, null], 'the previous process should exit cleanly');
+			strictEqual((await stat(databasePath)).ino, ino, 'the outgoing process must leave the database file in place');
+			await startHarper(ctx, {
+				config: { threads: { count: 1 } },
+				env: LMDB_ENV,
+				startupTimeoutMs: BOOT_TIMEOUT_MS,
+			});
+		}
+
 		before(
 			async () => {
 				await setupHarperWithFixture(ctx, FIXTURE_PATH, {
 					config: { threads: { count: 1 } },
-					env: { HARPER_STORAGE_ENGINE: 'lmdb' },
+					env: LMDB_ENV,
 				});
 				await verify('on first boot');
 				for (let index = 0; index < RECORD_COUNT; index++) {
@@ -109,21 +127,45 @@ suite(
 			assertComplete(result, 'before compaction');
 		});
 
-		test('compactOnStart keeps them', { timeout: BOOT_TIMEOUT_MS + 60_000 }, async () => {
-			await killHarper(ctx);
-			await startHarper(ctx, {
-				config: { storage: { compactOnStart: true }, threads: { count: 1 } },
-				env: { HARPER_STORAGE_ENGINE: 'lmdb' },
-				startupTimeoutMs: BOOT_TIMEOUT_MS,
-			});
-			ok(
-				/Moving copy compacted data to/.test(ctx.harper.startupOutput?.stdout ?? ''),
-				'compactOnStart did not compact the data database'
-			);
-			const result = await verify('after compaction');
-			ok(!/Rocks/.test(result.engine), `expected an LMDB store, got ${result.engine}`);
-			assertComplete(result, 'after compaction');
-		});
+		test(
+			'compactOnStart keeps them and Operations API writes survive another restart',
+			{ timeout: 2 * (BOOT_TIMEOUT_MS + READY_TIMEOUT_MS) },
+			async () => {
+				await sendOperation(ctx.harper, { operation: 'set_configuration', storage_compactOnStart: true });
+				await restartLmdb();
+				ok(
+					/Moving copy compacted data to/.test(ctx.harper.startupOutput?.stdout ?? ''),
+					'compactOnStart did not compact the data database on the next boot'
+				);
+				const result = await verify('after compaction');
+				ok(!/Rocks/.test(result.engine), `expected an LMDB store, got ${result.engine}`);
+				assertComplete(result, 'after compaction');
+
+				const record = { id: 'after-compact', n: 1 };
+				await sendOperation(ctx.harper, {
+					operation: 'insert',
+					database: 'data',
+					table: 'WriteProbe',
+					records: [record],
+				});
+				async function assertWriteVisible() {
+					const found = await sendOperation(ctx.harper, {
+						operation: 'search_by_hash',
+						database: 'data',
+						table: 'WriteProbe',
+						hash_values: [record.id],
+						get_attributes: ['id', 'n'],
+					});
+					deepStrictEqual(found, [record], 'the Operations API reads the new row from the compacted database');
+					deepStrictEqual(await call('GET', `/WriteProbe/${record.id}`), record, 'the HTTP worker reads the same row');
+				}
+				await assertWriteVisible();
+				await restartLmdb();
+				ok(!/Running compact on start/.test(ctx.harper.startupOutput?.stdout ?? ''), 'the flag was consumed');
+				await verify('after the second restart');
+				await assertWriteVisible();
+			}
+		);
 
 		test('migrateOnStart keeps them', { timeout: BOOT_TIMEOUT_MS + 60_000 }, async () => {
 			await killHarper(ctx);
