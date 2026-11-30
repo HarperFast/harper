@@ -274,7 +274,7 @@ function discardReadResponse(response, sourceData) {
 function releaseWithBody(response, opening, serialized: boolean) {
 	let body = response.body;
 	if (typeof body?.then === 'function') {
-		// a transport sends what the promise settles to as it is
+		// Node ends the reply with what the promise settles to, so it is left as it is
 		body.then((settled) => watchBody(settled, opening, serialized)).catch(() => releaseSearchOpening(opening));
 		return;
 	}
