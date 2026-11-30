@@ -1365,7 +1365,6 @@ function makeCustomMethodHandler(toolName: string, path: string, capturedClass: 
 			const data = await method.call(instance, args ?? {}, mcpContext);
 			return wrapToolResult(data ?? { ok: true });
 		} catch (err) {
-			// Not a failure: the transport answers it (components/mcp/DESIGN.md).
 			if (isUrlElicitationRequired(err)) throw err;
 			return wrapError(toolName, err);
 		}

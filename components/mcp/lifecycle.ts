@@ -130,7 +130,7 @@ function pickClientCapabilities(capabilities: unknown): Record<string, unknown> 
 	for (const name of GATED_CLIENT_CAPABILITIES) {
 		if ((capabilities as Record<string, unknown>)[name]) (picked ??= {})[name] = {};
 	}
-	if (clientSupportsUrlElicitation(capabilities as Record<string, unknown>)) picked.elicitation = { url: {} };
+	if (clientSupportsUrlElicitation(capabilities as Record<string, unknown>)) (picked ??= {}).elicitation = { url: {} };
 	return picked;
 }
 

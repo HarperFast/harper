@@ -25,7 +25,6 @@ export class PlanChange extends Resource {
 	async changePlan({ requestId }) {
 		const request = await tables.ChangeRequest.get(requestId);
 		if (request?.status === 'approved') return { applied: requestId };
-		// committed before the throw, so the approval page can find it
 		if (!request) await tables.ChangeRequest.put({ id: requestId, status: 'pending' });
 		throw new UrlElicitationRequiredError({
 			elicitationId: requestId,

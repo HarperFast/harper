@@ -678,7 +678,6 @@ async function dispatchToolsCall(
 			});
 			if (toolResult?.isError) status = 'isError';
 		} catch (err) {
-			// An application `mcpTools` URL elicitation is the one throw answered with a JSON-RPC error.
 			const elicitation = request.profile === 'application' ? readUrlElicitationRequired(err) : undefined;
 			if (elicitation?.ok === true) {
 				status = 'url_elicitation_required';
@@ -719,7 +718,7 @@ async function dispatchToolsCall(
 		} finally {
 			decision.release();
 		}
-		emitAuditEntry({
+		const entry: AuditEntry = {
 			timestamp: new Date(callStartedAt).toISOString(),
 			profile: request.profile,
 			sessionId,
@@ -728,9 +727,10 @@ async function dispatchToolsCall(
 			args: args as object,
 			status,
 			durationMs: Date.now() - callStartedAt,
-			...(errorMessage ? { errorMessage } : {}),
-			...(elicitations ? { elicitations } : {}),
-		});
+		};
+		if (errorMessage) entry.errorMessage = errorMessage;
+		if (elicitations) entry.elicitations = elicitations;
+		emitAuditEntry(entry);
 		return rpcError
 			? buildError(messageId, rpcError.code, rpcError.message, rpcError.data)
 			: buildSuccess(messageId, toolResult);

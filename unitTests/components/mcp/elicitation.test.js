@@ -78,6 +78,22 @@ describe('mcp/elicitation (#4678)', () => {
 			['a URL with a space', { ...CONFIRM, url: ' https://studio.example.com/' }, /whitespace or control/],
 			['a URL with a tab', { ...CONFIRM, url: 'https://studio.example.com/\tx' }, /whitespace or control/],
 			['a non-string URL', { ...CONFIRM, url: new URL('https://studio.example.com/') }, /absolute https URL/],
+			[
+				'a URL without // after the scheme',
+				{ ...CONFIRM, url: 'https:studio.example.com/confirm' },
+				/absolute https URL/,
+			],
+			['a URL with backslashes for slashes', { ...CONFIRM, url: 'https:\\\\evil.example/' }, /backslash/],
+			[
+				'a URL with a backslash before @',
+				{ ...CONFIRM, url: 'https://studio.example.com\\@evil.example/' },
+				/backslash/,
+			],
+			[
+				'a URL over 2,048 characters',
+				{ ...CONFIRM, url: `https://studio.example.com/${'a'.repeat(2030)}` },
+				/at most 2048/,
+			],
 		];
 		for (const [label, input, pattern] of refused) {
 			it(`refuses ${label}`, () => {
@@ -99,6 +115,7 @@ describe('mcp/elicitation (#4678)', () => {
 				'http://localhost:9926/confirm',
 				'http://127.0.0.1/confirm',
 				'http://[::1]:8080/',
+				'HTTPS://studio.example.com/confirm',
 			]) {
 				const [entry] = normalizeUrlElicitations({ ...CONFIRM, url });
 				assert.equal(entry.url, url);
@@ -161,6 +178,9 @@ describe('mcp/elicitation (#4678)', () => {
 				[{ elicitation: {} }, false],
 				[{ elicitation: { form: {} } }, false],
 				[{ elicitation: true }, false],
+				[{ elicitation: { url: 'false' } }, false],
+				[{ elicitation: { url: 1 } }, false],
+				[{ elicitation: { url: null } }, false],
 				[{ elicitation: { url: {} } }, true],
 				[{ elicitation: { form: {}, url: {} } }, true],
 			]) {

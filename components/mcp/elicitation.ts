@@ -1,11 +1,9 @@
-/**
- * URL-mode elicitation from application `mcpTools` (#4678). Which reply a client gets, and why, is in
- * components/mcp/DESIGN.md.
- */
 import { ClientError } from '../../utility/errors/hdbError.ts';
 import { isLoopbackHostname } from '../../security/challengeUrl.ts';
 import type { JsonRpcErrorObject } from './jsonrpc.ts';
 import type { ToolResult } from './toolRegistry.ts';
+
+const MAX_URL_LENGTH = 2048;
 
 /** The MCP 2025-11-25 `URLElicitationRequiredError` code. */
 export const URL_ELICITATION_REQUIRED_CODE = -32042;
@@ -28,7 +26,7 @@ const URL_ELICITATION_BRAND = Symbol.for('harper.mcp.urlElicitationRequired');
  * throws a `TypeError` for an entry Harper would not send. Anywhere else it is an ordinary 403 `ClientError`.
  */
 export class UrlElicitationRequiredError extends ClientError {
-	readonly elicitations: readonly UrlElicitation[];
+	readonly elicitations: readonly Readonly<UrlElicitation>[];
 	constructor(elicitations: UrlElicitation | readonly UrlElicitation[], message?: string) {
 		const normalized = normalizeUrlElicitations(elicitations);
 		if (message !== undefined && (typeof message !== 'string' || message.length === 0)) {
@@ -40,13 +38,12 @@ export class UrlElicitationRequiredError extends ClientError {
 }
 Object.defineProperty(UrlElicitationRequiredError.prototype, URL_ELICITATION_BRAND, { value: true });
 
-// The MCP TypeScript SDK's own default.
 function defaultMessage(count: number): string {
 	return `URL elicitation${count > 1 ? 's' : ''} required`;
 }
 
 /** Validate a tool's elicitations into frozen copies, or throw a `TypeError` naming the first problem. */
-export function normalizeUrlElicitations(value: unknown): readonly UrlElicitation[] {
+export function normalizeUrlElicitations(value: unknown): readonly Readonly<UrlElicitation>[] {
 	const list: unknown[] = Array.isArray(value) ? value : [value];
 	if (list.length === 0) throw new TypeError('UrlElicitationRequiredError needs at least one elicitation');
 	const seen = new Set<string>();
@@ -75,10 +72,12 @@ export function normalizeUrlElicitations(value: unknown): readonly UrlElicitatio
 function elicitationUrlProblem(value: unknown): string | undefined {
 	const required = 'must be an absolute https URL (http only for a loopback host)';
 	if (typeof value !== 'string' || value.length === 0) return required;
-	// URL parsing drops tabs and newlines and trims spaces, so the URL a client shows could differ from where it goes.
+	if (value.length > MAX_URL_LENGTH) return `must be at most ${MAX_URL_LENGTH} characters`;
+	// URL parsing drops tabs and newlines, trims spaces and reads `\` as `/`, so a client could show one URL and open another.
 	for (let i = 0; i < value.length; i++) {
 		const code = value.charCodeAt(i);
 		if (code <= 0x20 || code === 0x7f) return 'must not contain whitespace or control characters';
+		if (code === 0x5c) return 'must not contain a backslash';
 	}
 	let url: URL;
 	try {
@@ -87,6 +86,8 @@ function elicitationUrlProblem(value: unknown): string | undefined {
 		return required;
 	}
 	if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLoopbackHostname(url.hostname))) return required;
+	// `https:host` parses, but a client that resolves the raw string can read it as a relative path
+	if (value.slice(url.protocol.length, url.protocol.length + 2) !== '//') return required;
 	if (url.username || url.password) return 'must not carry credentials';
 	return undefined;
 }
@@ -99,8 +100,8 @@ export function isUrlElicitationRequired(err: unknown): boolean {
 	}
 }
 
-export type ThrownUrlElicitation =
-	{ ok: true; message: string; elicitations: readonly UrlElicitation[] } | { ok: false; problem: string };
+type ThrownUrlElicitation =
+	{ ok: true; message: string; elicitations: readonly Readonly<UrlElicitation>[] } | { ok: false; problem: string };
 
 /**
  * Read a thrown URL elicitation, validating it again: its fields are plain properties a tool could have replaced
@@ -126,7 +127,9 @@ export function readUrlElicitationRequired(err: unknown): ThrownUrlElicitation |
 /** True when the client declared `elicitation.url` at `initialize`. `elicitation: {}` is form mode only. */
 export function clientSupportsUrlElicitation(clientCapabilities: Record<string, unknown> | undefined): boolean {
 	const elicitation = clientCapabilities?.elicitation;
-	return !!elicitation && typeof elicitation === 'object' && !!(elicitation as Record<string, unknown>).url;
+	if (!elicitation || typeof elicitation !== 'object') return false;
+	const url = (elicitation as Record<string, unknown>).url;
+	return !!url && typeof url === 'object';
 }
 
 /**
@@ -146,7 +149,7 @@ export function urlElicitationDelivery(
 
 export function urlElicitationErrorObject(
 	message: string,
-	elicitations: readonly UrlElicitation[]
+	elicitations: readonly Readonly<UrlElicitation>[]
 ): JsonRpcErrorObject {
 	return {
 		code: URL_ELICITATION_REQUIRED_CODE,
@@ -165,7 +168,7 @@ export function urlElicitationErrorObject(
 export function urlElicitationFallbackResult(
 	toolName: string,
 	message: string,
-	elicitations: readonly UrlElicitation[]
+	elicitations: readonly Readonly<UrlElicitation>[]
 ): ToolResult {
 	const payload = {
 		kind: 'url_elicitation_required',
@@ -181,7 +184,7 @@ export function urlElicitationFallbackResult(
 
 /** The audit log keeps each URL without its query string or fragment. */
 export function auditedElicitations(
-	elicitations: readonly UrlElicitation[]
+	elicitations: readonly Readonly<UrlElicitation>[]
 ): Array<{ elicitationId: string; url: string }> {
 	return elicitations.map(({ elicitationId, url }) => {
 		const parsed = new URL(url);

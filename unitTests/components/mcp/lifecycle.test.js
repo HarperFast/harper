@@ -103,6 +103,7 @@ describe('mcp/lifecycle', () => {
 			for (const [declared, kept] of [
 				[{ elicitation: { form: {}, url: { pad: 'x'.repeat(1000) } } }, { elicitation: { url: {} } }],
 				[{ elicitation: { url: {} } }, { elicitation: { url: {} } }],
+				[{ elicitation: { url: 'yes' } }, { elicitation: {} }],
 				[{ elicitation: {} }, { elicitation: {} }],
 				[
 					{ elicitation: { other: {} }, roots: { listChanged: true } },

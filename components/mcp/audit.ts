@@ -22,7 +22,6 @@ export interface AuditEntry {
 	status: 'ok' | 'isError' | 'rate_limited' | 'quota_exceeded' | 'protocol_error' | 'url_elicitation_required';
 	durationMs: number;
 	errorMessage?: string;
-	/** A URL elicitation the tool raised; each URL without its query string or fragment. */
 	elicitations?: Array<{ elicitationId: string; url: string }>;
 }
 
