@@ -5,7 +5,6 @@ import { Resource } from './Resource.ts';
 import {
 	DATA_TYPES,
 	JSON_SCHEMA_SCALAR_TYPES,
-	type AttributeDeprecation,
 	type AttributeLike,
 	type JsonSchemaFragment,
 	attributeToSchema,
@@ -148,7 +147,7 @@ export function generateJsonApi(resources: Resources, serverHttpURL: string) {
 				}
 				if (entry) {
 					if (prop.description) entry.description = prop.description;
-					defProps[prop.name] = deprecatedSchema(entry, prop.deprecated);
+					defProps[prop.name] = deprecatedSchema(entry, prop);
 				}
 				if (prop.nullable === false) {
 					defRequired.push(prop.name);
@@ -225,9 +224,9 @@ export function generateJsonApi(resources: Resources, serverHttpURL: string) {
 				if (type === 'array' && attr.description && (relationship || def)) {
 					props[name].description = attr.description;
 				}
-				if ((relationship || def) && attr.deprecated) {
+				if ((relationship || def) && attr.deprecated && !attr.isPrimaryKey) {
 					if (attr.description && !props[name].description) props[name].description = attr.description;
-					props[name] = deprecatedSchema(props[name], attr.deprecated);
+					props[name] = deprecatedSchema(props[name], attr);
 				}
 				if (!isUndeclaredRequiredAttribute(attr)) queryParamsArray.push(new Parameter(name, 'query', props[name]));
 			}
@@ -618,13 +617,13 @@ function Type(type, format?) {
 }
 
 /** OpenAPI 3.0.3 ignores the siblings of a `$ref`, so a deprecated reference is wrapped to carry them. */
-function deprecatedSchema(schema: any, deprecation: AttributeDeprecation | undefined): any {
-	if (!deprecation) return schema;
+function deprecatedSchema(schema: any, attribute: AttributeLike): any {
+	if (!attribute.deprecated || attribute.isPrimaryKey) return schema;
 	if (schema.$ref) {
 		const { $ref, ...siblings } = schema;
 		schema = { allOf: [{ $ref }], ...siblings };
 	}
-	return markDeprecated(schema, deprecation);
+	return markDeprecated(schema, attribute.deprecated);
 }
 
 function Ref(ref: string) {

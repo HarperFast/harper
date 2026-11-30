@@ -409,6 +409,7 @@ describe('GraphQL parser — metadata capture (#1095)', () => {
 				'2027-06-01t12:00:00z',
 				'2027-06-01T12:00:00.25-05:30',
 				'2016-12-31T23:59:60Z',
+				'2017-01-01T05:29:60+05:30',
 			])
 				assert.strictEqual(isSunsetDate(sunset), true, sunset);
 			for (const sunset of [
@@ -416,6 +417,8 @@ describe('GraphQL parser — metadata capture (#1095)', () => {
 				'2027-04-31',
 				'2027-06-01T12:60:00Z',
 				'2027-06-01T12:00:00',
+				'2016-12-31T12:34:60Z',
+				'2016-12-31T23:59:60+01:00',
 				'2027-06-01 12:00:00Z',
 				20270601,
 			])
@@ -434,7 +437,7 @@ describe('GraphQL parser — metadata capture (#1095)', () => {
 			const emit = (attribute) =>
 				attributeToSchema(attribute, { dialect: 'json-schema', mapPrimitive: () => ({ type: 'string' }) });
 			const [key] = projectPropertiesToAttributes({ id: { type: 'string', primaryKey: true, deprecated: true } });
-			assert.deepStrictEqual(emit(key), { type: 'string' }, 'a primary key is never marked deprecated');
+			assert.strictEqual(key.deprecated, undefined, 'a primary key is never marked deprecated');
 			assert.deepStrictEqual(
 				emit({ name: 'id', type: 'String', isPrimaryKey: true, deprecated: { reason: 'x' } }),
 				{ type: 'string' },

@@ -59,20 +59,23 @@ export interface AttributeDeprecation {
 }
 
 const SUNSET_PATTERN =
-	/^(\d{4})-(\d{2})-(\d{2})(?:[Tt](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|[+-](\d{2}):(\d{2})))?$/;
+	/^(\d{4})-(\d{2})-(\d{2})(?:[Tt](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|([+-])(\d{2}):(\d{2})))?$/;
 
 /** RFC 3339 §5.6: a full-date, or a date-time whose time-offset is required. */
 export function isSunsetDate(value: unknown): value is string {
 	if (typeof value !== 'string') return false;
 	const match = SUNSET_PATTERN.exec(value);
 	if (!match) return false;
-	const [year, month, day, hour, minute, second, offsetHour, offsetMinute] = match.slice(1).map(Number);
+	const [year, month, day, hour, minute, second] = match.slice(1, 7).map(Number);
 	const lastDayOfMonth = new Date(0);
 	lastDayOfMonth.setUTCFullYear(year, month, 0);
 	if (month < 1 || month > 12 || day < 1 || day > lastDayOfMonth.getUTCDate()) return false;
 	if (match[4] === undefined) return true;
-	if (hour > 23 || minute > 59 || second > 60) return false;
-	return match[7] === undefined || (offsetHour <= 23 && offsetMinute <= 59);
+	const [offsetHour, offsetMinute] = match[7] === undefined ? [0, 0] : [Number(match[8]), Number(match[9])];
+	if (hour > 23 || minute > 59 || second > 60 || offsetHour > 23 || offsetMinute > 59) return false;
+	const offset = (match[7] === '-' ? -1 : 1) * (offsetHour * 60 + offsetMinute);
+	// §5.7: a leap second is only ever 23:59:60 UTC
+	return second < 60 || (((hour * 60 + minute - offset) % 1440) + 1440) % 1440 === 1439;
 }
 
 /**
@@ -337,7 +340,7 @@ function fragmentToAttribute(
 		if (normalizedEnum) attr.enum = [...normalizedEnum.values()];
 		if (fragment.format) attr.format = fragment.format;
 		const deprecation = fragmentDeprecation(name, fragment);
-		if (deprecation) attr.deprecated = deprecation;
+		if (deprecation && !attr.isPrimaryKey) attr.deprecated = deprecation;
 		return attr;
 	} finally {
 		ancestors.delete(fragment);

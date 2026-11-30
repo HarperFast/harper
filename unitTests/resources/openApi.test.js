@@ -223,7 +223,7 @@ describe('test openApi module', () => {
 		const ownerType = {
 			type: 'Owner',
 			attributes: [
-				{ type: 'String', name: 'id', nullable: false },
+				{ type: 'String', name: 'id', nullable: false, isPrimaryKey: true, deprecated: { reason: 'never marked' } },
 				{ type: 'String', name: 'nickname', deprecated: { reason: 'use displayName' } },
 				{ type: 'Address', name: 'address', properties: [], deprecated: {} },
 			],
