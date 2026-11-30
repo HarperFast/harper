@@ -154,6 +154,21 @@ describe('harper preview setup (harper#3609)', () => {
 		assert.strictEqual(enabled(), true);
 	});
 
+	it('reports a variable deploy-action would reject that appears while setup runs', async () => {
+		const marker = path.join(directory, 'enabled.marker');
+		await writeGh(`if [ -f '${marker}' ]; then echo cluster.example.com:9925; else ${absentVariable}; fi`);
+		const stub = cliOperationsModule.cliOperations;
+		cliOperationsModule.cliOperations = async (request, ...rest) => {
+			if (request.operation === 'enable_previews') await fs.writeFile(marker, '');
+			return stub(request, ...rest);
+		};
+		await assert.rejects(
+			setup(),
+			/The cluster is set up\. The HARPER_PREVIEW_TARGET variable on acme\/shop names this cluster as cluster\.example\.com:9925, but \.github\/workflows\/preview\.yaml passes it to HarperFast\/deploy-action/
+		);
+		assert.strictEqual(enabled(), true);
+	});
+
 	it('does not take a 404 for an absent variable on a repository it could not see', async () => {
 		await writeGh(absentVariable, absentVariable);
 		await assert.rejects(setup(), /could not read the HARPER_PREVIEW_TARGET variable on acme\/shop/);
@@ -221,6 +236,15 @@ describe('harper preview setup (harper#3609)', () => {
 		await assert.rejects(setup({ domain: 'app.example.com' }), /repository variable was not set/);
 		assert.strictEqual(enabled(), true);
 		assert.ok(await workflowPresent());
+
+		// A workflow already in the checkout that passes the variable to the action is held to the same rule.
+		operations.length = 0;
+		answer('http://cluster.example.com:9925/');
+		await assert.rejects(
+			setup({ write_workflow: undefined, domain: 'app.example.com' }),
+			/\.github\/workflows\/preview\.yaml runs HarperFast\/deploy-action, which refuses an http:\/\/ target .*or change \.github\/workflows\/preview\.yaml\. Nothing was changed\./s
+		);
+		assert.strictEqual(enabled(), false);
 	});
 
 	describe('the pull_request_target event policy GitHub requires of a public repository', () => {
@@ -762,6 +786,25 @@ describe('harper preview setup (harper#3609)', () => {
 					assert.ok(await wasPosted(), operation);
 					assert.ok(await variableCreated(), operation);
 				}
+			});
+
+			it('creates no policy once it finds the variable naming another cluster', async () => {
+				const marker = file('enabled.marker');
+				await fakeGh({
+					variable: `if [ -f '${marker}' ]; then echo https://other.example.com:9925/; else ${absentVariable}; fi`,
+					variableCreate: 'echo "gh: Already exists (HTTP 409)" >&2; exit 1',
+				});
+				const stub = cliOperationsModule.cliOperations;
+				cliOperationsModule.cliOperations = async (request, ...rest) => {
+					if (request.operation === 'enable_previews') await fs.writeFile(marker, '');
+					return stub(request, ...rest);
+				};
+				await assert.rejects(
+					setup({ actions_policy: true }),
+					/variable on acme\/shop is https:\/\/other\.example\.com:9925\/, so its workflows deploy there[\s\S]*\nThe Actions event policy was not created, since HARPER_PREVIEW_TARGET names another cluster, where the workflow's runs would deploy\./
+				);
+				assert.strictEqual(await wasPosted(), false);
+				assert.ok(await workflowPresent());
 			});
 
 			it('still sets the variable, and creates no policy for a starter it did not write, when the workflow appeared during setup', async () => {
