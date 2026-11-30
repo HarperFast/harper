@@ -74,6 +74,7 @@ What this mode gives up, compared with checkpoint tokens:
 - Resuming on another node widens that window to the replication lag: a write the first node had not received yet, which the second node already holds below the position, is skipped.
 - A quiet collection stream keeps an old position, which the retention floor can pass, and its resume is then refused with `410`.
 - The checks for a restore and for a table created after the position compare timestamps taken on different nodes, so they rely on the nodes' clocks agreeing. A gap in a node's replicated history, or a node that has not yet applied a table's drop and re-creation, is not detected.
+- A copy into the database counts for every table in it. After a copy from a node whose clock runs ahead, streams of any table in that database issue no ids, and refuse the positions clients hold, until this node's log positions pass the copy.
 
 It suits tables written sequentially, by one node or one writer, and clients that re-read state or can miss an intermediate change.
 
