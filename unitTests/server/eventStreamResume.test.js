@@ -902,6 +902,24 @@ describe('Table event stream resume (harper#515)', function () {
 			for (const value of ['a', 'b', 'c', 'd']) assert.match(stream.frameOf(value).id, PORTABLE_ID, value);
 		});
 
+		it('keeps generation-bound ids for a table that does not replicate', async () => {
+			const name = `EventStreamLocal${++sequence}`;
+			const T = table({
+				table: name,
+				database: `event_stream_${name}`,
+				audit: true,
+				replicate: false,
+				attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'value' }],
+			});
+			const stream = await connect(positions, servedBoth(T));
+			await T.put('a', { value: 'a' });
+			await waitFor(() => stream.frameOf('a'));
+			const id = stream.frameOf('a').id;
+			if (isRocksDB) assert.match(id, /^\d+(\.\d+)?@[0-9a-f]{32}\.[0-9a-f]{16}$/);
+			else assert.match(id, PORTABLE_ID);
+			stream.close();
+		});
+
 		it('resumes a position on a node with another database generation, and refuses it on a checkpoint stream', async () => {
 			const T = tableInOwnDatabase();
 			const url = servedBoth(T);

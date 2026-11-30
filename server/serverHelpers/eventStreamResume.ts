@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { PREPARE_DEFAULT_SUBSCRIPTION, Resource } from '../../resources/Resource.ts';
 import { isTableSubscribe, RESENDS_RELOAD_IN_BAND } from '../../resources/Table.ts';
 import { getDatabaseGeneration } from '../../resources/auditStore.ts';
+import { isNodeLocalTable } from '../../resources/databases.ts';
 import { ORIGIN_FLOOR_TICK_MS } from '../../resources/originClosedFloor.ts';
 import { positionBefore, validateCheckpoint } from '../../resources/subscriptionCheckpoint.ts';
 import { ClientError, DatabaseGenerationChangedError } from '../../utility/errors/hdbError.ts';
@@ -53,10 +54,12 @@ function idOfAnotherStream(): ClientError {
  * subscription itself refuses a position it cannot serve.
  */
 function prepareTableSubscription(resource: any, target: any, request: any, mode: EventStreamResume): void {
-	// a branch is a node-local copy under its base's names, so its positions stay bound to its generation
+	// a branch is a node-local copy under its base's names, and a table that does not replicate has its own history on
+	// each node, so their positions stay bound to this node's generation
+	const table = resource.constructor;
 	const portable =
-		mode === 'position' && resource.constructor.storageEngine === 'rocksdb' && !resource.constructor.isBranch;
-	const cursor: EventStreamCursor = { holdsToken: false, logKeyScope: logKeyScope(resource.constructor, portable) };
+		mode === 'position' && table.storageEngine === 'rocksdb' && !table.isBranch && !isNodeLocalTable(table);
+	const cursor: EventStreamCursor = { holdsToken: false, logKeyScope: logKeyScope(table, portable) };
 	if (portable) target.portablePositions = true;
 	else {
 		target.reportProgress = true;

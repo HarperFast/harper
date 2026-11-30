@@ -674,6 +674,22 @@ describe('Resuming a subscription with a retention check and no generation', fun
 			}
 		});
 
+		it('refuses portablePositions on a table that does not replicate with 400', async () => {
+			const name = `ResumeLocal${++sequence}`;
+			const T = table({
+				table: name,
+				database: `resume_${name}`,
+				audit: true,
+				replicate: false,
+				attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'value' }],
+			});
+			const positions = await writeEach(T, 1);
+			await assert.rejects(
+				resumeChecked(T, positions[0], { portablePositions: true }),
+				(error) => error instanceof ClientError && error.statusCode === 400
+			);
+		});
+
 		it('with portablePositions, ends with the 410 when a prune reaches history the replay has not read', async () => {
 			const T = tableInOwnDatabase();
 			const positions = await writeEach(T, 250);
