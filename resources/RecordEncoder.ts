@@ -156,7 +156,7 @@ export const RECEIVED_IDENTITY_REF = 0x80000000;
 // names no log: a walk that follows it misses and merges, an in-order write drops it, and an out-of-order write can
 // copy it into an audit entry's previous refs, where it later reads as missing history. Each degrades that row to
 // the behavior before boundaries existed, and only rows that held a delete under a record-less or later write carry one.
-const COPIED_DELETE_REF = 0x40000000;
+export const COPIED_DELETE_REF = 0x40000000;
 // A resequenced write keeps the (newer) version it merged onto (RocksDB) or a version no newer than it
 // (LMDB), so one version can identify two different stored values and version equality proves nothing.
 // The metadata word this is set in is the same header word the RocksDB VerificationTable reads at value
@@ -1177,7 +1177,13 @@ export function recordUpdater(
 				metadataInNextEncoding |= HAS_RESIDENCY_ID;
 			} else residencyIdAtNextEncoding = 0;
 			if (residencyId) extendedType |= HAS_CURRENT_RESIDENCY_ID;
-			const recordNodeId = options?.recordNodeId ?? options?.nodeId ?? (audit ? getThisNodeId(auditStore) : undefined);
+			// An absent row id reads as 0, which is another node's id unless this database's own id is 0.
+			let recordNodeId = options?.recordNodeId ?? options?.nodeId;
+			if (recordNodeId == null) {
+				// a store with no audit store has no id mapping, so its rows keep no id
+				const thisNodeId = auditStore ? getThisNodeId(auditStore) : undefined;
+				if (audit || thisNodeId) recordNodeId = thisNodeId;
+			}
 			if (recordNodeId >= 0) {
 				nodeIdAtNextEncoding = recordNodeId;
 				metadataInNextEncoding |= HAS_NODE_ID;
