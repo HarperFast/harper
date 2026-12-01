@@ -19,7 +19,6 @@ import { DeployRenderer } from './deployRenderer.ts';
 import { awaitRollout, summarizeRollout, type RolloutOutcome } from './deployRollout.ts';
 import { declaredDeploySource } from './deploySource.ts';
 import { PRODUCT_NAME } from '../utility/packageUtils.js';
-import { RESTORE_BACKUP_ARCHIVE_CAPABILITY } from '../utility/serverCapabilities.ts';
 import { basename, resolve as resolvePath } from 'node:path';
 import { getHdbPid } from '../utility/processManagement/processManagement.ts';
 import { initConfig, getConfigPath } from '../config/configUtils.ts';
@@ -150,48 +149,17 @@ function versionSupportsStreamingDeploy(version: unknown): boolean {
 }
 
 /**
- * Whether a `server_info` reply lists archive restore. Anything short of the listed capability — no reply,
- * no list, a list without it — reads as "no". An older server refuses the upload anyway; this says why first.
+ * A server that predates archive restore refuses `restore_backup_archive`: 5.1 to 5.4 have no such operation,
+ * and earlier releases no multipart parser. Either way it restored nothing.
  */
-export function advertisesArchiveRestore(info: unknown): boolean {
-	const capabilities = (info as { capabilities?: unknown } | null)?.capabilities;
-	return Array.isArray(capabilities) && capabilities.includes(RESTORE_BACKUP_ARCHIVE_CAPABILITY);
-}
-
-/** A connection or TLS failure propagates as itself; only a server that answered without the capability is told to upgrade. */
-async function assertTargetRestoresArchives(options: any): Promise<void> {
-	const response = await httpRequest(
-		{ ...options, headers: { ...options.headers, Accept: 'application/json' }, timeout: CLI_OPERATION_TIMEOUT_MS },
-		{ operation: 'server_info' }
+function refusedAsOlderServer(statusCode: number, responseData: any): boolean {
+	if (statusCode === 415) return true;
+	const reason = responseData?.error ?? responseData?.message;
+	return (
+		statusCode === 400 &&
+		typeof reason === 'string' &&
+		reason.includes(`Operation '${terms.OPERATIONS_ENUM.RESTORE_BACKUP_ARCHIVE}' not found`)
 	);
-	let info: unknown;
-	try {
-		info = JSON.parse(response.body ?? '');
-	} catch {
-		info = undefined;
-	}
-	if (response.statusCode !== 200) {
-		const reason = (info as { error?: unknown } | undefined)?.error;
-		if (response.statusCode === 400 && typeof reason === 'string' && /Operation 'server_info' not found/.test(reason))
-			throw new Error(
-				`The target Harper has no server_info operation, which arrived with archive restore, so it cannot restore an uploaded archive; nothing was sent. Upgrade it, or stop it and restore offline with this CLI.`
-			);
-		const hint =
-			response.statusCode === 401
-				? ' Check the credentials for this target.'
-				: response.statusCode === 403
-					? ' The role must be allowed server_info, which the CLI asks before uploading an archive.'
-					: '';
-		throw new Error(
-			`The target Harper answered server_info with status ${response.statusCode}${typeof reason === 'string' ? ` (${reason})` : ''}, so the CLI cannot tell whether it restores an uploaded archive; nothing was sent.${hint}`
-		);
-	}
-	if (!advertisesArchiveRestore(info)) {
-		const version = (info as { version?: unknown } | undefined)?.version;
-		throw new Error(
-			`The target Harper (${typeof version === 'string' ? `version ${version}` : 'version unknown'}) does not list restoring an uploaded archive; nothing was sent. Upgrade it, or stop it and restore offline with this CLI.`
-		);
-	}
 }
 
 /**
@@ -651,7 +619,7 @@ const PREPARE_OPERATION: any = {
 		delete req.file;
 		req._uploadFile = archivePath;
 		req._uploadSize = stats.size;
-		// what makes the upload safe on a node that predates it, which refuses the operation; the probe only explains
+		// a node that predates archive restore refuses this operation; restore_backup there would restore its latest managed backup
 		req.operation = terms.OPERATIONS_ENUM.RESTORE_BACKUP_ARCHIVE;
 	},
 	deploy_component: async (req) => {
@@ -1037,7 +1005,6 @@ async function cliOperations(req: any, skipResponseLog = false, { exit = true }:
 	try {
 		({ options, target } = await resolveRequestOptions(req, exit));
 		await PREPARE_OPERATION[req.operation]?.(req);
-		if (req._uploadFile) await assertTargetRestoresArchives(options);
 		// Streaming deploy (multipart upload + SSE progress) only works against >= 5.1 servers.
 		// When deploying to a remote target, probe its version first and downgrade to the
 		// legacy JSON deploy if it predates 5.1. Local (domain-socket) deploys always
@@ -1221,6 +1188,12 @@ async function cliOperations(req: any, skipResponseLog = false, { exit = true }:
 			responseLog = YAML.stringify(responseData).trim();
 		}
 
+		if (failedStatus && req._uploadFile && refusedAsOlderServer(statusCode, responseData)) {
+			console.error(
+				`error: The target Harper predates archive restore and refused the upload (status ${statusCode}); it restored nothing. Upgrade it, or stop it and restore offline with this CLI.`
+			);
+			process.exit(1);
+		}
 		if (failedStatus) {
 			const errorPrefix = responseLog.startsWith('error:') ? '' : 'error: ';
 			fail(`${errorPrefix}${responseLog}`);

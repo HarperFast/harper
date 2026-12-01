@@ -2138,7 +2138,6 @@ Operations for restarting Harper and managing system state.
 | `restart`            | Restarts the Harper instance                      | super_user    |
 | `restart_service`    | Restarts a specific Harper service                | super_user    |
 | `system_information` | Returns detailed host system metrics              | super_user    |
-| `server_info`        | Returns the Harper version and capabilities       | any           |
 | `set_status`         | Sets an application-specific status value         | super_user    |
 | `get_status`         | Returns one status value, or the instance summary | super_user    |
 | `clear_status`       | Removes a status entry                            | super_user    |
@@ -2215,26 +2214,6 @@ Valid attribute names are `system`, `time`, `cpu`, `memory`, `disk`, `network`, 
 
 ```json
 { "operation": "system_information" }
-```
-
-### `server_info`
-
-<VersionBadge version="v5.5.0" />
-
-Returns the instance's Harper `version` and its `capabilities`: what it does that a client cannot infer from the version number. Any authenticated user may call it.
-
-| Capability               | Meaning                                                                           |
-| ------------------------ | --------------------------------------------------------------------------------- |
-| `restore_backup_archive` | [`restore_backup_archive`](#restore_backup_archive) restores an uploaded archive. |
-
-`harper restore_backup file=` uploads only to a server that lists `restore_backup_archive`, so a role with an `operations` allowlist that runs that command should list `server_info`.
-
-```json
-{ "operation": "server_info" }
-```
-
-```json
-{ "version": "5.5.0", "capabilities": ["restore_backup_archive"] }
 ```
 
 ### `set_status` / `get_status` / `clear_status`

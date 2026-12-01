@@ -68,100 +68,18 @@ describe('restore_backup file= from the CLI', () => {
 		process.env.HOME = testDir;
 	});
 
-	it('uploads only to a server that lists archive restore, whatever its version', () => {
-		const { advertisesArchiveRestore } = cliOperationsModule;
-		const { getServerInfo } = require('#src/server/serverInfo');
-		const { getRegistrationInfo } = require('#src/resources/registrationDeprecated');
-		assert.strictEqual(advertisesArchiveRestore(getServerInfo()), true, 'this build lists it');
-		assert.deepStrictEqual(
-			Object.keys(getRegistrationInfo()),
-			['version', 'deprecated'],
-			'registration_info is unchanged'
-		);
-		assert.strictEqual(advertisesArchiveRestore({ version: '9.0.0', capabilities: ['restore_backup_archive'] }), true);
-		// a server built from the same version number before the capability existed restores its latest backup
-		for (const info of [
-			getRegistrationInfo(),
-			{ version: '9.0.0', capabilities: [] },
-			{ version: '9.0.0', capabilities: 'restore_backup_archive' },
-			{ version: '9.0.0', capabilities: { restore_backup_archive: true } },
-			null,
-			undefined,
-			'restore_backup_archive',
-		])
-			assert.strictEqual(advertisesArchiveRestore(info), false, JSON.stringify(info));
-	});
-
-	it('sends nothing to a server that does not list archive restore', async () => {
-		const calls = [];
-		commonUtilsModule.httpRequest = async (options, body) => {
-			calls.push(body);
-			return { statusCode: 200, body: JSON.stringify({ version: '5.4.0', deprecated: true }) };
-		};
-		await assert.rejects(
-			cliOperationsModule.cliOperations(
-				{ operation: 'restore_backup', database: 'orders', file: archive, target: 'example.com' },
-				true
-			),
-			ProcessExitSignal
-		);
-		assert.deepStrictEqual(
-			calls.map((body) => body.operation),
-			['server_info']
-		);
-		assert.match(errorLines.join('\n'), /does not list restoring an uploaded archive; nothing was sent/);
-	});
-
-	it('reads a server without server_info as one that predates archive restore', async () => {
-		const calls = [];
-		commonUtilsModule.httpRequest = async (options, body) => {
-			calls.push(body.operation);
-			return { statusCode: 400, body: JSON.stringify({ error: "Operation 'server_info' not found" }) };
-		};
-		await assert.rejects(
-			cliOperationsModule.cliOperations(
-				{ operation: 'restore_backup', database: 'orders', file: archive, target: 'example.com' },
-				true
-			),
-			ProcessExitSignal
-		);
-		assert.deepStrictEqual(calls, ['server_info'], 'nothing is uploaded');
-		assert.match(
-			errorLines.join('\n'),
-			/has no server_info operation.*cannot restore an uploaded archive; nothing was sent/s
-		);
-		assert.match(errorLines.join('\n'), /Upgrade it/);
-	});
-
-	it('refuses when the probe itself fails', async () => {
-		const calls = [];
-		commonUtilsModule.httpRequest = async (options, body) => {
-			calls.push(body.operation);
-			if (body.operation === 'server_info') throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
-			return { statusCode: 200, body: '{}' };
-		};
-		await assert.rejects(
-			cliOperationsModule.cliOperations(
-				{ operation: 'restore_backup', database: 'orders', file: archive, target: 'example.com' },
-				true
-			),
-			ProcessExitSignal
-		);
-		assert.deepStrictEqual(calls, ['server_info']);
-		assert.doesNotMatch(errorLines.join('\n'), /Upgrade it/, 'a connection failure is not reported as an old server');
-		assert.match(errorLines.join('\n'), /socket hang up/);
-	});
-
-	it('reports a probe the server refused as that refusal, not as an old server', async () => {
-		for (const [statusCode, hint] of [
-			[401, /credentials/],
-			[403, /allowed server_info/],
+	it('says an older server refused the upload, whichever way it refuses, and restored nothing', async () => {
+		for (const [release, statusCode, reply] of [
+			['5.1 to 5.4', 400, { error: "Operation 'restore_backup_archive' not found" }],
+			['5.0, with no multipart parser', 415, { error: 'Unsupported Media Type' }],
 		]) {
 			errorLines = [];
-			const calls = [];
+			const operations = [];
 			commonUtilsModule.httpRequest = async (options, body) => {
-				calls.push(body.operation);
-				return { statusCode, body: JSON.stringify({ error: 'not for you' }) };
+				const chunks = [];
+				for await (const chunk of body) chunks.push(chunk);
+				operations.push(/name="operation"\r\n\r\n([^\r]*)\r\n/.exec(Buffer.concat(chunks).toString('latin1'))[1]);
+				return { statusCode, body: JSON.stringify(reply) };
 			};
 			await assert.rejects(
 				cliOperationsModule.cliOperations(
@@ -170,11 +88,35 @@ describe('restore_backup file= from the CLI', () => {
 				),
 				ProcessExitSignal
 			);
-			assert.deepStrictEqual(calls, ['server_info'], 'nothing is uploaded');
+			assert.deepStrictEqual(operations, ['restore_backup_archive'], release);
+			assert.match(
+				errorLines.join('\n'),
+				new RegExp(`predates archive restore and refused the upload \\(status ${statusCode}\\); it restored nothing`),
+				release
+			);
+		}
+	});
+
+	it('reports any other refusal of the upload as the server gave it', async () => {
+		for (const [statusCode, reply] of [
+			[403, { error: 'not for you' }],
+			[400, { error: "Operation 'something_else' not found" }],
+		]) {
+			errorLines = [];
+			commonUtilsModule.httpRequest = async (options, body) => {
+				for await (const _chunk of body);
+				return { statusCode, body: JSON.stringify(reply) };
+			};
+			await assert.rejects(
+				cliOperationsModule.cliOperations(
+					{ operation: 'restore_backup', database: 'orders', file: archive, target: 'example.com' },
+					true
+				),
+				ProcessExitSignal
+			);
 			const printed = errorLines.join('\n');
-			assert.match(printed, new RegExp(`status ${statusCode} \\(not for you\\)`));
-			assert.match(printed, hint);
-			assert.doesNotMatch(printed, /Upgrade it/);
+			assert.ok(printed.includes(reply.error), printed);
+			assert.doesNotMatch(printed, /predates archive restore/);
 		}
 	});
 
@@ -185,11 +127,8 @@ describe('restore_backup file= from the CLI', () => {
 		const onEscape = (error) => escapes.push(error);
 		process.on('uncaughtException', onEscape);
 		commonUtilsModule.httpRequest = async (options, body) => {
-			if (body.operation === 'server_info') {
-				// gone after the CLI sized it, before the body reaches it
-				fs.removeSync(vanishing);
-				return { statusCode: 200, body: JSON.stringify({ capabilities: ['restore_backup_archive'] }) };
-			}
+			// gone after the CLI sized it, before the body reaches it
+			fs.removeSync(vanishing);
 			// let any stream opened ahead of the body report its failure first
 			await new Promise((resolve) => setTimeout(resolve, 20));
 			for await (const _chunk of body);
@@ -214,13 +153,6 @@ describe('restore_backup file= from the CLI', () => {
 	it('uploads the file as the last multipart part, with the body length the server sizes it by', async () => {
 		const calls = [];
 		commonUtilsModule.httpRequest = async (options, body) => {
-			if (body.operation === 'server_info') {
-				calls.push({ probe: true });
-				return {
-					statusCode: 200,
-					body: JSON.stringify({ version: '5.4.0', capabilities: ['restore_backup_archive'] }),
-				};
-			}
 			const chunks = [];
 			for await (const chunk of body) chunks.push(chunk);
 			calls.push({ options, sent: Buffer.concat(chunks) });
@@ -231,8 +163,8 @@ describe('restore_backup file= from the CLI', () => {
 			true
 		);
 		assert.strictEqual(result.job_id, 'j');
-		const [probe, upload] = calls;
-		assert.ok(probe.probe);
+		const [upload] = calls;
+		assert.strictEqual(calls.length, 1, 'the upload is the only request');
 		assert.strictEqual(upload.options.headers['Content-Length'], upload.sent.length);
 		assert.match(upload.options.headers['Content-Type'], /^multipart\/form-data; boundary=/);
 		const text = upload.sent.toString('latin1');
@@ -242,33 +174,6 @@ describe('restore_backup file= from the CLI', () => {
 		const payloadAt = text.indexOf('name="payload"; filename="orders.tar.gz"');
 		assert.ok(payloadAt > text.indexOf('name="on_restart"'), 'the file part comes after every field');
 		assert.ok(upload.sent.includes(archiveBytes));
-	});
-
-	it('uploads as an operation an older node refuses, when a load balancer sends the upload to one the probe did not reach', async () => {
-		const operations = [];
-		commonUtilsModule.httpRequest = async (options, body) => {
-			if (body.operation === 'server_info') {
-				operations.push('server_info');
-				return {
-					statusCode: 200,
-					body: JSON.stringify({ version: '5.5.0', capabilities: ['restore_backup_archive'] }),
-				};
-			}
-			const chunks = [];
-			for await (const chunk of body) chunks.push(chunk);
-			operations.push(/name="operation"\r\n\r\n([^\r]*)\r\n/.exec(Buffer.concat(chunks).toString('latin1'))[1]);
-			// what a node from before archive restore answers an operation it does not have
-			return { statusCode: 400, body: JSON.stringify({ error: "Operation 'restore_backup_archive' not found" }) };
-		};
-		await assert.rejects(
-			cliOperationsModule.cliOperations(
-				{ operation: 'restore_backup', database: 'orders', file: archive, target: 'example.com' },
-				true
-			),
-			ProcessExitSignal
-		);
-		assert.deepStrictEqual(operations, ['server_info', 'restore_backup_archive']);
-		assert.match(errorLines.join('\n'), /Operation 'restore_backup_archive' not found/);
 	});
 
 	it('reads file= and out= as the path typed, never as a number', () => {
@@ -286,12 +191,6 @@ describe('restore_backup file= from the CLI', () => {
 			fs.writeFileSync('1000', 'the wrong archive');
 			let filename;
 			commonUtilsModule.httpRequest = async (options, body) => {
-				if (body.operation === 'server_info') {
-					return {
-						statusCode: 200,
-						body: JSON.stringify({ version: '5.5.0', capabilities: ['restore_backup_archive'] }),
-					};
-				}
 				const chunks = [];
 				for await (const chunk of body) chunks.push(chunk);
 				filename = /filename="([^"]*)"/.exec(Buffer.concat(chunks).toString('latin1'))[1];
