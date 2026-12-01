@@ -1,0 +1,159 @@
+#!/usr/bin/env node
+// Fails when code outside pro/ depends on pro/. harper is Apache-2.0 and pro/ is Elastic-2.0; harper
+// builds, installs and runs without pro/, and pro reaches core, never the reverse.
+//
+// Core already loads pro only at runtime: pro's entry (pro/bin/harper.js) appends `name=@/dist/…` to
+// HARPER_BUILTIN_COMPONENTS, and core resolves `@/x` against PACKAGE_ROOT. So the check rejects every
+// static edge into pro/ (module specifiers, require.resolve, `new URL(…, import.meta.url)`, triple-slash
+// paths, the @harperfast/harper-pro package and its subpaths, tsconfig paths, the root manifest's
+// entry points), and any `@/pro/…` built-in registration made outside pro/.
+import { spawnSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
+import { isScript, isTsconfig, scriptReferences, tsconfigReferences } from './moduleSpecifiers.mts';
+
+const PRO = 'pro';
+const PRO_PACKAGE = '@harperfast/harper-pro';
+// pro itself, the generated stage, and the merge tooling (whose overlay holds pro files waiting to be
+// copied in, and whose prose describes registrations).
+const skipped = [`${PRO}/`, 'pro-stage/', 'build-tools/merge-pro/'];
+
+const inPro = (path: string) => path === PRO || path.startsWith(`${PRO}/`);
+
+function lineOf(text: string, offset: number) {
+	return text.slice(0, offset).split('\n').length;
+}
+
+/** Where `specifier` (from `file`) lands, as a repo-relative POSIX path, or undefined if not a path. */
+function pathTarget(repo: string, file: string, specifier: string) {
+	let absolute: string | undefined;
+	if (specifier.startsWith('file:')) {
+		try {
+			absolute = fileURLToPath(specifier);
+		} catch {
+			return undefined;
+		}
+	} else if (specifier.startsWith('./') || specifier.startsWith('../') || specifier === '.' || specifier === '..') {
+		absolute = resolve(repo, dirname(file), specifier);
+	} else if (isAbsolute(specifier)) {
+		absolute = specifier;
+	} else {
+		return undefined;
+	}
+	return relative(repo, absolute).split('\\').join('/');
+}
+
+function literals(text: string, fileName: string) {
+	const source = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true);
+	const found: { text: string; start: number }[] = [];
+	const visit = (node: ts.Node) => {
+		if (ts.isStringLiteralLike(node) || ts.isTemplateLiteralToken(node)) {
+			found.push({ text: node.text, start: node.getStart(source) });
+		}
+		ts.forEachChild(node, visit);
+	};
+	visit(source);
+	return found;
+}
+
+// A HARPER_BUILTIN_COMPONENTS entry (`name=@/pro/…`, comma-separated) or a bare package identifier.
+const registration = /^@\/pro\/|(?:^|,)\s*[^=,\s]+=@\/pro\//;
+
+function scriptViolations(repo: string, file: string, text: string) {
+	const out: string[] = [];
+	for (const reference of scriptReferences(text, file)) {
+		const where = `${file}:${lineOf(text, reference.start)}`;
+		if (reference.text === PRO_PACKAGE || reference.text.startsWith(`${PRO_PACKAGE}/`)) {
+			out.push(`${where}: imports ${reference.text}`);
+			continue;
+		}
+		const target = pathTarget(repo, file, reference.text);
+		if (target !== undefined && inPro(target)) out.push(`${where}: ${reference.text} resolves to ${target}`);
+	}
+	for (const literal of literals(text, file)) {
+		if (registration.test(literal.text)) {
+			out.push(`${file}:${lineOf(text, literal.start)}: registers a built-in component from pro/ (${literal.text})`);
+		}
+	}
+	return out;
+}
+
+function tsconfigViolations(repo: string, file: string, text: string) {
+	const out: string[] = [];
+	for (const reference of tsconfigReferences(text, file)) {
+		const where = `${file}:${lineOf(text, reference.start)}`;
+		if (reference.kind === 'tsconfig-extends' && !reference.text.startsWith('.')) {
+			if (reference.text === PRO_PACKAGE || reference.text.startsWith(`${PRO_PACKAGE}/`))
+				out.push(`${where}: extends ${reference.text}`);
+			continue;
+		}
+		const target = posix.normalize(posix.join(posix.dirname(file), reference.text));
+		const glob = target.search(/[*?{[]/);
+		const prefix = glob < 0 ? target : posix.dirname(target.slice(0, glob) + 'x');
+		// A glob whose fixed part sits at or above the repo root (`**/*`) would also take in pro/.
+		if (inPro(prefix) || (glob >= 0 && (prefix === '.' || prefix === '..' || prefix.startsWith('../')))) {
+			out.push(`${where}: ${reference.text} reaches pro/`);
+		}
+	}
+	return out;
+}
+
+function* manifestPaths(value: unknown): Generator<string> {
+	if (typeof value === 'string') yield value;
+	else if (Array.isArray(value)) for (const item of value) yield* manifestPaths(item);
+	else if (value && typeof value === 'object') for (const item of Object.values(value)) yield* manifestPaths(item);
+}
+
+function manifestViolations(text: string) {
+	const manifest = JSON.parse(text);
+	const out: string[] = [];
+	for (const field of ['main', 'module', 'types', 'bin', 'exports', 'imports', 'files']) {
+		for (const path of manifestPaths(manifest[field])) {
+			if (inPro(posix.normalize(path.replace(/^\.\//, '')))) out.push(`package.json: ${field} names ${path}`);
+		}
+	}
+	return out;
+}
+
+/** Every boundary violation in `files` (repo-relative POSIX paths). */
+export function boundaryViolations(repo: string, files: string[]) {
+	const out: string[] = [];
+	for (const file of files) {
+		if (skipped.some((prefix) => file.startsWith(prefix))) continue;
+		const path = join(repo, file);
+		if (!existsSync(path)) continue;
+		if (file === 'package.json') {
+			out.push(...manifestViolations(readFileSync(path, 'utf8')));
+		} else if (isTsconfig(file)) {
+			out.push(...tsconfigViolations(repo, file, readFileSync(path, 'utf8')));
+		} else if (isScript(file)) {
+			out.push(...scriptViolations(repo, file, readFileSync(path, 'utf8')));
+		}
+	}
+	return out;
+}
+
+export function repoFiles(repo: string) {
+	const git = spawnSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], {
+		cwd: repo,
+		encoding: 'utf8',
+		maxBuffer: 1 << 30,
+	});
+	if (git.status !== 0) throw new Error(`git ls-files failed: ${git.stderr}`);
+	return git.stdout.split('\0').filter(Boolean);
+}
+
+if (resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
+	const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+	const violations = boundaryViolations(repo, repoFiles(repo));
+	if (violations.length) {
+		console.error(
+			`Code outside pro/ must not depend on pro/ (harper is Apache-2.0 and must build and run without it):\n  ${violations.join('\n  ')}`
+		);
+		process.exitCode = 1;
+	} else {
+		console.log('pro boundary: no code outside pro/ depends on pro/');
+	}
+}

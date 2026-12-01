@@ -1,0 +1,44 @@
+#!/usr/bin/env node
+// Fails when the harper npm package would contain a file from pro/ (Elastic-2.0), the staged harper-pro
+// layout, pro's build output, or the pro workspace link. Reads the file list `npm pack --dry-run`
+// reports, so it judges what npm would publish from this checkout, built or not.
+import { spawnSync } from 'node:child_process';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const forbidden = [
+	/^pro\//,
+	/^pro-stage\//,
+	/^dist\/pro\//,
+	/(^|\/)node_modules\/@harperfast\/harper-pro(\/|$)/,
+	/^harperfast-harper-pro-/,
+];
+
+export function forbiddenPackFiles(paths: string[]) {
+	return paths.filter((path) => forbidden.some((pattern) => pattern.test(path)));
+}
+
+export function packFiles(repo: string) {
+	const npm = spawnSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], {
+		cwd: repo,
+		encoding: 'utf8',
+		maxBuffer: 1 << 30,
+		shell: process.platform === 'win32',
+	});
+	if (npm.status !== 0) throw new Error(`npm pack --dry-run failed: ${npm.stderr}`);
+	const [result] = JSON.parse(npm.stdout);
+	if (result.name !== 'harper') throw new Error(`expected to pack harper, got ${result.name}`);
+	return result.files.map((file: { path: string }) => file.path) as string[];
+}
+
+if (resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
+	const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+	const files = packFiles(repo);
+	const found = forbiddenPackFiles(files);
+	if (found.length) {
+		console.error(`The harper package must not contain pro files:\n  ${found.join('\n  ')}`);
+		process.exitCode = 1;
+	} else {
+		console.log(`harper package: ${files.length} files, none from pro/`);
+	}
+}

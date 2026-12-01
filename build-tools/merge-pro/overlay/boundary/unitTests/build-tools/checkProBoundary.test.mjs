@@ -1,0 +1,115 @@
+import assert from 'node:assert';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { boundaryViolations } from '../../build-tools/check-pro-boundary.mts';
+import { forbiddenPackFiles } from '../../build-tools/check-harper-pack.mts';
+
+// Built at run time so this file's own source does not read as a registration of a pro component.
+const PRO_ROOT = '@' + '/pro/';
+
+describe('pro boundary check', () => {
+	let repo;
+	const write = (files) => {
+		for (const [path, text] of Object.entries(files)) {
+			mkdirSync(dirname(join(repo, path)), { recursive: true });
+			writeFileSync(join(repo, path), text);
+		}
+		return Object.keys(files);
+	};
+
+	beforeEach(() => {
+		repo = mkdtempSync(join(tmpdir(), 'pro-boundary-'));
+	});
+	afterEach(() => rmSync(repo, { recursive: true, force: true }));
+
+	it('passes pro importing core, core importing core, and the runtime registration made inside pro', () => {
+		const files = write({
+			'utility/a.ts': "export const a = 1;\nimport { b } from './b.ts';\n",
+			'utility/b.ts': 'export const b = 2;\n',
+			'pro/replication/x.ts': "import { a } from '../../utility/a.ts';\n",
+			'pro/bin/harper.js': `process.env.HARPER_BUILTIN_COMPONENTS = 'replication=${PRO_ROOT}replication/x.js';\n`,
+			'components/notes.ts':
+				"// a registration such as name=@/dist/x.js resolves against PACKAGE_ROOT\nconst a = 'see @/pro/ docs';\n",
+			'security/jsLoader.ts': "const aliases = ['harper', '@harperfast/harper-pro'];\n",
+			'tsconfig.json': '{ "include": ["utility/**/*", "security/**/*"] }\n',
+			'package.json': '{ "name": "harper", "files": ["utility", "dist"], "workspaces": ["pro"] }\n',
+		});
+		assert.deepStrictEqual(boundaryViolations(repo, files), []);
+	});
+
+	it('fails each kind of edge from outside pro/ into pro/', () => {
+		const files = write({
+			'pro/replication/x.ts': 'export const x = 1;\n',
+			'unitTests/static.test.js': "import { x } from '../pro/replication/x.ts';\n",
+			'unitTests/type.test.ts': "import type { X } from '../pro/replication/x.ts';\n",
+			'unitTests/export.ts': "export * from '../pro/replication/x.ts';\n",
+			'unitTests/require.js': "const x = require('../pro/replication/x.js');\n",
+			'unitTests/resolve.js': "const path = require.resolve('../pro/replication/x.js');\n",
+			'unitTests/dynamic.mjs': "await import('../pro/replication/x.js');\n",
+			'unitTests/url.mjs': "const url = new URL('../pro/replication/x.js', import.meta.url);\n",
+			'unitTests/reference.ts': '/// <reference path="../pro/types.d.ts" />\n',
+			'unitTests/package.mjs': "import pro from '@harperfast/harper-pro';\n",
+			'unitTests/subpath.mjs': "import { x } from '@harperfast/harper-pro/dist/replication/x.js';\n",
+			'components/register.ts': `process.env.HARPER_BUILTIN_COMPONENTS += ',replication=${PRO_ROOT}replication/x.ts';\n`,
+			'components/identifier.ts': `const plugin = { packageIdentifier: '${PRO_ROOT}waf/waf.js' };\n`,
+			'tsconfig.json': '{ "include": ["utility/**/*", "pro/replication/**/*"] }\n',
+			'unitTests/tsconfig.json': '{ "include": ["../**/*"] }\n',
+			'package.json': '{ "name": "harper", "imports": { "#pro/*": "./pro/*" }, "files": ["pro"] }\n',
+		});
+		const violations = boundaryViolations(repo, files);
+		for (const file of [
+			'unitTests/static.test.js',
+			'unitTests/type.test.ts',
+			'unitTests/export.ts',
+			'unitTests/require.js',
+			'unitTests/resolve.js',
+			'unitTests/dynamic.mjs',
+			'unitTests/url.mjs',
+			'unitTests/reference.ts',
+			'unitTests/package.mjs',
+			'unitTests/subpath.mjs',
+			'components/register.ts',
+			'components/identifier.ts',
+			'tsconfig.json',
+			'unitTests/tsconfig.json',
+		]) {
+			assert.ok(
+				violations.some((violation) => violation.startsWith(`${file}:`)),
+				`${file} is reported: ${violations.join('\n')}`
+			);
+		}
+		assert.ok(violations.includes('package.json: imports names ./pro/*'));
+		assert.ok(violations.includes('package.json: files names pro'));
+	});
+
+	it('ignores the generated stage and the merge tooling', () => {
+		const files = write({
+			'pro-stage/core/x.ts': "import '../replication/x.ts';\n",
+			'build-tools/merge-pro/overlay/stage/pro/build-tools/stage.mts': "import '../../../../../../pro/x.ts';\n",
+			'build-tools/merge-pro/steps.mts': `const note = 'name=${PRO_ROOT}x.js';\n`,
+		});
+		assert.deepStrictEqual(boundaryViolations(repo, files), []);
+	});
+});
+
+describe('harper package contents check', () => {
+	it('reports pro sources, the stage, pro build output and the workspace link', () => {
+		assert.deepStrictEqual(
+			forbiddenPackFiles([
+				'dist/index.js',
+				'pro/replication/replicator.ts',
+				'pro-stage/package.json',
+				'dist/pro/replication/replicator.js',
+				'node_modules/@harperfast/harper-pro/package.json',
+				'utility/pro/notes.md',
+			]),
+			[
+				'pro/replication/replicator.ts',
+				'pro-stage/package.json',
+				'dist/pro/replication/replicator.js',
+				'node_modules/@harperfast/harper-pro/package.json',
+			]
+		);
+	});
+});

@@ -1,0 +1,32 @@
+# merge-pro: merge HarperFast/harper-pro into this repository under `pro/`
+
+`merge-pro.mts` builds a branch of HarperFast/harper with HarperFast/harper-pro merged under `pro/`. It starts from fresh clones of both repositories at one branch name, so the same run works for `main` and for a release line such as `v5.4`. Nothing is pushed.
+
+```sh
+pip install git-filter-repo          # or: brew install git-filter-repo; or set GIT_FILTER_REPO
+node build-tools/merge-pro/merge-pro.mts --branch main --work /tmp/merge-pro
+# optional: --harper-ref <sha> --pro-ref <sha> to pin the inputs, --out-branch <name>,
+#           --harper-url / --pro-url to read from mirrors, --force to reuse --work
+cd /tmp/merge-pro/harper && git log --oneline --first-parent -12
+```
+
+It needs Node 22.18 or later (the scripts are type-stripped `.mts`), `git`, `git-filter-repo`, and npm registry access (one `npm install --package-lock-only` and one `npm ci`). Run it from a checkout whose `node_modules` is installed: it imports `typescript` and `yaml`.
+
+## What the branch contains
+
+1. **Add the harper-pro merge script**: this directory, so the branch carries the tool that built it.
+2. **Merge harper-pro `<branch>` into pro/**: harper-pro's history, rewritten by `git filter-repo --to-subdirectory-filter pro`, merged with `--allow-unrelated-histories`. The `core` submodule and `pro/.gitmodules` are dropped, since this repository's root is what `pro/core` was. In commit messages, `#N`, `GH-N` and `owner/repo#N` become `harper-pro#N` / `repo#N`, which GitHub does not link. Pushed into harper, the originals would attach to unrelated harper issues, and `Fixes #N` would close one on merge. Contents, authors and dates are unchanged. Signatures are not kept, because rewritten commits cannot keep them. The merge commit's message records both input SHAs.
+3. **Rewrite harper-pro's imports of core**: each relative reference from `pro/` into core (module specifiers, `require.resolve`, `new URL(…, import.meta.url)`, triple-slash paths, tsconfig paths) now names the file at the root. The script checks that the rewrite round-trips byte for byte through the inverse (`../build-tools/moduleSpecifiers.mts`), and that every rewritten target exists.
+4. **Combine the manifests and lockfiles**: an npm workspace. `pro/package.json` declares only what pro adds. The root lock is seeded from harper-pro's lock for pro-only packages before npm re-locks it, which keeps their versions and makes reruns repeatable.
+5. **Build, test and package pro from a staged harper-pro layout**: `pro/build-tools/stage.mts` and the new `build-pro.sh`. Why: `pro/build-tools/DESIGN.md` after the merge (`overlay/stage-design.md` here).
+6. **Check that harper neither imports nor packages pro**: `build-tools/check-pro-boundary.mts` and `check-harper-pack.mts`, run in the lint workflow.
+7. **Keep harper's repository-wide checks to harper's tree**: the design-doc check, the watch-site audit and oxlint skip `pro/` or `pro-stage/`.
+8. **Move harper-pro's workflows**: `.github/workflows/pro-*`, transformed by `workflows.mts`. Five workflows are dropped, each with its reason in the commit message.
+9. **State which directories are under which license**: README, AGENTS.md, pro/AGENTS.md.
+10. **Format what the follow-up commits changed**: prettier. For imported scripts, the script checks that only layout and commas changed.
+
+## How it adapts to another branch, and where it stops
+
+Steps edit by program. An edit whose anchor is missing or ambiguous stops the run with `port this step`. A file the overlay replaces outright (`overlay/manifest.json`) must still hash to the original it was written against. A dependency that pro and harper declare at different specs stops the run, and so does a nested `pro/node_modules` entry. These stops are the review points when the script is first run against a release line: port the step, then rerun from fresh clones.
+
+`overlay/` holds the new files, grouped by the step that copies them. After the cutover, this directory can go.
