@@ -3,7 +3,8 @@ const { setTimeout: sleep } = require('node:timers/promises');
 const { pack, unpack } = require('msgpackr');
 const { setupTestDBPath } = require('../testUtils.js');
 const { waitFor } = require('../waitFor.js');
-const { table, closeDatabase } = require('#src/resources/databases');
+const { table, closeDatabase, databases } = require('#src/resources/databases');
+const { replayLogs } = require('#src/resources/replayLogs');
 const { Resource } = require('#src/resources/Resource');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { transaction } = require('#src/resources/transaction');
@@ -451,6 +452,38 @@ describe('A node id for this node that is not 0', function () {
 				1
 			);
 			assert.strictEqual(entriesIn(Topics, 'local').length, 0);
+		});
+	});
+
+	describe('crash replay', () => {
+		it('finds this node\u2019s writes in the local log and the source\u2019s in its own, and re-applies neither', async () => {
+			const Node = activated();
+			const database = `ownid${sequence}`;
+			await Node.put('put', { value: 1 });
+			await Node.put('patched', { value: 1 });
+			await Node.patch('patched', { extra: 2 });
+			await Node.put('deleted', { value: 1 });
+			await Node.delete('deleted');
+			await applyFromOrigin(Node, 'theirs', { id: 'theirs', value: 'theirs' }, 0, nextLogKey());
+			const ids = ['put', 'patched', 'deleted', 'theirs'];
+			const rows = () =>
+				ids.map((id) => {
+					const entry = Node.primaryStore.getEntry(id);
+					return [
+						id,
+						entry?.version,
+						entry?.nodeId,
+						entry?.localTime,
+						entry?.additionalAuditRefs,
+						entry?.value && { ...entry.value },
+					];
+				});
+			const logged = () => [entriesIn(Node, 'local').length, entriesIn(Node, SOURCE).length];
+			const rowsBefore = rows();
+			const loggedBefore = logged();
+			await replayLogs(Node.primaryStore.rootStore, databases[database], true);
+			assert.deepStrictEqual(rows(), rowsBefore);
+			assert.deepStrictEqual(logged(), loggedBefore);
 		});
 	});
 
