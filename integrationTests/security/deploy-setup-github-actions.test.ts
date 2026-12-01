@@ -278,6 +278,26 @@ suite('harper deploy setup=true provider=github-actions', { skip: skipSuite }, (
 		assert.ok(!roles.some((r) => r.role === 'other-ci-deploy'), 'no role should have been created');
 	});
 
+	test('a workflow that passes HARPER_CLI_TARGET to deploy-action goes on for a loopback target, which the action takes', async () => {
+		const checkout = join(cliHome, 'deploy-action-checkout');
+		await mkdir(join(checkout, '.github', 'workflows'), { recursive: true });
+		await writeFile(
+			join(checkout, '.github', 'workflows', 'deploy.yaml'),
+			'on:\n  push:\n    branches: [main]\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    environment: action\n' +
+				'    permissions:\n      id-token: write\n    steps:\n' +
+				'      - uses: HarperFast/deploy-action@a4a8af4e47add946657310b546f9e483d44b5cc5\n' +
+				'        with:\n          Target: ${{ vars.HARPER_CLI_TARGET }}\n          app: action\n'
+		);
+		assert.match(audience, /^http:\/\/(?:localhost|127(?:\.\d{1,3}){3}):/, 'the suite runs against a loopback address');
+		const { code, stdout, stderr } = await runSetup(['project=action', 'environment=action'], checkout, {
+			...adminAuth(),
+			GITHUB_REPOSITORY: REPO,
+		});
+		assert.strictEqual(code, 1, `exit 1 only for the unset variable (no gh). stderr=${stderr}`);
+		assert.match(stdout, /Created role action-ci-deploy, user action-ci-deploy, trust policy github-actions-action/);
+		assert.doesNotMatch(stderr, /deploy-action/);
+	});
+
 	test("another repository's checkout is not taken as evidence about this one", async () => {
 		const checkout = join(cliHome, 'other-repository-checkout');
 		await mkdir(join(checkout, '.github', 'workflows'), { recursive: true });
