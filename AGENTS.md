@@ -120,6 +120,10 @@ Use this to land in the right folder before grepping. Every top-level folder is 
 - **`launchServiceScripts/`** — thin launchers that delegate to `server/operationsServer.ts`. `checkNodeVersion.js` is the pre-flight Node version check.
 - **`json/`** — system schema definitions. `systemSchema.json` defines built-in tables (`hdb_user`, `hdb_role`, `hdb_permission`). Loaded at startup; no code.
 
+### Harper Pro (`pro/`)
+
+- **`pro/`** — Harper Pro (Elastic-2.0): replication, certificate and key custody, licensing, analytics, clone-node, WAF, with their tests, benchmarks, docs and build tools. Run pro commands from the repository root. Nothing outside `pro/` may import from it (`npm run check:pro-boundary`). After a pro build, `npm run check:harper-pack` verifies that the harper tarball excludes pro. Core reaches pro only through data a distribution supplies (its manifest's `harper.entry`, and the `HARPER_BUILTIN_COMPONENTS` registrations `pro/bin/harper.js` makes). One build emits core to `dist/` and pro to `dist/pro/`; pro's scripts are the root's `pro:*` scripts (`pro:build`, `pro:typecheck`, `pro:test:unit`, `pro:test:integration:cluster`, `pro:package`). **See [pro/build-tools/DESIGN.md](pro/build-tools/DESIGN.md)** and [pro/AGENTS.md](pro/AGENTS.md).
+
 ### Non-source
 
 - **`bin/`** — covered above (it's source).
