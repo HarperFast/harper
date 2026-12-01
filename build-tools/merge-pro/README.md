@@ -23,7 +23,8 @@ It needs Node 22.18 or later (the scripts are type-stripped `.mts`), `git`, `git
 7. **Keep harper's repository-wide checks to harper's tree**: the design-doc check and the watch-site audit skip `pro/`.
 8. **Move harper-pro's workflows**: `.github/workflows/pro-*`, transformed by `workflows.mts`. Six are dropped. The seven release-path workflows stay in `pro/.github/workflows`, where Actions does not run them, rewritten in place, until one release flow covers both packages. The commit message lists each with its reason, and an unclassified workflow stops the run.
 9. **State which directories are under which license**: README, AGENTS.md, pro/AGENTS.md.
-10. **Format what the follow-up commits changed**: prettier. For imported scripts, the script checks that only layout and commas changed.
+10. **Tell operators to stop Harper Pro before upgrading it in place**: an Upgrade Notes fragment in pro's release notes for the release the branch builds (a `vX.Y` branch's own minor, else the highest), and an Upgrading section in pro's README, the package's README. Installing the package under a running node of a release with `dist/core/`, then calling the `restart` operation, exits that node; a plain start recovers it. The text names no release, so it serves 5.5 and the first merged 5.4 patch.
+11. **Format what the follow-up commits changed**: prettier. For imported scripts, the script checks that only layout and commas changed.
 
 ## How it adapts to another branch, and where it stops
 

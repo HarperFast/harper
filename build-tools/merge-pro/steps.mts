@@ -786,6 +786,64 @@ const format: Step = {
 	},
 };
 
+/** The release-notes directory of the release this branch builds: a `vX.Y` branch's own minor, else (main)
+ *  the highest-numbered minor, both under the newest codename. A release branch already holds the next
+ *  minor's directory when it was cut after that directory was created. */
+function releaseNotesDirectory(root: string, notes: string, branch: string) {
+	const codenames = readdirSync(join(root, notes))
+		.filter((name) => /^v\d+-/.test(name))
+		.sort();
+	const codename = codenames.at(-1);
+	if (!codename) throw new Error(`${notes} has no release-notes codename; port this step`);
+	const minors = readdirSync(join(root, notes, codename))
+		.filter((name) => /^\d+\.\d+$/.test(name))
+		.sort((a, b) => {
+			const [aMajor, aMinor] = a.split('.').map(Number);
+			const [bMajor, bMinor] = b.split('.').map(Number);
+			return aMajor - bMajor || aMinor - bMinor;
+		});
+	const line = /^v(\d+\.\d+)$/.exec(branch)?.[1];
+	const minor = line ?? minors.at(-1);
+	if (!minor || !minors.includes(minor)) {
+		throw new Error(`${notes}/${codename} has no ${minor ?? 'minor'} directory; port this step`);
+	}
+	return posix.join(notes, codename, minor);
+}
+
+const upgradeNotes: Step = {
+	title: 'Tell operators to stop Harper Pro before upgrading it in place',
+	apply(context) {
+		const { harper } = context;
+		const overlay = overlayRoot(context);
+		const directory = releaseNotesDirectory(harper, 'pro/docs/release-notes', context.branch);
+		const fragment = posix.join(directory, 'stop-harper-pro-before-upgrading-it-in-place.md');
+		if (existsSync(join(harper, fragment))) throw new Error(`${fragment} exists; port this step`);
+		writeText(harper, fragment, readFileSync(join(overlay, 'upgrade-note.md'), 'utf8'));
+		// The section leads the release's notes, as it does in 5.4.
+		const index = posix.join(directory.replace(/^pro\//, ''), '_index.md');
+		if (existsSync(join(harper, index)) && !readText(harper, index).includes("- 'Upgrade Notes'")) {
+			edit(harper, index, /\nsections:\n/, "\nsections:\n  - 'Upgrade Notes'\n");
+		}
+		edit(
+			harper,
+			'pro/README.md',
+			'\n## Contributing',
+			'\n' + readFileSync(join(overlay, 'upgrade-readme.md'), 'utf8') + '\n## Contributing'
+		);
+		return [
+			'Tell operators to stop Harper Pro before upgrading it in place',
+			'',
+			`${fragment} (Upgrade Notes) and pro/README.md, the package's README, say to`,
+			'stop a node before installing the new package over a release whose package still has',
+			'dist/core/, or to start it with a plain start afterwards. A running node of the earlier',
+			'release that is asked to restart after the install loads files from the old locations,',
+			"logs Cannot find module '.../dist/core/...' and exits; a plain start recovers it. The text",
+			'names no release, so the same note serves 5.5 and the first merged 5.4 patch, whose',
+			'GitHub release notes should carry it too.',
+		].join('\n');
+	},
+};
+
 export const steps: Step[] = [
 	rewriteImports,
 	combineManifests,
@@ -794,5 +852,6 @@ export const steps: Step[] = [
 	scopeChecks,
 	moveWorkflows,
 	licensing,
+	upgradeNotes,
 	format,
 ];
