@@ -80,12 +80,12 @@ describe('A node id for this node that is not 0', function () {
 	const storedMapping = (auditStore) => unpack(auditStore.getBinary(REMOTE_NODE_IDS));
 	const entriesIn = (Node, log) => [...Node.auditStore.getRange({ start: 1, log })];
 	const recordEntries = (Node, log, id) => entriesIn(Node, log).filter((entry) => entry.recordId === id);
-	function applyFromOrigin(Node, id, record, nodeId, version, { remove = false } = {}) {
+	function applyFromOrigin(Node, id, record, nodeId, version, { remove = false, patch = false } = {}) {
 		const context = { source: {}, sourceApply: true, timestamp: version };
 		return transaction(context, async () => {
 			const resource = await Node.getResource(id, context);
 			const options = { isNotification: true, nodeId, version };
-			return remove ? resource._writeDelete(id, options) : resource._writeUpdate(id, record, true, options);
+			return remove ? resource._writeDelete(id, options) : resource._writeUpdate(id, record, !patch, options);
 		});
 	}
 
@@ -462,10 +462,27 @@ describe('A node id for this node that is not 0', function () {
 			await Node.put('put', { value: 1 });
 			await Node.put('patched', { value: 1 });
 			await Node.patch('patched', { extra: 2 });
+			await Node.put('added', { value: 1 });
+			await Node.patch('added', { value: { __op__: 'add', value: 1 } });
+			await Node.put('recreated', { value: 1 });
+			await transaction({}, async () => {
+				await Node.delete('recreated');
+				await Node.put('recreated', { value: 2 });
+			});
+			await Node.put('published', { value: 1 });
+			await Node.publish('published', { value: 'message' });
 			await Node.put('deleted', { value: 1 });
 			await Node.delete('deleted');
 			await applyFromOrigin(Node, 'theirs', { id: 'theirs', value: 'theirs' }, 0, nextLogKey());
-			const ids = ['put', 'patched', 'deleted', 'theirs'];
+			// an id no name maps to is logged in `local`, beside this node's own entries
+			const unnamed = nextLogKey();
+			await applyFromOrigin(Node, 'unnamed', { id: 'unnamed', value: 1 }, 77, unnamed);
+			await applyFromOrigin(Node, 'unnamed', { value: { __op__: 'add', value: 1 } }, 77, unnamed + 1000, {
+				patch: true,
+			});
+			await applyFromOrigin(Node, 'unnamedGone', { id: 'unnamedGone', value: 1 }, 77, unnamed + 2000);
+			await applyFromOrigin(Node, 'unnamedGone', undefined, 77, unnamed + 3000, { remove: true });
+			const ids = ['put', 'patched', 'added', 'recreated', 'published', 'deleted', 'theirs', 'unnamed', 'unnamedGone'];
 			const rows = () =>
 				ids.map((id) => {
 					const entry = Node.primaryStore.getEntry(id);
