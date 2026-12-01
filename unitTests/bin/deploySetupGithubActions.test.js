@@ -368,6 +368,46 @@ jobs:
 			assert.match(problemsOf(unguarded), /job "cleanup" runs for pull requests from forks/);
 		});
 
+		it('reads a same-repository condition in any case, and with properties in brackets', () => {
+			const clean = { problems: [], unverified: [], unsafe: [] };
+			const bracketed = "github['event']['pull_request']['head']['repo']['full_name'] == github['repository']";
+			for (const condition of [
+				bracketed,
+				'GitHub.Event.Pull_Request.Head.Repo.Full_Name == GITHUB.REPOSITORY',
+				"github.event.pull_request.base.repo.full_name == github.event[ 'pull_request' ].head.repo.full_name",
+			]) {
+				const deployIfWith = `    if: \${{ github.event.action != 'closed' && ${condition} }}\n`;
+				assert.deepStrictEqual(check(starter.replace(deployIf, deployIfWith)), clean, condition);
+			}
+			const gate = `  gate:\n    if: \${{ ${bracketed} }}\n    runs-on: ubuntu-latest\n`;
+			const gated = starter.replace(deployIf, '    needs: [gate]\n').replace('jobs:\n', `jobs:\n${gate}`);
+			assert.deepStrictEqual(check(gated), clean);
+			const always = gated.replace('    needs: [gate]\n', '    needs: [gate]\n    if: always()\n');
+			assert.deepStrictEqual(check(always).unsafe, ['that job "deploy" excludes fork pull requests']);
+			// Not where a run can get past it: in an `||` arm, or as quoted text.
+			const either = starter.replace(deployIf, `    if: \${{ github.event.action == 'labeled' || ${bracketed} }}\n`);
+			assert.match(problemsOf(either), /job "deploy" runs for pull requests from forks/);
+			const quoted = starter.replace(
+				deployIf,
+				"    if: ${{ 'github.event.pull_request.head.repo.full_name == github.repository' }}\n"
+			);
+			assert.deepStrictEqual(check(quoted).unsafe, ['that job "deploy" excludes fork pull requests']);
+		});
+
+		it('groups by parentheses outside quoted text only', () => {
+			const clean = { problems: [], unverified: [], unsafe: [] };
+			const sameRepository = 'github.event.pull_request.head.repo.full_name == github.repository';
+			// `'''('` is the text `'(`: a quote inside a literal is written twice.
+			for (const literal of ["'('", "')'", "'''('"]) {
+				const condition = `(github.event.label.name != ${literal}) && (${sameRepository})`;
+				for (const grouped of [condition, `(${condition})`]) {
+					assert.deepStrictEqual(check(starter.replace(deployIf, `    if: \${{ ${grouped} }}\n`)), clean, grouped);
+				}
+			}
+			const unbalanced = starter.replace(deployIf, `    if: \${{ ((${sameRepository}) }}\n`);
+			assert.deepStrictEqual(check(unbalanced).unsafe, ['that job "deploy" excludes fork pull requests']);
+		});
+
 		it('refuses a workflow in which no job in the environment may request an identity token', () => {
 			const noToken = starter.replace(
 				'      id-token: write\n      pull-requests: write\n      deployments: write\n    concurrency:',
@@ -401,6 +441,17 @@ jobs:
 					run
 				);
 			}
+		});
+
+		it("reads actions/checkout's ref and repository in any case, as the runner passes them on", () => {
+			const head = withDeployStep(
+				'      - uses: actions/checkout@v5\n        with:\n          Ref: ${{ github.event.pull_request.head.sha }}\n'
+			);
+			assert.match(problemsOf(head), /checks out the pull request's head \(ref: /);
+			const fork = withDeployStep(
+				'      - uses: actions/checkout@v5\n        with:\n          REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}\n'
+			);
+			assert.match(problemsOf(fork), /checks out the pull request's head \(repository: /);
 		});
 
 		it("refuses a git command whose variable holds the pull request's head, wherever env sets it", () => {
@@ -596,6 +647,9 @@ jobs:
 				"'' != vars.HARPER_PREVIEW_TARGET",
 				'vars.HARPER_PREVIEW_TARGET',
 				"(vars.HARPER_PREVIEW_TARGET != '')",
+				"vars['HARPER_PREVIEW_TARGET'] != ''",
+				"'' != Vars[ 'harper_preview_target' ]",
+				'VARS.Harper_Preview_Target',
 			]) {
 				assert.deepStrictEqual(check(gatedWith(gate)), clean, gate);
 			}
@@ -603,6 +657,7 @@ jobs:
 			for (const gate of [
 				"vars.HARPER_CLI_TARGET != ''",
 				"vars.HARPER_PREVIEW_TARGET_NEXT != ''",
+				"vars['HARPER_PREVIEW_TARGET_NEXT'] != ''",
 				"env.HARPER_PREVIEW_TARGET != ''",
 				"vars.HARPER_PREVIEW_TARGET == ''",
 				"vars.HARPER_PREVIEW_TARGET != 'https://cluster.example.com:9925/'",
@@ -619,6 +674,19 @@ jobs:
 					`that a closed pull request's preview is dropped before it expires, since job "cleanup" does not run when a pull request closes`,
 				],
 			});
+		});
+
+		it('reads a test of the event action in any case, and with properties in brackets', () => {
+			const cleanupIf =
+				"    if: vars.HARPER_PREVIEW_TARGET != '' && github.event.action == 'closed' && github.event.pull_request.head.repo.full_name == github.repository\n";
+			const withActionTest = (test) =>
+				starter.replace(cleanupIf, cleanupIf.replace("github.event.action == 'closed'", test));
+			for (const test of ["github['event']['action'] == 'closed'", "'CLOSED' == GitHub.Event.Action"]) {
+				assert.deepStrictEqual(check(withActionTest(test)), { problems: [], unverified: [], unsafe: [] }, test);
+			}
+			assert.deepStrictEqual(check(withActionTest("github.event['action'] != 'closed'")).unverified, [
+				`that a closed pull request's preview is dropped before it expires, since job "cleanup" does not run when a pull request closes`,
+			]);
 		});
 
 		it("accepts a checkout of the workflow's own branch, and cannot read a ref given as an expression", () => {
@@ -897,6 +965,61 @@ jobs:
 			assert.match(shadowed, /env:\n {10}PREVIEW_URL/);
 			assert.strictEqual(passesTargetToDeployAction(shadowed, NAME), true);
 		});
+
+		const viaWorkflowEnv = (target) =>
+			withTarget(target).replace('\non:\n', `\nenv:\n  PREVIEW_URL: \${{ vars.${NAME} }}\non:\n`);
+		const withStepEnv = (content, env) =>
+			content.replaceAll(
+				'        uses: HarperFast/deploy-action@',
+				`        env:\n          ${env}\n        uses: HarperFast/deploy-action@`
+			);
+		const onRunner = (content, runsOn) =>
+			content.replaceAll('    runs-on: ubuntu-latest\n', `    runs-on: ${runsOn}\n`);
+
+		it('reads the variable, the env context and the target input in any case, as GitHub does', () => {
+			assert.strictEqual(passesTargetToDeployAction(withTarget('${{ VARS.harper_preview_target }}'), NAME), true);
+			assert.strictEqual(passesTargetToDeployAction(withTarget("${{ Vars['Harper_Preview_Target'] }}"), NAME), true);
+			assert.strictEqual(passesTargetToDeployAction(viaWorkflowEnv('${{ ENV.PREVIEW_URL }}'), NAME), true);
+			assert.strictEqual(passesTargetToDeployAction(viaWorkflowEnv("${{ Env['PREVIEW_URL'] }}"), NAME), true);
+			for (const input of ['Target', 'TARGET']) {
+				const spelled = starter.replaceAll('          target: ', `          ${input}: `);
+				assert.notStrictEqual(spelled, starter);
+				assert.strictEqual(passesTargetToDeployAction(spelled, NAME), true, input);
+			}
+		});
+
+		it("reads env names as the job's runner does: exactly on Linux and macOS, ignoring case on Windows", () => {
+			const otherCase = viaWorkflowEnv('${{ env.preview_url }}');
+			for (const [runsOn, verdict] of [
+				['ubuntu-latest', false],
+				['macos-15', false],
+				['[self-hosted, Linux, X64]', false],
+				['windows-latest', true],
+				['[self-hosted, Windows]', true],
+				['{ group: deployers, labels: [windows-2025] }', true],
+				['${{ matrix.os }}', undefined],
+				['deployers', undefined],
+				['{ group: deployers }', undefined],
+				['[ubuntu-latest, windows-latest]', undefined],
+			]) {
+				assert.strictEqual(passesTargetToDeployAction(onRunner(otherCase, runsOn), NAME), verdict, runsOn);
+			}
+			// A step entry in another case shadows the workflow's only on a runner that ignores case.
+			const shadowed = withStepEnv(viaWorkflowEnv('${{ env.PREVIEW_URL }}'), 'preview_url: https://other.example.com/');
+			assert.strictEqual(passesTargetToDeployAction(onRunner(shadowed, 'ubuntu-latest'), NAME), true);
+			assert.strictEqual(passesTargetToDeployAction(onRunner(shadowed, 'windows-latest'), NAME), false);
+			assert.strictEqual(passesTargetToDeployAction(onRunner(shadowed, '${{ matrix.os }}'), NAME), undefined);
+			// Another step that passes the variable outright settles it.
+			const both = `${onRunner(otherCase, '${{ matrix.os }}')}  plain:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: HarperFast/deploy-action@v1\n        with:\n          target: \${{ vars.${NAME} }}\n`;
+			assert.strictEqual(passesTargetToDeployAction(both, NAME), true);
+		});
+
+		it('takes a step env entry of the same name, even an empty one, over the one it shadows', () => {
+			for (const value of ['https://other.example.com/', "''", '']) {
+				const shadowed = withStepEnv(viaWorkflowEnv('${{ env.PREVIEW_URL }}'), `PREVIEW_URL: ${value}`);
+				assert.strictEqual(passesTargetToDeployAction(shadowed, NAME), false, value);
+			}
+		});
 	});
 
 	describe('the HARPER_CLI_TARGET variable, read before anything is created (harper#3806)', () => {
@@ -971,6 +1094,182 @@ jobs:
 				operations.filter((operation) => operation.startsWith('add_')),
 				['add_role', 'add_user', 'add_oidc_trust']
 			);
+		});
+	});
+
+	describe('a checkout workflow that passes HARPER_CLI_TARGET to HarperFast/deploy-action', () => {
+		const WORKFLOW = path.join('.github', 'workflows', 'deploy.yaml');
+		const deployWorkflow = (target = '${{ vars.HARPER_CLI_TARGET }}', runsOn = 'ubuntu-latest') =>
+			'name: Deploy\non:\n  push:\n    branches: [main]\npermissions: {}\nenv:\n  CLUSTER: ${{ vars.HARPER_CLI_TARGET }}\n' +
+			`jobs:\n  deploy:\n    runs-on: ${runsOn}\n    environment: production\n    permissions:\n      id-token: write\n` +
+			'    steps:\n      - uses: actions/checkout@v5\n' +
+			`      - uses: HarperFast/deploy-action@a4a8af4e47add946657310b546f9e483d44b5cc5\n        with:\n          target: ${target}\n          app: app\n`;
+		const saved = {};
+		let directory;
+		let operations;
+		let printed;
+		let resolvedTarget;
+		let policy;
+
+		beforeEach(async () => {
+			Object.assign(saved, {
+				cliOperations: cliOperationsModule.cliOperations,
+				PATH: process.env.PATH,
+				GITHUB_REPOSITORY: process.env.GITHUB_REPOSITORY,
+				log: console.log,
+				fetch: globalThis.fetch,
+				cwd: process.cwd(),
+			});
+			directory = await fs.mkdtemp(path.join(os.tmpdir(), 'deploy-setup-action-'));
+			await fs.mkdir(path.join(directory, 'bin'));
+			await fs.mkdir(path.join(directory, path.dirname(WORKFLOW)), { recursive: true });
+			globalThis.fetch = async () => {
+				throw new Error('offline');
+			};
+			process.env.PATH = `${path.join(directory, 'bin')}${path.delimiter}${process.env.PATH}`;
+			// The checkout names its repository as a CI runner's does, so setup reads its workflow file.
+			process.env.GITHUB_REPOSITORY = 'acme/app';
+			process.chdir(directory);
+			printed = [];
+			console.log = (...args) => printed.push(args.join(' '));
+			operations = [];
+			resolvedTarget = 'https://cluster.example.com:9925/';
+			policy = undefined;
+			cliOperationsModule.cliOperations = async (request) => {
+				operations.push(request.operation);
+				if (request.operation === 'list_oidc_trust') return { resolvedTarget, policies: policy ? [policy] : [] };
+				if (request.operation === 'add_oidc_trust') {
+					policy = { ...request, enabled: true };
+					return {};
+				}
+				return [];
+			};
+		});
+
+		afterEach(async () => {
+			cliOperationsModule.cliOperations = saved.cliOperations;
+			process.env.PATH = saved.PATH;
+			if (saved.GITHUB_REPOSITORY === undefined) delete process.env.GITHUB_REPOSITORY;
+			else process.env.GITHUB_REPOSITORY = saved.GITHUB_REPOSITORY;
+			console.log = saved.log;
+			globalThis.fetch = saved.fetch;
+			process.chdir(saved.cwd);
+			if (directory) await fs.rm(directory, { recursive: true, force: true });
+		});
+
+		const absentVariable = 'echo "gh: Not Found (HTTP 404)" >&2; exit 1';
+		/** `gh` answering a read of the variable with `variable`, recording every call; a create succeeds. */
+		const writeGh = (variable, create = 'exit 0') =>
+			fs.writeFile(
+				path.join(directory, 'bin', 'gh'),
+				`#!/bin/sh\necho "$*" >> '${path.join(directory, 'gh.log')}'\ncase "$*" in\n  auth*) exit 1 ;;\n` +
+					`  *"-X POST"*actions/variables*) ${create} ;;\n` +
+					`  *actions/variables*) ${variable} ;;\n` +
+					`  *) echo '${JSON.stringify({ id: 1, full_name: 'acme/app', default_branch: 'main', private: true, permissions: { push: true } })}' ;;\n` +
+					'esac\n',
+				{ mode: 0o755 }
+			);
+		const variableWrites = async () =>
+			(await fs.readFile(path.join(directory, 'gh.log'), 'utf8').catch(() => ''))
+				.split('\n')
+				.filter((call) => call.includes('-X POST'));
+		const writes = () => operations.filter((operation) => operation.startsWith('add_'));
+		const setup = () => setupGithubActions({ repo: 'acme/app', repository_id: '1' }, {}, 'app');
+
+		it('refuses, changing nothing, a target the action refuses, as harper preview setup does', async () => {
+			await fs.writeFile(path.join(directory, WORKFLOW), deployWorkflow());
+			await writeGh(absentVariable);
+			resolvedTarget = 'http://cluster.example.com:9925/';
+			await assert.rejects(
+				setup(),
+				new RegExp(
+					'^Error: \\.github/workflows/deploy\\.yaml runs HarperFast/deploy-action, which refuses an http:// target other ' +
+						'than a loopback address, so it could never reach http://cluster\\.example\\.com:9925/\\. Run setup ' +
+						"against the cluster's https:// URL, or change \\.github/workflows/deploy\\.yaml\\. Nothing was changed\\.$"
+				)
+			);
+			assert.deepStrictEqual(writes(), []);
+			assert.deepStrictEqual(await variableWrites(), []);
+
+			// Through an env entry, and with the input and the env context spelled in another case.
+			await fs.writeFile(
+				path.join(directory, WORKFLOW),
+				deployWorkflow('${{ ENV.CLUSTER }}').replace('          target: ', '          Target: ')
+			);
+			await assert.rejects(setup(), /runs HarperFast\/deploy-action, which refuses an http:\/\/ target/);
+			assert.deepStrictEqual(writes(), []);
+		});
+
+		it('refuses, changing nothing, a variable naming this cluster in a form the action refuses', async () => {
+			await fs.writeFile(path.join(directory, WORKFLOW), deployWorkflow());
+			await writeGh('echo cluster.example.com:9925');
+			await assert.rejects(
+				setup(),
+				new RegExp(
+					'^Error: The HARPER_CLI_TARGET variable on acme/app names this cluster as cluster\\.example\\.com:9925, but ' +
+						'\\.github/workflows/deploy\\.yaml passes it to HarperFast/deploy-action, which takes only a URL, https:// ' +
+						'unless the host is a loopback address, with no user or password in it\\. Set it with:\\n {2}gh variable ' +
+						'set HARPER_CLI_TARGET --repo acme/app --body https://cluster\\.example\\.com:9925/\\nNothing was changed\\.$'
+				)
+			);
+			assert.deepStrictEqual(writes(), []);
+		});
+
+		it('reports a variable the action refuses that appears while setup runs', async () => {
+			await fs.writeFile(path.join(directory, WORKFLOW), deployWorkflow());
+			const marker = path.join(directory, 'created.marker');
+			await writeGh(
+				`if [ -f '${marker}' ]; then echo cluster.example.com:9925; else ${absentVariable}; fi`,
+				'echo "gh: Already exists (HTTP 422)" >&2; exit 1'
+			);
+			const stub = cliOperationsModule.cliOperations;
+			cliOperationsModule.cliOperations = async (request, ...rest) => {
+				if (request.operation === 'add_oidc_trust') await fs.writeFile(marker, '');
+				return stub(request, ...rest);
+			};
+			await assert.rejects(
+				setup(),
+				/^Error: The cluster is set up\. The HARPER_CLI_TARGET variable on acme\/app names this cluster as cluster\.example\.com:9925, but \.github\/workflows\/deploy\.yaml passes it to HarperFast\/deploy-action/
+			);
+			assert.deepStrictEqual(writes(), ['add_role', 'add_user', 'add_oidc_trust']);
+		});
+
+		it('sets a loopback http:// or an https:// target, and any target for a workflow that does not pass it', async () => {
+			const cases = [
+				['http://127.0.0.1:9925/', deployWorkflow()],
+				['https://cluster.example.com:9925/', deployWorkflow()],
+				['http://cluster.example.com:9925/', deployWorkflow("${{ format('{0}/', vars.HARPER_CLI_TARGET) }}")],
+				[
+					'http://cluster.example.com:9925/',
+					deployWorkflow().replace(/ {6}- uses: HarperFast[\s\S]*$/, '      - run: npx harper deploy\n'),
+				],
+			];
+			for (const [target, workflow] of cases) {
+				await fs.writeFile(path.join(directory, WORKFLOW), workflow);
+				await fs.rm(path.join(directory, 'gh.log'), { force: true });
+				await writeGh(absentVariable);
+				resolvedTarget = target;
+				policy = undefined;
+				await setup();
+				assert.deepStrictEqual(await variableWrites(), [
+					`api --hostname github.com -X POST repos/acme/app/actions/variables -f name=HARPER_CLI_TARGET -f value=${target}`,
+				]);
+			}
+		});
+
+		it("notes, without refusing, a target that reads the variable only where the runner's OS ignores env name case", async () => {
+			await fs.writeFile(path.join(directory, WORKFLOW), deployWorkflow('${{ env.cluster }}', '${{ matrix.os }}'));
+			await writeGh(absentVariable);
+			resolvedTarget = 'http://cluster.example.com:9925/';
+			await setup();
+			assert.match(
+				printed.join('\n'),
+				/Not verified from \.github\/workflows\/deploy\.yaml: whether HarperFast\/deploy-action's target reads HARPER_CLI_TARGET/
+			);
+			assert.strictEqual((await variableWrites()).length, 1);
+
+			await fs.writeFile(path.join(directory, WORKFLOW), deployWorkflow('${{ env.cluster }}', 'windows-latest'));
+			await assert.rejects(setup(), /runs HarperFast\/deploy-action, which refuses an http:\/\/ target/);
 		});
 	});
 });
