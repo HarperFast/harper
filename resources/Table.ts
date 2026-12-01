@@ -2827,13 +2827,13 @@ export function makeTable(options): TableResourceClass {
 			{ transaction, nodeId }
 		);
 	}
-	// Identity is enough: `record` starts as a shallow copy of `existing`, so only a changed field differs.
+	// A reused record is a shallow copy of the frozen `existing`, so a field nothing replaced is the same value.
 	function holdsSameValues(record: any, existing: any): boolean {
 		for (const key of Object.keys(record)) {
 			const value = record[key];
 			const held = existing[key];
 			// a timestamp stamped again at an unchanged version is a new Date for the same time
-			if (value !== held && !(value instanceof Date && held instanceof Date && +value === +held)) return false;
+			if (!Object.is(value, held) && !(value instanceof Date && held instanceof Date && +value === +held)) return false;
 		}
 		for (const key of Object.keys(existing)) if (!Object.hasOwn(record, key)) return false;
 		return true;
@@ -15635,6 +15635,24 @@ export function makeTable(options): TableResourceClass {
 					sourceContext.transaction.abort();
 					return;
 				}
+				// The fill is shared by every reader, so it takes no request signal; a hook failure aborts
+				// only the cache write.
+				const modelHooksBefore = combineWriteHooks(
+					buildEmbedBefore(
+						updatedRecord,
+						sourceContext,
+						undefined,
+						TableResource.embedAttributes,
+						TableResource.userEmbedders
+					),
+					buildDecideBefore(
+						updatedRecord,
+						sourceContext,
+						undefined,
+						TableResource.decideAttributes,
+						TableResource.userDeciders
+					)
+				);
 				const dbTxn = txnForContext(sourceContext);
 				// no validate hook: the source is the record's source of truth, so a schema it disagrees with is what is wrong
 				const sourceWrite: any = {
@@ -15749,12 +15767,12 @@ export function makeTable(options): TableResourceClass {
 								auditRecord
 							);
 							// An unversioned source moves the row's version, which full-text hits are matched on, even for an
-							// equal value. A 304 keeps the version, so only one that a hook or a stamp changed is marked.
+							// equal value. A 304 keeps the version, so it is marked only when a model hook ran or a field changed.
 							if (
 								isRocksDB &&
 								!writeAudit &&
 								hasDerivedIndexRegistration(auditStore, tableId) &&
-								!(reusedCachedRecord && holdsSameValues(recordToStore, existingRecord))
+								!(reusedCachedRecord && !modelHooksBefore && holdsSameValues(recordToStore, existingRecord))
 							)
 								stageDerivedIndexRevisit(transaction, id, recordVersion);
 							// arm the eviction scanner, mirroring the .put() path
@@ -15799,24 +15817,6 @@ export function makeTable(options): TableResourceClass {
 						}
 					},
 				};
-				// The fill is shared by every reader, so it takes no request signal; a hook failure aborts
-				// only the cache write.
-				const modelHooksBefore = combineWriteHooks(
-					buildEmbedBefore(
-						updatedRecord,
-						sourceContext,
-						undefined,
-						TableResource.embedAttributes,
-						TableResource.userEmbedders
-					),
-					buildDecideBefore(
-						updatedRecord,
-						sourceContext,
-						undefined,
-						TableResource.decideAttributes,
-						TableResource.userDeciders
-					)
-				);
 				if (modelHooksBefore) await modelHooksBefore();
 				if (droppingTable) {
 					// Re-check right before staging the write: dropTable() may have started
