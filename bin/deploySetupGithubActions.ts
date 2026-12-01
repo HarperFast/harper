@@ -873,6 +873,7 @@ const WINDOWS_IMAGES = new Set([
 	'windows-2025',
 	'windows-2025-vs2026',
 	'windows-11-arm',
+	'windows-11-vs2026-arm',
 ]);
 const LINUX_OR_MACOS_IMAGES = new Set([
 	'ubuntu-latest',
@@ -931,14 +932,13 @@ export function passesTargetToDeployAction(content: string, name: string): boole
 	const passes = (
 		value: unknown,
 		scopes: any[],
-		depth: number,
 		keyOf: typeof exactKey,
 		inheritedHolds: boolean,
 		ownScope = true
 	): boolean | undefined => {
 		if (!isExpression(value)) return false;
 		const whole = /^\s*\$\{\{([\s\S]*?)\}\}\s*$/.exec(value as string)?.[1];
-		if (whole === undefined || depth >= 3) return undefined;
+		if (whole === undefined) return undefined;
 		const expression = withoutEnclosingParentheses(whole);
 		if (variable.test(expression)) return true;
 		const [, dotted, bracketed] = envEntry.exec(expression) ?? [];
@@ -946,11 +946,12 @@ export function passesTargetToDeployAction(content: string, name: string): boole
 		if (!entryName) return otherVariable.test(expression) ? false : undefined;
 		// An entry reads the environment it inherits: a step's from its job's and the workflow's, and so on out.
 		for (const [index, env] of scopes.entries()) {
+			if (isExpression(env)) return undefined;
 			const key = keyOf(env, entryName);
 			if (key === undefined) continue;
 			// A step's own entry wins over GITHUB_ENV; an inherited one, whatever ran first can rewrite.
 			if ((index > 0 || !ownScope) && !inheritedHolds) return undefined;
-			return passes(env[key], scopes.slice(index + 1), depth + 1, keyOf, inheritedHolds, false);
+			return passes(env[key], scopes.slice(index + 1), keyOf, inheritedHolds, false);
 		}
 		return inheritedHolds ? false : undefined;
 	};
@@ -972,7 +973,7 @@ export function passesTargetToDeployAction(content: string, name: string): boole
 				for (const [index, step] of job.steps.entries()) {
 					if (!isDeployAction(step) || literallyFalse(step)) continue;
 					const scopes = [step.env, job.env, workflow?.env];
-					const found = passes(actionInput(step, 'target'), scopes, 0, keyOf, settled && index === firstToRun);
+					const found = passes(actionInput(step, 'target'), scopes, keyOf, settled && index === firstToRun);
 					if (found === true) return true;
 					if (found === undefined) reading = undefined;
 				}
@@ -997,8 +998,8 @@ function deployActionTakes(target: string): boolean {
 }
 
 /**
- * `passes` is `passesTargetToDeployAction`'s answer, or true for the starter setup writes. A description comes back only
- * for an audience the action takes, so the variable checks it is passed to need to judge only a kept value.
+ * A description comes back only for an audience the action takes, so the variable checks it is passed to need to judge
+ * only a kept value.
  */
 export function deployActionUse(
 	passes: boolean | undefined,
