@@ -291,11 +291,30 @@ describe('Test database copy and compact', () => {
 				.getCalls()
 				.filter((call) => String(call.args[0]).includes('Database copy-test before compact'));
 			assert.strictEqual(echoedWithConsole.length, 1, 'console.log should still echo once when stdStreams is false');
+
+			const warnSpy = sandbox.spy(console, 'warn');
+			const staleCopyDest = path.join(storage_path, 'database', 'copy-test-copy.mdb');
+			await fs.ensureFile(staleCopyDest);
+			try {
+				hdbLogger._applyLogSettingsForTests({
+					rootPath: previous_config.root,
+					logging: { file: true, root: logRoot, level: 'error', stdStreams: true, console: false },
+				});
+				await copyDB.compactOnStart();
+				const warned = warnSpy
+					.getCalls()
+					.filter((call) => String(call.args[0]).includes('Skipping compaction of database copy-test'));
+				assert.strictEqual(
+					warned.length,
+					1,
+					'level-filtered warnings must still echo to console.warn even when logging.stdStreams is true'
+				);
+			} finally {
+				warnSpy.restore();
+				await fs.remove(staleCopyDest);
+			}
 		} finally {
-			hdbLogger._applyLogSettingsForTests({
-				rootPath: previous_config.root,
-				logging: { file: true, root: logRoot, level: 'warn', stdStreams: false, console: false },
-			});
+			hdbLogger.initLogSettings(true);
 		}
 	});
 

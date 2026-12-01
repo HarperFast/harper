@@ -46,10 +46,11 @@ import {
 
 function logAndEcho(level: 'notify' | 'warn' | 'error', ...args: any[]) {
 	hdbLogger[level](...args);
-	if (!hdbLogger.logsToStdStreams()) {
-		const consoleMethod = level === 'notify' ? 'log' : level;
-		hdbLogger.suppressLogging(() => console[consoleMethod](...args));
-	}
+	const emitted = hdbLogger.logsAtLevel(level);
+	if (emitted && hdbLogger.logsToStdStreams()) return;
+	const consoleMethod = level === 'notify' ? 'log' : level;
+	if (emitted) hdbLogger.suppressLogging(() => console[consoleMethod](...args));
+	else console[consoleMethod](...args);
 }
 
 export async function compactOnStart() {
@@ -165,7 +166,7 @@ export async function compactOnStart() {
 			// Move compacted DB to back to original DB path
 			logAndEcho('notify', `Moving copy compacted ${databaseName} to ${dbPath}`);
 			await move(copyDest, dbPath, { overwrite: true });
-			await remove(copyDest + '-lock').catch((error) => hdbLogger.warn('Could not remove compaction lock', error));
+			await remove(copyDest + '-lock').catch((error) => logAndEcho('warn', 'Could not remove compaction lock', error));
 		}
 	} catch (err) {
 		logAndEcho('error', 'Error compacting database, rolling back operation', err);
@@ -177,9 +178,11 @@ export async function compactOnStart() {
 					await remove(copyDest);
 				} catch (error) {
 					canReopenSources = false;
-					hdbLogger.error('Could not remove staged compaction file', copyDest, error);
+					logAndEcho('error', 'Could not remove staged compaction file', copyDest, error);
 				}
-				await remove(copyDest + '-lock').catch((error) => hdbLogger.warn('Could not remove compaction lock', error));
+				await remove(copyDest + '-lock').catch((error) =>
+					logAndEcho('warn', 'Could not remove compaction lock', error)
+				);
 			}
 			try {
 				if (backedUp) {
@@ -189,12 +192,12 @@ export async function compactOnStart() {
 				if (!existsSync(dbPath) || existsSync(copyDest)) canReopenSources = false;
 			} catch (error) {
 				canReopenSources = false;
-				hdbLogger.error('Could not restore source database after compaction', dbPath, 'from', backupDest, error);
+				logAndEcho('error', 'Could not restore source database after compaction', dbPath, 'from', backupDest, error);
 			}
 		}
 		if (!canReopenSources) throw err;
 		resetDatabases();
-		hdbLogger.warn('Starting with the original database files after compaction failed');
+		logAndEcho('warn', 'Starting with the original database files after compaction failed');
 		return;
 	}
 
@@ -226,7 +229,7 @@ export async function compactOnStart() {
 				logAndEcho('notify', `Removed backup for database ${db} at ${backupDest}`);
 			}
 		} catch (error) {
-			hdbLogger.warn('Could not finish compaction backup cleanup', backupDest, error);
+			logAndEcho('warn', 'Could not finish compaction backup cleanup', backupDest, error);
 		}
 	}
 }
