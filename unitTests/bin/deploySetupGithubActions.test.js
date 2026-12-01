@@ -993,15 +993,15 @@ jobs:
 				['ubuntu-latest', false],
 				['ubuntu-24.04-arm', false],
 				['macos-14-xlarge', false],
-				['[self-hosted, Linux, X64]', false],
 				['windows-latest', true],
 				['windows-11-arm', true],
-				['[self-hosted, Windows]', true],
 				['{ group: deployers, labels: [windows-2025] }', true],
 				['${{ matrix.os }}', undefined],
 				['deployers', undefined],
 				['windows-deploy', undefined],
 				['[self-hosted, linux-large]', undefined],
+				['[self-hosted, Linux, X64]', undefined],
+				['[self-hosted, Windows]', undefined],
 				['{ group: deployers }', undefined],
 				['[ubuntu-latest, windows-latest]', undefined],
 			]) {
@@ -1026,6 +1026,29 @@ jobs:
 			assert.strictEqual(passesTargetToDeployAction(onRunner(twoSteps, 'ubuntu-latest'), NAME), true);
 			assert.strictEqual(passesTargetToDeployAction(onRunner(twoSteps, 'windows-latest'), NAME), true);
 			assert.strictEqual(passesTargetToDeployAction(onRunner(twoSteps, '${{ matrix.os }}'), NAME), true);
+		});
+
+		it("cannot tell what an inherited env entry holds once an earlier step's script may rewrite it", () => {
+			const rewrite = '      - run: echo "PREVIEW_URL=https://other.example.com/" >> "$GITHUB_ENV"\n';
+			const withEarlierStep = (content, step) =>
+				content.replace(/^ {6}- name: (?:Deploy|Remove) the preview\n/gm, (actionStep) => `${step}${actionStep}`);
+			const inherited = viaWorkflowEnv('${{ env.PREVIEW_URL }}');
+			assert.strictEqual(passesTargetToDeployAction(withEarlierStep(inherited, rewrite), NAME), undefined);
+			const lowerCase = rewrite.replace('PREVIEW_URL=', 'preview_url=');
+			assert.strictEqual(passesTargetToDeployAction(withEarlierStep(inherited, lowerCase), NAME), true);
+			assert.strictEqual(
+				passesTargetToDeployAction(onRunner(withEarlierStep(inherited, lowerCase), 'windows-latest'), NAME),
+				undefined
+			);
+			const reads = '      - run: echo "deploying to $PREVIEW_URL"\n';
+			assert.strictEqual(passesTargetToDeployAction(withEarlierStep(inherited, reads), NAME), true);
+			const oddName = withTarget("${{ env['a(b'] }}").replace(
+				'\non:\n',
+				`\nenv:\n  "a(b": \${{ vars.${NAME} }}\non:\n`
+			);
+			assert.strictEqual(passesTargetToDeployAction(withEarlierStep(oddName, rewrite), NAME), true);
+			const ownEntry = withStepEnv(withTarget('${{ env.PREVIEW_URL }}'), `PREVIEW_URL: \${{ vars.${NAME} }}`);
+			assert.strictEqual(passesTargetToDeployAction(withEarlierStep(ownEntry, rewrite), NAME), true);
 		});
 
 		it('takes a step env entry of the same name, even an empty one, over the one it shadows', () => {
@@ -1172,7 +1195,6 @@ jobs:
 		});
 
 		const absentVariable = 'echo "gh: Not Found (HTTP 404)" >&2; exit 1';
-		/** `gh` answering a read of the variable with `variable`, recording every call; a create succeeds. */
 		const writeGh = (variable, create = 'exit 0') =>
 			fs.writeFile(
 				path.join(directory, 'bin', 'gh'),
@@ -1205,7 +1227,6 @@ jobs:
 			assert.deepStrictEqual(writes(), []);
 			assert.deepStrictEqual(await variableWrites(), []);
 
-			// Through an env entry, and with the input and the env context spelled in another case.
 			await fs.writeFile(
 				path.join(directory, WORKFLOW),
 				deployWorkflow('${{ ENV.CLUSTER }}').replace('          target: ', '          Target: ')
@@ -1278,7 +1299,7 @@ jobs:
 			await setup();
 			assert.match(
 				printed.join('\n'),
-				/Not verified from \.github\/workflows\/deploy\.yaml: whether HarperFast\/deploy-action's target reads HARPER_CLI_TARGET/
+				/Not verified from \.github\/workflows\/deploy\.yaml: whether HarperFast\/deploy-action's target there is HARPER_CLI_TARGET/
 			);
 			assert.strictEqual((await variableWrites()).length, 1);
 
