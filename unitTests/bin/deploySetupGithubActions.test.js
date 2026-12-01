@@ -1024,50 +1024,53 @@ jobs:
 		});
 
 		it("takes a job as passing the variable when every runner OS's reading has a step that does", () => {
-			const secondStep = `      - uses: HarperFast/deploy-action@v1\n        with:\n          target: \${{ env.other }}\n  cleanup:\n`;
-			const twoSteps = withStepEnv(viaWorkflowEnv('${{ env.PREVIEW_URL }}'), 'preview_url: https://other.example.com/')
-				.replace('\nenv:\n', `\nenv:\n  OTHER: \${{ vars.${NAME} }}\n`)
-				.replace('  cleanup:\n', secondStep);
+			const secondStep =
+				`      - env:\n          OTHER: \${{ vars.${NAME} }}\n        uses: HarperFast/deploy-action@v1\n` +
+				'        with:\n          target: ${{ env.other }}\n  cleanup:\n';
+			const twoSteps = withStepEnv(
+				viaWorkflowEnv('${{ env.PREVIEW_URL }}'),
+				'preview_url: https://other.example.com/'
+			).replace('  cleanup:\n', secondStep);
 			assert.strictEqual(passesTargetToDeployAction(onRunner(twoSteps, 'ubuntu-latest'), NAME), true);
 			assert.strictEqual(passesTargetToDeployAction(onRunner(twoSteps, 'windows-latest'), NAME), true);
 			assert.strictEqual(passesTargetToDeployAction(onRunner(twoSteps, '${{ matrix.os }}'), NAME), true);
 		});
 
-		it("cannot tell what an inherited env entry holds once an earlier step's script may rewrite it", () => {
-			const rewrite = '      - run: echo "PREVIEW_URL=https://other.example.com/" >> "$GITHUB_ENV"\n';
-			const withEarlierStep = (content, step) =>
+		it('takes a job or workflow env entry as the target only before another step or action could rewrite it', () => {
+			const withStepBefore = (content, step) =>
 				content.replace(/^ {6}- name: (?:Deploy|Remove) the preview\n/gm, (actionStep) => `${step}${actionStep}`);
+			const checkout = '      - uses: actions/checkout@v5\n';
 			const inherited = viaWorkflowEnv('${{ env.PREVIEW_URL }}');
-			assert.strictEqual(passesTargetToDeployAction(withEarlierStep(inherited, rewrite), NAME), undefined);
-			const lowerCase = rewrite.replace('PREVIEW_URL=', 'preview_url=');
-			assert.strictEqual(passesTargetToDeployAction(withEarlierStep(inherited, lowerCase), NAME), true);
-			assert.strictEqual(
-				passesTargetToDeployAction(onRunner(withEarlierStep(inherited, lowerCase), 'windows-latest'), NAME),
-				undefined
-			);
-			for (const read of [
-				'echo "deploying to $PREVIEW_URL"',
-				'Write-Host $Env:PREVIEW_URL',
-				'Write-Host ${env:PREVIEW_URL}',
-				'echo "${{ ENV.PREVIEW_URL }}"',
-			]) {
-				const reads = `      - run: ${read}\n`;
-				assert.strictEqual(passesTargetToDeployAction(withEarlierStep(inherited, reads), NAME), true, read);
+			assert.strictEqual(passesTargetToDeployAction(inherited, NAME), true);
+			for (const step of ['      - run: ./scripts/choose-endpoint.sh\n', checkout]) {
+				assert.strictEqual(passesTargetToDeployAction(withStepBefore(inherited, step), NAME), undefined, step);
 			}
-			const edged = viaWorkflowEnv("${{ env['PREVIEW-'] }}").replace('  PREVIEW_URL:', '  PREVIEW-:');
-			const edgedRewrite = rewrite.replace('PREVIEW_URL=', 'PREVIEW-=');
-			assert.strictEqual(passesTargetToDeployAction(withEarlierStep(edged, edgedRewrite), NAME), undefined);
-			const stepAlias = withStepEnv(viaWorkflowEnv('${{ env.CLUSTER }}'), 'CLUSTER: ${{ env.PREVIEW_URL }}');
-			assert.strictEqual(passesTargetToDeployAction(withEarlierStep(stepAlias, rewrite), NAME), undefined);
-			const clusterRewrite = rewrite.replace('PREVIEW_URL=', 'CLUSTER=');
-			assert.strictEqual(passesTargetToDeployAction(withEarlierStep(stepAlias, clusterRewrite), NAME), true);
-			const oddName = withTarget("${{ env['a(b'] }}").replace(
-				'\non:\n',
-				`\nenv:\n  "a(b": \${{ vars.${NAME} }}\non:\n`
+			const actionAfter = inherited.replace(
+				/^ {10}preview: true\n/gm,
+				(line) => `${line}      - uses: ./.github/actions/notify\n`
 			);
-			assert.strictEqual(passesTargetToDeployAction(withEarlierStep(oddName, rewrite), NAME), true);
+			assert.notStrictEqual(actionAfter, inherited);
+			assert.strictEqual(passesTargetToDeployAction(actionAfter, NAME), undefined);
 			const ownEntry = withStepEnv(withTarget('${{ env.PREVIEW_URL }}'), `PREVIEW_URL: \${{ vars.${NAME} }}`);
-			assert.strictEqual(passesTargetToDeployAction(withEarlierStep(ownEntry, rewrite), NAME), true);
+			assert.strictEqual(passesTargetToDeployAction(withStepBefore(ownEntry, checkout), NAME), true);
+			const ownAlias = withStepEnv(inherited, 'PREVIEW_URL: ${{ env.PREVIEW_URL }}');
+			assert.strictEqual(passesTargetToDeployAction(withStepBefore(ownAlias, checkout), NAME), undefined);
+		});
+
+		it('skips a job or step whose condition is literally false', () => {
+			const disabledSteps = starter.replaceAll(
+				'        uses: HarperFast/deploy-action@',
+				'        if: false\n        uses: HarperFast/deploy-action@'
+			);
+			assert.strictEqual(passesTargetToDeployAction(disabledSteps, NAME), false);
+			assert.strictEqual(
+				passesTargetToDeployAction(starter.replace(/^ {4}if: .*$/gm, '    if: ${{ (false) }}'), NAME),
+				false
+			);
+			assert.strictEqual(
+				passesTargetToDeployAction(starter.replace(/^ {4}if: .*$/gm, '    if: false || true'), NAME),
+				true
+			);
 		});
 
 		it('takes a step env entry of the same name, even an empty one, over the one it shadows', () => {
@@ -1160,6 +1163,11 @@ jobs:
 			`jobs:\n  deploy:\n    runs-on: ${runsOn}\n    environment: production\n    permissions:\n      id-token: write\n` +
 			'    steps:\n      - uses: actions/checkout@v5\n' +
 			`      - uses: HarperFast/deploy-action@a4a8af4e47add946657310b546f9e483d44b5cc5\n        with:\n          target: ${target}\n          app: app\n`;
+		const withStepCluster = (workflow) =>
+			workflow.replace(
+				'      - uses: HarperFast/deploy-action@',
+				'      - env:\n          CLUSTER: ${{ vars.HARPER_CLI_TARGET }}\n        uses: HarperFast/deploy-action@'
+			);
 		const saved = {};
 		let directory;
 		let operations;
@@ -1248,7 +1256,7 @@ jobs:
 
 			await fs.writeFile(
 				path.join(directory, WORKFLOW),
-				deployWorkflow('${{ ENV.CLUSTER }}').replace('          target: ', '          Target: ')
+				withStepCluster(deployWorkflow('${{ ENV.CLUSTER }}')).replace('          target: ', '          Target: ')
 			);
 			await assert.rejects(setup(), /runs HarperFast\/deploy-action, which refuses an http:\/\/ target/);
 			assert.deepStrictEqual(writes(), []);
@@ -1272,15 +1280,11 @@ jobs:
 		it('reports a variable the action refuses that appears while setup runs', async () => {
 			await fs.writeFile(path.join(directory, WORKFLOW), deployWorkflow());
 			const marker = path.join(directory, 'created.marker');
+			// Another writer creates it between setup's last read and its create.
 			await writeGh(
 				`if [ -f '${marker}' ]; then echo cluster.example.com:9925; else ${absentVariable}; fi`,
-				'echo "gh: Already exists (HTTP 422)" >&2; exit 1'
+				`touch '${marker}'; echo "gh: Already exists (HTTP 422)" >&2; exit 1`
 			);
-			const stub = cliOperationsModule.cliOperations;
-			cliOperationsModule.cliOperations = async (request, ...rest) => {
-				if (request.operation === 'add_oidc_trust') await fs.writeFile(marker, '');
-				return stub(request, ...rest);
-			};
 			await assert.rejects(
 				setup(),
 				/^Error: The cluster is set up\. The HARPER_CLI_TARGET variable on acme\/app names this cluster as cluster\.example\.com:9925, but \.github\/workflows\/deploy\.yaml passes it to HarperFast\/deploy-action/
@@ -1312,7 +1316,10 @@ jobs:
 		});
 
 		it("notes, without refusing, a target that reads the variable only where the runner's OS ignores env name case", async () => {
-			await fs.writeFile(path.join(directory, WORKFLOW), deployWorkflow('${{ env.cluster }}', '${{ matrix.os }}'));
+			await fs.writeFile(
+				path.join(directory, WORKFLOW),
+				withStepCluster(deployWorkflow('${{ env.cluster }}', '${{ matrix.os }}'))
+			);
 			await writeGh(absentVariable);
 			resolvedTarget = 'http://cluster.example.com:9925/';
 			await setup();
@@ -1322,7 +1329,10 @@ jobs:
 			);
 			assert.strictEqual((await variableWrites()).length, 1);
 
-			await fs.writeFile(path.join(directory, WORKFLOW), deployWorkflow('${{ env.cluster }}', 'windows-latest'));
+			await fs.writeFile(
+				path.join(directory, WORKFLOW),
+				withStepCluster(deployWorkflow('${{ env.cluster }}', 'windows-latest'))
+			);
 			await assert.rejects(setup(), /runs HarperFast\/deploy-action, which refuses an http:\/\/ target/);
 		});
 	});
