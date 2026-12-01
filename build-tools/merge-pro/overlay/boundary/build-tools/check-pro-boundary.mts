@@ -17,9 +17,9 @@ import { isScript, isTsconfig, scriptReferences, tsconfigReferences } from './mo
 
 const PRO = 'pro';
 const PRO_PACKAGE = '@harperfast/harper-pro';
-// pro itself, the generated stage, and the merge tooling (whose overlay holds pro files waiting to be
-// copied in, and whose prose describes registrations).
-const skipped = [`${PRO}/`, 'pro-stage/', 'build-tools/merge-pro/'];
+// pro itself, and the merge tooling (whose overlay holds pro files waiting to be copied in, and whose
+// prose describes registrations).
+const skipped = [`${PRO}/`, 'build-tools/merge-pro/'];
 
 const inPro = (path: string) => path === PRO || path.startsWith(`${PRO}/`);
 
@@ -89,7 +89,9 @@ function scriptViolations(repo: string, file: string, text: string) {
 		if (target !== undefined && inPro(target)) out.push(`${where}: ${reference.text} resolves to ${target}`);
 	}
 	for (const literal of literals(text, file)) {
-		if (registersPro(literal.text)) {
+		if (/(?:^|[^\w/.-])dist\/pro(?:\/|$)/.test(literal.text)) {
+			out.push(`${file}:${lineOf(text, literal.start)}: names pro's build output (${literal.text})`);
+		} else if (registersPro(literal.text)) {
 			out.push(`${file}:${lineOf(text, literal.start)}: registers a built-in component from pro/ (${literal.text})`);
 		}
 	}

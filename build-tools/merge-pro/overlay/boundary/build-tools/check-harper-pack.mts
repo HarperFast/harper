@@ -1,19 +1,13 @@
 #!/usr/bin/env node
-// Fails when the harper npm package would contain a file from pro/ (Elastic-2.0), the staged harper-pro
-// layout, pro's build output, or the pro workspace link: from `npm pack --dry-run` of the checkout (the
+// Fails when the harper npm package would contain a file from pro/ (Elastic-2.0) or pro's build output
+// (dist/pro/): from `npm pack --dry-run` of the checkout (the
 // lint job), or from an extracted release archive with --packed (build.sh).
 import { spawnSync } from 'node:child_process';
 import { readdirSync } from 'node:fs';
 import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const forbidden = [
-	/^pro\//,
-	/^pro-stage\//,
-	/^dist\/pro\//,
-	/(^|\/)node_modules\/@harperfast\/harper-pro(\/|$)/,
-	/^harperfast-harper-pro-/,
-];
+const forbidden = [/^pro\//, /^dist\/pro\//, /^harperfast-harper-pro-/];
 
 export function forbiddenPackFiles(paths: string[]) {
 	return paths.filter((path) => forbidden.some((pattern) => pattern.test(path)));

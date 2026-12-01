@@ -7,6 +7,7 @@ import { forbiddenPackFiles } from '../../build-tools/check-harper-pack.mts';
 
 // Built at run time so this file's own source does not read as a registration of a pro component.
 const PRO_ROOT = '@' + '/pro/';
+const PRO_DIST = 'dist/' + 'pro/';
 
 describe('pro boundary check', () => {
 	let repo;
@@ -54,6 +55,7 @@ describe('pro boundary check', () => {
 			'components/register.ts': `process.env.HARPER_BUILTIN_COMPONENTS += ',replication=${PRO_ROOT}replication/x.ts';\n`,
 			'components/identifier.ts': `const plugin = { packageIdentifier: '${PRO_ROOT}waf/waf.js' };\n`,
 			'components/spaced.ts': `const list = 'waf = ${PRO_ROOT}waf/waf.js';\n`,
+			'bin/launch.ts': `const entry = join(PACKAGE_ROOT, '${PRO_DIST}bin/harper.js');\n`,
 			'components/dotted.ts': "const list = 'waf=" + '@' + "/./pro/waf/waf.js';\n",
 			'components/template.ts': 'const list = `${name}=' + PRO_ROOT + 'waf/waf.js`;\n',
 			'unitTests/metaResolve.mjs': "const url = import.meta.resolve('../pro/replication/x.js');\n",
@@ -81,6 +83,7 @@ describe('pro boundary check', () => {
 			'components/identifier.ts',
 			'components/spaced.ts',
 			'components/dotted.ts',
+			'bin/launch.ts',
 			'components/template.ts',
 			'unitTests/metaResolve.mjs',
 			'unitTests/bareUrl.mjs',
@@ -98,10 +101,9 @@ describe('pro boundary check', () => {
 		assert.ok(violations.includes('package.json: devDependencies names @harperfast/harper-pro'));
 	});
 
-	it('ignores the generated stage and the merge tooling', () => {
+	it('ignores the merge tooling', () => {
 		const files = write({
-			'pro-stage/core/x.ts': "import '../replication/x.ts';\n",
-			'build-tools/merge-pro/overlay/stage/pro/build-tools/stage.mts': "import '../../../../../../pro/x.ts';\n",
+			'build-tools/merge-pro/overlay/build/pro/build-tools/proPackage.mts': "import '../../../../../../pro/x.ts';\n",
 			'build-tools/merge-pro/steps.mts': `const note = 'name=${PRO_ROOT}x.js';\n`,
 		});
 		assert.deepStrictEqual(boundaryViolations(repo, files), []);
@@ -109,22 +111,17 @@ describe('pro boundary check', () => {
 });
 
 describe('harper package contents check', () => {
-	it('reports pro sources, the stage, pro build output and the workspace link', () => {
+	it('reports pro sources, pro build output and a pro archive', () => {
 		assert.deepStrictEqual(
 			forbiddenPackFiles([
 				'dist/index.js',
 				'pro/replication/replicator.ts',
-				'pro-stage/package.json',
-				'dist/pro/replication/replicator.js',
-				'node_modules/@harperfast/harper-pro/package.json',
+				`${PRO_DIST}replication/replicator.js`,
+				'harperfast-harper-pro-5.5.0.tgz',
 				'utility/pro/notes.md',
+				'dist/production.js',
 			]),
-			[
-				'pro/replication/replicator.ts',
-				'pro-stage/package.json',
-				'dist/pro/replication/replicator.js',
-				'node_modules/@harperfast/harper-pro/package.json',
-			]
+			['pro/replication/replicator.ts', `${PRO_DIST}replication/replicator.js`, 'harperfast-harper-pro-5.5.0.tgz']
 		);
 	});
 });

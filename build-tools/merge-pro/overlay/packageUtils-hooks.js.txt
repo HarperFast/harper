@@ -1,0 +1,20 @@
+/**
+ * The default configuration template. A distribution that ships its own (Harper Pro) names it in
+ * HARPER_DEFAULT_CONFIG_FILE before boot, `@/` meaning the package root. Read at each use: that
+ * distribution's entry runs after core's modules have loaded.
+ */
+function defaultConfigFile() {
+	const configured = process.env.HARPER_DEFAULT_CONFIG_FILE;
+	if (configured) return configured.startsWith('@/') ? join(PACKAGE_ROOT, configured.slice(2)) : configured;
+	return join(PACKAGE_ROOT, 'static', 'defaultConfig.yaml');
+}
+
+/**
+ * The entry module a package manifest names (`harper.entry`, relative to the package root), or
+ * undefined. bin/harper.js hands control to it when it runs as the process entry, so an installed
+ * dist/bin/harper.js starts that distribution, its built-in components included.
+ */
+function delegatedEntry(manifest = packageJson) {
+	const entry = manifest.harper?.entry;
+	return typeof entry === 'string' && entry ? join(PACKAGE_ROOT, entry) : undefined;
+}

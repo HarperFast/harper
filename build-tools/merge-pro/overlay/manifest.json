@@ -1,5 +1,6 @@
 {
 	"replaces": {
-		"pro/build-tools/build-pro.sh": "ea8d16ae35b05a98dd77984e418c96fb19b4efbefa7628b29ffc646a292e6f12"
+		"pro/build-tools/build-pro.sh": "ea8d16ae35b05a98dd77984e418c96fb19b4efbefa7628b29ffc646a292e6f12",
+		"pro/unitTests/bin/productName.test.mjs": "7e0aa6204a8c885c6695284fa6e5fb175e9b194c2d199e7b2b3967cec5c7459d"
 	}
 }
