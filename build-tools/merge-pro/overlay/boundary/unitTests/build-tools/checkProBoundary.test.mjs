@@ -59,6 +59,8 @@ describe('pro boundary check', () => {
 			'components/dotted.ts': "const list = 'waf=" + '@' + "/./pro/waf/waf.js';\n",
 			'components/template.ts': 'const list = `${name}=' + PRO_ROOT + 'waf/waf.js`;\n',
 			'unitTests/metaResolve.mjs': "const url = import.meta.resolve('../pro/replication/x.js');\n",
+			'unitTests/alias.mjs': "import { x } from '#src/pro/replication/x';\n",
+			'unitTests/build.mjs': `import { x } from '../${PRO_DIST}replication/x.js';\n`,
 			'unitTests/bareUrl.mjs':
 				"const url = new URL('../pro/README.md', import.meta.url);\nconst other = new URL('pro/README.md', import.meta.url);\n",
 			'build-tools/tsconfig.json': '{ "include": ["../p*/*.ts"] }\n',
@@ -87,6 +89,8 @@ describe('pro boundary check', () => {
 			'bin/launch.ts',
 			'components/template.ts',
 			'unitTests/metaResolve.mjs',
+			'unitTests/alias.mjs',
+			'unitTests/build.mjs',
 			'unitTests/bareUrl.mjs',
 			'build-tools/tsconfig.json',
 			'tsconfig.json',

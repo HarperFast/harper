@@ -80,13 +80,20 @@ function scriptViolations(repo: string, file: string, text: string) {
 			out.push(`${where}: imports ${reference.text}`);
 			continue;
 		}
+		// The package's subpath imports map `#src/x` and `#js/x` to the build at dist/x, so `#src/pro/…` is pro.
+		if (/^#[\w-]+\/pro(?:\/|$)/.test(reference.text)) {
+			out.push(`${where}: imports ${reference.text}, pro's build output`);
+			continue;
+		}
 		const target = pathTarget(
 			repo,
 			file,
 			reference.text,
 			reference.kind !== 'module' && !/^[a-z][\w+.-]*:/i.test(reference.text)
 		);
-		if (target !== undefined && inPro(target)) out.push(`${where}: ${reference.text} resolves to ${target}`);
+		if (target !== undefined && (inPro(target) || /^dist\/pro(?:\/|$)/.test(target))) {
+			out.push(`${where}: ${reference.text} resolves to ${target}`);
+		}
 	}
 	for (const literal of literals(text, file)) {
 		if (/(?:^|[^\w/.-])dist\/pro(?:\/|$)/.test(literal.text)) {

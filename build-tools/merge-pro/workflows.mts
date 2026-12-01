@@ -125,10 +125,13 @@ function deriveProLock(id: string, job: YAMLMap, doc: Document) {
 	if (locks.length === 0) return;
 	for (const pair of locks) (pair.value as { value: string }).value = '${{ github.workspace }}/' + proLockPath;
 	const steps = job.get('steps') as YAMLSeq<YAMLMap>;
-	const checkout = steps.items.findIndex((step) => String(step.get('uses') ?? '').startsWith('actions/checkout'));
+	const uses = (prefix: string) => steps.items.findIndex((step) => String(step.get('uses') ?? '').startsWith(prefix));
+	const checkout = uses('actions/checkout');
 	if (checkout < 0) throw new Error(`job ${id} reads the package lock but checks nothing out; port this step`);
+	// proPackage.mts needs the job's Node (type stripping, fs.globSync), not the runner's default.
+	const node = uses('actions/setup-node');
 	steps.items.splice(
-		checkout + 1,
+		Math.max(checkout, node) + 1,
 		0,
 		doc.createNode({
 			name: "Derive Pro's package lock",
