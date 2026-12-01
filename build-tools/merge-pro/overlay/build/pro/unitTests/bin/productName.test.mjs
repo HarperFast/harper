@@ -3,9 +3,9 @@
 // pro/build-tools/proPackage.mts lays it out. A shipped manifest nearer core (e.g. dist/package.json)
 // would silently rebrand Harper Pro as "Harper".
 import assert from 'node:assert';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { assemble } from '../../build-tools/proPackage.mts';
@@ -38,6 +38,40 @@ describe('Harper Pro product name', function () {
 			timeout: 25_000,
 		});
 		assert.match(output, /harper will simply run Harper Pro \(in the foreground\)/);
+	});
+
+	it("hands the package's bin to pro's entry, which registers the built-in components", function () {
+		this.timeout(30_000);
+		const probe = join(scratch, 'probe.cjs');
+		writeFileSync(
+			probe,
+			"process.on('exit', () => process.stderr.write('BUILTINS=' + process.env.HARPER_BUILTIN_COMPONENTS + '\\n'));\n"
+		);
+		const env = { ...process.env, HOME: join(scratch, 'home') };
+		delete env.HARPER_BUILTIN_COMPONENTS;
+		delete env.HARPER_DEFAULT_CONFIG_FILE;
+		const result = spawnSync(process.execPath, ['--require', probe, join(pkg, 'dist', 'bin', 'harper.js'), 'version'], {
+			encoding: 'utf8',
+			env,
+			timeout: 25_000,
+		});
+		assert.strictEqual(result.status, 0, result.stderr);
+		assert.match(result.stderr, /BUILTINS=replication=@\/dist\/pro\/replication\/replicator\.js,/);
+	});
+
+	it("reads pro's configuration template from the manifest, before pro's entry runs", () => {
+		const env = { ...process.env };
+		delete env.HARPER_DEFAULT_CONFIG_FILE;
+		const template = execFileSync(
+			process.execPath,
+			[
+				'-e',
+				'process.stdout.write(require(process.argv[1]).defaultConfigFile())',
+				join(pkg, 'dist', 'utility', 'packageUtils.js'),
+			],
+			{ encoding: 'utf8', env }
+		);
+		assert.strictEqual(template, join(realpathSync(pkg), 'pro', 'static', 'defaultConfig.yaml'));
 	});
 
 	it('is not shadowed by a package.json the published core resolves first', function () {

@@ -1,11 +1,14 @@
 /**
- * The default configuration template. A distribution that ships its own (Harper Pro) names it in
- * HARPER_DEFAULT_CONFIG_FILE before boot, `@/` meaning the package root. Read at each use: that
- * distribution's entry runs after core's modules have loaded.
+ * The default configuration template. A distribution that ships its own (Harper Pro) names it in its
+ * package manifest (`harper.defaultConfig`, relative to the package root), which holds from the first
+ * module load, or, when run from a checkout, in HARPER_DEFAULT_CONFIG_FILE set by its entry (`@/` meaning
+ * the package root).
  */
-function defaultConfigFile() {
+function defaultConfigFile(manifest = packageJson) {
 	const configured = process.env.HARPER_DEFAULT_CONFIG_FILE;
 	if (configured) return configured.startsWith('@/') ? join(PACKAGE_ROOT, configured.slice(2)) : configured;
+	const declared = manifest.harper?.defaultConfig;
+	if (typeof declared === 'string' && declared) return join(PACKAGE_ROOT, declared);
 	return join(PACKAGE_ROOT, 'static', 'defaultConfig.yaml');
 }
 

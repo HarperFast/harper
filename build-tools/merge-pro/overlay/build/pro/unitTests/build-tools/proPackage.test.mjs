@@ -1,5 +1,5 @@
 import assert from 'node:assert';
-import { PRO_ENTRY, proLock, proManifest } from '../../build-tools/proPackage.mts';
+import { PRO_DEFAULT_CONFIG, PRO_ENTRY, proLock, proManifest } from '../../build-tools/proPackage.mts';
 
 describe('pro package manifest', () => {
 	const root = {
@@ -31,7 +31,7 @@ describe('pro package manifest', () => {
 		assert.strictEqual(manifest.main, 'dist/bin/harper.js');
 		assert.deepStrictEqual(manifest.exports, root.exports);
 		assert.deepStrictEqual(manifest.files, ['dist', 'static', 'pro/replication/', 'pro/static/']);
-		assert.deepStrictEqual(manifest.harper, { entry: PRO_ENTRY });
+		assert.deepStrictEqual(manifest.harper, { entry: PRO_ENTRY, defaultConfig: PRO_DEFAULT_CONFIG });
 		assert.deepStrictEqual(manifest.dependencies, { 'pro-only': '2.0.0', 'shared': '1.0.0' });
 		assert.deepStrictEqual(manifest.optionalDependencies, { 'engine': '2.0.0', 'pro-optional': '5.0.0' });
 		assert.deepStrictEqual(manifest.devDependencies, { 'test-only': '^1.0.0' });

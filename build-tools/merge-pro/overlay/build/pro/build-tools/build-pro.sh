@@ -93,7 +93,7 @@ node -e '
 		manifest.exports["."].default,
 		manifest.exports["."].types,
 		manifest.harper.entry,
-		"pro/static/defaultConfig.yaml",
+		manifest.harper.defaultConfig,
 		"static/defaultConfig.yaml",
 		"studio/web/index.html",
 	];

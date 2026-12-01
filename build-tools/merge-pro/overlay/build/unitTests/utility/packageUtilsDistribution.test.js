@@ -16,9 +16,12 @@ describe('packageUtils distribution hooks', () => {
 	});
 
 	it('reads the default config template from static/ unless a distribution names its own', () => {
-		assert.strictEqual(defaultConfigFile(), join(PACKAGE_ROOT, 'static', 'defaultConfig.yaml'));
+		assert.strictEqual(defaultConfigFile({ name: 'harper' }), join(PACKAGE_ROOT, 'static', 'defaultConfig.yaml'));
+		const declared = { harper: { defaultConfig: 'distribution/static/defaultConfig.yaml' } };
+		assert.strictEqual(defaultConfigFile(declared), join(PACKAGE_ROOT, 'distribution', 'static', 'defaultConfig.yaml'));
+		// The entry's setting outranks the manifest's.
 		process.env.HARPER_DEFAULT_CONFIG_FILE = '@/somewhere/defaultConfig.yaml';
-		assert.strictEqual(defaultConfigFile(), join(PACKAGE_ROOT, 'somewhere', 'defaultConfig.yaml'));
+		assert.strictEqual(defaultConfigFile(declared), join(PACKAGE_ROOT, 'somewhere', 'defaultConfig.yaml'));
 		process.env.HARPER_DEFAULT_CONFIG_FILE = '/absolute/defaultConfig.yaml';
 		assert.strictEqual(defaultConfigFile(), '/absolute/defaultConfig.yaml');
 	});

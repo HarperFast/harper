@@ -16,6 +16,8 @@ type Manifest = Record<string, any>;
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 /** Core's bin hands control to this module when the package's dist/bin/harper.js runs (utility/packageUtils.js). */
 export const PRO_ENTRY = 'dist/pro/bin/harper.js';
+/** pro's configuration template, which core reads from the manifest from its first module load. */
+export const PRO_DEFAULT_CONFIG = 'pro/static/defaultConfig.yaml';
 
 const sorted = (record: Record<string, string>) =>
 	Object.fromEntries(Object.entries(record).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
@@ -44,13 +46,14 @@ export function proManifest(rootManifest: Manifest, template: Manifest): Manifes
 	for (const path of [template.main, ...Object.values(template.bin ?? {})]) {
 		if (path !== coreBin) throw new Error(`pro/package.pro.json main and bin must be ${coreBin}, not ${path}`);
 	}
+	if (PRO_ENTRY === coreBin) throw new Error(`pro's entry cannot be harper's bin (${coreBin})`);
 	const { files: proFiles = [], ...identity } = template;
 	return {
 		...identity,
 		files: [...rootManifest.files, ...proFiles],
 		imports: rootManifest.imports,
 		exports: rootManifest.exports,
-		harper: { entry: PRO_ENTRY },
+		harper: { entry: PRO_ENTRY, defaultConfig: PRO_DEFAULT_CONFIG },
 		dependencies,
 		devDependencies: sorted(devDependencies),
 		optionalDependencies,

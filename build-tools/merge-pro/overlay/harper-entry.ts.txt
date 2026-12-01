@@ -1,8 +1,14 @@
 // A distribution that embeds core (Harper Pro) names its own entry in its package manifest. When this
 // file runs as the process entry, that entry starts Harper instead; it calls harper() itself. A named
 // entry that is missing fails here rather than starting core without the distribution's components.
-const namedEntry = isEntry ? delegatedEntry() : undefined;
-const delegate = namedEntry && fs.realpathSync(namedEntry) !== fs.realpathSync(entryPath) ? namedEntry : undefined;
+let delegate: string | undefined;
+try {
+	const namedEntry = isEntry ? delegatedEntry() : undefined;
+	if (namedEntry && fs.realpathSync(namedEntry) !== fs.realpathSync(entryPath)) delegate = namedEntry;
+} catch (error) {
+	console.error(formatCliError(error));
+	process.exit(1);
+}
 if (delegate) {
 	import(pathToFileURL(delegate).href).catch((error) => {
 		console.error(formatCliError(error));
