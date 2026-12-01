@@ -384,7 +384,6 @@ jobs:
 			assert.deepStrictEqual(check(gated), clean);
 			const always = gated.replace('    needs: [gate]\n', '    needs: [gate]\n    if: always()\n');
 			assert.deepStrictEqual(check(always).unsafe, ['that job "deploy" excludes fork pull requests']);
-			// Not where a run can get past it: in an `||` arm, or as quoted text.
 			const either = starter.replace(deployIf, `    if: \${{ github.event.action == 'labeled' || ${bracketed} }}\n`);
 			assert.match(problemsOf(either), /job "deploy" runs for pull requests from forks/);
 			const quoted = starter.replace(
@@ -992,26 +991,41 @@ jobs:
 			const otherCase = viaWorkflowEnv('${{ env.preview_url }}');
 			for (const [runsOn, verdict] of [
 				['ubuntu-latest', false],
-				['macos-15', false],
+				['ubuntu-24.04-arm', false],
+				['macos-14-xlarge', false],
 				['[self-hosted, Linux, X64]', false],
 				['windows-latest', true],
+				['windows-11-arm', true],
 				['[self-hosted, Windows]', true],
 				['{ group: deployers, labels: [windows-2025] }', true],
 				['${{ matrix.os }}', undefined],
 				['deployers', undefined],
+				['windows-deploy', undefined],
+				['[self-hosted, linux-large]', undefined],
 				['{ group: deployers }', undefined],
 				['[ubuntu-latest, windows-latest]', undefined],
 			]) {
 				assert.strictEqual(passesTargetToDeployAction(onRunner(otherCase, runsOn), NAME), verdict, runsOn);
 			}
-			// A step entry in another case shadows the workflow's only on a runner that ignores case.
 			const shadowed = withStepEnv(viaWorkflowEnv('${{ env.PREVIEW_URL }}'), 'preview_url: https://other.example.com/');
 			assert.strictEqual(passesTargetToDeployAction(onRunner(shadowed, 'ubuntu-latest'), NAME), true);
 			assert.strictEqual(passesTargetToDeployAction(onRunner(shadowed, 'windows-latest'), NAME), false);
 			assert.strictEqual(passesTargetToDeployAction(onRunner(shadowed, '${{ matrix.os }}'), NAME), undefined);
-			// Another step that passes the variable outright settles it.
-			const both = `${onRunner(otherCase, '${{ matrix.os }}')}  plain:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: HarperFast/deploy-action@v1\n        with:\n          target: \${{ vars.${NAME} }}\n`;
-			assert.strictEqual(passesTargetToDeployAction(both, NAME), true);
+			const plainJob = `  plain:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: HarperFast/deploy-action@v1\n        with:\n          target: \${{ vars.${NAME} }}\n`;
+			assert.strictEqual(
+				passesTargetToDeployAction(`${onRunner(otherCase, '${{ matrix.os }}')}${plainJob}`, NAME),
+				true
+			);
+		});
+
+		it("takes a job as passing the variable when every runner OS's reading has a step that does", () => {
+			const secondStep = `      - uses: HarperFast/deploy-action@v1\n        with:\n          target: \${{ env.other }}\n  cleanup:\n`;
+			const twoSteps = withStepEnv(viaWorkflowEnv('${{ env.PREVIEW_URL }}'), 'preview_url: https://other.example.com/')
+				.replace('\nenv:\n', `\nenv:\n  OTHER: \${{ vars.${NAME} }}\n`)
+				.replace('  cleanup:\n', secondStep);
+			assert.strictEqual(passesTargetToDeployAction(onRunner(twoSteps, 'ubuntu-latest'), NAME), true);
+			assert.strictEqual(passesTargetToDeployAction(onRunner(twoSteps, 'windows-latest'), NAME), true);
+			assert.strictEqual(passesTargetToDeployAction(onRunner(twoSteps, '${{ matrix.os }}'), NAME), true);
 		});
 
 		it('takes a step env entry of the same name, even an empty one, over the one it shadows', () => {
