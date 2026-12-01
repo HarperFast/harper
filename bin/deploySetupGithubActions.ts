@@ -277,9 +277,10 @@ const COMMAND_ASSIGNMENTS =
 // Any mention but a read counts: shell has more ways to set a variable than a list of them would hold.
 function maySetVariable(script: string, variable: string, ignoreCase = false): boolean {
 	const name = variable.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-	return new RegExp(String.raw`(?<!\$\{?[#!]?|env\.|\$[Ee][Nn][Vv]:|\w)${name}(?!\w)`, ignoreCase ? 'i' : '').test(
-		script
-	);
+	return new RegExp(
+		String.raw`(?<!\$\{?[#!]?|[Ee][Nn][Vv]\.|\$\{?[Ee][Nn][Vv]:|\w)${name}(?!\w)`,
+		ignoreCase ? 'i' : ''
+	).test(script);
 }
 
 /**
@@ -868,7 +869,7 @@ export class VariableNamesAnotherCluster extends Error {
 	statusCode = 400;
 }
 
-// GitHub-hosted image labels. A self-hosted runner's labels, and a runner group's, are their owner's to assign.
+// A GitHub-hosted runner carries only its image label: any other selector reaches runners whose owner assigns labels.
 const WINDOWS_RUNNER = /^windows-(?:latest|\d{4}|11-arm)$/i;
 const LINUX_OR_MACOS_RUNNER =
 	/^(?:ubuntu-(?:latest|slim|\d{2}\.\d{2}(?:-arm)?)|macos-(?:latest|\d{2})(?:-(?:large|xlarge|intel))?)$/i;
@@ -879,14 +880,9 @@ const LINUX_OR_MACOS_RUNNER =
  */
 function envNamesIgnoreCase(job: any): boolean | undefined {
 	const runsOn = job?.['runs-on'];
-	if (runsOn && typeof runsOn === 'object' && !Array.isArray(runsOn)) return undefined;
-	const labels = asList(runsOn);
-	if (labels.some((label) => typeof label !== 'string' || isExpression(label) || /^self-hosted$/i.test(label))) {
-		return undefined;
-	}
-	const windows = labels.some((label) => WINDOWS_RUNNER.test(label as string));
-	const unix = labels.some((label) => LINUX_OR_MACOS_RUNNER.test(label as string));
-	return windows === unix ? undefined : windows;
+	const [label, ...others] = Array.isArray(runsOn) ? runsOn : [runsOn];
+	if (others.length > 0 || typeof label !== 'string') return undefined;
+	return WINDOWS_RUNNER.test(label) ? true : LINUX_OR_MACOS_RUNNER.test(label) ? false : undefined;
 }
 
 const exactKey = (mapping: unknown, name: string) =>
