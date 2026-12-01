@@ -17,8 +17,8 @@
  */
 import { suite, test, before, after } from 'node:test';
 import assert from 'node:assert';
-import { resolve, join, dirname } from 'node:path';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { resolve, join, dirname, delimiter } from 'node:path';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import request from 'supertest';
@@ -278,7 +278,12 @@ suite('harper deploy setup=true provider=github-actions', { skip: skipSuite }, (
 		assert.ok(!roles.some((r) => r.role === 'other-ci-deploy'), 'no role should have been created');
 	});
 
-	async function setupWithDeployAction(project: string, target: string, runsOn: string): Promise<CliResult> {
+	async function setupWithDeployAction(
+		project: string,
+		target: string,
+		runsOn: string,
+		env: Record<string, string> = {}
+	): Promise<CliResult> {
 		const checkout = join(cliHome, `${project}-checkout`);
 		await mkdir(join(checkout, '.github', 'workflows'), { recursive: true });
 		await writeFile(
@@ -292,6 +297,7 @@ suite('harper deploy setup=true provider=github-actions', { skip: skipSuite }, (
 		return runSetup([`project=${project}`, `environment=${project}`], checkout, {
 			...adminAuth(),
 			GITHUB_REPOSITORY: REPO,
+			...env,
 		});
 	}
 
@@ -315,6 +321,48 @@ suite('harper deploy setup=true provider=github-actions', { skip: skipSuite }, (
 			stdout,
 			/Not verified from \.github\/workflows\/deploy\.yaml: whether HarperFast\/deploy-action's target there is HARPER_CLI_TARGET/
 		);
+	});
+
+	test('a variable naming this cluster in a form deploy-action refuses stops setup before it writes anything', async () => {
+		const ghBin = join(cliHome, 'fake-gh-bin');
+		const ghLog = join(cliHome, 'fake-gh.log');
+		await mkdir(ghBin, { recursive: true });
+		const cluster = new URL(audience);
+		const repository = {
+			id: 67890,
+			full_name: REPO,
+			default_branch: 'main',
+			private: true,
+			permissions: { push: true },
+		};
+		await writeFile(
+			join(ghBin, 'gh'),
+			`#!/bin/sh\necho "$*" >> '${ghLog}'\ncase "$*" in\n  auth*) exit 1 ;;\n  *"-X POST"*) exit 0 ;;\n` +
+				`  *actions/variables*) echo '${cluster.protocol}//deployer:secret-word@${cluster.host}/' ;;\n` +
+				`  *) echo '${JSON.stringify(repository)}' ;;\nesac\n`,
+			{ mode: 0o755 }
+		);
+		const { code, stdout, stderr } = await setupWithDeployAction(
+			'refused',
+			'${{ vars.HARPER_CLI_TARGET }}',
+			'ubuntu-latest',
+			{ PATH: `${ghBin}${delimiter}${dirname(process.execPath)}` }
+		);
+		assert.strictEqual(code, 1, `stdout=${stdout} stderr=${stderr}`);
+		const shown = audience.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+		assert.match(
+			stderr,
+			new RegExp(
+				`The HARPER_CLI_TARGET variable on ${REPO.replace('/', '\\/')} names this cluster as ${shown}, but ` +
+					'\\.github\\/workflows\\/deploy\\.yaml passes it to HarperFast\\/deploy-action[\\s\\S]*Nothing was changed\\.'
+			)
+		);
+		assert.doesNotMatch(`${stdout}\n${stderr}`, /secret-word/);
+		const roles = (await op({ operation: 'list_roles' })) as any[];
+		assert.ok(!roles.some((role) => role.role === 'refused-ci-deploy'), 'no role should have been created');
+		const policies = (await op({ operation: 'list_oidc_trust' })).policies as any[];
+		assert.ok(!policies.some((policy) => policy.id === 'github-actions-refused'), 'no policy should have been created');
+		assert.doesNotMatch(await readFile(ghLog, 'utf8'), /-X POST/);
 	});
 
 	test("another repository's checkout is not taken as evidence about this one", async () => {
