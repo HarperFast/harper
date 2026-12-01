@@ -1394,6 +1394,34 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			assert.deepStrictEqual(await snapshot(loadedItems(name)), fixture.archived);
 		});
 
+		it('stops at startup, keeping its staging, when configuration moved the database after it was scheduled', async function () {
+			const fixture = await seededDatabase();
+			const { jobId } = await requestRestoreOnRestart(fixture, { retain_previous: false });
+			const staged = stagingLeft(fixture.name);
+			const moved = join(scratch, `${fixture.name}-moved-root`);
+			const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
+			const configured = env.get(CONFIG_PARAMS.DATABASES);
+			env.setProperty(CONFIG_PARAMS.DATABASES, { ...configured, [fixture.name]: { path: moved } });
+			try {
+				assert.notStrictEqual(resolveDatabasePath(fixture.name), fixture.dir, 'precondition: configuration moved it');
+				await boot(fixture.name);
+			} finally {
+				env.setProperty(CONFIG_PARAMS.DATABASES, configured);
+			}
+			const receipt = receiptOf(fixture.dir);
+			assert.strictEqual(receipt.state, 'terminal');
+			assert.match(receipt.last_error, /now places database .* at .*-moved-root.*This attempt replaced nothing/);
+			assert.deepStrictEqual(stagingLeft(fixture.name), staged, 'the archive stays staged');
+			assert.strictEqual(readStagedRecord(receipt.staging_dir).state, 'proven');
+			assert.strictEqual((await jobTable().get(jobId)).status, JOB_STATUS_ENUM.ERROR);
+
+			// with the setting put back, resume finishes it
+			await requestRestore(fixture.name, { resume: true });
+			await boot(fixture.name);
+			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.archived);
+		});
+
 		it('is withdrawn whole by cancel=true before it began, staging included', async function () {
 			const fixture = await seededDatabase();
 			await requestRestoreOnRestart(fixture, { retain_previous: false });

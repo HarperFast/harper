@@ -11,6 +11,7 @@ import * as hdbTerms from '../utility/hdbTerms.ts';
 import logger from '../utility/logging/harper_logger.ts';
 import { loadRuntimeModule } from '../utility/packageUtils.js';
 import { getBlobPathsForDatabaseName } from '../resources/blob.ts';
+import { resolveDatabasePath } from '../resources/databases.ts';
 import { getStorageSpaceStats } from '../server/storageReclamation.ts';
 import { DeferredJobCompletion, JobCompletion } from '../server/jobs/deferredJobCompletion.ts';
 import { acquireMembershipFence, assertNoReplicationPeers } from '../server/replicationMembership.ts';
@@ -795,6 +796,18 @@ export async function runRestartAttempt(found: RestoreReceipt): Promise<boolean>
 			assertNoReplicationPeers(receipt.database);
 		} catch (error: any) {
 			await failAttempt(lock, receipt, error.message, true);
+			return false;
+		}
+		// recovery scans every database root, so it finds a record where configuration no longer looks for the
+		// database; installed there, the restore would report success and the database would not load it
+		const configured = resolveDatabasePath(receipt.database);
+		if (resolve(configured) !== resolve(receipt.database_path)) {
+			await failAttempt(
+				lock,
+				receipt,
+				`it was scheduled for ${receipt.database_path}, but this instance now places database '${receipt.database}' at ${configured} (storage.path or databases.${receipt.database}.path changed). This attempt replaced nothing; put the setting back, then finish it with restore_backup resume=true or withdraw it with restore_backup cancel=true`,
+				true
+			);
 			return false;
 		}
 		if (receipt.state === 'pending' && receipt.retain_previous && receipt.pre_restore_backup_id === undefined) {
