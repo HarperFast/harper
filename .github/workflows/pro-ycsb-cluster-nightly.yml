@@ -1,4 +1,4 @@
-name: YCSB Cluster Nightly (self-hosted)
+name: Pro YCSB Cluster Nightly (self-hosted)
 
 # Runs the 3-node cluster YCSB load test on a FIXED self-hosted runner (label
 # `harper-bench`) so throughput/latency trends are comparable night to night —
@@ -42,24 +42,22 @@ concurrency:
 
 jobs:
   ycsb-cluster:
-    name: YCSB 3-node cluster
-    runs-on: [self-hosted, linux, harper-bench]
+    name: Pro YCSB 3-node cluster
+    runs-on: [ self-hosted, linux, harper-bench ]
     timeout-minutes: 90
 
     steps:
       - name: Checkout (with core submodule)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: 'recursive'
 
       - name: Install dependencies
         run: npm install
 
       - name: Build
-        run: npm run build
+        run: npm run pro:build
 
       - name: Verify build output
-        run: test -f dist/bin/harper.js || { echo "dist/bin/harper.js missing — build failed"; exit 1; }
+        run: test -f dist/pro/bin/harper.js || { echo "dist/pro/bin/harper.js missing — build failed"; exit 1; }
 
       # `npm install` above can rewrite package-lock.json (e.g. when it lags a version
       # bump in package.json), dirtying the working tree. The auto-push benchmark steps
@@ -74,10 +72,10 @@ jobs:
           SCALE: ${{ github.event.inputs.scale || 'standard' }}
           WORKLOADS: ${{ github.event.inputs.workloads || 'C,B,A,F,E' }}
         run: |
-          node benchmarks/ycsb/run-cluster.mts --scale="$SCALE" --workloads="$WORKLOADS"
+          node pro/benchmarks/ycsb/run-cluster.mts --scale="$SCALE" --workloads="$WORKLOADS"
 
       - name: Convert results to benchmark format
-        run: node core/benchmarks/ycsb/to-benchmark-json.mts core/benchmarks/ycsb/results/ycsb-cluster-latest.json core/benchmarks/ycsb/bench-out
+        run: node benchmarks/ycsb/to-benchmark-json.mts benchmarks/ycsb/results/ycsb-cluster-latest.json benchmarks/ycsb/bench-out
 
       # A cancelled or early-dispatched run can leave a stale or partial `latest.json` on the
       # self-hosted runner; publishing it pollutes the trend with low partial points that look
@@ -89,7 +87,7 @@ jobs:
         id: validate
         env:
           WORKLOADS: ${{ github.event.inputs.workloads || 'C,B,A,F,E' }}
-        run: node benchmarks/ycsb/validate-benchmark-json.mts core/benchmarks/ycsb/bench-out/throughput.json "$WORKLOADS"
+        run: node pro/benchmarks/ycsb/validate-benchmark-json.mts benchmarks/ycsb/bench-out/throughput.json "$WORKLOADS"
 
       # The bench runner turns turbo off for each job so every night measures the same clock.
       # A run that did not see that state (sudo missing, a leftover frequency cap) would put a
@@ -98,7 +96,7 @@ jobs:
       - name: Check host CPU is pinned
         id: cpu
         if: always()
-        run: node benchmarks/ycsb/check-cpu-pinned.mts core/benchmarks/ycsb/results/cpu-state.json
+        run: node pro/benchmarks/ycsb/check-cpu-pinned.mts benchmarks/ycsb/results/cpu-state.json
 
       - name: Track cluster throughput trend
         if: success() && steps.validate.outputs.publish == 'true' && steps.cpu.outputs.pinned == 'true'
@@ -106,7 +104,7 @@ jobs:
         with:
           name: YCSB Cluster Throughput
           tool: customBiggerIsBetter
-          output-file-path: core/benchmarks/ycsb/bench-out/throughput.json
+          output-file-path: benchmarks/ycsb/bench-out/throughput.json
           github-token: ${{ secrets.GITHUB_TOKEN }}
           auto-push: ${{ github.ref == 'refs/heads/main' }}
           comment-on-alert: true
@@ -120,7 +118,7 @@ jobs:
         with:
           name: YCSB Cluster Latency p99
           tool: customSmallerIsBetter
-          output-file-path: core/benchmarks/ycsb/bench-out/latency.json
+          output-file-path: benchmarks/ycsb/bench-out/latency.json
           github-token: ${{ secrets.GITHUB_TOKEN }}
           # The throughput step already fetched gh-pages this job; reuse that checkout so this
           # second step doesn't re-fetch (which would conflict with the first step's local commit
@@ -137,6 +135,6 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ycsb-cluster-results
-          path: core/benchmarks/ycsb/results/*.json
+          path: benchmarks/ycsb/results/*.json
           retention-days: 90
           if-no-files-found: warn

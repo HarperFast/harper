@@ -1,4 +1,4 @@
-name: Large-Data Stress Tests
+name: Pro Large-Data Stress Tests
 
 # Catch-up and clone performance at production data scale (10–20 GB).
 # Requires the self-hosted harper-bench runner (adequate disk, no GH runner
@@ -44,14 +44,12 @@ concurrency:
 
 jobs:
   build:
-    name: Build Harper Pro (Node.js v${{ inputs.node-version || '26' }})
-    runs-on: [self-hosted, harper-bench]
+    name: Pro Build Harper Pro (Node.js v${{ inputs.node-version || '26' }})
+    runs-on: [ self-hosted, harper-bench ]
     timeout-minutes: 30
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: 'recursive'
       - name: Setup Node.js ${{ inputs.node-version || '26' }}
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -60,22 +58,22 @@ jobs:
       - name: Install dependencies
         run: .github/scripts/retry.sh "npm install" -- npm install
       - name: Build
-        run: npm run build
+        run: npm run pro:build
       - name: Upload build artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: harper-large-stress-build-${{ inputs.node-version || '26' }}
           path: |
             dist/
-            static/
+            pro/static/
             node_modules/
             package.json
           retention-days: 1
 
   large-data-stress:
-    name: Large-data ${{ matrix.test.name }} (Node.js v${{ inputs.node-version || '26' }})
+    name: Pro Large-data ${{ matrix.test.name }} (Node.js v${{ inputs.node-version || '26' }})
     needs: build
-    runs-on: [self-hosted, harper-bench]
+    runs-on: [ self-hosted, harper-bench ]
     timeout-minutes: 180
     env:
       HARPER_INTEGRATION_TEST_INSTALL_PARENT_DIR: /home/runner
@@ -85,9 +83,9 @@ jobs:
       matrix:
         test:
           - name: 'large-catchup'
-            file: 'integrationTests/stress/largeCatchup.test.mjs'
+            file: 'pro/integrationTests/stress/largeCatchup.test.mjs'
           - name: 'large-clone'
-            file: 'integrationTests/stress/largeClone.test.mjs'
+            file: 'pro/integrationTests/stress/largeClone.test.mjs'
         exclude:
           - test:
               name: ${{ (inputs.test-filter == 'large-clone') && 'large-catchup' || '' }}
@@ -96,8 +94,6 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: 'recursive'
       - name: Setup Node.js ${{ inputs.node-version || '26' }}
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -131,7 +127,7 @@ jobs:
           # huge and its serialization across the process-isolation boundary truncates,
           # which node:test then reports as a file-level failure even when every test
           # passes. Omitting the flag keeps coverage off and the run clean.
-          node integrationTests/run.mjs ${{ matrix.test.file }}
+          node pro/integrationTests/run.mjs ${{ matrix.test.file }}
       - name: Upload Harper server logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

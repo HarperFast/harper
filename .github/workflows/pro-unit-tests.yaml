@@ -1,25 +1,23 @@
-name: Unit Tests
+name: Pro Unit Tests
 
 on:
   push:
-    branches: [main, 'v[0-9]+.[0-9]+']
+    branches: [ main, 'v[0-9]+.[0-9]+' ]
   pull_request:
   workflow_dispatch:
 
 jobs:
   unit-tests:
-    name: Unit Tests (Node.js v${{ matrix.node-version }})
+    name: Pro Unit Tests (Node.js v${{ matrix.node-version }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        node-version: [22, 24, 26]
+        node-version: [ 22, 24, 26 ]
 
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: 'recursive'
 
       - name: Setup Node.js ${{ matrix.node-version }}
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -36,7 +34,7 @@ jobs:
         run: npm rebuild re2
 
       - name: Build
-        run: npm run build
+        run: npm run pro:build
 
       - name: Run unit tests
-        run: npm run test:unit
+        run: npm run pro:test:unit

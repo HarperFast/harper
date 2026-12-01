@@ -1,4 +1,4 @@
-name: Publish Docs
+name: Pro Publish Docs
 
 # The documentation site publishes this repo's latest published release, or a docs/<release>-<n>
 # tag of it (docs/README.md in HarperFast/harper, "When docs publish"). This has the site's
@@ -6,7 +6,7 @@ name: Publish Docs
 
 on:
   release:
-    types: [published]
+    types: [ published ]
   push:
     tags:
       - 'docs/**'
@@ -15,6 +15,7 @@ permissions: {}
 
 jobs:
   dispatch:
+    name: Pro dispatch
     if: github.event_name == 'push' || !github.event.release.prerelease
     runs-on: ubuntu-latest
     steps:

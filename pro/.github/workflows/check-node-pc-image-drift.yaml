@@ -1,4 +1,4 @@
-name: Check Node Pointer-Compression Image Drift
+name: Pro Check Node Pointer-Compression Image Drift
 
 # Daily check that the published harperfast/node-pointer-compression:<major> base
 # image still matches the repo's pins. It recomputes the build-input signature —
@@ -24,6 +24,7 @@ permissions:
 
 jobs:
   lines:
+    name: Pro lines
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.lines.outputs.matrix }}
@@ -38,7 +39,7 @@ jobs:
           set -euo pipefail
           lines='[]'
           for ref in $REFS; do
-            major=$(gh api "repos/${{ github.repository }}/contents/Dockerfile?ref=${ref}" \
+            major=$(gh api "repos/${{ github.repository }}/contents/pro/Dockerfile?ref=${ref}" \
               -H 'Accept: application/vnd.github.raw' | sed -n 's/^ARG NODE_VERSION=//p' | cut -d- -f1)
             if [ -z "$major" ]; then
               echo "::error::no ARG NODE_VERSION default in ${ref}'s Dockerfile"; exit 1
@@ -54,6 +55,7 @@ jobs:
           echo "lines: ${lines}"
           echo "matrix=${lines}" >> "$GITHUB_OUTPUT"
   check:
+    name: Pro check
     needs: lines
     runs-on: ubuntu-latest
     strategy:
@@ -69,7 +71,7 @@ jobs:
         with:
           ref: ${{ matrix.ref }}
           sparse-checkout: |
-            build-tools/pc-image-signature.sh
+            pro/build-tools/pc-image-signature.sh
             package.json
             package-lock.json
           sparse-checkout-cone-mode: false
@@ -103,7 +105,7 @@ jobs:
             echo "::error::could not read @datadog/pprof version from package-lock.json"; exit 1
           fi
 
-          sig=$(build-tools/pc-image-signature.sh "$node_exact" "$uws_commit" "$pprof_version")
+          sig=$(pro/build-tools/pc-image-signature.sh "$node_exact" "$uws_commit" "$pprof_version")
           echo "desired: node=${node_exact} uws=${uws_commit} pprof=${pprof_version} sig=${sig}"
 
           # Probe Docker Hub for the sig tag (public repo — the read needs no auth).

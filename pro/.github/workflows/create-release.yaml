@@ -1,4 +1,4 @@
-name: Create Release on Version Tag
+name: Pro Create Release on Version Tag
 
 on:
   push:
@@ -16,6 +16,7 @@ concurrency:
 
 jobs:
   create-release:
+    name: Pro create-release
     runs-on: ubuntu-latest
     outputs:
       harper-pro-version: ${{ steps.package-version.outputs.packageVersion }}
@@ -23,10 +24,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          submodules: 'recursive'
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version-file: .node-version
+          node-version-file: pro/.node-version
           package-manager-cache: false
       - name: Get package.json version
         id: package-version
@@ -81,7 +81,7 @@ jobs:
               ]
             }
       - name: Package Harper Pro
-        run: npm run package
+        run: npm run pro:package
       - name: Generate release notes from git log
         run: |
           PREV_TAG=$(git describe --tags --abbrev=0 "HEAD^" 2>/dev/null || echo "")
@@ -117,8 +117,9 @@ jobs:
           make_latest: ${{ github.event.inputs.draft == 'false' && steps.version-components.outputs.prerelease == '' }}
 
   send-slack-message-on-success:
+    name: Pro send-slack-message-on-success
     if: success() && !cancelled()
-    needs: [create-release]
+    needs: [ create-release ]
     runs-on: ubuntu-latest
     steps:
       - uses: slackapi/slack-github-action@dcb1066f776dd043e64d0e8ba94ca15cc7e1875d # v4.0.0
@@ -158,8 +159,9 @@ jobs:
             }
 
   send-slack-message-on-failure:
+    name: Pro send-slack-message-on-failure
     if: failure() && !cancelled()
-    needs: [create-release]
+    needs: [ create-release ]
     runs-on: ubuntu-latest
     steps:
       - uses: slackapi/slack-github-action@dcb1066f776dd043e64d0e8ba94ca15cc7e1875d # v4.0.0

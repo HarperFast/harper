@@ -1,17 +1,17 @@
-name: NPM Package
+name: Pro NPM Package
 
 # Installs the release tarball as users do, on each supported npm major and OS (build-tools/DESIGN.md).
 
 on:
   pull_request:
     paths:
-      - core
+      - "**"
       - package.json
       - package-lock.json
-      - build-tools/**
-      - unitTests/build-tools/**
+      - pro/build-tools/**
+      - pro/unitTests/build-tools/**
       - Dockerfile*
-      - .github/workflows/npm-package.yaml
+      - .github/workflows/pro-npm-package.yaml
   push:
     tags:
       - 'v*.*.*'
@@ -26,22 +26,21 @@ permissions:
 
 jobs:
   build-package:
-    name: Build release npm package
+    name: Pro Build release npm package
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: 'recursive'
           persist-credentials: false
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version-file: '.node-version'
+          node-version-file: 'pro/.node-version'
           package-manager-cache: false
 
       - name: Build release package
-        run: npm run package
+        run: npm run pro:package
 
       - name: Verify package contents
         run: |
@@ -73,7 +72,7 @@ jobs:
           retention-days: 7
 
   consumer-install:
-    name: Consumer install (npm ${{ matrix.npm }}, ${{ matrix.os }})
+    name: Pro Consumer install (npm ${{ matrix.npm }}, ${{ matrix.os }})
     needs: build-package
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
@@ -92,18 +91,21 @@ jobs:
         shell: bash
     env:
       PACKAGE: ${{ github.workspace }}/package/harper-pro.tgz
-      LOCK: ${{ github.workspace }}/package-lock.json
-      BUNDLE_CHECK: ${{ github.workspace }}/core/build-tools/bundleDependencies.ts
+      LOCK: ${{ github.workspace }}/node_modules/.cache/harper-pro-package-lock.json
+      BUNDLE_CHECK: ${{ github.workspace }}/build-tools/bundleDependencies.ts
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: 'recursive'
           persist-credentials: false
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: ${{ matrix.node }}
           package-manager-cache: false
+      - name: Derive Pro's package lock
+        run: |
+          mkdir -p node_modules/.cache
+          node pro/build-tools/proPackage.mts lock > node_modules/.cache/harper-pro-package-lock.json
 
       - name: Select npm ${{ matrix.npm }}
         run: |
@@ -255,18 +257,17 @@ jobs:
           npm install --global --prefix "$prefix" "$PACKAGE" --no-audit --no-fund
           root=$(node -p 'require("node:path").join(process.argv[1], process.platform === "win32" ? "" : "lib", "node_modules/@harperfast/harper-pro")' "$prefix")
           if node -e "require(require.resolve('re2', { paths: [process.argv[1]] }))" "$root"; then
-            echo 're2 loaded without an install-script allowance; update build-tools/DESIGN.md and README.md' >&2
+            echo 're2 loaded without an install-script allowance; update pro/build-tools/DESIGN.md and pro/README.md' >&2
             exit 1
           fi
 
   docker-image:
-    name: Docker image installs the bundle
+    name: Pro Docker image installs the bundle
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: 'recursive'
           persist-credentials: false
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -277,6 +278,7 @@ jobs:
           load: true
           push: false
           tags: harper-pro:ci
+          file: pro/Dockerfile
 
       - name: Image runs the installed CLI
         run: docker run --rm --entrypoint harper harper-pro:ci version

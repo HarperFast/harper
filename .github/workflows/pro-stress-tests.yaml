@@ -1,4 +1,4 @@
-name: Stress Tests
+name: Pro Stress Tests
 
 # Long-running replication stress regressions. These are gated on the
 # HARPER_RUN_STRESS_TESTS env var so they never run in the normal
@@ -49,14 +49,12 @@ on:
 
 jobs:
   build:
-    name: Build Harper Pro (Node.js v${{ inputs.node-version || '26' }})
+    name: Pro Build Harper Pro (Node.js v${{ inputs.node-version || '26' }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: 'recursive'
       - name: Setup Node.js ${{ inputs.node-version || '26' }}
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -65,20 +63,20 @@ jobs:
       - name: Install dependencies
         run: .github/scripts/retry.sh "npm install" -- npm install
       - name: Build
-        run: npm run build
+        run: npm run pro:build
       - name: Upload build artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: harper-stress-build-${{ inputs.node-version || '26' }}
           path: |
             dist/
-            static/
+            pro/static/
             node_modules/
             package.json
           retention-days: 1
 
   stress:
-    name: Stress ${{ matrix.test.name }} (Node.js v${{ inputs.node-version || '26' }})
+    name: Pro Stress ${{ matrix.test.name }} (Node.js v${{ inputs.node-version || '26' }})
     needs: build
     runs-on: ubuntu-latest
     # Each test gets its own slot; the soak's worst case (240 min) drives
@@ -89,28 +87,28 @@ jobs:
       matrix:
         test:
           - name: 'worker-exit-cascade'
-            file: 'integrationTests/stress/workerExitCascade.test.mjs'
+            file: 'pro/integrationTests/stress/workerExitCascade.test.mjs'
             env_vars: ''
           - name: 'soak-rolling-restarts'
-            file: 'integrationTests/stress/soakWithRollingRestarts.test.mjs'
+            file: 'pro/integrationTests/stress/soakWithRollingRestarts.test.mjs'
             env_vars: 'HARPER_STRESS_SOAK_MINUTES'
           - name: 'blob-orphan-race'
-            file: 'integrationTests/stress/blobOrphanRace.test.mjs'
+            file: 'pro/integrationTests/stress/blobOrphanRace.test.mjs'
             env_vars: 'HARPER_STRESS_ORPHAN_MINUTES'
           - name: 'rapid-reconnect-adversity'
-            file: 'integrationTests/stress/rapidReconnectAdversity.test.mjs'
+            file: 'pro/integrationTests/stress/rapidReconnectAdversity.test.mjs'
             env_vars: 'HARPER_STRESS_ADVERSITY_MINUTES'
           - name: 'wedged-peer-subscribe-storm'
-            file: 'integrationTests/stress/wedgedPeerSubscribeStorm.test.mjs'
+            file: 'pro/integrationTests/stress/wedgedPeerSubscribeStorm.test.mjs'
             env_vars: ''
           - name: 'replay-catchup-seam'
-            file: 'integrationTests/stress/replayCatchupSeam.test.mjs'
+            file: 'pro/integrationTests/stress/replayCatchupSeam.test.mjs'
             env_vars: ''
           - name: 'backlog-recovery'
-            file: 'integrationTests/stress/backlogRecovery.test.mjs'
+            file: 'pro/integrationTests/stress/backlogRecovery.test.mjs'
             env_vars: 'HARPER_STRESS_BACKLOG_OFFLINE_MINUTES'
           - name: 'slow-consumer-backpressure'
-            file: 'integrationTests/stress/slowConsumerBackpressure.test.mjs'
+            file: 'pro/integrationTests/stress/slowConsumerBackpressure.test.mjs'
             env_vars: 'HARPER_STRESS_SLOW_MINUTES'
           # Receive-side regression suites. They live in integrationTests/cluster/
           # and are gated behind HARPER_RUN_STRESS_TESTS (which this workflow sets),
@@ -118,31 +116,29 @@ jobs:
           # land via PR #243 (the blob-receive stall fix); these entries become live
           # once that merges.
           - name: 'blob-save-rejection-containment'
-            file: 'integrationTests/cluster/blobSaveRejectionContainment.test.mjs'
+            file: 'pro/integrationTests/cluster/blobSaveRejectionContainment.test.mjs'
             env_vars: ''
           - name: 'receive-backlog-memory'
-            file: 'integrationTests/cluster/receiveBacklogMemory.test.mjs'
+            file: 'pro/integrationTests/cluster/receiveBacklogMemory.test.mjs'
             env_vars: ''
           - name: 'blob-resync-on-failure'
-            file: 'integrationTests/cluster/replicationBlobResyncOnFailure.test.mjs'
+            file: 'pro/integrationTests/cluster/replicationBlobResyncOnFailure.test.mjs'
             env_vars: ''
           - name: 'blob-gap-deadlock'
-            file: 'integrationTests/cluster/blobGapDeadlock.test.mjs'
+            file: 'pro/integrationTests/cluster/blobGapDeadlock.test.mjs'
             env_vars: ''
           - name: 'blob-copy-interruption-integrity'
-            file: 'integrationTests/cluster/blobCopyInterruptionIntegrity.test.mjs'
+            file: 'pro/integrationTests/cluster/blobCopyInterruptionIntegrity.test.mjs'
             env_vars: ''
           - name: 'decode-drop-recovery'
-            file: 'integrationTests/cluster/decodeDropRecovery.test.mjs'
+            file: 'pro/integrationTests/cluster/decodeDropRecovery.test.mjs'
             env_vars: ''
           - name: 'send-log-break-recovery'
-            file: 'integrationTests/cluster/sendLogBreakRecovery.test.mjs'
+            file: 'pro/integrationTests/cluster/sendLogBreakRecovery.test.mjs'
             env_vars: ''
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: 'recursive'
       - name: Setup Node.js ${{ inputs.node-version || '26' }}
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -178,7 +174,7 @@ jobs:
           # No coverage: run.mjs defaults it off, and passing --experimental-test-coverage
           # (even =false) ENABLES collection — its presence turns it on — whose large-blob
           # serialization can be reported as a spurious file-level failure on long runs.
-          node integrationTests/run.mjs ${{ matrix.test.file }}
+          node pro/integrationTests/run.mjs ${{ matrix.test.file }}
       - name: Upload Harper server logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

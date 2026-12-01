@@ -1,8 +1,8 @@
-name: Integration Tests
+name: Pro Integration Tests
 
 on:
   push:
-    branches: [main, 'v[0-9]+.[0-9]+']
+    branches: [ main, 'v[0-9]+.[0-9]+' ]
   pull_request:
   schedule:
     - cron: '0 7 * * *'
@@ -27,7 +27,7 @@ permissions:
 
 jobs:
   generate-node-version-matrix:
-    name: Generate Node Version Matrix
+    name: Pro Generate Node Version Matrix
     runs-on: ubuntu-latest
     outputs:
       node-versions: ${{ steps.set-node-versions.outputs.node-versions }}
@@ -37,8 +37,6 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: 'recursive'
 
       - name: Set Node versions
         id: set-node-versions
@@ -68,7 +66,7 @@ jobs:
           fi
 
   build:
-    name: Build Harper Pro (Node.js v${{ matrix.node-version }})
+    name: Pro Build Harper Pro (Node.js v${{ matrix.node-version }})
     needs: generate-node-version-matrix
     runs-on: ubuntu-latest
 
@@ -80,8 +78,6 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: 'recursive'
 
       - name: Setup Node.js ${{ matrix.node-version }}
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -95,7 +91,7 @@ jobs:
         run: .github/scripts/retry.sh "npm install" -- npm install
 
       - name: Build
-        run: npm run build
+        run: npm run pro:build
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -103,15 +99,15 @@ jobs:
           name: harper-build-artifacts-node-${{ matrix.node-version }}
           path: |
             dist/
-            static/
+            pro/static/
             node_modules/
             package.json
           retention-days: 1
 
   run-integration-tests:
-    name: Integration Tests ${{matrix.shard}}/3 (Node.js v${{ matrix.node-version }})
+    name: Pro Integration Tests ${{matrix.shard}}/3 (Node.js v${{ matrix.node-version }})
     runs-on: ubuntu-latest
-    needs: [generate-node-version-matrix, build]
+    needs: [ generate-node-version-matrix, build ]
     # 15 + 10: two sequential retry.sh calls (re2 rebuild, harperdb@4 install) can each
     # burn the full 30/60/90s backoff before succeeding on the last attempt.
     timeout-minutes: 25
@@ -121,13 +117,11 @@ jobs:
         node-version: ${{ fromJSON(needs.generate-node-version-matrix.outputs.node-versions) }}
         # Non-cluster is the light tier (~16 single-process files); the heavy cluster
         # tier (~40 multi-process files) runs in its own job below with more shards.
-        shard: [1, 2, 3]
+        shard: [ 1, 2, 3 ]
 
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: 'recursive'
 
       - name: Setup Node.js ${{ matrix.node-version }}
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -161,7 +155,7 @@ jobs:
       # (a false green). Fail loudly instead if the extglob exclusion ever stops expanding.
       - name: Guard against empty non-cluster test glob
         env:
-          PATTERN: 'integrationTests/!(cluster)/**/*.test.*s'
+          PATTERN: 'pro/integrationTests/!(cluster)/**/*.test.*s'
         run: |
           count=$(node -e "console.log(require('node:fs').globSync(process.env.PATTERN).length)")
           echo "non-cluster test files matched: $count"
@@ -179,7 +173,7 @@ jobs:
           # many run at once on CI runners, starving each other into shard timeouts.
           HARPER_INTEGRATION_TEST_CONCURRENCY: '2'
         run: |
-          npm run test:integration:non-cluster -- --shard=${{ matrix.shard }}/3
+          npm run pro:test:integration:non-cluster -- --shard=${{ matrix.shard }}/3
 
       - name: Upload Harper server logs
         if: failure()
@@ -193,9 +187,9 @@ jobs:
   # Its own job so the previous releases are installed only here; in the cluster shards the file finds
   # no installs and skips.
   run-mixed-version-tests:
-    name: Mixed-version Cluster Tests from ${{ matrix.previous-release }} (Node.js v${{ matrix.node-version }})
+    name: Pro Mixed-version Cluster Tests from ${{ matrix.previous-release }} (Node.js v${{ matrix.node-version }})
     runs-on: ubuntu-latest
-    needs: [generate-node-version-matrix, build]
+    needs: [ generate-node-version-matrix, build ]
     # 15 + 15: three sequential retry.sh calls (two re2 rebuilds, the release install) can each burn the
     # full 30/60/90s backoff before succeeding on the last attempt.
     timeout-minutes: 30
@@ -205,19 +199,17 @@ jobs:
         node-version: ${{ fromJSON(needs.generate-node-version-matrix.outputs.node-versions) }}
         # Bump as the release lines move. The rollback crosses the minor-downgrade gate only from a release
         # of an older minor than this build.
-        previous-release: ['5.2.15', '5.3.1']
+        previous-release: [ '5.2.15', '5.3.1' ]
     env:
       PREVIOUS_RELEASE: ${{ matrix.previous-release }}
       PREVIOUS_INSTALL_DIR: /tmp/harper-pro-${{ matrix.previous-release }}
       HARPER_PRO_PREVIOUS_VERSION_PATHS: /tmp/harper-pro-${{ matrix.previous-release }}/node_modules/@harperfast/harper-pro
-      TEST_FILE: integrationTests/cluster/mixedVersionRollingUpgrade.test.mjs
-      LEGACY_COPY_TEST_FILE: integrationTests/cluster/legacyCopyBaseline.test.mjs
+      TEST_FILE: pro/integrationTests/cluster/mixedVersionRollingUpgrade.test.mjs
+      LEGACY_COPY_TEST_FILE: pro/integrationTests/cluster/legacyCopyBaseline.test.mjs
 
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: 'recursive'
 
       - name: Setup Node.js ${{ matrix.node-version }}
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -270,7 +262,7 @@ jobs:
       - name: Run mixed-version cluster tests
         env:
           HARPER_INTEGRATION_TEST_LOG_DIR: /tmp/harper-integration-test-logs
-        run: npm run test:integration -- "$TEST_FILE"
+        run: npm run pro:test:integration -- "$TEST_FILE"
 
       # This job is the only place a real published release is installed; elsewhere this file runs
       # only its HARPER_TEST_OMIT_REPLICATION_CAPABILITIES simulation of a capability-less peer, never
@@ -279,7 +271,7 @@ jobs:
         env:
           HARPER_INTEGRATION_TEST_LOG_DIR: /tmp/harper-integration-test-logs
           HARPER_PRO_PREVIOUS_VERSION_PATH: ${{ env.HARPER_PRO_PREVIOUS_VERSION_PATHS }}
-        run: npm run test:integration -- "$LEGACY_COPY_TEST_FILE"
+        run: npm run pro:test:integration -- "$LEGACY_COPY_TEST_FILE"
 
       - name: Upload Harper server logs
         if: failure() || cancelled()
@@ -291,10 +283,10 @@ jobs:
           if-no-files-found: ignore
 
   run-copy-gap-runtime-regression:
-    name: Copy-gap Runtime Regression (Node.js v${{ matrix.node-version }})
+    name: Pro Copy-gap Runtime Regression (Node.js v${{ matrix.node-version }})
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    needs: [generate-node-version-matrix, build]
+    needs: [ generate-node-version-matrix, build ]
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -304,8 +296,6 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: 'recursive'
 
       - name: Setup Node.js ${{ matrix.node-version }}
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -332,7 +322,7 @@ jobs:
 
       - name: Guard copy-gap regression path
         env:
-          TEST_FILE: integrationTests/cluster/copyGapCursorBanking.test.mjs
+          TEST_FILE: pro/integrationTests/cluster/copyGapCursorBanking.test.mjs
         run: |
           if [ ! -f "$TEST_FILE" ]; then
             echo "::error::copy-gap regression file '$TEST_FILE' does not exist — this job would run no tests."
@@ -347,7 +337,7 @@ jobs:
         env:
           HARPER_INTEGRATION_TEST_LOG_DIR: /tmp/harper-integration-test-logs
           HARPER_LEGACY_VERSION_PATH: /tmp/harperdb-legacy/node_modules/harperdb
-        run: npm run test:integration -- integrationTests/cluster/copyGapCursorBanking.test.mjs
+        run: npm run pro:test:integration -- pro/integrationTests/cluster/copyGapCursorBanking.test.mjs
 
       - name: Upload Harper server logs
         if: failure() || cancelled()
@@ -362,15 +352,13 @@ jobs:
   # supported runtime including PRs: Node 26.8 broke revocation checking only on that major
   # (harper#2380), so a single-version PR run cannot catch that class of regression.
   run-revocation-suites:
-    name: Core Revocation Suites (Node.js v${{ matrix.node-version }})
+    name: Pro Core Revocation Suites (Node.js v${{ matrix.node-version }})
     runs-on: ubuntu-latest
-    needs: [generate-node-version-matrix, build]
+    needs: [ generate-node-version-matrix, build ]
     timeout-minutes: 20
     env:
       REVOCATION_SUITES: >-
-        core/integrationTests/security/ocsp-verification.test.ts
-        core/integrationTests/security/crl-verification.test.ts
-        core/integrationTests/security/subscription-revocation.test.ts
+        integrationTests/security/ocsp-verification.test.ts integrationTests/security/crl-verification.test.ts integrationTests/security/subscription-revocation.test.ts
     strategy:
       fail-fast: false
       matrix:
@@ -379,8 +367,6 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: 'recursive'
 
       - name: Setup Node.js ${{ matrix.node-version }}
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -408,7 +394,7 @@ jobs:
               exit 1
             fi
           done
-          for test_file in core/integrationTests/security/ocsp-verification.test.ts core/integrationTests/security/crl-verification.test.ts; do
+          for test_file in integrationTests/security/ocsp-verification.test.ts integrationTests/security/crl-verification.test.ts; do
             if ! grep -Fq 'on a resumed TLS session' "$test_file"; then
               echo "::error::'$test_file' lost its resumed-TLS-session cases — this job would run without the Node 26 revocation regression coverage."
               exit 1
@@ -418,7 +404,7 @@ jobs:
       - name: Run revocation suites
         env:
           HARPER_INTEGRATION_TEST_LOG_DIR: /tmp/harper-integration-test-logs
-        run: npm run test:integration -- $REVOCATION_SUITES
+        run: npm run pro:test:integration -- $REVOCATION_SUITES
 
       - name: Upload Harper server logs
         if: failure() || cancelled()
@@ -430,10 +416,10 @@ jobs:
           if-no-files-found: ignore
 
   run-replication-pool-regression:
-    name: Replication Worker Pool Regression (Node.js v${{ matrix.node-version }})
+    name: Pro Replication Worker Pool Regression (Node.js v${{ matrix.node-version }})
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    needs: [generate-node-version-matrix, build]
+    needs: [ generate-node-version-matrix, build ]
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -443,8 +429,6 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: 'recursive'
 
       - name: Setup Node.js ${{ matrix.node-version }}
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -470,14 +454,7 @@ jobs:
           HARPER_INTEGRATION_TEST_CONCURRENCY: '2'
           HARPER_CONFIG: '{"replication":{"threads":2}}'
         run: >-
-          npm run test:integration --
-          integrationTests/cluster/replicationWorkerPool.test.mjs
-          integrationTests/cluster/fullyConnectedReplication.test.mjs
-          integrationTests/cluster/recordLockCluster.test.mjs
-          integrationTests/cluster/recordLockDefaultHomes.test.mjs
-          integrationTests/cluster/cacheReplicationSource.test.mjs
-          integrationTests/cluster/isolatedApplicationReplication.test.mjs
-          integrationTests/cluster/staticSharding.test.mjs
+          npm run pro:test:integration -- pro/integrationTests/cluster/replicationWorkerPool.test.mjs pro/integrationTests/cluster/fullyConnectedReplication.test.mjs pro/integrationTests/cluster/recordLockCluster.test.mjs pro/integrationTests/cluster/recordLockDefaultHomes.test.mjs pro/integrationTests/cluster/cacheReplicationSource.test.mjs pro/integrationTests/cluster/isolatedApplicationReplication.test.mjs pro/integrationTests/cluster/staticSharding.test.mjs
 
       - name: Upload Harper server logs
         if: failure() || cancelled()
@@ -489,9 +466,9 @@ jobs:
           if-no-files-found: ignore
 
   run-cluster-tests:
-    name: Cluster Integration Tests ${{matrix.shard}}/6 (Node.js v${{ matrix.node-version }}${{ matrix.replication-threads != 0 && ', replication pool' || '' }})
+    name: Pro Cluster Integration Tests ${{matrix.shard}}/6 (Node.js v${{ matrix.node-version }}${{ matrix.replication-threads != 0 && ', replication pool' || '' }})
     runs-on: ubuntu-latest
-    needs: [generate-node-version-matrix, build]
+    needs: [ generate-node-version-matrix, build ]
     # 15 + 10: two sequential retry.sh calls (re2 rebuild, harperdb@4 install) can each
     # burn the full 30/60/90s backoff before succeeding on the last attempt.
     timeout-minutes: 25
@@ -501,14 +478,12 @@ jobs:
         node-version: ${{ fromJSON(needs.generate-node-version-matrix.outputs.node-versions) }}
         # Heavy tier: ~40 files each booting 2–4 Harper processes — more shards than
         # the non-cluster job to keep per-shard wall-clock and timeout headroom sane.
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [ 1, 2, 3, 4, 5, 6 ]
         replication-threads: ${{ fromJSON(needs.generate-node-version-matrix.outputs.replication-threads) }}
 
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: 'recursive'
 
       - name: Setup Node.js ${{ matrix.node-version }}
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -540,7 +515,7 @@ jobs:
 
       - name: Guard against empty cluster test glob
         env:
-          PATTERN: 'integrationTests/cluster/**/*.test.*s'
+          PATTERN: 'pro/integrationTests/cluster/**/*.test.*s'
         run: |
           count=$(node -e "console.log(require('node:fs').globSync(process.env.PATTERN).length)")
           echo "cluster test files matched: $count"
@@ -561,7 +536,7 @@ jobs:
           # startHarper's options.config (HARPER_SET_CONFIG > HARPER_CONFIG) or clears HARPER_CONFIG in env.
           HARPER_CONFIG: ${{ format('{{"replication":{{"threads":{0}}}}}', matrix.replication-threads) }}
         run: |
-          npm run test:integration:cluster -- --shard=${{ matrix.shard }}/6
+          npm run pro:test:integration:cluster -- --shard=${{ matrix.shard }}/6
 
       - name: Upload Harper server logs
         if: failure()

@@ -1,4 +1,4 @@
-name: Typecheck
+name: Pro Typecheck
 
 # Most of the eight test/build workflows don't run on every pull_request
 # (schedule- or workflow_dispatch-only), and the ones that do run a full test
@@ -18,24 +18,23 @@ on:
   pull_request:
   workflow_dispatch:
 
-# The typecheck step runs a PR-authored `package.json` script, and the repo's
-# default token is write-scoped.
+    # The typecheck step runs a PR-authored `package.json` script, and the repo's
+    # default token is write-scoped.
 permissions:
   contents: read
 
 jobs:
   typecheck:
+    name: Pro typecheck
     runs-on: ubuntu-latest
     steps:
       # tsconfig.json includes core/** and extends core/tsconfig.json, so the submodule must be present.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: 'recursive'
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version-file: .node-version
+          node-version-file: pro/.node-version
           package-manager-cache: false
       # Type-only check: no native postinstall output is read, so skip the scripts.
       # A registry blip must not red a required check.
       - run: .github/scripts/retry.sh "npm ci" -- npm ci --ignore-scripts
-      - run: npm run typecheck
+      - run: npm run pro:typecheck

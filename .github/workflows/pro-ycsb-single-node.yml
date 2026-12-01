@@ -1,4 +1,4 @@
-name: YCSB Single-Node
+name: Pro YCSB Single-Node
 
 # Single-node YCSB load test on ubuntu-latest (shared runner).
 # Runs on every PR and on manual dispatch for branch-vs-main comparisons.
@@ -35,15 +35,13 @@ permissions:
 
 jobs:
   ycsb-single-node:
-    name: YCSB single-node (Node.js v26)
+    name: Pro YCSB single-node (Node.js v26)
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
     steps:
       - name: Checkout (with core submodule)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: 'recursive'
 
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -55,10 +53,10 @@ jobs:
         run: npm ci
 
       - name: Build
-        run: npm run build
+        run: npm run pro:build
 
       - name: Verify build output
-        run: test -f dist/bin/harper.js || { echo "dist/bin/harper.js missing — build failed"; exit 1; }
+        run: test -f dist/pro/bin/harper.js || { echo "dist/pro/bin/harper.js missing — build failed"; exit 1; }
 
       # The YCSB script lives in core and resolves the Harper binary relative to
       # itself at core/dist/bin/harper.js. harper-pro's build compiles core into
@@ -66,13 +64,13 @@ jobs:
       # output rather than rebuilding core standalone.
       - name: Expose core build output for benchmark
         run: |
-          ln -sfn "$GITHUB_WORKSPACE/dist/core" core/dist
-          test -f core/dist/bin/harper.js || { echo "core/dist/bin/harper.js missing — core build output not found"; exit 1; }
+          ln -sfn "$GITHUB_WORKSPACE/dist" dist
+          test -f dist/bin/harper.js || { echo "dist/bin/harper.js missing — core build output not found"; exit 1; }
 
       # Discard any lockfile churn from npm install so the gh-pages checkout
       # that github-action-benchmark does below succeeds on a clean working tree.
       - name: Restore lockfile churn
-        run: git checkout -- package-lock.json core/package-lock.json || true
+        run: git checkout -- package-lock.json package-lock.json || true
 
       - name: Run YCSB load test
         # Pass inputs via env to prevent shell injection from free-form dispatch inputs.
@@ -81,17 +79,17 @@ jobs:
           SCALE: ${{ github.event_name == 'pull_request' && 'quick' || github.event.inputs.scale || 'standard' }}
           WORKLOADS: ${{ github.event.inputs.workloads || 'C,B,A,F,D,E' }}
         run: |
-          node core/benchmarks/ycsb/run-single-node.mts --scale="$SCALE" --workloads="$WORKLOADS"
+          node benchmarks/ycsb/run-single-node.mts --scale="$SCALE" --workloads="$WORKLOADS"
 
       - name: Convert results to benchmark format
-        run: node core/benchmarks/ycsb/to-benchmark-json.mts core/benchmarks/ycsb/results/ycsb-single-node-latest.json core/benchmarks/ycsb/bench-out
+        run: node benchmarks/ycsb/to-benchmark-json.mts benchmarks/ycsb/results/ycsb-single-node-latest.json benchmarks/ycsb/bench-out
 
       - name: Track throughput trend
         uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
         with:
           name: YCSB Throughput (single-node)
           tool: customBiggerIsBetter
-          output-file-path: core/benchmarks/ycsb/bench-out/throughput.json
+          output-file-path: benchmarks/ycsb/bench-out/throughput.json
           github-token: ${{ secrets.GITHUB_TOKEN }}
           auto-push: ${{ github.ref == 'refs/heads/main' }}
           comment-on-alert: true
@@ -104,7 +102,7 @@ jobs:
         with:
           name: YCSB Latency p99 (single-node)
           tool: customSmallerIsBetter
-          output-file-path: core/benchmarks/ycsb/bench-out/latency.json
+          output-file-path: benchmarks/ycsb/bench-out/latency.json
           github-token: ${{ secrets.GITHUB_TOKEN }}
           # The throughput step above already fetched gh-pages into a local ref in
           # this same job/workspace. A second fetch of the same ref fails with a
@@ -121,6 +119,6 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ycsb-single-node-results
-          path: core/benchmarks/ycsb/results/*.json
+          path: benchmarks/ycsb/results/*.json
           retention-days: 90
           if-no-files-found: warn

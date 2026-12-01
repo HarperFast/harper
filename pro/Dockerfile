@@ -18,7 +18,7 @@ WORKDIR /usr/src/harper-pro
 
 COPY . .
 
-RUN env NO_USE_GIT=true npm run package
+RUN env NO_USE_GIT=true npm run pro:package
 
 FROM ${RUN_IMAGE} AS run
 
@@ -68,8 +68,8 @@ RUN <<-EOF
   chown harperdb:harperdb /home/harperdb/harper
 EOF
 RUN --mount=type=bind,from=build,source=/usr/src/harper-pro,target=/tmp/harper-pro-source \
-  node /tmp/harper-pro-source/core/build-tools/bundleDependencies.ts installed \
-    "$NPM_CONFIG_PREFIX/lib/node_modules/@harperfast/harper-pro" /tmp/harper-pro-source/package-lock.json
+  node /tmp/harper-pro-source/build-tools/bundleDependencies.ts installed \
+    "$NPM_CONFIG_PREFIX/lib/node_modules/@harperfast/harper-pro" /tmp/harper-pro-source/node_modules/.cache/harper-pro-package-lock.json
 
 # uWS is opt-in for npm consumers but remains bundled in official images.
 COPY --from=build --chown=harperdb:harperdb /usr/src/harper-pro/node_modules/uWebSockets.js /home/harperdb/.npm-global/lib/node_modules/@harperfast/harper-pro/node_modules/uWebSockets.js/
@@ -83,7 +83,7 @@ COPY --from=build --chown=harperdb:harperdb /usr/src/harper-pro/node_modules/uWe
 #    Node-API builds load instead
 #  - fail the build if any raw-V8-ABI binary that could load here remains
 # No-op on the standard base (the artifacts directory doesn't exist there).
-COPY --from=build /usr/src/harper-pro/build-tools/check-native-abi-pointer-compression.js /usr/local/share/
+COPY --from=build /usr/src/harper-pro/pro/build-tools/check-native-abi-pointer-compression.js /usr/local/share/
 RUN <<-EOF
   set -e
   uws_pc=/usr/local/share/uws-pointer-compression
