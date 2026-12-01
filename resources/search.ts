@@ -3528,7 +3528,7 @@ function toSortEntry(sort) {
 }
 
 class Query {
-	// Importing RequestTarget here would close an initialization cycle.
+	// Use the shared symbol without reading RequestTarget during cyclic initialization.
 	[Symbol.for('harper.cloneQuery')]() {
 		return new Query();
 	}
