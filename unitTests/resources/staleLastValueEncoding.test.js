@@ -3,6 +3,7 @@ const assert = require('assert');
 const RecordEncoderMod = require('#src/resources/RecordEncoder');
 const { RecordEncoder, recordUpdater, setNextEncoding, clearNextEncoding } = RecordEncoderMod;
 const { Encoder } = require('../packageBindings.mts').packageBindings('msgpackr');
+const { getThisNodeName } = require('#src/server/nodeName');
 
 function sharedStore() {
 	let buf;
@@ -44,7 +45,11 @@ describe('lastValueEncoding stale-state reset (harper#1309)', () => {
 		// With the fix, lastValueEncoding is reset before the function body runs — no encode occurs
 		// (record is undefined), so the reset is permanent for this call.
 		const mockStore = { put: () => undefined, rootStore: null };
-		const updater = recordUpdater(mockStore, /* tableId */ 1, /* auditStore */ null);
+		// an unaudited write still asks the node-id mapping which id this node's rows carry
+		const mockAuditStore = {
+			getBinary: () => new Encoder().encode({ remoteNameToId: { [getThisNodeName()]: 0 } }),
+		};
+		const updater = recordUpdater(mockStore, /* tableId */ 1, mockAuditStore);
 		updater(
 			'test-key', // id
 			undefined, // record — triggers the no-encode path

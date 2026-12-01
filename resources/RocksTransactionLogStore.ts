@@ -116,9 +116,14 @@ export class RocksTransactionLogStore extends EventEmitter {
 		const log =
 			options.nodeId === undefined
 				? this.log
-				: options.nodeId === getThisNodeId(this)
-					? (this.logById(options.nodeId) ?? this.log)
-					: this.logForOrigin(options.nodeId, options.viaNodeId !== undefined && options.viaNodeId !== options.nodeId);
+				: (this.logById(options.nodeId) ??
+					// an unmapped log is this node's own unless the id names another node
+					(options.nodeId === getThisNodeId(this)
+						? this.log
+						: this.logForOrigin(
+								options.nodeId,
+								options.viaNodeId !== undefined && options.viaNodeId !== options.nodeId
+							)));
 		// An unreserved writer could append below an advertised floor, which nothing can repair.
 		if (log === this.log && !isReservedForLocalAppend(options.transaction))
 			throw new Error(
