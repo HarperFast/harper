@@ -865,8 +865,8 @@ export class VariableNamesAnotherCluster extends Error {
 	statusCode = 400;
 }
 
-// A GitHub-hosted runner carries only its image label. Any other selector, or an image added after this list, reads as
-// unknown: env names are then read both ways.
+// A GitHub-hosted runner carries only its image label (docs.github.com/actions/reference/runners/github-hosted-runners).
+// Any other selector, or an image added after this list, reads as unknown: env names are then read both ways.
 const WINDOWS_IMAGES = new Set(['windows-latest', 'windows-2022', 'windows-2025', 'windows-11-arm']);
 const LINUX_OR_MACOS_IMAGES = new Set([
 	'ubuntu-latest',
@@ -880,9 +880,6 @@ const LINUX_OR_MACOS_IMAGES = new Set([
 	'macos-latest',
 	'macos-latest-large',
 	'macos-latest-xlarge',
-	'macos-14',
-	'macos-14-large',
-	'macos-14-xlarge',
 	'macos-15',
 	'macos-15-large',
 	'macos-15-xlarge',
@@ -920,7 +917,8 @@ const isDeployAction = (step: any) =>
 export function passesTargetToDeployAction(content: string, name: string): boolean | undefined {
 	const { workflow } = parseWorkflow(content);
 	const variable = new RegExp(String.raw`^\s*vars\s*(?:\.\s*${name}|\[\s*(['"])${name}\1\s*\])\s*$`, 'i');
-	const mentionsVariable = new RegExp(String.raw`\$\{\{(?:(?!\}\})[\s\S])*?\b${name}\b`, 'i');
+	// A computed target that reads the variable, or an env entry that may hold it.
+	const mayReadVariable = new RegExp(String.raw`\$\{\{(?:(?!\}\})[\s\S])*?(?:\b${name}\b|\benv\s*[.[])`, 'i');
 	const envEntry = /^\s*env\s*(?:\.\s*([A-Za-z_][\w-]*)|\[\s*(['"])([^'"]+)\2\s*\])\s*$/i;
 	const passes = (
 		value: unknown,
@@ -931,12 +929,12 @@ export function passesTargetToDeployAction(content: string, name: string): boole
 		ownScope = true
 	): boolean | undefined => {
 		const whole = typeof value === 'string' ? /^\s*\$\{\{([\s\S]*?)\}\}\s*$/.exec(value)?.[1] : undefined;
-		if (whole === undefined) return typeof value === 'string' && mentionsVariable.test(value) ? undefined : false;
+		if (whole === undefined) return typeof value === 'string' && mayReadVariable.test(value) ? undefined : false;
 		const expression = withoutEnclosingParentheses(whole);
 		if (variable.test(expression)) return true;
 		const entry = envEntry.exec(expression);
 		const entryName = entry?.[1] ?? entry?.[3];
-		if (!entryName) return mentionsVariable.test(value as string) ? undefined : false;
+		if (!entryName) return mayReadVariable.test(value as string) ? undefined : false;
 		if (depth >= 3) return false;
 		// An entry reads the environment it inherits: a step's from its job's and the workflow's, and so on out.
 		for (const [index, env] of scopes.entries()) {
@@ -946,7 +944,6 @@ export function passesTargetToDeployAction(content: string, name: string): boole
 			if ((index > 0 || !ownScope) && !inheritedHolds) return undefined;
 			return passes(env[key], scopes.slice(index + 1), depth + 1, keyOf, inheritedHolds, false);
 		}
-		// Something running first could write the entry through GITHUB_ENV.
 		return inheritedHolds ? false : undefined;
 	};
 	let verdict: boolean | undefined = false;
@@ -1007,8 +1004,8 @@ export function deployActionUse(
 ): string | undefined {
 	if (passes === undefined) {
 		notes.push(
-			`Not verified from ${workflow}: whether HarperFast/deploy-action's target there is ${name}, since a step or ` +
-				"action before it may rewrite the env entry it reads, or the runner's OS decides which entry that is."
+			`Not verified from ${workflow}: whether HarperFast/deploy-action's target there is ${name}. Setup reads only a ` +
+				`target of \${{ vars.${name} }}, or an env entry holding it that nothing can rewrite or read in another case.`
 		);
 	}
 	if (passes !== true) return undefined;
