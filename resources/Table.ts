@@ -15767,7 +15767,7 @@ export function makeTable(options): TableResourceClass {
 								auditRecord
 							);
 							// An unversioned source moves the row's version, which full-text hits are matched on, even for an
-							// equal value. A 304 keeps the version, so it is marked only when a model hook ran or a field changed.
+							// equal value; a 304 keeps the version.
 							if (
 								isRocksDB &&
 								!writeAudit &&

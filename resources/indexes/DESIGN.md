@@ -334,9 +334,9 @@ invalidated entry yields `absent`, which is sound only because every row change 
 fact: an audit entry, or the local-only `evict` marker that `stageDerivedIndexRevisit()` stages into
 the same RocksDB transaction for tables with a registered derived index
 (`hasDerivedIndexRegistration`). `Table.evict()`, `createEvictionBatcher().stageInto()` and a
-`getFromSource()` fill with no audit entry stage it, unless it stored the row unchanged. The marker
-is `LOCAL_ONLY`, a no-op in boot replay, filtered from customer history and subscriptions, and
-rejected by replication. `message`, `publish` and structure entries advance progress without becoming
+`getFromSource` fill with no audit entry stage it, unless a hook-free 304 stored it unchanged.
+The marker is `LOCAL_ONLY`, a no-op in boot replay, filtered from customer history and
+subscriptions, and rejected by replication. `message`, `publish` and structure entries advance progress without becoming
 documents; a `reload` marker (replica base copy) condemns the generation because its rows have no
 per-record entries. A projection that throws a 4xx `ClientError` yields
 `{ kind: 'unindexable', reason: '<class> (<status>)' }` — the backend removes any entry and counts
