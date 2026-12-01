@@ -7,11 +7,11 @@ import { cliOperations, transportContext } from './cliOperations.ts';
 import {
 	assertGithubVariableSettable,
 	checkPreviewWorkflowFile,
+	deployActionUse,
 	rawStringArg,
 	readCheckoutWorkflow,
 	resolveGithubRepository,
 	resolveSetupTarget,
-	LOOPBACK_HOST,
 	passesTargetToDeployAction,
 	setupGithubVariable,
 	VariableNamesAnotherCluster,
@@ -190,18 +190,15 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 				})));
 	}
 	// The starter passes HARPER_PREVIEW_TARGET to deploy-action, whose target rules are narrower than the CLI's.
-	const passesToDeployAction =
+	const deployAction = deployActionUse(
 		writeWorkflow ||
-		(checkout?.content !== undefined && passesTargetToDeployAction(checkout.content, PREVIEW_TARGET_VARIABLE));
-	const target = new URL(audience);
-	if (passesToDeployAction && target.protocol === 'http:' && !LOOPBACK_HOST.test(target.hostname)) {
-		throw usageError(
-			`${writeWorkflow ? `The starter ${workflow}` : workflow} runs HarperFast/deploy-action, which refuses an http:// ` +
-				`target other than a loopback address, so it could never reach ${audience}. Set up previews against the ` +
-				`cluster's https:// URL, or ${writeWorkflow ? 'write your own workflow' : `change ${workflow}`}. Nothing was changed.`
-		);
-	}
-	const deployAction = passesToDeployAction ? `${workflow} passes it to HarperFast/deploy-action` : undefined;
+			(checkout?.content !== undefined && passesTargetToDeployAction(checkout.content, PREVIEW_TARGET_VARIABLE)),
+		audience,
+		workflow,
+		PREVIEW_TARGET_VARIABLE,
+		notes,
+		writeWorkflow
+	);
 	if ((!checkout || (checkout.content === undefined && !writeWorkflow)) && args.allow_unverified !== true) {
 		throw usageError(
 			`Setup could not check ${workflow} ${checkout ? 'because it is not in this checkout' : `from a checkout of ${repository.fullName}`}, ` +
