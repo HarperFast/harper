@@ -375,18 +375,5 @@ describe('Source revalidation of a table with a derived index', function () {
 			assert.ok(entry.version > before.version);
 			await found('gammaword', ['same']);
 		});
-
-		it('finds nothing for a record the source no longer has', async () => {
-			source.answers.set('removed', { record: { title: 'deltaword' } });
-			await fill(Article, 'removed');
-			await found('deltaword', ['removed']);
-			await Article.put('removed', { id: 'removed', title: 'deltaword' }, { expiresAt: Date.now() + EXPIRED });
-			await Article.put('removed-sentinel', { title: 'sentinelremoved' });
-			await found('sentinelremoved', ['removed-sentinel']);
-			source.answers.set('removed', {});
-			const entry = await fill(Article, 'removed');
-			assert.strictEqual(entry.value, null);
-			await found('deltaword', []);
-		});
 	});
 });

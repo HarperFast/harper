@@ -1,7 +1,4 @@
-/**
- * The restart is graceful, so it does not prove recovery from a crash, and its case reads what the earlier
- * cases stored.
- */
+/** The restart is graceful, so it does not prove recovery from a crash. */
 import { suite, test, before, after } from 'node:test';
 import assert from 'node:assert';
 import { resolve } from 'node:path';
@@ -132,7 +129,12 @@ suite('sourcedFrom revalidation of a table with derived indexes', { skip: skipSu
 		await teardownHarper(ctx);
 	});
 
-	test('indexes the value an expired record revalidates to', { timeout: 120_000 }, async () => {
+	// each case runs once, so the restart case seeds whatever was not run before it
+	const once = (run: () => Promise<void>) => {
+		let done: Promise<void>;
+		return () => (done ??= run());
+	};
+	const changedValue = once(async () => {
 		const before = await cachedThenExpired('changed', 'alphaword');
 		await setOrigin({ id: 'changed', text: 'betaword', vector: EAST, keepFor: HOUR });
 		assert.strictEqual((await ok('/Passage/changed')).text, 'betaword');
@@ -142,8 +144,7 @@ suite('sourcedFrom revalidation of a table with derived indexes', { skip: skipSu
 		await vectorIndexCurrent('changed');
 		assert.notStrictEqual((await stored('changed')).vectorMapping.signature, before.vectorMapping.signature);
 	});
-
-	test('keeps a record revalidated to the same value searchable', { timeout: 120_000 }, async () => {
+	const sameValue = once(async () => {
 		const before = await cachedThenExpired('same', 'gammaword');
 		await setOrigin({ id: 'same', text: 'gammaword', vector: NORTH, keepFor: HOUR });
 		assert.strictEqual((await ok('/Passage/same')).text, 'gammaword');
@@ -151,8 +152,7 @@ suite('sourcedFrom revalidation of a table with derived indexes', { skip: skipSu
 		await found('gammaword', ['same']);
 		await vectorIndexCurrent('same');
 	});
-
-	test('drops the entries of a record the source no longer has', { timeout: 120_000 }, async () => {
+	const removedRecord = once(async () => {
 		const before = await cachedThenExpired('removed', 'deltaword');
 		await setOrigin({ id: 'removed' });
 		assert.strictEqual((await request('/Passage/removed')).status, 404);
@@ -162,7 +162,14 @@ suite('sourcedFrom revalidation of a table with derived indexes', { skip: skipSu
 		await vectorIndexCurrent('removed');
 	});
 
-	test('holds all of it after a restart', { timeout: 180_000 }, async () => {
+	test('indexes the value an expired record revalidates to', { timeout: 120_000 }, changedValue);
+	test('keeps a record revalidated to the same value searchable', { timeout: 120_000 }, sameValue);
+	test('drops the entries of a record the source no longer has', { timeout: 120_000 }, removedRecord);
+
+	test('holds all of it after a restart', { timeout: 300_000 }, async () => {
+		await changedValue();
+		await sameValue();
+		await removedRecord();
 		const changed = await stored('changed');
 		await killHarper(ctx);
 		await startHarper(ctx, OPTIONS);
