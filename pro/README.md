@@ -71,6 +71,10 @@ Harper will prompt you for configuration options during install, and then automa
 
 There are also `latest-X.Y` and `next-X.Y` dist-tags, but a line only gets one once a newer line has taken over _and_ that older line publishes again — so `@latest-5.2` fails with `notarget` between 5.3 shipping and the next 5.2 release. `next` tracks the newest prerelease. A release older than every tag it could move publishes under a temporary tag that is removed immediately, so it is reachable only by exact version.
 
+### Upgrading
+
+Stop Harper before replacing the package: `harper stop`, `npm install -g --allow-scripts=re2 @harperfast/harper-pro`, then `harper start`. An upgrade from a release whose package still has a `dist/core/` directory moves files inside the package, so a node still running the earlier release cannot restart itself onto the new one: the `restart` operation then logs `Cannot find module '…/dist/core/…'` and the node exits. Start it again with `harper start` (after `harper stop` if any of its processes remain); it comes up on the new release.
+
 ## Contributing
 
 Harper Pro does not accept external contributions. To contribute to the open-source core, see the [Harper contributing guide](https://github.com/HarperFast/harper/blob/main/CONTRIBUTING.md).
