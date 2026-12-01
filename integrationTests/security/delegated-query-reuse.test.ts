@@ -206,7 +206,7 @@ suite('Delegated reads reusing one query object', (ctx: ContextWithHarper) => {
 	});
 
 	test('REST forwarding a property path to a broader principal preserves its shape and fields', async () => {
-		const { body } = await rest('/ForwardedBroader/e1/department', basic(RESTRICTED));
+		const { body } = await rest('/ForwardedBroader/e1.department', basic(RESTRICTED));
 		assert.deepStrictEqual(body, NARROW_DEPARTMENT);
 	});
 
