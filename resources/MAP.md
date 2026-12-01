@@ -8,7 +8,7 @@ Where things are in `resources/`. The rules live in [DESIGN.md](DESIGN.md): read
 - `Table.ts` — `makeTable()` builds each table's `TableResource` class: reads, writes, search, subscribe, validation, residency
 - `DatabaseTransaction.ts`, `LMDBTransaction.ts` — engine transactions: staging, commit and retry, the timeout monitor, read snapshots
 - `transaction.ts` — `transaction()` scopes and `contextStorage`
-- `databases.ts` — catalog loading, `table()`/`declareTable`, index backfill, database close and drop
+- `databases.ts` — catalog, table declarations, index backfill, close/drop, `prepareLmdbCompaction`
 - `RecordEncoder.ts`, `asBinary.ts` — record metadata encoding, `entryMap`, `RecordObject`
 - `PrimaryRocksDatabase.ts`, `RocksIndexStore.ts` — RocksDB primary and index stores
 - `RocksTransactionLogStore.ts`, `auditStore.ts` — per-origin transaction logs; audit records, audit floor, per-log purge bounds, database generation

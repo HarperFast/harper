@@ -32,6 +32,7 @@ import {
 	readFileSync,
 	readdirSync,
 	realpathSync,
+	statSync,
 	unlinkSync,
 } from 'node:fs';
 import { rm } from 'node:fs/promises';
@@ -3974,6 +3975,22 @@ export async function closeDatabase(
 ): Promise<boolean> {
 	if (!databases[databaseName]) return false;
 	return closeDatabaseGraph(databaseName, collectDatabaseGraph(databaseName), requireClosed);
+}
+
+export function prepareLmdbCompaction(
+	databaseName: string,
+	rootStore: LMDBRootDatabase
+): (() => Promise<boolean>) | undefined {
+	const graph = collectDatabaseGraph(databaseName);
+	if (graph.rootStores.size !== 1 || !graph.rootStores.has(rootStore) || databaseUsesRootStore('system', rootStore))
+		return;
+	const { dev, ino } = statSync(rootStore.path, { bigint: true });
+	for (const otherRoot of lmdbDatabaseEnvs.values()) {
+		if (otherRoot === rootStore) continue;
+		const other = statSync(otherRoot.path, { bigint: true, throwIfNoEntry: false });
+		if (other?.dev === dev && other.ino === ino) return;
+	}
+	return () => closeDatabaseGraph(databaseName, graph, true);
 }
 
 /**
