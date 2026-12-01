@@ -1,9 +1,9 @@
 /**
  * restore_backup from a get_backup archive, driven through the CLI against a built server: `harper
  * get_backup` downloads the archive, and `harper restore_backup file=` uploads it, online, into a
- * database that does not exist yet, at the next startup, and with Harper stopped. Harper runs with
- * HARPER_EXIT_ON_RESTART, so the restart an on_restart restore requests exits the process, and the test
- * starts it again on the same data directory.
+ * database that does not exist yet, at the next startup, and with Harper stopped, the system database
+ * included. Harper runs with HARPER_EXIT_ON_RESTART, so the restart an on_restart restore requests exits
+ * the process, and the test starts it again on the same data directory.
  */
 import { suite, test, before, after } from 'node:test';
 import { deepStrictEqual, match, notDeepStrictEqual, ok, strictEqual } from 'node:assert';
@@ -354,6 +354,37 @@ suite('restore_backup restores a get_backup archive (harper#2639)', { skip: skip
 			return r.status === 200 && !r.body.missing ? r.body : undefined;
 		});
 		deepStrictEqual(after, archived);
+		await stagingRemoved();
+	});
+
+	test('offline: restores the system database from an archive', async () => {
+		const systemArchive = join(scratch, 'system.tar.gz');
+		const downloaded = await cli(['get_backup', 'database=system', `out=${systemArchive}`]);
+		strictEqual(downloaded.exit, 0, downloaded.out);
+		const roles = async () => {
+			const r = await op({ operation: 'list_roles' });
+			strictEqual(r.status, 200, r.text);
+			return r.body.map((role: any) => role.role);
+		};
+		const added = await op({ operation: 'add_role', role: 'added_after_archive', permission: { super_user: false } });
+		strictEqual(added.status, 200, added.text);
+		ok((await roles()).includes('added_after_archive'), 'precondition: the live system database differs');
+		const data = await blobs(DATABASE, { action: 'snapshot' });
+
+		await killHarper(ctx);
+		const restored = await cli(['restore_backup', 'database=system', `file=${systemArchive}`], { online: false });
+		strictEqual(restored.exit, 0, restored.out);
+		match(restored.out, /database: system/);
+		match(restored.out, /restored_to:/);
+		await startHarper(ctx, OPTIONS);
+
+		// the admin login in the archive still authenticates, and the role added after it is gone
+		ok(!(await roles()).includes('added_after_archive'), 'the system database is the archive');
+		const after = await until('the component route after the start', async () => {
+			const r = await post(`${ctx.harper.httpURL}/ArchiveRestoreBlobs/`, { database: DATABASE, action: 'snapshot' });
+			return r.status === 200 && !r.body.missing ? r.body : undefined;
+		});
+		deepStrictEqual(after, data, 'other databases are untouched');
 		await stagingRemoved();
 	});
 });

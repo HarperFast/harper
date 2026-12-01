@@ -5,7 +5,7 @@ testUtils.preTestPrep();
 
 const assert = require('node:assert');
 const { ClientError } = require('#src/utility/errors/hdbError');
-const { randomBytes, randomUUID } = require('node:crypto');
+const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const {
 	existsSync,
 	mkdtempSync,
@@ -162,9 +162,9 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 		return records;
 	}
 
-	async function archiveOf(Items, name, { excludeBlobs = false } = {}) {
+	async function archiveOf(Items, name, { excludeBlobs = false, gzip = true } = {}) {
 		const chunks = [];
-		for await (const chunk of createBackupStream(Items.primaryStore.rootStore, name, true, excludeBlobs))
+		for await (const chunk of createBackupStream(Items.primaryStore.rootStore, name, gzip, excludeBlobs))
 			chunks.push(chunk);
 		return Buffer.concat(chunks);
 	}
@@ -199,7 +199,7 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 	 * A database with an index and a file-backed blob, archived with get_backup, then changed so the live
 	 * state differs from the archive in every record.
 	 */
-	async function seededDatabase() {
+	async function seededDatabase({ gzip = true } = {}) {
 		const name = `restore_archive_${process.pid}_${++sequence}`;
 		databases.push(name);
 		const Items = table(definition(name));
@@ -208,7 +208,7 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 		await Items.primaryStore.rootStore.flush();
 		await Items.indices.label.flush?.();
 		const archived = await snapshot(Items);
-		const archive = await archiveOf(Items, name);
+		const archive = await archiveOf(Items, name, { gzip });
 		await putWithBlob(Items, 'a', 'live', randomBytes(BLOB_BYTES));
 		await Items.delete('only-in-archive');
 		await Items.put({ id: 'only-live', label: 'live' });
@@ -382,6 +382,25 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			await uploadAndRun(name, fixture.archive);
 			assert.deepStrictEqual(await snapshot(loadedItems(name)), fixture.archived);
 			assert.deepStrictEqual(stagingLeft(name), []);
+		});
+
+		it('restores an archive whose bytes match the sha256 the request pinned', async function () {
+			const fixture = await seededDatabase();
+			const sha256 = createHash('sha256').update(fixture.archive).digest('hex');
+			const outcome = await uploadAndRun(fixture.name, fixture.archive, { sha256 });
+			assert.strictEqual(outcome.response.archive_sha256, sha256);
+			assert.strictEqual(outcome.result.archive_sha256, sha256);
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.archived);
+			assert.deepStrictEqual(stagingLeft(fixture.name), []);
+		});
+
+		it('restores a plain tar, as get_backup gzip=false writes it, blobs included', async function () {
+			const fixture = await seededDatabase({ gzip: false });
+			assert.notDeepStrictEqual(fixture.archive.subarray(0, 2), Buffer.from([0x1f, 0x8b]), 'precondition: not gzipped');
+			const outcome = await uploadAndRun(fixture.name, fixture.archive);
+			assert.strictEqual(outcome.result.blob_integrity, 'verified');
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.archived);
+			assert.deepStrictEqual(stagingLeft(fixture.name), []);
 		});
 
 		it('leaves the database serving and unchanged, and no staging, when the archive is corrupt', async function () {
