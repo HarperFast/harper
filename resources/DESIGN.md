@@ -25,6 +25,7 @@ Declarations compile to `fullTextIndexes`, never `attributes` (no stored value).
 - A replicated publish is skipped only on its logged entry (`isMessageLogged`), at or below the record's version, with abort markers on; in history older than the process only a record vouches for it (`replicatedPublishRedelivery.test.js`).
 - **A record's version never moves back**: a message older than it keeps the version and refs its entry, which history walks reach by `isLateEntry` (`latePublishVersionRegression.test.js`).
 - `FULL_WRITE_HEAD`: the head replaced the record and is unchanged since; any other write clears it (`fullWriteHead.test.js`).
+- `NULL_RECORD`: the stored record is null, in the metadata word for fixed-offset readers (a compaction filter). Only the encode hook sets or clears it and decode hides it; it does not mean removable, and older rows lack it (`nullRecordFlag.test.js`).
 - Named-log misses never fall back to `local`; `local` reads filter by `nodeId` (`auditLog.test.js`).
 - Equal versions tie only within an origin, else node name orders (`precedesAudited`, `equalVersionOriginOrder.test.js`).
 - Replay transactions end at `endTxn` or a log/key change, never key alone (`replayCommitBoundaries.test.js`).
@@ -179,7 +180,7 @@ The native estimator can undercount (`getRecordCountCallerImpact.test.js`); only
 
 ## Auto-increment id ranges are claimed by compare-and-replace
 
-`replaceIdAllocation` writes only if the stored range is unchanged. **Compare the value, never `entry.version`**: the record has none, so a version check always passes (`idAllocation.test.js`).
+`replaceIdAllocation` writes only if the stored range is unchanged. **Compare the value, never `entry.version`**: a range stored before #1762 has none, so a version check always passes. On RocksDB the range is written with the record header, since a header-less value starting with structure id `0x42` reads as one (#1762), and `LOCAL_ONLY`, since it is this node's alone. `readIdAllocation` reads such a legacy value with `noMetadata`, decodes below record promotion (where a resolver named `start` or `end` would answer for a bound), and reads through the compare's transaction, never the record cache. **`maxSafeId` never passes a stored end, and an extension proposes from the live counter, not the id that queued it**: a bound or proposal past what is stored lets a restart reissue ids (#3420; an LMDB synchronous extension still sets it inside the outer transaction). An extension takes another writer's end only from a range starting at or below the counter it read, capped below the first key its scan found, or from a range the counter has since moved into (a sibling's relocation); a compare loser takes the winner's end unchecked (#3022). A missing range (after `clear()`, or undecodable bytes) is stored again from the live counter, so its end passes every bound proposed from a lower counter (the counter moves down only at a relocation, #3022); and a thread whose first id finds the process's counter already live takes a stored end only if it covers that counter (`idAllocation.test.js`). **The synchronous extension checks the id it issues, and issues another while that one is stored**: its scan starts at the live counter, past that id, and a hard kill can lose the newest range end while the transaction log replays the rows under it (#4606), so a restart's first id can be a stored row that `create()`'s no-id branch would replace (#4609; an existence check at commit is #1745).
 
 ## Replicated apply failure listeners
 
@@ -267,6 +268,8 @@ Tables share logs and purges delete whole files, so a table-scoped purge is 400 
 
 Replay reads bases with `uncachedRead`: cached WeakRefs kept the backlog alive (#2950). Its guards prove neither durability nor peer completeness: copy and verify before re-cloning (#2951).
 
+Replay starts at the recorded flush position, which can trail the store, so it re-delivers writes rows already hold. Re-applying one at its own version sets `VERSION_REUSED` (full-text search then drops the row) and folds an `add` twice. The replayed entry is in the log either way, so a log lookup proves nothing (`isReDeliveredDuplicate`); `replayRowHolds` takes proof from the committed row only: its refs, its head's log key (a version is one only when no ref names another head), or its predecessors' keys and refs reaching the write's key from its origin. An edge recorded without an origin resolves, above the audit floor, to the one origin's entry at that key with the version the successor recorded (`originLessEntry`); two origins there decline it. A row without refs proves the replayed write at its own key and version: live apply discards a peer's update or relocate at that identity unlogged, a `local` key is never a caller's value (`reserveLocalKey`), and a delete or invalidate also needs the row to show how its transaction ended. A predecessor present only as a base copy has no entry, so a lost write at its key and version is taken as held ([harper#4658](https://github.com/HarperFast/harper/issues/4658)). The store holds a transaction whole, and its column families flush together (rocksdb-js `atomic_flush`), so a held row's index entries are held too; once a frame's write to a record re-applies, its later writes to that record do, and a full put or delete fills an owner stub its own frame did not leave. Without proof, or past the depth cap, the write applies as before (`replayHeldWrites.test.js`).
+
 ## Query-plan range estimation blends statistical estimates by confidence
 
 - **The estimated range is the executed range**: `getRange` and `estimateCount` share `translateIndexBounds` (`searchBooleanFalseIndex.test.js`).
@@ -297,6 +300,8 @@ A read transaction belongs to one database, so a related read uses the related t
 ## Closing an LMDB database closes its environment, never its dbis
 
 Closing a dbi after its environment is a use-after-free, so `closeDatabase` closes only the root, once; only `closed` counts (`lmdbCloseCompletion.test.js`). lmdb-js double-frees on a failed open: **every `.mdb` under the storage paths must be LMDB** (#2669).
+
+Startup compaction closes and unregisters the source graph before replacing the LMDB file. `prepareLmdbCompaction` requires a single root outside `system` and checks that no other registered root opens the same inode. The catalog reload then opens new stores and table classes without disturbing other roots.
 
 ## A root whose handles are closing is never handed out
 

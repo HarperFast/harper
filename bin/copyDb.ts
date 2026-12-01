@@ -4,6 +4,7 @@ import {
 	getDatabases,
 	getDefaultCompression,
 	resetDatabases,
+	prepareLmdbCompaction,
 	getRocksCompression,
 	isPrimaryCatalogRow,
 	toRocksCompression,
@@ -14,6 +15,8 @@ import _typestrip_fs_extra from 'fs-extra';
 const { move, remove } = _typestrip_fs_extra;
 import { existsSync, mkdirSync } from 'node:fs';
 import { rename, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { get } from '../utility/environment/environmentManager.ts';
 import OpenEnvironmentObject from '../utility/lmdb/OpenEnvironmentObject.ts';
 import { OpenDBIObject } from '../utility/lmdb/OpenDBIObject.ts';
@@ -21,8 +24,7 @@ import { INTERNAL_DBIS_NAME, AUDIT_STORE_NAME } from '../utility/lmdb/terms.ts';
 import { CONFIG_PARAMS, DATABASES_DIR_NAME, MIGRATING_DIR_SUFFIX } from '../utility/hdbTerms.ts';
 import { AUDIT_STORE_OPTIONS, auditRetention, stampDatabaseGeneration } from '../resources/auditStore.ts';
 import { blobsReadmeContent, copyBlobRootsByIndex } from '../dataLayer/blobBackup.ts';
-import { describeSchema } from '../dataLayer/schemaDescribe.ts';
-import { updateConfigValue } from '../config/configUtils.ts';
+import { updateConfigObject, updateConfigValue } from '../config/configUtils.ts';
 import * as hdbLogger from '../utility/logging/harper_logger.ts';
 import { RocksDatabase, type RocksDatabaseOptions } from '@harperfast/rocksdb-js';
 import { RocksIndexStore } from '../resources/RocksIndexStore.ts';
@@ -48,11 +50,29 @@ export async function compactOnStart() {
 
 	// Create compact copy and backup
 	const rootPath = get(CONFIG_PARAMS.ROOTPATH);
-	const compactedDb = new Map();
+	const compactedDb = new Map<
+		string,
+		{
+			dbPath: string;
+			copyDest: string;
+			backupDest: string;
+			recordCount: number | undefined;
+			copyCreated: boolean;
+			backedUp: boolean;
+		}
+	>();
 	const databases = getDatabases();
 
-	updateConfigValue(CONFIG_PARAMS.STORAGE_COMPACTONSTART, false); // don't run this again, and update it before starting so that it fails we don't just keep retrying over and over
+	try {
+		// Consume the saved request before attempting compaction so a boot retry does not repeat it.
+		updateConfigValue(CONFIG_PARAMS.STORAGE_COMPACTONSTART, false);
+		updateConfigObject(CONFIG_PARAMS.STORAGE_COMPACTONSTART, false);
+	} catch (error) {
+		hdbLogger.warn('Skipping compaction because the startup flag could not be cleared', error);
+		return;
+	}
 
+	let sourceCloseFailed = false;
 	try {
 		for (const databaseName in databases) {
 			if (databaseName === 'system') continue;
@@ -76,9 +96,17 @@ export async function compactOnStart() {
 				console.warn(message);
 				continue;
 			}
-			const dbPath = [...rootStores][0].path;
+			const [rootStore] = rootStores;
+			const closeSource = prepareLmdbCompaction(databaseName, rootStore);
+			if (!closeSource) {
+				const message = `Skipping compaction of database ${databaseName}: its storage is shared with the system database or other database handles`;
+				hdbLogger.warn(message);
+				console.warn(message);
+				continue;
+			}
+			const dbPath = rootStore.path;
 
-			const backupDest = join(rootPath, 'backup', databaseName + '.mdb');
+			const backupDest = join(rootPath, 'backup', `${databaseName}-unverified-compaction-${randomUUID()}.mdb`);
 			const copyDest = join(rootPath, DATABASES_DIR_NAME, databaseName + '-copy.mdb');
 			if (existsSync(copyDest)) {
 				const message = `Skipping compaction of database ${databaseName}: ${copyDest} already exists; inspect and rename or remove it, then re-enable '${CONFIG_PARAMS.STORAGE_COMPACTONSTART}' before retrying (this run already disabled it)`;
@@ -86,100 +114,114 @@ export async function compactOnStart() {
 				console.warn(message);
 				continue;
 			}
-			let recordCount = 0;
-			try {
-				recordCount = await getTotalDBRecordCount(databaseName);
-				console.log('Database', databaseName, 'before compact has a total record count of', recordCount);
-			} catch (error) {
-				hdbLogger.error('Error getting record count for database', databaseName, error);
-				console.error('Error getting record count for database', databaseName, error);
-			}
+			const recordCount = await getTotalDBRecordCount(databaseName);
+			console.log('Database', databaseName, 'before compact has a total record count of', recordCount ?? 'unavailable');
 			const compactionState = {
 				dbPath,
 				copyDest,
 				backupDest,
 				recordCount,
+				copyCreated: false,
 				backedUp: false,
 			};
 			compactedDb.set(databaseName, compactionState);
 
 			await remove(copyDest + '-lock');
 
-			await copyDb(databaseName, copyDest, { blobs: 'preserve-source-roots' });
+			try {
+				await copyDb(databaseName, copyDest, { blobs: 'preserve-source-roots' });
+				compactionState.copyCreated = true;
+			} finally {
+				// Even a failed copy can leave no-op writers installed on the source graph.
+				sourceCloseFailed = true;
+				await closeSource();
+				sourceCloseFailed = false;
+			}
 
 			// The backup is the only rollback for the overwrite below, so a failed backup fails the
 			// compaction (leaving the source in place) instead of overwriting the only copy.
 			console.log('Backing up', databaseName, 'to', backupDest);
-			await move(dbPath, backupDest, { overwrite: true });
+			await move(dbPath, backupDest);
 			compactionState.backedUp = true;
 			// Move compacted DB to back to original DB path
 			console.log('Moving copy compacted', databaseName, 'to', dbPath);
 			await move(copyDest, dbPath, { overwrite: true });
-			await remove(join(rootPath, DATABASES_DIR_NAME, `${databaseName}-copy.mdb-lock`));
-		}
-		try {
-			resetDatabases();
-		} catch (err) {
-			hdbLogger.error('Error resetting databases after backup', err);
-			console.error('Error resetting databases after backup', err);
-		}
-
-		try {
-			resetDatabases();
-		} catch (err) {
-			hdbLogger.error('Error resetting databases after backup', err);
-			console.error('Error resetting databases after backup', err);
-			process.exit(0); // just let the process restart
+			await remove(copyDest + '-lock').catch((error) => hdbLogger.warn('Could not remove compaction lock', error));
 		}
 	} catch (err) {
 		hdbLogger.error('Error compacting database, rolling back operation', err);
 		console.error('Error compacting database, rolling back operation', err);
 
-		updateConfigValue(CONFIG_PARAMS.STORAGE_COMPACTONSTART, false);
-
-		for (const [_db, { dbPath, backupDest, backedUp }] of compactedDb) {
-			// Only a backup this run created is this run's source to restore. `backupDest` is a fixed
-			// path per database, so a retained backup from an earlier run can be sitting there — moving
-			// that over a database whose compaction failed before its own backup was taken would
-			// replace healthy data with a stale snapshot.
-			if (!backedUp) continue;
-			console.error('Moving backup database', backupDest, 'back to', dbPath);
+		let canReopenSources = !sourceCloseFailed;
+		for (const { dbPath, copyDest, backupDest, copyCreated, backedUp } of compactedDb.values()) {
+			if (copyCreated) {
+				try {
+					await remove(copyDest);
+				} catch (error) {
+					canReopenSources = false;
+					hdbLogger.error('Could not remove staged compaction file', copyDest, error);
+				}
+				await remove(copyDest + '-lock').catch((error) => hdbLogger.warn('Could not remove compaction lock', error));
+			}
 			try {
-				await move(backupDest, dbPath, { overwrite: true });
-			} catch (err) {
-				console.error(err);
+				if (backedUp) {
+					console.error('Moving backup database', backupDest, 'back to', dbPath);
+					await move(backupDest, dbPath, { overwrite: true });
+				}
+				if (!existsSync(dbPath) || existsSync(copyDest)) canReopenSources = false;
+			} catch (error) {
+				canReopenSources = false;
+				hdbLogger.error('Could not restore source database after compaction', dbPath, 'from', backupDest, error);
 			}
 		}
+		if (!canReopenSources) throw err;
 		resetDatabases();
-
-		throw err;
+		hdbLogger.warn('Starting with the original database files after compaction failed');
+		return;
 	}
+
+	resetDatabases();
 
 	// Clean up backups
 	for (const [db, { backupDest, recordCount }] of compactedDb) {
 		const compactRecordCount = await getTotalDBRecordCount(db);
 		console.log('Database', db, 'after compact has a total record count of', compactRecordCount);
 
-		if (recordCount !== compactRecordCount) {
-			const errMsg = `There is a discrepancy between pre and post compact record count for database ${db}.\nTotal record count before compaction: ${recordCount}, total after: ${compactRecordCount}.\nDatabase backup has not been removed and can be found here: ${backupDest}`;
+		if (recordCount === undefined || compactRecordCount === undefined || recordCount !== compactRecordCount) {
+			const errMsg = `Could not verify the record count after compacting database ${db}.\nTotal record count before compaction: ${recordCount ?? 'unavailable'}, total after: ${compactRecordCount ?? 'unavailable'}.\nDatabase backup retained at: ${backupDest}`;
 			hdbLogger.warn(errMsg);
 			console.warn(errMsg);
+			continue;
 		}
 
-		if (get(CONFIG_PARAMS.STORAGE_COMPACTONSTARTKEEPBACKUP) === true) continue;
-		console.log('Removing backup', backupDest);
-		await remove(backupDest);
+		try {
+			if (get(CONFIG_PARAMS.STORAGE_COMPACTONSTARTKEEPBACKUP) === true) {
+				await rename(backupDest, join(rootPath, 'backup', db + '.mdb'));
+			} else {
+				console.log('Removing backup', backupDest);
+				await remove(backupDest);
+			}
+		} catch (error) {
+			hdbLogger.warn('Could not finish compaction backup cleanup', backupDest, error);
+		}
 	}
 }
 
 async function getTotalDBRecordCount(database: string) {
-	const dbDescribe = await describeSchema({ database });
-	let total = 0;
-	for (const table in dbDescribe) {
-		total += dbDescribe[table].record_count;
+	try {
+		let total = 0;
+		let scanned = 0;
+		for (const table of Object.values(getDatabases()[database])) {
+			for (const { key, value } of table.primaryStore.getRange({ start: null, lazy: true, snapshot: false })) {
+				if (typeof key !== 'symbol' && value != null) total++;
+				if (++scanned % 10_000 === 0) await yieldToEventLoop();
+			}
+		}
+		return total;
+	} catch (error) {
+		hdbLogger.error('Error getting record count for database', database, error);
+		console.error('Error getting record count for database', database, error);
 	}
-
-	return total;
 }
 
 // we replace the write functions with a noop during this process, just in case they get called
@@ -372,19 +414,20 @@ async function copyDbEnvironment(
 	const targetEnv = (loadNativePackage('lmdb') as typeof import('lmdb')).open(
 		new OpenEnvironmentObject(targetDatabasePath)
 	);
-	const targetDbisDb = targetEnv.openDB(INTERNAL_DBIS_NAME, catalogDbiOptions() as any);
-	(targetDbisDb as any).encoder.useVersions = false;
-	let written;
-	let observedWrite;
-	let writeFailure;
-	let outstandingWrites = 0;
-	// One cutoff for the whole copy so a long copy classifies every tombstone against the same instant
-	const tombstoneCutoff = Date.now() - auditRetention;
-	// we use a single transaction to get a snapshot, also we can't use snapshot: false on dupsort dbs
-	const transaction = sourceDbisDb.useReadTransaction();
-	// written after the data and audit log they describe, so an interrupted copy claims none of it
-	const symbolKeyedRows: { key: any; value: unknown }[] = [];
+	let transaction;
 	try {
+		const targetDbisDb = targetEnv.openDB(INTERNAL_DBIS_NAME, catalogDbiOptions() as any);
+		(targetDbisDb as any).encoder.useVersions = false;
+		let written;
+		let observedWrite;
+		let writeFailure;
+		let outstandingWrites = 0;
+		// One cutoff for the whole copy so a long copy classifies every tombstone against the same instant
+		const tombstoneCutoff = Date.now() - auditRetention;
+		// we use a single transaction to get a snapshot, also we can't use snapshot: false on dupsort dbs
+		transaction = sourceDbisDb.useReadTransaction();
+		// written after the data and audit log they describe, so an interrupted copy claims none of it
+		const symbolKeyedRows: { key: any; value: unknown }[] = [];
 		// lmdb-js's default start skips Symbol keys
 		for (const { key, value: attribute } of sourceDbisDb.getRange({ start: null, transaction })) {
 			if (catalogSymbolName(key) !== undefined) {
@@ -573,8 +616,11 @@ async function copyDbEnvironment(
 		await written;
 		console.log('copied database ' + sourceDatabase + ' to ' + targetDatabasePath);
 	} finally {
-		transaction.done();
-		await targetEnv.close();
+		try {
+			transaction?.done();
+		} finally {
+			await targetEnv.close();
+		}
 	}
 }
 

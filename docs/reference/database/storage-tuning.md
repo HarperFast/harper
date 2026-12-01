@@ -534,7 +534,7 @@ Type: `boolean`
 
 Default: `false`
 
-Runs [compaction](./compaction.md) on all non-system databases at startup. Useful when deployments include scheduled restarts and you want to reclaim fragmented space as part of the maintenance window.
+Runs [compaction](./compaction.md) on eligible LMDB databases at startup. After a scheduled restart, the new process compacts the databases before it starts serving requests.
 
 ### `storage.compactOnStartKeepBackup`
 

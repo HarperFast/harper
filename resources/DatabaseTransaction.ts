@@ -1293,6 +1293,8 @@ export class DatabaseTransaction implements Transaction {
 	// An explicit marker rather than overloading `retries`, which is also bumped by transient
 	// conflict retries and never reset, so it cannot reliably signal "this is a replay".
 	declare isReplay?: boolean;
+	/** Shared by every transaction of one replay run, which appends nothing to the logs it reads. */
+	declare replayRun?: object;
 	// Set by the long-transaction monitor when it aborts a write-bearing transaction that exceeded the
 	// open-transaction limit. Once poisoned, any further addWrite/commit throws transactionOpenTooLongError
 	// so the request rolls back cleanly instead of silently committing a partial write set (issue #1407).

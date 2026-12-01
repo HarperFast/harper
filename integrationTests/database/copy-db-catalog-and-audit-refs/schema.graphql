@@ -4,3 +4,8 @@ type Counter @table(audit: false) @export {
 	label: String
 	n: Int
 }
+
+type WriteProbe @table @export {
+	id: ID @primaryKey
+	n: Int
+}
