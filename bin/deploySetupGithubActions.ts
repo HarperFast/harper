@@ -52,7 +52,7 @@ const POLICY_ID_PATTERN = /^[A-Za-z0-9_.-]{1,128}$/;
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const CHILD_PROCESS_TIMEOUT_MS = 15_000;
 /** The hosts HarperFast/deploy-action lets an http:// target name (`src/inputs.ts`). */
-export const LOOPBACK_HOST = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])$/;
+const LOOPBACK_HOST = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])$/;
 const TARGET_VARIABLE = 'HARPER_CLI_TARGET';
 
 function cliError(message: string): Error {
@@ -101,10 +101,7 @@ function asList(value: unknown): unknown[] {
 
 const isExpression = (value: unknown) => typeof value === 'string' && value.includes('${{');
 
-/**
- * The key of a workflow mapping that GitHub reads as `name` when it ignores case, as it does for action inputs. Its
- * parser refuses a mapping with two keys that differ only in case, so there is at most one.
- */
+/** GitHub's parser refuses a mapping with two keys that differ only in case, so there is at most one. */
 function keyNamed(mapping: unknown, name: string): string | undefined {
 	if (!mapping || typeof mapping !== 'object' || Array.isArray(mapping)) return undefined;
 	const wanted = name.toLowerCase();
@@ -211,10 +208,7 @@ export function workflowTriggerEvents(content: string): string[] | undefined {
 	return names.length > 0 ? names : undefined;
 }
 
-/**
- * A context property path, for a pattern compiled with `i`: GitHub reads context and property names ignoring case, and
- * either `.name` or `['name']`.
- */
+/** For a pattern compiled with `i`: GitHub reads context and property names ignoring case. */
 function contextPath(context: string, ...properties: string[]): string {
 	return context + properties.map((property) => String.raw`\s*(?:\.\s*${property}|\[\s*'${property}'\s*\])`).join('');
 }
@@ -871,6 +865,11 @@ export class VariableNamesAnotherCluster extends Error {
 	statusCode = 400;
 }
 
+// GitHub-hosted image labels and a self-hosted runner's default OS label. Any other label is a name its owner chose.
+const WINDOWS_RUNNER = /^(?:windows|windows-(?:latest|\d{4}|11-arm))$/i;
+const LINUX_OR_MACOS_RUNNER =
+	/^(?:linux|macos|ubuntu-(?:latest|slim|\d{2}\.\d{2}(?:-arm)?)|macos-(?:latest|\d{2})(?:-(?:large|xlarge|intel))?)$/i;
+
 /**
  * Whether the job's runner reads env names ignoring case, as a Windows runner does and a Linux or macOS one does not
  * (actions/runner `VarUtil.EnvironmentVariableKeyComparer`); undefined when its `runs-on` does not name the OS.
@@ -879,8 +878,8 @@ function envNamesIgnoreCase(job: any): boolean | undefined {
 	const runsOn = job?.['runs-on'];
 	const labels = asList(runsOn && typeof runsOn === 'object' && !Array.isArray(runsOn) ? runsOn.labels : runsOn);
 	if (labels.some((label) => typeof label !== 'string' || isExpression(label))) return undefined;
-	const windows = labels.some((label) => /^windows(?:-|$)/i.test(label as string));
-	const unix = labels.some((label) => /^(?:ubuntu|macos|linux)(?:-|$)/i.test(label as string));
+	const windows = labels.some((label) => WINDOWS_RUNNER.test(label as string));
+	const unix = labels.some((label) => LINUX_OR_MACOS_RUNNER.test(label as string));
 	return windows === unix ? undefined : windows;
 }
 
@@ -916,15 +915,20 @@ export function passesTargetToDeployAction(content: string, name: string): boole
 	const jobs = workflow?.jobs && typeof workflow.jobs === 'object' ? Object.values(workflow.jobs) : [];
 	for (const job of jobs as any[]) {
 		if (!Array.isArray(job?.steps)) continue;
+		const actionSteps = job.steps.filter(
+			(step: any) => typeof step?.uses === 'string' && /^HarperFast\/deploy-action@/i.test(step.uses.trim())
+		);
 		const ignoreCase = envNamesIgnoreCase(job);
 		const readings = ignoreCase === undefined ? [exactKey, keyNamed] : [ignoreCase ? keyNamed : exactKey];
-		for (const step of job.steps) {
-			if (typeof step?.uses !== 'string' || !/^HarperFast\/deploy-action@/i.test(step.uses.trim())) continue;
-			const scopes = [step.env, job.env, workflow?.env];
-			const results = new Set(readings.map((keyOf) => passes(actionInput(step, 'target'), scopes, 0, keyOf)));
-			if (results.size > 1) verdict = undefined;
-			else if (results.has(true)) return true;
-		}
+		const results = new Set(
+			readings.map((keyOf) =>
+				actionSteps.some((step: any) =>
+					passes(actionInput(step, 'target'), [step.env, job.env, workflow?.env], 0, keyOf)
+				)
+			)
+		);
+		if (results.size > 1) verdict = undefined;
+		else if (results.has(true)) return true;
 	}
 	return verdict;
 }
@@ -941,10 +945,8 @@ function deployActionTakes(target: string): boolean {
 }
 
 /**
- * Says, for the variable checks to hold the variable to HarperFast/deploy-action's rules, how `workflow` hands it to the
- * action, given what `passesTargetToDeployAction` found (true for the starter setup writes). Refuses, before anything
- * is written, a cluster the action could never reach. Undefined when the workflow does not hand it over, with a note
- * when that could not be told.
+ * What the variable checks take as `deployAction`, given `passesTargetToDeployAction`'s answer, or true for the starter
+ * setup writes. It describes only an audience the action takes, so those checks need to judge only a kept value.
  */
 export function deployActionUse(
 	passes: boolean | undefined,
