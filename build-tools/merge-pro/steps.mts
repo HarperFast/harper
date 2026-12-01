@@ -625,11 +625,23 @@ const moveWorkflows: Step = {
 		const moved: string[] = [];
 		const dropped: string[] = [];
 		const kept: string[] = [];
+		// A concurrency group harper's workflows already use would let one cancel the other on the
+		// same pull request (pro's docs build and harper's share `docs-<number>`).
+		const groupLine = /^(\s*group:\s*)(.+)$/gm;
+		const harperGroups = new Set(
+			trackedFiles(harper, '.github/workflows/').flatMap((path) =>
+				[...readText(harper, path).matchAll(groupLine)].map((match) => match[2].trim())
+			)
+		);
+		const ownGroups = (source: string) =>
+			source.replace(groupLine, (line, lead, group) =>
+				harperGroups.has(group.trim()) && !group.includes('github.workflow') ? `${lead}pro-${group}` : line
+			);
 		for (const path of trackedFiles(harper, 'pro/.github/workflows/')) {
 			const name = posix.basename(path);
 			const text = readText(harper, path);
 			const transform = (source: string) =>
-				specialWorkflows[name] ? specialWorkflows[name](source) : transformWorkflow(source, name, paths);
+				ownGroups(specialWorkflows[name] ? specialWorkflows[name](source) : transformWorkflow(source, name, paths));
 			if (name in droppedWorkflows) {
 				context.git(harper, 'rm', '--quiet', path);
 				dropped.push(`- ${name}: ${droppedWorkflows[name]}`);
