@@ -8,8 +8,8 @@
  */
 
 import { expect } from 'chai';
-import { canonicalizePath, compileRules, parseCidr, parseIpv4, parseIpv6, parseQueryString } from '#src/waf/matcher';
-import { validateRule } from '#src/waf/rules';
+import { canonicalizePath, compileRules, parseCidr, parseIpv4, parseIpv6, parseQueryString } from '#src/pro/waf/matcher';
+import { validateRule } from '#src/pro/waf/rules';
 
 const BASE = { enabled: true, priority: 0, phase: 'request', action: 'block' };
 

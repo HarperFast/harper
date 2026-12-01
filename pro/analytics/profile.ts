@@ -2,10 +2,10 @@
  * This module is responsible for profiling threads so we can determine how much CPU usage can be attributed
  * to user code, harper code, and individual "hot" functions
  */
-import { addAnalyticsListener, recordAction } from '../core/resources/analytics/write.ts';
-import { getHdbBasePath } from '../core/utility/environment/environmentManager.js';
-import { PACKAGE_ROOT } from '../core/utility/packageUtils.js';
-import { MAX_SET_TIMEOUT_MS } from '../core/utility/hdbTerms.ts';
+import { addAnalyticsListener, recordAction } from '../../resources/analytics/write.ts';
+import { getHdbBasePath } from '../../utility/environment/environmentManager.js';
+import { PACKAGE_ROOT } from '../../utility/packageUtils.js';
+import { MAX_SET_TIMEOUT_MS } from '../../utility/hdbTerms.ts';
 import { existsSync, realpathSync, readFileSync, readdirSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -14,9 +14,9 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 import { time as timeProfiler } from '@datadog/pprof';
-import { getWorkerIndex } from '../core/server/threads/manageThreads.js';
-import * as log from '../core/utility/logging/harper_logger.js';
-import type { Scope } from '../core/components/Scope.ts';
+import { getWorkerIndex } from '../../server/threads/manageThreads.js';
+import * as log from '../../utility/logging/harper_logger.js';
+import type { Scope } from '../../components/Scope.ts';
 
 type Profile = ReturnType<typeof timeProfiler.stop>;
 type Sample = Profile['sample'][0];

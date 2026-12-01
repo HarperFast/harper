@@ -14,11 +14,7 @@ import {
 // Resolve dist/bin/harper.js relative to repo root (this file lives at smokeTests/lib/).
 process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT ??= join(
 	import.meta.dirname,
-	'..',
-	'..',
-	'dist',
-	'bin',
-	'harper.js'
+	'..', '..', '..', 'dist', 'pro', 'bin', 'harper.js'
 );
 
 export { sendOperation };

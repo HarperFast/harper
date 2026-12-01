@@ -9,8 +9,8 @@
  * still gets `true` (legacy). See replication/subscriptionManager.ts and the systemdb-routing feature.
  */
 import { expect } from 'chai';
-import { computeSelfReplicates } from '#src/replication/subscriptionManager';
-import { mergeReconstructedNode } from '#src/replication/knownNodes';
+import { computeSelfReplicates } from '#src/pro/replication/subscriptionManager';
+import { mergeReconstructedNode } from '#src/pro/replication/knownNodes';
 
 describe('computeSelfReplicates', () => {
 	it('returns true (legacy full-mesh) when there are no routes', () => {

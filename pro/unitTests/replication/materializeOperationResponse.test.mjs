@@ -13,7 +13,7 @@
 
 import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
-import { materializeOperationResponse } from '#src/replication/materializeOperationResponse';
+import { materializeOperationResponse } from '#src/pro/replication/materializeOperationResponse';
 
 describe('materializeOperationResponse', () => {
 	it('drains an async iterable into a { results } array (the get_analytics fan-out case)', async () => {

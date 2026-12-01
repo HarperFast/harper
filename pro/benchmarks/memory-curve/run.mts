@@ -295,7 +295,7 @@ class Launcher {
 		const coreTar = join(this.runDir, 'core.tar');
 		await exec('git', [
 			'-C',
-			join(REPO_ROOT, 'core'),
+			join(REPO_ROOT, '..'),
 			'archive',
 			'--format=tar',
 			'--prefix=core/',

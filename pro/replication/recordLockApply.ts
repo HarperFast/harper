@@ -5,12 +5,12 @@
  */
 import Joi from 'joi';
 import { setTimeout as delay } from 'node:timers/promises';
-import { server } from '../core/server/Server.ts';
-import { getThisNodeName } from '../core/server/nodeName.ts';
-import { validateBySchema } from '../core/validation/validationWrapper.js';
-import { handleHDBError, hdbErrors, ClientError } from '../core/utility/errors/hdbError.js';
-import * as logger from '../core/utility/logging/harper_logger.js';
-import type { QuiesceResult } from '../core/resources/recordLockCoordinator.ts';
+import { server } from '../../server/Server.ts';
+import { getThisNodeName } from '../../server/nodeName.ts';
+import { validateBySchema } from '../../validation/validationWrapper.js';
+import { handleHDBError, hdbErrors, ClientError } from '../../utility/errors/hdbError.js';
+import * as logger from '../../utility/logging/harper_logger.js';
+import type { QuiesceResult } from '../../resources/recordLockCoordinator.ts';
 import {
 	DEFAULT_HOMES_KEY,
 	DELEGATION_DRAIN_MS,

@@ -4,8 +4,8 @@
  */
 
 import { expect } from 'chai';
-import { compileRules, parseCidr } from '#src/waf/matcher';
-import { validateRule } from '#src/waf/rules';
+import { compileRules, parseCidr } from '#src/pro/waf/matcher';
+import { validateRule } from '#src/pro/waf/rules';
 
 const BASE = { enabled: true, priority: 0, phase: 'request', action: 'block' };
 

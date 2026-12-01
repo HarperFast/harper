@@ -20,8 +20,8 @@
  * layer is a fail-closed mark for a pair whose row could not be written on this thread; it is never
  * treated as recorded, so the next report of the same pair writes again.
  */
-import { getDatabases } from '../core/resources/databases.ts';
-import * as logger from '../core/utility/logging/harper_logger.js';
+import { getDatabases } from '../../resources/databases.ts';
+import * as logger from '../../utility/logging/harper_logger.js';
 import { existingRow as existingHomesRow } from './recordLockHomes.ts';
 
 const POISON = Symbol.for('lockPoison');

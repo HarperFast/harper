@@ -22,7 +22,7 @@ import {
 	isReplicationConnectionClosedError,
 	isUnrecoverableSourceBlobError,
 	isPermanentSourceBlobErrorCode,
-} from '#src/replication/replicationConnection';
+} from '#src/pro/replication/replicationConnection';
 
 const makeStream = () => {
 	const stream = { destroyedWith: undefined };

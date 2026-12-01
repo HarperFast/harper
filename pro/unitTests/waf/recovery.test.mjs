@@ -7,10 +7,10 @@
 
 import { expect } from 'chai';
 import { setTimeout as delay } from 'node:timers/promises';
-import { table as defineTable } from '#src/core/resources/databases';
-import { IterableEventQueue } from '#src/core/resources/IterableEventQueue';
-import { start, stop, getCurrentMatcher, WAF_RULE_TABLE, WAF_RULE_DATABASE } from '#src/waf/waf';
-import { WAF_CONTROL_ID } from '#src/waf/ruleOperations';
+import { table as defineTable } from '#src/resources/databases';
+import { IterableEventQueue } from '#src/resources/IterableEventQueue';
+import { start, stop, getCurrentMatcher, WAF_RULE_TABLE, WAF_RULE_DATABASE } from '#src/pro/waf/waf';
+import { WAF_CONTROL_ID } from '#src/pro/waf/ruleOperations';
 
 function rule(id, prefix, overrides = {}) {
 	return {

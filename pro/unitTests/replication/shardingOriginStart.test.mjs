@@ -1,20 +1,20 @@
 import assert from 'node:assert';
 import sinon from 'sinon';
-import { getIdOfRemoteNode } from '#src/core/resources/nodeIdMapping';
-import { shardingConvertedTables } from '#src/core/resources/shardingCompleteness';
-import { table } from '#src/core/resources/databases';
-import { initializeResidencySlots } from '#src/core/resources/residencyMaps';
-import { raiseAuditFloor, getAuditFloor } from '#src/core/resources/auditStore';
-import * as env from '#src/core/utility/environment/environmentManager';
-import { shardingLayout, shardingSourceAgreement, certifyShardingCopy } from '#src/replication/shardingRecovery';
-import { inheritShardingHistory, frozenShardingOriginFloor } from '#src/replication/shardingBootstrapState';
+import { getIdOfRemoteNode } from '#src/resources/nodeIdMapping';
+import { shardingConvertedTables } from '#src/resources/shardingCompleteness';
+import { table } from '#src/resources/databases';
+import { initializeResidencySlots } from '#src/resources/residencyMaps';
+import { raiseAuditFloor, getAuditFloor } from '#src/resources/auditStore';
+import * as env from '#src/utility/environment/environmentManager';
+import { shardingLayout, shardingSourceAgreement, certifyShardingCopy } from '#src/pro/replication/shardingRecovery';
+import { inheritShardingHistory, frozenShardingOriginFloor } from '#src/pro/replication/shardingBootstrapState';
 import {
 	shardingInitialFloor,
 	validateShardingOriginEvidence,
 	hasPriorShardingOrigin,
 	noteShardingOriginStart,
 	canResumeShardingHistory,
-} from '#src/replication/shardingBootstrap';
+} from '#src/pro/replication/shardingBootstrap';
 
 describe('Sharding origin start authority', () => {
 	const database = 'shardingOriginStart';

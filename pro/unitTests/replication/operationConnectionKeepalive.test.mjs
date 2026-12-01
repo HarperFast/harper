@@ -7,8 +7,8 @@
 
 import { expect } from 'chai';
 import { WebSocket } from 'ws';
-import { shouldRunKeepalive, keepaliveArmsOnOpen } from '#src/replication/replicationConnection';
-import { operationConnectionOptions } from '#src/replication/replicator';
+import { shouldRunKeepalive, keepaliveArmsOnOpen } from '#src/pro/replication/replicationConnection';
+import { operationConnectionOptions } from '#src/pro/replication/replicator';
 
 const PEER_URL = 'wss://peer.example.com:9933';
 

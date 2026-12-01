@@ -10,8 +10,8 @@ import {
 	HAS_EXPIRATION_EXTENDED_TYPE,
 	HAS_ORIGINATING_OPERATION,
 	HAS_ADDITIONAL_AUDIT_REFS,
-} from '#src/core/resources/auditStore';
-import { createWireAuditEntry, encodeResidencyWireRecord } from '#src/replication/residencyWire';
+} from '#src/resources/auditStore';
+import { createWireAuditEntry, encodeResidencyWireRecord } from '#src/pro/replication/residencyWire';
 
 class PrivateEntry {
 	#entry;
@@ -300,9 +300,9 @@ describe('Slot reference agreement', function () {
 	this.timeout(15_000);
 	let Maps, config, server, oldShards, oldList, oldShard, Table;
 	before(async () => {
-		({ server } = await import('#src/core/server/Server'));
-		config = await import('#src/core/utility/environment/environmentManager');
-		Maps = await import('#src/core/resources/residencyMaps');
+		({ server } = await import('#src/server/Server'));
+		config = await import('#src/utility/environment/environmentManager');
+		Maps = await import('#src/resources/residencyMaps');
 		config.setHdbBasePath(process.env.STORAGE_PATH);
 		oldShards = server.shards;
 		oldList = config.get('replication_shards');
@@ -323,7 +323,7 @@ describe('Slot reference agreement', function () {
 		config.setProperty('replication_shard', oldShard);
 	});
 	it('refuses invalid attribute slots even when their map identity matches', async () => {
-		const { resolveSlotReference } = await import('#src/replication/residencyWire');
+		const { resolveSlotReference } = await import('#src/pro/replication/residencyWire');
 		const snapshot = Maps.readResidencyMap('slot_wire');
 		const attributeTable = { ...Table, residency: { slots: 10, byAttribute: true } };
 		for (const slot of [-1, 10, 0.5, undefined])
@@ -339,7 +339,7 @@ describe('Slot reference agreement', function () {
 	});
 
 	it('uses descriptors only for capable peers and resolved names for legacy peers', async () => {
-		const { ResidencyWireReferences } = await import('#src/replication/residencyWire');
+		const { ResidencyWireReferences } = await import('#src/pro/replication/residencyWire');
 		const refs = new ResidencyWireReferences();
 		const sent = [];
 		const send = (value, id) => sent.push({ value, id });
@@ -352,9 +352,9 @@ describe('Slot reference agreement', function () {
 		assert.deepEqual(sent[1].value, [server.hostname]);
 	});
 	it('accepts an older reference only with its advertised compatible snapshot', async () => {
-		const { resolveSlotReference } = await import('#src/replication/residencyWire');
+		const { resolveSlotReference } = await import('#src/pro/replication/residencyWire');
 		const old = Maps.readResidencyMap('slot_wire');
-		const { createResidencyMap } = await import('#src/core/resources/residencyPolicy');
+		const { createResidencyMap } = await import('#src/resources/residencyPolicy');
 		await Maps.installResidencyMap(createResidencyMap('slot_wire', 10, old.ranges, old.version + 1));
 		const reference = { slot: 2, mapVersion: old.version, mapDigest: old.digest };
 		assert.equal(resolveSlotReference(Table, 'key', reference, old), 2);
@@ -362,7 +362,7 @@ describe('Slot reference agreement', function () {
 		assert.throws(() => resolveSlotReference(Table, 'key', { ...reference, mapDigest: 'unadvertised' }, old), /map/);
 	});
 	it('refuses a missing version, wrong digest, out-of-bounds slot, and a key/slot disagreement', async () => {
-		const { resolveSlotReference } = await import('#src/replication/residencyWire');
+		const { resolveSlotReference } = await import('#src/pro/replication/residencyWire');
 		const map = Maps.readResidencyMap('slot_wire');
 		const valid = { slot: 2, mapVersion: map.version, mapDigest: map.digest };
 		assert.equal(resolveSlotReference(Table, 'key', valid), 2);

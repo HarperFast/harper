@@ -25,7 +25,7 @@ import {
 	createPendingDatabaseSubscription,
 	awaitPendingSubscription,
 	positiveMsOr,
-} from '#src/replication/replicationConnection';
+} from '#src/pro/replication/replicationConnection';
 
 const auditStoreA = { name: 'auditStore' };
 const dbisA = { name: 'dbisDB' };

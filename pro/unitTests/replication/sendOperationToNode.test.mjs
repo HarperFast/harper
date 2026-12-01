@@ -7,12 +7,12 @@ import { expect } from 'chai';
 import sinon from 'sinon';
 import { EventEmitter } from 'node:events';
 import { createRequire } from 'node:module';
-import { replicateOperation, sendOperationToNode } from '#src/replication/replicator';
-import { server } from '#src/core/server/Server';
+import { replicateOperation, sendOperationToNode } from '#src/pro/replication/replicator';
+import { server } from '#src/server/Server';
 
 const require = createRequire(import.meta.url);
-const replicationConnection = require('#src/replication/replicationConnection');
-const logger = require('#js/core/utility/logging/harper_logger');
+const replicationConnection = require('#src/pro/replication/replicationConnection');
+const logger = require('#js/utility/logging/harper_logger');
 
 const PEER = { name: 'peer-a', url: 'wss://peer-a.example.com:9933' };
 

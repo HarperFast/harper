@@ -12,7 +12,7 @@
  */
 
 import { expect } from 'chai';
-import { classifyReplicationDecodeError } from '#src/replication/replicationConnection';
+import { classifyReplicationDecodeError } from '#src/pro/replication/replicationConnection';
 
 // The two terminal message prefixes core's isMissingStructureError matches (RecordEncoder.ts).
 function missingTypedStructureError() {

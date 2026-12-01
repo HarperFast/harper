@@ -17,7 +17,7 @@ import {
 	closeOnInboundMessageError,
 	copyFailureText,
 	shouldCloseOnRecordDecodeFailure,
-} from '#src/replication/replicationConnection';
+} from '#src/pro/replication/replicationConnection';
 
 describe('copyFailureText', () => {
 	it('is one bounded line', () => {

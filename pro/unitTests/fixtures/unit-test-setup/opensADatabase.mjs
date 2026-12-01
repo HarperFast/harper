@@ -4,9 +4,9 @@
  * loads, and the root is only at risk while something holds files under it.
  */
 
-import { createBlob } from '#src/core/resources/blob';
-import { table } from '#src/core/resources/databases';
-import { setHdbBasePath } from '#src/core/utility/environment/environmentManager';
+import { createBlob } from '#src/resources/blob';
+import { table } from '#src/resources/databases';
+import { setHdbBasePath } from '#src/utility/environment/environmentManager';
 
 describe('a database opened under the unit-test root', () => {
 	it('accepts a write', async () => {

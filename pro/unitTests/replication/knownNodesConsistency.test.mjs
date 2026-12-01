@@ -1,9 +1,9 @@
 import assert from 'node:assert';
 import { setTimeout as delay } from 'node:timers/promises';
-import { server } from '#src/core/server/Server';
-import { getThisNodeName } from '#src/core/server/nodeName';
-import { getHDBNodeTable, runNodeUpdateWatcher, stopNodeUpdateWatcher } from '#src/replication/knownNodes';
-import { ensureNode } from '#src/replication/subscriptionManager';
+import { server } from '#src/server/Server';
+import { getThisNodeName } from '#src/server/nodeName';
+import { getHDBNodeTable, runNodeUpdateWatcher, stopNodeUpdateWatcher } from '#src/pro/replication/knownNodes';
+import { ensureNode } from '#src/pro/replication/subscriptionManager';
 
 const WATCHER = 'known-nodes-consistency-test';
 

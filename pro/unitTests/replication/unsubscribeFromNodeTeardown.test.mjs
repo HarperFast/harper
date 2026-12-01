@@ -10,9 +10,9 @@
 
 import { expect } from 'chai';
 import sinon from 'sinon';
-import { subscribeToNode, unsubscribeFromNode } from '#src/replication/replicator';
-import { NodeReplicationConnection } from '#src/replication/replicationConnection';
-import { REPLICATION_SHARED_STATUS_SLOTS } from '#src/replication/knownNodes';
+import { subscribeToNode, unsubscribeFromNode } from '#src/pro/replication/replicator';
+import { NodeReplicationConnection } from '#src/pro/replication/replicationConnection';
+import { REPLICATION_SHARED_STATUS_SLOTS } from '#src/pro/replication/knownNodes';
 
 let caseId = 0;
 

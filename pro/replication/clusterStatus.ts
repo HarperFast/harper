@@ -2,8 +2,8 @@
 
 import { residencyStatus } from './residencyTopology.ts';
 import { parentPort } from 'worker_threads';
-import { onMessageByType } from '../core/server/threads/manageThreads.js';
-import { getThisNodeName } from '../core/server/nodeName.ts';
+import { onMessageByType } from '../../server/threads/manageThreads.js';
+import { getThisNodeName } from '../../server/nodeName.ts';
 import { requestClusterStatus } from './subscriptionManager.ts';
 import { getReplicationSharedStatus, getHDBNodeTable } from './knownNodes.ts';
 import {
@@ -23,7 +23,7 @@ import {
 import { readStuckCopy } from './copyStall.ts';
 import { PATH_NAMES } from './privatePaths.ts';
 import { CONNECTION_PATH_POSITION } from './sharedStatusSlots.ts';
-import '../core/server/serverHelpers/serverUtilities.ts';
+import '../../server/serverHelpers/serverUtilities.ts';
 
 // Keyed by request id: the main thread's answer takes a bounded fan-out, so two cluster_status calls on
 // one worker can overlap, and a single resolver slot would leave the first caller pending forever.

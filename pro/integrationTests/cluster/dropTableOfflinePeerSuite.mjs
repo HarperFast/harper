@@ -23,11 +23,7 @@ import { sendOperation, waitForCondition, waitForOperationPath } from './cluster
 
 process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
 	import.meta.dirname ?? new URL('.', import.meta.url).pathname,
-	'..',
-	'..',
-	'dist',
-	'bin',
-	'harper.js'
+	'..', '..', '..', 'dist', 'pro', 'bin', 'harper.js'
 );
 
 const ROWS_PER_NODE = 20;

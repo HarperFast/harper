@@ -1,6 +1,6 @@
 import assert from 'node:assert';
 import { createRequire } from 'node:module';
-const logger = createRequire(import.meta.url)('#src/core/utility/logging/harper_logger').forComponent(
+const logger = createRequire(import.meta.url)('#src/utility/logging/harper_logger').forComponent(
 	'replication'
 ).conditional;
 import { EventEmitter } from 'node:events';
@@ -9,17 +9,17 @@ import { readdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { inflateSync } from 'node:zlib';
 import { decode, encode } from 'msgpackr';
-import * as env from '#src/core/utility/environment/environmentManager';
-import { server } from '#src/core/server/Server';
-import { DatabaseTransaction } from '#src/core/resources/DatabaseTransaction';
+import * as env from '#src/utility/environment/environmentManager';
+import { server } from '#src/server/Server';
+import { DatabaseTransaction } from '#src/resources/DatabaseTransaction';
 const { Transaction: NativeTransaction, RocksDatabase } = createRequire(import.meta.url)('@harperfast/rocksdb-js');
-import { transaction } from '#src/core/resources/transaction';
-import { REPLICATION_APPLY } from '#src/core/resources/databaseLiveGuard';
-import { getIdOfRemoteNode } from '#src/core/resources/nodeIdMapping';
-import { INVALIDATED, FULL_WRITE_HEAD } from '#src/core/resources/Table';
-import { table, isDroppedPeerGeneration } from '#src/core/resources/databases';
-import { createAuditEntry, readAuditEntry, Decoder, HAS_BLOBS, LOCAL_ONLY } from '#src/core/resources/auditStore';
-import { readCopyBounds } from '#src/core/resources/subscriptionCheckpoint';
+import { transaction } from '#src/resources/transaction';
+import { REPLICATION_APPLY } from '#src/resources/databaseLiveGuard';
+import { getIdOfRemoteNode } from '#src/resources/nodeIdMapping';
+import { INVALIDATED, FULL_WRITE_HEAD } from '#src/resources/Table';
+import { table, isDroppedPeerGeneration } from '#src/resources/databases';
+import { createAuditEntry, readAuditEntry, Decoder, HAS_BLOBS, LOCAL_ONLY } from '#src/resources/auditStore';
+import { readCopyBounds } from '#src/resources/subscriptionCheckpoint';
 import {
 	createBlob,
 	getFileId,
@@ -28,8 +28,8 @@ import {
 	blobFileMissingOrIncompleteAsync,
 	repairBlobFile,
 	isBlobReceiveInFlight,
-} from '#src/core/resources/blob';
-import { writeLockBarrier } from '#src/core/resources/recordLockCoordinator';
+} from '#src/resources/blob';
+import { writeLockBarrier } from '#src/resources/recordLockCoordinator';
 import {
 	initializeResidencySlots,
 	installResidencyMap,
@@ -37,9 +37,9 @@ import {
 	acquireResidencyMapFence,
 	getResidencyConfiguration,
 	requireConnectedResidencyOwner,
-} from '#src/core/resources/residencyMaps';
-import { createResidencyMap } from '#src/core/resources/residencyPolicy';
-import { setReplicator } from '#src/replication/replicator';
+} from '#src/resources/residencyMaps';
+import { createResidencyMap } from '#src/resources/residencyPolicy';
+import { setReplicator } from '#src/pro/replication/replicator';
 import {
 	databaseSubscriptions,
 	encodeCopyRecordValue,
@@ -52,20 +52,20 @@ import {
 	copyHoleStatus,
 	persistMergedCopyBounds,
 	settleCopyBounds,
-} from '#src/replication/replicationConnection';
-import { buildLocalCapabilities } from '#src/replication/protocolCapabilities';
-import { getHDBNodeTable } from '#src/replication/knownNodes';
-import { residencyTopologyErrors, registerResidencySender, residencyStatus } from '#src/replication/residencyTopology';
-import { FrameWriter } from '#src/replication/frameWriter';
-import { advanceShardingHistory } from '#src/replication/shardingBootstrapState';
+} from '#src/pro/replication/replicationConnection';
+import { buildLocalCapabilities } from '#src/pro/replication/protocolCapabilities';
+import { getHDBNodeTable } from '#src/pro/replication/knownNodes';
+import { residencyTopologyErrors, registerResidencySender, residencyStatus } from '#src/pro/replication/residencyTopology';
+import { FrameWriter } from '#src/pro/replication/frameWriter';
+import { advanceShardingHistory } from '#src/pro/replication/shardingBootstrapState';
 import {
 	shardingLayout,
 	shardingSourceAgreement,
 	shardingCertificate,
 	certifyShardingCopy,
-} from '#src/replication/shardingRecovery';
-import { hasActiveBlobSends } from '#src/replication/blobSendDrain';
-import { poisonedPairs } from '#src/replication/recordLockPoison';
+} from '#src/pro/replication/shardingRecovery';
+import { hasActiveBlobSends } from '#src/pro/replication/blobSendDrain';
+import { poisonedPairs } from '#src/pro/replication/recordLockPoison';
 
 class Socket extends EventEmitter {
 	readyState = 1;

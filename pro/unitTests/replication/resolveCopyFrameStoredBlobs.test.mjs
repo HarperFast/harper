@@ -1,5 +1,5 @@
 import { expect } from 'chai';
-import { resolveCopyFrameStoredBlobs } from '#src/replication/replicationConnection';
+import { resolveCopyFrameStoredBlobs } from '#src/pro/replication/replicationConnection';
 
 const blobA = new Blob(['a']);
 

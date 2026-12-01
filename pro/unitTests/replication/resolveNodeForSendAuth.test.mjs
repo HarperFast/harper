@@ -18,7 +18,7 @@
  */
 
 import { expect } from 'chai';
-import { resolveNodeForSendAuth, isGenuineNodeDeletion, SEND_AUTH_UNCHANGED } from '#src/replication/knownNodes';
+import { resolveNodeForSendAuth, isGenuineNodeDeletion, SEND_AUTH_UNCHANGED } from '#src/pro/replication/knownNodes';
 
 const deleted = () => ({ outcome: 'deleted' });
 const present = (record) => () => ({ outcome: 'decode-failure', record });

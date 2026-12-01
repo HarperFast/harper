@@ -10,7 +10,7 @@
  */
 
 import { expect } from 'chai';
-import { isValidNodeRecord } from '#src/replication/knownNodes';
+import { isValidNodeRecord } from '#src/pro/replication/knownNodes';
 
 describe('isValidNodeRecord', () => {
 	it('accepts a node record with a name', () => {

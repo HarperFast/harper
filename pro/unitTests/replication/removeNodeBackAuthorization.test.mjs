@@ -1,6 +1,6 @@
 import assert from 'node:assert';
-import { removeNodeBackFromTable } from '#src/replication/setNode';
-import { getThisNodeName } from '#src/core/server/nodeName';
+import { removeNodeBackFromTable } from '#src/pro/replication/setNode';
+import { getThisNodeName } from '#src/server/nodeName';
 
 function nodeTable(names) {
 	const rows = new Set(names);

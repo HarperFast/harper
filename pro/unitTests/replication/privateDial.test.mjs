@@ -1,11 +1,11 @@
 import assert from 'node:assert';
 import { createServer } from 'node:net';
 import { WebSocketServer } from 'ws';
-import * as env from '#src/core/utility/environment/environmentManager';
-import { NodeReplicationConnection } from '#src/replication/replicationConnection';
-import { getHDBNodeTable } from '#src/replication/knownNodes';
-import { privatePathKey, privatePaths } from '#src/replication/privatePaths';
-import { PATH_PRIVATE, PATH_PUBLIC, PATH_PUBLIC_FALLBACK } from '#src/replication/sharedStatusSlots';
+import * as env from '#src/utility/environment/environmentManager';
+import { NodeReplicationConnection } from '#src/pro/replication/replicationConnection';
+import { getHDBNodeTable } from '#src/pro/replication/knownNodes';
+import { privatePathKey, privatePaths } from '#src/pro/replication/privatePaths';
+import { PATH_PRIVATE, PATH_PUBLIC, PATH_PUBLIC_FALLBACK } from '#src/pro/replication/sharedStatusSlots';
 
 async function closedPort() {
 	const server = createServer();

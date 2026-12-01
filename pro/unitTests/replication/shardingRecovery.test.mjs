@@ -10,22 +10,22 @@ import {
 	shardingRecoveryScopes,
 	certifyShardingCopy,
 	revokeShardingCertificate,
-} from '#src/replication/shardingRecovery';
-import { advanceShardingHistory } from '#src/replication/shardingBootstrapState';
-import { shardingUncertifiedReason } from '#src/replication/shardingBootstrap';
-import { getThisNodeName } from '#src/core/server/nodeName';
-import { originReadyWord, recordShardingOriginBound } from '#src/replication/shardingOriginAdmission';
-import { table } from '#src/core/resources/databases';
-import { initializeResidencySlots } from '#src/core/resources/residencyMaps';
-import { shardingBaselineState } from '#src/core/resources/shardingCompleteness';
-import * as env from '#src/core/utility/environment/environmentManager';
+} from '#src/pro/replication/shardingRecovery';
+import { advanceShardingHistory } from '#src/pro/replication/shardingBootstrapState';
+import { shardingUncertifiedReason } from '#src/pro/replication/shardingBootstrap';
+import { getThisNodeName } from '#src/server/nodeName';
+import { originReadyWord, recordShardingOriginBound } from '#src/pro/replication/shardingOriginAdmission';
+import { table } from '#src/resources/databases';
+import { initializeResidencySlots } from '#src/resources/residencyMaps';
+import { shardingBaselineState } from '#src/resources/shardingCompleteness';
+import * as env from '#src/utility/environment/environmentManager';
 
 import {
 	REPLICATION_SHARED_STATUS_SLOTS,
 	CONNECTION_STATE_POSITION,
 	CONNECTION_STATE_CONNECTED,
 	SHARDING_CERTIFICATE_GENERATION_POSITION,
-} from '#src/replication/sharedStatusSlots';
+} from '#src/pro/replication/sharedStatusSlots';
 
 describe('Sharding complete source admission', () => {
 	it('an owner copy requires a complete co-owner even when the source is an origin', () => {

@@ -27,7 +27,7 @@ import {
 	isDrainingBlobSends,
 	drainBlobSends,
 	_resetBlobSendDrainForTest,
-} from '#src/replication/blobSendDrain';
+} from '#src/pro/replication/blobSendDrain';
 
 const STALL_MS = 5000;
 

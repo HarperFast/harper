@@ -16,7 +16,7 @@ import {
 	isCopyResumeOrderCompatible,
 	COPY_PRIORITY_TABLES,
 	COPY_DEPRIORITIZED_TABLES,
-} from '#src/replication/replicationConnection';
+} from '#src/pro/replication/replicationConnection';
 
 describe('orderTablesForCopy', () => {
 	it('moves control-plane tables to the front and bulk tables to the back', () => {

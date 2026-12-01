@@ -10,7 +10,7 @@
  */
 
 import { expect } from 'chai';
-import { findStalledReceivingNodeUrls, isReceiveStalled } from '#src/replication/subscriptionManager';
+import { findStalledReceivingNodeUrls, isReceiveStalled } from '#src/pro/replication/subscriptionManager';
 
 // RECEIVING_STATUS_RECEIVING from replicationConnection.ts; pinned here so the test fails loudly if the
 // shared-buffer encoding ever changes out from under the reconcile.

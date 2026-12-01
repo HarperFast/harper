@@ -1,4 +1,4 @@
-import { isValidFloor } from '../core/resources/originClosedFloor.ts';
+import { isValidFloor } from '../../resources/originClosedFloor.ts';
 
 export interface ShardingBootstrapState {
 	initializer: string;

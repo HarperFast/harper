@@ -10,7 +10,7 @@
 
 import { expect } from 'chai';
 import sinon from 'sinon';
-import { createReceiveWatchdog } from '#src/replication/replicationConnection';
+import { createReceiveWatchdog } from '#src/pro/replication/replicationConnection';
 
 describe('createReceiveWatchdog', () => {
 	let clock;

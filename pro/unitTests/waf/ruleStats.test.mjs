@@ -6,7 +6,7 @@
  */
 
 import { expect } from 'chai';
-import { compileRules, getRuleStats, resetRuleStats, pruneRuleStats } from '#src/waf/matcher';
+import { compileRules, getRuleStats, resetRuleStats, pruneRuleStats } from '#src/pro/waf/matcher';
 
 const BASE = { enabled: true, priority: 0, phase: 'request', action: 'block' };
 

@@ -8,8 +8,8 @@
  */
 
 import { expect } from 'chai';
-import { mergeReplicationCAs } from '#src/replication/replicationConnection';
-import { replicationCertificateAuthorities } from '#src/replication/replicator';
+import { mergeReplicationCAs } from '#src/pro/replication/replicationConnection';
+import { replicationCertificateAuthorities } from '#src/pro/replication/replicator';
 
 describe('mergeReplicationCAs — replicated-operation per-node CA trust', () => {
 	const REPL_CA = '-----BEGIN CERTIFICATE-----\nREPLICATION_SET_CA\n-----END CERTIFICATE-----';

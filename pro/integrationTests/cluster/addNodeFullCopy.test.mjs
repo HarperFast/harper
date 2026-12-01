@@ -21,11 +21,7 @@ import { sendOperation } from './clusterShared.mjs';
 
 process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
 	import.meta.dirname ?? module.path,
-	'..',
-	'..',
-	'dist',
-	'bin',
-	'harper.js'
+	'..', '..', '..', 'dist', 'pro', 'bin', 'harper.js'
 );
 
 const PRE_EXISTING_RECORD_COUNT = 5;

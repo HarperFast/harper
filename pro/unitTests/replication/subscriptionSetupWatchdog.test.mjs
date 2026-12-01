@@ -6,7 +6,7 @@ import {
 	isSubscriptionSetupProgressFrame,
 	resolveSubscriptionSetupCapability,
 	resolveSendSubscriptionSetup,
-} from '#src/replication/replicationConnection';
+} from '#src/pro/replication/replicationConnection';
 
 const COPY_START = 148;
 const DB_SCHEMA = 145;

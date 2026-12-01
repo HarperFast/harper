@@ -4,7 +4,7 @@
 
 process.env.HARPER_BUILTIN_COMPONENTS =
 	(process.env.HARPER_BUILTIN_COMPONENTS ? process.env.HARPER_BUILTIN_COMPONENTS + ',' : '') +
-	'replication=@/dist/replication/replicator.js,license=@/dist/licensing/usageLicensing.js,analytics=@/dist/analytics/profile.js,secretCustody=@/dist/security/keyCustody.js,waf=@/dist/waf/waf.js';
+	'replication=@/dist/pro/replication/replicator.js,license=@/dist/pro/licensing/usageLicensing.js,analytics=@/dist/pro/analytics/profile.js,secretCustody=@/dist/pro/security/keyCustody.js,waf=@/dist/pro/waf/waf.js';
 
 import { parseArgs } from 'node:util';
 
@@ -38,7 +38,7 @@ if (HDB_LEADER_URL && !hasPositionalArg) {
 	// by anything expecting it in uppercase.
 	if (!process.argv.includes('--ROOTPATH') && values['rootpath']) process.argv.push('--ROOTPATH', values['rootpath']);
 
-	const { setHdbBasePath } = require('../core/utility/environment/environmentManager.js');
+	const { setHdbBasePath } = require('../../utility/environment/environmentManager.js');
 	if (values['rootpath']) {
 		setHdbBasePath(values['rootpath']);
 	}
@@ -61,7 +61,7 @@ if (HDB_LEADER_URL && !hasPositionalArg) {
 			process.exit(1);
 		});
 } else {
-	const { harper } = require('../core/bin/harper');
+	const { harper } = require('../../bin/harper');
 
 	harper()
 		.then((message) => {

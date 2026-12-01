@@ -1,8 +1,8 @@
 // Nothing about which address a node dials is written to hdb_nodes: every node shares those rows.
 import { isIP } from 'node:net';
-import { urlToNodeName } from '../core/server/nodeName.ts';
-import * as env from '../core/utility/environment/environmentManager.js';
-import { CONFIG_PARAMS } from '../core/utility/hdbTerms.ts';
+import { urlToNodeName } from '../../server/nodeName.ts';
+import * as env from '../../utility/environment/environmentManager.js';
+import { CONFIG_PARAMS } from '../../utility/hdbTerms.ts';
 import { createBackoff, type Backoff } from './backoff.ts';
 import { PATH_PRIVATE, PATH_PUBLIC, PATH_PUBLIC_FALLBACK } from './sharedStatusSlots.ts';
 

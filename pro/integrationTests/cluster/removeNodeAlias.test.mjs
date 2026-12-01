@@ -19,7 +19,7 @@ import { sendOperation, waitForCondition } from './clusterShared.mjs';
 
 process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT =
 	process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT ||
-	join(import.meta.dirname, '..', '..', 'dist', 'bin', 'harper.js');
+	join(import.meta.dirname, '..', '..', '..', 'dist', 'pro', 'bin', 'harper.js');
 
 const PEER_NAME = 'peer-b.remove-node-alias.test';
 

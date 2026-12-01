@@ -27,7 +27,7 @@ import { expect } from 'chai';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
-import { resolveNodeForAuth, isValidNodeRecord } from '#src/replication/knownNodes';
+import { resolveNodeForAuth, isValidNodeRecord } from '#src/pro/replication/knownNodes';
 
 /**
  * Minimal store stub. `data` holds decoded values; `present` is the point-lookup existence set

@@ -6,7 +6,7 @@
  */
 
 import assert from 'node:assert';
-import { CONFIG_PARAMS } from '#src/core/utility/hdbTerms';
+import { CONFIG_PARAMS } from '#src/utility/hdbTerms';
 
 describe('CONFIG_PARAMS blob-gap escalation registration (#432)', () => {
 	it('resolves both bounds to their canonical config key strings', () => {

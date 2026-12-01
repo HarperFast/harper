@@ -9,11 +9,11 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import sinon from 'sinon';
 import { decode, encode } from 'msgpackr';
-import { setHdbBasePath } from '#src/core/utility/environment/environmentManager';
-import { databases, getTableDrops, isDroppedPeerGeneration, table } from '#src/core/resources/databases';
-import { buildLocalCapabilities } from '#src/replication/protocolCapabilities';
-import { heldDropMarkersFor, replicateOverWS } from '#src/replication/replicationConnection';
-import { MAX_DROP_MARKERS_PER_FRAME } from '#src/replication/tableLifecycle';
+import { setHdbBasePath } from '#src/utility/environment/environmentManager';
+import { databases, getTableDrops, isDroppedPeerGeneration, table } from '#src/resources/databases';
+import { buildLocalCapabilities } from '#src/pro/replication/protocolCapabilities';
+import { heldDropMarkersFor, replicateOverWS } from '#src/pro/replication/replicationConnection';
+import { MAX_DROP_MARKERS_PER_FRAME } from '#src/pro/replication/tableLifecycle';
 
 const NODE_NAME = 140;
 const DB_SCHEMA = 145;

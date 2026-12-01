@@ -1,7 +1,7 @@
 import assert from 'node:assert';
 import { setImmediate as waitForTurn } from 'node:timers/promises';
-import { createWorkerSubscriptionAdmission } from '#src/replication/subscriptionManager';
-import { getSubscriptionConnectionKey } from '#src/replication/replicator';
+import { createWorkerSubscriptionAdmission } from '#src/pro/replication/subscriptionManager';
+import { getSubscriptionConnectionKey } from '#src/pro/replication/replicator';
 
 function deferred() {
 	let resolve;

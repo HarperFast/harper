@@ -19,7 +19,7 @@
  */
 
 import { expect } from 'chai';
-import { matchesCloneCopyCompletion, readDbisCursorSync } from '#src/replication/replicationConnection';
+import { matchesCloneCopyCompletion, readDbisCursorSync } from '#src/pro/replication/replicationConnection';
 
 /**
  * __dbis__ store stub modeling the RocksDB MaybePromise contract.

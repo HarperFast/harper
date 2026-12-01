@@ -11,9 +11,9 @@ import {
 	STUCK_COPY_RETRYING,
 	copyStartKey,
 	readStuckCopy,
-} from '#src/replication/copyStall';
-import { REPLICATION_SHARED_STATUS_SLOTS } from '#src/replication/sharedStatusSlots';
-import { ownUnnamedOriginId, unnamedOriginName } from '#src/replication/unnamedOrigins';
+} from '#src/pro/replication/copyStall';
+import { REPLICATION_SHARED_STATUS_SLOTS } from '#src/pro/replication/sharedStatusSlots';
+import { ownUnnamedOriginId, unnamedOriginName } from '#src/pro/replication/unnamedOrigins';
 
 // random just under 1 puts each jittered hold at its ceiling, so doubling is visible
 function tracker(limit = 3) {

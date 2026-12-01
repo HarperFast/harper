@@ -1,31 +1,31 @@
 import { createRequire } from 'node:module';
 const { Transaction: NativeTransaction } = createRequire(import.meta.url)('@harperfast/rocksdb-js');
-import * as env from '#src/core/utility/environment/environmentManager';
+import * as env from '#src/utility/environment/environmentManager';
 import assert from 'node:assert';
 import { EventEmitter } from 'node:events';
 import { decode, encode } from 'msgpackr';
-import { setHdbBasePath, get, setProperty } from '#src/core/utility/environment/environmentManager';
-import { createResidencyMap } from '#src/core/resources/residencyPolicy';
+import { setHdbBasePath, get, setProperty } from '#src/utility/environment/environmentManager';
+import { createResidencyMap } from '#src/resources/residencyPolicy';
 import {
 	readResidencyMap,
 	installResidencyMap,
 	getResidencyMapTable,
 	requireConnectedResidencyOwner,
-} from '#src/core/resources/residencyMaps';
-import { replicateOverWS, NodeReplicationConnection } from '#src/replication/replicationConnection';
-import { server } from '#src/core/server/Server';
-import { getIdOfRemoteNode } from '#src/core/resources/nodeIdMapping';
-import { shardingSourceAgreement, publishShardingCertificate } from '#src/replication/shardingRecovery';
-import { getReplicationSharedStatus, getHDBNodeTable } from '#src/replication/knownNodes';
-import { loadGQLSchema } from '#src/core/resources/graphql';
-import { databases, table } from '#src/core/resources/databases';
-import { REPLICATION_APPLY } from '#src/core/resources/databaseLiveGuard';
-import { transaction } from '#src/core/resources/transaction';
+} from '#src/resources/residencyMaps';
+import { replicateOverWS, NodeReplicationConnection } from '#src/pro/replication/replicationConnection';
+import { server } from '#src/server/Server';
+import { getIdOfRemoteNode } from '#src/resources/nodeIdMapping';
+import { shardingSourceAgreement, publishShardingCertificate } from '#src/pro/replication/shardingRecovery';
+import { getReplicationSharedStatus, getHDBNodeTable } from '#src/pro/replication/knownNodes';
+import { loadGQLSchema } from '#src/resources/graphql';
+import { databases, table } from '#src/resources/databases';
+import { REPLICATION_APPLY } from '#src/resources/databaseLiveGuard';
+import { transaction } from '#src/resources/transaction';
 import {
 	CONNECTION_STATE_POSITION,
 	CONNECTION_STATE_CONNECTED,
 	LAST_LIVENESS_TIME_POSITION,
-} from '#src/replication/sharedStatusSlots';
+} from '#src/pro/replication/sharedStatusSlots';
 import {
 	residencyTopologyErrors,
 	recordResidencyMapAgreement,
@@ -33,8 +33,8 @@ import {
 	recordResidencyPolicyAgreement,
 	recordShardingRecoveryCapability,
 	residencyConfigurationDigest,
-} from '#src/replication/residencyTopology';
-import { buildLocalCapabilities, resolvePeerCapabilities } from '#src/replication/protocolCapabilities';
+} from '#src/pro/replication/residencyTopology';
+import { buildLocalCapabilities, resolvePeerCapabilities } from '#src/pro/replication/protocolCapabilities';
 
 class Socket extends EventEmitter {
 	readyState = 1;

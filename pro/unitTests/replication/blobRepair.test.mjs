@@ -1,5 +1,5 @@
 import assert from 'node:assert';
-import { allBlobsAreComplete } from '#src/replication/blobRepair';
+import { allBlobsAreComplete } from '#src/pro/replication/blobRepair';
 
 describe('allBlobsAreComplete', () => {
 	it('awaits every completeness result before deciding the repair succeeded', async () => {

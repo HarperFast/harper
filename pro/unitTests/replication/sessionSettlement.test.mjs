@@ -9,10 +9,10 @@ import {
 	CONNECTION_STATE_DOWN,
 	LAST_ERROR_CODE_POSITION,
 	LAST_ERROR_TIME_POSITION,
-} from '#src/replication/replicationConnection';
+} from '#src/pro/replication/replicationConnection';
 
 // the dist module object, whose disconnectedFromNode the connection reads at call time
-const subscriptionManager = createRequire(import.meta.url)('#src/replication/subscriptionManager');
+const subscriptionManager = createRequire(import.meta.url)('#src/pro/replication/subscriptionManager');
 
 const BOUND = 2000;
 

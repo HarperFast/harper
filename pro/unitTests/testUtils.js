@@ -2,15 +2,15 @@ const path = require('node:path');
 const fs = require('fs-extra');
 const sinon = require('sinon');
 const uuid = require('uuid').v4;
-const env = require('#js/core/utility/environment/environmentManager');
+const env = require('#js/utility/environment/environmentManager');
 const assert = require('node:assert');
 const systemSchema = {};
-const { table: ensure_table, resetDatabases } = require('#src/core/resources/databases');
-const terms = require('#src/core/utility/hdbTerms');
-const harperBridge = require('#js/core/dataLayer/harperBridge/harperBridge');
+const { table: ensure_table, resetDatabases } = require('#src/resources/databases');
+const terms = require('#src/utility/hdbTerms');
+const harperBridge = require('#js/dataLayer/harperBridge/harperBridge');
 const { isMainThread } = require('node:worker_threads');
-const { getDatabases } = require('#src/core/resources/databases');
-const { handleHDBError } = require('#js/core/utility/errors/hdbError');
+const { getDatabases } = require('#src/resources/databases');
+const { handleHDBError } = require('#js/utility/errors/hdbError');
 
 let envMgrInitSyncStub;
 

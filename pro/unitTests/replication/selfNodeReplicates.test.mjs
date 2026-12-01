@@ -17,7 +17,7 @@
  */
 
 import { expect } from 'chai';
-import { selfNodeReplicates } from '#src/replication/knownNodes';
+import { selfNodeReplicates } from '#src/pro/replication/knownNodes';
 
 /**
  * Store stub modeling the RocksDB MaybePromise contract.

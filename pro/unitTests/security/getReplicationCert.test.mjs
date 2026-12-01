@@ -2,22 +2,22 @@ import assert from 'node:assert/strict';
 import { X509Certificate } from 'node:crypto';
 import mkcert from 'mkcert';
 import sinon from 'sinon';
-import * as proCertificate from '#src/security/certificate';
-import * as coreKeys from '#src/core/security/keys';
-import { setNode, addNodeBack } from '#src/replication/setNode';
-import { getHDBNodeTable } from '#src/replication/knownNodes';
-import { databases, getDatabases, table } from '#src/core/resources/databases';
-import { contextStorage } from '#src/core/resources/transaction';
-import { isJoinableScope } from '#src/core/resources/DatabaseTransaction';
-import { hasRecordProvenance, isCurrentUser, trackUserRecords } from '#src/core/security/user';
-import { getThisNodeName } from '#src/core/server/nodeName';
+import * as proCertificate from '#src/pro/security/certificate';
+import * as coreKeys from '#src/security/keys';
+import { setNode, addNodeBack } from '#src/pro/replication/setNode';
+import { getHDBNodeTable } from '#src/pro/replication/knownNodes';
+import { databases, getDatabases, table } from '#src/resources/databases';
+import { contextStorage } from '#src/resources/transaction';
+import { isJoinableScope } from '#src/resources/DatabaseTransaction';
+import { hasRecordProvenance, isCurrentUser, trackUserRecords } from '#src/security/user';
+import { getThisNodeName } from '#src/server/nodeName';
 import {
 	get as getEnv,
 	getHdbBasePath,
 	setHdbBasePath,
 	setProperty,
-} from '#src/core/utility/environment/environmentManager';
-import { CONFIG_PARAMS } from '#src/core/utility/hdbTerms';
+} from '#src/utility/environment/environmentManager';
+import { CONFIG_PARAMS } from '#src/utility/hdbTerms';
 
 function withTimeout(promise, ms, label) {
 	let timer;

@@ -51,7 +51,7 @@ import {
 } from '@harperfast/integration-testing';
 import { sendOperation, fetchWithRetry, concurrent, readLog } from './clusterShared.mjs';
 
-process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(import.meta.dirname, '..', '..', 'dist', 'bin', 'harper.js');
+process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(import.meta.dirname, '..', '..', '..', 'dist', 'pro', 'bin', 'harper.js');
 
 const BLOB_REQUESTS = 80; // /LargeLocation/{n} hits on A — each creates a 50 KB file-backed blob
 // Let the first BLOB_FAIL_SKIP saves succeed so replication establishes a durable resume cursor, THEN

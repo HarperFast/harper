@@ -10,8 +10,8 @@
  * may the suite name a database at runtime — arming at startup instead would perturb the other cases in
  * that suite. Module state is per worker thread, so the one-shot is too.
  */
-import harperLogger from '../core/utility/logging/harper_logger.js';
-import type { Logger } from '../core/utility/logging/logger.ts';
+import harperLogger from '../../utility/logging/harper_logger.js';
+import type { Logger } from '../../utility/logging/logger.ts';
 const { forComponent } = harperLogger;
 
 const logger = forComponent('replication').conditional as Logger;

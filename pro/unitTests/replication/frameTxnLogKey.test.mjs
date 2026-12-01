@@ -9,7 +9,7 @@
 
 import assert from 'node:assert';
 import { expect } from 'chai';
-import { getCopyTxnLogKey, isValidFrameTxnLogKey, isValidRecordVersion } from '#src/replication/replicationConnection';
+import { getCopyTxnLogKey, isValidFrameTxnLogKey, isValidRecordVersion } from '#src/pro/replication/replicationConnection';
 
 describe('replication frame transaction-log key validation', () => {
 	it('accepts a representable date', () => {

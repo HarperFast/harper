@@ -1,5 +1,5 @@
 import assert from 'node:assert';
-import { createBoundedTLSWait } from '#src/replication/replicationConnection';
+import { createBoundedTLSWait } from '#src/pro/replication/replicationConnection';
 
 const BOUND = 50;
 

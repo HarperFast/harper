@@ -10,7 +10,7 @@
  */
 
 import { expect } from 'chai';
-import { isConnectionSuperseded } from '#src/replication/replicationConnection';
+import { isConnectionSuperseded } from '#src/pro/replication/replicationConnection';
 
 describe('isConnectionSuperseded (#683)', () => {
 	const ws = { id: 'socket-a' };

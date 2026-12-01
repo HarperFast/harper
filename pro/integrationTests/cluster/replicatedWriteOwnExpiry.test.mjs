@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { startHarper, getNextAvailableLoopbackAddress, targz } from '@harperfast/integration-testing';
 import { fetchWithRetry, sendOperation, stopAndTeardownNodes, waitForCondition } from './clusterShared.mjs';
 
-process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(import.meta.dirname, '..', '..', 'dist', 'bin', 'harper.js');
+process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(import.meta.dirname, '..', '..', '..', 'dist', 'pro', 'bin', 'harper.js');
 
 const DATABASE = 'data';
 

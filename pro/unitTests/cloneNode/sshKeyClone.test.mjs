@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { cloneSSHKeysFromLeader } from '#src/cloneNode/sshKeyClone';
+import { cloneSSHKeysFromLeader } from '#src/pro/cloneNode/sshKeyClone';
 
 function leaderWith(keys, { failures = {} } = {}) {
 	const requested = [];

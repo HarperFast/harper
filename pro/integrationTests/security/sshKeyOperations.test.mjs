@@ -12,7 +12,7 @@ const GITHUB_META_FETCH_PRELOAD = join(TEST_DIRECTORY, 'fixtures', 'redirectGitH
 const GITHUB_SSH_KEYS = ['ssh-ed25519 fixture-key-one', 'ecdsa-sha2-nistp256 fixture-key-two'];
 const GITHUB_KNOWN_HOSTS = GITHUB_SSH_KEYS.map((key) => `github.com ${key}\n`).join('');
 
-process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(TEST_DIRECTORY, '..', '..', 'dist', 'bin', 'harper.js');
+process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(TEST_DIRECTORY, '..', '..', '..', 'dist', 'pro', 'bin', 'harper.js');
 
 // add_ssh_key and update_ssh_key refuse anything ssh couldn't load, so every key sent here is real.
 function makeKey() {

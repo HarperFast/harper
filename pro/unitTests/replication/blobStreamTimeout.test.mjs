@@ -30,7 +30,7 @@
  */
 
 import { expect } from 'chai';
-import { isBlobStreamTimedOut, refreshBlobStreamsOnResume } from '#src/replication/replicationConnection';
+import { isBlobStreamTimedOut, refreshBlobStreamsOnResume } from '#src/pro/replication/replicationConnection';
 
 const BLOB_TIMEOUT = 120_000; // production default (replication_blobTimeout)
 

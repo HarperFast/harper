@@ -5,7 +5,7 @@
  * matching the ws server's own accept semantics.
  */
 import { expect } from 'chai';
-import { exceedsMaxPayload } from '#src/replication/replicationConnection';
+import { exceedsMaxPayload } from '#src/pro/replication/replicationConnection';
 
 describe('exceedsMaxPayload', () => {
 	const cap = 100_000_000;

@@ -1,8 +1,8 @@
 import assert from 'node:assert';
-import * as env from '#src/core/utility/environment/environmentManager';
-import { getThisNodeName } from '#src/core/server/nodeName';
-import { getHDBNodeTable } from '#src/replication/knownNodes';
-import { setNode, updateNode } from '#src/replication/setNode';
+import * as env from '#src/utility/environment/environmentManager';
+import { getThisNodeName } from '#src/server/nodeName';
+import { getHDBNodeTable } from '#src/pro/replication/knownNodes';
+import { setNode, updateNode } from '#src/pro/replication/setNode';
 
 const SELF_URL = 'wss://update-node-self.test:9933';
 const PEER = 'update-node-peer';

@@ -9,7 +9,7 @@
  */
 
 import { expect } from 'chai';
-import { createCopyFlushPacer } from '#src/replication/replicationConnection';
+import { createCopyFlushPacer } from '#src/pro/replication/replicationConnection';
 
 describe('createCopyFlushPacer', () => {
 	it('is not due before intervalMs has elapsed since the initial anchor', () => {

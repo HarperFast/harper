@@ -10,7 +10,7 @@
  * table, so the key must be off it before anything forks (harper-pro#530). This module is the
  * logging-capable front door: it consumes the cached material and surfaces any deferred read error.
  */
-import logger from '../core/utility/logging/harper_logger.js';
+import logger from '../../utility/logging/harper_logger.js';
 import {
 	consumeInjectedKeyMaterial,
 	takeInjectedIngestionError,

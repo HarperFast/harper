@@ -1,6 +1,6 @@
-import { workers } from '../core/server/threads/manageThreads.js';
-import { isWorkerPoolActive } from '../core/server/threads/workerPools.ts';
-import { THREAD_TYPES } from '../core/utility/hdbTerms.ts';
+import { workers } from '../../server/threads/manageThreads.js';
+import { isWorkerPoolActive } from '../../server/threads/workerPools.ts';
+import { THREAD_TYPES } from '../../utility/hdbTerms.ts';
 
 /**
  * Whether `worker` may own replication work: a (peer, database) subscription or a database's record-lock

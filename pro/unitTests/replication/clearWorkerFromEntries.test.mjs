@@ -8,7 +8,7 @@
  */
 
 import { expect } from 'chai';
-import { clearWorkerFromEntries } from '#src/replication/subscriptionManager';
+import { clearWorkerFromEntries } from '#src/pro/replication/subscriptionManager';
 
 // Build a connectionReplicationMap: Map<url, Map<database, entry>>. node.worker mirrors connectToNextWorker,
 // which assigns it via a configurable, non-writable Object.defineProperty (so it can only be cleared with

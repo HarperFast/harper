@@ -32,7 +32,7 @@ import {
 	waitForCondition,
 } from './clusterShared.mjs';
 
-process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(import.meta.dirname, '..', '..', 'dist', 'bin', 'harper.js');
+process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(import.meta.dirname, '..', '..', '..', 'dist', 'pro', 'bin', 'harper.js');
 
 const SEED_RECORDS = 6; // /SeedAuthLocation/{n} on A — each a deterministic 50 KB file-backed blob
 const GAP_RECONNECT_MS = 2000; // #683 watchdog cycle, shortened from the 900s default

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
-import { cloneFilesystemOnlyApplications, streamsPackages } from '#src/cloneNode/applicationClone';
+import { cloneFilesystemOnlyApplications, streamsPackages } from '#src/pro/cloneNode/applicationClone';
 
 const filesystemOnly = (name) => ({ name, entries: [] });
 

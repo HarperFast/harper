@@ -15,8 +15,8 @@ import {
 	shouldEmitCopyReloadMarker,
 	SYSTEM_RELOAD_TABLES,
 	writeReloadMarkerWithRetry,
-} from '#src/replication/replicationConnection';
-import { WAF_RULE_TABLE } from '#src/waf/waf';
+} from '#src/pro/replication/replicationConnection';
+import { WAF_RULE_TABLE } from '#src/pro/waf/waf';
 
 const withMarker = { writeReloadMarker: () => {} };
 

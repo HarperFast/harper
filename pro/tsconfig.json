@@ -1,5 +1,5 @@
 {
-	"extends": "./core/tsconfig.json",
+	"extends": "../tsconfig.json",
 	"include": [
 		"replication/**/*",
 		"security/**/*",
@@ -7,26 +7,27 @@
 		"licensing/**/*",
 		"analytics/**/*",
 		"bin/**/*",
-		"core/agent/**/*",
-		"core/bin/**/*",
-		"core/components/**/*",
-		"core/config/**/*",
-		"core/dataLayer/**/*",
-		"core/json/**/*",
-		"core/launchServiceSCripts/**/*",
-		"core/resources/**/*",
-		"core/security/**/*",
-		"core/server/**/*",
-		"core/sqlTranslator/**/*",
-		"core/upgrade/**/*",
-		"core/utility/**/*",
-		"core/validation/**/*",
-		"core/globals.js",
-		"core/index.ts"
+		"../agent/**/*",
+		"../bin/**/*",
+		"../components/**/*",
+		"../config/**/*",
+		"../dataLayer/**/*",
+		"../json/**/*",
+		"../launchServiceSCripts/**/*",
+		"../resources/**/*",
+		"../security/**/*",
+		"../server/**/*",
+		"../sqlTranslator/**/*",
+		"../upgrade/**/*",
+		"../utility/**/*",
+		"../validation/**/*",
+		"../globals.js",
+		"../index.ts"
 	],
 	"compilerOptions": {
 		"noEmit": false,
-		"outDir": "dist",
+		"rootDir": "..",
+		"outDir": "../dist",
 		"noImplicitAny": false,
 		// Codebase is not strict-clean yet; pin explicitly so a compiler upgrade
 		// that flips this default (e.g. TypeScript 7) doesn't silently change results
@@ -41,7 +42,7 @@
 		"paths": {
 			// Provide convenient path alias for compiled output
 			// Change this to ./* once we're fully in TypeStrip land
-			"@/*": ["./dist/*"]
+			"@/*": ["../dist/*"]
 		}
 	}
 }

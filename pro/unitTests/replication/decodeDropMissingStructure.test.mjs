@@ -38,11 +38,11 @@
 import { expect } from 'chai';
 import { Packr } from 'msgpackr';
 import { createStructon } from 'structon';
-import { isMissingStructureError } from '#src/core/resources/RecordEncoder';
+import { isMissingStructureError } from '#src/resources/RecordEncoder';
 import {
 	classifyReplicationDecodeError,
 	DECODE_MISSING_STRUCTURE_METRIC,
-} from '#src/replication/replicationConnection';
+} from '#src/pro/replication/replicationConnection';
 
 // Replicate the StructonPackr construction from replicationConnection.ts (line ~92):
 //   const StructonPackr = createStructon(Packr);

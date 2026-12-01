@@ -10,8 +10,8 @@
  */
 
 import { expect } from 'chai';
-import { clearReplicationSharedStatus, REPLICATION_SHARED_STATUS_SLOTS } from '#src/replication/knownNodes';
-import { HOMES_DIGEST_CHANGE, RECORD_LOCK_HOMES_DIGEST_CHANGES_POSITION } from '#src/replication/sharedStatusSlots';
+import { clearReplicationSharedStatus, REPLICATION_SHARED_STATUS_SLOTS } from '#src/pro/replication/knownNodes';
+import { HOMES_DIGEST_CHANGE, RECORD_LOCK_HOMES_DIGEST_CHANGES_POSITION } from '#src/pro/replication/sharedStatusSlots';
 import {
 	CONNECTION_STATE_POSITION,
 	LAST_LIVENESS_TIME_POSITION,
@@ -20,7 +20,7 @@ import {
 	deriveConnectionTruth,
 	readFireCounters,
 	recordFire,
-} from '#src/replication/replicationConnection';
+} from '#src/pro/replication/replicationConnection';
 
 const NOW = 1_700_000_000_000;
 

@@ -9,7 +9,7 @@
  * agree on what an entry covers (target/source absent = any peer, database absent = any database).
  */
 import { expect } from 'chai';
-import { routeEntriesIncludePeer } from '#src/replication/knownNodes';
+import { routeEntriesIncludePeer } from '#src/pro/replication/knownNodes';
 
 describe('routeEntriesIncludePeer', () => {
 	const PEER = 'core';

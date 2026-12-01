@@ -21,11 +21,7 @@ import { sendOperation, ensureTableExists } from './clusterShared.mjs';
 
 process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = resolve(
 	import.meta.dirname ?? module.path,
-	'..',
-	'..',
-	'dist',
-	'bin',
-	'harper.js'
+	'..', '..', '..', 'dist', 'pro', 'bin', 'harper.js'
 );
 
 // Window we wait while asserting that a non-replicated table's writes do NOT arrive at

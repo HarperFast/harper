@@ -11,7 +11,7 @@
  */
 
 import { expect } from 'chai';
-import { compileSafeRegex } from '#src/security/safeRegex';
+import { compileSafeRegex } from '#src/pro/security/safeRegex';
 
 describe('compileSafeRegex', () => {
 	it('compiles a valid pattern into a working matcher', () => {

@@ -19,7 +19,7 @@ import {
 	classifyResumeAnchor,
 	findLastCommittedLogKey,
 	isCopyResumeOrderCompatible,
-} from '#src/replication/replicationConnection';
+} from '#src/pro/replication/replicationConnection';
 
 // Through `require`, not `import`: rocksdb-js decorates the native `TransactionLog` prototype at load,
 // and core already loaded its CJS build — a second (ESM) instance redefines that property and throws.

@@ -1,6 +1,6 @@
 import { toBufferKey } from 'ordered-binary';
 import { satisfies } from 'semver';
-import { LOCAL_ONLY } from '../core/resources/auditStore.ts';
+import { LOCAL_ONLY } from '../../resources/auditStore.ts';
 
 const BATCH_SIZE = 256;
 const failedCopies = new Map<string, { tableName: string; key: any }>();

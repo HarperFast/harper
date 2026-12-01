@@ -8,7 +8,7 @@
 
 import assert from 'node:assert';
 import { setTimeout as delay } from 'node:timers/promises';
-import { rejectIfUnsettled } from '#src/replication/replicationConnection';
+import { rejectIfUnsettled } from '#src/pro/replication/replicationConnection';
 
 const BOUND = 100;
 

@@ -10,7 +10,7 @@
  */
 
 import { expect } from 'chai';
-import { collectBlobRepairTargets } from '#src/replication/replicationConnection';
+import { collectBlobRepairTargets } from '#src/pro/replication/replicationConnection';
 
 const blobA = new Blob(['a']);
 const blobB = new Blob(['b']);

@@ -22,9 +22,9 @@ import { startHarper, killHarper, getNextAvailableLoopbackAddress } from '@harpe
 import { sendOperation, waitForCondition, stopAndTeardownNodes } from './clusterShared.mjs';
 
 const PACKAGE_ROOT = join(import.meta.dirname, '..', '..');
-const CURRENT_BIN = join(PACKAGE_ROOT, 'dist', 'bin', 'harper.js');
+const CURRENT_BIN = join(PACKAGE_ROOT, '..', 'dist', 'pro', 'bin', 'harper.js');
 process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = CURRENT_BIN;
-const CURRENT_VERSION = readVersion(PACKAGE_ROOT);
+const CURRENT_VERSION = readVersion(join(PACKAGE_ROOT, '..'));
 const FIXTURE_PATH = join(import.meta.dirname, 'fixture-mixed-version');
 const PREVIOUS_INSTALLS = (process.env.HARPER_PRO_PREVIOUS_VERSION_PATHS ?? '').split(delimiter).filter(Boolean);
 

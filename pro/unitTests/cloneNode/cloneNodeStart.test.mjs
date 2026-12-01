@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { getHdbBasePath, setHdbBasePath } from '#src/core/utility/environment/environmentManager';
+import { getHdbBasePath, setHdbBasePath } from '#src/utility/environment/environmentManager';
 
 const ENV_KEYS = [
 	'HDB_LEADER_URL',
@@ -54,7 +54,7 @@ describe('cloneNode start (harper-pro#1239)', () => {
 		// A directory at the marker path fails the rename whatever the process's privileges.
 		mkdirSync(join(rootPath, '.cloneAttempt.json'));
 		// The module reads the leader and root from the environment when it loads, so load a fresh copy now.
-		const { cloneNode } = await import(`${import.meta.resolve('#src/cloneNode/cloneNode')}?marker-persist-failure`);
+		const { cloneNode } = await import(`${import.meta.resolve('#src/pro/cloneNode/cloneNode')}?marker-persist-failure`);
 
 		await assert.rejects(cloneNode(), (error) => {
 			assert.match(error.message, /Could not persist the clone attempt marker at .*\.cloneAttempt\.json/);

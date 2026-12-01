@@ -3,21 +3,21 @@ import { EventEmitter } from 'node:events';
 import sinon from 'sinon';
 import { decode, encode, Packr } from 'msgpackr';
 import { createStructon } from 'structon';
-import { setHdbBasePath } from '#src/core/utility/environment/environmentManager';
-import { table } from '#src/core/resources/databases';
-import { transaction } from '#src/core/resources/transaction';
-import { ACTION_32_BIT, createAuditEntry, Decoder, readAuditEntry } from '#src/core/resources/auditStore';
-import { INVALIDATED } from '#src/core/resources/Table';
-import { buildLocalCapabilities } from '#src/replication/protocolCapabilities';
+import { setHdbBasePath } from '#src/utility/environment/environmentManager';
+import { table } from '#src/resources/databases';
+import { transaction } from '#src/resources/transaction';
+import { ACTION_32_BIT, createAuditEntry, Decoder, readAuditEntry } from '#src/resources/auditStore';
+import { INVALIDATED } from '#src/resources/Table';
+import { buildLocalCapabilities } from '#src/pro/replication/protocolCapabilities';
 import {
 	databaseSubscriptions,
 	encodeCopyRecordValue,
 	NodeReplicationConnection,
 	replicateOverWS,
-} from '#src/replication/replicationConnection';
-import { setReplicator } from '#src/replication/replicator';
-import { getHDBNodeTable, getReplicationSharedStatus } from '#src/replication/knownNodes';
-import { LATENCY_POSITION } from '#src/replication/sharedStatusSlots';
+} from '#src/pro/replication/replicationConnection';
+import { setReplicator } from '#src/pro/replication/replicator';
+import { getHDBNodeTable, getReplicationSharedStatus } from '#src/pro/replication/knownNodes';
+import { LATENCY_POSITION } from '#src/pro/replication/sharedStatusSlots';
 
 const SUBSCRIPTION_REQUEST = 129;
 const TABLE_FIXED_STRUCTURE = 132;

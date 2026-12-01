@@ -2,7 +2,7 @@ const assert = require('node:assert');
 const { createRequire } = require('node:module');
 const path = require('node:path');
 const req = createRequire(path.resolve(__dirname, '../../../../package.json'));
-const base = require('../../../../core/unitTests/resources/fixtures/slotRetryAbort.cjs');
+const base = require('../../../../../unitTests/resources/fixtures/slotRetryAbort.cjs');
 exports.snapshot = (Records, id = 'retry-abort') => ({
 	...base.snapshot(Records, id),
 	scoreIndex: [...Records.indices.score.getRange({})].filter((e) => e.value === id),
@@ -10,7 +10,7 @@ exports.snapshot = (Records, id = 'retry-abort') => ({
 exports.audit = base.audit;
 exports.abortMove = async (Records, api) => {
 	const { transaction, Transaction, constants, setResidencyPlacementGuard, replicationConfirmation } = api;
-	const { REPLICATION_APPLY } = req('#src/core/resources/databaseLiveGuard');
+	const { REPLICATION_APPLY } = req('#src/resources/databaseLiveGuard');
 	const marker = process.env.PROBE_MARKER ?? 'missing';
 	if (marker !== 'native')
 		Object.defineProperty(Transaction.prototype, 'usesAbortMarkers', {
@@ -67,7 +67,7 @@ exports.abortMove = async (Records, api) => {
 						isCopyApply: true,
 						isNotification: true,
 						version: start - 1_000,
-						nodeId: req('#src/core/resources/nodeIdMapping').getIdOfRemoteNode('slot1-owner', Records.auditStore),
+						nodeId: req('#src/resources/nodeIdMapping').getIdOfRemoteNode('slot1-owner', Records.auditStore),
 					});
 				});
 			}

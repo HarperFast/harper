@@ -28,7 +28,7 @@ import { sendOperation } from './clusterShared.mjs';
 
 process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT =
 	process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT ||
-	join(import.meta.dirname, '..', '..', 'dist', 'bin', 'harper.js');
+	join(import.meta.dirname, '..', '..', '..', 'dist', 'pro', 'bin', 'harper.js');
 
 // Re-passed on every restart — see the "CRITICAL" note in the QA-758 brief: omitting
 // options.config on restart wipes replication.databases and silently breaks the test.

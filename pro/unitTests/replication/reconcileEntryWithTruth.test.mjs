@@ -11,7 +11,7 @@
  */
 
 import { expect } from 'chai';
-import { reconcileEntryWithTruth } from '#src/replication/subscriptionManager';
+import { reconcileEntryWithTruth } from '#src/pro/replication/subscriptionManager';
 
 const NOW = 1_000_000;
 const up = { connected: true, state: 2, lastLiveness: NOW - 1000 };

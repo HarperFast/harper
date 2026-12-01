@@ -5,14 +5,14 @@ import { anchorResidencySender } from './residencyTopology.ts';
  * subscriptions that are needed and delegates them to the available threads. It also manages when connections are
  * lost and delegating subscriptions through other nodes
  */
-import { getDatabases } from '../core/resources/databases.ts';
-import { transaction } from '../core/resources/transaction.ts';
-import { onMessageByType, whenThreadsStarted, getWorkerCount } from '../core/server/threads/manageThreads.js';
+import { getDatabases } from '../../resources/databases.ts';
+import { transaction } from '../../resources/transaction.ts';
+import { onMessageByType, whenThreadsStarted, getWorkerCount } from '../../server/threads/manageThreads.js';
 import { collectRecordLockStatus } from './recordLockTransport.ts';
 import { replicationWorkers } from './replicationWorkers.ts';
-import { isWorkerPoolActive } from '../core/server/threads/workerPools.ts';
+import { isWorkerPoolActive } from '../../server/threads/workerPools.ts';
 import { setSessionHolderReader } from './recordLockRpc.ts';
-import { lastTimeInAuditStore } from '../core/resources/nodeIdMapping.ts';
+import { lastTimeInAuditStore } from '../../resources/nodeIdMapping.ts';
 import {
 	markOwnOriginRecoveryFailed,
 	openOwnOriginRecoveryEpoch,
@@ -30,7 +30,7 @@ import {
 	getSubscriptionConnectionKey,
 	updateExclusionOrigins,
 } from './replicator.ts';
-import { getThisNodeName, getThisNodeUrl } from '../core/server/nodeName.ts';
+import { getThisNodeName, getThisNodeUrl } from '../../server/nodeName.ts';
 import { isMainThread, parentPort } from 'worker_threads';
 import {
 	subscribeToNodeUpdates,
@@ -66,11 +66,11 @@ import {
 	type ConnectionTruth,
 	type FireMechanism,
 } from './replicationConnection.ts';
-import * as logger from '../core/utility/logging/harper_logger.js';
+import * as logger from '../../utility/logging/harper_logger.js';
 import { createBackoff, type Backoff } from './backoff.ts';
 import cloneDeep from 'lodash/cloneDeep.js';
-import * as env from '../core/utility/environment/environmentManager.js';
-import { CONFIG_PARAMS, THREAD_TYPES } from '../core/utility/hdbTerms.ts';
+import * as env from '../../utility/environment/environmentManager.js';
+import { CONFIG_PARAMS, THREAD_TYPES } from '../../utility/hdbTerms.ts';
 import { X509Certificate } from 'crypto';
 import minimist from 'minimist';
 const cliArgs = minimist(process.argv);
@@ -2307,7 +2307,7 @@ export async function requestClusterStatus(message?, port?) {
 // the dynamic import resolves to the cached module with no side effect. Cached after first use.
 let componentsLoadedPromise: Promise<unknown> | undefined;
 function whenWorkerComponentsLoaded(): Promise<unknown> {
-	return (componentsLoadedPromise ??= import('../core/server/threads/threadServer.js')
+	return (componentsLoadedPromise ??= import('../../server/threads/threadServer.js')
 		.then((threadServer) => threadServer.whenComponentsLoaded)
 		.catch((error) => {
 			componentsLoadedPromise = undefined;

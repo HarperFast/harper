@@ -22,8 +22,8 @@
  */
 
 import { expect } from 'chai';
-import { databaseEventsEmitter } from '#src/core/resources/databases';
-import { forEachReplicatedDatabase, iterateReplicatedDatabases } from '#src/replication/replicator';
+import { databaseEventsEmitter } from '#src/resources/databases';
+import { forEachReplicatedDatabase, iterateReplicatedDatabases } from '#src/pro/replication/replicator';
 
 const UPDATE_TABLE = 'updateTable';
 const DROP_DATABASE = 'dropDatabase';

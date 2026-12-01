@@ -2,7 +2,7 @@
  * Table lifecycle on the wire. Core owns the stamps, the drop markers and the rule; this module validates what a
  * peer sent, since `DB_SCHEMA[4]` can make this node drop a table.
  */
-import type { TableDropMarker } from '../core/resources/databases.ts';
+import type { TableDropMarker } from '../../resources/databases.ts';
 
 export const MAX_DROP_MARKERS_PER_FRAME = 10000;
 

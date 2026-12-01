@@ -10,12 +10,12 @@ import {
 	recoveryStart,
 	sampleDurableFloors,
 	vouchesForEarlierLog,
-} from '#src/replication/ownOriginRecovery';
-import { cursorBelowFloor, ORIGIN_CURSOR_OVERLAP_MS } from '#src/replication/replicationConnection';
-import { table } from '#src/core/resources/databases';
-import { persistOriginClosedFloor, readOriginClosedFloor } from '#src/core/resources/auditStore';
-import { certifyOriginFloor } from '#src/core/resources/originClosedFloor';
-import { setMainIsWorker } from '#js/core/server/threads/manageThreads';
+} from '#src/pro/replication/ownOriginRecovery';
+import { cursorBelowFloor, ORIGIN_CURSOR_OVERLAP_MS } from '#src/pro/replication/replicationConnection';
+import { table } from '#src/resources/databases';
+import { persistOriginClosedFloor, readOriginClosedFloor } from '#src/resources/auditStore';
+import { certifyOriginFloor } from '#src/resources/originClosedFloor';
+import { setMainIsWorker } from '#js/server/threads/manageThreads';
 
 const require = createRequire(import.meta.url);
 const { RocksDatabase } = require('@harperfast/rocksdb-js');

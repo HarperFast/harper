@@ -20,11 +20,11 @@ import { parentPort } from 'node:worker_threads';
 import { existsSync, writeFileSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
 import { randomBytes } from 'node:crypto';
-import { onMessageByType, onThreadExit, sendToThread } from '../core/server/threads/manageThreads.js';
-import { server } from '../core/server/Server.ts';
-import { getDatabases } from '../core/resources/databases.ts';
-import { ClientError } from '../core/utility/errors/hdbError.ts';
-import * as logger from '../core/utility/logging/harper_logger.js';
+import { onMessageByType, onThreadExit, sendToThread } from '../../server/threads/manageThreads.js';
+import { server } from '../../server/Server.ts';
+import { getDatabases } from '../../resources/databases.ts';
+import { ClientError } from '../../utility/errors/hdbError.ts';
+import * as logger from '../../utility/logging/harper_logger.js';
 import {
 	DELEGATION_LEASE_MS,
 	LOCK_LEASE_SKEW_MS,
@@ -41,10 +41,10 @@ import {
 	type DelegationReply,
 	type DelegationRequest,
 	type LockRound,
-} from '../core/resources/recordLockCoordinator.ts';
+} from '../../resources/recordLockCoordinator.ts';
 import { getRepairConnectionsForDB, sendOperationToNode } from './replicator.ts';
 import { RECORD_LOCKS_CAPABILITY } from './protocolCapabilities.ts';
-import { MAX_LOCK_TIMEOUT_MS } from '../core/resources/recordLock.ts';
+import { MAX_LOCK_TIMEOUT_MS } from '../../resources/recordLock.ts';
 import { MAX_OUTSTANDING_BARRIERS } from './recordLockFreshness.ts';
 import type { TransitionOperation } from './recordLockApply.ts';
 import {

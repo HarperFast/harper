@@ -16,7 +16,7 @@
  */
 
 import { expect } from 'chai';
-import { isGenuineNodeDeletion } from '#src/replication/knownNodes';
+import { isGenuineNodeDeletion } from '#src/pro/replication/knownNodes';
 
 describe('isGenuineNodeDeletion', () => {
 	it('treats a delete event as a genuine deletion regardless of physical storage state', () => {

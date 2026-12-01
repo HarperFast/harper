@@ -16,7 +16,7 @@ import {
 	isUnrecoverableSourceBlobError,
 	getBlobGapEscalation,
 	BLOB_GAP_BUDGET_MAX_TRACKED,
-} from '#src/replication/replicationConnection';
+} from '#src/pro/replication/replicationConnection';
 
 function fakeClock(start = 0) {
 	let t = start;

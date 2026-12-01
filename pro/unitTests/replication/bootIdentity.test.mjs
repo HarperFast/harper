@@ -12,7 +12,7 @@ import {
 	readSyncFailureMarker,
 	recordSyncFailure,
 	validBootId,
-} from '#src/replication/bootIdentity';
+} from '#src/pro/replication/bootIdentity';
 
 const MARKER = 'own-origin-recovery-log-sync-failed';
 const SYNC_FAILURE_WARNING =

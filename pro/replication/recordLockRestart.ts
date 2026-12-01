@@ -21,7 +21,7 @@
  *
  * Runs on the coordinating thread only. Pure over its dependencies.
  */
-import type { LockHomeMap } from '../core/resources/recordLockCoordinator.ts';
+import type { LockHomeMap } from '../../resources/recordLockCoordinator.ts';
 import { createBackoff, type Backoff } from './backoff.ts';
 
 export const RECALL_INCARNATION_OPERATION = 'record_lock_recall_incarnation';

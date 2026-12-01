@@ -14,15 +14,11 @@ import { sendOperation, waitForCondition } from './clusterShared.mjs';
 
 process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = resolve(
 	import.meta.dirname ?? module.path,
-	'..',
-	'..',
-	'dist',
-	'bin',
-	'harper.js'
+	'..', '..', '..', 'dist', 'pro', 'bin', 'harper.js'
 );
 
 const FIXTURE = resolve(import.meta.dirname ?? module.path, 'fixture-delete-echo-run');
-const REPAIR_TOOL = resolve(import.meta.dirname ?? module.path, '..', '..', 'dist', 'bin', 'repairDeleteEchoRuns.js');
+const REPAIR_TOOL = resolve(import.meta.dirname ?? module.path, '..', '..', '..', 'dist', 'pro', 'bin', 'repairDeleteEchoRuns.js');
 const TABLE = 'EchoTarget';
 const MAX_PAYLOAD = 256 * 1024;
 const Z_COPIES = 20_000;

@@ -1,6 +1,6 @@
 import { isMainThread } from 'node:worker_threads';
-import { ResidencyPlacementError } from '../core/resources/residencyMaps.ts';
-import { isValidFloor } from '../core/resources/originClosedFloor.ts';
+import { ResidencyPlacementError } from '../../resources/residencyMaps.ts';
+import { isValidFloor } from '../../resources/originClosedFloor.ts';
 
 // One shared load on writes. Higher bits invalidate cold admission across workers;
 // a bound writer holds bit 1 until its catalog maximum is durable.

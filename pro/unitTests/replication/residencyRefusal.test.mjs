@@ -1,5 +1,5 @@
 import assert from 'node:assert';
-import { registerResidencySender, residencyOwnerRefusing } from '#src/replication/residencyTopology';
+import { registerResidencySender, residencyOwnerRefusing } from '#src/pro/replication/residencyTopology';
 
 function fakeStore() {
 	const buffers = new Map();

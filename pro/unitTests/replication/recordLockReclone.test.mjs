@@ -2,12 +2,12 @@ import assert from 'node:assert';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { table } from '#src/core/resources/databases';
-import * as env from '#src/core/utility/environment/environmentManager';
-import { CONFIG_PARAMS } from '#src/core/utility/hdbTerms';
-import { cloneAttemptPath } from '#src/cloneNode/cloneAttempt';
-import { currentRow, fenceExternal, stageGeneration } from '#src/replication/recordLockHomes';
-import { everRecloned, markReclonedIfLockHistory } from '#src/replication/recordLockPoison';
+import { table } from '#src/resources/databases';
+import * as env from '#src/utility/environment/environmentManager';
+import { CONFIG_PARAMS } from '#src/utility/hdbTerms';
+import { cloneAttemptPath } from '#src/pro/cloneNode/cloneAttempt';
+import { currentRow, fenceExternal, stageGeneration } from '#src/pro/replication/recordLockHomes';
+import { everRecloned, markReclonedIfLockHistory } from '#src/pro/replication/recordLockPoison';
 
 const operator = { hdb_user: { username: 'op' } };
 

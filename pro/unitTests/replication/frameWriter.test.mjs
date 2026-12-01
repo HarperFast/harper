@@ -10,7 +10,7 @@
  */
 
 import { expect } from 'chai';
-import { FrameWriter } from '#src/replication/frameWriter';
+import { FrameWriter } from '#src/pro/replication/frameWriter';
 
 // Bytes of the current in-progress message: [encodingStart, position).
 const msg = (f) => Uint8Array.prototype.slice.call(f.encodingBuffer, f.encodingStart, f.position);

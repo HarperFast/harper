@@ -3,11 +3,11 @@ import { createServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { EventEmitter, once } from 'node:events';
 import { createRequire } from 'node:module';
-import { requestLeader } from '#src/cloneNode/leaderRequest';
-import { cloneSSHKeysFromLeader } from '#src/cloneNode/sshKeyClone';
+import { requestLeader } from '#src/pro/cloneNode/leaderRequest';
+import { cloneSSHKeysFromLeader } from '#src/pro/cloneNode/sshKeyClone';
 
 const require = createRequire(import.meta.url);
-const replicationConnection = require('#src/replication/replicationConnection');
+const replicationConnection = require('#src/pro/replication/replicationConnection');
 
 const DEADLINE_MS = 100;
 const sshKeysThrough = (requestLeader) =>

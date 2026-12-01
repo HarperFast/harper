@@ -5,10 +5,10 @@
  * in a worker, so the two run identical code against one buffer.
  */
 const path = require('node:path');
-const dist = path.join(__dirname, '../../../dist');
-const { table } = require(path.join(dist, 'core/resources/databases.js'));
-const transport = require(path.join(dist, 'replication/recordLockTransport.js'));
-const { getReplicationSharedStatus } = require(path.join(dist, 'replication/knownNodes.js'));
+const dist = path.join(__dirname, '..', '..', '..', '..', 'dist');
+const { table } = require(path.join(dist, 'resources', 'databases.js'));
+const transport = require(path.join(dist, 'pro', 'replication', 'recordLockTransport.js'));
+const { getReplicationSharedStatus } = require(path.join(dist, 'pro', 'replication', 'knownNodes.js'));
 
 function homesDigestThread(database, homes) {
 	const Item = table({ database, table: 'Item', attributes: [{ name: 'id', type: 'ID', isPrimaryKey: true }] });

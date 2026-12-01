@@ -13,9 +13,9 @@ import {
 	OWN_LINEAGE_POLL_MS,
 	createFreshnessBarrier,
 	isValidLogPosition,
-} from '#src/replication/recordLockFreshness';
-import { RECORD_LOCKS_CAPABILITY } from '#src/replication/protocolCapabilities';
-import { HOME_RESTART_RIDE_THROUGH_MS, RESTART_ATTEMPT_MS } from '#src/core/resources/recordLockCoordinator';
+} from '#src/pro/replication/recordLockFreshness';
+import { RECORD_LOCKS_CAPABILITY } from '#src/pro/replication/protocolCapabilities';
+import { HOME_RESTART_RIDE_THROUGH_MS, RESTART_ATTEMPT_MS } from '#src/resources/recordLockCoordinator';
 
 function harness(overrides = {}) {
 	const requests = [];

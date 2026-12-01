@@ -1,5 +1,5 @@
 import assert from 'node:assert';
-import { truncateCloseReason } from '#src/replication/replicationConnection';
+import { truncateCloseReason } from '#src/pro/replication/replicationConnection';
 
 describe('truncateCloseReason', () => {
 	it('returns a short reason unchanged', () => {

@@ -7,10 +7,10 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { setHdbBasePath } from '#src/core/utility/environment/environmentManager';
-import { encryptEnvelope, fingerprintOf } from '#src/core/utility/secretEnvelope';
-import { ENV_ENCRYPTED_PREFIX } from '#src/core/utility/envFile';
-import { getPrivateKeys } from '#src/core/security/keys';
+import { setHdbBasePath } from '#src/utility/environment/environmentManager';
+import { encryptEnvelope, fingerprintOf } from '#src/utility/secretEnvelope';
+import { ENV_ENCRYPTED_PREFIX } from '#src/utility/envFile';
+import { getPrivateKeys } from '#src/security/keys';
 import {
 	ensureFileKeys,
 	loadFileKeys,
@@ -20,8 +20,8 @@ import {
 	registerCustodyKeysInKeyStore,
 	ACTIVE_CUSTODY_KEY_NAME,
 	kidOfPrivateKeyPem,
-} from '#src/security/fileKeyCustody';
-import { buildCustody } from '#src/security/keyCustody';
+} from '#src/pro/security/fileKeyCustody';
+import { buildCustody } from '#src/pro/security/keyCustody';
 
 describe('fileKeyCustody', () => {
 	let baseDir;

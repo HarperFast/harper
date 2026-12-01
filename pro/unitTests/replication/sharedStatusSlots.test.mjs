@@ -3,8 +3,8 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
-import * as slots from '#src/replication/sharedStatusSlots';
-import { getReplicationSharedStatus } from '#src/replication/knownNodes';
+import * as slots from '#src/pro/replication/sharedStatusSlots';
+import { getReplicationSharedStatus } from '#src/pro/replication/knownNodes';
 
 const REPLICATION_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'replication');
 const REGISTRY_RELATIVE_PATH = 'sharedStatusSlots.ts';

@@ -5,8 +5,8 @@
 import assert from 'node:assert';
 import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
-import { table } from '#src/core/resources/databases';
-import { transaction } from '#src/core/resources/transaction';
+import { table } from '#src/resources/databases';
+import { transaction } from '#src/resources/transaction';
 import {
 	continuesEpoch,
 	flushAfterNow,
@@ -18,7 +18,7 @@ import {
 	ownLineage,
 	recoveryRangeFor,
 	recoveryStart,
-} from '#src/replication/ownOriginRecovery';
+} from '#src/pro/replication/ownOriginRecovery';
 import {
 	findOwnOriginRecoveryRange,
 	ORIGIN_CURSOR_OVERLAP_MS,
@@ -26,12 +26,12 @@ import {
 	isHeldOwnMessage,
 	isHeldOwnWrite,
 	ownMessagesLoggedAt,
-} from '#src/replication/replicationConnection';
+} from '#src/pro/replication/replicationConnection';
 import {
 	buildLocalCapabilities,
 	peerSupportsOwnOriginRecovery,
 	resolvePeerCapabilities,
-} from '#src/replication/protocolCapabilities';
+} from '#src/pro/replication/protocolCapabilities';
 
 const NOW = 1_800_000_000_000;
 const { setupTestDBPath } = createRequire(import.meta.url)('../testUtils.js');

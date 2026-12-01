@@ -4,7 +4,7 @@
  */
 
 import { expect } from 'chai';
-import { maybeLegacyCursorlessResumeStartForTest } from '#src/replication/replicationConnection';
+import { maybeLegacyCursorlessResumeStartForTest } from '#src/pro/replication/replicationConnection';
 
 const HOOK = 'HARPER_TEST_DISABLE_CURSORLESS_FULL_COPY';
 const NOW = 1_700_000_000_000;

@@ -12,24 +12,24 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
-import { table } from '#src/core/resources/databases';
-import { getDatabaseGeneration, persistOriginClosedFloor } from '#src/core/resources/auditStore';
-import { certifyOriginFloor, publishOriginFloor, getOriginClosedFloor } from '#src/core/resources/originClosedFloor';
-import { getIdOfRemoteNode } from '#src/core/resources/nodeIdMapping';
-import { membersDigest, readCopyBounds } from '#src/core/resources/subscriptionCheckpoint';
-import { setOriginCaptureIntervalForTests } from '#src/core/resources/transactionBroadcast';
-import { getThisNodeName } from '#src/core/server/nodeName';
+import { table } from '#src/resources/databases';
+import { getDatabaseGeneration, persistOriginClosedFloor } from '#src/resources/auditStore';
+import { certifyOriginFloor, publishOriginFloor, getOriginClosedFloor } from '#src/resources/originClosedFloor';
+import { getIdOfRemoteNode } from '#src/resources/nodeIdMapping';
+import { membersDigest, readCopyBounds } from '#src/resources/subscriptionCheckpoint';
+import { setOriginCaptureIntervalForTests } from '#src/resources/transactionBroadcast';
+import { getThisNodeName } from '#src/server/nodeName';
 import {
 	persistMergedCopyBounds,
 	persistCopyHole,
 	readCopyHoles,
 	settleCopyBounds,
 	HOLE_COPY_BOUND,
-} from '#src/replication/replicationConnection';
-import { PrimaryRocksDatabase } from '#src/core/resources/PrimaryRocksDatabase';
-import { OpenDBIObject } from '#src/core/utility/lmdb/OpenDBIObject';
-import { setMainIsWorker } from '#js/core/server/threads/manageThreads';
-import '#src/core/server/serverHelpers/serverUtilities';
+} from '#src/pro/replication/replicationConnection';
+import { PrimaryRocksDatabase } from '#src/resources/PrimaryRocksDatabase';
+import { OpenDBIObject } from '#src/utility/lmdb/OpenDBIObject';
+import { setMainIsWorker } from '#js/server/threads/manageThreads';
+import '#src/server/serverHelpers/serverUtilities';
 
 const { setupTestDBPath } = createRequire(import.meta.url)('../testUtils.js');
 

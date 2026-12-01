@@ -1,8 +1,8 @@
 import { startShardingBootstrap } from './shardingBootstrap.ts';
 import { registerResidencyConversion } from './residencyTopology.ts';
 import { SHARDING_CERTIFICATE_PRINCIPAL } from './shardingBootstrapRpc.ts';
-import { getResidencyMapTable, residencyDeclarationDatabases } from '../core/resources/residencyMaps.ts';
-import { ensureShardingConfiguration } from '../core/config/shardingConfiguration.ts';
+import { getResidencyMapTable, residencyDeclarationDatabases } from '../../resources/residencyMaps.ts';
+import { ensureShardingConfiguration } from '../../config/shardingConfiguration.ts';
 /**
  * This is the entry module is responsible for replicating data between nodes. It is a source for tables that are replicated
  * A typical exchange should look like:
@@ -24,10 +24,10 @@ import {
 	pendingOrRecordedDropTime,
 	onUpdatedTable,
 	onRemovedDB,
-} from '../core/resources/databases.ts';
-import { Resource } from '../core/resources/Resource.ts';
+} from '../../resources/databases.ts';
+import { Resource } from '../../resources/Resource.ts';
 import { tableReplicates } from './replicatedDatabases.ts';
-import { IterableEventQueue } from '../core/resources/IterableEventQueue.ts';
+import { IterableEventQueue } from '../../resources/IterableEventQueue.ts';
 import {
 	NodeReplicationConnection,
 	createWebSocket,
@@ -45,12 +45,12 @@ import {
 	setConnectionDownSinceReader,
 } from './recordLockTransport.ts';
 import { redactOperationForLog } from './logRedaction.ts';
-import { registerShutdownDrain } from '../core/components/shutdownDrain.ts';
+import { registerShutdownDrain } from '../../components/shutdownDrain.ts';
 import { hasProgressingBlobSends, drainBlobSends } from './blobSendDrain.ts';
-import { server } from '../core/server/Server.ts';
-import * as env from '../core/utility/environment/environmentManager.js';
-import * as logger from '../core/utility/logging/harper_logger.js';
-import { verifyCertificate } from '../core/security/certificateVerification/index.ts';
+import { server } from '../../server/Server.ts';
+import * as env from '../../utility/environment/environmentManager.js';
+import * as logger from '../../utility/logging/harper_logger.js';
+import { verifyCertificate } from '../../security/certificateVerification/index.ts';
 import { startOnMainThread as startSubscriptionsOnMainThread } from './subscriptionManager.ts';
 import {
 	subscribeToNodeUpdates,
@@ -62,14 +62,14 @@ import {
 	isValidNodeRecord,
 	readNodeForAuth,
 } from './knownNodes.ts';
-import { CONFIG_PARAMS, THREAD_TYPES } from '../core/utility/hdbTerms.ts';
-import { isWorkerPoolActive, isWorkerPoolPending } from '../core/server/threads/workerPools.ts';
-import { exportIdMapping, getIdOfRemoteNode } from '../core/resources/nodeIdMapping.ts';
+import { CONFIG_PARAMS, THREAD_TYPES } from '../../utility/hdbTerms.ts';
+import { isWorkerPoolActive, isWorkerPoolPending } from '../../server/threads/workerPools.ts';
+import { exportIdMapping, getIdOfRemoteNode } from '../../resources/nodeIdMapping.ts';
 import * as tls from 'node:tls';
-import { ServerError } from '../core/utility/errors/hdbError.js';
+import { ServerError } from '../../utility/errors/hdbError.js';
 import { isMainThread } from 'worker_threads';
-import { getHostnamesFromCertificate } from '../core/security/keys.js';
-import { clearThisNodeName } from '../core/server/nodeName';
+import { getHostnamesFromCertificate } from '../../security/keys.js';
+import { clearThisNodeName } from '../../server/nodeName';
 
 // allow this to register operations
 import './setNode.ts';

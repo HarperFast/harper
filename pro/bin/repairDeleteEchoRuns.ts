@@ -11,9 +11,9 @@ import {
 
 const USAGE = `Compacts echoed replicated-delete runs (harper-pro#826) out of a stopped Harper node's RocksDB transaction logs.
 
-  node dist/bin/repairDeleteEchoRuns.js <harper-root>            report what a repair would drop
-  node dist/bin/repairDeleteEchoRuns.js <harper-root> --apply    repair (Harper and its supervisor stopped)
-  node dist/bin/repairDeleteEchoRuns.js --restore <backup-dir>   put back the originals a repair replaced
+  node dist/pro/bin/repairDeleteEchoRuns.js <harper-root>            report what a repair would drop
+  node dist/pro/bin/repairDeleteEchoRuns.js <harper-root> --apply    repair (Harper and its supervisor stopped)
+  node dist/pro/bin/repairDeleteEchoRuns.js --restore <backup-dir>   put back the originals a repair replaced
 
 --apply and --restore hold the database open for their whole run, so they refuse while Harper has it open and
 Harper cannot start until they finish. A report taken while Harper runs is advisory. Run it only after every

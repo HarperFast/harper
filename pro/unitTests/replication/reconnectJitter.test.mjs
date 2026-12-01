@@ -1,6 +1,6 @@
 import assert from 'node:assert';
-import { NodeReplicationConnection } from '#src/replication/replicationConnection';
-import { notifyShardingRecoveryChange } from '#src/replication/shardingRecovery';
+import { NodeReplicationConnection } from '#src/pro/replication/replicationConnection';
+import { notifyShardingRecoveryChange } from '#src/pro/replication/shardingRecovery';
 
 const INITIAL_RETRY_TIME = 500;
 const MAX_RETRY_TIME = 30_000;

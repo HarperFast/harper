@@ -6,8 +6,8 @@
 import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import harperLogger from '../core/utility/logging/harper_logger.js';
-import type { Logger } from '../core/utility/logging/logger.ts';
+import harperLogger from '../../utility/logging/harper_logger.js';
+import type { Logger } from '../../utility/logging/logger.ts';
 const { forComponent } = harperLogger;
 
 const logger = forComponent('replication').conditional as Logger;

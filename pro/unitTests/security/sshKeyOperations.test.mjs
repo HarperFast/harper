@@ -76,14 +76,14 @@ describe('sshKeyOperations sealing', () => {
 
 	before(async function () {
 		this.timeout(60000);
-		envMgr = await import('#src/core/utility/environment/environmentManager');
-		terms = await import('#src/core/utility/hdbTerms');
-		({ server } = await import('#src/core/server/Server'));
-		core = await import('#src/core/resources/secretDecryptor');
-		custodyModule = await import('#src/security/keyCustody');
-		harperLogger = (await import('#src/core/utility/logging/harper_logger')).default;
-		ops = await import('#src/security/sshKeyOperations');
-		const { generateEd25519SSHKeyPair } = await import('#src/security/sshKeyGeneration');
+		envMgr = await import('#src/utility/environment/environmentManager');
+		terms = await import('#src/utility/hdbTerms');
+		({ server } = await import('#src/server/Server'));
+		core = await import('#src/resources/secretDecryptor');
+		custodyModule = await import('#src/pro/security/keyCustody');
+		harperLogger = (await import('#src/utility/logging/harper_logger')).default;
+		ops = await import('#src/pro/security/sshKeyOperations');
+		const { generateEd25519SSHKeyPair } = await import('#src/pro/security/sshKeyGeneration');
 		({ privateKey: PRIVATE_KEY, publicKey: PUBLIC_KEY } = await generateEd25519SSHKeyPair('harper:deploy'));
 		({ privateKey: ROTATED_KEY } = await generateEd25519SSHKeyPair('harper:rotated'));
 	});
@@ -155,10 +155,10 @@ describe('sshKeyOperations sealing', () => {
 	});
 
 	it('refuses an envelope sealed under a different cluster key', async () => {
-		const foreign = await import('#src/core/utility/secretEnvelope');
+		const foreign = await import('#src/utility/secretEnvelope');
 		const otherPem = makePem();
 		const otherKeys = custodyModule.custodyKeysFromPem(otherPem);
-		const fileModule = await import('#src/security/fileKeyCustody');
+		const fileModule = await import('#src/pro/security/fileKeyCustody');
 		const foreignEnvelope =
 			'enc:v1:' + foreign.encryptEnvelope(PRIVATE_KEY, fileModule.publicPemOf(otherPem), otherKeys.activeKid);
 
@@ -592,7 +592,7 @@ describe('sshKeyOperations sealing', () => {
 			// the lock is still held; waits use timers/promises because an earlier suite can leave the global
 			// setTimeout faked
 			const whileLockIsHeld = async (operation, check) => {
-				const { withComponentPreparationLock } = await import('#src/core/components/componentPreparationLock');
+				const { withComponentPreparationLock } = await import('#src/components/componentPreparationLock');
 				let pending;
 				await withComponentPreparationLock(sshDir, async () => {
 					pending = operation();
@@ -944,8 +944,8 @@ describe('sshKeyOperations sealing', () => {
 			// a cluster where the custody key has not reached this node yet (e.g. mid-clone) must not
 			// reject replicated keys — it stores the envelope it cannot read
 			const custodyKeys = custodyModule.custodyKeysFromPem(makePem());
-			const envelopeModule = await import('#src/core/utility/secretEnvelope');
-			const fileModule = await import('#src/security/fileKeyCustody');
+			const envelopeModule = await import('#src/utility/secretEnvelope');
+			const fileModule = await import('#src/pro/security/fileKeyCustody');
 			const envelope =
 				'enc:v1:' +
 				envelopeModule.encryptEnvelope(
@@ -1057,7 +1057,7 @@ describe('sshKeyOperations sealing', () => {
 				deploy: { name: 'deploy', key: PRIVATE_KEY, host: 'gh', hostname: 'example.com' },
 			};
 			let logged = [];
-			const { cloneSSHKeysFromLeader } = await import('#src/cloneNode/sshKeyClone');
+			const { cloneSSHKeysFromLeader } = await import('#src/pro/cloneNode/sshKeyClone');
 			const cloneFromLeader = () =>
 				cloneSSHKeysFromLeader({
 					requestLeader: async ({ operation, name }) =>
@@ -1107,7 +1107,7 @@ describe('sshKeyOperations sealing', () => {
 		});
 
 		const assertLoadsForGitDeploy = async () => {
-			const { materializeGitSSH } = await import('#src/core/components/Application');
+			const { materializeGitSSH } = await import('#src/components/Application');
 			const gitSSH = await materializeGitSSH();
 			try {
 				const sshConfig = gitSSH.command.match(/-F (\S+)/)[1];

@@ -20,7 +20,7 @@ import {
 	onCloneCopyFailure,
 	reportCloneCopyFailure,
 	reusableCloneAttemptId,
-} from '#src/cloneNode/cloneAttempt';
+} from '#src/pro/cloneNode/cloneAttempt';
 
 describe('clone-attempt marker (#737)', () => {
 	let rootPath;

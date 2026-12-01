@@ -6,7 +6,7 @@ import {
 	mergeDropMarkers,
 	rowsAround,
 	MAX_DROP_MARKERS_PER_FRAME,
-} from '#src/replication/tableLifecycle';
+} from '#src/pro/replication/tableLifecycle';
 
 describe('validateDropMarkers', () => {
 	it('keeps only well-formed entries and the newest drop per table', () => {

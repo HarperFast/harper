@@ -19,8 +19,8 @@ import {
 	recordLockOwnerFor,
 	releaseRecordLockOwner,
 	setRecordLockOwnership,
-} from '#src/replication/recordLockTransport';
-import { setMainIsWorker } from '#js/core/server/threads/manageThreads';
+} from '#src/pro/replication/recordLockTransport';
+import { setMainIsWorker } from '#js/server/threads/manageThreads';
 import {
 	acquireOnOwnerRelay,
 	forwardOverSessionHolder,
@@ -38,7 +38,7 @@ import {
 	releaseOnOwnerRelay,
 	setSessionHolderReader,
 	settleHopsOfExitedHolder,
-} from '#src/replication/recordLockRpc';
+} from '#src/pro/replication/recordLockRpc';
 
 const OWNER_THREAD = 8101;
 const SIBLING_THREAD = 8102;
@@ -224,7 +224,7 @@ describe('relaying a lock() to the coordinating worker', () => {
 	it('fences nothing for a revoke on an unstamped port while the database is ownerless', async () => {
 		// Both sides of the owner comparison are `undefined` during a handoff's ownerless window, so the
 		// comparison alone matches; the unstamped sender has to be rejected outright.
-		const coordinator = createRequire(import.meta.url)('#js/core/resources/recordLockCoordinator');
+		const coordinator = createRequire(import.meta.url)('#js/resources/recordLockCoordinator');
 		const revoking = coordinator.revokeRelayedAdmission;
 		const revoked = [];
 		coordinator.revokeRelayedAdmission = async (database, table, admissionId) => revoked.push(admissionId);
@@ -295,7 +295,7 @@ describe('relaying a lock() to the coordinating worker', () => {
  * no table registry or storage is involved.
  */
 describe('the owner side will only take an admission from the worker it belongs to', () => {
-	const coordinator = createRequire(import.meta.url)('#js/core/resources/recordLockCoordinator');
+	const coordinator = createRequire(import.meta.url)('#js/resources/recordLockCoordinator');
 	const HOLDER = 8202;
 	const OTHER = 8203;
 	let saved;

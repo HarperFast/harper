@@ -6,11 +6,11 @@
 import { expect } from 'chai';
 import { EventEmitter } from 'node:events';
 import { decode, encode } from 'msgpackr';
-import { replicateOverWS } from '#src/replication/replicationConnection';
+import { replicateOverWS } from '#src/pro/replication/replicationConnection';
 // Registers server.operation, which the receive path dispatches through.
-import '#src/core/server/serverHelpers/serverUtilities';
-import { server } from '#src/core/server/Server';
-import { ClientError, ServerError } from '#src/core/utility/errors/hdbError';
+import '#src/server/serverHelpers/serverUtilities';
+import { server } from '#src/server/Server';
+import { ClientError, ServerError } from '#src/utility/errors/hdbError';
 
 const OPERATION_REQUEST = 136;
 const OPERATION_RESPONSE = 137;

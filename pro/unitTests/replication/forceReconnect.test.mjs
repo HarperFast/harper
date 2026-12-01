@@ -12,7 +12,7 @@
 
 import { expect } from 'chai';
 import sinon from 'sinon';
-import { NodeReplicationConnection } from '#src/replication/replicationConnection';
+import { NodeReplicationConnection } from '#src/pro/replication/replicationConnection';
 
 describe('NodeReplicationConnection.forceReconnect', () => {
 	let clock;

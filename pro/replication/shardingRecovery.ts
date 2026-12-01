@@ -1,15 +1,15 @@
 import { createHash } from 'node:crypto';
-import { databases } from '../core/resources/databases.ts';
+import { databases } from '../../resources/databases.ts';
 import {
 	shardingNativeRoots,
 	shardingConvertedTables,
 	shardingBaselineState,
-} from '../core/resources/shardingCompleteness.ts';
-import { readResidencyMap, getResidencyConfiguration } from '../core/resources/residencyMaps.ts';
-import { getNodeNameForId } from '../core/resources/nodeIdMapping.ts';
+} from '../../resources/shardingCompleteness.ts';
+import { readResidencyMap, getResidencyConfiguration } from '../../resources/residencyMaps.ts';
+import { getNodeNameForId } from '../../resources/nodeIdMapping.ts';
 import { getHDBNodeTable, getReplicationSharedStatus } from './knownNodes.ts';
-import { server } from '../core/server/Server.ts';
-import { getThisNodeName } from '../core/server/nodeName.ts';
+import { server } from '../../server/Server.ts';
+import { getThisNodeName } from '../../server/nodeName.ts';
 import { readShardingHistory, frozenShardingOriginFloor } from './shardingBootstrapState.ts';
 import {
 	SHARDING_CERTIFICATE_GENERATION_POSITION,
@@ -19,7 +19,7 @@ import {
 	CONNECTION_STATE_POSITION,
 	CONNECTION_STATE_CONNECTED,
 } from './sharedStatusSlots.ts';
-import type { ResidencyMapSnapshot } from '../core/resources/residencyPolicy.ts';
+import type { ResidencyMapSnapshot } from '../../resources/residencyPolicy.ts';
 
 const certificateKey = Symbol.for('sharding-complete-baseline');
 const layouts = new WeakMap<ResidencyMapSnapshot, Map<number, string>>();

@@ -31,8 +31,8 @@ import {
 	runNodeUpdateWatcher,
 	getHDBNodeTable,
 	stopNodeUpdateWatcher,
-} from '#src/replication/knownNodes';
-import { ensureNode } from '#src/replication/subscriptionManager';
+} from '#src/pro/replication/knownNodes';
+import { ensureNode } from '#src/pro/replication/subscriptionManager';
 
 // Sentinel meaning "the POINT lookup throws for this key" — the present-but-undecodable (#352/#1163)
 // state, distinct from a clean null (a genuine remove_node tombstone).

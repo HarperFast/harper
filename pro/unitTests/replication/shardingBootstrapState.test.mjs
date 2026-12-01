@@ -1,12 +1,12 @@
 import assert from 'node:assert';
-import { table } from '#src/core/resources/databases';
+import { table } from '#src/resources/databases';
 import {
 	advanceShardingHistory,
 	readShardingHistory,
 	readShardingBaseline,
 	validateShardingFloors,
 	inheritShardingHistory,
-} from '#src/replication/shardingBootstrapState';
+} from '#src/pro/replication/shardingBootstrapState';
 
 describe('Durable sharding startup evidence', () => {
 	let catalog;

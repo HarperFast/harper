@@ -15,10 +15,10 @@
 
 import { expect } from 'chai';
 import { readFileSync, truncateSync, writeFileSync } from 'node:fs';
-import { createBlob, getFilePathForBlob } from '#src/core/resources/blob';
-import { table } from '#src/core/resources/databases';
-import { setHdbBasePath } from '#src/core/utility/environment/environmentManager';
-import { getBlobTransferKey, isDurableIdentityTie } from '#src/replication/replicationConnection';
+import { createBlob, getFilePathForBlob } from '#src/resources/blob';
+import { table } from '#src/resources/databases';
+import { setHdbBasePath } from '#src/utility/environment/environmentManager';
+import { getBlobTransferKey, isDurableIdentityTie } from '#src/pro/replication/replicationConnection';
 
 const VERSION = 1700000000000;
 const NODE_ID = 3;

@@ -1,16 +1,16 @@
 import assert from 'node:assert';
 import { createRequire } from 'node:module';
-import { table } from '#src/core/resources/databases';
-import { getIdOfRemoteNode } from '#src/core/resources/nodeIdMapping';
-import { getThisNodeName } from '#src/core/server/nodeName';
+import { table } from '#src/resources/databases';
+import { getIdOfRemoteNode } from '#src/resources/nodeIdMapping';
+import { getThisNodeName } from '#src/server/nodeName';
 import {
 	exportIdMappingWithUnnamed,
 	namesSentUnderAnotherId,
 	translateIdMap,
-} from '#src/replication/replicationConnection';
-import { unnamedOriginName } from '#src/replication/unnamedOrigins';
-import { setMainIsWorker } from '#js/core/server/threads/manageThreads';
-import '#src/core/server/serverHelpers/serverUtilities';
+} from '#src/pro/replication/replicationConnection';
+import { unnamedOriginName } from '#src/pro/replication/unnamedOrigins';
+import { setMainIsWorker } from '#js/server/threads/manageThreads';
+import '#src/server/serverHelpers/serverUtilities';
 
 const { setupTestDBPath } = createRequire(import.meta.url)('../testUtils.js');
 

@@ -4,7 +4,7 @@
  */
 import assert from 'node:assert';
 import { setTimeout as delay } from 'node:timers/promises';
-import '#src/replication/recordLockTransport';
+import '#src/pro/replication/recordLockTransport';
 import {
 	DEFAULT_HOMES_KEY,
 	MAX_EXPLICIT_DATABASES,
@@ -25,12 +25,12 @@ import {
 	setHomesDrainReader,
 	stageGeneration,
 	validateExplicit,
-} from '#src/replication/recordLockHomes';
-import { applyHomes, planSurvey } from '#src/replication/recordLockApply';
-import { dropNoCoordinatorEntry } from '#src/replication/recordLockRpc';
-import { transaction } from '#src/core/resources/transaction';
-import { LOCAL_ONLY } from '#src/core/resources/auditStore';
-import { getThisNodeName } from '#src/core/server/nodeName';
+} from '#src/pro/replication/recordLockHomes';
+import { applyHomes, planSurvey } from '#src/pro/replication/recordLockApply';
+import { dropNoCoordinatorEntry } from '#src/pro/replication/recordLockRpc';
+import { transaction } from '#src/resources/transaction';
+import { LOCAL_ONLY } from '#src/resources/auditStore';
+import { getThisNodeName } from '#src/server/nodeName';
 import {
 	cachedActiveGeneration,
 	createDisabledRecordLockTransport,
@@ -40,7 +40,7 @@ import {
 	refreshRecordLockHomesCache,
 	releaseRecordLockTransport,
 	setRecordLockHomesRowReader,
-} from '#src/replication/recordLockTransport';
+} from '#src/pro/replication/recordLockTransport';
 
 const ownRow = (database) => getRecordLockHomesTable().primaryStore.get(database);
 const defaultRow = (state) => ({ database: DEFAULT_HOMES_KEY, highestActedOn: 3, fenced: [], ...state });

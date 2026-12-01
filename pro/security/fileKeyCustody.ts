@@ -17,11 +17,11 @@
 import { join } from 'node:path';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { generateKeyPairSync, createPublicKey } from 'node:crypto';
-import { fingerprintOf } from '../core/utility/secretEnvelope.ts';
-import { getPrivateKeys } from '../core/security/keys.js';
-import { getHdbBasePath } from '../core/utility/environment/environmentManager.js';
-import { LICENSE_KEY_DIR_NAME } from '../core/utility/hdbTerms.ts';
-import logger from '../core/utility/logging/harper_logger.js';
+import { fingerprintOf } from '../../utility/secretEnvelope.ts';
+import { getPrivateKeys } from '../../security/keys.js';
+import { getHdbBasePath } from '../../utility/environment/environmentManager.js';
+import { LICENSE_KEY_DIR_NAME } from '../../utility/hdbTerms.ts';
+import logger from '../../utility/logging/harper_logger.js';
 
 /** kid → private key PEM, plus the kid encrypt-side consumers (getPublicKey) use. */
 export interface CustodyKeys {

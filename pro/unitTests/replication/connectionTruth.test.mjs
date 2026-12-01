@@ -18,7 +18,7 @@ import {
 	CONNECTION_STATE_DOWN,
 	CONNECTION_STATE_CONNECTED,
 	LIVENESS_STALE_MS,
-} from '#src/replication/replicationConnection';
+} from '#src/pro/replication/replicationConnection';
 
 const NOW = 1_000_000_000;
 

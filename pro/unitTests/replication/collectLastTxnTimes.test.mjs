@@ -13,7 +13,7 @@
  */
 
 import { expect } from 'chai';
-import { collectLastTxnTimes } from '#src/replication/replicationConnection';
+import { collectLastTxnTimes } from '#src/pro/replication/replicationConnection';
 
 // A `seq` entry whose `value` getter throws — models a decode that throws on access rather than
 // returning null (older/edge encodings). Must be skipped just like a null value.

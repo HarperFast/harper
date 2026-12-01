@@ -40,9 +40,9 @@ import {
 	countAlreadyConfirmedPeers,
 	filterReplicationRecipients,
 	assertResidentsReachable,
-} from '#src/replication/knownNodes';
+} from '#src/pro/replication/knownNodes';
 
-import { get, setProperty } from '#src/core/utility/environment/environmentManager';
+import { get, setProperty } from '#src/utility/environment/environmentManager';
 import {
 	ACKED_CONFIRMATION_MARKER_POSITION,
 	CONFIRMATION_MARKERS_SUPPORTED,
@@ -50,7 +50,7 @@ import {
 	CONFIRMATION_STATUS_POSITION,
 	PEER_CONFIRMATION_MARKERS_POSITION,
 	REPLICATION_SHARED_STATUS_SLOTS,
-} from '#src/replication/sharedStatusSlots';
+} from '#src/pro/replication/sharedStatusSlots';
 
 function keyStatus(confirmed) {
 	const status = new Float64Array(REPLICATION_SHARED_STATUS_SLOTS);

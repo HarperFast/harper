@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { startHarper, killHarper, getNextAvailableLoopbackAddress } from '@harperfast/integration-testing';
 import { sendOperation, postOperation, waitForCondition, stopAndTeardownNodes } from './clusterShared.mjs';
 
-const currentBinary = join(import.meta.dirname, '../../dist/bin/harper.js');
+const currentBinary = join(import.meta.dirname, '..', '..', '..', 'dist', 'pro', 'bin', 'harper.js');
 const fixture = join(import.meta.dirname, 'fixture-residency-conversion');
 // Above threads.shutdownTimeout, so Harper's own deadline ends a stop, not a SIGKILL that makes the next boot replay.
 const SHUTDOWN_GRACE_MS = 30_000;

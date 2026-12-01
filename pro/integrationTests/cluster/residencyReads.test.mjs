@@ -5,9 +5,9 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { startHarper, teardownHarper, getNextAvailableLoopbackAddress } from '@harperfast/integration-testing';
 import { sendOperation, stopNodeProcess, waitForCondition } from './clusterShared.mjs';
-import { LATENCY_POSITION, REPLICATION_SHARED_STATUS_SLOTS } from '../../dist/replication/sharedStatusSlots.js';
+import { LATENCY_POSITION, REPLICATION_SHARED_STATUS_SLOTS } from '../../../dist/pro/replication/sharedStatusSlots.js';
 
-process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(import.meta.dirname, '..', '..', 'dist', 'bin', 'harper.js');
+process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(import.meta.dirname, '..', '..', '..', 'dist', 'pro', 'bin', 'harper.js');
 const ALL_REPLICAS = process.env.HARPER_STORAGE_ENGINE === 'lmdb' ? '*' : '*;confirm=3';
 const FIXTURE = join(import.meta.dirname, 'fixture-residency-confirmation');
 

@@ -16,7 +16,7 @@
 
 import { expect } from 'chai';
 import { EventEmitter } from 'node:events';
-import { waitForDrainOrSocketEnd } from '#src/replication/replicationConnection';
+import { waitForDrainOrSocketEnd } from '#src/pro/replication/replicationConnection';
 
 describe('waitForDrainOrSocketEnd', () => {
 	it('resolves when the socket emits drain', async () => {

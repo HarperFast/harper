@@ -3,7 +3,7 @@ import {
 	isExplicitDatabaseSubscription,
 	isReplicatedDatabase,
 	tableReplicates,
-} from '#src/replication/replicatedDatabases';
+} from '#src/pro/replication/replicatedDatabases';
 
 describe('isReplicatedDatabase', () => {
 	it('accepts everything when replication.databases is unset or a wildcard', () => {

@@ -12,7 +12,7 @@ const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 describe('Harper Pro product name', () => {
 	it('is the PRODUCT_NAME of the compiled core', () => {
-		const { PRODUCT_NAME } = createRequire(import.meta.url)(join(REPO_ROOT, 'dist/core/utility/packageUtils.js'));
+		const { PRODUCT_NAME } = createRequire(import.meta.url)(join(REPO_ROOT, '..', 'dist', 'utility', 'packageUtils.js'));
 		assert.equal(PRODUCT_NAME, 'Harper Pro');
 	});
 
@@ -20,7 +20,7 @@ describe('Harper Pro product name', () => {
 		this.timeout(30_000);
 		const home = mkdtempSync(join(tmpdir(), 'harper-pro-help-'));
 		try {
-			const output = execFileSync(process.execPath, [join(REPO_ROOT, 'dist/bin/harper.js'), 'help'], {
+			const output = execFileSync(process.execPath, [join(REPO_ROOT, '..', 'dist', 'pro', 'bin', 'harper.js'), 'help'], {
 				encoding: 'utf8',
 				env: { ...process.env, HOME: home },
 				timeout: 25_000,

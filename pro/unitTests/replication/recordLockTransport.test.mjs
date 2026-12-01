@@ -9,7 +9,7 @@
 import assert from 'node:assert';
 import { createHash } from 'node:crypto';
 
-import { notifyThreadExit, setMainIsWorker, workers } from '#js/core/server/threads/manageThreads';
+import { notifyThreadExit, setMainIsWorker, workers } from '#js/server/threads/manageThreads';
 import {
 	LOCK_CAPABILITY_SUPPORTED,
 	LOCK_CAPABILITY_UNKNOWN,
@@ -58,7 +58,7 @@ import {
 	ensureStartupHomeIncarnation,
 	releaseRecordLockTransport,
 	setRecordLockOwnership,
-} from '#src/replication/recordLockTransport';
+} from '#src/pro/replication/recordLockTransport';
 import {
 	DELEGATE_OPERATION,
 	RECALL_OPERATION,
@@ -66,19 +66,19 @@ import {
 	executeRecall,
 	executeRecallIncarnation,
 	setRecordLockOwnershipReaders,
-} from '#src/replication/recordLockRpc';
-import { RECORD_LOCKS_CAPABILITY } from '#src/replication/protocolCapabilities';
-import { REPLICATION_SHARED_STATUS_SLOTS, getReplicationSharedStatus } from '#src/replication/knownNodes';
+} from '#src/pro/replication/recordLockRpc';
+import { RECORD_LOCKS_CAPABILITY } from '#src/pro/replication/protocolCapabilities';
+import { REPLICATION_SHARED_STATUS_SLOTS, getReplicationSharedStatus } from '#src/pro/replication/knownNodes';
 import {
 	HOMES_DIGEST_CHANGE,
 	HOMES_DIGEST_WRITER,
 	resetReplicationSharedStatus,
-} from '#src/replication/sharedStatusSlots';
-import { FIRE_COUNTER_BASE_POSITION, FIRE_MECHANISMS } from '#src/replication/replicationConnection';
-import { setActiveWorkerPools } from '#src/core/server/threads/workerPools';
-import { getClusterLockTransport, LockCoordinator } from '#src/core/resources/recordLockCoordinator';
-import { server } from '#src/core/server/Server';
-import { table } from '#src/core/resources/databases';
+} from '#src/pro/replication/sharedStatusSlots';
+import { FIRE_COUNTER_BASE_POSITION, FIRE_MECHANISMS } from '#src/pro/replication/replicationConnection';
+import { setActiveWorkerPools } from '#src/server/threads/workerPools';
+import { getClusterLockTransport, LockCoordinator } from '#src/resources/recordLockCoordinator';
+import { server } from '#src/server/Server';
+import { table } from '#src/resources/databases';
 
 /** Enough of an audit store for `getReplicationSharedStatus`: one stable buffer per (db, peer) key. */
 function fakeAuditStore() {

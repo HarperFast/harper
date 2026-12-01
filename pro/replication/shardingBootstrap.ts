@@ -8,7 +8,7 @@ import {
 } from './shardingOriginAdmission.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { isMainThread } from 'node:worker_threads';
-import { databases, getDatabases, databaseResidencyBlockReason, onRemovedDB } from '../core/resources/databases.ts';
+import { databases, getDatabases, databaseResidencyBlockReason, onRemovedDB } from '../../resources/databases.ts';
 import {
 	readResidencyMap,
 	getResidencyMapTable,
@@ -17,31 +17,31 @@ import {
 	setResidencyBaselineGuard,
 	acquireResidencyMapFence,
 	ResidencyPlacementError,
-} from '../core/resources/residencyMaps.ts';
+} from '../../resources/residencyMaps.ts';
 import {
 	shardingNativeRoots,
 	shardingConvertedTables,
 	hasExistingOwnerAssertion,
 	shardingBaselineState,
-} from '../core/resources/shardingCompleteness.ts';
-import { certifyOriginFloor, publishOriginFloor, isValidFloor } from '../core/resources/originClosedFloor.ts';
+} from '../../resources/shardingCompleteness.ts';
+import { certifyOriginFloor, publishOriginFloor, isValidFloor } from '../../resources/originClosedFloor.ts';
 import {
 	persistOriginClosedFloor,
 	readOriginClosedFloor,
 	getDatabaseGeneration,
 	getAuditFloor,
-} from '../core/resources/auditStore.ts';
-import { server } from '../core/server/Server.ts';
-import { getThisNodeName } from '../core/server/nodeName.ts';
+} from '../../resources/auditStore.ts';
+import { server } from '../../server/Server.ts';
+import { getThisNodeName } from '../../server/nodeName.ts';
 import {
 	broadcast,
 	onMessageByType,
 	requestFromMainThread,
 	answerMainThreadRequests,
-} from '../core/server/threads/manageThreads.ts';
-import * as logger from '../core/utility/logging/harper_logger.ts';
-import { exportIdMapping } from '../core/resources/nodeIdMapping.ts';
-import { registerShutdownDrain } from '../core/components/shutdownDrain.ts';
+} from '../../server/threads/manageThreads.ts';
+import * as logger from '../../utility/logging/harper_logger.ts';
+import { exportIdMapping } from '../../resources/nodeIdMapping.ts';
+import { registerShutdownDrain } from '../../components/shutdownDrain.ts';
 import { createBackoff } from './backoff.ts';
 import { cloneAttemptSource } from '../cloneNode/cloneAttempt.ts';
 import { isResidencyRecord } from './residencyWire.ts';

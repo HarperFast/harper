@@ -5,8 +5,8 @@
  */
 import assert from 'node:assert';
 import { performance } from 'node:perf_hooks';
-import { LockCoordinator, homeFor, ringKeyFor } from '#src/core/resources/recordLockCoordinator';
-import { digestOf, planActivate, planStage, provesQuiescence } from '#src/replication/recordLockHomes';
+import { LockCoordinator, homeFor, ringKeyFor } from '#src/resources/recordLockCoordinator';
+import { digestOf, planActivate, planStage, provesQuiescence } from '#src/pro/replication/recordLockHomes';
 
 const LEASE = 1_000;
 const WAIT = 500;

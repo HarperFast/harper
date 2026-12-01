@@ -1,16 +1,16 @@
 import { type ValidatedLicense, validateLicense, initPublicKey } from './validation.ts';
-import { ClientError } from '../core/utility/errors/hdbError.js';
-import { onAnalyticsAggregate } from '../core/resources/analytics/write.ts';
-import { transaction } from '../core/resources/transaction.ts';
-import { databases } from '../core/resources/databases.ts';
+import { ClientError } from '../../utility/errors/hdbError.js';
+import { onAnalyticsAggregate } from '../../resources/analytics/write.ts';
+import { transaction } from '../../resources/transaction.ts';
+import { databases } from '../../resources/databases.ts';
 import { watch } from 'chokidar';
 import path from 'node:path';
 import * as fs from 'node:fs/promises';
 import type { Stats } from 'node:fs';
-import * as configUtils from '../core/config/configUtils.js';
-import * as logger from '../core/utility/logging/harper_logger.js';
-import { server } from '../core/server/Server.ts';
-import { universalHeaders } from '../core/server/http.ts';
+import * as configUtils from '../../config/configUtils.js';
+import * as logger from '../../utility/logging/harper_logger.js';
+import { server } from '../../server/Server.ts';
+import { universalHeaders } from '../../server/http.ts';
 
 class ExistingLicenseError extends Error {}
 

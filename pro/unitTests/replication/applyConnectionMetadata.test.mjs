@@ -1,5 +1,5 @@
 import assert from 'node:assert';
-import { applyConnectionMetadata, canClearCapabilitiesForNewSocket } from '#src/replication/subscriptionManager';
+import { applyConnectionMetadata, canClearCapabilitiesForNewSocket } from '#src/pro/replication/subscriptionManager';
 
 const CAPABILITIES_A = Object.freeze({
 	protocolVersion: 2,

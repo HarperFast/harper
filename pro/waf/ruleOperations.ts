@@ -19,7 +19,7 @@
  *                    decision b); unspecified fields are preserved from the existing row
  */
 
-import { ClientError } from '../core/utility/errors/hdbError.ts';
+import { ClientError } from '../../utility/errors/hdbError.ts';
 import { type WafRule, validateRule } from './rules.ts';
 
 /**

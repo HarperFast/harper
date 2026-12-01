@@ -1,4 +1,4 @@
-import { shardingNativeRoots, shardingBaselineState } from '../core/resources/shardingCompleteness.ts';
+import { shardingNativeRoots, shardingBaselineState } from '../../resources/shardingCompleteness.ts';
 import {
 	shardingInitialFloor,
 	noteShardingOriginStart,
@@ -8,7 +8,7 @@ import {
 	missingShardingOriginStart,
 	canResumeShardingHistory,
 } from './shardingBootstrap.ts';
-import { databaseBaselineHoldReason } from '../core/resources/databaseLiveGuard.ts';
+import { databaseBaselineHoldReason } from '../../resources/databaseLiveGuard.ts';
 import { SHARDING_BOOTSTRAP_OPERATION, receiveShardingBootstrap } from './shardingBootstrapRpc.ts';
 import {
 	shardingLayout,
@@ -25,7 +25,7 @@ import {
 	shardingCursorAdmission,
 	recordShardingWait,
 } from './shardingRecovery.ts';
-import { HAS_RESIDENCY_SLOT, FULL_WRITE_HEAD } from '../core/resources/RecordEncoder.ts';
+import { HAS_RESIDENCY_SLOT, FULL_WRITE_HEAD } from '../../resources/RecordEncoder.ts';
 import {
 	readResidencyMap,
 	installResidencyMap,
@@ -34,12 +34,12 @@ import {
 	getResidencyConfiguration,
 	ResidencyPlacementError,
 	ResidencyConfigurationError,
-} from '../core/resources/residencyMaps.ts';
+} from '../../resources/residencyMaps.ts';
 import {
 	sameResidencyPolicy,
 	validateResidencyMap,
 	type ResidencyMapSnapshot,
-} from '../core/resources/residencyPolicy.ts';
+} from '../../resources/residencyPolicy.ts';
 import {
 	recordResidencyConfiguration,
 	recordShardingRecoveryCapability,
@@ -56,8 +56,8 @@ import {
 	isResidencyRecord,
 } from './residencyWire.ts';
 import { peerSupportsResidencySlots } from './protocolCapabilities.ts';
-import { onShardingConfigurationChange } from '../core/config/shardingConfiguration.ts';
-import type { Logger } from '../core/utility/logging/logger.ts';
+import { onShardingConfigurationChange } from '../../config/shardingConfiguration.ts';
+import type { Logger } from '../../utility/logging/logger.ts';
 import { createHash, randomUUID, type Hash } from 'node:crypto';
 import { toBufferKey } from 'ordered-binary';
 import {
@@ -78,10 +78,10 @@ import {
 	tableDropEpoch,
 	stampTableCreatedTime,
 	tableLifecycleTime,
-} from '../core/resources/databases.ts';
-import { TableGenerationDroppedError, DatabaseShardingHeldError } from '../core/utility/errors/hdbError.ts';
+} from '../../resources/databases.ts';
+import { TableGenerationDroppedError, DatabaseShardingHeldError } from '../../utility/errors/hdbError.ts';
 import { validateDropMarkers, mergeDropMarkers, rowsAround, MAX_DROP_MARKERS_PER_FRAME } from './tableLifecycle.ts';
-import type { TableDropMarker } from '../core/resources/databases.ts';
+import type { TableDropMarker } from '../../resources/databases.ts';
 import {
 	createAuditEntry,
 	Decoder,
@@ -102,15 +102,15 @@ import {
 	getAuditFloor,
 	getLogPurgeBounds,
 	getLogPurgeTrackedFrom,
-} from '../core/resources/auditStore.ts';
-import { isValidFloor, originFloorsDurable } from '../core/resources/originClosedFloor.ts';
+} from '../../resources/auditStore.ts';
+import { isValidFloor, originFloorsDurable } from '../../resources/originClosedFloor.ts';
 import {
 	COPY_BOUND_KEY,
 	type CopyBoundChange,
 	readCopyBounds,
 	readOriginStateEpoch,
 	writeCopyBounds,
-} from '../core/resources/subscriptionCheckpoint.ts';
+} from '../../resources/subscriptionCheckpoint.ts';
 import { RocksDatabase } from '@harperfast/rocksdb-js';
 import {
 	exportIdMapping,
@@ -118,9 +118,9 @@ import {
 	getNodeNameForId,
 	remoteToLocalNodeId,
 	getThisNodeId,
-} from '../core/resources/nodeIdMapping.ts';
-import { whenNextTransaction } from '../core/resources/transactionBroadcast.ts';
-import { contextStorage } from '../core/resources/transaction.ts';
+} from '../../resources/nodeIdMapping.ts';
+import { whenNextTransaction } from '../../resources/transactionBroadcast.ts';
+import { contextStorage } from '../../resources/transaction.ts';
 import {
 	replicationCertificateAuthorities,
 	forEachReplicatedDatabase,
@@ -179,13 +179,13 @@ import {
 } from './recordLockTransport.ts';
 import { ANY_TABLE, markReclonedIfLockHistory, poison as poisonRecordLockPair } from './recordLockPoison.ts';
 import { recoveryRangeFor, settleOwnOriginReport } from './ownOriginRecovery.ts';
-import { decodeLockControlPayload } from '../core/resources/recordLockCoordinator.ts';
+import { decodeLockControlPayload } from '../../resources/recordLockCoordinator.ts';
 import { CLUSTER_RECORD_LOCKS_ENABLED } from './recordLockConfig.ts';
 import { requiresLegacyCopyVerification, verifyLegacyCopyBaseline } from './legacyCopy.ts';
-import { getThisNodeName } from '../core/server/nodeName.ts';
-import { isDedicatedPoolWorker } from '../core/server/threads/workerPools.ts';
-import * as env from '../core/utility/environment/environmentManager.js';
-import { CONFIG_PARAMS, THREAD_TYPES } from '../core/utility/hdbTerms.ts';
+import { getThisNodeName } from '../../server/nodeName.ts';
+import { isDedicatedPoolWorker } from '../../server/threads/workerPools.ts';
+import * as env from '../../utility/environment/environmentManager.js';
+import { CONFIG_PARAMS, THREAD_TYPES } from '../../utility/hdbTerms.ts';
 import { registerBlobSend, noteBlobSendProgress, endBlobSend, isDrainingBlobSends } from './blobSendDrain.ts';
 import {
 	PARK_WARN_MS,
@@ -220,14 +220,14 @@ import {
 	lastValueEncoding,
 	METADATA,
 	storedFieldsOnly,
-} from '../core/resources/RecordEncoder.ts';
-import { INVALIDATED, REPLICA, fullWriteHeadKey } from '../core/resources/Table.ts';
-import { server } from '../core/server/Server.ts';
+} from '../../resources/RecordEncoder.ts';
+import { INVALIDATED, REPLICA, fullWriteHeadKey } from '../../resources/Table.ts';
+import { server } from '../../server/Server.ts';
 import { decode, encode, Packr } from 'msgpackr';
 import { createStructon } from 'structon';
 import { WebSocket } from 'ws';
 import { threadId, workerData } from 'node:worker_threads';
-import harperLogger from '../core/utility/logging/harper_logger.js';
+import harperLogger from '../../utility/logging/harper_logger.js';
 const { forComponent, errorToString } = harperLogger;
 import { disconnectedFromNode, connectedToNode, ensureNode } from './subscriptionManager.ts';
 import { materializeOperationResponse } from './materializeOperationResponse.ts';
@@ -238,7 +238,7 @@ import {
 	holdsCopyStartFromPeerForTest,
 } from './copyStartHoldForTest.ts';
 import { EventEmitter } from 'events';
-import { createTLSSelector } from '../core/security/keys.js';
+import { createTLSSelector } from '../../security/keys.js';
 import * as tls from 'node:tls';
 import {
 	getHDBNodeTable,
@@ -259,7 +259,7 @@ import {
 import * as process from 'node:process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isIP, type Socket } from 'node:net';
-import { recordAction } from '../core/resources/analytics/write.ts';
+import { recordAction } from '../../resources/analytics/write.ts';
 import {
 	createBlob,
 	createBlobFromStoredBody,
@@ -278,7 +278,7 @@ import {
 	registerBlobReceiveInFlight,
 	unregisterBlobReceiveInFlight,
 	BLOB_UNAVAILABLE_STATUS,
-} from '../core/resources/blob.ts';
+} from '../../resources/blob.ts';
 import { PassThrough, Transform, pipeline, type Readable } from 'node:stream';
 import { createInflate } from 'node:zlib';
 import { FrameWriter } from './frameWriter.ts';

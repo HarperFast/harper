@@ -1,5 +1,5 @@
 import assert from 'node:assert';
-import { createRepairPacing } from '#src/replication/blobRepair';
+import { createRepairPacing } from '#src/pro/replication/blobRepair';
 
 describe('blob repair pacing', () => {
 	it('starts its failure-run budget at the first unrepairable record', () => {

@@ -7,7 +7,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { expect } from 'chai';
-import { createThrottleState, decideThrottledWarn, WARN_THROTTLE_MS } from '#src/replication/blobSendWarnThrottle';
+import { createThrottleState, decideThrottledWarn, WARN_THROTTLE_MS } from '#src/pro/replication/blobSendWarnThrottle';
 
 const parkWarnEnvName = 'HARPER_BLOB_SEND_PARK_WARN_MS';
 
@@ -21,7 +21,7 @@ function readParkWarnMs(value) {
 			[
 				'--input-type=module',
 				'--eval',
-				"import { PARK_WARN_MS } from '#src/replication/blobSendWarnThrottle'; process.stdout.write(String(PARK_WARN_MS));",
+				"import { PARK_WARN_MS } from '#src/pro/replication/blobSendWarnThrottle'; process.stdout.write(String(PARK_WARN_MS));",
 			],
 			{ cwd: new URL('../..', import.meta.url), encoding: 'utf8', env }
 		)

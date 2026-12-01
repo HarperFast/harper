@@ -5,8 +5,8 @@
  */
 
 import { expect } from 'chai';
-import { redactOperationForLog } from '#src/replication/logRedaction';
-import { UNLOGGABLE_OPERATION_FIELDS } from '#src/core/server/serverHelpers/serverUtilities';
+import { redactOperationForLog } from '#src/pro/replication/logRedaction';
+import { UNLOGGABLE_OPERATION_FIELDS } from '#src/server/serverHelpers/serverUtilities';
 
 describe('redactOperationForLog', () => {
 	it('masks ssh key contents, passwords, and auth headers', () => {

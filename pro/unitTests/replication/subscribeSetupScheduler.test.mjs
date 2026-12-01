@@ -4,7 +4,7 @@ import {
 	createSubscribeSetupScheduler,
 	dispatchSubscriptionNodes,
 	dispatchSubscriptionRequest,
-} from '#src/replication/subscriptionManager';
+} from '#src/pro/replication/subscriptionManager';
 
 const URL_A = 'wss://peer-a:9933';
 const URL_B = 'wss://peer-b:9933';

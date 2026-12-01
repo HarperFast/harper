@@ -30,8 +30,8 @@ import {
 	resolvePeerCapabilities,
 	samePeerCapabilities,
 	subscriptionSetupCapabilityFrom,
-} from '#src/replication/protocolCapabilities';
-import { resolveSubscriptionSetupCapability } from '#src/replication/replicationConnection';
+} from '#src/pro/replication/protocolCapabilities';
+import { resolveSubscriptionSetupCapability } from '#src/pro/replication/replicationConnection';
 
 const NODE_NAME = 140;
 

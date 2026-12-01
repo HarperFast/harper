@@ -9,7 +9,7 @@ import {
 	pickReplicaShard,
 	requireLeaderMaps,
 	slotOwningShards,
-} from '#src/cloneNode/cloneShard';
+} from '#src/pro/cloneNode/cloneShard';
 
 const refuses = (input, message) =>
 	assert.throws(

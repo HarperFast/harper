@@ -1,11 +1,11 @@
 import { peerSupportsShardingRecovery, type ResolvedPeerCapabilities } from './protocolCapabilities.ts';
 import { assertShardingStartupReady, shardingBootstrapStatus } from './shardingBootstrap.ts';
 import { shardingWaitingOrigins } from './shardingRecovery.ts';
-import { compareResidencyPlacement } from '../core/resources/residencyConversion.ts';
-import type { ResidencyMapSnapshot } from '../core/resources/residencyPolicy.ts';
-import { getWorkerIndex } from '../core/server/threads/manageThreads.js';
-import { isDedicatedPoolWorker } from '../core/server/threads/workerPools.ts';
-import { databases, databaseResidencyBlockReason } from '../core/resources/databases.ts';
+import { compareResidencyPlacement } from '../../resources/residencyConversion.ts';
+import type { ResidencyMapSnapshot } from '../../resources/residencyPolicy.ts';
+import { getWorkerIndex } from '../../server/threads/manageThreads.js';
+import { isDedicatedPoolWorker } from '../../server/threads/workerPools.ts';
+import { databases, databaseResidencyBlockReason } from '../../resources/databases.ts';
 import {
 	getResidencyConfiguration,
 	readResidencyMap,
@@ -14,10 +14,10 @@ import {
 	residencyDeclarationDatabases,
 	ResidencyPlacementError,
 	assertResidencyEngine,
-} from '../core/resources/residencyMaps.ts';
-import { server } from '../core/server/Server.ts';
-import { ClientError } from '../core/utility/errors/hdbError.ts';
-import * as logger from '../core/utility/logging/harper_logger.ts';
+} from '../../resources/residencyMaps.ts';
+import { server } from '../../server/Server.ts';
+import { ClientError } from '../../utility/errors/hdbError.ts';
+import * as logger from '../../utility/logging/harper_logger.ts';
 import { getHDBNodeTable, getReplicationRecipients } from './knownNodes.ts';
 import { PING_TIMEOUT, copyHoleStatus, resolveDatabaseStores } from './replicationConnection.ts';
 

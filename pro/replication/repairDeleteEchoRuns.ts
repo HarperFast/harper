@@ -742,7 +742,7 @@ function backupDirs(databasePath: string): string[] {
 
 function unfinishedRepairMessage(backupDir: string): string {
 	return (
-		`restore it with: node dist/bin/repairDeleteEchoRuns.js --restore ${backupDir}\n` +
+		`restore it with: node dist/pro/bin/repairDeleteEchoRuns.js --restore ${backupDir}\n` +
 		`or, if Harper has run on this database since, keep the database as it is (each file is wholly original or ` +
 		`wholly repaired) by deleting ${backupDir}`
 	);

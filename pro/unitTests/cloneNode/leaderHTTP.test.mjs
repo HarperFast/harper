@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { Readable } from 'node:stream';
 import { encode as cborEncode } from 'cbor-x';
-import { postToLeader, readLeaderResponse, readPackageResponse } from '#src/cloneNode/leaderHTTP';
+import { postToLeader, readLeaderResponse, readPackageResponse } from '#src/pro/cloneNode/leaderHTTP';
 
 describe('leaderHTTP', () => {
 	let server;

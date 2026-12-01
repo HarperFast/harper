@@ -7,7 +7,7 @@
  * "accepts nothing", never as acceptance).
  */
 import { expect } from 'chai';
-import { acceptedBlobCodecs, parseAcceptedBlobCodecs } from '#src/replication/replicationConnection';
+import { acceptedBlobCodecs, parseAcceptedBlobCodecs } from '#src/pro/replication/replicationConnection';
 
 describe('acceptedBlobCodecs (advertisement + kill switch)', () => {
 	it('advertises deflate by default', () => {

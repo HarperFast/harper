@@ -8,7 +8,7 @@ import {
 	getConfiguredRoutes,
 	pendingSelfCatchupNode,
 	replaceConfiguredRoutes,
-} from '#src/replication/subscriptionManager';
+} from '#src/pro/replication/subscriptionManager';
 
 describe('subscription routing and connection ownership', () => {
 	const previousRoutes = [...getConfiguredRoutes()];

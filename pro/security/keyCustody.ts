@@ -24,12 +24,12 @@
  * custody provider that comes up late heals the skipped values.
  */
 import { workerData } from 'node:worker_threads';
-import { registerSecretCustody, type SecretCustody } from '../core/resources/secretDecryptor.ts';
-import { registerWorkerDataProvider } from '../core/server/threads/manageThreads.js';
-import { THREAD_TYPES } from '../core/utility/hdbTerms.ts';
-import { ENV_ENCRYPTED_PREFIX } from '../core/utility/envFile.ts';
-import { parseEnvelopeFields, decryptEnvelope } from '../core/utility/secretEnvelope.ts';
-import logger from '../core/utility/logging/harper_logger.js';
+import { registerSecretCustody, type SecretCustody } from '../../resources/secretDecryptor.ts';
+import { registerWorkerDataProvider } from '../../server/threads/manageThreads.js';
+import { THREAD_TYPES } from '../../utility/hdbTerms.ts';
+import { ENV_ENCRYPTED_PREFIX } from '../../utility/envFile.ts';
+import { parseEnvelopeFields, decryptEnvelope } from '../../utility/secretEnvelope.ts';
+import logger from '../../utility/logging/harper_logger.js';
 import {
 	ensureFileKeys,
 	loadFileKeys,

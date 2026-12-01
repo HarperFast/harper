@@ -29,7 +29,7 @@ import { startHarper, teardownHarper, getNextAvailableLoopbackAddress } from '@h
 import { readNodePid, sendOperation, stopNodeProcess, waitForCondition } from './clusterShared.mjs';
 import { bootstrapHomeMap, connectMesh, waitForRing } from './recordLockShared.mjs';
 
-process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(import.meta.dirname, '..', '..', 'dist', 'bin', 'harper.js');
+process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(import.meta.dirname, '..', '..', '..', 'dist', 'pro', 'bin', 'harper.js');
 
 const FIXTURE = join(import.meta.dirname, 'fixture-record-lock-bench');
 const DB = 'data';

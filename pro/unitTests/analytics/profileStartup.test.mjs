@@ -2,16 +2,16 @@ import assert from 'node:assert';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { time as timeProfiler } from '@datadog/pprof';
 import sinon from 'sinon';
-import { addAnalyticsListener, recordAction, setAnalyticsEnabled } from '#src/core/resources/analytics/write';
-import { get as envGet } from '#src/core/utility/environment/environmentManager';
-import { CONFIG_PARAMS } from '#src/core/utility/hdbTerms';
+import { addAnalyticsListener, recordAction, setAnalyticsEnabled } from '#src/resources/analytics/write';
+import { get as envGet } from '#src/utility/environment/environmentManager';
+import { CONFIG_PARAMS } from '#src/utility/hdbTerms';
 import {
 	captureProfile,
 	markProfilerSampling,
 	PROFILER_SAMPLING_METRIC,
 	startAutomaticProfiling,
 	userCodeFolders,
-} from '#src/analytics/profile';
+} from '#src/pro/analytics/profile';
 
 function optionsWith(values) {
 	return { get: (path) => values[path.join('.')] };
@@ -138,7 +138,7 @@ describe('Analytics profiler startup gate', () => {
 		}
 	});
 	it('logs when pprof reports that it found and restarted a wedged V8 event processor', async () => {
-		const harperLogger = (await import('#src/core/utility/logging/harper_logger')).default;
+		const harperLogger = (await import('#src/utility/logging/harper_logger')).default;
 		const warnings = [];
 		const originalWarn = harperLogger.warn;
 		const originalDetected = timeProfiler.v8ProfilerStuckEventLoopDetected;

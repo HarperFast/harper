@@ -1,6 +1,6 @@
 import assert from 'node:assert';
-import { removeNodeFromTable, findExistingNodeRecord } from '#src/replication/setNode';
-import { getThisNodeName } from '#src/core/server/nodeName';
+import { removeNodeFromTable, findExistingNodeRecord } from '#src/pro/replication/setNode';
+import { getThisNodeName } from '#src/server/nodeName';
 
 const PEER_URL = 'ws://10.0.0.2:9933';
 

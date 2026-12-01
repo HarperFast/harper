@@ -8,8 +8,8 @@
  */
 
 import { expect } from 'chai';
-import { start, stop, getCurrentMatcher } from '#src/waf/waf';
-import { WAF_CONTROL_ID } from '#src/waf/ruleOperations';
+import { start, stop, getCurrentMatcher } from '#src/pro/waf/waf';
+import { WAF_CONTROL_ID } from '#src/pro/waf/ruleOperations';
 
 const RULE = {
 	id: 'block-admin',

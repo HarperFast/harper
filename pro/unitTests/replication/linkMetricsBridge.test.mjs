@@ -12,9 +12,9 @@
  */
 
 import { expect } from 'chai';
-import { copyLinkMetricsToEntry } from '#src/replication/subscriptionManager';
-import { LATENCY_POSITION, BACK_PRESSURE_RATIO_POSITION } from '#src/replication/replicationConnection';
-import { REPLICATION_SHARED_STATUS_SLOTS } from '#src/replication/knownNodes';
+import { copyLinkMetricsToEntry } from '#src/pro/replication/subscriptionManager';
+import { LATENCY_POSITION, BACK_PRESSURE_RATIO_POSITION } from '#src/pro/replication/replicationConnection';
+import { REPLICATION_SHARED_STATUS_SLOTS } from '#src/pro/replication/knownNodes';
 
 function makeStatus({ latency = 0, backPressure = 0 } = {}) {
 	const status = new Float64Array(REPLICATION_SHARED_STATUS_SLOTS);

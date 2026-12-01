@@ -47,8 +47,8 @@ describe('SSH private key validation', () => {
 	before(async function () {
 		this.timeout(60000);
 		({ describeSSHPrivateKeyProblem, normalizeSSHPrivateKey, MAX_SSH_PRIVATE_KEY_LENGTH } =
-			await import('#src/security/sshKeyValidation'));
-		({ generateEd25519SSHKeyPair } = await import('#src/security/sshKeyGeneration'));
+			await import('#src/pro/security/sshKeyValidation'));
+		({ generateEd25519SSHKeyPair } = await import('#src/pro/security/sshKeyGeneration'));
 		keys = {
 			'an OpenSSH Ed25519 key (as generate: true mints it)': (await generateEd25519SSHKeyPair('harper:test'))
 				.privateKey,
@@ -748,7 +748,7 @@ describe('SSH config value validation', () => {
 
 	before(async function () {
 		this.timeout(60000);
-		({ describeSSHConfigValueProblem } = await import('#src/security/sshKeyValidation'));
+		({ describeSSHConfigValueProblem } = await import('#src/pro/security/sshKeyValidation'));
 	});
 
 	const accepted = [

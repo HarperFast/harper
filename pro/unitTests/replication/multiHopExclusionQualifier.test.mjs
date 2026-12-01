@@ -19,7 +19,7 @@
  */
 
 import { expect } from 'chai';
-import { qualifiesForMultiHopExclusion } from '#src/replication/knownNodes';
+import { qualifiesForMultiHopExclusion } from '#src/pro/replication/knownNodes';
 
 const PEER = 'sub-node-a';
 const DB = 'data';

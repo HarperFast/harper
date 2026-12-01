@@ -6,8 +6,8 @@
  */
 
 import { expect } from 'chai';
-import { validateRule } from '#src/waf/rules';
-import { compileRules } from '#src/waf/matcher';
+import { validateRule } from '#src/pro/waf/rules';
+import { compileRules } from '#src/pro/waf/matcher';
 
 const BASE = { enabled: true, priority: 0, phase: 'request', action: 'block' };
 const IP_MATCH = { ip: '10.0.0.1' };

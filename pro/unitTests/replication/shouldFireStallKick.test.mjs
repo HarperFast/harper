@@ -1,5 +1,5 @@
 import assert from 'node:assert';
-import { shouldFireStallKick } from '#src/replication/subscriptionManager';
+import { shouldFireStallKick } from '#src/pro/replication/subscriptionManager';
 
 const ARMED_AT = 1_000;
 const WORKER = {};

@@ -32,7 +32,7 @@ describe('ed25519 SSH keypair generation', () => {
 
 	before(async function () {
 		this.timeout(60000);
-		({ generateEd25519SSHKeyPair } = await import('#src/security/sshKeyGeneration'));
+		({ generateEd25519SSHKeyPair } = await import('#src/pro/security/sshKeyGeneration'));
 	});
 
 	beforeEach(() => {

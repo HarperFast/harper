@@ -42,12 +42,12 @@ describe('keyCustody component', () => {
 	before(async function () {
 		this.timeout(60000);
 		baseDir = mkdtempSync(join(tmpdir(), 'custody-component-test-'));
-		envMgr = await import('#src/core/utility/environment/environmentManager');
+		envMgr = await import('#src/utility/environment/environmentManager');
 
 		// serverUtilities installs server.registerOperation; wrap it BEFORE loading the Pro
 		// modules so every Pro registration from here on is recorded.
-		serverUtilities = await import('#src/core/server/serverHelpers/serverUtilities');
-		({ server } = await import('#src/core/server/Server'));
+		serverUtilities = await import('#src/server/serverHelpers/serverUtilities');
+		({ server } = await import('#src/server/Server'));
 		registeredOperations = [];
 		originalRegisterOperation = server.registerOperation;
 		server.registerOperation = (definition) => {
@@ -55,15 +55,15 @@ describe('keyCustody component', () => {
 			return originalRegisterOperation(definition);
 		};
 
-		keysModule = await import('#src/core/security/keys');
-		core = await import('#src/core/resources/secretDecryptor');
-		envelope = await import('#src/core/utility/secretEnvelope');
-		envFile = await import('#src/core/utility/envFile');
-		manageThreads = await import('#src/core/server/threads/manageThreads');
-		await import('#src/security/keyService'); // registers get_key (idempotent if already loaded)
-		custodyModule = await import('#src/security/keyCustody');
-		fileModule = await import('#src/security/fileKeyCustody');
-		injectedModule = await import('#src/security/injectedKeyCustody');
+		keysModule = await import('#src/security/keys');
+		core = await import('#src/resources/secretDecryptor');
+		envelope = await import('#src/utility/secretEnvelope');
+		envFile = await import('#src/utility/envFile');
+		manageThreads = await import('#src/server/threads/manageThreads');
+		await import('#src/pro/security/keyService'); // registers get_key (idempotent if already loaded)
+		custodyModule = await import('#src/pro/security/keyCustody');
+		fileModule = await import('#src/pro/security/fileKeyCustody');
+		injectedModule = await import('#src/pro/security/injectedKeyCustody');
 		// resolve get_key through the real operation map (keyService may have been imported by an
 		// earlier test file, before the recorder was installed)
 		getKeyExecute = serverUtilities.getOperationFunction({ operation: 'get_key' }).operation_function;
@@ -128,7 +128,7 @@ describe('keyCustody component', () => {
 
 		// nothing persisted, nothing in the key store for the injected tier
 		assert.equal(fileModule.hasFileKeys(), false);
-		const { getPrivateKeys } = await import('#src/core/security/keys');
+		const { getPrivateKeys } = await import('#src/security/keys');
 		assert.equal(getPrivateKeys().get(fileModule.ACTIVE_CUSTODY_KEY_NAME), undefined);
 		// probe: the custody workerData provider is registered — a second registration collides
 		assert.throws(
@@ -161,7 +161,7 @@ describe('keyCustody component', () => {
 	});
 
 	it('clone bootstrap: never self-generates while gated; registers the cloned key on activation', async () => {
-		const custodyState = await import('#src/security/custodyState');
+		const custodyState = await import('#src/pro/security/custodyState');
 		custodyState.setCloneBootstrapInProgress(true);
 
 		custodyModule.startOnMainThread();
@@ -177,7 +177,7 @@ describe('keyCustody component', () => {
 		custodyState.setCloneBootstrapInProgress(false);
 		assert.equal(custodyModule.activateFileCustodyFromDisk(), true);
 		assert.equal(core.getSecretCustody().getPublicKey().fingerprint, kid);
-		const { getPrivateKeys } = await import('#src/core/security/keys');
+		const { getPrivateKeys } = await import('#src/security/keys');
 		assert.equal(getPrivateKeys().get(fileModule.ACTIVE_CUSTODY_KEY_NAME), pem);
 	});
 
@@ -247,14 +247,14 @@ describe('keyCustody component', () => {
 		custodyModule.start();
 
 		assert.equal(core.getSecretCustody().getPublicKey().fingerprint, kid);
-		const { getPrivateKeys } = await import('#src/core/security/keys');
+		const { getPrivateKeys } = await import('#src/security/keys');
 		assert.equal(getPrivateKeys().get(fileModule.ACTIVE_CUSTODY_KEY_NAME), filePem);
 		assert.equal(getPrivateKeys().get(fileModule.privateKeyFileNameFor(kid)), filePem);
 	});
 
 	it('get_key serves custody keys only to bypass_auth (internal / node-identity) requests', async () => {
 		assert.notEqual(getKeyExecute, undefined);
-		const { getPrivateKeys } = await import('#src/core/security/keys');
+		const { getPrivateKeys } = await import('#src/security/keys');
 		getPrivateKeys().set(fileModule.ACTIVE_CUSTODY_KEY_NAME, 'CUSTODY-PEM');
 		getPrivateKeys().set('unrelated.key', 'UNRELATED-PEM');
 		try {
@@ -275,7 +275,7 @@ describe('keyCustody component', () => {
 	});
 
 	it('never registers get_secrets_public_key (core owns that operation)', async () => {
-		const coreSecretOperations = await import('#src/core/components/secretOperations');
+		const coreSecretOperations = await import('#src/components/secretOperations');
 		const beforeHandler = serverUtilities.getOperationFunction({
 			operation: 'get_secrets_public_key',
 		}).operation_function;

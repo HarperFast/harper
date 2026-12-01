@@ -11,7 +11,7 @@ import { assertLegacyAuditHasNoEcho, resetLegacyReplicationCursors } from './leg
 import { sendOperation, waitForCondition, readLog } from './clusterShared.mjs';
 
 const legacyPath = process.env.HARPER_LEGACY_VERSION_PATH;
-process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(import.meta.dirname, '../../dist/bin/harper.js');
+process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(import.meta.dirname, '..', '..', '..', 'dist', 'pro', 'bin', 'harper.js');
 
 for (const engine of ['rocksdb', 'lmdb'])
 	test(

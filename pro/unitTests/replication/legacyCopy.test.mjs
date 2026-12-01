@@ -1,6 +1,6 @@
 import assert from 'node:assert';
-import { requiresLegacyCopyVerification, verifyLegacyCopyBaseline } from '#src/replication/legacyCopy';
-import { LOCAL_ONLY } from '../../dist/core/resources/auditStore.js';
+import { requiresLegacyCopyVerification, verifyLegacyCopyBaseline } from '#src/pro/replication/legacyCopy';
+import { LOCAL_ONLY } from '../../../dist/resources/auditStore.js';
 
 describe('base-copy peer safety', () => {
 	it('accepts safeCopyAudit without probing the peer', async () => {

@@ -9,7 +9,7 @@
 import { randomUUID } from 'node:crypto';
 import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { databases, resetDatabases } from '../core/resources/databases.ts';
+import { databases, resetDatabases } from '../../resources/databases.ts';
 import {
 	isValidFloor,
 	localWritesFenced,
@@ -17,21 +17,21 @@ import {
 	restoreLocalWriteFence,
 	setLocalWriteFence,
 	setNewRootWriteFence,
-} from '../core/resources/originClosedFloor.ts';
+} from '../../resources/originClosedFloor.ts';
 import {
 	getDatabaseGeneration,
 	persistLocalWriteFence,
 	readLocalWriteFence,
 	type LocalWriteFence,
-} from '../core/resources/auditStore.ts';
-import { exportIdMapping } from '../core/resources/nodeIdMapping.ts';
-import { readResidencyMap } from '../core/resources/residencyMaps.ts';
-import { getThisNodeName } from '../core/server/nodeName.ts';
-import { server } from '../core/server/Server.ts';
-import { ClientError, ServerError } from '../core/utility/errors/hdbError.js';
-import { CONFIG_PARAMS } from '../core/utility/hdbTerms.ts';
-import * as env from '../core/utility/environment/environmentManager.js';
-import * as hdbLogger from '../core/utility/logging/harper_logger.js';
+} from '../../resources/auditStore.ts';
+import { exportIdMapping } from '../../resources/nodeIdMapping.ts';
+import { readResidencyMap } from '../../resources/residencyMaps.ts';
+import { getThisNodeName } from '../../server/nodeName.ts';
+import { server } from '../../server/Server.ts';
+import { ClientError, ServerError } from '../../utility/errors/hdbError.js';
+import { CONFIG_PARAMS } from '../../utility/hdbTerms.ts';
+import * as env from '../../utility/environment/environmentManager.js';
+import * as hdbLogger from '../../utility/logging/harper_logger.js';
 import { getHDBNodeTable, getReplicationRecipients } from './knownNodes.ts';
 import { ownLineage, recoveryEpochKeptPageCache, type OwnLineage } from './ownOriginRecovery.ts';
 import { receivesDirectlyFrom } from './subscriptionManager.ts';

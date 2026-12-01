@@ -1,17 +1,17 @@
 import assert from 'node:assert';
-import { createAuditEntry, readAuditEntry } from '#src/core/resources/auditStore';
-import { Blob, createBlob, decodeWithBlobCallback } from '#src/core/resources/blob';
-import { table, tables } from '#src/core/resources/databases';
-import { loadGQLSchema } from '#src/core/resources/graphql';
-import { transaction } from '#src/core/resources/transaction';
-import { setHdbBasePath } from '#src/core/utility/environment/environmentManager';
+import { createAuditEntry, readAuditEntry } from '#src/resources/auditStore';
+import { Blob, createBlob, decodeWithBlobCallback } from '#src/resources/blob';
+import { table, tables } from '#src/resources/databases';
+import { loadGQLSchema } from '#src/resources/graphql';
+import { transaction } from '#src/resources/transaction';
+import { setHdbBasePath } from '#src/utility/environment/environmentManager';
 import {
 	collectAuditRecordBlobsFromBinary,
 	encodeWithCopyBlobTransferTags,
 	encodeCopyRecordValue,
 	getResidencyProjectionRecord,
 	isResolverOwnedIndexedName,
-} from '#src/replication/replicationConnection';
+} from '#src/pro/replication/replicationConnection';
 
 describe('copy blob transfer metadata', () => {
 	it('resolver output never enters copy payloads, and legacy contamination cannot outrank the resolver', async () => {

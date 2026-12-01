@@ -20,9 +20,9 @@ import {
 	CONNECTION_STATE_DOWN,
 	CONNECTION_STATE_CONNECTED,
 	deriveConnectionTruth,
-} from '#src/replication/replicationConnection';
-import { clearWorkerFromEntries, hasDeadOwner } from '#src/replication/subscriptionManager';
-import { REPLICATION_SHARED_STATUS_SLOTS } from '#src/replication/knownNodes';
+} from '#src/pro/replication/replicationConnection';
+import { clearWorkerFromEntries, hasDeadOwner } from '#src/pro/replication/subscriptionManager';
+import { REPLICATION_SHARED_STATUS_SLOTS } from '#src/pro/replication/knownNodes';
 
 const NOW = 1_700_000_000_000;
 

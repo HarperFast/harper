@@ -8,8 +8,8 @@
  */
 
 import { expect } from 'chai';
-import { formatTruthSnapshot } from '#src/replication/replicationConnection';
-import { describePriorSignals } from '#src/replication/subscriptionManager';
+import { formatTruthSnapshot } from '#src/pro/replication/replicationConnection';
+import { describePriorSignals } from '#src/pro/replication/subscriptionManager';
 
 const NOW = 10_000_000;
 

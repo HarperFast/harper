@@ -8,7 +8,7 @@
  * them. The invariant: after the release, no owner-class write from the departing connection passes its gate.
  */
 import { expect } from 'chai';
-import { releaseSharedStatusOnUnsubscribe } from '#src/replication/replicator';
+import { releaseSharedStatusOnUnsubscribe } from '#src/pro/replication/replicator';
 import {
 	CONNECTION_STATE_POSITION,
 	LAST_LIVENESS_TIME_POSITION,
@@ -17,8 +17,8 @@ import {
 	CONNECTION_STATE_DOWN,
 	CONNECTION_STATE_CONNECTED,
 	deriveConnectionTruth,
-} from '#src/replication/replicationConnection';
-import { REPLICATION_SHARED_STATUS_SLOTS } from '#src/replication/knownNodes';
+} from '#src/pro/replication/replicationConnection';
+import { REPLICATION_SHARED_STATUS_SLOTS } from '#src/pro/replication/knownNodes';
 
 const NOW = 1_700_000_000_000;
 

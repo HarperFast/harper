@@ -1,11 +1,11 @@
-import type { Logger } from '../core/utility/logging/logger.ts';
+import type { Logger } from '../../utility/logging/logger.ts';
 import Joi from 'joi';
 import type * as Forge from 'node-forge';
 import { access, constants, readFile, writeFile, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { X509Certificate, createPrivateKey } from 'node:crypto';
-import { validateBySchema } from '../core/validation/validationWrapper.js';
-import { ClientError } from '../core/utility/errors/hdbError.js';
+import { validateBySchema } from '../../validation/validationWrapper.js';
+import { ClientError } from '../../utility/errors/hdbError.js';
 import {
 	getCertTable,
 	getPrivateKeys,
@@ -18,11 +18,11 @@ import {
 	setCertTable,
 	getReplicationCert,
 	getReplicationCertAuth,
-} from '../core/security/keys.js';
-import * as env from '../core/utility/environment/environmentManager.js';
-import { LICENSE_KEY_DIR_NAME } from '../core/utility/hdbTerms.ts';
-import harperLogger from '../core/utility/logging/harper_logger.js';
-import { server } from '../core/server/Server.ts';
+} from '../../security/keys.js';
+import * as env from '../../utility/environment/environmentManager.js';
+import { LICENSE_KEY_DIR_NAME } from '../../utility/hdbTerms.ts';
+import harperLogger from '../../utility/logging/harper_logger.js';
+import { server } from '../../server/Server.ts';
 import { replicateOperation } from '../replication/replicator.ts';
 
 const { forComponent } = harperLogger;

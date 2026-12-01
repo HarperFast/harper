@@ -1,8 +1,8 @@
 import { isMainThread } from 'node:worker_threads';
-import { getConfigObj } from '../core/config/configUtils.ts';
-import * as env from '../core/utility/environment/environmentManager.js';
-import { CONFIG_PARAMS } from '../core/utility/hdbTerms.ts';
-import * as logger from '../core/utility/logging/harper_logger.js';
+import { getConfigObj } from '../../config/configUtils.ts';
+import * as env from '../../utility/environment/environmentManager.js';
+import { CONFIG_PARAMS } from '../../utility/hdbTerms.ts';
+import * as logger from '../../utility/logging/harper_logger.js';
 
 /**
  * `replication.recordLocks: true` admits this node to cluster-wide record locks (harper-pro#438); off,

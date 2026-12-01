@@ -24,8 +24,8 @@ import {
 	readFireCounters,
 	formatFireClassification,
 	LAST_ERROR_TIME_POSITION,
-} from '#src/replication/replicationConnection';
-import { REPLICATION_SHARED_STATUS_SLOTS } from '#src/replication/knownNodes';
+} from '#src/pro/replication/replicationConnection';
+import { REPLICATION_SHARED_STATUS_SLOTS } from '#src/pro/replication/knownNodes';
 
 const NOW = 1_700_000_000_000;
 const truthUp = { connected: true, state: 2, lastLiveness: NOW - 1000 };

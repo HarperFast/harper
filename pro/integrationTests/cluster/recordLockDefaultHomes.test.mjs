@@ -1,7 +1,7 @@
 /** Fresh nodes are in their first incarnation, so the first default proves its drain at once. */
 import { suite, test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { homeFor, ringKeyFor } from '../../dist/core/resources/recordLockCoordinator.js';
+import { homeFor, ringKeyFor } from '../../../dist/resources/recordLockCoordinator.js';
 import { ensureTableExists, sendOperation, waitForCondition } from './clusterShared.mjs';
 import {
 	DB,

@@ -24,17 +24,17 @@
  */
 import { createHash } from 'node:crypto';
 import Joi from 'joi';
-import { getDatabases, table } from '../core/resources/databases.ts';
-import { transaction } from '../core/resources/transaction.ts';
+import { getDatabases, table } from '../../resources/databases.ts';
+import { transaction } from '../../resources/transaction.ts';
 import {
 	DELEGATION_LEASE_MS,
 	LOCK_LEASE_SKEW_MS,
 	type QuiesceResult,
-} from '../core/resources/recordLockCoordinator.ts';
-import { validateBySchema } from '../core/validation/validationWrapper.js';
-import { handleHDBError, hdbErrors, ClientError } from '../core/utility/errors/hdbError.js';
-import * as logger from '../core/utility/logging/harper_logger.js';
-import { server } from '../core/server/Server.ts';
+} from '../../resources/recordLockCoordinator.ts';
+import { validateBySchema } from '../../validation/validationWrapper.js';
+import { handleHDBError, hdbErrors, ClientError } from '../../utility/errors/hdbError.js';
+import * as logger from '../../utility/logging/harper_logger.js';
+import { server } from '../../server/Server.ts';
 import { CLUSTER_RECORD_LOCKS_ENABLED } from './recordLockConfig.ts';
 import { liveCloneAttempt } from '../cloneNode/cloneAttempt.ts';
 const { HTTP_STATUS_CODES } = hdbErrors;

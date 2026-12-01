@@ -15,7 +15,7 @@
  */
 
 import { expect } from 'chai';
-import { CopyCursorWatermark } from '#src/replication/copyCursorWatermark';
+import { CopyCursorWatermark } from '#src/pro/replication/copyCursorWatermark';
 
 const cursor = (afterKey) => ({ copyStartTime: 1, currentTable: 't', afterKey, copyOrder: 1 });
 

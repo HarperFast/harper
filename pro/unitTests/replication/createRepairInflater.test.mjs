@@ -8,7 +8,7 @@ import assert from 'node:assert';
 import { once } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { deflateSync } from 'node:zlib';
-import { createRepairInflater } from '#src/replication/replicationConnection';
+import { createRepairInflater } from '#src/pro/replication/replicationConnection';
 
 async function collect(stream) {
 	const chunks = [];

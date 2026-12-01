@@ -3,12 +3,12 @@ import { mkdtempSync, writeFileSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { once, EventEmitter } from 'node:events';
-import { getResidencyConfiguration } from '#src/core/resources/residencyMaps';
+import { getResidencyConfiguration } from '#src/resources/residencyMaps';
 import { setTimeout as delay } from 'node:timers/promises';
 import { stringify } from 'yaml';
-import { RootConfigWatcher } from '#src/core/config/RootConfigWatcher';
-import { getConfigValue, updateConfigObject } from '#src/core/config/configUtils';
-import { watchShardingConfiguration, onShardingConfigurationChange } from '#src/core/config/shardingConfiguration';
+import { RootConfigWatcher } from '#src/config/RootConfigWatcher';
+import { getConfigValue, updateConfigObject } from '#src/config/configUtils';
+import { watchShardingConfiguration, onShardingConfigurationChange } from '#src/config/shardingConfiguration';
 
 async function until(predicate) {
 	const end = Date.now() + 10_000;

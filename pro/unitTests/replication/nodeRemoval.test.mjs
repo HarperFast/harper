@@ -14,18 +14,18 @@ import {
 	removalMarked,
 	removeNodeFence,
 	unmarkRemoval,
-} from '#src/replication/nodeRemoval';
-import { materializeOperationResponse } from '#src/replication/materializeOperationResponse';
+} from '#src/pro/replication/nodeRemoval';
+import { materializeOperationResponse } from '#src/pro/replication/materializeOperationResponse';
 import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { databases, table } from '#src/core/resources/databases';
-import { persistLocalWriteFence, readLocalWriteFence } from '#src/core/resources/auditStore';
-import { localWritesFenced, setLocalWriteFence } from '#src/core/resources/originClosedFloor';
-import { getThisNodeName } from '#src/core/server/nodeName';
-import { getHDBNodeTable } from '#src/replication/knownNodes';
-import { CONFIG_PARAMS } from '#src/core/utility/hdbTerms';
-import * as env from '#src/core/utility/environment/environmentManager';
+import { databases, table } from '#src/resources/databases';
+import { persistLocalWriteFence, readLocalWriteFence } from '#src/resources/auditStore';
+import { localWritesFenced, setLocalWriteFence } from '#src/resources/originClosedFloor';
+import { getThisNodeName } from '#src/server/nodeName';
+import { getHDBNodeTable } from '#src/pro/replication/knownNodes';
+import { CONFIG_PARAMS } from '#src/utility/hdbTerms';
+import * as env from '#src/utility/environment/environmentManager';
 
 const T = 1_790_000_000_000;
 const drain = { target: T, generation: 'gen-1', sharded: false, peers: ['p1'] };

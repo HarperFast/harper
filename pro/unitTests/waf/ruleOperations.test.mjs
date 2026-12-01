@@ -7,7 +7,7 @@
  */
 
 import { expect } from 'chai';
-import { makeWafRuleOperations, WAF_CONTROL_ID } from '#src/waf/ruleOperations';
+import { makeWafRuleOperations, WAF_CONTROL_ID } from '#src/pro/waf/ruleOperations';
 
 function makeFakeTable() {
 	const map = new Map();

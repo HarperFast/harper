@@ -12,8 +12,8 @@
  */
 
 import { expect } from 'chai';
-import { shouldCloseSendAuthWatch } from '#src/replication/replicationConnection';
-import { SEND_AUTH_UNCHANGED } from '#src/replication/knownNodes';
+import { shouldCloseSendAuthWatch } from '#src/pro/replication/replicationConnection';
+import { SEND_AUTH_UNCHANGED } from '#src/pro/replication/knownNodes';
 
 const neverClosed = () => false;
 const noSleep = () => Promise.resolve();

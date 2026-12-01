@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { bundlePlan } from '../../core/build-tools/bundleDependencies.ts';
+import { bundlePlan } from '../../../build-tools/bundleDependencies.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const lockFile = join(root, 'package-lock.json');
@@ -91,7 +91,7 @@ describe('harper-pro release dependency bundle', function () {
 					})
 				);
 				const linked = join(directory, 'linked-tools');
-				symlinkSync(join(root, 'core/build-tools'), linked, 'junction');
+				symlinkSync(join(root, '..', 'build-tools'), linked, 'junction');
 				assert.throws(
 					() =>
 						execFileSync(

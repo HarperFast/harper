@@ -1,6 +1,6 @@
 import assert from 'node:assert';
-import * as env from '#src/core/utility/environment/environmentManager';
-import { redialOnPrivateUrlChange } from '#src/replication/replicator';
+import * as env from '#src/utility/environment/environmentManager';
+import { redialOnPrivateUrlChange } from '#src/pro/replication/replicator';
 
 describe('redialOnPrivateUrlChange', () => {
 	const peer = 'redial-peer';

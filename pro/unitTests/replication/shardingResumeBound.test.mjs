@@ -3,29 +3,29 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { threadId } from 'node:worker_threads';
-import { table } from '#src/core/resources/databases';
-import * as env from '#src/core/utility/environment/environmentManager';
-import { server } from '#src/core/server/Server';
+import { table } from '#src/resources/databases';
+import * as env from '#src/utility/environment/environmentManager';
+import { server } from '#src/server/Server';
 import {
 	initializeResidencySlots,
 	getResidencyMapTable,
 	getResidencyConfiguration,
-} from '#src/core/resources/residencyMaps';
-import { reserveLocalKey, releaseLocalKey } from '#src/core/resources/originClosedFloor';
-import { readOriginClosedFloor } from '#src/core/resources/auditStore';
+} from '#src/resources/residencyMaps';
+import { reserveLocalKey, releaseLocalKey } from '#src/resources/originClosedFloor';
+import { readOriginClosedFloor } from '#src/resources/auditStore';
 import {
 	startShardingBootstrap,
 	assertShardingStartupReady,
 	noteShardingResumeBound,
-} from '#src/replication/shardingBootstrap';
-import { originReadyWord, ORIGIN_READY, recoveryBoundKey } from '#src/replication/shardingOriginAdmission';
+} from '#src/pro/replication/shardingBootstrap';
+import { originReadyWord, ORIGIN_READY, recoveryBoundKey } from '#src/pro/replication/shardingOriginAdmission';
 import { createRequire } from 'node:module';
 import { EventEmitter } from 'node:events';
 import { decode, encode } from 'msgpackr';
-import { setReplicator } from '#src/replication/replicator';
-import { databaseSubscriptions, replicateOverWS } from '#src/replication/replicationConnection';
-import { buildLocalCapabilities } from '#src/replication/protocolCapabilities';
-import { getHDBNodeTable } from '#src/replication/knownNodes';
+import { setReplicator } from '#src/pro/replication/replicator';
+import { databaseSubscriptions, replicateOverWS } from '#src/pro/replication/replicationConnection';
+import { buildLocalCapabilities } from '#src/pro/replication/protocolCapabilities';
+import { getHDBNodeTable } from '#src/pro/replication/knownNodes';
 
 const child = process.env.HARPER_TEST_RESUME_BOUND_CHILD === '1';
 
@@ -35,7 +35,7 @@ describe('Sharding reconnect closed-prefix admission', function () {
 		it('isolates the bootstrap coordinator from other suites', async function () {
 			const result = await promisify(execFile)(
 				process.execPath,
-				['node_modules/mocha/bin/mocha.js', '--require', 'unitTests/unitTestSetup.cjs', fileURLToPath(import.meta.url)],
+				['node_modules/mocha/bin/mocha.js', '--config', 'pro/.mocharc.json', '--require', 'pro/unitTests/unitTestSetup.cjs', fileURLToPath(import.meta.url)],
 				{ env: { ...process.env, HARPER_TEST_RESUME_BOUND_CHILD: '1' }, timeout: 25_000 }
 			).catch((error) => {
 				throw new Error(`${error.stdout}\n${error.stderr}`, { cause: error });

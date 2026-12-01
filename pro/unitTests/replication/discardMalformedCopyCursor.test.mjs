@@ -9,7 +9,7 @@
  */
 
 import { expect } from 'chai';
-import { discardMalformedCopyCursor } from '#src/replication/replicationConnection';
+import { discardMalformedCopyCursor } from '#src/pro/replication/replicationConnection';
 
 const COPY_CURSOR_SYMBOL = Symbol.for('copyCursor');
 

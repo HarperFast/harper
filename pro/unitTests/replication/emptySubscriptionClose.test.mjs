@@ -18,7 +18,7 @@
  */
 
 import { expect } from 'chai';
-import { shouldFinishEmptySubscriptionClose } from '#src/replication/replicationConnection';
+import { shouldFinishEmptySubscriptionClose } from '#src/pro/replication/replicationConnection';
 
 describe('shouldFinishEmptySubscriptionClose', () => {
 	// THE bug-closing case: the database is still present, so the empty subscription is spurious (a

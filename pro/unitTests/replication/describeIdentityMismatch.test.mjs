@@ -9,7 +9,7 @@
  */
 
 import { expect } from 'chai';
-import { describeIdentityMismatch } from '#src/replication/subscriptionManager';
+import { describeIdentityMismatch } from '#src/pro/replication/subscriptionManager';
 
 describe('describeIdentityMismatch (harper-pro#351 fail-loud guard)', () => {
 	const peers = [

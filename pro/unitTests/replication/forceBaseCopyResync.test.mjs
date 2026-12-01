@@ -19,7 +19,7 @@ import {
 	receiverRefusesCopies,
 	shouldWarnUnvouchedReplay,
 	ORIGIN_CURSOR_OVERLAP_MS,
-} from '#src/replication/replicationConnection';
+} from '#src/pro/replication/replicationConnection';
 
 describe('shouldForceBaseCopyForRetention', () => {
 	const RETENTION = 3 * 86400 * 1000; // 3 days, like the incident's auditRetention

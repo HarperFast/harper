@@ -1,7 +1,7 @@
-import { DatabaseShardingHeldError } from '#src/core/utility/errors/hdbError';
+import { DatabaseShardingHeldError } from '#src/utility/errors/hdbError';
 import { expect } from 'chai';
-import { ResidencyConfigurationError } from '#src/core/resources/residencyMaps';
-import { holdFailedFrame } from '#src/replication/replicationConnection';
+import { ResidencyConfigurationError } from '#src/resources/residencyMaps';
+import { holdFailedFrame } from '#src/pro/replication/replicationConnection';
 
 describe('holdFailedFrame', () => {
 	it('never skips an owning database’s failed apply even after its retry budget is exhausted', () => {

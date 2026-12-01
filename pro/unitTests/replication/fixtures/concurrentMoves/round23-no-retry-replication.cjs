@@ -7,11 +7,11 @@ const req = createRequire(path.resolve(__dirname, '../../../../package.json'));
 const [mode, root, output, sourceFile] = process.argv.slice(2);
 process.env.ROOTPATH = root;
 process.env.STORAGE_PATH = path.join(root, 'database');
-const env = req('#src/core/utility/environment/environmentManager');
+const env = req('#src/utility/environment/environmentManager');
 const keyDerived = process.env.PROBE_KEY_DERIVED === '1';
 env.setProperty('replication_experimentalAttributeSlots', !keyDerived);
 env.setProperty('storage_rocks_transactionLogAbortMarkers', true);
-const terms = req('#src/core/utility/hdbTerms');
+const terms = req('#src/utility/hdbTerms');
 env.setProperty(terms.HDB_SETTINGS_NAMES.HDB_ROOT_KEY, root);
 env.setProperty(terms.CONFIG_PARAMS.STORAGE_PATH, path.join(root, 'database'));
 env.setProperty('replication_shards', [0, 1]);
@@ -21,21 +21,21 @@ env.setProperty(terms.CONFIG_PARAMS.NODE_HOSTNAME, mode === 'send' ? 'abort-sour
 mkdirSync(path.join(root, 'database'), { recursive: true });
 assert.equal(env.get(terms.CONFIG_PARAMS.STORAGE_PATH), path.join(root, 'database'));
 
-const { server } = req('#src/core/server/Server');
-req('#src/core/server/threads/manageThreads').setMainIsWorker(true);
-const { transaction } = req('#src/core/resources/transaction');
-const { replicationConfirmation, getOutstandingCommits } = req('#src/core/resources/DatabaseTransaction');
-const { table } = req('#src/core/resources/databases');
+const { server } = req('#src/server/Server');
+req('#src/server/threads/manageThreads').setMainIsWorker(true);
+const { transaction } = req('#src/resources/transaction');
+const { replicationConfirmation, getOutstandingCommits } = req('#src/resources/DatabaseTransaction');
+const { table } = req('#src/resources/databases');
 const { initializeResidencySlots, setResidencyPlacementGuard, getResidencyConfiguration } = req(
-	'#src/core/resources/residencyMaps'
+	'#src/resources/residencyMaps'
 );
-const { setReplicator } = req('#src/replication/replicator');
-const { databaseSubscriptions, replicateOverWS } = req('#src/replication/replicationConnection');
-const { buildLocalCapabilities } = req('#src/replication/protocolCapabilities');
-const { advanceShardingHistory } = req('#src/replication/shardingBootstrapState');
-const { shardingLayout } = req('#src/replication/shardingRecovery');
+const { setReplicator } = req('#src/pro/replication/replicator');
+const { databaseSubscriptions, replicateOverWS } = req('#src/pro/replication/replicationConnection');
+const { buildLocalCapabilities } = req('#src/pro/replication/protocolCapabilities');
+const { advanceShardingHistory } = req('#src/pro/replication/shardingBootstrapState');
+const { shardingLayout } = req('#src/pro/replication/shardingRecovery');
 const { encode, decode } = req('msgpackr');
-const { Decoder, readAuditEntry } = req('#src/core/resources/auditStore');
+const { Decoder, readAuditEntry } = req('#src/resources/auditStore');
 const native = req('@harperfast/rocksdb-js');
 if (
 	process.env.HARPER_TEST_ATTRIBUTE_MOVE_LEGACY_RED === '1' &&
@@ -201,7 +201,7 @@ function records(socket, Records) {
 			txnLogKey: source.concurrent.version,
 		};
 		const initial = source.committed[0];
-		const fromSource = req('#src/core/resources/nodeIdMapping').getIdOfRemoteNode('abort-source', Records.auditStore);
+		const fromSource = req('#src/resources/nodeIdMapping').getIdOfRemoteNode('abort-source', Records.auditStore);
 		const context = { source: {}, sourceApply: true, timestamp: initial.txnLogKey };
 		await transaction(context, async () => {
 			const row = await Records.getResource('retry-abort', context);
@@ -229,7 +229,7 @@ function records(socket, Records) {
 		}
 		await until(() => socket.closes.length || Records.primaryStore.getEntry('barrier'));
 		await until(() => getOutstandingCommits().count === 0);
-		await req('#src/core/resources/databases').flushDatabases();
+		await req('#src/resources/databases').flushDatabases();
 		const result = {
 			closes: socket.closes,
 			beforeReceive,

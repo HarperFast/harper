@@ -19,7 +19,7 @@ import {
 	resumeStartWithFloor,
 	shardingRouteResumeStart,
 	raiseStatusSlot,
-} from '#src/replication/replicationConnection';
+} from '#src/pro/replication/replicationConnection';
 
 const T = 1_790_000_000_000;
 const names = new Map([

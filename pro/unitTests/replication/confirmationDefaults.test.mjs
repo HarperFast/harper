@@ -1,19 +1,19 @@
 import assert from 'node:assert';
 import { createRequire } from 'node:module';
-import { table } from '#src/core/resources/databases';
-import { server } from '#src/core/server/Server';
+import { table } from '#src/resources/databases';
+import { server } from '#src/server/Server';
 import {
 	createConfirmationWaiter,
 	lockConfirmersReachable,
 	parseConfirmationDefault,
 	registerConfirmationDefaults,
 	sweepWatchedWaiters,
-} from '#src/replication/knownNodes';
-import { countSendingTo, registerResidencySender } from '#src/replication/residencyTopology';
+} from '#src/pro/replication/knownNodes';
+import { countSendingTo, registerResidencySender } from '#src/pro/replication/residencyTopology';
 import {
 	confirmationDefaultsConfigured,
 	writeConfirmationDefaultConfigured,
-} from '#src/core/resources/DatabaseTransaction';
+} from '#src/resources/DatabaseTransaction';
 
 const { setupTestDBPath } = createRequire(import.meta.url)('../testUtils.js');
 

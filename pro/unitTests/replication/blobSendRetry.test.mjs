@@ -17,8 +17,8 @@ import {
 	isPermanentSourceBlobErrorCode,
 	shouldRetrySourceBlobRead,
 	BLOB_SEND_RETRY_BACKOFF,
-} from '#src/replication/replicationConnection';
-import { createBackoff } from '#src/replication/backoff';
+} from '#src/pro/replication/replicationConnection';
+import { createBackoff } from '#src/pro/replication/backoff';
 
 describe('isRetriableSourceBlobReadError (#683)', () => {
 	it('classifies a 503 read fault (pending replication / mid-write) as retriable', () => {

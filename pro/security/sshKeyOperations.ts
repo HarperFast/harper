@@ -19,20 +19,20 @@ import {
 	type FileHandle,
 } from 'node:fs/promises';
 
-import { validateBySchema } from '../core/validation/validationWrapper.js';
-import { isUnsupportedSyncError } from '../core/utility/fsync.ts';
-import harperLogger from '../core/utility/logging/harper_logger.js';
-import { ClientError, ServerError } from '../core/utility/errors/hdbError.js';
+import { validateBySchema } from '../../validation/validationWrapper.js';
+import { isUnsupportedSyncError } from '../../utility/fsync.ts';
+import harperLogger from '../../utility/logging/harper_logger.js';
+import { ClientError, ServerError } from '../../utility/errors/hdbError.js';
 import {
 	ComponentPreparationLockTimeoutError,
 	withComponentPreparationLock,
-} from '../core/components/componentPreparationLock.ts';
-import { isThreadRunning } from '../core/server/threads/manageThreads.js';
-import { CONFIG_PARAMS } from '../core/utility/hdbTerms.ts';
-import * as env from '../core/utility/environment/environmentManager.js';
-import { getSecretCustody } from '../core/resources/secretDecryptor.ts';
-import { encryptEnvelope, parseEnvelopeFields } from '../core/utility/secretEnvelope.ts';
-import { ENV_ENCRYPTED_PREFIX } from '../core/utility/envFile.ts';
+} from '../../components/componentPreparationLock.ts';
+import { isThreadRunning } from '../../server/threads/manageThreads.js';
+import { CONFIG_PARAMS } from '../../utility/hdbTerms.ts';
+import * as env from '../../utility/environment/environmentManager.js';
+import { getSecretCustody } from '../../resources/secretDecryptor.ts';
+import { encryptEnvelope, parseEnvelopeFields } from '../../utility/secretEnvelope.ts';
+import { ENV_ENCRYPTED_PREFIX } from '../../utility/envFile.ts';
 import { replicateOperation } from '../replication/replicator.ts';
 import { generateEd25519SSHKeyPair } from './sshKeyGeneration.ts';
 import {

@@ -5,7 +5,7 @@
  */
 
 import { expect } from 'chai';
-import { CONFIG_PARAMS } from '#src/core/utility/hdbTerms';
+import { CONFIG_PARAMS } from '#src/utility/hdbTerms';
 
 describe('CONFIG_PARAMS.REPLICATION_LEADINGDUPLICATESKIP', () => {
 	it('is registered and resolves to the canonical config key string', () => {

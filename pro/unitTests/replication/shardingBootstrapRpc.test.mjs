@@ -3,7 +3,7 @@ import {
 	SHARDING_CERTIFICATE_PRINCIPAL,
 	receiveShardingBootstrap,
 	setShardingBootstrapHandler,
-} from '#src/replication/shardingBootstrapRpc';
+} from '#src/pro/replication/shardingBootstrapRpc';
 
 describe('Private sharding bootstrap authority', () => {
 	afterEach(() => setShardingBootstrapHandler(undefined));

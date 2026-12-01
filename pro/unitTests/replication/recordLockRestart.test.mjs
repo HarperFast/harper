@@ -9,7 +9,7 @@ import {
 	RECALL_INCARNATION_OPERATION,
 	createRestartRecall,
 	isCompleteAnswer,
-} from '#src/replication/recordLockRestart';
+} from '#src/pro/replication/recordLockRestart';
 
 const confirm = (operation) => ({
 	[operation.probe ? 'probed' : 'recalled']: true,

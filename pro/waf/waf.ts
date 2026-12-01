@@ -51,8 +51,8 @@
  */
 
 import { setTimeout as delay } from 'node:timers/promises';
-import { loggerWithTag } from '../core/utility/logging/harper_logger.js';
-import { getThisNodeName } from '../core/server/nodeName.ts';
+import { loggerWithTag } from '../../utility/logging/harper_logger.js';
+import { getThisNodeName } from '../../server/nodeName.ts';
 import { createBackoff } from '../replication/backoff.ts';
 import { canonicalizePath, compileRules, pruneRuleStats, type WafMatcher, type WafRequestInfo } from './matcher.ts';
 import { makeWafRuleOperations, WAF_CONTROL_ID } from './ruleOperations.ts';

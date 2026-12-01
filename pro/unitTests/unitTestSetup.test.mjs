@@ -75,7 +75,7 @@ describe('unit-test storage root lifecycle', function () {
 					'-e',
 					`
 						process.argv = [process.execPath, 'harper', 'version'];
-						require('#src/bin/harper');
+						require('#src/pro/bin/harper');
 						const { RocksDatabase } = require('@harperfast/rocksdb-js');
 						const db = RocksDatabase.open(${JSON.stringify(dbDir)}, { disableWAL: true });
 						const log = db.useLog('local');

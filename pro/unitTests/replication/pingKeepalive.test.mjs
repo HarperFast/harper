@@ -14,7 +14,7 @@
  */
 
 import { expect } from 'chai';
-import { shouldTerminateIdlePing } from '#src/replication/replicationConnection';
+import { shouldTerminateIdlePing } from '#src/pro/replication/replicationConnection';
 
 const TIMEOUT = 60_000;
 

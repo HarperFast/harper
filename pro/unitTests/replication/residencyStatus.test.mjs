@@ -1,11 +1,11 @@
 import assert from 'node:assert';
-import { server } from '#src/core/server/Server';
-import * as env from '#src/core/utility/environment/environmentManager';
-import { createResidencyMap } from '#src/core/resources/residencyPolicy';
-import { installResidencyMap, recordResidencyDeclaration } from '#src/core/resources/residencyMaps';
-import { residencyStatus } from '#src/replication/residencyTopology';
-import { clusterStatus } from '#src/replication/clusterStatus';
-import { getHDBNodeTable } from '#src/replication/knownNodes';
+import { server } from '#src/server/Server';
+import * as env from '#src/utility/environment/environmentManager';
+import { createResidencyMap } from '#src/resources/residencyPolicy';
+import { installResidencyMap, recordResidencyDeclaration } from '#src/resources/residencyMaps';
+import { residencyStatus } from '#src/pro/replication/residencyTopology';
+import { clusterStatus } from '#src/pro/replication/clusterStatus';
+import { getHDBNodeTable } from '#src/pro/replication/knownNodes';
 
 const range = (start, end, shard) => ({ start, end, shard });
 const json = (value) => JSON.parse(JSON.stringify(value));

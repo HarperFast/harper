@@ -11,8 +11,8 @@
  */
 
 import { expect } from 'chai';
-import { CONFIG_PARAMS } from '#src/core/utility/hdbTerms';
-import { createReceiveQueueGate, receiveQueueBudget } from '#src/replication/replicationConnection';
+import { CONFIG_PARAMS } from '#src/utility/hdbTerms';
+import { createReceiveQueueGate, receiveQueueBudget } from '#src/pro/replication/replicationConnection';
 
 const READ_CHUNK = 65536; // SOCKET_READ_CHUNK_BYTES: what a queued frame can pin
 const HWM = 64 * READ_CHUNK; // 4 MB -> maxFrames 64, lowWaterMark 2 MB, lowWaterFrames 32

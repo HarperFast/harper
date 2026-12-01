@@ -1,13 +1,13 @@
 import { setupTestDBPath } from './testUtils.js';
 import { fileURLToPath } from 'url';
-import hdbTerms from '#src/core/utility/hdbTerms';
+import hdbTerms from '#src/utility/hdbTerms';
 import { join } from 'path';
 import axios from 'axios';
 import { encode } from 'cbor-x';
-import analytics from '#src/core/resources/analytics/write';
-import { bypassAuth } from '#src/core/security/auth';
-import { bypassAuth as bypassAuthMQTT } from '#src/core/server/mqtt';
-import environmentManager from '#js/core/utility/environment/environmentManager';
+import analytics from '#src/resources/analytics/write';
+import { bypassAuth } from '#src/security/auth';
+import { bypassAuth as bypassAuthMQTT } from '#src/server/mqtt';
+import environmentManager from '#js/utility/environment/environmentManager';
 const { setProperty } = environmentManager;
 const config = {};
 
@@ -81,7 +81,7 @@ export async function setupTestApp() {
 		tables.Related.clear();
 		tables.SubObject.clear();
 	} else {
-		const { startHTTPThreads } = await import('#src/core/server/threads/socketRouter');
+		const { startHTTPThreads } = await import('#src/server/threads/socketRouter');
 		serverStarted = await startHTTPThreads(config.threads || 0);
 	}
 	try {
@@ -139,6 +139,6 @@ export async function setupTestApp() {
 }
 
 export async function addThreads() {
-	const { startHTTPThreads } = await import('#src/server/threads/socketRouter');
+	const { startHTTPThreads } = await import('#src/pro/server/threads/socketRouter');
 	await startHTTPThreads(2);
 }

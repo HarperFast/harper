@@ -1,18 +1,18 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { decode, encode } from 'msgpackr';
-import { table } from '#src/core/resources/databases';
-import { server } from '#src/core/server/Server';
-import { transaction } from '#src/core/resources/transaction';
-import { getIdOfRemoteNode } from '#src/core/resources/nodeIdMapping';
-import { Decoder, readAuditEntry } from '#src/core/resources/auditStore';
-import { buildLocalCapabilities } from '#src/replication/protocolCapabilities';
+import { table } from '#src/resources/databases';
+import { server } from '#src/server/Server';
+import { transaction } from '#src/resources/transaction';
+import { getIdOfRemoteNode } from '#src/resources/nodeIdMapping';
+import { Decoder, readAuditEntry } from '#src/resources/auditStore';
+import { buildLocalCapabilities } from '#src/pro/replication/protocolCapabilities';
 import {
 	databaseSubscriptions,
 	findLastCommittedLogKey,
 	replicateOverWS,
-} from '#src/replication/replicationConnection';
-import { setReplicator } from '#src/replication/replicator';
+} from '#src/pro/replication/replicationConnection';
+import { setReplicator } from '#src/pro/replication/replicator';
 
 const SUBSCRIPTION_REQUEST = 129;
 const NODE_NAME = 140;

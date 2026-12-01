@@ -3,8 +3,8 @@ import assert from 'node:assert';
 import { setTimeout as delay } from 'node:timers/promises';
 // The transport is the module that wires (and must load before) recordLockRpc; entering the graph
 // anywhere else trips the rpc → replicator → replicationConnection → transport cycle at load.
-import '#src/replication/recordLockTransport';
-import { server } from '#src/core/server/Server';
+import '#src/pro/replication/recordLockTransport';
+import { server } from '#src/server/Server';
 import {
 	ApplyRefusedError,
 	applyHomes,
@@ -12,7 +12,7 @@ import {
 	executeTransitionLocally,
 	planActivation,
 	planSurvey,
-} from '#src/replication/recordLockApply';
+} from '#src/pro/replication/recordLockApply';
 import {
 	DELEGATION_DRAIN_MS,
 	MIN_DRAIN_BACKSTOP_MS,
@@ -22,7 +22,7 @@ import {
 	planStage,
 	setHomesDrainReader,
 	withFences,
-} from '#src/replication/recordLockHomes';
+} from '#src/pro/replication/recordLockHomes';
 
 const T = 1_700_000_000_000;
 const PROVEN = { complete: true, surrendered: 0, recalled: 0, outstanding: [] };

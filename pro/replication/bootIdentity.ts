@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { closeSync, fsyncSync, openSync, readFileSync, unlinkSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { RocksDatabase } from '@harperfast/rocksdb-js';
-import * as logger from '../core/utility/logging/harper_logger.js';
+import * as logger from '../../utility/logging/harper_logger.js';
 
 const BOOT_ID_PATTERN = /^[\w.:-]{1,128}$/;
 const SYNC_FAILURE_MARKER = 'own-origin-recovery-log-sync-failed';

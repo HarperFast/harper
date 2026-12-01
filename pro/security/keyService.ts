@@ -1,9 +1,9 @@
 import Joi from 'joi';
-import { validateBySchema } from '../core/validation/validationWrapper.js';
-import { ClientError } from '../core/utility/errors/hdbError.js';
-import { getPrivateKeys } from '../core/security/keys.js';
-import { getJWTRSAKeys } from '../core/security/tokenAuthentication.ts';
-import { server } from '../core/server/Server.ts';
+import { validateBySchema } from '../../validation/validationWrapper.js';
+import { ClientError } from '../../utility/errors/hdbError.js';
+import { getPrivateKeys } from '../../security/keys.js';
+import { getJWTRSAKeys } from '../../security/tokenAuthentication.ts';
+import { server } from '../../server/Server.ts';
 import { isCustodyKeyName } from './fileKeyCustody.ts';
 
 type JwtKeyField = 'privateKey' | 'publicKey' | 'passphrase';

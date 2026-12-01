@@ -16,7 +16,7 @@ import http from 'node:http';
 import { availableParallelism } from 'node:os';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { setTimeout as delay } from 'node:timers/promises';
-import { WORKLOADS, buildRecord, formatKey, type RecordShape } from '../../core/benchmarks/ycsb/workload.mts';
+import { WORKLOADS, buildRecord, formatKey, type RecordShape } from '../../../benchmarks/ycsb/workload.mts';
 import { LatencyHistogram, type HistogramJSON } from './histogram.mts';
 import { makeKeyIndexChooser, seededUniform } from './keys.mts';
 

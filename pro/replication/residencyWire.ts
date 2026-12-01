@@ -5,9 +5,9 @@ import {
 	HAS_PREVIOUS_RESIDENCY_ID,
 	HAS_CURRENT_RESIDENCY_SLOT,
 	HAS_PREVIOUS_RESIDENCY_SLOT,
-} from '../core/resources/auditStore.ts';
-import { residencyMapExtends, type ResidencyMapSnapshot } from '../core/resources/residencyPolicy.ts';
-import { getResidencyMap, residencyOwners } from '../core/resources/residencyMaps.ts';
+} from '../../resources/auditStore.ts';
+import { residencyMapExtends, type ResidencyMapSnapshot } from '../../resources/residencyPolicy.ts';
+import { getResidencyMap, residencyOwners } from '../../resources/residencyMaps.ts';
 
 interface SlotReference {
 	slot: number;

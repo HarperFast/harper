@@ -28,9 +28,9 @@ import {
 	repairHarperRoot,
 	restoreRepair,
 	RepairRefusedError,
-} from '#src/replication/repairDeleteEchoRuns';
-import { RocksTransactionLogStore } from '#src/core/resources/RocksTransactionLogStore';
-import { releaseLocalKey, reserveLocalKey } from '#src/core/resources/originClosedFloor';
+} from '#src/pro/replication/repairDeleteEchoRuns';
+import { RocksTransactionLogStore } from '#src/resources/RocksTransactionLogStore';
+import { releaseLocalKey, reserveLocalKey } from '#src/resources/originClosedFloor';
 
 // Required, not imported: the ESM entry would evaluate a second copy of the package beside the one the
 // data layer already loaded through CJS.
@@ -744,7 +744,7 @@ describe('repairDeleteEchoRuns (harper-pro#826)', function () {
 	});
 
 	describe('CLI', () => {
-		const cli = resolve(import.meta.dirname, '..', '..', 'dist', 'bin', 'repairDeleteEchoRuns.js');
+		const cli = resolve(import.meta.dirname, '..', '..', '..', 'dist', 'pro', 'bin', 'repairDeleteEchoRuns.js');
 		async function harperRoot() {
 			const harperRootPath = mkdtempSync(join(root, 'harper-'));
 			const databasePath = join(harperRootPath, 'database', 'data');

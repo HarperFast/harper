@@ -1,14 +1,14 @@
 import assert from 'node:assert';
 import { setTimeout as delay } from 'node:timers/promises';
-import { server } from '#src/core/server/Server';
-import { contextStorage } from '#src/core/resources/transaction';
-import { _liveSubscriptionCount } from '#src/core/server/liveSubscriptionAuth';
+import { server } from '#src/server/Server';
+import { contextStorage } from '#src/resources/transaction';
+import { _liveSubscriptionCount } from '#src/server/liveSubscriptionAuth';
 import {
 	getHDBNodeTable,
 	runNodeUpdateWatcher,
 	stopNodeUpdateWatcher,
 	subscribeToNodeUpdates,
-} from '#src/replication/knownNodes';
+} from '#src/pro/replication/knownNodes';
 
 const WATCHER = 'node-update-watcher-context-test';
 const SCANNED_PEER = 'watcher-context-scanned';

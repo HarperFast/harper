@@ -14,7 +14,7 @@ import {
 	parseOriginKeyMap,
 	rangeBoundaryFailure,
 	resolveOriginFloors,
-} from '#src/replication/replicationConnection';
+} from '#src/pro/replication/replicationConnection';
 
 const SEQ = Symbol.for('seq');
 const T = 1_790_000_000_000;

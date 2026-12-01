@@ -1,4 +1,4 @@
-import { setCertTable } from '../core/security/keys.js';
+import { setCertTable } from '../../security/keys.js';
 import {
 	createCsr,
 	signCertificate,
@@ -6,17 +6,17 @@ import {
 	getReplicationCertAuth,
 	loadForge,
 } from '../security/certificate.ts';
-import { validateBySchema, validateAndConvertBySchema } from '../core/validation/validationWrapper.js';
+import { validateBySchema, validateAndConvertBySchema } from '../../validation/validationWrapper.js';
 import Joi from 'joi';
-import { get } from '../core/utility/environment/environmentManager.js';
-import { CONFIG_PARAMS } from '../core/utility/hdbTerms.ts';
+import { get } from '../../utility/environment/environmentManager.js';
+import { CONFIG_PARAMS } from '../../utility/hdbTerms.ts';
 import { ensureNode, computeSelfReplicates, getConfiguredRoutes } from './subscriptionManager.ts';
 import { getHDBNodeTable } from './knownNodes.ts';
 import { sendOperationToNode, urlToNodeName } from './replicator.ts';
-import { getThisNodeName, hostnameToUrl, getThisNodeUrl } from '../core/server/nodeName.ts';
-import * as hdbLogger from '../core/utility/logging/harper_logger.js';
-import { handleHDBError, hdbErrors, ClientError } from '../core/utility/errors/hdbError.js';
-import { server } from '../core/server/Server.ts';
+import { getThisNodeName, hostnameToUrl, getThisNodeUrl } from '../../server/nodeName.ts';
+import * as hdbLogger from '../../utility/logging/harper_logger.js';
+import { handleHDBError, hdbErrors, ClientError } from '../../utility/errors/hdbError.js';
+import { server } from '../../server/Server.ts';
 import { drainNode, drainTimeoutMs, FENCE_OPERATION, liftFenceAfterRemoval, removeNodeFence } from './nodeRemoval.ts';
 import { ownPrivateUrls, receivedPrivateUrls } from './privatePaths.ts';
 const { HTTP_STATUS_CODES } = hdbErrors;

@@ -10,7 +10,7 @@
  */
 
 import { performance } from 'node:perf_hooks';
-import { compileRules } from '#src/waf/matcher';
+import { compileRules } from '#src/pro/waf/matcher';
 
 // Deterministic LCG so rule sets are reproducible across runs
 function makeRandom(seed) {

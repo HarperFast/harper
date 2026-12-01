@@ -1,7 +1,7 @@
 /** Coverage for the shared replication backoff schedule (harper-pro#327). */
 
 import assert from 'node:assert';
-import { createBackoff } from '#src/replication/backoff';
+import { createBackoff } from '#src/pro/replication/backoff';
 
 describe('createBackoff', () => {
 	it('doubles the ceiling per attempt and caps it', () => {

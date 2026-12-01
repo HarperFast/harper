@@ -9,7 +9,7 @@
  */
 
 import { expect } from 'chai';
-import { findStaleNodeUrls } from '#src/replication/subscriptionManager';
+import { findStaleNodeUrls } from '#src/pro/replication/subscriptionManager';
 
 function makeWorker(name) {
 	return { name };

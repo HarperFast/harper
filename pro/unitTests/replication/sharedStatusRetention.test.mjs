@@ -12,8 +12,8 @@ import { join } from 'node:path';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
 import { createRequire } from 'node:module';
-import { REPLICATION_SHARED_STATUS_SLOTS } from '#src/replication/knownNodes';
-import { LAST_ERROR_CODE_POSITION, WORKER_EXIT_ERROR_CODE } from '#src/replication/replicationConnection';
+import { REPLICATION_SHARED_STATUS_SLOTS } from '#src/pro/replication/knownNodes';
+import { LAST_ERROR_CODE_POSITION, WORKER_EXIT_ERROR_CODE } from '#src/pro/replication/replicationConnection';
 
 // Required, not imported: the ESM entry evaluates a second copy of the package that knownNodes has already
 // loaded through CJS, and the two copies collide redefining the transaction-log reader's properties.

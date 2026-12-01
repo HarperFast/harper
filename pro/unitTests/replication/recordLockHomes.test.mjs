@@ -23,7 +23,7 @@ import {
 	stageGeneration,
 	validateGenerationInput,
 	withFences,
-} from '#src/replication/recordLockHomes';
+} from '#src/pro/replication/recordLockHomes';
 
 describe('canonicalizeHomes', () => {
 	it('sorts and dedupes', () => {

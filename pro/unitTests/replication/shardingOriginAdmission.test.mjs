@@ -1,11 +1,11 @@
 import assert from 'node:assert';
 import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
-import { getDatabaseGeneration } from '#src/core/resources/auditStore';
-import { receiveShardingOriginBound } from '#src/replication/shardingBootstrap';
-import { answerMainThreadRequests } from '#src/core/server/threads/manageThreads';
-import { listenersByType } from '#src/core/server/threads/threadMessageState';
-import { table } from '#src/core/resources/databases';
+import { getDatabaseGeneration } from '#src/resources/auditStore';
+import { receiveShardingOriginBound } from '#src/pro/replication/shardingBootstrap';
+import { answerMainThreadRequests } from '#src/server/threads/manageThreads';
+import { listenersByType } from '#src/server/threads/threadMessageState';
+import { table } from '#src/resources/databases';
 import {
 	originReadyWord,
 	ORIGIN_READY,
@@ -13,7 +13,7 @@ import {
 	recoveryBoundKey,
 	recoveryBoundSourceKey,
 	recordShardingOriginBound,
-} from '#src/replication/shardingOriginAdmission';
+} from '#src/pro/replication/shardingOriginAdmission';
 
 describe('Sharding recovery issuance bounds', function () {
 	this.timeout(20_000);
@@ -83,7 +83,7 @@ describe('Sharding recovery issuance bounds', function () {
 				execArgv: [],
 				workerData: {
 					noServerStart: true,
-					module: fileURLToPath(new URL('../../dist/core/server/threads/manageThreads.js', import.meta.url)),
+					module: fileURLToPath(new URL('../../../dist/server/threads/manageThreads.js', import.meta.url)),
 					type: requestType,
 					payload: {
 						action: 'copy',

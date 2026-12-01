@@ -6,7 +6,7 @@
  */
 import { suite, test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { homeFor, ringKeyFor } from '../../dist/core/resources/recordLockCoordinator.js';
+import { homeFor, ringKeyFor } from '../../../dist/resources/recordLockCoordinator.js';
 import { readNodePid, stopNodeProcess, waitForCondition } from './clusterShared.mjs';
 import {
 	DB,

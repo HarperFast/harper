@@ -6,14 +6,14 @@
 import assert from 'node:assert';
 // recordLockTransport first, as every production load order does: it installs recordLockRpc's
 // ownership readers at module scope.
-import '#src/replication/recordLockTransport';
-import { executeRecallIncarnation, setRecordLockOwnershipReaders } from '#src/replication/recordLockRpc';
-import { RECORD_LOCKS_CAPABILITY } from '#src/replication/protocolCapabilities';
+import '#src/pro/replication/recordLockTransport';
+import { executeRecallIncarnation, setRecordLockOwnershipReaders } from '#src/pro/replication/recordLockRpc';
+import { RECORD_LOCKS_CAPABILITY } from '#src/pro/replication/protocolCapabilities';
 import {
 	registerClusterLockTransport,
 	unregisterClusterLockTransport,
-} from '#src/core/resources/recordLockCoordinator';
-import { server } from '#src/core/server/Server';
+} from '#src/resources/recordLockCoordinator';
+import { server } from '#src/server/Server';
 
 const DB = 'recall-incarnation';
 

@@ -8,7 +8,7 @@ import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 
 const license = createTestLicense({ id: 'local-test' });
-const harperScript = join(import.meta.dirname, '..', '..', 'dist', 'bin', 'harper.js');
+const harperScript = join(import.meta.dirname, '..', '..', '..', 'dist', 'pro', 'bin', 'harper.js');
 const rootPath = '/tmp/harper-local-test';
 
 console.log('Starting Harper with test license keypair...');

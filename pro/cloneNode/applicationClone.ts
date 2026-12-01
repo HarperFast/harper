@@ -2,7 +2,7 @@ import { basename } from 'node:path';
 import { Readable } from 'node:stream';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { gte, valid } from 'semver';
-import { PROJECT_NAME_PATTERN } from '../core/utility/componentNames.ts';
+import { PROJECT_NAME_PATTERN } from '../../utility/componentNames.ts';
 import { LEADER_REQUEST_ATTEMPTS, LEADER_RETRY_DELAY_MS } from './sshKeyClone.ts';
 
 export class ApplicationCloneError extends Error {

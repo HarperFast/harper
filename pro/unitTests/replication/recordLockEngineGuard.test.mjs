@@ -1,15 +1,15 @@
 import assert from 'node:assert';
 import { join } from 'node:path';
-import { readMetaDb, table } from '#src/core/resources/databases';
-import { replicatedLmdbDatabases } from '#src/replication/replicator';
+import { readMetaDb, table } from '#src/resources/databases';
+import { replicatedLmdbDatabases } from '#src/pro/replication/replicator';
 import {
 	admitClusterRecordLocks,
 	CLUSTER_RECORD_LOCKS_ENABLED,
 	RECORD_LOCKS_CONFIGURED,
 	RECORD_LOCKS_LMDB_REFUSAL,
 	recordLockAdmission,
-} from '#src/replication/recordLockConfig';
-import { createDisabledRecordLockTransport, RECORD_LOCKS_DISABLED_MESSAGE } from '#src/replication/recordLockTransport';
+} from '#src/pro/replication/recordLockConfig';
+import { createDisabledRecordLockTransport, RECORD_LOCKS_DISABLED_MESSAGE } from '#src/pro/replication/recordLockTransport';
 
 const configuredEngine = process.env.HARPER_STORAGE_ENGINE === 'lmdb' ? 'lmdb' : 'rocksdb';
 

@@ -17,7 +17,7 @@
 
 import { expect } from 'chai';
 import sinon from 'sinon';
-import { createPauseStallWatchdog } from '#src/replication/replicationConnection';
+import { createPauseStallWatchdog } from '#src/pro/replication/replicationConnection';
 
 const THRESHOLD = 120_000; // arbitrary stand-in for PAUSE_STALL_THRESHOLD_MS; the factory takes it as a param
 

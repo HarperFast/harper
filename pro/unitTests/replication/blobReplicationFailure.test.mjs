@@ -26,7 +26,7 @@ import {
 	BLOB_FAILURE_COUNT_POSITION,
 	LAST_BLOB_FAILURE_TIME_POSITION,
 	BACK_PRESSURE_RATIO_POSITION,
-} from '#src/replication/replicationConnection';
+} from '#src/pro/replication/replicationConnection';
 // The shared status buffer is 128 bytes = 16 Float64 slots (see getReplicationSharedStatus).
 const newSharedStatus = () => new Float64Array(16);
 

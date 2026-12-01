@@ -19,7 +19,7 @@
 
 import { expect } from 'chai';
 import sinon from 'sinon';
-import { createBlobGapReconnectTimer } from '#src/replication/replicationConnection';
+import { createBlobGapReconnectTimer } from '#src/pro/replication/replicationConnection';
 
 describe('createBlobGapReconnectTimer (#683)', () => {
 	let clock;

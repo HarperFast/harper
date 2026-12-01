@@ -2,16 +2,16 @@
  * This module is responsible for managing the list of known nodes in the network. This also tracks replication confirmation
  * when we want to ensure that a transaction has been replicated to multiple nodes before we confirm it.
  */
-import { table } from '../core/resources/databases.ts';
-import { contextStorage } from '../core/resources/transaction.ts';
+import { table } from '../../resources/databases.ts';
+import { contextStorage } from '../../resources/transaction.ts';
 import { forEachReplicatedDatabase } from './replicator.ts';
-import { getThisNodeName } from '../core/server/nodeName.ts';
-import { replicationConfirmation, setReplicationConfirmationDefaults } from '../core/resources/DatabaseTransaction.ts';
+import { getThisNodeName } from '../../server/nodeName.ts';
+import { replicationConfirmation, setReplicationConfirmationDefaults } from '../../resources/DatabaseTransaction.ts';
 import { isMainThread } from 'worker_threads';
-import { ClientError, ServerError } from '../core/utility/errors/hdbError.js';
-import * as env from '../core/utility/environment/environmentManager.js';
-import { CONFIG_PARAMS } from '../core/utility/hdbTerms.ts';
-import { logger } from '../core/utility/logging/logger.ts';
+import { ClientError, ServerError } from '../../utility/errors/hdbError.js';
+import * as env from '../../utility/environment/environmentManager.js';
+import { CONFIG_PARAMS } from '../../utility/hdbTerms.ts';
+import { logger } from '../../utility/logging/logger.ts';
 import { isExplicitDatabaseSubscription, isReplicatedDatabase } from './replicatedDatabases.ts';
 import {
 	ACKED_CONFIRMATION_MARKER_POSITION,

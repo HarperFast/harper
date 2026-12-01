@@ -8,7 +8,7 @@ import {
 	maybeDeadAuditIterableForTest,
 	sendLogBreakReconnectDelayMs,
 	SEND_LOG_BREAK_RECONNECT_INTERVAL_MS,
-} from '#src/replication/replicationConnection';
+} from '#src/pro/replication/replicationConnection';
 
 const NOW = 1_000_000;
 

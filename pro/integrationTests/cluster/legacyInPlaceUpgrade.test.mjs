@@ -6,7 +6,7 @@ import { assertLegacyAuditHasNoEcho } from './legacyAuditHelpers.mjs';
 import { sendOperation, waitForCondition, readLog, stopNodeProcess } from './clusterShared.mjs';
 
 const legacyPath = process.env.HARPER_LEGACY_VERSION_PATH;
-process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(import.meta.dirname, '../../dist/bin/harper.js');
+process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(import.meta.dirname, '..', '..', '..', 'dist', 'pro', 'bin', 'harper.js');
 
 test(
 	'a node upgraded in place from v4 on LMDB keeps replicating to its v4 peer from where the peer left off',

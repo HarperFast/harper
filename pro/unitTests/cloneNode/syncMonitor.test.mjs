@@ -8,7 +8,7 @@
  * synced-but-busy database cannot mask a wedged copy.
  */
 import assert from 'node:assert/strict';
-import { checkSyncStatus, monitorSyncLoop } from '#src/cloneNode/syncMonitor';
+import { checkSyncStatus, monitorSyncLoop } from '#src/pro/cloneNode/syncMonitor';
 
 const LEADER_URL = 'wss://leader:9933';
 const noopLog = () => {};

@@ -5,7 +5,7 @@
  */
 
 import { expect } from 'chai';
-import { shouldWithholdPeerOwnRecords, hostnameFromNodeUrl } from '#src/replication/replicationConnection';
+import { shouldWithholdPeerOwnRecords, hostnameFromNodeUrl } from '#src/pro/replication/replicationConnection';
 
 const gate = (overrides) =>
 	shouldWithholdPeerOwnRecords({

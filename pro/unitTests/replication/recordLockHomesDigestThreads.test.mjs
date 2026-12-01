@@ -10,7 +10,7 @@ import { Worker } from 'node:worker_threads';
 const require = createRequire(import.meta.url);
 const FIXTURE = require.resolve('./fixtures/homesDigestThread.cjs');
 const { homesDigestThread } = require(FIXTURE);
-const { homesDigestPrefix } = require('../../dist/replication/recordLockTransport.js');
+const { homesDigestPrefix } = require('../../../dist/pro/replication/recordLockTransport.js');
 
 const DATABASE = 'homes_digest_threads';
 const HOMES = ['self', 'peer-a'];

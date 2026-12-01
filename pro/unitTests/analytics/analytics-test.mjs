@@ -1,8 +1,8 @@
 import { assert } from 'chai';
 import axios from 'axios';
 import { setupTestApp } from '../setupTestApp.mjs';
-import { captureProfile, PROFILER_SAMPLING_METRIC, userCodeFolders } from '#src/analytics/profile';
-import analytics, { recordAction } from '#src/core/resources/analytics/write';
+import { captureProfile, PROFILER_SAMPLING_METRIC, userCodeFolders } from '#src/pro/analytics/profile';
+import analytics, { recordAction } from '#src/resources/analytics/write';
 import { spawn } from 'node:child_process';
 
 describe('Analytics profiling user code', () => {

@@ -3,7 +3,7 @@
  */
 import assert from 'node:assert';
 import { expect } from 'chai';
-import { applySharedStatus } from '#src/replication/clusterStatus';
+import { applySharedStatus } from '#src/pro/replication/clusterStatus';
 import {
 	CONFIRMATION_STATUS_POSITION,
 	RECEIVED_VERSION_POSITION,
@@ -11,14 +11,14 @@ import {
 	SENDING_TIME_POSITION,
 	SENDING_TIME_COPYING,
 	LAST_BLOB_FAILURE_TIME_POSITION,
-} from '#src/replication/replicationConnection';
-import { REPLICATION_SHARED_STATUS_SLOTS } from '#src/replication/knownNodes';
+} from '#src/pro/replication/replicationConnection';
+import { REPLICATION_SHARED_STATUS_SLOTS } from '#src/pro/replication/knownNodes';
 import {
 	CONNECTION_PATH_POSITION,
 	PATH_PRIVATE,
 	PATH_PUBLIC,
 	PATH_PUBLIC_FALLBACK,
-} from '#src/replication/sharedStatusSlots';
+} from '#src/pro/replication/sharedStatusSlots';
 
 const NOW = 1_700_000_000_000;
 const newStatus = () => new Float64Array(REPLICATION_SHARED_STATUS_SLOTS);

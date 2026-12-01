@@ -16,13 +16,13 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import type { Readable } from 'node:stream';
 import yaml from 'yaml';
 
-import * as envMgr from '../core/utility/environment/environmentManager.js';
-import * as logger from '../core/utility/logging/harper_logger.js';
-import { isHdbInstalled } from '../core/utility/installation.js';
-import { PRODUCT_NAME } from '../core/utility/packageUtils.js';
-import { getConfiguration, flattenConfig, createConfigFile, updateConfigValue } from '../core/config/configUtils.js';
-import { composeConfigFromEnv } from '../core/config/harperConfigEnvVars.ts';
-import assignCMDENVVariables from '../core/utility/assignCmdEnvVariables.js';
+import * as envMgr from '../../utility/environment/environmentManager.js';
+import * as logger from '../../utility/logging/harper_logger.js';
+import { isHdbInstalled } from '../../utility/installation.js';
+import { PRODUCT_NAME } from '../../utility/packageUtils.js';
+import { getConfiguration, flattenConfig, createConfigFile, updateConfigValue } from '../../config/configUtils.js';
+import { composeConfigFromEnv } from '../../config/harperConfigEnvVars.ts';
+import assignCMDENVVariables from '../../utility/assignCmdEnvVariables.js';
 
 import {
 	SYSTEM_SCHEMA_NAME,
@@ -36,7 +36,7 @@ import {
 	LICENSE_KEY_DIR_NAME,
 	JWT_ENUM,
 	SYSTEM_TABLE_NAMES,
-} from '../core/utility/hdbTerms.ts';
+} from '../../utility/hdbTerms.ts';
 import { fetchJWTKeyWithRetry } from './jwtKeyClone.ts';
 import { ApplicationCloneError, cloneFilesystemOnlyApplications, streamsPackages } from './applicationClone.ts';
 import { postToLeader, readPackageResponse, type LeaderHTTPTarget } from './leaderHTTP.ts';
@@ -254,7 +254,7 @@ export async function cloneNode(): Promise<void> {
 	if (hdbConfig?.cloned && !forceClone) {
 		log(`Skipping clone, instance already marked as cloned. Starting ${PRODUCT_NAME}.`);
 		envMgr.initSync();
-		const { main } = await import('../core/bin/run.js');
+		const { main } = await import('../../bin/run.js');
 		return main();
 	}
 	startCloneAttempt();
@@ -298,7 +298,7 @@ export async function cloneNode(): Promise<void> {
 	setCloneBootstrapInProgress(true);
 
 	// Start Harper to prepare for clone operations
-	const { main } = await import('../core/bin/run.js');
+	const { main } = await import('../../bin/run.js');
 	await main();
 
 	logger.initLogSettings();
@@ -309,7 +309,7 @@ export async function cloneNode(): Promise<void> {
 		copyFailures.set(database, { count: (copyFailures.get(database)?.count ?? 0) + 1, message });
 	};
 	onCloneCopyFailure(noteCopyFailure);
-	const { onMessageByType } = await import('../core/server/threads/manageThreads.js');
+	const { onMessageByType } = await import('../../server/threads/manageThreads.js');
 	onMessageByType(CLONE_COPY_FAILURE_MESSAGE, noteCopyFailure);
 
 	// An older binary's marker can be long spent, and the ceiling is charged from this time.
@@ -399,7 +399,7 @@ export async function cloneNode(): Promise<void> {
 	// Runs on retry too (when systemExists but cloned not yet set) via !hdbConfig?.cloned.
 	if ((usingCertAuth || leaderToken) && (!systemExists || !hdbConfig?.cloned)) {
 		try {
-			const { databases } = await import('../core/resources/databases.js');
+			const { databases } = await import('../../resources/databases.js');
 			// Only delete clone-temp-admin if it actually exists. If install used CLI/env args
 			// that supplied a real admin username (e.g. integration tests pass
 			// --HDB_ADMIN_USERNAME=admin), `clone-temp-admin` was never created and there is
@@ -558,7 +558,7 @@ async function establishReplicationSetup(syncStartedAt: number, priorMarker?: Sy
 
 	// Restarting workers to ensure new configuration it loaded.
 	log('Restarting workers to apply new configuration');
-	const { restartWorkers } = await import('../core/server/threads/manageThreads.js');
+	const { restartWorkers } = await import('../../server/threads/manageThreads.js');
 	await restartWorkers();
 
 	// Dynamically importing setNode because it was causing early usage of rootpath var install before it was initialized.
@@ -608,7 +608,7 @@ async function finishCloneSetup(): Promise<boolean> {
  * subsequent start retries the clone, and stop before finalizing.
  */
 async function stopUnfinishedClone(reason: string, { keepAttempt = false } = {}): Promise<void> {
-	const { set: setStatus } = await import('../core/server/status/index.js');
+	const { set: setStatus } = await import('../../server/status/index.js');
 	try {
 		await setStatus({ id: 'availability', status: 'Unavailable' });
 	} catch (statusErr) {
@@ -731,7 +731,7 @@ async function monitorSync(
 	targetTimestamps: Record<string, number> | undefined,
 	totalBytes: number
 ): Promise<SyncOutcome> {
-	const { set: setStatus } = await import('../core/server/status/index.js');
+	const { set: setStatus } = await import('../../server/status/index.js');
 
 	if (skipSyncMonitor) {
 		// Best-effort Available: also clears an Unavailable persisted by a prior failed attempt
@@ -1062,7 +1062,7 @@ async function cloneJWTKeys(): Promise<void> {
 	// drop the cache so the next token verify/sign reads the cloned leader keys instead of finishing the
 	// clone Available while still authing with the pre-clone key set. Dynamically imported to avoid the
 	// module's load-time env.initSync() running before rootPath is initialized.
-	const { clearJWTRSAKeysCache } = await import('../core/security/tokenAuthentication.js');
+	const { clearJWTRSAKeysCache } = await import('../../security/tokenAuthentication.js');
 	clearJWTRSAKeysCache();
 }
 
@@ -1243,7 +1243,7 @@ async function readLeaderShardMaps(leaderStatus: any): Promise<{ databases: stri
 
 async function installLeaderShardMaps(maps: any[]): Promise<void> {
 	if (!maps.length) return;
-	const { installResidencyMap } = await import('../core/resources/residencyMaps.ts');
+	const { installResidencyMap } = await import('../../resources/residencyMaps.ts');
 	for (const map of maps) {
 		await installResidencyMap(map);
 		log(`Installed the leader's shard map for '${map.database}' (version ${map.version}, ${map.digest})`);
@@ -1322,7 +1322,7 @@ async function cloneApplications(): Promise<void> {
 		},
 		requestPackage: requestApplicationPackage,
 		prepareApplication: async (name, payload) => {
-			const { Application, prepareApplication } = await import('../core/components/Application.ts');
+			const { Application, prepareApplication } = await import('../../components/Application.ts');
 			await prepareApplication(new Application({ name, payload }));
 		},
 		log,
@@ -1360,8 +1360,8 @@ async function cloneSchemas(shardedDatabases: readonly string[]): Promise<void> 
 
 	// `describe_all` returns `{ databaseName: { tableName: { name, schema, attributes, hash_attribute, ... } } }`,
 	// plus a `requestId` sibling we need to skip.
-	const { createSchema, createTable } = await import('../core/dataLayer/schema.js');
-	const { databases } = await import('../core/resources/databases.js');
+	const { createSchema, createTable } = await import('../../dataLayer/schema.js');
+	const { databases } = await import('../../resources/databases.js');
 
 	for (const dbName of Object.keys(allDb)) {
 		const dbDescribe = allDb[dbName];
@@ -1538,7 +1538,7 @@ async function installHarper(): Promise<void> {
 	process.env.TC_AGREEMENT = 'yes';
 	process.env.ROOTPATH = rootPath;
 
-	const { install, setIgnoreExisting } = await import('../core/utility/install/installer.js');
+	const { install, setIgnoreExisting } = await import('../../utility/install/installer.js');
 
 	setIgnoreExisting(true);
 	await install();

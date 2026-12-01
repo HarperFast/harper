@@ -1,6 +1,6 @@
 import assert from 'node:assert';
 import tls from 'node:tls';
-import * as env from '#src/core/utility/environment/environmentManager';
+import * as env from '#src/utility/environment/environmentManager';
 import {
 	PrivatePaths,
 	localNetworks,
@@ -10,8 +10,8 @@ import {
 	publicTlsIdentity,
 	receivedPrivateUrls,
 	samePrivateUrls,
-} from '#src/replication/privatePaths';
-import { PATH_PRIVATE, PATH_PUBLIC, PATH_PUBLIC_FALLBACK } from '#src/replication/sharedStatusSlots';
+} from '#src/pro/replication/privatePaths';
+import { PATH_PRIVATE, PATH_PUBLIC, PATH_PUBLIC_FALLBACK } from '#src/pro/replication/sharedStatusSlots';
 
 const PUBLIC = 'wss://node-b.example.com:9933';
 const PRIVATE = 'wss://10.0.0.2:9933';

@@ -7,7 +7,7 @@
  */
 
 import { expect } from 'chai';
-import { canonicalizePath, compileRules } from '#src/waf/matcher';
+import { canonicalizePath, compileRules } from '#src/pro/waf/matcher';
 
 const BASE = { enabled: true, priority: 0, phase: 'request', action: 'block' };
 

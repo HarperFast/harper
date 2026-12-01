@@ -43,7 +43,7 @@ import {
 	onMessageByType,
 	sendToThread,
 	whenThreadsStarted,
-} from '../core/server/threads/manageThreads.js';
+} from '../../server/threads/manageThreads.js';
 import { recordLockParticipantWorkers, replicationWorkers } from './replicationWorkers.ts';
 import {
 	deliverLockControlEntry,
@@ -57,11 +57,11 @@ import {
 	type DelegationRequest,
 	type LockHomeMap,
 	type LockRound,
-} from '../core/resources/recordLockCoordinator.ts';
-import { databaseStorageEngines, getDatabases, table } from '../core/resources/databases.ts';
-import { transaction } from '../core/resources/transaction.ts';
-import { getThisNodeName } from '../core/server/nodeName.ts';
-import * as logger from '../core/utility/logging/harper_logger.js';
+} from '../../resources/recordLockCoordinator.ts';
+import { databaseStorageEngines, getDatabases, table } from '../../resources/databases.ts';
+import { transaction } from '../../resources/transaction.ts';
+import { getThisNodeName } from '../../server/nodeName.ts';
+import * as logger from '../../utility/logging/harper_logger.js';
 import { getHDBNodeTable, getReplicationSharedStatus, shouldReplicateFromNode } from './knownNodes.ts';
 import {
 	RECORD_LOCKS_CAPABILITY_POSITION,
@@ -74,7 +74,7 @@ import {
 	homesDigestChangeWords,
 } from './sharedStatusSlots.ts';
 import { isReplicationWorker } from './replicationWorkers.ts';
-import { ClientError, LockUnavailableError } from '../core/utility/errors/hdbError.ts';
+import { ClientError, LockUnavailableError } from '../../utility/errors/hdbError.ts';
 import {
 	admitClusterRecordLocks,
 	CLUSTER_RECORD_LOCKS_ENABLED,
@@ -115,16 +115,16 @@ import {
 } from './recordLockRpc.ts';
 import { createFreshnessBarrier, type FreshnessBarrier, type FreshnessStats } from './recordLockFreshness.ts';
 import { createRestartRecall, type RestartRecallStatus } from './recordLockRestart.ts';
-import { recallDelegationsFromHome, retireDelegateEpoch } from '../core/resources/recordLockCoordinator.ts';
+import { recallDelegationsFromHome, retireDelegateEpoch } from '../../resources/recordLockCoordinator.ts';
 import { RECORD_LOCKS_CAPABILITY } from './protocolCapabilities.ts';
 import { ownLineage } from './ownOriginRecovery.ts';
 import { ANY_TABLE, everRecloned, forgetPoisonState, isPoisoned, poison, poisonedPairs } from './recordLockPoison.ts';
-import { getNodeNameForId } from '../core/resources/nodeIdMapping.ts';
+import { getNodeNameForId } from '../../resources/nodeIdMapping.ts';
 import {
 	registerReplicatedApplyFailureListener,
 	unregisterReplicatedApplyFailureListener,
 	type ReplicatedApplyFailureListener,
-} from '../core/resources/replicatedApplyFailure.ts';
+} from '../../resources/replicatedApplyFailure.ts';
 import { replicatedDatabaseNames } from './replicator.ts';
 import { ensureNode } from './subscriptionManager.ts';
 import './recordLockApply.ts';

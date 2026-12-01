@@ -1,16 +1,16 @@
 import assert from 'node:assert';
 import { EventEmitter } from 'node:events';
 import { decode, encode } from 'msgpackr';
-import { setHdbBasePath } from '#src/core/utility/environment/environmentManager';
-import { table } from '#src/core/resources/databases';
-import { transaction } from '#src/core/resources/transaction';
-import { Decoder, readAuditEntry } from '#src/core/resources/auditStore';
-import { INVALIDATED, REPLICA, FULL_WRITE_HEAD } from '#src/core/resources/Table';
-import { buildLocalCapabilities } from '#src/replication/protocolCapabilities';
-import { databaseSubscriptions, replicateOverWS } from '#src/replication/replicationConnection';
-import { setReplicator } from '#src/replication/replicator';
-import { server } from '#src/core/server/Server';
-import { getIdOfRemoteNode } from '#src/core/resources/nodeIdMapping';
+import { setHdbBasePath } from '#src/utility/environment/environmentManager';
+import { table } from '#src/resources/databases';
+import { transaction } from '#src/resources/transaction';
+import { Decoder, readAuditEntry } from '#src/resources/auditStore';
+import { INVALIDATED, REPLICA, FULL_WRITE_HEAD } from '#src/resources/Table';
+import { buildLocalCapabilities } from '#src/pro/replication/protocolCapabilities';
+import { databaseSubscriptions, replicateOverWS } from '#src/pro/replication/replicationConnection';
+import { setReplicator } from '#src/pro/replication/replicator';
+import { server } from '#src/server/Server';
+import { getIdOfRemoteNode } from '#src/resources/nodeIdMapping';
 
 const OPERATION_REQUEST = 136;
 const SUBSCRIPTION_REQUEST = 129;

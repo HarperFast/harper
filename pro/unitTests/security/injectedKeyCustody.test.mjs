@@ -11,12 +11,12 @@ import { generateKeyPairSync } from 'node:crypto';
 import { Worker } from 'node:worker_threads';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { encryptEnvelope } from '#src/core/utility/secretEnvelope';
-import { ENV_ENCRYPTED_PREFIX } from '#src/core/utility/envFile';
-import { ingestInjectedMaterial, SECRETS_KEY_FD_ENV, SECRETS_KEY_B64_ENV } from '#src/security/injectedKeyCustody';
-import { resetInjectedIngestionForTests } from '#src/security/custodyState';
-import { buildCustody, custodyKeysFromPem, makeWorkerDataProvider, chooseProvider } from '#src/security/keyCustody';
-import { publicPemOf } from '#src/security/fileKeyCustody';
+import { encryptEnvelope } from '#src/utility/secretEnvelope';
+import { ENV_ENCRYPTED_PREFIX } from '#src/utility/envFile';
+import { ingestInjectedMaterial, SECRETS_KEY_FD_ENV, SECRETS_KEY_B64_ENV } from '#src/pro/security/injectedKeyCustody';
+import { resetInjectedIngestionForTests } from '#src/pro/security/custodyState';
+import { buildCustody, custodyKeysFromPem, makeWorkerDataProvider, chooseProvider } from '#src/pro/security/keyCustody';
+import { publicPemOf } from '#src/pro/security/fileKeyCustody';
 
 // RSA-2048 keeps the tests fast; the envelope scheme is modulus-size agnostic.
 function makePem() {
@@ -140,7 +140,7 @@ describe('injectedKeyCustody', () => {
 		writeFileSync(pemPath, pem);
 		const fd = openSync(pemPath, 'r');
 		// require the built provider by absolute path so the child needs no package/condition setup
-		const custodyStatePath = fileURLToPath(new URL('../../dist/security/custodyState.js', import.meta.url));
+		const custodyStatePath = fileURLToPath(new URL('../../../dist/pro/security/custodyState.js', import.meta.url));
 
 		const childScript = `
 			process.env['${SECRETS_KEY_FD_ENV}'] = '3';

@@ -5,9 +5,9 @@ import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { Worker } from 'node:worker_threads';
 import sinon from 'sinon';
-import * as replication from '#src/replication/replicationConnection';
+import * as replication from '#src/pro/replication/replicationConnection';
 
-const source = readFileSync(new URL('../../dist/replication/replicationConnection.js', import.meta.url), 'utf8');
+const source = readFileSync(new URL('../../../dist/pro/replication/replicationConnection.js', import.meta.url), 'utf8');
 const skipStart = source.indexOf('function skipAuditRecord() {');
 const skipEnd = source.indexOf('if (!sentNodeIds.has(', skipStart);
 const waitStart = source.indexOf('if (ws._socket.writableNeedDrain)', skipEnd);
@@ -255,8 +255,8 @@ describe('replication sender budgets in worker threads', function () {
 						workerPools,
 						budget,
 						noServerStart: true,
-						modulePath: fileURLToPath(new URL('../../dist/replication/replicationConnection.js', import.meta.url)),
-						poolModulePath: fileURLToPath(new URL('../../dist/core/server/threads/workerPools.js', import.meta.url)),
+						modulePath: fileURLToPath(new URL('../../../dist/pro/replication/replicationConnection.js', import.meta.url)),
+						poolModulePath: fileURLToPath(new URL('../../../dist/server/threads/workerPools.js', import.meta.url)),
 					},
 				}
 			);

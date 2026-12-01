@@ -1,6 +1,6 @@
 import assert from 'node:assert';
-import { flattenConfig } from '#src/core/config/configUtils';
-import { CONFIG_TO_EXCLUDE_FROM_CLONE } from '#src/cloneNode/configExclusions';
+import { flattenConfig } from '#src/config/configUtils';
+import { CONFIG_TO_EXCLUDE_FROM_CLONE } from '#src/pro/cloneNode/configExclusions';
 
 describe('clone config exclusions', () => {
 	it("does not copy the leader's private replication addresses or network", () => {

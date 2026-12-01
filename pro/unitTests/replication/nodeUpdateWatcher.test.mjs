@@ -15,7 +15,7 @@
  */
 
 import { expect } from 'chai';
-import { runNodeUpdateWatcher } from '#src/replication/knownNodes';
+import { runNodeUpdateWatcher } from '#src/pro/replication/knownNodes';
 
 // The restart delay is awaited through a bare setTimeout inside the watcher, so the delays it asks for
 // are the only observable of its backoff.

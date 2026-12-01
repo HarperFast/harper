@@ -13,7 +13,7 @@ import {
 	readLog,
 } from './clusterShared.mjs';
 
-process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(import.meta.dirname, '..', '..', 'dist', 'bin', 'harper.js');
+process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(import.meta.dirname, '..', '..', '..', 'dist', 'pro', 'bin', 'harper.js');
 const FIXTURE = join(import.meta.dirname, 'fixture-static-sharding');
 const SHARDS = [0, 0, 1, 1];
 const POOL = JSON.parse(process.env.HARPER_CONFIG || '{}').replication?.threads > 0;

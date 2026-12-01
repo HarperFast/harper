@@ -7,7 +7,7 @@
  * obtained.
  */
 import { expect } from 'chai';
-import { extractKeyMaterial, fetchJWTKeyWithRetry } from '#src/cloneNode/jwtKeyClone';
+import { extractKeyMaterial, fetchJWTKeyWithRetry } from '#src/pro/cloneNode/jwtKeyClone';
 
 describe('extractKeyMaterial', () => {
 	it('reads the wrapped { message } shape (HTTP operations response)', () => {

@@ -6,7 +6,7 @@ import {
 	resolveSendSubscriptionSetup,
 	subscriptionForConnection,
 	subscriptionForDatabase,
-} from '#src/replication/replicationConnection';
+} from '#src/pro/replication/replicationConnection';
 
 const SETUP_TIMEOUT = 5;
 

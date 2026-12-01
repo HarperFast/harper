@@ -17,7 +17,7 @@
  */
 
 import { expect } from 'chai';
-import { readNodeRowSync } from '#src/replication/subscriptionManager';
+import { readNodeRowSync } from '#src/pro/replication/subscriptionManager';
 
 /**
  * Store stub modeling the RocksDB MaybePromise contract.

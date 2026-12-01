@@ -8,7 +8,7 @@
  */
 
 import { expect } from 'chai';
-import { findWedgedNodeUrls } from '#src/replication/subscriptionManager';
+import { findWedgedNodeUrls } from '#src/pro/replication/subscriptionManager';
 
 const THRESHOLD = 30_000;
 const NOW = 1_000_000;

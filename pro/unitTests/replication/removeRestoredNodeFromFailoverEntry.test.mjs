@@ -14,7 +14,7 @@
  */
 
 import { expect } from 'chai';
-import { removeRestoredNodeFromFailoverEntry } from '#src/replication/subscriptionManager';
+import { removeRestoredNodeFromFailoverEntry } from '#src/pro/replication/subscriptionManager';
 
 const ENTRY_URL = 'wss://failover-node:9933';
 const RESTORED_URL = 'wss://restored-node:9933';

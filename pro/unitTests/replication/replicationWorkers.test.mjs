@@ -1,12 +1,12 @@
 import assert from 'node:assert';
-import { workers } from '#js/core/server/threads/manageThreads';
+import { workers } from '#js/server/threads/manageThreads';
 import {
 	isReplicationWorker,
 	recordLockParticipantWorkers,
 	replicationWorkers,
-} from '#src/replication/replicationWorkers';
-import { setActiveWorkerPools } from '#src/core/server/threads/workerPools';
-import { dispatchSubscriptionRequest, findStaleNodeUrls } from '#src/replication/subscriptionManager';
+} from '#src/pro/replication/replicationWorkers';
+import { setActiveWorkerPools } from '#src/server/threads/workerPools';
+import { dispatchSubscriptionRequest, findStaleNodeUrls } from '#src/pro/replication/subscriptionManager';
 
 describe('replicationWorkers (harper-pro#974)', () => {
 	const pool0 = { name: 'http', threadId: 1 };

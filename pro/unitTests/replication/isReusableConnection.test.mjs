@@ -7,7 +7,7 @@
  */
 
 import { expect } from 'chai';
-import { isReusableConnection } from '#src/replication/replicator';
+import { isReusableConnection } from '#src/pro/replication/replicator';
 
 describe('isReusableConnection', () => {
 	it('returns false for a missing connection', () => {

@@ -9,7 +9,7 @@
 
 import assert from 'node:assert';
 import { setTimeout as delay } from 'node:timers/promises';
-import { createCopyFinalizeWatchdog } from '#src/replication/replicationConnection';
+import { createCopyFinalizeWatchdog } from '#src/pro/replication/replicationConnection';
 
 // Real timers rather than a fake clock: the shared watchdog floors its reset throttle at 100ms, so a
 // threshold below that would be measuring the throttle. Waits are multiples of the threshold so a loaded
