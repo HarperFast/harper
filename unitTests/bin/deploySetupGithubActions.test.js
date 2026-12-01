@@ -999,6 +999,8 @@ jobs:
 				['[self-hosted, windows-latest]', undefined],
 				['[deployers, windows-latest]', undefined],
 				['[windows-latest]', true],
+				['windows-2099', undefined],
+				['ubuntu-99.99', undefined],
 				['${{ matrix.os }}', undefined],
 				['deployers', undefined],
 				['windows-deploy', undefined],
