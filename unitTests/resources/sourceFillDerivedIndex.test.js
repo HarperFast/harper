@@ -14,10 +14,10 @@ const { transaction } = require('#src/resources/transaction');
 const { waitFor } = require('../waitFor');
 const { supportsPublishedFullTextBinding } = require('./fullTextNativePlatform');
 
+// a fill stored already expired is revalidated by the next get
 const EXPIRED = -1;
 const LIVE = 60_000;
 
-// A fill stored already expired is revalidated by the next get. `during` runs while the source is being read.
 function scriptedSource() {
 	const answers = new Map();
 	const calls = [];
@@ -103,7 +103,13 @@ describe('Source revalidation of a table with a derived index', function () {
 			setMainIsWorker(true);
 			source = scriptedSource();
 			const database = 'source-fill-derived-index';
-			const attributes = [{ name: 'id', isPrimaryKey: true }, { name: 'title' }, { name: 'tags', type: 'Array' }];
+			const attributes = [
+				{ name: 'id', isPrimaryKey: true },
+				{ name: 'title' },
+				{ name: 'tags', type: 'Array' },
+				{ name: 'createdAt', type: 'Date', assignCreatedTime: true },
+				{ name: 'updatedAt', type: 'Date', assignUpdatedTime: true },
+			];
 			Article = table({ database, table: 'Article', audit: true, attributes });
 			Unregistered = table({ database, table: 'Unregistered', audit: true, attributes });
 			Embedded = table({
