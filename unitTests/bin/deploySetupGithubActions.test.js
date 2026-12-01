@@ -1066,6 +1066,11 @@ jobs:
 			const disabledRun = '      - if: false\n        run: ./scripts/choose-endpoint.sh\n';
 			assert.strictEqual(passesTargetToDeployAction(withStepBefore(inherited, disabledRun), NAME), true);
 			assert.strictEqual(passesTargetToDeployAction(onRunner(inherited, '[self-hosted, Linux, X64]'), NAME), undefined);
+			const expressionEnv = inherited.replaceAll(
+				'    runs-on: ubuntu-latest\n',
+				'    runs-on: ubuntu-latest\n    env: ${{ fromJSON(vars.DEPLOY_ENV) }}\n'
+			);
+			assert.strictEqual(passesTargetToDeployAction(expressionEnv, NAME), undefined);
 			const unset = withTarget('${{ env.CLUSTER }}');
 			assert.strictEqual(passesTargetToDeployAction(unset, NAME), false);
 			assert.strictEqual(passesTargetToDeployAction(withStepBefore(unset, checkout), NAME), undefined);
