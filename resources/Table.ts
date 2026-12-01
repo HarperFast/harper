@@ -10522,8 +10522,8 @@ export function makeTable(options): TableResourceClass {
 				} catch {
 					throw new AccessViolation(context?.user);
 				}
-				setQueryControl(request, 'checkPermission', false);
 				if (!allowed) throw new AccessViolation(context?.user);
+				setQueryControl(request, 'checkPermission', false);
 			}
 			if (!auditStore) throw new Error('Can not subscribe to a table without an audit log');
 			// a caller's own select is not applied to deliveries, only the one attribute permissions narrowed

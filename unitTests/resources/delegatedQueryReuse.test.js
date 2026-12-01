@@ -5,6 +5,7 @@ const { cloneDeep } = require('lodash');
 const { setupTestDBPath } = require('../testUtils.js');
 const { table } = require('#src/resources/databases');
 const { Resource } = require('#src/resources/Resource');
+const { transaction } = require('#src/resources/transaction');
 const {
 	RequestTarget,
 	markDispatchTarget,
@@ -1431,6 +1432,24 @@ describe('delegated reads reusing one query object', function () {
 				assert.strictEqual(bound[0], 1);
 			});
 
+			it('copies named factory arrays without invoking their species constructor', function () {
+				class Selector extends Array {
+					name = 'department';
+					static get [Symbol.species]() {
+						throw new Error('selector species called');
+					}
+					[CLONE_QUERY]() {
+						return new Selector();
+					}
+				}
+				const source = new Selector('id', 'label');
+				const copy = copyQueryTarget(source, 'selector');
+				assert.strictEqual(Object.getPrototypeOf(copy), Selector.prototype);
+				assert.notStrictEqual(copy, source);
+				assert.deepStrictEqual([...copy], ['id', 'label']);
+				assert.strictEqual(copy.name, 'department');
+			});
+
 			it('owns condition containers without invoking caller allocation hooks', async function () {
 				const shared = [];
 				class Conditions extends Array {
@@ -1793,36 +1812,38 @@ describe('delegated reads reusing one query object', function () {
 				}
 			}
 
-			it('clears a private property path before forwarding its admitted selection', async function () {
-				class Query {
-					#property = 'department';
-					id = 'e1';
-					checkPermission = true;
-					get property() {
-						return this.#property;
+			for (const factory of [true, false]) {
+				it(`clears a private property path before forwarding its admitted selection (factory=${factory})`, async function () {
+					class Query {
+						#property = 'department';
+						id = 'e1';
+						checkPermission = true;
+						get property() {
+							return this.#property;
+						}
+						set property(value) {
+							this.#property = value;
+						}
+						[CLONE_QUERY]() {
+							return new Query();
+						}
 					}
-					set property(value) {
-						this.#property = value;
-					}
-					[CLONE_QUERY]() {
-						return new Query();
-					}
-				}
-				const root = new Query();
-				const expected = plain(
-					await getTable().get({ id: 'e1', property: 'department', checkPermission: true }, { user: restrictedUser })
-				);
-				assert.deepStrictEqual(plain(await getTable().get(root, { user: restrictedUser })), expected);
-				const admitted = copyQueryTarget(root);
-				assert.strictEqual(
-					new (getTable())(null, { user: restrictedUser }).allowRead(restrictedUser, admitted, {}),
-					true
-				);
-				assert.strictEqual(admitted.property, undefined);
-				assert.deepStrictEqual(plain(await getTable().get(admitted, { user: broadUser })), expected);
-				assert.strictEqual(root.property, 'department');
-			});
-
+					const root = new Query();
+					if (!factory) Object.defineProperty(root, CLONE_QUERY, { value: undefined });
+					const expected = plain(
+						await getTable().get({ id: 'e1', property: 'department', checkPermission: true }, { user: restrictedUser })
+					);
+					assert.deepStrictEqual(plain(await getTable().get(root, { user: restrictedUser })), expected);
+					const admitted = copyQueryTarget(root);
+					assert.strictEqual(
+						new (getTable())(null, { user: restrictedUser }).allowRead(restrictedUser, admitted, {}),
+						true
+					);
+					assert.strictEqual(admitted.property, undefined);
+					assert.deepStrictEqual(plain(await getTable().get(admitted, { user: broadUser })), expected);
+					assert.strictEqual(root.property, 'department');
+				});
+			}
 			it('does not replace denied fields with defaults when reauthorizing a braced selector', async function () {
 				const firstUser = cloneDeep(broadUser);
 				firstUser.role.permission[database].tables.Department.attribute_permissions = [
@@ -2102,6 +2123,33 @@ describe('delegated reads reusing one query object', function () {
 				assertAuthored(root);
 			});
 
+			for (const asynchronous of [false, true]) {
+				for (const operation of ['get', 'subscribe']) {
+					it(`keeps a denied transport target armed for a fallback (${operation}, async=${asynchronous})`, async function () {
+						let calls = 0;
+						class Denied extends getTable() {
+							allowRead() {
+								calls++;
+								return asynchronous ? Promise.resolve(false) : false;
+							}
+						}
+						const root = markDispatchTarget(new RequestTarget('/e1'));
+						root.checkPermission = true;
+						root.select = ['id'];
+						for (let attempt = 0; attempt < 2; attempt++) {
+							await assert.rejects(
+								async () =>
+									operation === 'get'
+										? Denied.get(root, { user: restrictedUser })
+										: Denied.subscribe(root, undefined, { user: restrictedUser }),
+								AccessViolation
+							);
+							assert.strictEqual(root.checkPermission, true);
+						}
+						assert.strictEqual(calls, 2);
+					});
+				}
+			}
 			it('async, throwing and rejecting allowRead overrides leave the query object armed', async function () {
 				const verdicts = [
 					async () => false,
@@ -2407,51 +2455,59 @@ describe('delegated reads reusing one query object', function () {
 				assert.strictEqual(actions, 0);
 			});
 
-			it('reauthorizes only after a pending body settles and preserves body rejection', async function () {
-				const unhandled = [];
-				const onUnhandled = (reason) => unhandled.push(reason);
-				process.on('unhandledRejection', onUnhandled);
-				try {
-					let actions = 0;
-					let admissions = 0;
-					const data = { id: 'e9', name: 'Body' };
-					class Recording extends Employee {
-						static async getResource(...args) {
-							await new Promise(setImmediate);
-							return super.getResource(...args);
+			for (const joined of [false, true]) {
+				it(`reauthorizes only after a pending body settles and preserves body rejection (joined=${joined})`, async function () {
+					const unhandled = [];
+					const bodyError = new Error('bad body');
+					const onUnhandled = (reason) => {
+						if (reason === bodyError) unhandled.push(reason);
+					};
+					process.on('unhandledRejection', onUnhandled);
+					try {
+						let actions = 0;
+						let admissions = 0;
+						const data = { id: 'e9', name: 'Body' };
+						class Recording extends Employee {
+							static async getResource(...args) {
+								await new Promise(setImmediate);
+								return super.getResource(...args);
+							}
+							allowCreate(user, body) {
+								admissions++;
+								assert.strictEqual(body, data);
+								return user === broadUser;
+							}
+							put(body) {
+								actions++;
+								assert.strictEqual(body, data);
+							}
 						}
-						allowCreate(user, body) {
-							admissions++;
-							assert.strictEqual(body, data);
-							return user === broadUser;
-						}
-						put(body) {
-							actions++;
-							assert.strictEqual(body, data);
-						}
+						const root = stampedRoot({ id: 'e9' });
+						const put = (body) => {
+							const context = { user: broadUser };
+							return joined
+								? transaction(context, () => Recording.put(root, body, context))
+								: Recording.put(root, body, context);
+						};
+						let resolveBody;
+						const body = new Promise((resolve) => (resolveBody = resolve));
+						const pending = put(body);
+						assert.strictEqual(admissions, 0);
+						assert.strictEqual(actions, 0);
+						resolveBody(data);
+						await pending;
+						assert.strictEqual(admissions, 1);
+						assert.strictEqual(actions, 1);
+						await assert.rejects(async () => put(Promise.reject(bodyError)), /bad body/);
+						await new Promise(setImmediate);
+						assert.strictEqual(admissions, 1);
+						assert.strictEqual(actions, 1);
+						assert.deepStrictEqual(unhandled, []);
+					} finally {
+						process.off('unhandledRejection', onUnhandled);
 					}
-					const root = stampedRoot({ id: 'e9' });
-					let resolveBody;
-					const body = new Promise((resolve) => (resolveBody = resolve));
-					const pending = Recording.put(root, body, { user: broadUser });
-					assert.strictEqual(admissions, 0);
-					assert.strictEqual(actions, 0);
-					resolveBody(data);
-					await pending;
-					assert.strictEqual(admissions, 1);
-					assert.strictEqual(actions, 1);
-					await assert.rejects(
-						async () => Recording.put(root, Promise.reject(new Error('bad body')), { user: broadUser }),
-						/bad body/
-					);
-					await new Promise(setImmediate);
-					assert.strictEqual(admissions, 1);
-					assert.strictEqual(actions, 1);
-					assert.deepStrictEqual(unhandled, []);
-				} finally {
-					process.off('unhandledRejection', onUnhandled);
-				}
-			});
+				});
+			}
 		}
 	});
 

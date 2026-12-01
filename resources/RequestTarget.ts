@@ -505,11 +505,10 @@ export function copyQueryTarget<T>(source: T, kind: QueryKind = 'query'): T {
 	const factory = (source as any)[CLONE_QUERY];
 	const copy: any = factory === undefined ? copyQueryTargetShell(source) : cloneQueryInstance(source, factory, kind);
 	if (Array.isArray(copy)) {
-		const entries =
-			(copy as any).name === undefined
-				? cloneConditions(copy, true)
-				: Array.prototype.map.call(copy, (entry) => copySelection(entry, true));
-		for (let index = 0; index < copy.length; index++) copy[index] = entries[index];
+		const isConditionArray = (copy as any).name === undefined;
+		const entries = isConditionArray ? cloneConditions(copy, true) : copyArrayEntries(copy);
+		for (let index = 0; index < copy.length; index++)
+			copy[index] = isConditionArray ? entries[index] : copySelection(entries[index], true);
 	}
 	return copy;
 }
@@ -643,7 +642,9 @@ export function setQueryControl(target: any, name: string | symbol, value: any):
 export function clearQueryControl(target: any, name: string): void {
 	if (Object.hasOwn(target, name)) {
 		const descriptor = Object.getOwnPropertyDescriptor(target, name)!;
-		if ('value' in descriptor && descriptor.configurable) Reflect.deleteProperty(target, name);
+		const prototype = Object.getPrototypeOf(target);
+		if ('value' in descriptor && descriptor.configurable && !(prototype && name in prototype))
+			Reflect.deleteProperty(target, name);
 	}
 	if (name in target) setQueryControl(target, name, undefined);
 }

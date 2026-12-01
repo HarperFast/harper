@@ -55,6 +55,10 @@ function refuseWriteInReadOnlyMode(...args: any[]): Promise<never> {
 }
 
 const RELATIONSHIPS_LISTED = Symbol.for('harper.relationshipsListed');
+const ignoreBodyRejection = () => {};
+function observePendingBody(data: any): void {
+	if (utilTypes.isPromise(data)) Promise.prototype.then.call(data, undefined, ignoreBodyRejection);
+}
 export const SEARCH_AUTHORIZATION = Symbol.for('harper.searchAuthorization');
 export const SEARCH_OPENING = Symbol.for('harper.searchOpening');
 export const WRITE_CONDITION = Symbol('writeCondition');
@@ -865,8 +869,6 @@ function transactional(
 				data = dataOrContext;
 			}
 		}
-		// Resource loading can await storage before resolveBody observes a rejected body.
-		if (utilTypes.isPromise(data)) Promise.prototype.then.call(data, undefined, () => {});
 		if (options.method === 'query' && (typeof data?.then === 'function' || isFormDataIterable(data))) {
 			// HTTP request bodies are resolved asynchronously. QUERY projection and permission-control
 			// sanitization must happen before resource resolution and allowRead, not later in runAction.
@@ -1030,9 +1032,11 @@ function transactional(
 		if (isJoinableScope(context?.transaction) || context?.transaction?.timedOut || context?.transaction?.disconnected) {
 			// we are already in a transaction (or it was poisoned and must fail), proceed
 			const resource = loadingResource ?? this.getResource(query, context, resourceOptions);
-			return resource.then
-				? resource.then(authorizeActionOnResource)
-				: promiseNormalize(authorizeActionOnResource(resource), resourceOptions);
+			if (resource.then) {
+				observePendingBody(data);
+				return resource.then(authorizeActionOnResource);
+			}
+			return promiseNormalize(authorizeActionOnResource(resource), resourceOptions);
 		} else {
 			// start a transaction
 			return promiseNormalize(
@@ -1043,7 +1047,11 @@ function transactional(
 						method: options.method,
 					};
 					const resource = this.getResource(query, context, resourceOptions);
-					return resource.then ? resource.then(authorizeActionOnResource) : authorizeActionOnResource(resource);
+					if (resource.then) {
+						observePendingBody(data);
+						return resource.then(authorizeActionOnResource);
+					}
+					return authorizeActionOnResource(resource);
 				}),
 				resourceOptions
 			);
@@ -1082,7 +1090,7 @@ function transactional(
 			let checkPermission = false;
 			if (query.checkPermission) {
 				checkPermission = true;
-				// authorization has been requested, but only do it for this entry call
+				// Consume authorization on the dispatch target; caller-owned queries stay armed.
 			}
 			let replacePermission = false;
 			if (context.authorize) {
@@ -1129,10 +1137,10 @@ function transactional(
 						if ((allowed as any)?.then) {
 							return (allowed as any).then(
 								(allowed) => {
-									setQueryControl(query, 'checkPermission', false);
 									if (!allowed) {
 										throw new AccessViolation(context.user);
 									}
+									setQueryControl(query, 'checkPermission', false);
 									return runAction(data);
 								},
 								() => {
@@ -1141,10 +1149,10 @@ function transactional(
 								}
 							);
 						}
-						setQueryControl(query, 'checkPermission', false);
 						if (!allowed) {
 							throw new AccessViolation(context.user);
 						}
+						setQueryControl(query, 'checkPermission', false);
 					}
 				}
 				return runAction(data);
