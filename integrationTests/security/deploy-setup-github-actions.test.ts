@@ -278,7 +278,6 @@ suite('harper deploy setup=true provider=github-actions', { skip: skipSuite }, (
 		assert.ok(!roles.some((r) => r.role === 'other-ci-deploy'), 'no role should have been created');
 	});
 
-	/** Setup for `project` from a checkout whose workflow runs deploy-action, in an environment of the same name. */
 	async function setupWithDeployAction(project: string, target: string, runsOn: string): Promise<CliResult> {
 		const checkout = join(cliHome, `${project}-checkout`);
 		await mkdir(join(checkout, '.github', 'workflows'), { recursive: true });
