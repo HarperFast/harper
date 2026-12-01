@@ -1055,6 +1055,15 @@ jobs:
 			const edged = viaWorkflowEnv("${{ env['PREVIEW-'] }}").replace('  PREVIEW_URL:', '  PREVIEW-:');
 			const edgedRewrite = rewrite.replace('PREVIEW_URL=', 'PREVIEW-=');
 			assert.strictEqual(passesTargetToDeployAction(withEarlierStep(edged, edgedRewrite), NAME), undefined);
+			const jobAlias = withTarget('${{ env.CLUSTER }}')
+				.replace('\non:\n', `\nenv:\n  PREVIEW_URL: \${{ vars.${NAME} }}\non:\n`)
+				.replaceAll(
+					'    runs-on: ubuntu-latest\n',
+					'    runs-on: ubuntu-latest\n    env:\n      CLUSTER: ${{ env.PREVIEW_URL }}\n'
+				);
+			assert.strictEqual(passesTargetToDeployAction(withEarlierStep(jobAlias, rewrite), NAME), true);
+			const clusterRewrite = rewrite.replace('PREVIEW_URL=', 'CLUSTER=');
+			assert.strictEqual(passesTargetToDeployAction(withEarlierStep(jobAlias, clusterRewrite), NAME), undefined);
 			const oddName = withTarget("${{ env['a(b'] }}").replace(
 				'\non:\n',
 				`\nenv:\n  "a(b": \${{ vars.${NAME} }}\non:\n`
