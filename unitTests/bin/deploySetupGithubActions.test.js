@@ -995,7 +995,8 @@ jobs:
 				['macos-14-xlarge', false],
 				['windows-latest', true],
 				['windows-11-arm', true],
-				['{ group: deployers, labels: [windows-2025] }', true],
+				['{ group: deployers, labels: [windows-2025] }', undefined],
+				['[self-hosted, windows-latest]', undefined],
 				['${{ matrix.os }}', undefined],
 				['deployers', undefined],
 				['windows-deploy', undefined],
@@ -1040,8 +1041,13 @@ jobs:
 				passesTargetToDeployAction(onRunner(withEarlierStep(inherited, lowerCase), 'windows-latest'), NAME),
 				undefined
 			);
-			const reads = '      - run: echo "deploying to $PREVIEW_URL"\n';
-			assert.strictEqual(passesTargetToDeployAction(withEarlierStep(inherited, reads), NAME), true);
+			for (const read of ['echo "deploying to $PREVIEW_URL"', 'Write-Host $Env:PREVIEW_URL']) {
+				const reads = `      - run: ${read}\n`;
+				assert.strictEqual(passesTargetToDeployAction(withEarlierStep(inherited, reads), NAME), true, read);
+			}
+			const edged = viaWorkflowEnv("${{ env['PREVIEW-'] }}").replace('  PREVIEW_URL:', '  PREVIEW-:');
+			const edgedRewrite = rewrite.replace('PREVIEW_URL=', 'PREVIEW-=');
+			assert.strictEqual(passesTargetToDeployAction(withEarlierStep(edged, edgedRewrite), NAME), undefined);
 			const oddName = withTarget("${{ env['a(b'] }}").replace(
 				'\non:\n',
 				`\nenv:\n  "a(b": \${{ vars.${NAME} }}\non:\n`
