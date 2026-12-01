@@ -151,7 +151,8 @@ describe('operation-scoped write authorization', () => {
 			}
 			await CollectionDelete.delete(target, { user: alice, authorize: true });
 			assert.strictEqual(deleteCalls.length, 1);
-			assert.strictEqual(deleteCalls[0].target, target);
+			assert.notStrictEqual(deleteCalls[0].target, target);
+			assert.strictEqual(deleteCalls[0].target, internalScanTarget);
 			assert.strictEqual(deleteCalls[0].isCollection, true);
 			assert.strictEqual(deleteCalls[0].owner, undefined);
 			assert.ok(
