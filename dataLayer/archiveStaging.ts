@@ -7,6 +7,8 @@
  */
 import { randomUUID } from 'node:crypto';
 import {
+	accessSync,
+	constants as fsConstants,
 	existsSync,
 	lstatSync,
 	mkdirSync,
@@ -19,7 +21,7 @@ import {
 	statSync,
 } from 'node:fs';
 import { readdir, readFile, stat, statfs } from 'node:fs/promises';
-import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { threadId } from 'node:worker_threads';
 import { ClientError, ServerError } from '../utility/errors/hdbError.ts';
 import { HTTP_STATUS_CODES } from '../utility/errors/commonErrors.ts';
@@ -142,6 +144,33 @@ export function planStaging(databaseDir: string, blobRoots: string[], stagingId:
 		});
 	});
 	return { stagingId, stagingDir, areas: [...areas], parts };
+}
+
+/** The legacy layout's marks: a `<name>.mdb` file beside the directory, or a directory of per-table LMDB files. */
+function holdsLmdb(databaseDir: string): boolean {
+	if (existsSync(`${databaseDir}.mdb`)) return true;
+	if (!existsSync(databaseDir)) return false;
+	if (!statSync(databaseDir).isDirectory()) return true;
+	try {
+		return readdirSync(databaseDir, { withFileTypes: true }).some(
+			(entry) => entry.isFile() && extname(entry.name).toLowerCase() === '.mdb'
+		);
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Refuses an LMDB destination: `get_backup` of an LMDB database is a database file, not this archive, and
+ * installing RocksDB beside LMDB files would leave two engines claiming the name. Checked when the archive is
+ * taken in and again before the swap, since such a file can appear in between, as while Harper is stopped.
+ */
+export function assertRocksDestination(databaseName: string, databaseDir: string): void {
+	if (holdsLmdb(databaseDir)) {
+		throw new ClientError(
+			`Database '${databaseName}' uses the LMDB storage engine; restoring a get_backup archive requires a RocksDB database`
+		);
+	}
 }
 
 function deviceOf(path: string): number {
@@ -657,8 +686,41 @@ function partAction(part: StagedPart): PartAction {
 }
 
 /**
+ * What a part's renames need, for every part before any is renamed, since one installed and the next refused
+ * leaves the database blocked after a partial swap. Staging checked the filesystem when it began, and a mount
+ * point or a permission can change before the swap, as while a restart restore waits for its startup.
+ */
+function assertRenamable(part: StagedPart, action: PartAction): void {
+	if (action === 'installed') return;
+	const moving = action === 'move-aside-and-install';
+	const device = statSync(part.staged).dev;
+	for (const path of [dirname(part.destination), ...(moving ? [part.destination, dirname(part.previous)] : [])]) {
+		if (statSync(path).dev !== device) {
+			throw new ClientError(
+				`Cannot install the archive at ${part.destination}: ${path} is no longer on the filesystem of ${part.staged} (is a filesystem mounted there?), and a restore installs by rename; the swap stopped before renaming anything`,
+				409
+			);
+		}
+	}
+	for (const path of new Set([
+		dirname(part.staged),
+		dirname(part.destination),
+		...(moving ? [dirname(part.previous)] : []),
+	])) {
+		try {
+			accessSync(path, fsConstants.W_OK | fsConstants.X_OK);
+		} catch (error: any) {
+			throw new ClientError(
+				`Cannot install the archive at ${part.destination}: ${path} cannot be written (${error?.code ?? error?.message}), and a restore installs by rename; the swap stopped before renaming anything`,
+				409
+			);
+		}
+	}
+}
+
+/**
  * Before anything is destroyed: the record is proven, every destination is where current configuration
- * puts it, and every part is either still staged or already installed.
+ * puts it and is not LMDB, and every part is either already installed or still staged and renamable.
  */
 export function verifyStagedSwap(record: StagedRecord, databaseDir: string, blobRoots: string[]): void {
 	if (record.state !== 'proven') throw new Error('The staged archive has not been proven');
@@ -674,7 +736,8 @@ export function verifyStagedSwap(record: StagedRecord, databaseDir: string, blob
 		);
 	}
 	assertDestinationsApart([databaseDir, ...blobRoots]);
-	for (const part of record.parts) partAction(part);
+	assertRocksDestination(record.database, databaseDir);
+	for (const part of record.parts) assertRenamable(part, partAction(part));
 }
 
 function syncRenameParents(from: string, to: string): void {

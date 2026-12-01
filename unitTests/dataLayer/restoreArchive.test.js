@@ -17,7 +17,7 @@ const {
 	writeFileSync,
 } = require('node:fs');
 const { tmpdir } = require('node:os');
-const { basename, join, relative } = require('node:path');
+const { basename, dirname, join, relative } = require('node:path');
 const { Readable } = require('node:stream');
 const { JOB_STATUS_ENUM, SYSTEM_TABLE_NAMES } = require('#src/utility/hdbTerms');
 const {
@@ -1417,6 +1417,55 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 
 			// with the setting put back, resume finishes it
 			await requestRestore(fixture.name, { resume: true });
+			await boot(fixture.name);
+			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.archived);
+		});
+
+		it('stops at startup, touching neither, when an LMDB file appeared beside the database after it was scheduled', async function () {
+			const fixture = await seededDatabase();
+			await requestRestoreOnRestart(fixture, { retain_previous: false });
+			const staged = stagingLeft(fixture.name);
+			const lmdb = `${fixture.dir}.mdb`;
+			writeFileSync(lmdb, 'an LMDB environment');
+			const engine = statSync(fixture.dir).ino;
+			try {
+				await boot(fixture.name);
+				const receipt = receiptOf(fixture.dir);
+				assert.notStrictEqual(receipt.state, 'committed');
+				assert.match(receipt.last_error, /uses the LMDB storage engine/);
+				assert.strictEqual(readFileSync(lmdb, 'utf8'), 'an LMDB environment');
+				assert.strictEqual(statSync(fixture.dir).ino, engine, 'the database directory was not moved aside');
+				assert.deepStrictEqual(stagingLeft(fixture.name), staged, 'the archive stays staged');
+			} finally {
+				rmSync(lmdb, { force: true });
+			}
+		});
+
+		it('stops at startup before renaming anything when only its last part cannot be renamed into place', async function () {
+			if (process.platform === 'win32' || process.getuid?.() === 0) this.skip();
+			const fixture = await seededDatabase();
+			await requestRestoreOnRestart(fixture, { retain_previous: false });
+			const staged = stagingLeft(fixture.name);
+			const [blobRoot] = getBlobPathsForDatabaseName(fixture.name);
+			// what a mount point at the blob path does to the swap: its rename fails, though staging began on its filesystem
+			const parent = dirname(blobRoot);
+			const mode = statSync(parent).mode & 0o777;
+			const engine = statSync(fixture.dir).ino;
+			const blobs = statSync(blobRoot).ino;
+			require('node:fs').chmodSync(parent, 0o555);
+			try {
+				await boot(fixture.name);
+			} finally {
+				require('node:fs').chmodSync(parent, mode);
+			}
+			const receipt = receiptOf(fixture.dir);
+			assert.notStrictEqual(receipt.state, 'committed');
+			assert.match(receipt.last_error, /cannot be written .*the swap stopped before renaming anything/);
+			assert.strictEqual(statSync(fixture.dir).ino, engine, 'the first part was not touched');
+			assert.strictEqual(statSync(blobRoot).ino, blobs);
+			assert.deepStrictEqual(stagingLeft(fixture.name), staged, 'the archive stays staged');
+
 			await boot(fixture.name);
 			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
 			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.archived);

@@ -3,8 +3,8 @@
  * destination, proven where it sits while the target still serves, and installed by rename through the
  * restore publication protocol. See dataLayer/DESIGN.md.
  */
-import { createReadStream, existsSync, readdirSync, statSync } from 'node:fs';
-import { basename, extname, join } from 'node:path';
+import { createReadStream, existsSync, statSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import type { Readable } from 'node:stream';
 import { ClientError } from '../utility/errors/hdbError.ts';
 import logger from '../utility/logging/harper_logger.ts';
@@ -16,6 +16,7 @@ import { extractArchiveStream } from './archiveExtraction.ts';
 import { acquireExtractionLock } from './archiveExtractionLock.ts';
 import {
 	archiveRouter,
+	assertRocksDestination,
 	assertUploadFits,
 	createStagingAreas,
 	isEngineOnly,
@@ -84,17 +85,6 @@ function readArchiveRestoreOptions(request: any, { offline = false } = {}): Arch
 	};
 }
 
-/** The legacy layout: a directory of per-table LMDB files. */
-function holdsLmdbTables(databaseDir: string): boolean {
-	try {
-		return readdirSync(databaseDir, { withFileTypes: true }).some(
-			(entry) => entry.isFile() && extname(entry.name).toLowerCase() === '.mdb'
-		);
-	} catch {
-		return false;
-	}
-}
-
 /** The target, refused if it is LMDB: `get_backup` of an LMDB database is a database file, not this archive. */
 function archiveTarget(databaseName: string, { offline = false } = {}): { databaseDir: string; blobRoots: string[] } {
 	validateDatabaseName(databaseName);
@@ -103,15 +93,7 @@ function archiveTarget(databaseName: string, { offline = false } = {}): { databa
 		loaded != null && Object.keys(loaded).length > 0
 			? requireRocksRootStore(databaseName, OPERATIONS_ENUM.RESTORE_BACKUP).path
 			: resolveDatabasePath(databaseName);
-	if (
-		existsSync(`${databaseDir}.mdb`) ||
-		(existsSync(databaseDir) && !statSync(databaseDir).isDirectory()) ||
-		holdsLmdbTables(databaseDir)
-	) {
-		throw new ClientError(
-			`Database '${databaseName}' uses the LMDB storage engine; restoring a get_backup archive requires a RocksDB database`
-		);
-	}
+	assertRocksDestination(databaseName, databaseDir);
 	return { databaseDir, blobRoots: getBlobPathsForDatabaseName(databaseName) };
 }
 
