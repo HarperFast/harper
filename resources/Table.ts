@@ -2900,9 +2900,15 @@ export function makeTable(options): TableResourceClass {
 			{ transaction, nodeId }
 		);
 	}
-	/** Whether every field of `record` is the value `existing` holds: true for a copy of it nothing has changed. */
+	// Identity is enough: `record` starts as a shallow copy of `existing`, so only a changed field differs.
 	function holdsSameValues(record: any, existing: any): boolean {
-		for (const key of Object.keys(record)) if (record[key] !== existing[key]) return false;
+		for (const key of Object.keys(record)) {
+			const value = record[key];
+			const held = existing[key];
+			// a timestamp stamped again at an unchanged version is a new Date for the same time
+			if (value !== held && !(value instanceof Date && held instanceof Date && +value === +held)) return false;
+		}
+		for (const key of Object.keys(existing)) if (!Object.hasOwn(record, key)) return false;
 		return true;
 	}
 	function unavailableResource(): never {
@@ -16241,7 +16247,12 @@ export function makeTable(options): TableResourceClass {
 							);
 							// An unversioned source moves the row's version, which full-text hits are matched on, even for an
 							// equal value. A 304 keeps the version, so only one that a hook or a stamp changed is marked.
-							if (isRocksDB && !writeAudit && !(reusedCachedRecord && holdsSameValues(recordToStore, existingRecord)))
+							if (
+								isRocksDB &&
+								!writeAudit &&
+								hasDerivedIndexRegistration(auditStore, tableId) &&
+								!(reusedCachedRecord && holdsSameValues(recordToStore, existingRecord))
+							)
 								stageDerivedIndexRevisit(transaction, id, recordVersion);
 							// arm the eviction scanner, mirroring the .put() path
 							if (sourceContext.expiresAt) scheduleCleanup();
