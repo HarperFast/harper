@@ -100,6 +100,9 @@ function asList(value: unknown): unknown[] {
 }
 
 const isExpression = (value: unknown) => typeof value === 'string' && value.includes('${{');
+/** A mapping the file cannot read: an expression, or one with a key that is (it can supply or shadow any name). */
+const opaqueMapping = (mapping: unknown) =>
+	isExpression(mapping) || (!!mapping && typeof mapping === 'object' && Object.keys(mapping).some(isExpression));
 
 /** GitHub's parser refuses a mapping with two keys that differ only in case, so there is at most one. */
 function keyNamed(mapping: unknown, name: string): string | undefined {
@@ -865,25 +868,16 @@ export class VariableNamesAnotherCluster extends Error {
 	statusCode = 400;
 }
 
-// A GitHub-hosted runner carries only its image label (docs.github.com/actions/reference/runners/github-hosted-runners).
-// Any other selector, or an image added after this list, reads as unknown: env names are then read both ways.
-const WINDOWS_IMAGES = new Set([
-	'windows-latest',
-	'windows-2022',
-	'windows-2025',
-	'windows-2025-vs2026',
-	'windows-11-arm',
-	'windows-11-vs2026-arm',
-]);
+// A GitHub-hosted runner carries only its image label. Any other selector, or a label not listed here, reads as unknown,
+// which degrades a verdict that turns on the OS to a "Not verified" note, never a refusal.
+const WINDOWS_IMAGES = new Set(['windows-latest', 'windows-2022', 'windows-2025', 'windows-11-arm']);
 const LINUX_OR_MACOS_IMAGES = new Set([
 	'ubuntu-latest',
 	'ubuntu-slim',
 	'ubuntu-22.04',
 	'ubuntu-24.04',
-	'ubuntu-26.04',
 	'ubuntu-22.04-arm',
 	'ubuntu-24.04-arm',
-	'ubuntu-26.04-arm',
 	'macos-latest',
 	'macos-latest-large',
 	'macos-latest-xlarge',
@@ -891,13 +885,9 @@ const LINUX_OR_MACOS_IMAGES = new Set([
 	'macos-15-large',
 	'macos-15-xlarge',
 	'macos-15-intel',
-	'macos-26',
 ]);
 
-/**
- * Whether the job's runner reads env names ignoring case, as a Windows runner does and a Linux or macOS one does not
- * (actions/runner `VarUtil.EnvironmentVariableKeyComparer`); undefined when its `runs-on` does not name the OS.
- */
+/** Windows runners read env names ignoring case, Linux and macOS ones exactly (`VarUtil.EnvironmentVariableKeyComparer`). */
 function envNamesIgnoreCase(job: any): boolean | undefined {
 	const runsOn = job?.['runs-on'];
 	const [label, ...others] = Array.isArray(runsOn) ? runsOn : [runsOn];
@@ -946,7 +936,7 @@ export function passesTargetToDeployAction(content: string, name: string): boole
 		if (!entryName) return otherVariable.test(expression) ? false : undefined;
 		// An entry reads the environment it inherits: a step's from its job's and the workflow's, and so on out.
 		for (const [index, env] of scopes.entries()) {
-			if (isExpression(env)) return undefined;
+			if (opaqueMapping(env)) return undefined;
 			const key = keyOf(env, entryName);
 			if (key === undefined) continue;
 			// A step's own entry wins over GITHUB_ENV; an inherited one, whatever ran first can rewrite.
@@ -973,7 +963,9 @@ export function passesTargetToDeployAction(content: string, name: string): boole
 				for (const [index, step] of job.steps.entries()) {
 					if (!isDeployAction(step) || literallyFalse(step)) continue;
 					const scopes = [step.env, job.env, workflow?.env];
-					const found = passes(actionInput(step, 'target'), scopes, keyOf, settled && index === firstToRun);
+					const found = opaqueMapping(step.with)
+						? undefined
+						: passes(actionInput(step, 'target'), scopes, keyOf, settled && index === firstToRun);
 					if (found === true) return true;
 					if (found === undefined) reading = undefined;
 				}
