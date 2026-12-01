@@ -69,6 +69,7 @@ describe('Multi-threaded cache updates', function () {
 				}
 			}
 			await Promise.all(responses);
+			console.log('[multi-worker cache] checking final reads');
 			for (let i = 0; i < 10; i++) {
 				const response = await client.get(`${baseUrl}/FourProp/` + (i + 20));
 				assert(response.status >= 200);
@@ -77,6 +78,7 @@ describe('Multi-threaded cache updates', function () {
 			// Aggregate history across all written IDs (20-29) rather than asserting a specific ID.
 			// The seeded PRNG's distribution is non-uniform over any given seed window, so a single
 			// ID can legitimately receive far fewer writes than the average — causing a false failure.
+			console.log('[multi-worker cache] checking histories');
 			let totalFourPropPuts = 0;
 			let sampleFourPropHistory;
 			for (let id = 20; id < 30; id++) {
