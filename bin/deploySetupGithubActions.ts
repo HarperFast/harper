@@ -275,8 +275,9 @@ const COMMAND_ASSIGNMENTS =
 	/(^|[;&|({]|\b(?:then|do|else|export|local|declare|readonly)\b)(?:\s*\w+=(?:"(?:[^"\\]|\\.)*"|'[^']*'|\$\{\{[^}]*\}\}|[^\s;&|"'])*)+/g;
 
 // Any mention but a read counts: shell has more ways to set a variable than a list of them would hold.
-function maySetVariable(script: string, variable: string): boolean {
-	return new RegExp(String.raw`(?<!\$\{?[#!]?|env\.)\b${variable}\b`).test(script);
+function maySetVariable(script: string, variable: string, ignoreCase = false): boolean {
+	const name = variable.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+	return new RegExp(String.raw`(?<!\$\{?[#!]?|env\.)\b${name}\b`, ignoreCase ? 'i' : '').test(script);
 }
 
 /**
@@ -865,10 +866,10 @@ export class VariableNamesAnotherCluster extends Error {
 	statusCode = 400;
 }
 
-// GitHub-hosted image labels and a self-hosted runner's default OS label. Any other label is a name its owner chose.
-const WINDOWS_RUNNER = /^(?:windows|windows-(?:latest|\d{4}|11-arm))$/i;
+// GitHub-hosted image labels. A self-hosted runner's labels, its default OS label included, are its owner's to assign.
+const WINDOWS_RUNNER = /^windows-(?:latest|\d{4}|11-arm)$/i;
 const LINUX_OR_MACOS_RUNNER =
-	/^(?:linux|macos|ubuntu-(?:latest|slim|\d{2}\.\d{2}(?:-arm)?)|macos-(?:latest|\d{2})(?:-(?:large|xlarge|intel))?)$/i;
+	/^(?:ubuntu-(?:latest|slim|\d{2}\.\d{2}(?:-arm)?)|macos-(?:latest|\d{2})(?:-(?:large|xlarge|intel))?)$/i;
 
 /**
  * Whether the job's runner reads env names ignoring case, as a Windows runner does and a Linux or macOS one does not
@@ -890,13 +891,23 @@ const exactKey = (mapping: unknown, name: string) =>
  * Whether a step of the workflow runs HarperFast/deploy-action with the variable, unchanged, as its `target`: the
  * whole input is one expression naming it, or naming an `env` entry of the step, job or workflow that is. A target
  * computed from it, such as with `format()`, is the workflow's to get right. Undefined when the answer turns on whether
- * the runner reads env names ignoring case, and `runs-on` does not say.
+ * the runner reads env names ignoring case, and `runs-on` does not say, or on an inherited env entry an earlier step's
+ * script may rewrite through GITHUB_ENV.
  */
 export function passesTargetToDeployAction(content: string, name: string): boolean | undefined {
 	const { workflow } = parseWorkflow(content);
 	const variable = new RegExp(String.raw`^\s*vars\s*(?:\.\s*${name}|\[\s*(['"])${name}\1\s*\])\s*$`, 'i');
 	const envEntry = /^\s*env\s*(?:\.\s*([A-Za-z_][\w-]*)|\[\s*(['"])([^'"]+)\2\s*\])\s*$/i;
-	const passes = (value: unknown, scopes: any[], depth: number, keyOf: typeof exactKey): boolean => {
+	const anyPasses = (results: (boolean | undefined)[]) =>
+		results.includes(true) ? true : results.includes(undefined) ? undefined : false;
+	const passes = (
+		value: unknown,
+		scopes: any[],
+		depth: number,
+		keyOf: typeof exactKey,
+		earlierScripts: string,
+		ownScope = true
+	): boolean | undefined => {
 		const whole = typeof value === 'string' ? /^\s*\$\{\{([\s\S]*?)\}\}\s*$/.exec(value)?.[1] : undefined;
 		if (whole === undefined) return false;
 		const expression = withoutEnclosingParentheses(whole);
@@ -907,7 +918,11 @@ export function passesTargetToDeployAction(content: string, name: string): boole
 		// An entry reads the environment it inherits: a step's from its job's and the workflow's, and so on out.
 		for (const [index, env] of scopes.entries()) {
 			const key = keyOf(env, entryName);
-			if (key !== undefined) return passes(env[key], scopes.slice(index + 1), depth + 1, keyOf);
+			if (key === undefined) continue;
+			// A step's own env entry wins over GITHUB_ENV; the environment it inherits does not.
+			const inherited = index > 0 || !ownScope;
+			if (inherited && maySetVariable(earlierScripts, entryName, keyOf === keyNamed)) return undefined;
+			return passes(env[key], scopes.slice(index + 1), depth + 1, keyOf, earlierScripts, false);
 		}
 		return false;
 	};
@@ -915,20 +930,28 @@ export function passesTargetToDeployAction(content: string, name: string): boole
 	const jobs = workflow?.jobs && typeof workflow.jobs === 'object' ? Object.values(workflow.jobs) : [];
 	for (const job of jobs as any[]) {
 		if (!Array.isArray(job?.steps)) continue;
-		const actionSteps = job.steps.filter(
-			(step: any) => typeof step?.uses === 'string' && /^HarperFast\/deploy-action@/i.test(step.uses.trim())
-		);
+		const scripts = job.steps.map((step: any) => (typeof step?.run === 'string' ? step.run : ''));
 		const ignoreCase = envNamesIgnoreCase(job);
 		const readings = ignoreCase === undefined ? [exactKey, keyNamed] : [ignoreCase ? keyNamed : exactKey];
 		const results = new Set(
 			readings.map((keyOf) =>
-				actionSteps.some((step: any) =>
-					passes(actionInput(step, 'target'), [step.env, job.env, workflow?.env], 0, keyOf)
+				anyPasses(
+					job.steps.map((step: any, index: number) =>
+						typeof step?.uses === 'string' && /^HarperFast\/deploy-action@/i.test(step.uses.trim())
+							? passes(
+									actionInput(step, 'target'),
+									[step.env, job.env, workflow?.env],
+									0,
+									keyOf,
+									scripts.slice(0, index).join('\n')
+								)
+							: false
+					)
 				)
 			)
 		);
-		if (results.size > 1) verdict = undefined;
-		else if (results.has(true)) return true;
+		if (results.size === 1 && results.has(true)) return true;
+		if (results.size > 1 || results.has(undefined)) verdict = undefined;
 	}
 	return verdict;
 }
@@ -958,8 +981,8 @@ export function deployActionUse(
 ): string | undefined {
 	if (passes === undefined) {
 		notes.push(
-			`Not verified from ${workflow}: whether HarperFast/deploy-action's target reads ${name}, which turns on whether ` +
-				'its runner reads env names ignoring case, as Windows runners do, and its runs-on does not name the OS.'
+			`Not verified from ${workflow}: whether HarperFast/deploy-action's target there is ${name}, since an earlier ` +
+				"step may rewrite the env entry it reads, or the runner's OS decides which entry that is."
 		);
 	}
 	if (passes !== true) return undefined;
