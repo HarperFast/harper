@@ -210,6 +210,23 @@ suite('Delegated reads reusing one query object', (ctx: ContextWithHarper) => {
 		assert.deepStrictEqual(body, NARROW_DEPARTMENT);
 	});
 
+	test('GraphQL admits its original plain target without changing direct URL IDs', async () => {
+		const response = await fetch(`${ctx.harper.httpURL}/graphql`, {
+			method: 'POST',
+			headers: {
+				'Authorization': admin,
+				'Content-Type': 'application/json',
+				'Accept': 'application/graphql-response+json',
+			},
+			body: JSON.stringify({ query: '{ GraphQLOwnedRoot { id mappedId plain } }' }),
+			signal: AbortSignal.timeout(45_000),
+		});
+		const body = await response.json();
+		assert.strictEqual(response.status, 200, JSON.stringify(body));
+		assert.deepStrictEqual(body.errors, undefined, JSON.stringify(body));
+		assert.deepStrictEqual(body.data, { GraphQLOwnedRoot: [{ id: 'owned', mappedId: null, plain: true }] });
+	});
+
 	for (const resource of ['ForwardedQuery', 'ForwardedSpread']) {
 		test(`REST reauthorizes ${resource} under each principal`, async () => {
 			for (const user of [RESTRICTED, BROAD, RESTRICTED]) {

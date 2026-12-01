@@ -231,3 +231,18 @@ export class CachedLabelSourceReads extends Resource {
 		return { sourceReads };
 	}
 }
+
+const graphqlAdmissionTargets = new WeakSet();
+export class GraphQLOwnedRoot extends Resource {
+	static directURLMapping = true;
+	static search(target, context) {
+		graphqlAdmissionTargets.add(target);
+		return super.search(target, context);
+	}
+	allowRead(_user, target) {
+		return graphqlAdmissionTargets.has(target);
+	}
+	search(target) {
+		return [{ id: 'owned', mappedId: target.id ?? null, plain: Object.getPrototypeOf(target) === Object.prototype }];
+	}
+}

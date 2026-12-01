@@ -2,6 +2,7 @@ import * as graphql from 'graphql';
 import type { RequestParams } from 'graphql-http';
 import { getDeserializer } from './serverHelpers/contentTypes.ts';
 import { resources } from '../resources/Resources.ts';
+import { markDispatchTarget } from '../resources/RequestTarget.ts';
 import logger from '../utility/logging/harper_logger.ts';
 import { settleDeferredCredentialRejection } from '../security/deferredAuthentication.ts';
 
@@ -313,10 +314,10 @@ async function processFieldNode(
 	}
 	const resource = entry.Resource;
 
-	const query = {
+	const query = markDispatchTarget({
 		select: buildSelectQuery(fieldNode.selectionSet, fragments),
 		conditions: buildConditionsQuery(fieldNode.arguments, resolvedVariables),
-	};
+	});
 
 	const results = [];
 	// @ts-expect-error: `authorize` is a custom property on the request object.

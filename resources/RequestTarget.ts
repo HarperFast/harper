@@ -50,7 +50,8 @@ const queryMetadata = new Set([
 	Symbol.for('harper.relationshipsListed'),
 ]);
 
-export let markDispatchTarget: (target: RequestTarget) => RequestTarget;
+const plainDispatchTargets = new WeakSet<object>();
+export let markDispatchTarget: <T extends object>(target: T) => T;
 let isDispatchTarget: (target: any) => boolean;
 let copyRequestTarget: (source: RequestTarget) => RequestTarget;
 let copyRequestTargetPath: (source: RequestTarget, copy: RequestTarget) => void;
@@ -356,10 +357,12 @@ export class RequestTarget extends URLSearchParams {
 	#dispatchOwned?: boolean;
 	static {
 		markDispatchTarget = (target) => {
-			target.#dispatchOwned = true;
+			if (#dispatchOwned in target) target.#dispatchOwned = true;
+			else plainDispatchTargets.add(target);
 			return target;
 		};
-		isDispatchTarget = (target) => #dispatchOwned in target && target.#dispatchOwned === true;
+		isDispatchTarget = (target) =>
+			(#dispatchOwned in target && target.#dispatchOwned === true) || plainDispatchTargets.has(target);
 		copyRequestTargetPath = (source, copy) => {
 			copy.#target = source.#target;
 		};

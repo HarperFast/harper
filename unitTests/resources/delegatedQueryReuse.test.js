@@ -9,6 +9,7 @@ const { transaction } = require('#src/resources/transaction');
 const {
 	RequestTarget,
 	markDispatchTarget,
+	dispatchTarget,
 	copyQueryTarget,
 	copyQueryConditions,
 	copySelection,
@@ -149,6 +150,50 @@ describe('delegated reads reusing one query object', function () {
 	});
 	after(function () {
 		if (previousMainIsWorker !== undefined) setMainIsWorker(previousMainIsWorker);
+	});
+
+	it('keeps internal plain transport ownership out of its shape and copies', function () {
+		const target = { select: ['id'], conditions: [] };
+		const keys = Reflect.ownKeys(target);
+		assert.strictEqual(markDispatchTarget(target), target);
+		assert.strictEqual(dispatchTarget(target), target);
+		assert.deepStrictEqual(Reflect.ownKeys(target), keys);
+		assert.strictEqual(Object.getPrototypeOf(target), Object.prototype);
+		const copy = copyQueryTarget(target);
+		assert.notStrictEqual(dispatchTarget(copy), copy);
+	});
+
+	it('admits the original REST target without an authorization copy', async function () {
+		const target = markDispatchTarget(new RequestTarget('/e1'));
+		class TransportResource extends Resource {
+			allowRead(_user, query) {
+				assert.strictEqual(query, target);
+				return true;
+			}
+			get(query) {
+				assert.strictEqual(query, target);
+				return 'allowed';
+			}
+		}
+		assert.strictEqual(await TransportResource.get(target, { authorize: true }), 'allowed');
+	});
+
+	it('admits an owned plain GraphQL root without copying or changing mapped IDs', async function () {
+		const target = markDispatchTarget({ select: [], conditions: [] });
+		class MappingResource extends Resource {
+			static directURLMapping = true;
+			allowRead(_user, query) {
+				assert.strictEqual(query, target);
+				return true;
+			}
+			search(query) {
+				assert.strictEqual(query, target);
+				return [{ resourceId: this.getId(), targetId: query.id }];
+			}
+		}
+		assert.deepStrictEqual(await MappingResource.search(target, { authorize: true }), [
+			{ resourceId: undefined, targetId: undefined },
+		]);
 	});
 
 	it('keeps nested replay containers independent on every iteration', function () {
