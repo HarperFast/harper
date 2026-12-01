@@ -32,6 +32,7 @@
 		"config-root.schema.json",
 		"dataLayer",
 		"dist",
+		"!dist/pro",
 		"index.*",
 		"json",
 		"launchServiceScripts",
@@ -129,7 +130,9 @@
 		"pro:cluster:ip:latest": "pushd utility/dev && docker compose -f docker-compose.ip.yml --project-directory ../.. pull && docker compose -f docker-compose.ip.yml --project-directory ../.. up; popd",
 		"pro:cluster:delete": "pushd utility/dev && docker compose -f docker-compose.ip.yml --project-directory ../.. down --remove-orphans; popd",
 		"pro:cluster:hostname:local": "pushd utility/dev && docker compose -f docker-compose.hostname.yml --project-directory ../.. build && docker compose -f docker-compose.hostname.yml --project-directory ../.. up; popd",
-		"pro:cluster:hostname:latest": "pushd utility/dev && docker compose -f docker-compose.hostname.yml --project-directory ../.. pull && docker compose -f docker-compose.hostname.yml --project-directory ../.. up; popd"
+		"pro:cluster:hostname:latest": "pushd utility/dev && docker compose -f docker-compose.hostname.yml --project-directory ../.. pull && docker compose -f docker-compose.hostname.yml --project-directory ../.. up; popd",
+		"check:pro-boundary": "node build-tools/check-pro-boundary.mts",
+		"check:harper-pack": "node build-tools/check-harper-pack.mts"
 	},
 	"imports": {
 		"#src/*.js": {
