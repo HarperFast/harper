@@ -156,15 +156,25 @@ export async function extractArchiveStream(
 	});
 	const extract = tarExtract();
 	const feed = pipeline(input, tap, gunzip(), meter, extract);
-	// Rejects when the pipeline fails and never resolves otherwise: tar-stream destroys the entry it is
-	// reading without ending it, so anything still draining that entry waits on this as well.
-	const failed = feed.then(
-		() => new Promise<never>(() => {}),
-		(error) => {
-			throw error;
-		}
-	);
-	failed.catch(() => {});
+	// tar-stream destroys the entry it is reading without ending it when the pipeline fails, so whatever is
+	// draining that entry must hear the failure. One listener for the archive: racing each entry against a
+	// promise that stays pending on success would leave a reaction on it per entry, up to the entry limit.
+	let feedFailure: { error: unknown } | undefined;
+	let interruptEntry: ((error: unknown) => void) | undefined;
+	feed.catch((error) => {
+		feedFailure = { error };
+		interruptEntry?.(error);
+	});
+	const untilFeedFails = <T>(work: Promise<T>): Promise<T> => {
+		work.catch(() => {});
+		if (feedFailure) return Promise.reject(feedFailure.error);
+		return new Promise<T>((resolve, reject) => {
+			interruptEntry = reject;
+			work.then(resolve, reject).finally(() => {
+				if (interruptEntry === reject) interruptEntry = undefined;
+			});
+		});
+	};
 
 	const seen = new Map<string, { kind: EntryKind; name: string }>();
 	const claimParents = (segments: string[]) => {
@@ -235,7 +245,7 @@ export async function extractArchiveStream(
 				if (index === 0 && header.type === 'file' && name === ARCHIVE_MANIFEST_ENTRY) {
 					seen.set(canonical(name), { kind: 'file', name });
 					if (header.size <= limits.maxManifestBytes) admit(header.size);
-					const text = (await Promise.race([readManifest(stream, header, limits), failed])).toString('utf8');
+					const text = (await untilFeedFails(readManifest(stream, header, limits))).toString('utf8');
 					result.manifest = parseArchiveManifest(text);
 					options.router.admitManifest(result.manifest);
 					continue;
@@ -276,7 +286,7 @@ export async function extractArchiveStream(
 			admit(header.size);
 			const target = await targetFor(destination, name);
 			if (destination.segments.length > 1) await ensureDirectory(join(target, '..'));
-			result.bytes += await writeEntry(stream, target, header, name, destination.budget, charge, openWriter, failed);
+			result.bytes += await writeEntry(stream, target, header, name, destination.budget, charge, openWriter, untilFeedFails);
 			result.files++;
 		}
 		await feed;
@@ -307,7 +317,7 @@ async function writeEntry(
 	budget: string,
 	charge: (budget: string, bytes: number) => void,
 	openWriter: (handle: FileHandle) => Writable,
-	failed: Promise<never>
+	untilFeedFails: <T>(work: Promise<T>) => Promise<T>
 ): Promise<number> {
 	let handle: FileHandle;
 	try {
@@ -331,9 +341,8 @@ async function writeEntry(
 	});
 	const writer = openWriter(handle);
 	const writing = pipeline(stream, counter, writer);
-	writing.catch(() => {});
 	try {
-		await Promise.race([writing, failed]);
+		await untilFeedFails(writing);
 	} catch (error) {
 		// settled before the caller cleans up: nothing may still write into what it removes
 		counter.destroy();

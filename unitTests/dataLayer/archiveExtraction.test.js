@@ -386,6 +386,27 @@ describe('archive extraction from a stream', function () {
 		await assert.rejects(extract(archive, { budget: 1000 }), (error) => error.statusCode === 507);
 	});
 
+	it('leaves no promise holding a reaction for each entry it has written', async function () {
+		const { promiseHooks } = require('node:v8');
+		const files = 400;
+		const entries = [{ name: 'many/', type: 'directory' }];
+		for (let i = 0; i < files; i++) entries.push({ name: `many/${i}`, body: 'x' });
+		const archive = gzipSync(await archiveOf(entries));
+		// each `.then`, `await` and Promise.race on a promise is a child it holds until it settles
+		const children = new Map();
+		const stop = promiseHooks.onInit((_promise, parent) => {
+			if (parent) children.set(parent, (children.get(parent) ?? 0) + 1);
+		});
+		try {
+			await extract(archive);
+		} finally {
+			stop();
+		}
+		assert.strictEqual(readdirSync(join(engine(), 'many')).length, files);
+		const most = Math.max(...children.values());
+		assert.ok(most < files / 10, `one promise took ${most} reactions over ${files} entries`);
+	});
+
 	describe('contains a stream failure to the extraction', function () {
 		it('when the upload aborts mid-entry', async function () {
 			const archive = gzipSync(await archiveOf([{ name: 'CURRENT', body: Buffer.alloc(512 * 1024, 3) }]));
