@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796109683673,
+  "lastUpdate": 1796109687204,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -24306,6 +24306,83 @@ window.BENCHMARK_DATA = {
           {
             "name": "E insert p99 — short ranges",
             "value": 49.52,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Kris Zyp",
+            "username": "kriszyp",
+            "email": "kriszyp@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "3412ead20a85407c4f4807a4c97b371ac101fca3",
+          "message": "Pin replicaDeadline lifecycle across file-backed Blobs, dual TTL, and backup/restore (#4564)\n\nPromotes QA-5563 / P-6915 regression anchor for HarperFast/harper#4503 into\nintegrationTests/server/replica-deadline-blob-lifecycle.test.ts.\n\nCo-authored-by: Gemini <noreply@google.com>",
+          "timestamp": "2026-12-01T03:02:30Z",
+          "url": "https://github.com/HarperFast/harper/commit/3412ead20a85407c4f4807a4c97b371ac101fca3"
+        },
+        "date": 1796109686428,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "C read p99 — read only",
+            "value": 5.92,
+            "unit": "ms"
+          },
+          {
+            "name": "B read p99 — read mostly",
+            "value": 5.54,
+            "unit": "ms"
+          },
+          {
+            "name": "B update p99 — read mostly",
+            "value": 8,
+            "unit": "ms"
+          },
+          {
+            "name": "A read p99 — update heavy",
+            "value": 9.36,
+            "unit": "ms"
+          },
+          {
+            "name": "A update p99 — update heavy",
+            "value": 12.52,
+            "unit": "ms"
+          },
+          {
+            "name": "F read p99 — read-modify-write",
+            "value": 9.72,
+            "unit": "ms"
+          },
+          {
+            "name": "F rmw p99 — read-modify-write",
+            "value": 18.82,
+            "unit": "ms"
+          },
+          {
+            "name": "D read p99 — read latest",
+            "value": 7.15,
+            "unit": "ms"
+          },
+          {
+            "name": "D insert p99 — read latest",
+            "value": 8.45,
+            "unit": "ms"
+          },
+          {
+            "name": "E scan p99 — short ranges",
+            "value": 105.13,
+            "unit": "ms"
+          },
+          {
+            "name": "E insert p99 — short ranges",
+            "value": 43.16,
             "unit": "ms"
           }
         ]
