@@ -2,7 +2,7 @@ name: Pro Integration Tests
 
 on:
   push:
-    branches: [ main, 'v[0-9]+.[0-9]+' ]
+    branches: [main, 'v[0-9]+.[0-9]+']
   pull_request:
   schedule:
     - cron: '0 7 * * *'
@@ -107,7 +107,7 @@ jobs:
   run-integration-tests:
     name: Pro Integration Tests ${{matrix.shard}}/3 (Node.js v${{ matrix.node-version }})
     runs-on: ubuntu-latest
-    needs: [ generate-node-version-matrix, build ]
+    needs: [generate-node-version-matrix, build]
     # 15 + 10: two sequential retry.sh calls (re2 rebuild, harperdb@4 install) can each
     # burn the full 30/60/90s backoff before succeeding on the last attempt.
     timeout-minutes: 25
@@ -117,7 +117,7 @@ jobs:
         node-version: ${{ fromJSON(needs.generate-node-version-matrix.outputs.node-versions) }}
         # Non-cluster is the light tier (~16 single-process files); the heavy cluster
         # tier (~40 multi-process files) runs in its own job below with more shards.
-        shard: [ 1, 2, 3 ]
+        shard: [1, 2, 3]
 
     steps:
       - name: Checkout code
@@ -189,7 +189,7 @@ jobs:
   run-mixed-version-tests:
     name: Pro Mixed-version Cluster Tests from ${{ matrix.previous-release }} (Node.js v${{ matrix.node-version }})
     runs-on: ubuntu-latest
-    needs: [ generate-node-version-matrix, build ]
+    needs: [generate-node-version-matrix, build]
     # 15 + 15: three sequential retry.sh calls (two re2 rebuilds, the release install) can each burn the
     # full 30/60/90s backoff before succeeding on the last attempt.
     timeout-minutes: 30
@@ -199,7 +199,7 @@ jobs:
         node-version: ${{ fromJSON(needs.generate-node-version-matrix.outputs.node-versions) }}
         # Bump as the release lines move. The rollback crosses the minor-downgrade gate only from a release
         # of an older minor than this build.
-        previous-release: [ '5.2.15', '5.3.1' ]
+        previous-release: ['5.2.15', '5.3.1']
     env:
       PREVIOUS_RELEASE: ${{ matrix.previous-release }}
       PREVIOUS_INSTALL_DIR: /tmp/harper-pro-${{ matrix.previous-release }}
@@ -286,7 +286,7 @@ jobs:
     name: Pro Copy-gap Runtime Regression (Node.js v${{ matrix.node-version }})
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    needs: [ generate-node-version-matrix, build ]
+    needs: [generate-node-version-matrix, build]
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -354,7 +354,7 @@ jobs:
   run-revocation-suites:
     name: Pro Core Revocation Suites (Node.js v${{ matrix.node-version }})
     runs-on: ubuntu-latest
-    needs: [ generate-node-version-matrix, build ]
+    needs: [generate-node-version-matrix, build]
     timeout-minutes: 20
     env:
       REVOCATION_SUITES: >-
@@ -419,7 +419,7 @@ jobs:
     name: Pro Replication Worker Pool Regression (Node.js v${{ matrix.node-version }})
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    needs: [ generate-node-version-matrix, build ]
+    needs: [generate-node-version-matrix, build]
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -468,7 +468,7 @@ jobs:
   run-cluster-tests:
     name: Pro Cluster Integration Tests ${{matrix.shard}}/6 (Node.js v${{ matrix.node-version }}${{ matrix.replication-threads != 0 && ', replication pool' || '' }})
     runs-on: ubuntu-latest
-    needs: [ generate-node-version-matrix, build ]
+    needs: [generate-node-version-matrix, build]
     # 15 + 10: two sequential retry.sh calls (re2 rebuild, harperdb@4 install) can each
     # burn the full 30/60/90s backoff before succeeding on the last attempt.
     timeout-minutes: 25
@@ -478,7 +478,7 @@ jobs:
         node-version: ${{ fromJSON(needs.generate-node-version-matrix.outputs.node-versions) }}
         # Heavy tier: ~40 files each booting 2–4 Harper processes — more shards than
         # the non-cluster job to keep per-shard wall-clock and timeout headroom sane.
-        shard: [ 1, 2, 3, 4, 5, 6 ]
+        shard: [1, 2, 3, 4, 5, 6]
         replication-threads: ${{ fromJSON(needs.generate-node-version-matrix.outputs.replication-threads) }}
 
     steps:

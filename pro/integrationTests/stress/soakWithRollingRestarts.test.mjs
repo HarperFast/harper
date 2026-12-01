@@ -77,7 +77,13 @@ import {
 
 process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
 	import.meta.dirname ?? module.path,
-	'..', '..', '..', 'dist', 'pro', 'bin', 'harper.js'
+	'..',
+	'..',
+	'..',
+	'dist',
+	'pro',
+	'bin',
+	'harper.js'
 );
 
 if (!stressEnabled()) {

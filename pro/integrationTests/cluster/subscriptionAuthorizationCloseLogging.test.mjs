@@ -7,7 +7,16 @@ import { encode } from 'msgpackr';
 import { startHarper, teardownHarper, getNextAvailableLoopbackAddress } from '@harperfast/integration-testing';
 import { ensureTableExists, readLog, sendOperation } from './clusterShared.mjs';
 
-process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(import.meta.dirname, '..', '..', '..', 'dist', 'pro', 'bin', 'harper.js');
+process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
+	import.meta.dirname,
+	'..',
+	'..',
+	'..',
+	'dist',
+	'pro',
+	'bin',
+	'harper.js'
+);
 
 const DATABASE = 'data';
 const TABLE = 'subscription_auth_logging';

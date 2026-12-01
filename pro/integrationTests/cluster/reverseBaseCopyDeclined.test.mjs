@@ -38,7 +38,13 @@ const CLONE_COMPLETION_GRACE_MS = 60_000;
 
 process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
 	import.meta.dirname ?? module.path,
-	'..', '..', '..', 'dist', 'pro', 'bin', 'harper.js'
+	'..',
+	'..',
+	'..',
+	'dist',
+	'pro',
+	'bin',
+	'harper.js'
 );
 
 const A_RECORD_COUNT = 5;

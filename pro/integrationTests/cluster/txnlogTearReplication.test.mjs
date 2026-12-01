@@ -51,7 +51,16 @@ import {
 	waitForRowCount,
 } from './txnlogTearShared.mjs';
 
-process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(import.meta.dirname, '..', '..', '..', 'dist', 'pro', 'bin', 'harper.js');
+process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
+	import.meta.dirname,
+	'..',
+	'..',
+	'..',
+	'dist',
+	'pro',
+	'bin',
+	'harper.js'
+);
 
 suite('Mid-log txnlog tear: replication stops at the break and reports it', { timeout: 300_000 }, (ctx) => {
 	before(() => startTearPair(ctx));

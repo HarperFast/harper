@@ -55,7 +55,11 @@ import {
 } from '#src/pro/replication/replicationConnection';
 import { buildLocalCapabilities } from '#src/pro/replication/protocolCapabilities';
 import { getHDBNodeTable } from '#src/pro/replication/knownNodes';
-import { residencyTopologyErrors, registerResidencySender, residencyStatus } from '#src/pro/replication/residencyTopology';
+import {
+	residencyTopologyErrors,
+	registerResidencySender,
+	residencyStatus,
+} from '#src/pro/replication/residencyTopology';
 import { FrameWriter } from '#src/pro/replication/frameWriter';
 import { advanceShardingHistory } from '#src/pro/replication/shardingBootstrapState';
 import {

@@ -24,4 +24,3 @@ export function wantsTopLevelHelp(argv: readonly string[], service: string | und
 		service === SERVICE_ACTIONS_ENUM.CHAT;
 	return !delegatesHelp && (argv.includes('-h') || argv.includes('--help'));
 }
-

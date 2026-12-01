@@ -22,7 +22,13 @@ import {
 
 process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = resolve(
 	import.meta.dirname,
-	'..', '..', '..', 'dist', 'pro', 'bin', 'harper.js'
+	'..',
+	'..',
+	'..',
+	'dist',
+	'pro',
+	'bin',
+	'harper.js'
 );
 
 const FIXTURE = resolve(import.meta.dirname, 'fixture-replicated-messages');

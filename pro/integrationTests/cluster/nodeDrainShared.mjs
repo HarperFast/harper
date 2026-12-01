@@ -9,7 +9,16 @@ import { tmpdir } from 'node:os';
 import { startHarper, getNextAvailableLoopbackAddress } from '@harperfast/integration-testing';
 import { sendOperation, stopAndTeardownNodes, waitForCondition } from './clusterShared.mjs';
 
-process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(import.meta.dirname, '..', '..', '..', 'dist', 'pro', 'bin', 'harper.js');
+process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
+	import.meta.dirname,
+	'..',
+	'..',
+	'..',
+	'dist',
+	'pro',
+	'bin',
+	'harper.js'
+);
 const FIXTURE = join(import.meta.dirname, 'fixture-node-drain');
 const PAUSE_INJECTOR = join(import.meta.dirname, 'replicationSendPauseInjector.mjs');
 export const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';

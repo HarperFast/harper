@@ -9,7 +9,10 @@ import {
 	RECORD_LOCKS_LMDB_REFUSAL,
 	recordLockAdmission,
 } from '#src/pro/replication/recordLockConfig';
-import { createDisabledRecordLockTransport, RECORD_LOCKS_DISABLED_MESSAGE } from '#src/pro/replication/recordLockTransport';
+import {
+	createDisabledRecordLockTransport,
+	RECORD_LOCKS_DISABLED_MESSAGE,
+} from '#src/pro/replication/recordLockTransport';
 
 const configuredEngine = process.env.HARPER_STORAGE_ENGINE === 'lmdb' ? 'lmdb' : 'rocksdb';
 

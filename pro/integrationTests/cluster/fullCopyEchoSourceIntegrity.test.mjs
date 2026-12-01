@@ -17,7 +17,13 @@ import { concurrent, fetchWithRetry, readLog, stopNodeProcess } from './clusterS
 
 process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
 	import.meta.dirname ?? new URL('.', import.meta.url).pathname,
-	'..', '..', '..', 'dist', 'pro', 'bin', 'harper.js'
+	'..',
+	'..',
+	'..',
+	'dist',
+	'pro',
+	'bin',
+	'harper.js'
 );
 
 const RECORD_COUNT = 12;

@@ -35,7 +35,14 @@ describe('Sharding reconnect closed-prefix admission', function () {
 		it('isolates the bootstrap coordinator from other suites', async function () {
 			const result = await promisify(execFile)(
 				process.execPath,
-				['node_modules/mocha/bin/mocha.js', '--config', 'pro/.mocharc.json', '--require', 'pro/unitTests/unitTestSetup.cjs', fileURLToPath(import.meta.url)],
+				[
+					'node_modules/mocha/bin/mocha.js',
+					'--config',
+					'pro/.mocharc.json',
+					'--require',
+					'pro/unitTests/unitTestSetup.cjs',
+					fileURLToPath(import.meta.url),
+				],
 				{ env: { ...process.env, HARPER_TEST_RESUME_BOUND_CHILD: '1' }, timeout: 25_000 }
 			).catch((error) => {
 				throw new Error(`${error.stdout}\n${error.stderr}`, { cause: error });

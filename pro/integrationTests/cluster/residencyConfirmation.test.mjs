@@ -19,7 +19,16 @@ import {
 } from '@harperfast/integration-testing';
 import { sendOperation, stopNodeProcess, waitForCondition } from './clusterShared.mjs';
 
-process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(import.meta.dirname, '..', '..', '..', 'dist', 'pro', 'bin', 'harper.js');
+process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
+	import.meta.dirname,
+	'..',
+	'..',
+	'..',
+	'dist',
+	'pro',
+	'bin',
+	'harper.js'
+);
 
 const FIXTURE = join(import.meta.dirname, 'fixture-residency-confirmation');
 const NOT_CONFIRMED_WINDOW_MS = 3_000;

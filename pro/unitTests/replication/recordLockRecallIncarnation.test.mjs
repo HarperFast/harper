@@ -9,10 +9,7 @@ import assert from 'node:assert';
 import '#src/pro/replication/recordLockTransport';
 import { executeRecallIncarnation, setRecordLockOwnershipReaders } from '#src/pro/replication/recordLockRpc';
 import { RECORD_LOCKS_CAPABILITY } from '#src/pro/replication/protocolCapabilities';
-import {
-	registerClusterLockTransport,
-	unregisterClusterLockTransport,
-} from '#src/resources/recordLockCoordinator';
+import { registerClusterLockTransport, unregisterClusterLockTransport } from '#src/resources/recordLockCoordinator';
 import { server } from '#src/server/Server';
 
 const DB = 'recall-incarnation';

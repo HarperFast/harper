@@ -36,7 +36,13 @@ import { sendOperation, fetchWithRetry, waitForCondition } from './clusterShared
 
 process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
 	import.meta.dirname ?? new URL('.', import.meta.url).pathname,
-	'..', '..', '..', 'dist', 'pro', 'bin', 'harper.js'
+	'..',
+	'..',
+	'..',
+	'dist',
+	'pro',
+	'bin',
+	'harper.js'
 );
 
 const PRE_KILL_TARGET = 15; // writes that must be ACKed by A before we trigger the kill

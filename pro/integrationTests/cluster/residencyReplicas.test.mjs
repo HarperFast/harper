@@ -6,7 +6,16 @@ import { basename, join } from 'node:path';
 import { startHarper, teardownHarper, getNextAvailableLoopbackAddress } from '@harperfast/integration-testing';
 import { restartNode, sendOperation, stopNodeProcess, waitForCondition } from './clusterShared.mjs';
 
-process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(import.meta.dirname, '..', '..', '..', 'dist', 'pro', 'bin', 'harper.js');
+process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
+	import.meta.dirname,
+	'..',
+	'..',
+	'..',
+	'dist',
+	'pro',
+	'bin',
+	'harper.js'
+);
 const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 const ALL_REPLICAS = isLMDB ? '*' : '*;confirm=3';
 const replicaTest = isLMDB ? test.skip : test;

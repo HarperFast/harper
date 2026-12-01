@@ -39,7 +39,13 @@ import { sendOperation, fetchWithRetry, concurrent, readLog } from './clusterSha
 
 process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
 	import.meta.dirname ?? module.path,
-	'..', '..', '..', 'dist', 'pro', 'bin', 'harper.js'
+	'..',
+	'..',
+	'..',
+	'dist',
+	'pro',
+	'bin',
+	'harper.js'
 );
 
 const FAIL_INTERVAL = 7; // every 7th /blobs/ createWriteStream fails on B

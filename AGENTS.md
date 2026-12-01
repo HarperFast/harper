@@ -192,7 +192,6 @@ For megafiles and complex subsystems, the design notes to read first:
 
 ---
 
-
 ## Non-Obvious Constraints
 
 - `Resource` static methods must stay wrapped with `transactional()` — removing this breaks transaction isolation.

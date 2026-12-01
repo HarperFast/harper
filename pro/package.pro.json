@@ -60,12 +60,5 @@
 			"optional": true
 		}
 	},
-	"files": [
-		"pro/replication/",
-		"pro/security/",
-		"pro/licensing/",
-		"pro/analytics/",
-		"pro/static/",
-		"pro/LICENSE.md"
-	]
+	"files": ["pro/replication/", "pro/security/", "pro/licensing/", "pro/analytics/", "pro/static/", "pro/LICENSE.md"]
 }

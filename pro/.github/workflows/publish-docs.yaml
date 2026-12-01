@@ -6,7 +6,7 @@ name: Pro Publish Docs
 
 on:
   release:
-    types: [ published ]
+    types: [published]
   push:
     tags:
       - 'docs/**'

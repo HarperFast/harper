@@ -6,7 +6,7 @@ the results document.
 
 | file                                    | command                                                                             |
 | --------------------------------------- | ----------------------------------------------------------------------------------- |
-| `delegations-run-1.json`                | `RECORD_LOCK_BENCH_OUT=… npm run pro:bench:record-locks`                                |
+| `delegations-run-1.json`                | `RECORD_LOCK_BENCH_OUT=… npm run pro:bench:record-locks`                            |
 | `delegations-run-2.json`                | as above                                                                            |
 | `delegations-run-3.json`                | as above                                                                            |
 | `delegations-run-4-starvation-40s.json` | as above with `RECORD_LOCK_BENCH_HOT_KEY_MS=40000 RECORD_LOCK_BENCH_REACQ_RUN_MS=1` |

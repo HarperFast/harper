@@ -104,5 +104,4 @@ describe('harper-pro release dependency bundle', function () {
 			});
 		}
 	});
-
 });

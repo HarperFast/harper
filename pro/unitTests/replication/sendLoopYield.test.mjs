@@ -255,7 +255,9 @@ describe('replication sender budgets in worker threads', function () {
 						workerPools,
 						budget,
 						noServerStart: true,
-						modulePath: fileURLToPath(new URL('../../../dist/pro/replication/replicationConnection.js', import.meta.url)),
+						modulePath: fileURLToPath(
+							new URL('../../../dist/pro/replication/replicationConnection.js', import.meta.url)
+						),
 						poolModulePath: fileURLToPath(new URL('../../../dist/server/threads/workerPools.js', import.meta.url)),
 					},
 				}

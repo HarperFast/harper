@@ -13,11 +13,7 @@
  * `(origin, table)`, self-origin after a reclone), when a barrier is requested, and how a wait ends.
  */
 import { ClientError } from '../../utility/errors/hdbError.ts';
-import {
-	RESTART_ATTEMPT_MS,
-	type LockDependencySet,
-	type LockHomeMap,
-} from '../../resources/recordLockCoordinator.ts';
+import { RESTART_ATTEMPT_MS, type LockDependencySet, type LockHomeMap } from '../../resources/recordLockCoordinator.ts';
 import { MAX_LOCK_LEASE_MS } from '../../resources/recordLock.ts';
 import { RECORD_LOCKS_CAPABILITY } from './protocolCapabilities.ts';
 import type { OwnLineage } from './ownOriginRecovery.ts';

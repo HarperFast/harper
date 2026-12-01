@@ -38,7 +38,13 @@ import { sendOperation, readLog, stopNodeProcess, waitForCondition } from './clu
 
 process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
 	import.meta.dirname ?? new URL('.', import.meta.url).pathname,
-	'..', '..', '..', 'dist', 'pro', 'bin', 'harper.js'
+	'..',
+	'..',
+	'..',
+	'dist',
+	'pro',
+	'bin',
+	'harper.js'
 );
 
 const STRESS = process.env.HARPER_RUN_STRESS_TESTS === '1';

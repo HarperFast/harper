@@ -11,7 +11,16 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { startHarper, getNextAvailableLoopbackAddress } from '@harperfast/integration-testing';
 import { sendOperation, waitForCondition, stopAndTeardownNodes } from './clusterShared.mjs';
 
-process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(import.meta.dirname, '..', '..', '..', 'dist', 'pro', 'bin', 'harper.js');
+process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
+	import.meta.dirname,
+	'..',
+	'..',
+	'..',
+	'dist',
+	'pro',
+	'bin',
+	'harper.js'
+);
 
 const PORT = 9933;
 const TABLE = 'private_path';

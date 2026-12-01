@@ -14,7 +14,11 @@ import { tables } from '#src/resources/databases';
 import { HAS_BLOBS, createAuditEntry } from '#src/resources/auditStore';
 import { FrameWriter } from '#src/pro/replication/frameWriter';
 import { buildLocalCapabilities } from '#src/pro/replication/protocolCapabilities';
-import { databaseSubscriptions, encodeCopyRecordValue, replicateOverWS } from '#src/pro/replication/replicationConnection';
+import {
+	databaseSubscriptions,
+	encodeCopyRecordValue,
+	replicateOverWS,
+} from '#src/pro/replication/replicationConnection';
 import { setReplicator } from '#src/pro/replication/replicator';
 
 const SUBSCRIPTION_REQUEST = 129;

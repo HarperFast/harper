@@ -24,7 +24,16 @@ import { startHarper, killHarper, getNextAvailableLoopbackAddress } from '@harpe
 import { sendOperation, stopAndTeardownNodes, waitForCondition, readLog } from './clusterShared.mjs';
 
 const TEST_DIR = import.meta.dirname ?? new URL('.', import.meta.url).pathname;
-process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(TEST_DIR, '..', '..', '..', 'dist', 'pro', 'bin', 'harper.js');
+process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
+	TEST_DIR,
+	'..',
+	'..',
+	'..',
+	'dist',
+	'pro',
+	'bin',
+	'harper.js'
+);
 
 const TABLE = 'unnamed_rows';
 const UNNAMED_ORIGIN = 777;

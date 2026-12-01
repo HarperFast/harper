@@ -50,7 +50,16 @@ import {
 	waitForRowCount,
 } from './txnlogTearShared.mjs';
 
-process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(import.meta.dirname, '..', '..', '..', 'dist', 'pro', 'bin', 'harper.js');
+process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
+	import.meta.dirname,
+	'..',
+	'..',
+	'..',
+	'dist',
+	'pro',
+	'bin',
+	'harper.js'
+);
 
 // The close/resume paths a torn entry B drops can take: the decode error re-thrown out of the message
 // handler (the pre-#545 loop the issue saw), and a replication hole B cannot record.

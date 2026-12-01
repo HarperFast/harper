@@ -10,10 +10,7 @@ import {
 	sweepWatchedWaiters,
 } from '#src/pro/replication/knownNodes';
 import { countSendingTo, registerResidencySender } from '#src/pro/replication/residencyTopology';
-import {
-	confirmationDefaultsConfigured,
-	writeConfirmationDefaultConfigured,
-} from '#src/resources/DatabaseTransaction';
+import { confirmationDefaultsConfigured, writeConfirmationDefaultConfigured } from '#src/resources/DatabaseTransaction';
 
 const { setupTestDBPath } = createRequire(import.meta.url)('../testUtils.js');
 

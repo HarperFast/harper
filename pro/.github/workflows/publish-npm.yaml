@@ -2,7 +2,7 @@ name: Pro Publish NPM Package
 
 on:
   release:
-    types: [ published ]
+    types: [published]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -139,7 +139,7 @@ jobs:
   send-slack-message-on-success:
     name: Pro send-slack-message-on-success
     if: success() && !cancelled()
-    needs: [ publish-npm-package ]
+    needs: [publish-npm-package]
     runs-on: ubuntu-latest
     steps:
       - name: Send Slack published notification
@@ -182,7 +182,7 @@ jobs:
   send-slack-message-on-failure:
     name: Pro send-slack-message-on-failure
     if: failure() && !cancelled()
-    needs: [ publish-npm-package ]
+    needs: [publish-npm-package]
     runs-on: ubuntu-latest
     steps:
       - uses: slackapi/slack-github-action@dcb1066f776dd043e64d0e8ba94ca15cc7e1875d # v4.0.0

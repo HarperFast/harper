@@ -24,7 +24,16 @@ import { sendOperation, stopAndTeardownNodes, stopNodeProcess, waitForCondition 
 
 const TEST_DIR = import.meta.dirname ?? new URL('.', import.meta.url).pathname;
 const STANDIN_SYNC_WAL = join(TEST_DIR, 'fixture-origin-log', 'standinSyncWal.mjs');
-process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(TEST_DIR, '..', '..', '..', 'dist', 'pro', 'bin', 'harper.js');
+process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
+	TEST_DIR,
+	'..',
+	'..',
+	'..',
+	'dist',
+	'pro',
+	'bin',
+	'harper.js'
+);
 
 const TABLE = 'checkpoint_origin';
 const FLOOR_INTERVAL_MS = 5_000;

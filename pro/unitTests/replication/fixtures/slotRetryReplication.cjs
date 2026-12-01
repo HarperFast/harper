@@ -25,9 +25,8 @@ req('#src/server/threads/manageThreads').setMainIsWorker(true);
 const { transaction } = req('#src/resources/transaction');
 const { replicationConfirmation, getOutstandingCommits } = req('#src/resources/DatabaseTransaction');
 const { table } = req('#src/resources/databases');
-const { initializeResidencySlots, setResidencyPlacementGuard, getResidencyConfiguration } = req(
-	'#src/resources/residencyMaps'
-);
+const { initializeResidencySlots, setResidencyPlacementGuard, getResidencyConfiguration } =
+	req('#src/resources/residencyMaps');
 const { setReplicator } = req('#src/pro/replication/replicator');
 const { databaseSubscriptions, replicateOverWS } = req('#src/pro/replication/replicationConnection');
 const { buildLocalCapabilities } = req('#src/pro/replication/protocolCapabilities');

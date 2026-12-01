@@ -26,11 +26,7 @@ import { createHash } from 'node:crypto';
 import Joi from 'joi';
 import { getDatabases, table } from '../../resources/databases.ts';
 import { transaction } from '../../resources/transaction.ts';
-import {
-	DELEGATION_LEASE_MS,
-	LOCK_LEASE_SKEW_MS,
-	type QuiesceResult,
-} from '../../resources/recordLockCoordinator.ts';
+import { DELEGATION_LEASE_MS, LOCK_LEASE_SKEW_MS, type QuiesceResult } from '../../resources/recordLockCoordinator.ts';
 import { validateBySchema } from '../../validation/validationWrapper.js';
 import { handleHDBError, hdbErrors, ClientError } from '../../utility/errors/hdbError.js';
 import * as logger from '../../utility/logging/harper_logger.js';

@@ -17,7 +17,16 @@ import {
 	waitForCondition,
 } from './clusterShared.mjs';
 
-process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(import.meta.dirname, '..', '..', '..', 'dist', 'pro', 'bin', 'harper.js');
+process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
+	import.meta.dirname,
+	'..',
+	'..',
+	'..',
+	'dist',
+	'pro',
+	'bin',
+	'harper.js'
+);
 
 const FIXTURE = join(import.meta.dirname, 'fixture-clone-sharded');
 const SHARD_OPTION = '--shard or CLONE_SHARD';

@@ -26,7 +26,8 @@ import { startHarper, teardownHarper, getNextAvailableLoopbackAddress } from '@h
 import { parseOptions, runBenchmark, writeResults, printReport } from '../../../benchmarks/ycsb/harness.mts';
 
 const REPO_ROOT = join(import.meta.dirname, '..', '..');
-const HARPER_BIN = process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT ?? join(REPO_ROOT, '..', 'dist', 'pro', 'bin', 'harper.js');
+const HARPER_BIN =
+	process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT ?? join(REPO_ROOT, '..', 'dist', 'pro', 'bin', 'harper.js');
 const APP_DIR = join(REPO_ROOT, '..', 'benchmarks', 'ycsb', 'app');
 const REPLICATION_PORT = 9933;
 

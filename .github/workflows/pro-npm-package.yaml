@@ -5,7 +5,7 @@ name: Pro NPM Package
 on:
   pull_request:
     paths:
-      - "**"
+      - '**'
       - package.json
       - package-lock.json
       - pro/build-tools/**

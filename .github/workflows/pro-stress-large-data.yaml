@@ -45,7 +45,7 @@ concurrency:
 jobs:
   build:
     name: Pro Build Harper Pro (Node.js v${{ inputs.node-version || '26' }})
-    runs-on: [ self-hosted, harper-bench ]
+    runs-on: [self-hosted, harper-bench]
     timeout-minutes: 30
     steps:
       - name: Checkout code
@@ -73,7 +73,7 @@ jobs:
   large-data-stress:
     name: Pro Large-data ${{ matrix.test.name }} (Node.js v${{ inputs.node-version || '26' }})
     needs: build
-    runs-on: [ self-hosted, harper-bench ]
+    runs-on: [self-hosted, harper-bench]
     timeout-minutes: 180
     env:
       HARPER_INTEGRATION_TEST_INSTALL_PARENT_DIR: /home/runner

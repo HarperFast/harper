@@ -2,7 +2,7 @@ name: Pro Notify release published
 
 on:
   release:
-    types: [ published ]
+    types: [published]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

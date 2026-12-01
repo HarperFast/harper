@@ -38,7 +38,16 @@ import { killHarper, startHarper, getNextAvailableLoopbackAddress } from '@harpe
 import { sendOperation, stopAndTeardownNodes, waitForCondition } from './clusterShared.mjs';
 
 const TEST_DIR = import.meta.dirname ?? new URL('.', import.meta.url).pathname;
-process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(TEST_DIR, '..', '..', '..', 'dist', 'pro', 'bin', 'harper.js');
+process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
+	TEST_DIR,
+	'..',
+	'..',
+	'..',
+	'dist',
+	'pro',
+	'bin',
+	'harper.js'
+);
 
 const TABLE = 'removed_origin';
 // `ORIGIN_CURSOR_OVERLAP_MS` in replicationConnection.ts, plus margin: OLD must sit below MID's cursor by more.
