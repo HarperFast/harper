@@ -18,21 +18,34 @@ export const droppedWorkflows: Record<string, string> = {
 		"harper's lint and format workflows cover pro/ (oxlint reads pro/.oxlintrc.json for pro/; prettier reads pro/package.json's config)",
 };
 
-/** Triggers removed from a moved workflow, so it cannot race harper's own workflow for the same event. */
-const removedTriggers: Record<string, { trigger: string; why: string }> = {
-	'publish-docker.yaml': {
-		trigger: 'release',
-		why: 'a harper release would build and push harper-pro images; it runs on workflow_dispatch until the cutover settles one release flow',
-	},
-	'publish-npm.yaml': {
-		trigger: 'release',
-		why: 'a harper release would start a harper-pro publish with no pro archive attached; it runs on workflow_dispatch until the cutover settles one release flow that attaches both archives',
-	},
-	'create-release.yaml': {
-		trigger: 'push',
-		why: "harper's create-release.yaml already makes the GitHub release for a pushed v*.*.* tag; pro's runs on workflow_dispatch until the cutover settles one release flow",
-	},
-};
+/** Release-path workflows stay in pro/.github/workflows, where Actions does not run them, rewritten in
+ *  place for the repository root. Each reacts to the same tag or release event as harper's own release
+ *  workflows; running them needs one release flow that builds and attaches both archives, which is a
+ *  cutover decision. */
+export const releaseWorkflows = new Set([
+	'create-release.yaml',
+	'publish-npm.yaml',
+	'publish-docker.yaml',
+	'publish-docs.yaml',
+	'notify-release-published.yaml',
+	'publish-node-pc-image.yaml',
+	'check-node-pc-image-drift.yaml',
+]);
+
+/** Moved to .github/workflows and live: what shows the merged tree builds, tests and packages pro. */
+export const liveWorkflows = new Set([
+	'component-stress-tests.yaml',
+	'docs.yaml',
+	'integration-tests.yaml',
+	'npm-package.yaml',
+	'smoke-tests.yaml',
+	'stress-large-data.yaml',
+	'stress-tests.yaml',
+	'typecheck.yaml',
+	'unit-tests.yaml',
+	'ycsb-cluster-nightly.yml',
+	'ycsb-single-node.yml',
+]);
 
 const installCommand = /\bnpm\s+(?:ci|install|i|rebuild)\b/;
 const elsewhere = /--prefix|--global|\s-g\b/;
@@ -80,12 +93,24 @@ function mapScalars(node: unknown, map: (value: string) => string) {
 
 const toHome = (home: string) => (value: string) =>
 	value.replace(workspacePath, (_match, prefix) => `${prefix}/${home}/`);
+// `git checkout -- <paths>` restores tracked files; in the stage they are untracked copies, so restore
+// the tracked ones from the root.
+const gitCheckout = /\bgit checkout -- ([^\n|&;]+)/g;
+const rootCheckout = (_match: string, paths: string) => {
+	const moved = paths
+		.trim()
+		.split(/\s+/)
+		.map((path) =>
+			path === 'package-lock.json' || path === 'core/package-lock.json' ? 'package-lock.json' : triggerPath(path)
+		);
+	return `git -C "$GITHUB_WORKSPACE" checkout -- ${[...new Set(moved)].join(' ')}${/\s*$/.exec(paths)![0]}`;
+};
 // `gh api repos/<this repo>/contents/<path>` reads a pro file, now under pro/.
 const contentsApi = /(repos\/\$\{\{\s*github\.repository\s*\}\}\/contents\/)(?!pro\/)/g;
 
 const usesOf = (step: YAMLMap) => (typeof step.get('uses') === 'string' ? (step.get('uses') as string) : '');
 const runOf = (step: YAMLMap) => (typeof step.get('run') === 'string' ? (step.get('run') as string) : undefined);
-const installSideLine = /^\s*(#|$|set |echo |mkdir |cd )/;
+const installSideLine = /^\s*(#.*|set -[a-z]+( pipefail)?|mkdir -p [^;&|]+)?\s*$/;
 /** An install step must only install: anything else it runs would run at the root, before staging. */
 function checkInstallStep(run: string, where: string) {
 	for (const line of run.split('\n')) {
@@ -207,7 +232,7 @@ function transformJob(id: string, job: YAMLMap, doc: Document) {
 			if (directory === undefined) step.set('working-directory', '.');
 			return;
 		}
-		step.set('run', toHome(home)(run).replace(contentsApi, '$1pro/'));
+		step.set('run', toHome(home)(run).replace(contentsApi, '$1pro/').replace(gitCheckout, rootCheckout));
 		mapScalars(step.get('env', true), toHome(home));
 		if (typeof directory === 'string' && !/^[/~$]/.test(directory) && directory !== '.') {
 			step.set('working-directory', `${home}/${directory}`);
@@ -245,13 +270,6 @@ export function transformWorkflow(text: string, file: string) {
 			}
 		}
 	}
-	const removed = removedTriggers[file];
-	if (removed) {
-		if (!isMap(on) || !on.has(removed.trigger))
-			throw new Error(`${file} has no ${removed.trigger} trigger; port this step`);
-		on.delete(removed.trigger);
-		if (!on.has('workflow_dispatch')) on.set('workflow_dispatch', doc.createNode({}));
-	}
 	const jobs = doc.get('jobs') as YAMLMap | undefined;
 	if (!jobs || !isMap(jobs)) throw new Error(`${file} has no jobs`);
 	for (const pair of jobs.items) {
@@ -259,10 +277,6 @@ export function transformWorkflow(text: string, file: string) {
 	}
 	return doc.toString({ lineWidth: 0 });
 }
-
-export const triggerNotes = Object.entries(removedTriggers).map(
-	([file, { trigger, why }]) => `- ${file}: no ${trigger} trigger, because ${why}`
-);
 
 /** docs.yaml checks the repository out into harper-pro/ beside the documentation site and points the
  *  site at core's and pro's docs; only those two paths and its trigger move. */

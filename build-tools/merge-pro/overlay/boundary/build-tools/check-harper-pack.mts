@@ -19,7 +19,7 @@ export function forbiddenPackFiles(paths: string[]) {
 	return paths.filter((path) => forbidden.some((pattern) => pattern.test(path)));
 }
 
-export function packFiles(repo: string) {
+function packFiles(repo: string) {
 	const npm = spawnSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], {
 		cwd: repo,
 		encoding: 'utf8',

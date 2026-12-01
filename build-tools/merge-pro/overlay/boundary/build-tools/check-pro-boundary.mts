@@ -166,7 +166,7 @@ export function boundaryViolations(repo: string, files: string[]) {
 	return out;
 }
 
-export function repoFiles(repo: string) {
+function repoFiles(repo: string) {
 	const git = spawnSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], {
 		cwd: repo,
 		encoding: 'utf8',

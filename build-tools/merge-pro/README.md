@@ -21,7 +21,7 @@ It needs Node 22.18 or later (the scripts are type-stripped `.mts`), `git`, `git
 5. **Build, test and package pro from a staged harper-pro layout**: `pro/build-tools/stage.mts` and the new `build-pro.sh`. Why: `pro/build-tools/DESIGN.md` after the merge (`overlay/stage-design.md` here).
 6. **Check that harper neither imports nor packages pro**: `build-tools/check-pro-boundary.mts` and `check-harper-pack.mts`, run in the lint workflow.
 7. **Keep harper's repository-wide checks to harper's tree**: the design-doc check, the watch-site audit and oxlint skip `pro/` or `pro-stage/`.
-8. **Move harper-pro's workflows**: `.github/workflows/pro-*`, transformed by `workflows.mts`. Six workflows are dropped and one loses a trigger, each with its reason in the commit message.
+8. **Move harper-pro's workflows**: `.github/workflows/pro-*`, transformed by `workflows.mts`. Six are dropped. The seven release-path workflows stay in `pro/.github/workflows`, where Actions does not run them, rewritten in place, until one release flow covers both packages. The commit message lists each with its reason, and an unclassified workflow stops the run.
 9. **State which directories are under which license**: README, AGENTS.md, pro/AGENTS.md.
 10. **Format what the follow-up commits changed**: prettier. For imported scripts, the script checks that only layout and commas changed.
 

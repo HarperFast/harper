@@ -10,10 +10,11 @@ import { dirname, join, posix } from 'node:path';
 import { mergedToPro, proToMerged, relocate } from './overlay/stage/build-tools/moduleSpecifiers.mts';
 import {
 	droppedWorkflows,
+	liveWorkflows,
+	releaseWorkflows,
 	specialWorkflows,
 	transformDockerfile,
 	transformWorkflow,
-	triggerNotes,
 } from './workflows.mts';
 
 export type Context = {
@@ -464,19 +465,36 @@ const moveWorkflows: Step = {
 		const { harper } = context;
 		const moved: string[] = [];
 		const dropped: string[] = [];
+		const kept: string[] = [];
 		for (const path of trackedFiles(harper, 'pro/.github/workflows/')) {
 			const name = posix.basename(path);
+			const text = readText(harper, path);
+			const transform = (source: string) =>
+				specialWorkflows[name] ? specialWorkflows[name](source) : transformWorkflow(source, name);
 			if (name in droppedWorkflows) {
 				context.git(harper, 'rm', '--quiet', path);
 				dropped.push(`- ${name}: ${droppedWorkflows[name]}`);
-				continue;
+			} else if (releaseWorkflows.has(name)) {
+				writeText(harper, path, transform(text));
+				kept.push(`- ${name}`);
+			} else if (liveWorkflows.has(name)) {
+				const target = `.github/workflows/pro-${name}`;
+				if (existsSync(join(harper, target))) throw new Error(`${target} already exists`);
+				writeText(harper, target, transform(text));
+				context.git(harper, 'rm', '--quiet', path);
+				moved.push(target);
+			} else {
+				// Fail closed: a workflow nobody classified could publish, tag or announce.
+				throw new Error(`pro/.github/workflows/${name} is not classified as live, release or dropped; port this step`);
 			}
-			const target = `.github/workflows/pro-${name}`;
-			if (existsSync(join(harper, target))) throw new Error(`${target} already exists`);
-			const text = readText(harper, path);
-			writeText(harper, target, specialWorkflows[name] ? specialWorkflows[name](text) : transformWorkflow(text, name));
-			context.git(harper, 'rm', '--quiet', path);
-			moved.push(target);
+		}
+		for (const name of [...liveWorkflows, ...releaseWorkflows]) {
+			if (
+				!existsSync(join(harper, `.github/workflows/pro-${name}`)) &&
+				!existsSync(join(harper, `pro/.github/workflows/${name}`))
+			) {
+				throw new Error(`pro has no ${name}; port this step`);
+			}
 		}
 		for (const name of Object.keys(droppedWorkflows)) {
 			if (!dropped.some((line) => line.startsWith(`- ${name}:`)))
@@ -501,8 +519,10 @@ const moveWorkflows: Step = {
 			'Dropped:',
 			...dropped,
 			'',
-			'Kept, with a trigger removed:',
-			...triggerNotes,
+			'Left in pro/.github/workflows, where Actions does not run them, rewritten in place for the root:',
+			"they react to the same tags and releases as harper's release workflows, and running them needs",
+			'one release flow that builds and attaches both archives (a cutover decision):',
+			...kept,
 		].join('\n');
 	},
 };

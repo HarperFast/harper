@@ -40,7 +40,7 @@ const branch = values.branch;
 const work = resolve(values.work);
 const outBranch = values['out-branch'] ?? `merge-harper-pro-${branch.replace(/[^\w.-]/g, '-')}`;
 
-export function run(command: string, args: string[], cwd: string, options: { input?: string; quiet?: boolean } = {}) {
+function run(command: string, args: string[], cwd: string, options: { input?: string; quiet?: boolean } = {}) {
 	const result = spawnSync(command, args, {
 		cwd,
 		input: options.input,
