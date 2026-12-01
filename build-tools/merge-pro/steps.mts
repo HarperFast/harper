@@ -549,6 +549,10 @@ const boundaryChecks: Step = {
 			'check:pro-boundary': 'node build-tools/check-pro-boundary.mts',
 			'check:harper-pack': 'node build-tools/check-harper-pack.mts',
 		};
+		// A checkout that has run pro:build holds dist/pro/; a plain `npm pack` of it must still leave it out.
+		const dist = manifest.files.indexOf('dist');
+		if (dist < 0) throw new Error("package.json files has no 'dist'; port this step");
+		manifest.files.splice(dist + 1, 0, '!dist/pro');
 		writeJson(harper, 'package.json', manifest);
 		// The release archive, too: a dry run of the checkout cannot see what a build adds to dist/.
 		edit(

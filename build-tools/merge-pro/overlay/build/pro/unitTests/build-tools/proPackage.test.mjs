@@ -6,7 +6,7 @@ describe('pro package manifest', () => {
 		name: 'harper',
 		version: '1.0.0',
 		bin: { harper: './dist/bin/harper.js' },
-		files: ['dist', 'static'],
+		files: ['dist', '!dist/pro', 'static'],
 		imports: { '#src/*': './dist/*.js' },
 		exports: { '.': { types: './dist/index.d.ts', default: './dist/index.js' } },
 		dependencies: { shared: '1.0.0' },

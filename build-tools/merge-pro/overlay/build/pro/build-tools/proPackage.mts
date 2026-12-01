@@ -52,7 +52,8 @@ export function proManifest(rootManifest: Manifest, template: Manifest): Manifes
 	const { files: proFiles = [], ...identity } = template;
 	return {
 		...identity,
-		files: [...rootManifest.files, ...proFiles],
+		// harper's package leaves pro's build out (`!dist/pro`); pro's ships it.
+		files: [...rootManifest.files.filter((pattern: string) => pattern !== '!dist/pro'), ...proFiles],
 		imports: rootManifest.imports,
 		exports: rootManifest.exports,
 		harper: { entry: PRO_ENTRY, defaultConfig: PRO_DEFAULT_CONFIG },

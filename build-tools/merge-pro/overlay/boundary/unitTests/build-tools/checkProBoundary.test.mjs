@@ -60,6 +60,7 @@ describe('pro boundary check', () => {
 			'components/template.ts': 'const list = `${name}=' + PRO_ROOT + 'waf/waf.js`;\n',
 			'unitTests/metaResolve.mjs': "const url = import.meta.resolve('../pro/replication/x.js');\n",
 			'unitTests/alias.mjs': "import { x } from '#src/pro/replication/x';\n",
+			'components/shipped.ts': `const list = 'replication=@/${PRO_DIST}replication/replicator.js';\n`,
 			'unitTests/build.mjs': `import { x } from '../${PRO_DIST}replication/x.js';\n`,
 			'unitTests/bareUrl.mjs':
 				"const url = new URL('../pro/README.md', import.meta.url);\nconst other = new URL('pro/README.md', import.meta.url);\n",
@@ -90,6 +91,7 @@ describe('pro boundary check', () => {
 			'components/template.ts',
 			'unitTests/metaResolve.mjs',
 			'unitTests/alias.mjs',
+			'components/shipped.ts',
 			'unitTests/build.mjs',
 			'unitTests/bareUrl.mjs',
 			'build-tools/tsconfig.json',

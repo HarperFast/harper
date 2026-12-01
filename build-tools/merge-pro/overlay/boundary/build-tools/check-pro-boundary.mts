@@ -70,7 +70,10 @@ function literals(text: string, fileName: string) {
 // loader joins the part after `@` to PACKAGE_ROOT, so `@/./pro/x` is pro too.
 const registrations = /(?:^|,|=)\s*@(\/[^,\s]*)/g;
 const registersPro = (text: string) =>
-	[...text.matchAll(registrations)].some((match) => inPro(posix.normalize(match[1]).replace(/^\/+/, '')));
+	[...text.matchAll(registrations)].some((match) => {
+		const path = posix.normalize(match[1]).replace(/^\/+/, '');
+		return inPro(path) || /^dist\/pro(?:\/|$)/.test(path);
+	});
 
 function scriptViolations(repo: string, file: string, text: string) {
 	const out: string[] = [];
