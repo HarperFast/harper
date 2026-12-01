@@ -929,12 +929,13 @@ jobs:
 				passesTargetToDeployAction(withTarget(`https://cluster.example.com:9925/vars.${NAME}/`), NAME),
 				false
 			);
-			// A target computed from the variable is not the variable, and what the action makes of it is not read.
 			assert.strictEqual(passesTargetToDeployAction(withTarget(`https://\${{ vars.${NAME} }}/`), NAME), undefined);
 			assert.strictEqual(
 				passesTargetToDeployAction(withTarget(`\${{ format('https://{0}/', vars.${NAME}) }}`), NAME),
 				undefined
 			);
+			const computedFromEnv = viaWorkflowEnv("${{ format('{0}/', env.PREVIEW_URL) }}");
+			assert.strictEqual(passesTargetToDeployAction(computedFromEnv, NAME), undefined);
 		});
 
 		it('follows the target through an env entry of the step, job or workflow', () => {
@@ -992,7 +993,7 @@ jobs:
 			for (const [runsOn, verdict] of [
 				['ubuntu-latest', false],
 				['ubuntu-24.04-arm', false],
-				['macos-14-xlarge', false],
+				['macos-15-xlarge', false],
 				['windows-latest', true],
 				['windows-11-arm', true],
 				['{ group: deployers, labels: [windows-2025] }', undefined],
@@ -1333,7 +1334,7 @@ jobs:
 			await setup();
 			assert.match(
 				printed.join('\n'),
-				/Not verified from \.github\/workflows\/deploy\.yaml: whether HarperFast\/deploy-action's target there is HARPER_CLI_TARGET/
+				/Not verified from \.github\/workflows\/deploy\.yaml: whether HarperFast\/deploy-action's target there is HARPER_CLI_TARGET\. Setup reads only a target of \$\{\{ vars\.HARPER_CLI_TARGET \}\}/
 			);
 			assert.strictEqual((await variableWrites()).length, 1);
 
