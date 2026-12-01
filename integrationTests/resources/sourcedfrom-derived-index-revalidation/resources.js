@@ -4,7 +4,7 @@ const { Passage } = tables;
 const answers = new Map();
 let calls = 0;
 
-// no context.lastModified: the source reports no version
+// sets no context.lastModified: only a source that reports no version revalidates without an audit entry
 Passage.sourcedFrom({
 	get(id, context) {
 		calls++;

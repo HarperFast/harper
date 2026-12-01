@@ -17,8 +17,7 @@ const { supportsPublishedFullTextBinding } = require('./fullTextNativePlatform')
 const EXPIRED = -1;
 const LIVE = 60_000;
 
-// A source the test scripts per id: the record to answer with (absent: no record), whether to answer
-// 304, and how far from now the fill expires. A fill that is already expired is revalidated by the next get.
+// A fill stored already expired is revalidated by the next get. `during` runs while the source is being read.
 function scriptedSource() {
 	const answers = new Map();
 	const calls = [];
@@ -26,10 +25,11 @@ function scriptedSource() {
 		answers,
 		calls,
 		resource: {
-			get(id, context) {
+			async get(id, context) {
 				calls.push(id);
-				const { record, notModified, expiresIn = LIVE } = answers.get(id) ?? {};
+				const { record, notModified, expiresIn = LIVE, during } = answers.get(id) ?? {};
 				context.expiresAt = Date.now() + expiresIn;
+				await during?.();
 				if (notModified) return { status: 304, headers: {} };
 				return record && { id, ...record };
 			},
@@ -81,7 +81,6 @@ describe('Source revalidation of a table with a derived index', function () {
 				message: () => `the last delivery for ${id} was ${JSON.stringify(last())}, not ${JSON.stringify(state)}`,
 			});
 		};
-		// A stored, already expired record the runtime has indexed, and what the log held for it then.
 		async function expiredAndIndexed(Table, id, record, project) {
 			source.answers.set(id, { record, expiresIn: EXPIRED });
 			const entry = await fill(Table, id);
@@ -104,7 +103,7 @@ describe('Source revalidation of a table with a derived index', function () {
 			setMainIsWorker(true);
 			source = scriptedSource();
 			const database = 'source-fill-derived-index';
-			const attributes = [{ name: 'id', isPrimaryKey: true }, { name: 'title' }];
+			const attributes = [{ name: 'id', isPrimaryKey: true }, { name: 'title' }, { name: 'tags', type: 'Array' }];
 			Article = table({ database, table: 'Article', audit: true, attributes });
 			Unregistered = table({ database, table: 'Unregistered', audit: true, attributes });
 			Embedded = table({
@@ -188,7 +187,7 @@ describe('Source revalidation of a table with a derived index', function () {
 		});
 
 		it('logs nothing for a 304 that stores the record as it was', async () => {
-			const before = await expiredAndIndexed(Article, 'reused', { title: 'epsilon' }, title);
+			const before = await expiredAndIndexed(Article, 'reused', { title: 'epsilon', tags: ['a', 'b'] }, title);
 			source.answers.set('reused', { notModified: true });
 			const entry = await fill(Article, 'reused');
 			assert.strictEqual(entry.version, before.entry.version);
@@ -213,40 +212,48 @@ describe('Source revalidation of a table with a derived index', function () {
 			await assertOnlyAMarker(Embedded, 'embedded', before);
 		});
 
-		it('leaves the runtime on the write a revalidation lost its race to', async () => {
-			await expiredAndIndexed(Article, 'raced', { title: 'lambda' }, title);
-			source.answers.set('raced', { record: { title: 'mu' } });
-			const { Transaction } = require('@harperfast/rocksdb-js');
-			const originalCommit = Transaction.prototype.commit;
-			const { primaryStore } = Article;
-			const originalGetEntry = primaryStore.getEntry;
-			let fillTransaction;
-			let intercepted = false;
-			primaryStore.getEntry = function (key, options) {
-				if (!intercepted && key === 'raced' && options?.transaction) fillTransaction = options.transaction;
-				return originalGetEntry.call(this, key, options);
-			};
-			// the fill's first commit attempt, already holding its marker, is overtaken by a local write
-			Transaction.prototype.commit = function (...args) {
-				if (intercepted || this !== fillTransaction) return originalCommit.apply(this, args);
-				intercepted = true;
-				const context = {};
-				return transaction(context, () => Article.put('raced', { title: 'nu' }, context)).then(() =>
-					originalCommit.apply(this, args)
-				);
-			};
-			try {
-				await Article.get('raced');
-				await waitFor(() => intercepted && !primaryStore.hasLock('raced'), {
-					message: 'the revalidation never reached its commit',
-				});
-			} finally {
-				Transaction.prototype.commit = originalCommit;
-				primaryStore.getEntry = originalGetEntry;
-			}
-			const entry = primaryStore.getEntry('raced');
+		it('stages nothing for a revalidation that lost its race to a local write', async () => {
+			const before = await expiredAndIndexed(Article, 'raced', { title: 'lambda' }, title);
+			const context = {};
+			source.answers.set('raced', {
+				record: { title: 'mu' },
+				during: () => transaction(context, () => Article.put('raced', { title: 'nu' }, context)),
+			});
+			await Article.get('raced');
+			await waitFor(() => !Article.primaryStore.hasLock('raced'));
+			const entry = Article.primaryStore.getEntry('raced');
 			assert.strictEqual(entry.value.title, 'nu');
 			await delivered(Article, 'raced', { kind: 'record', version: entry.version, projection: { title: 'nu' } });
+			assert.deepStrictEqual(
+				logEntries(Article, 'raced')
+					.slice(before.logged)
+					.map(({ type }) => type),
+				['put']
+			);
+		});
+
+		it('keeps the marker out of a subscription to the record', async () => {
+			await expiredAndIndexed(Article, 'watched', { title: 'xi' }, title);
+			const events = [];
+			const subscription = await Article.subscribe({ id: 'watched', omitCurrent: true });
+			subscription.on('data', (event) => events.push(event));
+			try {
+				source.answers.set('watched', { record: { title: 'omicron' } });
+				const revalidated = await fill(Article, 'watched');
+				await delivered(Article, 'watched', {
+					kind: 'record',
+					version: revalidated.version,
+					projection: { title: 'omicron' },
+				});
+				await Article.put('watched', { title: 'pi' });
+				await waitFor(() => events.length > 0, { message: 'the put after the revalidation was not delivered' });
+				assert.deepStrictEqual(
+					events.map(({ type, value }) => [type, value?.title]),
+					[['put', 'pi']]
+				);
+			} finally {
+				subscription.end?.();
+			}
 		});
 
 		it('logs nothing for a table with no derived index', async () => {

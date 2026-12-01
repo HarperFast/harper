@@ -1,7 +1,6 @@
 /**
- * A caching table whose source reports no version keeps its derived indexes in step with the records it
- * revalidates, and they stay in step across a restart. The restart is graceful, so it does not prove
- * recovery from a crash. RocksDB: derived indexes follow its transaction log.
+ * The restart is graceful, so it does not prove recovery from a crash, and its case reads what the earlier
+ * cases stored.
  */
 import { suite, test, before, after } from 'node:test';
 import assert from 'node:assert';
@@ -66,7 +65,6 @@ suite('sourcedFrom revalidation of a table with derived indexes', { skip: skipSu
 			message: 'the derived indexes did not become ready',
 		});
 
-	// Completes only once the full-text index has caught up with the committed log.
 	async function matching(term: string) {
 		const records = await ok('/Passage/', 'QUERY', {
 			conditions: [
@@ -87,7 +85,6 @@ suite('sourcedFrom revalidation of a table with derived indexes', { skip: skipSu
 			timeout: 30_000,
 			message: `'${term}' should match [${ids}]`,
 		});
-	// The vector index holds the record at the version the table stores, or nothing once the record is gone.
 	const vectorIndexCurrent = (id: string) =>
 		waitFor(
 			async () => {
@@ -99,11 +96,11 @@ suite('sourcedFrom revalidation of a table with derived indexes', { skip: skipSu
 			{ timeout: 30_000, message: `the vector index does not hold the stored version of ${id}` }
 		);
 
-	// A record both indexes hold that has passed the table's one-second expiration.
 	async function cachedThenExpired(id: string, text: string) {
 		await setOrigin({ id, text, vector: NORTH });
 		assert.strictEqual((await ok(`/Passage/${id}`)).text, text);
 		await waitFor(async () => !(await stored(id)).filling && (await stored(id)).row?.text === text);
+		// for its wait on index coverage: the record may already be expired, which a search leaves out
 		await matching(text);
 		await vectorIndexCurrent(id);
 		await waitFor(async () => (await stored(id)).row.expiresAt < Date.now(), {
