@@ -277,7 +277,9 @@ const COMMAND_ASSIGNMENTS =
 // Any mention but a read counts: shell has more ways to set a variable than a list of them would hold.
 function maySetVariable(script: string, variable: string, ignoreCase = false): boolean {
 	const name = variable.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-	return new RegExp(String.raw`(?<!\$\{?[#!]?|env\.)\b${name}\b`, ignoreCase ? 'i' : '').test(script);
+	return new RegExp(String.raw`(?<!\$\{?[#!]?|env\.|\$[Ee][Nn][Vv]:|\w)${name}(?!\w)`, ignoreCase ? 'i' : '').test(
+		script
+	);
 }
 
 /**
@@ -866,7 +868,7 @@ export class VariableNamesAnotherCluster extends Error {
 	statusCode = 400;
 }
 
-// GitHub-hosted image labels. A self-hosted runner's labels, its default OS label included, are its owner's to assign.
+// GitHub-hosted image labels. A self-hosted runner's labels, and a runner group's, are their owner's to assign.
 const WINDOWS_RUNNER = /^windows-(?:latest|\d{4}|11-arm)$/i;
 const LINUX_OR_MACOS_RUNNER =
 	/^(?:ubuntu-(?:latest|slim|\d{2}\.\d{2}(?:-arm)?)|macos-(?:latest|\d{2})(?:-(?:large|xlarge|intel))?)$/i;
@@ -877,8 +879,11 @@ const LINUX_OR_MACOS_RUNNER =
  */
 function envNamesIgnoreCase(job: any): boolean | undefined {
 	const runsOn = job?.['runs-on'];
-	const labels = asList(runsOn && typeof runsOn === 'object' && !Array.isArray(runsOn) ? runsOn.labels : runsOn);
-	if (labels.some((label) => typeof label !== 'string' || isExpression(label))) return undefined;
+	if (runsOn && typeof runsOn === 'object' && !Array.isArray(runsOn)) return undefined;
+	const labels = asList(runsOn);
+	if (labels.some((label) => typeof label !== 'string' || isExpression(label) || /^self-hosted$/i.test(label))) {
+		return undefined;
+	}
 	const windows = labels.some((label) => WINDOWS_RUNNER.test(label as string));
 	const unix = labels.some((label) => LINUX_OR_MACOS_RUNNER.test(label as string));
 	return windows === unix ? undefined : windows;
