@@ -16,7 +16,7 @@ export const STAGED_RESTORE_RECEIPT_VERSION = 2;
 export const DEFAULT_RESTORE_MAX_ATTEMPTS = 3;
 
 export type RestoreRoute = 'online' | 'offline' | 'on_restart';
-export type RestoreSourceKind = 'staged_tree';
+type RestoreSourceKind = 'staged_tree';
 /** `pending` and `terminal` belong to the restart route: scheduled for the next startup, and out of attempts. */
 export type RestoreReceiptState = 'pending' | 'applying' | 'committed' | 'terminal';
 

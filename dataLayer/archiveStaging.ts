@@ -54,7 +54,7 @@ const CANONICAL_INDEX = /^(0|[1-9]\d{0,5})$/;
 const MIN_RESERVE_BYTES = 1024 ** 3;
 const RESERVE_RATIO = 0.05;
 
-export interface StagedPart {
+interface StagedPart {
 	kind: 'engine' | 'blobs';
 	/** The blob root's position in `storage.blobPaths`, which a record's blob reference persists. */
 	index?: number;
@@ -95,7 +95,7 @@ export function isEngineOnly(record: Pick<StagedRecord, 'manifest'>): boolean {
 	return record.manifest?.blobs === false;
 }
 
-export interface StagingPlan {
+interface StagingPlan {
 	stagingId: string;
 	/** The engine part's area, which holds `staged.json`; the area a receipt names. */
 	stagingDir: string;

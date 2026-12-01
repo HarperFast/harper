@@ -53,7 +53,7 @@ const NOT_WITH_AN_ARCHIVE: Record<string, string> = {
 	staging_id: `'staging_id' is set by the server`,
 };
 
-export interface ArchiveRestoreOptions {
+interface ArchiveRestoreOptions {
 	databaseName: string;
 	onRestart: boolean;
 	retainPrevious: boolean;
@@ -132,7 +132,7 @@ function assertTargetAdmitsArchive(databaseName: string, databaseDir: string): v
 	if (isStagedReceipt(earlier) && earlier.state !== 'terminal') throw interruptedArchiveRestore(databaseName, earlier);
 }
 
-export interface StagedArchive {
+interface StagedArchive {
 	stagingDir: string;
 	record: StagedRecord;
 }

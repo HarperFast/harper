@@ -15,7 +15,7 @@ import { ClientError } from '../utility/errors/hdbError.ts';
 import { HTTP_STATUS_CODES } from '../utility/errors/commonErrors.ts';
 import { ARCHIVE_MANIFEST_ENTRY, parseArchiveManifest, type BackupArchiveManifest } from './backupArchiveManifest.ts';
 
-export interface ArchiveLimits {
+interface ArchiveLimits {
 	maxEntries: number;
 	maxPathBytes: number;
 	maxEntryBytes: number;
@@ -54,7 +54,7 @@ export interface ArchiveRouter {
 	route(segments: string[], kind: 'file' | 'directory'): EntryDestination | null;
 }
 
-export interface ExtractStreamOptions {
+interface ExtractStreamOptions {
 	router: ArchiveRouter;
 	/** Bytes each budget may still take; exceeding one refuses the archive with 507. */
 	budgets: Map<string, number>;
@@ -65,7 +65,7 @@ export interface ExtractStreamOptions {
 	createWriteStream?: (handle: FileHandle) => Writable;
 }
 
-export interface ExtractStreamResult {
+interface ExtractStreamResult {
 	/** sha256 of the bytes as received, before any inflation. */
 	sha256: string;
 	archiveBytes: number;
