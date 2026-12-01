@@ -1095,7 +1095,6 @@ function transactional(
 			let replacePermission = false;
 			if (context.authorize) {
 				checkPermission = true;
-				// authorization has been requested, but only do it for this entry call
 				context.authorize = false;
 				// Arming only adds a check, so it stays on the caller's target and keeps a reused target gated;
 				// replacing an explicit permission must not outlive this dispatch, so that happens on a copy.
