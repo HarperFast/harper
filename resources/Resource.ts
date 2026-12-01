@@ -29,7 +29,7 @@ import {
 	CLONE_QUERY,
 	copyQueryTarget,
 	RequestTarget,
-	copyQueryConditions,
+	queryIdParts,
 	dispatchTarget,
 	markDispatchTarget,
 	setLoadedFromSource,
@@ -908,10 +908,7 @@ function transactional(
 					id = [];
 					isCollection = true;
 					try {
-						for (const part of Array.isArray(idOrQuery) ? idOrQuery : copyQueryConditions(idOrQuery)) {
-							if (typeof part === 'object' && part) break;
-							id.push(part);
-						}
+						id = queryIdParts(idOrQuery);
 					} catch (error) {
 						if (typeof data?.then === 'function') data.then(undefined, () => {});
 						throw error;

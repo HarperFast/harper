@@ -149,6 +149,70 @@ describe('delegated reads reusing one query object', function () {
 		if (previousMainIsWorker !== undefined) setMainIsWorker(previousMainIsWorker);
 	});
 
+	it('keeps nested replay containers independent on every iteration', function () {
+		const original = [
+			{
+				conditions: [{ attribute: ['nested'], value: [1, 2] }],
+				chainedConditions: [{ attribute: ['chain'], value: [3, 4] }],
+			},
+			['id', ['e1', 'e2']],
+		];
+		const source = (function* () {
+			yield* original;
+		})();
+		const wrapped = copyQueryConditions(copyQueryConditions(source));
+		const first = [...wrapped];
+		const second = [...wrapped];
+		first[0].conditions[0].attribute.push('changed');
+		first[0].conditions[0].value[0] = 10;
+		first[0].chainedConditions[0].attribute[0] = 'changed';
+		first[0].chainedConditions[0].value.push(5);
+		first[1][1].push('e3');
+		assert.deepStrictEqual(second, original);
+		assert.deepStrictEqual([...wrapped], original);
+	});
+
+	for (const placement of ['root', 'conditions']) {
+		for (const descriptor of ['data', 'accessor']) {
+			it(`reads a replaced iterator through nested ${placement} copies (${descriptor})`, function () {
+				let calls = 0;
+				const source = {
+					[Symbol.iterator]: function* () {
+						calls++;
+						yield { attribute: 'id', value: 'e1' };
+					},
+				};
+				const first = placement === 'root' ? copyQueryTarget(source) : copyQueryConditions(source);
+				let method = first[Symbol.iterator];
+				if (descriptor === 'accessor') Object.defineProperty(first, Symbol.iterator, { get: () => method });
+				const second = placement === 'root' ? copyQueryTarget(first) : copyQueryConditions(first);
+				assert.deepStrictEqual([...first], [{ attribute: 'id', value: 'e1' }]);
+				assert.strictEqual(calls, 1);
+				const restricted = function* () {
+					yield { attribute: 'id', value: 'restricted' };
+				};
+				if (descriptor === 'accessor') method = restricted;
+				else first[Symbol.iterator] = restricted;
+				assert.deepStrictEqual([...second], [{ attribute: 'id', value: 'restricted' }]);
+				assert.strictEqual(calls, 1);
+			});
+		}
+	}
+
+	it('rethrows the original iterator failure through nested replay wrappers', function () {
+		const error = new Error('nested iterator failure');
+		const source = (function* () {
+			yield { attribute: 'id', value: 'e1' };
+			throw error;
+		})();
+		const wrapped = copyQueryConditions(copyQueryConditions(source));
+		for (let attempt = 0; attempt < 2; attempt++)
+			assert.throws(
+				() => [...wrapped],
+				(actual) => actual === error
+			);
+	});
+
 	for (const [mode, getTable] of [
 		['default mode', () => Employee],
 		['loadAsInstance = false', () => FalseModeEmployee],
@@ -212,6 +276,44 @@ describe('delegated reads reusing one query object', function () {
 				await Delete.delete(root, { user: broadUser });
 				assert.strictEqual((await Store.get('keep')).id, 'keep');
 				assert.strictEqual(root.conditions[0].value, 'missing');
+			});
+
+			it('does not clone predicates while scanning iterable ID components', async function () {
+				let reads = 0;
+				const condition = {
+					attribute: 'id',
+					get value() {
+						reads++;
+						return 'e1';
+					},
+				};
+				const iterator = (function* () {
+					yield condition;
+				})();
+				const root = { [Symbol.iterator]: () => iterator, select: ['id'], checkPermission: true };
+				assert.deepStrictEqual(await rows(getTable().search(root, { user: broadUser })), [{ id: 'e1' }]);
+				assert.strictEqual(reads, 1);
+			});
+
+			it('keeps a nested iterable collection delete scoped to its predicates', async function () {
+				const Store = table({
+					database,
+					table: `NestedDelete${mode.replaceAll(/[^a-z]/gi, '')}`,
+					attributes: [{ name: 'id', isPrimaryKey: true }],
+				});
+				class Delete extends Store {
+					static loadAsInstance = getTable().loadAsInstance;
+					allowDelete() {
+						return true;
+					}
+				}
+				await Store.put('keep', { id: 'keep' });
+				const conditions = (function* () {
+					yield { attribute: 'id', value: 'missing' };
+				})();
+				const root = { id: null, isCollection: true, checkPermission: true, conditions };
+				await Delete.delete(copyQueryTarget(copyQueryTarget(root)), { user: broadUser });
+				assert.strictEqual((await Store.get('keep')).id, 'keep');
 			});
 
 			it('reuses one-shot condition iterators without widening the next read', async function () {

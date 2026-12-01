@@ -56,8 +56,10 @@ let copyRequestTargetPath: (source: RequestTarget, copy: RequestTarget) => void;
 // Reusing a caller-owned query must not lose predicates when its iterator has already been consumed.
 const iteratorSnapshots = new WeakMap<object, { values?: any[]; error?: unknown }>();
 
-function replayIterator(source: any, iteratorMethod?: () => Iterator<any>): Iterator<any> {
-	const iterator = (iteratorMethod ?? source[Symbol.iterator]).call(source);
+const ownedReplays = new WeakSet<Function>();
+
+function snapshotQueryIterator(source: any, iteratorMethod: () => Iterator<any>): any[] {
+	const iterator = iteratorMethod.call(source);
 	let snapshot = iteratorSnapshots.get(iterator);
 	if (!snapshot) {
 		snapshot = {};
@@ -70,7 +72,33 @@ function replayIterator(source: any, iteratorMethod?: () => Iterator<any>): Iter
 	}
 	if (Object.hasOwn(snapshot, 'error')) throw snapshot.error;
 	if (!snapshot.values) throw new TypeError('Cannot reuse a query iterator while it is running');
-	return cloneConditions(snapshot.values, true)[Symbol.iterator]();
+	return snapshot.values;
+}
+
+function replayIterator(source: any, iteratorMethod?: () => Iterator<any>): Iterator<any> {
+	const method = iteratorMethod ?? source[Symbol.iterator];
+	if (ownedReplays.has(method)) return method.call(source);
+	return cloneConditions(snapshotQueryIterator(source, method), true)[Symbol.iterator]();
+}
+
+function ownedReplay(source: any, iteratorMethod?: () => Iterator<any>): () => Iterator<any> {
+	const replay = () => replayIterator(source, iteratorMethod);
+	ownedReplays.add(replay);
+	return replay;
+}
+
+export function queryIdParts(source: any): any[] {
+	const parts = [];
+	let values = source;
+	if (!Array.isArray(source)) {
+		const method = source[Symbol.iterator];
+		values = ownedReplays.has(method) ? method.call(source) : snapshotQueryIterator(source, method);
+	}
+	for (const part of values) {
+		if (typeof part === 'object' && part) break;
+		parts.push(part);
+	}
+	return parts;
 }
 
 export function setLoadedFromSource(target: any, loadedFromSource: boolean): void {
@@ -87,7 +115,7 @@ export function copyQueryConditions(value: any): any {
 	if (Array.isArray(value)) return cloneConditions(value, true);
 	if (value?.[Symbol.iterator] === URLSearchParams.prototype[Symbol.iterator]) return value;
 	return value && !Array.isArray(value) && typeof value[Symbol.iterator] === 'function'
-		? { [Symbol.iterator]: () => replayIterator(value) }
+		? { [Symbol.iterator]: ownedReplay(value) }
 		: value;
 }
 
@@ -246,7 +274,7 @@ function copyQueryFields(source: any, stop = Object.prototype, skipArrayIndices 
 					requireCloneHook(name);
 				if (name === Symbol.iterator && typeof descriptor.value === 'function') {
 					descriptors[name] = {
-						value: () => replayIterator(source),
+						value: ownedReplay(source),
 						writable: true,
 						enumerable: descriptor.enumerable,
 						configurable: true,
@@ -279,7 +307,7 @@ function copyQueryFields(source: any, stop = Object.prototype, skipArrayIndices 
 						requireCloneHook(name);
 					if (name === Symbol.iterator && typeof value === 'function') {
 						const iteratorMethod = value;
-						value = () => replayIterator(source, iteratorMethod);
+						value = ownedReplay(source, iteratorMethod);
 					} else value = copyQueryField(name, value);
 					Object.defineProperty(receiver, name, {
 						value,
