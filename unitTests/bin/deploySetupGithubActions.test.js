@@ -1007,7 +1007,8 @@ jobs:
 				['[windows-latest]', true],
 				['windows-2099', undefined],
 				['macos-latest-intel', undefined],
-				['Ubuntu-26.04', false],
+				['Ubuntu-24.04', false],
+				['ubuntu-26.04', undefined],
 				['ubuntu-99.99', undefined],
 				['${{ matrix.os }}', undefined],
 				['deployers', undefined],
@@ -1090,6 +1091,19 @@ jobs:
 				passesTargetToDeployAction(starter.replace(/^ {4}if: .*$/gm, '    if: false || true'), NAME),
 				true
 			);
+		});
+
+		it('cannot tell what an env or with: mapping holds when a key of it is an expression', () => {
+			const inherited = viaWorkflowEnv('${{ env.PREVIEW_URL }}');
+			assert.strictEqual(passesTargetToDeployAction(inherited, NAME), true);
+			const envKey = inherited.replace('\nenv:\n', '\nenv:\n  ${{ vars.EXTRA_NAME }}: https://other.example.com/\n');
+			assert.strictEqual(passesTargetToDeployAction(envKey, NAME), undefined);
+			const withKey = starter.replaceAll(
+				'          app: "shop"\n',
+				'          app: "shop"\n          ${{ vars.INPUT_NAME }}: x\n'
+			);
+			assert.notStrictEqual(withKey, starter);
+			assert.strictEqual(passesTargetToDeployAction(withKey, NAME), undefined);
 		});
 
 		it('takes a step env entry of the same name, even an empty one, over the one it shadows', () => {
