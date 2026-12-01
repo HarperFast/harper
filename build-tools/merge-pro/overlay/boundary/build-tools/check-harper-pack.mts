@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Fails when the harper npm package would contain a file from pro/ (Elastic-2.0), the staged harper-pro
-// layout, pro's build output, or the pro workspace link. Reads the file list `npm pack --dry-run`
-// reports, so it judges what npm would publish from this checkout, built or not.
+// layout, pro's build output, or the pro workspace link: from `npm pack --dry-run` of the checkout (the
+// lint job), or from an extracted release archive with --packed (build.sh).
 import { spawnSync } from 'node:child_process';
 import { readdirSync } from 'node:fs';
 import { dirname, relative, resolve } from 'node:path';
