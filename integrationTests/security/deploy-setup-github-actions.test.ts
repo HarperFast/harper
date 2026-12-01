@@ -304,7 +304,6 @@ suite('harper deploy setup=true provider=github-actions', { skip: skipSuite }, (
 		});
 	}
 
-	/** A `gh` that answers a read of the variable with `variable`, accepts a create, and logs every call. */
 	async function fakeGh(name: string, variable: string): Promise<{ PATH: string; log: string }> {
 		const bin = join(cliHome, `${name}-gh-bin`);
 		const log = join(cliHome, `${name}-gh.log`);
