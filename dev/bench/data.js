@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796029946617,
+  "lastUpdate": 1796109683673,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -10313,6 +10313,63 @@ window.BENCHMARK_DATA = {
           {
             "name": "workload E — Short ranges (95% scan / 5% insert)",
             "value": 1443.97,
+            "unit": "ops/sec"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Kris Zyp",
+            "username": "kriszyp",
+            "email": "kriszyp@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "3412ead20a85407c4f4807a4c97b371ac101fca3",
+          "message": "Pin replicaDeadline lifecycle across file-backed Blobs, dual TTL, and backup/restore (#4564)\n\nPromotes QA-5563 / P-6915 regression anchor for HarperFast/harper#4503 into\nintegrationTests/server/replica-deadline-blob-lifecycle.test.ts.\n\nCo-authored-by: Gemini <noreply@google.com>",
+          "timestamp": "2026-12-01T03:02:30Z",
+          "url": "https://github.com/HarperFast/harper/commit/3412ead20a85407c4f4807a4c97b371ac101fca3"
+        },
+        "date": 1796109680808,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "load — bulk insert",
+            "value": 13731.34,
+            "unit": "records/sec"
+          },
+          {
+            "name": "workload C — Read only (100% read)",
+            "value": 26149.76,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload B — Read mostly (95% read / 5% update)",
+            "value": 25889.52,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload A — Update heavy (50% read / 50% update)",
+            "value": 15810.43,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload F — Read-modify-write (50% read / 50% read-modify-write)",
+            "value": 11514.33,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload D — Read latest (95% read / 5% insert), read recently inserted",
+            "value": 23262.58,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload E — Short ranges (95% scan / 5% insert)",
+            "value": 1964.47,
             "unit": "ops/sec"
           }
         ]
