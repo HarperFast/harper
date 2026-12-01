@@ -177,8 +177,11 @@ export function relocate(text: string, fileName: string, map: LayoutMap) {
 		const target = referenceTarget(fileName, reference);
 		if (target === '..' || target.startsWith('../')) continue;
 		let moved = posix.relative(posix.dirname(destination), map(target)) || '.';
+		// A reference whose target did not move relative to it stays exactly as written.
+		if (moved === posix.normalize(reference.text).replace(/\/$/, '') || moved === posix.relative('.', reference.text))
+			continue;
 		const trailing = reference.text.endsWith('/') && !moved.endsWith('/') ? '/' : '';
-		const modular = reference.kind === 'module' || reference.kind === 'tsconfig-extends';
+		const modular = reference.kind === 'module' || reference.kind === 'url' || reference.kind === 'tsconfig-extends';
 		const dotted = reference.text.startsWith('./');
 		if (!moved.startsWith('.') && (modular || dotted)) moved = './' + moved;
 		moved += trailing;

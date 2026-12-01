@@ -329,8 +329,12 @@ const stagedBuild: Step = {
 		const bundleTest = 'pro/unitTests/build-tools/bundleDependencies.test.mjs';
 		const text = readText(harper, bundleTest);
 		const start = text.indexOf("\n\tdescribe('sync-core', () => {");
-		const end = text.lastIndexOf('\n});');
-		if (start < 0 || end < start) throw new Error(`${bundleTest}: no sync-core block; port this step`);
+		// The block ends at the first line that closes at its own indentation.
+		const close = text.indexOf('\n\t});', start + 1);
+		const end = close + '\n\t});'.length;
+		if (start < 0 || close < 0 || text.slice(start + 1, close).includes('\n\tdescribe(')) {
+			throw new Error(`${bundleTest}: could not isolate the sync-core block; port this step`);
+		}
 		writeText(harper, bundleTest, text.slice(0, start) + text.slice(end));
 		edit(
 			harper,

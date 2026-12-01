@@ -30,11 +30,15 @@ const installCommand = /\bnpm\s+(?:ci|install|i|rebuild)\b/;
 const elsewhere = /--prefix|--global|\s-g\b/;
 // A step that installs or rebuilds this repository's dependencies (not a global or --prefix install).
 const isRepoInstall = (run: string) =>
-	run.split('\n').some((line) => installCommand.test(line) && !elsewhere.test(line));
+	run.split('\n').some((line) => !line.trim().startsWith('#') && installCommand.test(line) && !elsewhere.test(line));
 const workspacePath =
 	/(\$\{\{\s*github\.workspace\s*\}\}|\$GITHUB_WORKSPACE|\$\{GITHUB_WORKSPACE\})\/(?!node_modules\b)/g;
-// Actions whose path inputs name files in the workspace.
-const pathActions = /^(actions\/(upload|download)-artifact|actions\/cache|benchmark-action\/)/;
+// Actions whose path inputs name files in the workspace, and those inputs.
+const pathActions: [RegExp, string[]][] = [
+	[/^actions\/(upload|download)-artifact|^actions\/cache/, ['path']],
+	[/^benchmark-action\//, ['output-file-path']],
+	[/^softprops\/action-gh-release/, ['files', 'body_path']],
+];
 
 /** A workspace path an action reads: pro's own files now live in `home` (the stage or pro/). */
 export function homePath(path: string, home: string): string {
@@ -71,7 +75,8 @@ const toHome = (home: string) => (value: string) =>
 
 const usesOf = (step: YAMLMap) => (typeof step.get('uses') === 'string' ? (step.get('uses') as string) : '');
 const runOf = (step: YAMLMap) => (typeof step.get('run') === 'string' ? (step.get('run') as string) : undefined);
-const isInstall = (step: YAMLMap) => isRepoInstall(runOf(step) ?? '');
+const isInstall = (step: YAMLMap) =>
+	isRepoInstall(runOf(step) ?? '') && [undefined, '.'].includes(step.get('working-directory') as string | undefined);
 
 function transformUses(step: YAMLMap, home: string | undefined) {
 	const uses = usesOf(step);
@@ -79,6 +84,26 @@ function transformUses(step: YAMLMap, home: string | undefined) {
 	if (!isMap(inputs)) return;
 	if (uses.startsWith('actions/checkout')) {
 		inputs.delete('submodules');
+		if (home) {
+			// A second checkout (a component under test) lands where pro's steps read it.
+			const path = inputs.get('path');
+			if (inputs.has('repository') && typeof path === 'string') inputs.set('path', homePath(path, home));
+			// The stage needs the whole tree; a job that runs in pro/ needs its paths moved.
+			if (home === STAGE) {
+				inputs.delete('sparse-checkout');
+				inputs.delete('sparse-checkout-cone-mode');
+			} else {
+				const sparse = inputs.get('sparse-checkout');
+				if (typeof sparse === 'string')
+					inputs.set(
+						'sparse-checkout',
+						sparse
+							.split('\n')
+							.map((line) => (line.trim() ? triggerPath(line.trim()) : line))
+							.join('\n')
+					);
+			}
+		}
 		if (inputs.items.length === 0) step.delete('with');
 		return;
 	}
@@ -86,18 +111,17 @@ function transformUses(step: YAMLMap, home: string | undefined) {
 		inputs.set('node-version-file', `pro/${String(inputs.get('node-version-file')).replace(/^\.\//, '')}`);
 	}
 	if (uses.startsWith('docker/build-push-action')) inputs.set('file', `pro/${inputs.get('file') ?? 'Dockerfile'}`);
-	if (home && pathActions.test(uses)) {
-		for (const key of ['path', 'output-file-path']) {
-			const value = inputs.get(key);
-			if (typeof value !== 'string') continue;
-			inputs.set(
-				key,
-				value
-					.split('\n')
-					.map((line) => homePath(line, home))
-					.join('\n')
-			);
-		}
+	const keys = home ? pathActions.find(([pattern]) => pattern.test(uses))?.[1] : undefined;
+	for (const key of keys ?? []) {
+		const value = inputs.get(key);
+		if (typeof value !== 'string') continue;
+		inputs.set(
+			key,
+			value
+				.split('\n')
+				.map((line) => homePath(line, home!))
+				.join('\n')
+		);
 	}
 }
 
@@ -256,5 +280,6 @@ export function transformDockerfile(text: string, file: string) {
 	for (const [pattern, replacement] of dockerRewrites) text = text.replace(pattern, replacement);
 	const stale = staleDockerPath.exec(text);
 	if (stale) throw new Error(`${file}: "${stale[0]}" still names the harper-pro layout; port this step`);
+	if (!text.includes('npm run pro:package')) throw new Error(`${file}: no npm run pro:package; port this step`);
 	return text;
 }

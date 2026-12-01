@@ -19,6 +19,7 @@ import {
 	readFileSync,
 	readdirSync,
 	readlinkSync,
+	renameSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
@@ -128,9 +129,16 @@ function isFile(path: string) {
 	return exists(path) && lstatSync(path).isFile();
 }
 
+const sameMode = (path: string, mode: number) => (lstatSync(path).mode & 0o777) === (mode & 0o777);
+
+function writeInventory(file: string, paths: Set<string>) {
+	writeFileSync(`${file}.tmp`, JSON.stringify([...paths].sort()) + '\n');
+	renameSync(`${file}.tmp`, file);
+}
+
 function writeIfChanged(path: string, content: Buffer | string, mode?: number) {
 	const buffer = typeof content === 'string' ? Buffer.from(content) : content;
-	if (isFile(path) && readFileSync(path).equals(buffer)) return false;
+	if (isFile(path) && (mode === undefined || sameMode(path, mode)) && readFileSync(path).equals(buffer)) return false;
 	mkdirSync(dirname(path), { recursive: true });
 	rmSync(path, { recursive: true, force: true });
 	writeFileSync(path, buffer);
@@ -184,15 +192,23 @@ export function stage(repo = root) {
 	const stageDir = join(repo, STAGE);
 	mkdirSync(stageDir, { recursive: true });
 	const files = inventory(repo);
-	const collisions = files.filter((path) => path.startsWith('pro/core/') || path === 'pro/core');
-	if (collisions.length) throw new Error(`pro/core/ would collide with the staged core: ${collisions.join(', ')}`);
+	const collisions = files.filter(
+		(path) => path.startsWith('pro/core/') || path === 'pro/core' || path === `pro/${INVENTORY}`
+	);
+	if (collisions.length) throw new Error(`these would collide with the stage's own files: ${collisions.join(', ')}`);
 	const inventoryFile = join(stageDir, INVENTORY);
 	const previous: string[] = existsSync(inventoryFile) ? JSON.parse(readFileSync(inventoryFile, 'utf8')) : [];
 	const staged = new Set<string>(['package.json', 'package-lock.json']);
 	for (const path of files) if (path !== 'pro/package.json') staged.add(mergedToPro(path));
 	// Record what this run may write before writing it, so an interrupted run's files are still
-	// removed by the next one if their sources go away.
-	writeFileSync(inventoryFile, JSON.stringify([...new Set([...previous, ...staged])].sort()) + '\n');
+	// removed by the next one if their sources go away; then remove what is no longer staged.
+	writeInventory(inventoryFile, new Set([...previous, ...staged]));
+	let removed = 0;
+	for (const path of previous) {
+		if (staged.has(path)) continue;
+		rmSync(join(stageDir, path), { recursive: true, force: true });
+		removed++;
+	}
 	let written = 0;
 	for (const path of files) {
 		if (path === 'pro/package.json') continue;
@@ -209,10 +225,11 @@ export function stage(repo = root) {
 			if (writeIfChanged(target, relocate(text, path, mergedToPro).text, stat.mode)) written++;
 			continue;
 		}
-		if (isFile(target) && readFileSync(target).equals(readFileSync(source))) continue;
+		if (isFile(target) && sameMode(target, stat.mode) && readFileSync(target).equals(readFileSync(source))) continue;
 		mkdirSync(dirname(target), { recursive: true });
 		rmSync(target, { recursive: true, force: true });
 		copyFileSync(source, target);
+		chmodSync(target, stat.mode);
 		written++;
 	}
 	const rootManifest = JSON.parse(readFileSync(join(repo, 'package.json'), 'utf8'));
@@ -220,13 +237,7 @@ export function stage(repo = root) {
 	const lock = stageLock(JSON.parse(readFileSync(join(repo, 'package-lock.json'), 'utf8')), manifest);
 	if (writeIfChanged(join(stageDir, 'package.json'), JSON.stringify(manifest, null, '\t') + '\n')) written++;
 	if (writeIfChanged(join(stageDir, 'package-lock.json'), JSON.stringify(lock, null, '\t') + '\n')) written++;
-	let removed = 0;
-	for (const path of previous) {
-		if (staged.has(path)) continue;
-		rmSync(join(stageDir, path), { force: true });
-		removed++;
-	}
-	writeFileSync(inventoryFile, JSON.stringify([...staged].sort()) + '\n');
+	writeInventory(inventoryFile, staged);
 	const linked = repo === root && linkNodeModules(stageDir);
 	return { files: staged.size, written, removed, stageDir, linked };
 }

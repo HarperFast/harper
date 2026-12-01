@@ -32,7 +32,7 @@ describe('pro boundary check', () => {
 			'components/notes.ts':
 				"// a registration such as name=@/dist/x.js resolves against PACKAGE_ROOT\nconst a = 'see @/pro/ docs';\n",
 			'security/jsLoader.ts': "const aliases = ['harper', '@harperfast/harper-pro'];\n",
-			'tsconfig.json': '{ "include": ["utility/**/*", "security/**/*"] }\n',
+			'tsconfig.json': '{ "include": ["utility/**/*", "security/**/*", "*.ts"], "exclude": ["pro/**"] }\n',
 			'package.json': '{ "name": "harper", "files": ["utility", "dist"], "workspaces": ["pro"] }\n',
 		});
 		assert.deepStrictEqual(boundaryViolations(repo, files), []);
@@ -53,9 +53,16 @@ describe('pro boundary check', () => {
 			'unitTests/subpath.mjs': "import { x } from '@harperfast/harper-pro/dist/replication/x.js';\n",
 			'components/register.ts': `process.env.HARPER_BUILTIN_COMPONENTS += ',replication=${PRO_ROOT}replication/x.ts';\n`,
 			'components/identifier.ts': `const plugin = { packageIdentifier: '${PRO_ROOT}waf/waf.js' };\n`,
+			'components/spaced.ts': `const list = 'waf = ${PRO_ROOT}waf/waf.js';\n`,
+			'components/template.ts': 'const list = `${name}=' + PRO_ROOT + 'waf/waf.js`;\n',
+			'unitTests/metaResolve.mjs': "const url = import.meta.resolve('../pro/replication/x.js');\n",
+			'unitTests/bareUrl.mjs':
+				"const url = new URL('../pro/README.md', import.meta.url);\nconst other = new URL('pro/README.md', import.meta.url);\n",
+			'build-tools/tsconfig.json': '{ "include": ["../p*/*.ts"] }\n',
 			'tsconfig.json': '{ "include": ["utility/**/*", "pro/replication/**/*"] }\n',
 			'unitTests/tsconfig.json': '{ "include": ["../**/*"] }\n',
-			'package.json': '{ "name": "harper", "imports": { "#pro/*": "./pro/*" }, "files": ["pro"] }\n',
+			'package.json':
+				'{ "name": "harper", "imports": { "#pro/*": "./pro/*" }, "files": ["pro"], "devDependencies": { "@harperfast/harper-pro": "file:pro" } }\n',
 		});
 		const violations = boundaryViolations(repo, files);
 		for (const file of [
@@ -71,6 +78,11 @@ describe('pro boundary check', () => {
 			'unitTests/subpath.mjs',
 			'components/register.ts',
 			'components/identifier.ts',
+			'components/spaced.ts',
+			'components/template.ts',
+			'unitTests/metaResolve.mjs',
+			'unitTests/bareUrl.mjs',
+			'build-tools/tsconfig.json',
 			'tsconfig.json',
 			'unitTests/tsconfig.json',
 		]) {
@@ -81,6 +93,7 @@ describe('pro boundary check', () => {
 		}
 		assert.ok(violations.includes('package.json: imports names ./pro/*'));
 		assert.ok(violations.includes('package.json: files names pro'));
+		assert.ok(violations.includes('package.json: devDependencies names @harperfast/harper-pro'));
 	});
 
 	it('ignores the generated stage and the merge tooling', () => {

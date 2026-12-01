@@ -47,7 +47,7 @@ export function run(command: string, args: string[], cwd: string, options: { inp
 		encoding: 'utf8',
 		maxBuffer: 1 << 30,
 		stdio: ['pipe', 'pipe', options.quiet ? 'pipe' : 'inherit'],
-		shell: process.platform === 'win32' && command === 'npm',
+		shell: process.platform === 'win32' && (command === 'npm' || command === 'npx'),
 	});
 	if (result.status !== 0) {
 		throw new Error(`${command} ${args.join(' ')} failed in ${cwd} (exit ${result.status})\n${result.stderr ?? ''}`);
@@ -77,19 +77,21 @@ const messageRules = [
 	'regex:(?i)(?<![\\w/#.-])(?:GH-|#)(\\d+)\\b==>harper-pro#\\1',
 ];
 
-const workEntries = new Set(['harper', 'harper-pro', 'harper-pro-original', 'message-rules.txt']);
+const MARKER = '.merge-pro-work';
 
 function main() {
 	const filterRepo = filterRepoCommand();
 	if (existsSync(work) && readdirSync(work).length > 0) {
 		if (!values.force) throw new Error(`${work} is not empty; pass --force to replace it`);
-		// --force replaces only a previous run's work directory.
-		const foreign = readdirSync(work).filter((entry) => !workEntries.has(entry));
-		if (foreign.length)
-			throw new Error(`${work} holds ${foreign.join(', ')}, which this script did not create; not removing it`);
+		// --force replaces only a work directory this script created.
+		if (!existsSync(join(work, MARKER))) throw new Error(`${work} was not created by this script; not removing it`);
 		rmSync(work, { recursive: true, force: true });
 	}
 	mkdirSync(work, { recursive: true });
+	writeFileSync(
+		join(work, MARKER),
+		'Created by build-tools/merge-pro/merge-pro.mts; --force may remove this directory.\n'
+	);
 	const harper = join(work, 'harper');
 	const pro = join(work, 'harper-pro');
 

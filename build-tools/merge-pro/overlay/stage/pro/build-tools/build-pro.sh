@@ -6,8 +6,13 @@
 
 set -e
 
-out="${INIT_CWD:-$PWD}"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+out="$(cd "${INIT_CWD:-$PWD}" && pwd)"
+# Only ever write (and clear old archives) inside this checkout.
+case "$out" in
+  "$root" | "$root"/*) ;;
+  *) out="$root" ;;
+esac
 cd "$root"
 
 function use_git {
@@ -91,7 +96,9 @@ node -e '
 	const missing = assets.filter((asset) => !existsSync(join(root, asset)));
 	if (missing.length) throw new Error(`Release archive is missing ${missing.join(", ")}`);
 ' "$bundle/packed"
-mv "$bundle/$packageFile" "$out/$packageFile"
+# Copy beside the destination, then rename, so a partial archive never carries the release name.
+cp "$bundle/$packageFile" "$out/.$packageFile.partial"
+mv "$out/.$packageFile.partial" "$out/$packageFile"
 
 echo -e "\n📦 Built Harper Pro ${version} in ${out}/${packageFile}"
 echo "📦 Run 'npm publish ${packageFile}' to release"

@@ -67,7 +67,7 @@ function literals(text: string, fileName: string) {
 }
 
 // A HARPER_BUILTIN_COMPONENTS entry (`name=@/pro/…`, comma-separated) or a bare package identifier.
-const registration = /^@\/pro\/|(?:^|,)\s*[^=,\s]+=@\/pro\//;
+const registration = /^\s*@\/pro\/|(?:^|,)\s*[^=,\s]*\s*=\s*@\/pro\//;
 
 function scriptViolations(repo: string, file: string, text: string) {
 	const out: string[] = [];
@@ -93,6 +93,14 @@ function scriptViolations(repo: string, file: string, text: string) {
 	return out;
 }
 
+function matchesPro(segment: string) {
+	const pattern = segment
+		.replace(/[.+^${}()|\\]/g, '\\$&')
+		.replace(/\*/g, '[^/]*')
+		.replace(/\?/g, '[^/]');
+	return new RegExp(`^${pattern}$`).test(PRO);
+}
+
 function tsconfigViolations(repo: string, file: string, text: string) {
 	const out: string[] = [];
 	for (const reference of tsconfigReferences(text, file)) {
@@ -106,9 +114,11 @@ function tsconfigViolations(repo: string, file: string, text: string) {
 		const target = posix.normalize(posix.join(posix.dirname(file), reference.text));
 		const glob = target.search(/[*?{[]/);
 		const prefix = glob < 0 ? target : posix.dirname(target.slice(0, glob) + 'x');
-		// A recursive glob whose fixed part sits at or above the repo root (`**/*`) also takes in pro/.
+		// A glob whose fixed part sits at or above the repo root takes in pro/ if it recurses (`**/*`) or its
+		// first segment matches `pro` (`p*/*.ts`).
 		const recursive = glob >= 0 && target.includes('**');
-		if (inPro(prefix) || (recursive && (prefix === '.' || prefix === '..' || prefix.startsWith('../')))) {
+		const atRoot = prefix === '.' || prefix === '..' || prefix.startsWith('../');
+		if (inPro(prefix) || (atRoot && (recursive || matchesPro(target.split('/')[0])))) {
 			out.push(`${where}: ${reference.text} reaches pro/`);
 		}
 	}
