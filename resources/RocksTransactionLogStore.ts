@@ -7,7 +7,7 @@ import {
 import { isReservedForLocalAppend } from './originClosedFloor.ts';
 import { ExtendedIterable } from '@harperfast/extended-iterable';
 import { toBufferKey } from 'ordered-binary';
-import { exportIdMapping, getIdOfRemoteNode, getNodeNameForId } from './nodeIdMapping.ts';
+import { exportIdMapping, getIdOfRemoteNode, getNodeNameForId, getThisNodeId } from './nodeIdMapping.ts';
 import { Decoder, readAuditEntry, ENTRY_DATAVIEW, type AuditRecord, createAuditEntry } from './auditStore.ts';
 import { HAS_STRUCTURE_UPDATE } from './RecordEncoder.ts';
 import {
@@ -116,8 +116,8 @@ export class RocksTransactionLogStore extends EventEmitter {
 		const log =
 			options.nodeId === undefined
 				? this.log
-				: options.nodeId === 0
-					? (this.logById(0) ?? this.log)
+				: options.nodeId === getThisNodeId(this)
+					? (this.logById(options.nodeId) ?? this.log)
 					: this.logForOrigin(options.nodeId, options.viaNodeId !== undefined && options.viaNodeId !== options.nodeId);
 		// An unreserved writer could append below an advertised floor, which nothing can repair.
 		if (log === this.log && !isReservedForLocalAppend(options.transaction))
@@ -204,7 +204,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 	}
 
 	isLocalOrigin(nodeId: number | undefined, relayed = false): boolean {
-		if (nodeId === undefined || nodeId === 0) return true;
+		if (nodeId === undefined || nodeId === getThisNodeId(this)) return true;
 		if (this.logById(nodeId)) return false;
 		if (getNodeNameForId(this, nodeId, true) !== undefined) return false;
 		return !relayed;
@@ -254,7 +254,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 				throw new Error('recordId must be provided');
 			}
 			// this is a request for a transaction log entry by a timestamp
-			const sharedLog = typeof nodeId === 'number' && nodeId !== 0 && !this.logById(nodeId);
+			const sharedLog = typeof nodeId === 'number' && !this.logById(nodeId) && nodeId !== getThisNodeId(this);
 			// decoding builds a new array on each read, so a composite id matches by its stored bytes
 			const recordBytes = typeof recordId === 'object' && recordId !== null ? toBufferKey(recordId) : undefined;
 			for (const entry of this.getRange({
@@ -287,8 +287,8 @@ export class RocksTransactionLogStore extends EventEmitter {
 		throw new Error('Not implemented');
 	}
 	addLogToMaps(logName: string, log: TransactionLog) {
-		// 'local' is always the local node's log, which maps to nodeId 0
-		const nodeId = (logName === 'local' ? 0 : getIdOfRemoteNode(logName, this)) as number;
+		// 'local' is always the local node's log, whatever id this database gives the node
+		const nodeId = (logName === 'local' ? getThisNodeId(this) : getIdOfRemoteNode(logName, this)) as number;
 		if (this.nodeLogs) {
 			this.nodeLogs![nodeId] ??= log;
 		}

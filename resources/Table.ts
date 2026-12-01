@@ -2323,11 +2323,11 @@ function failSubscription(subscription: any, error: any) {
 
 // A write folded into a newer version by out-of-order resequencing is listed in the record's
 // additionalAuditRefs until the next in-order write replaces the record.
-function wasMergedInto(entry: any, txnLogKey: number, nodeId: number | undefined) {
+function wasMergedInto(entry: any, txnLogKey: number, nodeId: number) {
 	return Boolean(
 		entry.metadataFlags & VERSION_REUSED &&
 		entry.additionalAuditRefs?.some(
-			(ref: { version: number; nodeId?: number }) => ref.version === txnLogKey && (ref.nodeId ?? 0) === (nodeId ?? 0)
+			(ref: { version: number; nodeId?: number }) => ref.version === txnLogKey && (ref.nodeId ?? 0) === nodeId
 		)
 	);
 }
@@ -2696,7 +2696,8 @@ export function makeTable(options): TableResourceClass {
 		ownKey: number,
 		write: any,
 		transaction: any,
-		options: any
+		options: any,
+		writerNodeId: number
 	): Array<{ version: number; nodeId: number }> | undefined {
 		if (!isRocksDB || !base) return refs;
 		let previousVersion: number | undefined,
@@ -2728,17 +2729,17 @@ export function makeTable(options): TableResourceClass {
 			head !== undefined && ref.version === head.txnLogKey && (ref.nodeId ?? 0) === (head.nodeId ?? 0);
 		const missed: Array<{ version: number; nodeId: number }> = [];
 		for (const ref of base.additionalAuditRefs ?? []) {
-			if (!isHead(ref) && (!covered || auditRefIndex(covered, ref.version, ref.nodeId) < 0)) missed.push(ref);
+			if (!isHead(ref) && (!covered || auditRefIndex(covered, ref.version, ref.nodeId ?? 0) < 0)) missed.push(ref);
 		}
 		if (missed.length === 0 && !head) return refs;
 		refs ??= [];
-		const ownIndex = auditRefIndex(refs, ownKey, options?.nodeId);
+		const ownIndex = auditRefIndex(refs, ownKey, writerNodeId);
 		if (ownIndex > 0) refs.unshift(refs.splice(ownIndex, 1)[0]);
-		else if (ownIndex < 0) refs.unshift({ version: ownKey, nodeId: options?.nodeId });
-		for (const ref of missed) if (auditRefIndex(refs, ref.version, ref.nodeId) < 0) refs.push(ref);
+		else if (ownIndex < 0) refs.unshift({ version: ownKey, nodeId: writerNodeId });
+		for (const ref of missed) if (auditRefIndex(refs, ref.version, ref.nodeId ?? 0) < 0) refs.push(ref);
 		// last: over budget the encoder drops refs from the front, after the first
 		if (head) {
-			const headIndex = auditRefIndex(refs, head.txnLogKey, head.nodeId);
+			const headIndex = auditRefIndex(refs, head.txnLogKey, head.nodeId ?? 0);
 			if (headIndex !== 0) {
 				if (headIndex > 0) refs.splice(headIndex, 1);
 				refs.push({ version: head.txnLogKey, nodeId: head.nodeId });
@@ -2771,7 +2772,8 @@ export function makeTable(options): TableResourceClass {
 			const identity = transactionIdentity(ref.nodeId, ref.version);
 			if (seen.has(identity)) continue;
 			seen.add(identity);
-			const sharedLog = typeof ref.nodeId === 'number' && ref.nodeId !== 0 && !auditStore.logById(ref.nodeId);
+			const sharedLog =
+				typeof ref.nodeId === 'number' && !auditStore.logById(ref.nodeId) && ref.nodeId !== getThisNodeId(auditStore);
 			const range = auditStore.getRange({
 				start: ref.version,
 				exactStart: true,
@@ -5867,6 +5869,7 @@ export function makeTable(options): TableResourceClass {
 			checkValidId(id);
 			const transaction = txnForContext(this.getContext());
 			assertDerivedIndexAdmission(options, transaction);
+			const writerNodeId = options?.nodeId ?? getThisNodeId(auditStore);
 			const localShardingWrite = residencyPolicy && !transaction.isReplay && !isReplicationApply(transaction);
 			const write: any = {
 				key: id,
@@ -5923,7 +5926,7 @@ export function makeTable(options): TableResourceClass {
 							!committedBy.isReplay &&
 							isRocksDB &&
 							!followsAppliedWrite(write) &&
-							isStubLeftBy(identityBase(write, existingEntry, committedBy), txnLogKey, options?.nodeId)) ||
+							isStubLeftBy(identityBase(write, existingEntry, committedBy), txnLogKey, writerNodeId)) ||
 						(precedesExisting === 0 &&
 							committedBy?.isReplay &&
 							isRocksDB &&
@@ -5933,7 +5936,7 @@ export function makeTable(options): TableResourceClass {
 								existingEntry,
 								committedBy,
 								txnLogKey,
-								options?.nodeId,
+								writerNodeId,
 								txnTime,
 								false,
 								'invalidate'
@@ -6011,16 +6014,17 @@ export function makeTable(options): TableResourceClass {
 								!isCopyApply && isRocksDB && audit
 									? transaction?.isRetry || options?.auditEntry
 										? withRefsMissedByLoggedEntry(
-												txnLogKey !== txnTime ? [{ version: txnLogKey, nodeId: options?.nodeId }] : undefined,
+												txnLogKey !== txnTime ? [{ version: txnLogKey, nodeId: writerNodeId }] : undefined,
 												id,
 												existingEntry,
 												txnLogKey,
 												write,
 												transaction,
-												options
+												options,
+												writerNodeId
 											)
 										: txnLogKey !== txnTime
-											? [{ version: txnLogKey, nodeId: options?.nodeId }]
+											? [{ version: txnLogKey, nodeId: writerNodeId }]
 											: undefined
 									: undefined,
 							receivedIdentityRefs,
@@ -6053,6 +6057,7 @@ export function makeTable(options): TableResourceClass {
 			checkValidId(id);
 			const transaction = txnForContext(this.getContext());
 			assertDerivedIndexAdmission(options, transaction);
+			const writerNodeId = options?.nodeId ?? getThisNodeId(auditStore);
 			const localShardingWrite = residencyPolicy && !transaction.isReplay && !isReplicationApply(transaction);
 			const write: any = {
 				key: id,
@@ -6088,7 +6093,7 @@ export function makeTable(options): TableResourceClass {
 							committedBy?.isReplay &&
 							isRocksDB &&
 							audit &&
-							replayRowHolds(write, existingEntry, committedBy, txnLogKey, options?.nodeId, txnTime))
+							replayRowHolds(write, existingEntry, committedBy, txnLogKey, writerNodeId, txnTime))
 					) {
 						write.skipped = true;
 						return;
@@ -6143,16 +6148,17 @@ export function makeTable(options): TableResourceClass {
 								isRocksDB && audit
 									? transaction?.isRetry || options?.auditEntry
 										? withRefsMissedByLoggedEntry(
-												txnLogKey !== txnTime ? [{ version: txnLogKey, nodeId: options?.nodeId }] : undefined,
+												txnLogKey !== txnTime ? [{ version: txnLogKey, nodeId: writerNodeId }] : undefined,
 												id,
 												existingEntry,
 												txnLogKey,
 												write,
 												transaction,
-												options
+												options,
+												writerNodeId
 											)
 										: txnLogKey !== txnTime
-											? [{ version: txnLogKey, nodeId: options?.nodeId }]
+											? [{ version: txnLogKey, nodeId: writerNodeId }]
 											: undefined
 									: undefined,
 							receivedIdentityRefs: audit ? undefined : existingEntry?.receivedIdentityRefs,
@@ -7099,6 +7105,8 @@ export function makeTable(options): TableResourceClass {
 			this.#evaluateWriteCondition(id, condition, transaction);
 			const replaying = transaction.isReplay === true;
 			assertDerivedIndexAdmission(options, transaction);
+			const thisNodeId = getThisNodeId(auditStore);
+			const writerNodeId = options?.nodeId ?? thisNodeId;
 			const writtenHere = !options?.isNotification && !transaction.sourceApply && !replaying;
 			const localShardingWrite = residencyPolicy && !replaying && !isReplicationApply(transaction);
 			const writerReplicaEligible = Boolean(
@@ -7394,7 +7402,9 @@ export function makeTable(options): TableResourceClass {
 							loadedEntry.version !== existingEntry.version ||
 							((loadedEntry as Entry & { originNode?: string }).originNode
 								? (loadedEntry as Entry & { originNode?: string }).originNode !==
-									(existingEntry.nodeId ? getNodeNameForId(auditStore, existingEntry.nodeId, true) : server.hostname)
+									((existingEntry.nodeId ?? 0) === thisNodeId
+										? server.hostname
+										: getNodeNameForId(auditStore, existingEntry.nodeId ?? 0, true))
 								: loadedEntry.nodeId !== existingEntry.nodeId)
 						)
 							throw new ClientError(
@@ -7483,7 +7493,7 @@ export function makeTable(options): TableResourceClass {
 						const committedRefs = (
 							retry ? identityBase(write, existingEntry, committedBy) : (priorStaged ?? existingEntry)
 						)?.receivedIdentityRefs;
-						if (committedRefs && auditRefIndex(committedRefs, receivedLogKey, options?.nodeId) >= 0) {
+						if (committedRefs && auditRefIndex(committedRefs, receivedLogKey, writerNodeId) >= 0) {
 							write.skipped = true;
 							return writeCommit(false);
 						}
@@ -7538,7 +7548,7 @@ export function makeTable(options): TableResourceClass {
 								existingEntry,
 								committedBy,
 								appendedLogKey,
-								options?.nodeId,
+								writerNodeId,
 								txnTime,
 								fullUpdate && precedesExisting === 0
 							)
@@ -7593,7 +7603,7 @@ export function makeTable(options): TableResourceClass {
 									stagedOwnAuditEntry &&
 									ownMintedKey != null &&
 									refBase?.additionalAuditRefs != null &&
-									auditRefIndex(refBase.additionalAuditRefs, ownMintedKey, options?.nodeId) >= 0;
+									auditRefIndex(refBase.additionalAuditRefs, ownMintedKey, writerNodeId) >= 0;
 							}
 							const isSameOrigin = (ref: { nodeId?: number }) =>
 								precedesExistingVersion(
@@ -7625,7 +7635,7 @@ export function makeTable(options): TableResourceClass {
 									precedesExisting = precedesCommitted;
 								} else if (
 									precedesExisting === 0 &&
-									(existingEntry.nodeId ?? 0) === (options?.nodeId ?? getThisNodeId(auditStore)) &&
+									(existingEntry.nodeId ?? 0) === writerNodeId &&
 									transaction.hasStagedLog
 								) {
 									hasOwnPendingHead = true;
@@ -7654,7 +7664,12 @@ export function makeTable(options): TableResourceClass {
 							dedupVersionCouldBeRetained = (version: number): boolean => {
 								if (!isRocksDB) return true; // LMDB keeps its exact, unbounded lookup (keyed by local audit time)
 								// an unnamed origin's entries sit in `local` under minted keys, never at its received key
-								if (options?.nodeId && auditStore.isLocalOrigin(options.nodeId)) return false;
+								if (
+									options?.nodeId !== undefined &&
+									options.nodeId !== thisNodeId &&
+									auditStore.isLocalOrigin(options.nodeId)
+								)
+									return false;
 								if (!oldestRetainedAuditTimeResolved) {
 									oldestRetainedAuditTimeResolved = true;
 									// Mirror replicationConnection's retention check and the cleanup key basis (`txnLogKey`).
@@ -7832,7 +7847,12 @@ export function makeTable(options): TableResourceClass {
 							const isReDeliveredDuplicate = () => {
 								if (replaying || mayReadOwnOrphan) return false;
 								if (!dedupVersionCouldBeRetained(receivedLogKey)) {
-									if (options?.nodeId && auditStore.isLocalOrigin(options.nodeId)) return false;
+									if (
+										options?.nodeId !== undefined &&
+										options.nodeId !== thisNodeId &&
+										auditStore.isLocalOrigin(options.nodeId)
+									)
+										return false;
 									auditFloor ??= getAuditFloor(auditStore);
 									if (!(receivedLogKey >= auditFloor)) return false; // pre-retention log key — skip the end-of-log scan (best-effort; see above)
 								}
@@ -7862,7 +7882,7 @@ export function makeTable(options): TableResourceClass {
 												isRocksDB &&
 												!replaying &&
 												transaction.hasStagedLog &&
-												(nodeId ?? 0) === (options?.nodeId ?? getThisNodeId(auditStore))));
+												(nodeId ?? 0) === writerNodeId));
 									if (ownPendingEntry) break;
 									const revisitedLogKey = visitedAuditLogKeys?.has(localTime);
 									visitedAuditLogKeys?.add(localTime);
@@ -8117,8 +8137,8 @@ export function makeTable(options): TableResourceClass {
 										// `auditStore.get` (see the `auditRefsToVisit` mapping above and below), and on an
 										// applied write those two clocks differ. An earlier write of this transaction to this key
 										// may already have carried it over.
-										if (auditRefIndex(additionalAuditRefs, appendedLogKey, options?.nodeId) < 0)
-											additionalAuditRefs.push({ version: appendedLogKey, nodeId: options?.nodeId });
+										if (auditRefIndex(additionalAuditRefs, appendedLogKey, writerNodeId) < 0)
+											additionalAuditRefs.push({ version: appendedLogKey, nodeId: writerNodeId });
 										logger.debug?.('Adding additional audit ref for out-of-order write', {
 											txnLogKey: appendedLogKey,
 											nodeId: options?.nodeId,
@@ -8306,8 +8326,8 @@ export function makeTable(options): TableResourceClass {
 							// re-delivery of these ops on. Best-effort, like every other guard here: the encoder bounds
 							// the persisted list, so an identity can age out of it (harper#1148's full-copy convergence
 							// is the backstop).
-							if (auditRefIndex(additionalAuditRefs, appendedLogKey, options?.nodeId) < 0)
-								additionalAuditRefs.push({ version: appendedLogKey, nodeId: options?.nodeId });
+							if (auditRefIndex(additionalAuditRefs, appendedLogKey, writerNodeId) < 0)
+								additionalAuditRefs.push({ version: appendedLogKey, nodeId: writerNodeId });
 						} else if (precedesExisting > 0 || (!isRocksDB && precedesExisting === 0 && followsAppliedWrite(write))) {
 							// Newer than the committed head, or on LMDB tied after an unskipped earlier write: applies in order.
 						} else if (fullUpdate) {
@@ -8341,16 +8361,16 @@ export function makeTable(options): TableResourceClass {
 						receivedIdentityRefs = (priorStaged ?? existingEntry)?.receivedIdentityRefs;
 						if (applyAsReplacement) {
 							const receiptIndex = receivedIdentityRefs
-								? auditRefIndex(receivedIdentityRefs, receivedLogKey, options?.nodeId)
+								? auditRefIndex(receivedIdentityRefs, receivedLogKey, writerNodeId)
 								: -1;
 							receivedIdentityRefs = receiptIndex >= 0 ? [receivedIdentityRefs[receiptIndex]] : undefined;
 						} else if (
 							hasCommutativeOp(incrementalUpdateToApply ?? recordUpdate) &&
-							!(receivedIdentityRefs && auditRefIndex(receivedIdentityRefs, receivedLogKey, options?.nodeId) >= 0)
+							!(receivedIdentityRefs && auditRefIndex(receivedIdentityRefs, receivedLogKey, writerNodeId) >= 0)
 						)
 							receivedIdentityRefs = [
 								...(receivedIdentityRefs ?? []),
-								{ version: receivedLogKey, nodeId: options?.nodeId },
+								{ version: receivedLogKey, nodeId: writerNodeId },
 							];
 					}
 					let recordToStore: any;
@@ -8548,11 +8568,11 @@ export function makeTable(options): TableResourceClass {
 					// write that leaves the record at the existing head's version and node is not its head: its key
 					// stays a branch.
 					if (isRocksDB && audit && !isCopyApply && (appendedLogKey !== txnTime || identityIsNotKey)) {
-						const headIndex = auditRefIndex(additionalAuditRefs, appendedLogKey, options?.nodeId);
+						const headIndex = auditRefIndex(additionalAuditRefs, appendedLogKey, writerNodeId);
 						if (existingEntry?.version > txnTime || precedesExisting < 0) {
-							if (headIndex < 0) additionalAuditRefs.push({ version: appendedLogKey, nodeId: options?.nodeId });
+							if (headIndex < 0) additionalAuditRefs.push({ version: appendedLogKey, nodeId: writerNodeId });
 						} else if (headIndex > 0) additionalAuditRefs.unshift(additionalAuditRefs.splice(headIndex, 1)[0]);
-						else if (headIndex < 0) additionalAuditRefs.unshift({ version: appendedLogKey, nodeId: options?.nodeId });
+						else if (headIndex < 0) additionalAuditRefs.unshift({ version: appendedLogKey, nodeId: writerNodeId });
 					}
 					if (
 						isRocksDB &&
@@ -8570,7 +8590,8 @@ export function makeTable(options): TableResourceClass {
 								appendedLogKey,
 								write,
 								transaction,
-								options
+								options,
+								writerNodeId
 							) ?? additionalAuditRefs;
 					// A write whose received identity is not its key keeps that identity on the record too, so a
 					// re-delivery matches it without a walk that may stop short.
@@ -8579,9 +8600,9 @@ export function makeTable(options): TableResourceClass {
 						audit &&
 						!isCopyApply &&
 						identityIsNotKey &&
-						!(receivedIdentityRefs && auditRefIndex(receivedIdentityRefs, receivedLogKey, options?.nodeId) >= 0)
+						!(receivedIdentityRefs && auditRefIndex(receivedIdentityRefs, receivedLogKey, writerNodeId) >= 0)
 					)
-						(receivedIdentityRefs ??= []).push({ version: receivedLogKey, nodeId: options?.nodeId });
+						(receivedIdentityRefs ??= []).push({ version: receivedLogKey, nodeId: writerNodeId });
 					writeCommit(true);
 					// not before: a throw while staging (residency, indexes) leaves a retry comparing against the baselines
 					if (ownKeys?.length > 0) releaseOwnBaseline(this, recordUpdate, ownKeys);
@@ -8639,7 +8660,9 @@ export function makeTable(options): TableResourceClass {
 								expiresAt,
 								auditExpiresAt,
 								recordVersion: txnTime,
-								recordNodeId: precedesExisting < 0 ? existingEntry?.nodeId : options?.nodeId,
+								// an absent stored id is the holder of 0, which is not this node unless its id is 0
+								recordNodeId:
+									precedesExisting < 0 ? (existingEntry?.nodeId ?? (thisNodeId ? -1 : undefined)) : options?.nodeId,
 								nodeId: options?.nodeId,
 								viaNodeId: options?.viaNodeId,
 								originatingOperation: (context as any)?.originatingOperation,
@@ -8896,6 +8919,7 @@ export function makeTable(options): TableResourceClass {
 			const localShardingWrite = residencyPolicy && !transaction.isReplay && !isReplicationApply(transaction);
 			this.#evaluateWriteCondition(id, condition, transaction);
 			assertDerivedIndexAdmission(options, transaction);
+			const writerNodeId = options?.nodeId ?? getThisNodeId(auditStore);
 			checkValidId(id);
 			const entry = entryBeforeWrite(this.#entry, id, transaction, true);
 			const baseReadTxn = this.#commitBaseTxn(id);
@@ -8953,7 +8977,7 @@ export function makeTable(options): TableResourceClass {
 							!priorStaged &&
 							outranksBoundary(txnTime, options?.nodeId, existingEntry.copiedDeleteBoundary)
 						)
-							rewriteRecordMetadata(id, existingEntry, { version: txnTime, nodeId: options?.nodeId ?? 0 }, transaction);
+							rewriteRecordMetadata(id, existingEntry, { version: txnTime, nodeId: writerNodeId }, transaction);
 						write.skipped = true;
 						return;
 					}
@@ -8962,7 +8986,7 @@ export function makeTable(options): TableResourceClass {
 						committedBy?.isReplay &&
 						isRocksDB &&
 						audit &&
-						replayRowHolds(write, existingEntry, committedBy, txnLogKey, options?.nodeId, txnTime, true, 'delete')
+						replayRowHolds(write, existingEntry, committedBy, txnLogKey, writerNodeId, txnTime, true, 'delete')
 					) {
 						write.skipped = true;
 						return;
@@ -8988,13 +9012,13 @@ export function makeTable(options): TableResourceClass {
 					const stagedRemoval = {
 						value: undefined,
 						localTime: isCopyApply ? txnTime : txnLogKey,
-						nodeId: options?.nodeId,
+						nodeId: writerNodeId,
 						metadataFlags: options?.localOnly ? LOCAL_ONLY : 0,
 						residencySlot,
 					};
 					if (
 						existingRecord == null &&
-						isAuditEntryWrite(removalBefore(write, existingEntry), { txnLogKey, nodeId: options?.nodeId })
+						isAuditEntryWrite(removalBefore(write, existingEntry), { txnLogKey, nodeId: writerNodeId })
 					) {
 						write.stagedEntry = stagedRemoval;
 						write.skipped = true;
@@ -9028,13 +9052,13 @@ export function makeTable(options): TableResourceClass {
 								recordVersion: txnTime,
 								additionalAuditRefs:
 									isRocksDB && audit && !isCopyApply && txnLogKey !== txnTime
-										? [{ version: txnLogKey, nodeId: options?.nodeId }]
+										? [{ version: txnLogKey, nodeId: writerNodeId }]
 										: undefined,
 								localOnly: options?.localOnly,
 								copiedDeleteBoundary:
 									isCopyApply && audit
 										? outranksBoundary(txnTime, options?.nodeId, existingEntry?.copiedDeleteBoundary)
-											? { version: txnTime, nodeId: options?.nodeId ?? 0 }
+											? { version: txnTime, nodeId: writerNodeId }
 											: existingEntry.copiedDeleteBoundary
 										: undefined,
 							},
@@ -11628,6 +11652,7 @@ export function makeTable(options): TableResourceClass {
 			const context = this.getContext();
 			const keyed = id !== null;
 			if (keyed) this.#assertLiveHandle(id, true);
+			const writerNodeId = options?.nodeId ?? getThisNodeId(auditStore);
 			const write: any = {
 				key: id,
 				store: primaryStore,
@@ -11684,7 +11709,7 @@ export function makeTable(options): TableResourceClass {
 						audit &&
 						keyed &&
 						precedes <= 0 &&
-						replayRowHolds(write, existingEntry, committedBy, appendedLogKey, options?.nodeId, txnTime)
+						replayRowHolds(write, existingEntry, committedBy, appendedLogKey, writerNodeId, txnTime)
 					) {
 						write.skipped = true;
 						return;
@@ -11706,11 +11731,11 @@ export function makeTable(options): TableResourceClass {
 										? existingEntry.additionalAuditRefs
 										: [{ version: existingEntry.version, nodeId: existingEntry.nodeId }],
 									appendedLogKey,
-									options?.nodeId
+									writerNodeId
 								)
 							: undefined
 						: appendedLogKey !== txnTime
-							? [{ version: appendedLogKey, nodeId: options?.nodeId }]
+							? [{ version: appendedLogKey, nodeId: writerNodeId }]
 							: undefined;
 					// TODO: Use direct writes in the future (copying binary data is hard because it invalidates the cache)
 					const result = updateRecord(
@@ -11740,7 +11765,16 @@ export function makeTable(options): TableResourceClass {
 							auditLocalOnly: options?.localOnly,
 							additionalAuditRefs:
 								(transaction?.isRetry || options?.auditEntry) && !late
-									? withRefsMissedByLoggedEntry(ownRefs, id, existingEntry, appendedLogKey, write, transaction, options)
+									? withRefsMissedByLoggedEntry(
+											ownRefs,
+											id,
+											existingEntry,
+											appendedLogKey,
+											write,
+											transaction,
+											options,
+											writerNodeId
+										)
 									: ownRefs,
 							receivedIdentityRefs: audit ? undefined : base?.receivedIdentityRefs,
 						},
@@ -13579,7 +13613,7 @@ export function makeTable(options): TableResourceClass {
 			boundaries.set(state.name, { boundary, generation: state.generation! });
 		}
 		// the local log is where a reload marker lies, and a resume reads it from the folded start
-		const localStart = resumeBoundary(boundaries, certified.origins.get(0)?.name);
+		const localStart = resumeBoundary(boundaries, certified.origins.get(getThisNodeId(auditStore))?.name);
 		if (!(localStart > subscription.progressState.unresumableThrough)) return;
 		return boundaries;
 	}
@@ -13675,7 +13709,7 @@ export function makeTable(options): TableResourceClass {
 			if (!entry) return;
 			if (entry.version !== auditRecord.version) {
 				// The newer version's event may have gone out before this write was merged into it.
-				if (!(live && getFullRecord && wasMergedInto(entry, localTime, auditRecord.nodeId))) return;
+				if (!(live && getFullRecord && wasMergedInto(entry, localTime, auditRecord.nodeId ?? 0))) return;
 				version = entry.version;
 			}
 			if (getFullRecord) {
@@ -15381,7 +15415,7 @@ export function makeTable(options): TableResourceClass {
 	 * Whether `entry` is the stub this invalidate already left. Every write of one transaction shares its identity,
 	 * so a sibling's put or delete carries it too; only a stub says the invalidate applied last.
 	 */
-	function isStubLeftBy(entry: Partial<Entry> | undefined, txnLogKey: number, nodeId: number | undefined): boolean {
+	function isStubLeftBy(entry: Partial<Entry> | undefined, txnLogKey: number, nodeId: number): boolean {
 		return Boolean(entry?.metadataFlags & INVALIDATED) && isAuditEntryWrite(entry, { txnLogKey, nodeId });
 	}
 
@@ -15405,7 +15439,7 @@ export function makeTable(options): TableResourceClass {
 		existingEntry: Entry | undefined,
 		committedBy: DatabaseTransaction,
 		txnLogKey: number,
-		nodeId: number | undefined,
+		origin: number,
 		version: number,
 		fillsStub = false,
 		ends?: 'delete' | 'invalidate'
@@ -15414,7 +15448,6 @@ export function makeTable(options): TableResourceClass {
 		if (followsAppliedWrite(write)) return false;
 		const row = identityBase(write, existingEntry, committedBy);
 		if (!row) return false;
-		const origin = nodeId ?? 0;
 		const id = write.key;
 		const recordKey = replayRecordKey(id);
 		if (
@@ -15566,12 +15599,13 @@ export function makeTable(options): TableResourceClass {
 	): any[] | null | undefined {
 		const ownLog = Boolean(auditStore.logById(origin));
 		if (!ownLog && !auditStore.isLocalOrigin(origin)) return;
-		const logId = ownLog ? origin : 0;
+		const thisNodeId = getThisNodeId(auditStore);
+		const logId = ownLog ? origin : thisNodeId;
 		const scan = replayLogScan(committedBy, txnLogKey, logId);
 		if (scan === null) return null;
 		const entries = scan.get(recordKey);
 		// local also holds the entries of origins without a log of their own
-		if (logId !== 0 || !entries || entries.every((entry) => (entry.nodeId ?? 0) === origin)) return entries;
+		if (logId !== thisNodeId || !entries || entries.every((entry) => (entry.nodeId ?? 0) === origin)) return entries;
 		return entries.filter((entry) => (entry.nodeId ?? 0) === origin);
 	}
 
@@ -15699,7 +15733,7 @@ export function makeTable(options): TableResourceClass {
 		nodeId: number | undefined,
 		version: number
 	): boolean {
-		if (txnLogKey === undefined || !nodeId) return false;
+		if (txnLogKey === undefined || nodeId === undefined || nodeId === getThisNodeId(auditStore)) return false;
 		// an unnamed origin's entries sit in `local` under minted keys, never at its received key
 		if (!auditStore.logById(nodeId)) return false;
 		let byOriginKey = loggedMessagesByTransaction.get(applying);
@@ -15807,6 +15841,7 @@ export function makeTable(options): TableResourceClass {
 		target?,
 		lockHeld?: boolean
 	): Promise<Entry> {
+		const thisNodeId = getThisNodeId(auditStore);
 		const metadataFlags = existingEntry?.metadataFlags;
 
 		const existingVersion = existingEntry?.version;
@@ -16095,7 +16130,7 @@ export function makeTable(options): TableResourceClass {
 						metadataFlags: 0,
 						size: 0,
 						localTime: 0,
-						nodeId: 0,
+						nodeId: thisNodeId,
 						residencyId: 0,
 						receivedIdentityRefs: reusedCachedRecord && !audit ? existingIdentityRefs : undefined,
 					} as any;
@@ -16265,7 +16300,9 @@ export function makeTable(options): TableResourceClass {
 									write: sourceWrite,
 									tableToTrack: tableName,
 									additionalAuditRefs:
-										writeAudit && txnLogKey !== recordVersion ? [{ version: txnLogKey, nodeId: 0 }] : undefined,
+										writeAudit && txnLogKey !== recordVersion
+											? [{ version: txnLogKey, nodeId: thisNodeId }]
+											: undefined,
 									receivedIdentityRefs: reusedCachedRecord && !audit ? existingIdentityRefs : undefined,
 								},
 								'put',
@@ -16294,7 +16331,7 @@ export function makeTable(options): TableResourceClass {
 										recordVersion,
 										additionalAuditRefs:
 											audit && hasChanges && txnLogKey !== recordVersion
-												? [{ version: txnLogKey, nodeId: 0 }]
+												? [{ version: txnLogKey, nodeId: thisNodeId }]
 												: undefined,
 									},
 									'delete',
@@ -17219,7 +17256,7 @@ export function makeTable(options): TableResourceClass {
 				replicaDeadline: deadline,
 				residencyId: current.residencyId,
 				residencySlot: current.residencySlot,
-				recordNodeId: current.nodeId,
+				recordNodeId: current.nodeId ?? -1,
 				transaction,
 			};
 			// The replaced row's blobs are released only once the write is known to have committed (the encoder
@@ -17275,7 +17312,12 @@ export function makeTable(options): TableResourceClass {
 	) {
 		if (version !== stub.version || fullWriteHead !== stub.version) return false;
 		if (stub.additionalAuditRefs?.length || stub.receivedIdentityRefs?.length) return false;
-		if (!originNode || originNode !== (stub.nodeId ? getNodeNameForId(auditStore, stub.nodeId, true) : server.hostname))
+		const stubNodeId = stub.nodeId ?? 0;
+		if (
+			!originNode ||
+			originNode !==
+				(stubNodeId === getThisNodeId(auditStore) ? server.hostname : getNodeNameForId(auditStore, stubNodeId, true))
+		)
 			return false;
 		for (const name in indices) {
 			if (primaryStore.encoder.resolvedAttributeNames?.has(name)) continue;
@@ -17372,7 +17414,7 @@ export function makeTable(options): TableResourceClass {
 				expiresAt: entry.expiresAt,
 				replicaDeadline: entry.replicaDeadline,
 				residencyId: entry.residencyId,
-				recordNodeId: entry.nodeId,
+				recordNodeId: entry.nodeId ?? -1,
 				additionalAuditRefs: entry.additionalAuditRefs,
 				receivedIdentityRefs: entry.receivedIdentityRefs,
 				transaction,
@@ -17410,7 +17452,7 @@ export function makeTable(options): TableResourceClass {
 				expiresAt: entry.expiresAt,
 				replicaDeadline,
 				residencyId: entry.residencyId,
-				recordNodeId: entry.nodeId,
+				recordNodeId: entry.nodeId ?? -1,
 				additionalAuditRefs: entry.additionalAuditRefs,
 				receivedIdentityRefs: entry.receivedIdentityRefs,
 				copiedDeleteBoundary,
@@ -17556,7 +17598,7 @@ export function makeTable(options): TableResourceClass {
 			expiresAt: entry.expiresAt,
 			residencyId: entry.residencyId,
 			residencySlot: entry.residencySlot,
-			recordNodeId: entry.nodeId,
+			recordNodeId: entry.nodeId ?? -1,
 			additionalAuditRefs: entry.additionalAuditRefs,
 			transaction,
 		};
@@ -17813,9 +17855,9 @@ function isBranchRef(ref: { version: number; nodeId?: number }, head: { txnLogKe
 	return ref.version !== head.txnLogKey || (ref.nodeId ?? 0) !== (head.nodeId ?? 0);
 }
 
-function auditRefIndex(refs: Array<{ version?: number; nodeId?: number }>, version: number, nodeId?: number): number {
+function auditRefIndex(refs: Array<{ version?: number; nodeId?: number }>, version: number, nodeId: number): number {
 	for (let index = 0; index < refs.length; index++) {
-		if (refs[index].version === version && (refs[index].nodeId ?? 0) === (nodeId ?? 0)) return index;
+		if (refs[index].version === version && (refs[index].nodeId ?? 0) === nodeId) return index;
 	}
 	return -1;
 }
@@ -17823,9 +17865,9 @@ function auditRefIndex(refs: Array<{ version?: number; nodeId?: number }>, versi
 function withAuditRef(
 	refs: Array<{ version: number; nodeId: number }> | undefined,
 	version: number,
-	nodeId: number | undefined
+	nodeId: number
 ): Array<{ version: number; nodeId: number }> {
-	const result = refs ? refs.filter((ref) => ref.version !== version || (ref.nodeId ?? 0) !== (nodeId ?? 0)) : [];
+	const result = refs ? refs.filter((ref) => ref.version !== version || (ref.nodeId ?? 0) !== nodeId) : [];
 	result.push({ version, nodeId });
 	return result;
 }

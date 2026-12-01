@@ -12,7 +12,7 @@ import { randomBytes } from 'node:crypto';
 import { AsyncResource } from 'node:async_hooks';
 import { IterableEventQueue } from '../resources/IterableEventQueue.ts';
 import { auditRetention, getDatabaseGeneration, isResumablePosition } from '../resources/auditStore.ts';
-import { exportIdMapping, getNodeNameForId } from '../resources/nodeIdMapping.ts';
+import { exportIdMapping, getNodeNameForId, getThisNodeId } from '../resources/nodeIdMapping.ts';
 import { getThisNodeName } from './nodeName.ts';
 import { ClientError, ServerError } from '../utility/errors/hdbError.ts';
 import { isLocalPrincipal, localPrincipal, type UserProvenance } from '../security/user.ts';
@@ -1356,9 +1356,9 @@ function auditStoreOf(topic: string): any {
 
 function originNameOf(topic: string, origin: number | undefined): string | undefined {
 	if (origin === undefined) return;
-	if (origin === 0) return getThisNodeName();
 	const auditStore = auditStoreOf(topic);
-	return auditStore ? getNodeNameForId(auditStore, origin, true) : undefined;
+	if (!auditStore) return;
+	return origin === getThisNodeId(auditStore) ? getThisNodeName() : getNodeNameForId(auditStore, origin, true);
 }
 
 /**
@@ -2126,11 +2126,10 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 			if (!(holds.get(origin) <= key)) holds.set(origin, key);
 		}
 		if (state.resend?.size) {
-			const thisNodeName = getThisNodeName();
 			const nameToId = exportIdMapping(auditStoreOf(state.entry.topic)) ?? {};
 			for (const delivery of state.resend.values()) {
 				const name = delivery[4];
-				const origin = name === undefined ? undefined : name === thisNodeName ? 0 : nameToId[name];
+				const origin = name === undefined ? undefined : nameToId[name];
 				if (typeof origin !== 'number') return;
 				if (!(holds.get(origin) <= delivery[0])) holds.set(origin, delivery[0]);
 			}

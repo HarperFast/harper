@@ -5,7 +5,7 @@ import { ClientError, ResumeHistoryUnavailableError } from '../utility/errors/hd
 import { getAuditResumeFloor, getDatabaseGeneration } from './auditStore.ts';
 import { commitTrackedRocksTransaction } from './DatabaseTransaction.ts';
 import { RecordObject } from './RecordEncoder.ts';
-import { getNodeNameForId } from './nodeIdMapping.ts';
+import { getNodeNameForId, getThisNodeId } from './nodeIdMapping.ts';
 import { getOriginClosedFloor, isValidFloor, originFloorsDurable } from './originClosedFloor.ts';
 
 /**
@@ -247,8 +247,9 @@ function readOriginStates(auditStore: any, dbisDb: any): Map<number, OriginState
 	const states = new Map<number, OriginState>();
 	const entries = new Map<number, { node: any; routeId: number }[]>();
 	const generation = getDatabaseGeneration(auditStore)?.id;
+	const thisNodeId = getThisNodeId(auditStore);
 	const own: OriginState = {
-		nodeId: 0,
+		nodeId: thisNodeId,
 		name: getThisNodeName(),
 		generation,
 		certifiedFrom: 0,
@@ -257,10 +258,10 @@ function readOriginStates(auditStore: any, dbisDb: any): Map<number, OriginState
 	// the own floor certifies only when it was on disk before it was published (`syncWal`)
 	const published = originFloorsDurable(auditStore.rootStore) ? getOriginClosedFloor(auditStore.rootStore) : undefined;
 	if (published) own.floor = published.floor;
-	states.set(0, own);
+	states.set(thisNodeId, own);
 	const copyBounds = readCopyBounds(dbisDb);
 	// a copy can restore this node's own lost rows too, which its own log then lacks
-	const ownBound = copyBounds.get(0);
+	const ownBound = copyBounds.get(thisNodeId);
 	if (ownBound !== undefined) own.certifiedFrom = positionAfter(ownBound);
 	const routeCertifies = (node: any) =>
 		isValidFloor(node.closedFloor) &&
@@ -277,7 +278,7 @@ function readOriginStates(auditStore: any, dbisDb: any): Map<number, OriginState
 		const routeId = key?.[1];
 		if (!Array.isArray(nodes) || typeof routeId !== 'number') continue;
 		for (const node of nodes) {
-			if (!node || typeof node.id !== 'number' || node.id === 0) continue;
+			if (!node || typeof node.id !== 'number' || node.id === thisNodeId) continue;
 			let originEntries = entries.get(node.id);
 			if (!originEntries) {
 				const name = getNodeNameForId(auditStore, node.id, true);
@@ -580,7 +581,7 @@ function retainsBeginning(auditStore: any, state: OriginState): boolean {
 	// to have begun at the origin's first entry; a revoked or floorless origin cannot be shown whole
 	if (!qualifies(state) || state.certifiedFrom !== 0) return false;
 	// read, never useLog: that would create the log
-	const log = auditStore.logByName?.get(state.nodeId === 0 ? 'local' : state.name);
+	const log = auditStore.logByName?.get(state.nodeId === getThisNodeId(auditStore) ? 'local' : state.name);
 	if (!log) return true; // no log yet: nothing of the origin has arrived, so nothing is behind
 	try {
 		const stats = log.getStats();
@@ -603,7 +604,8 @@ export function admitCheckpoint(
 	{ checkRetention = true } = {}
 ): ResumePlan {
 	const states = readOriginStates(auditStore, dbisDb);
-	if (typeof states.get(0)?.generation !== 'string') {
+	const thisNodeId = getThisNodeId(auditStore);
+	if (typeof states.get(thisNodeId)?.generation !== 'string') {
 		throw new ClientError('This database has no readable generation; resubscribe to resynchronize', 409);
 	}
 	// an origin with no generation is no membership candidate, so a token issued before it was known would match
@@ -632,7 +634,7 @@ export function admitCheckpoint(
 	const resumeFloor = getAuditResumeFloor(auditStore);
 	const startByLog = new Map<string, number>();
 	const boundaries = new Map<string, MemberBoundary>();
-	const logName = (state: OriginState) => (state.nodeId === 0 ? 'local' : state.name);
+	const logName = (state: OriginState) => (state.nodeId === thisNodeId ? 'local' : state.name);
 	for (const [name, boundary] of membership.members) {
 		const state = byName.get(name)!;
 		if (boundary === 0) {
@@ -656,12 +658,12 @@ export function admitCheckpoint(
 				`Origin ${name} may have written below its certified floor; resubscribe to resynchronize`
 			);
 		}
-		if (state.nodeId === 0 && !(state.certifiedFrom! <= boundary)) {
+		if (state.nodeId === thisNodeId && !(state.certifiedFrom! <= boundary)) {
 			throw new ResumeHistoryUnavailableError(
 				`A copy restored rows of this node's own origin above the checkpoint boundary; resubscribe to resynchronize`
 			);
 		}
-		if (state.nodeId !== 0 && !(qualifies(state) && state.certifiedFrom <= boundary)) {
+		if (state.nodeId !== thisNodeId && !(qualifies(state) && state.certifiedFrom <= boundary)) {
 			throw new ResumeHistoryUnavailableError(
 				`This node holds no complete route for origin ${name} from the checkpoint boundary; resubscribe to resynchronize`
 			);

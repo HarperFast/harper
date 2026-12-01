@@ -7,28 +7,47 @@ import { pack, unpack } from 'msgpackr';
 import type { Database } from 'lmdb';
 import { server } from '../server/Server.ts';
 import { commitAuditMetadata } from './auditStore.ts';
+import { COPIED_DELETE_REF } from './RecordEncoder.ts';
 
 const REMOTE_NODE_IDS = Symbol.for('remote-ids');
+/**
+ * The id this database stores for its own node. Absent means 0, which every database that never set one
+ * uses. A number the row encoder cannot hold must fail the open: a silent 0 would relabel every row.
+ */
+function ownNodeIdOf(record: any): number {
+	const ownNodeId = record.ownNodeId ?? 0;
+	// ids share the encoder's 4-byte word with its reserved ref bits
+	const maxNodeId = COPIED_DELETE_REF - 1;
+	if (!Number.isSafeInteger(ownNodeId) || ownNodeId < 0 || ownNodeId > maxNodeId)
+		throw new Error(`The stored own node id ${ownNodeId} is not an integer from 0 to ${maxNodeId}`);
+	return ownNodeId;
+}
 function getIdMappingRecord(auditStore) {
 	const stored = auditStore.getBinary(REMOTE_NODE_IDS);
 	const idMappingRecord = (stored ? unpack(stored) : null) ?? { remoteNameToId: {} };
-	// this is the default mapping for the local node (id of 0 is used for local)
 	idMappingRecord.nodeName = getThisNodeName();
-	if (idMappingRecord.remoteNameToId[idMappingRecord.nodeName] === 0) return idMappingRecord;
-	// Take over the local id inside the mapping transaction: a plain write here would erase another worker's
-	// mint. A previous host name holding id 0 moves to a new id, whose sequence cursor starts from our last one.
+	const ownNodeId = ownNodeIdOf(idMappingRecord);
+	idMappingRecord.ownNodeId = ownNodeId;
+	if (idMappingRecord.remoteNameToId[idMappingRecord.nodeName] === ownNodeId) return idMappingRecord;
+	// Take over the own id inside the mapping transaction: a plain write here would erase another worker's
+	// mint. A previous host name holding it moves to a new id, whose sequence cursor starts from our last one.
 	let reassignedId: number | undefined;
-	idMappingRecord.remoteNameToId = updateIdMapping(auditStore, (nameToId) => {
+	idMappingRecord.remoteNameToId = updateIdMapping(auditStore, (nameToId, storedOwnNodeId) => {
 		const nodeName = getThisNodeName();
 		reassignedId = undefined;
-		if (nameToId[nodeName] === 0) return false;
+		if (nameToId[nodeName] === storedOwnNodeId) return false;
+		// Only a stored own id came from another database's numbering, where this name's id is a different node's.
+		if (storedOwnNodeId !== 0 && nameToId[nodeName] !== undefined)
+			throw new Error(
+				`Node name ${nodeName} is mapped to node id ${nameToId[nodeName]}, not this database's own node id ${storedOwnNodeId}`
+			);
 		for (const name in nameToId) {
-			if (nameToId[name] === 0) {
+			if (nameToId[name] === storedOwnNodeId) {
 				reassignedId = nextNodeId(nameToId);
 				nameToId[name] = reassignedId;
 			}
 		}
-		nameToId[nodeName] = 0;
+		nameToId[nodeName] = storedOwnNodeId;
 		return true;
 	});
 	if (reassignedId !== undefined) {
@@ -62,7 +81,7 @@ function nextNodeId(nameToId: Record<string, number>): number {
  * One read-modify-write of the mapping under a store transaction, so two workers minting at once cannot
  * hand one id to two names or drop each other's additions. Returns the mapping as committed.
  */
-function updateIdMapping(auditStore: any, mutate: (nameToId: Record<string, number>) => boolean) {
+function updateIdMapping(auditStore: any, mutate: (nameToId: Record<string, number>, ownNodeId: number) => boolean) {
 	let record: any;
 	commitAuditMetadata(
 		auditStore,
@@ -70,7 +89,7 @@ function updateIdMapping(auditStore: any, mutate: (nameToId: Record<string, numb
 			const stored = read(REMOTE_NODE_IDS);
 			record = (stored ? unpack(stored) : null) ?? { remoteNameToId: {} };
 			record.nodeName = getThisNodeName();
-			return mutate(record.remoteNameToId) ? [[REMOTE_NODE_IDS, pack(record)]] : undefined;
+			return mutate(record.remoteNameToId, ownNodeIdOf(record)) ? [[REMOTE_NODE_IDS, pack(record)]] : undefined;
 		},
 		'node id mapping'
 	);
@@ -134,13 +153,16 @@ export function lastTimeInAuditStore(auditStore: Database) {
 	}
 }
 const THIS_NODE_ID_CONFIRM_MS = 1000;
-const confirmedThisNode = new WeakMap<object, { name: string; confirmedAt: number }>();
+const confirmedThisNode = new WeakMap<object, { name: string; id: number; confirmedAt: number }>();
+/** This node's short id in this database: the stored own id, 0 unless an activated database says otherwise. */
 export function getThisNodeId(auditStore: any) {
 	const name = server.hostname;
 	const confirmed = confirmedThisNode.get(auditStore);
-	if (confirmed?.name === name && performance.now() - confirmed.confirmedAt < THIS_NODE_ID_CONFIRM_MS) return 0;
-	const id = exportIdMapping(auditStore)?.[name];
-	if (id === 0) confirmedThisNode.set(auditStore, { name, confirmedAt: performance.now() });
+	if (confirmed?.name === name && performance.now() - confirmed.confirmedAt < THIS_NODE_ID_CONFIRM_MS)
+		return confirmed.id;
+	const record = getIdMappingRecord(auditStore);
+	const id = record.remoteNameToId?.[name];
+	if (id === record.ownNodeId) confirmedThisNode.set(auditStore, { name, id, confirmedAt: performance.now() });
 	return id;
 }
 
