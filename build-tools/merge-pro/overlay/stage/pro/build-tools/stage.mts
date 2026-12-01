@@ -66,7 +66,12 @@ export function inventory(repo = root): string[] {
 		};
 		walk('');
 	}
-	return files.filter((path) => !path.startsWith(`${STAGE}/`) && exists(join(repo, path))).sort();
+	// A tracked path can be a directory on disk (replaced but not yet staged in git); skip it.
+	return files
+		.filter(
+			(path) => !path.startsWith(`${STAGE}/`) && exists(join(repo, path)) && !lstatSync(join(repo, path)).isDirectory()
+		)
+		.sort();
 }
 
 function exists(path: string) {
@@ -198,7 +203,8 @@ function linkNodeModules(stage: string) {
 	if (exists(bin) && lstatSync(bin).isSymbolicLink()) rmSync(bin);
 	mkdirSync(bin, { recursive: true });
 	const rootBin = join(rootModules, '.bin');
-	const unstaged = [join(root, 'pro') + sep, join(rootModules, 'harper') + sep, root + sep + 'dist' + sep];
+	const real = realpathSync(root);
+	const unstaged = [join(real, 'pro') + sep, join(real, 'dist') + sep];
 	const bins = new Set<string>();
 	for (const entry of existsSync(rootBin) ? readdirSync(rootBin) : []) {
 		let target: string;
@@ -209,7 +215,9 @@ function linkNodeModules(stage: string) {
 		}
 		if (unstaged.some((prefix) => target.startsWith(prefix))) continue;
 		bins.add(entry);
-		linkTo(join(rootBin, entry), join(bin, entry));
+		// Windows shims are files, which a junction cannot point at.
+		if (process.platform === 'win32') copyFileSync(join(rootBin, entry), join(bin, entry));
+		else linkTo(join(rootBin, entry), join(bin, entry));
 	}
 	for (const entry of readdirSync(bin)) if (!bins.has(entry)) rmSync(join(bin, entry), { force: true });
 	return true;

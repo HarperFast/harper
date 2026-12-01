@@ -2,7 +2,7 @@
 // Builds a branch of HarperFast/harper with HarperFast/harper-pro merged under pro/, from fresh clones
 // of both repos at one branch name. Usage and what each commit does: build-tools/merge-pro/README.md.
 import { execFileSync, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -84,14 +84,14 @@ function main() {
 	if (existsSync(work) && readdirSync(work).length > 0) {
 		if (!values.force) throw new Error(`${work} is not empty; pass --force to replace it`);
 		// --force replaces only a work directory this script created.
-		if (!existsSync(join(work, MARKER))) throw new Error(`${work} was not created by this script; not removing it`);
+		const marker = join(work, MARKER);
+		if (!existsSync(marker) || readFileSync(marker, 'utf8').trim() !== work) {
+			throw new Error(`${work} was not created by this script; not removing it`);
+		}
 		rmSync(work, { recursive: true, force: true });
 	}
 	mkdirSync(work, { recursive: true });
-	writeFileSync(
-		join(work, MARKER),
-		'Created by build-tools/merge-pro/merge-pro.mts; --force may remove this directory.\n'
-	);
+	writeFileSync(join(work, MARKER), `${work}\n`);
 	const harper = join(work, 'harper');
 	const pro = join(work, 'harper-pro');
 

@@ -20,6 +20,10 @@ export const droppedWorkflows: Record<string, string> = {
 
 /** Triggers removed from a moved workflow, so it cannot race harper's own workflow for the same event. */
 const removedTriggers: Record<string, { trigger: string; why: string }> = {
+	'publish-docker.yaml': {
+		trigger: 'release',
+		why: 'a harper release would build and push harper-pro images; it runs on workflow_dispatch until the cutover settles one release flow',
+	},
 	'publish-npm.yaml': {
 		trigger: 'release',
 		why: 'a harper release would start a harper-pro publish with no pro archive attached; it runs on workflow_dispatch until the cutover settles one release flow that attaches both archives',
@@ -85,7 +89,7 @@ const installSideLine = /^\s*(#|$|set |echo |mkdir |cd )/;
 /** An install step must only install: anything else it runs would run at the root, before staging. */
 function checkInstallStep(run: string, where: string) {
 	for (const line of run.split('\n')) {
-		if (installSideLine.test(line) || installCommand.test(line)) continue;
+		if (installSideLine.test(line) || (installCommand.test(line) && !/&&|\|\||;|\|/.test(line))) continue;
 		throw new Error(`${where}: an install step also runs "${line.trim()}"; port this step`);
 	}
 }

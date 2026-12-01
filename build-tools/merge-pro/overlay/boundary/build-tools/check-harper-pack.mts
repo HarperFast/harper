@@ -35,7 +35,7 @@ export function packFiles(repo: string) {
 }
 
 /** Every file under an extracted package directory, as package-relative POSIX paths. */
-export function packedFiles(directory: string) {
+function packedFiles(directory: string) {
 	return readdirSync(directory, { recursive: true, withFileTypes: true })
 		.filter((entry) => !entry.isDirectory())
 		.map((entry) => relative(directory, resolve(entry.parentPath, entry.name)).split('\\').join('/'));
@@ -45,6 +45,8 @@ if (resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
 	const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 	// --packed <dir>: judge an extracted release archive (build.sh) rather than a dry run of the checkout.
 	const packed = process.argv[2] === '--packed' ? process.argv[3] : undefined;
+	if (process.argv[2] === '--packed' && !packed)
+		throw new Error('Usage: check-harper-pack.mts [--packed <extracted package dir>]');
 	const files = packed ? packedFiles(packed) : packFiles(repo);
 	const found = forbiddenPackFiles(files);
 	if (found.length) {

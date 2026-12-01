@@ -32,7 +32,7 @@ describe('pro boundary check', () => {
 			'components/notes.ts':
 				"// a registration such as name=@/dist/x.js resolves against PACKAGE_ROOT\nconst a = 'see @/pro/ docs';\n",
 			'security/jsLoader.ts': "const aliases = ['harper', '@harperfast/harper-pro'];\n",
-			'tsconfig.json': '{ "include": ["utility/**/*", "security/**/*", "*.ts"], "exclude": ["pro/**"] }\n',
+			'tsconfig.json': '{ "include": ["utility/**/*", "security/**/*", "*.ts", "[foo/*.ts"], "exclude": ["pro/**"] }\n',
 			'package.json': '{ "name": "harper", "files": ["utility", "dist"], "workspaces": ["pro"] }\n',
 		});
 		assert.deepStrictEqual(boundaryViolations(repo, files), []);
@@ -54,6 +54,7 @@ describe('pro boundary check', () => {
 			'components/register.ts': `process.env.HARPER_BUILTIN_COMPONENTS += ',replication=${PRO_ROOT}replication/x.ts';\n`,
 			'components/identifier.ts': `const plugin = { packageIdentifier: '${PRO_ROOT}waf/waf.js' };\n`,
 			'components/spaced.ts': `const list = 'waf = ${PRO_ROOT}waf/waf.js';\n`,
+			'components/dotted.ts': "const list = 'waf=" + '@' + "/./pro/waf/waf.js';\n",
 			'components/template.ts': 'const list = `${name}=' + PRO_ROOT + 'waf/waf.js`;\n',
 			'unitTests/metaResolve.mjs': "const url = import.meta.resolve('../pro/replication/x.js');\n",
 			'unitTests/bareUrl.mjs':
@@ -79,6 +80,7 @@ describe('pro boundary check', () => {
 			'components/register.ts',
 			'components/identifier.ts',
 			'components/spaced.ts',
+			'components/dotted.ts',
 			'components/template.ts',
 			'unitTests/metaResolve.mjs',
 			'unitTests/bareUrl.mjs',

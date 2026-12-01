@@ -66,8 +66,11 @@ function literals(text: string, fileName: string) {
 	return found;
 }
 
-// A HARPER_BUILTIN_COMPONENTS entry (`name=@/pro/…`, comma-separated) or a bare package identifier.
-const registration = /^\s*@\/pro\/|(?:^|,)\s*[^=,\s]*\s*=\s*@\/pro\//;
+// A HARPER_BUILTIN_COMPONENTS entry (`name=@/…`, comma-separated) or a bare package identifier; the
+// loader joins the part after `@` to PACKAGE_ROOT, so `@/./pro/x` is pro too.
+const registrations = /(?:^|,|=)\s*@(\/[^,\s]*)/g;
+const registersPro = (text: string) =>
+	[...text.matchAll(registrations)].some((match) => inPro(posix.normalize(match[1]).replace(/^\/+/, '')));
 
 function scriptViolations(repo: string, file: string, text: string) {
 	const out: string[] = [];
@@ -86,7 +89,7 @@ function scriptViolations(repo: string, file: string, text: string) {
 		if (target !== undefined && inPro(target)) out.push(`${where}: ${reference.text} resolves to ${target}`);
 	}
 	for (const literal of literals(text, file)) {
-		if (registration.test(literal.text)) {
+		if (registersPro(literal.text)) {
 			out.push(`${file}:${lineOf(text, literal.start)}: registers a built-in component from pro/ (${literal.text})`);
 		}
 	}
@@ -95,7 +98,7 @@ function scriptViolations(repo: string, file: string, text: string) {
 
 function matchesPro(segment: string) {
 	const pattern = segment
-		.replace(/[.+^${}()|\\]/g, '\\$&')
+		.replace(/[.+^${}()|[\]\\]/g, '\\$&')
 		.replace(/\*/g, '[^/]*')
 		.replace(/\?/g, '[^/]');
 	return new RegExp(`^${pattern}$`).test(PRO);
