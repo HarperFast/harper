@@ -441,7 +441,7 @@ const inPlaceBuild: Step = {
 			harper,
 			'pro/bin/harper.js',
 			"import { parseArgs } from 'node:util';",
-			"// pro ships its own configuration template: the built-in components' keys and their defaults.\nprocess.env.HARPER_DEFAULT_CONFIG_FILE ??= '@/pro/static/defaultConfig.yaml';\n\nimport { parseArgs } from 'node:util';"
+			"// pro ships its own configuration template: the built-in components' keys and their defaults.\nprocess.env.HARPER_DEFAULT_CONFIG_FILE ||= '@/pro/static/defaultConfig.yaml';\n\nimport { parseArgs } from 'node:util';"
 		);
 
 		// The bundler copies each bundled package through the package directory's node_modules link.

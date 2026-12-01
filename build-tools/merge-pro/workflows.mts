@@ -142,6 +142,10 @@ function transformJob(id: string, job: YAMLMap, doc: Document, paths: Paths) {
 	if (typeof name === 'string') job.set('name', `Pro ${name}`);
 	else job.items.unshift(doc.createPair('name', `Pro ${id}`));
 	mapScalars(job.get('env', true), (value) => mapCommand(value, paths.proEntries, paths.proScripts));
+	// Matrix rows name test files that steps pass to pro's runners.
+	mapScalars(job.getIn(['strategy', 'matrix'], true), (value) =>
+		/^[\w.-]+(\/[\w.@-]+)+$/.test(value) ? mapPath(value, paths.proEntries) : value
+	);
 	const steps = job.get('steps') as YAMLSeq<YAMLMap> | undefined;
 	if (steps && isSeq(steps)) for (const step of steps.items) transformStep(step, paths);
 	if (steps && isSeq(steps)) deriveProLock(id, job, doc);
