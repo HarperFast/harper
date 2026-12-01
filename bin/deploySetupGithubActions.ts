@@ -886,19 +886,21 @@ const exactKey = (mapping: unknown, name: string) =>
 	mapping && typeof mapping === 'object' && Object.hasOwn(mapping, name) ? name : undefined;
 
 const literallyFalse = (entry: any) => /^false$/i.test(withoutEnclosingParentheses(jobCondition(entry)));
+// A composite action, so it has no pre hook to run before the job's steps.
 const isDeployAction = (step: any) =>
 	typeof step?.uses === 'string' && /^HarperFast\/deploy-action@/i.test(step.uses.trim());
 
 /**
  * Whether a step of the workflow runs HarperFast/deploy-action with the variable, unchanged, as its `target`: the
- * whole input is one expression naming it, or naming an `env` entry of the step, job or workflow that is. A target
- * computed from it, such as with `format()`, is the workflow's to get right, and a job or step whose condition is
- * literally false never runs. Undefined when the answer turns on whether the runner reads env names ignoring case and
- * `runs-on` does not say, or on a job or workflow env entry that a step or action before it could rewrite.
+ * whole input is one expression naming it, or naming an `env` entry of the step, job or workflow that is. A job or
+ * step whose condition is literally false never runs. Undefined when the file cannot settle it: a target computed from
+ * the variable, such as with `format()`; the runner's OS deciding the env name's case; or an inherited env entry that
+ * something running first could write through GITHUB_ENV.
  */
 export function passesTargetToDeployAction(content: string, name: string): boolean | undefined {
 	const { workflow } = parseWorkflow(content);
 	const variable = new RegExp(String.raw`^\s*vars\s*(?:\.\s*${name}|\[\s*(['"])${name}\1\s*\])\s*$`, 'i');
+	const mentionsVariable = new RegExp(String.raw`\$\{\{(?:(?!\}\})[\s\S])*?\b${name}\b`, 'i');
 	const envEntry = /^\s*env\s*(?:\.\s*([A-Za-z_][\w-]*)|\[\s*(['"])([^'"]+)\2\s*\])\s*$/i;
 	const passes = (
 		value: unknown,
@@ -909,12 +911,13 @@ export function passesTargetToDeployAction(content: string, name: string): boole
 		ownScope = true
 	): boolean | undefined => {
 		const whole = typeof value === 'string' ? /^\s*\$\{\{([\s\S]*?)\}\}\s*$/.exec(value)?.[1] : undefined;
-		if (whole === undefined) return false;
+		if (whole === undefined) return typeof value === 'string' && mentionsVariable.test(value) ? undefined : false;
 		const expression = withoutEnclosingParentheses(whole);
 		if (variable.test(expression)) return true;
 		const entry = envEntry.exec(expression);
 		const entryName = entry?.[1] ?? entry?.[3];
-		if (!entryName || depth >= 3) return false;
+		if (!entryName) return mentionsVariable.test(value as string) ? undefined : false;
+		if (depth >= 3) return false;
 		// An entry reads the environment it inherits: a step's from its job's and the workflow's, and so on out.
 		for (const [index, env] of scopes.entries()) {
 			const key = keyOf(env, entryName);
@@ -923,16 +926,19 @@ export function passesTargetToDeployAction(content: string, name: string): boole
 			if ((index > 0 || !ownScope) && !inheritedHolds) return undefined;
 			return passes(env[key], scopes.slice(index + 1), depth + 1, keyOf, inheritedHolds, false);
 		}
-		return false;
+		// Something running first could write the entry through GITHUB_ENV.
+		return inheritedHolds ? false : undefined;
 	};
 	let verdict: boolean | undefined = false;
 	const jobs = workflow?.jobs && typeof workflow.jobs === 'object' ? Object.values(workflow.jobs) : [];
 	for (const job of jobs as any[]) {
 		if (!Array.isArray(job?.steps) || literallyFalse(job)) continue;
-		// Another action's pre hook runs before every step, so what a step inherits holds only for the first step of a
-		// job with no other action.
-		const otherAction = job.steps.some((step: any) => typeof step?.uses === 'string' && !isDeployAction(step));
 		const ignoreCase = envNamesIgnoreCase(job);
+		// What a step inherits holds for the first step that runs: on a GitHub-hosted runner, which runs no job-start hook,
+		// in a job with no other action, whose pre hook would run before it.
+		const settled =
+			ignoreCase !== undefined &&
+			!job.steps.some((step: any) => typeof step?.uses === 'string' && !isDeployAction(step));
 		const readings = ignoreCase === undefined ? [exactKey, keyNamed] : [ignoreCase ? keyNamed : exactKey];
 		const results = new Set(
 			readings.map((keyOf) => {
@@ -943,7 +949,7 @@ export function passesTargetToDeployAction(content: string, name: string): boole
 								[step.env, job.env, workflow?.env],
 								0,
 								keyOf,
-								index === 0 && !otherAction
+								settled && job.steps.slice(0, index).every(literallyFalse)
 							)
 						: false
 				);
@@ -1152,7 +1158,7 @@ export async function setupGithubActions(req: any, transport: any, component: st
 		throw cliError(`Trust policy "${names.policy}" did not verify: ${verifyProblems.join('; ')}.`);
 	}
 
-	console.log(chalk.green(`\n✓ ${fullName} can deploy ${component} to ${audience} from GitHub Actions.`));
+	console.log(chalk.green(`\n✓ The cluster is set up for GitHub Actions deploys of ${component} from ${fullName}.`));
 	console.log(
 		chalk.gray(
 			`  ${created.length > 0 ? `Created ${created.join(', ')}.` : 'Everything already matched; nothing was changed.'}\n` +
@@ -1169,4 +1175,5 @@ export async function setupGithubActions(req: any, transport: any, component: st
 	);
 
 	setupGithubVariable(fullName, TARGET_VARIABLE, audience, deployAction);
+	console.log(chalk.green(`✓ ${fullName} can deploy ${component} to ${audience} from GitHub Actions.`));
 }
