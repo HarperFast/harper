@@ -1,14 +1,13 @@
 import assert from 'node:assert';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { bundlePlan } from '../../../build-tools/bundleDependencies.ts';
+import { lock as proLock, manifest as proManifest } from '../../build-tools/proPackage.mts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
-const lockFile = join(root, 'package-lock.json');
-const readJson = (file) => JSON.parse(readFileSync(file, 'utf8'));
 
 describe('harper-pro release dependency bundle', function () {
 	this.timeout(60_000);
@@ -16,8 +15,8 @@ describe('harper-pro release dependency bundle', function () {
 	let manifest;
 
 	beforeEach(() => {
-		lock = readJson(lockFile);
-		manifest = readJson(join(root, 'package.json'));
+		lock = proLock();
+		manifest = proManifest();
 	});
 
 	it('keeps the pro-only native roots out of the bundle at their locked versions', () => {
@@ -75,6 +74,7 @@ describe('harper-pro release dependency bundle', function () {
 		let directory;
 		beforeEach(() => {
 			directory = mkdtempSync(join(tmpdir(), 'harper-pro-bundle-'));
+			writeFileSync(join(directory, 'package-lock.json'), JSON.stringify(proLock()));
 		});
 		afterEach(() => rmSync(directory, { recursive: true, force: true }));
 
@@ -96,7 +96,7 @@ describe('harper-pro release dependency bundle', function () {
 					() =>
 						execFileSync(
 							process.execPath,
-							[...flags, join(linked, 'bundleDependencies.ts'), 'check', release, lockFile],
+							[...flags, join(linked, 'bundleDependencies.ts'), 'check', release, join(directory, 'package-lock.json')],
 							{ encoding: 'utf8', stdio: 'pipe' }
 						),
 					(error) => error.status !== 0 && error.stderr.includes('Release bundleDependencies differ')
@@ -105,39 +105,4 @@ describe('harper-pro release dependency bundle', function () {
 		}
 	});
 
-	describe('sync-core', () => {
-		let directory;
-		beforeEach(() => {
-			directory = mkdtempSync(join(tmpdir(), 'harper-pro-sync-'));
-			mkdirSync(join(directory, 'core'));
-		});
-		afterEach(() => rmSync(directory, { recursive: true, force: true }));
-
-		it('moves a devDependency spec onto the production entry instead of declaring the package twice', () => {
-			writeFileSync(
-				join(directory, 'core/package.json'),
-				JSON.stringify({
-					name: 'harper',
-					dependencies: { shared: '1.0.0' },
-					devDependencies: { 'lib-storage': '3.2.0', 'test-only': '^1.0.0' },
-				})
-			);
-			writeFileSync(join(directory, 'core/package-lock.json'), '{}\n');
-			writeFileSync(
-				join(directory, 'package.json'),
-				JSON.stringify({
-					name: 'pro',
-					dependencies: { 'shared': '0.9.0', 'lib-storage': '3.1.0', 'pro-only': '2.0.0' },
-				})
-			);
-			execFileSync('bash', [join(root, 'build-tools/sync-core.sh'), '--skip-install'], {
-				cwd: directory,
-				env: { ...process.env, NO_USE_GIT: 'true' },
-				stdio: 'pipe',
-			});
-			const synced = readJson(join(directory, 'package.json'));
-			assert.deepStrictEqual(synced.dependencies, { 'shared': '1.0.0', 'lib-storage': '3.2.0', 'pro-only': '2.0.0' });
-			assert.deepStrictEqual(synced.devDependencies, { 'test-only': '^1.0.0' });
-		});
-	});
 });

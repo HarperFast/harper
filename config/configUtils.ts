@@ -33,7 +33,7 @@ import { handleHDBError, ClientError, ServerError } from '../utility/errors/hdbE
 import { HTTP_STATUS_CODES, HDB_ERROR_MSGS } from '../utility/errors/commonErrors.ts';
 import { server } from '../server/Server.ts';
 import { getBackupDirPath } from './configHelpers.ts';
-import { PACKAGE_ROOT } from '../utility/packageUtils.js';
+import { defaultConfigFile } from '../utility/packageUtils.js';
 import * as env from '../utility/environment/environmentManager.ts';
 import {
 	prepareRuntimeEnvConfig,
@@ -54,7 +54,6 @@ const UNINIT_GET_CONFIG_ERR = 'Unable to get config value because config is unin
 const CONFIG_INIT_MSG = 'Config successfully initialized';
 const BACKUP_ERR = 'Error backing up config file';
 const EMPTY_GET_VALUE = 'Empty parameter sent to getConfigValue';
-const DEFAULT_CONFIG_FILE_PATH = path.join(PACKAGE_ROOT, 'static', hdbTerms.HDB_DEFAULT_CONFIG_FILE);
 
 const CONFIGURE_SUCCESS_RESPONSE =
 	'Configuration successfully set. You must restart Harper for new config settings to take effect.';
@@ -528,7 +527,7 @@ function composeInstallConfig(
 		argsAreUserAuthored = true,
 	}: { baseConfigPath?: string; defaultedArgKeys?: Set<string>; argsAreUserAuthored?: boolean } = {}
 ): StagedInstallConfig {
-	const defaultDoc = parseYamlDoc(DEFAULT_CONFIG_FILE_PATH);
+	const defaultDoc = parseYamlDoc(defaultConfigFile());
 	flatDefaultConfigObj = flattenConfig(defaultDoc.toJSON());
 
 	let configDoc = defaultDoc;
@@ -726,7 +725,7 @@ function setSchemasConfig(configDoc, schemaConfJson) {
  */
 export function getDefaultConfig(param: string) {
 	if (flatDefaultConfigObj === undefined) {
-		const configDoc = parseYamlDoc(DEFAULT_CONFIG_FILE_PATH);
+		const configDoc = parseYamlDoc(defaultConfigFile());
 		flatDefaultConfigObj = flattenConfig(configDoc.toJSON());
 	}
 
