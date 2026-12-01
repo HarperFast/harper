@@ -867,9 +867,28 @@ export class VariableNamesAnotherCluster extends Error {
 
 // A GitHub-hosted runner carries only its image label. Any other selector, or an image added after this list, reads as
 // unknown: env names are then read both ways.
-const WINDOWS_RUNNER = /^windows-(?:latest|2019|2022|2025|11-arm)$/i;
-const LINUX_OR_MACOS_RUNNER =
-	/^(?:ubuntu-(?:latest|slim|22\.04|24\.04|22\.04-arm|24\.04-arm)|macos-(?:latest|13|14|15|26)(?:-(?:large|xlarge|intel))?)$/i;
+const WINDOWS_IMAGES = new Set(['windows-latest', 'windows-2022', 'windows-2025', 'windows-11-arm']);
+const LINUX_OR_MACOS_IMAGES = new Set([
+	'ubuntu-latest',
+	'ubuntu-slim',
+	'ubuntu-22.04',
+	'ubuntu-24.04',
+	'ubuntu-26.04',
+	'ubuntu-22.04-arm',
+	'ubuntu-24.04-arm',
+	'ubuntu-26.04-arm',
+	'macos-latest',
+	'macos-latest-large',
+	'macos-latest-xlarge',
+	'macos-14',
+	'macos-14-large',
+	'macos-14-xlarge',
+	'macos-15',
+	'macos-15-large',
+	'macos-15-xlarge',
+	'macos-15-intel',
+	'macos-26',
+]);
 
 /**
  * Whether the job's runner reads env names ignoring case, as a Windows runner does and a Linux or macOS one does not
@@ -879,7 +898,8 @@ function envNamesIgnoreCase(job: any): boolean | undefined {
 	const runsOn = job?.['runs-on'];
 	const [label, ...others] = Array.isArray(runsOn) ? runsOn : [runsOn];
 	if (others.length > 0 || typeof label !== 'string') return undefined;
-	return WINDOWS_RUNNER.test(label) ? true : LINUX_OR_MACOS_RUNNER.test(label) ? false : undefined;
+	const image = label.toLowerCase();
+	return WINDOWS_IMAGES.has(image) ? true : LINUX_OR_MACOS_IMAGES.has(image) ? false : undefined;
 }
 
 const exactKey = (mapping: unknown, name: string) =>

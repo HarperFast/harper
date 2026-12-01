@@ -1000,6 +1000,8 @@ jobs:
 				['[deployers, windows-latest]', undefined],
 				['[windows-latest]', true],
 				['windows-2099', undefined],
+				['macos-latest-intel', undefined],
+				['Ubuntu-26.04', false],
 				['ubuntu-99.99', undefined],
 				['${{ matrix.os }}', undefined],
 				['deployers', undefined],
