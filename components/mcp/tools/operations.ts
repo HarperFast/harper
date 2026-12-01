@@ -167,26 +167,36 @@ export const DEFAULT_EXCLUDED: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * The built-in `system` database holds `hdb_user` (password hashes), the role,
- * node and certificate tables. `list_users` strips `password` from what it
- * returns, but a `search_*` operation on `system.hdb_user` returns the stored
- * records as they are, so a super_user session would pull every hash into the
- * model's context from a plain prompt (#4017). While the default allow list is
- * in force, the search operations refuse a request that names the `system`
- * database. An operator who sets `mcp.operations.allow` takes that decision
- * over, the same as for `DEFAULT_EXCLUDED`.
+ * `system.hdb_user` stores each user's password hash, hash function and refresh
+ * token. `list_users` removes those fields (`security/user.ts`), but other
+ * operations return the stored record: `search_*` on the table, `read_audit_log`
+ * (its entries carry full record images), and `sql` when an operator allows it.
+ * An MCP result is read by a model and ends up in transcripts and logs, so the
+ * handler drops these fields from the result of any request that names the user
+ * table. The rest of the `system` database stays readable (#4017).
  */
-const SYSTEM_DATABASE = 'system';
+const USER_TABLE = 'hdb_user';
+const USER_TABLE_CREDENTIAL_FIELDS: ReadonlySet<string> = new Set([
+	'password',
+	'hash',
+	'hash_function',
+	'refresh_token',
+]);
+const USER_TABLE_IN_SQL = /\bhdb_user\b/i;
 
-function isSearchOperation(operationName: string): boolean {
-	return operationName.startsWith('search_');
+function targetsUserTable(body: Record<string, unknown>): boolean {
+	// `schema` is the legacy alias of `database`.
+	const database = body.database ?? body.schema;
+	if (typeof database === 'string' && typeof body.table === 'string') {
+		if (database.trim().toLowerCase() === 'system' && body.table.trim().toLowerCase() === USER_TABLE) return true;
+	}
+	return typeof body.sql === 'string' && USER_TABLE_IN_SQL.test(body.sql);
 }
 
-function namesSystemDatabase(body: Record<string, unknown>): boolean {
-	// `schema` is the legacy alias of `database`; either one can carry the name.
-	return [body.database, body.schema].some(
-		(value) => typeof value === 'string' && value.trim().toLowerCase() === SYSTEM_DATABASE
-	);
+function withoutUserCredentials(data: unknown): unknown {
+	// Re-serializing at the same point wrapToolResult would, so nothing but the dropped keys changes.
+	const text = JSON.stringify(data, (key, value) => (USER_TABLE_CREDENTIAL_FIELDS.has(key) ? undefined : value));
+	return text === undefined ? data : JSON.parse(text);
 }
 
 /**
@@ -261,12 +271,8 @@ function isIdempotent(operationName: string): boolean {
 	return IDEMPOTENT_OPERATIONS.has(operationName);
 }
 
-function usesDefaultAllow(config: OperationsConfig): boolean {
-	return !(config.allow && config.allow.length > 0);
-}
-
 function isOperationAllowed(operation: string, config: OperationsConfig): boolean {
-	const usingDefaultAllow = usesDefaultAllow(config);
+	const usingDefaultAllow = !(config.allow && config.allow.length > 0);
 	if (usingDefaultAllow && DEFAULT_EXCLUDED.has(operation)) return false;
 	const allowList = usingDefaultAllow ? DEFAULT_ALLOW : config.allow;
 	if (!matchesAny(operation, allowList)) return false;
@@ -391,21 +397,6 @@ export function makeOperationToolHandler(operationName: string) {
 				],
 			};
 		}
-		if (isSearchOperation(operationName) && namesSystemDatabase(body) && usesDefaultAllow(getOperationsConfig())) {
-			return {
-				isError: true,
-				content: [
-					{
-						type: 'text',
-						text: JSON.stringify({
-							kind: 'harper_error',
-							operation: operationName,
-							message: `operation '${operationName}' does not read the '${SYSTEM_DATABASE}' database over MCP by default, because its tables hold credential hashes; use list_users for users, or set mcp.operations.allow to open it up`,
-						}),
-					},
-				],
-			};
-		}
 		try {
 			const chooseOperation = getChooseOperation();
 			const processLocalTransaction = getProcessLocalTransaction();
@@ -433,6 +424,7 @@ export function makeOperationToolHandler(operationName: string) {
 					],
 				};
 			}
+			if (targetsUserTable(body)) data = withoutUserCredentials(data);
 			return wrapToolResult(data);
 		} catch (err) {
 			const e = err as { message?: string; http_resp_msg?: string; statusCode?: number };

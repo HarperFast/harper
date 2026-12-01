@@ -20,10 +20,12 @@ The default `mcp.operations.allow` list is intentionally narrow and read-only:
 
 - `describe_*` — schema / database / table descriptions.
 - `list_*` — enumerations (users, roles, databases).
-- `search_*` — search operations. While the default list is in force, they refuse a request for the `system` database (`database` or the legacy `schema` argument), whose tables hold credential hashes; use `list_users` for users. An explicit `mcp.operations.allow` is not filtered.
+- `search_*` — search operations.
 - `get_job`, `get_status`, `get_analytics`, `get_metrics` — explicit safe getters.
 - `system_information` — server-level information.
 - `read_log`, `read_audit_log` — log readers.
+
+A request that names `system.hdb_user` (a `search_*` or `read_audit_log` call with that `database` and `table`, or a `sql` statement that mentions `hdb_user`) comes back without the `password`, `hash`, `hash_function` and `refresh_token` fields, the same fields `list_users` removes. Other `system` tables are returned as stored.
 
 `get_*` is deliberately **not** a wildcard. That glob would otherwise pull in:
 

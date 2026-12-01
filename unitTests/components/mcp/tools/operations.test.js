@@ -499,80 +499,105 @@ describe('mcp/tools/operations — handler dispatch', () => {
 		assert.equal(captured.operation, 'describe_table');
 	});
 
-	describe('the system database (#4017)', () => {
-		function dispatchSpy() {
+	describe('credential fields of system.hdb_user (#4017)', () => {
+		const userRow = {
+			username: 'admin',
+			password: '$argon2id$x',
+			hash: 'h',
+			hash_function: 'argon2id',
+			refresh_token: 'r',
+		};
+		const ctx = { user: SUPER, profile: 'operations', sessionId: 's' };
+
+		function dispatch(ops) {
 			const calls = [];
-			const opFn = async (body) => {
-				calls.push(body);
-				return { rows: [{ username: 'admin', password: 'hash' }] };
-			};
-			_setChooseOperationForTest(() => opFn);
+			const entries = Object.entries(ops).map(([name, result]) => [
+				name,
+				async (body) => {
+					calls.push(body);
+					return result;
+				},
+			]);
+			_setChooseOperationForTest((body) => entries.find(([name]) => name === body.operation)[1]);
 			_setProcessLocalTransactionForTest(async ({ body }, fn) => fn(body));
-			_setOperationFunctionMapForTest(
-				makeOpMap([
-					['search_by_value', opFn],
-					['search_by_conditions', opFn],
-					['search_by_hash', opFn],
-					['describe_table', opFn],
-					['list_users', opFn],
-				])
-			);
+			_setOperationFunctionMapForTest(makeOpMap(entries));
 			registerOperationsTools();
 			return calls;
 		}
 
-		const ctx = { user: SUPER, profile: 'operations', sessionId: 's' };
-
-		it('refuses a default-allowed search_* on the system database before dispatching it', async () => {
-			const calls = dispatchSpy();
-			for (const op of ['search_by_value', 'search_by_conditions', 'search_by_hash']) {
-				const res = await getTool(op).handler(
-					{ database: 'system', table: 'hdb_user', search_attribute: 'username', search_value: '*' },
-					ctx
-				);
-				assert.equal(res.isError, true, op);
-				const body = JSON.parse(res.content[0].text);
-				assert.equal(body.kind, 'harper_error');
-				assert.equal(body.operation, op);
-				assert.ok(body.message.includes("'system' database"), body.message);
-				assert.ok(!res.content[0].text.includes('"password"'));
+		function assertNoCredentials(res) {
+			assert.equal(res.isError, undefined, res.content[0].text);
+			for (const field of ['password', 'hash', 'hash_function', 'refresh_token', 'argon2id']) {
+				assert.ok(!res.content[0].text.includes(field), `${field} leaked: ${res.content[0].text}`);
 			}
-			assert.equal(calls.length, 0, 'the refusal happens before the operation runs');
+		}
+
+		it('drops the credential fields from search_* on system.hdb_user and keeps the rest of the row', async () => {
+			dispatch({ search_by_value: [{ ...userRow }], search_by_conditions: [{ ...userRow }] });
+			for (const op of ['search_by_value', 'search_by_conditions']) {
+				const res = await getTool(op).handler({ database: 'system', table: 'hdb_user' }, ctx);
+				assertNoCredentials(res);
+				assert.deepEqual(JSON.parse(res.content[0].text), [{ username: 'admin' }]);
+			}
 		});
 
-		it('refuses the legacy schema alias and any letter case or padding of the name', async () => {
-			const calls = dispatchSpy();
-			for (const args of [{ schema: 'system' }, { database: 'System' }, { database: ' SYSTEM ' }]) {
-				const res = await getTool('search_by_value').handler({ ...args, table: 'hdb_user' }, ctx);
-				assert.equal(res.isError, true, JSON.stringify(args));
+		it('covers the legacy schema alias and any letter case of the names', async () => {
+			dispatch({ search_by_value: [{ ...userRow }] });
+			for (const args of [
+				{ schema: 'system', table: 'hdb_user' },
+				{ database: ' System ', table: 'HDB_USER' },
+			]) {
+				assertNoCredentials(await getTool('search_by_value').handler(args, ctx));
 			}
-			assert.equal(calls.length, 0);
 		});
 
-		it('still serves search_* on other databases and on a request with no database', async () => {
-			const calls = dispatchSpy();
-			for (const args of [{ database: 'data', table: 'dog' }, { schema: 'prod', table: 'dog' }, { table: 'dog' }]) {
+		it('drops them from the record images in read_audit_log on system.hdb_user', async () => {
+			dispatch({
+				read_audit_log: [
+					{ operation: 'insert', ids: ['admin'], records: [{ ...userRow }], original_records: [{ ...userRow }] },
+				],
+			});
+			const res = await getTool('read_audit_log').handler({ database: 'system', table: 'hdb_user' }, ctx);
+			assertNoCredentials(res);
+			assert.equal(JSON.parse(res.content[0].text)[0].records[0].username, 'admin');
+		});
+
+		it('drops them from a streamed read_audit_log result as well', async () => {
+			dispatch({
+				read_audit_log: (async function* () {
+					yield { operation: 'put', ids: ['admin'], records: [{ ...userRow }] };
+				})(),
+			});
+			const res = await getTool('read_audit_log').handler({ database: 'system', table: 'hdb_user' }, ctx);
+			assertNoCredentials(res);
+			assert.deepEqual(res.structuredContent.results[0].records, [{ username: 'admin' }]);
+		});
+
+		it('drops them from sql that names hdb_user once an operator allows sql', async () => {
+			envOverrides.mcp_operations_allow = ['sql', 'search_by_value'];
+			dispatch({ sql: [{ ...userRow }] });
+			assertNoCredentials(await getTool('sql').handler({ sql: 'SELECT * FROM system.hdb_user' }, ctx));
+		});
+
+		it('still returns every other system table, and other tables that have a password column', async () => {
+			const calls = dispatch({ search_by_value: [{ id: 1, password: 'kept' }] });
+			for (const args of [
+				{ database: 'system', table: 'hdb_role' },
+				{ database: 'system', table: 'hdb_nodes' },
+				{ database: 'data', table: 'hdb_user' },
+				{ database: 'data', table: 'accounts' },
+			]) {
 				const res = await getTool('search_by_value').handler(args, ctx);
-				assert.equal(res.isError, undefined, JSON.stringify(args));
+				assert.deepEqual(JSON.parse(res.content[0].text), [{ id: 1, password: 'kept' }], JSON.stringify(args));
 			}
-			assert.equal(calls.length, 3);
+			assert.equal(calls.length, 4);
 		});
 
-		it('leaves describe_* and list_users on the system database alone', async () => {
-			const calls = dispatchSpy();
-			const described = await getTool('describe_table').handler({ database: 'system', table: 'hdb_user' }, ctx);
-			assert.equal(described.isError, undefined);
-			const listed = await getTool('list_users').handler({}, ctx);
-			assert.equal(listed.isError, undefined);
-			assert.equal(calls.length, 2);
-		});
-
-		it('lets an operator open the system database with an explicit mcp.operations.allow', async () => {
-			envOverrides.mcp_operations_allow = ['search_by_value'];
-			const calls = dispatchSpy();
+		it('leaves a result that is not JSON-representable alone', async () => {
+			dispatch({ search_by_value: undefined });
 			const res = await getTool('search_by_value').handler({ database: 'system', table: 'hdb_user' }, ctx);
 			assert.equal(res.isError, undefined);
-			assert.equal(calls.length, 1);
+			assert.equal(res.content[0].text, 'null');
 		});
 	});
 
