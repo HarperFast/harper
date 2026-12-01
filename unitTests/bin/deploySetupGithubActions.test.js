@@ -929,11 +929,11 @@ jobs:
 				passesTargetToDeployAction(withTarget(`https://cluster.example.com:9925/vars.${NAME}/`), NAME),
 				false
 			);
-			// A target computed from the variable is not the variable, whatever the action makes of it.
-			assert.strictEqual(passesTargetToDeployAction(withTarget(`https://\${{ vars.${NAME} }}/`), NAME), false);
+			// A target computed from the variable is not the variable, and what the action makes of it is not read.
+			assert.strictEqual(passesTargetToDeployAction(withTarget(`https://\${{ vars.${NAME} }}/`), NAME), undefined);
 			assert.strictEqual(
 				passesTargetToDeployAction(withTarget(`\${{ format('https://{0}/', vars.${NAME}) }}`), NAME),
-				false
+				undefined
 			);
 		});
 
@@ -1023,7 +1023,7 @@ jobs:
 			);
 		});
 
-		it("takes a job as passing the variable when every runner OS's reading has a step that does", () => {
+		it("takes a job as passing the variable when its runner OS's reading has a step that does", () => {
 			const secondStep =
 				`      - env:\n          OTHER: \${{ vars.${NAME} }}\n        uses: HarperFast/deploy-action@v1\n` +
 				'        with:\n          target: ${{ env.other }}\n  cleanup:\n';
@@ -1033,7 +1033,7 @@ jobs:
 			).replace('  cleanup:\n', secondStep);
 			assert.strictEqual(passesTargetToDeployAction(onRunner(twoSteps, 'ubuntu-latest'), NAME), true);
 			assert.strictEqual(passesTargetToDeployAction(onRunner(twoSteps, 'windows-latest'), NAME), true);
-			assert.strictEqual(passesTargetToDeployAction(onRunner(twoSteps, '${{ matrix.os }}'), NAME), true);
+			assert.strictEqual(passesTargetToDeployAction(onRunner(twoSteps, '${{ matrix.os }}'), NAME), undefined);
 		});
 
 		it('takes a job or workflow env entry as the target only before another step or action could rewrite it', () => {
@@ -1055,6 +1055,12 @@ jobs:
 			assert.strictEqual(passesTargetToDeployAction(withStepBefore(ownEntry, checkout), NAME), true);
 			const ownAlias = withStepEnv(inherited, 'PREVIEW_URL: ${{ env.PREVIEW_URL }}');
 			assert.strictEqual(passesTargetToDeployAction(withStepBefore(ownAlias, checkout), NAME), undefined);
+			const disabledRun = '      - if: false\n        run: ./scripts/choose-endpoint.sh\n';
+			assert.strictEqual(passesTargetToDeployAction(withStepBefore(inherited, disabledRun), NAME), true);
+			assert.strictEqual(passesTargetToDeployAction(onRunner(inherited, '[self-hosted, Linux, X64]'), NAME), undefined);
+			const unset = withTarget('${{ env.CLUSTER }}');
+			assert.strictEqual(passesTargetToDeployAction(unset, NAME), false);
+			assert.strictEqual(passesTargetToDeployAction(withStepBefore(unset, checkout), NAME), undefined);
 		});
 
 		it('skips a job or step whose condition is literally false', () => {
