@@ -9,7 +9,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  check-release-layout:
+    uses: ./.github/workflows/check-release-layout.yml
+    with:
+      ref: ${{ github.sha }}
+
   build:
+    needs: check-release-layout
     name: Build, smoke test, push by digest
     uses: ./.github/workflows/docker-smoke.yml
     with:
