@@ -1086,7 +1086,6 @@ function transactional(
 			let checkPermission = false;
 			if (query.checkPermission) {
 				checkPermission = true;
-				// Consume authorization on the dispatch target; caller-owned queries stay armed.
 			}
 			let replacePermission = false;
 			if (context.authorize) {

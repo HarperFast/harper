@@ -2,6 +2,7 @@ require('../testUtils');
 const assert = require('node:assert');
 const { Worker } = require('node:worker_threads');
 const { setupTestDBPath } = require('../testUtils');
+const { waitFor } = require('../waitFor');
 const { table } = require('#src/resources/databases');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { transaction } = require('#src/resources/transaction');
@@ -160,6 +161,7 @@ function fixtureWorker() {
 			assert.ok(stub.metadataFlags & INVALIDATED, 'premise: a stub head');
 			const boundary = await stampWhileCached(T, id, stub.version - 1000);
 			assert.equal((await worker.call('source-get', { key: id })).name, 'from source');
+			await waitFor(() => stored(T, id)?.value?.name === 'from source');
 			const entry = stored(T, id);
 			assert.equal(entry.value.name, 'from source');
 			assert.equal(entry.metadataFlags & INVALIDATED, 0, 'premise: the fill replaced the stub');

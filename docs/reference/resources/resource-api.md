@@ -1422,7 +1422,7 @@ Trusted server-side calls skip table authorization by default. When delegating a
 
 <VersionBadge type="changed" version="v5.5.0" />
 
-Harper authorizes a copy of a caller-supplied query object. You can reuse an application template across requests and users: each call checks its own `context.user`, including attribute and related-table permissions. REST, MQTT and MCP targets created by the transport are narrowed in place for their dispatch. GraphQL currently copies its generated query objects. If you observe `loadedFromSource` after a `get`, use a per-get target and read the flag on the object you passed in.
+Harper authorizes a copy of a caller-supplied query object. You can reuse an application template across requests and users: each call checks its own `context.user`, including attribute and related-table permissions. REST, MQTT, MCP and GraphQL root targets created by the transport are narrowed in place for their dispatch. Named relationship selectors are copied before authorization. If you observe `loadedFromSource` after a `get`, use a per-get target and read the flag on the object you passed in.
 
 A delegate may forward an admitted query, or a spread copy with `checkPermission: true`, to another authorized call. The supplied selection is an upper bound: a broader receiving principal cannot restore fields or enumerable relationships that the first admission removed. Start from the original application template when the next caller needs its own full projection.
 

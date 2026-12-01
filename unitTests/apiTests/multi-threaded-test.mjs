@@ -114,9 +114,6 @@ describe('Multi-threaded cache updates', function () {
 			);
 		} catch (error) {
 			console.error(`[multi-worker cache] ${error.message}`);
-			// Preserve native worker stacks before teardown changes lock ownership.
-			if (process.env.CI && process.env.HARPER_STORAGE_ENGINE === 'lmdb' && error.code === 'ECONNABORTED')
-				process.abort();
 			await Promise.allSettled(responses);
 			throw error;
 		}
