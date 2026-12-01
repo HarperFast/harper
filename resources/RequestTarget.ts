@@ -59,10 +59,13 @@ let copyRequestTargetPath: (source: RequestTarget, copy: RequestTarget) => void;
 // Reusing a caller-owned query must not lose predicates when its iterator has already been consumed.
 const iteratorSnapshots = new WeakMap<object, { values?: any[]; error?: unknown }>();
 
-const ownedReplays = new WeakSet<Function>();
+const ownedReplays = new WeakMap<Function, { source: any; iteratorMethod?: () => Iterator<any> }>();
 
-function snapshotQueryIterator(source: any, iteratorMethod: () => Iterator<any>): any[] {
-	const iterator = iteratorMethod.call(source);
+function snapshotQueryIterator(source: any, iteratorMethod?: () => Iterator<any>): any[] {
+	const method = iteratorMethod ?? source[Symbol.iterator];
+	const owned = ownedReplays.get(method);
+	if (owned) return snapshotQueryIterator(owned.source, owned.iteratorMethod);
+	const iterator = method.call(source);
 	let snapshot = iteratorSnapshots.get(iterator);
 	if (!snapshot) {
 		snapshot = {};
@@ -79,24 +82,19 @@ function snapshotQueryIterator(source: any, iteratorMethod: () => Iterator<any>)
 }
 
 function replayIterator(source: any, iteratorMethod?: () => Iterator<any>): IterableIterator<any> {
-	const method = iteratorMethod ?? source[Symbol.iterator];
-	if (ownedReplays.has(method)) return method();
-	return cloneConditions(snapshotQueryIterator(source, method), true)[Symbol.iterator]();
+	return cloneConditions(snapshotQueryIterator(source, iteratorMethod), true)[Symbol.iterator]();
 }
 
 function ownedReplay(source: any, iteratorMethod?: () => Iterator<any>): () => IterableIterator<any> {
-	const replay = () => replayIterator(source, iteratorMethod);
-	ownedReplays.add(replay);
+	const owned = { source, iteratorMethod };
+	const replay = () => replayIterator(owned.source, owned.iteratorMethod);
+	ownedReplays.set(replay, owned);
 	return replay;
 }
 
 export function queryIdParts(source: any): any[] {
 	const parts = [];
-	let values = source;
-	if (!Array.isArray(source)) {
-		const method = source[Symbol.iterator];
-		values = ownedReplays.has(method) ? method() : snapshotQueryIterator(source, method);
-	}
+	const values = Array.isArray(source) ? source : snapshotQueryIterator(source);
 	for (const part of values) {
 		if (typeof part === 'object' && part) break;
 		parts.push(part);
@@ -124,11 +122,8 @@ export function copyQueryConditions(value: any): any {
 
 export function materializeQueryConditions(value: any): any[] {
 	const method = value[Symbol.iterator];
-	const iterator =
-		method === urlSearchParamsIterator
-			? Reflect.apply(urlSearchParamsIterator, value, [])
-			: replayIterator(value, method);
-	return Array.from(iterator);
+	if (method === urlSearchParamsIterator) return Array.from(Reflect.apply(urlSearchParamsIterator, value, []));
+	return cloneConditions(snapshotQueryIterator(value, method), true);
 }
 
 function copyArrayEntries(source: any[]): any[] {

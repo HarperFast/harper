@@ -14,6 +14,7 @@ const {
 	copyQueryConditions,
 	copySelection,
 	materializeQueryConditions,
+	queryIdParts,
 	setLoadedFromSource,
 	CLONE_QUERY,
 } = require('#src/resources/RequestTarget');
@@ -195,6 +196,64 @@ describe('delegated reads reusing one query object', function () {
 			{ resourceId: undefined, targetId: undefined },
 		]);
 	});
+
+	it('scans an owned replay ID prefix without reading condition values', function () {
+		let reads = 0;
+		const condition = {
+			attribute: 'id',
+			get value() {
+				reads++;
+				return 'e1';
+			},
+		};
+		const root = copyQueryTarget({
+			*[Symbol.iterator]() {
+				yield 'e1';
+				yield condition;
+			},
+		});
+		assert.deepStrictEqual(queryIdParts(root), ['e1']);
+		assert.strictEqual(reads, 0);
+	});
+
+	it('rejects a self-referential owned replay without spinning', function () {
+		const source = { *[Symbol.iterator]() {} };
+		const copy = copyQueryConditions(source);
+		source[Symbol.iterator] = copy[Symbol.iterator];
+		assert.throws(() => materializeQueryConditions(copy), RangeError);
+	});
+
+	it('retains iterator error identity when scanning a copied root', function () {
+		const error = new Error('failed root iterator');
+		const iterator = (function* () {
+			yield 'e1';
+			throw error;
+		})();
+		const root = copyQueryTarget({ [Symbol.iterator]: () => iterator });
+		for (let attempt = 0; attempt < 2; attempt++)
+			assert.throws(
+				() => queryIdParts(root),
+				(actual) => actual === error
+			);
+	});
+
+	for (const owned of [false, true]) {
+		it(`keeps a one-shot snapshot private when materializing (owned=${owned})`, function () {
+			const original = [{ conditions: [{ attribute: 'name', value: ['Ada', 'Grace'] }] }];
+			const iterator = (function* () {
+				yield* original;
+			})();
+			const source = { [Symbol.iterator]: () => iterator };
+			const target = owned ? copyQueryTarget(source) : source;
+			const first = materializeQueryConditions(target);
+			first[0].conditions[0].value.push('changed');
+			first.splice(0, 1);
+			first.push({ attribute: 'id', value: 'missing' });
+			assert.deepStrictEqual(materializeQueryConditions(target), [
+				{ conditions: [{ attribute: 'name', value: ['Ada', 'Grace'] }] },
+			]);
+		});
+	}
 
 	it('keeps nested replay containers independent on every iteration', function () {
 		const original = [
@@ -419,6 +478,33 @@ describe('delegated reads reusing one query object', function () {
 				})();
 				const root = { [Symbol.iterator]: () => iterator, select: ['id'], checkPermission: true };
 				assert.deepStrictEqual(await rows(getTable().search(root, { user: broadUser })), [{ id: 'e1' }]);
+				assert.strictEqual(reads, 1);
+			});
+
+			it('forwards a dispatch copy without cloning predicates for its ID scan', async function () {
+				let reads = 0;
+				const condition = {
+					attribute: 'id',
+					get value() {
+						reads++;
+						return 'e1';
+					},
+				};
+				const iterator = (function* () {
+					yield condition;
+				})();
+				const root = { [Symbol.iterator]: () => iterator, select: ['id'], checkPermission: true };
+				class Forward extends Resource {
+					allowRead() {
+						return true;
+					}
+					search(target) {
+						assert.notStrictEqual(target, root);
+						target.checkPermission = true;
+						return getTable().search(target, this.getContext());
+					}
+				}
+				assert.deepStrictEqual(await rows(Forward.search(root, { user: broadUser })), [{ id: 'e1' }]);
 				assert.strictEqual(reads, 1);
 			});
 
