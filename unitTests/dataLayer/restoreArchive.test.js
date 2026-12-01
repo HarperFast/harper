@@ -1500,22 +1500,30 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			);
 		});
 
+		it('takes an archive only as restore_backup_archive, which a server without archive restore refuses', async function () {
+			const managed = getOperationFunction({ operation: 'restore_backup' });
+			const payload = Readable.from([Buffer.from('never read')]);
+			await assert.rejects(
+				managed.operation_function({ ...SU, operation: 'restore_backup', database: 'x', payload }),
+				(error) => error.statusCode === 400 && /as operation 'restore_backup_archive'/.test(error.message)
+			);
+			assert.strictEqual(payload.readableDidRead, false);
+			const upload = getOperationFunction({ operation: 'restore_backup_archive' });
+			// the same job, and so the same permission and operations-allowlist entry
+			assert.strictEqual(upload.job_operation_function, managed.job_operation_function);
+		});
+
 		it('refuses a staging_id from a client on every path, and a queued one that names no staging', async function () {
-			const { operation_function } = getOperationFunction({ operation: 'restore_backup' });
-			await assert.rejects(
-				operation_function({ ...SU, operation: 'restore_backup', database: 'x', staging_id: mintStagingId() }),
-				/set by the server/
-			);
-			await assert.rejects(
-				operation_function({
-					...SU,
-					operation: 'restore_backup',
-					database: 'x',
-					staging_id: mintStagingId(),
-					payload: Readable.from([]),
-				}),
-				/set by the server/
-			);
+			for (const operation of ['restore_backup', 'restore_backup_archive']) {
+				const { operation_function } = getOperationFunction({ operation });
+				for (const upload of [{}, { payload: Readable.from([]) }]) {
+					await assert.rejects(
+						operation_function({ ...SU, operation, database: 'x', staging_id: mintStagingId(), ...upload }),
+						/set by the server/,
+						operation
+					);
+				}
+			}
 			await assert.rejects(
 				validateRestoreBackup({ ...SU, operation: 'restore_backup', database: 'x', staging_id: mintStagingId() }),
 				(error) => error.statusCode === 410

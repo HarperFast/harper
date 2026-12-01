@@ -150,9 +150,8 @@ function versionSupportsStreamingDeploy(version: unknown): boolean {
 }
 
 /**
- * Whether a `server_info` reply lists archive restore. An older server ignores `payload` and restores
- * its latest managed backup instead, so anything short of the listed capability — no reply, no list,
- * a list without it — reads as "no".
+ * Whether a `server_info` reply lists archive restore. Anything short of the listed capability — no reply,
+ * no list, a list without it — reads as "no". An older server refuses the upload anyway; this says why first.
  */
 export function advertisesArchiveRestore(info: unknown): boolean {
 	const capabilities = (info as { capabilities?: unknown } | null)?.capabilities;
@@ -175,7 +174,7 @@ async function assertTargetRestoresArchives(options: any): Promise<void> {
 		const reason = (info as { error?: unknown } | undefined)?.error;
 		if (response.statusCode === 400 && typeof reason === 'string' && /Operation 'server_info' not found/.test(reason))
 			throw new Error(
-				`The target Harper has no server_info operation, which arrived with archive restore, so it would restore its latest managed backup instead. Upgrade it, or stop it and restore offline with this CLI.`
+				`The target Harper has no server_info operation, which arrived with archive restore, so it cannot restore an uploaded archive; nothing was sent. Upgrade it, or stop it and restore offline with this CLI.`
 			);
 		const hint =
 			response.statusCode === 401
@@ -190,7 +189,7 @@ async function assertTargetRestoresArchives(options: any): Promise<void> {
 	if (!advertisesArchiveRestore(info)) {
 		const version = (info as { version?: unknown } | undefined)?.version;
 		throw new Error(
-			`The target Harper (${typeof version === 'string' ? `version ${version}` : 'version unknown'}) does not list restoring an uploaded archive, so it would restore its latest managed backup instead. Upgrade it, or stop it and restore offline with this CLI.`
+			`The target Harper (${typeof version === 'string' ? `version ${version}` : 'version unknown'}) does not list restoring an uploaded archive; nothing was sent. Upgrade it, or stop it and restore offline with this CLI.`
 		);
 	}
 }
@@ -652,6 +651,8 @@ const PREPARE_OPERATION: any = {
 		delete req.file;
 		req._uploadFile = archivePath;
 		req._uploadSize = stats.size;
+		// what makes the upload safe on a node that predates it, which refuses the operation; the probe only explains
+		req.operation = terms.OPERATIONS_ENUM.RESTORE_BACKUP_ARCHIVE;
 	},
 	deploy_component: async (req) => {
 		// Consumed here: they say how long this command follows a rolling deploy, which is no business of the server's.

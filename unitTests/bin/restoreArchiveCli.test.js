@@ -92,7 +92,7 @@ describe('restore_backup file= from the CLI', () => {
 			assert.strictEqual(advertisesArchiveRestore(info), false, JSON.stringify(info));
 	});
 
-	it('never sends the restore to a server that would ignore the archive and restore its latest backup', async () => {
+	it('sends nothing to a server that does not list archive restore', async () => {
 		const calls = [];
 		commonUtilsModule.httpRequest = async (options, body) => {
 			calls.push(body);
@@ -109,7 +109,7 @@ describe('restore_backup file= from the CLI', () => {
 			calls.map((body) => body.operation),
 			['server_info']
 		);
-		assert.match(errorLines.join('\n'), /would restore its latest managed backup instead/);
+		assert.match(errorLines.join('\n'), /does not list restoring an uploaded archive; nothing was sent/);
 	});
 
 	it('reads a server without server_info as one that predates archive restore', async () => {
@@ -128,7 +128,7 @@ describe('restore_backup file= from the CLI', () => {
 		assert.deepStrictEqual(calls, ['server_info'], 'nothing is uploaded');
 		assert.match(
 			errorLines.join('\n'),
-			/has no server_info operation.*would restore its latest managed backup instead/s
+			/has no server_info operation.*cannot restore an uploaded archive; nothing was sent/s
 		);
 		assert.match(errorLines.join('\n'), /Upgrade it/);
 	});
@@ -236,12 +236,39 @@ describe('restore_backup file= from the CLI', () => {
 		assert.strictEqual(upload.options.headers['Content-Length'], upload.sent.length);
 		assert.match(upload.options.headers['Content-Type'], /^multipart\/form-data; boundary=/);
 		const text = upload.sent.toString('latin1');
-		assert.match(text, /name="operation"\r\n\r\nrestore_backup\r\n/);
+		assert.match(text, /name="operation"\r\n\r\nrestore_backup_archive\r\n/);
 		assert.match(text, /name="on_restart"\r\n\r\ntrue\r\n/);
 		assert.doesNotMatch(text, /name="file"/, 'the local path never reaches the server');
 		const payloadAt = text.indexOf('name="payload"; filename="orders.tar.gz"');
 		assert.ok(payloadAt > text.indexOf('name="on_restart"'), 'the file part comes after every field');
 		assert.ok(upload.sent.includes(archiveBytes));
+	});
+
+	it('uploads as an operation an older node refuses, when a load balancer sends the upload to one the probe did not reach', async () => {
+		const operations = [];
+		commonUtilsModule.httpRequest = async (options, body) => {
+			if (body.operation === 'server_info') {
+				operations.push('server_info');
+				return {
+					statusCode: 200,
+					body: JSON.stringify({ version: '5.5.0', capabilities: ['restore_backup_archive'] }),
+				};
+			}
+			const chunks = [];
+			for await (const chunk of body) chunks.push(chunk);
+			operations.push(/name="operation"\r\n\r\n([^\r]*)\r\n/.exec(Buffer.concat(chunks).toString('latin1'))[1]);
+			// what a node from before archive restore answers an operation it does not have
+			return { statusCode: 400, body: JSON.stringify({ error: "Operation 'restore_backup_archive' not found" }) };
+		};
+		await assert.rejects(
+			cliOperationsModule.cliOperations(
+				{ operation: 'restore_backup', database: 'orders', file: archive, target: 'example.com' },
+				true
+			),
+			ProcessExitSignal
+		);
+		assert.deepStrictEqual(operations, ['server_info', 'restore_backup_archive']);
+		assert.match(errorLines.join('\n'), /Operation 'restore_backup_archive' not found/);
 	});
 
 	it('reads file= and out= as the path typed, never as a number', () => {
@@ -260,7 +287,10 @@ describe('restore_backup file= from the CLI', () => {
 			let filename;
 			commonUtilsModule.httpRequest = async (options, body) => {
 				if (body.operation === 'server_info') {
-					return { statusCode: 200, body: JSON.stringify({ version: '5.5.0', capabilities: ['restore_backup_archive'] }) };
+					return {
+						statusCode: 200,
+						body: JSON.stringify({ version: '5.5.0', capabilities: ['restore_backup_archive'] }),
+					};
 				}
 				const chunks = [];
 				for await (const chunk of body) chunks.push(chunk);

@@ -2223,9 +2223,9 @@ Valid attribute names are `system`, `time`, `cpu`, `memory`, `disk`, `network`, 
 
 Returns the instance's Harper `version` and its `capabilities`: what it does that a client cannot infer from the version number. Any authenticated user may call it.
 
-| Capability               | Meaning                                                                                                                |
-| ------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
-| `restore_backup_archive` | [`restore_backup`](../backups/operations.md#restoring-a-get_backup-archive) restores an archive sent as its `payload`. |
+| Capability               | Meaning                                                                           |
+| ------------------------ | --------------------------------------------------------------------------------- |
+| `restore_backup_archive` | [`restore_backup_archive`](#restore_backup_archive) restores an uploaded archive. |
 
 `harper restore_backup file=` uploads only to a server that lists `restore_backup_archive`, so a role with an `operations` allowlist that runs that command should list `server_info`.
 
@@ -2516,15 +2516,16 @@ Operations for backing up and restoring databases. Managed backups <VersionBadge
 
 Detailed documentation: [Backup Operations](../backups/operations.md)
 
-| Operation        | Description                                                               | Role Required |
-| ---------------- | ------------------------------------------------------------------------- | ------------- |
-| `create_backup`  | Creates a managed, incremental directory backup of a database (job)       | super_user    |
-| `list_backups`   | Lists the managed backups for a database                                  | super_user    |
-| `verify_backup`  | Verifies a managed backup's integrity (job)                               | super_user    |
-| `delete_backup`  | Deletes a single managed backup                                           | super_user    |
-| `purge_backups`  | Deletes all but the newest `keep_count` managed backups                   | super_user    |
-| `restore_backup` | Restores a database from a managed backup or a `get_backup` archive (job) | super_user    |
-| `get_backup`     | Streams a full snapshot of a database in the response for download        | super_user    |
+| Operation                | Description                                                               | Role Required |
+| ------------------------ | ------------------------------------------------------------------------- | ------------- |
+| `create_backup`          | Creates a managed, incremental directory backup of a database (job)       | super_user    |
+| `list_backups`           | Lists the managed backups for a database                                  | super_user    |
+| `verify_backup`          | Verifies a managed backup's integrity (job)                               | super_user    |
+| `delete_backup`          | Deletes a single managed backup                                           | super_user    |
+| `purge_backups`          | Deletes all but the newest `keep_count` managed backups                   | super_user    |
+| `restore_backup`         | Restores a database from a managed backup or a `get_backup` archive (job) | super_user    |
+| `restore_backup_archive` | Restores a database from an uploaded `get_backup` archive (job)           | super_user    |
+| `get_backup`             | Streams a full snapshot of a database in the response for download        | super_user    |
 
 ### `create_backup`
 
@@ -2570,10 +2571,20 @@ Deletes all but the newest `keep_count` managed backups.
 
 Restores a database in place from a managed backup, as a background [job](#jobs). `backup_id` defaults to the latest backup. Restoring the `system` database requires the server to be stopped. A database a loaded component keeps open can be restored with the server stopped, or, from v5.5.0, with `"on_restart": true`, which restores it at the next startup — see [when can a database be restored?](../backups/overview.md#when-can-a-database-be-restored)
 
-From v5.5.0 it also restores a [`get_backup`](#get_backup) archive sent as a multipart `payload` (`harper restore_backup database=dev file=./dev.tar.gz` from the CLI) — see [restoring a `get_backup` archive](../backups/operations.md#restoring-a-get_backup-archive).
+From v5.5.0 it also restores a [`get_backup`](#get_backup) archive (`harper restore_backup database=dev file=./dev.tar.gz` from the CLI), which is uploaded with [`restore_backup_archive`](#restore_backup_archive).
 
 ```json
 { "operation": "restore_backup", "database": "dev", "backup_id": 1 }
+```
+
+### `restore_backup_archive`
+
+<VersionBadge version="v5.5.0" />
+
+Restores a database from a [`get_backup`](#get_backup) archive sent as the `payload`, the last part of a `multipart/form-data` request, as a background [job](#jobs). It takes the fields `restore_backup` takes for an archive; `harper restore_backup database=dev file=./dev.tar.gz` sends it. It is an operation of its own because a server without archive restore refuses it, where it would ignore an archive sent with `restore_backup` and restore its latest managed backup — see [restoring a `get_backup` archive](../backups/operations.md#restoring-a-get_backup-archive).
+
+```bash
+curl -u admin:password -F operation=restore_backup_archive -F database=dev -F payload=@dev.tar.gz http://localhost:9925/
 ```
 
 ### `get_backup`

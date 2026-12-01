@@ -4,7 +4,7 @@
  * the CLI and the startup graph both import it.
  */
 
-/** `restore_backup` reads an archive sent as its multipart `payload`; an older server ignores the payload. */
+/** `restore_backup_archive` restores an archive sent as its multipart `payload`. */
 export const RESTORE_BACKUP_ARCHIVE_CAPABILITY = 'restore_backup_archive';
 
 export const SERVER_CAPABILITIES: readonly string[] = Object.freeze([RESTORE_BACKUP_ARCHIVE_CAPABILITY]);

@@ -637,13 +637,22 @@ export async function executeJob(json: OperationRequestBody): Promise<JobResult>
 	}
 }
 
-/** An archive `payload` is extracted into staging on the worker that received it, before the job is queued. */
-async function restoreBackupRequest(json: OperationRequestBody): Promise<JobResult | Record<string, unknown>> {
-	// the one route to a restore job, so a staging area named in a job is always one this server minted
+// these two are the only routes to a restore job, so a staging area named in a job is always one this server minted
+async function restoreBackupRequest(json: OperationRequestBody): Promise<JobResult> {
 	if ((json as any).staging_id !== undefined) throw new ClientError(`'staging_id' is set by the server`);
-	if ((json as any).payload === undefined) return executeJob(json);
+	if ((json as any).payload !== undefined) {
+		throw new ClientError(
+			`send an archive as operation '${terms.OPERATIONS_ENUM.RESTORE_BACKUP_ARCHIVE}': a server that predates archive restore ignores restore_backup's payload and restores its latest managed backup`
+		);
+	}
+	return executeJob(json);
+}
+
+/** The archive is extracted into staging on the worker that received it, before the restore job is queued. */
+async function restoreBackupArchiveRequest(json: OperationRequestBody): Promise<Record<string, unknown>> {
+	if ((json as any).staging_id !== undefined) throw new ClientError(`'staging_id' is set by the server`);
 	const { restoreBackupFromUpload } = await import('../../dataLayer/restoreArchive.ts');
-	return restoreBackupFromUpload(json, executeJob);
+	return restoreBackupFromUpload({ ...json, operation: terms.OPERATIONS_ENUM.RESTORE_BACKUP }, executeJob);
 }
 
 function initializeOperationFunctionMap(): Map<OperationFunctionName, OperationFunctionObject> {
@@ -879,6 +888,10 @@ function initializeOperationFunctionMap(): Map<OperationFunctionName, OperationF
 	opFuncMap.set(
 		terms.OPERATIONS_ENUM.RESTORE_BACKUP,
 		new OperationFunctionObject(restoreBackupRequest, rocksdbBackup.restoreBackup)
+	);
+	opFuncMap.set(
+		terms.OPERATIONS_ENUM.RESTORE_BACKUP_ARCHIVE,
+		new OperationFunctionObject(restoreBackupArchiveRequest, rocksdbBackup.restoreBackup)
 	);
 	opFuncMap.set(terms.OPERATIONS_ENUM.CLEANUP_ORPHAN_BLOBS, new OperationFunctionObject(schema.cleanupOrphanBlobs));
 
