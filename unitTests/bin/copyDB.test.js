@@ -7,8 +7,20 @@ const { table, getDatabases, closeDatabase, resetDatabases } = require('#src/res
 const { setMainIsWorker } = require('#js/server/threads/manageThreads');
 const config_utils = require('#src/config/configUtils');
 const copyDB = require('#src/bin/copyDb');
+const hdbLogger = require('#src/utility/logging/harper_logger');
 const { get: envGet } = require('#src/utility/environment/environmentManager');
 const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
+
+function readLogOffset() {
+	const logPath = hdbLogger.getLogFilePath();
+	return logPath && fs.existsSync(logPath) ? fs.statSync(logPath).size : 0;
+}
+
+function readLogSince(offset) {
+	const logPath = hdbLogger.getLogFilePath();
+	assert.ok(logPath && fs.existsSync(logPath), `expected hdb.log at ${logPath}`);
+	return fs.readFileSync(logPath).subarray(offset).toString('utf8');
+}
 
 describe('Test database copy and compact', () => {
 	const sandbox = sinon.createSandbox();
@@ -132,6 +144,7 @@ describe('Test database copy and compact', () => {
 	});
 
 	it('Test compactOnStart compacts and overwrites DB', async () => {
+		const logOffset = readLogOffset();
 		await copyDB.compactOnStart();
 		const stat_after = await fs.stat(path.join(storage_path, 'copy-test.mdb'));
 		assert(update_config_stub.called, 'updateConfigValue should be called');
@@ -140,6 +153,13 @@ describe('Test database copy and compact', () => {
 			stat_after.size <= stat_before_compact.size,
 			'after size ' + stat_after.size + ' should not exceed before size ' + stat_before_compact.size
 		);
+		const compactLog = readLogSince(logOffset);
+		assert.match(compactLog, /Running compact on start/);
+		assert.match(compactLog, /Database copy-test before compact has a total record count of 100/);
+		assert.match(compactLog, /Backing up copy-test to /);
+		assert.match(compactLog, /Moving copy compacted copy-test to /);
+		assert.match(compactLog, /Database copy-test after compact has a total record count of 100/);
+		assert.match(compactLog, /Removed backup for database copy-test at /);
 		const ReopenedTestTable = getDatabases()['copy-test'].TestTable;
 		let readable = 0;
 		for (let i = 0; i < 100; i++) if ((await ReopenedTestTable.get(i))?.notIndexed) readable++;
@@ -182,13 +202,52 @@ describe('Test database copy and compact', () => {
 	});
 
 	it('Test compactOnStart compacts and overwrites DB and keeps backups', async () => {
+		const logOffset = readLogOffset();
 		env_mgr.setProperty('storage_compactOnStartKeepBackup', true);
 		await copyDB.compactOnStart();
 		const stat_after = await fs.stat(path.join(storage_path, 'copy-test.mdb'));
 		assert(update_config_stub.called);
 		assert(!console_error_spy.called);
 		assert(stat_after.size <= stat_before_compact.size);
-		assert(await fs.exists(path.join(storage_path, 'backup', 'copy-test.mdb')));
+		const keptBackupPath = path.join(storage_path, 'backup', 'copy-test.mdb');
+		assert(await fs.exists(keptBackupPath));
+		const compactLog = readLogSince(logOffset);
+		assert.ok(
+			compactLog.includes(`Kept backup for database copy-test at ${keptBackupPath}`),
+			`expected kept backup line in hdb.log, got:\n${compactLog}`
+		);
+	});
+
+	it('logs skip outcomes for RocksDB and empty databases to hdb.log', async () => {
+		const previousEngineEnv = process.env.HARPER_STORAGE_ENGINE;
+		process.env.HARPER_STORAGE_ENGINE = 'rocksdb';
+		let RocksSkipTable;
+		try {
+			RocksSkipTable = table({
+				table: 'RocksSkipTable',
+				database: 'rocks-skip-test',
+				attributes: [{ name: 'id', isPrimaryKey: true }],
+			});
+			await RocksSkipTable.put({ id: 'keep-me' });
+		} finally {
+			if (previousEngineEnv === undefined) delete process.env.HARPER_STORAGE_ENGINE;
+			else process.env.HARPER_STORAGE_ENGINE = previousEngineEnv;
+		}
+		const allDatabases = getDatabases();
+		allDatabases['empty-skip-test'] = {};
+		const logOffset = readLogOffset();
+		try {
+			await copyDB.compactOnStart();
+			const compactLog = readLogSince(logOffset);
+			assert.match(compactLog, /Database rocks-skip-test is RocksDB, which compacts itself, skipping/);
+			assert.match(compactLog, /Couldn't find any tables in database empty-skip-test, skipping/);
+			assert.strictEqual((await getDatabases()['rocks-skip-test'].RocksSkipTable.get('keep-me')).id, 'keep-me');
+		} finally {
+			delete getDatabases()['empty-skip-test'];
+			await closeDatabase('rocks-skip-test', { requireClosed: true });
+			await fs.remove(path.join(storage_path, 'rocks-skip-test'));
+			resetDatabases();
+		}
 	});
 
 	it('reopens the writable source and removes the staged copy when backup fails', async () => {
