@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796116587312,
+  "lastUpdate": 1796116592164,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -39190,6 +39190,53 @@ window.BENCHMARK_DATA = {
           {
             "name": "concurrent-rw read p99",
             "value": 746.4,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Kris Zyp",
+            "username": "kriszyp",
+            "email": "kriszyp@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "3412ead20a85407c4f4807a4c97b371ac101fca3",
+          "message": "Pin replicaDeadline lifecycle across file-backed Blobs, dual TTL, and backup/restore (#4564)\n\nPromotes QA-5563 / P-6915 regression anchor for HarperFast/harper#4503 into\nintegrationTests/server/replica-deadline-blob-lifecycle.test.ts.\n\nCo-authored-by: Gemini <noreply@google.com>",
+          "timestamp": "2026-12-01T03:02:30Z",
+          "url": "https://github.com/HarperFast/harper/commit/3412ead20a85407c4f4807a4c97b371ac101fca3"
+        },
+        "date": 1796116590974,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "ttl-churn peak size",
+            "value": 30175.43,
+            "unit": "MB"
+          },
+          {
+            "name": "ttl-churn final size",
+            "value": 30175.43,
+            "unit": "MB"
+          },
+          {
+            "name": "concurrent-rw read p50",
+            "value": 171.3,
+            "unit": "ms"
+          },
+          {
+            "name": "concurrent-rw read p95",
+            "value": 430.7,
+            "unit": "ms"
+          },
+          {
+            "name": "concurrent-rw read p99",
+            "value": 623.6,
             "unit": "ms"
           }
         ]
