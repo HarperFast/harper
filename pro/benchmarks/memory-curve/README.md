@@ -3,11 +3,11 @@
 Measures how much extra disk I/O and request latency one Harper Pro instance incurs as its container memory limit shrinks, on throwaway GCP VMs shaped like the most common Fabric production host. One command creates the VMs, runs the matrix, fetches the results, deletes every cloud resource, and writes `report.md`.
 
 ```sh
-node benchmarks/memory-curve/run.mts --project <gcp-project> --profile smoke   # ~1 h, one small pair
-node benchmarks/memory-curve/run.mts --project <gcp-project>                   # full matrix, ~20 h
+node pro/benchmarks/memory-curve/run.mts --project <gcp-project> --profile smoke   # ~1 h, one small pair
+node pro/benchmarks/memory-curve/run.mts --project <gcp-project>                   # full matrix, ~20 h
 ```
 
-Requirements on the machine running it: Node 24+, `gcloud` with permission to create instances, disks and firewall rules in the project (`roles/compute.instanceAdmin.v1`, `roles/compute.securityAdmin`, `roles/iam.serviceAccountUser`), `ssh`/`scp`, and a committed checkout: the VMs build and run `HEAD`, including the `core` submodule.
+Requirements on the machine running it: Node 24+, `gcloud` with permission to create instances, disks and firewall rules in the project (`roles/compute.instanceAdmin.v1`, `roles/compute.securityAdmin`, `roles/iam.serviceAccountUser`), `ssh`/`scp`, and a committed checkout: the VMs build and run `HEAD`, from source. The cloud launcher still requires porting its source archive and server setup paths to this layout.
 
 ## What runs where
 

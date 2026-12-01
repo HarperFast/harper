@@ -1,12 +1,12 @@
 # Raw bench output for RECORD_LOCK_COST_DELEGATIONS.md
 
-One file per run of `npm run bench:record-locks`, written by the bench to `RECORD_LOCK_BENCH_OUT`.
+One file per run of `npm run pro:bench:record-locks`, written by the bench to `RECORD_LOCK_BENCH_OUT`.
 Measured on harper-pro#822's branch with `core` at the harper#2498 head, machine class as stated in
 the results document.
 
 | file                                    | command                                                                             |
 | --------------------------------------- | ----------------------------------------------------------------------------------- |
-| `delegations-run-1.json`                | `RECORD_LOCK_BENCH_OUT=… npm run bench:record-locks`                                |
+| `delegations-run-1.json`                | `RECORD_LOCK_BENCH_OUT=… npm run pro:bench:record-locks`                                |
 | `delegations-run-2.json`                | as above                                                                            |
 | `delegations-run-3.json`                | as above                                                                            |
 | `delegations-run-4-starvation-40s.json` | as above with `RECORD_LOCK_BENCH_HOT_KEY_MS=40000 RECORD_LOCK_BENCH_REACQ_RUN_MS=1` |

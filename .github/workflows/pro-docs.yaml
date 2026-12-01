@@ -1,8 +1,6 @@
 name: Pro Docs
 
-# Path-filtered, so it must not be a required check (it would stay pending on other PRs). Core
-# docs come from this PR's core submodule commit, so a pro page linking to a new core page
-# needs the core bump that brings it.
+# Path-filtered, so it must not be a required check (it would stay pending on other PRs).
 
 on:
   pull_request:

@@ -29,7 +29,7 @@ The user's repro checklist:
 
 ## What's already ruled out (do NOT redo this work)
 
-Unit tests at `core/unitTests/resources/indexSearchAfterRestart.test.js` already exercise four scenarios in a single Node process, and ALL pass cleanly:
+Unit tests at `unitTests/resources/indexSearchAfterRestart.test.js` already exercise four scenarios in a single Node process, and ALL pass cleanly:
 
 1. Write rows → `resetDatabases()` → search by indexed attribute. Works.
 2. Primary store retains rows after `resetDatabases()`. Works.
@@ -47,14 +47,14 @@ The bug almost certainly requires REPLICATION state. Your job is to confirm that
 
 ## Reference files (read these before writing code)
 
-- `/home/kzyp/dev/harper-pro/integrationTests/cluster/replicationLoad.test.mjs` — canonical multi-node integration test. Use the `NODE_COUNT`, `startHarper`, loopback-address-pool, and `add_node` cluster-connect pattern from `before()` and the `connect nodes` test.
-- `/home/kzyp/dev/harper-pro/integrationTests/cluster/clusterShared.mjs` — `sendOperation`, `fetchWithRetry`, `concurrent`. Reuse these.
-- `/home/kzyp/dev/harper-pro/integrationTests/cluster/fixture/` — example fixture component (`config.yaml`, `schema.graphql`, `resources.js`). Pattern for deploying a custom Resource via `deploy_component`.
-- `/home/kzyp/dev/harper-pro/core/integrationTests/server/crash-replay.test.ts` — single-node SIGKILL+restart pattern using `ctx.harper.process.kill('SIGKILL')` followed by `startHarper(ctx)` to bring the same node back.
-- `/home/kzyp/dev/harper-pro/core/integrationTests/utils/harperLifecycle.ts` — `startHarper`/`teardownHarper` API.
-- `/home/kzyp/dev/harper-pro/core/resources/search.ts` — the search path. The customIndex/HNSW branch at line 357 was fixed May 5 (commits 972a68742, 5b0125afc) for the same class of bug; the regular-index branch at line 373 was NOT updated. Likely surface for the fix once we have a repro.
-- `/home/kzyp/dev/harper-pro/core/resources/RocksIndexStore.ts` — composite-key encoding for the regular index.
-- `/home/kzyp/dev/harper-pro/core/unitTests/resources/indexSearchAfterRestart.test.js` — the in-process tests that all pass. Read this to understand what's been ruled out and how the bug is described.
+- `pro/integrationTests/cluster/replicationLoad.test.mjs` — canonical multi-node integration test. Use the `NODE_COUNT`, `startHarper`, loopback-address-pool, and `add_node` cluster-connect pattern from `before()` and the `connect nodes` test.
+- `pro/integrationTests/cluster/clusterShared.mjs` — `sendOperation`, `fetchWithRetry`, `concurrent`. Reuse these.
+- `pro/integrationTests/cluster/fixture/` — example fixture component (`config.yaml`, `schema.graphql`, `resources.js`). Pattern for deploying a custom Resource via `deploy_component`.
+- `integrationTests/server/crash-replay.test.ts` — single-node SIGKILL+restart pattern using `ctx.harper.process.kill('SIGKILL')` followed by `startHarper(ctx)` to bring the same node back.
+- `integrationTests/utils/harperLifecycle.ts` — `startHarper`/`teardownHarper` API.
+- `resources/search.ts` — the search path. The customIndex/HNSW branch at line 357 was fixed May 5 (commits 972a68742, 5b0125afc) for the same class of bug; the regular-index branch at line 373 was NOT updated. Likely surface for the fix once we have a repro.
+- `resources/RocksIndexStore.ts` — composite-key encoding for the regular index.
+- `unitTests/resources/indexSearchAfterRestart.test.js` — the in-process tests that all pass. Read this to understand what's been ruled out and how the bug is described.
 
 ## Required test design
 
@@ -108,13 +108,13 @@ Mirrors `crash-replay.test.ts` but in a 2-node cluster. While node 0 is doing re
 
 ### Implementation notes
 
-- File path: `/home/kzyp/dev/harper-pro/integrationTests/cluster/issue135-resource-search-after-restart.test.mjs`.
+- File path: `pro/integrationTests/cluster/issue135-resource-search-after-restart.test.mjs`.
 - Fixture: create a new fixture under `integrationTests/cluster/issue135-fixture/` (don't reuse `cluster/fixture/` — it has its own Location/blob schema). The fixture should define a small `@table @export` with an indexed attribute and a custom `Resource` class with a GET handler that calls `tables.X.search` and returns `{ count, ids }`.
 - Use `HARPER_NO_FLUSH_ON_EXIT: true` env per `replicationLoad.test.mjs` for faster teardown — but consider WHEN to skip it (scenario D wants normal flush behavior so the SIGKILL is the only data-loss vector).
 - Replication catchup polling: use the existing pattern in `replicationLoad.test.mjs:181-198` (poll `search_by_value` retry loop until count converges).
 - Restart polling: after sending `{operation:'restart'}`, poll the node's health endpoint with backoff (the operations API URL won't respond during the restart window).
 - Test timeout: scale up the `suite('…', { timeout: N })` to ~180-300s if needed.
-- Run mode: `npm run test:integration -- integrationTests/cluster/issue135-resource-search-after-restart.test.mjs` from `/home/kzyp/dev/harper-pro/`.
+- Run mode: `npm run pro:test:integration -- pro/integrationTests/cluster/issue135-resource-search-after-restart.test.mjs` from the repository root.
 
 ## Acceptance criteria
 
@@ -135,7 +135,7 @@ In either case, run `npm run format:write` and `npm run lint:required` on any ne
 Before writing any code:
 
 1. Check the current branch with `git branch --show-current` — you should be on `test/issue-135-replication-repro`. If you're somewhere else, `git checkout test/issue-135-replication-repro`.
-2. Read `core/AGENTS.md` and `CONTRIBUTING.md` if either exists at the pro level.
+2. Read `AGENTS.md` and `CONTRIBUTING.md` if either exists at the pro level.
 3. Read the issue #135 description in full at the URL above.
 4. Read the four scenarios above and confirm the design before writing the fixture.
 

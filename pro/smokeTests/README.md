@@ -32,15 +32,15 @@ fixtures/redirector/    # deterministic redirect rules + matching paths
 
 ## Running locally
 
-Prerequisites: a built `dist/` (`npm run build`) and [k6](https://k6.io/) on PATH. acl-connect
+Prerequisites: a built `dist/` (`npm run pro:build`) and [k6](https://k6.io/) on PATH. acl-connect
 also needs Java + JMeter + the [mqtt-xmeter](https://github.com/emqx/mqtt-jmeter) plugin (its
 canary is skipped if `jmeter` is missing).
 
 Point the suite at local component checkouts via `SMOKE_COMPONENTS_ROOT`:
 
 ```bash
-npm run build
-SMOKE_COMPONENTS_ROOT=~/Desktop npm run test:smoke -- --component=risk-query
+npm run pro:build
+SMOKE_COMPONENTS_ROOT=~/Desktop npm run pro:test:smoke -- --component=risk-query
 ```
 
 Without `SMOKE_COMPONENTS_ROOT`, checkouts are expected in `smokeTests/.components/<dir>` (where
@@ -51,7 +51,7 @@ the CI workflow places them). Deps are installed and early-hints is built on dem
 Each `*.smoke.mjs`:
 
 1. `startCluster(2)` brings up two nodes on isolated loopback addresses, joined and replicating,
-   running `dist/bin/harper.js` via `@harperfast/integration-testing`.
+   running `dist/pro/bin/harper.js` via `@harperfast/integration-testing`.
 2. `deployComponent(...)` calls `targz` then `deploy_component` with `replicated: true, restart: true`.
 3. Seeds via the node's HTTP API using `admin` / `Abc1234!`.
 4. Runs the k6 or JMeter canary and asserts it passed.

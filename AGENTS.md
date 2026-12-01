@@ -6,7 +6,7 @@ This file provides guidance when working with code in this repository.
 
 ## What This Is
 
-Harper is a Node.js unified development platform that fuses a document database (RocksDB-backed), in-memory cache, application runtime, and messaging broker (WebSockets, MQTT, NATS) into a single in-process runtime. This directory is the open-source core (`harper` npm package, Apache-2.0), which is the base for the enterprise `harper-pro` wrapper above it.
+Harper is a Node.js unified development platform that fuses a document database (RocksDB-backed), in-memory cache, application runtime, and messaging broker (WebSockets, MQTT, NATS) into a single in-process runtime. The Apache-2.0 core is published as `harper`. The enterprise distribution shares this checkout and adds the Elastic-2.0 code in [pro/](pro/AGENTS.md).
 
 ---
 
@@ -192,34 +192,6 @@ For megafiles and complex subsystems, the design notes to read first:
 
 ---
 
-## Git / Worktree Setup — Read Before Any Git Operation
-
-This repo lives as a submodule of `harper-pro`. The submodule's git data directory is at
-`../harper-pro/.git/modules/core/` (relative to this repo's root). That directory must contain
-**only git metadata** — `objects/`, `refs/`, `config`, `HEAD`, etc.
-
-**Known recurring failure mode:** If `../harper-pro/.git/modules/core/config` is ever absent or
-replaced by a directory, git silently treats the git data dir as its own work tree. The next
-`git checkout` deposits source files there — including a `config/` directory from the harper
-source tree — which permanently shadows git's config file. Every subsequent agent then hits
-`fatal: unknown error occurred while reading the configuration files` and the cycle repeats.
-
-**Rules to prevent recurrence:**
-
-- Never run `git submodule deinit core` + re-init from the `harper-pro` parent — it regenerates
-  the module config without the required `core.worktree` setting.
-- Never run `git checkout` or `git reset` while your working directory is inside
-  `harper-pro/.git/modules/core/`.
-- If you ever recreate `../harper-pro/.git/modules/core/config` from scratch, it **must** include:
-  ```
-  [core]
-      worktree = ../../../core
-  ```
-- If you see source-tree files (e.g. `server/`, `resources/`, `config/`) appearing inside
-  `../harper-pro/.git/modules/core/`, stop immediately and remove them — they are corrupting the
-  git data directory.
-
----
 
 ## Non-Obvious Constraints
 

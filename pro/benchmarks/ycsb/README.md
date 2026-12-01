@@ -1,8 +1,8 @@
 # YCSB cluster load test (harper-pro)
 
-The 3-node cluster variant of the [core YCSB load test](../../core/benchmarks/ycsb/README.md).
+The 3-node cluster variant of the [core YCSB load test](../../../benchmarks/ycsb/README.md).
 It reuses the core workload generator, REST transport, and harness
-(`core/benchmarks/ycsb/`) and adds the cluster lifecycle: it starts N connected
+(`benchmarks/ycsb/`) and adds the cluster lifecycle: it starts N connected
 Harper Pro nodes (default 3, `threads.count=4` each) with the `usertable` app
 pre-installed, connects them, then drives the YCSB load + run phases **round-robin
 across all nodes** over REST — so writes land on different nodes and propagate via
@@ -11,9 +11,9 @@ cluster replication.
 ## Running
 
 ```sh
-npm run build            # build the Pro distribution (dist/bin/harper.js)
-node benchmarks/ycsb/run-cluster.mts --scale=standard
-node benchmarks/ycsb/run-cluster.mts --scale=quick --nodes=3
+npm run pro:build            # build the checkout entry at dist/pro/bin/harper.js
+node pro/benchmarks/ycsb/run-cluster.mts --scale=standard
+node pro/benchmarks/ycsb/run-cluster.mts --scale=quick --nodes=3
 ```
 
 To run against an already-built distribution elsewhere, set
@@ -46,5 +46,5 @@ account for this:
   read errors. Run it explicitly with `--workloads=D` to observe replication lag,
   interpreting the errors as not-yet-replicated reads rather than failures.
 
-Results are written to `core/benchmarks/ycsb/results/` (git-ignored) as
+Results are written to `benchmarks/ycsb/results/` (git-ignored) as
 `ycsb-cluster-<timestamp>.json`.

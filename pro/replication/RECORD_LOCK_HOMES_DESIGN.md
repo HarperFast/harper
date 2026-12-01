@@ -2,7 +2,7 @@
 
 The harper-pro half of core `resources/record-locks.md` §4. Core requires
 `homeMap(database): LockHomeMap | undefined`, where `LockHomeMap = { generation, homes[],
-homeIncarnation }` (`core/resources/recordLockCoordinator.ts`): an operator-published,
+homeIncarnation }` (`resources/recordLockCoordinator.ts`): an operator-published,
 digest-agreed map, immutable per generation. This note covers the harper-pro mechanism behind it —
 a durable `recordLockHomes` generation record, a peer digest check, the §4.3 change runbook
 (stage → quiesce/fence → drain → activate), and `homeIncarnation` advanced per **coordination

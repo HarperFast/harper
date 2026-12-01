@@ -5,7 +5,7 @@ The after-figures for amortized per-record ownership, against the Ricart–Agraw
 Numbers, not tuning: nothing in the lock protocol was changed to produce them.
 
 ```
-npm run bench:record-locks
+npm run pro:bench:record-locks
 ```
 
 `integrationTests/cluster/recordLockCost.bench.mjs` boots the same 3-node full mesh
@@ -43,7 +43,7 @@ own replacement of the membership epoch with an operator-agreed home map
 (`ClusterLockTransport.homeMap()` instead of `.epoch()`). harper-pro's
 `replication/recordLockTransport.ts` still implements the old `.epoch()`-shaped transport; core's
 `registerClusterLockTransport` requires `homeMap()` at `resources/recordLockCoordinator.ts:1518-1524`
-and throws otherwise. So as of this rebase, `npm run bench:record-locks` cannot start a
+and throws otherwise. So as of this rebase, `npm run pro:bench:record-locks` cannot start a
 `replication.recordLocks`-enabled cluster at all against the pinned `core` — the numbers above remain
 exactly what was measured at `729aefd2`, but re-running them today would require harper-pro's
 transport to be updated to `homeMap()` first. Updating the transport is out of scope for this PR — it
@@ -234,7 +234,7 @@ holds first rather than to a node.
 
 **The key's home for each round is derivable from data already in the committed JSON, and it settles
 most of the above.** `LockStats` exposes each node's coordinator `stats.granted`
-(`core/resources/recordLockCoordinator.ts:699-713`), which is `#grants.size` — the count of keys this
+(`resources/recordLockCoordinator.ts:699-713`), which is `#grants.size` — the count of keys this
 node currently holds an outstanding home-issued delegation grant for. A fresh key's first grant moves
 it by exactly one, on exactly the home node, and every run already snapshots `lockStats` before and
 after each round (`repeat.lockStats`, `hotKey[i].lockStats`). Diffing consecutive snapshots gives the
@@ -262,7 +262,7 @@ home counter core does not currently expose) is still open, but "not settled her
 the existing data already shows.
 
 **The zero in the 423 column is an artifact of the measurement window, and a fourth run confirms
-it.** `DEFAULT_LOCK_TIMEOUT_MS` is 30 s (`core/resources/recordLock.ts:23`) while the rounds above run
+it.** `DEFAULT_LOCK_TIMEOUT_MS` is 30 s (`resources/recordLock.ts:23`) while the rounds above run
 for 15 s, so a contender starved for the whole round still never reaches its timeout. Re-run at
 `RECORD_LOCK_BENCH_HOT_KEY_MS=40000`, past the timeout:
 
@@ -328,7 +328,7 @@ and the zero should not be read as a property.
 the counter still converge exactly. It cannot, on the hot path, until harper#2542 lands — so the
 bench no longer asserts it. It waits for the value the nodes settle on, records `agreedCounter`,
 `lostUpdates` and the full audit, and leaves the judgement to the reader; the call site names
-harper#2542 and §6 step 3. Keeping the assertion would have made `npm run bench:record-locks` fail on
+harper#2542 and §6 step 3. Keeping the assertion would have made `npm run pro:bench:record-locks` fail on
 every run while measuring a guarantee this phase does not offer, and the bench measures rather than
 gates.
 
@@ -378,7 +378,7 @@ section between them.
 
 A `lockRelease` measures 54 B of stored value here against the baseline's 69–70 B, but the two runs
 use different key strings and the payload is `[key, requester, epoch, incarnation, counter]`
-(`core/resources/recordLockCoordinator.ts:220`), so the per-entry widths are not like-for-like. The
+(`resources/recordLockCoordinator.ts:220`), so the per-entry widths are not like-for-like. The
 load-bearing change is the number of entries, not their size.
 
 ## 5. Cost when off
@@ -418,9 +418,9 @@ Unlike the baseline, the mechanism is also verifiable in source rather than only
 baseline run found the earlier branch violating §8 here: the commit-time fence scanned every staged
 write on every commit, so a bulk transaction in a deployment that never registers a transport paid a
 property check per write. That is now latched. `hasLeaseProtectedWrite` is set only where a write
-actually carries a lock handle (`core/resources/DatabaseTransaction.ts:1136`), and the pre-submit
+actually carries a lock handle (`resources/DatabaseTransaction.ts:1136`), and the pre-submit
 fence is guarded on it **in its own loop condition**
-(`core/resources/DatabaseTransaction.ts:1409`), so a transaction with no locked write does not enter
+(`resources/DatabaseTransaction.ts:1409`), so a transaction with no locked write does not enter
 the loop at all — zero iterations, rather than one cheap iteration per write. §8's "ordinary writes
 keep their existing ungated path, with no exception" is met by construction, and the measurement is
 consistent with it.
@@ -433,7 +433,7 @@ bounded below by a delegation lapsing without contention.
 `DELEGATION_LEASE_MS` is 360 s by decision and is a module constant with no override, so it is not
 varied here. What is varied is the caller's own lock lease, which moves the same boundary: a lock
 asking for `lease` is served from a live delegation only while at least that much of the delegation
-is left (`core/resources/recordLockCoordinator.ts:930`), so the **local-serve window is
+is left (`resources/recordLockCoordinator.ts:930`), so the **local-serve window is
 `DELEGATION_LEASE_MS − lease`**. Two leases give two windows, and a fixed access cadence runs against
 each.
 
@@ -542,14 +542,14 @@ at the shipped lease, the `gap / 330` term is a floor rather than the whole cost
 released only on recall or expiry. That is the sizing rule: the resident set is _distinct keys
 touched per lease window_, not locks in flight. The caps are
 `MAX_DELEGATIONS_PER_TABLE = 10 000` and `MAX_DELEGATIONS_PER_REQUESTER = 2 000`
-(`core/resources/recordLockCoordinator.ts:67`), and they are per table, which is what harper#2581
+(`resources/recordLockCoordinator.ts:67`), and they are per table, which is what harper#2581
 says makes the process-wide bound scale with table count.
 
 ## Not measured, and why
 
 - **Cold-key throughput and backlog sensitivity on the recovery path** — §10's own row, and the one
   that can dominate. **Unmeasurable today, and not for want of a harness:** the path does not exist.
-  `core/resources/recordLockCoordinator.ts:43` records that the successor-freshness fence of §7 — the
+  `resources/recordLockCoordinator.ts:43` records that the successor-freshness fence of §7 — the
   inherited `(origin → position)` dependency set on the release entry, and the recovery barrier — is
   deliberately not implemented, and names harper#2542 as the work. There is no barrier to time, no
   position query to count, and no backlog to be sensitive to. The row stays empty on purpose; it is
@@ -562,7 +562,7 @@ says makes the process-wide bound scale with table count.
   promise. Nothing here counts allocations; the repeat-lock latency in (2) is the observable this run
   offers for that path, and it is consistent with the requirement without proving it.
 - **Cap saturation behavior.** `MAX_DELEGATIONS_PER_TABLE` is 10 000 and
-  `MAX_DELEGATIONS_PER_REQUESTER` 2 000 (`core/resources/recordLockCoordinator.ts:67`). The bench
+  `MAX_DELEGATIONS_PER_REQUESTER` 2 000 (`resources/recordLockCoordinator.ts:67`). The bench
   touches at most a few hundred distinct keys, so no arm approaches either cap and the `capacity`
   rejection path is never taken.
 - **Frame deliveries** are still derived from entry counts rather than counted on the wire, for the

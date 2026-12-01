@@ -5,7 +5,7 @@ The harper-pro half of core `resources/record-locks.md` §7. Core owns delegatio
 home merges the release entry's own position into it, and the next grant returns the merged set (or
 `null`, a recovery marker). Core then requires the transport to make that set true locally before
 the grant may admit (`ClusterLockTransport.establishLockFreshness`,
-`core/resources/recordLockCoordinator.ts`):
+`resources/recordLockCoordinator.ts`):
 
 ```ts
 establishLockFreshness(
@@ -173,7 +173,7 @@ origin)` sharing one request and one nonce is only sound for a caller whose depe
   fails latches the pair poisoned in this thread's memory. On the receive loop it also **holds the
   frame and reconnects** (`recordReplicationHole`), so the cursor cannot advance past an
   unrecorded hole. Through core's failure listener it does not: core logs the listener's rejection
-  and the apply loop continues (`notifyReplicatedApplyFailure`, `core/resources/replicatedApplyFailure.ts`), so that hole is visible only
+  and the apply loop continues (`notifyReplicatedApplyFailure`, `resources/replicatedApplyFailure.ts`), so that hole is visible only
   through the latch on the thread that ran the listener. A restart, or the database leaving
   replication here (`releaseRecordLockTransport`), clears the latch; an ownership handoff moves the
   barrier to a thread whose latch never had it — a known gap. One warning names the record and the consequence;

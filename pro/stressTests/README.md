@@ -4,8 +4,8 @@ Load-tier companion to [`smokeTests/`](../smokeTests/README.md). Same deploy/see
 with the v5 QE perf profile restored: multi-minute multi-RPS k6 scenarios for the HTTP components
 and the v5-verbatim JMeter MQTT profile for acl-connect.
 
-Use **smoke** (`npm run test:smoke`) for the nightly pass/fail signal. Use **stress**
-(`npm run test:stress:components`) on demand or weekly. Stress costs ~6 min per k6 component and
+Use **smoke** (`npm run pro:test:smoke`) for the nightly pass/fail signal. Use **stress**
+(`npm run pro:test:stress:components`) on demand or weekly. Stress costs ~6 min per k6 component and
 up to 10 min for acl-connect at v5 load.
 
 Distinct from the replication-layer **Stress Tests** workflow (`integrationTests/stress/`, gated
@@ -36,14 +36,14 @@ Reuses [`smokeTests/lib/`](../smokeTests/lib/) and [`smokeTests/manifest.mjs`](.
 
 ## Running locally
 
-Prerequisites: a built `dist/` (`npm run build`) and [k6](https://k6.io/) on PATH. acl-connect
+Prerequisites: a built `dist/` (`npm run pro:build`) and [k6](https://k6.io/) on PATH. acl-connect
 also needs Java + JMeter + the [mqtt-xmeter](https://github.com/emqx/mqtt-jmeter) plugin (its
 run is skipped if `jmeter` is missing). One k6 component is ~6 min; the full sweep ~25 min (plus
 acl-connect's 10).
 
 ```bash
-npm run build
-SMOKE_COMPONENTS_ROOT=~/Desktop npm run test:stress:components -- --component=risk-query
+npm run pro:build
+SMOKE_COMPONENTS_ROOT=~/Desktop npm run pro:test:stress:components -- --component=risk-query
 ```
 
 ## How a stress run works

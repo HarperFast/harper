@@ -2,7 +2,7 @@
 
 ## Context
 
-Harper's current SQL engine (`core/sqlTranslator/`, `core/dataLayer/SQLSearch.js`) is a two-pass hybrid: AlaSQL parses and also re-executes the entire SQL in-memory over data fetched by `harperBridge`. The fetch step degrades to a full attribute scan whenever the WHERE clause has `OR`, comparators, or any predicate that isn't an indexable equality. Aggregates, GROUP BY, ORDER BY, and LIMIT are all delegated to AlaSQL on materialized arrays (`SQLSearch.js:1175` `alasql.promise(sql, tableData)`), so memory grows with the number of fetched rows, not the number of returned rows.
+Harper's current SQL engine (`sqlTranslator/`, `dataLayer/SQLSearch.js`) is a two-pass hybrid: AlaSQL parses and also re-executes the entire SQL in-memory over data fetched by `harperBridge`. The fetch step degrades to a full attribute scan whenever the WHERE clause has `OR`, comparators, or any predicate that isn't an indexable equality. Aggregates, GROUP BY, ORDER BY, and LIMIT are all delegated to AlaSQL on materialized arrays (`SQLSearch.js:1175` `alasql.promise(sql, tableData)`), so memory grows with the number of fetched rows, not the number of returned rows.
 
 We want a SQL engine built directly on the Resource API (`Table.search`, `Table.get`, `Table.put`, `transaction()`) that:
 
@@ -29,13 +29,13 @@ Implementation will be carried out by a different LLM, so this plan is detailed 
 - Cost-based optimizer with histograms (use simple selectivity heuristics first).
 - Spill-to-disk for sort / hash join / hash aggregate (cap with a configurable row limit and reject above it).
 - Window functions, recursive CTEs, FULL/RIGHT OUTER joins, correlated subqueries — reject in v1; revisit later.
-- Replacing `core/dataLayer/insert.js`, `update.js`, `delete.js` themselves — call them from the new operators or use Resource API directly, but don't refactor those files yet.
+- Replacing `dataLayer/insert.js`, `update.js`, `delete.js` themselves — call them from the new operators or use Resource API directly, but don't refactor those files yet.
 
 ## Key strategic decisions (review before implementation)
 
 These are the defaults I'm recommending. Override before the implementer starts.
 
-1. **Language: TypeScript.** New code under `core/sqlEngine/` is `.ts`. The Resource API is already TS; the parser layer is the only place that touches AlaSQL JS, and that boundary is a single file.
+1. **Language: TypeScript.** New code under `sqlEngine/` is `.ts`. The Resource API is already TS; the parser layer is the only place that touches AlaSQL JS, and that boundary is a single file.
 2. **AlaSQL stays as parser only.** AlaSQL types (`alasql.yy.*`) MUST NOT escape `parser/normalizer.ts`. Everything downstream consumes the internal IR.
 3. **Volcano model with `AsyncIterable`.** Each operator exposes `execute(ctx): AsyncIterable<Row>`. No explicit `open/next/close`. Composes natively with `Table.search`'s return type.
 4. **Strictness on full scans.** New engine inherits `Table.search`'s default `allowFullScan: false`. Per-table or per-query opt-in via a config flag mirrors the Resource API contract.
@@ -117,7 +117,7 @@ type LogicalPlan =
 | `PhysicalFullScan` (opt-in only) | `Table.search({ conditions: [], allowFullScan: true })`.                                                                                                                                                                              |
 | `PhysicalFilter`                 | wraps child iterable; residual predicate compiled by `expressions/compile.ts`.                                                                                                                                                        |
 | `PhysicalProject`                | per-row evaluation of projection list.                                                                                                                                                                                                |
-| `PhysicalRelationshipJoin`       | single `Table.search` using the array-attribute relationship syntax (`core/resources/search.ts:138-196`) — fastest join path when the join is on a declared `relationship` attribute.                                                 |
+| `PhysicalRelationshipJoin`       | single `Table.search` using the array-attribute relationship syntax (`resources/search.ts:138-196`) — fastest join path when the join is on a declared `relationship` attribute.                                                 |
 | `PhysicalIndexNestedLoopJoin`    | outer side streams via index scan; per outer row, probe inner side with `Table.search({ conditions: [{ attribute: innerKey, value: outerRow[outerKey], comparator: 'equals' }] })`. LEFT OUTER fills nulls when probe returns 0 rows. |
 | `PhysicalHashJoin`               | build smaller side into `Map<key, row[]>`; probe the other; cap build size by `sql.maxHashRows`.                                                                                                                                      |
 | `PhysicalNestedLoopJoin`         | only for cross / non-equi join. Last resort.                                                                                                                                                                                          |
@@ -130,7 +130,7 @@ type LogicalPlan =
 | `PhysicalUpdate`                 | inside `transaction()`, drives `selector` plan, calls `Table.patch(id, newValues, ctx)` per row.                                                                                                                                      |
 | `PhysicalDelete`                 | inside `transaction()`, drives `selector` plan, calls `Table.delete(id, ctx)` per row.                                                                                                                                                |
 
-## File tree (new directory `core/sqlEngine/`)
+## File tree (new directory `sqlEngine/`)
 
 ```
 core/sqlEngine/
@@ -216,9 +216,9 @@ core/sqlEngine/
 
 **Modified files (small edits):**
 
-- `core/sqlTranslator/index.js`: in `processAST` (line 130), after the switch resolves `sqlFunction`, route through `core/sqlEngine/router.ts` instead of calling `search`/`convertInsert`/`cbUpdateUpdate`/`deleteTranslator` directly.
+- `sqlTranslator/index.js`: in `processAST` (line 130), after the switch resolves `sqlFunction`, route through `sqlEngine/router.ts` instead of calling `search`/`convertInsert`/`cbUpdateUpdate`/`deleteTranslator` directly.
 - `config/...`: add the `sql.engine`, `sql.allowFullScan`, `sql.maxSortRows`, `sql.maxHashRows` settings (siblings under `sql`, not nested under `engine` — matches `SqlEngineConfig` in `config.ts`).
-- No changes to `core/dataLayer/SQLSearch.js`, `SelectValidator.js`, `sql_statement_bucket.js` until the final cutover phase.
+- No changes to `dataLayer/SQLSearch.js`, `SelectValidator.js`, `sql_statement_bucket.js` until the final cutover phase.
 
 ## Custom function porting
 
@@ -226,9 +226,9 @@ Reuse implementations directly — they're pure JS. The new `functions/registry.
 
 | Source file                                     | Functions                                                                                                                                                                                |
 | ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `core/utility/functions/sql/alaSQLExtension.js` | aggregates: `MAD`, `MEAN`, `MODE`, `PROD`, `MEDIAN`; scalars: `DISTINCT_ARRAY`, `SEARCH_JSON`                                                                                            |
-| `core/utility/functions/date/dateFunctions.js`  | `CURRENT_DATE`, `CURRENT_TIME`, `EXTRACT`, `DATE`, `DATE_FORMAT`, `DATE_ADD`, `DATE_SUB`, `DATE_DIFF`/`DATEDIFF`, `NOW`, `OFFSET_UTC`, `GET_SERVER_TIME`, `GETDATE`, `CURRENT_TIMESTAMP` |
-| `core/utility/functions/geo.js`                 | `GEOAREA`, `GEOCIRCLE`, `GEOCONTAINS`, `GEOCONVERT`, `GEOCROSSES`, `GEODIFFERENCE`, `GEODISTANCE`, `GEOEQUAL`, `GEOLENGTH`, `GEONEAR`                                                    |
+| `utility/functions/sql/alaSQLExtension.js` | aggregates: `MAD`, `MEAN`, `MODE`, `PROD`, `MEDIAN`; scalars: `DISTINCT_ARRAY`, `SEARCH_JSON`                                                                                            |
+| `utility/functions/date/dateFunctions.js`  | `CURRENT_DATE`, `CURRENT_TIME`, `EXTRACT`, `DATE`, `DATE_FORMAT`, `DATE_ADD`, `DATE_SUB`, `DATE_DIFF`/`DATEDIFF`, `NOW`, `OFFSET_UTC`, `GET_SERVER_TIME`, `GETDATE`, `CURRENT_TIMESTAMP` |
+| `utility/functions/geo.js`                 | `GEOAREA`, `GEOCIRCLE`, `GEOCONTAINS`, `GEOCONVERT`, `GEOCROSSES`, `GEODIFFERENCE`, `GEODISTANCE`, `GEOEQUAL`, `GEOLENGTH`, `GEONEAR`                                                    |
 
 Aggregates register `{ factory: () => ({ step(v), finalize() }) }`. AlaSQL's accumulator convention (`(value, accum, row) → newAccum`) wraps trivially. Buffering aggregates (`MAD`, `MEDIAN`, `MODE`) keep all values in the accumulator.
 
@@ -236,9 +236,9 @@ Aggregates register `{ factory: () => ({ step(v), finalize() }) }`. AlaSQL's acc
 
 Each phase leaves the system shippable and behind the flag.
 
-**Phase 0 — Scaffolding.** Create `core/sqlEngine/` skeleton, types, registry, config flag, router. Router always delegates to legacy. No behavior change. Adds `differential.ts` test harness.
+**Phase 0 — Scaffolding.** Create `sqlEngine/` skeleton, types, registry, config flag, router. Router always delegates to legacy. No behavior change. Adds `differential.ts` test harness.
 
-**Phase 1 — Single-table SELECT.** Parser, binder, logical build, R1–R5/R7/R8, `PhysicalIndexScan`/`Filter`/`Project`/`Sort`/`Limit`. Custom date/geo/SEARCH_JSON/DISTINCT_ARRAY scalars. Reject joins, aggregates, subqueries. Differential harness runs the SELECT subset of `core/unitTests/dataLayer/SQLSearch.test.js` and must match.
+**Phase 1 — Single-table SELECT.** Parser, binder, logical build, R1–R5/R7/R8, `PhysicalIndexScan`/`Filter`/`Project`/`Sort`/`Limit`. Custom date/geo/SEARCH_JSON/DISTINCT_ARRAY scalars. Reject joins, aggregates, subqueries. Differential harness runs the SELECT subset of `unitTests/dataLayer/SQLSearch.test.js` and must match.
 
 **Phase 2 — Aggregates & sort variants.** `PhysicalStreamingAggregate`, `PhysicalHashAggregate`, `PhysicalDistinct`; R6; HAVING; aggregate functions (MAD/MEAN/MODE/PROD/MEDIAN/COUNT/SUM/AVG/MIN/MAX). Differential coverage of the aggregate cases in the legacy test suite.
 
@@ -273,7 +273,7 @@ Each phase leaves the system shippable and behind the flag.
 > (b) the binder mutates AST `ExprNode.table` in place — fine today, but revisit
 > before adding plan caching.
 
-**Phase 4 — Mutations.** `PhysicalInsert`/`Update`/`Delete` inside `transaction()`. INSERT supports literals and `INSERT … SELECT`. Response shapes verified against `core/unitTests/dataLayer/insert.test.js`, `update.test.js`, `delete.test.js`, `sql-update.test.js`.
+**Phase 4 — Mutations.** `PhysicalInsert`/`Update`/`Delete` inside `transaction()`. INSERT supports literals and `INSERT … SELECT`. Response shapes verified against `unitTests/dataLayer/insert.test.js`, `update.test.js`, `delete.test.js`, `sql-update.test.js`.
 
 > **Status — IMPLEMENTED (VALUES-form INSERT, UPDATE, DELETE).** What landed:
 >
@@ -308,14 +308,14 @@ Each phase leaves the system shippable and behind the flag.
 >   integration test (boots a local Harper instance, runs INSERT/UPDATE/DELETE
 >   through the new engine, compares to legacy) rather than a unit mock.
 
-**Phase 5 — Cutover.** Flip default to `'auto'`. Burn in for one release, watching logs for fallback warnings. Then flip to `'new'`. Then delete `core/dataLayer/SQLSearch.js`, `core/sqlTranslator/SelectValidator.js`, `sql_statement_bucket.js`, `alasqlFunctionImporter.js`, the SQLSearch-specific helpers in `core/dataLayer/search.js`. Keep `alasql.parse` only.
+**Phase 5 — Cutover.** Flip default to `'auto'`. Burn in for one release, watching logs for fallback warnings. Then flip to `'new'`. Then delete `dataLayer/SQLSearch.js`, `sqlTranslator/SelectValidator.js`, `sql_statement_bucket.js`, `alasqlFunctionImporter.js`, the SQLSearch-specific helpers in `dataLayer/search.js`. Keep `alasql.parse` only.
 
 > **Status (in progress) — parity gate built; default flip BLOCKED.**
 >
 > - **Cutover-readiness differential** (`integrationTests/apiTests/sql-engine-differential.test.mjs`): boots a `new`-side (`HARPER_SQL_ENGINE=auto`, the production cutover setting) and a `legacy`-side instance with identical data and compares responses + persisted state across a 30-case battery (single-table SELECT, OR/NOT/BETWEEN/LIKE/IN, NULL semantics, ORDER BY/LIMIT/OFFSET/DISTINCT, COUNT/SUM/MIN/MAX/AVG/GROUP BY/HAVING, INNER/LEFT join, INSERT/UPDATE/DELETE). Result: **30/30 identical**. Because the new side runs in `auto`, an unsupported query falls back and matches by construction, so the only way to fail is a _silent_ divergence — which is the real cutover risk.
 > - **Trial flip to `auto` (reverted).** Setting the default to `'auto'` and running the _existing_ SQL suite (`delete.test.mjs`) exposed **two blockers the differential battery didn't cover**, so the default was reverted to `'legacy'`:
 >   1. **Literal type-coercion on `IN` — FIXED.** `… WHERE id IN ('5','6')` (string literals) against a numeric column matched in legacy but not the new engine (silent wrong result; `auto` doesn't fall back). Diagnosis (real-instance probe): legacy coerces _only_ for `IN` (both PK and indexed non-PK), not for single `=` (legacy `id = '5'` also returns nothing, so `=` is left strict for parity). Fix: `whereToConditions` now expands each `IN` literal into its loosely-equal variants (numeric-string ↔ number, exact-round-trip guarded) so the numeric branch is still an indexed equality lookup. Covered by the differential's `in-str-pk`/`in-str-nonpk`/`in-mixed` cases + a unit test; `delete.test.mjs` under `auto` dropped from 5 failures to 3 (only blocker 2 remains).
->   2. **`LIKE`-predicate DELETE → 403 — FIXED.** Diagnosis (it was NOT auth): `address` is indexed, so `validateScannable` blessed `ends_with`, but `Table.search` marks `ends_with`/`contains` (and non-null `ne`) as `needFullScan` and throws a `ClientError(403)` (`core/resources/search.ts:328`), which is not an `EngineUnsupportedError` so `auto` didn't fall back. Fix: `validateScannable.conditionUsesIndex` no longer counts `ends_with`/`contains`/non-null-`ne` as index-driving (mirrors search.ts's `needFullScan`), so a standalone suffix/substring LIKE is rejected → falls back to legacy; combined with an index-driving condition it still pushes as a filter. Also hardened `runMutation` to build the selector plan BEFORE opening the write transaction, so a planning rejection falls back cleanly without opening/aborting a txn. Covered by `like-suffix-standalone`/`like-contains-standalone` differential cases + unit regressions; `delete.test.mjs` under `auto` is now 76/76.
+>   2. **`LIKE`-predicate DELETE → 403 — FIXED.** Diagnosis (it was NOT auth): `address` is indexed, so `validateScannable` blessed `ends_with`, but `Table.search` marks `ends_with`/`contains` (and non-null `ne`) as `needFullScan` and throws a `ClientError(403)` (`resources/search.ts:328`), which is not an `EngineUnsupportedError` so `auto` didn't fall back. Fix: `validateScannable.conditionUsesIndex` no longer counts `ends_with`/`contains`/non-null-`ne` as index-driving (mirrors search.ts's `needFullScan`), so a standalone suffix/substring LIKE is rejected → falls back to legacy; combined with an index-driving condition it still pushes as a filter. Also hardened `runMutation` to build the selector plan BEFORE opening the write transaction, so a planning rejection falls back cleanly without opening/aborting a txn. Covered by `like-suffix-standalone`/`like-contains-standalone` differential cases + unit regressions; `delete.test.mjs` under `auto` is now 76/76.
 > - **Cutover checklist** (do in order): (a) ✅ blockers 1 (coercion) + 2 (LIKE-403) fixed with differential + unit regressions; (b) ✅ FULL existing SQL suite under `auto` driven green — `northwind.test.mjs` (573 SQL ops) and `delete.test.mjs` (76) both **0 failures**; (c) ✅ **default flipped `legacy → 'auto'`** (`config.ts` `DEFAULTS.engine`) — re-validated by running northwind + delete with NO `HARPER_SQL_ENGINE` override (they now exercise the real `auto` default): still 0 failures. CI runs the full SQL suite under the new default as the comprehensive gate; (d) burn in one release watching `sql-engine v2 fallback:` log lines; (e) flip to `'new'`; (f) delete the legacy SQL path.
 >
 > **Northwind spot-check under `auto` (573 SQL tests) — RESOLVED (0 failures).** First run: 16 failures. Fixed in order:
@@ -332,13 +332,13 @@ Each phase leaves the system shippable and behind the flag.
 ## Verification (testing strategy)
 
 1. **Differential test harness** (`diff/differential.ts`): runs each query through both engines, normalizes results (sort by JSON serialization when no ORDER BY, normalize `undefined → null`), deep-equals.
-2. **Replay legacy test corpus.** Extract SQL strings from `core/unitTests/dataLayer/SQLSearch.test.js` (1745 lines), `core/unitTests/sqlTranslator/sql_statement_bucket.test.js`, `core/unitTests/sqlTranslator/alasqlFunctionImporter.test.js`, `core/unitTests/dataLayer/sql-update.test.js`, `core/unitTests/dataLayer/insert.test.js`, `core/unitTests/dataLayer/delete.test.js`. Each existing case becomes a differential case. Anything that throws `EngineUnsupportedError` lands in an `unsupported.txt` audit file (expected to shrink phase by phase).
-3. **Per-operator unit tests** in `core/unitTests/sqlEngine/` mirroring the file tree.
+2. **Replay legacy test corpus.** Extract SQL strings from `unitTests/dataLayer/SQLSearch.test.js` (1745 lines), `unitTests/sqlTranslator/sql_statement_bucket.test.js`, `unitTests/sqlTranslator/alasqlFunctionImporter.test.js`, `unitTests/dataLayer/sql-update.test.js`, `unitTests/dataLayer/insert.test.js`, `unitTests/dataLayer/delete.test.js`. Each existing case becomes a differential case. Anything that throws `EngineUnsupportedError` lands in an `unsupported.txt` audit file (expected to shrink phase by phase).
+3. **Per-operator unit tests** in `unitTests/sqlEngine/` mirroring the file tree.
 4. **Property tests** with `fast-check` on:
    - random AND/OR/NOT predicate trees (truth-equivalence vs a reference evaluator),
    - aggregator parity vs AlaSQL on random number arrays,
    - LIKE pattern → comparator mapping.
-5. **Integration tests** under `core/integrationTests/sqlEngine/` using real LMDB.
+5. **Integration tests** under `integrationTests/sqlEngine/` using real LMDB.
 6. **Performance regression**: a subset of the legacy corpus run with timings; budget ≤ legacy time. Particular attention to:
    - WHERE with OR / comparators (legacy degrades to full scans here),
    - GROUP BY with index-aligned keys (new engine should stream; legacy materializes),
@@ -360,19 +360,19 @@ Each phase leaves the system shippable and behind the flag.
 
 ## Critical files to modify
 
-- `/home/kzyp/dev/harper-pro/core/sqlTranslator/index.js` — wire router into `processAST` (line 130).
-- `/home/kzyp/dev/harper-pro/core/sqlEngine/**` — entire new directory.
-- `/home/kzyp/dev/harper-pro/config/...` — add `sql.engine` flag.
-- `/home/kzyp/dev/harper-pro/core/unitTests/sqlEngine/**` — new tests.
-- `/home/kzyp/dev/harper-pro/core/integrationTests/sqlEngine/**` — new integration tests.
-- (Phase 5 deletions) `core/dataLayer/SQLSearch.js`, `core/sqlTranslator/SelectValidator.js`, `core/sqlTranslator/sql_statement_bucket.js`, `core/sqlTranslator/alasqlFunctionImporter.js`.
+- `sqlTranslator/index.js` — wire router into `processAST` (line 130).
+- `sqlEngine/**` — entire new directory.
+- `config/...` — add `sql.engine` flag.
+- `unitTests/sqlEngine/**` — new tests.
+- `integrationTests/sqlEngine/**` — new integration tests.
+- (Phase 5 deletions) `dataLayer/SQLSearch.js`, `sqlTranslator/SelectValidator.js`, `sqlTranslator/sql_statement_bucket.js`, `sqlTranslator/alasqlFunctionImporter.js`.
 
 ## Critical files to read & reuse
 
-- `core/resources/Table.ts` — `search` (line 1983), `put` (1461), `create` (1500), `patch` (1538), `delete` (1905); `attributes`, `primaryKey`, `indices`.
-- `core/resources/search.ts` — condition shape, comparators, relationship-attribute join syntax (138–196), selectivity estimates, `prepareConditions`.
-- `core/resources/transaction.ts` — `transaction(context, async () => {...})` for atomic mutations.
-- `core/resources/databases.ts` — table resolution.
-- `core/utility/functions/sql/alaSQLExtension.js`, `core/utility/functions/date/dateFunctions.js`, `core/utility/functions/geo.js` — pure-JS function bodies to reuse.
-- `core/utility/operation_authorization.js` — `verifyPermsAst` to keep on the AlaSQL AST boundary.
-- `core/dataLayer/SQLSearch.js` — read for AlaSQL-quirk workaround inventory before Phase 1.
+- `resources/Table.ts` — `search` (line 1983), `put` (1461), `create` (1500), `patch` (1538), `delete` (1905); `attributes`, `primaryKey`, `indices`.
+- `resources/search.ts` — condition shape, comparators, relationship-attribute join syntax (138–196), selectivity estimates, `prepareConditions`.
+- `resources/transaction.ts` — `transaction(context, async () => {...})` for atomic mutations.
+- `resources/databases.ts` — table resolution.
+- `utility/functions/sql/alaSQLExtension.js`, `utility/functions/date/dateFunctions.js`, `utility/functions/geo.js` — pure-JS function bodies to reuse.
+- `utility/operation_authorization.js` — `verifyPermsAst` to keep on the AlaSQL AST boundary.
+- `dataLayer/SQLSearch.js` — read for AlaSQL-quirk workaround inventory before Phase 1.

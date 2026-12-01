@@ -4,7 +4,7 @@ The before-figures the replacement protocol (harper `docs/record-lock-ownership.
 Numbers, not tuning: nothing in the lock protocol was changed to produce them.
 
 ```
-npm run bench:record-locks
+npm run pro:bench:record-locks
 ```
 
 `integrationTests/cluster/recordLockCost.bench.mjs` boots the same 3-node full mesh

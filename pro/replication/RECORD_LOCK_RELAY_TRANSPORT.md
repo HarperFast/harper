@@ -3,13 +3,13 @@
 At `threads.count = N` one worker coordinates a database and the other `N-1` relay every `lock()` to
 it (`replication/DESIGN.md`, the owner-relay bullet). So `(N-1)/N` of locks pay a thread round trip
 that an on-owner lock does not — and on Linux the default `threads.count` is one less than the
-logical CPU count (`core/validation/configValidator.ts`), so that is 18 of 19 locks on this
+logical CPU count (`validation/configValidator.ts`), so that is 18 of 19 locks on this
 20-thread box. macOS and Windows default to 1 worker and never reach this path. This records what
 that round trip actually costs, whether `rocksdb-js`'s `notify()` or its cross-thread shared buffers
 can remove it, and why the answer is "not inside this PR".
 
 ```
-npm run bench:record-lock-relay
+npm run pro:bench:record-lock-relay
 ```
 
 `benchmarks/recordLockRelay/transport.bench.mjs` — one process, one extra worker, no cluster. Raw
@@ -99,7 +99,7 @@ top of a landed relay, not a replacement for it.
 **The fence cannot use the native key lock, so the relay's message machinery survives in full.**
 A recall must stop a delegate from _committing_, not merely from admitting: a caller that staged a
 write and then called `unlock()` has given the native key back, and its write is still in its
-transaction (`core/resources/recordLock.ts` `revokeLease()`, and the `Delegation.admissions` comment
+transaction (`resources/recordLock.ts` `revokeLease()`, and the `Delegation.admissions` comment
 in `recordLockCoordinator.ts` — §6 revokes capability, not admission). The thing a fence sets is
 `handle.expired`, a field in the calling worker's own isolate that no other thread can reach. So the
 owner must still send a revoke to the holding thread and still wait for its ack before it writes
@@ -147,7 +147,7 @@ no shared-memory allocator to write; a slot is freed when the last reference to 
 ## Engine
 
 The bench opens a `RocksDatabase` because v5 opens its record stores on `@harperfast/rocksdb-js`
-(`core/resources/databases.ts`, `auditStore.ts`) and the native key lock these locks already take is
+(`resources/databases.ts`, `auditStore.ts`) and the native key lock these locks already take is
 that engine's. The two results are not equally portable, and the difference points the same way as
 the verdict above: `lmdb` exposes `tryLock`, `unlock` and `getUserSharedBuffer`, so the shared-slot
 fast path is an engine-agnostic design, while it has **no** `notify` — a `notify()`-based transport
@@ -164,7 +164,7 @@ misordering required. A review round re-ruled the item to major on exactly that 
 probed here rather than left as an inference.
 
 ```
-npm run probe:record-lock-exit-commit
+npm run pro:probe:record-lock-exit-commit
 ```
 
 `benchmarks/recordLockExitCommit/` terminates a worker that has handed writes to the engine and

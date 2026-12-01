@@ -4,7 +4,7 @@
 
 The bug (Resource SDK `tables.X.search` returns subset after Harper restart, ops API returns full set) does NOT reproduce in any of these scenarios:
 
-**Unit test layer (`core/unitTests/resources/indexSearchAfterRestart.test.js`):**
+**Unit test layer (`unitTests/resources/indexSearchAfterRestart.test.js`):**
 
 - In-process `resetDatabases()` + search by indexed attribute. **Passes.**
 - Real subprocess boundary (writer forks, exits, reader opens same DB). **Passes.**
@@ -34,7 +34,7 @@ The cluster tests in this PR depended on `add_node_back` being registered on wor
 - `integrationTests/cluster/issue135-resource-search-after-restart.test.mjs` — Scenario A (single-node)
 - `integrationTests/cluster/issue135-replicated-search-after-restart.test.mjs` — Scenario B (multi-node)
 - `integrationTests/cluster/issue135-fixture/` — fixture component (SearchCount resource + ScoreEvidence schema)
-- `core/unitTests/resources/indexSearchAfterRestart.test.js` — unit-level negative results
+- `unitTests/resources/indexSearchAfterRestart.test.js` — unit-level negative results
 
 The two integration suites are in separate files because `node --test` runs top-level suites concurrently; colocating them caused cluster setup and single-node restart timing to interfere.
 
