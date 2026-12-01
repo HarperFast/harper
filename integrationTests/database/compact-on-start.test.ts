@@ -163,7 +163,7 @@ suite(
 		before(
 			async () => {
 				await startHarper(ctx, {
-					config: { threads: { count: 1 } },
+					config: { threads: { count: 1 }, logging: { rotation: { enabled: false } } },
 					env: { HARPER_STORAGE_ENGINE: 'lmdb' },
 					startupTimeoutMs: BOOT_TIMEOUT_MS,
 				});
@@ -183,7 +183,7 @@ suite(
 				});
 
 				await startHarper(ctx, {
-					config: { threads: { count: 1 } },
+					config: { threads: { count: 1 }, logging: { rotation: { enabled: false } } },
 					env: {},
 					startupTimeoutMs: BOOT_TIMEOUT_MS,
 				});
