@@ -4163,6 +4163,29 @@ export async function assessBlobReferences(
 }
 
 /**
+ * The highest blob file ID a retained audit entry references. History can hold a file no current record
+ * does, as the orphan scan recognizes, so a floor from current records alone could let a new blob take the
+ * path of one a historical read still returns.
+ */
+export async function highestAuditedBlobFileId(auditStore: any): Promise<number> {
+	let highest = 0;
+	if (!auditStore?.tableStores) return highest;
+	let i = 0;
+	for (const auditRecord of auditStore.getRange({ start: 1, snapshot: false })) {
+		const primaryStore = auditStore.tableStores[auditRecord.tableId];
+		if (primaryStore) {
+			findBlobsInObject(auditRecord.getValue(primaryStore), (blob) => {
+				if (!(blob instanceof FileBackedBlob)) return;
+				const fileId = storageInfoForBlob.get(blob)?.fileId;
+				if (fileId != null) highest = Math.max(highest, parseInt(fileId, 16));
+			});
+		}
+		if (++i % 1000 === 0) await rest();
+	}
+	return highest;
+}
+
+/**
  * Async generator that yields records whose referenced blob files are missing, truncated, or in an
  * error state. Used by the blob repair sweep to find candidates for peer-fetched recovery.
  * Only scans the primary store (current record versions); audit-log blobs are not checked.

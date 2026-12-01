@@ -12,6 +12,7 @@ const {
 	classifyRestoredBlobFile,
 	createCaptureMarker,
 	getFilePathForBlob,
+	highestAuditedBlobFileId,
 	readBlobFileIdFloor,
 } = require('#src/resources/blob');
 const { waitFor } = require('../waitFor.js');
@@ -181,6 +182,25 @@ describe('restored blob assessment', function () {
 			});
 			const lenient = [...Table.primaryStore.getRange({ snapshot: false })].map(({ key }) => key);
 			assert.deepStrictEqual(lenient, [1, 2, 3], 'other reads still decode leniently after the scan fails');
+		});
+	});
+
+	describe('highestAuditedBlobFileId', function () {
+		it('finds a file only the history references, which the current records do not', async function () {
+			if (isLMDB) this.skip();
+			const { name, Table } = newTable();
+			const path = await putBlob(Table, 1);
+			await Table.put({ id: 1 });
+			const fileId = parseInt(
+				path
+					.split(sep)
+					.slice(-3)
+					.map((segment) => segment.padStart(3, '0'))
+					.join(''),
+				16
+			);
+			assert.strictEqual((await assessBlobReferences({ [name]: Table })).highestFileId, 0);
+			assert.ok((await highestAuditedBlobFileId(Table.auditStore)) >= fileId);
 		});
 	});
 

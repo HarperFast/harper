@@ -18,6 +18,7 @@ import {
 	assessBlobReferences,
 	databasePaths,
 	getBlobPathsForDatabaseName,
+	highestAuditedBlobFileId,
 	raiseBlobFileIdFloor,
 	type BlobReferenceAssessment,
 } from '../resources/blob.ts';
@@ -256,8 +257,12 @@ async function prove(args: ApplyAndProveArgs, options: ProveOptions = {}): Promi
 				409
 			);
 		}
-		// a counter seeded from the files on disk alone would hand out ids these records already reference
-		await raiseBlobFileIdFloor((generation.rootStore as any).auditStore, assessment.highestFileId);
+		// a counter seeded from the files on disk alone would hand out ids these records, or their history, reference
+		const auditStore = (generation.rootStore as any).auditStore;
+		await raiseBlobFileIdFloor(
+			auditStore,
+			Math.max(assessment.highestFileId, await highestAuditedBlobFileId(auditStore))
+		);
 		const blobs: RestoreEvidence['blobs'] =
 			blobIntegrity === 'failed'
 				? { blob_integrity: 'unverified', waived: true, ...assessment }

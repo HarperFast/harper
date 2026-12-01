@@ -28,7 +28,7 @@ const {
 	resolveDatabasePath,
 	table,
 } = require('#src/resources/databases');
-const { createBlob, getBlobPathsForDatabaseName } = require('#src/resources/blob');
+const { createBlob, getBlobPathsForDatabaseName, getFilePathForBlob } = require('#src/resources/blob');
 const { setAnalyticsEnabled } = require('#src/resources/analytics/write');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { getOperationFunction } = require('#src/server/serverHelpers/serverUtilities');
@@ -941,6 +941,31 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			assert.strictEqual(result.blob_integrity, 'verified');
 			assert.deepStrictEqual(await snapshot(loadedItems(name)), archived);
 			assert.deepStrictEqual(stagingLeft(name), []);
+		});
+
+		it('never gives a new blob the file of one only the history references, restored into empty blob roots', async function () {
+			const name = `restore_archive_${process.pid}_${++sequence}`;
+			databases.push(name);
+			const Items = table(definition(name));
+			const historical = await createBlob(randomBytes(BLOB_BYTES));
+			await Items.put({ id: 'h', label: 'with a blob', data: historical });
+			await historical.written;
+			// the current record no longer references it; its audit entry still does
+			await Items.put({ id: 'h', label: 'without' });
+			await Items.primaryStore.rootStore.flush();
+			const archive = await archiveOf(Items, name, { excludeBlobs: true });
+			const clone = `${name}_clone`;
+			databases.push(clone);
+
+			const { result } = await uploadAndRun(clone, archive, { allow_engine_only: true });
+			assert.strictEqual(result.blobs?.references ?? 0, 0, 'precondition: no current record references a file');
+
+			const restored = loadedItems(clone);
+			const fresh = await createBlob(randomBytes(BLOB_BYTES));
+			await restored.put({ id: 'n', label: 'after the restore', data: fresh });
+			await fresh.written;
+			const fileOf = (database, blob) => relative(getBlobPathsForDatabaseName(database)[0], getFilePathForBlob(blob));
+			assert.notStrictEqual(fileOf(clone, fresh), fileOf(name, historical));
 		});
 
 		it('with on_restart=true, is swapped in and proven by the next startup', async function () {
