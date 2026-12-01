@@ -248,10 +248,12 @@ if (resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
 	console.error(
 		`staged ${result.files} files in ${posix.join(STAGE)} (${result.written} written, ${result.removed} removed)`
 	);
-	if (!result.linked) console.error('no node_modules at the repository root: run npm ci there, then stage again');
+	if (!result.linked) {
+		console.error('no node_modules at the repository root: run npm ci there, then stage again');
+		process.exit(1);
+	}
 	if (args[0] === '--run') {
 		if (!args[1]) throw new Error('Usage: stage.mts --run <npm script> [args...]');
-		if (!result.linked) process.exit(1);
 		const npm = spawnSync('npm', ['run', ...args.slice(1)], {
 			cwd: result.stageDir,
 			stdio: 'inherit',

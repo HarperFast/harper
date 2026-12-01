@@ -5,7 +5,7 @@
 // out but never installs cannot stage (the stage tool needs the root install); it runs in pro/.
 import { type Document, isMap, isScalar, isSeq, parseDocument, type YAMLMap, type YAMLSeq } from 'yaml';
 
-export const STAGE = 'pro-stage';
+const STAGE = 'pro-stage';
 
 /** Dropped rather than moved, with the reason recorded in the commit message. */
 export const droppedWorkflows: Record<string, string> = {
@@ -41,7 +41,7 @@ const pathActions: [RegExp, string[]][] = [
 ];
 
 /** A workspace path an action reads: pro's own files now live in `home` (the stage or pro/). */
-export function homePath(path: string, home: string): string {
+function homePath(path: string, home: string): string {
 	const trimmed = path.trim();
 	if (trimmed.startsWith('!')) return path.replace(trimmed, '!' + homePath(trimmed.slice(1), home).trim());
 	if (!trimmed || /^[/~$]/.test(trimmed) || trimmed.startsWith('node_modules')) return path;
@@ -49,7 +49,7 @@ export function homePath(path: string, home: string): string {
 }
 
 /** A trigger path filter, in repository terms: pro's files are under pro/, core's at the root. */
-export function triggerPath(pattern: string) {
+function triggerPath(pattern: string) {
 	const negated = pattern.startsWith('!');
 	const path = negated ? pattern.slice(1) : pattern;
 	let moved: string;
