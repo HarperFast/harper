@@ -997,6 +997,8 @@ jobs:
 				['windows-11-arm', true],
 				['{ group: deployers, labels: [windows-2025] }', undefined],
 				['[self-hosted, windows-latest]', undefined],
+				['[deployers, windows-latest]', undefined],
+				['[windows-latest]', true],
 				['${{ matrix.os }}', undefined],
 				['deployers', undefined],
 				['windows-deploy', undefined],
@@ -1041,7 +1043,12 @@ jobs:
 				passesTargetToDeployAction(onRunner(withEarlierStep(inherited, lowerCase), 'windows-latest'), NAME),
 				undefined
 			);
-			for (const read of ['echo "deploying to $PREVIEW_URL"', 'Write-Host $Env:PREVIEW_URL']) {
+			for (const read of [
+				'echo "deploying to $PREVIEW_URL"',
+				'Write-Host $Env:PREVIEW_URL',
+				'Write-Host ${env:PREVIEW_URL}',
+				'echo "${{ ENV.PREVIEW_URL }}"',
+			]) {
 				const reads = `      - run: ${read}\n`;
 				assert.strictEqual(passesTargetToDeployAction(withEarlierStep(inherited, reads), NAME), true, read);
 			}
