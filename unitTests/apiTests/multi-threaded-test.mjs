@@ -25,6 +25,7 @@ describe('Multi-threaded cache updates', function () {
 
 	after(async function () {
 		this.timeout(10_000);
+		console.log('[multi-worker cache] stopping HTTP workers');
 		setTerminateTimeout(100);
 		await shutdownWorkers('http');
 	});
@@ -110,6 +111,7 @@ describe('Multi-threaded cache updates', function () {
 				`expected >200 total SimpleCache invalidate history entries across ids 20-29, got ${totalCacheInvalidates}`
 			);
 		} catch (error) {
+			console.error(`[multi-worker cache] ${error.message}`);
 			await Promise.allSettled(responses);
 			throw error;
 		}

@@ -199,6 +199,21 @@ describe('delegated reads reusing one query object', function () {
 		}
 	}
 
+	it('does not let a replay function call property bypass detached conditions', function () {
+		const original = [{ attribute: 'id', value: ['e1', 'e2'] }];
+		const wrapped = copyQueryConditions(
+			(function* () {
+				yield* original;
+			})()
+		);
+		wrapped[Symbol.iterator].call = () => original.values();
+		const copied = copyQueryConditions(wrapped);
+		const first = [...copied];
+		first[0].value.push('changed');
+		assert.deepStrictEqual(original, [{ attribute: 'id', value: ['e1', 'e2'] }]);
+		assert.deepStrictEqual([...copied], original);
+	});
+
 	it('rethrows the original iterator failure through nested replay wrappers', function () {
 		const error = new Error('nested iterator failure');
 		const source = (function* () {

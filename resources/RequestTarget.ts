@@ -77,7 +77,7 @@ function snapshotQueryIterator(source: any, iteratorMethod: () => Iterator<any>)
 
 function replayIterator(source: any, iteratorMethod?: () => Iterator<any>): Iterator<any> {
 	const method = iteratorMethod ?? source[Symbol.iterator];
-	if (ownedReplays.has(method)) return method.call(source);
+	if (ownedReplays.has(method)) return method();
 	return cloneConditions(snapshotQueryIterator(source, method), true)[Symbol.iterator]();
 }
 
@@ -92,7 +92,7 @@ export function queryIdParts(source: any): any[] {
 	let values = source;
 	if (!Array.isArray(source)) {
 		const method = source[Symbol.iterator];
-		values = ownedReplays.has(method) ? method.call(source) : snapshotQueryIterator(source, method);
+		values = ownedReplays.has(method) ? method() : snapshotQueryIterator(source, method);
 	}
 	for (const part of values) {
 		if (typeof part === 'object' && part) break;
