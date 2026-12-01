@@ -2581,7 +2581,7 @@ From v5.5.0 it also restores a [`get_backup`](#get_backup) archive (`harper rest
 
 <VersionBadge version="v5.5.0" />
 
-Restores a database from a [`get_backup`](#get_backup) archive sent as the `payload`, the last part of a `multipart/form-data` request, as a background [job](#jobs). It takes the fields `restore_backup` takes for an archive; `harper restore_backup database=dev file=./dev.tar.gz` sends it. It is an operation of its own because a server without archive restore refuses it, where it would ignore an archive sent with `restore_backup` and restore its latest managed backup — see [restoring a `get_backup` archive](../backups/operations.md#restoring-a-get_backup-archive).
+Restores a database from a [`get_backup`](#get_backup) archive sent as the `payload`, the last part of a `multipart/form-data` request, as a background [job](#jobs). It takes the fields `restore_backup` takes for an archive; `harper restore_backup database=dev file=./dev.tar.gz` sends it. It is an operation of its own because a server without archive restore refuses it, where it would ignore an archive sent with `restore_backup` and restore its latest managed backup — see [restoring a `get_backup` archive](../backups/operations.md#restoring-a-get_backup-archive). A role's `operations` allowlist grants it by listing `restore_backup`, the command that sends it.
 
 ```bash
 curl -u admin:password -F operation=restore_backup_archive -F database=dev -F payload=@dev.tar.gz http://localhost:9925/
