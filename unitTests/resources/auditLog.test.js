@@ -29,6 +29,8 @@ const { join } = require('node:path');
 const { waitFor } = require('../waitFor');
 const { transaction } = require('#src/resources/transaction');
 const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
+const { getThisNodeName } = require('#src/server/nodeName');
+const { pack } = require('msgpackr');
 const { AUDIT_STORE_NAME } = require('#src/utility/lmdb/terms');
 const harperLogger = require('#js/utility/logging/harper_logger');
 const { logger } = require('#src/utility/logging/logger');
@@ -1781,7 +1783,13 @@ describe('Audit log', () => {
 
 	it('addLogToMaps assigns nodeId 0 to the local log and populates nodeLogs[0]', () => {
 		const fakeLog = { query: () => null, addEntry: () => null, on: () => null };
-		const fakeRoot = { useLog: () => fakeLog, on: () => null, listLogs: () => [] };
+		// the id comes from the database's node-id mapping
+		const fakeRoot = {
+			useLog: () => fakeLog,
+			on: () => null,
+			listLogs: () => [],
+			getBinarySync: () => pack({ remoteNameToId: { [getThisNodeName()]: 0 } }),
+		};
 		const store = new RocksTransactionLogStore(fakeRoot);
 		store.nodeLogs = [];
 		const nodeId = store.addLogToMaps('local', fakeLog);
