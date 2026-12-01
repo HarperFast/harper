@@ -44,18 +44,16 @@ import {
 	HAS_ADDITIONAL_AUDIT_REFS,
 } from '../resources/RecordEncoder.ts';
 
-function notifyAndLog(message: string) {
-	hdbLogger.notify(message);
-	// Avoid duplicating lines on stdout when the logger already mirrors to stdStreams/DEV_MODE,
-	// and suppress stdio capture so logging.console does not write a second copy to hdb.log.
-	if (get(CONFIG_PARAMS.LOGGING_STDSTREAMS) !== true && !process.env.DEV_MODE) {
-		if (hdbLogger.suppressLogging) hdbLogger.suppressLogging(() => console.log(message));
-		else console.log(message);
+function logAndEcho(level: 'notify' | 'warn' | 'error', ...args: any[]) {
+	hdbLogger[level](...args);
+	if (!hdbLogger.logsToStdStreams()) {
+		const consoleMethod = level === 'notify' ? 'log' : level;
+		hdbLogger.suppressLogging(() => console[consoleMethod](...args));
 	}
 }
 
 export async function compactOnStart() {
-	notifyAndLog('Running compact on start');
+	logAndEcho('notify', 'Running compact on start');
 
 	// Create compact copy and backup
 	const rootPath = get(CONFIG_PARAMS.ROOTPATH);
@@ -77,8 +75,7 @@ export async function compactOnStart() {
 		updateConfigValue(CONFIG_PARAMS.STORAGE_COMPACTONSTART, false);
 		updateConfigObject(CONFIG_PARAMS.STORAGE_COMPACTONSTART, false);
 	} catch (error) {
-		hdbLogger.warn('Skipping compaction because the startup flag could not be cleared', error);
-		console.warn('Skipping compaction because the startup flag could not be cleared', error);
+		logAndEcho('warn', 'Skipping compaction because the startup flag could not be cleared', error);
 		return;
 	}
 
@@ -87,16 +84,19 @@ export async function compactOnStart() {
 		for (const databaseName in databases) {
 			if (databaseName === 'system') continue;
 			if (databaseName.endsWith('-copy')) {
-				notifyAndLog(`Skipping compaction of database ${databaseName}: database names ending with '-copy' are skipped`);
+				logAndEcho(
+					'notify',
+					`Skipping compaction of database ${databaseName}: database names ending with '-copy' are skipped`
+				);
 				continue; // don't copy the copy
 			}
 			const rootStores = getRootStores(databases[databaseName]);
 			if (rootStores.size === 0) {
-				notifyAndLog(`Couldn't find any tables in database ${databaseName}, skipping`);
+				logAndEcho('notify', `Couldn't find any tables in database ${databaseName}, skipping`);
 				continue;
 			}
 			if ([...rootStores].some((rootStore) => rootStore instanceof RocksDatabase)) {
-				notifyAndLog(`Database ${databaseName} is RocksDB, which compacts itself, skipping`);
+				logAndEcho('notify', `Database ${databaseName} is RocksDB, which compacts itself, skipping`);
 				continue;
 			}
 			// Compaction replaces one environment file, and leaves the blob roots alone because the
@@ -104,17 +104,19 @@ export async function compactOnStart() {
 			// environments have no single file to replace, so compacting them would relocate tables and
 			// strand their blobs.
 			if (rootStores.size > 1) {
-				const message = `Skipping compaction of database ${databaseName}: its tables span ${rootStores.size} storage environments (table-specific paths), which compaction cannot replace as one file`;
-				hdbLogger.warn(message);
-				console.warn(message);
+				logAndEcho(
+					'warn',
+					`Skipping compaction of database ${databaseName}: its tables span ${rootStores.size} storage environments (table-specific paths), which compaction cannot replace as one file`
+				);
 				continue;
 			}
 			const [rootStore] = rootStores;
 			const closeSource = prepareLmdbCompaction(databaseName, rootStore);
 			if (!closeSource) {
-				const message = `Skipping compaction of database ${databaseName}: its storage is shared with the system database or other database handles`;
-				hdbLogger.warn(message);
-				console.warn(message);
+				logAndEcho(
+					'warn',
+					`Skipping compaction of database ${databaseName}: its storage is shared with the system database or other database handles`
+				);
 				continue;
 			}
 			const dbPath = rootStore.path;
@@ -122,13 +124,15 @@ export async function compactOnStart() {
 			const backupDest = join(rootPath, 'backup', `${databaseName}-unverified-compaction-${randomUUID()}.mdb`);
 			const copyDest = join(rootPath, DATABASES_DIR_NAME, databaseName + '-copy.mdb');
 			if (existsSync(copyDest)) {
-				const message = `Skipping compaction of database ${databaseName}: ${copyDest} already exists; inspect and rename or remove it, then re-enable '${CONFIG_PARAMS.STORAGE_COMPACTONSTART}' before retrying (this run already disabled it)`;
-				hdbLogger.warn(message);
-				console.warn(message);
+				logAndEcho(
+					'warn',
+					`Skipping compaction of database ${databaseName}: ${copyDest} already exists; inspect and rename or remove it, then re-enable '${CONFIG_PARAMS.STORAGE_COMPACTONSTART}' before retrying (this run already disabled it)`
+				);
 				continue;
 			}
 			const recordCount = await getTotalDBRecordCount(databaseName);
-			notifyAndLog(
+			logAndEcho(
+				'notify',
 				`Database ${databaseName} before compact has a total record count of ${recordCount ?? 'unavailable'}`
 			);
 			const compactionState = {
@@ -155,17 +159,16 @@ export async function compactOnStart() {
 
 			// The backup is the only rollback for the overwrite below, so a failed backup fails the
 			// compaction (leaving the source in place) instead of overwriting the only copy.
-			notifyAndLog(`Backing up ${databaseName} to ${backupDest}`);
+			logAndEcho('notify', `Backing up ${databaseName} to ${backupDest}`);
 			await move(dbPath, backupDest);
 			compactionState.backedUp = true;
 			// Move compacted DB to back to original DB path
-			notifyAndLog(`Moving copy compacted ${databaseName} to ${dbPath}`);
+			logAndEcho('notify', `Moving copy compacted ${databaseName} to ${dbPath}`);
 			await move(copyDest, dbPath, { overwrite: true });
 			await remove(copyDest + '-lock').catch((error) => hdbLogger.warn('Could not remove compaction lock', error));
 		}
 	} catch (err) {
-		hdbLogger.error('Error compacting database, rolling back operation', err);
-		console.error('Error compacting database, rolling back operation', err);
+		logAndEcho('error', 'Error compacting database, rolling back operation', err);
 
 		let canReopenSources = !sourceCloseFailed;
 		for (const { dbPath, copyDest, backupDest, copyCreated, backedUp } of compactedDb.values()) {
@@ -180,9 +183,7 @@ export async function compactOnStart() {
 			}
 			try {
 				if (backedUp) {
-					const message = `Moving backup database ${backupDest} back to ${dbPath}`;
-					hdbLogger.error(message);
-					console.error(message);
+					logAndEcho('error', `Moving backup database ${backupDest} back to ${dbPath}`);
 					await move(backupDest, dbPath, { overwrite: true });
 				}
 				if (!existsSync(dbPath) || existsSync(copyDest)) canReopenSources = false;
@@ -202,12 +203,16 @@ export async function compactOnStart() {
 	// Clean up backups
 	for (const [db, { backupDest, recordCount }] of compactedDb) {
 		const compactRecordCount = await getTotalDBRecordCount(db);
-		notifyAndLog(`Database ${db} after compact has a total record count of ${compactRecordCount ?? 'unavailable'}`);
+		logAndEcho(
+			'notify',
+			`Database ${db} after compact has a total record count of ${compactRecordCount ?? 'unavailable'}`
+		);
 
 		if (recordCount === undefined || compactRecordCount === undefined || recordCount !== compactRecordCount) {
-			const errMsg = `Could not verify the record count after compacting database ${db}.\nTotal record count before compaction: ${recordCount ?? 'unavailable'}, total after: ${compactRecordCount ?? 'unavailable'}.\nDatabase backup retained at: ${backupDest}`;
-			hdbLogger.warn(errMsg);
-			console.warn(errMsg);
+			logAndEcho(
+				'warn',
+				`Could not verify the record count after compacting database ${db}.\nTotal record count before compaction: ${recordCount ?? 'unavailable'}, total after: ${compactRecordCount ?? 'unavailable'}.\nDatabase backup retained at: ${backupDest}`
+			);
 			continue;
 		}
 
@@ -215,10 +220,10 @@ export async function compactOnStart() {
 			if (get(CONFIG_PARAMS.STORAGE_COMPACTONSTARTKEEPBACKUP) === true) {
 				const keptBackupDest = join(rootPath, 'backup', db + '.mdb');
 				await rename(backupDest, keptBackupDest);
-				notifyAndLog(`Kept backup for database ${db} at ${keptBackupDest}`);
+				logAndEcho('notify', `Kept backup for database ${db} at ${keptBackupDest}`);
 			} else {
 				await remove(backupDest);
-				notifyAndLog(`Removed backup for database ${db} at ${backupDest}`);
+				logAndEcho('notify', `Removed backup for database ${db} at ${backupDest}`);
 			}
 		} catch (error) {
 			hdbLogger.warn('Could not finish compaction backup cleanup', backupDest, error);
@@ -238,8 +243,7 @@ async function getTotalDBRecordCount(database: string) {
 		}
 		return total;
 	} catch (error) {
-		hdbLogger.error('Error getting record count for database', database, error);
-		console.error('Error getting record count for database', database, error);
+		logAndEcho('error', 'Error getting record count for database', database, error);
 	}
 }
 
@@ -313,21 +317,22 @@ async function copyDatabaseBlobs(sourceDatabase: string, targetDatabasePath: str
 	const populatedRoots = blobRoots.filter((root) => existsSync(root));
 	const missingRoots = blobRoots.filter((root) => !existsSync(root));
 	if (missingRoots.length > 0) {
-		const message =
+		logAndEcho(
+			'warn',
 			`Configured blob root(s) ${missingRoots.join(', ')} of ${sourceDatabase} do not exist and will be copied as ` +
-			`empty; if this database has ever written blobs to them (rather than never having used them), this copy is missing those blobs.`;
-		hdbLogger.warn(message);
-		console.warn(message);
+				`empty; if this database has ever written blobs to them (rather than never having used them), this copy is missing those blobs.`
+		);
 	}
 	if (populatedRoots.length === 0) return;
 	const destination = targetDatabasePath + BLOB_COPY_SUFFIX;
 	await copyBlobRootsByIndex(destination, blobRoots);
 	await writeFile(join(destination, 'README.md'), blobsReadmeContent(blobRoots, { variant: 'copy' }));
-	const message =
+	logAndEcho(
+		'notify',
 		`Copied ${populatedRoots.length} blob root(s) of ${sourceDatabase} to ${destination}. This copy is not ` +
-		`restorable without them: blobs are addressed by database name, so each <rootIndex> directory has to be ` +
-		`placed into the matching blob root of the database the copy is restored as (see ${join(destination, 'README.md')})`;
-	notifyAndLog(message);
+			`restorable without them: blobs are addressed by database name, so each <rootIndex> directory has to be ` +
+			`placed into the matching blob root of the database the copy is restored as (see ${join(destination, 'README.md')})`
+	);
 }
 
 /**

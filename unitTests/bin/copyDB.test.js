@@ -160,11 +160,6 @@ describe('Test database copy and compact', () => {
 		assert.match(compactLog, /Moving copy compacted copy-test to /);
 		assert.match(compactLog, /Database copy-test after compact has a total record count of 100/);
 		assert.match(compactLog, /Removed backup for database copy-test at /);
-		assert.strictEqual(
-			compactLog.match(/Database copy-test before compact has a total record count of 100/g)?.length,
-			1,
-			'each compaction outcome should be written to hdb.log once'
-		);
 		const ReopenedTestTable = getDatabases()['copy-test'].TestTable;
 		let readable = 0;
 		for (let i = 0; i < 100; i++) if ((await ReopenedTestTable.get(i))?.notIndexed) readable++;
@@ -255,20 +250,52 @@ describe('Test database copy and compact', () => {
 		}
 	});
 
-	it('skips duplicate console.log echoes when logging.stdStreams is enabled', async () => {
-		const previousStdStreams = env_mgr.get(CONFIG_PARAMS.LOGGING_STDSTREAMS);
-		env_mgr.setProperty(CONFIG_PARAMS.LOGGING_STDSTREAMS, true);
-		const logOffset = readLogOffset();
+	it('avoids duplicate compaction lines under logging.stdStreams and logging.console', async () => {
+		const logRoot = path.dirname(hdbLogger.getLogFilePath());
 		try {
+			hdbLogger._applyLogSettingsForTests({
+				rootPath: previous_config.root,
+				logging: { file: true, root: logRoot, level: 'warn', stdStreams: true, console: false },
+			});
+			assert.strictEqual(hdbLogger.logsToStdStreams(), true);
+			const stdStreamsOffset = readLogOffset();
 			await copyDB.compactOnStart();
-			const compactLog = readLogSince(logOffset);
-			assert.match(compactLog, /Database copy-test before compact has a total record count of 100/);
-			const echoed = console.log
+			assert.match(readLogSince(stdStreamsOffset), /Database copy-test before compact has a total record count of 100/);
+			const echoedWithStdStreams = console.log
 				.getCalls()
 				.filter((call) => String(call.args[0]).includes('Database copy-test before compact'));
-			assert.strictEqual(echoed.length, 0, 'notifyAndLog must not call console.log when logging.stdStreams is true');
+			assert.strictEqual(
+				echoedWithStdStreams.length,
+				0,
+				'logAndEcho must not call console.log when the logger already mirrors to stdStreams'
+			);
+
+			sandbox.resetHistory();
+			await closeDatabase('copy-test', { requireClosed: true });
+			await fs.copy(test_db_backup_path, test_db_path, { overwrite: true });
+			resetDatabases();
+			hdbLogger._applyLogSettingsForTests({
+				rootPath: previous_config.root,
+				logging: { file: true, root: logRoot, level: 'warn', stdStreams: false, console: true },
+			});
+			assert.strictEqual(hdbLogger.logsToStdStreams(), false);
+			const consoleOffset = readLogOffset();
+			await copyDB.compactOnStart();
+			const consoleLog = readLogSince(consoleOffset);
+			assert.strictEqual(
+				consoleLog.match(/Database copy-test before compact has a total record count of 100/g)?.length,
+				1,
+				`logging.console must not write a duplicate copy to hdb.log:\n${consoleLog}`
+			);
+			const echoedWithConsole = console.log
+				.getCalls()
+				.filter((call) => String(call.args[0]).includes('Database copy-test before compact'));
+			assert.strictEqual(echoedWithConsole.length, 1, 'console.log should still echo once when stdStreams is false');
 		} finally {
-			env_mgr.setProperty(CONFIG_PARAMS.LOGGING_STDSTREAMS, previousStdStreams);
+			hdbLogger._applyLogSettingsForTests({
+				rootPath: previous_config.root,
+				logging: { file: true, root: logRoot, level: 'warn', stdStreams: false, console: false },
+			});
 		}
 	});
 

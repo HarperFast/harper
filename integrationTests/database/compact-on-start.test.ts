@@ -1,7 +1,6 @@
 /**
- * Exercises `storage.compactOnStart` across detached Operations API `restart` relaunches (where stdout
- * is discarded) on a mixed-engine instance with one LMDB database and one RocksDB database, verifying
- * per-database outcome lines in `hdb.log` and persistence of post-compaction main-thread writes (#4685).
+ * Detached Operations API restarts discard stdout, so this suite verifies compactOnStart
+ * outcomes through `hdb.log` alongside mixed LMDB/RocksDB persistence.
  */
 import { suite, test, before, after } from 'node:test';
 import { deepStrictEqual, notStrictEqual, ok, strictEqual } from 'node:assert';
@@ -62,7 +61,7 @@ async function getLogOffset(logPath: string): Promise<number> {
 
 async function readLogSince(logPath: string, offset: number): Promise<string> {
 	const contents = await readFile(logPath);
-	return contents.subarray(offset).toString('utf8');
+	return (contents.length >= offset ? contents.subarray(offset) : contents).toString('utf8');
 }
 
 // Detached restart + LMDB file swap are POSIX-only in this suite.
