@@ -330,12 +330,13 @@ reading (`waiting-durable`) and resumes on a backend state-change wake, not on c
 
 The log decides what must be revisited; the primary store decides what is in the index now. A
 present entry yields its current version and projection; a missing, deleted, evicted or
-invalidated entry yields `absent`, which is sound only because every removal now has a durable
-fact: `delete`, `invalidate`, `relocate`, or the local-only `evict` marker that `Table.evict()` and
-`createEvictionBatcher().stageInto()` stage into the same RocksDB transaction as the row removal for
-tables with a registered derived index (`hasDerivedIndexRegistration`). The marker is `LOCAL_ONLY`,
-a no-op in boot replay, filtered from customer history and subscriptions, and rejected by
-replication. `message`, `publish` and structure entries advance progress without becoming
+invalidated entry yields `absent`, which is sound only because every row change has a durable
+fact: an audit entry, or the local-only `evict` marker that `stageDerivedIndexRevisit()` stages into
+the same RocksDB transaction for tables with a registered derived index
+(`hasDerivedIndexRegistration`). `Table.evict()`, `createEvictionBatcher().stageInto()` and a
+`getFromSource()` fill with no audit entry stage it, unless it stored the row unchanged. The marker
+is `LOCAL_ONLY`, a no-op in boot replay, filtered from customer history and subscriptions, and
+rejected by replication. `message`, `publish` and structure entries advance progress without becoming
 documents; a `reload` marker (replica base copy) condemns the generation because its rows have no
 per-record entries. A projection that throws a 4xx `ClientError` yields
 `{ kind: 'unindexable', reason: '<class> (<status>)' }` — the backend removes any entry and counts
