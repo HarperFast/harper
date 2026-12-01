@@ -3528,6 +3528,7 @@ function toSortEntry(sort) {
 }
 
 class Query {
+	// Importing RequestTarget here would close an initialization cycle.
 	[Symbol.for('harper.cloneQuery')]() {
 		return new Query();
 	}

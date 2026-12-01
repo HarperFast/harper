@@ -10,6 +10,7 @@ export const CLONE_QUERY = Symbol.for('harper.cloneQuery');
 
 const clonedQueries = new WeakSet<object>();
 const failedQueryFactories = new WeakSet<object>();
+const failedQueryControls = new WeakSet<object>();
 const materializingSetters = new WeakSet<Function>();
 const generatorPrototype = Object.getPrototypeOf(Object.getPrototypeOf((function* () {})()));
 const iteratorConstructor = Object.getOwnPropertyDescriptor(
@@ -120,6 +121,7 @@ export function cloneConditions(conditions: any[], admission = false): any[] {
 		}
 		const copy = { ...condition };
 		if (copy.conditions) copy.conditions = cloneConditions(copy.conditions, admission);
+		if (admission && copy.chainedConditions) copy.chainedConditions = cloneConditions(copy.chainedConditions, true);
 		if (admission) {
 			for (const name of ['value', 'search_value', 'attribute', 'search_attribute'])
 				if (Array.isArray(copy[name])) copy[name] = copyArrayEntries(copy[name]);
@@ -607,8 +609,8 @@ function queryControlError(target: any, name: string | symbol): never {
 	const prototype = Object.getPrototypeOf(target);
 	const factory = target[CLONE_QUERY];
 	const key = prototype && !isObjectPrototype(prototype) ? prototype : typeof factory === 'function' ? factory : target;
-	if (!failedQueryFactories.has(key)) {
-		failedQueryFactories.add(key);
+	if (!failedQueryControls.has(key)) {
+		failedQueryControls.add(key);
 		try {
 			harperLogger.warn(`Query control ${String(name)} did not preserve its assigned value`);
 		} catch {}

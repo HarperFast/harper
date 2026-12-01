@@ -1409,9 +1409,13 @@ describe('delegated reads reusing one query object', function () {
 				const tuple = new Inputs('id', bound, 'between');
 				const nested = new Inputs(tuple, { attribute: path, value: bound });
 				nested.length = 4;
-				const root = new Inputs({ conditions: nested });
+				const chained = new Inputs({ value: bound, comparator: 'le' });
+				const root = new Inputs({ conditions: nested, chainedConditions: chained });
 				const copy = copyQueryConditions(root);
 				const conditions = copy[0].conditions;
+				assert.ok(copy[0].chainedConditions !== chained, 'admission owns the chained condition container');
+				assert.ok(copy[0].chainedConditions[0] !== chained[0], 'admission owns the chained condition entry');
+				assert.ok(copy[0].chainedConditions[0].value !== bound, 'admission owns the chained bound');
 				assert.strictEqual(Object.getPrototypeOf(copy), Array.prototype);
 				assert.strictEqual(Object.getPrototypeOf(conditions), Array.prototype);
 				assert.strictEqual(conditions.length, 4);

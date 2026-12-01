@@ -1833,12 +1833,6 @@ interface TableResourceClass {
 	parsePath(path: any, context: any, query: any): any;
 }
 
-/**
- * This returns a Table class for the given table settings (determined from the metadata table)
- * Instances of the returned class are Resource instances, intended to provide a consistent view or transaction of the table
- * @param options
- */
-
 function withIdCondition(conditions: any[], id: any): any[] {
 	return id
 		? [{ attribute: null, comparator: Array.isArray(id) ? 'prefix' : 'starts_with', value: id }].concat(conditions)
@@ -2325,6 +2319,11 @@ function projectPlainValue(transformCache: Map<any, (value: any) => any>, attrib
 }
 const entryOf = (_resource: unknown, entry: Entry | undefined) => entry;
 
+/**
+ * This returns a Table class for the given table settings (determined from the metadata table)
+ * Instances of the returned class are Resource instances, intended to provide a consistent view or transaction of the table
+ * @param options
+ */
 export function makeTable(options): TableResourceClass {
 	const {
 		primaryKey,
