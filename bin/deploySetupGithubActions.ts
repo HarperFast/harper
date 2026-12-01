@@ -275,12 +275,8 @@ const COMMAND_ASSIGNMENTS =
 	/(^|[;&|({]|\b(?:then|do|else|export|local|declare|readonly)\b)(?:\s*\w+=(?:"(?:[^"\\]|\\.)*"|'[^']*'|\$\{\{[^}]*\}\}|[^\s;&|"'])*)+/g;
 
 // Any mention but a read counts: shell has more ways to set a variable than a list of them would hold.
-function maySetVariable(script: string, variable: string, ignoreCase = false): boolean {
-	const name = variable.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-	return new RegExp(
-		String.raw`(?<!\$\{?[#!]?|[Ee][Nn][Vv]\.|\$\{?[Ee][Nn][Vv]:|\w)${name}(?!\w)`,
-		ignoreCase ? 'i' : ''
-	).test(script);
+function maySetVariable(script: string, variable: string): boolean {
+	return new RegExp(String.raw`(?<!\$\{?[#!]?|env\.)\b${variable}\b`).test(script);
 }
 
 /**
@@ -869,8 +865,8 @@ export class VariableNamesAnotherCluster extends Error {
 	statusCode = 400;
 }
 
-// A GitHub-hosted runner carries only its image label: any other selector reaches runners whose owner assigns labels.
-// An image added after this list reads as unknown, which costs a note, not a refusal.
+// A GitHub-hosted runner carries only its image label. Any other selector, or an image added after this list, reads as
+// unknown: env names are then read both ways.
 const WINDOWS_RUNNER = /^windows-(?:latest|2019|2022|2025|11-arm)$/i;
 const LINUX_OR_MACOS_RUNNER =
 	/^(?:ubuntu-(?:latest|slim|22\.04|24\.04|22\.04-arm|24\.04-arm)|macos-(?:latest|13|14|15|26)(?:-(?:large|xlarge|intel))?)$/i;
@@ -889,25 +885,27 @@ function envNamesIgnoreCase(job: any): boolean | undefined {
 const exactKey = (mapping: unknown, name: string) =>
 	mapping && typeof mapping === 'object' && Object.hasOwn(mapping, name) ? name : undefined;
 
+const literallyFalse = (entry: any) => /^false$/i.test(withoutEnclosingParentheses(jobCondition(entry)));
+const isDeployAction = (step: any) =>
+	typeof step?.uses === 'string' && /^HarperFast\/deploy-action@/i.test(step.uses.trim());
+
 /**
  * Whether a step of the workflow runs HarperFast/deploy-action with the variable, unchanged, as its `target`: the
  * whole input is one expression naming it, or naming an `env` entry of the step, job or workflow that is. A target
- * computed from it, such as with `format()`, is the workflow's to get right. Undefined when the answer turns on whether
- * the runner reads env names ignoring case, and `runs-on` does not say, or on an inherited env entry an earlier step's
- * script may rewrite through GITHUB_ENV.
+ * computed from it, such as with `format()`, is the workflow's to get right, and a job or step whose condition is
+ * literally false never runs. Undefined when the answer turns on whether the runner reads env names ignoring case and
+ * `runs-on` does not say, or on a job or workflow env entry that a step or action before it could rewrite.
  */
 export function passesTargetToDeployAction(content: string, name: string): boolean | undefined {
 	const { workflow } = parseWorkflow(content);
 	const variable = new RegExp(String.raw`^\s*vars\s*(?:\.\s*${name}|\[\s*(['"])${name}\1\s*\])\s*$`, 'i');
 	const envEntry = /^\s*env\s*(?:\.\s*([A-Za-z_][\w-]*)|\[\s*(['"])([^'"]+)\2\s*\])\s*$/i;
-	const anyPasses = (results: (boolean | undefined)[]) =>
-		results.includes(true) ? true : results.includes(undefined) ? undefined : false;
 	const passes = (
 		value: unknown,
 		scopes: any[],
 		depth: number,
 		keyOf: typeof exactKey,
-		earlierScripts: string,
+		inheritedHolds: boolean,
 		ownScope = true
 	): boolean | undefined => {
 		const whole = typeof value === 'string' ? /^\s*\$\{\{([\s\S]*?)\}\}\s*$/.exec(value)?.[1] : undefined;
@@ -921,36 +919,36 @@ export function passesTargetToDeployAction(content: string, name: string): boole
 		for (const [index, env] of scopes.entries()) {
 			const key = keyOf(env, entryName);
 			if (key === undefined) continue;
-			// A step's own env entry wins over GITHUB_ENV; the environment it inherits does not.
-			const inherited = index > 0 || !ownScope;
-			if (inherited && maySetVariable(earlierScripts, entryName, keyOf === keyNamed)) return undefined;
-			return passes(env[key], scopes.slice(index + 1), depth + 1, keyOf, earlierScripts, false);
+			// A step's own entry wins over GITHUB_ENV; an inherited one, any step that ran before it can rewrite.
+			if ((index > 0 || !ownScope) && !inheritedHolds) return undefined;
+			return passes(env[key], scopes.slice(index + 1), depth + 1, keyOf, inheritedHolds, false);
 		}
 		return false;
 	};
 	let verdict: boolean | undefined = false;
 	const jobs = workflow?.jobs && typeof workflow.jobs === 'object' ? Object.values(workflow.jobs) : [];
 	for (const job of jobs as any[]) {
-		if (!Array.isArray(job?.steps)) continue;
-		const scripts = job.steps.map((step: any) => (typeof step?.run === 'string' ? step.run : ''));
+		if (!Array.isArray(job?.steps) || literallyFalse(job)) continue;
+		// Another action's pre hook runs before every step, so what a step inherits holds only for the first step of a
+		// job with no other action.
+		const otherAction = job.steps.some((step: any) => typeof step?.uses === 'string' && !isDeployAction(step));
 		const ignoreCase = envNamesIgnoreCase(job);
 		const readings = ignoreCase === undefined ? [exactKey, keyNamed] : [ignoreCase ? keyNamed : exactKey];
 		const results = new Set(
-			readings.map((keyOf) =>
-				anyPasses(
-					job.steps.map((step: any, index: number) =>
-						typeof step?.uses === 'string' && /^HarperFast\/deploy-action@/i.test(step.uses.trim())
-							? passes(
-									actionInput(step, 'target'),
-									[step.env, job.env, workflow?.env],
-									0,
-									keyOf,
-									scripts.slice(0, index).join('\n')
-								)
-							: false
-					)
-				)
-			)
+			readings.map((keyOf) => {
+				const found = job.steps.map((step: any, index: number) =>
+					isDeployAction(step) && !literallyFalse(step)
+						? passes(
+								actionInput(step, 'target'),
+								[step.env, job.env, workflow?.env],
+								0,
+								keyOf,
+								index === 0 && !otherAction
+							)
+						: false
+				);
+				return found.includes(true) ? true : found.includes(undefined) ? undefined : false;
+			})
 		);
 		if (results.size === 1 && results.has(true)) return true;
 		if (results.size > 1 || results.has(undefined)) verdict = undefined;
@@ -970,8 +968,8 @@ function deployActionTakes(target: string): boolean {
 }
 
 /**
- * What the variable checks take as `deployAction`, given `passesTargetToDeployAction`'s answer, or true for the starter
- * setup writes. It describes only an audience the action takes, so those checks need to judge only a kept value.
+ * `passes` is `passesTargetToDeployAction`'s answer, or true for the starter setup writes. A description comes back only
+ * for an audience the action takes, so the variable checks it is passed to need to judge only a kept value.
  */
 export function deployActionUse(
 	passes: boolean | undefined,
@@ -983,8 +981,8 @@ export function deployActionUse(
 ): string | undefined {
 	if (passes === undefined) {
 		notes.push(
-			`Not verified from ${workflow}: whether HarperFast/deploy-action's target there is ${name}, since an earlier ` +
-				"step may rewrite the env entry it reads, or the runner's OS decides which entry that is."
+			`Not verified from ${workflow}: whether HarperFast/deploy-action's target there is ${name}, since a step or ` +
+				"action before it may rewrite the env entry it reads, or the runner's OS decides which entry that is."
 		);
 	}
 	if (passes !== true) return undefined;
