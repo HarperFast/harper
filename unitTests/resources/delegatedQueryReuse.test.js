@@ -11,6 +11,8 @@ const {
 	markDispatchTarget,
 	copyQueryTarget,
 	copyQueryConditions,
+	copySelection,
+	materializeQueryConditions,
 	setLoadedFromSource,
 	CLONE_QUERY,
 } = require('#src/resources/RequestTarget');
@@ -199,6 +201,34 @@ describe('delegated reads reusing one query object', function () {
 		}
 	}
 
+	for (const proxied of [false, true]) {
+		it(`retains hidden selection controls on a sparse array (proxy=${proxied})`, function () {
+			const source = ['id'];
+			source.length = 3;
+			source[2] = 'name';
+			Object.defineProperty(source, 'asArray', { value: true, enumerable: false });
+			const input = proxied ? new Proxy(source, { ownKeys: () => ['0', '2', 'asArray', 'length'] }) : source;
+			const copy = copySelection(input, true);
+			assert.strictEqual(copy.asArray, true);
+			assert.strictEqual(Object.getOwnPropertyDescriptor(copy, 'asArray').enumerable, false);
+			assert.strictEqual(copy[0], 'id');
+			assert.strictEqual(copy[2], 'name');
+		});
+	}
+
+	it('retains selection metadata created while reading an array entry', function () {
+		const source = ['id'];
+		Object.defineProperty(source, '0', {
+			get() {
+				source.asArray = true;
+				return 'id';
+			},
+		});
+		const copy = copySelection(source, true);
+		assert.strictEqual(copy.asArray, true);
+		assert.strictEqual(copy[0], 'id');
+	});
+
 	it('materializes owned replays into independent arrays', function () {
 		const original = [{ attribute: ['nested'], value: ['e1', 'e2'] }];
 		const wrapped = copyQueryConditions(
@@ -206,13 +236,13 @@ describe('delegated reads reusing one query object', function () {
 				yield* original;
 			})()
 		);
-		const first = copyQueryConditions(wrapped, true);
-		const second = copyQueryConditions(wrapped, true);
+		const first = materializeQueryConditions(wrapped);
+		const second = materializeQueryConditions(wrapped);
 		assert.ok(Array.isArray(first));
 		first[0].attribute.push('changed');
 		first[0].value.push('changed');
 		assert.deepStrictEqual(second, original);
-		assert.deepStrictEqual(copyQueryConditions(wrapped, true), original);
+		assert.deepStrictEqual(materializeQueryConditions(wrapped), original);
 	});
 
 	it('does not let a replay function call property bypass detached conditions', function () {
@@ -307,6 +337,27 @@ describe('delegated reads reusing one query object', function () {
 				await Delete.delete(root, { user: broadUser });
 				assert.strictEqual((await Store.get('keep')).id, 'keep');
 				assert.strictEqual(root.conditions[0].value, 'missing');
+			});
+
+			it('keeps caller entries detached when a native iterator getter changes', async function () {
+				const original = [
+					{ attribute: 'id', value: 'e1' },
+					{ attribute: 'name', value: 'Ada' },
+				];
+				const target = new URLSearchParams('id=e1&name=Ada');
+				target.select = ['id'];
+				let reads = 0;
+				Object.defineProperty(target, Symbol.iterator, {
+					get() {
+						return ++reads <= 2 ? URLSearchParams.prototype[Symbol.iterator] : () => original.values();
+					},
+				});
+				const instance = new (getTable())(undefined, { user: broadUser });
+				assert.deepStrictEqual(await rows(instance.search(target)), [{ id: 'e1' }]);
+				assert.deepStrictEqual(original, [
+					{ attribute: 'id', value: 'e1' },
+					{ attribute: 'name', value: 'Ada' },
+				]);
 			});
 
 			it('does not clone predicates while scanning iterable ID components', async function () {

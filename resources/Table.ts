@@ -345,7 +345,7 @@ import {
 	copyQueryTarget,
 	cloneConditions,
 	copySelection,
-	copyQueryConditions,
+	materializeQueryConditions,
 	setLoadedFromSource,
 } from './RequestTarget.ts';
 import harperLogger, { inspectForLog } from '../utility/logging/harper_logger.ts';
@@ -1839,13 +1839,17 @@ function withIdCondition(conditions: any[], id: any): any[] {
 		: conditions;
 }
 
-function searchConditions(target: any): any[] {
+function searchConditions(target: any): { conditions: any[]; fresh: boolean } {
 	const conditions = target.conditions;
-	if (!conditions)
-		return Array.isArray(target) ? target : target[Symbol.iterator] ? copyQueryConditions(target, true) : [];
+	if (!conditions) {
+		if (Array.isArray(target)) return { conditions: target, fresh: false };
+		return { conditions: target[Symbol.iterator] ? materializeQueryConditions(target) : [], fresh: true };
+	}
 	if (conditions.length === undefined)
-		return conditions[Symbol.iterator] ? copyQueryConditions(conditions, true) : [conditions];
-	return conditions;
+		return conditions[Symbol.iterator]
+			? { conditions: materializeQueryConditions(conditions), fresh: true }
+			: { conditions: [conditions], fresh: false };
+	return { conditions, fresh: false };
 }
 
 function selectRequestsProperty(select: any, propertyName: string): boolean {
@@ -9002,18 +9006,11 @@ export function makeTable(options): TableResourceClass {
 		): any {
 			let effectiveSelect: any;
 			const getColumns = (): ColumnsList => buildSelectColumns(effectiveSelect ?? target.select, attributes) ?? [];
-			let conditions: any = withIdCondition(conditionList ?? searchConditions(target), target.id ?? this.getId());
-			// Never mutate the caller's conditions in place. Query planning annotates
-			// and restructures conditions as it runs — it pushes a `{ comparator: 'sort' }`
-			// pseudo-condition for index-order alignment, sets `descending`, caches
-			// `estimated_count`, collapses chained conditions, and coerces values — all
-			// on the entry objects. When the caller reuses the same array/objects across
-			// queries those annotations leak: a leaked pseudo-condition throws a coercion
-			// error, a stale `descending` reverses a scan, a cached `estimated_count`
-			// misplans (harper#1572). Copy the array and every entry (recursing into
-			// nested `and`/`or` groups) up front so all downstream mutation is on our own
-			// objects. Entries are small and shallow; the clone is cheap next to the query.
-			conditions = cloneConditions(conditions);
+			const conditionSet =
+				conditionList == null ? searchConditions(target) : { conditions: conditionList, fresh: false };
+			let conditions: any = withIdCondition(conditionSet.conditions, target.id ?? this.getId());
+			// Planning annotates entries; only materialized iterables are already detached.
+			if (!conditionSet.fresh) conditions = cloneConditions(conditions);
 			let orderAlignedCondition;
 			let syntheticOrderCondition;
 			const filtered = {};
@@ -14256,7 +14253,7 @@ export function makeTable(options): TableResourceClass {
 				(target as any).size !== 0 &&
 				(target as any).name === undefined
 			) {
-				conditions = searchConditions(target);
+				conditions = searchConditions(target).conditions;
 				if (!Array.isArray(target) && !(target instanceof URLSearchParams))
 					setQueryControl(target, 'conditions', conditions);
 			}
@@ -14264,7 +14261,7 @@ export function makeTable(options): TableResourceClass {
 			// search reads the conditions again, so a one-shot iterator is materialized
 			if (!Array.isArray(conditions) && conditions[Symbol.iterator])
 				setQueryControl(target, 'conditions', Array.from(conditions));
-			conditions = searchConditions(target);
+			conditions = searchConditions(target).conditions;
 		}
 		if (conditions && someConditionPath(conditions, target, user, checkDenial)) return true;
 		for (let sort = typeof target.sort === 'object' && target.sort; sort; sort = sort.next) {
@@ -14636,7 +14633,7 @@ export function makeTable(options): TableResourceClass {
 			if (typeof attribute === 'string') indices[attribute]?.customIndex?.exactDistance?.(order, null);
 		}
 		// read once, so a one-shot iterator gives the preflight and the search the same conditions
-		const conditionList = searchConditions(target);
+		const conditionList = searchConditions(target).conditions;
 		const prepared = TableResource._prepareQueryConditions(
 			cloneConditions(withIdCondition(conditionList, id)),
 			target.operator,

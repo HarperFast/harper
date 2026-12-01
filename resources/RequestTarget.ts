@@ -8,6 +8,8 @@ import { parseQuery } from './search.ts';
 
 export const CLONE_QUERY = Symbol.for('harper.cloneQuery');
 
+const urlSearchParamsIterator = URLSearchParams.prototype[Symbol.iterator];
+
 const clonedQueries = new WeakSet<object>();
 const failedQueryFactories = new WeakSet<object>();
 const failedQueryControls = new WeakSet<object>();
@@ -111,15 +113,21 @@ export function setLoadedFromSource(target: any, loadedFromSource: boolean): voi
 	}
 }
 
-export function copyQueryConditions(value: any, asArray = false): any {
+export function copyQueryConditions(value: any): any {
 	if (Array.isArray(value)) return cloneConditions(value, true);
-	if (value?.[Symbol.iterator] === URLSearchParams.prototype[Symbol.iterator])
-		return asArray ? Array.from(value) : value;
+	if (value?.[Symbol.iterator] === urlSearchParamsIterator) return value;
 	return value && !Array.isArray(value) && typeof value[Symbol.iterator] === 'function'
-		? asArray
-			? Array.from(replayIterator(value))
-			: { [Symbol.iterator]: ownedReplay(value) }
+		? { [Symbol.iterator]: ownedReplay(value) }
 		: value;
+}
+
+export function materializeQueryConditions(value: any): any[] {
+	const method = value[Symbol.iterator];
+	const iterator =
+		method === urlSearchParamsIterator
+			? Reflect.apply(urlSearchParamsIterator, value, [])
+			: replayIterator(value, method);
+	return Array.from(iterator);
 }
 
 function copyArrayEntries(source: any[]): any[] {
@@ -250,12 +258,17 @@ function isObjectPrototype(object: any): boolean {
 	);
 }
 
-function copyQueryFields(source: any, stop = Object.prototype, skipArrayIndices = false): PropertyDescriptorMap {
+function copyQueryFields(
+	source: any,
+	stop = Object.prototype,
+	skipArrayIndices = false,
+	ownKeys?: (string | symbol)[]
+): PropertyDescriptorMap {
 	const descriptors: PropertyDescriptorMap = Object.create(null);
 	const seen = new Set<string | symbol>();
 	for (let object = source; object && object !== stop; object = Object.getPrototypeOf(object)) {
 		if (object !== source && (isObjectPrototype(object) || isArrayPrototype(object))) break;
-		for (const name of Reflect.ownKeys(object)) {
+		for (const name of object === source && ownKeys ? ownKeys : Reflect.ownKeys(object)) {
 			if (
 				skipArrayIndices &&
 				typeof name === 'string' &&
@@ -553,8 +566,18 @@ function copyQueryTargetShell<T>(source: T): T {
 		return Object.setPrototypeOf(copy, prototype);
 	}
 	if (Array.isArray(source)) {
-		if (prototype === Array.prototype && !Object.hasOwn(source, 'constructor'))
-			return Object.defineProperties(copyArrayEntries(source), copyQueryFields(source, Array.prototype, true)) as T;
+		if (prototype === Array.prototype && !Object.hasOwn(source, 'constructor')) {
+			const copy = copyArrayEntries(source);
+			const keys = Reflect.ownKeys(source);
+			if (
+				!utilTypes.isProxy(source) &&
+				Object.getPrototypeOf(source) === Array.prototype &&
+				keys.length === source.length + 1 &&
+				keys[source.length] === 'length'
+			)
+				return copy as T;
+			return Object.defineProperties(copy, copyQueryFields(source, Array.prototype, true, keys)) as T;
+		}
 		const descriptors = copyQueryFields(source, Array.prototype);
 		descriptors.length.configurable = false;
 		return Object.setPrototypeOf(Object.defineProperties([], descriptors), prototype);
