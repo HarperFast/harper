@@ -867,7 +867,13 @@ export class VariableNamesAnotherCluster extends Error {
 
 // A GitHub-hosted runner carries only its image label (docs.github.com/actions/reference/runners/github-hosted-runners).
 // Any other selector, or an image added after this list, reads as unknown: env names are then read both ways.
-const WINDOWS_IMAGES = new Set(['windows-latest', 'windows-2022', 'windows-2025', 'windows-11-arm']);
+const WINDOWS_IMAGES = new Set([
+	'windows-latest',
+	'windows-2022',
+	'windows-2025',
+	'windows-2025-vs2026',
+	'windows-11-arm',
+]);
 const LINUX_OR_MACOS_IMAGES = new Set([
 	'ubuntu-latest',
 	'ubuntu-slim',
@@ -902,24 +908,26 @@ function envNamesIgnoreCase(job: any): boolean | undefined {
 const exactKey = (mapping: unknown, name: string) =>
 	mapping && typeof mapping === 'object' && Object.hasOwn(mapping, name) ? name : undefined;
 
+/** The revision the starter workflow pins: a composite action, so it has no pre hook. */
+export const PINNED_DEPLOY_ACTION = 'HarperFast/deploy-action@a4a8af4e47add946657310b546f9e483d44b5cc5';
+
 const literallyFalse = (entry: any) => /^false$/i.test(withoutEnclosingParentheses(jobCondition(entry)));
-// A composite action, so it has no pre hook to run before the job's steps.
 const isDeployAction = (step: any) =>
 	typeof step?.uses === 'string' && /^HarperFast\/deploy-action@/i.test(step.uses.trim());
+const isPinnedDeployAction = (step: any) =>
+	typeof step?.uses === 'string' && step.uses.trim().toLowerCase() === PINNED_DEPLOY_ACTION.toLowerCase();
 
 /**
  * Whether a step of the workflow runs HarperFast/deploy-action with the variable, unchanged, as its `target`: the
  * whole input is one expression naming it, or naming an `env` entry of the step, job or workflow that is. A job or
- * step whose condition is literally false never runs. Undefined when the file cannot settle it: a target computed from
- * the variable, such as with `format()`; the runner's OS deciding the env name's case; or an inherited env entry that
- * something running first could write through GITHUB_ENV.
+ * step whose condition is literally false never runs. Undefined when the file cannot settle it: any other expression,
+ * the runner's OS deciding the env name's case, or an inherited env entry something running first could rewrite.
  */
 export function passesTargetToDeployAction(content: string, name: string): boolean | undefined {
 	const { workflow } = parseWorkflow(content);
-	const variable = new RegExp(String.raw`^\s*vars\s*(?:\.\s*${name}|\[\s*(['"])${name}\1\s*\])\s*$`, 'i');
-	// A computed target that reads the variable, or an env entry that may hold it.
-	const mayReadVariable = new RegExp(String.raw`\$\{\{(?:(?!\}\})[\s\S])*?(?:\b${name}\b|\benv\s*[.[])`, 'i');
-	const envEntry = /^\s*env\s*(?:\.\s*([A-Za-z_][\w-]*)|\[\s*(['"])([^'"]+)\2\s*\])\s*$/i;
+	const variable = new RegExp(String.raw`^\s*vars\s*(?:\.\s*${name}|\[\s*'${name}'\s*\])\s*$`, 'i');
+	const otherVariable = /^\s*vars\s*(?:\.\s*\w+|\[\s*'[^']*'\s*\])\s*$/i;
+	const envEntry = /^\s*env\s*(?:\.\s*([A-Za-z_][\w-]*)|\[\s*'([^']+)'\s*\])\s*$/i;
 	const passes = (
 		value: unknown,
 		scopes: any[],
@@ -928,19 +936,19 @@ export function passesTargetToDeployAction(content: string, name: string): boole
 		inheritedHolds: boolean,
 		ownScope = true
 	): boolean | undefined => {
-		const whole = typeof value === 'string' ? /^\s*\$\{\{([\s\S]*?)\}\}\s*$/.exec(value)?.[1] : undefined;
-		if (whole === undefined) return typeof value === 'string' && mayReadVariable.test(value) ? undefined : false;
+		if (!isExpression(value)) return false;
+		const whole = /^\s*\$\{\{([\s\S]*?)\}\}\s*$/.exec(value as string)?.[1];
+		if (whole === undefined || depth >= 3) return undefined;
 		const expression = withoutEnclosingParentheses(whole);
 		if (variable.test(expression)) return true;
-		const entry = envEntry.exec(expression);
-		const entryName = entry?.[1] ?? entry?.[3];
-		if (!entryName) return mayReadVariable.test(value as string) ? undefined : false;
-		if (depth >= 3) return false;
+		const [, dotted, bracketed] = envEntry.exec(expression) ?? [];
+		const entryName = dotted ?? bracketed;
+		if (!entryName) return otherVariable.test(expression) ? false : undefined;
 		// An entry reads the environment it inherits: a step's from its job's and the workflow's, and so on out.
 		for (const [index, env] of scopes.entries()) {
 			const key = keyOf(env, entryName);
 			if (key === undefined) continue;
-			// A step's own entry wins over GITHUB_ENV; an inherited one, any step that ran before it can rewrite.
+			// A step's own entry wins over GITHUB_ENV; an inherited one, whatever ran first can rewrite.
 			if ((index > 0 || !ownScope) && !inheritedHolds) return undefined;
 			return passes(env[key], scopes.slice(index + 1), depth + 1, keyOf, inheritedHolds, false);
 		}
@@ -951,26 +959,24 @@ export function passesTargetToDeployAction(content: string, name: string): boole
 	for (const job of jobs as any[]) {
 		if (!Array.isArray(job?.steps) || literallyFalse(job)) continue;
 		const ignoreCase = envNamesIgnoreCase(job);
-		// What a step inherits holds for the first step that runs: on a GitHub-hosted runner, which runs no job-start hook,
-		// in a job with no other action, whose pre hook would run before it.
+		const readings = ignoreCase === undefined ? [exactKey, keyNamed] : [ignoreCase ? keyNamed : exactKey];
+		// What a step inherits holds for the first step that runs, on a GitHub-hosted runner (no job-start hook), in a job
+		// whose actions have no pre hook to run before it.
 		const settled =
 			ignoreCase !== undefined &&
-			!job.steps.some((step: any) => typeof step?.uses === 'string' && !isDeployAction(step));
-		const readings = ignoreCase === undefined ? [exactKey, keyNamed] : [ignoreCase ? keyNamed : exactKey];
+			job.steps.every((step: any) => typeof step?.uses !== 'string' || isPinnedDeployAction(step));
+		const firstToRun = job.steps.findIndex((step: any) => !literallyFalse(step));
 		const results = new Set(
 			readings.map((keyOf) => {
-				const found = job.steps.map((step: any, index: number) =>
-					isDeployAction(step) && !literallyFalse(step)
-						? passes(
-								actionInput(step, 'target'),
-								[step.env, job.env, workflow?.env],
-								0,
-								keyOf,
-								settled && job.steps.slice(0, index).every(literallyFalse)
-							)
-						: false
-				);
-				return found.includes(true) ? true : found.includes(undefined) ? undefined : false;
+				let reading: boolean | undefined = false;
+				for (const [index, step] of job.steps.entries()) {
+					if (!isDeployAction(step) || literallyFalse(step)) continue;
+					const scopes = [step.env, job.env, workflow?.env];
+					const found = passes(actionInput(step, 'target'), scopes, 0, keyOf, settled && index === firstToRun);
+					if (found === true) return true;
+					if (found === undefined) reading = undefined;
+				}
+				return reading;
 			})
 		);
 		if (results.size === 1 && results.has(true)) return true;

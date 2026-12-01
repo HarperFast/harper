@@ -13,6 +13,7 @@ import {
 	resolveGithubRepository,
 	resolveSetupTarget,
 	passesTargetToDeployAction,
+	PINNED_DEPLOY_ACTION,
 	setupGithubVariable,
 	VariableNamesAnotherCluster,
 } from './deploySetupGithubActions.ts';
@@ -50,7 +51,7 @@ export interface StarterWorkflowOptions {
  * read inside an action, so keeping a PR's code away from that identity rests on this version never checking out the
  * PR's head: check that again before moving the pin.
  */
-const DEPLOY_ACTION = 'HarperFast/deploy-action@a4a8af4e47add946657310b546f9e483d44b5cc5 # v1.0.1';
+const DEPLOY_ACTION = `${PINNED_DEPLOY_ACTION} # v1.0.1`;
 
 /**
  * The smallest workflow the preview policies match. It runs from the default branch and
