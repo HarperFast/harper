@@ -524,22 +524,29 @@ describe('Blob test', () => {
 		// The queue is per worker, so the worker that re-references a file is not necessarily the one
 		// that queued its reclamation; the signal has to be shared.
 		setAuditRetention(10);
-		setDeletionDelay(300);
+		setDeletionDelay(0);
 		const blob = await createBlob(randomBytes(20000));
 		await BlobTest.put({ id: 304, blob });
 		const filePath = getFilePathForBlob(blob);
 		const fileId = getFileId(blob);
 		const store = BlobTest.primaryStore.rootStore;
-
-		await BlobTest.put({ id: 304, blob: await createBlob(randomBytes(20000)) }); // queues reclamation
-		// Another worker writes a record referencing the original file again.
-		const { table, slot } = getBlobHoldStateForTesting(store, fileId);
-		const referenceGeneration = Atomics.add(table, slot + 1, 1) + 1;
-
-		const barrier = await createBlob(Buffer.alloc(32768, 7));
-		await BlobTest.put({ id: 305, blob: barrier });
-		await BlobTest.delete(305);
-		await deleteBlobAndWait(barrier);
+		const state = getBlobHoldStateForTesting(store, fileId);
+		const { table, slot } = state;
+		const release = holdBlobFile(blob);
+		assert(release, 'the original blob must be held before replacement');
+		let referenceGeneration;
+		try {
+			await BlobTest.put({ id: 304, blob: await createBlob(randomBytes(20000)) });
+			assert(state.pendingReclamation, 'replacement must queue reclamation');
+			// Re-reference before reclamation can claim the file, even if the replacement commit is slow.
+			referenceGeneration = Atomics.add(table, slot + 1, 1) + 1;
+		} finally {
+			release();
+		}
+		await waitFor(() => !state.pendingReclamation, {
+			timeout: 5000,
+			message: 'the re-reference must cancel queued reclamation',
+		});
 		assert.equal(Atomics.load(table, slot + 1), referenceGeneration, 'reclamation does not consume a reference');
 		assert(existsSync(filePath), 'a re-referenced blob must not be reclaimed');
 
