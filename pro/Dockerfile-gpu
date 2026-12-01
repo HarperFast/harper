@@ -1,0 +1,139 @@
+ARG NODE_BUILD_VERSION=26
+ARG NODE_VERSION=26
+
+# Runtime base. CUDA 13.x supports Turing (SM 7.5 / T4) — Turing is the minimum
+# architecture in the 13.x line (Maxwell/Pascal/Volta were dropped). The 13.x
+# runtime requires an R580+ host driver; on hosts pinned to an older driver
+# branch, override with a CUDA 12.x cudnn-runtime base, e.g.:
+#   --build-arg CUDA_RUNTIME_IMAGE=nvidia/cuda:12.6.3-cudnn-runtime-ubuntu24.04
+#
+# Keep the ubuntu24.04 variant (glibc 2.39) whichever CUDA line you pick. This
+# image bundles uWebSockets.js (copied from the build stage below), whose
+# prebuilt Linux binaries link against GLIBC_2.38 — ubuntu22.04 ships glibc 2.35
+# and the addon fails to load there, the same failure that put the standard
+# image on Debian trixie. See the note at the top of ./Dockerfile.
+#
+# Must stay above the first FROM: an ARG referenced by a FROM has to be declared
+# in the global scope, before any stage. Declared after a FROM it belongs to that
+# stage, and the later FROM expands it to an empty base name.
+ARG CUDA_RUNTIME_IMAGE=nvidia/cuda:13.5.0-cudnn-runtime-ubuntu24.04
+
+FROM docker.io/node:${NODE_BUILD_VERSION} AS build
+
+WORKDIR /usr/src/harper-pro
+
+COPY . .
+
+RUN env NO_USE_GIT=true npm run package
+
+FROM ${CUDA_RUNTIME_IMAGE} AS run
+
+ARG NODE_VERSION
+
+# Required by NVIDIA Container Runtime to expose GPUs to the container
+ENV NVIDIA_VISIBLE_DEVICES=all
+ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
+
+USER root
+
+# Install Node.js via NodeSource plus required utilities
+RUN <<-EOF
+    set -e
+    apt-get update
+    apt-get install -y --no-install-recommends ca-certificates curl git gnupg libatomic1 libjemalloc2 wget zstd
+    mkdir -p /etc/apt/keyrings
+    curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
+        | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg
+    NODE_MAJOR="$(echo "$NODE_VERSION" | cut -d. -f1)"
+    echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_${NODE_MAJOR}.x nodistro main" \
+        | tee /etc/apt/sources.list.d/nodesource.list
+    apt-get update
+    apt-get install -y nodejs
+    # harperdb must own uid/gid 1000 — existing deployments' data volumes are
+    # chowned to it — so reclaim the id from any incumbent rather than moving
+    # harperdb. Ubuntu 24.04 bases ship a default `ubuntu` user at 1000; 22.04
+    # bases ship none, and CUDA_RUNTIME_IMAGE is overridable, so handle both.
+    # Renaming (as ./Dockerfile does for node:*'s `node` user) keeps the id stable.
+    EXISTING_USER="$(getent passwd 1000 | cut -d: -f1)" || true
+    if [ -n "$EXISTING_USER" ]; then
+        EXISTING_GROUP="$(getent group 1000 | cut -d: -f1)" || true
+        usermod -d /home/harperdb -l harperdb "$EXISTING_USER"
+        if [ -n "$EXISTING_GROUP" ]; then
+            groupmod -n harperdb "$EXISTING_GROUP"
+        fi
+        rm -rf "/home/$EXISTING_USER"
+    else
+        groupadd --gid 1000 harperdb
+        useradd --uid 1000 --gid 1000 --home-dir /home/harperdb --shell /bin/bash --no-create-home harperdb
+    fi
+    mkdir -p /home/harperdb
+    chown harperdb:harperdb /home/harperdb
+    rm -rf /var/lib/apt/lists/*
+EOF
+
+WORKDIR /home/harperdb
+
+USER harperdb
+
+# Install pnpm
+RUN <<EOF
+  set -e
+  wget -qO /tmp/install-pnpm.sh https://get.pnpm.io/install.sh
+  ENV="$HOME/.bashrc" SHELL="$(which bash)" bash /tmp/install-pnpm.sh
+  rm /tmp/install-pnpm.sh
+EOF
+
+COPY --from=build /usr/src/harper-pro/harperfast-harper-pro-*.tgz .
+
+# Configure NPM
+ENV NPM_CONFIG_PREFIX=/home/harperdb/.npm-global
+ENV PATH=/home/harperdb/.npm-global/bin:$PATH
+
+# Install Harper Pro globally. See Dockerfile for why `set -e` and the assertion
+# are load-bearing here, and for the re2 script allowance and bundle check.
+RUN <<-EOF
+  set -e
+  npm install --global --allow-scripts=re2 harperfast-harper-pro-*.tgz
+  harper version
+  rm harperfast-harper-pro-*.tgz
+  mkdir -p /home/harperdb/harper
+  chown harperdb:harperdb /home/harperdb/harper
+EOF
+RUN --mount=type=bind,from=build,source=/usr/src/harper-pro,target=/tmp/harper-pro-source \
+  node /tmp/harper-pro-source/core/build-tools/bundleDependencies.ts installed \
+    "$NPM_CONFIG_PREFIX/lib/node_modules/@harperfast/harper-pro" /tmp/harper-pro-source/package-lock.json
+
+# uWS is opt-in for npm consumers but remains bundled in official images.
+COPY --from=build --chown=harperdb:harperdb /usr/src/harper-pro/node_modules/uWebSockets.js /home/harperdb/.npm-global/lib/node_modules/@harperfast/harper-pro/node_modules/uWebSockets.js/
+RUN (cd "$NPM_CONFIG_PREFIX/lib/node_modules/@harperfast/harper-pro" && node -e "require('uWebSockets.js')")
+
+# Placement and check: see Dockerfile and build-tools/DESIGN.md.
+ENV LD_PRELOAD=libjemalloc.so.2
+RUN <<-EOF
+  set -e
+  LD_DEBUG=bindings LD_DEBUG_OUTPUT=/tmp/ld node -e 0
+  grep -q 'binding file node .*/libjemalloc\.so\.2 .*normal symbol .malloc. ' /tmp/ld.*
+  rm /tmp/ld.*
+  harper version
+EOF
+
+VOLUME /home/harperdb/harper
+
+# Harper config parameters
+ENV HDB_ADMIN_USERNAME=admin
+ENV HDB_ADMIN_PASSWORD=password
+ENV ROOTPATH=/home/harperdb/harper
+ENV TC_AGREEMENT=yes
+ENV OPERATIONSAPI_NETWORK_PORT=9925
+ENV LOGGING_STDSTREAMS=true
+ENV NODE_HOSTNAME=localhost
+ENV DEFAULTS_MODE=prod
+
+EXPOSE 9925
+EXPOSE 9926
+EXPOSE 9932
+EXPOSE 9933
+
+ENTRYPOINT ["harper"]
+
+CMD ["run"]

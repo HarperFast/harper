@@ -1,0 +1,130 @@
+name: Component Stress Tests
+
+# Heavy-tier load tests for the customer-facing components, adapted verbatim from the v5 perf
+# reports: k6 RPS scenarios 50/100/300/500/900 x 60s plateau for the HTTP components, and the v5
+# JMeter MQTT profile (1 publisher + 20000 subscribers x 600s) for acl-connect. Runs weekly + on
+# demand. Distinct from the replication-layer "Stress Tests" workflow (which uses
+# integrationTests/stress/ and HARPER_RUN_STRESS_TESTS gating). See stressTests/README.md.
+
+on:
+  push: # required-check gate: skip job passes immediately; stress job if: guards against push runs
+  schedule:
+    # Weekly, Sundays at 08:00 UTC (after Sync Core 07:00 and the replication Stress 06:11).
+    - cron: '0 8 * * 0'
+  workflow_dispatch:
+    inputs:
+      component:
+        description: 'Which component(s) to stress test'
+        type: choice
+        default: 'all'
+        options:
+          - all
+          - risk-query
+          - redirector
+      node-version:
+        description: 'Node.js version'
+        type: string
+        default: '26'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: component-stress-tests-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # On push events (required-check context) the stress tests should not run.
+  # This job passes immediately, satisfying the required-check gate.
+  skip:
+    if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Component stress tests run on schedule/dispatch only — skipping."
+
+  stress:
+    name: Stress ${{ matrix.component }}
+    runs-on: ubuntu-latest
+    # Each k6 leg is ~6 min wall-clock; acl-connect (dialled-down) ~6 min plus JMeter overhead.
+    # Generous head-room for cluster boot, npm install, build, and JMeter shutdown.
+    timeout-minutes: 60
+    # matrix.component is not available at job-level if:, so filter per-component at the step level.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        # Keep refs in sync with smokeTests/manifest.mjs.
+        include:
+          - component: risk-query
+            repo: HarperFast/risk-query
+            ref: main
+            dir: risk-query
+          - component: redirector
+            repo: HarperFast/template-redirector
+            ref: main
+            dir: template-redirector
+
+    env:
+      NODE_VERSION: ${{ github.event.inputs.node-version || '26' }}
+      HARPER_INTEGRATION_TEST_LOG_DIR: /tmp/harper-component-stress-logs
+
+    steps:
+      - name: Generate app token
+        id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ secrets.HARPERFAST_AI_CLIENT_ID }}
+          private-key: ${{ secrets.HARPERFAST_AI_APP_PRIVATE_KEY }}
+
+      - name: Checkout harper-pro
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Checkout component (${{ matrix.repo }}@${{ matrix.ref }})
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ matrix.repo }}
+          ref: ${{ matrix.ref }}
+          token: ${{ steps.app-token.outputs.token }}
+          path: smokeTests/.components/${{ matrix.dir }}
+
+      - name: Setup Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Install k6
+        run: |
+          # apt on Ubuntu 26.04 rejects a GnuPG keybox; the keyring must be a plain OpenPGP export.
+          export GNUPGHOME="$(mktemp -d)"
+          curl -fsSL https://dl.k6.io/key.gpg | gpg --import
+          gpg --export C5AD17C747E3415A3642D57D77C6C491D6AC1D69 \
+            | sudo tee /usr/share/keyrings/k6-archive-keyring.gpg > /dev/null
+          [ -s /usr/share/keyrings/k6-archive-keyring.gpg ] \
+            || { echo "k6 signing key not found in https://dl.k6.io/key.gpg" >&2; exit 1; }
+          echo "deb [signed-by=/usr/share/keyrings/k6-archive-keyring.gpg] https://dl.k6.io/deb stable main" \
+            | sudo tee /etc/apt/sources.list.d/k6.list
+          sudo apt-get update
+          sudo apt-get install -y k6
+
+      - name: Run component stress test (${{ matrix.component }})
+        if: github.event_name == 'schedule' || github.event.inputs.component == 'all' || github.event.inputs.component == matrix.component
+        run: node stressTests/run-stress.mjs --component=${{ matrix.component }}
+
+      - name: Upload Harper server logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: harper-component-stress-logs-${{ matrix.component }}
+          path: ${{ env.HARPER_INTEGRATION_TEST_LOG_DIR }}/
+          retention-days: 5
+          if-no-files-found: ignore

@@ -1,0 +1,800 @@
+name: Publish Docker Image
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      image:
+        description: 'Which image to build and push'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - standard
+          - gpu
+          - openshift
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.event_name == 'release' || inputs.image == 'all' || inputs.image == 'standard'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The pc (V8 pointer compression, harper#919) variant builds in its own
+        # build-pc job so its dispatch-only base image can never block this
+        # standard release image (see build-pc / the PUBLISH_PC_VARIANT gate).
+        include:
+          - { node-version: 22, platform: linux/amd64, runner: ubuntu-latest }
+          - { node-version: 22, platform: linux/arm64, runner: ubuntu-24.04-arm }
+          - { node-version: 24, platform: linux/amd64, runner: ubuntu-latest }
+          - { node-version: 24, platform: linux/arm64, runner: ubuntu-24.04-arm }
+          - { node-version: 26, platform: linux/amd64, runner: ubuntu-latest }
+          - { node-version: 26, platform: linux/arm64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: 'recursive'
+      - name: Setup Docker metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: harperfast/harper-pro
+      - name: Login to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          # -trixie: the runtime requires Debian trixie's glibc (see Dockerfile).
+          build-args: |
+            NODE_BUILD_VERSION=${{ matrix.node-version }}-trixie
+            NODE_VERSION=${{ matrix.node-version }}-trixie
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=harperfast/harper-pro,push-by-digest=true,name-canonical=true,push=true
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+      - name: Upload digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-node${{ matrix.node-version }}-${{ matrix.platform == 'linux/amd64' && 'amd64' || 'arm64' }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    if: github.event_name == 'release' || inputs.image == 'all' || inputs.image == 'standard'
+    runs-on: ubuntu-latest
+    needs: [build]
+    strategy:
+      matrix:
+        node-version: [22, 24, 26]
+    outputs:
+      docker-image-tag: ${{ steps.meta.outputs.version }}
+      # Legs share job outputs and the last to finish wins, but an empty value never
+      # overwrites a set one: only the default-Node leg sets this, so it is stable.
+      default-image-tag: ${{ steps.default-tag.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: Dockerfile
+          sparse-checkout-cone-mode: false
+      - name: Get default Node version
+        id: default
+        # cut: the Dockerfile default is a full image tag (e.g. 26-trixie); tags compare on the bare major
+        run: echo "node-version=$(sed -n 's/^ARG NODE_VERSION=//p' Dockerfile | cut -d- -f1)" >> "$GITHUB_OUTPUT"
+      - name: Download digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: /tmp/digests
+          pattern: digest-node${{ matrix.node-version }}-*
+          merge-multiple: true
+      - name: Setup Docker metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: harperfast/harper-pro
+          tags: |
+            type=semver,pattern={{version}},suffix=-node${{ matrix.node-version }}
+            type=semver,pattern={{major}}.{{minor}},suffix=-node${{ matrix.node-version }}
+            type=semver,pattern={{major}},suffix=-node${{ matrix.node-version }}
+            type=sha,suffix=-node${{ matrix.node-version }}
+            type=semver,pattern={{version}},enable=${{ matrix.node-version == steps.default.outputs.node-version }}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ matrix.node-version == steps.default.outputs.node-version }}
+            type=semver,pattern={{major}},enable=${{ matrix.node-version == steps.default.outputs.node-version }}
+            type=sha,enable=${{ matrix.node-version == steps.default.outputs.node-version }}
+      - name: Login to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Create manifest list and push
+        working-directory: /tmp/digests
+        run: |
+          docker buildx imagetools create $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf 'harperfast/harper-pro@sha256:%s ' *)
+      - name: Inspect image
+        run: |
+          docker buildx imagetools inspect harperfast/harper-pro:${{ steps.meta.outputs.version }}
+      - name: Record default image tag
+        id: default-tag
+        if: matrix.node-version == steps.default.outputs.node-version
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+  # V8 pointer-compression variant (harper#919), isolated from the standard build
+  # so it can never block the standard release image. The pc legs build FROM
+  # harperfast/node-pointer-compression:<major>, published by the dispatch-only
+  # publish-node-pc-image workflow (compiling Node from source takes 1-2+ h/arch).
+  # Gated on the PUBLISH_PC_VARIANT repo variable: set it to 'true' once that base
+  # image exists for the current Node version; leave it unset to skip pc entirely.
+  build-pc:
+    if: >-
+      vars.PUBLISH_PC_VARIANT == 'true' &&
+      (github.event_name == 'release' || inputs.image == 'all' || inputs.image == 'standard')
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # pc only builds for the Dockerfile's default Node version (the base image
+        # is expensive to compile); both arches.
+        include:
+          - { platform: linux/amd64, runner: ubuntu-latest }
+          - { platform: linux/arm64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: 'recursive'
+      - name: Get default Node version
+        id: default
+        # The build stage compiles native addons for its Node major, which the pc base has to match.
+        run: |
+          set -euo pipefail
+          build_major=$(sed -n 's/^ARG NODE_BUILD_VERSION=//p' Dockerfile | cut -d- -f1)
+          run_major=$(sed -n 's/^ARG NODE_VERSION=//p' Dockerfile | cut -d- -f1)
+          if [ -z "$run_major" ] || [ "$build_major" != "$run_major" ]; then
+            echo "::error::Dockerfile NODE_BUILD_VERSION (${build_major}) and NODE_VERSION (${run_major}) must share one Node major for the pc build"; exit 1
+          fi
+          echo "node-version=${run_major}" >> "$GITHUB_OUTPUT"
+      - name: Setup Docker metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: harperfast/harper-pro
+      - name: Login to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            RUN_IMAGE=harperfast/node-pointer-compression:${{ steps.default.outputs.node-version }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=harperfast/harper-pro,push-by-digest=true,name-canonical=true,push=true
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+      - name: Upload digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-pc-${{ matrix.platform == 'linux/amd64' && 'amd64' || 'arm64' }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge-pc:
+    if: >-
+      vars.PUBLISH_PC_VARIANT == 'true' &&
+      (github.event_name == 'release' || inputs.image == 'all' || inputs.image == 'standard')
+    runs-on: ubuntu-latest
+    needs: [build-pc]
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: /tmp/digests
+          pattern: digest-pc-*
+          merge-multiple: true
+      - name: Setup Docker metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: harperfast/harper-pro
+          flavor: |
+            suffix=-pc,onlatest=true
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=sha
+      - name: Login to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Create manifest list and push
+        working-directory: /tmp/digests
+        run: |
+          docker buildx imagetools create $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf 'harperfast/harper-pro@sha256:%s ' *)
+      - name: Verify pointer compression and rebuilt uWS
+        run: |
+          docker run --rm --entrypoint node harperfast/harper-pro:${{ steps.meta.outputs.version }} -e '
+            if (process.config.variables.v8_enable_pointer_compression !== 1) {
+              console.error("pointer compression NOT enabled"); process.exit(1);
+            }
+            const uws = "/home/harperdb/.npm-global/lib/node_modules/@harperfast/harper-pro/node_modules/uWebSockets.js";
+            if (!require("fs").existsSync(uws + "/.pointer-compression-build")) {
+              console.error("uWS pointer-compression marker missing"); process.exit(1);
+            }
+            const app = require(uws).App();
+            console.log("pointer compression enabled, heap limit:",
+              require("v8").getHeapStatistics().heap_size_limit / 1048576, "MB; rebuilt uWS loads and constructs");
+          '
+      - name: Inspect image
+        run: |
+          docker buildx imagetools inspect harperfast/harper-pro:${{ steps.meta.outputs.version }}
+
+  build-gpu:
+    if: github.event_name == 'release' || inputs.image == 'all' || inputs.image == 'gpu'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { node-version: 22 }
+          - { node-version: 24 }
+          - { node-version: 26 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: 'recursive'
+      - name: Setup Docker metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: harperfast/harper-pro-gpu
+      - name: Login to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile-gpu
+          platforms: linux/amd64
+          build-args: |
+            NODE_BUILD_VERSION=${{ matrix.node-version }}
+            NODE_VERSION=${{ matrix.node-version }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=harperfast/harper-pro-gpu,push-by-digest=true,name-canonical=true,push=true
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+      - name: Upload digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-gpu-node${{ matrix.node-version }}-amd64
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge-gpu:
+    if: github.event_name == 'release' || inputs.image == 'all' || inputs.image == 'gpu'
+    runs-on: ubuntu-latest
+    needs: [build-gpu]
+    strategy:
+      matrix:
+        node-version: [22, 24, 26]
+    outputs:
+      docker-image-tag: ${{ steps.meta.outputs.version }}
+      default-image-tag: ${{ steps.default-tag.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: Dockerfile-gpu
+          sparse-checkout-cone-mode: false
+      - name: Get default Node version
+        id: default
+        run: echo "node-version=$(sed -n 's/^ARG NODE_VERSION=//p' Dockerfile-gpu | head -1)" >> "$GITHUB_OUTPUT"
+      - name: Download digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: /tmp/digests
+          pattern: digest-gpu-node${{ matrix.node-version }}-*
+          merge-multiple: true
+      - name: Setup Docker metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: harperfast/harper-pro-gpu
+          tags: |
+            type=semver,pattern={{version}},suffix=-node${{ matrix.node-version }}
+            type=semver,pattern={{major}}.{{minor}},suffix=-node${{ matrix.node-version }}
+            type=semver,pattern={{major}},suffix=-node${{ matrix.node-version }}
+            type=sha,suffix=-node${{ matrix.node-version }}
+            type=semver,pattern={{version}},enable=${{ matrix.node-version == steps.default.outputs.node-version }}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ matrix.node-version == steps.default.outputs.node-version }}
+            type=semver,pattern={{major}},enable=${{ matrix.node-version == steps.default.outputs.node-version }}
+            type=sha,enable=${{ matrix.node-version == steps.default.outputs.node-version }}
+      - name: Login to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Create manifest list and push
+        working-directory: /tmp/digests
+        run: |
+          docker buildx imagetools create $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf 'harperfast/harper-pro-gpu@sha256:%s ' *)
+      - name: Inspect image
+        run: |
+          docker buildx imagetools inspect harperfast/harper-pro-gpu:${{ steps.meta.outputs.version }}
+      - name: Record default image tag
+        id: default-tag
+        if: matrix.node-version == steps.default.outputs.node-version
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+  build-openshift:
+    if: github.event_name == 'release' || inputs.image == 'all' || inputs.image == 'openshift'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - linux/amd64
+          - linux/arm64
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: 'recursive'
+      - name: Get package version
+        id: version
+        run: echo "version=$(npm pkg get version | tr -d '\"')" >> "$GITHUB_OUTPUT"
+      - name: Setup Docker metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: harperfast/harper-pro-openshift
+      - name: Login to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile-openshift
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            HARPER_VERSION=${{ steps.version.outputs.version }}
+            VCS_REF=${{ github.sha }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=harperfast/harper-pro-openshift,push-by-digest=true,name-canonical=true,push=true
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+      - name: Upload digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-openshift-${{ matrix.platform == 'linux/amd64' && 'amd64' || 'arm64' }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge-openshift:
+    if: github.event_name == 'release' || inputs.image == 'all' || inputs.image == 'openshift'
+    runs-on: ubuntu-latest
+    needs: [build-openshift]
+    outputs:
+      docker-image-tag: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: /tmp/digests
+          pattern: digest-openshift-*
+          merge-multiple: true
+      - name: Setup Docker metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: harperfast/harper-pro-openshift
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=sha
+      - name: Login to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Create manifest list and push
+        working-directory: /tmp/digests
+        run: |
+          docker buildx imagetools create $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf 'harperfast/harper-pro-openshift@sha256:%s ' *)
+      - name: Inspect image
+        run: |
+          docker buildx imagetools inspect harperfast/harper-pro-openshift:${{ steps.meta.outputs.version }}
+
+  # Submit the published image to Red Hat Connect for OpenShift certification.
+  # Gated on the REDHAT_CERTIFY_ENABLED repo variable so the workflow stays green
+  # until the Red Hat Connect component is provisioned. To enable:
+  #   1. Create the container image component at connect.redhat.com and copy its
+  #      certification component ID (the {component-id} segment of
+  #      connect.redhat.com/component/{listing-id}/{component-id}/images/...) into
+  #      the REDHAT_CERTIFICATION_COMPONENT_ID repo variable.
+  #   2. Add the REDHAT_PYXIS_KEY secret (org-scoped Pyxis API token).
+  #   3. Set the REDHAT_CERTIFY_ENABLED repo variable to 'true'.
+  # The Docker Hub pull auth preflight uses is built from the existing
+  # DOCKERHUB_USERNAME / DOCKERHUB_TOKEN creds (the image is public, but
+  # authenticating avoids Docker Hub anonymous-pull rate limits), so no separate
+  # registry-auth secret is required.
+  certify-openshift:
+    if: >-
+      vars.REDHAT_CERTIFY_ENABLED == 'true' &&
+      (github.event_name == 'release' || inputs.image == 'all' || inputs.image == 'openshift')
+    runs-on: ubuntu-latest
+    needs: [merge-openshift]
+    timeout-minutes: 20
+    steps:
+      # Install preflight directly (not via redhat-actions/openshift-tools-installer,
+      # which still runs on the deprecated Node 20) with a pinned version and a
+      # verified checksum, so this secret-bearing certification path is deterministic.
+      # Runner is amd64 (ubuntu-latest); update PREFLIGHT_SHA256 if bumping the version.
+      - name: Install OpenShift preflight (pinned + checksum-verified)
+        env:
+          PREFLIGHT_VERSION: '1.19.0'
+          PREFLIGHT_SHA256: '1d7a845c4528f9476c8ef9a551b4da5c06d62de558e56a37054c6fa737d583e5'
+        run: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          curl -fsSL -o preflight \
+            "https://github.com/redhat-openshift-ecosystem/openshift-preflight/releases/download/${PREFLIGHT_VERSION}/preflight-linux-amd64"
+          echo "${PREFLIGHT_SHA256}  preflight" | sha256sum -c -
+          chmod +x preflight
+          sudo mv preflight /usr/local/bin/preflight
+          preflight version
+      - name: Submit image to Red Hat Connect
+        env:
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          PYXIS_API_TOKEN: ${{ secrets.REDHAT_PYXIS_KEY }}
+          CERTIFICATION_COMPONENT_ID: ${{ vars.REDHAT_CERTIFICATION_COMPONENT_ID }}
+          container_registry: 'registry.hub.docker.com'
+          container_image: 'harperfast/harper-pro-openshift'
+          container_tag: ${{ needs.merge-openshift.outputs.docker-image-tag }}
+        run: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          # Build a docker config.json for preflight's pull, from existing Docker Hub
+          # creds. Authenticating (vs anonymous) avoids Docker Hub pull rate limits.
+          auth=$(printf '%s:%s' "${DOCKERHUB_USERNAME}" "${DOCKERHUB_TOKEN}" | base64 -w0)
+          cat > docker-config.json <<EOF
+          {"auths":{"https://index.docker.io/v1/":{"auth":"${auth}"},"registry.hub.docker.com":{"auth":"${auth}"}}}
+          EOF
+
+          echo "preflighting ${container_image}:${container_tag} (component ${CERTIFICATION_COMPONENT_ID})"
+          preflight check container "${container_registry}/${container_image}:${container_tag}" \
+            --pyxis-api-token="${PYXIS_API_TOKEN}" \
+            --certification-component-id="${CERTIFICATION_COMPONENT_ID}" \
+            --docker-config ./docker-config.json \
+            --submit >> "${GITHUB_STEP_SUMMARY}"
+
+  send-slack-message-on-success:
+    # Standard image is the release gate; pc is opt-in. Fire only when the standard
+    # image published (merge succeeded, which implies build did) and the pc legs did
+    # not fail. A pc failure surfaces at build-pc (which skips merge-pc), so check
+    # build-pc too — skipped (pc off) is fine, only failure suppresses success.
+    if: ${{ !cancelled() && needs.merge.result == 'success' && needs.build-pc.result != 'failure' && needs.merge-pc.result != 'failure' }}
+    needs: [merge, build-pc, merge-pc]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send Slack published notification
+        uses: slackapi/slack-github-action@dcb1066f776dd043e64d0e8ba94ca15cc7e1875d # v4.0.0
+        with:
+          method: chat.postMessage
+          token: ${{ secrets.SLACK_BOT_TOKEN }}
+          payload: |
+            {
+              "channel": "#development-ci",
+              "text": "Harper Pro v${{ needs.merge.outputs.default-image-tag }} has been published to Docker Hub",
+              "blocks": [
+                {
+                  "type": "header",
+                  "text": {
+                    "type": "plain_text",
+                    "text": "Harper Pro v${{ needs.merge.outputs.default-image-tag }} release"
+                  }
+                },
+                {
+                  "type": "context",
+                  "elements": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Status*"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": ":white_check_mark: Published to :docker_logo:"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "<https://hub.docker.com/layers/harperfast/harper-pro/${{ needs.merge.outputs.default-image-tag }}|harperfast/harper-pro:${{ needs.merge.outputs.default-image-tag }}>"
+                    }
+                  ]
+                }
+              ]
+            }
+
+  send-slack-message-on-failure:
+    # Alert if any standard or pc leg that ran failed. A failed build skips its merge
+    # (result 'skipped', not 'failure'), so check the build jobs too or a build-stage
+    # failure would be swallowed. pc failure no longer blocks the standard image, but
+    # we still surface it.
+    if: ${{ !cancelled() && (needs.build.result == 'failure' || needs.merge.result == 'failure' || needs.build-pc.result == 'failure' || needs.merge-pc.result == 'failure') }}
+    needs: [build, merge, build-pc, merge-pc]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Compose status
+        id: status
+        # Distinguish a standard-image failure from a pc-only failure: when the
+        # standard `merge` succeeded the image did publish, and only the (opt-in)
+        # pc variant failed — don't report a healthy standard release as failed.
+        env:
+          MERGE_RESULT: ${{ needs.merge.result }}
+        run: |
+          #!/usr/bin/env bash
+          if [ "${MERGE_RESULT}" = "success" ]; then
+            echo "text=Harper Pro v${{ needs.merge.outputs.docker-image-tag }}: standard image published, pc variant failed" >> "$GITHUB_OUTPUT"
+            echo "status_line=:warning: Standard image published to :docker_logo:; pc variant build failed" >> "$GITHUB_OUTPUT"
+          else
+            echo "text=Harper Pro v${{ needs.merge.outputs.docker-image-tag }} Docker publish failed" >> "$GITHUB_OUTPUT"
+            echo "status_line=:x: Failed to publish to :docker_logo:" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: slackapi/slack-github-action@dcb1066f776dd043e64d0e8ba94ca15cc7e1875d # v4.0.0
+        with:
+          method: chat.postMessage
+          token: ${{ secrets.SLACK_BOT_TOKEN }}
+          payload: |
+            {
+              "channel": "#development-ci",
+              "text": "${{ steps.status.outputs.text }}",
+              "blocks": [
+                {
+                  "type": "header",
+                  "text": {
+                    "type": "plain_text",
+                    "text": "Harper Pro v${{ needs.merge.outputs.docker-image-tag }} release"
+                  }
+                },
+                {
+                  "type": "context",
+                  "elements": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Status*"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "${{ steps.status.outputs.status_line }}"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|Workflow run ${{ github.run_id }}>"
+                    }
+                  ]
+                }
+              ]
+            }
+
+  send-slack-message-gpu-on-success:
+    if: success() && !cancelled()
+    needs: [merge-gpu]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send Slack GPU published notification
+        uses: slackapi/slack-github-action@dcb1066f776dd043e64d0e8ba94ca15cc7e1875d # v4.0.0
+        with:
+          method: chat.postMessage
+          token: ${{ secrets.SLACK_BOT_TOKEN }}
+          payload: |
+            {
+              "channel": "#development-ci",
+              "text": "Harper Pro GPU v${{ needs.merge-gpu.outputs.default-image-tag }} has been published to Docker Hub",
+              "blocks": [
+                {
+                  "type": "header",
+                  "text": {
+                    "type": "plain_text",
+                    "text": "Harper Pro GPU v${{ needs.merge-gpu.outputs.default-image-tag }} release"
+                  }
+                },
+                {
+                  "type": "context",
+                  "elements": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Status*"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": ":white_check_mark: Published to :docker_logo:"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "<https://hub.docker.com/layers/harperfast/harper-pro-gpu/${{ needs.merge-gpu.outputs.default-image-tag }}|harperfast/harper-pro-gpu:${{ needs.merge-gpu.outputs.default-image-tag }}>"
+                    }
+                  ]
+                }
+              ]
+            }
+
+  send-slack-message-gpu-on-failure:
+    if: failure() && !cancelled()
+    needs: [merge-gpu]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: slackapi/slack-github-action@dcb1066f776dd043e64d0e8ba94ca15cc7e1875d # v4.0.0
+        with:
+          method: chat.postMessage
+          token: ${{ secrets.SLACK_BOT_TOKEN }}
+          payload: |
+            {
+              "channel": "#development-ci",
+              "text": "Harper Pro GPU v${{ needs.merge-gpu.outputs.docker-image-tag }} Docker publish failed",
+              "blocks": [
+                {
+                  "type": "header",
+                  "text": {
+                    "type": "plain_text",
+                    "text": "Harper Pro GPU v${{ needs.merge-gpu.outputs.docker-image-tag }} release"
+                  }
+                },
+                {
+                  "type": "context",
+                  "elements": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Status*"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": ":x: Failed to publish to :docker_logo:"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|Workflow run ${{ github.run_id }}>"
+                    }
+                  ]
+                }
+              ]
+            }
+
+  send-slack-message-openshift:
+    # Notify whenever the OpenShift image was part of this run. !cancelled() lets this
+    # run even when certify-openshift is skipped (cert disabled); the build-openshift
+    # skip guard avoids firing on standard/gpu-only runs. Reports publish + Red Hat
+    # certification status from the upstream job results.
+    if: ${{ !cancelled() && needs.build-openshift.result != 'skipped' }}
+    needs: [build-openshift, merge-openshift, certify-openshift]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Compose status message
+        id: status
+        env:
+          PUBLISH_RESULT: ${{ needs.merge-openshift.result }}
+          CERT_RESULT: ${{ needs.certify-openshift.result }}
+        run: |
+          #!/usr/bin/env bash
+          if [ "${PUBLISH_RESULT}" = "success" ]; then
+            headline=":white_check_mark: Succeeded"
+            fallback="Harper Pro OpenShift published to Docker Hub"
+            publish_line=":white_check_mark: Published to :docker_logo:"
+            case "${CERT_RESULT}" in
+              success) cert_line=":white_check_mark: Red Hat preflight passed, submitted for certification";;
+              failure) cert_line=":x: Red Hat preflight checks failed (not submitted)";;
+              skipped) cert_line=":heavy_minus_sign: Red Hat certification disabled (REDHAT_CERTIFY_ENABLED not set)";;
+              *)       cert_line=":grey_question: Red Hat certification: ${CERT_RESULT:-unknown}";;
+            esac
+          else
+            headline=":x: Failed"
+            fallback="Harper Pro OpenShift Docker publish failed"
+            publish_line=":x: Failed to publish to :docker_logo:"
+            cert_line=":heavy_minus_sign: Certification not attempted (publish failed)"
+          fi
+          {
+            echo "headline=${headline}"
+            echo "fallback=${fallback}"
+            echo "publish_line=${publish_line}"
+            echo "cert_line=${cert_line}"
+          } >> "${GITHUB_OUTPUT}"
+      - name: Send Slack OpenShift notification
+        uses: slackapi/slack-github-action@dcb1066f776dd043e64d0e8ba94ca15cc7e1875d # v4.0.0
+        with:
+          method: chat.postMessage
+          token: ${{ secrets.SLACK_BOT_TOKEN }}
+          payload: |
+            {
+              "channel": "#development-ci",
+              "text": "${{ steps.status.outputs.fallback }} (v${{ needs.merge-openshift.outputs.docker-image-tag }})",
+              "blocks": [
+                {
+                  "type": "header",
+                  "text": {
+                    "type": "plain_text",
+                    "text": "Harper Pro OpenShift v${{ needs.merge-openshift.outputs.docker-image-tag }} release"
+                  }
+                },
+                {
+                  "type": "context",
+                  "elements": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Status* ${{ steps.status.outputs.headline }}"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "${{ steps.status.outputs.publish_line }}"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "${{ steps.status.outputs.cert_line }}"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "<https://hub.docker.com/layers/harperfast/harper-pro-openshift/${{ needs.merge-openshift.outputs.docker-image-tag }}|harperfast/harper-pro-openshift:${{ needs.merge-openshift.outputs.docker-image-tag }}>  ·  <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|workflow run>"
+                    }
+                  ]
+                }
+              ]
+            }

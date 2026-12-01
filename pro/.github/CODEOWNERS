@@ -1,0 +1,14 @@
+# CODEOWNERS is not the most intuitive file
+# Review the docs before modifying: https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
+# Importantly, **the last matching pattern takes precedence**
+
+# Fallback owner for paths without a later rule
+*          @kriszyp
+
+# These paths replace the fallback owner with team review
+/.github/  @HarperFast/developers @HarperFast/devops
+/build-tools/ @HarperFast/developers @HarperFast/devops
+
+# Dependency bumps (Renovate and manual) need one reviewer, not the whole team
+/package.json      @kriszyp
+/package-lock.json @kriszyp
