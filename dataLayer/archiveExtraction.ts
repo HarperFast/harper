@@ -40,11 +40,11 @@ const OVERHEAD_FIXED = 1024 * 1024;
 const TAR_BLOCK = 512;
 const TAR_TRAILER_BYTES = 2 * TAR_BLOCK;
 
-/** Where an entry is written: a directory that exists, the path below it, and the budget it is charged to. */
+/** Where an entry is written: a directory that exists, the path below it, and the budgets it is charged to. */
 export interface EntryDestination {
 	root: string;
 	segments: string[];
-	budget: string;
+	budgets: readonly string[];
 }
 
 export interface ArchiveRouter {
@@ -105,15 +105,15 @@ export async function extractArchiveStream(
 		return real;
 	};
 	const budgets = options.budgets;
-	const charge = (budget: string, bytes: number) => {
-		const remaining = (budgets.get(budget) ?? 0) - bytes;
-		if (remaining < 0) {
+	// every budget the entry is charged to, or none: its filesystem's and, under the quota's root, the quota's
+	const charge = (keys: readonly string[], bytes: number) => {
+		if (keys.some((key) => (budgets.get(key) ?? 0) < bytes)) {
 			throw new ClientError(
 				'The archive does not fit in the space this restore may use beside its destination',
 				HTTP_STATUS_CODES.INSUFFICIENT_STORAGE
 			);
 		}
-		budgets.set(budget, remaining);
+		for (const key of keys) budgets.set(key, budgets.get(key)! - bytes);
 	};
 
 	const hash = createHash('sha256');
@@ -286,7 +286,16 @@ export async function extractArchiveStream(
 			admit(header.size);
 			const target = await targetFor(destination, name);
 			if (destination.segments.length > 1) await ensureDirectory(join(target, '..'));
-			result.bytes += await writeEntry(stream, target, header, name, destination.budget, charge, openWriter, untilFeedFails);
+			result.bytes += await writeEntry(
+				stream,
+				target,
+				header,
+				name,
+				destination.budgets,
+				charge,
+				openWriter,
+				untilFeedFails
+			);
 			result.files++;
 		}
 		await feed;
@@ -314,8 +323,8 @@ async function writeEntry(
 	target: string,
 	header: Headers,
 	name: string,
-	budget: string,
-	charge: (budget: string, bytes: number) => void,
+	budgets: readonly string[],
+	charge: (budgets: readonly string[], bytes: number) => void,
 	openWriter: (handle: FileHandle) => Writable,
 	untilFeedFails: <T>(work: Promise<T>) => Promise<T>
 ): Promise<number> {
@@ -331,7 +340,7 @@ async function writeEntry(
 		transform(chunk: Buffer, _encoding, callback) {
 			written += chunk.length;
 			try {
-				charge(budget, chunk.length);
+				charge(budgets, chunk.length);
 			} catch (error) {
 				callback(error);
 				return;

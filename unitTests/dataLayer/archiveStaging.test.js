@@ -267,19 +267,34 @@ describe('archive staging', function () {
 	it('compares a known upload length with every destination filesystem’s budget together', function () {
 		const plan = planStaging(join(root, 'database', 'orders'), [join(root, 'blobs', 'orders')], mintStagingId());
 		// blobs on a larger volume than the database
-		const budgets = new Map([
+		const remaining = new Map([
 			['engine', 100],
 			['blob volume', 1000],
 		]);
+		const budgets = {
+			remaining,
+			keys: new Map([
+				[plan.parts[0], ['engine']],
+				[plan.parts[1], ['blob volume']],
+			]),
+		};
 		assertUploadFits(plan, budgets, 1100);
 		assertUploadFits(plan, budgets, undefined);
 		assert.throws(
 			() => assertUploadFits(plan, budgets, 1101),
 			(error) => error.statusCode === 507
 		);
+		// both under one quota, on two volumes: the quota bounds them together
+		remaining.set('quota', 600);
+		for (const [part, keys] of budgets.keys) budgets.keys.set(part, [...keys, 'quota']);
+		assertUploadFits(plan, budgets, 600);
+		assert.throws(
+			() => assertUploadFits(plan, budgets, 601),
+			(error) => error.statusCode === 507
+		);
 	});
 
-	it('applies the quota to a device a part outside its root shares with one inside it', async function () {
+	it('charges a part inside the quota root to the quota, and one outside it on the same device only to the device', async function () {
 		const env = require('#src/utility/environment/environmentManager');
 		const rootPath = env.get('rootPath');
 		const outside = mkdtempSync(join(dirname(rootPath), 'harper.unit-test.outside-root-'));
@@ -302,9 +317,12 @@ describe('archive staging', function () {
 				JSON.stringify({ usedBytes: quotaBytes - 1.5 * 1024 ** 3, quotaBytes, updatedAt: Date.now() })
 			);
 			const budgets = await stagingBudgets(plan);
-			assert.strictEqual(budgets.size, 1);
+			const device = String(statSync(plan.parts[0].staged).dev);
+			assert.deepStrictEqual([...budgets.remaining.keys()].sort(), [device, 'quota'].sort());
 			// the quota leaves 1.5 GiB, less its 1 GiB reserve
-			assert.ok([...budgets.values()][0] <= 0.5 * 1024 ** 3, JSON.stringify([...budgets]));
+			assert.ok(budgets.remaining.get('quota') <= 0.5 * 1024 ** 3, JSON.stringify([...budgets.remaining]));
+			assert.deepStrictEqual(budgets.keys.get(plan.parts[0]), [device]);
+			assert.deepStrictEqual(budgets.keys.get(plan.parts[1]), [device, 'quota']);
 		} finally {
 			rmSync(quotaReport, { force: true });
 			rmSync(outside, { recursive: true, force: true });

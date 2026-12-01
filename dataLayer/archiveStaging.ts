@@ -18,7 +18,7 @@ import {
 	rmSync,
 	statSync,
 } from 'node:fs';
-import { readdir, readFile, stat } from 'node:fs/promises';
+import { readdir, readFile, stat, statfs } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { threadId } from 'node:worker_threads';
 import { ClientError, ServerError } from '../utility/errors/hdbError.ts';
@@ -435,34 +435,56 @@ function sweepMayRemove(area: string): boolean {
 	}
 }
 
-/**
- * One sample per filesystem, when staging starts: what is free there, less a reserve for the databases
- * it serves. Serialized extraction makes a statfs sample current; a quota-report sample is charged with
- * the archives staged since the report, whose time is read before the sample so it is no later.
- */
-export async function stagingBudgets(plan: StagingPlan): Promise<Map<string, number>> {
-	const reportedAt = (await getQuotaStatus())?.updatedAt;
-	let unseen: number | undefined;
-	const budgets = new Map<string, number>();
-	// every part, not one per device: a part inside the quota's root can share a device with one outside it
-	for (const part of plan.parts) {
-		const device = String(statSync(part.staged).dev);
-		const { available, size, basis } = await getStorageSpaceStats(part.staged);
-		const charged = basis === 'quota' ? (unseen ??= await stagedSinceReport(reportedAt, plan)) : 0;
-		const budget = Math.max(0, available - charged - Math.max(MIN_RESERVE_BYTES, Math.floor(size * RESERVE_RATIO)));
-		budgets.set(device, Math.min(budget, budgets.get(device) ?? Infinity));
-	}
-	return budgets;
+/** The budget every part under the storage quota's root is charged to as well, whichever filesystem it is on. */
+const QUOTA_BUDGET = 'quota';
+
+/** What staging may write: the bytes each budget has left, and the budgets each part is charged to. */
+interface StagingBudgets {
+	remaining: Map<string, number>;
+	keys: Map<StagedPart, readonly string[]>;
 }
 
-export function assertUploadFits(
-	plan: StagingPlan,
-	budgets: Map<string, number>,
-	contentLength: number | undefined
-): void {
+function lessReserve(available: number, size: number): number {
+	return Math.max(0, available - Math.max(MIN_RESERVE_BYTES, Math.floor(size * RESERVE_RATIO)));
+}
+
+/**
+ * One sample per filesystem, and one of the quota, when staging starts: what is free, less a reserve for
+ * the databases it serves. Serialized extraction makes a statfs sample current; the quota sample is charged
+ * with the archives staged since its report, whose time is read before the sample so it is no later.
+ */
+export async function stagingBudgets(plan: StagingPlan): Promise<StagingBudgets> {
+	const reportedAt = (await getQuotaStatus())?.updatedAt;
+	const remaining = new Map<string, number>();
+	const keys = new Map<StagedPart, readonly string[]>();
+	for (const part of plan.parts) {
+		const device = String(statSync(part.staged).dev);
+		if (!remaining.has(device)) {
+			const fs = await statfs(part.staged);
+			remaining.set(device, lessReserve(fs.bavail * fs.bsize, fs.blocks * fs.bsize));
+		}
+		// per part, not per device: a part inside the quota's root can share a device with one outside it
+		const { available, size, basis } = await getStorageSpaceStats(part.staged);
+		if (basis !== 'quota') {
+			keys.set(part, [device]);
+			continue;
+		}
+		if (!remaining.has(QUOTA_BUDGET)) {
+			const charged = await stagedSinceReport(reportedAt, plan);
+			remaining.set(QUOTA_BUDGET, lessReserve(available - charged, size));
+		}
+		keys.set(part, [device, QUOTA_BUDGET]);
+	}
+	return { remaining, keys };
+}
+
+export function assertUploadFits(plan: StagingPlan, budgets: StagingBudgets, contentLength: number | undefined): void {
 	if (!Number.isFinite(contentLength)) return;
 	let total = 0;
-	for (const budget of budgets.values()) total += budget;
+	for (const [key, bytes] of budgets.remaining) if (key !== QUOTA_BUDGET) total += bytes;
+	if (plan.parts.every((part) => budgets.keys.get(part)?.includes(QUOTA_BUDGET))) {
+		total = Math.min(total, budgets.remaining.get(QUOTA_BUDGET)!);
+	}
 	if (contentLength! > total) {
 		throw new ClientError(
 			`The upload is ${contentLength} bytes, more than the ${total} this restore may use beside database directory ${plan.parts[0].destination} and its blob roots`,
@@ -479,11 +501,15 @@ export function archiveRouter(
 		/** Admit an archive made with `exclude_blobs`, whose records keep the blob files already here. */
 		allowEngineOnly: boolean;
 		onManifest: (manifest: BackupArchiveManifest | null, waived: string[]) => void;
+		/** The budgets each part is charged to; each part's filesystem by default. */
+		budgetKeys?: Map<StagedPart, readonly string[]>;
 	}
 ): ArchiveRouter {
 	const engine = plan.parts[0];
 	const blobParts = plan.parts.filter((part) => part.kind === 'blobs');
-	const budgetOf = new Map(plan.parts.map((part) => [part, String(statSync(part.staged).dev)]));
+	const budgetsOf = (part: StagedPart) => options.budgetKeys?.get(part) ?? [String(statSync(part.staged).dev)];
+	const engineBudgets = budgetsOf(engine);
+	const blobBudgets = blobParts.map(budgetsOf);
 	let engineOnly = false;
 	return {
 		admitManifest(manifest) {
@@ -515,7 +541,7 @@ export function archiveRouter(
 		},
 		route(segments, kind): EntryDestination | null {
 			if (segments.length === 1 && segments[0] === 'README.md' && kind === 'file') return null;
-			if (segments[0] !== BLOB_PART) return { root: engine.staged, segments, budget: budgetOf.get(engine)! };
+			if (segments[0] !== BLOB_PART) return { root: engine.staged, segments, budgets: engineBudgets };
 			if (engineOnly) {
 				throw new ClientError(
 					`Archive entry ${JSON.stringify(segments.join('/'))} is a blob file, but the archive's manifest says it was made with exclude_blobs`
@@ -540,7 +566,7 @@ export function archiveRouter(
 			}
 			if (segments.length === 2 && kind === 'file')
 				throw new ClientError(`Archive entry "blobs/${index}" must be a directory`);
-			return { root: part.staged, segments: segments.slice(2), budget: budgetOf.get(part)! };
+			return { root: part.staged, segments: segments.slice(2), budgets: blobBudgets[index] };
 		},
 	};
 }

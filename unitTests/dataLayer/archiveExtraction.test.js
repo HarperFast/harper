@@ -381,6 +381,40 @@ describe('archive extraction from a stream', function () {
 		);
 	});
 
+	it('charges parts on two filesystems under one quota to the quota as well, refusing what fits each filesystem but not the quota', async function () {
+		const archive = gzipSync(
+			await archiveOf([
+				{ name: 'CURRENT', body: 'e'.repeat(600) },
+				{ name: 'blobs/', type: 'directory' },
+				{ name: 'blobs/0/', type: 'directory' },
+				{ name: 'blobs/0/0', body: 'b'.repeat(600) },
+			])
+		);
+		const run = (quota) =>
+			extractArchiveStream(Readable.from([archive]), {
+				router: archiveRouter(plan, {
+					acceptIncompatible: false,
+					allowEngineOnly: false,
+					onManifest() {},
+					// two devices, as a database directory and a blob path on separate volumes under one quota
+					budgetKeys: new Map([
+						[plan.parts[0], ['volume a', 'quota']],
+						[plan.parts[1], ['volume b', 'quota']],
+					]),
+				}),
+				budgets: new Map([
+					['volume a', 1024 ** 2],
+					['volume b', 1024 ** 2],
+					['quota', quota],
+				]),
+			});
+		await assert.rejects(run(1000), (error) => error.statusCode === 507);
+		for (const area of plan.areas) rmSync(area, { recursive: true, force: true });
+		createStagingAreas(plan);
+		const result = await run(1024 ** 2);
+		assert.strictEqual(result.bytes, 1200);
+	});
+
 	it('stops with 507 once a filesystem budget is spent', async function () {
 		const archive = gzipSync(await archiveOf([{ name: 'CURRENT', body: Buffer.alloc(4096, 1) }]));
 		await assert.rejects(extract(archive, { budget: 1000 }), (error) => error.statusCode === 507);

@@ -184,8 +184,9 @@ export async function stageArchive(
 						manifest = found;
 						waived = foundWaived;
 					},
+					budgetKeys: budgets.keys,
 				}),
-				budgets,
+				budgets: budgets.remaining,
 				allowMissingManifest: target.acceptIncompatible,
 			});
 			if (target.sha256 && extracted.sha256 !== target.sha256) {
