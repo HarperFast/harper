@@ -26,8 +26,10 @@ export function packFiles(repo: string) {
 		shell: process.platform === 'win32',
 	});
 	if (npm.status !== 0) throw new Error(`npm pack --dry-run failed: ${npm.stderr}`);
-	const [result] = JSON.parse(npm.stdout);
-	if (result.name !== 'harper') throw new Error(`expected to pack harper, got ${result.name}`);
+	// npm 10 and 11 print an array; npm 12 keys the result by package name.
+	const parsed = JSON.parse(npm.stdout);
+	const result = Array.isArray(parsed) ? parsed[0] : parsed.harper;
+	if (result?.name !== 'harper') throw new Error(`expected npm pack to report harper, got ${npm.stdout.slice(0, 200)}`);
 	return result.files.map((file: { path: string }) => file.path) as string[];
 }
 

@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Builds the @harperfast/harper-pro release archive from the merged repository: one locked install at
 # the root, then pro's build, Studio, dependency bundle and pack inside the staged harper-pro layout
-# (pro/build-tools/stage.mts). The archive is written to the repository root.
+# (pro/build-tools/stage.mts). The archive is written to the directory the build was started from
+# (npm's INIT_CWD), as it was when this script ran in a harper-pro checkout.
 
 set -e
 
+out="${INIT_CWD:-$PWD}"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$root"
 
@@ -43,7 +45,7 @@ fi
 version=$(node -p 'require("./pro/package.json").version')
 packageFile="harperfast-harper-pro-${version}.tgz"
 # A failed rebuild must not leave an earlier release archive available to publish.
-rm -f harperfast-harper-pro-*.tgz
+rm -f harperfast-harper-pro-*.tgz "$out"/harperfast-harper-pro-*.tgz
 
 echo -e "\n📦 Installing locked deps"
 # npm ci would install from a leftover shrinkwrap instead of the lock the bundle is checked against.
@@ -89,7 +91,7 @@ node -e '
 	const missing = assets.filter((asset) => !existsSync(join(root, asset)));
 	if (missing.length) throw new Error(`Release archive is missing ${missing.join(", ")}`);
 ' "$bundle/packed"
-mv "$bundle/$packageFile" "$root/$packageFile"
+mv "$bundle/$packageFile" "$out/$packageFile"
 
-echo -e "\n📦 Built Harper Pro ${version} in ${packageFile}"
+echo -e "\n📦 Built Harper Pro ${version} in ${out}/${packageFile}"
 echo "📦 Run 'npm publish ${packageFile}' to release"

@@ -1,8 +1,9 @@
-// Moves harper-pro's workflows into .github/workflows as pro-*.y*ml. Each job keeps its steps; what changes
-// is where they run. Install, rebuild and action steps stay at the repository root (one install), a
-// "Stage" step rebuilds the harper-pro layout after them, and every other `run` step runs in pro-stage/,
-// where pro's paths (including core/…) mean what they meant in harper-pro.
-import { Document, isMap, isScalar, isSeq, parseDocument, type YAMLMap, type YAMLSeq } from 'yaml';
+// Moves harper-pro's workflows into .github/workflows as pro-*.y*ml. Each job keeps its steps; what
+// changes is where they run. In a job that checks out the repository and installs, every step up to the
+// last install runs at the root (one install), a "Stage" step follows, and the remaining steps run in
+// pro-stage/, where pro's paths (core/… included) mean what they meant in harper-pro. A job that checks
+// out but never installs cannot stage (the stage tool needs the root install); it runs in pro/.
+import { type Document, isMap, isScalar, isSeq, parseDocument, type YAMLMap, type YAMLSeq } from 'yaml';
 
 export const STAGE = 'pro-stage';
 
@@ -10,28 +11,52 @@ export const STAGE = 'pro-stage';
 export const droppedWorkflows: Record<string, string> = {
 	'sync-core.yaml': 'there is no core submodule to sync',
 	'companion-check.yaml': 'there are no companion PRs between the two repositories',
-	'cherry-pick-patch.yml': "harper's cherry-pick-patch.yml now cherry-picks every PR, pro/ included",
-	'review-coverage.yml': "harper's review-coverage.yml now covers every PR, pro/ included",
+	'cherry-pick-patch.yml': "harper's cherry-pick-patch.yml cherry-picks every PR, pro/ included",
+	'review-coverage.yml': "harper's review-coverage.yml covers every PR, pro/ included",
+	'docs-preview.yaml': "harper's docs-preview.yaml answers the same docs-preview label on every PR",
 	'lint-code.yaml':
-		"harper's lint and format workflows now cover pro/ (oxlint reads pro/.oxlintrc.json; prettier reads pro/package.json's config)",
+		"harper's lint and format workflows cover pro/ (oxlint reads pro/.oxlintrc.json for pro/; prettier reads pro/package.json's config)",
 };
 
-const rootRun = /\bnpm\s+(?:ci|install|i|rebuild)\b/;
+/** Triggers removed from a moved workflow, so it cannot race harper's own workflow for the same event. */
+const removedTriggers: Record<string, { trigger: string; why: string }> = {
+	'create-release.yaml': {
+		trigger: 'push',
+		why: "harper's create-release.yaml already makes the GitHub release for a pushed v*.*.* tag; pro's runs on workflow_dispatch until the cutover settles one release flow",
+	},
+};
+
+const installCommand = /\bnpm\s+(?:ci|install|i|rebuild)\b/;
+const elsewhere = /--prefix|--global|\s-g\b/;
+// A step that installs or rebuilds this repository's dependencies (not a global or --prefix install).
+const isRepoInstall = (run: string) =>
+	run.split('\n').some((line) => installCommand.test(line) && !elsewhere.test(line));
 const workspacePath =
 	/(\$\{\{\s*github\.workspace\s*\}\}|\$GITHUB_WORKSPACE|\$\{GITHUB_WORKSPACE\})\/(?!node_modules\b)/g;
+// Actions whose path inputs name files in the workspace.
+const pathActions = /^(actions\/(upload|download)-artifact|actions\/cache|benchmark-action\/)/;
 
-/** A path an action reads relative to the workspace: pro's own files now live in the stage. */
-export function stagePath(path: string) {
+/** A workspace path an action reads: pro's own files now live in `home` (the stage or pro/). */
+export function homePath(path: string, home: string): string {
 	const trimmed = path.trim();
-	if (!trimmed || /^[/~$!]/.test(trimmed) || trimmed.startsWith('node_modules')) return path;
-	return path.replace(trimmed, `${STAGE}/${trimmed}`);
+	if (trimmed.startsWith('!')) return path.replace(trimmed, '!' + homePath(trimmed.slice(1), home).trim());
+	if (!trimmed || /^[/~$]/.test(trimmed) || trimmed.startsWith('node_modules')) return path;
+	return path.replace(trimmed, `${home}/${trimmed}`);
 }
 
 /** A trigger path filter, in repository terms: pro's files are under pro/, core's at the root. */
 export function triggerPath(pattern: string) {
 	const negated = pattern.startsWith('!');
 	const path = negated ? pattern.slice(1) : pattern;
-	const moved = path.startsWith('core/') ? path.slice('core/'.length) : `pro/${path}`;
+	let moved: string;
+	if (path === 'core')
+		moved = '**'; // the gitlink: any change to core
+	else if (path.startsWith('core/')) moved = path.slice('core/'.length);
+	else if (path === 'package-lock.json')
+		moved = path; // the one lockfile
+	else if (path.startsWith('.github/workflows/'))
+		moved = `.github/workflows/pro-${path.slice('.github/workflows/'.length)}`;
+	else moved = `pro/${path}`;
 	return (negated ? '!' : '') + moved;
 }
 
@@ -41,45 +66,38 @@ function mapScalars(node: unknown, map: (value: string) => string) {
 	else if (isSeq(node)) for (const item of node.items) mapScalars(item, map);
 }
 
-const toStage = (value: string) => value.replace(workspacePath, (_match, prefix) => `${prefix}/${STAGE}/`);
+const toHome = (home: string) => (value: string) =>
+	value.replace(workspacePath, (_match, prefix) => `${prefix}/${home}/`);
 
-function isRootStep(step: YAMLMap) {
-	if (step.has('uses')) return true;
-	const run = step.get('run');
-	return typeof run === 'string' && rootRun.test(run);
-}
+const usesOf = (step: YAMLMap) => (typeof step.get('uses') === 'string' ? (step.get('uses') as string) : '');
+const runOf = (step: YAMLMap) => (typeof step.get('run') === 'string' ? (step.get('run') as string) : undefined);
+const isInstall = (step: YAMLMap) => isRepoInstall(runOf(step) ?? '');
 
-function transformStep(step: YAMLMap) {
-	const uses = step.get('uses');
+function transformUses(step: YAMLMap, home: string | undefined) {
+	const uses = usesOf(step);
 	const inputs = step.get('with') as YAMLMap | undefined;
-	if (typeof uses === 'string') {
-		if (uses.startsWith('actions/checkout') && inputs) {
-			inputs.delete('submodules');
-			if (inputs.items.length === 0) step.delete('with');
-		}
-		if (inputs && isMap(inputs)) {
-			for (const key of ['path', 'output-file-path']) {
-				const value = inputs.get(key);
-				if (typeof value === 'string') inputs.set(key, value.split('\n').map(stagePath).join('\n'));
-			}
-			if (uses.startsWith('actions/setup-node') && inputs.get('node-version-file')) {
-				inputs.set('node-version-file', `pro/${String(inputs.get('node-version-file')).replace(/^\.\//, '')}`);
-			}
-			if (uses.startsWith('docker/build-push-action')) {
-				inputs.set('file', `pro/${inputs.get('file') ?? 'Dockerfile'}`);
-			}
-		}
-		mapScalars(step.get('env', true), toStage);
+	if (!isMap(inputs)) return;
+	if (uses.startsWith('actions/checkout')) {
+		inputs.delete('submodules');
+		if (inputs.items.length === 0) step.delete('with');
 		return;
 	}
-	const run = step.get('run');
-	if (typeof run !== 'string') return;
-	if (isRootStep(step)) {
-		step.set('run', run.replace(/(^|[\s"'])\.github\/scripts\//g, '$1pro/.github/scripts/'));
-		if (!step.has('working-directory')) step.set('working-directory', '.');
-	} else {
-		step.set('run', toStage(run));
-		mapScalars(step.get('env', true), toStage);
+	if (uses.startsWith('actions/setup-node') && inputs.get('node-version-file')) {
+		inputs.set('node-version-file', `pro/${String(inputs.get('node-version-file')).replace(/^\.\//, '')}`);
+	}
+	if (uses.startsWith('docker/build-push-action')) inputs.set('file', `pro/${inputs.get('file') ?? 'Dockerfile'}`);
+	if (home && pathActions.test(uses)) {
+		for (const key of ['path', 'output-file-path']) {
+			const value = inputs.get(key);
+			if (typeof value !== 'string') continue;
+			inputs.set(
+				key,
+				value
+					.split('\n')
+					.map((line) => homePath(line, home))
+					.join('\n')
+			);
+		}
 	}
 }
 
@@ -87,47 +105,82 @@ function transformJob(id: string, job: YAMLMap, doc: Document) {
 	const name = job.get('name');
 	if (typeof name === 'string') job.set('name', `Pro ${name}`);
 	else job.items.unshift(doc.createPair('name', `Pro ${id}`));
-	mapScalars(job.get('env', true), toStage);
 	const steps = job.get('steps') as YAMLSeq<YAMLMap> | undefined;
 	if (!steps || !isSeq(steps)) return;
 	const items = steps.items;
-	items.forEach(transformStep);
 	// Only a job that checks out this repository runs its code; the others (API calls, dispatches) keep
 	// running where they did.
 	const checksOut = items.some((step) => {
-		const uses = step.get('uses');
 		const inputs = step.get('with') as YAMLMap | undefined;
-		return (
-			typeof uses === 'string' && uses.startsWith('actions/checkout') && !(isMap(inputs) && inputs.has('repository'))
-		);
+		return usesOf(step).startsWith('actions/checkout') && !(isMap(inputs) && inputs.has('repository'));
 	});
 	if (!checksOut) {
-		for (const step of items) {
-			if (step.get('working-directory') === '.' && !step.has('uses')) step.delete('working-directory');
-		}
+		items.forEach((step) => transformUses(step, undefined));
 		return;
 	}
-	const firstStaged = items.findIndex((step) => typeof step.get('run') === 'string' && !isRootStep(step));
-	if (firstStaged < 0) return;
-	let lastRoot = -1;
-	for (let i = 0; i < firstStaged; i++) if (isRootStep(items[i])) lastRoot = i;
-	const stage = doc.createNode({
-		'name': 'Stage the harper-pro layout',
-		'run': 'node pro/build-tools/stage.mts',
-		'working-directory': '.',
-	}) as YAMLMap;
-	items.splice(lastRoot + 1, 0, stage);
+	let lastInstall = -1;
+	items.forEach((step, index) => {
+		if (isInstall(step)) lastInstall = index;
+	});
+	// A job that reads core's files or the lock needs the stage, and so an install, even if it had none.
+	const text = JSON.stringify([job.toJSON().env, items.map((step) => [runOf(step), step.toJSON().env])]);
+	if (lastInstall < 0 && /(^|[\s'"=/])core\/|package-lock\.json/.test(text)) {
+		let setup = -1;
+		items.forEach((step, index) => {
+			if (/^actions\/(checkout|setup-node)/.test(usesOf(step))) setup = index;
+		});
+		lastInstall = setup + 1;
+		items.splice(
+			lastInstall,
+			0,
+			doc.createNode({
+				'name': 'Install dependencies',
+				'run': 'npm ci --ignore-scripts',
+				'working-directory': '.',
+			}) as YAMLMap
+		);
+	}
+	const home = lastInstall >= 0 ? STAGE : 'pro';
+	mapScalars(job.get('env', true), toHome(home));
+	items.forEach((step, index) => {
+		transformUses(step, home);
+		const run = runOf(step);
+		if (run === undefined) {
+			mapScalars(step.get('env', true), toHome(home));
+			return;
+		}
+		const directory = step.get('working-directory');
+		if (index <= lastInstall) {
+			step.set('run', run.replace(/(^|[\s"'])\.github\/scripts\//g, '$1pro/.github/scripts/'));
+			if (directory === undefined) step.set('working-directory', '.');
+			return;
+		}
+		step.set('run', toHome(home)(run));
+		mapScalars(step.get('env', true), toHome(home));
+		if (typeof directory === 'string' && !/^[/~$]/.test(directory) && directory !== '.') {
+			step.set('working-directory', `${home}/${directory}`);
+		}
+	});
+	if (home === STAGE) {
+		const stage = doc.createNode({
+			'name': 'Stage the harper-pro layout',
+			'run': 'node pro/build-tools/stage.mts',
+			'working-directory': '.',
+		}) as YAMLMap;
+		items.splice(lastInstall + 1, 0, stage);
+	}
 	const defaults = (job.get('defaults') as YAMLMap | undefined) ?? (doc.createNode({}) as YAMLMap);
 	const runDefaults = (defaults.get('run') as YAMLMap | undefined) ?? (doc.createNode({}) as YAMLMap);
-	if (!runDefaults.has('working-directory')) runDefaults.set('working-directory', STAGE);
+	if (runDefaults.has('working-directory')) throw new Error(`job ${id} already sets a default working-directory`);
+	runDefaults.set('working-directory', home);
 	defaults.set('run', runDefaults);
 	job.set('defaults', defaults);
 }
 
-export function transformWorkflow(text: string) {
+export function transformWorkflow(text: string, file: string) {
 	const doc = parseDocument(text);
 	const name = doc.get('name');
-	doc.set('name', `Pro ${typeof name === 'string' ? name : 'workflow'}`);
+	doc.set('name', `Pro ${typeof name === 'string' ? name : file}`);
 	const on = doc.get('on') as YAMLMap | undefined;
 	if (on && isMap(on)) {
 		for (const pair of on.items) {
@@ -135,18 +188,28 @@ export function transformWorkflow(text: string) {
 			if (!isMap(trigger)) continue;
 			for (const key of ['paths', 'paths-ignore']) {
 				const paths = trigger.get(key);
-				if (isSeq(paths))
-					for (const item of paths.items) if (isScalar(item)) item.value = triggerPath(String(item.value));
+				if (!isSeq(paths)) continue;
+				for (const item of paths.items) if (isScalar(item)) item.value = triggerPath(String(item.value));
 			}
 		}
 	}
-	mapScalars(doc.get('env', true), toStage);
+	const removed = removedTriggers[file];
+	if (removed) {
+		if (!isMap(on) || !on.has(removed.trigger))
+			throw new Error(`${file} has no ${removed.trigger} trigger; port this step`);
+		on.delete(removed.trigger);
+	}
 	const jobs = doc.get('jobs') as YAMLMap | undefined;
-	if (!jobs || !isMap(jobs)) throw new Error('workflow has no jobs');
-	for (const pair of jobs.items)
+	if (!jobs || !isMap(jobs)) throw new Error(`${file} has no jobs`);
+	for (const pair of jobs.items) {
 		transformJob(String(isScalar(pair.key) ? pair.key.value : pair.key), pair.value as YAMLMap, doc);
+	}
 	return doc.toString({ lineWidth: 0 });
 }
+
+export const triggerNotes = Object.entries(removedTriggers).map(
+	([file, { trigger, why }]) => `- ${file}: no ${trigger} trigger, because ${why}`
+);
 
 /** docs.yaml checks the repository out into harper-pro/ beside the documentation site and points the
  *  site at core's and pro's docs; only those two paths and its trigger move. */
@@ -177,12 +240,21 @@ export function transformDocsWorkflow(text: string) {
 
 export const specialWorkflows: Record<string, (text: string) => string> = { 'docs.yaml': transformDocsWorkflow };
 
-/** harper-pro's Dockerfiles, built with the repository root as context. */
-export function transformDockerfile(text: string) {
-	return text
-		.replace(/npm run package\b/g, 'npm run pro:package')
-		.replace(/\/tmp\/harper-pro-source\/core\/build-tools\//g, '/tmp/harper-pro-source/build-tools/')
-		.replace(/\/tmp\/harper-pro-source\/package-lock\.json/g, `/tmp/harper-pro-source/${STAGE}/package-lock.json`)
-		.replace(/\/usr\/src\/harper-pro\/build-tools\//g, '/usr/src/harper-pro/pro/build-tools/')
-		.replace(/^COPY LICENSE\.md /m, 'COPY pro/LICENSE.md ');
+const dockerRewrites: [RegExp, string][] = [
+	[/npm run package\b/g, 'npm run pro:package'],
+	[/\/tmp\/harper-pro-source\/core\/build-tools\//g, '/tmp/harper-pro-source/build-tools/'],
+	[/\/tmp\/harper-pro-source\/package-lock\.json/g, `/tmp/harper-pro-source/${STAGE}/package-lock.json`],
+	[/\/usr\/src\/harper-pro\/build-tools\//g, '/usr/src/harper-pro/pro/build-tools/'],
+	[/^COPY LICENSE\.md /gm, 'COPY pro/LICENSE.md '],
+];
+const staleDockerPath =
+	/npm run package\b|\/tmp\/harper-pro-source\/(core\/|package-lock)|\/usr\/src\/harper-pro\/(build-tools|core)\/|^COPY (?!--|\. \.|pro\/|<<)\S+ /m;
+
+/** harper-pro's Dockerfiles, built with the repository root as context. Fails if a path that names the
+ *  old layout survives. */
+export function transformDockerfile(text: string, file: string) {
+	for (const [pattern, replacement] of dockerRewrites) text = text.replace(pattern, replacement);
+	const stale = staleDockerPath.exec(text);
+	if (stale) throw new Error(`${file}: "${stale[0]}" still names the harper-pro layout; port this step`);
+	return text;
 }

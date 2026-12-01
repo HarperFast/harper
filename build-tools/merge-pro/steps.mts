@@ -8,7 +8,13 @@ import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, posix } from 'node:path';
 import { mergedToPro, proToMerged, relocate } from './overlay/stage/build-tools/moduleSpecifiers.mts';
-import { droppedWorkflows, specialWorkflows, transformDockerfile, transformWorkflow } from './workflows.mts';
+import {
+	droppedWorkflows,
+	specialWorkflows,
+	transformDockerfile,
+	transformWorkflow,
+	triggerNotes,
+} from './workflows.mts';
 
 export type Context = {
 	harper: string;
@@ -23,24 +29,24 @@ export type Context = {
 
 export type Step = { title: string; apply: (context: Context) => string };
 
-export const readText = (root: string, path: string) => readFileSync(join(root, path), 'utf8');
-export const writeText = (root: string, path: string, text: string) => {
+const readText = (root: string, path: string) => readFileSync(join(root, path), 'utf8');
+const writeText = (root: string, path: string, text: string) => {
 	mkdirSync(dirname(join(root, path)), { recursive: true });
 	writeFileSync(join(root, path), text);
 };
-export const readJson = (root: string, path: string) => JSON.parse(readText(root, path));
-export const writeJson = (root: string, path: string, value: unknown) =>
+const readJson = (root: string, path: string) => JSON.parse(readText(root, path));
+const writeJson = (root: string, path: string, value: unknown) =>
 	writeText(root, path, JSON.stringify(value, null, '\t') + '\n');
-export const sha256 = (text: string | Buffer) => createHash('sha256').update(text).digest('hex');
+const sha256 = (text: string | Buffer) => createHash('sha256').update(text).digest('hex');
 
-export function trackedFiles(root: string, ...pathspec: string[]) {
+function trackedFiles(root: string, ...pathspec: string[]) {
 	return execFileSync('git', ['ls-files', '-z', '--', ...pathspec], { cwd: root, encoding: 'utf8', maxBuffer: 1 << 30 })
 		.split('\0')
 		.filter(Boolean);
 }
 
 /** Replaces `anchor` (which must occur exactly once) in a file. */
-export function edit(root: string, path: string, anchor: string | RegExp, replacement: string) {
+function edit(root: string, path: string, anchor: string | RegExp, replacement: string) {
 	const text = readText(root, path);
 	const matches =
 		typeof anchor === 'string' ? text.split(anchor).length - 1 : (text.match(new RegExp(anchor, 'g')) ?? []).length;
@@ -127,6 +133,10 @@ const combineManifests: Step = {
 			for (const [name, spec] of Object.entries<string>(pro[group] ?? {})) {
 				const rootSpec = root.dependencies?.[name] ?? root.optionalDependencies?.[name] ?? root.devDependencies?.[name];
 				const rootRuntime = name in (root.dependencies ?? {}) || name in (root.optionalDependencies ?? {});
+				const rootGroup = ['dependencies', 'optionalDependencies'].find((field) => name in (root[field] ?? {}));
+				if (group !== 'devDependencies' && rootGroup && rootGroup !== group) {
+					throw new Error(`pro declares ${name} in ${group}, harper in ${rootGroup}; reconcile before merging`);
+				}
 				if (rootSpec === undefined || (group !== 'devDependencies' && !rootRuntime)) {
 					if (rootSpec !== undefined && rootSpec !== spec) {
 						throw new Error(`pro ${group} ${name}@${spec} differs from harper's ${rootSpec}; reconcile before merging`);
@@ -308,6 +318,12 @@ const stagedBuild: Step = {
 			'.dockerignore',
 			dockerignore.replace(/\n?$/, '\n') + '/pro-stage/\n/harperfast-harper-pro-*.tgz\n'
 		);
+		edit(
+			harper,
+			'build-tools/DESIGN.md',
+			'Neither is present in core’s lock, so these exclusions do not change core’s bundle.',
+			'Both are in the lock now that pro/ is a workspace, but only as the pro workspace’s dependencies, never the root’s, so these exclusions do not change core’s bundle.'
+		);
 		// sync-core.sh used to fold core's devDependency specs into pro's production entries; the stage
 		// manifest does that now, and stage.test.mjs tests it.
 		const bundleTest = 'pro/unitTests/build-tools/bundleDependencies.test.mjs';
@@ -447,7 +463,7 @@ const moveWorkflows: Step = {
 			const target = `.github/workflows/pro-${name}`;
 			if (existsSync(join(harper, target))) throw new Error(`${target} already exists`);
 			const text = readText(harper, path);
-			writeText(harper, target, (specialWorkflows[name] ?? transformWorkflow)(text));
+			writeText(harper, target, specialWorkflows[name] ? specialWorkflows[name](text) : transformWorkflow(text, name));
 			context.git(harper, 'rm', '--quiet', path);
 			moved.push(target);
 		}
@@ -458,10 +474,7 @@ const moveWorkflows: Step = {
 		// It tests the cherry-pick-patch.yml dropped above.
 		remove(context, 'pro/unitTests/github/cherryPickPatch.test.mjs');
 		for (const dockerfile of ['pro/Dockerfile', 'pro/Dockerfile-gpu', 'pro/Dockerfile-openshift']) {
-			const before = readText(harper, dockerfile);
-			const after = transformDockerfile(before);
-			if (!after.includes('npm run pro:package')) throw new Error(`${dockerfile}: no npm run package; port this step`);
-			writeText(harper, dockerfile, after);
+			writeText(harper, dockerfile, transformDockerfile(readText(harper, dockerfile), dockerfile));
 		}
 		return [
 			"Move harper-pro's workflows into .github/workflows",
@@ -476,6 +489,9 @@ const moveWorkflows: Step = {
 			'',
 			'Dropped:',
 			...dropped,
+			'',
+			'Kept, with a trigger removed:',
+			...triggerNotes,
 		].join('\n');
 	},
 };

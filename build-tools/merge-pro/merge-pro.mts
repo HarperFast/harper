@@ -77,13 +77,19 @@ const messageRules = [
 	'regex:(?i)(?<![\\w/#.-])(?:GH-|#)(\\d+)\\b==>harper-pro#\\1',
 ];
 
+const workEntries = new Set(['harper', 'harper-pro', 'harper-pro-original', 'message-rules.txt']);
+
 function main() {
+	const filterRepo = filterRepoCommand();
 	if (existsSync(work) && readdirSync(work).length > 0) {
 		if (!values.force) throw new Error(`${work} is not empty; pass --force to replace it`);
+		// --force replaces only a previous run's work directory.
+		const foreign = readdirSync(work).filter((entry) => !workEntries.has(entry));
+		if (foreign.length)
+			throw new Error(`${work} holds ${foreign.join(', ')}, which this script did not create; not removing it`);
 		rmSync(work, { recursive: true, force: true });
 	}
 	mkdirSync(work, { recursive: true });
-	const filterRepo = filterRepoCommand();
 	const harper = join(work, 'harper');
 	const pro = join(work, 'harper-pro');
 
@@ -127,13 +133,10 @@ function main() {
 		filter: (source) => !/[\\/](node_modules|\.cache)([\\/]|$)/.test(source),
 	});
 	git(harper, 'add', '-A', 'build-tools/merge-pro');
-	git(
-		harper,
-		'commit',
-		'--quiet',
-		'-m',
-		'Add the harper-pro merge script\n\nbuild-tools/merge-pro builds this branch; see its README.'
-	);
+	// Once this directory is on the base branch, a rerun copies identical files: nothing to commit.
+	if (spawnSync('git', ['diff', '--cached', '--quiet'], { cwd: harper }).status !== 0) {
+		commit(harper, 'Add the harper-pro merge script\n\nbuild-tools/merge-pro builds this branch; see its README.');
+	}
 
 	git(harper, 'fetch', '--quiet', '--no-tags', pro, `HEAD:refs/merge-pro/imported`);
 	git(harper, 'merge', '--quiet', '--allow-unrelated-histories', '--no-ff', '--no-commit', 'refs/merge-pro/imported');

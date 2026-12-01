@@ -5,11 +5,12 @@
 // Core already loads pro only at runtime: pro's entry (pro/bin/harper.js) appends `name=@/dist/…` to
 // HARPER_BUILTIN_COMPONENTS, and core resolves `@/x` against PACKAGE_ROOT. So the check rejects every
 // static edge into pro/ (module specifiers, require.resolve, `new URL(…, import.meta.url)`, triple-slash
-// paths, the @harperfast/harper-pro package and its subpaths, tsconfig paths, the root manifest's
-// entry points), and any `@/pro/…` built-in registration made outside pro/.
+// paths, import.meta.resolve, the @harperfast/harper-pro package and its subpaths, tsconfig paths, the
+// root manifest's entry points and dependencies), and any `@/pro/…` built-in registration made outside
+// pro/. A path assembled at run time from non-literal parts is beyond a static check.
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, posix, relative as relativePath, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { isScript, isTsconfig, scriptReferences, tsconfigReferences } from './moduleSpecifiers.mts';
@@ -26,8 +27,9 @@ function lineOf(text: string, offset: number) {
 	return text.slice(0, offset).split('\n').length;
 }
 
-/** Where `specifier` (from `file`) lands, as a repo-relative POSIX path, or undefined if not a path. */
-function pathTarget(repo: string, file: string, specifier: string) {
+/** Where `specifier` (from `file`) lands, as a repo-relative POSIX path, or undefined if not a path.
+ *  `relative` marks a reference whose bare form is still file-relative (a URL or triple-slash path). */
+function pathTarget(repo: string, file: string, specifier: string, relative = false) {
 	let absolute: string | undefined;
 	if (specifier.startsWith('file:')) {
 		try {
@@ -35,14 +37,20 @@ function pathTarget(repo: string, file: string, specifier: string) {
 		} catch {
 			return undefined;
 		}
-	} else if (specifier.startsWith('./') || specifier.startsWith('../') || specifier === '.' || specifier === '..') {
-		absolute = resolve(repo, dirname(file), specifier);
 	} else if (isAbsolute(specifier)) {
 		absolute = specifier;
+	} else if (
+		relative ||
+		specifier.startsWith('./') ||
+		specifier.startsWith('../') ||
+		specifier === '.' ||
+		specifier === '..'
+	) {
+		absolute = resolve(repo, dirname(file), specifier);
 	} else {
 		return undefined;
 	}
-	return relative(repo, absolute).split('\\').join('/');
+	return relativePath(repo, absolute).split('\\').join('/');
 }
 
 function literals(text: string, fileName: string) {
@@ -69,7 +77,12 @@ function scriptViolations(repo: string, file: string, text: string) {
 			out.push(`${where}: imports ${reference.text}`);
 			continue;
 		}
-		const target = pathTarget(repo, file, reference.text);
+		const target = pathTarget(
+			repo,
+			file,
+			reference.text,
+			reference.kind !== 'module' && !/^[a-z][\w+.-]*:/i.test(reference.text)
+		);
 		if (target !== undefined && inPro(target)) out.push(`${where}: ${reference.text} resolves to ${target}`);
 	}
 	for (const literal of literals(text, file)) {
@@ -83,6 +96,7 @@ function scriptViolations(repo: string, file: string, text: string) {
 function tsconfigViolations(repo: string, file: string, text: string) {
 	const out: string[] = [];
 	for (const reference of tsconfigReferences(text, file)) {
+		if (reference.key === 'exclude') continue; // excluding pro/ is how a tsconfig keeps off it
 		const where = `${file}:${lineOf(text, reference.start)}`;
 		if (reference.kind === 'tsconfig-extends' && !reference.text.startsWith('.')) {
 			if (reference.text === PRO_PACKAGE || reference.text.startsWith(`${PRO_PACKAGE}/`))
@@ -92,8 +106,9 @@ function tsconfigViolations(repo: string, file: string, text: string) {
 		const target = posix.normalize(posix.join(posix.dirname(file), reference.text));
 		const glob = target.search(/[*?{[]/);
 		const prefix = glob < 0 ? target : posix.dirname(target.slice(0, glob) + 'x');
-		// A glob whose fixed part sits at or above the repo root (`**/*`) would also take in pro/.
-		if (inPro(prefix) || (glob >= 0 && (prefix === '.' || prefix === '..' || prefix.startsWith('../')))) {
+		// A recursive glob whose fixed part sits at or above the repo root (`**/*`) also takes in pro/.
+		const recursive = glob >= 0 && target.includes('**');
+		if (inPro(prefix) || (recursive && (prefix === '.' || prefix === '..' || prefix.startsWith('../')))) {
 			out.push(`${where}: ${reference.text} reaches pro/`);
 		}
 	}
@@ -109,6 +124,9 @@ function* manifestPaths(value: unknown): Generator<string> {
 function manifestViolations(text: string) {
 	const manifest = JSON.parse(text);
 	const out: string[] = [];
+	for (const field of ['dependencies', 'optionalDependencies', 'devDependencies', 'peerDependencies', 'overrides']) {
+		if (manifest[field]?.[PRO_PACKAGE] !== undefined) out.push(`package.json: ${field} names ${PRO_PACKAGE}`);
+	}
 	for (const field of ['main', 'module', 'types', 'bin', 'exports', 'imports', 'files']) {
 		for (const path of manifestPaths(manifest[field])) {
 			if (inPro(posix.normalize(path.replace(/^\.\//, '')))) out.push(`package.json: ${field} names ${path}`);

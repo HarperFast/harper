@@ -10,6 +10,8 @@ export type Reference = {
 	end: number;
 	text: string;
 	kind: 'module' | 'url' | 'reference' | 'tsconfig' | 'tsconfig-extends';
+	/** The tsconfig property a path came from. */
+	key?: string;
 };
 
 const scriptKinds: Record<string, ts.ScriptKind> = {
@@ -35,16 +37,17 @@ function literal(node: ts.Node): node is ts.StringLiteral | ts.NoSubstitutionTem
 	return ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node);
 }
 
-function isImportMetaUrl(node: ts.Node) {
+function isImportMeta(node: ts.Node, property: string) {
 	return (
 		ts.isPropertyAccessExpression(node) &&
-		node.name.text === 'url' &&
+		node.name.text === property &&
 		ts.isMetaProperty(node.expression) &&
 		node.expression.keywordToken === ts.SyntaxKind.ImportKeyword
 	);
 }
 
-/** Every module specifier, `new URL(x, import.meta.url)` and `/// <reference path>` in a script. */
+/** Every module specifier (static, dynamic, `require`, `require.resolve`, `import.meta.resolve`),
+ *  `new URL(x, import.meta.url)` and `/// <reference path>` in a script. */
 export function scriptReferences(text: string, fileName: string): Reference[] {
 	const source = ts.createSourceFile(
 		fileName,
@@ -71,14 +74,16 @@ export function scriptReferences(text: string, fileName: string): Reference[] {
 				callee.name.text === 'resolve' &&
 				ts.isIdentifier(callee.expression) &&
 				callee.expression.text === 'require';
-			if (isRequire || isResolve || callee.kind === ts.SyntaxKind.ImportKeyword) add(node.arguments[0], 'module');
+			if (isRequire || isResolve || callee.kind === ts.SyntaxKind.ImportKeyword || isImportMeta(callee, 'resolve')) {
+				add(node.arguments[0], 'module');
+			}
 		} else if (
 			ts.isNewExpression(node) &&
 			ts.isIdentifier(node.expression) &&
 			node.expression.text === 'URL' &&
 			node.arguments?.length === 2 &&
 			literal(node.arguments[0]) &&
-			isImportMetaUrl(node.arguments[1])
+			isImportMeta(node.arguments[1], 'url')
 		) {
 			add(node.arguments[0], 'url');
 		}
@@ -107,20 +112,20 @@ const tsconfigPathKeys = new Set(['include', 'exclude', 'files', 'outDir', 'root
 export function tsconfigReferences(text: string, fileName: string): Reference[] {
 	const source = ts.parseJsonText(fileName, text);
 	const found: Reference[] = [];
-	const add = (node: ts.Node, kind: Reference['kind']) => {
+	const add = (node: ts.Node, kind: Reference['kind'], key: string) => {
 		if (ts.isStringLiteral(node))
-			found.push({ start: node.getStart(source) + 1, end: node.getEnd() - 1, text: node.text, kind });
+			found.push({ start: node.getStart(source) + 1, end: node.getEnd() - 1, text: node.text, kind, key });
 	};
-	const values = (node: ts.Node, kind: Reference['kind']) => {
-		if (ts.isArrayLiteralExpression(node)) node.elements.forEach((element) => add(element, kind));
-		else add(node, kind);
+	const values = (node: ts.Node, kind: Reference['kind'], key: string) => {
+		if (ts.isArrayLiteralExpression(node)) node.elements.forEach((element) => add(element, kind, key));
+		else add(node, kind, key);
 	};
 	const visit = (node: ts.Node, parentKey?: string) => {
 		if (ts.isPropertyAssignment(node) && ts.isStringLiteral(node.name)) {
 			const key = node.name.text;
-			if (key === 'extends') values(node.initializer, 'tsconfig-extends');
-			else if (tsconfigPathKeys.has(key)) values(node.initializer, 'tsconfig');
-			else if (parentKey === 'paths') values(node.initializer, 'tsconfig');
+			if (key === 'extends') values(node.initializer, 'tsconfig-extends', key);
+			else if (tsconfigPathKeys.has(key)) values(node.initializer, 'tsconfig', key);
+			else if (parentKey === 'paths') values(node.initializer, 'tsconfig', 'paths');
 			else ts.forEachChild(node.initializer, (child) => visit(child, key));
 			return;
 		}
@@ -136,11 +141,11 @@ export function fileReferences(text: string, fileName: string): Reference[] {
 	return [];
 }
 
-/** A reference that names a file relative to the referencing file's directory. Module and URL
- *  specifiers must start with `./` or `../`; tsconfig and triple-slash paths are relative unless absolute
- *  (a bare `extends` is a package name). */
+/** A reference that names a file relative to the referencing file's directory. Module specifiers and
+ *  `extends` must start with `./` or `../` (otherwise they name a package); URL, tsconfig and
+ *  triple-slash paths are relative unless absolute or a URL with a scheme. */
 export function isRelative(reference: Reference) {
-	if (reference.kind === 'module' || reference.kind === 'url' || reference.kind === 'tsconfig-extends') {
+	if (reference.kind === 'module' || reference.kind === 'tsconfig-extends') {
 		return (
 			reference.text.startsWith('./') ||
 			reference.text.startsWith('../') ||
@@ -173,7 +178,7 @@ export function relocate(text: string, fileName: string, map: LayoutMap) {
 		if (target === '..' || target.startsWith('../')) continue;
 		let moved = posix.relative(posix.dirname(destination), map(target)) || '.';
 		const trailing = reference.text.endsWith('/') && !moved.endsWith('/') ? '/' : '';
-		const modular = reference.kind === 'module' || reference.kind === 'url' || reference.kind === 'tsconfig-extends';
+		const modular = reference.kind === 'module' || reference.kind === 'tsconfig-extends';
 		const dotted = reference.text.startsWith('./');
 		if (!moved.startsWith('.') && (modular || dotted)) moved = './' + moved;
 		moved += trailing;

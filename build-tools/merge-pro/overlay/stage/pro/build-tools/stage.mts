@@ -25,7 +25,7 @@ import {
 } from 'node:fs';
 import { dirname, join, posix, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { fileReferences, mergedToPro, relocate } from '../../build-tools/moduleSpecifiers.mts';
+import { isScript, isTsconfig, mergedToPro, relocate } from '../../build-tools/moduleSpecifiers.mts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 export const STAGE = 'pro-stage';
@@ -124,11 +124,15 @@ export function stageLock(lock: Manifest, manifest: Manifest): Manifest {
 	return { ...lock, name: manifest.name, version: manifest.version, packages };
 }
 
+function isFile(path: string) {
+	return exists(path) && lstatSync(path).isFile();
+}
+
 function writeIfChanged(path: string, content: Buffer | string, mode?: number) {
 	const buffer = typeof content === 'string' ? Buffer.from(content) : content;
-	if (existsSync(path) && !lstatSync(path).isSymbolicLink() && readFileSync(path).equals(buffer)) return false;
+	if (isFile(path) && readFileSync(path).equals(buffer)) return false;
 	mkdirSync(dirname(path), { recursive: true });
-	rmSync(path, { force: true });
+	rmSync(path, { recursive: true, force: true });
 	writeFileSync(path, buffer);
 	if (mode !== undefined) chmodSync(path, mode);
 	return true;
@@ -142,28 +146,38 @@ function link(target: string, path: string) {
 	symlinkSync(target, path, process.platform === 'win32' ? 'junction' : undefined);
 }
 
-/** node_modules for the stage: a link to each entry of the root install, plus `harper` → the stage
- *  root, which is what harper-pro's `harper: file:.` devDependency resolved to. */
+/** node_modules for the stage: a link to each package of the root install, plus `harper` → the stage
+ *  root, which is what harper-pro's `harper: file:.` devDependency resolved to. The pro workspace link
+ *  (`@harperfast/harper-pro` → pro/, the unstaged tree) is left out. Returns false with no root install. */
 function linkNodeModules(stage: string) {
+	const rootModules = join(root, 'node_modules');
+	if (!existsSync(rootModules)) return false;
 	const modules = join(stage, 'node_modules');
 	if (exists(modules) && lstatSync(modules).isSymbolicLink()) rmSync(modules);
 	mkdirSync(modules, { recursive: true });
-	const rootModules = join(root, 'node_modules');
-	if (!existsSync(rootModules)) {
-		console.error('no node_modules at the repository root yet: run npm ci there, then stage again');
-		return;
-	}
-	const wanted = new Set(['harper', '.cache']);
-	for (const entry of readdirSync(rootModules)) {
-		if (entry === 'harper' || entry === '.cache' || entry === '.package-lock.json') continue;
-		wanted.add(entry);
-		const target = join(rootModules, entry);
-		link(process.platform === 'win32' ? target : relative(modules, target), join(modules, entry));
-	}
-	link(process.platform === 'win32' ? stage : '..', join(modules, 'harper'));
-	for (const entry of readdirSync(modules)) {
-		if (!wanted.has(entry)) rmSync(join(modules, entry), { recursive: true, force: true });
-	}
+	const linkTo = (target: string, path: string) =>
+		link(process.platform === 'win32' ? target : relative(dirname(path), target), path);
+	const sync = (from: string, to: string, skip: Set<string>, keep: Set<string>) => {
+		const wanted = new Set(keep);
+		for (const entry of readdirSync(from)) {
+			if (skip.has(entry)) continue;
+			wanted.add(entry);
+			if (entry.startsWith('@')) {
+				const scope = join(to, entry);
+				if (exists(scope) && lstatSync(scope).isSymbolicLink()) rmSync(scope);
+				mkdirSync(scope, { recursive: true });
+				sync(join(from, entry), scope, entry === '@harperfast' ? new Set(['harper-pro']) : new Set(), new Set());
+			} else {
+				linkTo(join(from, entry), join(to, entry));
+			}
+		}
+		for (const entry of readdirSync(to)) {
+			if (!wanted.has(entry)) rmSync(join(to, entry), { recursive: true, force: true });
+		}
+	};
+	sync(rootModules, modules, new Set(['harper', '.cache', '.package-lock.json']), new Set(['harper', '.cache']));
+	linkTo(stage, join(modules, 'harper'));
+	return true;
 }
 
 export function stage(repo = root) {
@@ -172,31 +186,32 @@ export function stage(repo = root) {
 	const files = inventory(repo);
 	const collisions = files.filter((path) => path.startsWith('pro/core/') || path === 'pro/core');
 	if (collisions.length) throw new Error(`pro/core/ would collide with the staged core: ${collisions.join(', ')}`);
-	const staged = new Set<string>();
+	const inventoryFile = join(stageDir, INVENTORY);
+	const previous: string[] = existsSync(inventoryFile) ? JSON.parse(readFileSync(inventoryFile, 'utf8')) : [];
+	const staged = new Set<string>(['package.json', 'package-lock.json']);
+	for (const path of files) if (path !== 'pro/package.json') staged.add(mergedToPro(path));
+	// Record what this run may write before writing it, so an interrupted run's files are still
+	// removed by the next one if their sources go away.
+	writeFileSync(inventoryFile, JSON.stringify([...new Set([...previous, ...staged])].sort()) + '\n');
 	let written = 0;
 	for (const path of files) {
 		if (path === 'pro/package.json') continue;
-		const destination = mergedToPro(path);
-		staged.add(destination);
 		const source = join(repo, path);
-		const target = join(stageDir, destination);
+		const target = join(stageDir, mergedToPro(path));
 		const stat = lstatSync(source);
 		if (stat.isSymbolicLink()) {
 			mkdirSync(dirname(target), { recursive: true });
 			link(readlinkSync(source), target);
 			continue;
 		}
-		if (path.startsWith('pro/')) {
+		if (path.startsWith('pro/') && (isScript(path) || isTsconfig(path))) {
 			const text = readFileSync(source, 'utf8');
-			if (fileReferences(text, path).length) {
-				if (writeIfChanged(target, relocate(text, path, mergedToPro).text, stat.mode)) written++;
-				continue;
-			}
-		}
-		if (existsSync(target) && !lstatSync(target).isSymbolicLink() && readFileSync(target).equals(readFileSync(source)))
+			if (writeIfChanged(target, relocate(text, path, mergedToPro).text, stat.mode)) written++;
 			continue;
+		}
+		if (isFile(target) && readFileSync(target).equals(readFileSync(source))) continue;
 		mkdirSync(dirname(target), { recursive: true });
-		rmSync(target, { force: true });
+		rmSync(target, { recursive: true, force: true });
 		copyFileSync(source, target);
 		written++;
 	}
@@ -205,11 +220,6 @@ export function stage(repo = root) {
 	const lock = stageLock(JSON.parse(readFileSync(join(repo, 'package-lock.json'), 'utf8')), manifest);
 	if (writeIfChanged(join(stageDir, 'package.json'), JSON.stringify(manifest, null, '\t') + '\n')) written++;
 	if (writeIfChanged(join(stageDir, 'package-lock.json'), JSON.stringify(lock, null, '\t') + '\n')) written++;
-	staged.add('package.json');
-	staged.add('package-lock.json');
-
-	const inventoryFile = join(stageDir, INVENTORY);
-	const previous: string[] = existsSync(inventoryFile) ? JSON.parse(readFileSync(inventoryFile, 'utf8')) : [];
 	let removed = 0;
 	for (const path of previous) {
 		if (staged.has(path)) continue;
@@ -217,8 +227,8 @@ export function stage(repo = root) {
 		removed++;
 	}
 	writeFileSync(inventoryFile, JSON.stringify([...staged].sort()) + '\n');
-	if (repo === root) linkNodeModules(stageDir);
-	return { files: staged.size, written, removed, stageDir };
+	const linked = repo === root && linkNodeModules(stageDir);
+	return { files: staged.size, written, removed, stageDir, linked };
 }
 
 if (resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
@@ -227,8 +237,10 @@ if (resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
 	console.error(
 		`staged ${result.files} files in ${posix.join(STAGE)} (${result.written} written, ${result.removed} removed)`
 	);
+	if (!result.linked) console.error('no node_modules at the repository root: run npm ci there, then stage again');
 	if (args[0] === '--run') {
 		if (!args[1]) throw new Error('Usage: stage.mts --run <npm script> [args...]');
+		if (!result.linked) process.exit(1);
 		const npm = spawnSync('npm', ['run', ...args.slice(1)], {
 			cwd: result.stageDir,
 			stdio: 'inherit',
