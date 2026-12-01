@@ -20,6 +20,10 @@ export const droppedWorkflows: Record<string, string> = {
 
 /** Triggers removed from a moved workflow, so it cannot race harper's own workflow for the same event. */
 const removedTriggers: Record<string, { trigger: string; why: string }> = {
+	'publish-npm.yaml': {
+		trigger: 'release',
+		why: 'a harper release would start a harper-pro publish with no pro archive attached; it runs on workflow_dispatch until the cutover settles one release flow that attaches both archives',
+	},
 	'create-release.yaml': {
 		trigger: 'push',
 		why: "harper's create-release.yaml already makes the GitHub release for a pushed v*.*.* tag; pro's runs on workflow_dispatch until the cutover settles one release flow",
@@ -72,9 +76,19 @@ function mapScalars(node: unknown, map: (value: string) => string) {
 
 const toHome = (home: string) => (value: string) =>
 	value.replace(workspacePath, (_match, prefix) => `${prefix}/${home}/`);
+// `gh api repos/<this repo>/contents/<path>` reads a pro file, now under pro/.
+const contentsApi = /(repos\/\$\{\{\s*github\.repository\s*\}\}\/contents\/)(?!pro\/)/g;
 
 const usesOf = (step: YAMLMap) => (typeof step.get('uses') === 'string' ? (step.get('uses') as string) : '');
 const runOf = (step: YAMLMap) => (typeof step.get('run') === 'string' ? (step.get('run') as string) : undefined);
+const installSideLine = /^\s*(#|$|set |echo |mkdir |cd )/;
+/** An install step must only install: anything else it runs would run at the root, before staging. */
+function checkInstallStep(run: string, where: string) {
+	for (const line of run.split('\n')) {
+		if (installSideLine.test(line) || installCommand.test(line)) continue;
+		throw new Error(`${where}: an install step also runs "${line.trim()}"; port this step`);
+	}
+}
 const isInstall = (step: YAMLMap) =>
 	isRepoInstall(runOf(step) ?? '') && [undefined, '.'].includes(step.get('working-directory') as string | undefined);
 
@@ -83,25 +97,27 @@ function transformUses(step: YAMLMap, home: string | undefined) {
 	const inputs = step.get('with') as YAMLMap | undefined;
 	if (!isMap(inputs)) return;
 	if (uses.startsWith('actions/checkout')) {
-		inputs.delete('submodules');
-		if (home) {
+		const path = inputs.get('path');
+		if (inputs.has('repository')) {
 			// A second checkout (a component under test) lands where pro's steps read it.
-			const path = inputs.get('path');
-			if (inputs.has('repository') && typeof path === 'string') inputs.set('path', homePath(path, home));
-			// The stage needs the whole tree; a job that runs in pro/ needs its paths moved.
-			if (home === STAGE) {
-				inputs.delete('sparse-checkout');
-				inputs.delete('sparse-checkout-cone-mode');
-			} else {
-				const sparse = inputs.get('sparse-checkout');
-				if (typeof sparse === 'string')
-					inputs.set(
-						'sparse-checkout',
-						sparse
-							.split('\n')
-							.map((line) => (line.trim() ? triggerPath(line.trim()) : line))
-							.join('\n')
-					);
+			if (home && typeof path === 'string') inputs.set('path', homePath(path, home));
+			return;
+		}
+		inputs.delete('submodules');
+		// The stage needs the whole tree; a job that runs in pro/ needs its sparse paths moved.
+		if (home === STAGE) {
+			inputs.delete('sparse-checkout');
+			inputs.delete('sparse-checkout-cone-mode');
+		} else if (home) {
+			const sparse = inputs.get('sparse-checkout');
+			if (typeof sparse === 'string') {
+				inputs.set(
+					'sparse-checkout',
+					sparse
+						.split('\n')
+						.map((line) => (line.trim() ? `pro/${line.trim()}` : line))
+						.join('\n')
+				);
 			}
 		}
 		if (inputs.items.length === 0) step.delete('with');
@@ -119,7 +135,7 @@ function transformUses(step: YAMLMap, home: string | undefined) {
 			key,
 			value
 				.split('\n')
-				.map((line) => homePath(line, home!))
+				.map((line) => toHome(home!)(homePath(line, home!)))
 				.join('\n')
 		);
 	}
@@ -139,7 +155,11 @@ function transformJob(id: string, job: YAMLMap, doc: Document) {
 		return usesOf(step).startsWith('actions/checkout') && !(isMap(inputs) && inputs.has('repository'));
 	});
 	if (!checksOut) {
-		items.forEach((step) => transformUses(step, undefined));
+		for (const step of items) {
+			transformUses(step, undefined);
+			const run = runOf(step);
+			if (run !== undefined) step.set('run', run.replace(contentsApi, '$1pro/'));
+		}
 		return;
 	}
 	let lastInstall = -1;
@@ -174,12 +194,16 @@ function transformJob(id: string, job: YAMLMap, doc: Document) {
 			return;
 		}
 		const directory = step.get('working-directory');
+		if (isInstall(step)) checkInstallStep(run, `${id} step ${index}`);
 		if (index <= lastInstall) {
-			step.set('run', run.replace(/(^|[\s"'])\.github\/scripts\//g, '$1pro/.github/scripts/'));
+			step.set(
+				'run',
+				run.replace(/(^|[\s"'])\.github\/scripts\//g, '$1pro/.github/scripts/').replace(contentsApi, '$1pro/')
+			);
 			if (directory === undefined) step.set('working-directory', '.');
 			return;
 		}
-		step.set('run', toHome(home)(run));
+		step.set('run', toHome(home)(run).replace(contentsApi, '$1pro/'));
 		mapScalars(step.get('env', true), toHome(home));
 		if (typeof directory === 'string' && !/^[/~$]/.test(directory) && directory !== '.') {
 			step.set('working-directory', `${home}/${directory}`);
@@ -222,6 +246,7 @@ export function transformWorkflow(text: string, file: string) {
 		if (!isMap(on) || !on.has(removed.trigger))
 			throw new Error(`${file} has no ${removed.trigger} trigger; port this step`);
 		on.delete(removed.trigger);
+		if (!on.has('workflow_dispatch')) on.set('workflow_dispatch', doc.createNode({}));
 	}
 	const jobs = doc.get('jobs') as YAMLMap | undefined;
 	if (!jobs || !isMap(jobs)) throw new Error(`${file} has no jobs`);
@@ -237,7 +262,7 @@ export const triggerNotes = Object.entries(removedTriggers).map(
 
 /** docs.yaml checks the repository out into harper-pro/ beside the documentation site and points the
  *  site at core's and pro's docs; only those two paths and its trigger move. */
-export function transformDocsWorkflow(text: string) {
+function transformDocsWorkflow(text: string) {
 	const replacements: [string, string][] = [
 		['name: Docs\n', 'name: Pro Docs\n'],
 		[

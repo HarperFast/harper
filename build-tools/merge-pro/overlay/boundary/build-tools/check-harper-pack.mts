@@ -3,7 +3,8 @@
 // layout, pro's build output, or the pro workspace link. Reads the file list `npm pack --dry-run`
 // reports, so it judges what npm would publish from this checkout, built or not.
 import { spawnSync } from 'node:child_process';
-import { dirname, resolve } from 'node:path';
+import { readdirSync } from 'node:fs';
+import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const forbidden = [
@@ -33,9 +34,18 @@ export function packFiles(repo: string) {
 	return result.files.map((file: { path: string }) => file.path) as string[];
 }
 
+/** Every file under an extracted package directory, as package-relative POSIX paths. */
+export function packedFiles(directory: string) {
+	return readdirSync(directory, { recursive: true, withFileTypes: true })
+		.filter((entry) => !entry.isDirectory())
+		.map((entry) => relative(directory, resolve(entry.parentPath, entry.name)).split('\\').join('/'));
+}
+
 if (resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
 	const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-	const files = packFiles(repo);
+	// --packed <dir>: judge an extracted release archive (build.sh) rather than a dry run of the checkout.
+	const packed = process.argv[2] === '--packed' ? process.argv[3] : undefined;
+	const files = packed ? packedFiles(packed) : packFiles(repo);
 	const found = forbiddenPackFiles(files);
 	if (found.length) {
 		console.error(`The harper package must not contain pro files:\n  ${found.join('\n  ')}`);

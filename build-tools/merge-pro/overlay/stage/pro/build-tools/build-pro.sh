@@ -6,8 +6,8 @@
 
 set -e
 
-root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-out="$(cd "${INIT_CWD:-$PWD}" && pwd)"
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+out="$(cd "${INIT_CWD:-$PWD}" && pwd -P)"
 # Only ever write (and clear old archives) inside this checkout.
 case "$out" in
   "$root" | "$root"/*) ;;
@@ -26,11 +26,15 @@ function use_git {
 }
 
 bundle=""
+partial=""
 rebuildRe2=""
 
 function cleanup {
   if [[ -n "$bundle" ]]; then
     rm -rf "$bundle"
+  fi
+  if [[ -n "$partial" ]]; then
+    rm -f "$partial"
   fi
   if [[ -n "$rebuildRe2" ]]; then
     # re2's binary comes only from its install script; the checkout's WAF and tests need it.
@@ -97,8 +101,10 @@ node -e '
 	if (missing.length) throw new Error(`Release archive is missing ${missing.join(", ")}`);
 ' "$bundle/packed"
 # Copy beside the destination, then rename, so a partial archive never carries the release name.
-cp "$bundle/$packageFile" "$out/.$packageFile.partial"
-mv "$out/.$packageFile.partial" "$out/$packageFile"
+partial="$out/.$packageFile.$$.partial"
+cp "$bundle/$packageFile" "$partial"
+mv "$partial" "$out/$packageFile"
+partial=""
 
 echo -e "\n📦 Built Harper Pro ${version} in ${out}/${packageFile}"
 echo "📦 Run 'npm publish ${packageFile}' to release"

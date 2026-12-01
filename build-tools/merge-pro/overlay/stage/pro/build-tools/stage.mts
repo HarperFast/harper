@@ -19,12 +19,13 @@ import {
 	readFileSync,
 	readdirSync,
 	readlinkSync,
+	realpathSync,
 	renameSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
 } from 'node:fs';
-import { dirname, join, posix, relative, resolve } from 'node:path';
+import { dirname, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isScript, isTsconfig, mergedToPro, relocate } from '../../build-tools/moduleSpecifiers.mts';
 
@@ -132,8 +133,9 @@ function isFile(path: string) {
 const sameMode = (path: string, mode: number) => (lstatSync(path).mode & 0o777) === (mode & 0o777);
 
 function writeInventory(file: string, paths: Set<string>) {
-	writeFileSync(`${file}.tmp`, JSON.stringify([...paths].sort()) + '\n');
-	renameSync(`${file}.tmp`, file);
+	const temporary = `${file}.${process.pid}.tmp`;
+	writeFileSync(temporary, JSON.stringify([...paths].sort()) + '\n');
+	renameSync(temporary, file);
 }
 
 function writeIfChanged(path: string, content: Buffer | string, mode?: number) {
@@ -183,8 +185,33 @@ function linkNodeModules(stage: string) {
 			if (!wanted.has(entry)) rmSync(join(to, entry), { recursive: true, force: true });
 		}
 	};
-	sync(rootModules, modules, new Set(['harper', '.cache', '.package-lock.json']), new Set(['harper', '.cache']));
+	sync(
+		rootModules,
+		modules,
+		new Set(['harper', '.cache', '.package-lock.json', '.bin']),
+		new Set(['harper', '.cache', '.bin'])
+	);
 	linkTo(stage, join(modules, 'harper'));
+	// Executables, without the ones npm linked to the pro workspace or the root harper package: those
+	// point at unstaged files.
+	const bin = join(modules, '.bin');
+	if (exists(bin) && lstatSync(bin).isSymbolicLink()) rmSync(bin);
+	mkdirSync(bin, { recursive: true });
+	const rootBin = join(rootModules, '.bin');
+	const unstaged = [join(root, 'pro') + sep, join(rootModules, 'harper') + sep, root + sep + 'dist' + sep];
+	const bins = new Set<string>();
+	for (const entry of existsSync(rootBin) ? readdirSync(rootBin) : []) {
+		let target: string;
+		try {
+			target = realpathSync(join(rootBin, entry));
+		} catch {
+			continue;
+		}
+		if (unstaged.some((prefix) => target.startsWith(prefix))) continue;
+		bins.add(entry);
+		linkTo(join(rootBin, entry), join(bin, entry));
+	}
+	for (const entry of readdirSync(bin)) if (!bins.has(entry)) rmSync(join(bin, entry), { force: true });
 	return true;
 }
 
@@ -193,7 +220,7 @@ export function stage(repo = root) {
 	mkdirSync(stageDir, { recursive: true });
 	const files = inventory(repo);
 	const collisions = files.filter(
-		(path) => path.startsWith('pro/core/') || path === 'pro/core' || path === `pro/${INVENTORY}`
+		(path) => path.startsWith('pro/core/') || path === 'pro/core' || path.startsWith(`pro/${INVENTORY}`)
 	);
 	if (collisions.length) throw new Error(`these would collide with the stage's own files: ${collisions.join(', ')}`);
 	const inventoryFile = join(stageDir, INVENTORY);

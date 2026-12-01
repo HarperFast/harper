@@ -389,6 +389,13 @@ const boundaryChecks: Step = {
 			'check:harper-pack': 'node build-tools/check-harper-pack.mts',
 		};
 		writeJson(harper, 'package.json', manifest);
+		// The release archive, too: a dry run of the checkout cannot see what a build adds to dist/.
+		edit(
+			harper,
+			'build-tools/build.sh',
+			'node build-tools/bundleDependencies.ts check "$PWD/node_modules/.cache/harper-package/packed" "$PWD/package-lock.json"\n',
+			'node build-tools/bundleDependencies.ts check "$PWD/node_modules/.cache/harper-package/packed" "$PWD/package-lock.json"\nnode build-tools/check-harper-pack.mts --packed "$PWD/node_modules/.cache/harper-package/packed"\n'
+		);
 		edit(
 			harper,
 			'.github/workflows/lint-code.yaml',
