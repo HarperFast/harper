@@ -76,7 +76,7 @@ describe('Harper Pro product name', function () {
 
 	it('is not shadowed by a package.json the published core resolves first', function () {
 		this.timeout(60_000);
-		const [{ files }] = JSON.parse(
+		const packed = JSON.parse(
 			execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], {
 				cwd: pkg,
 				encoding: 'utf8',
@@ -84,6 +84,8 @@ describe('Harper Pro product name', function () {
 				shell: process.platform === 'win32',
 			})
 		);
+		// npm 10 and 11 print an array; npm 12 an object keyed by package name.
+		const { files } = Array.isArray(packed) ? packed[0] : Object.values(packed)[0];
 		const lookupPath = ['dist/utility/package.json', 'dist/package.json', 'utility/package.json'];
 		assert.deepStrictEqual(
 			files.map(({ path }) => path).filter((path) => lookupPath.includes(path)),

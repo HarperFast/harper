@@ -8,7 +8,7 @@
 //
 // Why the manifest is derived and how the entry works: pro/build-tools/DESIGN.md.
 import { cpSync, existsSync, globSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 type Manifest = Record<string, any>;
@@ -16,6 +16,8 @@ type Manifest = Record<string, any>;
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 /** Core's bin hands control to this module when the package's dist/bin/harper.js runs (utility/packageUtils.js). */
 export const PRO_ENTRY = 'dist/pro/bin/harper.js';
+// Marks a directory assemble() laid out, the only kind it replaces. Not in the manifest's files, so not packed.
+const ASSEMBLED = '.harper-pro-assembled';
 /** pro's configuration template, which core reads from the manifest from its first module load. */
 export const PRO_DEFAULT_CONFIG = 'pro/static/defaultConfig.yaml';
 
@@ -94,8 +96,18 @@ export function lock(repo = root) {
  *  its root, and links node_modules for the dependency bundler. */
 export function assemble(directory: string, repo = root) {
 	const pkg = manifest(repo);
-	rmSync(directory, { recursive: true, force: true });
-	mkdirSync(directory, { recursive: true });
+	const target = resolve(directory);
+	const from = relative(target, resolve(repo));
+	if (from === '' || (!from.startsWith('..') && !isAbsolute(from))) {
+		throw new Error(`${target} contains the repository; assemble into a new directory`);
+	}
+	// Only a directory this function laid out is replaced.
+	if (existsSync(target) && !existsSync(join(target, ASSEMBLED))) {
+		throw new Error(`${target} exists and was not laid out by proPackage.mts; assemble into a new directory`);
+	}
+	rmSync(target, { recursive: true, force: true });
+	mkdirSync(target, { recursive: true });
+	directory = target;
 	for (const pattern of pkg.files as string[]) {
 		for (const path of globSync(pattern.replace(/\/$/, ''), { cwd: repo })) {
 			mkdirSync(dirname(join(directory, path)), { recursive: true });
@@ -114,6 +126,7 @@ export function assemble(directory: string, repo = root) {
 	}
 	writeFileSync(join(directory, 'package.json'), JSON.stringify(pkg, null, '\t') + '\n');
 	writeFileSync(join(directory, 'package-lock.json'), JSON.stringify(lock(repo), null, '\t') + '\n');
+	writeFileSync(join(directory, ASSEMBLED), '');
 	symlinkSync(
 		join(repo, 'node_modules'),
 		join(directory, 'node_modules'),

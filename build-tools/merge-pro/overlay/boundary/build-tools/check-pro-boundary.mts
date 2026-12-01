@@ -142,9 +142,11 @@ function manifestViolations(text: string) {
 	for (const field of ['dependencies', 'optionalDependencies', 'devDependencies', 'peerDependencies', 'overrides']) {
 		if (manifest[field]?.[PRO_PACKAGE] !== undefined) out.push(`package.json: ${field} names ${PRO_PACKAGE}`);
 	}
-	for (const field of ['main', 'module', 'types', 'bin', 'exports', 'imports', 'files']) {
+	// `harper` holds the entry and configuration template core's bin reads from the manifest.
+	for (const field of ['main', 'module', 'types', 'bin', 'exports', 'imports', 'files', 'harper']) {
 		for (const path of manifestPaths(manifest[field])) {
-			if (inPro(posix.normalize(path.replace(/^\.\//, '')))) out.push(`package.json: ${field} names ${path}`);
+			const normalized = posix.normalize(path.replace(/^\.\//, ''));
+			if (inPro(normalized) || /^dist\/pro(?:\/|$)/.test(normalized)) out.push(`package.json: ${field} names ${path}`);
 		}
 	}
 	return out;

@@ -112,6 +112,31 @@ function transformStep(step: YAMLMap, paths: Paths) {
 	);
 }
 
+// harper-pro's root lock was the package's lock. The root lock is harper's now; pro's is derived
+// (pro/build-tools/proPackage.mts), to the path build-pro.sh writes it.
+const rootLock = '${{ github.workspace }}/package-lock.json';
+const proLockPath = 'node_modules/.cache/harper-pro-package-lock.json';
+
+/** A job that checks an install against the package's lock derives pro's lock after checking out. */
+function deriveProLock(id: string, job: YAMLMap, doc: Document) {
+	const env = job.get('env');
+	if (!isMap(env)) return;
+	const locks = env.items.filter((pair) => isScalar(pair.value) && pair.value.value === rootLock);
+	if (locks.length === 0) return;
+	for (const pair of locks) (pair.value as { value: string }).value = '${{ github.workspace }}/' + proLockPath;
+	const steps = job.get('steps') as YAMLSeq<YAMLMap>;
+	const checkout = steps.items.findIndex((step) => String(step.get('uses') ?? '').startsWith('actions/checkout'));
+	if (checkout < 0) throw new Error(`job ${id} reads the package lock but checks nothing out; port this step`);
+	steps.items.splice(
+		checkout + 1,
+		0,
+		doc.createNode({
+			name: "Derive Pro's package lock",
+			run: `mkdir -p node_modules/.cache\nnode pro/build-tools/proPackage.mts lock > ${proLockPath}\n`,
+		}) as YAMLMap
+	);
+}
+
 function transformJob(id: string, job: YAMLMap, doc: Document, paths: Paths) {
 	const name = job.get('name');
 	if (typeof name === 'string') job.set('name', `Pro ${name}`);
@@ -119,6 +144,7 @@ function transformJob(id: string, job: YAMLMap, doc: Document, paths: Paths) {
 	mapScalars(job.get('env', true), (value) => mapCommand(value, paths.proEntries, paths.proScripts));
 	const steps = job.get('steps') as YAMLSeq<YAMLMap> | undefined;
 	if (steps && isSeq(steps)) for (const step of steps.items) transformStep(step, paths);
+	if (steps && isSeq(steps)) deriveProLock(id, job, doc);
 }
 
 /** A trigger path filter, in repository terms. */

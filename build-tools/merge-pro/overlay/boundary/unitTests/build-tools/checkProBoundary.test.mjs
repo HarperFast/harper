@@ -65,7 +65,8 @@ describe('pro boundary check', () => {
 			'tsconfig.json': '{ "include": ["utility/**/*", "pro/replication/**/*"] }\n',
 			'unitTests/tsconfig.json': '{ "include": ["../**/*"] }\n',
 			'package.json':
-				'{ "name": "harper", "imports": { "#pro/*": "./pro/*" }, "files": ["pro"], "devDependencies": { "@harperfast/harper-pro": "file:pro" } }\n',
+				'{ "name": "harper", "imports": { "#pro/*": "./pro/*" }, "files": ["pro"], "devDependencies": { "@harperfast/harper-pro": "file:pro" }, ' +
+				`"harper": { "entry": "${PRO_DIST}bin/harper.js", "defaultConfig": "pro/static/defaultConfig.yaml" } }\n`,
 		});
 		const violations = boundaryViolations(repo, files);
 		for (const file of [
@@ -99,6 +100,8 @@ describe('pro boundary check', () => {
 		assert.ok(violations.includes('package.json: imports names ./pro/*'));
 		assert.ok(violations.includes('package.json: files names pro'));
 		assert.ok(violations.includes('package.json: devDependencies names @harperfast/harper-pro'));
+		assert.ok(violations.includes(`package.json: harper names ${PRO_DIST}bin/harper.js`));
+		assert.ok(violations.includes('package.json: harper names pro/static/defaultConfig.yaml'));
 	});
 
 	it('ignores the merge tooling', () => {

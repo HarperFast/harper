@@ -10,7 +10,7 @@ node build-tools/merge-pro/merge-pro.mts --branch main --work /tmp/merge-pro
 cd /tmp/merge-pro/harper && git log --oneline --first-parent -12
 ```
 
-It needs Node 22.18 or later (the scripts are type-stripped `.mts`), `git`, `git-filter-repo`, and npm registry access (one `npm install --package-lock-only` and one `npm ci`). Run it from a checkout whose `node_modules` is installed: it imports `typescript` and `yaml`.
+It needs Node 22.18 or later (the scripts are type-stripped `.mts`), `git`, `git-filter-repo`, and npm registry access (one `npm install --package-lock-only` and one `npm ci`). Run it from a checkout whose `node_modules` is installed: it imports `typescript` and `yaml`. The output checkout is installed with `--ignore-scripts`; run `npm rebuild re2` there before pro's tests (the WAF needs it), as pro's unit-test workflow does.
 
 ## What the branch contains
 
