@@ -199,6 +199,22 @@ describe('delegated reads reusing one query object', function () {
 		}
 	}
 
+	it('materializes owned replays into independent arrays', function () {
+		const original = [{ attribute: ['nested'], value: ['e1', 'e2'] }];
+		const wrapped = copyQueryConditions(
+			(function* () {
+				yield* original;
+			})()
+		);
+		const first = copyQueryConditions(wrapped, true);
+		const second = copyQueryConditions(wrapped, true);
+		assert.ok(Array.isArray(first));
+		first[0].attribute.push('changed');
+		first[0].value.push('changed');
+		assert.deepStrictEqual(second, original);
+		assert.deepStrictEqual(copyQueryConditions(wrapped, true), original);
+	});
+
 	it('does not let a replay function call property bypass detached conditions', function () {
 		const original = [{ attribute: 'id', value: ['e1', 'e2'] }];
 		const wrapped = copyQueryConditions(

@@ -905,7 +905,6 @@ function transactional(
 					}
 				} else if (idOrQuery[Symbol.iterator]) {
 					// get the id part from an iterable query
-					id = [];
 					isCollection = true;
 					try {
 						id = queryIdParts(idOrQuery);

@@ -1842,9 +1842,9 @@ function withIdCondition(conditions: any[], id: any): any[] {
 function searchConditions(target: any): any[] {
 	const conditions = target.conditions;
 	if (!conditions)
-		return Array.isArray(target) ? target : target[Symbol.iterator] ? Array.from(copyQueryConditions(target)) : [];
+		return Array.isArray(target) ? target : target[Symbol.iterator] ? copyQueryConditions(target, true) : [];
 	if (conditions.length === undefined)
-		return conditions[Symbol.iterator] ? Array.from(copyQueryConditions(conditions)) : [conditions];
+		return conditions[Symbol.iterator] ? copyQueryConditions(conditions, true) : [conditions];
 	return conditions;
 }
 

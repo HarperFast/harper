@@ -75,13 +75,13 @@ function snapshotQueryIterator(source: any, iteratorMethod: () => Iterator<any>)
 	return snapshot.values;
 }
 
-function replayIterator(source: any, iteratorMethod?: () => Iterator<any>): Iterator<any> {
+function replayIterator(source: any, iteratorMethod?: () => Iterator<any>): IterableIterator<any> {
 	const method = iteratorMethod ?? source[Symbol.iterator];
 	if (ownedReplays.has(method)) return method();
 	return cloneConditions(snapshotQueryIterator(source, method), true)[Symbol.iterator]();
 }
 
-function ownedReplay(source: any, iteratorMethod?: () => Iterator<any>): () => Iterator<any> {
+function ownedReplay(source: any, iteratorMethod?: () => Iterator<any>): () => IterableIterator<any> {
 	const replay = () => replayIterator(source, iteratorMethod);
 	ownedReplays.add(replay);
 	return replay;
@@ -111,11 +111,14 @@ export function setLoadedFromSource(target: any, loadedFromSource: boolean): voi
 	}
 }
 
-export function copyQueryConditions(value: any): any {
+export function copyQueryConditions(value: any, asArray = false): any {
 	if (Array.isArray(value)) return cloneConditions(value, true);
-	if (value?.[Symbol.iterator] === URLSearchParams.prototype[Symbol.iterator]) return value;
+	if (value?.[Symbol.iterator] === URLSearchParams.prototype[Symbol.iterator])
+		return asArray ? Array.from(value) : value;
 	return value && !Array.isArray(value) && typeof value[Symbol.iterator] === 'function'
-		? { [Symbol.iterator]: ownedReplay(value) }
+		? asArray
+			? Array.from(replayIterator(value))
+			: { [Symbol.iterator]: ownedReplay(value) }
 		: value;
 }
 
