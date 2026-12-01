@@ -912,7 +912,12 @@ jobs:
 		it("finds the starter, and either way of naming the variable in the action's target", () => {
 			assert.strictEqual(passesTargetToDeployAction(starter, NAME), true);
 			assert.strictEqual(passesTargetToDeployAction(withTarget(`\${{ vars['${NAME}'] }}`), NAME), true);
-			assert.strictEqual(passesTargetToDeployAction(withTarget(`\${{ vars["${NAME}"] }}`), NAME), true);
+			// GitHub refuses a double-quoted string, so this is not evidence either way.
+			assert.strictEqual(passesTargetToDeployAction(withTarget(`\${{ vars["${NAME}"] }}`), NAME), undefined);
+			assert.strictEqual(
+				passesTargetToDeployAction(withTarget("${{ vars[format('HARPER_{0}', 'PREVIEW_TARGET')] }}"), NAME),
+				undefined
+			);
 			assert.strictEqual(passesTargetToDeployAction(withTarget(`\${{ ((vars.${NAME})) }}`), NAME), true);
 		});
 
@@ -1028,7 +1033,7 @@ jobs:
 
 		it("takes a job as passing the variable when its runner OS's reading has a step that does", () => {
 			const secondStep =
-				`      - env:\n          OTHER: \${{ vars.${NAME} }}\n        uses: HarperFast/deploy-action@v1\n` +
+				`      - env:\n          OTHER: \${{ vars.${NAME} }}\n        uses: HarperFast/deploy-action@a4a8af4e47add946657310b546f9e483d44b5cc5\n` +
 				'        with:\n          target: ${{ env.other }}\n  cleanup:\n';
 			const twoSteps = withStepEnv(
 				viaWorkflowEnv('${{ env.PREVIEW_URL }}'),
