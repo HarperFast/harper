@@ -121,6 +121,13 @@ const rewriteImports: Step = {
 				.replace(/"@\/\*": \["[^"]*"\]/, '"@/*": ["../dist/*"]')
 		);
 		edit(harper, 'pro/.mocharc.json', '"unitTests/testApp/**"', '"pro/unitTests/testApp/**"');
+		// The build from this checkout reports the version of the package it runs from: the repository's.
+		edit(
+			harper,
+			'pro/integrationTests/cluster/mixedVersionRollingUpgrade.test.mjs',
+			'const CURRENT_VERSION = readVersion(PACKAGE_ROOT);',
+			"const CURRENT_VERSION = readVersion(join(PACKAGE_ROOT, '..'));"
+		);
 		// A test that spawns mocha with paths relative to the working directory, now the repository root,
 		// where mocha would read harper's .mocharc.json.
 		edit(

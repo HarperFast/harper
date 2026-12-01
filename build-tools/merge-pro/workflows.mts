@@ -182,8 +182,21 @@ export function transformWorkflow(text: string, file: string, paths: Paths) {
 	for (const pair of jobs.items) {
 		transformJob(String(isScalar(pair.key) ? pair.key.value : pair.key), pair.value as YAMLMap, doc, paths);
 	}
-	return doc.toString({ lineWidth: 0 });
+	let out = doc.toString({ lineWidth: 0 });
+	for (const [from, to] of publishedLayoutPaths[file] ?? []) {
+		if (!out.includes(from)) throw new Error(`${file}: expected ${JSON.stringify(from)}; port this step`);
+		out = out.replace(from, to);
+	}
+	return out;
 }
+
+/** Paths into a published harper-pro release (installed from npm), which keeps its own layout. The path
+ *  mapping above takes them for paths in this repository. */
+const publishedLayoutPaths: Record<string, [string, string][]> = {
+	'integration-tests.yaml': [
+		['for file in package.json dist/pro/bin/harper.js; do', 'for file in package.json dist/bin/harper.js; do'],
+	],
+};
 
 /** docs.yaml checks the repository out into harper-pro/ beside the documentation site and points the
  *  site at core's and pro's docs; only those two paths and its trigger move. */
