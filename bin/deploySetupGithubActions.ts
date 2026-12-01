@@ -870,9 +870,10 @@ export class VariableNamesAnotherCluster extends Error {
 }
 
 // A GitHub-hosted runner carries only its image label: any other selector reaches runners whose owner assigns labels.
-const WINDOWS_RUNNER = /^windows-(?:latest|\d{4}|11-arm)$/i;
+// An image added after this list reads as unknown, which costs a note, not a refusal.
+const WINDOWS_RUNNER = /^windows-(?:latest|2019|2022|2025|11-arm)$/i;
 const LINUX_OR_MACOS_RUNNER =
-	/^(?:ubuntu-(?:latest|slim|\d{2}\.\d{2}(?:-arm)?)|macos-(?:latest|\d{2})(?:-(?:large|xlarge|intel))?)$/i;
+	/^(?:ubuntu-(?:latest|slim|22\.04|24\.04|22\.04-arm|24\.04-arm)|macos-(?:latest|13|14|15|26)(?:-(?:large|xlarge|intel))?)$/i;
 
 /**
  * Whether the job's runner reads env names ignoring case, as a Windows runner does and a Linux or macOS one does not
