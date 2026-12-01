@@ -46,7 +46,12 @@ import {
 
 function notifyAndLog(message: string) {
 	hdbLogger.notify(message);
-	console.log(message);
+	// Avoid duplicating lines on stdout when the logger already mirrors to stdStreams/DEV_MODE,
+	// and suppress stdio capture so logging.console does not write a second copy to hdb.log.
+	if (get(CONFIG_PARAMS.LOGGING_STDSTREAMS) !== true && !process.env.DEV_MODE) {
+		if (hdbLogger.suppressLogging) hdbLogger.suppressLogging(() => console.log(message));
+		else console.log(message);
+	}
 }
 
 export async function compactOnStart() {

@@ -160,6 +160,11 @@ describe('Test database copy and compact', () => {
 		assert.match(compactLog, /Moving copy compacted copy-test to /);
 		assert.match(compactLog, /Database copy-test after compact has a total record count of 100/);
 		assert.match(compactLog, /Removed backup for database copy-test at /);
+		assert.strictEqual(
+			compactLog.match(/Database copy-test before compact has a total record count of 100/g)?.length,
+			1,
+			'each compaction outcome should be written to hdb.log once'
+		);
 		const ReopenedTestTable = getDatabases()['copy-test'].TestTable;
 		let readable = 0;
 		for (let i = 0; i < 100; i++) if ((await ReopenedTestTable.get(i))?.notIndexed) readable++;
@@ -247,6 +252,23 @@ describe('Test database copy and compact', () => {
 			await closeDatabase('rocks-skip-test', { requireClosed: true });
 			await fs.remove(path.join(storage_path, 'rocks-skip-test'));
 			resetDatabases();
+		}
+	});
+
+	it('skips duplicate console.log echoes when logging.stdStreams is enabled', async () => {
+		const previousStdStreams = env_mgr.get(CONFIG_PARAMS.LOGGING_STDSTREAMS);
+		env_mgr.setProperty(CONFIG_PARAMS.LOGGING_STDSTREAMS, true);
+		const logOffset = readLogOffset();
+		try {
+			await copyDB.compactOnStart();
+			const compactLog = readLogSince(logOffset);
+			assert.match(compactLog, /Database copy-test before compact has a total record count of 100/);
+			const echoed = console.log
+				.getCalls()
+				.filter((call) => String(call.args[0]).includes('Database copy-test before compact'));
+			assert.strictEqual(echoed.length, 0, 'notifyAndLog must not call console.log when logging.stdStreams is true');
+		} finally {
+			env_mgr.setProperty(CONFIG_PARAMS.LOGGING_STDSTREAMS, previousStdStreams);
 		}
 	});
 
