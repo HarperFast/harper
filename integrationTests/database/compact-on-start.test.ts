@@ -1,20 +1,7 @@
 /**
- * End-to-end regression test for `storage.compactOnStart` triggered by an Operations API `restart`
- * (detached relaunch, no terminal attached) on a mixed-engine instance holding one LMDB database
- * (`lmdb_db`) and one RocksDB database (`rocks_db`), covering PR #4685 and compactOnStart outcome
- * logging to `hdb.log`.
- *
- * Verifies:
- * 1. Records written through REST and through the Operations API before compaction survive
- *    `storage.compactOnStart` across a detached Operations API `restart`.
- * 2. `hdb.log` (not stdout) records the per-database outcomes: LMDB before/after record counts,
- *    backup creation, compacted copy swap, backup removal, and the RocksDB skip.
- * 3. Operations API writes executed on the main thread after compaction survive a second detached
- *    Operations API `restart` and remain visible from both REST and the Operations API (PR #4685).
- * 4. The RocksDB database is skipped by compaction and remains intact throughout.
- *
- * Reproduction:
- *   npm run test:integration -- "integrationTests/database/compact-on-start.test.ts"
+ * Exercises `storage.compactOnStart` across detached Operations API `restart` relaunches (where stdout
+ * is discarded) on a mixed-engine instance with one LMDB database and one RocksDB database, verifying
+ * per-database outcome lines in `hdb.log` and persistence of post-compaction main-thread writes (#4685).
  */
 import { suite, test, before, after } from 'node:test';
 import { deepStrictEqual, notStrictEqual, ok, strictEqual } from 'node:assert';
@@ -176,7 +163,6 @@ suite(
 
 		before(
 			async () => {
-				// Boot 1 (LMDB): create lmdb_db so it is stored as an LMDB .mdb file.
 				await startHarper(ctx, {
 					config: { threads: { count: 1 } },
 					env: { HARPER_STORAGE_ENGINE: 'lmdb' },
@@ -192,13 +178,11 @@ suite(
 				ok(existsSync(join(ctx.harper.dataRootDir, 'database', `${LMDB_DB}.mdb`)), 'lmdb_db.mdb should exist');
 				await killHarper(ctx);
 
-				// Mount the schema fixture exporting both LmdbItem (lmdb_db) and RocksItem (rocks_db).
 				await cp(FIXTURE_PATH, join(ctx.harper.dataRootDir, 'components', 'compact-on-start'), {
 					recursive: true,
 					dereference: true,
 				});
 
-				// Boot 2 (default RocksDB): opens existing lmdb_db.mdb as LMDB and creates rocks_db as RocksDB.
 				await startHarper(ctx, {
 					config: { threads: { count: 1 } },
 					env: {},
@@ -260,18 +244,7 @@ suite(
 				notStrictEqual((await stat(lmdbPath)).ino, lmdbInodeBefore, 'compactOnStart should replace lmdb_db.mdb');
 				ok(existsSync(rocksCurrentPath), 'rocks_db should still be a RocksDB database after compaction');
 
-				let compactLog = '';
-				await waitFor(
-					async () => {
-						compactLog = await readLogSince(logPath, logOffsetBeforeCompact);
-						return (
-							compactLog.includes('Running compact on start') &&
-							compactLog.includes(`Removed backup for database ${LMDB_DB} at `)
-						);
-					},
-					15_000,
-					100
-				);
+				const compactLog = await readLogSince(logPath, logOffsetBeforeCompact);
 
 				ok(compactLog.includes('Running compact on start'), `expected startup line in hdb.log:\n${compactLog}`);
 				ok(
@@ -300,10 +273,9 @@ suite(
 				);
 
 				const backupDir = join(ctx.harper.dataRootDir, 'backup');
-				if (existsSync(backupDir)) {
-					const leftovers = (await readdir(backupDir)).filter((name) => name.startsWith(`${LMDB_DB}-`));
-					deepStrictEqual(leftovers, [], 'verified backup should have been removed');
-				}
+				ok(existsSync(backupDir), `expected compaction backup directory at ${backupDir}`);
+				const leftovers = (await readdir(backupDir)).filter((name) => name.startsWith(`${LMDB_DB}-`));
+				deepStrictEqual(leftovers, [], 'verified backup should have been removed');
 
 				const configAfterCompact = await sendOperation(ctx.harper, { operation: 'get_configuration' });
 				strictEqual(configAfterCompact.storage?.compactOnStart, false, 'compactOnStart flag should be cleared');
@@ -311,7 +283,6 @@ suite(
 				await assertRecordsVisible(LMDB_DB, LMDB_TABLE, lmdbPreRecords);
 				await assertRecordsVisible(ROCKS_DB, ROCKS_TABLE, rocksPreRecords);
 
-				// Write again through the Operations API (main thread) after compaction — PR #4685 regression.
 				const lmdbPostRecord: ItemRecord = { id: 'lmdb-ops-2', source: 'ops', phase: 'after-compact' };
 				const rocksPostRecord: ItemRecord = { id: 'rocks-ops-2', source: 'ops', phase: 'after-compact' };
 				await sendOperation(ctx.harper, {
@@ -332,17 +303,12 @@ suite(
 				await assertRecordsVisible(LMDB_DB, LMDB_TABLE, allLmdbRecords);
 				await assertRecordsVisible(ROCKS_DB, ROCKS_TABLE, allRocksRecords);
 
-				// Restart once more via the Operations API and verify every acknowledged write persists.
 				const logOffsetBeforeSecondRestart = await getLogOffset(logPath);
-				const secondRestartPid = await restartViaOperationsApi();
-				let secondRestartLog = '';
-				await waitFor(
-					async () => {
-						secondRestartLog = await readLogSince(logPath, logOffsetBeforeSecondRestart);
-						return secondRestartLog.includes(`${secondRestartPid}`);
-					},
-					15_000,
-					100
+				await restartViaOperationsApi();
+				const secondRestartLog = await readLogSince(logPath, logOffsetBeforeSecondRestart);
+				ok(
+					secondRestartLog.includes('Restarting'),
+					`expected notify-level restart line in hdb.log:\n${secondRestartLog}`
 				);
 				ok(
 					!secondRestartLog.includes('Running compact on start'),
