@@ -36,5 +36,14 @@ jobs:
       - name: Build
         run: npm run pro:build
 
+      - name: Check the core package after building Pro
+        run: npm run check:harper-pack
+
+      - name: Install the published rootpath reference
+        if: matrix.node-version == 24
+        run: |
+          npm install --prefix "$RUNNER_TEMP/pro-reference" --ignore-scripts --no-audit --no-fund @harperfast/harper-pro@5.4.2
+          echo "HARPER_ROOTPATH_REFERENCE=$RUNNER_TEMP/pro-reference/node_modules/@harperfast/harper-pro" >> "$GITHUB_ENV"
+
       - name: Run unit tests
         run: npm run pro:test:unit
