@@ -244,6 +244,74 @@ describe('restore_backup file= from the CLI', () => {
 		assert.ok(upload.sent.includes(archiveBytes));
 	});
 
+	it('reads file= and out= as the path typed, never as a number', () => {
+		process.argv = ['node', 'harper', 'restore_backup', 'database=orders', 'file=1e3', 'out=0x10'];
+		const request = cliOperationsModule.buildRequest();
+		assert.strictEqual(request.file, '1e3');
+		assert.strictEqual(request.out, '0x10');
+	});
+
+	it('uploads the archive file=1e3 names, not a file named 1000', async () => {
+		const cwd = process.cwd();
+		process.chdir(testDir);
+		try {
+			fs.writeFileSync('1e3', archiveBytes);
+			fs.writeFileSync('1000', 'the wrong archive');
+			let filename;
+			commonUtilsModule.httpRequest = async (options, body) => {
+				if (body.operation === 'server_info') {
+					return { statusCode: 200, body: JSON.stringify({ version: '5.5.0', capabilities: ['restore_backup_archive'] }) };
+				}
+				const chunks = [];
+				for await (const chunk of body) chunks.push(chunk);
+				filename = /filename="([^"]*)"/.exec(Buffer.concat(chunks).toString('latin1'))[1];
+				return { statusCode: 200, body: JSON.stringify({ job_id: 'j', archive_sha256: 'a'.repeat(64) }) };
+			};
+			process.argv = ['node', 'harper', 'restore_backup', 'database=orders', 'file=1e3', 'target=example.com'];
+			const request = cliOperationsModule.buildRequest();
+			await cliOperationsModule.cliOperations(request, true);
+			assert.strictEqual(filename, '1e3');
+		} finally {
+			process.chdir(cwd);
+		}
+	});
+
+	it('refuses file= with cancel=true with Harper stopped, leaving a pending archive restore and its staging', async () => {
+		const { resolveDatabasePath } = require('#src/resources/databases');
+		const { restoreReceiptPath } = require('#src/dataLayer/restoreReceipt');
+		const name = `restore_archive_cli_cancel_${process.pid}`;
+		const databaseDir = resolveDatabasePath(name);
+		const receiptPath = restoreReceiptPath(databaseDir);
+		const stagingDir = path.join(testDir, 'staging-cancel');
+		fs.ensureDirSync(stagingDir);
+		fs.ensureDirSync(path.dirname(receiptPath));
+		const receipt = JSON.stringify({
+			version: 2,
+			operation_id: 'op',
+			route: 'on_restart',
+			state: 'pending',
+			database: name,
+			database_path: databaseDir,
+			source_database: name,
+			backup_dir: path.join(testDir, 'backups'),
+			source_kind: 'staged_tree',
+			staging_dir: stagingDir,
+			attempts: 0,
+			options: {},
+		});
+		fs.writeFileSync(receiptPath, receipt);
+		process.env.HOME = path.join(testDir, 'no-credentials');
+		try {
+			process.argv = ['node', 'harper', 'restore_backup', `database=${name}`, `file=${archive}`, 'cancel=true'];
+			await assert.rejects(runBackupCommand('restore_backup'), /'cancel' withdraws a restore by its record/);
+			assert.strictEqual(fs.readFileSync(receiptPath, 'utf8'), receipt);
+			assert.ok(fs.existsSync(stagingDir));
+		} finally {
+			fs.removeSync(receiptPath);
+			fs.removeSync(stagingDir);
+		}
+	});
+
 	it('refuses an archive given as a bare word, which the parser would otherwise drop', async () => {
 		process.argv = ['node', 'harper', 'restore_backup', 'orders.tar.gz', 'database=orders'];
 		await assert.rejects(runBackupCommand('restore_backup'), /pass file=orders.tar.gz/);

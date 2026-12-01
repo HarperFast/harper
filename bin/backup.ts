@@ -90,14 +90,15 @@ export async function runBackupCommand(command: string): Promise<void> {
 			result = await purgeBackupsOffline(databaseName, request.keep_count);
 			break;
 		case OPERATIONS_ENUM.RESTORE_BACKUP: {
-			if (requireBooleanOption(request.cancel, 'cancel')) {
-				result = await cancelRestartRestoreOffline(request);
-				break;
-			}
+			// before cancel: an archive restore refuses `cancel`, which would otherwise withdraw a pending one
 			if (request.file !== undefined) {
 				const { file, ...rest } = request;
 				const { restoreArchiveOffline } = await import('../dataLayer/restoreArchive.ts');
-				result = await restoreArchiveOffline(rest, String(file));
+				result = await restoreArchiveOffline(rest, file);
+				break;
+			}
+			if (requireBooleanOption(request.cancel, 'cancel')) {
+				result = await cancelRestartRestoreOffline(request);
 				break;
 			}
 			const archiveRestore = requireBooleanOption(request.resume, 'resume')
