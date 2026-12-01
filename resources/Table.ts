@@ -2827,6 +2827,11 @@ export function makeTable(options): TableResourceClass {
 			{ transaction, nodeId }
 		);
 	}
+	/** Whether every field of `record` is the value `existing` holds: true for a copy of it nothing has changed. */
+	function holdsSameValues(record: any, existing: any): boolean {
+		for (const key of Object.keys(record)) if (record[key] !== existing[key]) return false;
+		return true;
+	}
 	function unavailableResource(): never {
 		const error: any = new Error(`Table ${databaseName}.${tableName} has been dropped or unloaded on this thread`);
 		error.statusCode = 404;
@@ -15624,26 +15629,6 @@ export function makeTable(options): TableResourceClass {
 					sourceContext.transaction.abort();
 					return;
 				}
-				// The fill is shared by every reader, so it takes no request signal; a hook failure aborts
-				// only the cache write.
-				const modelHooksBefore = combineWriteHooks(
-					buildEmbedBefore(
-						updatedRecord,
-						sourceContext,
-						undefined,
-						TableResource.embedAttributes,
-						TableResource.userEmbedders
-					),
-					buildDecideBefore(
-						updatedRecord,
-						sourceContext,
-						undefined,
-						TableResource.decideAttributes,
-						TableResource.userDeciders
-					)
-				);
-				// a 304 no model hook rewrote: the stored value and version stay what the derived indexes hold
-				const storesExistingRow = reusedCachedRecord && !modelHooksBefore;
 				const dbTxn = txnForContext(sourceContext);
 				// no validate hook: the source is the record's source of truth, so a schema it disagrees with is what is wrong
 				const sourceWrite: any = {
@@ -15757,8 +15742,10 @@ export function makeTable(options): TableResourceClass {
 								Boolean(invalidated),
 								auditRecord
 							);
-							// an unversioned source moves the row's version, which full-text hits are matched on, even for an equal value
-							if (!writeAudit && !storesExistingRow) stageDerivedIndexRevisit(transaction, id, recordVersion);
+							// An unversioned source moves the row's version, which full-text hits are matched on, even for an
+							// equal value. A 304 keeps the version, so only one that a hook or a stamp changed is marked.
+							if (isRocksDB && !writeAudit && !(reusedCachedRecord && holdsSameValues(recordToStore, existingRecord)))
+								stageDerivedIndexRevisit(transaction, id, recordVersion);
 							// arm the eviction scanner, mirroring the .put() path
 							if (sourceContext.expiresAt) scheduleCleanup();
 						} else if (existingEntry) {
@@ -15787,8 +15774,9 @@ export function makeTable(options): TableResourceClass {
 									'delete',
 									Boolean(invalidated)
 								);
-								if (!(audit && hasChanges)) stageDerivedIndexRevisit(transaction, id, recordVersion);
+								if (isRocksDB && !(audit && hasChanges)) stageDerivedIndexRevisit(transaction, id, recordVersion);
 							} else if (isRocksDB) {
+								// no revisit: a derived index is registered only on an audited table
 								// not removeEntry, which would queue the blob files for deletion before this commit lands
 								primaryStore.remove(id, { transaction });
 								if (existingEntry.value && existingEntry.metadataFlags & HAS_BLOBS)
@@ -15800,6 +15788,24 @@ export function makeTable(options): TableResourceClass {
 						}
 					},
 				};
+				// The fill is shared by every reader, so it takes no request signal; a hook failure aborts
+				// only the cache write.
+				const modelHooksBefore = combineWriteHooks(
+					buildEmbedBefore(
+						updatedRecord,
+						sourceContext,
+						undefined,
+						TableResource.embedAttributes,
+						TableResource.userEmbedders
+					),
+					buildDecideBefore(
+						updatedRecord,
+						sourceContext,
+						undefined,
+						TableResource.decideAttributes,
+						TableResource.userDeciders
+					)
+				);
 				if (modelHooksBefore) await modelHooksBefore();
 				if (droppingTable) {
 					// Re-check right before staging the write: dropTable() may have started
