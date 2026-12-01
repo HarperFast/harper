@@ -7,7 +7,12 @@ import { readdirSync } from 'node:fs';
 import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const forbidden = [/^pro\//, /^dist\/pro\//, /^harperfast-harper-pro-/];
+const forbidden = [
+	/^pro\//,
+	/^dist\/pro\//,
+	/(?:^|\/)node_modules\/@harperfast\/harper-pro(?:\/|$)/,
+	/^harperfast-harper-pro-/,
+];
 
 export function forbiddenPackFiles(paths: string[]) {
 	return paths.filter((path) => forbidden.some((pattern) => pattern.test(path)));
@@ -38,8 +43,9 @@ function packedFiles(directory: string) {
 if (resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
 	const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 	// --packed <dir>: judge an extracted release archive (build.sh) rather than a dry run of the checkout.
-	const packed = process.argv[2] === '--packed' ? process.argv[3] : undefined;
-	if (process.argv[2] === '--packed' && !packed)
+	const args = process.argv.slice(2);
+	const [mode, packed] = args;
+	if (args.length && (args.length !== 2 || mode !== '--packed' || !packed?.trim() || packed.startsWith('--')))
 		throw new Error('Usage: check-harper-pack.mts [--packed <extracted package dir>]');
 	const files = packed ? packedFiles(packed) : packFiles(repo);
 	const found = forbiddenPackFiles(files);

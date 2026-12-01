@@ -2,9 +2,17 @@
 
 'use strict';
 
-process.env.HARPER_BUILTIN_COMPONENTS =
-	(process.env.HARPER_BUILTIN_COMPONENTS ? process.env.HARPER_BUILTIN_COMPONENTS + ',' : '') +
+const proBuiltIns =
 	'replication=@/dist/pro/replication/replicator.js,license=@/dist/pro/licensing/usageLicensing.js,analytics=@/dist/pro/analytics/profile.js,secretCustody=@/dist/pro/security/keyCustody.js,waf=@/dist/pro/waf/waf.js';
+// Job workers import every internal registration, including old paths inherited across an upgrade.
+const legacyProBuiltIns = new Set(proBuiltIns.split(',').map((entry) => entry.replace('=@/dist/pro/', '=@/dist/')));
+const inheritedBuiltIns = process.env.HARPER_BUILTIN_COMPONENTS;
+process.env.HARPER_BUILTIN_COMPONENTS = inheritedBuiltIns
+	? [
+			...inheritedBuiltIns.split(',').filter((entry) => !legacyProBuiltIns.has(entry.trim().replace(/\s*=\s*/, '='))),
+			proBuiltIns,
+		].join(',')
+	: proBuiltIns;
 
 import { parseArgs } from 'node:util';
 

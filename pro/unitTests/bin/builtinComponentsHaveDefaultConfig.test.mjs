@@ -17,11 +17,9 @@ const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 function getBuiltinComponentNames() {
 	const source = readFileSync(join(REPO_ROOT, 'bin', 'harper.js'), 'utf8');
-	// Matches the single-quoted `name=packageIdentifier,name=packageIdentifier,...` literal
-	// assigned to HARPER_BUILTIN_COMPONENTS -- deliberately not executing the file, which has
-	// process-level side effects (cloneNode / harper() startup) unsafe to trigger in a unit test.
-	const match = source.match(/HARPER_BUILTIN_COMPONENTS\s*=[\s\S]*?'([\w.@/=,-]+)';/);
-	assert.ok(match, 'Could not find the HARPER_BUILTIN_COMPONENTS string literal in bin/harper.js');
+	// Reading the registration literal avoids triggering Harper startup in the test process.
+	const match = source.match(/const proBuiltIns\s*=\s*'([\w.@/=,-]+)';/);
+	assert.ok(match, 'Could not find the Pro registration string in bin/harper.js');
 	return match[1].split(',').map((entry) => entry.split('=')[0]);
 }
 

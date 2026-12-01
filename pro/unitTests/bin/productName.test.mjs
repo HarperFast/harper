@@ -85,13 +85,27 @@ describe('Harper Pro product name', function () {
 		const env = { ...process.env, HOME: join(scratch, 'home') };
 		delete env.HARPER_BUILTIN_COMPONENTS;
 		delete env.HARPER_DEFAULT_CONFIG_FILE;
-		const result = spawnSync(process.execPath, ['--require', probe, join(pkg, 'dist', 'bin', 'harper.js'), 'version'], {
-			encoding: 'utf8',
-			env,
-			timeout: 25_000,
-		});
-		assert.strictEqual(result.status, 0, result.stderr);
-		assert.match(result.stderr, /BUILTINS=replication=@\/dist\/pro\/replication\/replicator\.js,/);
+		const registrations = (childEnv) => {
+			const result = spawnSync(
+				process.execPath,
+				['--require', probe, join(pkg, 'dist', 'bin', 'harper.js'), 'version'],
+				{
+					encoding: 'utf8',
+					env: childEnv,
+					timeout: 25_000,
+				}
+			);
+			assert.strictEqual(result.status, 0, result.stderr);
+			return /^BUILTINS=(.+)$/m.exec(result.stderr)?.[1];
+		};
+		const current = registrations(env);
+		assert.match(current, /^replication=@\/dist\/pro\/replication\/replicator\.js,/);
+		const old = current.replaceAll('=@/dist/pro/', ' = @/dist/');
+		const custom = 'replication=@/custom/replication.js,example=example-plugin';
+		assert.strictEqual(
+			registrations({ ...env, HARPER_BUILTIN_COMPONENTS: `${old},${custom}` }),
+			`${custom},${current}`
+		);
 	});
 
 	it("reads pro's configuration template from the manifest, before pro's entry runs", () => {

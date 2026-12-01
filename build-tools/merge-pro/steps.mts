@@ -467,6 +467,32 @@ const inPlaceBuild: Step = {
 			'const distributionEntry = delegatedEntry();\nif (isEntry || distributionEntry) {\n\tlaunch(distributionEntry)'
 		);
 		edit(harper, 'pro/bin/harper.js', "require('../../bin/harper')", "require('../../bin/cli')");
+		edit(
+			harper,
+			'pro/bin/harper.js',
+			/^process\.env\.HARPER_BUILTIN_COMPONENTS =\n\t\(process\.env\.HARPER_BUILTIN_COMPONENTS[^\n]+\n\t('[^'\n]+');$/m,
+			readText(overlayRoot(context), 'pro-builtins.js.txt').trimEnd()
+		);
+		for (const test of ['fixtures/startupDependencies.cjs', 'bin/builtinComponentsHaveDefaultConfig.test.mjs']) {
+			edit(
+				harper,
+				`pro/unitTests/${test}`,
+				String.raw`/HARPER_BUILTIN_COMPONENTS\s*=[\s\S]*?'([\w.@/=,-]+)';/`,
+				String.raw`/const proBuiltIns\s*=\s*'([\w.@/=,-]+)';/`
+			);
+		}
+		edit(
+			harper,
+			'pro/unitTests/bin/builtinComponentsHaveDefaultConfig.test.mjs',
+			/\t\/\/ Matches the single-quoted[^\n]+\n\t\/\/ assigned to HARPER_BUILTIN_COMPONENTS[^\n]+\n\t\/\/ process-level side effects[^\n]+/,
+			'\t// Reading the registration literal avoids triggering Harper startup in the test process.'
+		);
+		edit(
+			harper,
+			'pro/unitTests/bin/builtinComponentsHaveDefaultConfig.test.mjs',
+			'Could not find the HARPER_BUILTIN_COMPONENTS string literal in bin/harper.js',
+			'Could not find the Pro registration string in bin/harper.js'
+		);
 		const runtimeTests = 'unitTests/server/threads/typestrip-runtime.test.mjs';
 		edit(harper, runtimeTests, "runtimeUrl('bin/harper')", "runtimeUrl('bin/cli')");
 		edit(harper, runtimeTests, '}bin/harper.${mode', '}bin/cli.${mode');

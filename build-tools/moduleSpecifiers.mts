@@ -35,6 +35,16 @@ function literal(node: ts.Node): node is ts.StringLiteral | ts.NoSubstitutionTem
 	return ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node);
 }
 
+function constantString(node: ts.Expression): string | undefined {
+	if (literal(node)) return node.text;
+	if (ts.isParenthesizedExpression(node)) return constantString(node.expression);
+	if (!ts.isBinaryExpression(node) || node.operatorToken.kind !== ts.SyntaxKind.PlusToken) return undefined;
+	const left = constantString(node.left);
+	if (left === undefined) return undefined;
+	const right = constantString(node.right);
+	return right === undefined ? undefined : left + right;
+}
+
 function isImportMeta(node: ts.Node, property: string) {
 	return (
 		ts.isPropertyAccessExpression(node) &&
@@ -46,7 +56,7 @@ function isImportMeta(node: ts.Node, property: string) {
 
 /** Every module specifier (static, dynamic, `require`, `require.resolve`, `import.meta.resolve`),
  *  `new URL(x, import.meta.url)` and `/// <reference path>` in a script. */
-export function scriptReferences(text: string, fileName: string): Reference[] {
+export function scriptReferences(text: string, fileName: string, { computed = false } = {}): Reference[] {
 	const source = ts.createSourceFile(
 		fileName,
 		text,
@@ -57,6 +67,13 @@ export function scriptReferences(text: string, fileName: string): Reference[] {
 	const found: Reference[] = [];
 	const add = (node: ts.StringLiteral | ts.NoSubstitutionTemplateLiteral, kind: Reference['kind']) =>
 		found.push({ start: node.getStart(source) + 1, end: node.getEnd() - 1, text: node.text, kind });
+	const addOperand = (node: ts.Expression, kind: 'module' | 'url') => {
+		if (literal(node)) add(node, kind);
+		else if (computed) {
+			const value = constantString(node);
+			if (value !== undefined) found.push({ start: node.getStart(source), end: node.getEnd(), text: value, kind });
+		}
+	};
 	const visit = (node: ts.Node) => {
 		if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier) {
 			if (literal(node.moduleSpecifier)) add(node.moduleSpecifier, 'module');
@@ -64,7 +81,7 @@ export function scriptReferences(text: string, fileName: string): Reference[] {
 			add(node.expression, 'module');
 		} else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) && literal(node.argument.literal)) {
 			add(node.argument.literal, 'module');
-		} else if (ts.isCallExpression(node) && node.arguments.length > 0 && literal(node.arguments[0])) {
+		} else if (ts.isCallExpression(node) && node.arguments.length > 0) {
 			const callee = node.expression;
 			const isRequire = ts.isIdentifier(callee) && callee.text === 'require';
 			const isResolve =
@@ -73,17 +90,16 @@ export function scriptReferences(text: string, fileName: string): Reference[] {
 				ts.isIdentifier(callee.expression) &&
 				callee.expression.text === 'require';
 			if (isRequire || isResolve || callee.kind === ts.SyntaxKind.ImportKeyword || isImportMeta(callee, 'resolve')) {
-				add(node.arguments[0], 'module');
+				addOperand(node.arguments[0], 'module');
 			}
 		} else if (
 			ts.isNewExpression(node) &&
 			ts.isIdentifier(node.expression) &&
 			node.expression.text === 'URL' &&
 			node.arguments?.length === 2 &&
-			literal(node.arguments[0]) &&
 			isImportMeta(node.arguments[1], 'url')
 		) {
-			add(node.arguments[0], 'url');
+			addOperand(node.arguments[0], 'url');
 		}
 		ts.forEachChild(node, visit);
 	};

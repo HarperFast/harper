@@ -5,7 +5,7 @@ const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 
 const harperBin = readFileSync(join(__dirname, '..', '..', 'bin', 'harper.js'), 'utf8');
-const builtIns = harperBin.match(/HARPER_BUILTIN_COMPONENTS\s*=[\s\S]*?'([\w.@/=,-]+)';/)[1].split(',');
+const builtIns = harperBin.match(/const proBuiltIns\s*=\s*'([\w.@/=,-]+)';/)[1].split(',');
 for (const entry of builtIns) {
 	const distPath = entry.split('=')[1].match(/^@\/dist\/(.+)\.js$/);
 	if (!distPath) throw new Error(`Unexpected built-in component identifier: ${entry}`);

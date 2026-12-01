@@ -1,9 +1,12 @@
 import assert from 'node:assert';
+import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { boundaryViolations } from '../../build-tools/check-pro-boundary.mts';
 import { forbiddenPackFiles } from '../../build-tools/check-harper-pack.mts';
+import { fileReferences } from '../../build-tools/moduleSpecifiers.mts';
 
 // Built at run time so this file's own source does not read as a registration of a pro component.
 const PRO_ROOT = '@' + '/pro/';
@@ -117,10 +120,30 @@ describe('pro boundary check', () => {
 		});
 		assert.deepStrictEqual(boundaryViolations(repo, files), []);
 	});
+
+	it('reports computed static module and URL operands without passing them to the relocator', () => {
+		const sources = {
+			'load.mjs': "await import(('./' + 'pro/') + 'x.js');",
+			'load.cjs': "require('./' + 'pro/x.js');",
+			'resolve.cjs': "require.resolve(('./pro/x.js'));",
+			'resolve.mjs': 'import.meta.resolve(`./` + `pro/x.js`);',
+			'url.mjs': "new URL('pro/' + 'x.js', import.meta.url);",
+			'allowed.mjs': "await import('./' + 'core.js'); await import('./' + process.env.MODULE);",
+		};
+		assert.deepStrictEqual(
+			boundaryViolations(repo, write(sources)).map((finding) => finding.split(':')[0]),
+			Object.keys(sources).slice(0, -1)
+		);
+		assert.deepStrictEqual(fileReferences(sources['load.mjs'], 'load.mjs'), []);
+	});
 });
 
 describe('harper package contents check', () => {
 	it('reports pro sources, pro build output and a pro archive', () => {
+		const nested = [
+			'node_modules/@harperfast/harper-pro',
+			'node_modules/fixture/node_modules/@harperfast/harper-pro/package.json',
+		];
 		assert.deepStrictEqual(
 			forbiddenPackFiles([
 				'dist/index.js',
@@ -129,8 +152,36 @@ describe('harper package contents check', () => {
 				'harperfast-harper-pro-5.5.0.tgz',
 				'utility/pro/notes.md',
 				'dist/production.js',
+				'node_modules/@harperfast/harper-proxy/package.json',
+				...nested,
 			]),
-			['pro/replication/replicator.ts', `${PRO_DIST}replication/replicator.js`, 'harperfast-harper-pro-5.5.0.tgz']
+			[
+				'pro/replication/replicator.ts',
+				`${PRO_DIST}replication/replicator.js`,
+				'harperfast-harper-pro-5.5.0.tgz',
+				...nested,
+			]
 		);
+	});
+
+	it('checks the extracted tree selected by --packed and rejects invalid arguments', () => {
+		const directory = mkdtempSync(join(tmpdir(), 'harper-packed-'));
+		const checker = fileURLToPath(new URL('../../build-tools/check-harper-pack.mts', import.meta.url));
+		const run = (...args) => spawnSync(process.execPath, [checker, ...args], { encoding: 'utf8', timeout: 10_000 });
+		try {
+			const nested = join(directory, 'node_modules', '@harperfast', 'harper-pro');
+			mkdirSync(nested, { recursive: true });
+			writeFileSync(join(nested, 'package.json'), '{}');
+			const result = run('--packed', directory);
+			assert.strictEqual(result.status, 1, result.stderr);
+			assert.match(result.stderr, /node_modules\/@harperfast\/harper-pro\/package\.json/);
+			for (const args of [['--pack', directory], ['--packed'], ['--packed', directory, 'extra']]) {
+				const invalid = run(...args);
+				assert.strictEqual(invalid.status, 1, invalid.stderr);
+				assert.match(invalid.stderr, /Usage: check-harper-pack\.mts/);
+			}
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
 	});
 });

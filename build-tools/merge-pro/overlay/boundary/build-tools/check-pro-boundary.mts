@@ -7,7 +7,7 @@
 // static edge into pro/ (module specifiers, require.resolve, `new URL(…, import.meta.url)`, triple-slash
 // paths, import.meta.resolve, the @harperfast/harper-pro package and its subpaths, tsconfig paths, the
 // root manifest's entry points and dependencies), and any `@/pro/…` built-in registration made outside
-// pro/. A path assembled at run time from non-literal parts is beyond a static check.
+// pro/. String-only concatenations in module and URL operands are checked as well.
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, posix, relative as relativePath, resolve } from 'node:path';
@@ -77,7 +77,7 @@ const registersPro = (text: string) =>
 
 function scriptViolations(repo: string, file: string, text: string) {
 	const out: string[] = [];
-	for (const reference of scriptReferences(text, file)) {
+	for (const reference of scriptReferences(text, file, { computed: true })) {
 		const where = `${file}:${lineOf(text, reference.start)}`;
 		if (reference.text === PRO_PACKAGE || reference.text.startsWith(`${PRO_PACKAGE}/`)) {
 			out.push(`${where}: imports ${reference.text}`);
