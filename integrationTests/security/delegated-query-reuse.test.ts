@@ -126,7 +126,7 @@ suite('Delegated reads reusing one query object', (ctx: ContextWithHarper) => {
 		}
 	});
 
-	for (const resource of ['ClonedHelpers', 'AppendHelpers']) {
+	for (const resource of ['ClonedHelpers', 'AccessorHelpers', 'AppendHelpers']) {
 		test(`${resource} isolates admission mutations across principals over HTTP`, async () => {
 			for (const user of [BROAD, RESTRICTED, BROAD, RESTRICTED]) {
 				assert.deepStrictEqual(await searchOne(resource, basic(user)), expectedFor(user));

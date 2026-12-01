@@ -1246,17 +1246,17 @@ describe('delegated reads reusing one query object', function () {
 
 			it('keeps fresh per-instance diagnostic state without comparing it to the template', function () {
 				class Query {
-					startedAt = new Date();
+					startedAt = new Date(2);
 					[CLONE_QUERY]() {
 						return new Query();
 					}
 				}
 				const root = new Query();
-				root.startedAt = new Date(0);
+				root.startedAt = new Date(1);
 				const copy = copyQueryTarget(root);
 				assert.notStrictEqual(copy.startedAt, root.startedAt);
-				assert.ok(copy.startedAt.getTime() > 0);
-				assert.strictEqual(root.startedAt.getTime(), 0);
+				assert.strictEqual(copy.startedAt.getTime(), 2);
+				assert.strictEqual(root.startedAt.getTime(), 1);
 			});
 
 			it('keeps helper-selected shorter projections live with private selection storage', async function () {
@@ -1338,7 +1338,7 @@ describe('delegated reads reusing one query object', function () {
 				assert.deepStrictEqual(source.select, ['id', 'label', 'secret']);
 			});
 
-			for (const shape of ['object', 'array', 'symbol']) {
+			for (const shape of ['object', 'array', 'symbol', 'target']) {
 				it(`keeps fresh public ${shape} helper state across interleaved admissions`, async function () {
 					const scopeKey = Symbol('application scope');
 					let entered, release;
@@ -1351,15 +1351,17 @@ describe('delegated reads reusing one query object', function () {
 					class Query {
 						scope = shape === 'array' ? [null] : { id: null };
 						[scopeKey] = { id: null };
+						target = { id: null };
 						select = ['id'];
 						checkPermission = true;
 						get conditions() {
-							const scope = shape === 'symbol' ? this[scopeKey] : this.scope;
+							const scope = shape === 'symbol' ? this[scopeKey] : shape === 'target' ? this.target : this.scope;
 							const id = shape === 'array' ? scope[0] : scope.id;
 							return id === null ? [] : [{ attribute: 'id', value: id }];
 						}
 						restrict = (id) => {
 							if (shape === 'symbol') this[scopeKey].id = id;
+							else if (shape === 'target') this.target.id = id;
 							else if (shape === 'array') this.scope[0] = id;
 							else this.scope.id = id;
 						};
@@ -1387,11 +1389,86 @@ describe('delegated reads reusing one query object', function () {
 					}
 					assert.deepStrictEqual(await first, [{ id: 'e1' }]);
 					assert.deepStrictEqual(
-						shape === 'symbol' ? root[scopeKey] : root.scope,
+						shape === 'symbol' ? root[scopeKey] : shape === 'target' ? root.target : root.scope,
 						shape === 'array' ? [null] : { id: null }
 					);
 				});
 			}
+
+			it('copies nested predicate bounds and paths without custom array allocation', function () {
+				class Inputs extends Array {
+					static get [Symbol.species]() {
+						throw new Error('species called');
+					}
+					slice() {
+						throw new Error('slice called');
+					}
+				}
+				const bound = new Inputs(1, 3);
+				const path = new Inputs('department', 'id');
+				const tuple = new Inputs('id', bound, 'between');
+				const nested = new Inputs(tuple, { attribute: path, value: bound });
+				nested.length = 4;
+				const root = new Inputs({ conditions: nested });
+				const copy = copyQueryConditions(root);
+				const conditions = copy[0].conditions;
+				assert.strictEqual(Object.getPrototypeOf(copy), Array.prototype);
+				assert.strictEqual(Object.getPrototypeOf(conditions), Array.prototype);
+				assert.strictEqual(conditions.length, 4);
+				assert.strictEqual(2 in conditions, false);
+				assert.strictEqual(3 in conditions, false);
+				assert.notStrictEqual(conditions[0], tuple);
+				assert.notStrictEqual(conditions[0][1], bound);
+				assert.notStrictEqual(conditions[1].attribute, path);
+				assert.notStrictEqual(conditions[1].value, bound);
+				assert.deepStrictEqual(conditions[0][1], [1, 3]);
+				assert.deepStrictEqual(conditions[1].attribute, ['department', 'id']);
+				conditions[0][1][0] = 2;
+				assert.strictEqual(bound[0], 1);
+			});
+
+			it('owns condition containers without invoking caller allocation hooks', async function () {
+				const shared = [];
+				class Conditions extends Array {
+					static get [Symbol.species]() {
+						return function () {
+							return shared;
+						};
+					}
+				}
+				let entered, release;
+				const started = new Promise((resolve) => {
+					entered = resolve;
+				});
+				const held = new Promise((resolve) => {
+					release = resolve;
+				});
+				class Gated extends getTable() {
+					async allowRead(user, target, context) {
+						target.conditions[0].value = user === broadUser ? 'e1' : '50% off';
+						if (user === broadUser) {
+							entered();
+							await held;
+						}
+						return super.allowRead(user, target, context);
+					}
+				}
+				const root = {
+					conditions: new Conditions({ attribute: 'id', value: null }),
+					select: ['id'],
+					checkPermission: true,
+				};
+				const first = rows(Gated.search(root, { user: broadUser }));
+				await started;
+				try {
+					assert.deepStrictEqual(await rows(Gated.search(root, { user: restrictedUser })), [{ id: '50% off' }]);
+				} finally {
+					release();
+				}
+				assert.deepStrictEqual(await first, [{ id: 'e1' }]);
+				assert.strictEqual(root.conditions[0].value, null);
+				assert.deepStrictEqual(shared, []);
+			});
 
 			it('isolates condition-entry rewrites across interleaved admissions', async function () {
 				let entered, release;
@@ -2043,6 +2120,56 @@ describe('delegated reads reusing one query object', function () {
 				}
 			});
 
+			it('rejects a permission setter that ignores consumption after async admission', async function () {
+				class Query {
+					#permission = true;
+					conditions = [{ attribute: 'id', value: 'e1' }];
+					select = ['id'];
+					get checkPermission() {
+						return this.#permission;
+					}
+					set checkPermission(value) {
+						if (value) this.#permission = value;
+					}
+					[CLONE_QUERY]() {
+						return new Query();
+					}
+				}
+				let calls = 0;
+				class Gated extends getTable() {
+					async allowRead(user, target, context) {
+						if (++calls > 1) throw new Error('admission repeated');
+						return super.allowRead(user, target, context);
+					}
+				}
+				const root = new Query();
+				await assert.rejects(async () => rows(Gated.search(root, { user: broadUser })), { statusCode: 500 });
+				assert.strictEqual(calls, 1);
+				assert.strictEqual(root.checkPermission, true);
+			});
+
+			it('rejects a permission setter that ignores receiving-context authority', async function () {
+				class Query {
+					#permission = broadUser.role.permission;
+					id = 'e1';
+					select = authoredSelect();
+					get checkPermission() {
+						return this.#permission;
+					}
+					set checkPermission(value) {
+						if (typeof value === 'object') this.#permission = value;
+					}
+					[CLONE_QUERY]() {
+						return new Query();
+					}
+				}
+				const root = new Query();
+				await assert.rejects(async () => getTable().get(root, { user: restrictedUser, authorize: true }), {
+					statusCode: 500,
+				});
+				assert.strictEqual(root.checkPermission, broadUser.role.permission);
+			});
+
 			it('two principals authorizing one query object at the same time each get their own projection', async function () {
 				let arrived = 0;
 				let release;
@@ -2285,6 +2412,10 @@ describe('delegated reads reusing one query object', function () {
 					let admissions = 0;
 					const data = { id: 'e9', name: 'Body' };
 					class Recording extends Employee {
+						static async getResource(...args) {
+							await new Promise(setImmediate);
+							return super.getResource(...args);
+						}
 						allowCreate(user, body) {
 							admissions++;
 							assert.strictEqual(body, data);

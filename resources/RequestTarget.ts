@@ -38,6 +38,14 @@ function requireCloneHook(name: string | symbol): never {
 }
 
 export const AUTHORIZATION_SELECT = Symbol.for('harper.authorizationSelect');
+export const ATTRIBUTE_PERMISSION_SELECT = Symbol('attributePermissionSelect');
+export const FULL_TEXT_READ_PERMISSION = Symbol('fullTextReadPermission');
+const queryMetadata = new Set([
+	AUTHORIZATION_SELECT,
+	ATTRIBUTE_PERMISSION_SELECT,
+	FULL_TEXT_READ_PERMISSION,
+	Symbol.for('harper.relationshipsListed'),
+]);
 
 export let markDispatchTarget: (target: RequestTarget) => RequestTarget;
 let isDispatchTarget: (target: any) => boolean;
@@ -82,32 +90,54 @@ export function copyQueryConditions(value: any): any {
 		: value;
 }
 
+function copyArrayEntries(source: any[]): any[] {
+	const copy: any[] = [];
+	for (let index = 0; index < source.length; index++) {
+		if (index in source) copy[index] = source[index];
+		else copy.length = index + 1;
+	}
+	return copy;
+}
+
 // Planning leaves chainedConditions shared because it only reads their entries.
 export function cloneConditions(conditions: any[], admission = false): any[] {
-	return Array.prototype.map.call(conditions, (condition: any) => {
-		if (condition == null || typeof condition !== 'object') return condition;
+	const result: any[] = [];
+	for (let index = 0; index < conditions.length; index++) {
+		if (!(index in conditions)) {
+			result.length = index + 1;
+			continue;
+		}
+		const condition = conditions[index];
+		if (condition == null || typeof condition !== 'object') {
+			result[index] = condition;
+			continue;
+		}
 		if (Array.isArray(condition)) {
-			const copy = Object.assign(Array.prototype.slice.call(condition), condition);
-			if (admission && Array.isArray(copy[1])) copy[1] = copy[1].slice();
-			return copy;
+			const copy = Object.assign(copyArrayEntries(condition), condition);
+			if (admission && Array.isArray(copy[1])) copy[1] = copyArrayEntries(copy[1]);
+			result[index] = copy;
+			continue;
 		}
 		const copy = { ...condition };
 		if (copy.conditions) copy.conditions = cloneConditions(copy.conditions, admission);
 		if (admission) {
 			for (const name of ['value', 'search_value', 'attribute', 'search_attribute'])
-				if (Array.isArray(copy[name])) copy[name] = copy[name].slice();
+				if (Array.isArray(copy[name])) copy[name] = copyArrayEntries(copy[name]);
 		}
-		return copy;
-	});
+		result[index] = copy;
+	}
+	return result;
 }
 
-export function copySelection(select: any, admission = false): any {
+type QueryKind = 'query' | 'selector' | 'sort';
+
+export function copySelection(select: any, admission = false, kind: QueryKind = 'selector'): any {
 	if (!select || typeof select !== 'object') return select;
 	if (admission) {
-		if (!Array.isArray(select)) return copyQueryTarget(select);
+		if (!Array.isArray(select)) return copyQueryTarget(select, kind);
 		const factory = select[CLONE_QUERY];
-		const copy = factory === undefined ? copyQueryTargetShell(select) : cloneQueryInstance(select, factory);
-		for (let index = 0; index < copy.length; index++) copy[index] = copySelection(copy[index], true);
+		const copy = factory === undefined ? copyQueryTargetShell(select) : cloneQueryInstance(select, factory, kind);
+		for (let index = 0; index < copy.length; index++) copy[index] = copySelection(copy[index], true, kind);
 		return copy;
 	}
 	if (Array.isArray(select)) {
@@ -124,8 +154,9 @@ export function copySelection(select: any, admission = false): any {
 
 function copyQueryField(name: string | symbol, value: any): any {
 	if (name === 'conditions') return copyQueryConditions(value);
-	if ((name === 'attribute' || name === 'search_attribute') && Array.isArray(value)) return value.slice();
-	if (name === 'select' || name === 'sort' || name === 'next') return copySelection(value, true);
+	if ((name === 'attribute' || name === 'search_attribute') && Array.isArray(value)) return copyArrayEntries(value);
+	if (name === 'select') return copySelection(value, true);
+	if (name === 'sort' || name === 'next') return copySelection(value, true, 'sort');
 	return value;
 }
 
@@ -468,9 +499,9 @@ export class RequestTarget extends URLSearchParams {
 }
 export type RequestTargetOrId = RequestTarget | Id;
 
-export function copyQueryTarget<T>(source: T): T {
+export function copyQueryTarget<T>(source: T, kind: QueryKind = 'query'): T {
 	const factory = (source as any)[CLONE_QUERY];
-	const copy: any = factory === undefined ? copyQueryTargetShell(source) : cloneQueryInstance(source, factory);
+	const copy: any = factory === undefined ? copyQueryTargetShell(source) : cloneQueryInstance(source, factory, kind);
 	if (Array.isArray(copy)) {
 		const entries =
 			(copy as any).name === undefined
@@ -491,10 +522,7 @@ function copyQueryTargetShell<T>(source: T): T {
 	}
 	if (Array.isArray(source)) {
 		if (prototype === Array.prototype && !Object.hasOwn(source, 'constructor'))
-			return Object.defineProperties(
-				Array.prototype.slice.call(source),
-				copyQueryFields(source, Array.prototype, true)
-			);
+			return Object.defineProperties(copyArrayEntries(source), copyQueryFields(source, Array.prototype, true)) as T;
 		const descriptors = copyQueryFields(source, Array.prototype);
 		descriptors.length.configurable = false;
 		return Object.setPrototypeOf(Object.defineProperties([], descriptors), prototype);
@@ -555,10 +583,70 @@ const queryControls = new Set([
 	'filterKey',
 	'checkpointInterval',
 	'supportsTransactions',
+	'databaseGeneration',
+	'checkRetention',
+	'reportProgress',
+	'asArray',
+	'forceNulls',
+]);
+const sortControls = new Set([
+	'attribute',
+	'target',
+	'text',
+	'distance',
+	'ef',
+	'filterExpansion',
+	'maxIndexLagMilliseconds',
+	'waitForIndexMilliseconds',
+	'descending',
+	'next',
 ]);
 const writableQueryControls = new Set(['id', 'property', 'select', 'checkPermission']);
 
-function cloneQueryInstance<T>(source: T, factory: any): T {
+function queryControlError(target: any, name: string | symbol): never {
+	const prototype = Object.getPrototypeOf(target);
+	const factory = target[CLONE_QUERY];
+	const key = prototype && !isObjectPrototype(prototype) ? prototype : typeof factory === 'function' ? factory : target;
+	if (!failedQueryFactories.has(key)) {
+		failedQueryFactories.add(key);
+		try {
+			harperLogger.warn(`Query control ${String(name)} did not preserve its assigned value`);
+		} catch {}
+	}
+	throw new ServerError(`Query control ${String(name)} must preserve its assigned value`);
+}
+
+export function setQueryControl(target: any, name: string | symbol, value: any): void {
+	let actual: any;
+	try {
+		if (!Reflect.set(target, name, value)) queryControlError(target, name);
+		actual = Reflect.get(target, name);
+	} catch {
+		queryControlError(target, name);
+	}
+	if (actual === value) return;
+	if (name === 'select') {
+		if (Array.isArray(value) && Array.isArray(actual)) {
+			const keys = Reflect.ownKeys(value);
+			if (
+				keys.length === Reflect.ownKeys(actual).length &&
+				keys.every((key) => Object.hasOwn(actual, key) && actual[key] === value[key])
+			)
+				return;
+		}
+	} else if (isEqual(actual, value)) return;
+	queryControlError(target, name);
+}
+
+export function clearQueryControl(target: any, name: string): void {
+	if (Object.hasOwn(target, name)) {
+		const descriptor = Object.getOwnPropertyDescriptor(target, name)!;
+		if ('value' in descriptor && descriptor.configurable) Reflect.deleteProperty(target, name);
+	}
+	if (name in target) setQueryControl(target, name, undefined);
+}
+
+function cloneQueryInstance<T>(source: T, factory: any, kind: QueryKind): T {
 	if (typeof factory !== 'function') throw new ServerError('CLONE_QUERY must be a synchronous factory');
 	let copy: any;
 	try {
@@ -581,6 +669,7 @@ function cloneQueryInstance<T>(source: T, factory: any): T {
 	if (
 		!copy ||
 		typeof copy !== 'object' ||
+		!Object.isExtensible(copy) ||
 		copy === source ||
 		clonedQueries.has(copy) ||
 		Object.getPrototypeOf(copy) !== Object.getPrototypeOf(source) ||
@@ -589,12 +678,17 @@ function cloneQueryInstance<T>(source: T, factory: any): T {
 	)
 		throw new ServerError('CLONE_QUERY must return a fresh query with the same prototype and native shape');
 	clonedQueries.add(copy);
+	const controls = kind === 'sort' ? sortControls : queryControls;
+	const canonical = (name: string | symbol) =>
+		typeof name === 'string'
+			? controls.has(name) || (Array.isArray(source) && String(Number(name) >>> 0) === name && name !== '4294967295')
+			: queryMetadata.has(name);
 	const seen = new Set<string | symbol>();
 	const transfer = (name: string | symbol, original: any, enumerable = true) => {
 		if (typeof original === 'function') {
 			if (
 				typeof name === 'string' &&
-				queryControls.has(name) &&
+				controls.has(name) &&
 				!queryCallbacks.has(name) &&
 				!(name === 'sort' && original === URLSearchParams.prototype.sort)
 			)
@@ -603,6 +697,7 @@ function cloneQueryInstance<T>(source: T, factory: any): T {
 				throw new ServerError(`CLONE_QUERY must reconstruct callback ${String(name)}`);
 			return;
 		}
+		if (!canonical(name) && (name in copy || (original !== null && typeof original === 'object'))) return;
 		let descriptor: PropertyDescriptor | undefined;
 		for (let object = copy; object; object = Object.getPrototypeOf(object)) {
 			descriptor = Object.getOwnPropertyDescriptor(object, name);
@@ -650,8 +745,7 @@ function cloneQueryInstance<T>(source: T, factory: any): T {
 		}
 		const value = copyQueryField(name, original);
 		if (descriptor && !('value' in descriptor)) {
-			if (!Reflect.set(copy, name, value) || !isEqual(Reflect.get(copy, name), value))
-				throw new ServerError(`CLONE_QUERY cannot preserve ${String(name)}`);
+			setQueryControl(copy, name, value);
 		} else Object.defineProperty(copy, name, { value, writable: true, enumerable, configurable: true });
 	};
 	for (let object: any = source; object && object !== Object.prototype; object = Object.getPrototypeOf(object)) {
@@ -663,12 +757,11 @@ function cloneQueryInstance<T>(source: T, factory: any): T {
 			if (name === CLONE_QUERY || name === 'constructor' || (name === 'length' && Array.isArray(source))) continue;
 			const descriptor = Object.getOwnPropertyDescriptor(object, name)!;
 			if ('value' in descriptor) transfer(name, descriptor.value, descriptor.enumerable);
-			else if (typeof name === 'string' && queryControls.has(name))
-				transfer(name, Reflect.get(source as any, name), descriptor.enumerable);
+			else if (canonical(name)) transfer(name, Reflect.get(source as any, name), descriptor.enumerable);
 		}
 	}
-	for (const name of queryControls)
-		if (!seen.has(name) && (name in (source as any) || name in copy)) transfer(name, (source as any)[name]);
+	for (const name of Reflect.ownKeys(copy))
+		if (!seen.has(name) && canonical(name)) transfer(name, (source as any)[name]);
 	if (Array.isArray(source)) copy.length = source.length;
 	if (source instanceof URLSearchParams) {
 		for (const name of new Set(URLSearchParams.prototype.keys.call(copy)))

@@ -11,6 +11,7 @@ import {
 	type RequestTargetOrId,
 } from './ResourceInterface.ts';
 import { randomUUID } from 'node:crypto';
+import { types as utilTypes } from 'node:util';
 import {
 	DatabaseTransaction,
 	isJoinableScope,
@@ -32,6 +33,7 @@ import {
 	dispatchTarget,
 	markDispatchTarget,
 	setLoadedFromSource,
+	setQueryControl,
 } from './RequestTarget.ts';
 import { when, promiseNormalize } from '../utility/when.ts';
 import { registerLiveSubscription } from '../server/liveSubscriptionAuth.ts';
@@ -439,9 +441,9 @@ export class Resource<Record extends object = any> implements ResourceInterface<
 						if (data.select.forceNulls) narrowed.forceNulls = true;
 					}
 					if (allowed[RELATIONSHIPS_LISTED]) narrowed[RELATIONSHIPS_LISTED] = true;
-					data.select = narrowed;
+					setQueryControl(data, 'select', narrowed);
 				} else {
-					data.select = query.select;
+					setQueryControl(data, 'select', query.select);
 				}
 			}
 			const result = resource.search
@@ -863,6 +865,8 @@ function transactional(
 				data = dataOrContext;
 			}
 		}
+		// Resource loading can await storage before resolveBody observes a rejected body.
+		if (utilTypes.isPromise(data)) Promise.prototype.then.call(data, undefined, () => {});
 		if (options.method === 'query' && (typeof data?.then === 'function' || isFormDataIterable(data))) {
 			// HTTP request bodies are resolved asynchronously. QUERY projection and permission-control
 			// sanitization must happen before resource resolution and allowRead, not later in runAction.
@@ -957,7 +961,7 @@ function transactional(
 			// framework-owned permission controls before either target reaches application or table code.
 			// Iterables are materialized once: admission and execution both read them.
 			if (hasPermissionControl(data)) data = cloneRequestTarget(data);
-			if (Object.prototype.hasOwnProperty.call(data, 'select')) query.select = data.select;
+			if (Object.prototype.hasOwnProperty.call(data, 'select')) setQueryControl(query, 'select', data.select);
 			if (this.loadAsInstance !== false) {
 				if (Object.prototype.hasOwnProperty.call(data, 'conditions')) {
 					if (data.conditions && !Array.isArray(data.conditions) && data.conditions[Symbol.iterator])
@@ -1103,7 +1107,7 @@ function transactional(
 					if (mintedQuery) {
 						if (query instanceof RequestTarget) markDispatchTarget(query);
 					} else if (replacePermission || loadAsInstance !== false) query = dispatchTarget(query);
-					if (replacePermission) query.checkPermission = true;
+					if (replacePermission) setQueryControl(query, 'checkPermission', true);
 					if (loadAsInstance !== false) {
 						// do permission checks, with allow methods
 						let allowed;
@@ -1125,7 +1129,7 @@ function transactional(
 						if ((allowed as any)?.then) {
 							return (allowed as any).then(
 								(allowed) => {
-									query.checkPermission = false;
+									setQueryControl(query, 'checkPermission', false);
 									if (!allowed) {
 										throw new AccessViolation(context.user);
 									}
@@ -1137,7 +1141,7 @@ function transactional(
 								}
 							);
 						}
-						query.checkPermission = false;
+						setQueryControl(query, 'checkPermission', false);
 						if (!allowed) {
 							throw new AccessViolation(context.user);
 						}
@@ -1371,7 +1375,7 @@ function registerLiveSubscriptionForContext(
 function readEvaluator(allowRead: Function, resource: any, admittedTarget: any, context: Context) {
 	return (principal: any) => {
 		const reTarget: any = cloneRequestTarget(admittedTarget, true);
-		reTarget.checkPermission = principal.role?.permission ?? {};
+		setQueryControl(reTarget, 'checkPermission', principal.role?.permission ?? {});
 		return allowRead.call(resource, principal, reTarget, context);
 	};
 }

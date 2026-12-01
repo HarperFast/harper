@@ -1163,6 +1163,13 @@ describe('liveSubscriptionAuth.ts registerLiveSubscription', () => {
 			let originalEnd;
 			class Query {
 				#conditions = [];
+				#select = ['id'];
+				get select() {
+					return this.#select;
+				}
+				set select(value) {
+					this.#select = value;
+				}
 				id = 'topic';
 				checkPermission = true;
 				get conditions() {
@@ -1202,6 +1209,7 @@ describe('liveSubscriptionAuth.ts registerLiveSubscription', () => {
 			await _sweepNow();
 			assert.strictEqual(originalEnd.calls.length, 1);
 			assert.deepStrictEqual(root.conditions, []);
+			assert.deepStrictEqual(root.select, ['id']);
 		});
 
 		it('evaluates an overridden allowRead per subscription, on every tick', async () => {

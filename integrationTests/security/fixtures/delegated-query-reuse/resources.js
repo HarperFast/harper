@@ -98,6 +98,35 @@ export class ClonedHelpers extends Resource {
 	}
 }
 
+class AccessorQuery extends HelperQuery {
+	#select;
+	constructor() {
+		super();
+		delete this.select;
+		this.#select = employeeSelect();
+	}
+	get select() {
+		return this.#select;
+	}
+	set select(value) {
+		this.#select = value;
+	}
+	[CLONE_QUERY]() {
+		return new AccessorQuery();
+	}
+}
+const accessorTemplate = new AccessorQuery();
+export class AccessorHelpers extends Resource {
+	static loadAsInstance = false;
+	async get() {
+		const records = [];
+		for await (const record of HelperEmployee.search(accessorTemplate, this.getContext())) records.push(record);
+		if (accessorTemplate.conditions.length !== 0 || accessorTemplate.select[2].select.length !== 3)
+			throw new Error('shared accessor query changed');
+		return records;
+	}
+}
+
 const appendTemplate = new RequestTarget('/');
 appendTemplate.conditions = [{ attribute: 'name', value: 'Ada' }];
 appendTemplate.select = employeeSelect();
