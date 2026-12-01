@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796109687204,
+  "lastUpdate": 1796116587312,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -32133,6 +32133,58 @@ window.BENCHMARK_DATA = {
           {
             "name": "concurrent-rw write ops",
             "value": 946,
+            "unit": "ops"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Kris Zyp",
+            "username": "kriszyp",
+            "email": "kriszyp@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "3412ead20a85407c4f4807a4c97b371ac101fca3",
+          "message": "Pin replicaDeadline lifecycle across file-backed Blobs, dual TTL, and backup/restore (#4564)\n\nPromotes QA-5563 / P-6915 regression anchor for HarperFast/harper#4503 into\nintegrationTests/server/replica-deadline-blob-lifecycle.test.ts.\n\nCo-authored-by: Gemini <noreply@google.com>",
+          "timestamp": "2026-12-01T03:02:30Z",
+          "url": "https://github.com/HarperFast/harper/commit/3412ead20a85407c4f4807a4c97b371ac101fca3"
+        },
+        "date": 1796116582317,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "indexed-write baseline",
+            "value": 18886,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "indexed-write indexed3",
+            "value": 14270,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "indexed-write indexed5",
+            "value": 13478,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "ttl-churn total inserts",
+            "value": 14280768,
+            "unit": "records"
+          },
+          {
+            "name": "concurrent-rw read ops",
+            "value": 9380,
+            "unit": "ops"
+          },
+          {
+            "name": "concurrent-rw write ops",
+            "value": 2165,
             "unit": "ops"
           }
         ]
