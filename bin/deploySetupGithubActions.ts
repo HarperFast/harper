@@ -920,10 +920,10 @@ export function passesTargetToDeployAction(content: string, name: string): boole
 		for (const [index, env] of scopes.entries()) {
 			const key = keyOf(env, entryName);
 			if (key === undefined) continue;
-			// A step's own env entry wins over GITHUB_ENV; the environment it inherits does not.
+			// A step's own env entry wins over GITHUB_ENV, and the job's and workflow's entries are set before any step runs.
 			const inherited = index > 0 || !ownScope;
 			if (inherited && maySetVariable(earlierScripts, entryName, keyOf === keyNamed)) return undefined;
-			return passes(env[key], scopes.slice(index + 1), depth + 1, keyOf, earlierScripts, false);
+			return passes(env[key], scopes.slice(index + 1), depth + 1, keyOf, inherited ? '' : earlierScripts, false);
 		}
 		return false;
 	};
