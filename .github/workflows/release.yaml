@@ -191,8 +191,15 @@ jobs:
             if [[ "$PRERELEASE" == true ]]; then flags+=(--prerelease); fi
             gh release create "$TAG" "${flags[@]}" "${assets[@]}"
           elif [[ "$draft" == true ]]; then
-            # Keeps the notes a maintainer may already have edited.
-            gh release upload "$TAG" --clobber "${assets[@]}"
+            # A complete draft may already have been reviewed: keep its assets and notes. An incomplete one gets this
+            # run's whole set, never a mix of two builds.
+            present=$(gh release view "$TAG" --json assets --jq '.assets[].name' | sort)
+            expected=$(for asset in "${assets[@]}"; do basename "$asset"; done | sort)
+            if [[ "$present" == "$expected" ]]; then
+              echo "::notice::the $TAG draft already holds a complete set of assets; delete the draft to rebuild it"
+            else
+              gh release upload "$TAG" --clobber "${assets[@]}"
+            fi
           else
             echo "::notice::$TAG is already published; its assets stay as they are"
           fi
@@ -357,7 +364,7 @@ jobs:
             type=semver,pattern={{version}},value=${{ needs.plan.outputs.tag }}
             type=semver,pattern={{major}}.{{minor}},value=${{ needs.plan.outputs.tag }},enable=${{ steps.aliases.outputs.minor }}
             type=semver,pattern={{major}},value=${{ needs.plan.outputs.tag }},enable=${{ steps.aliases.outputs.major }}
-            type=raw,value=latest,enable=${{ steps.aliases.outputs.major }}
+            type=raw,value=latest,enable=${{ steps.aliases.outputs.latest }}
             type=sha
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -541,7 +548,9 @@ jobs:
   pro-image-tags:
     name: Tag ${{ matrix.image }} (${{ matrix.variant }})
     needs: [plan, npm, pro-image]
-    if: ${{ !cancelled() && needs.npm.result == 'success' && needs.pro-image.result == 'success' && needs.plan.outputs.dry-run == 'false' }}
+    # Each leg tags its own set from that set's digests, so one failed set does not hold back the others; a set
+    # whose build failed has no digests and fails its own leg.
+    if: ${{ !cancelled() && needs.npm.result == 'success' && needs.pro-image.result != 'skipped' && needs.plan.outputs.dry-run == 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -656,7 +665,7 @@ jobs:
             type=semver,pattern={{version}},value=${{ env.TAG }},enable=${{ steps.legs.outputs.plain }}
             type=semver,pattern={{major}}.{{minor}},value=${{ env.TAG }},enable=${{ steps.legs.outputs.plain == 'true' && steps.aliases.outputs.minor == 'true' }}
             type=semver,pattern={{major}},value=${{ env.TAG }},enable=${{ steps.legs.outputs.plain == 'true' && steps.aliases.outputs.major == 'true' }}
-            type=raw,value=latest,enable=${{ steps.legs.outputs.plain == 'true' && steps.aliases.outputs.major == 'true' }}
+            type=raw,value=latest,enable=${{ steps.legs.outputs.plain == 'true' && steps.aliases.outputs.latest == 'true' }}
             type=sha,enable=${{ steps.legs.outputs.plain }}
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -800,7 +809,7 @@ jobs:
             type=semver,pattern={{version}},value=${{ env.TAG }}
             type=semver,pattern={{major}}.{{minor}},value=${{ env.TAG }},enable=${{ steps.aliases.outputs.minor }}
             type=semver,pattern={{major}},value=${{ env.TAG }},enable=${{ steps.aliases.outputs.major }}
-            type=raw,value=latest,enable=${{ steps.aliases.outputs.major }}
+            type=raw,value=latest,enable=${{ steps.aliases.outputs.latest }}
             type=sha
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -816,7 +825,7 @@ jobs:
   certify-openshift:
     name: Certify harperfast/harper-pro-openshift
     needs: [plan, pro-image-tags]
-    if: ${{ !cancelled() && needs.pro-image-tags.result == 'success' && needs.plan.outputs.dry-run == 'false' && vars.REDHAT_CERTIFY_ENABLED == 'true' }}
+    if: ${{ !cancelled() && needs.pro-image-tags.result != 'skipped' && needs.plan.outputs.dry-run == 'false' && vars.REDHAT_CERTIFY_ENABLED == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions: {}
@@ -920,8 +929,9 @@ jobs:
               failed=true
               lines+=(":x: The release archives failed their checks; nothing was published")
             else
-              npmLine="$(mark "$NPM") npm: harper@$VERSION (${NPM_HARPER:-not published}), @harperfast/harper@$VERSION (${NPM_ALIAS:-not published})"
-              if [[ "$HAS_PRO" == true ]]; then npmLine+=", @harperfast/harper-pro@$VERSION (${NPM_PRO:-not published})"; fi
+              # A job that failed partway may already have published some names.
+              npmLine="$(mark "$NPM") npm: harper@$VERSION (${NPM_HARPER:-unconfirmed}), @harperfast/harper@$VERSION (${NPM_ALIAS:-unconfirmed})"
+              if [[ "$HAS_PRO" == true ]]; then npmLine+=", @harperfast/harper-pro@$VERSION (${NPM_PRO:-unconfirmed})"; fi
               lines+=("$npmLine")
               lines+=("$(mark "$CORE_IMAGE") Docker Hub: harperfast/harper")
               if [[ "$HAS_PRO" == true ]]; then

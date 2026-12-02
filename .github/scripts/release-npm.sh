@@ -6,7 +6,8 @@
 #   release-npm.sh preflight <name> <version> <archive>   report what publishing would do; fails on a version
 #                                                         already published with other contents (DRY_RUN=true: warns)
 #   release-npm.sh publish <name> <version> <archive>     publish once, then point the dist-tag at it
-#   release-npm.sh image-aliases <version>                which floating image tags this release moves
+#   release-npm.sh image-aliases <version>                which floating image tags this release moves: latest,
+#                                                         major and minor
 #
 # Results go to GITHUB_OUTPUT when it is set. Registry reads fail the script explicitly rather than through
 # `set -e`, which bash switches off inside conditions and command substitutions, where an unread
@@ -151,10 +152,11 @@ case "$command" in
 		if [[ "$registryState" == conflict ]]; then
 			fail "$name@$version is already on the registry with other contents than $archive"
 		fi
-		selectTag "$name" "$version"
 		if [[ "$registryState" == absent ]]; then
-			echo "Publishing $name@$version with dist-tag $selectedTag"
-			if ! npm publish "$archive" --access=public --tag="$selectedTag"; then
+			# Under the throwaway tag: the moving tag is chosen afterwards from a fresh read, so a release publishing
+			# alongside this one can at most race the few seconds between that read and the write.
+			echo "Publishing $name@$version"
+			if ! npm publish "$archive" --access=public --tag="tmp-publish-$version"; then
 				# A publish can be committed and still report failure.
 				readState "$name" "$version" "$archive"
 				[[ "$registryState" == published ]] || fail "npm publish of $name@$version failed"
@@ -163,6 +165,7 @@ case "$command" in
 		else
 			echo "$name@$version is already published with these contents"
 		fi
+		selectTag "$name" "$version"
 		if [[ "$selectedTag" == tmp-publish-* ]]; then
 			output "tag=no moving tag"
 			echo "$name@$version: no moving tag points at it"
@@ -184,18 +187,23 @@ case "$command" in
 
 	image-aliases)
 		[[ $# -eq 2 ]] || fail 'usage: release-npm.sh image-aliases <version>'
+		latest=false
 		major=false
 		minor=false
 		if [[ "$2" != *-* ]]; then
 			selectTag harper "$2"
 			case "$selectedTag" in
-				latest) major=true minor=true ;;
+				latest) latest=true minor=true ;;
 				latest-*) minor=true ;;
 			esac
+			readVersions harper
+			newestOfMajor=$(newestOfLine "${2%%.*}" true) || exit 1
+			if [[ "$newestOfMajor" == "$2" ]]; then major=true; fi
 		fi
+		output "latest=$latest"
 		output "major=$major"
 		output "minor=$minor"
-		echo "$2 moves the major and latest image tags: $major; the minor tag: $minor"
+		echo "$2 moves the image tags latest: $latest, major: $major, minor: $minor"
 		;;
 
 	*) fail 'usage: release-npm.sh dist-tag | preflight | publish | image-aliases ...' ;;

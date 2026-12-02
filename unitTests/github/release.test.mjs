@@ -344,6 +344,20 @@ if (args[0] === 'view') {
 				});
 			});
 
+			it('publishes under the throwaway tag, then points the tag it chose from a fresh read', () => {
+				assert.strictEqual(publish().status, 0);
+				assert.deepStrictEqual(
+					calls()
+						.split('\n')
+						.filter((call) => /^(publish|dist-tag)/.test(call)),
+					[
+						`publish ${archive} --access=public --tag=tmp-publish-5.5.0`,
+						'dist-tag add harper@5.5.0 latest',
+						'dist-tag rm harper tmp-publish-5.5.0',
+					]
+				);
+			});
+
 			it('on a re-run, skips the version it already published and still settles the tag', () => {
 				assert.strictEqual(publish().status, 0);
 				// The previous attempt published, then died before moving the tag.
@@ -414,24 +428,25 @@ if (args[0] === 'view') {
 		});
 
 		it('moves floating image tags only as far as harper moves on npm', () => {
-			const aliases = (tags, version, more) => {
-				registry({ harper: { versions: published(tags, more), tags } });
+			// Images are tagged after npm has published the version.
+			const aliases = (tags, version, more = []) => {
+				registry({ harper: { versions: published(tags, [version, ...more]), tags } });
 				const result = run('release-npm.sh', ['image-aliases', version]);
 				assert.strictEqual(result.status, 0, result.stderr);
 				return result.outputs;
 			};
-			assert.deepStrictEqual(aliases({ latest: '5.4.3' }, '5.5.0'), { major: 'true', minor: 'true' });
-			assert.deepStrictEqual(aliases({ latest: '5.5.1' }, '5.4.4'), { major: 'false', minor: 'true' });
-			assert.deepStrictEqual(aliases({ 'latest': '5.5.1', 'latest-5.4': '5.4.5' }, '5.4.4'), {
-				major: 'false',
-				minor: 'false',
-			});
-			assert.deepStrictEqual(aliases({ latest: '5.4.3' }, '5.5.0-beta.1'), { major: 'false', minor: 'false' });
+			const moves = (latest, major, minor) => ({ latest: `${latest}`, major: `${major}`, minor: `${minor}` });
+			assert.deepStrictEqual(aliases({ latest: '5.4.3' }, '5.5.0'), moves(true, true, true));
+			assert.deepStrictEqual(aliases({ latest: '5.5.1' }, '5.4.4'), moves(false, false, true));
+			assert.deepStrictEqual(
+				aliases({ 'latest': '5.5.1', 'latest-5.4': '5.4.5' }, '5.4.4'),
+				moves(false, false, false)
+			);
+			assert.deepStrictEqual(aliases({ latest: '5.4.3' }, '5.5.0-beta.1'), moves(false, false, false));
 			// 5.5 never had a line tag: its newest shipped version still holds the minor tag.
-			assert.deepStrictEqual(aliases({ latest: '5.6.0' }, '5.5.0', ['5.5.0', '5.5.1']), {
-				major: 'false',
-				minor: 'false',
-			});
+			assert.deepStrictEqual(aliases({ latest: '5.6.0' }, '5.5.0', ['5.5.1']), moves(false, false, false));
+			// The newest 5.x after 6.0 moves the major tag, but not latest.
+			assert.deepStrictEqual(aliases({ latest: '6.0.0' }, '5.6.1', ['5.6.0']), moves(false, true, true));
 		});
 	});
 
@@ -693,6 +708,48 @@ fi
 			const lines = payload.blocks[1].elements.map((element) => element.text);
 			assert.ok(lines.includes(':x: Docker Hub: harperfast/harper'), lines.join('\n'));
 			assert.ok(lines.some((line) => line.includes('@harperfast/harper-pro@5.5.0 (no moving tag)')));
+		});
+
+		it('leaves a complete draft as it is, and replaces an incomplete one whole', () => {
+			const step = jobs.draft.steps.find((candidate) => candidate.run);
+			const packages = join(dir, 'release/release-packages');
+			mkdirSync(packages, { recursive: true });
+			for (const asset of ['harper-5.5.0.tgz', 'harperfast-harper-5.5.0.tgz', 'release-manifest.json']) {
+				writeFileSync(join(packages, asset), '');
+			}
+			writeFileSync(join(dir, 'release/release-notes.md'), '');
+			stub(
+				'gh',
+				`#!/bin/sh
+echo "$*" >> "${join(dir, 'gh.log')}"
+case "$*" in
+	*isDraft*) echo true ;;
+	*assets*) printf '%s\\n' $DRAFT_ASSETS ;;
+esac
+`
+			);
+			const draft = (assets) => {
+				rmSync(join(dir, 'gh.log'), { force: true });
+				const result = spawnSync('bash', ['-e', '-c', step.run], {
+					cwd: dir,
+					env: {
+						...process.env,
+						PATH: `${join(dir, 'bin')}${delimiter}${process.env.PATH}`,
+						RUNNER_TEMP: dir,
+						TAG: 'v5.5.0',
+						PRERELEASE: 'false',
+						DRAFT_ASSETS: assets,
+					},
+					encoding: 'utf8',
+				});
+				assert.strictEqual(result.status, 0, result.stderr);
+				return readFileSync(join(dir, 'gh.log'), 'utf8');
+			};
+			assert.doesNotMatch(draft('harper-5.5.0.tgz harperfast-harper-5.5.0.tgz release-manifest.json'), /upload/);
+			assert.match(
+				draft('harper-5.5.0.tgz'),
+				/^release upload v5\.5\.0 --clobber release\/release-packages\/harper-5\.5\.0\.tgz release\/release-packages\/harperfast-harper-5\.5\.0\.tgz release\/release-packages\/release-manifest\.json$/m
+			);
 		});
 
 		it('grants each job only the token scopes it uses', () => {

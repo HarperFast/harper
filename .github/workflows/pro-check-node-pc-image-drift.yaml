@@ -124,8 +124,13 @@ jobs:
             # Releases build FROM :<major>, so the signature is current only while :<major> is that same index; a
             # signature tag outlives the next build that moves :<major>.
             sig_digest=$(jq -r '.digest // empty' "$RUNNER_TEMP/sig.json")
-            major_digest=$(curl -fsSL "https://hub.docker.com/v2/repositories/${IMAGE}/tags/${MAJOR}" | jq -r '.digest // empty') ||
-              { echo "::error::could not read ${IMAGE}:${MAJOR}; treating as inconclusive"; exit 1; }
+            major_code=$(curl -s -o "$RUNNER_TEMP/major.json" -w '%{http_code}' \
+              "https://hub.docker.com/v2/repositories/${IMAGE}/tags/${MAJOR}")
+            case "$major_code" in
+              200) major_digest=$(jq -r '.digest // empty' "$RUNNER_TEMP/major.json") ;;
+              404) major_digest= ;;
+              *) echo "::error::unexpected HTTP ${major_code} reading ${IMAGE}:${MAJOR}; treating as inconclusive"; exit 1 ;;
+            esac
             if [ -n "$sig_digest" ] && [ "$sig_digest" = "$major_digest" ]; then
               echo "up-to-date=true" >> "$GITHUB_OUTPUT"
               echo "✅ node ${MAJOR} base image is current (:${MAJOR} is sig-${sig}) — no rebuild"
