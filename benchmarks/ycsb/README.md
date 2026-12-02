@@ -105,7 +105,8 @@ not per rep. The cluster runner defaults this to 3 to dampen its higher variance
 - JSON: `benchmarks/ycsb/results/ycsb-single-node-<timestamp>.json` plus a stable
   `ycsb-single-node-latest.json`. The `results/` directory is git-ignored.
 
-The JSON includes `meta` (git commit/branch, node version, platform),
+The JSON includes `meta` (git commit/branch, node version, platform, and the
+Harper binary booted as `harperBin`),
 `config` (scale, threads, engine), `load`, and per-workload throughput +
 latency stats — enough to diff runs across nights.
 

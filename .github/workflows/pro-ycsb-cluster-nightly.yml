@@ -71,6 +71,7 @@ jobs:
         env:
           SCALE: ${{ github.event.inputs.scale || 'standard' }}
           WORKLOADS: ${{ github.event.inputs.workloads || 'C,B,A,F,E' }}
+          HARPER_INTEGRATION_TEST_INSTALL_SCRIPT: ${{ github.workspace }}/dist/pro/bin/harper.js
         run: |
           node pro/benchmarks/ycsb/run-cluster.mts --scale="$SCALE" --workloads="$WORKLOADS"
 

@@ -10,9 +10,6 @@
  *   node benchmarks/ycsb/run-single-node.mts --scale=quick --workloads=C,A
  *   node benchmarks/ycsb/run-single-node.mts --engine=lmdb --threads=4
  *
- * To boot another build, such as Harper Pro's dist/pro/bin/harper.js (npm run
- * pro:build), point HARPER_INTEGRATION_TEST_INSTALL_SCRIPT at it.
- *
  * See harness.mts (parseOptions) for the full flag list.
  */
 import { setTimeout as delay } from 'node:timers/promises';
