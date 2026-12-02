@@ -73,8 +73,6 @@ describe('resolveNodeForAuth', () => {
 	});
 
 	it('refuses a remove_node tombstone: a clean-null point read whose key is still range-visible (harper#4859)', () => {
-		// A delete leaves a null-record row, so the scan path keeps listing the key. Reconstructing
-		// { name } here is what let a removed node re-authorize itself by its certificate name.
 		const store = fakeStore({ data: { ipnode4: null }, present: new Set(['ipnode4']) });
 		expect([...store.getKeys({ start: 'ipnode4', limit: 1 })]).to.deep.equal(['ipnode4']);
 		expect(resolveNodeForAuth(store, 'ipnode4')).to.equal(undefined);
@@ -195,7 +193,7 @@ describe('resolveNodeForAuth against a real lmdb shared-structure store (harper-
 	let lmdbDir;
 	let undecodableStore; // structures table absent -> get() throws (the late-flipped-node condition)
 	let emptyStore; // genuinely empty store -> unknown hostname must stay unknown
-	let tombstoneStore; // a removed node's row: null value, key still listed by the scan path
+	let tombstoneStore; // a removed node's row
 
 	before(async () => {
 		const { open } = await import('lmdb');
@@ -231,9 +229,7 @@ describe('resolveNodeForAuth against a real lmdb shared-structure store (harper-
 
 		emptyStore = open({ path: path.join(lmdbDir, 'empty'), encoding: 'msgpack' });
 
-		// Phase 3 — the shape remove_node leaves behind: Table.delete writes the row as a null value
-		// (keeping its version for replication) rather than removing the key, so the scan path still
-		// lists it while the point read returns a clean null.
+		// Phase 3 — remove_node's shape: a delete writes the row as a null value and keeps its key.
 		tombstoneStore = open({ path: path.join(lmdbDir, 'tombstone'), encoding: 'msgpack' });
 		await tombstoneStore.put('ipnode4', { name: 'ipnode4', url: 'wss://ipnode4:9933', replicates: true });
 		await tombstoneStore.put('ipnode4', null);
@@ -273,13 +269,74 @@ describe('resolveNodeForAuth against a real lmdb shared-structure store (harper-
 		expect(isValidNodeRecord(resolved)).to.equal(false);
 	});
 
-	// harper#4859: the removed node's key is still range-visible — the exact trigger of the #352
-	// reconstruction — but its point read is a clean null, which is the revocation, not a misread.
-	it('a remove_node tombstone is range-visible yet resolves to undefined (removed peer refused)', () => {
+	it('a remove_node tombstone is range-visible yet resolves to undefined (removed peer refused, harper#4859)', () => {
 		expect([...tombstoneStore.getKeys({ start: 'ipnode4', limit: 1 })]).to.deep.equal(['ipnode4']);
 		expect(tombstoneStore.get('ipnode4')).to.equal(null);
 		const resolved = resolveNodeForAuth(tombstoneStore, 'ipnode4');
 		expect(resolved).to.equal(undefined);
 		expect(isValidNodeRecord(resolved)).to.equal(false);
+	});
+});
+
+/**
+ * The production boundary: Harper's RecordEncoder catches a decode failure and returns null unless
+ * the read is strict (`decodeStrictly`), so on a live store a missing-structure row reads exactly like
+ * a tombstone. The probe must read strictly, or a certificate-validated peer whose row misreads is
+ * refused as removed (the harper-pro#352 wedge, re-opened by an unstrict harper#4859 fix).
+ */
+describe('resolveNodeForAuth through the production encoder (decode failure is null unless strict)', () => {
+	let decodeStrictly;
+	let probeNodeRow;
+	let reader;
+	let bytes;
+
+	before(async () => {
+		const { RecordEncoder, decodeStrictly: strictly } = await import('#src/resources/RecordEncoder');
+		({ probeNodeRow } = await import('#src/pro/replication/knownNodes'));
+		decodeStrictly = strictly;
+		// The writer persists structures the reader never receives: a replica that got the row but not
+		// the structure update (harper#1163).
+		let structures;
+		const writer = new RecordEncoder({
+			structures: [],
+			randomAccessStructure: true,
+			getStructures: () => structures,
+			saveStructures: (saved) => {
+				structures = saved;
+				return true;
+			},
+		});
+		const row = { name: 'ipnode4', url: 'wss://ipnode4:9933', subscriptions: [], replicates: true };
+		writer.encode(row);
+		bytes = Buffer.from(writer.encode(row));
+		reader = new RecordEncoder({
+			structures: [],
+			randomAccessStructure: true,
+			getStructures: () => undefined,
+			saveStructures: () => false,
+		});
+	});
+
+	function encoderStore() {
+		return {
+			getSync: (key) => (key === 'ipnode4' ? reader.decode(bytes) : undefined),
+			getKeys({ start, limit } = {}) {
+				const keys = ['ipnode4'].filter((key) => start == null || key >= start);
+				return limit == null ? keys : keys.slice(0, limit);
+			},
+		};
+	}
+
+	it('the encoder reads the missing-structure row as null, the shape of a tombstone, unless strict', () => {
+		expect(reader.decode(bytes)).to.equal(null);
+		expect(() => decodeStrictly(() => reader.decode(bytes))).to.throw();
+	});
+
+	it('probeNodeRow reads strictly, so the row is a decode failure rather than a deletion', () => {
+		expect(probeNodeRow(encoderStore(), 'ipnode4').outcome).to.equal('decode-failure');
+	});
+
+	it('the gate still rebuilds { name } for the range-visible row (the peer is authorized, not 1008)', () => {
+		expect(resolveNodeForAuth(encoderStore(), 'ipnode4')).to.deep.equal({ name: 'ipnode4' });
 	});
 });

@@ -26,6 +26,7 @@ import { createBackoff } from './backoff.ts';
 import { countSendingTo } from './residencyTopology.ts';
 import { RECORD_LOCKS_CONFIGURED } from './recordLockConfig.ts';
 import { PING_TIMEOUT } from './replicationConnection.ts';
+import { decodeStrictly } from '../../resources/RecordEncoder.ts';
 
 type MaybePromise<T> = T | Promise<T>;
 
@@ -350,10 +351,8 @@ export function resolveNodeForAuth(store: any, name: string, routeRecord?: any):
 	// A static-route record (from replication.routes config) is already a valid descriptor and
 	// carries fields the reconstructed minimal record cannot (e.g. revoked_certificates) — prefer it.
 	if (isValidNodeRecord(routeRecord)) return routeRecord;
-	// A remove_node delete leaves a tombstone whose key stays range-visible, so the reconstruction
-	// below would re-authorize the removed peer by its certificate name (harper#4859). The clean null
-	// the probe reads as `deleted` is the revocation; only a present-but-undecodable row may fall
-	// through to the key.
+	// A tombstone's key stays range-visible, so only a present-but-undecodable row may fall through
+	// to the key reconstruction below; a removed peer must not (harper#4859).
 	if (outcome === 'deleted') return undefined;
 	// The point lookup yielded no valid record. If the key is RANGE-VISIBLE (the scan path reliably
 	// lists v5-era rows even while the point decode transiently misreads — harper-pro#352), this is
@@ -533,11 +532,12 @@ function publishKnownNodes(event?: any): Map<string, any> {
  * hdb_nodes row whose scan value was nullish (harper-pro#460 review). A deleted node leaves a row
  * whose POINT lookup returns `null` cleanly (the startup path in subscriptionManager already keys off
  * `primaryStore.get(name) === null` to mean "previously deleted, do not recreate"). A decode failure
- * instead THROWS from the point lookup (missing shared structure — the #352/#1163 misread) or yields
- * a present-but-invalid value. So: a clean `null` ⇒ `'deleted'` (skip, must NOT revive a removed
- * peer); a throw or any non-null point result ⇒ `'decode-failure'` (reconstruct so outbound
- * replication survives). Returns the point-looked-up record too, so a point lookup that succeeds
- * where the range value was null can be used directly.
+ * (missing shared structure — the #352/#1163 misread) is read strictly so that it THROWS from the
+ * point lookup: the encoder otherwise swallows it and returns `null`, which reads as a tombstone. A
+ * present-but-invalid value also counts as a decode failure. So: a clean `null` ⇒ `'deleted'` (skip,
+ * must NOT revive a removed peer); a throw or any non-null point result ⇒ `'decode-failure'`
+ * (reconstruct so outbound replication survives). Returns the point-looked-up record too, so a
+ * point lookup that succeeds where the range value was null can be used directly.
  */
 export function probeNodeRow(store: any, key: unknown): { outcome: 'deleted' | 'decode-failure'; record?: any } {
 	let record: any;
@@ -545,7 +545,7 @@ export function probeNodeRow(store: any, key: unknown): { outcome: 'deleted' | '
 		// Synchronous read: RocksDB get() is a MaybePromise. An un-awaited get() returns Promise<null>
 		// for a tombstone on a cache miss, so `record == null` would be false and a removed node would
 		// be misclassified as a decode-failure and revived. getSync forces the inline read. See #470.
-		record = store.getSync(key);
+		record = decodeStrictly(() => store.getSync(key));
 	} catch {
 		// present-but-undecodable row → decode failure, reconstruct.
 		return { outcome: 'decode-failure' };

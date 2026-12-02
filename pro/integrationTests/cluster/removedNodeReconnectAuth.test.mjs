@@ -1,12 +1,8 @@
 /**
- * harper#4859: the inbound replication auth gate honors remove_node.
- *
- * A removes B while B is down (`force: true`, so the removal neither waits for B nor reaches it with
- * remove_node_back). B keeps its membership rows, so on its next start it dials A as if nothing had
- * happened. A used to accept that socket on the strength of B's certificate name alone: the tombstone
- * remove_node leaves for B stays range-visible, and the gate read it as a transient decode miss. B then
- * resumed receiving A's writes. A must refuse the socket (close 1008, `no hdb_nodes entry`), A's writes
- * must no longer reach B, and an authenticated add_node must still re-admit B.
+ * harper#4859: A removes B while B is down (`force: true`, so B never receives remove_node_back) and B
+ * then restarts and dials A with its old membership. A must refuse the socket at its auth gate (close
+ * 1008, `no hdb_nodes entry`), A's writes must not reach B, and an authenticated add_node must still
+ * re-admit B.
  *
  * Two nodes, not three: a third node that was never told to remove B would keep relaying A's writes to
  * B, which is correct for its own membership view and would hide what A's gate decided.
@@ -114,9 +110,15 @@ suite('harper#4859: a removed node that reconnects on its own is refused', { tim
 		const hostnameB = await getNextAvailableLoopbackAddress();
 		const ctxA = { name: ctx.name, harper: { hostname: hostnameA } };
 		const ctxB = { name: ctx.name, harper: { hostname: hostnameB } };
-		await Promise.all([startHarper(ctxA, nodeStartOptions(hostnameA)), startHarper(ctxB, nodeStartOptions(hostnameB))]);
-		ctx.nodeA = ctxA.harper;
-		ctx.nodeB = ctxB.harper;
+		// each handle lands as its start resolves, so a start that fails still leaves the other to teardown
+		await Promise.all([
+			startHarper(ctxA, nodeStartOptions(hostnameA)).then(() => {
+				ctx.nodeA = ctxA.harper;
+			}),
+			startHarper(ctxB, nodeStartOptions(hostnameB)).then(() => {
+				ctx.nodeB = ctxB.harper;
+			}),
+		]);
 		// on both sides, so cluster_status reports the data socket on both (see removeNodeBlastRadius)
 		for (const node of [ctx.nodeA, ctx.nodeB]) {
 			await operation(node, { operation: 'create_table', database: DB, table: TABLE, primary_key: 'id' });
@@ -154,7 +156,6 @@ suite('harper#4859: a removed node that reconnects on its own is refused', { tim
 			AbortSignal.timeout(120_000)
 		);
 		match(removal.message, /Successfully removed/);
-		// B was down, so it never received remove_node_back: it still believes it is a member
 		match(removal.message, /removal on the target node was not confirmed/);
 		equal((await hdbNodeNames(ctx.nodeA)).includes(hostnameB), false, 'A must not hold a row for B after remove_node');
 
@@ -176,7 +177,6 @@ suite('harper#4859: a removed node that reconnects on its own is refused', { tim
 			},
 			{ timeoutMs: 90_000, description: `A to refuse B's socket at the auth gate` }
 		);
-		// the refusal names the gate's own reason, so an operator can tell it from a certificate failure
 		match(rejections[0], /run add_node from this node/);
 
 		// a non-event: B keeps retrying with backoff, so give the retries time to be refused too
