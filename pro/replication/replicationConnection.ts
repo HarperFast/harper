@@ -8906,8 +8906,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						const pending = awaitingResponse.get(requestId);
 						logger.debug?.('Received completed operation request', remoteNodeName, data);
 						if (!pending) break;
+						// Read before the entry is retired: if the answer throws here, the closing socket still rejects it.
+						const refusal = data.error ? operationAnswerError(data) : undefined;
 						awaitingResponse.delete(requestId);
-						if (data.error) pending.reject(operationAnswerError(data));
+						if (refusal) pending.reject(refusal);
 						else pending.resolve(data);
 						break;
 					}

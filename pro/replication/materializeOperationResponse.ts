@@ -56,7 +56,8 @@ export async function materializeOperationResponse(response: any): Promise<any> 
 
 /**
  * `requestId` is on the operation's own result only while `encodeAnswer` runs: a copy can encode differently (hooks,
- * getters). An accessor is not put back, which would call its setter a second time.
+ * getters). An accessor is not put back, which would call its setter a second time. A restore that throws (a proxy
+ * trap) must not replace the encoded answer or the encoder's error.
  */
 export function withRequestId<T>(result: any, requestId: unknown, encodeAnswer: (answer: any) => T): T {
 	const slot = Object.getOwnPropertyDescriptor(result, 'requestId');
@@ -64,7 +65,9 @@ export function withRequestId<T>(result: any, requestId: unknown, encodeAnswer: 
 	try {
 		return encodeAnswer(result);
 	} finally {
-		if (!slot) Reflect.deleteProperty(result, 'requestId');
-		else if ('value' in slot) Reflect.set(result, 'requestId', slot.value);
+		try {
+			if (!slot) Reflect.deleteProperty(result, 'requestId');
+			else if ('value' in slot) Reflect.set(result, 'requestId', slot.value);
+		} catch {}
 	}
 }

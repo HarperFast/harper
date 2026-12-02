@@ -204,6 +204,26 @@ describe('withRequestId', () => {
 		assert.deepEqual(written, [7]);
 	});
 
+	it('returns what was encoded, or rethrows the encoder, when taking the requestId off throws', () => {
+		const trapped = () =>
+			new Proxy(
+				{ message: 'ok' },
+				{
+					deleteProperty() {
+						throw new Error('trap');
+					},
+				}
+			);
+		assert.equal(withRequestId(trapped(), 7, snapshot), '{"message":"ok","requestId":7}');
+		assert.throws(
+			() =>
+				withRequestId(trapped(), 7, () => {
+					throw new RangeError('encode');
+				}),
+			RangeError
+		);
+	});
+
 	it('returns what was encoded when the result can no longer be changed', () => {
 		const result = { message: 'ok' };
 		const seen = withRequestId(result, 7, (answer) => snapshot(Object.freeze(answer)));

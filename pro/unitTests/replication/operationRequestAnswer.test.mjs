@@ -137,7 +137,6 @@ describe('answering an OPERATION_REQUEST', function () {
 		});
 	});
 
-	// harper#4897
 	describe('the requestId', () => {
 		let realOperation, received;
 
