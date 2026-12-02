@@ -68,6 +68,7 @@ export const SHARDING_RECOVERY_CAPABILITY = 2;
 export const RESIDENCY_NOT_RESIDENT_CAPABILITY = 1;
 
 /**
+<<<<<<< main
  * Level at which a receiver acknowledges `CONFIRMATION_MARKER` with `CONFIRMATION_MARKER_ACK` once every frame sent
  * before the marker has committed: a sender counts a `replicatedConfirmation` waiter delivered by that, not by the
  * key maximum `COMMITTED_UPDATE` carries (harper-pro#1351).
@@ -81,6 +82,13 @@ export const CONFIRMATION_MARKERS_CAPABILITY = 1;
  * not used. Advertised only by a build whose transaction logs are per origin (RocksDB).
  */
 export const OWN_ORIGIN_RECOVERY_CAPABILITY = 2;
+=======
+ * Region grid (harper-pro#1343): the peer admits a re-included origin through its initial subscription pass, with the
+ * copy-bound gate and relay copy lease, so it may be chosen as the one supplier of origins it relays. A build that
+ * predates it relays as before but is never a named supplier. Advertised only with per-origin logs (RocksDB).
+ */
+export const REGION_GRID_CAPABILITY = 1;
+>>>>>>> harper-pro#1301
 
 /** Effective values for one socket: versions and levels are already `min(local, peer)`. */
 export interface ResolvedPeerCapabilities {
@@ -96,8 +104,12 @@ export interface ResolvedPeerCapabilities {
 	residencyNotResident: number;
 	residencySlots: number;
 	shardingRecovery: number;
+<<<<<<< main
 	confirmationMarkers: number;
 	ownOriginRecovery: number;
+=======
+	regionGrid: number;
+>>>>>>> harper-pro#1301
 }
 
 /** Coerces, because the comparison it replaces did: see the kind table in DESIGN.md. */
@@ -151,8 +163,12 @@ export function resolvePeerCapabilities(
 		residencyNotResident: resolveLevel(bag?.residencyNotResident, RESIDENCY_NOT_RESIDENT_CAPABILITY, 0),
 		residencySlots: resolveLevel(bag?.residencySlots, RESIDENCY_SLOTS_CAPABILITY, 0),
 		shardingRecovery: resolveLevel(bag?.shardingRecovery, SHARDING_RECOVERY_CAPABILITY, 0),
+<<<<<<< main
 		confirmationMarkers: resolveLevel(bag?.confirmationMarkers, CONFIRMATION_MARKERS_CAPABILITY, 0),
 		ownOriginRecovery: resolveLevel(bag?.ownOriginRecovery, OWN_ORIGIN_RECOVERY_CAPABILITY, 0),
+=======
+		regionGrid: resolveLevel(bag?.regionGrid, REGION_GRID_CAPABILITY, 0),
+>>>>>>> harper-pro#1301
 	});
 }
 
@@ -187,6 +203,10 @@ export function peerSupportsOwnOriginRecovery(resolved: ResolvedPeerCapabilities
 /** The only reader of the `recordLocks` level: the send gate and the participant set both go through here. */
 export function peerSupportsRecordLocks(resolved: ResolvedPeerCapabilities): boolean {
 	return resolved.recordLocks === RECORD_LOCKS_CAPABILITY;
+}
+
+export function peerSupportsRegionGrid(resolved: ResolvedPeerCapabilities): boolean {
+	return resolved.regionGrid >= REGION_GRID_CAPABILITY && resolved.originCursors >= ORIGIN_CURSORS_CAPABILITY;
 }
 
 export function peerSupportsOriginCursors(resolved: ResolvedPeerCapabilities): boolean {
@@ -243,8 +263,12 @@ export function buildLocalCapabilities(
 		residencyNotResident: RESIDENCY_NOT_RESIDENT_CAPABILITY,
 		residencySlots: RESIDENCY_SLOTS_CAPABILITY,
 		shardingRecovery: perOriginLogs ? SHARDING_RECOVERY_CAPABILITY : 0,
+<<<<<<< main
 		confirmationMarkers: CONFIRMATION_MARKERS_CAPABILITY,
 		ownOriginRecovery: perOriginLogs ? OWN_ORIGIN_RECOVERY_CAPABILITY : 0,
+=======
+		regionGrid: perOriginLogs ? REGION_GRID_CAPABILITY : 0,
+>>>>>>> harper-pro#1301
 	});
 }
 
@@ -264,8 +288,12 @@ export function samePeerCapabilities(a: ResolvedPeerCapabilities | undefined, b:
 		a.residencyNotResident === b.residencyNotResident &&
 		a.residencySlots === b.residencySlots &&
 		a.shardingRecovery === b.shardingRecovery &&
+<<<<<<< main
 		a.confirmationMarkers === b.confirmationMarkers &&
 		a.ownOriginRecovery === b.ownOriginRecovery
+=======
+		a.regionGrid === b.regionGrid
+>>>>>>> harper-pro#1301
 	);
 }
 

@@ -374,6 +374,44 @@ Update a subscription with `update_node`:
 }
 ```
 
+## Region Topology
+
+<VersionBadge version="v5.5.0" />
+
+By default every node subscribes to every other node, so a write crosses region boundaries once per remote node. Labeling each node with its region arranges the cluster as a grid of regions and columns instead:
+
+```yaml
+replication:
+  region: us-east
+```
+
+- **Columns.** Within a region, nodes are ranked by name; a node's rank is its lane. Nodes that also set `replication.shard` are ranked within their shard. A node's column is its shard and lane, so the first-named node of each region shares a column, the second-named another, and so on.
+- **Links.** A node subscribes to every node in its own region, and in each other region to the node in its own column. So a write crosses into each other region once, to the writer's column there, and that node passes it on to the rest of its region: every node is at most one relay away from the writer. Gossip discovery does not add other cross-region links.
+- **Regions of different sizes.** A region with no node in some column has one of its nodes carry it: with `m` nodes, the node in lane `c mod m` (in column order) also receives column `c`. A region smaller than the others therefore has nodes that receive several columns. The larger region receives each of the smaller region's nodes only through that node's own column.
+- **One supplier per origin.** Each node takes the writes of an origin it does not subscribe to from one node of its own region, the one that receives that origin's column, and asks every other peer to leave them out. So with everything up, each node receives each write once.
+- **Losing a node.** When the node that receives a column goes down, the lowest-named remaining node of its region subscribes directly to that column's origins after 3 seconds, and the region's other nodes take them from it, resuming each origin from where it left off. An origin the lost node had relayed nothing from, on a link less than about 30 seconds old, has no such position yet and is taken by a base copy. A node that sees no other node of its region subscribes to the origin itself. When the lost node has been back for 10 seconds, the region returns to it and the temporary links close. A switch can resend up to the last 60 seconds of the origin's writes, the same overlap a reconnecting node uses: a transaction from that origin that commits more than 60 seconds after it started, during the switch, can be missed.
+- **Losing a link or an origin.** A node that loses its link to an origin in another region opens a link to one of that origin's region-mates after 3 seconds and takes the origin's writes from it, until its own link returns. Every node tries the region-mates in the same order and uses the first it can reach. So a cut link between two nodes does not hold its region back, and writes an origin made just before it was lost reach the other regions if that region-mate holds them. A write that reached only the origin's other region-mates stays on them until the origin returns, since region-mates do not pass each other the writes of an origin they all receive directly. This link carries no base copy, so a region-mate that holds the origin's rows only from a base copy newer than where this node resumes the origin refuses it, and the next region-mate is tried after 10 seconds. That happens when the origin is lost within about 30 seconds of the region-mate's own base copy, such as when it joined. Nothing moves a lost origin's resume point forward, so the refusal lasts until the origin returns, and if every region-mate refuses, the origin's last writes wait for it. An origin that is alone in its region has no region-mate to ask: its last writes wait for it to return.
+- **Base copies.** While a node applies a [base copy](#when-a-peer-forces-a-base-copy) of a database other than `system`, it keeps sending its own writes but relays no other node's until the copy completes: the copy writes rows without transaction-log entries, which a relayed stream would skip. The nodes that take writes through it wait. If the copy is interrupted, by a disconnect or a restart, the node takes a new copy from that source when it reconnects, and relaying stays held back until a copy from it completes. A node keeps its link to a source until a copy from it completes, even one the topology no longer calls for, such as a joining node's link to the node it joined through when the two share neither a region nor a column. If the source is removed or stays unreachable, relaying is held back for at most 30 minutes, after which the node logs an error and relays again. Up to eight copies into one database can run at once on a node; a ninth is closed and retried.
+- **Joining.** A node that joins takes a base copy, and each node that subscribes to it takes one from it. Into a quiet cluster that is all. Under writes, a node of the joiner's region can receive a write in that copy before it arrives by replication; a node that takes writes through it and has not received that write yet is then sent a base copy as well.
+- A route in `replication.routes` that sets `replicates`, `sendsTo`, `receivesFrom` or `subscriptions` keeps its link whatever the topology says. A plain route is a seed for discovery.
+
+For example, three regions of three nodes hold 18 links (9 across regions) instead of the full mesh's 36 (27), and each write crosses regions twice instead of six times.
+
+Region topology turns on only when every node in `hdb_nodes` has a region and full (non-directional) replication, and the cluster has at least two regions, so it waits until the last node of a rolling upgrade is labeled. Until then, and whenever a node without a region joins, the cluster stays on the full mesh. A link that becomes direct again (for example, when the topology turns off or a lane moves) resumes from the position of the node that supplied that origin before. It also stays off for:
+
+- nodes on LMDB, which do not publish their region, since switching suppliers needs per-origin transaction logs;
+- databases with sharding or residency, which keep direct links;
+- clusters using [directional routes](#controlling-replication-flow).
+
+Notes:
+
+- Lanes follow node names. Adding or removing a node moves the lanes of the nodes named after it in its region, and their cross-region links move with them. Give a new node a name that sorts last in its region to leave the existing links in place.
+- Every node relays the column it receives, so every node must replicate every database that crosses regions.
+- A write confirmed with `replicatedConfirmation` or `X-Replicate-To: ...;confirm=N` is acknowledged only by the nodes that subscribe to the writer: its own region's nodes, plus one node in each other region. A larger count is refused before the write commits.
+- Writes a node made just before it went down may have reached its own region and not yet the others. After 3 seconds the other regions fetch them from one of its region-mates (see Losing a link or an origin), and receive the ones that region-mate holds. A write that reached only its other region-mates waits for the node to return, as do all of them when it is alone in its region, or when none of its region-mates can be reached or each refuses the link (see Losing a link or an origin).
+- Client subscription checkpoints need a certified floor for every origin, which a node receiving an origin only through a relay does not hold, so they are not issued on such nodes.
+- `region` shapes traffic only. It is not a security boundary: a node with valid cluster credentials can still subscribe to any peer that authorizes it.
+
 ## Monitoring Replication
 
 <VersionBadge version="v4.5.0" /> (cluster status timing statistics)
@@ -419,9 +457,13 @@ From v5.3.6, a peer records how far each prune of its transaction logs reached. 
 
 <VersionBadge version="v5.4.0" /> A peer never forces a base copy on a node that owns [sharding](./residency.md) slots the peer is not a complete co-owner of, because that node would refuse it. The peer replays what its transaction logs still hold from the node's position instead, and logs a warning once per database, node and reason, ending `so replay continues from <position>, and writes from this node it has not received may be missing there.` Whatever the peer purged before that node received it stays missing there, including rows of tables in that database that are not sharded.
 
+<<<<<<< main
 <VersionBadge version="v5.4.1" /> A peer upgraded in place from v4 on LMDB starts recording its prunes when it first runs v5.3.6 or later, so a v4 node's position from before that upgrade looks purged. A v4 node cannot take a verified copy of a table without a numeric update timestamp, including the system tables. So when the peer's retained transaction log still reaches back to that position, and the position is newer than `logging.auditRetention`, the peer replays from it instead of forcing a copy. It logs a warning once per database and node, ending `the retained log reaches back to that start and the peer cannot take an unverified copy, so replay continues from there.` A v4 node whose position falls outside retention, for example on a database with no writes after the upgrade, still gets the copy. The replay cannot see entries removed for one table only, by a v4 `deleteHistory` or by [`delete_audit_logs_before`](../database/transaction.md#delete_audit_logs_before), above that position: those changes stay missing on the v4 node.
 
 A copy that keeps failing is reported as [`stuckCopy`](./clustering.md#stuck-copies) in `cluster_status`, and its reconnects are held back instead of retried indefinitely.
+=======
+A copy that keeps failing is reported as [`stuckCopy`](./clustering.md#stuck-copies) in `cluster_status`, and its reconnects are held back instead of retried indefinitely. While a node applies a base copy of a database other than `system` on RocksDB, it withholds relaying other origins' entries until the copy settles and closes any outbound copy walk of that database that overlapped the inbound copy (`A base copy into this node began during this copy`), whether or not region topology is enabled.
+>>>>>>> harper-pro#1301
 
 ### Rows From Unnamed Origins
 
