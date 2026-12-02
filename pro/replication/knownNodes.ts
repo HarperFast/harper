@@ -332,7 +332,8 @@ export function isValidNodeRecord(record: unknown): boolean {
  * name]` — never reads. Not the proximate trigger here, tracked separately.)
  *
  * Returns a valid node record, or `undefined` when the hostname is genuinely unknown (not range-
- * visible and no route). `isValidNodeRecord` is retained as defense-in-depth at the call sites.
+ * visible and no route) or its row is a `remove_node` tombstone (harper#4859). `isValidNodeRecord`
+ * is retained as defense-in-depth at the call sites.
  */
 export function readNodeForAuth(name: string, routeRecord?: any): any {
 	return resolveNodeForAuth(getHDBNodeTable().primaryStore, name, routeRecord);
@@ -344,21 +345,16 @@ export function readNodeForAuth(name: string, routeRecord?: any): any {
  * for the full root-cause rationale (harper-pro#352).
  */
 export function resolveNodeForAuth(store: any, name: string, routeRecord?: any): any {
-	let record: any;
-	try {
-		// Synchronous point read. RocksDB get() is a MaybePromise (a Promise on a block-cache miss);
-		// an un-awaited get() would return a pending Promise that isValidNodeRecord rejects, stranding
-		// the peer. getSync forces the inline read. See selfNodeReplicates.
-		record = store.getSync(name);
-	} catch {
-		// Defensive: a read error here falls through to the range-visibility check rather than
-		// treating the peer as unknown.
-		record = undefined;
-	}
+	const { outcome, record } = probeNodeRow(store, name);
 	if (isValidNodeRecord(record)) return record;
 	// A static-route record (from replication.routes config) is already a valid descriptor and
 	// carries fields the reconstructed minimal record cannot (e.g. revoked_certificates) — prefer it.
 	if (isValidNodeRecord(routeRecord)) return routeRecord;
+	// A remove_node delete leaves a tombstone whose key stays range-visible, so the reconstruction
+	// below would re-authorize the removed peer by its certificate name (harper#4859). The clean null
+	// the probe reads as `deleted` is the revocation; only a present-but-undecodable row may fall
+	// through to the key.
+	if (outcome === 'deleted') return undefined;
 	// The point lookup yielded no valid record. If the key is RANGE-VISIBLE (the scan path reliably
 	// lists v5-era rows even while the point decode transiently misreads — harper-pro#352), this is
 	// a known peer: reconstruct its identity from the key so a cryptographically-validated peer is

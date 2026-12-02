@@ -72,14 +72,38 @@ describe('resolveNodeForAuth', () => {
 		expect(resolveNodeForAuth(store, 'ipnode4')).to.deep.equal({ name: 'ipnode4' });
 	});
 
-	it('reconstructs { name } when the row is present but decodes to null', () => {
+	it('refuses a remove_node tombstone: a clean-null point read whose key is still range-visible (harper#4859)', () => {
+		// A delete leaves a null-record row, so the scan path keeps listing the key. Reconstructing
+		// { name } here is what let a removed node re-authorize itself by its certificate name.
 		const store = fakeStore({ data: { ipnode4: null }, present: new Set(['ipnode4']) });
-		expect(resolveNodeForAuth(store, 'ipnode4')).to.deep.equal({ name: 'ipnode4' });
+		expect([...store.getKeys({ start: 'ipnode4', limit: 1 })]).to.deep.equal(['ipnode4']);
+		expect(resolveNodeForAuth(store, 'ipnode4')).to.equal(undefined);
+	});
+
+	it('refuses a tombstone even when the point lookup (doesExist) still claims presence', () => {
+		const store = fakeStore({
+			data: { ipnode4: null },
+			present: new Set(['ipnode4']),
+			rangeKeys: new Set(['ipnode4']),
+		});
+		expect(store.doesExist('ipnode4')).to.equal(true);
+		expect(resolveNodeForAuth(store, 'ipnode4')).to.equal(undefined);
+	});
+
+	it('a static route still authorizes a peer whose row is a tombstone (config is operator authorization)', () => {
+		const store = fakeStore({ data: { ipnode4: null }, present: new Set(['ipnode4']) });
+		const route = { name: 'ipnode4', url: 'wss://ipnode4:9933' };
+		expect(resolveNodeForAuth(store, 'ipnode4', route)).to.equal(route);
 	});
 
 	it('reconstructs { name } when get() throws (missing shared structure) but the row exists', () => {
 		const store = fakeStore({ present: new Set(['ipnode4']), throwOnGet: new Set(['ipnode4']) });
 		expect(resolveNodeForAuth(store, 'ipnode4')).to.deep.equal({ name: 'ipnode4' });
+	});
+
+	it('does not reconstruct from a throwing point read when the key is not range-visible', () => {
+		const store = fakeStore({ present: new Set(), throwOnGet: new Set(['ipnode4']) });
+		expect(resolveNodeForAuth(store, 'ipnode4')).to.equal(undefined);
 	});
 
 	it('reconstructs { name } when range-visible even though the point lookup (doesExist) is falsy', () => {
@@ -171,6 +195,7 @@ describe('resolveNodeForAuth against a real lmdb shared-structure store (harper-
 	let lmdbDir;
 	let undecodableStore; // structures table absent -> get() throws (the late-flipped-node condition)
 	let emptyStore; // genuinely empty store -> unknown hostname must stay unknown
+	let tombstoneStore; // a removed node's row: null value, key still listed by the scan path
 
 	before(async () => {
 		const { open } = await import('lmdb');
@@ -205,11 +230,19 @@ describe('resolveNodeForAuth against a real lmdb shared-structure store (harper-
 		undecodableStore = open({ path: path.join(lmdbDir, 'hdb_nodes'), encoding: 'msgpack' });
 
 		emptyStore = open({ path: path.join(lmdbDir, 'empty'), encoding: 'msgpack' });
+
+		// Phase 3 — the shape remove_node leaves behind: Table.delete writes the row as a null value
+		// (keeping its version for replication) rather than removing the key, so the scan path still
+		// lists it while the point read returns a clean null.
+		tombstoneStore = open({ path: path.join(lmdbDir, 'tombstone'), encoding: 'msgpack' });
+		await tombstoneStore.put('ipnode4', { name: 'ipnode4', url: 'wss://ipnode4:9933', replicates: true });
+		await tombstoneStore.put('ipnode4', null);
 	});
 
 	after(async () => {
 		await undecodableStore?.close();
 		await emptyStore?.close();
+		await tombstoneStore?.close();
 		if (lmdbDir) fs.rmSync(lmdbDir, { recursive: true, force: true });
 	});
 
@@ -236,6 +269,16 @@ describe('resolveNodeForAuth against a real lmdb shared-structure store (harper-
 	// fix recovers undecodable *known* peers, it does not authorize unknown hostnames.
 	it('a genuinely unknown hostname still resolves to undefined (credentials required)', () => {
 		const resolved = resolveNodeForAuth(emptyStore, 'stranger');
+		expect(resolved).to.equal(undefined);
+		expect(isValidNodeRecord(resolved)).to.equal(false);
+	});
+
+	// harper#4859: the removed node's key is still range-visible — the exact trigger of the #352
+	// reconstruction — but its point read is a clean null, which is the revocation, not a misread.
+	it('a remove_node tombstone is range-visible yet resolves to undefined (removed peer refused)', () => {
+		expect([...tombstoneStore.getKeys({ start: 'ipnode4', limit: 1 })]).to.deep.equal(['ipnode4']);
+		expect(tombstoneStore.get('ipnode4')).to.equal(null);
+		const resolved = resolveNodeForAuth(tombstoneStore, 'ipnode4');
 		expect(resolved).to.equal(undefined);
 		expect(isValidNodeRecord(resolved)).to.equal(false);
 	});
