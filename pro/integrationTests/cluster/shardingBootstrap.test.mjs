@@ -30,6 +30,7 @@ suite('Native sharding bootstrap', { timeout: 600_000 }, (ctx) => {
 	const retiredNodes = [];
 	let retiredOriginStopped = false;
 	let startsSinceRetiredStop = 0;
+	let excusedRetiredKey;
 	let lastStatuses;
 	const start = (context, i, env) => {
 		if (retiredOriginStopped) startsSinceRetiredStop++;
@@ -155,9 +156,11 @@ suite('Native sharding bootstrap', { timeout: 600_000 }, (ctx) => {
 					longest[kind].count <= 3,
 					`node ${i} logged one entry ${longest[kind].count} times; a first delivery carrying copies logs at most a few, a re-log loop thousands: ${JSON.stringify(longest[kind])}`
 				);
+			assert.ok(Array.isArray(longest.retiredOver), JSON.stringify(longest));
+			excusedRetiredKey ??= longest.retiredOver[0];
 			assert.ok(
-				longest.retiredOver <= 1,
-				`node ${i} re-logged ${longest.retiredOver} of the removed origin's patches of node 0's membership more than 3 times; harper#5140 accounts for one: ${JSON.stringify(longest)}`
+				longest.retiredOver.every((key) => key === excusedRetiredKey),
+				`node ${i} re-logged a removed-origin patch of node 0's membership other than ${excusedRetiredKey} more than 3 times; harper#5140 accounts for one entry: ${JSON.stringify(longest)}`
 			);
 			assert.ok(
 				longest.retired.count <= retiredLimit,
@@ -247,7 +250,7 @@ export class BootstrapEcho extends Resource {
     if (kind === 'retired' && count > 3) retiredOver.add(key);
    }
   }
-  return { ...longest, retiredOver: retiredOver.size };
+  return { ...longest, retiredOver: [...retiredOver] };
  }
 }
 export class BootstrapLocal extends Resource {
