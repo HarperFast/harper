@@ -524,38 +524,53 @@ if (args[0] === 'view') {
 
 	describe('release-image-tags.sh', function () {
 		const image = 'harperfast/harper-pro';
-		// docker answers inspect from DOCKER_EXISTING ("ref=index ..."), then from what create has written.
+		// A registry in two files. `create` composes an index from its sources ({"of":[...]}, a tag source standing for
+		// that tag's index) and, unless --dry-run, stores it under each -t; `inspect --raw` answers from DOCKER_EXISTING
+		// ("ref=index ...") first.
 		beforeEach(() => {
-			const created = join(dir, 'created');
-			writeFileSync(created, '');
+			const store = join(dir, 'store');
+			writeFileSync(store, '');
 			stub(
 				'docker',
 				`#!/bin/bash
 echo "$*" >> "${join(dir, 'docker.log')}"
-ref=\${@: -1}
-if [ "$3" = inspect ]; then
+lookup() {
 	for entry in $DOCKER_EXISTING; do
-		if [ "\${entry%%=*}" = "$ref" ]; then echo "\${entry#*=}"; exit 0; fi
+		if [ "\${entry%%=*}" = "$1" ]; then echo "\${entry#*=}"; return 0; fi
 	done
-	if grep -qxF "$ref" "${created}"; then echo created; exit 0; fi
+	grep -m1 "^$1 " "${store}" | cut -d' ' -f2-
+}
+if [ "$3" = inspect ]; then
+	ref=\${@: -1}
+	found=$(lookup "$ref")
+	if [ -n "$found" ]; then echo "$found"; exit 0; fi
 	if [ -n "$DOCKER_ERROR" ]; then echo "ERROR: $DOCKER_ERROR"; exit 1; fi
 	echo "ERROR: docker.io/$ref: not found"; exit 1
 fi
 if [ "$3" = create ]; then
+	shift 3
+	tags=() sources=() dry=false
 	while [ $# -gt 0 ]; do
-		if [ "$1" = -t ]; then echo "$2" >> "${created}"; shift; fi
+		case "$1" in
+			-t) tags+=("$2"); shift ;;
+			--dry-run) dry=true ;;
+			*) sources+=("$1") ;;
+		esac
 		shift
 	done
+	index=$(printf '%s\n' "\${sources[@]}" | jq -R . | jq -s -c '{of: .}')
+	if [ "$dry" = true ]; then echo "$index"; exit 0; fi
+	for tag in "\${tags[@]}"; do echo "$tag $index" >> "${store}"; done
 fi
 `
 			);
 			mkdirSync(join(dir, 'digests'));
 		});
-		// The tag and source arguments of each create, without the image name.
+		// The tag and source arguments of each pushing create, without the image name.
 		const creates = () =>
 			readFileSync(join(dir, 'docker.log'), 'utf8')
 				.split('\n')
-				.filter((line) => line.includes(' create '))
+				.filter((line) => line.includes(' create ') && !line.includes('--dry-run'))
 				.map((line) =>
 					line.replace('buildx imagetools create ', '').replaceAll(`${image}:`, '').replaceAll(`${image}@`, '@')
 				);
@@ -564,6 +579,7 @@ fi
 				env: { LATEST: `${latest}`, MAJOR: `${major}`, MINOR: `${minor}`, ...env },
 			});
 		const defaultNode = 'suffix=-node26,plain=true,latest=false,platforms=2';
+		const indexOf = (...digests) => JSON.stringify({ of: digests.map((digest) => `${image}@sha256:${digest}`) });
 
 		it('tags this run’s digests when the version is new, requiring every platform', () => {
 			writeFileSync(join(dir, 'digests', 'aaa'), '');
@@ -597,29 +613,28 @@ fi
 			assert.deepStrictEqual(creates(), ['-t 5.5.0-pc -t 5.5-pc -t sha-abcdef0-pc @sha256:aaa']);
 		});
 
-		it('never moves an existing version tag: re-points the others at it and ignores this run’s digests', () => {
-			writeFileSync(join(dir, 'digests', 'rebuilt'), '');
-			const result = tag('suffix=,plain=false,latest=false,platforms=2', {
-				env: { DOCKER_EXISTING: `${image}:5.5.0=index-a` },
-			});
+		it('on a re-run, finds its own index under the version tag and finishes the other tags', () => {
+			writeFileSync(join(dir, 'digests', 'aaa'), '');
+			writeFileSync(join(dir, 'digests', 'bbb'), '');
+			const result = tag(defaultNode, { env: { DOCKER_EXISTING: `${image}:5.5.0-node26=${indexOf('aaa', 'bbb')}` } });
 			assert.strictEqual(result.status, 0, result.stderr);
-			assert.deepStrictEqual(creates(), ['-t 5.5 -t 5 -t latest -t sha-abcdef0 5.5.0']);
+			assert.strictEqual(creates().length, 1);
 		});
 
-		it('treats every exact tag of a default-Node variant as immutable, and stops when two disagree', () => {
-			const partial = tag(defaultNode, { env: { DOCKER_EXISTING: `${image}:5.5.0=index-a` } });
-			assert.strictEqual(partial.status, 0, partial.stderr);
-			assert.deepStrictEqual(creates(), [
-				'-t 5.5.0-node26 -t 5.5-node26 -t 5-node26 -t sha-abcdef0-node26 -t 5.5 -t 5 -t latest -t sha-abcdef0 5.5.0',
-			]);
-			const split = tag(defaultNode, {
-				env: { DOCKER_EXISTING: `${image}:5.5.0-node26=index-a ${image}:5.5.0=index-b` },
-			});
-			assert.strictEqual(split.status, 1);
-			assert.match(split.stderr, /5\.5\.0-node26 and harperfast\/harper-pro:5\.5\.0 already name different images/);
+		it('refuses a variant whose version tag already names another image, writing nothing', () => {
+			writeFileSync(join(dir, 'digests', 'rebuilt'), '');
+			writeFileSync(join(dir, 'digests', 'bbb'), '');
+			for (const existing of [`5.5.0-node26=${indexOf('aaa', 'bbb')}`, `5.5.0=${indexOf('aaa', 'bbb')}`]) {
+				const result = tag(defaultNode, { env: { DOCKER_EXISTING: `${image}:${existing}` } });
+				assert.strictEqual(result.status, 1);
+				assert.match(result.stderr, /already names another image than this run's checked digests; refusing/);
+			}
+			assert.deepStrictEqual(creates(), []);
 		});
 
 		it('stops when it cannot tell whether the version exists', () => {
+			writeFileSync(join(dir, 'digests', 'aaa'), '');
+			writeFileSync(join(dir, 'digests', 'bbb'), '');
 			const result = tag(defaultNode, { env: { DOCKER_ERROR: 'unauthorized: authentication required' } });
 			assert.strictEqual(result.status, 1);
 			assert.match(result.stderr, /could not tell whether harperfast\/harper-pro:5\.5\.0-node26 exists/);
@@ -728,47 +743,13 @@ fi
 			}
 		});
 
-		it('tags images only after harper’s npm tag is set, since floating image tags follow it', () => {
+		it('tags images only once all of npm is done, since floating image tags follow the npm dist-tag', () => {
 			assert.ok(jobs['npm-tags'].needs.includes('npm'));
-			assert.match(jobs['npm-tags'].if, /needs\.npm\.outputs\.harper == 'true'/);
+			assert.match(jobs['npm-tags'].if, /needs\.npm\.result == 'success'/);
 			for (const tagger of ['core-image-tags', 'pro-image-tags']) {
 				assert.ok(jobs[tagger].needs.includes('npm-tags'), tagger);
-				assert.match(jobs[tagger].if, /needs\.npm-tags\.outputs\.harper != ''/, tagger);
+				assert.match(jobs[tagger].if, /needs\.npm-tags\.result == 'success'/, tagger);
 			}
-			assert.strictEqual(jobs['npm-tags'].outputs.harper, '${{ steps.harper.outputs.tag }}');
-			assert.strictEqual(jobs['npm-tags'].steps.find((step) => step.id === 'harper').if, undefined);
-		});
-
-		it('lets harper’s tags and images go ahead when a later npm name fails, and promotes only what was published', () => {
-			const work = join(dir, 'work');
-			mkdirSync(join(work, '.github/scripts'), { recursive: true });
-			// Publishing fails for @harperfast/harper-pro only.
-			writeFileSync(
-				join(work, '.github/scripts/release-npm.sh'),
-				'#!/bin/bash\n[[ "$2" != @harperfast/harper-pro ]]\n'
-			);
-			chmodSync(join(work, '.github/scripts/release-npm.sh'), 0o755);
-			const published = {};
-			for (const id of ['harper', 'alias', 'pro']) {
-				const step = jobs.npm.steps.find((candidate) => candidate.id === id);
-				const output = join(dir, `published-${id}`);
-				writeFileSync(output, '');
-				const result = spawnSync('bash', ['-e', '-c', step.run], {
-					cwd: work,
-					env: { ...process.env, GITHUB_OUTPUT: output, VERSION: '5.5.0' },
-					encoding: 'utf8',
-				});
-				published[id] = result.status === 0 && readFileSync(output, 'utf8') === 'published=true\n';
-			}
-			assert.deepStrictEqual(published, { harper: true, alias: true, pro: false });
-			for (const id of ['harper', 'alias', 'pro']) {
-				assert.strictEqual(jobs.npm.outputs[id], `\${{ steps.${id}.outputs.published }}`, id);
-			}
-			assert.match(
-				jobs['npm-tags'].steps.find((step) => step.id === 'alias').if,
-				/needs\.npm\.outputs\.alias == 'true'/
-			);
-			assert.match(jobs['npm-tags'].steps.find((step) => step.id === 'pro').if, /needs\.npm\.outputs\.pro == 'true'/);
 		});
 
 		it('moves floating tags one release at a time, without holding up builds or each other’s repositories', () => {
@@ -938,7 +919,7 @@ fi
 			assert.match(draft.lines[0], /waiting for review/);
 		});
 
-		it('leaves a complete draft as it is, and replaces an incomplete one whole', () => {
+		it('leaves a complete draft as it is, and never patches an incomplete one', () => {
 			const step = jobs.draft.steps.find((candidate) => candidate.run);
 			const packages = join(dir, 'release/release-packages');
 			mkdirSync(packages, { recursive: true });
@@ -947,26 +928,18 @@ fi
 			}
 			writeFileSync(join(dir, 'release/release-notes.md'), '');
 			// gh applies --jq to GH_RELEASE_JSON, the release as the API returns it.
-			// After GH_PUBLISHED_AFTER isDraft reads, the release reads as published.
 			stub(
 				'gh',
 				`#!/bin/bash
 echo "$*" >> "${join(dir, 'gh.log')}"
-json=$GH_RELEASE_JSON
-if [[ "$*" == *isDraft* ]]; then
-	reads=$(( $(cat "${join(dir, 'reads')}" 2> /dev/null || echo 0) + 1 ))
-	echo "$reads" > "${join(dir, 'reads')}"
-	if [[ -n "$GH_PUBLISHED_AFTER" && $reads -gt $GH_PUBLISHED_AFTER ]]; then json=$(jq -c '.isDraft = false' <<< "$json"); fi
-fi
 while [ $# -gt 0 ]; do
-	if [ "$1" = --jq ]; then jq -r "$2" <<< "$json"; fi
+	if [ "$1" = --jq ]; then jq -r "$2" <<< "$GH_RELEASE_JSON"; fi
 	shift
 done
 `
 			);
-			const draft = (assets, isDraft = true, publishedAfter = '') => {
+			const draft = (assets, isDraft = true) => {
 				rmSync(join(dir, 'gh.log'), { force: true });
-				rmSync(join(dir, 'reads'), { force: true });
 				const output = join(dir, 'output');
 				writeFileSync(output, '');
 				const result = spawnSync('bash', ['-e', '-c', step.run], {
@@ -978,7 +951,6 @@ done
 						GITHUB_OUTPUT: output,
 						TAG: 'v5.5.0',
 						PRERELEASE: 'false',
-						GH_PUBLISHED_AFTER: publishedAfter,
 						GH_RELEASE_JSON: JSON.stringify({
 							isDraft,
 							assets: assets.map(([name, state = 'uploaded']) => ({ name, state })),
@@ -986,28 +958,40 @@ done
 					},
 					encoding: 'utf8',
 				});
-				assert.strictEqual(result.status, 0, result.stderr);
-				return { calls: readFileSync(join(dir, 'gh.log'), 'utf8'), output: readFileSync(output, 'utf8') };
+				return {
+					status: result.status,
+					stdout: result.stdout,
+					stderr: result.stderr,
+					calls: readFileSync(join(dir, 'gh.log'), 'utf8'),
+					output: readFileSync(output, 'utf8'),
+				};
 			};
+			const writes = /^release (upload|create|edit|delete)/m;
 			const complete = [['harper-5.5.0.tgz'], ['harperfast-harper-5.5.0.tgz'], ['release-manifest.json']];
 			const kept = draft(complete);
-			assert.doesNotMatch(kept.calls, /^release upload/m);
+			assert.strictEqual(kept.status, 0, kept.stderr);
+			assert.doesNotMatch(kept.calls, writes);
 			assert.strictEqual(kept.output, 'state=draft\n');
-			assert.doesNotMatch(draft([['sbom.json'], ...complete]).calls, /^release upload/m);
-			const replace =
-				/^release upload v5\.5\.0 --clobber release\/release-packages\/harper-5\.5\.0\.tgz release\/release-packages\/harperfast-harper-5\.5\.0\.tgz release\/release-packages\/release-manifest\.json$/m;
-			assert.match(draft([['harper-5.5.0.tgz']]).calls, replace);
+			assert.strictEqual(draft([['sbom.json'], ...complete]).status, 0);
 			// An upload that never finished is listed with its name but holds no bytes.
-			assert.match(
-				draft([['harper-5.5.0.tgz'], ['harperfast-harper-5.5.0.tgz', 'starter'], ['release-manifest.json']]).calls,
-				replace
-			);
-			// Published between the first look and the repair: its assets are left alone.
-			const raced = draft([['harper-5.5.0.tgz']], true, '1');
-			assert.doesNotMatch(raced.calls, /^release upload/m);
-			assert.strictEqual(raced.output, 'state=published\n');
+			for (const [incomplete, lacking] of [
+				[[['harper-5.5.0.tgz']], 'harperfast-harper-5.5.0.tgz, release-manifest.json'],
+				[
+					[['harper-5.5.0.tgz'], ['harperfast-harper-5.5.0.tgz', 'starter'], ['release-manifest.json']],
+					'harperfast-harper-5.5.0.tgz',
+				],
+			]) {
+				const result = draft(incomplete);
+				assert.strictEqual(result.status, 1);
+				assert.ok(
+					result.stdout.includes(`::error::the v5.5.0 draft lacks ${lacking}; delete the draft, then re-run this job`),
+					result.stdout
+				);
+				assert.doesNotMatch(result.calls, writes);
+			}
 			const published = draft(complete, false);
-			assert.doesNotMatch(published.calls, /^release (upload|create)/m);
+			assert.strictEqual(published.status, 0, published.stderr);
+			assert.doesNotMatch(published.calls, writes);
 			assert.strictEqual(published.output, 'state=published\n');
 		});
 
