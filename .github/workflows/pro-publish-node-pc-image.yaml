@@ -1,15 +1,15 @@
 name: Pro Publish Node Pointer-Compression Base Image
-# check-node-pc-image-drift matches in-flight runs per Node major on this title.
+# pro-check-node-pc-image-drift.yaml matches in-flight runs per Node major on this title.
 run-name: Publish node-pointer-compression:${{ inputs.node-version }}
 
 # Builds Node.js from source with V8 pointer compression enabled (plus a
 # uWebSockets.js addon rebuilt against that ABI) and publishes it as
 # harperfast/node-pointer-compression:<major> (plus the exact version tag).
-# The main Docker publish workflow layers Harper Pro on top of it via the
-# RUN_IMAGE build arg. Compiling Node takes 1-2+ hours per arch on hosted
+# release.yaml's pc image layers Harper Pro on top of it via the RUN_IMAGE
+# build arg. Compiling Node takes 1-2+ hours per arch on hosted
 # runners, so this is dispatch-only — re-run it when the Node version, the
 # uWebSockets.js pin, or the @datadog/pprof version bumps; regular releases just
-# pull the published base. The check-node-pc-image-drift workflow dispatches
+# pull the published base. pro-check-node-pc-image-drift.yaml dispatches
 # this automatically (daily) when any of those inputs drift from the repo pins
 # or a new patch of the pinned Node major is released.
 
@@ -110,6 +110,7 @@ jobs:
       - name: Create manifest list and push
         working-directory: /tmp/digests
         run: |
+          # shellcheck disable=SC2046 # one argument per digest file
           docker buildx imagetools create \
             -t harperfast/node-pointer-compression:${{ inputs.node-version }} \
             $(printf 'harperfast/node-pointer-compression@sha256:%s ' *)
@@ -121,7 +122,7 @@ jobs:
           # a tag the daily drift check probes for; missing tag => an input changed.
           sig=$(pro/build-tools/pc-image-signature.sh "$exact" "${{ inputs.uws-source-commit }}" "${{ inputs.pprof-version }}")
           docker buildx imagetools create \
-            -t harperfast/node-pointer-compression:$exact \
-            -t harperfast/node-pointer-compression:sig-$sig \
+            -t "harperfast/node-pointer-compression:$exact" \
+            -t "harperfast/node-pointer-compression:sig-$sig" \
             harperfast/node-pointer-compression:${{ inputs.node-version }}
           docker buildx imagetools inspect harperfast/node-pointer-compression:${{ inputs.node-version }}

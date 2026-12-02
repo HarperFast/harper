@@ -1,5 +1,14 @@
 import assert from 'node:assert';
-import { PRO_DEFAULT_CONFIG, PRO_ENTRY, proLock, proManifest } from '../../build-tools/proPackage.mts';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import {
+	PRO_DEFAULT_CONFIG,
+	PRO_ENTRY,
+	packageContractProblems,
+	proLock,
+	proManifest,
+} from '../../build-tools/proPackage.mts';
 
 describe('pro package manifest', () => {
 	const root = {
@@ -16,7 +25,7 @@ describe('pro package manifest', () => {
 	};
 	const template = {
 		name: '@harperfast/harper-pro',
-		version: '1.0.0',
+		productName: 'Harper Pro',
 		main: 'dist/bin/harper.js',
 		bin: { harper: 'dist/bin/harper.js', harperdb: 'dist/bin/harper.js' },
 		files: ['pro/replication/', 'pro/static/'],
@@ -37,6 +46,14 @@ describe('pro package manifest', () => {
 		assert.deepStrictEqual(manifest.devDependencies, { 'test-only': '^1.0.0' });
 		assert.deepStrictEqual(manifest.peerDependencies, template.peerDependencies);
 		assert.deepStrictEqual(manifest.overrides, root.overrides);
+	});
+
+	it("is released at harper's version, which a version left in the template must equal", () => {
+		const manifest = proManifest(root, template);
+		assert.strictEqual(manifest.version, root.version);
+		assert.deepStrictEqual(Object.keys(manifest).slice(0, 3), ['name', 'productName', 'version']);
+		assert.deepStrictEqual(proManifest(root, { ...template, version: root.version }), manifest);
+		assert.throws(() => proManifest(root, { ...template, version: '0.9.0' }), /must match package\.json \(1\.0\.0\)/);
 	});
 
 	it('refuses a pro dependency the one install does not hold at the same spec, or one harper declares', () => {
@@ -67,5 +84,75 @@ describe('pro package manifest', () => {
 		assert.strictEqual(lock.packages[''].name, '@harperfast/harper-pro');
 		assert.deepStrictEqual(lock.packages[''].dependencies, manifest.dependencies);
 		assert.deepStrictEqual(lock.packages['node_modules/shared'], { version: '1.0.0' });
+	});
+});
+
+describe('pro package contract check', () => {
+	let directory;
+	const coreBin = 'dist/bin/harper.js';
+	const contract = {
+		name: '@harperfast/harper-pro',
+		version: '1.0.0',
+		main: coreBin,
+		bin: { harper: coreBin, harperdb: coreBin },
+		exports: { '.': { types: './dist/index.d.ts', default: './dist/index.js' } },
+		harper: { entry: PRO_ENTRY, defaultConfig: PRO_DEFAULT_CONFIG },
+	};
+
+	function archive(manifest, files = {}) {
+		rmSync(directory, { recursive: true, force: true });
+		const contents = {
+			[coreBin]: '',
+			'dist/index.js': '',
+			'dist/index.d.ts': '',
+			[PRO_ENTRY]: '',
+			[PRO_DEFAULT_CONFIG]: 'pro: true\n',
+			'static/defaultConfig.yaml': 'pro: true\n',
+			'dist/bin/harperdb.js': '',
+			'studio/web/index.html': '',
+			...files,
+			'package.json': JSON.stringify(manifest),
+		};
+		for (const [path, content] of Object.entries(contents)) {
+			if (content === undefined) continue;
+			mkdirSync(dirname(join(directory, path)), { recursive: true });
+			writeFileSync(join(directory, path), content);
+		}
+		return directory;
+	}
+
+	beforeEach(() => {
+		directory = mkdtempSync(join(tmpdir(), 'pro-package-contract-'));
+	});
+	afterEach(() => rmSync(directory, { recursive: true, force: true }));
+
+	it('accepts an archive that keeps the installed-package contract', () => {
+		assert.deepStrictEqual(packageContractProblems(archive(contract), coreBin), []);
+	});
+
+	it('names each broken part of the contract', () => {
+		const problems = packageContractProblems(
+			archive(
+				{ ...contract, name: 'harper', bin: { harper: coreBin }, harper: { entry: 'dist/bin/harper.js' } },
+				{ 'static/defaultConfig.yaml': 'core: true\n' }
+			),
+			coreBin
+		);
+		assert.deepStrictEqual(problems, [
+			'name is harper, not @harperfast/harper-pro',
+			'bin.harperdb is undefined, not dist/bin/harper.js',
+			`harper.entry is dist/bin/harper.js, not ${PRO_ENTRY}`,
+			`harper.defaultConfig is undefined, not ${PRO_DEFAULT_CONFIG}`,
+		]);
+	});
+
+	it('requires the entry and templates on disk, and the Pro template at the provisioning path', () => {
+		assert.deepStrictEqual(packageContractProblems(archive(contract, { [PRO_ENTRY]: undefined }), coreBin), [
+			`missing ${PRO_ENTRY}`,
+		]);
+		assert.deepStrictEqual(
+			packageContractProblems(archive(contract, { 'static/defaultConfig.yaml': 'core: true\n' }), coreBin),
+			['static/defaultConfig.yaml is not the Pro configuration template']
+		);
 	});
 });

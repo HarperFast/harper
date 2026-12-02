@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# npm side of a release. Every decision reads the registry afresh: a re-run job must not act on an
+# earlier job's view of it.
+#
+#   release-npm.sh dist-tag <name> <version>              the dist-tag a publish of <version> takes
+#   release-npm.sh preflight <name> <version> <archive>   report what publishing would do; fails on a version
+#                                                         already published with other contents (DRY_RUN=true: warns)
+#   release-npm.sh publish <name> <version> <archive>     publish once, then point the dist-tag at it
+#   release-npm.sh image-aliases <version>                which floating image tags this release moves
+#
+# Results go to GITHUB_OUTPUT when it is set. Registry reads fail the script explicitly rather than through
+# `set -e`, which bash switches off inside conditions and command substitutions, where an unread
+# registry would otherwise look like an empty one.
+set -euo pipefail
+
+fail() {
+	echo "::error::$*" >&2
+	exit 1
+}
+
+output() {
+	if [[ -n "${GITHUB_OUTPUT:-}" ]]; then echo "$1" >> "$GITHUB_OUTPUT"; fi
+}
+
+# Sets distTags. The whole map in one call: a per-tag lookup reports E404 both for an absent tag and for a
+# 404 on the package, and reading the second as the first would hand `latest` to an older release.
+readDistTags() {
+	distTags=$(npm view "$1" dist-tags --json) || fail "could not read the dist-tags of $1"
+}
+
+taggedVersion() {
+	jq -r --arg tag "$1" '.[$tag] // ""' <<< "$distTags" || fail "unreadable dist-tags: $distTags"
+}
+
+# Sort and take the last rather than a `-r '>x'` range: ranges exclude prereleases outside their own x.y.z,
+# so a range reads 5.4.0-beta.1 as losing to 5.3.0-beta.4 and `next` would never leave the older line.
+advances() {
+	local version=$1 other=$2 highest
+	if [[ -z "$other" ]]; then
+		return 0
+	fi
+	highest=$(npx --yes semver@7.8.5 "$version" "$other" | tail -1) || fail "could not compare $version with $other"
+	[[ "$highest" == "$version" ]]
+}
+
+# Sets selectedTag. npm applies `--tag` unconditionally, so nothing but this keeps a moving tag from going
+# backwards when release lines publish out of order.
+selectTag() {
+	local name=$1 version=$2 baseTag lineTag baseVersion lineVersion line
+	readDistTags "$name"
+	if [[ "$version" == *-* ]]; then baseTag=next; else baseTag=latest; fi
+	line=$(cut -d. -f1,2 <<< "$version")
+	lineTag=$baseTag-$line
+	baseVersion=$(taggedVersion "$baseTag")
+	lineVersion=$(taggedVersion "$lineTag")
+	# The line tag may not exist yet while the base tag already holds a version of this line; seeding from it
+	# stops a late patch creating the line tag on an older version than the line has already shipped.
+	if [[ -z "$lineVersion" && "$baseVersion" == "$line."* ]]; then
+		lineVersion=$baseVersion
+	fi
+	if advances "$version" "$baseVersion"; then
+		selectedTag=$baseTag
+	elif advances "$version" "$lineVersion"; then
+		selectedTag=$lineTag
+	else
+		# Removed right after the publish: neither moving tag may point at this version.
+		selectedTag=tmp-publish-$version
+	fi
+}
+
+# Sets registryState: absent, published (these bytes) or conflict (that version holds other bytes).
+readState() {
+	local name=$1 version=$2 archive=$3 versions listed remote localIntegrity
+	versions=$(npm view "$name" versions --json) || fail "could not read the versions of $name"
+	listed=$(jq -r --arg version "$version" '(if type == "array" then . else [.] end) | index($version) != null' <<< "$versions") ||
+		fail "unreadable versions of $name: $versions"
+	if [[ "$listed" != true ]]; then
+		registryState=absent
+		return
+	fi
+	remote=$(npm view "$name@$version" dist.integrity) || fail "could not read the integrity of $name@$version"
+	localIntegrity=$(node -e 'console.log("sha512-" + require("node:crypto").createHash("sha512").update(require("node:fs").readFileSync(process.argv[1])).digest("base64"))' "$archive") ||
+		fail "could not read $archive"
+	if [[ "$remote" == "$localIntegrity" ]]; then registryState=published; else registryState=conflict; fi
+}
+
+dropThrowawayTag() {
+	local name=$1 version=$2 present
+	readDistTags "$name"
+	present=$(jq -r --arg tag "tmp-publish-$version" 'has($tag)' <<< "$distTags") || fail "unreadable dist-tags: $distTags"
+	if [[ "$present" == true ]]; then
+		npm dist-tag rm "$name" "tmp-publish-$version" || fail "could not remove dist-tag tmp-publish-$version from $name"
+	fi
+}
+
+command=${1:-}
+case "$command" in
+	dist-tag)
+		[[ $# -eq 3 ]] || fail 'usage: release-npm.sh dist-tag <name> <version>'
+		selectTag "$2" "$3"
+		echo "$selectedTag"
+		;;
+
+	preflight)
+		[[ $# -eq 4 ]] || fail 'usage: release-npm.sh preflight <name> <version> <archive>'
+		readState "$2" "$3" "$4"
+		selectTag "$2" "$3"
+		echo "$2@$3: $registryState; a publish now takes dist-tag $selectedTag"
+		if [[ "$registryState" == conflict ]]; then
+			message="$2@$3 is already on the registry with other contents than $4"
+			if [[ "${DRY_RUN:-false}" == true ]]; then echo "::warning::$message"; else fail "$message"; fi
+		fi
+		;;
+
+	publish)
+		[[ $# -eq 4 ]] || fail 'usage: release-npm.sh publish <name> <version> <archive>'
+		name=$2 version=$3 archive=$4
+		# A runner that died after publishing under the throwaway tag left it behind; one that fails now must not.
+		dropThrowawayTag "$name" "$version"
+		onExit() {
+			local status=$?
+			trap - EXIT
+			dropThrowawayTag "$name" "$version"
+			exit "$status"
+		}
+		trap onExit EXIT
+		readState "$name" "$version" "$archive"
+		if [[ "$registryState" == conflict ]]; then
+			fail "$name@$version is already on the registry with other contents than $archive"
+		fi
+		selectTag "$name" "$version"
+		if [[ "$registryState" == absent ]]; then
+			echo "Publishing $name@$version with dist-tag $selectedTag"
+			if ! npm publish "$archive" --access=public --tag="$selectedTag"; then
+				# A publish can be committed and still report failure.
+				readState "$name" "$version" "$archive"
+				[[ "$registryState" == published ]] || fail "npm publish of $name@$version failed"
+				echo "$name@$version is on the registry despite the reported failure"
+			fi
+		else
+			echo "$name@$version is already published with these contents"
+		fi
+		if [[ "$selectedTag" != tmp-publish-* ]]; then
+			readDistTags "$name"
+			if [[ "$(taggedVersion "$selectedTag")" != "$version" ]]; then
+				npm dist-tag add "$name@$version" "$selectedTag"
+			fi
+		fi
+		output "tag=$selectedTag"
+		echo "$name@$version: dist-tag $selectedTag"
+		;;
+
+	image-aliases)
+		[[ $# -eq 2 ]] || fail 'usage: release-npm.sh image-aliases <version>'
+		# Floating image tags follow harper's npm decision: `latest` and the major only for the newest release,
+		# the minor unless the release is older than its line's newest, neither for a prerelease.
+		major=false
+		minor=false
+		if [[ "$2" != *-* ]]; then
+			selectTag harper "$2"
+			case "$selectedTag" in
+				latest) major=true minor=true ;;
+				latest-*) minor=true ;;
+			esac
+		fi
+		output "major=$major"
+		output "minor=$minor"
+		echo "$2 moves the major and latest image tags: $major; the minor tag: $minor"
+		;;
+
+	*) fail 'usage: release-npm.sh dist-tag | preflight | publish | image-aliases ...' ;;
+esac

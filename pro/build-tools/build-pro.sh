@@ -50,7 +50,8 @@ if [[ "$IGNORE_PACKAGE_JSON_DIFF" != "true" ]]; then
   fi
 fi
 
-version=$(node -p 'require("./pro/package.pro.json").version')
+# Harper Pro is released at harper's version (proPackage.mts).
+version=$(node -p 'require("./package.json").version')
 packageFile="harperfast-harper-pro-${version}.tgz"
 # A failed rebuild must not leave an earlier release archive available to publish.
 rm -f harperfast-harper-pro-*.tgz "$out"/harperfast-harper-pro-*.tgz
@@ -82,28 +83,7 @@ npm pack "$pack/bundle/package" --ignore-scripts --pack-destination "$pack"
 mkdir "$pack/packed"
 tar -xzf "$pack/$packageFile" --strip-components=1 -C "$pack/packed"
 node build-tools/bundleDependencies.ts check "$pack/packed" "$pack/source/package-lock.json"
-node -e '
-	const { existsSync, readFileSync } = require("node:fs");
-	const { join } = require("node:path");
-	const root = process.argv[1];
-	const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
-	const assets = [
-		...Object.values(manifest.bin),
-		manifest.main,
-		manifest.exports["."].default,
-		manifest.exports["."].types,
-		manifest.harper.entry,
-		manifest.harper.defaultConfig,
-		"static/defaultConfig.yaml",
-		"dist/bin/harperdb.js",
-		"studio/web/index.html",
-	];
-	const missing = assets.filter((asset) => !existsSync(join(root, asset)));
-	if (!missing.length && !readFileSync(join(root, "static/defaultConfig.yaml")).equals(readFileSync(join(root, manifest.harper.defaultConfig)))) {
-		throw new Error("Release archive has the wrong Pro configuration template at static/defaultConfig.yaml");
-	}
-	if (missing.length) throw new Error(`Release archive is missing ${missing.join(", ")}`);
-' "$pack/packed"
+node pro/build-tools/proPackage.mts check "$pack/packed"
 # Copy beside the destination, then rename, so a partial archive never carries the release name.
 partial="$out/.$packageFile.$$.partial"
 cp "$pack/$packageFile" "$partial"

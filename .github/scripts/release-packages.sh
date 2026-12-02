@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# The npm archives of one release, in one directory:
+#   harper-<version>.tgz, harperfast-harper-<version>.tgz and, when the tree has pro/, harperfast-harper-pro-<version>.tgz.
+#
+#   release-packages.sh alias <harper archive> <output archive>       harper renamed to @harperfast/harper
+#   release-packages.sh download <tag> <dir>                          the archives and manifest of a GitHub release
+#   release-packages.sh verify <dir> <version> <has-pro>              check the archives themselves
+#   release-packages.sh manifest <dir> <version> <commit> <has-pro>   write <dir>/release-manifest.json
+#   release-packages.sh check-manifest <dir> <version> <commit> <has-pro>
+#                                                                     the files are exactly the manifest's, byte for byte
+set -euo pipefail
+
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
+fail() {
+	echo "::error::$*" >&2
+	exit 1
+}
+
+archives() {
+	local version=$1 hasPro=$2
+	echo "harper-$version.tgz"
+	echo "harperfast-harper-$version.tgz"
+	if [[ "$hasPro" == true ]]; then echo "harperfast-harper-pro-$version.tgz"; fi
+}
+
+packageName() {
+	case "$1" in
+		harperfast-harper-pro-*) echo '@harperfast/harper-pro' ;;
+		harperfast-harper-*) echo '@harperfast/harper' ;;
+		harper-*) echo harper ;;
+	esac
+}
+
+# Fails unless the directory's archives are exactly the release's.
+requireArchives() {
+	local dir=$1 version=$2 hasPro=$3 expected actual
+	expected=$(archives "$version" "$hasPro" | sort)
+	actual=$(cd "$dir" && find . -maxdepth 1 -name '*.tgz' -type f | sed 's|^\./||' | sort)
+	if [[ "$expected" != "$actual" ]]; then
+		fail "$dir holds [${actual//$'\n'/ }], expected [${expected//$'\n'/ }]"
+	fi
+}
+
+# sha256 hex, then npm's sha512 SRI, which is what the registry reports as dist.integrity.
+digests() {
+	node -e '
+		const { createHash } = require("node:crypto");
+		const bytes = require("node:fs").readFileSync(process.argv[1]);
+		console.log(createHash("sha256").update(bytes).digest("hex"), "sha512-" + createHash("sha512").update(bytes).digest("base64"));
+	' "$1"
+}
+
+command=${1:-}
+case "$command" in
+	alias)
+		[[ $# -eq 3 ]] || fail 'usage: release-packages.sh alias <harper archive> <output archive>'
+		source=$(cd "$(dirname "$2")" && pwd -P)/$(basename "$2")
+		output=$(cd "$(dirname "$3")" && pwd -P)/$(basename "$3")
+		work=$(mktemp -d)
+		trap 'rm -rf "$work"' EXIT
+		tar -xzf "$source" -C "$work"
+		(cd "$work/package" && npm pkg set name=@harperfast/harper)
+		tar -czf "$output" -C "$work" package
+		;;
+
+	download)
+		[[ $# -eq 3 ]] || fail 'usage: release-packages.sh download <tag> <dir>'
+		mkdir -p "$3"
+		# GitHub can briefly withhold a just-published draft's assets from the API.
+		for attempt in 1 2 3 4 5; do
+			if gh release download "$2" --dir "$3" --clobber --pattern '*.tgz' --pattern release-manifest.json; then
+				exit 0
+			fi
+			if [[ $attempt -lt 5 ]]; then
+				echo "Download attempt $attempt failed; retrying in 15s"
+				sleep 15
+			fi
+		done
+		fail "could not download the assets of release $2"
+		;;
+
+	verify)
+		[[ $# -eq 4 ]] || fail 'usage: release-packages.sh verify <dir> <version> <has-pro>'
+		dir=$2 version=$3 hasPro=$4
+		requireArchives "$dir" "$version" "$hasPro"
+		work=$(mktemp -d)
+		trap 'rm -rf "$work"' EXIT
+		for archive in $(archives "$version" "$hasPro"); do
+			extracted="$work/${archive%.tgz}"
+			mkdir "$extracted"
+			tar -xzf "$dir/$archive" -C "$extracted" --strip-components=1
+			name=$(jq -r .name "$extracted/package.json")
+			packageVersion=$(jq -r .version "$extracted/package.json")
+			[[ "$name" == "$(packageName "$archive")" ]] || fail "$archive is $name, not $(packageName "$archive")"
+			[[ "$packageVersion" == "$version" ]] || fail "$archive is version $packageVersion, not $version"
+		done
+		node "$root/build-tools/check-harper-pack.mts" --packed "$work/harper-$version"
+		# The alias is harper's archive with only its name changed.
+		alias="$work/harperfast-harper-$version"
+		diff -r --exclude=package.json "$work/harper-$version" "$alias" > /dev/null ||
+			fail "harperfast-harper-$version.tgz holds files that differ from harper-$version.tgz"
+		[[ "$(jq -S 'del(.name)' "$work/harper-$version/package.json")" == "$(jq -S 'del(.name)' "$alias/package.json")" ]] ||
+			fail "harperfast-harper-$version.tgz's package.json differs from harper's beyond its name"
+		if [[ "$hasPro" == true ]]; then
+			node "$root/pro/build-tools/proPackage.mts" check "$work/harperfast-harper-pro-$version"
+		fi
+		echo "Release archives for $version: $(archives "$version" "$hasPro" | tr '\n' ' ')- names, versions and contents check out"
+		;;
+
+	manifest)
+		[[ $# -eq 5 ]] || fail 'usage: release-packages.sh manifest <dir> <version> <commit> <has-pro>'
+		dir=$2 version=$3 commit=$4 hasPro=$5
+		requireArchives "$dir" "$version" "$hasPro"
+		files='{}'
+		for archive in $(archives "$version" "$hasPro"); do
+			digest=$(digests "$dir/$archive")
+			read -r sha256 integrity <<< "$digest"
+			files=$(jq -c --arg archive "$archive" --arg name "$(packageName "$archive")" --arg sha256 "$sha256" \
+				--arg integrity "$integrity" '. + {($archive): {name: $name, sha256: $sha256, integrity: $integrity}}' <<< "$files")
+		done
+		jq -n --arg version "$version" --arg commit "$commit" --argjson hasPro "$hasPro" --argjson files "$files" \
+			'{version: $version, commit: $commit, hasPro: $hasPro, files: $files}' > "$dir/release-manifest.json"
+		cat "$dir/release-manifest.json"
+		;;
+
+	check-manifest)
+		[[ $# -eq 5 ]] || fail 'usage: release-packages.sh check-manifest <dir> <version> <commit> <has-pro>'
+		dir=$2 version=$3 commit=$4 hasPro=$5
+		manifest="$dir/release-manifest.json"
+		[[ -f "$manifest" ]] || fail "$manifest is missing"
+		requireArchives "$dir" "$version" "$hasPro"
+		[[ "$(jq -r .version "$manifest")" == "$version" ]] || fail "the manifest is for $(jq -r .version "$manifest"), not $version"
+		[[ "$(jq -r .commit "$manifest")" == "$commit" ]] || fail "the archives were built from $(jq -r .commit "$manifest"), not $commit"
+		[[ "$(jq -r .hasPro "$manifest")" == "$hasPro" ]] || fail "the manifest's has-pro is $(jq -r .hasPro "$manifest"), not $hasPro"
+		[[ "$(jq -r '.files | keys[]' "$manifest" | sort)" == "$(archives "$version" "$hasPro" | sort)" ]] ||
+			fail "the manifest lists [$(jq -r '.files | keys | join(" ")' "$manifest")]"
+		for archive in $(archives "$version" "$hasPro"); do
+			digest=$(digests "$dir/$archive")
+			read -r sha256 _ <<< "$digest"
+			[[ "$sha256" == "$(jq -r --arg archive "$archive" '.files[$archive].sha256' "$manifest")" ]] ||
+				fail "$archive does not match the manifest's sha256"
+		done
+		echo "Release archives for $version match release-manifest.json (commit $commit)"
+		;;
+
+	*) fail 'usage: release-packages.sh alias | download | verify | manifest | check-manifest ...' ;;
+esac
