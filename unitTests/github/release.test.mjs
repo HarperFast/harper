@@ -780,10 +780,8 @@ fi
 					groups.push(job.concurrency.group.replace(/\$\{\{ matrix\.(\w+) \}\}/g, (_, key) => leg[key]));
 				}
 			}
-			// Each Docker repository's writer is serialized on its own, apart from npm's and from the other repositories'.
 			assert.strictEqual(new Set(groups).size, groups.length, groups.join(', '));
 			assert.ok(groups.includes('release-image-tags-harperfast/harper'));
-			// The jobs that build, check and publish exact versions are not serialized across releases.
 			for (const name of ['npm', 'package', 'verify', 'core-image', 'pro-image', 'pc-image']) {
 				assert.strictEqual(jobs[name].concurrency, undefined, name);
 			}

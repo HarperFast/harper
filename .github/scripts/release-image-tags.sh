@@ -25,7 +25,6 @@ major=${version%%.*}
 rest=${version#*.}
 minor=$major.${rest%%.*}
 
-# The tags of one suffix: the exact version first.
 tagsFor() {
 	local suffix=$1 withLatest=$2
 	echo "$version$suffix"

@@ -88,7 +88,7 @@ selectTag() {
 	elif advances "$version" "$lineVersion"; then
 		selectedTag=$lineTag
 	else
-		# Removed right after the publish: neither moving tag may point at this version.
+		# promote removes it again: neither moving tag may point at this version.
 		selectedTag=tmp-publish-$version
 	fi
 }
