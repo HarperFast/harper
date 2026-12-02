@@ -2,7 +2,12 @@
  * This module is responsible for managing the list of known nodes in the network. This also tracks replication confirmation
  * when we want to ensure that a transaction has been replicated to multiple nodes before we confirm it.
  */
+<<<<<<< main
+import { table } from '../../resources/databases.ts';
+import { contextStorage } from '../../resources/transaction.ts';
+=======
 import { table, databaseEventsEmitter } from '../../resources/databases.ts';
+>>>>>>> harper-pro#1301
 import { forEachReplicatedDatabase } from './replicator.ts';
 import { getThisNodeName } from '../../server/nodeName.ts';
 import { replicationConfirmation, setReplicationConfirmationDefaults } from '../../resources/DatabaseTransaction.ts';
@@ -22,6 +27,11 @@ import {
 	resetReplicationSharedStatus,
 } from './sharedStatusSlots.ts';
 import { createBackoff } from './backoff.ts';
+<<<<<<< main
+import { countSendingTo } from './residencyTopology.ts';
+import { RECORD_LOCKS_CONFIGURED } from './recordLockConfig.ts';
+import { PING_TIMEOUT } from './replicationConnection.ts';
+=======
 import {
 	deriveRegionTopology,
 	receivesDirect,
@@ -29,6 +39,7 @@ import {
 	validRegion,
 	type RegionTopology,
 } from './regionTopology.ts';
+>>>>>>> harper-pro#1301
 
 type MaybePromise<T> = T | Promise<T>;
 
@@ -457,35 +468,22 @@ async function processNodeUpdateEvent(event: any, listener: (node: any, id: stri
 		rebuildKnownNodes(listener);
 		return;
 	}
-	// remove any nodes that have been updated or deleted
-	const node_name = event?.value?.name || event?.id;
-	logger.debug?.('adding node', node_name, 'on  node', getThisNodeName(), ' on process', process.pid);
-	// Capture the prior in-memory node before we drop it, so a transient decode miss can be
-	// reconstructed WITH its connection fields (url/shard/ca/etc.) instead of a bare {name}
-	// (harper-pro#460 review). name + replicates from the reconstruct still win on merge.
-	const oldNode = server.nodes.find((node) => node && node.name !== undefined && node.name === node_name);
-	server.nodes = server.nodes.filter((node) => node && node.name !== node_name);
-	if (event.type === 'put' && node_name !== getThisNodeName()) {
-		// add any new nodes
-		if (event.value) server.nodes.push(event.value);
-		else {
-			// put event with no decodable value — reconstruct a minimal descriptor from the key so
-			// server.nodes (and the outbound subscription fired below) still reflect the peer
-			// (harper-pro#460). A genuine delete is handled separately via isGenuineNodeDeletion.
-			let reconstructed = reconstructNodeFromKey(node_name);
-			if (reconstructed) reconstructed = mergeReconstructedNode(reconstructed, oldNode);
-			// Cast: this is a deliberate partial recovery descriptor (name + replicates, plus any
-			// enriched fields from oldNode); the next decodable update supplies the rest.
-			if (reconstructed) server.nodes.push(reconstructed as any);
-			else console.error('Invalid node update event', event);
-		}
-	} else if (event.type === 'patch' && node_name !== getThisNodeName() && event.value?.isLeader !== undefined) {
-		// add_node { isLeader: true } reaches us as a patch event; read the merged
-		// record so server.nodes reflects the full record (including isLeader). Sync read
-		// (getSync): RocksDB get() is a MaybePromise (Promise on a block-cache miss); an un-awaited
-		// get() here would push a pending Promise into server.nodes. See selfNodeReplicates.
-		const fullRecord = getHDBNodeTable().primaryStore.getSync(node_name);
-		if (fullRecord) server.nodes.push(fullRecord as any);
+	const id = event.id ?? event.value?.name;
+	logger.debug?.('hdb_nodes', event.type, 'for', id, 'on node', getThisNodeName(), 'process', process.pid);
+	notifyNodeListener(listener, publishKnownNodes(event), id, isGenuineNodeDeletion(event.type));
+}
+
+// Row names each listener was last told exist: a row can enter or leave the scan without an event of its own
+// (one missed while the watcher resubscribed), and the listener still has to hear of it.
+const deliveredNodeNames = new WeakMap<(node: any, id: string) => void, Set<string>>();
+
+function notifyOne(listener: (node: any, id: string) => void, node: any, name: string): boolean {
+	try {
+		listener(node, name);
+		return true;
+	} catch (error) {
+		logger.error?.('Error handling hdb_nodes row', name, error);
+		return false;
 	}
 }
 
@@ -544,45 +542,10 @@ function publishKnownNodes(event?: any): Map<string, any> {
 	}
 	server.nodes = nodes;
 	server.shards = shards;
-	if (event.type === 'put' || event.type === 'delete') {
-		if (event.value != null) {
-			// normal upsert with a decoded value
-			listener(event.value, event.id);
-		} else if (isGenuineNodeDeletion(event.type)) {
-			// genuine deletion — forward the nullish value so the listener tears the node down
-			listener(event.value, event.id);
-		} else {
-			// A put/patch with no decodable value is a transient decode failure (e.g. stale
-			// msgpackr shared-structures, harper#1163) — NOT a node removal. We must NOT forward the
-			// nullish value (onNodeUpdate would treat it as a deletion and unsubscribe the peer from
-			// every database). But dropping it entirely left a put-event-driven peer with no outbound
-			// subscription (harper-pro#460). Reconstruct a minimal descriptor from the key and forward
-			// THAT instead, so the outbound subscription is (re)created; the next decodable event
-			// replaces it with the full record.
-			let reconstructed = reconstructNodeFromKey(event.id);
-			if (reconstructed) reconstructed = mergeReconstructedNode(reconstructed, oldNode);
-			if (reconstructed) {
-				logger.warn?.(
-					'hdb_nodes change event for',
-					event.id,
-					'had no decodable value; subscribing to the peer by name so outbound replication is not lost (see harper-pro#460), treating it as a transient decode failure (see harper#1163), not a node deletion'
-				);
-				listener(reconstructed, event.id);
-			} else {
-				logger.warn?.(
-					'hdb_nodes change event for',
-					event.id,
-					'had no decodable value and no usable key; treating as a transient decode failure (see harper#1163), not a node deletion'
-				);
-			}
-		}
-	} else if (event.type === 'patch' && event.value?.isLeader !== undefined) {
-		// isLeader patches need to drive subscription bootstrap; pass the merged record.
-		// Sync read (getSync) — RocksDB get() is a MaybePromise; see selfNodeReplicates.
-		const fullRecord = getHDBNodeTable().primaryStore.getSync(event.id);
-		if (fullRecord) listener(fullRecord, event.id);
-	}
+	publishedRows = rows;
+	return rows;
 }
+
 /**
  * Distinguish a genuine `remove_node` tombstone from a transient decode failure for a range-visible
  * hdb_nodes row whose scan value was nullish (harper-pro#460 review). A deleted node leaves a row
@@ -1359,10 +1322,14 @@ function assertConfirmationFeasible(
 	if (confirmationCount > recipients.length) {
 		let nodesInTable = Array.from(databases.system.hdb_nodes.primaryStore.getKeys());
 		throw new ClientError(
+<<<<<<< main
+			`Cannot confirm replication to more nodes (${confirmationCount}) than this node replicates database "${databaseName}" to (${recipients.length} node(s): ${recipients.map((node) => node.name).join(', ')}, all in table ${nodesInTable.join(', ')})${lockGoverned ? '. ' + LOCK_OPT_OUT : ''}`
+=======
 			`Cannot confirm replication to more nodes (${confirmationCount}) than this node replicates database "${databaseName}" to (${recipients.length} node(s): ${recipients.map((node) => node.name).join(', ')}, all in table ${nodesInTable.join(', ')})` +
 				(regionTopologyFor(databaseName)
 					? '; under region topology only the nodes that subscribe to this node confirm its writes'
 					: '')
+>>>>>>> harper-pro#1301
 		);
 	}
 	if (residentPeerLists) assertResidentsReachable(residentPeerLists, recipients, confirmationCount, databaseName);

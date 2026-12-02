@@ -46,10 +46,15 @@ import {
 	clearReplicationSharedStatus,
 	type Route,
 	getNodeURL,
+<<<<<<< main
+	selfNodeReplicates,
+	ownWriteRecipientNames,
+=======
 	currentRegionTopology,
 	regionTopologyFor,
 	selfTopologyLabels,
 	setResidencyVerdictListener,
+>>>>>>> harper-pro#1301
 } from './knownNodes.ts';
 import { resetReplicationSharedStatus } from './sharedStatusSlots.ts';
 import { isExplicitDatabaseSubscription, isReplicatedDatabase } from './replicatedDatabases.ts';

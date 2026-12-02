@@ -12,7 +12,13 @@ import {
 	RESIDENCY_NOT_RESIDENT_CAPABILITY,
 	RESIDENCY_SLOTS_CAPABILITY,
 	SHARDING_RECOVERY_CAPABILITY,
+<<<<<<< main
+	CONFIRMATION_MARKERS_CAPABILITY,
+	peerSupportsConfirmationMarkers,
+	OWN_ORIGIN_RECOVERY_CAPABILITY,
+=======
 	REGION_GRID_CAPABILITY,
+>>>>>>> harper-pro#1301
 	SUBSCRIPTION_SETUP_ACK_CAPABILITY,
 	TABLE_LIFECYCLE_CAPABILITY,
 	buildLocalCapabilities,
@@ -51,7 +57,12 @@ describe('resolvePeerCapabilities — absent and legacy shapes', () => {
 				residencyNotResident: 0,
 				residencySlots: 0,
 				shardingRecovery: 0,
+<<<<<<< main
+				confirmationMarkers: 0,
+				ownOriginRecovery: 0,
+=======
 				regionGrid: 0,
+>>>>>>> harper-pro#1301
 			}
 		);
 	});
@@ -263,7 +274,12 @@ describe('buildLocalCapabilities / the advertised NODE_NAME frame', () => {
 				residencyNotResident: RESIDENCY_NOT_RESIDENT_CAPABILITY,
 				residencySlots: RESIDENCY_SLOTS_CAPABILITY,
 				shardingRecovery: SHARDING_RECOVERY_CAPABILITY,
+<<<<<<< main
+				confirmationMarkers: CONFIRMATION_MARKERS_CAPABILITY,
+				ownOriginRecovery: OWN_ORIGIN_RECOVERY_CAPABILITY,
+=======
 				regionGrid: REGION_GRID_CAPABILITY,
+>>>>>>> harper-pro#1301
 			}
 		);
 		assert.strictEqual(Object.isFrozen(local), true);
@@ -309,7 +325,12 @@ describe('buildLocalCapabilities / the advertised NODE_NAME frame', () => {
 				residencyNotResident: RESIDENCY_NOT_RESIDENT_CAPABILITY,
 				residencySlots: RESIDENCY_SLOTS_CAPABILITY,
 				shardingRecovery: SHARDING_RECOVERY_CAPABILITY,
+<<<<<<< main
+				confirmationMarkers: CONFIRMATION_MARKERS_CAPABILITY,
+				ownOriginRecovery: OWN_ORIGIN_RECOVERY_CAPABILITY,
+=======
 				regionGrid: REGION_GRID_CAPABILITY,
+>>>>>>> harper-pro#1301
 			}
 		);
 	});
@@ -569,6 +590,18 @@ describe('Sharding recovery capability', () => {
 	});
 });
 
+<<<<<<< main
+describe('Confirmation markers capability (harper-pro#1351)', () => {
+	it('is advertised by every build, and an absent or zero level is unsupported', () => {
+		assert.equal(buildLocalCapabilities(1000, false, false).confirmationMarkers, CONFIRMATION_MARKERS_CAPABILITY);
+		assert.equal(peerSupportsConfirmationMarkers(resolvePeerCapabilities({})), false);
+		assert.equal(peerSupportsConfirmationMarkers(resolvePeerCapabilities({ confirmationMarkers: 0 })), false);
+		assert.equal(peerSupportsConfirmationMarkers(resolvePeerCapabilities({ confirmationMarkers: 1 })), true);
+		assert.equal(
+			samePeerCapabilities(resolvePeerCapabilities({}), resolvePeerCapabilities({ confirmationMarkers: 1 })),
+			false
+		);
+=======
 describe('Region topology capability', () => {
 	it('needs the region grid level and origin cursors, and is advertised only with per-origin logs', () => {
 		assert.equal(peerSupportsRegionGrid(resolvePeerCapabilities({})), false);
@@ -577,5 +610,6 @@ describe('Region topology capability', () => {
 		assert.equal(samePeerCapabilities(resolvePeerCapabilities({}), resolvePeerCapabilities({ regionGrid: 1 })), false);
 		assert.equal(buildLocalCapabilities(1000, false, true).regionGrid, REGION_GRID_CAPABILITY);
 		assert.equal(buildLocalCapabilities(1000, false, false).regionGrid, 0);
+>>>>>>> harper-pro#1301
 	});
 });
