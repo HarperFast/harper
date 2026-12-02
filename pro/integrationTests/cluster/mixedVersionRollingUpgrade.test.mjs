@@ -311,9 +311,11 @@ for (const previousInstall of PREVIOUS_INSTALLS) {
 						response = await fetch(`${node.httpURL}/${ITEM}/${encodeURIComponent(id)}.payload`, { signal });
 						body = await response.text();
 					} catch (error) {
-						// a sized blob found pending replication after its head was written drops the socket instead of answering 503
+						// a sized blob found pending replication after its head was written drops the socket instead of answering 503 (#3285)
 						const closeCode = error?.cause?.code;
-						if (signal.aborted || (closeCode !== 'UND_ERR_SOCKET' && closeCode !== 'ECONNRESET')) throw error;
+						const socketClosed =
+							error instanceof TypeError && (closeCode === 'UND_ERR_SOCKET' || closeCode === 'ECONNRESET');
+						if (signal.aborted || !socketClosed) throw error;
 						return `${ITEM} ${id} blob read was cut off (${response ? 'body' : 'before headers'}): ${error.message}, ${error.cause.message}`;
 					}
 					if (response.status !== 200)
