@@ -4,8 +4,8 @@ name: Pro Check Node Pointer-Compression Image Drift
 # image still matches the repo's pins. It recomputes the build-input signature —
 # the exact Node patch of the pinned major, the uWebSockets.js source_commit, and
 # the @datadog/pprof version — and probes Docker Hub for the sig-<hash> tag that
-# publish-node-pc-image records. If that tag is absent (a pin changed, or a new
-# patch of the pinned Node major shipped) it dispatches publish-node-pc-image to
+# pro-publish-node-pc-image.yaml records. If that tag is absent (a pin changed, or a
+# new patch of the pinned Node major shipped) it dispatches that workflow to
 # rebuild; otherwise it is a no-op, so running daily is cheap. Only the majors the
 # pc variant targets are checked — not "latest Node".
 
@@ -20,7 +20,7 @@ concurrency:
 
 permissions:
   contents: read
-  actions: write # dispatch publish-node-pc-image
+  actions: write # dispatch pro-publish-node-pc-image.yaml
 
 jobs:
   lines:
@@ -33,8 +33,9 @@ jobs:
         id: lines
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Each release line still shipping a pc image; drop one at end of life.
-          REFS: main v5.3
+          # Each release line of this repository that ships a pc image; drop one at end of life. v5.3
+          # and v5.4 still release Pro from HarperFast/harper-pro (harper#5117).
+          REFS: main
         run: |
           set -euo pipefail
           lines='[]'
@@ -109,7 +110,7 @@ jobs:
           echo "desired: node=${node_exact} uws=${uws_commit} pprof=${pprof_version} sig=${sig}"
 
           # Probe Docker Hub for the sig tag (public repo — the read needs no auth).
-          code=$(curl -s -o /dev/null -w '%{http_code}' \
+          code=$(curl -s -o "$RUNNER_TEMP/sig.json" -w '%{http_code}' \
             "https://hub.docker.com/v2/repositories/${IMAGE}/tags/sig-${sig}")
           echo "sig-${sig} probe -> HTTP ${code}"
 
@@ -120,8 +121,23 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
           if [ "$code" = "200" ]; then
-            echo "up-to-date=true" >> "$GITHUB_OUTPUT"
-            echo "✅ node ${MAJOR} base image is current (sig-${sig} exists) — no rebuild"
+            # Releases build FROM :<major>, so the signature is current only while :<major> is that same index; a
+            # signature tag outlives the next build that moves :<major>.
+            sig_digest=$(jq -r '.digest // empty' "$RUNNER_TEMP/sig.json")
+            major_code=$(curl -s -o "$RUNNER_TEMP/major.json" -w '%{http_code}' \
+              "https://hub.docker.com/v2/repositories/${IMAGE}/tags/${MAJOR}")
+            case "$major_code" in
+              200) major_digest=$(jq -r '.digest // empty' "$RUNNER_TEMP/major.json") ;;
+              404) major_digest= ;;
+              *) echo "::error::unexpected HTTP ${major_code} reading ${IMAGE}:${MAJOR}; treating as inconclusive"; exit 1 ;;
+            esac
+            if [ -n "$sig_digest" ] && [ "$sig_digest" = "$major_digest" ]; then
+              echo "up-to-date=true" >> "$GITHUB_OUTPUT"
+              echo "✅ node ${MAJOR} base image is current (:${MAJOR} is sig-${sig}) — no rebuild"
+            else
+              echo "up-to-date=false" >> "$GITHUB_OUTPUT"
+              echo "⚠️ :${MAJOR} (${major_digest:-missing}) is not sig-${sig} (${sig_digest:-unknown}) — rebuild needed"
+            fi
           elif [ "$code" = "404" ]; then
             echo "up-to-date=false" >> "$GITHUB_OUTPUT"
             echo "⚠️ node ${MAJOR} base image is stale (sig-${sig} missing) — rebuild needed"
@@ -135,18 +151,18 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          # publish-node-pc-image cancels in-progress runs per node-version, so
+          # pro-publish-node-pc-image.yaml cancels in-progress runs per node-version, so
           # dispatching while one runs would kill it. Its run-name carries the major; a
           # run without that title (dispatched from a branch whose workflow predates the
           # run-name) could be any major, so it blocks every major.
-          active=$(gh run list --workflow=publish-node-pc-image.yaml \
+          active=$(gh run list --workflow=pro-publish-node-pc-image.yaml \
             --repo "${{ github.repository }}" \
             --json status,displayTitle \
-            --jq "[.[] | select((.status==\"in_progress\" or .status==\"queued\") and (.displayTitle==\"Publish node-pointer-compression:${MAJOR}\" or (.displayTitle | startswith(\"Publish node-pointer-compression:\") | not)))] | length" || echo 0)
+            --jq "[.[] | select((.status==\"in_progress\" or .status==\"queued\") and (.displayTitle==\"Publish node-pointer-compression:${MAJOR}\" or (.displayTitle | startswith(\"Publish node-pointer-compression:\") | not)))] | length")
           echo "active publish-node-pc-image runs: ${active}"
           if [ "${active}" -gt 0 ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "a publish-node-pc-image run is already active — not dispatching"
+            echo "a pro-publish-node-pc-image.yaml run is already active — not dispatching"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
@@ -158,13 +174,13 @@ jobs:
           PPROF_VERSION: ${{ steps.drift.outputs.pprof_version }}
         run: |
           set -euo pipefail
-          echo "dispatching publish-node-pc-image from ${REF}: node=${MAJOR} uws=${UWS_COMMIT} pprof=${PPROF_VERSION}"
+          echo "dispatching pro-publish-node-pc-image.yaml from ${REF}: node=${MAJOR} uws=${UWS_COMMIT} pprof=${PPROF_VERSION}"
           # workflow_dispatch/repository_dispatch are the documented exceptions to
           # GITHUB_TOKEN recursion prevention, so this triggers the run (needs the
           # actions:write permission above). `gh workflow run` exits non-zero if the
           # API rejects it (e.g. missing rights) — under set -e that fails the job
           # loudly rather than silently skipping a needed rebuild.
-          gh workflow run publish-node-pc-image.yaml \
+          gh workflow run pro-publish-node-pc-image.yaml \
             --repo "${{ github.repository }}" \
             --ref "${REF}" \
             -f node-version="${MAJOR}" \

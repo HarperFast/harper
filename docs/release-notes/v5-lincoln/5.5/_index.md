@@ -4,6 +4,7 @@ sections:
   - 'Upgrade Notes'
   - 'Replication'
   - 'REST'
+  - 'Backups'
   - 'SQL'
 ---
 
