@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796202983780,
+  "lastUpdate": 1796202989896,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -39423,6 +39423,53 @@ window.BENCHMARK_DATA = {
           {
             "name": "concurrent-rw read p99",
             "value": 623.6,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Lavinia",
+            "username": "ldt1996",
+            "email": "lavinia@harperdb.io"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "4151d33cc86945b4f49a5e56fd96b74e3f4ab3e5",
+          "message": "On LMDB, a replicated role write that keeps its version now refreshes the role's permissions (#4514)\n\n* Mark a non-advancing version VERSION_REUSED on LMDB too, so a tied role write refreshes the derived-role memo\n\nOn LMDB a merged write is stored under its own timestamp, so a replicated write that ties the head's\nversion from another node, or moves the version back, can store a new value under a version a reader\nalready holds. The encoder flagged that only on RocksDB, so security/user.ts kept serving the old\nderived role. Fixes #4483.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Run the LMDB reused-version role tests in the LMDB shard, and document the step-forward gap\n\nThe tests that prove the LMDB fix lived only in unitTests/security, which test:unit:lmdb never ran,\nso reverting the encoder change left CI green. The LMDB shard now runs userRecordLookups.test.js;\nwith the encoder gate restored it fails 6 tests.\n\nLMDB strips now set VERSION_REUSED as RocksDB strips do, so the strip test asserts it on both\nengines. DESIGN.md states the remaining gap: the flag compares with the immediate predecessor, so\non LMDB a write can step forward onto a version an earlier state held and clear it. Comments now\nstate the invariant rather than the diff.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Keep a stepped-back LMDB version flagged, so a write can't step forward onto one a reader holds\n\nOn LMDB an older write stores its own version, so the version can step back (1000 -> 900, flagged) and a\nlater write can step forward onto a version an earlier state held (a tie at 1000 from another node). That\nwrite looked advancing against 900 and cleared VERSION_REUSED, so a reader holding stamp 1000 kept the old\nrole permissions.\n\nA strict step back now also sets VERSION_REGRESSED (record-only, 0x80000), which every later write carries\ntogether with VERSION_REUSED. Ties and same-version rewrites (stripAttributeValues) do not lower the\nhigh-water mark, so they still set only VERSION_REUSED and clear on the next advancing write. RocksDB\nkeeps the newer version on a resequenced write and never sets the new bit.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Leave the reused-version flags behind on migration, and check the common write path first\n\ncopyDb copied an LMDB row's VERSION_REUSED and VERSION_REGRESSED into the migrated RocksDB row, where\nfull-text search and history carry would treat the row as unverifiable until it was next rewritten.\nThe flags speak only for readers of the source store, so the migration now masks them; the migration\ntest fails without the mask.\n\nrecordUpdater now tests versionIsReused first and reads metadataFlags only for a flagged LMDB row, so\nan advancing write on either engine does one version compare and no extra flag read.\n\nThe step-back test keeps every write after seedUsers' writes and asserts that LMDB stored the older\nwrite under its own version, so it cannot pass without the step back it exercises.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Say what the step-forward test proves in its comment\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Keep a stepped-back LMDB row flagged through a tie at the stepped-back version\n\nChecking versionIsReused first sent an equal-version write on a stepped-back LMDB row down the\nnon-advancing branch, which set only VERSION_REUSED and dropped VERSION_REGRESSED. The next advancing\nwrite then cleared both, so after 100 -> 50 -> a winning tie at 50 -> 100 a reader holding stamp 100\naccepted the row again. The carried VERSION_REGRESSED bit is now tested before the non-advancing\nbranch; the step-forward test applies the intervening tie and fails without this order.\n\nAdds the 5.5 release-note fragment for the LMDB authorization fix and trims comment narration.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Drop a test comment that repeats the call below it\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Name VERSION_REGRESSED in the record-flag map and note the cache-refill case\n\nThe encoder comment now states why the VERSION_REGRESSED carry is tested first instead of restating the\nbranch. resources/MAP.md lists the new flag, and resources/DESIGN.md notes that a cache refill from a\nsource older than the invalidation counts as a step back, so that key stays off the version-only paths.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Drop VERSION_REGRESSED, so the fix reserves no new record flag bit\n\nReview: 0x80000 is a scarce record flag, it collides with #4521's tombstone bit, and it bought only the\nstep-back-then-forward case on LMDB. LMDB now flags only what VERSION_REUSED already says: a write that\ndoes not advance the version (a tie, or a step back), cleared by the next advancing write. The step-forward\ncase is documented in resources/DESIGN.md and the release note as left open.\n\nThe step-forward test becomes a step-back test: a replicated put merged under a newer patch refreshes the\nrole on both engines. With the engine gate restored it fails on LMDB, as the tie test does.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Make the step-back test fail on its lookups without the fix, and scope the release note to the lookup\n\nThe role is cached at the version the out-of-order put later steps back to, so with LMDB's engine gate\nrestored the test fails at \"the role it was built from changed\", not only at the flag assertion. The\nrelease note now names the user and role lookup the fix covers, rather than every permission check.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-02T07:23:47Z",
+          "url": "https://github.com/HarperFast/harper/commit/4151d33cc86945b4f49a5e56fd96b74e3f4ab3e5"
+        },
+        "date": 1796202988417,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "ttl-churn peak size",
+            "value": 32298.11,
+            "unit": "MB"
+          },
+          {
+            "name": "ttl-churn final size",
+            "value": 32298.11,
+            "unit": "MB"
+          },
+          {
+            "name": "concurrent-rw read p50",
+            "value": 168.3,
+            "unit": "ms"
+          },
+          {
+            "name": "concurrent-rw read p95",
+            "value": 467,
+            "unit": "ms"
+          },
+          {
+            "name": "concurrent-rw read p99",
+            "value": 654.6,
             "unit": "ms"
           }
         ]
