@@ -177,6 +177,10 @@ describe('A node id for this node that is not 0', function () {
 			assert.strictEqual(auditStore.logById(OWN_ID), auditStore.log);
 		});
 
+		it('is 0 for a table that has no audit store', () => {
+			assert.strictEqual(getThisNodeId(undefined), 0);
+		});
+
 		it('refuses a name change onto a name that already holds another id', () => {
 			const Node = activated({ mapping: { [SOURCE]: 0, [SELF]: OWN_ID, 'taken-name': 7 } });
 			assert.strictEqual(getThisNodeId(Node.auditStore), OWN_ID);
