@@ -1,8 +1,5 @@
-/**
- * The bounded, best-effort backfill queue (harper#2134): one attempt sequence per record key, bounded
- * concurrency and size, retries with a growing delay, a cooldown after settling. Attempts are fakes;
- * the in-place repair itself is covered by blobRepair.test.mjs and the cluster suite.
- */
+// The backfill queue's contract, with fake attempts: the in-place repair itself is covered by
+// blobRepair.test.mjs and the cluster suite.
 
 import assert from 'node:assert';
 import sinon from 'sinon';
@@ -16,12 +13,15 @@ describe('createBlobBackfillQueue (harper#2134)', () => {
 		clock = sinon.useFakeTimers();
 	});
 	afterEach(() => {
-		clock.restore();
+		clock?.restore();
 	});
 
-	it('keys a record by database, table and the typed id', () => {
+	it('keys a record by database, table and the typed id, BigInt included', () => {
 		assert.notStrictEqual(blobBackfillKey(request(1)), blobBackfillKey(request('1')));
 		assert.strictEqual(blobBackfillKey(request([1, 'a'])), blobBackfillKey(request([1, 'a'])));
+		assert.strictEqual(blobBackfillKey(request([1n, 'a'])), blobBackfillKey(request([1n, 'a'])));
+		assert.notStrictEqual(blobBackfillKey(request([1n, 'a'])), blobBackfillKey(request([1, 'a'])));
+		assert.notStrictEqual(blobBackfillKey(request(1n)), blobBackfillKey(request(1)));
 		assert.notStrictEqual(blobBackfillKey(request(1)), blobBackfillKey({ ...request(1), table: 'Other' }));
 		assert.notStrictEqual(blobBackfillKey(request(1)), blobBackfillKey({ ...request(1), database: 'other' }));
 	});
@@ -138,6 +138,52 @@ describe('createBlobBackfillQueue (harper#2134)', () => {
 				[3, 'repaired'],
 			]
 		);
+	});
+
+	it('a newer version takes over a pending key and re-runs an attempt in flight for the older one', async () => {
+		const seen = [];
+		const resolvers = [];
+		const queue = createBlobBackfillQueue({
+			attempt: (req) =>
+				new Promise((resolve) => {
+					seen.push(req.version);
+					resolvers.push(resolve);
+				}),
+		});
+		assert.strictEqual(queue.schedule(request(1, { version: 5 })), 'queued');
+		await clock.tickAsync(0);
+		assert.strictEqual(queue.schedule(request(1, { version: 4 })), 'duplicate');
+		assert.strictEqual(queue.schedule(request(1, { version: 6 })), 'updated');
+		resolvers[0]('superseded');
+		await clock.tickAsync(0);
+		assert.deepStrictEqual(seen, [5, 6], 'the newer version is attempted after the older attempt settles');
+		resolvers[1]('repaired');
+		await clock.tickAsync(0);
+		assert.strictEqual(queue.stats().pending, 0);
+	});
+
+	it("a newer version is admitted during an older version's cooldown", async () => {
+		const queue = createBlobBackfillQueue({ attempt: async () => 'superseded', cooldownMs: 1000 });
+		queue.schedule(request(1, { version: 5 }));
+		await clock.tickAsync(0);
+		assert.strictEqual(queue.schedule(request(1, { version: 5 })), 'cooling');
+		assert.strictEqual(queue.schedule(request(1, { version: 6 })), 'queued');
+	});
+
+	it('drains a long ready queue in order', async () => {
+		const seen = [];
+		const queue = createBlobBackfillQueue({
+			attempt: async (req) => {
+				seen.push(req.id);
+				return 'repaired';
+			},
+			concurrency: 1,
+		});
+		const ids = [...Array(3000).keys()];
+		for (const id of ids) queue.schedule(request(id));
+		await clock.tickAsync(0);
+		assert.deepStrictEqual(seen, ids);
+		assert.strictEqual(queue.stats().ready, 0);
 	});
 
 	it('clear() cancels pending retries', async () => {

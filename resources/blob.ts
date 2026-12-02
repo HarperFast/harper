@@ -1659,6 +1659,10 @@ function runReclamation(): void {
 			// Reading shared state can fail on a closed store, and this is a timer callback: throwing
 			// here takes the worker down. A store that never reopens would retry forever, so an
 			// unreadable entry still ages out through the cap.
+			if (claimed) {
+				releaseReclaimClaim(storageInfo);
+				claimed = false;
+			}
 			logger.debug?.('Could not determine blob hold state; deferring reclamation', filePath, error);
 			if (!expired) {
 				const deferred = enqueue(filePath, pending, now + HELD_RECHECK_INTERVAL);
@@ -1724,7 +1728,7 @@ function runReclamation(): void {
 export function setDeletionDelay(delay: number | undefined) {
 	reclamationDelayOverride = delay;
 }
-/** Test knob: the age at which a held file is reclaimed anyway. `undefined` restores the default. */
+/** Test knob; `undefined` restores the default. */
 export function setReclamationAgeCap(ageCap: number | undefined) {
 	reclamationAgeCapOverride = ageCap;
 }
@@ -3867,6 +3871,23 @@ export function inflatesToExactly(filePath: string, size: number): Promise<boole
  * header (uncompressed blobs by body length, compressed blobs by a streamed inflate). Used by the
  * repair sweep to verify a blob was durably written after a peer fetch.
  */
+/**
+ * Whether a stored row is still the version a repair was asked for and still references the target
+ * file. A row still being read (a thenable) cannot vouch for anything.
+ */
+export function entryReferencesBlobFile(entry: any, version: unknown, fileId: string | undefined): boolean {
+	if (!entry || typeof entry.then === 'function' || entry.version !== version || !fileId) return false;
+	let referenced = false;
+	try {
+		findBlobsInObject(entry.value, (blob) => {
+			if (getFileId(blob) === fileId) referenced = true;
+		});
+	} catch {
+		return false;
+	}
+	return referenced;
+}
+
 export async function isBlobComplete(blob: Blob): Promise<boolean> {
 	if (!(blob instanceof FileBackedBlob)) return true; // inline blobs are always complete
 	const storageInfo = storageInfoForBlob.get(blob);

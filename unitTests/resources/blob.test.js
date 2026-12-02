@@ -18,6 +18,7 @@ const {
 	captureBlobReclamation,
 	setDeletionDelay,
 	setReclamationAgeCap,
+	entryReferencesBlobFile,
 	holdBlobFile,
 	getBlobHoldStateForTesting,
 	encodeBlobsAsBuffers,
@@ -2790,6 +2791,23 @@ describe('blobFileMissingOrIncomplete (copy-apply duplicate-repair gate, harper-
 		await repairBlobFile(blob, Readable.from(original.subarray(8)), original.length - 8);
 		assert.strictEqual(blobFileMissingOrIncomplete(blob), false);
 		assert.deepStrictEqual(readFileSync(filePath).subarray(8), original.subarray(8));
+	});
+
+	it('entryReferencesBlobFile ties a stored row to the file its blob references, and nothing else (#2134)', async () => {
+		const { blob } = await savedBlob('reference-check');
+		const entry = BlobRepairTest.primaryStore.getEntry('reference-check');
+		const fileId = getFileId(blob);
+		assert.ok(fileId && entry?.version !== undefined);
+		assert.strictEqual(entryReferencesBlobFile(entry, entry.version, fileId), true);
+		assert.strictEqual(entryReferencesBlobFile(entry, entry.version + 1, fileId), false);
+		assert.strictEqual(entryReferencesBlobFile(entry, entry.version, 'not-this-file'), false);
+		assert.strictEqual(entryReferencesBlobFile(entry, entry.version, undefined), false);
+		assert.strictEqual(entryReferencesBlobFile(undefined, entry.version, fileId), false);
+		assert.strictEqual(entryReferencesBlobFile(Promise.resolve(entry), entry.version, fileId), false);
+		assert.strictEqual(
+			entryReferencesBlobFile({ version: entry.version, value: { x: 'no blob' } }, entry.version, fileId),
+			false
+		);
 	});
 
 	it('an expired reclamation claims the slot over its holders and hands it back after the unlink (#2134)', async () => {

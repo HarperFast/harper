@@ -102,11 +102,19 @@ describe('repairRecordBlobs (harper#2134)', () => {
 		assert.strictEqual(sent.repairTarget, target);
 	});
 
-	it('a donor whose transfer lands bytes that are still incomplete does not count as a repair', async () => {
+	it('a donor whose transfer lands bytes that are still incomplete is a transient failure, not a repair', async () => {
 		const peer = donor('B', () => ({ repairSettled: Promise.resolve() }));
 		assert.strictEqual(
 			await repairRecordBlobs(fakeTable({ version: 5 }), 1, [peer], { deps: fakeDeps() }),
-			'unrepairable'
+			'transient'
+		);
+	});
+
+	it('a donor that never answers, with no other donor, is a transient failure', async () => {
+		const silent = donor('B', () => new Promise(() => {}));
+		assert.strictEqual(
+			await repairRecordBlobs(fakeTable({ version: 5 }), 1, [silent], { timeoutMs: 20, deps: fakeDeps() }),
+			'transient'
 		);
 	});
 
@@ -144,13 +152,19 @@ describe('repairRecordBlobs (harper#2134)', () => {
 		);
 	});
 
-	it('a publish refused by a reclaim in progress is reported stale, so the caller tries again later', async () => {
-		const busy = donor('B', () => ({ repairSettled: Promise.reject(new BlobReclamationBusyError()) }));
-		const later = donor('C', () => ({ repairSettled: Promise.resolve() }));
-		const outcome = await repairRecordBlobs(fakeTable({ version: 5 }), 1, [busy, later], {
-			deps: fakeDeps({ isComplete: async () => true }),
+	it('a publish refused by a reclaim in progress moves on to the next donor, and is transient when none repairs', async () => {
+		const busy = () => donor('B', () => ({ repairSettled: Promise.reject(new BlobReclamationBusyError()) }));
+		let complete = false;
+		const later = donor('C', () => {
+			complete = true;
+			return { repairSettled: Promise.resolve() };
 		});
-		assert.strictEqual(outcome, 'stale');
-		assert.strictEqual(later.calls.length, 0);
+		const deps = fakeDeps({ isComplete: async () => complete });
+		assert.strictEqual(await repairRecordBlobs(fakeTable({ version: 5 }), 1, [busy(), later], { deps }), 'repaired');
+		assert.strictEqual(later.calls.length, 1);
+		assert.strictEqual(
+			await repairRecordBlobs(fakeTable({ version: 5 }), 1, [busy()], { deps: fakeDeps() }),
+			'transient'
+		);
 	});
 });

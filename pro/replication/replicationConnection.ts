@@ -127,7 +127,7 @@ import {
 	enabledDatabases,
 	urlToNodeName,
 } from './replicator.ts';
-import { scheduleBlobBackfill } from './blobRepair.ts';
+import { announceBlobGap } from './blobRepair.ts';
 import type { BlobBackfillRequest } from './blobBackfill.ts';
 import { redactOperationForLog } from './logRedaction.ts';
 import { CopyCursorWatermark } from './copyCursorWatermark.ts';
@@ -265,6 +265,7 @@ import { recordAction } from '../../resources/analytics/write.ts';
 import {
 	createBlob,
 	createBlobFromStoredBody,
+	entryReferencesBlobFile,
 	decodeBlobsWithWrites,
 	decodeFromDatabase,
 	decodeWithBlobCallback,
@@ -2509,7 +2510,7 @@ export async function collectBlobRepairTargets(
 	}
 }
 
-/** The frame a replicated record was decoded in, as the blob backfill sees it (harper#2134). */
+/** A received frame's commit state, which gates when a blob gap detected in it may be backfilled. */
 export interface BlobFrame {
 	committed: boolean;
 	gaps?: BlobBackfillRequest[];
@@ -2533,20 +2534,6 @@ export function blobRepairTie(
 	if (storedNodeId === 0) return naming.thisNodeName !== undefined && answer.originNode === naming.thisNodeName;
 	const localId = naming.localIdOf(answer.originNode);
 	return typeof localId === 'number' && localId > 0 && localId === storedNodeId;
-}
-
-/** Whether the stored row is still the version the repair was asked for and still references the target file. */
-export function storedEntryReferencesBlob(entry: any, version: unknown, fileId: string | undefined): boolean {
-	if (!entry || typeof entry.then === 'function' || entry.version !== version || !fileId) return false;
-	let referenced = false;
-	try {
-		findBlobsInObject(entry.value, (blob: any) => {
-			if (getFileId(blob) === fileId) referenced = true;
-		});
-	} catch {
-		return false;
-	}
-	return referenced;
 }
 
 const COPY_FRAME_NOT_TIED = Object.freeze({ tie: false, repairTargets: null });
@@ -9719,7 +9706,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 											return undefined;
 										}
 									},
-								}) && storedEntryReferencesBlob(stored, repair.entry?.version, getFileId(repair.target));
+								}) && entryReferencesBlobFile(stored, repair.entry?.version, getFileId(repair.target));
 							if (!tie) {
 								discardRecordBlobs({ getBinaryValue: () => entry.value, recordId: key } as any, tableDecoders[tableId]);
 								resolve(false);
@@ -9731,6 +9718,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 										entry.value = tableDecoders[tableId].decoder.decode(entry.value);
 										entry.key = key;
 										entry.repairSettled = Promise.all(settled);
+										// an answer arriving after the requester gave up still lands; nobody awaits its failure
+										entry.repairSettled.catch(() => {});
 										void resolve(entry);
 									},
 									auditStore?.rootStore,
@@ -9748,7 +9737,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 											repair.target,
 											tableDecoders[tableId]?.name,
 											undefined,
-											{ repairFetch: settled }
+											undefined,
+											undefined,
+											settled
 										);
 									}
 								);
@@ -11930,7 +11921,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			let txnNodeId: number;
 			let event;
 			let sequenceIdReceived;
-			// allocated by the first blob-carrying record of this frame; onCommit releases the gaps recorded on it
 			let blobFrame: BlobFrame | undefined;
 			let maxBatchTxnLogKey; // this batch's origin log key; end_txn resume cursor when no sequence-update set lastSequenceIdReceived
 			// The log key is one value for the whole body, so the cursor and watermark below are recorded
@@ -12337,7 +12327,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 								repairTarget,
 								tableDecoder.name,
 								localSourceNodeId,
-								{ frame: (blobFrame ??= { committed: false }), version: auditRecord.version }
+								(blobFrame ??= { committed: false }),
+								auditRecord.version
 							);
 							// An in-place-repaired blob is a file a committed record already references (possibly a
 							// coalesced reuse from an earlier record in this message) — never let the decode-failure
@@ -12650,7 +12641,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						blobFrame.committed = true;
 						const gaps = blobFrame.gaps;
 						blobFrame.gaps = undefined;
-						if (gaps) for (const gap of gaps) scheduleBlobBackfill(gap);
+						if (gaps) for (const gap of gaps) announceBlobGap(gap);
 					}
 					if (failedFrameAttempts.size > 0) {
 						const peerKey = `${remoteNodeName}/${databaseName}`;
@@ -13372,9 +13363,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		repairTarget?: any,
 		tableName?: string,
 		originId?: number,
-		receiveOptions?: { frame?: BlobFrame; version?: number; repairFetch?: Promise<void>[] }
+		frame?: BlobFrame,
+		version?: number,
+		repairFetch?: Promise<void>[]
 	) {
-		const repairFetch = receiveOptions?.repairFetch;
 		// write the blob to the blob store
 		const blobId = getFileId(remoteBlob);
 		const transferId = getBlobTransferId(remoteBlob);
@@ -13577,18 +13569,17 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						// repair: one peer lacking the bytes does not make it ours to destroy (it may be the
 						// origin's own file, or fillable from another peer).
 						if (!inPlaceRepairedBlobs.has(localBlob)) deleteBlob(localBlob);
-						// Handed to the backfill queue once the record has committed (the frame's onCommit): the
-						// stored row is what the repair pairs the donor's bytes with.
-						const frame = receiveOptions?.frame;
+						// Backfilled only once the record has committed (the frame's onCommit): the stored row is
+						// what the repair pairs the donor's bytes with.
 						if (frame && tableName !== undefined) {
 							const gap: BlobBackfillRequest = {
 								database: databaseName,
 								table: tableName,
 								id,
-								version: receiveOptions?.version,
+								version,
 								sourceNode: remoteNodeName,
 							};
-							if (frame.committed) scheduleBlobBackfill(gap);
+							if (frame.committed) announceBlobGap(gap);
 							else (frame.gaps ??= []).push(gap);
 						}
 					} else {

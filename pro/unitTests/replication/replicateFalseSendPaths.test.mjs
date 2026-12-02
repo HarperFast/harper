@@ -314,13 +314,36 @@ describe('replicate: false on the send paths (harper-pro#883)', function () {
 		});
 	}
 
-	it('refuses blob repair before receiving a usable subscription decoder', async () => {
+	it("asks under this node's own table id for blob repair before receiving a usable subscription decoder", async () => {
 		const table = tables.ReplicateFalseShared;
 		const unknown = session.getRecord({ table, id: 'shared', entry: {}, blobRepairOnly: true });
 		const earlyRequest = socket.sent.find((frame) => frame[0] === GET_RECORD);
-		if (earlyRequest) socket.emit('message', encode([GET_RECORD_RESPONSE, earlyRequest[1], { error: 'test cleanup' }]));
-		await assert.rejects(unknown, /No subscription decoder/);
-		assert.equal(earlyRequest, undefined);
+		assert.ok(earlyRequest, 'the repair request must go out');
+		assert.equal(earlyRequest[2], table.tableId);
+		assert.equal(earlyRequest[4], table.tableName);
+		// a sender whose id for the table differs refuses it, and the refusal reaches the caller
+		socket.emit(
+			'message',
+			encode([GET_RECORD_RESPONSE, earlyRequest[1], { error: 'is not available for replication' }])
+		);
+		await assert.rejects(unknown, /is not available for replication/);
+	});
+
+	it('resolves a repair-only answer to false, streaming nothing, when it does not tie with the stored row (harper#2134)', async () => {
+		const table = tables.ReplicateFalseShared;
+		socket.emit('message', structureFrame(table, 22));
+		for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+		const stored = table.primaryStore.getEntry('shared');
+		const pending = session.getRecord({ table, id: 'shared', blobRepairOnly: true, entry: stored, repairTarget: {} });
+		const request = socket.sent.filter((frame) => frame[0] === GET_RECORD).at(-1);
+		assert.equal(request[2], 22);
+		const value = Buffer.from(table.primaryStore.encoder.encode({ id: 'shared', payload: 'travels' }));
+		socket.emit(
+			'message',
+			encode([GET_RECORD_RESPONSE, request[1], { value, version: stored.version + 1, originNode: 'peer-a' }])
+		);
+		assert.equal(await pending, false);
+		assert.equal((await table.get('shared')).payload, 'travels');
 	});
 
 	it("uses the subscription's remote table id for blob repair and always sends the name", async () => {

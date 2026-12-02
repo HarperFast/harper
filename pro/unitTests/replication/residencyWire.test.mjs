@@ -254,12 +254,14 @@ describe('residency stubs on the replication wire', function () {
 		assert.equal(request[2], peerTableId);
 	});
 
-	it('refuses blob repair before the subscription has a usable table decoder', async () => {
+	it("asks under this node's own table id for blob repair before the subscription has a usable decoder", async () => {
 		const pending = session.getRecord({ table: Records, id: 'missing', blobRepairOnly: true });
 		const request = socket.sent.find((frame) => frame[0] === GET_RECORD);
-		if (request) socket.emit('message', encode([GET_RECORD_RESPONSE, request[1]]));
-		await assert.rejects(pending, /No subscription decoder for blob repair/);
-		assert.equal(request, undefined);
+		assert.ok(request, 'the repair request must go out');
+		assert.equal(request[2], Records.tableId);
+		assert.equal(request[4], Records.tableName);
+		socket.emit('message', encode([GET_RECORD_RESPONSE, request[1]]));
+		assert.equal(await pending, undefined);
 	});
 
 	it('rejects mismatched table ids on subscription sockets before announcing a decoder', async () => {

@@ -1,9 +1,9 @@
+import { parentPort } from 'node:worker_threads';
 import {
 	findIncompleteBlobRefs,
 	isBlobComplete,
 	blobFileMissingOrIncompleteAsync,
 	getFileId,
-	BlobReclamationBusyError,
 } from '../../resources/blob.ts';
 import { getRepairConnectionsForDB } from './replicator.ts';
 import { collectBlobRepairTargets } from './replicationConnection.ts';
@@ -25,7 +25,7 @@ const REPAIR_PACING_BUDGET_MS = 60_000;
 const REPAIR_UNPACED_WARN_EVERY = 100;
 // A donor that keeps its socket alive but never answers must not hold a repair, or the backfill queue
 // behind it, for the life of the connection.
-export const REPAIR_FETCH_TIMEOUT_MS = 60_000;
+const REPAIR_FETCH_TIMEOUT_MS = 60_000;
 
 export function createRepairPacing(deps: { now?: () => number; random?: () => number } = {}) {
 	let backoff: Backoff | undefined;
@@ -47,7 +47,15 @@ export function createRepairPacing(deps: { now?: () => number; random?: () => nu
 }
 
 export type RecordBlobRepairOutcome =
-	'repaired' | 'healthy' | 'no-entry' | 'stale' | 'superseded' | 'not-in-place' | 'unrepairable' | 'no-donor';
+	| 'repaired'
+	| 'healthy'
+	| 'no-entry'
+	| 'stale'
+	| 'superseded'
+	| 'not-in-place'
+	| 'transient'
+	| 'unrepairable'
+	| 'no-donor';
 
 export interface BlobRepairDonor {
 	nodeName?: string;
@@ -81,8 +89,10 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, what: string): P
 /**
  * Repair one stored record's damaged file-backed blob in place from the first donor whose copy of the
  * record ties with the stored one (same version, same origin — proved on the answer, not assumed). The
- * bytes stream into the stored fileId, so the record is never rewritten; a donor without a tied copy
- * is skipped. Single-blob rows only, as `collectBlobRepairTargets` pairs them.
+ * bytes stream into the stored fileId, so the record is never rewritten. Single-blob rows only, as
+ * `collectBlobRepairTargets` pairs them. `transient` is a donor that failed to deliver (a timeout, a
+ * torn transfer, a publish refused by a reclaim in progress); `unrepairable` is every donor answering
+ * that it holds no tied copy.
  */
 export async function repairRecordBlobs(
 	table: any,
@@ -118,6 +128,7 @@ export async function repairRecordBlobs(
 	const target = targets[0];
 	const timeoutMs = options.timeoutMs ?? REPAIR_FETCH_TIMEOUT_MS;
 	let asked = 0;
+	let transient = false;
 	for (const donor of donors) {
 		if (donor.isConnected === false) continue;
 		asked++;
@@ -135,12 +146,13 @@ export async function repairRecordBlobs(
 				);
 				return 'repaired';
 			}
+			transient = true;
 		} catch (error) {
-			// the stub's own deletion is landing; the next attempt finds the path free
-			if (error instanceof BlobReclamationBusyError) return 'stale';
+			transient = true;
 			logger.debug?.('Blob repair fetch failed for record', recordId, 'in', table.tableName, error);
 		}
 	}
+	if (transient) return 'transient';
 	return asked ? 'unrepairable' : 'no-donor';
 }
 
@@ -177,7 +189,7 @@ export async function repairBlobs(
 			repaired++;
 			pacing.reset();
 			pacingSpent = false;
-		} else {
+		} else if (outcome === 'unrepairable' || outcome === 'transient' || outcome === 'not-in-place') {
 			failed++;
 			if (logRecord)
 				logger.warn?.(
@@ -185,7 +197,13 @@ export async function repairBlobs(
 					recordId,
 					'in',
 					tableName,
-					`— ${outcome === 'not-in-place' ? 'the row is not repairable in place' : 'no peer had a tied complete copy'}`,
+					`— ${
+						outcome === 'not-in-place'
+							? 'the row is not repairable in place'
+							: outcome === 'transient'
+								? 'a peer failed to deliver its copy'
+								: 'no peer had a tied complete copy'
+					}`,
 					pacingSpent ? `(${failed} failed so far; sampling 1 in ${REPAIR_UNPACED_WARN_EVERY})` : ''
 				);
 			const delay = pacing.nextDelay();
@@ -200,6 +218,7 @@ export async function repairBlobs(
 				}
 			} else await pause(delay);
 		}
+		// a row healed or removed since the scan found it is neither a repair nor a failure
 	}
 
 	logger.warn?.('Blob repair complete for', dbName, { checked, repaired, failed, noConnection });
@@ -209,7 +228,7 @@ export async function repairBlobs(
 async function backfillAttempt(request: BlobBackfillRequest): Promise<BlobBackfillOutcome> {
 	const table = (databases as any)[request.database]?.[request.table];
 	if (!table) return 'unrepairable';
-	// the source reported the bytes gone; every other link of the database is a candidate donor
+	// the source reported the bytes gone; every other link of the database on this worker is a donor
 	const donors = getRepairConnectionsForDB(request.database).filter(
 		(connection) => request.sourceNode === undefined || connection.nodeName !== request.sourceNode
 	);
@@ -218,6 +237,7 @@ async function backfillAttempt(request: BlobBackfillRequest): Promise<BlobBackfi
 		case 'no-entry':
 		case 'stale':
 		case 'no-donor':
+		case 'transient':
 			return 'retry';
 		case 'not-in-place':
 			return 'unrepairable';
@@ -245,12 +265,26 @@ const backfillQueue = createBlobBackfillQueue({
 	},
 });
 
-/**
- * Queue a best-effort in-place backfill of a record's blob from the database's other peers, for a
- * record this node committed after its source reported the blob unrecoverable (harper#2134).
- */
+/** Queue a best-effort in-place backfill of a record's blob from this worker's other links of the database. */
 export function scheduleBlobBackfill(request: BlobBackfillRequest) {
 	return backfillQueue.schedule(request);
+}
+
+/**
+ * Announce a gap this worker detected: queue it here and hand it to the main thread, which relays it to
+ * every other worker holding a link of the database — links are placed across workers, so the donor
+ * is usually elsewhere. Never throws into the receive path.
+ */
+export function announceBlobGap(gap: BlobBackfillRequest): void {
+	try {
+		scheduleBlobBackfill(gap);
+		parentPort?.postMessage({ type: 'blob-backfill', ...gap });
+	} catch (error) {
+		logger.warn?.(
+			`Could not queue a blob backfill for record ${String(gap.id)} in ${gap.database}.${gap.table}`,
+			error
+		);
+	}
 }
 
 server.registerOperation?.({

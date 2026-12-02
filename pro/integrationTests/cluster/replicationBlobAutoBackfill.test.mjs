@@ -23,9 +23,9 @@
 
 import { suite, test, before, after } from 'node:test';
 import { ok, strictEqual } from 'node:assert';
-import { cp, mkdtemp, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { connect as netConnect } from 'node:net';
 import { startHarper, teardownHarper, getNextAvailableLoopbackAddress } from '@harperfast/integration-testing';
 import {
@@ -116,10 +116,14 @@ async function startWithComponents(name, hostname, fixtures, options) {
 	return node;
 }
 
+// Three HTTP workers and no replication pool: links are placed across the workers, so C's link to A
+// and its link to B usually live on different threads (the donor is then found through the main-thread
+// relay), while the component-shipped injector still runs where A's sends run.
 const sharedConfig = (host) => ({
 	analytics: { aggregatePeriod: -1 },
 	logging: { colors: false, console: true, level: 'info' },
-	replication: { securePort: host + ':9933' },
+	threads: { count: 3 },
+	replication: { securePort: host + ':9933', threads: 0 },
 });
 
 const recordCount = (node, signal) =>
@@ -178,7 +182,6 @@ suite(
 			const hostA = await getNextAvailableLoopbackAddress();
 			const hostB = await getNextAvailableLoopbackAddress();
 			const hostC = await getNextAvailableLoopbackAddress();
-			// a component-shipped injector runs where application code runs: keep replication off a worker pool
 			const env = { HARPER_NO_FLUSH_ON_EXIT: true, ...replicationPoolOffEnv() };
 			ctx.nodeA = await startWithComponents(
 				ctx.name,
@@ -207,6 +210,7 @@ suite(
 		});
 
 		after(async () => {
+			if (ctx.armFile) await rm(dirname(ctx.armFile), { recursive: true, force: true }).catch(() => null);
 			if (!ctx.nodes) return;
 			// a restarted node is no longer the child teardown knows; stopped donors are already down
 			for (const node of ctx.nodes) await stopNodeProcess(node).catch(() => null);
@@ -296,6 +300,11 @@ suite(
 			}
 			const backfilled = [...healed.matchAll(BACKFILLED)].map((match) => Number(match[2]));
 			console.log(`[#2134] backfill lines on C for records: ${backfilled.sort((a, b) => a - b).join(',') || 'none'}`);
+			const threadOf = (pattern) => new Set([...healed.matchAll(pattern)].map((match) => match[1]));
+			console.log(
+				`[#2134] detected on thread(s) ${[...threadOf(/\[(\S+)\] \[error\] \[replication\]: Blob \S+ for record \d+ is unrecoverable/g)].join(',')}, ` +
+					`repaired on thread(s) ${[...threadOf(/\[(\S+)\] \[info\] \[blob-repair\]: Repaired blob/g)].join(',')}`
+			);
 			const control = seeded.find((id) => !danglingFileByRecord.has(id));
 			ok(intact(await readBlob(C, control), control), `unaffected record ${control} does not serve its bytes on C`);
 

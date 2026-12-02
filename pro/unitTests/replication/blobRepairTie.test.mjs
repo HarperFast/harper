@@ -5,7 +5,7 @@
  */
 
 import assert from 'node:assert';
-import { blobRepairTie, storedEntryReferencesBlob } from '#src/pro/replication/replicationConnection';
+import { blobRepairTie } from '#src/pro/replication/replicationConnection';
 
 const naming = {
 	thisNodeName: 'C',
@@ -54,20 +54,5 @@ describe('blobRepairTie (harper#2134)', () => {
 	it('refuses with no answer or no stored row', () => {
 		assert.strictEqual(blobRepairTie(undefined, { version: 5, nodeId: 3 }, naming), false);
 		assert.strictEqual(blobRepairTie({ version: 5, originNode: 'A' }, undefined, naming), false);
-	});
-});
-
-describe('storedEntryReferencesBlob (harper#2134)', () => {
-	it('refuses a missing row, a row still being read, a different version, and an unknown target', () => {
-		const value = { x: new Blob(['a']) };
-		assert.strictEqual(storedEntryReferencesBlob(undefined, 5, 'f1'), false);
-		assert.strictEqual(storedEntryReferencesBlob(Promise.resolve({ version: 5, value }), 5, 'f1'), false);
-		assert.strictEqual(storedEntryReferencesBlob({ version: 6, value }, 5, 'f1'), false);
-		assert.strictEqual(storedEntryReferencesBlob({ version: 5, value }, 5, undefined), false);
-	});
-
-	it('refuses a row whose blobs are not the target file', () => {
-		assert.strictEqual(storedEntryReferencesBlob({ version: 5, value: { x: new Blob(['a']) } }, 5, 'f1'), false);
-		assert.strictEqual(storedEntryReferencesBlob({ version: 5, value: { x: 'no blob here' } }, 5, 'f1'), false);
 	});
 });
