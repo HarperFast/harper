@@ -1089,11 +1089,7 @@ function normalizePeerResult(raw: unknown): Record<string, unknown> {
 	};
 }
 
-/**
- * The replicator's failed entry carries `statusCode` only when the peer answered with an error status, so its presence
- * tells a peer that refused from one that was not reached. Kept where the replicator puts it, at the entry's top level,
- * and read only from that shape: a status anywhere else, such as on a structured `error`, is not the peer's answer.
- */
+/** A local failure can carry an HTTP status too; only the replicator's failed entry holds one the peer answered with. */
 function peerAnswerStatusField(r: Record<string, unknown>): Record<string, unknown> {
 	const statusCode = r.statusCode;
 	if (r.status !== 'failed' || !Number.isInteger(statusCode)) return {};

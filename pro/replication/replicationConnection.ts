@@ -5739,10 +5739,7 @@ const isErrorStatus = (status: unknown): status is number =>
 
 const peerAnswerStatuses = new WeakMap<Error, number>();
 
-/**
- * The status of a peer's error answer, for an error `operationAnswerError` built. Any other error, including a local
- * failure that carries a `statusCode`, has none: it never reads as the peer's answer.
- */
+/** A local failure can carry a `statusCode` too, so only a status decoded from a peer's answer is returned. */
 export function peerAnswerStatus(error: unknown): number | undefined {
 	return peerAnswerStatuses.get(error as Error);
 }

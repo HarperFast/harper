@@ -1,8 +1,6 @@
 'use strict';
 
-// A replicated deploy_component that a peer refuses fails with `failed_peers`, the failed entries of the
-// deployment's `peer_results`. The replicator's failed entry carries `statusCode` only when the peer answered with
-// an error status; the deploy keeps it there, so a caller can tell a peer that refused from one it never reached.
+// Through a real deploy_component, so the peer's status survives normalization into failed_peers.
 
 const assert = require('node:assert');
 const fs = require('node:fs/promises');
@@ -22,20 +20,16 @@ const { resetRestartNeeded } = require('#src/components/requestRestart');
 describe("a replicated deploy keeps a refusing peer's status in failed_peers", function () {
 	this.timeout(20_000);
 	const PROJECT = 'failed-peer-status-app';
-	let componentsRoot;
-	let priorComponentsRoot;
-	let sourceDir;
 	let originalReplicateOperation;
+	let priorComponentsRoot;
+	let captured = false;
+	let componentsRoot;
+	let sourceDir;
 
 	before(async function () {
-		priorComponentsRoot = env.get(CONFIG_PARAMS.COMPONENTSROOT);
-		componentsRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'failed-peer-status-root-'));
-		env.setProperty(CONFIG_PARAMS.COMPONENTSROOT, componentsRoot);
-		sourceDir = await fs.mkdtemp(path.join(os.tmpdir(), 'failed-peer-status-src-'));
-		await fs.writeFile(path.join(sourceDir, 'resources.js'), 'export {};\n');
 		originalReplicateOperation = server.replication.replicateOperation;
-		// The two shapes replicateOperation's per-peer catch produces: a peer that answered with an error status,
-		// and one that was never reached.
+		priorComponentsRoot = env.get(CONFIG_PARAMS.COMPONENTSROOT);
+		captured = true;
 		const replicated = [
 			{ status: 'failed', reason: 'Error: ClientError: refused by the peer', node: 'refuser', statusCode: 400 },
 			{ status: 'failed', reason: 'Error: connect ECONNREFUSED 10.0.0.3:9933', node: 'unreached' },
@@ -44,15 +38,21 @@ describe("a replicated deploy keeps a refusing peer's status in failed_peers", f
 			for (const result of replicated) options?.onPeerResult?.(result);
 			return { message: '', replicated };
 		};
+		componentsRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'failed-peer-status-root-'));
+		env.setProperty(CONFIG_PARAMS.COMPONENTSROOT, componentsRoot);
+		sourceDir = await fs.mkdtemp(path.join(os.tmpdir(), 'failed-peer-status-src-'));
+		await fs.writeFile(path.join(sourceDir, 'resources.js'), 'export {};\n');
 	});
 
 	after(async function () {
-		server.replication.replicateOperation = originalReplicateOperation;
-		env.setProperty(CONFIG_PARAMS.COMPONENTSROOT, priorComponentsRoot);
-		// A first deploy of a component asks for a restart, which this process never performs.
+		if (captured) {
+			server.replication.replicateOperation = originalReplicateOperation;
+			env.setProperty(CONFIG_PARAMS.COMPONENTSROOT, priorComponentsRoot);
+		}
+		// The deploy asks for a restart this process never performs.
 		resetRestartNeeded();
-		await fs.rm(componentsRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-		await fs.rm(sourceDir, { recursive: true, force: true });
+		if (componentsRoot) await fs.rm(componentsRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+		if (sourceDir) await fs.rm(sourceDir, { recursive: true, force: true });
 	});
 
 	it('reports statusCode for the peer that refused, and none for the peer it never reached', async function () {
