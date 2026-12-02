@@ -1,5 +1,5 @@
 /**
- * Stress-test runner. Runs stressTests/components/*.stress.mjs serially, from any working directory.
+ * Stress-test runner. Runs the components/*.stress.mjs suites beside this file serially, from any working directory.
  * Heavy: ~6 min per k6 component, up to 10 min for acl-connect. Use test:smoke for nightly.
  *
  * Usage:
@@ -55,8 +55,8 @@ stream.on('test:fail', () => {
 	process.exitCode = 1;
 });
 
-stream.on('end', () => {
+const report = stream.compose(spec);
+report.pipe(process.stdout);
+report.on('end', () => {
 	process.exit(process.exitCode || 0);
 });
-
-stream.compose(spec).pipe(process.stdout);

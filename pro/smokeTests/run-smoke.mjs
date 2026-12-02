@@ -1,5 +1,5 @@
 /**
- * Smoke-test runner. Runs smokeTests/components/*.smoke.mjs serially, from any working directory.
+ * Smoke-test runner. Runs the components/*.smoke.mjs suites beside this file serially, from any working directory.
  *
  * Usage:
  *   node pro/smokeTests/run-smoke.mjs
@@ -55,8 +55,8 @@ stream.on('test:fail', () => {
 	process.exitCode = 1;
 });
 
-stream.on('end', () => {
+const report = stream.compose(spec);
+report.pipe(process.stdout);
+report.on('end', () => {
 	process.exit(process.exitCode || 0);
 });
-
-stream.compose(spec).pipe(process.stdout);

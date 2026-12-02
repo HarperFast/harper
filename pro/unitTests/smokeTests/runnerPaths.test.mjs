@@ -1,17 +1,15 @@
 /**
- * The smoke and stress runners must find their suites whatever the caller's working directory is
- * (harper#4700 moved them under pro/ and left cwd-relative globs behind). Driving the real CLIs is
- * the only way to see that. SMOKE_COMPONENTS_ROOT points at an empty directory, so each suite stops
- * in its `before` hook on the missing checkout, before any cluster starts; that error is how the
- * test knows the suite file was loaded and run.
+ * SMOKE_COMPONENTS_ROOT points at an empty directory, so each suite stops in its `before` hook on
+ * the missing checkout, before any cluster starts. That error shows the suite file was loaded.
  */
 
 import assert from 'node:assert';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { COMPONENT_NAMES, COMPONENTS } from '../../smokeTests/manifest.mjs';
 
 const proRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const repoRoot = dirname(proRoot);
@@ -21,8 +19,15 @@ const RUNNERS = [
 	{ kind: 'stress', script: join(proRoot, 'stressTests', 'run-stress.mjs') },
 ];
 
-// The directory each manifest component is checked out into (smokeTests/manifest.mjs).
-const CHECKOUT = { 'risk-query': 'risk-query', 'redirector': 'template-redirector' };
+const WORKING_DIRECTORIES = [
+	['the repository root', repoRoot],
+	['pro/', proRoot],
+	['an unrelated directory', tmpdir()],
+];
+
+function suiteFile({ kind, script }, component) {
+	return join(dirname(script), 'components', `${component}.${kind}.mjs`);
+}
 
 function runRunner(script, cwd, args, componentsRoot) {
 	return new Promise((resolveResult, reject) => {
@@ -47,7 +52,11 @@ function runRunner(script, cwd, args, componentsRoot) {
 }
 
 function missingCheckouts(output) {
-	return [...output.matchAll(/Component directory not found: (.+)$/gm)].map((match) => match[1]);
+	return [...new Set([...output.matchAll(/Component directory not found: (.+)$/gm)].map((match) => match[1]))].sort();
+}
+
+function checkout(componentsRoot, component) {
+	return join(componentsRoot, COMPONENTS[component].dir);
 }
 
 describe('smoke and stress runner suite discovery', function () {
@@ -61,41 +70,50 @@ describe('smoke and stress runner suite discovery', function () {
 		rmSync(componentsRoot, { recursive: true, force: true });
 	});
 
-	for (const { kind, script } of RUNNERS) {
+	for (const runner of RUNNERS) {
+		const { kind, script } = runner;
+		const withSuite = COMPONENT_NAMES.filter((name) => existsSync(suiteFile(runner, name)));
+		const withoutSuite = COMPONENT_NAMES.find((name) => !existsSync(suiteFile(runner, name)));
+
 		describe(`${kind} runner`, function () {
-			for (const [label, cwd] of [
-				['the repository root', repoRoot],
-				['pro/', proRoot],
-				['an unrelated directory', tmpdir()],
-			]) {
+			for (const [label, cwd] of WORKING_DIRECTORIES) {
 				it(`runs the one named component's suite from ${label}`, async function () {
-					const { code, signal, output } = await runRunner(script, cwd, ['--component=risk-query'], componentsRoot);
+					const { code, signal, output } = await runRunner(
+						script,
+						cwd,
+						[`--component=${withSuite[0]}`],
+						componentsRoot
+					);
 					assert.strictEqual(signal, null, output);
 					assert.strictEqual(code, 1, output);
 					assert.ok(!output.includes('Could not find'), output);
-					assert.deepStrictEqual(missingCheckouts(output), [join(componentsRoot, CHECKOUT['risk-query'])], output);
+					assert.deepStrictEqual(missingCheckouts(output), [checkout(componentsRoot, withSuite[0])], output);
+				});
+
+				it(`runs every suite when no component is named, from ${label}`, async function () {
+					const { code, signal, output } = await runRunner(script, cwd, [], componentsRoot);
+					assert.strictEqual(signal, null, output);
+					assert.strictEqual(code, 1, output);
+					assert.ok(!output.includes('Could not find'), output);
+					assert.deepStrictEqual(
+						missingCheckouts(output),
+						withSuite.map((name) => checkout(componentsRoot, name)).sort(),
+						output
+					);
 				});
 			}
 
-			it('runs every suite when no component is named', async function () {
-				const { code, signal, output } = await runRunner(script, proRoot, [], componentsRoot);
-				assert.strictEqual(signal, null, output);
-				assert.strictEqual(code, 1, output);
-				assert.ok(!output.includes('Could not find'), output);
-				assert.deepStrictEqual(
-					missingCheckouts(output).sort(),
-					Object.values(CHECKOUT)
-						.map((dir) => join(componentsRoot, dir))
-						.sort(),
-					output
-				);
-			});
-
 			it('rejects a manifest component that has no suite, naming the missing file', async function () {
-				const { code, signal, output } = await runRunner(script, repoRoot, ['--component=early-hints'], componentsRoot);
+				if (!withoutSuite) this.skip();
+				const { code, signal, output } = await runRunner(
+					script,
+					repoRoot,
+					[`--component=${withoutSuite}`],
+					componentsRoot
+				);
 				assert.strictEqual(signal, null, output);
 				assert.strictEqual(code, 2, output);
-				assert.match(output, new RegExp(`No ${kind} suite for component "early-hints"`), output);
+				assert.match(output, new RegExp(`No ${kind} suite for component "${withoutSuite}"`), output);
 			});
 		});
 	}
