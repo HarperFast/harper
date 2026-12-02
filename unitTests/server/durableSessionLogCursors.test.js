@@ -181,7 +181,12 @@ async function asSavedElsewhere(record, database) {
 		return {
 			...entry,
 			databaseGeneration: 'another-generation',
-			cursors: { generation: 'another-generation', logs: [...logs.values()] },
+			cursors: {
+				node: 'another-node',
+				generation: 'another-generation',
+				run: shared.run,
+				logs: [...logs.values()],
+			},
 		};
 	});
 	await databases.system.hdb_durable_session.put({ id: record.id, subscriptions });
@@ -454,7 +459,7 @@ describe('MQTT durable sessions with a position per transaction log (harper#3790
 	});
 
 	it('resumes a record saved without log positions, or with ones it cannot read, from its position alone', async () => {
-		for (const cursors of [undefined, { generation: 1 }, [['peer', 'not-a-key', 2]]]) {
+		for (const cursors of [undefined, { generation: 1 }, { generation: 'g', logs: [] }, [['peer', 'not-a-key', 2]]]) {
 			const { T, clientId, peer, lateKey, record } = await savedSession(1);
 			const subscriptions = record.subscriptions.map((entry) => ({ ...entry, cursors }));
 			await databases.system.hdb_durable_session.put({ id: clientId, subscriptions, cursors: record.cursors });
@@ -468,6 +473,37 @@ describe('MQTT durable sessions with a position per transaction log (harper#3790
 			assert.deepStrictEqual((await stored(clientId)).subscriptions[0].cursors, [], 'and saves them from then on');
 		}
 	});
+
+	for (const [what, other] of [
+		['another node', { node: 'another-node' }],
+		['another database generation', { generation: 'another-generation' }],
+	]) {
+		it(`reads no log from a position when the record's positions were saved by ${what}`, async () => {
+			const { T, name, clientId, peer, lateKey, record } = await savedSession(1);
+			const database = `cursor_${name}`;
+			const cursors = { ...record.cursors, [database]: { ...record.cursors[database], ...other } };
+			await databases.system.hdb_durable_session.put({ ...record, cursors });
+			await applyFromOrigin(T, peer, lateKey, 'late');
+			const store = T.auditStore;
+			const getRange = store.getRange;
+			const positional = [];
+			store.getRange = function (options) {
+				if (options?.startPositions) positional.push(options.startPositions);
+				return getRange.call(this, options);
+			};
+			let second;
+			try {
+				second = await resumed(T, clientId);
+			} finally {
+				store.getRange = getRange;
+			}
+			assert.strictEqual(second.requests[0][LOG_CURSORS], true, 'they name nothing in this node’s logs');
+			assert.deepStrictEqual(positional, [], 'so no log is read from one');
+			assert.deepStrictEqual(values(second.received), ['after'], 'it resumes from its position alone');
+			assert.deepStrictEqual(second.closed, []);
+			await end(second);
+		});
+	}
 
 	it('resumes by key, as before, from a start that no pass certified and that is below the resume floor', async () => {
 		const { T, clientId, record } = await savedSession(1);
