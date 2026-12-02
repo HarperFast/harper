@@ -793,9 +793,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  # Submits the published OpenShift image to Red Hat Connect for certification, once the
-  # REDHAT_CERTIFICATION_COMPONENT_ID variable, the REDHAT_PYXIS_KEY secret and REDHAT_CERTIFY_ENABLED=true are
-  # set. Preflight's Docker Hub pull uses the DOCKERHUB_* credentials to avoid anonymous rate limits.
+  # Preflight's Docker Hub pull logs in to avoid anonymous rate limits.
   certify-openshift:
     name: Certify harperfast/harper-pro-openshift
     needs: [plan, pro-image-tags]

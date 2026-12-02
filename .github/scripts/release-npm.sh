@@ -50,8 +50,7 @@ readVersions() {
 	versions=$(npm view "$1" versions --json) || fail "could not read the versions of $1"
 }
 
-# The newest published version whose number starts with <line>. (X.Y, or X for a major); a stable release compares
-# only with stable ones.
+# <line> is X.Y or X. A stable release compares only with stable ones.
 newestOfLine() {
 	local line=$1 stable=$2 candidates
 	candidates=$(jq -r --arg prefix "$line." --argjson stable "$stable" \
@@ -94,7 +93,7 @@ selectTag() {
 	fi
 }
 
-# Sets registryState: absent, published (these bytes) or conflict (that version holds other bytes).
+# Sets registryState. conflict: that version is on the registry with other bytes.
 readState() {
 	local name=$1 version=$2 archive=$3 listed remote localIntegrity
 	readVersions "$name"
@@ -211,11 +210,6 @@ case "$command" in
 			esac
 			if [[ "$major" == false ]]; then
 				readVersions harper
-				# A version still holding its throwaway tag is not promoted yet, and may never be.
-				pending=$(jq -c '[keys[] | select(startswith("tmp-publish-")) | ltrimstr("tmp-publish-")]' <<< "$distTags") ||
-					fail "unreadable dist-tags: $distTags"
-				versions=$(jq -c --argjson pending "$pending" '(if type == "array" then . else [.] end) - $pending' <<< "$versions") ||
-					fail "unreadable versions: $versions"
 				newestOfMajor=$(newestOfLine "${2%%.*}" true) || exit 1
 				if [[ "$newestOfMajor" == "$2" ]]; then major=true; fi
 			fi

@@ -512,10 +512,11 @@ if (args[0] === 'view') {
 			assert.deepStrictEqual(aliases({ latest: '6.0.0' }, '5.6.1', ['5.6.0']), moves(false, true, true));
 			// A newer version published but never promoted (its promotion failed) does not hold the major tag back.
 			assert.deepStrictEqual(aliases({ latest: '5.5.0' }, '5.5.1', ['5.5.2']), moves(true, true, true));
-			// Nor, for an older major, does one still waiting for its promotion under the throwaway tag.
+			// For an older major, every published version counts, as it does for a line with no tag: a newer patch that
+			// is published but not promoted keeps the major tag until it is.
 			assert.deepStrictEqual(
 				aliases({ 'latest': '6.0.0', 'latest-5.5': '5.5.1', 'tmp-publish-5.5.2': '5.5.2' }, '5.5.1', ['5.5.0']),
-				moves(false, true, true)
+				moves(false, false, true)
 			);
 		});
 	});
