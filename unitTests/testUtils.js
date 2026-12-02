@@ -6,7 +6,15 @@ const env = require('#src/utility/environment/environmentManager');
 const assert = require('node:assert');
 const COMMON_TEST_TERMS = require('./commonTestTerms.js');
 const systemSchema = require('../json/systemSchema.json');
-const { table: ensure_table, resetDatabases, resolveDatabaseStorageRoot } = require('#src/resources/databases');
+const { cpSync } = require('node:fs');
+const { getRegistryStatus } = require('@harperfast/rocksdb-js');
+const {
+	closeDatabase,
+	table: ensure_table,
+	resetDatabases,
+	resolveDatabaseStorageRoot,
+} = require('#src/resources/databases');
+const { acquireRestoreLock, releaseRestoreLock } = require('#src/dataLayer/restoreMarker');
 const terms = require('#src/utility/hdbTerms');
 const harperBridge = require('#src/dataLayer/harperBridge/harperBridge').default;
 const { getDatabases } = require('#src/resources/databases');
@@ -402,6 +410,34 @@ function setupTestDBPath() {
 	return dbPath;
 }
 
+/** Handles the process-wide rocksdb-js registry holds on the database at `rootPath`, across every thread. */
+function openHandlesOn(rootPath) {
+	const resolved = path.resolve(rootPath);
+	return getRegistryStatus()
+		.filter((instance) => path.resolve(instance.path) === resolved)
+		.reduce((total, instance) => total + (instance.refCount ?? 0), 0);
+}
+
+/**
+ * Close a RocksDB database and copy its directory to `destination`, outside the storage root. A closed
+ * directory stays discoverable: the next catalog rescan (every schema-change signal runs one) reopens it,
+ * and the reopened database's compaction tears a copy taken meanwhile. The restore lock keeps every rescan
+ * off it until the copy is done, as restore does; the forced rescan fails here if that ever stops holding.
+ */
+async function copyClosedDatabase(databaseName, rootPath, destination) {
+	const lock = acquireRestoreLock(rootPath);
+	try {
+		assert.strictEqual(await closeDatabase(databaseName, { requireClosed: true }), true, `${databaseName} was open`);
+		assert.strictEqual(openHandlesOn(rootPath), 0, `closing ${databaseName} released every handle`);
+		resetDatabases();
+		assert.strictEqual(openHandlesOn(rootPath), 0, `a rescan reopened ${databaseName} under its restore lock`);
+		cpSync(rootPath, destination, { recursive: true });
+	} finally {
+		releaseRestoreLock(lock);
+	}
+	return destination;
+}
+
 function systemDatabaseOnDisk() {
 	const storageRoot = resolveDatabaseStorageRoot('system');
 	// 'system' is a RocksDB directory, 'system.mdb' the LMDB file
@@ -765,6 +801,8 @@ module.exports = {
 	setTestPath,
 	getMockTestPath,
 	setupTestDBPath,
+	openHandlesOn,
+	copyClosedDatabase,
 	ensureSystemTables,
 	seedUsers,
 	sortAsc,
