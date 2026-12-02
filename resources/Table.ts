@@ -7105,7 +7105,6 @@ export function makeTable(options): TableResourceClass {
 			this.#evaluateWriteCondition(id, condition, transaction);
 			const replaying = transaction.isReplay === true;
 			assertDerivedIndexAdmission(options, transaction);
-			// resolved on first use: most replicated applies never need it
 			let thisNodeId: number | undefined;
 			const writerNodeId = options?.nodeId ?? (thisNodeId = getThisNodeId(auditStore));
 			const writtenHere = !options?.isNotification && !transaction.sourceApply && !replaying;
@@ -15857,7 +15856,7 @@ export function makeTable(options): TableResourceClass {
 		// read before the source is awaited: the database can close while it runs
 		let thisNodeId: number;
 		try {
-			thisNodeId = auditStore ? getThisNodeId(auditStore) : 0;
+			thisNodeId = getThisNodeId(auditStore);
 			inheritedTimestamp = context?.timestamp || context?.transaction?.timestamp;
 			fillKey = writeKeyId(id);
 			sourceTimestamp = inheritedTimestamp;
