@@ -28,7 +28,11 @@ import { ok, equal } from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import { startHarper, teardownHarper, getNextAvailableLoopbackAddress, targz } from '@harperfast/integration-testing';
 import { join } from 'node:path';
+<<<<<<< main
+import { sendOperation, readLog, stopNodeProcess } from './clusterShared.mjs';
+=======
 import { sendOperation, readLog, restartNode, stopNodeProcess, pollHealth } from './clusterShared.mjs';
+>>>>>>> harper-pro#718
 
 process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
 	import.meta.dirname ?? new URL('.', import.meta.url).pathname,
@@ -137,9 +141,13 @@ suite('Decode-drop recovery (harper-pro#537/#545)', { skip: !STRESS, timeout: 30
 	});
 
 	after(async () => {
+<<<<<<< main
+		// teardownHarper's argument must be a context: it early-returns on a falsy `ctx.harper`.
+=======
 		// Nodes restart during setup, so teardownHarper's spawned-child handle is stale — stop the
 		// live process first (see clusterShared.stopNodeProcess), and pass the { harper } shape:
 		// a bare node has no .harper, so teardownHarper silently no-ops and leaks the node.
+>>>>>>> harper-pro#718
 		await Promise.all(
 			[ctx.nodeA, ctx.nodeB].filter(Boolean).map(async (node) => {
 				await stopNodeProcess(node).catch(() => {});
