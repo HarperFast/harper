@@ -97,8 +97,11 @@ function positionsIn(log, base) {
 	return { after, start, follows };
 }
 
-/** Stands in for a log whose file holding any saved position was purged: a read from a position reports the gap. */
-function purged(T, logName) {
+/**
+ * Stands in for a log whose file holding any saved position was purged: a read from a position reports the gap, or
+ * with `refused` the log will not open at the position at all.
+ */
+function purged(T, logName, refused) {
 	const store = T.auditStore;
 	const log = store.logByName.get(logName);
 	const index = store.nodeLogs.indexOf(log);
@@ -112,7 +115,11 @@ function purged(T, logName) {
 	// a native log takes no property of its own, so the store's entry for it is stood in for
 	const reporting = {
 		name: log.name,
-		query: (options) => (options.startPosition ? gap(options.startPosition) : log.query(options)),
+		query: (options) => {
+			if (!options.startPosition) return log.query(options);
+			if (refused) throw new TypeError('Invalid start position');
+			return gap(options.startPosition);
+		},
 		getStats: () => log.getStats(),
 	};
 	store.logByName.set(logName, reporting);
@@ -235,6 +242,16 @@ describe('Subscription positions per transaction log (harper#3790)', function ()
 				assert.deepStrictEqual(read(undefined), [], 'or not at all');
 			} finally {
 				restore();
+			}
+			const restoreRefusing = purged(T, peerName, true);
+			try {
+				assert.deepStrictEqual(
+					read(base + 35).map(([key]) => key),
+					[50, 40, 60],
+					'as is a log that will not open at the position'
+				);
+			} finally {
+				restoreRefusing();
 			}
 		});
 
@@ -457,7 +474,11 @@ describe('Subscription positions per transaction log (harper#3790)', function ()
 				const cursors = { takenThrough: position, logs, savedBy: { ...savedBy, run: 'an-earlier-run' } };
 				({ events } = await replayed(T, resume, cursors));
 			});
-			assert.deepStrictEqual([...reads[0]], [...logs.keys()].map((log) => [log, undefined]), 'no position is read from');
+			assert.deepStrictEqual(
+				[...reads[0]],
+				[...logs.keys()].map((log) => [log, undefined]),
+				'no position is read from'
+			);
 			assert.deepStrictEqual(
 				events.map((event) => event.value.value),
 				['live'],
