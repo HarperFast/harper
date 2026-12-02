@@ -53,3 +53,19 @@ export async function materializeOperationResponse(response: any): Promise<any> 
 	}
 	return response;
 }
+
+/**
+ * Encodes an operation's result as its answer: `requestId` is on the result only while `encodeAnswer` runs, so the
+ * encoder sees the same object, hooks included, and the operation gets its result back as it returned it. Only an
+ * own data property is put back. A result that defines `requestId` as an accessor keeps what its setter did.
+ */
+export function withRequestId<T>(result: any, requestId: unknown, encodeAnswer: (answer: any) => T): T {
+	const slot = Object.getOwnPropertyDescriptor(result, 'requestId');
+	result.requestId = requestId;
+	try {
+		return encodeAnswer(result);
+	} finally {
+		if (!slot) Reflect.deleteProperty(result, 'requestId');
+		else if ('value' in slot) Reflect.set(result, 'requestId', slot.value);
+	}
+}

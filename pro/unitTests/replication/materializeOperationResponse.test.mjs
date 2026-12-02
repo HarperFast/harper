@@ -13,7 +13,7 @@
 
 import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
-import { materializeOperationResponse } from '#src/pro/replication/materializeOperationResponse';
+import { materializeOperationResponse, withRequestId } from '#src/pro/replication/materializeOperationResponse';
 
 describe('materializeOperationResponse', () => {
 	it('drains an async iterable into a { results } array (the get_analytics fan-out case)', async () => {
@@ -145,5 +145,73 @@ describe('materializeOperationResponse', () => {
 	it('returns null and undefined unchanged', async () => {
 		assert.equal(await materializeOperationResponse(null), null);
 		assert.equal(await materializeOperationResponse(undefined), undefined);
+	});
+});
+
+describe('withRequestId', () => {
+	const snapshot = (answer) => JSON.stringify(answer);
+
+	it('shows the encoder the result itself with the requestId, and takes it off again', () => {
+		const result = { message: 'ok' };
+		const seen = withRequestId(result, 7, (answer) => {
+			assert.equal(answer, result);
+			return snapshot(answer);
+		});
+		assert.equal(seen, '{"message":"ok","requestId":7}');
+		assert.deepEqual(Object.keys(result), ['message']);
+	});
+
+	it("puts back the result's own requestId, in place", () => {
+		const result = { requestId: 'its own', message: 'ok' };
+		assert.equal(withRequestId(result, 7, snapshot), '{"requestId":7,"message":"ok"}');
+		assert.deepEqual(Object.entries(result), [
+			['requestId', 'its own'],
+			['message', 'ok'],
+		]);
+	});
+
+	it('takes it off when the encoder throws, and rethrows', () => {
+		const absent = { message: 'ok' };
+		const own = { message: 'ok', requestId: undefined };
+		for (const result of [absent, own])
+			assert.throws(
+				() =>
+					withRequestId(result, 7, () => {
+						throw new Error('cannot encode');
+					}),
+				/cannot encode/
+			);
+		assert.deepEqual(Object.keys(absent), ['message']);
+		assert.deepEqual(Object.getOwnPropertyDescriptor(own, 'requestId'), {
+			value: undefined,
+			writable: true,
+			enumerable: true,
+			configurable: true,
+		});
+	});
+
+	it('calls an accessor once, to set the requestId, and never to put a value back', () => {
+		const written = [];
+		const result = {
+			get requestId() {
+				return written.at(-1);
+			},
+			set requestId(value) {
+				written.push(value);
+			},
+		};
+		assert.equal(withRequestId(result, 7, snapshot), '{"requestId":7}');
+		assert.deepEqual(written, [7]);
+	});
+
+	it('returns what was encoded when the result can no longer be changed', () => {
+		const result = { message: 'ok' };
+		const seen = withRequestId(result, 7, (answer) => snapshot(Object.freeze(answer)));
+		assert.equal(seen, '{"message":"ok","requestId":7}');
+	});
+
+	it('throws, as the assignment always has, on a result that cannot take a requestId', () => {
+		for (const result of [null, undefined, 'text', Object.freeze(new (class Answer {})())])
+			assert.throws(() => withRequestId(result, 7, snapshot), TypeError);
 	});
 });
