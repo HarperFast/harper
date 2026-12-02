@@ -1,15 +1,15 @@
 name: Pro YCSB Single-Node
 
-# Single-node YCSB load test on ubuntu-latest (shared runner).
-# Runs on every PR and on manual dispatch for branch-vs-main comparisons.
-# auto-push is gated to main, so PR runs compare against the baseline without
-# polluting the trend history. Absolute numbers vary on shared runners — treat
-# them as a directional signal, not a hardware-representative benchmark.
-# For a production-realistic comparison use the cluster YCSB (workflow_dispatch
-# on ycsb-cluster-nightly.yml from the branch you want to compare).
+# No trend history and no regression alert: ubuntu-latest lands on hardware that
+# differs by up to ~2.7x in this test with no code change (ycsb-nightly.yml measured
+# the same commit that far apart on consecutive nights), so comparing one run against
+# one stored baseline alerts on unrelated PRs. The trend lives in ycsb-nightly.yml;
+# for a production-realistic comparison use the cluster YCSB (workflow_dispatch on
+# pro-ycsb-cluster-nightly.yml from the branch to compare).
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     branches-ignore:
       - 'v5.0'
   workflow_dispatch:
@@ -30,14 +30,24 @@ on:
         default: 'C,B,A,F,D,E'
 
 permissions:
-  contents: write # github-action-benchmark pushes trend history to the gh-pages branch
-  pull-requests: write # github-action-benchmark posts alert comments on PRs
+  contents: read
+
+concurrency:
+  # A rerun of an older commit gets its own group, so it can't cancel the current head's run.
+  group: ${{ github.workflow }}-${{ github.run_attempt == 1 && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   ycsb-single-node:
     name: Pro YCSB single-node (Node.js v26)
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # Inputs via env, not ${{ }} shell interpolation, so a free-form dispatch input
+    # can't inject shell commands.
+    env:
+      SCALE: ${{ github.event_name == 'pull_request' && 'quick' || github.event.inputs.scale || 'standard' }}
+      WORKLOADS: ${{ github.event.inputs.workloads || 'C,B,A,F,D,E' }}
 
     steps:
       - name: Checkout (with core submodule)
@@ -67,52 +77,25 @@ jobs:
           ln -sfn "$GITHUB_WORKSPACE/dist" dist
           test -f dist/bin/harper.js || { echo "dist/bin/harper.js missing — core build output not found"; exit 1; }
 
-      # Discard any lockfile churn from npm install so the gh-pages checkout
-      # that github-action-benchmark does below succeeds on a clean working tree.
-      - name: Restore lockfile churn
-        run: git checkout -- package-lock.json package-lock.json || true
-
       - name: Run YCSB load test
-        # Pass inputs via env to prevent shell injection from free-form dispatch inputs.
-        # Pull requests use 'quick' scale for faster CI feedback.
-        env:
-          SCALE: ${{ github.event_name == 'pull_request' && 'quick' || github.event.inputs.scale || 'standard' }}
-          WORKLOADS: ${{ github.event.inputs.workloads || 'C,B,A,F,D,E' }}
         run: |
           node benchmarks/ycsb/run-single-node.mts --scale="$SCALE" --workloads="$WORKLOADS"
 
       - name: Convert results to benchmark format
         run: node benchmarks/ycsb/to-benchmark-json.mts benchmarks/ycsb/results/ycsb-single-node-latest.json benchmarks/ycsb/bench-out
 
-      - name: Track throughput trend
-        uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
-        with:
-          name: YCSB Throughput (single-node)
-          tool: customBiggerIsBetter
-          output-file-path: benchmarks/ycsb/bench-out/throughput.json
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          auto-push: ${{ github.ref == 'refs/heads/main' }}
-          comment-on-alert: true
-          fail-on-alert: false
-          alert-threshold: '130%'
-          alert-comment-cc-users: '@kriszyp'
-
-      - name: Track latency (p99) trend
-        uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
-        with:
-          name: YCSB Latency p99 (single-node)
-          tool: customSmallerIsBetter
-          output-file-path: benchmarks/ycsb/bench-out/latency.json
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          # The throughput step above already fetched gh-pages into a local ref in
-          # this same job/workspace. A second fetch of the same ref fails with a
-          # non-fast-forward rejection, so reuse the already-fetched local ref.
-          skip-fetch-gh-pages: true
-          auto-push: ${{ github.ref == 'refs/heads/main' }}
-          comment-on-alert: true
-          fail-on-alert: false
-          alert-threshold: '160%'
-          alert-comment-cc-users: '@kriszyp'
+      - name: Write results to the job summary
+        run: |
+          {
+            echo "## Pro YCSB single-node ($SCALE scale)"
+            echo
+            echo "Runner CPU: $(sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo | head -1), $(nproc) vCPUs"
+            jq -r '[(.load // empty | select(.errors > 0) | "load \(.errors)"), (.workloads[] | select(.errors > 0) | "workload \(.name) \(.errors)")] | select(length > 0) | "\n**Failed requests:** " + join(", ")' benchmarks/ycsb/results/ycsb-single-node-latest.json
+            echo
+            echo '| Benchmark | Result |'
+            echo '| --- | --- |'
+            jq -r '.[] | "| \(.name) | \(.value) \(.unit) |"' benchmarks/ycsb/bench-out/throughput.json benchmarks/ycsb/bench-out/latency.json
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload results
         if: always()
