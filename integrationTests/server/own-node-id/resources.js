@@ -7,7 +7,7 @@ import { Resource, databases, server } from 'harper';
 const nativeRequire = createRequire(import.meta.url);
 const core = process.env.OWN_NODE_ID_FIXTURE_CORE;
 const { pack, unpack } = nativeRequire(join(core, '../node_modules/msgpackr'));
-const { getThisNodeId, exportIdMapping } = nativeRequire(join(core, 'resources/nodeIdMapping.js'));
+const { getThisNodeId, exportIdMapping, invalidateNodeNames } = nativeRequire(join(core, 'resources/nodeIdMapping.js'));
 const { commitAuditMetadata } = nativeRequire(join(core, 'resources/auditStore.js'));
 
 const { OwnNodeIdRecord } = databases.ownnodeid;
@@ -21,6 +21,7 @@ commitAuditMetadata(
 	},
 	'node id mapping'
 );
+invalidateNodeNames(OwnNodeIdRecord.auditStore);
 
 export class OwnNodeIdProbe extends Resource {
 	static loadAsInstance = false;

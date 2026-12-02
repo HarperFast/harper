@@ -1787,7 +1787,6 @@ describe('Audit log', () => {
 
 	it('addLogToMaps assigns nodeId 0 to the local log and populates nodeLogs[0]', () => {
 		const fakeLog = { query: () => null, addEntry: () => null, on: () => null };
-		// the id comes from the database's node-id mapping
 		const fakeRoot = {
 			useLog: () => fakeLog,
 			on: () => null,
