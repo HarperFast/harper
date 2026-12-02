@@ -13,7 +13,15 @@
 import assert from 'node:assert';
 import { expect } from 'chai';
 import sinon from 'sinon';
+<<<<<<< main
+import {
+	closeOnInboundMessageError,
+	copyFailureText,
+	shouldCloseOnRecordDecodeFailure,
+} from '#src/pro/replication/replicationConnection';
+=======
 import { closeOnInboundMessageError } from '#src/pro/replication/replicationConnection';
+>>>>>>> harper-pro#717
 
 describe('copyFailureText', () => {
 	it('is one bounded line', () => {

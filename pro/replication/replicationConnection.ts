@@ -12239,6 +12239,21 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						},
 						auditStore?.rootStore,
 						(blob) => {
+<<<<<<< main
+							const repairTarget = repairTargets?.[repairIndex++];
+							const localBlob = receiveBlobs(
+								blob,
+								id,
+								copyFrameIndex,
+								repairTarget,
+								tableDecoder.name,
+								localSourceNodeId
+							);
+							// An in-place-repaired blob is a file a committed record already references (possibly a
+							// coalesced reuse from an earlier record in this message) — never let the decode-failure
+							// cleanup below unlink it.
+							if (!inPlaceRepairedBlobs.has(localBlob)) (receivedBlobs ??= []).push(localBlob);
+=======
 							let localBlob;
 							try {
 								localBlob = receiveBlobs(blob, id);
@@ -12248,6 +12263,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 								throw new BlobSetupError(blobSetupFault);
 							}
 							(receivedBlobs ??= []).push(localBlob);
+>>>>>>> harper-pro#717
 							return localBlob;
 						}
 					);
