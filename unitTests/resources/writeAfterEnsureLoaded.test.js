@@ -8,14 +8,25 @@ const { table } = require('#src/resources/databases');
 const { Resource } = require('#src/resources/Resource');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { transaction } = require('#src/resources/transaction');
-const { setSourceFillLockTimeoutForTesting } = require('#src/resources/Table');
+const { INVALIDATED, setSourceFillLockTimeoutForTesting } = require('#src/resources/Table');
+const { timestampBelow } = require('#src/resources/originClosedFloor');
 const { setTimeout: delay } = require('node:timers/promises');
 
+const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
+
 describe('Write after ensureLoaded() on a caching table', function () {
-	let Target, sourceGets, reportLastModified, sourceGate, sourceStarted, sourceValue;
+	let Target, OtherDb, sourceGets, reportLastModified, sourceGate, sourceStarted, sourceValue;
 	before(function () {
 		setupTestDBPath();
 		setMainIsWorker(true);
+		OtherDb = table({
+			database: 'write_after_ensure_loaded_other',
+			table: 'Other',
+			attributes: [
+				{ name: 'id', isPrimaryKey: true },
+				{ name: 'value', indexed: true },
+			],
+		});
 		Target = table({
 			database: 'write_after_ensure_loaded',
 			table: 'Target',
@@ -49,9 +60,17 @@ describe('Write after ensureLoaded() on a caching table', function () {
 	});
 
 	// the fill holds the record lock until its background commit settles
-	async function settledValue(id) {
+	async function settledEntry(id) {
 		await waitFor(() => !Target.primaryStore.hasLock(id));
-		return Target.primaryStore.getEntry(id).value.value;
+		return Target.primaryStore.getEntry(id);
+	}
+
+	async function settledValue(id) {
+		return (await settledEntry(id)).value.value;
+	}
+
+	function separateTxn(fn) {
+		return transaction({}, (txn) => fn(txn.getContext()));
 	}
 
 	function writerAfterLoad(beforeWrite, load = (resource) => resource.ensureLoaded()) {
@@ -243,5 +262,207 @@ describe('Write after ensureLoaded() on a caching table', function () {
 		assert.equal(await settledValue('read-only'), 7);
 		assert.equal((await Target.get('read-only')).value, 7);
 		assert.equal(sourceGets, 1);
+	});
+
+	it('caches a fill over a concurrent invalidation when a stale-snapshot transaction pins its clock mid-fill', async function () {
+		this.timeout(30_000);
+		await Target.get('warm');
+		await settledValue('warm');
+		let releaseSource;
+		sourceGate = new Promise((resolve) => (releaseSource = resolve));
+		const fetching = new Promise((resolve) => (sourceStarted = resolve));
+		sourceValue = 9;
+		try {
+			const context = {};
+			await transaction(context, async () => {
+				await Target.get('warm', context);
+				await separateTxn((other) => Target.put('stale-inv', { value: 1 }, other));
+				await separateTxn((other) => Target.invalidate('stale-inv', other));
+				assert.ok(Target.primaryStore.getEntry('stale-inv').metadataFlags & INVALIDATED);
+				const loading = Target.get('stale-inv', context);
+				await fetching;
+				sourceGate = undefined;
+				assert.ok(Target.primaryStore.getEntry('stale-inv').metadataFlags & INVALIDATED);
+				await Target.put('stale-inv-pin', { value: 2 }, context);
+				releaseSource();
+				assert.equal((await loading).value, 9);
+			});
+		} finally {
+			releaseSource();
+		}
+		const entry = await settledEntry('stale-inv');
+		assert.equal(Boolean(entry.metadataFlags & INVALIDATED), false);
+		assert.equal(entry.value.value, 9);
+		assert.equal((await Target.get('stale-inv')).value, 9);
+		assert.equal(sourceGets, 1);
+	});
+
+	it('caches a fresher fill over an earlier concurrent put when a stale-snapshot transaction pins its clock mid-fill', async function () {
+		this.timeout(30_000);
+		await Target.get('warm');
+		await settledValue('warm');
+		let releaseSource;
+		sourceGate = new Promise((resolve) => (releaseSource = resolve));
+		const fetching = new Promise((resolve) => (sourceStarted = resolve));
+		sourceValue = 9;
+		try {
+			const context = {};
+			await transaction(context, async () => {
+				await Target.get('warm', context);
+				await separateTxn((other) => Target.put('stale-older-put', { value: 1 }, other));
+				assert.equal(Target.primaryStore.getEntry('stale-older-put').value.value, 1);
+				const loading = Target.get('stale-older-put', context);
+				await fetching;
+				sourceGate = undefined;
+				assert.equal(Target.primaryStore.getEntry('stale-older-put').value.value, 1);
+				await Target.put('stale-older-put-pin', { value: 2 }, context);
+				releaseSource();
+				assert.equal((await loading).value, 9);
+			});
+		} finally {
+			releaseSource();
+		}
+		const entry = await settledEntry('stale-older-put');
+		assert.equal(Boolean(entry.metadataFlags & INVALIDATED), false);
+		assert.equal(entry.value.value, 9);
+	});
+
+	it('keeps a concurrent newer put committed during the source call when the requester pins its clock mid-fill', async function () {
+		this.timeout(30_000);
+		await Target.get('warm');
+		await settledValue('warm');
+		let releaseSource;
+		sourceGate = new Promise((resolve) => (releaseSource = resolve));
+		const fetching = new Promise((resolve) => (sourceStarted = resolve));
+		sourceValue = 7;
+		try {
+			const context = {};
+			await transaction(context, async () => {
+				await Target.get('warm', context);
+				const loading = Target.get('stale-newer-put', context);
+				await fetching;
+				sourceGate = undefined;
+				await separateTxn((other) => Target.put('stale-newer-put', { value: 99 }, other));
+				assert.equal(Target.primaryStore.getEntry('stale-newer-put').value.value, 99);
+				await Target.put('stale-newer-put-pin', { value: 2 }, context);
+				releaseSource();
+				await loading;
+			});
+		} finally {
+			releaseSource();
+		}
+		const entry = await settledEntry('stale-newer-put');
+		assert.equal(Boolean(entry.metadataFlags & INVALIDATED), false);
+		assert.equal(entry.value.value, 99);
+	});
+
+	it('keeps a write when a pinned transaction reads the same cold key twice with the first fill settled in between', async function () {
+		this.timeout(30_000);
+		let releaseSource;
+		try {
+			const context = {};
+			await transaction(context, async () => {
+				await Target.put('repeat-cold-pin', { value: 1 }, context);
+				assert.equal((await Target.get('repeat-cold', context)).value, 7);
+				const firstEntry = await settledEntry('repeat-cold');
+				assert.equal(firstEntry.value.value, 7);
+				if (!isLMDB) {
+					const pin = context.transaction.timestamp;
+					assert.equal(firstEntry.version, timestampBelow(pin));
+					sourceGate = new Promise((resolve) => (releaseSource = resolve));
+					const fetching = new Promise((resolve) => (sourceStarted = resolve));
+					const secondLoad = Target.get('repeat-cold', context);
+					await fetching;
+					sourceGate = undefined;
+					releaseSource();
+					await secondLoad;
+				} else {
+					await Target.get('repeat-cold', context);
+				}
+				await Target.put('repeat-cold', { value: 8 }, context);
+			});
+		} finally {
+			releaseSource?.();
+		}
+		const entry = await settledEntry('repeat-cold');
+		assert.equal(Boolean(entry.metadataFlags & INVALIDATED), false);
+		assert.equal(entry.value.value, 8);
+	});
+
+	it('keeps a write after ensureLoaded() in database B after writing database A when the record was concurrently invalidated', async function () {
+		await Target.get('warm');
+		await settledValue('warm');
+		sourceValue = 9;
+		const context = {};
+		await transaction(context, async () => {
+			await OtherDb.put('cross-db-a1', { value: 1 }, context);
+			await Target.get('warm', context);
+			await separateTxn((other) => Target.put('cross-db-put', { value: 2 }, other));
+			await separateTxn((other) => Target.invalidate('cross-db-put', other));
+			assert.ok(Target.primaryStore.getEntry('cross-db-put').metadataFlags & INVALIDATED);
+			await writerAfterLoad().put('cross-db-put', { value: 8 }, context);
+		});
+		const entry = await settledEntry('cross-db-put');
+		assert.equal(Boolean(entry.metadataFlags & INVALIDATED), false);
+		assert.equal(entry.value.value, 8);
+		assert.equal((await OtherDb.get('cross-db-a1')).value, 1);
+	});
+
+	it('keeps a write after ensureLoaded() in database B after writing database A when invalidated during the source call', async function () {
+		this.timeout(30_000);
+		let releaseSource;
+		sourceGate = new Promise((resolve) => (releaseSource = resolve));
+		const fetching = new Promise((resolve) => (sourceStarted = resolve));
+		sourceValue = 9;
+		try {
+			const context = {};
+			await transaction(context, async () => {
+				await OtherDb.put('cross-db-a2', { value: 1 }, context);
+				const putting = writerAfterLoad().put('cross-db-put-during', { value: 8 }, context);
+				await fetching;
+				sourceGate = undefined;
+				await separateTxn((other) => Target.put('cross-db-put-during', { value: 2 }, other));
+				await separateTxn((other) => Target.invalidate('cross-db-put-during', other));
+				assert.ok(Target.primaryStore.getEntry('cross-db-put-during').metadataFlags & INVALIDATED);
+				releaseSource();
+				await putting;
+			});
+		} finally {
+			releaseSource();
+		}
+		const entry = await settledEntry('cross-db-put-during');
+		assert.equal(Boolean(entry.metadataFlags & INVALIDATED), false);
+		assert.equal(entry.value.value, 8);
+	});
+
+	it('caches a read-only fill in database B after writing database A when the record was concurrently invalidated', async function () {
+		await Target.get('warm');
+		await settledValue('warm');
+		sourceValue = 9;
+		const context = {};
+		await transaction(context, async () => {
+			await OtherDb.put('cross-db-a3', { value: 1 }, context);
+			await Target.get('warm', context);
+			await separateTxn((other) => Target.put('cross-db-read', { value: 2 }, other));
+			await separateTxn((other) => Target.invalidate('cross-db-read', other));
+			assert.ok(Target.primaryStore.getEntry('cross-db-read').metadataFlags & INVALIDATED);
+			assert.equal((await Target.get('cross-db-read', context)).value, 9);
+		});
+		const entry = await settledEntry('cross-db-read');
+		assert.equal(Boolean(entry.metadataFlags & INVALIDATED), false);
+		assert.equal(entry.value.value, 9);
+		assert.equal((await Target.get('cross-db-read')).value, 9);
+		assert.equal(sourceGets, 1);
+	});
+
+	it('honors an explicit context.timestamp on a fill', async function () {
+		const explicitTimestamp = Date.now() - 500;
+		const context = { timestamp: explicitTimestamp };
+		await transaction(context, async () => {
+			assert.equal((await Target.get('explicit-ts', context)).value, 7);
+		});
+		const entry = await settledEntry('explicit-ts');
+		assert.equal(entry.value.value, 7);
+		assert.equal(entry.version, explicitTimestamp);
 	});
 });
