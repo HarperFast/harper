@@ -1354,9 +1354,8 @@ function auditStoreOf(topic: string): any {
 	return resources.getMatch(topic.split('?')[0], 'mqtt')?.Resource?.auditStore;
 }
 
-function originNameOf(topic: string, origin: number | undefined): string | undefined {
+function originNameOf(auditStore: any, origin: number | undefined): string | undefined {
 	if (origin === undefined) return;
-	const auditStore = auditStoreOf(topic);
 	if (origin === getThisNodeId(auditStore)) return getThisNodeName();
 	if (!auditStore) return;
 	return getNodeNameForId(auditStore, origin, true);
@@ -1534,9 +1533,10 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 				state.receivedThrough = replaced.receivedThrough;
 				state.resend = replaced.resend;
 				// the replacement replays from the position, so a delivery still awaiting its PUBREC keeps its id
+				const auditStore = auditStoreOf(subscription.topic);
 				for (const [messageId, sent] of replaced.unacked) {
 					if (this.awaitingAcks?.get(messageId)?.qos !== 2) continue;
-					const originName = originNameOf(subscription.topic, sent.origin);
+					const originName = originNameOf(auditStore, sent.origin);
 					(state.resend ??= new Map()).set(
 						slotOf(sent.key, sent.ordinal),
 						originName === undefined
@@ -2196,8 +2196,9 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 			if (state.receivedThrough !== undefined) saved.receivedThrough = state.receivedThrough;
 			if (qos === 2) {
 				const inFlight: [...DeliveryIdentity, number, string?][] = [...(state.resend?.values() ?? [])];
+				const auditStore = auditStoreOf(topic);
 				for (const [messageId, { key, ordinal, id, origin }] of state.unacked) {
-					const originName = originNameOf(topic, origin);
+					const originName = originNameOf(auditStore, origin);
 					inFlight.push(
 						originName === undefined ? [key, ordinal, id, messageId] : [key, ordinal, id, messageId, originName]
 					);
