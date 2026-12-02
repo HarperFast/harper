@@ -4,6 +4,7 @@ const { table } = require('#src/resources/databases');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { LOCAL_ONLY } = require('#src/resources/auditStore');
 const { ResumeHistoryUnavailableError } = require('#src/utility/errors/hdbError');
+const { RESENDS_RELOAD_IN_BAND } = require('#src/resources/Table');
 const {
 	DatabaseTransaction,
 	replicationConfirmation: setReplicationConfirmation,
@@ -234,6 +235,9 @@ describe('a replay that crosses a reload marker', () => {
 	}
 
 	const delivered = (events) => events.filter((event) => !(event instanceof Error)).map((event) => event.value?.value);
+	// an in-band consumer is also sent the event that moves its position to the marker
+	const rows = (events) => events.filter((event) => event.type !== 'checkpoint');
+	const movesPosition = (events) => events.some((event) => event.type === 'checkpoint');
 	const errors = (events) => events.filter((event) => event instanceof Error);
 	const saw = (events) => () =>
 		`saw ${JSON.stringify(events.map((event) => (event instanceof Error ? `${event.name}: ${event.message}` : [event.type, event.id, event.value?.value])))}`;
@@ -241,6 +245,22 @@ describe('a replay that crosses a reload marker', () => {
 		const last = events.at(-1);
 		return last instanceof ResumeHistoryUnavailableError && /bulk reload/.test(last.message);
 	};
+
+	const inBand = { reportProgress: true, [RESENDS_RELOAD_IN_BAND]: true };
+	const resending = (label) =>
+		label === 'root'
+			? [
+					['', {}],
+					[' in band', inBand],
+				]
+			: [['', {}]];
+	const refusing = (label) =>
+		label === 'root'
+			? [['', { reportProgress: true }]]
+			: [
+					['', { reportProgress: true }],
+					[' in band', inBand],
+				];
 
 	const scopes = [
 		['root', {}, pathId, ['back', 'other-back']],
@@ -250,55 +270,71 @@ describe('a replay that crosses a reload marker', () => {
 	];
 
 	for (const [label, scope, id, backfilled] of scopes) {
-		it(`re-delivers the current ${label} scope after a startTime replay across the marker`, async () => {
-			const { T, startTime } = await reloadedAfterPosition(undefined, id);
-			const { subscription, events } = await subscribed(T, { startTime, ...scope });
-			await waitFor(() => backfilled.every((value) => delivered(events).includes(value)), { message: saw(events) });
-			await waitFor(() => delivered(events).includes('after'), { message: saw(events) });
-			if (label !== 'root') {
-				assert.ok(
-					!delivered(events).some((value) => String(value).startsWith('other')),
-					'the re-delivery keeps to the scope'
-				);
-			}
-			assert.ok(!events.some((event) => event.type === 'reload'), 'the marker is not delivered as an event');
-			assert.deepStrictEqual(errors(events), []);
-			assert.strictEqual(subscription.closed, false);
-			subscription.end();
-		});
+		for (const [consumer, request] of resending(label)) {
+			it(`re-delivers the current ${label} scope after a startTime replay across the marker${consumer}`, async () => {
+				const { T, startTime } = await reloadedAfterPosition(undefined, id);
+				const { subscription, events } = await subscribed(T, { startTime, ...request, ...scope });
+				await waitFor(() => backfilled.every((value) => delivered(rows(events)).includes(value)), {
+					message: saw(events),
+				});
+				await waitFor(() => delivered(rows(events)).includes('after'), { message: saw(events) });
+				if (label !== 'root') {
+					assert.ok(
+						!delivered(rows(events)).some((value) => String(value).startsWith('other')),
+						'the re-delivery keeps to the scope'
+					);
+				}
+				assert.ok(!events.some((event) => event.type === 'reload'), 'the marker is not delivered as an event');
+				assert.deepStrictEqual(errors(events), []);
+				assert.strictEqual(subscription.closed, false);
+				assert.strictEqual(movesPosition(events), Boolean(request[RESENDS_RELOAD_IN_BAND]));
+				if (request[RESENDS_RELOAD_IN_BAND]) assert.strictEqual(subscription.unresumableThrough, Infinity);
+				subscription.end();
+			});
+		}
 
-		it(`refuses a ${label} startTime replay that reports progress, at the marker`, async () => {
-			const { T, startTime } = await reloadedAfterPosition(undefined, id);
-			const { subscription, events } = await subscribed(T, { startTime, reportProgress: true, ...scope });
-			await waitFor(() => subscription.closed, { message: saw(events) });
-			assert.ok(refused(events), `refused with the 410, not ${events.at(-1)}`);
-			assert.strictEqual(events.at(-1).code, 'RESUME_HISTORY_UNAVAILABLE');
-			assert.ok(!delivered(events).includes('after'), 'nothing past the marker is delivered');
-		});
+		for (const [consumer, request] of refusing(label)) {
+			it(`refuses a ${label} startTime replay that reports progress${consumer}, at the marker`, async () => {
+				const { T, startTime } = await reloadedAfterPosition(undefined, id);
+				const { subscription, events } = await subscribed(T, { startTime, ...request, ...scope });
+				await waitFor(() => subscription.closed, { message: saw(events) });
+				assert.ok(refused(events), `refused with the 410, not ${events.at(-1)}`);
+				assert.strictEqual(events.at(-1).code, 'RESUME_HISTORY_UNAVAILABLE');
+				assert.ok(!delivered(events).includes('after'), 'nothing past the marker is delivered');
+			});
+		}
 
-		it(`hands a previousCount backfill across the marker the current ${label} scope, spending no slot on it`, async function () {
-			// collection previousCount reads the log in reverse, which the RocksDB transaction log cannot
-			if (!isLMDB) return this.skip();
-			const { T } = await reloadedAfterPosition(undefined, id);
-			const slots = label === 'root' ? 3 : 2;
-			const history = label === 'root' ? ['before', 'after', 'other-after'] : ['before', 'after'];
-			const { subscription, events } = await subscribed(T, { previousCount: slots, ...scope });
-			await waitFor(() => backfilled.every((value) => delivered(events).includes(value)), { message: saw(events) });
-			await waitFor(() => delivered(events).length >= history.length, { message: saw(events) });
-			assert.deepStrictEqual(delivered(events).slice(0, history.length), history);
-			assert.ok(!events.some((event) => event.type === 'reload'));
-			assert.deepStrictEqual(errors(events), []);
-			subscription.end();
-		});
+		for (const [consumer, request] of resending(label)) {
+			it(`hands a previousCount backfill across the marker the current ${label} scope, spending no slot on it${consumer}`, async function () {
+				// collection previousCount reads the log in reverse, which the RocksDB transaction log cannot
+				if (!isLMDB) return this.skip();
+				const { T } = await reloadedAfterPosition(undefined, id);
+				const slots = label === 'root' ? 3 : 2;
+				const history = label === 'root' ? ['before', 'after', 'other-after'] : ['before', 'after'];
+				const { subscription, events } = await subscribed(T, { previousCount: slots, ...request, ...scope });
+				await waitFor(() => backfilled.every((value) => delivered(rows(events)).includes(value)), {
+					message: saw(events),
+				});
+				await waitFor(() => delivered(rows(events)).length >= history.length, { message: saw(events) });
+				assert.deepStrictEqual(delivered(rows(events)).slice(0, history.length), history);
+				assert.ok(!events.some((event) => event.type === 'reload'));
+				assert.deepStrictEqual(errors(events), []);
+				assert.strictEqual(movesPosition(events), Boolean(request[RESENDS_RELOAD_IN_BAND]));
+				if (request[RESENDS_RELOAD_IN_BAND]) assert.strictEqual(subscription.unresumableThrough, Infinity);
+				subscription.end();
+			});
+		}
 
-		it(`refuses a ${label} previousCount backfill that reports progress, at the marker`, async function () {
-			if (!isLMDB) return this.skip();
-			const { T } = await reloadedAfterPosition(undefined, id);
-			const { subscription, events } = await subscribed(T, { previousCount: 10, reportProgress: true, ...scope });
-			await waitFor(() => subscription.closed, { message: saw(events) });
-			assert.ok(refused(events), `refused with the 410, not ${events.at(-1)}`);
-			assert.deepStrictEqual(delivered(events), [], 'none of the history is delivered');
-		});
+		for (const [consumer, request] of refusing(label)) {
+			it(`refuses a ${label} previousCount backfill that reports progress${consumer}, at the marker`, async function () {
+				if (!isLMDB) return this.skip();
+				const { T } = await reloadedAfterPosition(undefined, id);
+				const { subscription, events } = await subscribed(T, { previousCount: 10, ...request, ...scope });
+				await waitFor(() => subscription.closed, { message: saw(events) });
+				assert.ok(refused(events), `refused with the 410, not ${events.at(-1)}`);
+				assert.deepStrictEqual(delivered(events), [], 'none of the history is delivered');
+			});
+		}
 	}
 
 	it('keeps its cursor before the marker until the current scope is handed off', async () => {
@@ -447,9 +483,10 @@ describe('a replay that crosses a reload marker', () => {
 		subscription.end();
 	});
 
-	for (const [label, replayed] of [
-		['a replay', true],
-		['a live subscription', false],
+	for (const [label, replayed, request, closedWith] of [
+		['a replay', true, {}, /the consumer failed/],
+		['a live subscription', false, {}, /the consumer failed/],
+		['a live in-band progress subscription', false, inBand, /The current records could not be sent again/],
 	]) {
 		it(`ends ${label} whose re-delivery fails, rather than leaving it open past the marker`, async () => {
 			const T = reloadTable();
@@ -457,16 +494,34 @@ describe('a replay that crosses a reload marker', () => {
 			const listener = (event) => {
 				if (event.value?.value === 'back') throw new Error('the consumer failed');
 			};
-			const live = replayed ? undefined : await T.subscribe({ omitCurrent: true, listener });
+			const live = replayed ? undefined : await T.subscribe({ omitCurrent: true, ...request, listener });
 			await backfill(T, 'team/back', 'back');
 			await T.writeReloadMarker();
 			const subscription = live ?? (await T.subscribe({ startTime, listener }));
 			await waitFor(() => subscription.closed);
-			assert.match(String(subscription.closedWith), /the consumer failed/);
+			assert.match(String(subscription.closedWith), closedWith);
+			if (request[RESENDS_RELOAD_IN_BAND]) assert.strictEqual(subscription.closedWith.statusCode, 410);
 			if (!replayed) return;
 			const { subscription: resumed, events } = await subscribed(T, { startTime: subscription.startTime });
 			await waitFor(() => delivered(events).includes('back'), { message: saw(events) });
 			resumed.end();
+		});
+	}
+
+	for (const [label, scope] of [
+		['a single record', { id: 'team/back' }],
+		['a string prefix', { id: 'team/', isCollection: true }],
+		// its scan range also takes in other keys
+		['a numeric prefix', { id: 5, isCollection: true }],
+	]) {
+		it(`ends a live in-band subscription to ${label}, whose re-send cannot cover what the copy changed`, async () => {
+			const T = reloadTable();
+			await T.put('team/back', { value: 'before' });
+			const { subscription, events } = await subscribed(T, { omitCurrent: true, ...inBand, ...scope });
+			await backfill(T, 'team/back', 'back');
+			await T.writeReloadMarker();
+			await waitFor(() => subscription.closed, { message: saw(events) });
+			assert.ok(refused(events), `refused with the 410, not ${events.at(-1)}`);
 		});
 	}
 });

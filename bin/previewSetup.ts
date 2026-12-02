@@ -1,6 +1,7 @@
 import chalk from 'chalk';
-import { accessSync, constants, existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { accessSync, constants, existsSync, linkSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { prompts } from '../utility/interactivePrompts.ts';
 import { cliOperations, transportContext } from './cliOperations.ts';
 import {
@@ -10,9 +11,13 @@ import {
 	readCheckoutWorkflow,
 	resolveGithubRepository,
 	resolveSetupTarget,
+	LOOPBACK_HOST,
+	passesTargetToDeployAction,
 	setupGithubVariable,
+	VariableNamesAnotherCluster,
 } from './deploySetupGithubActions.ts';
-import { fetchSecretsPublicKey, resolveDeployToken, sealDeployCredential } from './deploySetup.ts';
+import { ACTIONS_POLICY_DOCS, createActionsPolicy, prepareActionsPolicy } from './actionsEventPolicy.ts';
+import { fetchSecretsPublicKey, resolveDeployToken, sealDeployCredential, SecretNotGranted } from './deploySetup.ts';
 import {
 	CI_PREVIEW_OPERATIONS,
 	PREVIEW_CLEANUP_ENVIRONMENT,
@@ -24,7 +29,7 @@ import {
 	derivePreviewNames,
 } from '../utility/previewIdentity.ts';
 
-export const ACTIONS_POLICY_DOCS = 'https://docs.github.com/actions/how-tos/administer/control-workflow-execution';
+export { ACTIONS_POLICY_DOCS };
 
 function usageError(message: string): Error {
 	return Object.assign(new Error(message), { statusCode: 400 });
@@ -34,17 +39,26 @@ export interface StarterWorkflowOptions {
 	app: string;
 	branch: string;
 	environment?: string;
-	/** Passed to `harper preview deploy` only when it is not the target's default. */
+	/** Passed to the action only when it is not the target's default. */
 	domain?: string;
 	credential?: boolean;
 	shared?: boolean;
 }
 
 /**
- * The smallest workflow the preview policies match. It runs from the default branch and never checks out the PR, so a
- * PR cannot change what runs with the identity, and the cluster fetches the PR's commit itself. Cleanup runs in its own
- * environment, which carries no required reviewers, so a closure never waits for an approval. A deploy that waited
- * goes ahead only while the PR is open at its commit, and drops what it deployed if the PR closed meanwhile.
+ * Pinned by commit, so a moved tag cannot change what runs with the preview identity. Setup's workflow check does not
+ * read inside an action, so keeping a PR's code away from that identity rests on this version never checking out the
+ * PR's head: check that again before moving the pin.
+ */
+const DEPLOY_ACTION = 'HarperFast/deploy-action@a4a8af4e47add946657310b546f9e483d44b5cc5 # v1.0.1';
+
+/**
+ * The smallest workflow the preview policies match. It runs from the default branch and
+ * never checks out the PR, so a PR cannot change what runs with the identity, and the cluster fetches the PR's commit
+ * itself. Cleanup runs in its own environment, which carries no required reviewers, so a closure never waits for an
+ * approval. The action deploys only while the PR is open at its commit, and drops what it deployed if the PR closed
+ * meanwhile. Both jobs stay skipped until setup has set the target variable, so a copy committed before setup finishes
+ * runs nothing.
  */
 export function starterPreviewWorkflow({
 	app,
@@ -54,22 +68,24 @@ export function starterPreviewWorkflow({
 	credential,
 	shared,
 }: StarterWorkflowOptions): string {
-	const deployArguments = [
-		`app=${app}`,
-		'pr="$PR"',
-		'branch="$BRANCH"',
-		'by_ref=true',
-		'ref="$SHA"',
-		...(domain ? [`domain=${domain}`] : []),
-		...(credential ? ['credential=true'] : []),
-		...(shared ? ['branchedDatabases=false'] : []),
-	].join(' ');
 	const sameRepository = 'github.event.pull_request.head.repo.full_name == github.repository';
-	const setup = [
-		'      - uses: actions/setup-node@v7',
+	const job = (name: string, condition: string, jobEnvironment: string, step: string, extra: string[]) => [
+		`  ${name}:`,
+		`    if: vars.${PREVIEW_TARGET_VARIABLE} != '' && ${condition} && ${sameRepository}`,
+		'    runs-on: ubuntu-latest',
+		`    environment: ${jobEnvironment}`,
+		'    permissions:',
+		'      id-token: write',
+		'      pull-requests: write',
+		'      deployments: write',
+		...extra,
+		'    steps:',
+		`      - name: ${step}`,
+		`        uses: ${DEPLOY_ACTION}`,
 		'        with:',
-		'          node-version: 24',
-		'      - run: npm install --global harper@^5.4',
+		`          target: \${{ vars.${PREVIEW_TARGET_VARIABLE} }}`,
+		`          app: ${JSON.stringify(app)}`,
+		'          preview: true',
 	];
 	return [
 		'# Written by `harper preview setup`.',
@@ -80,72 +96,17 @@ export function starterPreviewWorkflow({
 		'    types: [opened, reopened, synchronize, closed]',
 		`    branches: [${JSON.stringify(branch)}]`,
 		'permissions: {}',
-		'env:',
-		`  HARPER_CLI_TARGET: \${{ vars.${PREVIEW_TARGET_VARIABLE} }}`,
-		'  PR: ${{ github.event.pull_request.number }}',
 		'jobs:',
-		'  deploy:',
-		`    if: github.event.action != 'closed' && ${sameRepository}`,
-		'    runs-on: ubuntu-latest',
-		`    environment: ${environment}`,
-		'    permissions:',
-		'      id-token: write',
-		'      pull-requests: read',
-		'    concurrency:',
-		'      group: harper-preview-${{ github.event.pull_request.number }}',
-		'    env:',
-		'      BRANCH: ${{ github.event.pull_request.head.ref }}',
-		'      SHA: ${{ github.event.pull_request.head.sha }}',
-		'      GH_TOKEN: ${{ github.token }}',
-		'    steps:',
-		...setup,
-		'      - run: |',
-		`          pr() { gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '.state + " " + .head.sha'; }`,
-		'          before=$(pr)',
-		'          if [ "$before" = "open $SHA" ]; then',
-		`            harper preview deploy ${deployArguments} || deployed=$?`,
-		'            # Closed while this deployed: its cleanup may have run first.',
-		'            after=$(pr)',
-		`            if [ "\${after%% *}" = closed ]; then harper preview drop app=${app} pr="$PR"; fi`,
-		'            exit "${deployed:-0}"',
-		'          fi',
-		'  cleanup:',
-		`    if: github.event.action == 'closed' && ${sameRepository}`,
-		'    runs-on: ubuntu-latest',
-		`    environment: ${PREVIEW_CLEANUP_ENVIRONMENT}`,
-		'    permissions:',
-		'      id-token: write',
-		'      pull-requests: read',
-		'    env:',
-		'      GH_TOKEN: ${{ github.token }}',
-		'    steps:',
-		...setup,
-		'      - run: |',
-		'          # A deploy still holding the preview answers 409 until it finishes; a reopened PR keeps its preview.',
-		'          for attempt in 1 2 3 4 5; do',
-		`            if state=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .state); then`,
-		'              [ "$state" = closed ] || exit 0',
-		`              harper preview drop app=${app} pr="$PR" && exit 0`,
-		'            fi',
-		'            sleep 30',
-		'          done',
-		'          exit 1',
+		...job('deploy', "github.event.action != 'closed'", environment, 'Deploy the preview', [
+			'    concurrency:',
+			'      group: harper-preview-${{ github.event.pull_request.number }}',
+		]),
+		...(credential ? ['          credential: true'] : []),
+		...(domain ? [`          domain: ${JSON.stringify(domain)}`] : []),
+		...(shared ? ['          branched_databases: false'] : []),
+		...job('cleanup', "github.event.action == 'closed'", PREVIEW_CLEANUP_ENVIRONMENT, 'Remove the preview', []),
 		'',
 	].join('\n');
-}
-
-function pullRequestTargetPolicyWarning(repository: string, isPrivate: boolean | undefined, workflow: string) {
-	if (isPrivate === true) return undefined;
-	return (
-		`${isPrivate === false ? `${repository} is public:` : `If ${repository} is public:`} from December 2, 2026, ` +
-		`GitHub Actions blocks pull_request_target in public repositories unless an Actions event policy allows it, ` +
-		`and previews stop.\n` +
-		`  In the repository's Settings > Actions > Policies, make sure an Active policy targets only ${workflow} ` +
-		`and its Restrict events allows pull_request_target, plus any other event that workflow runs on. ` +
-		`An organization policy for it must target ${repository} too, and an organization or enterprise policy ` +
-		`can still block it: Policy insights shows what was blocked.\n` +
-		`  ${ACTIONS_POLICY_DOCS}`
-	);
 }
 
 function previewApp(args: Record<string, any>): string {
@@ -175,6 +136,12 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 	const notes: string[] = [];
 	const repository = await resolveGithubRepository(args, interactive, notes);
 	const branch = rawStringArg(args, 'branch') ?? repository.defaultBranch ?? 'main';
+	if (repository.defaultBranch && branch !== repository.defaultBranch) {
+		throw usageError(
+			`pull_request_target runs the workflow from the default branch, ${repository.defaultBranch}, so trust policies ` +
+				`pinned at branch=${branch} could never match its runs. Leave branch= out. Nothing was changed.`
+		);
+	}
 	if (!rawStringArg(args, 'branch') && !repository.defaultBranch) {
 		notes.push(
 			`The repository's default branch was not looked up; the policies pin "${branch}" (pass branch= if not).`
@@ -188,6 +155,9 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 	const dataMode = rawStringArg(args, 'dataMode');
 	if (dataMode !== undefined && dataMode !== 'branched' && dataMode !== 'shared') {
 		throw usageError('`dataMode=` is `branched` (the default: each preview gets its own database branch) or `shared`');
+	}
+	if (args.actions_policy !== undefined && typeof args.actions_policy !== 'boolean') {
+		throw usageError('`actions_policy=` is `true` or `false`');
 	}
 	const maxPreviews = positiveNumber(args, 'maxPreviews', true);
 	const maxTtlDays = positiveNumber(args, 'maxTtlDays', false);
@@ -219,6 +189,19 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 					default: true,
 				})));
 	}
+	// The starter passes HARPER_PREVIEW_TARGET to deploy-action, whose target rules are narrower than the CLI's.
+	const passesToDeployAction =
+		writeWorkflow ||
+		(checkout?.content !== undefined && passesTargetToDeployAction(checkout.content, PREVIEW_TARGET_VARIABLE));
+	const target = new URL(audience);
+	if (passesToDeployAction && target.protocol === 'http:' && !LOOPBACK_HOST.test(target.hostname)) {
+		throw usageError(
+			`${writeWorkflow ? `The starter ${workflow}` : workflow} runs HarperFast/deploy-action, which refuses an http:// ` +
+				`target other than a loopback address, so it could never reach ${audience}. Set up previews against the ` +
+				`cluster's https:// URL, or ${writeWorkflow ? 'write your own workflow' : `change ${workflow}`}. Nothing was changed.`
+		);
+	}
+	const deployAction = passesToDeployAction ? `${workflow} passes it to HarperFast/deploy-action` : undefined;
 	if ((!checkout || (checkout.content === undefined && !writeWorkflow)) && args.allow_unverified !== true) {
 		throw usageError(
 			`Setup could not check ${workflow} ${checkout ? 'because it is not in this checkout' : `from a checkout of ${repository.fullName}`}, ` +
@@ -240,9 +223,30 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 			);
 		}
 	}
-	const policyWarning = pullRequestTargetPolicyWarning(repository.fullName, repository.private, workflow);
-	if (policyWarning) console.log(chalk.yellow(`! ${policyWarning}`));
-	assertGithubVariableSettable(repository, PREVIEW_TARGET_VARIABLE, audience, args.allow_unverified === true);
+	const starterWorkflow = starterPreviewWorkflow({
+		app,
+		branch,
+		environment,
+		domain: domain === defaultDomain ? undefined : domain,
+		credential,
+		shared: dataMode === 'shared',
+	});
+	const starter = writeWorkflow && checkout ? starterWorkflow : undefined;
+	const actionsPolicy = await prepareActionsPolicy({
+		repository,
+		workflow,
+		checkoutWorkflow: starter ?? checkout?.content,
+		starterWorkflow,
+		consent: args.actions_policy,
+		interactive,
+	});
+	assertGithubVariableSettable(
+		repository,
+		PREVIEW_TARGET_VARIABLE,
+		audience,
+		args.allow_unverified === true,
+		deployAction
+	);
 	// Before anything is written: a cluster without secret custody cannot hold the credential.
 	const secretsKey = credential ? await fetchSecretsPublicKey(transport) : undefined;
 	const token = secretsKey ? await resolveDeployToken(args, 'github') : undefined;
@@ -287,36 +291,89 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 		)
 	);
 
+	const unfinished: string[] = [];
 	if (secretsKey) {
-		const { secretName } = await sealDeployCredential(
-			{ ...args, token },
-			transport,
-			'github',
-			names.components,
-			secretsKey
-		);
-		console.log(
-			chalk.green(`✓ Sealed a GitHub credential for every preview of ${app} as secret "${secretName}".`) +
-				chalk.gray('\n  `harper preview deploy credential=true` uses it.')
-		);
+		try {
+			const { secretName } = await sealDeployCredential(
+				{ ...args, token },
+				transport,
+				'github',
+				names.components,
+				secretsKey,
+				false
+			);
+			console.log(
+				chalk.green(`✓ Sealed a GitHub credential for every preview of ${app} as secret "${secretName}".`) +
+					chalk.gray('\n  `harper preview deploy credential=true` uses it.')
+			);
+		} catch (error) {
+			unfinished.push(
+				error instanceof SecretNotGranted
+					? `The cluster is set up and holds the GitHub credential as secret "${error.secretName}", but granting it to ` +
+							`previews failed (${error.message}), so they may not be able to use it. Run setup again with credential=true to grant it.`
+					: `The cluster is set up, but the GitHub credential was not stored (${(error as Error).message}). ` +
+							'Run setup again with credential=true to seal it.'
+			);
+		}
 	}
-	if (writeWorkflow && checkout) {
-		writeFileSync(
-			checkout.path,
-			starterPreviewWorkflow({
-				app,
-				branch,
-				environment,
-				domain: domain === defaultDomain ? undefined : domain,
-				credential,
-				shared: dataMode === 'shared',
-			}),
-			{ flag: 'wx' }
-		);
-		console.log(chalk.green(`✓ Wrote ${workflow}. Commit it to ${branch}: pull_request_target runs it from there.`));
+	let workflowWritten = true;
+	if (starter && checkout) {
+		// Written whole under a name only this run uses, then linked into place, which fails rather than replace a file.
+		const staged = join(dirname(checkout.path), `.harper-starter-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
+		try {
+			writeFileSync(staged, starter, { flag: 'wx' });
+			linkSync(staged, checkout.path);
+			console.log(chalk.green(`✓ Wrote ${workflow}.`));
+		} catch (error) {
+			workflowWritten = false;
+			unfinished.push(
+				(error as NodeJS.ErrnoException).code === 'EEXIST'
+					? `The cluster is set up, but ${workflow} appeared while setup ran, so setup did not write it. Run setup again to check it.`
+					: `The cluster is set up, but ${workflow} was not written (${(error as Error).message}). Run setup again with write_workflow=true to write it.`
+			);
+		} finally {
+			try {
+				rmSync(staged, { force: true });
+			} catch {}
+		}
 	}
 	for (const note of notes) console.log(chalk.yellow(`  ${note}`));
-	setupGithubVariable(repository.fullName, PREVIEW_TARGET_VARIABLE, audience);
+	let anotherCluster = false;
+	try {
+		setupGithubVariable(repository.fullName, PREVIEW_TARGET_VARIABLE, audience, deployAction);
+	} catch (error) {
+		anotherCluster = error instanceof VariableNamesAnotherCluster;
+		unfinished.push((error as Error).message);
+	}
+	let policyPending = actionsPolicy.pending;
+	if (actionsPolicy.planned && workflowWritten && !anotherCluster) {
+		policyPending = !createActionsPolicy(repository, workflow, actionsPolicy.planned);
+	} else if (actionsPolicy.planned) {
+		unfinished.push(
+			anotherCluster
+				? `The Actions event policy was not created, since ${PREVIEW_TARGET_VARIABLE} names another cluster, where the workflow's runs would deploy.`
+				: `The Actions event policy was not created, since it allows the events of the ${workflow} setup did not write.`
+		);
+	}
+	if (starter && workflowWritten && unfinished.length === 0) {
+		console.log(
+			!policyPending
+				? chalk.green(`  Commit ${workflow} to ${branch}: pull_request_target runs it from there.`)
+				: chalk.yellow(
+						actionsPolicy.afterCommit
+							? `  Commit ${workflow} to ${branch} in place of the copy there, then run setup again to create its Actions event policy.`
+							: `  Commit ${workflow} once an Actions event policy allows pull_request_target for it, as above: GitHub blocks its runs until then.`
+					)
+		);
+	}
+	if (unfinished.length > 0) {
+		if (starter && workflowWritten) {
+			unfinished.push(
+				`Setup wrote ${workflow}: commit it once the steps above are done${policyPending && !actionsPolicy.afterCommit ? ', and an Actions event policy allows pull_request_target for it' : ''}.`
+			);
+		}
+		throw usageError(unfinished.join('\n'));
+	}
 }
 
 export function formatTeardown(response: any): string {
@@ -332,6 +389,10 @@ export function formatTeardown(response: any): string {
 				'when it expires, or by `harper preview drop`.'
 		);
 	}
+	lines.push(
+		'  The GitHub side stays as it is, including an Actions event policy setup created in a public repository, ' +
+			'"Allow Harper previews (<workflow file>)": delete it in the repository\'s Settings > Actions > Policies.'
+	);
 	return lines.join('\n');
 }
 

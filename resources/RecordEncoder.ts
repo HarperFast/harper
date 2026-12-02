@@ -157,10 +157,11 @@ export const RECEIVED_IDENTITY_REF = 0x80000000;
 // copy it into an audit entry's previous refs, where it later reads as missing history. Each degrades that row to
 // the behavior before boundaries existed, and only rows that held a delete under a record-less or later write carry one.
 const COPIED_DELETE_REF = 0x40000000;
-// A resequenced write keeps the (newer) version it merged onto, so one version identifies two
-// different stored values and version equality proves nothing. The metadata word this is set in is
-// the same header word the VerificationTable reads at value offset 8 — ACTION_32_BIT is the tag
-// byte its predicate requires — so the bit is what stops the native layer vouching for the version.
+// A resequenced write keeps the (newer) version it merged onto (RocksDB) or a version no newer than it
+// (LMDB), so one version can identify two different stored values and version equality proves nothing.
+// The metadata word this is set in is the same header word the RocksDB VerificationTable reads at value
+// offset 8 — ACTION_32_BIT is the tag byte its predicate requires — so the bit is what stops the native
+// layer vouching for the version.
 export const VERSION_REUSED = constants.VERSION_NOT_UNIQUE_FLAG;
 // The bit is persisted in every resequenced record, so a rocksdb-js that moved it down onto one of
 // the flags above (or up into the tag byte) would silently change what records already on disk
@@ -184,6 +185,11 @@ const PAYLOAD_FLAGS = HAS_EXPIRATION | HAS_RESIDENCY_ID | HAS_RESIDENCY_SLOT | H
 if (VERSION_REUSED === HAS_REPLICA_DEADLINE) throw new Error('VERSION_REUSED collides with HAS_REPLICA_DEADLINE');
 if (VERSION_REUSED === FULL_WRITE_HEAD)
 	throw new Error(`rocksdb-js VERSION_NOT_UNIQUE_FLAG (${VERSION_REUSED}) collides with FULL_WRITE_HEAD`);
+// storage-format.md, "Primary-record null marker"
+export const NULL_RECORD = 0x80000;
+const MSGPACK_NIL = 0xc0;
+if (VERSION_REUSED === NULL_RECORD)
+	throw new Error(`rocksdb-js VERSION_NOT_UNIQUE_FLAG (${VERSION_REUSED}) collides with NULL_RECORD`);
 function versionIsReused(newVersion: number, existingEntry: { version?: number } | undefined): boolean {
 	return existingEntry?.version != null && newVersion <= existingEntry.version;
 }
@@ -522,6 +528,10 @@ export class RecordEncoder extends StructonEncoder {
 				if (blobsWereEncoded) metadata |= HAS_BLOBS;
 				if (auditRefsToEncode > 0) metadata |= HAS_ADDITIONAL_AUDIT_REFS;
 				if (metadata >= 0) {
+					metadata =
+						lastValueEncoding.length === 1 && lastValueEncoding[0] === MSGPACK_NIL
+							? metadata | NULL_RECORD
+							: metadata & ~NULL_RECORD;
 					dataView.setUint32(position, metadata | (ACTION_32_BIT << 24)); // use the extended action byte
 					position += 4;
 					if (position === bodyStart) return encoded;
@@ -732,7 +742,7 @@ export class RecordEncoder extends StructonEncoder {
 					if (nextByte === ACTION_32_BIT) {
 						const dataView =
 							buffer.dataView || (buffer.dataView = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength));
-						metadataFlags = dataView.getUint32(position);
+						metadataFlags = dataView.getUint32(position) & ~NULL_RECORD;
 						position += 4;
 					} else {
 						metadataFlags = nextByte | (buffer[position + 1] << 5);
@@ -1131,7 +1141,6 @@ export function recordUpdater(
 		const auditExpiresAt = options?.auditExpiresAt ?? expiresAt;
 		// A rewrite of the unchanged value keeps the row's own answer: its version still identifies that value.
 		if (
-			isRocksDB &&
 			record !== undefined &&
 			(options?.unchangedValue
 				? existingEntry?.metadataFlags & VERSION_REUSED
