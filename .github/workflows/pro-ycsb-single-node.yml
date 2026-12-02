@@ -1,14 +1,19 @@
 name: Pro YCSB Single-Node
 
 # Single-node YCSB load test on ubuntu-latest (shared runner).
-# Runs on every PR and on manual dispatch for branch-vs-main comparisons.
-# auto-push is gated to main, so PR runs compare against the baseline without
-# polluting the trend history. Absolute numbers vary on shared runners — treat
-# them as a directional signal, not a hardware-representative benchmark.
-# For a production-realistic comparison use the cluster YCSB (workflow_dispatch
-# on ycsb-cluster-nightly.yml from the branch you want to compare).
+# Runs nightly on main (at `quick` scale to maintain the Pro single-node
+# baseline), on every PR, and on manual dispatch for branch-vs-main
+# comparisons. auto-push is gated to main at the baseline configuration
+# (`quick` scale, default workloads), so PR runs and non-baseline manual
+# dispatches compare without polluting the trend history. Absolute numbers
+# vary on shared runners — treat them as a directional signal, not a
+# hardware-representative benchmark. For a production-realistic comparison use
+# the cluster YCSB (workflow_dispatch on pro-ycsb-cluster-nightly.yml from the
+# branch you want to compare).
 
 on:
+  schedule:
+    - cron: '35 6 * * *' # 06:35 UTC nightly, offset from other gh-pages benchmark writers
   pull_request:
     branches-ignore:
       - 'v5.0'
@@ -18,7 +23,7 @@ on:
         description: 'Workload scale'
         required: true
         type: choice
-        default: 'standard'
+        default: 'quick'
         options:
           - 'quick'
           - 'standard'
@@ -74,10 +79,10 @@ jobs:
 
       - name: Run YCSB load test
         # Pass inputs via env to prevent shell injection from free-form dispatch inputs.
-        # Pull requests use 'quick' scale for faster CI feedback.
+        # PR and nightly baseline runs both use 'quick' scale so comparisons are like-for-like.
         env:
-          SCALE: ${{ github.event_name == 'pull_request' && 'quick' || github.event.inputs.scale || 'standard' }}
-          WORKLOADS: ${{ github.event.inputs.workloads || 'C,B,A,F,D,E' }}
+          SCALE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.scale || 'quick' }}
+          WORKLOADS: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.workloads || 'C,B,A,F,D,E' }}
         run: |
           node benchmarks/ycsb/run-single-node.mts --scale="$SCALE" --workloads="$WORKLOADS"
 
@@ -87,11 +92,11 @@ jobs:
       - name: Track throughput trend
         uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
         with:
-          name: YCSB Throughput (single-node)
+          name: Pro YCSB Throughput (single-node)
           tool: customBiggerIsBetter
           output-file-path: benchmarks/ycsb/bench-out/throughput.json
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          auto-push: ${{ github.ref == 'refs/heads/main' }}
+          auto-push: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (github.event.inputs.scale || 'quick') == 'quick' && (github.event.inputs.workloads || 'C,B,A,F,D,E') == 'C,B,A,F,D,E')) }}
           comment-on-alert: true
           fail-on-alert: false
           alert-threshold: '130%'
@@ -100,7 +105,7 @@ jobs:
       - name: Track latency (p99) trend
         uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
         with:
-          name: YCSB Latency p99 (single-node)
+          name: Pro YCSB Latency p99 (single-node)
           tool: customSmallerIsBetter
           output-file-path: benchmarks/ycsb/bench-out/latency.json
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -108,7 +113,7 @@ jobs:
           # this same job/workspace. A second fetch of the same ref fails with a
           # non-fast-forward rejection, so reuse the already-fetched local ref.
           skip-fetch-gh-pages: true
-          auto-push: ${{ github.ref == 'refs/heads/main' }}
+          auto-push: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (github.event.inputs.scale || 'quick') == 'quick' && (github.event.inputs.workloads || 'C,B,A,F,D,E') == 'C,B,A,F,D,E')) }}
           comment-on-alert: true
           fail-on-alert: false
           alert-threshold: '160%'
