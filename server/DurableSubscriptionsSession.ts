@@ -2196,7 +2196,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 			if (state.receivedThrough !== undefined) saved.receivedThrough = state.receivedThrough;
 			if (qos === 2) {
 				const inFlight: [...DeliveryIdentity, number, string?][] = [...(state.resend?.values() ?? [])];
-				const auditStore = auditStoreOf(topic);
+				const auditStore = state.unacked.size > 0 ? auditStoreOf(topic) : undefined;
 				for (const [messageId, { key, ordinal, id, origin }] of state.unacked) {
 					const originName = originNameOf(auditStore, origin);
 					inFlight.push(
