@@ -66,15 +66,41 @@ jobs:
           path: /tmp/digests
           pattern: digest-*
           merge-multiple: true
+      - name: Decide floating tags
+        id: floating
+        env:
+          TAG_NAME: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          # publish-npm.yaml runs in parallel and may already have moved npm `latest` to this
+          # version, so equal counts as newest.
+          stable='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          version=${TAG_NAME#v}
+          newest=false
+          currentVersion=''
+          if [[ "$version" =~ $stable ]]; then
+            currentVersion=$(timeout 60 npm view harper dist-tags.latest 2>"$RUNNER_TEMP/npm-view.err") || currentVersion=''
+            if [[ "$currentVersion" =~ $stable ]]; then
+              if [[ "$(printf '%s\n' "$currentVersion" "$version" | sort -V | tail -1)" == "$version" ]]; then
+                newest=true
+              fi
+            else
+              cat "$RUNNER_TEMP/npm-view.err" >&2
+              echo "::warning::Could not read npm harper@latest ('$currentVersion'); not moving latest or the major tag. If this is the newest stable release, move them with: docker buildx imagetools create -t harperfast/harper:latest -t harperfast/harper:${version%%.*} harperfast/harper:$version"
+            fi
+          fi
+          echo "harperfast/harper:$version gets latest and major tags: $newest (npm latest: ${currentVersion:-unknown})"
+          echo "newest=$newest" >> "$GITHUB_OUTPUT"
       - name: Setup Docker metadata
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: harperfast/harper
+          flavor: latest=${{ steps.floating.outputs.newest }}
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
+            type=semver,pattern={{major}},enable=${{ steps.floating.outputs.newest }}
             type=sha
       - name: Login to Docker Hub
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
