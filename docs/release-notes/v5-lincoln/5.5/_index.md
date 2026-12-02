@@ -4,6 +4,7 @@ sections:
   - 'Upgrade Notes'
   - 'Replication'
   - 'REST'
+  - 'Backups'
 ---
 
 # 5.5 Release Notes
