@@ -81,17 +81,17 @@ jobs:
         run: |
           echo "Runner CPU: $(sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo | head -1), $(nproc) vCPUs" >> "$GITHUB_STEP_SUMMARY"
 
-      # Two suites: opposite "better" directions. Only the scheduled configuration publishes:
-      # a partial or reordered workload list would become the next night's baseline.
+      # Two suites: opposite "better" directions. Only the nightly configuration compares or
+      # publishes: other scales and partial or reordered workload lists measure something else.
       - name: Track throughput trend
-        if: (github.event.inputs.scale || 'standard') == 'standard'
+        if: (github.event.inputs.scale || 'standard') == 'standard' && (github.event.inputs.workloads || 'C,B,A,F,D,E') == 'C,B,A,F,D,E'
         uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
         with:
           name: YCSB Throughput (single-node)
           tool: customBiggerIsBetter
           output-file-path: benchmarks/ycsb/bench-out/throughput.json
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          auto-push: ${{ github.ref == 'refs/heads/main' && (github.event.inputs.workloads || 'C,B,A,F,D,E') == 'C,B,A,F,D,E' }}
+          auto-push: ${{ github.ref == 'refs/heads/main' }}
           summary-always: true
           comment-on-alert: false
           fail-on-alert: false
@@ -102,14 +102,14 @@ jobs:
           git branch -D gh-pages 2>/dev/null || true
 
       - name: Track latency (p99) trend
-        if: (github.event.inputs.scale || 'standard') == 'standard'
+        if: (github.event.inputs.scale || 'standard') == 'standard' && (github.event.inputs.workloads || 'C,B,A,F,D,E') == 'C,B,A,F,D,E'
         uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
         with:
           name: YCSB Latency p99 (single-node)
           tool: customSmallerIsBetter
           output-file-path: benchmarks/ycsb/bench-out/latency.json
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          auto-push: ${{ github.ref == 'refs/heads/main' && (github.event.inputs.workloads || 'C,B,A,F,D,E') == 'C,B,A,F,D,E' }}
+          auto-push: ${{ github.ref == 'refs/heads/main' }}
           summary-always: true
           comment-on-alert: false
           fail-on-alert: false

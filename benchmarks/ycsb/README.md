@@ -111,11 +111,11 @@ latency stats — enough to diff runs across nights.
 The nightly workflow feeds results to
 [`github-action-benchmark`](https://github.com/benchmark-action/github-action-benchmark)
 via `to-benchmark-json.mts` (throughput as bigger-is-better, p99 latency as
-smaller-is-better). Runs on `main` at `standard` scale with the default workloads
-push their history to the `gh-pages` branch. Each `standard`-scale run's job summary
-compares its numbers with the newest entry from a different commit, and every run's
-summary names the runner's CPU model. **Enable GitHub Pages on `gh-pages` to view
-the trend dashboard.** Nothing alerts on a regression: shared
+smaller-is-better). A run at `standard` scale with the default workloads compares
+its numbers in the job summary with the newest entry from a different commit, and
+on `main` pushes them to the `gh-pages` history. Every run's summary names the
+runner's CPU model. **Enable GitHub Pages on `gh-pages` to view the trend
+dashboard.** Nothing alerts on a regression: shared
 `ubuntu-latest` runners differ by up to ~2.7x on the same commit, so judge a drop
 across several nights, not one. Alerting can return once the benchmark runs on a
 fixed/self-hosted runner.
