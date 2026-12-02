@@ -1,7 +1,6 @@
 /**
- * A restart boots its replacement from harper-config.yaml as it is on disk. A value hand-edited into the file that
- * boot validation rejects must fail the `restart` / `restart_service` operation while the instance keeps serving,
- * rather than stop an instance nothing will start again.
+ * A restart boots its replacement from harper-config.yaml as it is on disk, so a hand-edited value boot validation
+ * rejects would stop an instance nothing starts again.
  *
  * Reproduction:
  *   npm run test:integration -- "integrationTests/server/restart-config-check.test.ts"
@@ -16,6 +15,7 @@ import type { ChildProcess } from 'node:child_process';
 import YAML from 'yaml';
 
 import { startHarper, teardownHarper, sendOperation, type ContextWithHarper } from '@harperfast/integration-testing';
+import { waitFor } from '../../unitTests/waitFor.js';
 
 async function operation(ctx: ContextWithHarper, body: object) {
 	const response = await fetch(ctx.harper.operationsAPIURL, {
@@ -106,6 +106,11 @@ suite('restart with a config file the next start would refuse', (ctx: ContextWit
 		await writeFile(configPath, startedWith);
 		const job = await sendOperation(ctx.harper, { operation: 'restart_service', service: 'http_workers' });
 		ok(job.job_id, JSON.stringify(job));
+		await waitFor(async () => {
+			const [record] = await sendOperation(ctx.harper, { operation: 'get_job', id: job.job_id });
+			ok(record?.status !== 'ERROR', JSON.stringify(record));
+			return record?.status === 'COMPLETE';
+		}, 60_000);
 		await assertStillServing();
 		await sendOperation(ctx.harper, { operation: 'restart' });
 		deepStrictEqual(await exitOf(ctx.harper.process), { code: 0, signal: null });
