@@ -28,13 +28,14 @@ const fixture = join(import.meta.dirname, 'fixture-sharding-quarantine');
 suite('Native sharding bootstrap', { timeout: 600_000 }, (ctx) => {
 	const contexts = [];
 	const retiredNodes = [];
-	let retiredOriginStopped = false;
-	let startsSinceRetiredStop = 0;
+	// harper#5140: the removed origin's patch of node 0's membership is re-logged a bounded but unpredictable number
+	// of times (0-6 on most legs, 14 once, with no fit to node starts). The loop this check guards against
+	// (harper-pro#1312) logs thousands of copies, so that one entry gets a fixed ceiling well between the two.
+	const retiredLimit = 100;
 	let excusedRetiredKey;
 	let lastStatuses;
-	const start = (context, i, env) => {
-		if (retiredOriginStopped) startsSinceRetiredStop++;
-		return startHarper(context, {
+	const start = (context, i, env) =>
+		startHarper(context, {
 			env,
 			config: {
 				threads: { count: 1 },
@@ -56,7 +57,6 @@ suite('Native sharding bootstrap', { timeout: 600_000 }, (ctx) => {
 				operationsApi: { network: { domainSocket: false } },
 			},
 		});
-	};
 	async function local(i, signal, origin = contexts[1].harper.hostname) {
 		const node = contexts[i].harper;
 		const response = await fetch(`${node.httpURL}/BootstrapLocal?origin=${encodeURIComponent(origin)}`, {
@@ -135,7 +135,6 @@ suite('Native sharding bootstrap', { timeout: 600_000 }, (ctx) => {
 			retired: retiredNodes.map((node) => node.hostname).join(','),
 			member: contexts[0].harper.hostname,
 		});
-		const retiredLimit = 3 + startsSinceRetiredStop;
 		for (const [i, { harper }] of contexts.entries()) {
 			const response = await fetch(`${harper.httpURL}/BootstrapEcho?${query}`, {
 				signal: AbortSignal.timeout(120_000),
@@ -164,7 +163,7 @@ suite('Native sharding bootstrap', { timeout: 600_000 }, (ctx) => {
 			);
 			assert.ok(
 				longest.retired.count <= retiredLimit,
-				`node ${i} logged the removed origin's patch of node 0's membership ${longest.retired.count} times, more than ${retiredLimit} (3 plus one per node start since that origin stopped, harper#5140): ${JSON.stringify(longest.retired)}`
+				`node ${i} logged the removed origin's patch of node 0's membership ${longest.retired.count} times, more than ${retiredLimit} (a re-log loop logs thousands, harper#5140): ${JSON.stringify(longest.retired)}`
 			);
 		}
 	}
@@ -615,7 +614,6 @@ export class BootstrapLocal extends Resource {
 			assert.equal(response.status, 503);
 		}
 		await stopNodeProcess(contexts[2].harper);
-		retiredOriginStopped = true;
 		await start(contexts[0], 0);
 		const removeOld = async (i) => {
 			// the old node is gone, so the removal is forced rather than waiting for it to drain
