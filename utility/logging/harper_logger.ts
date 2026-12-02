@@ -11,7 +11,7 @@ const PropertiesReader = _PropertiesReader;
 import * as hdbTerms from '../hdbTerms.ts';
 import assignCMDENVVariables from '../assignCmdEnvVariables.ts';
 import * as os from 'node:os';
-import { PACKAGE_ROOT, loadRuntimeModule } from '../../utility/packageUtils.js';
+import { PACKAGE_ROOT, defaultConfigFile, loadRuntimeModule } from '../../utility/packageUtils.js';
 import { _assignPackageExport } from '../../globals.js';
 import { Console } from 'node:console';
 import { inspect, types } from 'node:util';
@@ -50,7 +50,6 @@ export const CREDENTIAL_KEY_PATTERN =
 	/(secret|password|passphrase|token|api[-_]?key|private[-_]?key|credentials?|auth|cookie)/i;
 
 // Location of default config YAML.
-const DEFAULT_CONFIG_FILE = join(PACKAGE_ROOT, 'static', hdbTerms.HDB_DEFAULT_CONFIG_FILE);
 
 const CLOSE_LOG_FD_TIMEOUT = 10000;
 
@@ -1388,7 +1387,7 @@ function getLogConfig(hdbConfigPath) {
  */
 function getDefaultConfig() {
 	try {
-		const defaultConfigDoc = YAML.parseDocument(fs.readFileSync(DEFAULT_CONFIG_FILE, 'utf8'));
+		const defaultConfigDoc = YAML.parseDocument(fs.readFileSync(defaultConfigFile(), 'utf8'));
 		const defaultLevel = defaultConfigDoc.getIn(['logging', 'level']);
 		const defaultToFile = defaultConfigDoc.getIn(['logging', 'file']);
 		const defaultToStream = defaultConfigDoc.getIn(['logging', 'stdStreams']);

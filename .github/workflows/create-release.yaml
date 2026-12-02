@@ -15,7 +15,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  check-release-layout:
+    uses: ./.github/workflows/check-release-layout.yml
+    with:
+      ref: ${{ github.sha }}
+      existing-tag: ${{ inputs.version }}
+
   create-release:
+    needs: check-release-layout
     runs-on: ubuntu-latest
     outputs:
       harper-version: ${{ steps.package-version.outputs.packageVersion }}
@@ -110,6 +117,7 @@ jobs:
         with:
           name: ${{ steps.tag-version.outputs.tagVersion }}
           tag_name: ${{ steps.tag-version.outputs.tagVersion }}
+          target_commitish: ${{ github.sha }}
           files: harper-*.tgz
           fail_on_unmatched_files: true
           body_path: release-notes.md
