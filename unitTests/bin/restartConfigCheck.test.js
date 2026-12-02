@@ -1,6 +1,8 @@
 'use strict';
 
 const assert = require('node:assert');
+const { join } = require('node:path');
+const { Worker } = require('node:worker_threads');
 const { readFileSync, writeFileSync } = require('node:fs');
 const YAML = require('yaml');
 const { supportedCompression } = require('../rocksdbBindings.mts').rocksdbBindings();
@@ -10,6 +12,22 @@ const { addJob } = require('#src/server/jobs/jobs');
 const { assertBootConfigLoads, getConfigFilePath } = require('#src/config/configUtils');
 const env = require('#src/utility/environment/environmentManager');
 const { preserveRootConfig } = require('../rootConfigFixture.js');
+const { ITC_EVENT_TYPES } = require('#src/utility/hdbTerms');
+
+function checkFromWorker(answer) {
+	return new Promise((resolve, reject) => {
+		const worker = new Worker(join(__dirname, 'fixtures', 'restartConfigCheckHarness.cjs'), { workerData: {} });
+		worker.on('message', (message) => {
+			if (message.type === ITC_EVENT_TYPES.RESTART_CONFIG_CHECK)
+				worker.postMessage({ type: ITC_EVENT_TYPES.MAIN_THREAD_RESPONSE, requestId: message.requestId, ...answer });
+			else if (message.outcome) {
+				resolve(message);
+				worker.terminate();
+			}
+		});
+		worker.on('error', reject);
+	});
+}
 
 function editRootConfig(path, value) {
 	const doc = YAML.parseDocument(readFileSync(getConfigFilePath(), 'utf8'));
@@ -95,10 +113,20 @@ describe('a restart checks the root config on disk before it stops anything', fu
 		}
 	});
 
-	it('keeps the config in force when a restart message finds a bad file', () => {
-		editRootConfig(['storage', 'reclamation', 'interval'], '25d');
+	it("takes the main thread's answer when the operation arrived on another thread", async () => {
+		assert.deepStrictEqual(await checkFromWorker({ result: undefined }), { outcome: 'accepted' });
+		assert.deepStrictEqual(
+			await checkFromWorker({ error: { message: 'was not restarted: http.keepAliveTimeout', statusCode: 400 } }),
+			{ outcome: 'refused', statusCode: 400, message: 'was not restarted: http.keepAliveTimeout' }
+		);
+		assert.strictEqual((await checkFromWorker({ error: { message: 'unreadable', statusCode: 500 } })).statusCode, 500);
+	});
+
+	it('leaves a bad file unwritten and the config in force when a restart message arrives', () => {
+		const edited = editRootConfig(['storage', 'reclamation', 'interval'], '25d');
 		const liveValue = env.get('storage_reclamation_interval');
-		env.reloadOrKeepSync();
+		assert.strictEqual(env.reloadOrKeepSync(), false);
 		assert.strictEqual(env.get('storage_reclamation_interval'), liveValue);
+		assert.strictEqual(readFileSync(getConfigFilePath(), 'utf8'), edited);
 	});
 });
