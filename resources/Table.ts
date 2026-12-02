@@ -15498,7 +15498,7 @@ export function makeTable(options): TableResourceClass {
 		let sourceTimestamp: number;
 		let issuanceFailed = false;
 		try {
-			inheritedTimestamp = context?.timestamp || context?.transaction?.timestamp;
+			inheritedTimestamp = context?.timestamp || (isRocksDB ? undefined : context?.transaction?.timestamp);
 			fillKey = writeKeyId(id);
 			sourceTimestamp = inheritedTimestamp;
 			if (!sourceTimestamp) {
@@ -15750,7 +15750,13 @@ export function makeTable(options): TableResourceClass {
 					const requesterPin = pinnedClock(requesterLink);
 					if (requesterPin > 0) {
 						const cap = timestampBelow(requesterPin);
-						if (sourceVersion > cap && !(existingVersion >= cap)) sourceVersion = cap;
+						if (sourceVersion > cap && !(existingVersion >= cap)) {
+							let committedVersion: number | undefined;
+							try {
+								committedVersion = committedEntry(id)?.version;
+							} catch {}
+							if (!(committedVersion >= requesterPin)) sourceVersion = cap;
+						}
 					}
 					resolved = true;
 					const resolvedVersion =
