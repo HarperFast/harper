@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Tags one image set of a release on Docker Hub.
 #
-#   release-image-tags.sh <image> <exact tag> <digest dir> <platform count>
+#   release-image-tags.sh <image> <digest dir> <platform count> <exact tag>...
 #
-# DOCKER_METADATA_OUTPUT_JSON (docker/metadata-action) lists every tag to write, the exact tag among them.
-# <digest dir> holds one empty file per platform image this run pushed, named by its sha256 digest.
+# DOCKER_METADATA_OUTPUT_JSON (docker/metadata-action) lists every tag to write, the exact-version tags among
+# them. <digest dir> holds one empty file per platform image this run pushed, named by its sha256 digest.
 #
-# The exact-version tag is never moved: once it exists, someone may have pulled it. A re-run finds it and
-# points only the other tags at that existing index, ignoring this run's digests, so a recovery run that had
-# to rebuild can only fill in tags nobody has pulled.
+# An exact-version tag is never moved: once it exists, someone may have pulled it. When one already exists, the
+# other tags are pointed at that index and this run's digests are ignored, so a recovery run that had to rebuild
+# can only fill in tags nobody has pulled.
 set -euo pipefail
 
 fail() {
@@ -16,37 +16,54 @@ fail() {
 	exit 1
 }
 
-[[ $# -eq 4 ]] || fail 'usage: release-image-tags.sh <image> <exact tag> <digest dir> <platform count>'
+[[ $# -ge 4 ]] || fail 'usage: release-image-tags.sh <image> <digest dir> <platform count> <exact tag>...'
 image=$1
-exact="$image:$2"
-digests=$3
-platforms=$4
+digests=$2
+platforms=$3
+shift 3
 
 tags=$(jq -r '.tags[]' <<< "${DOCKER_METADATA_OUTPUT_JSON:?DOCKER_METADATA_OUTPUT_JSON is not set}")
-grep -qxF "$exact" <<< "$tags" || fail "the tags to write do not include $exact"
+existing=()
+index=
+for exact in "$@"; do
+	grep -qxF "$image:$exact" <<< "$tags" || fail "the tags to write do not include $image:$exact"
+	status=0
+	raw=$(docker buildx imagetools inspect --raw "$image:$exact" 2>&1) || status=$?
+	if [[ $status -eq 0 ]]; then
+		if [[ ${#existing[@]} -gt 0 && "$raw" != "$index" ]]; then
+			fail "$image:${existing[0]} and $image:$exact already name different images"
+		fi
+		existing+=("$exact")
+		index=$raw
+	elif ! grep -qiE 'not found|manifest unknown' <<< "$raw"; then
+		echo "$raw" >&2
+		fail "could not tell whether $image:$exact exists"
+	fi
+done
 
-status=0
-inspected=$(docker buildx imagetools inspect "$exact" 2>&1) || status=$?
-if [[ $status -eq 0 ]]; then
-	echo "$exact already exists; pointing the other tags at it"
-	args=()
+args=()
+if [[ ${#existing[@]} -gt 0 ]]; then
+	source="$image:${existing[0]}"
+	echo "$source already exists; pointing the other tags at it"
 	for tag in $tags; do
-		if [[ "$tag" != "$exact" ]]; then args+=(-t "$tag"); fi
+		keep=false
+		for exact in "${existing[@]}"; do
+			if [[ "$tag" == "$image:$exact" ]]; then keep=true; fi
+		done
+		if [[ "$keep" == false ]]; then args+=(-t "$tag"); fi
 	done
 	if [[ ${#args[@]} -gt 0 ]]; then
-		docker buildx imagetools create "${args[@]}" "$exact"
+		docker buildx imagetools create "${args[@]}" "$source"
 	fi
-elif grep -qiE 'not found|manifest unknown' <<< "$inspected"; then
+else
 	sources=()
 	for digest in "$digests"/*; do
 		if [[ -f "$digest" ]]; then sources+=("$image@sha256:$(basename "$digest")"); fi
 	done
 	[[ ${#sources[@]} -eq $platforms ]] || fail "$digests holds ${#sources[@]} platform images for $image, expected $platforms"
-	args=()
 	for tag in $tags; do args+=(-t "$tag"); done
 	docker buildx imagetools create "${args[@]}" "${sources[@]}"
-else
-	echo "$inspected" >&2
-	fail "could not tell whether $exact exists"
 fi
-docker buildx imagetools inspect "$exact"
+for exact in "$@"; do
+	docker buildx imagetools inspect "$image:$exact"
+done

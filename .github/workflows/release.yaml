@@ -1,9 +1,7 @@
 name: Release
 
-# Releases harper, @harperfast/harper and @harperfast/harper-pro, and their images, from one tag and one
-# commit (.github/DESIGN.md). Pushing a vX.Y.Z tag builds and checks every npm archive and drafts the GitHub
-# release with them; publishing that draft publishes exactly those archives and the images. A tree without
-# pro/ releases harper alone. A dry run does all of it but publish, push, draft or notify.
+# One tag, one commit: a pushed vX.Y.Z tag drafts the GitHub release with the checked npm archives, and
+# publishing the draft publishes exactly those archives and the images (.github/DESIGN.md).
 
 on:
   push:
@@ -35,13 +33,12 @@ on:
 permissions: {}
 
 concurrency:
-  # A live run is never cancelled: that would leave a half-uploaded draft or a half-published release.
-  # Publishing is one group across releases, so each release decides and moves the floating npm and image
-  # tags only after the one before it has.
+  # A live run is never cancelled: that would leave a half-uploaded draft or a half-published release. Groups
+  # are per tag, because GitHub keeps one pending run per group and drops the one before it.
   group: >-
     ${{ github.event_name == 'pull_request' && format('release-pr-{0}', github.event.pull_request.number)
     || github.event_name == 'workflow_dispatch' && inputs.dry-run && format('release-dry-run-{0}', github.ref)
-    || (github.event_name == 'release' || inputs.stage == 'publish') && 'release-publish'
+    || (github.event_name == 'release' || inputs.stage == 'publish') && format('release-publish-{0}', github.ref)
     || format('release-prepare-{0}', github.ref) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' && inputs.dry-run }}
 
@@ -321,10 +318,11 @@ jobs:
     secrets:
       DOCKERHUB_TOKEN: ${{ needs.plan.outputs.dry-run == 'false' && secrets.DOCKERHUB_TOKEN || '' }}
 
+  # Floating image tags follow harper's npm dist-tag, so images are tagged only once npm has published.
   core-image-tags:
     name: Tag harperfast/harper
-    needs: [plan, core-image]
-    if: ${{ !cancelled() && needs.core-image.result == 'success' && needs.plan.outputs.dry-run == 'false' }}
+    needs: [plan, npm, core-image]
+    if: ${{ !cancelled() && needs.npm.result == 'success' && needs.core-image.result == 'success' && needs.plan.outputs.dry-run == 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -367,7 +365,7 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Tag the smoke-tested image
-        run: .github/scripts/release-image-tags.sh harperfast/harper "$VERSION" "$RUNNER_TEMP/digests" 2
+        run: .github/scripts/release-image-tags.sh harperfast/harper "$RUNNER_TEMP/digests" 2 "$VERSION"
 
   pro-image:
     name: ${{ matrix.image }} (${{ matrix.variant }}, ${{ matrix.platform }})
@@ -542,8 +540,8 @@ jobs:
 
   pro-image-tags:
     name: Tag ${{ matrix.image }} (${{ matrix.variant }})
-    needs: [plan, pro-image]
-    if: ${{ !cancelled() && needs.pro-image.result == 'success' && needs.plan.outputs.dry-run == 'false' }}
+    needs: [plan, npm, pro-image]
+    if: ${{ !cancelled() && needs.npm.result == 'success' && needs.pro-image.result == 'success' && needs.plan.outputs.dry-run == 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -609,6 +607,7 @@ jobs:
         with:
           ref: ${{ needs.plan.outputs.commit }}
           sparse-checkout: |
+            .node-version
             .github/scripts
             pro/Dockerfile
             pro/Dockerfile-gpu
@@ -634,7 +633,7 @@ jobs:
             default=$(sed -n 's/^ARG NODE_VERSION=//p' "$FILE" | head -1 | cut -d- -f1)
             [[ -n "$default" ]] || { echo "::error::$FILE has no ARG NODE_VERSION default"; exit 1; }
             suffixed=true exact=$VERSION-$VARIANT
-            if [[ "$NODE" == "$default" ]]; then plain=true; else plain=false; fi
+            if [[ "$NODE" == "$default" ]]; then plain=true exact="$exact $VERSION"; else plain=false; fi
           fi
           printf 'suffixed=%s\nplain=%s\nexact=%s\n' "$suffixed" "$plain" "$exact" >> "$GITHUB_OUTPUT"
       - id: aliases
@@ -669,7 +668,9 @@ jobs:
           IMAGE: ${{ matrix.image }}
           EXACT: ${{ steps.legs.outputs.exact }}
           PLATFORMS: ${{ matrix.platforms }}
-        run: .github/scripts/release-image-tags.sh "$IMAGE" "$EXACT" "$RUNNER_TEMP/digests" "$PLATFORMS"
+        run: |
+          read -r -a exact <<< "$EXACT"
+          .github/scripts/release-image-tags.sh "$IMAGE" "$RUNNER_TEMP/digests" "$PLATFORMS" "${exact[@]}"
 
   # V8 pointer-compression variant (harper#919): built FROM harperfast/node-pointer-compression:<major>, which
   # pro-publish-node-pc-image.yaml publishes, and kept apart from the standard images so a missing base can
@@ -761,8 +762,8 @@ jobs:
 
   pc-image-tags:
     name: Tag harperfast/harper-pro (pc)
-    needs: [plan, pc-image]
-    if: ${{ !cancelled() && needs.pc-image.result == 'success' && needs.plan.outputs.dry-run == 'false' }}
+    needs: [plan, npm, pc-image]
+    if: ${{ !cancelled() && needs.npm.result == 'success' && needs.pc-image.result == 'success' && needs.plan.outputs.dry-run == 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -807,7 +808,7 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Tag the image
-        run: .github/scripts/release-image-tags.sh harperfast/harper-pro "$VERSION-pc" "$RUNNER_TEMP/digests" 2
+        run: .github/scripts/release-image-tags.sh harperfast/harper-pro "$RUNNER_TEMP/digests" 2 "$VERSION-pc"
 
   # Submits the published OpenShift image to Red Hat Connect for certification, once the
   # REDHAT_CERTIFICATION_COMPONENT_ID variable, the REDHAT_PYXIS_KEY secret and REDHAT_CERTIFY_ENABLED=true are
@@ -886,15 +887,22 @@ jobs:
           NPM_HARPER: ${{ needs.npm.outputs.harper }}
           NPM_ALIAS: ${{ needs.npm.outputs.alias }}
           NPM_PRO: ${{ needs.npm.outputs.pro }}
+          CORE_BUILD: ${{ needs.core-image.result }}
           CORE_IMAGE: ${{ needs.core-image-tags.result }}
+          PRO_BUILD: ${{ needs.pro-image.result }}
           PRO_IMAGES: ${{ needs.pro-image-tags.result }}
-          PC_IMAGE: ${{ needs.pc-image-tags.result }}
           PC_BUILD: ${{ needs.pc-image.result }}
+          PC_IMAGE: ${{ needs.pc-image-tags.result }}
           CERTIFY: ${{ needs.certify-openshift.result }}
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           RELEASE: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ needs.plan.outputs.tag }}
         run: |
           mark() { case "$1" in success) echo ':white_check_mark:' ;; skipped | '') echo ':heavy_minus_sign:' ;; *) echo ':x:' ;; esac; }
+          # A failed build skips its tag job, so the build's result decides first.
+          images() { if [[ "$1" == failure || "$1" == cancelled ]]; then echo "$1"; else echo "$2"; fi; }
+          CORE_IMAGE=$(images "$CORE_BUILD" "$CORE_IMAGE")
+          PRO_IMAGES=$(images "$PRO_BUILD" "$PRO_IMAGES")
+          PC_IMAGE=$(images "$PC_BUILD" "$PC_IMAGE")
           lines=()
           failed=false
           if [[ "$PLAN" != success ]]; then

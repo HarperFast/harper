@@ -43,20 +43,43 @@ advances() {
 	[[ "$highest" == "$version" ]]
 }
 
+# Sets versions to the package's published versions, as JSON.
+readVersions() {
+	versions=$(npm view "$1" versions --json) || fail "could not read the versions of $1"
+}
+
+# The newest published version of line X.Y; a stable release compares only with stable ones.
+newestOfLine() {
+	local line=$1 stable=$2 candidates
+	candidates=$(jq -r --arg prefix "$line." --argjson stable "$stable" \
+		'(if type == "array" then . else [.] end)[] | select(startswith($prefix) and (($stable and contains("-")) | not))' <<< "$versions") ||
+		fail "unreadable versions: $versions"
+	if [[ -n "$candidates" ]]; then
+		# shellcheck disable=SC2086 # one argument per version
+		npx --yes semver@7.8.5 $candidates | tail -1 || fail "could not sort the versions of line $line"
+	fi
+}
+
 # Sets selectedTag. npm applies `--tag` unconditionally, so nothing but this keeps a moving tag from going
 # backwards when release lines publish out of order.
 selectTag() {
-	local name=$1 version=$2 baseTag lineTag baseVersion lineVersion line
+	local name=$1 version=$2 baseTag lineTag baseVersion lineVersion line stable=true
 	readDistTags "$name"
-	if [[ "$version" == *-* ]]; then baseTag=next; else baseTag=latest; fi
+	if [[ "$version" == *-* ]]; then
+		baseTag=next
+		stable=false
+	else
+		baseTag=latest
+	fi
 	line=$(cut -d. -f1,2 <<< "$version")
 	lineTag=$baseTag-$line
 	baseVersion=$(taggedVersion "$baseTag")
 	lineVersion=$(taggedVersion "$lineTag")
-	# The line tag may not exist yet while the base tag already holds a version of this line; seeding from it
-	# stops a late patch creating the line tag on an older version than the line has already shipped.
-	if [[ -z "$lineVersion" && "$baseVersion" == "$line."* ]]; then
-		lineVersion=$baseVersion
+	# A line gets its tag only once a newer line takes the base tag, so an absent line tag is not an empty line:
+	# compare with the newest version the line has shipped, or a late patch would move its floating tags back.
+	if [[ -z "$lineVersion" ]]; then
+		readVersions "$name"
+		lineVersion=$(newestOfLine "$line" "$stable") || exit 1
 	fi
 	if advances "$version" "$baseVersion"; then
 		selectedTag=$baseTag
@@ -70,8 +93,8 @@ selectTag() {
 
 # Sets registryState: absent, published (these bytes) or conflict (that version holds other bytes).
 readState() {
-	local name=$1 version=$2 archive=$3 versions listed remote localIntegrity
-	versions=$(npm view "$name" versions --json) || fail "could not read the versions of $name"
+	local name=$1 version=$2 archive=$3 listed remote localIntegrity
+	readVersions "$name"
 	listed=$(jq -r --arg version "$version" '(if type == "array" then . else [.] end) | index($version) != null' <<< "$versions") ||
 		fail "unreadable versions of $name: $versions"
 	if [[ "$listed" != true ]]; then
@@ -140,10 +163,19 @@ case "$command" in
 		else
 			echo "$name@$version is already published with these contents"
 		fi
-		if [[ "$selectedTag" != tmp-publish-* ]]; then
+		if [[ "$selectedTag" == tmp-publish-* ]]; then
+			output "tag=no moving tag"
+			echo "$name@$version: no moving tag points at it"
+			exit 0
+		fi
+		readDistTags "$name"
+		if [[ "$(taggedVersion "$selectedTag")" != "$version" ]]; then
+			npm dist-tag add "$name@$version" "$selectedTag"
+			# npm has no compare-and-set: a writer outside this run could have moved the tag in between.
 			readDistTags "$name"
-			if [[ "$(taggedVersion "$selectedTag")" != "$version" ]]; then
-				npm dist-tag add "$name@$version" "$selectedTag"
+			current=$(taggedVersion "$selectedTag")
+			if [[ "$current" != "$version" ]] && advances "$version" "$current"; then
+				fail "dist-tag $selectedTag of $name is at $current after this run set it to $version"
 			fi
 		fi
 		output "tag=$selectedTag"
@@ -152,8 +184,6 @@ case "$command" in
 
 	image-aliases)
 		[[ $# -eq 2 ]] || fail 'usage: release-npm.sh image-aliases <version>'
-		# Floating image tags follow harper's npm decision: `latest` and the major only for the newest release,
-		# the minor unless the release is older than its line's newest, neither for a prerelease.
 		major=false
 		minor=false
 		if [[ "$2" != *-* ]]; then

@@ -31,7 +31,6 @@ pro=
 for commit in $commits; do
 	subject=$(git log -1 --format=%s "$commit")
 	if [[ "$subject" == "Release v"* ]]; then continue; fi
-	# Pro-only means every path the commit changed against its first parent is under pro/.
 	changed=
 	if [[ "$hasPro" == true ]] && git rev-parse --verify --quiet "$commit^1" > /dev/null; then
 		changed=$(git diff --name-only "$commit^1" "$commit")

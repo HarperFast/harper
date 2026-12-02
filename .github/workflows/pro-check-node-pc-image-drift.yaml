@@ -110,7 +110,7 @@ jobs:
           echo "desired: node=${node_exact} uws=${uws_commit} pprof=${pprof_version} sig=${sig}"
 
           # Probe Docker Hub for the sig tag (public repo — the read needs no auth).
-          code=$(curl -s -o /dev/null -w '%{http_code}' \
+          code=$(curl -s -o "$RUNNER_TEMP/sig.json" -w '%{http_code}' \
             "https://hub.docker.com/v2/repositories/${IMAGE}/tags/sig-${sig}")
           echo "sig-${sig} probe -> HTTP ${code}"
 
@@ -121,8 +121,18 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
           if [ "$code" = "200" ]; then
-            echo "up-to-date=true" >> "$GITHUB_OUTPUT"
-            echo "✅ node ${MAJOR} base image is current (sig-${sig} exists) — no rebuild"
+            # Releases build FROM :<major>, so the signature is current only while :<major> is that same index; a
+            # signature tag outlives the next build that moves :<major>.
+            sig_digest=$(jq -r '.digest // empty' "$RUNNER_TEMP/sig.json")
+            major_digest=$(curl -fsSL "https://hub.docker.com/v2/repositories/${IMAGE}/tags/${MAJOR}" | jq -r '.digest // empty') ||
+              { echo "::error::could not read ${IMAGE}:${MAJOR}; treating as inconclusive"; exit 1; }
+            if [ -n "$sig_digest" ] && [ "$sig_digest" = "$major_digest" ]; then
+              echo "up-to-date=true" >> "$GITHUB_OUTPUT"
+              echo "✅ node ${MAJOR} base image is current (:${MAJOR} is sig-${sig}) — no rebuild"
+            else
+              echo "up-to-date=false" >> "$GITHUB_OUTPUT"
+              echo "⚠️ :${MAJOR} (${major_digest:-missing}) is not sig-${sig} (${sig_digest:-unknown}) — rebuild needed"
+            fi
           elif [ "$code" = "404" ]; then
             echo "up-to-date=false" >> "$GITHUB_OUTPUT"
             echo "⚠️ node ${MAJOR} base image is stale (sig-${sig} missing) — rebuild needed"

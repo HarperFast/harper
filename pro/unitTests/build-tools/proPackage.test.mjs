@@ -154,5 +154,10 @@ describe('pro package contract check', () => {
 			packageContractProblems(archive(contract, { 'static/defaultConfig.yaml': 'core: true\n' }), coreBin),
 			['static/defaultConfig.yaml is not the Pro configuration template']
 		);
+		const { exports: _exports, ...withoutExports } = contract;
+		assert.deepStrictEqual(packageContractProblems(archive(withoutExports), coreBin), [
+			"exports['.'].default is missing",
+			"exports['.'].types is missing",
+		]);
 	});
 });

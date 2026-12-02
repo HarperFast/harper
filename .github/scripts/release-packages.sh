@@ -31,7 +31,6 @@ packageName() {
 	esac
 }
 
-# Fails unless the directory's archives are exactly the release's.
 requireArchives() {
 	local dir=$1 version=$2 hasPro=$3 expected actual
 	expected=$(archives "$version" "$hasPro" | sort)
@@ -95,12 +94,13 @@ case "$command" in
 			[[ "$packageVersion" == "$version" ]] || fail "$archive is version $packageVersion, not $version"
 		done
 		node "$root/build-tools/check-harper-pack.mts" --packed "$work/harper-$version"
-		# The alias is harper's archive with only its name changed.
+		harper="$work/harper-$version"
 		alias="$work/harperfast-harper-$version"
-		diff -r --exclude=package.json "$work/harper-$version" "$alias" > /dev/null ||
-			fail "harperfast-harper-$version.tgz holds files that differ from harper-$version.tgz"
-		[[ "$(jq -S 'del(.name)' "$work/harper-$version/package.json")" == "$(jq -S 'del(.name)' "$alias/package.json")" ]] ||
+		[[ "$(jq -S 'del(.name)' "$harper/package.json")" == "$(jq -S 'del(.name)' "$alias/package.json")" ]] ||
 			fail "harperfast-harper-$version.tgz's package.json differs from harper's beyond its name"
+		rm "$harper/package.json" "$alias/package.json"
+		diff -r "$harper" "$alias" > /dev/null ||
+			fail "harperfast-harper-$version.tgz holds files that differ from harper-$version.tgz"
 		if [[ "$hasPro" == true ]]; then
 			node "$root/pro/build-tools/proPackage.mts" check "$work/harperfast-harper-pro-$version"
 		fi

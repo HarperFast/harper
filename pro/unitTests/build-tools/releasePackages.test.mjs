@@ -145,6 +145,18 @@ describe('release-packages.sh', function () {
 		assert.match(result.stderr, /holds files that differ/);
 	});
 
+	it('compares the alias with harper down to its bundled manifests', () => {
+		const out = packages({ coreOnly: true, harperFiles: { 'node_modules/dep/package.json': { version: '1.0.0' } } });
+		archive(join(out, `harperfast-harper-${version}.tgz`), {
+			'package.json': { name: '@harperfast/harper', version, bin: { harper: './dist/bin/harper.js' } },
+			'dist/bin/harper.js': '',
+			'node_modules/dep/package.json': { version: '2.0.0' },
+		});
+		const result = run(['verify', out, version, 'false']);
+		assert.strictEqual(result.status, 1);
+		assert.match(result.stderr, /holds files that differ/);
+	});
+
 	it('binds the archives to their commit and bytes through the manifest', () => {
 		const out = packages();
 		const commit = 'a'.repeat(40);

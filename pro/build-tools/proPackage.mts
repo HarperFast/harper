@@ -159,6 +159,9 @@ export function packageContractProblems(directory: string, coreBin = harperBin(r
 	for (const command of ['harper', 'harperdb']) {
 		if (pkg.bin?.[command] !== coreBin) problems.push(`bin.${command} is ${pkg.bin?.[command]}, not ${coreBin}`);
 	}
+	for (const field of ['default', 'types']) {
+		if (typeof pkg.exports?.['.']?.[field] !== 'string') problems.push(`exports['.'].${field} is missing`);
+	}
 	if (pkg.harper?.entry !== PRO_ENTRY) problems.push(`harper.entry is ${pkg.harper?.entry}, not ${PRO_ENTRY}`);
 	if (pkg.harper?.defaultConfig !== PRO_DEFAULT_CONFIG) {
 		problems.push(`harper.defaultConfig is ${pkg.harper?.defaultConfig}, not ${PRO_DEFAULT_CONFIG}`);
