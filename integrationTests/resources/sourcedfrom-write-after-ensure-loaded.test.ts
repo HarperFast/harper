@@ -227,7 +227,7 @@ for (const engine of ENGINES) {
 				strictEqual(result.value, 'source-a-inv');
 				if (engine === 'rocksdb')
 					ok(
-						result.pinTimestamp < beforeRelease.version!,
+						result.pinTimestamp > 0 && result.pinTimestamp < beforeRelease.version!,
 						'the pin must precede the invalidation, or the committed-version probe is not exercised'
 					);
 			} finally {
@@ -277,7 +277,7 @@ for (const engine of ENGINES) {
 				strictEqual(result.value, 'source-a-newer');
 				if (engine === 'rocksdb')
 					ok(
-						result.pinTimestamp < beforeRelease.version!,
+						result.pinTimestamp > 0 && result.pinTimestamp < beforeRelease.version!,
 						'the pin must precede the concurrent put, or the committed-version probe is not exercised'
 					);
 			} finally {
