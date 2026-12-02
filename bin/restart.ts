@@ -46,11 +46,12 @@ export { restart, restartService, activateDeploymentOnPeers, restartEachPeer, as
 // Add ITC event listener to main thread which will be called from child that receives restart request.
 if (isMainThread) {
 	onMessageByType(hdbTerms.ITC_EVENT_TYPES.RESTART, async (message, port) => {
+		let refusal: string | undefined;
 		try {
 			try {
 				await assertRestartConfigLoads();
 			} catch (error) {
-				hdbLogger.error(error.message);
+				hdbLogger.error((refusal = error.message));
 				return;
 			}
 			// `scope` stays in its wire form ('' pool, a name, absent = all) until restartService decodes it once
@@ -60,9 +61,12 @@ if (isMainThread) {
 					scope: message.scope,
 					scopeFallback: message.scopeFallback,
 				});
-			else restart({ operation: 'restart', drain: message.drain === true });
+			else
+				restart({ operation: 'restart', drain: message.drain === true }).catch((error) =>
+					hdbLogger.error(error.message)
+				);
 		} finally {
-			port.postMessage({ type: 'restart-complete' });
+			port.postMessage({ type: 'restart-complete', refusal });
 		}
 	});
 }
@@ -499,10 +503,11 @@ async function restartService(req: any) {
 			scopeFallback: req.scopeFallback,
 		});
 		parentPort.ref(); // don't let the parent thread exit until we're done
-		await new Promise<void>((resolve) => {
+		await new Promise<void>((resolve, reject) => {
 			parentPort.on('message', (msg) => {
 				if (msg.type === 'restart-complete') {
-					resolve();
+					if (msg.refusal) reject(new ClientError(msg.refusal));
+					else resolve();
 					parentPort.unref();
 				}
 			});
