@@ -1,7 +1,5 @@
 'use strict';
 
-// Through a real deploy_component, so the peer's status survives normalization into failed_peers.
-
 const assert = require('node:assert');
 const fs = require('node:fs/promises');
 const os = require('node:os');
