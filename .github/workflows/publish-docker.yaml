@@ -29,15 +29,53 @@ jobs:
           path: /tmp/digests
           pattern: digest-*
           merge-multiple: true
+      - name: Decide floating tags
+        id: floating
+        timeout-minutes: 5
+        env:
+          TAG_NAME: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          # `latest` and the major tag move only forward, as publish-npm.yaml moves npm `latest`:
+          # a 5.4.x patch published after 5.5.0 must not take them back (#5138). publish-npm runs
+          # in parallel, so npm `latest` may already be this version; equal counts as newest.
+          version=${TAG_NAME#v}
+          newest=false
+          currentVersion=''
+          if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            viewStatus=0
+            currentVersion=$(npm view harper@latest version 2>"$RUNNER_TEMP/npm-view.err") || viewStatus=$?
+            if [[ $viewStatus -ne 0 ]]; then
+              if grep -q 'code E404' "$RUNNER_TEMP/npm-view.err"; then
+                currentVersion=''
+              else
+                cat "$RUNNER_TEMP/npm-view.err" >&2
+                exit "$viewStatus"
+              fi
+            fi
+            if [[ -z "$currentVersion" ]]; then
+              newest=true
+            else
+              # The semver CLI drops invalid operands silently, which would make this version the highest.
+              npx --yes semver@7.8.5 "$currentVersion" >/dev/null
+              highest=$(npx --yes semver@7.8.5 "$version" "$currentVersion" | tail -1)
+              if [[ "$highest" == "$version" ]]; then
+                newest=true
+              fi
+            fi
+          fi
+          echo "harperfast/harper:$version gets latest and major tags: $newest (npm latest: ${currentVersion:-none})"
+          echo "newest=$newest" >> "$GITHUB_OUTPUT"
       - name: Setup Docker metadata
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: harperfast/harper
+          flavor: latest=${{ steps.floating.outputs.newest }}
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
+            type=semver,pattern={{major}},enable=${{ steps.floating.outputs.newest }}
             type=sha
       - name: Login to Docker Hub
         uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
