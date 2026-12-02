@@ -272,6 +272,12 @@ jobs:
     environment: release-npm
     permissions:
       contents: read
+    # Which names this run has on the registry: the tags and images that need only harper go ahead when a later
+    # name fails.
+    outputs:
+      harper: ${{ steps.harper.outputs.published }}
+      alias: ${{ steps.alias.outputs.published }}
+      pro: ${{ steps.pro.outputs.published }}
     env:
       TAG: ${{ needs.plan.outputs.tag }}
       VERSION: ${{ needs.plan.outputs.version }}
@@ -297,26 +303,35 @@ jobs:
           .github/scripts/release-packages.sh download "$TAG" release/release-packages "$VERSION" "$HAS_PRO"
           echo "$MANIFEST  release/release-packages/release-manifest.json" | sha256sum -c -
           .github/scripts/release-packages.sh check-manifest release/release-packages "$VERSION" "$COMMIT" "$HAS_PRO"
-      - name: Publish harper
+      - id: harper
+        name: Publish harper
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: .github/scripts/release-npm.sh publish harper "$VERSION" "release/release-packages/harper-$VERSION.tgz"
-      - name: Publish @harperfast/harper
+        run: |
+          .github/scripts/release-npm.sh publish harper "$VERSION" "release/release-packages/harper-$VERSION.tgz"
+          echo "published=true" >> "$GITHUB_OUTPUT"
+      - id: alias
+        name: Publish @harperfast/harper
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: .github/scripts/release-npm.sh publish @harperfast/harper "$VERSION" "release/release-packages/harperfast-harper-$VERSION.tgz"
-      - name: Publish @harperfast/harper-pro
+        run: |
+          .github/scripts/release-npm.sh publish @harperfast/harper "$VERSION" "release/release-packages/harperfast-harper-$VERSION.tgz"
+          echo "published=true" >> "$GITHUB_OUTPUT"
+      - id: pro
+        name: Publish @harperfast/harper-pro
         if: env.HAS_PRO == 'true'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: .github/scripts/release-npm.sh publish @harperfast/harper-pro "$VERSION" "release/release-packages/harperfast-harper-pro-$VERSION.tgz"
+        run: |
+          .github/scripts/release-npm.sh publish @harperfast/harper-pro "$VERSION" "release/release-packages/harperfast-harper-pro-$VERSION.tgz"
+          echo "published=true" >> "$GITHUB_OUTPUT"
 
   # Floating tags move one release at a time: each writer job below is serialized across releases and decides
   # inside its turn, after the previous release's write. Run groups stay per tag, so no release is dropped.
   npm-tags:
     name: Point the npm dist-tags
     needs: [plan, npm]
-    if: ${{ !cancelled() && needs.npm.result == 'success' && needs.plan.outputs.dry-run == 'false' }}
+    if: ${{ !cancelled() && needs.npm.outputs.harper == 'true' && needs.plan.outputs.dry-run == 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release-npm
@@ -349,11 +364,12 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: .github/scripts/release-npm.sh promote harper "$VERSION"
       - id: alias
+        if: needs.npm.outputs.alias == 'true'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: .github/scripts/release-npm.sh promote @harperfast/harper "$VERSION"
       - id: pro
-        if: env.HAS_PRO == 'true'
+        if: env.HAS_PRO == 'true' && needs.npm.outputs.pro == 'true'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: .github/scripts/release-npm.sh promote @harperfast/harper-pro "$VERSION"
@@ -370,11 +386,12 @@ jobs:
     secrets:
       DOCKERHUB_TOKEN: ${{ needs.plan.outputs.dry-run == 'false' && secrets.DOCKERHUB_TOKEN || '' }}
 
-  # Image tags follow harper's npm dist-tag, so they wait for it, one release at a time per Docker repository.
+  # Image tags follow harper's npm dist-tag, so they wait for it (and for nothing else on npm), one release at a time
+  # per Docker repository.
   core-image-tags:
     name: Tag harperfast/harper
     needs: [plan, npm-tags, core-image]
-    if: ${{ !cancelled() && needs.npm-tags.result == 'success' && needs.core-image.result == 'success' && needs.plan.outputs.dry-run == 'false' }}
+    if: ${{ !cancelled() && needs.npm-tags.outputs.harper != '' && needs.core-image.result == 'success' && needs.plan.outputs.dry-run == 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -591,7 +608,7 @@ jobs:
     name: Tag ${{ matrix.image }}
     needs: [plan, npm-tags, pro-image, pc-image]
     # A variant whose build failed has no digests and fails its repository's leg, not the other repositories'.
-    if: ${{ !cancelled() && needs.npm-tags.result == 'success' && needs.pro-image.result != 'skipped' && needs.plan.outputs.dry-run == 'false' }}
+    if: ${{ !cancelled() && needs.npm-tags.outputs.harper != '' && needs.pro-image.result != 'skipped' && needs.plan.outputs.dry-run == 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:

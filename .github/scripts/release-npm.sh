@@ -186,6 +186,10 @@ case "$command" in
 			current=$(taggedVersion "$selectedTag")
 			if [[ "$current" != "$version" ]] && advances "$version" "$current"; then
 				fail "dist-tag $selectedTag of $name is at $current after this run set it to $version"
+			elif [[ "$current" != "$version" ]]; then
+				output "tag=no moving tag"
+				echo "$name's $selectedTag moved on to the newer $current right after this run set it"
+				exit 0
 			fi
 		fi
 		output "tag=$selectedTag"

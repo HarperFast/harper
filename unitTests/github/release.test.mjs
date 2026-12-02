@@ -471,6 +471,14 @@ if (args[0] === 'view') {
 				assert.ok(!('tmp-publish-5.5.0' in current().harper.tags));
 			});
 
+			it('reports no moving tag when a newer release takes the tag right after this run set it', () => {
+				publishedUnder({ latest: '5.4.3' }, { racingWriter: '5.5.2' });
+				const result = promote();
+				assert.strictEqual(result.status, 0, result.stderr);
+				assert.strictEqual(result.outputs.tag, 'no moving tag');
+				assert.match(result.stdout, /moved on to the newer 5\.5\.2/);
+			});
+
 			it('preflight fails on conflicting contents, and only warns in a dry run', () => {
 				registry({ harper: { versions: { '5.5.0': 'sha512-other' }, tags: { latest: '5.5.0' } } });
 				const live = run('release-npm.sh', ['preflight', 'harper', '5.5.0', archive]);
@@ -711,13 +719,47 @@ fi
 			}
 		});
 
-		it('tags images only after npm’s tags are set, since floating image tags follow the npm dist-tag', () => {
+		it('tags images only after harper’s npm tag is set, since floating image tags follow it', () => {
 			assert.ok(jobs['npm-tags'].needs.includes('npm'));
-			assert.match(jobs['npm-tags'].if, /needs\.npm\.result == 'success'/);
+			assert.match(jobs['npm-tags'].if, /needs\.npm\.outputs\.harper == 'true'/);
 			for (const tagger of ['core-image-tags', 'pro-image-tags']) {
 				assert.ok(jobs[tagger].needs.includes('npm-tags'), tagger);
-				assert.match(jobs[tagger].if, /needs\.npm-tags\.result == 'success'/, tagger);
+				assert.match(jobs[tagger].if, /needs\.npm-tags\.outputs\.harper != ''/, tagger);
 			}
+			assert.strictEqual(jobs['npm-tags'].outputs.harper, '${{ steps.harper.outputs.tag }}');
+			assert.strictEqual(jobs['npm-tags'].steps.find((step) => step.id === 'harper').if, undefined);
+		});
+
+		it('lets harper’s tags and images go ahead when a later npm name fails, and promotes only what was published', () => {
+			const work = join(dir, 'work');
+			mkdirSync(join(work, '.github/scripts'), { recursive: true });
+			// Publishing fails for @harperfast/harper-pro only.
+			writeFileSync(
+				join(work, '.github/scripts/release-npm.sh'),
+				'#!/bin/bash\n[[ "$2" != @harperfast/harper-pro ]]\n'
+			);
+			chmodSync(join(work, '.github/scripts/release-npm.sh'), 0o755);
+			const published = {};
+			for (const id of ['harper', 'alias', 'pro']) {
+				const step = jobs.npm.steps.find((candidate) => candidate.id === id);
+				const output = join(dir, `published-${id}`);
+				writeFileSync(output, '');
+				const result = spawnSync('bash', ['-e', '-c', step.run], {
+					cwd: work,
+					env: { ...process.env, GITHUB_OUTPUT: output, VERSION: '5.5.0' },
+					encoding: 'utf8',
+				});
+				published[id] = result.status === 0 && readFileSync(output, 'utf8') === 'published=true\n';
+			}
+			assert.deepStrictEqual(published, { harper: true, alias: true, pro: false });
+			for (const id of ['harper', 'alias', 'pro']) {
+				assert.strictEqual(jobs.npm.outputs[id], `\${{ steps.${id}.outputs.published }}`, id);
+			}
+			assert.match(
+				jobs['npm-tags'].steps.find((step) => step.id === 'alias').if,
+				/needs\.npm\.outputs\.alias == 'true'/
+			);
+			assert.match(jobs['npm-tags'].steps.find((step) => step.id === 'pro').if, /needs\.npm\.outputs\.pro == 'true'/);
 		});
 
 		it('moves floating tags one release at a time, without holding up builds or each other’s repositories', () => {
