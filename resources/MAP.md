@@ -8,7 +8,7 @@ Where things are in `resources/`. The rules live in [DESIGN.md](DESIGN.md): read
 - `Table.ts` — `makeTable()` builds each table's `TableResource` class: reads, writes, search, subscribe, validation, residency
 - `DatabaseTransaction.ts`, `LMDBTransaction.ts` — engine transactions: staging, commit and retry, the timeout monitor, read snapshots
 - `transaction.ts` — `transaction()` scopes and `contextStorage`
-- `databases.ts` — catalog loading, `table()`/`declareTable`, index backfill, database close and drop
+- `databases.ts` — catalog, table declarations, index backfill, close/drop, `prepareLmdbCompaction`
 - `RecordEncoder.ts`, `asBinary.ts` — record metadata encoding, `entryMap`, `RecordObject`
 - `PrimaryRocksDatabase.ts`, `RocksIndexStore.ts` — RocksDB primary and index stores
 - `RocksTransactionLogStore.ts`, `auditStore.ts` — per-origin transaction logs; audit records, audit floor, per-log purge bounds, database generation
@@ -56,18 +56,20 @@ Where things are in `resources/`. The rules live in [DESIGN.md](DESIGN.md): read
 - the per-request transaction → `txnForContext` in Table.ts; `transaction()` in transaction.ts
 - transaction timeouts and long-held handles → `startMonitoringTxns` in DatabaseTransaction.ts; longLivedTransactions.ts
 - conflict retry cap, deadline, aborting a logged commit → `noteRetryBoundary`, `mustRetryLoggedCommit` in DatabaseTransaction.ts
-- residency, stubs, replicas → `getResidency`, `_storeReplica`, `reclaimReplicaSpace` in Table.ts; residencyMaps.ts
+- residency, stubs, replicas → `getResidency`, `_storeReplica`, `runCleanup` in Table.ts; residencyMaps.ts
 - table create, schema change, drop → `table()`, `runIndexing` in databases.ts; `dropTable`, `updatedAttributes` in Table.ts
 - when a `@computed` index rebuilds (re-declare, late resolver) → `declareTable`, `requestComputedIndexRepair` in databases.ts
 - relationships → the resolvers built in `updatedAttributes`; `_prepareRelationshipSelection` and `_readDenial` in Table.ts
 - relationship conditions and `rel[...]` groups → `filterByType`, `searchRelatedGroup` in search.ts; `_prepareQueryConditions` in Table.ts
 - URL path to resource → `getMatch`, `matchParamRoute` in Resources.ts
-- record flags → `INVALIDATED`, `REPLICA` in Table.ts; `VERSION_REUSED`, `FULL_WRITE_HEAD` in RecordEncoder.ts
+- record flags → `INVALIDATED`, `REPLICA` in Table.ts; `VERSION_REUSED`, `FULL_WRITE_HEAD`, `NULL_RECORD` in RecordEncoder.ts
 - audit floor and retention → auditStore.ts; see [audit-retention.md](audit-retention.md)
 - opting a query out of a read snapshot → `useReadTxn` in Table.ts; `getReadTxn` in DatabaseTransaction.ts
 - application row filtering → `eventFilter` in ResourceInterface.ts; `search`, `subscribe` in Table.ts
+- a transport shaping the default subscription → `PREPARE_DEFAULT_SUBSCRIPTION` in Resource.ts
 - matching expired rows in SQL UPDATE/DELETE → `transformEntryForSelect` in Table.ts
 - filters during a vector search → `composeRecordFilter`, `planCandidateKeys` in search.ts; see [indexes/DESIGN.md](indexes/DESIGN.md)
+- a vector sort by text → `embedSortTexts`, `#searchAfterEmbedding` in Table.ts; `embedQueryTexts` in models/embedHook.ts
 - a vector threshold that filters rather than leads → `vectorDistanceFilter` in search.ts; `thresholdFilter` in indexes/HierarchicalNavigableSmallWorld.ts
 - HNSW connectivity after a delete → `repairSeveredNeighbors` in indexes/HierarchicalNavigableSmallWorld.ts
 - tests → `unitTests/resources/`

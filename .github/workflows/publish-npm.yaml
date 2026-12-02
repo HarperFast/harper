@@ -15,7 +15,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  check-release-layout:
+    uses: ./.github/workflows/check-release-layout.yml
+    with:
+      ref: ${{ format('refs/tags/{0}', github.event.release.tag_name || inputs.tag_name) }}
+
   publish-harper-npm-package:
+    needs: check-release-layout
     runs-on: ubuntu-latest
     outputs:
       harper-version: ${{ steps.version-components.outputs.version }}
@@ -85,6 +91,7 @@ jobs:
         run: npm publish --access=public --tag=${{ steps.package-tag.outputs.packageTag }} harper-*.tgz
 
   publish-harperfast-npm-package:
+    needs: check-release-layout
     runs-on: ubuntu-latest
     outputs:
       harper-version: ${{ steps.version-components.outputs.version }}
