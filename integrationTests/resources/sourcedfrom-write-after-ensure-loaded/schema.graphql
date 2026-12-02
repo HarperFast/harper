@@ -1,0 +1,9 @@
+type OtherA @table(database: "db_a") @export {
+	id: ID @primaryKey
+	value: String
+}
+
+type CacheB @table(database: "db_b", expiration: 3600) @export {
+	id: ID @primaryKey
+	value: String
+}
