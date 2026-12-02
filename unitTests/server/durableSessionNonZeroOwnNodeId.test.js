@@ -105,7 +105,6 @@ describe('MQTT durable sessions in a database whose own node id is not 0', funct
 		const before = session.topics.get(topic);
 		const localKey = before.unacked.get(delivery(received, 'local').messageId).key;
 		const remoteKey = before.unacked.get(delivery(received, 'remote').messageId).key;
-		// the replacement a resubscribe that keeps this session's deliveries in flight installs
 		session.subscribed({ topic, qos: 2 });
 		const after = session.topics.get(topic);
 		assert.notStrictEqual(after, before, 'precondition: the topic state was replaced');

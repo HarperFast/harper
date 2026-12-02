@@ -11,7 +11,13 @@ const { transaction } = require('#src/resources/transaction');
 const env = require('#src/utility/environment/environmentManager');
 const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 const { clearThisNodeName } = require('#src/server/nodeName');
-const { getThisNodeId, exportIdMapping, getNodeNameForId, getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
+const {
+	getThisNodeId,
+	exportIdMapping,
+	getNodeNameForId,
+	getIdOfRemoteNode,
+	invalidateNodeNames,
+} = require('#src/resources/nodeIdMapping');
 const {
 	commitAuditMetadata,
 	auditHistoryAbortMarked,
@@ -61,6 +67,7 @@ describe('A node id for this node that is not 0', function () {
 	}
 	function storeMapping(auditStore, record) {
 		commitAuditMetadata(auditStore, () => [[REMOTE_NODE_IDS, pack(record)]], 'node id mapping');
+		invalidateNodeNames(auditStore);
 	}
 	// The state an activated copy has before its first write: the source's names keep their ids, this node
 	// holds its own non-zero id.
@@ -146,7 +153,7 @@ describe('A node id for this node that is not 0', function () {
 		for (const [label, invalid] of [
 			['negative', -1],
 			['fractional', 1.5],
-			['too large for the row encoder', 0x40000000],
+			['past the largest id it accepts', 0x10000],
 			['not a number', '5'],
 			['not a safe integer', 2 ** 53],
 		]) {
@@ -158,6 +165,17 @@ describe('A node id for this node that is not 0', function () {
 				assert.deepStrictEqual(storedMapping(Node.auditStore).remoteNameToId, { [SOURCE]: 0 });
 			});
 		}
+
+		it('lists the logs in full once a stored own id that failed the listing is repaired', () => {
+			useNodeName(SELF);
+			const Node = openTable(`ownid${++sequence}`);
+			const auditStore = Node.auditStore;
+			auditStore.nodeLogs = undefined;
+			storeMapping(auditStore, { remoteNameToId: { [SOURCE]: 0 }, ownNodeId: -1 });
+			assert.throws(() => auditStore.loadLogs(), /own node id/);
+			storeMapping(auditStore, { remoteNameToId: { [SOURCE]: 0, [SELF]: OWN_ID }, ownNodeId: OWN_ID });
+			assert.strictEqual(auditStore.logById(OWN_ID), auditStore.log);
+		});
 
 		it('refuses a name change onto a name that already holds another id', () => {
 			const Node = activated({ mapping: { [SOURCE]: 0, [SELF]: OWN_ID, 'taken-name': 7 } });

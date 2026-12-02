@@ -7,19 +7,18 @@ import { pack, unpack } from 'msgpackr';
 import type { Database } from 'lmdb';
 import { server } from '../server/Server.ts';
 import { commitAuditMetadata } from './auditStore.ts';
-import { COPIED_DELETE_REF } from './RecordEncoder.ts';
 
 const REMOTE_NODE_IDS = Symbol.for('remote-ids');
+// Ids index the per-origin log array, which is walked slot by slot, so one far past any minted id is refused.
+const MAX_OWN_NODE_ID = 0xffff;
 /**
  * The id this database stores for its own node. Absent means 0, which every database that never set one
- * uses. A number the row encoder cannot hold must fail the open: a silent 0 would relabel every row.
+ * uses. An unusable number must fail the open: a silent 0 would relabel every row.
  */
 function ownNodeIdOf(record: any): number {
 	const ownNodeId = record.ownNodeId ?? 0;
-	// ids share the encoder's 4-byte word with its reserved ref bits
-	const maxNodeId = COPIED_DELETE_REF - 1;
-	if (!Number.isSafeInteger(ownNodeId) || ownNodeId < 0 || ownNodeId > maxNodeId)
-		throw new Error(`The stored own node id ${ownNodeId} is not an integer from 0 to ${maxNodeId}`);
+	if (!Number.isSafeInteger(ownNodeId) || ownNodeId < 0 || ownNodeId > MAX_OWN_NODE_ID)
+		throw new Error(`The stored own node id ${ownNodeId} is not an integer from 0 to ${MAX_OWN_NODE_ID}`);
 	return ownNodeId;
 }
 function getIdMappingRecord(auditStore) {
@@ -180,7 +179,8 @@ export function getThisNodeId(auditStore: any) {
 // window too rather than exempting it from the interval entirely.
 const NODE_NAME_REFRESH_MS = 50;
 const idToNodeName = new WeakMap<object, { names: Map<number, string>; refreshedAt: number; onMiss: boolean }>();
-function invalidateNodeNames(auditStore: any) {
+/** Drops this thread's cached view of the mapping; anything that writes the mapping record calls it. */
+export function invalidateNodeNames(auditStore: any) {
 	idToNodeName.delete(auditStore);
 	confirmedThisNode.delete(auditStore);
 }

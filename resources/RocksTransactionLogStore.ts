@@ -117,7 +117,6 @@ export class RocksTransactionLogStore extends EventEmitter {
 			options.nodeId === undefined
 				? this.log
 				: (this.logById(options.nodeId) ??
-					// an unmapped log is this node's own unless the id names another node
 					(options.nodeId === getThisNodeId(this)
 						? this.log
 						: this.logForOrigin(
@@ -209,8 +208,11 @@ export class RocksTransactionLogStore extends EventEmitter {
 	}
 
 	isLocalOrigin(nodeId: number | undefined, relayed = false): boolean {
-		if (nodeId === undefined || nodeId === getThisNodeId(this)) return true;
-		if (this.logById(nodeId)) return false;
+		if (nodeId === undefined) return true;
+		// a mapped log answers without asking the mapping which id is this node's
+		const log = this.logById(nodeId);
+		if (log) return log.name === 'local';
+		if (nodeId === getThisNodeId(this)) return true;
 		if (getNodeNameForId(this, nodeId, true) !== undefined) return false;
 		return !relayed;
 	}
@@ -308,9 +310,15 @@ export class RocksTransactionLogStore extends EventEmitter {
 			return this.nodeLogs;
 		}
 		this.nodeLogs = [];
-		for (const logName of this.rootStore.listLogs()) {
-			const log = this.rootStore.useLog(logName);
-			this.addLogToMaps(logName, log);
+		try {
+			for (const logName of this.rootStore.listLogs()) {
+				const log = this.rootStore.useLog(logName);
+				this.addLogToMaps(logName, log);
+			}
+		} catch (error) {
+			// a partial list would be served as complete from here on
+			this.nodeLogs = undefined;
+			throw error;
 		}
 		this.rootStore.on('new-transaction-log', (logName) => {
 			if (this.logByName.has(logName)) return; // already added

@@ -7105,8 +7105,9 @@ export function makeTable(options): TableResourceClass {
 			this.#evaluateWriteCondition(id, condition, transaction);
 			const replaying = transaction.isReplay === true;
 			assertDerivedIndexAdmission(options, transaction);
-			const thisNodeId = getThisNodeId(auditStore);
-			const writerNodeId = options?.nodeId ?? thisNodeId;
+			let resolvedThisNodeId: number | undefined;
+			const thisNodeId = () => (resolvedThisNodeId ??= getThisNodeId(auditStore));
+			const writerNodeId = options?.nodeId ?? thisNodeId();
 			const writtenHere = !options?.isNotification && !transaction.sourceApply && !replaying;
 			const localShardingWrite = residencyPolicy && !replaying && !isReplicationApply(transaction);
 			const writerReplicaEligible = Boolean(
@@ -7402,7 +7403,7 @@ export function makeTable(options): TableResourceClass {
 							loadedEntry.version !== existingEntry.version ||
 							((loadedEntry as Entry & { originNode?: string }).originNode
 								? (loadedEntry as Entry & { originNode?: string }).originNode !==
-									((existingEntry.nodeId ?? 0) === thisNodeId
+									((existingEntry.nodeId ?? 0) === thisNodeId()
 										? server.hostname
 										: getNodeNameForId(auditStore, existingEntry.nodeId ?? 0, true))
 								: loadedEntry.nodeId !== existingEntry.nodeId)
@@ -7666,8 +7667,8 @@ export function makeTable(options): TableResourceClass {
 								// an unnamed origin's entries sit in `local` under minted keys, never at its received key
 								if (
 									options?.nodeId !== undefined &&
-									options.nodeId !== thisNodeId &&
-									auditStore.isLocalOrigin(options.nodeId)
+									auditStore.isLocalOrigin(options.nodeId) &&
+									options.nodeId !== thisNodeId()
 								)
 									return false;
 								if (!oldestRetainedAuditTimeResolved) {
@@ -7849,8 +7850,8 @@ export function makeTable(options): TableResourceClass {
 								if (!dedupVersionCouldBeRetained(receivedLogKey)) {
 									if (
 										options?.nodeId !== undefined &&
-										options.nodeId !== thisNodeId &&
-										auditStore.isLocalOrigin(options.nodeId)
+										auditStore.isLocalOrigin(options.nodeId) &&
+										options.nodeId !== thisNodeId()
 									)
 										return false;
 									auditFloor ??= getAuditFloor(auditStore);
@@ -8662,7 +8663,7 @@ export function makeTable(options): TableResourceClass {
 								recordVersion: txnTime,
 								// an absent stored id is the holder of 0, which is not this node unless its id is 0
 								recordNodeId:
-									precedesExisting < 0 ? (existingEntry?.nodeId ?? (thisNodeId ? -1 : undefined)) : options?.nodeId,
+									precedesExisting < 0 ? (existingEntry?.nodeId ?? (thisNodeId() ? -1 : undefined)) : options?.nodeId,
 								nodeId: options?.nodeId,
 								viaNodeId: options?.viaNodeId,
 								originatingOperation: (context as any)?.originatingOperation,
@@ -15797,7 +15798,7 @@ export function makeTable(options): TableResourceClass {
 	}
 
 	function precedesExistingVersion(txnTime: number, existingEntry: Partial<Entry>, nodeId?: number): number {
-		if (nodeId === undefined) {
+		if (nodeId == null) {
 			nodeId = getThisNodeId(auditStore);
 		}
 
@@ -15841,7 +15842,6 @@ export function makeTable(options): TableResourceClass {
 		target?,
 		lockHeld?: boolean
 	): Promise<Entry> {
-		const thisNodeId = getThisNodeId(auditStore);
 		const metadataFlags = existingEntry?.metadataFlags;
 
 		const existingVersion = existingEntry?.version;
@@ -16130,7 +16130,7 @@ export function makeTable(options): TableResourceClass {
 						metadataFlags: 0,
 						size: 0,
 						localTime: 0,
-						nodeId: thisNodeId,
+						nodeId: getThisNodeId(auditStore),
 						residencyId: 0,
 						receivedIdentityRefs: reusedCachedRecord && !audit ? existingIdentityRefs : undefined,
 					} as any;
@@ -16301,7 +16301,7 @@ export function makeTable(options): TableResourceClass {
 									tableToTrack: tableName,
 									additionalAuditRefs:
 										writeAudit && txnLogKey !== recordVersion
-											? [{ version: txnLogKey, nodeId: thisNodeId }]
+											? [{ version: txnLogKey, nodeId: getThisNodeId(auditStore) }]
 											: undefined,
 									receivedIdentityRefs: reusedCachedRecord && !audit ? existingIdentityRefs : undefined,
 								},
@@ -16331,7 +16331,7 @@ export function makeTable(options): TableResourceClass {
 										recordVersion,
 										additionalAuditRefs:
 											audit && hasChanges && txnLogKey !== recordVersion
-												? [{ version: txnLogKey, nodeId: thisNodeId }]
+												? [{ version: txnLogKey, nodeId: getThisNodeId(auditStore) }]
 												: undefined,
 									},
 									'delete',
