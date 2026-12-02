@@ -12,8 +12,8 @@
 # (uWS) need the rebuild.
 #
 # Published as harperfast/node-pointer-compression:<major> by the
-# publish-node-pc-image workflow (dispatch-only; re-run when NODE_VERSION or
-# the pinned uWS version bumps), and consumed by the main Dockerfile via the
+# pro-publish-node-pc-image.yaml workflow (dispatch-only; re-run when NODE_VERSION
+# or the pinned uWS version bumps), and consumed by pro/Dockerfile via the
 # RUN_IMAGE build arg.
 
 ARG NODE_VERSION=26
