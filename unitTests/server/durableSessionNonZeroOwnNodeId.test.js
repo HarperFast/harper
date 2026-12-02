@@ -4,6 +4,7 @@ const { setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
 const Resources = require('#src/resources/Resources');
 const { commitAuditMetadata } = require('#src/resources/auditStore');
+const { invalidateNodeNames } = require('#src/resources/nodeIdMapping');
 const { transaction } = require('#src/resources/transaction');
 const { getSession } = require('#src/server/DurableSubscriptionsSession');
 const { setMainIsWorker } = require('#js/server/threads/manageThreads');
@@ -22,13 +23,12 @@ const OWN_ID = 5;
 describe('MQTT durable sessions in a database whose own node id is not 0', function () {
 	if (!isRocksDB) return;
 	this.timeout(30_000);
-	let previousHostname;
+	const previousHostname = env.get(CONFIG_PARAMS.NODE_HOSTNAME);
 	let sequence = 0;
 	before(() => {
 		setupTestDBPath();
 		setMainIsWorker(true);
 		if (!Resources.resources) Resources.resetResources();
-		previousHostname = env.get(CONFIG_PARAMS.NODE_HOSTNAME);
 		env.setProperty(CONFIG_PARAMS.NODE_HOSTNAME, SELF);
 		clearThisNodeName();
 	});
@@ -50,6 +50,7 @@ describe('MQTT durable sessions in a database whose own node id is not 0', funct
 			() => [[Symbol.for('remote-ids'), pack({ remoteNameToId: { [SOURCE]: 0, [SELF]: OWN_ID }, ownNodeId: OWN_ID })]],
 			'node id mapping'
 		);
+		invalidateNodeNames(T.auditStore);
 		Resources.resources.set(name, T, { mqtt: true });
 		return { T, name };
 	}

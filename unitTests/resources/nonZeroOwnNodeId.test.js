@@ -39,7 +39,7 @@ const OWN_ID = 5;
 describe('A node id for this node that is not 0', function () {
 	if (!isRocksDB) return;
 	this.timeout(30_000);
-	let previousHostname;
+	const previousHostname = env.get(CONFIG_PARAMS.NODE_HOSTNAME);
 	let sequence = 0;
 	let logKey = Date.now() - 3_600_000;
 	const nextLogKey = () => (logKey += 10_000);
@@ -47,7 +47,6 @@ describe('A node id for this node that is not 0', function () {
 	before(() => {
 		setupTestDBPath();
 		setMainIsWorker(true);
-		previousHostname = env.get(CONFIG_PARAMS.NODE_HOSTNAME);
 	});
 	after(() => {
 		env.setProperty(CONFIG_PARAMS.NODE_HOSTNAME, previousHostname);
@@ -155,6 +154,7 @@ describe('A node id for this node that is not 0', function () {
 			['fractional', 1.5],
 			['past the largest id it accepts', 0x10000],
 			['not a number', '5'],
+			['null', null],
 			['not a safe integer', 2 ** 53],
 		]) {
 			it(`refuses to open on a stored own id that is ${label}`, () => {

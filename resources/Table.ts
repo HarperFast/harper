@@ -6282,7 +6282,7 @@ export function makeTable(options): TableResourceClass {
 					write.skipped = false; // reset on each retry; cleanup happens after commit if still true
 					write.stagedEntry = undefined;
 					write.superseded = false;
-					if (precedesDeleteBoundary(txnTime, existingEntry, options?.nodeId)) {
+					if (precedesDeleteBoundary(txnTime, existingEntry, writerNodeId)) {
 						write.skipped = true;
 						return;
 					}
@@ -6307,7 +6307,7 @@ export function makeTable(options): TableResourceClass {
 							localShardingWrite,
 							transaction
 						);
-					const precedesExisting = precedesExistingVersion(txnTime, existingEntry, options?.nodeId);
+					const precedesExisting = precedesExistingVersion(txnTime, existingEntry, writerNodeId);
 					// A base copy from a stub holder must not downgrade the same full record at a resident.
 					if (
 						precedesExisting < 0 ||
@@ -6471,10 +6471,10 @@ export function makeTable(options): TableResourceClass {
 						? (reservedLocalKey(transaction) ?? (context as any)?.timestamp ?? txnTime)
 						: txnTime;
 					write.skipped = false;
-					const precedesExisting = precedesExistingVersion(txnTime, existingEntry, options?.nodeId);
+					const precedesExisting = precedesExistingVersion(txnTime, existingEntry, writerNodeId);
 					if (
 						precedesExisting < 0 ||
-						precedesDeleteBoundary(txnTime, existingEntry, options?.nodeId) ||
+						precedesDeleteBoundary(txnTime, existingEntry, writerNodeId) ||
 						// a re-delivered relocate would restamp the committed head, which can be another write of its transaction
 						(precedesExisting === 0 &&
 							committedBy?.sourceApply &&
@@ -7849,7 +7849,7 @@ export function makeTable(options): TableResourceClass {
 					// existing version (< 0) can only be a concurrent transaction's write observed on a retry
 					// round, and must still go through the out-of-order merge below or its changes would be
 					// silently overwritten.
-					let precedesExisting = precedesExistingVersion(txnTime, existingEntry, options?.nodeId);
+					let precedesExisting = precedesExistingVersion(txnTime, existingEntry, writerNodeId);
 					if (priorChange && precedesExisting >= 0) precedesExisting = 1;
 					let auditRecordToStore: any; // what to store in the audit record. For a full update, this can be left undefined in which case it is the same as full record update and optimized to use a binary copy
 					let type = fullUpdate ? 'put' : 'patch';
@@ -7896,7 +7896,7 @@ export function makeTable(options): TableResourceClass {
 
 					// Whatever the head's residency: unlike a null stub, the boundary is a delete, and a write it precedes
 					// would otherwise fold into a stub.
-					if (precedesDeleteBoundary(txnTime, existingEntry, options?.nodeId)) {
+					if (precedesDeleteBoundary(txnTime, existingEntry, writerNodeId)) {
 						write.skipped = true;
 						return;
 					}
@@ -8017,7 +8017,7 @@ export function makeTable(options): TableResourceClass {
 								return; // out-of-order write already folded into this record
 							}
 							if (!priorChange && isRocksDB && !replaying && refBase !== existingEntry) {
-								const precedesCommitted = refBase ? precedesExistingVersion(txnTime, refBase, options?.nodeId) : 1;
+								const precedesCommitted = refBase ? precedesExistingVersion(txnTime, refBase, writerNodeId) : 1;
 								if (precedesCommitted <= 0) {
 									// A same-transaction publish or relocate restamped existingEntry; restore the committed head.
 									existingEntry = {
@@ -8060,7 +8060,7 @@ export function makeTable(options): TableResourceClass {
 								if (!isRocksDB) return true; // LMDB keeps its exact, unbounded lookup (keyed by local audit time)
 								// an unnamed origin's entries sit in `local` under minted keys, never at its received key
 								if (
-									options?.nodeId !== undefined &&
+									options?.nodeId != null &&
 									auditStore.isLocalOrigin(options.nodeId) &&
 									options.nodeId !== thisNodeId()
 								)
@@ -8243,7 +8243,7 @@ export function makeTable(options): TableResourceClass {
 								if (replaying || mayReadOwnOrphan) return false;
 								if (!dedupVersionCouldBeRetained(receivedLogKey)) {
 									if (
-										options?.nodeId !== undefined &&
+										options?.nodeId != null &&
 										auditStore.isLocalOrigin(options.nodeId) &&
 										options.nodeId !== thisNodeId()
 									)
@@ -8612,7 +8612,7 @@ export function makeTable(options): TableResourceClass {
 											foundRecord = true;
 											if (collectedKeys.has(entry.txnLogKey)) continue;
 											collectedKeys.add(entry.txnLogKey);
-											const precedes = precedesExistingVersion(txnTime, entry, options?.nodeId);
+											const precedes = precedesExistingVersion(txnTime, entry, writerNodeId);
 											if (precedes < 0 || (precedes === 0 && !identityIsNotKey && entry.txnLogKey > appendedLogKey)) {
 												if (
 													entry.type === 'put' ||
@@ -9364,18 +9364,18 @@ export function makeTable(options): TableResourceClass {
 					// compares as a tie (0), not < 0 — so a negative result always means a genuinely newer
 					// write (a concurrent transaction observed on a retry round, or an out-of-order delivery)
 					// that a chained delete must not destroy.
-					const precedesExisting = precedesExistingVersion(txnTime, existingEntry, options?.nodeId);
+					const precedesExisting = precedesExistingVersion(txnTime, existingEntry, writerNodeId);
 					if (
 						precedesExisting < 0 ||
 						(isCopyApply && precedesExisting === 0) ||
-						precedesDeleteBoundary(txnTime, existingEntry, options?.nodeId)
+						precedesDeleteBoundary(txnTime, existingEntry, writerNodeId)
 					) {
 						if (
 							isCopyApply &&
 							audit &&
 							precedesExisting < 0 &&
 							!priorStaged &&
-							outranksBoundary(txnTime, options?.nodeId, existingEntry.copiedDeleteBoundary)
+							outranksBoundary(txnTime, writerNodeId, existingEntry.copiedDeleteBoundary)
 						)
 							rewriteRecordMetadata(id, existingEntry, { version: txnTime, nodeId: writerNodeId }, transaction);
 						write.skipped = true;
@@ -9458,7 +9458,7 @@ export function makeTable(options): TableResourceClass {
 								localOnly: options?.localOnly,
 								copiedDeleteBoundary:
 									isCopyApply && audit
-										? outranksBoundary(txnTime, options?.nodeId, existingEntry?.copiedDeleteBoundary)
+										? outranksBoundary(txnTime, writerNodeId, existingEntry?.copiedDeleteBoundary)
 											? { version: txnTime, nodeId: writerNodeId }
 											: existingEntry.copiedDeleteBoundary
 										: undefined,
@@ -12363,7 +12363,7 @@ export function makeTable(options): TableResourceClass {
 					write.completeResidencyRecord = undefined;
 					write.superseded = false;
 					const precedes =
-						existingEntry?.version !== undefined ? precedesExistingVersion(txnTime, existingEntry, options?.nodeId) : 1;
+						existingEntry?.version !== undefined ? precedesExistingVersion(txnTime, existingEntry, writerNodeId) : 1;
 					// The record's version never moves back, so only a message at or below it, or one to a record the table can
 					// drop, can have been logged here, and the logged entry is the proof. A retry recommits the batch its first
 					// attempt staged; an earlier process's file can hold an unmarked aborted batch, so there only a record vouches.
@@ -16622,7 +16622,7 @@ export function makeTable(options): TableResourceClass {
 		nodeId: number | undefined,
 		version: number
 	): boolean {
-		if (txnLogKey === undefined || nodeId === undefined || nodeId === getThisNodeId(auditStore)) return false;
+		if (txnLogKey === undefined || nodeId == null || nodeId === getThisNodeId(auditStore)) return false;
 		// an unnamed origin's entries sit in `local` under minted keys, never at its received key
 		if (!auditStore.logById(nodeId)) return false;
 		let byOriginKey = loggedMessagesByTransaction.get(applying);
@@ -16740,7 +16740,10 @@ export function makeTable(options): TableResourceClass {
 		let fillKey: unknown;
 		let sourceTimestamp: number;
 		let issuanceFailed = false;
+		// read before the source is awaited: the database can close while it runs
+		let thisNodeId: number;
 		try {
+			thisNodeId = getThisNodeId(auditStore);
 			inheritedTimestamp = context?.timestamp || context?.transaction?.timestamp;
 			fillKey = writeKeyId(id);
 			sourceTimestamp = inheritedTimestamp;
@@ -17018,7 +17021,7 @@ export function makeTable(options): TableResourceClass {
 						metadataFlags: 0,
 						size: 0,
 						localTime: 0,
-						nodeId: getThisNodeId(auditStore),
+						nodeId: thisNodeId,
 						residencyId: 0,
 						receivedIdentityRefs: reusedCachedRecord && !audit ? existingIdentityRefs : undefined,
 					} as any;
@@ -17189,7 +17192,7 @@ export function makeTable(options): TableResourceClass {
 									tableToTrack: tableName,
 									additionalAuditRefs:
 										writeAudit && txnLogKey !== recordVersion
-											? [{ version: txnLogKey, nodeId: getThisNodeId(auditStore) }]
+											? [{ version: txnLogKey, nodeId: thisNodeId }]
 											: undefined,
 									receivedIdentityRefs: reusedCachedRecord && !audit ? existingIdentityRefs : undefined,
 								},
@@ -17219,7 +17222,7 @@ export function makeTable(options): TableResourceClass {
 										recordVersion,
 										additionalAuditRefs:
 											audit && hasChanges && txnLogKey !== recordVersion
-												? [{ version: txnLogKey, nodeId: getThisNodeId(auditStore) }]
+												? [{ version: txnLogKey, nodeId: thisNodeId }]
 												: undefined,
 									},
 									'delete',

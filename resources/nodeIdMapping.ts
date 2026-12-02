@@ -16,7 +16,7 @@ const MAX_OWN_NODE_ID = 0xffff;
  * uses. An unusable number must fail the open: a silent 0 would relabel every row.
  */
 function ownNodeIdOf(record: any): number {
-	const ownNodeId = record.ownNodeId ?? 0;
+	const ownNodeId = record.ownNodeId === undefined ? 0 : record.ownNodeId;
 	if (!Number.isSafeInteger(ownNodeId) || ownNodeId < 0 || ownNodeId > MAX_OWN_NODE_ID)
 		throw new Error(`The stored own node id ${ownNodeId} is not an integer from 0 to ${MAX_OWN_NODE_ID}`);
 	return ownNodeId;
