@@ -28,10 +28,8 @@ const fixture = join(import.meta.dirname, 'fixture-sharding-quarantine');
 suite('Native sharding bootstrap', { timeout: 600_000 }, (ctx) => {
 	const contexts = [];
 	const retiredNodes = [];
-	// harper#5140: the removed origin's patch of node 0's membership is re-logged a bounded but unpredictable number
-	// of times (0-6 on most legs, 14 once, with no fit to node starts). The loop this check guards against
-	// (harper-pro#1312) logs thousands of copies, so that one entry gets a fixed ceiling well between the two.
-	const retiredLimit = 100;
+	// harper#5140 re-logs this one entry a bounded number of times that node starts do not predict
+	const retiredLimit = 50;
 	let excusedRetiredKey;
 	let lastStatuses;
 	const start = (context, i, env) =>
@@ -163,7 +161,7 @@ suite('Native sharding bootstrap', { timeout: 600_000 }, (ctx) => {
 			);
 			assert.ok(
 				longest.retired.count <= retiredLimit,
-				`node ${i} logged the removed origin's patch of node 0's membership ${longest.retired.count} times, more than ${retiredLimit} (a re-log loop logs thousands, harper#5140): ${JSON.stringify(longest.retired)}`
+				`node ${i} logged the removed origin's patch of node 0's membership ${longest.retired.count} times, more than ${retiredLimit} (harper#5140 re-logs it a few times; the harper-pro#1312 loop logged thousands): ${JSON.stringify(longest.retired)}`
 			);
 		}
 	}
