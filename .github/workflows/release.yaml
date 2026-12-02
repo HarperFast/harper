@@ -176,7 +176,7 @@ jobs:
         with:
           name: release-packages
           path: release
-      - name: Create the draft, or complete the assets of an existing one
+      - name: Create the draft, or keep a complete existing one
         id: draft
         env:
           GH_TOKEN: ${{ github.token }}

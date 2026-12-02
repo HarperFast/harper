@@ -543,9 +543,12 @@ lookup() {
 if [ "$3" = inspect ]; then
 	ref=\${@: -1}
 	found=$(lookup "$ref")
-	if [ -n "$found" ]; then echo "$found"; exit 0; fi
-	if [ -n "$DOCKER_ERROR" ]; then echo "ERROR: $DOCKER_ERROR"; exit 1; fi
-	echo "ERROR: docker.io/$ref: not found"; exit 1
+	if [ -n "$found" ]; then
+		if [ -n "$DOCKER_WARN" ]; then echo "WARNING: $DOCKER_WARN" >&2; fi
+		echo "$found"; exit 0
+	fi
+	if [ -n "$DOCKER_ERROR" ]; then echo "ERROR: $DOCKER_ERROR" >&2; exit 1; fi
+	echo "ERROR: docker.io/$ref: not found" >&2; exit 1
 fi
 if [ "$3" = create ]; then
 	shift 3
@@ -616,7 +619,10 @@ fi
 		it('on a re-run, finds its own index under the version tag and finishes the other tags', () => {
 			writeFileSync(join(dir, 'digests', 'aaa'), '');
 			writeFileSync(join(dir, 'digests', 'bbb'), '');
-			const result = tag(defaultNode, { env: { DOCKER_EXISTING: `${image}:5.5.0-node26=${indexOf('aaa', 'bbb')}` } });
+			// A warning on stderr is not part of the index.
+			const result = tag(defaultNode, {
+				env: { DOCKER_EXISTING: `${image}:5.5.0-node26=${indexOf('aaa', 'bbb')}`, DOCKER_WARN: 'rate limit near' },
+			});
 			assert.strictEqual(result.status, 0, result.stderr);
 			assert.strictEqual(creates().length, 1);
 		});

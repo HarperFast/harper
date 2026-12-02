@@ -34,7 +34,7 @@ tagsFor() {
 }
 
 tagVariant() {
-	local suffix=$1 plain=$2 latest=$3 digests=$4 platforms=$5 tags exacts=() sources=() expected raw status args=()
+	local suffix=$1 plain=$2 latest=$3 digests=$4 platforms=$5 tags exacts=() sources=() expected raw status args=() errors
 	tags=$(tagsFor "$suffix" "$([[ -z "$suffix" || "$latest" == true ]] && echo true || echo false)")
 	exacts+=("$version$suffix")
 	if [[ "$plain" == true && -n "$suffix" ]]; then
@@ -46,17 +46,18 @@ tagVariant() {
 	done
 	[[ ${#sources[@]} -eq $platforms ]] ||
 		fail "$digests holds ${#sources[@]} platform images for $image$suffix, expected $platforms"
-	# The index these digests make, as `create` pushes it.
-	expected=$(docker buildx imagetools create --dry-run "${sources[@]}" | jq -S -c .) ||
+	# Byte for byte: equal bytes are the same digest, so re-creating the tag below leaves it where it is.
+	expected=$(docker buildx imagetools create --dry-run "${sources[@]}") ||
 		fail "could not compose the index of $image$suffix"
+	errors=$(mktemp)
 	for exact in "${exacts[@]}"; do
 		status=0
-		raw=$(docker buildx imagetools inspect --raw "$image:$exact" 2>&1) || status=$?
+		raw=$(docker buildx imagetools inspect --raw "$image:$exact" 2> "$errors") || status=$?
 		if [[ $status -eq 0 ]]; then
-			[[ "$(jq -S -c . <<< "$raw")" == "$expected" ]] ||
+			[[ "$raw" == "$expected" ]] ||
 				fail "$image:$exact already names another image than this run's checked digests; refusing to tag $image$suffix"
-		elif ! grep -qiE 'not found|manifest unknown' <<< "$raw"; then
-			echo "$raw" >&2
+		elif ! grep -qiE 'not found|manifest unknown' "$errors"; then
+			cat "$errors" >&2
 			fail "could not tell whether $image:$exact exists"
 		fi
 	done
