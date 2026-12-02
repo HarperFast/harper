@@ -288,7 +288,7 @@ describe('Write after ensureLoaded() on a caching table', function () {
 				await Target.put('stale-inv-pin', { value: 2 }, context);
 				if (!isLMDB)
 					assert.ok(
-						context.transaction.timestamp < invalidatedEntry.version,
+						context.transaction.timestamp > 0 && context.transaction.timestamp < invalidatedEntry.version,
 						'the pin must precede the invalidation, or the committed-version probe is not exercised'
 					);
 				releaseSource();
@@ -326,7 +326,7 @@ describe('Write after ensureLoaded() on a caching table', function () {
 				await Target.put('stale-older-put-pin', { value: 2 }, context);
 				if (!isLMDB)
 					assert.ok(
-						context.transaction.timestamp < concurrentEntry.version,
+						context.transaction.timestamp > 0 && context.transaction.timestamp < concurrentEntry.version,
 						'the pin must precede the concurrent put, or the committed-version probe is not exercised'
 					);
 				releaseSource();
