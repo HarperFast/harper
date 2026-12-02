@@ -33,6 +33,11 @@ concurrency:
   group: ${{ github.workflow }}-${{ inputs.node-version }}
   cancel-in-progress: true
 
+env:
+  NODE_MAJOR: ${{ inputs.node-version }}
+  UWS_SOURCE_COMMIT: ${{ inputs.uws-source-commit }}
+  PPROF_VERSION: ${{ inputs.pprof-version }}
+
 jobs:
   build:
     name: Pro build
@@ -47,6 +52,12 @@ jobs:
           - platform: linux/arm64
             runner: ubuntu-24.04-arm
     steps:
+      - name: Check the inputs
+        # They become image tags, build arguments and shell words below.
+        run: |
+          [[ "$NODE_MAJOR" =~ ^[0-9]+$ ]] || { echo "::error::node-version must be a Node major"; exit 1; }
+          [[ "$UWS_SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::uws-source-commit must be a commit SHA"; exit 1; }
+          [[ "$PPROF_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::pprof-version must be a version"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Login to Docker Hub
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -92,6 +103,12 @@ jobs:
     runs-on: ubuntu-latest
     needs: [build]
     steps:
+      - name: Check the inputs
+        # They become image tags, build arguments and shell words below.
+        run: |
+          [[ "$NODE_MAJOR" =~ ^[0-9]+$ ]] || { echo "::error::node-version must be a Node major"; exit 1; }
+          [[ "$UWS_SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::uws-source-commit must be a commit SHA"; exit 1; }
+          [[ "$PPROF_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::pprof-version must be a version"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: pro/build-tools/pc-image-signature.sh
@@ -112,17 +129,17 @@ jobs:
         run: |
           # shellcheck disable=SC2046 # one argument per digest file
           docker buildx imagetools create \
-            -t harperfast/node-pointer-compression:${{ inputs.node-version }} \
+            -t "harperfast/node-pointer-compression:$NODE_MAJOR" \
             $(printf 'harperfast/node-pointer-compression@sha256:%s ' *)
       - name: Tag exact Node version, content signature, and inspect
         run: |
-          docker pull harperfast/node-pointer-compression:${{ inputs.node-version }}
-          exact=$(docker run --rm harperfast/node-pointer-compression:${{ inputs.node-version }} -p 'process.version.slice(1)')
+          docker pull "harperfast/node-pointer-compression:$NODE_MAJOR"
+          exact=$(docker run --rm "harperfast/node-pointer-compression:$NODE_MAJOR" -p 'process.version.slice(1)')
           # sig-<hash> records the full build-input set (exact Node + uWS + pprof) as
           # a tag the daily drift check probes for; missing tag => an input changed.
-          sig=$(pro/build-tools/pc-image-signature.sh "$exact" "${{ inputs.uws-source-commit }}" "${{ inputs.pprof-version }}")
+          sig=$(pro/build-tools/pc-image-signature.sh "$exact" "$UWS_SOURCE_COMMIT" "$PPROF_VERSION")
           docker buildx imagetools create \
             -t "harperfast/node-pointer-compression:$exact" \
             -t "harperfast/node-pointer-compression:sig-$sig" \
-            harperfast/node-pointer-compression:${{ inputs.node-version }}
-          docker buildx imagetools inspect harperfast/node-pointer-compression:${{ inputs.node-version }}
+            "harperfast/node-pointer-compression:$NODE_MAJOR"
+          docker buildx imagetools inspect "harperfast/node-pointer-compression:$NODE_MAJOR"

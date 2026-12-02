@@ -19,12 +19,6 @@ import { delimiter, dirname, join, resolve } from 'node:path';
 const script = resolve(import.meta.dirname, '../../../.github/scripts/release-packages.sh');
 
 let dir;
-beforeEach(() => {
-	dir = mkdtempSync(join(tmpdir(), 'release-packages-'));
-});
-afterEach(() => {
-	if (dir) rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
-});
 
 function run(args, env = {}) {
 	return spawnSync('bash', [script, ...args], {
@@ -36,6 +30,13 @@ function run(args, env = {}) {
 }
 
 describe('release-packages.sh', function () {
+	beforeEach(() => {
+		dir = mkdtempSync(join(tmpdir(), 'release-packages-'));
+	});
+	afterEach(() => {
+		if (dir) rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+	});
+
 	const version = '1.2.0';
 
 	// An archive laid out as npm packs it, under package/.

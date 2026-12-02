@@ -208,7 +208,8 @@ case "$command" in
 				latest) latest=true major=true minor=true ;;
 				latest-*) minor=true ;;
 			esac
-			if [[ "$major" == false ]]; then
+			# A newer patch of the line is also a newer version of the major, so the major moves only with the minor.
+			if [[ "$major" == false && "$minor" == true ]]; then
 				readVersions harper
 				newestOfMajor=$(newestOfLine "${2%%.*}" true) || exit 1
 				if [[ "$newestOfMajor" == "$2" ]]; then major=true; fi

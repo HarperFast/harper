@@ -201,6 +201,13 @@ jobs:
             if [[ -z "$missing" ]]; then
               echo "::notice::the $TAG draft already holds a complete set of assets; delete the draft to rebuild it"
             else
+              # --clobber on a release someone published meanwhile would replace assets users may have downloaded.
+              draft=$(gh release view "$TAG" --json isDraft --jq .isDraft)
+              if [[ "$draft" != true ]]; then
+                echo "::notice::$TAG was published while this run checked its draft; its assets stay as they are"
+                echo "state=published" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
               gh release upload "$TAG" --clobber "${assets[@]}"
             fi
             echo "state=draft" >> "$GITHUB_OUTPUT"

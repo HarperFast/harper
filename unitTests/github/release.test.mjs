@@ -25,12 +25,6 @@ const globMatches = (name, pattern) =>
 	new RegExp(`^${pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*')}$`).test(name);
 
 let dir;
-beforeEach(() => {
-	dir = mkdtempSync(join(tmpdir(), 'release-flow-'));
-});
-afterEach(() => {
-	if (dir) rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
-});
 
 function stub(name, body) {
 	const bin = join(dir, 'bin');
@@ -59,6 +53,13 @@ function run(script, args, { cwd = dir, env = {} } = {}) {
 }
 
 describe('release flow', function () {
+	beforeEach(() => {
+		dir = mkdtempSync(join(tmpdir(), 'release-flow-'));
+	});
+	afterEach(() => {
+		if (dir) rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+	});
+
 	describe('release-plan.sh', function () {
 		let repo;
 		function git(...args) {
@@ -946,18 +947,26 @@ fi
 			}
 			writeFileSync(join(dir, 'release/release-notes.md'), '');
 			// gh applies --jq to GH_RELEASE_JSON, the release as the API returns it.
+			// After GH_PUBLISHED_AFTER isDraft reads, the release reads as published.
 			stub(
 				'gh',
 				`#!/bin/bash
 echo "$*" >> "${join(dir, 'gh.log')}"
+json=$GH_RELEASE_JSON
+if [[ "$*" == *isDraft* ]]; then
+	reads=$(( $(cat "${join(dir, 'reads')}" 2> /dev/null || echo 0) + 1 ))
+	echo "$reads" > "${join(dir, 'reads')}"
+	if [[ -n "$GH_PUBLISHED_AFTER" && $reads -gt $GH_PUBLISHED_AFTER ]]; then json=$(jq -c '.isDraft = false' <<< "$json"); fi
+fi
 while [ $# -gt 0 ]; do
-	if [ "$1" = --jq ]; then jq -r "$2" <<< "$GH_RELEASE_JSON"; fi
+	if [ "$1" = --jq ]; then jq -r "$2" <<< "$json"; fi
 	shift
 done
 `
 			);
-			const draft = (assets, isDraft = true) => {
+			const draft = (assets, isDraft = true, publishedAfter = '') => {
 				rmSync(join(dir, 'gh.log'), { force: true });
+				rmSync(join(dir, 'reads'), { force: true });
 				const output = join(dir, 'output');
 				writeFileSync(output, '');
 				const result = spawnSync('bash', ['-e', '-c', step.run], {
@@ -969,6 +978,7 @@ done
 						GITHUB_OUTPUT: output,
 						TAG: 'v5.5.0',
 						PRERELEASE: 'false',
+						GH_PUBLISHED_AFTER: publishedAfter,
 						GH_RELEASE_JSON: JSON.stringify({
 							isDraft,
 							assets: assets.map(([name, state = 'uploaded']) => ({ name, state })),
@@ -992,6 +1002,10 @@ done
 				draft([['harper-5.5.0.tgz'], ['harperfast-harper-5.5.0.tgz', 'starter'], ['release-manifest.json']]).calls,
 				replace
 			);
+			// Published between the first look and the repair: its assets are left alone.
+			const raced = draft([['harper-5.5.0.tgz']], true, '1');
+			assert.doesNotMatch(raced.calls, /^release upload/m);
+			assert.strictEqual(raced.output, 'state=published\n');
 			const published = draft(complete, false);
 			assert.doesNotMatch(published.calls, /^release (upload|create)/m);
 			assert.strictEqual(published.output, 'state=published\n');
