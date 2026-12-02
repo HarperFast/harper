@@ -1357,8 +1357,9 @@ function auditStoreOf(topic: string): any {
 function originNameOf(topic: string, origin: number | undefined): string | undefined {
 	if (origin === undefined) return;
 	const auditStore = auditStoreOf(topic);
+	if (origin === getThisNodeId(auditStore)) return getThisNodeName();
 	if (!auditStore) return;
-	return origin === getThisNodeId(auditStore) ? getThisNodeName() : getNodeNameForId(auditStore, origin, true);
+	return getNodeNameForId(auditStore, origin, true);
 }
 
 /**
