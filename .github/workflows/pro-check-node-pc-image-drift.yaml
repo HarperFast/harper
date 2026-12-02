@@ -155,10 +155,11 @@ jobs:
           # dispatching while one runs would kill it. Its run-name carries the major; a
           # run without that title (dispatched from a branch whose workflow predates the
           # run-name) could be any major, so it blocks every major.
+          # An unreadable run list fails the step rather than reading as none in flight.
           active=$(gh run list --workflow=pro-publish-node-pc-image.yaml \
             --repo "${{ github.repository }}" \
             --json status,displayTitle \
-            --jq "[.[] | select((.status==\"in_progress\" or .status==\"queued\") and (.displayTitle==\"Publish node-pointer-compression:${MAJOR}\" or (.displayTitle | startswith(\"Publish node-pointer-compression:\") | not)))] | length" || echo 0)
+            --jq "[.[] | select((.status==\"in_progress\" or .status==\"queued\") and (.displayTitle==\"Publish node-pointer-compression:${MAJOR}\" or (.displayTitle | startswith(\"Publish node-pointer-compression:\") | not)))] | length")
           echo "active publish-node-pc-image runs: ${active}"
           if [ "${active}" -gt 0 ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
