@@ -18,8 +18,7 @@ const { values } = parseArgs({
 	allowPositionals: true,
 });
 
-// Absolute paths: globPatterns and relative `files` resolve against the caller's cwd, and run()'s
-// `cwd` would also move the suites' own working directory.
+// Resolved from this file, not the cwd: run()'s `cwd` option would also move the suites' own working directory.
 const componentsDir = join(import.meta.dirname, 'components');
 let files;
 const component = values.component;
@@ -58,5 +57,5 @@ stream.on('test:fail', () => {
 const report = stream.compose(spec);
 report.pipe(process.stdout);
 report.on('end', () => {
-	process.exit(process.exitCode || 0);
+	process.stdout.write('', () => process.exit(process.exitCode || 0));
 });
