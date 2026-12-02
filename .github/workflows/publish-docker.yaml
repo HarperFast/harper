@@ -49,7 +49,7 @@ jobs:
               fi
             else
               cat "$RUNNER_TEMP/npm-view.err" >&2
-              echo "::warning::Could not read npm harper@latest ('$currentVersion'); not moving latest or the major tag. To move them: docker buildx imagetools create -t harperfast/harper:latest -t harperfast/harper:${version%%.*} harperfast/harper:$version"
+              echo "::warning::Could not read npm harper@latest ('$currentVersion'); not moving latest or the major tag. If this is the newest stable release, move them with: docker buildx imagetools create -t harperfast/harper:latest -t harperfast/harper:${version%%.*} harperfast/harper:$version"
             fi
           fi
           echo "harperfast/harper:$version gets latest and major tags: $newest (npm latest: ${currentVersion:-unknown})"
