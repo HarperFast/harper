@@ -673,6 +673,30 @@ fi
 			}
 		});
 
+		it('checks out the scripts a non-cone sparse job runs', () => {
+			const repo = join(dir, 'sparse');
+			mkdirSync(repo);
+			const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', timeout: 10_000 });
+			git('init', '-q');
+			git('config', 'user.name', 'Release fixture');
+			git('config', 'user.email', 'release@example.invalid');
+			git('config', 'commit.gpgSign', 'false');
+			for (const [name, job] of Object.entries(jobs)) {
+				const checkout = job.steps?.find((step) => step.uses?.startsWith('actions/checkout'));
+				if (checkout?.with?.['sparse-checkout-cone-mode'] !== false) continue;
+				const needed = [...new Set(JSON.stringify(job.steps).match(/\.github\/scripts\/[\w.-]+\.sh/g))];
+				for (const file of [...needed, '.node-version', 'unrelated/file']) {
+					mkdirSync(dirname(join(repo, file)), { recursive: true });
+					writeFileSync(join(repo, file), '');
+				}
+				git('add', '.');
+				git('commit', '-qm', name);
+				git('sparse-checkout', 'set', '--no-cone', ...checkout.with['sparse-checkout'].trim().split('\n'));
+				for (const file of needed) assert.ok(existsSync(join(repo, file)), `${name} does not check out ${file}`);
+				assert.ok(!existsSync(join(repo, 'unrelated/file')), `${name}'s sparse checkout is not sparse`);
+			}
+		});
+
 		it('runs only scripts that are executable', () => {
 			const scriptsRun = new Set(JSON.stringify(release).match(/\.github\/scripts\/[\w.-]+\.sh/g));
 			assert.ok(scriptsRun.size >= 5);
