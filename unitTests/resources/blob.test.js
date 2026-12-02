@@ -17,6 +17,7 @@ const {
 	deleteBlobAndWait,
 	captureBlobReclamation,
 	setDeletionDelay,
+	setReclamationAgeCap,
 	holdBlobFile,
 	getBlobHoldStateForTesting,
 	encodeBlobsAsBuffers,
@@ -2750,6 +2751,62 @@ describe('blobFileMissingOrIncomplete (copy-apply duplicate-repair gate, harper-
 	it('repairBlobFile declines on an unsaved blob', async () => {
 		const blob = await createBlob(Readable.from(randomBytes(64)));
 		assert.strictEqual(repairBlobFile(blob, Readable.from(randomBytes(16))), undefined);
+	});
+
+	it('a repair published while a reclamation of its file is queued outlives the retention window (#2134)', async () => {
+		const { blob, filePath } = await savedBlob('repair-under-queued-reclamation');
+		const original = readFileSync(filePath);
+		// a receiver's advance-past: the stub it could not fill is gone and its path is queued for reclamation
+		unlinkSync(filePath);
+		setDeletionDelay(300);
+		try {
+			deleteBlob(blob);
+			await repairBlobFile(blob, Readable.from(original.subarray(8)), original.length - 8);
+			assert.strictEqual(blobFileMissingOrIncomplete(blob), false);
+			await delay(600);
+			assert.ok(existsSync(filePath), 'the queued reclamation must not unlink the repaired file');
+			assert.deepStrictEqual(readFileSync(filePath).subarray(8), original.subarray(8));
+		} finally {
+			setDeletionDelay(500); // restore the default
+		}
+	});
+
+	it("a repair does not publish under a reclaimer's claim, and publishes once the claim is released (#2134)", async () => {
+		const { blob, filePath, store } = await savedBlob('repair-under-reclaim-claim');
+		const original = readFileSync(filePath);
+		stampHeaderType(filePath, 0xfe);
+		const { table, slot } = getBlobHoldStateForTesting(store, getFileId(blob));
+		const RECLAIMING = -1 << 20; // another worker's reclaimer, between its claim and its unlink
+		Atomics.add(table, slot, RECLAIMING);
+		try {
+			const refused = repairBlobFile(blob, Readable.from(original.subarray(8)), original.length - 8);
+			assert.ok(refused, 'the transfer starts; only the publish is fenced');
+			await assert.rejects(refused, { name: 'BlobReclamationBusyError' });
+			assert.strictEqual(readFileSync(filePath)[1], 0xfe, 'the damaged file is left as it was');
+			assert.strictEqual(existsSync(filePath + '.repair'), false);
+		} finally {
+			Atomics.sub(table, slot, RECLAIMING);
+		}
+		await repairBlobFile(blob, Readable.from(original.subarray(8)), original.length - 8);
+		assert.strictEqual(blobFileMissingOrIncomplete(blob), false);
+		assert.deepStrictEqual(readFileSync(filePath).subarray(8), original.subarray(8));
+	});
+
+	it('an expired reclamation claims the slot over its holders and hands it back after the unlink (#2134)', async () => {
+		const { blob, filePath, store } = await savedBlob('reclaim-age-cap');
+		const { table, slot } = getBlobHoldStateForTesting(store, getFileId(blob));
+		setDeletionDelay(0);
+		setReclamationAgeCap(100);
+		const release = holdBlobFile(blob);
+		try {
+			await deleteBlobAndWait(blob);
+			assert.strictEqual(existsSync(filePath), false, 'the age cap reclaims a held file');
+		} finally {
+			release();
+			setReclamationAgeCap(undefined);
+			setDeletionDelay(500); // restore the default
+		}
+		assert.strictEqual(Atomics.load(table, slot), 0, 'the claim taken over the hold is handed back');
 	});
 });
 

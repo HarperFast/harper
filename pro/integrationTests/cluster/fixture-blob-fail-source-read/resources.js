@@ -17,9 +17,12 @@
 // `createWriteStream` to model a LOCAL save fault (which must keep HOLDING the cursor, not advance).
 // Install on the SOURCE node. Toggle on with HARPER_TEST_BLOB_READ_FAIL_MODULUS=<positive int>: a blob
 // is failed when parseInt(fileId, 16) % modulus === 0 (e.g. 5 fails ~1 in 5 blobs).
+// With HARPER_TEST_BLOB_READ_FAIL_ARM_FILE=<path>, reads fail only while that file exists, so a test can let
+// peers replicate a healthy copy first and arm the failures for a later joiner (harper#2134).
 import { createRequire } from 'node:module';
 
 const modulus = Number.parseInt(process.env.HARPER_TEST_BLOB_READ_FAIL_MODULUS || '0', 10);
+const armFile = process.env.HARPER_TEST_BLOB_READ_FAIL_ARM_FILE;
 if (Number.isFinite(modulus) && modulus > 0) {
 	const require = createRequire(import.meta.url);
 	const fs = require('node:fs');
@@ -28,6 +31,7 @@ if (Number.isFinite(modulus) && modulus > 0) {
 	let failedReads = 0;
 	const shouldFail = (p) => {
 		if (typeof p !== 'string' || !p.includes('/blobs/')) return false;
+		if (armFile && !fs.existsSync(armFile)) return false;
 		const fileId = path.basename(p);
 		const id = Number.parseInt(fileId, 16);
 		return Number.isFinite(id) && id % modulus === 0;
