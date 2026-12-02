@@ -1,19 +1,16 @@
 name: Pro YCSB Single-Node
 
 # Single-node YCSB load test on ubuntu-latest (shared runner).
-# Runs nightly on main (at `quick` scale to maintain the Pro single-node
-# baseline), on every PR, and on manual dispatch for branch-vs-main
-# comparisons. auto-push is gated to main at the baseline configuration
-# (`quick` scale, default workloads), so PR runs and non-baseline manual
-# dispatches compare without polluting the trend history. Absolute numbers
-# vary on shared runners — treat them as a directional signal, not a
-# hardware-representative benchmark. For a production-realistic comparison use
-# the cluster YCSB (workflow_dispatch on pro-ycsb-cluster-nightly.yml from the
-# branch you want to compare).
+# Keeps its own Pro baseline series on gh-pages so PR runs compare like-for-like
+# rather than against core's ycsb-nightly.yml. Absolute numbers vary on shared
+# runners — treat them as a directional signal, not a hardware-representative
+# benchmark. For a production-realistic comparison use the cluster YCSB
+# (workflow_dispatch on pro-ycsb-cluster-nightly.yml from the branch you want
+# to compare).
 
 on:
   schedule:
-    - cron: '35 6 * * *' # 06:35 UTC nightly, offset from other gh-pages benchmark writers
+    - cron: '35 6 * * *' # offset from other gh-pages benchmark writers (07:00, 07:20, 08:20 UTC)
   pull_request:
     branches-ignore:
       - 'v5.0'
@@ -43,6 +40,11 @@ jobs:
     name: Pro YCSB single-node (Node.js v26)
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # Pass dispatch inputs via env to prevent shell injection. PR and nightly
+    # baseline runs both use 'quick' scale so comparisons are like-for-like.
+    env:
+      YCSB_SCALE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.scale || 'quick' }}
+      YCSB_WORKLOADS: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.workloads || 'C,B,A,F,D,E' }}
 
     steps:
       - name: Checkout (with core submodule)
@@ -78,31 +80,45 @@ jobs:
         run: git checkout -- package-lock.json package-lock.json || true
 
       - name: Run YCSB load test
-        # Pass inputs via env to prevent shell injection from free-form dispatch inputs.
-        # PR and nightly baseline runs both use 'quick' scale so comparisons are like-for-like.
-        env:
-          SCALE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.scale || 'quick' }}
-          WORKLOADS: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.workloads || 'C,B,A,F,D,E' }}
         run: |
-          node benchmarks/ycsb/run-single-node.mts --scale="$SCALE" --workloads="$WORKLOADS"
+          node benchmarks/ycsb/run-single-node.mts --scale="$YCSB_SCALE" --workloads="$YCSB_WORKLOADS"
 
       - name: Convert results to benchmark format
         run: node benchmarks/ycsb/to-benchmark-json.mts benchmarks/ycsb/results/ycsb-single-node-latest.json benchmarks/ycsb/bench-out
 
+      # Non-quick manual dispatches use different record/op counts and concurrency,
+      # so comparing or publishing them against the quick baseline produces false alerts.
+      - name: Check baseline eligibility
+        id: baseline
+        run: |
+          workloads_upper="$(printf '%s' "$YCSB_WORKLOADS" | tr '[:lower:]' '[:upper:]')"
+          compare=false
+          publish=false
+          if [ "$YCSB_SCALE" = "quick" ]; then
+            compare=true
+            if [ "$GITHUB_REF" = "refs/heads/main" ] && [ "$workloads_upper" = "C,B,A,F,D,E" ]; then
+              publish=true
+            fi
+          fi
+          echo "compare=$compare" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
       - name: Track throughput trend
+        if: success() && steps.baseline.outputs.compare == 'true'
         uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
         with:
           name: Pro YCSB Throughput (single-node)
           tool: customBiggerIsBetter
           output-file-path: benchmarks/ycsb/bench-out/throughput.json
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          auto-push: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (github.event.inputs.scale || 'quick') == 'quick' && (github.event.inputs.workloads || 'C,B,A,F,D,E') == 'C,B,A,F,D,E')) }}
+          auto-push: ${{ steps.baseline.outputs.publish == 'true' }}
           comment-on-alert: true
           fail-on-alert: false
           alert-threshold: '130%'
           alert-comment-cc-users: '@kriszyp'
 
       - name: Track latency (p99) trend
+        if: success() && steps.baseline.outputs.compare == 'true'
         uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
         with:
           name: Pro YCSB Latency p99 (single-node)
@@ -113,7 +129,7 @@ jobs:
           # this same job/workspace. A second fetch of the same ref fails with a
           # non-fast-forward rejection, so reuse the already-fetched local ref.
           skip-fetch-gh-pages: true
-          auto-push: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (github.event.inputs.scale || 'quick') == 'quick' && (github.event.inputs.workloads || 'C,B,A,F,D,E') == 'C,B,A,F,D,E')) }}
+          auto-push: ${{ steps.baseline.outputs.publish == 'true' }}
           comment-on-alert: true
           fail-on-alert: false
           alert-threshold: '160%'
