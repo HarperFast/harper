@@ -117,6 +117,11 @@ maintainer. **Enable GitHub Pages on `gh-pages` to view the trend dashboard.**
 Thresholds are deliberately generous to absorb shared-runner variance — tighten
 them once the benchmark runs on a fixed/self-hosted runner.
 
+Pull requests run the `quick` scale (`pro-ycsb-single-node.yml`) and only write
+their numbers, with the runner's CPU model, to the job summary. They are not
+compared against the trend: shared runners differ by up to ~2.7x on the same
+commit, so a single PR run against a single baseline alerts on unrelated changes.
+
 ## Notes
 
 - `threads.count` is set via `HARPER_SET_CONFIG` (defaults to 4), which takes
