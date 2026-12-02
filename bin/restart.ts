@@ -5,7 +5,6 @@ import { isMainThread, parentPort } from 'node:worker_threads';
 import * as hdbTerms from '../utility/hdbTerms.ts';
 import hdbLogger from '../utility/logging/harper_logger.ts';
 import * as processMan from '../utility/processManagement/processManagement.ts';
-import { compactOnStart } from './copyDb.ts';
 import {
 	beginProcessShutdown,
 	restartWorkers,
@@ -86,11 +85,6 @@ async function restart(req: any) {
 
 	if (isMainThread) {
 		hdbLogger.notify(RESTART_RESPONSE);
-
-		if (envMgr.get(hdbTerms.CONFIG_PARAMS.STORAGE_COMPACTONSTART)) {
-			hdbLogger.info('Compacting storage before restart; the restart timeout begins after compaction completes');
-			await compactOnStart();
-		}
 
 		setTimeout(async () => {
 			try {
