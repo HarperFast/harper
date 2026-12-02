@@ -51,6 +51,53 @@ export function loadPosition(saved: unknown): LogPosition | undefined {
 	if (Number.isSafeInteger(sequence) && Number.isSafeInteger(offset) && sequence >= 0 && offset >= 0)
 		return { sequence, offset };
 }
+/** What saved positions were saved under: the node whose logs they are places in, its database generation, and the process run. */
+export interface PositionSource {
+	node: string;
+	generation: string;
+	run: string;
+}
+const RUN_VARIABLE = 'HARPER_PROCESS_RUN';
+/**
+ * Identifies this run of the process on every thread of it: a worker starts with a copy of the main thread's
+ * environment, and another process has another pid.
+ */
+export function processRun(): string {
+	const run = process.env[RUN_VARIABLE];
+	if (run?.startsWith(`${process.pid}-`)) return run;
+	return (process.env[RUN_VARIABLE] =
+		`${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`);
+}
+// before any worker starts, so each inherits it
+processRun();
+/**
+ * Whether a saved position may be read from here. rocksdb-js reads from a position without checking it, so it must
+ * be one this node's log returned in this database generation. A log's appends are not synced at commit: after a
+ * crash of the machine, a position an earlier run saved can name bytes that were lost and written over since, which
+ * is every position after where the log's committed entries ended when this process opened it (`openedPosition`).
+ */
+export function positionUsable(
+	position: LogPosition,
+	savedBy: PositionSource | undefined,
+	here: PositionSource,
+	openedPosition: LogPosition | undefined
+): boolean {
+	if (savedBy?.node !== here.node || savedBy.generation !== here.generation) return false;
+	if (savedBy.run === here.run) return true;
+	return openedPosition !== undefined && comparePositions(position, openedPosition) <= 0;
+}
+/** A saved cursor as it may be used here (`positionUsable`), or undefined when its log must be read without it. */
+export function usableCursor(
+	saved: LogCursor,
+	savedBy: PositionSource | undefined,
+	here: PositionSource,
+	openedPosition: LogPosition | undefined
+): LogCursor | undefined {
+	if (!positionUsable(saved.cursor, savedBy, here, openedPosition)) return;
+	if (positionUsable(saved.readThrough, savedBy, here, openedPosition)) return saved;
+	// what the log holds after where it was opened was written since, so none of it was sent
+	return { cursor: saved.cursor, readThrough: openedPosition! };
+}
 /**
  * On a subscribe request: the subscription keeps a position per transaction log (`subscription.logCursors()`), and
  * each of its events carries its log's name (`LOG_NAME`) and that log's position just before the event's
@@ -84,6 +131,7 @@ export interface ResumeCursors {
 	takenThrough: number;
 	/** By transaction-log name on this node. */
 	logs: Map<string, LogCursor>;
+	savedBy: PositionSource;
 }
 const SEQ_KEY = Symbol.for('seq');
 export const COPY_BOUND_KEY = Symbol.for('copyBound');

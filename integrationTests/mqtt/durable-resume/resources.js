@@ -68,7 +68,7 @@ export class MovedSession extends Resource {
 			return {
 				...entry,
 				databaseGeneration: 'another-generation',
-				cursors: { generation: 'another-generation', logs: [...logs.values()] },
+				cursors: { node: 'another-node', generation: 'another-generation', run: shared.run, logs: [...logs.values()] },
 			};
 		});
 		await Session.put({ id: clientId, subscriptions });
