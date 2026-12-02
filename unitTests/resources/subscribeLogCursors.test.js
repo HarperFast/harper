@@ -11,7 +11,9 @@ const {
 	LOG_NAME,
 	LOG_START,
 	comparePositions,
+	processRun,
 } = require('#src/resources/subscriptionCheckpoint');
+const { getThisNodeName } = require('#src/server/nodeName');
 const { transaction } = require('#src/resources/transaction');
 const { addSubscription } = require('#src/resources/transactionBroadcast');
 const { waitFor } = require('../waitFor');
@@ -270,18 +272,20 @@ describe('Subscription positions per transaction log (harper#3790)', function ()
 			subscription.end();
 			const logs = new Map();
 			for (const [log, read] of positions) logs.set(log, { cursor: read, readThrough: read });
+			const generation = getDatabaseGeneration(T.auditStore).id;
+			const savedBy = { node: getThisNodeName(), generation, run: processRun() };
 			const resume = (cursors, options) =>
 				T.subscribe({
 					startTime: cursors.takenThrough,
-					databaseGeneration: getDatabaseGeneration(T.auditStore).id,
+					databaseGeneration: generation,
 					reportProgress: true,
 					omitCurrent: true,
-					[LOG_CURSORS]: cursors,
+					[LOG_CURSORS]: { savedBy, ...cursors },
 					...options,
 				});
 			T.auditStore.loadLogs();
 			const log = T.auditStore.logByName.get(peerName);
-			return { T, peer, peerName, base, first, position, logs, resume, ...positionsIn(log, base) };
+			return { T, peer, peerName, base, first, position, logs, resume, savedBy, ...positionsIn(log, base) };
 		}
 
 		async function replayed(T, resume, cursors) {
@@ -408,6 +412,79 @@ describe('Subscription positions per transaction log (harper#3790)', function ()
 			} finally {
 				restore();
 			}
+		});
+
+		/** The `startPositions` of every range the table's log store opens while `run` runs. */
+		async function positionalReads(T, run) {
+			const store = T.auditStore;
+			const getRange = store.getRange;
+			const reads = [];
+			store.getRange = function (options) {
+				if (options?.startPositions) reads.push(options.startPositions);
+				return getRange.call(this, options);
+			};
+			try {
+				await run();
+			} finally {
+				store.getRange = getRange;
+			}
+			return reads;
+		}
+
+		for (const [what, other] of [
+			['another node', { node: 'another-node' }],
+			['another database generation', { generation: 'another-generation' }],
+		]) {
+			it(`reads no log from a position saved by ${what}`, async () => {
+				const { T, peer, base, position, logs, resume, savedBy } = await subscribedThrough([10, 30]);
+				await applyFromOrigin(T, peer, base + 20, 'k20');
+				let values;
+				const reads = await positionalReads(T, async () => {
+					const cursors = { takenThrough: position, logs, savedBy: { ...savedBy, ...other } };
+					({ values } = await replayed(T, resume, cursors));
+				});
+				assert.deepStrictEqual(reads, [], 'a position there is a byte offset into another file here');
+				assert.deepStrictEqual(values, ['live'], 'a resume by key: nothing below the start');
+			});
+		}
+
+		it('reads a log by key when an earlier run saved its position past where this run found the log’s end', async () => {
+			const { T, peer, peerName, base, position, logs, resume, savedBy } = await subscribedThrough([10, 30]);
+			await applyFromOrigin(T, peer, base + 20, 'k20');
+			// every log here was created by this process, so all of it is past where the process found its end
+			let events;
+			const reads = await positionalReads(T, async () => {
+				const cursors = { takenThrough: position, logs, savedBy: { ...savedBy, run: 'an-earlier-run' } };
+				({ events } = await replayed(T, resume, cursors));
+			});
+			assert.deepStrictEqual([...reads[0]], [...logs.keys()].map((log) => [log, undefined]), 'no position is read from');
+			assert.deepStrictEqual(
+				events.map((event) => event.value.value),
+				['live'],
+				'as a machine crash can have lost what the position named: a resume by key'
+			);
+			assert.strictEqual(T.auditStore.logByName.get(peerName).getStats().openedPosition.sequence > 0, true);
+		});
+
+		it('reads on from a position an earlier run saved at or before where this run found the log’s end', async () => {
+			const { T, peerName, position, logs, resume, savedBy } = await subscribedThrough([10, 30]);
+			const read = logs.get(peerName).readThrough;
+			for (const logName of logs.keys()) {
+				const opened = T.auditStore.logByName.get(logName).getStats().openedPosition;
+				// what the earlier run had read past it was lost, and what is there now was written since
+				logs.set(logName, { cursor: opened, readThrough: logName === peerName ? read : opened });
+			}
+			const cursors = { takenThrough: position, logs, savedBy: { ...savedBy, run: 'an-earlier-run' } };
+			const { events } = await replayed(T, resume, cursors);
+			const sent = events.filter((event) => event[LOG_NAME] === peerName);
+			assert.deepStrictEqual(
+				sent.map((event) => [event.value.value, event[ARRIVED_AFTER_SAVE]]),
+				[
+					['k10', true],
+					['k30', true],
+				],
+				'nothing after where the log was opened counts as sent before the save'
+			);
 		});
 
 		it('ignores positions that leave out this node’s own log, or that are malformed', async () => {

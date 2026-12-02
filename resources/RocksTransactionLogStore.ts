@@ -372,11 +372,12 @@ export class RocksTransactionLogStore extends EventEmitter {
 		/**
 		 * Read each log it names from that position, in the order the log was appended, whatever the keys; a log it
 		 * does not name is read from its start. Only on a range over every log, and not with `start` or `startByLog`.
+		 * A position is not checked: it must be one this log returned.
 		 */
-		startPositions?: Map<string, LogPosition>;
+		startPositions?: Map<string, LogPosition | undefined>;
 		/**
-		 * With `startPositions`: called when the file a log's position is in was purged. A number continues that log
-		 * by key from it, exclusive; undefined ends the log.
+		 * With `startPositions`: called for a log named with no position, or when the file its position is in was
+		 * purged. A number reads that log by key from it, exclusive; undefined ends the log.
 		 */
 		positionFallback?: (logName: string) => number | undefined;
 		/** Track each log's read position from the start (`logPositions`, `lastPositionBefore`); only on a range over every log. */
@@ -587,9 +588,10 @@ export class RocksTransactionLogStore extends EventEmitter {
 							if (options.until) {
 								queryOptions = { ...queryOptions, until: options.until.sourceOf(log) } as any;
 							}
-							const iterator = trackCorruptFrames(log, queryOptions);
+							const unusable = !savedPosition && options.startPositions?.has(log.name);
+							const iterator = unusable ? openFallback(log) : trackCorruptFrames(log, queryOptions);
 							if (startPosition && options.positionFallback) iterator.gap = false;
-							if (positionsTracked) iterator.completed = iterator.source.position;
+							if (positionsTracked && !unusable) iterator.completed = iterator.source.position;
 							iterators.push(iterator);
 							expectedExactStarts.push(expectedExactStart);
 						}
@@ -611,20 +613,22 @@ export class RocksTransactionLogStore extends EventEmitter {
 			};
 			const read = peekAhead ? safePeek : safeNext;
 			let trackLastEntry = attributeCorruption || bounded || positionsTracked;
-			/** Reads on by key a log whose saved position is in a purged file. */
-			const readPastGap = (i: number): LogResult => {
-				const log = logs[i];
+			/** Reads by key a log that cannot be read from a saved position. */
+			const openFallback = (log: TransactionLog): TrackedIterator => {
 				const fallback = options.positionFallback!(log.name);
-				iterators[i].close();
-				if (fallback === undefined) {
-					failedIterators.add(iterators[i]);
-					return { value: undefined, done: true };
-				}
-				let queryOptions: any = { ...options, start: fallback, exclusiveStart: true };
+				let queryOptions: any = { ...options, start: fallback ?? 0, exclusiveStart: true };
 				if (options.until) queryOptions = { ...queryOptions, until: options.until.sourceOf(log) };
-				const replacement = (iterators[i] = trackCorruptFrames(log, queryOptions));
-				if (positionsTracked) replacement.completed = replacement.source.position;
-				return read(replacement, log);
+				const iterator = trackCorruptFrames(log, queryOptions);
+				if (fallback === undefined) {
+					iterator.close();
+					failedIterators.add(iterator);
+				} else if (positionsTracked) iterator.completed = iterator.source.position;
+				return iterator;
+			};
+			const readPastGap = (i: number): LogResult => {
+				iterators[i].close();
+				iterators[i] = openFallback(logs[i]);
+				return read(iterators[i], logs[i]);
 			};
 			const pull = (i: number) => {
 				const iterator = iterators[i];

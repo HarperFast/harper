@@ -149,7 +149,11 @@ import {
 	withReplacedGeneration,
 	type CertifiedFloors,
 	type MemberBoundary,
+	LOG_START,
 	comparePositions,
+	positionUsable,
+	processRun,
+	usableCursor,
 	type LogCursor,
 	type LogPosition,
 	type ResumeCursors,
@@ -2397,13 +2401,19 @@ function resumableCursors(request: any, auditStore: any): ResumeCursors | undefi
 	if (!(saved?.logs instanceof Map) || typeof saved.takenThrough !== 'number') return;
 	auditStore.loadLogs?.();
 	if (!saved.logs.has('local') || !auditStore.logByName) return;
-	const logs = new Map<string, LogCursor>();
+	const here = { node: getThisNodeName(), generation: getDatabaseGeneration(auditStore)?.id, run: processRun() };
+	// another node's or generation's positions name nothing in these logs, wherever they point
+	if (!positionUsable(LOG_START, saved.savedBy, here, LOG_START)) return;
+	const logs = new Map<string, LogCursor | undefined>();
 	for (const [logName, position] of saved.logs) {
-		if (!auditStore.logByName.has(logName)) continue;
+		const log = auditStore.logByName.get(logName);
+		if (!log) continue;
 		if (!(position?.cursor?.sequence >= 0 && position.readThrough?.sequence >= 0)) return;
-		logs.set(logName, position);
+		// only a position of an earlier run is checked against where this process found the log's end
+		const opened = saved.savedBy.run === here.run ? undefined : log.getStats?.().openedPosition;
+		logs.set(logName, usableCursor(position, saved.savedBy, here, opened));
 	}
-	return { takenThrough: saved.takenThrough, logs };
+	return { takenThrough: saved.takenThrough, logs: logs as Map<string, LogCursor>, savedBy: saved.savedBy };
 }
 
 function resumeRefusal(auditStore: any, generationId: string | undefined, cursor: number): Error | undefined {
@@ -11073,14 +11083,15 @@ export function makeTable(options): TableResourceClass {
 						let readByKey: Set<string> | undefined;
 						let replayRange: any;
 						if (savedCursors) {
-							const startPositions = new Map<string, LogPosition>();
-							for (const [logName, { cursor }] of savedCursors.logs) startPositions.set(logName, cursor);
+							const startPositions = new Map<string, LogPosition | undefined>();
+							// a log whose position cannot be used here is named without one, and read as one whose position was purged
+							for (const [logName, usable] of savedCursors.logs) startPositions.set(logName, usable?.cursor);
 							replayRange = auditStore.getRange({
 								startPositions,
 								trackPositions: true,
 								snapshot: false,
 								until: liveRange,
-								// the file the position is in was purged: that log is read as a resume without positions reads it
+								// no usable position, or its file was purged: that log is read as a resume without positions reads it
 								positionFallback: (logName: string) => {
 									// by key the read is complete only from a key the retained history still reaches
 									const unretained =
@@ -11091,7 +11102,7 @@ export function makeTable(options): TableResourceClass {
 									}
 									(readByKey ??= new Set()).add(logName);
 									logger.warn?.(
-										`Subscription replay on ${tableName} reads transaction log ${logName} by key: its saved position was purged`
+										`Subscription replay on ${tableName} reads transaction log ${logName} by key: its saved position cannot be read from`
 									);
 									return keyStart!;
 								},
