@@ -1084,8 +1084,20 @@ function normalizePeerResult(raw: unknown): Record<string, unknown> {
 			: null,
 		started_at: r.started_at ?? null,
 		completed_at: r.completed_at ?? null,
+		...peerAnswerStatusField(r),
 		...installComparisonFields(r),
 	};
+}
+
+/**
+ * The replicator's failed entry carries `statusCode` only when the peer answered with an error status, so its presence
+ * tells a peer that refused from one that was not reached. Kept where the replicator puts it, at the entry's top level,
+ * and read only from that shape: a status anywhere else, such as on a structured `error`, is not the peer's answer.
+ */
+function peerAnswerStatusField(r: Record<string, unknown>): Record<string, unknown> {
+	const statusCode = r.statusCode;
+	if (r.status !== 'failed' || !Number.isInteger(statusCode)) return {};
+	return (statusCode as number) >= 400 && (statusCode as number) <= 599 ? { statusCode } : {};
 }
 
 /** Present only once the origin compared this peer's install fingerprint with its own. */
