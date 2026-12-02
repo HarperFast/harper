@@ -63,6 +63,9 @@ projection of each.
 npm run build   # the test spawns dist/bin/harper.js
 ```
 
+To benchmark another build, set `HARPER_INTEGRATION_TEST_INSTALL_SCRIPT` to its
+`harper.js`, for example `dist/pro/bin/harper.js` after `npm run pro:build`.
+
 On macOS/Windows, configure loopback addresses once (Linux has them by default):
 
 ```sh

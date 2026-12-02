@@ -1,5 +1,5 @@
 /**
- * YCSB-style CRUD load test against a single local Harper (core) instance.
+ * YCSB-style CRUD load test against a single local Harper instance.
  *
  * Boots one Harper instance via @harperfast/integration-testing with the
  * `usertable` app pre-installed, then drives the YCSB load + run phases over
@@ -10,16 +10,19 @@
  *   node benchmarks/ycsb/run-single-node.mts --scale=quick --workloads=C,A
  *   node benchmarks/ycsb/run-single-node.mts --engine=lmdb --threads=4
  *
+ * To boot another build, such as Harper Pro's dist/pro/bin/harper.js (npm run
+ * pro:build), point HARPER_INTEGRATION_TEST_INSTALL_SCRIPT at it.
+ *
  * See harness.mts (parseOptions) for the full flag list.
  */
 import { setTimeout as delay } from 'node:timers/promises';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { mkdir } from 'node:fs/promises';
 import { createHarperContext, setupHarperWithFixture, teardownHarper } from '@harperfast/integration-testing';
 import { parseOptions, runBenchmark, writeResults, printReport } from './harness.mts';
 
 const REPO_ROOT = join(import.meta.dirname, '..', '..');
-const HARPER_BIN = join(REPO_ROOT, 'dist', 'bin', 'harper.js');
+const HARPER_BIN = process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT || join(REPO_ROOT, 'dist', 'bin', 'harper.js');
 const APP_DIR = join(import.meta.dirname, 'app');
 
 async function waitForRoute(url: string, deadlineMs: number): Promise<void> {
@@ -80,7 +83,7 @@ async function main(): Promise<void> {
 	try {
 		await waitForRoute(`${httpURL}/${options.config.table}/`, 30_000);
 		console.log(`Harper ready at ${httpURL}`);
-		const results = await runBenchmark([httpURL], options);
+		const results = await runBenchmark([httpURL], options, { harperBin: relative(REPO_ROOT, HARPER_BIN) });
 		const file = await writeResults(results, options.out, 'single-node');
 		printReport(results);
 		console.log(`\nResults written to ${file}`);
