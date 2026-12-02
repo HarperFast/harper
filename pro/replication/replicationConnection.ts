@@ -5737,11 +5737,7 @@ function configuredPeerIdentity(
 const isErrorStatus = (status: unknown): status is number =>
 	Number.isInteger(status) && (status as number) >= 400 && (status as number) <= 599;
 
-/**
- * A forwarded operation's `requestId` pairs its answer with its request and crosses in the body, where peers on
- * earlier versions read it. It is the session's, so it is taken off the frame before an operation or a caller
- * reads the rest.
- */
+// Earlier versions send and read the session's `requestId` inside the body, so it is taken off here, not moved.
 function takeRequestId(frame: any): unknown {
 	if (frame === null || typeof frame !== 'object') return undefined;
 	const requestId = frame.requestId;
