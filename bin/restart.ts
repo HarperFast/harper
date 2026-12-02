@@ -521,13 +521,14 @@ async function restartService(req: any) {
 		});
 		parentPort.ref(); // don't let the parent thread exit until we're done
 		await new Promise<void>((resolve, reject) => {
-			parentPort.on('message', (msg) => {
-				if (msg.type === 'restart-complete') {
-					if (msg.refusal) reject(new Error(msg.refusal));
-					else resolve();
-					parentPort.unref();
-				}
-			});
+			const onMessage = (msg) => {
+				if (msg.type !== 'restart-complete') return;
+				parentPort.off('message', onMessage);
+				parentPort.unref();
+				if (msg.refusal) reject(new Error(msg.refusal));
+				else resolve();
+			};
+			parentPort.on('message', onMessage);
 		});
 		if (req.replicated) {
 			const thisNode = getThisNodeName();
