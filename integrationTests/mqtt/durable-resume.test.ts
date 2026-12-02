@@ -944,7 +944,14 @@ suite(
 				ok(
 					await waitFor(async () => {
 						entry = (await storedSession(clientId)).subscriptions[0];
-						return entry.cursors?.some(([origin, cursor]: [string, number]) => origin === node && cursor === key);
+						// only 20 is held: what was taken stops just below it, and the node's log is held behind what was read
+						return (
+							entry.takenThrough > key + 10 &&
+							entry.cursors?.some(
+								([origin, [sequence, offset], [readSequence, readOffset]]: [string, number[], number[]]) =>
+									origin === node && (sequence < readSequence || offset < readOffset)
+							)
+						);
 					}),
 					`the node's position is held before the unacknowledged delivery: ${JSON.stringify(entry)}`
 				);
