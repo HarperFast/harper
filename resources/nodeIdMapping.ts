@@ -153,14 +153,13 @@ export function lastTimeInAuditStore(auditStore: Database) {
 }
 const THIS_NODE_ID_CONFIRM_MS = 1000;
 const confirmedThisNode = new WeakMap<object, { name: string; id: number; confirmedAt: number }>();
-/** This node's short id in this database: the stored own id, 0 unless an activated database says otherwise. */
 export function getThisNodeId(auditStore: any) {
+	// a table with no audit store has no id mapping, and nothing but id 0 to be
+	if (!auditStore) return 0;
 	const name = server.hostname;
 	const confirmed = confirmedThisNode.get(auditStore);
 	if (confirmed?.name === name && performance.now() - confirmed.confirmedAt < THIS_NODE_ID_CONFIRM_MS)
 		return confirmed.id;
-	// a table with no audit store has no id mapping, and nothing but id 0 to be
-	if (!auditStore) return 0;
 	const record = getIdMappingRecord(auditStore);
 	const id = record.remoteNameToId?.[name];
 	if (id === record.ownNodeId) confirmedThisNode.set(auditStore, { name, id, confirmedAt: performance.now() });

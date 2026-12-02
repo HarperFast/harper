@@ -1,4 +1,3 @@
-// Stores a non-zero own node id on a fresh database before its first write, then reports what the instance uses.
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { Resource, databases, server } from 'harper';
