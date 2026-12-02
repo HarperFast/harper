@@ -31,40 +31,28 @@ jobs:
           merge-multiple: true
       - name: Decide floating tags
         id: floating
-        timeout-minutes: 5
         env:
           TAG_NAME: ${{ github.event.release.tag_name }}
         run: |
           set -euo pipefail
-          # `latest` and the major tag move only forward, as publish-npm.yaml moves npm `latest`:
-          # a 5.4.x patch published after 5.5.0 must not take them back (#5138). publish-npm runs
-          # in parallel, so npm `latest` may already be this version; equal counts as newest.
+          # publish-npm.yaml runs in parallel and may already have moved npm `latest` to this
+          # version, so equal counts as newest.
+          stable='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
           version=${TAG_NAME#v}
           newest=false
           currentVersion=''
-          if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            viewStatus=0
-            currentVersion=$(npm view harper@latest version 2>"$RUNNER_TEMP/npm-view.err") || viewStatus=$?
-            if [[ $viewStatus -ne 0 ]]; then
-              if grep -q 'code E404' "$RUNNER_TEMP/npm-view.err"; then
-                currentVersion=''
-              else
-                cat "$RUNNER_TEMP/npm-view.err" >&2
-                exit "$viewStatus"
-              fi
-            fi
-            if [[ -z "$currentVersion" ]]; then
-              newest=true
-            else
-              # The semver CLI drops invalid operands silently, which would make this version the highest.
-              npx --yes semver@7.8.5 "$currentVersion" >/dev/null
-              highest=$(npx --yes semver@7.8.5 "$version" "$currentVersion" | tail -1)
-              if [[ "$highest" == "$version" ]]; then
+          if [[ "$version" =~ $stable ]]; then
+            currentVersion=$(timeout 60 npm view harper@latest version 2>"$RUNNER_TEMP/npm-view.err") || currentVersion=''
+            if [[ "$currentVersion" =~ $stable ]]; then
+              if [[ "$(printf '%s\n' "$currentVersion" "$version" | sort -V | tail -1)" == "$version" ]]; then
                 newest=true
               fi
+            else
+              cat "$RUNNER_TEMP/npm-view.err" >&2
+              echo "::warning::Could not read npm harper@latest ('$currentVersion'); not moving latest or the major tag. Re-run this workflow to move them."
             fi
           fi
-          echo "harperfast/harper:$version gets latest and major tags: $newest (npm latest: ${currentVersion:-none})"
+          echo "harperfast/harper:$version gets latest and major tags: $newest (npm latest: ${currentVersion:-unknown})"
           echo "newest=$newest" >> "$GITHUB_OUTPUT"
       - name: Setup Docker metadata
         id: meta
