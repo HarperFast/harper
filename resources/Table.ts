@@ -7105,9 +7105,9 @@ export function makeTable(options): TableResourceClass {
 			this.#evaluateWriteCondition(id, condition, transaction);
 			const replaying = transaction.isReplay === true;
 			assertDerivedIndexAdmission(options, transaction);
-			let resolvedThisNodeId: number | undefined;
-			const thisNodeId = () => (resolvedThisNodeId ??= getThisNodeId(auditStore));
-			const writerNodeId = options?.nodeId ?? thisNodeId();
+			// resolved on first use: a replicated apply from a named origin never needs it
+			let thisNodeId: number | undefined;
+			const writerNodeId = options?.nodeId ?? (thisNodeId = getThisNodeId(auditStore));
 			const writtenHere = !options?.isNotification && !transaction.sourceApply && !replaying;
 			const localShardingWrite = residencyPolicy && !replaying && !isReplicationApply(transaction);
 			const writerReplicaEligible = Boolean(
@@ -7403,7 +7403,7 @@ export function makeTable(options): TableResourceClass {
 							loadedEntry.version !== existingEntry.version ||
 							((loadedEntry as Entry & { originNode?: string }).originNode
 								? (loadedEntry as Entry & { originNode?: string }).originNode !==
-									((existingEntry.nodeId ?? 0) === thisNodeId()
+									((existingEntry.nodeId ?? 0) === (thisNodeId ??= getThisNodeId(auditStore))
 										? server.hostname
 										: getNodeNameForId(auditStore, existingEntry.nodeId ?? 0, true))
 								: loadedEntry.nodeId !== existingEntry.nodeId)
@@ -7668,7 +7668,7 @@ export function makeTable(options): TableResourceClass {
 								if (
 									options?.nodeId != null &&
 									auditStore.isLocalOrigin(options.nodeId) &&
-									options.nodeId !== thisNodeId()
+									options.nodeId !== (thisNodeId ??= getThisNodeId(auditStore))
 								)
 									return false;
 								if (!oldestRetainedAuditTimeResolved) {
@@ -7851,7 +7851,7 @@ export function makeTable(options): TableResourceClass {
 									if (
 										options?.nodeId != null &&
 										auditStore.isLocalOrigin(options.nodeId) &&
-										options.nodeId !== thisNodeId()
+										options.nodeId !== (thisNodeId ??= getThisNodeId(auditStore))
 									)
 										return false;
 									auditFloor ??= getAuditFloor(auditStore);
@@ -8663,7 +8663,9 @@ export function makeTable(options): TableResourceClass {
 								recordVersion: txnTime,
 								// an absent stored id is the holder of 0, which is not this node unless its id is 0
 								recordNodeId:
-									precedesExisting < 0 ? (existingEntry?.nodeId ?? (thisNodeId() ? -1 : undefined)) : options?.nodeId,
+									precedesExisting < 0
+										? (existingEntry?.nodeId ?? ((thisNodeId ??= getThisNodeId(auditStore)) ? -1 : undefined))
+										: options?.nodeId,
 								nodeId: options?.nodeId,
 								viaNodeId: options?.viaNodeId,
 								originatingOperation: (context as any)?.originatingOperation,
@@ -15734,9 +15736,10 @@ export function makeTable(options): TableResourceClass {
 		nodeId: number | undefined,
 		version: number
 	): boolean {
-		if (txnLogKey === undefined || nodeId == null || nodeId === getThisNodeId(auditStore)) return false;
-		// an unnamed origin's entries sit in `local` under minted keys, never at its received key
-		if (!auditStore.logById(nodeId)) return false;
+		if (txnLogKey === undefined || nodeId == null) return false;
+		// this node's entries and an unnamed origin's sit in `local` under minted keys, never at a received key
+		const log = auditStore.logById(nodeId);
+		if (!log || log.name === 'local') return false;
 		let byOriginKey = loggedMessagesByTransaction.get(applying);
 		if (!byOriginKey) loggedMessagesByTransaction.set(applying, (byOriginKey = new Map()));
 		const originKey = `${nodeId}:${txnLogKey}`;

@@ -298,7 +298,9 @@ export class RocksTransactionLogStore extends EventEmitter {
 		// 'local' is always the local node's log, whatever id this database gives the node
 		const nodeId = (logName === 'local' ? getThisNodeId(this) : getIdOfRemoteNode(logName, this)) as number;
 		if (this.nodeLogs) {
-			this.nodeLogs![nodeId] ??= log;
+			// `local` owns this node's slot even when a log named for this host was listed first
+			if (logName === 'local') this.nodeLogs[nodeId] = log;
+			else this.nodeLogs[nodeId] ??= log;
 		}
 		this.updates++;
 		this.logByName.set(logName, log);
@@ -322,17 +324,18 @@ export class RocksTransactionLogStore extends EventEmitter {
 			throw error;
 		}
 		if (!this.listeningForLogs) {
-			this.listeningForLogs = true;
 			this.rootStore.on('new-transaction-log', (logName) => {
 				if (!this.nodeLogs || this.logByName.has(logName)) return; // already added, or the next call lists it
 				try {
 					this.addLogToMaps(logName, this.rootStore.useLog(logName));
 				} catch (error) {
-					// a list missing this log would be served as complete
+					// a list missing this log would be served as complete, so the next call lists again
 					this.nodeLogs = undefined;
-					throw error;
+					this.updates++;
+					harperLogger.error?.(`Could not map transaction log ${logName}`, error);
 				}
 			});
+			this.listeningForLogs = true;
 		}
 		return this.nodeLogs;
 	}
