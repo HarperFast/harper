@@ -1,0 +1,253 @@
+/**
+ * Replication stays down for hours when the worker hosting its subscriptions stops yielding (harper#4923):
+ * the main-thread reconcile keeps re-driving the pinned worker, which never drains its port. This proves the
+ * subscription is moved to a responsive worker within a bounded time, and that when the pinned worker later
+ * resumes, its late reports and teardown do not disturb the replacement.
+ *
+ * The subscriber runs two HTTP workers that both own replication (replication.threads: 0). One owns the
+ * (data, peer) subscription; its event loop is blocked through the preloaded workerStallInjector. The main
+ * thread and the other HTTP worker stay responsive, so cluster_status keeps answering and the reconcile runs.
+ *
+ * Without the fix nothing moves a subscription off a still-member worker, so the owning thread never
+ * changes and the relocation wait times out.
+ */
+import { suite, test, before, after } from 'node:test';
+import { ok, equal, notEqual } from 'node:assert/strict';
+import {
+	startHarper,
+	teardownHarper,
+	setupHarperWithFixture,
+	getNextAvailableLoopbackAddress,
+} from '@harperfast/integration-testing';
+import { join } from 'node:path';
+import { sendOperation, readLog, waitForCondition, workerStallInjectorThreads } from './clusterShared.mjs';
+
+process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
+	import.meta.dirname ?? new URL('.', import.meta.url).pathname,
+	'..',
+	'..',
+	'..',
+	'dist',
+	'pro',
+	'bin',
+	'harper.js'
+);
+
+// replicationConnection.ts WORKER_STALLED_ERROR_CODE. Duplicated like truthResiduals' WORKER_EXIT_ERROR_CODE:
+// the operator-visible contract must fail here if the constant changes without a decision to change it.
+const WORKER_STALLED_ERROR_CODE = 100002;
+const DB = 'data';
+const TABLE = 'StallTest';
+// Silence threshold (30s) + a reconcile tick + reassign + fresh connect and catch-up. Generous for CI.
+const RELOCATION_TIMEOUT_MS = 150_000;
+const CONNECT_TIMEOUT_MS = 60_000;
+const POLL_MS = 500;
+
+function nodeConfig(hostname, env) {
+	return {
+		config: {
+			analytics: { aggregatePeriod: -1 },
+			logging: { colors: false, console: true, level: 'debug' },
+			// Two HTTP workers, replication on them (not a dedicated pool): one owns the subscription and is
+			// stalled, the other is the responsive relocation target.
+			replication: { securePort: hostname + ':9933', databases: [DB], threads: 0 },
+		},
+		env,
+	};
+}
+
+async function dataSocket(subscriber, signal) {
+	const status = await sendOperation(subscriber, { operation: 'cluster_status' }, { signal });
+	for (const connection of status.connections ?? []) {
+		for (const socket of connection.database_sockets ?? []) {
+			if (socket.database === DB) return socket;
+		}
+	}
+	return undefined;
+}
+
+async function hasRow(node, id, signal) {
+	const result = await sendOperation(
+		node,
+		{ operation: 'search_by_hash', database: DB, table: TABLE, hash_values: [id], get_attributes: ['id'] },
+		{ signal }
+	);
+	return Array.isArray(result) && result.length === 1;
+}
+
+async function insert(node, id) {
+	await sendOperation(node, { operation: 'insert', database: DB, table: TABLE, records: [{ id, v: id }] });
+}
+
+async function waitForReplicated(subscriber, peer, id, timeoutMs, description) {
+	await insert(peer, id);
+	await waitForCondition((signal) => hasRow(subscriber, id, signal), { timeoutMs, pollMs: POLL_MS, description });
+}
+
+// A reusePort listener lets the kernel route a request to the very worker we are driving, whose socket then
+// accepts it and never answers. Each attempt gets its own short timeout so the next retry lands on a
+// responsive worker; the endpoint broadcasts its command to every thread, so whichever worker serves it
+// arms the action on the target.
+async function driveWorker(subscriber, action, threadId, until) {
+	const deadline = Date.now() + 30_000;
+	for (let attempt = 0; Date.now() < deadline; attempt++) {
+		try {
+			const response = await fetch(`${subscriber.httpURL}/${action}/${threadId}`, {
+				signal: AbortSignal.timeout(3_000),
+			});
+			const body = await response.json();
+			if (until(body)) return body;
+		} catch {
+			/* timed out on a stalled worker or transient; retry on the next attempt */
+		}
+	}
+	throw new Error(`${action} for thread ${threadId} was not acknowledged within 30s`);
+}
+
+// Fire the stall exactly once, best-effort: the broadcast arms the worker whether or not its own HTTP
+// response survives the block, and a retry could queue a second stall that re-blocks the worker after the
+// resume drains it. The relocation below is the confirmation that it landed.
+async function stallWorker(subscriber, threadId) {
+	await fetch(`${subscriber.httpURL}/StallWorker/${threadId}`, { signal: AbortSignal.timeout(3_000) }).catch(() => {});
+}
+
+// Resume must succeed, so it retries; the stalled worker cannot answer, so a sibling that holds its control
+// acks instead.
+const resumeWorker = (subscriber, threadId) =>
+	driveWorker(subscriber, 'ResumeWorker', threadId, (body) => body.resumed);
+
+suite('Stalled-owner subscription relocation (harper#4923)', { timeout: 450_000 }, (ctx) => {
+	let stalledThreadId;
+
+	before(async () => {
+		// Each node is pushed as soon as it starts, not batched after both, so a node that starts and then a
+		// sibling that throws before it starts is still torn down rather than orphaned.
+		ctx.nodes = [];
+		const peerCtx = { name: ctx.name, harper: { hostname: await getNextAvailableLoopbackAddress() } };
+		await startHarper(peerCtx, nodeConfig(peerCtx.harper.hostname));
+		ctx.nodes.push(peerCtx.harper);
+		const subscriberCtx = { name: ctx.name, harper: { hostname: await getNextAvailableLoopbackAddress() } };
+		const subscriberOptions = nodeConfig(subscriberCtx.harper.hostname, { HARPER_TEST_WORKER_STALL: '1' });
+		subscriberOptions.config.threads = workerStallInjectorThreads({ count: 2 });
+		await setupHarperWithFixture(subscriberCtx, join(import.meta.dirname, 'fixture-worker-stall'), subscriberOptions);
+		ctx.nodes.push(subscriberCtx.harper);
+
+		for (const node of ctx.nodes) {
+			await sendOperation(node, {
+				operation: 'create_table',
+				database: DB,
+				table: TABLE,
+				primary_key: 'id',
+				attributes: [
+					{ name: 'id', type: 'ID' },
+					{ name: 'v', type: 'String' },
+				],
+			});
+		}
+	});
+
+	after(async () => {
+		const nodes = ctx.nodes ?? [];
+		// Always release the stall so a failed assertion never leaves a blocked worker for teardown to wait on.
+		// stalledThreadId is set only after the subscriber (nodes[1]) exists, so this dereference is safe.
+		if (stalledThreadId !== undefined && nodes[1]) {
+			await resumeWorker(nodes[1], stalledThreadId).catch(() => {});
+		}
+		// Settled, not all: one node failing to tear down must not leave the others running.
+		await Promise.all(nodes.map((node) => teardownHarper({ harper: node }).catch(() => {})));
+	});
+
+	test('moves a subscription off a worker that stopped yielding, and survives its resume', async () => {
+		const [peer, subscriber] = ctx.nodes;
+
+		await sendOperation(subscriber, {
+			operation: 'add_node',
+			hostname: peer.hostname,
+			port: 9933,
+			rejectUnauthorized: false,
+			authorization: subscriber.admin,
+		});
+
+		// Establish the link, prove it carries data, and record the worker that owns it.
+		await waitForReplicated(
+			subscriber,
+			peer,
+			'before',
+			CONNECT_TIMEOUT_MS,
+			'the seed row to replicate before the stall'
+		);
+		const owning = await waitForCondition(
+			async (signal) => {
+				const socket = await dataSocket(subscriber, signal);
+				return socket?.connected === true && socket.threadId ? socket : false;
+			},
+			{
+				timeoutMs: CONNECT_TIMEOUT_MS,
+				pollMs: POLL_MS,
+				description: 'the data subscription to report a connected owner thread',
+			}
+		);
+		stalledThreadId = owning.threadId;
+
+		// Block the owning worker's event loop (fire-and-forget; the relocation confirms it landed).
+		await stallWorker(subscriber, stalledThreadId);
+
+		// The owner can no longer run its subscription, so the main thread must rebind it onto the responsive
+		// worker: the socket reads connected again on a DIFFERENT thread. Without the fix the thread never moves.
+		// Before it reconnects the socket reads down with the distinct stalled-worker code; capture it.
+		let sawStalledCode = false;
+		const relocated = await waitForCondition(
+			async (signal) => {
+				const socket = await dataSocket(subscriber, signal);
+				if (socket?.lastConnectionError?.code === WORKER_STALLED_ERROR_CODE) sawStalledCode = true;
+				return socket?.connected === true && socket.threadId !== stalledThreadId ? socket : false;
+			},
+			{
+				timeoutMs: RELOCATION_TIMEOUT_MS,
+				pollMs: POLL_MS,
+				description: 'the subscription to reconnect on a responsive worker after its owner stopped yielding',
+			}
+		);
+		notEqual(relocated.threadId, stalledThreadId, 'the subscription must have moved off the stalled worker');
+		ok(
+			sawStalledCode,
+			`cluster_status must report the stalled-worker code ${WORKER_STALLED_ERROR_CODE} while the owner is pinned`
+		);
+		ok(
+			/stopped yielding/.test(await readLog(subscriber)),
+			'the subscriber must log that it rebound a subscription off a worker that stopped yielding'
+		);
+
+		// The relocated owner carries fresh writes.
+		await waitForReplicated(
+			subscriber,
+			peer,
+			'after-relocate',
+			CONNECT_TIMEOUT_MS,
+			'a write to replicate on the new owner'
+		);
+
+		// Resume the stalled worker: its late reports carry the retired assignment and its teardown clears its
+		// own status claim, so the subscription must stay on the new owner and keep replicating.
+		await resumeWorker(subscriber, stalledThreadId);
+		const resumedThreadId = stalledThreadId;
+		stalledThreadId = undefined;
+
+		await waitForReplicated(
+			subscriber,
+			peer,
+			'after-resume',
+			CONNECT_TIMEOUT_MS,
+			'replication to keep flowing on the new owner after the stalled worker resumes'
+		);
+		// Poll rather than sample once: a retired-owner report arrives after its worker drains its queue, so
+		// the fence only has to hold for the whole window, not at one instant.
+		const fenceDeadline = Date.now() + 5_000;
+		do {
+			const settled = await dataSocket(subscriber);
+			equal(settled?.connected, true, 'the link must remain connected after the old owner resumes');
+			notEqual(settled?.threadId, resumedThreadId, 'the resumed owner must not take the subscription back');
+			await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+		} while (Date.now() < fenceDeadline);
+	});
+});

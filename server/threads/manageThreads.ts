@@ -220,6 +220,7 @@ export {
 	workers,
 	setMonitorListener,
 	sampleWorkerELU,
+	sinceLastWorkerReport,
 	onMessageFromWorkers,
 	setIsolatedWorkerReconciler,
 	setRunningIsolatedApplicationsGetter,
@@ -1613,6 +1614,7 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 		...options,
 		env: compileCacheWorkerEnv(options.env),
 	});
+	worker.startedAt = Date.now();
 	// now that we have the new thread ids, we can finishing connecting the channel and notify the existing
 	// worker of the new port with thread id.
 	const isJobWorker = options.name === hdbTerms.THREAD_TYPES.JOB;
@@ -2839,6 +2841,16 @@ function recordResourceReport(worker?: any, message?: any) {
 	worker.resources = message;
 	// we want to record when this happens so we know if it has reported recently
 	worker.resources.updated = Date.now();
+}
+
+/**
+ * Milliseconds since `worker` last turned its event loop over, measured by its 1 s resource report: a
+ * loop that has stopped yielding cannot post one. Before the first report, the time since the worker was
+ * started; undefined only for a worker object this thread did not start.
+ */
+function sinceLastWorkerReport(worker?: any, now = Date.now()): number | undefined {
+	const since = worker?.resources?.updated ?? worker?.startedAt;
+	return since > 0 ? now - since : undefined;
 }
 
 function setMonitorListener(listener?: any) {
