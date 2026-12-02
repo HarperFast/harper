@@ -268,6 +268,7 @@ describe('Write after ensureLoaded() on a caching table', function () {
 		this.timeout(30_000);
 		await Target.get('warm');
 		await settledValue('warm');
+		sourceGets = 0;
 		let releaseSource;
 		sourceGate = new Promise((resolve) => (releaseSource = resolve));
 		const fetching = new Promise((resolve) => (sourceStarted = resolve));
@@ -282,8 +283,14 @@ describe('Write after ensureLoaded() on a caching table', function () {
 				const loading = Target.get('stale-inv', context);
 				await fetching;
 				sourceGate = undefined;
-				assert.ok(Target.primaryStore.getEntry('stale-inv').metadataFlags & INVALIDATED);
+				const invalidatedEntry = Target.primaryStore.getEntry('stale-inv');
+				assert.ok(invalidatedEntry.metadataFlags & INVALIDATED);
 				await Target.put('stale-inv-pin', { value: 2 }, context);
+				if (!isLMDB)
+					assert.ok(
+						context.transaction.timestamp < invalidatedEntry.version,
+						'the pin must precede the invalidation, or the committed-version probe is not exercised'
+					);
 				releaseSource();
 				assert.equal((await loading).value, 9);
 			});
@@ -314,8 +321,14 @@ describe('Write after ensureLoaded() on a caching table', function () {
 				const loading = Target.get('stale-older-put', context);
 				await fetching;
 				sourceGate = undefined;
-				assert.equal(Target.primaryStore.getEntry('stale-older-put').value.value, 1);
+				const concurrentEntry = Target.primaryStore.getEntry('stale-older-put');
+				assert.equal(concurrentEntry.value.value, 1);
 				await Target.put('stale-older-put-pin', { value: 2 }, context);
+				if (!isLMDB)
+					assert.ok(
+						context.transaction.timestamp < concurrentEntry.version,
+						'the pin must precede the concurrent put, or the committed-version probe is not exercised'
+					);
 				releaseSource();
 				assert.equal((await loading).value, 9);
 			});
@@ -438,6 +451,7 @@ describe('Write after ensureLoaded() on a caching table', function () {
 	it('caches a read-only fill in database B after writing database A when the record was concurrently invalidated', async function () {
 		await Target.get('warm');
 		await settledValue('warm');
+		sourceGets = 0;
 		sourceValue = 9;
 		const context = {};
 		await transaction(context, async () => {
