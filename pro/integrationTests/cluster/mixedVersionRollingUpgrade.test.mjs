@@ -314,7 +314,10 @@ for (const previousInstall of PREVIOUS_INSTALLS) {
 						// a sized blob found pending replication after its head was written drops the socket instead of answering 503 (#3285)
 						const closeCode = error?.cause?.code;
 						const socketClosed =
-							error instanceof TypeError && (closeCode === 'UND_ERR_SOCKET' || closeCode === 'ECONNRESET');
+							error instanceof TypeError &&
+							(closeCode === 'UND_ERR_SOCKET' ||
+								closeCode === 'ECONNRESET' ||
+								(response !== undefined && closeCode === 'UND_ERR_RES_CONTENT_LENGTH_MISMATCH'));
 						if (signal.aborted || !socketClosed) throw error;
 						return `${ITEM} ${id} blob read was cut off (${response ? 'body' : 'before headers'}): ${error.message}, ${error.cause.message}`;
 					}
