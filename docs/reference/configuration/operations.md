@@ -64,7 +64,7 @@ A replicated call sends the exact same values to every node. Do not include node
 
 ### Response: 200 (replicated)
 
-The `replicated` array reports per-node outcomes. A failed peer appears as `{ "status": "failed", "reason": "...", "node": "..." }` while `message` still reports overall success — always check the array when replicating.
+The `replicated` array reports per-node outcomes. A failed peer appears as `{ "status": "failed", "reason": "...", "node": "..." }` while `message` still reports overall success — always check the array when replicating. <VersionBadge type="changed" version="v5.5.0" /> When the peer answered with an error that has an HTTP status, such as a `400` for a configuration parameter it does not recognize, its entry also has `statusCode`, the status that peer decided. A peer that could not be reached or did not answer has no `statusCode`. Neither does an error from a peer that has not been upgraded, unless it is a `ClientError`, which reads as `400`.
 
 ```json
 {
