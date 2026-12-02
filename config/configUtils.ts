@@ -994,24 +994,26 @@ function loadBootConfigDoc(commit: boolean) {
 	const installing = process.argv[2]?.toLowerCase() === hdbTerms.SERVICE_ACTIONS_ENUM.INSTALL;
 	checkForUpdatedConfig(configDoc, installing || !commit ? undefined : configFilePath);
 
-	// Config-shaping env vars delivered via component .env files (loadEnv) cannot take effect —
-	// warn loudly instead of silently no-opping (#1513; components must not shape instance config)
-	try {
-		// the config file lives in the root directory, so its dirname is the authoritative base:
-		// it also anchors a relative or missing rootPath value in the config doc
-		const configFileDir = path.dirname(configFilePath);
-		const rootPath = path.resolve(
-			configFileDir,
-			resolveConfiguredPath(configDoc.getIn(['rootPath']) as string | undefined, configFileDir) ?? configFileDir
-		);
-		const componentsRoot =
-			resolveConfiguredPath(
-				(configDoc.getIn(['componentsRoot']) ?? configDoc.getIn(['customFunctions', 'root'])) as string | undefined,
-				rootPath
-			) ?? path.join(rootPath, 'components');
-		warnComponentEnvConfigVars(componentsRoot, process.env.RUN_HDB_APP);
-	} catch (error) {
-		logger.warn(`Could not scan component .env files for config vars: ${error.message}`);
+	if (commit) {
+		// Config-shaping env vars delivered via component .env files (loadEnv) cannot take effect —
+		// warn loudly instead of silently no-opping (#1513; components must not shape instance config)
+		try {
+			// the config file lives in the root directory, so its dirname is the authoritative base:
+			// it also anchors a relative or missing rootPath value in the config doc
+			const configFileDir = path.dirname(configFilePath);
+			const rootPath = path.resolve(
+				configFileDir,
+				resolveConfiguredPath(configDoc.getIn(['rootPath']) as string | undefined, configFileDir) ?? configFileDir
+			);
+			const componentsRoot =
+				resolveConfiguredPath(
+					(configDoc.getIn(['componentsRoot']) ?? configDoc.getIn(['customFunctions', 'root'])) as string | undefined,
+					rootPath
+				) ?? path.join(rootPath, 'components');
+			warnComponentEnvConfigVars(componentsRoot, process.env.RUN_HDB_APP);
+		} catch (error) {
+			logger.warn(`Could not scan component .env files for config vars: ${error.message}`);
+		}
 	}
 
 	// Apply HARPER_DEFAULT_CONFIG, HARPER_CONFIG and HARPER_SET_CONFIG environment variables
