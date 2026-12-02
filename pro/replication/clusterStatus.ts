@@ -25,6 +25,7 @@ import { readStuckCopy } from './copyStall.ts';
 import { PATH_NAMES } from './privatePaths.ts';
 import { CONNECTION_PATH_POSITION } from './sharedStatusSlots.ts';
 import '../../server/serverHelpers/serverUtilities.ts';
+import { redactUrlCredentials } from '../../utility/urlCredentials.ts';
 
 // Keyed by request id: the main thread's answer takes a bounded fan-out, so two cluster_status calls on
 // one worker can overlap, and a single resolver slot would leave the first caller pending forever.
@@ -60,7 +61,6 @@ export async function clusterStatus() {
 		const remoteNodeName = connection.name;
 		for (let socket of connection.database_sockets) {
 			const databaseName = socket.database;
-			// the main thread's mirror of the owning worker's last close; only its reason is published, below
 			const lastClose = socket.lastClose;
 			delete socket.lastClose;
 			let auditStore;
@@ -123,7 +123,8 @@ export function describeLastConnectionError(
 		code: truth.errorCode,
 		time: asDate(truth.errorTime),
 	};
-	if (lastClose?.reason && lastClose.code === truth.errorCode) error.reason = lastClose.reason;
+	// a peer's reason is its own text: a URL in it may carry credentials
+	if (lastClose?.reason && lastClose.code === truth.errorCode) error.reason = redactUrlCredentials(lastClose.reason);
 	return error;
 }
 export function applySharedStatus(socket, replicationSharedStatus: Float64Array) {

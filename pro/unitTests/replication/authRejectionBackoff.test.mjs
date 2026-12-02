@@ -1,40 +1,65 @@
 /**
  * A peer that refuses this node as a matter of policy (a 1008 close carrying a policy reason, or a
- * certificate the dialer itself refuses) is retried on the rejection schedule, reported as a per-link
- * status entry, and cleared once the peer serves the subscription again (harper#1635).
+ * certificate the dialer itself refuses) stays on the transient schedule for 30 s, since a peer that
+ * has not registered this node yet rejects it the same way; a rejection that persists past that is
+ * retried on the rejection schedule, reported as a per-link status entry, and cleared once the peer
+ * serves the subscription again (harper#1635).
  */
 import assert from 'node:assert';
 import { once } from 'node:events';
 import { createRequire } from 'node:module';
-import sinon from 'sinon';
 import WebSocket, { WebSocketServer } from 'ws';
-import { NodeReplicationConnection, isAuthRejection } from '#src/pro/replication/replicationConnection';
+import {
+	NodeReplicationConnection,
+	isAuthRejection,
+	AUTH_RETRY_MAX_MS,
+} from '#src/pro/replication/replicationConnection';
+import { inRejectionWait, findWedgedNodeUrls } from '#src/pro/replication/subscriptionManager';
+import { notifyShardingRecoveryChange } from '#src/pro/replication/shardingRecovery';
 import { componentStatusRegistry } from '#src/components/status/registry';
-import { initLogBridge } from '#src/components/status/logBridge';
+import { initLogBridge, handleStatusLog } from '#src/components/status/logBridge';
+import { setStatusHandler } from '#src/utility/logging/harper_logger';
 import { COMPONENT_STATUS_LEVELS } from '#src/components/status/types';
 
-// the dist module object, whose disconnectedFromNode the connection reads at call time
+// the dist module object, whose connectedToNode / disconnectedFromNode the connection reads at call time
 const subscriptionManager = createRequire(import.meta.url)('#src/pro/replication/subscriptionManager');
 
-const KEY = 'replication.connection.peer_example_com.db';
+const KEY = 'replication.connection.peer.example.com.db';
 const INITIAL_RETRY_TIME = 500;
 const AUTH_RETRY_INITIAL_MS = 30_000;
-const AUTH_RETRY_MAX_MS = 600_000;
+const PERSISTENCE_MS = 30_000;
+const START = 1_700_000_000_000;
 
-// a status-only call (no chained log method) reaches the registry on a microtask
+// every status call the bridge receives, alongside its effect on the registry
+function captureStatus() {
+	const calls = [];
+	setStatusHandler((options, level, tag, args) => {
+		calls.push({ options, level, message: args.map(String).join(' ') });
+		handleStatusLog(options, level, tag, args);
+	});
+	return calls;
+}
+// a status-only call (no chained log method) reaches the bridge on a microtask
 async function statusSettled() {
 	for (let i = 0; i < 3; i++) await Promise.resolve();
 }
+function truncatedCloseReason(reason) {
+	return Buffer.byteLength(reason) > 123 ? Buffer.from(reason).subarray(0, 120).toString('utf8') + '...' : reason;
+}
 
 describe('isAuthRejection', () => {
-	it('recognizes the policy reasons a server closes 1008 with', () => {
+	it('recognizes the policy reasons a server closes 1008 with, through the close-reason cap', () => {
 		for (const reason of [
 			'Unauthorized',
 			'Unauthorized database subscription to data',
 			'Node name mismatch',
 			'no hdb_nodes entry for IP 10.0.0.9; run add_node from this node specifying the peer URL to register it',
-			'no hdb_nodes entry for peer.example.com; run add_node from this node specifying the peer URL to regis...',
-			"certificate from DNS:peer.example.com was not accepted (CERT_HAS_EXPIRED); add its CA to this node's trusted CAs",
+			truncatedCloseReason(
+				'no hdb_nodes entry for a.very.long.hostname.example.com; run add_node from this node specifying the peer URL to register it'
+			),
+			truncatedCloseReason(
+				"certificate not accepted (UNABLE_TO_GET_ISSUER_CERT_LOCALLY) from DNS:a.very.long.hostname.example.com, DNS:localhost, IP Address:127.0.0.1, IP Address:0:0:0:0:0:0:0:1; add its CA to this node's trusted CAs or turn on enableRootCAs"
+			),
 			'Access to database "data" is not permitted',
 		])
 			assert.strictEqual(isAuthRejection(1008, reason), true, reason);
@@ -57,147 +82,44 @@ describe('isAuthRejection', () => {
 	});
 
 	it('classifies a certificate the dialer refuses by the socket error code', () => {
-		for (const code of ['UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'SELF_SIGNED_CERT_IN_CHAIN', 'CERT_HAS_EXPIRED'])
+		for (const code of [
+			'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+			'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+			'SELF_SIGNED_CERT_IN_CHAIN',
+			'CERT_HAS_EXPIRED',
+			'CERT_NOT_YET_VALID',
+		])
 			assert.strictEqual(isAuthRejection(1006, 'the certificate provided was refused', code), true, code);
 	});
 });
 
-describe('NodeReplicationConnection against a peer that closes every socket itself', () => {
-	let server;
-	let url;
-	let closeWith;
-	let opened;
-	let reports;
-	let originalDisconnectedFromNode;
-	let originalConnectedToNode;
-
-	before(async () => {
-		server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
-		server.on('connection', (socket) => {
-			opened++;
-			socket.close(closeWith.code, closeWith.reason);
-		});
-		await once(server, 'listening');
-		url = `ws://127.0.0.1:${server.address().port}`;
-	});
-	after(() => server.close());
-	beforeEach(() => {
-		componentStatusRegistry.reset();
-		initLogBridge();
-		opened = 0;
-		reports = [];
-		originalDisconnectedFromNode = subscriptionManager.disconnectedFromNode;
-		originalConnectedToNode = subscriptionManager.connectedToNode;
-		subscriptionManager.disconnectedFromNode = (report) => reports.push(report);
-		subscriptionManager.connectedToNode = () => {};
-	});
-	afterEach(() => {
-		subscriptionManager.disconnectedFromNode = originalDisconnectedFromNode;
-		subscriptionManager.connectedToNode = originalConnectedToNode;
-		componentStatusRegistry.reset();
-	});
-
-	function dial() {
-		const connection = new NodeReplicationConnection(url, null, 'db', 'peer.example.com');
-		connection.nodeSubscriptions = [];
-		// the top of the jitter window, so every draw is just under its ceiling
-		connection.random = () => 0.999999;
-		const retries = [];
-		connection.setReconnectTimer = (fire, ms) => {
-			retries.push({ fire, ms });
-			return { unref() {} };
-		};
-		return { connection, retries };
-	}
-	// the close handler has run by the time a later task sees the socket closed
-	async function closedAttempt(connection, previousSocket) {
-		const deadline = Date.now() + 5000;
-		while (connection.socket === previousSocket || connection.socket.readyState !== WebSocket.CLOSED) {
-			assert.ok(Date.now() < deadline, 'the attempt did not close within 5 s');
-			await new Promise((resolve) => setTimeout(resolve, 10));
-		}
-	}
-
-	it('paces a policy rejection on the 30 s schedule, reports it, and carries the reason to the main thread', async () => {
-		closeWith = { code: 1008, reason: 'Unauthorized' };
-		const { connection, retries } = dial();
-		await connection.connect();
-		await closedAttempt(connection, undefined);
-
-		assert.strictEqual(opened, 1);
-		assert.deepStrictEqual(
-			retries.map((retry) => retry.ms),
-			[AUTH_RETRY_INITIAL_MS]
-		);
-		assert.deepStrictEqual(connection.authRejection.count, 1);
-		assert.deepStrictEqual(reports, [
-			{ name: 'peer.example.com', database: 'db', url, finished: false, closeCode: 1008, closeReason: 'Unauthorized' },
-		]);
-		const status = componentStatusRegistry.getStatus(KEY);
-		assert.strictEqual(status.status, COMPONENT_STATUS_LEVELS.ERROR);
-		assert.match(status.message, /rejected 1 time since .*: code 1008 "Unauthorized"; next attempt in 30s/);
-
-		const firstSocket = connection.socket;
-		retries[0].fire();
-		await closedAttempt(connection, firstSocket);
-		assert.strictEqual(opened, 2);
-		assert.strictEqual(connection.authRejection.count, 2);
-		assert.deepStrictEqual(
-			retries.map((retry) => retry.ms),
-			[AUTH_RETRY_INITIAL_MS, 2 * AUTH_RETRY_INITIAL_MS - 1]
-		);
-		assert.match(componentStatusRegistry.getStatus(KEY).message, /rejected 2 times/);
-		assert.strictEqual(componentStatusRegistry.getStatus(KEY).occurrenceCount, 2);
-		connection.intentionallyUnsubscribed = true;
-	});
-
-	it('keeps a close that is not a policy rejection on the transient schedule, with no status entry', async () => {
-		closeWith = { code: 1011, reason: 'Error handling subscription to node Error: boom' };
-		const { connection, retries } = dial();
-		await connection.connect();
-		await closedAttempt(connection, undefined);
-
-		assert.deepStrictEqual(
-			retries.map((retry) => retry.ms),
-			[INITIAL_RETRY_TIME]
-		);
-		assert.strictEqual(connection.authRejection, undefined);
-		assert.strictEqual(componentStatusRegistry.getStatus(KEY), undefined);
-		assert.deepStrictEqual(reports[0].closeCode, 1011);
-		assert.deepStrictEqual(reports[0].closeReason, 'Error handling subscription to node Error: boom');
-		connection.intentionallyUnsubscribed = true;
-	});
-});
-
 describe('the rejection schedule and its status entry', () => {
-	let clock;
+	let calls;
 	beforeEach(() => {
-		// the bridge's expiry reads performance.now(); microtasks stay real so a status-only call still lands
-		clock = sinon.useFakeTimers({
-			now: 1_700_000_000_000,
-			toFake: ['setTimeout', 'clearTimeout', 'setImmediate', 'clearImmediate', 'Date', 'performance'],
-			// the earlier describe left the bridge a real expiry timer for the same key
-			shouldClearNativeTimers: true,
-		});
 		componentStatusRegistry.reset();
-		initLogBridge();
+		calls = captureStatus();
 	});
 	afterEach(() => {
-		clock.restore();
-		sinon.restore();
+		initLogBridge();
 		componentStatusRegistry.reset();
 	});
 
 	function rejectedConnection() {
 		const connection = new NodeReplicationConnection('wss://peer.example.com:9933', null, 'db', 'peer.example.com');
+		// the top of the jitter window, so every draw is just under its ceiling
 		connection.random = () => 0.999999;
+		let now = START;
+		connection.now = () => now;
 		const delays = [];
 		connection.setReconnectTimer = (fire, ms) => {
 			delays.push(ms);
-			return setTimeout(fire, ms);
+			return { unref() {} };
 		};
-		sinon.stub(connection, 'connect');
-		return { connection, delays };
+		let connects = 0;
+		connection.connect = () => {
+			connects++;
+		};
+		return { connection, delays, advance: (ms) => (now += ms), connects: () => connects };
 	}
 	// what the close handler does for a policy close
 	function rejected(connection, reason = 'Unauthorized') {
@@ -210,92 +132,309 @@ describe('the rejection schedule and its status entry', () => {
 		connection.scheduleReconnect();
 	}
 
-	it('doubles from 30 s to the 10 min cap, counting every rejection in one entry', () => {
+	it('keeps the first 30 s of a rejection on the transient schedule, unreported', () => {
 		const { connection, delays } = rejectedConnection();
+		for (let i = 0; i < 3; i++) rejected(connection);
+		assert.deepStrictEqual(delays, [500, 999, 1999]);
+		assert.strictEqual(connection.authRejection.count, 3);
+		assert.strictEqual(connection.authRejection.reported, false);
+		assert.strictEqual(componentStatusRegistry.getStatus(KEY), undefined);
+		assert.deepStrictEqual(calls, []);
+	});
+
+	it('once persistent, doubles from 30 s to the 10 min cap and reports every attempt in one entry', () => {
+		const { connection, delays, advance } = rejectedConnection();
+		rejected(connection);
+		advance(PERSISTENCE_MS);
 		for (let i = 0; i < 7; i++) rejected(connection);
-		assert.deepStrictEqual(delays, [30_000, 59_999, 119_999, 239_999, 479_999, 599_999, 599_999]);
+		assert.deepStrictEqual(delays, [500, 30_000, 59_999, 119_999, 239_999, 479_999, 599_999, 599_999]);
 		assert.strictEqual(connection.authBackoff.ceiling, AUTH_RETRY_MAX_MS);
 		const status = componentStatusRegistry.getStatus(KEY);
 		assert.strictEqual(status.status, COMPONENT_STATUS_LEVELS.ERROR);
 		assert.strictEqual(status.occurrenceCount, 7);
 		assert.match(
 			status.message,
-			/rejected 7 times since 2023-11-14T22:13:20.000Z: code 1008 "Unauthorized"; next attempt in 600s/
+			/rejected 8 times since 2023-11-14T22:13:20.000Z: code 1008 "Unauthorized"; next attempt in 600s/
 		);
+		assert.strictEqual(calls[0].level, 'error');
+		assert.deepStrictEqual(calls[0].options, { problem: KEY, expires: 120 }, 'twice the 30 s wait plus a minute');
+		assert.deepStrictEqual(calls.at(-1).options, { problem: KEY, expires: 1260 });
 	});
 
-	it('a transient close while rejected stays on the rejection schedule; one before any rejection does not', () => {
-		const fresh = rejectedConnection();
-		transientClose(fresh.connection);
-		assert.deepStrictEqual(fresh.delays, [INITIAL_RETRY_TIME]);
-		assert.strictEqual(componentStatusRegistry.getStatus(KEY), undefined);
-
-		const { connection, delays } = rejectedConnection();
+	it('a transient close while a rejection persists keeps the rejection schedule without counting', () => {
+		const { connection, delays, advance } = rejectedConnection();
+		rejected(connection);
+		advance(PERSISTENCE_MS);
 		rejected(connection);
 		transientClose(connection);
-		assert.deepStrictEqual(delays, [30_000, 59_999]);
-		assert.strictEqual(connection.authRejection.count, 1, 'a transient close is not another rejection');
+		assert.deepStrictEqual(delays, [500, 30_000, 59_999]);
+		assert.strictEqual(connection.authRejection.count, 2);
 	});
 
-	it('the peer serving the subscription again resolves the entry and restarts the schedule', async () => {
-		const { connection, delays } = rejectedConnection();
+	it('durable receive progress clears a reported rejection, resolves the entry and restarts both schedules', () => {
+		const { connection, delays, advance } = rejectedConnection();
 		rejected(connection);
+		advance(PERSISTENCE_MS);
 		rejected(connection);
-		connection.onSubscriptionAccepted();
+		calls.length = 0;
+		connection.onDurableProgress(1000);
 		assert.strictEqual(connection.authRejection, undefined);
 		assert.strictEqual(componentStatusRegistry.getStatus(KEY).status, COMPONENT_STATUS_LEVELS.HEALTHY);
-
+		assert.deepStrictEqual(calls[0].options, { resolves: KEY });
+		assert.match(calls[0].message, /accepted again after 2 rejected attempts/);
 		transientClose(connection);
 		rejected(connection);
-		assert.deepStrictEqual(delays, [30_000, 59_999, INITIAL_RETRY_TIME, 30_000]);
+		advance(PERSISTENCE_MS);
+		rejected(connection);
+		// the new episode starts transient, and the transient exponent keeps counting within it
+		assert.deepStrictEqual(delays, [500, 30_000, 500, 999, 30_000]);
 	});
 
-	it('durable receive progress counts as the peer serving the subscription', () => {
+	it('a rejection that was never reported clears silently', () => {
 		const { connection } = rejectedConnection();
 		rejected(connection);
 		connection.onDurableProgress(1000);
 		assert.strictEqual(connection.authRejection, undefined);
-		assert.strictEqual(componentStatusRegistry.getStatus(KEY).status, COMPONENT_STATUS_LEVELS.HEALTHY);
+		assert.deepStrictEqual(calls, []);
 	});
 
-	it('unsubscribing resolves the entry without a log line', async () => {
-		const { connection } = rejectedConnection();
+	it('unsubscribing resolves a reported entry without a log line and drops the pending retry', async () => {
+		const { connection, advance } = rejectedConnection();
 		rejected(connection);
+		advance(PERSISTENCE_MS);
+		rejected(connection);
+		calls.length = 0;
 		connection.unsubscribe();
 		await statusSettled();
 		assert.strictEqual(connection.authRejection, undefined);
+		assert.strictEqual(connection.pendingReconnect, undefined);
 		assert.strictEqual(componentStatusRegistry.getStatus(KEY).status, COMPONENT_STATUS_LEVELS.HEALTHY);
+		assert.deepStrictEqual(calls, [{ options: { resolves: KEY }, level: null, message: '' }]);
 	});
 
-	it('an entry a stopped dialer no longer refreshes expires on its own', () => {
-		const { connection } = rejectedConnection();
+	it('a copy hold that ends early still waits out the rejection delay, and the entry names the armed wait', () => {
+		const { connection, delays, advance, connects } = rejectedConnection();
+		connection.setReconnectTimer = (fire, ms) => {
+			delays.push(ms);
+			return setTimeout(fire, ms);
+		};
+		connection.copyStall.noteClosed = () => ({ holdMs: 600_000 });
 		rejected(connection);
-		connection.intentionallyUnsubscribed = true; // the armed retry fires into a stubbed connect()
-		clock.tick(119_000);
-		assert.strictEqual(componentStatusRegistry.getStatus(KEY).status, COMPONENT_STATUS_LEVELS.ERROR);
-		clock.tick(2_000);
-		assert.strictEqual(componentStatusRegistry.getStatus(KEY).status, COMPONENT_STATUS_LEVELS.HEALTHY);
-	});
-
-	it('a changed node record retries at the transient floor instead of waiting out the rejection delay', () => {
-		const { connection, delays } = rejectedConnection();
+		advance(PERSISTENCE_MS);
 		rejected(connection);
-		connection.expediteReconnect();
-		assert.deepStrictEqual(delays, [30_000, INITIAL_RETRY_TIME]);
-		clock.tick(INITIAL_RETRY_TIME);
-		assert.strictEqual(connection.connect.callCount, 1);
-		clock.tick(30_000);
-		assert.strictEqual(connection.connect.callCount, 1, 'the superseded 30 s retry was cancelled');
+		assert.deepStrictEqual(delays, [600_000, 600_000]);
+		assert.match(componentStatusRegistry.getStatus(KEY).message, /next attempt in 600s/);
+		notifyShardingRecoveryChange('db');
+		assert.deepStrictEqual(delays, [600_000, 600_000, 30_000], 'the rejection delay, not an immediate redial');
+		assert.strictEqual(connects(), 0);
+		connection.pendingReconnect.cancel();
 	});
 
-	it('expediting is a no-op without a rejection or without a pending retry', () => {
-		const { connection, delays } = rejectedConnection();
-		transientClose(connection);
-		connection.expediteReconnect();
-		assert.deepStrictEqual(delays, [INITIAL_RETRY_TIME]);
-		clock.tick(INITIAL_RETRY_TIME);
+	it('the status key keeps the peer name the episode started with', () => {
+		const { connection, advance } = rejectedConnection();
+		connection.nodeName = undefined;
+		connection.configuredNodeName = 'tentative';
+		rejected(connection);
+		connection.nodeName = 'peer.example.com';
+		advance(PERSISTENCE_MS);
+		rejected(connection);
+		const key = 'replication.connection.tentative.db';
+		assert.strictEqual(componentStatusRegistry.getStatus(key).status, COMPONENT_STATUS_LEVELS.ERROR);
+		connection.onDurableProgress(1000);
+		assert.strictEqual(componentStatusRegistry.getStatus(key).status, COMPONENT_STATUS_LEVELS.HEALTHY);
+		assert.strictEqual(componentStatusRegistry.getStatus(KEY), undefined);
+	});
+});
+
+describe('the wedge reconcile and a link in a rejection wait', () => {
+	const now = START;
+	const policyClose = { code: 1008, reason: 'Unauthorized', at: now - 60_000 };
+	it('leaves a link whose last close was a recent policy rejection to its own schedule', () => {
+		assert.strictEqual(inRejectionWait({ lastClose: policyClose }, now, 30_000), true);
+		assert.strictEqual(
+			inRejectionWait({ lastClose: { ...policyClose, at: now - AUTH_RETRY_MAX_MS - 30_001 } }, now, 30_000),
+			false
+		);
+		assert.strictEqual(
+			inRejectionWait({ lastClose: { code: 1006, reason: '', at: now - 60_000 } }, now, 30_000),
+			false
+		);
+		assert.strictEqual(inRejectionWait({}, now, 30_000), false);
+	});
+
+	it('findWedgedNodeUrls skips it and still flags an ordinary wedge', () => {
+		const worker = {};
+		const wedged = (lastClose) =>
+			findWedgedNodeUrls(
+				new Map([
+					[
+						'wss://peer:9933',
+						new Map([['db', { worker, connected: false, disconnectedAt: now - 60_000, nodes: [{}], lastClose }]]),
+					],
+				]),
+				[worker],
+				now,
+				30_000,
+				() => true
+			);
+		assert.deepStrictEqual([...wedged(policyClose)], []);
+		assert.deepStrictEqual([...wedged({ code: 1006, reason: '', at: now - 60_000 })], ['wss://peer:9933']);
+	});
+});
+
+describe('NodeReplicationConnection against a real peer', () => {
+	let server;
+	let url;
+	let closeWith;
+	let opened;
+	let reports;
+	let originalDisconnectedFromNode;
+	let originalConnectedToNode;
+	const sockets = new Set();
+
+	before(async () => {
+		server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+		server.on('connection', (socket) => {
+			opened++;
+			sockets.add(socket);
+			socket.on('close', () => sockets.delete(socket));
+			if (closeWith) socket.close(closeWith.code, closeWith.reason);
+		});
+		await once(server, 'listening');
+		url = `ws://127.0.0.1:${server.address().port}`;
+		// suite-wide, so a close that lands after a test ends still finds a function
+		originalDisconnectedFromNode = subscriptionManager.disconnectedFromNode;
+		originalConnectedToNode = subscriptionManager.connectedToNode;
+		subscriptionManager.disconnectedFromNode = (report) => reports.push(report);
+		subscriptionManager.connectedToNode = () => {};
+	});
+	after(() => {
+		subscriptionManager.disconnectedFromNode = originalDisconnectedFromNode;
+		subscriptionManager.connectedToNode = originalConnectedToNode;
+		for (const socket of sockets) socket.terminate();
+		server.close();
+	});
+	beforeEach(() => {
+		componentStatusRegistry.reset();
+		initLogBridge();
+		opened = 0;
+		reports = [];
+	});
+	afterEach(() => {
+		componentStatusRegistry.reset();
+	});
+
+	function dial() {
+		const connection = new NodeReplicationConnection(url, null, 'db', 'peer.example.com');
+		connection.nodeSubscriptions = [];
+		connection.random = () => 0.999999;
+		let now = START;
+		connection.now = () => now;
+		const retries = [];
+		connection.setReconnectTimer = (fire, ms) => {
+			retries.push({ fire, ms });
+			return { unref() {} };
+		};
+		return { connection, retries, advance: (ms) => (now += ms) };
+	}
+	// the close handler has run by the time a later task sees the socket closed
+	async function closedAttempt(connection, previousSocket) {
+		const deadline = Date.now() + 5000;
+		while (connection.socket === previousSocket || connection.socket.readyState !== WebSocket.CLOSED) {
+			assert.ok(Date.now() < deadline, 'the attempt did not close within 5 s');
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		}
+	}
+	async function until(condition, what) {
+		const deadline = Date.now() + 5000;
+		while (!condition()) {
+			assert.ok(Date.now() < deadline, `${what} did not happen within 5 s`);
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		}
+	}
+
+	it("classifies the peer's 1008 reason, paces a persistent rejection and keeps cluster_status's reason current", async () => {
+		closeWith = { code: 1008, reason: 'Unauthorized' };
+		const { connection, retries, advance } = dial();
+		await connection.connect();
+		await closedAttempt(connection, undefined);
+		assert.strictEqual(opened, 1);
+		assert.deepStrictEqual(
+			retries.map((retry) => retry.ms),
+			[INITIAL_RETRY_TIME],
+			'the first rejection is transient'
+		);
+		assert.strictEqual(connection.authRejection.count, 1);
+		assert.deepStrictEqual(reports, [
+			{ name: 'peer.example.com', database: 'db', url, finished: false, closeCode: 1008, closeReason: 'Unauthorized' },
+		]);
+		assert.strictEqual(componentStatusRegistry.getStatus(KEY), undefined);
+
+		advance(PERSISTENCE_MS);
+		let previous = connection.socket;
+		retries.at(-1).fire();
+		await closedAttempt(connection, previous);
+		assert.deepStrictEqual(
+			retries.map((retry) => retry.ms),
+			[INITIAL_RETRY_TIME, AUTH_RETRY_INITIAL_MS]
+		);
+		const status = componentStatusRegistry.getStatus(KEY);
+		assert.strictEqual(status.status, COMPONENT_STATUS_LEVELS.ERROR);
+		assert.match(status.message, /rejected 2 times since .*: code 1008 "Unauthorized"; next attempt in 30s/);
+		assert.strictEqual(reports.length, 2, 'each reopened attempt reports its close');
+
+		closeWith = { code: 1008, reason: 'Unauthorized database subscription to db' };
+		previous = connection.socket;
+		retries.at(-1).fire();
+		await closedAttempt(connection, previous);
+		assert.deepStrictEqual(
+			retries.map((retry) => retry.ms),
+			[INITIAL_RETRY_TIME, AUTH_RETRY_INITIAL_MS, 59_999]
+		);
+		assert.strictEqual(reports.length, 3, 'a changed reason reaches the main thread');
+		assert.strictEqual(reports[2].closeReason, 'Unauthorized database subscription to db');
+		connection.intentionallyUnsubscribed = true;
+	});
+
+	it('a rejection on a link that never reopens is reported again only when its reason changes', () => {
+		const { connection } = dial();
+		connection.isConnected = false;
+		connection.reportDisconnected(false, 1006, 'certificate refused (CERT_HAS_EXPIRED)', true);
+		connection.reportDisconnected(false, 1006, 'certificate refused (CERT_HAS_EXPIRED)', true);
+		connection.reportDisconnected(false, 1006, 'certificate replaced (UNABLE_TO_VERIFY_LEAF_SIGNATURE)', true);
+		connection.reportDisconnected(false, 1006, 'plain outage', false);
+		assert.deepStrictEqual(
+			reports.map((report) => report.closeReason),
+			['certificate refused (CERT_HAS_EXPIRED)', 'certificate replaced (UNABLE_TO_VERIFY_LEAF_SIGNATURE)']
+		);
+	});
+
+	it('keeps a close that is not a policy rejection on the transient schedule, with no rejection state', async () => {
+		closeWith = { code: 1011, reason: 'Error handling subscription to node Error: boom' };
+		const { connection, retries } = dial();
+		await connection.connect();
+		await closedAttempt(connection, undefined);
+		assert.deepStrictEqual(
+			retries.map((retry) => retry.ms),
+			[INITIAL_RETRY_TIME]
+		);
+		assert.strictEqual(connection.authRejection, undefined);
+		assert.strictEqual(componentStatusRegistry.getStatus(KEY), undefined);
+		assert.strictEqual(reports[0].closeReason, 'Error handling subscription to node Error: boom');
+		connection.intentionallyUnsubscribed = true;
+	});
+
+	it('a session the peer keeps open past the rejection window counts as accepted', async () => {
+		closeWith = undefined;
+		const { connection } = dial();
+		connection.acceptanceDelayMs = 30;
 		connection.noteAuthRejection(1008, 'Unauthorized');
-		connection.expediteReconnect();
-		assert.deepStrictEqual(delays, [INITIAL_RETRY_TIME]);
+		connection.authRejection.reported = true;
+		componentStatusRegistry.setStatus(KEY, COMPONENT_STATUS_LEVELS.ERROR, 'rejected');
+		await connection.connect();
+		await until(() => connection.authRejection === undefined, 'acceptance');
+		assert.strictEqual(componentStatusRegistry.getStatus(KEY).status, COMPONENT_STATUS_LEVELS.HEALTHY);
+		connection.intentionallyUnsubscribed = true;
+		connection.socket.terminate();
 	});
 });

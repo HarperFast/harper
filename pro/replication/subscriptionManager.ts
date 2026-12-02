@@ -65,6 +65,8 @@ import {
 	formatFireClassification,
 	type ConnectionTruth,
 	type FireMechanism,
+	isAuthRejection,
+	AUTH_RETRY_MAX_MS,
 } from './replicationConnection.ts';
 import * as logger from '../../utility/logging/harper_logger.js';
 import { createBackoff, type Backoff } from './backoff.ts';
@@ -99,7 +101,6 @@ type ConnectedWorkerStatus = {
 	// Timestamp (ms) of the most recent transition to connected:false, used by the reconcile to
 	// distinguish a connection that is briefly retrying from one that is wedged. Cleared on connect.
 	disconnectedAt?: number;
-	// The owning worker's last reported close, for cluster_status's lastConnectionError reason.
 	lastClose?: { code: number; reason?: string; at: number };
 	// Timestamp (ms) the entry was created. A never-connected entry (connected still undefined) never
 	// receives a disconnectedAt — disconnectedFromNode only stamps that on a connected->false transition
@@ -683,6 +684,18 @@ export function findStaleNodeUrls(
 // (shouldReplicateFromNode), so a connection intentionally unsubscribed because this node should NOT
 // subscribe (replication off, or a sendsTo/subscription targeting another database) is not flagged
 // and re-driven forever. See harper-pro#233 / #289.
+// A link in a rejection wait has its retry armed on the rejection schedule, past this threshold; a re-drive would
+// only warn and be refused by the worker's pending-retry guard. Bounded, so a lost retry is still caught.
+export function inRejectionWait(
+	entry: { lastClose?: { code: number; reason?: string; at: number } },
+	now: number,
+	thresholdMs: number
+): boolean {
+	const close = entry.lastClose;
+	return (
+		close !== undefined && isAuthRejection(close.code, close.reason) && now - close.at < AUTH_RETRY_MAX_MS + thresholdMs
+	);
+}
 export function findWedgedNodeUrls(
 	connectionMap: Map<string, DBReplicationStatusMap>,
 	replicationPool: any[],
@@ -706,6 +719,7 @@ export function findWedgedNodeUrls(
 				replicationPool.includes(entry.worker) &&
 				downSince != null &&
 				now - downSince >= thresholdMs &&
+				!inRejectionWait(entry, now, thresholdMs) &&
 				isDesired(entry.nodes?.[0], database)
 			) {
 				wedgedNodeUrls.add(url);
@@ -2123,6 +2137,7 @@ export async function startOnMainThread(options) {
 					if (entry.connected === true) continue;
 					const downSince = entry.disconnectedAt ?? entry.createdAt;
 					if (downSince == null || reconcileNow - downSince < WEDGE_RECONCILE_THRESHOLD_MS) continue;
+					if (inRejectionWait(entry, reconcileNow, WEDGE_RECONCILE_THRESHOLD_MS)) continue;
 					if (!shouldReplicateFromNode(entry.nodes?.[0] as any, databaseName)) continue;
 					// Restart the disconnect clock so this entry is not re-driven on every reconcile
 					// tick until it either connects or exceeds the threshold again. Stamping disconnectedAt

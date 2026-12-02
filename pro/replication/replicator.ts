@@ -50,6 +50,8 @@ import { hasProgressingBlobSends, drainBlobSends } from './blobSendDrain.ts';
 import { server } from '../../server/Server.ts';
 import * as env from '../../utility/environment/environmentManager.js';
 import * as logger from '../../utility/logging/harper_logger.js';
+// Conditional, so the node and CA lists a rejected attempt would log are not built unless debug is on.
+const replicationLog = logger.forComponent('replication').conditional;
 import { verifyCertificate } from '../../security/certificateVerification/index.ts';
 import { startOnMainThread as startSubscriptionsOnMainThread } from './subscriptionManager.ts';
 import {
@@ -254,13 +256,13 @@ export async function start(options) {
 						`Incoming client connection from ${request.peerCertificate?.subjectaltname ?? request.ip} did not have valid certificate, you may need turn on enableRootCAs in the config if you are using a publicly signed certificate, or add the CA to the server's trusted CAs`,
 						authorizationError
 					);
-					// the CA list is unbounded, so it stays off the per-attempt line
-					logger.debug(
-						'certificate issuer',
-						request.peerCertificate.issuer,
-						'did not match any available CAs',
-						Array.from((Array.from(wsServers[0].secureContexts.values())[0] as any).options.availableCAs.keys())
-					);
+					if (replicationLog.debug)
+						replicationLog.debug(
+							'certificate issuer',
+							request.peerCertificate.issuer,
+							'did not match any available CAs',
+							Array.from((Array.from(wsServers[0].secureContexts.values())[0] as any).options.availableCAs.keys())
+						);
 				}
 			}
 			const hdbNodesStore = getHDBNodeTable().primaryStore;
@@ -316,15 +318,15 @@ export async function start(options) {
 					logger.warn(
 						`No node found for certificate common name/SANs: ${hostnames}. Run add_node from this node specifying the peer URL to register it.`
 					);
-					// the node list grows with the cluster, so it stays off the per-attempt line
-					logger.debug(
-						`Known nodes: ${Array.from(
-							hdbNodesStore
-								.getRange({})
-								.filter(({ value }) => value)
-								.map(({ key }) => key)
-						).join(', ')}; routes: ${Array.from(routeByHostname.keys()).join(', ')}`
-					);
+					if (replicationLog.debug)
+						replicationLog.debug(
+							`Known nodes: ${Array.from(
+								hdbNodesStore
+									.getRange({})
+									.filter(({ value }) => value)
+									.map(({ key }) => key)
+							).join(', ')}; routes: ${Array.from(routeByHostname.keys()).join(', ')}`
+						);
 				}
 			} else if (request.ip) {
 				// try by IP address (readNodeForAuth: same decode-then-reconstruct path as the cert lookup)
@@ -337,14 +339,15 @@ export async function start(options) {
 					logger.info(
 						`No node found for IP address ${request.ip}. Run add_node from this node specifying the peer URL to register it.`
 					);
-					logger.debug(
-						`Known nodes and routes: ${Array.from(new Set([...hdbNodesStore.getKeys(), ...routeByHostname.keys()])).join(', ')}`
-					);
+					if (replicationLog.debug)
+						replicationLog.debug(
+							`Known nodes and routes: ${Array.from(new Set([...hdbNodesStore.getKeys(), ...routeByHostname.keys()])).join(', ')}`
+						);
 				} else {
-					// Without this the peer is closed with a bare 'Unauthorized' and cannot tell a trust problem from a
-					// missing registration. Credentials on the request can still authorize it further down the chain.
+					// A bare 'Unauthorized' cannot tell a trust problem from a missing registration. The fixed prefix
+					// survives the 123-byte close-reason cap; credentials on the request can still authorize it below.
 					(request as any)._replicationAuthRejectReason =
-						`certificate from ${request.peerCertificate?.subjectaltname ?? request.ip} was not accepted (${authorizationError}); add its CA to this node's trusted CAs or turn on enableRootCAs`;
+						`certificate not accepted (${authorizationError}) from ${request.peerCertificate?.subjectaltname ?? request.ip}; add its CA to this node's trusted CAs or turn on enableRootCAs`;
 				}
 			}
 		}
@@ -866,9 +869,6 @@ export function subscribeToNode(request: any) {
 		// duplicate socket. forceReconnect is otherwise a no-op when a retry is already pending (its
 		// reconnectScheduled / isFinished / intentionallyUnsubscribed guards). See harper-pro#466.
 		if (request.forceReconnect && connectionStatus.reused) connection.forceReconnect();
-		// A plain re-subscribe follows a change to this node's record of the peer, which is what a policy
-		// rejection waits for; the wedge re-drive above carries forceReconnect and must not shorten the wait.
-		else if (connectionStatus.reused) connection.expediteReconnect();
 	} catch (error) {
 		logger.error('Error in subscription to node', request.nodes[0]?.url, error);
 	}

@@ -39,12 +39,12 @@ function optionsFor(hostname, peerHostname, replicates) {
 	};
 }
 
-async function waitForLog(node, expected) {
-	const deadline = Date.now() + LOG_TIMEOUT_MS;
+async function waitForLog(node, expected, timeoutMs = LOG_TIMEOUT_MS) {
+	const deadline = Date.now() + timeoutMs;
 	let log = '';
 	while (Date.now() < deadline) {
 		log = await readLog(node);
-		if (log.includes(expected)) return log;
+		if (typeof expected === 'string' ? log.includes(expected) : expected.test(log)) return log;
 		await delay(250);
 	}
 	throw new Error(`Timed out waiting for ${JSON.stringify(expected)} in ${node.hostname}'s log:\n${log}`);
@@ -117,16 +117,17 @@ suite('subscription authorization close logging', { timeout: 120_000 }, (ctx) =>
 	});
 
 	// The subscriber's link to the source is the rejection loop harper#1635 paces and reports: the source
-	// answers every subscription request with 1008 "Unauthorized database subscription to data".
+	// answers every subscription request with 1008 "Unauthorized database subscription to data". The first
+	// 30 s of rejection stay on the transient schedule, so the report lands after that window.
 	test('the rejected subscriber reports the rejection as status and names the reason in cluster_status', async () => {
-		await waitForLog(ctx.subscriber, `rejected 1 time since`);
-		const subscriberLog = await readLog(ctx.subscriber);
-		assert.match(
-			subscriberLog,
+		const subscriberLog = await waitForLog(
+			ctx.subscriber,
 			new RegExp(
-				`Replication to ${ctx.sourceHostname.replaceAll('.', '\\.')} \\(ws://.*, db: "${DATABASE}"\\) rejected 1 time since .*: code 1008 "${CLOSE_REASON}"; next attempt in 30s`
-			)
+				`Replication to ${ctx.sourceHostname.replaceAll('.', '\\.')} \\(ws://.*, db: "${DATABASE}"\\) rejected \\d+ times? since .*: code 1008 "${CLOSE_REASON}"; next attempt in 30s`
+			),
+			90_000
 		);
+		assert.ok(subscriberLog.length > 0);
 
 		const status = await sendOperation(ctx.subscriber, { operation: 'get_status' });
 		const key = `replication.connection.${ctx.sourceHostname.replaceAll('.', '_')}.${DATABASE}`;
