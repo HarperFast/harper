@@ -77,9 +77,10 @@ export class StaleSnapshotMidFillPin extends Resource {
 		const loading = CacheB.get(id, context);
 		await checkpoint(`${id}:pin-now`);
 		await CacheB.put(pinId, { value: 'pinned' }, context);
+		const pinTimestamp = context.transaction?.timestamp ?? null;
 		await checkpoint(`${id}:pinned`);
 		const record = await loading;
-		return { value: record?.value ?? null };
+		return { value: record?.value ?? null, pinTimestamp };
 	}
 }
 

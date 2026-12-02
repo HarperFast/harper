@@ -1,6 +1,6 @@
 /**
- * End-to-end regression tests for RocksDB `getFromSource` fill capping and cross-database
- * transaction timestamp isolation (follow-up to #4528). Runs on both RocksDB and LMDB.
+ * End-to-end tests for RocksDB and LMDB `getFromSource` fill capping and cross-database
+ * transaction timestamp isolation.
  */
 import { suite, test, before, after } from 'node:test';
 import { ok, strictEqual } from 'node:assert';
@@ -33,6 +33,23 @@ function createGate(): Gate {
 		release = resolve;
 	});
 	return { arrived, markArrived, releasePromise, release };
+}
+
+async function untilArrived(gate: Gate, req: Promise<unknown>, label: string, timeoutMs = 30_000): Promise<void> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		await Promise.race([
+			gate.arrived,
+			req.then(() => {
+				throw new Error(`Handler finished before reaching ${label}`);
+			}),
+			new Promise<never>((_, reject) => {
+				timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label} after ${timeoutMs}ms`)), timeoutMs);
+			}),
+		]);
+	} finally {
+		if (timer) clearTimeout(timer);
+	}
 }
 
 async function waitForCondition(condition: () => Promise<boolean>, timeoutMs = 15_000, intervalMs = 15): Promise<void> {
@@ -168,7 +185,7 @@ for (const engine of ENGINES) {
 			try {
 				await teardownHarper(ctx);
 			} finally {
-				await new Promise((closed) => origin.close(closed));
+				if (origin) await new Promise((closed) => origin.close(closed));
 			}
 		});
 
@@ -192,21 +209,27 @@ for (const engine of ENGINES) {
 				pinId: `${id}-pin`,
 			});
 			try {
-				await afterSnapshot.arrived;
+				await untilArrived(afterSnapshot, req, `${id}:after-snapshot`);
 				await requestJSON('PUT', `/CacheB/${id}`, { id, value: 'concurrent-seed' });
 				await requestJSON('POST', `/InvalidateB/${id}`);
 				strictEqual((await inspect(id)).invalidated, true, 'precondition: record must be INVALIDATED before fetch');
 				afterSnapshot.release();
 
-				await itemGate.arrived;
-				strictEqual((await inspect(id)).invalidated, true, 'precondition: record must still be INVALIDATED at gate');
+				await untilArrived(itemGate, req, `${id}:item-gate`);
+				const beforeRelease = await inspect(id);
+				strictEqual(beforeRelease.invalidated, true, 'precondition: record must still be INVALIDATED at gate');
 				pinNow.release();
-				await pinned.arrived;
+				await untilArrived(pinned, req, `${id}:pinned`);
 				pinned.release();
 				itemGate.release();
 
 				const result = await req;
 				strictEqual(result.value, 'source-a-inv');
+				if (engine === 'rocksdb')
+					ok(
+						result.pinTimestamp < beforeRelease.version!,
+						'the pin must precede the invalidation, or the committed-version probe is not exercised'
+					);
 			} finally {
 				afterSnapshot.release();
 				pinNow.release();
@@ -237,20 +260,26 @@ for (const engine of ENGINES) {
 				pinId: `${id}-pin`,
 			});
 			try {
-				await afterSnapshot.arrived;
+				await untilArrived(afterSnapshot, req, `${id}:after-snapshot`);
 				await requestJSON('PUT', `/CacheB/${id}`, { id, value: 'concurrent-earlier' });
 				strictEqual((await inspect(id)).value, 'concurrent-earlier');
 				afterSnapshot.release();
 
-				await itemGate.arrived;
-				strictEqual((await inspect(id)).value, 'concurrent-earlier');
+				await untilArrived(itemGate, req, `${id}:item-gate`);
+				const beforeRelease = await inspect(id);
+				strictEqual(beforeRelease.value, 'concurrent-earlier');
 				pinNow.release();
-				await pinned.arrived;
+				await untilArrived(pinned, req, `${id}:pinned`);
 				pinned.release();
 				itemGate.release();
 
 				const result = await req;
 				strictEqual(result.value, 'source-a-newer');
+				if (engine === 'rocksdb')
+					ok(
+						result.pinTimestamp < beforeRelease.version!,
+						'the pin must precede the concurrent put, or the committed-version probe is not exercised'
+					);
 			} finally {
 				afterSnapshot.release();
 				pinNow.release();
@@ -278,15 +307,15 @@ for (const engine of ENGINES) {
 				pinId: `${id}-pin`,
 			});
 			try {
-				await afterSnapshot.arrived;
+				await untilArrived(afterSnapshot, req, `${id}:after-snapshot`);
 				strictEqual((await inspect(id)).exists, false);
 				afterSnapshot.release();
 
-				await itemGate.arrived;
+				await untilArrived(itemGate, req, `${id}:item-gate`);
 				await requestJSON('PUT', `/CacheB/${id}`, { id, value: 'concurrent-newer' });
 				strictEqual((await inspect(id)).value, 'concurrent-newer');
 				pinNow.release();
-				await pinned.arrived;
+				await untilArrived(pinned, req, `${id}:pinned`);
 				pinned.release();
 				itemGate.release();
 
@@ -316,7 +345,7 @@ for (const engine of ENGINES) {
 				invalidateBeforeFetch: true,
 			});
 			try {
-				await beforeFetch.arrived;
+				await untilArrived(beforeFetch, req, `${id}:before-fetch`);
 				await requestJSON('PUT', `/CacheB/${id}`, { id, value: 'seed-c1' });
 				await requestJSON('POST', `/InvalidateB/${id}`);
 				strictEqual((await inspect(id)).invalidated, true);
@@ -346,7 +375,7 @@ for (const engine of ENGINES) {
 				writeValue: 'written-c-during',
 			});
 			try {
-				await itemGate.arrived;
+				await untilArrived(itemGate, req, `${id}:item-gate`);
 				await requestJSON('PUT', `/CacheB/${id}`, { id, value: 'seed-c2' });
 				await requestJSON('POST', `/InvalidateB/${id}`);
 				strictEqual((await inspect(id)).invalidated, true);
@@ -376,7 +405,7 @@ for (const engine of ENGINES) {
 				invalidateBeforeFetch: true,
 			});
 			try {
-				await beforeFetch.arrived;
+				await untilArrived(beforeFetch, req, `${id}:before-fetch`);
 				await requestJSON('PUT', `/CacheB/${id}`, { id, value: 'seed-d' });
 				await requestJSON('POST', `/InvalidateB/${id}`);
 				strictEqual((await inspect(id)).invalidated, true);
@@ -409,9 +438,9 @@ for (const engine of ENGINES) {
 			});
 			let leaderReq: Promise<any> | undefined;
 			try {
-				await waitNow.arrived;
+				await untilArrived(waitNow, waiterReq, `${id}:wait-now`);
 				leaderReq = requestJSON('GET', `/CacheB/${id}`);
-				await itemGate.arrived;
+				await untilArrived(itemGate, leaderReq, `${id}:item-gate`);
 				waitNow.release();
 				await waitForCondition(async () => (await inspect(id)).parkedWaiters >= 1);
 				itemGate.release();
@@ -454,7 +483,7 @@ for (const engine of ENGINES) {
 				writeValue: 'repeat-cold-write',
 			});
 			try {
-				await afterFirstFill.arrived;
+				await untilArrived(afterFirstFill, req, `${id}:after-first-fill`);
 				const first = await settledInspect(id);
 				strictEqual(first.value, 'source-e-repeat');
 				afterFirstFill.release();
@@ -463,6 +492,12 @@ for (const engine of ENGINES) {
 				afterFirstFill.release();
 			}
 
+			if (engine === 'rocksdb')
+				strictEqual(
+					originHits.get(id),
+					2,
+					'the second read must re-fetch, or the committed-version probe is not exercised'
+				);
 			const settled = await settledInspect(id);
 			strictEqual(settled.invalidated, false);
 			strictEqual(settled.value, 'repeat-cold-write');
