@@ -217,7 +217,7 @@ describe('MQTT durable resume from a position in each transaction log (benchmark
 			for (const entry of range) {
 				count++;
 				// what the broadcast reads per entry while a subscription keeps positions
-				if (trackPositions) checksum += range.lastKeyBefore() + range.lastLogName().length;
+				if (trackPositions) checksum += range.lastPositionBefore().offset + range.lastLogName().length;
 				else checksum += entry.txnLogKey;
 			}
 			return { count, ms: performance.now() - startedAt, checksum };

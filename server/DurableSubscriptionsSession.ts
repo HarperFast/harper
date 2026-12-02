@@ -25,7 +25,13 @@ import {
 	admitCheckpoint,
 	positionBefore,
 	validateCheckpoint,
+	LOG_START,
+	comparePositions,
+	loadPosition,
+	savePosition,
 	type LogCursor,
+	type LogPosition,
+	type SavedPosition,
 	type ResumeCursors,
 	type SubscriptionCheckpoint,
 } from '../resources/subscriptionCheckpoint.ts';
@@ -1123,19 +1129,19 @@ type DurableEntry = {
 	cursors?: SavedCursor[] | SavedCursors;
 };
 /**
- * Positions in each origin's transaction log, as keys of that log: `readThrough` is the last complete transaction
- * before the topic's earliest delivery never sent, and `cursor` the one before its earliest not yet taken. A resume in `generation`
- * (the database generation that saved them) reads each log after its cursor in arrival order, so an entry that
+ * Positions in each origin's transaction log (`LogPosition`, stored by `savePosition`): `readThrough` is just before
+ * the topic's earliest delivery never sent, and `cursor` just before its earliest not yet taken. A resume in `generation`
+ * (the database generation that saved them) reads each log from its cursor in arrival order, so an entry that
  * arrived late, with a key below `startTime`, is delivered. Keyed by origin node name: the record replicates,
  * and this node's own log has another name on every other node.
  */
 type SavedCursors = { generation: string; logs: SavedCursor[] };
-type SavedCursor = [origin: string, cursor: number, readThrough: number, held?: 1];
+type SavedCursor = [origin: string, cursor: SavedPosition, readThrough: SavedPosition];
 /** A record's `cursors`, by database name: the read-through its live topics share. */
 type SharedCursors = {
 	[database: string]: {
 		generation: string;
-		logs: [origin: string, readThrough: number][];
+		logs: [origin: string, readThrough: SavedPosition][];
 	};
 };
 const MAX_CURSOR_LOGS = 1024;
@@ -1149,26 +1155,27 @@ function loadCursors(
 ): { generation: string; logs: Map<string, LogCursor> } | undefined {
 	const logs = new Map<string, LogCursor>();
 	let from: any;
-	let held: unknown;
+	let own: unknown;
 	if (Array.isArray(saved)) {
 		if (!shared || !Array.isArray(shared.logs) || shared.logs.length > MAX_CURSOR_LOGS) return;
 		from = shared;
 		for (const log of shared.logs) {
-			if (!Array.isArray(log) || typeof log[0] !== 'string' || !isLogKey(log[1])) return;
-			logs.set(log[0], { cursor: log[1], readThrough: log[1] });
+			const readThrough = Array.isArray(log) && typeof log[0] === 'string' ? loadPosition(log[1]) : undefined;
+			if (!readThrough) return;
+			logs.set(log[0], { cursor: readThrough, readThrough });
 		}
-		held = saved;
+		own = saved;
 	} else if (saved && typeof saved === 'object') {
 		from = saved;
-		held = from.logs;
+		own = from.logs;
 	}
-	if (typeof from?.generation !== 'string' || !Array.isArray(held) || held.length > MAX_CURSOR_LOGS) return;
-	for (const log of held) {
-		if (!Array.isArray(log) || typeof log[0] !== 'string' || !isLogKey(log[1]) || !isLogKey(log[2])) return;
-		logs.set(
-			log[0],
-			log[3] === 1 ? { cursor: log[1], readThrough: log[2], held: true } : { cursor: log[1], readThrough: log[2] }
-		);
+	if (typeof from?.generation !== 'string' || !Array.isArray(own) || own.length > MAX_CURSOR_LOGS) return;
+	for (const log of own) {
+		if (!Array.isArray(log) || typeof log[0] !== 'string') return;
+		const cursor = loadPosition(log[1]);
+		const readThrough = loadPosition(log[2]);
+		if (!cursor || !readThrough) return;
+		logs.set(log[0], { cursor, readThrough });
 	}
 	if (logs.size === 0 || logs.size > MAX_CURSOR_LOGS) return;
 	return { generation: from.generation, logs };
@@ -1177,7 +1184,11 @@ function sameCursors(a: Map<string, LogCursor> | undefined, b: Map<string, LogCu
 	if (a?.size !== b.size) return false;
 	for (const [origin, position] of b) {
 		const other = a.get(origin);
-		if (other?.cursor !== position.cursor || other.readThrough !== position.readThrough || other.held !== position.held)
+		if (
+			!other ||
+			comparePositions(other.cursor, position.cursor) !== 0 ||
+			comparePositions(other.readThrough, position.readThrough) !== 0
+		)
 			return false;
 	}
 	return true;
@@ -1213,7 +1224,7 @@ type TopicState = {
 			origin?: number;
 			/** Its transaction log, and that log's position just before its transaction: what the log's cursor holds at. */
 			log?: string;
-			before?: number;
+			before?: LogPosition;
 		}
 	>;
 	received?: Map<string, DeliveryIdentity>;
@@ -2266,7 +2277,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 			!(subscription.consumer instanceof Delivery || isPullable(subscription))
 		)
 			return;
-		const positions: Map<string, number> | undefined = subscription.logCursors();
+		const positions: Map<string, LogPosition> | undefined = subscription.logCursors();
 		if (!positions) return null;
 		const thisNode = getThisNodeName();
 		const logs = new Map<string, LogCursor>();
@@ -2276,7 +2287,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		let lowest = Infinity;
 		let unplaced = false;
 		const queued = new Set<string>();
-		const hold = (key: number, log: string | undefined, before: number | undefined, sent: boolean) => {
+		const hold = (key: number, log: string | undefined, before: LogPosition | undefined, sent: boolean) => {
 			if (key < lowest) lowest = key;
 			const origin = log === 'local' ? thisNode : log;
 			const position = origin === undefined ? undefined : logs.get(origin);
@@ -2287,7 +2298,6 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 			if (!held.has(origin!)) {
 				held.add(origin!);
 				position.cursor = before;
-				position.held = true;
 			}
 			if (!sent && !queued.has(origin!)) {
 				queued.add(origin!);
@@ -2445,19 +2455,20 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 				}
 				if (shared?.generation === state.cursorGeneration) {
 					// every log it differs in is written out whole, so it takes nothing else from the shared vector
-					const held: SavedCursor[] = [];
-					for (const [origin, position] of state.cursors) {
-						const through = shared.logs.get(origin);
-						if (position.held) held.push([origin, position.cursor, position.readThrough, 1]);
-						else if (position.cursor !== through?.readThrough || position.readThrough !== through.readThrough)
-							held.push([origin, position.cursor, position.readThrough]);
+					const own: SavedCursor[] = [];
+					for (const [origin, { cursor, readThrough }] of state.cursors) {
+						const through = shared.logs.get(origin)?.readThrough;
+						if (!through || comparePositions(cursor, through) !== 0 || comparePositions(readThrough, through) !== 0)
+							own.push([origin, savePosition(cursor), savePosition(readThrough)]);
 					}
-					for (const origin of shared.logs.keys()) if (!state.cursors.has(origin)) held.push([origin, 0, 0]);
-					saved.cursors = held;
+					// a log the topic has no position in is one it reads from the start
+					const start = savePosition(LOG_START);
+					for (const origin of shared.logs.keys()) if (!state.cursors.has(origin)) own.push([origin, start, start]);
+					saved.cursors = own;
 				} else {
 					const logs: SavedCursor[] = [];
-					for (const [origin, { cursor, readThrough, held }] of state.cursors)
-						logs.push(held ? [origin, cursor, readThrough, 1] : [origin, cursor, readThrough]);
+					for (const [origin, { cursor, readThrough }] of state.cursors)
+						logs.push([origin, savePosition(cursor), savePosition(readThrough)]);
 					saved.cursors = { generation: state.cursorGeneration, logs };
 				}
 			}
@@ -2491,7 +2502,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 			const cursors: SharedCursors = (record.cursors = {});
 			for (const [database, { generation, logs }] of sharedCursors) {
 				cursors[database] = { generation, logs: [] };
-				for (const [origin, { readThrough }] of logs) cursors[database].logs.push([origin, readThrough]);
+				for (const [origin, { readThrough }] of logs) cursors[database].logs.push([origin, savePosition(readThrough)]);
 			}
 		}
 		const awaitingRelease = [];

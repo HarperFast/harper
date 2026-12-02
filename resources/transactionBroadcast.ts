@@ -5,6 +5,7 @@ import { IterableEventQueue, CLOSES_WHEN_ENDED } from './IterableEventQueue.ts';
 import { ORIGIN_FLOOR_TICK_MS, localStartBound, threadStartBound } from './originClosedFloor.ts';
 import {
 	LOG_CURSORS,
+	type LogPosition,
 	captureCertifiedFloors,
 	positionBefore,
 	readOriginStateEpoch,
@@ -167,11 +168,8 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 		const dbisDb = table.dbisDB ?? table.constructor?.dbisDB;
 		if (dbisDb && !databaseSubscriptions.sameThread && !databaseSubscriptions.originFloorTimer)
 			startOriginTracking(databaseSubscriptions, dbisDb);
-		if (
-			options[LOG_CURSORS] !== undefined &&
-			!databaseSubscriptions.sameThread &&
-			trackLogPositions(databaseSubscriptions, table.auditStore.subscriptionLogRange)
-		) {
+		if (options[LOG_CURSORS] !== undefined && !databaseSubscriptions.sameThread) {
+			trackLogPositions(databaseSubscriptions, table.auditStore.subscriptionLogRange);
 			databaseSubscriptions.cursorConsumers = (databaseSubscriptions.cursorConsumers || 0) + 1;
 			subscription.keepsCursors = true;
 		}
@@ -186,22 +184,13 @@ const POSITION_TRACKING_LINGER_MS = 60_000;
  * Turns on the broadcast range's per-log positions for subscriptions that keep cursors. The range is replaced
  * whenever the database's last subscription of any kind ends, and a new one starts untracked.
  */
-function trackLogPositions(databaseSubscriptions: any, range: any): boolean {
+function trackLogPositions(databaseSubscriptions: any, range: any) {
 	clearTimeout(databaseSubscriptions.positionLinger);
 	databaseSubscriptions.positionLinger = undefined;
-	if (databaseSubscriptions.trackedRange === range) return true;
-	// the subscription is registered either way, and resumes from its scalar position alone
-	if (databaseSubscriptions.positionsFailedAt > Date.now() - POSITION_TRACKING_LINGER_MS) return false;
-	try {
-		range.trackPositions(true);
-	} catch (error) {
-		databaseSubscriptions.positionsFailedAt = Date.now();
-		warn('Could not find the positions of the transaction logs, so subscriptions keep none', error);
-		return false;
-	}
+	if (databaseSubscriptions.trackedRange === range) return;
+	range.trackPositions(true);
 	databaseSubscriptions.trackedRange = range;
 	databaseSubscriptions.logPositions = undefined;
-	return true;
 }
 
 function releaseLogPositions(databaseSubscriptions: any) {
@@ -217,11 +206,11 @@ function releaseLogPositions(databaseSubscriptions: any) {
 }
 
 /**
- * By transaction-log name, the key of the last complete transaction the broadcast has dispatched from that log to
- * every subscriber registered at the time (0: none, and the log is read from its start). Undefined while a pass is
- * dispatching, and once a failed read has stopped progress.
+ * By transaction-log name, the position just after the last transaction the broadcast has dispatched whole from that
+ * log to every subscriber registered at the time. Undefined while a pass is dispatching, and once a failed read has
+ * stopped progress.
  */
-export function logPositions(subscription: any): Map<string, number> | undefined {
+export function logPositions(subscription: any): Map<string, LogPosition> | undefined {
 	const subscriptions = subscription.subscriptions?.tables?.envs;
 	if (!subscription.keepsCursors || !subscriptions || subscriptions.dispatching) return;
 	const range = subscriptions.auditStore?.subscriptionLogRange;
@@ -233,14 +222,14 @@ export function logPositions(subscription: any): Map<string, number> | undefined
 }
 
 let dispatchedLog: string | undefined;
-let dispatchedKeyBefore: number | undefined;
+let dispatchedBefore: LogPosition | undefined;
 /** The transaction log the entry being dispatched came from, when the broadcast tracks log positions. */
 export function dispatchingLog(): string | undefined {
 	return dispatchedLog;
 }
 /** That log's position just before the transaction of the entry being dispatched. */
-export function dispatchingKeyBefore(): number | undefined {
-	return dispatchedKeyBefore;
+export function dispatchingPositionBefore(): LogPosition | undefined {
+	return dispatchedBefore;
 }
 
 /**
@@ -641,8 +630,8 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 	if (freshPass) subscriptions.passCapture = subscriptions.capturedFloors;
 	// a listener can subscribe to another database, whose pass then runs inside this one's fan-out
 	const outerLog = dispatchedLog;
-	const outerKeyBefore = dispatchedKeyBefore;
-	dispatchedLog = dispatchedKeyBefore = undefined;
+	const outerBefore = dispatchedBefore;
+	dispatchedLog = dispatchedBefore = undefined;
 	subscriptions.dispatching = true;
 	subscriptions.passYielded = false;
 	try {
@@ -686,7 +675,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 			// read per entry: a listener can register the first subscription that keeps cursors during the pass
 			if (subscriptions.trackedRange === auditLogIterable) {
 				dispatchedLog = auditLogIterable.lastLogName();
-				dispatchedKeyBefore = auditLogIterable.lastKeyBefore();
+				dispatchedBefore = auditLogIterable.lastPositionBefore();
 			}
 			if (trackProgress && timestamp !== progressKey) {
 				// a transaction's records share its key and are appended together, so a new key completes the last one
@@ -850,7 +839,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 		subscriptions.dispatching = false;
 		subscriptions.logPositions = undefined;
 		dispatchedLog = outerLog;
-		dispatchedKeyBefore = outerKeyBefore;
+		dispatchedBefore = outerBefore;
 		// If we yielded, the continuation owns notifyScheduled; otherwise (drain or any throw) we
 		// must clear it here so a stuck flag doesn't permanently silence future commits.
 		if (allowYield && !yielded) subscriptions.notifyScheduled = false;
