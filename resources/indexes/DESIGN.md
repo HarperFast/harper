@@ -468,7 +468,7 @@ removal, and destroying an index uses the wrapper's retirement protocol.
 The binding remains unloaded until a full-text declaration is activated. Harper exact-pins the
 Fulltext package, documents it in `dependencies.md`, and loads its native prebuild in dedicated
 Linux, macOS, and Windows CI jobs. A missing or incompatible binding is an activation error; Harper
-does not silently omit the declared index.
+does not silently omit the declared index. Query shape adds no compatibility gate: scoring and ordinary searches share coverage and bounded reader acquisition.
 
 ### Full-text query plane
 

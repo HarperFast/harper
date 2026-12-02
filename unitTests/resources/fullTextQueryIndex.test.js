@@ -167,8 +167,6 @@ function simpleQueryIndex({
 	onSearch,
 	onBinding,
 	bindingReady,
-	capabilityLoadingTimeoutMilliseconds,
-	queryApiVersion,
 	entryForKey,
 	estimatedRecordCount = 20,
 	isEntryCurrent,
@@ -202,13 +200,11 @@ function simpleQueryIndex({
 		storeName,
 		sourceGeneration,
 		limits: {},
-		capabilityLoadingTimeoutMilliseconds,
 		binding: {
 			async runtimeInfo() {
 				onBinding?.();
 				if (bindingReady) await bindingReady;
 				return {
-					queryApiVersion,
 					queryClassIsolationMinimumSearchThreads: 1,
 					limits: queryLimits({ maxSearchWindow, maxTraceRecords: 10 }),
 				};
@@ -269,7 +265,15 @@ function readyQueryIndex(auditStore, readinessId, storeName) {
 
 function gatedReaderIndex(auditStore, readinessId) {
 	publishDerivedIndexReadiness(auditStore, readinessId, 'ready');
-	const state = { opens: 0, reloads: 0, searches: 0, openGate: undefined, reloadGate: undefined, coverageWaits: [] };
+	const state = {
+		opens: 0,
+		closes: 0,
+		reloads: 0,
+		searches: 0,
+		openGate: undefined,
+		reloadGate: undefined,
+		coverageWaits: [],
+	};
 	const index = new FullTextQueryIndex({
 		Table: {
 			tableId: 1,
@@ -304,7 +308,10 @@ function gatedReaderIndex(auditStore, readinessId) {
 						state.reloads++;
 						await state.reloadGate?.promise;
 					},
-					async close() {},
+					async close() {
+						state.closes++;
+						return state.onClose?.(state.closes);
+					},
 				});
 			},
 		},
@@ -384,17 +391,32 @@ describe('FullTextQueryIndex', () => {
 			onOpen: () => opens++,
 		});
 		try {
-			for (const waitForIndexMilliseconds of [0, 30000])
-				for (const minResults of [0, 1])
-					await assert.rejects(
-						async () =>
-							index.search(
-								{ comparator: 'matches_fuzzy', value: 'catalog', fuzzyDistance: 2, waitForIndexMilliseconds },
-								{},
-								{ minResults }
-							),
-						(error) => error.statusCode === 400 && /maxFuzzyDistance/.test(error.message)
-					);
+			const fuzzy = { text: 'catalog', mode: 'fuzzy', fuzzyDistance: 2 };
+			const leaf = { text: 'catalog', mode: 'any' };
+			for (const fullTextQuery of [
+				undefined,
+				{ operator: 'boost', boost: 2, clause: fuzzy },
+				{ operator: 'optional', required: fuzzy, optional: [leaf] },
+				{ operator: 'optional', required: leaf, optional: [{ operator: 'boost', boost: 2, clause: fuzzy }] },
+				{ operator: 'and', clauses: [leaf, { operator: 'not', clause: fuzzy }] },
+			])
+				for (const waitForIndexMilliseconds of [0, 30000])
+					for (const minResults of [0, 1])
+						await assert.rejects(
+							async () =>
+								index.search(
+									{
+										comparator: 'matches_fuzzy',
+										value: 'catalog',
+										fuzzyDistance: 2,
+										waitForIndexMilliseconds,
+										fullTextQuery,
+									},
+									{},
+									{ minResults }
+								),
+							(error) => error.statusCode === 400 && /maxFuzzyDistance/.test(error.message)
+						);
 			assert.strictEqual(opens, 0);
 		} finally {
 			await index.close();
@@ -1492,94 +1514,348 @@ describe('FullTextQueryIndex', () => {
 		await index.close();
 	});
 
-	for (const queryApiVersion of [7, 8])
-		it(`prioritizes scoring capability over unknown strict coverage on query API ${queryApiVersion}`, async () => {
+	for (const scoring of [false, true])
+		for (const minResults of [0, 1])
+			for (const maxIndexLagMilliseconds of [0, 5000])
+				it(`preserves pre-abort before coverage or initialization (scoring ${scoring}, results ${minResults}, lag ${maxIndexLagMilliseconds})`, async () => {
+					const auditStore = sharedStore();
+					const readinessId = `pre-abort-${scoring}-${minResults}-${maxIndexLagMilliseconds}`;
+					publishDerivedIndexReadiness(auditStore, readinessId, 'ready');
+					let bindings = 0;
+					let opens = 0;
+					const { index } = simpleQueryIndex({
+						auditStore,
+						readinessId,
+						payload: publicationPayload(),
+						hits: () => [],
+						onBinding: () => bindings++,
+						onOpen: () => opens++,
+					});
+					attachCurrentCoverage(index, auditStore, readinessId);
+					const controller = new AbortController();
+					const reason = new Error('already cancelled');
+					controller.abort(reason);
+					try {
+						await assert.rejects(
+							index.search(
+								{
+									attribute: readinessId,
+									comparator: 'matches',
+									value: 'shoe',
+									maxIndexLagMilliseconds,
+									...(scoring
+										? { fullTextQuery: { operator: 'boost', boost: 2, clause: { text: 'shoe', mode: 'any' } } }
+										: null),
+								},
+								{ signal: controller.signal },
+								{ minResults }
+							),
+							(error) => error === reason
+						);
+						assert.strictEqual(bindings, 0);
+						assert.strictEqual(opens, 0);
+					} finally {
+						await index.close();
+					}
+				});
+
+	for (const minResults of [0, 1])
+		it(`reports close after source wait without awaiting an absent host (results ${minResults})`, async () => {
 			const auditStore = sharedStore();
-			const readinessId = `strict-scoring-capability-${queryApiVersion}`;
+			const readinessId = `closed-source-absent-host-${minResults}`;
 			publishDerivedIndexReadiness(auditStore, readinessId, 'ready');
-			let opens = 0;
-			let searches = 0;
+			let bindings = 0;
 			const { index } = simpleQueryIndex({
 				auditStore,
 				readinessId,
 				payload: publicationPayload(),
 				hits: () => [],
-				onOpen: () => opens++,
-				onSearch: () => searches++,
-				queryApiVersion,
+				onBinding: () => bindings++,
 			});
+			const sourceReady = Promise.withResolvers();
+			let result;
+			const pending = index
+				.search(
+					{
+						attribute: readinessId,
+						comparator: 'matches',
+						value: 'shoe',
+						waitForIndexMilliseconds: 5000,
+						fullTextQuery: { operator: 'boost', boost: 2, clause: { text: 'shoe', mode: 'any' } },
+					},
+					{ indexSearchStart: sourceReady.promise },
+					{ minResults }
+				)
+				.then(
+					(value) => {
+						result = { value };
+					},
+					(error) => {
+						result = { error };
+					}
+				);
 			try {
-				for (let attempt = 0; attempt < 2; attempt++)
-					await assert.rejects(
-						index.search(
-							{
-								attribute: readinessId,
-								comparator: 'matches',
-								value: 'shoe',
-								maxIndexLagMilliseconds: 0,
-								waitForIndexMilliseconds: 0,
-								fullTextQuery: { operator: 'boost', boost: 2, clause: { text: 'shoe', mode: 'any' } },
-							},
-							{}
-						),
-						(error) => error.statusCode === 503 && (queryApiVersion !== 7 || /query API 8/.test(error.message))
-					);
-				if (queryApiVersion === 7) assert.strictEqual(opens, 0);
-				else await waitFor(() => opens > 0);
-				assert.strictEqual(searches, 0);
+				await index.close();
+				sourceReady.resolve();
+				await new Promise((resolve) => setImmediate(resolve));
+				assert(result, 'close must be reported before waiting for the host');
+				assert.strictEqual(result.error?.statusCode, 503);
+				assert.match(result.error.message, /closed/);
+				assert.strictEqual(bindings, 0);
 			} finally {
+				sourceReady.resolve();
+				index.attachDerivedHost({
+					readiness: () => ({ state: 'ready' }),
+					requestRebuild: () => true,
+					waitForCoverage: async () => {},
+				});
+				await pending;
 				await index.close();
 			}
 		});
 
-	it('waits for cold scoring capability loading whatever the index-wait budget', async () => {
-		const scoringQuery = { operator: 'boost', boost: 2, clause: { text: 'shoe', mode: 'any' } };
-		for (const [step, waitForIndexMilliseconds] of [
-			['explicit zero wait', 0],
-			['omitted wait', undefined],
-			['short positive wait', 5],
-		]) {
+	it('bounds cold scoring reader acquisition at the real shared deadline and observes its late failure', async function () {
+		this.timeout(40000);
+		const auditStore = sharedStore();
+		const readinessId = 'cold-scoring-reader-deadline';
+		publishDerivedIndexReadiness(auditStore, readinessId, 'ready');
+		const bindingReady = Promise.withResolvers();
+		let bindingStarted = false;
+		let opens = 0;
+		const { index } = simpleQueryIndex({
+			auditStore,
+			readinessId,
+			payload: publicationPayload(),
+			hits: () => [],
+			bindingReady: bindingReady.promise,
+			onBinding: () => {
+				bindingStarted = true;
+			},
+			onOpen: () => opens++,
+		});
+		attachCurrentCoverage(index, auditStore, readinessId);
+		const controller = new AbortController();
+		const bindingFailure = new Error('late binding rejection after reader deadline');
+		const unhandled = [];
+		const onUnhandled = (error) => {
+			if (error === bindingFailure) unhandled.push(error);
+		};
+		process.on('unhandledRejection', onUnhandled);
+		try {
+			await assert.rejects(
+				index.search(
+					{
+						attribute: readinessId,
+						comparator: 'matches',
+						value: 'shoe',
+						waitForIndexMilliseconds: 0,
+						fullTextQuery: { operator: 'boost', boost: 2, clause: { text: 'shoe', mode: 'any' } },
+					},
+					{ signal: controller.signal },
+					{ minResults: 1 }
+				),
+				(error) =>
+					error.statusCode === 503 &&
+					error.message === 'Full-text reader acquisition timed out' &&
+					error.code === undefined
+			);
+			assert.strictEqual(bindingStarted, true);
+			assert.strictEqual(opens, 0);
+			assert.strictEqual(getEventListeners(controller.signal, 'abort').length, 0);
+			bindingReady.reject(bindingFailure);
+			await index.close();
+			await new Promise((resolve) => setImmediate(resolve));
+			assert.deepStrictEqual(unhandled, []);
+		} finally {
+			bindingReady.resolve();
+			await index.close();
+			process.removeListener('unhandledRejection', onUnhandled);
+		}
+	});
+
+	it('closes a native reader returned after close without searching it', async () => {
+		const auditStore = sharedStore();
+		const readinessId = 'scoring-close-during-native-open';
+		const { index, state } = gatedReaderIndex(auditStore, readinessId);
+		state.openGate = Promise.withResolvers();
+		const pending = index.search(
+			{
+				attribute: readinessId,
+				comparator: 'matches',
+				value: 'shoe',
+				fullTextQuery: { operator: 'boost', boost: 2, clause: { text: 'shoe', mode: 'any' } },
+			},
+			{},
+			{ minResults: 1 }
+		);
+		const rejected = assert.rejects(pending, (error) => error.statusCode === 503 && /closed/.test(error.message));
+		try {
+			await waitFor(() => state.opens === 1);
+			const closing = index.close();
+			state.openGate.resolve();
+			await Promise.all([closing, rejected]);
+			assert.strictEqual(state.closes, 1);
+			assert.strictEqual(state.searches, 0);
+		} finally {
+			state.openGate.resolve();
+			await index.close();
+		}
+	});
+
+	for (const cleanup of ['reject-once', 'cleanup-error'])
+		it(`tracks cleanup of a late native reader (${cleanup})`, async () => {
 			const auditStore = sharedStore();
-			const readinessId = `cold-scoring-wait-${waitForIndexMilliseconds ?? 'omitted'}`;
+			const readinessId = `late-native-reader-${cleanup}`;
+			const { index, state } = gatedReaderIndex(auditStore, readinessId);
+			const cleanupError = new Error(`late-native-reader-cleanup-${cleanup}-${process.pid}`);
+			state.onClose = (attempt) => {
+				if (cleanup === 'reject-once' && attempt === 1) throw cleanupError;
+				if (cleanup === 'cleanup-error') return { cleanupError };
+			};
+			state.openGate = Promise.withResolvers();
+			const pending = index.search(
+				{
+					attribute: readinessId,
+					comparator: 'matches',
+					value: 'shoe',
+					fullTextQuery: { operator: 'boost', boost: 2, clause: { text: 'shoe', mode: 'any' } },
+				},
+				{},
+				{ minResults: 1 }
+			);
+			const rejected = assert.rejects(pending, (error) => error.statusCode === 503 && /closed/.test(error.message));
+			try {
+				await waitFor(() => state.opens === 1);
+				const closing = index.close();
+				state.openGate.resolve();
+				await Promise.all([closing, rejected]);
+				assert.strictEqual(state.closes, 1);
+				assert.strictEqual(state.searches, 0);
+				await index.close();
+				assert.strictEqual(state.closes, cleanup === 'reject-once' ? 2 : 1);
+				const fs = require('node:fs');
+				const { getLogFilePath } = require('#src/utility/logging/harper_logger');
+				await waitFor(() => fs.readFileSync(getLogFilePath(), 'utf8').includes(cleanupError.message));
+			} finally {
+				state.openGate.resolve();
+				await index.close();
+			}
+		});
+
+	for (const scoring of [false, true])
+		it(`reports unknown strict coverage before cold binding settles (scoring ${scoring})`, async () => {
+			const auditStore = sharedStore();
+			const readinessId = `cold-coverage-${scoring}`;
 			publishDerivedIndexReadiness(auditStore, readinessId, 'ready');
 			const bindingReady = Promise.withResolvers();
-			const coverageWaits = [];
+			let searches = 0;
+			let opens = 0;
+			let bindingStarted = false;
+			const { index } = simpleQueryIndex({
+				auditStore,
+				readinessId,
+				payload: publicationPayload(),
+				hits: () => [],
+				bindingReady: bindingReady.promise,
+				onSearch: () => searches++,
+				onOpen: () => opens++,
+				onBinding: () => {
+					bindingStarted = true;
+				},
+			});
+			attachCurrentCoverage(index, auditStore, readinessId);
+			let result;
+			const pending = index
+				.search(
+					{
+						attribute: readinessId,
+						comparator: 'matches',
+						value: 'shoe',
+						maxIndexLagMilliseconds: 0,
+						...(scoring
+							? { fullTextQuery: { operator: 'boost', boost: 2, clause: { text: 'shoe', mode: 'any' } } }
+							: null),
+					},
+					{}
+				)
+				.then(
+					(value) => {
+						result = { value };
+					},
+					(error) => {
+						result = { error };
+					}
+				);
+			try {
+				await new Promise((resolve) => setImmediate(resolve));
+				assert(result, 'coverage failure must not wait for native binding initialization');
+				assert.strictEqual(result.error?.name, 'DerivedIndexLagError');
+				assert.strictEqual(result.error.statusCode, 503);
+				assert.strictEqual(searches, 0);
+				assert.strictEqual(bindingStarted, true, 'the refused query starts a background reader refresh');
+				bindingReady.resolve();
+				await waitFor(() => opens === 1);
+				await new Promise((resolve) => setImmediate(resolve));
+				assert.deepStrictEqual(
+					await index.search(
+						{
+							attribute: readinessId,
+							comparator: 'matches',
+							value: 'shoe',
+							maxIndexLagMilliseconds: 0,
+							...(scoring
+								? { fullTextQuery: { operator: 'boost', boost: 2, clause: { text: 'shoe', mode: 'any' } } }
+								: null),
+						},
+						{},
+						{ minResults: 1 }
+					),
+					[]
+				);
+				assert.strictEqual(searches, 1);
+			} finally {
+				bindingReady.resolve();
+				await pending;
+				await index.close();
+			}
+		});
+
+	it('loads a cold scoring reader independently of the index-wait budget', async () => {
+		for (const waitForIndexMilliseconds of [0, undefined, 5]) {
+			const auditStore = sharedStore();
+			const readinessId = `cold-scoring-reader-${waitForIndexMilliseconds ?? 'omitted'}`;
+			publishDerivedIndexReadiness(auditStore, readinessId, 'ready');
+			const bindingReady = Promise.withResolvers();
+			let bindingStarted = false;
 			const { index } = simpleQueryIndex({
 				auditStore,
 				readinessId,
 				payload: publicationPayload(),
 				hits: () => [{ id: nativeId(1, 'one'), version: '1', score: 1 }],
 				bindingReady: bindingReady.promise,
-				queryApiVersion: 8,
-			});
-			auditStore.setCoverage(readinessId, 99_000_000n);
-			index.attachDerivedHost({
-				readiness: () => ({ state: 'ready' }),
-				requestRebuild: () => true,
-				waitForCoverage: async (_started, timeout) => {
-					coverageWaits.push(timeout);
+				onBinding: () => {
+					bindingStarted = true;
 				},
 			});
+			attachCurrentCoverage(index, auditStore, readinessId);
 			try {
 				const pending = index.search(
 					{
 						attribute: readinessId,
 						comparator: 'matches',
 						value: 'shoe',
-						fullTextQuery: scoringQuery,
-						...(waitForIndexMilliseconds !== undefined ? { waitForIndexMilliseconds } : null),
+						waitForIndexMilliseconds,
+						fullTextQuery: { operator: 'boost', boost: 2, clause: { text: 'shoe', mode: 'any' } },
 					},
-					{ indexSearchStart: Promise.resolve() },
+					{},
 					{ minResults: 1 }
 				);
+				await waitFor(() => bindingStarted);
 				await releaseAfterElapsed(bindingReady);
-				assert.strictEqual((await pending).length, 1, step);
-				if (waitForIndexMilliseconds === 5) {
-					assert.strictEqual(coverageWaits.length, 1, step);
-					assert(coverageWaits[0] > 0 && coverageWaits[0] <= 5, 'coverage wait starts after capability loading');
-				} else {
-					assert.deepStrictEqual(coverageWaits, [], step);
-				}
+				assert.deepStrictEqual(
+					(await pending).map(({ key }) => key),
+					['one']
+				);
 			} finally {
 				bindingReady.resolve();
 				await index.close();
@@ -1587,201 +1863,289 @@ describe('FullTextQueryIndex', () => {
 		}
 	});
 
-	for (const waitForIndexMilliseconds of [0, 25])
-		for (const minResults of [0, 1])
-			it(`bounds cold scoring capability loading (wait ${waitForIndexMilliseconds}, results ${minResults})`, async () => {
-				const auditStore = sharedStore();
-				const readinessId = `cold-scoring-timeout-${waitForIndexMilliseconds}-${minResults}`;
-				publishDerivedIndexReadiness(auditStore, readinessId, 'ready');
-				const bindingReady = Promise.withResolvers();
-				let opens = 0;
-				const { index } = simpleQueryIndex({
-					auditStore,
-					readinessId,
-					payload: publicationPayload(),
-					hits: () => [],
-					onOpen: () => opens++,
-					bindingReady: bindingReady.promise,
-					capabilityLoadingTimeoutMilliseconds: 15,
-					queryApiVersion: 8,
-				});
-				attachCurrentCoverage(index, auditStore, readinessId);
-				const condition = {
-					attribute: readinessId,
-					comparator: 'matches',
-					value: 'shoe',
-					fullTextQuery: { operator: 'boost', boost: 2, clause: { text: 'shoe', mode: 'any' } },
-					waitForIndexMilliseconds,
-				};
-				const signal = minResults ? new AbortController().signal : undefined;
-				let watchdog;
-				try {
-					await assert.rejects(
-						Promise.race([
-							index.search(condition, { signal }, { minResults }),
-							new Promise((_, reject) => {
-								watchdog = setTimeout(() => reject(new Error('cold binding remained unbounded')), 1000);
-							}),
-						]),
-						(error) =>
-							error.statusCode === 503 &&
-							error.code === 'FULL_TEXT_INITIALIZATION_TIMEOUT' &&
-							error.retryable === true &&
-							error.message === 'Full-text capability loading timed out'
-					);
-					if (signal) assert.strictEqual(getEventListeners(signal, 'abort').length, 0);
-					assert.strictEqual(opens, 0);
-					bindingReady.resolve();
-					await index.search(condition, {}, { minResults: 0 });
-					assert.strictEqual(opens, 0);
-					assert.deepStrictEqual(
-						await index.search({ ...condition, waitForIndexMilliseconds: 5000 }, {}, { minResults: 1 }),
-						[]
-					);
-					assert.strictEqual(opens, 1);
-				} finally {
-					clearTimeout(watchdog);
-					bindingReady.resolve();
-					await index.close();
-				}
-			});
-
-	for (const waitForIndexMilliseconds of [0, 5000])
-		it(`rejects zero-result scoring after close during capability loading (wait ${waitForIndexMilliseconds})`, async () => {
+	for (const waitForIndexMilliseconds of [0, 5000]) {
+		it(`does not initialize a reader for zero-result scoring (wait ${waitForIndexMilliseconds})`, async () => {
 			const auditStore = sharedStore();
-			const readinessId = `cold-scoring-close-${waitForIndexMilliseconds}`;
+			const readinessId = `zero-scoring-reader-${waitForIndexMilliseconds}`;
 			publishDerivedIndexReadiness(auditStore, readinessId, 'ready');
-			const bindingReady = Promise.withResolvers();
+			let bindings = 0;
 			let opens = 0;
-			let bindingStarted = false;
 			const { index } = simpleQueryIndex({
 				auditStore,
 				readinessId,
 				payload: publicationPayload(),
 				hits: () => [],
+				onBinding: () => bindings++,
 				onOpen: () => opens++,
-				onBinding: () => (bindingStarted = true),
-				bindingReady: bindingReady.promise,
-				queryApiVersion: 8,
 			});
 			attachCurrentCoverage(index, auditStore, readinessId);
-			const pending = index.search(
-				{
-					attribute: readinessId,
-					comparator: 'matches',
-					value: 'shoe',
-					fullTextQuery: { operator: 'boost', boost: 2, clause: { text: 'shoe', mode: 'any' } },
-					waitForIndexMilliseconds,
-				},
-				{},
-				{ minResults: 0 }
-			);
+			const query = {
+				attribute: readinessId,
+				comparator: 'matches',
+				value: 'shoe',
+				waitForIndexMilliseconds,
+				fullTextQuery: { operator: 'boost', boost: 2, clause: { text: 'shoe', mode: 'any' } },
+			};
 			try {
-				await waitFor(() => bindingStarted);
-				await index.close();
-				bindingReady.resolve();
-				await assert.rejects(pending, (error) => error.statusCode === 503 && /closed/.test(error.message));
+				assert.deepStrictEqual(await index.search(query, {}, { minResults: 0 }), []);
+				assert.strictEqual(bindings, 0);
 				assert.strictEqual(opens, 0);
+				await index.close();
+				await assert.rejects(
+					index.search(query, {}, { minResults: 0 }),
+					(error) => error.statusCode === 503 && /closed/.test(error.message)
+				);
 			} finally {
-				bindingReady.resolve();
 				await index.close();
 			}
 		});
 
-	for (const waitForIndexMilliseconds of [0, 5000])
-		it(`does not open a reader after cancellation during cold scoring capability loading (wait ${waitForIndexMilliseconds})`, async () => {
+		it(`reuses a cold reader after scoring cancellation without executing the cancelled query (wait ${waitForIndexMilliseconds})`, async function () {
+			this.timeout(2000);
 			const auditStore = sharedStore();
 			const readinessId = `cold-scoring-abort-${waitForIndexMilliseconds}`;
 			publishDerivedIndexReadiness(auditStore, readinessId, 'ready');
 			const bindingReady = Promise.withResolvers();
 			let opens = 0;
+			let closes = 0;
+			let searches = 0;
 			let bindingStarted = false;
 			const { index } = simpleQueryIndex({
 				auditStore,
 				readinessId,
 				payload: publicationPayload(),
-				hits: () => [],
+				hits: () => [{ id: nativeId(1, 'one'), version: '1', score: 1 }],
 				onOpen: () => opens++,
-				onBinding: () => (bindingStarted = true),
+				onClose: () => closes++,
+				onSearch: () => searches++,
+				onBinding: () => {
+					bindingStarted = true;
+				},
 				bindingReady: bindingReady.promise,
-				queryApiVersion: 8,
 			});
 			attachCurrentCoverage(index, auditStore, readinessId);
 			const controller = new AbortController();
 			const reason = new Error('cancel cold scoring');
+			const query = {
+				attribute: readinessId,
+				comparator: 'matches',
+				value: 'shoe',
+				waitForIndexMilliseconds,
+				fullTextQuery: { operator: 'boost', boost: 2, clause: { text: 'shoe', mode: 'any' } },
+			};
+			try {
+				const pending = index.search(query, { signal: controller.signal }, { minResults: 1 });
+				await waitFor(() => bindingStarted);
+				controller.abort(reason);
+				await assert.rejects(pending, (error) => error === reason);
+				assert.strictEqual(getEventListeners(controller.signal, 'abort').length, 0);
+				assert.strictEqual(opens, 0);
+				assert.strictEqual(searches, 0);
+				bindingReady.resolve();
+				assert.strictEqual((await index.search(query, {}, { minResults: 1 })).length, 1);
+				assert.strictEqual(opens, 1);
+				assert.strictEqual(searches, 1);
+			} finally {
+				bindingReady.resolve();
+				await index.close();
+			}
+			assert.strictEqual(closes, 1);
+		});
+
+		it(`does not open a reader when closed during scoring initialization (wait ${waitForIndexMilliseconds})`, async () => {
+			const auditStore = sharedStore();
+			const readinessId = `cold-scoring-close-${waitForIndexMilliseconds}`;
+			publishDerivedIndexReadiness(auditStore, readinessId, 'ready');
+			const bindingReady = Promise.withResolvers();
+			let bindingStarted = false;
+			let opens = 0;
+			let closes = 0;
+			let searches = 0;
+			const { index } = simpleQueryIndex({
+				auditStore,
+				readinessId,
+				payload: publicationPayload(),
+				hits: () => [],
+				onBinding: () => {
+					bindingStarted = true;
+				},
+				bindingReady: bindingReady.promise,
+				onOpen: () => opens++,
+				onClose: () => closes++,
+				onSearch: () => searches++,
+			});
+			attachCurrentCoverage(index, auditStore, readinessId);
 			try {
 				const pending = index.search(
 					{
 						attribute: readinessId,
 						comparator: 'matches',
 						value: 'shoe',
-						fullTextQuery: { operator: 'boost', boost: 2, clause: { text: 'shoe', mode: 'any' } },
 						waitForIndexMilliseconds,
+						fullTextQuery: { operator: 'boost', boost: 2, clause: { text: 'shoe', mode: 'any' } },
 					},
-					{ signal: controller.signal }
+					{},
+					{ minResults: 1 }
 				);
+				const rejected = assert.rejects(pending, (error) => error.statusCode === 503 && /closed/.test(error.message));
 				await waitFor(() => bindingStarted);
-				controller.abort(reason);
-				await Promise.race([
-					assert.rejects(pending, (error) => error === reason),
-					new Promise((_, reject) => setTimeout(() => reject(new Error('abort did not settle pending binding')), 1000)),
-				]);
+				const closing = index.close();
+				bindingReady.resolve();
+				await Promise.all([closing, rejected]);
+				assert.strictEqual(opens, 0);
+				assert.strictEqual(closes, 0);
+				assert.strictEqual(searches, 0);
 			} finally {
 				bindingReady.resolve();
 				await index.close();
 			}
-			assert.strictEqual(opens, 0);
 		});
+	}
 
-	for (const timedOut of [false, true])
-		it(`observes a delayed binding failure after scoring ${timedOut ? 'timeout' : 'abort'}`, async function () {
-			this.timeout(2000);
+	for (const phase of ['binding', 'host']) {
+		it(`preserves explicit null cancellation during cold scoring ${phase} acquisition`, async () => {
 			const auditStore = sharedStore();
-			const readinessId = `settled-scoring-binding-${timedOut}`;
+			const readinessId = `null-cancellation-${phase}`;
 			publishDerivedIndexReadiness(auditStore, readinessId, 'ready');
 			const bindingReady = Promise.withResolvers();
-			let opens = 0;
+			let bindingStarted = false;
+			let searches = 0;
 			const { index } = simpleQueryIndex({
 				auditStore,
 				readinessId,
 				payload: publicationPayload(),
 				hits: () => [],
-				onOpen: () => opens++,
 				bindingReady: bindingReady.promise,
-				capabilityLoadingTimeoutMilliseconds: 15,
-				queryApiVersion: 8,
+				onBinding: () => {
+					bindingStarted = true;
+				},
+				onSearch: () => searches++,
 			});
-			attachCurrentCoverage(index, auditStore, readinessId);
+			if (phase === 'binding') attachCurrentCoverage(index, auditStore, readinessId);
 			const controller = new AbortController();
-			const reason = new Error('already cancelled');
-			if (!timedOut) controller.abort(reason);
-			const unhandled = [];
-			const onUnhandled = (error) => unhandled.push(error);
-			process.on('unhandledRejection', onUnhandled);
 			try {
-				await assert.rejects(
-					index.search(
-						{
-							attribute: readinessId,
-							comparator: 'matches',
-							value: 'shoe',
-							waitForIndexMilliseconds: 25,
-							fullTextQuery: { operator: 'boost', boost: 2, clause: { text: 'shoe', mode: 'any' } },
-						},
-						{ signal: controller.signal }
-					),
-					(error) => (timedOut ? error.code === 'FULL_TEXT_INITIALIZATION_TIMEOUT' : error === reason)
+				const pending = index.search(
+					{
+						attribute: readinessId,
+						comparator: 'matches',
+						value: 'shoe',
+						waitForIndexMilliseconds: 5000,
+						fullTextQuery: { operator: 'boost', boost: 2, clause: { text: 'shoe', mode: 'any' } },
+					},
+					{ signal: controller.signal },
+					{ minResults: 1 }
 				);
-				bindingReady.reject(new Error('delayed capability failure'));
-				await new Promise((resolve) => setImmediate(resolve));
-				assert.deepStrictEqual(unhandled, []);
-				assert.strictEqual(opens, 0);
+				const outcome = pending.then(
+					() => ({ fulfilled: true }),
+					(reason) => ({ reason })
+				);
+				if (phase === 'binding') await waitFor(() => bindingStarted);
+				else await waitFor(() => getEventListeners(controller.signal, 'abort').length > 0);
+				if (phase === 'host') attachCurrentCoverage(index, auditStore, readinessId);
+				controller.abort(null);
+				const closing = phase === 'host' ? index.close() : undefined;
+				assert.deepStrictEqual(await outcome, { reason: null });
+				await closing;
+				assert.strictEqual(searches, 0);
+				assert.strictEqual(getEventListeners(controller.signal, 'abort').length, 0);
 			} finally {
 				bindingReady.resolve();
 				await index.close();
-				process.removeListener('unhandledRejection', onUnhandled);
 			}
 		});
+	}
+
+	it('observes a binding rejection after a scoring request is cancelled', async function () {
+		this.timeout(2000);
+		const auditStore = sharedStore();
+		const readinessId = 'cancelled-scoring-binding-rejection';
+		publishDerivedIndexReadiness(auditStore, readinessId, 'ready');
+		const bindingReady = Promise.withResolvers();
+		let bindingStarted = false;
+		let opens = 0;
+		const { index } = simpleQueryIndex({
+			auditStore,
+			readinessId,
+			payload: publicationPayload(),
+			hits: () => [],
+			bindingReady: bindingReady.promise,
+			onBinding: () => {
+				bindingStarted = true;
+			},
+			onOpen: () => opens++,
+		});
+		attachCurrentCoverage(index, auditStore, readinessId);
+		const controller = new AbortController();
+		const reason = new Error('cancel pending scoring reader');
+		const bindingFailure = new Error('delayed scoring binding failure');
+		const unhandled = [];
+		const onUnhandled = (error) => {
+			if (error === bindingFailure) unhandled.push(error);
+		};
+		process.on('unhandledRejection', onUnhandled);
+		try {
+			const pending = index.search(
+				{
+					attribute: readinessId,
+					comparator: 'matches',
+					value: 'shoe',
+					fullTextQuery: { operator: 'boost', boost: 2, clause: { text: 'shoe', mode: 'any' } },
+				},
+				{ signal: controller.signal },
+				{ minResults: 1 }
+			);
+			await waitFor(() => bindingStarted);
+			controller.abort(reason);
+			await assert.rejects(pending, (error) => error === reason);
+			bindingReady.reject(bindingFailure);
+			await index.close();
+			await new Promise((resolve) => setImmediate(resolve));
+			assert.deepStrictEqual(unhandled, []);
+			assert.strictEqual(opens, 0);
+			assert.strictEqual(getEventListeners(controller.signal, 'abort').length, 0);
+		} finally {
+			bindingReady.resolve();
+			await index.close();
+			process.removeListener('unhandledRejection', onUnhandled);
+		}
+	});
+
+	it('rejects zero-result scoring when closed while waiting for the source transaction', async () => {
+		const auditStore = sharedStore();
+		const readinessId = 'zero-scoring-close-source';
+		publishDerivedIndexReadiness(auditStore, readinessId, 'ready');
+		let bindings = 0;
+		const { index } = simpleQueryIndex({
+			auditStore,
+			readinessId,
+			payload: publicationPayload(),
+			hits: () => [],
+			onBinding: () => bindings++,
+		});
+		attachCurrentCoverage(index, auditStore, readinessId);
+		const sourceReady = Promise.withResolvers();
+		const pending = index.search(
+			{
+				attribute: readinessId,
+				comparator: 'matches',
+				value: 'shoe',
+				waitForIndexMilliseconds: 5000,
+				fullTextQuery: { operator: 'boost', boost: 2, clause: { text: 'shoe', mode: 'any' } },
+			},
+			{ indexSearchStart: sourceReady.promise },
+			{ minResults: 0 }
+		);
+		const rejected = assert.rejects(pending, (error) => error.statusCode === 503 && /closed/.test(error.message));
+		try {
+			await index.close();
+			sourceReady.resolve();
+			await rejected;
+			assert.strictEqual(bindings, 0);
+		} finally {
+			sourceReady.resolve();
+			await index.close();
+		}
+	});
 
 	it('does not open native storage before shared readiness is ready', async () => {
 		const auditStore = sharedStore();

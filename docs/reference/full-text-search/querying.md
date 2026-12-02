@@ -101,7 +101,7 @@ Distance two and fuzzy-prefix are preview features. Qualify the selected fuzzy d
 
 <VersionBadge version="v5.4.0" />
 
-These controls are available in Harper 5.4 with its bundled fulltext wrapper. Earlier 5.4 prerelease builds may not include them. Do not send these keys to builds without query-scoring support: a successful request alone does not prove scoring was applied. Harper validates its bundled wrapper before activating an index and requires native ABI 14, query API 8 and telemetry API 1. An incompatible wrapper prevents index activation; install the compatible wrapper before serving full-text queries.
+These controls are available in Harper 5.4 with its bundled fulltext wrapper. Earlier 5.4 prerelease builds may not include them. Do not send these keys to builds without query-scoring support: a successful request alone does not prove scoring was applied. Harper validates its bundled wrapper before activating an index and requires native ABI 14, query API 8 and telemetry API 1. An incompatible wrapper prevents index activation; install the compatible wrapper before serving full-text queries. For the shared initialization path and changed timeout responses in Harper 5.5, see [freshness controls](#freshness-controls).
 
 Use `should` to reward additional text matches while retaining the parent condition's required matches:
 
@@ -259,7 +259,9 @@ for await (const product of Product.search({
 }
 ```
 
-Cold scoring-capability loading and reader acquisition each have their own 30-second limit, independent of `waitForIndexMilliseconds`. These stages are additional to coverage waiting and native query execution. A capability-loading timeout is retryable and returns HTTP 503 with `code: "FULL_TEXT_INITIALIZATION_TIMEOUT"`. The operations API also includes `retryable: true`; REST clients should use the code. Coverage waiting starts after capability loading finishes. Reader-acquisition timeouts retain a generic 503 without this retry code.
+<VersionBadge type="changed" version="v5.5.0" />
+
+Unknown coverage on a non-waiting query returns a retryable lag error without waiting for native initialization. Reader acquisition, including cold binding loading, has a 30-second limit independent of `waitForIndexMilliseconds`; its timeout returns a generic 503.
 
 All full-text conditions combined into one query must use the same freshness values. Harper returns `400` when combined conditions specify different values.
 
