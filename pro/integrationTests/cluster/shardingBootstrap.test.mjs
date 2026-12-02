@@ -156,6 +156,10 @@ suite('Native sharding bootstrap', { timeout: 600_000 }, (ctx) => {
 					`node ${i} logged one entry ${longest[kind].count} times; a first delivery carrying copies logs at most a few, a re-log loop thousands: ${JSON.stringify(longest[kind])}`
 				);
 			assert.ok(
+				longest.retiredOver <= 1,
+				`node ${i} re-logged ${longest.retiredOver} of the removed origin's patches of node 0's membership more than 3 times; harper#5140 accounts for one: ${JSON.stringify(longest)}`
+			);
+			assert.ok(
 				longest.retired.count <= retiredLimit,
 				`node ${i} logged the removed origin's patch of node 0's membership ${longest.retired.count} times, more than ${retiredLimit} (3 plus one per node start since that origin stopped, harper#5140): ${JSON.stringify(longest.retired)}`
 			);
@@ -229,6 +233,7 @@ export class BootstrapEcho extends Resource {
   const retired = new Set(target.get('retired')?.split(',').filter(Boolean));
   const member = target.get('member');
   const longest = { Rows: { count: 0 }, hdb_nodes: { count: 0 }, retired: { count: 0 } };
+  const retiredOver = new Set();
   for (const Table of [tables.Rows, databases.system.hdb_nodes]) {
    const table = Table === tables.Rows ? 'Rows' : 'hdb_nodes';
    const counts = new Map();
@@ -239,9 +244,10 @@ export class BootstrapEcho extends Resource {
     counts.set(key, count);
     const kind = table === 'hdb_nodes' && retired.has(entry.logName) && entry.type === 'patch' && entry.recordId === member ? 'retired' : table;
     if (count > longest[kind].count) longest[kind] = { count, key, table };
+    if (kind === 'retired' && count > 3) retiredOver.add(key);
    }
   }
-  return longest;
+  return { ...longest, retiredOver: retiredOver.size };
  }
 }
 export class BootstrapLocal extends Resource {
