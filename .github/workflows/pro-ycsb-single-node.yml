@@ -1,13 +1,11 @@
 name: Pro YCSB Single-Node
 
-# Single-node YCSB load test on ubuntu-latest (shared runner), on non-draft PRs and
-# on manual dispatch. It reports its numbers in the job summary only: it keeps no
-# trend history and raises no regression alert. ubuntu-latest lands on hardware
-# that differs by up to ~2.7x in this test with no code change (ycsb-nightly.yml
-# measured the same commit that far apart on consecutive nights), so comparing one
-# run against one stored baseline alerts on unrelated PRs. The trend lives in
-# ycsb-nightly.yml; for a production-realistic comparison use the cluster YCSB
-# (workflow_dispatch on pro-ycsb-cluster-nightly.yml from the branch to compare).
+# No trend history and no regression alert: ubuntu-latest lands on hardware that
+# differs by up to ~2.7x in this test with no code change (ycsb-nightly.yml measured
+# the same commit that far apart on consecutive nights), so comparing one run against
+# one stored baseline alerts on unrelated PRs. The trend lives in ycsb-nightly.yml;
+# for a production-realistic comparison use the cluster YCSB (workflow_dispatch on
+# pro-ycsb-cluster-nightly.yml from the branch to compare).
 
 on:
   pull_request:
@@ -35,17 +33,18 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  # A rerun of an older commit gets its own group, so it can't cancel the current head's run.
+  group: ${{ github.workflow }}-${{ github.run_attempt == 1 && github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
   ycsb-single-node:
     name: Pro YCSB single-node (Node.js v26)
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     # Inputs via env, not ${{ }} shell interpolation, so a free-form dispatch input
-    # can't inject shell commands. Pull requests use 'quick' scale for faster feedback.
+    # can't inject shell commands.
     env:
       SCALE: ${{ github.event_name == 'pull_request' && 'quick' || github.event.inputs.scale || 'standard' }}
       WORKLOADS: ${{ github.event.inputs.workloads || 'C,B,A,F,D,E' }}
@@ -85,13 +84,13 @@ jobs:
       - name: Convert results to benchmark format
         run: node benchmarks/ycsb/to-benchmark-json.mts benchmarks/ycsb/results/ycsb-single-node-latest.json benchmarks/ycsb/bench-out
 
-      # The CPU model tells a reader which hardware tier produced the numbers.
       - name: Write results to the job summary
         run: |
           {
             echo "## Pro YCSB single-node ($SCALE scale)"
             echo
             echo "Runner CPU: $(sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo | head -1), $(nproc) vCPUs"
+            jq -r '[(.load // empty | select(.errors > 0) | "load \(.errors)"), (.workloads[] | select(.errors > 0) | "workload \(.name) \(.errors)")] | select(length > 0) | "\n**Failed requests:** " + join(", ")' benchmarks/ycsb/results/ycsb-single-node-latest.json
             echo
             echo '| Benchmark | Result |'
             echo '| --- | --- |'
