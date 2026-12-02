@@ -588,10 +588,25 @@ export class RocksTransactionLogStore extends EventEmitter {
 							if (options.until) {
 								queryOptions = { ...queryOptions, until: options.until.sourceOf(log) } as any;
 							}
-							const unusable = !savedPosition && options.startPositions?.has(log.name);
-							const iterator = unusable ? openFallback(log) : trackCorruptFrames(log, queryOptions);
-							if (startPosition && options.positionFallback) iterator.gap = false;
-							if (positionsTracked && !unusable) iterator.completed = iterator.source.position;
+							let iterator: TrackedIterator | undefined;
+							if (startPosition) {
+								try {
+									iterator = trackCorruptFrames(log, queryOptions);
+									if (options.positionFallback) iterator.gap = false;
+									if (positionsTracked) iterator.completed = iterator.source.position;
+								} catch (error) {
+									// a position the log refuses outright is no more usable than one in a purged file
+									harperLogger.warn('Could not read a transaction log from a saved position', error, { log: log.name });
+									iterator = undefined;
+								}
+							}
+							// named with no position, or with one the log would not open at
+							if (!iterator && (startPosition || (!savedPosition && options.startPositions?.has(log.name))))
+								iterator = openFallback(log);
+							if (!iterator) {
+								iterator = trackCorruptFrames(log, queryOptions);
+								if (positionsTracked) iterator.completed = iterator.source.position;
+							}
 							iterators.push(iterator);
 							expectedExactStarts.push(expectedExactStart);
 						}
@@ -615,13 +630,14 @@ export class RocksTransactionLogStore extends EventEmitter {
 			let trackLastEntry = attributeCorruption || bounded || positionsTracked;
 			/** Reads by key a log that cannot be read from a saved position. */
 			const openFallback = (log: TransactionLog): TrackedIterator => {
-				const fallback = options.positionFallback!(log.name);
+				const fallback = options.positionFallback?.(log.name);
 				let queryOptions: any = { ...options, start: fallback ?? 0, exclusiveStart: true };
 				if (options.until) queryOptions = { ...queryOptions, until: options.until.sourceOf(log) };
 				const iterator = trackCorruptFrames(log, queryOptions);
 				if (fallback === undefined) {
 					iterator.close();
 					failedIterators.add(iterator);
+					if (!options.positionFallback) failedLogs.add(log.name);
 				} else if (positionsTracked) iterator.completed = iterator.source.position;
 				return iterator;
 			};

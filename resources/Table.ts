@@ -11171,6 +11171,11 @@ export function makeTable(options): TableResourceClass {
 										if (!savedCursors) resumeCheckedThrough = auditRecord.txnLogKey;
 									}
 								}
+								// an entry that failed to decode names no table, so a checked replay cannot rule it out
+								if (checkResume && auditRecord.type === undefined) {
+									checkResume(new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL));
+									return;
+								}
 								let arrivedAfterSave: boolean | undefined;
 								if (savedCursors) {
 									if (!(highestReplayed >= auditRecord.txnLogKey)) highestReplayed = auditRecord.txnLogKey;
@@ -11183,11 +11188,6 @@ export function makeTable(options): TableResourceClass {
 										// sent before the save with a key below every held delivery's: it was taken
 										if (!arrivedAfterSave && auditRecord.txnLogKey <= savedCursors.takenThrough) continue;
 									}
-								}
-								// an entry that failed to decode names no table, so a checked replay cannot rule it out
-								if (checkResume && auditRecord.type === undefined) {
-									checkResume(new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL));
-									return;
 								}
 								if (auditRecord.tableId !== tableId || auditRecord.type === 'evict') continue;
 								if (isLockControlType(auditRecord.type)) continue;
@@ -11275,7 +11275,10 @@ export function makeTable(options): TableResourceClass {
 							}
 							if (savedCursors) handledTxnLogKey = highestReplayed;
 							if (handledTxnLogKey !== undefined) recordCursor(handledTxnLogKey);
-							if (checkResume && !checkResume(unreadableLogRefusal(replayRange))) return;
+							// a log read by key from below the start is complete only while that key is still retained
+							const keyRefusal =
+								readByKey && keyStart! < startTime ? resumeRefusal(auditStore, resumeGeneration, keyStart!) : undefined;
+							if (checkResume && !checkResume(unreadableLogRefusal(replayRange) ?? keyRefusal)) return;
 						} finally {
 							// replay is done, we can start sending real-time messages again
 							state.dropDuringReplay = false;
@@ -13612,8 +13615,8 @@ export function makeTable(options): TableResourceClass {
 		return progress.lateHead < progress.lateSends.length ? progress.lateSends[progress.lateHead + 1] : undefined;
 	}
 	/**
-	 * By transaction-log name, the key of the last complete transaction the subscription has read from the log: an
-	 * exact-start read after it returns what the subscription has not been sent. Undefined when that is not known
+	 * By transaction-log name, the position just after the last transaction the subscription has read whole from the
+	 * log: a read from it returns what the subscription has not been sent. Undefined when that is not known
 	 * now (a resumed replay still running, a pass dispatching, a log that could not be read).
 	 */
 	function subscriptionLogCursors(subscription: any): Map<string, LogPosition> | undefined {
