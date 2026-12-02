@@ -97,7 +97,7 @@ end-to-end, with no `await` between installing the collector and restoring it, s
 can interleave a log line in between. Left here so the grep's full match set stays visible,
 without asking anyone to spend effort converting it.
 
-## Copying a closed database's directory
+## Copying a closed RocksDB database's directory
 
 `closeDatabase()` leaves the directory discoverable: a later catalog rescan, which a schema-change signal
 such as the analytics flush declaring its table runs, reopens it, and the reopened database's compaction
