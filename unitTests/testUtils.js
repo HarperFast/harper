@@ -423,7 +423,7 @@ function openHandlesOn(rootPath) {
  * under the fence `closeDatabase` asks of a copier. The forced rescan fails here if the fence ever stops holding.
  */
 async function copyClosedDatabase(databaseName, rootPath, destination) {
-	assert.notStrictEqual(process.env.HARPER_STORAGE_ENGINE, 'lmdb', 'the handle checks read the RocksDB registry');
+	assert.ok(openHandlesOn(rootPath) > 0, `${databaseName} is open on RocksDB, where the handle checks look`);
 	const lock = acquireRestoreLock(rootPath);
 	try {
 		assert.strictEqual(await closeDatabase(databaseName, { requireClosed: true }), true, `${databaseName} was open`);
