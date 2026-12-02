@@ -86,3 +86,10 @@ structure") match the syntactic shape but not the exposure: both tests are synch
 end-to-end, with no `await` between installing the collector and restoring it, so nothing else
 can interleave a log line in between. Left here so the grep's full match set stays visible,
 without asking anyone to spend effort converting it.
+
+## Copying a closed database's directory
+
+`closeDatabase()` leaves the directory discoverable: a later catalog rescan, which a schema-change signal
+such as the analytics flush declaring its table runs, reopens it, and the reopened database's compaction
+tears a copy taken meanwhile. Copy it with `copyClosedDatabase()` from [`testUtils.js`](testUtils.js),
+which holds the restore lock across the close and the copy, and have every case copy from that copy.
