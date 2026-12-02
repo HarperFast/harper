@@ -330,6 +330,15 @@ export function reloadSync() {
 	loadConfig(true);
 }
 
+/** `reloadSync()` where the reload is a courtesy: this process keeps running on the config it has when the file is bad. */
+export function reloadOrKeepSync() {
+	try {
+		reloadSync();
+	} catch (error) {
+		log.error('Could not re-read the root config; keeping the config already in force', error);
+	}
+}
+
 function loadConfig(force: boolean) {
 	if (propFileExists || doesPropFileExist() || commonUtils.noBootFile() || force) {
 		configUtils.initConfig(force);

@@ -2156,6 +2156,10 @@ Restarts all Harper processes. May take up to 60 seconds.
 { "operation": "restart" }
 ```
 
+<VersionBadge type="changed" version="v5.5.0" />
+
+`restart` and `restart_service` first load `harper-config.yaml` the way a start would, with any `HARPER_CONFIG` or `HARPER_SET_CONFIG` values applied. If that fails, because the file was edited to a value Harper rejects or no longer parses, the operation fails and nothing is stopped: a rejected setting answers 400 and names the setting, a file that cannot be read or parsed answers 500. Fix the file and send the operation again. `restart_service` creates no job in that case, and with `"replicated": true` a peer whose own file is rejected is reported as failed in the job's result.
+
 ### `restart_service`
 
 Restarts a specific service. `service` must be one of: `http`, `http_workers`, `custom_functions`, `harperdb` (all currently restart the HTTP workers). Supports `"replicated": true` for a rolling cluster restart. Without a `scope`, it also restarts any [dedicated replication threads](../replication/overview.md#dedicated-replication-threads) (v5.4.0).
