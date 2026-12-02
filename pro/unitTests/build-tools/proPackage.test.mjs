@@ -124,7 +124,9 @@ describe('pro package contract check', () => {
 	beforeEach(() => {
 		directory = mkdtempSync(join(tmpdir(), 'pro-package-contract-'));
 	});
-	afterEach(() => rmSync(directory, { recursive: true, force: true }));
+	afterEach(() => {
+		if (directory) rmSync(directory, { recursive: true, force: true });
+	});
 
 	it('accepts an archive that keeps the installed-package contract', () => {
 		assert.deepStrictEqual(packageContractProblems(archive(contract), coreBin), []);

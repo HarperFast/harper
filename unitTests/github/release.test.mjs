@@ -510,6 +510,8 @@ if (args[0] === 'view') {
 			assert.deepStrictEqual(aliases({ latest: '5.6.0' }, '5.5.0', ['5.5.1']), moves(false, false, false));
 			// The newest 5.x after 6.0 moves the major tag, but not latest.
 			assert.deepStrictEqual(aliases({ latest: '6.0.0' }, '5.6.1', ['5.6.0']), moves(false, true, true));
+			// A newer version published but never promoted (its promotion failed) does not hold the major tag back.
+			assert.deepStrictEqual(aliases({ latest: '5.5.0' }, '5.5.1', ['5.5.2']), moves(true, true, true));
 		});
 	});
 
@@ -770,6 +772,8 @@ fi
 			for (const [name, job] of writers) {
 				// Shared across releases: a group keyed by the tag, ref or run would let two releases write at once.
 				assert.strictEqual(job.concurrency['cancel-in-progress'], false, name);
+				// GitHub's default keeps one pending job per group and cancels it when another arrives.
+				assert.strictEqual(job.concurrency.queue, 'max', name);
 				assert.doesNotMatch(job.concurrency.group, /github\.|needs\.|inputs\./, name);
 				const legs = job.strategy?.matrix?.include ?? [{}];
 				for (const leg of legs) {

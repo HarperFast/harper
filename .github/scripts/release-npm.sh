@@ -204,12 +204,15 @@ case "$command" in
 		if [[ "$2" != *-* ]]; then
 			selectTag harper "$2"
 			case "$selectedTag" in
-				latest) latest=true minor=true ;;
+				# The newest stable release overall is the newest of its major, whatever else is published unpromoted.
+				latest) latest=true major=true minor=true ;;
 				latest-*) minor=true ;;
 			esac
-			readVersions harper
-			newestOfMajor=$(newestOfLine "${2%%.*}" true) || exit 1
-			if [[ "$newestOfMajor" == "$2" ]]; then major=true; fi
+			if [[ "$major" == false ]]; then
+				readVersions harper
+				newestOfMajor=$(newestOfLine "${2%%.*}" true) || exit 1
+				if [[ "$newestOfMajor" == "$2" ]]; then major=true; fi
+			fi
 		fi
 		output "latest=$latest"
 		output "major=$major"

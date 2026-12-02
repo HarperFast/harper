@@ -340,6 +340,8 @@ jobs:
     concurrency:
       group: release-npm-tags
       cancel-in-progress: false
+      # Up to 100 pending: a third release reaching a writer must not cancel the one already waiting.
+      queue: max
     outputs:
       harper: ${{ steps.harper.outputs.tag }}
       alias: ${{ steps.alias.outputs.tag }}
@@ -399,6 +401,7 @@ jobs:
     concurrency:
       group: release-image-tags-harperfast/harper
       cancel-in-progress: false
+      queue: max
     env:
       VERSION: ${{ needs.plan.outputs.version }}
       COMMIT: ${{ needs.plan.outputs.commit }}
@@ -616,6 +619,7 @@ jobs:
     concurrency:
       group: release-image-tags-${{ matrix.image }}
       cancel-in-progress: false
+      queue: max
     strategy:
       fail-fast: false
       matrix:
@@ -879,7 +883,7 @@ jobs:
           RELEASE: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ needs.plan.outputs.tag }}
         run: |
           mark() { case "$1" in success) echo ':white_check_mark:' ;; skipped | '') echo ':heavy_minus_sign:' ;; *) echo ':x:' ;; esac; }
-          # A failed first job skips the one after it, so the first job's result decides first.
+          # A tag job that never ran reports skipped; the build or publish before it holds the failure.
           first() { if [[ "$1" == failure || "$1" == cancelled ]]; then echo "$1"; else echo "$2"; fi; }
           NPM=$(first "$NPM_PUBLISH" "$NPM_TAGS")
           CORE_IMAGE=$(first "$CORE_BUILD" "$CORE_IMAGE")
