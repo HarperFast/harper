@@ -27,7 +27,8 @@ import {
 	ResidencyPlacementError,
 } from './residencyMaps.ts';
 import { isDeepStrictEqual, types as utilTypes } from 'node:util';
-import { randomUUID } from 'node:crypto';
+import { SOURCE_SYMBOL } from 'structon';
+import { createHash, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { getIndexedValues, getNextMonotonicTime } from '../utility/lmdb/commonUtility.ts';
@@ -55,6 +56,7 @@ import { implicitPrimaryKeyPermission } from '../security/permissionsTranslator.
 import {
 	Resource,
 	SEARCH_AUTHORIZATION,
+	SEARCH_OPENING,
 	WRITE_CONDITION,
 	transformForSelect,
 	nestedSelectTransform,
@@ -92,14 +94,18 @@ import {
 	instanceWriteInSyncCommitHook,
 	commitHooksRunning,
 	registerStoreTable,
+	requestAbortedError,
 } from './DatabaseTransaction.ts';
 import { readOnlyModeError } from './readOnlyMode.ts';
 import {
 	freshLocalKey,
+	raiseUnresumableThrough,
 	releaseLocalKey,
 	reserveLocalKey,
 	reservedAroundCallerValue,
 	reservedLocalKey,
+	timestampBelow,
+	unresumableThrough,
 } from './originClosedFloor.ts';
 import {
 	acquireRecordKey,
@@ -131,8 +137,10 @@ import {
 	encodeCheckpoint,
 	positionBefore,
 	readOriginStateEpoch,
+	resumeBoundary,
 	validateCheckpoint,
 	withReplacedGeneration,
+	type CertifiedFloors,
 	type MemberBoundary,
 	type ResumePlan,
 	type SubscriptionCheckpoint,
@@ -178,9 +186,6 @@ import {
 	storeNamesFor,
 	liveStoreNamesFor,
 	isReadOnlyMode,
-	openReplicaDeadlineStore,
-	replicaDeadlinesCatalogKey,
-	REPLICA_DEADLINES_STORE,
 	requestComputedIndexRepair,
 	type StorageEngine,
 } from './databases.ts';
@@ -237,6 +242,7 @@ import {
 import {
 	HAS_BLOBS,
 	LOCAL_ONLY,
+	ACTION_32_BIT,
 	auditRetention,
 	removeAuditEntry,
 	getAuditFloor,
@@ -275,6 +281,7 @@ import {
 	combineWriteHooks,
 	type WriteHook,
 	createDefaultEmbedder,
+	embedQueryTexts,
 	type EmbedAttribute,
 	type Embedder,
 } from './models/embedHook.ts';
@@ -297,6 +304,10 @@ import {
 	type StructureCounts,
 	entryMap,
 	storedFieldsOnly,
+	decodeStrictly,
+	setNextEncoding,
+	clearNextEncoding,
+	METADATA,
 } from './RecordEncoder.ts';
 import { actionRecorder, recordAction, recordActionBinary } from './analytics/write.ts';
 import {
@@ -424,6 +435,7 @@ const ABSENT_ENTRY = Object.freeze({
 	},
 });
 const KEEP_STALE = Object.freeze({ allowStaleWhileRevalidate: () => true });
+const sourceInstanceHooks = new WeakMap<object, boolean>();
 // `$distance` is left out: it can fall back to the record
 const ENTRY_SORT_ATTRIBUTES = new Set(['$id', '$updatedtime', '$updatedTime', '$expiresAt', '$score', '$highlights']);
 const MAX_CONCURRENT_HISTORY_REMOVALS = 10;
@@ -451,6 +463,23 @@ const MAX_EXACT_COUNT_MS = 1_000;
 // not a finite, non-negative integer, e.g. `{ limit: Infinity }` / `{ limit: NaN }`) falls through to the normal
 // streaming path with no count, so a count request can't be coerced into buffering an unbounded page.
 const MAX_COUNT_PAGE = 10_000;
+/**
+ * The window is bounded as well as the page, since a huge offset would otherwise postpone the exact guardrail until
+ * that offset was scanned.
+ */
+function countPageApplies(target: RequestTarget): boolean {
+	if (!target.count) return false;
+	const pageLimit = target.limit as number;
+	const offset = target.offset || 0;
+	return (
+		Number.isInteger(pageLimit) &&
+		pageLimit >= 0 &&
+		pageLimit <= MAX_COUNT_PAGE &&
+		Number.isInteger(offset) &&
+		offset >= 0 &&
+		offset + pageLimit <= MAX_EXACT_COUNT_SCAN
+	);
+}
 // How often the exact-count drain yields to the macrotask queue (must be a power of two for the bit-mask
 // check). Keeps a large scan from monopolizing the event loop without adding a yield per row.
 const COUNT_YIELD_INTERVAL = 2_048;
@@ -677,6 +706,13 @@ function finishDroppedTableBlobSweep(rootStore: RocksDatabase, primaryStore, lab
 			}
 		});
 }
+function isServableToWaiter(entry: Entry | undefined): boolean {
+	return Boolean(
+		entry?.value &&
+		!(entry.metadataFlags & (INVALIDATED | EVICTED)) &&
+		!(entry.expiresAt != undefined && entry.expiresAt < Date.now())
+	);
+}
 const NOT_FOUND_STATUSES = new Set([404, 410]);
 // Not a thrown Response: REST serves it as the response, reading its body once and merging into its headers.
 function isNotFoundFailure(error: unknown): boolean {
@@ -823,7 +859,18 @@ onMessageByType(REPLICA_EVICTION_ARMED, ({ storePath, tableId }: { storePath: st
 export function setMinReplicaScanIntervalForTesting(ms: number | undefined) {
 	minReplicaScanIntervalMs = ms ?? MIN_REPLICA_SCAN_INTERVAL_MS;
 }
-type ReplicaStats = { count: number; estimatedRange?: number[]; sizeEstimate: number };
+type ReplicaStats = { count: number; sizeEstimate: number };
+function tallyReplica(tally: { count: number; sampleBytes: number }, entry: Entry) {
+	if (++tally.count > REPLICA_SIZE_SAMPLE) return;
+	tally.sampleBytes += entry.size ?? 0;
+	if (entry.metadataFlags & HAS_BLOBS)
+		findBlobsInObject(entry.value, (blob) => {
+			tally.sampleBytes += blob.size || 0;
+		});
+}
+function estimatedReplicaBytes({ count, sampleBytes }: { count: number; sampleBytes: number }): number {
+	return count ? Math.round((sampleBytes * count) / Math.min(count, REPLICA_SIZE_SAMPLE)) : 0;
+}
 export function setReplicaReclaimLimitsForTesting(limits?: Partial<typeof REPLICA_RECLAIM_LIMITS>) {
 	replicaReclaimLimits = { ...REPLICA_RECLAIM_LIMITS, ...limits };
 }
@@ -884,6 +931,32 @@ const UNREACHED_LOG_LIMIT_MS = 5000;
 // buffer the entire backward chain per record, synchronously, on every worker — pinning the JS heap
 // until the worker OOMs (issue #1114). Beyond this depth we fall back to a bounded reconciliation.
 const MAX_OUT_OF_ORDER_AUDIT_DEPTH = 1000;
+// a replay run keeps at most this many log entries from its key scans, all keys together; a log that would pass it at a
+// key is read that far and not used for proof
+const MAX_REPLAY_SCAN_ENTRIES = 100_000;
+// a log's scan at a key that read over REREAD_COUNTED_ENTRIES entries and was evicted this many times in one run is
+// not read again; cheaper scans are re-read freely, and past MAX_REPLAY_COUNTED_EVICTIONS keys the oldest count is dropped
+const MAX_REPLAY_KEY_SCANS = 3;
+const REREAD_COUNTED_ENTRIES = 1000;
+const MAX_REPLAY_COUNTED_EVICTIONS = 10_000;
+/** A log's entries at one key by table id and stored record key; null when they could not all be read. */
+type ReplayLogScan = Map<string, any[]> | null;
+// a struct record (randomAccessFields) keeps its stored fields on accessors; any other record's toJSON may be the
+// table's response serializer, which runs resolvers
+function storedFields(record: any) {
+	return record[SOURCE_SYMBOL] !== undefined && typeof record.toJSON === 'function' ? record.toJSON() : { ...record };
+}
+// one database's replay run: its key scans, least recently used first, how often each large one was evicted, and
+// the ones refused for good
+const replayRunScans = new WeakMap<
+	object,
+	{
+		entries: number;
+		scans: Map<string, { size: number; read: number; records: ReplayLogScan }>;
+		evictions: Map<string, number>;
+		refused: Set<string>;
+	}
+>();
 // Cap on audit records inspected while backfilling a subscription's `previousCount` history,
 // independent of `count` (the number of accepted events collected). `count` only decrements on
 // records that pass a rowFilter, so an all-deny predicate would otherwise force
@@ -895,6 +968,13 @@ const QUEUED_ORIGIN = Symbol('queued-origin');
 const VERSION_CAP_REFUSAL = `More than ${MAX_PREVIOUS_COUNT_SCAN} versions follow this resume position; resubscribe to resynchronize`;
 const RELOAD_REFUSAL =
 	'A bulk reload after this resume position left rows with no history; resubscribe to resynchronize';
+/**
+ * Marks a subscription request whose consumer takes its positions only from the subscription's own events, as a
+ * table's event stream does: a reload re-sends the current records instead of ending a progress report, and the
+ * subscription issues no position after it.
+ */
+export const RESENDS_RELOAD_IN_BAND = Symbol('resendsReloadInBand');
+const RESEND_FAILURE = 'The current records could not be sent again after a bulk reload; resubscribe to resynchronize';
 const UNREADABLE_LOG_REFUSAL =
 	'Part of the transaction log after this resume position could not be read; resubscribe to resynchronize';
 const ID_ALLOCATION_KEY = Symbol.for('id_allocation');
@@ -902,8 +982,20 @@ const STRIP_BATCH_SIZE = 100;
 const STRIP_MAX_ATTEMPTS = 20;
 const STRIP_RETRY_BUDGET_MS = 30_000;
 const ID_ALLOCATION_TRANSACTION_OPTIONS = { retryOnBusy: true };
+const LEGACY_HEADER_COLLISION = 0x42;
+const MAX_ID_REISSUES = 8;
 function isSameIdAllocation(a: any, b: any): boolean {
 	return a?.start === b?.start && a?.end === b?.end && a?.nodeName === b?.nodeName && a?.pid === b?.pid;
+}
+function isIdAllocation(value: any): boolean {
+	return (
+		Number.isSafeInteger(value?.start) &&
+		Number.isSafeInteger(value.end) &&
+		0 <= value.start &&
+		value.start <= value.end &&
+		typeof value.nodeName === 'string' &&
+		Number.isSafeInteger(value.pid)
+	);
 }
 class ConditionLockWait {
 	fullUpdate: boolean;
@@ -924,26 +1016,159 @@ const FULL_TEXT_READ_PERMISSION = Symbol('fullTextReadPermission');
 const ATTRIBUTE_PERMISSION_SELECT = Symbol('attributePermissionSelect');
 const AUTHORIZATION_TRANSFORM_METHODS = ['map', 'filter', 'concat', 'flatMap', 'slice', 'mapError'];
 
-function propagateSearchAuthorization(iterable: any, authorization: Promise<any>, source?: any) {
+const SEARCH_OPENING_TRANSFORMS = Symbol('searchOpeningTransforms');
+
+function propagateSearchAuthorization(iterable: any, authorization: Promise<any>) {
+	return carryThroughTransforms(iterable, SEARCH_AUTHORIZATION, authorization, SEARCH_AUTHORIZATION_TRANSFORMS, true);
+}
+
+function carryThroughTransforms(iterable: any, key: symbol, value: any, wrapped: symbol, inheritSelect: boolean) {
 	if (!iterable || typeof iterable !== 'object') return iterable;
-	iterable[SEARCH_AUTHORIZATION] = authorization;
-	if (source) {
-		if (source.selectApplied) iterable.selectApplied = true;
-		if (source.getColumns && !iterable.getColumns) iterable.getColumns = source.getColumns;
-	}
-	if (iterable[SEARCH_AUTHORIZATION_TRANSFORMS]) return iterable;
-	Object.defineProperty(iterable, SEARCH_AUTHORIZATION_TRANSFORMS, { value: true });
+	iterable[key] = value;
+	if (iterable[wrapped]) return iterable;
+	Object.defineProperty(iterable, wrapped, { value: true });
 	for (const methodName of AUTHORIZATION_TRANSFORM_METHODS) {
 		const transform = iterable[methodName];
 		if (typeof transform !== 'function') continue;
 		Object.defineProperty(iterable, methodName, {
 			configurable: true,
 			value: function (...args: any[]) {
-				return propagateSearchAuthorization(transform.apply(this, args), authorization, this);
+				const derived = transform.apply(this, args);
+				if (inheritSelect && derived && typeof derived === 'object') {
+					if (this.selectApplied) derived.selectApplied = true;
+					if (this.getColumns && !derived.getColumns) derived.getColumns = this.getColumns;
+				}
+				return carryThroughTransforms(derived, key, value, wrapped, inheritSelect);
 			},
 		});
 	}
 	return iterable;
+}
+function deferredIterator(
+	options: any,
+	openResults: () => Promise<any>,
+	onFinish: () => void,
+	synchronousIterationMessage: string
+) {
+	const asynchronous = options === true || options?.async;
+	const iterationOptions = options === true ? { async: true } : { ...options, async: true };
+	let returned = false;
+	let completed = false;
+	let iteratorPromise: Promise<AsyncIterator<any>>;
+	let opened: AsyncIterator<any> | undefined;
+	const finish = () => {
+		if (completed) return;
+		completed = true;
+		onFinish();
+	};
+	const failStep = (error: any) => {
+		if (returned) return { value: undefined, done: true };
+		if (!error?.continueIteration) finish();
+		throw error;
+	};
+	const getIterator = () =>
+		(iteratorPromise ||= openResults().then(
+			(results: any) =>
+				(opened = results.iterate
+					? results.iterate(iterationOptions)
+					: results[Symbol.asyncIterator]
+						? results[Symbol.asyncIterator](iterationOptions)
+						: results[Symbol.iterator]())
+		));
+	return {
+		next(value?: any) {
+			if (!asynchronous) {
+				finish();
+				throw new Error(synchronousIterationMessage);
+			}
+			if (returned) return Promise.resolve({ value: undefined, done: true });
+			return getIterator().then(
+				(iterator) => {
+					if (returned) return { value: undefined, done: true };
+					let step;
+					try {
+						step = iterator.next(value);
+					} catch (error) {
+						failStep(error);
+					}
+					return Promise.resolve(step).then((result) => {
+						// a stream destroyed mid-step returns without waiting for that step
+						if (returned) return { value: undefined, done: true };
+						if (result.done) finish();
+						return result;
+					}, failStep);
+				},
+				(error) => {
+					if (returned) return { value: undefined, done: true };
+					finish();
+					throw error;
+				}
+			);
+		},
+		return(value?: any) {
+			returned = true;
+			finish();
+			const inner = opened;
+			if (inner) return Promise.resolve().then(() => inner.return?.(value) ?? { value, done: true });
+			// a model can ignore the abort, so a close closes what opens later rather than waiting for it
+			getIterator()
+				.then((iterator) => iterator.return?.(value))
+				.catch(() => {});
+			return Promise.resolve({ value, done: true });
+		},
+		throw(error: any) {
+			returned = true;
+			finish();
+			const inner = opened;
+			if (inner)
+				return Promise.resolve().then(() => {
+					if (inner.throw) return inner.throw(error);
+					throw error;
+				});
+			getIterator()
+				.then((iterator) => iterator.return?.())
+				.catch(() => {});
+			return Promise.reject(error);
+		},
+	};
+}
+const MAX_SORT_TEXTS = 8;
+type SortEmbedding = { sort: Promise<any>; abort: () => void; conditions: any[] };
+function copySortChain(sort: any): any {
+	const copy = { ...sort };
+	if (sort.next) copy.next = copySortChain(sort.next);
+	return copy;
+}
+/** Settles as `promise` does, or rejects with the signal's reason once it aborts, for a backend that ignores the abort. */
+function settleOrAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+	if (signal.aborted) {
+		promise.catch(() => {});
+		return Promise.reject(signal.reason);
+	}
+	return new Promise((resolve, reject) => {
+		const onAbort = () => reject(signal.reason);
+		signal.addEventListener('abort', onAbort, { once: true });
+		promise.then(
+			(value) => {
+				signal.removeEventListener('abort', onAbort);
+				resolve(value);
+			},
+			(error) => {
+				signal.removeEventListener('abort', onAbort);
+				reject(error);
+			}
+		);
+	});
+}
+function withEmbeddedTargets(sort: any, vectors: Map<any, number[]>): any {
+	const copy = { ...sort };
+	const vector = vectors.get(sort);
+	if (vector) {
+		copy.target = vector;
+		delete copy.text;
+	}
+	if (sort.next) copy.next = withEmbeddedTargets(sort.next, vectors);
+	return copy;
 }
 type UpdatePermission = boolean | { [attribute: string]: boolean };
 const RESTRICTED_REPLACEMENT = Object.freeze({});
@@ -1368,7 +1593,7 @@ interface TableResourceClass {
 		id: any,
 		existingRecord: any,
 		existingVersion: any,
-		observedDeadline?: number,
+		observedDeadline?: number | null,
 		observedExpiresAt?: number | null
 	): Promise<unknown>;
 	/**
@@ -1498,8 +1723,7 @@ interface TableResourceClass {
 		  }
 	>;
 	/**
-	 * The replicas this node keeps of this table's records, counted like `getRecordCount`, with their size
-	 * estimated from a sample of their rows. Undefined where no replica was ever stored.
+	 * Read the last complete cleanup tally on eligible indexed tables, or scan primary flags for an exact count.
 	 */
 	getReplicaStats(options?: { exactCount?: boolean }): Promise<ReplicaStats | undefined>;
 	/**
@@ -1681,6 +1905,12 @@ function copySelection(select) {
 	if (copy.sort && typeof copy.sort === 'object') copy.sort = copySelection(copy.sort);
 	if (copy.next) copy.next = copySelection(copy.next);
 	return copy;
+}
+
+function withIdCondition(conditions: any[], id: any): any[] {
+	return id
+		? [{ attribute: null, comparator: Array.isArray(id) ? 'prefix' : 'starts_with', value: id }].concat(conditions)
+		: conditions;
 }
 
 function searchConditions(target: any): any[] {
@@ -2024,6 +2254,8 @@ type SubscriberState = {
 	/** A re-snapshot waits for the history or snapshot in progress, whose older values would overwrite it. */
 	reloadPending: boolean;
 	reportingProgress: boolean;
+	resendsReloadInBand: boolean;
+	endsAtReload: boolean;
 };
 
 type ProgressState = {
@@ -2035,6 +2267,11 @@ type ProgressState = {
 	planFloor: number | undefined;
 	checkpointScopeId: string;
 	filtersWithoutKey: boolean;
+	/**
+	 * Sampled once the subscription was registered: a reload marker appended before that raised it first, and
+	 * one appended later reaches the listener. No position at or below it is issued.
+	 */
+	unresumableThrough: number;
 	live: boolean;
 	floor: number | undefined;
 	/** A resumed replay left committed entries to live delivery, so its floor stays at the requested start. */
@@ -2049,10 +2286,29 @@ type ProgressState = {
 	highestSent: number;
 	/** The queue's own send(), which the tracking send() hands each event to. */
 	queueSend: (event: any) => boolean;
+	/** With `checkpointInterval`: sends a `checkpoint` event through the queue if a boundary advanced. */
+	emitCheckpoint?: () => void;
 };
 
 function isSubscriptionActive(subscription: any): boolean {
 	return !subscription.closed && Boolean(subscription.subscriptions);
+}
+
+/**
+ * A reload an in-band consumer is re-sent ends its positions: the copy also removed rows without a history, which
+ * the re-send cannot report, so a resume must send the client back to resynchronize rather than pass the marker.
+ */
+function fenceReload(state: SubscriberState, markerKey: number) {
+	if (!state.resendsReloadInBand) return;
+	const { subscription } = state;
+	subscription.unresumableThrough = Infinity;
+	const progress: ProgressState | undefined = subscription.progressState;
+	if (progress) {
+		progress.unresumableThrough = Infinity;
+		progress.emitCheckpoint = undefined;
+		subscription.send = progress.queueSend;
+	}
+	subscription.send({ type: 'checkpoint', reloadedAt: markerKey });
 }
 
 function failSubscription(subscription: any, error: any) {
@@ -2114,7 +2370,11 @@ function unreadableLogRefusal(range: any): Error | undefined {
 	}
 }
 
-function resumeRefusal(auditStore: any, generationId: string, cursor: number): Error | undefined {
+function resumeRefusal(auditStore: any, generationId: string | undefined, cursor: number): Error | undefined {
+	// no generation to compare (checkRetention): every prune raises the audit floor before it removes anything, and
+	// the cursor is exclusive, so a floor on the next key has removed nothing after it
+	if (generationId === undefined)
+		return cursor >= positionBefore(getAuditFloor(auditStore)) ? undefined : new ResumeHistoryUnavailableError();
 	if (isResumablePosition(auditStore, generationId, cursor)) return;
 	return getDatabaseGeneration(auditStore)?.id === generationId
 		? new ResumeHistoryUnavailableError()
@@ -2167,19 +2427,17 @@ export function makeTable(options): TableResourceClass {
 	let calculateResidencySlot = residencyPolicy && compileResidencyPolicy(residencyPolicy);
 	let replicaExpirationMs = isRocksDB ? (options.replicaExpirationMS ?? DEFAULT_REPLICA_EXPIRATION_MS) : 0;
 	let replicaRefreshFraction = options.replicaRefreshFraction ?? DEFAULT_REPLICA_REFRESH_FRACTION;
-	// id → deadline (ms) for every REPLICA row, opened on the first replica stored or at load from its catalog row
-	let replicaDeadlines: any;
-	let replicaSweepTimer: NodeJS.Timeout | undefined;
-	let replicaSweepRunning = false;
-	let lastReplicaSweep: Promise<unknown> = Promise.resolve();
-	let replicaDeadlinesRepaired = false;
 	const replicaRefreshCheckedAt = new Map<Id, number>();
 	const replicaRefreshCheckedAtComposite = new Map<string, number>();
 	let replicaEvictionArmed = false;
+	let replicaSweepGeneration = 0;
+	let replicaTimerPhase: number | undefined;
 	let replicaTableKnown = false;
+	let nextReplicaReclaimKey: Id | undefined;
 	// shared across this node's threads: [0] replica admissions, [1] whether the owner's sweep is armed;
 	// a store on any thread wakes the sweep when [1] is 0
 	let replicaSweepState: Int32Array | undefined;
+	let replicaStatsState: BigInt64Array | undefined;
 	let recordScanInterval = 0;
 	const replicaRefreshInFlight = new Set<Id>();
 	const replicaRefreshInFlightComposite = new Set<string>();
@@ -2259,6 +2517,7 @@ export function makeTable(options): TableResourceClass {
 	let cleanupInterval = DEFAULT_CLEANUP_INTERVAL;
 	let cleanupPriority = 0;
 	let lastCleanupInterval: number | undefined;
+	let cleanupForExpiry = false;
 	let cleanupTimer: NodeJS.Timeout | undefined;
 	let recordExpirationInterval: NodeJS.Timeout | undefined;
 	// a reclamation pass awaits a scheduled cleanup, which only settles from its timer
@@ -2271,6 +2530,8 @@ export function makeTable(options): TableResourceClass {
 	// set on the first expiring write so the unscheduled-expiration warning is evaluated at most once per table
 	let expirationWarningChecked = false;
 	let writerResidencyWarned = false;
+	let staleWithoutEvictionWarned = false;
+	let asyncStaleHookWarned = false;
 	let propertyResolvers: any;
 	const warnedUnresolvedComputed = new Set<string>();
 	let hasRelationships = false;
@@ -2328,9 +2589,8 @@ export function makeTable(options): TableResourceClass {
 	const MAX_PREFETCH_BUNDLE = 6;
 	if (audit) addDeleteRemoval();
 	const reclamationHandler = (priority: number) => {
-		const cleanup = hasSourceGet ? scheduleCleanup(priority) : undefined;
-		const replicas = reclaimReplicas(priority);
-		return cleanup && replicas ? Promise.all([cleanup, replicas]).then(noop) : (cleanup ?? replicas);
+		if (!(priority > 1)) nextReplicaReclaimKey = undefined;
+		if (hasSourceGet || (priority > 1 && replicaEvictionArmed)) return scheduleCleanup(priority, !hasSourceGet);
 	};
 	let reclamationRegistered = onStorageReclamation(primaryStore.path, reclamationHandler);
 
@@ -2573,7 +2833,8 @@ export function makeTable(options): TableResourceClass {
 		id: Id,
 		version: number | undefined,
 		nodeId: number | undefined,
-		refs?: Array<{ version: number; nodeId: number }>
+		refs?: Array<{ version: number; nodeId: number }>,
+		lookup?: (key: number, keyNodeId: number | undefined, version: number | undefined) => any
 	) {
 		if (!refs?.length) return { txnLogKey: version, nodeId };
 		const visited = new Set<string>();
@@ -2586,7 +2847,9 @@ export function makeTable(options): TableResourceClass {
 				if (visited.has(identity)) continue;
 				visited.add(identity);
 				yield;
-				const entry = auditStore.getSync(ref.version, tableId, id, ref.nodeId, true);
+				const entry = lookup
+					? lookup(ref.version, ref.nodeId, version)
+					: auditStore.getSync(ref.version, tableId, id, ref.nodeId, true);
 				if (!entry) continue;
 				if (entry.version === version && (nodeId == null || (entry.nodeId ?? 0) === nodeId))
 					return { txnLogKey: ref.version, nodeId: ref.nodeId, entry };
@@ -2600,7 +2863,9 @@ export function makeTable(options): TableResourceClass {
 		if (referencedHead) return referencedHead;
 		if (version != null) {
 			yield;
-			const directHead = auditStore.getSync(version, tableId, id, nodeId, true);
+			const directHead = lookup
+				? lookup(version, nodeId, version)
+				: auditStore.getSync(version, tableId, id, nodeId, true);
 			if (directHead?.version === version && (nodeId == null || (directHead.nodeId ?? 0) === nodeId))
 				return { txnLogKey: version, nodeId, entry: directHead };
 		}
@@ -2717,13 +2982,50 @@ export function makeTable(options): TableResourceClass {
 		);
 	}
 	// Table-scoped, not nested in getNewId(): a nested declaration is instantiated on every call.
+	function readIdAllocation(transaction?: RocksTransaction) {
+		const stored = isRocksDB
+			? (primaryStore as RocksDatabase).getBinarySync(ID_ALLOCATION_KEY, transaction && { transaction })
+			: primaryStore.getBinary(ID_ALLOCATION_KEY);
+		if (stored == null) return undefined;
+		// a range written before #1762 that starts with structure id 0x42 has no header behind that byte, and its
+		// byte 8 is range data, so either reading can be the right one
+		const ambiguous = isRocksDB && stored[0] === LEGACY_HEADER_COLLISION;
+		const legacyFirst = ambiguous && stored[8] !== ACTION_32_BIT;
+		return (
+			decodeIdAllocation(stored, legacyFirst) ?? (ambiguous ? decodeIdAllocation(stored, !legacyFirst) : undefined)
+		);
+	}
+	function isStoredKey(id: number) {
+		return (isRocksDB ? (primaryStore as RocksDatabase).getBinarySync(id) : primaryStore.getBinary(id)) != null;
+	}
+	function decodeIdAllocation(stored: Uint8Array, noMetadata: boolean) {
+		let allocation;
+		try {
+			// strict, so a reading that fails is not reported as a corrupt record when the other reading is right
+			allocation = decodeStrictly(() => primaryStore.encoder.decode(stored, noMetadata ? { noMetadata } : undefined));
+		} catch {
+			return undefined;
+		}
+		if (allocation?.[METADATA] !== undefined) allocation = allocation.value;
+		return isIdAllocation(allocation) ? allocation : undefined;
+	}
+	function writeIdAllocation(allocation, transaction?: RocksTransaction) {
+		if (isRocksDB) {
+			setNextEncoding(transaction.getTimestamp(), LOCAL_ONLY);
+			try {
+				primaryStore.putSync(ID_ALLOCATION_KEY, allocation, { transaction });
+			} finally {
+				// a put that throws before its encode would leave the header for the next write on any store (harper#1307)
+				clearNextEncoding();
+			}
+		} else primaryStore.put(ID_ALLOCATION_KEY, allocation, Date.now());
+	}
 	function replaceIdAllocation(expectedAllocation, nextAllocation) {
 		const storedAllocation = primaryStore.transactionSync(
 			(transaction) => {
-				const options = transaction && { transaction };
-				const storedAllocation = primaryStore.getEntry(ID_ALLOCATION_KEY, options)?.value;
+				const storedAllocation = readIdAllocation(transaction);
 				if (storedAllocation && !isSameIdAllocation(storedAllocation, expectedAllocation)) return storedAllocation;
-				primaryStore.put(ID_ALLOCATION_KEY, nextAllocation, options ?? Date.now());
+				writeIdAllocation(nextAllocation, transaction);
 				return nextAllocation;
 			},
 			isRocksDB ? ID_ALLOCATION_TRANSACTION_OPTIONS : undefined
@@ -3091,6 +3393,7 @@ export function makeTable(options): TableResourceClass {
 		 * main thread loads every table before it becomes worker 0.
 		 */
 		static _armCleanupScan() {
+			if (replicaEvictionArmed) armReplicaEviction();
 			if (expirationScanScheduled || evictionMs || retainExpiryScan) scheduleCleanup();
 		}
 		static getResidencySlot(id: Id, record?: object): number {
@@ -4069,78 +4372,102 @@ export function makeTable(options): TableResourceClass {
 			if (type === 'String' || type === 'ID') return super.getNewId();
 			if (isReadOnlyMode()) throw readOnlyModeError();
 			if (!idIncrementer) {
-				// if there is no id incrementer yet, we get or create one
-				let idAllocation = primaryStore.getEntry(ID_ALLOCATION_KEY)?.value;
-				let lastKey;
-				if (
-					idAllocation &&
-					idAllocation.nodeName === server.hostname &&
-					(!hasOtherProcesses(primaryStore) || idAllocation.pid === process.pid)
-				) {
-					// the database has an existing id allocation that we can continue from
-					const startingId = idAllocation.start;
-					const endingId = idAllocation.end;
-					lastKey = startingId;
-					// once it is loaded, we need to find the last key in the allocated range and start from there
-					for (const key of primaryStore.getKeys({ start: endingId, end: startingId, limit: 1, reverse: true })) {
-						lastKey = key;
-					}
-				} else {
-					// we need to create a new id allocation
-					idAllocation = createNewAllocation(idAllocation);
-					lastKey = idAllocation.start;
-				}
-				// all threads will use a shared buffer to atomically increment the id
-				// first, we create our proposed incrementer buffer that will be used if we are the first thread to get here
-				// and initialize it with the starting id
-				idIncrementer = new BigInt64Array([BigInt(lastKey) + 1n]) as BigInt64ArrayAndMaxSafeId;
-				// now get the selected incrementer buffer, this is the shared buffer was first registered and that all threads will use
-				idIncrementer = new BigInt64Array(
-					primaryStore.getUserSharedBuffer('id', idIncrementer.buffer)
+				// all threads will use a shared buffer to atomically increment the id; it holds zero until one seeds it
+				const counter = new BigInt64Array(
+					primaryStore.getUserSharedBuffer('id', new ArrayBuffer(8))
 				) as BigInt64ArrayAndMaxSafeId;
-				// and we set the maximum safe id to the end of the allocated range before we check for conflicting ids again
-				idIncrementer.maxSafeId = idAllocation.end;
+				let idAllocation = readIdAllocation();
+				let liveId = Atomics.load(counter, 0);
+				if (liveId === 0n) {
+					let lastKey;
+					if (
+						idAllocation &&
+						idAllocation.nodeName === server.hostname &&
+						(!hasOtherProcesses(primaryStore) || idAllocation.pid === process.pid)
+					) {
+						// the database has an existing id allocation that we can continue from
+						const startingId = idAllocation.start;
+						const endingId = idAllocation.end;
+						lastKey = startingId;
+						// once it is loaded, we need to find the last key in the allocated range and start from there
+						for (const key of primaryStore.getKeys({ start: endingId, end: startingId, limit: 1, reverse: true })) {
+							lastKey = key;
+						}
+					} else {
+						// we need to create a new id allocation
+						idAllocation = createNewAllocation(idAllocation);
+						lastKey = idAllocation.start;
+					}
+					liveId = Atomics.compareExchange(counter, 0, 0n, BigInt(lastKey) + 1n);
+					if (liveId === 0n) liveId = BigInt(lastKey) + 1n;
+					else idAllocation = readIdAllocation();
+				}
+				idIncrementer = counter;
+				// joining a live counter (another thread, or a clear() since) takes a stored end only if it covers the
+				// counter; otherwise the first id extends from it
+				const live = Number(liveId);
+				idIncrementer.maxSafeId =
+					idAllocation && idAllocation.start < live && live <= idAllocation.end ? idAllocation.end : 0;
 			}
 			// this is where we actually do the atomic incrementation. All the threads should be pointing to the same
 			// memory location of this incrementer, so we can be sure that the id is unique and sequential.
-			const nextId = Number(Atomics.add(idIncrementer, 0, 1n));
+			let nextId = Number(Atomics.add(idIncrementer, 0, 1n));
 			const asyncIdExpansionThreshold = type === 'Int' ? 0x200 : 0x100000;
 			if (nextId + asyncIdExpansionThreshold >= idIncrementer.maxSafeId) {
-				const updateEnd = (inTxn) => {
-					// we update the end of the allocation range after verifying we don't have any conflicting ids in front of us
-					idIncrementer.maxSafeId = nextId + (type === 'Int' ? 0x3ff : 0x3fffff);
+				const updateEnd = (inTxn?: boolean) => {
 					let idAfter = (type === 'Int' ? Math.pow(2, 31) : Math.pow(2, 49)) - 1;
 					const readTxn = inTxn ? undefined : primaryStore.useReadTransaction?.();
 					// get the latest id after the read transaction to make sure we aren't reading any new ids that we assigned from this node
 					const newestId = Number(idIncrementer[0]);
-					for (const key of primaryStore.getKeys({
-						start: newestId + 1,
-						end: idAfter,
-						limit: 1,
-						transaction: readTxn,
-					})) {
-						idAfter = key;
+					// from the live counter, not this call's id: a queued extension runs after other ids were issued
+					const proposedEnd = newestId + (type === 'Int' ? 0x3ff : 0x3fffff);
+					try {
+						for (const key of primaryStore.getKeys({
+							start: newestId,
+							end: idAfter,
+							limit: 1,
+							transaction: readTxn,
+						})) {
+							idAfter = key;
+						}
+					} finally {
+						readTxn?.done();
 					}
-					readTxn?.done();
-					const updatedIdAllocation = primaryStore.getEntry(ID_ALLOCATION_KEY).value;
-					if (idIncrementer.maxSafeId < idAfter) {
+					const updatedIdAllocation = readIdAllocation();
+					const liveId = Number(idIncrementer[0]);
+					if (
+						updatedIdAllocation &&
+						!(updatedIdAllocation.start <= newestId && newestId <= updatedIdAllocation.end) &&
+						updatedIdAllocation.start < liveId &&
+						liveId <= updatedIdAllocation.end
+					) {
+						// a sibling relocated the counter into the stored range after this extension read it
+						idIncrementer.maxSafeId = updatedIdAllocation.end;
+						return;
+					}
+					// a range that does not hold the counter (missing, or another range) cannot bound the ids it issues
+					const storedHoldsCounter = updatedIdAllocation?.start <= newestId;
+					if (proposedEnd < idAfter) {
 						// note that this is just a noop/direct callback if we are inside the sync transaction
 						// first check to see if it actually got updated by another thread
-						if (updatedIdAllocation.end > idIncrementer.maxSafeId - 100) {
-							// the allocation was already updated by another thread
+						if (storedHoldsCounter && updatedIdAllocation.end > proposedEnd - 100) {
+							// the allocation was already updated by another thread; its end can lie past the key this scan found
+							idIncrementer.maxSafeId = Math.min(updatedIdAllocation.end, idAfter - 1);
 							return;
 						}
-						logger.info?.('New id allocation', nextId, idIncrementer.maxSafeId);
+						if (!storedHoldsCounter)
+							logger.warn?.(`Id range allocation for table ${tableName} does not hold its counter, storing it again`);
+						logger.info?.('New id allocation', newestId, proposedEnd);
 						idIncrementer.maxSafeId = replaceIdAllocation(updatedIdAllocation, {
-							start: updatedIdAllocation.start,
-							end: idIncrementer.maxSafeId,
+							start: storedHoldsCounter ? updatedIdAllocation.start : newestId,
+							end: proposedEnd,
 							nodeName: server.hostname,
 							pid: process.pid,
 						}).end;
 					} else {
 						// indicate that we have run out of ids in the allocated range, so we need to allocate a new range
 						logger.warn?.(
-							`Id conflict detected, starting new id allocation range, attempting to allocate to ${idIncrementer.maxSafeId}, but id of ${idAfter} detected`
+							`Id conflict detected, starting new id allocation range, attempting to allocate to ${proposedEnd}, but id of ${idAfter} detected`
 						);
 						const idAllocation = createNewAllocation(updatedIdAllocation);
 						// reassign the incrementer to the new range/starting point
@@ -4150,7 +4477,16 @@ export function makeTable(options): TableResourceClass {
 					}
 				};
 				if (nextId + asyncIdExpansionThreshold === idIncrementer.maxSafeId) {
-					setImmediate(updateEnd); // if we are getting kind of close to the end, we try to update it asynchronously
+					// if we are getting kind of close to the end, we try to update it asynchronously
+					setImmediate(() => {
+						if (disposed) return;
+						try {
+							updateEnd();
+						} catch (error) {
+							// the bound is unchanged, so the synchronous extension retries near the end
+							logger.warn?.(`Id range extension for table ${tableName} failed`, error);
+						}
+					});
 				} else if (nextId + 100 >= idIncrementer.maxSafeId) {
 					logger.warn?.(
 						`Synchronous id allocation required on table ${tableName}${
@@ -4160,7 +4496,16 @@ export function makeTable(options): TableResourceClass {
 						}`
 					);
 					// if we are very close to the end, synchronously update
-					primaryStore.transactionSync(() => updateEnd(true));
+					for (let reissues = 0; ; reissues++) {
+						primaryStore.transactionSync(() => updateEnd(true));
+						// the extension scans from the live counter, which is past this id, and a hard kill can lose the range
+						// end that covered stored rows (harper#4609)
+						if (!isStoredKey(nextId)) break;
+						if (reissues === MAX_ID_REISSUES)
+							throw new ServerError(`Unable to allocate a new id in table ${tableName}`, 503);
+						logger.warn?.(`Id ${nextId} in table ${tableName} is already stored, issuing another`);
+						nextId = Number(Atomics.add(idIncrementer, 0, 1n));
+					}
 				}
 				//TODO: Add a check to recordUpdate to check if a new id infringes on the allocated id range
 			}
@@ -4292,7 +4637,7 @@ export function makeTable(options): TableResourceClass {
 			if (!preserveLoadedConfiguration) {
 				expirationScanScheduled = Boolean(recordScanInterval || expirationMs || evictionMs);
 				cleanupInterval = recordScanInterval || (expirationMs + evictionMs) / 4 || DEFAULT_CLEANUP_INTERVAL;
-				if (scanWasScheduled && !expirationScanScheduled) retainExpiryScan = true;
+				if (scanWasScheduled && cleanupForExpiry && !expirationScanScheduled) retainExpiryScan = true;
 			}
 			if (
 				replicaTableKnown &&
@@ -4702,7 +5047,7 @@ export function makeTable(options): TableResourceClass {
 					for (const attribute of attributes) {
 						dbisDb.remove(TableResource.tableName + '/' + attribute.name);
 					}
-					dbisDb.remove(replicaDeadlinesCatalogKey(TableResource.tableName));
+
 					promoteTombstoneToDropMarker(
 						rootStore,
 						dbisDb,
@@ -5579,6 +5924,20 @@ export function makeTable(options): TableResourceClass {
 							isRocksDB &&
 							!followsAppliedWrite(write) &&
 							isStubLeftBy(identityBase(write, existingEntry, committedBy), txnLogKey, options?.nodeId)) ||
+						(precedesExisting === 0 &&
+							committedBy?.isReplay &&
+							isRocksDB &&
+							audit &&
+							replayRowHolds(
+								write,
+								existingEntry,
+								committedBy,
+								txnLogKey,
+								options?.nodeId,
+								txnTime,
+								false,
+								'invalidate'
+							)) ||
 						((!priorStagedOp || priorStagedOp.stagedEntry.unchanged) &&
 							precedesExisting === 0 &&
 							existingEntry?.value &&
@@ -5629,7 +5988,7 @@ export function makeTable(options): TableResourceClass {
 						true,
 						Boolean((priorStagedOp?.stagedEntry ?? existingEntry)?.metadataFlags & INVALIDATED)
 					);
-					dropReplicaDeadline(id, existingEntry, transaction);
+
 					logger.trace?.(`Invalidating entry in ${tableName} id: ${id}, timestamp: ${new Date(txnTime).toISOString()}`);
 					updateRecord(
 						id,
@@ -5724,7 +6083,12 @@ export function makeTable(options): TableResourceClass {
 							committedBy?.sourceApply &&
 							isRocksDB &&
 							txnLogKey === txnTime &&
-							isHeadIdentity(identityBase(write, existingEntry, committedBy), txnTime, options?.nodeId))
+							isHeadIdentity(identityBase(write, existingEntry, committedBy), txnTime, options?.nodeId)) ||
+						(precedesExisting === 0 &&
+							committedBy?.isReplay &&
+							isRocksDB &&
+							audit &&
+							replayRowHolds(write, existingEntry, committedBy, txnLogKey, options?.nodeId, txnTime))
 					) {
 						write.skipped = true;
 						return;
@@ -5757,7 +6121,7 @@ export function makeTable(options): TableResourceClass {
 					}
 
 					logger.trace?.(`Relocating entry id: ${id}, timestamp: ${new Date(txnTime).toISOString()}`);
-					dropReplicaDeadline(id, existingEntry, transaction);
+
 					updateRecord(
 						id,
 						newRecord,
@@ -5838,7 +6202,13 @@ export function makeTable(options): TableResourceClass {
 		/**
 		 * Evicting a record will remove it from a caching table. This is not considered a canonical data change, and it is assumed that retrieving this record from the source will still yield the same record, this is only removing the local copy of the record.
 		 */
-		static evict(id, existingRecord, existingVersion, observedDeadline?: number, observedExpiresAt?: number | null) {
+		static evict(
+			id,
+			existingRecord,
+			existingVersion,
+			observedDeadline?: number | null,
+			observedExpiresAt?: number | null
+		) {
 			if (maintenanceClosed || isReadOnlyMode()) return Promise.resolve();
 			let entry;
 			let removedRecordWithBlobs;
@@ -5851,25 +6221,23 @@ export function makeTable(options): TableResourceClass {
 			let options = { transaction };
 			let committed = false;
 			try {
-				if ((hasSourceGet || audit) && !existingRecord) return;
+				if (observedDeadline === undefined && (hasSourceGet || audit) && !existingRecord) return;
 				entry = primaryStore.getEntry(id, lmdbTransaction ? options : { transaction, uncachedRead: true });
 				if (!entry || entry.version !== existingVersion) return;
 				if (hasSourceGet) {
 					// if there is a resolution in-progress, abandon the eviction
 					if (primaryStore.hasLock(id, entry.version)) return;
 				}
-				// a replica sweep call is validated by its deadline in demoteReplica instead
+				if (observedExpiresAt !== undefined && reusedVersionChangedExpiry(entry, observedExpiresAt)) return;
 				if (
-					observedDeadline === undefined &&
-					observedExpiresAt !== undefined &&
-					reusedVersionChangedExpiry(entry, observedExpiresAt)
+					observedDeadline !== undefined &&
+					(!(entry.metadataFlags & REPLICA) || (entry.replicaDeadline ?? null) !== observedDeadline)
 				)
 					return;
-				if (observedDeadline !== undefined && !(entry?.metadataFlags & REPLICA)) return Promise.resolve();
 				if (isRocksDB && entry?.metadataFlags & REPLICA && entry.version === existingVersion) {
 					if (hasDerivedIndexRegistration(auditStore, tableId))
 						reserveLocalKey(tableRootStore, transaction as RocksTransaction);
-					const demotion = demoteReplica(entry, transaction, observedDeadline);
+					const demotion = demoteReplica(entry, transaction);
 					committed = true;
 					return trackMaintenanceCommit(
 						demotion.catch((error) => {
@@ -6736,7 +7104,7 @@ export function makeTable(options): TableResourceClass {
 			const writerReplicaEligible = Boolean(
 				residencyPolicy && writtenHere && replicaExpirationMs && hasSecondaryIndices()
 			);
-			if (writerReplicaEligible) openReplicaDeadlines(true);
+
 			checkValidId(id);
 			if (
 				residencyPolicy?.byAttribute &&
@@ -7159,6 +7527,24 @@ export function makeTable(options): TableResourceClass {
 									return;
 								}
 							}
+						}
+						if (
+							replaying &&
+							isRocksDB &&
+							audit &&
+							!replayFloorDecides(precedesExisting, txnTime, fullUpdate, existingRecord, recordUpdate) &&
+							replayRowHolds(
+								write,
+								existingEntry,
+								committedBy,
+								appendedLogKey,
+								options?.nodeId,
+								txnTime,
+								fullUpdate && precedesExisting === 0
+							)
+						) {
+							write.skipped = true;
+							return;
 						}
 						let hasOwnPendingHead = false;
 						let readsOwnStaging = false;
@@ -8156,7 +8542,6 @@ export function makeTable(options): TableResourceClass {
 							omitLocalRecord && !keepWriterReplica,
 							Boolean(baseEntry?.metadataFlags & INVALIDATED)
 						);
-					dropReplicaDeadline(id, existingEntry, transaction);
 
 					// Preserve an addressable audit head when the record and log clocks diverge, and always for a write
 					// whose identity is not its key, so a retry finds its own minted key here (`readsOwnStaging`). A
@@ -8219,6 +8604,7 @@ export function makeTable(options): TableResourceClass {
 						}
 					}
 					function writeCommit(storeRecord: boolean) {
+						const replicaDeadline = storeRecord && keepWriterReplica ? replicaDeadlineFor(expiresAt) : undefined;
 						// we need to write the commit. if storeRecord then we need to store the record, otherwise we just need to store the audit record
 						updateRecord(
 							id,
@@ -8249,6 +8635,7 @@ export function makeTable(options): TableResourceClass {
 								user: (context as any)?.user,
 								residencyId,
 								residencySlot,
+								replicaDeadline,
 								expiresAt,
 								auditExpiresAt,
 								recordVersion: txnTime,
@@ -8272,7 +8659,6 @@ export function makeTable(options): TableResourceClass {
 							storeRecord ? auditRecordToStore : (auditRecordToStore ?? recordUpdate)
 						);
 						if (storeRecord && keepWriterReplica) {
-							replicaDeadlines.putSync(id, replicaDeadlineFor(expiresAt), { transaction });
 							(transaction.replicaCommitNotifications ??= new Set()).add(noteReplicaStored);
 						}
 						if ((residencyId || write.residencyId) && audit && !isCopyApply && !transaction?.isRetry)
@@ -8290,6 +8676,7 @@ export function makeTable(options): TableResourceClass {
 								const stagedFlags =
 									(keepWriterReplica ? REPLICA : omitLocalRecord ? INVALIDATED : 0) |
 									(options?.localOnly ? LOCAL_ONLY : 0);
+								if (replicaDeadline !== undefined) staged.replicaDeadline = replicaDeadline;
 								if (stagedFlags) staged.metadataFlags = stagedFlags;
 								if (residencyId !== undefined && !keepWriterReplica) staged.residencyId = residencyId;
 								if (expiresAt >= 0) staged.expiresAt = expiresAt;
@@ -8531,7 +8918,7 @@ export function makeTable(options): TableResourceClass {
 					(this.constructor as any).source?.delete && !(context as any)?.source
 						? (this.constructor as any).source.delete.bind((this.constructor as any).source, id, undefined, context)
 						: undefined,
-				commit: (txnTime, existingEntry, retry, transaction: any) => {
+				commit: (txnTime, existingEntry, retry, transaction: any, committedBy?: DatabaseTransaction) => {
 					write.stagedEntry = undefined; // reset per round; set below once the removal is applied
 					write.superseded = false; // reset per round, as in the update path
 					write.skipped = false;
@@ -8566,12 +8953,17 @@ export function makeTable(options): TableResourceClass {
 							!priorStaged &&
 							outranksBoundary(txnTime, options?.nodeId, existingEntry.copiedDeleteBoundary)
 						)
-							stampCopiedDeleteBoundary(
-								id,
-								existingEntry,
-								{ version: txnTime, nodeId: options?.nodeId ?? 0 },
-								transaction
-							);
+							rewriteRecordMetadata(id, existingEntry, { version: txnTime, nodeId: options?.nodeId ?? 0 }, transaction);
+						write.skipped = true;
+						return;
+					}
+					if (
+						precedesExisting === 0 &&
+						committedBy?.isReplay &&
+						isRocksDB &&
+						audit &&
+						replayRowHolds(write, existingEntry, committedBy, txnLogKey, options?.nodeId, txnTime, true, 'delete')
+					) {
 						write.skipped = true;
 						return;
 					}
@@ -8616,7 +9008,7 @@ export function makeTable(options): TableResourceClass {
 						false,
 						Boolean((priorStaged ?? existingEntry)?.metadataFlags & INVALIDATED)
 					);
-					dropReplicaDeadline(id, existingEntry, transaction);
+
 					if (audit || trackDeletes) {
 						updateRecord(
 							id,
@@ -8676,8 +9068,6 @@ export function makeTable(options): TableResourceClass {
 			if (target.parseError) throw target.parseError; // if there was a parse error, we can throw it now
 			assertNestedQueryOptions(target.select, this.constructor);
 			if (fullTextFieldNames || hasRelationships) assertFullTextSelection(target.select);
-			let effectiveSelect: any;
-			const getColumns = (): ColumnsList => buildSelectColumns(effectiveSelect ?? target.select, attributes) ?? [];
 			if (target.checkPermission) {
 				// Direct instance callers may request the same one-shot operation gate used by the
 				// transactional Resource API. Application row filtering is explicit via target.rowFilter.
@@ -8688,6 +9078,7 @@ export function makeTable(options): TableResourceClass {
 					throw new AccessViolation((context as any).user);
 				}
 				if (allowed != null && typeof (allowed as any).then === 'function') {
+					const getColumns = (): ColumnsList => buildSelectColumns(target.select, attributes) ?? [];
 					const self = this;
 					const gatedResults: any = new ExtendedIterable();
 					let resolvedResults: any;
@@ -8720,75 +9111,18 @@ export function makeTable(options): TableResourceClass {
 					gatedResults.selectApplied = true;
 					gatedResults.getColumns = () =>
 						resolvedResults?.getColumns ? resolvedResults.getColumns() : (earlyColumns ??= getColumns());
-					gatedResults.iterate = (options: any = {}) => {
-						const asynchronous = options === true || options?.async;
-						const iterationOptions = options === true ? { async: true } : { ...options, async: true };
-						let returned = false;
-						let completed = false;
-						let iteratorPromise: Promise<AsyncIterator<any>>;
-						const finish = () => {
-							if (completed) return;
-							completed = true;
-							gatedResults.onDone?.();
-						};
-						const getIterator = () =>
-							(iteratorPromise ||= authorization.then((state: any) => {
-								if (state.error) throw state.error;
-								if (!state.allowed) throw new AccessViolation((context as any).user);
-								const results = state.results;
-								return results.iterate
-									? results.iterate(iterationOptions)
-									: results[Symbol.asyncIterator]
-										? results[Symbol.asyncIterator](iterationOptions)
-										: results[Symbol.iterator]();
-							}));
-						return {
-							next(value?: any) {
-								if (!asynchronous) {
-									throw new Error('Can not synchronously iterate while allowRead is asynchronous');
-								}
-								if (returned) return Promise.resolve({ value: undefined, done: true });
-								return getIterator().then(
-									(iterator) =>
-										returned
-											? { value: undefined, done: true }
-											: Promise.resolve(iterator.next(value)).then(
-													(result) => {
-														if (result.done) finish();
-														return result;
-													},
-													(error) => {
-														finish();
-														throw error;
-													}
-												),
-									(error) => {
-										finish();
-										throw error;
-									}
-								);
-							},
-							return(value?: any) {
-								returned = true;
-								finish();
-								return getIterator().then(
-									(iterator) => iterator.return?.(value) ?? { value, done: true },
-									() => ({ value, done: true })
-								);
-							},
-							throw(error: any) {
-								returned = true;
-								finish();
-								return getIterator().then(
-									(iterator) => {
-										if (iterator.throw) return iterator.throw(error);
-										throw error;
-									},
-									() => Promise.reject(error)
-								);
-							},
-						};
-					};
+					gatedResults.iterate = (options: any = {}) =>
+						deferredIterator(
+							options,
+							() =>
+								authorization.then((state: any) => {
+									if (state.error) throw state.error;
+									if (!state.allowed) throw new AccessViolation((context as any).user);
+									return state.results;
+								}),
+							() => gatedResults.onDone?.(),
+							'Can not synchronously iterate while allowRead is asynchronous'
+						);
 					return propagateSearchAuthorization(gatedResults, authorization);
 				}
 				if (!allowed) {
@@ -8801,18 +9135,70 @@ export function makeTable(options): TableResourceClass {
 				throw new ClientError('rowFilter must be synchronous');
 			}
 			if (context) context.lastModified = UNCACHEABLE_TIMESTAMP;
-
-			let conditions: any = searchConditions(target);
-			const id = target.id ?? this.getId();
-			if (id) {
-				conditions = [
-					{
-						attribute: null,
-						comparator: Array.isArray(id) ? 'prefix' : 'starts_with',
-						value: id,
-					},
-				].concat(conditions);
+			const sort = typeof target.sort === 'object' && target.sort;
+			if (sort && (sort.text !== undefined || sort.next)) {
+				const embedding = embedSortTexts(sort, context, target, target.id ?? this.getId());
+				if (embedding) return this.#searchAfterEmbedding(target, embedding, context, rowFilter);
 			}
+			return this.#searchSorted(target, sort, context, txn, rowFilter);
+		}
+
+		/** The search starts only after the model call, through `transaction()`: a model call has no deadline, so no read snapshot is reserved across it. */
+		#searchAfterEmbedding(target: RequestTarget, embedding: SortEmbedding, context: any, rowFilter: any): any {
+			const scope = context ?? {};
+			const search = (sort: any) =>
+				transaction(scope, () =>
+					this.#searchSorted(target, sort, context, txnForContext(scope), rowFilter, embedding.conditions)
+				);
+			if (target.explain || countPageApplies(target)) return embedding.sort.then(search);
+			const deferred: any = new ExtendedIterable();
+			let results: any;
+			let discarded = false;
+			const opening = embedding.sort
+				.then(
+					(sort) => (discarded ? [] : search(sort)),
+					(error) => {
+						if (discarded) return [];
+						throw error;
+					}
+				)
+				.then((searched) => {
+					results = searched;
+					if (discarded) searched.onDone?.();
+					return searched;
+				});
+			opening.catch(() => {});
+			carryThroughTransforms(deferred, SEARCH_OPENING, opening, SEARCH_OPENING_TRANSFORMS, false);
+			deferred.iterate = (options: any = {}) =>
+				deferredIterator(
+					options,
+					() => opening,
+					() => deferred.onDone?.(),
+					'Can not synchronously iterate a search whose sort embeds text'
+				);
+			deferred.onDone = () => {
+				deferred.onDone = null;
+				discarded = true;
+				embedding.abort();
+				results?.onDone?.();
+			};
+			deferred.selectApplied = true;
+			deferred.getColumns = () =>
+				results?.getColumns ? results.getColumns() : (buildSelectColumns(target.select, attributes) ?? []);
+			return deferred;
+		}
+
+		#searchSorted(
+			target: RequestTarget,
+			sort: any,
+			context: any,
+			txn: any,
+			rowFilter: any,
+			conditionList?: any[]
+		): any {
+			let effectiveSelect: any;
+			const getColumns = (): ColumnsList => buildSelectColumns(effectiveSelect ?? target.select, attributes) ?? [];
+			let conditions: any = withIdCondition(conditionList ?? searchConditions(target), target.id ?? this.getId());
 			// Never mutate the caller's conditions in place. Query planning annotates
 			// and restructures conditions as it runs — it pushes a `{ comparator: 'sort' }`
 			// pseudo-condition for index-order alignment, sets `descending`, caches
@@ -8862,7 +9248,6 @@ export function makeTable(options): TableResourceClass {
 			const prepared = TableResource._prepareQueryConditions(conditions, operator, target, context);
 			conditions = prepared.conditions;
 			const includeFullTextHighlights = prepared.includeFullTextHighlights;
-			let sort = typeof target.sort === 'object' && target.sort;
 			if (
 				TableResource.fullTextIndexes.length > 0 &&
 				conditionsContainFullText(conditions, TableResource.fullTextIndexes)
@@ -9039,7 +9424,7 @@ export function makeTable(options): TableResourceClass {
 				// since those never run the ensureLoaded-gated freshness check this transform
 				// otherwise applies unconditionally to every read.
 				const includeExpired = (target as any).includeExpired === true;
-				const transformToRecord = TableResource.transformEntryForSelect(
+				const transformToRecord = (this.constructor as typeof TableResource).transformEntryForSelect(
 					select,
 					context,
 					readTxn,
@@ -9065,24 +9450,8 @@ export function makeTable(options): TableResourceClass {
 				// count so the HTTP layer can emit a Content-Range. `exact` drains the full matched set once,
 				// windowing the page in the same pass; `estimated` returns just the page plus a cheap planner/
 				// table estimate. Opt-in only — the default streaming path below is untouched.
-				//
-				// Requires a bounded page AND window. Counting is a pagination feature; both the limit and the
-				// offset must be finite, non-negative integers, the limit no larger than MAX_COUNT_PAGE, and the
-				// window (offset + limit) no larger than MAX_EXACT_COUNT_SCAN. Anything else — a missing/
-				// oversized/non-finite/negative limit or offset (a bare collection GET, `{ limit: Infinity }`,
-				// `{ limit: NaN }`, `{ offset: -5, limit: 10 }`) or a deep-page window past the scan budget — falls through to the
-				// normal streaming path with no count. This bounds the offset too: without it a huge offset would
-				// postpone the exact guardrail (which only engages past the page) until that offset was scanned.
 				const pageLimit = target.limit as number;
-				if (
-					target.count &&
-					Number.isInteger(pageLimit) &&
-					pageLimit >= 0 &&
-					pageLimit <= MAX_COUNT_PAGE &&
-					Number.isInteger(offset) &&
-					offset >= 0 &&
-					offset + pageLimit <= MAX_EXACT_COUNT_SCAN
-				) {
+				if (countPageApplies(target)) {
 					const wantExact = target.count === 'exact';
 					const pageEnd = offset + pageLimit;
 					const countStart = performance.now();
@@ -10304,8 +10673,17 @@ export function makeTable(options): TableResourceClass {
 					if (!(entry.metadataFlags & (INVALIDATED | EVICTED)) || context?.onlyIfCached) return entry;
 					const id = entry.key;
 					if (hasSourceGet && !context?.noCache && !needsResidentLoad(entry, context)) {
-						const record = (entry.deref ? entry.deref() : entry.value) ?? primaryStore.getEntry(id)?.value;
-						if (record && staleResource(resourceClass, context, entry, record).allowStaleWhileRevalidate?.(entry, id)) {
+						let staleEntry = entry;
+						let record = entry.deref ? entry.deref() : entry.value;
+						if (record == null) {
+							// a collected lazy record: the hook reads the stale record from the entry it is given
+							staleEntry = primaryStore.getEntry(id);
+							record = staleEntry?.value;
+						}
+						if (
+							record &&
+							allowsStale(staleResource(resourceClass, context, entry, record), source, staleEntry, id, context)
+						) {
 							(staleKept ??= new WeakSet()).add(entry);
 							return selectionStopped ? SKIP : entry;
 						}
@@ -10399,10 +10777,16 @@ export function makeTable(options): TableResourceClass {
 				if (!request.reportProgress) throw new ClientError('checkpointInterval requires reportProgress');
 			}
 			const resumeGeneration = request.databaseGeneration;
-			const resuming = resumeGeneration !== undefined;
+			const resuming = resumeGeneration !== undefined || request.checkRetention === true;
 			if (resuming) {
+				// the floor alone cannot tell a replaced database, which a generation does
+				if (resumeGeneration === undefined && isRocksDB) {
+					throw new ClientError(
+						'checkRetention without databaseGeneration is for LMDB; name the generation on RocksDB'
+					);
+				}
 				if (typeof request.startTime !== 'number' || !Number.isFinite(request.startTime)) {
-					throw new ClientError('Resuming in a database generation requires a finite startTime');
+					throw new ClientError('A checked resume requires a finite startTime');
 				}
 				if (request.previousCount != null) {
 					throw new ClientError('previousCount can not be combined with a resume position');
@@ -10411,7 +10795,7 @@ export function makeTable(options): TableResourceClass {
 				const refusal =
 					(request.isCollection ?? thisId == null)
 						? resumeRefusal(auditStore, resumeGeneration, request.startTime)
-						: getDatabaseGeneration(auditStore)?.id === resumeGeneration
+						: resumeGeneration === undefined || getDatabaseGeneration(auditStore)?.id === resumeGeneration
 							? undefined
 							: new DatabaseGenerationChangedError();
 				if (refusal) throw refusal;
@@ -10423,10 +10807,16 @@ export function makeTable(options): TableResourceClass {
 				TableResource.assertSchemaMutable('enable auditing for a subscription');
 				table({ table: tableName, database: databaseName, schemaDefined, attributes, audit: true });
 			}
+			const inBand = (request as any)[RESENDS_RELOAD_IN_BAND] === true;
+			// Only a whole table's re-send covers what a copy changed: a record's cannot report that the copy removed
+			// it, and a prefix's scan range is not its scope (string-path descendants are missed, harper#3481, and other
+			// keys can fall inside it). Those end at a reload, on LMDB too.
+			const isCollection = request.isCollection ?? thisId == null;
+			const resendCoversScope = isCollection && thisId == null;
 			const state: SubscriberState = {
 				subscription: undefined,
 				thisId,
-				isCollection: request.isCollection ?? thisId == null,
+				isCollection,
 				rawEvents: Boolean(request.rawEvents),
 				getFullRecord: !request.rawEvents,
 				includeSuperseded: request.includeSuperseded ?? request.rawEvents ?? false,
@@ -10437,6 +10827,8 @@ export function makeTable(options): TableResourceClass {
 				reloadResnapshotPending: false,
 				reloadPending: false,
 				reportingProgress: false,
+				resendsReloadInBand: inBand && resendCoversScope,
+				endsAtReload: inBand && !resendCoversScope,
 			};
 			const { getFullRecord, includeSuperseded } = state;
 			const resnapshotsReload = !request.rawEvents && databaseName !== 'system';
@@ -10490,7 +10882,8 @@ export function makeTable(options): TableResourceClass {
 					}
 				: undefined;
 			// request.reportProgress, not reportingProgress: an LMDB consumer keeps positions it gets no certificate for
-			const replayRefusesReload = checkResume !== undefined || (resnapshotsReload && request.reportProgress);
+			const replayRefusesReload =
+				checkResume !== undefined || (resnapshotsReload && request.reportProgress && !state.resendsReloadInBand);
 			// Attach the request.listener BEFORE invoking the IIFE so that sync sends from the
 			// IIFE's prologue go directly to the listener via emit('data') instead of accumulating
 			// in subscription.queue. Without this, the IIFE can fill the queue past
@@ -10723,8 +11116,11 @@ export function makeTable(options): TableResourceClass {
 									return;
 								}
 								// a marker is table-wide, as the live broadcast delivers it
-								if (resnapshots) state.reloadPending = true;
-								else if (thisId == null || isReload || isDescendantId(thisId, id)) {
+								if (resnapshots) {
+									state.reloadPending = true;
+									fenceReload(state, auditRecord.txnLogKey);
+									if (!isActive()) return;
+								} else if (thisId == null || isReload || isDescendantId(thisId, id)) {
 									// as live delivery converts it: a live entry dropped during the replay is delivered only here
 									const event = eventFromAudit(
 										state,
@@ -10819,6 +11215,8 @@ export function makeTable(options): TableResourceClass {
 												new ResumeHistoryUnavailableError(RELOAD_REFUSAL)
 											);
 										state.reloadPending = true;
+										fenceReload(state, auditRecord.txnLogKey);
+										if (!isActive()) return;
 										continue;
 									}
 									const historyEntry = eventFromAudit(
@@ -11278,12 +11676,23 @@ export function makeTable(options): TableResourceClass {
 						write.skipped = true;
 						return;
 					}
+					// A reserved handle's admitted key; an unreserved one is a remote apply keyed by its context.
+					const appendedLogKey = reservedLocalKey(transaction) ?? (context as any)?.timestamp ?? txnTime;
+					if (
+						committedBy?.isReplay &&
+						isRocksDB &&
+						audit &&
+						keyed &&
+						precedes <= 0 &&
+						replayRowHolds(write, existingEntry, committedBy, appendedLogKey, options?.nodeId, txnTime)
+					) {
+						write.skipped = true;
+						return;
+					}
 					if (existingEntry === undefined && trackDeletes && !audit) {
 						scheduleCleanup();
 					}
 					logger.trace?.(`Publishing message to id: ${id}, timestamp: ${new Date(txnTime).toISOString()}`);
-					// A reserved handle's admitted key; an unreserved one is a remote apply keyed by its context.
-					const appendedLogKey = reservedLocalKey(transaction) ?? (context as any)?.timestamp ?? txnTime;
 					const priorStagedOp = keyed ? priorStagedWrite(write) : undefined;
 					const base = priorStagedOp?.stagedEntry ?? existingEntry;
 					const value = base?.value ?? null;
@@ -11322,6 +11731,7 @@ export function makeTable(options): TableResourceClass {
 								? (base?.residencySlot ?? existingEntry?.residencySlot)
 								: undefined,
 							expiresAt: base?.expiresAt,
+							replicaDeadline: base?.replicaDeadline,
 							nodeId: options?.nodeId,
 							viaNodeId: options?.viaNodeId,
 							transaction,
@@ -11346,6 +11756,7 @@ export function makeTable(options): TableResourceClass {
 							metadataFlags,
 							residencyId: base?.residencyId,
 							expiresAt: base?.expiresAt,
+							replicaDeadline: base?.replicaDeadline,
 							residencySlot: residencyPolicy?.byAttribute
 								? (base?.residencySlot ?? existingEntry?.residencySlot)
 								: undefined,
@@ -11391,6 +11802,8 @@ export function makeTable(options): TableResourceClass {
 					requiresExclusiveCommit: Boolean(residencyPolicy) || isResidencyMapTable,
 					skipReplicationConfirmation: true,
 					commit: (txnTime: number, _existingEntry: any, _retry: any, transaction: any) => {
+						// before the marker is staged, so a subscription that registers after the append samples its key
+						if (isRocksDB) raiseUnresumableThrough(auditStore.rootStore, reservedLocalKey(transaction));
 						return updateRecord(
 							null, // recordId: null — a whole-table signal, not a per-row change
 							undefined, // no record to store: this writes the audit entry only
@@ -11989,28 +12402,29 @@ export function makeTable(options): TableResourceClass {
 				recordCount,
 			};
 		}
-		static async getReplicaStats(options?: { exactCount?: boolean }): Promise<ReplicaStats | undefined> {
-			const store = isRocksDB ? openReplicaDeadlines() : undefined;
-			if (!store) return undefined;
-			const { recordCount: count, estimatedRange } = await TableResource.getRecordCount({
-				exactCount: options?.exactCount,
-				store,
-			});
-			let walked = 0;
-			let sampledSize = 0;
-			for (const { key } of store.getRange({ snapshot: false })) {
-				const entry = primaryStore.getEntry(key);
-				if (entry?.metadataFlags & REPLICA) {
-					sampledSize += entry.size ?? 0;
-					if (entry.metadataFlags & HAS_BLOBS) {
-						findBlobsInObject(entry.value, (blob) => {
-							if (blob.size) sampledSize += blob.size;
-						});
-					}
+		static async getReplicaStats({ exactCount = false } = {}): Promise<ReplicaStats | undefined> {
+			if (!replicaExpirationMs || !residencyPolicy || !hasSecondaryIndices()) return;
+			if (!exactCount) {
+				const shared = sharedReplicaStats();
+				for (;;) {
+					const generation = Atomics.load(shared, 0);
+					if (!generation) return;
+					const slot = 1 + 2 * Number(generation & 1n);
+					const count = Number(Atomics.load(shared, slot));
+					const sizeEstimate = Number(Atomics.load(shared, slot + 1));
+					if (generation === Atomics.load(shared, 0)) return { count, sizeEstimate };
 				}
-				if (++walked === REPLICA_SIZE_SAMPLE) break;
 			}
-			return { count, estimatedRange, sizeEstimate: walked ? Math.round((sampledSize / walked) * count) : 0 };
+			const tally = { count: 0, sampleBytes: 0 };
+			let walked = 0;
+			for (const entry of primaryStore.getRange({ versions: true, lazy: true, snapshot: false })) {
+				if (entry.metadataFlags & REPLICA) tallyReplica(tally, entry);
+				if (++walked % COUNT_YIELD_INTERVAL === 0) {
+					await rest();
+					if (disposed) return;
+				}
+			}
+			return { count: tally.count, sizeEstimate: estimatedReplicaBytes(tally) };
 		}
 		/**
 		 * When attributes have been changed, we update the accessors that are assigned to this table
@@ -12770,7 +13184,7 @@ export function makeTable(options): TableResourceClass {
 						.finally(releaseFullTextClearFence);
 				try {
 					promises.push(primaryStore.clear());
-					if (isRocksDB && openReplicaDeadlines()) promises.push(replicaDeadlines.clear());
+
 					for (const key in indices) {
 						const index = indices[key];
 						index.customIndex?.resetDerivedStorage?.();
@@ -12807,11 +13221,7 @@ export function makeTable(options): TableResourceClass {
 			const resolvedDeadline = deadline ?? startedAt + timeoutMilliseconds;
 			stopMaintenance();
 			const timeoutError = () => new DatabaseDrainTimeoutError(databaseName, timeoutMilliseconds);
-			await settleBeforeDeadline(
-				[lastEvictionCompletion, recordExpirationCompletion, lastReplicaSweep],
-				resolvedDeadline,
-				timeoutError
-			);
+			await settleBeforeDeadline([lastEvictionCompletion, recordExpirationCompletion], resolvedDeadline, timeoutError);
 			for (;;) {
 				const pending = [...maintenanceCommits];
 				if (pending.length === 0) return;
@@ -12823,7 +13233,7 @@ export function makeTable(options): TableResourceClass {
 			maintenanceClosed = false;
 			lastCleanupInterval = undefined;
 			if (expirationScanScheduled || evictionMs || retainExpiryScan) scheduleCleanup();
-			if (replicaEvictionArmed) scheduleReplicaSweep();
+			if (replicaEvictionArmed) armReplicaEviction();
 			if (expiresAtProperty && !recordExpirationInterval) runRecordExpirationEviction();
 		}
 		static _readTxnForContext(context) {
@@ -12909,6 +13319,10 @@ export function makeTable(options): TableResourceClass {
 	defaultAllowReads.add(TableResource.prototype.allowRead);
 	try {
 		TableResource.updatedAttributes(); // on creation, update accessors as well
+		// Cold cleanup also covers replicas admitted before an index was dropped.
+		// Select the joint interval before a catalog TTL arms the first timer.
+		replicaTableKnown = Boolean(options.catalogMayHaveReplicas);
+		replicaEvictionArmed = Boolean(replicaTableKnown && replicaExpirationMs);
 		// anything but absent or zero is validated here: a peer's definition reaches a create unvalidated
 		if ((expirationMs !== undefined && expirationMs !== 0) || evictionMs !== 0) {
 			ttlFromLoad = true;
@@ -12928,12 +13342,10 @@ export function makeTable(options): TableResourceClass {
 		let armers = replicaEvictionArmers.get(armerKey);
 		if (!armers) replicaEvictionArmers.set(armerKey, (armers = new Set()));
 		armers.add(armReplicaEviction);
-		if (options.replicaDeadlines) {
-			openReplicaDeadlines();
-			if (replicaExpirationMs) armReplicaEviction();
-		}
+		if (replicaEvictionArmed) armReplicaEviction();
 	}
 	registerStoreTable(primaryStore, () => isNodeLocalTable(TableResource));
+	tableSubscribeMethods.add(TableResource.prototype.subscribe);
 	return TableResource;
 	/**
 	 * Every subscription's live listener, one function for the table: the commit broadcast calls it with
@@ -12946,7 +13358,9 @@ export function makeTable(options): TableResourceClass {
 			if (isLockControlType(auditRecord.type)) return;
 			if (auditRecord.type === 'reload' && !state.rawEvents && databaseName !== 'system') {
 				// back-filled rows have no history, so a progress certificate cannot pass the marker
-				if (state.reportingProgress) return void this.close(new ResumeHistoryUnavailableError(RELOAD_REFUSAL));
+				if ((state.reportingProgress && !state.resendsReloadInBand) || state.endsAtReload)
+					return void this.close(new ResumeHistoryUnavailableError(RELOAD_REFUSAL));
+				fenceReload(state, txnLogKey);
 				if (state.pendingRealTimeQueue) return void (state.reloadPending = true);
 				return scheduleReloadResnapshot(state);
 			}
@@ -13001,6 +13415,7 @@ export function makeTable(options): TableResourceClass {
 			planFloor,
 			checkpointScopeId,
 			filtersWithoutKey,
+			unresumableThrough: isRocksDB ? unresumableThrough(auditStore.rootStore) : 0,
 			live: false,
 			floor: undefined,
 			replayLeftEntriesToLive: false,
@@ -13010,6 +13425,7 @@ export function makeTable(options): TableResourceClass {
 			queueSend: subscription.send,
 		};
 		subscription.progressState = progress;
+		subscription.unresumableThrough = progress.unresumableThrough;
 		subscription.sentCount = 0;
 		subscription.send = sendTrackingLate;
 		subscription.lowestLateUnconsumed = (consumed: number) => lowestLateUnconsumed(subscription, consumed);
@@ -13019,18 +13435,39 @@ export function makeTable(options): TableResourceClass {
 		subscription.checkpointFloor = (holds?: Map<number, number>) => subscriptionCheckpointFloor(subscription, holds);
 		if (request.checkpointInterval !== undefined) {
 			let lastEmitted: string | undefined;
-			const timer = setInterval(() => {
-				if (!isSubscriptionActive(subscription)) return clearInterval(timer);
+			// What the last checkpoint was computed from. A capture of equal floors keeps their object, and a queue
+			// that nothing entered or left holds what it held, so the same three mean the same checkpoint.
+			let emittedFloors: CertifiedFloors | undefined;
+			let emittedQueued = 0;
+			let emittedSent = 0;
+			progress.emitCheckpoint = () => {
+				// a replay's boundaries can name origins the client's token did not, so they wait for the replay to be verified
+				if (!progress.live) return;
 				try {
+					const floors = certifiedFloors(subscription);
+					const queued = subscription.queue?.length ?? 0;
+					if (
+						floors !== undefined &&
+						floors === emittedFloors &&
+						queued === emittedQueued &&
+						(queued === 0 || subscription.sentCount === emittedSent)
+					)
+						return;
 					const checkpoint = subscription.checkpoint!();
 					if (!checkpoint) return;
 					const encoded = JSON.stringify(checkpoint);
-					if (encoded === lastEmitted) return;
+					if (encoded !== lastEmitted && !subscription.send({ type: 'checkpoint', checkpoint })) return;
 					lastEmitted = encoded;
-					subscription.send({ type: 'checkpoint', checkpoint });
+					emittedFloors = floors;
+					emittedQueued = subscription.queue?.length ?? 0;
+					emittedSent = subscription.sentCount;
 				} catch (error) {
 					failSubscription(subscription, error);
 				}
+			};
+			const timer = setInterval(() => {
+				if (!isSubscriptionActive(subscription) || !progress.emitCheckpoint) return clearInterval(timer);
+				progress.emitCheckpoint();
 			}, request.checkpointInterval);
 			timer.unref?.();
 			subscription.on('close', () => clearInterval(timer));
@@ -13105,6 +13542,8 @@ export function makeTable(options): TableResourceClass {
 		// a certified subscription takes every live entry from here: the key gate would drop a late
 		// lower-key commit that a floor then certifies as delivered
 		subscription.ungated = true;
+		// a consumer that drops before the first interval would otherwise hold no checkpoint
+		progress.emitCheckpoint?.();
 	}
 	function replayBoundaries(progress: ProgressState): Map<string, MemberBoundary> | undefined {
 		if (!progress.plan) return;
@@ -13139,6 +13578,9 @@ export function makeTable(options): TableResourceClass {
 			if (held < boundary) boundary = held;
 			boundaries.set(state.name, { boundary, generation: state.generation! });
 		}
+		// the local log is where a reload marker lies, and a resume reads it from the folded start
+		const localStart = resumeBoundary(boundaries, certified.origins.get(0)?.name);
+		if (!(localStart > subscription.progressState.unresumableThrough)) return;
 		return boundaries;
 	}
 	function currentBoundaries(subscription: any, holds?: Map<number, number>) {
@@ -13272,6 +13714,7 @@ export function makeTable(options): TableResourceClass {
 	// omitCurrent initial-snapshot scan.
 	async function* currentScopeRecords(state: SubscriberState) {
 		const { thisId, subscription } = state;
+		if (!isSubscriptionActive(subscription)) return;
 		if (state.isCollection) {
 			let sinceYield = 0;
 			let now = Date.now();
@@ -13291,7 +13734,8 @@ export function makeTable(options): TableResourceClass {
 				if (isHiddenExpiry(expiresAt, now)) continue;
 				yield { id, localTime, value, version, type: 'put', size, fromScan: true };
 				if (subscription.queue?.length > EVENT_HIGH_WATER_MARK) {
-					if ((await subscription.waitForDrain()) === false) return;
+					// the queue can drain and then close before this resumes
+					if ((await subscription.waitForDrain()) === false || !isSubscriptionActive(subscription)) return;
 					now = Date.now();
 				}
 			}
@@ -13330,8 +13774,16 @@ export function makeTable(options): TableResourceClass {
 		}
 	}
 	async function sendCurrentScope(state: SubscriberState): Promise<boolean> {
-		for await (const record of currentScopeRecords(state)) {
-			if (!sendSubscriptionEvent(state, record)) return false;
+		try {
+			for await (const record of currentScopeRecords(state)) {
+				if (!sendSubscriptionEvent(state, record)) return false;
+			}
+		} catch (error) {
+			if (!state.resendsReloadInBand) throw error;
+			// An event stream sends its client what the subscription closes with, and a fault's message is the
+			// server's. The client's position is void either way: the records it was owed did not all arrive.
+			logger.error?.(`Error re-sending ${tableName} after a reload:`, error);
+			throw new ResumeHistoryUnavailableError(RESEND_FAILURE);
 		}
 		return isSubscriptionActive(state.subscription);
 	}
@@ -14264,7 +14716,8 @@ export function makeTable(options): TableResourceClass {
 				recordActionBinary(!needsSourceData, 'cache-hit', tableName);
 			}
 			if (needsSourceData) {
-				const servesStale = Boolean(entry?.value && resource?.allowStaleWhileRevalidate?.(entry, id));
+				// no resource means a forced load
+				const servesStale = Boolean(entry?.value && resource && allowsStale(resource, source, entry, id, context));
 				if (servesStale) {
 					let acquired: boolean;
 					try {
@@ -14332,6 +14785,152 @@ export function makeTable(options): TableResourceClass {
 			!primaryStore.encoder.resolvedAttributeNames?.has(name)
 		);
 	}
+	/** A leading index's checks run here only when no condition can lead instead (#searchSorted plans the rest). */
+	function embedSortTexts(sort: any, context: any, target: any, id: any): SortEmbedding | undefined {
+		let textsByAttribute: Map<string, { attribute: any; orders: any[] }> | undefined;
+		let texts = 0;
+		for (let order = sort; order; order = order.next) {
+			if (order.text === undefined) continue;
+			// every text is billed before the row limit applies
+			if (++texts > MAX_SORT_TEXTS) throw new ClientError(`A sort can embed at most ${MAX_SORT_TEXTS} texts`);
+			const name = Array.isArray(order.attribute) ? order.attribute.join('.') : order.attribute;
+			if (typeof order.text !== 'string' || order.text.trim() === '')
+				throw new ClientError(`The sort text for "${name}" must be a non-empty string`);
+			if (order.target !== undefined) throw new ClientError(`A sort on "${name}" can have text or a target, not both`);
+			if (order.model !== undefined)
+				throw new ClientError(`A sort can not set a model; its text is embedded with the @embed model of "${name}"`);
+			const attributeName =
+				Array.isArray(order.attribute) && order.attribute.length === 1 ? order.attribute[0] : order.attribute;
+			const attribute = typeof attributeName === 'string' ? findAttribute(attributes, attributeName) : undefined;
+			if (!attribute?.embed) {
+				if (typeof attributeName === 'string' && !attribute)
+					throw new ClientError(`${name} is not a defined attribute`, 404);
+				throw new ClientError(`A sort with text requires an @embed attribute of this table, and "${name}" is not one`);
+			}
+			const customIndex = indices[attribute.name]?.customIndex;
+			if (typeof customIndex?.exactDistance !== 'function')
+				throw new ClientError(`A sort with text requires a vector index, and "${name}" has none`);
+			customIndex.exactDistance({ target: [], distance: order.distance }, null);
+			textsByAttribute ??= new Map();
+			let group = textsByAttribute.get(attribute.name);
+			if (!group) textsByAttribute.set(attribute.name, (group = { attribute, orders: [] }));
+			group.orders.push(order);
+		}
+		if (!textsByAttribute) return;
+		// the caller can change its sort objects while the model answers, so the search uses a copy made now
+		const captured = copySortChain(sort);
+		const copies = new Map();
+		for (let order = sort, copy = captured; order; order = order.next, copy = copy.next) copies.set(order, copy);
+		for (const group of textsByAttribute.values()) group.orders = group.orders.map((order) => copies.get(order));
+		for (let order = sort; order; order = order.next) {
+			if (order.text !== undefined) continue;
+			if (fullTextFieldNames) assertRecordField(order.attribute);
+			const attribute =
+				Array.isArray(order.attribute) && order.attribute.length === 1 ? order.attribute[0] : order.attribute;
+			if (typeof attribute === 'string') indices[attribute]?.customIndex?.exactDistance?.(order, null);
+		}
+		// read once, so a one-shot iterator gives the preflight and the search the same conditions
+		const conditionList = searchConditions(target);
+		const prepared = TableResource._prepareQueryConditions(
+			cloneConditions(withIdCondition(conditionList, id)),
+			target.operator,
+			target,
+			context
+		).conditions;
+		if (TableResource.fullTextIndexes.length > 0 && conditionsContainFullText(prepared, TableResource.fullTextIndexes))
+			throw new ClientError('Full-text results can only use descending $score order', 400);
+		const head = sort.attribute;
+		const headName = Array.isArray(head) ? head.join('.') : head;
+		if (head == null && target.operator !== 'or') throw new ClientError('Sort requires an attribute');
+		if (
+			head != null &&
+			target.operator !== 'or' &&
+			!findAttribute(attributes, head) &&
+			!prepared.some((condition) => flattenKey(condition.attribute) === flattenKey(head))
+		)
+			throw new ClientError(`${headName} is not a defined attribute`, 404);
+		// a condition on the sort's own attribute would order the search in its place
+		if (
+			sort.text !== undefined &&
+			target.operator !== 'or' &&
+			prepared.some((condition) => flattenKey(condition.attribute) === flattenKey(head))
+		)
+			throw new ClientError(
+				`A sort with text on "${headName}" can not be combined with a condition on "${headName}"; sort by the condition's target`
+			);
+		const headAttribute = head != null && findAttribute(attributes, head);
+		if (
+			prepared.length === 0 &&
+			!target.allowFullScan &&
+			headAttribute &&
+			!headAttribute.indexed &&
+			!headAttribute.isPrimaryKey
+		)
+			throw new ClientError(`${headName} is not indexed and not combined with any other conditions`, 404);
+		if (prepared.length === 0 && !target.explain) {
+			const leading = Array.isArray(head) && head.length === 1 ? head[0] : head;
+			if (typeof leading === 'string')
+				indices[leading]?.customIndex?.searchDistance?.(
+					sort.descending,
+					sort.distance,
+					sort.maxIndexLagMilliseconds,
+					sort.waitForIndexMilliseconds
+				);
+		}
+		const controller = new AbortController();
+		const signal = context?.signal ? AbortSignal.any([controller.signal, context.signal]) : controller.signal;
+		const vectors = new Map<any, number[]>();
+		const embedded = [];
+		for (const [name, { attribute, orders }] of textsByAttribute) {
+			embedded.push(
+				embedQueryTexts(
+					orders.map((order) => order.text),
+					attribute.embed,
+					name,
+					signal
+				).then((embeddings) => orders.forEach((order, index) => vectors.set(order, embeddings[index])))
+			);
+		}
+		return {
+			sort: (context?.signal ? settleOrAbort(Promise.all(embedded), context.signal) : Promise.all(embedded)).then(
+				() => withEmbeddedTargets(captured, vectors),
+				(error) => {
+					controller.abort();
+					if (context?.signal?.aborted && error === context.signal.reason)
+						throw Object.assign(requestAbortedError(), { cause: error });
+					throw error;
+				}
+			),
+			abort: () => controller.abort(),
+			conditions: conditionList,
+		};
+	}
+
+	function clockLink(context: Context): any {
+		if (!isRocksDB || context?.timestamp) return;
+		for (let txn: any = context?.transaction; txn && !isReleasedTransaction(txn); txn = txn.next) {
+			if (txn.db?.path !== primaryStore.path) continue;
+			return txn.open === TRANSACTION_STATE.OPEN ? txn : undefined;
+		}
+	}
+
+	function pinnedClock(link: any): number | undefined {
+		return link && (link.timestamp || reservedLocalKey(link.transaction));
+	}
+
+	// A fill handed to a transaction from outside its snapshot can be versioned above its clock; a clock no write has
+	// pinned yet moves past it, so the transaction's own later write still supersedes the fill. A read never mints
+	// the key: the write's reservation issues and covers it.
+	function advanceClockPast(link: any, version: number): void {
+		if (!pinnedClock(link)) moveClockPast(link?.transaction, version);
+	}
+
+	function moveClockPast(handle: any, version: number): void {
+		if (!handle || !(version > 0) || handle.getTimestamp() > version) return;
+		const clock = (primaryStore as RocksDatabase).getMonotonicTimestamp();
+		if (clock > version) handle.setTimestamp(clock);
+	}
+
 	function txnForContext(context: Context) {
 		let transaction = context?.transaction;
 		if (isReleasedTransaction(transaction)) transaction = undefined;
@@ -14532,6 +15131,54 @@ export function makeTable(options): TableResourceClass {
 		resourceClass._updateResource(resource, entry);
 		resource.setRecord(record);
 		return resource;
+	}
+	function allowsStale(resource, source, entry: Entry, id: Id, context: Context): boolean {
+		let allowed;
+		if (typeof resource.allowStaleWhileRevalidate === 'function')
+			allowed = resource.allowStaleWhileRevalidate(entry, id);
+		else if (context?.noCache || context?.mustRevalidate) allowed = false;
+		else if (typeof source?.allowStaleWhileRevalidate === 'function')
+			allowed = source.allowStaleWhileRevalidate(entry, id);
+		else if (typeof source === 'function' && sourceDefinesInstanceHook(source)) {
+			const sourceInstance = new source(id, context);
+			// an instance field can shadow an inherited hook
+			if (typeof sourceInstance.allowStaleWhileRevalidate === 'function')
+				allowed = sourceInstance.allowStaleWhileRevalidate(entry, id);
+		}
+		if (typeof allowed?.then === 'function') {
+			allowed.then(undefined, (error) => logger.warn?.(error));
+			allowed = false;
+			if (!asyncStaleHookWarned) {
+				asyncStaleHookWarned = true;
+				logger.warn?.(
+					`allowStaleWhileRevalidate for table "${tableName}" returned a promise, which does not allow serving a stale record; return a boolean synchronously.`
+				);
+			}
+		}
+		if (allowed && entry.expiresAt != undefined && !evictionMs && !staleWithoutEvictionWarned) {
+			staleWithoutEvictionWarned = true;
+			logger.warn?.(
+				`Table "${tableName}" allows stale-while-revalidate but has no eviction time, so its next cleanup scan removes expired records and later reads wait for the source. Set an eviction time (@table(eviction: ...) or the sourcedFrom eviction option) to keep serving stale records.`
+			);
+		}
+		return Boolean(allowed);
+	}
+	function sourceDefinesInstanceHook(source): boolean {
+		let defines = sourceInstanceHooks.get(source);
+		if (defines === undefined) {
+			defines = false;
+			// own properties only: reading through the Proxy at the end of a resource prototype chain runs its get trap
+			for (let prototype = source.prototype; prototype && prototype !== Object.prototype;) {
+				const descriptor = Object.getOwnPropertyDescriptor(prototype, 'allowStaleWhileRevalidate');
+				if (descriptor) {
+					defines = typeof descriptor.value === 'function';
+					break;
+				}
+				prototype = Object.getPrototypeOf(prototype);
+			}
+			sourceInstanceHooks.set(source, defines);
+		}
+		return defines;
 	}
 	function isPrimaryKeyAttribute(attribute) {
 		return (
@@ -14738,6 +15385,309 @@ export function makeTable(options): TableResourceClass {
 		return Boolean(entry?.metadataFlags & INVALIDATED) && isAuditEntryWrite(entry, { txnLogKey, nodeId });
 	}
 
+	/** Below the audit floor an older write applies only its commutative ops, so nothing else needs proof. */
+	function replayFloorDecides(
+		precedesExisting: number,
+		txnTime: number,
+		fullUpdate: boolean,
+		existingRecord: any,
+		recordUpdate: any
+	): boolean {
+		if (precedesExisting >= 0) return false;
+		const auditFloor = readAuditFloorForReplay();
+		if (!(Number.isFinite(auditFloor) && txnTime < auditFloor)) return false;
+		return fullUpdate || existingRecord == null || !hasCommutativeOp(recordUpdate);
+	}
+
+	/** Replay finds its own entry in the log either way, so only the committed row can prove it holds the write. */
+	function replayRowHolds(
+		write: any,
+		existingEntry: Entry | undefined,
+		committedBy: DatabaseTransaction,
+		txnLogKey: number,
+		nodeId: number | undefined,
+		version: number,
+		fillsStub = false,
+		ends?: 'delete' | 'invalidate'
+	): boolean {
+		// the store holds a transaction whole: once this record's earlier write in it re-applied, the later ones must
+		if (followsAppliedWrite(write)) return false;
+		const row = identityBase(write, existingEntry, committedBy);
+		if (!row) return false;
+		const origin = nodeId ?? 0;
+		const id = write.key;
+		const recordKey = replayRecordKey(id);
+		if (
+			fillsStub &&
+			needsOwnerBody(id, row) &&
+			frameEnd(committedBy, txnLogKey, origin, recordKey)?.type !== 'invalidate'
+		)
+			return false;
+		// a row the write's own transaction left shows how that transaction ended for the record; live apply logs a
+		// delete or invalidate at a tie with a row that does not, such as a base copy at the same identity
+		const showsFrameEnd = () => {
+			if (!ends) return true;
+			const end = frameEnd(committedBy, txnLogKey, origin, recordKey);
+			if (!end || end.patchedAfter) return false;
+			if (end.type === 'delete') return row.value == null;
+			if (end.type === 'invalidate') return Boolean(row.metadataFlags & INVALIDATED);
+			if (row.value == null || row.metadataFlags & INVALIDATED) return false;
+			try {
+				const put = end.entry.getValue(primaryStore);
+				return put != null && typeof put === 'object' && isDeepStrictEqual(storedFields(row.value), storedFields(put));
+			} catch {
+				return false;
+			}
+		};
+		let atRow = true;
+		const budget = { steps: MAX_OUT_OF_ORDER_AUDIT_DEPTH };
+		let unreadable = false;
+		const lookup = (key: number, keyNodeId: number | undefined, wanted?: number) => {
+			if (keyNodeId == null) {
+				const found = originLessEntry(committedBy, key, recordKey, wanted);
+				if (found === null) unreadable = true;
+				return found ?? undefined;
+			}
+			const entries = replayLoggedEntries(committedBy, key, keyNodeId, recordKey);
+			if (entries === null) unreadable = true;
+			return entries?.find((entry) => entry.version === wanted) ?? entries?.[0];
+		};
+		let refs = row.additionalAuditRefs;
+		let headVersion = row.version;
+		let headNodeId: number | undefined = row.nodeId ?? 0;
+		for (;;) {
+			if (refs?.length && auditRefIndex(refs, txnLogKey, origin) >= 0) return true;
+			const head = boundedAuditHead(id, headVersion, headNodeId, refs, budget, lookup);
+			if (!head || head.txnLogKey == null || unreadable) return false;
+			if (refs?.length && !replayHeadVerified(head, headVersion, headNodeId, refs, recordKey, committedBy, budget))
+				return false;
+			const key = head.txnLogKey;
+			const keyOrigin = head.nodeId;
+			// with no refs the head's key is its version, and the replayed write at that key and version wrote the row:
+			// live apply discards a peer's update or relocate at its own ref-less identity without logging it, and a
+			// local key is minted once, never from a caller's value (reserveLocalKey)
+			if (!refs?.length && key === txnLogKey && keyOrigin === origin && version === headVersion)
+				return !atRow || showsFrameEnd();
+			if (--budget.steps < 0) return false;
+			let entry = head.entry;
+			if (!entry && keyOrigin == null) {
+				entry = originLessEntry(committedBy, key, recordKey, headVersion);
+			} else if (!entry) {
+				entry = replayLoggedEntries(committedBy, key, keyOrigin, recordKey)?.find(
+					(logged) => logged.version === headVersion
+				);
+			}
+			if (!entry) return false;
+			if (key === txnLogKey && (keyOrigin ?? entry.nodeId ?? 0) === origin) return !atRow || showsFrameEnd();
+			if (!(entry.version >= version)) return false;
+			atRow = false;
+			refs = entry.previousAdditionalAuditRefs;
+			headVersion = entry.previousVersion;
+			headNodeId = entry.previousNodeId;
+		}
+	}
+
+	function boundedAuditHead(
+		id: Id,
+		version: number | undefined,
+		nodeId: number | undefined,
+		refs: Array<{ version: number; nodeId: number }> | undefined,
+		budget: { steps: number },
+		lookup: (key: number, keyNodeId: number | undefined, version: number | undefined) => any
+	): { txnLogKey: number | undefined; nodeId: number | undefined; entry?: any } | undefined {
+		const steps = resolveAuditHeadSteps(id, version, nodeId, refs, lookup);
+		let result = steps.next();
+		while (!result.done) {
+			if (--budget.steps < 0) return;
+			result = steps.next();
+		}
+		return result.value;
+	}
+
+	/**
+	 * A head no ref names is the entry logged at the record's version, which stands in for the head only when every
+	 * ref is readable and none of a ref's entries is itself at that version.
+	 */
+	function replayHeadVerified(
+		head: { txnLogKey: number | undefined; nodeId: number | undefined; entry?: any },
+		headVersion: number | undefined,
+		headNodeId: number | undefined,
+		refs: Array<{ version: number; nodeId: number }>,
+		recordKey: string,
+		committedBy: DatabaseTransaction,
+		budget: { steps: number }
+	): boolean {
+		if (!head.entry) return false;
+		if (head.nodeId != null && auditRefIndex(refs, head.txnLogKey, head.nodeId) >= 0) return true;
+		for (const ref of refs) {
+			if (--budget.steps < 0) return false;
+			const entries = replayLoggedEntries(committedBy, ref.version, ref.nodeId ?? 0, recordKey);
+			if (
+				!entries?.length ||
+				entries.some(
+					(entry) => entry.version === headVersion && (headNodeId == null || (entry.nodeId ?? 0) === headNodeId)
+				)
+			)
+				return false;
+		}
+		return true;
+	}
+
+	/**
+	 * The last put, delete or invalidate of the record in a write's transaction, and whether another write followed
+	 * it; null when its log could not be read.
+	 */
+	function frameEnd(
+		committedBy: DatabaseTransaction,
+		txnLogKey: number,
+		origin: number,
+		recordKey: string
+	): { type: string; entry: any; patchedAfter: boolean } | null | undefined {
+		const entries = replayLoggedEntries(committedBy, txnLogKey, origin, recordKey);
+		if (entries === null) return null;
+		let end: { type: string; entry: any; patchedAfter: boolean } | undefined;
+		for (const entry of entries ?? []) {
+			if (entry.type === 'put' || entry.type === 'delete' || entry.type === 'invalidate')
+				end = { type: entry.type, entry, patchedAfter: false };
+			else if (end && entry.type !== 'message') end.patchedAfter = true;
+		}
+		return end;
+	}
+
+	/**
+	 * This record's entries at a log key as `getSync` reads them, from the origin's own log or else its entries in
+	 * `local`; null when that log could not be read there.
+	 */
+	function replayLoggedEntries(
+		committedBy: DatabaseTransaction,
+		txnLogKey: number,
+		origin: number,
+		recordKey: string
+	): any[] | null | undefined {
+		const ownLog = Boolean(auditStore.logById(origin));
+		if (!ownLog && !auditStore.isLocalOrigin(origin)) return;
+		const logId = ownLog ? origin : 0;
+		const scan = replayLogScan(committedBy, txnLogKey, logId);
+		if (scan === null) return null;
+		const entries = scan.get(recordKey);
+		// local also holds the entries of origins without a log of their own
+		if (logId !== 0 || !entries || entries.every((entry) => (entry.nodeId ?? 0) === origin)) return entries;
+		return entries.filter((entry) => (entry.nodeId ?? 0) === origin);
+	}
+
+	function readAuditFloorForReplay(): number {
+		try {
+			return getAuditFloor(auditStore);
+		} catch {
+			return Infinity;
+		}
+	}
+
+	/**
+	 * This record's entry at a log key no origin was recorded for, carrying the version its successor recorded, read
+	 * from every log at once as `getSync` reads such a key. None when two origins logged one there, since either could
+	 * be the predecessor, or below the audit floor, where pruning can have removed the real one; null when a log could
+	 * not be read.
+	 */
+	function originLessEntry(
+		committedBy: DatabaseTransaction,
+		txnLogKey: number,
+		recordKey: string,
+		version: number | undefined
+	): any {
+		if (!(txnLogKey >= readAuditFloorForReplay())) return;
+		const scan = replayLogScan(committedBy, txnLogKey, undefined);
+		if (scan === null) return null;
+		let found: any;
+		for (const entry of scan.get(recordKey) ?? []) {
+			if (entry.version !== version) continue;
+			if (found && (found.nodeId ?? 0) !== (entry.nodeId ?? 0)) return;
+			found ??= entry;
+		}
+		return found;
+	}
+
+	/** One log's transactions at a log key, or every log's, by table and record key, kept for the run within its bound. */
+	function replayLogScan(
+		committedBy: DatabaseTransaction,
+		txnLogKey: number,
+		logId: number | undefined
+	): ReplayLogScan {
+		const run = committedBy.replayRun ?? committedBy;
+		let cache = replayRunScans.get(run);
+		if (!cache)
+			replayRunScans.set(run, (cache = { entries: 0, scans: new Map(), evictions: new Map(), refused: new Set() }));
+		const scanKey = `${logId ?? '*'}:${txnLogKey}`;
+		const cached = cache.scans.get(scanKey);
+		if (cached) {
+			cache.scans.delete(scanKey);
+			cache.scans.set(scanKey, cached);
+			return cached.records;
+		}
+		let records: ReplayLogScan = new Map();
+		let size = 1;
+		let read = 0;
+		// over the bound, a corrupt frame or an undecodable entry stays so for the run; a thrown read may not
+		let permanent = false;
+		if (cache.refused.has(scanKey)) records = null;
+		else {
+			try {
+				const range = auditStore.getRange({ start: txnLogKey, exactStart: true, log: logId, readUncommitted: true });
+				for (const entry of range) {
+					if (entry.txnLogKey !== txnLogKey) break;
+					const recordBytes = entry.tableId === undefined ? undefined : entry.getBinaryRecordId?.();
+					read++;
+					if (!recordBytes || ++size > MAX_REPLAY_SCAN_ENTRIES) {
+						records = null;
+						permanent = true;
+						break;
+					}
+					const recordKey = `${entry.tableId}:${Buffer.from(recordBytes.buffer, recordBytes.byteOffset, recordBytes.byteLength).toString('latin1')}`;
+					const entries = records.get(recordKey);
+					if (entries) entries.push(entry);
+					else records.set(recordKey, [entry]);
+				}
+				// a corrupt frame ends a log's iteration as if it were done
+				if (range.corruptFrameStop?.breaks > 0) permanent = true;
+				if (permanent || range.failedLogs?.size > 0) records = null;
+			} catch {
+				records = null;
+			}
+		}
+		if (records === null) {
+			// a failure that may not last is retried, up to the re-read limit
+			if (!permanent && (cache.evictions.get(scanKey) ?? 0) + 1 < MAX_REPLAY_KEY_SCANS) {
+				cache.evictions.set(scanKey, (cache.evictions.get(scanKey) ?? 0) + 1);
+				return null;
+			}
+			size = 1;
+			cache.evictions.delete(scanKey);
+			cache.refused.add(scanKey);
+		}
+		for (const [key, evicted] of cache.scans) {
+			if (cache.entries + size <= MAX_REPLAY_SCAN_ENTRIES) break;
+			cache.scans.delete(key);
+			cache.entries -= evicted.size;
+			if (evicted.read > REREAD_COUNTED_ENTRIES) {
+				if (cache.evictions.size >= MAX_REPLAY_COUNTED_EVICTIONS && !cache.evictions.has(key))
+					cache.evictions.delete(cache.evictions.keys().next().value);
+				const evictions = (cache.evictions.get(key) ?? 0) + 1;
+				if (evictions >= MAX_REPLAY_KEY_SCANS) {
+					cache.evictions.delete(key);
+					cache.refused.add(key);
+				} else cache.evictions.set(key, evictions);
+			}
+		}
+		cache.scans.set(scanKey, { size, read, records });
+		cache.entries += size;
+		return records;
+	}
+
+	/** A record's key in this table's replay scans: its table id and stored key bytes. */
+	function replayRecordKey(id: Id): string {
+		return `${tableId}:${toBufferKey(id).toString('latin1')}`;
+	}
+
 	/**
 	 * An origin transaction commits here all at once, so one read answers for all its messages for the applying
 	 * transaction; no write that staged its entry asks again on a retry.
@@ -14923,12 +15873,7 @@ export function makeTable(options): TableResourceClass {
 			clearTimeout(timer);
 			if (heldFill) heldFill.waiters--;
 			const entry = primaryStore.getEntry(id);
-			if (
-				!entry ||
-				!entry.value ||
-				entry.metadataFlags & (INVALIDATED | EVICTED) ||
-				(entry.expiresAt != undefined && entry.expiresAt < Date.now())
-			) {
+			if (!isServableToWaiter(entry)) {
 				const outcome = heldFill?.source === source ? heldFill.outcome : undefined;
 				if (
 					outcome &&
@@ -14936,6 +15881,7 @@ export function makeTable(options): TableResourceClass {
 					(outcome.value == null || (heldFill.sharable ??= isSharableRecord(outcome.value)))
 				) {
 					setLoadedFromSource(target, false);
+					advanceClockPast(clockLink(context), outcome.version);
 					return outcome;
 				}
 				if (heldFill?.source === source && heldFill.failure) throw heldFill.failure;
@@ -14944,6 +15890,7 @@ export function makeTable(options): TableResourceClass {
 			} else {
 				// served from cache after waiting for another request to resolve
 				setLoadedFromSource(target, false);
+				advanceClockPast(clockLink(context), entry.version);
 				return entry;
 			}
 		}
@@ -15118,6 +16065,13 @@ export function makeTable(options): TableResourceClass {
 					// a reload can rebind createdTimeProperty before the commit below runs
 					createdTimeToAssign =
 						createdTimeProperty && updatedRecord?.[createdTimeProperty.name] == null ? createdTimeProperty : undefined;
+					// decided at resolve, as a write during the source call can pin the requester's clock
+					const requesterLink = clockLink(context);
+					const requesterPin = pinnedClock(requesterLink);
+					if (requesterPin > 0) {
+						const cap = timestampBelow(requesterPin);
+						if (sourceVersion > cap && !(existingVersion >= cap)) sourceVersion = cap;
+					}
 					resolved = true;
 					const resolvedVersion =
 						isRocksDB && updatedRecord && existingVersion != null
@@ -15151,7 +16105,10 @@ export function makeTable(options): TableResourceClass {
 						Object.setPrototypeOf(updatedRecord, primaryStore.encoder.structPrototype);
 						entryMap.set(updatedRecord, resolvedEntry);
 					}
-					if (!issuanceFailed && !sourceContext.noCacheStore) sharedEntry = resolvedEntry;
+					if (!issuanceFailed && !sourceContext.noCacheStore) {
+						sharedEntry = resolvedEntry;
+						if (!requesterPin) moveClockPast(requesterLink?.transaction, resolvedVersion);
+					}
 					resolve(resolvedEntry);
 				} catch (error) {
 					// A source may reject with anything at all, so deciding how to settle is itself
@@ -15203,6 +16160,7 @@ export function makeTable(options): TableResourceClass {
 					return;
 				}
 				const dbTxn = txnForContext(sourceContext);
+				// no validate hook: the source is the record's source of truth, so a schema it disagrees with is what is wrong
 				const sourceWrite: any = {
 					key: id,
 					store: primaryStore,
@@ -15284,7 +16242,7 @@ export function makeTable(options): TableResourceClass {
 								omitLocalRecord,
 								Boolean(existingEntry?.metadataFlags & INVALIDATED)
 							);
-						dropReplicaDeadline(id, existingEntry, transaction);
+
 						if (updatedRecord) {
 							logger.trace?.(
 								`Writing resolved record from source with id: ${id}, timestamp: ${new Date(recordVersion).toISOString()}`
@@ -15416,8 +16374,9 @@ export function makeTable(options): TableResourceClass {
 		if (!(waiting >= SOURCE_FILL_WAITERS_WARNING)) return;
 		const now = performance.now();
 		if (now - lastSourceFillWaitersWarn < 60_000) return;
-		lastSourceFillWaitersWarn = now;
 		try {
+			if (isServableToWaiter(primaryStore.getEntry(id))) return;
+			lastSourceFillWaitersWarn = now;
 			const failure =
 				error?.statusCode ??
 				error?.status ??
@@ -15458,8 +16417,6 @@ export function makeTable(options): TableResourceClass {
 		maintenanceClosed = true;
 		clearTimeout(cleanupTimer);
 		cleanupTimer = undefined;
-		clearTimeout(replicaSweepTimer);
-		replicaSweepTimer = undefined;
 		settlePendingCleanup();
 		clearInterval(recordExpirationInterval);
 		recordExpirationInterval = undefined;
@@ -15504,6 +16461,7 @@ export function makeTable(options): TableResourceClass {
 
 		async function commitItems(items: EvictItem[]) {
 			for (let attempt = 0; attempt < 2; attempt++) {
+				if (maintenanceClosed || disposed || isReadOnlyMode()) return;
 				// Create the transaction inside the try: if the store is closing mid-scan, the constructor
 				// can throw, and this promise is not always awaited (in-flight under the cap), so an
 				// uncaught throw here would surface as an unhandled rejection.
@@ -15578,20 +16536,27 @@ export function makeTable(options): TableResourceClass {
 		for (const resolve of pendingCleanupResolvers) resolve();
 		pendingCleanupResolvers.clear();
 	}
-	function scheduleCleanup(priority?: number): Promise<void> | void {
+	function scheduleCleanup(priority?: number, replicaOnly = false): Promise<void> | void {
 		// a reclamation run may still hold this class's handler after cleanup(); a promise here would never settle
 		if (disposed || maintenanceClosed || isReadOnlyMode()) return;
-		let runImmediately = false;
-		if (priority) {
+		if (!replicaOnly) cleanupForExpiry = true;
+		const interval = replicaEvictionArmed
+			? Math.min(
+					cleanupForExpiry ? cleanupInterval : Infinity,
+					Math.max(replicaExpirationMs / 4, minReplicaScanIntervalMs)
+				)
+			: cleanupInterval;
+		let runImmediately = replicaEvictionArmed && priority > 1;
+		if (priority !== undefined) {
 			// run immediately if there is a big increase in priority
 			if (priority - cleanupPriority > 1) runImmediately = true;
 			cleanupPriority = priority;
 		}
 		// Periodically evict expired records and deleted records searching for records who expiresAt timestamp is before now
-		if (cleanupInterval === lastCleanupInterval && !runImmediately) return;
+		if (interval === lastCleanupInterval && !runImmediately) return;
 		// Left unrecorded by a thread with no worker index yet: under threads: 0 the main thread loads tables
 		// before it becomes worker 0, and its next call for this interval has to arm the scan then.
-		if (getWorkerIndex() !== undefined) lastCleanupInterval = cleanupInterval;
+		if (getWorkerIndex() !== undefined) lastCleanupInterval = interval;
 		if (ownsCleanup()) {
 			// run on the last thread so we aren't overloading lower-numbered threads
 			if (cleanupTimer) clearTimeout(cleanupTimer);
@@ -15608,21 +16573,31 @@ export function makeTable(options): TableResourceClass {
 				startOfYear.setHours(0);
 				startOfYear.setMinutes(0);
 				startOfYear.setSeconds(0);
-				const nextInterval = cleanupInterval / (1 + cleanupPriority);
+				const nextInterval = interval / (1 + (Number.isFinite(cleanupPriority) ? cleanupPriority : 0));
 				// find the next scheduled run based on regular cycles from the beginning of the year (if we restart, this enables a good continuation of scheduling)
+				if (replicaEvictionArmed && replicaTimerPhase === undefined) {
+					const identity = JSON.stringify([databaseName, tableId]);
+					replicaTimerPhase = createHash('sha256').update(identity).digest().readUInt32BE() / 0x100000000;
+				}
+				const phase = replicaEvictionArmed ? replicaTimerPhase * nextInterval : 0;
+				const gridStart = startOfYear.getTime() + phase;
 				const nextScheduled = runImmediately
 					? Date.now()
-					: Math.ceil((Date.now() - startOfYear.getTime()) / nextInterval) * nextInterval + startOfYear.getTime();
+					: Math.ceil((Date.now() - gridStart) / nextInterval) * nextInterval + gridStart;
 				const startNextTimer = (nextScheduled) => {
 					if (disposed || maintenanceClosed) return;
 					logger.trace?.(`Scheduled next cleanup scan at ${new Date(nextScheduled)}`);
 					// noinspection JSVoidFunctionReturnValueUsed
-					cleanupTimer = setTimeout(
+					const timer = setTimeout(
 						() =>
 							(lastEvictionCompletion = lastEvictionCompletion.then(async () => {
-								if (disposed || maintenanceClosed) return;
+								if (timer !== cleanupTimer) return;
+								if (disposed || maintenanceClosed || (!cleanupForExpiry && !ownsCleanup())) {
+									settlePendingCleanup();
+									return;
+								}
 								// schedule the next run for when the next cleanup interval should occur (or now if it is in the past)
-								startNextTimer(Math.max(nextScheduled + cleanupInterval, Date.now()));
+								startNextTimer(Math.max(nextScheduled + interval, Date.now()));
 								const rootStore = primaryStore.rootStore;
 								if (rootStore.status !== 'open') {
 									clearTimeout(cleanupTimer);
@@ -15631,98 +16606,251 @@ export function makeTable(options): TableResourceClass {
 								}
 								// snapshot: an awaiter that arrives during this scan belongs to the pass that supersedes it
 								const settling = [...pendingCleanupResolvers];
-								const MAX_CLEANUP_CONCURRENCY = 50;
-								const outstandingCleanupOperations = new Array(MAX_CLEANUP_CONCURRENCY);
-								let cleanupIndex = 0;
-								const evictThreshold =
-									Math.pow(cleanupPriority, 8) *
-									(envMngr.get(CONFIG_PARAMS.STORAGE_RECLAMATION_EVICTIONFACTOR) ?? 100000);
-								const adjustedEviction = evictionMs / Math.pow(Math.max(cleanupPriority, 1), 4);
-								logger.debug?.(
-									`Starting cleanup scan for ${tableName}, evict threshold ${evictThreshold}, adjusted eviction ${adjustedEviction}ms`
-								);
-								function shouldEvict(expiresAt: number, version: number, metadataFlags: number, record: any) {
-									const evictWhen = expiresAt + adjustedEviction - Date.now();
-									if (evictWhen < 0) return true;
-									else if (cleanupPriority) {
-										let size = primaryStore.lastSize;
-										if (metadataFlags & HAS_BLOBS) {
-											findBlobsInObject(record, (blob) => {
-												if (blob.size) size += blob.size;
-											});
-										}
-										logger.trace?.(
-											`shouldEvict adjusted ${evictWhen} ${size}, ${(evictWhen * (expiresAt - version)) / size} < ${evictThreshold}`
-										);
-										// heuristic to determine if we should perform early eviction based on priority
-										return (evictWhen * (expiresAt - version)) / size < evictThreshold;
-									}
-									return false;
-								}
-
+								pendingCleanupResolvers.clear();
+								const passPriority = cleanupPriority;
+								cleanupPriority = 0;
 								try {
-									let count = 0;
-									let removeDeletedRecords = !audit || isRocksDB;
-									// RocksDB coalesces eviction/tombstone removals into shared transactions to amortize
-									// the per-record commit cost; LMDB keeps the per-record path (eventTurnBatching already
-									// coalesces async writes per event turn).
-									const batcher = isRocksDB ? createEvictionBatcher() : undefined;
-									// iterate through all entries to find expired records and deleted records
-									for (const entry of primaryStore.getRange({
-										start: false,
-										snapshot: false, // we don't want to keep read transaction snapshots open
-										versions: true,
-										lazy: true, // only want to access metadata most of the time
-									})) {
-										if (maintenanceClosed) break;
-										const { key, value: record, version, expiresAt, metadataFlags } = entry;
-										// if there is no auditing cleanup and we are tracking deletion, need to do cleanup of
-										// these deletion entries (LMDB audit cleanup has its own scheduled job for this)
-										let action: 'tombstone' | 'evict' | undefined;
-										if (record === null && removeDeletedRecords && version + auditRetention < Date.now()) {
-											action = 'tombstone';
-										} else if (expiresAt != undefined && shouldEvict(expiresAt, version, metadataFlags, record)) {
-											action = 'evict';
-											count++;
-										}
-										if (action) {
-											// Blob-bearing records stay on the per-record evict() path, which reclaims their blob
-											// files only after its own commit; the batcher's removeEntry would queue them at staging.
-											if (batcher && !(action === 'evict' && metadataFlags & (HAS_BLOBS | REPLICA))) {
-												await batcher.add(action, key, version, expiresAt);
-											} else {
-												const resolution =
-													action === 'tombstone'
-														? removeEntry(primaryStore, entry, version)
-														: TableResource.evict(key, record, version, undefined, expiresAt);
-												if (resolution) {
-													await outstandingCleanupOperations[cleanupIndex];
-													outstandingCleanupOperations[cleanupIndex] = resolution.catch((error) => {
-														logger.error?.('Cleanup error', error);
-													});
-													if (++cleanupIndex >= MAX_CLEANUP_CONCURRENCY) cleanupIndex = 0;
-												}
-											}
-										}
-										await rest();
-									}
-									await Promise.all(outstandingCleanupOperations.filter(Boolean));
-									if (batcher) await batcher.drain();
-									logger.debug?.(`Finished cleanup scan for ${tableName}, evicted ${count} entries`);
-								} catch (error) {
-									logger.warn?.(`Error in cleanup scan for ${tableName}:`, error);
+									await runCleanup(passPriority);
+								} finally {
+									for (const settle of settling) settle();
 								}
-								for (const settle of settling) {
-									pendingCleanupResolvers.delete(settle);
-									settle();
-								}
-								cleanupPriority = 0; // reset the priority
 							})),
-						Math.min(nextScheduled - Date.now(), MAX_SET_TIMEOUT_MS) // make sure it can fit in 32-bit signed number
-					).unref(); // don't let this prevent closing the thread
+						Math.max(0, Math.min(nextScheduled - Date.now(), MAX_SET_TIMEOUT_MS)) // make sure it can fit in 32-bit signed number
+					);
+					cleanupTimer = timer.unref();
 				};
 				startNextTimer(nextScheduled);
 			});
+		}
+	}
+	async function runCleanup(priority: number) {
+		const MAX_CLEANUP_CONCURRENCY = 50;
+		const outstandingCleanupOperations = new Array(MAX_CLEANUP_CONCURRENCY);
+		let cleanupIndex = 0;
+		const evictThreshold =
+			Math.pow(priority, 8) * (envMngr.get(CONFIG_PARAMS.STORAGE_RECLAMATION_EVICTIONFACTOR) ?? 100000);
+		const adjustedEviction = evictionMs / Math.pow(Math.max(priority, 1), 4);
+		logger.debug?.(
+			`Starting cleanup scan for ${tableName}, evict threshold ${evictThreshold}, adjusted eviction ${adjustedEviction}ms`
+		);
+		function shouldEvict(expiresAt: number, version: number, metadataFlags: number, record: any) {
+			const evictWhen = expiresAt + adjustedEviction - Date.now();
+			if (evictWhen < 0) return true;
+			else if (priority) {
+				let size = primaryStore.lastSize;
+				if (metadataFlags & HAS_BLOBS) {
+					findBlobsInObject(record, (blob) => {
+						if (blob.size) size += blob.size;
+					});
+				}
+				logger.trace?.(
+					`shouldEvict adjusted ${evictWhen} ${size}, ${(evictWhen * (expiresAt - version)) / size} < ${evictThreshold}`
+				);
+				// heuristic to determine if we should perform early eviction based on priority
+				return (evictWhen * (expiresAt - version)) / size < evictThreshold;
+			}
+			return false;
+		}
+
+		try {
+			let count = 0;
+			const sweepState = replicaEvictionArmed && ownsCleanup() && replicaSweep();
+			const admissionsAtStart = sweepState && Atomics.load(sweepState, 0);
+			const sweepGeneration = replicaSweepGeneration;
+			const replicaPassActive = () => sweepState && replicaEvictionArmed && sweepGeneration === replicaSweepGeneration;
+			const canContinue = () =>
+				!maintenanceClosed &&
+				!disposed &&
+				!isReadOnlyMode() &&
+				ownsCleanup() &&
+				(cleanupForExpiry || replicaPassActive());
+			let seenReplicas = false;
+			let interrupted = false;
+			let walked = 0;
+			let pressure = sweepState && priority > 1 ? await getStorageReclamationPriority(primaryStore.path) : 0;
+			if (sweepState && priority > 1 && !(pressure > 1)) nextReplicaReclaimKey = undefined;
+			const started = Date.now();
+			const { checkEvery, minAgeMs, batch, budgetMs } = replicaReclaimLimits;
+			const budgetEnd = performance.now() + budgetMs;
+			let attempted = 0;
+			let madeProgress = false;
+			const reclaiming = pressure > 1;
+			const resumeKey = reclaiming ? nextReplicaReclaimKey : undefined;
+			const tally =
+				sweepState && resumeKey === undefined && residencyPolicy && hasSecondaryIndices()
+					? { count: 0, sampleBytes: 0 }
+					: undefined;
+			let budgetReached = false;
+			let cutoff = replicaPressureCutoff(started, pressure);
+			const removeDeletedRecords = !audit || isRocksDB;
+			// RocksDB coalesces eviction/tombstone removals into shared transactions to amortize
+			// the per-record commit cost; LMDB keeps the per-record path (eventTurnBatching already
+			// coalesces async writes per event turn).
+			const batcher = isRocksDB ? createEvictionBatcher() : undefined;
+			if (!canContinue()) return;
+			const entries = primaryStore
+				.getRange({
+					start: resumeKey ?? (sweepState ? undefined : false),
+					snapshot: false,
+					versions: true,
+					lazy: true,
+				})
+				[Symbol.iterator]();
+			try {
+				while (canContinue()) {
+					const next = entries.next();
+					if (next.done) break;
+					const entry = next.value;
+					let sweepReplicas = replicaPassActive();
+					if (!sweepReplicas) pressure = 0;
+					if (!(priority > 1) && cleanupPriority > 1 && walked % checkEvery === 0) {
+						interrupted = true;
+						break;
+					}
+					if (
+						pressure > 1 &&
+						(budgetReached || (walked >= batch && walked % checkEvery === 0 && performance.now() >= budgetEnd))
+					) {
+						nextReplicaReclaimKey = entry.key;
+						interrupted = true;
+						break;
+					}
+					if (pressure > 1 && walked && walked % checkEvery === 0) {
+						pressure = await getStorageReclamationPriority(primaryStore.path);
+						if (!(pressure > 1)) nextReplicaReclaimKey = undefined;
+						sweepReplicas = replicaPassActive();
+						if (!sweepReplicas) pressure = 0;
+						cutoff = replicaPressureCutoff(started, pressure);
+						if (!canContinue() || (!(pressure > 1) && !cleanupForExpiry)) {
+							interrupted = true;
+							break;
+						}
+					}
+					walked++;
+					const { key, version, expiresAt, metadataFlags, replicaDeadline } = entry;
+					if (sweepReplicas && metadataFlags & REPLICA) {
+						seenReplicas = true;
+						const expired = !(replicaDeadline > Date.now());
+						const reclaim =
+							pressure > 1 &&
+							Date.now() - version >= minAgeMs &&
+							(replicaDeadline <= cutoff || replicaDeadline > Date.now() + replicaExpirationMs);
+						const evictForExpiry =
+							!expired &&
+							!reclaim &&
+							cleanupForExpiry &&
+							expiresAt != undefined &&
+							(hasSourceGet || !priority
+								? shouldEvict(expiresAt, version, metadataFlags, entry.value)
+								: expiresAt + evictionMs < Date.now());
+						let demoted;
+						if (expired || reclaim || evictForExpiry) {
+							try {
+								demoted = await TableResource.evict(
+									key,
+									undefined,
+									version,
+									replicaDeadline ?? null,
+									expiresAt ?? null
+								);
+							} catch (error) {
+								logger.warn?.('Error demoting replica', key, error);
+							}
+							if (reclaim) {
+								madeProgress ||= demoted === true;
+								if (++attempted % batch === 0) {
+									if (!madeProgress) {
+										logger.warn?.(`Could not demote any of ${batch} replicas of ${tableName} under storage pressure`);
+										interrupted = true;
+										break;
+									}
+									madeProgress = false;
+									budgetReached = performance.now() >= budgetEnd;
+								}
+							}
+						}
+						if (tally && demoted !== true) tallyReplica(tally, entry);
+						if (walked % REPLICA_SWEEP_YIELD_EVERY === 0) await rest();
+						continue;
+					}
+					if (!cleanupForExpiry) {
+						if (walked % REPLICA_SWEEP_YIELD_EVERY === 0) await rest();
+						continue;
+					}
+					const record = entry.value;
+					// if there is no auditing cleanup and we are tracking deletion, need to do cleanup of
+					// these deletion entries (LMDB audit cleanup has its own scheduled job for this)
+					let action: 'tombstone' | 'evict' | undefined;
+					if (record === null && removeDeletedRecords && version + auditRetention < Date.now()) {
+						action = 'tombstone';
+					} else if (
+						expiresAt != undefined &&
+						(hasSourceGet || !priority
+							? shouldEvict(expiresAt, version, metadataFlags, record)
+							: expiresAt + evictionMs < Date.now())
+					) {
+						action = 'evict';
+						count++;
+					}
+					if (action) {
+						// Blob-bearing records stay on the per-record evict() path, which reclaims their blob
+						// files only after its own commit; the batcher's removeEntry would queue them at staging.
+						if (batcher && !(action === 'evict' && metadataFlags & (HAS_BLOBS | REPLICA))) {
+							await batcher.add(action, key, version, expiresAt);
+						} else {
+							const resolution =
+								action === 'tombstone'
+									? removeEntry(primaryStore, entry, version)
+									: TableResource.evict(key, record, version, undefined, expiresAt);
+							if (resolution) {
+								await outstandingCleanupOperations[cleanupIndex];
+								outstandingCleanupOperations[cleanupIndex] = resolution.catch((error) => {
+									logger.error?.('Cleanup error', error);
+								});
+								if (++cleanupIndex >= MAX_CLEANUP_CONCURRENCY) cleanupIndex = 0;
+							}
+						}
+					}
+					await rest();
+				}
+			} finally {
+				entries.return?.();
+			}
+			if (!canContinue()) interrupted = true;
+			if (reclaiming && !interrupted) nextReplicaReclaimKey = undefined;
+			await Promise.all(outstandingCleanupOperations.filter(Boolean));
+			if (batcher) await batcher.drain();
+			if (tally && !interrupted && replicaPassActive() && canContinue()) {
+				// Owners can overlap during handoff. If another publisher holds this short lock,
+				// its complete sample suffices until the next pass.
+				const key = `replica-stats-publisher:${tableId}`;
+				if (tableRootStore.tryLock(key)) {
+					try {
+						const shared = sharedReplicaStats();
+						const generation = Atomics.load(shared, 0) + 1n;
+						const slot = 1 + 2 * Number(generation & 1n);
+						Atomics.store(shared, slot, BigInt(tally.count));
+						Atomics.store(shared, slot + 1, BigInt(estimatedReplicaBytes(tally)));
+						Atomics.store(shared, 0, generation);
+					} finally {
+						tableRootStore.unlock(key);
+					}
+				}
+			}
+			if (
+				replicaPassActive() &&
+				resumeKey === undefined &&
+				!interrupted &&
+				!seenReplicas &&
+				canContinue() &&
+				Atomics.load(sweepState, 0) === admissionsAtStart
+			) {
+				standDownReplicaSweep();
+				if (Atomics.load(sweepState, 0) !== admissionsAtStart) armReplicaEviction();
+			}
+			logger.debug?.(`Finished cleanup scan for ${tableName}, evicted ${count} entries`);
+		} catch (error) {
+			logger.warn?.(`Error in cleanup scan for ${tableName}:`, error);
 		}
 	}
 	function addDeleteRemoval() {
@@ -15942,35 +17070,17 @@ export function makeTable(options): TableResourceClass {
 		const deadline = Date.now() + replicaExpirationMs;
 		return rowExpiresAt >= 0 && rowExpiresAt < deadline ? rowExpiresAt : deadline;
 	}
-	/**
-	 * The table's replica-deadline store, catalogued beside its indexes (`<table>/@replicas`) so a drop
-	 * removes it. Opened here on every thread that needs it; the row is written once, before the first
-	 * replica, outside the replica write transaction.
-	 */
-	function openReplicaDeadlines(create = false): any {
-		if (replicaDeadlines) return replicaDeadlines;
-		const key = replicaDeadlinesCatalogKey(tableName);
-		if (!(dbisDb as any).getSync(key)) {
-			if (!create) return undefined;
-			(dbisDb as any).putSync(key, { auxiliary: REPLICA_DEADLINES_STORE, tableId });
-		}
-		replicaDeadlines = openReplicaDeadlineStore(primaryStore.rootStore, tableName, options.storageGeneration);
-		replicaTableKnown = true;
-		return replicaDeadlines;
+	function replicaNeedsRefresh(entry: Entry, now: number): boolean {
+		return (
+			Boolean(entry.metadataFlags & FULL_WRITE_HEAD) &&
+			entry.replicaDeadline !== undefined &&
+			entry.replicaDeadline - now <= replicaExpirationMs * (1 - replicaRefreshFraction)
+		);
 	}
-	function dropReplicaDeadline(id: Id, replaced: Partial<Entry> | undefined, transaction: any) {
-		if (!(replaced?.metadataFlags & REPLICA) || !isRocksDB) return;
-		const store = openReplicaDeadlines();
-		if (store) store.removeSync(id, transaction ? { transaction } : undefined);
-	}
-	/**
-	 * A read hit renews a replica once `replicaRefreshFraction` of its lifetime has passed. The decision
-	 * needs the stored deadline, so each thread checks a key at most once per fraction of the lifetime
-	 * and keeps at most 50 checks in flight; the check itself is a point get and one small write.
-	 */
 	function refreshReplicaOnRead(entry: Entry) {
 		if (replicaRefreshFraction >= 1 || !replicaExpirationMs || !sourceLoad) return;
 		const now = Date.now();
+		if (!replicaNeedsRefresh(entry, now)) return;
 		const throttle = Math.min(replicaRefreshFraction, 1 - replicaRefreshFraction) * replicaExpirationMs;
 		const key = entry.key;
 		const composite = typeof key === 'object';
@@ -15992,7 +17102,7 @@ export function makeTable(options): TableResourceClass {
 		inFlight.add(keyId as any);
 		let pending: Promise<boolean>;
 		try {
-			pending = refreshReplica(key);
+			pending = refreshReplica(entry);
 		} catch (error) {
 			inFlight.delete(keyId as any);
 			logger.warn?.('Error refreshing replica', key, error);
@@ -16002,24 +17112,32 @@ export function makeTable(options): TableResourceClass {
 			.catch((error) => logger.warn?.('Error refreshing replica', key, error))
 			.finally(() => inFlight.delete(keyId as any));
 	}
-	function refreshReplica(id: Id): Promise<boolean> {
+	function refreshReplica(observed: Entry): Promise<boolean> {
 		if (disposed || maintenanceClosed || droppingTable || isReadOnlyMode()) return Promise.resolve(false);
-		const store = openReplicaDeadlines();
-		if (!store) return Promise.resolve(false);
-		const stored = store.getSync(id);
-		if (typeof stored === 'number' && stored - Date.now() > replicaExpirationMs * (1 - replicaRefreshFraction))
-			return Promise.resolve(false);
-		const current: Entry = primaryStore.getEntry(id);
-		// a replica kept without a full-write certificate (an earlier build's) runs out its lifetime
-		if (!(current?.metadataFlags & REPLICA) || !(current.metadataFlags & FULL_WRITE_HEAD))
-			return Promise.resolve(false);
-		const deadline = replicaDeadlineFor(current.expiresAt);
-		if (typeof stored === 'number' && deadline <= stored) return Promise.resolve(false);
-		return trackMaintenanceCommit(Promise.resolve(store.put(id, deadline)).then(() => true));
+		const transaction = new RocksTransaction(primaryStore.store, { coordinatedRetry: true });
+		let submitted = false;
+		try {
+			const entry = primaryStore.getEntry(observed.key, { transaction, uncachedRead: true });
+			if (
+				!entry ||
+				entry.version !== observed.version ||
+				!(entry.metadataFlags & REPLICA) ||
+				!replicaNeedsRefresh(entry, Date.now())
+			)
+				return Promise.resolve(false);
+			const deadline = replicaDeadlineFor(entry.expiresAt);
+			if (deadline <= entry.replicaDeadline) return Promise.resolve(false);
+			// Renew at the canonical version without appending an audit entry or changing indexes.
+			rewriteRecordMetadata(entry.key, entry, entry.copiedDeleteBoundary, transaction, deadline);
+			const completion = commitRawTransaction(transaction);
+			submitted = true;
+			return trackMaintenanceCommit(completion);
+		} finally {
+			if (!submitted) transaction.abort();
+		}
 	}
 	/**
-	 * Store a resident's complete record as a REPLICA row, in its own transaction, with its deadline
-	 * entry. The row keeps the stub's canonical identity: version, origin and audit refs, so history and
+	 * Store a resident's complete record as a REPLICA row, with its deadline in the primary header. The row keeps the stub's canonical identity: version, origin and audit refs, so history and
 	 * conflict ordering are unchanged and a later stub for the key still wins, and the record's own
 	 * expiry exactly as the resident reported it.
 	 */
@@ -16080,9 +17198,7 @@ export function makeTable(options): TableResourceClass {
 	): Promise<boolean> {
 		if (disposed || maintenanceClosed || droppingTable || isReadOnlyMode() || !replicaExpirationMs)
 			return Promise.resolve(false);
-		const store = openReplicaDeadlines(true);
 		const transaction = new RocksTransaction(primaryStore.store, { coordinatedRetry: true });
-		const options = { transaction };
 		let committed = false;
 		try {
 			const current: Entry = primaryStore.getEntry(id, { transaction, uncachedRead: true });
@@ -16100,6 +17216,7 @@ export function makeTable(options): TableResourceClass {
 			const deadline = replicaDeadlineFor(rowExpiresAt);
 			const writeOptions = {
 				expiresAt: rowExpiresAt,
+				replicaDeadline: deadline,
 				residencyId: current.residencyId,
 				residencySlot: current.residencySlot,
 				recordNodeId: current.nodeId,
@@ -16110,7 +17227,6 @@ export function makeTable(options): TableResourceClass {
 			const base = withoutBlobRelease(current);
 			if (hasDerivedIndexRegistration(auditStore, tableId)) reserveLocalKey(primaryStore.rootStore, transaction);
 			updateRecord(id, body, base, current.version, REPLICA | FULL_WRITE_HEAD, false, writeOptions, 'put', true);
-			store.putSync(id, deadline, options);
 			const releaseBlobs = captureReplacedBlobs(current);
 			const completion = commitRawTransaction(transaction);
 			committed = true;
@@ -16254,6 +17370,7 @@ export function makeTable(options): TableResourceClass {
 			false,
 			{
 				expiresAt: entry.expiresAt,
+				replicaDeadline: entry.replicaDeadline,
 				residencyId: entry.residencyId,
 				recordNodeId: entry.nodeId,
 				additionalAuditRefs: entry.additionalAuditRefs,
@@ -16275,11 +17392,12 @@ export function makeTable(options): TableResourceClass {
 		const boundary = entry?.copiedDeleteBoundary;
 		return boundary !== undefined && precedesExistingVersion(version, boundary, nodeId) < 0;
 	}
-	function stampCopiedDeleteBoundary(
+	function rewriteRecordMetadata(
 		key: Id,
 		entry: Entry,
 		copiedDeleteBoundary: { version: number; nodeId: number },
-		transaction: any
+		transaction: any,
+		replicaDeadline = entry.replicaDeadline
 	) {
 		updateRecord(
 			key,
@@ -16290,6 +17408,7 @@ export function makeTable(options): TableResourceClass {
 			false,
 			{
 				expiresAt: entry.expiresAt,
+				replicaDeadline,
 				residencyId: entry.residencyId,
 				recordNodeId: entry.nodeId,
 				additionalAuditRefs: entry.additionalAuditRefs,
@@ -16382,6 +17501,11 @@ export function makeTable(options): TableResourceClass {
 			releaseBlobs(retained);
 		};
 	}
+	function sharedReplicaStats(): BigInt64Array {
+		return (replicaStatsState ??= new BigInt64Array(
+			primaryStore.getUserSharedBuffer(`replica-stats:${tableId}`, new ArrayBuffer(5 * BigInt64Array.BYTES_PER_ELEMENT))
+		));
+	}
 	function replicaSweep(): Int32Array {
 		return (replicaSweepState ??= new Int32Array(
 			primaryStore.getUserSharedBuffer(`replica-sweep:${tableId}`, new ArrayBuffer(8))
@@ -16395,245 +17519,39 @@ export function makeTable(options): TableResourceClass {
 	function armReplicaEviction() {
 		replicaTableKnown = true;
 		if (disposed || !replicaExpirationMs) return;
-		openReplicaDeadlines();
 		replicaEvictionArmed = true;
 		if (!ownsCleanup()) return;
 		reclamationRegistered ||= onStorageReclamation(primaryStore.path, reclamationHandler, true);
 		Atomics.store(replicaSweep(), 1, 1);
-		scheduleReplicaSweep();
+		scheduleCleanup(undefined, !(expirationScanScheduled || evictionMs || retainExpiryScan));
 	}
-	function scheduleReplicaSweep() {
-		if (disposed || maintenanceClosed || replicaSweepTimer || replicaSweepRunning || !ownsCleanup()) return;
-		const interval = Math.max(replicaExpirationMs / 4, minReplicaScanIntervalMs);
-		replicaSweepTimer = setTimeout(
-			() => {
-				replicaSweepTimer = undefined;
-				void runReplicaSweep();
-			},
-			Math.min(interval, MAX_SET_TIMEOUT_MS)
-		).unref();
-	}
-	/**
-	 * One pass over the deadline store: a passed deadline demotes its REPLICA row (version-guarded), an
-	 * entry whose key no longer holds one is dropped. A complete empty pass with no admission since it
-	 * began stands the sweep down; the next replica stored on any thread wakes it again.
-	 */
-	async function runReplicaSweep(reclaim = false) {
-		if (disposed || maintenanceClosed || !replicaEvictionArmed || replicaSweepRunning) return;
-		if (isReadOnlyMode()) return;
-		replicaSweepRunning = true;
-		const state = replicaSweep();
-		const admissionsAtStart = Atomics.load(state, 0);
-		let seen = 0;
-		let complete = true;
-		const pass = (async () => {
-			const store = openReplicaDeadlines();
-			if (!store) return;
-			if (!replicaDeadlinesRepaired) {
-				replicaDeadlinesRepaired = await repairReplicaDeadlines(store);
-				complete &&= replicaDeadlinesRepaired;
-			}
-			if (reclaim) {
-				complete = false;
-				return reclaimReplicaSpace(store);
-			}
-			for (const { key, value: deadline } of store.getRange()) {
-				if (disposed || maintenanceClosed || !replicaEvictionArmed) {
-					complete = false;
-					return;
-				}
-				seen++;
-				if (typeof deadline === 'number' && deadline <= Date.now()) {
-					await expireReplicaDeadline(store, key, deadline, primaryStore.getEntry(key));
-					await rest();
-				} else if (seen % REPLICA_SWEEP_YIELD_EVERY === 0) await rest();
-			}
-		})();
-		lastReplicaSweep = trackMaintenanceCommit(
-			pass.catch((error) => {
-				complete = false;
-				logger.warn?.(`Error in replica sweep for ${tableName}:`, error);
-			})
+	function replicaPressureCutoff(now: number, priority: number): number {
+		return (
+			now +
+			replicaExpirationMs -
+			Math.max(replicaExpirationMs / priority, Math.min(replicaExpirationMs, replicaReclaimLimits.minAgeMs))
 		);
-		await lastReplicaSweep;
-		replicaSweepRunning = false;
-		if (!replicaEvictionArmed || disposed || maintenanceClosed) return;
-		if (complete && seen === 0 && Atomics.load(state, 0) === admissionsAtStart) {
-			standDownReplicaSweep();
-			// a store that landed after the check above saw the flag still set and sent no wake
-			if (Atomics.load(state, 0) !== admissionsAtStart) armReplicaEviction();
-		} else scheduleReplicaSweep();
-	}
-	function expireReplicaDeadline(store: any, key: Id, deadline: number, entry: Entry | undefined): Promise<unknown> {
-		if (!(entry?.metadataFlags & REPLICA)) return dropOrphanDeadline(store, key);
-		return TableResource.evict(key, entry.value, entry.version, deadline);
-	}
-	function reclaimReplicas(priority: number): Promise<void> | undefined {
-		if (
-			!(priority > 1) ||
-			!replicaEvictionArmed ||
-			!replicaExpirationMs ||
-			disposed ||
-			maintenanceClosed ||
-			isReadOnlyMode() ||
-			!ownsCleanup()
-		)
-			return;
-		return (async () => {
-			while (replicaSweepRunning) await lastReplicaSweep;
-			await runReplicaSweep(true);
-		})();
-	}
-	/**
-	 * Demote replicas earliest deadline first, while this path stays under pressure, down to an effective
-	 * lifetime of `replicaExpirationMs / priority`. A replica has `replicaExpirationMs - age` left, so that
-	 * age is reached at `remaining <= replicaExpirationMs - lifetime`, which widens with pressure. The lifetime
-	 * stops at minAgeMs: a younger replica may be this node's own write, which the owner may not have yet.
-	 * Demotion frees no disk until compaction rewrites the old rows, so the priority rarely falls during a
-	 * pass; the window and the budget are what bound it. Every run gets through a batch, however long its
-	 * scan took, or a store too large to scan within the budget would never shrink.
-	 */
-	async function reclaimReplicaSpace(store: any) {
-		const { batch: limit, checkEvery, budgetMs, minAgeMs } = replicaReclaimLimits;
-		const priority = await getStorageReclamationPriority(primaryStore.path);
-		if (!(priority > 1)) return;
-		const lifetime = Math.max(replicaExpirationMs / priority, Math.min(replicaExpirationMs, minAgeMs));
-		// fixed for the pass: a replica admitted during it starts past the cutoff, so admissions cannot extend it
-		const cutoff = Date.now() + replicaExpirationMs - lifetime;
-		const budgetEnd = performance.now() + budgetMs;
-		const proceed = () => replicaEvictionArmed && !disposed && !maintenanceClosed && !isReadOnlyMode() && ownsCleanup();
-		const young = new Set<string>();
-		let attempted = 0;
-		while (proceed()) {
-			const { batch, exhausted } = await earliestReplicaDeadlines(store, cutoff, limit, young, proceed);
-			let skipped = 0;
-			let demoted = false;
-			for (const { key, deadline } of batch) {
-				if (!proceed()) return;
-				const entry: Entry = primaryStore.getEntry(key);
-				// a deadline capped by the record's own expiry makes a fresh row look old
-				if (entry?.metadataFlags & REPLICA && Date.now() - entry.version < minAgeMs) {
-					young.add(chainKeyForId(key));
-					skipped++;
-					await rest();
-					continue;
-				}
-				await expireReplicaDeadline(store, key, deadline, entry);
-				if (!proceed()) return;
-				// evict() resolves on a refused or failed demotion too; such an entry is still here at this deadline
-				if (store.getSync(key) !== deadline) demoted = true;
-				await rest();
-				if (++attempted % checkEvery === 0 && !((await getStorageReclamationPriority(primaryStore.path)) > 1)) return;
-			}
-			if (!demoted && skipped < batch.length)
-				logger.warn?.(
-					`Could not demote any of ${batch.length - skipped} replicas of ${tableName} under storage pressure`
-				);
-			if (exhausted || (!demoted && !skipped) || performance.now() >= budgetEnd) return;
-		}
-	}
-	/**
-	 * The store is keyed by id, so each batch costs a full scan; holding only the earliest `limit` bounds
-	 * its memory. Demoted entries leave the store, so entries tying the batch's last deadline stay selectable.
-	 */
-	async function earliestReplicaDeadlines(
-		store: any,
-		cutoff: number,
-		limit: number,
-		young: Set<string>,
-		proceed: () => boolean
-	) {
-		const batch: { key: Id; deadline: number }[] = [];
-		const keepEarliest = () => {
-			batch.sort((a, b) => a.deadline - b.deadline);
-			if (batch.length > limit) batch.length = limit;
-		};
-		let bound = Infinity;
-		let matched = 0;
-		let seen = 0;
-		for (const { key, value: deadline } of store.getRange({ snapshot: false })) {
-			// a deadline beyond the current lifetime is left from a longer earlier one, however young the replica looks
-			if (
-				typeof deadline === 'number' &&
-				(deadline <= cutoff || deadline > Date.now() + replicaExpirationMs) &&
-				!young.has(chainKeyForId(key))
-			) {
-				matched++;
-				if (deadline <= bound) {
-					batch.push({ key, deadline });
-					if (batch.length >= limit * 2) {
-						keepEarliest();
-						bound = batch[limit - 1].deadline;
-					}
-				}
-			}
-			if (++seen % REPLICA_SWEEP_YIELD_EVERY === 0) {
-				await rest();
-				if (!proceed()) break;
-			}
-		}
-		keepEarliest();
-		return { batch, exhausted: matched <= limit };
-	}
-	/**
-	 * Once per load: a REPLICA row with no deadline entry (a crash between column-family flushes, a
-	 * database copy that carried the rows but not this store) gets a fresh lifetime, so no replica is
-	 * permanent. The walk is lazy metadata only, like the record TTL scan's.
-	 */
-	async function repairReplicaDeadlines(store: any): Promise<boolean> {
-		let repaired = 0;
-		let walked = 0;
-		for (const entry of primaryStore.getRange({
-			start: true,
-			versions: true,
-			lazy: true,
-		}) as Iterable<Entry>) {
-			if (disposed || maintenanceClosed || !replicaEvictionArmed) return false;
-			if (entry.metadataFlags & REPLICA && store.getSync(entry.key) === undefined) {
-				await store.put(entry.key, replicaDeadlineFor(entry.expiresAt));
-				repaired++;
-			}
-			if (++walked % REPLICA_SWEEP_YIELD_EVERY === 0) await rest();
-		}
-		if (repaired) logger.info?.(`Restored the lifetime of ${repaired} replica(s) in ${tableName} that had none`);
-		return true;
-	}
-	/**
-	 * Delete a deadline entry whose key holds no REPLICA row, without deleting the entry of a replica
-	 * admitted meanwhile: take the entry's write lock first, then re-read the committed row.
-	 */
-	function dropOrphanDeadline(store: any, key: Id): Promise<unknown> {
-		const transaction = new RocksTransaction(primaryStore.store, { coordinatedRetry: true });
-		try {
-			store.removeSync(key, { transaction });
-			if (!(primaryStore.getEntry(key)?.metadataFlags & REPLICA))
-				return commitRawTransaction(transaction as RocksTransaction);
-		} catch (error) {
-			(transaction as any).abort();
-			throw error;
-		}
-		(transaction as any).abort();
-		return Promise.resolve();
 	}
 	function standDownReplicaSweep() {
 		if (!replicaEvictionArmed) return;
+		replicaSweepGeneration++;
 		replicaEvictionArmed = false;
+		nextReplicaReclaimKey = undefined;
 		if (ownsCleanup()) Atomics.store(replicaSweep(), 1, 0);
-		clearTimeout(replicaSweepTimer);
-		replicaSweepTimer = undefined;
+		clearTimeout(cleanupTimer);
+		cleanupTimer = undefined;
+		lastCleanupInterval = undefined;
+		if (cleanupForExpiry) scheduleCleanup();
+		else settlePendingCleanup();
 	}
 	/**
 	 * Rewrite an expired replica as the stub it was fetched over: indexed fields, created time and the
-	 * residency, identity and record expiry it already carries. No audit entry, nothing replicates. A
-	 * sweep passes the deadline it acted on; it is read again where no refresh or new admission can
-	 * interleave (after taking the entry's write lock, from the committed state), so a replica renewed
-	 * since the sweep read it is kept. The body's blobs are released only once the rewrite is known to
-	 * have committed.
+	 * residency, identity and record expiry it already carries. No audit entry, nothing replicates. The caller rechecks the version and deadline in this transaction.
+	 * Release the body's blobs only after its replacement commits.
 	 */
-	function demoteReplica(entry: Entry, transaction: any, observedDeadline?: number): Promise<unknown> {
+	function demoteReplica(entry: Entry, transaction: any): Promise<unknown> {
 		const stub = residencyStub(entry.value, entry.key);
 		const base = withoutBlobRelease(entry);
-		const store = openReplicaDeadlines();
 		const writeOptions = {
 			expiresAt: entry.expiresAt,
 			residencyId: entry.residencyId,
@@ -16642,17 +17560,12 @@ export function makeTable(options): TableResourceClass {
 			additionalAuditRefs: entry.additionalAuditRefs,
 			transaction,
 		};
-		const renewed = () => observedDeadline !== undefined && store?.getSync(entry.key) !== observedDeadline;
+
 		const releaseReplaced = captureReplacedBlobs(entry);
 		const releaseBlobs = (stored: unknown) => {
 			if (stored !== false) releaseReplaced?.();
+			return stored;
 		};
-		store?.removeSync(entry.key, { transaction });
-		if (renewed()) {
-			releaseLocalKey(transaction as RocksTransaction);
-			(transaction as any).abort();
-			return Promise.resolve(false);
-		}
 		updateIndices(entry.key, entry.value, stub, { transaction }, true, false);
 		updateRecord(
 			entry.key,
@@ -16753,6 +17666,11 @@ function returnTrue() {
 
 // Compiled from a schema @computed(from:) expression, so every thread, pool workers included, has it.
 const schemaExpressionResolvers = new WeakSet<Function>();
+const tableSubscribeMethods = new WeakSet<Function>();
+/** Whether this is a table's own `subscribe`, rather than an application's override of it. */
+export function isTableSubscribe(method: unknown): boolean {
+	return typeof method === 'function' && tableSubscribeMethods.has(method);
+}
 /**
  * Recreate a computed "from" function from a stored expression string. This is used when a table
  * is loaded from metadata on a thread that hasn't loaded the GraphQL schema, so the computed

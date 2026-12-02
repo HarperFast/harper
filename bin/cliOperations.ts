@@ -702,6 +702,9 @@ function resolveTarget(req, allCredentials) {
 	);
 }
 
+/** Thrown in place of `process.exit(1)` when a caller asks `cliOperations` not to exit; the message is what it would have printed. */
+export class CliOperationFailure extends Error {}
+
 /**
  * Ensures `tokens.operation_token` is usable, minting a fresh one via `refresh_operation_token`
  * when it is expired — or absent entirely, which is the refresh-token-only shape a CI/CD runner
@@ -715,7 +718,8 @@ function resolveTarget(req, allCredentials) {
 async function refreshExpiredOperationToken(
 	options: any,
 	tokens: { operation_token?: string; refresh_token?: string },
-	persistKey: string | null
+	persistKey: string | null,
+	exit = true
 ): Promise<void> {
 	if (!tokens.refresh_token) return;
 	// Short-circuited so `isJWTExpired` never runs on an absent token.
@@ -748,12 +752,15 @@ async function refreshExpiredOperationToken(
 				console.error('Operation token refreshed successfully.');
 			}
 		} else if (refreshResponse.statusCode === 401) {
-			console.error('Refresh token expired or invalid. Please run harper login again.');
+			const message = 'Refresh token expired or invalid. Please run harper login again.';
+			if (!exit) throw new CliOperationFailure(message);
+			console.error(message);
 			process.exit(1);
 		} else {
 			console.error(`Failed to refresh operation token: ${refreshResponse.statusCode}`);
 		}
 	} catch (refreshErr) {
+		if (refreshErr instanceof CliOperationFailure) throw refreshErr;
 		console.error(`Error refreshing operation token: ${refreshErr.message}`);
 	}
 }
@@ -776,7 +783,7 @@ async function refreshExpiredOperationToken(
  */
 export async function resolveRequestOptions(
 	req: any,
-	{ local = false }: { local?: boolean } = {}
+	{ local = false, exit = true }: { local?: boolean; exit?: boolean } = {}
 ): Promise<{ options: any; target: any }> {
 	const allCredentials = local ? undefined : loadCredentials();
 	const rawTarget = local ? undefined : resolveTarget(req, allCredentials);
@@ -811,11 +818,13 @@ export async function resolveRequestOptions(
 		console.error(`Connecting to local ${PRODUCT_NAME} instance`);
 		initConfig();
 		if (!getHdbPid()) {
+			if (!exit) throw new CliOperationFailure(LOCAL_NOT_RUNNING_MESSAGE);
 			console.error(LOCAL_NOT_RUNNING_MESSAGE);
 			process.exit(1);
 		}
 
 		if (!fs.existsSync(getConfigPath(terms.CONFIG_PARAMS.OPERATIONSAPI_NETWORK_DOMAINSOCKET))) {
+			if (!exit) throw new CliOperationFailure(localUnreachableMessage());
 			console.error(localUnreachableMessage());
 			process.exit(1);
 		}
@@ -884,7 +893,7 @@ export async function resolveRequestOptions(
 		}
 
 		if (tokens?.operation_token || tokens?.refresh_token) {
-			await refreshExpiredOperationToken(options, tokens, persistKey);
+			await refreshExpiredOperationToken(options, tokens, persistKey, exit);
 			if (tokens.operation_token) {
 				options.headers.Authorization = `Bearer ${tokens.operation_token}`;
 			}
@@ -955,8 +964,17 @@ async function followRollout(options: any, response: any, waitTimeout: unknown):
 	);
 }
 
-async function cliOperations(req: any, skipResponseLog = false, { local = false }: { local?: boolean } = {}) {
+async function cliOperations(
+	req: any,
+	skipResponseLog = false,
+	{ local = false, exit = true }: { local?: boolean; exit?: boolean } = {}
+) {
 	dotenv.config();
+	const fail = (message: string): never => {
+		if (!exit) throw new CliOperationFailure(message.replace(/^error: /, ''));
+		console.error(message);
+		process.exit(1);
+	};
 
 	// Resolve target/auth inside the try so a credential or connection error (e.g. an incomplete
 	// `auth_username=`/`auth_password=` pair, which resolveRequestOptions throws on) is mapped to the
@@ -964,7 +982,7 @@ async function cliOperations(req: any, skipResponseLog = false, { local = false 
 	// unhandled rejection. `target` is declared out here so the catch can still reference it.
 	let options: any, target: any;
 	try {
-		({ options, target } = await resolveRequestOptions(req, { local }));
+		({ options, target } = await resolveRequestOptions(req, { local, exit }));
 		await PREPARE_OPERATION[req.operation]?.(req);
 		// Streaming deploy (multipart upload + SSE progress) only works against >= 5.1 servers.
 		// When deploying to a remote target, probe its version first and downgrade to the
@@ -1088,8 +1106,7 @@ async function cliOperations(req: any, skipResponseLog = false, { local = false 
 			}
 			if (sseError) {
 				const errMsg = sseError.message ?? (typeof sseError === 'object' ? JSON.stringify(sseError) : sseError);
-				console.error(`error: ${errMsg}`);
-				process.exit(1);
+				fail(`error: ${errMsg}`);
 			}
 			if (finalResult === undefined && !terminated && lastUnnamedData !== undefined) {
 				try {
@@ -1141,17 +1158,13 @@ async function cliOperations(req: any, skipResponseLog = false, { local = false 
 
 		if (failedStatus) {
 			const errorPrefix = responseLog.startsWith('error:') ? '' : 'error: ';
-			console.error(`${errorPrefix}${responseLog}`);
-			process.exit(1);
+			fail(`${errorPrefix}${responseLog}`);
 		}
 
 		if (!skipResponseLog) {
 			console.log(responseLog);
 		}
-		if (rollout?.failure) {
-			console.error(`error: ${rollout.failure}`);
-			process.exit(1);
-		}
+		if (rollout?.failure) fail(`error: ${rollout.failure}`);
 
 		if (target) {
 			responseData.resolvedTarget = target.resolvedTarget;
@@ -1159,6 +1172,7 @@ async function cliOperations(req: any, skipResponseLog = false, { local = false 
 
 		return responseData;
 	} catch (err) {
+		if (err instanceof CliOperationFailure) throw err;
 		let code, message, hostname;
 		try {
 			code = err?.code;
@@ -1167,16 +1181,15 @@ async function cliOperations(req: any, skipResponseLog = false, { local = false 
 		} catch {}
 		const isConnectionFailure = code === 'ENOENT' || code === 'ECONNREFUSED';
 		if (isConnectionFailure && !target) {
-			console.error(localUnreachableMessage());
+			fail(localUnreachableMessage());
 		} else if (isConnectionFailure) {
-			console.error(`error: Failed to connect to Harper (${code}): ${message}`);
+			fail(`error: Failed to connect to Harper (${code}): ${message}`);
 		} else if (code === 'EACCES') {
-			console.error(`error: Permission denied accessing the domain socket: ${message}`);
+			fail(`error: Permission denied accessing the domain socket: ${message}`);
 		} else if (code === 'ENOTFOUND') {
-			console.error(`error: Host not found: "${hostname}" ${message}`);
+			fail(`error: Host not found: "${hostname}" ${message}`);
 		} else {
-			console.error(`error: ${message ?? err}`);
+			fail(`error: ${message ?? err}`);
 		}
-		process.exit(1);
 	}
 }
