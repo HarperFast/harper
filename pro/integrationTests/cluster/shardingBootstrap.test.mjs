@@ -28,10 +28,11 @@ const fixture = join(import.meta.dirname, 'fixture-sharding-quarantine');
 suite('Native sharding bootstrap', { timeout: 600_000 }, (ctx) => {
 	const contexts = [];
 	const retiredNodes = [];
-	let startsSinceRetirement = 0;
+	let retiredOriginStopped = false;
+	let startsSinceRetiredStop = 0;
 	let lastStatuses;
 	const start = (context, i, env) => {
-		if (retiredNodes.length) startsSinceRetirement++;
+		if (retiredOriginStopped) startsSinceRetiredStop++;
 		return startHarper(context, {
 			env,
 			config: {
@@ -129,11 +130,14 @@ suite('Native sharding bootstrap', { timeout: 600_000 }, (ctx) => {
 			},
 			{ timeoutMs: 60_000, description: `every node holds ${lastWrite} before counting its log` }
 		);
-		const retired = retiredNodes.map((node) => node.hostname).join(',');
-		// harper#5140: each node start can resend a removed origin's tail, and its hdb_nodes entries get re-logged
-		const retiredLimit = 3 + startsSinceRetirement;
+		const query = new URLSearchParams({
+			retired: retiredNodes.map((node) => node.hostname).join(','),
+			member: contexts[0].harper.hostname,
+		});
+		// harper#5140: each node start can resend the removed origin's patch of node 0's membership, and it is re-logged
+		const retiredLimit = 3 + startsSinceRetiredStop;
 		for (const [i, { harper }] of contexts.entries()) {
-			const response = await fetch(`${harper.httpURL}/BootstrapEcho?retired=${encodeURIComponent(retired)}`, {
+			const response = await fetch(`${harper.httpURL}/BootstrapEcho?${query}`, {
 				signal: AbortSignal.timeout(120_000),
 				headers: {
 					Authorization: 'Basic ' + Buffer.from(`${harper.admin.username}:${harper.admin.password}`).toString('base64'),
@@ -142,17 +146,19 @@ suite('Native sharding bootstrap', { timeout: 600_000 }, (ctx) => {
 			assert.equal(response.status, 200);
 			const longest = await response.json();
 			console.log(`Re-logged entries on node ${i} after ${lastWrite}:`, JSON.stringify({ ...longest, retiredLimit }));
-			assert.ok(
-				Number.isSafeInteger(longest.live?.count) && Number.isSafeInteger(longest.retired?.count),
-				JSON.stringify(longest)
-			);
-			assert.ok(
-				longest.live.count <= 3,
-				`node ${i} logged one entry ${longest.live.count} times; a first delivery carrying copies logs at most a few, a re-log loop thousands: ${JSON.stringify(longest.live)}`
-			);
+			for (const kind of ['Rows', 'hdb_nodes', 'retired'])
+				assert.ok(
+					Number.isSafeInteger(longest[kind]?.count),
+					`node ${i} reported no ${kind} count: ${JSON.stringify(longest)}`
+				);
+			for (const kind of ['Rows', 'hdb_nodes'])
+				assert.ok(
+					longest[kind].count <= 3,
+					`node ${i} logged one entry ${longest[kind].count} times; a first delivery carrying copies logs at most a few, a re-log loop thousands: ${JSON.stringify(longest[kind])}`
+				);
 			assert.ok(
 				longest.retired.count <= retiredLimit,
-				`node ${i} logged a removed origin's hdb_nodes entry ${longest.retired.count} times, more than ${retiredLimit} (3 plus one per node start since the removal, harper#5140): ${JSON.stringify(longest.retired)}`
+				`node ${i} logged the removed origin's patch of node 0's membership ${longest.retired.count} times, more than ${retiredLimit} (3 plus one per node start since that origin stopped, harper#5140): ${JSON.stringify(longest.retired)}`
 			);
 		}
 	}
@@ -222,7 +228,8 @@ export class BootstrapBlob extends Resource {
 export class BootstrapEcho extends Resource {
  get(target) {
   const retired = new Set(target.get('retired')?.split(',').filter(Boolean));
-  const longest = { live: { count: 0 }, retired: { count: 0 } };
+  const member = target.get('member');
+  const longest = { Rows: { count: 0 }, hdb_nodes: { count: 0 }, retired: { count: 0 } };
   for (const Table of [tables.Rows, databases.system.hdb_nodes]) {
    const table = Table === tables.Rows ? 'Rows' : 'hdb_nodes';
    const counts = new Map();
@@ -231,7 +238,7 @@ export class BootstrapEcho extends Resource {
     const key = [entry.logName, entry.txnLogKey, entry.recordId, entry.type].join(' ');
     const count = (counts.get(key) ?? 0) + 1;
     counts.set(key, count);
-    const kind = table === 'hdb_nodes' && retired.has(entry.logName) ? 'retired' : 'live';
+    const kind = table === 'hdb_nodes' && retired.has(entry.logName) && entry.type === 'patch' && entry.recordId === member ? 'retired' : table;
     if (count > longest[kind].count) longest[kind] = { count, key, table };
    }
   }
@@ -600,6 +607,7 @@ export class BootstrapLocal extends Resource {
 			assert.equal(response.status, 503);
 		}
 		await stopNodeProcess(contexts[2].harper);
+		retiredOriginStopped = true;
 		await start(contexts[0], 0);
 		const removeOld = async (i) => {
 			// the old node is gone, so the removal is forced rather than waiting for it to drain
