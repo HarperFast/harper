@@ -137,8 +137,7 @@ describe('answering an OPERATION_REQUEST', function () {
 		});
 	});
 
-	// harper#4897: the id that pairs an answer with its request travels in the request body, where every sender
-	// puts it, and an operation that rejects unknown fields (set_configuration) refused it as one.
+	// harper#4897
 	describe('the requestId', () => {
 		let realOperation, received;
 
@@ -263,9 +262,12 @@ describe('answering an OPERATION_REQUEST', function () {
 			expect(socket.closes).to.deep.equal([]);
 		});
 
-		it('answers a result that its own encoding froze as the success it is', async () => {
-			const freezes = Object.defineProperty({ message: 'ok' }, 'toJSON', {
+		it('answers a result that its own encoding froze once, as the success it is', async () => {
+			let frozen = 0;
+			const freezes = Object.assign(Object.create(null), { message: 'ok' });
+			Object.defineProperty(freezes, 'toJSON', {
 				value() {
+					frozen++;
 					Object.freeze(this);
 					return { message: this.message, requestId: this.requestId };
 				},
@@ -273,6 +275,8 @@ describe('answering an OPERATION_REQUEST', function () {
 			server.operation = () => Promise.resolve(freezes);
 			socket.emit('message', encode([OPERATION_REQUEST, { operation: 'describe_all', requestId: 29 }]));
 			await settled(socket);
+			await new Promise((resolve) => setImmediate(resolve));
+			expect(frozen).to.equal(1);
 			expect(socket.sent).to.deep.equal([[OPERATION_RESPONSE, { message: 'ok', requestId: 29 }]]);
 		});
 
@@ -337,6 +341,7 @@ describe('answering an OPERATION_REQUEST', function () {
 			server.operation = () => Promise.resolve(shared);
 			expect(await answerTo(9)).to.deep.equal({ granted: false, reason: 'not-home', requestId: 9 });
 			expect(await answerTo(10)).to.deep.equal({ granted: false, reason: 'not-home', requestId: 10 });
+			expect(shared).to.deep.equal({ granted: false, reason: 'not-home', requestId: 'stale' });
 			server.operation = () => Promise.resolve(Object.freeze({ recalled: true, requestId: 'stale' }));
 			expect(await answerTo(15)).to.deep.equal({ recalled: true, requestId: 15 });
 		});
@@ -517,7 +522,6 @@ describe("an operation error's status across the connection", function () {
 			expect(answer).to.deep.equal({ message: 'ok' });
 			expect(operation).to.deep.equal({ operation: 'set_configuration', logging_level: 'warn' });
 			expect(bodies).to.deep.equal([{ operation: 'set_configuration', logging_level: 'warn' }]);
-			// the id still crosses in the body, which is where a peer on an earlier version reads it
 			expect(requesterSocket.sent.at(-1)[1].requestId).to.be.a('number');
 			expect(answererSocket.sent.at(-1)[1].requestId).to.equal(requesterSocket.sent.at(-1)[1].requestId);
 		});

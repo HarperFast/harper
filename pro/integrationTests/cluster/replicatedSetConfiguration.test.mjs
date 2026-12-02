@@ -1,12 +1,5 @@
 /**
- * A replicated `set_configuration` is applied on the peer, and the peer's entry in the answer is the peer's own
- * outcome (harper#4897).
- *
- * The id that pairs a forwarded operation's answer with its request crosses in the operation body. The peer used to
- * hand it to the operation with the rest, so `set_configuration` refused it as an unrecognized parameter on every
- * peer, ahead of any refusal of the peer's own, and the id also came back as a field of the peer's entry.
- *
- * Node B's `studio.landing` is defined by its `HARPER_SET_CONFIG`, so B alone refuses a write to it.
+ * harper#4897. Node B's `studio.landing` is defined by its `HARPER_SET_CONFIG`, so B alone refuses a write to it.
  */
 import { suite, test, before, after } from 'node:test';
 import { equal, ok, match, doesNotMatch, deepEqual } from 'node:assert';
@@ -54,7 +47,11 @@ suite('Replicated set_configuration', { timeout: 180000 }, (ctx) => {
 	}
 
 	before(async () => {
-		[ctx.nodeA, ctx.nodeB] = await Promise.all([startNode(), startNode({ landing: 'applications' })]);
+		const started = await Promise.allSettled([
+			startNode().then((node) => (ctx.nodeA = node)),
+			startNode({ landing: 'applications' }).then((node) => (ctx.nodeB = node)),
+		]);
+		for (const start of started) if (start.status === 'rejected') throw start.reason;
 		for (const [node, peer] of [
 			[ctx.nodeB, ctx.nodeA],
 			[ctx.nodeA, ctx.nodeB],

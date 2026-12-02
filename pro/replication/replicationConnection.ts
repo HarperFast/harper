@@ -5749,6 +5749,8 @@ function takeRequestId(frame: any): unknown {
 	return requestId;
 }
 
+const encodeOperationResponse = (answer: unknown) => encode([OPERATION_RESPONSE, answer]);
+
 function operationErrorAnswer(requestId: unknown, error: unknown) {
 	const text = errorToString(error);
 	// the requester reads an answer without error text as a success
@@ -12884,22 +12886,18 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	}
 	// The requester stops waiting at its own deadline or when it restarts, and this node's work goes on,
 	// so an answer can be ready after its connection is gone. A send then drops it without a trace.
-	function sendOperationAnswer(request, encodeAnswer: () => Buffer) {
-		if (ws.readyState !== WebSocket.OPEN) {
-			logger.warn?.(
-				`${request?.operation ?? 'An operation'} requested by ${remoteNodeName ?? authorization?.name} finished after its connection closed; the answer was not delivered`
-			);
-			return;
-		}
-		ws.send(encodeAnswer());
+	function canAnswerOperation(request): boolean {
+		if (ws.readyState === WebSocket.OPEN) return true;
+		logger.warn?.(
+			`${request?.operation ?? 'An operation'} requested by ${remoteNodeName ?? authorization?.name} finished after its connection closed; the answer was not delivered`
+		);
+		return false;
 	}
 	function answerOperation(request, answer) {
-		sendOperationAnswer(request, () => encode([OPERATION_RESPONSE, answer]));
+		if (canAnswerOperation(request)) ws.send(encodeOperationResponse(answer));
 	}
 	function answerOperationResult(request, requestId, result) {
-		sendOperationAnswer(request, () =>
-			withRequestId(result, requestId, (answer) => encode([OPERATION_RESPONSE, answer]))
-		);
+		if (canAnswerOperation(request)) ws.send(withRequestId(result, requestId, encodeOperationResponse));
 	}
 	// An encode or send failure in a detached promise reaction must not become an unhandled rejection.
 	function answerOperationError(request, requestId, error) {
