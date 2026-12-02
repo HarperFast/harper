@@ -92,7 +92,7 @@ async function harper() {
 			});
 		}
 		case SERVICE_ACTIONS_ENUM.RESTART:
-			await initEnv();
+			await initServerEnv();
 			return (await import('./restart.ts')).restart({});
 		case SERVICE_ACTIONS_ENUM.VERSION:
 			return packageJson.version;

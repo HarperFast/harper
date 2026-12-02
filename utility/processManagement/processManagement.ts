@@ -30,7 +30,7 @@ export {
 };
 
 onMessageFromWorkers((message) => {
-	if (message.type === 'restart') envMangr.initSync(true);
+	if (message.type === 'restart') envMangr.reloadOrKeepSync();
 });
 
 let childProcesses: any = [];

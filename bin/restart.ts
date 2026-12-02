@@ -13,9 +13,10 @@ import {
 	onMessageByType,
 	shutdownWorkersNow,
 } from '../server/threads/manageThreads.ts';
-import { ClientError, handleHDBError, hdbErrors } from '../utility/errors/hdbError.ts';
+import { ClientError, ServerError, handleHDBError, hdbErrors } from '../utility/errors/hdbError.ts';
 const { HTTP_STATUS_CODES } = hdbErrors;
 import * as envMgr from '../utility/environment/environmentManager.ts';
+import { assertBootConfigLoads } from '../config/configUtils.ts';
 import * as path from 'node:path';
 import { rmSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -40,12 +41,18 @@ const ISOLATED_TOPOLOGY_REQUEST_TIMEOUT_MS = 5000;
 
 let calledFromCli;
 
-export { restart, restartService, activateDeploymentOnPeers, restartEachPeer };
+export { restart, restartService, activateDeploymentOnPeers, restartEachPeer, assertRestartConfigLoads };
 
 // Add ITC event listener to main thread which will be called from child that receives restart request.
 if (isMainThread) {
 	onMessageByType(hdbTerms.ITC_EVENT_TYPES.RESTART, async (message, port) => {
 		try {
+			try {
+				await assertRestartConfigLoads();
+			} catch (error) {
+				hdbLogger.error(error.message);
+				return;
+			}
 			// `scope` stays in its wire form ('' pool, a name, absent = all) until restartService decodes it once
 			if (message.workerType)
 				await restartService({
@@ -58,6 +65,27 @@ if (isMainThread) {
 			port.postMessage({ type: 'restart-complete' });
 		}
 	});
+}
+
+/**
+ * A restart tears this process or its workers down and boots replacements from the root config on disk, which may
+ * have been edited since this process validated it. Nothing can refuse the config once the teardown has begun.
+ */
+async function assertRestartConfigLoads() {
+	// the codec check then covers this build's codecs, not every name rocksdb-js defines
+	await import('../utility/rocksCompressionSupport.ts');
+	try {
+		assertBootConfigLoads();
+	} catch (error) {
+		const statusCode = error?.statusCode;
+		if (!statusCode) hdbLogger.error('Could not check the root config before restarting', error);
+		const message = `${PRODUCT_NAME} was not restarted because its configuration cannot be loaded: ${
+			statusCode ? (error.http_resp_msg ?? error.message) : 'see the log'
+		}`;
+		throw statusCode === HTTP_STATUS_CODES.BAD_REQUEST
+			? new ClientError(message)
+			: new ServerError(message, statusCode);
+	}
 }
 
 /**
@@ -76,6 +104,8 @@ async function restart(req: any) {
 	}
 
 	if (calledFromCli) return restartFromCli();
+
+	await assertRestartConfigLoads();
 
 	if (isMainThread) {
 		hdbLogger.notify(RESTART_RESPONSE);
@@ -427,7 +457,7 @@ async function restartService(req: any) {
 		}
 	}
 	if (typeof requestedScope === 'string' && requestedScope !== '*' && req.scopeFallback === undefined) {
-		envMgr.initSync(true);
+		envMgr.reloadSync();
 		const { isIsolatedApplication } = await import('../server/threads/isolatedApplications.ts');
 		const configured = isIsolatedApplication(requestedScope);
 		const runningApplications = configured
