@@ -168,11 +168,14 @@ describe('replicateOperation', function () {
 	let sockets;
 	let session;
 	let priorNodes;
+	let dialFailure;
 
 	beforeEach(() => {
 		sockets = [];
+		dialFailure = undefined;
 		session = { sendOperation: sandbox.stub() };
 		sandbox.stub(replicationConnection, 'createWebSocket').callsFake(async () => {
+			if (dialFailure) throw dialFailure;
 			const socket = new FakeSocket();
 			sockets.push(socket);
 			return socket;
@@ -230,16 +233,14 @@ describe('replicateOperation', function () {
 	});
 
 	it('reports no status for a peer it could not reach', async () => {
-		replicationConnection.createWebSocket.rejects(
-			Object.assign(new Error('connect ECONNREFUSED 10.0.0.2:9933'), { code: 'ECONNREFUSED' })
-		);
+		dialFailure = Object.assign(new Error('connect ECONNREFUSED 10.0.0.2:9933'), { code: 'ECONNREFUSED' });
 		const { replicated } = await replicateOperation({ operation: 'set_configuration', logging_level: 'warn' });
 		assert.deepStrictEqual([replicated[0].status, replicated[0].node], ['failed', 'peer-a']);
 		assert.ok(!('statusCode' in replicated[0]));
 	});
 
 	it('reports no status for a local failure that carries one', async () => {
-		replicationConnection.createWebSocket.rejects(new ServerError('Certificates are not available yet', 503));
+		dialFailure = new ServerError('Certificates are not available yet', 503);
 		const { replicated } = await replicateOperation({ operation: 'set_configuration', logging_level: 'warn' });
 		assert.deepStrictEqual([replicated[0].status, replicated[0].node], ['failed', 'peer-a']);
 		assert.ok(!('statusCode' in replicated[0]));
