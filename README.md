@@ -38,7 +38,7 @@ For more information on how to contribute, please see our:
 
 ## Harper Pro
 
-[Harper Pro](https://github.com/harperfast/harper-pro) is the source-available distribution of Harper, built on top of this open source `harper` core. It extends the core with enterprise features including multi-node replication, certificate management, and extended profiling and analytics. It is licensed under the [Elastic License 2.0](https://www.elastic.co/licensing/elastic-license).
+[Harper Pro](./pro) is the source-available distribution of Harper, built on top of this open source `harper` core and kept in this repository under [`pro/`](./pro). It extends the core with enterprise features including multi-node replication, certificate management, and extended profiling and analytics. It is licensed under the [Elastic License 2.0](https://www.elastic.co/licensing/elastic-license).
 
 ## What is HarperDB?
 
@@ -52,4 +52,9 @@ Please always disclose vulnerabilities privately to `security@harperdb.io` befor
 
 ## License
 
-Harper is available under the Apache-2.0 License. See the [LICENSE](./LICENSE) for the full license text or the [License FAQ](https://harper.fast/resources/licensing-faq) for more information.
+This repository holds two products under two licenses, separated by directory:
+
+- Everything outside [`pro/`](./pro) is Harper, available under the Apache-2.0 License ([LICENSE](./LICENSE)) and published as the `harper` npm package.
+- Everything under [`pro/`](./pro) is Harper Pro, available under the Elastic License 2.0 ([pro/LICENSE.md](./pro/LICENSE.md)) and published, together with Harper, as `@harperfast/harper-pro`.
+
+Code outside `pro/` never imports from `pro/`, and the `harper` package contains no file from it: `npm run check:pro-boundary` and `npm run check:harper-pack` check both. See the [License FAQ](https://harper.fast/resources/licensing-faq) for more information.

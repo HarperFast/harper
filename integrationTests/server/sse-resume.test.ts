@@ -104,8 +104,9 @@ suite(
 			ok(response.ok, `PUT ${id} answered ${response.status}`);
 		}
 
-		const frameOf = (stream: Stream, value: string) =>
-			stream.frames().find((frame) => frame.data && !frame.event && JSON.parse(frame.data).value?.value === value);
+		const frameValue = (frame: Record<string, string>) =>
+			frame.data && !frame.event ? JSON.parse(frame.data).value?.value : undefined;
+		const frameOf = (stream: Stream, value: string) => stream.frames().find((frame) => frameValue(frame) === value);
 
 		before(async () => {
 			await setupHarperWithFixture(ctx, FIXTURE_PATH, { config: { threads: { count: 1 } }, env: {} });
@@ -187,6 +188,53 @@ suite(
 			// a server that ignored the token would answer 200 too, with a snapshot
 			ok(!resumed.values().includes('seed'), 'a resume replays the log and takes no snapshot');
 			resumed.close();
+		});
+
+		test('a bulk copy is re-sent on the open stream, and an id from before it is refused', async () => {
+			const stream = await connect('/ResumeFeed/');
+			await put('removed-by-copy');
+			await put('before-copy');
+			await waitFor(() => frameOf(stream, 'before-copy'), 'a live event');
+			const beforeCopy = await waitFor(() => stream.lastEventId(), 'an event id');
+			const framesBeforeCopy = stream.frames().length;
+			const copied = ['copied-1', 'copied-2', 'copied-3'];
+			const response = await fetch(`${restBase}/BaseCopy/`, {
+				method: 'POST',
+				headers: { ...headers, 'Content-Type': 'application/json' },
+				body: JSON.stringify({ ids: copied, remove: ['removed-by-copy'] }),
+			});
+			ok(response.ok, `POST /BaseCopy/ answered ${response.status}`);
+			await put('after-copy');
+			await waitFor(
+				() => [...copied, 'after-copy'].every((value) => frameOf(stream, value)),
+				'the copied rows and a later write'
+			);
+			ok(!stream.frames().some((frame) => frame.event === 'harper-error'), 'the stream stays open');
+			const all = stream.frames();
+			const firstCopied = all.findIndex(
+				(frame, index) => index >= framesBeforeCopy && copied.includes(frameValue(frame))
+			);
+			// what the client holds when the re-sent records start: a token, or its log position moved to the copy's own
+			const held = all.slice(0, firstCopied).findLast((frame) => frame.id !== undefined)!;
+			ok(TOKEN_ID.test(held.id) || held.event === 'harper-checkpoint', `held ${JSON.stringify(held)}`);
+			ok(!all.slice(firstCopied).some((frame) => frame.id !== undefined), 'no position after the copy');
+			const afterCopy = stream.lastEventId()!;
+			// superseded, so a replay from its position acts on the copy's marker first
+			await put('before-copy');
+			for (const id of new Set([beforeCopy, afterCopy])) {
+				const refused = await connect('/ResumeFeed/', id);
+				strictEqual(refused.status, 410, id);
+				refused.close();
+			}
+			const fresh = await connect('/ResumeFeed/');
+			// `seed` sorts after the removed key, so its row shows the scan has passed it
+			await waitFor(
+				() => [...copied, 'seed'].every((value) => frameOf(fresh, value)),
+				"a new stream's current records"
+			);
+			ok(!frameOf(fresh, 'removed-by-copy'));
+			fresh.close();
+			stream.close();
 		});
 	}
 );

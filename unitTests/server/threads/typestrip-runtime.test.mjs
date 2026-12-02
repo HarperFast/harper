@@ -134,7 +134,7 @@ describe('TypeStrip runtime boundaries', () => {
 				config.setIn(['logging','auditRetention'],'7d');
 				config.setIn(['authentication','hashFunction'],'argon2id');
 				fs.writeFileSync(path,config.toString());
-				await import(${JSON.stringify(runtimeUrl('bin/harper'))});
+				await import(${JSON.stringify(runtimeUrl('bin/cli'))});
 				const env = await import(${JSON.stringify(runtimeUrl('utility/environment/environmentManager'))});
 				env.initSync();
 				const {runStartup} = await import(${JSON.stringify(runtimeUrl('utility/lifecycle'))});
@@ -953,7 +953,7 @@ describe('TypeStrip runtime boundaries', () => {
 	it('imports the CLI and server graph in evaluated workers without starting HTTP servers', async () => {
 		for (const mode of ['compiled', 'typestrip']) {
 			const cli = pathToFileURL(
-				resolve(root, `${mode === 'compiled' ? 'dist/' : ''}bin/harper.${mode === 'compiled' ? 'js' : 'ts'}`)
+				resolve(root, `${mode === 'compiled' ? 'dist/' : ''}bin/cli.${mode === 'compiled' ? 'js' : 'ts'}`)
 			).href;
 			const entry = pathToFileURL(
 				resolve(

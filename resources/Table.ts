@@ -27,6 +27,7 @@ import {
 	ResidencyPlacementError,
 } from './residencyMaps.ts';
 import { isDeepStrictEqual, types as utilTypes } from 'node:util';
+import { SOURCE_SYMBOL } from 'structon';
 import { createHash, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -240,6 +241,7 @@ import {
 import {
 	HAS_BLOBS,
 	LOCAL_ONLY,
+	ACTION_32_BIT,
 	auditRetention,
 	removeAuditEntry,
 	getAuditFloor,
@@ -301,6 +303,10 @@ import {
 	type StructureCounts,
 	entryMap,
 	storedFieldsOnly,
+	decodeStrictly,
+	setNextEncoding,
+	clearNextEncoding,
+	METADATA,
 } from './RecordEncoder.ts';
 import { actionRecorder, recordAction, recordActionBinary } from './analytics/write.ts';
 import {
@@ -924,6 +930,32 @@ const UNREACHED_LOG_LIMIT_MS = 5000;
 // buffer the entire backward chain per record, synchronously, on every worker — pinning the JS heap
 // until the worker OOMs (issue #1114). Beyond this depth we fall back to a bounded reconciliation.
 const MAX_OUT_OF_ORDER_AUDIT_DEPTH = 1000;
+// a replay run keeps at most this many log entries from its key scans, all keys together; a log that would pass it at a
+// key is read that far and not used for proof
+const MAX_REPLAY_SCAN_ENTRIES = 100_000;
+// a log's scan at a key that read over REREAD_COUNTED_ENTRIES entries and was evicted this many times in one run is
+// not read again; cheaper scans are re-read freely, and past MAX_REPLAY_COUNTED_EVICTIONS keys the oldest count is dropped
+const MAX_REPLAY_KEY_SCANS = 3;
+const REREAD_COUNTED_ENTRIES = 1000;
+const MAX_REPLAY_COUNTED_EVICTIONS = 10_000;
+/** A log's entries at one key by table id and stored record key; null when they could not all be read. */
+type ReplayLogScan = Map<string, any[]> | null;
+// a struct record (randomAccessFields) keeps its stored fields on accessors; any other record's toJSON may be the
+// table's response serializer, which runs resolvers
+function storedFields(record: any) {
+	return record[SOURCE_SYMBOL] !== undefined && typeof record.toJSON === 'function' ? record.toJSON() : { ...record };
+}
+// one database's replay run: its key scans, least recently used first, how often each large one was evicted, and
+// the ones refused for good
+const replayRunScans = new WeakMap<
+	object,
+	{
+		entries: number;
+		scans: Map<string, { size: number; read: number; records: ReplayLogScan }>;
+		evictions: Map<string, number>;
+		refused: Set<string>;
+	}
+>();
 // Cap on audit records inspected while backfilling a subscription's `previousCount` history,
 // independent of `count` (the number of accepted events collected). `count` only decrements on
 // records that pass a rowFilter, so an all-deny predicate would otherwise force
@@ -935,6 +967,13 @@ const QUEUED_ORIGIN = Symbol('queued-origin');
 const VERSION_CAP_REFUSAL = `More than ${MAX_PREVIOUS_COUNT_SCAN} versions follow this resume position; resubscribe to resynchronize`;
 const RELOAD_REFUSAL =
 	'A bulk reload after this resume position left rows with no history; resubscribe to resynchronize';
+/**
+ * Marks a subscription request whose consumer takes its positions only from the subscription's own events, as a
+ * table's event stream does: a reload re-sends the current records instead of ending a progress report, and the
+ * subscription issues no position after it.
+ */
+export const RESENDS_RELOAD_IN_BAND = Symbol('resendsReloadInBand');
+const RESEND_FAILURE = 'The current records could not be sent again after a bulk reload; resubscribe to resynchronize';
 const UNREADABLE_LOG_REFUSAL =
 	'Part of the transaction log after this resume position could not be read; resubscribe to resynchronize';
 const ID_ALLOCATION_KEY = Symbol.for('id_allocation');
@@ -942,8 +981,20 @@ const STRIP_BATCH_SIZE = 100;
 const STRIP_MAX_ATTEMPTS = 20;
 const STRIP_RETRY_BUDGET_MS = 30_000;
 const ID_ALLOCATION_TRANSACTION_OPTIONS = { retryOnBusy: true };
+const LEGACY_HEADER_COLLISION = 0x42;
+const MAX_ID_REISSUES = 8;
 function isSameIdAllocation(a: any, b: any): boolean {
 	return a?.start === b?.start && a?.end === b?.end && a?.nodeName === b?.nodeName && a?.pid === b?.pid;
+}
+function isIdAllocation(value: any): boolean {
+	return (
+		Number.isSafeInteger(value?.start) &&
+		Number.isSafeInteger(value.end) &&
+		0 <= value.start &&
+		value.start <= value.end &&
+		typeof value.nodeName === 'string' &&
+		Number.isSafeInteger(value.pid)
+	);
 }
 class ConditionLockWait {
 	fullUpdate: boolean;
@@ -2202,6 +2253,8 @@ type SubscriberState = {
 	/** A re-snapshot waits for the history or snapshot in progress, whose older values would overwrite it. */
 	reloadPending: boolean;
 	reportingProgress: boolean;
+	resendsReloadInBand: boolean;
+	endsAtReload: boolean;
 };
 
 type ProgressState = {
@@ -2238,6 +2291,23 @@ type ProgressState = {
 
 function isSubscriptionActive(subscription: any): boolean {
 	return !subscription.closed && Boolean(subscription.subscriptions);
+}
+
+/**
+ * A reload an in-band consumer is re-sent ends its positions: the copy also removed rows without a history, which
+ * the re-send cannot report, so a resume must send the client back to resynchronize rather than pass the marker.
+ */
+function fenceReload(state: SubscriberState, markerKey: number) {
+	if (!state.resendsReloadInBand) return;
+	const { subscription } = state;
+	subscription.unresumableThrough = Infinity;
+	const progress: ProgressState | undefined = subscription.progressState;
+	if (progress) {
+		progress.unresumableThrough = Infinity;
+		progress.emitCheckpoint = undefined;
+		subscription.send = progress.queueSend;
+	}
+	subscription.send({ type: 'checkpoint', reloadedAt: markerKey });
 }
 
 function failSubscription(subscription: any, error: any) {
@@ -2762,7 +2832,8 @@ export function makeTable(options): TableResourceClass {
 		id: Id,
 		version: number | undefined,
 		nodeId: number | undefined,
-		refs?: Array<{ version: number; nodeId: number }>
+		refs?: Array<{ version: number; nodeId: number }>,
+		lookup?: (key: number, keyNodeId: number | undefined, version: number | undefined) => any
 	) {
 		if (!refs?.length) return { txnLogKey: version, nodeId };
 		const visited = new Set<string>();
@@ -2775,7 +2846,9 @@ export function makeTable(options): TableResourceClass {
 				if (visited.has(identity)) continue;
 				visited.add(identity);
 				yield;
-				const entry = auditStore.getSync(ref.version, tableId, id, ref.nodeId, true);
+				const entry = lookup
+					? lookup(ref.version, ref.nodeId, version)
+					: auditStore.getSync(ref.version, tableId, id, ref.nodeId, true);
 				if (!entry) continue;
 				if (entry.version === version && (nodeId == null || (entry.nodeId ?? 0) === nodeId))
 					return { txnLogKey: ref.version, nodeId: ref.nodeId, entry };
@@ -2789,7 +2862,9 @@ export function makeTable(options): TableResourceClass {
 		if (referencedHead) return referencedHead;
 		if (version != null) {
 			yield;
-			const directHead = auditStore.getSync(version, tableId, id, nodeId, true);
+			const directHead = lookup
+				? lookup(version, nodeId, version)
+				: auditStore.getSync(version, tableId, id, nodeId, true);
 			if (directHead?.version === version && (nodeId == null || (directHead.nodeId ?? 0) === nodeId))
 				return { txnLogKey: version, nodeId, entry: directHead };
 		}
@@ -2906,13 +2981,50 @@ export function makeTable(options): TableResourceClass {
 		);
 	}
 	// Table-scoped, not nested in getNewId(): a nested declaration is instantiated on every call.
+	function readIdAllocation(transaction?: RocksTransaction) {
+		const stored = isRocksDB
+			? (primaryStore as RocksDatabase).getBinarySync(ID_ALLOCATION_KEY, transaction && { transaction })
+			: primaryStore.getBinary(ID_ALLOCATION_KEY);
+		if (stored == null) return undefined;
+		// a range written before #1762 that starts with structure id 0x42 has no header behind that byte, and its
+		// byte 8 is range data, so either reading can be the right one
+		const ambiguous = isRocksDB && stored[0] === LEGACY_HEADER_COLLISION;
+		const legacyFirst = ambiguous && stored[8] !== ACTION_32_BIT;
+		return (
+			decodeIdAllocation(stored, legacyFirst) ?? (ambiguous ? decodeIdAllocation(stored, !legacyFirst) : undefined)
+		);
+	}
+	function isStoredKey(id: number) {
+		return (isRocksDB ? (primaryStore as RocksDatabase).getBinarySync(id) : primaryStore.getBinary(id)) != null;
+	}
+	function decodeIdAllocation(stored: Uint8Array, noMetadata: boolean) {
+		let allocation;
+		try {
+			// strict, so a reading that fails is not reported as a corrupt record when the other reading is right
+			allocation = decodeStrictly(() => primaryStore.encoder.decode(stored, noMetadata ? { noMetadata } : undefined));
+		} catch {
+			return undefined;
+		}
+		if (allocation?.[METADATA] !== undefined) allocation = allocation.value;
+		return isIdAllocation(allocation) ? allocation : undefined;
+	}
+	function writeIdAllocation(allocation, transaction?: RocksTransaction) {
+		if (isRocksDB) {
+			setNextEncoding(transaction.getTimestamp(), LOCAL_ONLY);
+			try {
+				primaryStore.putSync(ID_ALLOCATION_KEY, allocation, { transaction });
+			} finally {
+				// a put that throws before its encode would leave the header for the next write on any store (harper#1307)
+				clearNextEncoding();
+			}
+		} else primaryStore.put(ID_ALLOCATION_KEY, allocation, Date.now());
+	}
 	function replaceIdAllocation(expectedAllocation, nextAllocation) {
 		const storedAllocation = primaryStore.transactionSync(
 			(transaction) => {
-				const options = transaction && { transaction };
-				const storedAllocation = primaryStore.getEntry(ID_ALLOCATION_KEY, options)?.value;
+				const storedAllocation = readIdAllocation(transaction);
 				if (storedAllocation && !isSameIdAllocation(storedAllocation, expectedAllocation)) return storedAllocation;
-				primaryStore.put(ID_ALLOCATION_KEY, nextAllocation, options ?? Date.now());
+				writeIdAllocation(nextAllocation, transaction);
 				return nextAllocation;
 			},
 			isRocksDB ? ID_ALLOCATION_TRANSACTION_OPTIONS : undefined
@@ -4259,78 +4371,102 @@ export function makeTable(options): TableResourceClass {
 			if (type === 'String' || type === 'ID') return super.getNewId();
 			if (isReadOnlyMode()) throw readOnlyModeError();
 			if (!idIncrementer) {
-				// if there is no id incrementer yet, we get or create one
-				let idAllocation = primaryStore.getEntry(ID_ALLOCATION_KEY)?.value;
-				let lastKey;
-				if (
-					idAllocation &&
-					idAllocation.nodeName === server.hostname &&
-					(!hasOtherProcesses(primaryStore) || idAllocation.pid === process.pid)
-				) {
-					// the database has an existing id allocation that we can continue from
-					const startingId = idAllocation.start;
-					const endingId = idAllocation.end;
-					lastKey = startingId;
-					// once it is loaded, we need to find the last key in the allocated range and start from there
-					for (const key of primaryStore.getKeys({ start: endingId, end: startingId, limit: 1, reverse: true })) {
-						lastKey = key;
-					}
-				} else {
-					// we need to create a new id allocation
-					idAllocation = createNewAllocation(idAllocation);
-					lastKey = idAllocation.start;
-				}
-				// all threads will use a shared buffer to atomically increment the id
-				// first, we create our proposed incrementer buffer that will be used if we are the first thread to get here
-				// and initialize it with the starting id
-				idIncrementer = new BigInt64Array([BigInt(lastKey) + 1n]) as BigInt64ArrayAndMaxSafeId;
-				// now get the selected incrementer buffer, this is the shared buffer was first registered and that all threads will use
-				idIncrementer = new BigInt64Array(
-					primaryStore.getUserSharedBuffer('id', idIncrementer.buffer)
+				// all threads will use a shared buffer to atomically increment the id; it holds zero until one seeds it
+				const counter = new BigInt64Array(
+					primaryStore.getUserSharedBuffer('id', new ArrayBuffer(8))
 				) as BigInt64ArrayAndMaxSafeId;
-				// and we set the maximum safe id to the end of the allocated range before we check for conflicting ids again
-				idIncrementer.maxSafeId = idAllocation.end;
+				let idAllocation = readIdAllocation();
+				let liveId = Atomics.load(counter, 0);
+				if (liveId === 0n) {
+					let lastKey;
+					if (
+						idAllocation &&
+						idAllocation.nodeName === server.hostname &&
+						(!hasOtherProcesses(primaryStore) || idAllocation.pid === process.pid)
+					) {
+						// the database has an existing id allocation that we can continue from
+						const startingId = idAllocation.start;
+						const endingId = idAllocation.end;
+						lastKey = startingId;
+						// once it is loaded, we need to find the last key in the allocated range and start from there
+						for (const key of primaryStore.getKeys({ start: endingId, end: startingId, limit: 1, reverse: true })) {
+							lastKey = key;
+						}
+					} else {
+						// we need to create a new id allocation
+						idAllocation = createNewAllocation(idAllocation);
+						lastKey = idAllocation.start;
+					}
+					liveId = Atomics.compareExchange(counter, 0, 0n, BigInt(lastKey) + 1n);
+					if (liveId === 0n) liveId = BigInt(lastKey) + 1n;
+					else idAllocation = readIdAllocation();
+				}
+				idIncrementer = counter;
+				// joining a live counter (another thread, or a clear() since) takes a stored end only if it covers the
+				// counter; otherwise the first id extends from it
+				const live = Number(liveId);
+				idIncrementer.maxSafeId =
+					idAllocation && idAllocation.start < live && live <= idAllocation.end ? idAllocation.end : 0;
 			}
 			// this is where we actually do the atomic incrementation. All the threads should be pointing to the same
 			// memory location of this incrementer, so we can be sure that the id is unique and sequential.
-			const nextId = Number(Atomics.add(idIncrementer, 0, 1n));
+			let nextId = Number(Atomics.add(idIncrementer, 0, 1n));
 			const asyncIdExpansionThreshold = type === 'Int' ? 0x200 : 0x100000;
 			if (nextId + asyncIdExpansionThreshold >= idIncrementer.maxSafeId) {
-				const updateEnd = (inTxn) => {
-					// we update the end of the allocation range after verifying we don't have any conflicting ids in front of us
-					idIncrementer.maxSafeId = nextId + (type === 'Int' ? 0x3ff : 0x3fffff);
+				const updateEnd = (inTxn?: boolean) => {
 					let idAfter = (type === 'Int' ? Math.pow(2, 31) : Math.pow(2, 49)) - 1;
 					const readTxn = inTxn ? undefined : primaryStore.useReadTransaction?.();
 					// get the latest id after the read transaction to make sure we aren't reading any new ids that we assigned from this node
 					const newestId = Number(idIncrementer[0]);
-					for (const key of primaryStore.getKeys({
-						start: newestId + 1,
-						end: idAfter,
-						limit: 1,
-						transaction: readTxn,
-					})) {
-						idAfter = key;
+					// from the live counter, not this call's id: a queued extension runs after other ids were issued
+					const proposedEnd = newestId + (type === 'Int' ? 0x3ff : 0x3fffff);
+					try {
+						for (const key of primaryStore.getKeys({
+							start: newestId,
+							end: idAfter,
+							limit: 1,
+							transaction: readTxn,
+						})) {
+							idAfter = key;
+						}
+					} finally {
+						readTxn?.done();
 					}
-					readTxn?.done();
-					const updatedIdAllocation = primaryStore.getEntry(ID_ALLOCATION_KEY).value;
-					if (idIncrementer.maxSafeId < idAfter) {
+					const updatedIdAllocation = readIdAllocation();
+					const liveId = Number(idIncrementer[0]);
+					if (
+						updatedIdAllocation &&
+						!(updatedIdAllocation.start <= newestId && newestId <= updatedIdAllocation.end) &&
+						updatedIdAllocation.start < liveId &&
+						liveId <= updatedIdAllocation.end
+					) {
+						// a sibling relocated the counter into the stored range after this extension read it
+						idIncrementer.maxSafeId = updatedIdAllocation.end;
+						return;
+					}
+					// a range that does not hold the counter (missing, or another range) cannot bound the ids it issues
+					const storedHoldsCounter = updatedIdAllocation?.start <= newestId;
+					if (proposedEnd < idAfter) {
 						// note that this is just a noop/direct callback if we are inside the sync transaction
 						// first check to see if it actually got updated by another thread
-						if (updatedIdAllocation.end > idIncrementer.maxSafeId - 100) {
-							// the allocation was already updated by another thread
+						if (storedHoldsCounter && updatedIdAllocation.end > proposedEnd - 100) {
+							// the allocation was already updated by another thread; its end can lie past the key this scan found
+							idIncrementer.maxSafeId = Math.min(updatedIdAllocation.end, idAfter - 1);
 							return;
 						}
-						logger.info?.('New id allocation', nextId, idIncrementer.maxSafeId);
+						if (!storedHoldsCounter)
+							logger.warn?.(`Id range allocation for table ${tableName} does not hold its counter, storing it again`);
+						logger.info?.('New id allocation', newestId, proposedEnd);
 						idIncrementer.maxSafeId = replaceIdAllocation(updatedIdAllocation, {
-							start: updatedIdAllocation.start,
-							end: idIncrementer.maxSafeId,
+							start: storedHoldsCounter ? updatedIdAllocation.start : newestId,
+							end: proposedEnd,
 							nodeName: server.hostname,
 							pid: process.pid,
 						}).end;
 					} else {
 						// indicate that we have run out of ids in the allocated range, so we need to allocate a new range
 						logger.warn?.(
-							`Id conflict detected, starting new id allocation range, attempting to allocate to ${idIncrementer.maxSafeId}, but id of ${idAfter} detected`
+							`Id conflict detected, starting new id allocation range, attempting to allocate to ${proposedEnd}, but id of ${idAfter} detected`
 						);
 						const idAllocation = createNewAllocation(updatedIdAllocation);
 						// reassign the incrementer to the new range/starting point
@@ -4340,7 +4476,16 @@ export function makeTable(options): TableResourceClass {
 					}
 				};
 				if (nextId + asyncIdExpansionThreshold === idIncrementer.maxSafeId) {
-					setImmediate(updateEnd); // if we are getting kind of close to the end, we try to update it asynchronously
+					// if we are getting kind of close to the end, we try to update it asynchronously
+					setImmediate(() => {
+						if (disposed) return;
+						try {
+							updateEnd();
+						} catch (error) {
+							// the bound is unchanged, so the synchronous extension retries near the end
+							logger.warn?.(`Id range extension for table ${tableName} failed`, error);
+						}
+					});
 				} else if (nextId + 100 >= idIncrementer.maxSafeId) {
 					logger.warn?.(
 						`Synchronous id allocation required on table ${tableName}${
@@ -4350,7 +4495,16 @@ export function makeTable(options): TableResourceClass {
 						}`
 					);
 					// if we are very close to the end, synchronously update
-					primaryStore.transactionSync(() => updateEnd(true));
+					for (let reissues = 0; ; reissues++) {
+						primaryStore.transactionSync(() => updateEnd(true));
+						// the extension scans from the live counter, which is past this id, and a hard kill can lose the range
+						// end that covered stored rows (harper#4609)
+						if (!isStoredKey(nextId)) break;
+						if (reissues === MAX_ID_REISSUES)
+							throw new ServerError(`Unable to allocate a new id in table ${tableName}`, 503);
+						logger.warn?.(`Id ${nextId} in table ${tableName} is already stored, issuing another`);
+						nextId = Number(Atomics.add(idIncrementer, 0, 1n));
+					}
 				}
 				//TODO: Add a check to recordUpdate to check if a new id infringes on the allocated id range
 			}
@@ -5769,6 +5923,20 @@ export function makeTable(options): TableResourceClass {
 							isRocksDB &&
 							!followsAppliedWrite(write) &&
 							isStubLeftBy(identityBase(write, existingEntry, committedBy), txnLogKey, options?.nodeId)) ||
+						(precedesExisting === 0 &&
+							committedBy?.isReplay &&
+							isRocksDB &&
+							audit &&
+							replayRowHolds(
+								write,
+								existingEntry,
+								committedBy,
+								txnLogKey,
+								options?.nodeId,
+								txnTime,
+								false,
+								'invalidate'
+							)) ||
 						((!priorStagedOp || priorStagedOp.stagedEntry.unchanged) &&
 							precedesExisting === 0 &&
 							existingEntry?.value &&
@@ -5914,7 +6082,12 @@ export function makeTable(options): TableResourceClass {
 							committedBy?.sourceApply &&
 							isRocksDB &&
 							txnLogKey === txnTime &&
-							isHeadIdentity(identityBase(write, existingEntry, committedBy), txnTime, options?.nodeId))
+							isHeadIdentity(identityBase(write, existingEntry, committedBy), txnTime, options?.nodeId)) ||
+						(precedesExisting === 0 &&
+							committedBy?.isReplay &&
+							isRocksDB &&
+							audit &&
+							replayRowHolds(write, existingEntry, committedBy, txnLogKey, options?.nodeId, txnTime))
 					) {
 						write.skipped = true;
 						return;
@@ -7354,6 +7527,24 @@ export function makeTable(options): TableResourceClass {
 								}
 							}
 						}
+						if (
+							replaying &&
+							isRocksDB &&
+							audit &&
+							!replayFloorDecides(precedesExisting, txnTime, fullUpdate, existingRecord, recordUpdate) &&
+							replayRowHolds(
+								write,
+								existingEntry,
+								committedBy,
+								appendedLogKey,
+								options?.nodeId,
+								txnTime,
+								fullUpdate && precedesExisting === 0
+							)
+						) {
+							write.skipped = true;
+							return;
+						}
 						let hasOwnPendingHead = false;
 						let readsOwnStaging = false;
 						let dedupVersionCouldBeRetained: (version: number) => boolean;
@@ -8726,7 +8917,7 @@ export function makeTable(options): TableResourceClass {
 					(this.constructor as any).source?.delete && !(context as any)?.source
 						? (this.constructor as any).source.delete.bind((this.constructor as any).source, id, undefined, context)
 						: undefined,
-				commit: (txnTime, existingEntry, retry, transaction: any) => {
+				commit: (txnTime, existingEntry, retry, transaction: any, committedBy?: DatabaseTransaction) => {
 					write.stagedEntry = undefined; // reset per round; set below once the removal is applied
 					write.superseded = false; // reset per round, as in the update path
 					write.skipped = false;
@@ -8762,6 +8953,16 @@ export function makeTable(options): TableResourceClass {
 							outranksBoundary(txnTime, options?.nodeId, existingEntry.copiedDeleteBoundary)
 						)
 							rewriteRecordMetadata(id, existingEntry, { version: txnTime, nodeId: options?.nodeId ?? 0 }, transaction);
+						write.skipped = true;
+						return;
+					}
+					if (
+						precedesExisting === 0 &&
+						committedBy?.isReplay &&
+						isRocksDB &&
+						audit &&
+						replayRowHolds(write, existingEntry, committedBy, txnLogKey, options?.nodeId, txnTime, true, 'delete')
+					) {
 						write.skipped = true;
 						return;
 					}
@@ -10605,10 +10806,16 @@ export function makeTable(options): TableResourceClass {
 				TableResource.assertSchemaMutable('enable auditing for a subscription');
 				table({ table: tableName, database: databaseName, schemaDefined, attributes, audit: true });
 			}
+			const inBand = (request as any)[RESENDS_RELOAD_IN_BAND] === true;
+			// Only a whole table's re-send covers what a copy changed: a record's cannot report that the copy removed
+			// it, and a prefix's scan range is not its scope (string-path descendants are missed, harper#3481, and other
+			// keys can fall inside it). Those end at a reload, on LMDB too.
+			const isCollection = request.isCollection ?? thisId == null;
+			const resendCoversScope = isCollection && thisId == null;
 			const state: SubscriberState = {
 				subscription: undefined,
 				thisId,
-				isCollection: request.isCollection ?? thisId == null,
+				isCollection,
 				rawEvents: Boolean(request.rawEvents),
 				getFullRecord: !request.rawEvents,
 				includeSuperseded: request.includeSuperseded ?? request.rawEvents ?? false,
@@ -10619,6 +10826,8 @@ export function makeTable(options): TableResourceClass {
 				reloadResnapshotPending: false,
 				reloadPending: false,
 				reportingProgress: false,
+				resendsReloadInBand: inBand && resendCoversScope,
+				endsAtReload: inBand && !resendCoversScope,
 			};
 			const { getFullRecord, includeSuperseded } = state;
 			const resnapshotsReload = !request.rawEvents && databaseName !== 'system';
@@ -10672,7 +10881,8 @@ export function makeTable(options): TableResourceClass {
 					}
 				: undefined;
 			// request.reportProgress, not reportingProgress: an LMDB consumer keeps positions it gets no certificate for
-			const replayRefusesReload = checkResume !== undefined || (resnapshotsReload && request.reportProgress);
+			const replayRefusesReload =
+				checkResume !== undefined || (resnapshotsReload && request.reportProgress && !state.resendsReloadInBand);
 			// Attach the request.listener BEFORE invoking the IIFE so that sync sends from the
 			// IIFE's prologue go directly to the listener via emit('data') instead of accumulating
 			// in subscription.queue. Without this, the IIFE can fill the queue past
@@ -10905,8 +11115,11 @@ export function makeTable(options): TableResourceClass {
 									return;
 								}
 								// a marker is table-wide, as the live broadcast delivers it
-								if (resnapshots) state.reloadPending = true;
-								else if (thisId == null || isReload || isDescendantId(thisId, id)) {
+								if (resnapshots) {
+									state.reloadPending = true;
+									fenceReload(state, auditRecord.txnLogKey);
+									if (!isActive()) return;
+								} else if (thisId == null || isReload || isDescendantId(thisId, id)) {
 									// as live delivery converts it: a live entry dropped during the replay is delivered only here
 									const event = eventFromAudit(
 										state,
@@ -11001,6 +11214,8 @@ export function makeTable(options): TableResourceClass {
 												new ResumeHistoryUnavailableError(RELOAD_REFUSAL)
 											);
 										state.reloadPending = true;
+										fenceReload(state, auditRecord.txnLogKey);
+										if (!isActive()) return;
 										continue;
 									}
 									const historyEntry = eventFromAudit(
@@ -11460,12 +11675,23 @@ export function makeTable(options): TableResourceClass {
 						write.skipped = true;
 						return;
 					}
+					// A reserved handle's admitted key; an unreserved one is a remote apply keyed by its context.
+					const appendedLogKey = reservedLocalKey(transaction) ?? (context as any)?.timestamp ?? txnTime;
+					if (
+						committedBy?.isReplay &&
+						isRocksDB &&
+						audit &&
+						keyed &&
+						precedes <= 0 &&
+						replayRowHolds(write, existingEntry, committedBy, appendedLogKey, options?.nodeId, txnTime)
+					) {
+						write.skipped = true;
+						return;
+					}
 					if (existingEntry === undefined && trackDeletes && !audit) {
 						scheduleCleanup();
 					}
 					logger.trace?.(`Publishing message to id: ${id}, timestamp: ${new Date(txnTime).toISOString()}`);
-					// A reserved handle's admitted key; an unreserved one is a remote apply keyed by its context.
-					const appendedLogKey = reservedLocalKey(transaction) ?? (context as any)?.timestamp ?? txnTime;
 					const priorStagedOp = keyed ? priorStagedWrite(write) : undefined;
 					const base = priorStagedOp?.stagedEntry ?? existingEntry;
 					const value = base?.value ?? null;
@@ -13131,7 +13357,9 @@ export function makeTable(options): TableResourceClass {
 			if (isLockControlType(auditRecord.type)) return;
 			if (auditRecord.type === 'reload' && !state.rawEvents && databaseName !== 'system') {
 				// back-filled rows have no history, so a progress certificate cannot pass the marker
-				if (state.reportingProgress) return void this.close(new ResumeHistoryUnavailableError(RELOAD_REFUSAL));
+				if ((state.reportingProgress && !state.resendsReloadInBand) || state.endsAtReload)
+					return void this.close(new ResumeHistoryUnavailableError(RELOAD_REFUSAL));
+				fenceReload(state, txnLogKey);
 				if (state.pendingRealTimeQueue) return void (state.reloadPending = true);
 				return scheduleReloadResnapshot(state);
 			}
@@ -13237,8 +13465,8 @@ export function makeTable(options): TableResourceClass {
 				}
 			};
 			const timer = setInterval(() => {
-				if (!isSubscriptionActive(subscription)) return clearInterval(timer);
-				progress.emitCheckpoint!();
+				if (!isSubscriptionActive(subscription) || !progress.emitCheckpoint) return clearInterval(timer);
+				progress.emitCheckpoint();
 			}, request.checkpointInterval);
 			timer.unref?.();
 			subscription.on('close', () => clearInterval(timer));
@@ -13485,6 +13713,7 @@ export function makeTable(options): TableResourceClass {
 	// omitCurrent initial-snapshot scan.
 	async function* currentScopeRecords(state: SubscriberState) {
 		const { thisId, subscription } = state;
+		if (!isSubscriptionActive(subscription)) return;
 		if (state.isCollection) {
 			let sinceYield = 0;
 			let now = Date.now();
@@ -13504,7 +13733,8 @@ export function makeTable(options): TableResourceClass {
 				if (isHiddenExpiry(expiresAt, now)) continue;
 				yield { id, localTime, value, version, type: 'put', size, fromScan: true };
 				if (subscription.queue?.length > EVENT_HIGH_WATER_MARK) {
-					if ((await subscription.waitForDrain()) === false) return;
+					// the queue can drain and then close before this resumes
+					if ((await subscription.waitForDrain()) === false || !isSubscriptionActive(subscription)) return;
 					now = Date.now();
 				}
 			}
@@ -13543,8 +13773,16 @@ export function makeTable(options): TableResourceClass {
 		}
 	}
 	async function sendCurrentScope(state: SubscriberState): Promise<boolean> {
-		for await (const record of currentScopeRecords(state)) {
-			if (!sendSubscriptionEvent(state, record)) return false;
+		try {
+			for await (const record of currentScopeRecords(state)) {
+				if (!sendSubscriptionEvent(state, record)) return false;
+			}
+		} catch (error) {
+			if (!state.resendsReloadInBand) throw error;
+			// An event stream sends its client what the subscription closes with, and a fault's message is the
+			// server's. The client's position is void either way: the records it was owed did not all arrive.
+			logger.error?.(`Error re-sending ${tableName} after a reload:`, error);
+			throw new ResumeHistoryUnavailableError(RESEND_FAILURE);
 		}
 		return isSubscriptionActive(state.subscription);
 	}
@@ -15119,6 +15357,309 @@ export function makeTable(options): TableResourceClass {
 	 */
 	function isStubLeftBy(entry: Partial<Entry> | undefined, txnLogKey: number, nodeId: number | undefined): boolean {
 		return Boolean(entry?.metadataFlags & INVALIDATED) && isAuditEntryWrite(entry, { txnLogKey, nodeId });
+	}
+
+	/** Below the audit floor an older write applies only its commutative ops, so nothing else needs proof. */
+	function replayFloorDecides(
+		precedesExisting: number,
+		txnTime: number,
+		fullUpdate: boolean,
+		existingRecord: any,
+		recordUpdate: any
+	): boolean {
+		if (precedesExisting >= 0) return false;
+		const auditFloor = readAuditFloorForReplay();
+		if (!(Number.isFinite(auditFloor) && txnTime < auditFloor)) return false;
+		return fullUpdate || existingRecord == null || !hasCommutativeOp(recordUpdate);
+	}
+
+	/** Replay finds its own entry in the log either way, so only the committed row can prove it holds the write. */
+	function replayRowHolds(
+		write: any,
+		existingEntry: Entry | undefined,
+		committedBy: DatabaseTransaction,
+		txnLogKey: number,
+		nodeId: number | undefined,
+		version: number,
+		fillsStub = false,
+		ends?: 'delete' | 'invalidate'
+	): boolean {
+		// the store holds a transaction whole: once this record's earlier write in it re-applied, the later ones must
+		if (followsAppliedWrite(write)) return false;
+		const row = identityBase(write, existingEntry, committedBy);
+		if (!row) return false;
+		const origin = nodeId ?? 0;
+		const id = write.key;
+		const recordKey = replayRecordKey(id);
+		if (
+			fillsStub &&
+			needsOwnerBody(id, row) &&
+			frameEnd(committedBy, txnLogKey, origin, recordKey)?.type !== 'invalidate'
+		)
+			return false;
+		// a row the write's own transaction left shows how that transaction ended for the record; live apply logs a
+		// delete or invalidate at a tie with a row that does not, such as a base copy at the same identity
+		const showsFrameEnd = () => {
+			if (!ends) return true;
+			const end = frameEnd(committedBy, txnLogKey, origin, recordKey);
+			if (!end || end.patchedAfter) return false;
+			if (end.type === 'delete') return row.value == null;
+			if (end.type === 'invalidate') return Boolean(row.metadataFlags & INVALIDATED);
+			if (row.value == null || row.metadataFlags & INVALIDATED) return false;
+			try {
+				const put = end.entry.getValue(primaryStore);
+				return put != null && typeof put === 'object' && isDeepStrictEqual(storedFields(row.value), storedFields(put));
+			} catch {
+				return false;
+			}
+		};
+		let atRow = true;
+		const budget = { steps: MAX_OUT_OF_ORDER_AUDIT_DEPTH };
+		let unreadable = false;
+		const lookup = (key: number, keyNodeId: number | undefined, wanted?: number) => {
+			if (keyNodeId == null) {
+				const found = originLessEntry(committedBy, key, recordKey, wanted);
+				if (found === null) unreadable = true;
+				return found ?? undefined;
+			}
+			const entries = replayLoggedEntries(committedBy, key, keyNodeId, recordKey);
+			if (entries === null) unreadable = true;
+			return entries?.find((entry) => entry.version === wanted) ?? entries?.[0];
+		};
+		let refs = row.additionalAuditRefs;
+		let headVersion = row.version;
+		let headNodeId: number | undefined = row.nodeId ?? 0;
+		for (;;) {
+			if (refs?.length && auditRefIndex(refs, txnLogKey, origin) >= 0) return true;
+			const head = boundedAuditHead(id, headVersion, headNodeId, refs, budget, lookup);
+			if (!head || head.txnLogKey == null || unreadable) return false;
+			if (refs?.length && !replayHeadVerified(head, headVersion, headNodeId, refs, recordKey, committedBy, budget))
+				return false;
+			const key = head.txnLogKey;
+			const keyOrigin = head.nodeId;
+			// with no refs the head's key is its version, and the replayed write at that key and version wrote the row:
+			// live apply discards a peer's update or relocate at its own ref-less identity without logging it, and a
+			// local key is minted once, never from a caller's value (reserveLocalKey)
+			if (!refs?.length && key === txnLogKey && keyOrigin === origin && version === headVersion)
+				return !atRow || showsFrameEnd();
+			if (--budget.steps < 0) return false;
+			let entry = head.entry;
+			if (!entry && keyOrigin == null) {
+				entry = originLessEntry(committedBy, key, recordKey, headVersion);
+			} else if (!entry) {
+				entry = replayLoggedEntries(committedBy, key, keyOrigin, recordKey)?.find(
+					(logged) => logged.version === headVersion
+				);
+			}
+			if (!entry) return false;
+			if (key === txnLogKey && (keyOrigin ?? entry.nodeId ?? 0) === origin) return !atRow || showsFrameEnd();
+			if (!(entry.version >= version)) return false;
+			atRow = false;
+			refs = entry.previousAdditionalAuditRefs;
+			headVersion = entry.previousVersion;
+			headNodeId = entry.previousNodeId;
+		}
+	}
+
+	function boundedAuditHead(
+		id: Id,
+		version: number | undefined,
+		nodeId: number | undefined,
+		refs: Array<{ version: number; nodeId: number }> | undefined,
+		budget: { steps: number },
+		lookup: (key: number, keyNodeId: number | undefined, version: number | undefined) => any
+	): { txnLogKey: number | undefined; nodeId: number | undefined; entry?: any } | undefined {
+		const steps = resolveAuditHeadSteps(id, version, nodeId, refs, lookup);
+		let result = steps.next();
+		while (!result.done) {
+			if (--budget.steps < 0) return;
+			result = steps.next();
+		}
+		return result.value;
+	}
+
+	/**
+	 * A head no ref names is the entry logged at the record's version, which stands in for the head only when every
+	 * ref is readable and none of a ref's entries is itself at that version.
+	 */
+	function replayHeadVerified(
+		head: { txnLogKey: number | undefined; nodeId: number | undefined; entry?: any },
+		headVersion: number | undefined,
+		headNodeId: number | undefined,
+		refs: Array<{ version: number; nodeId: number }>,
+		recordKey: string,
+		committedBy: DatabaseTransaction,
+		budget: { steps: number }
+	): boolean {
+		if (!head.entry) return false;
+		if (head.nodeId != null && auditRefIndex(refs, head.txnLogKey, head.nodeId) >= 0) return true;
+		for (const ref of refs) {
+			if (--budget.steps < 0) return false;
+			const entries = replayLoggedEntries(committedBy, ref.version, ref.nodeId ?? 0, recordKey);
+			if (
+				!entries?.length ||
+				entries.some(
+					(entry) => entry.version === headVersion && (headNodeId == null || (entry.nodeId ?? 0) === headNodeId)
+				)
+			)
+				return false;
+		}
+		return true;
+	}
+
+	/**
+	 * The last put, delete or invalidate of the record in a write's transaction, and whether another write followed
+	 * it; null when its log could not be read.
+	 */
+	function frameEnd(
+		committedBy: DatabaseTransaction,
+		txnLogKey: number,
+		origin: number,
+		recordKey: string
+	): { type: string; entry: any; patchedAfter: boolean } | null | undefined {
+		const entries = replayLoggedEntries(committedBy, txnLogKey, origin, recordKey);
+		if (entries === null) return null;
+		let end: { type: string; entry: any; patchedAfter: boolean } | undefined;
+		for (const entry of entries ?? []) {
+			if (entry.type === 'put' || entry.type === 'delete' || entry.type === 'invalidate')
+				end = { type: entry.type, entry, patchedAfter: false };
+			else if (end && entry.type !== 'message') end.patchedAfter = true;
+		}
+		return end;
+	}
+
+	/**
+	 * This record's entries at a log key as `getSync` reads them, from the origin's own log or else its entries in
+	 * `local`; null when that log could not be read there.
+	 */
+	function replayLoggedEntries(
+		committedBy: DatabaseTransaction,
+		txnLogKey: number,
+		origin: number,
+		recordKey: string
+	): any[] | null | undefined {
+		const ownLog = Boolean(auditStore.logById(origin));
+		if (!ownLog && !auditStore.isLocalOrigin(origin)) return;
+		const logId = ownLog ? origin : 0;
+		const scan = replayLogScan(committedBy, txnLogKey, logId);
+		if (scan === null) return null;
+		const entries = scan.get(recordKey);
+		// local also holds the entries of origins without a log of their own
+		if (logId !== 0 || !entries || entries.every((entry) => (entry.nodeId ?? 0) === origin)) return entries;
+		return entries.filter((entry) => (entry.nodeId ?? 0) === origin);
+	}
+
+	function readAuditFloorForReplay(): number {
+		try {
+			return getAuditFloor(auditStore);
+		} catch {
+			return Infinity;
+		}
+	}
+
+	/**
+	 * This record's entry at a log key no origin was recorded for, carrying the version its successor recorded, read
+	 * from every log at once as `getSync` reads such a key. None when two origins logged one there, since either could
+	 * be the predecessor, or below the audit floor, where pruning can have removed the real one; null when a log could
+	 * not be read.
+	 */
+	function originLessEntry(
+		committedBy: DatabaseTransaction,
+		txnLogKey: number,
+		recordKey: string,
+		version: number | undefined
+	): any {
+		if (!(txnLogKey >= readAuditFloorForReplay())) return;
+		const scan = replayLogScan(committedBy, txnLogKey, undefined);
+		if (scan === null) return null;
+		let found: any;
+		for (const entry of scan.get(recordKey) ?? []) {
+			if (entry.version !== version) continue;
+			if (found && (found.nodeId ?? 0) !== (entry.nodeId ?? 0)) return;
+			found ??= entry;
+		}
+		return found;
+	}
+
+	/** One log's transactions at a log key, or every log's, by table and record key, kept for the run within its bound. */
+	function replayLogScan(
+		committedBy: DatabaseTransaction,
+		txnLogKey: number,
+		logId: number | undefined
+	): ReplayLogScan {
+		const run = committedBy.replayRun ?? committedBy;
+		let cache = replayRunScans.get(run);
+		if (!cache)
+			replayRunScans.set(run, (cache = { entries: 0, scans: new Map(), evictions: new Map(), refused: new Set() }));
+		const scanKey = `${logId ?? '*'}:${txnLogKey}`;
+		const cached = cache.scans.get(scanKey);
+		if (cached) {
+			cache.scans.delete(scanKey);
+			cache.scans.set(scanKey, cached);
+			return cached.records;
+		}
+		let records: ReplayLogScan = new Map();
+		let size = 1;
+		let read = 0;
+		// over the bound, a corrupt frame or an undecodable entry stays so for the run; a thrown read may not
+		let permanent = false;
+		if (cache.refused.has(scanKey)) records = null;
+		else {
+			try {
+				const range = auditStore.getRange({ start: txnLogKey, exactStart: true, log: logId, readUncommitted: true });
+				for (const entry of range) {
+					if (entry.txnLogKey !== txnLogKey) break;
+					const recordBytes = entry.tableId === undefined ? undefined : entry.getBinaryRecordId?.();
+					read++;
+					if (!recordBytes || ++size > MAX_REPLAY_SCAN_ENTRIES) {
+						records = null;
+						permanent = true;
+						break;
+					}
+					const recordKey = `${entry.tableId}:${Buffer.from(recordBytes.buffer, recordBytes.byteOffset, recordBytes.byteLength).toString('latin1')}`;
+					const entries = records.get(recordKey);
+					if (entries) entries.push(entry);
+					else records.set(recordKey, [entry]);
+				}
+				// a corrupt frame ends a log's iteration as if it were done
+				if (range.corruptFrameStop?.breaks > 0) permanent = true;
+				if (permanent || range.failedLogs?.size > 0) records = null;
+			} catch {
+				records = null;
+			}
+		}
+		if (records === null) {
+			// a failure that may not last is retried, up to the re-read limit
+			if (!permanent && (cache.evictions.get(scanKey) ?? 0) + 1 < MAX_REPLAY_KEY_SCANS) {
+				cache.evictions.set(scanKey, (cache.evictions.get(scanKey) ?? 0) + 1);
+				return null;
+			}
+			size = 1;
+			cache.evictions.delete(scanKey);
+			cache.refused.add(scanKey);
+		}
+		for (const [key, evicted] of cache.scans) {
+			if (cache.entries + size <= MAX_REPLAY_SCAN_ENTRIES) break;
+			cache.scans.delete(key);
+			cache.entries -= evicted.size;
+			if (evicted.read > REREAD_COUNTED_ENTRIES) {
+				if (cache.evictions.size >= MAX_REPLAY_COUNTED_EVICTIONS && !cache.evictions.has(key))
+					cache.evictions.delete(cache.evictions.keys().next().value);
+				const evictions = (cache.evictions.get(key) ?? 0) + 1;
+				if (evictions >= MAX_REPLAY_KEY_SCANS) {
+					cache.evictions.delete(key);
+					cache.refused.add(key);
+				} else cache.evictions.set(key, evictions);
+			}
+		}
+		cache.scans.set(scanKey, { size, read, records });
+		cache.entries += size;
+		return records;
+	}
+
+	/** A record's key in this table's replay scans: its table id and stored key bytes. */
+	function replayRecordKey(id: Id): string {
+		return `${tableId}:${toBufferKey(id).toString('latin1')}`;
 	}
 
 	/**

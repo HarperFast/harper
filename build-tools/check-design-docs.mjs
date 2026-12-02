@@ -26,6 +26,8 @@ export const MAP_LINES = 80;
 export const CEILING_HEADROOM = 40;
 export const CEILINGS_FILE = 'build-tools/design-docs-ceilings.json';
 const SKIP = new Set(['node_modules', 'dist', '.git', '.claude', 'fixtures']);
+// pro/ keeps its own index (pro/DESIGN.md) and budgets.
+const TOP_SKIP = new Set(['pro']);
 const LITERALS = new Set(['true', 'false', 'null', 'undefined', 'this', 'super', 'NaN', 'Infinity']);
 const KNOWN_FILE = /(?:^|\/)[^/.][^/]*\.(?:[cm]?[jt]s|[jt]sx|json|md|ya?ml|sh)$/;
 const ANY_FILE = /(?:^|\/)[^/.][^/]*\.[A-Za-z][A-Za-z0-9]*$/;
@@ -53,7 +55,7 @@ function docFiles(root) {
 		for (const entry of fs.readdirSync(path.join(root, dir), { withFileTypes: true })) {
 			const file = dir ? `${dir}/${entry.name}` : entry.name;
 			if (entry.isDirectory()) {
-				if (!SKIP.has(entry.name)) walk(file);
+				if (!SKIP.has(entry.name) && !TOP_SKIP.has(file)) walk(file);
 			} else if (entry.name === 'DESIGN.md') design.push(file);
 			else if (entry.name === 'MAP.md') maps.push(file);
 		}
