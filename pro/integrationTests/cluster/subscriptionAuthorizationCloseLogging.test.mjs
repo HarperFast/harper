@@ -116,6 +116,36 @@ suite('subscription authorization close logging', { timeout: 120_000 }, (ctx) =>
 		);
 	});
 
+	// The subscriber's link to the source is the rejection loop harper#1635 paces and reports: the source
+	// answers every subscription request with 1008 "Unauthorized database subscription to data".
+	test('the rejected subscriber reports the rejection as status and names the reason in cluster_status', async () => {
+		await waitForLog(ctx.subscriber, `rejected 1 time since`);
+		const subscriberLog = await readLog(ctx.subscriber);
+		assert.match(
+			subscriberLog,
+			new RegExp(
+				`Replication to ${ctx.sourceHostname.replaceAll('.', '\\.')} \\(ws://.*, db: "${DATABASE}"\\) rejected 1 time since .*: code 1008 "${CLOSE_REASON}"; next attempt in 30s`
+			)
+		);
+
+		const status = await sendOperation(ctx.subscriber, { operation: 'get_status' });
+		const key = `replication.connection.${ctx.sourceHostname.replaceAll('.', '_')}.${DATABASE}`;
+		const entry = status.componentStatus.find((component) => component.name === key);
+		assert.ok(entry, `${key} missing from componentStatus: ${JSON.stringify(status.componentStatus)}`);
+		assert.equal(entry.status, 'error');
+
+		const cluster = await sendOperation(ctx.subscriber, { operation: 'cluster_status' });
+		const socket = cluster.connections
+			.find((connection) => connection.name === ctx.sourceHostname)
+			?.database_sockets.find((candidate) => candidate.database === DATABASE);
+		assert.ok(socket, `no socket for ${DATABASE} to ${ctx.sourceHostname}: ${JSON.stringify(cluster.connections)}`);
+		assert.equal(socket.connected, false);
+		assert.deepEqual(
+			{ code: socket.lastConnectionError?.code, reason: socket.lastConnectionError?.reason },
+			{ code: 1008, reason: CLOSE_REASON }
+		);
+	});
+
 	test('logs and preserves the 1008 reason when a non-replicating user subscribes', async () => {
 		const role = `subscription-log-unprivileged-role-${Date.now()}`;
 		const username = `subscription-log-unprivileged-user-${Date.now()}`;

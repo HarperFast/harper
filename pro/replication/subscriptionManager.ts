@@ -99,6 +99,8 @@ type ConnectedWorkerStatus = {
 	// Timestamp (ms) of the most recent transition to connected:false, used by the reconcile to
 	// distinguish a connection that is briefly retrying from one that is wedged. Cleared on connect.
 	disconnectedAt?: number;
+	// The owning worker's last reported close, for cluster_status's lastConnectionError reason.
+	lastClose?: { code: number; reason?: string; at: number };
 	// Timestamp (ms) the entry was created. A never-connected entry (connected still undefined) never
 	// receives a disconnectedAt — disconnectedFromNode only stamps that on a connected->false transition
 	// — so the wedge reconcile uses disconnectedAt ?? createdAt as its "down since" clock. This lets a
@@ -1710,6 +1712,8 @@ export async function startOnMainThread(options) {
 			// from one that is briefly mid-retry; don't reset it on repeated disconnect notifications.
 			if (existingWorkerEntry.connected !== false) existingWorkerEntry.disconnectedAt = Date.now();
 			existingWorkerEntry.connected = false;
+			if (typeof connection.closeCode === 'number')
+				existingWorkerEntry.lastClose = { code: connection.closeCode, reason: connection.closeReason, at: Date.now() };
 			if (connection.finished) {
 				return;
 			} // intentionally closed connection
@@ -2258,7 +2262,7 @@ export async function requestClusterStatus(message?, port?) {
 			if (dbReplicationMap) {
 				for (const [
 					database,
-					{ worker, connected, nodes, latency, backPressureRatio, peerCapabilities, unknownCommandFrames },
+					{ worker, connected, nodes, latency, backPressureRatio, peerCapabilities, unknownCommandFrames, lastClose },
 				] of dbReplicationMap) {
 					databases.push({
 						database,
@@ -2272,6 +2276,7 @@ export async function requestClusterStatus(message?, port?) {
 						peerCapabilities,
 						// Omitted on a healthy link (harper-pro#440), matching blobReplicationFailures.
 						unknownCommandFrames: unknownCommandFrames || undefined,
+						lastClose,
 						nodes: nodes.filter((node) => !(node.endTime < Date.now())).map((node) => node.name),
 					});
 				}

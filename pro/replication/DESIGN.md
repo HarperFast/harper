@@ -245,9 +245,7 @@ Every retry/reconnect initiation site paces attempts through **one** utility, `c
 `backoff.ts`: an exponential ceiling with **full jitter** (uniform draw across the window) by default,
 an optional fixed floor, an optional wall-clock/attempt budget, and injectable RNG/clock so every bound is
 deterministically testable. An exhausted schedule returns no delay rather than `0`, so a missed exhaustion
-check cannot create a busy loop. Before this there was no jitter anywhere in production code — a fleet
-reacting to one event retried in lockstep — and the delays themselves ranged from flat 200 ms to
-jitterless doubling.
+check cannot create a busy loop.
 
 The invariant the discipline enforces: **at most one pending attempt per target, on a bounded, capped,
 decorrelated schedule.** Pacing alone is not enough; the storm surface below needed the dedup too.
@@ -255,7 +253,7 @@ decorrelated schedule.** Pacing alone is not enough; the storm surface below nee
 | Site                                                                                                | Schedule                                                                                                                                                                                                                                                                                                | Reset signal                                                                                  |
 | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
 | `createSubscribeSetupScheduler` (`subscriptionManager.ts`) — subscription setup                     | floor `NODE_SUBSCRIBE_DELAY`, ceiling `2 × NODE_SUBSCRIBE_DELAY` → 30 s; within a stale-worker sweep each setup's fire time slides past any the sweep already armed within `RECONNECT_STAGGER_MS`, so independent draws keep that spacing and an escalated pair delays no one else                      | `connectedToNode` (reset only; the armed setup still fires)                                   |
-| `NodeReplicationConnection.scheduleReconnect`                                                       | fixed 500 ms floor, ceiling `INITIAL_RETRY_TIME` 500 ms → 30 s, full jitter; the floor preserves the hard minimum from the TLS-state incident while the remaining window decorrelates fleet redials (harper-pro#339)                                                                                    | progress, **not** socket open — see below                                                     |
+| `NodeReplicationConnection.scheduleReconnect`                                                       | fixed 500 ms floor, ceiling `INITIAL_RETRY_TIME` 500 ms → 30 s, full jitter; the floor preserves the hard minimum from the TLS-state incident while the remaining window decorrelates fleet redials (harper-pro#339); a policy rejection draws from `authBackoff` instead, 30 s → 10 min (see below)    | progress, **not** socket open — see below; `authBackoff` on a served subscription             |
 | `reconcileWorkers` wedge / receive-stall re-drives                                                  | one fixed-window draw per sweep, used as a common base under the existing `RECONNECT_STAGGER_MS` spacing (decorrelation only; the re-drives are already throttled by the `disconnectedAt` / `receiveStallReconnectAt` re-stamps), one owned `entry.reDriveTimer` per entry                              | n/a — disarmed on unsubscribe, delete, worker exit, and entry replacement                     |
 | `createRestartRecall` (`recordLockRestart.ts`) — a restarted home's recall round                    | ceiling 1 s → 30 s, full jitter; one pending attempt per database, retried only while the thread owns it and the incarnation is unattested                                                                                                                                                              | every `schedule()` (ownership arrives, the incarnation or generation changes) and attestation |
 | `runNodeUpdateWatcher` (`knownNodes.ts`) — hdb_nodes watcher restart                                | full-jitter ceiling 1 s → 30 s                                                                                                                                                                                                                                                                          | an iteration that survived `NODE_WATCHER_HEALTHY_UPTIME_MS`                                   |
@@ -279,8 +277,7 @@ advance through the sweep's finite set of armed times bounds the slide at one mo
 **The subscription-setup scheduler is the one with dedup.** `onDatabase` used to turn every qualifying
 node update straight into a retained (not unref'd) 200 ms `setTimeout` plus a `subscribe-to-node`
 message, so whatever re-drove `onNodeUpdate` amplified 1:1 into main-thread timers, worker-side
-WebSocket/TLS setup, and `Setting up subscription with leader` warns — ~1,400 lines/s/node in the field,
-ending in an OOM kill. The scheduler holds one armed setup per **(peer URL, database)** in its own map
+WebSocket/TLS setup, and `Setting up subscription with leader` warns. The scheduler holds one armed setup per **(peer URL, database)** in its own map
 (_not_ on the `connectionReplicationMap` entry, which the stale-worker path deletes and recreates), and
 the armed setup carries the newest level-state payload — `onDatabase`'s early-return path refreshes
 that payload without arming another timer, so a pending setup observes the latest routing, leadership,
@@ -319,8 +316,7 @@ the leg reconnected has to hand the stamp back, or a fresh socket that stalls to
 Their jitter is drawn once
 per sweep rather than per entry: a per-entry draw would vary consecutive delays by up to ±200 ms and let
 several dials share a 50 ms instant, which is the concurrency the `RECONNECT_STAGGER_MS` spacing exists to
-bound (#446). The warn moved inside the "actually armed" branch: it now describes an attempt, not an
-event.
+bound (#446).
 
 The worker boundary has one additional admission point for its asynchronous startup window. Before
 components are ready, one insertion-ordered map retains only the latest subscribe/unsubscribe message
@@ -348,11 +344,12 @@ copy counts. And a sender-loop failure on the leg (`onSendFailed`) vetoes receiv
 sends a frame or catches up (`onSenderCaughtUp`, which then applies any credit it held back), so a leg that
 both receives and serves a subscription does not redial at the floor while its own sends fail every time — a
 loop stuck on an oversized frame does neither. Only the session that still owns the socket reports any of
-these. Without the receive signal, the ceiling carried across unrelated outages until every reconnect waited
-out the 30 s cap (`connectedBitRestartChurn.test.mjs`). Still open: a leg that receives nothing new between
+these. Still open: a leg that receives nothing new between
 outages (idle, or mid-copy) carries its escalated ceiling into the next one. A planned move to another address (`redialForPathChange`: a
 promotion back to private, or a peer's changed advertisement) is not a failure and also resets it; the
 `privatePaths` probe backoff bounds how often a promotion can happen.
+
+**A policy rejection draws from `authBackoff` (harper#1635).** While `authRejection` is set (a 1008 whose reason `isAuthRejection` lists, or a certificate this node refuses; the code alone cannot classify, since 1008 also carries internal faults) every retry draws 30 s → 10 min, until the peer serves the subscription again: its setup ack or durable progress, never `NODE_NAME`, which the server sends before judging the request.
 
 **What is deliberately NOT on this schedule:** the receive/copy watchdogs and their thresholds, and the
 doubling copy-finalize _timeout bound_ alongside them (these _detect_ stalls or bound a wait; this

@@ -252,7 +252,10 @@ export async function start(options) {
 				} else {
 					logger.error(
 						`Incoming client connection from ${request.peerCertificate?.subjectaltname ?? request.ip} did not have valid certificate, you may need turn on enableRootCAs in the config if you are using a publicly signed certificate, or add the CA to the server's trusted CAs`,
-						authorizationError,
+						authorizationError
+					);
+					// the CA list is unbounded, so it stays off the per-attempt line
+					logger.debug(
 						'certificate issuer',
 						request.peerCertificate.issuer,
 						'did not match any available CAs',
@@ -311,14 +314,16 @@ export async function start(options) {
 					(request as any)._replicationAuthRejectReason =
 						`no hdb_nodes entry for ${certName}; run add_node from this node specifying the peer URL to register it`;
 					logger.warn(
-						`No node found for certificate common name/SANs: ${hostnames}, available nodes are ${Array.from(
+						`No node found for certificate common name/SANs: ${hostnames}. Run add_node from this node specifying the peer URL to register it.`
+					);
+					// the node list grows with the cluster, so it stays off the per-attempt line
+					logger.debug(
+						`Known nodes: ${Array.from(
 							hdbNodesStore
 								.getRange({})
 								.filter(({ value }) => value)
 								.map(({ key }) => key)
-						).join(', ')} and routes ${Array.from(routeByHostname.keys()).join(
-							', '
-						)}. Run add_node from this node specifying the peer URL to register it.`
+						).join(', ')}; routes: ${Array.from(routeByHostname.keys()).join(', ')}`
 					);
 				}
 			} else if (request.ip) {
@@ -330,10 +335,16 @@ export async function start(options) {
 					(request as any)._replicationAuthRejectReason =
 						`no hdb_nodes entry for IP ${request.ip}; run add_node from this node specifying the peer URL to register it`;
 					logger.info(
-						`No node found for IP address ${request.ip}, available nodes are ${Array.from(
-							new Set([...hdbNodesStore.getKeys(), ...routeByHostname.keys()])
-						).join(', ')}. Run add_node from this node specifying the peer URL to register it.`
+						`No node found for IP address ${request.ip}. Run add_node from this node specifying the peer URL to register it.`
 					);
+					logger.debug(
+						`Known nodes and routes: ${Array.from(new Set([...hdbNodesStore.getKeys(), ...routeByHostname.keys()])).join(', ')}`
+					);
+				} else {
+					// Without this the peer is closed with a bare 'Unauthorized' and cannot tell a trust problem from a
+					// missing registration. Credentials on the request can still authorize it further down the chain.
+					(request as any)._replicationAuthRejectReason =
+						`certificate from ${request.peerCertificate?.subjectaltname ?? request.ip} was not accepted (${authorizationError}); add its CA to this node's trusted CAs or turn on enableRootCAs`;
 				}
 			}
 		}
@@ -855,6 +866,9 @@ export function subscribeToNode(request: any) {
 		// duplicate socket. forceReconnect is otherwise a no-op when a retry is already pending (its
 		// reconnectScheduled / isFinished / intentionallyUnsubscribed guards). See harper-pro#466.
 		if (request.forceReconnect && connectionStatus.reused) connection.forceReconnect();
+		// A plain re-subscribe follows a change to this node's record of the peer, which is what a policy
+		// rejection waits for; the wedge re-drive above carries forceReconnect and must not shorten the wait.
+		else if (connectionStatus.reused) connection.expediteReconnect();
 	} catch (error) {
 		logger.error('Error in subscription to node', request.nodes[0]?.url, error);
 	}
