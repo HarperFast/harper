@@ -134,7 +134,6 @@ suite('Native sharding bootstrap', { timeout: 600_000 }, (ctx) => {
 			retired: retiredNodes.map((node) => node.hostname).join(','),
 			member: contexts[0].harper.hostname,
 		});
-		// harper#5140: each node start can resend the removed origin's patch of node 0's membership, and it is re-logged
 		const retiredLimit = 3 + startsSinceRetiredStop;
 		for (const [i, { harper }] of contexts.entries()) {
 			const response = await fetch(`${harper.httpURL}/BootstrapEcho?${query}`, {
