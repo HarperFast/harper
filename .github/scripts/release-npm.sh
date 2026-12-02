@@ -205,7 +205,7 @@ case "$command" in
 		if [[ "$2" != *-* ]]; then
 			selectTag harper "$2"
 			case "$selectedTag" in
-				# The newest stable release overall is the newest of its major, whatever else is published unpromoted.
+				# Taking `latest` makes it the newest of its major; a version awaiting promotion does not veto that.
 				latest) latest=true major=true minor=true ;;
 				latest-*) minor=true ;;
 			esac

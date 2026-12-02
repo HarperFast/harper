@@ -606,7 +606,6 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  # One job per Docker repository; the harperfast/harper-pro one also writes the -pc variant's tags.
   pro-image-tags:
     name: Tag ${{ matrix.image }}
     needs: [plan, npm-tags, pro-image, pc-image]
@@ -883,7 +882,6 @@ jobs:
           RELEASE: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ needs.plan.outputs.tag }}
         run: |
           mark() { case "$1" in success) echo ':white_check_mark:' ;; skipped | '') echo ':heavy_minus_sign:' ;; *) echo ':x:' ;; esac; }
-          # A tag job that never ran reports skipped; the build or publish before it holds the failure.
           first() { if [[ "$1" == failure || "$1" == cancelled ]]; then echo "$1"; else echo "$2"; fi; }
           NPM=$(first "$NPM_PUBLISH" "$NPM_TAGS")
           CORE_IMAGE=$(first "$CORE_BUILD" "$CORE_IMAGE")
