@@ -409,7 +409,7 @@ function setupTestDBPath() {
 	return dbPath;
 }
 
-/** Handles the process-wide rocksdb-js registry holds on the database at `rootPath`, across every thread. */
+/** Handles the process-wide rocksdb-js registry holds on the database at `rootPath`. */
 function openHandlesOn(rootPath) {
 	const { getRegistryStatus } = require('./rocksdbBindings.mts').rocksdbBindings();
 	const resolved = path.resolve(rootPath);
@@ -419,8 +419,8 @@ function openHandlesOn(rootPath) {
 }
 
 /**
- * Close a RocksDB database and copy its directory to `destination`, which must be outside the storage root,
- * under the fence `closeDatabase` asks of a copier. The forced rescan fails here if the fence ever stops holding.
+ * Copy a RocksDB database's directory to `destination`, which must be outside the storage root, holding the
+ * restore lock across the close and the copy. The check after the forced rescan fails if a rescan reopens it.
  */
 async function copyClosedDatabase(databaseName, rootPath, destination) {
 	assert.ok(openHandlesOn(rootPath) > 0, `${databaseName} is open on RocksDB, where the handle checks look`);
