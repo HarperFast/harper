@@ -42,14 +42,14 @@ jobs:
           newest=false
           currentVersion=''
           if [[ "$version" =~ $stable ]]; then
-            currentVersion=$(timeout 60 npm view harper@latest version 2>"$RUNNER_TEMP/npm-view.err") || currentVersion=''
+            currentVersion=$(timeout 60 npm view harper dist-tags.latest 2>"$RUNNER_TEMP/npm-view.err") || currentVersion=''
             if [[ "$currentVersion" =~ $stable ]]; then
               if [[ "$(printf '%s\n' "$currentVersion" "$version" | sort -V | tail -1)" == "$version" ]]; then
                 newest=true
               fi
             else
               cat "$RUNNER_TEMP/npm-view.err" >&2
-              echo "::warning::Could not read npm harper@latest ('$currentVersion'); not moving latest or the major tag. Re-run this workflow to move them."
+              echo "::warning::Could not read npm harper@latest ('$currentVersion'); not moving latest or the major tag. Re-run only the merge job to move them; re-running build would push a new image."
             fi
           fi
           echo "harperfast/harper:$version gets latest and major tags: $newest (npm latest: ${currentVersion:-unknown})"
