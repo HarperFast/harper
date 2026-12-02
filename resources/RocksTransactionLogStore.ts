@@ -80,6 +80,7 @@ const reportCorruptFrame = createCorruptFrameReporter(harperLogger);
 export class RocksTransactionLogStore extends EventEmitter {
 	log: TransactionLog;
 	nodeLogs?: TransactionLog[]; // whatever the type of the read logger
+	listeningForLogs?: boolean;
 	logByName: Map<string, TransactionLog> = new Map();
 	updates = 0; // the number of updates to the list of logs that have occurred
 	rootStore: RocksDatabase;
@@ -208,7 +209,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 	}
 
 	isLocalOrigin(nodeId: number | undefined, relayed = false): boolean {
-		if (nodeId === undefined) return true;
+		if (nodeId == null) return true;
 		// a mapped log answers without asking the mapping which id is this node's
 		const log = this.logById(nodeId);
 		if (log) return log.name === 'local';
@@ -320,12 +321,19 @@ export class RocksTransactionLogStore extends EventEmitter {
 			this.nodeLogs = undefined;
 			throw error;
 		}
-		this.rootStore.on('new-transaction-log', (logName) => {
-			if (this.logByName.has(logName)) return; // already added
-			// Add this to our logs
-			const log = this.rootStore.useLog(logName);
-			this.addLogToMaps(logName, log);
-		});
+		if (!this.listeningForLogs) {
+			this.listeningForLogs = true;
+			this.rootStore.on('new-transaction-log', (logName) => {
+				if (!this.nodeLogs || this.logByName.has(logName)) return; // already added, or the next call lists it
+				try {
+					this.addLogToMaps(logName, this.rootStore.useLog(logName));
+				} catch (error) {
+					// a list missing this log would be served as complete
+					this.nodeLogs = undefined;
+					throw error;
+				}
+			});
+		}
 		return this.nodeLogs;
 	}
 

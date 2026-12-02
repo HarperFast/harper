@@ -1,5 +1,4 @@
-// Nothing in core sets a non-zero own node id yet, so this fixture stores one on a fresh database before its first
-// write, as the step that will set it does, and reports what the instance then uses.
+// Stores a non-zero own node id on a fresh database before its first write, then reports what the instance uses.
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { Resource, databases, server } from 'harper';
