@@ -19,7 +19,7 @@
  * of not-yet-replicated keys to surface as errors.
  */
 import { setTimeout as delay } from 'node:timers/promises';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { mkdtemp, cp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { startHarper, teardownHarper, getNextAvailableLoopbackAddress } from '@harperfast/integration-testing';
@@ -176,6 +176,7 @@ async function main(): Promise<void> {
 		} catch {}
 		console.log(`Driving load round-robin across ${baseUrls.length} nodes.`);
 		const results = await runBenchmark(baseUrls, options, {
+			harperBin: relative(join(REPO_ROOT, '..'), HARPER_BIN),
 			topology: 'round-robin',
 			nodeCount,
 			replicationThreads,
