@@ -44,7 +44,6 @@ advances() {
 	[[ "$highest" == "$version" ]]
 }
 
-# Sets versions to the package's published versions, as JSON.
 readVersions() {
 	versions=$(npm view "$1" versions --json) || fail "could not read the versions of $1"
 }
@@ -172,7 +171,12 @@ case "$command" in
 			exit 0
 		fi
 		readDistTags "$name"
-		if [[ "$(taggedVersion "$selectedTag")" != "$version" ]]; then
+		current=$(taggedVersion "$selectedTag")
+		if [[ "$current" != "$version" ]] && ! advances "$version" "$current"; then
+			output "tag=no moving tag"
+			echo "$name's $selectedTag already points at the newer $current; leaving it"
+			exit 0
+		elif [[ "$current" != "$version" ]]; then
 			npm dist-tag add "$name@$version" "$selectedTag"
 			# npm has no compare-and-set: a writer outside this run could have moved the tag in between.
 			readDistTags "$name"

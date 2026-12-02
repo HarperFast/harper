@@ -240,6 +240,14 @@ if (registry.fail === args[0] + ' ' + args.at(-1) || registry.fail === args[0]) 
 	console.error('npm error code E500');
 	process.exit(1);
 }
+if (args[0] === 'view' && args[2] === 'dist-tags' && registry.race) {
+	registry.reads = (registry.reads ?? 0) + 1;
+	if (registry.reads === registry.race.onRead) {
+		registry.packages[args[1]].versions[registry.race.version] = 'sha512-racer';
+		registry.packages[args[1]].tags[registry.race.tag] = registry.race.version;
+	}
+	save();
+}
 if (args[0] === 'view') {
 	const [spec, field] = [args[1], args[2]];
 	const at = spec.lastIndexOf('@');
@@ -404,6 +412,15 @@ if (args[0] === 'view') {
 				assert.strictEqual(result.outputs.tag, 'no moving tag');
 				assert.deepStrictEqual(current().harper.tags, { latest: '5.5.1' });
 				assert.strictEqual(current().harper.versions['5.5.0'], integrity());
+			});
+
+			it('leaves the tag to a newer release that moved it between this run’s choice and its write', () => {
+				// Reads: the throwaway-tag check, the selection, then the read just before the write.
+				const result = publish({ race: { onRead: 3, tag: 'latest', version: '5.5.2' } });
+				assert.strictEqual(result.status, 0, result.stderr);
+				assert.strictEqual(result.outputs.tag, 'no moving tag');
+				assert.strictEqual(current().harper.tags.latest, '5.5.2');
+				assert.doesNotMatch(calls(), /^dist-tag add/m);
 			});
 
 			it('fails when another writer moves the tag back right after this run set it', () => {
@@ -599,7 +616,11 @@ fi
 				}
 				const push = job.steps.find((step) => /push=/.test(step.with?.outputs ?? ''));
 				if (push) {
-					assert.match(push.with.outputs, /push=\$\{\{ env\.PUSH \}\}$/, name);
+					assert.match(
+						push.with.outputs,
+						/\$\{\{ env\.PUSH == 'true' && ',push-by-digest=true,name-canonical=true,push=true' \|\| '' \}\}$/,
+						name
+					);
 					assert.strictEqual(job.env.PUSH, "${{ needs.plan.outputs.dry-run == 'false' }}", name);
 				}
 			}
@@ -746,6 +767,10 @@ esac
 				return readFileSync(join(dir, 'gh.log'), 'utf8');
 			};
 			assert.doesNotMatch(draft('harper-5.5.0.tgz harperfast-harper-5.5.0.tgz release-manifest.json'), /upload/);
+			assert.doesNotMatch(
+				draft('sbom.json harper-5.5.0.tgz harperfast-harper-5.5.0.tgz release-manifest.json'),
+				/upload/
+			);
 			assert.match(
 				draft('harper-5.5.0.tgz'),
 				/^release upload v5\.5\.0 --clobber release\/release-packages\/harper-5\.5\.0\.tgz release\/release-packages\/harperfast-harper-5\.5\.0\.tgz release\/release-packages\/release-manifest\.json$/m

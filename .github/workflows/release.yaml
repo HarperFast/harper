@@ -1,7 +1,6 @@
 name: Release
 
-# One tag, one commit: a pushed vX.Y.Z tag drafts the GitHub release with the checked npm archives, and
-# publishing the draft publishes exactly those archives and the images (.github/DESIGN.md).
+# Invariants and recovery: .github/DESIGN.md.
 
 on:
   push:
@@ -193,9 +192,9 @@ jobs:
           elif [[ "$draft" == true ]]; then
             # A complete draft may already have been reviewed: keep its assets and notes. An incomplete one gets this
             # run's whole set, never a mix of two builds.
-            present=$(gh release view "$TAG" --json assets --jq '.assets[].name' | sort)
-            expected=$(for asset in "${assets[@]}"; do basename "$asset"; done | sort)
-            if [[ "$present" == "$expected" ]]; then
+            present=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+            missing=$(for asset in "${assets[@]}"; do basename "$asset"; done | grep -vxF -f <(echo "$present") || true)
+            if [[ -z "$missing" ]]; then
               echo "::notice::the $TAG draft already holds a complete set of assets; delete the draft to rebuild it"
             else
               gh release upload "$TAG" --clobber "${assets[@]}"
@@ -529,7 +528,7 @@ jobs:
           platforms: ${{ matrix.platform }}
           build-args: ${{ steps.args.outputs.list }}
           labels: ${{ steps.meta.outputs.labels }}
-          outputs: type=image,name=${{ matrix.image }},push-by-digest=true,name-canonical=true,push=${{ env.PUSH }}
+          outputs: type=image,name=${{ matrix.image }}${{ env.PUSH == 'true' && ',push-by-digest=true,name-canonical=true,push=true' || '' }}
       - name: Export digest
         if: env.PUSH == 'true'
         env:
@@ -736,7 +735,7 @@ jobs:
           build-args: |
             RUN_IMAGE=harperfast/node-pointer-compression:${{ steps.default.outputs.node-version }}
           labels: ${{ steps.meta.outputs.labels }}
-          outputs: type=image,name=harperfast/harper-pro,push-by-digest=true,name-canonical=true,push=${{ env.PUSH }}
+          outputs: type=image,name=harperfast/harper-pro${{ env.PUSH == 'true' && ',push-by-digest=true,name-canonical=true,push=true' || '' }}
       - name: Check pointer compression and the rebuilt uWS before any tag names the image
         if: env.PUSH == 'true'
         env:

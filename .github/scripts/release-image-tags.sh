@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Tags one image set of a release on Docker Hub.
-#
 #   release-image-tags.sh <image> <digest dir> <platform count> <exact tag>...
 #
 # DOCKER_METADATA_OUTPUT_JSON (docker/metadata-action) lists every tag to write, the exact-version tags among
