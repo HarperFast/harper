@@ -14,7 +14,7 @@ import { addAnalyticsListener, recordAction, recordActionBinary } from '../resou
 import * as harperLogger from '../utility/logging/harper_logger.ts';
 import { ServerError, ClientError } from '../utility/errors/hdbError.ts';
 import { Resources } from '../resources/Resources.ts';
-import { Resource, WRITE_CONDITION, missingMethod, allowedMethods } from '../resources/Resource.ts';
+import { Resource, WRITE_CONDITION, missingMethod, allowedMethods, searchOpening } from '../resources/Resource.ts';
 import { IterableEventQueue } from '../resources/IterableEventQueue.ts';
 import { transaction } from '../resources/transaction.ts';
 import { Headers, mergeHeaders, addVaryHeader } from '../server/serverHelpers/Headers.ts';
@@ -30,6 +30,7 @@ import {
 } from '../security/deferredAuthentication.ts';
 import { toCloseReason } from './serverHelpers/webSocketCloseReason.ts';
 import { completeMultipartBody, cancelMultipartBody } from './serverHelpers/multipartForm.ts';
+import { resumeTableEventStream } from './serverHelpers/eventStreamResume.ts';
 
 import { Request } from '../server/serverHelpers/Request.ts';
 import { RequestTarget } from '../resources/RequestTarget.ts';
@@ -349,6 +350,10 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 			status: undefined,
 			headers,
 		};
+		const lastEventId = headersObject['last-event-id'];
+		// a repeated header reads as Node joins one, on every server
+		if (lastEventId !== undefined)
+			request.lastEventId = Array.isArray(lastEventId) ? lastEventId.join(', ') : lastEventId;
 		const url = request.url.slice(1);
 
 		if (url !== OPENAPI_DOMAIN) {
@@ -500,11 +505,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 			if (headersObject['content-length'] || headersObject['transfer-encoding']) {
 				// TODO: Support cancellation for buffered request bodies.
 				try {
-					request.data = getDeserializer(
-						headersObject['content-type'] as any,
-						true,
-						true
-					)(request.body, request.signal);
+					request.data = getDeserializer(headersObject['content-type'] as any, true, true)(request.body, request);
 					// Resource loading can outlive body parsing; preserve the rejection until it is awaited.
 					if (writeCondition && typeof request.data?.then === 'function') request.data.then(undefined, () => {});
 				} catch (error) {
@@ -563,6 +564,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 					return completeMultipartBody(request.data, undefined);
 				case 'CONNECT':
 					// websockets? and event-stream
+					if (isSse) resumeTableEventStream(resource, target, request);
 					return completeMultipartBody(
 						request.data,
 						resource.connect ? resource.connect(target, null, request) : missingMethod(resource, 'connect')
@@ -616,6 +618,11 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 		if (writeCondition?.release) {
 			await writeCondition.release();
 			writeCondition.release = undefined;
+		}
+		// a write has committed, and a failure status would deny it
+		if (method === 'GET' || method === 'HEAD' || method === 'QUERY') {
+			const opening = searchOpening(responseData);
+			if (opening) await opening;
 		}
 		let status = request.response.status;
 		let lastModification = request.lastModified;
@@ -843,6 +850,14 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 const startedMounts = new Set<string>();
 let addedMetrics;
 let connectionCount = 0;
+function reportConnections(metrics) {
+	if (connectionCount > 0)
+		metrics.push({
+			metric: 'ws-connections',
+			connections: connectionCount,
+			byThread: true,
+		});
+}
 
 export function handleApplication(scope: import('../components/Scope.ts').Scope) {
 	const httpOptions = scope.options.getAll();
@@ -874,14 +889,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 			const incomingMessages = new IterableEventQueue();
 			if (!addedMetrics) {
 				addedMetrics = true;
-				addAnalyticsListener((metrics) => {
-					if (connectionCount > 0)
-						metrics.push({
-							metric: 'ws-connections',
-							connections: connectionCount,
-							byThread: true,
-						});
-				});
+				addAnalyticsListener(reportConnections);
 			}
 			// TODO: We should set a lower keep-alive ws.socket.setKeepAlive(600000);
 			let hasError;

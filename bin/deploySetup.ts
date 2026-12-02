@@ -25,7 +25,7 @@
 import chalk from 'chalk';
 import { prompts } from '../utility/interactivePrompts.ts';
 import { execFileSync } from 'node:child_process';
-import { cliOperations, transportContext } from './cliOperations.ts';
+import { CliOperationFailure, cliOperations, transportContext } from './cliOperations.ts';
 import { setupGithubActions } from './deploySetupGithubActions.ts';
 import { encryptEnvelope } from '../utility/secretEnvelope.ts';
 import { ENV_ENCRYPTED_PREFIX } from '../utility/envFile.ts';
@@ -140,14 +140,31 @@ export async function storeSealedSecret(
 	transport: any,
 	secretName: string,
 	envelope: string,
-	component: string
+	component: string,
+	exit = true
 ): Promise<string[]> {
-	await cliOperations({ ...transport, operation: 'set_secret', name: secretName, envelope, processEnv: false }, true);
-	const granted: any = await cliOperations(
-		{ ...transport, operation: 'grant_secret', name: secretName, component },
-		true
-	);
+	await cliOperations({ ...transport, operation: 'set_secret', name: secretName, envelope, processEnv: false }, true, {
+		exit,
+	});
+	let granted: any;
+	try {
+		granted = await cliOperations({ ...transport, operation: 'grant_secret', name: secretName, component }, true, {
+			exit,
+		});
+	} catch (error) {
+		if (error instanceof CliOperationFailure) throw new SecretNotGranted(secretName, error.message);
+		throw error;
+	}
 	return Array.isArray(granted?.grants) ? granted.grants : [component];
+}
+
+/** With `exit` false: `set_secret` stored the envelope, then `grant_secret` failed, so nothing can resolve it yet. */
+export class SecretNotGranted extends CliOperationFailure {
+	secretName: string;
+	constructor(secretName: string, message: string) {
+		super(message);
+		this.secretName = secretName;
+	}
 }
 
 /**
@@ -246,7 +263,8 @@ export async function sealDeployCredential(
 	transport: any,
 	provider: 'github' | 'npm',
 	component: string,
-	{ publicKey, fingerprint }: { publicKey: string; fingerprint: string }
+	{ publicKey, fingerprint }: { publicKey: string; fingerprint: string },
+	exit = true
 ): Promise<{ secretName: string; grants: string[]; credentialKey: string; credentialEntry: Record<string, string> }> {
 	let credentialKey: string; // host (github) or registry (npm) — the credentials-entry discriminator
 	let credentialEntry: Record<string, string>;
@@ -271,7 +289,7 @@ export async function sealDeployCredential(
 		provider === 'github'
 			? deriveGitSecretName(component, credentialKey)
 			: deriveRegistrySecretName(component, credentialKey);
-	const grants = await storeSealedSecret(transport, secretName, envelope, component);
+	const grants = await storeSealedSecret(transport, secretName, envelope, component, exit);
 	credentialEntry.secret = secretName;
 	return { secretName, grants, credentialKey, credentialEntry };
 }

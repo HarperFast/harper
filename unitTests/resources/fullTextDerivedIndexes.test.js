@@ -11,6 +11,7 @@ const {
 } = require('#src/resources/DatabaseTransaction');
 const { publishDerivedIndexReadiness, readDerivedIndexReadiness } = require('#src/resources/derivedIndexRuntime');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
+const { DatabaseClosingError } = require('#src/utility/errors/hdbError');
 const { waitFor } = require('../waitFor');
 const { fullTextRetirementInProgress, hasDerivedIndexRegistration } = require('#src/resources/derivedIndexRegistry');
 const {
@@ -76,8 +77,8 @@ describe('@fullText derived-index activation', () => {
 		binding = new FullTextNativeTestBinding();
 		setFullTextNativeBindingForTests({
 			binding,
-			closeTimeoutMilliseconds: 50,
-			shutdownTimeoutMilliseconds: 100,
+			closeTimeoutMilliseconds: 1_000,
+			shutdownTimeoutMilliseconds: 2_000,
 			runnerOptions: {
 				rebuildBackoffMilliseconds: 10,
 				maxRebuildBackoffMilliseconds: 50,
@@ -1032,7 +1033,7 @@ describe('@fullText derived-index activation', () => {
 		Product = undefined;
 	});
 
-	rocksOnly('suspends first-table activation while a tableless database closes', async () => {
+	rocksOnly('refuses a first-table declaration while a tableless database closes', async () => {
 		const database = `fulltext-tableless-close-${Date.now()}`;
 		const EmptyingTable = table({
 			database,
@@ -1055,18 +1056,21 @@ describe('@fullText derived-index activation', () => {
 		const closing = closeDatabase(database);
 		try {
 			await waitFor(() => cleanupStarted);
-			Product = table({
-				database,
-				table: 'Product',
-				audit: true,
-				attributes: [
-					{ name: 'id', type: 'ID', isPrimaryKey: true },
-					{ name: 'title', type: 'String' },
-					{ name: 'tags', type: 'array', elements: { type: 'String' } },
-				],
-				fullTextIndexes: [definition()],
-			});
-			assert.strictEqual(Product.derivedIndexRuntime, undefined);
+			assert.throws(
+				() =>
+					table({
+						database,
+						table: 'Product',
+						audit: true,
+						attributes: [
+							{ name: 'id', type: 'ID', isPrimaryKey: true },
+							{ name: 'title', type: 'String' },
+							{ name: 'tags', type: 'array', elements: { type: 'String' } },
+						],
+						fullTextIndexes: [definition()],
+					}),
+				DatabaseClosingError
+			);
 			releaseCleanup();
 			assert.strictEqual(await closing, true);
 		} finally {
@@ -1174,7 +1178,10 @@ describe('@fullText derived-index activation', () => {
 		const rootStore = Product.primaryStore.rootStore;
 		binding.closeError = new Error('writer did not quiesce');
 
-		await assert.rejects(dropDatabase(database), /shutdown failed|did not prove quiescence/);
+		await assert.rejects(
+			dropDatabase(database),
+			/runner lock held: Full-text writer shutdown did not prove quiescence$/
+		);
 
 		assert.strictEqual(rootStore.status, 'open');
 		assert.strictEqual(openDatabase({ database }), rootStore, 'a failed drop must retain the registered root store');
@@ -1576,7 +1583,7 @@ describe('@fullText derived-index activation', () => {
 		Product.derivedIndexRuntime = undefined;
 		binding.closeError = new Error('writer did not quiesce');
 
-		await assert.rejects(runtime.close(), /shutdown failed|did not prove quiescence/);
+		await assert.rejects(runtime.close(), /runner lock held: Full-text writer shutdown did not prove quiescence$/);
 		assert.strictEqual(hasDerivedIndexRegistration(Product.auditStore, Product.tableId), true);
 		await Product.put('shoe-1', { title: 'Trail shoe', tags: ['trail'] });
 		const entry = Product.primaryStore.getEntry('shoe-1');
@@ -1822,7 +1829,7 @@ describe('@fullText derived-index activation', () => {
 	rocksOnly('drains a reader outside the retiring attachment before removing native storage', async () => {
 		setFullTextNativeBindingForTests({
 			binding,
-			closeTimeoutMilliseconds: 50,
+			closeTimeoutMilliseconds: 1_000,
 			shutdownTimeoutMilliseconds: 2_000,
 			readerCoordinationTimeoutMilliseconds: 30,
 			runnerOptions: {
@@ -2548,7 +2555,7 @@ describe('@fullText derived-index activation', () => {
 		const failedRuntime = Product.derivedIndexRuntime;
 		binding.closeError = new Error('writer did not quiesce');
 
-		await assert.rejects(Product.dropTable(), /shutdown failed|did not prove quiescence/);
+		await assert.rejects(Product.dropTable(), /runner lock held: Full-text writer shutdown did not prove quiescence$/);
 		assert(Product.derivedIndexRuntime, 'failed drop must restore a derived-index lifecycle handle');
 		assert.notStrictEqual(Product.derivedIndexRuntime, failedRuntime);
 		binding.closeError = undefined;

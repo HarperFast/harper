@@ -365,6 +365,8 @@ Harper automatically serializes concurrent requests for the same missing or stal
 
 <VersionBadge type="changed" version="v5.4.1" /> If the source throws an `Error` whose `statusCode` (or `status`) is 404 or 410 (as an HTTP client that throws on any non-2xx response does), the requests waiting on that fetch in the same worker thread receive that same error object instead of calling the source again, so anything one of them adds to it, such as a nested source's record context in its message, shows on all of them. This does not apply to a thrown `Response` or other non-`Error` value, when the source sets `noCacheStore` on its context, on a read-only node, or while the table is being dropped. After any other failure, the waiting requests fetch again in turn. A failure is never cached, so the next request after them calls the source again.
 
+A record the source returns is cached and returned without the schema checks a `put` of the same record gets, such as for required attributes and attribute types. The source is the record's source of truth, so where it disagrees with the schema, the schema is what needs fixing. A source that returns a query-only `@fullText` field still fails with `502`.
+
 #### Observing cache disposition
 
 Each `get` on a caching table records whether the record came from the cache or from the source in the `loadedFromSource` property of the **`RequestTarget`** for that get. Cache disposition is a per-get result, so it lives on the per-get target — pass an explicit `RequestTarget` to observe it:
@@ -978,6 +980,12 @@ Returns the expiration time, if one is set.
 ### `allowStaleWhileRevalidate(entry, id): boolean`
 
 For caching tables: return `true` to serve the stale entry while revalidation happens concurrently; `false` to wait for the fresh value.
+
+The hook is synchronous: return a boolean, not a promise. <VersionBadge type="changed" version="v5.4.2" /> A returned promise does not allow serving the stale record, and Harper logs a warning the first time a table's hook returns one; before v5.4.2 any returned promise allowed it.
+
+<VersionBadge type="changed" version="v5.4.2" /> Define the hook on the caching table's class or on the source passed to [`sourcedFrom`](#sourcedfromresource-options). A hook on the table's class takes precedence over one on the source. On the source, it can be a method of a plain source object, a static method of a source class, or an instance method of a source class; a static method is used before an instance method. An instance method is called on a new instance of the source for that id, which has no record loaded, so read the stale record from `entry.value`; a static method or a plain source object avoids creating that instance on each stale read. An instance method on a source class must be defined before the table's first stale read, because Harper looks it up once per source class. A hook on the source is not asked for a read that must revalidate (a `Cache-Control: no-cache` or `must-revalidate` request, or the `noCache` or `mustRevalidate` context option), which waits for the source. A hook on the table's class can still be asked for such a read and serve the stale record. Before v5.4.2 a hook on the source was ignored, and a query on a subclass of the table ignored that subclass's hook and refreshed its rows from the base table's source.
+
+A stale entry can only be served until the table's cleanup scan removes it. Without an `eviction` time (see the [`@table` directive](../database/schema.md#table)), the next scan after the entry expires removes it, and later reads wait for the source; set `eviction` to how long stale entries should remain available. Harper logs a warning the first time a table without an `eviction` time serves a stale entry.
 
 <VersionBadge type="changed" version="v5.4.1" /> A read that serves the stale entry starts a revalidation only if no other request is holding that record's fetch; otherwise it just returns the stale entry. If the revalidation fails, the next read starts another one. This hook is now called before the revalidation starts.
 

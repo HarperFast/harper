@@ -51,6 +51,8 @@ const DEFAULT_ENVIRONMENT = 'production';
 const POLICY_ID_PATTERN = /^[A-Za-z0-9_.-]{1,128}$/;
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const CHILD_PROCESS_TIMEOUT_MS = 15_000;
+/** The hosts HarperFast/deploy-action lets an http:// target name (`src/inputs.ts`). */
+export const LOOPBACK_HOST = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])$/;
 const TARGET_VARIABLE = 'HARPER_CLI_TARGET';
 
 function cliError(message: string): Error {
@@ -182,9 +184,16 @@ function checkEnvironmentJobs(workflow: any, environment: string, problems: stri
 
 function triggerEvents(triggers: unknown): { names: string[]; config: Record<string, any> } {
 	if (typeof triggers === 'string') return { names: [triggers], config: {} };
-	if (Array.isArray(triggers)) return { names: triggers.map(String), config: {} };
+	if (Array.isArray(triggers)) return { names: triggers.filter((name) => typeof name === 'string'), config: {} };
 	if (triggers && typeof triggers === 'object') return { names: Object.keys(triggers), config: triggers };
 	return { names: [], config: {} };
+}
+
+export function workflowTriggerEvents(content: string): string[] | undefined {
+	const { workflow, error } = parseWorkflow(content);
+	if (error) return undefined;
+	const names = [...new Set(triggerEvents(workflow?.on).names)];
+	return names.length > 0 ? names : undefined;
 }
 
 const HEAD_REPOSITORY = String.raw`github\.event\.pull_request\.head\.repo`;
@@ -511,6 +520,13 @@ interface RepositoryInfo {
 	private?: boolean;
 	/** Whether the account that looked it up can push; GitHub reports it only to a signed-in caller. */
 	canPush?: boolean;
+	canAdminister?: boolean;
+}
+
+function isPrivateRepository(data: any): boolean | undefined {
+	if (data.visibility === 'public') return false;
+	if (data.visibility === 'private' || data.visibility === 'internal') return true;
+	return data.private === true ? true : undefined;
 }
 
 function parseRepositoryResponse(body: unknown): RepositoryInfo | undefined {
@@ -520,8 +536,9 @@ function parseRepositoryResponse(body: unknown): RepositoryInfo | undefined {
 		id: String(data.id),
 		fullName: data.full_name,
 		defaultBranch: typeof data.default_branch === 'string' ? data.default_branch : undefined,
-		private: typeof data.private === 'boolean' ? data.private : undefined,
+		private: isPrivateRepository(data),
 		canPush: data.permissions ? data.permissions.push === true || data.permissions.admin === true : undefined,
+		canAdminister: data.permissions ? data.permissions.admin === true : undefined,
 	};
 }
 
@@ -619,7 +636,17 @@ function readGithubVariable(repository: string, name: string): VariableState {
 
 /** A target can carry `user:password@`, with or without a scheme; the value is printed, so that part is dropped. */
 export function withoutCredentials(value: string): string {
-	return value.replace(/^((?:[a-z][a-z0-9+.-]*:)?\/\/)?[^/?#@]*@/i, '$1');
+	try {
+		// The URL parser finds userinfo in spellings the pattern below misses, such as `https:///user:password@host`.
+		const url = new URL(value);
+		if (url.username || url.password) {
+			url.username = '';
+			url.password = '';
+			return url.href;
+		}
+	} catch {}
+	// To the last `@` of the authority, as the URL parser reads it: a password can hold one too.
+	return value.replace(/^((?:[a-z][a-z0-9+.-]*:)?\/\/)?[^/?#]*@/i, '$1');
 }
 
 /**
@@ -696,6 +723,7 @@ export interface GithubRepository {
 	private?: boolean;
 	lookedUp: boolean;
 	canPush?: boolean;
+	canAdminister?: boolean;
 }
 
 export async function resolveGithubRepository(
@@ -726,6 +754,7 @@ export async function resolveGithubRepository(
 		private: info?.private,
 		lookedUp: info !== undefined,
 		canPush: info?.canPush,
+		canAdminister: info?.canAdminister,
 	};
 }
 
@@ -765,7 +794,9 @@ export function assertGithubVariableSettable(
 	repository: GithubRepository,
 	name: string,
 	audience: string,
-	allowUnverified: boolean
+	allowUnverified: boolean,
+	/** Set when the variable reaches HarperFast/deploy-action, which takes less than the CLI does: says how. */
+	deployAction?: string
 ): void {
 	const { fullName, canPush } = repository;
 	let current = readGithubVariable(fullName, name);
@@ -784,6 +815,11 @@ export function assertGithubVariableSettable(
 				`  gh variable set ${name} --repo ${fullName} --body ${audience}\nNothing was changed.`
 		);
 	}
+	if (action === 'keep' && deployAction && !deployActionTakes((current as { value: string }).value)) {
+		throw cliError(
+			`${untakenTarget(name, fullName, (current as { value: string }).value, audience, deployAction)}\nNothing was changed.`
+		);
+	}
 	if (action === 'unknown' && !allowUnverified) {
 		throw cliError(
 			`Setup could not read the ${name} variable on ${fullName} (${(current as { reason: string }).reason}). Fix that, ` +
@@ -792,8 +828,65 @@ export function assertGithubVariableSettable(
 	}
 }
 
+function untakenTarget(name: string, fullName: string, value: string, audience: string, deployAction: string): string {
+	return (
+		`The ${name} variable on ${fullName} names this cluster as ${withoutCredentials(value)}, but ${deployAction}, ` +
+		'which takes only a URL, https:// unless the host is a loopback address, with no user or password in it. ' +
+		`Set it with:\n  gh variable set ${name} --repo ${fullName} --body ${audience}`
+	);
+}
+
+/** Thrown once setup has found the variable naming another cluster, which is where the workflow's runs then go. */
+export class VariableNamesAnotherCluster extends Error {
+	statusCode = 400;
+}
+
+/**
+ * Whether a step of the workflow runs HarperFast/deploy-action with the variable, unchanged, as its `target`: the
+ * whole input is one expression naming it, or naming an `env` entry of the step, job or workflow that is. A target
+ * computed from it, such as with `format()`, is the workflow's to get right.
+ */
+export function passesTargetToDeployAction(content: string, name: string): boolean {
+	const { workflow } = parseWorkflow(content);
+	const variable = new RegExp(String.raw`^\s*vars\s*(?:\.\s*${name}|\[\s*(['"])${name}\1\s*\])\s*$`, 'i');
+	const envEntry = /^\s*env\s*(?:\.\s*([A-Za-z_][\w-]*)|\[\s*(['"])([^'"]+)\2\s*\])\s*$/;
+	const passes = (value: unknown, scopes: any[], depth: number): boolean => {
+		const whole = typeof value === 'string' ? /^\s*\$\{\{([\s\S]*?)\}\}\s*$/.exec(value)?.[1] : undefined;
+		if (whole === undefined) return false;
+		const expression = withoutEnclosingParentheses(whole);
+		if (variable.test(expression)) return true;
+		const entry = envEntry.exec(expression);
+		const key = entry?.[1] ?? entry?.[3];
+		// An entry reads the environment it inherits: a step's from its job's and the workflow's, and so on out.
+		const index = key ? scopes.findIndex((env) => env && typeof env === 'object' && Object.hasOwn(env, key)) : -1;
+		return index >= 0 && depth < 3 && passes(scopes[index][key], scopes.slice(index + 1), depth + 1);
+	};
+	const jobs = workflow?.jobs && typeof workflow.jobs === 'object' ? Object.values(workflow.jobs) : [];
+	return jobs.some(
+		(job: any) =>
+			Array.isArray(job?.steps) &&
+			job.steps.some(
+				(step: any) =>
+					typeof step?.uses === 'string' &&
+					/^HarperFast\/deploy-action@/i.test(step.uses.trim()) &&
+					passes(step.with?.target, [step.env, job.env, workflow?.env], 0)
+			)
+	);
+}
+
+/** The target rules of the pinned HarperFast/deploy-action (`src/inputs.ts`), which are narrower than the CLI's. */
+function deployActionTakes(target: string): boolean {
+	try {
+		const url = new URL(target);
+		if (url.username || url.password) return false;
+		return url.protocol === 'https:' || (url.protocol === 'http:' && LOOPBACK_HOST.test(url.hostname));
+	} catch {
+		return false;
+	}
+}
+
 /** Sets a repository variable to the cluster's target unless it already names one; throws, after the cluster part, when it can't. */
-export function setupGithubVariable(fullName: string, name: string, audience: string): void {
+export function setupGithubVariable(fullName: string, name: string, audience: string, deployAction?: string): void {
 	const setCommand = `  gh variable set ${name} --repo ${fullName} --body ${audience}`;
 	let current = readGithubVariable(fullName, name);
 	let action = variableAction(current, audience);
@@ -809,12 +902,17 @@ export function setupGithubVariable(fullName: string, name: string, audience: st
 			}
 		}
 	}
+	if (action === 'keep' && deployAction && !deployActionTakes((current as { value: string }).value)) {
+		throw cliError(
+			`The cluster is set up. ${untakenTarget(name, fullName, (current as { value: string }).value, audience, deployAction)}`
+		);
+	}
 	if (action === 'keep') {
 		console.log(chalk.green(`✓ The ${name} variable on ${fullName} is already ${audience}.`));
 		return;
 	}
 	if (action === 'conflict') {
-		throw cliError(
+		throw new VariableNamesAnotherCluster(
 			`The cluster is set up, but the ${name} variable on ${fullName} is ` +
 				`${withoutCredentials((current as { value: string }).value)}, so its workflows deploy there; setup left it as it is. ` +
 				`To deploy to ${audience} instead, set it with:\n${setCommand}`
@@ -886,6 +984,7 @@ export async function setupGithubActions(req: any, transport: any, component: st
 	if (plan.conflicts.length > 0) {
 		throw cliError(`Nothing was changed.\n${plan.conflicts.map((conflict) => `  - ${conflict}`).join('\n')}`);
 	}
+	assertGithubVariableSettable(repository, TARGET_VARIABLE, audience, true);
 
 	const created: string[] = [];
 	const policiesNow = async () =>

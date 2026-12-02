@@ -1,7 +1,9 @@
 ---
 title: '5.5'
 sections:
+  - 'Upgrade Notes'
   - 'Replication'
+  - 'REST'
   - 'Backups'
 ---
 

@@ -6,15 +6,25 @@ This document describes the binary format used to store audit/transaction log en
 
 ## Primary-record residency metadata
 
-`RecordEncoder.ts` inserts optional primary fields in this order: local timestamp, metadata word, expiration, legacy residency ID, attribute sharding slot, origin node ID, additional audit references, encoded value. `HAS_RESIDENCY_SLOT` (`0x200` in the primary metadata word) adds a two-byte unsigned big-endian slot immediately after the optional four-byte legacy residency ID. Zero is a present slot; absence is `undefined`. The two bytes count toward the reserved-prefix budget before additional audit references are bounded.
+`RecordEncoder.ts` inserts optional primary fields in this order: local timestamp, metadata word, expiration, replica deadline, legacy residency ID, attribute sharding slot, origin node ID, additional audit references, encoded value. `HAS_RESIDENCY_SLOT` (`0x200` in the primary metadata word) adds a two-byte unsigned big-endian slot immediately after the optional four-byte legacy residency ID. Zero is a present slot; absence is `undefined`. The two bytes count toward the reserved-prefix budget before additional audit references are bounded.
 
-Only the experimental attribute-slot implementation writes this field. Public schemas reject `by` and `slotFrom` pending [harper-pro#1178](https://github.com/HarperFast/harper-pro/issues/1178). Key-derived policies compute the slot from the key and add no primary/audit field or flag. Historical legacy IDs remain decodable but declarative placement ignores them. Default key hashing is FNV-1a 32-bit over the ordered-binary key encoding (offset `2166136261`, multiplier `16777619`, unsigned result modulo the database's fixed slot count).
+The replica deadline flag (`0x200000`) adds an eight-byte big-endian float64 epoch in milliseconds. For RocksDB replicas, the deadline starts at offset 12, or 20 when the row also carries its own expiration.
+
+Only the experimental attribute-slot implementation writes the slot field. Public schemas reject `by` and `slotFrom` pending [harper-pro#1178](https://github.com/HarperFast/harper-pro/issues/1178). Key-derived policies compute the slot from the key and add no primary/audit field or flag. Historical legacy IDs remain decodable but declarative placement ignores them. Default key hashing is FNV-1a 32-bit over the ordered-binary key encoding (offset `2166136261`, multiplier `16777619`, unsigned result modulo the database's fixed slot count).
 
 The persisted table policy retains `slots`, `slotFrom`, and the internal `byAttribute` flag; the optional `by` attribute name selects default attribute hashing and the non-null guard. Explicit expressions remain unchanged strings in catalog/schema metadata. The public directive rename changes no record fields or wire framing.
 
 The primary `0x200` flag and audit `0x200` flag have different meanings. A copy sender must translate metadata, not copy the primary flags directly into an audit entry.
 
 Attribute slots require a decoder that understands the added fields. Downgrade requires a preactivation backup and can lose subsequent writes. Key-derived conversion needs no record rewrite and supports previous-binary rollback with equivalent legacy schema and placement function. Wire fallback strips the new audit fields and sends connection-only residency references; it does not make the old local decoder compatible.
+
+## Primary-record null marker
+
+`NULL_RECORD` (`0x80000` in the primary metadata word) is set on a row whose encoded value is null: a delete's tombstone, a message published to an id that holds no record, an invalidation that keeps no fields. On RocksDB a versioned row starts with its version, whose leading byte is `0x42`, and the word is the big-endian uint32 at value offset 8, so the marker is `length >= 13 && byte[0] == 0x42 && byte[8] == 0x0E && (byte[9] & 0x08)` whatever optional fields follow the word (13 bytes is the shortest such row: version, word, one body byte). It exists for a reader that sees only fixed offsets of the value, such as a compaction filter.
+
+The test holds only for a primary-store row that has that header. A row stored without a version (a version-less record that `copyDb` migrated, or a raw put) has record bytes at those offsets, which is why the first byte is part of the test. That byte is the decoder's own test for the header and shares its one ambiguity: a version-less classic-structure record with structure id 2, whose first byte is `0x42`. A self-versioned index store writes the same header and is never marked, so the test applies to primary-store column families only.
+
+The record encoder derives the bit from the encoded value on every write (a body of the single byte `0xc0`) and clears it on any other; the decoder removes it from the flags it reports, so no writer sets it and no reader sees it. It states that the value is null, not that the row may be removed: `INVALIDATED`, `REPLICA` and `EVICTED` are in the same word, and retention is the reader's rule. A null row written before the bit existed, or by a build without it, has no marker. A build without it also reports the bit in decoded flags, and a copy sender that mirrors those flags puts it in the audit flag word, where `0x80000` is left unassigned for that reason. LMDB rows carry the bit in the same word; nothing reads it there.
 
 ## Transaction Log Entry Structure
 

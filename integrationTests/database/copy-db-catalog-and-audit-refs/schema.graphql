@@ -1,0 +1,11 @@
+type Counter @table(audit: false) @export {
+	id: ID @primaryKey
+	group: String @indexed
+	label: String
+	n: Int
+}
+
+type WriteProbe @table @export {
+	id: ID @primaryKey
+	n: Int
+}

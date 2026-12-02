@@ -46,7 +46,12 @@ function refuseWriteInReadOnlyMode(...args: any[]): Promise<never> {
 const AUTHORIZATION_SELECT = Symbol.for('harper.authorizationSelect');
 const RELATIONSHIPS_LISTED = Symbol.for('harper.relationshipsListed');
 export const SEARCH_AUTHORIZATION = Symbol.for('harper.searchAuthorization');
+export const SEARCH_OPENING = Symbol.for('harper.searchOpening');
 export const WRITE_CONDITION = Symbol('writeCondition');
+
+export function searchOpening(result: any): Promise<unknown> | undefined {
+	return result?.[SEARCH_OPENING] ?? (result?.headers ? result.data?.[SEARCH_OPENING] : undefined);
+}
 
 const EXTENSION_TYPES = {
 	json: 'application/json',
@@ -54,6 +59,13 @@ const EXTENSION_TYPES = {
 	msgpack: 'application/x-msgpack',
 	csv: 'text/csv',
 };
+
+/**
+ * A transport sets this on the request context to shape the subscription the default `connect()` makes. It is
+ * called with the resolved resource and the subscription request, so it can tell which `connect` and
+ * `subscribe` are about to run.
+ */
+export const PREPARE_DEFAULT_SUBSCRIPTION = Symbol('prepareDefaultSubscription');
 
 /**
  * This is the main class that can be extended for any resource in Harper and provides the essential reusable
@@ -562,6 +574,7 @@ export class Resource<Record extends object = any> implements ResourceInterface<
 		const query = (this.constructor as any).loadAsInstance === false ? target : incomingMessages;
 		if ((query as any)?.subscribe !== false) {
 			// subscribing is the default action, but can be turned off
+			(this.getContext() as any)?.[PREPARE_DEFAULT_SUBSCRIPTION]?.(this, query);
 			return this.subscribe?.(query as any) as any;
 		}
 		return new IterableEventQueue();
@@ -1110,6 +1123,13 @@ function authorizeSearchResult(result: any, user: any) {
 						if (result.headers && result.data === gate) {
 							if (Object.isFrozen(result)) return { ...result, data: state.results };
 							result.data = state.results;
+						} else {
+							const opening = searchOpening(state.results);
+							const derived = result.headers ? result.data : result;
+							if (opening && derived && typeof derived === 'object') {
+								if (!Object.isExtensible(derived)) return opening.then(() => result);
+								derived[SEARCH_OPENING] ??= opening;
+							}
 						}
 					}
 				} else if (!state) throw new AccessViolation(user);
@@ -1378,6 +1398,10 @@ export function assertNestedQueryOptions(select, resource) {
 			(!resource?._prepareRelationshipSelection || !related)
 		)
 			throw new ClientError('Nested query constraints require a relationship attribute');
+		for (let order = typeof property.sort === 'object' && property.sort; order; order = order.next) {
+			if (order.text !== undefined)
+				throw new ClientError(`The select of "${property.name}" can not sort by text; sort it by a target vector`);
+		}
 		assertNestedQueryOptions(property.select || (Array.isArray(property) ? property : undefined), related);
 	}
 }
