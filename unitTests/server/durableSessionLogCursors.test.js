@@ -6,7 +6,7 @@ const Resources = require('#src/resources/Resources');
 const { getAuditResumeFloor, getDatabaseGeneration, persistOriginClosedFloor } = require('#src/resources/auditStore');
 const { certifyOriginFloor, publishOriginFloor, getOriginClosedFloor } = require('#src/resources/originClosedFloor');
 const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
-const { LOG_CURSORS } = require('#src/resources/subscriptionCheckpoint');
+const { LOG_CURSORS, comparePositions, savePosition } = require('#src/resources/subscriptionCheckpoint');
 const { setOriginCaptureIntervalForTests } = require('#src/resources/transactionBroadcast');
 const { transaction } = require('#src/resources/transaction');
 const { getSession } = require('#src/server/DurableSubscriptionsSession');
@@ -65,6 +65,14 @@ function applyFromOrigin(T, nodeId, logKey, id) {
 		const resource = await T.getResource(id, context);
 		resource._writePublish(id, { value: id }, { isNotification: true, nodeId, version: logKey });
 	});
+}
+
+/** As a record stores it: the log's position just after its entry keyed `key`, or with no key where the log starts. */
+function savedPosition(T, logName, key) {
+	T.auditStore.loadLogs();
+	const iterator = T.auditStore.logByName.get(logName).query({ start: 0 });
+	if (key === undefined) return savePosition(iterator.position);
+	for (const entry of iterator) if (entry.timestamp === key) return savePosition(iterator.position);
 }
 
 async function take(session, deliveries, qos) {
@@ -211,8 +219,17 @@ describe('MQTT durable sessions with a position per transaction log (harper#3790
 		assert.strictEqual(shared.generation, getDatabaseGeneration(T.auditStore).id);
 		const logs = new Map(shared.logs);
 		assert.deepStrictEqual([...logs.keys()].sort(), [getThisNodeName(), peerName].sort());
-		assert.strictEqual(logs.get(peerName), peerKey, "the peer's log is read through its last entry");
-		assert.ok(logs.get(getThisNodeName()) > peerKey, "and this node's through its own");
+		assert.deepStrictEqual(
+			logs.get(peerName),
+			savedPosition(T, peerName, peerKey),
+			"the peer's log is read through its last entry"
+		);
+		const ownLog = T.auditStore.logByName.get('local');
+		assert.deepStrictEqual(
+			logs.get(getThisNodeName()),
+			savePosition(ownLog.getStats().lastCommittedPosition),
+			"and this node's through its own"
+		);
 		assert.strictEqual(entry.takenThrough, undefined);
 	});
 
@@ -253,7 +270,7 @@ describe('MQTT durable sessions with a position per transaction log (harper#3790
 
 	for (const qos of [1, 2]) {
 		it(`QoS ${qos}: delivers a late entry on either side of a cursor an unacknowledged delivery holds`, async () => {
-			const { T, clientId, peer, peerKey, first } = await savedSession(qos, { disconnect: false });
+			const { T, clientId, peer, peerName, peerKey, first } = await savedSession(qos, { disconnect: false });
 			// read in this order: `held` is never acknowledged, so the peer's cursor stays before it
 			await applyFromOrigin(T, peer, peerKey + 20, 'held');
 			await applyFromOrigin(T, peer, peerKey + 10, 'late-and-taken');
@@ -264,7 +281,7 @@ describe('MQTT durable sessions with a position per transaction log (harper#3790
 			const [origin, cursor, readThrough] = record.subscriptions[0].cursors[0];
 			assert.deepStrictEqual(
 				[cursor, readThrough],
-				[peerKey, peerKey + 10],
+				[savedPosition(T, peerName, peerKey), savedPosition(T, peerName, peerKey + 10)],
 				`${origin} is held before the unacknowledged one`
 			);
 			assert.ok(record.subscriptions[0].takenThrough < peerKey + 20, 'what was sent below it was taken');
@@ -290,14 +307,10 @@ describe('MQTT durable sessions with a position per transaction log (harper#3790
 		assert.ok(record.subscriptions[0].takenThrough < peerKey - 1);
 		assert.deepStrictEqual(
 			record.cursors[`cursor_${name}`].logs.find(([origin]) => origin === peerName),
-			[peerName, readThrough],
+			[peerName, savePosition(readThrough)],
 			'the log is saved as sent up to the entry before it'
 		);
-		assert.deepStrictEqual(
-			record.subscriptions[0].cursors,
-			[[peerName, readThrough, readThrough, 1]],
-			'and as holding a delivery, which its equal keys do not show'
-		);
+		assert.deepStrictEqual(record.subscriptions[0].cursors, [], 'and its replay starts there too');
 		const second = await resumed(T, clientId);
 		assert.deepStrictEqual(values(second.received), ['late', 'after']);
 		await end(second);
@@ -319,33 +332,6 @@ describe('MQTT durable sessions with a position per transaction log (harper#3790
 		await waitFor(() => values(connection.received).includes('old'));
 		assert.deepStrictEqual(connection.closed, []);
 		await end(connection);
-	});
-
-	it('drops its saved positions once its position moves while the subscription keeps none', async () => {
-		const { T, name, clientId, peer, lateKey, record } = await savedSession(1);
-		await applyFromOrigin(T, peer, lateKey, 'late');
-		// one transaction too long to find the end of the peer's log after: positions cannot be tracked
-		const { T: Other } = topicTable(`cursor_${name}`);
-		const context = { source: {}, sourceApply: true, timestamp: Date.now() };
-		await transaction(context, async () => {
-			const resource = await Other.getResource('bulk', context);
-			for (let index = 0; index < 65_540; index++)
-				resource._writePublish(
-					'bulk',
-					{ value: index },
-					{ isNotification: true, nodeId: peer, version: context.timestamp }
-				);
-		});
-		const second = await resumed(T, clientId);
-		assert.deepStrictEqual(values(second.received), ['late', 'after'], 'the saved positions are still replayed');
-		await take(second.session, second.received, 1);
-		let saved;
-		await waitFor(async () => {
-			saved = (await save(second.session, clientId)).subscriptions[0];
-			return saved.startTime > record.subscriptions[0].startTime;
-		}, 10_000);
-		assert.strictEqual(saved.cursors, undefined, 'positions as of an earlier save would send again what was taken');
-		await end(second);
 	});
 
 	it('holds an uncertified start below an unacknowledged delivery while positions cannot be read', async () => {
@@ -413,7 +399,10 @@ describe('MQTT durable sessions with a position per transaction log (harper#3790
 		const first = await connect(clientId);
 		await first.session.addSubscription({ topic: `${name}/#`, qos: 1, rh: 2 }, true);
 		const record = await stored(clientId);
-		assert.strictEqual(new Map(record.cursors[`cursor_${name}`].logs).get(peerName), before + 40);
+		assert.deepStrictEqual(
+			new Map(record.cursors[`cursor_${name}`].logs).get(peerName),
+			savedPosition(T, peerName, before + 40)
+		);
 		await end(first);
 		await applyFromOrigin(T, peer, before + 30, 'late');
 		const second = await resumed(T, clientId);
@@ -438,10 +427,11 @@ describe('MQTT durable sessions with a position per transaction log (harper#3790
 		await end(first);
 		const record = await stored(clientId);
 		const entries = new Map(record.subscriptions.map((entry) => [entry.topic, entry]));
-		assert.strictEqual(new Map(record.cursors[database].logs).get(`peer-${name}`), peerKey + 1);
+		const readThrough = savedPosition(T, `peer-${name}`, peerKey + 1);
+		assert.deepStrictEqual(new Map(record.cursors[database].logs).get(`peer-${name}`), readThrough);
 		assert.deepStrictEqual(
 			entries.get(`${name}/#`).cursors,
-			[[`peer-${name}`, 0, peerKey + 1, 1]],
+			[[`peer-${name}`, savedPosition(T, `peer-${name}`), readThrough]],
 			'held before its delivery'
 		);
 		assert.deepStrictEqual(entries.get(`${otherName}/#`).cursors, []);
@@ -577,8 +567,8 @@ describe('MQTT durable sessions with a position per transaction log (harper#3790
 			const positions = second.session.readCursors(state);
 			assert.ok(positions?.logs instanceof Map, 'only the live delivery is held, and it names its position');
 			const own = positions.logs.get(getThisNodeName());
-			assert.strictEqual(own.readThrough, state.subscription.logCursors().get('local'), 'nothing is queued');
-			assert.ok(own.cursor < own.readThrough, 'the live delivery holds its log before it');
+			assert.deepStrictEqual(own.readThrough, state.subscription.logCursors().get('local'), 'nothing is queued');
+			assert.ok(comparePositions(own.cursor, own.readThrough) < 0, 'the live delivery holds its log before it');
 			await end(second);
 		});
 

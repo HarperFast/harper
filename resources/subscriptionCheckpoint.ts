@@ -26,10 +26,35 @@ export interface SubscriptionCheckpoint {
 /** The event-origin tag a progress-reporting subscription carries on each event: the origin's local node id. */
 export const ORIGIN_ID = Symbol.for('subscription-origin');
 /**
+ * A place in one transaction log, as rocksdb-js reports it: the log file and the byte offset in it. Entries are
+ * appended in the order their commits reach the log, so positions are a total order over one log's committed entries
+ * whatever their keys. It names nothing in another log, or in this one after a database generation change.
+ */
+export interface LogPosition {
+	sequence: number;
+	offset: number;
+}
+/** Before every entry a log holds: a read from it starts at the log's first retained entry. */
+export const LOG_START: LogPosition = Object.freeze({ sequence: 0, offset: 0 });
+export function comparePositions(a: LogPosition, b: LogPosition): number {
+	return a.sequence - b.sequence || a.offset - b.offset;
+}
+/** The form a position is stored in. */
+export type SavedPosition = [sequence: number, offset: number];
+export function savePosition(position: LogPosition): SavedPosition {
+	return [position.sequence, position.offset];
+}
+/** The position a stored value names, or undefined when it is not one `savePosition` wrote. */
+export function loadPosition(saved: unknown): LogPosition | undefined {
+	if (!Array.isArray(saved) || saved.length !== 2) return;
+	const [sequence, offset] = saved;
+	if (Number.isSafeInteger(sequence) && Number.isSafeInteger(offset) && sequence >= 0 && offset >= 0)
+		return { sequence, offset };
+}
+/**
  * On a subscribe request: the subscription keeps a position per transaction log (`subscription.logCursors()`), and
  * each of its events carries its log's name (`LOG_NAME`) and that log's position just before the event's
- * transaction (`LOG_BEFORE`). A `ResumeCursors` value resumes from saved positions. Internal to the durable session;
- * RocksDB collections only.
+ * transaction (`LOG_BEFORE`). A `ResumeCursors` value resumes from saved positions. RocksDB collections only.
  */
 export const LOG_CURSORS = Symbol('log-cursors');
 export const LOG_NAME = Symbol('log-name');
@@ -42,15 +67,13 @@ export const ARRIVED_AFTER_SAVE = Symbol('arrived-after-save');
 
 /** One log's saved position: where its replay starts, and what the subscription had read when it was saved. */
 export interface LogCursor {
-	/** The key of the last complete transaction before the earliest delivery not yet taken; 0: the log's start. */
-	cursor: number;
+	/** Just before the transaction of the earliest delivery not yet taken. */
+	cursor: LogPosition;
 	/**
-	 * The key of the last complete transaction whose deliveries had all been sent to the consumer: at most what the
+	 * Just after the last transaction whose deliveries had all been sent to the consumer: at most what the
 	 * subscription had read. What the log holds after it was never sent.
 	 */
-	readThrough: number;
-	/** A delivery of this log was not yet taken at the save. One still queued leaves the two keys equal. */
-	held?: true;
+	readThrough: LogPosition;
 }
 
 export interface ResumeCursors {
@@ -459,7 +482,7 @@ export function positionBefore(key: number): number {
 	return KEY_SCRATCH[0];
 }
 
-export function positionAfter(key: number): number {
+function positionAfter(key: number): number {
 	if (key === 0) return Number.MIN_VALUE;
 	KEY_SCRATCH[0] = key;
 	KEY_BITS[0] += 1n;
