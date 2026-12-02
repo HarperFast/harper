@@ -15737,9 +15737,8 @@ export function makeTable(options): TableResourceClass {
 		version: number
 	): boolean {
 		if (txnLogKey === undefined || nodeId == null) return false;
-		// this node's entries and an unnamed origin's sit in `local` under minted keys, never at a received key
-		const log = auditStore.logById(nodeId);
-		if (!log || log.name === 'local') return false;
+		// an unnamed origin's entries sit in `local` under minted keys, never at its received key
+		if (!auditStore.logById(nodeId) || nodeId === getThisNodeId(auditStore)) return false;
 		let byOriginKey = loggedMessagesByTransaction.get(applying);
 		if (!byOriginKey) loggedMessagesByTransaction.set(applying, (byOriginKey = new Map()));
 		const originKey = `${nodeId}:${txnLogKey}`;

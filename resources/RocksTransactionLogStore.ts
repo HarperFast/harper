@@ -209,11 +209,8 @@ export class RocksTransactionLogStore extends EventEmitter {
 	}
 
 	isLocalOrigin(nodeId: number | undefined, relayed = false): boolean {
-		if (nodeId == null) return true;
-		// a mapped log answers without asking the mapping which id is this node's
-		const log = this.logById(nodeId);
-		if (log) return log.name === 'local';
-		if (nodeId === getThisNodeId(this)) return true;
+		if (nodeId == null || nodeId === getThisNodeId(this)) return true;
+		if (this.logById(nodeId)) return false;
 		if (getNodeNameForId(this, nodeId, true) !== undefined) return false;
 		return !relayed;
 	}
