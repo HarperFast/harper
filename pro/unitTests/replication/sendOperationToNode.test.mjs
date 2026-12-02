@@ -3,6 +3,7 @@
  * connection closing, or a deadline — and reports at warn when it is not an answer. The socket and the
  * replication session are fakes, so each case drives exactly the event under test.
  */
+import assert from 'node:assert';
 import { expect } from 'chai';
 import sinon from 'sinon';
 import { EventEmitter } from 'node:events';
@@ -204,7 +205,7 @@ describe('replicateOperation', function () {
 		expect(replicated).to.have.length(1);
 		expect(replicated[0]).to.include({ status: 'failed', node: 'peer-a' });
 		expect(replicated[0].reason).to.match(/did not answer within 20ms/);
-		expect(replicated[0]).to.not.have.property('statusCode');
+		assert.ok(!('statusCode' in replicated[0]));
 		expect(onPeerResult.calledOnceWith(replicated[0])).to.equal(true);
 		expect(replicationConnection.createWebSocket.firstCall.args[1].timeoutMs).to.equal(20);
 		expect(logger.warn.calledOnce).to.equal(true);
@@ -223,7 +224,7 @@ describe('replicateOperation', function () {
 		const { replicated } = await response;
 		expect(replicated[0]).to.include({ status: 'failed', node: 'peer-a' });
 		expect(replicated[0].reason).to.match(/closed \(1006\) before deploy_component was answered/);
-		expect(replicated[0]).to.not.have.property('statusCode');
+		assert.ok(!('statusCode' in replicated[0]));
 		expect(logger.warn.calledOnce).to.equal(true);
 		expect(logger.warn.firstCall.args.join(' ')).to.include('peer-a');
 	});
@@ -233,15 +234,15 @@ describe('replicateOperation', function () {
 			Object.assign(new Error('connect ECONNREFUSED 10.0.0.2:9933'), { code: 'ECONNREFUSED' })
 		);
 		const { replicated } = await replicateOperation({ operation: 'set_configuration', logging_level: 'warn' });
-		expect(replicated[0]).to.include({ status: 'failed', node: 'peer-a' });
-		expect(replicated[0]).to.not.have.property('statusCode');
+		assert.deepStrictEqual([replicated[0].status, replicated[0].node], ['failed', 'peer-a']);
+		assert.ok(!('statusCode' in replicated[0]));
 	});
 
 	it('reports no status for a local failure that carries one', async () => {
 		replicationConnection.createWebSocket.rejects(new ServerError('Certificates are not available yet', 503));
 		const { replicated } = await replicateOperation({ operation: 'set_configuration', logging_level: 'warn' });
-		expect(replicated[0]).to.include({ status: 'failed', node: 'peer-a' });
-		expect(replicated[0]).to.not.have.property('statusCode');
+		assert.deepStrictEqual([replicated[0].status, replicated[0].node], ['failed', 'peer-a']);
+		assert.ok(!('statusCode' in replicated[0]));
 	});
 
 	for (const [label, answer, statusCode] of [
@@ -250,11 +251,12 @@ describe('replicateOperation', function () {
 		['a refusal from a peer that sends no status', { error: 'ClientError: refused by the peer' }, 400],
 	]) {
 		it(`reports the status of ${label}`, async () => {
-			session.sendOperation.rejects(replicationConnection.operationAnswerError(answer));
+			const refusal = replicationConnection.operationAnswerError(answer);
+			session.sendOperation = () => Promise.reject(refusal);
 			const response = replicateOperation({ operation: 'set_configuration', logging_level: 'warn' });
 			await openAll();
 			const { replicated } = await response;
-			expect(replicated[0]).to.deep.equal({
+			assert.deepStrictEqual(replicated[0], {
 				status: 'failed',
 				reason: 'Error: ClientError: refused by the peer',
 				node: 'peer-a',
@@ -266,11 +268,12 @@ describe('replicateOperation', function () {
 	it("reports only an integer error status from the peer's answer", async () => {
 		for (const statusCode of [200, 399, 600, 409.5, '409', Number.NaN, null]) {
 			sockets.length = 0;
-			session.sendOperation.rejects(replicationConnection.operationAnswerError({ error: 'Error: odd', statusCode }));
+			const answer = replicationConnection.operationAnswerError({ error: 'Error: odd', statusCode });
+			session.sendOperation = () => Promise.reject(answer);
 			const response = replicateOperation({ operation: 'set_configuration', logging_level: 'warn' });
 			await openAll();
 			const { replicated } = await response;
-			expect(replicated[0], `statusCode ${String(statusCode)}`).to.not.have.property('statusCode');
+			assert.ok(!('statusCode' in replicated[0]), `statusCode ${String(statusCode)}`);
 		}
 	});
 
