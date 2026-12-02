@@ -106,16 +106,19 @@ The JSON includes `meta` (git commit/branch, node version, platform),
 `config` (scale, threads, engine), `load`, and per-workload throughput +
 latency stats — enough to diff runs across nights.
 
-### Trend tracking & regression alerts
+### Trend tracking
 
 The nightly workflow feeds results to
 [`github-action-benchmark`](https://github.com/benchmark-action/github-action-benchmark)
 via `to-benchmark-json.mts` (throughput as bigger-is-better, p99 latency as
-smaller-is-better). History is pushed to the `gh-pages` branch and a regression
-beyond the configured threshold comments on the commit and `@`-mentions the
-maintainer. **Enable GitHub Pages on `gh-pages` to view the trend dashboard.**
-Thresholds are deliberately generous to absorb shared-runner variance — tighten
-them once the benchmark runs on a fixed/self-hosted runner.
+smaller-is-better). Runs on `main` at `standard` scale with the default workloads
+push their history to the `gh-pages` branch. Each `standard`-scale run's job summary
+compares its numbers with the newest entry from a different commit, and every run's
+summary names the runner's CPU model. **Enable GitHub Pages on `gh-pages` to view
+the trend dashboard.** Nothing alerts on a regression: shared
+`ubuntu-latest` runners differ by up to ~2.7x on the same commit, so judge a drop
+across several nights, not one. Alerting can return once the benchmark runs on a
+fixed/self-hosted runner.
 
 Pull requests run the `quick` scale (`pro-ycsb-single-node.yml`), except drafts
 and pull requests targeting `v5.0`, which skip it. Each run writes its numbers, the runner's CPU model and any failed requests to the job
