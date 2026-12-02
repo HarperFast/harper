@@ -21,8 +21,11 @@ process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
 const CONFIGURED = /^Configuration successfully set/;
 
 suite('Replicated set_configuration', { timeout: 180000 }, (ctx) => {
+	const started = [];
+
 	async function startNode(studio) {
 		const nodeCtx = { name: ctx.name, harper: { hostname: await getNextAvailableLoopbackAddress() } };
+		started.push(nodeCtx);
 		await startHarper(nodeCtx, {
 			config: {
 				analytics: { aggregatePeriod: -1 },
@@ -47,11 +50,11 @@ suite('Replicated set_configuration', { timeout: 180000 }, (ctx) => {
 	}
 
 	before(async () => {
-		const started = await Promise.allSettled([
+		const starts = await Promise.allSettled([
 			startNode().then((node) => (ctx.nodeA = node)),
 			startNode({ landing: 'applications' }).then((node) => (ctx.nodeB = node)),
 		]);
-		for (const start of started) if (start.status === 'rejected') throw start.reason;
+		for (const start of starts) if (start.status === 'rejected') throw start.reason;
 		for (const [node, peer] of [
 			[ctx.nodeB, ctx.nodeA],
 			[ctx.nodeA, ctx.nodeB],
@@ -68,7 +71,7 @@ suite('Replicated set_configuration', { timeout: 180000 }, (ctx) => {
 	});
 
 	after(async () => {
-		await Promise.all([ctx.nodeA, ctx.nodeB].map((node) => node && teardownHarper({ harper: node }).catch(() => {})));
+		await Promise.all(started.map((nodeCtx) => teardownHarper(nodeCtx).catch(() => {})));
 	});
 
 	test('the peer applies the configuration and answers with its own success', async () => {
