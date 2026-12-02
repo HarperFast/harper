@@ -1181,7 +1181,7 @@ export function recordUpdater(
 			let recordNodeId = options?.recordNodeId ?? options?.nodeId;
 			let thisNodeId: number | undefined;
 			if (recordNodeId == null) {
-				thisNodeId = auditStore ? getThisNodeId(auditStore) : undefined;
+				thisNodeId = options?.thisNodeId ?? (auditStore ? getThisNodeId(auditStore) : undefined);
 				if (audit || thisNodeId) recordNodeId = thisNodeId;
 			}
 			if (recordNodeId >= 0) {

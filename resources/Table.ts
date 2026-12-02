@@ -7105,7 +7105,7 @@ export function makeTable(options): TableResourceClass {
 			this.#evaluateWriteCondition(id, condition, transaction);
 			const replaying = transaction.isReplay === true;
 			assertDerivedIndexAdmission(options, transaction);
-			// resolved on first use: a replicated apply from a named origin never needs it
+			// resolved on first use: most replicated applies never need it
 			let thisNodeId: number | undefined;
 			const writerNodeId = options?.nodeId ?? (thisNodeId = getThisNodeId(auditStore));
 			const writtenHere = !options?.isNotification && !transaction.sourceApply && !replaying;
@@ -8664,7 +8664,7 @@ export function makeTable(options): TableResourceClass {
 								// an absent stored id is the holder of 0, which is not this node unless its id is 0
 								recordNodeId:
 									precedesExisting < 0
-										? (existingEntry?.nodeId ?? ((thisNodeId ??= getThisNodeId(auditStore)) ? -1 : undefined))
+										? (existingEntry?.nodeId ?? ((thisNodeId ?? getThisNodeId(auditStore)) === 0 ? undefined : -1))
 										: options?.nodeId,
 								nodeId: options?.nodeId,
 								viaNodeId: options?.viaNodeId,
@@ -15857,7 +15857,7 @@ export function makeTable(options): TableResourceClass {
 		// read before the source is awaited: the database can close while it runs
 		let thisNodeId: number;
 		try {
-			thisNodeId = getThisNodeId(auditStore);
+			thisNodeId = auditStore ? getThisNodeId(auditStore) : 0;
 			inheritedTimestamp = context?.timestamp || context?.transaction?.timestamp;
 			fillKey = writeKeyId(id);
 			sourceTimestamp = inheritedTimestamp;
@@ -16304,6 +16304,7 @@ export function makeTable(options): TableResourceClass {
 									transaction,
 									write: sourceWrite,
 									tableToTrack: tableName,
+									thisNodeId,
 									additionalAuditRefs:
 										writeAudit && txnLogKey !== recordVersion
 											? [{ version: txnLogKey, nodeId: thisNodeId }]
@@ -16334,6 +16335,7 @@ export function makeTable(options): TableResourceClass {
 										write: sourceWrite,
 										tableToTrack: tableName,
 										recordVersion,
+										thisNodeId,
 										additionalAuditRefs:
 											audit && hasChanges && txnLogKey !== recordVersion
 												? [{ version: txnLogKey, nodeId: thisNodeId }]

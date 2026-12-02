@@ -315,24 +315,23 @@ export class RocksTransactionLogStore extends EventEmitter {
 				const log = this.rootStore.useLog(logName);
 				this.addLogToMaps(logName, log);
 			}
+			if (!this.listeningForLogs) {
+				this.rootStore.on('new-transaction-log', (logName) => {
+					if (!this.nodeLogs || this.logByName.has(logName)) return; // already added, or the next call lists it
+					try {
+						this.addLogToMaps(logName, this.rootStore.useLog(logName));
+					} catch (error) {
+						this.nodeLogs = undefined;
+						this.updates++;
+						harperLogger.error?.(`Could not map transaction log ${logName}`, error);
+					}
+				});
+				this.listeningForLogs = true;
+			}
 		} catch (error) {
-			// a partial list would be served as complete from here on
+			// a partial list, or one nothing keeps current, would be served as complete from here on
 			this.nodeLogs = undefined;
 			throw error;
-		}
-		if (!this.listeningForLogs) {
-			this.rootStore.on('new-transaction-log', (logName) => {
-				if (!this.nodeLogs || this.logByName.has(logName)) return; // already added, or the next call lists it
-				try {
-					this.addLogToMaps(logName, this.rootStore.useLog(logName));
-				} catch (error) {
-					// a list missing this log would be served as complete, so the next call lists again
-					this.nodeLogs = undefined;
-					this.updates++;
-					harperLogger.error?.(`Could not map transaction log ${logName}`, error);
-				}
-			});
-			this.listeningForLogs = true;
 		}
 		return this.nodeLogs;
 	}
