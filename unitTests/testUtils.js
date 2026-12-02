@@ -7,7 +7,6 @@ const assert = require('node:assert');
 const COMMON_TEST_TERMS = require('./commonTestTerms.js');
 const systemSchema = require('../json/systemSchema.json');
 const { cpSync } = require('node:fs');
-const { getRegistryStatus } = require('@harperfast/rocksdb-js');
 const {
 	closeDatabase,
 	table: ensure_table,
@@ -412,6 +411,7 @@ function setupTestDBPath() {
 
 /** Handles the process-wide rocksdb-js registry holds on the database at `rootPath`, across every thread. */
 function openHandlesOn(rootPath) {
+	const { getRegistryStatus } = require('./rocksdbBindings.mts').rocksdbBindings();
 	const resolved = path.resolve(rootPath);
 	return getRegistryStatus()
 		.filter((instance) => path.resolve(instance.path) === resolved)
@@ -419,12 +419,11 @@ function openHandlesOn(rootPath) {
 }
 
 /**
- * Close a RocksDB database and copy its directory to `destination`, outside the storage root. A closed
- * directory stays discoverable: the next catalog rescan (every schema-change signal runs one) reopens it,
- * and the reopened database's compaction tears a copy taken meanwhile. The restore lock keeps every rescan
- * off it until the copy is done, as restore does; the forced rescan fails here if that ever stops holding.
+ * Close a RocksDB database and copy its directory to `destination`, which must be outside the storage root,
+ * under the fence `closeDatabase` asks of a copier. The forced rescan fails here if the fence ever stops holding.
  */
 async function copyClosedDatabase(databaseName, rootPath, destination) {
+	assert.notStrictEqual(process.env.HARPER_STORAGE_ENGINE, 'lmdb', 'the handle checks read the RocksDB registry');
 	const lock = acquireRestoreLock(rootPath);
 	try {
 		assert.strictEqual(await closeDatabase(databaseName, { requireClosed: true }), true, `${databaseName} was open`);
