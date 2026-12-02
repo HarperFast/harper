@@ -49,13 +49,14 @@ else
 	# A draft whose tag does not exist yet would have GitHub create an unsigned tag when it is published.
 	fail "a live release runs from its release tag, not $REF; push the tag, or dispatch from it"
 fi
-if ! [[ "$tag" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$ ]]; then
-	fail "$tag is not a release tag (vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-PRERELEASE)"
+# Prereleases are alpha, beta or rc only: the version is also an exact image tag, and an identifier such as
+# `-node26` would name a variant of the stable release's images.
+if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?$ ]]; then
+	fail "$tag is not a release tag (vMAJOR.MINOR.PATCH, or vMAJOR.MINOR.PATCH-alpha.N, -beta.N or -rc.N)"
 fi
 version=${tag#v}
-line=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}
 prerelease=false
-if [[ -n "${BASH_REMATCH[4]}" ]]; then prerelease=true; fi
+if [[ -n "${BASH_REMATCH[1]}" ]]; then prerelease=true; fi
 if [[ "$packageVersion" != "$version" ]]; then
 	fail "package.json is at $packageVersion, but the release is $version"
 fi
@@ -109,7 +110,6 @@ fi
 	echo "publish=$publish"
 	echo "tag=$tag"
 	echo "version=$version"
-	echo "line=$line"
 	echo "prerelease=$prerelease"
 	echo "has-pro=$hasPro"
 	echo "commit=$commit"

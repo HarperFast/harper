@@ -169,12 +169,15 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+    outputs:
+      state: ${{ steps.draft.outputs.state }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-packages
           path: release
       - name: Create the draft, or complete the assets of an existing one
+        id: draft
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -189,18 +192,21 @@ jobs:
             flags=(--draft --verify-tag --latest=false --title "$TAG" --notes-file release/release-notes.md)
             if [[ "$PRERELEASE" == true ]]; then flags+=(--prerelease); fi
             gh release create "$TAG" "${flags[@]}" "${assets[@]}"
+            echo "state=draft" >> "$GITHUB_OUTPUT"
           elif [[ "$draft" == true ]]; then
             # A complete draft may already have been reviewed: keep its assets and notes. An incomplete one gets this
             # run's whole set, never a mix of two builds.
-            present=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+            present=$(gh release view "$TAG" --json assets --jq '.assets[] | select(.state == "uploaded") | .name')
             missing=$(for asset in "${assets[@]}"; do basename "$asset"; done | grep -vxF -f <(echo "$present") || true)
             if [[ -z "$missing" ]]; then
               echo "::notice::the $TAG draft already holds a complete set of assets; delete the draft to rebuild it"
             else
               gh release upload "$TAG" --clobber "${assets[@]}"
             fi
+            echo "state=draft" >> "$GITHUB_OUTPUT"
           else
             echo "::notice::$TAG is already published; its assets stay as they are"
+            echo "state=published" >> "$GITHUB_OUTPUT"
           fi
 
   verify:
@@ -242,7 +248,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: .github/scripts/release-packages.sh download "$TAG" release/release-packages
+        run: .github/scripts/release-packages.sh download "$TAG" release/release-packages "$VERSION" "$HAS_PRO"
       - name: Check them
         id: archives
         run: |
@@ -266,10 +272,6 @@ jobs:
     environment: release-npm
     permissions:
       contents: read
-    outputs:
-      harper: ${{ steps.harper.outputs.tag }}
-      alias: ${{ steps.alias.outputs.tag }}
-      pro: ${{ steps.pro.outputs.tag }}
     env:
       TAG: ${{ needs.plan.outputs.tag }}
       VERSION: ${{ needs.plan.outputs.version }}
@@ -292,25 +294,69 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          .github/scripts/release-packages.sh download "$TAG" release/release-packages
+          .github/scripts/release-packages.sh download "$TAG" release/release-packages "$VERSION" "$HAS_PRO"
           echo "$MANIFEST  release/release-packages/release-manifest.json" | sha256sum -c -
           .github/scripts/release-packages.sh check-manifest release/release-packages "$VERSION" "$COMMIT" "$HAS_PRO"
-      - id: harper
-        name: Publish harper
+      - name: Publish harper
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: .github/scripts/release-npm.sh publish harper "$VERSION" "release/release-packages/harper-$VERSION.tgz"
-      - id: alias
-        name: Publish @harperfast/harper
+      - name: Publish @harperfast/harper
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: .github/scripts/release-npm.sh publish @harperfast/harper "$VERSION" "release/release-packages/harperfast-harper-$VERSION.tgz"
-      - id: pro
-        name: Publish @harperfast/harper-pro
+      - name: Publish @harperfast/harper-pro
         if: env.HAS_PRO == 'true'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: .github/scripts/release-npm.sh publish @harperfast/harper-pro "$VERSION" "release/release-packages/harperfast-harper-pro-$VERSION.tgz"
+
+  # Floating tags move one release at a time: each writer job below is serialized across releases and decides
+  # inside its turn, after the previous release's write. Run groups stay per tag, so no release is dropped.
+  npm-tags:
+    name: Point the npm dist-tags
+    needs: [plan, npm]
+    if: ${{ !cancelled() && needs.npm.result == 'success' && needs.plan.outputs.dry-run == 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release-npm
+    permissions:
+      contents: read
+    concurrency:
+      group: release-npm-tags
+      cancel-in-progress: false
+    outputs:
+      harper: ${{ steps.harper.outputs.tag }}
+      alias: ${{ steps.alias.outputs.tag }}
+      pro: ${{ steps.pro.outputs.tag }}
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      HAS_PRO: ${{ needs.plan.outputs.has-pro }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          check-latest: true
+          package-manager-cache: false
+          registry-url: 'https://registry.npmjs.org'
+      - id: harper
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: .github/scripts/release-npm.sh promote harper "$VERSION"
+      - id: alias
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: .github/scripts/release-npm.sh promote @harperfast/harper "$VERSION"
+      - id: pro
+        if: env.HAS_PRO == 'true'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: .github/scripts/release-npm.sh promote @harperfast/harper-pro "$VERSION"
 
   core-image:
     name: harperfast/harper
@@ -324,18 +370,21 @@ jobs:
     secrets:
       DOCKERHUB_TOKEN: ${{ needs.plan.outputs.dry-run == 'false' && secrets.DOCKERHUB_TOKEN || '' }}
 
-  # Floating image tags follow harper's npm dist-tag, so images are tagged only once npm has published.
+  # Image tags follow harper's npm dist-tag, so they wait for it, one release at a time per Docker repository.
   core-image-tags:
     name: Tag harperfast/harper
-    needs: [plan, npm, core-image]
-    if: ${{ !cancelled() && needs.npm.result == 'success' && needs.core-image.result == 'success' && needs.plan.outputs.dry-run == 'false' }}
+    needs: [plan, npm-tags, core-image]
+    if: ${{ !cancelled() && needs.npm-tags.result == 'success' && needs.core-image.result == 'success' && needs.plan.outputs.dry-run == 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
+    concurrency:
+      group: release-image-tags-harperfast/harper
+      cancel-in-progress: false
     env:
-      TAG: ${{ needs.plan.outputs.tag }}
       VERSION: ${{ needs.plan.outputs.version }}
+      COMMIT: ${{ needs.plan.outputs.commit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -347,31 +396,24 @@ jobs:
           node-version-file: .node-version
           check-latest: true
           package-manager-cache: false
-      - id: aliases
-        run: .github/scripts/release-npm.sh image-aliases "$VERSION"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: ${{ runner.temp }}/digests
+          path: ${{ runner.temp }}/digests/harper
           pattern: digest-harper-*
           merge-multiple: true
-      - id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: harperfast/harper
-          flavor: latest=false
-          tags: |
-            type=semver,pattern={{version}},value=${{ needs.plan.outputs.tag }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ needs.plan.outputs.tag }},enable=${{ steps.aliases.outputs.minor }}
-            type=semver,pattern={{major}},value=${{ needs.plan.outputs.tag }},enable=${{ steps.aliases.outputs.major }}
-            type=raw,value=latest,enable=${{ steps.aliases.outputs.latest }}
-            type=sha
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ vars.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - id: aliases
+        run: .github/scripts/release-npm.sh image-aliases "$VERSION"
       - name: Tag the smoke-tested image
-        run: .github/scripts/release-image-tags.sh harperfast/harper "$RUNNER_TEMP/digests" 2 "$VERSION"
+        env:
+          LATEST: ${{ steps.aliases.outputs.latest }}
+          MAJOR: ${{ steps.aliases.outputs.major }}
+          MINOR: ${{ steps.aliases.outputs.minor }}
+        run: .github/scripts/release-image-tags.sh harperfast/harper "$VERSION" "$COMMIT" "suffix=,plain=false,latest=false,digests=$RUNNER_TEMP/digests/harper,platforms=2"
 
   pro-image:
     name: ${{ matrix.image }} (${{ matrix.variant }}, ${{ matrix.platform }})
@@ -544,72 +586,29 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  # One job per Docker repository; the harperfast/harper-pro one also writes the -pc variant's tags.
   pro-image-tags:
-    name: Tag ${{ matrix.image }} (${{ matrix.variant }})
-    needs: [plan, npm, pro-image]
-    # Each leg tags its own set from that set's digests, so one failed set does not hold back the others; a set
-    # whose build failed has no digests and fails its own leg.
-    if: ${{ !cancelled() && needs.npm.result == 'success' && needs.pro-image.result != 'skipped' && needs.plan.outputs.dry-run == 'false' }}
+    name: Tag ${{ matrix.image }}
+    needs: [plan, npm-tags, pro-image, pc-image]
+    # A variant whose build failed has no digests and fails its repository's leg, not the other repositories'.
+    if: ${{ !cancelled() && needs.npm-tags.result == 'success' && needs.pro-image.result != 'skipped' && needs.plan.outputs.dry-run == 'false' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions:
       contents: read
+    concurrency:
+      group: release-image-tags-${{ matrix.image }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {
-              set: standard,
-              image: harperfast/harper-pro,
-              file: pro/Dockerfile,
-              node: '22',
-              variant: node22,
-              platforms: 2,
-            }
-          - {
-              set: standard,
-              image: harperfast/harper-pro,
-              file: pro/Dockerfile,
-              node: '24',
-              variant: node24,
-              platforms: 2,
-            }
-          - {
-              set: standard,
-              image: harperfast/harper-pro,
-              file: pro/Dockerfile,
-              node: '26',
-              variant: node26,
-              platforms: 2,
-            }
-          - {
-              set: gpu,
-              image: harperfast/harper-pro-gpu,
-              file: pro/Dockerfile-gpu,
-              node: '22',
-              variant: node22,
-              platforms: 1,
-            }
-          - {
-              set: gpu,
-              image: harperfast/harper-pro-gpu,
-              file: pro/Dockerfile-gpu,
-              node: '24',
-              variant: node24,
-              platforms: 1,
-            }
-          - {
-              set: gpu,
-              image: harperfast/harper-pro-gpu,
-              file: pro/Dockerfile-gpu,
-              node: '26',
-              variant: node26,
-              platforms: 1,
-            }
-          - { set: openshift, image: harperfast/harper-pro-openshift, file: '', node: '', variant: ubi, platforms: 2 }
+          - { image: harperfast/harper-pro, set: standard, file: pro/Dockerfile, nodes: '22 24 26', platforms: 2 }
+          - { image: harperfast/harper-pro-gpu, set: gpu, file: pro/Dockerfile-gpu, nodes: '22 24 26', platforms: 1 }
+          - { image: harperfast/harper-pro-openshift, set: openshift, file: '', nodes: '', platforms: 2 }
     env:
-      TAG: ${{ needs.plan.outputs.tag }}
       VERSION: ${{ needs.plan.outputs.version }}
+      COMMIT: ${{ needs.plan.outputs.commit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -626,59 +625,65 @@ jobs:
           node-version-file: .node-version
           check-latest: true
           package-manager-cache: false
-      - name: Which tags this image takes
-        id: legs
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/artifacts
+          pattern: digest-*
+      - name: Variants and their digests
+        id: variants
         env:
+          SET: ${{ matrix.set }}
           FILE: ${{ matrix.file }}
-          NODE: ${{ matrix.node }}
-          VARIANT: ${{ matrix.variant }}
-        # Every Node leg carries its -nodeNN tags; the leg on the Dockerfile's default Node also carries the
-        # plain ones. The Dockerfile default is a full image tag (26-trixie); tags compare on the bare major.
+          NODES: ${{ matrix.nodes }}
+          PLATFORMS: ${{ matrix.platforms }}
+          PC_BUILD: ${{ needs.pc-image.result }}
+        # Every Node variant carries its -nodeNN tags; the one on the Dockerfile's default Node (a full image tag
+        # such as 26-trixie, compared on its major) also carries the plain ones.
         run: |
-          if [[ -z "$FILE" ]]; then
-            suffixed=false plain=true exact=$VERSION
+          for artifact in "$RUNNER_TEMP"/artifacts/digest-*; do
+            [[ -d "$artifact" ]] || continue
+            name=$(basename "$artifact")
+            name=${name#digest-}
+            mkdir -p "$RUNNER_TEMP/digests/${name%-*}"
+            cp "$artifact"/* "$RUNNER_TEMP/digests/${name%-*}/"
+          done
+          variants=()
+          if [[ -z "$NODES" ]]; then
+            variants+=("suffix=,plain=false,latest=false,digests=$RUNNER_TEMP/digests/$SET-ubi,platforms=$PLATFORMS")
           else
             default=$(sed -n 's/^ARG NODE_VERSION=//p' "$FILE" | head -1 | cut -d- -f1)
             [[ -n "$default" ]] || { echo "::error::$FILE has no ARG NODE_VERSION default"; exit 1; }
-            suffixed=true exact=$VERSION-$VARIANT
-            if [[ "$NODE" == "$default" ]]; then plain=true exact="$exact $VERSION"; else plain=false; fi
+            for node in $NODES; do
+              if [[ "$node" == "$default" ]]; then plain=true; else plain=false; fi
+              variants+=("suffix=-node$node,plain=$plain,latest=false,digests=$RUNNER_TEMP/digests/$SET-node$node,platforms=$PLATFORMS")
+            done
           fi
-          printf 'suffixed=%s\nplain=%s\nexact=%s\n' "$suffixed" "$plain" "$exact" >> "$GITHUB_OUTPUT"
-      - id: aliases
-        run: .github/scripts/release-npm.sh image-aliases "$VERSION"
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          path: ${{ runner.temp }}/digests
-          pattern: digest-${{ matrix.set }}-${{ matrix.variant }}-*
-          merge-multiple: true
-      - id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: ${{ matrix.image }}
-          flavor: latest=false
-          tags: |
-            type=semver,pattern={{version}},value=${{ env.TAG }},suffix=-${{ matrix.variant }},enable=${{ steps.legs.outputs.suffixed }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ env.TAG }},suffix=-${{ matrix.variant }},enable=${{ steps.legs.outputs.suffixed == 'true' && steps.aliases.outputs.minor == 'true' }}
-            type=semver,pattern={{major}},value=${{ env.TAG }},suffix=-${{ matrix.variant }},enable=${{ steps.legs.outputs.suffixed == 'true' && steps.aliases.outputs.major == 'true' }}
-            type=sha,suffix=-${{ matrix.variant }},enable=${{ steps.legs.outputs.suffixed }}
-            type=semver,pattern={{version}},value=${{ env.TAG }},enable=${{ steps.legs.outputs.plain }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ env.TAG }},enable=${{ steps.legs.outputs.plain == 'true' && steps.aliases.outputs.minor == 'true' }}
-            type=semver,pattern={{major}},value=${{ env.TAG }},enable=${{ steps.legs.outputs.plain == 'true' && steps.aliases.outputs.major == 'true' }}
-            type=raw,value=latest,enable=${{ steps.legs.outputs.plain == 'true' && steps.aliases.outputs.latest == 'true' }}
-            type=sha,enable=${{ steps.legs.outputs.plain }}
+          if [[ "$SET" == standard && "$PC_BUILD" == success ]]; then
+            variants+=("suffix=-pc,plain=false,latest=true,digests=$RUNNER_TEMP/digests/pc,platforms=2")
+          fi
+          echo "list=${variants[*]}" >> "$GITHUB_OUTPUT"
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ vars.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: Tag the image
+      - id: aliases
+        run: .github/scripts/release-npm.sh image-aliases "$VERSION"
+      - name: Tag the images
         env:
           IMAGE: ${{ matrix.image }}
-          EXACT: ${{ steps.legs.outputs.exact }}
-          PLATFORMS: ${{ matrix.platforms }}
+          VARIANTS: ${{ steps.variants.outputs.list }}
+          LATEST: ${{ steps.aliases.outputs.latest }}
+          MAJOR: ${{ steps.aliases.outputs.major }}
+          MINOR: ${{ steps.aliases.outputs.minor }}
+        # Each variant in its own process: one whose build failed must not keep the others untagged.
         run: |
-          read -r -a exact <<< "$EXACT"
-          .github/scripts/release-image-tags.sh "$IMAGE" "$RUNNER_TEMP/digests" "$PLATFORMS" "${exact[@]}"
+          read -r -a variants <<< "$VARIANTS"
+          failed=0
+          for variant in "${variants[@]}"; do
+            .github/scripts/release-image-tags.sh "$IMAGE" "$VERSION" "$COMMIT" "$variant" || failed=1
+          done
+          exit "$failed"
 
   # V8 pointer-compression variant (harper#919): built FROM harperfast/node-pointer-compression:<major>, which
   # pro-publish-node-pc-image.yaml publishes, and kept apart from the standard images so a missing base can
@@ -768,56 +773,6 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  pc-image-tags:
-    name: Tag harperfast/harper-pro (pc)
-    needs: [plan, npm, pc-image]
-    if: ${{ !cancelled() && needs.npm.result == 'success' && needs.pc-image.result == 'success' && needs.plan.outputs.dry-run == 'false' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    env:
-      TAG: ${{ needs.plan.outputs.tag }}
-      VERSION: ${{ needs.plan.outputs.version }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.plan.outputs.commit }}
-          sparse-checkout: .github/scripts
-          persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: .node-version
-          check-latest: true
-          package-manager-cache: false
-      - id: aliases
-        run: .github/scripts/release-npm.sh image-aliases "$VERSION"
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          path: ${{ runner.temp }}/digests
-          pattern: digest-pc-*
-          merge-multiple: true
-      - id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: harperfast/harper-pro
-          flavor: |
-            latest=false
-            suffix=-pc,onlatest=true
-          tags: |
-            type=semver,pattern={{version}},value=${{ env.TAG }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ env.TAG }},enable=${{ steps.aliases.outputs.minor }}
-            type=semver,pattern={{major}},value=${{ env.TAG }},enable=${{ steps.aliases.outputs.major }}
-            type=raw,value=latest,enable=${{ steps.aliases.outputs.latest }}
-            type=sha
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          username: ${{ vars.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: Tag the image
-        run: .github/scripts/release-image-tags.sh harperfast/harper-pro "$RUNNER_TEMP/digests" 2 "$VERSION-pc"
-
   # Submits the published OpenShift image to Red Hat Connect for certification, once the
   # REDHAT_CERTIFICATION_COMPONENT_ID variable, the REDHAT_PYXIS_KEY secret and REDHAT_CERTIFY_ENABLED=true are
   # set. Preflight's Docker Hub pull uses the DOCKERHUB_* credentials to avoid anonymous rate limits.
@@ -868,12 +823,12 @@ jobs:
         draft,
         verify,
         npm,
+        npm-tags,
         core-image,
         core-image-tags,
         pro-image,
         pro-image-tags,
         pc-image,
-        pc-image-tags,
         certify-openshift,
       ]
     if: ${{ always() && github.event_name != 'pull_request' && !(github.event_name == 'workflow_dispatch' && inputs.dry-run) }}
@@ -890,34 +845,38 @@ jobs:
           VERSION: ${{ needs.plan.outputs.version }}
           PLAN: ${{ needs.plan.result }}
           DRAFT: ${{ needs.draft.result }}
+          DRAFT_STATE: ${{ needs.draft.outputs.state }}
           VERIFY: ${{ needs.verify.result }}
-          NPM: ${{ needs.npm.result }}
-          NPM_HARPER: ${{ needs.npm.outputs.harper }}
-          NPM_ALIAS: ${{ needs.npm.outputs.alias }}
-          NPM_PRO: ${{ needs.npm.outputs.pro }}
+          NPM_PUBLISH: ${{ needs.npm.result }}
+          NPM_TAGS: ${{ needs.npm-tags.result }}
+          NPM_HARPER: ${{ needs.npm-tags.outputs.harper }}
+          NPM_ALIAS: ${{ needs.npm-tags.outputs.alias }}
+          NPM_PRO: ${{ needs.npm-tags.outputs.pro }}
           CORE_BUILD: ${{ needs.core-image.result }}
           CORE_IMAGE: ${{ needs.core-image-tags.result }}
           PRO_BUILD: ${{ needs.pro-image.result }}
           PRO_IMAGES: ${{ needs.pro-image-tags.result }}
           PC_BUILD: ${{ needs.pc-image.result }}
-          PC_IMAGE: ${{ needs.pc-image-tags.result }}
           CERTIFY: ${{ needs.certify-openshift.result }}
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           RELEASE: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ needs.plan.outputs.tag }}
         run: |
           mark() { case "$1" in success) echo ':white_check_mark:' ;; skipped | '') echo ':heavy_minus_sign:' ;; *) echo ':x:' ;; esac; }
-          # A failed build skips its tag job, so the build's result decides first.
-          images() { if [[ "$1" == failure || "$1" == cancelled ]]; then echo "$1"; else echo "$2"; fi; }
-          CORE_IMAGE=$(images "$CORE_BUILD" "$CORE_IMAGE")
-          PRO_IMAGES=$(images "$PRO_BUILD" "$PRO_IMAGES")
-          PC_IMAGE=$(images "$PC_BUILD" "$PC_IMAGE")
+          # A failed first job skips the one after it, so the first job's result decides first.
+          first() { if [[ "$1" == failure || "$1" == cancelled ]]; then echo "$1"; else echo "$2"; fi; }
+          NPM=$(first "$NPM_PUBLISH" "$NPM_TAGS")
+          CORE_IMAGE=$(first "$CORE_BUILD" "$CORE_IMAGE")
+          PC_IMAGE=$(first "$PC_BUILD" "$PRO_IMAGES")
+          PRO_IMAGES=$(first "$PRO_BUILD" "$PRO_IMAGES")
           lines=()
           failed=false
           if [[ "$PLAN" != success ]]; then
             failed=true
             lines+=(":x: The release did not start: <$RUN|see the plan job>")
           elif [[ "$PREPARE" == true ]]; then
-            if [[ "$DRAFT" == success ]]; then
+            if [[ "$DRAFT" == success && "$DRAFT_STATE" == published ]]; then
+              lines+=(":github: The release was published while this run prepared it: <$RELEASE|GitHub release>")
+            elif [[ "$DRAFT" == success ]]; then
               lines+=(":github: Draft release waiting for review: <$RELEASE|review the draft>")
             else
               failed=true
@@ -928,7 +887,7 @@ jobs:
               failed=true
               lines+=(":x: The release archives failed their checks; nothing was published")
             else
-              # A job that failed partway may already have published some names.
+              # A job that failed partway may already have published or tagged some names.
               npmLine="$(mark "$NPM") npm: harper@$VERSION (${NPM_HARPER:-unconfirmed}), @harperfast/harper@$VERSION (${NPM_ALIAS:-unconfirmed})"
               if [[ "$HAS_PRO" == true ]]; then npmLine+=", @harperfast/harper-pro@$VERSION (${NPM_PRO:-unconfirmed})"; fi
               lines+=("$npmLine")

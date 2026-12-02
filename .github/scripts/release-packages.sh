@@ -3,7 +3,7 @@
 #   harper-<version>.tgz, harperfast-harper-<version>.tgz and, when the tree has pro/, harperfast-harper-pro-<version>.tgz.
 #
 #   release-packages.sh alias <harper archive> <output archive>       harper renamed to @harperfast/harper
-#   release-packages.sh download <tag> <dir>                          the archives and manifest of a GitHub release
+#   release-packages.sh download <tag> <dir> <version> <has-pro>     the archives and manifest of a GitHub release
 #   release-packages.sh verify <dir> <version> <has-pro>              check the archives themselves
 #   release-packages.sh manifest <dir> <version> <commit> <has-pro>   write <dir>/release-manifest.json
 #   release-packages.sh check-manifest <dir> <version> <commit> <has-pro>
@@ -63,19 +63,27 @@ case "$command" in
 		;;
 
 	download)
-		[[ $# -eq 3 ]] || fail 'usage: release-packages.sh download <tag> <dir>'
-		mkdir -p "$3"
-		# GitHub can briefly withhold a just-published draft's assets from the API.
+		[[ $# -eq 5 ]] || fail 'usage: release-packages.sh download <tag> <dir> <version> <has-pro>'
+		tag=$2 dir=$3
+		names=$(archives "$4" "$5")$'\n'release-manifest.json
+		patterns=()
+		while IFS= read -r name; do patterns+=(--pattern "$name"); done <<< "$names"
+		mkdir -p "$dir"
+		# GitHub can briefly withhold a just-published draft's assets, or some of them, from the API.
 		for attempt in 1 2 3 4 5; do
-			if gh release download "$2" --dir "$3" --clobber --pattern '*.tgz' --pattern release-manifest.json; then
-				exit 0
+			missing=
+			if gh release download "$tag" --dir "$dir" --clobber "${patterns[@]}"; then
+				while IFS= read -r name; do
+					if [[ ! -f "$dir/$name" ]]; then missing+=" $name"; fi
+				done <<< "$names"
+				if [[ -z "$missing" ]]; then exit 0; fi
 			fi
 			if [[ $attempt -lt 5 ]]; then
-				echo "Download attempt $attempt failed; retrying in 15s"
+				echo "Download attempt $attempt did not get every asset${missing:+ (missing$missing)}; retrying in 15s"
 				sleep 15
 			fi
 		done
-		fail "could not download the assets of release $2"
+		fail "could not download the assets of release $tag${missing:+; missing$missing}"
 		;;
 
 	verify)

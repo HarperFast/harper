@@ -5,7 +5,9 @@
 #   release-npm.sh dist-tag <name> <version>              the dist-tag a publish of <version> takes
 #   release-npm.sh preflight <name> <version> <archive>   report what publishing would do; fails on a version
 #                                                         already published with other contents (DRY_RUN=true: warns)
-#   release-npm.sh publish <name> <version> <archive>     publish once, then point the dist-tag at it
+#   release-npm.sh publish <name> <version> <archive>     publish <version> once, under the throwaway tag only
+#   release-npm.sh promote <name> <version>               point the moving tag it takes at it, then drop the
+#                                                         throwaway tag (release.yaml runs this one release at a time)
 #   release-npm.sh image-aliases <version>                which floating image tags this release moves: latest,
 #                                                         major and minor
 #
@@ -40,7 +42,7 @@ advances() {
 	if [[ -z "$other" ]]; then
 		return 0
 	fi
-	highest=$(npx --yes semver@7.8.5 "$version" "$other" | tail -1) || fail "could not compare $version with $other"
+	highest=$(NODE_AUTH_TOKEN='' npx --yes semver@7.8.5 "$version" "$other" | tail -1) || fail "could not compare $version with $other"
 	[[ "$highest" == "$version" ]]
 }
 
@@ -56,7 +58,7 @@ newestOfLine() {
 		fail "unreadable versions: $versions"
 	if [[ -n "$candidates" ]]; then
 		# shellcheck disable=SC2086 # one argument per version
-		npx --yes semver@7.8.5 $candidates | tail -1 || fail "could not sort the versions of line $line"
+		NODE_AUTH_TOKEN='' npx --yes semver@7.8.5 $candidates | tail -1 || fail "could not sort the versions of line $line"
 	fi
 }
 
@@ -138,8 +140,26 @@ case "$command" in
 	publish)
 		[[ $# -eq 4 ]] || fail 'usage: release-npm.sh publish <name> <version> <archive>'
 		name=$2 version=$3 archive=$4
-		# A runner that died after publishing under the throwaway tag left it behind; one that fails now must not.
-		dropThrowawayTag "$name" "$version"
+		readState "$name" "$version" "$archive"
+		if [[ "$registryState" == conflict ]]; then
+			fail "$name@$version is already on the registry with other contents than $archive"
+		fi
+		if [[ "$registryState" == published ]]; then
+			echo "$name@$version is already published with these contents"
+			exit 0
+		fi
+		echo "Publishing $name@$version"
+		if ! npm publish "$archive" --access=public --tag="tmp-publish-$version"; then
+			# A publish can be committed and still report failure.
+			readState "$name" "$version" "$archive"
+			[[ "$registryState" == published ]] || fail "npm publish of $name@$version failed"
+			echo "$name@$version is on the registry despite the reported failure"
+		fi
+		;;
+
+	promote)
+		[[ $# -eq 3 ]] || fail 'usage: release-npm.sh promote <name> <version>'
+		name=$2 version=$3
 		onExit() {
 			local status=$?
 			trap - EXIT
@@ -147,23 +167,6 @@ case "$command" in
 			exit "$status"
 		}
 		trap onExit EXIT
-		readState "$name" "$version" "$archive"
-		if [[ "$registryState" == conflict ]]; then
-			fail "$name@$version is already on the registry with other contents than $archive"
-		fi
-		if [[ "$registryState" == absent ]]; then
-			# Under the throwaway tag: the moving tag is chosen afterwards from a fresh read, so a release publishing
-			# alongside this one can at most race the few seconds between that read and the write.
-			echo "Publishing $name@$version"
-			if ! npm publish "$archive" --access=public --tag="tmp-publish-$version"; then
-				# A publish can be committed and still report failure.
-				readState "$name" "$version" "$archive"
-				[[ "$registryState" == published ]] || fail "npm publish of $name@$version failed"
-				echo "$name@$version is on the registry despite the reported failure"
-			fi
-		else
-			echo "$name@$version is already published with these contents"
-		fi
 		selectTag "$name" "$version"
 		if [[ "$selectedTag" == tmp-publish-* ]]; then
 			output "tag=no moving tag"
@@ -172,13 +175,13 @@ case "$command" in
 		fi
 		readDistTags "$name"
 		current=$(taggedVersion "$selectedTag")
+		# Release workflows at older tags write outside release.yaml's serialized promotion.
 		if [[ "$current" != "$version" ]] && ! advances "$version" "$current"; then
 			output "tag=no moving tag"
 			echo "$name's $selectedTag already points at the newer $current; leaving it"
 			exit 0
 		elif [[ "$current" != "$version" ]]; then
 			npm dist-tag add "$name@$version" "$selectedTag"
-			# npm has no compare-and-set: a writer outside this run could have moved the tag in between.
 			readDistTags "$name"
 			current=$(taggedVersion "$selectedTag")
 			if [[ "$current" != "$version" ]] && advances "$version" "$current"; then
@@ -210,5 +213,5 @@ case "$command" in
 		echo "$2 moves the image tags latest: $latest, major: $major, minor: $minor"
 		;;
 
-	*) fail 'usage: release-npm.sh dist-tag | preflight | publish | image-aliases ...' ;;
+	*) fail 'usage: release-npm.sh dist-tag | preflight | publish | promote | image-aliases ...' ;;
 esac

@@ -1,9 +1,18 @@
 import assert from 'node:assert';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 
 // The release flow's archive checks (.github/scripts/release-packages.sh), on archives shaped like the
 // three a merged tree releases. They live with pro's tests because their fixtures name pro's build output.
@@ -17,8 +26,13 @@ afterEach(() => {
 	if (dir) rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
 });
 
-function run(args) {
-	return spawnSync('bash', [script, ...args], { cwd: dir, encoding: 'utf8', timeout: 60_000 });
+function run(args, env = {}) {
+	return spawnSync('bash', [script, ...args], {
+		cwd: dir,
+		env: { ...process.env, ...env },
+		encoding: 'utf8',
+		timeout: 60_000,
+	});
 }
 
 describe('release-packages.sh', function () {
@@ -178,5 +192,80 @@ describe('release-packages.sh', function () {
 		const replaced = run(['check-manifest', out, version, commit, 'true']);
 		assert.strictEqual(replaced.status, 1);
 		assert.match(replaced.stderr, /harperfast-harper-1\.2\.0\.tgz does not match the manifest/);
+	});
+
+	describe('download', function () {
+		// gh copies the assets named by --pattern from the release directory, all but WITHHELD on the first
+		// WITHHOLD_ATTEMPTS attempts. sleep returns at once.
+		beforeEach(() => {
+			const bin = join(dir, 'bin');
+			mkdirSync(bin);
+			writeFileSync(
+				join(bin, 'gh'),
+				`#!/bin/bash
+attempts=$(( $(cat "${join(dir, 'attempts')}" 2> /dev/null || echo 0) + 1 ))
+echo "$attempts" > "${join(dir, 'attempts')}"
+echo "$*" >> "${join(dir, 'gh.log')}"
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--dir) out=$2; shift ;;
+		--pattern)
+			if [ "$2" != "$WITHHELD" ] || [ "$attempts" -gt "$WITHHOLD_ATTEMPTS" ]; then
+				cp "${join(dir, 'release')}/$2" "$out/"
+			fi
+			shift ;;
+	esac
+	shift
+done
+`
+			);
+			writeFileSync(join(bin, 'sleep'), '#!/bin/sh\n');
+			for (const tool of ['gh', 'sleep']) chmodSync(join(bin, tool), 0o755);
+			mkdirSync(join(dir, 'release'));
+			for (const asset of [
+				`harper-${version}.tgz`,
+				`harperfast-harper-${version}.tgz`,
+				`harperfast-harper-pro-${version}.tgz`,
+				'release-manifest.json',
+				// Attached by hand after the draft: never downloaded, so never mistaken for a release archive.
+				'extra-1.2.0.tgz',
+			]) {
+				writeFileSync(join(dir, 'release', asset), asset);
+			}
+		});
+		const download = (hasPro, withhold) =>
+			run(['download', `v${version}`, join(dir, 'out'), version, hasPro], {
+				PATH: `${join(dir, 'bin')}${delimiter}${process.env.PATH}`,
+				WITHHELD: `harperfast-harper-${version}.tgz`,
+				WITHHOLD_ATTEMPTS: `${withhold}`,
+			});
+
+		it('gets exactly the release’s expected assets, retrying until every one is there', () => {
+			const result = download('true', 2);
+			assert.strictEqual(result.status, 0, result.stderr);
+			assert.strictEqual(readFileSync(join(dir, 'attempts'), 'utf8').trim(), '3');
+			assert.match(result.stdout, /missing harperfast-harper-1\.2\.0\.tgz/);
+			assert.deepStrictEqual(readdirSync(join(dir, 'out')).sort(), [
+				'harper-1.2.0.tgz',
+				'harperfast-harper-1.2.0.tgz',
+				'harperfast-harper-pro-1.2.0.tgz',
+				'release-manifest.json',
+			]);
+		});
+
+		it('leaves Pro out of a core-only release, and fails when an asset never arrives', () => {
+			const core = download('false', 0);
+			assert.strictEqual(core.status, 0, core.stderr);
+			assert.ok(!existsSync(join(dir, 'out', `harperfast-harper-pro-${version}.tgz`)));
+			rmSync(join(dir, 'out'), { recursive: true });
+			rmSync(join(dir, 'attempts'));
+			const missing = download('true', 99);
+			assert.strictEqual(missing.status, 1);
+			assert.match(
+				missing.stderr,
+				/could not download the assets of release v1\.2\.0; missing harperfast-harper-1\.2\.0\.tgz/
+			);
+			assert.strictEqual(readFileSync(join(dir, 'attempts'), 'utf8').trim(), '5');
+		});
 	});
 });
