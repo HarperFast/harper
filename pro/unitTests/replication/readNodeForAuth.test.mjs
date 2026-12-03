@@ -278,12 +278,8 @@ describe('resolveNodeForAuth against a real lmdb shared-structure store (harper-
 	});
 });
 
-/**
- * The production boundary: Harper's RecordEncoder catches a decode failure and returns null unless
- * the read is strict (`decodeStrictly`), so on a live store a missing-structure row reads exactly like
- * a tombstone. The probe must read strictly, or a certificate-validated peer whose row misreads is
- * refused as removed (the harper-pro#352 wedge, re-opened by an unstrict harper#4859 fix).
- */
+// Harper's RecordEncoder returns null for a decode failure unless the read is strict, so on a live
+// store a missing-structure row reads exactly like a tombstone unless the probe reads strictly.
 describe('resolveNodeForAuth through the production encoder (decode failure is null unless strict)', () => {
 	let decodeStrictly;
 	let probeNodeRow;

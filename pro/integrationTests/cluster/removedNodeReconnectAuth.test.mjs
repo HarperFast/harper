@@ -1,11 +1,6 @@
 /**
- * harper#4859: A removes B while B is down (`force: true`, so B never receives remove_node_back) and B
- * then restarts and dials A with its old membership. A must refuse the socket at its auth gate (close
- * 1008, `no hdb_nodes entry`), A's writes must not reach B, and an authenticated add_node must still
- * re-admit B.
- *
- * Two nodes, not three: a third node that was never told to remove B would keep relaying A's writes to
- * B, which is correct for its own membership view and would hide what A's gate decided.
+ * harper#4859. Two nodes, not three: a third node that was never told to remove B would keep relaying
+ * A's writes to B, which is correct for its own membership view and would hide what A's gate decided.
  *
  * `authentication.authorizeLocal` is off, as in production: the harness turns it on, and with it A's
  * standard auth admits any loopback peer as a super user once the replication gate declines it, which
@@ -110,15 +105,15 @@ suite('harper#4859: a removed node that reconnects on its own is refused', { tim
 		const hostnameB = await getNextAvailableLoopbackAddress();
 		const ctxA = { name: ctx.name, harper: { hostname: hostnameA } };
 		const ctxB = { name: ctx.name, harper: { hostname: hostnameB } };
-		// each handle lands as its start resolves, so a start that fails still leaves the other to teardown
-		await Promise.all([
-			startHarper(ctxA, nodeStartOptions(hostnameA)).then(() => {
-				ctx.nodeA = ctxA.harper;
-			}),
-			startHarper(ctxB, nodeStartOptions(hostnameB)).then(() => {
-				ctx.nodeB = ctxB.harper;
-			}),
+		const started = await Promise.allSettled([
+			startHarper(ctxA, nodeStartOptions(hostnameA)),
+			startHarper(ctxB, nodeStartOptions(hostnameB)),
 		]);
+		// published before the first rejection is thrown, so `after` tears down whatever started
+		ctx.nodeA = ctxA.harper;
+		ctx.nodeB = ctxB.harper;
+		const failed = started.find((result) => result.status === 'rejected');
+		if (failed) throw failed.reason;
 		// on both sides, so cluster_status reports the data socket on both (see removeNodeBlastRadius)
 		for (const node of [ctx.nodeA, ctx.nodeB]) {
 			await operation(node, { operation: 'create_table', database: DB, table: TABLE, primary_key: 'id' });
