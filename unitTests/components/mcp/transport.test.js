@@ -1156,7 +1156,7 @@ describe('mcp/transport', () => {
 				);
 				const sid = initRes.headers['Mcp-Session-Id'];
 				const saved = await loadSession(sid);
-				assert.deepEqual(saved.clientCapabilities, { elicitation: {} }, 'capabilities persisted');
+				assert.deepEqual(saved.clientCapabilities, { elicitation: { form: {} } }, 'capabilities persisted');
 				const padded = await handleMcpRequest(
 					makeReq({
 						body: jsonRpc(2, 'initialize', {
@@ -1763,6 +1763,28 @@ describe('mcp/transport', () => {
 				makeReq({ method: 'DELETE', user: 'mallory', headers: { 'mcp-session-id': session.id } })
 			);
 			assert.equal(res.status, 403);
+		});
+
+		it('returns 400 and keeps the session when MCP-Protocol-Version is unsupported or not the negotiated one', async () => {
+			envOverrides.mcp_session_allowClientDelete = true;
+			const session = await createSession({ user: 'alice', protocolVersion: '2025-11-25' });
+			for (const version of ['1999-01-01', '2025-06-18']) {
+				const res = await handleMcpRequest(
+					makeReq({
+						method: 'DELETE',
+						headers: { 'mcp-session-id': session.id, 'mcp-protocol-version': version },
+					})
+				);
+				assert.equal(res.status, 400, version);
+			}
+			assert.ok(await loadSession(session.id), 'session survives a refused DELETE');
+			const res = await handleMcpRequest(
+				makeReq({
+					method: 'DELETE',
+					headers: { 'mcp-session-id': session.id, 'mcp-protocol-version': '2025-11-25' },
+				})
+			);
+			assert.equal(res.status, 204);
 		});
 	});
 

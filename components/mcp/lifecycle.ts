@@ -5,7 +5,6 @@
  * Harper negotiates `2025-11-25` (preferred), `2025-06-18` and `2025-03-26`. A
  * client asking for a version Harper supports gets that version; any other gets
  * the preferred one, so the client can decide whether to continue or disconnect.
- * What `2025-11-25` added for servers is checked in harper#5188.
  */
 import { createSession, patchSession, type McpSessionRecord } from './session.ts';
 import { GATED_CLIENT_CAPABILITIES, GATED_CLIENT_SUBCAPABILITIES } from './serverRequests.ts';
@@ -16,7 +15,6 @@ import type { McpProfile } from './transport.ts';
 export const PROTOCOL_VERSION_PREFERRED = '2025-11-25';
 export const PROTOCOL_VERSION_2025_06_18 = '2025-06-18';
 export const PROTOCOL_VERSION_BACKCOMPAT = '2025-03-26';
-/** Newest first: the order a reader expects, and `[0]` is the preferred version. */
 export const SUPPORTED_PROTOCOL_VERSIONS = [
 	PROTOCOL_VERSION_PREFERRED,
 	PROTOCOL_VERSION_2025_06_18,
@@ -127,19 +125,23 @@ export async function handleInitialize(
 /**
  * Keep only presence of the capabilities Harper gates on, and of the sub-capabilities it gates on within them
  * (`elicitation.form`/`url`, `sampling.tools`), so the persisted session row's size does not depend on what an
- * (often anonymous) client sends.
+ * (often anonymous) client sends. A capability that is not an object is not declared. An empty `elicitation` is
+ * form mode (MCP 2025-11-25) and is kept as `{ form: {} }`; a non-empty one that names no mode Harper knows allows
+ * no elicitation, so it is not kept.
  */
 export function pickClientCapabilities(capabilities: unknown): Record<string, unknown> | undefined {
 	if (!isRecord(capabilities)) return undefined;
 	let picked: Record<string, unknown> | undefined;
 	for (const name of GATED_CLIENT_CAPABILITIES) {
 		const declared = capabilities[name];
-		if (!declared) continue;
+		if (!isRecord(declared)) continue;
 		const kept: Record<string, unknown> = {};
-		if (isRecord(declared)) {
-			for (const sub of GATED_CLIENT_SUBCAPABILITIES[name] ?? []) {
-				if (isRecord(declared[sub])) kept[sub] = {};
-			}
+		for (const sub of GATED_CLIENT_SUBCAPABILITIES[name] ?? []) {
+			if (isRecord(declared[sub])) kept[sub] = {};
+		}
+		if (name === 'elicitation' && Object.keys(kept).length === 0) {
+			if (Object.keys(declared).length > 0) continue;
+			kept.form = {};
 		}
 		(picked ??= {})[name] = kept;
 	}
