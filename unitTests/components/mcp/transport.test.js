@@ -7,6 +7,7 @@ const { handleMcpRequest } = transport_mod;
 const sessionModule = require('#src/components/mcp/session');
 const { _setSessionTableForTest, ensureSessionTable, createSession, loadSession, patchSession } = sessionModule;
 const { waitFor } = require('../../waitFor');
+const { toSseStream } = require('#src/components/mcp/sse');
 const { setupTestDBPath } = require('../../testUtils');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const {
@@ -1189,6 +1190,21 @@ describe('mcp/transport', () => {
 				assert.deepEqual(statuses, [200, 503], 'only the GET that holds the registry entry streams');
 				const live = a.status === 200 ? a : b;
 				assert.equal(live.sseIterable, getRegisteredSession(sessionId).queue);
+			});
+
+			it('ends the SSE stream of a GET superseded after it returned 200, before its stream attached', async () => {
+				const first = await handleMcpRequest(makeReq({ method: 'GET', headers: getHeaders() }));
+				assert.equal(first.status, 200);
+				// Another GET's registration, before this one's subscription watcher can react to it.
+				const { profile, user } = getRegisteredSession(sessionId);
+				registerSession(sessionId, profile, user);
+				const stream = toSseStream(first.sseIterable);
+				let out = '';
+				let ended = false;
+				stream.on('data', (chunk) => (out += chunk.toString()));
+				stream.once('end', () => (ended = true));
+				await waitFor(() => ended);
+				assert.equal(out, ': mcp stream open\n\n', 'the superseded stream ends instead of hanging open');
 			});
 
 			it('a GET after the stream closed starts a new stream: no replay, no repeated id (MCP 2025-11-25)', async () => {

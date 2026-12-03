@@ -147,13 +147,16 @@ A handful of design points are non-obvious and easy to break:
   `authentication` middleware answers some requests with 401 in place: every refused operations credential, and an
   authentication fault on either port (a non-base64 Basic value). So each profile registers
   `createOriginGuardMiddleware` `before: 'authentication'`: the application profile on its mount's route, the
-  operations profile (Node) from the default chain, matching the mount path percent-decoded as Fastify routes it,
-  because a mounted entry would strip the path Fastify routes on. The operations routes also get an `onRequest`
-  guard, for Bun and any chain without that middleware, where Fastify authenticates in `preValidation`. The adapter
-  and transport repeat the check.
+  operations profile (Node) from the default chain, matching each method and path Fastify routes to the mount (HEAD,
+  percent-decoding, an absolute-form target, a route pattern), because a mounted entry would strip the path Fastify
+  routes on. The operations routes also get an `onRequest` guard, for Bun and any chain without that middleware,
+  where Fastify authenticates in `preValidation`. The adapter and transport repeat the check. Each 403 carries
+  `Vary: Origin`, which `authentication` would otherwise have added.
 
 - **A GET registers before it claims the subscription.** It sends its replay before that await, so a frame pushed
   during it cannot overtake the replay and be replayed again, and it answers 503 if a later GET superseded it then.
+  A supersede closes the old queue with `close()`, not an emitted `'close'`, so a stream that attaches to it later
+  still ends.
 
 - **SSE resumability (`Last-Event-ID`).** Every GET-channel frame goes through `pushSessionFrame`, which
   assigns the id `<streamId>-<n>` and appends to the stream's bounded `replayBuffer`. `streamId` is random per

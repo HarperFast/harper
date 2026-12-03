@@ -226,6 +226,7 @@ describe('mcp/adapters/fastify', () => {
 			assert.equal(reply.statusCode, 403);
 			assert.equal(reply.headers['Content-Type'], 'application/json');
 			assert.deepEqual(reply.body, { error: 'origin_not_allowed' });
+			assert.equal(reply.headers.Vary, 'Origin');
 		});
 
 		it('reads the first value of an array Origin header', () => {

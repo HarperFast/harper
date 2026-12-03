@@ -45,6 +45,8 @@ export interface SseFrameSource {
 	removeListener?(event: 'close', listener: () => void): unknown;
 	once?(event: 'close', listener: () => void): unknown;
 	emit?(event: 'close'): unknown;
+	/** True once the source closed, which can happen before this stream attaches. */
+	closed?: boolean;
 }
 
 /** Serialize one frame to SSE wire format (`event:`/`data:`/`id:` lines + blank line). */
@@ -95,7 +97,9 @@ export function toSseStream(frames: SseFrameSource): Readable {
 		stream.end();
 	};
 	frames.on?.('data', onData);
-	frames.once?.('close', onClose);
+	// A GET superseded between its subscription claim and this attach has already emitted 'close'.
+	if (frames.closed) onClose();
+	else frames.once?.('close', onClose);
 
 	// Client/proxy disconnect → the server destroys this stream. Always unsubscribe
 	// the data listener. If the source has not already closed (i.e. this is a

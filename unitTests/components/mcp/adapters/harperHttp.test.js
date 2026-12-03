@@ -476,6 +476,7 @@ describe('mcp/adapters/harperHttp', () => {
 		function assertOriginRefused(result) {
 			assert.equal(result.status, 403);
 			assert.deepEqual(JSON.parse(result.body), { error: 'origin_not_allowed' });
+			assert.equal(result.headers.Vary, 'Origin', 'the answer depends on Origin, for any cache in between');
 			assert.equal(result.headers['WWW-Authenticate'], undefined);
 			assert.equal(ownsAuthenticationChallenge(result), false);
 		}
@@ -524,7 +525,7 @@ describe('mcp/adapters/harperHttp', () => {
 			const pass = () => passed;
 
 			it('answers a refused Origin at the mount with 403 and drains the body', async () => {
-				for (const method of ['POST', 'GET', 'DELETE']) {
+				for (const method of ['POST', 'GET', 'HEAD', 'DELETE']) {
 					const body = new Readable({ read() {} });
 					const result = guard({ ...initializeFrom(REFUSED, { body }), method, pathname: '/mcp' }, pass);
 					body.push(Buffer.alloc(64 * 1024));
@@ -543,6 +544,27 @@ describe('mcp/adapters/harperHttp', () => {
 				const nested = createOriginGuardMiddleware('application', '/agent/mcp');
 				assertOriginRefused(nested({ ...initializeFrom(REFUSED), pathname: '/agent/%6dcp' }, pass));
 				assert.equal(nested({ ...initializeFrom(REFUSED), pathname: '/agent%2Fmcp' }, pass), passed);
+			});
+
+			it('guards every path a route pattern in the mount path matches', () => {
+				const cases = {
+					'/tenant/:name/mcp': [
+						['/tenant/acme/mcp', '/tenant/%61cme/mcp'],
+						['/tenant/acme/other', '/tenant/a/b/mcp'],
+					],
+					'/mcp/*': [
+						['/mcp/', '/mcp/a/b'],
+						['/mcpx', '/other/a'],
+					],
+					'/a::b': [['/a:b'], ['/a::b', '/ax']],
+				};
+				for (const [mountPath, [guarded, passing]] of Object.entries(cases)) {
+					const patterned = createOriginGuardMiddleware('application', mountPath);
+					for (const pathname of guarded)
+						assertOriginRefused(patterned({ ...initializeFrom(REFUSED), pathname }, pass));
+					for (const pathname of passing)
+						assert.equal(patterned({ ...initializeFrom(REFUSED), pathname }, pass), passed, `${mountPath} ${pathname}`);
+				}
 			});
 
 			it('passes an allowed or absent Origin, another path, and a method the mount does not serve', () => {

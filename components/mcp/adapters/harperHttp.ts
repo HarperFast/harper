@@ -95,8 +95,7 @@ export function createHarperHttpHandler(
 		// WebSocket upgrades aren't ours — let the next handler take it.
 		if (request.isWebSocket) return nextHandler(request);
 
-		const headers = normalizeHeaders(request.headers);
-		const originRefused = mcpOriginRefusal(profile, headers.origin);
+		const originRefused = mcpOriginRefusal(profile, originOf(request.headers));
 		if (originRefused) {
 			discardBody(request.body);
 			return toHarperResponse(originRefused);
@@ -117,6 +116,7 @@ export function createHarperHttpHandler(
 			return ownAuthenticationChallenge(response);
 		}
 
+		const headers = normalizeHeaders(request.headers);
 		let body: string;
 		try {
 			body = await readBody(request.body, getMaxRequestBodySize(), headers['content-length']);
@@ -151,33 +151,51 @@ export function createHarperHttpHandler(
 	};
 }
 
-const MCP_METHODS = new Set(['POST', 'GET', 'DELETE']);
-
 /**
  * Harper-HTTP middleware answering a refused Origin on an MCP request with 403, for registration
  * `before: 'authentication'`. That middleware answers some requests with 401 before any route runs: every refused
  * operations credential, and an authentication fault on the application port, such as a malformed Basic value
- * (MCP 2025-11-25). With `mountPath` it guards that exact path from the default chain; without it, the route it is
- * mounted on.
+ * (MCP 2025-11-25). With `mountPath` it guards each path Fastify routes there, from the default chain; without it,
+ * the route it is mounted on.
  */
 export function createOriginGuardMiddleware(profile: McpProfile, mountPath?: string) {
+	const atMount = mountPath === undefined ? undefined : mountMatcher(mountPath);
 	return function mcpOriginGuardMiddleware(
 		request: HarperHttpRequest & { pathname?: string },
 		nextHandler: (req: HarperHttpRequest) => unknown
 	): unknown {
-		if (
-			!request.isWebSocket &&
-			MCP_METHODS.has(request.method) &&
-			(mountPath === undefined || routedPath(request.pathname) === mountPath)
-		) {
-			const refused = mcpOriginRefusal(profile, request.headers.get?.('origin'));
-			if (refused) {
-				discardBody(request.body);
-				return toHarperResponse(refused);
-			}
-		}
-		return nextHandler(request);
+		if (request.isWebSocket || !GUARDED_METHODS.has(request.method)) return nextHandler(request);
+		const origin = originOf(request.headers);
+		if (origin === undefined || (atMount && !atMount(routedPath(request.pathname)))) return nextHandler(request);
+		const refused = mcpOriginRefusal(profile, origin);
+		if (!refused) return nextHandler(request);
+		discardBody(request.body);
+		return toHarperResponse(refused);
 	};
+}
+
+// Fastify also answers HEAD for the GET route.
+const GUARDED_METHODS = new Set(['POST', 'GET', 'HEAD', 'DELETE']);
+
+function originOf(headers: HarperHttpRequest['headers']): string | undefined {
+	return (headers.get ? headers.get('origin') : normalizeHeaders(headers).origin) ?? undefined;
+}
+
+/**
+ * Matches each path Fastify routes to `mountPath`. A `:param` segment matches any segment and a trailing `*` any
+ * rest; over-matching only answers a refused Origin with 403 before authentication rather than after.
+ */
+function mountMatcher(mountPath: string): (path: string | undefined) => boolean {
+	if (!/[:*]/.test(mountPath)) return (path) => path === mountPath;
+	const pattern = mountPath
+		.split('/')
+		.map((segment) =>
+			/(^|[^:]):(?!:)/.test(segment) ? '[^/]*' : segment.replaceAll('::', ':').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+		)
+		.join('/')
+		.replace(/\\\*$/, '.*');
+	const re = new RegExp(`^${pattern}$`);
+	return (path) => path !== undefined && re.test(path);
 }
 
 /**
