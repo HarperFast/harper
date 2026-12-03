@@ -1,10 +1,3 @@
-/**
- * `repairRecordBlobs` (harper#2134): the one-record, in-place repair loop that both the automatic
- * backfill and the `repair_blob_data` sweep run. Donors and the stored row are fakes; what is pinned is
- * the contract with them — which rows are not asked about, what a donor is sent, and how an answer, a
- * silent donor and a refused publish are classified.
- */
-
 import assert from 'node:assert';
 import { repairRecordBlobs } from '#src/pro/replication/blobRepair';
 import { BlobReclamationBusyError } from '#src/resources/blob';
@@ -108,6 +101,16 @@ describe('repairRecordBlobs (harper#2134)', () => {
 			await repairRecordBlobs(fakeTable({ version: 5 }), 1, [peer], { deps: fakeDeps() }),
 			'transient'
 		);
+	});
+
+	it('stops asking donors once one reports the stored row superseded during the round trip', async () => {
+		const moved = donor('B', 'superseded');
+		const next = donor('C', () => ({ repairSettled: Promise.resolve() }));
+		const outcome = await repairRecordBlobs(fakeTable({ version: 5 }), 1, [moved, next], {
+			deps: fakeDeps({ isComplete: async () => true }),
+		});
+		assert.strictEqual(outcome, 'superseded');
+		assert.strictEqual(next.calls.length, 0);
 	});
 
 	it('a donor without the row yet, or behind the stored version, is a transient failure', async () => {

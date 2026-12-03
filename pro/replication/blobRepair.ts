@@ -144,6 +144,8 @@ export async function repairRecordBlobs(
 				repairTarget: target,
 				timeoutMs,
 			});
+			// the stored row moved on during the round trip: no donor's copy of the old version is wanted
+			if (answer === 'superseded') return 'superseded';
 			if (answer === undefined || answer === 'behind') {
 				transient = true;
 				continue;

@@ -6879,11 +6879,12 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	// Blobs whose file was (or is being) repaired IN PLACE (#699): these are files a committed
 	// record already references, so they must never enter a decode-failure/relocation cleanup list.
 	const inPlaceRepairedBlobs = new WeakSet();
-	// A blob gap is backfilled only once its frame has committed. Frames are numbered, so a healthy frame
-	// allocates nothing; the gap table is written only when a gap arrives before its frame's commit.
+	// A blob gap is backfilled only once its frame has committed: the stored row is what the repair pairs
+	// the donor's bytes with. lastCommittedFrame is a high-water mark, so frames that failed are remembered.
 	let frameSequence = 0;
 	let lastCommittedFrame = 0;
 	const gapsByFrame = new Map<number, BlobBackfillRequest[]>();
+	const failedFrames = new Set<number>();
 	// Latch a resume's leading-duplicate repair window OFF once the resumed stream has passed the
 	// re-delivered span: a run of stored-entry misses means later records are new and the per-record
 	// getEntry would be a pure miss tax.
@@ -9718,18 +9719,20 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							} catch {
 								stored = undefined;
 							}
-							const tie =
-								blobRepairTie(entry, repair.entry, {
-									thisNodeName: getThisNodeName(),
-									localIdOf: (name) => {
-										try {
-											return exportIdMapping(requestedTable.auditStore)?.[name];
-										} catch {
-											return undefined;
-										}
-									},
-								}) && entryReferencesBlobFile(stored, repair.entry?.version, getFileId(repair.target));
-							if (!tie) {
+							const tie = blobRepairTie(entry, repair.entry, {
+								thisNodeName: getThisNodeName(),
+								localIdOf: (name) => {
+									try {
+										return exportIdMapping(requestedTable.auditStore)?.[name];
+									} catch {
+										return undefined;
+									}
+								},
+							});
+							if (tie && !entryReferencesBlobFile(stored, repair.entry?.version, getFileId(repair.target))) {
+								discardRecordBlobs({ getBinaryValue: () => entry.value, recordId: key } as any, tableDecoders[tableId]);
+								resolve('superseded');
+							} else if (!tie) {
 								discardRecordBlobs({ getBinaryValue: () => entry.value, recordId: key } as any, tableDecoders[tableId]);
 								// a donor still behind the stored version may catch up; any other mismatch is final
 								const behind =
@@ -12629,6 +12632,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				onFailure(error: unknown, position: number, afterCommit?: boolean) {
 					if (gapsByFrame.size > 0) gapsByFrame.delete(thisFrame);
 					if (!afterCommit) {
+						if (failedFrames.size >= 1024) failedFrames.delete(failedFrames.values().next().value);
+						failedFrames.add(thisFrame);
 						outstandingCommits--;
 						if (commitBacklogPaused) {
 							commitBacklogPaused = false;
@@ -13422,14 +13427,22 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		stream.recordId = id;
 		if (remoteBlob.size === undefined && stream.expectedSize !== undefined)
 			(remoteBlob as any).size = stream.expectedSize;
-		if (stream.blob && inPlaceRepairedBlobs.has(stream.blob)) return stream.blob;
+		let localBlob: any;
+		let finished: Promise<void> | undefined;
+		let joinedRepairFetch = false;
+		if (stream.blob && inPlaceRepairedBlobs.has(stream.blob)) {
+			// a repair fetch's outcome is reported only to its caller, so a delivery sharing its transfer
+			// must hold the watermark on that outcome itself
+			if (repairFetch || !stream.repairFetchFinished) return stream.blob;
+			localBlob = stream.blob;
+			finished = stream.repairFetchFinished;
+			joinedRepairFetch = true;
+		}
 		// In-place dangling-reference repair (#699): this record is an identity-tie duplicate and
 		// `repairTarget` is the stored record's damaged blob — stream the re-delivered bytes INTO its
 		// existing fileId instead of minting a fresh one the tie-skipped record would never reference.
 		// A repair that cannot acquire its file lock fails this delivery and holds the resume cursor;
 		// saving fresh would let the tie-skipped record keep its damaged reference while the cursor advances.
-		let localBlob: any;
-		let finished: Promise<void> | undefined;
 		if (repairTarget && !stream.blob) {
 			const sizesMatch =
 				repairTarget.size === undefined || remoteBlob.size === undefined || repairTarget.size === remoteBlob.size;
@@ -13601,9 +13614,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						// repair: one peer lacking the bytes does not make it ours to destroy (it may be the
 						// origin's own file, or fillable from another peer).
 						if (!inPlaceRepairedBlobs.has(localBlob)) deleteBlob(localBlob);
-						// Backfilled only once the record has committed (the frame's onCommit): the stored row is
-						// what the repair pairs the donor's bytes with.
-						if (frame !== undefined && tableName !== undefined) {
+						if (frame !== undefined && tableName !== undefined && !failedFrames.has(frame)) {
 							const gap: BlobBackfillRequest = {
 								database: databaseName,
 								table: tableName,
@@ -13677,7 +13688,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						}
 					}
 					logger.debug?.(`Finished receiving blob stream ${blobId}`);
-					unregisterBlobReceiveInFlight(blobId, auditStore?.rootStore);
+					if (!joinedRepairFetch) unregisterBlobReceiveInFlight(blobId, auditStore?.rootStore);
 					if (!saveFailed) {
 						try {
 							settleBlobGapBudget(blobId, id, tableName);
@@ -13723,6 +13734,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			(tracked as any).blobId = blobId;
 			if (repairFetch) {
 				repairFetch.settled.push(finished);
+				stream.repairFetchFinished ??= finished;
 				repairFetch.streams.push(stream);
 			} else outstandingBlobsToFinish.push(tracked);
 		}

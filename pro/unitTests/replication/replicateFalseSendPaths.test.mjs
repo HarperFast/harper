@@ -21,6 +21,7 @@ import {
 	replicateOverWS,
 } from '#src/pro/replication/replicationConnection';
 import { setReplicator } from '#src/pro/replication/replicator';
+import { getThisNodeName } from '#src/server/nodeName';
 
 const SUBSCRIPTION_REQUEST = 129;
 const TABLE_FIXED_STRUCTURE = 132;
@@ -362,6 +363,21 @@ describe('replicate: false on the send paths (harper-pro#883)', function () {
 		);
 		assert.equal(await pending, false);
 		assert.equal((await table.get('shared')).payload, 'travels');
+	});
+
+	it("resolves a tied repair-only answer to 'superseded' when the stored row no longer references the target (harper#2134)", async () => {
+		const table = tables.ReplicateFalseBlobs;
+		socket.emit('message', structureFrame(table, 25));
+		for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+		const stored = table.primaryStore.getEntry('blob');
+		const pending = session.getRecord({ table, id: 'blob', blobRepairOnly: true, entry: stored, repairTarget: {} });
+		const request = socket.sent.filter((frame) => frame[0] === GET_RECORD).at(-1);
+		const value = Buffer.from(encodeCopyRecordValue(table.primaryStore, stored.value, () => {}));
+		socket.emit(
+			'message',
+			encode([GET_RECORD_RESPONSE, request[1], { value, version: stored.version, originNode: getThisNodeName() }])
+		);
+		assert.equal(await pending, 'superseded');
 	});
 
 	it("resolves a repair-only answer to 'behind' when the donor's version is older than the stored row (harper#2134)", async () => {
