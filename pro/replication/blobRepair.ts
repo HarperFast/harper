@@ -26,6 +26,9 @@ const REPAIR_UNPACED_WARN_EVERY = 100;
 // A donor that keeps its socket alive but never answers must not hold a repair, or the backfill queue
 // behind it, for the life of the connection.
 const REPAIR_FETCH_TIMEOUT_MS = 60_000;
+// An abandoned transfer hands its file lock back only once its partial file is unlinked.
+const REPAIR_ABORT_GRACE_MS = 5_000;
+const noop = () => {};
 
 export function createRepairPacing(deps: { now?: () => number; random?: () => number } = {}) {
 	let backoff: Backoff | undefined;
@@ -141,7 +144,6 @@ export async function repairRecordBlobs(
 				repairTarget: target,
 				timeoutMs,
 			});
-			// no row yet, or an older one: the donor may still catch up
 			if (answer === undefined || answer === 'behind') {
 				transient = true;
 				continue;
@@ -153,6 +155,11 @@ export async function repairRecordBlobs(
 				} catch (error) {
 					// a stalled transfer holds the file's lock until its idle limit; drop it before the next donor
 					answer.repairAbort?.();
+					await withTimeout(
+						answer.repairSettled.catch(noop),
+						Math.min(timeoutMs, REPAIR_ABORT_GRACE_MS),
+						'abort'
+					).catch(noop);
 					throw error;
 				}
 			}

@@ -132,7 +132,6 @@ describe('repairRecordBlobs (harper#2134)', () => {
 	});
 
 	it('moves on from a donor that never answers once the timeout passes', async () => {
-		// the session rejects an unanswered request after request.timeoutMs; the fake does the same
 		const silent = donor(
 			'B',
 			(request) => new Promise((_, reject) => setTimeout(() => reject(new Error('No answer')), request.timeoutMs))
@@ -156,6 +155,31 @@ describe('repairRecordBlobs (harper#2134)', () => {
 		});
 		assert.strictEqual(outcome, 'repaired');
 		assert.strictEqual(aborted, 1, 'the stalled stream is destroyed so its file lock is released');
+	});
+
+	it('asks the next donor only once an abandoned transfer has settled, so its file lock is free', async () => {
+		let abandon;
+		let abandonedSettled = false;
+		const stuck = donor('B', () => {
+			const repairSettled = new Promise((_, reject) => {
+				abandon = reject;
+			});
+			repairSettled.catch(() => {
+				abandonedSettled = true;
+			});
+			return { repairSettled, repairAbort: () => setTimeout(() => abandon(new Error('abandoned')), 5) };
+		});
+		let askedAfterSettle;
+		const good = donor('C', () => {
+			askedAfterSettle = abandonedSettled;
+			return { repairSettled: Promise.resolve() };
+		});
+		const outcome = await repairRecordBlobs(fakeTable({ version: 5 }), 1, [stuck, good], {
+			timeoutMs: 20,
+			deps: fakeDeps({ isComplete: async () => true }),
+		});
+		assert.strictEqual(outcome, 'repaired');
+		assert.strictEqual(askedAfterSettle, true);
 	});
 
 	it('is no-donor with nothing connected, and unrepairable when every donor lacks a tied copy', async () => {

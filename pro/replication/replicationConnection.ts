@@ -680,6 +680,9 @@ const SOCKET_READ_CHUNK_BYTES = 65536;
 // itself bounded only by the accepting side's `maxPayload` (replicator.ts), not by this. A worker
 // holding many (peer, database) links admits that much per link.
 const RECEIVE_QUEUE_HIGH_WATER_MARK = receiveQueueBudget(env.get(CONFIG_PARAMS.REPLICATION_RECEIVEQUEUEHIGHWATERMARK));
+// Record requests that expired unanswered are remembered this long (by count) so a late answer can discard the
+// blobs announced ahead of it instead of leaving them for the stream sweep a blobTimeout later.
+const EXPIRED_RECORD_REQUESTS_MAX = 256;
 // During a bulk clone copy the leader flushes a checkpoint transaction every this many records so the
 // follower commits incrementally and persists a resume cursor. On reconnect the copy resumes from that
 // cursor instead of restarting from zero. Larger = less overhead but coarser resume granularity.
@@ -5863,6 +5866,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			options.connection?.nodeName ??
 			options.connection?.nodeSubscriptions?.[0]?.name);
 	const awaitingResponse = new Map();
+	const expiredRecordRequests = new Map<number, { tableId: number; key: unknown }>();
 	let receivingDataFromNodeIds = [];
 	let requestedNodeNames: string[] = [];
 	/**
@@ -9685,7 +9689,15 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						// this is a response to a record request, we need to resolve the promise
 						const pendingRequest = awaitingResponse.get(message[1]);
 						if (!pendingRequest) {
-							// the request timed out and was dropped; the answer's blobs age out with the stream sweep
+							const expired = expiredRecordRequests.get(message[1]);
+							if (expired) {
+								expiredRecordRequests.delete(message[1]);
+								if (message[2]?.value && tableDecoders[expired.tableId]?.decoder)
+									discardRecordBlobs(
+										{ getBinaryValue: () => message[2].value, recordId: expired.key } as any,
+										tableDecoders[expired.tableId]
+									);
+							}
 							logger.debug?.(connectionId, 'Ignoring a record answer whose request already expired', message[1]);
 							break;
 						}
@@ -12616,7 +12628,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				// core skips this frame's onCommit when the transaction fails, so release what onCommit would have;
 				// a failed sequence-row write comes after onCommit already did
 				onFailure(error: unknown, position: number, afterCommit?: boolean) {
-					gapsByFrame.delete(thisFrame);
+					if (gapsByFrame.size > 0) gapsByFrame.delete(thisFrame);
 					if (!afterCommit) {
 						outstandingCommits--;
 						if (commitBacklogPaused) {
@@ -12657,10 +12669,12 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					// catches up TO this value, never past it.
 					committedSequence = Math.max(committedSequence, endTxnEvent.localTime ?? 0);
 					if (thisFrame > lastCommittedFrame) lastCommittedFrame = thisFrame;
-					const gaps = gapsByFrame.get(thisFrame);
-					if (gaps) {
-						gapsByFrame.delete(thisFrame);
-						for (const gap of gaps) announceBlobGap(gap);
+					if (gapsByFrame.size > 0) {
+						const gaps = gapsByFrame.get(thisFrame);
+						if (gaps) {
+							gapsByFrame.delete(thisFrame);
+							for (const gap of gaps) announceBlobGap(gap);
+						}
 					}
 					if (failedFrameAttempts.size > 0) {
 						const peerKey = `${remoteNodeName}/${databaseName}`;
@@ -13708,7 +13722,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					flushDurableCopyCursor();
 				});
 			(tracked as any).blobId = blobId;
-			// a repair fetch is the backfill's to wait for, not the subscription's durable watermark
 			if (repairFetch) {
 				repairFetch.settled.push(finished);
 				repairFetch.streams.push(stream);
@@ -14895,12 +14908,17 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				if (request.timeoutMs) {
 					// a peer that keeps its socket alive but never answers must not keep one entry per attempt
 					timer = setTimeout(() => {
-						if (awaitingResponse.delete(requestId))
-							reject(
-								new Error(
-									`No answer from ${remoteNodeName} for record ${String(request.id)} within ${request.timeoutMs}ms`
-								)
-							);
+						if (!awaitingResponse.delete(requestId)) return;
+						if (expiredRecordRequests.size >= EXPIRED_RECORD_REQUESTS_MAX) {
+							const oldest = expiredRecordRequests.keys().next();
+							if (!oldest.done) expiredRecordRequests.delete(oldest.value);
+						}
+						expiredRecordRequests.set(requestId, { tableId, key: request.id });
+						reject(
+							new Error(
+								`No answer from ${remoteNodeName} for record ${String(request.id)} within ${request.timeoutMs}ms`
+							)
+						);
 					}, request.timeoutMs);
 					timer.unref?.();
 				}

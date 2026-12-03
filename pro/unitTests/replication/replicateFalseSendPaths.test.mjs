@@ -12,6 +12,7 @@ import { setHdbBasePath } from '#src/utility/environment/environmentManager';
 import { loadGQLSchema } from '#src/resources/graphql';
 import { tables } from '#src/resources/databases';
 import { HAS_BLOBS, createAuditEntry } from '#src/resources/auditStore';
+import { createBlob, getFileId, isBlobReceiveInFlight } from '#src/resources/blob';
 import { FrameWriter } from '#src/pro/replication/frameWriter';
 import { buildLocalCapabilities } from '#src/pro/replication/protocolCapabilities';
 import {
@@ -34,6 +35,7 @@ const COPY_COMPLETE = 149;
 // Above FILE_STORAGE_THRESHOLD (8 KiB): the value is stored as a blob file, so a copy of the row would
 // have to stream it.
 const BLOB_PAYLOAD = 'stays here '.repeat(2048);
+const BLOB_BYTES = Buffer.alloc(16384, 7);
 
 const SCHEMA = () => `
 	type ReplicateFalseLocal @table(replicate: false) {
@@ -43,6 +45,10 @@ const SCHEMA = () => `
 	type ReplicateFalseShared @table {
 		id: ID @primaryKey
 		payload: String
+	}
+	type ReplicateFalseBlobs @table {
+		id: ID @primaryKey
+		payload: Blob
 	}
 `;
 const OPEN = 1;
@@ -86,6 +92,7 @@ describe('replicate: false on the send paths (harper-pro#883)', function () {
 		await loadGQLSchema(SCHEMA());
 		await tables.ReplicateFalseLocal.put({ id: 'local', payload: BLOB_PAYLOAD });
 		await tables.ReplicateFalseShared.put({ id: 'shared', payload: 'travels' });
+		await tables.ReplicateFalseBlobs.put({ id: 'blob', payload: createBlob(BLOB_BYTES) });
 	});
 
 	beforeEach(async () => {
@@ -368,6 +375,49 @@ describe('replicate: false on the send paths (harper-pro#883)', function () {
 		socket.emit('message', encode([GET_RECORD_RESPONSE, request[1], { error: 'late' }]));
 		await settle(socket, socket.sent.length + 1);
 		assert.equal(socket.closes.length, 0, 'a late answer to an expired request must not disturb the socket');
+	});
+
+	it("a late answer's blobs, announced ahead of it, are discarded rather than buffered until the sweep (harper#2134)", async () => {
+		const table = tables.ReplicateFalseBlobs;
+		const turns = async () => {
+			for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+		};
+		socket.emit('message', structureFrame(table, 24));
+		await turns();
+		const stored = table.primaryStore.getEntry('blob');
+		// a record answer carries the stored value as the sender's copy-row encode does, its blobs keyed by fileId alone
+		const announced = [];
+		const value = Buffer.from(encodeCopyRecordValue(table.primaryStore, stored.value, (blob) => announced.push(blob)));
+		const fileId = getFileId(announced[0]);
+		assert.ok(fileId, 'premise: the wire value carries a file-backed blob');
+		const store = table.primaryStore.rootStore ?? table.primaryStore;
+		const pending = session.getRecord({
+			table,
+			id: 'blob',
+			blobRepairOnly: true,
+			entry: stored,
+			repairTarget: {},
+			timeoutMs: 20,
+		});
+		const request = socket.sent.filter((frame) => frame[0] === GET_RECORD).at(-1);
+		await assert.rejects(pending, /within 20ms/);
+		const chunk = (finished, body) => encode([BLOB_CHUNK, { fileId, size: BLOB_BYTES.length, finished }, body]);
+		socket.emit('message', chunk(false, BLOB_BYTES.subarray(0, 4096)));
+		await turns();
+		assert.equal(isBlobReceiveInFlight(fileId, store), true, 'the first chunk opens a transfer');
+		socket.emit(
+			'message',
+			encode([GET_RECORD_RESPONSE, request[1], { value, version: stored.version, originNode: 'peer-a' }])
+		);
+		await turns();
+		socket.emit('message', chunk(true, BLOB_BYTES.subarray(4096)));
+		await turns();
+		assert.equal(
+			isBlobReceiveInFlight(fileId, store),
+			false,
+			'the final chunk retires the transfer instead of leaving it buffered until the sweep'
+		);
+		assert.equal(socket.closes.length, 0);
 	});
 
 	it("uses the subscription's remote table id for blob repair and always sends the name", async () => {

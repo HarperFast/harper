@@ -1,6 +1,7 @@
 // The in-memory, best-effort queue behind automatic blob backfill (harper#2134). Nothing here is
 // durable: a crash, an overflow or a donor absent for a whole attempt sequence leaves the record
 // for `repair_blob_data`.
+import { toBufferKey } from 'ordered-binary';
 import { createBackoff, type Backoff } from './backoff.ts';
 
 export type BlobBackfillOutcome =
@@ -44,19 +45,40 @@ const DEFAULT_RETRY_DELAY_MS = 1000;
 const DEFAULT_COOLDOWN_MS = 30_000;
 const READY_COMPACTION_THRESHOLD = 1024;
 
-// A BigInt is tagged outside the value space, so no string component can spell the same key.
+/**
+ * The stores' key identity, as `writeKeyId` in DatabaseTransaction derives it: the ordered-binary
+ * encoding, under which `1n` and `1` are one record while `[0]` and `[-0]` are two. An id the encoding
+ * refuses keeps a typed JSON form, with BigInts tagged outside the value space.
+ */
+export function blobBackfillKey(request: BlobBackfillRequest): string {
+	return request.database + '\0' + request.table + '\0' + idKey(request.id);
+}
+
+function idKey(id: unknown): string {
+	if (typeof id !== 'symbol' && id != null) {
+		try {
+			return 'k:' + toBufferKey(id as any).toString('latin1');
+		} catch {
+			// not a storable key
+		}
+	}
+	if (typeof id !== 'object' || id === null) return typeof id + ':' + String(id);
+	try {
+		return 'o:' + JSON.stringify(keyEncodable(id));
+	} catch {
+		return 's:' + String(id);
+	}
+}
+
 function keyEncodable(value: unknown): unknown {
 	if (typeof value === 'bigint') return { $bigint: value.toString() };
 	if (Array.isArray(value)) return value.map(keyEncodable);
+	if (value && typeof value === 'object') {
+		const plain: Record<string, unknown> = {};
+		for (const [name, field] of Object.entries(value)) plain[name] = keyEncodable(field);
+		return plain;
+	}
 	return value;
-}
-
-/** The key type is part of the identity: `1` and `'1'` are different records. */
-export function blobBackfillKey(request: BlobBackfillRequest): string {
-	const id = request.id;
-	const idKey =
-		typeof id === 'object' && id !== null ? 'o:' + JSON.stringify(keyEncodable(id)) : typeof id + ':' + String(id);
-	return request.database + '\0' + request.table + '\0' + idKey;
 }
 
 const isNewer = (candidate: number | undefined, current: number | undefined) =>
@@ -74,10 +96,11 @@ export function createBlobBackfillQueue(options: BlobBackfillQueueOptions) {
 	const pending = new Map<string, BlobBackfillEntry>();
 	let ready: BlobBackfillEntry[] = [];
 	let readyHead = 0;
-	// key → when it settled and for which version; insertion order is settle order, which the pruning walks
+	// settle-ordered, so pruneCooldown can stop at the first entry still cooling
 	const cooldown = new Map<string, { at: number; version?: number }>();
 	let running = 0;
 	let dropped = 0;
+	let generation = 0;
 
 	function scheduleRequest(request: BlobBackfillRequest): 'queued' | 'updated' | 'duplicate' | 'cooling' | 'dropped' {
 		const key = blobBackfillKey(request);
@@ -140,6 +163,7 @@ export function createBlobBackfillQueue(options: BlobBackfillQueueOptions) {
 
 	async function run(entry: BlobBackfillEntry): Promise<void> {
 		const request = entry.request;
+		const started = generation;
 		entry.attempts++;
 		let outcome: BlobBackfillOutcome;
 		try {
@@ -148,7 +172,9 @@ export function createBlobBackfillQueue(options: BlobBackfillQueueOptions) {
 			outcome = 'error';
 		}
 		running--;
-		if (entry.request !== request) {
+		if (started !== generation) {
+			// cleared while running: the entry is gone, and its key may already be admitted again
+		} else if (entry.request !== request) {
 			entry.attempts = 0;
 			entry.backoff?.reset();
 			enqueue(entry);
@@ -203,6 +229,7 @@ export function createBlobBackfillQueue(options: BlobBackfillQueueOptions) {
 	}
 
 	function clear(): void {
+		generation++;
 		for (const entry of pending.values()) if (entry.timer !== undefined) cancel(entry.timer);
 		pending.clear();
 		ready = [];

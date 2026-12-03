@@ -2246,8 +2246,8 @@ export async function startOnMainThread(options) {
 
 /**
  * A blob gap is detected on the worker that owns the source link, but its donors are the database's other
- * links, placed across workers: hand the gap to every worker holding one. The detecting worker's own
- * queue deduplicates the echo; a link on this thread is served here.
+ * links, placed across workers: hand the gap to every worker holding one. The detecting worker drops
+ * its own echo by origin; a link on this thread is served here.
  */
 function relayBlobBackfill(message: any) {
 	const targets = new Set<any>();
@@ -2452,7 +2452,7 @@ if (parentPort) {
 		whenWorkerComponentsLoaded().then(() => updateExclusionOrigins(message));
 	});
 	onMessageByType('blob-backfill', (message) => {
-		if (message.origin === threadId) return; // the detecting worker queued it before posting
+		if (message.origin === threadId) return;
 		whenWorkerComponentsLoaded()
 			.then(() => scheduleBlobBackfill(message))
 			.catch((error) => logger.debug?.('Could not queue a relayed blob backfill for', message.database, error));

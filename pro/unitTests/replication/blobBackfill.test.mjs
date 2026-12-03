@@ -44,13 +44,20 @@ function fakeClock() {
 const queueWith = (clock, options) => createBlobBackfillQueue({ random: () => 1, ...clock, ...options });
 
 describe('createBlobBackfillQueue (harper#2134)', () => {
-	it('keys a record by database, table and the typed id, with BigInts tagged outside the value space', () => {
+	it("keys a record by database, table and the stores' key identity", () => {
 		assert.notStrictEqual(blobBackfillKey(request(1)), blobBackfillKey(request('1')));
 		assert.strictEqual(blobBackfillKey(request([1, 'a'])), blobBackfillKey(request([1, 'a'])));
-		assert.strictEqual(blobBackfillKey(request([1n, 'a'])), blobBackfillKey(request([1n, 'a'])));
-		assert.notStrictEqual(blobBackfillKey(request([1n, 'a'])), blobBackfillKey(request([1, 'a'])));
+		assert.strictEqual(blobBackfillKey(request(1n)), blobBackfillKey(request(1)), '1n and 1 are one stored key');
+		assert.strictEqual(blobBackfillKey(request([1n, 'a'])), blobBackfillKey(request([1, 'a'])));
 		assert.notStrictEqual(blobBackfillKey(request([1n, 'a'])), blobBackfillKey(request(['bigint:1', 'a'])));
-		assert.notStrictEqual(blobBackfillKey(request(1n)), blobBackfillKey(request(1)));
+		assert.notStrictEqual(blobBackfillKey(request(0)), blobBackfillKey(request(-0)), '0 and -0 are two stored keys');
+		assert.notStrictEqual(blobBackfillKey(request([Infinity])), blobBackfillKey(request([-Infinity])));
+		assert.notStrictEqual(blobBackfillKey(request([null])), blobBackfillKey(request([NaN])));
+		assert.strictEqual(
+			blobBackfillKey(request({ part: 1n })),
+			blobBackfillKey(request({ part: 1n })),
+			'an id the stores cannot key still keys consistently'
+		);
 		assert.notStrictEqual(blobBackfillKey(request(1)), blobBackfillKey({ ...request(1), table: 'Other' }));
 		assert.notStrictEqual(blobBackfillKey(request(1)), blobBackfillKey({ ...request(1), database: 'other' }));
 	});
@@ -269,5 +276,30 @@ describe('createBlobBackfillQueue (harper#2134)', () => {
 		assert.strictEqual(attempts, 1);
 		assert.strictEqual(clock.pendingTimers(), 0);
 		assert.deepStrictEqual(queue.stats(), { pending: 0, ready: 0, running: 0, cooling: 0, dropped: 0 });
+	});
+
+	it('clear() during an attempt neither re-arms its retry nor unsettles the key admitted again', async () => {
+		const clock = fakeClock();
+		const resolvers = [];
+		const settled = [];
+		const queue = queueWith(clock, {
+			attempt: () => new Promise((resolve) => resolvers.push(resolve)),
+			retryDelayMs: 100,
+			onSettled: (req, outcome) => settled.push(outcome),
+		});
+		queue.schedule(request(1));
+		await clock.flush();
+		queue.clear();
+		assert.strictEqual(queue.schedule(request(1)), 'queued', 'a cleared key is admitted again');
+		await clock.flush();
+		assert.strictEqual(resolvers.length, 2);
+		resolvers[0]('retry');
+		await clock.flush();
+		assert.strictEqual(clock.pendingTimers(), 0, 'the cleared attempt arms no retry');
+		assert.strictEqual(queue.stats().pending, 1, 'the key admitted again is still pending');
+		resolvers[1]('repaired');
+		await clock.flush();
+		assert.deepStrictEqual(settled, ['repaired']);
+		assert.strictEqual(queue.stats().pending, 0);
 	});
 });
