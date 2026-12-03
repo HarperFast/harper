@@ -124,6 +124,12 @@ describe('admittedTargetSnapshot', () => {
 		}
 	});
 
+	class StringifiesAsA extends Array {
+		toJSON() {
+			return ['a'];
+		}
+	}
+
 	// equal keys must mean equal copies, or one subscription's recheck would run against another's target
 	it('gives two targets one key only when cloneRequestTarget copies them alike', () => {
 		const tagged = Symbol('tag');
@@ -144,6 +150,11 @@ describe('admittedTargetSnapshot', () => {
 			[target('/pair', { checkPermission: true }), target('/pair')],
 			[target('/pair/'), target('/pair')],
 			[target('/pair'), Object.assign(Object.create(null), { id: 'pair' })],
+			[
+				target('/pair', { select: ['a'] }),
+				target('/pair', { select: Object.defineProperty(['b'], 'toJSON', { value: () => ['a'] }) }),
+			],
+			[target('/pair', { select: ['a'] }), target('/pair', { select: StringifiesAsA.from(['b']) })],
 			// a relationship's select is a list of names that also carries the relationship's name
 			[
 				target('/pair', { select: ['id', ['name']] }),
