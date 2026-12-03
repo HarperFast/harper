@@ -188,6 +188,7 @@ function chain(ctx, auditRetention, env) {
 
 	async function restartRelay(id) {
 		const { B, C } = nodes;
+		await followerCursorStored(beforeRelay);
 		await stop(B);
 		await start(B);
 		await upsert(B, id);

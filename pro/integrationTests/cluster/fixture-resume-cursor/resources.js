@@ -5,9 +5,12 @@ export class ResumeCursor extends Resource {
 	static loadAsInstance = false;
 
 	get(target) {
+		if (!this.getCurrentUser()?.role?.permission?.super_user) {
+			throw Object.assign(new Error('ResumeCursor requires a super user'), { statusCode: 403 });
+		}
 		const table = databases.data?.[target.get('table')];
 		if (!table) return { tablePresent: false };
-		// the node id mapping, not the transaction logs: an origin whose rows arrived only by copy has an id but no log
+		// an origin whose rows arrived only by copy has a node id but no transaction log on this node
 		const stored = table.auditStore.getBinary(Symbol.for('remote-ids'));
 		const mapping = stored && table.dbisDB.encoder.decode(stored);
 		const nameToId = new Map(entriesOf(field(mapping, 'remoteNameToId')));
