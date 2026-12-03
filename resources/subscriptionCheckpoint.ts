@@ -44,11 +44,12 @@ export interface LogPosition {
 /** Before every entry a log holds: a read from it starts at the log's first retained entry. */
 export const LOG_START: LogPosition = Object.freeze({ sequence: 0, offset: 0, timestamp: 0 });
 /**
- * Where a transaction starts can be named by any place between the end of the one before it and its first entry (a
- * file boundary, the entries of an aborted transaction), so two positions are the same when their timestamps are.
+ * The order of two transactions of one log is the order of their positions. One transaction can be named from more
+ * than one place (the end of the file before it, or behind the entries of an aborted transaction), so positions that
+ * compare equal are the same one, and two that do not can still follow the same transaction.
  */
 export function comparePositions(a: LogPosition, b: LogPosition): number {
-	return a.timestamp === b.timestamp ? 0 : a.sequence - b.sequence || a.offset - b.offset;
+	return a.sequence - b.sequence || a.offset - b.offset;
 }
 /** The form a position is stored in. */
 export type SavedPosition = [sequence: number, offset: number, timestamp: number];
