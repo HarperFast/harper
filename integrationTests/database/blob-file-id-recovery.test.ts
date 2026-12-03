@@ -32,14 +32,14 @@ suite('Blob file-id recovery across restart', { skip: skipSuite }, (ctx: Context
 	async function waitRouteReady(timeoutMs: number) {
 		const deadline = Date.now() + timeoutMs;
 		while (Date.now() < deadline) {
-			const response = await fetch(`${client.restURL}/PaddedBlob/`, {
+			const response = await fetch(`${client.restURL}/paddedblob/`, {
 				headers: { Authorization: client.headers.Authorization },
 				signal: AbortSignal.timeout(3_000),
 			}).catch(() => undefined);
 			if (response && response.status !== 404) return;
 			await sleep(250);
 		}
-		throw new Error(`PaddedBlob route was not ready within ${timeoutMs}ms`);
+		throw new Error(`paddedblob route was not ready within ${timeoutMs}ms`);
 	}
 
 	// `put` can resolve before the commit saves the blob file (resources/DESIGN.md).

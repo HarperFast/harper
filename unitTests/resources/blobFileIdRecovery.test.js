@@ -1,6 +1,6 @@
 require('../testUtils');
 const assert = require('node:assert');
-const { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } = require('node:fs');
+const { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, symlinkSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { dirname, join } = require('node:path');
 const { setupTestDBPath } = require('../testUtils');
@@ -129,6 +129,15 @@ describe('Blob file-id recovery', () => {
 			writeFileSync(join(mixed, '0/fff'), 'stray-file-at-level-1');
 			seedFile(mixed, '0/0/ffffffffffffffffffff');
 			assert.strictEqual(findHighestBlobFileId([mixed]), 5);
+		});
+
+		it('skips a looping symlink named like a directory', function () {
+			if (process.platform === 'win32') this.skip();
+			const root = makeTempRoot();
+			seedFile(root, '0/5/abc');
+			symlinkSync('fff', join(root, 'fff'));
+			symlinkSync('fff', join(root, '0/fff'));
+			assert.strictEqual(findHighestBlobFileId([root]), 0x5abc);
 		});
 
 		it('takes the maximum across multiple storage roots', () => {
