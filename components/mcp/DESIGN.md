@@ -66,7 +66,8 @@ A handful of design points are non-obvious and easy to break:
   `components/status/crossThread.ts`). Request ids are `srv-${randomUUID()}` — **not** a per-worker counter,
   which would collide on `(sessionId, id)` across workers and misroute responses. Methods are capability-gated
   (`METHOD_CAPABILITY`) against the client capabilities captured at `initialize`, and by elicitation mode and
-  `sampling.tools` (`undeclaredRequestShape`; `elicitation: {}` means form only, per 2025-11-25); the registry is
+  `sampling.tools` (`undeclaredRequestShape`, on the params as JSON will send them; `elicitation: {}` means form
+  only, per 2025-11-25, and is stored as `{ form: {} }`); the registry is
   bounded (timeout + high-water-mark) so a non-responding client can't leak promises.
 
 - **Session creation is bounded per client, not by what the client sends.** The application profile accepts

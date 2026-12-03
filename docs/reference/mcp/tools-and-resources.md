@@ -128,7 +128,7 @@ The MCP transport audits the `tools/call`, but invokes the custom instance metho
 
 A custom method must pass an armed context or target when delegating to a static Resource operation. The MCP-created instance context carries the authenticated user and a one-shot `authorize` flag, so the first call can use `Orders.get(target, this.getContext())`; that flag is consumed by the first static Resource operation. For every later delegated operation, set `target.checkPermission = true` on a `RequestTarget` so authorization derives from `context.user`, and pass `this.getContext()`. See [delegated-read query reuse](/reference/v5/resources/resource-api#checkpermission) for when a target can be reused. Never accept `checkPermission` from tool arguments or other client input.
 
-An `inputSchema` (and an `outputSchema`) is sent to clients as written. MCP 2025-11-25 reads a schema with no `$schema` as JSON Schema 2020-12, so write 2020-12 or declare the dialect you use. Harper does not validate `tools/call` arguments against it; the method validates its own input. An error the method throws, a failed argument check included, reaches the client as an `isError` result the model can read and correct, which is what the spec asks for.
+An `inputSchema` is sent to clients as written. MCP 2025-11-25 reads a schema with no `$schema` as JSON Schema 2020-12, so write 2020-12 or declare the dialect you use. Harper does not validate `tools/call` arguments against it; the method validates its own input. An error the method throws, a failed argument check included, reaches the client as an `isError` result the model can read and correct, which is what the spec asks for.
 
 #### Server-to-client requests
 
@@ -142,6 +142,8 @@ Harper sends a request only when the client declared what it needs at `initializ
 | `elicitation/create` with no `mode`, or `mode: 'form'` | `elicitation: {}` or `elicitation.form`                       | `-32602`  |
 | `elicitation/create` with `mode: 'url'`                | `elicitation.url`                                             | `-32602`  |
 | `sampling/createMessage` with `tools` or `toolChoice`  | `sampling.tools`                                              | `-32602`  |
+
+A non-empty `elicitation` capability that names neither `form` nor `url` counts as not declared. Harper checks `params` as they will be sent, after JSON serialization, so a field JSON leaves out (an inherited getter, say) does not count, and a `mode` that is not a string gets `-32602`.
 
 <VersionBadge type="changed" version="v5.5.0" /> The mode and `sampling.tools` checks follow MCP 2025-11-25, which forbids a server to send a mode or tool use the client did not declare. Clients of earlier revisions declare neither, so they get form elicitation and sampling without tools, which is all those revisions define.
 

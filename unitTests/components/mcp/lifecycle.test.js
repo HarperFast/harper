@@ -163,15 +163,23 @@ describe('mcp/lifecycle', () => {
 		});
 
 		it('keeps an empty elicitation (form only, per 2025-11-25) and a url-only one apart', () => {
-			assert.deepEqual(pickClientCapabilities({ elicitation: {} }), { elicitation: {} });
+			assert.deepEqual(pickClientCapabilities({ elicitation: {} }), { elicitation: { form: {} } });
 			assert.deepEqual(pickClientCapabilities({ elicitation: { url: {} } }), { elicitation: { url: {} } });
 		});
 
-		it('ignores sub-capabilities that are not objects, and capability objects that are not records', () => {
+		it('ignores sub-capabilities and capabilities that are not objects', () => {
 			assert.deepEqual(pickClientCapabilities({ elicitation: { form: true, url: [] }, sampling: { tools: 'yes' } }), {
-				elicitation: {},
 				sampling: {},
 			});
+			assert.equal(pickClientCapabilities({ elicitation: true, sampling: [], roots: 'yes' }), undefined);
+		});
+
+		it('keeps no elicitation for a non-empty declaration that names no mode Harper knows', () => {
+			assert.equal(pickClientCapabilities({ elicitation: { other: {} } }), undefined);
+			assert.deepEqual(pickClientCapabilities({ elicitation: { other: {}, url: {} } }), { elicitation: { url: {} } });
+		});
+
+		it('returns nothing for capabilities that are not an object or declare nothing Harper gates on', () => {
 			assert.equal(pickClientCapabilities(undefined), undefined);
 			assert.equal(pickClientCapabilities([{ elicitation: {} }]), undefined);
 			assert.equal(pickClientCapabilities({ pad: 'x'.repeat(1000) }), undefined);

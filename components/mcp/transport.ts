@@ -1116,6 +1116,11 @@ async function handleDelete(request: NormRequest): Promise<NormResponse> {
 	if (session.user !== request.user) {
 		return { status: 403, headers: {} };
 	}
+	const protocolCheck = validateProtocolHeader(request.headers[PROTOCOL_HEADER], session.protocolVersion);
+	if (protocolCheck.ok !== true) {
+		const fail = protocolCheck as { ok: false; reason: string };
+		return { status: 400, headers: {}, jsonBody: { error: { message: fail.reason } } };
+	}
 	// Explicit teardown: stop live subscriptions and reject any pending server→client
 	// requests for this session (the GET 'close' covers subscriptions on disconnect,
 	// but a DELETE may arrive with no open GET stream, and server-requests aren't
