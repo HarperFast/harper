@@ -210,6 +210,31 @@ describe('the rejection schedule and its status entry', () => {
 		assert.strictEqual(delays.at(-1), 30_000);
 	});
 
+	it('a new episode long after a timed acceptance starts the rejection schedule over', () => {
+		const { connection, delays, advance } = rejectedConnection();
+		rejected(connection);
+		advance(PERSISTENCE_MS);
+		rejected(connection);
+		rejected(connection);
+		connection.clearAuthRejection('open');
+		advance(AUTH_RETRY_MAX_MS + 1);
+		rejected(connection);
+		advance(PERSISTENCE_MS);
+		rejected(connection);
+		assert.strictEqual(delays.at(-1), 30_000);
+	});
+
+	it('an unreported rejection that progress cleared is not revived, so a later one gets its 30 s grace', () => {
+		const { connection, delays, advance } = rejectedConnection();
+		rejected(connection);
+		connection.onDurableProgress(1000);
+		advance(60_000);
+		rejected(connection);
+		assert.strictEqual(connection.authRejection.count, 1);
+		assert.deepStrictEqual(delays, [500, 500]);
+		assert.strictEqual(componentStatusRegistry.getStatus(KEY), undefined);
+	});
+
 	it('a transient close while a rejection persists keeps the rejection schedule without counting', () => {
 		const { connection, delays, advance } = rejectedConnection();
 		rejected(connection);
@@ -235,7 +260,6 @@ describe('the rejection schedule and its status entry', () => {
 		rejected(connection);
 		advance(PERSISTENCE_MS);
 		rejected(connection);
-		// a rejection right after the acceptance revives the reported episode: persistent at once, on the reset schedule
 		assert.deepStrictEqual(delays, [500, 30_000, 500, 30_000, 59_999]);
 	});
 
@@ -367,10 +391,12 @@ describe('NodeReplicationConnection against a real peer', () => {
 		subscriptionManager.connectedToNode = () => {};
 	});
 	after(() => {
-		subscriptionManager.disconnectedFromNode = originalDisconnectedFromNode;
-		subscriptionManager.connectedToNode = originalConnectedToNode;
+		if (originalDisconnectedFromNode) {
+			subscriptionManager.disconnectedFromNode = originalDisconnectedFromNode;
+			subscriptionManager.connectedToNode = originalConnectedToNode;
+		}
 		for (const socket of sockets) socket.terminate();
-		server.close();
+		server?.close();
 	});
 	beforeEach(() => {
 		componentStatusRegistry.reset();

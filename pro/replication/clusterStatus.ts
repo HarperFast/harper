@@ -112,12 +112,21 @@ export async function clusterStatus() {
 	response.sharding = residencyStatus();
 	return response;
 }
-// the mirror can lag the shared-memory truth, so a reason explains only the close whose code it matches
+// the mirror can lag the shared-memory truth, so a reason explains only the close whose code it matches; a link that
+// never opened has no shared status to stamp, and then the mirror is the only record
 export function describeLastConnectionError(
 	truth: ConnectionTruth,
-	lastClose?: { code: number; reason?: string }
+	lastClose?: { code: number; reason?: string; at?: number }
 ): { code: number; time?: string; reason?: string } | undefined {
-	if (truth.errorCode == null) return;
+	if (truth.errorCode == null) {
+		if (!lastClose) return;
+		const error: { code: number; time?: string; reason?: string } = {
+			code: lastClose.code,
+			time: asDate(lastClose.at),
+		};
+		if (lastClose.reason) error.reason = redactUrlCredentials(lastClose.reason);
+		return error;
+	}
 	const error: { code: number; time?: string; reason?: string } = {
 		code: truth.errorCode,
 		time: asDate(truth.errorTime),

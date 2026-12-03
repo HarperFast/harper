@@ -6,9 +6,21 @@ const truth = (errorCode, errorTime = NOW) => ({ connected: false, state: 0, las
 
 describe('describeLastConnectionError', () => {
 	it('reports nothing for a link that never recorded an error', () => {
-		assert.strictEqual(
-			describeLastConnectionError(truth(undefined, 0), { code: 1008, reason: 'Unauthorized' }),
-			undefined
+		assert.strictEqual(describeLastConnectionError(truth(undefined, 0), undefined), undefined);
+	});
+
+	it('falls back to the mirror for a link that never opened, so the shared status was never stamped', () => {
+		assert.deepStrictEqual(
+			describeLastConnectionError(truth(undefined, 0), {
+				code: 1006,
+				reason: 'the certificate provided by wss://peer was refused (CERT_HAS_EXPIRED)',
+				at: NOW,
+			}),
+			{
+				code: 1006,
+				time: new Date(NOW).toUTCString(),
+				reason: 'the certificate provided by wss://peer was refused (CERT_HAS_EXPIRED)',
+			}
 		);
 	});
 

@@ -5069,7 +5069,6 @@ export async function createWebSocket(
 
 const INITIAL_RETRY_TIME = 500;
 const MAX_RETRY_TIME = 30_000;
-// A rejection that outlasts the transient schedule rarely clears on its own, so it is paced far slower and reported.
 const AUTH_REJECTION_PERSISTENCE_MS = 30_000;
 const AUTH_RETRY_INITIAL_MS = 30_000;
 export const AUTH_RETRY_MAX_MS = 600_000;
@@ -5138,7 +5137,6 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 	acceptanceDelayMs = AUTH_REJECTION_PERSISTENCE_MS + SEND_AUTH_REPROBE_BUDGET_MS;
 	closeRejected = false;
 	clearedRejection?: AuthRejection;
-	// set when a session merely stayed open: the escalated schedule waits for durable progress to reset it
 	authBackoffEscalated = false;
 	now = Date.now;
 	creditedDurableSequence = 0;
@@ -5508,6 +5506,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 	}
 	noteAuthRejection(code: number, reason: string) {
 		const previous = this.authRejection ?? this.revivedRejection();
+		if (!previous) this.resetAuthBackoff();
 		this.authRejection = {
 			key: previous?.key ?? this.authStatusKey(),
 			code,
@@ -5537,7 +5536,8 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 		const rejection = this.authRejection;
 		if (!rejection) return;
 		this.authRejection = undefined;
-		this.clearedRejection = { ...rejection, clearedAt: this.now() };
+		// an unreported episode that real progress cleared was formation noise, not a refusal worth resuming
+		this.clearedRejection = rejection.reported || how === 'open' ? { ...rejection, clearedAt: this.now() } : undefined;
 		if (how === 'open') this.authBackoffEscalated = true;
 		else this.resetAuthBackoff();
 		if (!rejection.reported) return;
