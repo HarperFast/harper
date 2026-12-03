@@ -1248,7 +1248,7 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			assert.deepStrictEqual(stagingLeft(fixture.name), []);
 		});
 
-		it('refuses resume=true at submission while an LMDB file sits beside the database, and finishes once it is moved', async function () {
+		it('refuses resume=true while an LMDB file sits beside the database, running or stopped, and finishes once it is moved', async function () {
 			const fixture = await seededDatabase();
 			await interruptAfterEnginePart(fixture);
 			const before = readFileSync(restoreReceiptPath(fixture.dir));
@@ -1257,7 +1257,8 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			writeFileSync(lmdb, 'an LMDB environment');
 			try {
 				const request = { ...SU, operation: 'restore_backup', database: fixture.name, resume: true };
-				for (const resume of [validateRestoreBackup, restoreBackup]) {
+				const stopped = () => resumeArchiveRestoreOffline(fixture.name);
+				for (const resume of [validateRestoreBackup, restoreBackup, stopped]) {
 					await assert.rejects(resume(request), { statusCode: 409, message: /an LMDB database already exists/ });
 				}
 				assert.deepStrictEqual(readFileSync(restoreReceiptPath(fixture.dir)), before);
