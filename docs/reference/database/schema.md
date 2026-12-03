@@ -575,11 +575,11 @@ type Product @table @export {
 - `reason` - Optional. Why the field is deprecated and what to use instead.
 - `sunset` - Optional. The date after which the field may be removed, as an ISO 8601 date such as `2027-06-01`.
 
-An argument given as `null` is the same as leaving it out. Harper's `schema.graphql` declares the `sunset` argument, so editors that validate against it accept it.
+An argument given as `null` is the same as leaving it out, and a `@deprecated` with no `reason` stores none: Harper does not fill in the specification's default text. Harper's `schema.graphql` declares the `sunset` argument, so editors that validate against it accept it.
 
-The field reads, writes, and indexes as before. The declaration is kept on the attribute as `deprecated: { reason, sunset }` in `Table.attributes`, and survives restarts. A table's own fields also carry it in [`Table.properties`](../resources/resource-api.md#static-properties-recordstring-jsonschemafragment), as `deprecated: true` with `deprecationReason` and `sunset`. The [OpenAPI document](#openapi-specification) and MCP tool schemas mark the property `deprecated: true` and append the reason and sunset to its description; the OpenAPI document also marks the field's query parameter `deprecated`.
+The field reads, writes, and indexes as before. The declaration is kept on the attribute as `deprecated: { reason, sunset }` in `Table.attributes`, and survives restarts. A node that has the table only from a cluster peer's definition keeps the deprecation it first received; a later change reaches it when that node loads the schema itself, as with a field's description. A table's own fields also carry it in [`Table.properties`](../resources/resource-api.md#static-properties-recordstring-jsonschemafragment), as `deprecated: true` with `deprecationReason` and `sunset`. The [OpenAPI document](#openapi-specification) and MCP tool schemas mark the property `deprecated: true` and append the reason and sunset to its description; the OpenAPI document also marks the field's query parameter `deprecated`.
 
-A schema fails to load if `@deprecated` appears twice on a field, has an argument other than `reason` and `sunset`, has an argument that is neither a string nor `null`, or has a `sunset` that is not a valid date. On the primary key, which clients must keep sending, `@deprecated` is ignored with a warning.
+A `sunset` that is not a valid date fails the schema load. Other mistakes are logged as warnings with the field and its location, and the rest of the declaration applies: an argument other than `reason` and `sunset` is ignored, as is a `reason` that is not a string, and a repeated argument or directive keeps the first. On the primary key, which clients must keep sending, `@deprecated` is ignored with a warning.
 
 ## Relationships
 

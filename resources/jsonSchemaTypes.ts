@@ -341,18 +341,13 @@ function fragmentToAttribute(
 }
 
 function fragmentDeprecation(name: string, fragment: JsonSchemaFragment): AttributeDeprecation | undefined {
-	const { deprecated, deprecationReason, sunset } = fragment;
-	if (deprecated !== undefined && typeof deprecated !== 'boolean')
-		throw new TypeError(`Schema property "${name}.deprecated" must be a boolean`);
+	// only an explicit declaration is validated: these keys meant nothing before deprecation was kept
+	if (fragment.deprecated !== true) return undefined;
+	const { deprecationReason, sunset } = fragment;
 	if (deprecationReason !== undefined && typeof deprecationReason !== 'string')
 		throw new TypeError(`Schema property "${name}.deprecationReason" must be a string`);
 	if (sunset !== undefined && !isSunsetDate(sunset))
 		throw new TypeError(`Schema property "${name}.sunset" must be an ISO 8601 date (YYYY-MM-DD)`);
-	if (!deprecated) {
-		if (deprecationReason !== undefined || sunset !== undefined)
-			throw new TypeError(`Schema property "${name}" declares a deprecation reason or sunset without deprecated: true`);
-		return undefined;
-	}
 	const deprecation: AttributeDeprecation = {};
 	if (deprecationReason !== undefined) deprecation.reason = deprecationReason;
 	if (sunset !== undefined) deprecation.sunset = sunset;

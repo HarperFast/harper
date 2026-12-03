@@ -152,31 +152,47 @@ function parseDecideDirective(directive: DirectiveNode, property: any): DecideCo
 	return config;
 }
 
-function parseDeprecatedDirective(directive: DirectiveNode, fieldName: string): AttributeDeprecation {
-	const target = `@deprecated on "${fieldName}"`;
-	const args: { reason?: string; sunset?: string } = {};
+/**
+ * Spec-shaped mistakes (an unknown argument, a repeat, a non-string reason) loaded before Harper kept this
+ * directive, so they warn and are ignored; a malformed `sunset`, Harper's own argument, fails the load.
+ */
+function parseDeprecatedDirective(
+	directive: DirectiveNode,
+	target: string,
+	where: string,
+	warn: (message: string) => void
+): AttributeDeprecation {
+	let reason: string | undefined;
+	let sunset: string | undefined;
 	const seen = new Set<string>();
 	for (const arg of directive.arguments || []) {
 		const name = arg.name.value;
-		if (name !== 'reason' && name !== 'sunset')
-			throw new ClientError(`${target} has an unknown argument "${name}"`, 400);
-		if (seen.has(name)) throw new ClientError(`${target} declares "${name}" more than once`, 400);
+		if (name !== 'reason' && name !== 'sunset') {
+			warn(`@deprecated on "${target}" ignores its unknown argument "${name}", ${where}`);
+			continue;
+		}
+		if (seen.has(name)) {
+			warn(`@deprecated on "${target}" ignores a repeated "${name}", ${where}`);
+			continue;
+		}
 		seen.add(name);
 		// the spec types `reason` as a nullable String, so an explicit null is a valid declaration of no reason
 		if (arg.value.kind === 'NullValue') continue;
-		if (arg.value.kind !== 'StringValue')
-			throw new ClientError(`@deprecated(${name}: ...) on "${fieldName}" expects a string literal`, 400);
-		args[name] = arg.value.value;
+		if (name === 'sunset') {
+			if (arg.value.kind !== 'StringValue' || !isSunsetDate(arg.value.value))
+				throw new ClientError(
+					`@deprecated(sunset: ...) on "${target}" expects an ISO 8601 date such as "2027-06-01", ${where}`,
+					400
+				);
+			sunset = arg.value.value;
+		} else if (arg.value.kind !== 'StringValue') {
+			warn(`@deprecated on "${target}" ignores a reason that is not a string, ${where}`);
+		} else reason = arg.value.value;
 	}
-	if (args.sunset !== undefined && !isSunsetDate(args.sunset))
-		throw new ClientError(
-			`@deprecated(sunset: ...) on "${fieldName}" expects an ISO 8601 date such as "2027-06-01"`,
-			400
-		);
 	// built in a fixed key order: the catalog compares rows by JSON, so reordered arguments are no change
 	const deprecation: AttributeDeprecation = {};
-	if (args.reason !== undefined) deprecation.reason = args.reason;
-	if (args.sunset !== undefined) deprecation.sunset = args.sunset;
+	if (reason !== undefined) deprecation.reason = reason;
+	if (sunset !== undefined) deprecation.sunset = sunset;
 	return deprecation;
 }
 
@@ -500,20 +516,28 @@ async function processGraphQLSchema(
 								}
 							}
 						} else if (directiveName === 'deprecated') {
+							const where = `at ${describeLocation(directive.loc)} in ${filePath}`;
 							if (property.deprecated)
-								throw new ClientError(`@deprecated is declared more than once on "${property.name}"`, 400);
-							property.deprecated = parseDeprecatedDirective(directive, property.name);
+								logger.warn?.(
+									`@deprecated is declared more than once on "${typeName}.${property.name}"; the first applies, ${where}`
+								);
+							else
+								property.deprecated = parseDeprecatedDirective(
+									directive,
+									`${typeName}.${property.name}`,
+									where,
+									(message) => logger.warn?.(message)
+								);
 						} else if (!recognizedDirectives.has(directiveName)) {
 							logger.warn?.(
 								`@${directiveName} is an unknown field directive, at ${describeLocation(directive.loc)} in ${filePath}`
 							);
 						}
 					}
-					// A client cannot stop sending the key it addresses records by; this is valid GraphQL, so it
-					// warns rather than failing the load.
+					// a client cannot stop sending the key it addresses records by
 					if (property.deprecated && property.isPrimaryKey) {
 						logger.warn?.(
-							`@deprecated is ignored on the primary key "${property.name}", at ${describeLocation(field.loc)} in ${filePath}`
+							`@deprecated is ignored on the primary key "${typeName}.${property.name}", at ${describeLocation(field.loc)} in ${filePath}`
 						);
 						delete property.deprecated;
 					}

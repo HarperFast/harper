@@ -96,10 +96,44 @@ describe('graphqlSchema load diagnostics (#1917)', () => {
 
 		it('warns for @deprecated on a primary key and leaves the key undeprecated', async () => {
 			await loadGQLSchema('type DeprecatedKey @table {\n\tid: ID @deprecated @primaryKey\n}');
-			const warned = warnings.find((line) => line.includes('@deprecated is ignored on the primary key "id"'));
+			const warned = warnings.find((line) =>
+				line.includes('@deprecated is ignored on the primary key "DeprecatedKey.id"')
+			);
 			assert.ok(warned, `expected a primary-key warning, got: ${JSON.stringify(warnings)}`);
 			assert.match(warned, /line 2, column 2/);
 			assert.strictEqual(tables.DeprecatedKey.attributes.find((a) => a.name === 'id').deprecated, undefined);
+		});
+
+		it('warns for a malformed @deprecated and keeps what is well formed', async () => {
+			await loadGQLSchema(
+				[
+					'type LooseDeprecation @table {',
+					'\tid: ID @primaryKey',
+					'\tunknownArg: String @deprecated(since: "5.4", reason: "moved")',
+					'\tnumericReason: String @deprecated(reason: 5)',
+					'\trepeatedArg: String @deprecated(reason: "first", reason: "second")',
+					'\trepeatedDirective: String @deprecated(reason: "one") @deprecated(reason: "two")',
+					'}',
+				].join('\n')
+			);
+			const deprecationOf = (name) => tables.LooseDeprecation.attributes.find((a) => a.name === name).deprecated;
+			assert.deepStrictEqual(deprecationOf('unknownArg'), { reason: 'moved' });
+			assert.deepStrictEqual(deprecationOf('numericReason'), {});
+			assert.deepStrictEqual(deprecationOf('repeatedArg'), { reason: 'first' });
+			assert.deepStrictEqual(deprecationOf('repeatedDirective'), { reason: 'one' });
+			for (const [field, pattern] of [
+				['unknownArg', /ignores its unknown argument "since", at line 3, column/],
+				['numericReason', /ignores a reason that is not a string, at line 4, column/],
+				['repeatedArg', /ignores a repeated "reason", at line 5, column/],
+				[
+					'repeatedDirective',
+					/declared more than once on "LooseDeprecation\.repeatedDirective"; the first applies, at line 6/,
+				],
+			])
+				assert.ok(
+					warnings.some((line) => line.includes(`"LooseDeprecation.${field}"`) && pattern.test(line)),
+					`expected a warning for ${field}, got: ${JSON.stringify(warnings)}`
+				);
 		});
 
 		it('does not warn for a directive the schema declares itself', async () => {

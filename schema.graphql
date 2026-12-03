@@ -329,7 +329,7 @@ directive @deprecated(
 	"""
 	Why the field is deprecated and what to use instead.
 	"""
-	reason: String = "No longer supported"
+	reason: String
 	"""
 	The ISO 8601 date (YYYY-MM-DD) after which the field may be removed.
 	"""

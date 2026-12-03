@@ -383,13 +383,10 @@ describe('GraphQL parser — metadata capture (#1095)', () => {
 			);
 		});
 
-		it('rejects a malformed declaration', async () => {
+		it('rejects a sunset that is not a date, naming the field and its location', async () => {
 			const declare = (field) => loadGQLSchema(`type BadDeprecation @table { id: ID @primaryKey ${field} }`);
 			for (const [field, message] of [
-				['name: String @deprecated(since: "5.4")', /unknown argument "since"/],
-				['name: String @deprecated(reason: 5)', /expects a string literal/],
-				['name: String @deprecated(reason: "a", reason: "b")', /declares "reason" more than once/],
-				['name: String @deprecated @deprecated', /declared more than once on "name"/],
+				['name: String @deprecated(sunset: 20270601)', /ISO 8601 date/],
 				['name: String @deprecated(sunset: "next year")', /ISO 8601 date/],
 				['name: String @deprecated(sunset: "2027-02-30")', /ISO 8601 date/],
 				['name: String @deprecated(sunset: "2027/06/01")', /ISO 8601 date/],
@@ -397,7 +394,15 @@ describe('GraphQL parser — metadata capture (#1095)', () => {
 				['name: String @deprecated(sunset: "2027-06-01T12:00:00Z")', /ISO 8601 date/],
 				['name: String @deprecated(sunset: "2027-13-01")', /ISO 8601 date/],
 			])
-				await assert.rejects(declare(field), (error) => error.statusCode === 400 && message.test(error.message), field);
+				await assert.rejects(
+					declare(field),
+					(error) =>
+						error.statusCode === 400 &&
+						message.test(error.message) &&
+						error.message.includes('"BadDeprecation.name"') &&
+						/at line 1, column \d+/.test(error.message),
+					field
+				);
 		});
 
 		it('accepts only a calendar date as a sunset', () => {
@@ -427,12 +432,13 @@ describe('GraphQL parser — metadata capture (#1095)', () => {
 				'nor when it arrives as an attribute'
 			);
 			for (const [fragment, message] of [
-				[{ deprecated: 'yes' }, /"bad\.deprecated" must be a boolean/],
 				[{ deprecated: true, deprecationReason: 5 }, /"bad\.deprecationReason" must be a string/],
 				[{ deprecated: true, sunset: 'soon' }, /"bad\.sunset" must be an ISO 8601 date/],
-				[{ sunset: '2027-06-01' }, /without deprecated: true/],
 			])
 				assert.throws(() => projectPropertiesToAttributes({ bad: fragment }), message);
+			// without an explicit deprecated: true these keys meant nothing before, and still mean nothing
+			for (const fragment of [{ deprecated: 'yes' }, { sunset: 'campaign-A' }, { deprecationReason: 5 }])
+				assert.strictEqual(projectPropertiesToAttributes({ live: fragment })[0].deprecated, undefined);
 		});
 	});
 });
