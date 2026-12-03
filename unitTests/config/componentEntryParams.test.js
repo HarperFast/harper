@@ -10,7 +10,7 @@ const testUtils = require('../testUtils.js');
 testUtils.preTestPrep();
 
 const { createConfigFile, flattenConfig, initConfig, setConfiguration } = require('#src/config/configUtils');
-const { preserveRootConfig, readRootConfig } = require('../rootConfigFixture.js');
+const { preserveRootConfig, readRootConfig, setRootConfigEntry } = require('../rootConfigFixture.js');
 
 const EXPORTER_PACKAGE = 'git+https://github.com/HarperFast/prometheus-exporter.git#semver:v1.2.0';
 
@@ -56,6 +56,18 @@ describe('<component>_package / <component>_port config params', () => {
 			assert.strictEqual(written.My, undefined);
 		});
 
+		it("nests a component's network port under the component", () => {
+			const written = writeFlattened({
+				'my-app': { package: 'my-app', network: { port: 9000 } },
+				'my_app': { package: 'my-app', network: { port: 9001 } },
+			});
+
+			assert.deepStrictEqual(written['my-app'], { package: 'my-app', network: { port: 9000 } });
+			assert.deepStrictEqual(written.my_app, { package: 'my-app', network: { port: 9001 } });
+			assert.strictEqual(written['my-app_network'], undefined);
+			assert.strictEqual(written.my_app_network, undefined);
+		});
+
 		it('still nests registered params that end in _port', () => {
 			const written = writeFlattened({ http: { port: 9931 }, operationsApi: { network: { port: 9935 } } });
 
@@ -80,15 +92,23 @@ describe('<component>_package / <component>_port config params', () => {
 			assert.strictEqual(config.prometheus, undefined, 'no section named after the first segment');
 		});
 
-		// The reserved-name check judges the whole name, so the write must not land in the reserved section.
-		it('writes an underscore name that starts with a reserved name as its own root entry', async () => {
-			const studioBefore = readRootConfig().studio;
-
-			await setConfiguration({ operation: 'set_configuration', studio_foo_package: 'foo' });
+		it("nests a port under a component's existing entry", async () => {
+			await setConfiguration({ operation: 'set_configuration', my_app_package: 'my-app' });
+			await setConfiguration({ operation: 'set_configuration', my_app_network_port: 9002 });
 
 			const config = readRootConfig();
-			assert.deepStrictEqual(config.studio_foo, { package: 'foo' });
-			assert.deepStrictEqual(config.studio, studioBefore, 'the reserved studio section is unchanged');
+			assert.deepStrictEqual(config.my_app, { package: 'my-app', network: { port: 9002 } });
+			assert.strictEqual(config.my_app_network, undefined);
+		});
+
+		it('writes an underscore name that starts with a reserved name as its own root entry', async () => {
+			setRootConfigEntry('studio', { navigation: [] });
+
+			await setConfiguration({ operation: 'set_configuration', studio_foo_package: 'foo', studio_foo_port: 9003 });
+
+			const config = readRootConfig();
+			assert.deepStrictEqual(config.studio_foo, { package: 'foo', port: 9003 });
+			assert.deepStrictEqual(config.studio, { navigation: [] }, 'the reserved studio section is unchanged');
 		});
 	});
 });

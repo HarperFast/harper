@@ -574,7 +574,7 @@ function composeInstallConfig(
 		}
 
 		if (configParam !== undefined) {
-			const splitParam = configParamPath(configParam);
+			const splitParam = configParamPath(configParam, configDoc, args);
 			let value = castConfigValue(configParam, args[arg]);
 			if (configParam === 'rootPath' && value?.endsWith('/')) value = value.slice(0, -1);
 			try {
@@ -1272,12 +1272,25 @@ function isSuffixEscapedParam(arg: string): boolean {
 }
 
 /**
- * A component name may itself contain `_`, so a suffix-escaped component param keeps the name as one segment
- * instead of splitting it into nested sections.
+ * A component name may itself contain `_`, and a component's own keys nest under it (`my-app_network_port`), so a
+ * suffix-escaped param splits after the longest prefix naming a component this write knows: a root entry already in
+ * the document, or one whose `_package` is written alongside. With neither, the whole prefix is the name.
  */
-function configParamPath(configParam: string): string[] {
-	const component = lookupConfigParam(configParam) === undefined ? suffixEscapedComponentName(configParam) : undefined;
-	return component === undefined ? configParam.split('_') : [component, configParam.slice(component.length + 1)];
+function configParamPath(configParam: string, configDoc: _YAML.Document, args?: object): string[] {
+	const name = lookupConfigParam(configParam) === undefined ? suffixEscapedComponentName(configParam) : undefined;
+	if (name === undefined) return configParam.split('_');
+	const leaf = configParam.slice(name.length + 1);
+	const isKnownComponent = (component: string) =>
+		!isReservedComponentName(component) &&
+		(configDoc.has(component) ||
+			configParam === `${component}_package` ||
+			(args !== undefined && Object.hasOwn(args, `${component}_package`)));
+	const segments = name.split('_');
+	for (let length = segments.length; length > 0; length--) {
+		const component = segments.slice(0, length).join('_');
+		if (isKnownComponent(component)) return [component, ...segments.slice(length), leaf];
+	}
+	return [name, leaf];
 }
 
 // Written only by set_configuration, as whole values: kept out of CONFIG_PARAM_MAP so a bare env var or CLI arg of
@@ -1397,7 +1410,7 @@ export function updateConfigValue(
 			}
 		}
 
-		const splitParam = configParamPath(configParam);
+		const splitParam = configParamPath(configParam, configDoc);
 		const newValue = castConfigValue(configParam, value);
 		clearScalarAncestors(configDoc, splitParam);
 		configDoc.setIn([...splitParam], newValue);
@@ -1437,7 +1450,7 @@ export function updateConfigValue(
 			}
 
 			if (configParam !== undefined) {
-				let splitParam = configParamPath(configParam);
+				let splitParam = configParamPath(configParam, configDoc, parsedArgs);
 				const legacyParam = hdbTerms.LEGACY_CONFIG_PARAMS[arg.toUpperCase()];
 				if (legacyParam && legacyParam.startsWith('customFunctions') && configDoc.hasIn(legacyParam.split('_'))) {
 					configParam = legacyParam;
