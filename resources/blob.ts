@@ -2942,19 +2942,19 @@ function findHighestBlobFileIdAtDepth(dirPath: string, depth: number, prefixId: 
 		}
 		return baseId + highest;
 	}
-	let highest = -1;
-	let highestEntries: string[] = [];
+	const candidates: { name: string; value: number }[] = [];
 	for (const name of entries) {
 		if (!HEX_DIR_RE.test(name)) continue;
-		const n = parseInt(name, 16);
-		if (n < highest) continue;
-		if (!isDirectoryPath(join(dirPath, name))) continue;
-		if (n > highest) {
-			highest = n;
-			highestEntries = [name];
-		} else {
-			highestEntries.push(name);
-		}
+		candidates.push({ name, value: parseInt(name, 16) });
+	}
+	candidates.sort((a, b) => b.value - a.value);
+	let highest = -1;
+	const highestEntries: string[] = [];
+	for (const candidate of candidates) {
+		if (highest !== -1 && candidate.value < highest) break;
+		if (!isDirectoryPath(join(dirPath, candidate.name))) continue;
+		highest = candidate.value;
+		highestEntries.push(candidate.name);
 	}
 	if (highest === -1) {
 		return depth === 0 ? 0 : baseId * 0x1000;
