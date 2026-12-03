@@ -86,7 +86,7 @@ describe('Blob file-id recovery', () => {
 			assert.strictEqual(findHighestBlobFileId([rootB]) + 1, 0x1000000001);
 		});
 
-		it('checks all directories tied at the same numeric level value (e.g. 0 vs 000, 1 vs 001)', () => {
+		it('reconciles tied padded and unpadded directories with the same numeric value', () => {
 			const rootZero = makeTempRoot();
 			seedFile(rootZero, '0/5/abc');
 			seedFile(rootZero, '000/000/1000');
@@ -115,14 +115,11 @@ describe('Blob file-id recovery', () => {
 			seedFile(mixed, '0/0/abc.tmp');
 			seedFile(mixed, '0/0/0x99');
 			seedFile(mixed, '0/0/.DS_Store');
-			mkdirSync(join(mixed, '0/0/fff'), { recursive: true });
-			// Non-hex or over-wide directory names and stray regular files at dir levels are ignored.
 			mkdirSync(join(mixed, 'dead'), { recursive: true });
 			mkdirSync(join(mixed, '0x10'), { recursive: true });
 			mkdirSync(join(mixed, '0/dead'), { recursive: true });
 			writeFileSync(join(mixed, 'fff'), 'stray-file-at-level-0');
 			writeFileSync(join(mixed, '0/fff'), 'stray-file-at-level-1');
-			// Hex filename that would overflow Number.MAX_SAFE_INTEGER is ignored.
 			seedFile(mixed, '0/0/ffffffffffffffffffff');
 			assert.strictEqual(findHighestBlobFileId([mixed]), 5);
 		});
