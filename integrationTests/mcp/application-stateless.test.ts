@@ -223,7 +223,11 @@ suite('MCP application profile: stateless across two nodes (#4346)', (ctx) => {
 			strictEqual(card.description, SERVER_CARD.description);
 			ok(card.version, 'a version');
 			deepStrictEqual(card.remotes, [
-				{ type: 'streamable-http', url: urls[0], supportedProtocolVersions: [PROTOCOL_VERSION, '2025-03-26'] },
+				{
+					type: 'streamable-http',
+					url: urls[0],
+					supportedProtocolVersions: ['2025-11-25', PROTOCOL_VERSION, '2025-03-26'],
+				},
 			]);
 
 			const revalidated = await fetch(`${urls[0]}/server-card`, {

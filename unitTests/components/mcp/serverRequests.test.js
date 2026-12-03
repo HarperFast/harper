@@ -103,7 +103,6 @@ describe('mcp/serverRequests', () => {
 	});
 
 	describe('2025-11-25 sub-capability gates (harper#5188)', () => {
-		/** Send one request; resolve to the delivered frame, or to the rejection's `{ code, message }`. */
 		async function attempt(method, params, clientCapabilities) {
 			let frame;
 			const sent = sendServerRequest({
@@ -205,6 +204,10 @@ describe('mcp/serverRequests', () => {
 			});
 			const viaToJSON = { message: 'x', toJSON: () => ({ mode: 'url', message: 'x' }) };
 			assert.equal((await attempt('elicitation/create', viaToJSON, { elicitation: {} })).code, -32602);
+			const byKey = { toJSON: (key) => (key === 'params' ? { mode: 'url', message: 'x' } : { message: 'x' }) };
+			assert.deepEqual(await attempt('elicitation/create', byKey, { elicitation: { url: {} } }), {
+				delivered: { mode: 'url', message: 'x' },
+			});
 		});
 
 		it('rejects params that cannot be sent as JSON, leaving nothing pending', async () => {
