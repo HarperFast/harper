@@ -187,6 +187,10 @@ describe('componentSecrets', () => {
 		// harper#5162
 		async function reportFromWorker(env) {
 			let worker;
+			// Safe mode: a spawn outside it resolves `threads.preload` once for the whole process, so
+			// preloadSafeMode.test.js, later in the same run, would get this run's empty list.
+			const safeMode = process.env.HARPER_SAFE_MODE;
+			process.env.HARPER_SAFE_MODE = '1';
 			try {
 				return await new Promise((resolve, reject) => {
 					worker = startWorker(path.join(__dirname, 'fixtures', 'reportInheritedSecretEnv.cjs'), {
@@ -202,6 +206,8 @@ describe('componentSecrets', () => {
 					});
 				});
 			} finally {
+				if (safeMode === undefined) delete process.env.HARPER_SAFE_MODE;
+				else process.env.HARPER_SAFE_MODE = safeMode;
 				if (worker) {
 					worker.wasShutdown = true;
 					await worker.terminate();
