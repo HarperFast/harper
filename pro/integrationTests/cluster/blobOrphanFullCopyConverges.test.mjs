@@ -6,7 +6,7 @@
  */
 
 import { suite, test, before, after } from 'node:test';
-import { ok, equal } from 'node:assert/strict';
+import { ok, equal, deepEqual } from 'node:assert/strict';
 import { existsSync, readdirSync, rmSync, mkdtempSync, writeFileSync, cpSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -190,20 +190,26 @@ suite('Blob orphan × full-copy convergence (#403/#405/#429, harper#1472)', { ti
 		// must precede the restarting deploy below, which would clear an unfinalized copy.
 		const copyLog = async () => {
 			const lines = (await readLog(nodeB)).split('\n');
+			const completes = (database) =>
+				lines.filter((line) => line.includes(`bulk copy complete from ${nodeA.hostname} (db: "${database}")`)).length;
 			return {
-				completes: lines.filter((line) => line.includes('bulk copy complete from')).length,
+				system: completes('system'),
+				data: completes('data'),
 				watchdogFires: lines.filter((line) => line.includes('Copy-finalization watchdog')),
 			};
 		};
-		await waitForCondition(async () => (await copyLog()).completes >= 2, {
-			timeoutMs: 30_000,
-			description: 'B to receive COPY_COMPLETE for the system and data databases',
-		});
+		await waitForCondition(
+			async () => {
+				const { system, data } = await copyLog();
+				return system >= 1 && data >= 1;
+			},
+			{ timeoutMs: 30_000, description: 'B to receive COPY_COMPLETE for the system and data databases' }
+		);
 		// A re-run copy is the only way the finalize threshold escalates past this wait, so it must fail.
 		await delay(COPY_FINALIZE_FIRE_BOUND_MS + 2000);
-		const { completes, watchdogFires } = await copyLog();
+		const { system, data, watchdogFires } = await copyLog();
 		equal(watchdogFires.length, 0, `B's copy did not finalize:\n${watchdogFires.join('\n')}`);
-		equal(completes, 2, 'B re-ran a copy after COPY_COMPLETE');
+		deepEqual({ system, data }, { system: 1, data: 1 }, 'B re-ran a copy after COPY_COMPLETE');
 
 		await waitForOperationPath(nodeA, nodeB.hostname);
 		const probe = mkdtempSync(join(tmpdir(), 'post-copy-probe-'));
