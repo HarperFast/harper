@@ -26,7 +26,7 @@ import { encryptEnvelope, parseEnvelopeFields } from '../utility/secretEnvelope.
 import { ENV_ENCRYPTED_PREFIX } from '../utility/envFile.ts';
 import { type ResolvedGitCredential } from './gitCredentialServer.ts';
 import { componentNameMatches, deriveGitSecretName, deriveRegistrySecretName } from '../utility/componentNames.ts';
-import { operationsAllowlistGrants } from '../utility/operationPermissions.ts';
+import { operationsAllowlistGrants, tokenScopeAdmits } from '../utility/operationPermissions.ts';
 import { reservedEnvNameReader } from '../utility/reservedEnvNames.ts';
 
 const { HTTP_STATUS_CODES } = hdbErrors;
@@ -46,14 +46,34 @@ function requireSuperUser(req: any): void {
 }
 
 /**
- * A super_user, or a role whose `operations` allowlist names `operation`. Checked here as well as by verifyPerms
- * because a deploy reaches setSecret without it, under the deploying role: a role that may deploy but not write
- * secrets must not store one that way.
+ * What verifyPerms admits for `operation`: a super_user or a role whose `operations` allowlist names it, either one
+ * narrowed by its own allowlist and its token's scope. Checked here too because a deploy reaches setSecret without
+ * verifyPerms, under the deploying role: a role or token that may deploy but not write secrets must not store one.
  */
 function requireSecretWriter(req: any, operation: string): void {
-	if (isSuperUser(req) || operationsAllowlistGrants(req?.hdb_user, operation)) return;
+	const user = req?.hdb_user;
+	if (!tokenScopeAdmits(user, operation)) {
+		throw new ClientError(
+			`Operation '${operation}' is not in this token's operation scope`,
+			HTTP_STATUS_CODES.FORBIDDEN
+		);
+	}
+	const listed = user?.role?.permission?.operations != null;
+	if (listed ? operationsAllowlistGrants(user, operation) : isSuperUser(req)) return;
 	throw new ClientError(
 		`Operation '${operation}' is restricted to super_user roles and roles whose operations list names it`,
+		HTTP_STATUS_CODES.FORBIDDEN
+	);
+}
+
+/** A global secret under a name Harper or a program it runs reads stays the super_user's to set, change or remove. */
+function refuseReservedGlobal(req: any, name: string, global: boolean): void {
+	const reader = global && !isSuperUser(req) ? reservedEnvNameReader(name) : undefined;
+	if (!reader) return;
+	throw new ClientError(
+		`A role that is not super_user cannot set, change or remove processEnv secret '${name}': ${reader} reads ` +
+			`that environment variable. Give a global secret a name your application owns, or use processEnv:false ` +
+			`with grants.`,
 		HTTP_STATUS_CODES.FORBIDDEN
 	);
 }
@@ -218,16 +238,8 @@ export async function setSecret(req: any) {
 					`Set processEnv:false to scope it with grants, or omit grants.`
 			);
 		}
-		// Also when processEnv comes from the stored row: rotating a global secret writes process.env as surely as
-		// creating one does.
-		const reader = processEnv && !isSuperUser(req) ? reservedEnvNameReader(name) : undefined;
-		if (reader) {
-			throw new ClientError(
-				`Secret '${name}' cannot be a processEnv secret for a role that is not super_user: ${reader} reads ` +
-					`that environment variable. Use a name your application owns, or processEnv:false with grants.`,
-				HTTP_STATUS_CODES.FORBIDDEN
-			);
-		}
+		// The stored tier counts as well as the new one: rotating or demoting a global secret changes process.env.
+		refuseReservedGlobal(req, name, processEnv || existing?.processEnv === true);
 		await table.put({
 			name,
 			envelope,
@@ -340,6 +352,7 @@ export async function deleteSecret(req: any) {
 		if (!row) {
 			throw new ClientError(`No secret found with name '${req.name}'`, HTTP_STATUS_CODES.NOT_FOUND);
 		}
+		refuseReservedGlobal(req, req.name, row.processEnv === true);
 		await table.delete(req.name);
 		notifyMutation(terms.OPERATIONS_ENUM.DELETE_SECRET, req.name, req);
 		return { message: `Successfully deleted secret '${req.name}'` };

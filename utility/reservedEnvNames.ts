@@ -21,6 +21,8 @@ const RESERVED_PREFIXES: ReadonlyArray<readonly [prefix: string, reader: string]
 	['ROCKSDB_', 'Harper'],
 	['HNSW_', 'Harper'],
 	['GITHUB_', "Harper's deploy command"],
+	['ACTIONS_', "Harper's deploy command"],
+	['AWS_', 'the AWS SDK'],
 	['NODE_', 'Node.js'],
 	['UV_', 'Node.js'],
 	['OPENSSL_', 'OpenSSL'],
@@ -37,10 +39,10 @@ const RESERVED_PREFIXES: ReadonlyArray<readonly [prefix: string, reader: string]
 	['BASH_FUNC_', 'bash'],
 	['PYTHON', 'Python'],
 	['PERL5', 'Perl'],
+	['LC_', 'the C library'],
 ];
 
 const RESERVED_NAMES = new Map<string, string>([
-	// Harper's own switches, outside the prefixes above and the config keys below.
 	...[
 		'ALLOW_SELF_SIGNED',
 		'COMPONENT_STATUS_TIMEOUT',
@@ -55,10 +57,13 @@ const RESERVED_NAMES = new Map<string, string>([
 		'WATCH_DIR',
 		'CONFIRM_DOWNGRADE',
 		'GENERATE_CERTS',
+		'PROCESS_NAME',
 	].map((name) => [name, 'Harper'] as const),
 	...['PATH', 'HOME', 'TMPDIR', 'TMP', 'TEMP', 'PWD', 'USER', 'USERNAME', 'LOGNAME', 'LNAME', 'SUDO_USER'].map(
 		(name) => [name, 'the operating system'] as const
 	),
+	...['TZ', 'LANG', 'LANGUAGE'].map((name) => [name, 'Node.js'] as const),
+	['DEBUG', 'logging libraries'],
 	...['SHELL', 'ENV', 'BASH_ENV', 'SHELLOPTS', 'BASHOPTS', 'PS4', 'IFS'].map((name) => [name, 'the shell'] as const),
 	...['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY'].map((name) => [name, 'HTTP clients'] as const),
 	...['CC', 'CXX', 'AR', 'LD', 'MAKE', 'MAKEFLAGS', 'PERLLIB'].map((name) => [name, 'native-module builds'] as const),

@@ -1908,7 +1908,7 @@ Creates or updates a secret. Supply exactly one of `value` (plaintext, encrypted
 | `grants`     | string[] | Components allowed to read the secret via the `secrets` accessor (scoped tier). |
 | `metadata`   | object   | Optional free-form label object (not a payload store).                          |
 
-A role that is not `super_user` cannot make or keep a secret `processEnv: true` under a name Harper or the programs it runs read from the environment, such as `PATH`, `NODE_OPTIONS` or a `HARPER_` name; the call fails with `403` ([Delegating secret writes](../security/secrets.md#delegating-secret-writes)).
+A role that is not `super_user` cannot create, rotate, demote or delete a `processEnv: true` secret under a name Harper or the programs it runs read from the environment, such as `PATH`, `NODE_OPTIONS`, or a name starting with `HARPER_` or `AWS_`. The call fails with `403` ([Delegating secret writes](../security/secrets.md#delegating-secret-writes)).
 
 ```json
 {

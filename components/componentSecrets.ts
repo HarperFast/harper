@@ -110,7 +110,6 @@ const INHERITED_ENV_KEYS = 'materializedSecretEnvKeys';
 registerWorkerDataProvider(INHERITED_ENV_KEYS, () => (ownedEnvKeys.size > 0 ? [...ownedEnvKeys] : undefined));
 adoptInheritedEnvKeys(workerData?.[INHERITED_ENV_KEYS]);
 
-/** Own the names a spawner materialized, those still in this thread's environment: later passes update or retract them. */
 export function adoptInheritedEnvKeys(names: unknown): void {
 	if (!Array.isArray(names)) return;
 	for (const name of names) {

@@ -388,6 +388,7 @@ async function applyModels(block: ModelsConfig | null | undefined, isBoot: boole
 
 	const staged = new Map<string, { desiredEntry: DesiredEntry; backend: ModelBackend; extras: CapturedInstall[] }>();
 	const failedKeys = new Set<string>();
+	const withdrawnSlots = new Map<string, InstalledSlot>();
 	for (const desiredEntry of desired) {
 		const { kind, logicalName, entry, entryJson } = desiredEntry;
 		const key = slotKey(kind, logicalName);
@@ -436,7 +437,8 @@ async function applyModels(block: ModelsConfig | null | undefined, isBoot: boole
 		// kept as the last known good build the way a failed rebuild is (harper#4471).
 		const withdrawn = slot ? withdrawnCredential(entry, config, slot) : undefined;
 		if (slot && withdrawn) {
-			retireSlot(key, slot);
+			if (isBoot) retireSlot(key, slot);
+			else withdrawnSlots.set(key, slot);
 			harperLogger.warn(
 				`models.${kind}.${logicalName}: '${withdrawn}' names an environment variable that is no longer set; ` +
 					`removing the backend built with its previous value`
@@ -478,6 +480,7 @@ async function applyModels(block: ModelsConfig | null | undefined, isBoot: boole
 		}
 	}
 
+	for (const [key, slot] of withdrawnSlots) retireSlot(key, slot);
 	for (const { desiredEntry, backend, extras } of staged.values()) {
 		publishEntry(desiredEntry, backend, extras, isBoot);
 	}
@@ -529,7 +532,6 @@ async function applyModels(block: ModelsConfig | null | undefined, isBoot: boole
 	configureCalibration(block?.calibration);
 }
 
-/** Stop serving what the projection installed for `key`, and forget the slot. */
 function retireSlot(key: string, slot: InstalledSlot): void {
 	if (slot.backend) removeIfCurrent(slot.kind, slot.logicalName, slot.backend);
 	for (const extra of slot.extras ?? []) {
