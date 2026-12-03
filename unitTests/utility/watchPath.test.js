@@ -189,6 +189,7 @@ describe('watchPath', () => {
 			'dist',
 			'docs',
 			'integrationTests',
+			'pro',
 			'tmp',
 			'unitTests',
 		]);

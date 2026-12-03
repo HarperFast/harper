@@ -295,6 +295,8 @@ Deletes records by primary key values.
 }
 ```
 
+Each item of `ids` (or its alias `hash_values`) is a primary key value: a string, a number, or, for a composite key, an array of key parts. Any other item, such as `null` or an object, is rejected with a `400` and no record is deleted.
+
 ### `search_by_id`
 
 Returns records matching the given primary key values. Use `"get_attributes": ["*"]` to return all attributes.
@@ -1653,7 +1655,7 @@ With `"replicated": true` the response is `{ "nodes": [...] }`, one entry per no
 
 <VersionBadge version="v5.4.0" />
 
-Three operations manage the identity CI deploys an application's pull-request previews as. [`harper preview setup`](../cli/commands.md#harper-preview-setup) and `harper preview teardown` call them, and [Per-PR previews](/learn/developers/deploying-from-ci#per-pr-previews) covers the whole flow. A public repository also needs an Actions event policy that allows `pull_request_target` for the preview workflow: see [Public repositories: allow `pull_request_target`](../cli/commands.md#public-repositories-allow-pull_request_target).
+Three operations manage the identity CI deploys an application's pull-request previews as. [`harper preview setup`](../cli/commands.md#harper-preview-setup) and `harper preview teardown` call them, and [Per-PR previews](/learn/developers/deploying-from-ci#per-pr-previews) covers the whole flow. A public repository also needs an Actions event policy that allows `pull_request_target` for the preview workflow. `harper preview setup` creates it when you let it; these operations do not: see [Public repositories: allow `pull_request_target`](../cli/commands.md#public-repositories-allow-pull_request_target).
 
 | Operation            | Description                                                                      | Role Required |
 | -------------------- | -------------------------------------------------------------------------------- | ------------- |
@@ -2547,7 +2549,7 @@ Deletes all but the newest `keep_count` managed backups.
 
 ### `restore_backup`
 
-Restores a database in place from a managed backup, as a background [job](#jobs). `backup_id` defaults to the latest backup. Restoring the `system` database requires the server to be stopped. A database a loaded component keeps open can be restored with the server stopped, or, from v5.4.0, with `"on_restart": true`, which restores it at the next startup — see [when can a database be restored?](../backups/overview.md#when-can-a-database-be-restored)
+Restores a database in place from a managed backup, as a background [job](#jobs). `backup_id` defaults to the latest backup. Restoring the `system` database requires the server to be stopped. A database a loaded component keeps open can be restored with the server stopped, or, from v5.5.0, with `"on_restart": true`, which restores it at the next startup — see [when can a database be restored?](../backups/overview.md#when-can-a-database-be-restored)
 
 ```json
 { "operation": "restore_backup", "database": "dev", "backup_id": 1 }
@@ -2578,7 +2580,7 @@ Detailed documentation: [Database Jobs](../database/jobs.md)
 
 Returns job status (`CREATED`, `IN_PROGRESS`, `COMPLETE`, `ERROR`), timing, and result message for the specified job ID. Bulk import/export operations return a job ID on initiation, as does a `deploy_component` with `"restart": "rolling"`, as `restartJobId`. [`restart_service`](#restart_service) also returns one; with `"replicated": true`, its job's `status` and `result.replicated` report whether each node restarted, as [`replicated`](#restart_service-replicated) describes.
 
-From v5.4.0, a job whose work is deferred to the next startup stays `IN_PROGRESS` across the restart and names what will settle it in `deferred_to`. A [`restore_backup`](../backups/operations.md#restoring-at-the-next-startup) with `"on_restart": true` reports `"deferred_to": "restore-intent"` until the startup applies the restore.
+From v5.5.0, a job whose work is deferred to the next startup stays `IN_PROGRESS` across the restart and names what will settle it in `deferred_to`. A [`restore_backup`](../backups/operations.md#restoring-at-the-next-startup) with `"on_restart": true` reports `"deferred_to": "restore-intent"` until the startup applies the restore.
 
 ```json
 { "operation": "get_job", "id": "4a982782-929a-4507-8794-26dae1132def" }

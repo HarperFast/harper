@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('node:assert');
-const alasql = require('alasql');
+const { parse } = require('#src/sqlTranslator/parser/parser');
 const { walkAst } = require('#src/sqlTranslator/walkAst');
 
 const steps = (root) => [...walkAst(root)].map(({ node, key, path }) => ({ node, key, path }));
@@ -69,8 +69,7 @@ describe('walkAst', () => {
 	});
 
 	it('walks a parsed statement without reaching a node twice', () => {
-		const statement = alasql.parse('SELECT a, COUNT(*) AS c FROM t WHERE a IS NOT NULL GROUP BY a ORDER BY c')
-			.statements[0];
+		const statement = parse('SELECT a, COUNT(*) AS c FROM t WHERE a IS NOT NULL GROUP BY a ORDER BY c').statements[0];
 		const columns = [...walkAst(statement)]
 			.filter(({ node }) => node && node.columnid)
 			.map(({ node, path }) => `${path[0]}:${node.columnid}`);

@@ -19,7 +19,7 @@ it stops at `firstForPeriod + toPeriod` so one cycle's main-thread msgpackr deco
   a backlog longer than one window and every report written while the cycle ran, because nothing
   reads below the cursor again.
 - **A cycle that reads nothing leaves it where it is.** An empty scan is not proof that nothing is
-  there: worker report delivery does not await its `primaryStore.put`, so a report can be uncommitted and
+  there: worker report delivery does not await its table `put`, so a report can be uncommitted and
   invisible to the scan while carrying a key older than anything the cycle could compare against. No
   wall-clock reading is safe to put in the cursor for the same reason.
 
@@ -40,6 +40,25 @@ Still open: restart markers come from the newest stored analytics record, which 
 aggregate writes are not joined before advancing the cursor, so failed rows are lost. Synchronous
 refusals now drop a row instead of aborting a partially written cycle. Durable replay needs a cursor
 persisted with the rows.
+
+**Retention cleanup keeps a cursor of its own.** `cleanupExpiredAnalytics` (`cleanup.ts`, used by
+`hdb_raw_analytics`, `hdb_analytics` and the model-call writer) deletes keys below `now - retention`
+starting from the end of the previous pass on the same store, not from the first key. Keys start with
+a timestamp, so the expired rows are a prefix, and a RocksDB delete leaves the row and its tombstone
+on disk until compaction: a scan from the first key steps over everything earlier passes deleted, a
+cost that grows without bound (#4570). The cursor moves past a batch only after all of that batch's
+removals settled successfully; a failed removal leaves it at the start of its batch for the next pass
+to retry. A row written below the cursor is left until the next process starts.
+
+Passes are single-flight per store and yield between batches. Where the store has `compact()`, a
+process's first pass compacts the expired range before it scans (the scan from the first key would
+otherwise walk an earlier process's tombstones; if that compaction fails, the scan runs anyway, since
+deletion must not wait on compaction), and later passes compact at most hourly while any deletes are
+uncompacted, including after a failed removal; a failed compaction is retried on that cadence. Manual
+compaction is exclusive in rocksdb-js, so automatic compaction of the whole database waits while it
+runs, and the three tables' compactions, uncoordinated, can queue back to back. Raw and aggregate
+cleanup run only on the main thread; the model-call writer's timer runs on every worker that loads it,
+so only the worker that owns store maintenance (`ownsStoreMaintenance`) cleans that table.
 
 ## A reset ends the window that was being flushed too (`resources/analytics/write.ts`)
 
@@ -87,4 +106,4 @@ always a caller's measure.
 
 `watchFullTextTelemetryConfiguration` initializes and reloads through the shared watcher's nested root, environment overlay and transactional `refreshConfigSubtree`; it never reads the missing camel-case flat aggregate. Invalid edits retain valid policy. Missing files retain valid policy and overrides, matching the root watcher; valid edits retire only changed overrides. `fullTextTelemetryConfiguration.test.js` pins initialization, override retirement and deletion/recreation. Native runtime/query policy remains frozen separately. Binding telemetry types are structural: `buildDist.test.mjs` checks compilation and emitted declarations without the optional package.
 
-Final main-thread analytics flush awaits its own raw write and the raw store’s existing commit barrier for worker reports. This is commit completion, not a new disk-sync guarantee; the process shutdown deadline still bounds it. `describe_metric` omits null-valued attributes from inferred metadata rather than describing unavailable scalar observations as objects; stored rows and `get_analytics` retain their null values.
+Final main-thread analytics flush joins pending table writes, including received worker reports still loading their records, before sampling the raw-store commit barrier. This is commit completion, not a new disk-sync guarantee; the process shutdown deadline still bounds it. `describe_metric` omits null-valued attributes from inferred metadata rather than describing unavailable scalar observations as objects; stored rows and `get_analytics` retain their null values.

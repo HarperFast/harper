@@ -1,0 +1,107 @@
+name: Pro YCSB Single-Node
+
+# No trend history and no regression alert: ubuntu-latest lands on hardware that
+# differs by up to ~2.7x in this test with no code change (ycsb-nightly.yml measured
+# the same commit that far apart on consecutive nights), so comparing one run against
+# one stored baseline alerts on unrelated PRs. The trend lives in ycsb-nightly.yml;
+# for a production-realistic comparison use the cluster YCSB (workflow_dispatch on
+# pro-ycsb-cluster-nightly.yml from the branch to compare).
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches-ignore:
+      - 'v5.0'
+  workflow_dispatch:
+    inputs:
+      scale:
+        description: 'Workload scale'
+        required: true
+        type: choice
+        default: 'standard'
+        options:
+          - 'quick'
+          - 'standard'
+          - 'heavy'
+      workloads:
+        description: 'Comma-separated workloads (e.g. C,B,A,F,D,E)'
+        required: false
+        type: string
+        default: 'C,B,A,F,D,E'
+
+permissions:
+  contents: read
+
+concurrency:
+  # A rerun of an older commit gets its own group, so it can't cancel the current head's run.
+  group: ${{ github.workflow }}-${{ github.run_attempt == 1 && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  ycsb-single-node:
+    name: Pro YCSB single-node (Node.js v26)
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # Inputs via env, not ${{ }} shell interpolation, so a free-form dispatch input
+    # can't inject shell commands.
+    env:
+      SCALE: ${{ github.event_name == 'pull_request' && 'quick' || github.event.inputs.scale || 'standard' }}
+      WORKLOADS: ${{ github.event.inputs.workloads || 'C,B,A,F,D,E' }}
+
+    steps:
+      - name: Checkout (with core submodule)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run pro:build
+
+      - name: Verify build output
+        run: test -f dist/pro/bin/harper.js || { echo "dist/pro/bin/harper.js missing — build failed"; exit 1; }
+
+      # The YCSB script lives in core and resolves the Harper binary relative to
+      # itself at core/dist/bin/harper.js. harper-pro's build compiles core into
+      # dist/core (its production runtime), so point core/dist at that built
+      # output rather than rebuilding core standalone.
+      - name: Expose core build output for benchmark
+        run: |
+          ln -sfn "$GITHUB_WORKSPACE/dist" dist
+          test -f dist/bin/harper.js || { echo "dist/bin/harper.js missing — core build output not found"; exit 1; }
+
+      - name: Run YCSB load test
+        run: |
+          node benchmarks/ycsb/run-single-node.mts --scale="$SCALE" --workloads="$WORKLOADS"
+
+      - name: Convert results to benchmark format
+        run: node benchmarks/ycsb/to-benchmark-json.mts benchmarks/ycsb/results/ycsb-single-node-latest.json benchmarks/ycsb/bench-out
+
+      - name: Write results to the job summary
+        run: |
+          {
+            echo "## Pro YCSB single-node ($SCALE scale)"
+            echo
+            echo "Runner CPU: $(sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo | head -1), $(nproc) vCPUs"
+            jq -r '[(.load // empty | select(.errors > 0) | "load \(.errors)"), (.workloads[] | select(.errors > 0) | "workload \(.name) \(.errors)")] | select(length > 0) | "\n**Failed requests:** " + join(", ")' benchmarks/ycsb/results/ycsb-single-node-latest.json
+            echo
+            echo '| Benchmark | Result |'
+            echo '| --- | --- |'
+            jq -r '.[] | "| \(.name) | \(.value) \(.unit) |"' benchmarks/ycsb/bench-out/throughput.json benchmarks/ycsb/bench-out/latency.json
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ycsb-single-node-results
+          path: benchmarks/ycsb/results/*.json
+          retention-days: 90
+          if-no-files-found: warn

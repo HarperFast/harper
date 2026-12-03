@@ -1,4 +1,5 @@
-import alasql from 'alasql';
+import { parse } from './parser/parser.ts';
+import * as sqlAst from './parser/ast.ts';
 import * as search from '../dataLayer/search.ts';
 import log from '../utility/logging/harper_logger.ts';
 import harperBridge from '../dataLayer/harperBridge/harperBridge.ts';
@@ -27,10 +28,9 @@ export async function convertDelete({ statement, hdb_user }) {
 	hdbUtils.backtickASTSchemaItems({ table: statement.table });
 	let { table: from, where, queries, exists } = statement;
 
-	let searchStatement = (alasql as any).parse(`SELECT ${(tableInfo as any).hash_attribute} FROM ${from.toString()}`)
-		.statements[0];
+	let searchStatement: any = parse(`SELECT ${(tableInfo as any).hash_attribute} FROM ${from.toString()}`).statements[0];
 	// the parsed WHERE, not its text: `IS NOT NULL` is written as `IS NOT(NULL)`, which reads back as `IS (NOT NULL)`
-	if (!hdbUtils.isEmpty(where)) searchStatement.where = new (alasql as any).yy.Expression({ expression: where });
+	if (!hdbUtils.isEmpty(where)) searchStatement.where = new sqlAst.Expression({ expression: where });
 	// a subquery sits in `queries` or `exists` as well as the WHERE, so the search refuses it as it does in a SELECT
 	if (queries) searchStatement.queries = queries;
 	if (exists) searchStatement.exists = exists;
