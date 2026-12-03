@@ -457,6 +457,7 @@ describe('mcp/adapters/harperHttp', () => {
 			env.setProperty(CONFIG_PARAMS.HTTP_CORSACCESSLIST, [ALLOWED]);
 		});
 		afterEach(() => {
+			if (!saved) return;
 			env.setProperty(CONFIG_PARAMS.HTTP_CORS, saved[0]);
 			env.setProperty(CONFIG_PARAMS.HTTP_CORSACCESSLIST, saved[1]);
 		});

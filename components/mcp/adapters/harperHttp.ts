@@ -154,16 +154,22 @@ export function createHarperHttpHandler(
 const MCP_METHODS = new Set(['POST', 'GET', 'DELETE']);
 
 /**
- * Harper-HTTP middleware answering a refused Origin at an MCP mount served by another handler with 403. The
- * operations port registers it `before: 'authentication'`: that middleware answers a refused operations
- * credential with 401 before Fastify's routes, and so before their `onRequest` Origin guard (MCP 2025-11-25).
+ * Harper-HTTP middleware answering a refused Origin on an MCP request with 403, for registration
+ * `before: 'authentication'`. That middleware answers some requests with 401 before any route runs: every refused
+ * operations credential, and an authentication fault on the application port, such as a malformed Basic value
+ * (MCP 2025-11-25). With `mountPath` it guards that exact path from the default chain; without it, the route it is
+ * mounted on.
  */
-export function createOriginGuardMiddleware(profile: McpProfile, mountPath: string) {
+export function createOriginGuardMiddleware(profile: McpProfile, mountPath?: string) {
 	return function mcpOriginGuardMiddleware(
 		request: HarperHttpRequest & { pathname?: string },
 		nextHandler: (req: HarperHttpRequest) => unknown
 	): unknown {
-		if (request.pathname === mountPath && MCP_METHODS.has(request.method)) {
+		if (
+			!request.isWebSocket &&
+			MCP_METHODS.has(request.method) &&
+			(mountPath === undefined || request.pathname === mountPath)
+		) {
 			const refused = mcpOriginRefusal(profile, request.headers.get?.('origin'));
 			if (refused) {
 				discardBody(request.body);

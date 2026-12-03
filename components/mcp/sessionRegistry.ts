@@ -91,8 +91,8 @@ function pruneIdleSessions(): void {
 }
 
 /**
- * `lastEventId` is the GET's `Last-Event-ID`. When it names the stream this GET supersedes, the new GET continues
- * that stream: its id, event numbers and replay buffer. Any other GET starts a new stream, so it can never be sent
+ * `lastEventId` is the GET's `Last-Event-ID`. When it is an id the stream this GET supersedes has sent, the new GET
+ * continues that stream: its id, event numbers and replay buffer. Any other GET starts a new stream, so it can never be sent
  * a replay of a different stream's frames.
  */
 export function registerSession(
@@ -108,10 +108,9 @@ export function registerSession(
 		// the first. Close the prior stream so callers don't dangle.
 		existing.queue.emit('close');
 	}
+	const last = lastEventId === undefined ? undefined : parseEventId(lastEventId);
 	const resumed =
-		existing && lastEventId !== undefined && parseEventId(lastEventId)?.streamId === existing.streamId
-			? existing
-			: undefined;
+		existing && last?.streamId === existing.streamId && last.n <= existing.nextEventId ? existing : undefined;
 	const queue = new IterableEventQueue<SseEvent>();
 	const record: RegisteredSession = {
 		sessionId,
@@ -166,7 +165,7 @@ export function replaySince(record: RegisteredSession, lastEventId: string): Sse
 	return missed > 0 ? record.replayBuffer.slice(-missed) : [];
 }
 
-const EVENT_ID = /^([0-9a-f]{16})-(\d{1,15})$/;
+const EVENT_ID = /^([0-9a-f]{16})-(0|[1-9]\d{0,14})$/;
 
 function parseEventId(id: string): { streamId: string; n: number } | undefined {
 	const match = EVENT_ID.exec(id);

@@ -204,6 +204,7 @@ describe('mcp/adapters/fastify', () => {
 			env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_CORSACCESSLIST, ['https://ops.example.com']);
 		});
 		afterEach(() => {
+			if (!saved) return;
 			env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_CORS, saved[0]);
 			env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_CORSACCESSLIST, saved[1]);
 		});
