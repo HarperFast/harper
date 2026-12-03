@@ -243,9 +243,7 @@ let loadFailures: { failed: string[]; message: string | undefined; at: number } 
 type LoadFailureCollection = { statuses: Map<string, ComponentStatusSummary>; message: string | undefined };
 let loadFailuresRefresh: Promise<LoadFailureCollection> | undefined;
 
-// One collection at a time, which every caller joins, so results publish in order. A collection some
-// thread did not answer cannot show that thread recovered, so it adds failures but clears none; only
-// a complete one does.
+// A collection some thread did not answer cannot show that thread recovered.
 function refreshLoadFailures(): Promise<LoadFailureCollection> {
 	if (loadFailuresRefresh) return loadFailuresRefresh;
 	const refresh: Promise<LoadFailureCollection> = statusInternal.crossThreadCollector
@@ -255,7 +253,7 @@ function refreshLoadFailures(): Promise<LoadFailureCollection> {
 			if (loadFailuresRefresh !== refresh) return { statuses, message: loadFailureMessage(collected) };
 			const failed = complete || !loadFailures ? collected : [...new Set([...loadFailures.failed, ...collected])];
 			const message = loadFailureMessage(failed);
-			// A first collection some thread did not answer is served, but refreshed on the next read.
+			// It knows nothing of the threads that did not answer, so it is not trusted for the TTL.
 			loadFailures = { failed, message, at: complete || loadFailures ? performance.now() : -Infinity };
 			return { statuses, message };
 		})
@@ -266,8 +264,7 @@ function refreshLoadFailures(): Promise<LoadFailureCollection> {
 	return refresh;
 }
 
-// Once a result is cached, a thread slow to answer must not stall a health probe, so the stale result
-// is served while refreshing.
+// A thread slow to answer must not stall a health probe.
 function currentLoadFailures(): string | undefined | Promise<string | undefined> {
 	if (!loadFailures) return refreshLoadFailures().then(({ message }) => message);
 	if (!loadFailuresRefresh && performance.now() - loadFailures.at > LOAD_FAILURES_TTL_MS)
