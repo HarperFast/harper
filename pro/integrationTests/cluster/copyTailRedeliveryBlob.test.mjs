@@ -318,6 +318,15 @@ suite(
 				pollMs: 2000,
 				description: () => `B to report record ${LATE_ID}'s failed save below the resume cursor`,
 			});
+			let holed;
+			await waitForCondition(
+				async () => {
+					const response = await fetch(`${B.httpURL}/RouteHoles?peer=${encodeURIComponent(A.hostname)}`);
+					holed = response.ok ? await response.json() : [];
+					return holed.includes(A.hostname);
+				},
+				{ timeoutMs: 60000, pollMs: 1000, description: () => `B's route from A to record a hole (holed: ${holed})` }
+			);
 			const injected = (await readdir(ctx.faultDir)).filter((name) => name.startsWith('failed-'));
 			ok(injected.length === 1, `expected exactly the late write's save to fail, got [${injected}]`);
 		});

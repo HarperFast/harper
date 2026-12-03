@@ -8,3 +8,16 @@ export class LargeLocationImage extends Resource {
 		return new Response(record.image, { headers: { 'Content-Type': 'application/octet-stream' } });
 	}
 }
+
+// Origins this node's route from `peer` records as holed, from the route's `[seq, peer]` row.
+export class RouteHoles extends Resource {
+	static loadAsInstance = false;
+	get(target) {
+		const Table = databases.data.LargeLocation;
+		const nodeLogs = Table.auditStore.loadLogs();
+		const nameById = new Map([...Table.auditStore.logByName].map(([name, log]) => [nodeLogs.indexOf(log), name]));
+		const peerId = nodeLogs.indexOf(Table.auditStore.logByName.get(target.get('peer')));
+		const row = Table.dbisDB.getSync([Symbol.for('seq'), peerId]);
+		return (row?.nodes ?? []).filter((node) => node.hole).map((node) => nameById.get(node.id) ?? node.id);
+	}
+}
