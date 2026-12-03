@@ -136,8 +136,6 @@ describe('sqlEngine normalizer refuses constructs it does not model', () => {
 		);
 	});
 
-	// Legacy runs the statement's text, which is written without these clauses, so a fallback would answer with the
-	// plain rows and skip the write or the reshaping.
 	for (const sql of [
 		'SELECT id INTO dev.x FROM dev.t',
 		'SELECT * FROM dev.t PIVOT (SUM(a) FOR b IN (1, 2))',

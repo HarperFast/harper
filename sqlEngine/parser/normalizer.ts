@@ -163,8 +163,8 @@ function normalizeDelete(stmt: AlaSqlNode): DeleteNode {
 }
 
 function normalizeSelect(stmt: AlaSqlNode): SelectNode {
-	// Legacy refuses these too, but it runs the statement's text, which `Select.toString()` writes without them: a
-	// fallback would return the plain rows and skip the write (INTO) or the reshaping.
+	// Legacy runs the statement's text, which `Select.toString()` writes without these: a fallback would return the
+	// plain rows and skip the write (INTO) or the reshaping.
 	if (stmt.into) throw new EngineRuntimeError('SELECT INTO is not supported');
 	if (stmt.pivot || stmt.unpivot) throw new EngineRuntimeError('PIVOT and UNPIVOT are not supported');
 	assertSupportedKeys(stmt, SELECT_KEYS, 'SELECT');
