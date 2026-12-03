@@ -9680,7 +9680,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									const record = tableDecoders[tableId].decoder.decode(entry.value);
 									entry.value = record;
 									entry.key = key;
-									// The sweep waits for every save its answer started, wanted or not.
 									if (repair) entry.blobsSettled = Promise.all(sweepSettles ?? []);
 									// the row write must not hold up later frames on this socket
 									void resolve(entry).then((kept) => {
@@ -13294,7 +13293,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		const budget = options.connection?.blobGapBudget;
 		if (budget && budget.size > 0) budget.resolve(blobGapDeliveryKey(blobId, id, tableName), blobGapGeneration);
 	}
-	// A live delivery that joins a sweep's in-place write holds the cursor as its own save would have.
 	function holdForSweepRepair(stream: any, copyFrameIndex: number | undefined) {
 		copyWatermark.trackBlob(copyFrameIndex);
 		const held = stream.sweepSettled.then(() => {
@@ -13471,8 +13469,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					// down here. Classify the failure to decide whether the resume cursor holds or advances.
 					saveFailed = true;
 					if (sweepDelivery) {
-						// A repair_blob_data fetch is outside the stream: it must not hold this link's cursor, charge its
-						// gap budget, withhold its markers or count against its copy (harper-pro#684).
+						// Outside the stream: no cursor hold, budget charge, withheld marker or copy failure (harper-pro#684).
 						logger.warn?.(connectionId, `Blob repair fetch of ${blobId} for record ${id} failed`, err);
 						stream.sweepFailed = true;
 						if (sweepMintedBlobs?.has(localBlob)) deleteBlob(localBlob);

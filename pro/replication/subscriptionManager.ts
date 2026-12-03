@@ -653,7 +653,6 @@ export function hasDeadOwner(entry: { worker?: any }, replicationPool: any[]): b
 	return Boolean(entry.worker) && !replicationPool.includes(entry.worker);
 }
 
-// Empty in single-thread mode, where the subscriptions run on this thread.
 export function subscriptionOwnersOfDatabase(
 	database: string,
 	replicationPool: any[] = replicationWorkers(),

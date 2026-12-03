@@ -118,7 +118,6 @@ export async function repairBlobs(
 				if (!entry?.value) continue; // peer doesn't have the record
 
 				await entry.blobsSettled;
-				// The peer may have answered another identity, sent empty bytes, or the repair was declined.
 				if (!(await isBlobComplete(target))) continue;
 
 				repaired++;
@@ -240,7 +239,7 @@ export async function repairBlobsWhereConnected(
 	let workersFailed = 0;
 	// Re-read before each pass: a worker restarted mid-sweep hands its subscriptions to a new one.
 	const swept = new Set<any>();
-	for (let worker; (worker = owners(dbName).find((owner) => !swept.has(owner)));) {
+	for (let worker; swept.size < ownerCount * 2 && (worker = owners(dbName).find((owner) => !swept.has(owner)));) {
 		swept.add(worker);
 		const { threadId } = worker;
 		try {
