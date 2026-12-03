@@ -257,7 +257,7 @@ export async function* bucketResults(
 
 // Harper's BigInt.prototype.toJSON throws
 function keyPart(value: unknown) {
-	return typeof value === 'bigint' ? `${value}n` : (value ?? null);
+	return typeof value === 'bigint' ? { bigint: String(value) } : (value ?? null);
 }
 
 function foldIntoBucket(accumulator: BucketAccumulator, input: Metric, time: number) {
@@ -265,7 +265,9 @@ function foldIntoBucket(accumulator: BucketAccumulator, input: Metric, time: num
 	const isLatest = time >= accumulator.latest;
 	if (isLatest) accumulator.latest = time;
 	const cumulative = input.cumulative === true;
-	if (isLatest && cumulative !== (accumulator.row.cumulative === true)) {
+	const switched = cumulative !== (accumulator.row.cumulative === true);
+	if (switched && !isLatest && accumulator.rows > 0) return;
+	if (switched && isLatest) {
 		accumulator.row = { id: accumulator.row.id };
 		accumulator.sums = Object.create(null);
 		accumulator.weights = Object.create(null);
@@ -286,7 +288,7 @@ function foldIntoBucket(accumulator: BucketAccumulator, input: Metric, time: num
 	if (weight > 1 && Number.isFinite(input.ratio) && Number.isFinite(input.count)) {
 		accumulator.total += input.ratio * input.count * weight;
 		accumulator.count += input.count * weight;
-	} else if (Number.isFinite(input.total) && Number.isFinite(input.count)) {
+	} else if (weight === 1 && Number.isFinite(input.total) && Number.isFinite(input.count)) {
 		accumulator.total += input.total * weight;
 		accumulator.count += input.count * weight;
 	}
