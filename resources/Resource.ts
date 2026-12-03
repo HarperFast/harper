@@ -11,6 +11,7 @@ import {
 	type RequestTargetOrId,
 } from './ResourceInterface.ts';
 import { randomUUID } from 'node:crypto';
+import { types as utilTypes } from 'node:util';
 import {
 	DatabaseTransaction,
 	isJoinableScope,
@@ -23,7 +24,17 @@ import { _assignPackageExport } from '../globals.js';
 import { ClientError, AccessViolation } from '../utility/errors/hdbError.ts';
 import { transaction, contextStorage } from './transaction.ts';
 import { parseQuery } from './search.ts';
-import { RequestTarget } from './RequestTarget.ts';
+import {
+	AUTHORIZATION_SELECT,
+	CLONE_QUERY,
+	copyQueryTarget,
+	RequestTarget,
+	queryIdParts,
+	dispatchTarget,
+	markDispatchTarget,
+	setLoadedFromSource,
+	setQueryControl,
+} from './RequestTarget.ts';
 import { when, promiseNormalize } from '../utility/when.ts';
 import { registerLiveSubscription } from '../server/liveSubscriptionAuth.ts';
 import type { JsonSchemaFragment } from './jsonSchemaTypes.ts';
@@ -43,8 +54,11 @@ function refuseWriteInReadOnlyMode(...args: any[]): Promise<never> {
 	return Promise.reject(readOnlyModeError());
 }
 
-const AUTHORIZATION_SELECT = Symbol.for('harper.authorizationSelect');
 const RELATIONSHIPS_LISTED = Symbol.for('harper.relationshipsListed');
+const ignoreBodyRejection = () => {};
+function observePendingBody(data: any): void {
+	if (utilTypes.isPromise(data)) Promise.prototype.then.call(data, undefined, ignoreBodyRejection);
+}
 export const SEARCH_AUTHORIZATION = Symbol.for('harper.searchAuthorization');
 export const SEARCH_OPENING = Symbol.for('harper.searchOpening');
 export const WRITE_CONDITION = Symbol('writeCondition');
@@ -431,9 +445,9 @@ export class Resource<Record extends object = any> implements ResourceInterface<
 						if (data.select.forceNulls) narrowed.forceNulls = true;
 					}
 					if (allowed[RELATIONSHIPS_LISTED]) narrowed[RELATIONSHIPS_LISTED] = true;
-					data.select = narrowed;
+					setQueryControl(data, 'select', narrowed);
 				} else {
-					data.select = query.select;
+					setQueryControl(data, 'select', query.select);
 				}
 			}
 			const result = resource.search
@@ -775,6 +789,7 @@ function transactional(
 		if (writesByDefinition && isReadOnlyMode() && (this as any).primaryStore)
 			return refuseWriteInReadOnlyMode(idOrQuery, dataOrContext);
 		let id, query, isCollection;
+		let mintedQuery = false;
 		let data;
 		// An absent argument, not a context — and not this call's data either.
 		if (isReleasedTransaction(dataOrContext)) dataOrContext = undefined;
@@ -890,11 +905,12 @@ function transactional(
 					}
 				} else if (idOrQuery[Symbol.iterator]) {
 					// get the id part from an iterable query
-					id = [];
 					isCollection = true;
-					for (const part of idOrQuery) {
-						if (typeof part === 'object' && part) break;
-						id.push(part);
+					try {
+						id = queryIdParts(idOrQuery);
+					} catch (error) {
+						if (typeof data?.then === 'function') data.then(undefined, () => {});
+						throw error;
 					}
 					if (id.length === 0) id = null;
 					else {
@@ -905,6 +921,7 @@ function transactional(
 							query = query.slice(idPartCount, query.length);
 							if (query.length === 0) {
 								query = new RequestTarget();
+								mintedQuery = true;
 								query.id = id;
 							}
 						}
@@ -916,6 +933,7 @@ function transactional(
 			} else {
 				id = idOrQuery;
 				query = new RequestTarget();
+				mintedQuery = true;
 				query.id = id;
 				if (id == null) {
 					if (options.method === 'get' || options.method === 'delete') {
@@ -930,6 +948,7 @@ function transactional(
 		}
 		if (!query) {
 			query = new RequestTarget();
+			mintedQuery = true;
 			query.id = id;
 			// The collection inferred from the batch's null id has to survive onto the synthesized target,
 			// or the array is dispatched as one record update against a null primary key. Array-only:
@@ -942,7 +961,7 @@ function transactional(
 			// framework-owned permission controls before either target reaches application or table code.
 			// Iterables are materialized once: admission and execution both read them.
 			if (hasPermissionControl(data)) data = cloneRequestTarget(data);
-			if (Object.prototype.hasOwnProperty.call(data, 'select')) query.select = data.select;
+			if (Object.prototype.hasOwnProperty.call(data, 'select')) setQueryControl(query, 'select', data.select);
 			if (this.loadAsInstance !== false) {
 				if (Object.prototype.hasOwnProperty.call(data, 'conditions')) {
 					if (data.conditions && !Array.isArray(data.conditions) && data.conditions[Symbol.iterator])
@@ -1011,9 +1030,11 @@ function transactional(
 		if (isJoinableScope(context?.transaction) || context?.transaction?.timedOut || context?.transaction?.disconnected) {
 			// we are already in a transaction (or it was poisoned and must fail), proceed
 			const resource = loadingResource ?? this.getResource(query, context, resourceOptions);
-			return resource.then
-				? resource.then(authorizeActionOnResource)
-				: promiseNormalize(authorizeActionOnResource(resource), resourceOptions);
+			if (resource.then) {
+				observePendingBody(data);
+				return resource.then(authorizeActionOnResource);
+			}
+			return promiseNormalize(authorizeActionOnResource(resource), resourceOptions);
 		} else {
 			// start a transaction
 			return promiseNormalize(
@@ -1024,12 +1045,17 @@ function transactional(
 						method: options.method,
 					};
 					const resource = this.getResource(query, context, resourceOptions);
-					return resource.then ? resource.then(authorizeActionOnResource) : authorizeActionOnResource(resource);
+					if (resource.then) {
+						observePendingBody(data);
+						return resource.then(authorizeActionOnResource);
+					}
+					return authorizeActionOnResource(resource);
 				}),
 				resourceOptions
 			);
 		}
 		function authorizeActionOnResource(resource: ResourceInterface) {
+			const callerTarget = query;
 			// For subscribe, register the resulting subscription for continuous re-authorization so it is
 			// terminated if the principal later loses access or its token expires (#1414). Non-subscribe
 			// actions run unchanged.
@@ -1041,12 +1067,19 @@ function transactional(
 			const runAction = (data: any) => {
 				// Capture the complete target after the initial allowRead has narrowed it, but before
 				// subscribe/connect implementations can mutate it. Every later recheck gets a fresh clone.
-				const admittedTarget = isSubscribeAction ? cloneRequestTarget(query) : undefined;
+				const admittedTarget = isSubscribeAction ? cloneRequestTarget(query, true) : undefined;
 				// getResource creates a fresh receiver for this dispatch. Marking that receiver, rather
 				// than caller-owned target identity, preserves the static (target, message) signature when
 				// an override copies the target or delegates asynchronously after its own return settles.
 				if (loadAsInstance === false && options.method === 'publish') markStaticResourceInstance(resource);
-				const result = action(resource, query, context, data);
+				let result = action(resource, query, context, data);
+				if (options.method === 'get' && callerTarget !== query)
+					result = when(result, (value: any) => {
+						const loadedFromSource = query.loadedFromSource;
+						if (loadedFromSource !== undefined && callerTarget.loadedFromSource !== loadedFromSource)
+							setLoadedFromSource(callerTarget, loadedFromSource);
+						return value;
+					});
 				if (!isSubscribeAction) return result;
 				return when(result, (subscription: any) =>
 					registerLiveSubscriptionForContext(subscription, resource, admittedTarget, selectedByCaller, context)
@@ -1055,17 +1088,30 @@ function transactional(
 			let checkPermission = false;
 			if (query.checkPermission) {
 				checkPermission = true;
-				// authorization has been requested, but only do it for this entry call
 			}
+			let replacePermission = false;
 			if (context.authorize) {
 				checkPermission = true;
-				// authorization has been requested, but only do it for this entry call
 				context.authorize = false;
-				query.checkPermission = true;
+				// Arming only adds a check, so it stays on the caller's target and keeps a reused target gated;
+				// replacing an explicit permission must not outlive this dispatch, so that happens on a copy.
+				if (query.checkPermission) replacePermission = query.checkPermission !== true;
+				else {
+					try {
+						query.checkPermission = true;
+					} catch (error) {
+						if (typeof data?.then === 'function') data.then(undefined, () => {});
+						throw error;
+					}
+				}
 			}
 			return resolveBody(data, collectForms, authorizeResolvedBody);
 			function authorizeResolvedBody(data: any) {
 				if (checkPermission) {
+					if (mintedQuery) {
+						if (query instanceof RequestTarget) markDispatchTarget(query);
+					} else if (replacePermission || loadAsInstance !== false) query = dispatchTarget(query);
+					if (replacePermission) setQueryControl(query, 'checkPermission', true);
 					if (loadAsInstance !== false) {
 						// do permission checks, with allow methods
 						let allowed;
@@ -1087,10 +1133,10 @@ function transactional(
 						if ((allowed as any)?.then) {
 							return (allowed as any).then(
 								(allowed) => {
-									query.checkPermission = false;
 									if (!allowed) {
 										throw new AccessViolation(context.user);
 									}
+									setQueryControl(query, 'checkPermission', false);
 									return runAction(data);
 								},
 								() => {
@@ -1099,10 +1145,10 @@ function transactional(
 								}
 							);
 						}
-						query.checkPermission = false;
 						if (!allowed) {
 							throw new AccessViolation(context.user);
 						}
+						setQueryControl(query, 'checkPermission', false);
 					}
 				}
 				return runAction(data);
@@ -1140,7 +1186,8 @@ function authorizeSearchResult(result: any, user: any) {
 		: result;
 }
 
-function cloneRequestTarget(source: any): RequestTarget {
+function cloneRequestTarget(source: any, admission = false): RequestTarget {
+	if (admission && source?.[CLONE_QUERY] !== undefined) return copyQueryTarget(source);
 	const clone = new RequestTarget(source instanceof URLSearchParams ? source.toString() : undefined);
 	const seen = new WeakMap<object, any>();
 	const cloneValue = (value: any): any => {
@@ -1331,8 +1378,8 @@ function registerLiveSubscriptionForContext(
  */
 function readEvaluator(allowRead: Function, resource: any, admittedTarget: any, context: Context) {
 	return (principal: any) => {
-		const reTarget: any = cloneRequestTarget(admittedTarget);
-		reTarget.checkPermission = principal.role?.permission ?? {};
+		const reTarget: any = cloneRequestTarget(admittedTarget, true);
+		setQueryControl(reTarget, 'checkPermission', principal.role?.permission ?? {});
 		return allowRead.call(resource, principal, reTarget, context);
 	};
 }

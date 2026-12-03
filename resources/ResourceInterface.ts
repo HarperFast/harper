@@ -3,7 +3,7 @@ import type { OperationFunctionName } from '../server/serverHelpers/serverUtilit
 import { DatabaseTransaction } from './DatabaseTransaction.ts';
 import { IterableEventQueue } from './IterableEventQueue.ts';
 import type { Entry, RecordObject } from './RecordEncoder.ts';
-import { RequestTarget } from './RequestTarget.ts';
+import { RequestTarget, CLONE_QUERY } from './RequestTarget.ts';
 import type { RecordLockOptions } from './recordLock.ts';
 import { FULL_TEXT_COMPARATORS, FULL_TEXT_POSITIVE_COMPARATORS } from './indexes/fullTextQueryProtocol.ts';
 
@@ -291,6 +291,7 @@ export interface Sort<Record extends object = any> {
 	next?: Sort<Record>;
 }
 export interface SubSelect {
+	[CLONE_QUERY]?(): this;
 	conditions?: Conditions;
 	operator?: string;
 	limit?: number;

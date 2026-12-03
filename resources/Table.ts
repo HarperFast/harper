@@ -341,7 +341,20 @@ import {
 	getStorageSpaceStats,
 	type StorageSpaceStats,
 } from '../server/storageReclamation.ts';
-import { RequestTarget } from './RequestTarget.ts';
+import {
+	AUTHORIZATION_SELECT,
+	ATTRIBUTE_PERMISSION_SELECT,
+	FULL_TEXT_READ_PERMISSION,
+	setQueryControl,
+	clearQueryControl,
+	RequestTarget,
+	dispatchTarget,
+	copyQueryTarget,
+	cloneConditions,
+	copySelection,
+	materializeQueryConditions,
+	setLoadedFromSource,
+} from './RequestTarget.ts';
 import harperLogger, { inspectForLog } from '../utility/logging/harper_logger.ts';
 import { throttle } from '../server/throttle.ts';
 import {
@@ -1005,15 +1018,12 @@ class ConditionLockWait {
 		this.fullUpdate = fullUpdate;
 	}
 }
-const AUTHORIZATION_SELECT = Symbol.for('harper.authorizationSelect');
 // On a select written by allowRead: its '*' leaves out relationships, because the select lists each one it returns
 const RELATIONSHIPS_LISTED = Symbol.for('harper.relationshipsListed');
 const SEARCH_AUTHORIZATION_TRANSFORMS = Symbol.for('harper.searchAuthorizationTransforms');
-const FULL_TEXT_READ_PERMISSION = Symbol('fullTextReadPermission');
 // Set beside AUTHORIZATION_SELECT only when attribute permissions (not just relationships) narrowed the select: true
 // to deliver the select's names, or the role's attribute permissions to deliver its readable stored attributes.
 // subscribe derives the names, so a read never builds a list only subscribe uses.
-const ATTRIBUTE_PERMISSION_SELECT = Symbol('attributePermissionSelect');
 const AUTHORIZATION_TRANSFORM_METHODS = ['map', 'filter', 'concat', 'flatMap', 'slice', 'mapError'];
 
 const SEARCH_OPENING_TRANSFORMS = Symbol('searchOpeningTransforms');
@@ -1868,56 +1878,23 @@ interface TableResourceClass {
 	parsePath(path: any, context: any, query: any): any;
 }
 
-/**
- * This returns a Table class for the given table settings (determined from the metadata table)
- * Instances of the returned class are Resource instances, intended to provide a consistent view or transaction of the table
- * @param options
- */
-// Shallow-clone each condition entry (recursing into nested `and`/`or` groups) so
-// query planning never writes through to the caller's objects (harper#1572).
-// Array-form entries (`[attribute, value]`) and primitives pass through as-is;
-// `chainedConditions` sub-entries are intentionally left shared: planning only
-// reads them (collapsing into the parent's value/comparator), never writes them.
-// Module-scoped (stateless) so it isn't re-created on every search().
-function cloneConditions(conditions: any[]): any[] {
-	return conditions.map((condition) => {
-		if (condition == null || typeof condition !== 'object') return condition;
-		if (Array.isArray(condition)) {
-			// array-form entry (`[attribute, value]`) may also carry named props
-			// (comparator, estimated_count); preserve both.
-			return Object.assign(condition.slice(), condition);
-		}
-		const copy = { ...condition };
-		if (copy.conditions) copy.conditions = cloneConditions(copy.conditions);
-		return copy;
-	});
-}
-
-function copySelection(select) {
-	if (Array.isArray(select)) {
-		const copy = Object.assign([], select);
-		for (let index = 0; index < copy.length; index++) copy[index] = copySelection(copy[index]);
-		return copy;
-	}
-	if (!select || typeof select !== 'object') return select;
-	const copy = { ...select };
-	if (copy.select) copy.select = copySelection(copy.select);
-	if (copy.sort && typeof copy.sort === 'object') copy.sort = copySelection(copy.sort);
-	if (copy.next) copy.next = copySelection(copy.next);
-	return copy;
-}
-
 function withIdCondition(conditions: any[], id: any): any[] {
 	return id
 		? [{ attribute: null, comparator: Array.isArray(id) ? 'prefix' : 'starts_with', value: id }].concat(conditions)
 		: conditions;
 }
 
-function searchConditions(target: any): any[] {
+function searchConditions(target: any): { conditions: any[]; fresh: boolean } {
 	const conditions = target.conditions;
-	if (!conditions) return Array.isArray(target) ? target : target[Symbol.iterator] ? Array.from(target) : [];
-	if (conditions.length === undefined) return conditions[Symbol.iterator] ? Array.from(conditions) : [conditions];
-	return conditions;
+	if (!conditions) {
+		if (Array.isArray(target)) return { conditions: target, fresh: false };
+		return { conditions: target[Symbol.iterator] ? materializeQueryConditions(target) : [], fresh: true };
+	}
+	if (conditions.length === undefined)
+		return conditions[Symbol.iterator]
+			? { conditions: materializeQueryConditions(conditions), fresh: true }
+			: { conditions: [conditions], fresh: false };
+	return { conditions, fresh: false };
 }
 
 function selectRequestsProperty(select: any, propertyName: string): boolean {
@@ -2391,6 +2368,11 @@ function projectPlainValue(transformCache: Map<any, (value: any) => any>, attrib
 }
 const entryOf = (_resource: unknown, entry: Entry | undefined) => entry;
 
+/**
+ * This returns a Table class for the given table settings (determined from the metadata table)
+ * Instances of the returned class are Resource instances, intended to provide a consistent view or transaction of the table
+ * @param options
+ */
 export function makeTable(options): TableResourceClass {
 	const {
 		primaryKey,
@@ -3241,11 +3223,13 @@ export function makeTable(options): TableResourceClass {
 			const relatedTable = propertyResolvers[property?.name || property]?.definition?.tableClass;
 			if (!relatedTable) return property;
 			if (!property.name) property = { name: property };
+			else property = copyQueryTarget(property, 'selector');
 			// a REST property set (`related{a,b}`) is an Array whose entries are the sub-selection
-			if (Array.isArray(property) && (property as any).select == null) (property as any).select = [...property];
+			if (Array.isArray(property) && (property as any).select == null)
+				setQueryControl(property, 'select', [...property]);
 			// authority comes from the request being authorized, never from the selection itself
-			if (checkPermission) property.checkPermission = checkPermission;
-			else delete property.checkPermission;
+			if (checkPermission) setQueryControl(property, 'checkPermission', checkPermission);
+			else clearQueryControl(property, 'checkPermission');
 			if (
 				Array.isArray(property.conditions) &&
 				someConditionPath(property.conditions, property, user, true, [property.name])
@@ -5265,10 +5249,12 @@ export function makeTable(options): TableResourceClass {
 				const id = requestTargetToId(target);
 				checkValidId(id);
 				let allowed = true;
+				// loadedFromSource is reported on the caller's target, which authorization must not write
+				let authorizedTarget = target;
 				if ((target as any)?.checkPermission) {
-					// requesting authorization verification
+					authorizedTarget = dispatchTarget(target);
 					try {
-						allowed = this.allowRead(context.user, target, context);
+						allowed = this.allowRead(context.user, authorizedTarget, context);
 					} catch {
 						// allow* threw — fail closed rather than letting the request proceed
 						throw new AccessViolation(context.user);
@@ -5307,13 +5293,13 @@ export function makeTable(options): TableResourceClass {
 							});
 						}),
 						(record) => {
-							const select = target?.select;
+							const select = authorizedTarget?.select;
 							if (select && record != null) {
 								const transform = transformForSelect(select, this.constructor);
 								return recordAppliedSelect(this.getContext(), select, false, transform(record));
 							}
-							if (target?.property) {
-								return record?.[target.property];
+							if (authorizedTarget?.property) {
+								return record?.[authorizedTarget.property];
 							}
 							return record;
 						}
@@ -8819,23 +8805,20 @@ export function makeTable(options): TableResourceClass {
 				if ((target as any).checkPermission && (this.constructor as any).loadAsInstance === false) {
 					// False mode keeps model hooks at request scope. Authorize the destructive operation
 					// once before its scan, then prevent search() from substituting allowRead.
+					scanTarget = copyQueryTarget(target);
 					const context = this.getContext() as any;
 					let allowed;
 					try {
-						allowed = await this.allowDelete(context?.user, target as any, context);
+						allowed = await this.allowDelete(context?.user, scanTarget as any, context);
 					} catch {
 						throw new AccessViolation(context?.user);
 					}
 					if (!allowed) throw new AccessViolation(context?.user);
 					// The delete's internal scan is private dispatch state. Do not mutate or mark the
 					// caller target: another concurrent search using that identity must still run allowRead.
-					scanTarget = Object.assign(
-						new RequestTarget(target instanceof URLSearchParams ? target.toString() : undefined),
-						target
-					);
-					(scanTarget as any).checkPermission = false;
+					setQueryControl(scanTarget, 'checkPermission', false);
 				}
-				(scanTarget as any).select = ['$id']; // just get the primary key of each record so we can delete them
+				setQueryControl(scanTarget, 'select', ['$id']); // just get the primary key of each record so we can delete them
 				let inFlight: Set<Promise<void>> | undefined;
 				let freeSlot: (() => void) | undefined;
 				let failure: { error: unknown } | undefined;
@@ -9071,6 +9054,7 @@ export function makeTable(options): TableResourceClass {
 			if (target.checkPermission) {
 				// Direct instance callers may request the same one-shot operation gate used by the
 				// transactional Resource API. Application row filtering is explicit via target.rowFilter.
+				target = dispatchTarget(target);
 				let allowed;
 				try {
 					allowed = this.allowRead((context as any).user, target, context);
@@ -9087,7 +9071,7 @@ export function makeTable(options): TableResourceClass {
 					const authorization = Promise.resolve(allowed).then(
 						async (resolved) => {
 							if (!resolved) return { allowed: false };
-							target.checkPermission = false;
+							setQueryControl(target, 'checkPermission', false);
 							try {
 								// Initialize the real search before the static transaction settles so it reserves
 								// the same stable read snapshot as a synchronously-authorized search.
@@ -9128,7 +9112,7 @@ export function makeTable(options): TableResourceClass {
 				if (!allowed) {
 					throw new AccessViolation((context as any).user);
 				}
-				target.checkPermission = false;
+				setQueryControl(target, 'checkPermission', false);
 			}
 			const rowFilter = typeof target.rowFilter === 'function' ? target.rowFilter : undefined;
 			if (rowFilter?.constructor?.name === 'AsyncFunction') {
@@ -9198,18 +9182,11 @@ export function makeTable(options): TableResourceClass {
 		): any {
 			let effectiveSelect: any;
 			const getColumns = (): ColumnsList => buildSelectColumns(effectiveSelect ?? target.select, attributes) ?? [];
-			let conditions: any = withIdCondition(conditionList ?? searchConditions(target), target.id ?? this.getId());
-			// Never mutate the caller's conditions in place. Query planning annotates
-			// and restructures conditions as it runs — it pushes a `{ comparator: 'sort' }`
-			// pseudo-condition for index-order alignment, sets `descending`, caches
-			// `estimated_count`, collapses chained conditions, and coerces values — all
-			// on the entry objects. When the caller reuses the same array/objects across
-			// queries those annotations leak: a leaked pseudo-condition throws a coercion
-			// error, a stale `descending` reverses a scan, a cached `estimated_count`
-			// misplans (harper#1572). Copy the array and every entry (recursing into
-			// nested `and`/`or` groups) up front so all downstream mutation is on our own
-			// objects. Entries are small and shallow; the clone is cheap next to the query.
-			conditions = cloneConditions(conditions);
+			const conditionSet =
+				conditionList == null ? searchConditions(target) : { conditions: conditionList, fresh: false };
+			let conditions: any = withIdCondition(conditionSet.conditions, target.id ?? this.getId());
+			// Planning annotates entries; only materialized iterables are already detached.
+			if (!conditionSet.fresh) conditions = cloneConditions(conditions);
 			let orderAlignedCondition;
 			let syntheticOrderCondition;
 			const filtered = {};
@@ -10710,6 +10687,7 @@ export function makeTable(options): TableResourceClass {
 			if (!request) request = {} as any;
 			const loadAsInstance = (this.constructor as any).loadAsInstance;
 			if (loadAsInstance === false && (request as any).checkPermission) {
+				request = dispatchTarget(request);
 				const context = this.getContext() as any;
 				let allowed;
 				try {
@@ -10717,8 +10695,8 @@ export function makeTable(options): TableResourceClass {
 				} catch {
 					throw new AccessViolation(context?.user);
 				}
-				(request as any).checkPermission = false;
 				if (!allowed) throw new AccessViolation(context?.user);
+				setQueryControl(request, 'checkPermission', false);
 			}
 			if (!auditStore) throw new Error('Can not subscribe to a table without an audit log');
 			// a caller's own select is not applied to deliveries, only the one attribute permissions narrowed
@@ -14313,20 +14291,25 @@ export function makeTable(options): TableResourceClass {
 				context
 			);
 			if (!selection) return false;
-			target.select = selection;
-			delete target.property;
+			setQueryControl(target, 'select', selection);
+			clearQueryControl(target, 'property');
 			(target as any)[AUTHORIZATION_SELECT] = true;
 			// subscribe delivers this record, not the related one, so it gets the readable stored attributes
 			if (attribute_permissions?.length > 0) (target as any)[ATTRIBUTE_PERMISSION_SELECT] = attribute_permissions;
 			return true;
 		}
 		let select: any = target?.select;
+		const previouslyAuthorized = Boolean((target as any)?.[AUTHORIZATION_SELECT]);
+		const relationshipsListed = Boolean(select?.[RELATIONSHIPS_LISTED]);
+		const propertySelection = previouslyAuthorized && select && !Array.isArray(select);
 		const canListRelationships = () =>
 			enumerableRelationshipNames.length > 0 &&
 			!(attribute_permissions?.length > 0) &&
 			!TableResource._readableInFull(user, target);
 		const listRelationships =
-			(select == null || select === '*' || (Array.isArray(select) && select.includes('*'))) && canListRelationships();
+			!relationshipsListed &&
+			(select == null || select === '*' || (Array.isArray(select) && select.includes('*'))) &&
+			canListRelationships();
 		if (listRelationships && select == null) select = '*';
 		if (attribute_permissions?.length > 0 || (hasRelationships && select)) {
 			// If attribute permissions are defined, we need to ensure there is a select that only returns the attributes the user has permission to
@@ -14359,7 +14342,7 @@ export function makeTable(options): TableResourceClass {
 					listEnumerableRelationships(authorizedSelect, user, (target as any).checkPermission, context);
 				// Braced sub-selects (`related{name}`) are parsed as Array instances; when all listed fields
 				// in a braced sub-select are denied, fall back to the role's default projection for the table.
-				if (Array.isArray(target) && authorizedSelect.length === 0) {
+				if (Array.isArray(target) && authorizedSelect.length === 0 && !previouslyAuthorized) {
 					if (attrsForType) {
 						authorizedSelect = permittedScalarAttributes(attribute_permissions);
 					} else if (canListRelationships()) {
@@ -14368,17 +14351,27 @@ export function makeTable(options): TableResourceClass {
 					} else if (hasNestedQueryOptions(target)) {
 						authorizedSelect = ['*'];
 					} else {
-						delete (target as any).select;
+						clearQueryControl(target, 'select');
 						(target as any)[AUTHORIZATION_SELECT] = true;
 						return true;
 					}
 				}
-				(target as any).select = authorizedSelect;
+				if (relationshipsListed) (authorizedSelect as any)[RELATIONSHIPS_LISTED] = true;
+				if (propertySelection && authorizedSelect.length === 0) return false;
+				setQueryControl(target, 'select', propertySelection ? authorizedSelect[0] : authorizedSelect);
 			} else {
-				target.select = permittedScalarAttributes(attribute_permissions);
+				setQueryControl(target, 'select', permittedScalarAttributes(attribute_permissions));
 			}
 			(target as any)[AUTHORIZATION_SELECT] = true;
-			if (attribute_permissions?.length > 0) (target as any)[ATTRIBUTE_PERMISSION_SELECT] = true;
+			if (attribute_permissions?.length > 0) {
+				const previous = (target as any)[ATTRIBUTE_PERMISSION_SELECT];
+				if (Array.isArray(previous)) {
+					const readable = attributesAsObject(previous, 'read');
+					(target as any)[ATTRIBUTE_PERMISSION_SELECT] = attribute_permissions.filter(
+						(attribute) => readable[attribute.attribute_name]
+					);
+				} else (target as any)[ATTRIBUTE_PERMISSION_SELECT] = propertySelection ? attribute_permissions : true;
+			}
 			return true;
 		} else {
 			return true;
@@ -14453,13 +14446,15 @@ export function makeTable(options): TableResourceClass {
 				(target as any).size !== 0 &&
 				(target as any).name === undefined
 			) {
-				conditions = searchConditions(target);
-				if (!Array.isArray(target) && !(target instanceof URLSearchParams)) (target as any).conditions = conditions;
+				conditions = searchConditions(target).conditions;
+				if (!Array.isArray(target) && !(target instanceof URLSearchParams))
+					setQueryControl(target, 'conditions', conditions);
 			}
 		} else {
 			// search reads the conditions again, so a one-shot iterator is materialized
-			if (!Array.isArray(conditions) && conditions[Symbol.iterator]) target.conditions = Array.from(conditions);
-			conditions = searchConditions(target);
+			if (!Array.isArray(conditions) && conditions[Symbol.iterator])
+				setQueryControl(target, 'conditions', Array.from(conditions));
+			conditions = searchConditions(target).conditions;
 		}
 		if (conditions && someConditionPath(conditions, target, user, checkDenial)) return true;
 		for (let sort = typeof target.sort === 'object' && target.sort; sort; sort = sort.next) {
@@ -14577,11 +14572,6 @@ export function makeTable(options): TableResourceClass {
 		throw new ClientError('Full-text comparator requires a declared @fullText index', 400);
 	}
 
-	function setLoadedFromSource(target: RequestTarget | undefined, loadedFromSource: boolean) {
-		// cache disposition is a per-get result, recorded on the RequestTarget of the get (#1576)
-		// target may be a primitive id on instance-API calls, which can't hold the flag
-		if (target && typeof target === 'object') target.loadedFromSource = loadedFromSource;
-	}
 	function isHiddenExpiry(expiresAt: number | undefined, now?: number) {
 		return !hasSourceGet && expiresAt != undefined && expiresAt < (now ?? Date.now());
 	}
@@ -14836,7 +14826,7 @@ export function makeTable(options): TableResourceClass {
 			if (typeof attribute === 'string') indices[attribute]?.customIndex?.exactDistance?.(order, null);
 		}
 		// read once, so a one-shot iterator gives the preflight and the search the same conditions
-		const conditionList = searchConditions(target);
+		const conditionList = searchConditions(target).conditions;
 		const prepared = TableResource._prepareQueryConditions(
 			cloneConditions(withIdCondition(conditionList, id)),
 			target.operator,

@@ -1420,11 +1420,46 @@ If `true`, forces conditions to execute in the order supplied, disabling Harper'
 
 Trusted server-side calls skip table authorization by default. When delegating a read to `Table.search()` or `Table.get()`, set `checkPermission: true` on the query and pass the authenticated `context` as the second argument. Harper then authorizes the read using `context.user`, including table, selected-property, and full-text source-field permissions. Passing the context alone does not request this check. Record-level restrictions require a synchronous, server-controlled `rowFilter`.
 
-<VersionBadge type="changed" version="v5.4.0" />
+<VersionBadge type="changed" version="v5.5.0" />
 
-Harper authorizes a copy of the query object, leaving the application's object as written. You can reuse one query object, such as a module-level constant, across requests and users: each call checks its own `context.user`, including attribute and related-table permissions. If you observe `loadedFromSource` after a `get`, use a per-get target and read the flag on the object you passed in.
+Harper authorizes a copy of a caller-supplied query object. You can reuse an application template across requests and users: each call checks its own `context.user`, including attribute and related-table permissions. REST, MQTT, MCP and GraphQL root targets created by the transport are narrowed in place for their dispatch. Named relationship selectors are copied before authorization. If you observe `loadedFromSource` after a `get`, use a per-get target and read the flag on the object you passed in.
 
-Harper refuses to authorize a query object that an earlier authorization already narrowed with an error (HTTP 500). For example, do not run a query through `allowRead` yourself and then dispatch it with `checkPermission: true`; pass the original, unauthorized query object instead.
+A delegate may forward an admitted query, or a spread copy with `checkPermission: true`, to another authorized call. The supplied selection is an upper bound: a broader receiving principal cannot restore fields or enumerable relationships that the first admission removed. Start from the original application template when the next caller needs its own full projection.
+
+Data-only queries can use read-only getters backed by private state. Queries with application helper methods need an explicit `[CLONE_QUERY]()` factory so helpers run on a real, fresh instance, including their private fields and bound or arrow receivers:
+
+```javascript
+import { CLONE_QUERY } from 'harper';
+
+class Query {
+	#recordId;
+	conditions = [];
+	select = ['id'];
+	checkPermission = true;
+
+	constructor(recordId = 'e1') {
+		this.#recordId = recordId;
+	}
+
+	restrict = () => {
+		this.conditions.push({ attribute: 'id', value: this.#recordId });
+	};
+
+	[CLONE_QUERY]() {
+		return new Query(this.#recordId);
+	}
+}
+```
+
+An admission hook can call `target.restrict()` on the fresh query. The factory must synchronously construct an equivalent extensible instance with the same prototype, correctly initialized private state, and new helpers bound to that instance. It must not mutate the original, return it, cache a clone, or return a Promise. Harper preserves the source's public data controls and authorization ceilings on the result. It copies condition entries, nested condition groups, selection containers and sort chains; array-valued bounds get independent array shells. It does not recursively clone arbitrary record values or application metadata. Control setters receive copied values. Harper verifies its writes and clears immediately. Selection setters must preserve every element and all own metadata, including symbols and non-enumerable flags; storing the assigned array or copying all its property descriptors is supported. Spreading a selection loses authorization metadata and is rejected. Writable accessors must accept `undefined` when Harper clears a control. Getter-only read controls can stay live when the factory returns equivalent data. `id`, `property`, `select` and `checkPermission` must be writable, and iterable `conditions` need a setter so admission can normalize them. Constructor defaults cannot replace data-valued predicates, selection, record identity or query bounds.
+
+The factory may run more than once during a dispatch, for each copied relationship selector, and during live subscription rechecks. Keep it inexpensive and free of side effects. The framework does not deep-clone arbitrary application state; the factory owns equivalent private state and independent mutable helper state, including public objects, arrays and custom symbol fields. Harper retains that fresh application state rather than replacing it with template references. The factory must carry current application restrictions, including primitive fields used by helpers; constructor defaults are not a substitute. Missing primitive metadata may be copied, but mutable application fields must be initialized by the factory. Factories keep their freshly constructed functions, including filter callbacks, and non-array iterable conditions so their receivers refer to the fresh instance. They must reproduce externally supplied callbacks, iterable predicates and dynamic helper replacements explicitly; missing callbacks or iterable predicates are rejected. Array conditions are copied from the source. Harper cannot verify the semantic equivalence of arbitrary closures, private state or iterable implementations; the factory must preserve their current restrictions, including replacements made after construction. Comparing function source text or iterator prototypes would not establish that equivalence. Do not share mutable private state or closures between the original and its clone. `RequestTarget` subclasses and helper-bearing relationship selectors use the same hook.
+
+Without the hook, application methods, bound functions, arrow helpers and stringification overrides are unsupported and fail closed when copied or accessed. Factory exceptions return a generic `500`; the first exception per query class or plain-object factory is logged server-side. Root copy failures report a descriptive `500`; failures inside an `allowRead` hook retain its `403` denial behavior. Standard iterators and callbacks on plain objects or native query targets retain their existing contracts. Callbacks must use their documented record/event and context arguments, without depending on mutable template state. Class-based callbacks need the cloning hook so their receivers and private state remain correct. Application state setters also need a hook; data-only query-control setters retain copy-local writes. Data-only getters read from the original instance and must not write admission restrictions. Harper may read them more than once during a dispatch or live recheck; keep them inexpensive and free of side effects. Transport-owned targets are authorized in place and do not invoke the factory.
+
+When predicates change, return a fresh iterator. Resetting and returning the same iterator object replays its first snapshot.
+
+Requesting authorization through `context.authorize: true` arms the caller's `checkPermission` flag, and it stays armed. A later trusted call that intentionally skips authorization must explicitly clear the flag and omit `authorize: true`. Keep that choice in server-controlled code.
 
 Set this flag in server-controlled code whenever the endpoint promises authorized access. Never accept its value or copy a permission object from client data.
 
@@ -1441,7 +1476,7 @@ Properties:
 - `id` — Primary key derived from the path
 - `isCollection` — `true` when the request targets a collection
 - `rowFilter` — Synchronous JavaScript predicate applied to candidate records during search. It cannot be set by REST or QUERY request data.
-- `checkPermission` — Trusted server-side code making a direct Resource call may set this to `true` and pass the authenticated `context` to request authorization using `context.user`. See the [Query Object](#checkpermission) for read-query reuse from v5.4.0 and the HTTP 500 refusal of already narrowed objects. Never accept or copy this field or a permission object from client data.
+- `checkPermission` — Trusted server-side code making a direct Resource call may set this to `true` and pass the authenticated `context` to request authorization using `context.user`. See the [Query Object](#checkpermission) for read-query reuse and forwarding from v5.5.0. Never accept or copy this field or a permission object from client data.
 
 Standard `URLSearchParams` methods are available:
 

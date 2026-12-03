@@ -68,6 +68,7 @@ describe('scopedImport', () => {
 		};
 		const result = await scopedImport(join(__dirname, 'fixtures', 'uses-harperdb.cjs'), scope);
 		expect(result.Resource).to.be.a('function');
+		assert.strictEqual(result.CLONE_QUERY, Symbol.for('harper.cloneQuery'));
 		expect(result.tables).to.exist;
 		expect(result.defineTable).to.be.a('function');
 		expect(result.defineResource).to.be.a('function');

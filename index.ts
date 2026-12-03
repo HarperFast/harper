@@ -9,7 +9,7 @@ if (!workerThreads.isMainThread) {
 }
 
 // Regular exports (don't require the same initialization as the globals at the end of this file do)
-export { RequestTarget } from './resources/RequestTarget.ts';
+export { RequestTarget, CLONE_QUERY } from './resources/RequestTarget.ts';
 export { flushDatabases } from './resources/databases.ts';
 export {
 	registerReplicatedApplyFailureListener,
