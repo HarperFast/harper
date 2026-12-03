@@ -341,7 +341,7 @@ Where a storage quota limits the instance, as on Fabric clusters that Harper hos
 
 #### Older servers
 
-An archive is uploaded with its own operation, `restore_backup_archive`, which a server without archive restore refuses and restores nothing: v5.1 to v5.4 answer that the operation was not found (status code 400), and earlier releases refuse the multipart upload (status code 415). Sent as `restore_backup`, an older server would ignore the archive and restore its latest managed backup, so `restore_backup` refuses a `payload` with status code 400. This holds behind a load balancer whose nodes run different versions, where one request can reach a new node and the next an old one.
+An archive is uploaded with its own operation, `restore_backup_archive`, which a server without archive restore refuses and restores nothing: v5.1 to v5.4 answer that the operation was not found (status code 400), and earlier releases refuse the multipart upload (status code 415). Sent as `restore_backup`, an older server would ignore the archive and restore its latest managed backup, so `restore_backup` refuses a `payload` with status code 400. It refuses a `file` field the same way, which a CLI before v5.5 sends for `harper restore_backup file=./data.tar.gz`. This holds behind a load balancer whose nodes run different versions, where one request can reach a new node and the next an old one.
 
 The CLI reports either refusal as a server that predates archive restore. `harper restore_backup ./data.tar.gz`, with no `file=`, is refused rather than read as a restore of the latest managed backup.
 

@@ -250,11 +250,16 @@ export async function finishOutstandingRestore(databaseDir: string, reload?: () 
 	}
 }
 
-/** Under the claim: what an earlier receipt on this target allows; returns the attempt taken over. */
-function admitOverEarlierReceipt(
+/**
+ * Under the claim: what an earlier receipt on this target allows; returns the attempt taken over. An archive
+ * upload also asks before it is read, where `replacesRestartRestore` is an on_restart request, which may
+ * take over a pending restart restore.
+ */
+export function admitOverEarlierReceipt(
 	databaseDir: string,
 	databaseName: string,
-	route: RestoreRoute
+	route: RestoreRoute,
+	{ replacesRestartRestore = false } = {}
 ): RestoreReceipt | undefined {
 	const read = readRestoreReceipt(databaseDir);
 	if (read.kind === 'absent') return undefined;
@@ -276,7 +281,7 @@ function admitOverEarlierReceipt(
 	// its staging area may hold the only copy of what it began installing, so only it may finish or withdraw
 	if (isStagedReceipt(earlier) && earlier.state !== 'terminal') throw interruptedArchiveRestore(databaseName, earlier);
 	// a terminal restart restore is no longer scheduled, so any restore may take its target over
-	if (earlier.route === 'on_restart' && earlier.state !== 'terminal') {
+	if (earlier.route === 'on_restart' && earlier.state !== 'terminal' && !replacesRestartRestore) {
 		const pending = `Database '${databaseName}' has a pending restart restore (job ${earlier.job_id ?? earlier.operation_id}, ${earlier.state})`;
 		throw new ClientError(
 			route === 'offline'

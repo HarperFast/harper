@@ -64,8 +64,11 @@ interface StagedPart {
 	destination: string;
 	/** Where the replaced generation goes: inside this part's own area, so the move never crosses a filesystem. */
 	previous: string;
-	/** Of the staged directory, which a rename keeps: what proves the part was installed. */
-	dev?: string;
+	/**
+	 * Of the staged directory, which a rename keeps: what proves the part was installed. The inode alone:
+	 * the path and `assertRenamable` pin the filesystem, and a device number can change across a reboot or
+	 * remount, which is when a resume needs this.
+	 */
 	ino?: string;
 }
 
@@ -600,9 +603,8 @@ export function archiveRouter(
 	};
 }
 
-function identity(path: string): { dev: string; ino: string } {
-	const stats = statSync(path, { bigint: true });
-	return { dev: String(stats.dev), ino: String(stats.ino) };
+function identity(path: string): { ino: string } {
+	return { ino: String(statSync(path, { bigint: true }).ino) };
 }
 
 export function withIdentities(parts: StagedPart[]): StagedPart[] {
@@ -654,8 +656,7 @@ type PartAction = 'move-aside-and-install' | 'install' | 'installed';
 
 function sameInode(path: string, part: StagedPart): boolean {
 	try {
-		const stats = statSync(path, { bigint: true });
-		return String(stats.dev) === part.dev && String(stats.ino) === part.ino;
+		return String(statSync(path, { bigint: true }).ino) === part.ino;
 	} catch (error: any) {
 		if (error?.code === 'ENOENT') return false;
 		throw error;

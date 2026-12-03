@@ -644,6 +644,12 @@ async function restoreBackupRequest(json: OperationRequestBody): Promise<JobResu
 			`send an archive as operation '${terms.OPERATIONS_ENUM.RESTORE_BACKUP_ARCHIVE}': a server that predates archive restore ignores restore_backup's payload and restores its latest managed backup`
 		);
 	}
+	// a CLI before v5.5 sends file= as a field, which would otherwise be ignored and the latest managed backup restored
+	if ((json as any).file !== undefined) {
+		throw new ClientError(
+			`'file' is a CLI option that uploads the archive as operation '${terms.OPERATIONS_ENUM.RESTORE_BACKUP_ARCHIVE}'; restore_backup takes no archive. Use a v5.5 or later CLI, or send the archive as the payload of ${terms.OPERATIONS_ENUM.RESTORE_BACKUP_ARCHIVE}`
+		);
+	}
 	return executeJob(json);
 }
 

@@ -32,9 +32,14 @@ import {
 	type StagedRecord,
 } from './archiveStaging.ts';
 import type { BackupArchiveManifest } from './backupArchiveManifest.ts';
-import { interruptedArchiveRestoreReceipt, readRestoreReceipt, isStagedReceipt } from './restoreReceipt.ts';
+import { interruptedArchiveRestoreReceipt, readRestoreReceipt } from './restoreReceipt.ts';
 import { runRestoreChild } from './restoreChildRunner.ts';
-import { interruptedArchiveRestore, publishRestore, type StagedRestoreSource } from './restorePublication.ts';
+import {
+	admitOverEarlierReceipt,
+	finishOutstandingRestore,
+	publishRestore,
+	type StagedRestoreSource,
+} from './restorePublication.ts';
 import {
 	backupDirForDatabase,
 	readRestoreRequest,
@@ -97,21 +102,18 @@ function archiveTarget(databaseName: string, { offline = false } = {}): { databa
 	return { databaseDir, blobRoots: getBlobPathsForDatabaseName(databaseName) };
 }
 
-/** Before an upload is read: an interrupted archive restore owns the target until it is resumed or cancelled. */
-function assertTargetAdmitsArchive(databaseName: string, databaseDir: string): void {
-	const read = readRestoreReceipt(databaseDir);
-	if (read.kind === 'unreadable') {
-		throw new ClientError(
-			`Database '${databaseName}' has a restore record that cannot be read (${read.reason}); remove it with restore_backup cancel=true first`,
-			409
-		);
-	}
-	if (read.kind !== 'valid') return;
-	const earlier = read.receipt;
-	if (earlier.state === 'committed') {
-		throw new ClientError(`Database '${databaseName}' is finishing an earlier restore; retry shortly`, 409);
-	}
-	if (isStagedReceipt(earlier) && earlier.state !== 'terminal') throw interruptedArchiveRestore(databaseName, earlier);
+/**
+ * Before an upload is read, what the claim would refuse. With Harper stopped nothing else finishes a
+ * committed restore, and the claim would finish it first, so this does too.
+ */
+async function assertTargetAdmitsArchive(
+	databaseName: string,
+	databaseDir: string,
+	route: 'online' | 'offline',
+	onRestart = false
+): Promise<void> {
+	if (route === 'offline') await finishOutstandingRestore(databaseDir);
+	admitOverEarlierReceipt(databaseDir, databaseName, route, { replacesRestartRestore: onRestart });
 }
 
 interface StagedArchive {
@@ -238,7 +240,7 @@ export async function restoreBackupFromUpload(
 	const { databaseDir, blobRoots } = archiveTarget(options.databaseName);
 	// the authoritative check runs under the membership fence; this one saves reading an upload that would be refused
 	assertNoReplicationPeers(options.databaseName);
-	assertTargetAdmitsArchive(options.databaseName, databaseDir);
+	await assertTargetAdmitsArchive(options.databaseName, databaseDir, 'online', options.onRestart);
 	const contentLength = Number((payload as any).requestContentLength);
 	const { stagingDir, record } = await stageArchive(payload, {
 		databaseName: options.databaseName,
@@ -315,7 +317,7 @@ export async function restoreArchiveOffline(request: any, file: string) {
 	}
 	const { databaseName } = options;
 	const { databaseDir, blobRoots } = archiveTarget(databaseName, { offline: true });
-	assertTargetAdmitsArchive(databaseName, databaseDir);
+	await assertTargetAdmitsArchive(databaseName, databaseDir, 'offline');
 	const unreadable = (error: any) =>
 		Object.assign(new ClientError(`Cannot read the archive '${file}': ${error?.code ?? error?.message}`), {
 			cause: error,

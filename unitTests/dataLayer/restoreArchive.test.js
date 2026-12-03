@@ -8,6 +8,7 @@ const { ClientError } = require('#src/utility/errors/hdbError');
 const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const {
 	existsSync,
+	mkdirSync,
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
@@ -1515,6 +1516,21 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.archived);
 		});
 
+		it('refuses an upload without on_restart over a pending restart restore of a backup, before reading it', async function () {
+			const fixture = await seededDatabase();
+			await createBackup({ database: fixture.name });
+			const { result } = await requestRestore(fixture.name, { on_restart: true });
+			assert.ok(result instanceof DeferredJobCompletion);
+			const payload = Readable.from([fixture.archive]);
+			await assert.rejects(
+				restoreBackupFromUpload({ ...SU, database: fixture.name, payload }, () => assert.fail('nothing is queued')),
+				(error) => error.statusCode === 409 && /pending restart restore/.test(error.message)
+			);
+			assert.strictEqual(payload.readableDidRead, false);
+			assert.deepStrictEqual(stagingLeft(fixture.name), []);
+			await requestRestore(fixture.name, { cancel: true });
+		});
+
 		it('is withdrawn whole by cancel=true before it began, staging included', async function () {
 			const fixture = await seededDatabase();
 			await requestRestoreOnRestart(fixture, { retain_previous: false });
@@ -1536,6 +1552,44 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			assert.strictEqual(result.restored_from, file);
 			assert.strictEqual(result.restored_to, fixture.dir);
 			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.archived);
+			assert.deepStrictEqual(stagingLeft(fixture.name), []);
+		});
+
+		it('finishes a committed restore an earlier one left, which nothing else would with Harper stopped, then restores', async function () {
+			const fixture = await seededDatabase();
+			const file = join(scratch, `${fixture.name}.tar.gz`);
+			writeFileSync(file, fixture.archive);
+			await closeDatabase(fixture.name);
+			// a directory in the marker's place makes clearing it, the publication step, fail as a real unlink does
+			const markerPath = restoringMarkerPath(fixture.dir);
+			let marker;
+			const restoreRunner = replaceExport(restoreChildRunnerModule, 'runRestoreChild', async (...args) => {
+				const evidence = await runRestoreChild(...args);
+				if (args[0] === 'apply-and-prove') {
+					marker = readFileSync(markerPath);
+					rmSync(markerPath);
+					mkdirSync(join(markerPath, 'occupied'), { recursive: true });
+				}
+				return evidence;
+			});
+			try {
+				await assert.rejects(
+					restoreArchiveOffline({ database: fixture.name }, file),
+					/was applied and proven but could not be published/
+				);
+			} finally {
+				restoreRunner();
+			}
+			rmSync(markerPath, { recursive: true });
+			writeFileSync(markerPath, marker);
+			assert.strictEqual(receiptOf(fixture.dir).state, 'committed');
+
+			const result = await restoreArchiveOffline({ database: fixture.name }, file);
+
+			assert.strictEqual(result.restored_from, file);
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.archived);
+			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+			assert.strictEqual(restoreMarkerPresent(fixture.dir), false);
 			assert.deepStrictEqual(stagingLeft(fixture.name), []);
 		});
 
@@ -1629,6 +1683,11 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 				(error) => error.statusCode === 400 && /as operation 'restore_backup_archive'/.test(error.message)
 			);
 			assert.strictEqual(payload.readableDidRead, false);
+			// a CLI before v5.5 sends file= as a field, which restore_backup would otherwise ignore
+			await assert.rejects(
+				managed.operation_function({ ...SU, operation: 'restore_backup', database: 'x', file: './x.tar.gz' }),
+				(error) => error.statusCode === 400 && /v5.5 or later CLI/.test(error.message)
+			);
 			const upload = getOperationFunction({ operation: 'restore_backup_archive' });
 			// the same job, and so the same permission and operations-allowlist entry
 			assert.strictEqual(upload.job_operation_function, managed.job_operation_function);

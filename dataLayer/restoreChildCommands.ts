@@ -231,6 +231,8 @@ interface ProveOptions {
 	 * can write or remove a file here.
 	 */
 	checkBlobsIn?: string[];
+	/** A second proof of a generation an earlier one already raised the blob file-ID floor of. */
+	recheck?: boolean;
 }
 
 async function prove(args: ApplyAndProveArgs, options: ProveOptions = {}): Promise<RestoreEvidence> {
@@ -257,11 +259,14 @@ async function prove(args: ApplyAndProveArgs, options: ProveOptions = {}): Promi
 				409
 			);
 		}
-		// a counter seeded from the files on disk alone would hand out ids these records, or their history, reference
+		// a counter seeded from the files on disk alone would hand out ids these records, or their history,
+		// reference. A managed backup's blob snapshot holds every file its history kept, so only an archive's
+		// first proof (before the database closes) or an engine-only restore reads that history for the floor.
 		const auditStore = (generation.rootStore as any).auditStore;
+		const readHistory = !options.recheck && (staged || options.engineOnly);
 		await raiseBlobFileIdFloor(
 			auditStore,
-			Math.max(assessment.highestFileId, await highestAuditedBlobFileId(auditStore))
+			Math.max(assessment.highestFileId, readHistory ? await highestAuditedBlobFileId(auditStore) : 0)
 		);
 		const blobs: RestoreEvidence['blobs'] =
 			blobIntegrity === 'failed'
@@ -296,12 +301,19 @@ function proveAgainstLiveBlobs(
 	args: ApplyAndProveArgs,
 	stagingDir: string,
 	liveRoots: string[],
-	scanEveryStore: boolean
+	firstProof: boolean
 ): Promise<RestoreEvidence> {
 	const blobRoots = liveRoots.map((_, index) => join(stagingDir, 'no-blobs', String(index)));
 	return prove(
 		{ ...args, blobRoots },
-		{ blobRoots, scanEveryStore, source: 'archive', engineOnly: true, checkBlobsIn: liveRoots }
+		{
+			blobRoots,
+			scanEveryStore: firstProof,
+			recheck: !firstProof,
+			source: 'archive',
+			engineOnly: true,
+			checkBlobsIn: liveRoots,
+		}
 	);
 }
 
@@ -514,7 +526,7 @@ async function applyStagedAndProve(args: ApplyAndProveArgs): Promise<RestoreEvid
 		const staged = record.evidence as unknown as RestoreEvidence;
 		if (checksLiveBlobs(record) && !rechecked) {
 			// resumed after the engine part was installed
-			rechecked = await prove(args, { source: 'archive', engineOnly: true });
+			rechecked = await prove(args, { source: 'archive', engineOnly: true, recheck: true });
 		}
 		return {
 			...staged,

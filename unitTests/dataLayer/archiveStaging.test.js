@@ -129,6 +129,16 @@ describe('archive staging', function () {
 			}
 		});
 
+		it('resumes after a reboot or remount renumbered the device, recognizing its directories by inode', function () {
+			stage();
+			crashAfter(2);
+			// a record that also held the device number from before, which a remount of btrfs, ZFS or NFS changes
+			record = { ...record, parts: record.parts.map((part) => ({ ...part, dev: '1' })) };
+			verifyStagedSwap(record, databaseDir, blobRoots);
+			applyStagedSwap(record);
+			assertInstalled();
+		});
+
 		it('fails closed where the disk does not say what happened', function () {
 			stage();
 			// the old generation was moved aside, and something recreated the destination since
@@ -461,7 +471,7 @@ describe('archive staging', function () {
 				const path = area(databases, databaseName, id);
 				const destination = join(databases, databaseName);
 				mkdirSync(destination, { recursive: true });
-				const stats = statSync(installed ? destination : join(path, 'db'), { bigint: true });
+				const { ino } = statSync(installed ? destination : join(path, 'db'), { bigint: true });
 				writeStagedRecord(path, {
 					version: 1,
 					staging_id: id,
@@ -477,8 +487,7 @@ describe('archive staging', function () {
 							staged: join(path, 'db'),
 							destination,
 							previous: join(path, 'previous', 'db'),
-							dev: String(stats.dev),
-							ino: String(stats.ino),
+							ino: String(ino),
 						},
 					],
 					created_at: createdAt,
