@@ -139,6 +139,26 @@ describe('archive staging', function () {
 			assertInstalled();
 		});
 
+		it('refuses as installed a destination on another filesystem whose inode number matches', function () {
+			// a second writable filesystem: tmpfs on Linux; elsewhere there is none to mount without privileges
+			const other = '/dev/shm';
+			if (!existsSync(other) || statSync(other).dev === statSync(root).dev) this.skip();
+			stage();
+			crashAfter(Infinity);
+			const elsewhere = mkdtempSync(join(other, 'harper-installed-'));
+			try {
+				// as a volume mounted over the destination after the swap, whose directory has the recorded inode
+				const [engine] = record.parts;
+				record = {
+					...record,
+					parts: [{ ...engine, destination: elsewhere, ino: String(statSync(elsewhere, { bigint: true }).ino) }],
+				};
+				assert.throws(() => applyStagedSwap(record), /is gone and the destination is not the staged directory/);
+			} finally {
+				rmSync(elsewhere, { recursive: true, force: true });
+			}
+		});
+
 		it('fails closed where the disk does not say what happened', function () {
 			stage();
 			// the old generation was moved aside, and something recreated the destination since

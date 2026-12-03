@@ -65,8 +65,8 @@ interface StagedPart {
 	/** Where the replaced generation goes: inside this part's own area, so the move never crosses a filesystem. */
 	previous: string;
 	/**
-	 * Of the staged directory, which a rename keeps: what proves the part was installed. The inode alone:
-	 * the path and `assertRenamable` pin the filesystem, and a device number can change across a reboot or
+	 * Of the staged directory, which a rename keeps: what proves the part was installed, with the
+	 * filesystem compared live (`installedHere`), since a device number can change across a reboot or
 	 * remount, which is when a resume needs this.
 	 */
 	ino?: string;
@@ -405,7 +405,7 @@ function removeExpiredCharges(location: string): void {
 }
 
 function hasInstalledPart(record: StagedRecord): boolean {
-	return record.parts.some((part) => sameInode(part.destination, part));
+	return record.parts.some(installedHere);
 }
 
 /**
@@ -663,13 +663,28 @@ function sameInode(path: string, part: StagedPart): boolean {
 	}
 }
 
+/**
+ * An inode number names a directory only within its filesystem, so an installed part is also checked to
+ * be on the filesystem of its staging area, which outlives the rename. Both are read now: a device number
+ * a reboot or remount renumbered changes on both sides.
+ */
+function installedHere(part: StagedPart): boolean {
+	if (!sameInode(part.destination, part)) return false;
+	try {
+		return statSync(part.destination).dev === statSync(dirname(part.staged)).dev;
+	} catch (error: any) {
+		if (error?.code === 'ENOENT') return false;
+		throw error;
+	}
+}
+
 /** Decided from the disk alone, so a retry after any crash runs the same table. */
 function partAction(part: StagedPart): PartAction {
 	const staged = pathPresent(part.staged);
 	const destination = pathPresent(part.destination);
 	const previous = pathPresent(part.previous);
 	if (!staged) {
-		if (destination && sameInode(part.destination, part)) return 'installed';
+		if (destination && installedHere(part)) return 'installed';
 		throw new Error(
 			`Restore staging for ${part.destination} is gone and the destination is not the staged directory; the swap cannot continue`
 		);
