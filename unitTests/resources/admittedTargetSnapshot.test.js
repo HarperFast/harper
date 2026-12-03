@@ -25,6 +25,17 @@ describe('admittedTargetSnapshot', () => {
 		assert.strictEqual(admittedTargetSnapshot(target('/narrowed', { select: select() })), first);
 	});
 
+	it('refuses writes through URLSearchParams methods, which freezing does not reach', () => {
+		const snapshot = admittedTargetSnapshot(target('/searched?a=1'));
+		for (const write of [() => snapshot.set('a', '2'), () => snapshot.append('b', '1'), () => snapshot.delete('a')])
+			assert.throws(write, TypeError);
+		assert.strictEqual(snapshot.get('a'), '1');
+		const copy = cloneRequestTarget(snapshot);
+		copy.set('a', '2');
+		assert.strictEqual(copy.get('a'), '2');
+		assert.strictEqual(admittedTargetSnapshot(target('/searched?a=1')).get('a'), '1');
+	});
+
 	it('does not share the caller’s objects, or freeze them', () => {
 		const select = ['a'];
 		const query = target('/unshared', { select });
