@@ -6,7 +6,7 @@
  * JSON body or SSE iterable). The Fastify adapter (operations port) and
  * Harper-HTTP adapter (application port) each translate to/from this shape.
  *
- * All spec MUSTs from MCP §basic/transports (rev 2025-06-18) live here:
+ * All spec MUSTs from MCP §basic/transports (rev 2025-11-25) live here:
  *   - Origin validation
  *   - Mcp-Session-Id lifecycle
  *   - MCP-Protocol-Version enforcement

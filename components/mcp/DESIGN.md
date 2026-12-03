@@ -10,7 +10,8 @@ Index of every design note: [DESIGN.md](../../DESIGN.md).
 
 ## MCP protocol surface (`components/mcp/`)
 
-The MCP Streamable-HTTP transport (spec `2025-06-18`) is served at `/mcp` under **two profiles**: an
+The MCP Streamable-HTTP transport (spec `2025-11-25`; `2025-06-18` and `2025-03-26` are also negotiated) is
+served at `/mcp` under **two profiles**: an
 _operations_ profile (mounted on the Fastify operations server) and an _application_ profile (mounted on
 the Harper application HTTP server). Both share `transport.ts` (the JSON-RPC dispatcher) but differ in what
 they expose — operations surfaces management operations as tools; application surfaces exported
@@ -64,14 +65,14 @@ A handful of design points are non-obvious and easy to break:
   is fanned out over ITC (`MCP_CLIENT_RESPONSE`) and the worker holding the promise resolves it (mirrors
   `components/status/crossThread.ts`). Request ids are `srv-${randomUUID()}` — **not** a per-worker counter,
   which would collide on `(sessionId, id)` across workers and misroute responses. Methods are capability-gated
-  (`METHOD_CAPABILITY`) against the client capabilities captured at `initialize`; the registry is bounded
-  (timeout + high-water-mark) so a non-responding client can't leak promises.
+  (`METHOD_CAPABILITY`) against the client capabilities captured at `initialize`, and by elicitation mode and
+  `sampling.tools` (`undeclaredRequestShape`; `elicitation: {}` means form only, per 2025-11-25); the registry is
+  bounded (timeout + high-water-mark) so a non-responding client can't leak promises.
 
 - **Session creation is bounded per client, not by what the client sends.** The application profile accepts
   anonymous `initialize`, and each session is a `system.mcp_session` row kept for the idle timeout. So
-  `initialize` persists only the capability names `METHOD_CAPABILITY` gates on (as `{}`, or `elicitation: { url: {} }`
-  for URL mode), never the client's object, and `tryAdmitInitialize` throttles creation per client identity — on by
-  default, unlike the
+  `initialize` persists only the capability names `METHOD_CAPABILITY` gates on and the sub-capabilities in
+  `GATED_CLIENT_SUBCAPABILITIES` (each as `{}`), never the client's object, and `tryAdmitInitialize` throttles creation per client identity — on by default, unlike the
   `tools/call` per-client bucket, because creation is what writes to disk. This bounds sessions created and
   then abandoned; a client that keeps N sessions alive pays a request per session per idle window, like any
   request flood. A fixed lifetime for anonymous sessions would bound that too, at the cost of breaking every
@@ -100,22 +101,6 @@ A handful of design points are non-obvious and easy to break:
   rejected: replication is asynchronous, so the request after `initialize` can reach a node the row has not; every
   request would write a replicated row (`touchSession`); and the subscription fences in `subscriptionState.ts`
   assume one owning node.
-
-- **An `mcpTools` URL elicitation is the one throw answered with a JSON-RPC error (#4678).** `UrlElicitationRequiredError`
-  (`elicitation.ts`) carries a brand (`Symbol.for`, since an application may load its own copy of the module);
-  `makeCustomMethodHandler` rethrows it, and the transport validates it again, then replies with -32042 and
-  `data.elicitations[]` (spec 2025-11-25) or with an `isError` result carrying the same links. It is the call's own
-  reply, so nothing is kept between the call and the client's retry, and a stateless profile can send it. Which reply
-  is `urlElicitationDelivery`. A session's declared `elicitation.url` decides (the declaration, not the negotiated
-  version: URL mode is 2025-11-25 and Harper negotiates 2025-06-18); `mcp.application.urlElicitation: error` only fills
-  in where capabilities are unknown, which is every stateless call, so it never overrides a client's declaration;
-  `result` always sends the result. Always sending -32042 was rejected: the spec forbids a mode the client did not
-  declare, and a client that lacks it drops the links with the error's `data`. Reading
-  `_meta["io.modelcontextprotocol/clientCapabilities"]` was rejected too: that is the 2026-07-28 era (#1548), which
-  must not emit -32042 and which Harper does not serve. There, URL mode is an `input_required` result whose
-  `inputRequests` hold `elicitation/create` `{ mode: 'url', url, message }`, answered by a retry; the thrown error
-  maps onto it with `elicitationId` as the key, and the tool re-checks its own state, so no `requestState` is needed.
-  Harper sends no `notifications/elicitation/complete`, which needs a stream to the client and is gone in 2026-07-28.
 
 - **Application tools must be rebuilt after JS resources register, not just on schema changes.** The
   application-profile tool scan (`registerApplicationTools`) runs at MCP component boot and on schema-change
@@ -182,12 +167,12 @@ A handful of design points are non-obvious and easy to break:
   1. **The `operations` allowlist.** `verifyOperationsAllowlist` runs _ahead of every privilege
      early-return_ in `verifyPerms` (harper#2176), super_user and structure_user included, so a
      helper that short-circuits on a privilege flag advertises tools that fail closed on call.
-  2. **The `api_name` alias.** Dispatch tests the handler's canonical `api_name`, and nine ops are
+  2. **The `api_name` alias.** Dispatch tests the handler's canonical `api_name`, and eight ops are
      published under a different name — `create_schema`/`drop_schema` (handlers
      `createSchema`/`dropSchema`, api_names `create_database`/`drop_database`),
      `describe_database`→`describe_schema`, `search_by_id`→`search_by_hash`, and the legacy
      `add_`/`package_`/`deploy_custom_function_project` → `add_`/`package_`/`deploy_component`,
-     `delete_records_before`→`delete_files_before`, `restore_backup_archive`→`restore_backup`. Matching the raw tool name disagrees in BOTH
+     `delete_records_before`→`delete_files_before`. Matching the raw tool name disagrees in BOTH
      directions. The alias table is hand-maintained because `OPERATION_FUNCTION_MAP` pulls in the
      server and cannot be imported here; `unitTests/utility/operation_authorization.test.js` compares
      discovery with gate 1 for every dispatched operation, so a drift fails there. Discovery still
