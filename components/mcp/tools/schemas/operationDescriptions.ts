@@ -243,5 +243,5 @@ export const OPERATION_DESCRIPTIONS: Record<string, string> = {
 
 	// get_metrics: resources/analytics/read.ts (analytics.getOp) — Alias for get_analytics.
 	get_metrics:
-		'Alias for get_analytics. Returns analytics metric values with optional attribute filtering and time windowing. Pair with list_metrics to discover available metrics.',
+		'Alias for get_analytics. Returns analytics metric values with optional attribute filtering, time windowing, and time bucketing (bucket_ms). Pair with list_metrics to discover available metrics.',
 };

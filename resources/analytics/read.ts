@@ -234,8 +234,8 @@ export async function* bucketResults(
 			openBucket = bucket;
 		}
 		keyParts.length = 0;
-		keyParts.push(bucket, nodeKey ?? null);
-		for (const attribute of SERIES_ATTRIBUTES) keyParts.push(input[attribute] ?? null);
+		keyParts.push(bucket, keyPart(nodeKey));
+		for (const attribute of SERIES_ATTRIBUTES) keyParts.push(keyPart(input[attribute]));
 		const key = JSON.stringify(keyParts);
 		let accumulator = open.get(key);
 		if (!accumulator) {
@@ -255,30 +255,38 @@ export async function* bucketResults(
 	for (const accumulator of open.values()) yield finishBucket(accumulator);
 }
 
+// Harper's BigInt.prototype.toJSON throws
+function keyPart(value: unknown) {
+	return typeof value === 'bigint' ? `${value}n` : (value ?? null);
+}
+
 function foldIntoBucket(accumulator: BucketAccumulator, input: Metric, time: number) {
 	const weight = Number.isFinite(input.bucketRows) && input.bucketRows > 0 ? input.bucketRows : 1;
 	const isLatest = time >= accumulator.latest;
 	if (isLatest) accumulator.latest = time;
-	accumulator.rows += weight;
 	const cumulative = input.cumulative === true;
-	// a series that turns cumulative (or stops being) within a bucket starts over from its newest row
-	if (isLatest && (cumulative || accumulator.row.cumulative === true)) {
+	if (isLatest && cumulative !== (accumulator.row.cumulative === true)) {
 		accumulator.row = { id: accumulator.row.id };
 		accumulator.sums = Object.create(null);
 		accumulator.weights = Object.create(null);
-		accumulator.total = accumulator.count = 0;
+		accumulator.total = accumulator.count = accumulator.rows = 0;
 	}
+	accumulator.rows += weight;
 	if (cumulative) {
 		if (isLatest) {
 			const { bucketRows: _bucketRows, ...newest } = input;
-			Object.assign(accumulator.row, newest, { id: accumulator.row.id });
+			accumulator.row = { ...newest, id: accumulator.row.id };
 		}
 		return;
 	}
 	if (accumulator.row.cumulative === true) return;
 	const { row, sums, weights } = accumulator;
-	// `ratio` is total over count, and a period with one sample is stored without one
-	if (Number.isFinite(input.total) && Number.isFinite(input.count)) {
+	// `ratio` is total over count, and a period with one sample is stored without one; a peer's folded
+	// row has averaged its total and count over different rows, so its own ratio carries the sum
+	if (weight > 1 && Number.isFinite(input.ratio) && Number.isFinite(input.count)) {
+		accumulator.total += input.ratio * input.count * weight;
+		accumulator.count += input.count * weight;
+	} else if (Number.isFinite(input.total) && Number.isFinite(input.count)) {
 		accumulator.total += input.total * weight;
 		accumulator.count += input.count * weight;
 	}
@@ -287,12 +295,13 @@ function foldIntoBucket(accumulator: BucketAccumulator, input: Metric, time: num
 		if (attribute === 'id' || attribute === 'bucketRows') continue;
 		const value = input[attribute];
 		const kind = measureKind(attribute);
-		if (kind === NEWEST || typeof value !== 'number' || !Number.isFinite(value)) {
-			if (isLatest) row[attribute] = value;
+		if (kind === MAX) {
+			if (Number.isFinite(value))
+				row[attribute] = Number.isFinite(row[attribute]) ? Math.max(row[attribute], value) : value;
 			continue;
 		}
-		if (kind === MAX) {
-			row[attribute] = typeof row[attribute] === 'number' ? Math.max(row[attribute], value) : value;
+		if (kind === NEWEST || typeof value !== 'number' || !Number.isFinite(value)) {
+			if (isLatest) row[attribute] = value;
 			continue;
 		}
 		// the newest value stands in when no row weighs in, e.g. a percentile with no `count`
@@ -306,7 +315,7 @@ function foldIntoBucket(accumulator: BucketAccumulator, input: Metric, time: num
 
 function finishBucket({ row, rows, sums, weights, total, count }: BucketAccumulator): Metric {
 	for (const attribute in sums) row[attribute] = sums[attribute] / weights[attribute];
-	if ('ratio' in row && count > 0) row.ratio = total / count;
+	if (count > 0) row.ratio = total / count;
 	row.bucketRows = rows;
 	return row;
 }
