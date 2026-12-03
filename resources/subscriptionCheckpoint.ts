@@ -65,9 +65,8 @@ export function loadPosition(saved: unknown): LogPosition | undefined {
 		Number.isSafeInteger(offset) &&
 		sequence >= 0 &&
 		offset >= 0 &&
-		Number.isFinite(timestamp) &&
 		// only the start of a log names no transaction
-		timestamp > 0 === sequence > 0
+		(sequence > 0 ? timestamp > 0 && Number.isFinite(timestamp) : offset === 0 && timestamp === 0)
 	)
 		return { sequence, offset, timestamp };
 }
