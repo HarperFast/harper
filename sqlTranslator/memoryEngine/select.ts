@@ -366,6 +366,9 @@ function compileJoins(select: any, query: any) {
 
 const columnName = (col: any) => col.as || col.columnid || col.toString();
 
+/** A result key and its evaluator; a plain column also names the table and column it reads. */
+type ProjectionEntry = [key: string, evaluate: Evaluator, table?: string, columnid?: string];
+
 function compileSelectStar(query: any, aliases: string[]): ((r: any, env: Env) => void)[] {
 	const steps: ((r: any, env: Env) => void)[] = [];
 	for (const alias of aliases) {
@@ -384,7 +387,7 @@ function compileSelect1(select: any, query: any) {
 	query.xcolumns = {};
 	query.selectColumns = {};
 	query.dirtyColumns = false;
-	const entries: [string, Evaluator][] = [];
+	const entries: ProjectionEntry[] = [];
 	let after: ((r: any, env: Env) => void)[] = [];
 	const cc = contextP(query);
 	const addColumn = (columnid: any) => {
@@ -416,7 +419,7 @@ function compileSelect1(select: any, query: any) {
 				} else {
 					const table = literal(tbid);
 					const columnid = literal(col.columnid);
-					entries.push([key, (env) => env.s[table][columnid]]);
+					entries.push([key, (env) => env.s[table][columnid], table, columnid]);
 				}
 			} else {
 				const table = literal(tbid);
@@ -469,9 +472,29 @@ function compileSelect2(select: any, query: any): (env: Env) => any {
 		distinctOn = (r, env) => JSON.stringify(exprs.map((f: any) => f(r, env)));
 		query.removeKeys.push('$$distinctOn');
 	}
+	const keys: string[] = entries.map((entry: ProjectionEntry) => entry[0]);
+	const evaluators: Evaluator[] = entries.map((entry: ProjectionEntry) => entry[1]);
+	const count = keys.length;
+	const table = entries[0]?.[2];
+	if (
+		table !== undefined &&
+		after.length === 0 &&
+		orderSteps.length === 0 &&
+		!distinctOn &&
+		entries.every((entry: ProjectionEntry) => entry[2] === table)
+	) {
+		// every column is a plain read of one table's row (legacy SQL's final SELECT), so read the row directly
+		const columns: string[] = entries.map((entry: ProjectionEntry) => entry[3]);
+		return (env) => {
+			const row = env.s[table];
+			const r: any = {};
+			for (let i = 0; i < count; i++) r[keys[i]] = row[columns[i]];
+			return r;
+		};
+	}
 	return (env) => {
 		const r: any = {};
-		for (const [key, evaluate] of entries) r[key] = evaluate(env);
+		for (let i = 0; i < count; i++) r[keys[i]] = evaluators[i](env);
 		for (const step of after) step(r, env);
 		for (const [key, value] of orderSteps) r[key] = value(r, env);
 		if (distinctOn) r['$$distinctOn'] = distinctOn(r, env);
