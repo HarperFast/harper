@@ -94,7 +94,7 @@ Harper keeps a quiet topic's position current while the client is connected, and
 - This works from the first save of a new subscription, including on a cluster whose nodes have just joined.
 - A late message that was delivered but not acknowledged before the disconnect is sent again on reconnect.
 - Messages the client already acknowledged are not sent again, for up to 1,000 remembered acknowledgements per session (500 of them for QoS 1). Past that limit, or after Harper stops without saving the session, some acknowledged QoS 1 messages can be delivered again.
-- When audit retention has removed the point a node's history was read to, Harper reads what is left of that node's history by timestamp from the saved position, as earlier versions did, so a late message from that node can still be missed. The session is reset only when a message it held unacknowledged is older than the audit retention, as it is when the saved position itself is.
+- When audit retention has removed the point a node's history was read to, or the server lost the end of that history when its machine crashed, Harper reads what is left of that node's history by timestamp from the saved position, as earlier versions did, so a late message from that node can still be missed. The session is reset only when a message it held unacknowledged is older than the audit retention, as it is when the saved position itself is.
 - A client that reconnects to a different node resumes from the session's checkpoint, as before. A late message older than the checkpoint, and any late message for a session with no checkpoint yet, can still be missed after such a move.
 - A subscription to a single record does not replay these messages yet.
 

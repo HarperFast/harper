@@ -11,7 +11,10 @@ const {
 	LOG_NAME,
 	LOG_START,
 	comparePositions,
-	processRun,
+	loadPosition,
+	positionUsable,
+	savePosition,
+	usableCursor,
 } = require('#src/resources/subscriptionCheckpoint');
 const { getThisNodeName } = require('#src/server/nodeName');
 const { transaction } = require('#src/resources/transaction');
@@ -59,17 +62,27 @@ async function manyEntries(T, peer, key) {
 	});
 }
 
-/** Every entry of a log in the order it was appended, with the log's position before and after it. */
-function entriesOf(log) {
+/**
+ * Every transaction of a log in the order it was appended: its key, the places rocksdb-js reports before and after
+ * it, and the position that names it.
+ */
+function transactionsOf(log) {
 	const iterator = log.query({ start: 0 });
-	const entries = [];
-	let before = iterator.position;
+	const transactions = [];
+	let start = iterator.position;
 	for (let next = iterator.next(); !next.done; next = iterator.next()) {
-		const after = iterator.position;
-		entries.push({ key: next.value.timestamp, before, after });
-		before = after;
+		if (!next.value.endTxn) continue;
+		const end = iterator.position;
+		const key = next.value.timestamp;
+		transactions.push({
+			key,
+			start,
+			end,
+			position: { sequence: start.sequence, offset: start.offset, timestamp: key },
+		});
+		start = end;
 	}
-	return entries;
+	return transactions;
 }
 
 /** A table with a peer whose log holds `keys`, appended in that order, each entry valued by its key's offset. */
@@ -85,16 +98,13 @@ async function peerLog(offsets) {
 	return { T, store, peer, peerName, base, log, ...positionsIn(log, base) };
 }
 
-/** Positions in a log by the key offset of the entry they follow, and the reverse. */
+/** Positions in a log by the key offset of the transaction they follow, and the reverse. */
 function positionsIn(log, base) {
-	const after = (offset) => entriesOf(log).find((entry) => entry.key === base + offset).after;
-	const start = () => entriesOf(log)[0].before;
-	// the offset of the entry a position follows; 0 for the log's start
-	const follows = (position) => {
-		const entry = entriesOf(log).find((entry) => comparePositions(entry.after, position) === 0);
-		return entry ? entry.key - base : 0;
-	};
-	return { after, start, follows };
+	const transaction = (offset) => transactionsOf(log).find(({ key }) => key === base + offset);
+	const after = (offset) => transaction(offset).position;
+	// the offset of the transaction a position follows; 0 for the log's start
+	const follows = (position) => (position.timestamp ? position.timestamp - base : 0);
+	return { after, follows, transaction };
 }
 
 /**
@@ -102,25 +112,29 @@ function positionsIn(log, base) {
  * with `refused` the log will not open at the position at all.
  */
 function purged(T, logName, refused) {
+	return unreadableFrom(T, logName, (position) => {
+		if (refused) throw new TypeError('Invalid start position');
+		return {
+			position,
+			next() {
+				throw new TransactionLogGapError(position.sequence, position.sequence + 1, 1);
+			},
+			close() {},
+		};
+	});
+}
+
+/** Stands in for one of the table's logs: a read of it from a position is whatever `fromPosition` returns or throws. */
+function unreadableFrom(T, logName, fromPosition) {
 	const store = T.auditStore;
 	const log = store.logByName.get(logName);
 	const index = store.nodeLogs.indexOf(log);
-	const gap = (position) => ({
-		position,
-		next() {
-			throw new TransactionLogGapError(position.sequence, position.sequence + 1, 1);
-		},
-		close() {},
-	});
 	// a native log takes no property of its own, so the store's entry for it is stood in for
 	const reporting = {
 		name: log.name,
-		query: (options) => {
-			if (!options.startPosition) return log.query(options);
-			if (refused) throw new TypeError('Invalid start position');
-			return gap(options.startPosition);
-		},
+		query: (options) => (options.startPosition ? fromPosition(options.startPosition, log) : log.query(options)),
 		getStats: () => log.getStats(),
+		addEntry: (...args) => log.addEntry(...args),
 	};
 	store.logByName.set(logName, reporting);
 	store.nodeLogs[index] = reporting;
@@ -135,15 +149,72 @@ describe('Subscription positions per transaction log (harper#3790)', function ()
 	this.timeout(60_000);
 	before(setupTestDBPath);
 
+	describe('a position', () => {
+		const at = (sequence, offset, timestamp) => ({ sequence, offset, timestamp });
+
+		it('is ordered by its place, and is the same one wherever the start of its transaction is named from', () => {
+			assert.ok(comparePositions(at(1, 200, 5), at(1, 300, 4)) < 0, 'whatever the keys');
+			assert.ok(comparePositions(at(2, 13, 5), at(1, 300, 4)) > 0);
+			assert.strictEqual(
+				comparePositions(at(1, 300, 7), at(2, 13, 7)),
+				0,
+				'the end of one file, or the start of the next'
+			);
+			assert.ok(comparePositions(LOG_START, at(1, 13, 7)) < 0);
+		});
+
+		it('is stored with the timestamp of its transaction, and loads only as that', () => {
+			assert.deepStrictEqual(savePosition(at(3, 400, 1700000000000.5)), [3, 400, 1700000000000.5]);
+			for (const position of [at(3, 400, 1700000000000.5), LOG_START])
+				assert.deepStrictEqual(loadPosition(JSON.parse(JSON.stringify(savePosition(position)))), position);
+			// a place with no transaction named cannot be checked, so it is not a position
+			for (const saved of [[3, 400], [3, 400, 0], [3, 400, 'x'], [-1, 0, 5], [1.5, 0, 5], [0, 0, 5], 'x', undefined])
+				assert.strictEqual(loadPosition(saved), undefined, JSON.stringify(saved));
+		});
+
+		it('is usable only on the node and in the database generation that saved it', () => {
+			const here = { node: 'a', generation: 'g' };
+			assert.strictEqual(positionUsable({ node: 'a', generation: 'g' }, here), true);
+			assert.strictEqual(positionUsable({ node: 'b', generation: 'g' }, here), false);
+			assert.strictEqual(positionUsable({ node: 'a', generation: 'h' }, here), false);
+			assert.strictEqual(positionUsable(undefined, here), false);
+		});
+
+		it('keeps what was read through only while the log still holds that transaction', () => {
+			const here = { node: 'a', generation: 'g' };
+			const saved = { cursor: at(1, 100, 5), readThrough: at(1, 300, 7) };
+			const asked = [];
+			const holds = (answer) => (position) => asked.push(position) && answer;
+			assert.strictEqual(usableCursor(saved, here, here, holds(true)), saved);
+			assert.deepStrictEqual(usableCursor(saved, here, here, holds(false)), {
+				cursor: saved.cursor,
+				readThrough: saved.cursor,
+			});
+			assert.deepStrictEqual(
+				asked,
+				[saved.readThrough, saved.readThrough],
+				'the read from the cursor checks the cursor'
+			);
+			const idle = { cursor: saved.cursor, readThrough: saved.cursor };
+			assert.strictEqual(usableCursor(idle, here, here, holds(false)), idle);
+			assert.strictEqual(usableCursor(saved, { node: 'b', generation: 'g' }, here, holds(true)), undefined);
+			assert.strictEqual(
+				usableCursor({ cursor: undefined, readThrough: undefined }, here, here, holds(true)),
+				undefined
+			);
+			assert.strictEqual(asked.length, 2);
+		});
+	});
+
 	describe('a range that tracks its position in each log', () => {
-		it('starts where each log ends when it stands there, then follows what it returns', async () => {
-			const { T, store, peer, peerName, base, log, after } = await peerLog([10, 50, 40]);
+		it('starts after the last transaction of each log when it stands at the end, then follows what it returns', async () => {
+			const { T, store, peer, peerName, base, log, after, transaction } = await peerLog([10, 50, 40]);
 			const range = store.getRange({ peekAhead: true });
 			const iterator = range[Symbol.iterator]();
 			assert.strictEqual(iterator.next().done, true);
 			range.trackPositions(true);
 			assert.deepStrictEqual(range.logPositions().get(peerName), after(40), 'the last one appended');
-			assert.deepStrictEqual(range.logPositions().get(peerName), log.getStats().lastCommittedPosition);
+			assert.deepStrictEqual(transaction(40).end, log.getStats().lastCommittedPosition);
 			await applyFromOrigin(T, peer, base + 20, 'k20');
 			await applyFromOrigin(T, peer, base + 70, 'k70');
 			const first = iterator.next().value;
@@ -174,6 +245,92 @@ describe('Subscription positions per transaction log (harper#3790)', function ()
 			assert.deepStrictEqual(range.lastPositionBefore(), after(30));
 		});
 
+		it('finds the transaction before where it stands by reading on from the last place known in the log', async () => {
+			const { T, store, peer, peerName, base, log, after, transaction } = await peerLog([10, 30]);
+			const starts = [];
+			const restore = unreadableFrom(T, peerName, (position, log) => {
+				starts.push(position);
+				return log.query({ startPosition: position });
+			});
+			try {
+				const standingAtTheEnd = () => {
+					const range = store.getRange({ peekAhead: true });
+					assert.strictEqual(range[Symbol.iterator]().next().done, true);
+					range.trackPositions(true);
+					return range.logPositions().get(peerName);
+				};
+				assert.deepStrictEqual(standingAtTheEnd(), after(30));
+				assert.deepStrictEqual(starts, [{ sequence: 1, offset: 0 }], 'nothing known yet: from the start of its file');
+				await applyFromOrigin(T, peer, base + 20, 'k20');
+				assert.deepStrictEqual(standingAtTheEnd(), after(20));
+				assert.deepStrictEqual(starts[1], transaction(30).end, 'then only what was appended since');
+				assert.strictEqual(starts.length, 2);
+			} finally {
+				restore();
+			}
+			assert.deepStrictEqual(store.positionBefore(log, transaction(10).start), LOG_START, 'none before the first one');
+		});
+
+		it('looks in the file before when the one it stands in holds nothing before that place', async () => {
+			const { store } = await peerLog([10]);
+			// files by sequence, each a list of [timestamp, endTxn, offset after the entry]; a missing one is purged
+			const fileLog = (name, files) => ({
+				name,
+				query({ startPosition: { sequence, offset } }) {
+					let position = { sequence, offset: Math.max(offset, 13) };
+					const entries = [];
+					for (let file = sequence; files[file]; file++)
+						for (const [timestamp, endTxn, after] of files[file])
+							if (file > sequence || after > position.offset) entries.push({ timestamp, endTxn, file, after });
+					return {
+						get position() {
+							return { ...position };
+						},
+						next() {
+							if (!files[sequence]) throw new TransactionLogGapError(sequence, sequence + 1, 1);
+							const entry = entries.shift();
+							if (!entry) return { done: true, value: undefined };
+							position = { sequence: entry.file, offset: entry.after };
+							return { done: false, value: entry };
+						},
+						close() {},
+					};
+				},
+			});
+			const two = [
+				[5, false, 60],
+				[5, true, 100],
+				[6, true, 200],
+			];
+			const before = (name, files, end) => store.positionBefore(fileLog(name, files), end);
+			assert.deepStrictEqual(before('a', { 1: two, 2: [] }, { sequence: 2, offset: 13 }), {
+				sequence: 1,
+				offset: 100,
+				timestamp: 6,
+			});
+			assert.deepStrictEqual(before('b', { 1: two }, { sequence: 1, offset: 100 }), {
+				sequence: 1,
+				offset: 13,
+				timestamp: 5,
+			});
+			assert.deepStrictEqual(
+				before('c', { 2: [] }, { sequence: 2, offset: 13 }),
+				LOG_START,
+				'the file before was purged'
+			);
+			assert.deepStrictEqual(before('d', { 1: [] }, { sequence: 1, offset: 13 }), LOG_START, 'a log with no entry');
+			assert.strictEqual(
+				before('e', { 1: two }, { sequence: 1, offset: 60 }),
+				undefined,
+				'inside its first transaction'
+			);
+			assert.strictEqual(
+				before('f', { 1: [], 2: [] }, { sequence: 2, offset: 13 }),
+				undefined,
+				'not known to be empty'
+			);
+		});
+
 		it('reads a log that appears later from its start', async () => {
 			const { T, store } = await peerLog([10]);
 			const range = store.getRange({ peekAhead: true });
@@ -183,11 +340,11 @@ describe('Subscription positions per transaction log (harper#3790)', function ()
 			const joinedName = `joined-${sequence}`;
 			const key = Date.now() + 5;
 			await applyFromOrigin(T, getIdOfRemoteNode(joinedName, T.auditStore), key, 'joined');
-			const [joined] = entriesOf(store.logByName.get(joinedName));
-			assert.deepStrictEqual(range.logPositions().get(joinedName), joined.before);
+			const [joined] = transactionsOf(store.logByName.get(joinedName));
+			assert.deepStrictEqual(range.logPositions().get(joinedName), LOG_START);
 			assert.strictEqual(iterator.next().value.txnLogKey, key);
-			assert.deepStrictEqual([range.lastLogName(), range.lastPositionBefore()], [joinedName, joined.before]);
-			assert.deepStrictEqual(range.logPositions().get(joinedName), joined.after);
+			assert.deepStrictEqual([range.lastLogName(), range.lastPositionBefore()], [joinedName, LOG_START]);
+			assert.deepStrictEqual(range.logPositions().get(joinedName), joined.position);
 		});
 
 		it('tracks nothing until asked, and stops when told', async () => {
@@ -205,12 +362,30 @@ describe('Subscription positions per transaction log (harper#3790)', function ()
 			assert.strictEqual(range.lastLogName(), undefined);
 		});
 
-		it('reads each log from its position in arrival order, and one whose file was purged by key from the fallback', async () => {
+		it('resumes after the transaction a position names only while the log holds it there', async () => {
+			const { T, store, peer, base, log, after, transaction } = await peerLog([10, 50]);
+			await manyEntries(T, peer, base + 40);
+			await applyFromOrigin(T, peer, base + 60, 'k60');
+			assert.deepStrictEqual(store.positionAfter(log, after(50)), transaction(50).end);
+			assert.deepStrictEqual(store.positionAfter(log, after(40)), transaction(40).end, 'past every entry of it');
+			const { sequence, offset } = after(50);
+			const end = transaction(60).end;
+			for (const [what, position] of [
+				['another transaction is there', { sequence, offset, timestamp: base + 55 }],
+				['the place is inside an entry', { sequence, offset: offset + 1, timestamp: base + 50 }],
+				['the place is inside the file header', { sequence, offset: 5, timestamp: base + 50 }],
+				['no entry is there', { sequence: end.sequence, offset: end.offset + 4096, timestamp: base + 50 }],
+				['the file does not exist', { sequence: end.sequence + 5, offset: 0, timestamp: base + 50 }],
+			])
+				assert.strictEqual(store.positionAfter(log, position), undefined, what);
+		});
+
+		it('reads each log from its position in arrival order, and one that no longer holds the transaction by key from the fallback', async () => {
 			const { T, store, peerName, base, after, follows } = await peerLog([10, 50, 40, 30, 60]);
 			const asked = [];
-			const read = (fallback) => {
+			const read = (position, fallback) => {
 				const range = store.getRange({
-					startPositions: new Map([[peerName, after(50)]]),
+					startPositions: new Map([[peerName, position]]),
 					trackPositions: true,
 					positionFallback: (logName) => {
 						asked.push(logName);
@@ -219,39 +394,67 @@ describe('Subscription positions per transaction log (harper#3790)', function ()
 				});
 				const read = [];
 				for (const entry of range) {
-					if (range.lastLogName() === peerName)
-						read.push([entry.txnLogKey - base, follows(range.lastPositionBefore())]);
+					if (range.lastLogName() !== peerName) continue;
+					const before = range.lastPositionBefore();
+					read.push([entry.txnLogKey - base, before && follows(before)]);
 				}
 				return read;
 			};
-			assert.deepStrictEqual(read(), [
+			assert.deepStrictEqual(read(after(50)), [
 				[40, 50],
 				[30, 40],
 				[60, 30],
 			]);
 			assert.deepStrictEqual(asked, []);
-			const restore = purged(T, peerName);
+			// by key from 35: the late 30 is not read, and a log read by key does not know where its transactions start
+			const byKey = [
+				[50, undefined],
+				[40, undefined],
+				[60, undefined],
+			];
+			const { sequence, offset } = after(50);
+			assert.deepStrictEqual(read({ sequence, offset, timestamp: base + 45 }, base + 35), byKey, 'another transaction');
+			assert.deepStrictEqual(
+				read({ sequence, offset: offset + 1, timestamp: base + 50 }, base + 35),
+				byKey,
+				'no entry'
+			);
+			assert.deepStrictEqual(read(undefined, base + 35), byKey, 'named with no position');
+			assert.deepStrictEqual(asked, [peerName, peerName, peerName]);
+			for (const refused of [false, true]) {
+				const restore = purged(T, peerName, refused);
+				try {
+					assert.deepStrictEqual(read(after(50), base + 35), byKey, refused ? 'a refused position' : 'a purged file');
+					assert.deepStrictEqual(read(after(50), undefined), [], 'or not at all');
+				} finally {
+					restore();
+				}
+			}
+		});
+
+		it('reads by key a log whose file is purged between the check of its position and the read from it', async () => {
+			const { T, store, peerName, base, after } = await peerLog([10, 50, 40]);
+			let checked = false;
+			const restore = unreadableFrom(T, peerName, (position, log) => {
+				// the first read from a position is the check; the range's own then finds the file gone
+				if (!checked) return ((checked = true), log.query({ startPosition: position }));
+				return {
+					position,
+					next() {
+						throw new TransactionLogGapError(position.sequence, position.sequence + 1, 1);
+					},
+					close() {},
+				};
+			});
 			try {
-				// by key from 35: the late 30 is not read, so 60 follows 40 here, and the first one read knows what preceded it
-				assert.deepStrictEqual(read(base + 35), [
-					[50, 10],
-					[40, 50],
-					[60, 40],
-				]);
-				assert.deepStrictEqual(asked, [peerName]);
-				assert.deepStrictEqual(read(undefined), [], 'or not at all');
+				const range = store.getRange({
+					startPositions: new Map([[peerName, after(10)]]),
+					positionFallback: () => base + 45,
+				});
+				const keys = [...range].filter((entry) => entry.nodeId).map((entry) => entry.txnLogKey - base);
+				assert.deepStrictEqual(keys, [50]);
 			} finally {
 				restore();
-			}
-			const restoreRefusing = purged(T, peerName, true);
-			try {
-				assert.deepStrictEqual(
-					read(base + 35).map(([key]) => key),
-					[50, 40, 60],
-					'as is a log that will not open at the position'
-				);
-			} finally {
-				restoreRefusing();
 			}
 		});
 
@@ -290,7 +493,7 @@ describe('Subscription positions per transaction log (harper#3790)', function ()
 			const logs = new Map();
 			for (const [log, read] of positions) logs.set(log, { cursor: read, readThrough: read });
 			const generation = getDatabaseGeneration(T.auditStore).id;
-			const savedBy = { node: getThisNodeName(), generation, run: processRun() };
+			const savedBy = { node: getThisNodeName(), generation };
 			const resume = (cursors, options) =>
 				T.subscribe({
 					startTime: cursors.takenThrough,
@@ -317,19 +520,41 @@ describe('Subscription positions per transaction log (harper#3790)', function ()
 			return { verified, values: listener.values(), events: listener.events, subscription };
 		}
 
+		/** The `startPositions` of every range the table's log store opens while `run` runs. */
+		async function positionalReads(T, run) {
+			const store = T.auditStore;
+			const getRange = store.getRange;
+			const reads = [];
+			store.getRange = function (options) {
+				if (options?.startPositions) reads.push(options.startPositions);
+				return getRange.call(this, options);
+			};
+			try {
+				await run();
+			} finally {
+				store.getRange = getRange;
+			}
+			return reads;
+		}
+
 		it('tags every event with its log and the position before it', async () => {
-			const { first, peerName, start, after } = await subscribedThrough([10, 20]);
+			const { T, first, peerName, after } = await subscribedThrough([10, 20]);
 			const tags = first.events.map((event) => [event.value.value, event[LOG_NAME], event[LOG_BEFORE]]);
 			// one pass can return this node's entry between the peer's
 			assert.deepStrictEqual(
 				tags.filter(([, log]) => log === peerName),
 				[
-					['k10', peerName, start()],
+					['k10', peerName, LOG_START],
 					['k20', peerName, after(10)],
 				]
 			);
 			const local = tags.find(([, log]) => log === 'local');
-			assert.ok(local[2].offset > start().offset, "after the seed in this node's own log");
+			const [seed] = transactionsOf(T.auditStore.logByName.get('local'));
+			assert.deepStrictEqual(
+				local[2],
+				seed.position,
+				"after the seed in this node's own log, written before it subscribed"
+			);
 		});
 
 		it('tags an event for a listener that follows one starting a pass on another database', async () => {
@@ -382,7 +607,7 @@ describe('Subscription positions per transaction log (harper#3790)', function ()
 		it('resumes between two transactions that share a key', async () => {
 			const { T, peer, peerName, base, position, logs, resume } = await subscribedThrough([10]);
 			await applyFromOrigin(T, peer, base + 20, 'first');
-			const between = T.auditStore.logByName.get(peerName).getStats().lastCommittedPosition;
+			const between = transactionsOf(T.auditStore.logByName.get(peerName)).at(-1).position;
 			await applyFromOrigin(T, peer, base + 20, 'second');
 			logs.set(peerName, { cursor: between, readThrough: between });
 			const { values, events } = await replayed(T, resume, { takenThrough: position, logs });
@@ -403,20 +628,133 @@ describe('Subscription positions per transaction log (harper#3790)', function ()
 			assert.strictEqual(events[0][ARRIVED_AFTER_SAVE], true);
 		});
 
-		it('reads a log by key above the start when the file its saved position is in was purged, and still resumes', async () => {
-			const { T, peer, peerName, base, logs, resume, after } = await subscribedThrough([10, 40]);
+		it('resumes at the head of a log it read nothing from, after a transaction of many entries', async () => {
+			const { T, peer, peerName, base, position, logs, resume, first, after } = await subscribedThrough(
+				[],
+				async (T, peer, base) => {
+					await applyFromOrigin(T, peer, base + 90, 'k90');
+					await manyEntries(T, peer, base + 80);
+				}
+			);
+			assert.deepStrictEqual(first.values(), ['local']);
+			assert.deepStrictEqual(
+				logs.get(peerName).cursor,
+				after(80),
+				'the transaction the log ended with when it subscribed'
+			);
+			await applyFromOrigin(T, peer, base + 30, 'k30');
+			const { values, events } = await replayed(T, resume, { takenThrough: position, logs });
+			assert.deepStrictEqual(values, ['k30', 'live']);
+			assert.deepStrictEqual(events[0][LOG_BEFORE], after(80));
+		});
+
+		it('resumes from stored positions when nothing in memory knows them, as after a restart', async () => {
+			const { T, peer, peerName, base, position, logs, resume, after } = await subscribedThrough([10, 30]);
+			const stored = JSON.parse(JSON.stringify([...logs].map(([log, { cursor }]) => [log, savePosition(cursor)])));
+			const loaded = new Map();
+			for (const [log, saved] of stored)
+				loaded.set(log, { cursor: loadPosition(saved), readThrough: loadPosition(saved) });
+			T.auditStore.knownPositions.clear();
 			await applyFromOrigin(T, peer, base + 20, 'k20');
-			const restore = purged(T, peerName);
-			try {
+			let result;
+			const reads = await positionalReads(T, async () => {
+				result = await replayed(T, resume, { takenThrough: position, logs: loaded });
+			});
+			assert.deepStrictEqual(reads.length, 1);
+			assert.deepStrictEqual(reads[0].get(peerName), after(30), 'read from the position');
+			assert.deepStrictEqual(result.values, ['k20', 'live']);
+			assert.strictEqual(result.events[0][ARRIVED_AFTER_SAVE], true);
+			const fresh = result.subscription;
+			assert.strictEqual(fresh.closedWith, undefined);
+		});
+
+		it('names a log with no transaction by its start, stores that, and resumes from it', async () => {
+			assert.deepStrictEqual(loadPosition(JSON.parse(JSON.stringify(savePosition(LOG_START)))), LOG_START);
+			const { T, peer, peerName, base, position, logs, resume } = await subscribedThrough([]);
+			assert.strictEqual(logs.has(peerName), false, 'the peer has no log yet');
+			// as a subscription that saw the log appear, and saved before it read anything from it
+			logs.set(peerName, { cursor: LOG_START, readThrough: LOG_START });
+			await applyFromOrigin(T, peer, base + 20, 'k20');
+			await applyFromOrigin(T, peer, base + 10, 'k10');
+			const { values } = await replayed(T, resume, { takenThrough: position, logs });
+			assert.deepStrictEqual(values, ['k20', 'k10', 'live']);
+		});
+
+		for (const [what, moved] of [
+			[
+				'holds another transaction there',
+				({ sequence, offset, timestamp }) => ({ sequence, offset, timestamp: timestamp - 0.5 }),
+			],
+			[
+				'holds no entry there',
+				({ timestamp }, end) => ({ sequence: end.sequence, offset: end.offset + 4096, timestamp }),
+			],
+			[
+				'has no entry starting there',
+				({ sequence, offset, timestamp }) => ({ sequence, offset: offset + 1, timestamp }),
+			],
+			['has no such place', ({ sequence, timestamp }) => ({ sequence, offset: 5, timestamp })],
+		]) {
+			it(`reads a log by key, and none of it by position, when the log ${what}`, async () => {
+				const { T, peer, peerName, base, logs, resume, transaction } = await subscribedThrough([10, 40]);
+				await applyFromOrigin(T, peer, base + 20, 'k20');
+				const cursor = moved(logs.get(peerName).cursor, transaction(20).end);
+				logs.set(peerName, { cursor, readThrough: cursor });
 				const { verified, values, events } = await replayed(T, resume, { takenThrough: base + 30, logs });
 				assert.strictEqual(verified, true);
-				assert.deepStrictEqual(values, ['k40', 'live'], 'as a resume by key reads it');
-				assert.strictEqual(events[0][ARRIVED_AFTER_SAVE], undefined);
-				assert.deepStrictEqual(events[0][LOG_BEFORE], after(10), 'and its events still know their position');
-			} finally {
-				restore();
-			}
+				assert.deepStrictEqual(values, ['k40', 'live'], 'as a resume by key reads it: above what was taken');
+				assert.deepStrictEqual(
+					[events[0][LOG_NAME], events[0][LOG_BEFORE], events[0][ARRIVED_AFTER_SAVE]],
+					[peerName, undefined, undefined],
+					'and a delivery read by key holds its log to a read by key'
+				);
+			});
+		}
+
+		it('counts everything after the cursor as never sent when the log no longer holds what was read through', async () => {
+			const { T, peerName, base, logs, resume, after } = await subscribedThrough([10, 40, 20, 50]);
+			const { sequence, offset } = after(50);
+			logs.set(peerName, { cursor: after(10), readThrough: { sequence, offset, timestamp: base + 45 } });
+			const { values, events } = await replayed(T, resume, { takenThrough: base + 39, logs });
+			assert.deepStrictEqual(values, ['k40', 'k20', 'k50', 'live'], 'k20 is not known to have been sent');
+			assert.deepStrictEqual(
+				events.slice(0, 3).map((event) => event[ARRIVED_AFTER_SAVE]),
+				[true, true, true]
+			);
 		});
+
+		it('gives a delivery replayed by key no position, and one that follows it live its own', async () => {
+			const { T, peer, peerName, base, resume, after } = await subscribedThrough([10, 40]);
+			const listener = collector();
+			const subscription = await resume({ takenThrough: base + 30 }, { listener, [LOG_CURSORS]: true });
+			assert.strictEqual(await subscription.resumeVerified, true);
+			await applyFromOrigin(T, peer, base + 50, 'k50');
+			await waitFor(() => listener.values().includes('k50'));
+			subscription.end();
+			const tags = listener.events
+				.filter((event) => event[LOG_NAME] === peerName)
+				.map((event) => [event.value.value, event[LOG_BEFORE]]);
+			assert.deepStrictEqual(tags, [
+				['k40', undefined],
+				['k50', after(40)],
+			]);
+		});
+
+		for (const refused of [false, true]) {
+			it(`reads a log by key above the start when ${refused ? 'the log will not open at its saved position' : 'the file its saved position is in was purged'}, and still resumes`, async () => {
+				const { T, peer, peerName, base, logs, resume } = await subscribedThrough([10, 40]);
+				await applyFromOrigin(T, peer, base + 20, 'k20');
+				const restore = purged(T, peerName, refused);
+				try {
+					const { verified, values, events } = await replayed(T, resume, { takenThrough: base + 30, logs });
+					assert.strictEqual(verified, true);
+					assert.deepStrictEqual(values, ['k40', 'live'], 'as a resume by key reads it');
+					assert.strictEqual(events[0][ARRIVED_AFTER_SAVE], undefined);
+				} finally {
+					restore();
+				}
+			});
+		}
 
 		it('refuses the resume when a purged log would be read by key from below the retained history', async () => {
 			const { T, peerName, position, logs, resume } = await subscribedThrough([10, 40]);
@@ -430,23 +768,6 @@ describe('Subscription positions per transaction log (harper#3790)', function ()
 				restore();
 			}
 		});
-
-		/** The `startPositions` of every range the table's log store opens while `run` runs. */
-		async function positionalReads(T, run) {
-			const store = T.auditStore;
-			const getRange = store.getRange;
-			const reads = [];
-			store.getRange = function (options) {
-				if (options?.startPositions) reads.push(options.startPositions);
-				return getRange.call(this, options);
-			};
-			try {
-				await run();
-			} finally {
-				store.getRange = getRange;
-			}
-			return reads;
-		}
 
 		for (const [what, other] of [
 			['another node', { node: 'another-node' }],
@@ -464,49 +785,6 @@ describe('Subscription positions per transaction log (harper#3790)', function ()
 				assert.deepStrictEqual(values, ['live'], 'a resume by key: nothing below the start');
 			});
 		}
-
-		it('reads a log by key when an earlier run saved its position past where this run found the log’s end', async () => {
-			const { T, peer, peerName, base, position, logs, resume, savedBy } = await subscribedThrough([10, 30]);
-			await applyFromOrigin(T, peer, base + 20, 'k20');
-			// every log here was created by this process, so all of it is past where the process found its end
-			let events;
-			const reads = await positionalReads(T, async () => {
-				const cursors = { takenThrough: position, logs, savedBy: { ...savedBy, run: 'an-earlier-run' } };
-				({ events } = await replayed(T, resume, cursors));
-			});
-			assert.deepStrictEqual(
-				[...reads[0]],
-				[...logs.keys()].map((log) => [log, undefined]),
-				'no position is read from'
-			);
-			assert.deepStrictEqual(
-				events.map((event) => event.value.value),
-				['live'],
-				'as a machine crash can have lost what the position named: a resume by key'
-			);
-			assert.strictEqual(T.auditStore.logByName.get(peerName).getStats().openedPosition.sequence > 0, true);
-		});
-
-		it('reads on from a position an earlier run saved at or before where this run found the log’s end', async () => {
-			const { T, peerName, position, logs, resume, savedBy } = await subscribedThrough([10, 30]);
-			const read = logs.get(peerName).readThrough;
-			for (const logName of logs.keys()) {
-				const opened = T.auditStore.logByName.get(logName).getStats().openedPosition;
-				// what the earlier run had read past it was lost, and what is there now was written since
-				logs.set(logName, { cursor: opened, readThrough: logName === peerName ? read : opened });
-			}
-			const cursors = { takenThrough: position, logs, savedBy: { ...savedBy, run: 'an-earlier-run' } };
-			const { events } = await replayed(T, resume, cursors);
-			const sent = events.filter((event) => event[LOG_NAME] === peerName);
-			assert.deepStrictEqual(
-				sent.map((event) => [event.value.value, event[ARRIVED_AFTER_SAVE]]),
-				[
-					['k10', true],
-					['k30', true],
-				],
-				'nothing after where the log was opened counts as sent before the save'
-			);
-		});
 
 		it('ignores positions that leave out this node’s own log, or that are malformed', async () => {
 			const { T, peer, peerName, base, position, logs, resume } = await subscribedThrough([10, 30]);
