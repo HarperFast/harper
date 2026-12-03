@@ -6,7 +6,7 @@ const Resources = require('#src/resources/Resources');
 const { getAuditResumeFloor, getDatabaseGeneration, persistOriginClosedFloor } = require('#src/resources/auditStore');
 const { certifyOriginFloor, publishOriginFloor, getOriginClosedFloor } = require('#src/resources/originClosedFloor');
 const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
-const { LOG_CURSORS, comparePositions, savePosition } = require('#src/resources/subscriptionCheckpoint');
+const { LOG_CURSORS, LOG_START, comparePositions, savePosition } = require('#src/resources/subscriptionCheckpoint');
 const { setOriginCaptureIntervalForTests } = require('#src/resources/transactionBroadcast');
 const { transaction } = require('#src/resources/transaction');
 const { getSession } = require('#src/server/DurableSubscriptionsSession');
@@ -67,12 +67,22 @@ function applyFromOrigin(T, nodeId, logKey, id) {
 	});
 }
 
-/** As a record stores it: the log's position just after its entry keyed `key`, or with no key where the log starts. */
+/**
+ * As a record stores it: the log's position just after its transaction keyed `key` (where that transaction starts,
+ * and its key), after its last transaction for `'last'`, or with no key where the log starts.
+ */
 function savedPosition(T, logName, key) {
+	if (key === undefined) return savePosition(LOG_START);
 	T.auditStore.loadLogs();
 	const iterator = T.auditStore.logByName.get(logName).query({ start: 0 });
-	if (key === undefined) return savePosition(iterator.position);
-	for (const entry of iterator) if (entry.timestamp === key) return savePosition(iterator.position);
+	let start = iterator.position;
+	let last;
+	for (const { timestamp } of iterator) {
+		last = [start.sequence, start.offset, timestamp];
+		if (timestamp === key) break;
+		start = iterator.position;
+	}
+	return last;
 }
 
 async function take(session, deliveries, qos) {
@@ -176,17 +186,12 @@ async function storedCheckpoint(T, session, clientId) {
 async function asSavedElsewhere(record, database) {
 	const shared = record.cursors[database];
 	const subscriptions = record.subscriptions.map((entry) => {
-		const logs = new Map(shared.logs.map(([origin, readThrough]) => [origin, [origin, readThrough, readThrough]]));
+		const logs = new Map(shared.logs.map((log) => [log[0], log]));
 		for (const held of entry.cursors) logs.set(held[0], held);
 		return {
 			...entry,
 			databaseGeneration: 'another-generation',
-			cursors: {
-				node: 'another-node',
-				generation: 'another-generation',
-				run: shared.run,
-				logs: [...logs.values()],
-			},
+			cursors: { node: 'another-node', generation: 'another-generation', logs: [...logs.values()] },
 		};
 	});
 	await databases.system.hdb_durable_session.put({ id: record.id, subscriptions });
@@ -229,13 +234,17 @@ describe('MQTT durable sessions with a position per transaction log (harper#3790
 			savedPosition(T, peerName, peerKey),
 			"the peer's log is read through its last entry"
 		);
-		const ownLog = T.auditStore.logByName.get('local');
 		assert.deepStrictEqual(
 			logs.get(getThisNodeName()),
-			savePosition(ownLog.getStats().lastCommittedPosition),
+			savedPosition(T, 'local', 'last'),
 			"and this node's through its own"
 		);
 		assert.strictEqual(entry.takenThrough, undefined);
+		assert.deepStrictEqual(
+			Object.keys(shared).sort(),
+			['generation', 'logs', 'node'],
+			'bound to the node and generation'
+		);
 	});
 
 	for (const qos of [1, 2]) {
@@ -459,7 +468,15 @@ describe('MQTT durable sessions with a position per transaction log (harper#3790
 	});
 
 	it('resumes a record saved without log positions, or with ones it cannot read, from its position alone', async () => {
-		for (const cursors of [undefined, { generation: 1 }, { generation: 'g', logs: [] }, [['peer', 'not-a-key', 2]]]) {
+		for (const cursors of [
+			undefined,
+			{ generation: 1 },
+			{ generation: 'g', logs: [] },
+			[['peer', 'not-a-key', 2]],
+			// a place with no transaction named: nothing says the log still holds what was there
+			[['peer', [1, 13], [1, 13]]],
+			[['peer', [1, 13, 0]]],
+		]) {
 			const { T, clientId, peer, lateKey, record } = await savedSession(1);
 			const subscriptions = record.subscriptions.map((entry) => ({ ...entry, cursors }));
 			await databases.system.hdb_durable_session.put({ id: clientId, subscriptions, cursors: record.cursors });
@@ -504,6 +521,90 @@ describe('MQTT durable sessions with a position per transaction log (harper#3790
 			await end(second);
 		});
 	}
+
+	/** The `startPositions` of every range the table's log store opens while `run` runs. */
+	async function positionalReads(T, run) {
+		const store = T.auditStore;
+		const getRange = store.getRange;
+		const reads = [];
+		store.getRange = function (options) {
+			if (options?.startPositions) reads.push(options.startPositions);
+			return getRange.call(this, options);
+		};
+		try {
+			await run();
+		} finally {
+			store.getRange = getRange;
+		}
+		return reads;
+	}
+
+	it('resumes from the stored record alone, as after a restart, reading each log from its position', async () => {
+		const { T, clientId, peer, peerName, peerKey, lateKey } = await savedSession(1);
+		// nothing in memory knows any place in a log, and no subscription is left on the database
+		T.auditStore.knownPositions.clear();
+		await applyFromOrigin(T, peer, lateKey, 'late');
+		let second;
+		const reads = await positionalReads(T, async () => (second = await resumed(T, clientId)));
+		assert.strictEqual(reads.length, 1);
+		assert.deepStrictEqual(savePosition(reads[0].get(peerName)), savedPosition(T, peerName, peerKey));
+		assert.deepStrictEqual(values(second.received), ['late', 'after']);
+		await end(second);
+	});
+
+	it('resumes a log by key when it no longer holds, where the record says, the transaction the record names', async () => {
+		const { T, name, clientId, peer, peerName, lateKey, record } = await savedSession(1);
+		const database = `cursor_${name}`;
+		const shared = record.cursors[database];
+		// as when a machine crash lost the end of the log and other entries were written over it
+		const logs = shared.logs.map(([origin, [sequence, offset, timestamp]]) =>
+			origin === peerName ? [origin, [sequence, offset, timestamp + 0.5]] : [origin, [sequence, offset, timestamp]]
+		);
+		await databases.system.hdb_durable_session.put({ ...record, cursors: { [database]: { ...shared, logs } } });
+		await applyFromOrigin(T, peer, lateKey, 'late');
+		const second = await resumed(T, clientId);
+		assert.ok(
+			second.requests[0][LOG_CURSORS].logs instanceof Map,
+			'the other logs are still read from their positions'
+		);
+		assert.deepStrictEqual(
+			values(second.received),
+			['after'],
+			'as a resume without positions: nothing below the start'
+		);
+		assert.deepStrictEqual(second.closed, []);
+		await end(second);
+	});
+
+	it('saves a log with no position while a delivery replayed from it by key is not taken, and reads it by key again', async () => {
+		const { T, clientId, peer, peerName, record } = await savedSession(1);
+		const subscriptions = record.subscriptions.map(({ cursors: _positions, ...entry }) => entry);
+		await databases.system.hdb_durable_session.put({ id: clientId, subscriptions });
+		await applyFromOrigin(T, peer, record.subscriptions[0].startTime + 5, 'unread');
+		const second = await resumed(T, clientId);
+		assert.deepStrictEqual(values(second.received), ['unread', 'after']);
+		await take(second.session, [delivery(second.received, 'after')], 1);
+		await end(second);
+		const entry = (await stored(clientId)).subscriptions[0];
+		assert.deepStrictEqual(
+			entry.cursors.find(([origin]) => origin === peerName),
+			[peerName],
+			'where the transaction before it starts is not known'
+		);
+		const third = await resumed(T, clientId, { live: 'later' });
+		assert.deepStrictEqual(third.requests[0][LOG_CURSORS].logs.get(peerName), {
+			cursor: undefined,
+			readThrough: undefined,
+		});
+		assert.deepStrictEqual(values(third.received), ['unread', 'later'], "and this node's own log from its position");
+		await take(third.session, third.received, 1);
+		await end(third);
+		assert.deepStrictEqual(
+			(await stored(clientId)).subscriptions[0].cursors,
+			[],
+			'once taken, it has a position again'
+		);
+	});
 
 	it('resumes by key, as before, from a start that no pass certified and that is below the resume floor', async () => {
 		const { T, clientId, record } = await savedSession(1);
