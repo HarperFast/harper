@@ -230,6 +230,22 @@ describe('mcp/serverRequests', () => {
 			}
 		});
 
+		it('rejects, without throwing, params that throw when inspected', async () => {
+			const { proxy, revoke } = Proxy.revocable({}, {});
+			revoke();
+			await assert.rejects(
+				sendServerRequest({
+					sessionId: 's1',
+					method: 'elicitation/create',
+					params: proxy,
+					clientCapabilities: { elicitation: {} },
+					deliver: () => assert.fail('delivered'),
+				}),
+				/cannot be sent as JSON/
+			);
+			assert.equal(_pendingServerRequestCount(), 0);
+		});
+
 		it('rejects params it must copy that cannot be sent as JSON, leaving nothing pending', async () => {
 			class Prompt {
 				constructor() {
