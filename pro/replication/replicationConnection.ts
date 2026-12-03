@@ -2507,23 +2507,15 @@ export async function collectBlobRepairTargets(
 	}
 }
 
-/** A primary key as a Map key: composite and binary keys decode to a fresh object per frame. */
+/** Composite and binary keys decode to a fresh object per frame, so they key a Map by their tagged content. */
 function copyRowKey(id: unknown): unknown {
+	if (typeof id === 'string') return id.startsWith('\u0000') ? '\u0000s' + id : id;
 	return typeof id === 'object' && id !== null
-		? '\u0000' + JSON.stringify(id, (_key, value) => (typeof value === 'bigint' ? `${value}n` : value))
+		? '\u0000o' + JSON.stringify(id, (_key, value) => (typeof value === 'bigint' ? { $bigint: String(value) } : value))
 		: id;
 }
 
-/** The stored entry for `id`, awaiting a cold read; undefined when it cannot be read. */
-async function readEntryAsync(tableDecoder: any, id: unknown): Promise<any> {
-	try {
-		return await tableDecoder?.getEntry?.(id);
-	} catch {
-		return undefined;
-	}
-}
-
-/** A stored row's blob when it has exactly one, the only shape an incoming blob pairs with unambiguously. */
+/** One blob is the only shape an incoming blob pairs with unambiguously. */
 function singleStoredBlob(value: unknown): any {
 	let single: any;
 	let count = 0;
@@ -2538,10 +2530,10 @@ function singleStoredBlob(value: unknown): any {
 	return count === 1 ? single : undefined;
 }
 
-// How far a peer's log keys may run ahead of this node's clock when bounding a copy's tail (copyTailTieBelowKey).
 const COPY_TAIL_CLOCK_SKEW_MS = 60_000;
 const COPY_FRAME_NOT_TIED = Object.freeze({ tie: false, repairTargets: null });
-const COPY_FRAME_TIED = Object.freeze({ tie: true, repairTargets: null });
+const COPY_FRAME_TIED: { readonly tie: boolean; readonly repairTargets: null; readonly storedBlob?: any } =
+	Object.freeze({ tie: true, repairTargets: null });
 
 /**
  * The stored-state decision for a blob-carrying copy frame, from one stored-entry read: `tie` when the
@@ -2564,7 +2556,7 @@ export async function resolveCopyFrameStoredBlobs(
 	declines: Record<string, number>,
 	verifyBlobs?: (value: unknown) => Promise<boolean>,
 	storedBlobSaving?: (blob: any) => boolean
-): Promise<{ readonly tie: boolean; readonly repairTargets: any[] | null }> {
+): Promise<{ readonly tie: boolean; readonly repairTargets: any[] | null; readonly storedBlob?: any }> {
 	let entry: any;
 	try {
 		entry = tableDecoder?.getEntry?.(id);
@@ -2584,9 +2576,12 @@ export async function resolveCopyFrameStoredBlobs(
 		} catch {
 			// undecodable: not provably saving, so the checks below decide
 		}
-		if (saving) return COPY_FRAME_TIED;
+		if (saving) return { tie: true, repairTargets: null, storedBlob: singleStoredBlob(entry.value) };
 	}
-	if (await isDurableIdentityTie(entry, incomingVersion, sourceNodeId, true, verifyBlobs)) return COPY_FRAME_TIED;
+	if (await isDurableIdentityTie(entry, incomingVersion, sourceNodeId, true, verifyBlobs))
+		return storedBlobSaving
+			? { tie: true, repairTargets: null, storedBlob: singleStoredBlob(entry.value) }
+			: COPY_FRAME_TIED;
 	const repairTargets = await collectBlobRepairTargets(
 		tableDecoder,
 		id,
@@ -6911,6 +6906,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	// Blob-carrying copy rows queued for apply and not yet committed: the tail follows COPY_COMPLETE at once, so a
 	// re-delivery can arrive before the walk's row is readable.
 	const queuedCopyRows = new Map<string, Map<unknown, { version: number; nodeId: number; blob: any }>>();
+	// (rows, key, entry) triples, as a body queued them
+	function releaseQueuedCopyRows(queued: any[]) {
+		for (let i = 0; i < queued.length; i += 3)
+			if (queued[i].get(queued[i + 1]) === queued[i + 2]) queued[i].delete(queued[i + 1]);
+	}
 	const blobSavesInFlight = new Map<string, number>();
 	const blobSaveInFlight = (blob: any) => blobSavesInFlight.has(getFileId(blob));
 	// Log-frame transfers of a tied record, by stream key, to the row's stored blob. The sender streams a file once
@@ -11950,15 +11950,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			// never advance it and every reconnect would restart the copy from the beginning.
 			let lastCopyFrameKey: { table: string; id: any } | undefined;
 			let frameQueuedCopyRows: any[] | undefined;
-			const releaseQueuedCopyRows = () => {
-				if (!frameQueuedCopyRows) return;
-				for (let i = 0; i < frameQueuedCopyRows.length; i += 3) {
-					const rows = frameQueuedCopyRows[i];
-					if (rows.get(frameQueuedCopyRows[i + 1]) === frameQueuedCopyRows[i + 2])
-						rows.delete(frameQueuedCopyRows[i + 1]);
-				}
-				frameQueuedCopyRows = undefined;
-			};
 			let lastYieldTime = performance.now();
 			// Latch the copy-frame status ONCE for this whole WS message body. The decode loop below awaits
 			// (waitForDrain / setImmediate) and ws does not serialize async message handlers, so a later
@@ -11966,7 +11957,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			// the audited/resequencing path — reintroducing the O(n) copy-time work this avoids. (harper-pro#480)
 			// a copy frame's key is a walk position, not a log key
 			const recordFrameOrigins = !messageIsCopyFrame && recordsOriginCursors();
-			if (!messageIsCopyFrame && frameTxnLogKey >= copyTailTieBelowKey) {
+			if (copyTailTieBelowKey !== 0 && !messageIsCopyFrame && frameTxnLogKey >= copyTailTieBelowKey) {
 				copyTailTieBelowKey = 0;
 				tiedLogBlobAliases.clear();
 			}
@@ -12270,7 +12261,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					!messageIsCopyFrame && copyStored?.tie
 						? queuedCopyTie
 							? queuedCopyRow.blob
-							: singleStoredBlob((await readEntryAsync(tableDecoder, id))?.value)
+							: copyStored.storedBlob
 						: undefined;
 				if (connectionSuperseded()) return;
 				if (tiedStoredBlob && discardTiedRecordBlobs(auditRecord, tableDecoder, id, false, tiedStoredBlob)) {
@@ -12657,7 +12648,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				// core skips this frame's onCommit when the transaction fails, so release what onCommit would have;
 				// a failed sequence-row write comes after onCommit already did
 				onFailure(error: unknown, position: number, afterCommit?: boolean) {
-					releaseQueuedCopyRows();
+					if (frameQueuedCopyRows) releaseQueuedCopyRows(frameQueuedCopyRows);
 					if (!afterCommit) {
 						outstandingCommits--;
 						if (commitBacklogPaused) {
@@ -12671,7 +12662,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					// Test-only: hold this copy commit (and so the commit-backlog pause) open — see the hook.
 					const testCommitDelay = isCopyFrame && maybeDelayCopyCommitForTest(databaseName);
 					if (testCommitDelay) await testCommitDelay;
-					releaseQueuedCopyRows();
+					if (frameQueuedCopyRows) releaseQueuedCopyRows(frameQueuedCopyRows);
 					if (event) {
 						const latency = Date.now() - event.timestamp;
 						if (databaseName !== 'system') {
@@ -13425,6 +13416,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		const streamKey = getBlobTransferKey(blobId, transferId);
 		const tiedAlias = repairTarget || tiedLogBlobAliases.size === 0 ? undefined : tiedLogBlobAliases.get(streamKey);
 		if (tiedAlias) {
+			inPlaceRepairedBlobs.add(tiedAlias.blob);
 			discardIncomingBlobStream(remoteBlob);
 			return tiedAlias.blob;
 		}
