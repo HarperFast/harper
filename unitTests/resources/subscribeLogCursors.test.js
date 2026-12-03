@@ -616,6 +616,19 @@ describe('Subscription positions per transaction log (harper#3790)', function ()
 			assert.deepStrictEqual(events[0][LOG_BEFORE], after(30));
 		});
 
+		it('reports no key below the saved start when all it replayed arrived late below it', async () => {
+			const { T, peer, base, position, logs, resume } = await subscribedThrough([10, 30]);
+			await applyFromOrigin(T, peer, base - 1000, 'late');
+			const listener = collector();
+			const subscription = await resume({ takenThrough: position, logs }, { listener });
+			assert.strictEqual(await subscription.resumeVerified, true);
+			await waitFor(() => listener.values().includes('late'));
+			assert.strictEqual(subscription.replayedThrough, position, 'the replay ended at the saved start');
+			// the fixture's start is ahead of the clock, so progress is this node's own sample, taken after `base`
+			assert.ok(subscription.progress() >= base, 'the late key is not reported as the position');
+			subscription.end();
+		});
+
 		it('reads again what a held cursor left unread, above what was taken, and marks what is new', async () => {
 			const { T, peer, peerName, base, logs, resume, after } = await subscribedThrough([10, 40, 20, 50]);
 			// the delivery of k40 was never taken: the cursor is before it, and what was taken stops below it
