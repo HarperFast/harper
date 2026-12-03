@@ -422,7 +422,7 @@ export async function runDelete(bound: BoundDelete, ctx: SqlEngineContext): Prom
 				skipped_hashes.push(id);
 				continue;
 			}
-			await table.delete(id, context);
+			await table.delete({ id }, context);
 			deleted_hashes.push(id);
 		}
 		const total = deleted_hashes.length + skipped_hashes.length;
