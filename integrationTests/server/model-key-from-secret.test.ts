@@ -293,8 +293,9 @@ suite(
 			const deleted = await operation(ctx, { operation: 'delete_secret', name: SECRET_NAME });
 			assert.equal(deleted.status, 200, await deleted.text());
 			await restartHttpWorkers();
-			await eventually(async () => ((await workerBearer()).startsWith('Bearer') ? 'still served' : 'gone'), 'gone');
-			assert.match(await mainThreadBearer(), /^not generated/);
+			// The gateway answers an unregistered model with 404 model_not_found.
+			await eventually(workerBearer, 'HTTP 404');
+			assert.equal(await mainThreadBearer(), "not generated: No backend registered for 'generative.default'");
 		});
 
 		test('no HTTP worker reports the stored value as a pre-existing environment value', () => {

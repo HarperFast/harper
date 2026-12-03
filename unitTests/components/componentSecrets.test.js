@@ -186,16 +186,14 @@ describe('componentSecrets', () => {
 
 		// harper#5162: a worker starts with a copy of its spawner's environment, materialized values included. The
 		// value in each case is the one the store holds, so it must not read as operator environment that wins.
-		it('hands each worker the names it materialized, with the values the worker inherits', async function () {
-			this.timeout(30_000);
-			table.mock.rows.set('CS_GLOBAL', envRow('CS_GLOBAL', 'g-value'));
-			await materializeGlobalSecrets();
+		async function reportFromWorker(env) {
 			let worker;
 			try {
-				const report = await new Promise((resolve, reject) => {
+				return await new Promise((resolve, reject) => {
 					worker = startWorker(path.join(__dirname, 'fixtures', 'reportInheritedSecretEnv.cjs'), {
 						name: 'inherited-secret-env-test',
 						autoRestart: false,
+						env,
 						onStarted(spawned) {
 							spawned.on('message', (message) => {
 								if (message.type === 'inherited-secret-env') resolve(message);
@@ -204,14 +202,31 @@ describe('componentSecrets', () => {
 						},
 					});
 				});
-				assert.ok(report.names.includes('CS_GLOBAL'), `handed ${JSON.stringify(report.names)}`);
-				assert.equal(report.values.CS_GLOBAL, 'g-value');
 			} finally {
 				if (worker) {
 					worker.wasShutdown = true;
 					await worker.terminate();
 				}
 			}
+		}
+
+		it('hands each worker the names it materialized, with the values the worker inherits', async function () {
+			this.timeout(30_000);
+			table.mock.rows.set('CS_GLOBAL', envRow('CS_GLOBAL', 'g-value'));
+			await materializeGlobalSecrets();
+			const report = await reportFromWorker(undefined);
+			assert.ok(report.names.includes('CS_GLOBAL'), `handed ${JSON.stringify(report.names)}`);
+			assert.equal(report.values.CS_GLOBAL, 'g-value');
+			const copied = await reportFromWorker({ ...process.env });
+			assert.ok(copied.names.includes('CS_GLOBAL'), 'a copy of the environment keeps the stored value');
+		});
+
+		it("leaves a worker the names its spawn's own env sets to another value", async function () {
+			this.timeout(30_000);
+			table.mock.rows.set('CS_GLOBAL', envRow('CS_GLOBAL', 'g-value'));
+			await materializeGlobalSecrets();
+			const report = await reportFromWorker({ ...process.env, CS_GLOBAL: 'from-the-caller' });
+			assert.ok(!report.names.includes('CS_GLOBAL'), `handed ${JSON.stringify(report.names)}`);
 		});
 
 		it('owns an inherited value: a later pass rotates it, and a delete retracts it', async () => {

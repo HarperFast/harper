@@ -167,8 +167,6 @@ export function expandOperationsPerms(operations: readonly string[]): Set<string
 
 // For a handler that authorizes an operation itself, since a nested call never passes through verifyPerms (a deploy
 // storing a registry token through `set_secret`).
-
-/** Whether `user`'s role carries an `operations` allowlist that names `operation`. */
 export function operationsAllowlistGrants(user: any, operation: string): boolean {
 	const permission = user?.role?.permission;
 	if (permission?.operations == null) return false;
@@ -180,7 +178,6 @@ export function operationsAllowlistGrants(user: any, operation: string): boolean
 	return listed.has(operation);
 }
 
-/** Whether the token `user` presented, if it carries an operation scope, names `operation`. */
 export function tokenScopeAdmits(user: any, operation: string): boolean {
 	return user?.tokenOperations == null || expandOperationsPerms(user.tokenOperations).has(operation);
 }

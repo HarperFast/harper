@@ -66,7 +66,20 @@ const RESERVED_NAMES = new Map<string, string>([
 	['DEBUG', 'logging libraries'],
 	...['SHELL', 'ENV', 'BASH_ENV', 'SHELLOPTS', 'BASHOPTS', 'PS4', 'IFS'].map((name) => [name, 'the shell'] as const),
 	...['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY'].map((name) => [name, 'HTTP clients'] as const),
-	...['CC', 'CXX', 'AR', 'LD', 'MAKE', 'MAKEFLAGS', 'PERLLIB'].map((name) => [name, 'native-module builds'] as const),
+	...[
+		'CC',
+		'CXX',
+		'AR',
+		'LD',
+		'MAKE',
+		'MAKEFLAGS',
+		'PERLLIB',
+		'CFLAGS',
+		'CXXFLAGS',
+		'CPPFLAGS',
+		'LDFLAGS',
+		'GYP_DEFINES',
+	].map((name) => [name, 'native-module builds'] as const),
 ]);
 
 /** Each config key Harper takes from an environment variable of the same name when it starts. */

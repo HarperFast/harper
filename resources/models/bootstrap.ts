@@ -400,9 +400,8 @@ async function applyModels(block: ModelsConfig | null | undefined, isBoot: boole
 		const configJson = JSON.stringify(config);
 		// Unchanged: skip while ANY occupant serves (rebuilding under an override would run the factory
 		// only to lose the swap). Boot is stricter — it must overwrite occupants, so it only skips when
-		// the projection's own instance is installed; an emptied registry rebuilds either way. The
-		// resolved config counts as well as the raw entry: a `${VAR}` whose value changed underneath an
-		// identical entry (a rotated global secret, harper#4471) is a changed entry.
+		// the projection's own instance is installed; an emptied registry rebuilds either way. A `${VAR}`
+		// whose value changed under an identical entry (a rotated global secret, harper#4471) is a change.
 		const installed = getBackend(kind, logicalName);
 		if (
 			slot &&
@@ -424,18 +423,21 @@ async function applyModels(block: ModelsConfig | null | undefined, isBoot: boole
 			failedKeys.add(key);
 			continue;
 		}
-		if (!isBoot && (!FACTORIES[entry.backend as string] || slot?.builtin === false)) {
-			harperLogger.warn(
-				`models.${kind}.${logicalName}: module-backed entries require a restart to add or change; ` +
-					`keeping the previous projection for this entry`
-			);
-			failedKeys.add(key);
-			continue;
-		}
 		// A credential whose variable was set when this entry was built and is unset now was withdrawn (a deleted
 		// or descoped global secret), not mistyped: the backend still holding it stops serving, instead of being
 		// kept as the last known good build the way a failed rebuild is (harper#4471).
 		const withdrawn = slot ? withdrawnCredential(entry, config, slot) : undefined;
+		if (!isBoot && (!FACTORIES[entry.backend as string] || slot?.builtin === false)) {
+			harperLogger.warn(
+				withdrawn
+					? `models.${kind}.${logicalName}: '${withdrawn}' names an environment variable that is no longer set, ` +
+							`but a module-backed entry keeps its previous value until Harper restarts`
+					: `models.${kind}.${logicalName}: module-backed entries require a restart to add or change; ` +
+							`keeping the previous projection for this entry`
+			);
+			failedKeys.add(key);
+			continue;
+		}
 		if (slot && withdrawn) {
 			if (isBoot) retireSlot(key, slot);
 			else withdrawnSlots.set(key, slot);

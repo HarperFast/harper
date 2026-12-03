@@ -154,9 +154,9 @@ async function loadRootComponents(isWorkerThread: any = false) {
 		failClosed,
 	});
 	// The root component loads once per thread, so a reload (restart_service, a deploy's worker restart) never reaches
-	// its models bootstrap again. Main's own models would keep the credential they were built with: re-apply the block
-	// against the secrets materialized just above, as the replacement workers will (harper#4471).
-	if (rootReload) await applyModelsConfig(configUtils.getConfigObj()?.models);
+	// its models bootstrap again: main applies the block itself, against the secrets materialized above (harper#4471).
+	// The config was just re-read whole, so a missing block is a removed one, not the partial read the watcher skips.
+	if (rootReload) await applyModelsConfig(configUtils.getConfigObj()?.models ?? {});
 	if (!process.env.HARPER_SAFE_MODE) {
 		// once the global plugins are loaded, we now load all the CF and run applications (and their components)
 		const readyComponentPromises: any = new WeakMap();

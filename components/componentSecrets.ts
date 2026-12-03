@@ -105,9 +105,14 @@ const ownedEnvKeys = new Set<string>();
 
 // A worker's process.env is a copy of its spawner's, so it starts with every value the spawner materialized. Those
 // came from the store, not the operator: the spawner hands their names over, and the worker owns them as its own.
-// Otherwise its first pass reads each as operator environment and warns that it wins (harper#5162).
+// Otherwise its first pass reads each as operator environment and warns that it wins (harper#5162). A name the
+// spawn's own `env` sets to another value is that caller's, not the store's.
 const INHERITED_ENV_KEYS = 'materializedSecretEnvKeys';
-registerWorkerDataProvider(INHERITED_ENV_KEYS, () => (ownedEnvKeys.size > 0 ? [...ownedEnvKeys] : undefined));
+registerWorkerDataProvider(INHERITED_ENV_KEYS, (options?: { env?: Record<string, string | undefined> }) => {
+	const env = options?.env && typeof options.env === 'object' ? options.env : process.env;
+	const names = [...ownedEnvKeys].filter((name) => env[name] === process.env[name]);
+	return names.length > 0 ? names : undefined;
+});
 adoptInheritedEnvKeys(workerData?.[INHERITED_ENV_KEYS]);
 
 export function adoptInheritedEnvKeys(names: unknown): void {
