@@ -1274,6 +1274,11 @@ function cloneConfig(leaderConfigData: Record<string, any>, shard: number | unde
 			continue;
 		}
 
+		// Skip component packages/ports that reference local leader paths
+		if ((param.includes('_package') || param.includes('_port')) && value?.includes?.('hdb/components')) {
+			continue;
+		}
+
 		// Only add config if not already present in local config
 		if (!hdbConfig[param]) {
 			configData[param] = flattenedLeaderConfig[param];

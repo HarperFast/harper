@@ -1267,13 +1267,16 @@ function lookupConfigParam(arg: string): string | undefined {
 let configSectionNames: Set<string> | undefined;
 
 /**
- * Whether a root config key is Harper's own: a section (the first segment of a registered param) or a registered
- * param written flat at the root (`node_hostname: …`, which boot reads as `node.hostname`). Other root entries
+ * Whether a root config key is Harper's own: a registered param's path or a leading part of it, written at the root
+ * (`http`, `operationsApi_network`, `node_hostname`), which boot reads through the param. Other root entries
  * (components, plugin settings, `models`, `studio`) have no registered params, so a flattened copy cannot carry them.
  */
 export function isHarperConfigRoot(name: string): boolean {
 	configSectionNames ??= new Set(
-		Object.values(CONFIG_PARAM_MAP).map((param: string) => param.split('_')[0].toLowerCase())
+		Object.values(CONFIG_PARAM_MAP).flatMap((param: string) => {
+			const segments = param.toLowerCase().split('_');
+			return segments.map((_segment, index) => segments.slice(0, index + 1).join('_'));
+		})
 	);
 	return configSectionNames.has(name.toLowerCase()) || lookupConfigParam(name) !== undefined;
 }

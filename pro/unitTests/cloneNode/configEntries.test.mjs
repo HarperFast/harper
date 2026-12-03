@@ -10,6 +10,8 @@ describe('clone root entries', () => {
 		'cloned': true,
 		'clustering': { nodeName: 'leader', tls: { certificate: '/leader/cert.pem' } },
 		'node_hostname': 'leader',
+		'operationsApi_network': { domainSocket: '/leader/hdb/operations-server' },
+		'clustering_tls': { certificate: '/leader/cert.pem' },
 		'deployed-app': {
 			package: 'HarperFast/application-template',
 			install: { command: 'npm ci', timeout: 60000 },
@@ -43,6 +45,8 @@ describe('clone root entries', () => {
 			'cloned',
 			'clustering',
 			'node_hostname',
+			'operationsApi_network',
+			'clustering_tls',
 		]);
 	});
 

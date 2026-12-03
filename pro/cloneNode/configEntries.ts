@@ -1,10 +1,13 @@
 import { isHarperConfigRoot } from '../../config/configUtils.ts';
 import { CONFIG_TO_EXCLUDE_FROM_CLONE } from './configExclusions.ts';
 
-// A root with excluded params (a v4 leader's `clustering`, too) must reach the clone as flat params, where the
-// exclusions apply, never whole.
+// A root holding excluded params (a v4 leader's `clustering` or `clustering_tls`, too) must reach the clone as flat
+// params, where the exclusions apply, never whole.
 const EXCLUDED_ROOTS: ReadonlySet<string> = new Set(
-	Object.keys(CONFIG_TO_EXCLUDE_FROM_CLONE).map((param) => param.split('_')[0])
+	Object.keys(CONFIG_TO_EXCLUDE_FROM_CLONE).flatMap((param) => {
+		const segments = param.toLowerCase().split('_');
+		return segments.map((_segment, index) => segments.slice(0, index + 1).join('_'));
+	})
 );
 // `set_configuration` replaces it whole and each backend's schema refuses unknown keys, so two nodes' blocks
 // merged can be invalid, and a node's `models: {}` must be able to clear the leader's.

@@ -207,6 +207,10 @@ describe('<component>_package / <component>_port config params', () => {
 				/http is Harper's own config/
 			);
 			assert.throws(() => write({}, { node_hostname: 'leader' }), /node_hostname is Harper's own config/);
+			assert.throws(
+				() => write({}, { operationsApi_network: { domainSocket: '/leader/socket' } }),
+				/operationsApi_network is Harper's own config/
+			);
 			assert.strictEqual(fs.existsSync(path.join(rootPath, 'harper-config.yaml')), false);
 		});
 	});
