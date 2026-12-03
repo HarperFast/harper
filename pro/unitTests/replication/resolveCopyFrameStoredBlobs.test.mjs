@@ -109,7 +109,7 @@ describe('resolveCopyFrameStoredBlobs', () => {
 			saving.push(blob);
 			return true;
 		});
-		expect(result).to.deep.equal({ tie: true, repairTargets: null });
+		expect(result).to.deep.equal({ tie: true, repairTargets: null, storedBlob: blobA });
 		expect(saving).to.deep.equal([blobA]);
 		expect(probe.calls + verify.calls).to.equal(0);
 	});
@@ -122,7 +122,7 @@ describe('resolveCopyFrameStoredBlobs', () => {
 			repairTargets: [blobA],
 		});
 		expect(await resolveCopyFrameStoredBlobs(decoder, 'k', 5, 2, async () => true, {}, whole, notSaving)).to.deep.equal(
-			{ tie: true, repairTargets: null }
+			{ tie: true, repairTargets: null, storedBlob: blobA }
 		);
 	});
 

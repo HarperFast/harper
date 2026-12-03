@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { Readable } from 'node:stream';
 
 // Deterministic large-blob source: each id maps to a fixed ~50 KB payload (content
@@ -33,15 +33,17 @@ tables.LargeLocation.sourcedFrom({
 	},
 });
 
-// POST { id, releaseFile }: writes record `id` in a transaction held open until `releaseFile` exists. The
+// POST { id, stagedFile, releaseFile }: writes record `id` in a transaction, creates `stagedFile` once the write is
+// staged, and holds the transaction open until `releaseFile` exists. The
 // transaction's log key is fixed when it stages the write, so transactions committed meanwhile append before it
 // with later keys: a log inversion.
 export class HeldLocationWrite extends Resource {
 	static loadAsInstance = false;
-	async post(target, { id, releaseFile }) {
+	async post(target, { id, stagedFile, releaseFile }) {
 		const context = {};
 		await transaction(context, async () => {
 			await tables.LargeLocation.put({ id, name: 'large location ' + id, image: imageFor(id) }, context);
+			writeFileSync(stagedFile, '');
 			while (!existsSync(releaseFile)) await new Promise((resolve) => setTimeout(resolve, 50));
 		});
 		return { id };

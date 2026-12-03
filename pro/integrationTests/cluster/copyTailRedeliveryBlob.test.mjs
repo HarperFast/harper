@@ -11,6 +11,7 @@ import { ok } from 'node:assert';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
+import { existsSync } from 'node:fs';
 import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import {
@@ -97,6 +98,7 @@ suite(
 		before(async () => {
 			ctx.faultDir = await mkdtemp(join(tmpdir(), 'harper-copy-tail-'));
 			const releaseFile = join(ctx.faultDir, 'release-held-fill');
+			const stagedFile = join(ctx.faultDir, 'held-fill-staged');
 			const nodeA = { name: ctx.name, harper: { hostname: await getNextAvailableLoopbackAddress() } };
 			const nodeB = { name: ctx.name, harper: { hostname: await getNextAvailableLoopbackAddress() } };
 			await startHarper(nodeA, {
@@ -176,12 +178,16 @@ suite(
 					'Content-Type': 'application/json',
 					'Authorization': 'Basic ' + Buffer.from(`${A.admin.username}:${A.admin.password}`).toString('base64'),
 				},
-				body: JSON.stringify({ id: HELD_ID, releaseFile }),
+				body: JSON.stringify({ id: HELD_ID, stagedFile, releaseFile }),
 			}).then(async (response) => {
 				const body = await response.text();
 				ok(response.ok, `HeldLocationWrite of ${HELD_ID} failed: HTTP ${response.status} ${body}`);
 			});
-			await delay(500);
+			await waitForCondition(async () => existsSync(stagedFile), {
+				timeoutMs: 30000,
+				pollMs: 50,
+				description: () => `HeldLocationWrite of ${HELD_ID} to stage its write`,
+			});
 			let count;
 			let committed = 0;
 			for (let id = 0; id < BLOB_RECORDS; id++) {
