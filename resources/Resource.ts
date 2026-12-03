@@ -1198,9 +1198,10 @@ export function admittedTargetSnapshot(query: any): RequestTarget {
 		sharedSnapshots.delete(key);
 	} else {
 		snapshot = cloneRequestTarget(query, search);
-		// freezing leaves a URLSearchParams's entries writable through its methods
-		for (const method of ['append', 'delete', 'set']) {
-			Object.defineProperty(snapshot, method, { value: refuseSharedWrite });
+		// freezing leaves a URLSearchParams's entries writable through its methods; a route parameter of the same
+		// name already hides the method, and is the target's own data
+		for (const method of URL_SEARCH_PARAMS_WRITES) {
+			if (!Object.hasOwn(snapshot, method)) Object.defineProperty(snapshot, method, REFUSE_SHARED_WRITE);
 		}
 		userRuntimeModule.deepFreeze(snapshot);
 		if (sharedSnapshots.size >= MAX_SHARED_SNAPSHOTS) sharedSnapshots.delete(sharedSnapshots.keys().next().value!);
@@ -1210,9 +1211,12 @@ export function admittedTargetSnapshot(query: any): RequestTarget {
 	return snapshot;
 }
 
-function refuseSharedWrite(): never {
-	throw new TypeError('An admitted target shared between subscriptions is read-only');
-}
+const URL_SEARCH_PARAMS_WRITES = ['append', 'delete', 'set'];
+const REFUSE_SHARED_WRITE: PropertyDescriptor = Object.freeze({
+	value() {
+		throw new TypeError('An admitted target shared between subscriptions is read-only');
+	},
+});
 
 interface AdmissionKeyBuilder {
 	source: any;
