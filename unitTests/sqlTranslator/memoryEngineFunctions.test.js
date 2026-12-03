@@ -64,9 +64,25 @@ describe('legacy SQL function library', function () {
 			assert.strictEqual(evaluated, 1);
 		});
 
-		it('treats names AlaSQL kept for itself, and Object.prototype keys, as unknown', function () {
-			for (const name of ['__ala__', 'OBJECT_ID', 'toString', 'valueOf', 'constructor', 'hasOwnProperty']) {
+		it('treats Object.prototype keys as unknown', function () {
+			for (const name of ['toString', 'valueOf', 'constructor', 'hasOwnProperty']) {
 				assert.throws(() => call(name, 'x'), TypeError, name);
+			}
+		});
+
+		it('fails a function AlaSQL provided and this engine dropped with a 400 that names it, when evaluated', function () {
+			for (const name of ['__ala__', 'OBJECT_ID', 'object_id']) {
+				let evaluated = 0;
+				const evaluator = compileFunctionCall(name, [() => evaluated++]);
+				assert.strictEqual(evaluated, 0);
+				assert.throws(
+					() => evaluator({}),
+					(error) =>
+						error.constructor.name === 'ClientError' &&
+						error.statusCode === 400 &&
+						error.message === `The SQL function ${name}() is no longer supported`
+				);
+				assert.strictEqual(evaluated, 1);
 			}
 		});
 
