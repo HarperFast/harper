@@ -1,6 +1,16 @@
 import chalk from 'chalk';
 import { randomBytes } from 'node:crypto';
-import { accessSync, constants, existsSync, linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+	accessSync,
+	constants,
+	existsSync,
+	linkSync,
+	mkdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import YAML from 'yaml';
 import { prompts } from '../utility/interactivePrompts.ts';
@@ -165,8 +175,8 @@ export function starterBuildWorkflow({ branch, nvmrc }: { branch: string; nvmrc:
 		'          path: |',
 		'            .',
 		'            !.git/',
-		'            !node_modules/',
-		'            !.next/cache/',
+		'            !**/node_modules/',
+		'            !**/.next/cache/',
 		'            !**/.env*.local',
 		'            !**/.npmrc',
 		'          include-hidden-files: true',
@@ -201,6 +211,14 @@ const normalized = (content: string) => content.replace(/\r\n/g, '\n');
 function sameFile(path: string, content: string): boolean {
 	try {
 		return normalized(readFileSync(path, 'utf8')) === normalized(content);
+	} catch {
+		return false;
+	}
+}
+
+function isFile(path: string): boolean {
+	try {
+		return statSync(path).isFile();
 	} catch {
 		return false;
 	}
@@ -271,12 +289,6 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 	}
 	if (args.build !== undefined && typeof args.build !== 'boolean') throw usageError('`build=` is `true` or `false`');
 	const build = args.build === true;
-	if (build && args.credential === true) {
-		throw usageError(
-			"`credential=true` lets the cluster fetch each PR's commit, which it does not do with build=true: it deploys " +
-				'what the build workflow uploads. Leave credential= out. Nothing was changed.'
-		);
-	}
 	if (build && basename(workflow).toLowerCase() === PREVIEW_BUILD_WORKFLOW) {
 		throw usageError(
 			`With build=true, setup writes the build workflow as ${PREVIEW_BUILD_WORKFLOW}: name the preview workflow otherwise. Nothing was changed.`
@@ -338,9 +350,6 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 	const buildWorkflow = `${dirname(workflow)}/${PREVIEW_BUILD_WORKFLOW}`;
 	const buildPath =
 		writeWorkflow && build && checkout ? join(dirname(checkout.path), PREVIEW_BUILD_WORKFLOW) : undefined;
-	const missingBuild = Boolean(
-		keepsBuildStarter && checkout && !existsSync(join(dirname(checkout.path), PREVIEW_BUILD_WORKFLOW))
-	);
 	let buildContent = '';
 	let writeBuild = false;
 	if (buildPath && root) {
@@ -385,6 +394,12 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 	}
 	let credential = args.credential === true;
 	const deploysBuild = writeWorkflow ? build : keepsBuildStarter;
+	if (deploysBuild && args.credential === true) {
+		throw usageError(
+			`\`credential=true\` lets the cluster fetch each PR's commit, and ${workflow} deploys what ${buildWorkflow} ` +
+				'builds instead. Leave credential= out. Nothing was changed.'
+		);
+	}
 	if (!credential && repository.private && args.credential === undefined && !deploysBuild) {
 		if (interactive) {
 			credential = await prompts.confirm({
@@ -397,21 +412,25 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 			);
 		}
 	}
-	const referenceStarter = starterPreviewWorkflow({ ...starterOptions, credential });
+	const [referenceStarter, credentialStarter] = [false, true].map((withCredential) =>
+		starterPreviewWorkflow({ ...starterOptions, credential: withCredential })
+	);
 	if (prebuiltNext && args.build === undefined && checkout?.content !== undefined) {
-		if (normalized(checkout.content) === normalized(referenceStarter)) {
+		const kept = normalized(checkout.content);
+		if (kept === normalized(referenceStarter) || kept === normalized(credentialStarter)) {
 			notes.push(
 				`The application config serves a prebuilt Next.js app, and ${workflow} deploys the PR's commit by reference, which has ` +
 					`no build. To deploy a build, remove ${workflow} and run setup again with write_workflow=true build=true.`
 			);
 		}
 	}
-	const starter = writeWorkflow && checkout ? (build ? buildStarter : referenceStarter) : undefined;
+	const starter =
+		writeWorkflow && checkout ? (build ? buildStarter : credential ? credentialStarter : referenceStarter) : undefined;
 	const actionsPolicy = await prepareActionsPolicy({
 		repository,
 		workflow,
 		checkoutWorkflow: starter ?? checkout?.content,
-		starterWorkflows: [referenceStarter, buildStarter],
+		starterWorkflows: [referenceStarter, credentialStarter, buildStarter],
 		consent: args.actions_policy,
 		interactive,
 	});
@@ -496,6 +515,9 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 			);
 		}
 	}
+	const missingBuild = Boolean(
+		keepsBuildStarter && checkout && !isFile(join(dirname(checkout.path), PREVIEW_BUILD_WORKFLOW))
+	);
 	let workflowWritten = !missingBuild;
 	if (missingBuild) {
 		unfinished.push(
@@ -547,22 +569,24 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 		unfinished.push(
 			anotherCluster
 				? `The Actions event policy was not created, since ${PREVIEW_TARGET_VARIABLE} names another cluster, where the workflow's runs would deploy.`
-				: `The Actions event policy was not created, since it allows the events of the ${workflow} setup did not write.`
+				: missingBuild
+					? `The Actions event policy was not created, since ${workflow} cannot deploy without ${buildWorkflow}.`
+					: `The Actions event policy was not created, since it allows the events of the ${workflow} setup did not write.`
 		);
 	}
 	const wroteStarter = Boolean(starter && workflowWritten);
-	const starterFiles = build ? `${workflow} and ${buildWorkflow}` : workflow;
+	const starterFiles = deploysBuild ? `${workflow} and ${buildWorkflow}` : workflow;
 	const policyReminder = !policyPending
 		? undefined
 		: actionsPolicy.afterCommit
-			? `Commit ${starterFiles} to ${branch}${build ? `, with ${workflow}` : ''} in place of the copy there, then run setup again to create its Actions event policy.`
+			? `Commit ${deploysBuild ? `${buildWorkflow} to ${branch}, and ${workflow}` : `${workflow} to ${branch}`} in place of the copy there, then run setup again to create its Actions event policy.`
 			: wroteStarter
-				? `Commit ${starterFiles} once an Actions event policy allows pull_request_target for ${build ? workflow : 'it'}, as above: GitHub blocks its runs until then.`
+				? `Commit ${starterFiles} once an Actions event policy allows pull_request_target for ${deploysBuild ? workflow : 'it'}, as above: GitHub blocks its runs until then.`
 				: `Previews start once an Actions event policy allows pull_request_target for ${workflow}, as above: GitHub blocks its runs until then.`;
 	if (unfinished.length > 0) {
 		if (wroteStarter) {
 			unfinished.push(
-				`Setup wrote ${starterFiles}: commit ${build ? 'them' : 'it'} once the steps above are done${policyPending && !actionsPolicy.afterCommit ? `, and an Actions event policy allows pull_request_target for ${build ? workflow : 'it'}` : ''}.`
+				`Setup wrote ${starterFiles}: commit ${deploysBuild ? 'them' : 'it'} once the steps above are done${policyPending && !actionsPolicy.afterCommit ? `, and an Actions event policy allows pull_request_target for ${deploysBuild ? workflow : 'it'}` : ''}.`
 			);
 		} else if (policyReminder) {
 			unfinished.push(policyReminder);
@@ -575,7 +599,7 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 	}
 	const commitStep = !wroteStarter
 		? undefined
-		: build
+		: deploysBuild
 			? `  Commit ${starterFiles} to ${branch}: pull_request_target runs ${workflow} from there, and a pull ` +
 				`request reads ${buildWorkflow} from its merge with ${branch}, so one already open builds at its next push.`
 			: `  Commit ${workflow} to ${branch}: pull_request_target runs it from there.`;

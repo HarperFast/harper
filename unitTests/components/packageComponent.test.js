@@ -551,7 +551,6 @@ describe('streamPackagedDirectory round-trip', () => {
 			const withLocalEnv = await scanPackageDirectory(sourceDir, { skip_node_modules: true });
 			assert.strictEqual(scan.totalSize, withLocalEnv.totalSize - 3 * 'LOCAL=1\n'.length - 'SHIPPED=1\n'.length);
 
-			// Off by default, as for package_component, which copies what a node has deployed.
 			const everything = await archiveEntries(streamPackagedDirectory(sourceDir, { skip_node_modules: true }));
 			assert.ok(everything.has('.env.local'));
 			assert.ok(everything.has('apps/web/.env.local'));

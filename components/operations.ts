@@ -459,7 +459,6 @@ async function packageComponent(req?: any) {
 		}
 	}
 
-	// A copy of what a node runs keeps its local env files: leaving them out is the CLI's directory deploy's choice.
 	const packageOptions = { ...req, skip_local_env: false };
 	if (req.estimate) {
 		const { totalSize, danglingSymlinks } = await scanPackageDirectory(pathToProject, packageOptions);

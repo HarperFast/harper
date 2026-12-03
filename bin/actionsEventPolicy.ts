@@ -298,7 +298,6 @@ interface ActionsPolicySetup {
 	workflow: string;
 	/** What the checkout has at the workflow path, or the starter setup is about to write there. */
 	checkoutWorkflow?: string;
-	/** The only workflows setup creates a policy for. */
 	starterWorkflows: string[];
 	/** The policy lowers GitHub's default protection for the file, so creating it takes a yes. */
 	consent?: boolean;
