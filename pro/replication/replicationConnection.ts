@@ -13416,8 +13416,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			return;
 		markersWithheldRoutes.add(`${remoteNodeName}/${databaseName}`);
 		logger.error?.(
-			`Blob ${blobId} for record ${id} failed below the resume cursor from ${remoteNodeName}; no reconnect re-sends it, so the route's history is recorded incomplete until repair_blob_data or a re-copy fills it`
+			`Blob ${blobId} for record ${id} failed below the resume cursor from ${remoteNodeName}; no reconnect re-sends it, so it is recorded as a replication hole until a re-copy fills it`
 		);
+		const closedBefore = wsClosed;
 		if (
 			!(await recordReplicationHole(
 				originId,
@@ -13425,7 +13426,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				'blob save failed below the resume cursor',
 				logKey,
 				false
-			))
+			)) &&
+			!closedBefore
 		)
 			logger.error?.(
 				`Could not record the hole for record ${id} from ${remoteNodeName}; it stays dangling and unrecorded`
