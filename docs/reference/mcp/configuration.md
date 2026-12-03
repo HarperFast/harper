@@ -32,7 +32,7 @@ Default: `/mcp`
 
 URL path the MCP endpoint mounts on. Change it if `/mcp` collides with another route in your application.
 
-The path is literal <VersionBadge type="changed" version="v5.5.0" />: a `:` is part of the path, not a route parameter, and a path containing `*` is refused, with an error logged and no operations endpoint registered. Before 5.5, both were Fastify route syntax.
+The path is literal <VersionBadge type="changed" version="v5.5.0" />: a `:` is part of the path, not a route parameter, and a path containing `*` or `?` is refused, with an error logged and no operations endpoint registered. Before 5.5, both were Fastify route syntax.
 
 ### `mcp.operations.allow`
 

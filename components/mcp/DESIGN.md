@@ -149,7 +149,7 @@ A handful of design points are non-obvious and easy to break:
   `createOriginGuardMiddleware` `before: 'authentication'`: the application profile on its mount's route, the
   operations profile (Node) from the default chain, matching each method and path Fastify routes to the mount (HEAD,
   percent-decoding, an absolute-form target), because a mounted entry would strip the path Fastify routes on. That
-  mount is registered literally (`:` doubled, `*` refused), so no route pattern can widen it past the guard. The operations routes also get an `onRequest` guard, for Bun and any chain without that middleware,
+  mount is registered literally (`:` doubled, `*` and `?` refused), so no route pattern can widen it past the guard. The operations routes also get an `onRequest` guard, for Bun and any chain without that middleware,
   where Fastify authenticates in `preValidation`. The adapter and transport repeat the check. Each 403 carries
   `Vary: Origin`, which `authentication` would otherwise have added.
 

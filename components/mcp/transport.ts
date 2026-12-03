@@ -202,10 +202,7 @@ function isOriginAllowed(profile: McpProfile, origin: string | undefined): boole
 	return corsAccessListAllows(list, origin);
 }
 
-/**
- * The 403 for an Origin `isOriginAllowed` refuses, or `undefined`. Each adapter also asks before authentication
- * answers, so a refused Origin gets 403, not 401, and learns nothing about its credential (MCP 2025-11-25).
- */
+/** Asked before authentication too, so a refused Origin learns nothing about its credential (MCP 2025-11-25). */
 export function mcpOriginRefusal(profile: McpProfile, origin: string | undefined): NormResponse | undefined {
 	if (isOriginAllowed(profile, origin)) return undefined;
 	const refused = jsonResponse(403, { error: 'origin_not_allowed' });

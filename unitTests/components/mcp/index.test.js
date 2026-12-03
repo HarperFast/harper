@@ -240,12 +240,14 @@ describe('components/mcp/index', () => {
 				}
 			});
 
-			it('registers no route and no guard for a mount path with a wildcard', () => {
-				const host = makeFakeFastify();
-				const config = { mcp: { operations: { mountPath: '/mcp/*' } } };
-				registerMcpProfile({ profile: 'operations', host, config });
-				assert.deepEqual(host.calls, []);
-				assert.equal(operationsOriginGuardMiddleware(config), undefined);
+			it('registers no route and no guard for a mount path with a wildcard or an optional marker', () => {
+				for (const mountPath of ['/mcp/*', '/mcp/:x?']) {
+					const host = makeFakeFastify();
+					const config = { mcp: { operations: { mountPath } } };
+					registerMcpProfile({ profile: 'operations', host, config });
+					assert.deepEqual(host.calls, [], mountPath);
+					assert.equal(operationsOriginGuardMiddleware(config), undefined, mountPath);
+				}
 			});
 		});
 	});

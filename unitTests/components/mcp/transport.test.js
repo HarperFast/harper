@@ -1132,7 +1132,6 @@ describe('mcp/transport', () => {
 				pushSessionFrame(rec, { event: 'message', data: { method: 'two' } });
 				const [firstId, secondId] = rec.replayBuffer.map((f) => f.id);
 
-				// Reconnect echoing the first frame's id → only the second frame should replay.
 				const get2 = await handleMcpRequest(
 					makeReq({ method: 'GET', headers: { ...getHeaders(), 'last-event-id': firstId } })
 				);
@@ -1212,7 +1211,6 @@ describe('mcp/transport', () => {
 				assert.equal(get1.status, 200);
 				pushSessionFrame(getRegisteredSession(sessionId), { event: 'message', data: { method: 'one' } });
 				const [firstId] = getRegisteredSession(sessionId).replayBuffer.map((f) => f.id);
-				// Client disconnect: the stream's close tears the registry entry down.
 				get1.sseIterable.emit('close');
 				assert.equal(getRegisteredSession(sessionId), undefined);
 

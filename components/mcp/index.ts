@@ -103,7 +103,6 @@ export function registerMcpProfile({ profile, host, config, routeOptions }: Regi
 	// when `mcp.session.allowClientDelete` is false), or process (DELETE
 	// when enabled). Without explicit GET/DELETE routes Fastify would
 	// short-circuit to its built-in 404 before the transport runs.
-	// The Origin guard runs first: authentication is a `preValidation` hook, after every `onRequest` hook.
 	const options = {
 		...routeOptions,
 		onRequest: ([createFastifyOriginGuard(profile)] as unknown[]).concat(routeOptions?.onRequest ?? []),
@@ -126,12 +125,12 @@ export function operationsOriginGuardMiddleware(config: FullConfig) {
 
 /**
  * `mountPath` as a Fastify route for exactly that path, so the Origin guard, which runs before Fastify routes,
- * matches what Fastify matches. A `:` would declare a parameter, so it is doubled; a `*` would be a wildcard and has
- * no literal form, so such a path is refused.
+ * matches what Fastify matches. A `:` would declare a parameter, so it is doubled. A `*` (a wildcard) and a `?` (which
+ * makes even an escaped parameter optional) have no literal form, so such a path is refused.
  */
 function literalRoutePath(profile: string, mountPath: string, report = true): string | undefined {
-	if (mountPath.includes('*')) {
-		if (report) harperLogger.error(`MCP ${profile} profile not registered: mountPath ${mountPath} contains '*'`);
+	if (/[*?]/.test(mountPath)) {
+		if (report) harperLogger.error(`MCP ${profile} profile not registered: mountPath ${mountPath} contains '*' or '?'`);
 		return undefined;
 	}
 	return mountPath.replaceAll(':', '::');
