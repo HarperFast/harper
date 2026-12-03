@@ -253,7 +253,8 @@ function refreshLoadFailures(): Promise<LoadFailureCollection> {
 			if (loadFailuresRefresh !== refresh) return { statuses, message: loadFailureMessage(collected) };
 			const failed = complete || !loadFailures ? collected : [...new Set([...loadFailures.failed, ...collected])];
 			const message = loadFailureMessage(failed);
-			// It knows nothing of the threads that did not answer, so it is not trusted for the TTL.
+			// An incomplete first collection knows nothing of the threads that did not answer, so it is not
+			// trusted for the TTL.
 			loadFailures = { failed, message, at: complete || loadFailures ? performance.now() : -Infinity };
 			return { statuses, message };
 		})
