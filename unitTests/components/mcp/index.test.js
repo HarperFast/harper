@@ -2,6 +2,7 @@ const assert = require('node:assert');
 const indexMod = require('#src/components/mcp/index');
 const {
 	registerMcpProfile,
+	operationsOriginGuardMiddleware,
 	handleApplication,
 	_resetApplicationStartedForTest,
 	_setGetConfigObjForTest,
@@ -11,6 +12,9 @@ const { _setSessionTableForTest } = require('#src/components/mcp/session');
 const { _resetApplicationInfoForTest } = require('#src/components/mcp/applicationInfo');
 const { Readable } = require('node:stream');
 const { Headers } = require('#src/server/serverHelpers/Headers');
+const Fastify = require('fastify');
+const env = require('#src/utility/environment/environmentManager');
+const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 
 function makeHeaders(init) {
 	const headers = new Headers();
@@ -117,16 +121,103 @@ describe('components/mcp/index', () => {
 			for (const call of host.calls) assert.equal(call.path, '/agent');
 		});
 
-		it('forwards routeOptions to every method registration', () => {
+		it('forwards routeOptions to every method registration, with the Origin guard first in onRequest', () => {
 			const host = makeFakeFastify();
-			const sentinel = { preValidation: ['fake-auth-handler'] };
+			const ownHook = () => {};
 			registerMcpProfile({
 				profile: 'operations',
 				host,
 				config: { mcp: { operations: {} } },
-				routeOptions: sentinel,
+				routeOptions: { preValidation: ['fake-auth-handler'], onRequest: ownHook },
 			});
-			for (const call of host.calls) assert.deepEqual(call.options, sentinel);
+			for (const call of host.calls) {
+				assert.deepEqual(call.options.preValidation, ['fake-auth-handler']);
+				assert.equal(call.options.onRequest.length, 2);
+				assert.equal(call.options.onRequest[0].name, 'mcpOriginGuard');
+				assert.equal(call.options.onRequest[1], ownHook);
+			}
+		});
+
+		it('registers the Origin guard with no routeOptions too', () => {
+			const host = makeFakeFastify();
+			registerMcpProfile({ profile: 'operations', host, config: { mcp: { operations: {} } } });
+			for (const call of host.calls) assert.equal(call.options.onRequest[0].name, 'mcpOriginGuard');
+		});
+
+		it('builds the HTTP-chain Origin guard for the configured operations mount, and none when the profile is off', () => {
+			assert.equal(operationsOriginGuardMiddleware({}), undefined);
+			assert.equal(operationsOriginGuardMiddleware({ mcp: { operations: { enabled: false } } }), undefined);
+			const saved = [
+				env.get(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_CORS),
+				env.get(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_CORSACCESSLIST),
+			];
+			env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_CORS, true);
+			env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_CORSACCESSLIST, ['https://ops.example.com']);
+			try {
+				const guard = operationsOriginGuardMiddleware({ mcp: { operations: { mountPath: '/agent' } } });
+				const request = (pathname) => ({
+					method: 'POST',
+					pathname,
+					headers: makeHeaders({ origin: 'https://evil.example.com' }),
+				});
+				assert.equal(guard(request('/agent'), () => 'next').status, 403);
+				assert.equal(
+					guard(request('/mcp'), () => 'next'),
+					'next'
+				);
+			} finally {
+				env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_CORS, saved[0]);
+				env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_CORSACCESSLIST, saved[1]);
+			}
+		});
+
+		describe('on a real Fastify instance (MCP 2025-11-25)', () => {
+			let saved;
+			beforeEach(() => {
+				saved = [
+					env.get(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_CORS),
+					env.get(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_CORSACCESSLIST),
+				];
+				env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_CORS, true);
+				env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_CORSACCESSLIST, ['https://ops.example.com']);
+			});
+			afterEach(() => {
+				env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_CORS, saved[0]);
+				env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_CORSACCESSLIST, saved[1]);
+			});
+
+			it('answers a refused Origin with 403 before preValidation authentication answers 401', async () => {
+				const app = Fastify();
+				let authCalls = 0;
+				const rejectAll = async (request, reply) => {
+					authCalls++;
+					reply.code(401).send({ error: 'Login failed' });
+					return reply;
+				};
+				registerMcpProfile({
+					profile: 'operations',
+					host: app,
+					config: { mcp: { operations: {} } },
+					routeOptions: { preValidation: [rejectAll] },
+				});
+				try {
+					for (const method of ['POST', 'GET', 'DELETE']) {
+						const refused = await app.inject({ method, url: '/mcp', headers: { origin: 'https://evil.example.com' } });
+						assert.equal(refused.statusCode, 403, method);
+						assert.deepEqual(refused.json(), { error: 'origin_not_allowed' });
+					}
+					assert.equal(authCalls, 0, 'authentication never ran for a refused Origin');
+					const allowed = await app.inject({
+						method: 'POST',
+						url: '/mcp',
+						headers: { origin: 'https://ops.example.com' },
+					});
+					assert.equal(allowed.statusCode, 401);
+					assert.equal(authCalls, 1);
+				} finally {
+					await app.close();
+				}
+			});
 		});
 	});
 

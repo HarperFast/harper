@@ -143,11 +143,18 @@ A handful of design points are non-obvious and easy to break:
   A GET close drops resource iterators but leaves pending server requests alone; those use per-call POST streams.
   Session DELETE tears down both.
 
+- **Origin is checked before authentication.** MCP 2025-11-25 requires 403 for a refused Origin, so each adapter
+  asks `mcpOriginRefusal` before any 401: the application adapter before it settles a deferred credential
+  rejection, the operations routes in an `onRequest` hook (Fastify authenticates in `preValidation`), and, on
+  Node, a `before: 'authentication'` HTTP-chain middleware, because that middleware answers a refused operations
+  credential with 401 before Fastify runs. The transport repeats the check for direct callers.
+
 - **SSE resumability (`Last-Event-ID`).** Every GET-channel frame goes through `pushSessionFrame`, which
-  assigns a monotonic event id and appends to a bounded per-session `replayBuffer`. On reconnect with a
-  `Last-Event-ID` header, `replaySince` re-sends only the frames after that id. The event-id sequence **and**
-  the buffer carry across a supersede (a fresh GET replacing the old one for the same session id), so ids stay
-  monotonic and no frame is lost across a reconnect.
+  assigns the id `<streamId>-<n>` and appends to the stream's bounded `replayBuffer`. `streamId` is random per
+  GET, so ids never repeat in a session, even after a closed stream's entry is deleted or on another worker
+  (MCP 2025-11-25). A superseding GET whose `Last-Event-ID` names the open stream continues it (id, numbers,
+  buffer) and `replaySince` re-sends the frames after that id. Any other GET is a new stream with an empty
+  buffer: MCP forbids replaying another stream's messages.
 
 - **Test seams avoid loading thread/audit machinery in unit tests.** `_setSubscribeImplForTest`
   (`resources.ts`) and `_setItcForTest` (`serverRequests.ts`) inject fakes so the unit suite needn't spin up

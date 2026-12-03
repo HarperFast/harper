@@ -18,8 +18,8 @@
  */
 import harperLogger from '../../utility/logging/harper_logger.ts';
 import { getConfigObj as realGetConfigObj } from '../../config/configUtils.ts';
-import { createFastifyHandler } from './adapters/fastify.ts';
-import { createHarperHttpHandler, type McpAuthentication } from './adapters/harperHttp.ts';
+import { createFastifyHandler, createFastifyOriginGuard } from './adapters/fastify.ts';
+import { createHarperHttpHandler, createOriginGuardMiddleware, type McpAuthentication } from './adapters/harperHttp.ts';
 import { isValidChallengeUrl } from '../../security/challengeUrl.ts';
 import { ensureSessionTable } from './session.ts';
 import { configureApplicationInstructions, configureApplicationServerCard } from './applicationInfo.ts';
@@ -101,14 +101,23 @@ export function registerMcpProfile({ profile, host, config, routeOptions }: Regi
 	// when `mcp.session.allowClientDelete` is false), or process (DELETE
 	// when enabled). Without explicit GET/DELETE routes Fastify would
 	// short-circuit to its built-in 404 before the transport runs.
-	for (const method of ['post', 'get', 'delete'] as const) {
-		if (routeOptions) {
-			host[method](mountPath, routeOptions, handler);
-		} else {
-			host[method](mountPath, handler);
-		}
-	}
+	// The Origin guard runs first: authentication is a `preValidation` hook, after every `onRequest` hook.
+	const options = {
+		...routeOptions,
+		onRequest: ([createFastifyOriginGuard(profile)] as unknown[]).concat(routeOptions?.onRequest ?? []),
+	};
+	for (const method of ['post', 'get', 'delete'] as const) host[method](mountPath, options, handler);
 	harperLogger.info(`MCP ${profile} profile registered at ${mountPath}`);
+}
+
+/**
+ * The operations profile's Origin guard for Harper's HTTP chain, to register `before: 'authentication'` on each
+ * port the operations `authentication` middleware is registered on. Undefined when the profile is off.
+ */
+export function operationsOriginGuardMiddleware(config: FullConfig) {
+	const profileConfig = config?.mcp?.operations;
+	if (!profileConfig || profileConfig.enabled === false) return undefined;
+	return createOriginGuardMiddleware('operations', profileConfig.mountPath ?? DEFAULT_MOUNT_PATH);
 }
 
 let applicationStarted = false;

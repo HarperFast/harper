@@ -1,7 +1,7 @@
 const assert = require('node:assert');
 const { Readable } = require('node:stream');
 const { EventEmitter } = require('node:events');
-const { createHarperHttpHandler } = require('#src/components/mcp/adapters/harperHttp');
+const { createHarperHttpHandler, createOriginGuardMiddleware } = require('#src/components/mcp/adapters/harperHttp');
 const {
 	credentialRejectionError,
 	deferCredentialRejection,
@@ -444,6 +444,106 @@ describe('mcp/adapters/harperHttp', () => {
 
 			assert.equal(result.status, 200);
 			assert.match(result.headers['Mcp-Session-Id'], /^[0-9a-f-]{36}$/);
+		});
+	});
+
+	describe('Origin before authentication (MCP 2025-11-25)', () => {
+		const ALLOWED = 'https://app.example.com';
+		const REFUSED = 'https://evil.example.com';
+		let saved;
+		beforeEach(() => {
+			saved = [env.get(CONFIG_PARAMS.HTTP_CORS), env.get(CONFIG_PARAMS.HTTP_CORSACCESSLIST)];
+			env.setProperty(CONFIG_PARAMS.HTTP_CORS, true);
+			env.setProperty(CONFIG_PARAMS.HTTP_CORSACCESSLIST, [ALLOWED]);
+		});
+		afterEach(() => {
+			env.setProperty(CONFIG_PARAMS.HTTP_CORS, saved[0]);
+			env.setProperty(CONFIG_PARAMS.HTTP_CORSACCESSLIST, saved[1]);
+		});
+
+		function initializeFrom(origin, overrides = {}) {
+			return {
+				method: 'POST',
+				headers: makeHeaders({ 'content-type': 'application/json', origin }),
+				body: bodyStream(
+					JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } })
+				),
+				...overrides,
+			};
+		}
+
+		function assertOriginRefused(result) {
+			assert.equal(result.status, 403);
+			assert.deepEqual(JSON.parse(result.body), { error: 'origin_not_allowed' });
+			assert.equal(result.headers['WWW-Authenticate'], undefined);
+			assert.equal(ownsAuthenticationChallenge(result), false);
+		}
+
+		it('answers a refused Origin with 403, not the 401 a required mount gives a request with no principal', async () => {
+			const handler = createHarperHttpHandler('application', { required: true });
+			assertOriginRefused(await handler(initializeFrom(REFUSED), next));
+			assert.equal(
+				(await handler(initializeFrom(ALLOWED), next)).status,
+				401,
+				'an allowed Origin still needs a principal'
+			);
+		});
+
+		it('answers a refused Origin with 403 before settling a refused credential', async () => {
+			const handler = createHarperHttpHandler('application');
+			const refused = initializeFrom(REFUSED);
+			deferCredentialRejection(refused, credentialRejectionError('Login failed', 401), 'Basic');
+			assertOriginRefused(await handler(refused, next));
+			const allowed = initializeFrom(ALLOWED);
+			deferCredentialRejection(allowed, credentialRejectionError('Login failed', 401), 'Basic');
+			assert.equal((await handler(allowed, next)).status, 401);
+		});
+
+		it('drains the body of a refused Origin without reading it', async () => {
+			const handler = createHarperHttpHandler('application', { required: true });
+			const body = new Readable({ read() {} });
+
+			const result = await handler(initializeFrom(REFUSED, { body }), next);
+			for (let i = 0; i < 16; i++) body.push(Buffer.alloc(64 * 1024));
+			await new Promise((resolveTick) => setImmediate(resolveTick));
+
+			assert.equal(result.status, 403);
+			assert.equal(body.readableLength, 0, 'unread chunks must not queue after the refusal');
+		});
+
+		it('serves an allowed Origin with a principal', async () => {
+			const handler = createHarperHttpHandler('application', { required: true });
+			const result = await handler(initializeFrom(ALLOWED, { user: { username: 'alice' } }), next);
+			assert.equal(result.status, 200);
+		});
+
+		describe('the middleware for a mount another handler serves', () => {
+			const guard = createOriginGuardMiddleware('application', '/mcp');
+			const passed = Symbol('passed');
+			const pass = () => passed;
+
+			it('answers a refused Origin at the mount with 403 and drains the body', async () => {
+				for (const method of ['POST', 'GET', 'DELETE']) {
+					const body = new Readable({ read() {} });
+					const result = guard({ ...initializeFrom(REFUSED, { body }), method, pathname: '/mcp' }, pass);
+					body.push(Buffer.alloc(64 * 1024));
+					await new Promise((resolveTick) => setImmediate(resolveTick));
+					assertOriginRefused(result);
+					assert.equal(body.readableLength, 0, method);
+				}
+			});
+
+			it('passes an allowed or absent Origin, another path, and a method the mount does not serve', () => {
+				const cases = [
+					{ ...initializeFrom(ALLOWED), pathname: '/mcp' },
+					{ method: 'POST', headers: makeHeaders({}), pathname: '/mcp' },
+					{ ...initializeFrom(REFUSED), pathname: '/' },
+					{ ...initializeFrom(REFUSED), pathname: '/mcp/other' },
+					{ ...initializeFrom(REFUSED), method: 'OPTIONS', pathname: '/mcp' },
+				];
+				for (const request of cases)
+					assert.equal(guard(request, pass), passed, `${request.method} ${request.pathname}`);
+			});
 		});
 	});
 

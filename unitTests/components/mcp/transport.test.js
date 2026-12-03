@@ -1109,31 +1109,60 @@ describe('mcp/transport', () => {
 		});
 
 		describe('GET reconnect replay (§3.8 resumability)', () => {
+			const getHeaders = () => ({
+				'mcp-session-id': sessionId,
+				'mcp-protocol-version': '2025-06-18',
+				'accept': 'text/event-stream',
+			});
+
+			async function framesAfterGet(res) {
+				const frames = [];
+				res.sseIterable.on('data', (f) => frames.push(f));
+				await new Promise((r) => setImmediate(r));
+				return frames;
+			}
+
 			it('replays buffered frames after Last-Event-ID on reconnect', async () => {
-				const getHeaders = {
-					'mcp-session-id': sessionId,
-					'mcp-protocol-version': '2025-06-18',
-					'accept': 'text/event-stream',
-				};
 				// Open the stream (registers the session), then push two frames.
-				const get1 = await handleMcpRequest(makeReq({ method: 'GET', headers: getHeaders }));
+				const get1 = await handleMcpRequest(makeReq({ method: 'GET', headers: getHeaders() }));
 				assert.equal(get1.status, 200);
 				const rec = getRegisteredSession(sessionId);
-				pushSessionFrame(rec, { event: 'message', data: { method: 'one' } }); // id 1
-				pushSessionFrame(rec, { event: 'message', data: { method: 'two' } }); // id 2
+				pushSessionFrame(rec, { event: 'message', data: { method: 'one' } });
+				pushSessionFrame(rec, { event: 'message', data: { method: 'two' } });
+				const [firstId, secondId] = rec.replayBuffer.map((f) => f.id);
 
-				// Reconnect echoing Last-Event-ID: 1 → only the id-2 frame should replay.
+				// Reconnect echoing the first frame's id → only the second frame should replay.
 				const get2 = await handleMcpRequest(
-					makeReq({ method: 'GET', headers: { ...getHeaders, 'last-event-id': '1' } })
+					makeReq({ method: 'GET', headers: { ...getHeaders(), 'last-event-id': firstId } })
 				);
 				assert.equal(get2.status, 200);
-				const frames = [];
-				get2.sseIterable.on('data', (f) => frames.push(f));
-				await new Promise((r) => setImmediate(r));
+				const frames = await framesAfterGet(get2);
 				const replayed = frames.find((f) => f.data?.method === 'two');
 				assert.ok(replayed, 'frame after Last-Event-ID replayed');
-				assert.equal(replayed.id, '2');
+				assert.equal(replayed.id, secondId);
 				assert.ok(!frames.some((f) => f.data?.method === 'one'), 'frame at/before Last-Event-ID not replayed');
+			});
+
+			it('a GET after the stream closed starts a new stream: no replay, no repeated id (MCP 2025-11-25)', async () => {
+				const get1 = await handleMcpRequest(makeReq({ method: 'GET', headers: getHeaders() }));
+				assert.equal(get1.status, 200);
+				pushSessionFrame(getRegisteredSession(sessionId), { event: 'message', data: { method: 'one' } });
+				const [firstId] = getRegisteredSession(sessionId).replayBuffer.map((f) => f.id);
+				// Client disconnect: the stream's close tears the registry entry down.
+				get1.sseIterable.emit('close');
+				assert.equal(getRegisteredSession(sessionId), undefined);
+
+				const get2 = await handleMcpRequest(
+					makeReq({ method: 'GET', headers: { ...getHeaders(), 'last-event-id': firstId } })
+				);
+				assert.equal(get2.status, 200);
+				const frames = await framesAfterGet(get2);
+				assert.deepEqual(frames, [], 'a different stream is never replayed');
+				pushSessionFrame(getRegisteredSession(sessionId), { event: 'message', data: { method: 'two' } });
+				await new Promise((r) => setImmediate(r));
+				assert.equal(frames.length, 1);
+				assert.notEqual(frames[0].id, firstId, 'the new stream does not reuse an id');
+				assert.notEqual(frames[0].id.split('-')[0], firstId.split('-')[0], 'the id names the new stream');
 			});
 		});
 

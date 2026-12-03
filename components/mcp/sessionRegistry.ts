@@ -17,7 +17,7 @@
  * without a graceful close).
  */
 import { IterableEventQueue } from '../../resources/IterableEventQueue.ts';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { processIncarnation } from '../../server/threads/processIncarnation.ts';
 import type { McpLogLevel } from './logging.ts';
 import type { AuthedUser } from './toolRegistry.ts';
@@ -44,15 +44,15 @@ export interface RegisteredSession {
 	/** Wall-clock ms of last activity. Bumped by registerSession + touchSession. */
 	lastSeen: number;
 	/**
-	 * Monotonic SSE event-id counter for this session (#1349 §3.8 resumability).
-	 * Carried across a GET reconnect so ids keep increasing.
+	 * Random id of this GET stream. Every SSE event id is `<streamId>-<n>`, so ids are unique across all of
+	 * the session's streams, on any worker (MCP 2025-11-25), and a `Last-Event-ID` names the stream it came from.
 	 */
+	streamId: string;
+	/** Number of the last event sent on this stream (#1349 §3.8 resumability). */
 	nextEventId: number;
 	/**
-	 * Bounded ring of recently-pushed GET-channel frames (with their event ids),
-	 * for `Last-Event-ID` replay on reconnect. Per-worker + best-effort: a
-	 * reconnect that lands on a different worker (no session affinity) won't have
-	 * the buffer and just resumes with live frames.
+	 * Bounded ring of this stream's recent frames (with their event ids), for `Last-Event-ID` replay.
+	 * Per-worker + best-effort: a reconnect that lands on another worker starts a new stream with live frames.
 	 */
 	replayBuffer: SseEvent[];
 }
@@ -90,7 +90,17 @@ function pruneIdleSessions(): void {
 	}
 }
 
-export function registerSession(sessionId: string, profile: McpProfile, user: AuthedUser): RegisteredSession {
+/**
+ * `lastEventId` is the GET's `Last-Event-ID`. When it names the stream this GET supersedes, the new GET continues
+ * that stream: its id, event numbers and replay buffer. Any other GET starts a new stream, so it can never be sent
+ * a replay of a different stream's frames.
+ */
+export function registerSession(
+	sessionId: string,
+	profile: McpProfile,
+	user: AuthedUser,
+	lastEventId?: string
+): RegisteredSession {
 	pruneIdleSessions();
 	const existing = registry.get(sessionId);
 	if (existing) {
@@ -98,6 +108,10 @@ export function registerSession(sessionId: string, profile: McpProfile, user: Au
 		// the first. Close the prior stream so callers don't dangle.
 		existing.queue.emit('close');
 	}
+	const resumed =
+		existing && lastEventId !== undefined && parseEventId(lastEventId)?.streamId === existing.streamId
+			? existing
+			: undefined;
 	const queue = new IterableEventQueue<SseEvent>();
 	const record: RegisteredSession = {
 		sessionId,
@@ -106,10 +120,9 @@ export function registerSession(sessionId: string, profile: McpProfile, user: Au
 		user,
 		queue,
 		lastSeen: now(),
-		// Carry the event-id sequence + replay buffer across a reconnect so
-		// Last-Event-ID resumption works and ids stay monotonic.
-		nextEventId: existing?.nextEventId ?? 0,
-		replayBuffer: existing?.replayBuffer ?? [],
+		streamId: resumed?.streamId ?? randomBytes(8).toString('hex'),
+		nextEventId: resumed?.nextEventId ?? 0,
+		replayBuffer: resumed?.replayBuffer ?? [],
 	};
 	registry.set(sessionId, record);
 	// On-close hook: when the consumer's async-iterator returns/throws (or
@@ -128,13 +141,13 @@ export function registerSession(sessionId: string, profile: McpProfile, user: Au
 }
 
 /**
- * Push a frame onto a session's GET stream, assigning the next monotonic SSE
+ * Push a frame onto a session's GET stream, assigning the stream's next SSE
  * event id and recording it in the replay buffer (#1349 §3.8). All GET-channel
  * pushes (listChanged, logging, resources/updated) route through here so every
  * frame carries an `id:` and can be replayed on a Last-Event-ID reconnect.
  */
 export function pushSessionFrame(record: RegisteredSession, frame: SseEvent): void {
-	const withId: SseEvent = { ...frame, id: String(++record.nextEventId) };
+	const withId: SseEvent = { ...frame, id: `${record.streamId}-${++record.nextEventId}` };
 	record.replayBuffer.push(withId);
 	if (record.replayBuffer.length > REPLAY_BUFFER_SIZE) record.replayBuffer.shift();
 	record.queue.send(withId);
@@ -142,12 +155,22 @@ export function pushSessionFrame(record: RegisteredSession, frame: SseEvent): vo
 
 /**
  * Frames buffered after `lastEventId` (exclusive), in order — for Last-Event-ID
- * replay on reconnect. A non-numeric id replays the whole buffer (best effort).
+ * replay on reconnect. An id from another stream, or one Harper did not issue,
+ * replays nothing: MCP forbids replaying a different stream's messages.
  */
 export function replaySince(record: RegisteredSession, lastEventId: string): SseEvent[] {
-	const after = Number(lastEventId);
-	if (!Number.isFinite(after)) return [...record.replayBuffer];
-	return record.replayBuffer.filter((f) => Number(f.id) > after);
+	const last = parseEventId(lastEventId);
+	if (!last || last.streamId !== record.streamId) return [];
+	// The buffer holds this stream's latest frames, numbered consecutively up to `nextEventId`.
+	const missed = record.nextEventId - last.n;
+	return missed > 0 ? record.replayBuffer.slice(-missed) : [];
+}
+
+const EVENT_ID = /^([0-9a-f]{16})-(\d{1,15})$/;
+
+function parseEventId(id: string): { streamId: string; n: number } | undefined {
+	const match = EVENT_ID.exec(id);
+	return match ? { streamId: match[1], n: Number(match[2]) } : undefined;
 }
 
 export function unregisterSession(sessionId: string): void {

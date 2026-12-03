@@ -10,6 +10,8 @@ const RESOURCE_METADATA = 'https://auth.example.test/.well-known/oauth-protected
 const VALID_TOKEN = 'auth-required-valid';
 const REJECTED_TOKEN = 'auth-required-rejected';
 const PROTOCOL_VERSION = '2025-06-18';
+const ALLOWED_ORIGIN = 'https://allowed.example.test';
+const REFUSED_ORIGIN = 'https://refused.example.test';
 
 const initializeBody = JSON.stringify({
 	jsonrpc: '2.0',
@@ -40,7 +42,12 @@ suite('MCP application profile: authentication.required (#4344)', (ctx: ContextW
 			config: {
 				threads: { count: 1 },
 				authentication: { authorizeLocal: false },
-				mcp: { application: { mountPath: '/mcp', authentication: { required: true } } },
+				http: { cors: true, corsAccessList: [ALLOWED_ORIGIN] },
+				operationsApi: { network: { cors: true, corsAccessList: [ALLOWED_ORIGIN] } },
+				mcp: {
+					application: { mountPath: '/mcp', authentication: { required: true } },
+					operations: { mountPath: '/mcp' },
+				},
 			},
 			env: {
 				AUTHENTICATION_AUTHORIZELOCAL: 'false',
@@ -133,6 +140,50 @@ suite('MCP application profile: authentication.required (#4344)', (ctx: ContextW
 		const response = await post({ Authorization: adminBasic });
 		const text = await response.text();
 		strictEqual(response.status, 200, text);
+	});
+
+	test('a refused Origin gets 403 before any authentication answer (MCP 2025-11-25)', async () => {
+		const opsMcpUrl = `${ctx.harper.operationsAPIURL}/mcp`;
+		const attempts: Array<[string, RequestInit]> = [
+			[mcpUrl, { method: 'POST', body: initializeBody, headers: { 'Content-Type': 'application/json' } }],
+			[mcpUrl, { headers: { Accept: 'text/event-stream' } }],
+			[
+				mcpUrl,
+				{
+					method: 'POST',
+					body: initializeBody,
+					headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${REJECTED_TOKEN}` },
+				},
+			],
+			[
+				mcpUrl,
+				{
+					method: 'POST',
+					body: initializeBody,
+					headers: { 'Content-Type': 'application/json', 'Authorization': 'Basic bm9ib2R5Om5vcGU=' },
+				},
+			],
+			[opsMcpUrl, { method: 'POST', body: initializeBody, headers: { 'Content-Type': 'application/json' } }],
+			[
+				opsMcpUrl,
+				{
+					method: 'POST',
+					body: initializeBody,
+					headers: { 'Content-Type': 'application/json', 'Authorization': 'Basic bm9ib2R5Om5vcGU=' },
+				},
+			],
+		];
+		for (const [url, init] of attempts) {
+			const headers = { Accept: 'application/json, text/event-stream', ...init.headers };
+			const refused = await fetch(url, { ...init, headers: { ...headers, Origin: REFUSED_ORIGIN } });
+			const refusedText = await refused.text();
+			strictEqual(refused.status, 403, `${url} ${refusedText}`);
+			deepStrictEqual(JSON.parse(refusedText), { error: 'origin_not_allowed' });
+			strictEqual(refused.headers.get('www-authenticate'), null);
+			const allowed = await fetch(url, { ...init, headers: { ...headers, Origin: ALLOWED_ORIGIN } });
+			await allowed.text();
+			strictEqual(allowed.status, 401, `${url}: an allowed Origin still needs a credential`);
+		}
 	});
 
 	test('a route outside the mount keeps its own rejection, with no resource_metadata', async () => {
