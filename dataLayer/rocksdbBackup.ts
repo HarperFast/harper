@@ -739,13 +739,14 @@ export function readRestoreRequest(request: any, { offline = false, archive = fa
 function restoreTargetDir(
 	databaseName: string,
 	targetDatabase: string,
-	{ cancel = false, resume = false } = {}
+	{ cancel = false, resume = false, stagedJob = false } = {}
 ): string {
 	const loaded = targetDatabase === databaseName ? getDatabases()[databaseName] : undefined;
 	const rootStore = loaded != null && Object.keys(loaded).length > 0 ? resolveSingleRootStore(databaseName) : undefined;
 	const databaseDir = rootStore instanceof RocksDatabase ? rootStore.path : resolveDatabasePath(targetDatabase);
 	if (resume) resumableReceipt(databaseName, readRestoreReceipt(databaseDir), { archive: true });
-	if (!cancel) assertRestoreTargetNotLmdb(databaseDir, targetDatabase);
+	// a staged archive's job is refused where its staging is released: verifyStagedSwap, requestRestartRestore
+	if (!cancel && !stagedJob) assertRestoreTargetNotLmdb(databaseDir, targetDatabase);
 	if (rootStore && !(rootStore instanceof RocksDatabase))
 		requireRocksRootStore(databaseName, OPERATIONS_ENUM.RESTORE_BACKUP);
 	return databaseDir;
@@ -778,7 +779,11 @@ export async function restoreBackup(request: any) {
 	} = readRestoreRequest(request, { archive: request.staging_id !== undefined });
 	const inPlace = targetDatabase === databaseName;
 	const requestedBackupId = request.backup_id === undefined ? undefined : requireBackupId(request.backup_id);
-	const databaseDir = restoreTargetDir(databaseName, targetDatabase, { cancel, resume });
+	const databaseDir = restoreTargetDir(databaseName, targetDatabase, {
+		cancel,
+		resume,
+		stagedJob: request.staging_id !== undefined,
+	});
 	const onlineOptions = {
 		databaseName,
 		targetDatabase,
