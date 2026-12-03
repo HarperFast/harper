@@ -151,6 +151,7 @@ import {
 	withReplacedGeneration,
 	type CertifiedFloors,
 	type MemberBoundary,
+	loadPosition,
 	positionUsable,
 	usableCursor,
 	type LogCursor,
@@ -2650,7 +2651,9 @@ function resumableCursors(
 }
 
 function isLogPosition(position: any): boolean {
-	return position === undefined || (position?.sequence >= 0 && position.offset >= 0 && position.timestamp >= 0);
+	return (
+		position === undefined || loadPosition([position?.sequence, position?.offset, position?.timestamp]) !== undefined
+	);
 }
 
 function resumeRefusal(auditStore: any, generationId: string | undefined, cursor: number): Error | undefined {
