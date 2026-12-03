@@ -1728,7 +1728,6 @@ function runReclamation(): void {
 export function setDeletionDelay(delay: number | undefined) {
 	reclamationDelayOverride = delay;
 }
-/** Test knob; `undefined` restores the default. */
 export function setReclamationAgeCap(ageCap: number | undefined) {
 	reclamationAgeCapOverride = ageCap;
 }

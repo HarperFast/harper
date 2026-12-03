@@ -1,6 +1,7 @@
 // The in-memory, best-effort queue behind automatic blob backfill (harper#2134). Nothing here is
 // durable: a crash, an overflow or a donor absent for a whole attempt sequence leaves the record
 // for `repair_blob_data`.
+import { createBackoff, type Backoff } from './backoff.ts';
 
 export type BlobBackfillOutcome =
 	'repaired' | 'healthy' | 'superseded' | 'retry' | 'unrepairable' | 'exhausted' | 'error';
@@ -22,13 +23,18 @@ export interface BlobBackfillQueueOptions {
 	maxAttempts?: number;
 	retryDelayMs?: number;
 	cooldownMs?: number;
+	random?: () => number;
+	now?: () => number;
+	setTimeout?: (callback: () => void, ms: number) => unknown;
+	clearTimeout?: (timer: unknown) => void;
 }
 
 interface BlobBackfillEntry {
 	key: string;
 	request: BlobBackfillRequest;
 	attempts: number;
-	timer?: NodeJS.Timeout;
+	backoff?: Backoff;
+	timer?: unknown;
 }
 
 const DEFAULT_MAX_PENDING = 10_000;
@@ -36,12 +42,11 @@ const DEFAULT_CONCURRENCY = 4;
 const DEFAULT_MAX_ATTEMPTS = 5;
 const DEFAULT_RETRY_DELAY_MS = 1000;
 const DEFAULT_COOLDOWN_MS = 30_000;
-// a drained prefix this long is dropped from the ready array rather than shifted one entry at a time
 const READY_COMPACTION_THRESHOLD = 1024;
 
-// Harper's JSON.stringify refuses a BigInt before any replacer runs, so composite keys are mapped first.
+// A BigInt is tagged outside the value space, so no string component can spell the same key.
 function keyEncodable(value: unknown): unknown {
-	if (typeof value === 'bigint') return `bigint:${value.toString()}`;
+	if (typeof value === 'bigint') return { $bigint: value.toString() };
 	if (Array.isArray(value)) return value.map(keyEncodable);
 	return value;
 }
@@ -63,6 +68,9 @@ export function createBlobBackfillQueue(options: BlobBackfillQueueOptions) {
 	const maxAttempts = options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
 	const retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
 	const cooldownMs = options.cooldownMs ?? DEFAULT_COOLDOWN_MS;
+	const now = options.now ?? Date.now;
+	const schedule = options.setTimeout ?? setTimeout;
+	const cancel = options.clearTimeout ?? clearTimeout;
 	const pending = new Map<string, BlobBackfillEntry>();
 	let ready: BlobBackfillEntry[] = [];
 	let readyHead = 0;
@@ -71,18 +79,24 @@ export function createBlobBackfillQueue(options: BlobBackfillQueueOptions) {
 	let running = 0;
 	let dropped = 0;
 
-	function schedule(request: BlobBackfillRequest): 'queued' | 'updated' | 'duplicate' | 'cooling' | 'dropped' {
+	function scheduleRequest(request: BlobBackfillRequest): 'queued' | 'updated' | 'duplicate' | 'cooling' | 'dropped' {
 		const key = blobBackfillKey(request);
 		const existing = pending.get(key);
 		if (existing) {
-			// a newer version's gap takes over the entry: the attempt in flight re-runs for it
 			if (!isNewer(request.version, existing.request.version)) return 'duplicate';
 			existing.request = request;
+			existing.attempts = 0;
+			existing.backoff?.reset();
+			if (existing.timer !== undefined) {
+				cancel(existing.timer);
+				existing.timer = undefined;
+				enqueue(existing);
+			}
 			return 'updated';
 		}
 		const settled = cooldown.get(key);
 		if (settled !== undefined) {
-			if (Date.now() - settled.at < cooldownMs && !isNewer(request.version, settled.version)) return 'cooling';
+			if (now() - settled.at < cooldownMs && !isNewer(request.version, settled.version)) return 'cooling';
 			cooldown.delete(key);
 		}
 		if (pending.size >= maxPending) {
@@ -136,21 +150,33 @@ export function createBlobBackfillQueue(options: BlobBackfillQueueOptions) {
 		running--;
 		if (entry.request !== request) {
 			entry.attempts = 0;
+			entry.backoff?.reset();
 			enqueue(entry);
-		} else if (outcome === 'retry' && entry.attempts < maxAttempts) {
-			entry.timer = setTimeout(() => {
-				entry.timer = undefined;
-				enqueue(entry);
-			}, retryDelayMs * entry.attempts);
-			entry.timer.unref?.();
-		} else settle(entry, outcome === 'retry' ? 'exhausted' : outcome);
+		} else if (outcome === 'retry') {
+			entry.backoff ??= createBackoff({
+				initialMs: retryDelayMs,
+				maxMs: retryDelayMs * maxAttempts,
+				maxAttempts: maxAttempts - 1,
+				random: options.random,
+				now: options.now,
+			});
+			const delay = entry.backoff.nextDelay();
+			if (delay === undefined) settle(entry, 'exhausted');
+			else {
+				entry.timer = schedule(() => {
+					entry.timer = undefined;
+					enqueue(entry);
+				}, delay);
+				(entry.timer as { unref?: () => void } | undefined)?.unref?.();
+			}
+		} else settle(entry, outcome);
 		pump();
 	}
 
 	function settle(entry: BlobBackfillEntry, outcome: BlobBackfillOutcome): void {
 		pending.delete(entry.key);
 		cooldown.delete(entry.key);
-		cooldown.set(entry.key, { at: Date.now(), version: entry.request.version });
+		cooldown.set(entry.key, { at: now(), version: entry.request.version });
 		if (cooldown.size > maxPending) pruneCooldown();
 		try {
 			options.onSettled?.(entry.request, outcome, entry.attempts);
@@ -160,7 +186,7 @@ export function createBlobBackfillQueue(options: BlobBackfillQueueOptions) {
 	}
 
 	function pruneCooldown(): void {
-		const cutoff = Date.now() - cooldownMs;
+		const cutoff = now() - cooldownMs;
 		for (const [key, settled] of cooldown) {
 			if (settled.at >= cutoff) break;
 			cooldown.delete(key);
@@ -177,7 +203,7 @@ export function createBlobBackfillQueue(options: BlobBackfillQueueOptions) {
 	}
 
 	function clear(): void {
-		for (const entry of pending.values()) if (entry.timer) clearTimeout(entry.timer);
+		for (const entry of pending.values()) if (entry.timer !== undefined) cancel(entry.timer);
 		pending.clear();
 		ready = [];
 		readyHead = 0;
@@ -185,5 +211,5 @@ export function createBlobBackfillQueue(options: BlobBackfillQueueOptions) {
 		dropped = 0;
 	}
 
-	return { schedule, stats, clear };
+	return { schedule: scheduleRequest, stats, clear };
 }

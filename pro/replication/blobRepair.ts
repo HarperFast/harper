@@ -1,4 +1,4 @@
-import { parentPort } from 'node:worker_threads';
+import { parentPort, threadId } from 'node:worker_threads';
 import {
 	findIncompleteBlobRefs,
 	isBlobComplete,
@@ -133,13 +133,29 @@ export async function repairRecordBlobs(
 		if (donor.isConnected === false) continue;
 		asked++;
 		try {
-			const answer = await withTimeout(
-				donor.getRecord({ table, id: recordId, blobRepairOnly: true, entry, repairTarget: target }),
+			const answer = await donor.getRecord({
+				table,
+				id: recordId,
+				blobRepairOnly: true,
+				entry,
+				repairTarget: target,
 				timeoutMs,
-				'answer'
-			);
+			});
+			// no row yet, or an older one: the donor may still catch up
+			if (answer === undefined || answer === 'behind') {
+				transient = true;
+				continue;
+			}
 			if (!answer) continue;
-			if (answer.repairSettled) await withTimeout(answer.repairSettled, timeoutMs, 'transfer');
+			if (answer.repairSettled) {
+				try {
+					await withTimeout(answer.repairSettled, timeoutMs, 'transfer');
+				} catch (error) {
+					// a stalled transfer holds the file's lock until its idle limit; drop it before the next donor
+					answer.repairAbort?.();
+					throw error;
+				}
+			}
 			if (await deps.isComplete(target)) {
 				logger.info?.(
 					`Repaired blob ${getFileId(target)} of record ${String(recordId)} in ${table.tableName} from ${donor.nodeName ?? 'a peer'}`
@@ -218,7 +234,6 @@ export async function repairBlobs(
 				}
 			} else await pause(delay);
 		}
-		// a row healed or removed since the scan found it is neither a repair nor a failure
 	}
 
 	logger.warn?.('Blob repair complete for', dbName, { checked, repaired, failed, noConnection });
@@ -228,7 +243,6 @@ export async function repairBlobs(
 async function backfillAttempt(request: BlobBackfillRequest): Promise<BlobBackfillOutcome> {
 	const table = (databases as any)[request.database]?.[request.table];
 	if (!table) return 'unrepairable';
-	// the source reported the bytes gone; every other link of the database on this worker is a donor
 	const donors = getRepairConnectionsForDB(request.database).filter(
 		(connection) => request.sourceNode === undefined || connection.nodeName !== request.sourceNode
 	);
@@ -277,8 +291,9 @@ export function scheduleBlobBackfill(request: BlobBackfillRequest) {
  */
 export function announceBlobGap(gap: BlobBackfillRequest): void {
 	try {
-		scheduleBlobBackfill(gap);
-		parentPort?.postMessage({ type: 'blob-backfill', ...gap });
+		const admitted = scheduleBlobBackfill(gap);
+		if (admitted !== 'duplicate' && admitted !== 'cooling')
+			parentPort?.postMessage({ type: 'blob-backfill', origin: threadId, ...gap });
 	} catch (error) {
 		logger.warn?.(
 			`Could not queue a blob backfill for record ${String(gap.id)} in ${gap.database}.${gap.table}`,

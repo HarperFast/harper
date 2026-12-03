@@ -32,7 +32,7 @@ import {
 	updateExclusionOrigins,
 } from './replicator.ts';
 import { getThisNodeName, getThisNodeUrl } from '../../server/nodeName.ts';
-import { isMainThread, parentPort } from 'worker_threads';
+import { isMainThread, parentPort, threadId } from 'worker_threads';
 import {
 	subscribeToNodeUpdates,
 	getHDBNodeTable,
@@ -2258,7 +2258,7 @@ function relayBlobBackfill(message: any) {
 	for (const target of targets) {
 		try {
 			if (target) target.postMessage(message);
-			else scheduleBlobBackfill(message);
+			else if (message.origin !== threadId) scheduleBlobBackfill(message);
 		} catch (error) {
 			logger.debug?.('Could not relay a blob backfill for', message.database, error);
 		}
@@ -2452,7 +2452,10 @@ if (parentPort) {
 		whenWorkerComponentsLoaded().then(() => updateExclusionOrigins(message));
 	});
 	onMessageByType('blob-backfill', (message) => {
-		whenWorkerComponentsLoaded().then(() => scheduleBlobBackfill(message));
+		if (message.origin === threadId) return; // the detecting worker queued it before posting
+		whenWorkerComponentsLoaded()
+			.then(() => scheduleBlobBackfill(message))
+			.catch((error) => logger.debug?.('Could not queue a relayed blob backfill for', message.database, error));
 	});
 	onMessageByType('force-reconnect-node', (message) => {
 		// Reconcile-driven recovery for a connected:true / Receiving / no-progress stall. Acts on an

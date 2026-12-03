@@ -16,9 +16,7 @@
  * Oracles: (1) the injector fired on A; (2) C advanced past at least one blob after its restart and
  * requested no full copy; (3) C comes to serve the exact bytes of every affected record, and the
  * in-place repair lines name the same local files the advance-past lines named (in place, not a
- * re-save); (4) C still serves them with both A and B stopped — the bytes are C's own. Fails on base:
- * C serves those records' blobs as missing for good (the sweep is not automatic, and its fetch landed
- * under a fresh fileId the record never referenced).
+ * re-save); (4) C still serves them with both A and B stopped — the bytes are C's own.
  */
 
 import { suite, test, before, after } from 'node:test';
@@ -91,7 +89,6 @@ async function waitForPort(host, port, timeoutMs = 30000) {
 }
 
 const count = (log, pattern) => (log.match(pattern) ?? []).length;
-// the local-file suffix is this change's; optional so a run on base reaches the byte assertions, not this regex
 const ADVANCED_PAST =
 	/Blob \S+ for record (\d+) is unrecoverable at source \S+ .*?advancing the resume cursor past it(?:.*?local file (\S+))?/g;
 const REPAIRED_IN_PLACE = /Repaired blob file in place: (\S+) \(/g;

@@ -321,7 +321,6 @@ describe('replicate: false on the send paths (harper-pro#883)', function () {
 		assert.ok(earlyRequest, 'the repair request must go out');
 		assert.equal(earlyRequest[2], table.tableId);
 		assert.equal(earlyRequest[4], table.tableName);
-		// a sender whose id for the table differs refuses it, and the refusal reaches the caller
 		socket.emit(
 			'message',
 			encode([GET_RECORD_RESPONSE, earlyRequest[1], { error: 'is not available for replication' }])
@@ -344,6 +343,31 @@ describe('replicate: false on the send paths (harper-pro#883)', function () {
 		);
 		assert.equal(await pending, false);
 		assert.equal((await table.get('shared')).payload, 'travels');
+	});
+
+	it("resolves a repair-only answer to 'behind' when the donor's version is older than the stored row (harper#2134)", async () => {
+		const table = tables.ReplicateFalseShared;
+		socket.emit('message', structureFrame(table, 23));
+		for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+		const stored = table.primaryStore.getEntry('shared');
+		const pending = session.getRecord({ table, id: 'shared', blobRepairOnly: true, entry: stored, repairTarget: {} });
+		const request = socket.sent.filter((frame) => frame[0] === GET_RECORD).at(-1);
+		const value = Buffer.from(table.primaryStore.encoder.encode({ id: 'shared', payload: 'travels' }));
+		socket.emit(
+			'message',
+			encode([GET_RECORD_RESPONSE, request[1], { value, version: stored.version - 1, originNode: 'peer-a' }])
+		);
+		assert.equal(await pending, 'behind');
+	});
+
+	it('a record request with a timeout rejects when no answer comes, and a late answer is ignored (harper#2134)', async () => {
+		const table = tables.ReplicateFalseShared;
+		const pending = session.getRecord({ table, id: 'shared', blobRepairOnly: true, entry: {}, timeoutMs: 20 });
+		const request = socket.sent.filter((frame) => frame[0] === GET_RECORD).at(-1);
+		await assert.rejects(pending, /No answer from peer-a for record shared within 20ms/);
+		socket.emit('message', encode([GET_RECORD_RESPONSE, request[1], { error: 'late' }]));
+		await settle(socket, socket.sent.length + 1);
+		assert.equal(socket.closes.length, 0, 'a late answer to an expired request must not disturb the socket');
 	});
 
 	it("uses the subscription's remote table id for blob repair and always sends the name", async () => {

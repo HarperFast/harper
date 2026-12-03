@@ -2510,10 +2510,10 @@ export async function collectBlobRepairTargets(
 	}
 }
 
-/** A received frame's commit state, which gates when a blob gap detected in it may be backfilled. */
-export interface BlobFrame {
-	committed: boolean;
-	gaps?: BlobBackfillRequest[];
+/** What a repair-only GET_RECORD answer hands its caller: the transfer to await, and the streams to abort. */
+interface RepairFetch {
+	settled: Promise<void>[];
+	streams: Array<{ destroy(error?: Error): void }>;
 }
 
 /**
@@ -6876,6 +6876,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	// Blobs whose file was (or is being) repaired IN PLACE (#699): these are files a committed
 	// record already references, so they must never enter a decode-failure/relocation cleanup list.
 	const inPlaceRepairedBlobs = new WeakSet();
+	// A blob gap is backfilled only once its frame has committed. Frames are numbered, so a healthy frame
+	// allocates nothing; the gap table is written only when a gap arrives before its frame's commit.
+	let frameSequence = 0;
+	let lastCommittedFrame = 0;
+	const gapsByFrame = new Map<number, BlobBackfillRequest[]>();
 	// Latch a resume's leading-duplicate repair window OFF once the resumed stream has passed the
 	// re-delivered span: a run of stored-entry misses means later records are new and the per-record
 	// getEntry would be a pure miss tax.
@@ -9678,7 +9683,13 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					}
 					case GET_RECORD_RESPONSE: {
 						// this is a response to a record request, we need to resolve the promise
-						const { resolve, reject, tableId, key, table: requestedTable, repair } = awaitingResponse.get(message[1]);
+						const pendingRequest = awaitingResponse.get(message[1]);
+						if (!pendingRequest) {
+							// the request timed out and was dropped; the answer's blobs age out with the stream sweep
+							logger.debug?.(connectionId, 'Ignoring a record answer whose request already expired', message[1]);
+							break;
+						}
+						const { resolve, reject, tableId, key, table: requestedTable, repair } = pendingRequest;
 						const entry = message[2];
 						if (entry?.error) reject(new Error(entry.error));
 						else if (entry && (!tableDecoders[tableId]?.decoder || peerGenerationRefused(tableDecoders[tableId]))) {
@@ -9709,22 +9720,29 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 								}) && entryReferencesBlobFile(stored, repair.entry?.version, getFileId(repair.target));
 							if (!tie) {
 								discardRecordBlobs({ getBinaryValue: () => entry.value, recordId: key } as any, tableDecoders[tableId]);
-								resolve(false);
+								// a donor still behind the stored version may catch up; any other mismatch is final
+								const behind =
+									typeof entry.version === 'number' &&
+									typeof repair.entry?.version === 'number' &&
+									entry.version < repair.entry.version;
+								resolve(behind ? 'behind' : false);
 							} else {
-								const settled: Promise<void>[] = [];
+								const repairFetch: RepairFetch = { settled: [], streams: [] };
 								let targetConsumed = false;
 								decodeBlobsWithWrites(
 									() => {
 										entry.value = tableDecoders[tableId].decoder.decode(entry.value);
 										entry.key = key;
-										entry.repairSettled = Promise.all(settled);
-										// an answer arriving after the requester gave up still lands; nobody awaits its failure
+										entry.repairSettled = Promise.all(repairFetch.settled);
 										entry.repairSettled.catch(() => {});
+										entry.repairAbort = () => {
+											for (const stream of repairFetch.streams)
+												stream.destroy(new Error('Blob repair transfer abandoned by the requester'));
+										};
 										void resolve(entry);
 									},
 									auditStore?.rootStore,
 									(remoteBlob) => {
-										// one damaged file, one transfer: a second blob in the answer has nowhere to land
 										if (targetConsumed) {
 											discardIncomingBlobStream(remoteBlob);
 											return remoteBlob;
@@ -9739,7 +9757,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 											undefined,
 											undefined,
 											undefined,
-											settled
+											repairFetch
 										);
 									}
 								);
@@ -11921,7 +11939,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			let txnNodeId: number;
 			let event;
 			let sequenceIdReceived;
-			let blobFrame: BlobFrame | undefined;
+			const thisFrame = ++frameSequence;
 			let maxBatchTxnLogKey; // this batch's origin log key; end_txn resume cursor when no sequence-update set lastSequenceIdReceived
 			// The log key is one value for the whole body, so the cursor and watermark below are recorded
 			// on the first record that is not part of a bulk copy rather than re-derived per record.
@@ -12327,7 +12345,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 								repairTarget,
 								tableDecoder.name,
 								localSourceNodeId,
-								(blobFrame ??= { committed: false }),
+								thisFrame,
 								auditRecord.version
 							);
 							// An in-place-repaired blob is a file a committed record already references (possibly a
@@ -12598,6 +12616,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				// core skips this frame's onCommit when the transaction fails, so release what onCommit would have;
 				// a failed sequence-row write comes after onCommit already did
 				onFailure(error: unknown, position: number, afterCommit?: boolean) {
+					gapsByFrame.delete(thisFrame);
 					if (!afterCommit) {
 						outstandingCommits--;
 						if (commitBacklogPaused) {
@@ -12637,11 +12656,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					// visibility; this is monotonic across batches. The durable watermark below only ever
 					// catches up TO this value, never past it.
 					committedSequence = Math.max(committedSequence, endTxnEvent.localTime ?? 0);
-					if (blobFrame) {
-						blobFrame.committed = true;
-						const gaps = blobFrame.gaps;
-						blobFrame.gaps = undefined;
-						if (gaps) for (const gap of gaps) announceBlobGap(gap);
+					if (thisFrame > lastCommittedFrame) lastCommittedFrame = thisFrame;
+					const gaps = gapsByFrame.get(thisFrame);
+					if (gaps) {
+						gapsByFrame.delete(thisFrame);
+						for (const gap of gaps) announceBlobGap(gap);
 					}
 					if (failedFrameAttempts.size > 0) {
 						const peerKey = `${remoteNodeName}/${databaseName}`;
@@ -13363,9 +13382,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		repairTarget?: any,
 		tableName?: string,
 		originId?: number,
-		frame?: BlobFrame,
+		frame?: number,
 		version?: number,
-		repairFetch?: Promise<void>[]
+		repairFetch?: RepairFetch
 	) {
 		// write the blob to the blob store
 		const blobId = getFileId(remoteBlob);
@@ -13571,7 +13590,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						if (!inPlaceRepairedBlobs.has(localBlob)) deleteBlob(localBlob);
 						// Backfilled only once the record has committed (the frame's onCommit): the stored row is
 						// what the repair pairs the donor's bytes with.
-						if (frame && tableName !== undefined) {
+						if (frame !== undefined && tableName !== undefined) {
 							const gap: BlobBackfillRequest = {
 								database: databaseName,
 								table: tableName,
@@ -13579,8 +13598,19 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 								version,
 								sourceNode: remoteNodeName,
 							};
-							if (frame.committed) announceBlobGap(gap);
-							else (frame.gaps ??= []).push(gap);
+							if (frame <= lastCommittedFrame) announceBlobGap(gap);
+							else {
+								let gaps = gapsByFrame.get(frame);
+								if (!gaps) {
+									// a frame that never commits leaves its entry behind; keep the table bounded
+									if (gapsByFrame.size >= 1024) {
+										const oldest = gapsByFrame.keys().next().value;
+										if (oldest !== undefined) gapsByFrame.delete(oldest);
+									}
+									gapsByFrame.set(frame, (gaps = []));
+								}
+								gaps.push(gap);
+							}
 						}
 					} else {
 						logger.error?.(`Blob save failed for ${blobId} from ${remoteNodeName}`, err);
@@ -13679,8 +13709,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				});
 			(tracked as any).blobId = blobId;
 			// a repair fetch is the backfill's to wait for, not the subscription's durable watermark
-			if (repairFetch) repairFetch.push(finished);
-			else outstandingBlobsToFinish.push(tracked);
+			if (repairFetch) {
+				repairFetch.settled.push(finished);
+				repairFetch.streams.push(stream);
+			} else outstandingBlobsToFinish.push(tracked);
 		}
 		return localBlob;
 	}
@@ -14859,6 +14891,19 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				const message = [GET_RECORD, requestId, tableId, request.id, request.table.tableName];
 				ws.send(encode(message));
 				lastMessageTime = performance.now();
+				let timer: NodeJS.Timeout | undefined;
+				if (request.timeoutMs) {
+					// a peer that keeps its socket alive but never answers must not keep one entry per attempt
+					timer = setTimeout(() => {
+						if (awaitingResponse.delete(requestId))
+							reject(
+								new Error(
+									`No answer from ${remoteNodeName} for record ${String(request.id)} within ${request.timeoutMs}ms`
+								)
+							);
+					}, request.timeoutMs);
+					timer.unref?.();
+				}
 				awaitingResponse.set(requestId, {
 					tableId,
 					key: request.id,
@@ -14868,6 +14913,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							? { entry: request.entry, target: request.repairTarget }
 							: undefined,
 					resolve(entry) {
+						clearTimeout(timer);
 						const { table, entry: existingEntry, blobRepairOnly } = request;
 						// we can immediately resolve this because the data is available.
 						resolve(entry);
@@ -14877,7 +14923,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							return false;
 						});
 					},
-					reject,
+					reject(error: Error) {
+						clearTimeout(timer);
+						reject(error);
+					},
 				});
 			});
 		},
