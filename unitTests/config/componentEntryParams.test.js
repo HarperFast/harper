@@ -87,6 +87,14 @@ describe('<component>_package / <component>_port config params', () => {
 			assert.strictEqual(written.studio?.foo, undefined);
 		});
 
+		it("never nests a port under one of Harper's own sections", () => {
+			const written = writeFlattened({ http: { port: 9931 }, http_exporter: { port: 9970 } });
+
+			assert.strictEqual(written.http.port, 9931);
+			assert.strictEqual(written.http.exporter, undefined);
+			assert.deepStrictEqual(written.http_exporter, { port: 9970 });
+		});
+
 		it('still nests registered params that end in _port', () => {
 			const written = writeFlattened({ http: { port: 9931 }, operationsApi: { network: { port: 9935 } } });
 
