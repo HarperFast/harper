@@ -513,6 +513,55 @@ describe('streamPackagedDirectory round-trip', () => {
 		}
 	});
 
+	it('leaves out .env.local and .env.<name>.local at any depth under skip_local_env, and keeps .env', async function () {
+		this.timeout(15000);
+		const sourceDir = await makeFixture({
+			'index.js': 'x\n',
+			'.env': 'SHIPPED=1\n',
+			'.env.production': 'SHIPPED=1\n',
+			'.env.local': 'LOCAL=1\n',
+			'.env.production.local': 'LOCAL=1\n',
+			'.env.local.example': 'TEMPLATE=\n',
+			'apps/web/.env.local': 'LOCAL=1\n',
+			'apps/web/.env.development': 'SHIPPED=1\n',
+			'node_modules/dep/.env.local': 'LOCAL=1\n',
+			'apps/docs/.env.docs.local/schema.graphql': 'type Doc\n',
+		});
+		await fs.symlink(path.join(sourceDir, '.env'), path.join(sourceDir, '.env.test.local'));
+		const extractDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pkg-local-env-'));
+		const kept = [
+			'index.js',
+			'.env',
+			'.env.production',
+			'.env.local.example',
+			path.join('apps', 'web', '.env.development'),
+			path.join('apps', 'docs', '.env.docs.local', 'schema.graphql'),
+		];
+		try {
+			const options = { skip_node_modules: true, skip_local_env: true };
+			await pipeline(streamPackagedDirectory(sourceDir, options), gunzip(), tar.extract(extractDir));
+			assert.deepStrictEqual(Object.keys(await readDirTree(extractDir)).sort(), [...kept].sort());
+			const scan = await scanPackageDirectory(sourceDir, options);
+			assert.deepStrictEqual(scan.localEnvFiles.sort(), [
+				'.env.local',
+				'.env.production.local',
+				'.env.test.local',
+				path.join('apps', 'web', '.env.local'),
+			]);
+			const withLocalEnv = await scanPackageDirectory(sourceDir, { skip_node_modules: true });
+			assert.strictEqual(scan.totalSize, withLocalEnv.totalSize - 3 * 'LOCAL=1\n'.length - 'SHIPPED=1\n'.length);
+
+			// Off by default, as for package_component, which copies what a node has deployed.
+			const everything = await archiveEntries(streamPackagedDirectory(sourceDir, { skip_node_modules: true }));
+			assert.ok(everything.has('.env.local'));
+			assert.ok(everything.has('apps/web/.env.local'));
+			assert.deepStrictEqual((await scanPackageDirectory(sourceDir)).localEnvFiles, []);
+		} finally {
+			await fs.rm(sourceDir, { recursive: true, force: true });
+			await fs.rm(extractDir, { recursive: true, force: true });
+		}
+	});
+
 	it('findDanglingSymlinks reports broken links and ignores valid ones and node_modules', async function () {
 		this.timeout(15000);
 		const sourceDir = await makeFixture({ 'index.js': 'x\n', 'src/a.js': 'a\n' });

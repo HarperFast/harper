@@ -119,6 +119,9 @@ suite('harper preview setup and teardown (harper#3042)', { skip: UNSUPPORTED_HER
 			"export class Probe extends Resource { get() { return { application: 'preview' }; } }\n"
 		);
 		payload = await targz(source);
+		// After the payload: only the CLI's directory deploy is asked to leave the local one out.
+		await writeFile(join(source, '.env'), 'SHOP_SHIPPED=1\n');
+		await writeFile(join(source, '.env.local'), 'SHOP_LOCAL_ONLY=1\n');
 		await startHarper(ctx, {
 			config: {
 				authentication: { authorizeLocal: false },
@@ -247,6 +250,11 @@ suite('harper preview setup and teardown (harper#3042)', { skip: UNSUPPORTED_HER
 		strictEqual(code, 0, `stdout=${stdout} stderr=${stderr}`);
 		match(stdout, new RegExp(`Preview: https://fix-cart\\.${DOMAIN.replaceAll('.', '\\.')}/`));
 		match(stderr, /warning: the preview deployed, but/);
+		match(stderr, /Leaving out 1 local env file\(s\)[^\n]*\n {2}\.env\.local\n/);
+		const files = await sendOperation({ operation: 'get_component_file', project: 'shop-pr-12', file: '.env' });
+		match(files.message, /SHOP_SHIPPED/);
+		const local = await operation({ operation: 'get_component_file', project: 'shop-pr-12', file: '.env.local' });
+		ok(local.status >= 400, `.env.local was deployed: ${JSON.stringify(local.body)}`);
 
 		const entry = (await sendOperation({ operation: 'get_components' })).entries.find(
 			(component: any) => component.name === 'shop-pr-12'

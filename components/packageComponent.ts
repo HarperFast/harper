@@ -11,9 +11,16 @@ import { PACKAGE_ROOT } from '../utility/packageUtils.js';
 interface PackageOptions {
 	skip_node_modules?: boolean;
 	skip_symlinks?: boolean;
+	/**
+	 * Leave out `.env.local` and `.env.<name>.local`, which tools such as Next.js treat as never deployed. The CLI's
+	 * directory deploy sets it; `package_component` does not, since it copies what a node already runs.
+	 */
+	skip_local_env?: boolean;
 }
 
 const DEFAULT_OPTIONS: PackageOptions = { skip_node_modules: false, skip_symlinks: false };
+
+const LOCAL_ENV_FILE = /^\.env(?:\..+)?\.local$/;
 
 const WEBPACK_CACHE_SEGMENT = join('cache', 'webpack');
 
@@ -69,9 +76,11 @@ function isExcluded(directory: string, fullPath: string, options: PackageOptions
 	if (name === 'harper' && relative(directory, fullPath) === INSTALL_OWNED_PATH) return true;
 	// A package made from a live tree would otherwise carry that release's deployment id into the next one.
 	if (name === DEPLOYMENT_PROVENANCE_FILE && relative(directory, fullPath) === DEPLOYMENT_PROVENANCE_FILE) return true;
-	if (!options.skip_node_modules) return false;
-	const rel = relative(directory, fullPath);
-	return rel.split(sep).includes('node_modules') || rel.includes(WEBPACK_CACHE_SEGMENT);
+	if (options.skip_node_modules) {
+		const rel = relative(directory, fullPath);
+		if (rel.split(sep).includes('node_modules') || rel.includes(WEBPACK_CACHE_SEGMENT)) return true;
+	}
+	return false;
 }
 
 export interface PackageDirectoryScan {
@@ -90,6 +99,8 @@ export interface PackageDirectoryScan {
 	 * ones are replaced by an empty directory entry in the archive.
 	 */
 	installLinks: string[];
+	/** Relative paths of the local env files `skip_local_env` leaves out: files only, so a directory of that name is packed. */
+	localEnvFiles: string[];
 }
 
 /**
@@ -112,7 +123,9 @@ export async function scanPackageDirectory(
 	let totalSize = 0;
 	const danglingSymlinks: string[] = [];
 	const installLinks: string[] = [];
+	const localEnvFiles: string[] = [];
 	const dereference = !options.skip_symlinks;
+	const skipLocalEnv = options.skip_local_env === true;
 
 	const walk = async (dir: string): Promise<void> => {
 		let entries;
@@ -124,6 +137,7 @@ export async function scanPackageDirectory(
 		for (const entry of entries) {
 			const fullPath = join(dir, entry.name);
 			if (isExcluded(directory, fullPath, options)) continue;
+			const localEnv = skipLocalEnv && LOCAL_ENV_FILE.test(entry.name);
 			if (entry.isSymbolicLink()) {
 				if (
 					(entry.name === 'harper' || entry.name === LEGACY_INSTALL_LINK) &&
@@ -135,7 +149,10 @@ export async function scanPackageDirectory(
 				}
 				// Without dereference, tar-fs packs the link literally and never stats the
 				// target, so an unresolved link is neither a size contributor nor a hazard.
-				if (!dereference) continue;
+				if (!dereference) {
+					if (localEnv) localEnvFiles.push(relative(directory, fullPath));
+					continue;
+				}
 				let target;
 				try {
 					target = await stat(fullPath); // follows the link; throws if missing
@@ -145,11 +162,15 @@ export async function scanPackageDirectory(
 				}
 				if (target.isDirectory()) {
 					await walk(fullPath);
+				} else if (localEnv) {
+					localEnvFiles.push(relative(directory, fullPath));
 				} else {
 					totalSize += target.size;
 				}
 			} else if (entry.isDirectory()) {
 				await walk(fullPath);
+			} else if (localEnv) {
+				localEnvFiles.push(relative(directory, fullPath));
 			} else {
 				try {
 					totalSize += (await stat(fullPath)).size;
@@ -160,7 +181,7 @@ export async function scanPackageDirectory(
 		}
 	};
 	await walk(directory);
-	return { totalSize, danglingSymlinks, installLinks };
+	return { totalSize, danglingSymlinks, installLinks, localEnvFiles };
 }
 
 /**
@@ -179,7 +200,7 @@ export function streamPackagedDirectory(
 	directory: string,
 	options: PackageOptions = DEFAULT_OPTIONS,
 	onBytes?: (n: number) => void,
-	knownScan?: Pick<PackageDirectoryScan, 'danglingSymlinks' | 'installLinks'>
+	knownScan?: Pick<PackageDirectoryScan, 'danglingSymlinks' | 'installLinks' | 'localEnvFiles'>
 ): Readable {
 	const dereference = !options.skip_symlinks;
 	const gzip = createGzip();
@@ -189,11 +210,11 @@ export function streamPackagedDirectory(
 	// loop, via the package_component operation.
 	const scan = knownScan ? Promise.resolve(knownScan) : scanPackageDirectory(directory, options);
 	scan
-		.then(({ danglingSymlinks, installLinks }) => {
+		.then(({ danglingSymlinks, installLinks, localEnvFiles }) => {
 			// The consumer may have already aborted (destroying gzip) while the prescan was
 			// still resolving — skip starting a directory walk nothing will read.
 			if (gzip.destroyed) return;
-			const skipped = new Set(installLinks);
+			const skipped = new Set([...installLinks, ...localEnvFiles]);
 			if (dereference) for (const link of danglingSymlinks) skipped.add(link);
 			const placeholders = installLinks.filter((link) => basename(link) === LEGACY_INSTALL_LINK);
 			const packStream = tar.pack(directory, {

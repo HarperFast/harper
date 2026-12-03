@@ -459,13 +459,15 @@ async function packageComponent(req?: any) {
 		}
 	}
 
+	// A copy of what a node runs keeps its local env files: leaving them out is the CLI's directory deploy's choice.
+	const packageOptions = { ...req, skip_local_env: false };
 	if (req.estimate) {
-		const { totalSize, danglingSymlinks } = await scanPackageDirectory(pathToProject, req);
+		const { totalSize, danglingSymlinks } = await scanPackageDirectory(pathToProject, packageOptions);
 		return { project, total_size: totalSize, dangling_symlinks: danglingSymlinks };
 	}
 
 	if (req.stream) {
-		const stream: any = streamPackagedDirectory(pathToProject, req);
+		const stream: any = streamPackagedDirectory(pathToProject, packageOptions);
 		const headers: any = new Map();
 		headers.set('content-type', 'application/gzip');
 		// `project` is narrowed to a bare filename by path.parse().name above and validated
@@ -477,7 +479,7 @@ async function packageComponent(req?: any) {
 		return stream;
 	}
 
-	const payload = (await packageDirectory(pathToProject, req)).toString('base64');
+	const payload = (await packageDirectory(pathToProject, packageOptions)).toString('base64');
 
 	// return the package payload as base64-encoded string
 	return { project, payload };

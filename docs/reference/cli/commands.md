@@ -169,6 +169,7 @@ All parameters are passed as `key=value` arguments. Every parameter is optional.
 
 - `skip_node_modules=false` - Include the `node_modules` directory in the packaged tarball. Excluded by default.
 - `skip_symlinks=true` - Exclude symlinks from the packaged tarball. Included by default; broken (dangling) symlinks are always skipped with a warning.
+- `skip_local_env=false` - Include `.env.local` and `.env.<name>.local` files, at any depth, in the packaged tarball. Excluded by default, with a note naming each file left out, since tools such as Next.js treat them as local-only files that are never deployed and load them in production when present. `.env` and other env files are always included. (Changed in: v5.5.0)
 
 **Deploy-by-reference options** (see [Deploy by reference](#deploy-by-reference)):
 
