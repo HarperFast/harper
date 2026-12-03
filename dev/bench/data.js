@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796289408543,
+  "lastUpdate": 1796289413608,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -39656,6 +39656,53 @@ window.BENCHMARK_DATA = {
           {
             "name": "concurrent-rw read p99",
             "value": 654.6,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Kris Zyp",
+            "username": "kriszyp",
+            "email": "kriszyp@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "0dbe37e7dcdaa6c9c4b98d8f1979151ee1f4653f",
+          "message": "Drop the abort-marker downgrade advice from the 5.4 release notes and storage tuning reference (#5172)\n\nReleases that predate abort markers already read the log entry of a transaction\nthat ended without committing as committed (5.1 aborts a logged transaction\nafter 40 conflict retries and leaves its entry unmarked), so the markers add no\ndowngrade hazard those releases did not already have.\n\nCo-authored-by: Claude Fable 5.2 <noreply@anthropic.com>",
+          "timestamp": "2026-12-03T00:31:31Z",
+          "url": "https://github.com/HarperFast/harper/commit/0dbe37e7dcdaa6c9c4b98d8f1979151ee1f4653f"
+        },
+        "date": 1796289412173,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "ttl-churn peak size",
+            "value": 32289.42,
+            "unit": "MB"
+          },
+          {
+            "name": "ttl-churn final size",
+            "value": 32289.42,
+            "unit": "MB"
+          },
+          {
+            "name": "concurrent-rw read p50",
+            "value": 164.9,
+            "unit": "ms"
+          },
+          {
+            "name": "concurrent-rw read p95",
+            "value": 500.8,
+            "unit": "ms"
+          },
+          {
+            "name": "concurrent-rw read p99",
+            "value": 657.2,
             "unit": "ms"
           }
         ]
