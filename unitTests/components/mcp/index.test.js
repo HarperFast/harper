@@ -182,6 +182,7 @@ describe('components/mcp/index', () => {
 				env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_CORSACCESSLIST, ['https://ops.example.com']);
 			});
 			afterEach(() => {
+				if (!saved) return;
 				env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_CORS, saved[0]);
 				env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_CORSACCESSLIST, saved[1]);
 			});
@@ -241,7 +242,7 @@ describe('components/mcp/index', () => {
 			configReturn = { mcp: { application: {} } };
 			const scope = makeFakeScope();
 			handleApplication(scope);
-			assert.equal(scope.calls.length, 2);
+			assert.equal(scope.calls.length, 3);
 			assert.equal(scope.calls[0].options.urlPath, '/mcp');
 			assert.equal(scope.calls[0].options.after, 'authentication');
 			assert.equal(typeof scope.calls[0].handler, 'function');
@@ -251,6 +252,40 @@ describe('components/mcp/index', () => {
 				'no authentication runs before the card'
 			);
 			assert.equal(typeof scope.calls[1].handler, 'function');
+			assert.deepEqual(
+				scope.calls[2].options,
+				{ urlPath: '/mcp', name: 'mcp-origin', before: 'authentication' },
+				'the Origin guard runs before authentication (MCP 2025-11-25)'
+			);
+		});
+
+		it('the Origin guard answers a refused Origin with 403 and passes the rest on', () => {
+			configReturn = { mcp: { application: {} } };
+			const scope = makeFakeScope();
+			handleApplication(scope);
+			const guard = scope.calls[2].handler;
+			const saved = [env.get(CONFIG_PARAMS.HTTP_CORS), env.get(CONFIG_PARAMS.HTTP_CORSACCESSLIST)];
+			env.setProperty(CONFIG_PARAMS.HTTP_CORS, true);
+			env.setProperty(CONFIG_PARAMS.HTTP_CORSACCESSLIST, ['https://app.example.com']);
+			try {
+				const from = (origin, extra = {}) => ({ method: 'POST', headers: makeHeaders({ origin }), ...extra });
+				assert.equal(guard(from('https://evil.example.com'), () => 'next').status, 403);
+				assert.equal(
+					guard(from('https://app.example.com'), () => 'next'),
+					'next'
+				);
+				assert.equal(
+					guard(from('https://evil.example.com', { method: 'OPTIONS' }), () => 'next'),
+					'next'
+				);
+				assert.equal(
+					guard(from('https://evil.example.com', { isWebSocket: true }), () => 'next'),
+					'next'
+				);
+			} finally {
+				env.setProperty(CONFIG_PARAMS.HTTP_CORS, saved[0]);
+				env.setProperty(CONFIG_PARAMS.HTTP_CORSACCESSLIST, saved[1]);
+			}
 		});
 
 		it('registers on enabled: true and skips on enabled: false', () => {
@@ -261,7 +296,7 @@ describe('components/mcp/index', () => {
 			configReturn = { mcp: { application: { enabled: true } } };
 			const on = makeFakeScope();
 			handleApplication(on);
-			assert.equal(on.calls.length, 2);
+			assert.equal(on.calls.length, 3);
 		});
 
 		it('honors a custom mountPath', () => {
@@ -278,7 +313,7 @@ describe('components/mcp/index', () => {
 			const scopeB = makeFakeScope();
 			handleApplication(scopeA);
 			handleApplication(scopeB);
-			assert.equal(scopeA.calls.length, 2);
+			assert.equal(scopeA.calls.length, 3);
 			assert.equal(scopeB.calls.length, 0);
 		});
 

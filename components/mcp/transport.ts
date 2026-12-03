@@ -49,7 +49,13 @@ import {
 	dropSessionServerRequests,
 	isClientResponse,
 } from './serverRequests.ts';
-import { registerSession, touchRegisteredSession, replaySince, type SseEvent } from './sessionRegistry.ts';
+import {
+	getRegisteredSession,
+	registerSession,
+	touchRegisteredSession,
+	replaySince,
+	type SseEvent,
+} from './sessionRegistry.ts';
 import { getTool, listTools, type AuthedUser, type ToolCallContext, type ToolResult } from './toolRegistry.ts';
 import { cancelCall, registerCall, unregisterCall } from './callRegistry.ts';
 import { IterableEventQueue } from '../../resources/IterableEventQueue.ts';
@@ -447,7 +453,14 @@ async function handleGet(request: NormRequest): Promise<NormResponse> {
 	}
 	const lastEventId = request.headers[LAST_EVENT_ID_HEADER];
 	const record = registerSession(sessionId, request.profile, effectiveUser(request), lastEventId);
-	if (!(await claimSubscriptionOwner(sessionId, record.streamToken))) {
+	// Resumability (#3.8): replay the frames the client missed now, before the claim's await, so a frame pushed during
+	// it follows them instead of overtaking them and then being replayed again. Re-sent raw so their original event ids
+	// are preserved. Best-effort + per-worker: nothing replays unless this GET continued the stream the id names.
+	if (lastEventId) {
+		for (const frame of replaySince(record, lastEventId)) record.queue.send(frame);
+	}
+	// A GET that supersedes this one while the claim is pending has already closed this record's queue.
+	if (!(await claimSubscriptionOwner(sessionId, record.streamToken)) || getRegisteredSession(sessionId) !== record) {
 		record.queue.emit('close');
 		return (await loadSession(sessionId))
 			? { status: 503, headers: { 'Retry-After': '1' } }
@@ -458,13 +471,6 @@ async function handleGet(request: NormRequest): Promise<NormResponse> {
 	// (A fresh record's logLevel is already undefined, so a direct assign is safe.)
 	record.logLevel = session.logLevel;
 	seedSessionSnapshot(sessionId);
-	// Resumability (#3.8): on reconnect with Last-Event-ID, replay buffered frames
-	// the client missed (those with a higher id) before live frames flow. Re-sent
-	// raw so their original event ids are preserved. Best-effort + per-worker: the
-	// buffer is empty if this GET did not continue the stream the id names.
-	if (lastEventId) {
-		for (const frame of replaySince(record, lastEventId)) record.queue.send(frame);
-	}
 	return {
 		status: 200,
 		headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' },

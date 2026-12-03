@@ -241,7 +241,17 @@ describe('mcp/serverRequests', () => {
 					},
 				}
 			);
-			for (const params of [proxy, throwingGet]) {
+			// Its `has` trap throws, yet JSON.stringify, which never calls `has`, would copy it.
+			const throwingHas = new Proxy(
+				{ mode: 'form' },
+				{
+					has() {
+						throw new Error('trap');
+					},
+				}
+			);
+			assert.equal(JSON.stringify(throwingHas), '{"mode":"form"}');
+			for (const params of [proxy, throwingGet, throwingHas]) {
 				await assert.rejects(
 					sendServerRequest({
 						sessionId: 's1',
@@ -250,7 +260,7 @@ describe('mcp/serverRequests', () => {
 						clientCapabilities: { elicitation: {} },
 						deliver: () => assert.fail('delivered'),
 					}),
-					/cannot be sent as JSON/
+					/cannot be read or sent as JSON/
 				);
 			}
 			assert.equal(_pendingServerRequestCount(), 0);
@@ -270,7 +280,7 @@ describe('mcp/serverRequests', () => {
 					clientCapabilities: { elicitation: {} },
 					deliver: () => assert.fail('delivered'),
 				}),
-				(err) => err instanceof Error && /cannot be sent as JSON/.test(err.message) && err.cause !== undefined
+				(err) => err instanceof Error && /cannot be read or sent as JSON/.test(err.message) && err.cause !== undefined
 			);
 			assert.equal(_pendingServerRequestCount(), 0);
 		});

@@ -1143,6 +1143,54 @@ describe('mcp/transport', () => {
 				assert.ok(!frames.some((f) => f.data?.method === 'one'), 'frame at/before Last-Event-ID not replayed');
 			});
 
+			it('sends the replay before a frame pushed while the subscription claim is pending, and that frame once', async () => {
+				const get1 = await handleMcpRequest(makeReq({ method: 'GET', headers: getHeaders() }));
+				assert.equal(get1.status, 200);
+				const rec = getRegisteredSession(sessionId);
+				pushSessionFrame(rec, { event: 'message', data: { method: 'one' } });
+				pushSessionFrame(rec, { event: 'message', data: { method: 'two' } });
+				const [firstId] = rec.replayBuffer.map((f) => f.id);
+
+				// The claim reads the session row after the GET registers its record: push a frame on that read.
+				let pushed = false;
+				_setSessionTableForTest(
+					new Proxy(sessionTable, {
+						get(target, prop) {
+							const value = Reflect.get(target, prop, target);
+							if (prop !== 'get') return typeof value === 'function' ? value.bind(target) : value;
+							return (...args) => {
+								const live = getRegisteredSession(sessionId);
+								if (!pushed && live && live !== rec) {
+									pushed = true;
+									pushSessionFrame(live, { event: 'message', data: { method: 'three' } });
+								}
+								return value.apply(target, args);
+							};
+						},
+					})
+				);
+				const get2 = await handleMcpRequest(
+					makeReq({ method: 'GET', headers: { ...getHeaders(), 'last-event-id': firstId } })
+				);
+				assert.equal(get2.status, 200);
+				assert.ok(pushed, 'the frame was pushed while the claim was pending');
+				const frames = await framesAfterGet(get2);
+				assert.deepEqual(
+					frames.map((f) => f.data.method),
+					['two', 'three']
+				);
+			});
+
+			it('streams only the one of two concurrent GETs that holds the registry entry', async () => {
+				const first = handleMcpRequest(makeReq({ method: 'GET', headers: getHeaders() }));
+				const second = handleMcpRequest(makeReq({ method: 'GET', headers: getHeaders() }));
+				const [a, b] = await Promise.all([first, second]);
+				const statuses = [a.status, b.status].sort();
+				assert.deepEqual(statuses, [200, 503], 'only the GET that holds the registry entry streams');
+				const live = a.status === 200 ? a : b;
+				assert.equal(live.sseIterable, getRegisteredSession(sessionId).queue);
+			});
+
 			it('a GET after the stream closed starts a new stream: no replay, no repeated id (MCP 2025-11-25)', async () => {
 				const get1 = await handleMcpRequest(makeReq({ method: 'GET', headers: getHeaders() }));
 				assert.equal(get1.status, 200);

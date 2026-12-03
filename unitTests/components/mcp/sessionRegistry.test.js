@@ -237,6 +237,25 @@ describe('mcp/sessionRegistry', () => {
 			assert.equal(seen[0].id, `${first.streamId}-3`, 'event numbers continue on the resumed stream');
 		});
 
+		it('continues a stream only from an id it has sent, in canonical form', () => {
+			const first = registerSession('r1', 'application', SUPER);
+			framesOf(first);
+			pushSessionFrame(first, { event: 'message', data: { method: 'a' } });
+			pushSessionFrame(first, { event: 'message', data: { method: 'b' } });
+			const fromStart = registerSession('r1', 'application', SUPER, `${first.streamId}-0`);
+			assert.equal(fromStart.streamId, first.streamId, '-0 continues: the client saw nothing yet');
+			assert.deepEqual(
+				replaySince(fromStart, `${first.streamId}-0`).map((f) => f.data.method),
+				['a', 'b']
+			);
+			for (const unsent of [`${first.streamId}-01`, `${first.streamId}-3`]) {
+				const live = getRegisteredSession('r1');
+				const next = registerSession('r1', 'application', SUPER, unsent);
+				assert.notEqual(next.streamId, live.streamId, `${unsent} starts a new stream`);
+				assert.deepEqual(next.replayBuffer, []);
+			}
+		});
+
 		it('any other GET starts a new stream whose ids no earlier stream used', () => {
 			const ids = new Set();
 			const first = registerSession('r1', 'application', SUPER);

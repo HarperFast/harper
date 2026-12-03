@@ -157,6 +157,11 @@ export function handleApplication(scope: ScopeLike): void {
 	scope.server.http(handler, { urlPath: mountPath, after: 'authentication' });
 	// no `after: 'authentication'`: components/mcp/DESIGN.md
 	scope.server.http(createServerCardHandler(mountPath), { urlPath: serverCardUrlPath(mountPath) });
+	scope.server.http(createOriginGuardMiddleware('application'), {
+		urlPath: mountPath,
+		name: 'mcp-origin',
+		before: 'authentication',
+	});
 	harperLogger.info(
 		`MCP application profile registered at ${mountPath}${authentication.required ? ' (authentication required)' : ''}${stateless ? ' (stateless)' : ''}`
 	);

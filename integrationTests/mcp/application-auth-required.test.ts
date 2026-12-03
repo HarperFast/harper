@@ -163,6 +163,15 @@ suite('MCP application profile: authentication.required (#4344)', (ctx: ContextW
 					headers: { 'Content-Type': 'application/json', 'Authorization': 'Basic bm9ib2R5Om5vcGU=' },
 				},
 			],
+			// Not base64: authentication fails internally and answers 401 in place, before the MCP handler runs.
+			[
+				mcpUrl,
+				{
+					method: 'POST',
+					body: initializeBody,
+					headers: { 'Content-Type': 'application/json', 'Authorization': 'Basic %%%' },
+				},
+			],
 			[opsMcpUrl, { method: 'POST', body: initializeBody, headers: { 'Content-Type': 'application/json' } }],
 			[
 				opsMcpUrl,

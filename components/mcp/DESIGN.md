@@ -143,11 +143,16 @@ A handful of design points are non-obvious and easy to break:
   A GET close drops resource iterators but leaves pending server requests alone; those use per-call POST streams.
   Session DELETE tears down both.
 
-- **Origin is checked before authentication.** MCP 2025-11-25 requires 403 for a refused Origin, so each adapter
-  asks `mcpOriginRefusal` before any 401: the application adapter before it settles a deferred credential
-  rejection, the operations routes in an `onRequest` hook (Fastify authenticates in `preValidation`), and, on
-  Node, a `before: 'authentication'` HTTP-chain middleware, because that middleware answers a refused operations
-  credential with 401 before Fastify runs. The transport repeats the check for direct callers.
+- **Origin is checked before authentication.** MCP 2025-11-25 requires 403 for a refused Origin, but Harper's
+  `authentication` middleware answers some requests with 401 in place: every refused operations credential, and an
+  authentication fault on either port (a non-base64 Basic value). So each profile registers
+  `createOriginGuardMiddleware` `before: 'authentication'`: the application profile on its mount's route, the
+  operations profile (Node) from the default chain, matching the exact mount path because a mounted entry would
+  strip the path Fastify routes on. The operations routes also get an `onRequest` guard, for Bun and any chain
+  without that middleware, where Fastify authenticates in `preValidation`. The adapter and transport repeat the check.
+
+- **A GET registers before it claims the subscription.** It sends its replay before that await, so a frame pushed
+  during it cannot overtake the replay and be replayed again, and it answers 503 if a later GET superseded it then.
 
 - **SSE resumability (`Last-Event-ID`).** Every GET-channel frame goes through `pushSessionFrame`, which
   assigns the id `<streamId>-<n>` and appends to the stream's bounded `replayBuffer`. `streamId` is random per

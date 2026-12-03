@@ -140,7 +140,7 @@ export function sendServerRequest(args: {
 			if (!gatedFieldsSentAsRead(params)) wireParams = JSON.parse(JSON.stringify({ params })).params;
 			undeclared = undeclaredRequestShape(method, wireParams, clientCapabilities);
 		} catch (cause) {
-			return Promise.reject(new Error(`'${method}' params cannot be sent as JSON`, { cause }));
+			return Promise.reject(new Error(`'${method}' params cannot be read or sent as JSON`, { cause }));
 		}
 		if (undeclared) {
 			const err: ServerRequestError = new Error(undeclared);
@@ -185,22 +185,21 @@ const FORM_ONLY: Readonly<Record<string, unknown>> = Object.freeze({ form: Objec
 const NONE: Readonly<Record<string, unknown>> = Object.freeze({});
 const GATED_PARAM_FIELDS = ['mode', 'tools', 'toolChoice'];
 
-/** A plain object with no `toJSON`, whose gated fields are absent or enumerable data properties. */
+/**
+ * A plain object with no `toJSON`, whose gated fields are absent or enumerable data properties. A Proxy trap's
+ * throw propagates, so params Harper cannot read are refused rather than copied.
+ */
 function gatedFieldsSentAsRead(params: unknown): boolean {
 	if (params === undefined) return true;
 	if (!params || typeof params !== 'object') return false;
-	try {
-		if ('toJSON' in params) return false;
-		const proto = Object.getPrototypeOf(params);
-		if (proto !== Object.prototype && proto !== null) return false;
-		for (const field of GATED_PARAM_FIELDS) {
-			const descriptor = Object.getOwnPropertyDescriptor(params, field);
-			if (descriptor && (!descriptor.enumerable || !('value' in descriptor))) return false;
-		}
-		return true;
-	} catch {
-		return false;
+	if ('toJSON' in params) return false;
+	const proto = Object.getPrototypeOf(params);
+	if (proto !== Object.prototype && proto !== null) return false;
+	for (const field of GATED_PARAM_FIELDS) {
+		const descriptor = Object.getOwnPropertyDescriptor(params, field);
+		if (descriptor && (!descriptor.enumerable || !('value' in descriptor))) return false;
 	}
+	return true;
 }
 
 /**
