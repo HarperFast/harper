@@ -1606,6 +1606,8 @@ export async function startOnMainThread(options) {
 					existingEntry.unsubscribed = false;
 					existingEntry.disconnectedAt = undefined;
 					existingEntry.createdAt = Date.now();
+					if (existingEntry.lastClose?.rejected)
+						existingEntry.lastClose = { ...existingEntry.lastClose, rejected: false };
 				}
 			} else if (shouldSubscribe) {
 				worker = placeSubscription(databaseName, replicationPool);
