@@ -184,8 +184,7 @@ describe('componentSecrets', () => {
 			assert.equal(process.env.CS_PRESET, 'from-real-env');
 		});
 
-		// harper#5162: a worker starts with a copy of its spawner's environment, materialized values included. The
-		// value in each case is the one the store holds, so it must not read as operator environment that wins.
+		// harper#5162
 		async function reportFromWorker(env) {
 			let worker;
 			try {

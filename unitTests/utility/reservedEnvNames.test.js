@@ -92,7 +92,16 @@ describe('reservedEnvNames', () => {
 	});
 
 	it('reserves the variables native-module builds read, per-toolset variants included', () => {
-		for (const name of ['CFLAGS', 'CC_target', 'CFLAGS_host', 'LINK', 'LINK_target', 'MAKEFILES', 'GNUMAKEFLAGS']) {
+		for (const name of [
+			'CFLAGS',
+			'CC_target',
+			'CC.target',
+			'CFLAGS.host',
+			'LINK',
+			'LINK_target',
+			'MAKEFILES',
+			'GNUMAKEFLAGS',
+		]) {
 			assert.ok(reservedEnvNameReader(name), name);
 		}
 	});

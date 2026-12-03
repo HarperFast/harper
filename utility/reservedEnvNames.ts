@@ -12,7 +12,10 @@
  */
 import { CONFIG_PARAM_MAP } from './hdbTerms.ts';
 
-/** Compared against the upper-cased name: Windows and npm match variable names without regard to case. */
+/**
+ * Compared against the name upper-cased, with `.` and `-` read as `_`: Windows and npm match names without regard to
+ * case, and make reads a dotted name such as gyp's `CC.target` as its own variable.
+ */
 const RESERVED_PREFIXES: ReadonlyArray<readonly [prefix: string, reader: string]> = [
 	['HARPER_', 'Harper'],
 	['HDB_', 'Harper'],
@@ -95,7 +98,7 @@ const CONFIG_ENV_NAMES = new Set(Object.keys(CONFIG_PARAM_MAP).map((key) => key.
 
 /** Who reads `name` from the environment, when a role that is not `super_user` may not set it globally. */
 export function reservedEnvNameReader(name: string): string | undefined {
-	const upper = name.toUpperCase();
+	const upper = name.toUpperCase().replace(/[.-]/g, '_');
 	const exact = RESERVED_NAMES.get(upper);
 	if (exact) return exact;
 	if (CONFIG_ENV_NAMES.has(upper)) return 'Harper, as a configuration key';
