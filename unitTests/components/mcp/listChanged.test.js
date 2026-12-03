@@ -6,7 +6,11 @@ const {
 	_setUserResolverForTest,
 	_resetListChangedForTest,
 } = require('#src/components/mcp/listChanged');
-const { registerSession, _resetSessionRegistryForTest } = require('#src/components/mcp/sessionRegistry');
+const {
+	pushSessionFrame,
+	registerSession,
+	_resetSessionRegistryForTest,
+} = require('#src/components/mcp/sessionRegistry');
 const { addTool, _resetRegistryForTest } = require('#src/components/mcp/toolRegistry');
 const userModule = require('#src/security/user');
 const { databases } = require('#src/resources/databases');
@@ -194,6 +198,36 @@ describe('mcp/listChanged', () => {
 		// The session's user reference should have been swapped in-place so
 		// subsequent diffs run against current perms too.
 		assert.equal(rec.user, aliceWithFoo, 'record.user updated to the freshly-resolved user');
+	});
+
+	it('announces a change through a GET that resumed the stream while the refresh awaited the user', async () => {
+		addTool({
+			name: 'get_foo_bar',
+			description: 'x',
+			inputSchema: { type: 'object' },
+			profile: 'application',
+			visibleTo: (u) => u?.role?.permission?.foo === true,
+			handler: async () => ({ content: [{ type: 'text', text: '' }] }),
+		});
+		initListChanged();
+		const before = { username: 'alice', role: { permission: {} } };
+		const after = { username: 'alice', role: { permission: { foo: true } } };
+		const old = registerSession('sid', 'application', before);
+		seedSessionSnapshot('sid');
+		pushSessionFrame(old, { event: 'message', data: { method: 'earlier' } });
+		let release;
+		_setUserResolverForTest(() => new Promise((resolve) => (release = () => resolve(after))));
+		fakeItc._fireUser();
+		await waitFor(() => release);
+		// The client resumes the stream with the grant already in force, as transport's GET does.
+		const resumed = registerSession('sid', 'application', after, `${old.streamId}-1`);
+		seedSessionSnapshot('sid');
+		assert.deepEqual(resumed.lastTools, [], 'the resumed stream keeps what its client last saw');
+		const seen = [];
+		resumed.queue.on('data', (frame) => seen.push(frame.data.method));
+		release();
+		await waitFor(() => seen.includes('notifications/tools/list_changed'));
+		assert.equal(resumed.replayBuffer.at(-1).id, `${old.streamId}-2`);
 	});
 
 	it('preserves the GET credential expiry when refreshing its permissions', async () => {

@@ -219,6 +219,34 @@ describe('components/mcp/index', () => {
 					await app.close();
 				}
 			});
+
+			it('routes only the configured path, so the HTTP-chain guard matches what Fastify matches', async () => {
+				const app = Fastify();
+				const config = { mcp: { operations: { mountPath: '/t/:name/mcp' } } };
+				registerMcpProfile({ profile: 'operations', host: app, config });
+				const guard = operationsOriginGuardMiddleware(config);
+				try {
+					const origin = 'https://evil.example.com';
+					for (const [url, status] of [
+						['/t/:name/mcp', 403],
+						['/t/acme/mcp', 404],
+					]) {
+						assert.equal((await app.inject({ method: 'POST', url, headers: { origin } })).statusCode, status, url);
+						const chained = guard({ method: 'POST', pathname: url, headers: makeHeaders({ origin }) }, () => 404);
+						assert.equal(chained.status ?? chained, status, `chain ${url}`);
+					}
+				} finally {
+					await app.close();
+				}
+			});
+
+			it('registers no route and no guard for a mount path with a wildcard', () => {
+				const host = makeFakeFastify();
+				const config = { mcp: { operations: { mountPath: '/mcp/*' } } };
+				registerMcpProfile({ profile: 'operations', host, config });
+				assert.deepEqual(host.calls, []);
+				assert.equal(operationsOriginGuardMiddleware(config), undefined);
+			});
 		});
 	});
 

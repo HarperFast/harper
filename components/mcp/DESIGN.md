@@ -148,8 +148,8 @@ A handful of design points are non-obvious and easy to break:
   authentication fault on either port (a non-base64 Basic value). So each profile registers
   `createOriginGuardMiddleware` `before: 'authentication'`: the application profile on its mount's route, the
   operations profile (Node) from the default chain, matching each method and path Fastify routes to the mount (HEAD,
-  percent-decoding, an absolute-form target, a route pattern), because a mounted entry would strip the path Fastify
-  routes on. The operations routes also get an `onRequest` guard, for Bun and any chain without that middleware,
+  percent-decoding, an absolute-form target), because a mounted entry would strip the path Fastify routes on. That
+  mount is registered literally (`:` doubled, `*` refused), so no route pattern can widen it past the guard. The operations routes also get an `onRequest` guard, for Bun and any chain without that middleware,
   where Fastify authenticates in `preValidation`. The adapter and transport repeat the check. Each 403 carries
   `Vary: Origin`, which `authentication` would otherwise have added.
 
@@ -165,6 +165,8 @@ A handful of design points are non-obvious and easy to break:
   buffer) and `replaySince` re-sends the frames after that id. Any other GET is a new stream with an empty
   buffer: MCP forbids replaying another stream's messages. Only the record holding the registry entry pushes: a
   continuing record shares the old one's buffer, so a producer that captured the old record would number twice.
+  It also keeps the old record's list snapshots, which are what its client last saw, and a list refresh that awaited
+  the user notifies through the record holding the entry, so a change made during a resume is still announced.
 
 - **Test seams avoid loading thread/audit machinery in unit tests.** `_setSubscribeImplForTest`
   (`resources.ts`) and `_setItcForTest` (`serverRequests.ts`) inject fakes so the unit suite needn't spin up
