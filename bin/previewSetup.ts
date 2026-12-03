@@ -400,17 +400,12 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 				'builds instead. Leave credential= out. Nothing was changed.'
 		);
 	}
-	if (!credential && repository.private && args.credential === undefined && !deploysBuild) {
-		if (interactive) {
-			credential = await prompts.confirm({
-				message: `${repository.fullName} is private, so the cluster needs a credential to fetch each PR. Set one up now?`,
-				default: true,
-			});
-		} else {
-			notes.push(
-				`${repository.fullName} is private: the cluster cannot fetch a PR's commit until a credential is set up (credential=true).`
-			);
-		}
+	const asksForCredential = !credential && repository.private && args.credential === undefined && !deploysBuild;
+	if (asksForCredential && interactive) {
+		credential = await prompts.confirm({
+			message: `${repository.fullName} is private, so the cluster needs a credential to fetch each PR. Set one up now?`,
+			default: true,
+		});
 	}
 	const [referenceStarter, credentialStarter] = [false, true].map((withCredential) =>
 		starterPreviewWorkflow({ ...starterOptions, credential: withCredential })
@@ -426,6 +421,18 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 	}
 	const starter =
 		writeWorkflow && checkout ? (build ? buildStarter : credential ? credentialStarter : referenceStarter) : undefined;
+	const inEffect = starter ?? checkout?.content;
+	const credentialReminder =
+		asksForCredential && !interactive && inEffect !== undefined && normalized(inEffect) === normalized(referenceStarter)
+			? `${repository.fullName} is private, and ${workflow} has the cluster fetch each PR's commit with no credential, ` +
+				`which it cannot do. Remove ${workflow} and run setup again with write_workflow=true and credential=true, or ` +
+				'build=true for a starter that deploys a build.'
+			: undefined;
+	if (asksForCredential && !interactive && !credentialReminder) {
+		notes.push(
+			`${repository.fullName} is private: the cluster cannot fetch a PR's commit until a credential is set up (credential=true).`
+		);
+	}
 	const actionsPolicy = await prepareActionsPolicy({
 		repository,
 		workflow,
@@ -515,14 +522,21 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 			);
 		}
 	}
-	const missingBuild = Boolean(
-		keepsBuildStarter && checkout && !isFile(join(dirname(checkout.path), PREVIEW_BUILD_WORKFLOW))
-	);
+	const keptBuild = keepsBuildStarter && checkout ? join(dirname(checkout.path), PREVIEW_BUILD_WORKFLOW) : undefined;
+	const missingBuild = keptBuild !== undefined && !isFile(keptBuild);
 	let workflowWritten = !missingBuild;
 	if (missingBuild) {
 		unfinished.push(
 			`${workflow} deploys what ${buildWorkflow} builds, and ${buildWorkflow} is not in this checkout, so every preview ` +
 				`would wait for a build that never runs. Remove ${workflow} and run setup again with write_workflow=true build=true to write both.`
+		);
+	} else if (
+		keptBuild &&
+		![false, true].some((nvmrc) => sameFile(keptBuild, starterBuildWorkflow({ branch, nvmrc })))
+	) {
+		notes.push(
+			`${buildWorkflow} is not the one setup writes, and setup does not check it: previews deploy what its ` +
+				`pull_request runs upload as ${PREVIEW_ARTIFACT}.`
 		);
 	}
 	if (starter && checkout) {
@@ -584,7 +598,9 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 				? `Commit ${starterFiles} once an Actions event policy allows pull_request_target for ${deploysBuild ? workflow : 'it'}, as above: GitHub blocks its runs until then.`
 				: `Previews start once an Actions event policy allows pull_request_target for ${workflow}, as above: GitHub blocks its runs until then.`;
 	if (unfinished.length > 0) {
-		if (wroteStarter) {
+		if (credentialReminder) {
+			unfinished.push(credentialReminder);
+		} else if (wroteStarter) {
 			unfinished.push(
 				`Setup wrote ${starterFiles}: commit ${deploysBuild ? 'them' : 'it'} once the steps above are done${policyPending && !actionsPolicy.afterCommit ? `, and an Actions event policy allows pull_request_target for ${deploysBuild ? workflow : 'it'}` : ''}.`
 			);
@@ -593,8 +609,9 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 		}
 		throw usageError(unfinished.join('\n'));
 	}
-	if (policyReminder) {
-		console.log(chalk.yellow(`  ${policyReminder}`));
+	const reminder = credentialReminder ?? policyReminder;
+	if (reminder) {
+		console.log(chalk.yellow(`  ${reminder}`));
 		return;
 	}
 	const commitStep = !wroteStarter

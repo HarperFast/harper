@@ -110,13 +110,13 @@ describe('harper preview setup (harper#3609)', () => {
 
 	it('keeps a starter it wrote when a later step fails, and says not to commit it until that step is done', async () => {
 		await assert.rejects(
-			setup(),
+			setup({ credential: false }),
 			/repository variable was not set[\s\S]*\nSetup wrote \.github\/workflows\/preview\.yaml: commit it once the steps above are done\.$/
 		);
 		assert.ok(await workflowPresent());
 
 		await assert.rejects(
-			setup({ write_workflow: undefined }),
+			setup({ write_workflow: undefined, credential: false }),
 			(error) => /repository variable was not set/.test(error.message) && !/Setup wrote/.test(error.message)
 		);
 	});
@@ -462,7 +462,15 @@ describe('harper preview setup (harper#3609)', () => {
 				text,
 				/build=true changes only the starter setup writes, and \.github\/workflows\/preview\.yaml is already there\./
 			);
-			assert.match(text, /is private: the cluster cannot fetch a PR's commit until a credential is set up/);
+			assert.ok(
+				text.endsWith(
+					"acme/shop is private, and .github/workflows/preview.yaml has the cluster fetch each PR's commit with no " +
+						'credential, which it cannot do. Remove .github/workflows/preview.yaml and run setup again with ' +
+						'write_workflow=true and credential=true, or build=true for a starter that deploys a build.'
+				),
+				text
+			);
+			assert.doesNotMatch(text, /can deploy previews/);
 			assert.strictEqual(await exists(BUILD_WORKFLOW), false);
 		});
 
@@ -499,6 +507,23 @@ describe('harper preview setup (harper#3609)', () => {
 				/preview-build\.yaml is not in this checkout, so every preview would wait for a build that never runs/
 			);
 			assert.doesNotMatch(output.join('\n'), /can deploy previews/);
+		});
+
+		it('notes a build workflow beside the build starter that is not the one setup writes', async () => {
+			await writeFile(WORKFLOW, starterPreviewWorkflow({ app: 'shop', branch: 'main', build: true }));
+			await writeFile(BUILD_WORKFLOW, 'name: mine\n');
+			await setup({ write_workflow: undefined });
+			const text = output.join('\n');
+			assert.match(
+				text,
+				/\.github\/workflows\/preview-build\.yaml is not the one setup writes, and setup does not check it: previews deploy what its pull_request runs upload as preview-app\./
+			);
+			assert.match(text, /can deploy previews/);
+
+			output.length = 0;
+			await writeFile(BUILD_WORKFLOW, starterBuildWorkflow({ branch: 'main', nvmrc: true }));
+			await setup({ write_workflow: undefined });
+			assert.doesNotMatch(output.join('\n'), /is not the one setup writes/);
 		});
 
 		it('withholds success while the build starter it finds has no build workflow beside it', async () => {
@@ -748,12 +773,27 @@ describe('harper preview setup (harper#3609)', () => {
 
 		it('ends with the success line, then the commit step, once every step is done', async () => {
 			await fakeGh({ repositoryAnswer: { ...publicRepository(), private: true, visibility: 'private' } });
-			await setup();
+			await setup({ credential: false });
 			const lines = printed().split('\n');
 			assert.deepStrictEqual(lines.slice(-2), [
 				`✓ acme/shop can deploy previews of shop to ${TARGET}.`,
 				'  Commit .github/workflows/preview.yaml to main: pull_request_target runs it from there.',
 			]);
+		});
+
+		it('ends with the credential reminder, not a success line, for a private repository it was not given a credential for', async () => {
+			await fakeGh({ repositoryAnswer: { ...publicRepository(), private: true, visibility: 'private' } });
+			await setup();
+			const text = printed();
+			assert.ok(
+				text.endsWith(
+					"acme/shop is private, and .github/workflows/preview.yaml has the cluster fetch each PR's commit with no " +
+						'credential, which it cannot do. Remove .github/workflows/preview.yaml and run setup again with ' +
+						'write_workflow=true and credential=true, or build=true for a starter that deploys a build.'
+				),
+				text
+			);
+			assert.doesNotMatch(text, /can deploy previews|Commit \.github|until a credential is set up/);
 		});
 
 		it('repeats the policy step in the error when a later step fails too', async () => {
