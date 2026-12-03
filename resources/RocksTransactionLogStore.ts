@@ -502,7 +502,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 				if (isMidLogBreak(error)) corruptFrameStop.midLogBreak = true;
 				report(error);
 			}) as TrackedIterator;
-			iterator.source = source as TrackedIterator['source'];
+			iterator.source = source as unknown as TrackedIterator['source'];
 			iterator.logName = log.name;
 			// Set here, once, rather than left for the per-entry write sites below to add these fields
 			// on their first call: every TrackedIterator then reaches its final shape before any entry
