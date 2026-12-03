@@ -82,7 +82,7 @@ function makeWritableTable({ primaryKey = 'id', attributes = [], rows = [] } = {
 			}
 			store.set(id, merged);
 		},
-		delete(id) {
+		delete({ id }) {
 			table._ops.push(['delete', id]);
 			return store.delete(id);
 		},
