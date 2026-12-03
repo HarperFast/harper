@@ -98,14 +98,27 @@ describe('Blob file-id recovery', () => {
 			assert.strictEqual(findHighestBlobFileId([rootEmptyTie]), 0x1ffffff);
 		});
 
-		it('ignores .repair files and other non-hex entries at every level', () => {
+		it('keeps the id of an interrupted repair reserved', () => {
 			const repairOnly = makeTempRoot();
 			seedFile(repairOnly, '0/0/00f.repair');
-			assert.strictEqual(findHighestBlobFileId([repairOnly]), 0);
+			assert.strictEqual(findHighestBlobFileId([repairOnly]), 0xf);
 
+			const aboveHighestFile = makeTempRoot();
+			seedFile(aboveHighestFile, '0/0/5');
+			seedFile(aboveHighestFile, '0/0/6.repair');
+			assert.strictEqual(findHighestBlobFileId([aboveHighestFile]), 6);
+
+			const wrappedLeaf = makeTempRoot();
+			seedFile(wrappedLeaf, '00a/00b/100c.repair');
+			assert.strictEqual(findHighestBlobFileId([wrappedLeaf]), 0x100a00b00c);
+		});
+
+		it('ignores non-hex entries at every level', () => {
 			const mixed = makeTempRoot();
 			seedFile(mixed, '0/0/5');
-			seedFile(mixed, '0/0/00f.repair');
+			seedFile(mixed, '0/0/.repair');
+			seedFile(mixed, '0/0/xyz.repair');
+			seedFile(mixed, '0/0/00f.repair.tmp');
 			seedFile(mixed, '0/0/abc.tmp');
 			seedFile(mixed, '0/0/0x99');
 			seedFile(mixed, '0/0/.DS_Store');
@@ -212,15 +225,15 @@ describe('Blob file-id recovery', () => {
 			assert.ok(existsSync(join(root, '00a/00b/100d')));
 		});
 
-		it('(e) ignores 0/0/00f.repair rather than misparsing it into a huge id', async () => {
+		it('(e) reserves the id of 0/0/00f.repair rather than misparsing it into a huge id', async () => {
 			const TestTable = makeFreshTable('blob_id_rec_e');
 			const [root] = getRootBlobPathsForDB(TestTable.primaryStore.rootStore);
 			seedFile(root, '0/0/5', 'sentinel-blob-5');
 			seedFile(root, '0/0/00f.repair', 'interrupted-repair');
 
 			const blob = await writeFileBackedBlob(TestTable, 'row-e');
-			assert.strictEqual(getFileId(blob), '6');
-			assert.ok(existsSync(join(root, '0/0/6')));
+			assert.strictEqual(getFileId(blob), '10');
+			assert.ok(existsSync(join(root, '0/0/10')));
 		});
 
 		it('(f) takes the maximum across multiple configured storage roots', async () => {

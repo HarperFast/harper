@@ -2930,7 +2930,9 @@ function findHighestBlobFileIdAtDepth(dirPath: string, depth: number, prefixId: 
 	}
 	if (depth === 2) {
 		let highest = 0;
-		for (const name of entries) {
+		for (let name of entries) {
+			// A repair killed before its rename leaves `<id>.repair` as the only file of an id a record still references.
+			if (name.endsWith(BLOB_REPAIR_SUFFIX)) name = name.slice(0, -BLOB_REPAIR_SUFFIX.length);
 			if (!HEX_FILE_RE.test(name)) continue;
 			const n =
 				name.length > 3
