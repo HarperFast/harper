@@ -2,8 +2,6 @@
  * getFilePath() zero-pads a blob id's directory levels once ids pass 0x1000000 (0x1000abc is
  * `<blob root>/1/000/abc`). Reaching that range by writing blobs would take 16.7M writes, so the
  * padded tree is seeded on disk while Harper is stopped.
- *
- * Skipped on Windows and Bun, like the other kill-and-restart blob suites in this directory.
  */
 import { suite, test, before, after } from 'node:test';
 import assert from 'node:assert';
