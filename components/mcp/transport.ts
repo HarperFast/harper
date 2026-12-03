@@ -469,17 +469,14 @@ async function handleGet(request: NormRequest): Promise<NormResponse> {
 	if (lastEventId) {
 		for (const frame of replaySince(record, lastEventId)) record.queue.send(frame);
 	}
-	// A GET that supersedes this one while the claim is pending has already closed this record's queue.
+	// Before the claim's await, so a log notification sent during it is not dropped.
+	record.logLevel = session.logLevel;
 	if (!(await claimSubscriptionOwner(sessionId, record.streamToken)) || getRegisteredSession(sessionId) !== record) {
 		record.queue.emit('close');
 		return (await loadSession(sessionId))
 			? { status: 503, headers: { 'Retry-After': '1' } }
 			: { status: 404, headers: {} };
 	}
-	// Seed the live record with any previously-set logging level so a reconnect
-	// (or a setLevel that preceded this stream) keeps delivering notifications/message.
-	// (A fresh record's logLevel is already undefined, so a direct assign is safe.)
-	record.logLevel = session.logLevel;
 	seedSessionSnapshot(sessionId);
 	return {
 		status: 200,

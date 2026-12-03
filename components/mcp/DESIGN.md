@@ -147,9 +147,10 @@ A handful of design points are non-obvious and easy to break:
   `authentication` middleware answers some requests with 401 in place: every refused operations credential, and an
   authentication fault on either port (a non-base64 Basic value). So each profile registers
   `createOriginGuardMiddleware` `before: 'authentication'`: the application profile on its mount's route, the
-  operations profile (Node) from the default chain, matching the exact mount path because a mounted entry would
-  strip the path Fastify routes on. The operations routes also get an `onRequest` guard, for Bun and any chain
-  without that middleware, where Fastify authenticates in `preValidation`. The adapter and transport repeat the check.
+  operations profile (Node) from the default chain, matching the mount path percent-decoded as Fastify routes it,
+  because a mounted entry would strip the path Fastify routes on. The operations routes also get an `onRequest`
+  guard, for Bun and any chain without that middleware, where Fastify authenticates in `preValidation`. The adapter
+  and transport repeat the check.
 
 - **A GET registers before it claims the subscription.** It sends its replay before that await, so a frame pushed
   during it cannot overtake the replay and be replayed again, and it answers 503 if a later GET superseded it then.
@@ -159,7 +160,8 @@ A handful of design points are non-obvious and easy to break:
   GET, so ids never repeat in a session, even after a closed stream's entry is deleted or on another worker
   (MCP 2025-11-25). A superseding GET whose `Last-Event-ID` names the open stream continues it (id, numbers,
   buffer) and `replaySince` re-sends the frames after that id. Any other GET is a new stream with an empty
-  buffer: MCP forbids replaying another stream's messages.
+  buffer: MCP forbids replaying another stream's messages. Only the record holding the registry entry pushes: a
+  continuing record shares the old one's buffer, so a producer that captured the old record would number twice.
 
 - **Test seams avoid loading thread/audit machinery in unit tests.** `_setSubscribeImplForTest`
   (`resources.ts`) and `_setItcForTest` (`serverRequests.ts`) inject fakes so the unit suite needn't spin up

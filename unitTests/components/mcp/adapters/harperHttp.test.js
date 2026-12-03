@@ -534,6 +534,11 @@ describe('mcp/adapters/harperHttp', () => {
 				}
 			});
 
+			it('guards a percent-encoded spelling of the mount, which the operations router also routes to it', () => {
+				assertOriginRefused(guard({ ...initializeFrom(REFUSED), pathname: '/%6dcp' }, pass));
+				assert.equal(guard({ ...initializeFrom(REFUSED), pathname: '/%E0%A4%A' }, pass), passed, 'undecodable');
+			});
+
 			it('passes an allowed or absent Origin, another path, and a method the mount does not serve', () => {
 				const cases = [
 					{ ...initializeFrom(ALLOWED), pathname: '/mcp' },
