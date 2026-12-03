@@ -1272,23 +1272,28 @@ function isSuffixEscapedParam(arg: string): boolean {
 }
 
 /**
- * A component name may itself contain `_`, and a component's own keys nest under it (`my-app_network_port`), so a
- * suffix-escaped param splits after the longest prefix naming a component this write knows: a root entry already in
- * the document, or one whose `_package` is written alongside. With neither, the whole prefix is the name.
+ * A component name may itself contain `_`, so the whole prefix is the name. The one exception is a component's own
+ * nested port (`my-app_network_port`): it nests under the longest strict prefix that is a user component, meaning a
+ * root entry with a `package` (built-in sections and plugins have none) or one whose `_package` or `_port` is
+ * written alongside.
  */
-function configParamPath(configParam: string, configDoc: _YAML.Document, args?: object): string[] {
+function configParamPath(configParam: string, configDoc: _YAML.Document, args: object = {}): string[] {
 	const name = lookupConfigParam(configParam) === undefined ? suffixEscapedComponentName(configParam) : undefined;
 	if (name === undefined) return configParam.split('_');
 	const leaf = configParam.slice(name.length + 1);
-	const isKnownComponent = (component: string) =>
-		!isReservedComponentName(component) &&
-		(configDoc.has(component) ||
-			configParam === `${component}_package` ||
-			(args !== undefined && Object.hasOwn(args, `${component}_package`)));
-	const segments = name.split('_');
-	for (let length = segments.length; length > 0; length--) {
-		const component = segments.slice(0, length).join('_');
-		if (isKnownComponent(component)) return [component, ...segments.slice(length), leaf];
+	if (leaf === 'port' && !configDoc.has(name) && !Object.hasOwn(args, `${name}_package`)) {
+		const segments = name.split('_');
+		for (let length = segments.length - 1; length > 0; length--) {
+			const component = segments.slice(0, length).join('_');
+			if (
+				!isReservedComponentName(component) &&
+				(configDoc.hasIn([component, 'package']) ||
+					Object.hasOwn(args, `${component}_package`) ||
+					Object.hasOwn(args, `${component}_port`))
+			) {
+				return [component, ...segments.slice(length), leaf];
+			}
+		}
 	}
 	return [name, leaf];
 }

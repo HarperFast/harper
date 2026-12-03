@@ -68,6 +68,25 @@ describe('<component>_package / <component>_port config params', () => {
 			assert.strictEqual(written.my_app_network, undefined);
 		});
 
+		it("nests a component's network port written before its package or port", () => {
+			const written = writeFlattened({
+				'my-app': { network: { port: 9000 }, package: 'my-app' },
+				'my_app': { network: { port: 9001 }, port: 8080 },
+			});
+
+			assert.deepStrictEqual(written['my-app'], { network: { port: 9000 }, package: 'my-app' });
+			assert.deepStrictEqual(written.my_app, { network: { port: 9001 }, port: 8080 });
+			assert.strictEqual(written['my-app_network'], undefined);
+			assert.strictEqual(written.my_app_network, undefined);
+		});
+
+		it('never nests a port under a reserved name', () => {
+			const written = writeFlattened({ studio: { port: 9002 }, studio_foo: { port: 9003 } });
+
+			assert.deepStrictEqual(written.studio_foo, { port: 9003 });
+			assert.strictEqual(written.studio?.foo, undefined);
+		});
+
 		it('still nests registered params that end in _port', () => {
 			const written = writeFlattened({ http: { port: 9931 }, operationsApi: { network: { port: 9935 } } });
 
@@ -99,6 +118,22 @@ describe('<component>_package / <component>_port config params', () => {
 			const config = readRootConfig();
 			assert.deepStrictEqual(config.my_app, { package: 'my-app', network: { port: 9002 } });
 			assert.strictEqual(config.my_app_network, undefined);
+		});
+
+		it('writes a port-only component as its own root entry, not under a section without a package', async () => {
+			setRootConfigEntry('prometheus', { exporter: { package: 'old' } });
+
+			await setConfiguration({
+				operation: 'set_configuration',
+				http_exporter_port: 9970,
+				prometheus_exporter_port: 9971,
+			});
+
+			const config = readRootConfig();
+			assert.deepStrictEqual(config.http_exporter, { port: 9970 });
+			assert.deepStrictEqual(config.prometheus_exporter, { port: 9971 });
+			assert.strictEqual(config.http.exporter, undefined, 'the core http section is unchanged');
+			assert.deepStrictEqual(config.prometheus, { exporter: { package: 'old' } });
 		});
 
 		it('writes an underscore name that starts with a reserved name as its own root entry', async () => {
