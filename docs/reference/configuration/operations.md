@@ -28,6 +28,8 @@ Full-text request work limits (`storage.fullText.maxRawHitsPerRequest`, `storage
 
 Additional properties correspond to configuration keys in underscore-separated format (e.g. `logging_level` for `logging.level`, `clustering_enabled` for `clustering.enabled`).
 
+A root component's `package` and `port` are set with `<component>_package` and `<component>_port`. The component name is kept whole, even when it contains `_`: `my_component_package` sets `my_component.package`.
+
 For full-text settings, use individual parameter names such as `storage_fullText_maxRawHitsPerRequest`, `storage_fullText_query_maxQueryTerms`, `storage_fullText_query_maxQueryClauses`, `storage_fullText_query_maxFuzzyDistance`, or `storage_fullText_runtime_maxSearchThreads`. `set_configuration` does not accept a whole `storage_fullText` object; use `storage.fullText` as the section name only in the YAML configuration file.
 
 :::warning Replicate cluster-appropriate parameters only
