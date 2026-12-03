@@ -280,7 +280,7 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 		},
 		true
 	);
-	console.log(chalk.green(`\n✓ ${repository.fullName} can deploy previews of ${app} to ${audience}.`));
+	console.log(chalk.green(`\n✓ The cluster is set up for previews of ${app} from ${repository.fullName}.`));
 	console.log(
 		chalk.gray(
 			`  ${enabled?.message ?? ''}.\n` +
@@ -355,25 +355,32 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 				: `The Actions event policy was not created, since it allows the events of the ${workflow} setup did not write.`
 		);
 	}
-	if (starter && workflowWritten && unfinished.length === 0) {
-		console.log(
-			!policyPending
-				? chalk.green(`  Commit ${workflow} to ${branch}: pull_request_target runs it from there.`)
-				: chalk.yellow(
-						actionsPolicy.afterCommit
-							? `  Commit ${workflow} to ${branch} in place of the copy there, then run setup again to create its Actions event policy.`
-							: `  Commit ${workflow} once an Actions event policy allows pull_request_target for it, as above: GitHub blocks its runs until then.`
-					)
-		);
-	}
+	const wroteStarter = Boolean(starter && workflowWritten);
+	// Previews run only once GitHub runs the workflow, which in a public repository takes the policy.
+	const policyReminder = !policyPending
+		? undefined
+		: actionsPolicy.afterCommit
+			? `Commit ${workflow} to ${branch} in place of the copy there, then run setup again to create its Actions event policy.`
+			: wroteStarter
+				? `Commit ${workflow} once an Actions event policy allows pull_request_target for it, as above: GitHub blocks its runs until then.`
+				: `Previews start once an Actions event policy allows pull_request_target for ${workflow}, as above: GitHub blocks its runs until then.`;
 	if (unfinished.length > 0) {
-		if (starter && workflowWritten) {
+		if (wroteStarter) {
 			unfinished.push(
 				`Setup wrote ${workflow}: commit it once the steps above are done${policyPending && !actionsPolicy.afterCommit ? ', and an Actions event policy allows pull_request_target for it' : ''}.`
 			);
+		} else if (policyReminder) {
+			unfinished.push(policyReminder);
 		}
 		throw usageError(unfinished.join('\n'));
 	}
+	if (policyReminder) {
+		console.log(chalk.yellow(`  ${policyReminder}`));
+		return;
+	}
+	console.log(chalk.green(`✓ ${repository.fullName} can deploy previews of ${app} to ${audience}.`));
+	if (wroteStarter)
+		console.log(chalk.green(`  Commit ${workflow} to ${branch}: pull_request_target runs it from there.`));
 }
 
 export function formatTeardown(response: any): string {

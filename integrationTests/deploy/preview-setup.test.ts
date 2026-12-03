@@ -186,7 +186,8 @@ suite('harper preview setup and teardown (harper#3042)', { skip: UNSUPPORTED_HER
 			{ cwd: checkout, env: { ...adminAuth(), GITHUB_REPOSITORY: REPO } }
 		);
 		strictEqual(code, 1, `expected exit 1 (no gh). stdout=${stdout} stderr=${stderr}`);
-		match(stdout, /can deploy previews of shop/);
+		match(stdout, /The cluster is set up for previews of shop from preview_setup_fixture\/shop\./);
+		doesNotMatch(stdout, /can deploy previews/);
 		match(stdout, /created role shop-ci-preview, user shop-ci-preview, trust policy github-actions-shop-preview/);
 		match(stdout, /Wrote \.github\/workflows\/preview\.yaml/);
 		match(

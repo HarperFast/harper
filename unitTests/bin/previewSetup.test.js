@@ -386,8 +386,12 @@ describe('harper preview setup (harper#3609)', () => {
 				text,
 				/Another Active policy, here or in an organization or enterprise, can still block it: Policy insights/
 			);
-			assert.ok(text.indexOf('can deploy previews of shop') < text.indexOf('Created the Actions event policy'));
+			assert.ok(text.indexOf('set up for previews of shop') < text.indexOf('Created the Actions event policy'));
 			assert.ok(text.indexOf('Set the HARPER_PREVIEW_TARGET') < text.indexOf('Created the Actions event policy'));
+			assert.ok(
+				text.indexOf('Created the Actions event policy') <
+					text.indexOf(`✓ acme/shop can deploy previews of shop to ${TARGET}.`)
+			);
 			assert.doesNotMatch(text, /once an Actions event policy allows/);
 			assert.ok(
 				text.endsWith('Commit .github/workflows/preview.yaml to main: pull_request_target runs it from there.'),
@@ -410,6 +414,57 @@ describe('harper preview setup (harper#3609)', () => {
 			assert.strictEqual(enabled(), true);
 		});
 
+		it('ends with the policy reminder, not a success line, for a workflow other than its starter (harper#4711)', async () => {
+			await writeCheckoutWorkflow(dispatchWorkflow());
+			await fakeGh({ contents: dispatchWorkflow() });
+			await setup({ write_workflow: undefined, actions_policy: true });
+			const text = printed();
+			assert.match(text, /✓ The cluster is set up for previews of shop from acme\/shop\./);
+			assert.match(text, /✓ Set the HARPER_PREVIEW_TARGET variable on acme\/shop/);
+			assert.doesNotMatch(text, /can deploy previews/);
+			assert.ok(
+				text.endsWith(
+					'Previews start once an Actions event policy allows pull_request_target for .github/workflows/preview.yaml, ' +
+						'as above: GitHub blocks its runs until then.'
+				),
+				text
+			);
+		});
+
+		it('shows no success line when setting the variable fails (harper#4711)', async () => {
+			await fakeGh({
+				repositoryAnswer: { ...publicRepository(), private: true, visibility: 'private' },
+				variableCreate: 'echo "gh: HTTP 403" >&2; exit 1',
+			});
+			await assert.rejects(setup(), (error) => {
+				assert.match(error.message, /repository variable was not set/);
+				assert.doesNotMatch(error.message, /Actions event policy/);
+				return true;
+			});
+			assert.match(printed(), /✓ The cluster is set up for previews of shop from acme\/shop\./);
+			assert.doesNotMatch(printed(), /can deploy previews|Commit \.github/);
+		});
+
+		it('ends with the success line, then the commit step, once every step is done', async () => {
+			await fakeGh({ repositoryAnswer: { ...publicRepository(), private: true, visibility: 'private' } });
+			await setup();
+			const lines = printed().split('\n');
+			assert.deepStrictEqual(lines.slice(-2), [
+				`✓ acme/shop can deploy previews of shop to ${TARGET}.`,
+				'  Commit .github/workflows/preview.yaml to main: pull_request_target runs it from there.',
+			]);
+		});
+
+		it('repeats the policy step in the error when a later step fails too', async () => {
+			await writeCheckoutWorkflow(dispatchWorkflow());
+			await fakeGh({ contents: dispatchWorkflow(), variableCreate: 'echo "gh: HTTP 403" >&2; exit 1' });
+			await assert.rejects(
+				setup({ write_workflow: undefined, actions_policy: true }),
+				/repository variable was not set[\s\S]*\nPreviews start once an Actions event policy allows pull_request_target for \.github\/workflows\/preview\.yaml, as above/
+			);
+			assert.doesNotMatch(printed(), /can deploy previews/);
+		});
+
 		it('creates none when the default branch has another copy of the workflow than its starter', async () => {
 			await fakeGh({ contents: dispatchWorkflow() });
 			await setup({ actions_policy: true });
@@ -423,7 +478,7 @@ describe('harper preview setup (harper#3609)', () => {
 				printed(),
 				/Commit \.github\/workflows\/preview\.yaml to main in place of the copy there, then run setup again to create its Actions event policy\./
 			);
-			assert.doesNotMatch(printed(), /once an Actions event policy allows/);
+			assert.doesNotMatch(printed(), /once an Actions event policy allows|can deploy previews/);
 		});
 
 		it('creates none when the default branch copy changed while setup ran', async () => {
@@ -865,7 +920,8 @@ describe('harper preview setup (harper#3609)', () => {
 				/Commit \.github\/workflows\/preview\.yaml once an Actions event policy allows pull_request_target for it/
 			);
 			assert.match(text, /\| gh api --hostname github\.com --method POST/);
-			assert.ok(text.indexOf('is public') < text.indexOf('can deploy previews of shop'));
+			assert.ok(text.indexOf('is public') < text.indexOf('The cluster is set up for previews of shop'));
+			assert.doesNotMatch(text, /can deploy previews/);
 		});
 
 		it('asks once when interactive, yes by default, and a no prints the command', async () => {
