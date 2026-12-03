@@ -1,9 +1,6 @@
 /**
  * Blob orphan × full-copy convergence (#403/#405/#429, HarperFast/harper#1472).
  *
- * A fresh receiver full-copies (add_node isLeader:true) from a leader whose blob files are gone: some
- * data-table blobs and the hdb_deployment payload of an earlier deploy.
- *
  * Invariant: the receiver advances past each source-missing blob as unrecoverable at the source,
  * finalizes the copy (its copy-finalization watchdog never fires) and stays live.
  */
@@ -202,8 +199,7 @@ suite('Blob orphan × full-copy convergence (#403/#405/#429, harper#1472)', { ti
 			timeoutMs: 30_000,
 			description: 'B to receive COPY_COMPLETE for the system and data databases',
 		});
-		// One COPY_COMPLETE each for system and data. A re-run copy would also be the only way the finalize
-		// threshold escalates past the wait below, so it fails here rather than going unwatched.
+		// A re-run copy is the only way the finalize threshold escalates past this wait, so it must fail.
 		await delay(COPY_FINALIZE_FIRE_BOUND_MS + 2000);
 		const { completes, watchdogFires } = await copyLog();
 		equal(watchdogFires.length, 0, `B's copy did not finalize:\n${watchdogFires.join('\n')}`);
