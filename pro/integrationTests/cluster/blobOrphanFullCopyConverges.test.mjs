@@ -143,7 +143,7 @@ suite('Blob orphan × full-copy convergence (#403/#405/#429, harper#1472)', { ti
 			`Need at least ${ORPHAN_COUNT} blob files to orphan, found ${dataBlobs.length}`
 		);
 		const systemBlobs = walkBlobFiles(ctx.nodeA.dataRootDir, 'system');
-		ok(systemBlobs.length >= 1, 'Need the deployment payload blob file to orphan, found none');
+		equal(systemBlobs.length, 1, `Expected only the deployment payload blob under system, found ${systemBlobs.length}`);
 		for (const p of [...dataBlobs.slice(0, ORPHAN_COUNT), ...systemBlobs]) {
 			rmSync(p, { force: true });
 		}
