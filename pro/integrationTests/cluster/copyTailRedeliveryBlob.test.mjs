@@ -1,9 +1,10 @@
 /**
  * A base copy's post-walk tail must not save again a blob row the walk already copied (harper-pro#936).
  *
- * A writes one record in a transaction held open while every other record commits, so A's log appends that
- * lower-keyed entry after its highest key and the copy's tail re-delivers it. B holds every blob save in flight
- * and fails the held record's second fresh save, which only a re-delivery could start.
+ * A writes one record in a transaction held open while other records commit, so A's log appends that lower-keyed
+ * entry after its highest key and the copy's tail delivers it. The first suite commits it before the copy, so the
+ * tail re-delivers a row the walk copied; the second commits a newer version of an existing row after the copy has
+ * finished, so its failed save sits below the resume cursor and must be reported as a hole.
  */
 
 import { suite, test, before, after } from 'node:test';
@@ -46,7 +47,6 @@ const BLOB_RECORDS = 24; // /LargeLocation/{n} on A — each a deterministic ~50
 const BLOB_BYTES = 50 * 1024;
 // Walked near the end, so its walk save is still in flight when the tail re-delivers it.
 const HELD_ID = BLOB_RECORDS - 2;
-const FAIL_SAVES = [`${HELD_ID}:2`];
 const BLOB_SLOW_MS = 400;
 const FINALIZE_SETTLE_MS = 10000;
 
@@ -90,204 +90,236 @@ const sharedConfig = (host, level = 'warn') => ({
 	replication: { securePort: host + ':9933' },
 });
 
+const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
+
+/** A with the deterministic blob source, B with the image reader and the blob fault injector. */
+async function startPair(ctx, { failSaves, slowMs }) {
+	ctx.faultDir = await mkdtemp(join(tmpdir(), 'harper-copy-tail-'));
+	const nodeA = { name: ctx.name, harper: { hostname: await getNextAvailableLoopbackAddress() } };
+	const nodeB = { name: ctx.name, harper: { hostname: await getNextAvailableLoopbackAddress() } };
+	await startHarper(nodeA, { config: sharedConfig(nodeA.harper.hostname), env: { HARPER_NO_FLUSH_ON_EXIT: true } });
+	await setupHarperWithFixture(nodeB, join(import.meta.dirname, 'fixture-large-location-image'), {
+		config: { ...sharedConfig(nodeB.harper.hostname, 'trace'), threads: workerFaultInjectorThreads({ count: 1 }) },
+		env: {
+			HARPER_NO_FLUSH_ON_EXIT: true,
+			HARPER_TEST_BLOB_FAULT_DIR: ctx.faultDir,
+			HARPER_TEST_BLOB_FAIL_SAVES: failSaves.join(','),
+			HARPER_TEST_BLOB_SLOW_MS: String(slowMs),
+		},
+	});
+	ctx.nodes = [nodeA.harper, nodeB.harper];
+	const payload = await targz(join(import.meta.dirname, 'fixture-large-blob-deterministic'));
+	await sendOperation(ctx.nodes[0], {
+		operation: 'deploy_component',
+		project: 'large-blob-deterministic',
+		payload,
+		restart: false,
+	});
+	await restartNode(ctx.nodes[0]);
+	const A = ctx.nodes[0];
+	await waitForCondition(
+		async (signal) => {
+			if (!Number.isInteger(await recordCount(A, signal))) return false;
+			const response = await fetch(A.httpURL + '/', { signal }).catch(() => null);
+			const bodyRead = await response?.arrayBuffer().then(
+				() => true,
+				() => false
+			);
+			return bodyRead && response.status < 500;
+		},
+		{ timeoutMs: 60000, description: () => "A's operations and HTTP servers after the deploy restart" }
+	);
+}
+
+async function stopPair(ctx) {
+	if (ctx.nodes) {
+		await stopNodeProcess(ctx.nodes[0]).catch(() => null);
+		await Promise.all(ctx.nodes.map((n) => teardownHarper({ harper: n }).catch(() => null)));
+	}
+	if (ctx.faultDir) await rm(ctx.faultDir, { recursive: true, force: true });
+}
+
+const recordCount = async (node, signal) =>
+	(
+		await sendOperation(
+			node,
+			{ operation: 'describe_table', table: 'LargeLocation', exact_count: true },
+			{ signal }
+		).catch(() => ({}))
+	).record_count;
+
+/** Seeds one record through the source and waits for its commit, so the seeds append in key order. */
+async function seedCommitted(A, id, expectedCount) {
+	const response = await fetch(A.httpURL + '/LargeLocation/' + id, { signal: AbortSignal.timeout(120000) });
+	await response.arrayBuffer();
+	ok(response.ok, `seed GET of LargeLocation/${id} failed: HTTP ${response.status}`);
+	let count;
+	await waitForCondition(async (signal) => (count = await recordCount(A, signal)) >= expectedCount, {
+		timeoutMs: 30000,
+		pollMs: 100,
+		description: () => `the seed of LargeLocation/${id} to commit (record_count ${count})`,
+	});
+}
+
+/** Starts a write of `id` whose transaction stays open until `release()`; resolves once the write is staged. */
+async function holdWrite(ctx, A, id) {
+	const stagedFile = join(ctx.faultDir, `held-${id}-staged`);
+	const releaseFile = join(ctx.faultDir, `held-${id}-release`);
+	const done = fetch(A.httpURL + '/HeldLocationWrite', {
+		signal: AbortSignal.timeout(300000),
+		method: 'POST',
+		headers: {
+			'Content-Type': 'application/json',
+			'Authorization': 'Basic ' + Buffer.from(`${A.admin.username}:${A.admin.password}`).toString('base64'),
+		},
+		body: JSON.stringify({ id, stagedFile, releaseFile }),
+	}).then(async (response) => {
+		const body = await response.text();
+		ok(response.ok, `HeldLocationWrite of ${id} failed: HTTP ${response.status} ${body}`);
+	});
+	await waitForCondition(async () => existsSync(stagedFile), {
+		timeoutMs: 30000,
+		pollMs: 50,
+		description: () => `HeldLocationWrite of ${id} to stage its write`,
+	});
+	return async () => {
+		await writeFile(releaseFile, '');
+		await done;
+	};
+}
+
+/** Asserts A's log appended an entry for `id` after its highest key, which is what the copy's tail delivers. */
+async function assertAppendedAfterAnchor(A, id) {
+	const logOrder = await (await fetchWithRetry(A.httpURL + '/LargeLocationLogOrder', { retries: 3 })).json();
+	const maxKeyAt = logOrder.reduce((best, entry, index) => (entry[1] > logOrder[best][1] ? index : best), 0);
+	const appendedAfterAnchor = logOrder.slice(maxKeyAt + 1).map(([recordId]) => recordId);
+	ok(
+		appendedAfterAnchor.includes(id),
+		`A's log appended no entry for record ${id} after its highest key: [${JSON.stringify(logOrder)}]`
+	);
+}
+
+async function addB(ctx) {
+	const [A, B] = ctx.nodes;
+	const tokenResp = await sendOperation(A, { operation: 'create_authentication_tokens', authorization: A.admin });
+	await writeFile(join(ctx.faultDir, 'armed'), '');
+	await sendOperation(B, {
+		operation: 'add_node',
+		rejectUnauthorized: false,
+		hostname: A.hostname,
+		authorization: 'Bearer ' + tokenResp.operation_token,
+	});
+}
+
 // The inversion needs a RocksDB log, whose keys are fixed when a write is staged.
+suite('Copy tail re-delivery keeps the blob the walk copied (#936)', { timeout: 600000, skip: isLMDB }, (ctx) => {
+	before(async () => {
+		await startPair(ctx, { failSaves: [`${HELD_ID}:2`], slowMs: BLOB_SLOW_MS });
+		const A = ctx.nodes[0];
+		const release = await holdWrite(ctx, A, HELD_ID);
+		let committed = 0;
+		for (let id = 0; id < BLOB_RECORDS; id++) if (id !== HELD_ID) await seedCommitted(A, id, ++committed);
+		await release();
+		await waitForCondition(async (signal) => (await recordCount(A, signal)) >= BLOB_RECORDS, {
+			timeoutMs: 30000,
+			pollMs: 100,
+			description: () => 'the held write to commit',
+		});
+		await assertAppendedAfterAnchor(A, HELD_ID);
+	});
+
+	after(() => stopPair(ctx));
+
+	test('a tail re-delivery of a copied blob row is skipped, never saved again', async () => {
+		const [A, B] = ctx.nodes;
+		const aCount = (await sendOperation(A, { operation: 'describe_table', table: 'LargeLocation' })).record_count;
+		ok(aCount === BLOB_RECORDS, `seeding failed: A has ${aCount}/${BLOB_RECORDS} records`);
+		await addB(ctx);
+		const tailSkipPattern = new RegExp(`copy tail identity-tie skip id ${HELD_ID} `);
+		let bCount = 0;
+		let bLog = '';
+		let missing = [];
+		const deadline = Date.now() + 240000;
+		while (Date.now() < deadline) {
+			bCount =
+				(await sendOperation(B, { operation: 'describe_table', table: 'LargeLocation' }).catch(() => ({})))
+					.record_count ?? 0;
+			bLog = await readLog(B);
+			if (
+				bCount >= aCount &&
+				tailSkipPattern.test(bLog) &&
+				(missing = await missingReferencedPayloadIds(B, aCount)).length === 0
+			)
+				break;
+			await delay(2000);
+		}
+		const faultFiles = await readdir(ctx.faultDir);
+		const heldFreshSaves = faultFiles.filter((name) => name.startsWith(`attempt-${HELD_ID}-fresh-`));
+		const injected = faultFiles.filter((name) => name.startsWith('failed-'));
+		console.log(
+			`copy tail test: B records=${bCount}/${aCount} tailSkip=${tailSkipPattern.test(bLog)} ` +
+				`heldFreshSaves=[${heldFreshSaves}] injected=[${injected}] missingReferencedPayloadIds=[${missing}]`
+		);
+
+		ok(
+			tailSkipPattern.test(bLog),
+			`B never skipped a tail re-delivery of record ${HELD_ID}: either A's log carried no inversion or the tail applied it`
+		);
+		ok(
+			heldFreshSaves.length === 1 && injected.length === 0,
+			`record ${HELD_ID} was saved fresh more than once on B (attempts [${heldFreshSaves}], injected faults [${injected}]): ` +
+				'the tail re-delivery minted a new file for a row the walk already copied'
+		);
+		ok(
+			bCount >= aCount && missing.length === 0,
+			`copy did not converge: B records=${bCount}/${aCount}, records not serving their payload: [${missing}]`
+		);
+
+		await delay(FINALIZE_SETTLE_MS);
+		missing = await missingReferencedPayloadIds(B, aCount);
+		ok(missing.length === 0, `records stopped serving their payload after the copy finalized: [${missing}]`);
+	});
+});
+
+// A newer write committed after the copy finished, keyed below the anchor: no reconnect re-sends it by key.
+const LATE_ID = 10;
+
 suite(
-	'Copy tail re-delivery keeps the blob the walk copied (#936)',
-	{ timeout: 600000, skip: process.env.HARPER_STORAGE_ENGINE === 'lmdb' },
+	'A failed save below the resume cursor is reported as a hole (#4894)',
+	{ timeout: 600000, skip: isLMDB },
 	(ctx) => {
 		before(async () => {
-			ctx.faultDir = await mkdtemp(join(tmpdir(), 'harper-copy-tail-'));
-			const releaseFile = join(ctx.faultDir, 'release-held-fill');
-			const stagedFile = join(ctx.faultDir, 'held-fill-staged');
-			const nodeA = { name: ctx.name, harper: { hostname: await getNextAvailableLoopbackAddress() } };
-			const nodeB = { name: ctx.name, harper: { hostname: await getNextAvailableLoopbackAddress() } };
-			await startHarper(nodeA, {
-				config: sharedConfig(nodeA.harper.hostname),
-				env: { HARPER_NO_FLUSH_ON_EXIT: true },
-			});
-			await setupHarperWithFixture(nodeB, join(import.meta.dirname, 'fixture-large-location-image'), {
-				config: {
-					...sharedConfig(nodeB.harper.hostname, 'trace'),
-					threads: workerFaultInjectorThreads({ count: 1 }),
-				},
-				env: {
-					HARPER_NO_FLUSH_ON_EXIT: true,
-					HARPER_TEST_BLOB_FAULT_DIR: ctx.faultDir,
-					HARPER_TEST_BLOB_FAIL_SAVES: FAIL_SAVES.join(','),
-					HARPER_TEST_BLOB_SLOW_MS: String(BLOB_SLOW_MS),
-				},
-			});
-			ctx.nodes = [nodeA.harper, nodeB.harper];
-
-			const payload = await targz(join(import.meta.dirname, 'fixture-large-blob-deterministic'));
-			await sendOperation(ctx.nodes[0], {
-				operation: 'deploy_component',
-				project: 'large-blob-deterministic',
-				payload,
-				restart: false,
-			});
-			await restartNode(ctx.nodes[0]);
-			const [A] = ctx.nodes;
-			let lastCountError;
-			const seededCount = async (signal) =>
-				(
-					await sendOperation(
-						A,
-						{ operation: 'describe_table', table: 'LargeLocation', exact_count: true },
-						{ signal }
-					).then(
-						(body) => {
-							lastCountError = undefined;
-							return body;
-						},
-						(error) => {
-							lastCountError = error;
-							return {};
-						}
-					)
-				).record_count;
-			await waitForCondition(
-				async (signal) => {
-					if (!Number.isInteger(await seededCount(signal))) return false;
-					const response = await fetch(A.httpURL + '/', { signal }).catch(() => null);
-					const bodyRead = await response?.arrayBuffer().then(
-						() => true,
-						() => false
-					);
-					return bodyRead && response.status < 500;
-				},
-				{
-					timeoutMs: 60000,
-					description: () =>
-						`A's operations and HTTP servers after the deploy restart (last describe_table error: ${lastCountError?.message})`,
-				}
-			);
-			const seed = (id) =>
-				fetch(A.httpURL + '/LargeLocation/' + id, { signal: AbortSignal.timeout(120000) })
-					.then(async (response) => {
-						await response.arrayBuffer();
-						ok(response.ok, `seed GET of LargeLocation/${id} failed: HTTP ${response.status}`);
-					})
-					.catch((error) => {
-						throw new Error(`seed GET of LargeLocation/${id} failed`, { cause: error });
-					});
-			const heldSeed = fetch(A.httpURL + '/HeldLocationWrite', {
-				signal: AbortSignal.timeout(120000),
-				method: 'POST',
-				headers: {
-					'Content-Type': 'application/json',
-					'Authorization': 'Basic ' + Buffer.from(`${A.admin.username}:${A.admin.password}`).toString('base64'),
-				},
-				body: JSON.stringify({ id: HELD_ID, stagedFile, releaseFile }),
-			}).then(async (response) => {
-				const body = await response.text();
-				ok(response.ok, `HeldLocationWrite of ${HELD_ID} failed: HTTP ${response.status} ${body}`);
-			});
-			await waitForCondition(async () => existsSync(stagedFile), {
-				timeoutMs: 30000,
-				pollMs: 50,
-				description: () => `HeldLocationWrite of ${HELD_ID} to stage its write`,
-			});
-			let count;
-			let committed = 0;
-			for (let id = 0; id < BLOB_RECORDS; id++) {
-				if (id === HELD_ID) continue;
-				await seed(id);
-				committed++;
-				await waitForCondition(async (signal) => (count = await seededCount(signal)) >= committed, {
-					timeoutMs: 30000,
-					pollMs: 100,
-					description: () =>
-						`the seed of LargeLocation/${id} to commit (record_count ${count}, last describe_table error: ${lastCountError?.message})`,
-				});
-			}
-			await writeFile(releaseFile, '');
-			await heldSeed;
-			await waitForCondition(async (signal) => (count = await seededCount(signal)) >= BLOB_RECORDS, {
-				timeoutMs: 30000,
-				pollMs: 100,
-				description: () => `the held seed to commit (record_count ${count})`,
-			});
-			// The anchor is A's highest committed key; the tail replays what A appended after it.
-			const logOrder = await (await fetchWithRetry(A.httpURL + '/LargeLocationLogOrder', { retries: 3 })).json();
-			const maxKeyAt = logOrder.reduce((best, entry, index) => (entry[1] > logOrder[best][1] ? index : best), 0);
-			const appendedAfterAnchor = logOrder.slice(maxKeyAt + 1).map(([id]) => id);
-			console.log(`A's log (id, key) in append order: ${JSON.stringify(logOrder.map(([id, key]) => [id, key]))}`);
-			ok(
-				appendedAfterAnchor.includes(HELD_ID),
-				`A's log appended no entry for record ${HELD_ID} after its highest key, so the copy's tail has nothing to ` +
-					`re-deliver: [${appendedAfterAnchor}]`
-			);
+			await startPair(ctx, { failSaves: [`${LATE_ID}:2`], slowMs: 0 });
+			const A = ctx.nodes[0];
+			for (let id = 0; id < BLOB_RECORDS - 1; id++) await seedCommitted(A, id, id + 1);
 		});
 
-		after(async () => {
-			if (ctx.nodes) {
-				await stopNodeProcess(ctx.nodes[0]).catch(() => null);
-				await Promise.all(ctx.nodes.map((n) => teardownHarper({ harper: n }).catch(() => null)));
-			}
-			if (ctx.faultDir) await rm(ctx.faultDir, { recursive: true, force: true });
-		});
+		after(() => stopPair(ctx));
 
-		test('a tail re-delivery of a copied blob row is skipped, never saved again', async () => {
+		test('the record stays dangling and the route reports it, not a complete history', async () => {
 			const [A, B] = ctx.nodes;
-			const aCount = (await sendOperation(A, { operation: 'describe_table', table: 'LargeLocation' })).record_count;
-			ok(aCount === BLOB_RECORDS, `seeding failed: A has ${aCount}/${BLOB_RECORDS} records`);
-
-			const tokenResp = await sendOperation(A, {
-				operation: 'create_authentication_tokens',
-				authorization: A.admin,
+			const release = await holdWrite(ctx, A, LATE_ID);
+			// keyed above the held write, so the copy's anchor sits above it
+			await seedCommitted(A, BLOB_RECORDS - 1, BLOB_RECORDS);
+			await addB(ctx);
+			let bCount;
+			await waitForCondition(async (signal) => (bCount = await recordCount(B, signal)) >= BLOB_RECORDS, {
+				timeoutMs: 180000,
+				pollMs: 1000,
+				description: () => `B to copy every record (record_count ${bCount})`,
 			});
-			await writeFile(join(ctx.faultDir, 'armed'), '');
-			await sendOperation(B, {
-				operation: 'add_node',
-				rejectUnauthorized: false,
-				hostname: A.hostname,
-				authorization: 'Bearer ' + tokenResp.operation_token,
-			});
-
-			const tailSkipPattern = new RegExp(`copy tail identity-tie skip id ${HELD_ID} `);
-			let bCount = 0;
-			let bLog = '';
-			let missing = [];
-			const deadline = Date.now() + 240000;
-			while (Date.now() < deadline) {
-				bCount =
-					(await sendOperation(B, { operation: 'describe_table', table: 'LargeLocation' }).catch(() => ({})))
-						.record_count ?? 0;
-				bLog = await readLog(B);
-				if (
-					bCount >= aCount &&
-					tailSkipPattern.test(bLog) &&
-					(missing = await missingReferencedPayloadIds(B, aCount)).length === 0
-				)
-					break;
-				await delay(2000);
-			}
-			const faultFiles = await readdir(ctx.faultDir);
-			const heldFreshSaves = faultFiles.filter((name) => name.startsWith(`attempt-${HELD_ID}-fresh-`));
-			const injected = faultFiles.filter((name) => name.startsWith('failed-'));
-			console.log(
-				`copy tail test: B records=${bCount}/${aCount} tailSkip=${tailSkipPattern.test(bLog)} ` +
-					`heldFreshSaves=[${heldFreshSaves}] injected=[${injected}] missingReferencedPayloadIds=[${missing}]`
-			);
-
-			ok(
-				tailSkipPattern.test(bLog),
-				`B never skipped a tail re-delivery of record ${HELD_ID}: either A's log carried no inversion or the tail applied it`
-			);
-			ok(
-				heldFreshSaves.length === 1 && injected.length === 0,
-				`record ${HELD_ID} was saved fresh more than once on B (attempts [${heldFreshSaves}], injected faults [${injected}]): ` +
-					'the tail re-delivery minted a new file for a row the walk already copied'
-			);
-			ok(
-				bCount >= aCount && missing.length === 0,
-				`copy did not converge: B records=${bCount}/${aCount}, records not serving their payload: [${missing}]`
-			);
-
+			// past the copy's finalization, so the tail entry lands outside copy mode
 			await delay(FINALIZE_SETTLE_MS);
-			missing = await missingReferencedPayloadIds(B, aCount);
-			ok(missing.length === 0, `records stopped serving their payload after the copy finalized: [${missing}]`);
+			await release();
+			await assertAppendedAfterAnchor(A, LATE_ID);
+			const holePattern = new RegExp(`for record ${LATE_ID} failed below the resume cursor`);
+			await waitForCondition(async () => holePattern.test(await readLog(B)), {
+				timeoutMs: 120000,
+				pollMs: 2000,
+				description: () => `B to report record ${LATE_ID}'s failed save below the resume cursor`,
+			});
+			const injected = (await readdir(ctx.faultDir)).filter((name) => name.startsWith('failed-'));
+			ok(injected.length === 1, `expected exactly the late write's save to fail, got [${injected}]`);
 		});
 	}
 );
