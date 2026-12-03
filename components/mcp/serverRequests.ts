@@ -185,7 +185,6 @@ const FORM_ONLY: Readonly<Record<string, unknown>> = Object.freeze({ form: Objec
 const NONE: Readonly<Record<string, unknown>> = Object.freeze({});
 const GATED_PARAM_FIELDS = ['mode', 'tools', 'toolChoice'];
 
-/** A Proxy trap's throw propagates, so params Harper cannot read are refused, not copied. */
 function gatedFieldsSentAsRead(params: unknown): boolean {
 	if (params === undefined) return true;
 	if (!params || typeof params !== 'object') return false;
