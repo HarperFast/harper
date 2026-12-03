@@ -944,7 +944,6 @@ async function getLastUpdatedRecord(): Promise<{ targetTimestamps: Record<string
 	}
 	const allDb: Record<string, any> = await leaderRequest({ operation: 'describe_all' });
 	for (const db in allDb) {
-		// requestId is part of the describe response so we ignore it
 		if (typeof allDb[db] !== 'object') continue;
 		if (!isReplicatedDatabase(db, shardedReplicates) && !isExplicitDatabaseSubscription(leaderNode?.subscriptions, db))
 			continue;
@@ -972,7 +971,6 @@ function findMostRecentTimestamp(dbObj: Record<string, any>): number {
 	let mostRecent = 0;
 	for (const table in dbObj) {
 		const tableObj = dbObj[table];
-		// requestId is part of the describe response so we ignore it
 		if (typeof tableObj !== 'object' || tableObj == null || !tableReplicates(tableObj)) continue;
 		if (tableObj.last_updated_record > mostRecent) {
 			mostRecent = tableObj.last_updated_record;
@@ -1361,8 +1359,7 @@ async function cloneSchemas(shardedDatabases: readonly string[]): Promise<void> 
 		throw new Error(`Leader returned unexpected describe_all shape (${typeof allDb})`);
 	}
 
-	// `describe_all` returns `{ databaseName: { tableName: { name, schema, attributes, hash_attribute, ... } } }`,
-	// plus a `requestId` sibling we need to skip.
+	// `describe_all` returns `{ databaseName: { tableName: { name, schema, attributes, hash_attribute, ... } } }`.
 	const { createSchema, createTable } = await import('../../dataLayer/schema.js');
 	const { databases } = await import('../../resources/databases.js');
 

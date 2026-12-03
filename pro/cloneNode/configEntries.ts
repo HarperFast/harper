@@ -40,8 +40,7 @@ function overlay(base: unknown, override: unknown): unknown {
 	return merged;
 }
 
-// The leader installed it from its own components directory, a path this node cannot install from. An entry left
-// with no keys is dropped, not written empty.
+// The leader installed it from its own components directory, a path this node cannot install from.
 function withoutLeaderLocalPackage(entry: unknown): unknown {
 	if (
 		!isPlainObject(entry) ||
