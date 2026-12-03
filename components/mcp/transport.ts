@@ -124,9 +124,8 @@ const LAST_EVENT_ID_HEADER = 'last-event-id';
  */
 export async function handleMcpRequest(request: NormRequest): Promise<NormResponse> {
 	try {
-		if (!isOriginAllowed(request)) {
-			return jsonResponse(403, { error: 'origin_not_allowed' });
-		}
+		const originRefused = mcpOriginRefusal(request.profile, request.headers[ORIGIN_HEADER]);
+		if (originRefused) return originRefused;
 		// Component entry loading is asynchronous past the boot awaits, so Resource
 		// classes (and their custom mcpTools/mcpPrompts/mcpResources) can register
 		// after the initial walk with no schema event to trigger a refresh. Rebuild
@@ -174,20 +173,25 @@ export async function handleMcpRequest(request: NormRequest): Promise<NormRespon
  * for operations) — that is what turns on DNS-rebinding protection. The default
  * (CORS off) is appropriate only for localhost-only / non-browser clients.
  */
-function isOriginAllowed(request: NormRequest): boolean {
-	const origin = request.headers[ORIGIN_HEADER];
+function isOriginAllowed(profile: McpProfile, origin: string | undefined): boolean {
 	if (!origin) return true;
 	const corsEnabled =
-		request.profile === 'operations'
-			? env.get(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_CORS)
-			: env.get(CONFIG_PARAMS.HTTP_CORS);
+		profile === 'operations' ? env.get(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_CORS) : env.get(CONFIG_PARAMS.HTTP_CORS);
 	if (!corsEnabled) return true;
 	const list =
-		request.profile === 'operations'
+		profile === 'operations'
 			? env.get(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_CORSACCESSLIST)
 			: env.get(CONFIG_PARAMS.HTTP_CORSACCESSLIST);
 	if (!Array.isArray(list) || list.length === 0) return true;
 	return corsAccessListAllows(list, origin);
+}
+
+/**
+ * The 403 for an Origin `isOriginAllowed` refuses, or `undefined`. Each adapter also asks before authentication
+ * answers, so a refused Origin gets 403, not 401, and learns nothing about its credential (MCP 2025-11-25).
+ */
+export function mcpOriginRefusal(profile: McpProfile, origin: string | undefined): NormResponse | undefined {
+	return isOriginAllowed(profile, origin) ? undefined : jsonResponse(403, { error: 'origin_not_allowed' });
 }
 
 /**
@@ -441,7 +445,8 @@ async function handleGet(request: NormRequest): Promise<NormResponse> {
 			jsonBody: { error: { message: fail.reason } },
 		};
 	}
-	const record = registerSession(sessionId, request.profile, effectiveUser(request));
+	const lastEventId = request.headers[LAST_EVENT_ID_HEADER];
+	const record = registerSession(sessionId, request.profile, effectiveUser(request), lastEventId);
 	if (!(await claimSubscriptionOwner(sessionId, record.streamToken))) {
 		record.queue.emit('close');
 		return (await loadSession(sessionId))
@@ -456,8 +461,7 @@ async function handleGet(request: NormRequest): Promise<NormResponse> {
 	// Resumability (#3.8): on reconnect with Last-Event-ID, replay buffered frames
 	// the client missed (those with a higher id) before live frames flow. Re-sent
 	// raw so their original event ids are preserved. Best-effort + per-worker: the
-	// buffer is empty if this GET landed on a worker without the prior stream.
-	const lastEventId = request.headers[LAST_EVENT_ID_HEADER];
+	// buffer is empty if this GET did not continue the stream the id names.
 	if (lastEventId) {
 		for (const frame of replaySince(record, lastEventId)) record.queue.send(frame);
 	}

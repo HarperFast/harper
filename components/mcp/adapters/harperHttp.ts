@@ -4,14 +4,21 @@
  * Maps Harper's HTTP handler signature `(request, nextHandler) => { status,
  * headers, body }` to/from the transport's normalized Request/Response.
  * Auth runs upstream via `{ after: 'authentication' }` on the registration,
- * so `request.user` is already populated when this handler fires.
+ * so `request.user` is already populated when this handler fires. A refused
+ * credential is deferred to this handler, which checks the Origin first.
  *
  * SSE responses (reserved for #619) are returned as `{ body: iterable,
  * headers: { 'content-type': 'text/event-stream' } }`. Harper's serializer
  * at `server/serverHelpers/contentTypes.ts:128-162` picks the SSE writer
  * automatically and pipes the iterable to the wire.
  */
-import { handleMcpRequest, type McpProfile, type NormRequest, type NormResponse } from '../transport.ts';
+import {
+	handleMcpRequest,
+	mcpOriginRefusal,
+	type McpProfile,
+	type NormRequest,
+	type NormResponse,
+} from '../transport.ts';
 import {
 	credentialRejectionResponse,
 	getDeferredCredentialRejection,
@@ -38,7 +45,7 @@ interface BodyStream {
 	on(event: 'close', listener: () => void): unknown;
 }
 
-interface HarperHttpRequest {
+export interface HarperHttpRequest {
 	method: string;
 	headers: Iterable<[string, string | string[]]> & { get?: (name: string) => string | undefined };
 	body?: BodyStream;
@@ -88,6 +95,12 @@ export function createHarperHttpHandler(
 		// WebSocket upgrades aren't ours — let the next handler take it.
 		if (request.isWebSocket) return nextHandler(request);
 
+		const headers = normalizeHeaders(request.headers);
+		const originRefused = mcpOriginRefusal(profile, headers.origin);
+		if (originRefused) {
+			discardBody(request.body);
+			return toHarperResponse(originRefused);
+		}
 		const settledCredentialRejection = settleDeferredCredentialRejection(request);
 		if (settledCredentialRejection) {
 			discardBody(request.body);
@@ -104,7 +117,6 @@ export function createHarperHttpHandler(
 			return ownAuthenticationChallenge(response);
 		}
 
-		const headers = normalizeHeaders(request.headers);
 		let body: string;
 		try {
 			body = await readBody(request.body, getMaxRequestBodySize(), headers['content-length']);
@@ -136,6 +148,29 @@ export function createHarperHttpHandler(
 
 		const res = await handleMcpRequest(norm);
 		return toHarperResponse(res);
+	};
+}
+
+const MCP_METHODS = new Set(['POST', 'GET', 'DELETE']);
+
+/**
+ * Harper-HTTP middleware answering a refused Origin at an MCP mount served by another handler with 403. The
+ * operations port registers it `before: 'authentication'`: that middleware answers a refused operations
+ * credential with 401 before Fastify's routes, and so before their `onRequest` Origin guard (MCP 2025-11-25).
+ */
+export function createOriginGuardMiddleware(profile: McpProfile, mountPath: string) {
+	return function mcpOriginGuardMiddleware(
+		request: HarperHttpRequest & { pathname?: string },
+		nextHandler: (req: HarperHttpRequest) => unknown
+	): unknown {
+		if (request.pathname === mountPath && MCP_METHODS.has(request.method)) {
+			const refused = mcpOriginRefusal(profile, request.headers.get?.('origin'));
+			if (refused) {
+				discardBody(request.body);
+				return toHarperResponse(refused);
+			}
+		}
+		return nextHandler(request);
 	};
 }
 

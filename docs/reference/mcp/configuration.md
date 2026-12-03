@@ -438,7 +438,7 @@ When `true`, Harper accepts client-issued `DELETE /mcp` requests that explicitly
 The MCP endpoint validates the request `Origin` header to defend against DNS-rebinding attacks (a requirement of the MCP Streamable HTTP transport). Validation reuses each profile's existing CORS configuration rather than introducing a separate MCP setting:
 
 - When CORS is **disabled** — or enabled with a `*` (wildcard) allow-list — any `Origin` is accepted. This is appropriate for localhost-only or non-browser clients, where no DNS-rebinding vector exists.
-- When CORS is **enabled** with an explicit allow-list, a request whose `Origin` is not in the list is rejected with `403 Forbidden`.
+- When CORS is **enabled** with an explicit allow-list, a request whose `Origin` is not in the list is rejected with `403 Forbidden`. The check runs before authentication, so a refused `Origin` gets `403` whether or not it sent a credential, and whether that credential was valid <VersionBadge type="changed" version="v5.5.0" />. Before 5.5, a refused `Origin` got `401` instead when its credential was refused, or when it sent none to an operations mount or an application mount with `authentication.required`.
 - A request with no `Origin` header at all (for example `curl` or server-to-server traffic) is always accepted — DNS rebinding only applies to browser-initiated requests.
 
 **Secure default:** any deployment that exposes the MCP endpoint to browsers beyond loopback should enable CORS with an explicit (non-`*`) allow-list — that is what activates Origin-based DNS-rebinding protection.
