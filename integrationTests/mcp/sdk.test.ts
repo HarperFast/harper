@@ -68,6 +68,10 @@ suite('MCP v1 conformance against @modelcontextprotocol/sdk (operations profile)
 		ok(info?.name, 'serverInfo.name present');
 		const caps = client.getServerCapabilities();
 		ok(caps && typeof caps === 'object', 'server capabilities returned');
+		// The SDK asks for its latest version; Harper supports 2025-11-25 (harper#5188), so the
+		// handshake lands there and the SDK sends it in MCP-Protocol-Version from then on.
+		strictEqual(transport.protocolVersion, '2025-11-25');
+		await client.listTools();
 		await transport.close();
 	});
 
