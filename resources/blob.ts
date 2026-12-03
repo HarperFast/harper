@@ -45,7 +45,7 @@ import {
 	writeFile,
 	type FSWatcher,
 } from 'node:fs';
-import type { Dirent, ReadStream, StatsFs } from 'node:fs';
+import type { ReadStream, StatsFs } from 'node:fs';
 import { createDeflate, createInflate, inflate } from 'node:zlib';
 import { Readable, Transform, pipeline } from 'node:stream';
 import _typestrip_fs_extra from 'fs-extra';
@@ -2907,21 +2907,21 @@ function generateFilePath(storageInfo: StorageInfo) {
 const HEX_DIR_RE = /^[0-9a-f]{1,3}$/i;
 const HEX_FILE_RE = /^[0-9a-f]+$/i;
 
-function isDirectoryEntry(dirPath: string, entry: Dirent): boolean {
-	if (entry.isDirectory()) return true;
-	if (!entry.isSymbolicLink()) return false;
+function isDirectoryPath(entryPath: string): boolean {
 	try {
-		return statSync(join(dirPath, entry.name)).isDirectory();
-	} catch {
-		return false;
+		return statSync(entryPath).isDirectory();
+	} catch (error) {
+		const code = (error as { code?: string })?.code;
+		if (code === 'ENOENT' || code === 'ENOTDIR') return false;
+		throw error;
 	}
 }
 
 function findHighestBlobFileIdAtDepth(dirPath: string, depth: number, prefixId: number): number {
 	const baseId = prefixId * 0x1000;
-	let entries: Dirent[];
+	let entries: string[];
 	try {
-		entries = readdirSync(dirPath, { withFileTypes: true });
+		entries = readdirSync(dirPath);
 	} catch (error) {
 		if ((error as { code?: string })?.code === 'ENOENT') {
 			return depth === 2 ? baseId : baseId * (depth === 0 ? 0x1000000 : 0x1000);
@@ -2930,9 +2930,7 @@ function findHighestBlobFileIdAtDepth(dirPath: string, depth: number, prefixId: 
 	}
 	if (depth === 2) {
 		let highest = 0;
-		for (const entry of entries) {
-			if (isDirectoryEntry(dirPath, entry)) continue;
-			const name = entry.name;
+		for (const name of entries) {
 			if (!HEX_FILE_RE.test(name)) continue;
 			const n =
 				name.length > 3
@@ -2946,22 +2944,22 @@ function findHighestBlobFileIdAtDepth(dirPath: string, depth: number, prefixId: 
 	}
 	let highest = -1;
 	let highestEntries: string[] = [];
-	for (const entry of entries) {
-		const name = entry.name;
-		if (!HEX_DIR_RE.test(name) || !isDirectoryEntry(dirPath, entry)) continue;
+	for (const name of entries) {
+		if (!HEX_DIR_RE.test(name)) continue;
 		const n = parseInt(name, 16);
+		if (n < highest) continue;
+		if (!isDirectoryPath(join(dirPath, name))) continue;
 		if (n > highest) {
 			highest = n;
 			highestEntries = [name];
-		} else if (n === highest) {
+		} else {
 			highestEntries.push(name);
 		}
 	}
 	if (highest === -1) {
 		return depth === 0 ? 0 : baseId * 0x1000;
 	}
-	// Descend using the actual directory name rather than highest.toString(16): getFilePath zero-pads
-	// fixed-width slices (e.g. 000..0ff), so re-formatting drops leading zeros and misses the directory.
+	// getFilePath zero-pads 3-digit slices, so descend by the entry's own name.
 	let bestId = 0;
 	for (const name of highestEntries) {
 		const candidate = findHighestBlobFileIdAtDepth(join(dirPath, name), depth + 1, baseId + highest);
