@@ -146,4 +146,67 @@ describe('<component>_package / <component>_port config params', () => {
 			assert.deepStrictEqual(config.studio, { navigation: [] }, 'the reserved studio section is unchanged');
 		});
 	});
+	describe('createConfigFile root entries', () => {
+		let rootPath;
+		let savedSetConfig;
+		beforeEach(() => {
+			rootPath = fs.mkdtempSync(path.join(os.tmpdir(), 'root-entries-'));
+			savedSetConfig = process.env.HARPER_SET_CONFIG;
+		});
+		afterEach(() => {
+			if (savedSetConfig === undefined) delete process.env.HARPER_SET_CONFIG;
+			else process.env.HARPER_SET_CONFIG = savedSetConfig;
+			fs.rmSync(rootPath, { recursive: true, force: true });
+			initConfig(true);
+		});
+
+		function write(args, rootEntries) {
+			createConfigFile({ rootpath: rootPath, ...args }, true, rootEntries);
+			return YAML.parse(fs.readFileSync(path.join(rootPath, 'harper-config.yaml'), 'utf8'));
+		}
+
+		it('writes each entry verbatim, keeping case and nested keys', () => {
+			const entries = {
+				'deployed-app': {
+					package: 'HarperFast/application-template',
+					install: { command: 'npm ci', timeout: 60000 },
+					urlPath: 'app',
+					isolated: true,
+					credentials: [{ secret: 'GITHUB_TOKEN' }],
+				},
+				'myExporter': { port: 9999, package: 'my-exporter' },
+				'rest': true,
+			};
+
+			const written = write({}, structuredClone(entries));
+
+			for (const [name, entry] of Object.entries(entries)) assert.deepStrictEqual(written[name], entry);
+			assert.strictEqual(written.myexporter, undefined);
+		});
+
+		it('replaces an entry of the same name written from flat params', () => {
+			const written = write(
+				{ my_app_package: 'old', my_app_port: 9000 },
+				{ my_app: { package: 'new', urlPath: 'app' } }
+			);
+
+			assert.deepStrictEqual(written.my_app, { package: 'new', urlPath: 'app' });
+		});
+
+		it('still applies the env config layers over an entry', () => {
+			process.env.HARPER_SET_CONFIG = JSON.stringify({ 'deployed-app': { urlPath: 'from-env' } });
+
+			const written = write({}, { 'deployed-app': { package: 'deployed-app', urlPath: 'from-leader' } });
+
+			assert.deepStrictEqual(written['deployed-app'], { package: 'deployed-app', urlPath: 'from-env' });
+		});
+
+		it('refuses a Harper config section without writing the file', () => {
+			assert.throws(
+				() => write({}, { my_app: { package: 'my-app' }, http: { port: 1 } }),
+				/http is a Harper config section/
+			);
+			assert.strictEqual(fs.existsSync(path.join(rootPath, 'harper-config.yaml')), false);
+		});
+	});
 });

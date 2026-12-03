@@ -525,7 +525,13 @@ function composeInstallConfig(
 		baseConfigPath,
 		defaultedArgKeys,
 		argsAreUserAuthored = true,
-	}: { baseConfigPath?: string; defaultedArgKeys?: Set<string>; argsAreUserAuthored?: boolean } = {}
+		rootEntries = {},
+	}: {
+		baseConfigPath?: string;
+		defaultedArgKeys?: Set<string>;
+		argsAreUserAuthored?: boolean;
+		rootEntries?: Record<string, unknown>;
+	} = {}
 ): StagedInstallConfig {
 	const defaultDoc = parseYamlDoc(defaultConfigFile());
 	flatDefaultConfigObj = flattenConfig(defaultDoc.toJSON());
@@ -600,6 +606,11 @@ function composeInstallConfig(
 	}
 
 	if (schemasArgs) setSchemasConfig(configDoc, schemasArgs);
+	for (const [name, entry] of Object.entries(rootEntries)) {
+		// A section is written only through its registered params, so callers' per-param filtering cannot be bypassed.
+		if (isConfigSectionName(name)) throw new ServerError(`${name} is a Harper config section, not a root entry`);
+		configDoc.set(name, configDoc.createNode(entry));
+	}
 	if (baseConfigPath) {
 		// Originals and $union must see the defaults of sections that install will keep enabled.
 		const introducedRoots = new Set(
@@ -669,11 +680,13 @@ export function writeStagedInstallConfig(
  * Builds the Harper config file using user inputs and default values from defaultConfig.yaml
  * @param args - any args that the user provided
  * @param skipFsValidation - when true, skips filesystem existence checks during config validation.
+ * @param rootEntries - root entries that are not Harper config sections (components, plugin settings), written
+ * verbatim, replacing any entry of the same name; the env config layers still apply over them. A section name throws.
  */
-export function createConfigFile(args, skipFsValidation = false) {
+export function createConfigFile(args, skipFsValidation = false, rootEntries: Record<string, unknown> = {}) {
 	// Callers such as harper-pro's clone pass whole flattened configs, not operator choices, so
 	// HARPER_DEFAULT_CONFIG must keep ownership of the paths it supplies.
-	const staged = composeInstallConfig(args, { argsAreUserAuthored: false });
+	const staged = composeInstallConfig(args, { argsAreUserAuthored: false, rootEntries });
 	writeStagedInstallConfig(staged, undefined, skipFsValidation);
 }
 
@@ -1249,6 +1262,19 @@ function lookupConfigParam(arg: string): string | undefined {
 	if (typeof arg !== 'string') return undefined;
 	const name = arg.toLowerCase();
 	return Object.hasOwn(CONFIG_PARAM_MAP, name) ? CONFIG_PARAM_MAP[name] : undefined;
+}
+
+let configSectionNames: Set<string> | undefined;
+
+/**
+ * Whether a root config key is a Harper config section: the first segment of a registered param. Other root entries
+ * (components, plugin settings, `models`, `studio`) have no registered params, so a flattened copy cannot carry them.
+ */
+export function isConfigSectionName(name: string): boolean {
+	configSectionNames ??= new Set(
+		Object.values(CONFIG_PARAM_MAP).map((param: string) => param.split('_')[0].toLowerCase())
+	);
+	return configSectionNames.has(name.toLowerCase());
 }
 
 const COMPONENT_PARAM_SUFFIXES = ['_package', '_port'];
