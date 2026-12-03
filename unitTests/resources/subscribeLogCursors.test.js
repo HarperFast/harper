@@ -165,7 +165,19 @@ describe('Subscription positions per transaction log (harper#3790)', function ()
 			for (const position of [at(3, 400, 1700000000000.5), LOG_START])
 				assert.deepStrictEqual(loadPosition(JSON.parse(JSON.stringify(savePosition(position)))), position);
 			// a place with no transaction named cannot be checked, so it is not a position
-			for (const saved of [[3, 400], [3, 400, 0], [3, 400, 'x'], [-1, 0, 5], [1.5, 0, 5], [0, 0, 5], 'x', undefined])
+			for (const saved of [
+				[3, 400],
+				[3, 400, 0],
+				[3, 400, 'x'],
+				[3, 400, Infinity],
+				[-1, 0, 5],
+				[1.5, 0, 5],
+				[0, 0, 5],
+				[0, 0, -1],
+				[0, 5, 0],
+				'x',
+				undefined,
+			])
 				assert.strictEqual(loadPosition(saved), undefined, JSON.stringify(saved));
 		});
 
@@ -314,6 +326,17 @@ describe('Subscription positions per transaction log (harper#3790)', function ()
 				timestamp: 5,
 			});
 			assert.strictEqual(pulled, 2, 'and nothing past the place it stands at');
+			const many = [
+				[9, false, 50],
+				[9, false, 90],
+				[9, true, 130],
+			];
+			pulled = 0;
+			assert.strictEqual(before('g', { 1: two, 2: many }, { sequence: 2, offset: 13 }).timestamp, 6);
+			assert.strictEqual(pulled, 4, 'the file before, and one entry to see it has ended');
+			pulled = 0;
+			assert.deepStrictEqual(before('h', { 1: many }, { sequence: 1, offset: 13 }), LOG_START);
+			assert.strictEqual(pulled, 0, 'nothing when it stands where the file starts');
 			assert.deepStrictEqual(
 				before('c', { 2: [] }, { sequence: 2, offset: 13 }),
 				LOG_START,

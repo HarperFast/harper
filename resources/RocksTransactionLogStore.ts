@@ -1022,11 +1022,17 @@ export class RocksTransactionLogStore extends EventEmitter {
 			const reader: TrackedIterator['source'] = log.query({ startPosition: { sequence, offset } } as any) as any;
 			try {
 				const from = reader.position;
+				// nothing is read from `end` on: what follows can be a transaction of any size
+				if (from.sequence === end.sequence && from.offset >= end.offset) return from;
 				let start = from;
 				for (;;) {
 					const { value: entry, done } = reader.next();
 					if (done) break;
-					if (!entry.endTxn) continue;
+					if (!entry.endTxn) {
+						// the read of the file before runs into the file `end` is in, at or past `end`
+						if (sequence !== end.sequence && reader.position.sequence !== sequence) break;
+						continue;
+					}
 					const after = reader.position;
 					if (after.sequence > end.sequence || (after.sequence === end.sequence && after.offset > end.offset)) break;
 					found = { sequence: start.sequence, offset: start.offset, timestamp: entry.timestamp };

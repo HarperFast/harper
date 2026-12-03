@@ -2398,7 +2398,7 @@ function resumableCursors(
 	auditStore: any
 ): { takenThrough: number; logs: Map<string, LogCursor | undefined>; sentThrough: Map<string, any> } | undefined {
 	const saved = request[LOG_CURSORS];
-	if (!(saved?.logs instanceof Map) || typeof saved.takenThrough !== 'number') return;
+	if (!(saved?.logs instanceof Map) || !Number.isFinite(saved.takenThrough)) return;
 	auditStore.loadLogs?.();
 	if (!saved.logs.has('local') || !auditStore.logByName) return;
 	const here = { node: getThisNodeName(), generation: getDatabaseGeneration(auditStore)?.id };
