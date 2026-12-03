@@ -1317,6 +1317,7 @@ function configParamPath(configParam: string, configDoc: _YAML.Document, args: o
 			const component = segments.slice(0, length).join('_');
 			if (
 				!isReservedComponentName(component) &&
+				!isHarperConfigRoot(component) &&
 				(configDoc.hasIn([component, 'package']) ||
 					Object.hasOwn(args, `${component}_package`) ||
 					Object.hasOwn(args, `${component}_port`))

@@ -417,6 +417,7 @@ suite('Clone Node', (ctx) => {
 		const [leaderConfig, cloneConfig] = await Promise.all(
 			ctx.nodes.slice(0, 2).map((node) => sendOperation(node, { operation: 'get_configuration' }))
 		);
+		equal(leaderConfig[CONFIG_APP]?.urlPath, 'config-app', "the leader's entry should keep its urlPath");
 		deepEqual(cloneConfig[CONFIG_APP], leaderConfig[CONFIG_APP], "the clone's entry should equal the leader's");
 
 		await assertNodeModulesOnlyApplicationsServe(ctx.nodes[1]);
