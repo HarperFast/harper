@@ -19,6 +19,7 @@ import { DeployRenderer } from './deployRenderer.ts';
 import { awaitRollout, summarizeRollout, type RolloutOutcome } from './deployRollout.ts';
 import { declaredDeploySource } from './deploySource.ts';
 import { PRODUCT_NAME } from '../utility/packageUtils.js';
+import { basename, resolve as resolvePath } from 'node:path';
 import { getHdbPid } from '../utility/processManagement/processManagement.ts';
 import { initConfig, getConfigPath } from '../config/configUtils.ts';
 // The `deploy setup` seal and this by-reference flag both name the same hdb_secret row, and the
@@ -89,8 +90,9 @@ function transportContext(req: any): any {
 
 // Values that are opaque strings, never JSON. buildRequest otherwise JSON-parses every value, which
 // silently rewrites a git ref that happens to look numeric: `ref=1.0` becomes the number 1 (and then
-// the string "1"), so a tag named "1.0" would be resolved as "1". Refs can't be anything but strings.
-const RAW_STRING_FIELDS = new Set(['ref']);
+// the string "1"), so a tag named "1.0" would be resolved as "1". Refs can't be anything but strings,
+// and neither can paths: `file=1e3` names the file 1e3, not 1000.
+const RAW_STRING_FIELDS = new Set(['ref', 'file', 'out']);
 
 // Streaming (multipart upload + SSE progress) deploy was introduced in 5.1.0. A CLI at >=
 // 5.1 talking to a server < 5.1 must not use it: the older server has no multipart body
@@ -147,6 +149,20 @@ function versionSupportsStreamingDeploy(version: unknown): boolean {
 }
 
 /**
+ * A server that predates archive restore refuses `restore_backup_archive`: 5.1 to 5.4 have no such operation,
+ * and earlier releases no multipart parser. Either way it restored nothing.
+ */
+function refusedAsOlderServer(statusCode: number, responseData: any): boolean {
+	if (statusCode === 415) return true;
+	const reason = responseData?.error ?? responseData?.message;
+	return (
+		statusCode === 400 &&
+		typeof reason === 'string' &&
+		reason.includes(`Operation '${terms.OPERATIONS_ENUM.RESTORE_BACKUP_ARCHIVE}' not found`)
+	);
+}
+
+/**
  * Probes a remote target's Harper version via `registration_info` (a lightweight, long-lived
  * operation present on both < 5.1 and >= 5.1 servers that returns `{ version }`) to decide
  * whether the streaming deploy protocol is supported. Any probe failure — non-200, missing
@@ -167,6 +183,16 @@ async function targetSupportsStreamingDeploy(options: any): Promise<boolean> {
 		return versionSupportsStreamingDeploy(version);
 	} catch {
 		return true;
+	}
+}
+
+// Opened only when the body reaches the file part, so an open failure is read by the upload rather than
+// emitted with no listener; reported as the archive's, not as a connection failure (see the catch below).
+async function* readUploadFile(path: string): AsyncGenerator<Buffer> {
+	try {
+		for await (const chunk of fs.createReadStream(path)) yield chunk as Buffer;
+	} catch (err: any) {
+		throw new Error(`Cannot read the archive '${path}': ${err?.code ?? err?.message}`, { cause: err });
 	}
 }
 
@@ -580,6 +606,22 @@ export function prepareDeployByRef(req: any): void {
 }
 
 const PREPARE_OPERATION: any = {
+	restore_backup: async (req) => {
+		if (req.file === undefined) return;
+		const archivePath = resolvePath(req.file);
+		let stats: fs.Stats;
+		try {
+			stats = await fs.promises.stat(archivePath);
+		} catch (error: any) {
+			throw new Error(`Cannot read the archive '${archivePath}': ${error?.code ?? error?.message}`);
+		}
+		if (!stats.isFile()) throw new Error(`'${archivePath}' is not a file`);
+		delete req.file;
+		req._uploadFile = archivePath;
+		req._uploadSize = stats.size;
+		// a node that predates archive restore refuses this operation; restore_backup there would restore its latest managed backup
+		req.operation = terms.OPERATIONS_ENUM.RESTORE_BACKUP_ARCHIVE;
+	},
 	deploy_component: async (req) => {
 		// Consumed here: they say how long this command follows a rolling deploy, which is no business of the server's.
 		req._wait = req.wait;
@@ -999,7 +1041,18 @@ async function cliOperations(req: any, skipResponseLog = false, { exit = true }:
 		// below share the same instance.
 		const renderer = req._multipart ? new DeployRenderer({ uploadTotal: req._uploadSizeEstimate ?? 0 }) : null;
 		let body;
-		if (req._multipart) {
+		if (req._uploadFile) {
+			const multipart = buildMultipartBody(operationFields(req), {
+				name: 'payload',
+				filename: basename(req._uploadFile),
+				contentType: 'application/octet-stream',
+				stream: Readable.from(readUploadFile(req._uploadFile)),
+				size: req._uploadSize,
+			});
+			options.headers['Content-Type'] = multipart.contentType;
+			options.headers['Content-Length'] = multipart.contentLength;
+			body = multipart.stream;
+		} else if (req._multipart) {
 			// Create the package stream here — after the renderer exists — so we can pass
 			// renderer.countUploadBytes as the onBytes callback. Both progress and total are
 			// uncompressed bytes, so the bar tracks accurately to 100% without premature snapping.
@@ -1135,6 +1188,12 @@ async function cliOperations(req: any, skipResponseLog = false, { exit = true }:
 			responseLog = YAML.stringify(responseData).trim();
 		}
 
+		if (failedStatus && req._uploadFile && refusedAsOlderServer(statusCode, responseData)) {
+			console.error(
+				`error: The target Harper predates archive restore and refused the upload (status ${statusCode}); it restored nothing. Upgrade it, or stop it and restore offline with this CLI.`
+			);
+			process.exit(1);
+		}
 		if (failedStatus) {
 			const errorPrefix = responseLog.startsWith('error:') ? '' : 'error: ';
 			fail(`${errorPrefix}${responseLog}`);

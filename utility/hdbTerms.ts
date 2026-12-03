@@ -369,6 +369,8 @@ export const OPERATIONS_ENUM = {
 	DELETE_BACKUP: 'delete_backup',
 	PURGE_BACKUPS: 'purge_backups',
 	RESTORE_BACKUP: 'restore_backup',
+	// the upload of an archive: a server that predates it refuses it, where restore_backup would ignore the archive
+	RESTORE_BACKUP_ARCHIVE: 'restore_backup_archive',
 	CLEANUP_ORPHAN_BLOBS: 'cleanup_orphan_blobs',
 	GET_ANALYTICS: 'get_analytics',
 	LIST_METRICS: 'list_metrics',
