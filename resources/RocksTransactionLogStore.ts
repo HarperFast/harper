@@ -1030,6 +1030,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 					const after = reader.position;
 					if (after.sequence > end.sequence || (after.sequence === end.sequence && after.offset > end.offset)) break;
 					found = { sequence: start.sequence, offset: start.offset, timestamp: entry.timestamp };
+					if (after.sequence === end.sequence && after.offset === end.offset) break;
 					start = after;
 				}
 				return from;

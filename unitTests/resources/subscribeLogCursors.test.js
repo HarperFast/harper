@@ -271,6 +271,7 @@ describe('Subscription positions per transaction log (harper#3790)', function ()
 		it('looks in the file before when the one it stands in holds nothing before that place', async () => {
 			const { store } = await peerLog([10]);
 			// files by sequence, each a list of [timestamp, endTxn, offset after the entry]; a missing one is purged
+			let pulled = 0;
 			const fileLog = (name, files) => ({
 				name,
 				query({ startPosition: { sequence, offset } }) {
@@ -287,6 +288,7 @@ describe('Subscription positions per transaction log (harper#3790)', function ()
 							if (!files[sequence]) throw new TransactionLogGapError(sequence, sequence + 1, 1);
 							const entry = entries.shift();
 							if (!entry) return { done: true, value: undefined };
+							pulled++;
 							position = { sequence: entry.file, offset: entry.after };
 							return { done: false, value: entry };
 						},
@@ -305,11 +307,13 @@ describe('Subscription positions per transaction log (harper#3790)', function ()
 				offset: 100,
 				timestamp: 6,
 			});
+			pulled = 0;
 			assert.deepStrictEqual(before('b', { 1: two }, { sequence: 1, offset: 100 }), {
 				sequence: 1,
 				offset: 13,
 				timestamp: 5,
 			});
+			assert.strictEqual(pulled, 2, 'and nothing past the place it stands at');
 			assert.deepStrictEqual(
 				before('c', { 2: [] }, { sequence: 2, offset: 13 }),
 				LOG_START,
@@ -807,7 +811,11 @@ describe('Subscription positions per transaction log (harper#3790)', function ()
 			await applyFromOrigin(T, peer, base + 20, 'k20');
 			const withoutLocal = new Map([[peerName, logs.get(peerName)]]);
 			const malformed = new Map([...logs, [peerName, { cursor: base, readThrough: base }]]);
-			for (const unusable of [withoutLocal, malformed]) {
+			const { sequence, offset } = logs.get(peerName).cursor;
+			// a place with no transaction named, as nothing a save writes
+			const unnamed = { sequence, offset, timestamp: 0 };
+			const unchecked = new Map([...logs, [peerName, { cursor: unnamed, readThrough: unnamed }]]);
+			for (const unusable of [withoutLocal, malformed, unchecked]) {
 				const { values } = await replayed(T, resume, { takenThrough: position, logs: unusable });
 				assert.deepStrictEqual(values, ['live'], 'a resume by key: nothing below the start');
 			}
