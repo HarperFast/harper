@@ -860,12 +860,11 @@ differ while the code matches. This prevents nothing, and a restart can still re
 
 ## A dangling symlink silently truncates the deploy tarball (`components/packageComponent.ts`)
 
-With `dereference: true`, tar-fs `stat`s every walked entry, and its `statAll` loop treats an `ENOENT` from a
-walk-discovered entry as end-of-stream: `pack.finalize()` silently drops everything still queued, and the deploy
-reported success. `scanPackageDirectory()` pre-walks the tree for dangling symlinks, recursing through valid symlinked
-directories as tar-fs does, and `tar.pack({ ignore })` checks that set with `Set.has()`, since tar-fs calls `ignore`
-synchronously on a path that also runs on the server's event loop. Circular directory symlinks stay unguarded, as in
-tar-fs itself.
+With `dereference: true`, tar-fs `stat`s every walked entry, and its `statAll` loop takes an `ENOENT` as end-of-stream:
+`pack.finalize()` drops everything still queued, and the deploy reports success. `scanPackageDirectory()` pre-walks for
+dangling symlinks, through symlinked directories as tar-fs does, and `ignore` checks that set with `Set.has()`, since
+tar-fs calls it synchronously, on the server's event loop too. Its one `stat`, of a `.env.local`-like name the scan
+missed, needs `skip_local_env`, which only the CLI sets. Circular directory symlinks stay unguarded, as in tar-fs.
 
 **A deploy warns when an entry point its config declares did not arrive** (`components/declaredEntryPoints.ts`, #1719).
 Before the swap (`validateCandidate`), it names each `jsResource`/`graphqlSchema` `files` pattern in the component's
