@@ -115,6 +115,7 @@ class ThreadRegistry {
 	readonly rootStore: RocksDatabase;
 	private slot = -1;
 	private readonly heap: Reservation[] = [];
+	private readonly reservationsByLogKey = new Map<number, Reservation>();
 	private outstanding = 0;
 	private retired = false;
 	private released = 0;
@@ -288,6 +289,7 @@ class ThreadRegistry {
 			const reservation: Reservation = { registry: this, key, released: false, aroundCallerValue: explicit != null };
 			(handle as any)[RESERVATION] = reservation;
 			this.pushHeap(reservation);
+			this.reservationsByLogKey.set(key, reservation);
 			this.outstanding++;
 			return key;
 		} finally {
@@ -298,6 +300,8 @@ class ThreadRegistry {
 	release(reservation: Reservation): void {
 		if (reservation.released) return;
 		reservation.released = true;
+		const key = reservation.logKey ?? reservation.key;
+		if (this.reservationsByLogKey.get(key) === reservation) this.reservationsByLogKey.delete(key);
 		this.outstanding--;
 		this.released++;
 		if (this.outstanding === 0) {
@@ -326,6 +330,17 @@ class ThreadRegistry {
 
 	lowestOutstanding(): number {
 		return this.minKey();
+	}
+
+	hasReservation(key: number): boolean {
+		return this.reservationsByLogKey.has(key);
+	}
+
+	rekey(reservation: Reservation, key: number): void {
+		const previous = reservation.logKey ?? reservation.key;
+		if (this.reservationsByLogKey.get(previous) === reservation) this.reservationsByLogKey.delete(previous);
+		reservation.logKey = key;
+		this.reservationsByLogKey.set(key, reservation);
 	}
 
 	/**
@@ -385,6 +400,15 @@ export function reserveLocalKey(rootStore: RocksDatabase, handle: RocksTransacti
 	if (existing) return existing.logKey ?? existing.key;
 	if (explicit !== undefined) assertValidTimestamp(explicit);
 	return registryFor(rootStore).reserve(handle, explicit);
+}
+
+/**
+ * Whether this thread still has a commit reserved at `key`. A replay can see its transaction-log entry after the
+ * native commit lands but before the commit promise releases this reservation and runs its `aftercommit` hook.
+ */
+export function isThreadKeyReserved(rootStore: RocksDatabase, key: number): boolean {
+	if (rootStore.status === 'closed') return false;
+	return registryFor(rootStore).hasReservation(key);
 }
 
 export class LocalWritesFencedError extends ServerError {
@@ -510,7 +534,7 @@ export function rekeyLocalRetry(handle: RocksTransaction): number | undefined {
 	} catch {
 		return undefined;
 	}
-	reservation.logKey = key;
+	reservation.registry.rekey(reservation, key);
 	return key;
 }
 

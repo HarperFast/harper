@@ -8,6 +8,7 @@ const { waitFor } = require('../waitFor.js');
 const { table } = require('#src/resources/databases');
 const { transaction } = require('#src/resources/transaction');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
+const { Transaction } = require('../rocksdbBindings.mts').rocksdbBindings();
 const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 
 function stageHeldTransaction(write) {
@@ -157,6 +158,58 @@ describe('same-thread startTime replay handoff', () => {
 		} finally {
 			collection?.end();
 			leaf.end();
+		}
+	});
+
+	it('does not redeliver an in-flight commit already included in replay', async function () {
+		if (isLMDB) this.skip(); // LMDB does not keep a RocksDB reservation through aftercommit.
+		const T = table({
+			table: `SubReplaySameThreadInFlight${++tableSequence}`,
+			database: 'test',
+			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'name' }],
+			audit: true,
+		});
+		const events = [];
+		const originalCommit = Transaction.prototype.commit;
+		let delayNextCommit = true;
+		let releaseCommit;
+		Transaction.prototype.commit = function (...args) {
+			const committed = originalCommit.apply(this, args);
+			if (!delayNextCommit) return committed;
+			delayNextCommit = false;
+			return committed.then(
+				() =>
+					new Promise((resolve) => {
+						releaseCommit = resolve;
+					})
+			);
+		};
+		let pendingWrite;
+		let subscription;
+		try {
+			pendingWrite = T.put('pending', { name: 'pending' });
+			await waitFor(() => releaseCommit, { timeout: 5000 });
+			subscription = await T.subscribe({
+				startTime: Date.now() - 10_000,
+				isCollection: true,
+				crossThreads: false,
+				listener: (event) => events.push(event),
+			});
+			await waitFor(() => events.some((event) => event.id === 'pending'), { timeout: 5000 });
+			releaseCommit();
+			await pendingWrite;
+			await T.put('sentinel', { name: 'sentinel' });
+			await waitFor(() => events.some((event) => event.id === 'sentinel'), { timeout: 5000 });
+			assert.equal(
+				events.filter((event) => event.id === 'pending').length,
+				1,
+				`in-flight replay was delivered more than once: ${JSON.stringify(events.map((event) => event.id))}`
+			);
+		} finally {
+			releaseCommit?.();
+			await pendingWrite?.catch(() => {});
+			Transaction.prototype.commit = originalCommit;
+			subscription?.end();
 		}
 	});
 

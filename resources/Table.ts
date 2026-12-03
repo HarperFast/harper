@@ -96,6 +96,7 @@ import {
 import { readOnlyModeError } from './readOnlyMode.ts';
 import {
 	freshLocalKey,
+	isThreadKeyReserved,
 	releaseLocalKey,
 	reserveLocalKey,
 	reservedAroundCallerValue,
@@ -2018,9 +2019,9 @@ type SubscriberState = {
 	 * listener avoids duplicate delivery.
 	 */
 	dropDuringReplay: boolean;
-	/** Same-thread RocksDB collection replay entries that commit dispatch will also visit. */
+	/** Same-thread RocksDB replay entries that the current or a pending aftercommit dispatch will also visit. */
 	sameThreadReplayDispatchKey?: number;
-	replayedSameThreadDispatchEvents?: Map<string, number>;
+	replayedSameThreadEvents?: Map<string, number>;
 	/** Coalescing guards for the reload re-snapshot (harper-pro#495), driven from the listener. */
 	reloadResnapshotRunning: boolean;
 	reloadResnapshotPending: boolean;
@@ -10428,12 +10429,7 @@ export function makeTable(options): TableResourceClass {
 				subscriptionEnvs.dispatching === true
 					? subscriptionEnvs.lastTxnTime
 					: undefined;
-			state.replayedSameThreadDispatchEvents = new Map<string, number>();
-			if (state.sameThreadReplayDispatchKey !== undefined) {
-				// Same-thread aftercommit delivery is synchronous. Once this stack finishes, every event from this
-				// dispatch has either reached the new subscription or was passed while its replay was still active.
-				setImmediate(() => state.replayedSameThreadDispatchEvents?.clear());
-			}
+			state.replayedSameThreadEvents = new Map<string, number>();
 			if (plan) subscription.ungated = true;
 			// Every delivery (live, replay, history, current record, reload re-snapshot) passes send; a path that
 			// bypassed it would deliver attributes the role cannot read. Installed before the progress hooks, which
@@ -10715,11 +10711,13 @@ export function makeTable(options): TableResourceClass {
 									);
 									if (event) {
 										if (
-											state.sameThreadReplayDispatchKey !== undefined &&
-											auditRecord.txnLogKey === state.sameThreadReplayDispatchKey
+											state.sameThreadReplayDispatchKey === auditRecord.txnLogKey ||
+											(isRocksDB &&
+												subscription.subscriptions?.tables?.envs?.sameThread === true &&
+												isThreadKeyReserved(auditStore.rootStore, auditRecord.txnLogKey))
 										) {
 											const identity = auditEventIdentity(id, auditRecord, auditRecord.txnLogKey);
-											const replayed = state.replayedSameThreadDispatchEvents;
+											const replayed = state.replayedSameThreadEvents;
 											if (replayed) replayed.set(identity, (replayed.get(identity) ?? 0) + 1);
 										}
 										if (state.reportingProgress) event[ORIGIN_ID] = auditRecord.nodeId ?? 0;
@@ -12919,16 +12917,16 @@ export function makeTable(options): TableResourceClass {
 	 */
 	function subscriptionListener(this: any, id: Id, auditRecord?: any, txnLogKey?: any, beginTxn?: any) {
 		const state: SubscriberState = this.state;
-		if (state.dropDuringReplay) return;
-		if (state.sameThreadReplayDispatchKey !== undefined && txnLogKey === state.sameThreadReplayDispatchKey) {
+		if (txnLogKey !== undefined) {
 			const identity = auditEventIdentity(id, auditRecord, txnLogKey);
-			const count = state.replayedSameThreadDispatchEvents?.get(identity) ?? 0;
+			const count = state.replayedSameThreadEvents?.get(identity) ?? 0;
 			if (count > 0) {
-				if (count === 1) state.replayedSameThreadDispatchEvents?.delete(identity);
-				else state.replayedSameThreadDispatchEvents?.set(identity, count - 1);
+				if (count === 1) state.replayedSameThreadEvents?.delete(identity);
+				else state.replayedSameThreadEvents?.set(identity, count - 1);
 				return;
 			}
 		}
+		if (state.dropDuringReplay) return;
 		try {
 			if (isLockControlType(auditRecord.type)) return;
 			if (auditRecord.type === 'reload' && !state.rawEvents && databaseName !== 'system') {

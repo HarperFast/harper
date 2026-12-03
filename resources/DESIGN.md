@@ -241,6 +241,8 @@ A bare `<table>/` row may lack `name` and `isPrimaryKey` (#3225), so use `isPrim
 
 `eventFromAudit` delivers only at the current primary version unless `includeSuperseded`; `currentEntryForAudit` relies on `readAuditEntry` decoding a fresh object per entry (`subscriptionEntryRead.test.js`, `subscriptionLatePatch.test.js`). **Timestamps are no delivery boundary**: commits finish in any order, so the snapshot never advances `startTime`, save an `includeSuperseded` one without progress (`subscriptionLateCommit.test.js`). A `reload` marker closes position-keeping subscribers (410; `reloadMarker.test.js`).
 
+Same-thread RocksDB collection replay keeps per-entry counts for replayed transactions while their local key reservations are active, then consumes them as `aftercommit` dispatch arrives. Identity must retain multiplicity because one transaction can write the same id repeatedly; LMDB continues to hand off by its per-entry key (`subscriptionReplaySameThreadLateCommit.test.js`).
+
 ## Audit-store `'committed'` notification batching (`transactionBroadcast.ts`)
 
 **Registration is the delivery boundary**, except a backlog over one batch, a subscribe inside a dispatch, or an entry behind an uncommitted transaction (#2928; `subscriptionRegistrationBoundary.test.js`). Passes never share an iterator and skip a closing store. **The ancestor key walk must strictly shrink** (#2687; `transactionBroadcastKeyWalk.test.js`). **Ending a subscription never reshapes an array a loop walks** (`transactionBroadcastEndDuringDelivery.test.js`).
