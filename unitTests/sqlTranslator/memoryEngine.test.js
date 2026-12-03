@@ -294,5 +294,37 @@ describe('in-memory SQL engine', function () {
 		it('refuses to evaluate JavaScript', function () {
 			assert.throws(() => query('SELECT ``1 + 1`` AS v'), /JavaScript expressions are not supported/);
 		});
+
+		// Expected values from AlaSQL 4.22 with its statement cache off, as Harper ran it.
+		it('matches a literal IN list, which a NULL in it leaves unknown for every row', function () {
+			const rows = [[1], [2], [3], [null], [undefined], [NaN], ['1']];
+			const where = (condition) => values(`SELECT [0] AS [v] FROM ? AS t WHERE ${condition}`, rows);
+			assert.deepStrictEqual(where('[0] IN (1, 3)'), [1, 3]);
+			assert.deepStrictEqual(where('[0] NOT IN (1, 3)'), [2, '1']);
+			assert.deepStrictEqual(where('[0] IN (1, NULL)'), []);
+			assert.deepStrictEqual(where('[0] NOT IN (1, NULL)'), []);
+			assert.deepStrictEqual(where('NOT ([0] IN (1, NULL))'), [1, 2, 3, null, undefined, NaN, '1']);
+			assert.deepStrictEqual(where('NOT ([0] IN (1, 3))'), [2, null, undefined, NaN, '1']);
+			assert.deepStrictEqual(
+				query('SELECT [0] AS [v], [0] IN (1, 3) AS [i], [0] NOT IN (1, NULL) AS [n] FROM ? AS t', [[[1], [2], [null]]]),
+				[
+					{ v: 1, i: true, n: undefined },
+					{ v: 2, i: false, n: undefined },
+					{ v: null, i: undefined, n: undefined },
+				]
+			);
+		});
+
+		it('projects plain columns in SELECT order, a repeated name keeping its position and its last value', function () {
+			const rows = query('SELECT [b] AS [x], [a] AS [y], [a] AS [x], [zz] AS [z] FROM ? AS t', [
+				[{ a: 1, b: 2, c: 'x' }, { a: null }, {}],
+			]);
+			assert.deepStrictEqual(rows, [
+				{ x: 1, y: 1, z: undefined },
+				{ x: null, y: null, z: undefined },
+				{ x: undefined, y: undefined, z: undefined },
+			]);
+			for (const row of rows) assert.deepStrictEqual(Object.keys(row), ['x', 'y', 'z']);
+		});
 	});
 });

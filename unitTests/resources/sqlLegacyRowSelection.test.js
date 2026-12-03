@@ -224,5 +224,17 @@ describe('legacy SQL row selection for deep and IS NOT NULL predicates', functio
 			assert.deepStrictEqual(Object.keys(notes).length, ROWS);
 			assert.ok(Object.values(notes).every((note) => note === 'seed'));
 		});
+
+		it('reports a call to a removed AlaSQL function as a 400 that names it', async () => {
+			for (const [text, name] of [
+				['SELECT __ala__() AS v', '__ala__'],
+				[`SELECT id, OBJECT_ID(name) AS o FROM ${TABLE} WHERE id = 7`, 'OBJECT_ID'],
+			]) {
+				await assert.rejects(
+					sql('legacy', text),
+					(error) => error.statusCode === 400 && error.message === `The SQL function ${name}() is no longer supported`
+				);
+			}
+		});
 	});
 });
