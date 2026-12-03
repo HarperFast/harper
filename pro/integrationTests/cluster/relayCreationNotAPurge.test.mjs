@@ -45,8 +45,7 @@ async function readResumeCursor(node, peer, signal) {
 		},
 		signal,
 	});
-	if (!response.ok) throw new Error(`ResumeCursor on ${node.hostname}: ${response.status} ${await response.text()}`);
-	return response.json();
+	return response.ok ? response.json() : { status: response.status, body: await response.text() };
 }
 
 function chain(ctx, auditRetention, env) {
@@ -144,7 +143,7 @@ function chain(ctx, auditRetention, env) {
 		return { cursorForA, startForB };
 	}
 
-	// C's rows are readable before C stores the cursor that delivered them, and a stop in between restarts it into a copy
+	// C's rows are readable before C stores the cursor that delivered them; a stop in between can restart it into a copy
 	async function followerCursorStored(minSeqId) {
 		const { A, B, C } = nodes;
 		let last;

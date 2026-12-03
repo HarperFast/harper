@@ -8,7 +8,8 @@ export class ResumeCursor extends Resource {
 		const table = databases.data?.[target.get('table')];
 		if (!table) return { tablePresent: false };
 		// the node id mapping, not the transaction logs: an origin whose rows arrived only by copy has an id but no log
-		const mapping = table.auditStore.rootStore.getSync(Symbol.for('remote-ids'));
+		const stored = table.auditStore.getBinary(Symbol.for('remote-ids'));
+		const mapping = stored && table.dbisDB.encoder.decode(stored);
 		const nameToId = new Map(entriesOf(field(mapping, 'remoteNameToId')));
 		const names = new Map([...nameToId].map(([name, id]) => [id, name]));
 		const peerId = nameToId.get(target.get('peer'));
