@@ -210,12 +210,37 @@ describe('mcp/serverRequests', () => {
 			});
 		});
 
-		it('rejects params that cannot be sent as JSON, leaving nothing pending', async () => {
+		it('reads only the plain own fields of an object literal, without copying it', async () => {
+			const params = Object.assign(Object.create(null), { message: 'x' });
+			assert.equal((await attempt('elicitation/create', params, { elicitation: {} })).delivered, params);
+			const hidden = { message: 'x' };
+			Object.defineProperty(hidden, 'mode', { value: 'url', enumerable: false });
+			assert.equal(
+				(await attempt('elicitation/create', hidden, { elicitation: { url: {} } })).message,
+				"client did not declare elicitation mode 'form'"
+			);
+			Object.defineProperty(Object.prototype, 'mode', { value: 'url', configurable: true });
+			try {
+				assert.equal(
+					(await attempt('elicitation/create', { message: 'x' }, { elicitation: { url: {} } })).code,
+					-32602
+				);
+			} finally {
+				delete Object.prototype.mode;
+			}
+		});
+
+		it('rejects params it must copy that cannot be sent as JSON, leaving nothing pending', async () => {
+			class Prompt {
+				constructor() {
+					this.size = 1n;
+				}
+			}
 			await assert.rejects(
 				sendServerRequest({
 					sessionId: 's1',
 					method: 'elicitation/create',
-					params: { message: 'x', size: 1n },
+					params: new Prompt(),
 					clientCapabilities: { elicitation: {} },
 					deliver: () => assert.fail('delivered'),
 				}),

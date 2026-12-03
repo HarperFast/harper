@@ -122,11 +122,8 @@ export async function handleInitialize(
 }
 
 /**
- * Keep only presence of the capabilities Harper gates on, and of the sub-capabilities it gates on within them
- * (`elicitation.form`/`url`, `sampling.tools`), so the persisted session row's size does not depend on what an
- * (often anonymous) client sends. A capability that is not an object is not declared. An empty `elicitation` is
- * form mode (MCP 2025-11-25) and is kept as `{ form: {} }`; a non-empty one that names no mode Harper knows allows
- * no elicitation, so it is not kept.
+ * Presence only, so the persisted session row's size does not depend on what an (often anonymous) client sends.
+ * MCP 2025-11-25: an empty `elicitation` is form mode only.
  */
 export function pickClientCapabilities(capabilities: unknown): Record<string, unknown> | undefined {
 	if (!isRecord(capabilities)) return undefined;

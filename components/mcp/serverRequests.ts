@@ -38,7 +38,6 @@ const METHOD_CAPABILITY: Record<string, string> = {
 };
 /** The only client capabilities Harper reads, and only for presence. */
 export const GATED_CLIENT_CAPABILITIES: readonly string[] = Object.values(METHOD_CAPABILITY);
-/** The sub-capabilities Harper reads, and only for presence. */
 export const GATED_CLIENT_SUBCAPABILITIES: Readonly<Record<string, readonly string[]>> = {
 	elicitation: ['form', 'url'],
 	sampling: ['tools'],
@@ -131,20 +130,16 @@ export function sendServerRequest(args: {
 		err.code = -32601;
 		return Promise.reject(err);
 	}
-	if (pending.size >= MAX_PENDING) {
-		return Promise.reject(new Error('too many in-flight server→client requests'));
-	}
-	if (countSessionPending(sessionId) >= MAX_PENDING_PER_SESSION) {
-		return Promise.reject(new Error('too many in-flight server→client requests for this session'));
-	}
 	let wireParams = params;
 	if (method === 'elicitation/create' || method === 'sampling/createMessage') {
-		// Gate on what the client will receive: JSON drops inherited and non-enumerable fields and applies `toJSON`,
-		// called with the key the SSE frame gives it.
-		try {
-			wireParams = JSON.parse(JSON.stringify({ params })).params;
-		} catch (cause) {
-			return Promise.reject(new Error(`'${method}' params cannot be sent as JSON`, { cause }));
+		if (!gatedFieldsSentAsRead(params)) {
+			// Gate on what the client will receive: JSON drops inherited and non-enumerable fields and applies
+			// `toJSON`, called with the key the SSE frame gives it.
+			try {
+				wireParams = JSON.parse(JSON.stringify({ params })).params;
+			} catch (cause) {
+				return Promise.reject(new Error(`'${method}' params cannot be sent as JSON`, { cause }));
+			}
 		}
 		const undeclared = undeclaredRequestShape(method, wireParams, clientCapabilities);
 		if (undeclared) {
@@ -152,6 +147,12 @@ export function sendServerRequest(args: {
 			err.code = -32602;
 			return Promise.reject(err);
 		}
+	}
+	if (pending.size >= MAX_PENDING) {
+		return Promise.reject(new Error('too many in-flight server→client requests'));
+	}
+	if (countSessionPending(sessionId) >= MAX_PENDING_PER_SESSION) {
+		return Promise.reject(new Error('too many in-flight server→client requests for this session'));
 	}
 	ensureItcWired();
 	// UUID, not a per-worker counter: in a multi-worker deployment two workers would
@@ -177,13 +178,29 @@ export function sendServerRequest(args: {
 
 const FORM_ONLY: Readonly<Record<string, unknown>> = Object.freeze({ form: Object.freeze({}) });
 const NONE: Readonly<Record<string, unknown>> = Object.freeze({});
+const GATED_PARAM_FIELDS = ['mode', 'tools', 'toolChoice'];
+
+/**
+ * Whether JSON will send the fields the gate reads exactly as they read now, so the common object literal needs no
+ * copy: a plain object with no `toJSON`, whose gated fields are absent or enumerable data properties.
+ */
+function gatedFieldsSentAsRead(params: unknown): boolean {
+	if (params === undefined) return true;
+	if (!params || typeof params !== 'object' || 'toJSON' in params) return false;
+	const proto = Object.getPrototypeOf(params);
+	if (proto !== Object.prototype && proto !== null) return false;
+	for (const field of GATED_PARAM_FIELDS) {
+		const descriptor = Object.getOwnPropertyDescriptor(params, field);
+		if (descriptor && (!descriptor.enumerable || !('value' in descriptor))) return false;
+	}
+	return true;
+}
 
 /**
  * Why a client that declared the method's capability still cannot take this request, or `undefined` when it can.
  * MCP 2025-11-25: a server MUST NOT send an elicitation in a mode the client did not declare (`elicitation: {}` is
  * form mode only, and a request without `mode` is form mode), nor a sampling request with `tools` to a client that
- * did not declare `sampling.tools`. A client of an earlier revision declares neither sub-capability, so it gets
- * form elicitation and tool-less sampling, which is all those revisions define.
+ * did not declare `sampling.tools`.
  */
 function undeclaredRequestShape(
 	method: string,
@@ -191,15 +208,17 @@ function undeclaredRequestShape(
 	clientCapabilities: Record<string, unknown> | undefined
 ): string | undefined {
 	const fields = params && typeof params === 'object' ? (params as Record<string, unknown>) : NONE;
+	const own = (name: string): unknown => (Object.hasOwn(fields, name) ? fields[name] : undefined);
 	if (method === 'elicitation/create') {
-		const mode = fields.mode === undefined ? 'form' : fields.mode;
+		const declaredMode = own('mode');
+		const mode = declaredMode === undefined ? 'form' : declaredMode;
 		if (typeof mode !== 'string') return 'elicitation mode must be a string';
 		const declared = subCapabilities(clientCapabilities, 'elicitation');
 		const modes = Object.hasOwn(declared, 'form') || Object.hasOwn(declared, 'url') ? declared : FORM_ONLY;
 		if (!Object.hasOwn(modes, mode)) return `client did not declare elicitation mode '${mode}'`;
 	} else if (
 		method === 'sampling/createMessage' &&
-		(fields.tools !== undefined || fields.toolChoice !== undefined) &&
+		(own('tools') !== undefined || own('toolChoice') !== undefined) &&
 		!Object.hasOwn(subCapabilities(clientCapabilities, 'sampling'), 'tools')
 	) {
 		return "client did not declare the 'sampling.tools' capability";
