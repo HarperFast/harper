@@ -276,16 +276,16 @@ suite(
 				0,
 				'C resumed by cursor on both links; a full copy from B would re-deliver the records and heal them another way'
 			);
-			const danglingFileByRecord = new Map();
-			for (const match of cLog.matchAll(ADVANCED_PAST)) danglingFileByRecord.set(Number(match[1]), match[2]);
-			const affected = [...danglingFileByRecord.keys()].sort((a, b) => a - b);
-			console.log(`[#2134] C advanced past ${affected.length} record(s): ${affected.join(',')}`);
-
-			await waitForCondition(() => allIntact(C, affected), {
+			// every seeded record heals before the log is read, so no advance-past logged late is missed
+			await waitForCondition(() => allIntact(C, seeded), {
 				timeoutMs: 90000,
-				description: `C to serve the exact bytes of the ${affected.length} affected record(s)`,
+				description: `C to serve the exact bytes of all ${seeded.length} seeded records`,
 			});
 			const healed = await readLogSince(C, cMark);
+			const danglingFileByRecord = new Map();
+			for (const match of healed.matchAll(ADVANCED_PAST)) danglingFileByRecord.set(Number(match[1]), match[2]);
+			const affected = [...danglingFileByRecord.keys()].sort((a, b) => a - b);
+			console.log(`[#2134] C advanced past ${affected.length} record(s): ${affected.join(',')}`);
 			const repairedFiles = new Set([...healed.matchAll(REPAIRED_IN_PLACE)].map((match) => match[1]));
 			for (const [id, fileId] of danglingFileByRecord) {
 				ok(fileId, `the advance-past line for record ${id} names no local file`);

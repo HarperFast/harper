@@ -1,6 +1,3 @@
-// The backfill queue's contract, with fake attempts and an injected clock: the in-place repair itself
-// is covered by blobRepair.test.mjs and the cluster suite.
-
 import assert from 'node:assert';
 import { createBlobBackfillQueue, blobBackfillKey } from '#src/pro/replication/blobBackfill';
 

@@ -1,9 +1,3 @@
-/**
- * The identity tie a repair-only GET_RECORD answer must pass before its bytes may be streamed into the
- * stored record's fileId (harper#2134). It fails closed on every axis: the version, the origin name, the
- * name's resolution through this node's own mapping, and the requester's own writes.
- */
-
 import assert from 'node:assert';
 import { blobRepairTie } from '#src/pro/replication/replicationConnection';
 
