@@ -10,7 +10,8 @@ Index of every design note: [DESIGN.md](../../DESIGN.md).
 
 ## MCP protocol surface (`components/mcp/`)
 
-The MCP Streamable-HTTP transport (spec `2025-06-18`) is served at `/mcp` under **two profiles**: an
+The MCP Streamable-HTTP transport (spec `2025-11-25`; `2025-06-18` and `2025-03-26` are also negotiated) is
+served at `/mcp` under **two profiles**: an
 _operations_ profile (mounted on the Fastify operations server) and an _application_ profile (mounted on
 the Harper application HTTP server). Both share `transport.ts` (the JSON-RPC dispatcher) but differ in what
 they expose — operations surfaces management operations as tools; application surfaces exported
@@ -64,13 +65,14 @@ A handful of design points are non-obvious and easy to break:
   is fanned out over ITC (`MCP_CLIENT_RESPONSE`) and the worker holding the promise resolves it (mirrors
   `components/status/crossThread.ts`). Request ids are `srv-${randomUUID()}` — **not** a per-worker counter,
   which would collide on `(sessionId, id)` across workers and misroute responses. Methods are capability-gated
-  (`METHOD_CAPABILITY`) against the client capabilities captured at `initialize`; the registry is bounded
-  (timeout + high-water-mark) so a non-responding client can't leak promises.
+  (`METHOD_CAPABILITY`) against the client capabilities captured at `initialize`, and by elicitation mode and
+  `sampling.tools` (`undeclaredRequestShape`; `elicitation: {}` means form only, per 2025-11-25); the registry is
+  bounded (timeout + high-water-mark) so a non-responding client can't leak promises.
 
 - **Session creation is bounded per client, not by what the client sends.** The application profile accepts
   anonymous `initialize`, and each session is a `system.mcp_session` row kept for the idle timeout. So
-  `initialize` persists only the capability names `METHOD_CAPABILITY` gates on (as `{}`), never the client's
-  object, and `tryAdmitInitialize` throttles creation per client identity — on by default, unlike the
+  `initialize` persists only the capability names `METHOD_CAPABILITY` gates on and the sub-capabilities in
+  `GATED_CLIENT_SUBCAPABILITIES` (each as `{}`), never the client's object, and `tryAdmitInitialize` throttles creation per client identity — on by default, unlike the
   `tools/call` per-client bucket, because creation is what writes to disk. This bounds sessions created and
   then abandoned; a client that keeps N sessions alive pays a request per session per idle window, like any
   request flood. A fixed lifetime for anonymous sessions would bound that too, at the cost of breaking every

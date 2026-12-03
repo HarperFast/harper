@@ -1,21 +1,27 @@
 /**
  * MCP lifecycle handlers — `initialize` and `notifications/initialized`.
  *
- * Spec: https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle
- * v1 supports protocol version `2025-06-18` (preferred) and `2025-03-26`
- * (backcompat). Anything else returns 400 to the client; per the spec, the
- * server SHOULD respond with its preferred supported version so the client
- * can decide whether to connect on the older version or disconnect.
+ * Spec: https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle
+ * Harper negotiates `2025-11-25` (preferred), `2025-06-18` and `2025-03-26`. A
+ * client asking for a version Harper supports gets that version; any other gets
+ * the preferred one, so the client can decide whether to continue or disconnect.
+ * What `2025-11-25` added for servers is checked in harper#5188.
  */
 import { createSession, patchSession, type McpSessionRecord } from './session.ts';
-import { GATED_CLIENT_CAPABILITIES } from './serverRequests.ts';
+import { GATED_CLIENT_CAPABILITIES, GATED_CLIENT_SUBCAPABILITIES } from './serverRequests.ts';
 import { packageJson } from '../../utility/packageUtils.js';
 import { applicationInstructions } from './applicationInfo.ts';
 import type { McpProfile } from './transport.ts';
 
-export const PROTOCOL_VERSION_PREFERRED = '2025-06-18';
+export const PROTOCOL_VERSION_PREFERRED = '2025-11-25';
+export const PROTOCOL_VERSION_2025_06_18 = '2025-06-18';
 export const PROTOCOL_VERSION_BACKCOMPAT = '2025-03-26';
-export const SUPPORTED_PROTOCOL_VERSIONS = [PROTOCOL_VERSION_PREFERRED, PROTOCOL_VERSION_BACKCOMPAT] as const;
+/** Newest first: the order a reader expects, and `[0]` is the preferred version. */
+export const SUPPORTED_PROTOCOL_VERSIONS = [
+	PROTOCOL_VERSION_PREFERRED,
+	PROTOCOL_VERSION_2025_06_18,
+	PROTOCOL_VERSION_BACKCOMPAT,
+] as const;
 
 export const SERVER_INFO = {
 	name: 'harper-mcp',
@@ -119,16 +125,29 @@ export async function handleInitialize(
 }
 
 /**
- * Keep only presence of the capabilities Harper gates on, so the persisted
- * session row's size does not depend on what an (often anonymous) client sends.
+ * Keep only presence of the capabilities Harper gates on, and of the sub-capabilities it gates on within them
+ * (`elicitation.form`/`url`, `sampling.tools`), so the persisted session row's size does not depend on what an
+ * (often anonymous) client sends.
  */
-function pickClientCapabilities(capabilities: unknown): Record<string, unknown> | undefined {
-	if (!capabilities || typeof capabilities !== 'object' || Array.isArray(capabilities)) return undefined;
+export function pickClientCapabilities(capabilities: unknown): Record<string, unknown> | undefined {
+	if (!isRecord(capabilities)) return undefined;
 	let picked: Record<string, unknown> | undefined;
 	for (const name of GATED_CLIENT_CAPABILITIES) {
-		if ((capabilities as Record<string, unknown>)[name]) (picked ??= {})[name] = {};
+		const declared = capabilities[name];
+		if (!declared) continue;
+		const kept: Record<string, unknown> = {};
+		if (isRecord(declared)) {
+			for (const sub of GATED_CLIENT_SUBCAPABILITIES[name] ?? []) {
+				if (isRecord(declared[sub])) kept[sub] = {};
+			}
+		}
+		(picked ??= {})[name] = kept;
 	}
 	return picked;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
 /**

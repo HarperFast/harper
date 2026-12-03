@@ -116,7 +116,7 @@ Set to `true` to serve the application profile without sessions, so that any nod
 
 With `stateless: true`:
 
-- `initialize` returns no `Mcp-Session-Id` and stores nothing. Clients then send none, as the MCP Streamable HTTP transport (2025-06-18 and 2025-03-26) allows.
+- `initialize` returns no `Mcp-Session-Id` and stores nothing. Clients then send none, as the MCP Streamable HTTP transport allows.
 - Every `POST` is authenticated and answered on its own. An `Mcp-Session-Id` header, if a client sends one, is ignored, and any supported `MCP-Protocol-Version` is accepted.
 - `GET` and `DELETE` answer `405` with `Allow: POST`: there is no notification stream to open and no session to end.
 - `initialize` advertises `tools`, `resources`, `prompts` and `completions` without `listChanged`, `resources.subscribe` or `logging`. `resources/subscribe`, `resources/unsubscribe` and `logging/setLevel` answer the JSON-RPC error `-32601`.
@@ -191,7 +191,7 @@ ETag: "..."
 		{
 			"type": "streamable-http",
 			"url": "https://weather.example.com/mcp",
-			"supportedProtocolVersions": ["2025-06-18", "2025-03-26"]
+			"supportedProtocolVersions": ["2025-11-25", "2025-06-18", "2025-03-26"]
 		}
 	]
 }
@@ -322,7 +322,7 @@ Type: `number` (minimum 0)
 
 Default: `10`
 
-Sustained rate of session creation (`initialize`) per client identity (5.4.0+). Set to `0` to turn the limit off. Unlike `perClientPerSecond`, this limit is **on by default**: each session is a persisted row in `system.mcp_session`, kept for [`mcp.session.idleTimeoutSeconds`](#mcpsessionidletimeoutseconds), and the application profile accepts anonymous `initialize`. To keep each row small, `initialize` stores only the names of the client capabilities Harper checks before sending a server-to-client request (`sampling`, `elicitation`, `roots`), each as `{}`, not the capabilities object the client sent.
+Sustained rate of session creation (`initialize`) per client identity (5.4.0+). Set to `0` to turn the limit off. Unlike `perClientPerSecond`, this limit is **on by default**: each session is a persisted row in `system.mcp_session`, kept for [`mcp.session.idleTimeoutSeconds`](#mcpsessionidletimeoutseconds), and the application profile accepts anonymous `initialize`. To keep each row small, `initialize` stores only the names of the client capabilities Harper checks before sending a server-to-client request (`sampling`, `elicitation`, `roots`) and, from 5.5.0, the parts of them it checks (`elicitation.form`, `elicitation.url`, `sampling.tools`), each as `{}`, not the capabilities object the client sent.
 
 Client identity is the socket IP, or the first value of [`identityHeader`](#mcpprofileratelimitidentityheader) when set — the same rules as `perClientPerSecond`. Harper canonicalizes it before counting:
 

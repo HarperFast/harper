@@ -130,13 +130,46 @@ describe('mcp/transport', () => {
 				})
 			);
 			assert.equal(res.status, 200);
-			assert.equal(res.jsonBody.result.protocolVersion, '2025-06-18');
+			assert.equal(res.jsonBody.result.protocolVersion, '2025-11-25');
 			assert.ok(res.headers['Mcp-Session-Id'], 'session created on negotiated version');
 		});
 
 		it('rejects missing protocolVersion with 400', async () => {
 			const res = await handleMcpRequest(makeReq({ body: jsonRpc(1, 'initialize') }));
 			assert.equal(res.status, 400);
+		});
+
+		it('negotiates 2025-11-25 and then holds requests to it (harper#5188)', async () => {
+			const init = await handleMcpRequest(
+				makeReq({ body: jsonRpc(1, 'initialize', { protocolVersion: '2025-11-25' }) })
+			);
+			assert.equal(init.status, 200);
+			assert.equal(init.jsonBody.result.protocolVersion, '2025-11-25');
+			const sid = init.headers['Mcp-Session-Id'];
+			assert.equal((await loadSession(sid)).protocolVersion, '2025-11-25');
+			const send = (version) =>
+				handleMcpRequest(
+					makeReq({
+						body: jsonRpc(2, 'ping'),
+						headers: version ? { 'mcp-session-id': sid, 'mcp-protocol-version': version } : { 'mcp-session-id': sid },
+					})
+				);
+			for (const version of ['2025-11-25', undefined]) {
+				const res = await send(version);
+				assert.equal(res.status, 200, String(version));
+				assert.deepEqual(res.jsonBody.result, {});
+			}
+			const older = await send('2025-06-18');
+			assert.equal(older.status, 400);
+			assert.match(older.jsonBody.error.message, /session negotiated 2025-11-25, request sent 2025-06-18/);
+			const get = await handleMcpRequest(
+				makeReq({
+					method: 'GET',
+					headers: { 'mcp-session-id': sid, 'mcp-protocol-version': '2025-11-25', 'accept': 'text/event-stream' },
+				})
+			);
+			assert.equal(get.status, 200);
+			get.sseIterable.emit('close');
 		});
 
 		it('throttles session creation per client identity with 429, creating no session, until the bucket refills', async () => {
@@ -1186,6 +1219,69 @@ describe('mcp/transport', () => {
 				const final = frames.find((d) => d.id === 70);
 				assert.ok(final, 'final tool result delivered after the client responded');
 				assert.equal(final.result.content[0].text, 'got Ada');
+			});
+
+			it('refuses an elicitation in a mode the client did not declare, and delivers one it did (harper#5188)', async () => {
+				const initRes = await handleMcpRequest(
+					makeReq({
+						body: jsonRpc(1, 'initialize', {
+							protocolVersion: '2025-11-25',
+							capabilities: { elicitation: { url: {} } },
+						}),
+					})
+				);
+				const sid = initRes.headers['Mcp-Session-Id'];
+				const outcomes = [];
+				addTool({
+					name: 'url-asker',
+					description: 'asks for form input, then sends the person to a URL',
+					inputSchema: { type: 'object' },
+					profile: 'application',
+					visibleTo: () => true,
+					handler: async (args, ctx) => {
+						try {
+							await ctx.serverRequest('elicitation/create', { message: 'name?', requestedSchema: { type: 'object' } });
+						} catch (err) {
+							outcomes.push({ code: err.code, message: err.message });
+						}
+						const answer = await ctx.serverRequest('elicitation/create', {
+							mode: 'url',
+							message: 'approve',
+							url: 'https://example.com/approve',
+							elicitationId: 'e1',
+						});
+						return { content: [{ type: 'text', text: answer.action }] };
+					},
+				});
+				const res = await handleMcpRequest(
+					makeReq({
+						body: jsonRpc(71, 'tools/call', { name: 'url-asker', arguments: {}, _meta: { progressToken: 't' } }),
+						headers: {
+							'mcp-session-id': sid,
+							'mcp-protocol-version': '2025-11-25',
+							'accept': 'application/json, text/event-stream',
+						},
+					})
+				);
+				const frames = [];
+				let reqId;
+				res.sseIterable.on('data', (f) => {
+					frames.push(f.data);
+					if (f.data.method === 'elicitation/create') reqId = f.data.id;
+				});
+				for (let i = 0; i < 100 && reqId === undefined; i++) await new Promise((r) => setImmediate(r));
+				assert.deepEqual(outcomes, [{ code: -32602, message: "client did not declare elicitation mode 'form'" }]);
+				const delivered = frames.filter((d) => d.method === 'elicitation/create');
+				assert.equal(delivered.length, 1, 'only the url-mode request reached the stream');
+				assert.equal(delivered[0].params.mode, 'url');
+				await handleMcpRequest(
+					makeReq({
+						body: JSON.stringify({ jsonrpc: '2.0', id: reqId, result: { action: 'accept' } }),
+						headers: { 'mcp-session-id': sid, 'mcp-protocol-version': '2025-11-25' },
+					})
+				);
+				await new Promise((resolve) => res.sseIterable.once('close', resolve));
+				assert.equal(frames.find((d) => d.id === 71).result.content[0].text, 'accept');
 			});
 
 			it('a GET stream close does not reject a pending tool server→client request', async () => {
