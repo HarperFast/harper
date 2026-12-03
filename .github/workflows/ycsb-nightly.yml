@@ -37,6 +37,11 @@ jobs:
     name: YCSB single-node (Node.js v26)
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # Dispatch inputs via env, not direct ${{ }} interpolation into the shell,
+    # so a free-form input value can't inject shell commands on the runner.
+    env:
+      SCALE: ${{ github.event.inputs.scale || 'standard' }}
+      WORKLOADS: ${{ github.event.inputs.workloads || 'C,B,A,F,D,E' }}
 
     steps:
       - name: Checkout code
@@ -65,26 +70,21 @@ jobs:
         run: git checkout -- package-lock.json
 
       - name: Run YCSB load test
-        # Pass dispatch inputs via env, not direct ${{ }} interpolation into the shell,
-        # so a free-form input value can't inject shell commands on the runner.
-        env:
-          SCALE: ${{ github.event.inputs.scale || 'standard' }}
-          WORKLOADS: ${{ github.event.inputs.workloads || 'C,B,A,F,D,E' }}
         run: |
           node benchmarks/ycsb/run-single-node.mts --scale="$SCALE" --workloads="$WORKLOADS"
 
       - name: Convert results to benchmark format
         run: node benchmarks/ycsb/to-benchmark-json.mts benchmarks/ycsb/results/ycsb-single-node-latest.json benchmarks/ycsb/bench-out
 
-      - name: Write runner CPU to the job summary
+      - name: Write the run configuration and runner CPU to the job summary
         if: always()
         run: |
-          echo "Runner CPU: $(sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo | head -1), $(nproc) vCPUs" >> "$GITHUB_STEP_SUMMARY"
+          echo "Scale \`$SCALE\`, workloads \`$WORKLOADS\`. Runner CPU: $(sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo | head -1), $(nproc) vCPUs" >> "$GITHUB_STEP_SUMMARY"
 
       # Two suites: opposite "better" directions. Only the nightly configuration compares or
       # publishes: other scales and partial or reordered workload lists measure something else.
       - name: Track throughput trend
-        if: (github.event.inputs.scale || 'standard') == 'standard' && (github.event.inputs.workloads || 'C,B,A,F,D,E') == 'C,B,A,F,D,E'
+        if: env.SCALE == 'standard' && env.WORKLOADS == 'C,B,A,F,D,E'
         uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
         with:
           name: YCSB Throughput (single-node)
@@ -102,7 +102,7 @@ jobs:
           git branch -D gh-pages 2>/dev/null || true
 
       - name: Track latency (p99) trend
-        if: (github.event.inputs.scale || 'standard') == 'standard' && (github.event.inputs.workloads || 'C,B,A,F,D,E') == 'C,B,A,F,D,E'
+        if: env.SCALE == 'standard' && env.WORKLOADS == 'C,B,A,F,D,E'
         uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
         with:
           name: YCSB Latency p99 (single-node)
