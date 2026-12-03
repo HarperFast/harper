@@ -608,7 +608,7 @@ function composeInstallConfig(
 	if (schemasArgs) setSchemasConfig(configDoc, schemasArgs);
 	for (const [name, entry] of Object.entries(rootEntries)) {
 		// A section is written only through its registered params, so callers' per-param filtering cannot be bypassed.
-		if (isConfigSectionName(name)) throw new ServerError(`${name} is a Harper config section, not a root entry`);
+		if (isHarperConfigRoot(name)) throw new ServerError(`${name} is Harper's own config, not a root entry`);
 		configDoc.set(name, configDoc.createNode(entry));
 	}
 	if (baseConfigPath) {
@@ -1267,14 +1267,15 @@ function lookupConfigParam(arg: string): string | undefined {
 let configSectionNames: Set<string> | undefined;
 
 /**
- * Whether a root config key is a Harper config section: the first segment of a registered param. Other root entries
+ * Whether a root config key is Harper's own: a section (the first segment of a registered param) or a registered
+ * param written flat at the root (`node_hostname: …`, which boot reads as `node.hostname`). Other root entries
  * (components, plugin settings, `models`, `studio`) have no registered params, so a flattened copy cannot carry them.
  */
-export function isConfigSectionName(name: string): boolean {
+export function isHarperConfigRoot(name: string): boolean {
 	configSectionNames ??= new Set(
 		Object.values(CONFIG_PARAM_MAP).map((param: string) => param.split('_')[0].toLowerCase())
 	);
-	return configSectionNames.has(name.toLowerCase());
+	return configSectionNames.has(name.toLowerCase()) || lookupConfigParam(name) !== undefined;
 }
 
 const COMPONENT_PARAM_SUFFIXES = ['_package', '_port'];

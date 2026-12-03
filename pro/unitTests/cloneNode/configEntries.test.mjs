@@ -9,6 +9,7 @@ describe('clone root entries', () => {
 		'replication': { hostname: 'leader' },
 		'cloned': true,
 		'clustering': { nodeName: 'leader', tls: { certificate: '/leader/cert.pem' } },
+		'node_hostname': 'leader',
 		'deployed-app': {
 			package: 'HarperFast/application-template',
 			install: { command: 'npm ci', timeout: 60000 },
@@ -35,12 +36,24 @@ describe('clone root entries', () => {
 		});
 	});
 
-	it('leaves Harper sections and roots with excluded params to the flat path', () => {
-		assert.deepStrictEqual(Object.keys(flatCopiedRoots(leader)), ['http', 'replication', 'cloned', 'clustering']);
+	it('leaves Harper sections, flat params at the root and roots with excluded params to the flat path', () => {
+		assert.deepStrictEqual(Object.keys(flatCopiedRoots(leader)), [
+			'http',
+			'replication',
+			'cloned',
+			'clustering',
+			'node_hostname',
+		]);
 	});
 
 	it("drops a package naming the leader's components directory and keeps the rest", () => {
-		const entries = cloneRootEntries({ local: { package: '/home/harper/hdb/components/local', urlPath: 'local' } }, {});
+		const entries = cloneRootEntries(
+			{
+				local: { package: '/home/harper/hdb/components/local', urlPath: 'local' },
+				packageOnly: { package: '/home/harper/hdb/components/packageOnly' },
+			},
+			{}
+		);
 
 		assert.deepStrictEqual(plain(entries), { local: { urlPath: 'local' } });
 	});

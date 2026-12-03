@@ -1,4 +1,4 @@
-import { isConfigSectionName } from '../../config/configUtils.ts';
+import { isHarperConfigRoot } from '../../config/configUtils.ts';
 import { CONFIG_TO_EXCLUDE_FROM_CLONE } from './configExclusions.ts';
 
 // A root with excluded params (a v4 leader's `clustering`, too) must reach the clone as flat params, where the
@@ -16,10 +16,9 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 function isFlatCopiedRoot(name: string): boolean {
-	return isConfigSectionName(name) || EXCLUDED_ROOTS.has(name.toLowerCase());
+	return isHarperConfigRoot(name) || EXCLUDED_ROOTS.has(name.toLowerCase());
 }
 
-/** The roots of a config that a clone copies as flat params. */
 export function flatCopiedRoots(config: Record<string, unknown> | null | undefined): Record<string, unknown> {
 	const roots: Record<string, unknown> = {};
 	for (const [name, value] of Object.entries(config ?? {})) {
@@ -38,7 +37,8 @@ function overlay(base: unknown, override: unknown): unknown {
 	return merged;
 }
 
-// The leader installed it from its own components directory, a path this node cannot install from.
+// The leader installed it from its own components directory, a path this node cannot install from. An entry left
+// with no keys is dropped, not written empty.
 function withoutLeaderLocalPackage(entry: unknown): unknown {
 	if (
 		!isPlainObject(entry) ||
@@ -49,7 +49,7 @@ function withoutLeaderLocalPackage(entry: unknown): unknown {
 	}
 	const kept: Record<string, unknown> = Object.create(null);
 	for (const [key, value] of Object.entries(entry)) if (key !== 'package') kept[key] = value;
-	return kept;
+	return Object.keys(kept).length > 0 ? kept : undefined;
 }
 
 /**
@@ -62,7 +62,9 @@ export function cloneRootEntries(
 ): Record<string, unknown> {
 	const entries: Record<string, unknown> = Object.create(null);
 	for (const [name, value] of Object.entries(leaderConfig ?? {})) {
-		if (!isFlatCopiedRoot(name)) entries[name] = withoutLeaderLocalPackage(value);
+		if (isFlatCopiedRoot(name)) continue;
+		const entry = withoutLeaderLocalPackage(value);
+		if (entry !== undefined) entries[name] = entry;
 	}
 	for (const [name, value] of Object.entries(localConfig ?? {})) {
 		if (isFlatCopiedRoot(name)) continue;

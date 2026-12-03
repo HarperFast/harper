@@ -21,11 +21,11 @@ describe('<component>_package / <component>_port config params', () => {
 			rootPath = fs.mkdtempSync(path.join(os.tmpdir(), 'component-entry-params-'));
 		});
 		afterEach(() => {
-			fs.rmSync(rootPath, { recursive: true, force: true });
+			if (rootPath) fs.rmSync(rootPath, { recursive: true, force: true });
 			initConfig(true);
 		});
 
-		// A clone writes the leader's config back exactly this way: flattened, nested objects dropped.
+		// Flat params as createConfigFile receives them: nested objects dropped.
 		function writeFlattened(config) {
 			const args = { rootpath: rootPath };
 			for (const [param, value] of Object.entries(flattenConfig(structuredClone(config)))) {
@@ -156,7 +156,7 @@ describe('<component>_package / <component>_port config params', () => {
 		afterEach(() => {
 			if (savedSetConfig === undefined) delete process.env.HARPER_SET_CONFIG;
 			else process.env.HARPER_SET_CONFIG = savedSetConfig;
-			fs.rmSync(rootPath, { recursive: true, force: true });
+			if (rootPath) fs.rmSync(rootPath, { recursive: true, force: true });
 			initConfig(true);
 		});
 
@@ -201,11 +201,12 @@ describe('<component>_package / <component>_port config params', () => {
 			assert.deepStrictEqual(written['deployed-app'], { package: 'deployed-app', urlPath: 'from-env' });
 		});
 
-		it('refuses a Harper config section without writing the file', () => {
+		it('refuses a Harper config section or a flat param name without writing the file', () => {
 			assert.throws(
 				() => write({}, { my_app: { package: 'my-app' }, http: { port: 1 } }),
-				/http is a Harper config section/
+				/http is Harper's own config/
 			);
+			assert.throws(() => write({}, { node_hostname: 'leader' }), /node_hostname is Harper's own config/);
 			assert.strictEqual(fs.existsSync(path.join(rootPath, 'harper-config.yaml')), false);
 		});
 	});

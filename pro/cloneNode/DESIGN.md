@@ -62,7 +62,7 @@ came from an older binary: setup replays, and a shard only in its config file is
 
 ## A clone writes non-section root entries whole, in the same write as its flat params
 
-**Invariant.** A root of the leader's config that is not a Harper section (`isConfigSectionName`) reaches the
+**Invariant.** A root of the leader's config that is not Harper's own (`isHarperConfigRoot`) reaches the
 clone verbatim: components, payload routing entries, plugin settings (`rest`, `static`), `models`, `studio`.
 Only sections, and roots with params in `CONFIG_TO_EXCLUDE_FROM_CLONE` (a v4 leader's `clustering`), go
 through flat params, where the exclusions apply. This node's own entry is laid over the leader's key by key;
