@@ -38,10 +38,7 @@ const METHOD_CAPABILITY: Record<string, string> = {
 };
 /** The only client capabilities Harper reads, and only for presence. */
 export const GATED_CLIENT_CAPABILITIES: readonly string[] = Object.values(METHOD_CAPABILITY);
-/**
- * Sub-capabilities (MCP 2025-11-25) Harper keeps, for presence only, and gates on: the elicitation modes a client
- * takes, and whether it takes tool-enabled sampling.
- */
+/** The sub-capabilities Harper reads, and only for presence. */
 export const GATED_CLIENT_SUBCAPABILITIES: Readonly<Record<string, readonly string[]>> = {
 	elicitation: ['form', 'url'],
 	sampling: ['tools'],
@@ -134,12 +131,18 @@ export function sendServerRequest(args: {
 		err.code = -32601;
 		return Promise.reject(err);
 	}
+	if (pending.size >= MAX_PENDING) {
+		return Promise.reject(new Error('too many in-flight server→client requests'));
+	}
+	if (countSessionPending(sessionId) >= MAX_PENDING_PER_SESSION) {
+		return Promise.reject(new Error('too many in-flight server→client requests for this session'));
+	}
 	let wireParams = params;
 	if (method === 'elicitation/create' || method === 'sampling/createMessage') {
-		// Gate on what the client will receive: JSON drops inherited and non-enumerable fields and applies `toJSON`.
+		// Gate on what the client will receive: JSON drops inherited and non-enumerable fields and applies `toJSON`,
+		// called with the key the SSE frame gives it.
 		try {
-			const json = JSON.stringify(params);
-			wireParams = json === undefined ? undefined : JSON.parse(json);
+			wireParams = JSON.parse(JSON.stringify({ params })).params;
 		} catch (cause) {
 			return Promise.reject(new Error(`'${method}' params cannot be sent as JSON`, { cause }));
 		}
@@ -149,12 +152,6 @@ export function sendServerRequest(args: {
 			err.code = -32602;
 			return Promise.reject(err);
 		}
-	}
-	if (pending.size >= MAX_PENDING) {
-		return Promise.reject(new Error('too many in-flight server→client requests'));
-	}
-	if (countSessionPending(sessionId) >= MAX_PENDING_PER_SESSION) {
-		return Promise.reject(new Error('too many in-flight server→client requests for this session'));
 	}
 	ensureItcWired();
 	// UUID, not a per-worker counter: in a multi-worker deployment two workers would

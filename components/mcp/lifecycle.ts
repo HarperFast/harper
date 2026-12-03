@@ -2,9 +2,8 @@
  * MCP lifecycle handlers — `initialize` and `notifications/initialized`.
  *
  * Spec: https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle
- * Harper negotiates `2025-11-25` (preferred), `2025-06-18` and `2025-03-26`. A
- * client asking for a version Harper supports gets that version; any other gets
- * the preferred one, so the client can decide whether to continue or disconnect.
+ * Per the spec, a client asking for an unsupported version gets the preferred one
+ * and decides whether to continue or disconnect.
  */
 import { createSession, patchSession, type McpSessionRecord } from './session.ts';
 import { GATED_CLIENT_CAPABILITIES, GATED_CLIENT_SUBCAPABILITIES } from './serverRequests.ts';

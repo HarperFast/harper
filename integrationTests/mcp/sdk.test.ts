@@ -68,7 +68,6 @@ suite('MCP v1 conformance against @modelcontextprotocol/sdk (operations profile)
 		ok(info?.name, 'serverInfo.name present');
 		const caps = client.getServerCapabilities();
 		ok(caps && typeof caps === 'object', 'server capabilities returned');
-		// The SDK sends the negotiated version in MCP-Protocol-Version on every later request.
 		strictEqual(transport.protocolVersion, '2025-11-25');
 		await client.listTools();
 		await transport.close();
