@@ -200,7 +200,7 @@ describe('mcp/listChanged', () => {
 		assert.equal(rec.user, aliceWithFoo, 'record.user updated to the freshly-resolved user');
 	});
 
-	it('announces a change through a GET that resumed the stream while the refresh awaited the user', async () => {
+	it('announces a change through a GET that resumed the stream, authenticated before the change, while the refresh awaited the user', async () => {
 		addTool({
 			name: 'get_foo_bar',
 			description: 'x',
@@ -216,18 +216,32 @@ describe('mcp/listChanged', () => {
 		seedSessionSnapshot('sid');
 		pushSessionFrame(old, { event: 'message', data: { method: 'earlier' } });
 		let release;
-		_setUserResolverForTest(() => new Promise((resolve) => (release = () => resolve(after))));
+		const gate = new Promise((resolve) => (release = resolve));
+		let lookups = 0;
+		_setUserResolverForTest(async () => {
+			lookups++;
+			await gate;
+			return after;
+		});
 		fakeItc._fireUser();
-		await waitFor(() => release);
-		// The client resumes the stream with the grant already in force, as transport's GET does.
-		const resumed = registerSession('sid', 'application', after, `${old.streamId}-1`);
+		await waitFor(() => lookups === 1);
+		const resumed = registerSession('sid', 'application', before, `${old.streamId}-1`);
 		seedSessionSnapshot('sid');
 		assert.deepEqual(resumed.lastTools, [], 'the resumed stream keeps what its client last saw');
 		const seen = [];
 		resumed.queue.on('data', (frame) => seen.push(frame.data.method));
 		release();
 		await waitFor(() => seen.includes('notifications/tools/list_changed'));
+		assert.equal(resumed.user.role, after.role, 'the replacement GET was refreshed too');
 		assert.equal(resumed.replayBuffer.at(-1).id, `${old.streamId}-2`);
+	});
+
+	it('seeds each list a refresh has not already set', () => {
+		const record = registerSession('sid', 'operations', SUPER);
+		record.lastResources = [];
+		seedSessionSnapshot('sid');
+		assert.deepEqual(record.lastTools, []);
+		assert.deepEqual(record.lastResources, [], 'kept');
 	});
 
 	it('preserves the GET credential expiry when refreshing its permissions', async () => {

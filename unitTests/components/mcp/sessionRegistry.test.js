@@ -298,7 +298,6 @@ describe('mcp/sessionRegistry', () => {
 				return rec;
 			};
 			const first = live(registerSession('r1', 'application', SUPER));
-			// A superseding GET with no Last-Event-ID, then one naming an unknown stream.
 			const second = live(registerSession('r1', 'application', SUPER));
 			const third = live(registerSession('r1', 'application', SUPER, 'aaaaaaaaaaaaaaaa-1'));
 			// The stream closes (client disconnect), and a later GET names it: the entry is gone, so it is a new stream.

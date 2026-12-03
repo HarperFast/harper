@@ -249,27 +249,28 @@ async function refreshSessionUser(record: RegisteredSession): Promise<void> {
  * those too.
  */
 async function onUserChange(): Promise<void> {
-	for (const captured of snapshotSessions('operations')) {
-		const r = await refreshedRecord(captured);
-		if (!r) continue;
-		maybeNotifyToolsChanged(r);
-		maybeNotifyResourcesChanged(r);
-	}
-	for (const captured of snapshotSessions('application')) {
-		const r = await refreshedRecord(captured);
-		if (!r) continue;
-		maybeNotifyToolsChanged(r);
-		maybeNotifyResourcesChanged(r);
-	}
+	for (const r of snapshotSessions('operations')) await refreshAndNotify(r, true);
+	for (const r of snapshotSessions('application')) await refreshAndNotify(r, true);
 }
 
 /**
- * Refreshes the record's user, then returns the record that holds its session now: a GET that resumed the stream
- * during the await replaced it, and only the current record can send.
+ * Refreshes the user, then announces a changed list through the record holding the session. A GET that replaced the
+ * record during the await gets its own user refreshed too, since it may have authenticated before the change; the
+ * ownership check and the push share one continuation, because only the current record can send.
  */
-async function refreshedRecord(record: RegisteredSession): Promise<RegisteredSession | undefined> {
-	await refreshSessionUser(record);
-	return getRegisteredSession(record.sessionId);
+async function refreshAndNotify(record: RegisteredSession, tools: boolean): Promise<void> {
+	let current = record;
+	for (let attempt = 0; attempt < 3; attempt++) {
+		await refreshSessionUser(current);
+		const live = getRegisteredSession(current.sessionId);
+		if (!live) return;
+		if (live === current) break;
+		current = live;
+	}
+	const live = getRegisteredSession(current.sessionId);
+	if (!live) return;
+	if (tools) maybeNotifyToolsChanged(live);
+	maybeNotifyResourcesChanged(live);
 }
 
 /**
@@ -295,19 +296,11 @@ async function onSchemaChange(): Promise<void> {
 		// below still run.
 		harperLogger.warn(`MCP listChanged refreshApplicationTools failed: ${(err as Error).message}`);
 	}
-	for (const captured of snapshotSessions('application')) {
-		const r = await refreshedRecord(captured);
-		if (!r) continue;
-		maybeNotifyToolsChanged(r);
-		maybeNotifyResourcesChanged(r);
-	}
+	for (const r of snapshotSessions('application')) await refreshAndNotify(r, true);
 	// Operations sessions only need resources/list refresh — there are no
 	// schema-derived operations tools, but `harper://schema/...` URIs may
 	// shift if a new table appears under a database the user can describe.
-	for (const captured of snapshotSessions('operations')) {
-		const r = await refreshedRecord(captured);
-		if (r) maybeNotifyResourcesChanged(r);
-	}
+	for (const r of snapshotSessions('operations')) await refreshAndNotify(r, false);
 }
 
 /**
@@ -383,13 +376,15 @@ export function initListChanged(): boolean {
 export function seedSessionSnapshot(sessionId: string): void {
 	const record = getRegisteredSession(sessionId);
 	if (!record) return;
-	// A stream this GET continues already holds what its client saw.
-	if (record.lastTools !== undefined || record.lastResources !== undefined) return;
-	try {
-		record.lastTools = toolsListNames(record.profile, record);
-	} catch (err) {
-		harperLogger.trace(`MCP seed tools list for ${sessionId}: ${(err as Error).message}`);
+	// A stream this GET continues, or a refresh that ran meanwhile, already set what its client saw.
+	if (record.lastTools === undefined) {
+		try {
+			record.lastTools = toolsListNames(record.profile, record);
+		} catch (err) {
+			harperLogger.trace(`MCP seed tools list for ${sessionId}: ${(err as Error).message}`);
+		}
 	}
+	if (record.lastResources !== undefined) return;
 	try {
 		record.lastResources = resourcesListUris(record.profile, record);
 	} catch (err) {
