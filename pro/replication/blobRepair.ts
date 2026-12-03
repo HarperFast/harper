@@ -26,6 +26,8 @@ const REPAIR_UNPACED_WARN_EVERY = 100;
 // A donor that keeps its socket alive but never answers must not hold a repair, or the backfill queue
 // behind it, for the life of the connection.
 const REPAIR_FETCH_TIMEOUT_MS = 60_000;
+// A transfer is abandoned only once it stops making progress: a large blob may take longer than any fixed deadline.
+const REPAIR_PROGRESS_CHECK_MS = 1_000;
 // An abandoned transfer hands its file lock back only once its partial file is unlinked.
 const REPAIR_ABORT_GRACE_MS = 5_000;
 const noop = () => {};
@@ -89,6 +91,22 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, what: string): P
 	return Promise.race([promise, expiry]).finally(() => clearTimeout(timer));
 }
 
+function withIdleTimeout<T>(promise: Promise<T>, idleMs: number, lastProgress: () => number): Promise<T> {
+	const started = Date.now();
+	let timer: NodeJS.Timeout | undefined;
+	const expiry = new Promise<never>((_, reject) => {
+		timer = setInterval(
+			() => {
+				if (Date.now() - Math.max(started, lastProgress() || 0) >= idleMs)
+					reject(new Error(`Blob repair transfer made no progress within ${idleMs}ms`));
+			},
+			Math.min(idleMs, REPAIR_PROGRESS_CHECK_MS)
+		);
+		timer.unref?.();
+	});
+	return Promise.race([promise, expiry]).finally(() => clearInterval(timer));
+}
+
 /**
  * Repair one stored record's damaged file-backed blob in place from the first donor whose copy of the
  * record ties with the stored one (same version, same origin — proved on the answer, not assumed). The
@@ -144,7 +162,6 @@ export async function repairRecordBlobs(
 				repairTarget: target,
 				timeoutMs,
 			});
-			// the stored row moved on during the round trip: no donor's copy of the old version is wanted
 			if (answer === 'superseded') return 'superseded';
 			if (answer === undefined || answer === 'behind') {
 				transient = true;
@@ -153,7 +170,9 @@ export async function repairRecordBlobs(
 			if (!answer) continue;
 			if (answer.repairSettled) {
 				try {
-					await withTimeout(answer.repairSettled, timeoutMs, 'transfer');
+					await (answer.repairProgress
+						? withIdleTimeout(answer.repairSettled, timeoutMs, answer.repairProgress)
+						: withTimeout(answer.repairSettled, timeoutMs, 'transfer'));
 				} catch (error) {
 					// a stalled transfer holds the file's lock until its idle limit; drop it before the next donor
 					answer.repairAbort?.();

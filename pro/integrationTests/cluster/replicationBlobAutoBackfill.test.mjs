@@ -294,8 +294,12 @@ suite(
 					`record ${id} must be repaired into the file ${fileId} its row already referenced`
 				);
 			}
-			const backfilled = [...healed.matchAll(BACKFILLED)].map((match) => Number(match[2]));
-			console.log(`[#2134] backfill lines on C for records: ${backfilled.sort((a, b) => a - b).join(',') || 'none'}`);
+			const backfilled = new Set([...healed.matchAll(BACKFILLED)].map((match) => Number(match[2])));
+			console.log(
+				`[#2134] backfill lines on C for records: ${[...backfilled].sort((a, b) => a - b).join(',') || 'none'}`
+			);
+			strictEqual(count(healed, FULL_COPY), 0, 'no full copy may have healed the records instead of the backfill');
+			for (const id of affected) ok(backfilled.has(id), `record ${id} was not healed by the backfill`);
 			const threadOf = (pattern) => new Set([...healed.matchAll(pattern)].map((match) => match[1]));
 			console.log(
 				`[#2134] detected on thread(s) ${[...threadOf(/\[(\S+)\] \[error\] \[replication\]: Blob \S+ for record \d+ is unrecoverable/g)].join(',')}, ` +

@@ -103,6 +103,32 @@ describe('repairRecordBlobs (harper#2134)', () => {
 		);
 	});
 
+	it('waits out a transfer that keeps making progress past the timeout, and abandons one that goes idle', async () => {
+		const slow = donor('B', () => ({
+			repairSettled: new Promise((resolve) => setTimeout(resolve, 80)),
+			repairProgress: () => Date.now(),
+		}));
+		assert.strictEqual(
+			await repairRecordBlobs(fakeTable({ version: 5 }), 1, [slow], {
+				timeoutMs: 20,
+				deps: fakeDeps({ isComplete: async () => true }),
+			}),
+			'repaired'
+		);
+		let aborted = 0;
+		const idleSince = Date.now();
+		const idle = donor('B', () => ({
+			repairSettled: new Promise(() => {}),
+			repairProgress: () => idleSince,
+			repairAbort: () => aborted++,
+		}));
+		assert.strictEqual(
+			await repairRecordBlobs(fakeTable({ version: 5 }), 1, [idle], { timeoutMs: 20, deps: fakeDeps() }),
+			'transient'
+		);
+		assert.strictEqual(aborted, 1);
+	});
+
 	it('stops asking donors once one reports the stored row superseded during the round trip', async () => {
 		const moved = donor('B', 'superseded');
 		const next = donor('C', () => ({ repairSettled: Promise.resolve() }));

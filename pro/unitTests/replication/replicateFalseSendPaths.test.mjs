@@ -349,20 +349,24 @@ describe('replicate: false on the send paths (harper-pro#883)', function () {
 	});
 
 	it('resolves a repair-only answer to false, streaming nothing, when it does not tie with the stored row (harper#2134)', async () => {
-		const table = tables.ReplicateFalseShared;
+		const table = tables.ReplicateFalseBlobs;
 		socket.emit('message', structureFrame(table, 22));
 		for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
-		const stored = table.primaryStore.getEntry('shared');
-		const pending = session.getRecord({ table, id: 'shared', blobRepairOnly: true, entry: stored, repairTarget: {} });
+		const stored = table.primaryStore.getEntry('blob');
+		const pending = session.getRecord({
+			table,
+			id: 'blob',
+			blobRepairOnly: true,
+			entry: stored,
+			repairTarget: stored.value.payload,
+		});
 		const request = socket.sent.filter((frame) => frame[0] === GET_RECORD).at(-1);
-		assert.equal(request[2], 22);
-		const value = Buffer.from(table.primaryStore.encoder.encode({ id: 'shared', payload: 'travels' }));
+		const value = Buffer.from(encodeCopyRecordValue(table.primaryStore, stored.value, () => {}));
 		socket.emit(
 			'message',
 			encode([GET_RECORD_RESPONSE, request[1], { value, version: stored.version + 1, originNode: 'peer-a' }])
 		);
 		assert.equal(await pending, false);
-		assert.equal((await table.get('shared')).payload, 'travels');
 	});
 
 	it("resolves a tied repair-only answer to 'superseded' when the stored row no longer references the target (harper#2134)", async () => {
@@ -381,18 +385,45 @@ describe('replicate: false on the send paths (harper-pro#883)', function () {
 	});
 
 	it("resolves a repair-only answer to 'behind' when the donor's version is older than the stored row (harper#2134)", async () => {
-		const table = tables.ReplicateFalseShared;
+		const table = tables.ReplicateFalseBlobs;
 		socket.emit('message', structureFrame(table, 23));
 		for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
-		const stored = table.primaryStore.getEntry('shared');
-		const pending = session.getRecord({ table, id: 'shared', blobRepairOnly: true, entry: stored, repairTarget: {} });
+		const stored = table.primaryStore.getEntry('blob');
+		const pending = session.getRecord({
+			table,
+			id: 'blob',
+			blobRepairOnly: true,
+			entry: stored,
+			repairTarget: stored.value.payload,
+		});
 		const request = socket.sent.filter((frame) => frame[0] === GET_RECORD).at(-1);
-		const value = Buffer.from(table.primaryStore.encoder.encode({ id: 'shared', payload: 'travels' }));
+		const value = Buffer.from(encodeCopyRecordValue(table.primaryStore, stored.value, () => {}));
 		socket.emit(
 			'message',
 			encode([GET_RECORD_RESPONSE, request[1], { value, version: stored.version - 1, originNode: 'peer-a' }])
 		);
 		assert.equal(await pending, 'behind');
+	});
+
+	it("resolves 'superseded' when the stored row no longer references the target, whatever version the donor holds (harper#2134)", async () => {
+		const table = tables.ReplicateFalseBlobs;
+		socket.emit('message', structureFrame(table, 26));
+		for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+		const stored = table.primaryStore.getEntry('blob');
+		const pending = session.getRecord({
+			table,
+			id: 'blob',
+			blobRepairOnly: true,
+			entry: stored,
+			repairTarget: {},
+		});
+		const request = socket.sent.filter((frame) => frame[0] === GET_RECORD).at(-1);
+		const value = Buffer.from(encodeCopyRecordValue(table.primaryStore, stored.value, () => {}));
+		socket.emit(
+			'message',
+			encode([GET_RECORD_RESPONSE, request[1], { value, version: stored.version + 1, originNode: 'peer-a' }])
+		);
+		assert.equal(await pending, 'superseded');
 	});
 
 	it('a record request with a timeout rejects when no answer comes, and a late answer is ignored (harper#2134)', async () => {

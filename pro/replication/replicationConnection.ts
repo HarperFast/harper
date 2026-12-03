@@ -2515,7 +2515,7 @@ export async function collectBlobRepairTargets(
 
 interface RepairFetch {
 	settled: Promise<void>[];
-	streams: Array<{ destroy(error?: Error): void }>;
+	streams: Array<{ destroy(error?: Error): void; lastChunk?: number }>;
 }
 
 /**
@@ -9729,7 +9729,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									}
 								},
 							});
-							if (tie && !entryReferencesBlobFile(stored, repair.entry?.version, getFileId(repair.target))) {
+							if (!entryReferencesBlobFile(stored, repair.entry?.version, getFileId(repair.target))) {
 								discardRecordBlobs({ getBinaryValue: () => entry.value, recordId: key } as any, tableDecoders[tableId]);
 								resolve('superseded');
 							} else if (!tie) {
@@ -9749,6 +9749,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 										entry.key = key;
 										entry.repairSettled = Promise.all(repairFetch.settled);
 										entry.repairSettled.catch(() => {});
+										entry.repairProgress = () =>
+											repairFetch.streams.reduce((latest, stream) => Math.max(latest, stream.lastChunk ?? 0), 0);
 										entry.repairAbort = () => {
 											for (const stream of repairFetch.streams)
 												stream.destroy(new Error('Blob repair transfer abandoned by the requester'));
@@ -13433,7 +13435,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		if (stream.blob && inPlaceRepairedBlobs.has(stream.blob)) {
 			// a repair fetch's outcome is reported only to its caller, so a delivery sharing its transfer
 			// must hold the watermark on that outcome itself
-			if (repairFetch || !stream.repairFetchFinished) return stream.blob;
+			if (repairFetch) {
+				if (stream.inPlaceFinished) repairFetch.settled.push(stream.inPlaceFinished);
+				return stream.blob;
+			}
+			if (!stream.repairFetchFinished) return stream.blob;
 			localBlob = stream.blob;
 			finished = stream.repairFetchFinished;
 			joinedRepairFetch = true;
@@ -13472,6 +13478,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			}
 			localBlob = repairTarget;
 			inPlaceRepairedBlobs.add(repairTarget);
+			stream.inPlaceFinished = finished;
 		}
 		if (!localBlob) {
 			// the receiver's own compression config does not apply to a stored-codec transfer (no recompress)
