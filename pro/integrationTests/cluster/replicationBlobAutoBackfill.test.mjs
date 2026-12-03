@@ -281,7 +281,15 @@ suite(
 				timeoutMs: 90000,
 				description: `C to serve the exact bytes of all ${seeded.length} seeded records`,
 			});
-			const healed = await readLogSince(C, cMark);
+			// a repair's log line can trail the bytes it wrote: wait for one per advance-past line
+			const healed = await waitForCondition(
+				async () => {
+					const log = await readLogSince(C, cMark);
+					const repaired = new Set([...log.matchAll(BACKFILLED)].map((match) => Number(match[2])));
+					return [...log.matchAll(ADVANCED_PAST)].every((match) => repaired.has(Number(match[1]))) ? log : false;
+				},
+				{ timeoutMs: 30000, description: 'C to log a backfill for every record it advanced past' }
+			);
 			const danglingFileByRecord = new Map();
 			for (const match of healed.matchAll(ADVANCED_PAST)) danglingFileByRecord.set(Number(match[1]), match[2]);
 			const affected = [...danglingFileByRecord.keys()].sort((a, b) => a - b);

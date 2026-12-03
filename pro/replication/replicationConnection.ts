@@ -2516,6 +2516,8 @@ export async function collectBlobRepairTargets(
 interface RepairFetch {
 	settled: Promise<void>[];
 	streams: Array<{ destroy(error?: Error): void; lastChunk?: number }>;
+	// streams another writer owns: read for progress, never aborted by this fetch
+	observed: Array<{ lastChunk?: number }>;
 }
 
 /**
@@ -9741,7 +9743,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									entry.version < repair.entry.version;
 								resolve(behind ? 'behind' : false);
 							} else {
-								const repairFetch: RepairFetch = { settled: [], streams: [] };
+								const repairFetch: RepairFetch = { settled: [], streams: [], observed: [] };
 								let targetConsumed = false;
 								decodeBlobsWithWrites(
 									() => {
@@ -9749,8 +9751,14 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 										entry.key = key;
 										entry.repairSettled = Promise.all(repairFetch.settled);
 										entry.repairSettled.catch(() => {});
+										// a paused socket delivers no chunks through no fault of the donor: the stream sweep does not count it either
 										entry.repairProgress = () =>
-											repairFetch.streams.reduce((latest, stream) => Math.max(latest, stream.lastChunk ?? 0), 0);
+											pauseReasons > 0
+												? Date.now()
+												: [...repairFetch.streams, ...repairFetch.observed].reduce(
+														(latest, stream) => Math.max(latest, stream.lastChunk ?? 0),
+														0
+													);
 										entry.repairAbort = () => {
 											for (const stream of repairFetch.streams)
 												stream.destroy(new Error('Blob repair transfer abandoned by the requester'));
@@ -13436,7 +13444,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			// a repair fetch's outcome is reported only to its caller, so a delivery sharing its transfer
 			// must hold the watermark on that outcome itself
 			if (repairFetch) {
-				if (stream.inPlaceFinished) repairFetch.settled.push(stream.inPlaceFinished);
+				if (stream.inPlaceFinished) {
+					repairFetch.settled.push(stream.inPlaceFinished);
+					repairFetch.observed.push(stream);
+				}
 				return stream.blob;
 			}
 			if (!stream.repairFetchFinished) return stream.blob;
@@ -14957,7 +14968,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							? { entry: request.entry, target: request.repairTarget }
 							: undefined,
 					resolve(entry) {
-						clearTimeout(timer);
+						if (timer) clearTimeout(timer);
 						const { table, entry: existingEntry, blobRepairOnly } = request;
 						// we can immediately resolve this because the data is available.
 						resolve(entry);
@@ -14967,10 +14978,12 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							return false;
 						});
 					},
-					reject(error: Error) {
-						clearTimeout(timer);
-						reject(error);
-					},
+					reject: timer
+						? (error: Error) => {
+								clearTimeout(timer);
+								reject(error);
+							}
+						: reject,
 				});
 			});
 		},

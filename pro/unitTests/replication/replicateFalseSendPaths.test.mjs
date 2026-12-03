@@ -367,6 +367,10 @@ describe('replicate: false on the send paths (harper-pro#883)', function () {
 			encode([GET_RECORD_RESPONSE, request[1], { value, version: stored.version + 1, originNode: 'peer-a' }])
 		);
 		assert.equal(await pending, false);
+		const after = table.primaryStore.getEntry('blob');
+		assert.equal(after.version, stored.version, 'the stored row is untouched');
+		assert.equal(getFileId(after.value.payload), getFileId(stored.value.payload));
+		assert.deepEqual(Buffer.from(await after.value.payload.bytes()), BLOB_BYTES, 'and so are its bytes');
 	});
 
 	it("resolves a tied repair-only answer to 'superseded' when the stored row no longer references the target (harper#2134)", async () => {
