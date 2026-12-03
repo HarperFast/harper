@@ -235,6 +235,8 @@ interface ProveOptions {
 	recheck?: boolean;
 	/** An archive with no manifest, which cannot say whether it was made with `exclude_blobs`. */
 	noManifest?: boolean;
+	/** A resume after the engine part was installed, which takes no `accept_unverified_blobs`. */
+	resumed?: boolean;
 }
 
 async function prove(args: ApplyAndProveArgs, options: ProveOptions = {}): Promise<RestoreEvidence> {
@@ -272,7 +274,7 @@ async function prove(args: ApplyAndProveArgs, options: ProveOptions = {}): Promi
 				.join('; ');
 			throw new ClientError(
 				options.engineOnly
-					? `${provenDatabase(args.databaseName, staged)} references blob files that are not in this instance's blob paths, and the ${source} carries none, since it was made with exclude_blobs (${failures}); rerun with accept_unverified_blobs=true to restore it with those blobs missing`
+					? `${provenDatabase(args.databaseName, staged)} references blob files that are not in this instance's blob paths, and the ${source} carries none, since it was made with exclude_blobs (${failures}); ${options.resumed ? 'put the missing blob files back and resume again, or withdraw the restore with cancel=true and send the archive again with accept_unverified_blobs=true' : 'rerun with accept_unverified_blobs=true to restore it with those blobs missing'}`
 					: `${provenDatabase(args.databaseName, staged)} references blob files the ${source} does not contain (${failures}); ${options.noManifest ? "if it was made with exclude_blobs, rerun with allow_engine_only=true to keep this database's blob files, or " : ''}rerun with accept_unverified_blobs=true to ${staged ? 'restore' : 'publish'} it anyway${options.noManifest ? ', which replaces the blob files here with the none it carries' : ''}`,
 				409
 			);
@@ -543,7 +545,7 @@ async function applyStagedAndProve(args: ApplyAndProveArgs): Promise<RestoreEvid
 		const staged = record.evidence as unknown as RestoreEvidence;
 		if (checksLiveBlobs(record) && !rechecked) {
 			// resumed after the engine part was installed
-			rechecked = await prove(args, { source: 'archive', engineOnly: true, recheck: true });
+			rechecked = await prove(args, { source: 'archive', engineOnly: true, recheck: true, resumed: true });
 		}
 		return {
 			...staged,

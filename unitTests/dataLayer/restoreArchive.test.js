@@ -1254,9 +1254,10 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			await interruptAfterEnginePart(fixture, { allow_engine_only: true });
 			rmSync(blobPath);
 
+			// resume takes no accept_unverified_blobs, so the way out it names is cancel and send again
 			await assert.rejects(
 				requestRestore(fixture.name, { resume: true }),
-				/references blob files that are not in this instance's blob paths/
+				/references blob files that are not in this instance's blob paths.*resume again, or withdraw the restore with cancel=true/
 			);
 			assert.strictEqual(restoreMarkerPresent(fixture.dir), true, 'the half-swapped database stays blocked');
 
