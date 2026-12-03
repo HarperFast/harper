@@ -2912,7 +2912,7 @@ function isDirectoryPath(entryPath: string): boolean {
 		return statSync(entryPath).isDirectory();
 	} catch (error) {
 		const code = (error as { code?: string })?.code;
-		if (code === 'ENOENT' || code === 'ENOTDIR') return false;
+		if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'ELOOP') return false;
 		throw error;
 	}
 }
@@ -2961,7 +2961,7 @@ function findHighestBlobFileIdAtDepth(dirPath: string, depth: number, prefixId: 
 	if (highest === -1) {
 		return depth === 0 ? 0 : baseId * 0x1000;
 	}
-	// getFilePath zero-pads 3-digit slices, so descend by the entry's own name.
+	// getFilePath zero-pads these names, so `highest.toString(16)` may not be the name on disk.
 	let bestId = 0;
 	for (const name of highestEntries) {
 		const candidate = findHighestBlobFileIdAtDepth(join(dirPath, name), depth + 1, baseId + highest);
