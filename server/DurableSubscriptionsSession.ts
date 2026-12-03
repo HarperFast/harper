@@ -28,7 +28,6 @@ import {
 	LOG_START,
 	comparePositions,
 	loadPosition,
-	processRun,
 	savePosition,
 	type LogCursor,
 	type LogPosition,
@@ -1138,11 +1137,28 @@ type DurableEntry = {
  * and this node's own log has another name on every other node.
  */
 type SavedCursors = PositionSource & { logs: SavedCursor[] };
-type SavedCursor = [origin: string, cursor: SavedPosition, readThrough: SavedPosition];
+/** `readThrough` is left out when it is the cursor, and both when the cursor is not known: that log is read by key. */
+type SavedCursor = [origin: string, cursor?: SavedPosition, readThrough?: SavedPosition];
 /** A record's `cursors`, by database name: the read-through its live topics share. */
 type SharedCursors = {
-	[database: string]: PositionSource & { logs: [origin: string, readThrough: SavedPosition][] };
+	[database: string]: PositionSource & { logs: [origin: string, readThrough?: SavedPosition][] };
 };
+function saveCursor(origin: string, { cursor, readThrough }: LogCursor): SavedCursor {
+	if (!cursor) return [origin];
+	if (!readThrough || comparePositions(readThrough, cursor) === 0) return [origin, savePosition(cursor)];
+	return [origin, savePosition(cursor), savePosition(readThrough)];
+}
+/** One log of a saved vector, or undefined when it is not what `saveCursor` writes. */
+function loadCursor(saved: unknown): [origin: string, cursor: LogCursor] | undefined {
+	if (!Array.isArray(saved) || typeof saved[0] !== 'string' || saved.length > 3) return;
+	const cursor = saved.length > 1 ? loadPosition(saved[1]) : undefined;
+	const readThrough = saved.length > 2 ? loadPosition(saved[2]) : cursor;
+	if ((saved.length > 1 && !cursor) || (saved.length > 2 && !readThrough)) return;
+	return [saved[0], { cursor, readThrough }];
+}
+function samePosition(a: LogPosition | undefined, b: LogPosition | undefined): boolean {
+	return a === b || (a !== undefined && b !== undefined && comparePositions(a, b) === 0);
+}
 const MAX_CURSOR_LOGS = 1024;
 function isLogKey(value: unknown): value is number {
 	return typeof value === 'number' && Number.isFinite(value) && value >= 0;
@@ -1159,27 +1175,25 @@ function loadCursors(
 		if (!shared || !Array.isArray(shared.logs) || shared.logs.length > MAX_CURSOR_LOGS) return;
 		from = shared;
 		for (const log of shared.logs) {
-			const readThrough = Array.isArray(log) && typeof log[0] === 'string' ? loadPosition(log[1]) : undefined;
-			if (!readThrough) return;
-			logs.set(log[0], { cursor: readThrough, readThrough });
+			const loaded = Array.isArray(log) && log.length < 3 ? loadCursor(log) : undefined;
+			if (!loaded) return;
+			logs.set(loaded[0], loaded[1]);
 		}
 		own = saved;
 	} else if (saved && typeof saved === 'object') {
 		from = saved;
 		own = from.logs;
 	}
-	const { node, generation, run } = from ?? {};
-	if (typeof generation !== 'string' || typeof node !== 'string' || typeof run !== 'string') return;
+	const { node, generation } = from ?? {};
+	if (typeof generation !== 'string' || typeof node !== 'string') return;
 	if (!Array.isArray(own) || own.length > MAX_CURSOR_LOGS) return;
 	for (const log of own) {
-		if (!Array.isArray(log) || typeof log[0] !== 'string') return;
-		const cursor = loadPosition(log[1]);
-		const readThrough = loadPosition(log[2]);
-		if (!cursor || !readThrough) return;
-		logs.set(log[0], { cursor, readThrough });
+		const loaded = loadCursor(log);
+		if (!loaded) return;
+		logs.set(loaded[0], loaded[1]);
 	}
 	if (logs.size === 0 || logs.size > MAX_CURSOR_LOGS) return;
-	return { source: { node, generation, run }, logs };
+	return { source: { node, generation }, logs };
 }
 function sameCursors(a: Map<string, LogCursor> | undefined, b: Map<string, LogCursor>): boolean {
 	if (a?.size !== b.size) return false;
@@ -1187,8 +1201,8 @@ function sameCursors(a: Map<string, LogCursor> | undefined, b: Map<string, LogCu
 		const other = a.get(origin);
 		if (
 			!other ||
-			comparePositions(other.cursor, position.cursor) !== 0 ||
-			comparePositions(other.readThrough, position.readThrough) !== 0
+			!samePosition(other.cursor, position.cursor) ||
+			!samePosition(other.readThrough, position.readThrough)
 		)
 			return false;
 	}
@@ -1223,7 +1237,10 @@ type TopicState = {
 			previousKey?: number;
 			late?: boolean;
 			origin?: number;
-			/** Its transaction log, and that log's position just before its transaction: what the log's cursor holds at. */
+			/**
+			 * Its transaction log, and that log's position just before its transaction: what the log's cursor holds at.
+			 * With a log and no position, it came from a log read by key.
+			 */
 			log?: string;
 			before?: LogPosition;
 		}
@@ -2285,7 +2302,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 			!(subscription.consumer instanceof Delivery || isPullable(subscription))
 		)
 			return;
-		const positions: Map<string, LogPosition> | undefined = subscription.logCursors();
+		const positions: Map<string, LogPosition | undefined> | undefined = subscription.logCursors();
 		if (!positions) return null;
 		const thisNode = getThisNodeName();
 		const logs = new Map<string, LogCursor>();
@@ -2299,7 +2316,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 			if (key < lowest) lowest = key;
 			const origin = log === 'local' ? thisNode : log;
 			const position = origin === undefined ? undefined : logs.get(origin);
-			if (!position || before === undefined) {
+			if (!position) {
 				unplaced = true;
 				return;
 			}
@@ -2317,7 +2334,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 			const key = event?.localTime;
 			if (typeof key === 'number' && !event.fromScan) hold(key, event[LOG_NAME], event[LOG_BEFORE], false);
 		}
-		// a delivery with no log position holds every log where it was
+		// a delivery from no known log holds every log where it was
 		if (unplaced) return null;
 		return { logs, lowest };
 	}
@@ -2326,15 +2343,13 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		// whatever was sent with a key below the lowest held one is not among the held, so it was taken
 		const takenThrough = positions.lowest === Infinity ? undefined : positionBefore(positions.lowest);
 		const generation = state.subscription.databaseGeneration;
-		const run = processRun();
 		const changed =
 			!state.cursorsLive ||
 			state.cursorSource?.generation !== generation ||
-			state.cursorSource.run !== run ||
 			entry.takenThrough !== takenThrough ||
 			!sameCursors(state.cursors, positions.logs);
 		state.cursors = positions.logs;
-		if (changed) state.cursorSource = { node: getThisNodeName(), generation, run };
+		if (changed) state.cursorSource = { node: getThisNodeName(), generation };
 		state.cursorsLive = true;
 		entry.takenThrough = takenThrough;
 		return changed;
@@ -2463,25 +2478,24 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 					shared = { source: state.cursorSource, logs: state.cursors };
 					(sharedCursors ??= new Map()).set(database, shared);
 				}
-				if (
-					shared?.source.generation === state.cursorSource.generation &&
-					shared.source.run === state.cursorSource.run
-				) {
+				if (shared?.source.generation === state.cursorSource.generation) {
 					// every log it differs in is written out whole, so it takes nothing else from the shared vector
 					const own: SavedCursor[] = [];
-					for (const [origin, { cursor, readThrough }] of state.cursors) {
-						const through = shared.logs.get(origin)?.readThrough;
-						if (!through || comparePositions(cursor, through) !== 0 || comparePositions(readThrough, through) !== 0)
-							own.push([origin, savePosition(cursor), savePosition(readThrough)]);
+					for (const [origin, position] of state.cursors) {
+						const through = shared.logs.get(origin);
+						const same =
+							through &&
+							samePosition(position.cursor, through.readThrough) &&
+							samePosition(position.readThrough, through.readThrough);
+						if (!same) own.push(saveCursor(origin, position));
 					}
 					// a log the topic has no position in is one it reads from the start
-					const start = savePosition(LOG_START);
-					for (const origin of shared.logs.keys()) if (!state.cursors.has(origin)) own.push([origin, start, start]);
+					for (const origin of shared.logs.keys())
+						if (!state.cursors.has(origin)) own.push([origin, savePosition(LOG_START)]);
 					saved.cursors = own;
 				} else {
 					const logs: SavedCursor[] = [];
-					for (const [origin, { cursor, readThrough }] of state.cursors)
-						logs.push([origin, savePosition(cursor), savePosition(readThrough)]);
+					for (const [origin, position] of state.cursors) logs.push(saveCursor(origin, position));
 					saved.cursors = { ...state.cursorSource, logs };
 				}
 			}
@@ -2515,7 +2529,8 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 			const cursors: SharedCursors = (record.cursors = {});
 			for (const [database, { source, logs }] of sharedCursors) {
 				cursors[database] = { ...source, logs: [] };
-				for (const [origin, { readThrough }] of logs) cursors[database].logs.push([origin, savePosition(readThrough)]);
+				for (const [origin, { readThrough }] of logs)
+					cursors[database].logs.push(readThrough ? [origin, savePosition(readThrough)] : [origin]);
 			}
 		}
 		const awaitingRelease = [];

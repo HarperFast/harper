@@ -149,10 +149,8 @@ import {
 	withReplacedGeneration,
 	type CertifiedFloors,
 	type MemberBoundary,
-	LOG_START,
 	comparePositions,
 	positionUsable,
-	processRun,
 	usableCursor,
 	type LogCursor,
 	type LogPosition,
@@ -2294,7 +2292,7 @@ type ProgressState = {
 	/** A resumed replay left committed entries to live delivery, so its floor stays at the requested start. */
 	replayLeftEntriesToLive: boolean;
 	/** The log positions a subscription that replays nothing registered at, which it reports until it is live. */
-	registeredCursors: Map<string, LogPosition> | undefined;
+	registeredCursors: Map<string, LogPosition | undefined> | undefined;
 	/** A checkpoint replay ended at or before where the broadcast is, so the broadcast's log positions are its own. */
 	broadcastPassedReplay?: boolean;
 	/**
@@ -2401,19 +2399,23 @@ function resumableCursors(request: any, auditStore: any): ResumeCursors | undefi
 	if (!(saved?.logs instanceof Map) || typeof saved.takenThrough !== 'number') return;
 	auditStore.loadLogs?.();
 	if (!saved.logs.has('local') || !auditStore.logByName) return;
-	const here = { node: getThisNodeName(), generation: getDatabaseGeneration(auditStore)?.id, run: processRun() };
-	// another node's or generation's positions name nothing in these logs, wherever they point
-	if (!positionUsable(LOG_START, saved.savedBy, here, LOG_START)) return;
+	const here = { node: getThisNodeName(), generation: getDatabaseGeneration(auditStore)?.id };
+	if (!positionUsable(saved.savedBy, here)) return;
 	const logs = new Map<string, LogCursor | undefined>();
 	for (const [logName, position] of saved.logs) {
 		const log = auditStore.logByName.get(logName);
 		if (!log) continue;
-		if (!(position?.cursor?.sequence >= 0 && position.readThrough?.sequence >= 0)) return;
-		// only a position of an earlier run is checked against where this process found the log's end
-		const opened = saved.savedBy.run === here.run ? undefined : log.getStats?.().openedPosition;
-		logs.set(logName, usableCursor(position, saved.savedBy, here, opened));
+		if (!position || !isLogPosition(position.cursor) || !isLogPosition(position.readThrough)) return;
+		logs.set(
+			logName,
+			usableCursor(position, saved.savedBy, here, (through) => auditStore.positionAfter(log, through) !== undefined)
+		);
 	}
 	return { takenThrough: saved.takenThrough, logs: logs as Map<string, LogCursor>, savedBy: saved.savedBy };
+}
+
+function isLogPosition(position: any): boolean {
+	return position === undefined || (position.sequence >= 0 && position.offset >= 0 && position.timestamp >= 0);
 }
 
 function resumeRefusal(auditStore: any, generationId: string | undefined, cursor: number): Error | undefined {
@@ -13617,9 +13619,10 @@ export function makeTable(options): TableResourceClass {
 	/**
 	 * By transaction-log name, the position just after the last transaction the subscription has read whole from the
 	 * log: a read from it returns what the subscription has not been sent. Undefined when that is not known
-	 * now (a resumed replay still running, a pass dispatching, a log that could not be read).
+	 * now (a resumed replay still running, a pass dispatching, a log that could not be read); a log's own value is
+	 * undefined when the transaction before its place could not be found.
 	 */
-	function subscriptionLogCursors(subscription: any): Map<string, LogPosition> | undefined {
+	function subscriptionLogCursors(subscription: any): Map<string, LogPosition | undefined> | undefined {
 		if (!isSubscriptionActive(subscription)) return;
 		const progress: ProgressState = subscription.progressState;
 		// events held back until it is live are in no queue a consumer can see, so its position stays where it registered

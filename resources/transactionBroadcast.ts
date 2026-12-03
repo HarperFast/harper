@@ -210,7 +210,7 @@ function releaseLogPositions(databaseSubscriptions: any) {
  * log to every subscriber registered at the time. Undefined while a pass is dispatching, and once a failed read has
  * stopped progress.
  */
-export function logPositions(subscription: any): Map<string, LogPosition> | undefined {
+export function logPositions(subscription: any): Map<string, LogPosition | undefined> | undefined {
 	const subscriptions = subscription.subscriptions?.tables?.envs;
 	if (!subscription.keepsCursors || !subscriptions || subscriptions.dispatching) return;
 	const range = subscriptions.auditStore?.subscriptionLogRange;
