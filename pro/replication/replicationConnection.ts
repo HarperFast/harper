@@ -6856,7 +6856,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	// Blobs whose file was (or is being) repaired IN PLACE (#699): these are files a committed
 	// record already references, so they must never enter a decode-failure/relocation cleanup list.
 	const inPlaceRepairedBlobs = new WeakSet();
-	// Only files a repair_blob_data answer minted may go in its not-kept cleanup; allocated on a link's first sweep.
+	// Only files a repair_blob_data answer minted may go in its not-kept cleanup.
 	let sweepMintedBlobs: WeakSet<object> | undefined;
 	let sweepSaves: WeakMap<object, Promise<unknown>> | undefined;
 	// Latch a resume's leading-duplicate repair window OFF once the resumed stream has passed the
@@ -13469,7 +13469,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					// down here. Classify the failure to decide whether the resume cursor holds or advances.
 					saveFailed = true;
 					if (sweepDelivery) {
-						// Outside the stream: no cursor hold, budget charge, withheld marker or copy failure (harper-pro#684).
+						// Outside the stream: no cursor hold, budget charge, withheld marker or copy failure.
 						logger.warn?.(connectionId, `Blob repair fetch of ${blobId} for record ${id} failed`, err);
 						stream.sweepFailed = true;
 						if (sweepMintedBlobs?.has(localBlob)) deleteBlob(localBlob);

@@ -68,7 +68,7 @@ export async function repairBlobs(
 			break;
 		}
 
-		// The bytes must land in the file the stored row references; one damaged blob per row, as in #699.
+		// The bytes must land in the file the stored row references; one damaged blob per row.
 		let stored: any;
 		let repairOrigin: string | undefined;
 		try {
@@ -219,7 +219,7 @@ export function repairOnWorker(worker: any, dbName: string): Promise<RepairResul
 	});
 }
 
-// One owning worker at a time, so two threads never repair the same record's blob (harper-pro#684).
+// One owning worker at a time, so two threads never repair the same record's blob.
 export async function repairBlobsWhereConnected(
 	dbName: string,
 	deps: {
