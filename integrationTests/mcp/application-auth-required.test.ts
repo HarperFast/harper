@@ -188,6 +188,7 @@ suite('MCP application profile: authentication.required (#4344)', (ctx: ContextW
 			const refusedText = await refused.text();
 			strictEqual(refused.status, 403, `${url} ${refusedText}`);
 			deepStrictEqual(JSON.parse(refusedText), { error: 'origin_not_allowed' });
+			strictEqual(refused.headers.get('vary'), 'Origin');
 			strictEqual(refused.headers.get('www-authenticate'), null);
 			const allowed = await fetch(url, { ...init, headers: { ...headers, Origin: ALLOWED_ORIGIN } });
 			await allowed.text();

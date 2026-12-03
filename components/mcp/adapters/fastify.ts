@@ -136,7 +136,6 @@ function send(reply: FastifyLikeReply, res: NormResponse): void {
 		return;
 	}
 
-	// 202/204/4xx with empty body.
 	reply.send();
 }
 

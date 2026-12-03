@@ -197,7 +197,11 @@ function isOriginAllowed(profile: McpProfile, origin: string | undefined): boole
  * answers, so a refused Origin gets 403, not 401, and learns nothing about its credential (MCP 2025-11-25).
  */
 export function mcpOriginRefusal(profile: McpProfile, origin: string | undefined): NormResponse | undefined {
-	return isOriginAllowed(profile, origin) ? undefined : jsonResponse(403, { error: 'origin_not_allowed' });
+	if (isOriginAllowed(profile, origin)) return undefined;
+	const refused = jsonResponse(403, { error: 'origin_not_allowed' });
+	// Answered before `authentication`, which adds `Vary: Origin` to CORS-dependent responses.
+	refused.headers.Vary = 'Origin';
+	return refused;
 }
 
 /**
@@ -462,7 +466,7 @@ async function handleGet(request: NormRequest): Promise<NormResponse> {
 	// Before the claim's await, so a log notification sent during it is not dropped.
 	record.logLevel = session.logLevel;
 	if (!(await claimSubscriptionOwner(sessionId, record.streamToken)) || getRegisteredSession(sessionId) !== record) {
-		record.queue.emit('close');
+		record.queue.close();
 		return (await loadSession(sessionId))
 			? { status: 503, headers: { 'Retry-After': '1' } }
 			: { status: 404, headers: {} };

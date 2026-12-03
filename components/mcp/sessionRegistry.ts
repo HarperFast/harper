@@ -84,7 +84,7 @@ function pruneIdleSessions(): void {
 		// has refreshed `lastSeen` within the idle window.
 		if (record.queue.resolveNext !== null || record.queue.hasDataListeners) continue;
 		if (record.lastSeen < cutoff) {
-			record.queue.emit('close');
+			record.queue.close();
 			registry.delete(id);
 		}
 	}
@@ -104,9 +104,9 @@ export function registerSession(
 	pruneIdleSessions();
 	const existing = registry.get(sessionId);
 	if (existing) {
-		// A client that opens a second GET on the same session id supersedes
-		// the first. Close the prior stream so callers don't dangle.
-		existing.queue.emit('close');
+		// A client that opens a second GET on the same session id supersedes the first. `close()`, not an
+		// emitted 'close', so a GET whose SSE stream attaches after this still sees the queue closed.
+		existing.queue.close();
 	}
 	const last = lastEventId === undefined ? undefined : parseEventId(lastEventId);
 	const resumed =
@@ -179,7 +179,7 @@ export function unregisterSession(sessionId: string): void {
 	const record = registry.get(sessionId);
 	if (!record) return;
 	registry.delete(sessionId);
-	record.queue.emit('close');
+	record.queue.close();
 }
 
 export function getRegisteredSession(sessionId: string): RegisteredSession | undefined {

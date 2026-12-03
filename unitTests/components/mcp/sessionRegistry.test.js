@@ -257,6 +257,12 @@ describe('mcp/sessionRegistry', () => {
 			}
 		});
 
+		it('closes a superseded record for good, so a stream that attaches later still sees it closed', () => {
+			const first = registerSession('r1', 'application', SUPER);
+			registerSession('r1', 'application', SUPER);
+			assert.equal(first.queue.closed, true);
+		});
+
 		it('drops a frame pushed through a superseded record, so a resumed stream never repeats an id', () => {
 			const first = registerSession('r1', 'application', SUPER);
 			framesOf(first);
@@ -283,7 +289,6 @@ describe('mcp/sessionRegistry', () => {
 
 		it('any other GET starts a new stream whose ids no earlier stream used', () => {
 			const ids = [];
-			// Each stream sends one frame while it holds the registry entry.
 			const live = (rec) => {
 				assert.equal(rec.nextEventId, 0);
 				assert.deepEqual(rec.replayBuffer, [], 'no other stream is replayed');
