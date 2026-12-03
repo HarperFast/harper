@@ -130,6 +130,8 @@ export function sendServerRequest(args: {
 		err.code = -32601;
 		return Promise.reject(err);
 	}
+	const full = overCapacity(sessionId);
+	if (full) return Promise.reject(full);
 	let wireParams = params;
 	if (method === 'elicitation/create' || method === 'sampling/createMessage') {
 		if (!gatedFieldsSentAsRead(params)) {
@@ -140,6 +142,9 @@ export function sendServerRequest(args: {
 			} catch (cause) {
 				return Promise.reject(new Error(`'${method}' params cannot be sent as JSON`, { cause }));
 			}
+			// Again: a `toJSON` may have sent a request of its own.
+			const fullAfterCopy = overCapacity(sessionId);
+			if (fullAfterCopy) return Promise.reject(fullAfterCopy);
 		}
 		const undeclared = undeclaredRequestShape(method, wireParams, clientCapabilities);
 		if (undeclared) {
@@ -147,12 +152,6 @@ export function sendServerRequest(args: {
 			err.code = -32602;
 			return Promise.reject(err);
 		}
-	}
-	if (pending.size >= MAX_PENDING) {
-		return Promise.reject(new Error('too many in-flight server→client requests'));
-	}
-	if (countSessionPending(sessionId) >= MAX_PENDING_PER_SESSION) {
-		return Promise.reject(new Error('too many in-flight server→client requests for this session'));
 	}
 	ensureItcWired();
 	// UUID, not a per-worker counter: in a multi-worker deployment two workers would
@@ -176,6 +175,14 @@ export function sendServerRequest(args: {
 	});
 }
 
+function overCapacity(sessionId: string): Error | undefined {
+	if (pending.size >= MAX_PENDING) return new Error('too many in-flight server→client requests');
+	if (countSessionPending(sessionId) >= MAX_PENDING_PER_SESSION) {
+		return new Error('too many in-flight server→client requests for this session');
+	}
+	return undefined;
+}
+
 const FORM_ONLY: Readonly<Record<string, unknown>> = Object.freeze({ form: Object.freeze({}) });
 const NONE: Readonly<Record<string, unknown>> = Object.freeze({});
 const GATED_PARAM_FIELDS = ['mode', 'tools', 'toolChoice'];
@@ -186,18 +193,22 @@ const GATED_PARAM_FIELDS = ['mode', 'tools', 'toolChoice'];
  */
 function gatedFieldsSentAsRead(params: unknown): boolean {
 	if (params === undefined) return true;
-	if (!params || typeof params !== 'object' || 'toJSON' in params) return false;
-	const proto = Object.getPrototypeOf(params);
-	if (proto !== Object.prototype && proto !== null) return false;
-	for (const field of GATED_PARAM_FIELDS) {
-		const descriptor = Object.getOwnPropertyDescriptor(params, field);
-		if (descriptor && (!descriptor.enumerable || !('value' in descriptor))) return false;
+	if (!params || typeof params !== 'object') return false;
+	try {
+		if ('toJSON' in params) return false;
+		const proto = Object.getPrototypeOf(params);
+		if (proto !== Object.prototype && proto !== null) return false;
+		for (const field of GATED_PARAM_FIELDS) {
+			const descriptor = Object.getOwnPropertyDescriptor(params, field);
+			if (descriptor && (!descriptor.enumerable || !('value' in descriptor))) return false;
+		}
+		return true;
+	} catch {
+		return false; // a revoked Proxy, say: the copy rejects it
 	}
-	return true;
 }
 
 /**
- * Why a client that declared the method's capability still cannot take this request, or `undefined` when it can.
  * MCP 2025-11-25: a server MUST NOT send an elicitation in a mode the client did not declare (`elicitation: {}` is
  * form mode only, and a request without `mode` is form mode), nor a sampling request with `tools` to a client that
  * did not declare `sampling.tools`.
