@@ -2573,7 +2573,7 @@ export async function resolveCopyFrameStoredBlobs(
 			// undecodable: not provably saving, so the checks below decide
 		}
 		if (count !== 1) storedBlob = undefined;
-		if (saving) return { tie: true, repairTargets: null, storedBlob };
+		if (saving && storedBlob) return { tie: true, repairTargets: null, storedBlob };
 	}
 	if (await isDurableIdentityTie(entry, incomingVersion, sourceNodeId, true, verifyBlobs))
 		return storedBlobSaving ? { tie: true, repairTargets: null, storedBlob } : COPY_FRAME_TIED;
@@ -11949,10 +11949,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			// the audited/resequencing path — reintroducing the O(n) copy-time work this avoids. (harper-pro#480)
 			// a copy frame's key is a walk position, not a log key
 			const recordFrameOrigins = !messageIsCopyFrame && recordsOriginCursors();
-			if (copyTailTieBelowKey !== 0 && !messageIsCopyFrame && frameTxnLogKey >= copyTailTieBelowKey) {
+			if (copyTailTieBelowKey !== 0 && !messageIsCopyFrame && frameTxnLogKey >= copyTailTieBelowKey)
 				copyTailTieBelowKey = 0;
-				tiedLogBlobAliases.clear();
-			}
 			const inCopyTail = !messageIsCopyFrame && frameTxnLogKey < copyTailTieBelowKey;
 			// almost every frame holds one origin; a second one allocates
 			let frameOrigin: number | undefined;
@@ -12233,6 +12231,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						(tableDecoder.table?.residency && localSourceNodeId === 0) ||
 						(STORAGE_IS_ROCKSDB && auditRecord.type === 'invalidate'));
 				let receivedBlobs: any[] | undefined;
+				let recordLocalBlobs: any[] | undefined;
 				// Dangling-blob repair pairing (#699): computed only for blob-carrying records in the windows
 				// where identity-tie duplicates occur — every copy frame, a copy's tail and a resume's leading-duplicate tail —
 				// so live replication never pays the existing-entry read. A tie's re-delivered bytes stream
@@ -12363,6 +12362,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							// cleanup below unlink it.
 							if (!inPlaceRepairedBlobs.has(localBlob) && !borrowedAliasBlobs.has(localBlob))
 								(receivedBlobs ??= []).push(localBlob);
+							if (messageIsCopyFrame) (recordLocalBlobs ??= []).push(localBlob);
 							return localBlob;
 						}
 					);
@@ -12536,7 +12536,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						const queued = {
 							version: auditRecord.version,
 							nodeId: localSourceNodeId,
-							blob: receivedBlobs?.length === 1 ? receivedBlobs[0] : undefined,
+							blob: recordLocalBlobs?.length === 1 ? recordLocalBlobs[0] : undefined,
 						};
 						const rowKey = copyRowKey(id);
 						rows.set(rowKey, queued);
@@ -13407,8 +13407,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		const streamKey = getBlobTransferKey(blobId, transferId);
 		const tiedAlias = repairTarget || tiedLogBlobAliases.size === 0 ? undefined : tiedLogBlobAliases.get(streamKey);
 		if (tiedAlias) {
-			const aliasPath = getFilePathForBlob(tiedAlias.blob);
-			if (aliasPath && existsSync(aliasPath)) {
+			let aliasPath: string | undefined;
+			if (
+				blobSaveInFlight(tiedAlias.blob) ||
+				((aliasPath = getFilePathForBlob(tiedAlias.blob)) && existsSync(aliasPath))
+			) {
 				borrowedAliasBlobs.add(tiedAlias.blob);
 				discardIncomingBlobStream(remoteBlob);
 				return tiedAlias.blob;
@@ -13523,6 +13526,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					// `await Promise.all(outstandingBlobsToFinish)` is waiting on; we deliberately do NOT tear
 					// down here. Classify the failure to decide whether the resume cursor holds or advances.
 					saveFailed = true;
+					for (const [key, alias] of tiedLogBlobAliases) if (alias.blob === localBlob) tiedLogBlobAliases.delete(key);
 					if (isReplicationConnectionClosedError(err)) {
 						// The connection closed mid-blob (e.g. a peer worker restart in the deploy_component
 						// lifecycle). Clamp like any transient gap so the reconnect re-requests it, but skip the
