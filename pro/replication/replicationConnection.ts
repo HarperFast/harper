@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { shardingNativeRoots, shardingBaselineState } from '../../resources/shardingCompleteness.ts';
 import {
 	shardingInitialFloor,
@@ -270,6 +271,7 @@ import {
 	deleteBlob,
 	saveBlob,
 	getFileId,
+	getFilePathForBlob,
 	findBlobsInObject,
 	blobFileMissingOrIncompleteAsync,
 	openStoredBlobBody,
@@ -2511,23 +2513,13 @@ export async function collectBlobRepairTargets(
 function copyRowKey(id: unknown): unknown {
 	if (typeof id === 'string') return id.startsWith('\u0000') ? '\u0000s' + id : id;
 	return typeof id === 'object' && id !== null
-		? '\u0000o' + JSON.stringify(id, (_key, value) => (typeof value === 'bigint' ? { $bigint: String(value) } : value))
+		? '\u0000o' +
+				JSON.stringify(id, (_key, value) =>
+					typeof value === 'bigint' || (typeof value === 'number' && !Number.isFinite(value))
+						? { [`$${typeof value}`]: String(value) }
+						: value
+				)
 		: id;
-}
-
-/** One blob is the only shape an incoming blob pairs with unambiguously. */
-function singleStoredBlob(value: unknown): any {
-	let single: any;
-	let count = 0;
-	try {
-		findBlobsInObject(value, (blob: any) => {
-			single = blob;
-			count++;
-		});
-	} catch {
-		return undefined;
-	}
-	return count === 1 ? single : undefined;
 }
 
 const COPY_TAIL_CLOCK_SKEW_MS = 60_000;
@@ -2567,21 +2559,24 @@ export async function resolveCopyFrameStoredBlobs(
 	}
 	if (entry == null || entry.version !== incomingVersion || (entry.nodeId ?? 0) !== sourceNodeId)
 		return COPY_FRAME_NOT_TIED;
+	let storedBlob: any;
 	if (storedBlobSaving) {
 		let saving = false;
+		let count = 0;
 		try {
 			findBlobsInObject(entry.value, (blob: any) => {
+				storedBlob = blob;
+				count++;
 				if (storedBlobSaving(blob)) saving = true;
 			});
 		} catch {
 			// undecodable: not provably saving, so the checks below decide
 		}
-		if (saving) return { tie: true, repairTargets: null, storedBlob: singleStoredBlob(entry.value) };
+		if (count !== 1) storedBlob = undefined;
+		if (saving) return { tie: true, repairTargets: null, storedBlob };
 	}
 	if (await isDurableIdentityTie(entry, incomingVersion, sourceNodeId, true, verifyBlobs))
-		return storedBlobSaving
-			? { tie: true, repairTargets: null, storedBlob: singleStoredBlob(entry.value) }
-			: COPY_FRAME_TIED;
+		return storedBlobSaving ? { tie: true, repairTargets: null, storedBlob } : COPY_FRAME_TIED;
 	const repairTargets = await collectBlobRepairTargets(
 		tableDecoder,
 		id,
@@ -6897,16 +6892,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	// getEntry would be a pure miss tax.
 	const repairWindowMissRunByNode = new Map<number | undefined, number>();
 	const repairDeclines: Record<string, number> = {};
-	// While a frame's log key is below this, a blob-carrying log frame gets the copy frame's stored-entry decision:
-	// the copy's tail re-delivers entries the walk already copied, and an applied re-delivery re-points the row at
-	// a fresh save that no reconnect re-sends, since resume is by key and the entry's key can sit below it. A
-	// re-delivered tie was appended before COPY_COMPLETE was sent, and the tail replays in append order, so the
-	// first frame keyed past COPY_COMPLETE, allowing for clock skew, ends the window. 0 when closed.
+	// The copy-tail duplicate window (replication/DESIGN.md note 8): log frames keyed below it are checked for a tie.
+	// 0 when closed.
 	let copyTailTieBelowKey = 0;
-	// Blob-carrying copy rows queued for apply and not yet committed: the tail follows COPY_COMPLETE at once, so a
-	// re-delivery can arrive before the walk's row is readable.
+	// Not yet readable when the tail's re-delivery of them can arrive.
 	const queuedCopyRows = new Map<string, Map<unknown, { version: number; nodeId: number; blob: any }>>();
-	// (rows, key, entry) triples, as a body queued them
 	function releaseQueuedCopyRows(queued: any[]) {
 		for (let i = 0; i < queued.length; i += 3)
 			if (queued[i].get(queued[i + 1]) === queued[i + 2]) queued[i].delete(queued[i + 1]);
@@ -6916,6 +6906,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	// Log-frame transfers of a tied record, by stream key, to the row's stored blob. The sender streams a file once
 	// for every record of its send, so a later record sharing a dropped transfer takes the same file instead.
 	const tiedLogBlobAliases = new Map<string, { blob: any; at: number }>();
+	// a committed row's file, which a later record's decode-failure cleanup must not unlink
+	const borrowedAliasBlobs = new WeakSet();
 	// Blob-transfer ids whose record was skipped as an identity tie. The chunk handler drops their chunks on sight,
 	// so a blob whose bytes arrive after its record never opens a stream no consumer will ever drain.
 	// Retired by the blob's own final chunk, by a record that does apply the same transfer, or by
@@ -12255,15 +12247,13 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					else if (frameOrigin !== localSourceNodeId && !frameMoreOrigins?.includes(localSourceNodeId))
 						(frameMoreOrigins ??= []).push(localSourceNodeId);
 				}
-				// Skipped before decode, so it mints no file the row could be re-pointed at; its key still counts. Only
-				// with one blob to alias: the sender streams a file once for every record of its send.
+				// Skipped before decode, so it mints no file the row could be re-pointed at; its key still counts.
 				const tiedStoredBlob =
 					!messageIsCopyFrame && copyStored?.tie
 						? queuedCopyTie
 							? queuedCopyRow.blob
 							: copyStored.storedBlob
 						: undefined;
-				if (connectionSuperseded()) return;
 				if (tiedStoredBlob && discardTiedRecordBlobs(auditRecord, tableDecoder, id, false, tiedStoredBlob)) {
 					if (!inCopyMode && !recordedFrameTxnLogKey && localSourceNodeId !== 0) {
 						recordedFrameTxnLogKey = true;
@@ -12371,7 +12361,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							// An in-place-repaired blob is a file a committed record already references (possibly a
 							// coalesced reuse from an earlier record in this message) — never let the decode-failure
 							// cleanup below unlink it.
-							if (!inPlaceRepairedBlobs.has(localBlob)) (receivedBlobs ??= []).push(localBlob);
+							if (!inPlaceRepairedBlobs.has(localBlob) && !borrowedAliasBlobs.has(localBlob))
+								(receivedBlobs ??= []).push(localBlob);
 							return localBlob;
 						}
 					);
@@ -13416,9 +13407,13 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		const streamKey = getBlobTransferKey(blobId, transferId);
 		const tiedAlias = repairTarget || tiedLogBlobAliases.size === 0 ? undefined : tiedLogBlobAliases.get(streamKey);
 		if (tiedAlias) {
-			inPlaceRepairedBlobs.add(tiedAlias.blob);
-			discardIncomingBlobStream(remoteBlob);
-			return tiedAlias.blob;
+			const aliasPath = getFilePathForBlob(tiedAlias.blob);
+			if (aliasPath && existsSync(aliasPath)) {
+				borrowedAliasBlobs.add(tiedAlias.blob);
+				discardIncomingBlobStream(remoteBlob);
+				return tiedAlias.blob;
+			}
+			tiedLogBlobAliases.delete(streamKey);
 		}
 		// A record that IS being applied always outranks a tombstone for the same transfer. A matching
 		// file id alone is insufficient: adjacent copy records can share an id while requiring distinct
