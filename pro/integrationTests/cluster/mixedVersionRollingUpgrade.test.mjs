@@ -305,8 +305,22 @@ for (const previousInstall of PREVIOUS_INSTALLS) {
 				}
 				for (const [id, { payload }] of expected[ITEM]) {
 					if (payload === undefined) continue;
-					const response = await fetch(`${node.httpURL}/${ITEM}/${encodeURIComponent(id)}.payload`, { signal });
-					const body = await response.text();
+					let response;
+					let body;
+					try {
+						response = await fetch(`${node.httpURL}/${ITEM}/${encodeURIComponent(id)}.payload`, { signal });
+						body = await response.text();
+					} catch (error) {
+						// a sized blob found pending replication after its head was written drops the socket instead of answering 503 (#3285)
+						const closeCode = error?.cause?.code;
+						const socketClosed =
+							error instanceof TypeError &&
+							(closeCode === 'UND_ERR_SOCKET' ||
+								closeCode === 'ECONNRESET' ||
+								(response !== undefined && closeCode === 'UND_ERR_RES_CONTENT_LENGTH_MISMATCH'));
+						if (signal.aborted || !socketClosed) throw error;
+						return `${ITEM} ${id} blob read was cut off (${response ? 'body' : 'before headers'}): ${error.message}, ${error.cause.message}`;
+					}
 					if (response.status !== 200)
 						return `${ITEM} ${id} blob read returned ${response.status}: ${body.slice(0, 200)}`;
 					if (body !== payload)
