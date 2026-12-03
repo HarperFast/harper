@@ -98,7 +98,7 @@ thread record carries nothing but measures and its `count`, which the thread cou
 the fold keeps `total`/`ratio` on non-thread actions only, so a `ratio` on a thread record is
 always a caller's measure.
 
-## A bucketed read returns the mean stored row (`resources/analytics/read.ts`)
+### A bucketed read returns the mean stored row (`resources/analytics/read.ts`)
 
 `get_analytics` with `bucket_ms` folds rows into one per (epoch bucket, node, series) in `bucketResults`. A stored row's measures can be gauges or per-period deltas (the RocksDB counters, `resource-usage`) with nothing to tell them apart, so every numeric measure, `count` and `period` included, is averaged: the mean of deltas over the mean of periods is their rate, exactly. Only per-observation statistics (`mean`, `median`, `pN`) weigh by `count`; `ratio` is recomputed as Σtotal/Σcount over every row carrying both, because a single-sample period is stored without one, and a peer's row folds into itself; `max[A-Z]` measures take the max (`MAX_MEASURE_NAME`, shared with the writer); a `cumulative` series is replaced by its newest row; `bucketRows` restores totals.
 
