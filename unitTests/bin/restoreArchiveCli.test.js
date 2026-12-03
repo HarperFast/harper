@@ -251,6 +251,29 @@ describe('restore_backup file= from the CLI', () => {
 		await assert.rejects(runBackupCommand('restore_backup'), /pass file=orders.tar.gz/);
 	});
 
+	it('reads the word after --ROOTPATH as the install path, not a stray word', async () => {
+		let uploaded = false;
+		commonUtilsModule.httpRequest = async (options, body) => {
+			for await (const _chunk of body);
+			uploaded = true;
+			return { statusCode: 200, body: JSON.stringify({ job_id: 'j', archive_sha256: 'a'.repeat(64) }) };
+		};
+		process.argv = [
+			'node',
+			'harper',
+			'restore_backup',
+			'--ROOTPATH',
+			testDir,
+			'database=orders',
+			`file=${archive}`,
+			'target=example.com',
+		];
+		await runBackupCommand('restore_backup');
+		assert.ok(uploaded);
+		process.argv = ['node', 'harper', 'restore_backup', '--ROOTPATH', testDir, 'orders.tar.gz', 'database=orders'];
+		await assert.rejects(runBackupCommand('restore_backup'), /pass file=orders.tar.gz/);
+	});
+
 	it('refuses options offline resume would ignore', async () => {
 		const { resolveDatabasePath } = require('#src/resources/databases');
 		const { restoreReceiptPath } = require('#src/dataLayer/restoreReceipt');

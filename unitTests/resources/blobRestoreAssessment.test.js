@@ -202,6 +202,26 @@ describe('restored blob assessment', function () {
 			assert.strictEqual((await assessBlobReferences({ [name]: Table })).highestFileId, 0);
 			assert.ok((await highestAuditedBlobFileId(Table.auditStore)) >= fileId);
 		});
+
+		it('skips an entry that will not decode, as replay and the orphan scan do', async function () {
+			if (isLMDB) this.skip();
+			const { Table } = newTable();
+			await putBlob(Table, 1);
+			const auditStore = Table.auditStore;
+			const highest = await highestAuditedBlobFileId(auditStore);
+			const [first] = auditStore.getRange({ start: 1, snapshot: false });
+			const undecodable = {
+				tableId: first.tableId,
+				getValue() {
+					throw new Error('Record references a shared structure missing on this node');
+				},
+			};
+			const withUndecodable = {
+				tableStores: auditStore.tableStores,
+				getRange: (options) => [undecodable, ...auditStore.getRange(options)],
+			};
+			assert.strictEqual(await highestAuditedBlobFileId(withUndecodable), highest);
+		});
 	});
 
 	describe('readBlobFileIdFloor', function () {

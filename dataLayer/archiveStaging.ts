@@ -94,6 +94,8 @@ export interface StagedRecord {
 		quota_bytes: number;
 	};
 	manifest: BackupArchiveManifest | null;
+	/** Installed alone, over the blob roots already here: see `isEngineOnly`. */
+	engine_only: boolean;
 	waived: string[];
 	parts: StagedPart[];
 	generation?: { id: string; epoch: number };
@@ -102,9 +104,12 @@ export interface StagedRecord {
 	proven_at?: number;
 }
 
-/** An archive made with `exclude_blobs`: its engine part is installed alone, over the blob roots already here. */
-export function isEngineOnly(record: Pick<StagedRecord, 'manifest'>): boolean {
-	return record.manifest?.blobs === false;
+/**
+ * An archive made with `exclude_blobs`, or one with no manifest admitted by `allow_engine_only`: its engine
+ * part is installed alone, over the blob roots already here.
+ */
+export function isEngineOnly(record: Pick<StagedRecord, 'engine_only'>): boolean {
+	return record.engine_only === true;
 }
 
 interface StagingPlan {
@@ -299,14 +304,14 @@ export function stagedAreas(record: Pick<StagedRecord, 'parts'>): string[] {
 }
 
 /**
- * The bytes every archive extracted since the quota report was taken wrote under the quota's root, which
- * the report cannot count; all of them when the report has no time. One still staged is read from its `staged.json`, and
+ * The bytes every archive extracted since the quota report measured usage (`quotaMeasuredAt`) wrote under
+ * the quota's root, which the report cannot count; all of them when there is no report. One still staged is read from its `staged.json`, and
  * one installed from the same record where `keepInstalledCharge` moved it. An area with no
  * `staged.json` is still being written or was abandoned mid-extraction, and is skipped: sizing it would
  * mean walking it. A record that is there and cannot be read refuses the admission while it is young
  * enough to charge anything.
  */
-async function stagedSinceReport(reportedAt: number | undefined, plan: StagingPlan): Promise<number> {
+async function stagedSinceReport(measuredAt: number | undefined, plan: StagingPlan): Promise<number> {
 	const locations = new Set(
 		[...databaseRoots(), ...configuredBlobPaths()].map((path) => join(resolve(path), RESTORE_META_DIR))
 	);
@@ -336,7 +341,7 @@ async function stagedSinceReport(reportedAt: number | undefined, plan: StagingPl
 		}
 		const bytes = record?.archive?.quota_bytes;
 		if (!Number.isFinite(bytes) || bytes <= 0) return;
-		if (Number.isFinite(reportedAt) && Number.isFinite(record.created_at) && record.created_at < reportedAt!) return;
+		if (Number.isFinite(measuredAt) && Number.isFinite(record.created_at) && record.created_at < measuredAt!) return;
 		charges.set(id, bytes);
 	};
 	for (const location of locations) {
@@ -358,9 +363,21 @@ async function stagedSinceReport(reportedAt: number | undefined, plan: StagingPl
 	return total;
 }
 
-/** Any report read later than a report's lifetime after an archive is newer than it, so a charge that old charges nothing. */
+/**
+ * host-manager measures usage when its sweep starts and stamps `updatedAt` as it writes each instance's
+ * report, which can be most of a sweep later, so a report counts only an archive this much older than it.
+ */
+export const QUOTA_REPORT_LAG_MS = 2 * 60 * 1000;
+
+/** When the quota report on disk measured usage, at the latest; undefined with none. */
+async function quotaMeasuredAt(): Promise<number | undefined> {
+	const updatedAt = (await getQuotaStatus())?.updatedAt;
+	return updatedAt === undefined ? undefined : updatedAt - QUOTA_REPORT_LAG_MS;
+}
+
+/** Any report still read measured after an archive this old, so a charge that old charges nothing. */
 function oldestChargeThatMatters(): number {
-	return Date.now() - QUOTA_STATUS_MAX_AGE_MS;
+	return Date.now() - QUOTA_STATUS_MAX_AGE_MS - QUOTA_REPORT_LAG_MS;
 }
 
 /**
@@ -441,8 +458,8 @@ export async function keepInstalledCharge(stagingDir: string): Promise<void> {
 	const record = recordToCharge(stagingDir);
 	if (!record || !hasInstalledPart(record)) return;
 	// no report, or one taken since: the next report read counts the archive itself
-	const reportedAt = (await getQuotaStatus())?.updatedAt;
-	if (reportedAt === undefined || reportedAt > record.created_at) return;
+	const measuredAt = await quotaMeasuredAt();
+	if (measuredAt === undefined || measuredAt > record.created_at) return;
 	renameDurably(join(stagingDir, STAGED_RECORD), chargePath(stagingDir));
 }
 
@@ -496,7 +513,7 @@ function lessReserve(available: number, size: number): number {
  * with the archives staged since its report, whose time is read before the sample so it is no later.
  */
 export async function stagingBudgets(plan: StagingPlan): Promise<StagingBudgets> {
-	const reportedAt = (await getQuotaStatus())?.updatedAt;
+	const measuredAt = await quotaMeasuredAt();
 	const remaining = new Map<string, number>();
 	const keys = new Map<StagedPart, readonly string[]>();
 	for (const part of plan.parts) {
@@ -509,7 +526,7 @@ export async function stagingBudgets(plan: StagingPlan): Promise<StagingBudgets>
 		const { available, size, basis } = await getStorageSpaceStats(part.staged);
 		if (basis === 'quota') {
 			if (!(remaining.get(QUOTA_BUDGET)! < Infinity)) {
-				const charged = await stagedSinceReport(reportedAt, plan);
+				const charged = await stagedSinceReport(measuredAt, plan);
 				remaining.set(QUOTA_BUDGET, lessReserve(available - charged, size));
 			}
 		} else if (await isWithinQuotaRoot(part.staged)) {
@@ -543,20 +560,27 @@ export function archiveRouter(
 	plan: StagingPlan,
 	options: {
 		acceptIncompatible: boolean;
-		/** Admit an archive made with `exclude_blobs`, whose records keep the blob files already here. */
+		/**
+		 * Admit an archive made with `exclude_blobs`, whose records keep the blob files already here. One with
+		 * no manifest, which cannot say how it was made, is then taken as one.
+		 */
 		allowEngineOnly: boolean;
 		onManifest: (manifest: BackupArchiveManifest | null, waived: string[]) => void;
 		/** The budgets each part is charged to; each part's filesystem by default. */
 		budgetKeys?: Map<StagedPart, readonly string[]>;
 	}
-): ArchiveRouter {
+): ArchiveRouter & { readonly engineOnly: boolean } {
 	const engine = plan.parts[0];
 	const blobParts = plan.parts.filter((part) => part.kind === 'blobs');
 	const budgetsOf = (part: StagedPart) => options.budgetKeys?.get(part) ?? [String(statSync(part.staged).dev)];
 	const engineBudgets = budgetsOf(engine);
 	const blobBudgets = blobParts.map(budgetsOf);
 	let engineOnly = false;
+	let excludedBy = "the archive's manifest says it was made with exclude_blobs";
 	return {
+		get engineOnly() {
+			return engineOnly;
+		},
 		admitManifest(manifest) {
 			let waived: string[] = [];
 			if (manifest) {
@@ -581,6 +605,10 @@ export function archiveRouter(
 						`The archive has ${manifest.blob_root_count} blob root(s), but this instance has ${blobParts.length} blob path(s); configure matching storage.blobPaths before restoring`
 					);
 				}
+			} else if (options.allowEngineOnly) {
+				// an archive from before manifests (v5.3.2) cannot say it was made with exclude_blobs; the request says so
+				engineOnly = true;
+				excludedBy = 'allow_engine_only restores an archive with no manifest without its blobs';
 			}
 			options.onManifest(manifest, waived);
 		},
@@ -588,9 +616,7 @@ export function archiveRouter(
 			if (segments.length === 1 && segments[0] === 'README.md' && kind === 'file') return null;
 			if (segments[0] !== BLOB_PART) return { root: engine.staged, segments, budgets: engineBudgets };
 			if (engineOnly) {
-				throw new ClientError(
-					`Archive entry ${JSON.stringify(segments.join('/'))} is a blob file, but the archive's manifest says it was made with exclude_blobs`
-				);
+				throw new ClientError(`Archive entry ${JSON.stringify(segments.join('/'))} is a blob file, but ${excludedBy}`);
 			}
 			if (segments.length === 1) {
 				if (kind === 'directory') return null;

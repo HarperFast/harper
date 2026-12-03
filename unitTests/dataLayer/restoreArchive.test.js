@@ -20,6 +20,9 @@ const {
 const { tmpdir } = require('node:os');
 const { basename, dirname, join, relative } = require('node:path');
 const { Readable } = require('node:stream');
+const { gunzipSync, gzipSync } = require('node:zlib');
+const { Packr, unpack } = require('msgpackr');
+const tarStream = require('tar-stream');
 const { JOB_STATUS_ENUM, SYSTEM_TABLE_NAMES } = require('#src/utility/hdbTerms');
 const {
 	closeDatabase,
@@ -29,7 +32,12 @@ const {
 	resolveDatabasePath,
 	table,
 } = require('#src/resources/databases');
-const { createBlob, getBlobPathsForDatabaseName, getFilePathForBlob } = require('#src/resources/blob');
+const {
+	createBlob,
+	decodeFromDatabase,
+	getBlobPathsForDatabaseName,
+	getFilePathForBlob,
+} = require('#src/resources/blob');
 const { setAnalyticsEnabled } = require('#src/resources/analytics/write');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { getOperationFunction } = require('#src/server/serverHelpers/serverUtilities');
@@ -50,6 +58,7 @@ const {
 const { acquireExtractionLock, extractionLockPath } = require('#src/dataLayer/archiveExtractionLock');
 const {
 	mintStagingId,
+	QUOTA_REPORT_LAG_MS,
 	readStagedRecord,
 	removeStagingArea,
 	STAGED_SUFFIX,
@@ -286,6 +295,46 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 	}
 
 	/** Every staging area left for a database, in its storage root and its blob paths. */
+	/** The archive as one made before manifests (v5.3.2), which cannot say whether it carries its blobs. */
+	async function withoutManifest(archive) {
+		const { ARCHIVE_MANIFEST_ENTRY } = require('#src/dataLayer/backupArchiveManifest');
+		const out = tarStream.pack();
+		const chunks = [];
+		out.on('data', (chunk) => chunks.push(chunk));
+		const packed = new Promise((resolve, reject) => {
+			out.on('end', resolve);
+			out.on('error', reject);
+		});
+		const entries = tarStream.extract();
+		entries.on('entry', (header, stream, next) => {
+			if (header.name === ARCHIVE_MANIFEST_ENTRY) {
+				stream.on('end', next);
+				stream.resume();
+			} else stream.pipe(out.entry(header, next));
+		});
+		await new Promise((resolve, reject) => {
+			entries.on('finish', resolve);
+			entries.on('error', reject);
+			entries.end(gunzipSync(archive));
+		});
+		out.finalize();
+		await packed;
+		return gzipSync(Buffer.concat(chunks));
+	}
+
+	/** Moves an archive's time back past the quota report's lag, so a report stamped now measured it. */
+	function predateReport(file) {
+		const record = JSON.parse(readFileSync(file, 'utf8'));
+		record.created_at = Date.now() - QUOTA_REPORT_LAG_MS - 1000;
+		writeFileSync(file, JSON.stringify(record));
+	}
+
+	function predateStaging(name) {
+		for (const area of stagingLeft(name)) {
+			if (existsSync(join(area, 'staged.json'))) predateReport(join(area, 'staged.json'));
+		}
+	}
+
 	function stagingLeft(name) {
 		const dir = resolveDatabasePath(name);
 		const key = restoreMetaKey(dir) + STAGED_SUFFIX;
@@ -568,6 +617,36 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			for (const area of stagingLeft(fixture.name)) rmSync(area, { recursive: true, force: true });
 		});
 
+		it('refuses a blob reference outside the blob paths, whatever accept_unverified_blobs says', async function () {
+			const name = `restore_archive_${process.pid}_${++sequence}`;
+			databases.push(name);
+			const Items = table(definition(name));
+			await putWithBlob(Items, 'a', 'archived', randomBytes(BLOB_BYTES));
+			// a file ID a crafted archive chose, climbing out of the blob root
+			const reference = new Packr({ useRecords: false }).pack([{ size: BLOB_BYTES }, 0, '../../xyz']);
+			const forged = decodeFromDatabase(
+				() => unpack(Buffer.concat([Buffer.from([0xc7, reference.length, 11]), reference])),
+				Items.primaryStore.rootStore
+			);
+			await Items.put({ id: 'forged', label: 'forged', data: forged });
+			await Items.primaryStore.rootStore.flush();
+			const { stagingDir } = await stageArchive(Readable.from([await archiveOf(Items, name)]), {
+				databaseName: name,
+				databaseDir: resolveDatabasePath(name),
+				blobRoots: getBlobPathsForDatabaseName(name),
+				acceptIncompatible: false,
+				restoredFrom: 'upload',
+			});
+			try {
+				await assert.rejects(
+					runRestoreChild('prove-staged', { stagingDir, databaseName: name, acceptUnverifiedBlobs: true }),
+					(error) => error.statusCode === 409 && /1 blob reference\(s\) outside its blob paths/.test(error.message)
+				);
+			} finally {
+				for (const area of stagingLeft(name)) rmSync(area, { recursive: true, force: true });
+			}
+		});
+
 		it('refuses up front, with 507, an upload larger than the space beside the database', async function () {
 			const fixture = await seededDatabase();
 			const payload = Readable.from([fixture.archive]);
@@ -640,8 +719,11 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 				await stage();
 				// the report predates the first archive, so it cannot count it
 				await assert.rejects(stage(), (error) => error.statusCode === 507);
-				// a report taken since counts it
+				// nor can one stamped since, whose usage host-manager may have measured before the archive
 				report(Date.now());
+				await assert.rejects(stage(), (error) => error.statusCode === 507);
+				// a report that measured after the archive counts it
+				predateStaging(fixture.name);
 				await stage();
 				report(before);
 				await assert.rejects(stage(), (error) => error.statusCode === 507);
@@ -753,7 +835,8 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 				assert.strictEqual(chargesLeft().length, 1);
 				// the new database's bytes are on disk, and the report predates them
 				await assert.rejects(stage(), (error) => error.statusCode === 507);
-				// a report taken since counts them itself
+				// a report that measured them since counts them itself
+				for (const charge of chargesLeft()) predateReport(join(metaDir, charge));
 				report(Date.now());
 				await stage();
 				clearStaging();
@@ -767,8 +850,7 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 						return { message: `Starting job with id ${jobId}`, job_id: jobId };
 					}
 				);
-				// elapsed time: the report must be later than the archive, not in the same millisecond
-				await new Promise((resolve) => setTimeout(resolve, 5));
+				predateStaging(name);
 				report(Date.now());
 				await asJob(jobId, () => restoreBackup(queued));
 				const [first] = chargesLeft();
@@ -952,6 +1034,29 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			assert.deepStrictEqual(blobFilesOf(fixture.name), blobsBefore, 'the blob roots are as they were');
 			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
 			assert.strictEqual(restoreMarkerPresent(fixture.dir), false);
+			assert.deepStrictEqual(stagingLeft(fixture.name), []);
+		});
+
+		it('with no manifest, is restored as one made with exclude_blobs by allow_engine_only, keeping the blob files here', async function () {
+			const fixture = await engineOnlyDatabase();
+			const archive = await withoutManifest(fixture.archive);
+			const blobsBefore = blobFilesOf(fixture.name);
+			assert.ok(blobsBefore.length > 0, 'precondition: the live blob root holds the archived blob');
+			// without it, the proof names allow_engine_only before the waiver that would empty the blob roots
+			await assert.rejects(
+				uploadAndRun(fixture.name, archive, { accept_incompatible_backup: true }),
+				/does not contain .*made with exclude_blobs, rerun with allow_engine_only=true .*replaces the blob files here/
+			);
+			assert.deepStrictEqual(blobFilesOf(fixture.name), blobsBefore);
+
+			const { result } = await uploadAndRun(fixture.name, archive, {
+				accept_incompatible_backup: true,
+				allow_engine_only: true,
+			});
+			assert.strictEqual(result.allow_engine_only, true);
+			assert.strictEqual(result.blob_integrity, 'verified');
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.archived);
+			assert.deepStrictEqual(blobFilesOf(fixture.name), blobsBefore, 'the blob roots are as they were');
 			assert.deepStrictEqual(stagingLeft(fixture.name), []);
 		});
 

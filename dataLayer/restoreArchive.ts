@@ -161,16 +161,17 @@ export async function stageArchive(
 			const budgets = await stagingBudgets(plan);
 			assertUploadFits(plan, budgets, target.contentLength);
 			stream ??= (input as () => Readable)();
+			const router = archiveRouter(plan, {
+				acceptIncompatible: target.acceptIncompatible,
+				allowEngineOnly: target.allowEngineOnly === true,
+				onManifest(found, foundWaived) {
+					manifest = found;
+					waived = foundWaived;
+				},
+				budgetKeys: budgets.keys,
+			});
 			const extracted = await extractArchiveStream(stream, {
-				router: archiveRouter(plan, {
-					acceptIncompatible: target.acceptIncompatible,
-					allowEngineOnly: target.allowEngineOnly === true,
-					onManifest(found, foundWaived) {
-						manifest = found;
-						waived = foundWaived;
-					},
-					budgetKeys: budgets.keys,
-				}),
+				router,
 				budgets: budgets.remaining,
 				allowMissingManifest: target.acceptIncompatible,
 			});
@@ -182,7 +183,7 @@ export async function stageArchive(
 			if (!existsSync(join(plan.parts[0].staged, 'CURRENT'))) {
 				throw new ClientError('The archive holds no Harper database (it has no RocksDB CURRENT file)');
 			}
-			const engineOnly = isEngineOnly({ manifest });
+			const engineOnly = router.engineOnly;
 			const parts = engineOnly ? plan.parts.filter((part) => part.kind === 'engine') : plan.parts;
 			if (engineOnly) await removeStagingArea(plan.areas.filter((area) => area !== plan.stagingDir));
 			const record: StagedRecord = {
@@ -201,6 +202,7 @@ export async function stageArchive(
 					quota_bytes: extracted.charged.get(QUOTA_BUDGET) ?? 0,
 				},
 				manifest,
+				engine_only: engineOnly,
 				waived,
 				parts: withIdentities(parts),
 				created_at: Date.now(),

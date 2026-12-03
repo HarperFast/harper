@@ -4174,7 +4174,13 @@ export async function highestAuditedBlobFileId(auditStore: any): Promise<number>
 	for (const auditRecord of auditStore.getRange({ start: 1, snapshot: false })) {
 		const primaryStore = auditStore.tableStores[auditRecord.tableId];
 		if (primaryStore) {
-			findBlobsInObject(auditRecord.getValue(primaryStore), (blob) => {
+			let value: unknown;
+			try {
+				value = auditRecord.getValue(primaryStore);
+			} catch {
+				// replay and cleanupOrphans skip an entry that will not decode (harper#1163); no reader gets a blob out of it either
+			}
+			findBlobsInObject(value, (blob) => {
 				if (!(blob instanceof FileBackedBlob)) return;
 				const fileId = storageInfoForBlob.get(blob)?.fileId;
 				if (fileId != null) highest = Math.max(highest, parseInt(fileId, 16));

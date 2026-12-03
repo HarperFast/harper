@@ -166,9 +166,12 @@ async function archiveRestoreToResume(databaseName: string): Promise<RestoreRece
  */
 function assertNoStrayWords(): void {
 	const words: string[] = [];
-	// buildRequest reads no `--flag value` pairs: a flag is ignored, and the word after it is a bare word too
-	for (const arg of process.argv.slice(2)) {
-		if (!arg.startsWith('-') && !arg.includes('=')) words.push(arg);
+	// buildRequest reads no `--flag value` pairs: a flag is ignored, and the word after it is a bare word too,
+	// except the install path `--ROOTPATH <path>` names (getEnvCliRootPath)
+	const args = process.argv.slice(2);
+	for (let i = 0; i < args.length; i++) {
+		if (args[i] === `--${terms.CONFIG_PARAMS.ROOTPATH.toUpperCase()}`) i++;
+		else if (!args[i].startsWith('-') && !args[i].includes('=')) words.push(args[i]);
 	}
 	const stray = words[1];
 	if (stray === undefined) return;

@@ -233,6 +233,8 @@ interface ProveOptions {
 	checkBlobsIn?: string[];
 	/** A second proof of a generation an earlier one already raised the blob file-ID floor of. */
 	recheck?: boolean;
+	/** An archive with no manifest, which cannot say whether it was made with `exclude_blobs`. */
+	noManifest?: boolean;
 }
 
 async function prove(args: ApplyAndProveArgs, options: ProveOptions = {}): Promise<RestoreEvidence> {
@@ -245,9 +247,25 @@ async function prove(args: ApplyAndProveArgs, options: ProveOptions = {}): Promi
 		assertTablesLoaded(generation, provenDatabase(args.databaseName, staged), source);
 		const replay = (await replayLogs(generation.rootStore, generation.tables, { policy: 'restore' })) as ReplaySummary;
 		// the scan is also the strict read of every record, so the waiver relaxes only the blob verdict
+		// an archive's file IDs are its own choice, so a reference outside its roots is refused, never waived
+		let outsideRoots = 0;
+		const checkIn = options.checkBlobsIn ?? options.blobRoots;
 		const { blobIntegrity, ...assessment } = await assessBlobReferences(generation.tables, {
-			resolvePath: options.checkBlobsIn && ((path) => inRootsOf(path, options.blobRoots!, options.checkBlobsIn!)),
+			resolvePath:
+				staged &&
+				((path) => {
+					const moved = inRootsOf(path, options.blobRoots!, checkIn!);
+					if (moved !== undefined) return moved;
+					outsideRoots++;
+					return path;
+				}),
 		});
+		if (outsideRoots > 0) {
+			throw new ClientError(
+				`${provenDatabase(args.databaseName, staged)} has ${outsideRoots} blob reference(s) outside its blob paths, which no restore installs, whatever accept_unverified_blobs says`,
+				409
+			);
+		}
 		if (blobIntegrity === 'failed' && !args.acceptUnverifiedBlobs) {
 			const failures = assessment.failures
 				.map((failure) => `${failure.table} ${JSON.stringify(failure.id)}: ${failure.state}`)
@@ -255,7 +273,7 @@ async function prove(args: ApplyAndProveArgs, options: ProveOptions = {}): Promi
 			throw new ClientError(
 				options.engineOnly
 					? `${provenDatabase(args.databaseName, staged)} references blob files that are not in this instance's blob paths, and the ${source} carries none, since it was made with exclude_blobs (${failures}); rerun with accept_unverified_blobs=true to restore it with those blobs missing`
-					: `${provenDatabase(args.databaseName, staged)} references blob files the ${source} does not contain (${failures}); rerun with accept_unverified_blobs=true to ${staged ? 'restore' : 'publish'} it anyway`,
+					: `${provenDatabase(args.databaseName, staged)} references blob files the ${source} does not contain (${failures}); ${options.noManifest ? "if it was made with exclude_blobs, rerun with allow_engine_only=true to keep this database's blob files, or " : ''}rerun with accept_unverified_blobs=true to ${staged ? 'restore' : 'publish'} it anyway${options.noManifest ? ', which replaces the blob files here with the none it carries' : ''}`,
 				409
 			);
 		}
@@ -322,16 +340,15 @@ function proveStagedBlobs(args: ApplyAndProveArgs, record: StagedRecord): Promis
 		.filter((part) => part.kind === 'blobs')
 		.sort((a, b) => a.index! - b.index!)
 		.map((part) => part.staged);
-	return prove({ ...args, blobRoots }, { blobRoots, scanEveryStore: true });
+	return prove({ ...args, blobRoots }, { blobRoots, scanEveryStore: true, noManifest: record.manifest === null });
 }
 
-/** `path`, under the root at an index of `from`, moved under the root at the same index of `to`. */
-function inRootsOf(path: string, from: string[], to: string[]): string {
+/** `path`, under the root at an index of `from`, moved under the root at the same index of `to`; undefined under none. */
+function inRootsOf(path: string, from: string[], to: string[]): string | undefined {
 	for (const [index, root] of from.entries()) {
 		const within = relative(root, path);
 		if (within && !within.startsWith('..') && !isAbsolute(within)) return join(to[index], within);
 	}
-	throw new Error(`The blob reference ${path} is under none of the roots it was resolved against`);
 }
 
 /**
