@@ -264,7 +264,8 @@ function refreshLoadFailures(): Promise<LoadFailureCollection> {
 	return refresh;
 }
 
-// A thread slow to answer must not stall a health probe.
+// The first read waits for a collection; after that a probe gets the last result while a stale one
+// refreshes in the background, so a thread slow to answer cannot stall it.
 function currentLoadFailures(): string | undefined | Promise<string | undefined> {
 	if (!loadFailures) return refreshLoadFailures().then(({ message }) => message);
 	if (!loadFailuresRefresh && performance.now() - loadFailures.at > LOAD_FAILURES_TTL_MS)
