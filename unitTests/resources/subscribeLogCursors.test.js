@@ -175,6 +175,7 @@ describe('Subscription positions per transaction log (harper#3790)', function ()
 				[0, 0, 5],
 				[0, 0, -1],
 				[0, 5, 0],
+				[3, 400, { valueOf: 0, toString: 0 }],
 				'x',
 				undefined,
 			])
