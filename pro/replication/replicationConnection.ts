@@ -6895,6 +6895,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	// The copy-tail duplicate window (replication/DESIGN.md note 8): log frames keyed below it are checked for a tie.
 	// 0 when closed.
 	let copyTailTieBelowKey = 0;
+	let copyStartedOnConnection = false;
 	// Not yet readable when the tail's re-delivery of them can arrive.
 	const queuedCopyRows = new Map<string, Map<unknown, { version: number; nodeId: number; blob: any }>>();
 	function releaseQueuedCopyRows(queued: any[]) {
@@ -9162,6 +9163,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						repairWindowMissRunByNode.clear();
 						inCopyMode = true;
 						copyTailTieBelowKey = Infinity;
+						copyStartedOnConnection = true;
 						tiedLogBlobAliases.clear();
 						if (!copyWasAlreadyActive) subscriptionSetupWatchdog?.pause();
 						copiedTablesThisPass.clear(); // reset per-pass reload-marker tracking (harper-pro#495)
@@ -13394,6 +13396,41 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		const budget = options.connection?.blobGapBudget;
 		if (budget && budget.size > 0) budget.resolve(blobGapDeliveryKey(blobId, id, tableName), blobGapGeneration);
 	}
+	// A finished copy's tail resumes by key, so no reconnect re-sends a log entry keyed at or below the durable
+	// cursor: a failed save of one is reported as a hole rather than left silently dangling.
+	async function reportUnreplayableBlobSave(
+		blobId,
+		id,
+		originId: number | undefined,
+		tableName: string,
+		logKey: number
+	) {
+		if (
+			!STORAGE_IS_ROCKSDB ||
+			!copyStartedOnConnection ||
+			inCopyMode ||
+			originId === 0 ||
+			logKey === undefined ||
+			logKey > lastDurableSequenceId
+		)
+			return;
+		markersWithheldRoutes.add(`${remoteNodeName}/${databaseName}`);
+		logger.error?.(
+			`Blob ${blobId} for record ${id} failed below the resume cursor from ${remoteNodeName}; no reconnect re-sends it, so the route's history is recorded incomplete until repair_blob_data or a re-copy fills it`
+		);
+		if (
+			!(await recordReplicationHole(
+				originId,
+				tableName ?? ANY_TABLE,
+				'blob save failed below the resume cursor',
+				logKey,
+				false
+			))
+		)
+			logger.error?.(
+				`Could not record the hole for record ${id} from ${remoteNodeName}; it stays dangling and unrecorded`
+			);
+	}
 	function receiveBlobs(
 		remoteBlob: Blob,
 		id: string | number,
@@ -13528,7 +13565,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					// `await Promise.all(outstandingBlobsToFinish)` is waiting on; we deliberately do NOT tear
 					// down here. Classify the failure to decide whether the resume cursor holds or advances.
 					saveFailed = true;
-					for (const [key, alias] of tiedLogBlobAliases) if (alias.blob === localBlob) tiedLogBlobAliases.delete(key);
+					const failedFileId = getFileId(localBlob);
+					for (const [key, alias] of tiedLogBlobAliases)
+						if (getFileId(alias.blob) === failedFileId) tiedLogBlobAliases.delete(key);
 					if (isReplicationConnectionClosedError(err)) {
 						// The connection closed mid-blob (e.g. a peer worker restart in the deploy_component
 						// lifecycle). Clamp like any transient gap so the reconnect re-requests it, but skip the
@@ -13542,6 +13581,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						// so the healing reconnect is already in motion (#683).
 						hasBlobGap = true;
 						copyBlobGapped = true;
+						await reportUnreplayableBlobSave(blobId, id, originId, tableName, logKey);
 						return;
 					}
 					// A source-reported 503 would hold below; charge it against the connection's cross-reconnect
@@ -13628,20 +13668,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						hasBlobGap = true;
 						copyBlobGapped = true;
 						blobGapReconnectTimer?.arm();
-						// A finished copy's tail resumes by key, so no reconnect re-sends an entry keyed at or below the
-						// durable cursor: report the history incomplete rather than leave its record silently dangling.
-						if (STORAGE_IS_ROCKSDB && !inCopyMode && logKey !== undefined && logKey <= lastDurableSequenceId) {
-							logger.error?.(
-								`Blob ${blobId} for record ${id} failed below the resume cursor from ${remoteNodeName}; no reconnect re-sends it, so the route's history is recorded incomplete until repair_blob_data or a re-copy fills it`
-							);
-							await recordReplicationHole(
-								originId,
-								tableName ?? ANY_TABLE,
-								'blob save failed below the resume cursor',
-								logKey,
-								false
-							);
-						}
+						await reportUnreplayableBlobSave(blobId, id, originId, tableName, logKey);
 					}
 					// Either failure is an observable divergence: surface the metric (cluster_status) and, on a
 					// sustained link, one escalation line — see harper-pro#386.
