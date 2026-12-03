@@ -1,7 +1,3 @@
-/**
- * cluster_status's lastConnectionError: the code and time come from the shared-memory truth; the reason
- * comes from the worker→main disconnect mirror and is attached only when both describe the same close.
- */
 import assert from 'node:assert';
 import { describeLastConnectionError } from '#src/pro/replication/clusterStatus';
 

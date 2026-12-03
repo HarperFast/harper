@@ -50,7 +50,6 @@ import { hasProgressingBlobSends, drainBlobSends } from './blobSendDrain.ts';
 import { server } from '../../server/Server.ts';
 import * as env from '../../utility/environment/environmentManager.js';
 import * as logger from '../../utility/logging/harper_logger.js';
-// undefined below debug level, so the lists below are built only when logged
 const replicationLog = logger.forComponent('replication').conditional;
 import { verifyCertificate } from '../../security/certificateVerification/index.ts';
 import { startOnMainThread as startSubscriptionsOnMainThread } from './subscriptionManager.ts';

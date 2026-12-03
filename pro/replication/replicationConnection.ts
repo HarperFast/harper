@@ -5138,6 +5138,8 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 	acceptanceDelayMs = AUTH_REJECTION_PERSISTENCE_MS + SEND_AUTH_REPROBE_BUDGET_MS;
 	closeRejected = false;
 	clearedRejection?: AuthRejection;
+	// set when a session merely stayed open: the escalated schedule waits for durable progress to reset it
+	authBackoffEscalated = false;
 	now = Date.now;
 	creditedDurableSequence = 0;
 	sendFailed = false;
@@ -5530,20 +5532,24 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 			`Replication to ${this.peerLabel()} (${redactUrlCredentials(this.url)}, db: "${this.databaseName}") rejected ${count} time${count === 1 ? '' : 's'} since ${new Date(since).toISOString()}: code ${code}${reason ? ` "${reason}"` : ''}; next attempt in ${Math.round(waitMs / 1000)}s`
 		);
 	}
-	// Only durable progress restarts the schedule: a session that merely stayed open can still be refused, and a
-	// rejection that returns then continues at the escalated ceiling.
+	// A session that merely stayed open can still be refused, so only durable progress restarts the schedule.
 	clearAuthRejection(how: 'accepted' | 'open' | 'unsubscribed') {
 		const rejection = this.authRejection;
 		if (!rejection) return;
 		this.authRejection = undefined;
 		this.clearedRejection = { ...rejection, clearedAt: this.now() };
-		if (how !== 'open') this.authBackoff?.reset();
+		if (how === 'open') this.authBackoffEscalated = true;
+		else this.resetAuthBackoff();
 		if (!rejection.reported) return;
 		const status = logger.status?.({ resolves: rejection.key });
 		if (how === 'unsubscribed') return;
 		(status ?? harperLogger).warn(
 			`Replication to ${this.peerLabel()} (db: "${this.databaseName}") accepted again after ${rejection.count} rejected attempt${rejection.count === 1 ? '' : 's'}`
 		);
+	}
+	resetAuthBackoff() {
+		this.authBackoffEscalated = false;
+		this.authBackoff?.reset();
 	}
 	armAcceptance(socket: ReplicationWebSocket) {
 		clearTimeout(this.acceptanceTimer);
@@ -5600,6 +5606,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 		if (!(sequence > this.creditedDurableSequence) || !isValidReplicationClock(sequence)) return;
 		this.creditedDurableSequence = sequence;
 		if (this.authRejection) this.clearAuthRejection('accepted');
+		else if (this.authBackoffEscalated) this.resetAuthBackoff();
 		this.reportStuckCopy(this.copyStall.noteDurableProgress());
 		if (this.sendFailed) this.progressWhileSendFailed = true;
 		else this.resetRetryBackoff();

@@ -1810,7 +1810,6 @@ export async function startOnMainThread(options) {
 			return;
 		}
 		mainWorkerEntry.connected = true;
-		// the wait is over once the link opens; the close itself stays for cluster_status
 		if (mainWorkerEntry.lastClose?.rejected)
 			mainWorkerEntry.lastClose = { ...mainWorkerEntry.lastClose, rejected: false };
 		if (connectReportAdvancesGeneration(mainWorkerEntry, connection))

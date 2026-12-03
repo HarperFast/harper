@@ -1,10 +1,3 @@
-/**
- * A peer that refuses this node as a matter of policy (a 1008 close carrying a policy reason, or a
- * certificate the dialer itself refuses) stays on the transient schedule for 30 s, since a peer that
- * has not registered this node yet rejects it the same way; a rejection that persists past that is
- * retried on the rejection schedule, reported as a per-link status entry, and cleared once the peer
- * serves the subscription again (harper#1635).
- */
 import assert from 'node:assert';
 import { once } from 'node:events';
 import { createRequire } from 'node:module';
@@ -200,6 +193,21 @@ describe('the rejection schedule and its status entry', () => {
 		rejected(connection);
 		assert.deepStrictEqual(delays, [500, 30_000, 59_999, 119_999]);
 		assert.strictEqual(componentStatusRegistry.getStatus(KEY).status, COMPONENT_STATUS_LEVELS.ERROR);
+	});
+
+	it('durable progress after a session that merely stayed open still restarts the rejection schedule', () => {
+		const { connection, delays, advance } = rejectedConnection();
+		rejected(connection);
+		advance(PERSISTENCE_MS);
+		rejected(connection);
+		rejected(connection);
+		connection.clearAuthRejection('open');
+		connection.onDurableProgress(1000);
+		advance(AUTH_RETRY_MAX_MS + 1);
+		rejected(connection);
+		advance(PERSISTENCE_MS);
+		rejected(connection);
+		assert.strictEqual(delays.at(-1), 30_000);
 	});
 
 	it('a transient close while a rejection persists keeps the rejection schedule without counting', () => {
