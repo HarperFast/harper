@@ -142,7 +142,7 @@ Without `bucket_ms`, `get_analytics` returns every stored row in the window, one
 A bucketed row is the mean of the stored rows it replaces:
 
 - Every numeric attribute is averaged over the rows that carry it, including `count`, `total` and `period`. A per-period counter therefore keeps its rate against `period`.
-- `bucketRows` is the number of stored rows folded into the row, so a bucket's total is `count × bucketRows` (or any other per-period counter times `bucketRows`).
+- `bucketRows` is the number of stored rows folded into the row, so a bucket's total of a per-period counter that every folded row carries, such as `count`, is that counter times `bucketRows`.
 - `mean`, `median` and the percentiles (`p90` and so on) are weighted by each row's `count`. A percentile of a bucket is an approximation: it is the count-weighted mean of the stored rows' percentiles.
 - `ratio` is the bucket's total over its count, and attributes named `max…` (such as `maxDepth`) take the largest value.
 - `time` and non-numeric attributes come from the newest row. A series whose rows are marked `cumulative` (full-text telemetry) keeps its newest row unchanged.
