@@ -234,5 +234,27 @@ describe('MQTT durable resume from a position in each transaction log (benchmark
 			});
 		}
 		console.table(results);
+		// what the first subscription that keeps positions pays per log: the transaction before where the broadcast
+		// stands is found by reading that log's file from its start, and after that from the last place known
+		const firstRead = () => {
+			const range = T.auditStore.getRange({ peekAhead: true });
+			range[Symbol.iterator]().next();
+			range.trackPositions(true);
+			const startedAt = performance.now();
+			const position = range.logPositions().get('local');
+			return { ms: performance.now() - startedAt, position };
+		};
+		const lookups = [];
+		for (let round = 0; round < 3; round++) {
+			T.auditStore.knownPositions.clear();
+			const cold = firstRead();
+			const warm = firstRead();
+			lookups.push({
+				'file offset': cold.position.offset,
+				'first read ms': Number(cold.ms.toFixed(2)),
+				'next range µs': Math.round(warm.ms * 1000),
+			});
+		}
+		console.table(lookups);
 	});
 });

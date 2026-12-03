@@ -63,12 +63,12 @@ export class MovedSession extends Resource {
 		const record = await Session.get(clientId);
 		const shared = record.cursors.data;
 		const subscriptions = record.subscriptions.map((entry) => {
-			const logs = new Map(shared.logs.map(([origin, key]) => [origin, [origin, key, key]]));
+			const logs = new Map(shared.logs.map((log) => [log[0], log]));
 			for (const held of entry.cursors) logs.set(held[0], held);
 			return {
 				...entry,
 				databaseGeneration: 'another-generation',
-				cursors: { node: 'another-node', generation: 'another-generation', run: shared.run, logs: [...logs.values()] },
+				cursors: { node: 'another-node', generation: 'another-generation', logs: [...logs.values()] },
 			};
 		});
 		await Session.put({ id: clientId, subscriptions });

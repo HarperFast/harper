@@ -152,14 +152,11 @@ describe('Subscription positions per transaction log (harper#3790)', function ()
 	describe('a position', () => {
 		const at = (sequence, offset, timestamp) => ({ sequence, offset, timestamp });
 
-		it('is ordered by its place, and is the same one wherever the start of its transaction is named from', () => {
-			assert.ok(comparePositions(at(1, 200, 5), at(1, 300, 4)) < 0, 'whatever the keys');
+		it('is ordered by its place in the log, whatever the keys, and two at one key are two positions', () => {
+			assert.ok(comparePositions(at(1, 200, 5), at(1, 300, 4)) < 0);
 			assert.ok(comparePositions(at(2, 13, 5), at(1, 300, 4)) > 0);
-			assert.strictEqual(
-				comparePositions(at(1, 300, 7), at(2, 13, 7)),
-				0,
-				'the end of one file, or the start of the next'
-			);
+			assert.ok(comparePositions(at(1, 200, 7), at(1, 300, 7)) < 0, 'a transaction delivered again has its key again');
+			assert.strictEqual(comparePositions(at(1, 300, 7), at(1, 300, 7)), 0);
 			assert.ok(comparePositions(LOG_START, at(1, 13, 7)) < 0);
 		});
 
@@ -613,6 +610,25 @@ describe('Subscription positions per transaction log (harper#3790)', function ()
 			const { values, events } = await replayed(T, resume, { takenThrough: position, logs });
 			assert.deepStrictEqual(values, ['second', 'live'], 'a key names both, a position only what follows it');
 			assert.deepStrictEqual(events[0][LOG_BEFORE], between);
+		});
+
+		it('tells apart two transactions that share a key when one was sent before the save and the cursor is between them', async () => {
+			const { T, peer, peerName, base, logs, resume, after } = await subscribedThrough([10]);
+			await applyFromOrigin(T, peer, base + 20, 'first');
+			const first = transactionsOf(T.auditStore.logByName.get(peerName)).at(-1).position;
+			await applyFromOrigin(T, peer, base + 20, 'second');
+			const second = transactionsOf(T.auditStore.logByName.get(peerName)).at(-1).position;
+			assert.notStrictEqual(comparePositions(first, second), 0);
+			// `second` was sent and not taken: the cursor is before it and the log was read through it
+			logs.set(peerName, { cursor: first, readThrough: second });
+			await applyFromOrigin(T, peer, base + 15, 'k15');
+			const { values, events } = await replayed(T, resume, { takenThrough: base + 19, logs });
+			assert.deepStrictEqual(values, ['second', 'k15', 'live']);
+			assert.deepStrictEqual(
+				events.slice(0, 2).map((event) => event[ARRIVED_AFTER_SAVE]),
+				[false, true]
+			);
+			assert.deepStrictEqual(logs.get(peerName).cursor.timestamp, after(10).timestamp + 10);
 		});
 
 		it('keeps positions in a log with more than 65,536 entries out of key order', async () => {
