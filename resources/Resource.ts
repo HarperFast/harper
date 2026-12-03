@@ -1296,7 +1296,6 @@ function appendKeyValue(builder: AdmissionKeyBuilder, value: any): boolean {
 	(builder.seen ??= new Set()).add(value);
 	let opening: string;
 	if (Array.isArray(value)) {
-		// a select is a list of names: one stringify, rather than a part per index and name
 		if (3 * value.length >= MAX_ADMISSION_KEY_LENGTH - builder.length) return false;
 		const stringified = stringifiedStringsLength(value, MAX_ADMISSION_KEY_LENGTH - builder.length);
 		if (stringified === Infinity) return false;
