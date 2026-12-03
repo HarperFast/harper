@@ -274,7 +274,6 @@ describe('harper preview setup (harper#3609)', () => {
 		beforeEach(async () => {
 			output = [];
 			console.log = (...parts) => output.push(stripVTControlCharacters(parts.join(' ')));
-			// The variable is unset, and setting it succeeds.
 			await writeGh('case "$*" in *POST*) exit 0 ;; *) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;; esac');
 		});
 
@@ -319,7 +318,14 @@ describe('harper preview setup (harper#3609)', () => {
 			assert.deepStrictEqual([install.run, compile.run], ['npm ci', 'npm run build']);
 			assert.match(upload.uses, /^actions\/upload-artifact@[0-9a-f]{40}$/);
 			assert.strictEqual(upload.with.name, 'preview-app');
-			assert.deepStrictEqual(upload.with.path.trim().split('\n'), ['.', '!.git/', '!node_modules/', '!.next/cache/']);
+			assert.deepStrictEqual(upload.with.path.trim().split('\n'), [
+				'.',
+				'!.git/',
+				'!node_modules/',
+				'!.next/cache/',
+				'!**/.env*.local',
+				'!**/.npmrc',
+			]);
 			assert.strictEqual(upload.with['include-hidden-files'], true);
 			assert.strictEqual(
 				YAML.parse(starterBuildWorkflow({ branch: 'main', nvmrc: true })).jobs.build.steps[1].with['node-version-file'],
@@ -384,7 +390,7 @@ describe('harper preview setup (harper#3609)', () => {
 			await writeFile('config.yaml', prebuiltNext);
 			await assert.rejects(
 				setup(),
-				/config\.yaml serves a prebuilt Next\.js app .*Pass build=true for a starter that builds each pull request.*Nothing was changed\./s
+				/application config serves a prebuilt Next\.js app .*Pass build=true for a starter that builds each pull request.*Nothing was changed\./s
 			);
 			assert.strictEqual(enabled(), false);
 			assert.strictEqual(await workflowPresent(), false);
@@ -392,12 +398,11 @@ describe('harper preview setup (harper#3609)', () => {
 			await setup({ build: false });
 			assert.strictEqual(await read(WORKFLOW), starterPreviewWorkflow({ app: 'shop', branch: 'main' }));
 			assert.strictEqual(await exists(BUILD_WORKFLOW), false);
-			// The by-reference starter it wrote is then named for what it cannot do.
 			output.length = 0;
 			await setup({ write_workflow: undefined });
 			assert.match(
 				output.join('\n'),
-				/config\.yaml serves a prebuilt Next\.js app, and \.github\/workflows\/preview\.yaml deploys the PR's commit by reference/
+				/application config serves a prebuilt Next\.js app, and \.github\/workflows\/preview\.yaml deploys the PR's commit by reference/
 			);
 
 			await fs.rm(path.join(directory, WORKFLOW));
@@ -422,6 +427,16 @@ describe('harper preview setup (harper#3609)', () => {
 			await assert.rejects(setup(), /serves a prebuilt Next\.js app/);
 		});
 
+		it('reads the config file the component loader would, harper-config.yaml before config.yaml', async () => {
+			await writeFile('harper-config.yaml', prebuiltNext);
+			await writeFile('config.yaml', 'graphqlSchema:\n  files: schema.graphql\n');
+			await assert.rejects(setup(), /serves a prebuilt Next\.js app/);
+			await writeFile('harper-config.yaml', 'graphqlSchema:\n  files: schema.graphql\n');
+			await writeFile('config.yaml', prebuiltNext);
+			await setup();
+			assert.strictEqual(await read(WORKFLOW), starterPreviewWorkflow({ app: 'shop', branch: 'main' }));
+		});
+
 		it('refuses build= values it cannot use before it changes anything', async () => {
 			await assert.rejects(setup({ build: 'yes' }), /`build=` is `true` or `false`/);
 			await assert.rejects(
@@ -436,14 +451,45 @@ describe('harper preview setup (harper#3609)', () => {
 			assert.strictEqual(await workflowPresent(), false);
 		});
 
-		it('notes that build=true changes nothing for a workflow that is already there', async () => {
-			await writeFile(WORKFLOW, starterPreviewWorkflow({ app: 'shop', branch: 'main', build: true }));
+		it('notes that build=true changes nothing for a workflow that is already there, which still needs its credential', async () => {
+			await writeFile(WORKFLOW, starterPreviewWorkflow({ app: 'shop', branch: 'main' }));
 			await setup({ build: true, write_workflow: undefined });
+			const text = output.join('\n');
 			assert.match(
-				output.join('\n'),
+				text,
 				/build=true changes only the starter setup writes, and \.github\/workflows\/preview\.yaml is already there\./
 			);
+			assert.match(text, /is private: the cluster cannot fetch a PR's commit until a credential is set up/);
 			assert.strictEqual(await exists(BUILD_WORKFLOW), false);
+		});
+
+		it('withholds success while the build starter it finds has no build workflow beside it', async () => {
+			await writeFile(WORKFLOW, starterPreviewWorkflow({ app: 'shop', branch: 'main', build: true }));
+			await assert.rejects(
+				setup({ write_workflow: undefined }),
+				/\.github\/workflows\/preview\.yaml deploys what \.github\/workflows\/preview-build\.yaml builds, and \.github\/workflows\/preview-build\.yaml is not in this checkout/
+			);
+			assert.doesNotMatch(output.join('\n'), /can deploy previews|is private/);
+
+			output.length = 0;
+			await writeFile(BUILD_WORKFLOW, starterBuildWorkflow({ branch: 'main', nvmrc: false }));
+			await setup({ write_workflow: undefined });
+			assert.match(output.join('\n'), /can deploy previews/);
+			assert.doesNotMatch(output.join('\n'), /is private/);
+		});
+
+		it('writes no preview workflow when the build workflow it kept changes while setup runs', async () => {
+			await writeFile(BUILD_WORKFLOW, starterBuildWorkflow({ branch: 'main', nvmrc: false }));
+			const stub = cliOperationsModule.cliOperations;
+			cliOperationsModule.cliOperations = async (request, ...rest) => {
+				if (request.operation === 'enable_previews') await fs.rm(path.join(directory, BUILD_WORKFLOW));
+				return stub(request, ...rest);
+			};
+			await assert.rejects(
+				setup({ build: true }),
+				/preview-build\.yaml changed while setup ran, so setup did not write \.github\/workflows\/preview\.yaml\. Run setup again to check it\./
+			);
+			assert.strictEqual(await workflowPresent(), false);
 		});
 	});
 
@@ -609,6 +655,10 @@ describe('harper preview setup (harper#3609)', () => {
 			await fs.rm(file('posted.json'));
 			await fs.rm(path.join(directory, '.github'), { recursive: true });
 			await writeCheckoutWorkflow(starterPreviewWorkflow({ app: 'shop', branch: 'main', build: true }));
+			await fs.writeFile(
+				path.join(directory, '.github', 'workflows', PREVIEW_BUILD_WORKFLOW),
+				starterBuildWorkflow({ branch: 'main', nvmrc: false })
+			);
 			await setup({ write_workflow: undefined, actions_policy: true });
 			assert.ok(await wasPosted());
 		});
@@ -692,6 +742,20 @@ describe('harper preview setup (harper#3609)', () => {
 				/Commit \.github\/workflows\/preview\.yaml to main in place of the copy there, then run setup again to create its Actions event policy\./
 			);
 			assert.doesNotMatch(printed(), /once an Actions event policy allows|can deploy previews/);
+		});
+
+		it('names both starter files when the default branch has another copy and setup wrote the build pair', async () => {
+			await fakeGh({ contents: dispatchWorkflow() });
+			await setup({ build: true, actions_policy: true });
+			assert.strictEqual(await wasPosted(), false);
+			assert.ok(
+				printed().endsWith(
+					'Commit .github/workflows/preview.yaml and .github/workflows/preview-build.yaml to main, with ' +
+						'.github/workflows/preview.yaml in place of the copy there, then run setup again to create its Actions event policy.'
+				),
+				printed()
+			);
+			assert.doesNotMatch(printed(), /can deploy previews/);
 		});
 
 		it('creates none when the default branch copy changed while setup ran', async () => {
@@ -1187,6 +1251,14 @@ describe('harper preview setup (harper#3609)', () => {
 			assert.match(printed(), /If acme\/shop is public: from December 2, 2026/);
 			assert.match(printed(), /targets only \.github\/workflows\/preview\.yaml and its Restrict events/);
 			assert.deepStrictEqual(await policyCalls(), []);
+			assert.doesNotMatch(printed(), /can deploy previews/);
+			assert.ok(
+				printed().endsWith(
+					'If acme/shop is public, previews start once an Actions event policy allows pull_request_target for ' +
+						'.github/workflows/preview.yaml, as above.'
+				),
+				printed()
+			);
 		});
 
 		it('names a workflow that was already there', async () => {

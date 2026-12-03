@@ -55,7 +55,6 @@ export interface StarterWorkflowOptions {
  */
 const DEPLOY_ACTION = 'HarperFast/deploy-action@a4a8af4e47add946657310b546f9e483d44b5cc5 # v1.0.1';
 
-/** The build workflow deploy-action's `build_workflow` input names, beside the preview workflow. */
 export const PREVIEW_BUILD_WORKFLOW = 'preview-build.yaml';
 const PREVIEW_ARTIFACT = 'preview-app';
 
@@ -168,6 +167,8 @@ export function starterBuildWorkflow({ branch, nvmrc }: { branch: string; nvmrc:
 		'            !.git/',
 		'            !node_modules/',
 		'            !.next/cache/',
+		'            !**/.env*.local',
+		'            !**/.npmrc',
 		'          include-hidden-files: true',
 		'          if-no-files-found: error',
 		'          retention-days: 7',
@@ -175,11 +176,16 @@ export function starterBuildWorkflow({ branch, nvmrc }: { branch: string; nvmrc:
 	].join('\n');
 }
 
+/** The application's config file, in the order the component loader prefers them. */
+const APP_CONFIG_FILES = ['harper-config.yaml', 'harperdb-config.yaml', 'config.yaml'];
+
 /** A Next.js app the plugin serves from a `.next` built beforehand, which a deploy by reference does not have. */
 function servesPrebuiltNext(root: string): boolean {
+	const file = APP_CONFIG_FILES.find((name) => existsSync(join(root, name)));
+	if (!file) return false;
 	let config: unknown;
 	try {
-		config = YAML.parse(readFileSync(join(root, 'config.yaml'), 'utf8'));
+		config = YAML.parse(readFileSync(join(root, file), 'utf8'));
 	} catch {
 		return false;
 	}
@@ -192,7 +198,15 @@ function servesPrebuiltNext(root: string): boolean {
 
 const normalized = (content: string) => content.replace(/\r\n/g, '\n');
 
-/** Writes a file whole under a name only this run uses, then links it into place, which fails rather than replace one. */
+function sameFile(path: string, content: string): boolean {
+	try {
+		return normalized(readFileSync(path, 'utf8')) === normalized(content);
+	} catch {
+		return false;
+	}
+}
+
+/** Never replaces a file: one another writer put there first stays, since setup does not change a workflow that exists. */
 function writeNewFile(path: string, content: string): void {
 	const staged = join(dirname(path), `.harper-starter-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
 	try {
@@ -313,7 +327,7 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 	const prebuiltNext = root !== undefined && servesPrebuiltNext(root);
 	if (writeWorkflow && prebuiltNext && args.build === undefined) {
 		throw usageError(
-			'config.yaml serves a prebuilt Next.js app (@harperfast/nextjs with prebuilt: true), and the starter deploys ' +
+			'The application config serves a prebuilt Next.js app (@harperfast/nextjs with prebuilt: true), and the starter deploys ' +
 				"the PR's commit by reference, which has no build. Pass build=true for a starter that builds each pull " +
 				'request and deploys the build, or build=false for the other one anyway. Nothing was changed.'
 		);
@@ -324,6 +338,9 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 	const buildWorkflow = `${dirname(workflow)}/${PREVIEW_BUILD_WORKFLOW}`;
 	const buildPath =
 		writeWorkflow && build && checkout ? join(dirname(checkout.path), PREVIEW_BUILD_WORKFLOW) : undefined;
+	const missingBuild = Boolean(
+		keepsBuildStarter && checkout && !existsSync(join(dirname(checkout.path), PREVIEW_BUILD_WORKFLOW))
+	);
 	let buildContent = '';
 	let writeBuild = false;
 	if (buildPath && root) {
@@ -367,7 +384,8 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 		);
 	}
 	let credential = args.credential === true;
-	if (!credential && repository.private && args.credential === undefined && !build && !keepsBuildStarter) {
+	const deploysBuild = writeWorkflow ? build : keepsBuildStarter;
+	if (!credential && repository.private && args.credential === undefined && !deploysBuild) {
 		if (interactive) {
 			credential = await prompts.confirm({
 				message: `${repository.fullName} is private, so the cluster needs a credential to fetch each PR. Set one up now?`,
@@ -383,7 +401,7 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 	if (prebuiltNext && args.build === undefined && checkout?.content !== undefined) {
 		if (normalized(checkout.content) === normalized(referenceStarter)) {
 			notes.push(
-				`config.yaml serves a prebuilt Next.js app, and ${workflow} deploys the PR's commit by reference, which has ` +
+				`The application config serves a prebuilt Next.js app, and ${workflow} deploys the PR's commit by reference, which has ` +
 					`no build. To deploy a build, remove ${workflow} and run setup again with write_workflow=true build=true.`
 			);
 		}
@@ -478,13 +496,26 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 			);
 		}
 	}
-	let workflowWritten = true;
+	let workflowWritten = !missingBuild;
+	if (missingBuild) {
+		unfinished.push(
+			`${workflow} deploys what ${buildWorkflow} builds, and ${buildWorkflow} is not in this checkout, so every preview ` +
+				`would wait for a build that never runs. Remove ${workflow} and run setup again with write_workflow=true build=true to write both.`
+		);
+	}
 	if (starter && checkout) {
 		// The build workflow first: a preview workflow left waiting for builds that never run would fail every PR.
 		const files: [string, string, string][] = [
 			...(writeBuild && buildPath ? [[buildPath, buildWorkflow, buildContent] as [string, string, string]] : []),
 			[checkout.path, workflow, starter],
 		];
+		if (buildPath && !writeBuild && !sameFile(buildPath, buildContent)) {
+			workflowWritten = false;
+			files.length = 0;
+			unfinished.push(
+				`The cluster is set up, but ${buildWorkflow} changed while setup ran, so setup did not write ${workflow}. Run setup again to check it.`
+			);
+		}
 		for (const [path, file, content] of files) {
 			try {
 				writeNewFile(path, content);
@@ -521,11 +552,10 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 	}
 	const wroteStarter = Boolean(starter && workflowWritten);
 	const starterFiles = build ? `${workflow} and ${buildWorkflow}` : workflow;
-	// Previews run only once GitHub runs the workflow, which in a public repository takes the policy.
 	const policyReminder = !policyPending
 		? undefined
 		: actionsPolicy.afterCommit
-			? `Commit ${starterFiles} to ${branch}${build ? `, ${workflow}` : ''} in place of the copy there, then run setup again to create its Actions event policy.`
+			? `Commit ${starterFiles} to ${branch}${build ? `, with ${workflow}` : ''} in place of the copy there, then run setup again to create its Actions event policy.`
 			: wroteStarter
 				? `Commit ${starterFiles} once an Actions event policy allows pull_request_target for ${build ? workflow : 'it'}, as above: GitHub blocks its runs until then.`
 				: `Previews start once an Actions event policy allows pull_request_target for ${workflow}, as above: GitHub blocks its runs until then.`;
@@ -543,17 +573,23 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 		console.log(chalk.yellow(`  ${policyReminder}`));
 		return;
 	}
-	console.log(chalk.green(`✓ ${repository.fullName} can deploy previews of ${app} to ${audience}.`));
-	if (wroteStarter) {
+	const commitStep = !wroteStarter
+		? undefined
+		: build
+			? `  Commit ${starterFiles} to ${branch}: pull_request_target runs ${workflow} from there, and a pull ` +
+				`request reads ${buildWorkflow} from its merge with ${branch}, so one already open builds at its next push.`
+			: `  Commit ${workflow} to ${branch}: pull_request_target runs it from there.`;
+	if (actionsPolicy.visibilityUnknown) {
+		if (commitStep) console.log(chalk.yellow(commitStep));
 		console.log(
-			chalk.green(
-				build
-					? `  Commit ${starterFiles} to ${branch}: pull_request_target runs ${workflow} from there, and a pull ` +
-							`request runs ${buildWorkflow} from its own branch, so one opened before the commit builds once it has it.`
-					: `  Commit ${workflow} to ${branch}: pull_request_target runs it from there.`
+			chalk.yellow(
+				`  If ${repository.fullName} is public, previews start once an Actions event policy allows pull_request_target for ${workflow}, as above.`
 			)
 		);
+		return;
 	}
+	console.log(chalk.green(`✓ ${repository.fullName} can deploy previews of ${app} to ${audience}.`));
+	if (commitStep) console.log(chalk.green(commitStep));
 }
 
 export function formatTeardown(response: any): string {

@@ -298,7 +298,7 @@ interface ActionsPolicySetup {
 	workflow: string;
 	/** What the checkout has at the workflow path, or the starter setup is about to write there. */
 	checkoutWorkflow?: string;
-	/** The starters setup writes for these arguments, by reference or deploying a build: the only workflows it creates a policy for. */
+	/** The only workflows setup creates a policy for. */
 	starterWorkflows: string[];
 	/** The policy lowers GitHub's default protection for the file, so creating it takes a yes. */
 	consent?: boolean;
@@ -360,16 +360,16 @@ function verifiedEvents(
 /**
  * Runs before anything changes. `pending` is whether the workflow still needs a policy that is not in place, so a
  * starter written in this run should wait for one; `afterCommit`, that setup can create it only once the starter is
- * committed in place of another copy.
+ * committed in place of another copy; `visibilityUnknown`, that one is needed only if the repository is public.
  */
 export async function prepareActionsPolicy(
 	setup: ActionsPolicySetup
-): Promise<{ planned?: PlannedPolicy; pending: boolean; afterCommit?: boolean }> {
+): Promise<{ planned?: PlannedPolicy; pending: boolean; afterCommit?: boolean; visibilityUnknown?: boolean }> {
 	const { repository, workflow } = setup;
 	if (repository.private === true) return { pending: false };
 	if (repository.private !== false) {
 		printFallback(repository, workflow, '');
-		return { pending: false };
+		return { pending: false, visibilityUnknown: true };
 	}
 	if (setup.consent === false) {
 		printFallback(repository, workflow, 'Setup did not create one (actions_policy=false).');

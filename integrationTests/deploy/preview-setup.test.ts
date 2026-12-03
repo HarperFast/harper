@@ -246,7 +246,7 @@ suite('harper preview setup and teardown (harper#3042)', { skip: UNSUPPORTED_HER
 		const args = ['workflow=.github/workflows/next.yaml', 'write_workflow=true', 'allow_unverified=true'];
 		const refused = await setup('nextshop', args, options);
 		strictEqual(refused.code, 1);
-		match(refused.stderr, /config\.yaml serves a prebuilt Next\.js app .*Pass build=true/s);
+		match(refused.stderr, /application config serves a prebuilt Next\.js app .*Pass build=true/s);
 		strictEqual((await policyOf('nextshop')).enabled, false);
 
 		const { code, stdout, stderr } = await setup('nextshop', [...args, 'build=true'], options);
