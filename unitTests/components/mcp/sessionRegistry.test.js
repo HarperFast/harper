@@ -242,13 +242,14 @@ describe('mcp/sessionRegistry', () => {
 			framesOf(first);
 			pushSessionFrame(first, { event: 'message', data: { method: 'a' } });
 			pushSessionFrame(first, { event: 'message', data: { method: 'b' } });
-			const fromStart = registerSession('r1', 'application', SUPER, `${first.streamId}-0`);
-			assert.equal(fromStart.streamId, first.streamId, '-0 continues: the client saw nothing yet');
+			const fromOne = registerSession('r1', 'application', SUPER, `${first.streamId}-1`);
+			assert.equal(fromOne.streamId, first.streamId);
 			assert.deepEqual(
-				replaySince(fromStart, `${first.streamId}-0`).map((f) => f.data.method),
-				['a', 'b']
+				replaySince(fromOne, `${first.streamId}-1`).map((f) => f.data.method),
+				['b']
 			);
-			for (const unsent of [`${first.streamId}-01`, `${first.streamId}-3`]) {
+			// Numbering starts at 1, so no frame was ever sent as `-0`.
+			for (const unsent of [`${first.streamId}-0`, `${first.streamId}-01`, `${first.streamId}-3`]) {
 				const live = getRegisteredSession('r1');
 				const next = registerSession('r1', 'application', SUPER, unsent);
 				assert.notEqual(next.streamId, live.streamId, `${unsent} starts a new stream`);
@@ -284,6 +285,8 @@ describe('mcp/sessionRegistry', () => {
 			const ids = [];
 			// Each stream sends one frame while it holds the registry entry.
 			const live = (rec) => {
+				assert.equal(rec.nextEventId, 0);
+				assert.deepEqual(rec.replayBuffer, [], 'no other stream is replayed');
 				const seen = framesOf(rec);
 				pushSessionFrame(rec, { event: 'message', data: { method: 'x' } });
 				ids.push(seen[0].id);
@@ -296,10 +299,7 @@ describe('mcp/sessionRegistry', () => {
 			// The stream closes (client disconnect), and a later GET names it: the entry is gone, so it is a new stream.
 			third.queue.emit('close');
 			assert.equal(getRegisteredSession('r1'), undefined);
-			const fourth = registerSession('r1', 'application', SUPER, `${third.streamId}-1`);
-			assert.equal(fourth.nextEventId, 0);
-			assert.deepEqual(fourth.replayBuffer, [], 'no other stream is replayed');
-			live(fourth);
+			const fourth = live(registerSession('r1', 'application', SUPER, `${third.streamId}-1`));
 			const streams = [first, second, third, fourth];
 			assert.equal(new Set(streams.map((r) => r.streamId)).size, 4, 'each GET got its own stream id');
 			for (const rec of [second, third, fourth]) assert.equal(rec.replayBuffer.length, 1, 'only its own frame');

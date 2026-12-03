@@ -1342,6 +1342,8 @@ describe('mcp/transport', () => {
 				);
 				const frames = [];
 				let reqId;
+				let closed = false;
+				res.sseIterable.once('close', () => (closed = true));
 				res.sseIterable.on('data', (f) => {
 					frames.push(f.data);
 					if (f.data.method === 'elicitation/create') reqId = f.data.id;
@@ -1357,7 +1359,7 @@ describe('mcp/transport', () => {
 						headers: { 'mcp-session-id': sid, 'mcp-protocol-version': '2025-11-25' },
 					})
 				);
-				await waitFor(() => frames.some((d) => d.id === 71));
+				await waitFor(() => closed);
 				assert.equal(frames.find((d) => d.id === 71).result.content[0].text, 'accept');
 			});
 

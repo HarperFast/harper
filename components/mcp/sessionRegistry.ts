@@ -167,7 +167,8 @@ export function replaySince(record: RegisteredSession, lastEventId: string): Sse
 	return missed > 0 ? record.replayBuffer.slice(-missed) : [];
 }
 
-const EVENT_ID = /^([0-9a-f]{16})-(0|[1-9]\d{0,14})$/;
+// Numbering starts at 1, so `-0` names no frame Harper issued.
+const EVENT_ID = /^([0-9a-f]{16})-([1-9]\d{0,14})$/;
 
 function parseEventId(id: string): { streamId: string; n: number } | undefined {
 	const match = EVENT_ID.exec(id);

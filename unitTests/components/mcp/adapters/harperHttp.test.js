@@ -534,9 +534,15 @@ describe('mcp/adapters/harperHttp', () => {
 				}
 			});
 
-			it('guards a percent-encoded spelling of the mount, which the operations router also routes to it', () => {
-				assertOriginRefused(guard({ ...initializeFrom(REFUSED), pathname: '/%6dcp' }, pass));
-				assert.equal(guard({ ...initializeFrom(REFUSED), pathname: '/%E0%A4%A' }, pass), passed, 'undecodable');
+			it('guards each spelling of the mount that the operations router routes to it, and no other', () => {
+				for (const pathname of ['/%6dcp', 'http://127.0.0.1:9925/mcp', 'https://ops.example.com/%6Dcp'])
+					assertOriginRefused(guard({ ...initializeFrom(REFUSED), pathname }, pass));
+				// An encoded separator stays encoded when Fastify routes it, and a malformed escape does not decode.
+				for (const pathname of ['/%2Fmcp', '/mcp%2F', '/%E0%A4%A', 'http://127.0.0.1:9925'])
+					assert.equal(guard({ ...initializeFrom(REFUSED), pathname }, pass), passed, pathname);
+				const nested = createOriginGuardMiddleware('application', '/agent/mcp');
+				assertOriginRefused(nested({ ...initializeFrom(REFUSED), pathname: '/agent/%6dcp' }, pass));
+				assert.equal(nested({ ...initializeFrom(REFUSED), pathname: '/agent%2Fmcp' }, pass), passed);
 			});
 
 			it('passes an allowed or absent Origin, another path, and a method the mount does not serve', () => {

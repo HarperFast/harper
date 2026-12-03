@@ -168,7 +168,7 @@ export function createOriginGuardMiddleware(profile: McpProfile, mountPath?: str
 		if (
 			!request.isWebSocket &&
 			MCP_METHODS.has(request.method) &&
-			(mountPath === undefined || decodedPath(request.pathname) === mountPath)
+			(mountPath === undefined || routedPath(request.pathname) === mountPath)
 		) {
 			const refused = mcpOriginRefusal(profile, request.headers.get?.('origin'));
 			if (refused) {
@@ -180,15 +180,21 @@ export function createOriginGuardMiddleware(profile: McpProfile, mountPath?: str
 	};
 }
 
-/** As Fastify's router matches it: `/%6dcp` routes to `/mcp`. */
-function decodedPath(pathname: string | undefined): string | undefined {
-	if (pathname === undefined || !pathname.includes('%')) return pathname;
+/**
+ * The path Fastify's router matches: an absolute-form target loses its origin, and `decodeURI` decodes the path but
+ * keeps an encoded separator, so `/%6dcp` routes to `/mcp` and `/m%2Fcp` routes nowhere.
+ */
+function routedPath(pathname: string | undefined): string | undefined {
+	if (pathname === undefined) return undefined;
+	const path = pathname.charCodeAt(0) === 47 ? pathname : pathname.replace(ABSOLUTE_FORM_ORIGIN, '/');
+	if (!path.includes('%')) return path;
 	try {
-		return decodeURIComponent(pathname);
+		return decodeURI(path);
 	} catch {
-		return pathname;
+		return path;
 	}
 }
+const ABSOLUTE_FORM_ORIGIN = /^https?:\/\/.*?\//;
 
 let warnedNoResourceMetadata = false;
 
