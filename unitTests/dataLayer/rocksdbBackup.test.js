@@ -1739,7 +1739,7 @@ describe('rocksdbBackup', function () {
 					statusCode: status,
 					message:
 						status === 404
-							? /no pending restart restore to resume/
+							? /no restore to resume/
 							: /Cannot claim.*LMDB.*if one exists; after replacement has begun, the database stays blocked/,
 				});
 				assert.deepStrictEqual(readFileSync(`${targetDir}.mdb`), lmdbBefore);
@@ -1922,7 +1922,7 @@ describe('rocksdbBackup', function () {
 					for (const resume of [validateRestoreBackup, restoreBackup]) {
 						await assert.rejects(resume({ ...SU, database: source, resume: true }), {
 							statusCode: 404,
-							message: /no pending restart restore to resume/,
+							message: /no restore to resume/,
 						});
 					}
 					await validateRestoreBackup({ ...SU, database: source, backup_id: backupId });

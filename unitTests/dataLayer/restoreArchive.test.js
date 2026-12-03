@@ -1248,6 +1248,30 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			assert.deepStrictEqual(stagingLeft(fixture.name), []);
 		});
 
+		it('refuses resume=true at submission while an LMDB file sits beside the database, and finishes once it is moved', async function () {
+			const fixture = await seededDatabase();
+			await interruptAfterEnginePart(fixture);
+			const before = readFileSync(restoreReceiptPath(fixture.dir));
+			const staged = stagingLeft(fixture.name);
+			const lmdb = `${fixture.dir}.mdb`;
+			writeFileSync(lmdb, 'an LMDB environment');
+			try {
+				const request = { ...SU, operation: 'restore_backup', database: fixture.name, resume: true };
+				for (const resume of [validateRestoreBackup, restoreBackup]) {
+					await assert.rejects(resume(request), { statusCode: 409, message: /an LMDB database already exists/ });
+				}
+				assert.deepStrictEqual(readFileSync(restoreReceiptPath(fixture.dir)), before);
+				assert.deepStrictEqual(stagingLeft(fixture.name), staged);
+				assert.strictEqual(readFileSync(lmdb, 'utf8'), 'an LMDB environment');
+			} finally {
+				rmSync(lmdb, { force: true });
+			}
+
+			await requestRestore(fixture.name, { resume: true });
+			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.archived);
+			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+		});
+
 		it('checks an engine-only archive’s blob files where its engine part was installed, when resumed after it was', async function () {
 			const fixture = await engineOnlyDatabase();
 			const [[blobPath, blobBytes]] = blobFilesOf(fixture.name);
@@ -1647,8 +1671,8 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			try {
 				await boot(fixture.name);
 				const receipt = receiptOf(fixture.dir);
-				assert.notStrictEqual(receipt.state, 'committed');
-				assert.match(receipt.last_error, /uses the LMDB storage engine/);
+				assert.strictEqual(receipt.state, 'terminal');
+				assert.match(receipt.last_error, /an LMDB database already exists/);
 				assert.strictEqual(readFileSync(lmdb, 'utf8'), 'an LMDB environment');
 				assert.strictEqual(statSync(fixture.dir).ino, engine, 'the database directory was not moved aside');
 				assert.deepStrictEqual(stagingLeft(fixture.name), staged, 'the archive stays staged');
