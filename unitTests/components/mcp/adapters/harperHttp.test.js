@@ -546,25 +546,10 @@ describe('mcp/adapters/harperHttp', () => {
 				assert.equal(nested({ ...initializeFrom(REFUSED), pathname: '/agent%2Fmcp' }, pass), passed);
 			});
 
-			it('guards every path a route pattern in the mount path matches', () => {
-				const cases = {
-					'/tenant/:name/mcp': [
-						['/tenant/acme/mcp', '/tenant/%61cme/mcp'],
-						['/tenant/acme/other', '/tenant/a/b/mcp'],
-					],
-					'/mcp/*': [
-						['/mcp/', '/mcp/a/b'],
-						['/mcpx', '/other/a'],
-					],
-					'/a::b': [['/a:b'], ['/a::b', '/ax']],
-				};
-				for (const [mountPath, [guarded, passing]] of Object.entries(cases)) {
-					const patterned = createOriginGuardMiddleware('application', mountPath);
-					for (const pathname of guarded)
-						assertOriginRefused(patterned({ ...initializeFrom(REFUSED), pathname }, pass));
-					for (const pathname of passing)
-						assert.equal(patterned({ ...initializeFrom(REFUSED), pathname }, pass), passed, `${mountPath} ${pathname}`);
-				}
+			it('compares a mount path with route syntax literally, as the operations profile registers it', () => {
+				const literal = createOriginGuardMiddleware('application', '/tenant/:name/mcp');
+				assertOriginRefused(literal({ ...initializeFrom(REFUSED), pathname: '/tenant/:name/mcp' }, pass));
+				assert.equal(literal({ ...initializeFrom(REFUSED), pathname: '/tenant/acme/mcp' }, pass), passed);
 			});
 
 			it('passes an allowed or absent Origin, another path, and a method the mount does not serve', () => {

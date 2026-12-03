@@ -249,16 +249,27 @@ async function refreshSessionUser(record: RegisteredSession): Promise<void> {
  * those too.
  */
 async function onUserChange(): Promise<void> {
-	for (const r of snapshotSessions('operations')) {
-		await refreshSessionUser(r);
+	for (const captured of snapshotSessions('operations')) {
+		const r = await refreshedRecord(captured);
+		if (!r) continue;
 		maybeNotifyToolsChanged(r);
 		maybeNotifyResourcesChanged(r);
 	}
-	for (const r of snapshotSessions('application')) {
-		await refreshSessionUser(r);
+	for (const captured of snapshotSessions('application')) {
+		const r = await refreshedRecord(captured);
+		if (!r) continue;
 		maybeNotifyToolsChanged(r);
 		maybeNotifyResourcesChanged(r);
 	}
+}
+
+/**
+ * Refreshes the record's user, then returns the record that holds its session now: a GET that resumed the stream
+ * during the await replaced it, and only the current record can send.
+ */
+async function refreshedRecord(record: RegisteredSession): Promise<RegisteredSession | undefined> {
+	await refreshSessionUser(record);
+	return getRegisteredSession(record.sessionId);
 }
 
 /**
@@ -284,17 +295,18 @@ async function onSchemaChange(): Promise<void> {
 		// below still run.
 		harperLogger.warn(`MCP listChanged refreshApplicationTools failed: ${(err as Error).message}`);
 	}
-	for (const r of snapshotSessions('application')) {
-		await refreshSessionUser(r);
+	for (const captured of snapshotSessions('application')) {
+		const r = await refreshedRecord(captured);
+		if (!r) continue;
 		maybeNotifyToolsChanged(r);
 		maybeNotifyResourcesChanged(r);
 	}
 	// Operations sessions only need resources/list refresh — there are no
 	// schema-derived operations tools, but `harper://schema/...` URIs may
 	// shift if a new table appears under a database the user can describe.
-	for (const r of snapshotSessions('operations')) {
-		await refreshSessionUser(r);
-		maybeNotifyResourcesChanged(r);
+	for (const captured of snapshotSessions('operations')) {
+		const r = await refreshedRecord(captured);
+		if (r) maybeNotifyResourcesChanged(r);
 	}
 }
 
@@ -371,6 +383,8 @@ export function initListChanged(): boolean {
 export function seedSessionSnapshot(sessionId: string): void {
 	const record = getRegisteredSession(sessionId);
 	if (!record) return;
+	// A stream this GET continues already holds what its client saw.
+	if (record.lastTools !== undefined || record.lastResources !== undefined) return;
 	try {
 		record.lastTools = toolsListNames(record.profile, record);
 	} catch (err) {

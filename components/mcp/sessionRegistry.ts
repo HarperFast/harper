@@ -122,6 +122,9 @@ export function registerSession(
 		streamId: resumed?.streamId ?? randomBytes(8).toString('hex'),
 		nextEventId: resumed?.nextEventId ?? 0,
 		replayBuffer: resumed?.replayBuffer ?? [],
+		// The lists this stream's client last saw, so a change the old record had not yet announced is not lost.
+		lastTools: resumed?.lastTools,
+		lastResources: resumed?.lastResources,
 	};
 	registry.set(sessionId, record);
 	// On-close hook: when the consumer's async-iterator returns/throws (or

@@ -88,12 +88,14 @@ export function registerMcpProfile({ profile, host, config, routeOptions }: Regi
 		harperLogger.trace(`MCP ${profile} profile not configured or disabled, skipping registration`);
 		return;
 	}
+	const mountPath = profileConfig.mountPath ?? DEFAULT_MOUNT_PATH;
+	const routePath = literalRoutePath(profile, mountPath);
+	if (routePath === undefined) return;
 	ensureSessionTable();
 	initListChanged();
 	if (profile === 'operations') {
 		registerOperationsTools();
 	}
-	const mountPath = profileConfig.mountPath ?? DEFAULT_MOUNT_PATH;
 	const handler = createFastifyHandler(profile);
 	// Register POST, GET, and DELETE on the same mount path. The transport
 	// core decides whether to handle (POST initialize / JSON-RPC dispatch),
@@ -106,7 +108,7 @@ export function registerMcpProfile({ profile, host, config, routeOptions }: Regi
 		...routeOptions,
 		onRequest: ([createFastifyOriginGuard(profile)] as unknown[]).concat(routeOptions?.onRequest ?? []),
 	};
-	for (const method of ['post', 'get', 'delete'] as const) host[method](mountPath, options, handler);
+	for (const method of ['post', 'get', 'delete'] as const) host[method](routePath, options, handler);
 	harperLogger.info(`MCP ${profile} profile registered at ${mountPath}`);
 }
 
@@ -117,7 +119,22 @@ export function registerMcpProfile({ profile, host, config, routeOptions }: Regi
 export function operationsOriginGuardMiddleware(config: FullConfig) {
 	const profileConfig = config?.mcp?.operations;
 	if (!profileConfig || profileConfig.enabled === false) return undefined;
-	return createOriginGuardMiddleware('operations', profileConfig.mountPath ?? DEFAULT_MOUNT_PATH);
+	const mountPath = profileConfig.mountPath ?? DEFAULT_MOUNT_PATH;
+	if (literalRoutePath('operations', mountPath, false) === undefined) return undefined;
+	return createOriginGuardMiddleware('operations', mountPath);
+}
+
+/**
+ * `mountPath` as a Fastify route for exactly that path, so the Origin guard, which runs before Fastify routes,
+ * matches what Fastify matches. A `:` would declare a parameter, so it is doubled; a `*` would be a wildcard and has
+ * no literal form, so such a path is refused.
+ */
+function literalRoutePath(profile: string, mountPath: string, report = true): string | undefined {
+	if (mountPath.includes('*')) {
+		if (report) harperLogger.error(`MCP ${profile} profile not registered: mountPath ${mountPath} contains '*'`);
+		return undefined;
+	}
+	return mountPath.replaceAll(':', '::');
 }
 
 let applicationStarted = false;
