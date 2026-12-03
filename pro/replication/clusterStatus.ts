@@ -70,6 +70,8 @@ export async function clusterStatus() {
 			}
 			if (!auditStore) {
 				if (!socket.connected) socket.peerCapabilities = undefined;
+				const lastConnectionError = describeLastConnectionError(NO_TRUTH, lastClose);
+				if (lastConnectionError) socket.lastConnectionError = lastConnectionError;
 				continue;
 			}
 			applySharedStatus(socket, getReplicationSharedStatus(auditStore, databaseName, remoteNodeName));
@@ -112,6 +114,8 @@ export async function clusterStatus() {
 	response.sharding = residencyStatus();
 	return response;
 }
+// a database with no local tables yet has no shared status to read
+const NO_TRUTH: ConnectionTruth = { connected: false, state: 0, lastLiveness: 0 };
 // the mirror can lag the shared-memory truth, so a reason explains only the close whose code it matches; a link that
 // never opened has no shared status to stamp, and then the mirror is the only record
 export function describeLastConnectionError(

@@ -203,11 +203,23 @@ describe('the rejection schedule and its status entry', () => {
 		rejected(connection);
 		connection.clearAuthRejection('open');
 		connection.onDurableProgress(1000);
-		advance(AUTH_RETRY_MAX_MS + 1);
+		advance(5_000);
 		rejected(connection);
-		advance(PERSISTENCE_MS);
+		assert.strictEqual(connection.authRejection.count, 4, 'the reported episode is revived');
+		assert.strictEqual(delays.at(-1), 30_000, 'on the reset schedule, not the escalated one');
+	});
+
+	it('an unreported episode kept by a timed acceptance is dropped once real progress arrives', () => {
+		const { connection, delays, advance } = rejectedConnection();
 		rejected(connection);
-		assert.strictEqual(delays.at(-1), 30_000);
+		advance(60_000);
+		connection.clearAuthRejection('open');
+		connection.onDurableProgress(1000);
+		advance(60_000);
+		rejected(connection);
+		assert.strictEqual(connection.authRejection.count, 1);
+		assert.deepStrictEqual(delays, [500, 500]);
+		assert.strictEqual(componentStatusRegistry.getStatus(KEY), undefined);
 	});
 
 	it('a new episode long after a timed acceptance starts the rejection schedule over', () => {

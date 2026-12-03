@@ -5606,7 +5606,10 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 		if (!(sequence > this.creditedDurableSequence) || !isValidReplicationClock(sequence)) return;
 		this.creditedDurableSequence = sequence;
 		if (this.authRejection) this.clearAuthRejection('accepted');
-		else if (this.authBackoffEscalated) this.resetAuthBackoff();
+		else if (this.authBackoffEscalated) {
+			this.resetAuthBackoff();
+			if (!this.clearedRejection?.reported) this.clearedRejection = undefined;
+		}
 		this.reportStuckCopy(this.copyStall.noteDurableProgress());
 		if (this.sendFailed) this.progressWhileSendFailed = true;
 		else this.resetRetryBackoff();
