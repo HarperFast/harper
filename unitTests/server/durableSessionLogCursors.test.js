@@ -307,6 +307,20 @@ describe('MQTT durable sessions with a position per transaction log (harper#3790
 		});
 	}
 
+	it('saves a cursor between two transactions that share a key apart from what the log was read through', async () => {
+		const { T, clientId, peer, peerName, peerKey, first } = await savedSession(1, { disconnect: false });
+		// a transaction delivered again has its key again: two places in the log, one key
+		await applyFromOrigin(T, peer, peerKey + 10, 'first');
+		await applyFromOrigin(T, peer, peerKey + 10, 'second');
+		await waitFor(() => values(first.received).includes('second'));
+		await take(first.session, [delivery(first.received, 'first')], 1);
+		await end(first);
+		const held = (await stored(clientId)).subscriptions[0].cursors.find(([origin]) => origin === peerName);
+		assert.strictEqual(held.length, 3, 'the held delivery keeps the cursor before it');
+		assert.deepStrictEqual([held[1][2], held[2][2]], [peerKey + 10, peerKey + 10]);
+		assert.ok(held[1][1] < held[2][1], 'the same key, at two places');
+	});
+
 	it('QoS 2: records what is still queued at the save as never sent, and delivers it', async () => {
 		const { T, name, topic, clientId, peer, peerName, peerKey, first } = await savedSession(2, { disconnect: false });
 		const subscription = first.session.topics.get(topic).subscription;
