@@ -12355,7 +12355,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 								copyFrameIndex,
 								repairTarget,
 								tableDecoder.name,
-								localSourceNodeId
+								localSourceNodeId,
+								messageIsCopyFrame ? undefined : frameTxnLogKey
 							);
 							// An in-place-repaired blob is a file a committed record already references (possibly a
 							// coalesced reuse from an earlier record in this message) — never let the decode-failure
@@ -13399,7 +13400,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		copyFrameIndex?: number,
 		repairTarget?: any,
 		tableName?: string,
-		originId?: number
+		originId?: number,
+		logKey?: number
 	) {
 		// write the blob to the blob store
 		const blobId = getFileId(remoteBlob);
@@ -13626,6 +13628,20 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						hasBlobGap = true;
 						copyBlobGapped = true;
 						blobGapReconnectTimer?.arm();
+						// A finished copy's tail resumes by key, so no reconnect re-sends an entry keyed at or below the
+						// durable cursor: report the history incomplete rather than leave its record silently dangling.
+						if (STORAGE_IS_ROCKSDB && !inCopyMode && logKey !== undefined && logKey <= lastDurableSequenceId) {
+							logger.error?.(
+								`Blob ${blobId} for record ${id} failed below the resume cursor from ${remoteNodeName}; no reconnect re-sends it, so the route's history is recorded incomplete until repair_blob_data or a re-copy fills it`
+							);
+							await recordReplicationHole(
+								originId,
+								tableName ?? ANY_TABLE,
+								'blob save failed below the resume cursor',
+								logKey,
+								false
+							);
+						}
 					}
 					// Either failure is an observable divergence: surface the metric (cluster_status) and, on a
 					// sustained link, one escalation line — see harper-pro#386.
