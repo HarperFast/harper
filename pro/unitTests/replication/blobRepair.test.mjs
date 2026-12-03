@@ -66,6 +66,21 @@ describe('repairBlobsWhereConnected (harper-pro#684)', () => {
 		assert.deepEqual(total, { checked: 4, repaired: 4, failed: 0, noConnection: 0, workersFailed: 1 });
 	});
 
+	it('stops once as many passes have failed as there were owners', async () => {
+		let next = 1;
+		const order = [];
+		const total = await repairBlobsWhereConnected('data', {
+			owners: () => [{ threadId: next }],
+			runOnWorker: async (worker) => {
+				order.push(worker.threadId);
+				next++;
+				throw new Error('worker crashed');
+			},
+		});
+		assert.deepEqual(order, [1]);
+		assert.equal(total.workersFailed, 1);
+	});
+
 	it('reports the last completed pass as failed, not records that healed or were deleted', async () => {
 		const passes = [result(5, 1), { checked: 4, repaired: 1, failed: 2, noConnection: 0 }];
 		const total = await repairBlobsWhereConnected('data', {
@@ -83,7 +98,7 @@ describe('repairBlobsWhereConnected (harper-pro#684)', () => {
 			owners: () => current,
 			runOnWorker: async (worker) => {
 				order.push(worker.threadId);
-				if (worker === w1) current = [w1, w3]; // w2 restarted as w3
+				if (worker === w1) current = [w1, w3];
 				return result(1, 0);
 			},
 		});

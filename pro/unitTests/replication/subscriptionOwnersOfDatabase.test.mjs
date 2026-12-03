@@ -1,4 +1,4 @@
-import { expect } from 'chai';
+import assert from 'node:assert';
 import { subscriptionOwnersOfDatabase } from '#src/pro/replication/subscriptionManager';
 
 function makeMap(spec) {
@@ -18,8 +18,8 @@ describe('subscriptionOwnersOfDatabase', () => {
 			'wss://b': { data: { worker: w2 } },
 			'wss://c': { data: { worker: w1 } },
 		});
-		expect(subscriptionOwnersOfDatabase('data', [w1, w2, w3], map)).to.deep.equal([w1, w2]);
-		expect(subscriptionOwnersOfDatabase('other', [w1, w2, w3], map)).to.deep.equal([w3]);
+		assert.deepStrictEqual(subscriptionOwnersOfDatabase('data', [w1, w2, w3], map), [w1, w2]);
+		assert.deepStrictEqual(subscriptionOwnersOfDatabase('other', [w1, w2, w3], map), [w3]);
 	});
 
 	it('skips a dead owner and an unsubscribed entry', () => {
@@ -28,12 +28,12 @@ describe('subscriptionOwnersOfDatabase', () => {
 			'wss://b': { data: { worker: w2, unsubscribed: true } },
 			'wss://c': { data: { worker: w3 } },
 		});
-		expect(subscriptionOwnersOfDatabase('data', [w1, w2], map)).to.deep.equal([w1]);
+		assert.deepStrictEqual(subscriptionOwnersOfDatabase('data', [w1, w2], map), [w1]);
 	});
 
 	it('is empty in single-thread mode, where entries have no worker', () => {
 		const map = makeMap({ 'wss://a': { data: { worker: undefined } } });
-		expect(subscriptionOwnersOfDatabase('data', [], map)).to.deep.equal([]);
-		expect(subscriptionOwnersOfDatabase('missing', [w1], map)).to.deep.equal([]);
+		assert.deepStrictEqual(subscriptionOwnersOfDatabase('data', [], map), []);
+		assert.deepStrictEqual(subscriptionOwnersOfDatabase('missing', [w1], map), []);
 	});
 });

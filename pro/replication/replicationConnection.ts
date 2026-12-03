@@ -2461,14 +2461,6 @@ export function sweepRepairTargets(
 	return answer.version === repairVersion && answer.originNode === repairOrigin ? repairTargets : undefined;
 }
 
-// Settles on failure too: the sweep re-checks the stored file either way (harper-pro#684).
-const inPlaceRepairSettled = new WeakMap<object, Promise<unknown>>();
-export function whenInPlaceRepairSettles(blob: object): Promise<unknown> | undefined {
-	const settling = inPlaceRepairSettled.get(blob);
-	inPlaceRepairSettled.delete(blob); // a later peer's answer must not read this one's
-	return settling;
-}
-
 /**
  * For an incoming record that is a provable identity-tie DUPLICATE of the locally stored record
  * (same version AND same source node — the exact condition core's apply loop uses to drop it),
@@ -6864,8 +6856,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	// Blobs whose file was (or is being) repaired IN PLACE (#699): these are files a committed
 	// record already references, so they must never enter a decode-failure/relocation cleanup list.
 	const inPlaceRepairedBlobs = new WeakSet();
-	// Fresh files a repair_blob_data answer saved; the only ones its not-kept cleanup may remove (harper-pro#684).
-	const sweepMintedBlobs = new WeakSet();
+	// Only files a repair_blob_data answer minted may go in its not-kept cleanup; allocated on a link's first sweep.
+	let sweepMintedBlobs: WeakSet<object> | undefined;
+	let sweepSaves: WeakMap<object, Promise<unknown>> | undefined;
 	// Latch a resume's leading-duplicate repair window OFF once the resumed stream has passed the
 	// re-delivered span: a run of stored-entry misses means later records are new and the per-record
 	// getEntry would be a pure miss tax.
@@ -9680,12 +9673,15 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							);
 						} else if (entry) {
 							let blobsToDelete: any[];
+							let sweepSettles: Promise<unknown>[] | undefined;
 							let repairIndex = 0;
 							decodeBlobsWithWrites(
 								() => {
 									const record = tableDecoders[tableId].decoder.decode(entry.value);
 									entry.value = record;
 									entry.key = key;
+									// The sweep waits for every save its answer started, wanted or not.
+									if (repair) entry.blobsSettled = Promise.all(sweepSettles ?? []);
 									// the row write must not hold up later frames on this socket
 									void resolve(entry).then((kept) => {
 										if (!kept && blobsToDelete) {
@@ -9701,9 +9697,14 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 												} catch {
 													// the table is gone: no row of it can hold these files
 												}
-												for (const blob of blobsToDelete)
-													if (!retained?.has(getFileId(blob)) && (!repair || sweepMintedBlobs.has(blob)))
-														deleteBlob(blob);
+												for (const blob of blobsToDelete) {
+													try {
+														if (!retained?.has(getFileId(blob)) && (!repair || sweepMintedBlobs?.has(blob)))
+															deleteBlob(blob);
+													} catch (error) {
+														logger.debug?.(connectionId, 'Could not clean up a fetched blob of', key, error);
+													}
+												}
 											}, 60000).unref();
 										}
 									});
@@ -9720,7 +9721,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 										repair !== undefined
 									);
 									// track the blobs that were written in case we need to delete them if the record is not kept as a replica
-									if (!repair || sweepMintedBlobs.has(localBlob)) (blobsToDelete ??= []).push(localBlob);
+									if (!repair || sweepMintedBlobs?.has(localBlob)) (blobsToDelete ??= []).push(localBlob);
+									const saving = repair && sweepSaves?.get(localBlob);
+									if (saving) (sweepSettles ??= []).push(saving);
 									return localBlob;
 								}
 							);
@@ -13295,14 +13298,15 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	function holdForSweepRepair(stream: any, copyFrameIndex: number | undefined) {
 		copyWatermark.trackBlob(copyFrameIndex);
 		const held = stream.sweepSettled.then(() => {
+			const retired = isConnectionSuperseded(wsClosed, options.connection, ws);
 			if (stream.sweepFailed) {
 				hasBlobGap = true;
-				blobGapReconnectTimer?.arm();
+				if (!retired) blobGapReconnectTimer?.arm();
 			}
 			copyWatermark.settleBlob(copyFrameIndex, Boolean(stream.sweepFailed));
 			const index = outstandingBlobsToFinish.indexOf(held);
 			if (index > -1) outstandingBlobsToFinish.splice(index, 1);
-			drainSettledBlob();
+			if (!retired) drainSettledBlob();
 		});
 		outstandingBlobsToFinish.push(held);
 	}
@@ -13416,7 +13420,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		}
 		if (!localBlob) {
 			if (sweepDelivery && !stream.blob) sweepMinted = true;
-			else if (!sweepDelivery && stream.blob) sweepMintedBlobs.delete(stream.blob); // a live record now owns it
+			else if (!sweepDelivery && stream.blob) sweepMintedBlobs?.delete(stream.blob);
 			// the receiver's own compression config does not apply to a stored-codec transfer (no recompress)
 			localBlob =
 				stream.blob ??
@@ -13435,7 +13439,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			);
 		}
 		stream.blob = localBlob; // record the blob so we can reuse it if another request uses the same blob
-		if (sweepMinted) sweepMintedBlobs.add(localBlob);
+		if (sweepMinted) (sweepMintedBlobs ??= new WeakSet()).add(localBlob);
 		if (finished && !stream.writableEnded && !stream.destroyed) {
 			// The close handler may have swept blobsInFlight before this already-queued record handler
 			// creates and attaches its stream. Without this post-attach ownership check, the orphaned
@@ -13471,7 +13475,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						// gap budget, withhold its markers or count against its copy (harper-pro#684).
 						logger.warn?.(connectionId, `Blob repair fetch of ${blobId} for record ${id} failed`, err);
 						stream.sweepFailed = true;
-						if (!inPlaceRepairedBlobs.has(localBlob)) deleteBlob(localBlob);
+						if (sweepMintedBlobs?.has(localBlob)) deleteBlob(localBlob);
 						return;
 					}
 					if (isReplicationConnectionClosedError(err)) {
@@ -13629,10 +13633,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					drainSettledBlob();
 				});
 			if (sweepDelivery) {
-				if (repairingInPlace) {
-					inPlaceRepairSettled.set(localBlob, tracked);
-					stream.sweepSettled = tracked;
-				}
+				(sweepSaves ??= new WeakMap()).set(localBlob, tracked);
+				if (repairingInPlace) stream.sweepSettled = tracked;
 			} else {
 				(tracked as any).blobId = blobId;
 				outstandingBlobsToFinish.push(tracked);
@@ -14825,7 +14827,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						const { table, entry: existingEntry, blobRepairOnly, repairTargets } = request;
 						// we can immediately resolve this because the data is available.
 						resolve(entry);
-						// Not kept for a sweep, so the fresh files it saved are cleaned up.
 						if (blobRepairOnly || !entry) return Promise.resolve(Boolean(blobRepairOnly) && !repairTargets);
 						return new Promise<boolean>((kept) => kept(table._storeReplica(existingEntry, entry))).catch((error) => {
 							logger.warn?.(connectionId, 'Could not keep a replica of', request.id, 'from', remoteNodeName, error);

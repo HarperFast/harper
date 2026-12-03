@@ -1,6 +1,6 @@
 import { findIncompleteBlobRefs, isBlobComplete, blobFileMissingOrIncompleteAsync } from '../../resources/blob.ts';
 import { getRepairConnectionsForDB } from './replicator.ts';
-import { collectBlobRepairTargets, whenInPlaceRepairSettles } from './replicationConnection.ts';
+import { collectBlobRepairTargets } from './replicationConnection.ts';
 import { databases } from '../../resources/databases.ts';
 import { server } from '../../server/Server.ts';
 import harperLogger from '../../utility/logging/harper_logger.js';
@@ -68,8 +68,7 @@ export async function repairBlobs(
 			break;
 		}
 
-		// The peer's bytes must land in the file the stored record references, not a fresh one it never would
-		// (harper-pro#684). Same pairing rule as a re-delivered copy frame (#699): one damaged blob per row.
+		// The bytes must land in the file the stored row references; one damaged blob per row, as in #699.
 		let stored: any;
 		let repairOrigin: string | undefined;
 		try {
@@ -118,11 +117,8 @@ export async function repairBlobs(
 				});
 				if (!entry?.value) continue; // peer doesn't have the record
 
-				const settling = whenInPlaceRepairSettles(target);
-				if (!settling) continue;
-				await settling;
-
-				// The peer may have sent empty bytes if its own copy was also incomplete, or the repair was declined.
+				await entry.blobsSettled;
+				// The peer may have answered another identity, sent empty bytes, or the repair was declined.
 				if (!(await isBlobComplete(target))) continue;
 
 				repaired++;
@@ -234,7 +230,8 @@ export async function repairBlobsWhereConnected(
 	} = {}
 ): Promise<RepairResult & { workersFailed?: number }> {
 	const owners = deps.owners ?? subscriptionOwnersOfDatabase;
-	if (!owners(dbName).length) return (deps.runLocal ?? repairBlobs)(dbName);
+	const ownerCount = owners(dbName).length;
+	if (!ownerCount) return (deps.runLocal ?? repairBlobs)(dbName);
 	const runOnWorker = deps.runOnWorker ?? repairOnWorker;
 	let checked = 0;
 	let repaired = 0;
@@ -256,6 +253,8 @@ export async function repairBlobsWhereConnected(
 		} catch (error) {
 			workersFailed++;
 			logger.error?.('Blob repair failed on worker', threadId, 'for', dbName, error);
+			// Do not follow a sweep that takes down every worker it runs on through each respawn.
+			if (workersFailed >= ownerCount) break;
 		}
 	}
 	const total = { checked, repaired, failed, noConnection, workersFailed };
