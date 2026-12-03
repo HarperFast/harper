@@ -92,7 +92,6 @@ describe('Blob file-id recovery', () => {
 			seedFile(rootOne, '001/000/1005');
 			assert.strictEqual(findHighestBlobFileId([rootOne]), 0x1001000005);
 
-			// An empty zero-padded sibling must not mask files in the unpadded directory of the same numeric value.
 			const rootEmptyTie = makeTempRoot();
 			seedFile(rootEmptyTie, '1/fff/fff');
 			mkdirSync(join(rootEmptyTie, '001'), { recursive: true });
