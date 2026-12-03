@@ -155,11 +155,20 @@ export async function repairRecordBlobs(
 				} catch (error) {
 					// a stalled transfer holds the file's lock until its idle limit; drop it before the next donor
 					answer.repairAbort?.();
-					await withTimeout(
-						answer.repairSettled.catch(noop),
+					const released = await withTimeout(
+						answer.repairSettled.then(noop, noop),
 						Math.min(timeoutMs, REPAIR_ABORT_GRACE_MS),
 						'abort'
-					).catch(noop);
+					).then(
+						() => true,
+						() => false
+					);
+					if (!released) {
+						// the lock may still be held, so another donor now would only be declined; leave it to the retry
+						logger.debug?.('Blob repair transfer abandoned for record', recordId, 'in', table.tableName, error);
+						transient = true;
+						break;
+					}
 					throw error;
 				}
 			}
@@ -212,6 +221,10 @@ export async function repairBlobs(
 			repaired++;
 			pacing.reset();
 			pacingSpent = false;
+		} else if (outcome === 'no-donor') {
+			noConnection++;
+			logger.warn?.('No peer connections available for blob repair, stopping', dbName, 'checked so far', checked);
+			break;
 		} else if (outcome === 'unrepairable' || outcome === 'transient' || outcome === 'not-in-place') {
 			failed++;
 			if (logRecord)
@@ -286,7 +299,6 @@ const backfillQueue = createBlobBackfillQueue({
 	},
 });
 
-/** Queue a best-effort in-place backfill of a record's blob from this worker's other links of the database. */
 export function scheduleBlobBackfill(request: BlobBackfillRequest) {
 	return backfillQueue.schedule(request);
 }

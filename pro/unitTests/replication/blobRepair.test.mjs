@@ -145,7 +145,7 @@ describe('repairRecordBlobs (harper#2134)', () => {
 		assert.strictEqual(good.calls.length, 1);
 	});
 
-	it('aborts a transfer that never finishes once the timeout passes, then moves on to the next donor', async () => {
+	it('abandons a transfer that never finishes, and ends the attempt as transient if its lock release is not seen', async () => {
 		let aborted = 0;
 		const stuck = donor('B', () => ({ repairSettled: new Promise(() => {}), repairAbort: () => aborted++ }));
 		const good = donor('C', () => ({ repairSettled: Promise.resolve() }));
@@ -153,8 +153,9 @@ describe('repairRecordBlobs (harper#2134)', () => {
 			timeoutMs: 20,
 			deps: fakeDeps({ isComplete: async () => true }),
 		});
-		assert.strictEqual(outcome, 'repaired');
+		assert.strictEqual(outcome, 'transient');
 		assert.strictEqual(aborted, 1, 'the stalled stream is destroyed so its file lock is released');
+		assert.strictEqual(good.calls.length, 0, 'no further donor is asked while the lock may still be held');
 	});
 
 	it('asks the next donor only once an abandoned transfer has settled, so its file lock is free', async () => {

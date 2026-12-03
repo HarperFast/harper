@@ -6,7 +6,6 @@ import { createBlobBackfillQueue, blobBackfillKey } from '#src/pro/replication/b
 
 const request = (id, extra = {}) => ({ database: 'data', table: 'Thing', id, ...extra });
 
-// Timers and the clock the queue sees; microtasks and immediates stay real.
 function fakeClock() {
 	let now = 0;
 	const timers = new Set();

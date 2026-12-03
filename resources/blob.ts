@@ -3870,6 +3870,13 @@ export function inflatesToExactly(filePath: string, size: number): Promise<boole
  * header (uncompressed blobs by body length, compressed blobs by a streamed inflate). Used by the
  * repair sweep to verify a blob was durably written after a peer fetch.
  */
+export async function isBlobComplete(blob: Blob): Promise<boolean> {
+	if (!(blob instanceof FileBackedBlob)) return true; // inline blobs are always complete
+	const storageInfo = storageInfoForBlob.get(blob);
+	if (!storageInfo?.fileId) return false;
+	return isBlobFileComplete(storageInfo, descriptorSizeToVerify(blob, storageInfo));
+}
+
 /**
  * Whether a stored row is still the version a repair was asked for and still references the target
  * file. A row still being read (a thenable) cannot vouch for anything.
@@ -3885,13 +3892,6 @@ export function entryReferencesBlobFile(entry: any, version: unknown, fileId: st
 		return false;
 	}
 	return referenced;
-}
-
-export async function isBlobComplete(blob: Blob): Promise<boolean> {
-	if (!(blob instanceof FileBackedBlob)) return true; // inline blobs are always complete
-	const storageInfo = storageInfoForBlob.get(blob);
-	if (!storageInfo?.fileId) return false;
-	return isBlobFileComplete(storageInfo, descriptorSizeToVerify(blob, storageInfo));
 }
 
 export type StoredBlobBody = {

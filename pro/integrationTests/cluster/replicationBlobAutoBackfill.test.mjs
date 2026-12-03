@@ -212,6 +212,7 @@ suite(
 			// a restarted node is no longer the child teardown knows; stopped donors are already down
 			for (const node of ctx.nodes) await stopNodeProcess(node).catch(() => null);
 			await Promise.all(ctx.nodes.map((n) => teardownHarper({ harper: n }).catch(() => null)));
+			await Promise.all(ctx.nodes.map((n) => rm(n.dataRootDir, { recursive: true, force: true }).catch(() => null)));
 		});
 
 		test('C gets the bytes from B, into the file its record already references, and keeps them', async () => {
@@ -220,7 +221,6 @@ suite(
 			const warmup = [...Array(WARMUP_RECORDS).keys()];
 			const seeded = [...Array(SEED_RECORDS).keys()].slice(WARMUP_RECORDS);
 
-			// the cluster, with every link and copy proven by the warm-up records
 			await addNode(B, A);
 			await addNode(C, A);
 			await addNode(C, B).catch((error) => console.log(`[#2134] add_node B on C: ${error?.message ?? error}`));
@@ -235,7 +235,6 @@ suite(
 					description: `${node.hostname} to replicate the warm-up records`,
 				});
 
-			// the gap is staged while C is down: A seeds, B takes every byte, then A loses the ability to send
 			await stopNodeProcess(C);
 			await seed(A, seeded);
 			await waitForCondition((signal) => recordCount(B, signal).then((n) => n >= SEED_RECORDS), {
@@ -305,7 +304,6 @@ suite(
 			const control = seeded.find((id) => !danglingFileByRecord.has(id));
 			ok(intact(await readBlob(C, control), control), `unaffected record ${control} does not serve its bytes on C`);
 
-			// the bytes are C's own: still served once both donors are gone
 			await stopNodeProcess(A);
 			await stopNodeProcess(B);
 			for (const id of affected) {

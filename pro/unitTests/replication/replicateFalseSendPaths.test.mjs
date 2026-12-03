@@ -335,6 +335,18 @@ describe('replicate: false on the send paths (harper-pro#883)', function () {
 		await assert.rejects(unknown, /is not available for replication/);
 	});
 
+	it("refuses a repair request locally when this node's table id already names another structure on the socket (harper#2134)", async () => {
+		const table = tables.ReplicateFalseBlobs;
+		socket.emit('message', structureFrame(tables.ReplicateFalseShared, table.tableId));
+		for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+		const sentBefore = socket.sent.filter((frame) => frame[0] === GET_RECORD).length;
+		await assert.rejects(
+			session.getRecord({ table, id: 'blob', entry: {}, blobRepairOnly: true }),
+			/already names another structure/
+		);
+		assert.equal(socket.sent.filter((frame) => frame[0] === GET_RECORD).length, sentBefore, 'nothing may go out');
+	});
+
 	it('resolves a repair-only answer to false, streaming nothing, when it does not tie with the stored row (harper#2134)', async () => {
 		const table = tables.ReplicateFalseShared;
 		socket.emit('message', structureFrame(table, 22));

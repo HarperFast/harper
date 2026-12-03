@@ -55,18 +55,21 @@ export function blobBackfillKey(request: BlobBackfillRequest): string {
 }
 
 function idKey(id: unknown): string {
-	if (typeof id !== 'symbol' && id != null) {
-		try {
-			return 'k:' + toBufferKey(id as any).toString('latin1');
-		} catch {
-			// not a storable key
-		}
-	}
+	const stored = typeof id !== 'symbol' && id != null ? storedKey(id) : undefined;
+	if (stored !== undefined) return stored;
 	if (typeof id !== 'object' || id === null) return typeof id + ':' + String(id);
 	try {
 		return 'o:' + JSON.stringify(keyEncodable(id));
 	} catch {
 		return 's:' + String(id);
+	}
+}
+
+function storedKey(id: unknown): string | undefined {
+	try {
+		return 'k:' + toBufferKey(id as any).toString('latin1');
+	} catch {
+		return undefined;
 	}
 }
 

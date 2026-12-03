@@ -2513,7 +2513,6 @@ export async function collectBlobRepairTargets(
 	}
 }
 
-/** What a repair-only GET_RECORD answer hands its caller: the transfer to await, and the streams to abort. */
 interface RepairFetch {
 	settled: Promise<void>[];
 	streams: Array<{ destroy(error?: Error): void }>;
@@ -14896,10 +14895,18 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					// a frame of the table has arrived on this socket (a quiet table after a reconnect) there is
 					// none, so ask under this node's id: the responder answers only when that is its own id for
 					// the same table, and announces the structure first, so the answer decodes like a retrieval.
+					// Only while that id is free here: a slot already holding a structure (a refused generation
+					// of this table, or another table) would be overwritten by that announcement.
 					const peerTableId = Object.keys(tableDecoders).find(
 						(id) => tableDecoders[id]?.name === request.table.tableName && !peerGenerationRefused(tableDecoders[id])
 					);
 					if (peerTableId !== undefined) tableId = Number(peerTableId);
+					else if (tableDecoders[tableId])
+						return reject(
+							new Error(
+								`No subscription decoder for ${request.table.tableName} from ${remoteNodeName}, and this node's id ${tableId} already names another structure on the socket`
+							)
+						);
 				}
 				const message = [GET_RECORD, requestId, tableId, request.id, request.table.tableName];
 				ws.send(encode(message));
