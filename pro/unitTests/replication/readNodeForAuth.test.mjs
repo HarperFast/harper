@@ -193,7 +193,7 @@ describe('resolveNodeForAuth against a real lmdb shared-structure store (harper-
 	let lmdbDir;
 	let undecodableStore; // structures table absent -> get() throws (the late-flipped-node condition)
 	let emptyStore; // genuinely empty store -> unknown hostname must stay unknown
-	let tombstoneStore; // a removed node's row
+	let tombstoneStore;
 
 	before(async () => {
 		const { open } = await import('lmdb');
@@ -278,8 +278,6 @@ describe('resolveNodeForAuth against a real lmdb shared-structure store (harper-
 	});
 });
 
-// Harper's RecordEncoder returns null for a decode failure unless the read is strict, so on a live
-// store a missing-structure row reads exactly like a tombstone unless the probe reads strictly.
 describe('resolveNodeForAuth through the production encoder (decode failure is null unless strict)', () => {
 	let decodeStrictly;
 	let probeNodeRow;

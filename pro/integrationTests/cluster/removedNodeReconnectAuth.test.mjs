@@ -109,7 +109,6 @@ suite('harper#4859: a removed node that reconnects on its own is refused', { tim
 			startHarper(ctxA, nodeStartOptions(hostnameA)),
 			startHarper(ctxB, nodeStartOptions(hostnameB)),
 		]);
-		// published before the first rejection is thrown, so `after` tears down whatever started
 		ctx.nodeA = ctxA.harper;
 		ctx.nodeB = ctxB.harper;
 		const failed = started.find((result) => result.status === 'rejected');
