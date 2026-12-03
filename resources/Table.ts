@@ -11283,7 +11283,8 @@ export function makeTable(options): TableResourceClass {
 									state.pendingRealTimeQueue.length = kept;
 								}
 							}
-							if (savedCursors) handledTxnLogKey = highestReplayed;
+							// a late entry's key can be below the start, and what the replay reports never goes under it
+							if (savedCursors) handledTxnLogKey = highestReplayed! < startTime ? startTime : highestReplayed;
 							if (handledTxnLogKey !== undefined) recordCursor(handledTxnLogKey);
 							// a log read by key from below the start is complete only while that key is still retained
 							const keyRefusal =
