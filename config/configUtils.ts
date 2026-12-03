@@ -574,7 +574,7 @@ function composeInstallConfig(
 		}
 
 		if (configParam !== undefined) {
-			const splitParam = configParam.split('_');
+			const splitParam = configParamPath(configParam);
 			let value = castConfigValue(configParam, args[arg]);
 			if (configParam === 'rootPath' && value?.endsWith('/')) value = value.slice(0, -1);
 			try {
@@ -1271,6 +1271,15 @@ function isSuffixEscapedParam(arg: string): boolean {
 	return component !== undefined && !isReservedComponentName(component);
 }
 
+/**
+ * The config document path a write param names. A component name may itself contain `_`, so a suffix-escaped
+ * component param keeps the name as one segment instead of splitting it into nested sections.
+ */
+function configParamPath(configParam: string): string[] {
+	const component = lookupConfigParam(configParam) === undefined ? suffixEscapedComponentName(configParam) : undefined;
+	return component === undefined ? configParam.split('_') : [component, configParam.slice(component.length + 1)];
+}
+
 // Written only by set_configuration, as whole values: kept out of CONFIG_PARAM_MAP so a bare env var or CLI arg of
 // the same name (a generic MODELS, say) is never applied at boot.
 const SET_CONFIGURATION_ONLY_PARAMS: ReadonlySet<string> = new Set([
@@ -1388,7 +1397,7 @@ export function updateConfigValue(
 			}
 		}
 
-		const splitParam = configParam.split('_');
+		const splitParam = configParamPath(configParam);
 		const newValue = castConfigValue(configParam, value);
 		clearScalarAncestors(configDoc, splitParam);
 		configDoc.setIn([...splitParam], newValue);
@@ -1428,7 +1437,7 @@ export function updateConfigValue(
 			}
 
 			if (configParam !== undefined) {
-				let splitParam = configParam.split('_');
+				let splitParam = configParamPath(configParam);
 				const legacyParam = hdbTerms.LEGACY_CONFIG_PARAMS[arg.toUpperCase()];
 				if (legacyParam && legacyParam.startsWith('customFunctions') && configDoc.hasIn(legacyParam.split('_'))) {
 					configParam = legacyParam;
