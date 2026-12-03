@@ -287,6 +287,8 @@ async function backfillAttempt(request: BlobBackfillRequest): Promise<BlobBackfi
 	const donors = getRepairConnectionsForDB(request.database).filter(
 		(connection) => request.sourceNode === undefined || connection.nodeName !== request.sourceNode
 	);
+	// a worker linked only to the source has nothing to ask; the relay reached the workers that do
+	if (!donors.some((connection) => connection.isConnected !== false)) return 'retry';
 	const outcome = await repairRecordBlobs(table, request.id, donors, { version: request.version });
 	switch (outcome) {
 		case 'no-entry':
@@ -314,7 +316,7 @@ const backfillQueue = createBlobBackfillQueue({
 		const { emit, suppressedCount } = decideThrottledWarn(dropWarnThrottle, Date.now());
 		if (emit)
 			logger.warn?.(
-				`Blob backfill queue is full (${pending} pending); record ${String(request.id)} in ${request.database}.${request.table} is left for repair_blob_data` +
+				`Blob backfill queue is full (${pending} pending); record ${String(request.id)} in ${request.database}.${request.table} is left to the other workers' queues and repair_blob_data` +
 					(suppressedCount ? ` (${suppressedCount} more dropped since the last warning)` : '')
 			);
 	},
