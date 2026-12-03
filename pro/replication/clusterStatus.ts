@@ -112,8 +112,7 @@ export async function clusterStatus() {
 	response.sharding = residencyStatus();
 	return response;
 }
-// The reason comes from the worker→main disconnect mirror, which can lag the shared-memory truth: it is
-// attached only when the two describe the same close, so a stale reason never explains a newer code.
+// the mirror can lag the shared-memory truth, so a reason explains only the close whose code it matches
 export function describeLastConnectionError(
 	truth: ConnectionTruth,
 	lastClose?: { code: number; reason?: string }
@@ -123,7 +122,6 @@ export function describeLastConnectionError(
 		code: truth.errorCode,
 		time: asDate(truth.errorTime),
 	};
-	// a peer's reason is its own text: a URL in it may carry credentials
 	if (lastClose?.reason && lastClose.code === truth.errorCode) error.reason = redactUrlCredentials(lastClose.reason);
 	return error;
 }

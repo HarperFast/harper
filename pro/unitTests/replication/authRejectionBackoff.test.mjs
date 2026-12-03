@@ -24,13 +24,12 @@ import { COMPONENT_STATUS_LEVELS } from '#src/components/status/types';
 // the dist module object, whose connectedToNode / disconnectedFromNode the connection reads at call time
 const subscriptionManager = createRequire(import.meta.url)('#src/pro/replication/subscriptionManager');
 
-const KEY = 'replication.connection.peer.example.com.db';
+const KEY = 'replication.connection.peer.example.com/db';
 const INITIAL_RETRY_TIME = 500;
 const AUTH_RETRY_INITIAL_MS = 30_000;
 const PERSISTENCE_MS = 30_000;
 const START = 1_700_000_000_000;
 
-// every status call the bridge receives, alongside its effect on the registry
 function captureStatus() {
 	const calls = [];
 	setStatusHandler((options, level, tag, args) => {
@@ -39,7 +38,6 @@ function captureStatus() {
 	});
 	return calls;
 }
-// a status-only call (no chained log method) reaches the bridge on a microtask
 async function statusSettled() {
 	for (let i = 0; i < 3; i++) await Promise.resolve();
 }
@@ -106,8 +104,7 @@ describe('the rejection schedule and its status entry', () => {
 
 	function rejectedConnection() {
 		const connection = new NodeReplicationConnection('wss://peer.example.com:9933', null, 'db', 'peer.example.com');
-		// the top of the jitter window, so every draw is just under its ceiling
-		connection.random = () => 0.999999;
+		connection.random = () => 0.999999; // the top of the jitter window
 		let now = START;
 		connection.now = () => now;
 		const delays = [];
@@ -121,10 +118,10 @@ describe('the rejection schedule and its status entry', () => {
 		};
 		return { connection, delays, advance: (ms) => (now += ms), connects: () => connects };
 	}
-	// what the close handler does for a policy close
 	function rejected(connection, reason = 'Unauthorized') {
 		connection.reconnectScheduled = false;
 		connection.noteAuthRejection(1008, reason);
+		connection.closeRejected = true; // as the close handler does for a policy close
 		connection.scheduleReconnect();
 	}
 	function transientClose(connection) {
@@ -161,6 +158,37 @@ describe('the rejection schedule and its status entry', () => {
 		assert.deepStrictEqual(calls.at(-1).options, { problem: KEY, expires: 1260 });
 	});
 
+	it('an old rejection that was never reported does not turn a later outage into a slow, reported one', () => {
+		const { connection, delays, advance } = rejectedConnection();
+		rejected(connection);
+		advance(PERSISTENCE_MS);
+		transientClose(connection);
+		transientClose(connection);
+		assert.deepStrictEqual(delays, [500, 999, 1999]);
+		assert.strictEqual(componentStatusRegistry.getStatus(KEY), undefined);
+		rejected(connection);
+		assert.deepStrictEqual(delays, [500, 999, 1999, 30_000], 'a rejection itself is what makes the episode persistent');
+	});
+
+	it('a rejection returning within the slow cap of an acceptance continues the episode', () => {
+		const { connection, delays, advance } = rejectedConnection();
+		rejected(connection);
+		advance(PERSISTENCE_MS);
+		rejected(connection);
+		connection.onDurableProgress(1000);
+		assert.strictEqual(componentStatusRegistry.getStatus(KEY).status, COMPONENT_STATUS_LEVELS.HEALTHY);
+		advance(5_000);
+		rejected(connection);
+		assert.strictEqual(connection.authRejection.count, 3);
+		assert.deepStrictEqual(delays, [500, 30_000, 30_000], 'no fresh 30 s grace, and the reset schedule starts over');
+		assert.strictEqual(componentStatusRegistry.getStatus(KEY).status, COMPONENT_STATUS_LEVELS.ERROR);
+		advance(AUTH_RETRY_MAX_MS);
+		connection.onDurableProgress(2000);
+		advance(AUTH_RETRY_MAX_MS + 1);
+		rejected(connection);
+		assert.strictEqual(connection.authRejection.count, 1, 'a rejection long after an acceptance is a new episode');
+	});
+
 	it('a transient close while a rejection persists keeps the rejection schedule without counting', () => {
 		const { connection, delays, advance } = rejectedConnection();
 		rejected(connection);
@@ -186,8 +214,8 @@ describe('the rejection schedule and its status entry', () => {
 		rejected(connection);
 		advance(PERSISTENCE_MS);
 		rejected(connection);
-		// the new episode starts transient, and the transient exponent keeps counting within it
-		assert.deepStrictEqual(delays, [500, 30_000, 500, 999, 30_000]);
+		// a rejection right after the acceptance revives the reported episode: persistent at once, on the reset schedule
+		assert.deepStrictEqual(delays, [500, 30_000, 500, 30_000, 59_999]);
 	});
 
 	it('a rejection that was never reported clears silently', () => {
@@ -238,7 +266,7 @@ describe('the rejection schedule and its status entry', () => {
 		connection.nodeName = 'peer.example.com';
 		advance(PERSISTENCE_MS);
 		rejected(connection);
-		const key = 'replication.connection.tentative.db';
+		const key = 'replication.connection.tentative/db';
 		assert.strictEqual(componentStatusRegistry.getStatus(key).status, COMPONENT_STATUS_LEVELS.ERROR);
 		connection.onDurableProgress(1000);
 		assert.strictEqual(componentStatusRegistry.getStatus(key).status, COMPONENT_STATUS_LEVELS.HEALTHY);
@@ -248,7 +276,7 @@ describe('the rejection schedule and its status entry', () => {
 
 describe('the wedge reconcile and a link in a rejection wait', () => {
 	const now = START;
-	const policyClose = { code: 1008, reason: 'Unauthorized', at: now - 60_000 };
+	const policyClose = { code: 1008, reason: 'Unauthorized', at: now - 60_000, rejected: true };
 	it('leaves a link whose last close was a recent policy rejection to its own schedule', () => {
 		assert.strictEqual(inRejectionWait({ lastClose: policyClose }, now, 30_000), true);
 		assert.strictEqual(
@@ -258,6 +286,15 @@ describe('the wedge reconcile and a link in a rejection wait', () => {
 		assert.strictEqual(
 			inRejectionWait({ lastClose: { code: 1006, reason: '', at: now - 60_000 } }, now, 30_000),
 			false
+		);
+		assert.strictEqual(
+			inRejectionWait(
+				{ lastClose: { code: 1008, reason: 'Unauthorized', at: now - 60_000, rejected: false } },
+				now,
+				30_000
+			),
+			false,
+			'a rejection still inside its transient grace is not a rejection wait'
 		);
 		assert.strictEqual(inRejectionWait({}, now, 30_000), false);
 	});
@@ -337,7 +374,6 @@ describe('NodeReplicationConnection against a real peer', () => {
 		};
 		return { connection, retries, advance: (ms) => (now += ms) };
 	}
-	// the close handler has run by the time a later task sees the socket closed
 	async function closedAttempt(connection, previousSocket) {
 		const deadline = Date.now() + 5000;
 		while (connection.socket === previousSocket || connection.socket.readyState !== WebSocket.CLOSED) {
@@ -382,6 +418,8 @@ describe('NodeReplicationConnection against a real peer', () => {
 		assert.strictEqual(status.status, COMPONENT_STATUS_LEVELS.ERROR);
 		assert.match(status.message, /rejected 2 times since .*: code 1008 "Unauthorized"; next attempt in 30s/);
 		assert.strictEqual(reports.length, 2, 'each reopened attempt reports its close');
+		assert.strictEqual(reports[1].rejected, true);
+		assert.strictEqual(reports[0].rejected, undefined, 'the transient first attempt was no rejection wait');
 
 		closeWith = { code: 1008, reason: 'Unauthorized database subscription to db' };
 		previous = connection.socket;
@@ -396,16 +434,18 @@ describe('NodeReplicationConnection against a real peer', () => {
 		connection.intentionallyUnsubscribed = true;
 	});
 
-	it('a rejection on a link that never reopens is reported again only when its reason changes', () => {
+	it('a link in a rejection wait reports every attempt even when it never reopens; a transient one does not', () => {
 		const { connection } = dial();
 		connection.isConnected = false;
+		connection.reportDisconnected(false, 1006, 'certificate refused (CERT_HAS_EXPIRED)', false);
 		connection.reportDisconnected(false, 1006, 'certificate refused (CERT_HAS_EXPIRED)', true);
 		connection.reportDisconnected(false, 1006, 'certificate refused (CERT_HAS_EXPIRED)', true);
-		connection.reportDisconnected(false, 1006, 'certificate replaced (UNABLE_TO_VERIFY_LEAF_SIGNATURE)', true);
-		connection.reportDisconnected(false, 1006, 'plain outage', false);
 		assert.deepStrictEqual(
-			reports.map((report) => report.closeReason),
-			['certificate refused (CERT_HAS_EXPIRED)', 'certificate replaced (UNABLE_TO_VERIFY_LEAF_SIGNATURE)']
+			reports.map((report) => [report.closeReason, report.rejected]),
+			[
+				['certificate refused (CERT_HAS_EXPIRED)', true],
+				['certificate refused (CERT_HAS_EXPIRED)', true],
+			]
 		);
 	});
 

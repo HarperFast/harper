@@ -289,6 +289,7 @@ import {
 	reportCloneCopyFailure as postCloneCopyFailure,
 } from '../cloneNode/cloneAttempt.ts';
 import { createBackoff, type Backoff, type BackoffOptions } from './backoff.ts';
+import { redactUrlCredentials } from '../../utility/urlCredentials.ts';
 import {
 	CopyStallTracker,
 	COPY_STALL_HOLD_MIN_MS,
@@ -5068,15 +5069,13 @@ export async function createWebSocket(
 
 const INITIAL_RETRY_TIME = 500;
 const MAX_RETRY_TIME = 30_000;
-// A policy rejection clears only once an operator acts: one that outlasts the transient schedule's reach is paced
-// far slower than a fault, and reported as status.
+// A rejection that outlasts the transient schedule needs an operator, so it is paced far slower and reported.
 const AUTH_REJECTION_PERSISTENCE_MS = 30_000;
 const AUTH_RETRY_INITIAL_MS = 30_000;
 export const AUTH_RETRY_MAX_MS = 600_000;
 // Added to twice the next delay: the entry outlives one missed attempt, not a dialer that stopped.
 const AUTH_STATUS_GRACE_MS = 60_000;
-// The code alone cannot classify: 1008 also carries internal faults and the dialer's own empty-subscription
-// close, which must keep the transient schedule. A new server reject reason is listed here or stays transient.
+// 1008 alone cannot classify: it also carries internal faults and the dialer's own empty-subscription close.
 const POLICY_CLOSE_REASONS = [
 	/^Unauthorized\b/,
 	/^Node name mismatch/,
@@ -5084,7 +5083,6 @@ const POLICY_CLOSE_REASONS = [
 	/^Access to database .* is not permitted/,
 	/^certificate not accepted/,
 ];
-// The dialer refused the peer's certificate; nothing changes until a CA is added or the certificate replaced.
 const TLS_TRUST_ERROR_CODES = new Set([
 	'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
 	'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
@@ -5112,7 +5110,15 @@ function describeTlsTrustError(url: string, error: NodeJS.ErrnoException): strin
 		return `the certificate provided by ${url} is not trusted; this node needs to be added to the cluster, or a certificate authority needs to be added (${error.code})`;
 	return `the certificate provided by ${url} was refused: ${error.message} (${error.code})`;
 }
-type AuthRejection = { key: string; code: number; reason: string; count: number; since: number; reported: boolean };
+type AuthRejection = {
+	key: string;
+	code: number;
+	reason: string;
+	count: number;
+	since: number;
+	reported: boolean;
+	clearedAt?: number;
+};
 const COPY_STALL_ATTEMPTS = 5;
 const COPY_FLUSH_RETRY_INITIAL_MS = 250;
 const COPY_FLUSH_RETRY_MAX_MS = 30_000;
@@ -5129,7 +5135,8 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 	pendingReconnect?: { cancel: () => void };
 	acceptanceTimer?: ReturnType<typeof setTimeout>;
 	acceptanceDelayMs = AUTH_REJECTION_PERSISTENCE_MS;
-	lastReportedClose?: string;
+	closeRejected = false;
+	clearedRejection?: AuthRejection;
 	now = Date.now;
 	creditedDurableSequence = 0;
 	sendFailed = false;
@@ -5387,11 +5394,13 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 			// helper, which left the connection silently dead and required hdb_nodes churn to
 			// recover. Those now fall through to the retry path below.
 			const intentional = this.intentionallyUnsubscribed;
-			const reason = reasonBuffer?.toString() || socketError || '';
+			const reason = redactUrlCredentials(reasonBuffer?.toString() || socketError || '');
 			const authRejected = !intentional && isAuthRejection(code, reason, socketErrorCode);
 			if (!intentional) this.retries++;
 			if (authRejected) this.noteAuthRejection(code ?? 0, reason);
-			this.reportDisconnected(intentional, code ?? 0, reason, authRejected);
+			const rejectionWait = this.persistentRejection(authRejected) !== undefined;
+			this.closeRejected = authRejected;
+			this.reportDisconnected(intentional, code ?? 0, reason, rejectionWait);
 			this.removeAllListeners('subscriptions-updated');
 			this.removeAllListeners('exclusion-origins-updated');
 
@@ -5430,9 +5439,8 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 			minMs: INITIAL_RETRY_TIME,
 			random: this.random,
 		});
-		// A rejection that has persisted draws from its own schedule; a transient close inside the episode keeps
-		// the transient exponent.
-		const rejection = this.persistentRejection();
+		const rejection = this.persistentRejection(this.closeRejected);
+		this.closeRejected = false;
 		const delay = rejection ? this.nextAuthRetryDelay() : this.retryBackoff.nextDelay();
 		if (delay === undefined) return;
 		const { holdMs, transition } = this.copyStall.noteClosed();
@@ -5441,9 +5449,15 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 		if (rejection) this.reportAuthRejection(rejection, wait);
 		this.reportStuckCopy(transition);
 	}
-	persistentRejection(): AuthRejection | undefined {
+	// A close that is not itself a rejection continues an episode only once that episode is reported: an old,
+	// unreported rejection must not turn a later outage into a slow, reported one.
+	persistentRejection(closeRejected = false): AuthRejection | undefined {
 		const rejection = this.authRejection;
-		return rejection && this.now() - rejection.since >= AUTH_REJECTION_PERSISTENCE_MS ? rejection : undefined;
+		return rejection &&
+			(closeRejected || rejection.reported) &&
+			this.now() - rejection.since >= AUTH_REJECTION_PERSISTENCE_MS
+			? rejection
+			: undefined;
 	}
 	nextAuthRetryDelay() {
 		this.authBackoff ??= createBackoff({
@@ -5482,8 +5496,15 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 			},
 		};
 	}
+	// A rejection returning within the slow cap of an acceptance continues that episode: the peer's authorization
+	// watch can refuse after its setup ack, and a fresh episode would restart the 30 s grace every time.
+	revivedRejection(): AuthRejection | undefined {
+		const cleared = this.clearedRejection;
+		this.clearedRejection = undefined;
+		return cleared?.clearedAt !== undefined && this.now() - cleared.clearedAt < AUTH_RETRY_MAX_MS ? cleared : undefined;
+	}
 	noteAuthRejection(code: number, reason: string) {
-		const previous = this.authRejection;
+		const previous = this.authRejection ?? this.revivedRejection();
 		this.authRejection = {
 			key: previous?.key ?? this.authStatusKey(),
 			code,
@@ -5494,29 +5515,29 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 		};
 	}
 	authStatusKey() {
-		// '@' would read as a thread label in the cross-thread status collection
+		// a database name may contain '.' but never '/'; '@' would read as a thread label in the status collection
 		const peer = this.nodeName ?? this.configuredNodeName ?? this.url;
-		return `replication.connection.${peer.replaceAll('@', '_')}.${this.databaseName}`;
+		return `replication.connection.${peer.replaceAll('@', '_')}/${this.databaseName}`;
 	}
 	reportAuthRejection(rejection: AuthRejection, waitMs: number) {
 		rejection.reported = true;
 		const { code, reason, count, since } = rejection;
 		const expires = Math.ceil((waitMs * 2 + AUTH_STATUS_GRACE_MS) / 1000);
 		(logger.status?.({ problem: rejection.key, expires }) ?? harperLogger).error(
-			`Replication to ${this.nodeName ?? this.configuredNodeName} (${this.url}, db: "${this.databaseName}") rejected ${count} time${count === 1 ? '' : 's'} since ${new Date(since).toISOString()}: code ${code}${reason ? ` "${reason}"` : ''}; next attempt in ${Math.round(waitMs / 1000)}s`
+			`Replication to ${this.nodeName ?? this.configuredNodeName ?? this.url} (${this.url}, db: "${this.databaseName}") rejected ${count} time${count === 1 ? '' : 's'} since ${new Date(since).toISOString()}: code ${code}${reason ? ` "${reason}"` : ''}; next attempt in ${Math.round(waitMs / 1000)}s`
 		);
 	}
-	// 'accepted': durable receive progress, or a session that outlived the window a rejecting peer closes within.
 	clearAuthRejection(how: 'accepted' | 'unsubscribed') {
 		const rejection = this.authRejection;
 		if (!rejection) return;
 		this.authRejection = undefined;
+		this.clearedRejection = { ...rejection, clearedAt: this.now() };
 		this.authBackoff?.reset();
 		if (!rejection.reported) return;
 		const status = logger.status?.({ resolves: rejection.key });
 		if (how === 'unsubscribed') return;
 		(status ?? harperLogger).warn(
-			`Replication to ${this.nodeName ?? this.configuredNodeName} (db: "${this.databaseName}") accepted again after ${rejection.count} rejected attempt${rejection.count === 1 ? '' : 's'}`
+			`Replication to ${this.nodeName ?? this.configuredNodeName ?? this.url} (db: "${this.databaseName}") accepted again after ${rejection.count} rejected attempt${rejection.count === 1 ? '' : 's'}`
 		);
 	}
 	// A rejecting peer closes within the handshake, so a session still open this long has been accepted.
@@ -5617,7 +5638,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 		this.replicateTablesByDefault = replicateTablesByDefault;
 		this.emit('subscriptions-updated', nodeSubscriptions);
 	}
-	describeDisconnect(finished: boolean, closeCode?: number, closeReason?: string) {
+	describeDisconnect(finished: boolean, closeCode?: number, closeReason?: string, rejectionWait = false) {
 		const report: {
 			name?: string;
 			database: string;
@@ -5625,22 +5646,23 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 			finished: boolean;
 			closeCode?: number;
 			closeReason?: string;
+			rejected?: boolean;
 		} = { name: this.nodeName, database: this.databaseName, url: this.url, finished };
 		if (closeCode !== undefined) report.closeCode = closeCode;
 		if (closeReason) report.closeReason = closeReason;
+		if (rejectionWait) report.rejected = true;
 		return report;
 	}
 	// Every isConnected true -> false transition goes through here: the main thread's failover and wedge
 	// reconcile only learn of a down link from this report. The shared-memory DOWN stamp covers a disconnect
 	// message that is never processed (W1 / harper-pro#431). 0 is a failure with no close code; forceReconnect
 	// passes none because the socket it tears down has not closed.
-	reportDisconnected(finished: boolean, closeCode?: number, closeReason?: string, rejected = false) {
-		// A rejection whose reason changed is reported again even though the link never reopened, so
-		// cluster_status does not keep an outdated reason against the same code.
-		const close = `${closeCode}:${closeReason ?? ''}`;
-		if (!this.isConnected && !(rejected && close !== this.lastReportedClose)) return;
-		this.lastReportedClose = close;
-		if (this.nodeSubscriptions) disconnectedFromNode(this.describeDisconnect(finished, closeCode, closeReason));
+	reportDisconnected(finished: boolean, closeCode?: number, closeReason?: string, rejectionWait = false) {
+		// A link in a rejection wait reports every attempt, reopened or not: the main thread then holds its latest
+		// reason and close time, which is what keeps the wedge reconcile off it.
+		if (!this.isConnected && !rejectionWait) return;
+		if (this.nodeSubscriptions)
+			disconnectedFromNode(this.describeDisconnect(finished, closeCode, closeReason, rejectionWait));
 		this.isConnected = false;
 		if (this.sharedStatus && this.nodeSubscriptions !== undefined) {
 			this.sharedStatus[CONNECTION_STATE_POSITION] = CONNECTION_STATE_DOWN;
@@ -8623,7 +8645,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	function checkAuthorization(): boolean {
 		authorizationFinished = true;
 		if (!authorization) {
-			// the upgrade handler has already logged and closed a peer it rejected
+			// already logged and closed by the upgrade handler
 			if (ws.readyState === WebSocket.OPEN) logger.error?.(connectionId, 'No authorization provided');
 			// don't send disconnect because we want the client to potentially retry
 			close(1008, 'Unauthorized');
@@ -11849,7 +11871,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 								// code — so a second close here would only overwrite the reason.
 								if (closed || wsClosed) return;
 								closed = true;
-								// 1011 as for an inbound-message fault: a policy rejection is 1008, and the dialer paces those slowly
+								// as the inbound catch-all: an internal fault is not a policy rejection
 								close(1011, 'Error handling subscription to node ' + error);
 							});
 						break;

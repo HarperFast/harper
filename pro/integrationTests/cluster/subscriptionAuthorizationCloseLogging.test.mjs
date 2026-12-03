@@ -116,9 +116,7 @@ suite('subscription authorization close logging', { timeout: 120_000 }, (ctx) =>
 		);
 	});
 
-	// The subscriber's link to the source is the rejection loop harper#1635 paces and reports: the source
-	// answers every subscription request with 1008 "Unauthorized database subscription to data". The first
-	// 30 s of rejection stay on the transient schedule, so the report lands after that window.
+	// the source answers every subscription request with 1008, and the report lands once that has persisted 30 s
 	test('the rejected subscriber reports the rejection as status and names the reason in cluster_status', async () => {
 		const subscriberLog = await waitForLog(
 			ctx.subscriber,
@@ -130,7 +128,7 @@ suite('subscription authorization close logging', { timeout: 120_000 }, (ctx) =>
 		assert.ok(subscriberLog.length > 0);
 
 		const status = await sendOperation(ctx.subscriber, { operation: 'get_status' });
-		const key = `replication.connection.${ctx.sourceHostname.replaceAll('.', '_')}.${DATABASE}`;
+		const key = `replication.connection.${ctx.sourceHostname}/${DATABASE}`;
 		const entry = status.componentStatus.find((component) => component.name === key);
 		assert.ok(entry, `${key} missing from componentStatus: ${JSON.stringify(status.componentStatus)}`);
 		assert.equal(entry.status, 'error');

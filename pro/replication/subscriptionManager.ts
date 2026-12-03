@@ -65,7 +65,6 @@ import {
 	formatFireClassification,
 	type ConnectionTruth,
 	type FireMechanism,
-	isAuthRejection,
 	AUTH_RETRY_MAX_MS,
 } from './replicationConnection.ts';
 import * as logger from '../../utility/logging/harper_logger.js';
@@ -101,7 +100,7 @@ type ConnectedWorkerStatus = {
 	// Timestamp (ms) of the most recent transition to connected:false, used by the reconcile to
 	// distinguish a connection that is briefly retrying from one that is wedged. Cleared on connect.
 	disconnectedAt?: number;
-	lastClose?: { code: number; reason?: string; at: number };
+	lastClose?: { code: number; reason?: string; at: number; rejected?: boolean };
 	// Timestamp (ms) the entry was created. A never-connected entry (connected still undefined) never
 	// receives a disconnectedAt — disconnectedFromNode only stamps that on a connected->false transition
 	// — so the wedge reconcile uses disconnectedAt ?? createdAt as its "down since" clock. This lets a
@@ -684,17 +683,14 @@ export function findStaleNodeUrls(
 // (shouldReplicateFromNode), so a connection intentionally unsubscribed because this node should NOT
 // subscribe (replication off, or a sendsTo/subscription targeting another database) is not flagged
 // and re-driven forever. See harper-pro#233 / #289.
-// A link in a rejection wait has its retry armed on the rejection schedule, past this threshold; a re-drive would
-// only warn and be refused by the worker's pending-retry guard. Bounded, so a lost retry is still caught.
+// Its retry is armed on the rejection schedule, so a re-drive would only warn; the bound still catches a lost retry.
 export function inRejectionWait(
-	entry: { lastClose?: { code: number; reason?: string; at: number } },
+	entry: { lastClose?: { at: number; rejected?: boolean } },
 	now: number,
 	thresholdMs: number
 ): boolean {
 	const close = entry.lastClose;
-	return (
-		close !== undefined && isAuthRejection(close.code, close.reason) && now - close.at < AUTH_RETRY_MAX_MS + thresholdMs
-	);
+	return close !== undefined && close.rejected === true && now - close.at < AUTH_RETRY_MAX_MS + thresholdMs;
 }
 export function findWedgedNodeUrls(
 	connectionMap: Map<string, DBReplicationStatusMap>,
@@ -1727,7 +1723,12 @@ export async function startOnMainThread(options) {
 			if (existingWorkerEntry.connected !== false) existingWorkerEntry.disconnectedAt = Date.now();
 			existingWorkerEntry.connected = false;
 			if (typeof connection.closeCode === 'number')
-				existingWorkerEntry.lastClose = { code: connection.closeCode, reason: connection.closeReason, at: Date.now() };
+				existingWorkerEntry.lastClose = {
+					code: connection.closeCode,
+					reason: connection.closeReason,
+					at: Date.now(),
+					rejected: connection.rejected === true,
+				};
 			if (connection.finished) {
 				return;
 			} // intentionally closed connection
