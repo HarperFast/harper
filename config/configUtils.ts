@@ -1272,8 +1272,8 @@ function isSuffixEscapedParam(arg: string): boolean {
 }
 
 /**
- * The config document path a write param names. A component name may itself contain `_`, so a suffix-escaped
- * component param keeps the name as one segment instead of splitting it into nested sections.
+ * A component name may itself contain `_`, so a suffix-escaped component param keeps the name as one segment
+ * instead of splitting it into nested sections.
  */
 function configParamPath(configParam: string): string[] {
 	const component = lookupConfigParam(configParam) === undefined ? suffixEscapedComponentName(configParam) : undefined;

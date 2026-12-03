@@ -80,15 +80,15 @@ describe('<component>_package / <component>_port config params', () => {
 			assert.strictEqual(config.prometheus, undefined, 'no section named after the first segment');
 		});
 
-		// The reserved-name check covers the whole component name, so the write must not land under its first segment.
+		// The reserved-name check judges the whole name, so the write must not land in the reserved section.
 		it('writes an underscore name that starts with a reserved name as its own root entry', async () => {
-			const httpBefore = readRootConfig().http;
+			const studioBefore = readRootConfig().studio;
 
-			await setConfiguration({ operation: 'set_configuration', http_foo_package: 'foo' });
+			await setConfiguration({ operation: 'set_configuration', studio_foo_package: 'foo' });
 
 			const config = readRootConfig();
-			assert.deepStrictEqual(config.http_foo, { package: 'foo' });
-			assert.deepStrictEqual(config.http, httpBefore, 'the http section is unchanged');
+			assert.deepStrictEqual(config.studio_foo, { package: 'foo' });
+			assert.deepStrictEqual(config.studio, studioBefore, 'the reserved studio section is unchanged');
 		});
 	});
 });
