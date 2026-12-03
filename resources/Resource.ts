@@ -1312,6 +1312,8 @@ function appendKeyValue(builder: AdmissionKeyBuilder, value: any): boolean {
  * reaches `budget`, or -1 for any other array: a relationship's select is a list of names that also carries its `name`.
  */
 function stringifiedStringsLength(array: any[], budget: number): number {
+	// JSON.stringify would follow a subclass's or an own toJSON, which the copy does not
+	if (Object.getPrototypeOf(array) !== Array.prototype || Object.hasOwn(array, 'toJSON')) return -1;
 	const { length } = array;
 	let total = 2 + 3 * length;
 	for (let index = 0; index < length; index++) {
