@@ -91,6 +91,12 @@ describe('reservedEnvNames', () => {
 		}
 	});
 
+	it('reserves the variables native-module builds read, per-toolset variants included', () => {
+		for (const name of ['CFLAGS', 'CC_target', 'CFLAGS_host', 'LINK', 'LINK_target', 'MAKEFILES', 'GNUMAKEFLAGS']) {
+			assert.ok(reservedEnvNameReader(name), name);
+		}
+	});
+
 	it('leaves an application-owned name alone', () => {
 		for (const name of ['APP_DB_PASSWORD', 'STRIPE_KEY', 'OPENAI_API_KEY', 'MY.SERVICE-TOKEN']) {
 			assert.strictEqual(reservedEnvNameReader(name), undefined, name);

@@ -238,7 +238,6 @@ export async function setSecret(req: any) {
 					`Set processEnv:false to scope it with grants, or omit grants.`
 			);
 		}
-		// The stored tier counts as well as the new one: rotating or demoting a global secret changes process.env.
 		refuseReservedGlobal(req, name, processEnv || existing?.processEnv === true);
 		await table.put({
 			name,

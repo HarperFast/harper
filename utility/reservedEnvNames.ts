@@ -40,6 +40,10 @@ const RESERVED_PREFIXES: ReadonlyArray<readonly [prefix: string, reader: string]
 	['PYTHON', 'Python'],
 	['PERL5', 'Perl'],
 	['LC_', 'the C library'],
+	// gyp's per-toolset variants: CC_target, CFLAGS_host, LINK_target and the like.
+	...['CC_', 'CXX_', 'AR_', 'LINK_', 'CFLAGS_', 'CXXFLAGS_', 'CPPFLAGS_', 'LDFLAGS_'].map(
+		(prefix) => [prefix, 'native-module builds'] as const
+	),
 ];
 
 const RESERVED_NAMES = new Map<string, string>([
@@ -79,6 +83,10 @@ const RESERVED_NAMES = new Map<string, string>([
 		'CPPFLAGS',
 		'LDFLAGS',
 		'GYP_DEFINES',
+		'LINK',
+		'MAKEFILES',
+		'GNUMAKEFLAGS',
+		'MFLAGS',
 	].map((name) => [name, 'native-module builds'] as const),
 ]);
 

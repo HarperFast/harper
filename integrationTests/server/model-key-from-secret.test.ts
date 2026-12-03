@@ -180,8 +180,14 @@ suite(
 				headers: { 'Content-Type': 'application/json', 'Authorization': authHeader(ctx), 'Connection': 'close' },
 				body: JSON.stringify({ model: 'default', messages: [{ role: 'user', content: 'from-worker' }] }),
 			});
-			await completion.text();
-			if (completion.status !== 200) return `HTTP ${completion.status}`;
+			const body = await completion.text();
+			if (completion.status !== 200) {
+				let code;
+				try {
+					code = JSON.parse(body)?.error?.code;
+				} catch {}
+				return `HTTP ${completion.status}${code ? ` ${code}` : ''}`;
+			}
 			return requests.slice(before).find((request) => !request.fromMain)?.authorization ?? 'no request';
 		}
 
@@ -293,8 +299,7 @@ suite(
 			const deleted = await operation(ctx, { operation: 'delete_secret', name: SECRET_NAME });
 			assert.equal(deleted.status, 200, await deleted.text());
 			await restartHttpWorkers();
-			// The gateway answers an unregistered model with 404 model_not_found.
-			await eventually(workerBearer, 'HTTP 404');
+			await eventually(workerBearer, 'HTTP 404 model_not_found');
 			assert.equal(await mainThreadBearer(), "not generated: No backend registered for 'generative.default'");
 		});
 
