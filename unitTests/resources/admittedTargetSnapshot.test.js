@@ -34,7 +34,6 @@ describe('admittedTargetSnapshot', () => {
 		copy.set('a', '2');
 		assert.strictEqual(copy.get('a'), '2');
 		assert.strictEqual(admittedTargetSnapshot(target('/searched?a=1')).get('a'), '1');
-		// a route parameter named like a method is data the copy keeps
 		const routed = admittedTargetSnapshot(target('/cards/v', { set: 'v' }));
 		assert.strictEqual(routed.set, 'v');
 		assert.strictEqual(cloneRequestTarget(routed).set, 'v');
