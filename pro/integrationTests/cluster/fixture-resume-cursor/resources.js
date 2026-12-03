@@ -1,14 +1,17 @@
-// Read-only: the `data` rows a restarted subscription to `peer` reads to choose between resuming and copying.
+const field = (record, name) => (record instanceof Map ? record.get(name) : record?.[name]);
+const entriesOf = (value) => (value instanceof Map ? [...value] : Object.entries(value ?? {}));
+
 export class ResumeCursor extends Resource {
 	static loadAsInstance = false;
 
 	get(target) {
-		const table = Object.values(databases.data ?? {})[0];
+		const table = databases.data?.[target.get('table')];
 		if (!table) return { tablePresent: false };
-		const auditStore = table.auditStore;
-		const logs = auditStore.loadLogs();
-		const names = logs.map((log) => log?.name);
-		const peerId = logs.indexOf(auditStore.logByName.get(target.get('peer')));
+		// the node id mapping, not the transaction logs: an origin whose rows arrived only by copy has an id but no log
+		const mapping = table.auditStore.rootStore.getSync(Symbol.for('remote-ids'));
+		const nameToId = new Map(entriesOf(field(mapping, 'remoteNameToId')));
+		const names = new Map([...nameToId].map(([name, id]) => [id, name]));
+		const peerId = nameToId.get(target.get('peer'));
 		if (!(peerId > 0)) return { tablePresent: true, peerKnown: false };
 		const row = table.dbisDB.getSync([Symbol.for('seq'), peerId]);
 		return {
@@ -18,7 +21,7 @@ export class ResumeCursor extends Resource {
 			copyCursor: table.dbisDB.getSync([Symbol.for('copyCursor'), peerId]) != null,
 			nodes: Object.fromEntries(
 				(row?.nodes ?? []).map((node) => [
-					names[node.id] ?? node.id,
+					names.get(node.id) ?? node.id,
 					{
 						originLogKey: node.originLogKey ?? null,
 						fullCoverage: node.fullCoverage ?? null,
