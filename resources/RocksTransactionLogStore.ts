@@ -39,6 +39,7 @@ type TransactionLogIterator = Iterator<TransactionEntry | number> & {
 	logPositions(): Map<string, LogPosition | undefined>;
 	lastLogName(): string | undefined;
 	lastPositionBefore(): LogPosition | undefined;
+	lastPlaceBefore(): RawPosition | undefined;
 };
 /** A place in a log as rocksdb-js reports and reads it: unchecked, so only one a read of this process returned is read from. */
 type RawPosition = { sequence: number; offset: number };
@@ -56,8 +57,9 @@ type TrackedIterator = IterableIterator<TransactionEntry> & {
 	completed?: LogPosition;
 	/** `completed` has not been looked for yet (`positionBefore`). */
 	unmarked?: boolean;
-	/** With positions tracked: `completed` as it was before the transaction of the entry returned last. */
+	/** With positions tracked: `completed` and `end` as they were before the transaction of the entry returned last. */
 	before?: LogPosition;
+	placeBefore?: RawPosition;
 	/** Read from a saved position whose segment turned out to be purged. */
 	gap?: boolean;
 	/** The log's name, read once: on the log itself it is a native accessor. */
@@ -104,6 +106,11 @@ export type TransactionLogIterable = Iterable<AuditRecord> & {
 	lastLogName?(): string | undefined;
 	/** With positions tracked: that log's position just before the transaction of the entry returned last. */
 	lastPositionBefore?(): LogPosition | undefined;
+	/**
+	 * With positions tracked: the same place as rocksdb-js reports it, which is one place for every read of the log,
+	 * so it orders exactly against what `positionAfter` returns.
+	 */
+	lastPlaceBefore?(): RawPosition | undefined;
 };
 
 const reportCorruptFrame = createCorruptFrameReporter(harperLogger);
@@ -508,6 +515,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 			iterator.completed = undefined;
 			iterator.unmarked = undefined;
 			iterator.before = undefined;
+			iterator.placeBefore = undefined;
 			iterator.gap = undefined;
 			return iterator;
 		};
@@ -612,6 +620,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 								} catch (error) {
 									// a position the log refuses outright is no more usable than one in a purged file
 									harperLogger.warn('Could not read a transaction log from a saved position', error, { log: log.name });
+									iterator?.close();
 									iterator = undefined;
 								}
 							}
@@ -652,7 +661,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 				iterator.end = iterator.unfiltered ? iterator.source.position : undefined;
 				iterator.completed = completed;
 				iterator.unmarked = completed === undefined && iterator.end !== undefined;
-				iterator.before = undefined;
+				iterator.before = iterator.placeBefore = undefined;
 			};
 			/** The transaction just returned whole becomes the log's position: it starts where the one before it ended. */
 			const passTransaction = (iterator: TrackedIterator, timestamp: number) => {
@@ -764,6 +773,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 									lastReturned = iterator;
 									if (iterator.unmarked) findCompleted(earliestIndex);
 									iterator.before = iterator.completed;
+									iterator.placeBefore = iterator.end;
 									// this entry is the last one pulled from its log
 									if (earliest.endTxn && !peekAhead) passTransaction(iterator, earliest.timestamp);
 								}
@@ -848,6 +858,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 				},
 				lastLogName: () => lastReturned?.logName,
 				lastPositionBefore: () => lastReturned?.before,
+				lastPlaceBefore: () => lastReturned?.placeBefore,
 			};
 			iterable.iterate = () => aggregateIterator;
 		}
@@ -922,6 +933,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 			mappedAggregateIterable.logPositions = aggregateIterator.logPositions;
 			mappedAggregateIterable.lastLogName = aggregateIterator.lastLogName;
 			mappedAggregateIterable.lastPositionBefore = aggregateIterator.lastPositionBefore;
+			mappedAggregateIterable.lastPlaceBefore = aggregateIterator.lastPlaceBefore;
 		}
 		mappedAggregateIterable.corruptFrameStop = corruptFrameStop;
 		mappedAggregateIterable.failedLogs = failedLogs;
@@ -1003,6 +1015,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 	positionBefore(log: TransactionLog, end: RawPosition): LogPosition | undefined {
 		const known = this.knownPositions.get(log.name);
 		const sameFile = known?.end.sequence === end.sequence && known.end.offset <= end.offset;
+		if (sameFile && known!.end.offset === end.offset) return known!.position;
 		let found: LogPosition | undefined = sameFile ? known!.position : undefined;
 		/** Reads on from `sequence`/`offset` up to `end`; returns where the read started. */
 		const readOn = (sequence: number, offset: number): RawPosition => {

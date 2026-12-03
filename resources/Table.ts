@@ -149,12 +149,10 @@ import {
 	withReplacedGeneration,
 	type CertifiedFloors,
 	type MemberBoundary,
-	comparePositions,
 	positionUsable,
 	usableCursor,
 	type LogCursor,
 	type LogPosition,
-	type ResumeCursors,
 	type ResumePlan,
 	type SubscriptionCheckpoint,
 } from './subscriptionCheckpoint.ts';
@@ -2394,7 +2392,10 @@ function unreadableLogRefusal(range: any): Error | undefined {
  * carries a usable vector. A log the vector does not name was created since and is read from its start, so a vector
  * that leaves out this node's own log is not one to trust.
  */
-function resumableCursors(request: any, auditStore: any): ResumeCursors | undefined {
+function resumableCursors(
+	request: any,
+	auditStore: any
+): { takenThrough: number; logs: Map<string, LogCursor | undefined>; sentThrough: Map<string, any> } | undefined {
 	const saved = request[LOG_CURSORS];
 	if (!(saved?.logs instanceof Map) || typeof saved.takenThrough !== 'number') return;
 	auditStore.loadLogs?.();
@@ -2402,20 +2403,25 @@ function resumableCursors(request: any, auditStore: any): ResumeCursors | undefi
 	const here = { node: getThisNodeName(), generation: getDatabaseGeneration(auditStore)?.id };
 	if (!positionUsable(saved.savedBy, here)) return;
 	const logs = new Map<string, LogCursor | undefined>();
+	// by log name, the place its saved `readThrough` ends at, where the log still holds that transaction and it is
+	// past the cursor: what the log holds up to there was sent before the save
+	const sentThrough = new Map<string, any>();
 	for (const [logName, position] of saved.logs) {
 		const log = auditStore.logByName.get(logName);
 		if (!log) continue;
 		if (!position || !isLogPosition(position.cursor) || !isLogPosition(position.readThrough)) return;
-		logs.set(
-			logName,
-			usableCursor(position, saved.savedBy, here, (through) => auditStore.positionAfter(log, through) !== undefined)
-		);
+		const usable = usableCursor(position, saved.savedBy, here, (through) => {
+			const end = auditStore.positionAfter(log, through);
+			if (end) sentThrough.set(logName, end);
+			return end !== undefined;
+		});
+		logs.set(logName, usable);
 	}
-	return { takenThrough: saved.takenThrough, logs: logs as Map<string, LogCursor>, savedBy: saved.savedBy };
+	return { takenThrough: saved.takenThrough, logs, sentThrough };
 }
 
 function isLogPosition(position: any): boolean {
-	return position === undefined || (position.sequence >= 0 && position.offset >= 0 && position.timestamp >= 0);
+	return position === undefined || (position?.sequence >= 0 && position.offset >= 0 && position.timestamp >= 0);
 }
 
 function resumeRefusal(auditStore: any, generationId: string | undefined, cursor: number): Error | undefined {
@@ -11076,8 +11082,7 @@ export function makeTable(options): TableResourceClass {
 						// Saved log positions resume each log where the subscription had read it, in the order it was
 						// appended, so an entry that arrived since with a key below the start is replayed too.
 						// they are read whether or not the broadcast can track positions from here on
-						const savedCursors: ResumeCursors | undefined =
-							resuming && liveRange ? resumableCursors(request, auditStore) : undefined;
+						const savedCursors = resuming && liveRange ? resumableCursors(request, auditStore) : undefined;
 						let cursorRefusal: Error | undefined;
 						// A late delivery not yet taken can have a key older than the retained history while its entry is
 						// recent, so retention is checked on the start, and this key only where a log is read by it.
@@ -11183,10 +11188,10 @@ export function makeTable(options): TableResourceClass {
 									if (!(highestReplayed >= auditRecord.txnLogKey)) highestReplayed = auditRecord.txnLogKey;
 									const logName = replayRange.lastLogName();
 									if (!readByKey?.has(logName)) {
-										// a log created since the save was never read; one read before it was read up to `readThrough`
-										const readThrough = savedCursors.logs.get(logName)?.readThrough;
-										arrivedAfterSave =
-											!readThrough || comparePositions(replayRange.lastPositionBefore(), readThrough) >= 0;
+										// a log created since the save was never read, and so was one past its cursor with none here
+										const sent = savedCursors.sentThrough.get(logName);
+										const place = sent && replayRange.lastPlaceBefore();
+										arrivedAfterSave = !sent || (place.sequence - sent.sequence || place.offset - sent.offset) >= 0;
 										// sent before the save with a key below every held delivery's: it was taken
 										if (!arrivedAfterSave && auditRecord.txnLogKey <= savedCursors.takenThrough) continue;
 									}
