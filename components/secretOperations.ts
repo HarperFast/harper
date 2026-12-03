@@ -8,9 +8,10 @@
 // dispatch. Rows reach peers via normal system-table replication — these operations deliberately
 // do NOT call replicateOperation (op replication on top of table replication would double-apply).
 //
-// All operations are super_user only, enforced in-handler in addition to the requiredPermissions
-// registration: an `operations` allowlist on a role can otherwise delegate SU-only ops (see the
-// gate-2 bypass in utility/operation_authorization.ts), and secret custody must not be delegable.
+// set_secret, delete_secret and get_secrets_public_key can be granted to a role that is not super_user by listing
+// them in its `operations` allowlist (harper#4613): write-only, since nothing here returns a value. The rest are
+// super_user only, enforced in-handler in addition to the requiredPermissions registration, because an `operations`
+// listing otherwise admits any SU-only op (the gate-2 bypass in utility/operation_authorization.ts).
 
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -25,17 +26,36 @@ import { encryptEnvelope, parseEnvelopeFields } from '../utility/secretEnvelope.
 import { ENV_ENCRYPTED_PREFIX } from '../utility/envFile.ts';
 import { type ResolvedGitCredential } from './gitCredentialServer.ts';
 import { componentNameMatches, deriveGitSecretName, deriveRegistrySecretName } from '../utility/componentNames.ts';
+import { operationsAllowlistGrants } from '../utility/operationPermissions.ts';
+import { reservedEnvNameReader } from '../utility/reservedEnvNames.ts';
 
 const { HTTP_STATUS_CODES } = hdbErrors;
 const SECRET_TABLE = terms.SYSTEM_TABLE_NAMES.SECRET_TABLE_NAME;
 
+function isSuperUser(req: any): boolean {
+	return req?.hdb_user?.role?.permission?.super_user === true;
+}
+
 function requireSuperUser(req: any): void {
-	if (!req?.hdb_user?.role?.permission?.super_user) {
+	if (!isSuperUser(req)) {
 		throw new ClientError(
 			`Operation '${req?.operation}' is restricted to super_user roles`,
 			HTTP_STATUS_CODES.FORBIDDEN
 		);
 	}
+}
+
+/**
+ * A super_user, or a role whose `operations` allowlist names `operation`. Checked here as well as by verifyPerms
+ * because a deploy reaches setSecret without it, under the deploying role: a role that may deploy but not write
+ * secrets must not store one that way.
+ */
+function requireSecretWriter(req: any, operation: string): void {
+	if (isSuperUser(req) || operationsAllowlistGrants(req?.hdb_user, operation)) return;
+	throw new ClientError(
+		`Operation '${operation}' is restricted to super_user roles and roles whose operations list names it`,
+		HTTP_STATUS_CODES.FORBIDDEN
+	);
 }
 
 function validate(validation: any): void {
@@ -131,7 +151,7 @@ function notifyMutation(operation: string, name: string, req: any, detail?: stri
  * Both default to the stored row so a value rotation preserves the tier without re-specifying it.
  */
 export async function setSecret(req: any) {
-	requireSuperUser(req);
+	requireSecretWriter(req, terms.OPERATIONS_ENUM.SET_SECRET);
 	validate(validator.setSecretValidator(req));
 
 	const table = secretTable();
@@ -196,6 +216,16 @@ export async function setSecret(req: any) {
 			throw new ClientError(
 				`Secret '${name}' cannot be both processEnv and grant-scoped — a processEnv secret is global. ` +
 					`Set processEnv:false to scope it with grants, or omit grants.`
+			);
+		}
+		// Also when processEnv comes from the stored row: rotating a global secret writes process.env as surely as
+		// creating one does.
+		const reader = processEnv && !isSuperUser(req) ? reservedEnvNameReader(name) : undefined;
+		if (reader) {
+			throw new ClientError(
+				`Secret '${name}' cannot be a processEnv secret for a role that is not super_user: ${reader} reads ` +
+					`that environment variable. Use a name your application owns, or processEnv:false with grants.`,
+				HTTP_STATUS_CODES.FORBIDDEN
 			);
 		}
 		await table.put({
@@ -301,7 +331,7 @@ export async function listSecrets(req: any) {
 
 /** Delete a secret row. Not cryptographic erasure — audit/txn logs and backups retain envelopes. */
 export async function deleteSecret(req: any) {
-	requireSuperUser(req);
+	requireSecretWriter(req, terms.OPERATIONS_ENUM.DELETE_SECRET);
 	validate(validator.deleteSecretValidator(req));
 
 	const table = secretTable();
@@ -316,9 +346,12 @@ export async function deleteSecret(req: any) {
 	});
 }
 
-/** The cluster secrets public key, for client-side envelope encryption. */
+/**
+ * The cluster secrets public key, for client-side envelope encryption. Grantable with set_secret, so a delegated
+ * writer can seal a value before sending it rather than send it in plaintext.
+ */
 export function getSecretsPublicKey(req: any) {
-	requireSuperUser(req);
+	requireSecretWriter(req, terms.OPERATIONS_ENUM.GET_SECRETS_PUBLIC_KEY);
 	const custody = getSecretCustody();
 	if (!custody) {
 		throw new ClientError('secrets custody is not initialized on this node');
@@ -437,8 +470,8 @@ export async function ingestCredentials(req: any, credentials: any[] | undefined
 		// name from its own identifying key.
 		const name = deriveSecretName(entry, component);
 		// Reuse set_secret's seal-and-store path (encrypt with custody, grant to the component, audit
-		// the mutation). set_secret requires super_user, which a deploy under a component grant is not; it is refused
-		// a literal token before it gets here.
+		// the mutation), and its authorization: a deploying role that may not call set_secret cannot store a
+		// secret this way either. A deploy under a component grant is refused a literal token before it gets here.
 		await setSecret({
 			operation: terms.OPERATIONS_ENUM.SET_SECRET,
 			hdb_user: req?.hdb_user,

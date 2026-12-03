@@ -28,7 +28,9 @@ const {
 	closeComponentSubscriptions,
 	retainComponentSubscriptions,
 	releaseComponentSubscriptions,
+	adoptInheritedEnvKeys,
 } = require('#src/components/componentSecrets');
+const { startWorker } = require('#src/server/threads/manageThreads');
 const { handleApplication: loadEnvFile } = require('#src/resources/loadEnv');
 const { databases } = require('#src/resources/databases');
 const terms = require('#src/utility/hdbTerms');
@@ -144,6 +146,7 @@ describe('componentSecrets', () => {
 		'CS_REQ',
 		'CS_OPT',
 		'CS_COLLIDE',
+		'CS_INHERITED',
 	];
 	const savedEnv = new Map();
 
@@ -179,6 +182,47 @@ describe('componentSecrets', () => {
 			table.mock.rows.set('CS_PRESET', envRow('CS_PRESET', 'from-store'));
 			await materializeGlobalSecrets();
 			assert.equal(process.env.CS_PRESET, 'from-real-env');
+		});
+
+		// harper#5162: a worker starts with a copy of its spawner's environment, materialized values included. The
+		// value in each case is the one the store holds, so it must not read as operator environment that wins.
+		it('hands each worker the names it materialized, with the values the worker inherits', async function () {
+			this.timeout(30_000);
+			table.mock.rows.set('CS_GLOBAL', envRow('CS_GLOBAL', 'g-value'));
+			await materializeGlobalSecrets();
+			let worker;
+			try {
+				const report = await new Promise((resolve, reject) => {
+					worker = startWorker(path.join(__dirname, 'fixtures', 'reportInheritedSecretEnv.cjs'), {
+						name: 'inherited-secret-env-test',
+						autoRestart: false,
+						onStarted(spawned) {
+							spawned.on('message', (message) => {
+								if (message.type === 'inherited-secret-env') resolve(message);
+							});
+							spawned.once('error', reject);
+						},
+					});
+				});
+				assert.ok(report.names.includes('CS_GLOBAL'), `handed ${JSON.stringify(report.names)}`);
+				assert.equal(report.values.CS_GLOBAL, 'g-value');
+			} finally {
+				if (worker) {
+					worker.wasShutdown = true;
+					await worker.terminate();
+				}
+			}
+		});
+
+		it('owns an inherited value: a later pass rotates it, and a delete retracts it', async () => {
+			process.env.CS_INHERITED = 'v1'; // as a worker inherits it from the thread that materialized it
+			adoptInheritedEnvKeys(['CS_INHERITED', 'CS_NOT_INHERITED']);
+			table.mock.rows.set('CS_INHERITED', envRow('CS_INHERITED', 'v2'));
+			await materializeGlobalSecrets();
+			assert.equal(process.env.CS_INHERITED, 'v2', 'an operator value would have won and kept v1');
+			table.mock.rows.delete('CS_INHERITED');
+			await materializeGlobalSecrets();
+			assert.equal(process.env.CS_INHERITED, undefined);
 		});
 
 		it('an env file loaded with override keeps its value across a later materialization', async () => {

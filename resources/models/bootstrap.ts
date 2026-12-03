@@ -392,11 +392,23 @@ async function applyModels(block: ModelsConfig | null | undefined, isBoot: boole
 		const { kind, logicalName, entry, entryJson } = desiredEntry;
 		const key = slotKey(kind, logicalName);
 		const slot = installedSlots.get(key);
+		// Resolve `${VAR}` placeholders on every string leaf. Backends receive concrete values and
+		// don't need to know about env-var syntax. Unresolved placeholders (env var unset) pass through
+		// unchanged — backend's required-field validation catches them with a meaningful error.
+		const config = expandEnvVarsDeep(entry);
+		const configJson = JSON.stringify(config);
 		// Unchanged: skip while ANY occupant serves (rebuilding under an override would run the factory
 		// only to lose the swap). Boot is stricter — it must overwrite occupants, so it only skips when
-		// the projection's own instance is installed; an emptied registry rebuilds either way.
+		// the projection's own instance is installed; an emptied registry rebuilds either way. The
+		// resolved config counts as well as the raw entry: a `${VAR}` whose value changed underneath an
+		// identical entry (a rotated global secret, harper#4471) is a changed entry.
 		const installed = getBackend(kind, logicalName);
-		if (slot && slot.entryJson === entryJson && (isBoot ? installed === slot.backend : installed !== undefined))
+		if (
+			slot &&
+			slot.entryJson === entryJson &&
+			slot.configJson === configJson &&
+			(isBoot ? installed === slot.backend : installed !== undefined)
+		)
 			continue;
 		// Reload runs factories for built-ins only: they are independent, pure constructors. A module
 		// factory may compose with other entries (wrap an earlier backend), which staged construction
@@ -419,19 +431,25 @@ async function applyModels(block: ModelsConfig | null | undefined, isBoot: boole
 			failedKeys.add(key);
 			continue;
 		}
-		// Warn before expansion: literal credentials in `harperdb-config.yaml`
+		// A credential whose variable was set when this entry was built and is unset now was withdrawn (a deleted
+		// or descoped global secret), not mistyped: the backend still holding it stops serving, instead of being
+		// kept as the last known good build the way a failed rebuild is (harper#4471).
+		const withdrawn = slot ? withdrawnCredential(entry, config, slot) : undefined;
+		if (slot && withdrawn) {
+			retireSlot(key, slot);
+			harperLogger.warn(
+				`models.${kind}.${logicalName}: '${withdrawn}' names an environment variable that is no longer set; ` +
+					`removing the backend built with its previous value`
+			);
+			continue;
+		}
+		// Warn on the raw entry: literal credentials in `harperdb-config.yaml`
 		// land on disk, in backups, and (depending on deployment) in replicated
 		// config tables. The `${VAR}` indirection pattern from
 		// `@harperfast/oauth` is documented but not enforced.
 		warnOnLiteralCredentials(kind, logicalName, entry);
 		try {
-			// Resolve `${VAR}` placeholders on every string leaf before handing the
-			// entry to the backend factory. Backends receive concrete values and
-			// don't need to know about env-var syntax. Unresolved placeholders
-			// (env var unset) pass through unchanged — backend's required-field
-			// validation catches them with a meaningful error.
-			const config = expandEnvVarsDeep(entry);
-			desiredEntry.configJson = JSON.stringify(config);
+			desiredEntry.configJson = configJson;
 			const { backend, extras } = await constructBackend(kind, logicalName, async () => {
 				const builtin = FACTORIES[entry.backend as string];
 				if (builtin) {
@@ -479,16 +497,7 @@ async function applyModels(block: ModelsConfig | null | undefined, isBoot: boole
 			retainedModuleKeys.add(key);
 			continue;
 		}
-		if (slot.backend) removeIfCurrent(slot.kind, slot.logicalName, slot.backend);
-		for (const extra of slot.extras ?? []) {
-			if (!extra.suppressed) removeIfCurrent(extra.kind, extra.logicalName, extra.backend);
-		}
-		installedSlots.delete(key);
-		// A removed entry may have been shadowing a factory helper of the same name; put the
-		// helper back, so the live registry matches a restart with this final config. Not gated on
-		// slot.backend: the claim suppressed the helper before this entry's swap was known to win, so
-		// a lost swap must still release it (a no-op while the name is held or nothing is suppressed).
-		restoreSuppressedHelper(slot.kind, slot.logicalName);
+		retireSlot(key, slot);
 	}
 	// Rebuild fallback routing from scratch each apply so a removed/changed `fallback:` (or a
 	// removed `models:` block) doesn't leave stale routing behind (#1326).
@@ -518,6 +527,37 @@ async function applyModels(block: ModelsConfig | null | undefined, isBoot: boole
 	}
 	setModelsConfigHash(installedConfiguration());
 	configureCalibration(block?.calibration);
+}
+
+/** Stop serving what the projection installed for `key`, and forget the slot. */
+function retireSlot(key: string, slot: InstalledSlot): void {
+	if (slot.backend) removeIfCurrent(slot.kind, slot.logicalName, slot.backend);
+	for (const extra of slot.extras ?? []) {
+		if (!extra.suppressed) removeIfCurrent(extra.kind, extra.logicalName, extra.backend);
+	}
+	installedSlots.delete(key);
+	// A removed entry may have been shadowing a factory helper of the same name; put the
+	// helper back, so the live registry matches a restart with this final config. Not gated on
+	// slot.backend: the claim suppressed the helper before this entry's swap was known to win, so
+	// a lost swap must still release it (a no-op while the name is held or nothing is suppressed).
+	restoreSuppressedHelper(slot.kind, slot.logicalName);
+}
+
+/**
+ * The credential field of `entry` written as `${VAR}` that `slot` was built from too, when the variable resolved then
+ * and is unset now. A field rewritten to a placeholder that does not resolve is a config error instead.
+ */
+function withdrawnCredential(entry: ModelEntry, config: ModelEntry, slot: InstalledSlot): string | undefined {
+	let applied: Record<string, unknown> | undefined;
+	let built: Record<string, unknown> | undefined;
+	for (const field of CREDENTIAL_FIELDS) {
+		const raw = (entry as Record<string, unknown>)[field];
+		if (!isUnresolvedEnvVarPlaceholder(raw) || (config as Record<string, unknown>)[field] !== raw) continue;
+		applied ??= JSON.parse(slot.entryJson);
+		built ??= slot.configJson ? JSON.parse(slot.configJson) : {};
+		if (applied![field] === raw && built![field] !== undefined && built![field] !== raw) return field;
+	}
+	return undefined;
 }
 
 function installedConfiguration(): Record<string, unknown> | undefined {
