@@ -43,28 +43,25 @@ describe('Blob file-id recovery', () => {
 	});
 
 	describe('findHighestBlobFileId', () => {
-		it('recovers highest id from a zero-padded 000 middle directory (1/000/abc -> next 0x1000abd)', () => {
+		it('recovers highest id from a zero-padded 000 middle directory (1/000/abc)', () => {
 			const root = makeTempRoot();
 			seedFile(root, '1/000/001');
 			seedFile(root, '1/000/abc');
 			assert.strictEqual(findHighestBlobFileId([root]), 0x1000abc);
-			assert.strictEqual(findHighestBlobFileId([root]) + 1, 0x1000abd);
 		});
 
-		it('recovers highest id from a zero-padded 0ff middle directory (1/0ff/fff -> next 0x1100000)', () => {
+		it('recovers highest id from a zero-padded 0ff middle directory (1/0ff/fff)', () => {
 			const root = makeTempRoot();
 			seedFile(root, '1/000/abc');
 			seedFile(root, '1/0ff/fff');
 			assert.strictEqual(findHighestBlobFileId([root]), 0x10fffff);
-			assert.strictEqual(findHighestBlobFileId([root]) + 1, 0x1100000);
 		});
 
-		it('keeps unpadded low ids unchanged (0/5/abc -> next 0x5abd)', () => {
+		it('keeps unpadded low ids unchanged (0/5/abc)', () => {
 			const root = makeTempRoot();
 			seedFile(root, '0/0/1');
 			seedFile(root, '0/5/abc');
 			assert.strictEqual(findHighestBlobFileId([root]), 0x5abc);
-			assert.strictEqual(findHighestBlobFileId([root]) + 1, 0x5abd);
 		});
 
 		it('returns 0 for empty or nonexistent roots (next id 1)', () => {
@@ -78,12 +75,10 @@ describe('Blob file-id recovery', () => {
 			const rootA = makeTempRoot();
 			seedFile(rootA, '00a/00b/100c');
 			assert.strictEqual(findHighestBlobFileId([rootA]), 0x100a00b00c);
-			assert.strictEqual(findHighestBlobFileId([rootA]) + 1, 0x100a00b00d);
 
 			const rootB = makeTempRoot();
 			seedFile(rootB, '000/000/1000');
 			assert.strictEqual(findHighestBlobFileId([rootB]), 0x1000000000);
-			assert.strictEqual(findHighestBlobFileId([rootB]) + 1, 0x1000000001);
 		});
 
 		it('reconciles tied padded and unpadded directories with the same numeric value', () => {
