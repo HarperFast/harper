@@ -205,7 +205,8 @@ suite('Blob orphan × full-copy convergence (#403/#405/#429, harper#1472)', { ti
 			},
 			{ timeoutMs: 30_000, description: 'B to receive COPY_COMPLETE for the system and data databases' }
 		);
-		// A re-run copy is the only way the finalize threshold escalates past this wait, so it must fail.
+		// The finalize threshold escalates only after a flush timeout, which re-runs the copy; the per-database
+		// count below catches that second COPY_COMPLETE, so one bound's wait is enough.
 		await delay(COPY_FINALIZE_FIRE_BOUND_MS + 2000);
 		const { system, data, watchdogFires } = await copyLog();
 		equal(watchdogFires.length, 0, `B's copy did not finalize:\n${watchdogFires.join('\n')}`);
