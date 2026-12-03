@@ -1155,8 +1155,11 @@ function authorizeSearchResult(result: any, user: any) {
 }
 
 /** @internal admissionKey encodes exactly what this copies, so a change here changes it too. */
-export function cloneRequestTarget(source: any): RequestTarget {
-	const clone = new RequestTarget(source instanceof URLSearchParams ? source.toString() : undefined);
+export function cloneRequestTarget(
+	source: any,
+	search: string | undefined = source instanceof URLSearchParams ? source.toString() : undefined
+): RequestTarget {
+	const clone = new RequestTarget(search);
 	const seen = new WeakMap<object, any>();
 	const cloneValue = (value: any): any => {
 		if (value == null || typeof value !== 'object') return value;
@@ -1198,19 +1201,29 @@ const MAX_ADMISSION_KEY_LENGTH = 4096;
 
 /** @internal */
 export function admittedTargetSnapshot(query: any): RequestTarget {
-	const key = admissionKey(query);
-	if (key === undefined) return cloneRequestTarget(query);
+	const search = query instanceof URLSearchParams ? query.toString() : undefined;
+	const key = admissionKey(query, search);
+	if (key === undefined) return cloneRequestTarget(query, search);
 	let snapshot = sharedSnapshots.get(key);
 	if (snapshot) {
 		if (key === newestSnapshotKey) return snapshot;
 		sharedSnapshots.delete(key);
 	} else {
-		snapshot = userRuntimeModule.deepFreeze(cloneRequestTarget(query));
+		snapshot = cloneRequestTarget(query, search);
+		// freezing leaves a URLSearchParams's entries writable through its methods
+		for (const method of ['append', 'delete', 'set']) {
+			Object.defineProperty(snapshot, method, { value: refuseSharedWrite });
+		}
+		userRuntimeModule.deepFreeze(snapshot);
 		if (sharedSnapshots.size >= MAX_SHARED_SNAPSHOTS) sharedSnapshots.delete(sharedSnapshots.keys().next().value!);
 	}
 	sharedSnapshots.set(key, snapshot);
 	newestSnapshotKey = key;
 	return snapshot;
+}
+
+function refuseSharedWrite(): never {
+	throw new TypeError('An admitted target shared between subscriptions is read-only');
 }
 
 interface AdmissionKeyBuilder {
@@ -1227,17 +1240,16 @@ interface AdmissionKeyBuilder {
  * an object, or whose key is too long.
  * @internal
  */
-export function admissionKey(source: any): string | undefined {
+export function admissionKey(
+	source: any,
+	search: string | undefined = source instanceof URLSearchParams ? source.toString() : undefined
+): string | undefined {
 	// someRelationshipPath replaces an iterable non-array `conditions` with an array, which a frozen snapshot refuses
 	if (typeof source?.conditions === 'string') return undefined;
 	// a resumed subscription's position is its own, so its target is never admitted again
 	if (source?.startTime != null || source?.resume != null) return undefined;
 	const builder: AdmissionKeyBuilder = { source, parts: [], length: 0 };
-	if (
-		source instanceof URLSearchParams &&
-		!(appendKeyPart(builder, '?') && appendKeyString(builder, source.toString()))
-	)
-		return undefined;
+	if (search !== undefined && !(appendKeyPart(builder, '?') && appendKeyString(builder, search))) return undefined;
 	// a key built by concatenation is retained as its whole chain of pieces; join makes it one flat string
 	return appendKeyProperties(builder, source) ? builder.parts.join('') : undefined;
 }
