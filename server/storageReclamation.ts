@@ -67,6 +67,12 @@ async function isPathWithinRoot(root: string, target: string): Promise<boolean> 
 	return firstSegment !== '..';
 }
 
+/** Whether `path` is under the root a `quota-status.json` describes, whether or not a fresh one exists. */
+export async function isWithinQuotaRoot(path: string): Promise<boolean> {
+	const rootPath = envMgr.get(CONFIG_PARAMS.ROOTPATH);
+	return Boolean(rootPath) && isPathWithinRoot(rootPath, path);
+}
+
 /**
  * Guards against a syntactically valid but semantically broken quota-status.json (missing or
  * negative usage, non-positive quota, non-finite timestamp) being read as "100% free" or worse.

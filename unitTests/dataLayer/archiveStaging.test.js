@@ -341,13 +341,18 @@ describe('archive staging', function () {
 				statSync(plan.parts[1].staged).dev,
 				'precondition: one device'
 			);
+			const device = String(statSync(plan.parts[0].staged).dev);
+			// with no fresh report the quota only counts what lands under its root, which a later report can predate
+			const unreported = await stagingBudgets(plan);
+			assert.strictEqual(unreported.remaining.get('quota'), Infinity);
+			assert.deepStrictEqual(unreported.keys.get(plan.parts[0]), [device]);
+			assert.deepStrictEqual(unreported.keys.get(plan.parts[1]), [device, 'quota']);
 			const quotaBytes = 4 * 1024 ** 3;
 			writeFileSync(
 				quotaReport,
 				JSON.stringify({ usedBytes: quotaBytes - 1.5 * 1024 ** 3, quotaBytes, updatedAt: Date.now() })
 			);
 			const budgets = await stagingBudgets(plan);
-			const device = String(statSync(plan.parts[0].staged).dev);
 			assert.deepStrictEqual([...budgets.remaining.keys()].sort(), [device, 'quota'].sort());
 			// the quota leaves 1.5 GiB, less its 1 GiB reserve
 			assert.ok(budgets.remaining.get('quota') <= 0.5 * 1024 ** 3, JSON.stringify([...budgets.remaining]));
@@ -498,7 +503,15 @@ describe('archive staging', function () {
 					database: databaseName,
 					state: 'proven',
 					restored_from: 'upload',
-					archive: { sha256: '', bytes: 1, inflated_bytes: 1, entries: 1, files: 1, payload_bytes: 1000 },
+					archive: {
+						sha256: '',
+						bytes: 1,
+						inflated_bytes: 1,
+						entries: 1,
+						files: 1,
+						payload_bytes: 1000,
+						quota_bytes: 1000,
+					},
 					manifest: null,
 					waived: [],
 					parts: [
@@ -521,14 +534,14 @@ describe('archive staging', function () {
 			const aged = left('aged', { createdAt: Date.now() - 10 * 60 * 1000 });
 			const neverInstalled = left('never-installed', { installed: false });
 			const expired = join(metaDir, 'expired.charge');
-			writeFileSync(expired, JSON.stringify({ archive: { payload_bytes: 1000 }, created_at: 1 }));
+			writeFileSync(expired, JSON.stringify({ archive: { quota_bytes: 1000 }, created_at: 1 }));
 
 			const removed = sweepStagingAtStartup([databases], []);
 
 			assert.deepStrictEqual([...removed].sort(), [moved.path, aged.path, neverInstalled.path].sort());
-			assert.strictEqual(JSON.parse(readFileSync(moved.charge, 'utf8')).archive.payload_bytes, 1000);
+			assert.strictEqual(JSON.parse(readFileSync(moved.charge, 'utf8')).archive.quota_bytes, 1000);
 			assert.strictEqual(
-				JSON.parse(readFileSync(join(blocked.path, 'staged.json'), 'utf8')).archive.payload_bytes,
+				JSON.parse(readFileSync(join(blocked.path, 'staged.json'), 'utf8')).archive.quota_bytes,
 				1000,
 				'the record that still charges stays with its area'
 			);
@@ -557,7 +570,7 @@ describe('archive staging', function () {
 				writeFileSync(path, contents);
 				return path;
 			};
-			const current = charge('current', JSON.stringify({ archive: { payload_bytes: 1 }, created_at: Date.now() }));
+			const current = charge('current', JSON.stringify({ archive: { quota_bytes: 1 }, created_at: Date.now() }));
 			const garbledCharge = charge('garbled', '{"archive":');
 			const canDenyReads = process.platform !== 'win32' && process.getuid() !== 0;
 			const youngUnread = charge('young-unread', '{}');
@@ -588,7 +601,7 @@ describe('archive staging', function () {
 			const id = earlierId();
 			const path = area(databases, 'moved', id);
 			const charge = join(databases, RESTORE_META_DIR, `${id}.charge`);
-			writeFileSync(charge, JSON.stringify({ archive: { payload_bytes: 1 }, created_at: Date.now() }));
+			writeFileSync(charge, JSON.stringify({ archive: { quota_bytes: 1 }, created_at: Date.now() }));
 			const flushed = [];
 			const original = durableFileModule.fsyncDirectory;
 			durableFileModule.fsyncDirectory = (directory) => {
@@ -610,7 +623,7 @@ describe('archive staging', function () {
 			const id = earlierId();
 			const path = area(databases, 'unflushed', id);
 			const charge = join(databases, RESTORE_META_DIR, `${id}.charge`);
-			writeFileSync(charge, JSON.stringify({ archive: { payload_bytes: 1 }, created_at: Date.now() }));
+			writeFileSync(charge, JSON.stringify({ archive: { quota_bytes: 1 }, created_at: Date.now() }));
 			const original = durableFileModule.fsyncDirectory;
 			durableFileModule.fsyncDirectory = () => {
 				throw Object.assign(new Error('I/O error'), { code: 'EIO' });

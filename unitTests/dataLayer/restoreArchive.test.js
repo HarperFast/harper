@@ -48,7 +48,14 @@ const {
 	stageArchive,
 } = require('#src/dataLayer/restoreArchive');
 const { acquireExtractionLock, extractionLockPath } = require('#src/dataLayer/archiveExtractionLock');
-const { mintStagingId, readStagedRecord, STAGED_SUFFIX, writeStagedRecord } = require('#src/dataLayer/archiveStaging');
+const {
+	mintStagingId,
+	readStagedRecord,
+	removeStagingArea,
+	STAGED_SUFFIX,
+	stagedAreas,
+	writeStagedRecord,
+} = require('#src/dataLayer/archiveStaging');
 const { resumeRestartRestore } = require('#src/dataLayer/restoreIntent');
 const { pinBackup, readBackupPins } = require('#src/dataLayer/backupRepository');
 const env = require('#src/utility/environment/environmentManager');
@@ -647,6 +654,63 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			}
 		});
 
+		it('charges the quota only what an archive wrote under its root, counted with no report too', async function () {
+			const fixture = await seededDatabase();
+			const rootPath = env.get('rootPath');
+			const outside = mkdtempSync(join(dirname(rootPath), 'harper.unit-test.outside-root-'));
+			let staged;
+			try {
+				// the database directory outside the root, its blob root inside it, and no quota report
+				staged = await stageArchive(Readable.from([fixture.archive]), {
+					databaseName: fixture.name,
+					databaseDir: join(outside, fixture.name),
+					blobRoots: getBlobPathsForDatabaseName(fixture.name),
+					acceptIncompatible: false,
+					restoredFrom: 'upload',
+				});
+				const { quota_bytes, payload_bytes } = staged.record.archive;
+				assert.ok(quota_bytes >= BLOB_BYTES && quota_bytes < payload_bytes, JSON.stringify(staged.record.archive));
+			} finally {
+				if (staged) await removeStagingArea(stagedAreas(staged.record));
+				rmSync(outside, { recursive: true, force: true });
+			}
+
+			const stage = () =>
+				stageArchive(Readable.from([fixture.archive]), {
+					databaseName: fixture.name,
+					databaseDir: fixture.dir,
+					blobRoots: getBlobPathsForDatabaseName(fixture.name),
+					acceptIncompatible: false,
+					restoredFrom: 'upload',
+				});
+			const { record } = await stage();
+			const payload = record.archive.payload_bytes;
+			for (const area of stagingLeft(fixture.name)) rmSync(area, { recursive: true, force: true });
+			const metaDir = join(fixture.dir, '..', RESTORE_META_DIR);
+			const charge = join(metaDir, `${mintStagingId()}.charge`);
+			const quotaReport = join(env.get('rootPath'), 'quota-status.json');
+			const quotaBytes = 64 * 1024 ** 3;
+			const usedBytes = quotaBytes - Math.floor(quotaBytes * 0.05) - Math.floor(payload * 1.5);
+			writeFileSync(quotaReport, JSON.stringify({ usedBytes, quotaBytes, updatedAt: Date.now() - 1000 }));
+			const charging = (quota_bytes) =>
+				writeFileSync(
+					charge,
+					JSON.stringify({ archive: { payload_bytes: payload * 10, quota_bytes }, created_at: Date.now() })
+				);
+			try {
+				// an archive whose payload went outside the root charges the quota nothing for it
+				charging(0);
+				await stage();
+				for (const area of stagingLeft(fixture.name)) rmSync(area, { recursive: true, force: true });
+				charging(payload);
+				await assert.rejects(stage(), (error) => error.statusCode === 507);
+			} finally {
+				rmSync(quotaReport, { force: true });
+				rmSync(charge, { force: true });
+				for (const area of stagingLeft(fixture.name)) rmSync(area, { recursive: true, force: true });
+			}
+		});
+
 		it('keeps charging an installed archive once its staging is removed, until a quota report counts it', async function () {
 			const fixture = await seededDatabase();
 			const stage = () =>
@@ -710,7 +774,7 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 				const [first] = chargesLeft();
 				assert.deepStrictEqual(chargesLeft(), [first]);
 				// a charge older than any report still read is removed when the next archive is installed
-				writeFileSync(join(metaDir, first), JSON.stringify({ archive: { payload_bytes: payload }, created_at: 1 }));
+				writeFileSync(join(metaDir, first), JSON.stringify({ archive: { quota_bytes: payload }, created_at: 1 }));
 				report(before);
 				await uploadAndRun(name, fixture.archive);
 				assert.strictEqual(chargesLeft().length, 1);
@@ -813,7 +877,7 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 				const names = await readdir(directory, ...rest);
 				if (!handedOff && directory === join(stagingDir, '..')) {
 					handedOff = true;
-					writeFileSync(charge, JSON.stringify({ archive: { payload_bytes: payload }, created_at: record.created_at }));
+					writeFileSync(charge, JSON.stringify({ archive: { quota_bytes: payload }, created_at: record.created_at }));
 					rmSync(stagingDir, { recursive: true, force: true });
 				}
 				return names;

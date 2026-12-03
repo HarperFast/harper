@@ -413,6 +413,11 @@ describe('archive extraction from a stream', function () {
 		createStagingAreas(plan);
 		const result = await run(1024 ** 2);
 		assert.strictEqual(result.bytes, 1200);
+		assert.deepStrictEqual([...result.charged].sort(), [
+			['quota', 1200],
+			['volume a', 600],
+			['volume b', 600],
+		]);
 	});
 
 	it('stops with 507 once a filesystem budget is spent', async function () {

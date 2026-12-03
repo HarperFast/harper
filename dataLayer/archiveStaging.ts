@@ -30,7 +30,12 @@ import { get as envGet, getHdbBasePath } from '../utility/environment/environmen
 import { CONFIG_PARAMS } from '../utility/hdbTerms.ts';
 import logger from '../utility/logging/harper_logger.ts';
 import { processIncarnation } from '../server/threads/processIncarnation.ts';
-import { getQuotaStatus, getStorageSpaceStats, QUOTA_STATUS_MAX_AGE_MS } from '../server/storageReclamation.ts';
+import {
+	getQuotaStatus,
+	getStorageSpaceStats,
+	isWithinQuotaRoot,
+	QUOTA_STATUS_MAX_AGE_MS,
+} from '../server/storageReclamation.ts';
 import { databaseRoots } from '../resources/databases.ts';
 import { getBlobPathsForDatabaseName, rimrafSteadily } from '../resources/blob.ts';
 import { nearestExistingAncestor } from './blobBackup.ts';
@@ -85,6 +90,8 @@ export interface StagedRecord {
 		entries: number;
 		files: number;
 		payload_bytes: number;
+		/** The payload written under the storage quota's root, which is what the record charges the quota. */
+		quota_bytes: number;
 	};
 	manifest: BackupArchiveManifest | null;
 	waived: string[];
@@ -292,8 +299,8 @@ export function stagedAreas(record: Pick<StagedRecord, 'parts'>): string[] {
 }
 
 /**
- * The payload of every archive extracted since the quota report was taken, which the report cannot
- * count; all of them when the report has no time. One still staged is read from its `staged.json`, and
+ * The bytes every archive extracted since the quota report was taken wrote under the quota's root, which
+ * the report cannot count; all of them when the report has no time. One still staged is read from its `staged.json`, and
  * one installed from the same record where `keepInstalledCharge` moved it. An area with no
  * `staged.json` is still being written or was abandoned mid-extraction, and is skipped: sizing it would
  * mean walking it. A record that is there and cannot be read refuses the admission while it is young
@@ -327,7 +334,7 @@ async function stagedSinceReport(reportedAt: number | undefined, plan: StagingPl
 		} catch {
 			return;
 		}
-		const bytes = record?.archive?.payload_bytes;
+		const bytes = record?.archive?.quota_bytes;
 		if (!Number.isFinite(bytes) || bytes <= 0) return;
 		if (Number.isFinite(reportedAt) && Number.isFinite(record.created_at) && record.created_at < reportedAt!) return;
 		charges.set(id, bytes);
@@ -467,8 +474,11 @@ function sweepMayRemove(area: string): boolean {
 	}
 }
 
-/** The budget every part under the storage quota's root is charged to as well, whichever filesystem it is on. */
-const QUOTA_BUDGET = 'quota';
+/**
+ * The budget every part under the storage quota's root is charged to as well, whichever filesystem it is on.
+ * With no fresh report it is unbounded and only counts, since a report published later can predate the bytes.
+ */
+export const QUOTA_BUDGET = 'quota';
 
 /** What staging may write: the bytes each budget has left, and the budgets each part is charged to. */
 interface StagingBudgets {
@@ -497,13 +507,16 @@ export async function stagingBudgets(plan: StagingPlan): Promise<StagingBudgets>
 		}
 		// per part, not per device: a part inside the quota's root can share a device with one outside it
 		const { available, size, basis } = await getStorageSpaceStats(part.staged);
-		if (basis !== 'quota') {
+		if (basis === 'quota') {
+			if (!(remaining.get(QUOTA_BUDGET)! < Infinity)) {
+				const charged = await stagedSinceReport(reportedAt, plan);
+				remaining.set(QUOTA_BUDGET, lessReserve(available - charged, size));
+			}
+		} else if (await isWithinQuotaRoot(part.staged)) {
+			if (!remaining.has(QUOTA_BUDGET)) remaining.set(QUOTA_BUDGET, Infinity);
+		} else {
 			keys.set(part, [device]);
 			continue;
-		}
-		if (!remaining.has(QUOTA_BUDGET)) {
-			const charged = await stagedSinceReport(reportedAt, plan);
-			remaining.set(QUOTA_BUDGET, lessReserve(available - charged, size));
 		}
 		keys.set(part, [device, QUOTA_BUDGET]);
 	}

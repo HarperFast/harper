@@ -73,6 +73,8 @@ interface ExtractStreamResult {
 	entries: number;
 	files: number;
 	bytes: number;
+	/** Bytes written per budget key. */
+	charged: Map<string, number>;
 	manifest: BackupArchiveManifest | null;
 }
 
@@ -96,6 +98,7 @@ export async function extractArchiveStream(
 		entries: 0,
 		files: 0,
 		bytes: 0,
+		charged: new Map(),
 		manifest: null,
 	};
 	const realRoots = new Map<string, string>();
@@ -113,7 +116,10 @@ export async function extractArchiveStream(
 				HTTP_STATUS_CODES.INSUFFICIENT_STORAGE
 			);
 		}
-		for (const key of keys) budgets.set(key, budgets.get(key)! - bytes);
+		for (const key of keys) {
+			budgets.set(key, budgets.get(key)! - bytes);
+			result.charged.set(key, (result.charged.get(key) ?? 0) + bytes);
+		}
 	};
 
 	const hash = createHash('sha256');
