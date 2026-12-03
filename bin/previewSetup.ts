@@ -1,7 +1,8 @@
 import chalk from 'chalk';
 import { randomBytes } from 'node:crypto';
-import { accessSync, constants, existsSync, linkSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { accessSync, constants, existsSync, linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+import YAML from 'yaml';
 import { prompts } from '../utility/interactivePrompts.ts';
 import { cliOperations, transportContext } from './cliOperations.ts';
 import {
@@ -43,6 +44,8 @@ export interface StarterWorkflowOptions {
 	domain?: string;
 	credential?: boolean;
 	shared?: boolean;
+	/** Deploy what the starter build workflow uploads, rather than have the cluster fetch the PR's commit. */
+	build?: boolean;
 }
 
 /**
@@ -51,6 +54,10 @@ export interface StarterWorkflowOptions {
  * PR's head: check that again before moving the pin.
  */
 const DEPLOY_ACTION = 'HarperFast/deploy-action@a4a8af4e47add946657310b546f9e483d44b5cc5 # v1.0.1';
+
+/** The build workflow deploy-action's `build_workflow` input names, beside the preview workflow. */
+export const PREVIEW_BUILD_WORKFLOW = 'preview-build.yaml';
+const PREVIEW_ARTIFACT = 'preview-app';
 
 /**
  * The smallest workflow the preview policies match. It runs from the default branch and
@@ -67,11 +74,11 @@ export function starterPreviewWorkflow({
 	domain,
 	credential,
 	shared,
+	build,
 }: StarterWorkflowOptions): string {
-	const sameRepository = 'github.event.pull_request.head.repo.full_name == github.repository';
 	const job = (name: string, condition: string, jobEnvironment: string, step: string, extra: string[]) => [
 		`  ${name}:`,
-		`    if: vars.${PREVIEW_TARGET_VARIABLE} != '' && ${condition} && ${sameRepository}`,
+		`    if: vars.${PREVIEW_TARGET_VARIABLE} != '' && ${condition} && ${SAME_REPOSITORY}`,
 		'    runs-on: ubuntu-latest',
 		`    environment: ${jobEnvironment}`,
 		'    permissions:',
@@ -89,6 +96,11 @@ export function starterPreviewWorkflow({
 	];
 	return [
 		'# Written by `harper preview setup`.',
+		...(build
+			? [
+					`# Deploys what ${PREVIEW_BUILD_WORKFLOW} builds for the pull request's head commit, from a run in this repository.`,
+				]
+			: []),
 		`# From December 2, 2026, in a public repository, pull_request_target runs only if an Actions event policy targeting this repository and this file allows it. ${ACTIONS_POLICY_DOCS}`,
 		'name: Preview',
 		'on:',
@@ -98,15 +110,99 @@ export function starterPreviewWorkflow({
 		'permissions: {}',
 		'jobs:',
 		...job('deploy', "github.event.action != 'closed'", environment, 'Deploy the preview', [
+			...(build ? ['      actions: read'] : []),
 			'    concurrency:',
 			'      group: harper-preview-${{ github.event.pull_request.number }}',
 		]),
+		...(build ? [`          build_workflow: ${PREVIEW_BUILD_WORKFLOW}`] : []),
 		...(credential ? ['          credential: true'] : []),
 		...(domain ? [`          domain: ${JSON.stringify(domain)}`] : []),
 		...(shared ? ['          branched_databases: false'] : []),
 		...job('cleanup', "github.event.action == 'closed'", PREVIEW_CLEANUP_ENVIRONMENT, 'Remove the preview', []),
 		'',
 	].join('\n');
+}
+
+const SAME_REPOSITORY = 'github.event.pull_request.head.repo.full_name == github.repository';
+
+const CHECKOUT_ACTION = 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1';
+const SETUP_NODE_ACTION = 'actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0';
+const UPLOAD_ARTIFACT_ACTION = 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2';
+
+/**
+ * The unprivileged half of the build starter: `pull_request` runs the PR's own copy of it with a read-only token and
+ * no secrets, so it holds nothing a PR could misuse. It builds the head commit, which is what deploy-action looks the
+ * run up by, and uploads the app without what the cluster installs or rebuilds itself.
+ */
+export function starterBuildWorkflow({ branch, nvmrc }: { branch: string; nvmrc: boolean }): string {
+	return [
+		'# Written by `harper preview setup`. It builds each pull request with a read-only token and no secrets, and the',
+		`# Preview workflow deploys the ${PREVIEW_ARTIFACT} artifact it uploads.`,
+		'name: Preview build',
+		'on:',
+		'  pull_request:',
+		'    types: [opened, reopened, synchronize]',
+		`    branches: [${JSON.stringify(branch)}]`,
+		'permissions:',
+		'  contents: read',
+		'jobs:',
+		'  build:',
+		`    if: vars.${PREVIEW_TARGET_VARIABLE} != '' && ${SAME_REPOSITORY}`,
+		'    runs-on: ubuntu-latest',
+		'    steps:',
+		`      - uses: ${CHECKOUT_ACTION}`,
+		'        with:',
+		'          ref: ${{ github.event.pull_request.head.sha }}',
+		'          persist-credentials: false',
+		`      - uses: ${SETUP_NODE_ACTION}`,
+		'        with:',
+		nvmrc ? '          node-version-file: .nvmrc' : '          node-version: lts/*',
+		'          cache: npm',
+		'      - run: npm ci',
+		'      - run: npm run build',
+		`      - uses: ${UPLOAD_ARTIFACT_ACTION}`,
+		'        with:',
+		`          name: ${PREVIEW_ARTIFACT}`,
+		'          path: |',
+		'            .',
+		'            !.git/',
+		'            !node_modules/',
+		'            !.next/cache/',
+		'          include-hidden-files: true',
+		'          if-no-files-found: error',
+		'          retention-days: 7',
+		'',
+	].join('\n');
+}
+
+/** A Next.js app the plugin serves from a `.next` built beforehand, which a deploy by reference does not have. */
+function servesPrebuiltNext(root: string): boolean {
+	let config: unknown;
+	try {
+		config = YAML.parse(readFileSync(join(root, 'config.yaml'), 'utf8'));
+	} catch {
+		return false;
+	}
+	if (!config || typeof config !== 'object') return false;
+	return Object.entries(config).some(
+		([name, entry]: [string, any]) =>
+			entry?.prebuilt === true && /^@harperfast\/nextjs(?:@|$)/.test(String(entry.package ?? name))
+	);
+}
+
+const normalized = (content: string) => content.replace(/\r\n/g, '\n');
+
+/** Writes a file whole under a name only this run uses, then links it into place, which fails rather than replace one. */
+function writeNewFile(path: string, content: string): void {
+	const staged = join(dirname(path), `.harper-starter-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
+	try {
+		writeFileSync(staged, content, { flag: 'wx' });
+		linkSync(staged, path);
+	} finally {
+		try {
+			rmSync(staged, { force: true });
+		} catch {}
+	}
 }
 
 function previewApp(args: Record<string, any>): string {
@@ -159,6 +255,19 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 	if (args.actions_policy !== undefined && typeof args.actions_policy !== 'boolean') {
 		throw usageError('`actions_policy=` is `true` or `false`');
 	}
+	if (args.build !== undefined && typeof args.build !== 'boolean') throw usageError('`build=` is `true` or `false`');
+	const build = args.build === true;
+	if (build && args.credential === true) {
+		throw usageError(
+			"`credential=true` lets the cluster fetch each PR's commit, which it does not do with build=true: it deploys " +
+				'what the build workflow uploads. Leave credential= out. Nothing was changed.'
+		);
+	}
+	if (build && basename(workflow).toLowerCase() === PREVIEW_BUILD_WORKFLOW) {
+		throw usageError(
+			`With build=true, setup writes the build workflow as ${PREVIEW_BUILD_WORKFLOW}: name the preview workflow otherwise. Nothing was changed.`
+		);
+	}
 	const maxPreviews = positiveNumber(args, 'maxPreviews', true);
 	const maxTtlDays = positiveNumber(args, 'maxTtlDays', false);
 
@@ -189,6 +298,53 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 					default: true,
 				})));
 	}
+	const starterOptions = {
+		app,
+		branch,
+		environment,
+		domain: domain === defaultDomain ? undefined : domain,
+		shared: dataMode === 'shared',
+	};
+	const buildStarter = starterPreviewWorkflow({ ...starterOptions, build: true });
+	const keepsBuildStarter =
+		checkout?.content !== undefined && normalized(checkout.content) === normalized(buildStarter);
+	// The checkout's root: canonicalWorkflowPath keeps the workflow in .github/workflows/.
+	const root = checkout && join(dirname(checkout.path), '..', '..');
+	const prebuiltNext = root !== undefined && servesPrebuiltNext(root);
+	if (writeWorkflow && prebuiltNext && args.build === undefined) {
+		throw usageError(
+			'config.yaml serves a prebuilt Next.js app (@harperfast/nextjs with prebuilt: true), and the starter deploys ' +
+				"the PR's commit by reference, which has no build. Pass build=true for a starter that builds each pull " +
+				'request and deploys the build, or build=false for the other one anyway. Nothing was changed.'
+		);
+	}
+	if (build && checkout?.content !== undefined) {
+		notes.push(`build=true changes only the starter setup writes, and ${workflow} is already there.`);
+	}
+	const buildWorkflow = `${dirname(workflow)}/${PREVIEW_BUILD_WORKFLOW}`;
+	const buildPath =
+		writeWorkflow && build && checkout ? join(dirname(checkout.path), PREVIEW_BUILD_WORKFLOW) : undefined;
+	let buildContent = '';
+	let writeBuild = false;
+	if (buildPath && root) {
+		buildContent = starterBuildWorkflow({ branch, nvmrc: existsSync(join(root, '.nvmrc')) });
+		let existing: string | undefined;
+		try {
+			existing = readFileSync(buildPath, 'utf8');
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+				throw usageError(`Couldn't read ${buildWorkflow}: ${(error as Error).message}. Nothing was changed.`);
+			}
+		}
+		// The one setup wrote in an earlier run that stopped before the preview workflow is kept as it is.
+		if (existing !== undefined && normalized(existing) !== normalized(buildContent)) {
+			throw usageError(
+				`${buildWorkflow} is already there, and setup does not change a workflow that exists. Remove it and run ` +
+					`setup again, or write ${workflow} yourself. Nothing was changed.`
+			);
+		}
+		writeBuild = existing === undefined;
+	}
 	// The starter passes HARPER_PREVIEW_TARGET to deploy-action, whose target rules are narrower than the CLI's.
 	const passesToDeployAction =
 		writeWorkflow ||
@@ -211,7 +367,7 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 		);
 	}
 	let credential = args.credential === true;
-	if (!credential && repository.private && args.credential === undefined) {
+	if (!credential && repository.private && args.credential === undefined && !build && !keepsBuildStarter) {
 		if (interactive) {
 			credential = await prompts.confirm({
 				message: `${repository.fullName} is private, so the cluster needs a credential to fetch each PR. Set one up now?`,
@@ -223,20 +379,21 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 			);
 		}
 	}
-	const starterWorkflow = starterPreviewWorkflow({
-		app,
-		branch,
-		environment,
-		domain: domain === defaultDomain ? undefined : domain,
-		credential,
-		shared: dataMode === 'shared',
-	});
-	const starter = writeWorkflow && checkout ? starterWorkflow : undefined;
+	const referenceStarter = starterPreviewWorkflow({ ...starterOptions, credential });
+	if (prebuiltNext && args.build === undefined && checkout?.content !== undefined) {
+		if (normalized(checkout.content) === normalized(referenceStarter)) {
+			notes.push(
+				`config.yaml serves a prebuilt Next.js app, and ${workflow} deploys the PR's commit by reference, which has ` +
+					`no build. To deploy a build, remove ${workflow} and run setup again with write_workflow=true build=true.`
+			);
+		}
+	}
+	const starter = writeWorkflow && checkout ? (build ? buildStarter : referenceStarter) : undefined;
 	const actionsPolicy = await prepareActionsPolicy({
 		repository,
 		workflow,
 		checkoutWorkflow: starter ?? checkout?.content,
-		starterWorkflow,
+		starterWorkflows: [referenceStarter, buildStarter],
 		consent: args.actions_policy,
 		interactive,
 	});
@@ -251,8 +408,13 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 	const secretsKey = credential ? await fetchSecretsPublicKey(transport) : undefined;
 	const token = secretsKey ? await resolveDeployToken(args, 'github') : undefined;
 	if (writeWorkflow && checkout) {
-		if (existsSync(checkout.path)) {
-			throw usageError(`${workflow} appeared while setup ran; run setup again to check it. Nothing was changed.`);
+		for (const [path, file] of [
+			[checkout.path, workflow],
+			...(writeBuild && buildPath ? [[buildPath, buildWorkflow]] : []),
+		]) {
+			if (existsSync(path)) {
+				throw usageError(`${file} appeared while setup ran; run setup again to check it. Nothing was changed.`);
+			}
 		}
 		try {
 			mkdirSync(dirname(checkout.path), { recursive: true });
@@ -318,23 +480,25 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 	}
 	let workflowWritten = true;
 	if (starter && checkout) {
-		// Written whole under a name only this run uses, then linked into place, which fails rather than replace a file.
-		const staged = join(dirname(checkout.path), `.harper-starter-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
-		try {
-			writeFileSync(staged, starter, { flag: 'wx' });
-			linkSync(staged, checkout.path);
-			console.log(chalk.green(`✓ Wrote ${workflow}.`));
-		} catch (error) {
-			workflowWritten = false;
-			unfinished.push(
-				(error as NodeJS.ErrnoException).code === 'EEXIST'
-					? `The cluster is set up, but ${workflow} appeared while setup ran, so setup did not write it. Run setup again to check it.`
-					: `The cluster is set up, but ${workflow} was not written (${(error as Error).message}). Run setup again with write_workflow=true to write it.`
-			);
-		} finally {
+		// The build workflow first: a preview workflow left waiting for builds that never run would fail every PR.
+		const files: [string, string, string][] = [
+			...(writeBuild && buildPath ? [[buildPath, buildWorkflow, buildContent] as [string, string, string]] : []),
+			[checkout.path, workflow, starter],
+		];
+		for (const [path, file, content] of files) {
 			try {
-				rmSync(staged, { force: true });
-			} catch {}
+				writeNewFile(path, content);
+				console.log(chalk.green(`✓ Wrote ${file}.`));
+			} catch (error) {
+				workflowWritten = false;
+				unfinished.push(
+					(error as NodeJS.ErrnoException).code === 'EEXIST'
+						? `The cluster is set up, but ${file} appeared while setup ran, so setup did not write it. Run setup again to check it.`
+						: `The cluster is set up, but ${file} was not written (${(error as Error).message}). Run setup again with ` +
+								`write_workflow=true${build ? ' build=true' : ''} to write it.`
+				);
+				break;
+			}
 		}
 	}
 	for (const note of notes) console.log(chalk.yellow(`  ${note}`));
@@ -356,18 +520,19 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 		);
 	}
 	const wroteStarter = Boolean(starter && workflowWritten);
+	const starterFiles = build ? `${workflow} and ${buildWorkflow}` : workflow;
 	// Previews run only once GitHub runs the workflow, which in a public repository takes the policy.
 	const policyReminder = !policyPending
 		? undefined
 		: actionsPolicy.afterCommit
-			? `Commit ${workflow} to ${branch} in place of the copy there, then run setup again to create its Actions event policy.`
+			? `Commit ${starterFiles} to ${branch}${build ? `, ${workflow}` : ''} in place of the copy there, then run setup again to create its Actions event policy.`
 			: wroteStarter
-				? `Commit ${workflow} once an Actions event policy allows pull_request_target for it, as above: GitHub blocks its runs until then.`
+				? `Commit ${starterFiles} once an Actions event policy allows pull_request_target for ${build ? workflow : 'it'}, as above: GitHub blocks its runs until then.`
 				: `Previews start once an Actions event policy allows pull_request_target for ${workflow}, as above: GitHub blocks its runs until then.`;
 	if (unfinished.length > 0) {
 		if (wroteStarter) {
 			unfinished.push(
-				`Setup wrote ${workflow}: commit it once the steps above are done${policyPending && !actionsPolicy.afterCommit ? ', and an Actions event policy allows pull_request_target for it' : ''}.`
+				`Setup wrote ${starterFiles}: commit ${build ? 'them' : 'it'} once the steps above are done${policyPending && !actionsPolicy.afterCommit ? `, and an Actions event policy allows pull_request_target for ${build ? workflow : 'it'}` : ''}.`
 			);
 		} else if (policyReminder) {
 			unfinished.push(policyReminder);
@@ -379,8 +544,16 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 		return;
 	}
 	console.log(chalk.green(`✓ ${repository.fullName} can deploy previews of ${app} to ${audience}.`));
-	if (wroteStarter)
-		console.log(chalk.green(`  Commit ${workflow} to ${branch}: pull_request_target runs it from there.`));
+	if (wroteStarter) {
+		console.log(
+			chalk.green(
+				build
+					? `  Commit ${starterFiles} to ${branch}: pull_request_target runs ${workflow} from there, and a pull ` +
+							`request runs ${buildWorkflow} from its own branch, so one opened before the commit builds once it has it.`
+					: `  Commit ${workflow} to ${branch}: pull_request_target runs it from there.`
+			)
+		);
+	}
 }
 
 export function formatTeardown(response: any): string {

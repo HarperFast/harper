@@ -298,8 +298,8 @@ interface ActionsPolicySetup {
 	workflow: string;
 	/** What the checkout has at the workflow path, or the starter setup is about to write there. */
 	checkoutWorkflow?: string;
-	/** The starter setup writes for these arguments, the only workflow it creates a policy for. */
-	starterWorkflow: string;
+	/** The starters setup writes for these arguments, by reference or deploying a build: the only workflows it creates a policy for. */
+	starterWorkflows: string[];
 	/** The policy lowers GitHub's default protection for the file, so creating it takes a yes. */
 	consent?: boolean;
 	interactive: boolean;
@@ -327,7 +327,7 @@ function verifiedEvents(
 		};
 	}
 	if (checkoutWorkflow === undefined) return { reason: `Setup created none: it did not read ${workflow} here.` };
-	if (normalized(checkoutWorkflow) !== normalized(setup.starterWorkflow)) {
+	if (!setup.starterWorkflows.some((starter) => normalized(starter) === normalized(checkoutWorkflow))) {
 		return {
 			reason:
 				`Setup creates one only for the starter workflow it writes, since the policy lets every job in ${workflow} ` +

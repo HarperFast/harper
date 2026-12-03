@@ -234,6 +234,34 @@ suite('harper preview setup and teardown (harper#3042)', { skip: UNSUPPORTED_HER
 		doesNotMatch(rerun.stdout, /Not verified from/);
 	});
 
+	test('with build=true, writes the build workflow beside a preview workflow that deploys its artifact', async () => {
+		const checkout = join(home, 'next-checkout');
+		await mkdir(checkout, { recursive: true });
+		await writeFile(
+			join(checkout, 'config.yaml'),
+			"'@harperfast/nextjs':\n  package: '@harperfast/nextjs'\n  prebuilt: true\n"
+		);
+		const options = { cwd: checkout, env: { ...adminAuth(), GITHUB_REPOSITORY: REPO } };
+		// Its own workflow file: shop's trust policies already match the default one's runs, so enable_previews would refuse.
+		const args = ['workflow=.github/workflows/next.yaml', 'write_workflow=true', 'allow_unverified=true'];
+		const refused = await setup('nextshop', args, options);
+		strictEqual(refused.code, 1);
+		match(refused.stderr, /config\.yaml serves a prebuilt Next\.js app .*Pass build=true/s);
+		strictEqual((await policyOf('nextshop')).enabled, false);
+
+		const { code, stdout, stderr } = await setup('nextshop', [...args, 'build=true'], options);
+		strictEqual(code, 1, `expected exit 1 (no gh). stdout=${stdout} stderr=${stderr}`);
+		match(stdout, /Wrote \.github\/workflows\/preview-build\.yaml\.\n[\s\S]*Wrote \.github\/workflows\/next\.yaml\./);
+		match(
+			stderr,
+			/Setup wrote \.github\/workflows\/next\.yaml and \.github\/workflows\/preview-build\.yaml: commit them once/
+		);
+		const workflows = join(checkout, '.github', 'workflows');
+		match(await readFile(join(workflows, 'next.yaml'), 'utf8'), /\n\s+build_workflow: preview-build\.yaml\n/);
+		match(await readFile(join(workflows, 'preview-build.yaml'), 'utf8'), /\n\s+name: preview-app\n/);
+		strictEqual((await policyOf('nextshop')).enabled, true);
+	});
+
 	test('harper preview deploy, as the created user, deploys a preview within the grant', async () => {
 		await sendOperation({
 			operation: 'alter_user',
