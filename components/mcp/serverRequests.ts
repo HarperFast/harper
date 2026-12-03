@@ -134,24 +134,22 @@ export function sendServerRequest(args: {
 	if (full) return Promise.reject(full);
 	let wireParams = params;
 	if (method === 'elicitation/create' || method === 'sampling/createMessage') {
-		if (!gatedFieldsSentAsRead(params)) {
-			// Gate on what the client will receive: JSON drops inherited and non-enumerable fields and applies
-			// `toJSON`, called with the key the SSE frame gives it.
-			try {
-				wireParams = JSON.parse(JSON.stringify({ params })).params;
-			} catch (cause) {
-				return Promise.reject(new Error(`'${method}' params cannot be sent as JSON`, { cause }));
-			}
-			// Again: a `toJSON` may have sent a request of its own.
-			const fullAfterCopy = overCapacity(sessionId);
-			if (fullAfterCopy) return Promise.reject(fullAfterCopy);
+		let undeclared: string | undefined;
+		try {
+			// Under the key the SSE frame gives it, so a `toJSON` sees what it will see when sent.
+			if (!gatedFieldsSentAsRead(params)) wireParams = JSON.parse(JSON.stringify({ params })).params;
+			undeclared = undeclaredRequestShape(method, wireParams, clientCapabilities);
+		} catch (cause) {
+			return Promise.reject(new Error(`'${method}' params cannot be sent as JSON`, { cause }));
 		}
-		const undeclared = undeclaredRequestShape(method, wireParams, clientCapabilities);
 		if (undeclared) {
 			const err: ServerRequestError = new Error(undeclared);
 			err.code = -32602;
 			return Promise.reject(err);
 		}
+		// Params inspection can run tool code (`toJSON`, Proxy traps) that sends a request of its own.
+		const fullNow = overCapacity(sessionId);
+		if (fullNow) return Promise.reject(fullNow);
 	}
 	ensureItcWired();
 	// UUID, not a per-worker counter: in a multi-worker deployment two workers would
@@ -187,10 +185,7 @@ const FORM_ONLY: Readonly<Record<string, unknown>> = Object.freeze({ form: Objec
 const NONE: Readonly<Record<string, unknown>> = Object.freeze({});
 const GATED_PARAM_FIELDS = ['mode', 'tools', 'toolChoice'];
 
-/**
- * Whether JSON will send the fields the gate reads exactly as they read now, so the common object literal needs no
- * copy: a plain object with no `toJSON`, whose gated fields are absent or enumerable data properties.
- */
+/** A plain object with no `toJSON`, whose gated fields are absent or enumerable data properties. */
 function gatedFieldsSentAsRead(params: unknown): boolean {
 	if (params === undefined) return true;
 	if (!params || typeof params !== 'object') return false;
@@ -204,7 +199,7 @@ function gatedFieldsSentAsRead(params: unknown): boolean {
 		}
 		return true;
 	} catch {
-		return false; // a revoked Proxy, say: the copy rejects it
+		return false;
 	}
 }
 

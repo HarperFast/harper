@@ -143,7 +143,7 @@ Harper sends a request only when the client declared what it needs at `initializ
 | `elicitation/create` with `mode: 'url'`                | `elicitation.url`                                             | `-32602`  |
 | `sampling/createMessage` with `tools` or `toolChoice`  | `sampling.tools`                                              | `-32602`  |
 
-A non-empty `elicitation` capability that names neither `form` nor `url` counts as not declared. Harper checks `params` as they will be sent, after JSON serialization, so a field JSON leaves out (an inherited getter, say) does not count, and a `mode` that is not a string gets `-32602`.
+A non-empty `elicitation` capability that names neither `form` nor `url` counts as not declared. Harper reads `mode`, `tools` and `toolChoice` as own fields of a plain object, and otherwise from the JSON that will be sent, so a field JSON leaves out (an inherited getter, say) does not count. A `mode` that is not a string gets `-32602`.
 
 <VersionBadge type="changed" version="v5.5.0" /> The mode and `sampling.tools` checks follow MCP 2025-11-25, which forbids a server to send a mode or tool use the client did not declare. Clients of earlier revisions declare neither, so they get form elicitation and sampling without tools, which is all those revisions define.
 

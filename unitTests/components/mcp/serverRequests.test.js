@@ -233,16 +233,26 @@ describe('mcp/serverRequests', () => {
 		it('rejects, without throwing, params that throw when inspected', async () => {
 			const { proxy, revoke } = Proxy.revocable({}, {});
 			revoke();
-			await assert.rejects(
-				sendServerRequest({
-					sessionId: 's1',
-					method: 'elicitation/create',
-					params: proxy,
-					clientCapabilities: { elicitation: {} },
-					deliver: () => assert.fail('delivered'),
-				}),
-				/cannot be sent as JSON/
+			const throwingGet = new Proxy(
+				{ mode: 'form' },
+				{
+					get() {
+						throw new Error('trap');
+					},
+				}
 			);
+			for (const params of [proxy, throwingGet]) {
+				await assert.rejects(
+					sendServerRequest({
+						sessionId: 's1',
+						method: 'elicitation/create',
+						params,
+						clientCapabilities: { elicitation: {} },
+						deliver: () => assert.fail('delivered'),
+					}),
+					/cannot be sent as JSON/
+				);
+			}
 			assert.equal(_pendingServerRequestCount(), 0);
 		});
 
