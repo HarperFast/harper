@@ -104,7 +104,7 @@ describe('the rejection schedule and its status entry', () => {
 
 	function rejectedConnection() {
 		const connection = new NodeReplicationConnection('wss://peer.example.com:9933', null, 'db', 'peer.example.com');
-		connection.random = () => 0.999999; // the top of the jitter window
+		connection.random = () => 0.999999;
 		let now = START;
 		connection.now = () => now;
 		const delays = [];
@@ -121,7 +121,7 @@ describe('the rejection schedule and its status entry', () => {
 	function rejected(connection, reason = 'Unauthorized') {
 		connection.reconnectScheduled = false;
 		connection.noteAuthRejection(1008, reason);
-		connection.closeRejected = true; // as the close handler does for a policy close
+		connection.closeRejected = true;
 		connection.scheduleReconnect();
 	}
 	function transientClose(connection) {
@@ -187,6 +187,19 @@ describe('the rejection schedule and its status entry', () => {
 		advance(AUTH_RETRY_MAX_MS + 1);
 		rejected(connection);
 		assert.strictEqual(connection.authRejection.count, 1, 'a rejection long after an acceptance is a new episode');
+	});
+
+	it('a session that merely stayed open clears the entry but not the schedule, so a returning rejection stays slow', () => {
+		const { connection, delays, advance } = rejectedConnection();
+		rejected(connection);
+		advance(PERSISTENCE_MS);
+		rejected(connection);
+		rejected(connection);
+		connection.clearAuthRejection('open');
+		assert.strictEqual(componentStatusRegistry.getStatus(KEY).status, COMPONENT_STATUS_LEVELS.HEALTHY);
+		rejected(connection);
+		assert.deepStrictEqual(delays, [500, 30_000, 59_999, 119_999]);
+		assert.strictEqual(componentStatusRegistry.getStatus(KEY).status, COMPONENT_STATUS_LEVELS.ERROR);
 	});
 
 	it('a transient close while a rejection persists keeps the rejection schedule without counting', () => {

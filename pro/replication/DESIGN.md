@@ -348,7 +348,7 @@ outages (idle, or mid-copy) carries its escalated ceiling into the next one. A p
 promotion back to private, or a peer's changed advertisement) is not a failure and also resets it; the
 `privatePaths` probe backoff bounds how often a promotion can happen.
 
-**A rejection that persists 30 s draws from `authBackoff` (harper#1635).** `authRejection` marks a 1008 whose reason `isAuthRejection` lists, or a certificate this node refuses; 1008 alone cannot classify, as it also carries internal faults. Its first 30 s stay transient, as an unregistered peer rejects the same way; past that every retry draws 30 s → 10 min and is reported, until durable progress or a session open 30 s clears it — not `NODE_NAME` or the setup ack, both sent before the `hdb_nodes` watch can refuse.
+**A rejection that persists 30 s draws from `authBackoff` (harper#1635).** `authRejection` marks a 1008 whose reason `isAuthRejection` lists, or a certificate this node refuses; 1008 alone cannot classify, as it also carries internal faults. Its first 30 s stay transient, as an unregistered peer rejects the same way; past that every retry draws 30 s → 10 min and is reported, until durable progress or a session open 60 s clears it — not `NODE_NAME` or the setup ack, both sent before the `hdb_nodes` watch can refuse.
 
 **What is deliberately NOT on this schedule:** the receive/copy watchdogs and their thresholds, and the
 doubling copy-finalize _timeout bound_ alongside them (these _detect_ stalls or bound a wait; this

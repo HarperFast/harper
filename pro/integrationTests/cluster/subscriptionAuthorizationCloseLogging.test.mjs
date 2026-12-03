@@ -116,7 +116,6 @@ suite('subscription authorization close logging', { timeout: 120_000 }, (ctx) =>
 		);
 	});
 
-	// the source answers every subscription request with 1008, and the report lands once that has persisted 30 s
 	test('the rejected subscriber reports the rejection as status and names the reason in cluster_status', async () => {
 		const subscriberLog = await waitForLog(
 			ctx.subscriber,

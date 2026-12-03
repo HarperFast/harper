@@ -5069,7 +5069,7 @@ export async function createWebSocket(
 
 const INITIAL_RETRY_TIME = 500;
 const MAX_RETRY_TIME = 30_000;
-// A rejection that outlasts the transient schedule needs an operator, so it is paced far slower and reported.
+// A rejection that outlasts the transient schedule rarely clears on its own, so it is paced far slower and reported.
 const AUTH_REJECTION_PERSISTENCE_MS = 30_000;
 const AUTH_RETRY_INITIAL_MS = 30_000;
 export const AUTH_RETRY_MAX_MS = 600_000;
@@ -5134,7 +5134,8 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 	authRejection?: AuthRejection;
 	pendingReconnect?: { cancel: () => void };
 	acceptanceTimer?: ReturnType<typeof setTimeout>;
-	acceptanceDelayMs = AUTH_REJECTION_PERSISTENCE_MS;
+	// past the peer's own authorization re-probe budget, which starts after the subscription request
+	acceptanceDelayMs = AUTH_REJECTION_PERSISTENCE_MS + SEND_AUTH_REPROBE_BUDGET_MS;
 	closeRejected = false;
 	clearedRejection?: AuthRejection;
 	now = Date.now;
@@ -5514,37 +5515,40 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 			reported: previous?.reported ?? false,
 		};
 	}
+	peerLabel() {
+		return this.nodeName ?? this.configuredNodeName ?? redactUrlCredentials(this.url);
+	}
 	authStatusKey() {
 		// a database name may contain '.' but never '/'; '@' would read as a thread label in the status collection
-		const peer = this.nodeName ?? this.configuredNodeName ?? this.url;
-		return `replication.connection.${peer.replaceAll('@', '_')}/${this.databaseName}`;
+		return `replication.connection.${this.peerLabel().replaceAll('@', '_')}/${this.databaseName}`;
 	}
 	reportAuthRejection(rejection: AuthRejection, waitMs: number) {
 		rejection.reported = true;
 		const { code, reason, count, since } = rejection;
 		const expires = Math.ceil((waitMs * 2 + AUTH_STATUS_GRACE_MS) / 1000);
 		(logger.status?.({ problem: rejection.key, expires }) ?? harperLogger).error(
-			`Replication to ${this.nodeName ?? this.configuredNodeName ?? this.url} (${this.url}, db: "${this.databaseName}") rejected ${count} time${count === 1 ? '' : 's'} since ${new Date(since).toISOString()}: code ${code}${reason ? ` "${reason}"` : ''}; next attempt in ${Math.round(waitMs / 1000)}s`
+			`Replication to ${this.peerLabel()} (${redactUrlCredentials(this.url)}, db: "${this.databaseName}") rejected ${count} time${count === 1 ? '' : 's'} since ${new Date(since).toISOString()}: code ${code}${reason ? ` "${reason}"` : ''}; next attempt in ${Math.round(waitMs / 1000)}s`
 		);
 	}
-	clearAuthRejection(how: 'accepted' | 'unsubscribed') {
+	// Only durable progress restarts the schedule: a session that merely stayed open can still be refused, and a
+	// rejection that returns then continues at the escalated ceiling.
+	clearAuthRejection(how: 'accepted' | 'open' | 'unsubscribed') {
 		const rejection = this.authRejection;
 		if (!rejection) return;
 		this.authRejection = undefined;
 		this.clearedRejection = { ...rejection, clearedAt: this.now() };
-		this.authBackoff?.reset();
+		if (how !== 'open') this.authBackoff?.reset();
 		if (!rejection.reported) return;
 		const status = logger.status?.({ resolves: rejection.key });
 		if (how === 'unsubscribed') return;
 		(status ?? harperLogger).warn(
-			`Replication to ${this.nodeName ?? this.configuredNodeName ?? this.url} (db: "${this.databaseName}") accepted again after ${rejection.count} rejected attempt${rejection.count === 1 ? '' : 's'}`
+			`Replication to ${this.peerLabel()} (db: "${this.databaseName}") accepted again after ${rejection.count} rejected attempt${rejection.count === 1 ? '' : 's'}`
 		);
 	}
-	// A rejecting peer closes within the handshake, so a session still open this long has been accepted.
 	armAcceptance(socket: ReplicationWebSocket) {
 		clearTimeout(this.acceptanceTimer);
 		this.acceptanceTimer = setTimeout(() => {
-			if (this.socket === socket && socket.readyState === WebSocket.OPEN) this.clearAuthRejection('accepted');
+			if (this.socket === socket && socket.readyState === WebSocket.OPEN) this.clearAuthRejection('open');
 		}, this.acceptanceDelayMs);
 		this.acceptanceTimer.unref?.();
 	}
@@ -5595,7 +5599,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 	onDurableProgress(sequence: number) {
 		if (!(sequence > this.creditedDurableSequence) || !isValidReplicationClock(sequence)) return;
 		this.creditedDurableSequence = sequence;
-		this.clearAuthRejection('accepted');
+		if (this.authRejection) this.clearAuthRejection('accepted');
 		this.reportStuckCopy(this.copyStall.noteDurableProgress());
 		if (this.sendFailed) this.progressWhileSendFailed = true;
 		else this.resetRetryBackoff();
