@@ -185,10 +185,7 @@ const FORM_ONLY: Readonly<Record<string, unknown>> = Object.freeze({ form: Objec
 const NONE: Readonly<Record<string, unknown>> = Object.freeze({});
 const GATED_PARAM_FIELDS = ['mode', 'tools', 'toolChoice'];
 
-/**
- * A plain object with no `toJSON`, whose gated fields are absent or enumerable data properties. A Proxy trap's
- * throw propagates, so params Harper cannot read are refused rather than copied.
- */
+/** A Proxy trap's throw propagates, so params Harper cannot read are refused, not copied. */
 function gatedFieldsSentAsRead(params: unknown): boolean {
 	if (params === undefined) return true;
 	if (!params || typeof params !== 'object') return false;

@@ -256,31 +256,54 @@ describe('mcp/sessionRegistry', () => {
 			}
 		});
 
-		it('any other GET starts a new stream whose ids no earlier stream used', () => {
-			const ids = new Set();
+		it('drops a frame pushed through a superseded record, so a resumed stream never repeats an id', () => {
 			const first = registerSession('r1', 'application', SUPER);
-			const firstSeen = framesOf(first);
+			framesOf(first);
 			pushSessionFrame(first, { event: 'message', data: { method: 'a' } });
+			pushSessionFrame(first, { event: 'message', data: { method: 'b' } });
+			const second = registerSession('r1', 'application', SUPER, `${first.streamId}-1`);
+			const seen = framesOf(second);
+			// A producer that captured the old record before an await pushes through it afterwards.
+			pushSessionFrame(first, { event: 'message', data: { method: 'stale' } });
+			pushSessionFrame(second, { event: 'message', data: { method: 'c' } });
+			assert.deepEqual(
+				second.replayBuffer.map((f) => [f.id, f.data.method]),
+				[
+					[`${first.streamId}-1`, 'a'],
+					[`${first.streamId}-2`, 'b'],
+					[`${first.streamId}-3`, 'c'],
+				]
+			);
+			assert.deepEqual(
+				seen.map((f) => f.data.method),
+				['c']
+			);
+		});
+
+		it('any other GET starts a new stream whose ids no earlier stream used', () => {
+			const ids = [];
+			// Each stream sends one frame while it holds the registry entry.
+			const live = (rec) => {
+				const seen = framesOf(rec);
+				pushSessionFrame(rec, { event: 'message', data: { method: 'x' } });
+				ids.push(seen[0].id);
+				return rec;
+			};
+			const first = live(registerSession('r1', 'application', SUPER));
 			// A superseding GET with no Last-Event-ID, then one naming an unknown stream.
-			const second = registerSession('r1', 'application', SUPER);
-			const third = registerSession('r1', 'application', SUPER, 'aaaaaaaaaaaaaaaa-1');
+			const second = live(registerSession('r1', 'application', SUPER));
+			const third = live(registerSession('r1', 'application', SUPER, 'aaaaaaaaaaaaaaaa-1'));
 			// The stream closes (client disconnect), and a later GET names it: the entry is gone, so it is a new stream.
 			third.queue.emit('close');
 			assert.equal(getRegisteredSession('r1'), undefined);
 			const fourth = registerSession('r1', 'application', SUPER, `${third.streamId}-1`);
+			assert.equal(fourth.nextEventId, 0);
+			assert.deepEqual(fourth.replayBuffer, [], 'no other stream is replayed');
+			live(fourth);
 			const streams = [first, second, third, fourth];
 			assert.equal(new Set(streams.map((r) => r.streamId)).size, 4, 'each GET got its own stream id');
-			for (const rec of [second, third, fourth]) {
-				assert.equal(rec.nextEventId, 0);
-				assert.deepEqual(rec.replayBuffer, [], 'no other stream is replayed');
-			}
-			for (const rec of streams.slice(1)) {
-				const seen = framesOf(rec);
-				pushSessionFrame(rec, { event: 'message', data: { method: 'x' } });
-				ids.add(seen[0].id);
-			}
-			ids.add(firstSeen[0].id);
-			assert.equal(ids.size, 4, 'no event id repeats across the session');
+			for (const rec of [second, third, fourth]) assert.equal(rec.replayBuffer.length, 1, 'only its own frame');
+			assert.equal(new Set(ids).size, 4, 'no event id repeats across the session');
 		});
 	});
 });

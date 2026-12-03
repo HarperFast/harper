@@ -168,7 +168,7 @@ export function createOriginGuardMiddleware(profile: McpProfile, mountPath?: str
 		if (
 			!request.isWebSocket &&
 			MCP_METHODS.has(request.method) &&
-			(mountPath === undefined || request.pathname === mountPath)
+			(mountPath === undefined || decodedPath(request.pathname) === mountPath)
 		) {
 			const refused = mcpOriginRefusal(profile, request.headers.get?.('origin'));
 			if (refused) {
@@ -178,6 +178,16 @@ export function createOriginGuardMiddleware(profile: McpProfile, mountPath?: str
 		}
 		return nextHandler(request);
 	};
+}
+
+/** As Fastify's router matches it: `/%6dcp` routes to `/mcp`. */
+function decodedPath(pathname: string | undefined): string | undefined {
+	if (pathname === undefined || !pathname.includes('%')) return pathname;
+	try {
+		return decodeURIComponent(pathname);
+	} catch {
+		return pathname;
+	}
 }
 
 let warnedNoResourceMetadata = false;

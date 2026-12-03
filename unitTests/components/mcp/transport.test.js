@@ -1357,7 +1357,7 @@ describe('mcp/transport', () => {
 						headers: { 'mcp-session-id': sid, 'mcp-protocol-version': '2025-11-25' },
 					})
 				);
-				await new Promise((resolve) => res.sseIterable.once('close', resolve));
+				await waitFor(() => frames.some((d) => d.id === 71));
 				assert.equal(frames.find((d) => d.id === 71).result.content[0].text, 'accept');
 			});
 

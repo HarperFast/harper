@@ -146,6 +146,8 @@ export function registerSession(
  * frame carries an `id:` and can be replayed on a Last-Event-ID reconnect.
  */
 export function pushSessionFrame(record: RegisteredSession, frame: SseEvent): void {
+	// A producer that captured the record before an await can outlive it; a resumed stream shares its buffer.
+	if (registry.get(record.sessionId) !== record) return;
 	const withId: SseEvent = { ...frame, id: `${record.streamId}-${++record.nextEventId}` };
 	record.replayBuffer.push(withId);
 	if (record.replayBuffer.length > REPLAY_BUFFER_SIZE) record.replayBuffer.shift();
