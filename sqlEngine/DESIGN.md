@@ -5,6 +5,7 @@
 - `assertSupportedKeys` refuses any own property that holds a value and is not in the node's set (`SELECT_KEYS`, `INSERT_KEYS`, `UPDATE_KEYS`, `DELETE_KEYS`, `TABLE_KEYS`, `JOIN_KEYS`, `SORT_KEYS`, `AGGREGATE_KEYS`, `FUNCTION_KEYS`), so a clause the parser adds later falls back instead of being dropped. A set grows only with the IR field that models the property.
 - `isLiteralNode` is by class (`NumValue`, `StringValue`, `LogicValue`, `NullValue`). A `value` property is not evidence of a literal: `ExistsValue`, `JavaScript`, `Json` and `ArrayValue` carry one.
 - An allowed key can still lose meaning, so two are refused by value: an aggregate that keeps more than one argument (`MAX(a, b)` and `MIN(a, b)`, which legacy reads per row, and a registered `PROD(a, b)`, whose extras sit in `args`) and a bare numeric ORDER BY key (legacy reads it as a column position; `(2)` is a constant in both engines).
+- `SELECT … INTO`, `PIVOT` and `UNPIVOT` are a 400 (`EngineRuntimeError`), not a fallback: legacy refuses them too, but it runs the statement's `toString()` text, which omits them, so it would return the plain rows and skip the write.
 - A refused `DISTINCT ON` runs on legacy, which reads its columns, so `getSelectAttributes` records them for the permission check.
 - Not covered: `Column` and `Op` nodes, which are not key-checked, and expression nodes no earlier branch matches, which reach the final `could not normalize expression` throw.
 

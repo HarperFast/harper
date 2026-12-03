@@ -30,10 +30,10 @@ import type {
 	UpdateNode,
 	DeleteNode,
 } from './ast.ts';
-import { EngineUnsupportedError } from '../errors.ts';
+import { EngineRuntimeError, EngineUnsupportedError } from '../errors.ts';
 import { functionRegistry } from '../functions/registry.ts';
 import { assertLikeEscape, tokenizeLike } from '../expressions/like.ts';
-import { LogicValue, NullValue, NumValue, StringValue } from '../../sqlTranslator/parser/ast.ts';
+import { Expression, LogicValue, NullValue, NumValue, StringValue } from '../../sqlTranslator/parser/ast.ts';
 
 interface AlaSqlNode {
 	[key: string]: unknown;
@@ -163,6 +163,10 @@ function normalizeDelete(stmt: AlaSqlNode): DeleteNode {
 }
 
 function normalizeSelect(stmt: AlaSqlNode): SelectNode {
+	// Legacy refuses these too, but it runs the statement's text, which `Select.toString()` writes without them: a
+	// fallback would return the plain rows and skip the write (INTO) or the reshaping.
+	if (stmt.into) throw new EngineRuntimeError('SELECT INTO is not supported');
+	if (stmt.pivot || stmt.unpivot) throw new EngineRuntimeError('PIVOT and UNPIVOT are not supported');
 	assertSupportedKeys(stmt, SELECT_KEYS, 'SELECT');
 	if (!Array.isArray(stmt.from) || stmt.from.length === 0) {
 		throw new EngineUnsupportedError('SELECT requires a FROM clause', stmt);
@@ -230,9 +234,10 @@ function normalizeSelect(stmt: AlaSqlNode): SelectNode {
 	};
 }
 
+// SELECT wraps its predicate in an Expression; UPDATE and DELETE store it bare, and a bare `CAST(...)` also has an
+// `expression`, which is the operand, not the predicate.
 function extractWhere(where: AlaSqlNode): AlaSqlNode {
-	if (where.expression != null) return where.expression as AlaSqlNode;
-	return where;
+	return where instanceof Expression && where.expression != null ? (where.expression as AlaSqlNode) : where;
 }
 
 function normalizeTableRef(node: AlaSqlNode): TableRefNode {
@@ -520,11 +525,7 @@ function normalizeExpr(node: AlaSqlNode | null | undefined): ExprNode {
 					right = right.right as AlaSqlNode | undefined;
 					negated = !negated;
 				}
-				const isEmpty = right != null && Object.keys(right).length === 0;
-				if (isEmpty) {
-					return { kind: 'isNull', expr: normalizeExpr(node.left as AlaSqlNode), negated };
-				}
-				if (right instanceof NullValue) {
+				if (right instanceof NullValue || (right != null && Object.keys(right).length === 0)) {
 					return { kind: 'isNull', expr: normalizeExpr(node.left as AlaSqlNode), negated };
 				}
 				throw new EngineUnsupportedError(`IS expression with non-null right side is not supported`, node);

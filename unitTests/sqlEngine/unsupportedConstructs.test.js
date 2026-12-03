@@ -4,7 +4,7 @@ const assert = require('node:assert');
 
 const { setupTestDBPath } = require('../testUtils');
 const { parse: parseSql } = require('#src/sqlTranslator/parser/parser');
-const { table } = require('#src/resources/databases');
+const { table, databases } = require('#src/resources/databases');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { evaluateSQL } = require('#src/sqlTranslator/index');
 const { runWithOperationAuthorizationBypass } = require('#src/server/serverHelpers/operationAuthorizationState');
@@ -42,9 +42,8 @@ describe('sqlEngine normalizer refuses constructs it does not model', () => {
 		['select', 'SELECT MATRIX id FROM dev.t', 'modifier'],
 		['select', 'SELECT INDEX id FROM dev.t', 'modifier'],
 		['select', 'SELECT RECORDSET id FROM dev.t', 'modifier'],
-		['select', 'SELECT id INTO dev.x FROM dev.t', 'into'],
-		['select', 'SELECT * FROM dev.t PIVOT (SUM(a) FOR b IN (1, 2))', 'pivot'],
-		['select', 'SELECT * FROM dev.t UNPIVOT (a FOR b IN (c, d))', 'unpivot'],
+		['delete', 'DELETE FROM dev.t WHERE CAST(flag AS INT)', 'could not normalize'],
+		['update', 'UPDATE dev.t SET a = 1 WHERE CAST(flag AS INT)', 'could not normalize'],
 		['select', 'EXPLAIN SELECT id FROM dev.t', 'explain'],
 		['select', 'SELECT id FROM dev.t ORDER BY a COLLATE NOCASE', 'nocase'],
 		['select', 'SELECT id FROM dev.t ORDER BY a COLLATE NOCASE DESC', 'nocase'],
@@ -136,6 +135,22 @@ describe('sqlEngine normalizer refuses constructs it does not model', () => {
 			(error) => error.statusCode === 400 && !(error instanceof EngineUnsupportedError)
 		);
 	});
+
+	// Legacy runs the statement's text, which is written without these clauses, so a fallback would answer with the
+	// plain rows and skip the write or the reshaping.
+	for (const sql of [
+		'SELECT id INTO dev.x FROM dev.t',
+		'SELECT * FROM dev.t PIVOT (SUM(a) FOR b IN (1, 2))',
+		'SELECT * FROM dev.t UNPIVOT (a FOR b IN (c, d))',
+	]) {
+		it(`answers ${sql} with a 400 instead of a fallback`, () => {
+			assert.throws(
+				() => normalize('select', sql),
+				(error) =>
+					error.statusCode === 400 && !(error instanceof EngineUnsupportedError) && /not supported/.test(error.message)
+			);
+		});
+	}
 });
 
 describe('sqlEngine auto falls back to legacy for constructs v2 does not model', function () {
@@ -349,6 +364,23 @@ describe('sqlEngine auto falls back to legacy for constructs v2 does not model',
 			});
 		}
 	});
+
+	for (const text of [
+		`SELECT id INTO test.SqlUnsupportedSink FROM ${TABLE} WHERE ${INDEXED}`,
+		`SELECT * FROM ${TABLE} PIVOT (SUM(n) FOR grp IN ('g1', 'g2')) WHERE ${INDEXED}`,
+		`SELECT * FROM ${TABLE} UNPIVOT (v FOR k IN (n)) WHERE ${INDEXED}`,
+	]) {
+		it(`${text} is a 400 in auto as in new, and writes nothing`, async () => {
+			const auto = await outcome('auto', text);
+			assert.ok(auto.error?.includes('not supported'), JSON.stringify(auto).slice(0, 200));
+			assert.deepStrictEqual(auto, await outcome('new', text));
+			assert.deepStrictEqual(
+				await stored(),
+				SEED.map(({ id, tag }) => ({ id, tag }))
+			);
+			assert.strictEqual(databases.test?.SqlUnsupportedSink, undefined);
+		});
+	}
 
 	it('a malformed LIKE is a 400 in auto as in new, not a fallback', async () => {
 		const text = `SELECT id FROM ${TABLE} WHERE ${INDEXED} AND name LIKE 'a!' ESCAPE '!'`;
