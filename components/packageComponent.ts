@@ -220,7 +220,8 @@ export function streamPackagedDirectory(
 	// Resolving the skipped links up front — rather than stat-ing candidates
 	// synchronously from tar-fs's `ignore` callback — keeps the pack walk free of blocking
 	// I/O. That matters here because this also runs server-side, inline on the shared event
-	// loop, via the package_component operation.
+	// loop, via the package_component operation; only `isDirectory`, under the CLI-only
+	// skip_local_env, stats there.
 	const scan = knownScan ? Promise.resolve(knownScan) : scanPackageDirectory(directory, options);
 	scan
 		.then(({ danglingSymlinks, installLinks, localEnvFiles }) => {
