@@ -27,7 +27,8 @@ import os from 'node:os';
 import fs from 'fs-extra';
 import { randomInt } from 'node:crypto';
 import { setTimeout } from 'node:timers/promises';
-import { startHarper, teardownHarper } from '@harperfast/integration-testing';
+import request from 'supertest';
+import { startHarper, killHarper, teardownHarper } from '@harperfast/integration-testing';
 import { createApiClient } from './utils/client.mjs';
 import { restartHttpWorkers } from './utils/lifecycle.mjs';
 import { installAppComponent } from './utils/components.mjs';
@@ -691,6 +692,86 @@ suite('Brotli Blob Content-Encoding pass-through', { skip: skipSuite }, (ctx) =>
 			r.headers['content-encoding'],
 			'br',
 			`expected Content-Encoding: br on cached blob, got: ${JSON.stringify(r.headers)}`
+		);
+	});
+});
+
+const PADDED_RECOVERY_SCHEMA =
+	'type PaddedBlob @table(database: "paddedblob") @export {\n' +
+	'\tid: ID @primaryKey\n' +
+	'\tpayload: Blob!\n' +
+	'}\n';
+
+const PADDED_RECOVERY_RESOURCES =
+	'const { PaddedBlob } = databases.paddedblob;\n' +
+	'export class paddedblob extends PaddedBlob {\n' +
+	'\tasync get() {\n' +
+	"\t\treturn { status: 200, headers: { 'Content-Type': 'application/octet-stream' }, body: this.payload };\n" +
+	'\t}\n' +
+	'\tasync put(content) {\n' +
+	'\t\tconst blob = await createBlob(Buffer.from(content.body));\n' +
+	'\t\treturn super.put({ id: this.getId(), payload: blob });\n' +
+	'\t}\n' +
+	'}\n';
+
+suite('Blob file-id recovery across restart', { skip: skipSuite }, (ctx) => {
+	let client;
+	let blobRoot;
+
+	before(async () => {
+		await startHarper(ctx, { config: {}, env: {} });
+		client = createApiClient(ctx.harper);
+
+		await installAppComponent(client, {
+			project: 'paddedblob',
+			files: { 'schema.graphql': PADDED_RECOVERY_SCHEMA, 'resources.js': PADDED_RECOVERY_RESOURCES },
+			probePath: '/openapi',
+			restartTimeoutMs: 120000,
+		});
+
+		const configResp = await client.req().send({ operation: 'get_configuration' }).expect(200);
+		blobRoot = path.join(configResp.body.rootPath, 'blobs', 'paddedblob');
+	});
+
+	after(async () => {
+		await teardownHarper(ctx);
+	});
+
+	test('writing a blob after restart does not overwrite an existing file in a zero-padded directory', async () => {
+		const preBody = 'pre-restart-blob-payload-'.repeat(1000);
+		await request(client.restURL).put('/paddedblob/pre').set(client.headers).send({ body: preBody }).expect(204);
+
+		await killHarper(ctx);
+
+		const sentinel1000001 = Buffer.from('existing-blob-at-0x1000001');
+		const sentinel1000abc = Buffer.from('existing-blob-at-0x1000abc');
+		const file1000001 = path.join(blobRoot, '1', '000', '001');
+		const file1000abc = path.join(blobRoot, '1', '000', 'abc');
+		await fs.ensureDir(path.dirname(file1000001));
+		await fs.writeFile(file1000001, sentinel1000001);
+		await fs.writeFile(file1000abc, sentinel1000abc);
+
+		await startHarper(ctx, { config: {}, env: {} });
+		client = createApiClient(ctx.harper);
+
+		const postBody = 'post-restart-blob-payload-'.repeat(1000);
+		await request(client.restURL).put('/paddedblob/post').set(client.headers).send({ body: postBody }).expect(204);
+
+		const getResp = await client.reqRest('/paddedblob/post').set('Accept', 'application/octet-stream').expect(200);
+		assert.equal(getResp.body.toString('utf8'), postBody);
+		assert.deepEqual(
+			await fs.readFile(file1000001),
+			sentinel1000001,
+			'existing blob file 1/000/001 must not be overwritten after restart'
+		);
+		assert.deepEqual(
+			await fs.readFile(file1000abc),
+			sentinel1000abc,
+			'existing blob file 1/000/abc must not be overwritten after restart'
+		);
+		assert.ok(
+			await fs.pathExists(path.join(blobRoot, '1', '000', 'abd')),
+			'new blob after restart must be allocated at 1/000/abd (0x1000abd)'
 		);
 	});
 });

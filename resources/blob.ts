@@ -45,7 +45,7 @@ import {
 	writeFile,
 	type FSWatcher,
 } from 'node:fs';
-import type { ReadStream, StatsFs } from 'node:fs';
+import type { Dirent, ReadStream, StatsFs } from 'node:fs';
 import { createDeflate, createInflate, inflate } from 'node:zlib';
 import { Readable, Transform, pipeline } from 'node:stream';
 import _typestrip_fs_extra from 'fs-extra';
@@ -2904,6 +2904,81 @@ function generateFilePath(storageInfo: StorageInfo) {
 	if (!existsSync(fileDir)) ensureDirSync(fileDir);
 	storageInfo.filePath = filePath;
 }
+const HEX_DIR_RE = /^[0-9a-f]{1,3}$/i;
+const HEX_FILE_RE = /^[0-9a-f]+$/i;
+
+function isDirectoryEntry(dirPath: string, entry: Dirent): boolean {
+	if (entry.isDirectory()) return true;
+	if (!entry.isSymbolicLink()) return false;
+	try {
+		return statSync(join(dirPath, entry.name)).isDirectory();
+	} catch {
+		return false;
+	}
+}
+
+function findHighestBlobFileIdAtDepth(dirPath: string, depth: number, prefixId: number): number {
+	const baseId = prefixId * 0x1000;
+	let entries: Dirent[];
+	try {
+		entries = readdirSync(dirPath, { withFileTypes: true });
+	} catch (error) {
+		if ((error as { code?: string })?.code === 'ENOENT') {
+			return depth === 2 ? baseId : baseId * (depth === 0 ? 0x1000000 : 0x1000);
+		}
+		throw error;
+	}
+	if (depth === 2) {
+		let highest = 0;
+		for (const entry of entries) {
+			if (isDirectoryEntry(dirPath, entry)) continue;
+			const name = entry.name;
+			if (!HEX_FILE_RE.test(name)) continue;
+			const n =
+				name.length > 3
+					? parseInt(name.slice(-3), 16) + parseInt(name.slice(0, -3), 16) * 0x1000000000
+					: parseInt(name, 16);
+			if (Number.isSafeInteger(baseId + n) && n > highest) {
+				highest = n;
+			}
+		}
+		return baseId + highest;
+	}
+	let highest = -1;
+	let highestEntries: string[] = [];
+	for (const entry of entries) {
+		const name = entry.name;
+		if (!HEX_DIR_RE.test(name) || !isDirectoryEntry(dirPath, entry)) continue;
+		const n = parseInt(name, 16);
+		if (n > highest) {
+			highest = n;
+			highestEntries = [name];
+		} else if (n === highest) {
+			highestEntries.push(name);
+		}
+	}
+	if (highest === -1) {
+		return depth === 0 ? 0 : baseId * 0x1000;
+	}
+	// Descend using the actual directory name rather than highest.toString(16): getFilePath zero-pads
+	// fixed-width slices (e.g. 000..0ff), so re-formatting drops leading zeros and misses the directory.
+	let bestId = 0;
+	for (const name of highestEntries) {
+		const candidate = findHighestBlobFileIdAtDepth(join(dirPath, name), depth + 1, baseId + highest);
+		if (candidate > bestId) bestId = candidate;
+	}
+	return bestId;
+}
+
+export function findHighestBlobFileId(blobStoragePaths: Iterable<string>): number {
+	let highestId = 0;
+	for (const rootPath of blobStoragePaths) {
+		const id = findHighestBlobFileIdAtDepth(rootPath, 0, 0);
+		if (id > highestId) highestId = id;
+	}
+	return highestId;
+}
+
 const idIncrementers = new Map<RootDatabase, BigInt64Array>();
 function getNextFileId(): number {
 	// all threads will use a shared buffer to atomically increment the id
@@ -2912,6 +2987,7 @@ function getNextFileId(): number {
 	let idIncrementer = idIncrementers.get(currentStore);
 	if (!idIncrementer) {
 		// get the last id by checking the highest id in all the blob storage paths
+<<<<<<< HEAD
 		let highestId = 0;
 		const blobStoragePaths = getRootBlobPathsForDB(currentStore);
 		for (let path of blobStoragePaths) {
@@ -2938,6 +3014,12 @@ function getNextFileId(): number {
 			}
 			highestId = Math.max(highestId, id);
 		}
+=======
+		const highestId = Math.max(
+			findHighestBlobFileId(getRootBlobPathsForDB(currentStore)),
+			readBlobFileIdFloor((currentStore as any).auditStore)
+		);
+>>>>>>> 31d214bd4 (Follow actual directory names and skip non-hex entries in blob file-id recovery)
 		idIncrementer = new BigInt64Array([BigInt(highestId) + 1n]);
 		// now get the selected incrementer buffer, this is the shared buffer was first registered and that all threads will use
 		idIncrementer = new BigInt64Array(currentStore.getUserSharedBuffer('blob-file-id', idIncrementer.buffer));
