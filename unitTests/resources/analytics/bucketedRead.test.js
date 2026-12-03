@@ -8,8 +8,8 @@ const { stableNodeId } = require('#src/resources/analytics/hostnames');
 const { getOp, get } = require('#src/resources/analytics/read');
 
 const HOUR = 3600000;
-// inside aggregate retention, so a cleanup tick cannot remove the seeded rows mid-test
 const DAY = 24 * HOUR;
+// inside aggregate retention, so a cleanup tick cannot remove the seeded rows mid-test
 const BASE = Math.floor((Date.now() - 30 * DAY) / DAY) * DAY;
 const SIZE = 'bucketed-read-size';
 const DURATION = 'bucketed-read-duration';
