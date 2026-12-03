@@ -210,7 +210,8 @@ describe('MQTT durable resume from a position in each transaction log (benchmark
 		if (typeof T.auditStore.getRange({ start: 1 }).logPositions !== 'function') this.skip();
 		for (let index = 0; index < ENTRIES; index++) await T.put(`r${index % 1000}`, { value: index });
 		const read = (trackPositions) => {
-			const range = T.auditStore.getRange({ start: 1, trackPositions });
+			// from the log's first entry with no key bound, as the broadcast reads: only such a read has positions
+			const range = T.auditStore.getRange({ start: 0, trackPositions });
 			const startedAt = performance.now();
 			let count = 0;
 			let checksum = 0;
