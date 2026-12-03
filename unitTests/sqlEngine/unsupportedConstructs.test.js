@@ -234,6 +234,7 @@ describe('sqlEngine auto falls back to legacy for constructs v2 does not model',
 		`SELECT id FROM ${TABLE} WHERE id = 1 AND \`\`true\`\``,
 	];
 	const LEGACY_FAILS = [
+		`SELECT id FROM ${TABLE} WHERE ${INDEXED} AND \`\`n > 15\`\``,
 		`SELECT id FROM ${TABLE} WHERE id = 1 AND EXISTS (SELECT id FROM ${TABLE} WHERE n > 1000)`,
 		`SELECT id FROM ${TABLE} WHERE id = 1 AND NOT EXISTS (SELECT id FROM ${TABLE} WHERE n = 20)`,
 		`SELECT id FROM ${TABLE} WHERE id IN (SELECT id FROM ${TABLE} WHERE n > 20) ORDER BY id`,
