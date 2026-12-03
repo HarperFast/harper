@@ -1,9 +1,9 @@
 'use strict';
 
 const assert = require('node:assert');
-const alasql = require('alasql');
 
 const { setupTestDBPath } = require('../testUtils');
+const { parse: parseSql } = require('#src/sqlTranslator/parser/parser');
 const { table } = require('#src/resources/databases');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { evaluateSQL } = require('#src/sqlTranslator/index');
@@ -15,7 +15,7 @@ const { registerAggregateFunctions } = require('#src/sqlEngine/functions/aggrega
 const { EngineUnsupportedError } = require('#src/sqlEngine/errors');
 const { transaction } = require('#src/resources/transaction');
 
-const normalize = (variant, sql) => normalizeStatement(alasql.parse(sql).statements[0], variant);
+const normalize = (variant, sql) => normalizeStatement(parseSql(sql).statements[0], variant);
 
 describe('sqlEngine normalizer refuses constructs it does not model', () => {
 	before(() => {

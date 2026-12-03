@@ -113,7 +113,7 @@ describe('SQL column attribution for attribute permissions', () => {
 					},
 				},
 			});
-			const check = (sql, user) => verifyPermsAST(alasql.parse(sql).statements[0], user, 'select');
+			const check = (sql, user) => verifyPermsAST(parseSql(sql).statements[0], user, 'select');
 			const distinctOnSsn = 'SELECT DISTINCT ON (ssn) label FROM data.L';
 			const priorSchema = global.hdb_schema;
 			global.hdb_schema = {

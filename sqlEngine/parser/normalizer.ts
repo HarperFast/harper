@@ -33,14 +33,11 @@ import type {
 import { EngineUnsupportedError } from '../errors.ts';
 import { functionRegistry } from '../functions/registry.ts';
 import { assertLikeEscape, tokenizeLike } from '../expressions/like.ts';
-import { alasql } from './parse.ts';
+import { LogicValue, NullValue, NumValue, StringValue } from '../../sqlTranslator/parser/ast.ts';
 
 interface AlaSqlNode {
 	[key: string]: unknown;
 }
-
-type AlaSqlClass = new (...args: never[]) => object;
-const { NumValue, StringValue, LogicValue, NullValue } = (alasql as unknown as { yy: Record<string, AlaSqlClass> }).yy;
 
 const SELECT_KEYS: ReadonlySet<string> = new Set([
 	'columns',
