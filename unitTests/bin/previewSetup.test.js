@@ -796,6 +796,37 @@ describe('harper preview setup (harper#3609)', () => {
 			assert.doesNotMatch(text, /can deploy previews|Commit \.github|until a credential is set up/);
 		});
 
+		it('ends with the credential reminder when the credential prompt is declined', async () => {
+			await fakeGh({ repositoryAnswer: { ...publicRepository(), private: true, visibility: 'private' } });
+			setInteractive(true);
+			const savedConfirm = prompts.confirm;
+			prompts.confirm = async () => false;
+			try {
+				await setup();
+			} finally {
+				prompts.confirm = savedConfirm;
+			}
+			assert.match(
+				printed(),
+				/has the cluster fetch each PR's commit with no credential, which it cannot do\. Remove .*credential=true, or build=true for a starter that deploys a build\.$/
+			);
+			assert.doesNotMatch(printed(), /can deploy previews/);
+		});
+
+		it('names no file to remove when the starter it meant to write was not written', async () => {
+			await fakeGh({ repositoryAnswer: { ...publicRepository(), private: true, visibility: 'private' } });
+			const stub = cliOperationsModule.cliOperations;
+			cliOperationsModule.cliOperations = async (request, ...rest) => {
+				if (request.operation === 'enable_previews') await writeCheckoutWorkflow('someone else wrote this\n');
+				return stub(request, ...rest);
+			};
+			await assert.rejects(setup(), (error) => {
+				assert.match(error.message, /preview\.yaml appeared while setup ran, so setup did not write it/);
+				assert.doesNotMatch(error.message, /Remove \.github/);
+				return true;
+			});
+		});
+
 		it('repeats the policy step in the error when a later step fails too', async () => {
 			await writeCheckoutWorkflow(dispatchWorkflow());
 			await fakeGh({ contents: dispatchWorkflow(), variableCreate: 'echo "gh: HTTP 403" >&2; exit 1' });

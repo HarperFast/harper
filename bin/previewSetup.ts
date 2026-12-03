@@ -139,9 +139,8 @@ const SETUP_NODE_ACTION = 'actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94
 const UPLOAD_ARTIFACT_ACTION = 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2';
 
 /**
- * The unprivileged half of the build starter: `pull_request` runs the PR's own copy of it with a read-only token and
- * no secrets, so it holds nothing a PR could misuse. It builds the head commit, which is what deploy-action looks the
- * run up by, and uploads the app without what the cluster installs or rebuilds itself.
+ * `pull_request` runs the PR's own copy of this with a read-only token and no secrets, so it holds nothing a PR could
+ * misuse. It checks out the head commit because deploy-action finds the run by it.
  */
 export function starterBuildWorkflow({ branch, nvmrc }: { branch: string; nvmrc: boolean }): string {
 	return [
@@ -186,7 +185,6 @@ export function starterBuildWorkflow({ branch, nvmrc }: { branch: string; nvmrc:
 	].join('\n');
 }
 
-/** The application's config file, in the order the component loader prefers them. */
 const APP_CONFIG_FILES = ['harper-config.yaml', 'harperdb-config.yaml', 'config.yaml'];
 
 /** A Next.js app the plugin serves from a `.next` built beforehand, which a deploy by reference does not have. */
@@ -423,7 +421,10 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 		writeWorkflow && checkout ? (build ? buildStarter : credential ? credentialStarter : referenceStarter) : undefined;
 	const inEffect = starter ?? checkout?.content;
 	const credentialReminder =
-		asksForCredential && !interactive && inEffect !== undefined && normalized(inEffect) === normalized(referenceStarter)
+		repository.private === true &&
+		args.credential !== false &&
+		inEffect !== undefined &&
+		normalized(inEffect) === normalized(referenceStarter)
 			? `${repository.fullName} is private, and ${workflow} has the cluster fetch each PR's commit with no credential, ` +
 				`which it cannot do. Remove ${workflow} and run setup again with write_workflow=true and credential=true, or ` +
 				'build=true for a starter that deploys a build.'
@@ -597,9 +598,10 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 			: wroteStarter
 				? `Commit ${starterFiles} once an Actions event policy allows pull_request_target for ${deploysBuild ? workflow : 'it'}, as above: GitHub blocks its runs until then.`
 				: `Previews start once an Actions event policy allows pull_request_target for ${workflow}, as above: GitHub blocks its runs until then.`;
+	const credentialStep = wroteStarter || !starter ? credentialReminder : undefined;
 	if (unfinished.length > 0) {
-		if (credentialReminder) {
-			unfinished.push(credentialReminder);
+		if (credentialStep) {
+			unfinished.push(credentialStep);
 		} else if (wroteStarter) {
 			unfinished.push(
 				`Setup wrote ${starterFiles}: commit ${deploysBuild ? 'them' : 'it'} once the steps above are done${policyPending && !actionsPolicy.afterCommit ? `, and an Actions event policy allows pull_request_target for ${deploysBuild ? workflow : 'it'}` : ''}.`
@@ -609,7 +611,7 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 		}
 		throw usageError(unfinished.join('\n'));
 	}
-	const reminder = credentialReminder ?? policyReminder;
+	const reminder = credentialStep ?? policyReminder;
 	if (reminder) {
 		console.log(chalk.yellow(`  ${reminder}`));
 		return;

@@ -359,7 +359,7 @@ function verifiedEvents(
 /**
  * Runs before anything changes. `pending` is whether the workflow still needs a policy that is not in place, so a
  * starter written in this run should wait for one; `afterCommit`, that setup can create it only once the starter is
- * committed in place of another copy; `visibilityUnknown`, that one is needed only if the repository is public.
+ * committed in place of another copy.
  */
 export async function prepareActionsPolicy(
 	setup: ActionsPolicySetup

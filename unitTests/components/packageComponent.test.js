@@ -551,6 +551,12 @@ describe('streamPackagedDirectory round-trip', () => {
 			const withLocalEnv = await scanPackageDirectory(sourceDir, { skip_node_modules: true });
 			assert.strictEqual(scan.totalSize, withLocalEnv.totalSize - 3 * 'LOCAL=1\n'.length - 'SHIPPED=1\n'.length);
 
+			const stale = { danglingSymlinks: [], installLinks: [], localEnvFiles: [] };
+			const late = await archiveEntries(streamPackagedDirectory(sourceDir, options, undefined, stale));
+			assert.ok(!late.has('.env.local'));
+			assert.ok(!late.has('apps/web/.env.local'));
+			assert.ok(late.has('apps/docs/.env.docs.local/schema.graphql'));
+
 			const everything = await archiveEntries(streamPackagedDirectory(sourceDir, { skip_node_modules: true }));
 			assert.ok(everything.has('.env.local'));
 			assert.ok(everything.has('apps/web/.env.local'));

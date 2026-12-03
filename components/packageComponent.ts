@@ -1,5 +1,5 @@
 import { basename, join, relative, sep } from 'node:path';
-import { realpath } from 'node:fs';
+import { lstatSync, realpath, statSync } from 'node:fs';
 import { stat, readdir } from 'node:fs/promises';
 import { Readable, pipeline } from 'node:stream';
 import { promisify } from 'node:util';
@@ -185,6 +185,18 @@ export async function scanPackageDirectory(
 }
 
 /**
+ * Catches a local env file created after the prescan. Blocking is acceptable here: only the CLI's directory deploy sets
+ * skip_local_env, so this never runs on the server's event loop.
+ */
+function isDirectory(path: string, dereference: boolean): boolean {
+	try {
+		return (dereference ? statSync(path) : lstatSync(path)).isDirectory();
+	} catch {
+		return false;
+	}
+}
+
+/**
  * Package a directory into a tar+gzip stream. The returned Readable can be
  * piped directly into an HTTP request body, avoiding the Node.js 2GB Buffer
  * cap that the buffered variant runs into for large components.
@@ -203,6 +215,7 @@ export function streamPackagedDirectory(
 	knownScan?: Pick<PackageDirectoryScan, 'danglingSymlinks' | 'installLinks' | 'localEnvFiles'>
 ): Readable {
 	const dereference = !options.skip_symlinks;
+	const skipLocalEnv = options.skip_local_env === true;
 	const gzip = createGzip();
 	// Resolving the skipped links up front — rather than stat-ing candidates
 	// synchronously from tar-fs's `ignore` callback — keeps the pack walk free of blocking
@@ -214,12 +227,16 @@ export function streamPackagedDirectory(
 			// The consumer may have already aborted (destroying gzip) while the prescan was
 			// still resolving — skip starting a directory walk nothing will read.
 			if (gzip.destroyed) return;
-			const skipped = new Set([...installLinks, ...localEnvFiles]);
+			const skipped = new Set(installLinks);
+			for (const file of localEnvFiles) skipped.add(file);
 			if (dereference) for (const link of danglingSymlinks) skipped.add(link);
 			const placeholders = installLinks.filter((link) => basename(link) === LEGACY_INSTALL_LINK);
 			const packStream = tar.pack(directory, {
 				dereference,
-				ignore: (name: string) => isExcluded(directory, name, options) || skipped.has(relative(directory, name)),
+				ignore: (name: string) =>
+					isExcluded(directory, name, options) ||
+					skipped.has(relative(directory, name)) ||
+					(skipLocalEnv && LOCAL_ENV_FILE.test(basename(name)) && !isDirectory(name, dereference)),
 				// tar-fs can only drop or rewrite walked entries, so the placeholders are added after the walk.
 				finalize: false,
 				finish: (pack) => {
