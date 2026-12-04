@@ -208,7 +208,7 @@ describe('HNSW conditions inside relationship queries and as non-leading filters
 		);
 		await assert.rejects(
 			() => ids(Shelf, behind({ attribute: 'embedding', comparator: 'less_than', value: 0.5 })),
-			/Can not use "less_than" comparator/
+			/A target vector must be provided/
 		);
 		await assert.rejects(() => ids(Shelf, behind(near('embedding', { value: undefined }))), /must have a value/);
 		await assert.rejects(

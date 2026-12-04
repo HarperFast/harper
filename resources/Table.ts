@@ -1233,8 +1233,23 @@ function deferredIterator(
 		},
 	};
 }
-const MAX_SORT_TEXTS = 8;
-type SortEmbedding = { sort: Promise<any>; abort: () => void; conditions: any[] };
+const MAX_SEARCH_TEXTS = 8;
+type SearchEmbedding = { sort: Promise<any>; abort: () => void; conditions: any[] };
+/** A one-shot iterator of conditions is not read here, so text in it reaches the index unembedded, which refuses it. */
+function conditionsHaveText(target: any): boolean {
+	const conditions = target.conditions ?? (Array.isArray(target) ? target : undefined);
+	if (conditions == null || typeof conditions !== 'object') return false;
+	if (Array.isArray(conditions)) return listHasText(conditions);
+	return !conditions[Symbol.iterator] && listHasText([conditions]);
+}
+function listHasText(conditions: any[]): boolean {
+	for (const condition of conditions) {
+		if (condition == null || typeof condition !== 'object') continue;
+		if (condition.text !== undefined) return true;
+		if (Array.isArray(condition.conditions) && listHasText(condition.conditions)) return true;
+	}
+	return false;
+}
 function copySortChain(sort: any): any {
 	const copy = { ...sort };
 	if (sort.next) copy.next = copySortChain(sort.next);
@@ -8916,6 +8931,9 @@ export function makeTable(options): TableResourceClass {
 
 		async delete(target: RequestTargetOrId): Promise<boolean> {
 			if (isSearchTarget(target)) {
+				// an embedded text finds approximate neighbors, which is no way to choose rows to delete
+				if (conditionsHaveText(target))
+					throw new ClientError('A delete can not embed text; give its vector condition a target');
 				let scanTarget = target;
 				if ((target as any).checkPermission && (this.constructor as any).loadAsInstance === false) {
 					// False mode keeps model hooks at request scope. Authorize the destructive operation
@@ -9277,15 +9295,16 @@ export function makeTable(options): TableResourceClass {
 			}
 			if (context) context.lastModified = UNCACHEABLE_TIMESTAMP;
 			const sort = typeof target.sort === 'object' && target.sort;
-			if (sort && (sort.text !== undefined || sort.next)) {
-				const embedding = embedSortTexts(sort, context, target, target.id ?? this.getId());
+			const conditionText = TableResource.embedAttributes.length > 0 && conditionsHaveText(target);
+			if (conditionText || (sort && (sort.text !== undefined || sort.next))) {
+				const embedding = embedSearchTexts(sort, context, target, target.id ?? this.getId(), conditionText);
 				if (embedding) return this.#searchAfterEmbedding(target, embedding, context, rowFilter);
 			}
 			return this.#searchSorted(target, sort, context, txn, rowFilter);
 		}
 
 		/** The search starts only after the model call, through `transaction()`: a model call has no deadline, so no read snapshot is reserved across it. */
-		#searchAfterEmbedding(target: RequestTarget, embedding: SortEmbedding, context: any, rowFilter: any): any {
+		#searchAfterEmbedding(target: RequestTarget, embedding: SearchEmbedding, context: any, rowFilter: any): any {
 			const scope = context ?? {};
 			const search = (sort: any) => {
 				if (context?.signal?.aborted) throw Object.assign(requestAbortedError(), { cause: context.signal.reason });
@@ -10122,7 +10141,7 @@ export function makeTable(options): TableResourceClass {
 					if (!attribute) {
 						if (attribute_name != null && !target.allowConditionsOnDynamicAttributes)
 							throw handleHDBError(new Error(), `${attribute_name} is not a defined attribute`, 404);
-					} else if (leafAttribute && condition.target === undefined) {
+					} else if (leafAttribute && condition.target === undefined && condition.text === undefined) {
 						if (condition[1] === undefined)
 							condition.value = coerceConditionValue(condition.value, condition.comparator, leafAttribute);
 						else condition[1] = coerceConditionValue(condition[1], condition.comparator, leafAttribute);
@@ -14959,43 +14978,90 @@ export function makeTable(options): TableResourceClass {
 		);
 	}
 	/** A leading index's checks run here only when no condition can lead instead (#searchSorted plans the rest). */
-	function embedSortTexts(sort: any, context: any, target: any, id: any): SortEmbedding | undefined {
-		let textsByAttribute: Map<string, { attribute: any; orders: any[] }> | undefined;
+	function embedSearchTexts(
+		sort: any,
+		context: any,
+		target: any,
+		id: any,
+		conditionText: boolean
+	): SearchEmbedding | undefined {
+		// a holder is a sort level or a condition, whose text becomes its target
+		let textsByAttribute: Map<string, { attribute: any; holders: any[] }> | undefined;
 		let texts = 0;
-		for (let order = sort; order; order = order.next) {
-			if (order.text === undefined) continue;
-			if (order !== sort) assertSortAttribute(order.attribute);
+		const addText = (holder: any, kind: string) => {
 			// every text is billed before the row limit applies
-			if (++texts > MAX_SORT_TEXTS) throw new ClientError(`A sort can embed at most ${MAX_SORT_TEXTS} texts`);
-			const name = Array.isArray(order.attribute) ? order.attribute.join('.') : order.attribute;
-			if (typeof order.text !== 'string' || order.text.trim() === '')
-				throw new ClientError(`The sort text for "${name}" must be a non-empty string`);
-			if (order.target !== undefined) throw new ClientError(`A sort on "${name}" can have text or a target, not both`);
-			if (order.model !== undefined)
-				throw new ClientError(`A sort can not set a model; its text is embedded with the @embed model of "${name}"`);
+			if (++texts > MAX_SEARCH_TEXTS) throw new ClientError(`A search can embed at most ${MAX_SEARCH_TEXTS} texts`);
+			const name = Array.isArray(holder.attribute) ? holder.attribute.join('.') : holder.attribute;
+			if (typeof holder.text !== 'string' || holder.text.trim() === '')
+				throw new ClientError(`The ${kind} text for "${name}" must be a non-empty string`);
+			if (holder.target !== undefined)
+				throw new ClientError(`A ${kind} on "${name}" can have text or a target, not both`);
+			if (holder.model !== undefined)
+				throw new ClientError(`A ${kind} can not set a model; its text is embedded with the @embed model of "${name}"`);
 			const attributeName =
-				Array.isArray(order.attribute) && order.attribute.length === 1 ? order.attribute[0] : order.attribute;
+				Array.isArray(holder.attribute) && holder.attribute.length === 1 ? holder.attribute[0] : holder.attribute;
 			const attribute = typeof attributeName === 'string' ? findAttribute(attributes, attributeName) : undefined;
 			if (!attribute?.embed) {
 				if (typeof attributeName === 'string' && !attribute)
 					throw new ClientError(`${name} is not a defined attribute`, 404);
-				throw new ClientError(`A sort with text requires an @embed attribute of this table, and "${name}" is not one`);
+				throw new ClientError(
+					`A ${kind} with text requires an @embed attribute of this table, and "${name}" is not one`
+				);
 			}
 			const customIndex = indices[attribute.name]?.customIndex;
 			if (typeof customIndex?.exactDistance !== 'function')
-				throw new ClientError(`A sort with text requires a vector index, and "${name}" has none`);
-			customIndex.exactDistance({ target: [], distance: order.distance }, null);
+				throw new ClientError(`A ${kind} with text requires a vector index, and "${name}" has none`);
+			customIndex.exactDistance({ target: [], distance: holder.distance }, null);
 			textsByAttribute ??= new Map();
 			let group = textsByAttribute.get(attribute.name);
-			if (!group) textsByAttribute.set(attribute.name, (group = { attribute, orders: [] }));
-			group.orders.push(order);
+			if (!group) textsByAttribute.set(attribute.name, (group = { attribute, holders: [] }));
+			group.holders.push(holder);
+		};
+		for (let order = sort; order; order = order.next) {
+			if (order.text === undefined) continue;
+			if (order !== sort) assertSortAttribute(order.attribute);
+			addText(order, 'sort');
 		}
+		if (!textsByAttribute && !conditionText) return;
+		// read once, so a one-shot iterator gives the preflight and the search the same conditions
+		const conditionList = searchConditions(target);
+		const textConditions = [];
+		const collectConditionTexts = (list: any[], related: boolean) => {
+			for (const condition of list) {
+				if (condition == null || typeof condition !== 'object') continue;
+				if (condition.text !== undefined) {
+					const name = Array.isArray(condition.attribute) ? condition.attribute.join('.') : condition.attribute;
+					// the text is embedded with this table's model, whose vectors a related table does not share
+					if (related)
+						throw new ClientError(
+							`A condition with text requires an @embed attribute of this table, and "${name}" is not one`
+						);
+					const comparator = ALTERNATE_COMPARATOR_NAMES[condition.comparator] ?? condition.comparator;
+					if (comparator !== 'lt' && comparator !== 'le')
+						throw new ClientError(
+							`A condition with text on "${name}" needs an lt or le comparator, with its distance threshold as the value`
+						);
+					if (typeof condition.value !== 'number' || Number.isNaN(condition.value))
+						throw new ClientError(`A condition with text on "${name}" needs a number as its distance threshold`);
+					addText(condition, 'condition');
+					textConditions.push(condition);
+				}
+				if (Array.isArray(condition.conditions))
+					collectConditionTexts(condition.conditions, related || isRelationshipGroup(condition));
+			}
+		};
+		// the caller can change its conditions while the model answers, so the search uses a copy made now
+		const conditions = listHasText(conditionList) ? cloneConditions(conditionList) : conditionList;
+		if (conditions !== conditionList) collectConditionTexts(conditions, false);
 		if (!textsByAttribute) return;
-		// the caller can change its sort objects while the model answers, so the search uses a copy made now
-		const captured = copySortChain(sort);
-		const copies = new Map();
-		for (let order = sort, copy = captured; order; order = order.next, copy = copy.next) copies.set(order, copy);
-		for (const group of textsByAttribute.values()) group.orders = group.orders.map((order) => copies.get(order));
+		// likewise its sort objects
+		const captured = sort && copySortChain(sort);
+		if (sort) {
+			const copies = new Map();
+			for (let order = sort, copy = captured; order; order = order.next, copy = copy.next) copies.set(order, copy);
+			for (const group of textsByAttribute.values())
+				group.holders = group.holders.map((holder) => copies.get(holder) ?? holder);
+		}
 		for (let order = sort; order; order = order.next) {
 			if (order.text !== undefined) continue;
 			if (fullTextFieldNames) assertRecordField(order.attribute);
@@ -15004,71 +15070,81 @@ export function makeTable(options): TableResourceClass {
 				Array.isArray(order.attribute) && order.attribute.length === 1 ? order.attribute[0] : order.attribute;
 			if (typeof attribute === 'string') indices[attribute]?.customIndex?.exactDistance?.(order, null);
 		}
-		// read once, so a one-shot iterator gives the preflight and the search the same conditions
-		const conditionList = searchConditions(target);
 		const prepared = TableResource._prepareQueryConditions(
-			cloneConditions(withIdCondition(conditionList, id)),
+			cloneConditions(withIdCondition(conditions, id)),
 			target.operator,
 			target,
 			context
 		).conditions;
-		if (TableResource.fullTextIndexes.length > 0 && conditionsContainFullText(prepared, TableResource.fullTextIndexes))
-			throw new ClientError('Full-text results can only use descending $score order', 400);
-		const head = sort.attribute;
-		const headName = Array.isArray(head) ? head.join('.') : head;
-		if (head == null && target.operator !== 'or') throw new ClientError('Sort requires an attribute');
-		if (
-			head != null &&
-			target.operator !== 'or' &&
-			!findAttribute(attributes, head) &&
-			!prepared.some((condition) => flattenKey(condition.attribute) === flattenKey(head))
-		)
-			throw new ClientError(`${headName} is not a defined attribute`, 404);
-		// a condition on the sort's own attribute would order the search in its place
-		if (
-			sort.text !== undefined &&
-			target.operator !== 'or' &&
-			prepared.some((condition) => flattenKey(condition.attribute) === flattenKey(head))
-		)
-			throw new ClientError(
-				`A sort with text on "${headName}" can not be combined with a condition on "${headName}"; sort by the condition's target`
-			);
-		const headAttribute = head != null && findAttribute(attributes, head);
-		if (
-			prepared.length === 0 &&
-			!target.allowFullScan &&
-			headAttribute &&
-			!headAttribute.indexed &&
-			!headAttribute.isPrimaryKey
-		)
-			throw new ClientError(`${headName} is not indexed and not combined with any other conditions`, 404);
-		if (prepared.length === 0 && !target.explain) {
-			const leading = Array.isArray(head) && head.length === 1 ? head[0] : head;
-			if (typeof leading === 'string')
-				indices[leading]?.customIndex?.searchDistance?.(
-					sort.descending,
-					sort.distance,
-					sort.maxIndexLagMilliseconds,
-					sort.waitForIndexMilliseconds
+		if (sort) {
+			if (
+				TableResource.fullTextIndexes.length > 0 &&
+				conditionsContainFullText(prepared, TableResource.fullTextIndexes)
+			)
+				throw new ClientError('Full-text results can only use descending $score order', 400);
+			const head = sort.attribute;
+			const headName = Array.isArray(head) ? head.join('.') : head;
+			if (head == null && target.operator !== 'or') throw new ClientError('Sort requires an attribute');
+			if (
+				head != null &&
+				target.operator !== 'or' &&
+				!findAttribute(attributes, head) &&
+				!prepared.some((condition) => flattenKey(condition.attribute) === flattenKey(head))
+			)
+				throw new ClientError(`${headName} is not a defined attribute`, 404);
+			// a condition on the sort's own attribute would order the search in its place
+			if (
+				sort.text !== undefined &&
+				target.operator !== 'or' &&
+				prepared.some((condition) => flattenKey(condition.attribute) === flattenKey(head))
+			)
+				throw new ClientError(
+					`A sort with text on "${headName}" can not be combined with a condition on "${headName}"; sort by the condition's target`
 				);
+			const headAttribute = head != null && findAttribute(attributes, head);
+			if (
+				prepared.length === 0 &&
+				!target.allowFullScan &&
+				headAttribute &&
+				!headAttribute.indexed &&
+				!headAttribute.isPrimaryKey
+			)
+				throw new ClientError(`${headName} is not indexed and not combined with any other conditions`, 404);
+			if (prepared.length === 0 && !target.explain) {
+				const leading = Array.isArray(head) && head.length === 1 ? head[0] : head;
+				if (typeof leading === 'string')
+					indices[leading]?.customIndex?.searchDistance?.(
+						sort.descending,
+						sort.distance,
+						sort.maxIndexLagMilliseconds,
+						sort.waitForIndexMilliseconds
+					);
+			}
 		}
 		const controller = new AbortController();
 		const signal = context?.signal ? AbortSignal.any([controller.signal, context.signal]) : controller.signal;
 		const vectors = new Map<any, number[]>();
 		const embedded = [];
-		for (const [name, { attribute, orders }] of textsByAttribute) {
+		for (const [name, { attribute, holders }] of textsByAttribute) {
 			embedded.push(
 				embedQueryTexts(
-					orders.map((order) => order.text),
+					holders.map((holder) => holder.text),
 					attribute.embed,
 					name,
 					signal
-				).then((embeddings) => orders.forEach((order, index) => vectors.set(order, embeddings[index])))
+				).then((embeddings) => holders.forEach((holder, index) => vectors.set(holder, embeddings[index])))
 			);
 		}
 		return {
 			sort: (context?.signal ? settleOrAbort(Promise.all(embedded), context.signal) : Promise.all(embedded)).then(
-				() => withEmbeddedTargets(captured, vectors),
+				() => {
+					// the search reads this copy of the conditions only after this
+					for (const condition of textConditions) {
+						condition.target = vectors.get(condition);
+						delete condition.text;
+					}
+					return captured ? withEmbeddedTargets(captured, vectors) : sort;
+				},
 				(error) => {
 					controller.abort();
 					if (context?.signal?.aborted && error === context.signal.reason)
@@ -15077,7 +15153,7 @@ export function makeTable(options): TableResourceClass {
 				}
 			),
 			abort: () => controller.abort(),
-			conditions: conditionList,
+			conditions,
 		};
 	}
 

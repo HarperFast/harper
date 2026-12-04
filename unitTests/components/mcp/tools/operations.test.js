@@ -411,6 +411,27 @@ describe('mcp/tools/operations — catalog coverage lint', () => {
 		assert.ok(expandedAllow.length >= 5, `expected DEFAULT_ALLOW to expand to >= 5 ops, got ${expandedAllow.length}`);
 	});
 
+	it('search_by_conditions advertises modern and legacy conditions, groups, vector thresholds and sort', () => {
+		const { conditions, sort } = OPERATION_INPUT_SCHEMAS.search_by_conditions.properties;
+		const condition = conditions.items;
+		assert.equal(condition.required, undefined);
+		for (const key of [
+			'attribute',
+			'comparator',
+			'value',
+			'search_attribute',
+			'search_type',
+			'search_value',
+			'conditions',
+		])
+			assert.ok(condition.properties[key], key);
+		for (const key of ['target', 'text', 'distance', 'ef', 'filterExpansion']) {
+			assert.ok(condition.properties[key], `condition ${key}`);
+			assert.ok(sort.properties[key], `sort ${key}`);
+		}
+		assert.ok(condition.properties.comparator.enum.includes('less_than_equal'));
+	});
+
 	it('every DEFAULT_ALLOW operation has an entry in OPERATION_INPUT_SCHEMAS', () => {
 		const missing = expandedAllow.filter((name) => !(name in OPERATION_INPUT_SCHEMAS));
 		assert.deepEqual(missing, [], `Operations on DEFAULT_ALLOW without an input schema: ${missing.join(', ')}`);

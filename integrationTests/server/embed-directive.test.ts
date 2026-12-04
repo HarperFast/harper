@@ -315,6 +315,48 @@ suite('@embed directive end-to-end with fake Ollama', (ctx: any) => {
 		}
 	});
 
+	test("search_by_conditions filters by a threshold given as text as it does by that text's vector", async () => {
+		const text = 'beta harbor';
+		const target = deterministicVector(`search_query: ${text}`);
+		const nearest = (
+			await client
+				.req()
+				.send({
+					operation: 'search_by_value',
+					database: 'embedtest',
+					table: 'PrefixedEmbedDoc',
+					search_attribute: 'id',
+					search_value: '*',
+					sort: { attribute: 'embedding', target },
+					get_attributes: ['id', '$distance'],
+					limit: 2,
+				})
+				.expect(200)
+		).body;
+		// a cutoff between the nearest two, so the threshold keeps exactly one
+		const value = (nearest[0].$distance + nearest[1].$distance) / 2;
+		const search = (condition: object) =>
+			client
+				.req()
+				.send({
+					operation: 'search_by_conditions',
+					database: 'embedtest',
+					table: 'PrefixedEmbedDoc',
+					conditions: [{ attribute: 'embedding', comparator: 'less_than', value, ...condition }],
+					get_attributes: ['id'],
+				})
+				.expect(200);
+		fake.reset();
+		const byText = (await search({ text })).body;
+		strictEqual(fake.embedCallCount(), 1);
+		deepStrictEqual(fake.lastEmbedInputs()[0], [`search_query: ${text}`]);
+		deepStrictEqual(byText, (await search({ target })).body);
+		deepStrictEqual(
+			byText.map((row: any) => row.id),
+			[nearest[0].id]
+		);
+	});
+
 	test('search_by_value refuses sort text on a sort that also has a target', async () => {
 		fake.reset();
 		const response = await client
@@ -342,7 +384,7 @@ suite('@embed directive end-to-end with fake Ollama', (ctx: any) => {
 		const sort = { attribute: 'embedding', text: 'beta harbor' };
 		const failed = (label: string, status: number, text: string) => {
 			strictEqual(status, 502, `${label}: ${text}`);
-			ok(/sort text embedding for attribute \W+embedding\W/.test(text), `${label}: ${text}`);
+			ok(/search text embedding for attribute \W+embedding\W/.test(text), `${label}: ${text}`);
 			ok(!/sk-test-secret/.test(text), `${label} leaks the backend message: ${text}`);
 		};
 		fake.reset();
@@ -366,6 +408,31 @@ suite('@embed directive end-to-end with fake Ollama', (ctx: any) => {
 			failed(`QUERY ${accept}`, response.status, await response.text());
 		}
 		strictEqual(fake.embedCallCount(), 3);
+	});
+
+	test('a threshold text the model fails to embed is the response status', async () => {
+		const conditions = [{ attribute: 'embedding', comparator: 'less_than', value: 0.5, text: 'beta harbor' }];
+		fake.reset();
+		const operation = await client.req().send({
+			operation: 'search_by_conditions',
+			database: 'embedtest',
+			table: 'FailingQueryEmbedDoc',
+			conditions,
+			get_attributes: ['id'],
+		});
+		strictEqual(operation.status, 502, operation.text);
+		ok(!/sk-test-secret/.test(operation.text), operation.text);
+		JSON.parse(operation.text);
+		const response = await fetch(`${ctx.harper.httpURL}/FailingQueryEmbedDoc/`, {
+			method: 'QUERY',
+			headers: { ...client.headers, 'Content-Type': 'application/json', 'Accept': 'application/json' },
+			body: JSON.stringify({ conditions, select: ['id'] }),
+			signal: AbortSignal.timeout(30_000),
+		});
+		const body = await response.text();
+		strictEqual(response.status, 502, body);
+		ok(!/sk-test-secret/.test(body), body);
+		strictEqual(fake.embedCallCount(), 2);
 	});
 
 	test('happy path: POST → embedder runs → vector stored on record', async () => {

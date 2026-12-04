@@ -606,7 +606,7 @@ describe('Vector search by sort text on an @embed attribute', () => {
 				assert.equal(error.statusCode, 502);
 				assert.equal(error.cause, failure);
 				assert.doesNotMatch(JSON.stringify(error), /sk-live/, 'serializing the error leaves the backend error out');
-				assert.match(error.message, /sort text embedding for attribute "embedding" \[OpenAIBackendError\]/);
+				assert.match(error.message, /search text embedding for attribute "embedding" \[OpenAIBackendError\]/);
 				assert.match(error.message, /backend HTTP 401/);
 				assert.doesNotMatch(error.message, /sk-live|target vector/);
 			});
@@ -665,6 +665,28 @@ describe('Vector search by sort text on an @embed attribute', () => {
 				}),
 				(error) => assert.equal(error.statusCode, 502)
 			);
+		});
+
+		it('fails a search whose threshold condition has text with the model failure, in search_by_conditions and REST', async () => {
+			failure = new Error('backend down');
+			const conditions = [{ attribute: 'embedding', comparator: 'less_than', value: 0.1, text: 'red fruit' }];
+			await rejectsWith(
+				searchByConditions({
+					operation: 'search_by_conditions',
+					database: 'test',
+					table: 'SortTextEmbedDoc',
+					conditions,
+					get_attributes: ['content'],
+				}),
+				(error) => assert.equal(error.statusCode, 502)
+			);
+			const response = await rest([Doc])(
+				'QUERY',
+				'/SortTextEmbedDoc/',
+				{ conditions, select: ['content'] },
+				{ accept: 'application/json' }
+			).catch((error) => error);
+			assert.equal(response.statusCode ?? response.status, 502);
 		});
 
 		it('answers a REST QUERY with the failure as its status, in every streamed format', async () => {
@@ -2128,6 +2150,190 @@ describe('Vector search by sort text on an @embed attribute', () => {
 				});
 			});
 		});
+
+	describe('a threshold condition with text', () => {
+		const near = (text, fields) => ({ attribute: 'embedding', comparator: 'lt', value: 0.1, text, ...fields });
+		const contents = (rows) => rows.map((row) => row.content).sort();
+		const search = (query) => fromAsync(Doc.search({ select: ['content'], ...query }));
+
+		it('filters exactly as the same condition given the embedded vector as target, embedding its text once as a query', async () => {
+			for (const text of Object.keys(QUERY_VECTORS)) {
+				embed.calls.length = 0;
+				const byText = await search({ conditions: [near(text)] });
+				assert.equal(queryCalls().length, 1, text);
+				assert.deepEqual(queryCalls()[0].input, [text]);
+				assert.equal(queryCalls()[0].opts.model, 'doc-model');
+				const byTarget = await search({
+					conditions: [{ attribute: 'embedding', comparator: 'lt', value: 0.1, target: queryVector(text) }],
+				});
+				assert.ok(byText.length > 0 && byText.length < 4, text);
+				assert.deepEqual(contents(byText), contents(byTarget), text);
+			}
+		});
+
+		it('takes one condition object in place of an array', async () => {
+			assert.deepEqual(contents(await search({ conditions: near('orchard fruit') })), ['apple', 'apricot']);
+			assert.equal(queryCalls().length, 1);
+		});
+
+		it('takes the le and less_than spellings', async () => {
+			const expected = contents(await search({ conditions: [near('orchard fruit')] }));
+			assert.deepEqual(expected, ['apple', 'apricot']);
+			for (const comparator of ['le', 'less_than', 'less_than_equal'])
+				assert.deepEqual(
+					contents(await search({ conditions: [near('orchard fruit', { comparator })] })),
+					expected,
+					comparator
+				);
+		});
+
+		it('embeds the texts of one attribute in one model call, wherever they sit', async () => {
+			const conditions = [{ operator: 'or', conditions: [near('orchard fruit'), near('yellow fruit')] }];
+			assert.deepEqual(contents(await search({ conditions })), ['apple', 'apricot', 'banana']);
+			assert.equal(queryCalls().length, 1);
+			assert.deepEqual(queryCalls()[0].input, ['orchard fruit', 'yellow fruit']);
+		});
+
+		it('sits beside an ordinary sort', async () => {
+			const rows = await search({
+				conditions: [near('orchard fruit')],
+				sort: { attribute: 'content', descending: true },
+			});
+			assert.deepEqual(
+				rows.map((row) => row.content),
+				['apricot', 'apple']
+			);
+		});
+
+		it("leaves the caller's condition objects untouched", async () => {
+			const conditions = [{ operator: 'and', conditions: [near('orchard fruit')] }];
+			await search({ conditions });
+			assert.deepEqual(conditions, [{ operator: 'and', conditions: [near('orchard fruit')] }]);
+		});
+
+		it('takes its text through search_by_conditions', async () => {
+			const results = await searchByConditions({
+				operation: 'search_by_conditions',
+				database: 'test',
+				table: 'SortTextEmbedDoc',
+				conditions: [near('orchard fruit', { comparator: 'less_than' })],
+				get_attributes: ['content'],
+			});
+			assert.deepEqual(contents(await fromAsync(results)), ['apple', 'apricot']);
+		});
+
+		it('reads from a snapshot taken after its text is embedded', async () => {
+			// an id no other test deletes: on LMDB, a vector index does not find a key put again after a delete
+			const release = embed.hold();
+			const results = Doc.search({ conditions: [near('orchard fruit')], select: ['id'] });
+			try {
+				await waitFor(() => queryCalls().length === 1);
+				await Doc.put(12, { content: 'pear' });
+			} finally {
+				release();
+			}
+			try {
+				assert.ok((await fromAsync(results)).some((row) => row.id === 12));
+			} finally {
+				await Doc.delete(12);
+			}
+		});
+
+		it('refuses text in conditions given as a one-shot iterator, saying so', async () => {
+			const conditions = (function* () {
+				yield near('red fruit');
+			})();
+			await assert.rejects(
+				async () => fromAsync(Doc.search({ conditions })),
+				(error) => error.statusCode === 400 && /given as an array/.test(error.message)
+			);
+		});
+
+		for (const [label, condition, check] of [
+			['on an attribute without @embed', near('red fruit', { attribute: 'rawVector' }), /requires an @embed attribute/],
+			['on an undefined attribute', near('red fruit', { attribute: 'nope' }), /not a defined attribute/],
+			[
+				'on a path through a relationship',
+				near('red fruit', { attribute: ['related', 'embedding'] }),
+				/requires an @embed attribute/,
+			],
+			[
+				'in a relationship group',
+				{ attribute: 'tag', conditions: [near('red fruit')] },
+				/an @embed attribute of this table/,
+			],
+			['with a target too', near('red fruit', { target: [1, 0, 0] }), /text or a target, not both/],
+			['with a model', near('red fruit', { model: 'other' }), /can not set a model/],
+			['with a blank text', near('  '), /non-empty string/],
+			['with an equals comparator', near('red fruit', { comparator: 'equals' }), /needs an lt or le comparator/],
+			['with no comparator', near('red fruit', { comparator: undefined }), /needs an lt or le comparator/],
+			['with a threshold that is not a number', near('red fruit', { value: '0.1' }), /needs a number/],
+		])
+			it(`refuses a condition with text ${label}, before it calls the model`, () => {
+				assert.throws(
+					() => Doc.search({ conditions: [condition] }),
+					(error) => error.statusCode >= 400 && error.statusCode < 500 && check.test(error.message)
+				);
+				assert.equal(embed.calls.length, 0);
+			});
+
+		it('refuses a delete that would embed a text, before it calls the model or deletes a row', async () => {
+			await assert.rejects(
+				Doc.delete({ conditions: [near('orchard fruit')] }),
+				(error) => error.statusCode === 400 && /A delete can not embed text/.test(error.message)
+			);
+			assert.equal(embed.calls.length, 0);
+			assert.equal((await fromAsync(Doc.search({ select: ['id'] }))).length, 4);
+		});
+
+		it('refuses a model set on a condition through search_by_conditions, before it calls the model', async () => {
+			await assert.rejects(
+				searchByConditions({
+					operation: 'search_by_conditions',
+					database: 'test',
+					table: 'SortTextEmbedDoc',
+					conditions: [near('red fruit', { model: 'other' })],
+					get_attributes: ['content'],
+				}),
+				(error) => error.statusCode === 400 && /can not set a model/.test(error.message)
+			);
+			assert.equal(embed.calls.length, 0);
+		});
+
+		it('passes the preflight beside a full-text condition, whose $score refusal is for a vector sort', function () {
+			if (process.env.HARPER_STORAGE_ENGINE === 'lmdb') this.skip(); // full-text indexes need RocksDB
+			const Article = table({
+				table: 'ThresholdTextFullTextDoc',
+				database: 'test',
+				audit: true,
+				attributes: [
+					{ name: 'id', type: 'ID', isPrimaryKey: true },
+					{ name: 'title', type: 'String' },
+					{
+						name: 'embedding',
+						type: 'Array',
+						embed: { source: 'title', model: 'doc-model' },
+						indexed: { type: 'HNSW', distance: 'cosine' },
+					},
+				],
+				fullTextIndexes: [{ name: 'search', fields: [{ name: 'title', weight: 1 }], analyzer: 'english@2' }],
+			});
+			const results = Article.search({
+				conditions: [{ attribute: 'search', comparator: 'matches', value: 'apple' }, near('orchard fruit')],
+			});
+			assert.equal(queryCalls().length, 1);
+			results.onDone?.();
+		});
+
+		it("refuses a ninth text, counting the sort's with the conditions', before it calls the model", () => {
+			const conditions = [{ operator: 'or', conditions: Array.from({ length: 8 }, () => near('red fruit')) }];
+			assert.throws(
+				() => Doc.search({ conditions, sort: { attribute: 'embedding', text: 'red fruit' } }),
+				(error) => error.statusCode === 400 && /at most 8 texts/.test(error.message)
+			);
+			assert.equal(embed.calls.length, 0);
+		});
+	});
 
 	describe('return shapes', () => {
 		it('a counted page is a Promise, as without text', async () => {

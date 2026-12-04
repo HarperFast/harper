@@ -4,7 +4,7 @@ import { FLOAT32_OPTIONS, pack, unpack } from 'msgpackr';
 import { loggerWithTag } from '../../utility/logging/logger.ts';
 import { ClientError, ServerError, DerivedIndexLagError } from '../../utility/errors/hdbError.ts';
 import type { Id } from '../../resources/ResourceInterface.ts';
-import type { CandidateKeyPlan, CandidateKeySet } from '../search.ts';
+import { ALTERNATE_COMPARATOR_NAMES, type CandidateKeyPlan, type CandidateKeySet } from '../search.ts';
 import {
 	DEFAULT_MAX_INDEX_LAG_MILLISECONDS,
 	MAX_WAIT_FOR_INDEX_MILLISECONDS,
@@ -306,6 +306,18 @@ type Node = {
  * This implementation is based on the paper "Efficient and Robust Approximate Nearest Neighbor Search in High Dimensions"
  * (mostly influenced AI's contributions)
  */
+/** The operations API spells a threshold `less_than`; like every other index, this one resolves the alias at execution. */
+function thresholdComparator(comparator: string): string {
+	return ALTERNATE_COMPARATOR_NAMES[comparator] ?? comparator;
+}
+function missingTarget(text: unknown): ClientError {
+	return new ClientError(
+		text === undefined
+			? 'A target vector must be provided for an HNSW query'
+			: 'A condition with text is embedded only on an @embed attribute, in conditions given as an array'
+	);
+}
+
 export class HierarchicalNavigableSmallWorld {
 	static useObjectStore = true;
 	static numericOptions = new Set([
@@ -1915,12 +1927,14 @@ export class HierarchicalNavigableSmallWorld {
 			filterExpansion,
 			maxIndexLagMilliseconds = DEFAULT_MAX_INDEX_LAG_MILLISECONDS,
 			waitForIndexMilliseconds = 0,
+			text,
 		}: {
 			target: number[];
 			value: number;
 			descending: boolean;
 			distance: string;
 			comparator: string;
+			text?: string;
 			ef?: number;
 			filterExpansion?: number;
 			maxIndexLagMilliseconds?: number;
@@ -1949,6 +1963,8 @@ export class HierarchicalNavigableSmallWorld {
 		const waiting = this.filePrimary && waitForIndexMilliseconds > 0;
 		let limit: number | undefined; // only set for threshold comparators; 0 is a valid threshold (e.g. dotProduct)
 		let limitInclusive = false; // true for `le`, false for `lt`
+		const requested = comparator;
+		comparator = thresholdComparator(comparator);
 		switch (comparator) {
 			case 'le':
 				limitInclusive = true;
@@ -1959,7 +1975,7 @@ export class HierarchicalNavigableSmallWorld {
 			case 'sort':
 				break;
 			default:
-				throw new ClientError(`Can not use "${comparator}" comparator with HNSW`);
+				throw new ClientError(`Can not use "${requested}" comparator with HNSW`);
 		}
 		// For quantized (int8) threshold queries, suppress the distance limit so the full candidate
 		// set is returned; rescoreResults() re-filters on exact full-precision distances post-load.
@@ -1970,7 +1986,7 @@ export class HierarchicalNavigableSmallWorld {
 			maxIndexLagMilliseconds,
 			waitForIndexMilliseconds
 		);
-		if (!target) throw new ClientError('A target vector must be provided for an HNSW query');
+		if (!target) throw missingTarget(text);
 		if (!Array.isArray(target)) throw new ClientError('The target vector must be an array');
 
 		const txnOptions = context.transaction; // should have a nested RocksDB transaction
@@ -2273,8 +2289,9 @@ export class HierarchicalNavigableSmallWorld {
 	): ((recordVector: number[] | Int8Array) => boolean) | undefined {
 		if (comparator === 'sort') return;
 		if (comparator !== 'lt' && comparator !== 'le' && searchCondition.target === undefined) return;
-		if (searchCondition.comparator !== 'lt' && searchCondition.comparator !== 'le')
+		if (comparator !== 'lt' && comparator !== 'le')
 			throw new ClientError(`Can not use "${searchCondition.comparator}" comparator with HNSW`);
+		if (searchCondition.target === undefined) throw missingTarget((searchCondition as any).text);
 		if (value === undefined)
 			throw new ClientError(`Search condition for ${searchCondition.attribute} must have a value`);
 		const fn = this.queryDistance(searchCondition);
@@ -2308,6 +2325,7 @@ export class HierarchicalNavigableSmallWorld {
 		attributeName: string
 	): any[] | null {
 		if (!this.int8 || !searchCondition.target || typeof attributeName !== 'string') return null;
+		comparator = thresholdComparator(comparator);
 		if (comparator === 'sort') {
 			const rescored = loaded.filter((e) => e !== SKIP && e && e.value);
 			for (const e of rescored) {

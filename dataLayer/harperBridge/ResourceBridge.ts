@@ -105,10 +105,12 @@ export class ResourceBridge extends BridgeMethods {
 			throw new ClientError(`Table ${searchObject.table} not found`);
 		}
 
-		searchObject.conditions = searchObject.conditions.map(mapCondition);
+		// a missing list is the validator's 400
+		if (Array.isArray(searchObject.conditions)) searchObject.conditions = searchObject.conditions.map(mapCondition);
 		function mapCondition(condition: Condition) {
+			if (condition == null || typeof condition !== 'object') return condition;
 			if ('conditions' in condition && condition.conditions) {
-				condition.conditions = condition.conditions.map(mapCondition);
+				if (Array.isArray(condition.conditions)) condition.conditions = condition.conditions.map(mapCondition);
 				return condition;
 			} else {
 				const c = condition as DirectCondition;
@@ -127,6 +129,12 @@ export class ResourceBridge extends BridgeMethods {
 					...(c.waitForIndexMilliseconds === undefined
 						? null
 						: { waitForIndexMilliseconds: c.waitForIndexMilliseconds }),
+					...(c.target === undefined ? null : { target: c.target }),
+					...(c.text === undefined ? null : { text: c.text }),
+					...(c.distance === undefined ? null : { distance: c.distance }),
+					...(c.ef === undefined ? null : { ef: c.ef }),
+					...(c.filterExpansion === undefined ? null : { filterExpansion: c.filterExpansion }),
+					...((c as any).model === undefined ? null : { model: (c as any).model }),
 				};
 			}
 		}

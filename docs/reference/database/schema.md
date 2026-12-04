@@ -855,6 +855,18 @@ let results = Document.search({
 
 This form is useful when you want to bound result quality by a similarity cutoff rather than ranking by similarity.
 
+<VersionBadge type="changed" version="v5.5.0" /> The comparator can also be spelled `less_than` or `less_than_equal`, as the operations API spells it; before v5.5.0 the index refused those spellings. The operations API's `search_by_conditions` takes the same condition, with its `target`, `distance`, `ef` and `filterExpansion`:
+
+```json
+{
+	"operation": "search_by_conditions",
+	"database": "data",
+	"table": "Document",
+	"get_attributes": ["title"],
+	"conditions": [{ "attribute": "textEmbeddings", "comparator": "less_than", "value": 0.1, "target": [0.1, 0.2, 0.3] }]
+}
+```
+
 <VersionBadge type="changed" version="v5.4.0" /> A threshold condition can sit beside other conditions and inside [relationship conditions](../resources/resource-api.md#conditions-on-a-to-many-relationship), on a path such as `['product', 'textEmbeddings']` or in `products[...]`. When another condition drives the search, each candidate is checked against its exact distance in the condition's metric, so every returned record is within the threshold. When the threshold drives the search, it is answered by the index and, like a vector sort, returns at most `ef` candidates. Wherever it sits, a threshold condition needs `target` and an `lt` or `le` comparator; any other comparator with `target` is rejected with a 400.
 
 ### Selecting the Distance
@@ -900,11 +912,20 @@ The operations API takes the same `sort` on `search_by_value` and `search_by_con
 }
 ```
 
-- `text` must be a non-empty string, and one search embeds at most 8 texts. A sort with both `text` and `target`, a `model` key, or `text` on an attribute without `@embed` or without a vector index (including one reached through a relationship) is rejected with a 400, before the model is called. So is `text` in the `sort` of a relationship in the `select`; sort those by `target`. The model is always the attribute's own, because vectors from another model do not compare with the stored ones.
+<VersionBadge version="v5.5.0" /> A threshold condition can take `text` in place of `target` the same way, here or in `search_by_conditions`, to keep the records within `value` of the text:
+
+```javascript
+let results = Document.search({
+	select: ['title'],
+	conditions: [{ attribute: 'embedding', comparator: 'lt', value: 0.3, text: 'what is harper?' }],
+});
+```
+
+- `text` must be a non-empty string, and one search embeds at most 8 texts, counting its sort and its conditions together; the texts of one attribute are embedded in one model call. A sort with both `text` and `target`, a `model` key, or `text` on an attribute without `@embed` or without a vector index (including one reached through a relationship) is rejected with a 400, before the model is called. So is `text` in the `sort` of a relationship in the `select`; sort those by `target`. The model is always the attribute's own, because vectors from another model do not compare with the stored ones.
 - A failure to compute the embedding fails the search with a 502, or with a 400 when the text is too long for the model. The error's `cause` holds the model's error for code that calls `search()` directly. REST reads (`GET`, `HEAD`, `QUERY`) and `search_by_conditions` wait for the embedding before they send a status, so this failure, or an error the search raises as it opens, is the response's status rather than a cut-off stream. An error the index raises once the search is open, such as a native index still behind after `waitForIndexMilliseconds`, still ends a streamed response, as it does for a search by `target`. A condition on an undefined attribute or with an invalid operator is refused before the model is called, as is an undefined or unindexed sort head that has nothing else to lead, and so, in a search with no conditions, is what its leading vector index refuses (a `descending` order, a `distance` a `nativePlane` index does not use, or an out-of-range index wait). A failure found only as the search runs, such as an unknown comparator or a condition its index cannot answer, still costs the call, and is the response's status.
 - Every search with `text` calls the model. Read permission on the table is enough to run one. Code that repeats one query can embed it once with [`models.embed(text, { model, inputType: 'query' })`](../models/api.md#embed), using the attribute's `@embed` model, and pass `Array.from(vector)` as `target`.
 - Outside a transaction you opened, the search reads from a snapshot taken after the text is embedded, so a slow model call holds none open. Inside one, it reads in that transaction, like any search. Iterate its results with `for await`, and `await` the plan of an `explain: true` search.
-- A threshold condition (`comparator: 'lt'`) still needs a `target`. A text sort can not be combined with a condition on its own attribute, which would order the search in its place.
+- A condition with `text` needs an `lt` or `le` comparator (or `less_than`, `less_than_equal`) and a number as its `value`, on an `@embed` attribute of the searched table. One inside a relationship's conditions or on a path through a relationship, or with a `target` or a `model`, is rejected with a 400 before the model is called. Give the conditions as an array, or as one condition object: a one-shot iterator is not read before the search, so its text is refused when the search runs. A collection `delete` refuses a condition with `text`, since a vector index finds approximate neighbors. A text sort can not be combined with a condition on its own attribute, which would order the search in its place.
 - A custom embedder set with `setEmbedAttribute` must produce vectors in the same space as the attribute's model, since search embeds the text with that model.
 
 ### Per-Query Search Options

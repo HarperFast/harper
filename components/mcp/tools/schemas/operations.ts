@@ -26,6 +26,33 @@ export const PERMISSIVE_SCHEMA: object = {
 	description: 'Free-form arguments — Harper validates server-side and returns a structured error if invalid.',
 };
 
+const SEARCH_COMPARATORS = [
+	'equals',
+	'contains',
+	'starts_with',
+	'ends_with',
+	'greater_than',
+	'greater_than_equal',
+	'less_than',
+	'less_than_equal',
+	'between',
+	'not_equal',
+];
+const VECTOR_SEARCH_PROPERTIES = {
+	target: { type: 'array', items: { type: 'number' }, description: 'The vector to measure distance from.' },
+	text: {
+		type: 'string',
+		description: "On an @embed attribute, in place of `target`: text embedded with that attribute's model.",
+	},
+	distance: { type: 'string', enum: ['cosine', 'euclidean', 'dotProduct'] },
+	ef: { type: 'integer', minimum: 1, description: 'The search exploration budget.' },
+	filterExpansion: {
+		type: 'number',
+		exclusiveMinimum: 0,
+		description: 'The visit-budget multiplier for a filtered search.',
+	},
+};
+
 /**
  * Map of operation name → input schema. Lookup misses fall back to
  * `PERMISSIVE_SCHEMA`. Keys mirror `OPERATIONS_ENUM` values.
@@ -171,17 +198,31 @@ export const OPERATION_INPUT_SCHEMAS: Record<string, object> = {
 			operator: { type: 'string', enum: ['and', 'or'], description: 'How to combine conditions. Defaults to "and".' },
 			conditions: {
 				type: 'array',
+				description:
+					'Each item is a condition (`attribute`, `comparator`, `value`; legacy: `search_attribute`, `search_type`, `search_value`) or a group (`operator`, `conditions`). On a vector attribute, `less_than` or `less_than_equal` with a `target` keeps the records within `value` of it; on an @embed attribute, `text` in place of `target` is embedded with its model.',
 				items: {
 					type: 'object',
 					properties: {
+						attribute: { type: 'string' },
+						comparator: { type: 'string', enum: SEARCH_COMPARATORS },
+						value: {},
 						search_attribute: { type: 'string' },
-						search_type: {
-							type: 'string',
-							enum: ['equals', 'contains', 'starts_with', 'ends_with', 'greater_than', 'less_than', 'between'],
-						},
+						search_type: { type: 'string', enum: SEARCH_COMPARATORS },
 						search_value: {},
+						...VECTOR_SEARCH_PROPERTIES,
+						operator: { type: 'string', enum: ['and', 'or'] },
+						conditions: { type: 'array', description: 'The conditions of a nested group.' },
 					},
-					required: ['search_attribute', 'search_type', 'search_value'],
+				},
+			},
+			sort: {
+				type: 'object',
+				description:
+					'Orders the results by `attribute`; on a vector attribute, by distance from `target`, or from `text` on an @embed attribute.',
+				properties: {
+					attribute: { type: 'string' },
+					descending: { type: 'boolean' },
+					...VECTOR_SEARCH_PROPERTIES,
 				},
 			},
 			get_attributes: { type: 'array', items: { type: 'string' } },

@@ -247,6 +247,16 @@ interface TypedDirectCondition<Record extends object, Property extends keyof Rec
 	maxIndexLagMilliseconds?: number;
 	/** Wait for coverage of prior committed writes, up to 30,000 ms; 0 (default) does not wait. */
 	waitForIndexMilliseconds?: number;
+	/** With an `lt` or `le` comparator on an HNSW-indexed attribute, the vector whose distance `value` bounds. */
+	target?: number[];
+	/** In place of `target` on an `@embed` attribute: text embedded with that attribute's model. */
+	text?: string;
+	/** On an HNSW-indexed attribute, overrides the index's distance function for this condition. */
+	distance?: 'cosine' | 'euclidean' | 'dotProduct';
+	/** On an HNSW-indexed attribute, overrides the search exploration budget for this condition. */
+	ef?: number;
+	/** On an HNSW-indexed attribute, the visit-budget multiplier for a filtered search. */
+	filterExpansion?: number;
 	/**
 	 * If true, the condition is negated. Phase 1: filter-only — forces a
 	 * full scan unless paired with another indexed condition.

@@ -331,9 +331,9 @@ export async function embedQueryTexts(
 	} catch (err) {
 		signal?.throwIfAborted();
 		const tooLong = isContextWindowExceeded(err);
-		const failure = sanitizedHookError('Query embedder', 'the sort text embedding', attributeName, err, !tooLong);
+		const failure = sanitizedHookError('Query embedder', 'the search text embedding', attributeName, err, !tooLong);
 		const error = tooLong
-			? new ClientError(`The sort text for attribute "${attributeName}" is too long for model "${model}"`, 400)
+			? new ClientError(`The search text for attribute "${attributeName}" is too long for model "${model}"`, 400)
 			: new ServerError(failure.message, 502);
 		Object.defineProperty(error, 'cause', { value: err, configurable: true, writable: true });
 		throw error;
@@ -343,7 +343,7 @@ export async function embedQueryTexts(
 		const vector = vectors?.[index];
 		if (!vector?.length)
 			throw new ServerError(
-				`Model "${model}" returned no embedding for the sort text of attribute "${attributeName}"`,
+				`Model "${model}" returned no embedding for the search text of attribute "${attributeName}"`,
 				502
 			);
 		return Array.from(vector);
