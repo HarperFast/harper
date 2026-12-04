@@ -1,0 +1,5 @@
+type Feed @table(audit: true) @export {
+	id: ID @primaryKey
+	seq: Int
+	filler: String
+}
