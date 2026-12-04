@@ -14144,11 +14144,11 @@ export function makeTable(options): TableResourceClass {
 					// an event, or a transaction's end, that follows one it never got would tell its consumer nothing was
 					// missed between them
 					if (missedSinceRegistered(state.subscription)) throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
+					// rows a reload copied have no history a position could resume through
+					if (auditRecord.type === 'reload') throw new ResumeHistoryUnavailableError(RELOAD_REFUSAL);
 					// a transaction delimiter is no log entry, and a transaction this joined part way through is not whole here
 					if (auditRecord.txnLogKey !== undefined && !inJoinedTransaction(state.subscription, auditRecord.txnLogKey)) {
 						// a damaged key can decode to null, which names no record
-						// rows a reload copied have no history a position could resume through
-						if (auditRecord.type === 'reload') throw new ResumeHistoryUnavailableError(RELOAD_REFUSAL);
 						if (id == null && auditRecord.type !== 'message')
 							throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
 						const place = dispatchingPlaceBefore();
