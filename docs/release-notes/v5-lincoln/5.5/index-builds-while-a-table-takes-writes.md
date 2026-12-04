@@ -1,0 +1,11 @@
+---
+section: Querying
+---
+
+### Index Builds Are Correct While the Table Takes Writes
+
+An index build now indexes every record as it was last written, including records written while the build runs. This covers adding `@indexed` to a table that has records, rebuilding an index, and a build that resumes after a restart.
+
+Before, a record written during a build could keep an index entry for a value it no longer had, so a query for the old value returned it. On LMDB it could also lose the entry for its new value. An index built by an earlier release while its table was taking writes may hold such entries: [rebuild it](/reference/v5/database/schema#rebuilding-an-index) by removing `@indexed` and adding it back. The same steps repair `null` index entries that a release before v5.4.0 left missing or stale.
+
+A build that an earlier release left unfinished starts again from the first record after the upgrade. Completed indexes are not rebuilt. On LMDB, a build takes about twice as long as before. See [Adding an Index to a Table That Has Records](/reference/v5/database/schema#adding-an-index-to-a-table-that-has-records).
