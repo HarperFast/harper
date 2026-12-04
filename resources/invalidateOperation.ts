@@ -1,6 +1,7 @@
 import { ClientError } from '../utility/errors/hdbError.ts';
 import { HDB_ERROR_MSGS } from '../utility/errors/commonErrors.ts';
 import { resolveTargetDatabase } from '../utility/common_utils.ts';
+import { inspect } from 'node:util';
 import harperLogger from '../utility/logging/harper_logger.ts';
 import { validateInvalidateRequest } from '../validation/invalidateValidator.ts';
 import { assertDatabaseResidencyAvailable, getDatabases } from './databases.ts';
@@ -46,7 +47,7 @@ export async function invalidateRecords(request: any): Promise<InvalidateRespons
 		: invalidateCachedRecords(Table, ids, request.hdb_user);
 }
 
-/** An isolated application's worker may hold the table, or its source, that this worker lacks. */
+// an isolated application registers its tables' sources only on its own worker
 function notOnThisWorker(error: ClientError): ClientError {
 	(error as any).code = APPLICATION_STATE_MISSING;
 	return error;
@@ -97,10 +98,7 @@ async function refreshRecords(Table: any, ids: Id[], user: any): Promise<Invalid
 				await Table.reloadFromSource(id, { user });
 				outcomes[index] = 'refreshed';
 			} catch (error) {
-				harperLogger.warn(
-					`Failed to refresh record ${JSON.stringify(id)} of ${Table.tableName} from its source`,
-					error
-				);
+				harperLogger.warn(`Failed to refresh record ${inspect(id)} of ${Table.tableName} from its source`, error);
 				outcomes[index] = 'failed';
 			}
 		}

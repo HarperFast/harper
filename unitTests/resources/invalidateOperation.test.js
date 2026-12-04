@@ -22,7 +22,7 @@ describe('invalidate operation', function () {
 	let Plain;
 	let origin;
 	let sourceCalls;
-	let held; // when set, source gets wait on it
+	let held;
 	let failing;
 	let failureCode;
 	let declining;
@@ -67,7 +67,7 @@ describe('invalidate operation', function () {
 		failureCode = undefined;
 		declining = false;
 		// Fill the cache for 1 and 2 only. A fill commits, then releases its record lock, after the read
-		// returns, and a reload that finds the lock held takes that fill's result instead of calling the source.
+		// returns, and a no-cache read that finds the lock held takes that fill's result instead of calling the source.
 		for (const id of [1, 2]) {
 			await Cached.get(id, { noCache: true });
 			await waitFor(() => {
