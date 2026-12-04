@@ -84,6 +84,12 @@ const EXTENSION_TYPES = {
  * `subscribe` are about to run.
  */
 export const PREPARE_DEFAULT_SUBSCRIPTION = Symbol('prepareDefaultSubscription');
+/**
+ * A transport sets this on the request context to learn which instance the default static `subscribe` resolved: it
+ * is called with that instance just before its `subscribe` runs, so the transport can tell whose `subscribe` made
+ * the subscription it gets back.
+ */
+export const RESOLVED_SUBSCRIBER = Symbol('resolvedSubscriber');
 
 /**
  * This is the main class that can be extended for any resource in Harper and provides the essential reusable
@@ -386,7 +392,8 @@ export class Resource<Record extends object = any> implements ResourceInterface<
 	);
 
 	static subscribe = transactional(
-		function (resource: any, query: RequestTarget, _request: Context, _data: any) {
+		function (resource: any, query: RequestTarget, context: Context, _data: any) {
+			(context as any)?.[RESOLVED_SUBSCRIBER]?.(resource);
 			return resource.subscribe ? resource.subscribe(query) : missingMethod(resource, 'subscribe');
 		},
 		{ type: 'read', method: 'subscribe', syncAllowed: true }

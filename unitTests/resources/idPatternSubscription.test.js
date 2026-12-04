@@ -346,6 +346,68 @@ describe('Subscriptions routed by id pattern', () => {
 		assert.strictEqual(subscription.subscriptions.key, 'site/');
 	});
 
+	it('keeps a resource whose instance field delegates to the table’s static subscribe on the key walk, so the ids it rewrites still match', async () => {
+		const { T, name } = createTopicTable();
+		class Delegating extends T {
+			// the table's static subscribe runs the table's own subscribe on a fresh instance
+			subscribe = async (target) => {
+				const subscription = await T.subscribe(target, this.getContext());
+				const send = subscription.send;
+				subscription.send = (event) => send.call(subscription, { ...event, id: event.id.replace(/\/raw$/, '/temp') });
+				return subscription;
+			};
+		}
+		Resources.resources.set(`Delegating${name}`, Delegating, { mqtt: true });
+		const received = [];
+		const session = await mqttSession(`id-pattern-delegating-${tableCount}`, received, `Delegating${name}/`);
+		const subscription = await session.addSubscription({ topic: `Delegating${name}/site/+/temp`, qos: 0 }, false);
+		ended.push(subscription);
+		assert.strictEqual(subscription.subscriptions.key, 'site/');
+		await T.publish('site/x/raw', { name: 'x' });
+		await waitFor(() => received.length > 0);
+		assert.deepStrictEqual(received, ['site/x/temp']);
+	});
+
+	it('keeps a resource that declares subscribe as an accessor on the key walk, reading it only from the instance', async () => {
+		const { T, name } = createTopicTable();
+		class Accessor extends T {
+			#subscribe = (target) => super.subscribe(target);
+			// throws when read from the prototype, which has no private field
+			get subscribe() {
+				return this.#subscribe;
+			}
+		}
+		Resources.resources.set(`Accessor${name}`, Accessor, { mqtt: true });
+		const session = await mqttSession(`id-pattern-accessor-${tableCount}`, []);
+		const subscription = await session.addSubscription({ topic: `Accessor${name}/site/+/temp`, qos: 0 }, false);
+		ended.push(subscription);
+		assert.strictEqual(subscription.subscriptions.key, 'site/');
+	});
+
+	it('keeps a table whose Collection class overrides subscribe on the key walk, so the ids it rewrites still match', async () => {
+		const { T, name } = createTopicTable();
+		class Collected extends T {
+			// a collection target is served by this class, which subscribes through a fresh table instance
+			static Collection = class extends T {
+				async subscribe(target) {
+					const subscription = await T.subscribe(target, this.getContext());
+					const send = subscription.send;
+					subscription.send = (event) => send.call(subscription, { ...event, id: event.id.replace(/\/raw$/, '/temp') });
+					return subscription;
+				}
+			};
+		}
+		Resources.resources.set(`Collected${name}`, Collected, { mqtt: true });
+		const received = [];
+		const session = await mqttSession(`id-pattern-collected-${tableCount}`, received, `Collected${name}/`);
+		const subscription = await session.addSubscription({ topic: `Collected${name}/site/+/temp`, qos: 0 }, false);
+		ended.push(subscription);
+		assert.strictEqual(subscription.subscriptions.key, 'site/');
+		await T.publish('site/x/raw', { name: 'x' });
+		await waitFor(() => received.length > 0);
+		assert.deepStrictEqual(received, ['site/x/temp']);
+	});
+
 	it('keeps a resource that narrows its target to a namespace of its own on the key walk', async () => {
 		const { T, name } = createTopicTable();
 		class Scoped extends T {
@@ -416,7 +478,7 @@ describe('Subscriptions routed by id pattern', () => {
 			ended.push(subscription);
 			if (typeof subscription.subscriptions?.key === 'symbol') routed.push(filter);
 		}
-		// a trailing '+' and a bare '#' are delivered by the key walk
+		// a lone trailing '+' is served as its prefix's children and a '#' alone needs no filter, so neither moves
 		assert.deepStrictEqual(routed, ['+/33', 'sub/+/33', '+/+/+', '+/sub2/+', '+/+', '+/sub2/#']);
 		const publisher = await getSession({ clientId: `id-pattern-publisher-${tableCount}`, user, clean: true });
 		for (const topic of ['44', 'sub/33', 'sub/sub2/33']) {

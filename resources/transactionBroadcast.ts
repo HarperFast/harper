@@ -568,15 +568,12 @@ function joinKeySubscriptions(tableSubscriptions: any, key: unknown, subscriptio
 	return subscriptions;
 }
 
-/** Set on a subscription a table's `subscribe()` made for an instance whose `subscribe` is overridden. */
-export const SUBSCRIBE_OVERRIDDEN = Symbol('subscribeOverridden');
-
 /**
  * Moves a subscription that `addSubscription` returned to delivery by an MQTT-style pattern over the levels of its
  * record ids (`site/+/temp`, `site/+/temp/#`), so the key walk hands it only the records the pattern matches.
- * The caller vouches that the subscription came unchanged from a table's own `subscribe()` (`isTableSubscribe`): that
- * hands on every event as the record it was stored as, which a pattern over the stored ids matches, while an override
- * may not (a narrowed target, a filter, rewritten events).
+ * The caller vouches that a table's own `subscribe()` (`isTableSubscribe`) made the subscription for the instance the
+ * dispatch resolved (`RESOLVED_SUBSCRIBER`): that hands on every event as the record it was stored as, which a pattern
+ * over the stored ids matches, while an override may not (a narrowed target, a filter, rewritten events).
  */
 export function routeByIdPattern(subscription: unknown, pattern: string): boolean {
 	// an event filter would no longer see the records the pattern skips, and could fail the stream on one
@@ -584,8 +581,7 @@ export function routeByIdPattern(subscription: unknown, pattern: string): boolea
 		!(subscription instanceof Subscription) ||
 		!subscription.includeDescendants ||
 		subscription.onlyChildren ||
-		subscription.state?.allowsEvent ||
-		subscription[SUBSCRIBE_OVERRIDDEN]
+		subscription.state?.allowsEvent
 	)
 		return false;
 	const from = subscription.subscriptions;
@@ -593,8 +589,8 @@ export function routeByIdPattern(subscription: unknown, pattern: string): boolea
 	if (!from || from.traversals > 0 || pattern.includes('\0')) return false;
 	const prefixKey = patternPrefixKey(pattern);
 	if (prefixKey === undefined || (from.key ?? null) !== prefixKey) return false;
-	// a proxy passes instanceof but is not what the bucket holds
-	const index = from.indexOf(subscription);
+	// from the end, where a new subscription was appended; a proxy passes instanceof but is not what the bucket holds
+	const index = from.lastIndexOf(subscription);
 	if (index === -1) return false;
 	const tableSubscriptions = from.tables;
 	const groups: Map<string | null, IdPatternGroup> = (tableSubscriptions.idPatterns ??= new Map());
@@ -858,8 +854,8 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 						// we iterate through the key hierarchy, notifying all subscribers for each key,
 						// so for an id like resource/foo/bar, we notify subscribers for resource/foo/bar, resource/foo/, resource/, and the root (null)
 						// this allows for efficient subscriptions to children ids/topics
-						// a subscriber added during this walk starts with the next record, so this key's pattern matches
-						// are taken before any of its listeners runs
+						// this key's pattern matches are taken before its listeners run, so a pattern one of them registers
+						// starts with the next record, as a subscription one of them adds to this key's bucket does
 						let matched: any[] | undefined;
 						if (idPatterns !== undefined) {
 							const patternGroup = idPatterns.get(matchingKey);

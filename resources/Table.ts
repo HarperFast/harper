@@ -127,7 +127,6 @@ import {
 	certifiedThrough,
 	completedReplayThrough,
 	isDispatching,
-	SUBSCRIBE_OVERRIDDEN,
 } from './transactionBroadcast.ts';
 import { keyArrayToString } from './Resources.ts';
 import {
@@ -11727,8 +11726,6 @@ export function makeTable(options): TableResourceClass {
 				const settleUnverified = () => settleResume?.(false);
 				result.then(settleUnverified, settleUnverified);
 			}
-			// an override, an instance field included, can narrow, filter or rewrite what it hands on
-			if (this.subscribe !== TableResource.prototype.subscribe) (subscription as any)[SUBSCRIBE_OVERRIDDEN] = true;
 			return subscription;
 		}
 

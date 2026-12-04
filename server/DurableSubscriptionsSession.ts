@@ -18,7 +18,7 @@ import { AsyncResource } from 'node:async_hooks';
 import { IterableEventQueue } from '../resources/IterableEventQueue.ts';
 import { routeByIdPattern } from '../resources/transactionBroadcast.ts';
 import { isTableSubscribe } from '../resources/Table.ts';
-import { Resource } from '../resources/Resource.ts';
+import { Resource, RESOLVED_SUBSCRIBER } from '../resources/Resource.ts';
 import { auditRetention, getDatabaseGeneration, isResumablePosition } from '../resources/auditStore.ts';
 import { exportIdMapping, getNodeNameForId } from '../resources/nodeIdMapping.ts';
 import { getThisNodeName } from './nodeName.ts';
@@ -710,8 +710,17 @@ class SubscriptionsSession {
 		context.topic = topic;
 		context.retainHandling = retainHandling;
 		context.isCollection = request.isCollection;
+		// the instance the default static subscribe dispatches to; only its first, as an override's own call to a
+		// table's static subscribe resolves another instance
+		let subscriber: any;
+		if (idPattern !== undefined)
+			context[RESOLVED_SUBSCRIBER] = (resolved: any) => {
+				context[RESOLVED_SUBSCRIBER] = undefined;
+				subscriber = resolved;
+			};
 		const subscription = await transaction(context, async () => {
 			const subscription = await resource.subscribe(request, context);
+			context[RESOLVED_SUBSCRIBER] = undefined;
 			if (!subscription) {
 				return; // if no subscription, nothing to return
 			}
@@ -721,12 +730,12 @@ class SubscriptionsSession {
 				subscription.end?.();
 				return;
 			}
-			// the filter screens the snapshot and replay, read from the prefix; only a table's own subscribe() moves,
-			// as an override can narrow, filter or rewrite what it hands on, which the pattern would bypass
+			// an override can narrow, filter or rewrite what it hands on, which the pattern would bypass, so only a
+			// subscription the dispatch got from a table's own subscribe() moves
 			if (
-				idPattern !== undefined &&
+				subscriber !== undefined &&
 				resource.subscribe === Resource.subscribe &&
-				isTableSubscribe(resource.prototype?.subscribe)
+				isTableSubscribe(subscriber.subscribe)
 			)
 				routeByIdPattern(subscription, idPattern);
 			subscription.topic = topic;
