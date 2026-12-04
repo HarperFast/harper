@@ -188,6 +188,8 @@ import {
 	liveStoreNamesFor,
 	isReadOnlyMode,
 	requestComputedIndexRepair,
+	catalogExpiryBackfilled,
+	recordExpiryBackfill,
 	type StorageEngine,
 } from './databases.ts';
 import { notifyReplicatedApplyFailure } from './replicatedApplyFailure.ts';
@@ -234,7 +236,6 @@ import {
 	getWorkerIndex,
 	applicationWorkerIndex,
 	ownsStoreMaintenance,
-	ownsStoreExpiration,
 	runsApplicationCodeSingletons,
 	isDedicatedWorker,
 	broadcast,
@@ -293,7 +294,7 @@ import {
 	type DecideConfig,
 	type Decider,
 } from './models/decideHook.ts';
-import { autoCast, autoCastBooleanStrict } from '../utility/common_utils.ts';
+import { autoCast, autoCastBooleanStrict, compareVersions } from '../utility/common_utils.ts';
 import {
 	recordUpdater,
 	removeEntry,
@@ -429,7 +430,6 @@ const SOURCE_FILL_WAITERS_WARNING = 50;
 const KEY_FOR_LOG = { maxStringLength: 100, maxArrayLength: 4, depth: 1, breakLength: Infinity };
 const UNCACHEABLE_TIMESTAMP = Infinity; // we use this when dynamic content is accessed that we can't safely cache, and this prevents earlier timestamps from change the "last" modification
 const MAX_DATE_TIMESTAMP = 8.64e15;
-const RECORD_PRUNING_INTERVAL = 60000; // one minute
 const ABSENT_ENTRY = Object.freeze({
 	then(callback) {
 		return callback(undefined);
@@ -983,6 +983,29 @@ const ID_ALLOCATION_KEY = Symbol.for('id_allocation');
 const STRIP_BATCH_SIZE = 100;
 const STRIP_MAX_ATTEMPTS = 20;
 const STRIP_RETRY_BUDGET_MS = 30_000;
+const EXPIRY_BACKFILL_YIELD_EVERY = 256;
+// the first release whose write path copies an @expiresAt field into the entry header
+const FIELD_EXPIRY_IN_HEADER_VERSION = '5.2.0';
+/**
+ * When this node's write path last began copying @expiresAt fields into entry headers: the write time of its
+ * first hdb_info row at FIELD_EXPIRY_IN_HEADER_VERSION or later after its last earlier one. A row this node
+ * holds from before then can carry its expiry only in the field. Undefined with no version history.
+ */
+function fieldExpiryCutoff(): number | undefined {
+	const hdbInfo = (databases as any).system?.hdb_info;
+	if (!hdbInfo) return;
+	const rows = Array.from(hdbInfo.primaryStore.getRange({ start: false, versions: true }) as Iterable<Entry>).sort(
+		(a, b) => Number(a.key) - Number(b.key)
+	);
+	let cutoff: number | undefined;
+	for (const { value, version } of rows) {
+		const dataVersion = value?.data_version_num;
+		if (dataVersion == null || dataVersion === '') continue;
+		if (compareVersions(String(dataVersion), FIELD_EXPIRY_IN_HEADER_VERSION) < 0) cutoff = undefined;
+		else cutoff ??= Number.isFinite(value.__createdtime__) ? value.__createdtime__ : version;
+	}
+	return cutoff;
+}
 const ID_ALLOCATION_TRANSACTION_OPTIONS = { retryOnBusy: true };
 const LEGACY_HEADER_COLLISION = 0x42;
 const MAX_ID_REISSUES = 8;
@@ -2576,7 +2599,7 @@ export function makeTable(options): TableResourceClass {
 	let sourceFills: Map<unknown, SourceFill> | undefined;
 	let primaryKeyAttribute: Attribute | undefined;
 	let lastEvictionCompletion: Promise<void> = Promise.resolve();
-	let recordExpirationCompletion: Promise<void> = Promise.resolve();
+	let expiryBackfillCompletion: Promise<void> | undefined;
 	const maintenanceCommits = new Set<Promise<unknown>>();
 	let maintenanceClosed = false;
 	let droppingTable = false;
@@ -2623,10 +2646,15 @@ export function makeTable(options): TableResourceClass {
 	let lastCleanupInterval: number | undefined;
 	let cleanupForExpiry = false;
 	let cleanupTimer: NodeJS.Timeout | undefined;
-	let recordExpirationInterval: NodeJS.Timeout | undefined;
 	// a reclamation pass awaits a scheduled cleanup, which only settles from its timer
 	const pendingCleanupResolvers = new Set<() => void>();
 	let disposed = false;
+	let constructed = false;
+	// Before 5.2 an @expiresAt field was a row's only expiry. Rows written earlier than this cutoff carry it
+	// only in the field until the backfill stamps their headers; undefined once that is done (or if no such
+	// row can exist), so readers go by the header alone.
+	let legacyExpiryCutoff: number | undefined;
+	let legacyExpiryState: Int32Array | undefined;
 	// true once a table-level expiration/eviction/scanInterval has armed the periodic cleanup scan at setup
 	let expirationScanScheduled = false;
 	// rows stamped under a TTL since cleared keep their expiry, so their (daily) scan outlives the TTL
@@ -2664,7 +2692,6 @@ export function makeTable(options): TableResourceClass {
 	// cyclic) entity at runtime regardless of its declared scalar type, and the static edge graph can't see
 	// it, so such a table takes the guarded serialization path rather than the raw fast path.
 	let hasSurfacedComputed = false;
-	let runningRecordExpiration: boolean;
 	const reportedResolverCollisions = new Set<string>();
 	// Reached from record materialization, so it can never be the reason a record fails to load: the
 	// name is marked before the log call, and a throwing log sink is swallowed.
@@ -3499,7 +3526,7 @@ export function makeTable(options): TableResourceClass {
 		 */
 		static _armCleanupScan() {
 			if (replicaEvictionArmed) armReplicaEviction();
-			if (expirationScanScheduled || evictionMs || retainExpiryScan) scheduleCleanup();
+			armExpiryMaintenance();
 		}
 		static getResidencySlot(id: Id, record?: object): number {
 			return calculateResidencySlot(id, record);
@@ -4751,12 +4778,7 @@ export function makeTable(options): TableResourceClass {
 				standDownReplicaSweep();
 				if (replicaExpirationMs) armReplicaEviction();
 			} else if (replicaEvictionArmed) armReplicaEviction();
-			// Re-evaluate an existing table-level scan after an ownership-only declaration, but do not
-			// create the default daily cleanup timer for a table that has only an @expiresAt field.
-			if (expirationScanScheduled || evictionMs || retainExpiryScan) scheduleCleanup();
-			// @expiresAt has its own interval rather than the cleanup timer above. Arm it whenever a live
-			// declaration introduces the attribute, including after this application already claimed TTL.
-			if (expiresAtProperty && !recordExpirationInterval) runRecordExpirationEviction();
+			armExpiryMaintenance();
 		}
 
 		static getResidencyRecord(id: Id) {
@@ -5391,7 +5413,7 @@ export function makeTable(options): TableResourceClass {
 									// don't go into the loading from source condition, but HTTP spec says to
 									// return 504 (rather than 404) if there is no content and the cache-control header
 									// dictates not to go to source
-									if (!entry?.value || isHiddenExpiry(entry.expiresAt))
+									if (!entry?.value || isHiddenExpiry(entryExpiresAt(entry)))
 										throw new ServerError('Entry is not cached', 504);
 									if (hasSourceGet) setLoadedFromSource(target, false); // mark it as cached
 								} else if (ensureLoaded) {
@@ -8705,7 +8727,7 @@ export function makeTable(options): TableResourceClass {
 							expirationWarningChecked = true;
 							if (!evictsRecords()) {
 								logger.warn?.(
-									`A per-record expiresAt was set on table "${tableName}" which has no table-level expiration/eviction, no expiresAt attribute, and no source; expiration will not be reliably enforced (the eviction scan is only armed best-effort on write and does not survive a restart with no writes). Configure a table-level expiration/eviction or an indexed expiresAt attribute for reliable eviction.`
+									`A per-record expiresAt was set on table "${tableName}" which has no table-level expiration/eviction, no expiresAt attribute, and no source; expiration will not be reliably enforced (the eviction scan is only armed best-effort on write and does not survive a restart with no writes). Configure a table-level expiration, eviction or scanInterval for reliable eviction.`
 								);
 							}
 						}
@@ -9552,12 +9574,21 @@ export function makeTable(options): TableResourceClass {
 					: undefined;
 			const closeScans: (() => void)[] = [];
 			try {
+				// A row that is past its TTL but not yet swept by the background eviction
+				// scan is still physically present. A write that is about to overwrite it
+				// anyway (e.g. the SQL engine locating UPDATE/DELETE targets) needs to see
+				// it as a match — the same leniency a direct by-id put/patch already gets,
+				// since those never run the ensureLoaded-gated freshness check this transform
+				// otherwise applies unconditionally to every read.
+				const includeExpired = (target as any).includeExpired === true;
 				const coveredAttribute =
 					select !== undefined &&
 					!postOrdering &&
 					!recordAccess &&
 					(context as Context)?.replicateFrom !== false &&
-					!residencyPolicy
+					!residencyPolicy &&
+					// an index entry carries no expiry
+					(includeExpired || !hidesExpiredFromSearch())
 						? coveredSelectAttribute(select)
 						: undefined;
 				const entries = executeConditions(
@@ -9582,14 +9613,6 @@ export function makeTable(options): TableResourceClass {
 				// there, after materialization (the earlier evaluation stays as a prune that also bounds HNSW
 				// traversal). vectorFilter and condition filters intentionally keep the local-record
 				// semantics all query filters have on caching tables.
-				//
-				// A row that is past its TTL but not yet swept by the background eviction
-				// scan is still physically present. A write that is about to overwrite it
-				// anyway (e.g. the SQL engine locating UPDATE/DELETE targets) needs to see
-				// it as a match — the same leniency a direct by-id put/patch already gets,
-				// since those never run the ensureLoaded-gated freshness check this transform
-				// otherwise applies unconditionally to every read.
-				const includeExpired = (target as any).includeExpired === true;
 				const transformToRecord = (this.constructor as typeof TableResource).transformEntryForSelect(
 					select,
 					context,
@@ -10626,6 +10649,7 @@ export function makeTable(options): TableResourceClass {
 			}
 			const source = this.source;
 			const resourceClass = this;
+			const hidesExpired = !includeExpired && hidesExpiredFromSearch();
 			let selectionStopped = false;
 			const lazy = select?.length < 4;
 			const syncLoadOptions = { transaction: readTxn, lazy, ensureLoaded: checkLoaded };
@@ -10657,12 +10681,13 @@ export function makeTable(options): TableResourceClass {
 					if (context?.replicateFrom === false && canSkip && entry?.metadataFlags & INVALIDATED) {
 						return SKIP;
 					}
+					if (hidesExpired && isHiddenExpiry(entryExpiresAt(entry, record))) return canSkip ? SKIP : undefined;
 					if (
 						(checkLoaded && entry?.metadataFlags & (INVALIDATED | EVICTED)) || // invalidated or evicted should go to load from source
 						(!includeExpired && hasSourceGet && !context?.onlyIfCached && hasExpired(entry))
 					) {
 						if (context.onlyIfCached) {
-							if (isHiddenExpiry(entry.expiresAt)) return canSkip ? SKIP : undefined;
+							if (isHiddenExpiry(entryExpiresAt(entry, record))) return canSkip ? SKIP : undefined;
 							return {
 								[primaryKey]: entry.key,
 								message: 'This entry has expired',
@@ -11473,12 +11498,13 @@ export function makeTable(options): TableResourceClass {
 						// if a post-subscribe write hits a key the cursor also visits. This is
 						// idempotent for "current state then live updates" — both deliveries land at
 						// the same final state. We don't dedupe.
-						for (const { key: id, value, version, localTime, expiresAt, size } of primaryStore.getRange({
+						for (const entry of primaryStore.getRange({
 							start: thisId ?? false,
 							end: thisId == null ? undefined : [thisId, MAXIMUM_KEY],
 							versions: true,
 							snapshot: false, // no need for a snapshot, just want the latest data
 						})) {
+							const { key: id, value, version, localTime, size } = entry;
 							if (++recordsSinceYield >= REPLAY_YIELD_INTERVAL) {
 								recordsSinceYield = 0;
 								await rest();
@@ -11490,7 +11516,7 @@ export function makeTable(options): TableResourceClass {
 							const t = localTime ?? version;
 							if (t > cursorMaxTime) cursorMaxTime = t;
 							if (!value) continue;
-							if (isHiddenExpiry(expiresAt, now)) continue;
+							if (isHiddenExpiry(entryExpiresAt(entry), now)) continue;
 							if (!send({ id, localTime, value, version, type: 'put', size, fromScan: true })) return;
 							if (subscription.queue?.length > EVENT_HIGH_WATER_MARK) {
 								// if we have too many messages, we need to pause and let the client catch up
@@ -11754,7 +11780,7 @@ export function makeTable(options): TableResourceClass {
 						}
 						// with no entry, a pruned tombstone may have taken the history with it
 					} else if (checkResume && !entry && !checkResume()) return;
-					if (!request.omitCurrent && entry?.value && !isHiddenExpiry(entry.expiresAt)) {
+					if (!request.omitCurrent && entry?.value && !isHiddenExpiry(entryExpiresAt(entry))) {
 						// if retain and it exists, send the current value first
 						if (!send(currentRecordEvent(thisId, entry))) return;
 					}
@@ -12957,7 +12983,10 @@ export function makeTable(options): TableResourceClass {
 			if (!isBranch && computedResolvers.size > 0) requestComputedIndexRepair(TableResource);
 			propertyResolvers = this.propertyResolvers = nextPropertyResolvers;
 			primaryKeyAttribute = nextPrimaryKeyAttribute;
+			const gainedExpiresAt = nextExpiresAtProperty && !expiresAtProperty;
 			expiresAtProperty = nextExpiresAtProperty;
+			// a reload can be the first this thread hears of the attribute; construction arms on its own
+			if (gainedExpiresAt && constructed) armExpiryMaintenance();
 			hasRelationships = nextHasRelationships;
 			this.createdTimeProperty = createdTimeProperty = nextCreatedTimeProperty;
 			this.updatedTimeProperty = updatedTimeProperty = nextUpdatedTimeProperty;
@@ -13437,7 +13466,7 @@ export function makeTable(options): TableResourceClass {
 			const resolvedDeadline = deadline ?? startedAt + timeoutMilliseconds;
 			stopMaintenance();
 			const timeoutError = () => new DatabaseDrainTimeoutError(databaseName, timeoutMilliseconds);
-			await settleBeforeDeadline([lastEvictionCompletion, recordExpirationCompletion], resolvedDeadline, timeoutError);
+			await settleBeforeDeadline([lastEvictionCompletion, expiryBackfillCompletion], resolvedDeadline, timeoutError);
 			for (;;) {
 				const pending = [...maintenanceCommits];
 				if (pending.length === 0) return;
@@ -13448,9 +13477,8 @@ export function makeTable(options): TableResourceClass {
 			if (disposed || !maintenanceClosed) return;
 			maintenanceClosed = false;
 			lastCleanupInterval = undefined;
-			if (expirationScanScheduled || evictionMs || retainExpiryScan) scheduleCleanup();
+			armExpiryMaintenance();
 			if (replicaEvictionArmed) armReplicaEviction();
-			if (expiresAtProperty && !recordExpirationInterval) runRecordExpirationEviction();
 		}
 		static _readTxnForContext(context) {
 			return txnForContext(context).getReadTxn();
@@ -13547,8 +13575,8 @@ export function makeTable(options): TableResourceClass {
 			} finally {
 				ttlFromLoad = false;
 			}
-		} else if (retainExpiryScan) scheduleCleanup();
-		if (expiresAtProperty && !recordExpirationInterval) runRecordExpirationEviction();
+		} else armExpiryMaintenance();
+		constructed = true;
 	} catch (error) {
 		TableResource.cleanup();
 		throw error;
@@ -13934,12 +13962,13 @@ export function makeTable(options): TableResourceClass {
 		if (state.isCollection) {
 			let sinceYield = 0;
 			let now = Date.now();
-			for (const { key: id, value, version, localTime, expiresAt, size } of primaryStore.getRange({
+			for (const entry of primaryStore.getRange({
 				start: thisId ?? false,
 				end: thisId == null ? undefined : [thisId, MAXIMUM_KEY],
 				versions: true,
 				snapshot: false, // no need for a snapshot, just want the latest data
 			})) {
+				const { key: id, value, version, localTime, size } = entry;
 				if (++sinceYield >= REPLAY_YIELD_INTERVAL) {
 					sinceYield = 0;
 					await rest();
@@ -13947,7 +13976,7 @@ export function makeTable(options): TableResourceClass {
 					now = Date.now();
 				}
 				if (!value) continue; // skip tombstones
-				if (isHiddenExpiry(expiresAt, now)) continue;
+				if (isHiddenExpiry(entryExpiresAt(entry), now)) continue;
 				yield { id, localTime, value, version, type: 'put', size, fromScan: true };
 				if (subscription.queue?.length > EVENT_HIGH_WATER_MARK) {
 					// the queue can drain and then close before this resumes
@@ -13957,7 +13986,7 @@ export function makeTable(options): TableResourceClass {
 			}
 		} else {
 			const entry = primaryStore.getEntry(thisId);
-			if (entry?.value && !isHiddenExpiry(entry.expiresAt)) yield currentRecordEvent(thisId, entry);
+			if (entry?.value && !isHiddenExpiry(entryExpiresAt(entry))) yield currentRecordEvent(thisId, entry);
 		}
 	}
 	// Drain the current scope into the subscription with the same back-pressure as the live path.
@@ -14195,7 +14224,7 @@ export function makeTable(options): TableResourceClass {
 					// return 504 (rather than 404) if there is no content and the cache-control header
 					// dictates not to go to source
 					// a primitive-id get that went async has no instance (onlyIfCached can be set while it reads), so check the entry
-					if (!(resource ? resource.doesExist() : entry?.value) || isHiddenExpiry(entry?.expiresAt))
+					if (!(resource ? resource.doesExist() : entry?.value) || isHiddenExpiry(entryExpiresAt(entry)))
 						throw new ServerError('Entry is not cached', 504);
 					if (hasSourceGet) setLoadedFromSource(target, false); // mark it as cached
 				} else if (resourceOptions?.ensureLoaded) {
@@ -14375,7 +14404,7 @@ export function makeTable(options): TableResourceClass {
 			const newerVersion = entry.version > (context.lastModified || 0);
 			const firstRefresh = entry.localTime && !context.lastRefreshed;
 			// last, because it may read the clock
-			if ((newerVersion || firstRefresh) && !isHiddenExpiry(entry.expiresAt)) {
+			if ((newerVersion || firstRefresh) && !isHiddenExpiry(entryExpiresAt(entry))) {
 				if (newerVersion) context.lastModified = entry.version;
 				if (firstRefresh) context.lastRefreshed = entry.localTime;
 			}
@@ -14810,6 +14839,10 @@ export function makeTable(options): TableResourceClass {
 	function isHiddenExpiry(expiresAt: number | undefined, now?: number) {
 		return !hasSourceGet && expiresAt != undefined && expiresAt < (now ?? Date.now());
 	}
+	/** Search hides expired rows at once on a sourceless @expiresAt table; elsewhere they stay until evicted. */
+	function hidesExpiredFromSearch(): boolean {
+		return Boolean(expiresAtProperty) && !hasSourceGet;
+	}
 	function evictsRecords() {
 		return Boolean(
 			expirationMs || evictionMs || expirationScanScheduled || retainExpiryScan || expiresAtProperty || hasSourceGet
@@ -14921,7 +14954,7 @@ export function makeTable(options): TableResourceClass {
 	}
 	function ensureLoadedFromSource(source: TableResourceClass, id, entry, context, resource?, target?) {
 		if (context?.onlyIfCached) {
-			if (!entry?.value || isHiddenExpiry(entry.expiresAt)) throw new ServerError('Entry is not cached', 504);
+			if (!entry?.value || isHiddenExpiry(entryExpiresAt(entry))) throw new ServerError('Entry is not cached', 504);
 			return;
 		}
 		if (needsResidentLoad(entry, context))
@@ -16676,8 +16709,6 @@ export function makeTable(options): TableResourceClass {
 		clearTimeout(cleanupTimer);
 		cleanupTimer = undefined;
 		settlePendingCleanup();
-		clearInterval(recordExpirationInterval);
-		recordExpirationInterval = undefined;
 	}
 	// RocksDB-only: coalesces eviction/tombstone removals into shared transactions so the cleanup
 	// scan pays one commit per batch instead of one per record. Descriptors hold only the decoded
@@ -17116,73 +17147,155 @@ export function makeTable(options): TableResourceClass {
 			return primaryStore.remove(id, version);
 		});
 	}
-	function runRecordExpirationEviction() {
-		if (isReadOnlyMode()) return;
-		// Periodically evict expired records, searching for records who expiresAt timestamp is before now
-		if (ownsStoreExpiration(primaryStore.path) || (ttlOwnedByThread && isDedicatedWorker())) {
-			// we want to run the pruning of expired records on only one thread so we don't have conflicts in evicting
-			recordExpirationInterval = setInterval(() => {
-				// go through each database and table and then search for expired entries
-				// find any entries that are set to expire before now
-				// updatedAttributes() clears expiresAtProperty when a live redeclaration drops the directive,
-				// and there is nothing left for this interval to scan by
-				if (disposed || maintenanceClosed || runningRecordExpiration || !expiresAtProperty) return;
-				runningRecordExpiration = true;
-				recordExpirationCompletion = (async () => {
-					const expiresAtName = expiresAtProperty.name;
-					const index = indices[expiresAtName];
-					if (!index) throw new Error(`expiresAt attribute ${expiresAtProperty} must be indexed`);
-					const inFlight = new Set<Promise<unknown>>();
-					const trackInFlight = (operation: Promise<unknown>) => {
-						const tracked = operation.finally(() => inFlight.delete(tracked));
-						inFlight.add(tracked);
-						if (inFlight.size >= 50) return Promise.race(inFlight);
-					};
-					expirationScan: for (const key of index.getRange({
-						start: true,
-						values: false,
-						end: Date.now(),
-						snapshot: false,
-					})) {
-						for (const id of index.getValues(key)) {
-							if (maintenanceClosed) break expirationScan;
-							const recordEntry = primaryStore.getEntry(id);
-							if (!recordEntry?.value) {
-								// cleanup the index if the record is gone
-								const repair = trackMaintenanceCommit(
-									Promise.resolve(primaryStore.ifVersion(id, recordEntry?.version, () => index.remove(key, id))).catch(
-										(error) => logger.warn?.('Error removing stale expiration index entry', id, error)
-									)
-								);
-								const backpressure = trackInFlight(repair);
-								if (backpressure) await backpressure;
-							} else if (
-								recordEntry.expiresAt != undefined
-									? hasExpired(recordEntry)
-									: recordEntry.value[expiresAtName] < Date.now()
-							) {
-								// make sure the record hasn't changed and won't change while removing
-								const eviction = TableResource.evict(
-									id,
-									recordEntry.value,
-									recordEntry.version,
-									undefined,
-									recordEntry.expiresAt ?? null
-								);
-								if (eviction) {
-									const backpressure = trackInFlight(eviction);
-									if (backpressure) await backpressure;
-								}
-							}
-						}
-						await rest();
-					}
-					await Promise.all(inFlight);
-				})()
-					.catch((error) => logger.error?.('Error in evicting old records', error))
-					.finally(() => (runningRecordExpiration = false));
-			}, RECORD_PRUNING_INTERVAL).unref();
+	/** Whether the cleanup scan has expiries to remove: a TTL, rows a cleared TTL left, or @expiresAt rows. */
+	function expiryScanArmed(): boolean {
+		return Boolean(expirationScanScheduled || evictionMs || retainExpiryScan || expiresAtProperty);
+	}
+	function armExpiryMaintenance() {
+		if (expiryScanArmed()) scheduleCleanup();
+		refreshLegacyExpiry();
+		startExpiryBackfill();
+	}
+	function refreshLegacyExpiry() {
+		legacyExpiryCutoff = undefined;
+		if (!expiresAtProperty) return;
+		legacyExpiryState ??= new Int32Array(
+			primaryStore.getUserSharedBuffer(`expiry-backfill:${tableId}`, new ArrayBuffer(4))
+		);
+		if (Atomics.load(legacyExpiryState, 0) === 1) return;
+		if (catalogExpiryBackfilled(TableResource)) {
+			Atomics.store(legacyExpiryState, 0, 1);
+			return;
 		}
+		legacyExpiryCutoff = fieldExpiryCutoff();
+	}
+	function isLegacyExpiryRow(entry: Partial<Entry> | undefined, cutoff: number): boolean {
+		return (
+			entry?.expiresAt === undefined &&
+			entry?.version < cutoff &&
+			!(entry.metadataFlags & (INVALIDATED | EVICTED | REPLICA))
+		);
+	}
+	/** The cleanup owner stamps each legacy row's field into its header once; the catalog records completion. */
+	function startExpiryBackfill() {
+		if (
+			legacyExpiryCutoff === undefined ||
+			expiryBackfillCompletion ||
+			disposed ||
+			maintenanceClosed ||
+			isReadOnlyMode() ||
+			!ownsCleanup()
+		)
+			return;
+		const completion = backfillFieldExpiry(legacyExpiryCutoff)
+			.then((stamped) => {
+				// the catalog is written only after the stamps are durable, and before other threads stop reading fields
+				if (stamped === undefined || !recordExpiryBackfill(TableResource)) return;
+				Atomics.store(legacyExpiryState, 0, 1);
+				legacyExpiryCutoff = undefined;
+				if (stamped > 0)
+					logger.info?.(`Stamped the @expiresAt expiry of ${stamped} records of ${tableName} into their metadata`);
+			})
+			.catch((error) => logger.warn?.(`Error stamping @expiresAt expiries of ${tableName} into their metadata`, error))
+			.finally(() => {
+				if (expiryBackfillCompletion === completion) expiryBackfillCompletion = undefined;
+			});
+		expiryBackfillCompletion = completion;
+	}
+	/** The number of rows stamped, or undefined when the pass stopped before visiting every row. */
+	async function backfillFieldExpiry(cutoff: number): Promise<number | undefined> {
+		const canContinue = () =>
+			!disposed && !maintenanceClosed && !isReadOnlyMode() && expiresAtProperty !== undefined && ownsCleanup();
+		let keys: Id[] = [];
+		let stamped = 0;
+		let visited = 0;
+		for (const entry of primaryStore.getRange({ start: false, snapshot: false, versions: true, lazy: true })) {
+			if (!canContinue()) return;
+			if (isLegacyExpiryRow(entry, cutoff)) keys.push(entry.key);
+			if (keys.length >= STRIP_BATCH_SIZE) {
+				const batchStamped = await stampLegacyBatch(keys, cutoff, canContinue);
+				if (batchStamped === undefined) return;
+				stamped += batchStamped;
+				keys = [];
+			} else if (++visited % EXPIRY_BACKFILL_YIELD_EVERY === 0) await rest();
+		}
+		if (keys.length > 0) {
+			const batchStamped = await stampLegacyBatch(keys, cutoff, canContinue);
+			if (batchStamped === undefined) return;
+			stamped += batchStamped;
+		}
+		// RocksDB primary writes skip the WAL and the catalog's do not: a crash must not keep the marker and lose stamps
+		if (isRocksDB && stamped > 0) await (tableRootStore as RocksDatabase).flush();
+		return canContinue() ? stamped : undefined;
+	}
+	function stampLegacyBatch(
+		keys: Id[],
+		cutoff: number,
+		canContinue: () => boolean,
+		attempt = 1,
+		deadline = Date.now() + STRIP_RETRY_BUDGET_MS
+	): Promise<number | undefined> {
+		let stamped = 0;
+		const completions: Promise<unknown>[] = [];
+		const stampKeys = (transaction?: RocksTransaction) => {
+			stamped = 0;
+			for (const key of keys) {
+				const entry = primaryStore.getEntry(key, transaction && { transaction, uncachedRead: true });
+				if (!isLegacyExpiryRow(entry, cutoff)) continue;
+				const fieldDeadline = fieldExpiresAtMs(entry.value);
+				if (!Number.isFinite(fieldDeadline)) continue;
+				const completion = stampExpiry(key, entry, fieldDeadline, transaction);
+				if (completion?.then) {
+					completion.then(undefined, () => {});
+					completions.push(completion);
+				}
+				stamped++;
+			}
+		};
+		if (!isRocksDB)
+			return Promise.resolve(primaryStore.transaction(() => stampKeys()))
+				.then(() => Promise.all(completions))
+				.then(() => stamped);
+		const transaction = new RocksTransaction(primaryStore.store, { coordinatedRetry: true });
+		try {
+			stampKeys(transaction);
+		} catch (error) {
+			(transaction as any).abort();
+			throw error;
+		}
+		return commitRawTransaction(transaction).then((committed) => {
+			if (committed) return stamped;
+			if (attempt >= STRIP_MAX_ATTEMPTS || Date.now() > deadline || !canContinue()) return;
+			return sleep(Math.ceil(Math.min(attempt * 20, 1000) * Math.random())).then(() =>
+				stampLegacyBatch(keys, cutoff, canContinue, attempt + 1, deadline)
+			);
+		});
+	}
+	/**
+	 * Rewrites a row's header with an expiry at the same version, appending no audit entry and replicating
+	 * nothing. The reused version sets VERSION_REUSED, so another thread's cache does not vouch for the old header.
+	 */
+	function stampExpiry(key: Id, entry: Entry, expiresAt: number, transaction?: RocksTransaction) {
+		return updateRecord(
+			key,
+			entry.value,
+			withoutBlobRelease(entry),
+			entry.version,
+			entry.metadataFlags & (LOCAL_ONLY | FULL_WRITE_HEAD),
+			false,
+			{
+				expiresAt,
+				replicaDeadline: entry.replicaDeadline,
+				residencyId: entry.residencyId,
+				recordNodeId: entry.nodeId,
+				additionalAuditRefs: entry.additionalAuditRefs,
+				receivedIdentityRefs: entry.receivedIdentityRefs,
+				copiedDeleteBoundary: entry.copiedDeleteBoundary,
+				transaction,
+			},
+			'put',
+			true // on LMDB, keeps the local time while its audit entry exists
+		);
 	}
 	function residencyFromFunction(shardOrResidencyList: ResidencyDefinition): string[] | void {
 		if (shardOrResidencyList == undefined) return;
@@ -17291,7 +17404,20 @@ export function makeTable(options): TableResourceClass {
 		return stub;
 	}
 	function hasExpired(entry: Partial<Entry> | undefined): boolean {
-		return entry?.expiresAt != undefined && entry.expiresAt < Date.now();
+		const expiresAt = entryExpiresAt(entry);
+		return expiresAt != undefined && expiresAt < Date.now();
+	}
+	/** The row's expiry: its header's, or a legacy row's @expiresAt field until the backfill has stamped it. */
+	function entryExpiresAt(entry: Partial<Entry> | undefined, record = entry?.value): number | undefined {
+		const expiresAt = entry?.expiresAt;
+		if (expiresAt !== undefined || legacyExpiryCutoff === undefined || !isLegacyExpiryRow(entry, legacyExpiryCutoff))
+			return expiresAt;
+		if (Atomics.load(legacyExpiryState, 0) === 1) {
+			legacyExpiryCutoff = undefined;
+			return expiresAt;
+		}
+		const fieldDeadline = fieldExpiresAtMs(record);
+		return Number.isFinite(fieldDeadline) ? fieldDeadline : undefined;
 	}
 	function needsResidentLoad(entry: Partial<Entry> | undefined, context: Context | undefined): boolean {
 		return Boolean(
@@ -17781,7 +17907,7 @@ export function makeTable(options): TableResourceClass {
 		if (!ownsCleanup()) return;
 		reclamationRegistered ||= onStorageReclamation(primaryStore.path, reclamationHandler, true);
 		Atomics.store(replicaSweep(), 1, 1);
-		scheduleCleanup(undefined, !(expirationScanScheduled || evictionMs || retainExpiryScan));
+		scheduleCleanup(undefined, !expiryScanArmed());
 	}
 	function replicaPressureCutoff(now: number, priority: number): number {
 		return (

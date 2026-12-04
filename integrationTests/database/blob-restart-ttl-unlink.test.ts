@@ -12,7 +12,7 @@
  * restart-survival / TTL-continuity / blob-unlink mechanics but does NOT exercise any actual
  * schema-version migration code path. Labelled explicitly in the report.
  *
- * Fixture: PageCache672 (LMDB engine — per-record @expiresAt is dead on RocksDB, F-174),
+ * Fixture: PageCache672 (LMDB engine, the one the original finding was made on),
  * audit:false, Blob body always >8KB so it is always file-backed under
  * {dataRootDir}/blobs/data/{p}/{p}/{fileId}.
  *
@@ -65,21 +65,21 @@ const FIXTURE_PATH = resolve(import.meta.dirname, 'blob-restart-ttl-unlink');
 // ── Tunables ─────────────────────────────────────────────────────────────────
 const BLOB_SIZE = 64 * 1024; // > 8KB FILE_STORAGE_THRESHOLD -> always file-backed
 const LONG_TTL_MS = 15 * 60 * 1000; // 15min: survivor/update-target must outlive the whole test
-const NORMAL_TTL_MS = 60_000; // first post-restart sweep is the 60s runtime floor; a shorter TTL only reduces seeding headroom
+const NORMAL_TTL_MS = 60_000; // not yet due at the restart; a shorter TTL only reduces seeding headroom
 const MIN_PRE_RESTART_TTL_MS = 30_000;
 const ALREADY_EXPIRED_OFFSET_MS = -10_000; // already 10s past due AT WRITE TIME
 const NORMAL_COUNT = 5;
 const ALREADY_COUNT = 3;
-// runRecordExpirationEviction (Table.ts) runs on RECORD_PRUNING_INTERVAL=60s, per-process
-// (plain setInterval from table-load time, not epoch-aligned) -> give a first-pass a full
-// interval plus margin.
-const SWEEP_WAIT_BUDGET_MS = 140_000; // ~2.3x RECORD_PRUNING_INTERVAL, covers 2 sweep passes
+// The cleanup scan removes expired @expiresAt records. It runs daily unless the table has a
+// scanInterval, so the post-restart phase sets one (SCAN_INTERVAL_SECONDS); pre-restart, the daily
+// slot keeps already-past-due records resident, as the armed preconditions require.
+const SCAN_INTERVAL_SECONDS = 5;
+const SWEEP_WAIT_BUDGET_MS = 140_000;
 const SWEEP_POLL_INTERVAL_MS = 3_000;
 
 const HARPER_CONFIG = {
-	threads: { count: 1 }, // single worker: satisfies both getWorkerIndex()===0 (per-record TTL
-	// sweep) and ===getWorkerCount()-1 deterministically
-	storage: { engine: 'lmdb' as const }, // F-174: per-record @expiresAt is dead on RocksDB
+	threads: { count: 1 }, // single worker: the one that owns the cleanup scan
+	storage: { engine: 'lmdb' as const },
 	logging: { root: 'log', level: 'warn' as const },
 };
 
@@ -310,7 +310,7 @@ suite(
 				//    file not yet unlinked" starting state Q4 requires ──
 				const stillOnDisk = await diskFiles(blobRootDir);
 				findings.push(
-					`phase1 ARM: disk still has ${stillOnDisk.files} files despite ${ALREADY_COUNT} already-past-due records (60s sweep interval hasn't fired) -> already-N blob files are UNRECLAIMED at this instant, as required`
+					`phase1 ARM: disk still has ${stillOnDisk.files} files despite ${ALREADY_COUNT} already-past-due records (the daily cleanup scan hasn't fired) -> already-N blob files are UNRECLAIMED at this instant, as required`
 				);
 				ok(
 					stillOnDisk.files >= totalSeeded,
@@ -420,6 +420,7 @@ suite(
 			async () => {
 				// Record eviction and blob unlink settle separately. This arm gates record eviction via
 				// the side-effect-free `raw` action; the next test gates natural disk-file convergence.
+				await op({ action: 'scanEvery', seconds: SCAN_INTERVAL_SECONDS }).expect(200);
 				const deadline = Date.now() + SWEEP_WAIT_BUDGET_MS;
 				const trajectory: string[] = [];
 

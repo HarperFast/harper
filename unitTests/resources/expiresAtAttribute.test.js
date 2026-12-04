@@ -4,6 +4,9 @@ const { setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
 const { makeTable: makeTableResource } = require('#src/resources/Table');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
+const { databases, catalogExpiryBackfilled } = require('#src/resources/databases');
+const { waitFor } = require('../waitFor');
+const { setTimeout: sleep } = require('node:timers/promises');
 
 // A schema @expiresAt attribute must be authoritative over the table-level expiration default, in both
 // directions. Previously the field only armed a separate index-pruning sweep (which can only remove
@@ -184,85 +187,136 @@ describe('@expiresAt attribute is authoritative over the table default', () => {
 		assert.strictEqual(cleanupTimersArmedBy(hydrated(40_000)), 1, 'the preserved eviction arms the cleanup scan');
 		assert.strictEqual(cleanupTimersArmedBy(hydrated(0)), 0, 'with nothing loaded to clean up, none is armed');
 	});
+});
 
-	it('arms one @expiresAt interval initially and when a live table gains the attribute', async () => {
-		const originalSetInterval = global.setInterval;
-		const originalSetTimeout = global.setTimeout;
-		let expirationIntervals = 0;
-		let cleanupTimers = 0;
-		global.setInterval = (callback, delay, ...args) => {
-			if (delay === 60_000) expirationIntervals++;
-			return originalSetInterval(callback, delay, ...args);
-		};
-		global.setTimeout = (callback, delay, ...args) => {
-			cleanupTimers++;
-			return originalSetTimeout(callback, delay, ...args);
-		};
-		try {
-			const beforeInitialDeclaration = expirationIntervals;
-			table({
-				table: 'ExpiresAtInitialInterval',
-				database: 'test',
-				expiration: 60,
-				isolatedApplicationOwner: true,
-				attributes: [
-					{ name: 'id', isPrimaryKey: true },
-					{ name: 'expiresAt', expiresAt: true, indexed: true },
-				],
-			});
-			assert.strictEqual(expirationIntervals, beforeInitialDeclaration + 1);
+// A record's expiry is its entry header's: reads, search and the cleanup scan never decode the field.
+describe(`@expiresAt rows expire by their entry header (${process.env.HARPER_STORAGE_ENGINE ?? 'rocksdb'})`, () => {
+	before(function () {
+		setupTestDBPath();
+		setMainIsWorker(true);
+	});
 
-			table({
-				table: 'ExpiresAtAddedAfterTtl',
-				database: 'test',
-				expiration: 60,
-				isolatedApplicationOwner: true,
-				attributes: [{ name: 'id', isPrimaryKey: true }],
-			});
-			const before = expirationIntervals;
-			const AddedAfterTtl = table({
-				table: 'ExpiresAtAddedAfterTtl',
-				database: 'test',
-				isolatedApplicationOwner: true,
-				attributes: [
-					{ name: 'id', isPrimaryKey: true },
-					{ name: 'expiresAt', expiresAt: true, indexed: true },
-				],
-			});
-			assert.strictEqual(expirationIntervals, before + 1);
-			assert.strictEqual(AddedAfterTtl.expirationMS, 60_000, 'ownership-only redeclaration preserves loaded TTL');
-			const beforeDefaultExpiry = Date.now();
-			await AddedAfterTtl.put(1, { id: 1 });
-			const storedDefaultExpiry = await storedExpiresAt(AddedAfterTtl, 1);
-			assert(
-				storedDefaultExpiry >= beforeDefaultExpiry + 60_000 && storedDefaultExpiry <= Date.now() + 60_000,
-				`unexpected retained default expiry ${storedDefaultExpiry}`
-			);
+	const searchIds = async (Table, query = {}) => {
+		const ids = [];
+		for await (const row of Table.search({ conditions: [{ attribute: 'kind', value: 'a' }], ...query }))
+			ids.push(row.id);
+		return ids.sort();
+	};
 
-			const beforeSharedDeclarationTimers = cleanupTimers;
-			table({
-				table: 'ExpiresAtAddedToSharedTable',
-				database: 'test',
-				attributes: [{ name: 'id', isPrimaryKey: true }],
+	it('indexes the field only when it is declared @indexed', () => {
+		const Plain = table({
+			table: 'ExpiresAtUnindexed',
+			database: 'test',
+			attributes: [
+				{ name: 'id', isPrimaryKey: true },
+				{ name: 'expiresAt', expiresAt: true },
+			],
+		});
+		const Indexed = table({
+			table: 'ExpiresAtIndexed',
+			database: 'test',
+			attributes: [
+				{ name: 'id', isPrimaryKey: true },
+				{ name: 'expiresAt', expiresAt: true, indexed: true },
+			],
+		});
+		assert.strictEqual(Plain.indices.expiresAt, undefined);
+		assert.ok(Indexed.indices.expiresAt);
+	});
+
+	it('hides an expired row from search at once, also from a covered select; includeExpired still finds it', async () => {
+		const Table = table({
+			table: 'ExpiresAtSearchHidden',
+			database: 'test',
+			attributes: [
+				{ name: 'id', isPrimaryKey: true },
+				{ name: 'expiresAt', expiresAt: true },
+				{ name: 'kind', indexed: true },
+			],
+		});
+		await Table.put('expired', { id: 'expired', expiresAt: Date.now() - 1_000, kind: 'a' });
+		await Table.put('live', { id: 'live', expiresAt: Date.now() + 3_600_000, kind: 'a' });
+		await Table.primaryStore.committed;
+		assert.deepStrictEqual(await searchIds(Table), ['live']);
+		assert.deepStrictEqual(await searchIds(Table, { select: ['id'] }), ['live']);
+		assert.deepStrictEqual(await searchIds(Table, { includeExpired: true }), ['expired', 'live']);
+		assert.strictEqual(await Table.get('expired'), null);
+	});
+
+	describe('a row written before 5.2', () => {
+		const infoIds = [];
+		async function recordDataVersion(version) {
+			const infoId = 1_000_000_000 + infoIds.length;
+			infoIds.push(infoId);
+			await hdbInfo().put(infoId, {
+				info_id: infoId,
+				data_version_num: version,
+				hdb_version_num: version,
 			});
-			const beforeSharedRedeclaration = expirationIntervals;
-			table({
-				table: 'ExpiresAtAddedToSharedTable',
-				database: 'test',
-				attributes: [
-					{ name: 'id', isPrimaryKey: true },
-					{ name: 'expiresAt', expiresAt: true, indexed: true },
-				],
-			});
-			assert.strictEqual(expirationIntervals, beforeSharedRedeclaration + 1);
-			assert.strictEqual(
-				cleanupTimers,
-				beforeSharedDeclarationTimers,
-				'field-only declarations do not create a default table cleanup timer'
-			);
-		} finally {
-			global.setInterval = originalSetInterval;
-			global.setTimeout = originalSetTimeout;
 		}
+		// a unit run has no install, so no version history unless the test writes one
+		const hdbInfo = () =>
+			databases.system?.hdb_info ??
+			table({
+				database: 'system',
+				table: 'hdb_info',
+				attributes: [
+					{ name: 'info_id', isPrimaryKey: true },
+					{ name: 'data_version_num' },
+					{ name: 'hdb_version_num' },
+					{ name: '__createdtime__', assignCreatedTime: true },
+				],
+			});
+		after(async () => {
+			for (const infoId of infoIds) await hdbInfo().delete(infoId);
+		});
+
+		it('keeps its field expiry, before and after the backfill; a later explicit no-expiry write is left alone', async () => {
+			const attributes = (expiresAt) => [
+				{ name: 'id', isPrimaryKey: true },
+				{ name: 'expiresAt', expiresAt },
+				{ name: 'kind', indexed: true },
+			];
+			const Legacy = table({ table: 'ExpiresAtLegacy', database: 'test', attributes: attributes(false) });
+			const pastField = Date.now() - 60_000;
+			const futureField = Date.now() + 3_600_000;
+			// written while the field was not copied into the header, as 5.1 wrote every @expiresAt row
+			await Legacy.put('past', { id: 'past', expiresAt: pastField, kind: 'a' });
+			await Legacy.put('past-searched', { id: 'past-searched', expiresAt: pastField, kind: 'a' });
+			await Legacy.put('future', { id: 'future', expiresAt: futureField, kind: 'a' });
+			await Legacy.put('none', { id: 'none', kind: 'a' });
+			await Legacy.primaryStore.committed;
+			for (const id of ['past', 'past-searched', 'future', 'none'])
+				assert.strictEqual(Legacy.primaryStore.getEntry(id).expiresAt, undefined, 'precondition: no header expiry');
+			await sleep(5);
+			await recordDataVersion('5.1.22');
+			await recordDataVersion('5.2.0');
+			await sleep(5);
+
+			// a thread that does not own the cleanup never backfills: until the owner has, the field alone hides the row
+			setMainIsWorker(false);
+			try {
+				const Declared = table({ table: 'ExpiresAtLegacy', database: 'test', attributes: attributes(true) });
+				assert.strictEqual(Declared, Legacy);
+				await Legacy.put('explicit', { id: 'explicit', expiresAt: pastField, kind: 'a' }, { expiresAt: -1 });
+				await Legacy.primaryStore.committed;
+				assert.deepStrictEqual(await searchIds(Legacy), ['explicit', 'future', 'none']);
+				assert.strictEqual(Legacy.primaryStore.getEntry('past-searched').expiresAt, undefined, 'not stamped yet');
+				assert.strictEqual(await Legacy.get('past'), null);
+				assert.ok(await Legacy.get('explicit'));
+			} finally {
+				setMainIsWorker(true);
+			}
+
+			Legacy._armCleanupScan();
+			await waitFor(() => catalogExpiryBackfilled(Legacy), 5_000);
+			assert.strictEqual(Legacy.primaryStore.getEntry('past-searched').expiresAt, pastField);
+			assert.strictEqual(Legacy.primaryStore.getEntry('future').expiresAt, futureField);
+			assert.strictEqual(Legacy.primaryStore.getEntry('none').expiresAt, undefined);
+			assert.strictEqual(Legacy.primaryStore.getEntry('explicit').expiresAt, undefined);
+			assert.strictEqual(await Legacy.get('past-searched'), null);
+			assert.ok(await Legacy.get('explicit'));
+			assert.deepStrictEqual(await searchIds(Legacy), ['explicit', 'future', 'none']);
+		});
 	});
 });
