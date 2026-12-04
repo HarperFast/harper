@@ -178,7 +178,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 		mqttListeners.push(
 			server.socket(
 				async (socket) => {
-					if (draining) return socket.end();
+					if (draining) return socket.on('error', logSocketError).end();
 					let user;
 					const admission: { provenance?: UserProvenance } = {};
 					emitEvent('connection', socket);

@@ -228,6 +228,14 @@ describe('a draining worker stops accepting MQTT connections', () => {
 		}
 	});
 
+	it('a socket ended on arrival during the drain survives a peer reset', async () => {
+		const { socketListener } = drainableMqtt();
+		await mqtt.disconnectClientsForShutdown(Date.now() + 1000);
+		const socket = Object.assign(new EventEmitter(), { remoteAddress: '127.0.0.1', end: () => socket });
+		await socketListener(socket);
+		assert.doesNotThrow(() => socket.emit('error', Object.assign(new Error('reset'), { code: 'ECONNRESET' })));
+	});
+
 	it('a drain with no MQTT connection also stops accepting', async () => {
 		const { port } = drainableMqtt();
 		const mqttPort = await listenOnLoopback(SERVERS[port]);
