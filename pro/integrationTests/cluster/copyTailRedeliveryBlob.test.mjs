@@ -308,8 +308,11 @@ suite(
 				pollMs: 1000,
 				description: () => `B to copy every record (record_count ${bCount})`,
 			});
-			// past the copy's finalization, so the tail entry lands outside copy mode
-			await delay(FINALIZE_SETTLE_MS);
+			await waitForCondition(async () => /base copy of data finished from/.test(await readLog(B)), {
+				timeoutMs: 60000,
+				pollMs: 500,
+				description: () => "B's base copy to finish",
+			});
 			await release();
 			await assertAppendedAfterAnchor(A, LATE_ID);
 			const holePattern = new RegExp(`for record ${LATE_ID} failed below the resume cursor`);
