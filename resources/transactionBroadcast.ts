@@ -166,7 +166,7 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 			subscription.missedAtRegistration = missedEntries(databaseSubscriptions);
 			// registered while a transaction is being delivered: it gets that transaction's remaining records only
 			if (databaseSubscriptions.dispatching || databaseSubscriptions.passYielded)
-				subscription.joinedTransaction = databaseSubscriptions.lastTxnTime;
+				subscription.joinedTransaction = { key: databaseSubscriptions.lastTxnTime, log: dispatchedLog };
 		}
 	} else if (committedThrough !== undefined) subscription.localResumeStart = committedThrough;
 	return subscription;
@@ -238,6 +238,13 @@ export function dispatchingPlaceBefore(): { sequence: number; offset: number } |
  */
 export function missedSinceRegistered(subscription: any): boolean {
 	return missedEntries(subscription.subscriptions?.tables?.envs) !== subscription.missedAtRegistration;
+}
+
+/** Whether the entry being dispatched is of the transaction `subscription` registered part way through. */
+export function inJoinedTransaction(subscription: any, key: number): boolean {
+	const joined = subscription.joinedTransaction;
+	// before tracking started, the log the transaction is in was not read
+	return joined !== undefined && joined.key === key && (joined.log === undefined || joined.log === dispatchedLog);
 }
 
 /** Whether a log of the broadcast `subscription` reads from has stopped on a failure: it delivers nothing more. */
@@ -529,7 +536,7 @@ class Subscription extends IterableEventQueue {
 	/** The broadcast tracks log positions for it (`logPositions`), and its events carry their log and position. */
 	declare keepsCursors?: boolean;
 	declare missedAtRegistration?: number;
-	declare joinedTransaction?: number;
+	declare joinedTransaction?: { key: number; log: string | undefined };
 	declare registeredThrough?: number;
 	declare unresumableThrough?: number;
 	/**
@@ -959,7 +966,8 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 				const tableSubscriptions = subscriptions[auditRecord.tableId];
 				if (tableSubscriptions) {
 					const recordId = auditRecord.recordId;
-					if (recordId === undefined) {
+					// a damaged key can decode to null, which routes a record's change to the root alone
+					if (recordId === undefined || (recordId === null && auditRecord.type !== 'message')) {
 						noteUnrouted(subscriptions);
 						if (trackProgress) {
 							// a record id that failed to decode cannot be routed, so its subscribers miss it

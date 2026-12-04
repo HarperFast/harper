@@ -685,6 +685,65 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 			assert.throws(() => T.readLogEvents(), { statusCode: 400 });
 		});
 
+		it('yields nothing of a transaction one of whose records it can not read', async () => {
+			const T = tableInOwnDatabase();
+			const from = T.getLogHeads();
+			await transaction(async (txn) => {
+				await T.put('first', { value: 'first' }, txn);
+				await T.put('second', { value: 'second' }, txn);
+			});
+			const getRange = T.auditStore.getRange;
+			T.auditStore.getRange = function (options) {
+				const range = getRange.call(this, options);
+				const iterate = range[Symbol.iterator].bind(range);
+				range[Symbol.iterator] = function* () {
+					const iterator = iterate();
+					for (let next = iterator.next(); !next.done; next = iterator.next())
+						yield next.value.recordId === 'second'
+							? Object.defineProperty(Object.create(next.value), 'recordId', { value: undefined })
+							: next.value;
+				};
+				return range;
+			};
+			const yielded = [];
+			try {
+				assert.throws(() => {
+					for (const event of T.readLogEvents({ from })) yielded.push(event);
+				}, ResumeHistoryUnavailableError);
+				assert.deepStrictEqual(yielded, []);
+			} finally {
+				T.auditStore.getRange = getRange;
+			}
+		});
+
+		it('checks a file-start through as it checks a from', async () => {
+			const T = tableInOwnDatabase();
+			await T.put('a', { value: 'a' });
+			const heads = T.getLogHeads();
+			const [sequenceNumber] = heads.positions.get('local');
+			assert.throws(
+				() =>
+					T.readLogEvents({
+						from: { ...heads, positions: new Map([['local', [0, 0, 0]]]) },
+						through: { ...heads, positions: new Map([['local', [sequenceNumber + 5, 0, 0]]]) },
+					}),
+				(error) => refusal(error, { local: 'not-found' })
+			);
+			// a file the log has not started is no position either
+			assert.throws(
+				() => T.readLogEvents({ from: { ...heads, positions: new Map([['local', [sequenceNumber + 1, 0, 0]]]) } }),
+				(error) => refusal(error, { local: 'not-found' })
+			);
+			assert.throws(
+				() =>
+					T.readLogEvents({
+						from: heads,
+						through: { ...heads, positions: new Map([['local', [sequenceNumber, 0, 0]]]) },
+					}),
+				{ statusCode: 400 }
+			);
+		});
+
 		it('reads nothing for an empty from', () => {
 			const T = tableInOwnDatabase();
 			const { events, through } = read(T, { from: { ...T.getLogHeads(), positions: new Map() } });
