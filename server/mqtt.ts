@@ -633,6 +633,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		if (closingConnection) return;
 		closingConnection = true;
 		aborted = true;
+		// its DISCONNECT is its last packet: a shutdown must not send another
+		liveConnections.delete(connection);
 		const overflowed = error instanceof SubscriptionOverflowError;
 		if (overflowed) {
 			try {

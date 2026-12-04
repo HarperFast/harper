@@ -161,27 +161,32 @@ export const contentTypes = mediaTypes;
 server.contentTypes = contentTypes as any;
 _assignPackageExport('contentTypes', contentTypes);
 // TODO: Make these monomorphic for faster access. And use a Map
-mediaTypes.set('application/json', {
+const jsonHandler = {
 	serializeStream: streamAsJSON,
 	serialize: JSONStringify,
 	deserialize(data) {
 		return JSONParse(data as any);
 	},
 	q: 0.8,
-});
+};
+mediaTypes.set('application/json', jsonHandler);
 const cborEncoder = new Encoder(PUBLIC_ENCODE_OPTIONS);
-mediaTypes.set('application/cbor', {
+const cborHandler = {
 	serializeStream: cborStream,
 	serialize: cborEncoder.encode,
 	deserialize: cborEncoder.decode,
 	q: 1,
-});
-mediaTypes.set('application/x-msgpack', {
+};
+mediaTypes.set('application/cbor', cborHandler);
+const msgpackHandler = {
 	serializeStream: msgpackStream,
 	serialize: pack,
 	deserialize: unpack,
 	q: 0.9,
-});
+};
+mediaTypes.set('application/x-msgpack', msgpackHandler);
+// encoders that only iterate what they are given and have no error frame of their own
+const failsOnSubscriptionOverflow = new Set<object>([jsonHandler, cborHandler, msgpackHandler]);
 function csvColumns(data: any, target: any, resource: any) {
 	if (typeof data?.getColumns === 'function') return { columns: data.getColumns() };
 	const applied = appliedSelectFor(data, target);
@@ -354,8 +359,6 @@ const eventStreamHandler = {
 	q: 0.8,
 };
 mediaTypes.set('text/event-stream', eventStreamHandler);
-// the encoders that write a subscription's overflow as their own terminal error frame
-const framesSubscriptionOverflow = new Set<object>([ndjsonHandler, eventStreamHandler]);
 mediaTypes.set('application/x-www-form-urlencoded', {
 	deserialize(data) {
 		const stringData = Buffer.isBuffer(data) ? data.toString('utf8') : data;
@@ -676,7 +679,7 @@ export function serialize(responseData, request, responseObject, target?, resour
 				responseData.getColumns = getColumns;
 				if (appliedSelect) appliedSelects.set(responseData, appliedSelect);
 			}
-			if (responseData instanceof IterableEventQueue && !framesSubscriptionOverflow.has(serializer.serializer))
+			if (responseData instanceof IterableEventQueue && failsOnSubscriptionOverflow.has(serializer.serializer))
 				responseData = failingOnOverflow(responseData);
 			const serialized = serializer.serializer.serializeStream(responseData, responseObject, request, target, resource);
 			if (!canCompress) return serialized;
@@ -1054,8 +1057,8 @@ function pipelineOnRead(source: Readable, transform: Transform): Transform {
 const isSubscriptionOverflow = (value: any) => value instanceof SubscriptionOverflowError;
 
 /**
- * A subscription that overflows delivers its error as its last value. An encoder without its own error frame would
- * write that value as a row and end the response cleanly, so the stream fails on it instead.
+ * A subscription that overflows delivers its error as its last value, which JSON, CBOR and MessagePack would write as
+ * a row before ending the response cleanly, so their stream fails on it instead.
  */
 function failingOnOverflow(queue: IterableEventQueue) {
 	return {
