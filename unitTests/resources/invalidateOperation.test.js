@@ -20,11 +20,13 @@ describe('invalidate operation', function () {
 	this.timeout(10_000);
 	let Cached;
 	let Plain;
+	let Intermediate;
 	let origin;
 	let sourceCalls;
 	let held;
 	let failing;
 	let failureCode;
+	let failureStatus;
 	let declining;
 
 	before(async function () {
@@ -36,10 +38,23 @@ describe('invalidate operation', function () {
 		];
 		Cached = table({ table: 'InvalidateCached', database: DATABASE, attributes });
 		Plain = table({ table: 'InvalidatePlain', database: DATABASE, attributes });
+		Intermediate = table({ table: 'InvalidateIntermediate', database: DATABASE, attributes });
+		Intermediate.sourcedFrom(
+			class Edge extends Resource {
+				async get() {
+					return { id: this.getId(), name: 'edge' };
+				}
+			},
+			{ intermediateSource: true }
+		);
 		Cached.sourcedFrom(
 			class Origin extends Resource {
 				static available() {
 					return !declining;
+				}
+				// a caching table's put writes through to its source
+				static put(id, record) {
+					origin.set(id, { ...record });
 				}
 				async get() {
 					const id = this.getId();
@@ -47,7 +62,8 @@ describe('invalidate operation', function () {
 					// read before waiting, as a source request in flight has already read the origin
 					const record = origin.get(id);
 					if (held) await held.promise;
-					if (failing.has(id)) throw Object.assign(new Error('source unavailable'), { code: failureCode });
+					if (failing.has(id))
+						throw Object.assign(new Error('source unavailable'), { code: failureCode, statusCode: failureStatus });
 					return record;
 				}
 			}
@@ -65,6 +81,7 @@ describe('invalidate operation', function () {
 		held = undefined;
 		failing = new Set();
 		failureCode = undefined;
+		failureStatus = undefined;
 		declining = false;
 		// Fill the cache for 1 and 2 only. A fill commits, then releases its record lock, after the read
 		// returns, and a no-cache read that finds the lock held takes that fill's result instead of calling the source.
@@ -138,6 +155,11 @@ describe('invalidate operation', function () {
 	it('accepts hash_values in place of ids', async function () {
 		const result = await invalidateRecords(request({ hash_values: [2] }));
 		assert.deepStrictEqual(result.invalidated_hashes, [2]);
+	});
+
+	it('reports a repeated composite id once', async function () {
+		const result = await invalidateRecords(request({ ids: [['x', 1], ['x', 1], 'x'] }));
+		assert.deepStrictEqual(result.skipped_hashes, [['x', 1], 'x']);
 	});
 
 	it('reports a repeated id once', async function () {
@@ -233,6 +255,36 @@ describe('invalidate operation', function () {
 		assert.strictEqual(cachedName(1), 'one');
 	});
 
+	it('with refresh, reports a record invalidated while its reload was in flight', async function () {
+		const release = hold();
+		const refreshing = invalidateRecords(request({ ids: [1], refresh: true }));
+		await waitFor(() => sourceCalls.length === 1);
+		await Cached.invalidate(1);
+		release();
+		const result = await refreshing;
+		assert.deepStrictEqual(result.refreshed_hashes, []);
+		assert.deepStrictEqual(result.failed_hashes, [1]);
+		assert.strictEqual(cachedName(1), undefined);
+	});
+
+	it('with refresh, counts a record written while its reload was in flight as refreshed and keeps that write', async function () {
+		const release = hold();
+		const refreshing = invalidateRecords(request({ ids: [1], refresh: true }));
+		await waitFor(() => sourceCalls.length === 1);
+		await Cached.put({ id: 1, name: 'one, written' });
+		release();
+		const result = await refreshing;
+		assert.deepStrictEqual(result.refreshed_hashes, [1]);
+		assert.strictEqual(cachedName(1), 'one, written');
+	});
+
+	it('rejects a reload that would serve the cached copy on a source error', async function () {
+		failing.add(1);
+		failureStatus = 503;
+		await assert.rejects(Cached.reloadFromSource(1, { staleIfError: true }), /source unavailable/);
+		assert.strictEqual(cachedName(1), 'one');
+	});
+
 	it('with refresh, waits for the source even when the table allows serving stale records', async function () {
 		Cached.prototype.allowStaleWhileRevalidate = () => true;
 		try {
@@ -272,6 +324,17 @@ describe('invalidate operation', function () {
 			return true;
 		});
 		assert.strictEqual((await Plain.get(1)).name, 'plain');
+	});
+
+	it('refuses a refresh of a table whose only source is an intermediate one', async function () {
+		await assert.rejects(
+			invalidateRecords(request({ table: 'InvalidateIntermediate', ids: [1], refresh: true })),
+			(error) => {
+				assert.strictEqual(error.statusCode, 400);
+				assert.match(error.message, /has no source to reload records from/);
+				return true;
+			}
+		);
 	});
 
 	it('refuses an id that is not a primary key value, invalidating nothing', async function () {

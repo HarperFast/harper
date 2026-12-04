@@ -8,13 +8,14 @@ import { assertDatabaseResidencyAvailable, getDatabases } from './databases.ts';
 import { transaction } from './transaction.ts';
 import { isReadOnlyMode, readOnlyModeError } from './readOnlyMode.ts';
 import { APPLICATION_STATE_MISSING } from '../server/serverHelpers/registeredOperations.ts';
+import { operationLogViewOf } from '../utility/operationLogView.ts';
 import { EVICTED, INVALIDATED } from './Table.ts';
 import type { Context, Id } from './ResourceInterface.ts';
 
-/** Source reloads in flight at once, so a long list does not open a connection per id. */
+// bounds the source calls one request makes at once
 const REFRESH_CONCURRENCY = 8;
 
-export interface InvalidateResponse {
+interface InvalidateResponse {
 	message: string;
 	invalidated_hashes?: Id[];
 	refreshed_hashes?: Id[];
@@ -41,10 +42,27 @@ export async function invalidateRecords(request: any): Promise<InvalidateRespons
 			)
 		);
 	}
-	const ids: Id[] = [...new Set<Id>(request.ids)];
+	// a table whose source getter came only from an intermediate source has nothing to reload from
+	if (value.refresh && !Table.source) {
+		throw notOnThisWorker(
+			new ClientError(`Table '${databaseName}.${request.table}' has no source to reload records from`)
+		);
+	}
+	const ids = distinctIds(request.ids);
 	return value.refresh
-		? refreshRecords(Table, ids, request.hdb_user)
+		? refreshRecords(Table, ids, request.hdb_user, operationLogViewOf(request) !== undefined)
 		: invalidateCachedRecords(Table, ids, request.hdb_user);
+}
+
+// composite keys are arrays, so equal ones are distinct objects
+function distinctIds(ids: Id[]): Id[] {
+	const seen = new Set<unknown>();
+	const seenComposite = new Set<string>();
+	return ids.filter((id) => {
+		if (!Array.isArray(id)) return !seen.has(id) && Boolean(seen.add(id));
+		const identity = JSON.stringify(id, (_key, part) => (typeof part === 'bigint' ? `${part}n` : part));
+		return !seenComposite.has(identity) && Boolean(seenComposite.add(identity));
+	});
 }
 
 // an isolated application registers its tables' sources only on its own worker
@@ -83,7 +101,7 @@ function invalidateCachedRecords(Table: any, ids: Id[], user: any): Promise<Inva
 	});
 }
 
-async function refreshRecords(Table: any, ids: Id[], user: any): Promise<InvalidateResponse> {
+async function refreshRecords(Table: any, ids: Id[], user: any, sealed: boolean): Promise<InvalidateResponse> {
 	const outcomes: ('refreshed' | 'skipped' | 'failed')[] = new Array(ids.length);
 	let next = 0;
 	const refreshNext = async () => {
@@ -98,7 +116,9 @@ async function refreshRecords(Table: any, ids: Id[], user: any): Promise<Invalid
 				await Table.reloadFromSource(id, { user });
 				outcomes[index] = 'refreshed';
 			} catch (error) {
-				harperLogger.warn(`Failed to refresh record ${inspect(id)} of ${Table.tableName} from its source`, error);
+				// a sealed request's ids stay out of the log, and the error names its id
+				if (sealed) harperLogger.warn(`Failed to refresh a record of ${Table.tableName} from its source`);
+				else harperLogger.warn(`Failed to refresh record ${inspect(id)} of ${Table.tableName} from its source`, error);
 				outcomes[index] = 'failed';
 			}
 		}
