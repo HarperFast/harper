@@ -129,6 +129,7 @@ import {
 	dispatchingPositionBefore,
 	dispatchingPlaceBefore,
 	dispatchingLog,
+	inJoinedTransaction,
 	logStopped,
 	missedSinceRegistered,
 	isDispatching,
@@ -11773,6 +11774,27 @@ export function makeTable(options): TableResourceClass {
 			const thisId = request.id ?? null;
 			const inScope = replayScope(thisId, request.isCollection ?? thisId == null, request.onlyChildren);
 			const state = { getFullRecord: true, includeSuperseded: false } as SubscriberState;
+			const logEventFor = (auditRecord: any, range: any): any => {
+				// an entry that failed to decode names no table, so it can not be ruled out
+				if (auditRecord.recordId === undefined && auditRecord.type === undefined)
+					throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
+				if (auditRecord.tableId !== tableId || auditRecord.type === 'evict') return;
+				if (isLockControlType(auditRecord.type)) return;
+				const isReload = auditRecord.type === 'reload';
+				const id = isReload ? null : auditRecord.recordId;
+				// a record whose id failed to decode, or decoded to null, can not be ruled out of the scope either
+				if (id == null && !isReload && auditRecord.type !== 'message')
+					throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
+				if (!isReload && !inScope(id)) return;
+				const event: any = isReload
+					? { id: null, type: 'reload', localTime: auditRecord.txnLogKey, version: auditRecord.version }
+					: eventFromAudit(state, id, auditRecord, auditRecord.txnLogKey, undefined, true);
+				if (!event) return;
+				const place = range.lastPlaceBefore();
+				if (!place) throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
+				event.logPosition = [place.sequence, place.offset, auditRecord.txnLogKey];
+				return event;
+			};
 			function* readLogs() {
 				for (const { logName, log, start, bound, retainedFrom } of plans) {
 					let until: any;
@@ -11791,31 +11813,28 @@ export function makeTable(options): TableResourceClass {
 							logger.debug?.(`Could not open transaction log ${logName} to read from a position`, error);
 							throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
 						}
+						// a purge since the plan, before the read reached the oldest file, would skip what that file held
+						if (retainedFrom !== undefined && auditStore.filePurged(log, retainedFrom))
+							throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
+						// a transaction's events go out once all of its entries were read: every one carries the position after it
+						let pending: any[] = [];
 						for (const auditRecord of range) {
-							// an entry that failed to decode names no table, so it can not be ruled out
-							if (auditRecord.recordId === undefined && auditRecord.type === undefined)
-								throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
-							if (auditRecord.tableId !== tableId || auditRecord.type === 'evict') continue;
-							if (isLockControlType(auditRecord.type)) continue;
-							const isReload = auditRecord.type === 'reload';
-							const id = isReload ? null : auditRecord.recordId;
-							// a record whose id failed to decode, or decoded to null, can not be ruled out of the scope either
-							if (id == null && !isReload && auditRecord.type !== 'message')
-								throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
-							if (!isReload && !inScope(id)) continue;
-							const event: any = isReload
-								? { id: null, type: 'reload', localTime: auditRecord.txnLogKey, version: auditRecord.version }
-								: eventFromAudit(state, id, auditRecord, auditRecord.txnLogKey, undefined, true);
-							if (!event) continue;
-							const place = range.lastPlaceBefore();
-							if (!place) throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
-							event.logName = logName;
-							event.logPosition = [place.sequence, place.offset, auditRecord.txnLogKey];
-							yield event;
-							// the caller can come back after the database closed, and the range has read ahead on its handle
-							if (auditStore.rootStore.status !== 'open')
-								throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
+							const event = logEventFor(auditRecord, range);
+							if (event) {
+								event.logName = logName;
+								pending.push(event);
+							}
+							if (!auditRecord.endTxn) continue;
+							const whole = pending;
+							pending = [];
+							for (const ready of whole) {
+								yield ready;
+								// the caller can come back after the database closed, and the range has read ahead on its handle
+								if (auditStore.rootStore.status !== 'open')
+									throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
+							}
 						}
+						if (pending.length > 0) throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
 						const refusal = unreadableLogRefusal(range);
 						if (refusal) throw refusal;
 						// a purge during the read removed a file of a log read from its oldest retained one
@@ -13919,9 +13938,9 @@ export function makeTable(options): TableResourceClass {
 					// missed between them
 					if (missedSinceRegistered(state.subscription)) throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
 					// a transaction delimiter is no log entry, and a transaction this joined part way through is not whole here
-					if (auditRecord.txnLogKey !== undefined && auditRecord.txnLogKey !== state.subscription.joinedTransaction) {
+					if (auditRecord.txnLogKey !== undefined && !inJoinedTransaction(state.subscription, auditRecord.txnLogKey)) {
 						// a damaged key can decode to null, which names no record
-						if (id == null && auditRecord.type !== 'message')
+						if (id == null && auditRecord.type !== 'message' && auditRecord.type !== 'reload')
 							throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
 						const place = dispatchingPlaceBefore();
 						if (!place) throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
@@ -13973,7 +13992,7 @@ export function makeTable(options): TableResourceClass {
 	/** Whether a replayed entry's id is in the subscription's scope, as live routing decides it. */
 	function replayScope(thisId: Id, isCollection: boolean, onlyChildren: boolean | undefined): (id: Id) => boolean {
 		const subscribedKey = keyArrayToString(thisId);
-		// the key hierarchy the broadcast walks for a record (`notifyFromTransactionData`), and the depths it delivers at
+		// the walk `notifyFromTransactionData` makes
 		return (id: Id): boolean => {
 			let key = keyArrayToString(id);
 			let ancestorLevel = 0;

@@ -1111,19 +1111,24 @@ export class RocksTransactionLogStore extends EventEmitter {
 				// nothing is read from `end` on: what follows can be a transaction of any size
 				if (from.sequence === end.sequence && from.offset >= end.offset) return from;
 				let start = place ?? from;
+				// entries of a transaction not yet ended were read before `end`
+				let begun = false;
 				for (;;) {
 					const { value: entry, done } = reader.next();
 					if (done) break;
 					if (!entry.endTxn) {
+						const at = reader.position;
 						// the read of the file before runs into the file `end` is in, at or past `end`
-						if (sequence !== end.sequence && reader.position.sequence !== sequence) break;
+						if (sequence !== end.sequence && at.sequence !== sequence) break;
+						if (at.sequence < end.sequence || (at.sequence === end.sequence && at.offset <= end.offset)) begun = true;
 						continue;
 					}
 					const after = reader.position;
 					if (after.sequence > end.sequence || (after.sequence === end.sequence && after.offset > end.offset)) {
-						if (sequence === end.sequence) partial = true;
+						if (sequence === end.sequence && begun) partial = true;
 						break;
 					}
+					begun = false;
 					found = { sequence: start.sequence, offset: start.offset, timestamp: entry.timestamp };
 					foundEnd = after;
 					if (after.sequence === end.sequence && after.offset === end.offset) break;
@@ -1208,12 +1213,12 @@ export class RocksTransactionLogStore extends EventEmitter {
 	async remove() {}
 }
 
-/** Whether a log query returns every committed entry from where it starts, so none is skipped between two it returns. */
 /** Before the first transaction of file `sequence`: a position for a log none of whose transactions is retained. */
 function fileFrontier(sequence: number): LogPosition {
 	return { sequence, offset: 0, timestamp: 0 };
 }
 
+/** Whether a log query returns every committed entry from where it starts, so none is skipped between two it returns. */
 function readsEveryEntry(queryOptions: any): boolean {
 	return (
 		!queryOptions.start &&
