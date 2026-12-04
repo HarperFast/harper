@@ -134,7 +134,7 @@ A report replaces the key's previous status, message and error. The message is t
 
 #### Expiry
 
-With `expires`, a `problem` report returns to `healthy` after that many seconds, unless the key was reported again in the meantime. Reporting the key again with the same `expires` restarts the countdown. Without `expires`, or with a value that does not convert to a positive finite number, the status stays until a `resolves` call or a later report replaces it. Use `expires` for events that recover on their own, such as a rejected request, and `resolves` for conditions your code can see end, such as a lost connection.
+With `expires`, a `problem` report returns to `healthy` after that many seconds, unless the key was reported again in the meantime. Reporting the key again with the same `expires` restarts the countdown. Without `expires`, or with a value that does not convert to a positive finite number, the status stays until a `resolves` call or a later report replaces it, or the thread that reported it exits (see [Threads](#threads)). Use `expires` for events that recover on their own, such as a rejected request, and `resolves` for conditions your code can see end, such as a lost connection.
 
 An entry's `latestMessage` in `get_status` never comes from a `healthy` report, so the message of a `resolves` call and the `Auto-expired` message an expiry sets do not show there. They can show under `abnormalities` while another thread still reports the problem. An expiry writes no log entry. It is a timer, not a check: the `healthy` it sets means only that the key was not reported again in time, not that anything confirmed the recovery.
 
