@@ -165,8 +165,28 @@ describe('search_by_conditions on a vector index', () => {
 		);
 	});
 
+	it('refuses a malformed vector operand as a client error', async () => {
+		for (const keys of [{ target: [1, '0.1', 0] }, { target: 'apple' }, { ef: 1.5 }, { filterExpansion: -1 }])
+			await assert.rejects(
+				searchByConditions(request({ conditions: [threshold(keys)] })),
+				(error) => error.statusCode === 400,
+				JSON.stringify(keys)
+			);
+	});
+
+	it('deletes by a condition with a leftover text key on a table with no @embed attribute, as it searches', async () => {
+		await Vectors.put('e', { tag: 'gone', vec: [0, 1, 1] });
+		await Vectors.delete({ conditions: [{ attribute: 'tag', value: 'gone', text: 'unused' }] });
+		assert.equal(await Vectors.get('e'), undefined);
+	});
+
 	it('refuses a malformed condition as a client error', async () => {
-		for (const conditions of [[null], [5]])
+		for (const conditions of [
+			[null],
+			[5],
+			[{ operator: 'and', conditions: [null] }],
+			[{ operator: 'and', conditions: [{ operator: 'or', conditions: { attribute: 'tag', value: 'odd' } }] }],
+		])
 			await assert.rejects(searchByConditions(request({ conditions })), (error) => error.statusCode === 400);
 	});
 

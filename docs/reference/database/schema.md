@@ -867,7 +867,7 @@ This form is useful when you want to bound result quality by a similarity cutoff
 }
 ```
 
-<VersionBadge type="changed" version="v5.4.0" /> A threshold condition can sit beside other conditions and inside [relationship conditions](../resources/resource-api.md#conditions-on-a-to-many-relationship), on a path such as `['product', 'textEmbeddings']` or in `products[...]`. When another condition drives the search, each candidate is checked against its exact distance in the condition's metric, so every returned record is within the threshold. When the threshold drives the search, it is answered by the index and, like a vector sort, returns at most `ef` candidates. Wherever it sits, a threshold condition needs `target` and an `lt` or `le` comparator; any other comparator with `target` is rejected with a 400.
+<VersionBadge type="changed" version="v5.4.0" /> A threshold condition can sit beside other conditions and inside [relationship conditions](../resources/resource-api.md#conditions-on-a-to-many-relationship), on a path such as `['product', 'textEmbeddings']` or in `products[...]`. When another condition drives the search, each candidate is checked against its exact distance in the condition's metric, so every returned record is within the threshold. When the threshold drives the search, it is answered by the index and, like a vector sort, returns at most `ef` candidates. Wherever it sits, a threshold condition needs `target` (or `text`, see [Searching by Text](#searching-by-text)) and an `lt` or `le` comparator; any other comparator with `target` is rejected with a 400.
 
 ### Selecting the Distance
 

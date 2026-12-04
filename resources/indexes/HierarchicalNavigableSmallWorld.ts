@@ -296,17 +296,6 @@ type Node = {
 	primaryKey: string;
 	[level: number]: Connection[];
 };
-/**
- * Represents a Hierarchical Navigable Small World (HNSW) index for approximate nearest neighbor search.
- * This implementation is based on hierarchical graph navigation to efficiently index and search high-dimensional vectors.
- * A HNSW is basically a multi-dimensional skip list. Each node has (potentially) higher levels that are used for quickly
- * traversing the graph get in the neighborhood of the node, and then lower levels are used to more accurately find the
- * closest neighbors.
- *
- * This implementation is based on the paper "Efficient and Robust Approximate Nearest Neighbor Search in High Dimensions"
- * (mostly influenced AI's contributions)
- */
-/** The operations API spells a threshold `less_than`; like every other index, this one resolves the alias at execution. */
 function thresholdComparator(comparator: string): string {
 	return ALTERNATE_COMPARATOR_NAMES[comparator] ?? comparator;
 }
@@ -317,7 +306,16 @@ function missingTarget(text: unknown): ClientError {
 			: 'A condition with text is embedded only on an @embed attribute, in conditions given as an array'
 	);
 }
-
+/**
+ * Represents a Hierarchical Navigable Small World (HNSW) index for approximate nearest neighbor search.
+ * This implementation is based on hierarchical graph navigation to efficiently index and search high-dimensional vectors.
+ * A HNSW is basically a multi-dimensional skip list. Each node has (potentially) higher levels that are used for quickly
+ * traversing the graph get in the neighborhood of the node, and then lower levels are used to more accurately find the
+ * closest neighbors.
+ *
+ * This implementation is based on the paper "Efficient and Robust Approximate Nearest Neighbor Search in High Dimensions"
+ * (mostly influenced AI's contributions)
+ */
 export class HierarchicalNavigableSmallWorld {
 	static useObjectStore = true;
 	static numericOptions = new Set([
@@ -2287,6 +2285,7 @@ export class HierarchicalNavigableSmallWorld {
 		comparator: string,
 		value: number
 	): ((recordVector: number[] | Int8Array) => boolean) | undefined {
+		comparator = thresholdComparator(comparator);
 		if (comparator === 'sort') return;
 		if (comparator !== 'lt' && comparator !== 'le' && searchCondition.target === undefined) return;
 		if (comparator !== 'lt' && comparator !== 'le')

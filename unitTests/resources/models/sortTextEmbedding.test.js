@@ -2277,6 +2277,47 @@ describe('Vector search by sort text on an @embed attribute', () => {
 				assert.equal(embed.calls.length, 0);
 			});
 
+		for (const [label, run] of [
+			['a search', (query) => fromAsync(Doc.search(query))],
+			['a delete', (query) => Doc.delete(query)],
+		])
+			it(`refuses iterator conditions with text in ${label} that also sorts by text, without embedding them`, async () => {
+				const conditions = (function* () {
+					yield near('orchard fruit');
+					yield { attribute: 'tag', value: 'even' };
+				})();
+				await assert.rejects(
+					async () => run({ operator: 'or', conditions, sort: { attribute: 'embedding', text: 'red fruit' } }),
+					(error) => error.statusCode === 400 && /given as an array/.test(error.message)
+				);
+				assert.ok(queryCalls().every((call) => !call.input.includes('orchard fruit')));
+				assert.equal((await fromAsync(Doc.search({ select: ['id'] }))).length, 4);
+			});
+
+		it("searches by its own copy of another condition's array operand, made before the model call", async () => {
+			const between = { attribute: 'id', comparator: 'between', value: [1, 2] };
+			const release = embed.hold();
+			const results = Doc.search({ conditions: [near('orchard fruit'), between], select: ['content'] });
+			try {
+				await waitFor(() => queryCalls().length === 1);
+				between.value[0] = 3;
+				between.value[1] = 4;
+			} finally {
+				release();
+			}
+			assert.deepEqual(contents(await fromAsync(results)), ['apple', 'apricot']);
+		});
+
+		it('answers a REST QUERY whose threshold condition has text', async () => {
+			const response = await rest([Doc])(
+				'QUERY',
+				'/SortTextEmbedDoc/',
+				{ conditions: [near('orchard fruit')], select: ['content'] },
+				{ accept: 'application/json' }
+			);
+			assert.deepEqual(contents(JSON.parse(await bodyOf(response))), ['apple', 'apricot']);
+		});
+
 		it('refuses a delete that would embed a text, before it calls the model or deletes a row', async () => {
 			await assert.rejects(
 				Doc.delete({ conditions: [near('orchard fruit')] }),
@@ -2320,6 +2361,32 @@ describe('Vector search by sort text on an @embed attribute', () => {
 			});
 			const results = Article.search({
 				conditions: [{ attribute: 'search', comparator: 'matches', value: 'apple' }, near('orchard fruit')],
+			});
+			assert.equal(queryCalls().length, 1);
+			results.onDone?.();
+		});
+
+		it('keeps a descending $score sort beside a full-text condition and a threshold text', function () {
+			if (process.env.HARPER_STORAGE_ENGINE === 'lmdb') this.skip(); // full-text indexes need RocksDB
+			const Article = table({
+				table: 'ThresholdTextScoreDoc',
+				database: 'test',
+				audit: true,
+				attributes: [
+					{ name: 'id', type: 'ID', isPrimaryKey: true },
+					{ name: 'title', type: 'String' },
+					{
+						name: 'embedding',
+						type: 'Array',
+						embed: { source: 'title', model: 'doc-model' },
+						indexed: { type: 'HNSW', distance: 'cosine' },
+					},
+				],
+				fullTextIndexes: [{ name: 'search', fields: [{ name: 'title', weight: 1 }], analyzer: 'english@2' }],
+			});
+			const results = Article.search({
+				conditions: [{ attribute: 'search', comparator: 'matches', value: 'apple' }, near('orchard fruit')],
+				sort: { attribute: '$score', descending: true },
 			});
 			assert.equal(queryCalls().length, 1);
 			results.onDone?.();

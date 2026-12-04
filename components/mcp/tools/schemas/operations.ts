@@ -18,6 +18,7 @@
  * `{ type: 'object' }` schema and a runtime-validates-as-it-goes posture
  * — better than silently dropping them from the tool surface.
  */
+import { FULL_TEXT_COMPARATORS } from '../../../../resources/indexes/fullTextQueryProtocol.ts';
 
 /** Permissive default for any opted-in operation that doesn't have a hand-curated schema yet. */
 export const PERMISSIVE_SCHEMA: object = {
@@ -35,8 +36,11 @@ const SEARCH_COMPARATORS = [
 	'greater_than_equal',
 	'less_than',
 	'less_than_equal',
+	'lt',
+	'le',
 	'between',
 	'not_equal',
+	...FULL_TEXT_COMPARATORS,
 ];
 const VECTOR_SEARCH_PROPERTIES = {
 	target: { type: 'array', items: { type: 'number' }, description: 'The vector to measure distance from.' },

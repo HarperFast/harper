@@ -77,6 +77,17 @@ export type SearchByConditionsRequest = Query &
 		operator?: Operator;
 	};
 
+// JSON can carry what search() never sees from code: a string in a vector, or a fractional budget
+function validateVectorOperands(condition: DirectCondition) {
+	const { target, ef, filterExpansion } = condition;
+	if (target !== undefined && !(Array.isArray(target) && target.every((element) => Number.isFinite(element))))
+		throw new ClientError('A condition target must be an array of numbers');
+	if (ef !== undefined && !(Number.isInteger(ef) && ef > 0))
+		throw new ClientError('A condition ef must be a positive integer');
+	if (filterExpansion !== undefined && !(Number.isFinite(filterExpansion) && filterExpansion > 0))
+		throw new ClientError('A condition filterExpansion must be a positive number');
+}
+
 function afterOpening(results: any) {
 	const opening = searchOpening(results);
 	return opening
@@ -105,16 +116,22 @@ export class ResourceBridge extends BridgeMethods {
 			throw new ClientError(`Table ${searchObject.table} not found`);
 		}
 
-		// a missing list is the validator's 400
-		if (Array.isArray(searchObject.conditions)) searchObject.conditions = searchObject.conditions.map(mapCondition);
+		if (Array.isArray(searchObject.conditions)) searchObject.conditions = searchObject.conditions.map(mapTopCondition);
+		// the validator answers a malformed top-level entry; it does not look inside a group
+		function mapTopCondition(condition: Condition) {
+			return condition == null || typeof condition !== 'object' ? condition : mapCondition(condition);
+		}
 		function mapCondition(condition: Condition) {
-			if (condition == null || typeof condition !== 'object') return condition;
+			if (condition == null || typeof condition !== 'object')
+				throw new ClientError('Each condition in a group must be an object');
 			if ('conditions' in condition && condition.conditions) {
-				if (Array.isArray(condition.conditions)) condition.conditions = condition.conditions.map(mapCondition);
+				if (!Array.isArray(condition.conditions)) throw new ClientError("A group's conditions must be an array");
+				condition.conditions = condition.conditions.map(mapCondition);
 				return condition;
 			} else {
 				const c = condition as DirectCondition;
 				validateFullTextScoringOptions(c, fullTextComparatorMode(c.comparator ?? c.search_type));
+				validateVectorOperands(c);
 				return {
 					attribute: c.attribute ?? c.search_attribute,
 					comparator: c.comparator ?? c.search_type,

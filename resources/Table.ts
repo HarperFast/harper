@@ -1242,6 +1242,20 @@ function conditionsHaveText(target: any): boolean {
 	if (Array.isArray(conditions)) return listHasText(conditions);
 	return !conditions[Symbol.iterator] && listHasText([conditions]);
 }
+/** cloneConditions, also copying array operands, which a search deferred behind a model call reads later. */
+function copyConditionOperands(conditions: any[]): any[] {
+	const copies = cloneConditions(conditions);
+	const pending = [copies];
+	while (pending.length) {
+		for (const condition of pending.pop()) {
+			if (condition == null || typeof condition !== 'object' || Array.isArray(condition)) continue;
+			if (Array.isArray(condition.value)) condition.value = condition.value.slice();
+			if (Array.isArray(condition.target)) condition.target = condition.target.slice();
+			if (Array.isArray(condition.conditions)) pending.push(condition.conditions);
+		}
+	}
+	return copies;
+}
 function listHasText(conditions: any[]): boolean {
 	for (const condition of conditions) {
 		if (condition == null || typeof condition !== 'object') continue;
@@ -8931,8 +8945,8 @@ export function makeTable(options): TableResourceClass {
 
 		async delete(target: RequestTargetOrId): Promise<boolean> {
 			if (isSearchTarget(target)) {
-				// an embedded text finds approximate neighbors, which is no way to choose rows to delete
-				if (conditionsHaveText(target))
+				// approximate neighbors are no way to choose rows to delete
+				if (TableResource.embedAttributes.length > 0 && conditionsHaveText(target))
 					throw new ClientError('A delete can not embed text; give its vector condition a target');
 				let scanTarget = target;
 				if ((target as any).checkPermission && (this.constructor as any).loadAsInstance === false) {
@@ -14985,7 +14999,6 @@ export function makeTable(options): TableResourceClass {
 		id: any,
 		conditionText: boolean
 	): SearchEmbedding | undefined {
-		// a holder is a sort level or a condition, whose text becomes its target
 		let textsByAttribute: Map<string, { attribute: any; holders: any[] }> | undefined;
 		let texts = 0;
 		const addText = (holder: any, kind: string) => {
@@ -15022,7 +15035,8 @@ export function makeTable(options): TableResourceClass {
 			if (order !== sort) assertSortAttribute(order.attribute);
 			addText(order, 'sort');
 		}
-		if (!textsByAttribute && !conditionText) return;
+		const sortText = Boolean(textsByAttribute);
+		if (!sortText && !conditionText) return;
 		// read once, so a one-shot iterator gives the preflight and the search the same conditions
 		const conditionList = searchConditions(target);
 		const textConditions = [];
@@ -15050,11 +15064,10 @@ export function makeTable(options): TableResourceClass {
 					collectConditionTexts(condition.conditions, related || isRelationshipGroup(condition));
 			}
 		};
-		// the caller can change its conditions while the model answers, so the search uses a copy made now
-		const conditions = listHasText(conditionList) ? cloneConditions(conditionList) : conditionList;
-		if (conditions !== conditionList) collectConditionTexts(conditions, false);
+		// the caller can change its conditions and sort while the model answers, so the search uses copies made now
+		const conditions = conditionText ? copyConditionOperands(conditionList) : conditionList;
+		if (conditionText) collectConditionTexts(conditions, false);
 		if (!textsByAttribute) return;
-		// likewise its sort objects
 		const captured = sort && copySortChain(sort);
 		if (sort) {
 			const copies = new Map();
@@ -15062,7 +15075,7 @@ export function makeTable(options): TableResourceClass {
 			for (const group of textsByAttribute.values())
 				group.holders = group.holders.map((holder) => copies.get(holder) ?? holder);
 		}
-		for (let order = sort; order; order = order.next) {
+		for (let order = sortText && sort; order; order = order.next) {
 			if (order.text !== undefined) continue;
 			if (fullTextFieldNames) assertRecordField(order.attribute);
 			if (order !== sort) assertSortAttribute(order.attribute);
@@ -15076,7 +15089,7 @@ export function makeTable(options): TableResourceClass {
 			target,
 			context
 		).conditions;
-		if (sort) {
+		if (sortText) {
 			if (
 				TableResource.fullTextIndexes.length > 0 &&
 				conditionsContainFullText(prepared, TableResource.fullTextIndexes)
@@ -15138,7 +15151,6 @@ export function makeTable(options): TableResourceClass {
 		return {
 			sort: (context?.signal ? settleOrAbort(Promise.all(embedded), context.signal) : Promise.all(embedded)).then(
 				() => {
-					// the search reads this copy of the conditions only after this
 					for (const condition of textConditions) {
 						condition.target = vectors.get(condition);
 						delete condition.text;

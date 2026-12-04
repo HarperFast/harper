@@ -224,13 +224,15 @@ export type FullTextScoringClause = {
 	fuzzyTranspositions?: boolean;
 };
 
+/** On a vector attribute, a threshold condition's value is a distance. */
+type VectorThreshold<Value> = Value extends ArrayLike<number> ? number : never;
 interface TypedDirectCondition<Record extends object, Property extends keyof Record> {
 	attribute?: keyof Record | Array<keyof Record> | string | string[];
 	search_attribute?: keyof Record | Array<keyof Record> | string | string[];
 	comparator?: Comparator;
 	search_type?: Comparator;
-	value?: Record[Property] | Record[Property][];
-	search_value?: Record[Property] | Record[Property][];
+	value?: Record[Property] | Record[Property][] | VectorThreshold<Record[Property]>;
+	search_value?: Record[Property] | Record[Property][] | VectorThreshold<Record[Property]>;
 	/** Optional source-field restriction for a named full-text index. */
 	fields?: string[];
 	/** Scale this full-text clause score without changing match eligibility; finite float32 0–100. */
