@@ -173,6 +173,9 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 			databaseSubscriptions.cursorConsumers = (databaseSubscriptions.cursorConsumers || 0) + 1;
 			subscription.keepsCursors = true;
 			subscription.missedAtRegistration = missedEntries(databaseSubscriptions);
+			// registered while a transaction is being delivered: it gets that transaction's remaining records only
+			if (databaseSubscriptions.dispatching || databaseSubscriptions.passYielded)
+				subscription.joinedTransaction = databaseSubscriptions.lastTxnTime;
 		}
 	} else if (committedThrough !== undefined) subscription.localResumeStart = committedThrough;
 	return subscription;
@@ -244,6 +247,11 @@ export function dispatchingPlaceBefore(): { sequence: number; offset: number } |
  */
 export function missedSinceRegistered(subscription: any): boolean {
 	return missedEntries(subscription.subscriptions?.tables?.envs) !== subscription.missedAtRegistration;
+}
+
+/** Whether a log of the broadcast `subscription` reads from has stopped on a failure: it delivers nothing more. */
+export function logStopped(subscription: any): boolean {
+	return rangeFailures(subscription.subscriptions?.tables?.envs?.auditStore?.subscriptionLogRange) > 0;
 }
 
 /** Entries the broadcast of a database could not read or route: a failed or corrupt log stops without one. */
@@ -530,6 +538,7 @@ class Subscription extends IterableEventQueue {
 	/** The broadcast tracks log positions for it (`logPositions`), and its events carry their log and position. */
 	declare keepsCursors?: boolean;
 	declare missedAtRegistration?: number;
+	declare joinedTransaction?: number;
 	declare registeredThrough?: number;
 	declare unresumableThrough?: number;
 	/**

@@ -13,6 +13,7 @@ const { join } = require('node:path');
 const { tmpdir } = require('node:os');
 const { openAuditStore } = require('#src/resources/auditStore');
 const { LOG_START } = require('#src/resources/subscriptionCheckpoint');
+const { planLogRead, positionSource } = require('#src/resources/logPositions');
 
 const isRocksDB = process.env.HARPER_STORAGE_ENGINE !== 'lmdb';
 
@@ -145,7 +146,7 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 			subscription.end();
 		});
 
-		it('name a transaction by where the one before it ended, even when tracking starts inside it', async () => {
+		it('leave untagged the rest of a transaction a subscription joined part way through', async () => {
 			const T = tableInOwnDatabase();
 			await T.put('seed', { value: 'seed' });
 			const tracked = collector();
@@ -166,9 +167,11 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 			await waitFor(() => tracked.values().includes('d'));
 			const [, bc, d] = transactionsOf(localLog(T));
 			const positions = Object.fromEntries(tracked.events.map((event) => [event.value.value, event.logPosition]));
-			if ('c' in positions)
-				assert.deepStrictEqual(positions.c, bc.saved, 'the rest of the transaction it started inside');
+			// it got only the rest of the transaction it joined, which is not whole here
+			assert.ok('c' in positions && !('b' in positions));
+			assert.strictEqual(positions.c, undefined);
 			assert.deepStrictEqual(positions.d, d.saved);
+			assert.ok(bc);
 			starter.end();
 			late.then((subscription) => subscription.end());
 		});
@@ -271,6 +274,24 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 					if (entry.endTxn)
 						assert.deepStrictEqual([place.sequence, place.offset, entry.txnLogKey], continuous.get(entry.txnLogKey));
 				}
+				// a file whose start can not be found stops the range's positions in that log, and nothing else
+				const findFileStart = store.fileStart;
+				store.fileStart = () => {
+					throw new Error('no file');
+				};
+				const failing = store.getRange({
+					startPositions: new Map([['files', LOG_START]]),
+					onlyNamedLogs: true,
+					trackPositions: true,
+				});
+				let returned = 0;
+				let unnamed = 0;
+				for (const _entry of failing) {
+					returned++;
+					if (!failing.lastPlaceBefore()) unnamed++;
+				}
+				store.fileStart = findFileStart;
+				assert.ok(returned > 0 && unnamed > 0 && unnamed < returned);
 				// a place between transactions, once found, is found again without reading the log
 				const last = transactions.at(-1);
 				const fileStart = store.fileStart(log, last.end.sequence);
@@ -283,6 +304,65 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 			} finally {
 				rootStore.close();
 				rmSync(scratch, { recursive: true, force: true });
+			}
+		});
+
+		it('name a log none of whose transactions is retained by the start of the file its next one goes to', async () => {
+			const scratch = mkdtempSync(join(tmpdir(), 'harper-log-positions-purged-'));
+			const rootStore = new RocksDatabase(scratch, { transactionLogMaxSize: 128 }).open();
+			try {
+				const store = openAuditStore(rootStore);
+				const log = rootStore.useLog('idle');
+				store.loadLogs();
+				const vector = (positions) => ({ ...positionSource(store), positions: new Map(Object.entries(positions)) });
+				assert.deepStrictEqual(store.committedHead(log), LOG_START, 'never written');
+				await rootStore.transaction(async (transaction) => {
+					log.addEntry(Buffer.alloc(40, 1), transaction.id);
+					rootStore.putSync('a', 1, { transaction });
+				});
+				rootStore.flushSync();
+				rootStore.purgeLogs({ before: Date.now() + 100_000 });
+				assert.strictEqual(log.getStats().fileCount, 0);
+				const head = store.committedHead(log);
+				assert.strictEqual(head.timestamp, 0);
+				assert.ok(head.sequence > 1);
+				const frontier = [head.sequence, 0, 0];
+				assert.deepStrictEqual(planLogRead(store, vector({ idle: frontier }), vector({ idle: frontier })).plans, []);
+				// the zero position the log had before it was written is not usable: what it held is gone
+				assert.throws(
+					() => planLogRead(store, vector({ idle: [0, 0, 0] }), vector({ idle: frontier })),
+					(error) => refusal(error, { idle: 'purged' })
+				);
+				await rootStore.transaction(async (transaction) => {
+					log.addEntry(Buffer.alloc(40, 2), transaction.id);
+					rootStore.putSync('b', 1, { transaction });
+				});
+				const after = store.committedHead(log);
+				const read = planLogRead(
+					store,
+					vector({ idle: frontier }),
+					vector({ idle: [after.sequence, after.offset, after.timestamp] })
+				);
+				assert.strictEqual(read.plans.length, 1);
+				assert.deepStrictEqual(read.plans[0].start, LOG_START);
+			} finally {
+				rootStore.close();
+				rmSync(scratch, { recursive: true, force: true });
+			}
+		});
+
+		it('are refused while a log of the database has stopped on a read failure', async () => {
+			const T = tableInOwnDatabase();
+			const ordinary = await T.subscribe({ omitCurrent: true, listener: () => {} });
+			T.auditStore.subscriptionLogRange.failedLogs.add('a-peer');
+			try {
+				await assert.rejects(
+					() => T.subscribe({ omitCurrent: true, logPositions: true }),
+					ResumeHistoryUnavailableError
+				);
+			} finally {
+				T.auditStore.subscriptionLogRange.failedLogs.delete('a-peer');
+				ordinary.end();
 			}
 		});
 
@@ -564,27 +644,28 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 			}
 		});
 
-		it('fails when a record of the table has an id it can not read', async () => {
-			const T = tableInOwnDatabase();
-			const from = T.getLogHeads();
-			await T.put('a', { value: 'a' });
-			const getRange = T.auditStore.getRange;
-			T.auditStore.getRange = function (options) {
-				const range = getRange.call(this, options);
-				const iterate = range[Symbol.iterator].bind(range);
-				range[Symbol.iterator] = function* () {
-					const iterator = iterate();
-					for (let next = iterator.next(); !next.done; next = iterator.next())
-						yield Object.defineProperty(Object.create(next.value), 'recordId', { value: undefined });
+		for (const damaged of [undefined, null])
+			it(`fails when a record of the table has an id it can not read (${damaged})`, async () => {
+				const T = tableInOwnDatabase();
+				const from = T.getLogHeads();
+				await T.put('a', { value: 'a' });
+				const getRange = T.auditStore.getRange;
+				T.auditStore.getRange = function (options) {
+					const range = getRange.call(this, options);
+					const iterate = range[Symbol.iterator].bind(range);
+					range[Symbol.iterator] = function* () {
+						const iterator = iterate();
+						for (let next = iterator.next(); !next.done; next = iterator.next())
+							yield Object.defineProperty(Object.create(next.value), 'recordId', { value: damaged });
+					};
+					return range;
 				};
-				return range;
-			};
-			try {
-				assert.throws(() => [...T.readLogEvents({ from })], ResumeHistoryUnavailableError);
-			} finally {
-				T.auditStore.getRange = getRange;
-			}
-		});
+				try {
+					assert.throws(() => [...T.readLogEvents({ from })], ResumeHistoryUnavailableError);
+				} finally {
+					T.auditStore.getRange = getRange;
+				}
+			});
 
 		it('is refused on a table without auditing, whose writes leave no log entry', () => {
 			const T = table({

@@ -8,6 +8,7 @@ import {
 } from '../utility/errors/hdbError.ts';
 import { getDatabaseGeneration } from './auditStore.ts';
 import {
+	LOG_START,
 	comparePositions,
 	loadPosition,
 	savePosition,
@@ -32,6 +33,8 @@ export interface LogReadPlan {
 	log: TransactionLog;
 	start: LogPosition;
 	bound: { sequence: number; offset: number };
+	/** A read from before every retained transaction is complete only while this file is still retained. */
+	retainedFrom?: number;
 }
 
 export const NOT_ROCKSDB = 'Transaction log positions require a RocksDB database';
@@ -83,7 +86,7 @@ export function planLogRead(
 	const ends = new Map<string, SavedPosition>();
 	const boundTo = sourceMismatch(from, here) ?? (through && sourceMismatch(through, here));
 	for (const [logName, saved] of from.positions) {
-		const start = loadPosition(saved);
+		const start = loadLogPosition(saved);
 		if (!start) {
 			reasons.set(logName, 'malformed');
 			continue;
@@ -100,25 +103,21 @@ export function planLogRead(
 		let last: LogPosition | undefined;
 		if (through) {
 			if (!through.positions.has(logName)) throw new ClientError(`through does not name transaction log ${logName}`);
-			last = loadPosition(through.positions.get(logName));
+			last = loadLogPosition(through.positions.get(logName));
 			if (!last) throw new ClientError(`through has a malformed position for transaction log ${logName}`);
 		} else {
 			last = auditStore.committedHead(log);
 			if (!last) throw new ServerError(`The committed head of transaction log ${logName} could not be read`);
 		}
+		// before every transaction of the log, or of a file whose earlier ones are gone: read from the oldest retained
+		const retainedFrom = start.timestamp === 0 ? Math.max(start.sequence, 1) : undefined;
+		// a reader that still maps a purged file can read it, so retention is checked before the transaction
+		if (auditStore.filePurged(log, retainedFrom ?? start.sequence)) {
+			reasons.set(logName, 'purged');
+			continue;
+		}
 		let startPlace: { sequence: number; offset: number } | undefined;
-		if (start.sequence === 0) {
-			// what was written before the oldest retained file is gone, and a read from the start would skip it
-			if (auditStore.startPurged(log)) {
-				reasons.set(logName, 'purged');
-				continue;
-			}
-		} else {
-			// a reader that still maps a purged file can read it, so retention is checked first
-			if (isPurged(log, start)) {
-				reasons.set(logName, 'purged');
-				continue;
-			}
+		if (retainedFrom === undefined) {
 			startPlace = auditStore.positionAfter(log, start);
 			if (!startPlace) {
 				reasons.set(logName, 'not-found');
@@ -126,13 +125,14 @@ export function planLogRead(
 			}
 		}
 		ends.set(logName, savePosition(last));
-		if (last.sequence === 0) {
-			if (start.sequence !== 0) throw new ClientError(`from is past through for transaction log ${logName}`);
+		if (last.timestamp === 0) {
+			// nothing was retained or committed before `through`
+			if (retainedFrom === undefined) throw new ClientError(`from is past through for transaction log ${logName}`);
 			continue;
 		}
-		const bound = isPurged(log, last) ? undefined : auditStore.positionAfter(log, last);
+		const bound = auditStore.filePurged(log, last.sequence) ? undefined : auditStore.positionAfter(log, last);
 		if (!bound) {
-			reasons.set(logName, isPurged(log, last) ? 'purged' : 'not-found');
+			reasons.set(logName, auditStore.filePurged(log, last.sequence) ? 'purged' : 'not-found');
 			continue;
 		}
 		if (startPlace) {
@@ -140,7 +140,7 @@ export function planLogRead(
 			if (order > 0) throw new ClientError(`from is past through for transaction log ${logName}`);
 			if (order === 0) continue;
 		}
-		plans.push({ logName, log, start, bound });
+		plans.push({ logName, log, start: retainedFrom === undefined ? start : LOG_START, bound, retainedFrom });
 	}
 	if (reasons.size > 0) throw new LogPositionUnusableError(reasons);
 	return { plans, through: { node: here.node, generation: here.generation, positions: ends } };
@@ -161,8 +161,10 @@ function sourceMismatch(vector: LogVector, here: PositionSource): LogPositionUnu
 	if (vector.generation !== here.generation) return 'generation';
 }
 
-function isPurged(log: TransactionLog, position: LogPosition): boolean {
-	const { oldestSequenceNumber } = log.getStats();
-	// no file left at all
-	return oldestSequenceNumber === 0 || position.sequence < oldestSequenceNumber;
+/** A saved position, or `[sequence, 0, 0]`: before the first transaction of that file (`committedHead`). */
+function loadLogPosition(saved: unknown): LogPosition | undefined {
+	const position = loadPosition(saved);
+	if (position) return position;
+	if (Array.isArray(saved) && saved.length === 3 && Number.isSafeInteger(saved[0]) && saved[0] > 0)
+		if (saved[1] === 0 && saved[2] === 0) return { sequence: saved[0], offset: 0, timestamp: 0 };
 }

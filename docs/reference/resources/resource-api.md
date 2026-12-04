@@ -336,7 +336,7 @@ The check covers retention and database replacement, not ordering. A transaction
 
 A table on a RocksDB database can name each change by its place in a transaction log, and read on from such places. This is for components and plugins that keep their own record of what a client has seen, such as a proxy that holds client connections and asks the component to fill a gap. Each origin node writes to its own log on this node (`local` is this node's own), and a log keeps its commit order whatever timestamps its transactions carry, so a transaction that replicates in late is read after the ones before it in that log.
 
-A position is `[sequence, offset, timestamp]`: the place just after the transaction that starts at that place in a log, with that timestamp. Every event of one transaction has the same position. `[0, 0, 0]` is the start of a log. Positions belong to one node and one database generation, so they travel as a log vector:
+A position is `[sequence, offset, timestamp]`: the place just after the transaction that starts at that place in a log, with that timestamp. Every event of one transaction has the same position. `[0, 0, 0]` is the start of a log, and `[sequence, 0, 0]` is the start of one of its files: `getLogHeads()` gives that for a log none of whose transactions is retained any more (retention removes every file of a log that stays idle long enough), and a read from it stays usable as long as that file is not removed. Positions belong to one node and one database generation, so they travel as a log vector:
 
 ```typescript
 interface LogVector {
@@ -350,7 +350,7 @@ interface LogVector {
 
 All three calls require a RocksDB database and an audited table (a write to a table without auditing leaves no log entry), and are refused with a 400 otherwise.
 
-- **`subscribe({ logPositions: true })`** tags each live event with `logName` and `logPosition`. The current-record event of a one-record subscription is not read from a log and has neither. The option implies `reportProgress`, and is refused with a 400 on LMDB, with `crossThreads: false`, and with `startTime`, `previousCount`, `resume`, `databaseGeneration` or `checkRetention`: to catch up from positions, use `readLogEvents`.
+- **`subscribe({ logPositions: true })`** tags each live event with `logName` and `logPosition`. The current-record event of a one-record subscription is not read from a log and has neither, and neither do the events of a transaction that was already being delivered when the subscription started, since it receives only the rest of that transaction. Publish nothing for an event without a `logPosition`. The option implies `reportProgress`, and is refused with a `ResumeHistoryUnavailableError` while a log of the database has stopped on a read failure, and with a 400 on LMDB, with `crossThreads: false`, and with `startTime`, `previousCount`, `resume`, `databaseGeneration` or `checkRetention`: to catch up from positions, use `readLogEvents`.
   - **`Table.getLogHeads(): LogVector`** returns the committed head of every log of the table's database. A read of current state started after this call sees every transaction at or below the heads, so read the heads first, then the state. The call is refused with a 409 when the calling context has already read this database, because that read's snapshot can be older than the heads. The first call on a thread can read up to one log file per log to find each head's transaction; later calls read only what was appended since.
 - **`Table.readLogEvents({ from, through?, id?, isCollection?, onlyChildren? })`** returns the table's events after the positions in `from`, up to `through` (by default, the heads when it is called), as `subscribe` delivers them, each with `logName` and `logPosition`. `id`, `isCollection` and `onlyChildren` scope it exactly as live delivery routes changes to a `subscribe` with the same options: an `id` is one record unless `isCollection` is set, and a record's children are the collection `'a/'` (or `['a', null]`). The result is a lazy iterable with a `through` property: the end position of each log it reads, known before you iterate. It reads only the logs `from` names, each in its commit order. The order between logs is unspecified. An empty `from.positions` reads nothing. It does not authorize: check the caller's access first.
 
@@ -366,7 +366,7 @@ Like a subscription's catch-up, the read skips a record change that a later comm
 
 A `logPositions` subscription never delivers an event past one it missed: if live delivery passes over an entry it cannot read, or a log stops on a read failure, the subscription ends with a `ResumeHistoryUnavailableError` at its next event or transaction end. Since every event of a transaction carries the position after the whole transaction, subscribe with `supportsTransactions: true` and publish a transaction's events at its `end_txn` event, so a transaction one of whose records could not be read is never published as complete. Read on from the last published position with `readLogEvents`.
 
-`not-found` means the log does not hold a transaction with that timestamp at that place: the position is from before a restart that lost the end of the log, or it is damaged. On a log whose files were all purged and with nothing committed since a restart, `getLogHeads()` names it `[0, 0, 0]`, and a read from that is refused as `purged` until the next commit. A position is checked by its timestamp only, so after a machine crash that rewrote the end of a log, a transaction delivered again at its old place behind entries of the same total length is accepted.
+`not-found` means the log does not hold a transaction with that timestamp at that place: the position is from before a restart that lost the end of the log, or it is damaged. A position is checked by its timestamp only, so after a machine crash that rewrote the end of a log, a transaction delivered again at its old place behind entries of the same total length is accepted.
 
 ```javascript
 // a component handling a client that last saw `seen` (a LogVector it kept)
@@ -375,7 +375,7 @@ const heads = tables.Product.getLogHeads();
 const positions = new Map(seen.positions);
 for (const logName of heads.positions.keys()) if (!positions.has(logName)) positions.set(logName, [0, 0, 0]);
 const changes = tables.Product.readLogEvents({ from: { ...seen, positions }, through: heads, id: productId });
-for (const event of changes) send(event);
+for (const event of changes) await send(event);
 // only once every event was sent: where this client is now
 seen = changes.through;
 ```

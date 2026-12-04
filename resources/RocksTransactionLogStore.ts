@@ -687,17 +687,19 @@ export class RocksTransactionLogStore extends EventEmitter {
 				const iterator = iterators[i];
 				const place = iterator.end;
 				if (!place || after.sequence <= place.sequence) return;
-				let fileStart: RawPosition | undefined;
+				const fileStart = startOfFile(i, after.sequence);
+				iterator.end = fileStart;
+				if (iterator.placeBefore === place) iterator.placeBefore = fileStart;
+			};
+			/** Undefined when it can not be found: the log has moved past this entry, so the range names it nothing. */
+			const startOfFile = (i: number, sequence: number): RawPosition | undefined => {
 				try {
-					fileStart = this.fileStart(logs[i], after.sequence);
+					return this.fileStart(logs[i], sequence);
 				} catch (error) {
-					// the log has moved past this entry, so it can not be named another time: it is named nothing
 					harperLogger.warn('Could not find where a transaction log file starts; its positions stop', error, {
 						log: logs[i].name,
 					});
 				}
-				iterator.end = fileStart;
-				if (iterator.placeBefore === place) iterator.placeBefore = fileStart;
 			};
 			/** With the entry that starts a transaction of more than one entry, once the log has returned it. */
 			const startTransaction = (i: number) => {
@@ -712,7 +714,8 @@ export class RocksTransactionLogStore extends EventEmitter {
 				// read once per transaction; rocksdb-js returns a new object each time, which the next transaction completes
 				const after = iterator.source.position;
 				if (iterator.boundary) nameInFile(i, after);
-				const completed = iterator.end as LogPosition;
+				const completed = iterator.end as LogPosition | undefined;
+				if (!completed) return;
 				iterator.end = after;
 				iterator.boundary = true;
 				iterator.trusted = true;
@@ -735,7 +738,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 				// read of the log names it, and one in the file tracking started in is in that file
 				iterator.end =
 					before.end.sequence < here.sequence
-						? this.fileStart(logs[i], here.sequence)
+						? startOfFile(i, here.sequence)
 						: { sequence: before.end.sequence, offset: before.end.offset };
 				iterator.boundary = !before.partial;
 			};
@@ -1176,15 +1179,22 @@ export class RocksTransactionLogStore extends EventEmitter {
 	 * after this call sees (rocksdb-js advances the committed position only once the commit is visible).
 	 */
 	committedHead(log: TransactionLog): LogPosition | undefined {
-		const head = log.getStats().lastCommittedPosition;
-		return head ? this.positionBefore(log, head) : LOG_START;
+		const { lastCommittedPosition: head, fileCount, currentSequenceNumber } = log.getStats();
+		// retention removes every file of an idle log, and the next transaction goes to a new one
+		if (!head || fileCount === 0) return currentSequenceNumber > 1 ? fileFrontier(currentSequenceNumber) : LOG_START;
+		const position = this.positionBefore(log, head);
+		// nothing retained before the head, but transactions were: what follows is named from the file it is in
+		if (position === LOG_START && this.filePurged(log, 1)) return fileFrontier(head.sequence);
+		return position;
 	}
 
-	/** Whether the log's first file is gone, so a read from `LOG_START` would no longer see its first transactions. */
-	startPurged(log: TransactionLog): boolean {
+	/**
+	 * Whether retention removed file `sequence` of the log (files go in order, oldest first). A log with no file left
+	 * was written to only if it moved past its first.
+	 */
+	filePurged(log: TransactionLog, sequence: number): boolean {
 		const { oldestSequenceNumber, currentSequenceNumber } = log.getStats();
-		// a log with no file left was written to if it moved past its first
-		return oldestSequenceNumber > 1 || (oldestSequenceNumber === 0 && currentSequenceNumber > 1);
+		return oldestSequenceNumber === 0 ? currentSequenceNumber > sequence : oldestSequenceNumber > sequence;
 	}
 
 	/** `end` is a place between transactions that `position` is the last before; `next` is where the next is named from. */
@@ -1199,6 +1209,11 @@ export class RocksTransactionLogStore extends EventEmitter {
 }
 
 /** Whether a log query returns every committed entry from where it starts, so none is skipped between two it returns. */
+/** Before the first transaction of file `sequence`: a position for a log none of whose transactions is retained. */
+function fileFrontier(sequence: number): LogPosition {
+	return { sequence, offset: 0, timestamp: 0 };
+}
+
 function readsEveryEntry(queryOptions: any): boolean {
 	return (
 		!queryOptions.start &&

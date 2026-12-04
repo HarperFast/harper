@@ -129,6 +129,7 @@ import {
 	dispatchingPositionBefore,
 	dispatchingPlaceBefore,
 	dispatchingLog,
+	logStopped,
 	missedSinceRegistered,
 	isDispatching,
 	logPositions,
@@ -10823,7 +10824,7 @@ export function makeTable(options): TableResourceClass {
 					filterKey: request.filterKey,
 				});
 			if (request.logPositions) {
-				if (!isRocksDB) throw new ClientError(NOT_ROCKSDB);
+				assertLogPositionsReadable();
 				if (
 					request.startTime !== undefined ||
 					request.previousCount != null ||
@@ -10954,6 +10955,10 @@ export function makeTable(options): TableResourceClass {
 			subscription.state = state;
 			state.keepsCursors = subscription.keepsCursors === true;
 			state.logPositions = state.keepsCursors && request.logPositions === true;
+			if (request.logPositions && (!state.logPositions || logStopped(subscription))) {
+				subscription.end();
+				throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
+			}
 			if (plan) subscription.ungated = true;
 			// Every delivery (live, replay, history, current record, reload re-snapshot) passes send; a path that
 			// bypassed it would deliver attributes the role cannot read. Installed before the progress hooks, which
@@ -11769,7 +11774,7 @@ export function makeTable(options): TableResourceClass {
 			const inScope = replayScope(thisId, request.isCollection ?? thisId == null, request.onlyChildren);
 			const state = { getFullRecord: true, includeSuperseded: false } as SubscriberState;
 			function* readLogs() {
-				for (const { logName, log, start, bound } of plans) {
+				for (const { logName, log, start, bound, retainedFrom } of plans) {
 					let until: any;
 					let range: any;
 					try {
@@ -11794,8 +11799,9 @@ export function makeTable(options): TableResourceClass {
 							if (isLockControlType(auditRecord.type)) continue;
 							const isReload = auditRecord.type === 'reload';
 							const id = isReload ? null : auditRecord.recordId;
-							// a record whose id failed to decode can not be ruled out of the scope either
-							if (id === undefined) throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
+							// a record whose id failed to decode, or decoded to null, can not be ruled out of the scope either
+							if (id == null && !isReload && auditRecord.type !== 'message')
+								throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
 							if (!isReload && !inScope(id)) continue;
 							const event: any = isReload
 								? { id: null, type: 'reload', localTime: auditRecord.txnLogKey, version: auditRecord.version }
@@ -11812,8 +11818,8 @@ export function makeTable(options): TableResourceClass {
 						}
 						const refusal = unreadableLogRefusal(range);
 						if (refusal) throw refusal;
-						// a purge during the read removed the first file of a log read from its start
-						if (start.sequence === 0 && auditStore.startPurged(log))
+						// a purge during the read removed a file of a log read from its oldest retained one
+						if (retainedFrom !== undefined && auditStore.filePurged(log, retainedFrom))
 							throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
 					} catch (error) {
 						if (error instanceof TransactionLogUntilUnreachedError)
@@ -13912,8 +13918,11 @@ export function makeTable(options): TableResourceClass {
 					// an event, or a transaction's end, that follows one it never got would tell its consumer nothing was
 					// missed between them
 					if (missedSinceRegistered(state.subscription)) throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
-					// a transaction delimiter is no log entry
-					if (auditRecord.txnLogKey !== undefined) {
+					// a transaction delimiter is no log entry, and a transaction this joined part way through is not whole here
+					if (auditRecord.txnLogKey !== undefined && auditRecord.txnLogKey !== state.subscription.joinedTransaction) {
+						// a damaged key can decode to null, which names no record
+						if (id == null && auditRecord.type !== 'message')
+							throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
 						const place = dispatchingPlaceBefore();
 						if (!place) throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
 						(event as any).logName = event[LOG_NAME];
