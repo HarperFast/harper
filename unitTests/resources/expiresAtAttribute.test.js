@@ -189,7 +189,7 @@ describe('@expiresAt attribute is authoritative over the table default', () => {
 	});
 });
 
-// A record's expiry is its entry header's: reads, search and the cleanup scan never decode the field.
+// A record's expiry is its entry header's; only a row from before 5.2 with none there is judged by its field.
 describe(`@expiresAt rows expire by their entry header (${process.env.HARPER_STORAGE_ENGINE ?? 'rocksdb'})`, () => {
 	before(function () {
 		setupTestDBPath();
