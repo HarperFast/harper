@@ -9,7 +9,7 @@ import type { Duplex } from 'node:stream';
 import type { Request } from './serverHelpers/Request.ts';
 import { isValidChallengeUrl } from '../security/challengeUrl.ts';
 
-/** Closes every listener one `server.socket()` call bound, so it takes no new connection; open connections stay. */
+/** Set on what `server.socket()` returns: closes every listener that call bound; open connections stay. Internal. */
 export const STOP_ACCEPTING = Symbol('stopAccepting');
 export type SocketServer = NetServer & { [STOP_ACCEPTING]?: () => void };
 
@@ -67,7 +67,7 @@ export interface BearerValidatorEntry {
  * incoming connections and requests.
  */
 export interface Server {
-	socket?(listener: (socket: Socket) => void, options: ServerOptions): SocketServer | void;
+	socket?(listener: (socket: Socket) => void, options: ServerOptions): void;
 	http?(listener: HttpListener, options?: HttpOptions): void;
 	request?(listener: HttpListener, options?: HttpOptions): void;
 	ws?(

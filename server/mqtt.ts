@@ -139,6 +139,8 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				if (request.headers.get('sec-websocket-protocol') !== 'mqtt') {
 					return next(ws, request, chainCompletion);
 				}
+				// the HTTP listener stays open through every shutdown drain, so a draining worker still receives these
+				if (draining) return ws.close(WEBSOCKET_GOING_AWAY, 'Server shutting down');
 
 				emitEvent('connection', ws);
 				mqttLog.debug?.('Received WebSocket connection for MQTT from', ws._socket.remoteAddress);
@@ -276,6 +278,7 @@ const CONNACK_REFUSALS = {
 	badCredentials: { reasonCode: 0x86, returnCode: 4 },
 	notAuthorized: { reasonCode: 0x87, returnCode: 5 },
 	unspecified: { reasonCode: 0x80, returnCode: 3 }, // 3.1.1 has no generic refusal; "server unavailable" is closest
+	unavailable: { reasonCode: 0x88, returnCode: 3 },
 };
 const V5_CONNACK_REFUSAL_CODES = new Set([
 	0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8c, 0x90, 0x95, 0x97, 0x99, 0x9a, 0x9b, 0x9c,
@@ -316,10 +319,6 @@ interface MqttConnection {
 	drainingWill?: boolean;
 }
 const liveConnections = new Set<MqttConnection>();
-/**
- * This thread's MQTT TCP/TLS listeners. A draining worker closes them, so the OS refuses a new connection or hands it to a
- * sibling worker still sharing the port, instead of this worker admitting it only to end it before CONNACK.
- */
 const mqttListeners: (SocketServer | void)[] = [];
 let draining = false;
 /** Settles once every CONNECT so far for each client id on this thread has finished or given up its turn. */
@@ -388,7 +387,7 @@ function beforeDeadline<T>(promise: Promise<T>, deadline: number, protocolVersio
 let shutdownDisconnectRegistered = false;
 
 let preparingWills: Promise<() => Promise<void>>;
-function prepareWills(deadlineMs: number, signal?: AbortSignal, workerRestart = false) {
+export function prepareWills(deadlineMs: number, signal?: AbortSignal, workerRestart = false) {
 	return (preparingWills ??= prepareShutdownWills(deadlineMs, signal, workerRestart));
 }
 let closingClients: Promise<void>;
@@ -618,9 +617,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	numberOfConnections++;
 	const mqttOptions = { protocolVersion: 4 };
 	if (draining) {
-		// MQTT over WebSocket comes in on the HTTP listener, which stays open through every shutdown drain
-		if (socket.close) socket.close(WEBSOCKET_GOING_AWAY, 'Server shutting down');
-		else socket.end();
+		closeSocket(socket);
 		numberOfConnections--;
 		return { onMessage() {}, onClose() {} };
 	}
@@ -650,6 +647,19 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 			}
 		} catch (sendError) {
 			mqttLog.warn?.('Could not send DISCONNECT before closing the connection', sendError);
+		} finally {
+			closeSocket(socket);
+		}
+	}
+	// a connection admitted just before the drain began, whose CONNECT the drain will not admit
+	function refuseDrainingConnect(protocolVersion: number) {
+		liveConnections.delete(connection);
+		if (disconnected) return;
+		mqttOptions.protocolVersion = protocolVersion;
+		try {
+			send(generate({ cmd: 'connack', ...CONNACK_REFUSALS.unavailable } as any, mqttOptions));
+		} catch (error) {
+			mqttLog.debug?.('Could not refuse an MQTT CONNECT during shutdown', error);
 		} finally {
 			closeSocket(socket);
 		}
@@ -857,7 +867,10 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 			else socket?.terminate();
 			return;
 		}
-		if (draining && (command === 'connect' || (connection.drainingWill && command === 'publish'))) return;
+		if (draining) {
+			if (command === 'connect') return refuseDrainingConnect(packet.protocolVersion);
+			if (connection.drainingWill && command === 'publish') return;
+		}
 		const topic = (packet as any).topic;
 		const slashIndex = topic?.indexOf('/', 1);
 		const generalTopic = slashIndex > 0 ? topic.slice(0, slashIndex) : topic;
@@ -985,8 +998,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 								const rejected = session;
 								session = undefined;
 								rejected?.disconnect(true);
-								if (!disconnected) closeSocket(socket);
-								return;
+								return refuseDrainingConnect(packet.protocolVersion);
 							}
 							if (!session) return;
 							connection.session = session;

@@ -31,8 +31,8 @@ const CONFIG = { threads: { count: 2 }, mqtt: { requireAuthentication: false } }
 const skipSuite = process.platform === 'win32';
 // worker 0 replays stored wills 2 s after its components load
 const REPLAY_DELAY_MS = 2_000;
-// what a connection may meet while a worker restarts: a closed listener, or a drain that began as it was admitted
-const RETRYABLE_DURING_RESTART = new Set(['ECONNREFUSED', 'ECONNRESET', `MQTT_${0x8b}`]);
+// a closed listener, a CONNACK "server unavailable", or a DISCONNECT "server shutting down"
+const RETRYABLE_DURING_RESTART = new Set<unknown>(['ECONNREFUSED', 'ECONNRESET', 0x88, `MQTT_${0x8b}`]);
 
 suite('MQTT will replay after a crash (harper#3034, harper#4427)', { skip: skipSuite }, (ctx: ContextWithHarper) => {
 	let mqttURL = '';
@@ -66,15 +66,19 @@ suite('MQTT will replay after a crash (harper#3034, harper#4427)', { skip: skipS
 				mqttClient.end(true);
 				reject(error);
 			};
-			// a connection a worker admitted just before its drain began is told so
 			const onDisconnect = (packet: { reasonCode?: number }) =>
 				fail(
 					Object.assign(new Error(`disconnected before CONNACK for ${overrides.clientId}`), {
 						code: `MQTT_${packet.reasonCode}`,
 					})
 				);
-			// mqtt.js reports a server's FIN before CONNACK as 'close' alone; a draining worker must not admit a connection
-			const onClose = () => fail(new Error(`connection closed before CONNACK for ${overrides.clientId}`));
+			// mqtt.js reports a server's FIN before CONNACK as 'close' alone
+			const onClose = () =>
+				fail(
+					Object.assign(new Error(`connection closed before CONNACK for ${overrides.clientId}`), {
+						code: 'CLOSED_BEFORE_CONNACK',
+					})
+				);
 			mqttClient.once('disconnect', onDisconnect);
 			mqttClient.once('close', onClose);
 			mqttClient.once('connect', () => {
@@ -222,16 +226,23 @@ suite('MQTT will replay after a crash (harper#3034, harper#4427)', { skip: skipS
 				const since = Date.now();
 				let firstClosed = false;
 				closed.then(() => (firstClosed = true));
+				// Only a connection a worker accepted in the instant before its drain began, before its CONNECT arrived, can
+				// be closed with no MQTT reply; a worker that admitted connections during its drain closes them by the dozen.
+				let closedBeforeConnack = 0;
+				const retryable = (error: unknown) => {
+					const code = (error as NodeJS.ErrnoException).code;
+					if (code === 'CLOSED_BEFORE_CONNACK' && ++closedBeforeConnack <= CONFIG.threads.count) return true;
+					return RETRYABLE_DURING_RESTART.has(code);
+				};
 				const result = await sendOperation(ctx.harper, { operation: 'restart_service', service: 'http' });
 				ok(!result.error, String(result.error));
-				// connections made while the old worker drains reach a live worker or are refused, never admitted and dropped
 				for (let probe = 0; !firstClosed; probe++) {
 					try {
 						await (await connect({ clientId: `${id}-probe-${probe}` })).endAsync();
 					} catch (error) {
-						if (!RETRYABLE_DURING_RESTART.has((error as NodeJS.ErrnoException).code)) throw error;
-						await sleep(20);
+						if (!retryable(error)) throw error;
 					}
+					await sleep(10);
 				}
 				await closed;
 				ok(Date.now() - since >= 2000, 'the old socket stayed open for the will delay');
@@ -242,7 +253,7 @@ suite('MQTT will replay after a crash (harper#3034, harper#4427)', { skip: skipS
 							next = await connect({ clientId: id });
 							return true;
 						} catch (error) {
-							if (!RETRYABLE_DURING_RESTART.has((error as NodeJS.ErrnoException).code)) throw error;
+							if (!retryable(error)) throw error;
 							return false;
 						}
 					}, 30_000),
