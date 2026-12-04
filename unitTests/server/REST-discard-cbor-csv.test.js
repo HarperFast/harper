@@ -789,7 +789,8 @@ describe('REST discarded reads with CBOR and CSV content types', () => {
 					iteratorsOpened: direct ? 0 : 1,
 					stepped: 0,
 					returned: direct ? 0 : 1,
-					onDoneCalls: route === 'ClosedUnstepped' ? 0 : 1,
+					// the async-allowRead gate and the search it granted are both probed, and each closes once
+					onDoneCalls: route === 'ClosedUnstepped' ? 0 : route === 'AsyncDiscardProbeRow' ? 2 : 1,
 					readTxnsUsed: 0,
 					hasOpenTxn: false,
 				};
