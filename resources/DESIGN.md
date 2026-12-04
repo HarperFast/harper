@@ -246,7 +246,7 @@ A bare `<table>/` row may lack `name` and `isPrimaryKey` (#3225), so use `isPrim
 
 ## A subscriber's queue is limited from go-live
 
-`subscriptions.maxQueuedEvents` closes a subscription with `SubscriptionOverflowError`, never drops an event. **Replay sends are never counted**: a record's history goes out unpaced, and counting it would close a resuming subscription on every reconnect. `limitQueued` arms the limit after the pending drain, with the backlog then queued as an allowance `getNextMessage` decays, so it applies to what is queued after go-live. During a replay, pending arrivals count per `waitForDrain()` park (`currentDrainResolver`): a replay that is read finishes (`subscriptionQueueLimit.test.js`).
+`subscriptions.maxQueuedEvents` closes a subscription with `SubscriptionOverflowError`, never drops an event. **Replay sends are never counted**: a record's history goes out unpaced, and counting it would close a resuming subscription on every reconnect. `limitQueued` arms the limit after the pending drain, with the backlog then queued as an allowance `getNextMessage` decays, so it applies to what is queued after go-live. During a replay, pending arrivals count only while it waits for the reader (`pendingLag`), less what each wait made it take: a reader that keeps pace finishes. Filter rejects count too (`subscriptionQueueLimit.test.js`).
 
 ## Audit-store `'committed'` notification batching (`transactionBroadcast.ts`)
 

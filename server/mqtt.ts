@@ -623,7 +623,11 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	const connection: MqttConnection = { mqttOptions, send, socket };
 	liveConnections.add(connection);
 	let session: DurableSubscriptionsSession;
+	let closingConnection = false;
 	function closeConnection(error?: Error) {
+		// a failure can reach here through its session and again through the packet that raised it
+		if (closingConnection) return;
+		closingConnection = true;
 		try {
 			if (error instanceof SubscriptionOverflowError) recordAction(1, METRIC.SUBSCRIPTION_OVERFLOW, 'mqtt');
 			if (mqttOptions.protocolVersion >= 5) {

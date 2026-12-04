@@ -1038,16 +1038,17 @@ function pipelineOnRead(source: Readable, transform: Transform): Transform {
 	return transform;
 }
 
-/**
- * Counts a subscription that ends for falling too far behind once it closes, rather than when its error is next read:
- * a stream that stopped reading can be destroyed before then. False when the source cannot report its closing.
- */
-export function countSubscriptionOverflow(iterable: any, transport: string): boolean {
+/** Counts an overflow when the subscription closes: a stream that stopped reading may never read its error. */
+function countSubscriptionOverflow(iterable: any, transport: string): boolean {
 	if (!(iterable instanceof IterableEventQueue)) return false;
-	// recorded through the server: the analytics module's own imports lead back to this one
+	// through the server: the analytics module's own imports lead back to this one
 	const onClose = () => {
-		if (iterable.closedWith instanceof SubscriptionOverflowError)
+		if (!(iterable.closedWith instanceof SubscriptionOverflowError)) return;
+		try {
 			server.recordAnalytics?.(1, METRIC.SUBSCRIPTION_OVERFLOW, transport);
+		} catch (error) {
+			logger.warn?.('Could not record a subscription overflow', error);
+		}
 	};
 	if (iterable.closed) onClose();
 	else iterable.once('close', onClose);

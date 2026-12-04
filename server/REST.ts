@@ -962,6 +962,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 			let iterator;
 			const socket = (ws as any)._socket;
 			let closed = false;
+			let overflowed = false;
 			let resolveDrain: (() => void) | undefined;
 			const onDrain = () => {
 				const resolve = resolveDrain;
@@ -1015,12 +1016,15 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 						await iterator.return?.();
 						return;
 					}
-					let overflowed = false;
 					const closeForOverflow = (error: SubscriptionOverflowError) => {
 						if (overflowed) return;
 						overflowed = true;
-						recordAction(1, METRIC.SUBSCRIPTION_OVERFLOW, 'ws');
-						ws.close(WS_TRY_AGAIN_LATER, toCloseReason(errorToString(error)));
+						try {
+							recordAction(1, METRIC.SUBSCRIPTION_OVERFLOW, 'ws');
+							ws.close(WS_TRY_AGAIN_LATER, toCloseReason(errorToString(error)));
+						} catch (error) {
+							harperLogger.warn(errorForLog(error));
+						}
 					};
 					// this loop can be waiting on 'drain' when the subscription overflows, and would not read it again
 					if (responseStream instanceof IterableEventQueue) {
@@ -1033,13 +1037,13 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					}
 
 					let result;
-					while (!closed && !(result = await iterator.next()).done) {
+					while (!closed && !overflowed && !(result = await iterator.next()).done) {
 						if (result.value instanceof SubscriptionOverflowError) {
 							closeForOverflow(result.value);
 							break;
 						}
 						const messageBinary = await serializeMessage(result.value, request);
-						if (closed) break;
+						if (closed || overflowed) break;
 						ws.send(messageBinary as string | Buffer<ArrayBuffer>);
 						recordAction(messageBinary.length, 'bytes-sent', request.handlerPath, 'message', 'ws');
 						if (socket?.writableNeedDrain && !closed) {
@@ -1061,7 +1065,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					toCloseReason(errorToString(error))
 				);
 			}
-			ws.close();
+			if (!overflowed) ws.close();
 		},
 		{ after: 'authentication', ...(httpOptions as any) }
 	);

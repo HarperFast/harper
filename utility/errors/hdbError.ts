@@ -233,7 +233,6 @@ export class ResumeHistoryUnavailableError extends ClientError {
 	}
 }
 
-/** A subscriber fell further behind its subscription than `subscriptions.maxQueuedEvents` allows. */
 export class SubscriptionOverflowError extends ServerError {
 	code = 'SUBSCRIPTION_OVERFLOW';
 	retryable = true;

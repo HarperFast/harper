@@ -34,11 +34,10 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 	 * the queue closes, after its 'close' listeners, rather than adding one more listener per queue.
 	 */
 	consumer: { wake(): void; closed(): void } | null = null;
-	/** Most events a consumer may leave queued; a send past `queueCeiling` closes the queue. Unlimited unless set. */
 	declare maxQueued: number;
 	/**
-	 * `maxQueued` plus the events that were already queued when the limit was set, which then count down as the
-	 * consumer takes them, so the limit applies to what is queued after it was set.
+	 * `maxQueued` plus the events already queued when the limit was set, counting down as the consumer takes them, so
+	 * the limit applies to what is queued after it was set.
 	 */
 	declare queueCeiling: number;
 	constructor() {
@@ -69,12 +68,10 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 		}
 		return true;
 	}
-	/** Sets the limit, counting only what is queued after this call against it. */
 	limitQueued(maxQueued: number) {
 		this.maxQueued = maxQueued;
 		this.queueCeiling = maxQueued + (this.queue?.length ?? 0);
 	}
-	/** Ends a queue whose consumer fell too far behind, rather than holding more for it. */
 	overflow(): false {
 		this.close(new SubscriptionOverflowError() as any);
 		return false;
