@@ -583,7 +583,12 @@ function emitMqttEvent(mqttSettings, type: string, ...args: any[]) {
 		mqttLog.warn?.(`Error emitting MQTT event '${type}':`, error);
 	}
 }
-const OVERFLOW_CLOSE_GRACE_MS = 10_000;
+let closeGrace = 10_000;
+export function setCloseGraceForTests(milliseconds: number): number {
+	const previous = closeGrace;
+	closeGrace = milliseconds;
+	return previous;
+}
 function closeSocket(socket) {
 	return socket.close ? socket.close() : socket.end();
 }
@@ -637,8 +642,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		aborted = true;
 		const overflowed = error instanceof SubscriptionOverflowError;
 		if (overflowed) {
-			// the grace below replaces the keepalive, which could drop the connection before a client that reads
-			// again takes its DISCONNECT; any other close keeps the keepalive, which drops a peer that never answers
+			// the keepalive could drop the connection before a client that reads again takes its DISCONNECT
 			session?.stopKeepalive?.();
 			try {
 				recordActionBinary(true, METRIC.SUBSCRIPTION_OVERFLOW, 'mqtt');
@@ -670,9 +674,10 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		} catch (sendError) {
 			mqttLog.warn?.('Could not send DISCONNECT before closing the connection', sendError);
 		} finally {
-			if (overflowed) {
-				// a client that stopped reading never takes the end queued behind what was already written to it
-				const dropTimer = setTimeout(dropSocket, OVERFLOW_CLOSE_GRACE_MS, socket).unref();
+			// A peer that is gone, or stopped reading, never answers the end. Its keepalive drops it then; with none
+			// running (an overflow stopped it, or the client asked for none) this does.
+			if (!session?.keepaliveTimer) {
+				const dropTimer = setTimeout(dropSocket, closeGrace, socket).unref();
 				// before the close: a transport can emit 'close' from within it
 				socket.once('close', () => clearTimeout(dropTimer));
 			}

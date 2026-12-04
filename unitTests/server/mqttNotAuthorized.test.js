@@ -51,6 +51,7 @@ function mqttListener() {
 		};
 		socket.send = (message) => socket.sends.push(message);
 		socket.on = (event, handler) => (socket.handlers[event] = handler);
+		socket.once = () => {};
 		const headers = { 'sec-websocket-protocol': 'mqtt' };
 		listener(
 			socket,
