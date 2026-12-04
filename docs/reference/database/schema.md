@@ -393,7 +393,7 @@ From v5.5.0, a build of a plain `@indexed` index indexes every record as it was 
 Two cases are outside that guarantee:
 
 - An index with a `type`, such as `HNSW`, is built by its own mechanism.
-- A write from an operation that was already running when the index was added, such as an import job, can miss the index. Let such operations finish before adding or rebuilding an index, or rebuild it once they have.
+- A write can miss the index when the worker handling it has not loaded the schema change yet. This is most likely for an operation that was already running when the index was added, such as an import job. Let such operations finish before adding or rebuilding an index, or rebuild it once they have.
 
 #### Rebuilding an Index
 
