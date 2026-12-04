@@ -125,16 +125,13 @@ describe('mcp/lifecycle', () => {
 			assert.equal(outcome.ok, false);
 		});
 
-		it('keeps the gated capabilities and whether elicitation declared url mode, and nothing else (#4678)', async () => {
+		it('persists the gated capabilities and the elicitation modes declared, and nothing else (#4678)', async () => {
 			for (const [declared, kept] of [
-				[{ elicitation: { form: {}, url: { pad: 'x'.repeat(1000) } } }, { elicitation: { url: {} } }],
+				[{ elicitation: { form: {}, url: { pad: 'x'.repeat(1000) } } }, { elicitation: { form: {}, url: {} } }],
 				[{ elicitation: { url: {} } }, { elicitation: { url: {} } }],
-				[{ elicitation: { url: 'yes' } }, { elicitation: {} }],
-				[{ elicitation: {} }, { elicitation: {} }],
-				[
-					{ elicitation: { other: {} }, roots: { listChanged: true } },
-					{ elicitation: {}, roots: {} },
-				],
+				[{ elicitation: { url: 'yes' } }, undefined],
+				[{ elicitation: {} }, { elicitation: { form: {} } }],
+				[{ elicitation: { other: {} }, roots: { listChanged: true } }, { roots: {} }],
 				[{ experimental: { x: {} } }, undefined],
 			]) {
 				const outcome = await handleInitialize({ protocolVersion: '2025-06-18', capabilities: declared }, 'alice');

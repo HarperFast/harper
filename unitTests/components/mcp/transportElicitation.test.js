@@ -207,7 +207,7 @@ describe('mcp/transport URL elicitation (#4678)', () => {
 	describe('stateful', () => {
 		it('answers a client that declared url mode with -32042, then the retried call succeeds', async () => {
 			const { sessionId, send } = await openSession({ elicitation: { form: {}, url: {} } });
-			assert.deepEqual((await loadSession(sessionId)).clientCapabilities, { elicitation: { url: {} } });
+			assert.deepEqual((await loadSession(sessionId)).clientCapabilities, { elicitation: { form: {}, url: {} } });
 			const first = await send(callTool(2, 'confirm_plan'));
 			assert.equal(first.status, 200);
 			assertUrlElicitationError(first.jsonBody, 2, 'Confirm the plan in Studio first');
