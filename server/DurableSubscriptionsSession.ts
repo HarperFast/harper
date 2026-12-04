@@ -2001,10 +2001,10 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		let readRecord = exactlyOnce;
 		const publishNext = () => {
 			// A session resumed on another thread while this socket stayed open is found only by reading its record.
-			// A save in flight does that, so only an idle session reads it here.
+			// A save in flight does that, so only an idle session reads it here; a read that fails leaves it to the save.
 			if (readRecord && !this.saving && !this.hasEnded()) {
 				readRecord = false;
-				return this.endIfClaimed().then(publishNext);
+				return this.endIfClaimed().then(publishNext, publishNext);
 			}
 			if (exactlyOnce) this.unstarted.delete(message.messageId);
 			if (this.hasEnded()) {
