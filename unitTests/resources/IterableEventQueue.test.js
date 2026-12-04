@@ -1,5 +1,6 @@
 const assert = require('node:assert');
 const { IterableEventQueue } = require('#src/resources/IterableEventQueue');
+const { SubscriptionOverflowError } = require('#src/utility/errors/hdbError');
 
 describe('IterableEventQueue', () => {
 	it('buffers sends with no consumer, then drains them when a data listener attaches', () => {
@@ -196,6 +197,106 @@ describe('IterableEventQueue', () => {
 				(error) => error === closeError
 			);
 			assert.equal(q.closed, true);
+		});
+	});
+
+	describe('queued event limit', () => {
+		it('queues up to the limit, closes on the send past it, and refuses later sends', async () => {
+			const q = new IterableEventQueue();
+			q.limitQueued(3);
+			let closes = 0;
+			q.on('close', () => closes++);
+			for (let n = 1; n <= 3; n++) assert.equal(q.send({ n }), true, `send ${n} is within the limit`);
+			assert.equal(q.queue.length, 3);
+			assert.equal(q.send({ n: 4 }), false, 'the send past the limit is refused');
+			assert.equal(q.closed, true);
+			assert.equal(closes, 1);
+			assert.ok(q.closedWith instanceof SubscriptionOverflowError);
+			assert.equal(q.closedWith.statusCode, 503);
+			assert.equal(q.closedWith.code, 'SUBSCRIPTION_OVERFLOW');
+			assert.equal(q.closedWith.mqttReasonCode, 0x97);
+			assert.equal(q.send({ n: 5 }), false, 'a closed queue takes nothing');
+			const iterator = q[Symbol.asyncIterator]();
+			// the queued events are discarded: the consumer gets the reason, then the end
+			assert.deepEqual(await iterator.next(), { value: q.closedWith, done: false });
+			assert.deepEqual(await iterator.next(), { value: undefined, done: true });
+		});
+
+		it('tells a pulling consumer that the queue closed', () => {
+			const q = new IterableEventQueue();
+			const calls = [];
+			q.consumer = { wake: () => calls.push('wake'), closed: () => calls.push('closed') };
+			q.limitQueued(2);
+			q.send({ n: 1 });
+			q.send({ n: 2 });
+			q.send({ n: 3 });
+			assert.deepEqual(calls, ['wake', 'wake', 'closed'], 'woken for the first event, then for the closing reason');
+			assert.ok(q.getNextMessage() instanceof SubscriptionOverflowError);
+			assert.equal(q.getNextMessage(), undefined);
+		});
+
+		it('does not limit a queue that never set one', () => {
+			const q = new IterableEventQueue();
+			for (let n = 0; n < 50_000; n++) q.send({ n });
+			assert.equal(q.closed, false);
+			assert.equal(q.queue.length, 50_000);
+		});
+
+		it('never counts events handed to a waiting iterator or to data listeners', async () => {
+			const waiting = new IterableEventQueue();
+			waiting.limitQueued(1);
+			const iterator = waiting[Symbol.asyncIterator]();
+			for (let n = 0; n < 10; n++) {
+				const next = iterator.next();
+				waiting.send({ n });
+				assert.deepEqual(await next, { value: { n }, done: false });
+			}
+			assert.equal(waiting.closed, false);
+
+			const listened = new IterableEventQueue();
+			listened.limitQueued(1);
+			const seen = [];
+			listened.on('data', (event) => seen.push(event));
+			for (let n = 0; n < 10; n++) listened.send({ n });
+			assert.equal(listened.closed, false);
+			assert.equal(seen.length, 10);
+		});
+
+		it('counts only what is queued after the limit is set, as the consumer takes the earlier events', () => {
+			const q = new IterableEventQueue();
+			for (let n = 0; n < 5; n++) q.send({ replayed: n });
+			q.limitQueued(2);
+			// the five already queued do not count: two more fit
+			assert.equal(q.send({ live: 1 }), true);
+			assert.equal(q.send({ live: 2 }), true);
+			// taking the earlier events leaves the two later ones, so after all five the limit is exactly two again
+			for (let n = 0; n < 5; n++) assert.deepEqual(q.getNextMessage(), { replayed: n });
+			assert.equal(q.queueCeiling, 2);
+			assert.equal(q.send({ live: 3 }), false, 'a third event queued after the limit was set overflows');
+			assert.ok(q.closedWith instanceof SubscriptionOverflowError);
+		});
+
+		it('drops the allowance for earlier events once a data listener takes them all', () => {
+			const q = new IterableEventQueue();
+			for (let n = 0; n < 5; n++) q.send({ replayed: n });
+			q.limitQueued(2);
+			const listener = () => {};
+			q.on('data', listener);
+			assert.equal(q.queueCeiling, 2);
+			q.off('data', listener);
+			q.send({ live: 1 });
+			q.send({ live: 2 });
+			assert.equal(q.send({ live: 3 }), false);
+		});
+
+		it('wakes waitForDrain with false when an overflow closes the queue', async () => {
+			const q = new IterableEventQueue();
+			q.limitQueued(2);
+			q.send({ n: 1 });
+			q.send({ n: 2 });
+			const drained = q.waitForDrain();
+			q.send({ n: 3 });
+			assert.equal(await drained, false);
 		});
 	});
 });

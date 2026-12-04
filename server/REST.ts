@@ -13,7 +13,8 @@ import {
 } from '../server/serverHelpers/contentTypes.ts';
 import { addAnalyticsListener, recordAction, recordActionBinary } from '../resources/analytics/write.ts';
 import * as harperLogger from '../utility/logging/harper_logger.ts';
-import { ServerError, ClientError } from '../utility/errors/hdbError.ts';
+import { ServerError, ClientError, SubscriptionOverflowError } from '../utility/errors/hdbError.ts';
+import { METRIC } from '../resources/analytics/metadata.ts';
 import { Resources } from '../resources/Resources.ts';
 import {
 	Resource,
@@ -1008,9 +1009,35 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 						await iterator.return?.();
 						return;
 					}
+					let overflowed = false;
+					const closeForOverflow = (error: SubscriptionOverflowError) => {
+						if (overflowed) return;
+						overflowed = true;
+						recordAction(1, METRIC.SUBSCRIPTION_OVERFLOW, 'ws');
+						ws.close(WS_TRY_AGAIN_LATER, toCloseReason(errorToString(error)));
+					};
+					// this loop can be waiting on 'drain' when the subscription overflows, and would not read it again
+					if (responseStream instanceof IterableEventQueue) {
+						const onSourceClose = () => {
+							if (responseStream.closedWith instanceof SubscriptionOverflowError)
+								closeForOverflow(responseStream.closedWith);
+						};
+						if (responseStream.closed) onSourceClose();
+						else responseStream.once('close', onSourceClose);
+					}
 
+<<<<<<< HEAD
 					let result;
 					while (!closed && !(result = await iterator.next()).done) {
+=======
+					while (!closed && !refused) {
+						const result = await iterator.next();
+						if (result.done || closed || refused) break;
+						if (result.value instanceof SubscriptionOverflowError) {
+							closeForOverflow(result.value);
+							break;
+						}
+>>>>>>> a42158549 (Cap the events a table subscription queues for a slow subscriber, and disconnect it past the cap)
 						const messageBinary = await serializeMessage(result.value, request);
 						if (closed) break;
 						ws.send(messageBinary as string | Buffer<ArrayBuffer>);
@@ -1039,6 +1066,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 		{ after: 'authentication', ...(httpOptions as any) }
 	);
 }
+const WS_TRY_AGAIN_LATER = 1013;
 const HTTP_TO_WEBSOCKET_CLOSE_CODES = {
 	401: 3000,
 	403: 3003,
