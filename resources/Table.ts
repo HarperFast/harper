@@ -2340,10 +2340,11 @@ type SubscriberState = {
 	endsAtReload: boolean;
 	queueLimit: number;
 	/**
-	 * How far live events arriving while the replay waits for the consumer have outrun what it took: a wait
-	 * (`pendingWait`) ends only once the consumer has taken the `pendingWaitQueued` events queued when it began.
+	 * How far live events arriving while the replay waits for the consumer have outrun what the consumer took to end
+	 * those waits (`drainedByWaits`, as of `pendingCredited`).
 	 */
 	pendingLag?: number;
+<<<<<<< HEAD
 	pendingWait?: unknown;
 <<<<<<< HEAD
 	pendingArrivals?: number;
@@ -2351,6 +2352,9 @@ type SubscriberState = {
 =======
 	pendingWaitQueued?: number;
 >>>>>>> c52960d54 (Keep late-commit holds when an overflow discards them, and close a replay reader that falls behind the write rate)
+=======
+	pendingCredited?: number;
+>>>>>>> ba91717a7 (Credit each wait a replay reader ends, and finish the transport close paths)
 };
 
 type ProgressState = {
@@ -11613,8 +11617,7 @@ export function makeTable(options): TableResourceClass {
 					}
 					state.pendingRealTimeQueue = null;
 				}
-				// only what is queued from here on counts: a resumed record's history goes out without pausing, and
-				// counting it would close the subscription on every reconnect
+				// a resumed record's history goes out unpaced, and counting it would close the subscription on every reconnect
 				subscription.limitQueued(state.queueLimit);
 				if (state.reloadPending) scheduleReloadResnapshot(state);
 				settleResume?.(isActive());
@@ -11623,7 +11626,6 @@ export function makeTable(options): TableResourceClass {
 				replayReader?.memo.close();
 				replayMemo?.close();
 				replayMemo = replayReader = undefined;
-				// a replay that ended because its subscription closed leaves events no one will send
 				if (!isActive()) state.pendingRealTimeQueue = null;
 			});
 			result.catch((error) => {
@@ -13425,11 +13427,9 @@ export function makeTable(options): TableResourceClass {
 				state.pendingRealTimeQueue.push(event);
 				// every retained event counts, filtered or not: filters run only when the pending events are sent
 				if (this.drainWaiters > 0) {
-					if (state.pendingWait !== this.currentDrainResolver) {
-						state.pendingWait = this.currentDrainResolver;
-						state.pendingLag = Math.max(0, (state.pendingLag ?? 0) - (state.pendingWaitQueued ?? 0));
-						state.pendingWaitQueued = this.queue?.length ?? 0;
-					}
+					const drained = this.drainedByWaits ?? 0;
+					state.pendingLag = Math.max(0, (state.pendingLag ?? 0) - (drained - (state.pendingCredited ?? 0)));
+					state.pendingCredited = drained;
 					if (++state.pendingLag > state.queueLimit) {
 						state.pendingRealTimeQueue.length = 0;
 						this.overflow();

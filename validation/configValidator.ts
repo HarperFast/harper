@@ -737,7 +737,9 @@ export function configValidator(configJson, skipFsValidation = false) {
 		tls: Joi.alternatives([Joi.array().items(tlsConstraints), tlsConstraints]),
 		subscriptions: Joi.object({
 			maxQueuedEvents: Joi.number().integer().min(1000).optional(),
-		}).optional(),
+		})
+			.unknown(false)
+			.optional(),
 	});
 
 	// Not using the validation wrapper here because we need the result if validation is successful because
