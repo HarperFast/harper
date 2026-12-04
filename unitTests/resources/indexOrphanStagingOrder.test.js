@@ -140,7 +140,6 @@ describe('secondary index vs. write staging order in one transaction', () => {
 		const ID = 'explicit-null';
 		const linesOf = () => rawIndexKeysFor(Inst, 'line', ID);
 		const usersOf = () => rawIndexKeysFor(Inst, 'user', ID);
-		// an object is a put of those fields, null is a delete
 		const stage = async (...writes) => {
 			const context = {};
 			await transaction(context, async () => {
