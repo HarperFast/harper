@@ -1998,7 +1998,14 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 	publishQueued(previous: Promise<any>, message, data, context): Promise<any> {
 		const exactlyOnce = message.qos === 2;
 		if (exactlyOnce) (this.unstarted ??= new Set()).add(message.messageId);
+		let readRecord = exactlyOnce;
 		const publishNext = () => {
+			// A session resumed on another thread while this socket stayed open is found only by reading its record.
+			// A save in flight does that, so only an idle session reads it here.
+			if (readRecord && !this.saving && !this.hasEnded()) {
+				readRecord = false;
+				return this.endIfClaimed().then(publishNext);
+			}
 			if (exactlyOnce) this.unstarted.delete(message.messageId);
 			if (this.hasEnded()) {
 				if (exactlyOnce) (this.fencedTopics ??= new Set()).add(message.topic);
@@ -2007,6 +2014,10 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 			return publishMessage(message, data, context);
 		};
 		return previous.then(publishNext, publishNext);
+	}
+	async endIfClaimed() {
+		const stored = await getDurableSession().get(this.sessionId);
+		if (stored ? stored.incarnation !== this.incarnation : !this.mayCreate) this.supersede();
 	}
 	/** Settles once a save that read the session after this call has landed: later saves are not waited for. */
 	saveExchanges(): Promise<void> {
