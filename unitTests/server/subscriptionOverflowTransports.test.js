@@ -177,13 +177,8 @@ describe('A subscriber that falls past subscriptions.maxQueuedEvents', function 
 	});
 
 	describe('returned in a format without an error frame', () => {
-		function overflowedQueue() {
-			const queue = new IterableEventQueue();
-			queue.limitQueued(2);
-			for (const value of [1, 2, 3]) queue.send({ value });
-			assert.ok(queue.closedWith instanceof SubscriptionOverflowError);
-			return queue;
-		}
+		const respond = (queue, accept) =>
+			serialize(queue, { headers: { asObject: { accept } } }, { headers: new Headers() });
 		function read(stream) {
 			return new Promise((resolve) => {
 				const chunks = [];
@@ -192,20 +187,29 @@ describe('A subscriber that falls past subscriptions.maxQueuedEvents', function 
 				stream.once('error', (error) => resolve({ error, body: Buffer.concat(chunks) }));
 			});
 		}
-		for (const accept of ['application/json', 'application/cbor', 'application/x-msgpack']) {
-			it(`fails a ${accept} response rather than completing it`, async () => {
-				const request = { headers: { asObject: { accept } } };
-				const stream = serialize(overflowedQueue(), request, { headers: new Headers() });
-				const result = await read(stream);
-				assert.ok(result.error instanceof SubscriptionOverflowError, `${accept} ended without the overflow`);
+		for (const accept of ['application/json', 'application/cbor', 'application/x-msgpack', 'text/csv']) {
+			it(`fails a ${accept} response whose reader stopped reading`, async () => {
+				const queue = new IterableEventQueue();
+				queue.limitQueued(2);
+				const stream = respond(queue, accept);
+				const failed = new Promise((resolve) => stream.once('error', resolve));
+				for (const value of [1, 2, 3]) queue.send({ value });
+				assert.ok((await failed) instanceof SubscriptionOverflowError);
 			});
 		}
+
+		it('fails a response that is read after the overflow rather than completing it', async () => {
+			const queue = new IterableEventQueue();
+			queue.limitQueued(2);
+			for (const value of [1, 2, 3]) queue.send({ value });
+			const result = await read(respond(queue, 'application/json'));
+			assert.ok(result.error instanceof SubscriptionOverflowError);
+		});
 
 		it('still completes a subscription that ends without overflowing', async () => {
 			const queue = new IterableEventQueue();
 			queue.close({ value: 1 });
-			const request = { headers: { asObject: { accept: 'application/json' } } };
-			const result = await read(serialize(queue, request, { headers: new Headers() }));
+			const result = await read(respond(queue, 'application/json'));
 			assert.ok(result.ended);
 			assert.deepStrictEqual(JSON.parse(result.body.toString()), [{ value: 1 }]);
 		});
