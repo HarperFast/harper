@@ -243,6 +243,10 @@ A bare `<table>/` row may lack `name` and `isPrimaryKey` (#3225), so use `isPrim
 
 `eventFromAudit` delivers only at the current primary version unless `includeSuperseded`; `currentEntryForAudit` relies on `readAuditEntry` decoding a fresh object per entry (`subscriptionEntryRead.test.js`, `subscriptionLatePatch.test.js`). **Timestamps are no delivery boundary**: commits finish in any order, so the snapshot never advances `startTime`, save an `includeSuperseded` one without progress (`subscriptionLateCommit.test.js`). A `reload` marker closes position-keeping subscribers (410; `reloadMarker.test.js`).
 
+## A subscriber's queue is limited from go-live
+
+`subscriptions.maxQueuedEvents` closes a subscription with `SubscriptionOverflowError`, never drops an event. **Replay sends are never counted**: a record's history goes out unpaced, and counting it would close a resuming subscription on every reconnect. `limitQueued` arms the limit after the pending drain, with the backlog then queued as an allowance `getNextMessage` decays, so it applies to what is queued after go-live. During a replay, pending arrivals count per `waitForDrain()` park (`currentDrainResolver`): a replay that is read finishes (`subscriptionQueueLimit.test.js`).
+
 ## Audit-store `'committed'` notification batching (`transactionBroadcast.ts`)
 
 **Registration is the delivery boundary**, except a backlog over one batch, a subscribe inside a dispatch, or an entry behind an uncommitted transaction (#2928; `subscriptionRegistrationBoundary.test.js`). Passes never share an iterator and skip a closing store. **The ancestor key walk must strictly shrink** (#2687; `transactionBroadcastKeyWalk.test.js`). **Ending a subscription never reshapes an array a loop walks** (`transactionBroadcastEndDuringDelivery.test.js`).

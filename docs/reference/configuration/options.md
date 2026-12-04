@@ -259,6 +259,21 @@ mqtt:
 
 ---
 
+## `subscriptions`
+
+<VersionBadge version="v5.4.4" />
+
+Real-time subscriptions to tables, over [Server-Sent Events](../rest/server-sent-events.md), [WebSockets](../rest/websockets.md), [MQTT](../mqtt/overview.md) or application code.
+
+```yaml
+subscriptions:
+  maxQueuedEvents: 10000
+```
+
+- `maxQueuedEvents` — Most events a subscriber may fall behind its subscription before Harper disconnects it. A subscriber that stops reading, or reads more slowly than its table is written, has its events held in memory until it takes them; once more than this many wait for it, Harper ends that subscription with a `SubscriptionOverflowError` instead of holding more, and other subscribers are unaffected. How each transport reports it, and how a client resumes, is described in [When a Subscriber Falls Behind](../rest/server-sent-events.md#when-a-subscriber-falls-behind). It is a count of events: the memory it allows grows with the size of the records, and the records themselves are shared by every subscriber that is waiting on them. An integer of at least `1000`; an invalid value logs a warning and uses the default. A change applies to subscriptions opened after it takes effect ([`restart_service`](../operations-api/operations.md#restart_service)); _Default_: `10000`
+
+---
+
 ## `logging`
 
 Application logging. Added in: v4.1.0; per-component logging added in v4.6.0. See [Logging Configuration](../logging/configuration.md).
