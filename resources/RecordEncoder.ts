@@ -1375,12 +1375,10 @@ export function recordUpdater(
 // a coordinated retry's put appends nothing (unless the attempt it retries wrote no batch); its write keeps what that attempt appended
 function noteStagedAudit(options: any, extendedType: number) {
 	const write = options?.write;
-	if (
-		write &&
-		write.stagedAudit !== 'replicable' &&
-		(!options.transaction?.isRetry || options.transaction.relogOnRetry)
-	)
-		write.stagedAudit = extendedType & LOCAL_ONLY ? 'local' : 'replicable';
+	if (!write || (options.transaction?.isRetry && !options.transaction.relogOnRetry)) return;
+	// the appended entry owns the write's saved blobs (see TransactionWrite.blobsAuditReferenced)
+	write.blobsAuditReferenced = true;
+	if (write.stagedAudit !== 'replicable') write.stagedAudit = extendedType & LOCAL_ONLY ? 'local' : 'replicable';
 }
 export function removeEntry(store: any, entry: any, options?: any) {
 	if (!entry) return;
