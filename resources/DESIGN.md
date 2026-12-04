@@ -163,7 +163,7 @@ Every write producer passes `DatabaseTransaction.admitRequestWrite()` (405); pro
 
 ## A record's expiry is in its header
 
-Readers take expiry from the header, where writes copy `@expiresAt`; a pre-5.2 row without one is judged by its field (`entryExpiresAt`) and stamped once (`startExpiryBackfill`). Search keeps expired rows until eviction (caching tables' selects refresh; `ttlCleanupInterval.test.js`) unless the table is a sourceless `@expiresAt` one (`hidesExpiredFromSearch`); get, only-if-cached (504) and subscribe hide them without a source get (`isHiddenExpiry`; `expiresAtAttribute.test.js`).
+Readers take expiry from the header (writes copy `@expiresAt` there); a sourceless table judges a pre-5.2 row with none by its field (`entryExpiresAt`) until `startExpiryBackfill` stamps it. Search keeps expired rows to eviction (caching tables' selects refresh; `ttlCleanupInterval.test.js`) except on a sourceless `@expiresAt` table (`hidesExpiredFromSearch`); get, only-if-cached (504) and subscribe hide them with no source get (`isHiddenExpiry`; `expiresAtAttribute.test.js`).
 
 ## RocksDB range activity and snapshot expiration
 
