@@ -3,22 +3,23 @@
 const testUtils = require('../../testUtils.js');
 const { streamAsJSON } = require('#src/server/serverHelpers/JSONStream');
 const { waitFor } = require('../../waitFor');
+const assert = require('assert');
 testUtils.preTestPrep();
 
-// A source marked as checking the event-loop budget itself, as search results are, so the serializer takes no budget
-// pause of its own: a test whose premise is a row step pending when the readable fills needs the serializer to stop
-// there, not at a pause that lands on the same row (on a slow runner, a pause can follow every row). Guarded, so the
-// suite still loads against a build that predates the budget.
+// on a slow runner a serializer pause can fill the readable before the row step a test expects to settle is pulled
 let CHECKS_BUDGET;
 try {
 	({ CHECKS_BUDGET } = require('#src/utility/eventLoopBudget'));
-} catch {}
+	assert.strictEqual(typeof CHECKS_BUDGET, 'symbol');
+} catch (error) {
+	// a build that predates the budget has nothing to mark
+	if (error.code !== 'MODULE_NOT_FOUND') throw error;
+}
 function checksOwnBudget(iterable) {
 	if (CHECKS_BUDGET) iterable[CHECKS_BUDGET] = true;
 	return iterable;
 }
 
-const assert = require('assert');
 function streamToJSON(stream) {
 	return new Promise((resolve, reject) => {
 		let buffers = [];
