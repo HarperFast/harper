@@ -939,8 +939,8 @@ class SubscriptionsSession {
 		// mutable envelope — only the former is safe to encode once and share
 		let latencySample;
 		if (--latencyCountdown === 0) {
-			// alternating the stride moves the phase, so a fan-out of a multiple of it does not sample one subscriber
-			latencyCountdown = LATENCY_SAMPLE_STRIDE + (++latencyWraps & 1);
+			// alternating strides of 31 and 30 move the phase; their sum, 61, is prime, so small fan-outs are all sampled
+			latencyCountdown = LATENCY_SAMPLE_STRIDE - (++latencyWraps & 1);
 			latencySample = update;
 		}
 		return this.listener(delivery.recordTopic, update.value, messageId, delivery, update.version, dup, latencySample);
@@ -1001,12 +1001,14 @@ class SubscriptionsSession {
 			if (!(queue?.length > 0)) continue;
 			queued += queue.length;
 			// a queue has no size limit, and this runs on the thread that is behind; commits arrive in order to within
-			// milliseconds, so the oldest is among the first few
-			const scanned = Math.min(queue.length, BACKLOG_AGE_SCAN_LIMIT);
-			for (let i = 0; i < scanned; i++) {
+			// milliseconds, so the oldest is among the first few timed entries
+			const scanned = Math.min(queue.length, BACKLOG_AGE_SCAN_LIMIT * 4);
+			let timed = 0;
+			for (let i = 0; i < scanned && timed < BACKLOG_AGE_SCAN_LIMIT; i++) {
 				const event = queue[i];
 				const committedAt = event?.localTime;
 				if (event?.fromScan || !(Number.isFinite(committedAt) && committedAt > 0)) continue;
+				timed++;
 				if (committedAt < totals.oldestCommittedAt) totals.oldestCommittedAt = committedAt;
 			}
 		}
@@ -1895,7 +1897,10 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		super.addBacklogTo(totals);
 		// commits can be delivered out of order, so the oldest is not necessarily the first sent
 		if (this.awaitingAcks) {
+			// the map is in send order, so the oldest commits are near its start
+			let scanned = 0;
 			for (const { timestamp } of this.awaitingAcks.values()) {
+				if (++scanned > BACKLOG_AGE_SCAN_LIMIT) break;
 				if (Number.isFinite(timestamp) && timestamp > 0 && timestamp < totals.oldestCommittedAt)
 					totals.oldestCommittedAt = timestamp;
 			}
