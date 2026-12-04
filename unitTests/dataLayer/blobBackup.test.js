@@ -459,7 +459,15 @@ describe('blobBackup', function () {
 		it('admits an engine-only backup that recorded no count: 0 before it was recorded, or no producer at all', async function () {
 			await assertBlobSnapshotRestorable(backupDir, 1, [rootA], engineOnly(0));
 			await assertBlobSnapshotRestorable(backupDir, 1, [rootA], { blobs: false });
-			await assertBlobSnapshotRestorable(backupDir, 1, [rootA], engineOnly('2'));
+		});
+
+		it('refuses an engine-only backup whose recorded count is not a count', async function () {
+			for (const malformed of ['2', -1, 1.5, null]) {
+				await assert.rejects(
+					assertBlobSnapshotRestorable(backupDir, 1, [rootA], engineOnly(malformed)),
+					(error) => error.statusCode === 400 && /no valid 'blob_root_count'/.test(error.message)
+				);
+			}
 		});
 
 		it('counts a backup with blobs by its snapshot, not by its manifest', async function () {

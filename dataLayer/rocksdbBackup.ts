@@ -455,7 +455,6 @@ async function finalizeBackup(
 			buildArchiveManifest({
 				databaseName,
 				blobs,
-				// recorded for an engine-only backup too: its records still address these roots by index
 				blobRootCount: blobRoots.length,
 				roles: await collectDatabaseRoleNames(databaseName),
 			}),

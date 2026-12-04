@@ -254,7 +254,6 @@ describe('archive extraction from a stream', function () {
 			/2 blob root\(s\), but this instance has 1/
 		);
 		assert.deepStrictEqual(listTree(engine()), []);
-		// its records address the source's roots by index, though it carries none of them
 		await assert.rejects(
 			extract(
 				gzipSync(await archiveOf([{ name: 'CURRENT', body: 'x' }], { manifest: { blobs: false, blob_root_count: 2 } })),
