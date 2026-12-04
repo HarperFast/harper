@@ -172,6 +172,7 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 			trackLogPositions(databaseSubscriptions, table.auditStore.subscriptionLogRange);
 			databaseSubscriptions.cursorConsumers = (databaseSubscriptions.cursorConsumers || 0) + 1;
 			subscription.keepsCursors = true;
+			subscription.unroutedAtRegistration = databaseSubscriptions.unroutedEntries ?? 0;
 		}
 	} else if (committedThrough !== undefined) subscription.localResumeStart = committedThrough;
 	return subscription;
@@ -223,7 +224,7 @@ export function logPositions(subscription: any): Map<string, LogPosition | undef
 
 let dispatchedLog: string | undefined;
 let dispatchedBefore: LogPosition | undefined;
-let dispatchedPlace: { sequence: number; offset: number } | undefined;
+let dispatchedRange: any;
 /** The transaction log the entry being dispatched came from, when the broadcast tracks log positions. */
 export function dispatchingLog(): string | undefined {
 	return dispatchedLog;
@@ -234,7 +235,15 @@ export function dispatchingPositionBefore(): LogPosition | undefined {
 }
 /** Where that transaction starts in its log: with its timestamp, the position just after it. */
 export function dispatchingPlaceBefore(): { sequence: number; offset: number } | undefined {
-	return dispatchedPlace;
+	return dispatchedRange?.lastPlaceBefore();
+}
+
+/**
+ * Whether the broadcast passed over an entry it could not route since `subscription` registered: an event it then
+ * delivers from that database can follow a change it never delivered.
+ */
+export function missedSinceRegistered(subscription: any): boolean {
+	return (subscription.subscriptions?.tables?.envs?.unroutedEntries ?? 0) !== subscription.unroutedAtRegistration;
 }
 
 /**
@@ -508,6 +517,7 @@ class Subscription extends IterableEventQueue {
 	declare reportsProgress?: boolean;
 	/** The broadcast tracks log positions for it (`logPositions`), and its events carry their log and position. */
 	declare keepsCursors?: boolean;
+	declare unroutedAtRegistration?: number;
 	declare registeredThrough?: number;
 	declare unresumableThrough?: number;
 	/**
@@ -636,8 +646,8 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 	// a listener can subscribe to another database, whose pass then runs inside this one's fan-out
 	const outerLog = dispatchedLog;
 	const outerBefore = dispatchedBefore;
-	const outerPlace = dispatchedPlace;
-	dispatchedLog = dispatchedBefore = dispatchedPlace = undefined;
+	const outerRange = dispatchedRange;
+	dispatchedLog = dispatchedBefore = dispatchedRange = undefined;
 	subscriptions.dispatching = true;
 	subscriptions.passYielded = false;
 	try {
@@ -682,17 +692,20 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 			if (subscriptions.trackedRange === auditLogIterable) {
 				dispatchedLog = auditLogIterable.lastLogName();
 				dispatchedBefore = auditLogIterable.lastPositionBefore();
-				dispatchedPlace = auditLogIterable.lastPlaceBefore();
+				dispatchedRange = auditLogIterable;
 			}
 			if (trackProgress && timestamp !== progressKey) {
 				// a transaction's records share its key and are appended together, so a new key completes the last one
 				if (progressKey !== undefined) trackProgress = advanceProgress(subscriptions, progressKey, auditLogIterable);
 				progressKey = timestamp;
 			}
-			if (trackProgress && auditRecord.type === undefined) {
-				// the decoder's sentinel for an entry it could not read names no table to rule out
-				stopProgress(subscriptions);
-				trackProgress = false;
+			if (auditRecord.type === undefined) {
+				subscriptions.unroutedEntries = (subscriptions.unroutedEntries ?? 0) + 1;
+				if (trackProgress) {
+					// the decoder's sentinel for an entry it could not read names no table to rule out
+					stopProgress(subscriptions);
+					trackProgress = false;
+				}
 			}
 			// the transaction extent: RocksDB entries committed together share the log key (record
 			// versions may differ); LMDB's transaction-log key is per-entry, so version delimits there
@@ -701,10 +714,13 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 				const tableSubscriptions = subscriptions[auditRecord.tableId];
 				if (tableSubscriptions) {
 					const recordId = auditRecord.recordId;
-					if (recordId === undefined && trackProgress) {
-						// a record id that failed to decode cannot be routed, so its subscribers miss it
-						stopProgress(subscriptions);
-						trackProgress = false;
+					if (recordId === undefined) {
+						subscriptions.unroutedEntries = (subscriptions.unroutedEntries ?? 0) + 1;
+						if (trackProgress) {
+							// a record id that failed to decode cannot be routed, so its subscribers miss it
+							stopProgress(subscriptions);
+							trackProgress = false;
+						}
 					}
 					// TODO: How to handle invalidation
 					let matchingKey = keyArrayToString(recordId);
@@ -847,7 +863,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 		subscriptions.logPositions = undefined;
 		dispatchedLog = outerLog;
 		dispatchedBefore = outerBefore;
-		dispatchedPlace = outerPlace;
+		dispatchedRange = outerRange;
 		// If we yielded, the continuation owns notifyScheduled; otherwise (drain or any throw) we
 		// must clear it here so a stuck flag doesn't permanently silence future commits.
 		if (allowYield && !yielded) subscriptions.notifyScheduled = false;
