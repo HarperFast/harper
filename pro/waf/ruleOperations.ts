@@ -64,7 +64,6 @@ function requireSuperUser(request: any) {
 	}
 }
 
-// A stored row's existing reasons are reported by list_waf_rules, so an alter may keep them.
 function validateOrThrow(rule: WafRule, alreadyDeferred: string[] = []) {
 	const problems = validateRule(rule);
 	if (problems.length > 0) {

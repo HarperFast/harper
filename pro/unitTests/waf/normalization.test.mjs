@@ -26,7 +26,7 @@ describe('WAF decodePercent', () => {
 		assert.strictEqual(decodePercent('%2527'), "'");
 		assert.strictEqual(decodePercent('%252527'), '%27');
 		assert.strictEqual(canonicalizePath('/a%2527'), "/a'");
-		assert.strictEqual(parseQueryString('q=%2527').get('q'), "'");
+		assert.deepStrictEqual(parseQueryString('q=%2527').get('q'), ['%27', "'"]);
 	});
 
 	it('decodes the valid escapes around a malformed one', () => {
@@ -45,7 +45,7 @@ describe('WAF decodePercent', () => {
 	it("maps '+' to a space only in the raw query text", () => {
 		const params = parseQueryString('a+b=%2B&c=%252B');
 		assert.strictEqual(params.get('a b'), '+');
-		assert.strictEqual(params.get('c'), '+');
+		assert.deepStrictEqual(params.get('c'), ['%2B', '+']);
 	});
 });
 
@@ -53,7 +53,8 @@ describe('WAF path and query decode to the same depth', () => {
 	const matcher = compileRules([
 		{ ...BASE, id: 'path-quote', match: { path: { prefix: "/q'" } } },
 		{ ...BASE, id: 'query-quote', match: { query: [{ name: 'q', op: 'contains', value: "'" }] } },
-		{ ...BASE, id: 'encoded-literal', match: { query: [{ name: 'e%6Ec', op: 'equals', value: '%2527x' }] } },
+		{ ...BASE, id: 'percent-literal', match: { query: [{ name: 'p', op: 'equals', value: '%41' }] } },
+		{ ...BASE, id: 'percent-regex', match: { query: [{ name: 'r', op: 'regex', value: '^%41$' }] } },
 	]);
 
 	it('blocks a double-encoded payload in the path and in the query alike', () => {
@@ -77,15 +78,13 @@ describe('WAF path and query decode to the same depth', () => {
 		assert.deepStrictEqual(matchedIds(matcher, { path: '/s', query: 'q=%27%ZZ' }), ['query-quote']);
 	});
 
-	it("keeps main's order between a whole-space IPv4 rule and a narrower one at equal priority", () => {
-		const matcher = compileRules([
-			{ ...BASE, id: 'everyone', blockStatus: 451, match: { ip: '0.0.0.0/0' } },
-			{ ...BASE, id: 'ten', blockStatus: 452, match: { ip: '10.0.0.0/8' } },
-		]);
-		assert.strictEqual(
-			matcher.evaluate({ ip: '10.1.2.3', method: 'GET', path: '/', getHeader: () => undefined }).status,
-			452
-		);
+	it("resolves equal-priority IPv4 rules in main's order", () => {
+		const statusFor = (rules) =>
+			compileRules(rules).evaluate({ ip: '10.1.2.3', method: 'GET', path: '/', getHeader: () => undefined }).status;
+		const block = (id, blockStatus, ip) => ({ ...BASE, id, blockStatus, match: { ip } });
+		assert.strictEqual(statusFor([block('all', 451, '0.0.0.0/0'), block('ten', 452, '10.0.0.0/8')]), 452);
+		assert.strictEqual(statusFor([block('low', 453, '0.0.0.0/4'), block('all', 451, '0.0.0.0/0')]), 451);
+		assert.strictEqual(statusFor([block('all-a', 451, '0.0.0.0/0'), block('all-b', 454, '0.0.0.0/0')]), 454);
 	});
 
 	it('decodes ASCII-only and multi-byte escapes alike', () => {
@@ -103,9 +102,21 @@ describe('WAF path and query decode to the same depth', () => {
 		assert.deepStrictEqual(matchedIds(exists, { path: '/s', query: 'debug' }), ['has-debug']);
 	});
 
-	it('decodes query rule literals as it decodes requests', () => {
-		assert.deepStrictEqual(matchedIds(matcher, { path: '/s', query: "enc='x" }), ['encoded-literal']);
-		assert.deepStrictEqual(matchedIds(matcher, { path: '/s', query: 'enc=%27x' }), ['encoded-literal']);
+	it('keeps every match an existing query rule had on the once-decoded value', () => {
+		assert.deepStrictEqual(matchedIds(matcher, { path: '/s', query: 'p=%2541' }), ['percent-literal']);
+		assert.deepStrictEqual(matchedIds(matcher, { path: '/s', query: 'r=%2541' }), ['percent-regex']);
+		assert.deepStrictEqual(matchedIds(matcher, { path: '/s', query: 'p=A&r=%41' }), []);
+	});
+
+	it('reparses the query when a reused request object carries a new one', () => {
+		const request = { ip: '192.0.2.1', method: 'GET', path: '/s', query: 'q=%2527', getHeader: () => undefined };
+		assert.deepStrictEqual(matcher.evaluate(request).ruleIds, ['query-quote']);
+		request.query = 'q=plain';
+		assert.strictEqual(matcher.evaluate(request), null);
+	});
+
+	it('matches a twice-encoded parameter name', () => {
+		assert.deepStrictEqual(matchedIds(matcher, { path: '/s', query: '%2571=%27' }), ['query-quote']);
 	});
 });
 

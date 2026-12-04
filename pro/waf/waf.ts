@@ -442,7 +442,11 @@ export function start(options: WafComponentOptions) {
 				if (allow) logger.error?.('WAF evaluation error; failing open (request allowed)', error);
 				return nextHandler(request);
 			} finally {
-				requestInfo.headers = null; // never retain the request's headers past this call
+				// never retain the request's headers or query past this call
+				requestInfo.headers = null;
+				requestInfo.query = undefined;
+				requestInfo.parsedQuery = undefined;
+				requestInfo.parsedQueryOf = undefined;
 			}
 			if (decision === null) return nextHandler(request);
 			const now = Date.now();

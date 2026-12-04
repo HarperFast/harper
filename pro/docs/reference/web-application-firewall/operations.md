@@ -234,17 +234,17 @@ The control record is stored with the WAF rules and replicates to the other node
 
 ### Match fields
 
-| Field     | Type                 | Description                                                                                                                      |
-| --------- | -------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `ip`      | `string \| string[]` | IPv4, IPv6, or CIDR values. Array entries are alternatives.                                                                      |
-| `method`  | `string[]`           | HTTP methods. Matching is case-insensitive. Array entries are alternatives.                                                      |
-| `path`    | object               | `exact`, `prefix`, and/or RE2-compatible `regex`. Present fields are combined with AND.                                          |
-| `headers` | object[]             | Header name/value conditions. Header names are case-insensitive; all entries must match.                                         |
-| `query`   | object[]             | Query parameter conditions. Names and values are percent-decoded up to two times and are case-sensitive; all entries must match. |
-| `ja4`     | `string \| string[]` | Reserved; a rule containing it is refused.                                                                                       |
-| `ja4h`    | `string \| string[]` | Reserved; a rule containing it is refused.                                                                                       |
-| `model`   | object               | Reserved; a rule containing it is refused.                                                                                       |
-| `agent`   | object               | Reserved; a rule containing it is refused.                                                                                       |
+| Field     | Type                 | Description                                                                                                               |
+| --------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `ip`      | `string \| string[]` | IPv4, IPv6, or CIDR values. Array entries are alternatives.                                                               |
+| `method`  | `string[]`           | HTTP methods. Matching is case-insensitive. Array entries are alternatives.                                               |
+| `path`    | object               | `exact`, `prefix`, and/or RE2-compatible `regex`. Present fields are combined with AND.                                   |
+| `headers` | object[]             | Header name/value conditions. Header names are case-insensitive; all entries must match.                                  |
+| `query`   | object[]             | Query parameter conditions. Names and values match once- or twice-decoded and are case-sensitive; all entries must match. |
+| `ja4`     | `string \| string[]` | Reserved; a rule containing it is refused.                                                                                |
+| `ja4h`    | `string \| string[]` | Reserved; a rule containing it is refused.                                                                                |
+| `model`   | object               | Reserved; a rule containing it is refused.                                                                                |
+| `agent`   | object               | Reserved; a rule containing it is refused.                                                                                |
 
 `ip`, `headers`, and `query` arrays cannot be empty. `method` must be a non-empty array. Multiple top-level match fields are combined with AND.
 
