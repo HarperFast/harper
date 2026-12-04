@@ -265,10 +265,8 @@ describe('IterableEventQueue', () => {
 			const q = new IterableEventQueue();
 			for (let n = 0; n < 5; n++) q.send({ replayed: n });
 			q.limitQueued(2);
-			// the five already queued do not count: two more fit
 			assert.equal(q.send({ live: 1 }), true);
 			assert.equal(q.send({ live: 2 }), true);
-			// taking the earlier events leaves the two later ones, so after all five the limit is exactly two again
 			for (let n = 0; n < 5; n++) assert.deepEqual(q.getNextMessage(), { replayed: n });
 			assert.equal(q.queueCeiling, 2);
 			assert.equal(q.send({ live: 3 }), false, 'a third event queued after the limit was set overflows');

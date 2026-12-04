@@ -763,12 +763,13 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 			mqttLog.warn?.('Could not send DISCONNECT before closing the connection', sendError);
 		} finally {
 			closing = true;
-			closeSocket(socket);
 			if (overflowed) {
 				// a client that stopped reading never takes the end queued behind what was already written to it
 				const dropTimer = setTimeout(dropSocket, OVERFLOW_CLOSE_GRACE_MS, socket).unref();
+				// before the close: a transport can emit 'close' from within it
 				socket.once('close', () => clearTimeout(dropTimer));
 			}
+			closeSocket(socket);
 		}
 	}
 	// [MQTT-3.1.2-29]: a client that asks for no problem information must not be sent a reason
@@ -795,6 +796,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		else socket?.terminate();
 	}
 	function onMessage(data) {
+		if (closingConnection) return;
 		// a destroyed socket can still deliver what it had already read
 		if (admission === REFUSED) {
 			parser = undefined;
@@ -876,8 +878,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		aborted = true;
 		// what this turn sent before the failed delivery goes out, as it would had it not been held
 		send.release?.();
-		if (socket.destroy) socket.destroy();
-		else socket.terminate();
+		// a closing connection has its DISCONNECT queued, which a destroy would discard
+		if (!closingConnection) dropSocket(socket);
 		return false;
 	};
 	// consecutive messages under one topic string (a record's, or one fan-out's) share its first
