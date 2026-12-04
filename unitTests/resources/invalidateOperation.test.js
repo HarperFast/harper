@@ -13,6 +13,8 @@ const { verifyPerms } = require('#src/utility/operation_authorization');
 const { setSchemaDataToGlobal } = require('#src/utility/globalSchema');
 const { setMainIsWorker } = require('#js/server/threads/manageThreads');
 const { __setReadOnlyModeForTest } = require('#src/resources/readOnlyMode');
+const env = require('#src/utility/environment/environmentManager');
+const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 
 const DATABASE = 'invalidateOperation';
 
@@ -158,8 +160,8 @@ describe('invalidate operation', function () {
 	});
 
 	it('reports a repeated composite id once', async function () {
-		const result = await invalidateRecords(request({ ids: [['x', 1], ['x', 1], 'x'] }));
-		assert.deepStrictEqual(result.skipped_hashes, [['x', 1], 'x']);
+		const result = await invalidateRecords(request({ ids: [['x', 1], ['x', 1], 'x', ['x', '1']] }));
+		assert.deepStrictEqual(result.skipped_hashes, [['x', 1], 'x', ['x', '1']]);
 	});
 
 	it('reports a repeated id once', async function () {
@@ -267,15 +269,42 @@ describe('invalidate operation', function () {
 		assert.strictEqual(cachedName(1), undefined);
 	});
 
-	it('with refresh, counts a record written while its reload was in flight as refreshed and keeps that write', async function () {
+	it('with refresh, reports a record written while its reload was in flight and keeps that write', async function () {
 		const release = hold();
 		const refreshing = invalidateRecords(request({ ids: [1], refresh: true }));
 		await waitFor(() => sourceCalls.length === 1);
 		await Cached.put({ id: 1, name: 'one, written' });
 		release();
 		const result = await refreshing;
-		assert.deepStrictEqual(result.refreshed_hashes, [1]);
+		assert.deepStrictEqual(result.failed_hashes, [1]);
 		assert.strictEqual(cachedName(1), 'one, written');
+	});
+
+	it('with refresh, stops starting reloads when it runs out of time, and reports the records it did not reach', async function () {
+		// ids no other test reads, as these stay cached
+		const ids = [101, 102, 103, 104, 105, 106, 107, 108, 109, 110];
+		for (const id of ids) {
+			origin.set(id, { id, name: `record ${id}` });
+			await Cached.get(id, { noCache: true });
+		}
+		await waitFor(() => ids.every((id) => cachedName(id) && !Cached.primaryStore.hasLock(id)));
+		sourceCalls = [];
+		const configured = env.get(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT);
+		env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, 100);
+		const release = hold();
+		try {
+			const refreshing = invalidateRecords(request({ ids, refresh: true }));
+			await waitFor(() => sourceCalls.length === 8);
+			await new Promise((resolve) => setTimeout(resolve, 150));
+			release();
+			const result = await refreshing;
+			assert.deepStrictEqual(result.refreshed_hashes, ids.slice(0, 8));
+			assert.deepStrictEqual(result.failed_hashes, [109, 110]);
+			assert.strictEqual(sourceCalls.length, 8);
+		} finally {
+			release();
+			env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, configured);
+		}
 	});
 
 	it('rejects a reload that would serve the cached copy on a source error', async function () {
@@ -326,15 +355,17 @@ describe('invalidate operation', function () {
 		assert.strictEqual((await Plain.get(1)).name, 'plain');
 	});
 
-	it('refuses a refresh of a table whose only source is an intermediate one', async function () {
-		await assert.rejects(
-			invalidateRecords(request({ table: 'InvalidateIntermediate', ids: [1], refresh: true })),
-			(error) => {
-				assert.strictEqual(error.statusCode, 400);
-				assert.match(error.message, /has no source to reload records from/);
-				return true;
-			}
-		);
+	it('refuses a table whose only source is an intermediate one', async function () {
+		for (const refresh of [false, true]) {
+			await assert.rejects(
+				invalidateRecords(request({ table: 'InvalidateIntermediate', ids: [1], refresh })),
+				(error) => {
+					assert.strictEqual(error.statusCode, 400);
+					assert.match(error.message, /has no source to reload records from/);
+					return true;
+				}
+			);
+		}
 	});
 
 	it('refuses an id that is not a primary key value, invalidating nothing', async function () {

@@ -66,10 +66,15 @@ const NON_FORWARDABLE_FIELDS = ['baseRequest', 'baseResponse', 'fastifyResponse'
 // Bound how long the main thread waits for a worker to finish a forwarded operation. Past the
 // operations-API connection timeout the client socket is gone anyway; this just prevents a
 // wedged-but-alive worker from leaking pending forwards forever.
-let EXECUTE_TIMEOUT_MS = env.get(terms.CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT) || 120_000;
+let EXECUTE_TIMEOUT_MS = configuredExecuteTimeoutMs();
 onStartup(() => {
-	EXECUTE_TIMEOUT_MS = env.get(terms.CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT) || 120_000;
+	EXECUTE_TIMEOUT_MS = configuredExecuteTimeoutMs();
 });
+
+/** How long the caller of a forwarded operation waits for it to finish. */
+export function configuredExecuteTimeoutMs(): number {
+	return env.get(terms.CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT) || 120_000;
+}
 
 // Dispatch functions injected by serverUtilities at its module load (it statically imports this
 // module, so a plain import here would be a cycle; a runtime require of a .ts path doesn't
