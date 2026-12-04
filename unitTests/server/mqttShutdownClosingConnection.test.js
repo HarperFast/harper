@@ -1,7 +1,7 @@
 /**
  * A shutdown that finds a connection the server is already closing, whose peer has not closed its side yet, still
- * publishes that connection's will and sends it nothing after its DISCONNECT. Each test loads its own instance of
- * server/mqtt, because a shutdown leaves the module refusing connections.
+ * publishes that connection's will, and no connection is sent anything after its DISCONNECT. The test loads its own
+ * instance of server/mqtt, because a shutdown leaves the module refusing connections.
  */
 const assert = require('node:assert');
 const { EventEmitter } = require('node:events');
@@ -47,7 +47,7 @@ describe('MQTT shutdown with a connection that is already closing', function () 
 		if (!Resources.resources) Resources.resetResources();
 	});
 
-	it('publishes the will of a connection a takeover is closing, and sends it no second DISCONNECT', async () => {
+	it('publishes the will of a connection a takeover is closing, and sends nothing after a DISCONNECT', async () => {
 		const name = 'ShutdownClosingTopic';
 		const T = table({
 			table: name,
@@ -105,5 +105,10 @@ describe('MQTT shutdown with a connection that is already closing', function () 
 		assert.strictEqual((await T.get('older'))?.value, 'older');
 		assert.deepStrictEqual(disconnectsSentTo(older), [SESSION_TAKEN_OVER]);
 		assert.deepStrictEqual(disconnectsSentTo(newer), [SERVER_SHUTTING_DOWN]);
+
+		const sent = newer.sends.length;
+		newer.handlers.message(mqttPacket.generate({ cmd: 'pingreq' }));
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.strictEqual(newer.sends.length, sent, 'nothing follows the shutdown DISCONNECT');
 	});
 });
