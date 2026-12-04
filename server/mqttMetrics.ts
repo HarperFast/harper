@@ -3,7 +3,10 @@
  * MQTT_REASON, so the rows have bounded cardinality and never carry a client id, username, topic or
  * certificate name.
  */
-import { actionRecorder, recordAction } from '../resources/analytics/write.ts';
+import { actionRecorder, checkAnalyticsEnabled, recordAction } from '../resources/analytics/write.ts';
+import { forComponent as loggerForComponent } from '../utility/logging/harper_logger.ts';
+
+const mqttLog = loggerForComponent('mqtt');
 
 export const MQTT_REASON = Object.freeze({
 	BAD_CREDENTIALS: 'bad-credentials',
@@ -31,7 +34,7 @@ export const MQTT_REASON = Object.freeze({
 export type MqttReason = (typeof MQTT_REASON)[keyof typeof MQTT_REASON];
 
 /** What was refused: the connection, a certificate the connection then proceeded without, a SUBSCRIBE filter, or a PUBLISH. */
-export type RefusedAction = 'connect' | 'certificate' | 'subscribe' | 'publish';
+type RefusedAction = 'connect' | 'certificate' | 'subscribe' | 'publish';
 
 const REFUSED_METRIC = 'mqtt-refused';
 const DISCONNECT_METRIC = 'mqtt-disconnect';
@@ -101,17 +104,23 @@ let latencyWindowEndsAt = 0;
  * and an app-yielded message may have no commit time at all.
  */
 export function sampleDeliveryLatency(update: { localTime?: unknown; fromScan?: boolean }) {
-	const committedAt = update.localTime;
-	if (typeof committedAt !== 'number' || update.fromScan) return;
-	const now = Date.now();
-	if (now >= latencyWindowEndsAt) {
-		latencyWindowEndsAt = now + 1000;
-		latencySamples = 0;
-	} else if (latencySamples >= MAX_LATENCY_SAMPLES_PER_SECOND) return;
-	latencySamples++;
-	// the commit clock can lead this thread's Date.now() by a millisecond or two
-	const age = now - committedAt;
-	recordAction(age > 0 ? age : 0, DELIVERY_LATENCY_METRIC);
+	if (!checkAnalyticsEnabled()) return;
+	try {
+		const committedAt = update.localTime;
+		if (typeof committedAt !== 'number' || update.fromScan) return;
+		const now = Date.now();
+		if (now >= latencyWindowEndsAt) {
+			latencyWindowEndsAt = now + 1000;
+			latencySamples = 0;
+		} else if (latencySamples >= MAX_LATENCY_SAMPLES_PER_SECOND) return;
+		latencySamples++;
+		// the commit clock can lead this thread's Date.now() by a millisecond or two
+		const age = now - committedAt;
+		recordAction(age > 0 ? age : 0, DELIVERY_LATENCY_METRIC);
+	} catch (error) {
+		// runs after the delivery was handed over, so a resource's event that throws on these reads must not fail it
+		mqttLog.debug?.('Could not sample MQTT delivery latency', error);
+	}
 }
 
 export interface BacklogTotals {

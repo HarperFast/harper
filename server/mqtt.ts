@@ -50,6 +50,7 @@ import {
 	assertNoDeferredCredentialRejection,
 	getAuthenticationRejectedInPlace,
 	getDeferredCredentialRejection,
+	isCredentialRejection,
 } from '../security/deferredAuthentication.ts';
 
 /** RFC 6455 private-use close code Harper already maps HTTP 401 to (see server/REST.ts). */
@@ -167,6 +168,13 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					assertNoDeferredCredentialRejection(request);
 					return request?.user;
 				});
+				const sendFrame = (message) => {
+					ws.send(message);
+				};
+				// held only on a Node socket: uWS's shim has no cork, and Bun's is unverified
+				const rawSocket = ws._socket;
+				const send = !isBun && typeof rawSocket?.cork === 'function' ? holdingWriter(rawSocket, sendFrame) : sendFrame;
+				const { onMessage, onClose, connection } = onSocket(ws, send, request, authenticated, mqttSettings);
 				authenticated.catch((error) => {
 					mqttLog.info?.('Closing MQTT WebSocket connection, authentication was rejected', error);
 					// read the records rather than the error: both hold a client-safe message, while an
@@ -174,16 +182,9 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					const deferred = getDeferredCredentialRejection(request);
 					const inPlace = getAuthenticationRejectedInPlace(request);
 					const rejection = deferred ?? inPlace;
-					recordRefusal(webSocketRefusalReason(deferred, inPlace?.cause), 'connect');
+					refuseConnection(connection, webSocketRefusalReason(deferred, inPlace?.cause));
 					ws.close(WEBSOCKET_UNAUTHORIZED_CLOSE_CODE, toCloseReason(rejection?.message ?? 'Unauthorized'));
 				});
-				const sendFrame = (message) => {
-					ws.send(message);
-				};
-				// held only on a Node socket: uWS's shim has no cork, and Bun's is unverified
-				const rawSocket = ws._socket;
-				const send = !isBun && typeof rawSocket?.cork === 'function' ? holdingWriter(rawSocket, sendFrame) : sendFrame;
-				const { onMessage, onClose } = onSocket(ws, send, request, authenticated, mqttSettings);
 				ws.on('message', onMessage);
 				ws.on('close', onClose);
 				ws.on('error', logWebSocketError);
@@ -239,7 +240,9 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 											});
 										}
 									} catch (error) {
-										certificateRefusal = MQTT_REASON.BAD_CREDENTIALS;
+										certificateRefusal = isCredentialRejection(error)
+											? MQTT_REASON.BAD_CREDENTIALS
+											: MQTT_REASON.SERVER_ERROR;
 										if (get(CONFIG_PARAMS.LOGGING_AUDITAUTHEVENTS_LOGFAILED)) {
 											authEventLog.error?.({
 												username,
@@ -975,7 +978,13 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 							}
 							emitMqttEvent(mqttSettings, 'auth-failed', packet, socket, error);
 							recordActionBinary(false, 'connection', 'mqtt', 'connect');
-							refuseConnection(connection, MQTT_REASON.BAD_CREDENTIALS);
+							// a username with no password fails before the user store is asked
+							refuseConnection(
+								connection,
+								isCredentialRejection(error) || !packet.password
+									? MQTT_REASON.BAD_CREDENTIALS
+									: MQTT_REASON.SERVER_ERROR
+							);
 							return generateAndSendPacket({
 								// Send a connection acknowledgment with indication of auth failure
 								cmd: 'connack',
@@ -1133,10 +1142,9 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 								: mqttOptions.protocolVersion < 5
 									? 0x80 // only error code in v3.1.1
 									: 0x8f; // invalid topic indicated
-							// none either when the session ended while the resource subscribed
 							if (!grantedSubscription && !session.terminated) recordRefusal(MQTT_REASON.TOPIC_INVALID, 'subscribe');
 						} catch (error) {
-							recordRefusal(refusalReasonFor(error), 'subscribe');
+							if (!session.terminated) recordRefusal(refusalReasonFor(error), 'subscribe');
 							emitMqttEvent(mqttSettings, 'error', error, socket, subscription, session);
 							if (error.statusCode) {
 								if (error.statusCode === 500) mqttLog.warn?.(error);
@@ -1317,5 +1325,5 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 				};
 		}
 	};
-	return { onMessage, onClose };
+	return { onMessage, onClose, connection };
 }

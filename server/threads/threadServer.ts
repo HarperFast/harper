@@ -940,7 +940,9 @@ function onSocket(listener?: any, options?: any) {
 			// a throw here would escape the TLS server's emitter and end the worker
 			secureSocketServer.on('tlsClientError', (error, tlsSocket) => {
 				try {
-					onTlsClientError(error, tlsSocket);
+					const result: any = onTlsClientError(error, tlsSocket);
+					if (typeof result?.catch === 'function')
+						result.catch((hookError) => harperLogger.warn('onTlsClientError failed', hookError));
 				} catch (hookError) {
 					harperLogger.warn('onTlsClientError failed', hookError);
 				}
