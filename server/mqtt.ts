@@ -279,8 +279,12 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 								`Unauthorized connection attempt, no authorized client certificate provided, error: ${(socket as any).authorizationError}`
 							);
 							return socket.end();
-						} else if ((socket as any).authorizationError) {
-							// optional mTLS: the connection goes on without the certificate TLS rejected
+						} else if (
+							(socket as any).authorizationError &&
+							Object.keys((socket as any).getPeerCertificate?.() ?? {}).length > 0
+						) {
+							// optional mTLS: the connection goes on without the certificate TLS rejected; a client that
+							// presented none also carries an authorizationError, and was refused nothing
 							recordRefusal(certificateRefusalReason((socket as any).authorizationError), 'certificate');
 						}
 					}
@@ -378,8 +382,7 @@ function refuseConnection(connection: MqttConnection, reason: MqttReason) {
 	recordRefusal(reason, 'connect');
 }
 function recordConnectionEnd(connection: MqttConnection, cause: MqttReason) {
-	// `session` is set by any CONNECT that completes, including on a connection refused meanwhile (WebSocket auth)
-	if (connection.session === undefined || connection.refused || connection.disconnectRecorded) return;
+	if (connection.session === undefined || connection.disconnectRecorded) return;
 	connection.disconnectRecorded = true;
 	recordDisconnect(cause);
 }
