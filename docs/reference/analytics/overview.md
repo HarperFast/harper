@@ -262,7 +262,7 @@ A forced exit that skips the shutdown sequence can lose the last second of these
 
 `maxAge` reads every unacknowledged delivery of a durable session and the first 64 queued messages of each subscription; a clean session's age shows once its unacknowledged deliveries reach the limit and messages queue. It leaves out retained state sent when a subscription starts, and QoS 2 deliveries the client has acknowledged with PUBREC but not yet completed.
 
-These cover connected sessions only. A durable session whose client is disconnected holds no state in memory, so the messages it will receive when it reconnects are not counted. A thread reports these gauges each second while any of its sessions has unacknowledged or queued messages or a full socket; otherwise only in a second in which it recorded other analytics. It reports none when it has no connected sessions, so a missing row is not a reading of 0. Being sampled once a report, a queue that fills and empties between reports is not seen.
+These cover connected sessions only. A durable session whose client is disconnected holds no state in memory, so the messages it will receive when it reconnects are not counted. A thread reports these gauges each second while it has a connected session. When its last session leaves it reports one row of zeros, then none until a session connects. Being sampled once a report, a queue that fills and empties between reports is not seen.
 
 ### Replication Metrics
 

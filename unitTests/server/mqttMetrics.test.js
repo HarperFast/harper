@@ -102,6 +102,17 @@ describe('MQTT refusal and disconnect reasons', function () {
 		assert.strictEqual(peak.perThread, true);
 		assert.strictEqual(peak.maxUnacknowledged, 3);
 		assert.ok(peak.maxAge >= 1000, `maxAge ${peak.maxAge}`);
+		// aggregation keeps a thread's last row, so the first report after the last session leaves is zeros
+		const emptied = [];
+		reportDeliveryHealth(emptied, []);
+		assert.deepStrictEqual(
+			emptied.map((entry) => [entry.metric, entry.subscriptions ?? entry.unacknowledged ?? entry.maxUnacknowledged]),
+			[
+				['mqtt-subscriptions', 0],
+				['mqtt-backlog', 0],
+				['mqtt-backlog-peak', 0],
+			]
+		);
 		const none = [];
 		reportDeliveryHealth(none, []);
 		assert.strictEqual(none.length, 0);
