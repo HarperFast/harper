@@ -301,6 +301,7 @@ export const OPERATIONS_ENUM = {
 	DESCRIBE_ALL: 'describe_all',
 	DESCRIBE_METRIC: 'describe_metric',
 	DELETE: 'delete',
+	INVALIDATE: 'invalidate',
 	ADD_USER: 'add_user',
 	ALTER_USER: 'alter_user',
 	DROP_USER: 'drop_user',

@@ -239,6 +239,7 @@ Detailed documentation: [REST Querying Reference](../rest/querying.md)
 | `update`               | Updates one or more records by primary key                                | any           |
 | `upsert`               | Inserts or updates records                                                | any           |
 | `delete`               | Deletes records by primary key                                            | any           |
+| `invalidate`           | Invalidates or refreshes cached records of a caching table by primary key | any           |
 | `search_by_id`         | Retrieves records by primary key                                          | any           |
 | `search_by_value`      | Retrieves records matching a value on any attribute                       | any           |
 | `search_by_conditions` | Retrieves records matching complex conditions with sorting and pagination | any           |
@@ -296,6 +297,52 @@ Deletes records by primary key values.
 ```
 
 Each item of `ids` (or its alias `hash_values`) is a primary key value: a string, a number, or, for a composite key, an array of key parts. Any other item, such as `null` or an object, is rejected with a `400` and no record is deleted.
+
+### `invalidate`
+
+<VersionBadge version="v5.5.0" />
+
+Invalidates cached records of a caching table (a table with a source, see [`sourcedFrom`](../resources/resource-api.md#sourcedfromresource-options)) by primary key, so they are reloaded from the source. It requires `update` permission on the table.
+
+```json
+{
+	"operation": "invalidate",
+	"database": "dev",
+	"table": "ProductCache",
+	"ids": ["sku-1", "sku-2"]
+}
+```
+
+Each cached record is invalidated as [`invalidate()`](../resources/resource-api.md#invalidatetarget-requesttarget--id-context) does: the next read of it waits for the source.
+
+To refresh records from the source while still answering reads with the cached copies, set `refresh` to `true`:
+
+```json
+{
+	"operation": "invalidate",
+	"database": "dev",
+	"table": "ProductCache",
+	"ids": ["sku-1", "sku-2"],
+	"refresh": true
+}
+```
+
+The operation then reloads each record from the source, as a read with `Cache-Control: no-cache` does, and responds once every reload has finished. Until a record's reload is stored, reads of it get the cached copy without waiting. A record whose reload from an earlier read is still in progress takes that reload's result. A record the source fails to load keeps its cached copy, is listed in `failed_hashes`, and the error is logged.
+
+`ids` (or its alias `hash_values`) takes primary key values, as for [`delete`](#delete). An id that the table holds no cached record for is listed in `skipped_hashes` and is not loaded. A table without a source is rejected with a `400`.
+
+Response:
+
+```json
+{
+	"message": "2 of 2 records successfully refreshed",
+	"refreshed_hashes": ["sku-1", "sku-2"],
+	"skipped_hashes": [],
+	"failed_hashes": []
+}
+```
+
+Without `refresh`, the response lists the invalidated ids in `invalidated_hashes` and has no `failed_hashes`.
 
 ### `search_by_id`
 

@@ -21,7 +21,8 @@ export function isRecordId(id: unknown): boolean {
 	return true;
 }
 
-const hashValue = Joi.any()
+/** A primary key value, as `Table.delete(id)` and `Table.invalidate(id)` read one. */
+export const recordIdValue = Joi.any()
 	.custom((value, helpers) =>
 		isRecordId(value) ? value : helpers.error(value == null ? 'recordId.null' : 'recordId.invalid')
 	)
@@ -38,9 +39,9 @@ const deleteSchema = Joi.object({
 	hash_values: Joi.when('ids', {
 		is: Joi.exist(),
 		then: Joi.any(),
-		otherwise: Joi.array().items(hashValue).required(),
+		otherwise: Joi.array().items(recordIdValue).required(),
 	}),
-	ids: Joi.array().items(hashValue),
+	ids: Joi.array().items(recordIdValue),
 });
 
 export default function (deleteObject: any) {
