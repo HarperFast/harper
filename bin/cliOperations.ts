@@ -34,11 +34,18 @@ try {
 }
 const OP_ALIASES = { deploy: 'deploy_component', package: 'package_component' };
 
-// Shown for any local-instance connection failure (missing pid, missing/stale domain
-// socket, or a refused/ENOENT connect against it) — they're all the same user-facing
-// scenario: Harper isn't running. Remote-target failures keep the detailed error instead,
+// Shown for a local-instance connection failure (missing pid, missing/stale domain socket, or a
+// refused/ENOENT connect against it). Remote-target failures keep the detailed error instead,
 // since there's no single "just start it" fix for those.
 const LOCAL_NOT_RUNNING_MESSAGE = `${PRODUCT_NAME} is not running. Use \`harperdb run\` (or \`harperdb start\`) to start it.`;
+
+// A live pid means `harper start` would refuse with "already running", so "not running" is the wrong advice.
+function localUnreachableMessage(): string {
+	const pid = getHdbPid();
+	return pid
+		? `${PRODUCT_NAME} is running (pid ${pid}), but its Operations API domain socket could not be reached; it may be starting or stopping, or \`operationsApi.network.domainSocket\` is disabled.`
+		: LOCAL_NOT_RUNNING_MESSAGE;
+}
 
 // Operations whose responses should be consumed as text/event-stream so live phase events
 // (prepare, load, replicate, restart) render as they happen instead of after the whole
@@ -813,11 +820,15 @@ async function refreshExpiredOperationToken(
  * header for remote targets, refreshing an expired operation token when possible) plus the resolved
  * `target` (undefined for a local connection). Exits the process if a local connection is required
  * but Harper is not running or has no domain socket. Shared by `cliOperations` and the CLI's
- * streaming `get_backup` download so both reach local and remote servers the same way.
+ * streaming `get_backup` download so both reach local and remote servers the same way. `local` skips
+ * every target source and the credentials file, for a command that only ever acts on this machine.
  */
-export async function resolveRequestOptions(req: any, exit = true): Promise<{ options: any; target: any }> {
-	const allCredentials = loadCredentials();
-	const rawTarget = resolveTarget(req, allCredentials);
+export async function resolveRequestOptions(
+	req: any,
+	{ local = false, exit = true }: { local?: boolean; exit?: boolean } = {}
+): Promise<{ options: any; target: any }> {
+	const allCredentials = local ? undefined : loadCredentials();
+	const rawTarget = local ? undefined : resolveTarget(req, allCredentials);
 	// Userinfo is a transport credential, and `normalizeTarget` strips it so the resolved target can
 	// be logged, stored and emitted freely — so read it off the raw value first.
 	const urlCredentials = extractTargetCredentials(rawTarget);
@@ -848,9 +859,15 @@ export async function resolveRequestOptions(req: any, exit = true): Promise<{ op
 		// is running and that we can communicate with it.
 		console.error(`Connecting to local ${PRODUCT_NAME} instance`);
 		initConfig();
-		if (!getHdbPid() || !fs.existsSync(getConfigPath(terms.CONFIG_PARAMS.OPERATIONSAPI_NETWORK_DOMAINSOCKET))) {
+		if (!getHdbPid()) {
 			if (!exit) throw new CliOperationFailure(LOCAL_NOT_RUNNING_MESSAGE);
 			console.error(LOCAL_NOT_RUNNING_MESSAGE);
+			process.exit(1);
+		}
+
+		if (!fs.existsSync(getConfigPath(terms.CONFIG_PARAMS.OPERATIONSAPI_NETWORK_DOMAINSOCKET))) {
+			if (!exit) throw new CliOperationFailure(localUnreachableMessage());
+			console.error(localUnreachableMessage());
 			process.exit(1);
 		}
 	}
@@ -989,7 +1006,11 @@ async function followRollout(options: any, response: any, waitTimeout: unknown):
 	);
 }
 
-async function cliOperations(req: any, skipResponseLog = false, { exit = true }: { exit?: boolean } = {}) {
+async function cliOperations(
+	req: any,
+	skipResponseLog = false,
+	{ local = false, exit = true }: { local?: boolean; exit?: boolean } = {}
+) {
 	dotenv.config();
 	const fail = (message: string): never => {
 		if (!exit) throw new CliOperationFailure(message.replace(/^error: /, ''));
@@ -1003,7 +1024,7 @@ async function cliOperations(req: any, skipResponseLog = false, { exit = true }:
 	// unhandled rejection. `target` is declared out here so the catch can still reference it.
 	let options: any, target: any;
 	try {
-		({ options, target } = await resolveRequestOptions(req, exit));
+		({ options, target } = await resolveRequestOptions(req, { local, exit }));
 		await PREPARE_OPERATION[req.operation]?.(req);
 		// Streaming deploy (multipart upload + SSE progress) only works against >= 5.1 servers.
 		// When deploying to a remote target, probe its version first and downgrade to the
@@ -1219,7 +1240,7 @@ async function cliOperations(req: any, skipResponseLog = false, { exit = true }:
 		} catch {}
 		const isConnectionFailure = code === 'ENOENT' || code === 'ECONNREFUSED';
 		if (isConnectionFailure && !target) {
-			fail(LOCAL_NOT_RUNNING_MESSAGE);
+			fail(localUnreachableMessage());
 		} else if (isConnectionFailure) {
 			fail(`error: Failed to connect to Harper (${code}): ${message}`);
 		} else if (code === 'EACCES') {
