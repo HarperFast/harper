@@ -642,7 +642,16 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	let aborted = false;
 	numberOfConnections++;
 	const mqttOptions = { protocolVersion: 4 };
+<<<<<<< HEAD
 	const connection = { mqttOptions, send, socket };
+=======
+	if (draining) {
+		closeSocket(socket);
+		numberOfConnections--;
+		return { onMessage() {}, onClose() {} };
+	}
+	const connection: MqttConnection = { mqttOptions, send, socket, closing: false };
+>>>>>>> 8b07ec3b4 (Give an MQTT connection its closing flag from the start)
 	liveConnections.add(connection);
 	let session: DurableSubscriptionsSession;
 	function closeConnection(error?: Error) {
