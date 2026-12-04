@@ -912,7 +912,13 @@ class SubscriptionsSession {
 		const sent = this.listener(delivery.recordTopic, update.value, messageId, delivery, update.version, dup);
 		if (sent !== false && --latencyCountdown === 0) {
 			latencyCountdown = LATENCY_SAMPLE_STRIDE;
-			sampleDeliveryLatency(update);
+			// still encoding: it is written, or found the connection gone, when this settles
+			if (sent?.[SERIALIZING])
+				sent.then(
+					(written) => written !== false && sampleDeliveryLatency(update),
+					() => {}
+				);
+			else sampleDeliveryLatency(update);
 		}
 		return sent;
 	}
@@ -979,8 +985,8 @@ class SubscriptionsSession {
 			queued += queue.length;
 			// past the retained state a subscription starts with, the queue is in commit order to within a few milliseconds
 			for (const event of queue) {
-				if (event?.fromScan) continue;
 				const committedAt = event?.localTime;
+				if (event?.fromScan || typeof committedAt !== 'number') continue;
 				if (committedAt < totals.oldestCommittedAt) totals.oldestCommittedAt = committedAt;
 				break;
 			}
@@ -2478,9 +2484,9 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 	/** Hands the session to a newer connection on this thread: its positions are saved, in `writes`, and it saves nothing after. */
 	yieldTo() {
 		if (!this.terminated) {
-			markClose(this.socket, MQTT_REASON.TAKEOVER);
 			const changed = this.advancePositions();
 			this.terminated = true;
+			markClose(this.socket, MQTT_REASON.TAKEOVER);
 			this.stopCheckpoints();
 			this.seal(changed || this.dirty || this.hasInFlight() || this.receivedCount > 0);
 			this.closeConnection?.();

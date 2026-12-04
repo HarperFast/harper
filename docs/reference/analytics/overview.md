@@ -196,7 +196,7 @@ Harper automatically tracks the following metrics for all services. Applications
 | `mqtt-refused`          | reason | `connect`, `certificate`, `subscribe`, `publish` | count | A refused connection, client certificate, SUBSCRIBE filter, or PUBLISH, by reason    |
 | `mqtt-disconnect`       | cause  |                                                  | count | The end of an accepted connection, by cause                                          |
 | `mqtt-backpressure`     |        |                                                  | count | Deliveries that found the connection's socket buffer full and waited for it to drain |
-| `mqtt-delivery-latency` |        |                                                  | ms    | Time from a message's commit to its delivery being written to a subscriber, sampled  |
+| `mqtt-delivery-latency` |        |                                                  | ms    | Time from a message's commit to its delivery being handed to a subscriber, sampled   |
 | `mqtt-subscriptions`    |        |                                                  | count | Subscriptions held by connected sessions (gauge, `subscriptions`)                    |
 | `mqtt-backlog`          |        |                                                  | count | Unacknowledged and queued messages of connected sessions (gauge, see below)          |
 | `mqtt-backlog-peak`     |        |                                                  | count | The largest backlog and oldest message of any one connected session (gauge, below)   |
@@ -241,7 +241,7 @@ A TLS client that disconnects before completing the handshake (as a TCP health c
 | `keepalive-timeout` | The client sent nothing for one and a half keepalive intervals                                                |
 | `takeover`          | A newer connection with the same client id took over the session                                              |
 | `shutdown`          | Harper or its worker threads shut down or restarted; counted when the shutdown starts, before the close lands |
-| `protocol-error`    | The client sent a malformed packet after its CONNECT was accepted                                             |
+| `protocol-error`    | After its CONNECT was accepted, the client sent a malformed packet or broke a limit such as Receive Maximum   |
 | `socket-error`      | The socket failed                                                                                             |
 | `server-error`      | Harper ended the session after a delivery or subscription failure                                             |
 

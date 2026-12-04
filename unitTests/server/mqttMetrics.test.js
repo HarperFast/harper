@@ -23,7 +23,7 @@ const {
 	sampleDeliveryLatency,
 	reportDeliveryHealth,
 } = require('#src/server/mqttMetrics');
-const { DurableSubscriptionsSession } = require('#src/server/DurableSubscriptionsSession');
+const { DurableSubscriptionsSession, RECEIVE_MAXIMUM } = require('#src/server/DurableSubscriptionsSession');
 const mqttPacket = require('mqtt-packet');
 const { waitFor } = require('../waitFor');
 require('#src/server/serverHelpers/serverUtilities');
@@ -328,6 +328,22 @@ describe('MQTT lifecycle analytics over TCP', function () {
 		// a parse failure after the CONNECT was accepted is a protocol error, whatever the parser says
 		await assertCount(since, 1, 'mqtt-disconnect', MQTT_REASON.PROTOCOL_ERROR);
 		assert.strictEqual(counted(since, 'mqtt-refused', MQTT_REASON.PROTOCOL_VERSION, 'connect'), 0);
+	});
+
+	it('counts a client that exceeds Receive Maximum as a protocol-error disconnect', async () => {
+		const since = reports.length;
+		const greedy = await connect('greedy', { clean: false });
+		const packets = [];
+		// QoS 2 exchanges the client never releases, one past the limit
+		for (let messageId = 1; messageId <= RECEIVE_MAXIMUM + 1; messageId++)
+			packets.push(
+				mqttPacket.generate({ cmd: 'publish', topic: `${topicName}/greedy`, payload: '1', qos: 2, messageId })
+			);
+		greedy.socket.write(Buffer.concat(packets));
+		await waitFor(() => greedy.closed || greedy.packets.some((packet) => packet.cmd === 'disconnect'), 20_000);
+		greedy.socket.destroy();
+		await assertCount(since, 1, 'mqtt-disconnect', MQTT_REASON.PROTOCOL_ERROR);
+		assert.strictEqual(counted(since, 'mqtt-disconnect', MQTT_REASON.SERVER_ERROR, undefined), 0);
 	});
 
 	it('counts a keepalive timeout', async () => {
