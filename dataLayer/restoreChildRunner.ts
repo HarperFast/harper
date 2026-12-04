@@ -120,16 +120,22 @@ function capped(stream: NodeJS.ReadableStream | null): () => string {
 	return () => text;
 }
 
-// global, so the unit-test harness sees children of the source and the compiled runner, however loaded
-const liveRestoreChildren: Set<ChildProcess> = ((globalThis as any)[Symbol.for('harper.liveRestoreChildren')] ??=
-	new Set());
+// Each live child with its run. Global, so the unit-test harness sees children of the source and the
+// compiled runner, however loaded.
+const liveRestoreChildren: Map<ChildProcess, Promise<unknown> | undefined> = ((globalThis as any)[
+	Symbol.for('harper.liveRestoreChildren')
+] ??= new Map());
 
-function killGroup(child: ChildProcess): void {
+/** Whether the signal was delivered. */
+function killGroup(child: ChildProcess): boolean {
 	try {
-		if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, 'SIGKILL');
-		else child.kill('SIGKILL');
+		if (process.platform !== 'win32' && child.pid) {
+			process.kill(-child.pid, 'SIGKILL');
+			return true;
+		}
+		return child.kill('SIGKILL');
 	} catch {
-		child.kill('SIGKILL');
+		return child.kill('SIGKILL');
 	}
 }
 
@@ -167,7 +173,8 @@ export function runRestoreChild<T = any>(
 		writeBufferManagerSize: CHILD_WRITE_BUFFER_BYTES,
 	};
 	const execArgv = [...childExecArgv(process.execArgv), `--max-old-space-size=${options.heapMb ?? DEFAULT_HEAP_MB}`];
-	return new Promise<T>((resolve, reject) => {
+	let forked: ChildProcess | undefined;
+	const run = new Promise<T>((resolve, reject) => {
 		let child: ChildProcess;
 		try {
 			child = fork(childScriptPath(), [], {
@@ -179,7 +186,8 @@ export function runRestoreChild<T = any>(
 		} catch (error) {
 			return reject(new RestoreChildError(`Could not start the restore child for ${command}`, undefined, error));
 		}
-		liveRestoreChildren.add(child);
+		forked = child;
+		liveRestoreChildren.set(child, undefined);
 		const unregister = registerChildGroup(child);
 		const stdout = capped(child.stdout);
 		const stderr = capped(child.stderr);
@@ -190,13 +198,17 @@ export function runRestoreChild<T = any>(
 		let failure: Error | undefined;
 		let exitWait: NodeJS.Timeout | undefined;
 		let killed = false;
-		// the runner's own timer killed a child that had reported, so only its teardown was cut short
+		let killing = false;
 		let teardownCut = false;
-		// once: a failed group kill falls back to child.kill(), whose failure emits 'error' synchronously
 		const kill = () => {
-			if (killed) return;
-			killed = true;
-			killGroup(child);
+			// a failed group kill falls back to child.kill(), whose failure emits 'error' synchronously
+			if (killed || killing) return false;
+			killing = true;
+			try {
+				return (killed = killGroup(child));
+			} finally {
+				killing = false;
+			}
 		};
 		const settle = (error: Error | undefined, value?: T) => {
 			if (settled) return;
@@ -213,18 +225,16 @@ export function runRestoreChild<T = any>(
 		let timedOut = false;
 		const timer = setTimeout(() => {
 			timedOut = true;
-			if (outcome && !killed) teardownCut = true;
-			kill();
+			if (kill() && outcome) teardownCut = true;
 		}, timeoutMs);
 		const awaitExit = () => {
 			exitWait = setTimeout(() => {
 				logger.warn?.(`The restore child running ${command} reported but had not exited after ${grace}ms; killing it`);
-				if (!killed) teardownCut = true;
-				kill();
+				if (kill()) teardownCut = true;
 			}, grace);
 		};
 		child.on('message', (message: ChildToParent) => {
-			// after a timeout, failure or report the claim may already be released: a late child gets nothing
+			// after a timeout or failure the claim may already be released, and after a report the run is over
 			if (settled || timedOut || failure || outcome) {
 				if (message?.type === 'ready' || message?.type === 'destroying') kill();
 				return;
@@ -291,4 +301,6 @@ export function runRestoreChild<T = any>(
 			);
 		});
 	});
+	if (forked && liveRestoreChildren.has(forked)) liveRestoreChildren.set(forked, run);
+	return run;
 }

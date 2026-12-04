@@ -10,7 +10,7 @@ const RELEASE_GRACE_MS = 10_000;
 const KILL_WAIT_MS = 10_000;
 
 function liveChildren() {
-	return [...(globalThis[Symbol.for('harper.liveRestoreChildren')] ?? [])];
+	return [...(globalThis[Symbol.for('harper.liveRestoreChildren')]?.keys() ?? [])];
 }
 
 async function exitedWithin(ms) {
@@ -24,10 +24,12 @@ async function exitedWithin(ms) {
 
 async function releaseRestoreChildSlot(graceMs = RELEASE_GRACE_MS) {
 	if (await exitedWithin(graceMs)) return;
+	const runs = globalThis[Symbol.for('harper.liveRestoreChildren')];
 	const left = liveChildren();
 	for (const child of left) {
+		// the kill rejects the run, which a test that leaked it may never have handled
+		runs.get(child)?.catch(() => {});
 		try {
-			// the runner starts each child as its own process group, except on Windows
 			if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, 'SIGKILL');
 			else child.kill('SIGKILL');
 		} catch {
