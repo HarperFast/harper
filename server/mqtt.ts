@@ -41,6 +41,7 @@ import {
 	recordBackpressure,
 	recordDisconnect,
 	recordRefusal,
+	sampleDeliveryLatency,
 	reportDeliveryHealth,
 	tlsRefusalReason,
 	verificationRefusalReason,
@@ -704,6 +705,10 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	};
 	liveConnections.add(connection);
 	let session: DurableSubscriptionsSession;
+	/** A SUBSCRIBE that settles after the session or the connection ended was cancelled, not refused. */
+	function subscriberGone() {
+		return session.terminated || disconnected || aborted || !liveConnections.has(connection);
+	}
 	function closeConnection(error?: Error) {
 		if (error) markClose(socket, closeCauseFor(error));
 		try {
@@ -818,7 +823,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	let lastTopic: string;
 	let lastGeneralTopic: string;
 	// returns a promise only on socket back-pressure, so a delivery costs the session no microtask
-	const deliver = (topic, payload, encoding, messageId, subscription, dup) => {
+	const deliver = (topic, payload, encoding, messageId, subscription, dup, latencySample) => {
 		try {
 			if (topic !== lastTopic) {
 				const slashIndex = topic.indexOf('/', 1);
@@ -873,6 +878,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 				}
 				sendPacket(send, packet, 'publish', generalTopic);
 			}
+			if (latencySample !== undefined) sampleDeliveryLatency(latencySample);
 			// wait if there is back-pressure
 			const rawSocket = socket._socket ?? socket;
 			if (rawSocket.writableNeedDrain) {
@@ -884,7 +890,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 			return failDelivery(error);
 		}
 	};
-	const listener = (topic, message, messageId, subscription, version, dup) => {
+	const listener = (topic, message, messageId, subscription, version, dup, latencySample) => {
 		try {
 			if (disconnected || aborted) {
 				// a delivery already past the subscription when the client left or a failed delivery aborted
@@ -902,13 +908,15 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 			if (typeof (encoded as any)?.then === 'function') {
 				const serialized: any = resolveSharedPayload(encoding, message, request, version).then(
 					(payload) =>
-						disconnected || aborted ? false : deliver(topic, payload, encoding, messageId, subscription, dup),
+						disconnected || aborted
+							? false
+							: deliver(topic, payload, encoding, messageId, subscription, dup, latencySample),
 					failDelivery
 				);
 				serialized[SERIALIZING] = true;
 				return serialized;
 			}
-			return deliver(topic, encoded as Buffer | string, encoding, messageId, subscription, dup);
+			return deliver(topic, encoded as Buffer | string, encoding, messageId, subscription, dup, latencySample);
 		} catch (error) {
 			return failDelivery(error);
 		}
@@ -1145,10 +1153,9 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 								: mqttOptions.protocolVersion < 5
 									? 0x80 // only error code in v3.1.1
 									: 0x8f; // invalid topic indicated
-							const ended = session.terminated || disconnected;
-							if (!grantedSubscription && !ended) recordRefusal(MQTT_REASON.TOPIC_INVALID, 'subscribe');
+							if (!grantedSubscription && !subscriberGone()) recordRefusal(MQTT_REASON.TOPIC_INVALID, 'subscribe');
 						} catch (error) {
-							if (!(session.terminated || disconnected)) recordRefusal(refusalReasonFor(error), 'subscribe');
+							if (!subscriberGone()) recordRefusal(refusalReasonFor(error), 'subscribe');
 							emitMqttEvent(mqttSettings, 'error', error, socket, subscription, session);
 							if (error.statusCode) {
 								if (error.statusCode === 500) mqttLog.warn?.(error);

@@ -937,12 +937,11 @@ function onSocket(listener?: any, options?: any) {
 		socketServer = secureSocketServer;
 		const { onTlsClientError } = options;
 		if (onTlsClientError) {
-			// a throw here would escape into the TLS server's handshake handling
 			secureSocketServer.on('tlsClientError', (error, tlsSocket) => {
 				try {
 					const result: any = onTlsClientError(error, tlsSocket);
-					if (typeof result?.catch === 'function')
-						result.catch((hookError) => harperLogger.warn('onTlsClientError failed', hookError));
+					if (typeof result?.then === 'function')
+						Promise.resolve(result).catch((hookError) => harperLogger.warn('onTlsClientError failed', hookError));
 				} catch (hookError) {
 					harperLogger.warn('onTlsClientError failed', hookError);
 				}

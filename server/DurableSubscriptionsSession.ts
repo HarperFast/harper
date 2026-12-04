@@ -28,13 +28,7 @@ import {
 	validateCheckpoint,
 	type SubscriptionCheckpoint,
 } from '../resources/subscriptionCheckpoint.ts';
-import {
-	LATENCY_SAMPLE_STRIDE,
-	MQTT_REASON,
-	markClose,
-	sampleDeliveryLatency,
-	type BacklogTotals,
-} from './mqttMetrics.ts';
+import { LATENCY_SAMPLE_STRIDE, MQTT_REASON, markClose, type BacklogTotals } from './mqttMetrics.ts';
 
 const SETTLED: Promise<void> = Promise.resolve();
 const AWAITING_ACKS_HIGH_WATER_MARK = 100;
@@ -579,7 +573,7 @@ const ALREADY_RECEIVED = -1;
 const MESSAGE_IDS_EXHAUSTED = 'MESSAGE_IDS_EXHAUSTED';
 
 class SubscriptionsSession {
-	listener: (topic, message, messageId, subscription, version?, dup?: boolean) => any;
+	listener: (topic, message, messageId, subscription, version?, dup?: boolean, latencySample?) => any;
 	sessionId: any;
 	user: any;
 	/** What this connection's CONNECT recorded for `user` (`getTrackedUser`). */
@@ -909,18 +903,12 @@ class SubscriptionsSession {
 		// the version is forwarded so the delivery side can tell a store-sourced event (whose
 		// value is a fresh object per version) from an app-yielded one that may be a reused
 		// mutable envelope — only the former is safe to encode once and share
-		const sent = this.listener(delivery.recordTopic, update.value, messageId, delivery, update.version, dup);
-		if (sent !== false && --latencyCountdown === 0) {
+		let latencySample;
+		if (--latencyCountdown === 0) {
 			latencyCountdown = LATENCY_SAMPLE_STRIDE;
-			// still encoding: it is written, or found the connection gone, when this settles
-			if (sent?.[SERIALIZING])
-				sent.then(
-					(written) => written !== false && sampleDeliveryLatency(update),
-					() => {}
-				);
-			else sampleDeliveryLatency(update);
+			latencySample = update;
 		}
-		return sent;
+		return this.listener(delivery.recordTopic, update.value, messageId, delivery, update.version, dup, latencySample);
 	}
 	/** Iterates a subscription the session can not pull from, with a loop of its own. */
 	async deliverMessages(delivery: Delivery) {
@@ -975,7 +963,7 @@ class SubscriptionsSession {
 		// commits can be delivered out of order, so the oldest is not necessarily the first sent
 		if (this.awaitingAcks) {
 			for (const { timestamp } of this.awaitingAcks.values()) {
-				if (timestamp < totals.oldestCommittedAt) totals.oldestCommittedAt = timestamp;
+				if (typeof timestamp === 'number' && timestamp < totals.oldestCommittedAt) totals.oldestCommittedAt = timestamp;
 			}
 		}
 		let queued = 0;
@@ -983,12 +971,10 @@ class SubscriptionsSession {
 			const queue = subscription.queue;
 			if (!(queue?.length > 0)) continue;
 			queued += queue.length;
-			// past the retained state a subscription starts with, the queue is in commit order to within a few milliseconds
 			for (const event of queue) {
 				const committedAt = event?.localTime;
 				if (event?.fromScan || typeof committedAt !== 'number') continue;
 				if (committedAt < totals.oldestCommittedAt) totals.oldestCommittedAt = committedAt;
-				break;
 			}
 		}
 		totals.queued += queued;
@@ -1120,7 +1106,8 @@ class SubscriptionsSession {
 		}
 		return context;
 	}
-	setListener(listener: (topic, message, messageId, subscription, version?, dup?: boolean) => any) {
+	/** `latencySample`, on one delivery in LATENCY_SAMPLE_STRIDE, is the event to pass to sampleDeliveryLatency once written. */
+	setListener(listener: (topic, message, messageId, subscription, version?, dup?: boolean, latencySample?) => any) {
 		this.listener = listener;
 	}
 	disconnect(clientTerminated, drainOwnsWill = false) {
