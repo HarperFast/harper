@@ -11,6 +11,7 @@ const {
 	assessBlobReferences,
 	classifyRestoredBlobFile,
 	createCaptureMarker,
+	databasePaths,
 	getFilePathForBlob,
 	highestAuditedBlobFileId,
 	readBlobFileIdFloor,
@@ -52,6 +53,30 @@ describe('restored blob assessment', function () {
 		});
 		return path;
 	}
+
+	describe('a blob stored under a blob path this instance no longer has', function () {
+		it('is refused by name, where the path used to be joined from undefined', async function () {
+			const { Table } = newTable();
+			const blob = await createBlob(randomBytes(20000));
+			await Table.put({ id: 1, blob });
+			const path = getFilePathForBlob(blob);
+			const resolved = [...databasePaths];
+			assert.ok(resolved.length > 0, 'precondition: the blob roots are resolved');
+			for (const [store] of resolved) databasePaths.set(store, []);
+			try {
+				assert.throws(
+					() => getFilePathForBlob(blob),
+					(error) =>
+						!(error instanceof TypeError) &&
+						error.statusCode === 500 &&
+						/is stored under blob path index 0, but database 'blobassess' has 0 blob path\(s\)/.test(error.message)
+				);
+			} finally {
+				for (const [store, paths] of resolved) databasePaths.set(store, paths);
+			}
+			assert.strictEqual(getFilePathForBlob(blob), path);
+		});
+	});
 
 	describe('classifyRestoredBlobFile', function () {
 		it('tells a whole file from a capture marker, a missing file and a truncated one', async function () {

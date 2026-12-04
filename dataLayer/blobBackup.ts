@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs';
 import { copyFile, link, mkdir, open, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
 import { ClientError } from '../utility/errors/hdbError.ts';
+import type { BackupManifest } from './backupManifest.ts';
 import logger from '../utility/logging/harper_logger.ts';
 import { isUnsupportedSyncError } from '../utility/fsync.ts';
 import { fsyncDirectoryAsync } from '../utility/durableFile.ts';
@@ -315,25 +316,32 @@ async function snapshotRootIndices(snapshotDir: string): Promise<number[]> {
 }
 
 /**
- * Reject (before any destructive step) a restore whose snapshot has more blob roots than the
- * database is currently configured with. File-backed blob references persist their `storageIndex`,
- * so a record written under root index 1 keeps resolving through `blobRoots[1]`; collapsing the
- * out-of-range index onto another root would preserve the bytes at the wrong address and the restore
- * would "succeed" while reads of those blobs fail. The operator must reconcile `storage.blobPaths`
- * to at least as many roots as the backup before restoring. Callers invoke this ahead of the engine
- * restore so a mismatch never purges the database.
+ * Reject (before any destructive step) a restore whose source had more blob roots than the database
+ * is currently configured with. File-backed blob references persist their `storageIndex`, so a record
+ * written under root index 1 keeps resolving through `blobRoots[1]`; collapsing the out-of-range index
+ * onto another root would preserve the bytes at the wrong address and the restore would "succeed"
+ * while reads of those blobs fail. The operator must reconcile `storage.blobPaths` to at least as many
+ * roots as the backup before restoring. Callers invoke this ahead of the engine restore so a mismatch
+ * never purges the database.
+ *
+ * An engine-only backup has no snapshot to count, so its root count is the one its manifest recorded.
+ * One made before that count was recorded says 0, which no source ever had: it is unknown, and admitted.
  */
 export async function assertBlobSnapshotRestorable(
 	backupDir: string,
 	backupId: number,
-	blobRoots: string[]
+	blobRoots: string[],
+	manifest?: Pick<BackupManifest, 'blobs' | 'producer'>
 ): Promise<void> {
 	const indices = await snapshotRootIndices(blobSnapshotDir(backupDir, backupId));
-	const maxIndex = indices.length > 0 ? indices[indices.length - 1] : -1;
-	if (maxIndex >= blobRoots.length) {
+	let sourceRoots = indices.length > 0 ? indices[indices.length - 1] + 1 : 0;
+	const recorded = manifest?.blobs === false ? manifest.producer?.blob_root_count : undefined;
+	const engineOnly = Number.isSafeInteger(recorded) && recorded! > sourceRoots;
+	if (engineOnly) sourceRoots = recorded!;
+	if (sourceRoots > blobRoots.length) {
 		throw new ClientError(
-			`Cannot restore backup ${backupId}: it captured ${maxIndex + 1} blob root(s) but the database is now configured with ${blobRoots.length}. ` +
-				`Blob references persist their root index, so restoring would mis-address blobs — set 'storage.blobPaths' to at least ${maxIndex + 1} root(s) before restoring.`
+			`Cannot restore backup ${backupId}: ${engineOnly ? 'its database had' : 'it captured'} ${sourceRoots} blob root(s) but the database is now configured with ${blobRoots.length}. ` +
+				`Blob references persist their root index, so restoring would mis-address blobs — set 'storage.blobPaths' to at least ${sourceRoots} root(s) before restoring.`
 		);
 	}
 }

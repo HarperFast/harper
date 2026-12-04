@@ -373,7 +373,7 @@ export async function requestRestartRestore(request: RestartRestoreRequest): Pro
 					throw restoreSourceHint(error, databaseName, request.requestedBackupId);
 				}
 				const blobRoots = getBlobPathsForDatabaseName(databaseName);
-				await assertBlobSnapshotRestorable(backupDir, resolved.backupId, blobRoots);
+				await assertBlobSnapshotRestorable(backupDir, resolved.backupId, blobRoots, resolved.manifest);
 				assertEngineOnlyRestoreAllowed(databaseName, {
 					backupHasBlobs: resolved.manifest.blobs,
 					allowEngineOnly: request.allowEngineOnly,
@@ -846,7 +846,7 @@ export async function runRestartAttempt(found: RestoreReceipt): Promise<boolean>
 				receipt.source_database,
 				receipt.options.accept_incompatible_backup === true
 			);
-			await assertBlobSnapshotRestorable(receipt.backup_dir, receipt.backup_id!, blobRoots);
+			await assertBlobSnapshotRestorable(receipt.backup_dir, receipt.backup_id!, blobRoots, source.manifest);
 		}
 		receipt = writeRestoreReceipt(lock, { ...receipt, state: 'applying' });
 		receipt = await applyProveAndCommit(lock, receipt, {

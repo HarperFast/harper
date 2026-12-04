@@ -455,7 +455,8 @@ async function finalizeBackup(
 			buildArchiveManifest({
 				databaseName,
 				blobs,
-				blobRootCount: blobs ? blobRoots.length : 0,
+				// recorded for an engine-only backup too: its records still address these roots by index
+				blobRootCount: blobRoots.length,
 				roles: await collectDatabaseRoleNames(databaseName),
 			}),
 			preRestoreFor
@@ -1113,7 +1114,7 @@ async function streamBackupArchive(
 	excludeBlobs: boolean,
 	out: PassThrough
 ): Promise<void> {
-	const blobRoots = excludeBlobs ? [] : getBlobPathsForDatabaseName(databaseName);
+	const blobRoots = getBlobPathsForDatabaseName(databaseName);
 	const plain = new PassThrough(); // the combined, uncompressed tar
 	const nativeTar = new PassThrough(); // native (plain) tar, before its trailer is stripped
 	// consumer side: gzip the combined archive (or pass it through) into the response stream
