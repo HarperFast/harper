@@ -4,7 +4,7 @@ section: 'Security'
 
 ### WAF Rules Match Encoded Paths, Queries and IPv4-Mapped Addresses Alike
 
-A WAF query condition now also matches a parameter's twice-decoded name and value, as path rules already did, so a payload encoded twice, such as `%2527` for `'`, matches a rule in a query as it does in a path. Every request an existing query rule matched before still matches it. A malformed escape such as `%ZZ` no longer keeps the rest of a path or query value encoded. A rule written with an IPv4-mapped IPv6 address, such as `::ffff:203.0.113.9`, now matches the IPv4 client it names, and an IPv6 prefix that contains every mapped address, such as `::/0`, now matches IPv4 clients too.
+A WAF query condition now also matches a parameter's twice-decoded name and value, as path rules already did, so a payload encoded twice, such as `%2527` for `'`, matches a rule in a query as it does in a path. A request with well-formed escapes still matches every existing query rule it matched before. A malformed escape such as `%ZZ` no longer keeps the rest of a path or query value encoded, so a rule written against such raw text no longer matches it. A rule written with an IPv4-mapped IPv6 address, such as `::ffff:203.0.113.9`, now matches the IPv4 client it names, and an IPv6 prefix that contains every mapped address, such as `::/0`, now matches IPv4 clients too.
 
 The `WAF blocked`, `WAF rule match (log)` and `WAF would block` log entries now write a method, path or client address that contains whitespace, a quote, a backslash or a control character as a JSON string, so a request whose path decodes to a line break cannot add a line to the log.
 

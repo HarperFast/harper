@@ -45,7 +45,7 @@ Matched rules are evaluated from lowest `priority` number to highest. The first 
 
 Harper percent-decodes request paths up to two times, so a value encoded twice to evade a rule, such as `%2527` for `'`, reaches a path rule decoded. Authored `path.exact` and `path.prefix` literals are decoded the same way; a path `regex` runs against the decoded path.
 
-A query condition matches a parameter's name and value in either their once-decoded form, which is what an application reads, or their twice-decoded form, so `%2527` also reaches a query rule as `'`. Query `name` and `value` literals, including `regex` values, are compared as written.
+A query condition matches a parameter either as its once-decoded name and value, which is what an application reads, or as its twice-decoded name and value, so `%2527` also reaches a query rule as `'`. Query `name` and `value` literals, including `regex` values, are compared as written.
 
 A `%` that is not followed by two hexadecimal digits stays as it is, and the escapes around it are still decoded. Header values are not decoded.
 

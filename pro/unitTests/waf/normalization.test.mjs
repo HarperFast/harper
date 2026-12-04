@@ -115,6 +115,14 @@ describe('WAF path and query decode to the same depth', () => {
 		assert.strictEqual(matcher.evaluate(request), null);
 	});
 
+	it('never pairs a name from one decode level with a value from the other', () => {
+		const pairs = compileRules([
+			{ ...BASE, id: 'q-encoded', match: { query: [{ name: 'q', op: 'equals', value: '%41' }] } },
+		]);
+		assert.deepStrictEqual(matchedIds(pairs, { path: '/s', query: '%2571=%2541' }), []);
+		assert.deepStrictEqual(matchedIds(pairs, { path: '/s', query: 'q=%2541' }), ['q-encoded']);
+	});
+
 	it('matches a twice-encoded parameter name', () => {
 		assert.deepStrictEqual(matchedIds(matcher, { path: '/s', query: '%2571=%27' }), ['query-quote']);
 	});

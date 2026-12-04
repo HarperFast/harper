@@ -553,44 +553,35 @@ function makeHeaderResidual(headers: WafNamedValueMatch[], errors: string[]): Re
 }
 
 /**
- * Parses `a=1&b=2` into a Map; multiple values for a name are kept as an array. Each name and value
- * is present once- and twice-decoded, so a query condition matches either view: rules written for
- * the value an application reads keep matching, and one more encoding level cannot evade them.
+ * Parses `a=1&b=2` into a Map; multiple values for a name are kept as an array. Each parameter is
+ * present once-decoded and twice-decoded, name paired with value, so a query condition matches either
+ * view: rules written for the value an application reads keep matching, and one more encoding level
+ * cannot evade them.
  */
 export function parseQueryString(query: string): Map<string, string | string[]> {
 	const result = new Map<string, string | string[]>();
 	for (const pair of query.split('&')) {
 		if (pair.length === 0) continue;
 		const eq = pair.indexOf('=');
-		let name: string;
-		let value: string;
-		if (eq === -1) {
-			name = pair;
-			value = '';
-		} else {
-			name = pair.slice(0, eq);
-			value = pair.slice(eq + 1);
-		}
+		const rawName = eq === -1 ? pair : pair.slice(0, eq);
+		const rawValue = eq === -1 ? '' : pair.slice(eq + 1);
 		// '+' is a space only in the raw form-encoded text, never after a decode
-		name = percentDecodeOnce(name.indexOf('+') === -1 ? name : name.replaceAll('+', ' '));
-		value = percentDecodeOnce(value.indexOf('+') === -1 ? value : value.replaceAll('+', ' '));
-		const twiceName = percentDecodeOnce(name);
-		const twiceValue = percentDecodeOnce(value);
-		addQueryValue(result, name, value, twiceValue);
-		if (twiceName !== name) addQueryValue(result, twiceName, value, twiceValue);
+		const name = percentDecodeOnce(rawName.indexOf('+') === -1 ? rawName : rawName.replaceAll('+', ' '));
+		const value = percentDecodeOnce(rawValue.indexOf('+') === -1 ? rawValue : rawValue.replaceAll('+', ' '));
+		addQueryValue(result, name, value);
+		// a pass that found no escape leaves none for a second pass
+		const twiceName = name === rawName ? name : percentDecodeOnce(name);
+		const twiceValue = value === rawValue ? value : percentDecodeOnce(value);
+		if (twiceName !== name || twiceValue !== value) addQueryValue(result, twiceName, twiceValue);
 	}
 	return result;
 }
 
-function addQueryValue(result: Map<string, string | string[]>, name: string, value: string, twiceValue: string): void {
+function addQueryValue(result: Map<string, string | string[]>, name: string, value: string): void {
 	const existing = result.get(name);
-	if (existing === undefined && twiceValue === value) result.set(name, value);
-	else {
-		const values = existing === undefined ? [] : Array.isArray(existing) ? existing : [existing];
-		values.push(value);
-		if (twiceValue !== value) values.push(twiceValue);
-		if (values !== existing) result.set(name, values);
-	}
+	if (existing === undefined) result.set(name, value);
+	else if (Array.isArray(existing)) existing.push(value);
+	else result.set(name, [existing, value]);
 }
 
 function compileQueryCheck(
@@ -607,7 +598,6 @@ function compileQueryCheck(
 	return { name: entry.name, check: { op: entry.op, value, regex, ruleIndex: -1 } };
 }
 
-/** The anchors and residuals of one evaluation share a parse, cached on the request it came from. */
 function parseRequestQuery(request: WafRequestInfo & { query: string }): Map<string, string | string[]> {
 	if (request.parsedQuery === undefined || request.parsedQueryOf !== request.query) {
 		request.parsedQuery = parseQueryString(request.query);
