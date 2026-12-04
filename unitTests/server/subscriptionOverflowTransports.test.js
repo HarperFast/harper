@@ -183,10 +183,9 @@ describe('A subscriber that falls past subscriptions.maxQueuedEvents', function 
 						path: 'Forwarding',
 						relativeURL: '/',
 						Resource: {
-							connect: () =>
-								(async function* () {
-									throw new SubscriptionOverflowError();
-								})(),
+							connect: () => ({
+								[Symbol.asyncIterator]: () => ({ next: () => Promise.reject(new SubscriptionOverflowError()) }),
+							}),
 						},
 					}),
 				},
