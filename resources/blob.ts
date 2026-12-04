@@ -52,6 +52,7 @@ import _typestrip_fs_extra from 'fs-extra';
 const { ensureDirSync } = _typestrip_fs_extra;
 import { get as envGet, getHdbBasePath } from '../utility/environment/environmentManager.ts';
 import { CONFIG_PARAMS, MAX_SET_TIMEOUT_MS } from '../utility/hdbTerms.ts';
+import { ServerError } from '../utility/errors/hdbError.ts';
 import { join, dirname } from 'node:path';
 import { logger } from '../utility/logging/logger.ts';
 import { resolveWatchTarget } from '../utility/watchPath.ts';
@@ -2862,9 +2863,15 @@ export async function rimrafSteadily(path: string): Promise<unknown[]> {
 }
 function getFilePath({ storageIndex, fileId, store }: StorageInfo): string {
 	const blobStoragePaths = getRootBlobPathsForDB(store);
+	const root = blobStoragePaths[storageIndex];
+	if (root === undefined) {
+		throw new ServerError(
+			`Blob ${fileId} is stored under blob path index ${storageIndex}, but database '${(store as any)?.databaseName}' has ${blobStoragePaths.length} blob path(s); restore the storage.blobPaths entries it was written with`
+		);
+	}
 	return join(
 		// Use a hierarchy of directories to store the file by id, to avoid to many entries in a single directory. This uses 4096 files or directories per parent directory
-		blobStoragePaths[storageIndex],
+		root,
 		fileId.slice(-9, -6) || '0',
 		fileId.slice(-6, -3) || '0',
 		fileId.length <= 9 ? fileId.slice(-3) : fileId.slice(0, -9) + fileId.slice(-3) // after 68 billion entries, we effectively wrap around and start reusing directories again, assuming the most the entries have been deleted
