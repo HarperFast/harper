@@ -133,7 +133,6 @@ describe('Table subscription queued event limit', function () {
 			const T = newTable();
 			await writeAll(300, (i) => T.put(`seed${i}`, { value: i }));
 			const stalled = await subscribe(T, { isCollection: true });
-			// the snapshot waits for the consumer once more than 100 rows are queued
 			await waitFor(() => stalled.drainWaiters > 0);
 			const pending = stalled.state.pendingRealTimeQueue;
 			await writeAll(LIMIT + 50, (i) => T.publish(`live${i}`, { value: i }));
