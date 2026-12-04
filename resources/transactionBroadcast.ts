@@ -568,19 +568,15 @@ function joinKeySubscriptions(tableSubscriptions: any, key: unknown, subscriptio
 	return subscriptions;
 }
 
-/**
- * Marks a table's own `subscribe()`: a subscription a resource returns from it unchanged hands on every event as
- * the record it was stored as, which a pattern over the stored ids matches. One a resource's override returns may
- * not (a narrowed target, a filter, rewritten events).
- */
-export const ROUTES_BY_ID_PATTERN = Symbol('routesByIdPattern');
 /** Set on a subscription a table's `subscribe()` made for an instance whose `subscribe` is overridden. */
 export const SUBSCRIBE_OVERRIDDEN = Symbol('subscribeOverridden');
 
 /**
  * Moves a subscription that `addSubscription` returned to delivery by an MQTT-style pattern over the levels of its
  * record ids (`site/+/temp`, `site/+/temp/#`), so the key walk hands it only the records the pattern matches.
- * The caller vouches that the subscription came unchanged from a table's `subscribe()` (`ROUTES_BY_ID_PATTERN`).
+ * The caller vouches that the subscription came unchanged from a table's own `subscribe()` (`isTableSubscribe`): that
+ * hands on every event as the record it was stored as, which a pattern over the stored ids matches, while an override
+ * may not (a narrowed target, a filter, rewritten events).
  */
 export function routeByIdPattern(subscription: unknown, pattern: string): boolean {
 	// an event filter would no longer see the records the pattern skips, and could fail the stream on one

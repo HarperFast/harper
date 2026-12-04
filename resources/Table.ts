@@ -127,7 +127,6 @@ import {
 	certifiedThrough,
 	completedReplayThrough,
 	isDispatching,
-	ROUTES_BY_ID_PATTERN,
 	SUBSCRIBE_OVERRIDDEN,
 } from './transactionBroadcast.ts';
 import { keyArrayToString } from './Resources.ts';
@@ -13507,7 +13506,6 @@ export function makeTable(options): TableResourceClass {
 		if (replicaEvictionArmed) armReplicaEviction();
 	}
 	registerStoreTable(primaryStore, () => isNodeLocalTable(TableResource));
-	(TableResource.prototype.subscribe as any)[ROUTES_BY_ID_PATTERN] = true;
 	tableSubscribeMethods.add(TableResource.prototype.subscribe);
 	return TableResource;
 	/**

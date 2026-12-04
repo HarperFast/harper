@@ -16,7 +16,8 @@ import { RequestTarget } from '../resources/RequestTarget.ts';
 import { randomBytes } from 'node:crypto';
 import { AsyncResource } from 'node:async_hooks';
 import { IterableEventQueue } from '../resources/IterableEventQueue.ts';
-import { routeByIdPattern, ROUTES_BY_ID_PATTERN } from '../resources/transactionBroadcast.ts';
+import { routeByIdPattern } from '../resources/transactionBroadcast.ts';
+import { isTableSubscribe } from '../resources/Table.ts';
 import { Resource } from '../resources/Resource.ts';
 import { auditRetention, getDatabaseGeneration, isResumablePosition } from '../resources/auditStore.ts';
 import { exportIdMapping, getNodeNameForId } from '../resources/nodeIdMapping.ts';
@@ -725,7 +726,7 @@ class SubscriptionsSession {
 			if (
 				idPattern !== undefined &&
 				resource.subscribe === Resource.subscribe &&
-				resource.prototype?.subscribe?.[ROUTES_BY_ID_PATTERN]
+				isTableSubscribe(resource.prototype?.subscribe)
 			)
 				routeByIdPattern(subscription, idPattern);
 			subscription.topic = topic;
