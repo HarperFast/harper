@@ -640,15 +640,21 @@ export class RocksTransactionLogStore extends EventEmitter {
 									iterator = undefined;
 								}
 							}
-							// named with no position, or with one the log does not hold or would not open at
-							if (!iterator && (savedPosition?.sequence || (!savedPosition && options.startPositions?.has(log.name))))
-								iterator = openFallback(log);
-							if (!iterator) {
-								iterator = trackCorruptFrames(log, queryOptions);
-								iterator.unfiltered = readsEveryEntry(queryOptions);
-								// read from the log's first entry, there is no transaction before where it starts
-								if (positionsTracked)
-									trackFrom(iterator, iterator.unfiltered && queryOptions.start === 0 ? LOG_START : undefined);
+							try {
+								// named with no position, or with one the log does not hold or would not open at
+								if (!iterator && (savedPosition?.sequence || (!savedPosition && options.startPositions?.has(log.name))))
+									iterator = openFallback(log);
+								if (!iterator) {
+									iterator = trackCorruptFrames(log, queryOptions);
+									iterator.unfiltered = readsEveryEntry(queryOptions);
+									// read from the log's first entry, there is no transaction before where it starts
+									if (positionsTracked)
+										trackFrom(iterator, iterator.unfiltered && queryOptions.start === 0 ? LOG_START : undefined);
+								}
+							} catch (error) {
+								// the log is listed now, so it is not opened again: it stays a failed log, which stops what certifies it read
+								harperLogger.error('Could not open a transaction log; it is not read', error, { log: log.name });
+								iterator = failedReader(log);
 							}
 							iterators.push(iterator);
 							expectedExactStarts.push(expectedExactStart);
@@ -766,6 +772,13 @@ export class RocksTransactionLogStore extends EventEmitter {
 			const rememberPositions = () => {
 				for (const { end, completed, logName, trusted } of iterators)
 					if (end && completed && trusted) this.notePosition(logName!, end, completed);
+			};
+			const failedReader = (log: TransactionLog): TrackedIterator => {
+				const done = () => ({ value: undefined, done: true }) as IteratorResult<TransactionEntry>;
+				const iterator = { next: done, peek: done, close() {}, logName: log.name } as unknown as TrackedIterator;
+				failedIterators.add(iterator);
+				failedLogs.add(log.name);
+				return iterator;
 			};
 			/** Reads by key a log that cannot be read from a saved position. */
 			const openFallback = (log: TransactionLog): TrackedIterator => {

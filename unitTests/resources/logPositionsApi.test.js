@@ -554,15 +554,16 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 			for (let index = 0; index < 50; index++) assert.ok(state.has(`r${index}`));
 		});
 
-		it('delivers a reload marker for the table in the range', async () => {
+		it('is refused at a reload of the table, whose copied rows have no history to read', async () => {
 			const T = tableInOwnDatabase();
 			const from = T.getLogHeads();
+			await T.put('a', { value: 'a' });
 			await T.writeReloadMarker();
-			const { events } = read(T, { from });
-			assert.deepStrictEqual(
-				events.map((event) => [event.type, event.id]),
-				[['reload', null]]
-			);
+			const yielded = [];
+			assert.throws(() => {
+				for (const event of T.readLogEvents({ from })) yielded.push(event.value?.value);
+			}, ResumeHistoryUnavailableError);
+			assert.deepStrictEqual(yielded, ['a']);
 		});
 
 		it('reads a log named with the start position from its first transaction', async () => {

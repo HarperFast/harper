@@ -164,7 +164,6 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 			databaseSubscriptions.cursorConsumers = (databaseSubscriptions.cursorConsumers || 0) + 1;
 			subscription.keepsCursors = true;
 			subscription.missedAtRegistration = missedEntries(databaseSubscriptions);
-			// registered while a transaction is being delivered: it gets that transaction's remaining records only
 			if (databaseSubscriptions.dispatching || databaseSubscriptions.passYielded)
 				subscription.joinedTransaction = { key: databaseSubscriptions.lastTxnTime, log: dispatchedLog };
 		}
@@ -243,7 +242,6 @@ export function missedSinceRegistered(subscription: any): boolean {
 /** Whether the entry being dispatched is of the transaction `subscription` registered part way through. */
 export function inJoinedTransaction(subscription: any, key: number): boolean {
 	const joined = subscription.joinedTransaction;
-	// before tracking started, the log the transaction is in was not read
 	return joined !== undefined && joined.key === key && (joined.log === undefined || joined.log === dispatchedLog);
 }
 
