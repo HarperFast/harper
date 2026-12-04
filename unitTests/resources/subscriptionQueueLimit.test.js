@@ -112,14 +112,16 @@ describe('Table subscription queued event limit', function () {
 			await waitFor(() => stalled.state.pendingRealTimeQueue === null);
 		});
 
-		it('counts events a filter rejects while the replay waits, so they cannot accumulate either', async () => {
+		it('neither holds nor counts what a filter rejects during the replay', async () => {
 			const T = newTable();
 			await writeAll(300, (i) => T.put(`seed${i}`, { value: i, owner: 'me' }));
 			const stalled = await subscribe(T, { isCollection: true, rowFilter: (row) => row.owner === 'me' });
 			await waitFor(() => stalled.drainWaiters > 0);
 			await writeAll(LIMIT + 50, (i) => T.put(`other${i}`, { value: i, owner: 'other' }));
-			await waitFor(() => stalled.closed);
-			assert.ok(stalled.closedWith instanceof SubscriptionOverflowError);
+			await T.put('mine', { value: 0, owner: 'me' });
+			await waitFor(() => stalled.state.pendingRealTimeQueue?.length === 1);
+			assert.equal(stalled.closed, false);
+			assert.equal(stalled.state.pendingRealTimeQueue[0].id, 'mine');
 		});
 
 		it('counts live events that arrive while the replay is not waiting on its reader', async () => {
