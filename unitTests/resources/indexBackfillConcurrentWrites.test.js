@@ -1,10 +1,13 @@
-// An index build runs while the table takes writes (harper#2099): the scan reads each row at one moment and
-// writes its index entries at a later one, so a row written in between must end up indexed as it is now.
 require('../testUtils');
 const assert = require('node:assert');
 const { Worker } = require('node:worker_threads');
 const { setupTestDBPath } = require('../testUtils');
-const { closeDatabase, getDatabases, resetDatabases } = require('#src/resources/databases');
+const {
+	closeDatabase,
+	getDatabases,
+	resetDatabases,
+	setIndexingCheckpointPeriod,
+} = require('#src/resources/databases');
 const { loadGQLSchema } = require('#src/resources/graphql');
 const manageThreads = require('#src/server/threads/manageThreads');
 const { setMainIsWorker } = manageThreads;
@@ -96,7 +99,6 @@ describe('an index build under concurrent writes', function () {
 		setMainIsWorker(true);
 	});
 
-	// Writes rows across the whole key range until the build finishes; every kind of write the build can meet.
 	async function writeUntilBuilt(Table, seed) {
 		const next = random(seed);
 		const counts = { indexed: 0, unrelated: 0, deleted: 0, inserted: 0 };
@@ -159,10 +161,83 @@ describe('an index build under concurrent writes', function () {
 		assert.deepStrictEqual(rawIndexKeysFor(Readded, 'a', 'phantom'), ['x'], 'the phantom null entry is gone');
 	});
 
+	it('a build resumed from its checkpoint indexes every row as last written', async () => {
+		let Resumed = await declare('Resumed', false);
+		await populate(Resumed);
+		const policy = setIndexingCheckpointPeriod(0, 0);
+		try {
+			Resumed = await declare('Resumed', true);
+			const store = Resumed.primaryStore;
+			const original = store.getRange;
+			let visited = 0;
+			store.getRange = function (options) {
+				const inner = original.call(this, options);
+				return {
+					[Symbol.iterator]() {
+						const iterator = inner[Symbol.iterator]();
+						return {
+							next: () => {
+								if (++visited > ROWS / 2) throw new Error('simulated primary-store iterator failure');
+								return iterator.next();
+							},
+							return: () => iterator.return?.(),
+						};
+					},
+				};
+			};
+			try {
+				await Resumed.indexingOperation;
+			} finally {
+				store.getRange = original;
+			}
+		} finally {
+			setIndexingCheckpointPeriod(policy.ms, policy.minRecords);
+		}
+		assert.ok(Resumed.dbisDB.getSync('Resumed/a').lastIndexedKey, 'the interrupted build left a checkpoint');
+		// rows below the checkpoint change before the build resumes above it
+		for (let i = 0; i < 200; i += 3) await Resumed.put({ id: rowId(i), a: valueOf(i + 1), tags: tagsOf(i + 1), n: -1 });
+
+		resetDatabases();
+		Resumed = await declare('Resumed', true);
+		assert.ok(Resumed.indexingOperation, 'the parked build retriggers');
+		await writeUntilBuilt(Resumed, 3);
+		assertIndexed(Resumed, 'after the resumed build');
+		await assertQueries(Resumed, 'after the resumed build');
+	});
+
+	// A key written through the raw store can decode to a value that encodes to other bytes. Ending a chunk on
+	// such a row would seek the next chunk from the wrong place: past a row that sorts between the two
+	// encodings, here the string row whose key the binary one decodes to.
+	it('indexes the row after a key that does not encode back to itself', async () => {
+		let Lossy = await declare('LossyKey', false);
+		await Lossy.put({ id: '\u0080', a: 'string-key', tags: [], n: 0 });
+		await Lossy.put({ id: '\u0081', a: 'after', tags: [], n: 0 });
+		const binaryKey = Uint8Array.of(0x80, 0);
+		const record = { id: 'binary', a: 'binary-key', tags: [], n: 0 };
+		const version = Date.now();
+		if (process.env.HARPER_STORAGE_ENGINE === 'lmdb') await Lossy.primaryStore.put(binaryKey, record, version);
+		else Lossy.primaryStore.putSync(binaryKey, record, { version });
+		// the entries a build scans, which on LMDB start with one that is not a record
+		const scanned = () => Array.from(Lossy.primaryStore.getRange({}), ({ key }) => key);
+		for (let i = 0; scanned().indexOf('\u0080') < 99; i++)
+			await Lossy.put({ id: rowId(i), a: valueOf(i), tags: tagsOf(i), n: 0 });
+		assert.deepStrictEqual(
+			scanned().slice(99),
+			['\u0080', '\u0080', '\u0081'],
+			'premise: the last row of the first chunk decodes to the key of the row after it'
+		);
+
+		Lossy = await declare('LossyKey', true);
+		await Lossy.indexingOperation;
+		assert.deepStrictEqual(rawIndexEntries(Lossy, 'a'), expectedIndexEntries(Lossy, 'a'));
+		assert.deepStrictEqual(rawIndexKeysFor(Lossy, 'a', '\u0080').sort(), ['binary-key', 'string-key']);
+		assert.deepStrictEqual(await idsWhere(Lossy, 'a', 'string-key'), ['\u0080']);
+	});
+
 	it('the built indexes are intact after a restart', async () => {
 		assert.ok(await closeDatabase(DATABASE));
 		resetDatabases();
-		for (const name of ['Added', 'Readded']) {
+		for (const name of ['Added', 'Readded', 'Resumed']) {
 			const Table = await declare(name, true);
 			assert.strictEqual(Table.indexingOperation, undefined, `${name}: a completed index does not rebuild again`);
 			assertIndexed(Table, `${name} after a restart`);
@@ -171,17 +246,14 @@ describe('an index build under concurrent writes', function () {
 	});
 });
 
-// The interleaving the randomized writers above cannot force: another thread commits a write to a row after
-// the build read it and before the build's own index entries for it are committed. LMDB reads and writes a
-// chunk inside one exclusive transaction, so no write can land there and only RocksDB has this interleaving.
-describe('an index build whose row another thread rewrites between its read and its commit', function () {
+// Interleavings the randomized writers above cannot force: another thread commits a write to a row at a
+// chosen point of the build.
+describe('an index build whose row another thread rewrites at a chosen point', function () {
 	this.timeout(120000);
 	const HELD_ROWS = 250;
-	const CHUNKS = 3;
 	let worker;
 
-	before(function () {
-		if (process.env.HARPER_STORAGE_ENGINE === 'lmdb') return this.skip();
+	before(() => {
 		setupTestDBPath();
 		setMainIsWorker(true);
 	});
@@ -190,9 +262,8 @@ describe('an index build whose row another thread rewrites between its read and 
 		worker = undefined;
 	});
 
-	// Starts the build of `name` and, each time its scan reads `heldId` while `holding()`, blocks this thread
-	// until the writer thread has committed its next write. Returns how often the scan opened a range.
-	async function buildWhileWriting(name, heldId, writes, holding = (visits) => visits === 1) {
+	// Returns a function that blocks this thread until the writer thread has committed its next write.
+	function startWriter(name, writes) {
 		const turn = new Int32Array(new SharedArrayBuffer(4));
 		const done = new Int32Array(new SharedArrayBuffer(4));
 		const failed = new Int32Array(new SharedArrayBuffer(4));
@@ -209,6 +280,8 @@ describe('an index build whose row another thread rewrites between its read and 
 				processIncarnation: manageThreads.processIncarnation,
 			},
 		});
+		let workerError;
+		worker.once('error', (error) => (workerError = error));
 		const writeFromOtherThread = () => {
 			const step = Atomics.add(turn, 0, 1) + 1;
 			Atomics.notify(turn, 0);
@@ -219,6 +292,18 @@ describe('an index build whose row another thread rewrites between its read and 
 				Atomics.wait(done, 0, step - 1, remaining);
 			}
 		};
+		writeFromOtherThread.assertSucceeded = () => {
+			if (workerError) throw workerError;
+			assert.strictEqual(Atomics.load(failed, 0), 0, 'the writer thread failed a write');
+		};
+		return writeFromOtherThread;
+	}
+
+	// Builds the indexes of `name` and, each time the scan reads `heldId` while `holding()`, has the writer
+	// thread commit its next write before the scan goes on: after the build read the row, and before the
+	// build's own index entries for it are committed. Returns how often the scan opened a range.
+	async function buildWhileWriting(name, heldId, writes, holding = (visits) => visits === 1) {
+		const writeFromOtherThread = startWriter(name, writes);
 		const Table = await declare(name, true);
 		assert.ok(Table.indexingOperation, 'declaring the index starts a backfill');
 		const store = Table.primaryStore;
@@ -249,8 +334,22 @@ describe('an index build whose row another thread rewrites between its read and 
 		} finally {
 			store.getRange = original;
 		}
-		assert.strictEqual(Atomics.load(failed, 0), 0, 'the writer thread failed a write');
+		writeFromOtherThread.assertSucceeded();
 		return observed;
+	}
+
+	// LMDB reads and writes a chunk inside one exclusive transaction, so no write can land inside it
+	const rocksOnly = process.env.HARPER_STORAGE_ENGINE === 'lmdb' ? it.skip : it;
+
+	// how often a build of these rows opens a range when no chunk is read again
+	let quietOpens;
+	async function chunksOfQuietBuild() {
+		if (quietOpens === undefined) {
+			await populated('HeldQuiet');
+			quietOpens = (await buildWhileWriting('HeldQuiet', rowId(120), [], () => false)).opens;
+			await worker.terminate();
+		}
+		return quietOpens;
 	}
 
 	async function populated(name) {
@@ -259,62 +358,109 @@ describe('an index build whose row another thread rewrites between its read and 
 		return Table;
 	}
 
-	it('reads the chunk again when the write changed an indexed value', async () => {
+	rocksOnly('reads the chunk again when the write changed an indexed value', async () => {
 		await populated('HeldReplace');
 		const id = rowId(120);
 		const { opens, visits, Table } = await buildWhileWriting('HeldReplace', id, [
 			{ put: { id, a: 'changed', tags: ['changed-tag'], n: 1 } },
 		]);
 		assert.strictEqual(visits, 2, 'the row is read once before the write and once after it');
-		assert.ok(opens > CHUNKS, 'the refused chunk is read again');
+		assert.ok(opens > (await chunksOfQuietBuild()), 'the refused chunk is read again');
 		assertIndexed(Table, 'after the build');
 		assert.deepStrictEqual(rawIndexKeysFor(Table, 'a', id), ['changed']);
 		assert.deepStrictEqual(await idsWhere(Table, 'tags', 'changed-tag'), [id]);
 	});
 
-	it('reads the chunk again when the write deleted the row', async () => {
+	rocksOnly('reads the chunk again when the write deleted the row', async () => {
 		await populated('HeldDelete');
 		const id = rowId(120);
 		const { opens, Table } = await buildWhileWriting('HeldDelete', id, [{ delete: id }]);
-		assert.ok(opens > CHUNKS, 'the refused chunk is read again');
+		assert.ok(opens > (await chunksOfQuietBuild()), 'the refused chunk is read again');
 		assertIndexed(Table, 'after the build');
 		assert.deepStrictEqual(rawIndexKeysFor(Table, 'a', id), []);
 		assert.deepStrictEqual(rawIndexKeysFor(Table, 'tags', id), []);
 	});
 
-	it('keeps the chunk when the write changed no indexed value', async () => {
+	rocksOnly('keeps the chunk when the write changed no indexed value', async () => {
 		await populated('HeldUnrelated');
 		const id = rowId(120);
 		const { opens, visits, Table } = await buildWhileWriting('HeldUnrelated', id, [
 			{ put: { id, a: valueOf(120), tags: tagsOf(120), n: 9 } },
 		]);
 		assert.strictEqual(visits, 1, 'the row is read once');
-		assert.strictEqual(opens, CHUNKS, 'no chunk is read again');
+		assert.strictEqual(opens, await chunksOfQuietBuild(), 'no chunk is read again');
 		assertIndexed(Table, 'after the build');
 		assert.strictEqual((await Table.get(id)).n, 9);
 	});
 
-	it('leaves the index incomplete when one row is rewritten on every attempt, and completes on the next load', async () => {
-		await populated('HeldAlways');
-		const id = rowId(0);
-		let holding = true;
-		const { writes, Table } = await buildWhileWriting(
-			'HeldAlways',
-			id,
-			[{ put: { id, a: 'x1', tags: ['x1'], n: 1 } }, { put: { id, a: 'x2', tags: ['x2'], n: 2 } }],
-			() => holding
-		);
-		assert.ok(writes > 100, `the build gives up only after many attempts at the row alone, not after ${writes}`);
-		assert.strictEqual(Table.indices.a.isIndexing, true, 'the index is not certified complete');
-		await assert.rejects(idsWhere(Table, 'a', 'v1'), /not indexed yet/);
-		assert.strictEqual(Table.dbisDB.getSync('HeldAlways/a').indexingFailed, true, 'the build is parked for a retry');
+	rocksOnly(
+		'leaves the index incomplete when one row is rewritten on every attempt, and completes on the next load',
+		async () => {
+			await populated('HeldAlways');
+			const id = rowId(0);
+			let holding = true;
+			const { writes, Table } = await buildWhileWriting(
+				'HeldAlways',
+				id,
+				[{ put: { id, a: 'x1', tags: ['x1'], n: 1 } }, { put: { id, a: 'x2', tags: ['x2'], n: 2 } }],
+				() => holding
+			);
+			assert.ok(writes > 100, `the build gives up only after many attempts at the row alone, not after ${writes}`);
+			assert.strictEqual(Table.indices.a.isIndexing, true, 'the index is not certified complete');
+			await assert.rejects(idsWhere(Table, 'a', 'v1'), /not indexed yet/);
+			assert.strictEqual(Table.dbisDB.getSync('HeldAlways/a').indexingFailed, true, 'the build is parked for a retry');
 
-		holding = false;
-		resetDatabases();
-		const Retried = await declare('HeldAlways', true);
-		assert.ok(Retried.indexingOperation, 'the parked build retriggers');
-		await Retried.indexingOperation;
-		assert.strictEqual(Retried.indices.a.isIndexing, false);
-		assertIndexed(Retried, 'after the retried build');
+			holding = false;
+			resetDatabases();
+			const Retried = await declare('HeldAlways', true);
+			assert.ok(Retried.indexingOperation, 'the parked build retriggers');
+			await Retried.indexingOperation;
+			assert.strictEqual(Retried.indices.a.isIndexing, false);
+			assertIndexed(Retried, 'after the retried build');
+		}
+	);
+
+	// A custom index is fed after the chunk that read its row has committed. A writer that replaces the row
+	// in between has already fed the index its new value, which the build must not replace with the old one.
+	it('feeds a custom index the row as it is when fed, not as the chunk read it', async () => {
+		const schemaOf = (indexed) =>
+			`type HeldMixed @table(database: "${DATABASE}") { id: ID @primaryKey a: String${indexed ? ' @indexed' : ''} v: [Float]${indexed ? ' @indexed(type: "HNSW", nativePlane: false)' : ''} }`;
+		await loadGQLSchema(schemaOf(false));
+		let Mixed = getDatabases()[DATABASE].HeldMixed;
+		for (let i = 0; i < HELD_ROWS; i++)
+			await Mixed.put({ id: rowId(i), a: valueOf(i), v: [1 + (i % 7), 1 + (i % 5), 1 + (i % 3), 1] });
+		const id = rowId(120);
+		const rewritten = [-1, -1, -1, -1];
+		const writeFromOtherThread = startWriter('HeldMixed', [{ put: { id, a: 'changed', v: rewritten } }]);
+
+		await loadGQLSchema(schemaOf(true));
+		Mixed = getDatabases()[DATABASE].HeldMixed;
+		assert.ok(Mixed.indexingOperation, 'declaring the indexes starts a backfill');
+		const vectors = Mixed.indices.v.customIndex;
+		const original = vectors.index;
+		const fed = [];
+		vectors.index = function (key, ...rest) {
+			// the chunk holding `id` has committed, and its custom indexes are being fed in key order
+			if (key === rowId(119)) writeFromOtherThread();
+			if (key === id) fed.push(rest[0]);
+			return original.call(this, key, ...rest);
+		};
+		try {
+			await Mixed.indexingOperation;
+		} finally {
+			vectors.index = original;
+		}
+		writeFromOtherThread.assertSucceeded();
+		assert.deepStrictEqual(fed, [rewritten], 'the build fed the row once, as rewritten');
+		assert.deepStrictEqual(rawIndexEntries(Mixed, 'a'), expectedIndexEntries(Mixed, 'a'));
+		const nearest = [];
+		for await (const row of Mixed.search({
+			sort: { attribute: 'v', target: rewritten, distance: 'cosine' },
+			select: ['id', '$distance'],
+			limit: 5,
+		}))
+			nearest.push(row);
+		assert.strictEqual(nearest[0]?.id, id);
+		assert.ok(nearest[0].$distance < 0.001, `the nearest vector is the rewritten one, not at ${nearest[0].$distance}`);
 	});
 });

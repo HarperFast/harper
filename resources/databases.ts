@@ -6514,6 +6514,7 @@ export function requestComputedIndexRepair(Table: any): void {
 	}
 }
 const MAX_OUTSTANDING_INDEXING = 1000;
+const MIN_OUTSTANDING_INDEXING = 10;
 const INDEXING_YIELD_INTERVAL = 100;
 const INDEXING_ROW_REFUSAL_LIMIT = 100;
 // A resumable checkpoint is written only after a flush (see flushIndexStores), at most once per period
@@ -6713,7 +6714,11 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 			let restarted = false;
 			const primaryStore = Table.primaryStore;
 			const isRocks = primaryStore.rootStore instanceof RocksDatabase;
-			const hasPlainIndex = attributes.some((attribute) => !attribute.dbi.customIndex);
+			// attribute positions: a custom index (e.g. HNSW) maintains its own storage outside the transactions below
+			const plainIndexes: number[] = [];
+			const customIndexes: number[] = [];
+			for (let i = 0; i < attributesLength; i++) (attributes[i].dbi.customIndex ? customIndexes : plainIndexes).push(i);
+			const transactional = plainIndexes.length > 0;
 			const onIndexingThrew = (property, error) => {
 				hadIndexingErrors = true;
 				if (attributeErrorReported[property]) return;
@@ -6726,74 +6731,105 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					logger.debug(`Indexing attribute ${property} interrupted by store shutdown`, error);
 				else logger.error(`Error indexing attribute ${property}`, error);
 			};
-			// the custom-index calls of the chunk being read, as [attribute position, key, value] triples
-			let customWork: any[] = [];
-			const RESOLVER_ARRIVED = { resolverArrived: true, rows: 0, entries: 0, lastKey: undefined, exhausted: false };
-			const indexRows = (from, exclusiveStart: boolean, limit: number, putOptions?: { transaction: any }) => {
+			const indexedValueOf = (i: number, record) => {
+				const resolver = attributes[i].resolve;
+				return resolver ? resolver(record) : record[attributes[i].name];
+			};
+			const feedCustomIndexes = (key, record) => {
+				for (const i of customIndexes) {
+					try {
+						attributes[i].dbi.customIndex.index(key, indexedValueOf(i, record));
+					} catch (error) {
+						onIndexingThrew(attributes[i].name, error);
+					}
+				}
+			};
+			const isRefusal = (error) => error?.code === 'ERR_BUSY' || error?.code === 'ERR_TRY_AGAIN';
+			// The next chunk seeks from the last key of this one, re-encoded. That lands just past the row only
+			// when the key encodes back to the bytes it was read from, which a lookup by it shows.
+			const isSeekable = (key, version, transaction) => {
+				const entry = isRocks
+					? primaryStore.getEntry(key, { transaction, uncachedRead: true })
+					: primaryStore.getEntry(key);
+				return entry !== undefined && entry.version === version;
+			};
+			const RESOLVER_ARRIVED = { resolverArrived: true };
+			const indexRows = (from, exclusiveStart: boolean, limit: number, transaction?: RocksTransaction) => {
 				// a resolver registers only between event turns, and the rows below are computed within one
 				if (tracksResolvers) {
-					if (resolverArrived()) return RESOLVER_ARRIVED;
+					if (resolverArrived()) return RESOLVER_ARRIVED as any;
 					for (let i = 0; i < attributesLength; i++)
 						if (applicationComputed[i] && !isRealResolver(Table.userResolvers?.[attributes[i].name]))
 							resolvedThroughout[i] = false;
 				}
-				let rows = 0;
-				let entries = 0;
-				let lastKey;
-				let exhausted = true;
-				for (const { key, value: record } of primaryStore.getRange({
+				const putOptions = transaction && { transaction };
+				const chunk = {
+					resolverArrived: false,
+					rows: 0,
+					entries: 0,
+					lastKey: undefined,
+					exhausted: true,
+					// [attribute name, error] pairs, reported only if the chunk commits
+					errors: [] as any[],
+					customKeys: [] as any[],
+					fedCustomIndexes: false,
+				};
+				for (const { key, value: record, version } of primaryStore.getRange({
 					start: from,
 					exclusiveStart,
-					limit,
 					lazy: attributesLength < 4,
 					versions: true,
-					snapshot: false, // don't hold a read transaction this whole time
-					transaction: putOptions?.transaction,
+					// outside a transaction, don't hold a read transaction this whole time
+					snapshot: transactional ? undefined : false,
+					transaction,
 				})) {
-					lastKey = key;
-					if (++rows === limit) exhausted = false;
-					if (!record) continue;
-					for (let i = 0; i < attributesLength; i++) {
-						const attribute = attributes[i];
-						const property = attribute.name;
-						const index = attribute.dbi;
-						try {
-							const resolver = attribute.resolve;
-							const value = resolver ? resolver(record) : record[property];
-							if (index.customIndex) {
-								customWork.push(i, key, value);
-								continue;
+					chunk.rows++;
+					chunk.lastKey = key;
+					if (record) {
+						for (const i of plainIndexes) {
+							const index = attributes[i].dbi;
+							try {
+								const values = getIndexedValues(indexedValueOf(i, record), index.indexNulls);
+								if (values) {
+									for (let j = 0, l = values.length; j < l; j++)
+										track(index.put(values[j], key, putOptions), putRejectionHandlers[i]);
+									chunk.entries += values.length;
+								}
+							} catch (error) {
+								if (isRefusal(error)) throw error;
+								chunk.errors.push(attributes[i].name, error);
 							}
-							const values = getIndexedValues(value, index.indexNulls);
-							if (values) {
-								for (let j = 0, l = values.length; j < l; j++)
-									track(index.put(values[j], key, putOptions), putRejectionHandlers[i]);
-								entries += values.length;
+						}
+						if (customIndexes.length > 0) {
+							if (transactional) chunk.customKeys.push(key);
+							else {
+								feedCustomIndexes(key, record);
+								chunk.fedCustomIndexes = true;
 							}
-						} catch (error) {
-							onIndexingThrew(property, error);
 						}
 					}
-					// Custom indexes (e.g. HNSW) index synchronously, so each of their rows is a chunk of its own
-					// and the event loop is yielded after it. A row's own fan-out can overshoot the entry bound.
-					if (customWork.length > 0 || entries >= MAX_OUTSTANDING_INDEXING) {
-						exhausted = false;
+					// A custom index indexes synchronously, so the event loop is yielded after each row fed to
+					// one. A row's own fan-out can overshoot the entry bound.
+					if (
+						(chunk.rows >= limit || chunk.entries >= MAX_OUTSTANDING_INDEXING || chunk.fedCustomIndexes) &&
+						isSeekable(key, version, transaction)
+					) {
+						chunk.exhausted = false;
 						break;
 					}
 				}
-				return { resolverArrived: false, rows, entries, lastKey, exhausted };
+				return chunk;
 			};
-			// A chunk's rows are read and their index entries written in one transaction, so that no entry is
-			// written from a row a writer has since replaced. LMDB's is exclusive. RocksDB's is optimistic: its
+			// A chunk's rows are read and their plain-index entries written in one transaction, so that no entry
+			// is written from a row a writer has since replaced. LMDB's is exclusive. RocksDB's is optimistic: its
 			// commit is refused when another commit wrote one of its keys after it read, and a writer removes the
 			// entry of every value it replaces. A refused chunk resolves to undefined and is read again.
 			const indexChunk = (from, exclusiveStart: boolean, limit: number) => {
-				customWork = [];
-				if (!hasPlainIndex) return indexRows(from, exclusiveStart, limit);
+				if (!transactional) return indexRows(from, exclusiveStart, limit);
 				if (!isRocks) return primaryStore.transaction(() => indexRows(from, exclusiveStart, limit));
 				const transaction = new RocksTransaction(primaryStore.store);
 				try {
-					const chunk = indexRows(from, exclusiveStart, limit, { transaction });
+					const chunk = indexRows(from, exclusiveStart, limit, transaction);
 					if (chunk.entries > 0) transaction.commitSync();
 					else transaction.abort();
 					return chunk;
@@ -6801,10 +6837,11 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					try {
 						transaction.abort();
 					} catch {}
-					if (error?.code === 'ERR_BUSY' || error?.code === 'ERR_TRY_AGAIN') return;
+					if (isRefusal(error)) return;
 					throw error;
 				}
 			};
+			const restartSignalled = () => workerData && workerData.restartNumber !== manageThreads.restartNumber;
 			// A resolver that registers mid-scan restarts the scan from the first record, so the rows scanned
 			// before it are recomputed rather than sealed into the index.
 			for (;;) {
@@ -6815,7 +6852,7 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					// awaited so that the clear cannot remove an entry a writer adds once rows are being read
 					await (attribute.dbi.clearAsync ? attribute.dbi.clearAsync() : attribute.dbi.clear());
 				}
-				if (restarted && buildSuperseded(Table, attributes)) return;
+				if (restarted ? buildSuperseded(Table, attributes) : attributesToClear.length > 0 && ownsNoRow()) return;
 				let nextCheckpointAt = performance.now() + indexingCheckpointPeriodMs;
 				let nextCheckpointRecord = indexed + indexingCheckpointMinRecords;
 				let restart = false;
@@ -6823,13 +6860,10 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 				let exclusiveStart = false;
 				let chunkLimit = INDEXING_YIELD_INTERVAL;
 				let refusals = 0;
-				// this means that a new attribute has been introduced that needs to be indexed
 				for (;;) {
-					// TODO: Do we ever need to interrupt due to a schema change that was not a restart?
-					//if (Table.schemaVersion !== schemaVersion) return; // break out if there are any schema changes and let someone else pick it up
 					const chunk = await indexChunk(from, exclusiveStart, chunkLimit);
 					if (!chunk) {
-						// writes to other rows cannot refuse a chunk of one row, so only writes to that row remain
+						// writes to other rows cannot refuse a chunk of one row
 						if (chunkLimit === 1 && ++refusals > INDEXING_ROW_REFUSAL_LIMIT)
 							throw new Error(
 								`Writes to one record of ${Table.tableName} refused its index entries ${refusals} times in a row`
@@ -6845,6 +6879,21 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					if (chunk.rows === 0) break;
 					refusals = 0;
 					chunkLimit = Math.min(chunkLimit << 1, INDEXING_YIELD_INTERVAL);
+					for (let i = 0; i < chunk.errors.length; i += 2) onIndexingThrew(chunk.errors[i], chunk.errors[i + 1]);
+					// A custom index is fed each row once, so not inside a transaction that may be read again, and
+					// from the row as it is now: once the chunk commits, the writers it excluded can replace the row.
+					let fedEveryKey = true;
+					for (const key of chunk.customKeys) {
+						const record = primaryStore.getEntry(key)?.value;
+						if (record) feedCustomIndexes(key, record);
+						await yieldEventTurn();
+						if (restartSignalled()) {
+							fedEveryKey = false;
+							break;
+						}
+					}
+					// a chunk whose custom indexes were not all fed is covered again by the build that resumes
+					const covered = fedEveryKey ? chunk.lastKey : from;
 					// a refused chunk is retried smaller, so chunks do not always end on the interval
 					const atInterval =
 						Math.floor((indexed + chunk.rows) / INDEXING_YIELD_INTERVAL) >
@@ -6852,22 +6901,13 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					indexed += chunk.rows;
 					from = chunk.lastKey;
 					exclusiveStart = true;
-					// outside the transaction, which may be read again: a custom index is given each row once
-					for (let i = 0; i < customWork.length; i += 3) {
-						const attribute = attributes[customWork[i]];
-						try {
-							attribute.dbi.customIndex.index(customWork[i + 1], customWork[i + 2]);
-						} catch (error) {
-							onIndexingThrew(attribute.name, error);
-						}
-					}
-					if (workerData && workerData.restartNumber !== manageThreads.restartNumber) {
+					if (restartSignalled()) {
 						interrupted = true;
 					}
 					if (interrupted) {
 						await drainMutations();
 						await checkpointing;
-						await persistCheckpoint(from);
+						if (covered !== undefined) await persistCheckpoint(covered);
 						return;
 					}
 					if (chunk.exhausted) break;
@@ -6879,7 +6919,8 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 						checkpointing = persistCheckpoint(from);
 					}
 					while (pendingMutations.size > MAX_OUTSTANDING_INDEXING) await nextSettlement();
-					await yieldEventTurn();
+					if (atInterval || chunk.fedCustomIndexes || pendingMutations.size > MIN_OUTSTANDING_INDEXING)
+						await yieldEventTurn();
 				}
 				await checkpointing;
 				// A mutation that rejects after completion is declared has no build left to park.
