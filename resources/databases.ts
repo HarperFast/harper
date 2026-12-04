@@ -1291,6 +1291,27 @@ export function stampTableCreatedTime(
 	if (written) table.createdTime = createdTime;
 	return written;
 }
+/** Whether every row of this table that predates 5.2 has its @expiresAt field in its header (`recordExpiryBackfill`). */
+export function catalogExpiryBackfilled(table: { dbisDB: any; tableName: string; primaryKey?: string }): boolean {
+	return primaryCatalogRowFor(table)?.value?.expiryBackfilled === true;
+}
+/** Records that the backfill stamped every such row; false when the table is gone or dropping. */
+export function recordExpiryBackfill(table: {
+	dbisDB: any;
+	tableName: string;
+	primaryKey?: string;
+	primaryStore: any;
+}): boolean {
+	const rootStore = table.primaryStore?.rootStore;
+	const attributesDbi = table.dbisDB;
+	if (!rootStore || !attributesDbi) return false;
+	return withCatalogWrite(rootStore, `expiry backfill of '${table.tableName}'`, () => {
+		const row = primaryCatalogRowFor(table);
+		if (!row || row.value.dropping) return false;
+		if (row.value.expiryBackfilled !== true) attributesDbi.putSync(row.key, { ...row.value, expiryBackfilled: true });
+		return true;
+	});
+}
 /** The time a drop of this name carries for peers: its marker, or the live tombstone of a drop still completing. */
 export function pendingOrRecordedDropTime(databaseName: string, tableName: string): number | undefined {
 	const store = dropMarkerStoreFor(databaseName);
@@ -4676,6 +4697,7 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 	let releaseExclusiveLock: (() => void) | undefined;
 
 	const hasHnswAtEntry = attributes.some((attribute) => attribute.indexed?.type === 'HNSW');
+	const declaresExpiresAt = attributes.some((attribute) => attribute.expiresAt);
 	const persistedPrimaryDescriptor = (catalog: any) => {
 		const declaredPrimaryKey = attributes.find((attribute) => attribute.isPrimaryKey)?.name ?? Table?.primaryKey;
 		if (declaredPrimaryKey) {
@@ -4752,7 +4774,6 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 				attribute.name = attribute.attribute;
 				attribute.indexed = true;
 			} else attribute.attribute = attribute.name;
-			if (attribute.expiresAt) attribute.indexed = true;
 			if (attribute.indexed?.type === 'HNSW' && origin !== 'cluster') {
 				const existingAttribute = Table?.attributes.find((existing: any) => existing.name === attribute.name);
 				const persistedIndexed =
@@ -5512,6 +5533,8 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 			primaryKeyAttribute.tableId = primaryStore.tableId;
 			if (generation) primaryKeyAttribute.generation = generation;
 			else delete primaryKeyAttribute.generation;
+			// every row of a new table is written with its @expiresAt field already in its header
+			if (declaresExpiresAt) primaryKeyAttribute.expiryScan = primaryKeyAttribute.expiryBackfilled = true;
 			Table = makeTable({
 				isBranch: Boolean(target.branch),
 				primaryStore,
@@ -6088,7 +6111,7 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 		((expiration === 0 || eviction === 0) && (Table.expirationMS || Table.evictionMS)) ||
 		replicaExpiration !== undefined ||
 		replicaRefreshFraction !== undefined ||
-		attributes.some((attribute) => attribute.expiresAt)
+		declaresExpiresAt
 	)
 		Table.setTTLExpiration({
 			expiration,
@@ -6137,6 +6160,7 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 				ttlChanged(eviction, attributeDescriptor.eviction) ||
 				(replicaExpiration != null && replicaExpiration !== attributeDescriptor.replicaExpiration) ||
 				(replicaRefreshFraction != null && replicaRefreshFraction !== attributeDescriptor.replicaRefreshFraction) ||
+				(declaresExpiresAt && !attributeDescriptor.expiryScan) ||
 				attribute.type !== attributeDescriptor.type)
 		) {
 			exclusiveLock();
@@ -6148,11 +6172,13 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 				if (audit) Table.enableAuditing();
 				updatedPrimaryAttribute.audit = audit;
 			}
-			// Rows already stamped under a TTL being cleared keep their expiry, and only a cleanup scan removes
-			// them: a load of a table marked this way keeps the daily scan a table without a TTL would not arm.
+			// Rows already stamped under a TTL being cleared, or by an @expiresAt field, keep their expiry, and only a
+			// cleanup scan removes them: a load of a table marked this way keeps the daily scan a table without a TTL
+			// would not arm, also after the directive is removed.
 			if (
 				(expiration === 0 && savedTtlSeconds(currentPrimaryAttribute.expiration)) ||
-				(eviction === 0 && savedTtlSeconds(currentPrimaryAttribute.eviction))
+				(eviction === 0 && savedTtlSeconds(currentPrimaryAttribute.eviction)) ||
+				declaresExpiresAt
 			)
 				updatedPrimaryAttribute.expiryScan = true;
 			if (expiration) updatedPrimaryAttribute.expiration = expiration;

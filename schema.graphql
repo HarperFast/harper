@@ -176,7 +176,8 @@ Allows enumeration over a computed field, causing it to be included in serialize
 directive @enumerable on FIELD_DEFINITION
 
 """
-Flags the field as containing the expiration time of the entry.
+Deprecated: set a record's expiry with `context.expiresAt` or the write's `expiresAt` option, or a table `expiration`.
+Flags the field as containing the expiration time of the entry; each write copies it into the record's expiry.
 """
 directive @expiresAt on FIELD_DEFINITION
 
