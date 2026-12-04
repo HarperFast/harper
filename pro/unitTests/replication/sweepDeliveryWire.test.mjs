@@ -2,18 +2,22 @@ import assert from 'node:assert';
 import { EventEmitter } from 'node:events';
 import { existsSync, unlinkSync } from 'node:fs';
 import { decode, encode } from 'msgpackr';
-import sinon from 'sinon';
 import { setHdbBasePath } from '#src/utility/environment/environmentManager';
 import { table } from '#src/resources/databases';
 import {
 	createBlob,
 	findBlobsInObject,
+	getFileId,
 	getFilePathForBlob,
 	isBlobComplete,
 	setDeletionDelay,
 } from '#src/resources/blob';
 import { buildLocalCapabilities } from '#src/pro/replication/protocolCapabilities';
-import { databaseSubscriptions, replicateOverWS } from '#src/pro/replication/replicationConnection';
+import {
+	databaseSubscriptions,
+	replicateOverWS,
+	scheduleNotKeptCleanupForTest,
+} from '#src/pro/replication/replicationConnection';
 import { setReplicator } from '#src/pro/replication/replicator';
 import { getReplicationSharedStatus } from '#src/pro/replication/knownNodes';
 import { BLOB_FAILURE_COUNT_POSITION } from '#src/pro/replication/sharedStatusSlots';
@@ -196,17 +200,12 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 
 	// getRecord's not-kept cleanup runs 60 s after an answer; capture it and run it now.
 	async function withCapturedCleanup(run) {
-		const realSetTimeout = globalThis.setTimeout;
 		const cleanups = [];
-		const timer = sinon.stub(globalThis, 'setTimeout').callsFake((callback, ms, ...args) => {
-			if (ms !== 60000) return realSetTimeout(callback, ms, ...args);
-			cleanups.push(callback);
-			return { unref() {} };
-		});
+		scheduleNotKeptCleanupForTest((cleanup) => cleanups.push(cleanup));
 		try {
 			await run();
 		} finally {
-			timer.restore();
+			scheduleNotKeptCleanupForTest();
 		}
 		for (const cleanup of cleanups) await cleanup();
 		await new Promise((resolve) => setTimeout(resolve, 500));
@@ -263,5 +262,43 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 		});
 		assert.equal(await isBlobComplete(target), true);
 		assert.ok(existsSync(path), "another fetch's cleanup removed the stored record's repaired file");
+	});
+
+	it('saves fresh instead of destroying the shared stream when the in-place repair is refused', async () => {
+		const { answer, chunks } = await servedAnswer();
+		const target = await storedBlob();
+		const path = getFilePathForBlob(target);
+		unlinkSync(path);
+		const lockKey = getFileId(target) + ':blob';
+		const store = Images.primaryStore.rootStore;
+		assert.ok(store.tryLock(lockKey), 'could not take the stored file write lock');
+		const before = linkBlobFailures();
+		try {
+			const sweep = session.getRecord({
+				table: Images,
+				id: 'img',
+				blobRepairOnly: true,
+				repairTargets: [target],
+				repairVersion: answer.version,
+				repairOrigin: answer.originNode,
+			});
+			reply(answer, []);
+			const structure = socket.sent.find((frame) => frame[0] === TABLE_FIXED_STRUCTURE)[1];
+			socket.emit('message', encode([TABLE_FIXED_STRUCTURE, structure, Images.tableId, Images.tableName]));
+			await new Promise((resolve) => setImmediate(resolve));
+			const other = session.getRecord({ table: Images, id: 'img', blobRepairOnly: true });
+			reply(answer, []);
+			for (const chunk of chunks) socket.emit('message', encode(chunk));
+			await (
+				await sweep
+			).blobsSettled;
+			let shared;
+			findBlobsInObject((await other).value, (found) => (shared = found));
+			await until(() => isBlobComplete(shared), 'the live fetch to save the shared stream');
+		} finally {
+			store.unlock(lockKey);
+		}
+		assert.equal(existsSync(path), false, 'the refused repair still wrote the stored record file');
+		assert.equal(linkBlobFailures(), before, 'the refused sweep repair failed a live delivery');
 	});
 });

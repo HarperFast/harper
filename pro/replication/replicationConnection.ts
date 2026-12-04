@@ -2452,6 +2452,13 @@ export function describeBlobGapEscalation(
 	);
 }
 
+const scheduleNotKeptCleanupDefault = (cleanup: () => unknown) => setTimeout(cleanup, 60_000).unref();
+let scheduleNotKeptCleanup: (cleanup: () => unknown) => unknown = scheduleNotKeptCleanupDefault;
+/** Replaces how getRecord's 60 s not-kept cleanup is scheduled; no argument restores it. */
+export function scheduleNotKeptCleanupForTest(scheduler?: (cleanup: () => unknown) => unknown) {
+	scheduleNotKeptCleanup = scheduler ?? scheduleNotKeptCleanupDefault;
+}
+
 export function sweepRepairTargets(
 	answer: { version?: number; originNode?: string },
 	repair: { repairTargets?: any[]; repairVersion?: number; repairOrigin?: string }
@@ -9689,7 +9696,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 											// For now, this should give us plenty of time and provide adequate cleanup measures.
 											// A concurrent fetch of the same record shares these files, so only the ones the
 											// row does not reference by then go.
-											setTimeout(async () => {
+											scheduleNotKeptCleanup(async () => {
 												let retained: Set<string> | undefined;
 												try {
 													retained = collectRetainedFileIds((await requestedTable?.primaryStore.getEntry(key))?.value);
@@ -9708,7 +9715,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 														logger.debug?.(connectionId, 'Could not clean up a fetched blob of', key, error);
 													}
 												}
-											}, 60000).unref();
+											});
 										}
 									});
 								},
@@ -13400,7 +13407,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				// are known, so this is the same value without a wire-controlled path to it. This bound must
 				// be fixed now, before any bytes reach the inflater.
 				const repairSize = repairTarget.size ?? remoteBlob.size;
-				const repairSource = stream.codec ? createRepairInflater(stream, repairSize) : stream;
+				// A refused sweep repair falls back to a fresh save of this stream, so a sweep's inflater reads it
+				// only once the repair is accepted.
+				const sweepFeed = sweepDelivery && stream.codec ? new PassThrough() : undefined;
+				const repairSource = stream.codec ? createRepairInflater(sweepFeed ?? stream, repairSize) : stream;
 				// The verification callback below runs lazily at stream-finish (core/resources/blob.ts), by
 				// which point a record-before-chunks race (record frame processed before this transfer's own
 				// chunks) may have since populated stream.expectedSize from a later chunk. Re-read it live
@@ -13410,17 +13420,23 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					() => repairBlobFile(repairTarget, repairSource, () => repairSize ?? stream.expectedSize),
 					tableSubscriptionToReplicator.auditStore?.rootStore
 				);
+				if (finished && sweepFeed) pipeline(stream, sweepFeed, () => {});
 			}
 			if (!finished) {
 				const reason = sizesMatch ? 'repair-start-declined' : 'repair-size-mismatch';
 				repairDeclines[reason] = (repairDeclines[reason] ?? 0) + 1;
-				const error = new Error(`Blob repair deferred for damaged file ${getFileId(repairTarget)} (${reason})`);
-				stream.destroy(error);
-				finished = Promise.reject(error);
+				// A sweep shares this stream with live deliveries, so it saves fresh rather than destroy it.
+				if (!sweepDelivery) {
+					const error = new Error(`Blob repair deferred for damaged file ${getFileId(repairTarget)} (${reason})`);
+					stream.destroy(error);
+					finished = Promise.reject(error);
+				}
 			}
-			localBlob = repairTarget;
-			inPlaceRepairedBlobs.add(repairTarget);
-			repairingInPlace = true;
+			if (finished) {
+				localBlob = repairTarget;
+				inPlaceRepairedBlobs.add(repairTarget);
+				repairingInPlace = true;
+			}
 		}
 		if (!localBlob) {
 			if (sweepDelivery && !stream.blob) sweepMinted = true;
