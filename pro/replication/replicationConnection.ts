@@ -2459,16 +2459,16 @@ export function scheduleNotKeptCleanupForTest(scheduler?: (cleanup: () => unknow
 }
 
 /**
- * A live identity-tie delivery whose stream a repair_blob_data fetch already bound to a fresh file must not
- * adopt that file, or its stored record stays on the damaged one while the cursor moves past it.
+ * A live identity-tie delivery on a stream a repair_blob_data fetch has bound must not adopt a file other
+ * than its own repair target, or its stored record stays on the damaged one while the cursor moves past it.
  */
 export function liveRepairBlockedBySweep(
 	sweepDelivery: boolean | undefined,
-	repairTarget: unknown,
-	streamBlob: object | undefined,
-	sweepMinted: WeakSet<object> | undefined
+	targetFileId: string | undefined,
+	streamFileId: string | undefined,
+	sweptStream: boolean | undefined
 ): boolean {
-	return !sweepDelivery && !!repairTarget && !!streamBlob && !!sweepMinted?.has(streamBlob);
+	return !sweepDelivery && !!targetFileId && !!sweptStream && !!streamFileId && streamFileId !== targetFileId;
 }
 
 export function sweepRepairTargets(
@@ -13377,7 +13377,13 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		const blobId = getFileId(remoteBlob);
 		const transferId = getBlobTransferId(remoteBlob);
 		const streamKey = getBlobTransferKey(blobId, transferId);
-		if (sweepDelivery && blobsInFlight.get(streamKey)?.connectedToBlob) return blobsInFlight.get(streamKey).blob;
+		if (sweepDelivery && blobsInFlight.get(streamKey)?.connectedToBlob) {
+			// Yield to the live delivery, but let the sweep wait for its save before checking the stored file.
+			const liveBlob = blobsInFlight.get(streamKey).blob;
+			const liveSave = outstandingBlobsToFinish.find((tracked: any) => tracked.blobId === blobId);
+			if (liveBlob && liveSave) (sweepSaves ??= new WeakMap()).set(liveBlob, liveSave);
+			return liveBlob;
+		}
 		// A record that IS being applied always outranks a tombstone for the same transfer. A matching
 		// file id alone is insufficient: adjacent copy records can share an id while requiring distinct
 		// transfers, and clearing either one's tombstone would route the other record's chunks incorrectly.
@@ -13397,7 +13403,13 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		stream.recordId = id;
 		if (remoteBlob.size === undefined && stream.expectedSize !== undefined)
 			(remoteBlob as any).size = stream.expectedSize;
-		if (stream.blob && inPlaceRepairedBlobs.has(stream.blob)) {
+		const blockedBySweep = liveRepairBlockedBySweep(
+			sweepDelivery,
+			repairTarget && getFileId(repairTarget),
+			stream.blob && getFileId(stream.blob),
+			stream.sweptStream
+		);
+		if (!blockedBySweep && stream.blob && inPlaceRepairedBlobs.has(stream.blob)) {
 			if (!sweepDelivery && stream.sweepSettled) holdForSweepRepair(stream, copyFrameIndex);
 			return stream.blob;
 		}
@@ -13410,7 +13422,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		let finished: Promise<void> | undefined;
 		let repairingInPlace = false;
 		let sweepMinted = false;
-		const blockedBySweep = liveRepairBlockedBySweep(sweepDelivery, repairTarget, stream.blob, sweepMintedBlobs);
 		if (blockedBySweep) {
 			// Hold the cursor without touching the sweep's stream; the re-delivery repairs the stored file.
 			repairDeclines['repair-stream-taken'] = (repairDeclines['repair-stream-taken'] ?? 0) + 1;
@@ -13483,6 +13494,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			);
 		}
 		if (!blockedBySweep) stream.blob = localBlob; // record the blob so we can reuse it if another request uses the same blob
+		if (sweepDelivery) stream.sweptStream = true;
 		if (sweepMinted) (sweepMintedBlobs ??= new WeakSet()).add(localBlob);
 		if (finished && !stream.writableEnded && !stream.destroyed) {
 			// The close handler may have swept blobsInFlight before this already-queued record handler

@@ -228,23 +228,16 @@ describe('sweepRepairTargets (harper-pro#684)', () => {
 });
 
 describe('liveRepairBlockedBySweep (harper#4831)', () => {
-	const target = { stored: true };
-	const fresh = { fresh: true };
-	const minted = new WeakSet([fresh]);
-
-	it('blocks a live repair from adopting a fresh file a sweep saved on its stream', () => {
-		assert.equal(liveRepairBlockedBySweep(false, target, fresh, minted), true);
+	it('blocks a live repair on a swept stream bound to any file but its own target', () => {
+		assert.equal(liveRepairBlockedBySweep(false, 'stored', 'fresh', true), true, 'a fresh file the sweep saved');
+		assert.equal(liveRepairBlockedBySweep(false, 'stored-2', 'stored-1', true), true, "another record's repair");
 	});
 
 	it('lets every other delivery through', () => {
-		assert.equal(liveRepairBlockedBySweep(true, target, fresh, minted), false, 'the sweep itself');
-		assert.equal(liveRepairBlockedBySweep(false, undefined, fresh, minted), false, 'no stored file to repair');
-		assert.equal(liveRepairBlockedBySweep(false, target, undefined, minted), false, 'no file on the stream yet');
-		assert.equal(
-			liveRepairBlockedBySweep(false, target, { live: true }, minted),
-			false,
-			'a file a live delivery saved'
-		);
-		assert.equal(liveRepairBlockedBySweep(false, target, fresh, undefined), false, 'a link that never swept');
+		assert.equal(liveRepairBlockedBySweep(true, 'stored', 'fresh', true), false, 'the sweep itself');
+		assert.equal(liveRepairBlockedBySweep(false, undefined, 'fresh', true), false, 'no stored file to repair');
+		assert.equal(liveRepairBlockedBySweep(false, 'stored', undefined, true), false, 'no file on the stream yet');
+		assert.equal(liveRepairBlockedBySweep(false, 'stored', 'stored', true), false, 'the sweep is repairing its target');
+		assert.equal(liveRepairBlockedBySweep(false, 'stored', 'fresh', false), false, 'a stream no sweep touched');
 	});
 });
