@@ -3253,7 +3253,7 @@ describe('MQTT durable collection topics on retained delivery', function () {
 		second.session.disconnect(true);
 	});
 
-	it('resumes without a gap a durable session whose retained-record replay overflowed', async function () {
+	it('resumes a durable session whose retained-record replay overflowed with every write after it subscribed', async function () {
 		if (!isRocksDB) this.skip();
 		const previousLimit = env.get(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS);
 		env.setProperty(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS, 1000);
