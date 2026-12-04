@@ -15,6 +15,13 @@ export class Flood extends Resource {
 	}
 }
 
+export class FeedStream extends Resource {
+	static loadAsInstance = false;
+	get() {
+		return tables.Feed.subscribe({ omitCurrent: true });
+	}
+}
+
 export class HeapProbe extends Resource {
 	static loadAsInstance = false;
 	get() {
