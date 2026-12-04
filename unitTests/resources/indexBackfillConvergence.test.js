@@ -494,9 +494,9 @@ describe('index backfill convergence (#2536)', () => {
 		);
 	});
 
-	// LMDB only: RocksDB awaits its clear inline, so only the LMDB path enqueues one whose rejection the
-	// barriers have to catch. A full rebuild clears first, so a rejected clear is the one way a checkpoint
-	// could certify over stale index entries with no put ever failing.
+	// LMDB only: its clear is a queued write that can reject after the call returns. A full rebuild clears
+	// first, so a rejected clear is the one way a checkpoint could certify over stale index entries with no put
+	// ever failing.
 	(LMDB ? it : it.skip)('parks the build when the clear that precedes a full rebuild rejects', async () => {
 		const TABLE = 'BackfillClearRejects';
 		const N = 300;

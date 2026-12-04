@@ -140,7 +140,7 @@ describe('secondary index vs. write staging order in one transaction', () => {
 		const ID = 'explicit-null';
 		const linesOf = () => rawIndexKeysFor(Inst, 'line', ID);
 		const usersOf = () => rawIndexKeysFor(Inst, 'user', ID);
-		// stages the writes in one transaction: an object is a put of those fields, null is a delete
+		// an object is a put of those fields, null is a delete
 		const stage = async (...writes) => {
 			const context = {};
 			await transaction(context, async () => {
@@ -182,6 +182,9 @@ describe('secondary index vs. write staging order in one transaction', () => {
 		});
 
 		it('a null put over the tombstone is indexed', async () => {
+			await Inst.put({ id: ID, line: 'T', user: 'U', n: 0 });
+			await Inst.delete(ID);
+			assert.strictEqual(Inst.primaryStore.getEntry(ID)?.value, null, 'precondition: the delete left a tombstone');
 			await stage({ line: null, n: 3 });
 			assert.deepStrictEqual(linesOf(), [null]);
 			assert.deepStrictEqual(usersOf(), ['U']);
