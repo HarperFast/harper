@@ -6323,6 +6323,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			drainCopyOriginAnchors();
 			const copyNodeId = copyFromNodeId;
 			inCopyMode = false;
+			logger.debug?.(connectionId, 'base copy of', databaseName, 'finished from', remoteNodeName);
 			copyWasResumed = false;
 			copyResumedWithWidening = false;
 			if (hadCopyOriginAnchors || pendingRouteState.size > 0 || copyPassPendingRestore) {
@@ -6892,10 +6893,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	// getEntry would be a pure miss tax.
 	const repairWindowMissRunByNode = new Map<number | undefined, number>();
 	const repairDeclines: Record<string, number> = {};
-	// The copy-tail duplicate window (replication/DESIGN.md note 8): log frames keyed below it are checked for a tie.
-	// 0 when closed.
+	// replication/DESIGN.md note 8; 0 when closed
 	let copyTailTieBelowKey = 0;
-	// the copy source's own log, the one origin whose resume point is the route's cursor
 	let copySourceOriginId: number | undefined;
 	// Not yet readable when the tail's re-delivery of them can arrive.
 	const queuedCopyRows = new Map<string, Map<unknown, { version: number; nodeId: number; blob: any }>>();
@@ -13397,9 +13396,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		const budget = options.connection?.blobGapBudget;
 		if (budget && budget.size > 0) budget.resolve(blobGapDeliveryKey(blobId, id, tableName), blobGapGeneration);
 	}
-	// A finished copy resumes its source's own log by key, so no reconnect re-sends an entry of it keyed at or below
-	// the durable cursor: a failed save of one is reported as a hole rather than left silently dangling. Relayed
-	// origins resume from their own cursors, and a closing connection cannot persist the route's hole.
+	// Only the copy source's own log resumes at the route's cursor, and only an open connection can persist the hole.
 	async function reportUnreplayableBlobSave(
 		blobId,
 		id,
