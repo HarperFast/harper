@@ -199,12 +199,13 @@ Harper automatically tracks the following metrics for all services. Applications
 | `mqtt-delivery-latency` |        |                                                  | ms    | Time from a message's commit to its delivery being written to a subscriber, sampled  |
 | `mqtt-subscriptions`    |        |                                                  | count | Subscriptions held by connected sessions (gauge, `subscriptions`)                    |
 | `mqtt-backlog`          |        |                                                  | count | Unacknowledged and queued messages of connected sessions (gauge, see below)          |
+| `mqtt-backlog-peak`     |        |                                                  | count | The largest backlog and oldest message of any one connected session (gauge, below)   |
 
-The `mqtt-refused`, `mqtt-disconnect`, and `mqtt-backpressure` rows count events: read `count` (equal to `total`). Their `ratio` is always 1 and is not a success rate. The existing `connection` rows keep their success percentages.
+The `mqtt-refused`, `mqtt-disconnect`, and `mqtt-backpressure` rows count events: read `count` (equal to `total`). Any `ratio` they carry is 1 and is not a success rate. The existing `connection` rows keep their success percentages.
 
 `mqtt-refused` methods:
 
-- `connect`: the connection was refused. This includes a TLS handshake that Harper rejected on the MQTT secure port, which never reaches MQTT, and a connection that sent anything other than a valid CONNECT first.
+- `connect`: the connection was refused, once per connection. This includes a TLS handshake that Harper rejected on the MQTT secure port, which never reaches MQTT, and a connection that sent anything other than a valid CONNECT first. A TLS handshake that fails on the HTTP port, which MQTT over WebSocket shares, is not counted.
 - `certificate`: the client certificate failed verification after the handshake ([`mtls.certificateVerification`](../security/certificate-verification.md)) or names no user. The connection continues, and can still be admitted by the credentials in its CONNECT; if it is then refused, that refusal is counted too, under `connect`.
 - `subscribe`: one refused filter in a SUBSCRIBE packet.
 - `publish`: one refused PUBLISH, at any QoS.
@@ -220,13 +221,14 @@ Every `path` value is one of these, so the number of rows is bounded and a row n
 | `certificate-untrusted`   | The certificate does not chain to a trusted certificate authority                                       |
 | `certificate-expired`     | The certificate is expired or not yet valid                                                             |
 | `certificate-revoked`     | The certificate was revoked                                                                             |
-| `certificate-unverified`  | Revocation could not be checked and verification fails closed                                           |
+| `certificate-unverified`  | Revocation could not be checked and verification fails closed, or, over WebSocket, verification failed  |
 | `tls-handshake`           | The TLS handshake failed for another reason, such as no shared protocol version or cipher               |
 | `protocol-error`          | A packet before the CONNECT, or a malformed packet                                                      |
 | `protocol-version`        | The CONNECT asked for an unsupported MQTT protocol version                                              |
 | `session-failure`         | The session could not be started, such as an earlier connection for the client id not finishing in time |
 | `topic-invalid`           | No resource serves the topic                                                                            |
-| `server-error`            | The server failed the request                                                                           |
+| `payload-invalid`         | The PUBLISH payload could not be decoded in the connection's content type                               |
+| `server-error`            | The server failed the request, including an authentication backend failing                              |
 
 A TLS client that disconnects before completing the handshake (as a TCP health check does) is not counted.
 
@@ -239,24 +241,26 @@ A TLS client that disconnects before completing the handshake (as a TCP health c
 | `keepalive-timeout` | The client sent nothing for one and a half keepalive intervals                                                |
 | `takeover`          | A newer connection with the same client id took over the session                                              |
 | `shutdown`          | Harper or its worker threads shut down or restarted; counted when the shutdown starts, before the close lands |
-| `protocol-error`    | The client sent a malformed packet                                                                            |
+| `protocol-error`    | The client sent a malformed packet after its CONNECT was accepted                                             |
 | `socket-error`      | The socket failed                                                                                             |
 | `server-error`      | Harper ended the session after a delivery or subscription failure                                             |
 
 A forced exit that skips the shutdown sequence can lose the last second of these counts.
 
-`mqtt-delivery-latency` samples one delivery in 31, and at most 1,000 per second on each thread, so its cost does not grow with traffic. It measures from the commit timestamp of the record or message to the moment Harper writes the delivery to the subscriber's socket, not to the client receiving it. It covers deliveries of committed writes, including a durable session catching up after it reconnects, and skips retained state sent when a subscription starts and messages an application resource yields without a commit time.
+`mqtt-delivery-latency` samples one delivery in 31, and at most 1,000 per second on each thread, so its cost does not grow with traffic. It measures from the commit timestamp of the record or message to the moment Harper hands the delivery to the subscriber's connection, not to the client receiving it; a delivery to a connection that has already closed is not sampled. It covers deliveries of committed writes, including a durable session catching up after it reconnects, and skips retained state sent when a subscription starts and messages an application resource yields without a commit time.
 
-`mqtt-subscriptions` and `mqtt-backlog` are gauges each thread computes from its connected sessions when it reports, and aggregation sums across threads like `mqtt-connections`. `mqtt-backlog` carries:
+`mqtt-subscriptions`, `mqtt-backlog` and `mqtt-backlog-peak` are gauges each thread computes from its connected sessions when it reports. Aggregation sums `mqtt-subscriptions` and `mqtt-backlog` across threads, like `mqtt-connections`. It keeps one `mqtt-backlog-peak` row per thread, with a `thread` field, since a sum of maxima would overstate them: take the largest value across threads.
 
-| Field               | Description                                                                                          |
-| ------------------- | ---------------------------------------------------------------------------------------------------- |
-| `unacknowledged`    | QoS 1 and 2 deliveries awaiting acknowledgement (in a durable session, every one sent)               |
-| `maxUnacknowledged` | The most any one session on the thread has unacknowledged                                            |
-| `queued`            | Messages waiting in subscriptions to be sent                                                         |
-| `maxQueued`         | The most any one session on the thread has queued                                                    |
-| `maxAge`            | Milliseconds since the commit of the oldest message any session holds unacknowledged or queued, or 0 |
-| `waitingOnDrain`    | Connections whose socket buffer is full at the moment of the report                                  |
+| Row                 | Field               | Description                                                                                        |
+| ------------------- | ------------------- | -------------------------------------------------------------------------------------------------- |
+| `mqtt-backlog`      | `unacknowledged`    | QoS 1 and 2 deliveries awaiting acknowledgement (in a durable session, every one sent)             |
+| `mqtt-backlog`      | `queued`            | Messages waiting in subscriptions to be sent                                                       |
+| `mqtt-backlog`      | `waitingOnDrain`    | Connections whose socket buffer is full at the moment of the report                                |
+| `mqtt-backlog-peak` | `maxUnacknowledged` | The most any one session on the thread has unacknowledged                                          |
+| `mqtt-backlog-peak` | `maxQueued`         | The most any one session on the thread has queued                                                  |
+| `mqtt-backlog-peak` | `maxAge`            | Milliseconds since the commit of the oldest message a session holds unacknowledged or queued, or 0 |
+
+`maxAge` leaves out retained state sent when a subscription starts, and QoS 2 deliveries the client has acknowledged with PUBREC but not yet completed.
 
 These cover connected sessions only. A durable session whose client is disconnected holds no state in memory, so the messages it will receive when it reconnects are not counted. A thread reports these gauges only in a second in which it recorded other analytics, and reports none when it has no connected sessions, so a missing row is not a reading of 0. Being sampled once a report, a queue that fills and empties between reports is not seen.
 

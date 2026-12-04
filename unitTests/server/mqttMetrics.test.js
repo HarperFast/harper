@@ -23,6 +23,7 @@ const {
 	sampleDeliveryLatency,
 	reportDeliveryHealth,
 } = require('#src/server/mqttMetrics');
+const { DurableSubscriptionsSession } = require('#src/server/DurableSubscriptionsSession');
 const mqttPacket = require('mqtt-packet');
 const { waitFor } = require('../waitFor');
 require('#src/server/serverHelpers/serverUtilities');
@@ -87,18 +88,52 @@ describe('MQTT refusal and disconnect reasons', function () {
 		};
 		reportDeliveryHealth(metrics, [
 			{ socket: { writableNeedDrain: true }, session },
-			// still connecting: its session slot is not set
 			{ socket: { _socket: { writableNeedDrain: false } }, session: undefined },
 		]);
 		const subscriptions = metrics.find((entry) => entry.metric === 'mqtt-subscriptions');
 		const backlog = metrics.find((entry) => entry.metric === 'mqtt-backlog');
+		const peak = metrics.find((entry) => entry.metric === 'mqtt-backlog-peak');
 		assert.strictEqual(subscriptions.subscriptions, 2);
 		assert.strictEqual(backlog.unacknowledged, 3);
 		assert.strictEqual(backlog.waitingOnDrain, 1);
-		assert.ok(backlog.maxAge >= 1000, `maxAge ${backlog.maxAge}`);
+		// aggregation sums byThread rows across threads, which would overstate a maximum
+		assert.strictEqual(backlog.byThread, true);
+		assert.strictEqual(backlog.maxAge, undefined);
+		assert.strictEqual(peak.perThread, true);
+		assert.strictEqual(peak.maxUnacknowledged, 3);
+		assert.ok(peak.maxAge >= 1000, `maxAge ${peak.maxAge}`);
 		const none = [];
 		reportDeliveryHealth(none, []);
 		assert.strictEqual(none.length, 0);
+	});
+
+	it('takes the oldest commit over every outstanding delivery, not the first sent', () => {
+		const now = Date.now();
+		const totals = {
+			subscriptions: 0,
+			unacknowledged: 0,
+			maxUnacknowledged: 0,
+			queued: 0,
+			maxQueued: 0,
+			oldestCommittedAt: Infinity,
+		};
+		const session = {
+			subscriptions: [],
+			awaitingAcks: new Map([
+				[1, { timestamp: now - 200 }],
+				[2, { timestamp: now - 5_000 }],
+				// a retained-state delivery records no commit time
+				[3, { timestamp: undefined }],
+			]),
+			pendingDeliveries: () => 3,
+		};
+		DurableSubscriptionsSession.prototype.addBacklogTo.call(session, totals);
+		assert.strictEqual(totals.oldestCommittedAt, now - 5_000);
+		assert.strictEqual(totals.unacknowledged, 3);
+		session.subscriptions = [{ queue: [{ localTime: now - 8_000 }, { localTime: now - 100 }] }];
+		DurableSubscriptionsSession.prototype.addBacklogTo.call(session, totals);
+		assert.strictEqual(totals.oldestCommittedAt, now - 8_000);
+		assert.strictEqual(totals.maxQueued, 2);
 	});
 });
 
@@ -226,6 +261,9 @@ describe('MQTT lifecycle analytics over TCP', function () {
 			assert.notStrictEqual(anonymous.connack.returnCode, 0);
 			const wrongPassword = await connect('wrong', { clean: true, username: 'no-such-user', password: 'nope' });
 			assert.notStrictEqual(wrongPassword.connack.returnCode, 0);
+			// the refused connection stays open; a packet it sends next is not a second refusal
+			wrongPassword.socket.write(mqttPacket.generate({ cmd: 'disconnect' }));
+			await waitFor(() => wrongPassword.closed, 5_000);
 			anonymous.socket.destroy();
 			wrongPassword.socket.destroy();
 			await waitFor(() => anonymous.closed && wrongPassword.closed);
@@ -247,12 +285,15 @@ describe('MQTT lifecycle analytics over TCP', function () {
 		await assertCount(since, 1, 'mqtt-refused', MQTT_REASON.BAD_CREDENTIALS, 'connect');
 		await assertCount(since, 1, 'mqtt-refused', MQTT_REASON.NOT_AUTHORIZED, 'connect');
 		assert.strictEqual(counted(since, 'mqtt-disconnect', MQTT_REASON.CONNECTION_LOST, undefined), 0);
+		assert.strictEqual(counted(since, 'mqtt-refused', MQTT_REASON.PROTOCOL_ERROR, 'connect'), 0);
 	});
 
-	it('counts protocol errors before a CONNECT is accepted as refusals', async () => {
+	it('counts protocol errors before a CONNECT is accepted as refusals, once per connection', async () => {
 		const since = reports.length;
 		const early = open();
-		early.socket.write(mqttPacket.generate({ cmd: 'pingreq' }));
+		// both arrive in one read, before the first destroy takes effect
+		const pingreq = mqttPacket.generate({ cmd: 'pingreq' });
+		early.socket.write(Buffer.concat([pingreq, pingreq]));
 		const badVersion = open();
 		const packet = connectPacket('bad-version');
 		// the protocol level byte follows the fixed header, the length-prefixed "MQTT"
@@ -272,12 +313,19 @@ describe('MQTT lifecycle analytics over TCP', function () {
 		const first = await connect('taken-over', { clean: false });
 		const second = await connect('taken-over', { clean: false });
 		assert.strictEqual(second.connack.returnCode, 0);
-		await waitFor(() => clean.closed && lost.closed && first.closed);
+		const garbled = await connect('garbled');
+		const badVersion = connectPacket('garbled');
+		badVersion[2 + 2 + 4] = 9;
+		garbled.socket.write(badVersion);
+		await waitFor(() => clean.closed && lost.closed && first.closed && garbled.closed);
 		second.socket.destroy();
 		await assertCount(since, 1, 'mqtt-disconnect', MQTT_REASON.CLIENT_DISCONNECT);
 		await assertCount(since, 1, 'mqtt-disconnect', MQTT_REASON.TAKEOVER);
 		// `lost` and, at the end, `second`
 		await assertCount(since, 2, 'mqtt-disconnect', MQTT_REASON.CONNECTION_LOST);
+		// a parse failure after the CONNECT was accepted is a protocol error, whatever the parser says
+		await assertCount(since, 1, 'mqtt-disconnect', MQTT_REASON.PROTOCOL_ERROR);
+		assert.strictEqual(counted(since, 'mqtt-refused', MQTT_REASON.PROTOCOL_VERSION, 'connect'), 0);
 	});
 
 	it('counts a keepalive timeout', async () => {
@@ -343,6 +391,28 @@ describe('MQTT lifecycle analytics over TCP', function () {
 		for (let i = 0; i < 64; i++) await topicTable.publish('big', { value: filler });
 		await waitFor(() => counted(since, 'mqtt-backpressure', undefined, undefined) > 0, 10_000);
 		assert.ok(counted(since, 'mqtt-backpressure', undefined, undefined) > 0);
+		reader.socket.destroy();
+	});
+
+	it('samples the latency of real deliveries', async () => {
+		const since = reports.length;
+		const reader = await connect('latency-reader', { clean: true });
+		reader.socket.write(
+			mqttPacket.generate({ cmd: 'subscribe', messageId: 1, subscriptions: [{ topic: `${topicName}/timed`, qos: 0 }] })
+		);
+		await waitFor(() => reader.packets.some((packet) => packet.cmd === 'suback'));
+		for (let i = 0; i < 64; i++) await topicTable.publish('timed', { value: i });
+		await waitFor(() => reader.packets.filter((packet) => packet.cmd === 'publish').length >= 64);
+		// 64 deliveries pass the 1-in-31 sampler at least twice
+		await waitFor(() => counted(since, 'mqtt-delivery-latency', undefined, undefined) >= 2, 10_000);
+		const samples = reports
+			.slice(since)
+			.flat()
+			.filter((entry) => entry.metric === 'mqtt-delivery-latency');
+		assert.ok(
+			samples.every((entry) => entry.mean >= 0 && entry.mean < 5_000),
+			samples.map((entry) => entry.mean).join()
+		);
 		reader.socket.destroy();
 	});
 });

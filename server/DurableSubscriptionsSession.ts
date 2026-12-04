@@ -912,10 +912,6 @@ class SubscriptionsSession {
 		)
 			return SKIPPED;
 		if (delivery.filter && !delivery.filter(update)) return SKIPPED;
-		if (--latencyCountdown === 0) {
-			latencyCountdown = LATENCY_SAMPLE_STRIDE;
-			sampleDeliveryLatency(update);
-		}
 		let messageId;
 		let dup = false;
 		if (delivery.needsAck) {
@@ -945,7 +941,12 @@ class SubscriptionsSession {
 		// the version is forwarded so the delivery side can tell a store-sourced event (whose
 		// value is a fresh object per version) from an app-yielded one that may be a reused
 		// mutable envelope — only the former is safe to encode once and share
-		return this.listener(delivery.recordTopic, update.value, messageId, delivery, update.version, dup);
+		const sent = this.listener(delivery.recordTopic, update.value, messageId, delivery, update.version, dup);
+		if (sent !== false && --latencyCountdown === 0) {
+			latencyCountdown = LATENCY_SAMPLE_STRIDE;
+			sampleDeliveryLatency(update);
+		}
+		return sent;
 	}
 	/** Iterates a subscription the session can not pull from, with a loop of its own. */
 	async deliverMessages(delivery: Delivery) {
@@ -997,10 +998,11 @@ class SubscriptionsSession {
 		const unacknowledged = this.pendingDeliveries();
 		totals.unacknowledged += unacknowledged;
 		if (unacknowledged > totals.maxUnacknowledged) totals.maxUnacknowledged = unacknowledged;
-		// a durable session's acknowledgements carry their commit time, and are kept in the order they were sent
-		if (this.awaitingAcks?.size > 0) {
-			const sentFirst = this.awaitingAcks.values().next().value?.timestamp;
-			if (sentFirst < totals.oldestCommittedAt) totals.oldestCommittedAt = sentFirst;
+		// commits can be delivered out of order, so the oldest is not necessarily the first sent
+		if (this.awaitingAcks) {
+			for (const { timestamp } of this.awaitingAcks.values()) {
+				if (timestamp < totals.oldestCommittedAt) totals.oldestCommittedAt = timestamp;
+			}
 		}
 		let queued = 0;
 		for (const subscription of this.subscriptions) {
@@ -1895,7 +1897,8 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		const ackInfo: Acknowledgement = {
 			qos,
 			topic,
-			timestamp: update.localTime,
+			// a retained-state delivery carries its record's old commit time, which says nothing about how long it waited
+			timestamp: update.fromScan ? undefined : update.localTime,
 		};
 		if (update.acknowledge) ackInfo.acknowledge = update.acknowledge;
 		this.awaitingAcks.set(messageId, ackInfo);

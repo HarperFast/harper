@@ -40,6 +40,7 @@ import {
 	getDeferredCredentialRejection,
 	isCredentialRejection,
 	markAuthenticationRejectedInPlace,
+	type InPlaceRejectionCause,
 	ownsAuthenticationChallenge,
 } from './deferredAuthentication.ts';
 import { hdbErrors } from '../utility/errors/hdbError.ts';
@@ -140,8 +141,14 @@ function settleAuthFailure(request, error, strategy: string) {
 	return undefined;
 }
 
-function rejectAuthenticationInPlace(request, message: string, strategy: string, credentialRejected: boolean) {
-	markAuthenticationRejectedInPlace(request, 401, message);
+function rejectAuthenticationInPlace(
+	request,
+	message: string,
+	strategy: string,
+	credentialRejected: boolean,
+	cause: InPlaceRejectionCause = credentialRejected ? 'credentials' : 'internal'
+) {
+	markAuthenticationRejectedInPlace(request, 401, message, cause);
 	return credentialRejectionResponse(request, 401, message, strategy, credentialRejected);
 }
 
@@ -228,7 +235,13 @@ export async function authentication(request, nextHandler) {
 				);
 				return applyResponseHeaders(
 					request,
-					rejectAuthenticationInPlace(request, 'Certificate revoked or verification failed', 'mTLS', true),
+					rejectAuthenticationInPlace(
+						request,
+						'Certificate revoked or verification failed',
+						'mTLS',
+						true,
+						'certificate'
+					),
 					responseHeaders,
 					wasUnauthorized
 				);
