@@ -163,6 +163,45 @@ describe('Table subscription queued event limit', function () {
 			await waitFor(() => subscription.closed);
 			assert.ok(subscription.closedWith instanceof SubscriptionOverflowError);
 		});
+
+		describe('releases what a subscription held once nothing refers to it', () => {
+			const turn = () => new Promise((resolve) => setImmediate(resolve));
+			async function collected(...refs) {
+				// a WeakRef keeps its target alive until the job that read it ends
+				for (let attempt = 0; attempt < 10 && refs.some((ref) => ref.deref() !== undefined); attempt++) {
+					await turn();
+					global.gc();
+				}
+				return refs.every((ref) => ref.deref() === undefined);
+			}
+			async function queuedSubscription(T) {
+				const subscription = await T.subscribe({ isCollection: true, omitCurrent: true });
+				await waitFor(() => subscription.queueCeiling === LIMIT);
+				await T.publish('first', { value: 'first' });
+				await waitFor(() => subscription.queue?.length === 1);
+				return subscription;
+			}
+
+			it('after it overflows', async () => {
+				const T = newTable();
+				let subscription = await queuedSubscription(T);
+				const refs = [new WeakRef(subscription), new WeakRef(subscription.queue), new WeakRef(subscription.queue[0])];
+				await writeAll(LIMIT + 50, (i) => T.publish(`r${i}`, { value: i }));
+				await waitFor(() => subscription.closed);
+				assert.ok(subscription.closedWith instanceof SubscriptionOverflowError);
+				subscription = undefined;
+				assert.ok(await collected(...refs), 'the subscription, its queue or a queued event is still held');
+			});
+
+			it('after its consumer ends it', async () => {
+				const T = newTable();
+				let subscription = await queuedSubscription(T);
+				const refs = [new WeakRef(subscription), new WeakRef(subscription.queue), new WeakRef(subscription.queue[0])];
+				subscription.end();
+				subscription = undefined;
+				assert.ok(await collected(...refs), 'the subscription, its queue or a queued event is still held');
+			});
+		});
 	});
 
 	describe('at the default limit', () => {
