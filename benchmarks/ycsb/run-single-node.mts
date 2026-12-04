@@ -5,8 +5,7 @@
  * `usertable` app pre-installed, then drives the YCSB load + run phases over
  * the HTTP REST interface and writes JSON results.
  *
- * Build Harper first (npm run build; HARPER_INTEGRATION_TEST_INSTALL_SCRIPT
- * boots another build's harper.js), then run e.g.:
+ * Build Harper first (npm run build), then run e.g.:
  *   node benchmarks/ycsb/run-single-node.mts --scale=standard
  *   node benchmarks/ycsb/run-single-node.mts --scale=quick --workloads=C,A
  *   node benchmarks/ycsb/run-single-node.mts --engine=lmdb --threads=4
