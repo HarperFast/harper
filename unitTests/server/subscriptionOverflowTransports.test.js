@@ -6,7 +6,7 @@ const { Resources } = require('#src/resources/Resources');
 const { setMainIsWorker } = require('#js/server/threads/manageThreads');
 const { handleApplication } = require('#src/server/REST');
 const { Headers } = require('#src/server/serverHelpers/Headers');
-const { serialize } = require('#src/server/serverHelpers/contentTypes');
+const { serialize, contentTypes } = require('#src/server/serverHelpers/contentTypes');
 const { IterableEventQueue } = require('#src/resources/IterableEventQueue');
 const { SubscriptionOverflowError } = require('#src/utility/errors/hdbError');
 const {
@@ -174,6 +174,52 @@ describe('A subscriber that falls past subscriptions.maxQueuedEvents', function 
 			assert.strictEqual(closes.length, 1);
 			await counted('ws');
 		});
+
+		it('closes with 1013 when a resource forwarding the subscription throws its overflow', async () => {
+			let forwardingListener;
+			handleApplication({
+				resources: {
+					getMatch: () => ({
+						path: 'Forwarding',
+						relativeURL: '/',
+						Resource: {
+							connect: () =>
+								(async function* () {
+									throw new SubscriptionOverflowError();
+								})(),
+						},
+					}),
+				},
+				options: { getAll: () => ({ webSocket: {} }) },
+				routeFor: () => ({ urlPath: `/subscription-overflow-ws-${sequence++}` }),
+				server: { http: () => {}, ws: (fn) => ((forwardingListener = fn), []) },
+			});
+			const closes = [];
+			const ws = {
+				_socket: { writableNeedDrain: false, once() {}, off() {} },
+				close: (code, reason) => closes.push({ code, reason }),
+				send: () => {},
+				on: () => {},
+			};
+			const headers = {};
+			await forwardingListener(
+				ws,
+				{
+					method: 'GET',
+					url: '/Forwarding/',
+					pathname: '/Forwarding/',
+					ip: '127.0.0.1',
+					isWebSocket: true,
+					user: admin,
+					headers: { asObject: headers, get: (name) => headers[name.toLowerCase()] },
+				},
+				Promise.resolve(undefined)
+			);
+			assert.deepStrictEqual(
+				closes.map(({ code }) => code),
+				[1013]
+			);
+		});
 	});
 
 	describe('returned in a format without an error frame', () => {
@@ -197,6 +243,51 @@ describe('A subscriber that falls past subscriptions.maxQueuedEvents', function 
 				assert.ok((await failed) instanceof SubscriptionOverflowError);
 			});
 		}
+
+		it('fails a registered encoder that returns a plain async iterable', async () => {
+			contentTypes.set('application/x-test-rows', {
+				serializeStream: (data) =>
+					(async function* () {
+						for await (const row of data) yield JSON.stringify(row);
+					})(),
+			});
+			try {
+				const queue = new IterableEventQueue();
+				queue.limitQueued(2);
+				const stream = respond(queue, 'application/x-test-rows');
+				const failed = new Promise((resolve) => stream.once('error', resolve));
+				for (const value of [1, 2, 3]) queue.send({ value });
+				assert.ok((await failed) instanceof SubscriptionOverflowError);
+			} finally {
+				contentTypes.delete('application/x-test-rows');
+			}
+		});
+
+		it('fails the response even when an earlier close listener throws', async () => {
+			const queue = new IterableEventQueue();
+			queue.limitQueued(2);
+			queue.once('close', () => {
+				throw new Error('an application listener');
+			});
+			const stream = respond(queue, 'application/json');
+			const failed = new Promise((resolve) => stream.once('error', resolve));
+			queue.send({ value: 1 });
+			queue.send({ value: 2 });
+			assert.throws(() => queue.send({ value: 3 }), /an application listener/);
+			assert.ok((await failed) instanceof SubscriptionOverflowError);
+		});
+
+		it('counts an overflow over NDJSON and over another HTTP format', async () => {
+			for (const accept of ['application/x-ndjson', 'application/json']) {
+				const queue = new IterableEventQueue();
+				queue.limitQueued(2);
+				const stream = respond(queue, accept);
+				stream.on('error', () => {});
+				for (const value of [1, 2, 3]) queue.send({ value });
+			}
+			await counted('ndjson');
+			await counted('http');
+		});
 
 		it('fails a response that is not yet attached when the subscription overflows', async () => {
 			const queue = new IterableEventQueue();
