@@ -34,6 +34,12 @@ export async function requestLeader(
 		rejectUnauthorized: transport.rejectUnauthorized,
 		timeoutMs: deadlineMs,
 	});
-	// The replication socket answers an array as `{ results }`, so it can carry the request id; HTTP sends the array.
-	return Array.isArray(answer?.results) ? answer.results : answer;
+	// The replication socket carries the request id, wrapping an array as `{ results }` and adding `requestId` to an
+	// object; HTTP sends neither. A clone copies unknown config roots, so a stray `requestId` would become one.
+	if (Array.isArray(answer?.results)) return answer.results;
+	if (answer && typeof answer === 'object' && Object.hasOwn(answer, 'requestId')) {
+		const { requestId: _requestId, ...result } = answer;
+		return result;
+	}
+	return answer;
 }
