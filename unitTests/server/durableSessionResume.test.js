@@ -3253,6 +3253,52 @@ describe('MQTT durable collection topics on retained delivery', function () {
 		second.session.disconnect(true);
 	});
 
+	it('resumes without a gap a durable session whose retained-record replay overflowed', async function () {
+		if (!isRocksDB) this.skip();
+		const previousLimit = env.get(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS);
+		env.setProperty(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS, 1000);
+		try {
+			const { T, name } = topicTable();
+			const topic = `${name}/#`;
+			for (let i = 0; i < 300; i++) await T.put(`seed${i}`, { value: `seed${i}` });
+			const clientId = `overflow-replay-${name}`;
+			const { session, closed } = await connect(clientId);
+			let unstall;
+			const stalled = new Promise((resolve) => (unstall = resolve));
+			session.setListener((_topic, _message, messageId) => {
+				session.acknowledge(messageId);
+				return stalled;
+			});
+			await session.addSubscription({ topic, qos: 1, rh: 0 }, true);
+			const { subscription } = session.topics.get(topic);
+			await waitFor(() => subscription.drainWaiters > 0);
+			assert.ok(subscription.state.pendingRealTimeQueue, 'the retained records are still being replayed');
+			const flood = Array.from({ length: 1050 }, (_, i) => `flood${i}`);
+			await transaction({}, async (context) => {
+				for (const id of flood) await T.put(id, { value: id }, context);
+			});
+			await waitFor(() => closed.length > 0, { message: 'the session was not closed when its replay overflowed' });
+			assert.ok(closed[0] instanceof SubscriptionOverflowError, `closed with ${closed[0]}`);
+			session.disconnect(false);
+			await session.writes;
+			unstall();
+			const second = await connect(clientId);
+			second.session.setListener((topic, message, messageId) => {
+				second.received.push({ topic, message, messageId });
+				second.session.acknowledge(messageId);
+				return true;
+			});
+			await second.session.resume();
+			await waitFor(() => flood.every((id) => values(second.received).includes(id)), {
+				timeout: 15_000,
+				message: () => `resumed with ${second.received.length} messages`,
+			});
+			second.session.disconnect(true);
+		} finally {
+			env.setProperty(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS, previousLimit);
+		}
+	});
+
 	for (const [scenario, lateBeforeSubscribing] of [
 		['queued behind a delivery', false],
 		['that took its key before the topic was subscribed, while the position is unbound', true],
