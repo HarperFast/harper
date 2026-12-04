@@ -12,6 +12,7 @@ const { setupTestDBPath } = require('../testUtils');
 const Resources = require('#src/resources/Resources');
 const { Resource } = require('#src/resources/Resource');
 const { handleApplication } = require('#src/server/mqtt');
+const { SessionEndedError } = require('#src/server/DurableSubscriptionsSession');
 const { AccessViolation } = require('#src/utility/errors/hdbError');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { waitFor } = require('../waitFor');
@@ -117,7 +118,13 @@ describe('MQTT publishes from one connection to one topic (harper#4614)', functi
 	this.timeout(30_000);
 	let open;
 	let unhandled;
-	const onUnhandled = (error) => unhandled.push(error);
+	// the listener sees every rejection on the mocha thread, so keep only those a publish here can leave
+	const fromPublish = (error) =>
+		error instanceof AccessViolation ||
+		error instanceof SessionEndedError ||
+		error?.message === 'commit failed' ||
+		/DurableSubscriptionsSession|server[\\/]mqtt/.test(error?.stack ?? '');
+	const onUnhandled = (error) => fromPublish(error) && unhandled.push(error);
 	before(() => {
 		setupTestDBPath();
 		setMainIsWorker(true);
