@@ -5,7 +5,7 @@
  * Sibling to QA-176 (which confirmed the EXPLICIT-WRITE force-commit path keeps the secondary
  * index consistent). The TTL expiration/eviction DELETE is a DIFFERENT code path
  * (resources/Table.ts scheduleCleanup() -> TableResource.evict(), plus
- * the @expiresAt backfill), but it ALSO must keep the base store and a secondary @indexed
+ * its @expiresAt field copy), but it ALSO must keep the base store and a secondary @indexed
  * index consistent. Each evict() opens its OWN DatabaseTransaction, getReadTxn() (registering it
  * with the long-transaction monitor), removes the @indexed entry (updateIndices(id, rec, null))
  * AND the base row (removeEntry()), then commits. The cleanup sweep runs on the last worker
