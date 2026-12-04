@@ -6723,7 +6723,6 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 			const onIndexingThrew = (property, error) => {
 				hadIndexingErrors = true;
 				if (attributeErrorReported[property]) return;
-				// just report an indexing error once per attribute so we don't spam the logs.
 				// A store closed by worker shutdown surfaces here as "Database not open"; that is
 				// a benign interruption (the next generation re-runs the backfill), so don't log
 				// it as an error — the outer catch returns quietly once the iterator also throws.
@@ -6779,6 +6778,8 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					entries: 0,
 					// where the next chunk seeks from; undefined when the last row read has no key that finds it
 					seekKey: undefined as any,
+					// set when that is also the key the row decodes to, the only form a checkpoint holds
+					checkpointKey: undefined as any,
 					exhausted: true,
 					// reported only if the chunk commits
 					errors: [] as any[],
@@ -6838,12 +6839,14 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					) {
 						chunk.seekKey = seekKeyOf(key, record, version, transaction);
 						if (chunk.seekKey !== undefined) {
+							if (chunk.seekKey === key || compareKeys(chunk.seekKey, key) === 0) chunk.checkpointKey = key;
 							chunk.exhausted = false;
 							break;
 						}
 					}
 				}
-				if (chunk.exhausted && chunk.rows > 0 && findsRow(lastKey, lastVersion, transaction)) chunk.seekKey = lastKey;
+				if (chunk.exhausted && chunk.rows > 0 && findsRow(lastKey, lastVersion, transaction))
+					chunk.seekKey = chunk.checkpointKey = lastKey;
 				return chunk;
 			};
 			// A chunk's rows are read and their plain-index entries written in one transaction, so that no entry
@@ -6885,7 +6888,9 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 				let from = start;
 				let exclusiveStart = false;
 				let chunkLimit = INDEXING_YIELD_INTERVAL;
-				const stopInterrupted = async (covered) => {
+				// the last key a checkpoint may name: every row up to it is indexed
+				let covered;
+				const stopInterrupted = async () => {
 					await drainMutations();
 					await checkpointing;
 					if (covered !== undefined) await persistCheckpoint(covered);
@@ -6901,7 +6906,7 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 						chunkLimit = Math.max(chunkLimit >> 1, 1);
 						await yieldEventTurn();
 						if (ownsNoRow()) return;
-						if (restartSignalled()) return stopInterrupted(exclusiveStart ? from : undefined);
+						if (restartSignalled()) return stopInterrupted();
 						continue;
 					}
 					if (chunk.resolverArrived) {
@@ -6924,7 +6929,7 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 						}
 					}
 					// a chunk whose custom indexes were not all fed is covered again by the build that resumes
-					const covered = fedEveryKey && chunk.seekKey !== undefined ? chunk.seekKey : from;
+					if (fedEveryKey && chunk.checkpointKey !== undefined) covered = chunk.checkpointKey;
 					// a chunk that could not end on its last key runs past the interval
 					const atInterval =
 						Math.floor((indexed + chunk.rows) / INDEXING_YIELD_INTERVAL) >
@@ -6937,14 +6942,14 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					if (restartSignalled()) {
 						interrupted = true;
 					}
-					if (interrupted) return stopInterrupted(covered);
+					if (interrupted) return stopInterrupted();
 					if (chunk.exhausted) break;
 					if (atInterval && indexed >= nextCheckpointRecord && performance.now() >= nextCheckpointAt) {
 						nextCheckpointAt = performance.now() + indexingCheckpointPeriodMs;
 						nextCheckpointRecord = indexed + indexingCheckpointMinRecords;
 						await checkpointing;
 						if (lostRows.size === attributesLength) return;
-						checkpointing = persistCheckpoint(from);
+						if (covered !== undefined) checkpointing = persistCheckpoint(covered);
 					}
 					while (pendingMutations.size > MAX_OUTSTANDING_INDEXING) await nextSettlement();
 					if (atInterval || chunk.fedCustomIndexes || pendingMutations.size > MIN_OUTSTANDING_INDEXING)
