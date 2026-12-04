@@ -5,7 +5,8 @@
  * no URL leaves this module except as `redactUrl`.
  */
 import { createHash } from 'node:crypto';
-import { lookup as dnsLookup } from 'node:dns/promises';
+// the module object, not a bound name, so a test's patched `lookup` is seen in every load mode
+import dnsPromises from 'node:dns/promises';
 import type { IncomingHttpHeaders, IncomingMessage } from 'node:http';
 import { Agent, request as httpsRequest } from 'node:https';
 import { BlockList, isIP } from 'node:net';
@@ -259,7 +260,10 @@ async function admittedAddress(
 	if (mapped) addresses = [{ address: mapped[1], family: isIP(mapped[1]) }];
 	else {
 		try {
-			addresses = await abortable(dnsLookup(hostname, { all: true, order: 'ipv4first' }), options.scope.signal);
+			addresses = await abortable(
+				dnsPromises.lookup(hostname, { all: true, order: 'ipv4first' }),
+				options.scope.signal
+			);
 		} catch (error) {
 			if (options.scope.signal.aborted) throw options.scope.signal.reason;
 			throw new HttpsGetError(transportCodeOf(error));

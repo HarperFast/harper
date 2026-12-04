@@ -53,6 +53,8 @@ describe('startup dependencies', function () {
 	});
 
 	it('would report a pull module loaded eagerly', function () {
+		// .ts sources load as ES modules, which require.cache does not list: the detection is compiled-only
+		if (require.resolve('#src/dataLayer/restorePull').endsWith('.ts')) this.skip();
 		const loaded = loadedAtStartup('#src/dataLayer/restorePull');
 		for (const name of [
 			'harper:dataLayer/restorePull',
