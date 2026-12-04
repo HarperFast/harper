@@ -723,7 +723,8 @@ class SubscriptionsSession {
 			};
 		const subscription = await transaction(context, async () => {
 			const subscription = await resource.subscribe(request, context);
-			context[RESOLVED_SUBSCRIBER] = undefined;
+			// only where it was set: a new key on the context, which the subscription keeps, costs every subscription
+			if (idPattern !== undefined) context[RESOLVED_SUBSCRIBER] = undefined;
 			if (!subscription) {
 				return; // if no subscription, nothing to return
 			}
