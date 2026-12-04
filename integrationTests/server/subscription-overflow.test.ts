@@ -74,7 +74,7 @@ suite(
 			ok(response.ok, `POST /Flood answered ${response.status}`);
 		}
 
-		/** An SSE subscriber to Feed; `paused` stops reading its socket while the test lets it. */
+		/** An SSE subscriber to Feed. */
 		function sse() {
 			const url = new URL(`${restBase}/Feed/`);
 			const lib = url.protocol === 'https:' ? https : http;
