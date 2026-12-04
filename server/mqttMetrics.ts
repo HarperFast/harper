@@ -142,8 +142,6 @@ export interface BacklogTotals {
 	maxUnacknowledged: number;
 	queued: number;
 	maxQueued: number;
-	/** The transaction timestamp of the oldest message a session holds unacknowledged or not yet sent. */
-	oldestCommittedAt: number;
 }
 
 interface ReportedConnection {
@@ -168,7 +166,6 @@ export function reportDeliveryHealth(metrics: any[], connections: Iterable<Repor
 		maxUnacknowledged: 0,
 		queued: 0,
 		maxQueued: 0,
-		oldestCommittedAt: Infinity,
 	};
 	let connected = 0;
 	let waitingOnDrain = 0;
@@ -181,7 +178,6 @@ export function reportDeliveryHealth(metrics: any[], connections: Iterable<Repor
 			maxUnacknowledged: 0,
 			queued: 0,
 			maxQueued: 0,
-			oldestCommittedAt: Infinity,
 		};
 		try {
 			session.addBacklogTo(own);
@@ -197,7 +193,6 @@ export function reportDeliveryHealth(metrics: any[], connections: Iterable<Repor
 		totals.queued += own.queued;
 		if (own.maxUnacknowledged > totals.maxUnacknowledged) totals.maxUnacknowledged = own.maxUnacknowledged;
 		if (own.maxQueued > totals.maxQueued) totals.maxQueued = own.maxQueued;
-		if (own.oldestCommittedAt < totals.oldestCommittedAt) totals.oldestCommittedAt = own.oldestCommittedAt;
 	}
 	if (failure) mqttLog.debug?.('Could not read the backlog of an MQTT session', failure);
 	if (connected === 0) {
@@ -221,7 +216,6 @@ export function reportDeliveryHealth(metrics: any[], connections: Iterable<Repor
 		metric: 'mqtt-backlog-peak',
 		maxUnacknowledged: totals.maxUnacknowledged,
 		maxQueued: totals.maxQueued,
-		maxAge: totals.oldestCommittedAt === Infinity ? 0 : Math.max(0, Date.now() - totals.oldestCommittedAt),
 		perThread: true,
 	});
 }

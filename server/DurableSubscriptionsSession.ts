@@ -357,7 +357,6 @@ const DELIVERIES_PER_TURN = 1000;
 const QOS_2_DELIVERY_WEIGHT = Math.ceil(DELIVERIES_PER_TURN / 16);
 let latencyCountdown = LATENCY_SAMPLE_STRIDE;
 let latencyWraps = 0;
-const BACKLOG_AGE_SCAN_LIMIT = 64;
 let deliveriesSinceYield = 0;
 let budgetResetScheduled = false;
 /** Counts a delivery at `qos` against this turn's budget: true once it is spent. */
@@ -997,20 +996,8 @@ class SubscriptionsSession {
 		if (unacknowledged > totals.maxUnacknowledged) totals.maxUnacknowledged = unacknowledged;
 		let queued = 0;
 		for (const subscription of this.subscriptions) {
-			const queue = subscription.queue;
-			if (!(queue?.length > 0)) continue;
-			queued += queue.length;
-			// a queue has no size limit, and this runs on the thread that is behind; commits arrive in order to within
-			// milliseconds, so the oldest is among the first few timed entries
-			const scanned = Math.min(queue.length, BACKLOG_AGE_SCAN_LIMIT * 4);
-			let timed = 0;
-			for (let i = 0; i < scanned && timed < BACKLOG_AGE_SCAN_LIMIT; i++) {
-				const event = queue[i];
-				const committedAt = event?.localTime;
-				if (event?.fromScan || !(Number.isFinite(committedAt) && committedAt > 0)) continue;
-				timed++;
-				if (committedAt < totals.oldestCommittedAt) totals.oldestCommittedAt = committedAt;
-			}
+			const length = subscription.queue?.length;
+			if (length > 0) queued += length;
 		}
 		totals.queued += queued;
 		if (queued > totals.maxQueued) totals.maxQueued = queued;
@@ -1893,26 +1880,12 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		}
 		state.receivedThrough = through;
 	}
-	addBacklogTo(totals: BacklogTotals) {
-		super.addBacklogTo(totals);
-		// commits can be delivered out of order, so the oldest is not necessarily the first sent
-		if (this.awaitingAcks) {
-			// the map is in send order, so the oldest commits are near its start
-			let scanned = 0;
-			for (const { timestamp } of this.awaitingAcks.values()) {
-				if (++scanned > BACKLOG_AGE_SCAN_LIMIT) break;
-				if (Number.isFinite(timestamp) && timestamp > 0 && timestamp < totals.oldestCommittedAt)
-					totals.oldestCommittedAt = timestamp;
-			}
-		}
-	}
 	needsAcknowledge(update, qos: number, messageId = this.newMessageId(), topic = update.topic) {
 		if (!this.awaitingAcks) this.awaitingAcks = new Map();
 		const ackInfo: Acknowledgement = {
 			qos,
 			topic,
-			// a retained-state delivery carries its record's old commit time, which says nothing about how long it waited
-			timestamp: update.fromScan ? undefined : update.localTime,
+			timestamp: update.localTime,
 		};
 		if (update.acknowledge) ackInfo.acknowledge = update.acknowledge;
 		this.awaitingAcks.set(messageId, ackInfo);
