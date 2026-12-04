@@ -14853,6 +14853,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		retire(reason?: string) {
 			retireInstance(undefined, reason);
 		},
+		blobGapStateForTest() {
+			return { hasBlobGap, outstandingBlobs: outstandingBlobsToFinish.length };
+		},
 		getRecord(request) {
 			// send a request for a specific record
 			const requestId = nextId++;

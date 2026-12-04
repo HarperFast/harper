@@ -8,6 +8,7 @@ import {
 	createBlob,
 	deleteBlob,
 	findBlobsInObject,
+	getBlobHoldStateForTesting,
 	getFileId,
 	getFilePathForBlob,
 	isBlobComplete,
@@ -328,5 +329,65 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 		}
 		assert.ok(existsSync(path), 'the reclamation queued before the repair removed the repaired file');
 		assert.equal(await isBlobComplete(target), true);
+	});
+
+	it("holds a live delivery that joins a sweep's in-place write until it settles, without a gap", async () => {
+		const { answer, chunks } = await servedAnswer();
+		const target = await storedBlob();
+		unlinkSync(getFilePathForBlob(target));
+		const sweep = session.getRecord({
+			table: Images,
+			id: 'img',
+			blobRepairOnly: true,
+			repairTargets: [target],
+			repairVersion: answer.version,
+			repairOrigin: answer.originNode,
+		});
+		reply(answer, []);
+		const live = session.getRecord({ table: Images, id: 'img', blobRepairOnly: true });
+		reply(answer, []);
+		await live;
+		assert.deepEqual(
+			session.blobGapStateForTest(),
+			{ hasBlobGap: false, outstandingBlobs: 1 },
+			'the live delivery was not held behind the sweep write'
+		);
+		for (const chunk of chunks) socket.emit('message', encode(chunk));
+		await (
+			await sweep
+		).blobsSettled;
+		await until(() => session.blobGapStateForTest().outstandingBlobs === 0, 'the held delivery to drain');
+		assert.equal(session.blobGapStateForTest().hasBlobGap, false);
+		assert.equal(await isBlobComplete(target), true);
+	});
+
+	it("keeps a file a live fetch adopted from a sweep's fresh save out of the sweep's cleanup", async () => {
+		const { answer, chunks } = await servedAnswer();
+		const target = await storedBlob();
+		let adopted;
+		await withCapturedCleanup(async () => {
+			const sweep = session.getRecord({
+				table: Images,
+				id: 'img',
+				blobRepairOnly: true,
+				repairTargets: [target],
+				repairVersion: answer.version,
+				repairOrigin: 'some-other-origin',
+			});
+			reply(answer, []);
+			const live = session.getRecord({ table: Images, id: 'img', blobRepairOnly: true });
+			reply(answer, []);
+			findBlobsInObject((await live).value, (found) => (adopted = found));
+			for (const chunk of chunks) socket.emit('message', encode(chunk));
+			await (
+				await sweep
+			).blobsSettled;
+		});
+		const path = getFilePathForBlob(adopted);
+		assert.notEqual(path, getFilePathForBlob(target), 'the sweep wrote the stored file instead of saving fresh');
+		const queued = getBlobHoldStateForTesting(Images.primaryStore.rootStore, getFileId(adopted)).pendingReclamation;
+		assert.equal(queued, false, "the sweep's cleanup queued a file a live fetch adopted for deletion");
+		assert.ok(existsSync(path), "the sweep's cleanup removed a file a live fetch adopted");
+		assert.equal(await isBlobComplete(adopted), true);
 	});
 });
