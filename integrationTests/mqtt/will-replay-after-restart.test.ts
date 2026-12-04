@@ -236,14 +236,16 @@ suite('MQTT will replay after a crash (harper#3034, harper#4427)', { skip: skipS
 				};
 				const result = await sendOperation(ctx.harper, { operation: 'restart_service', service: 'http' });
 				ok(!result.error, String(result.error));
-				for (let probe = 0; !firstClosed; probe++) {
+				let probes = 0;
+				for (; !firstClosed; probes++) {
 					try {
-						await (await connect({ clientId: `${id}-probe-${probe}` })).endAsync();
+						await (await connect({ clientId: `${id}-probe-${probes}` })).endAsync();
 					} catch (error) {
 						if (!retryable(error)) throw error;
 					}
 					await sleep(10);
 				}
+				ok(probes > 0, 'connections were attempted while the old worker drained');
 				await closed;
 				ok(Date.now() - since >= 2000, 'the old socket stayed open for the will delay');
 				let next: MqttClient;

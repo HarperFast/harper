@@ -178,6 +178,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 		mqttListeners.push(
 			server.socket(
 				async (socket) => {
+					if (draining) return socket.end();
 					let user;
 					const admission: { provenance?: UserProvenance } = {};
 					emitEvent('connection', socket);
@@ -264,6 +265,8 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				{ port, securePort, mtls, usageType: 'mqtt' }
 			)
 		);
+		// a process stop can reach this worker before its components finish loading
+		if (draining) mqttListeners.at(-1)?.[STOP_ACCEPTING]?.();
 	}
 }
 const SERVER_SHUTTING_DOWN = 0x8b; // MQTT v5 DISCONNECT reason code
@@ -329,6 +332,13 @@ const connecting = new Map<string, Promise<void>>();
  */
 const clientSessions = new Map<string, DurableSubscriptionsSession | Set<DurableSubscriptionsSession>>();
 let takeoverTimeout = 10_000;
+
+/** A worker drains once and exits; a test process runs several drains. */
+export function resetShutdownDrainForTests() {
+	draining = false;
+	preparingWills = undefined;
+	closingClients = undefined;
+}
 
 export function setTakeoverTimeoutForTests(milliseconds: number): number {
 	const previous = takeoverTimeout;
@@ -581,6 +591,20 @@ function emitMqttEvent(mqttSettings, type: string, ...args: any[]) {
 		mqttLog.warn?.(`Error emitting MQTT event '${type}':`, error);
 	}
 }
+/** A CONNECT on a connection accepted just before this worker's drain began. */
+function refuseDrainingConnect(connection: MqttConnection, protocolVersion: number, disconnected: boolean) {
+	liveConnections.delete(connection);
+	const { socket } = connection;
+	if (disconnected || socket.writableEnded || socket.destroyed) return;
+	connection.mqttOptions.protocolVersion = protocolVersion;
+	try {
+		connection.send(generate({ cmd: 'connack', ...CONNACK_REFUSALS.unavailable } as any, connection.mqttOptions));
+	} catch (error) {
+		mqttLog.debug?.('Could not refuse an MQTT CONNECT during shutdown', error);
+	} finally {
+		closeSocket(socket);
+	}
+}
 function closeSocket(socket) {
 	return socket.close ? socket.close() : socket.end();
 }
@@ -647,19 +671,6 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 			}
 		} catch (sendError) {
 			mqttLog.warn?.('Could not send DISCONNECT before closing the connection', sendError);
-		} finally {
-			closeSocket(socket);
-		}
-	}
-	// a connection admitted just before the drain began, whose CONNECT the drain will not admit
-	function refuseDrainingConnect(protocolVersion: number) {
-		liveConnections.delete(connection);
-		if (disconnected) return;
-		mqttOptions.protocolVersion = protocolVersion;
-		try {
-			send(generate({ cmd: 'connack', ...CONNACK_REFUSALS.unavailable } as any, mqttOptions));
-		} catch (error) {
-			mqttLog.debug?.('Could not refuse an MQTT CONNECT during shutdown', error);
 		} finally {
 			closeSocket(socket);
 		}
@@ -868,7 +879,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 			return;
 		}
 		if (draining) {
-			if (command === 'connect') return refuseDrainingConnect(packet.protocolVersion);
+			if (command === 'connect') return refuseDrainingConnect(connection, packet.protocolVersion, disconnected);
 			if (connection.drainingWill && command === 'publish') return;
 		}
 		const topic = (packet as any).topic;
@@ -998,7 +1009,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 								const rejected = session;
 								session = undefined;
 								rejected?.disconnect(true);
-								return refuseDrainingConnect(packet.protocolVersion);
+								return refuseDrainingConnect(connection, packet.protocolVersion, disconnected);
 							}
 							if (!session) return;
 							connection.session = session;

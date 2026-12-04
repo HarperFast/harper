@@ -1,7 +1,5 @@
 'use strict';
 
-// A worker's shutdown drains run before closeServers(), so MQTT's drain stops its own listeners (server/threads/DESIGN.md).
-
 const testUtils = require('../testUtils.js');
 testUtils.preTestPrep();
 
@@ -14,6 +12,7 @@ const env = require('#src/utility/environment/environmentManager');
 const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 const { server, STOP_ACCEPTING } = require('#src/server/Server');
 require('#src/server/threads/threadServer'); // side effect: server.socket
+const mqtt = require('#src/server/mqtt');
 const { SERVERS, portServer } = require('#src/server/serverRegistry');
 const { waitFor } = require('../waitFor');
 
@@ -103,7 +102,7 @@ describe('a draining worker stops accepting MQTT connections', () => {
 		open.write('still here');
 		assert.strictEqual(String(await received), 'still here');
 
-		// closeServers() closes it again, and waits on that callback for the connections still open
+		// closeServers() closes it again
 		let closed = false;
 		SERVERS[port].close(() => (closed = true));
 		await new Promise((resolve) => setTimeout(resolve, 50));
@@ -112,21 +111,12 @@ describe('a draining worker stops accepting MQTT connections', () => {
 		assert.ok(await waitFor(() => closed), 'and settles once it ends');
 	});
 
-	// a module instance of its own for each drain: a drain is permanent for the instance that runs it
+	afterEach(() => mqtt.resetShutdownDrainForTests());
+
 	function drainableMqtt() {
-		const modulePath = require.resolve('#src/server/mqtt');
-		const original = require.cache[modulePath];
-		delete require.cache[modulePath];
-		let mqtt;
-		try {
-			mqtt = require('#src/server/mqtt');
-		} finally {
-			if (original) require.cache[modulePath] = original;
-			else delete require.cache[modulePath];
-		}
 		const port = nextPort++;
 		let webSocketListener;
-		// settings already present, so the instance registers no process-wide shutdown drain
+		// settings already present, so no process-wide shutdown drain is registered
 		mqtt.handleApplication({
 			options: { getAll: () => ({ network: { port }, webSocket: {} }) },
 			server: {
@@ -135,11 +125,11 @@ describe('a draining worker stops accepting MQTT connections', () => {
 				mqtt: { requireAuthentication: false, sessions: new Set(), events: new EventEmitter() },
 			},
 		});
-		return { mqtt, port, webSocketListener };
+		return { port, webSocketListener };
 	}
 
 	it('the MQTT shutdown drain refuses a TCP connection that arrives after it starts', async () => {
-		const { mqtt, port } = drainableMqtt();
+		const { port } = drainableMqtt();
 		const mqttPort = await listenOnLoopback(SERVERS[port]);
 		const held = await connectOutcome(mqttPort);
 		clients.push(held.socket);
@@ -155,14 +145,17 @@ describe('a draining worker stops accepting MQTT connections', () => {
 	});
 
 	it('a CONNECT on a connection accepted before the drain is refused as server unavailable', async () => {
-		const { mqtt, port } = drainableMqtt();
+		const { port } = drainableMqtt();
 		const mqttPort = await listenOnLoopback(SERVERS[port]);
+		let accepted = 0;
+		SERVERS[port].on('connection', () => accepted++);
 		const held = [];
 		for (const protocolVersion of [5, 4]) {
 			const { socket } = await connectOutcome(mqttPort);
 			clients.push(socket);
 			held.push({ protocolVersion, socket });
 		}
+		assert.ok(await waitFor(() => accepted === 2));
 		const close = await mqtt.prepareWills(Date.now() + 1000);
 		try {
 			for (const { protocolVersion, socket } of held) {
@@ -173,7 +166,7 @@ describe('a draining worker stops accepting MQTT connections', () => {
 				});
 				const ended = endedWithin(socket, 1000);
 				socket.write(generate({ cmd: 'connect', protocolVersion, clientId: `held-${protocolVersion}` }));
-				const packet = await connack;
+				const packet = await Promise.race([connack, ended.then(() => ({ cmd: 'closed with no reply' }))]);
 				assert.strictEqual(packet.cmd, 'connack');
 				if (protocolVersion === 5) assert.strictEqual(packet.reasonCode, 0x88);
 				else assert.strictEqual(packet.returnCode, 3);
@@ -185,7 +178,7 @@ describe('a draining worker stops accepting MQTT connections', () => {
 	});
 
 	it('a drain with no MQTT connection also stops accepting', async () => {
-		const { mqtt, port } = drainableMqtt();
+		const { port } = drainableMqtt();
 		const mqttPort = await listenOnLoopback(SERVERS[port]);
 		await mqtt.disconnectClientsForShutdown(Date.now() + 1000);
 		const during = await connectOutcome(mqttPort);
@@ -194,7 +187,7 @@ describe('a draining worker stops accepting MQTT connections', () => {
 	});
 
 	it('a draining worker closes an MQTT WebSocket with 1001, since the HTTP listener stays open', async () => {
-		const { mqtt, webSocketListener } = drainableMqtt();
+		const { webSocketListener } = drainableMqtt();
 		await mqtt.disconnectClientsForShutdown(Date.now() + 1000);
 		const closes = [];
 		const ws = {
