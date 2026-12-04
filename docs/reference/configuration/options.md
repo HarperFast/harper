@@ -438,7 +438,7 @@ See [Full-text analytics](../analytics/overview.md#full-text-analytics) for fiel
 
 <VersionBadge version="v5.4.0" />
 
-Health checks that report disk, memory and CPU use as the `system.disk`, `system.memory` and `system.cpu` statuses in [`get_status`](../operations-api/operations.md#component-status). They run on the main thread once the shared HTTP listeners are up, which can be before an isolated application finishes loading. Health checks are on by default; add only the settings you want to change:
+Health checks that report disk, memory and CPU use as the `system.disk`, `system.memory` and `system.cpu` statuses in [`get_status`](../operations-api/operations.md#component-status). They run on the main thread once the shared HTTP listeners and the shared worker threads are ready, which can be before an isolated application finishes loading. Health checks are on by default; add only the settings you want to change:
 
 ```yaml
 status:
@@ -457,13 +457,13 @@ status:
 
 Each threshold must be from `0` to `100`, and `warning` must not be above `error`, counting the default for a side you leave out. A value that breaks either rule is a configuration error, and Harper does not start. Changes take effect on restart.
 
-Each check measures against the limit the instance actually runs under. Its `warning` or `error` message names which one, such as `Disk (quota) at 84.2% utilization`:
+Each check measures against the tightest limit it can detect. Its `warning` or `error` message names which one, such as `Disk (quota) at 84.2% utilization`:
 
 | Check    | Measures                                                                                                                                                                                                                                                                                                             |
 | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `disk`   | Space used where the storage path is, against the storage quota when a current one is reported (`quota`), otherwise against the filesystem (`filesystem`)                                                                                                                                                            |
+| `disk`   | Space used where the storage path is, against the storage quota when a current one is reported for that path (`quota`), otherwise against the filesystem (`filesystem`)                                                                                                                                              |
 | `memory` | With a memory limit below the host's memory, the cgroup v2 working set (usage less inactive file cache) against that limit (`cgroup working set`). If that accounting cannot be read, Harper's own resident memory against the limit (`process RSS`). With no limit, used memory against the host's total (`Memory`) |
-| `cpu`    | In a cgroup v2 with a CPU quota or CPU set, use against that limit. Otherwise, including under cgroup v1, host CPU use (`CPU (host)`)                                                                                                                                                                                |
+| `cpu`    | In a cgroup v2 with a CPU quota or CPU set, use against that limit. Otherwise, including under cgroup v1 or when the cgroup's CPU files cannot be read, host CPU use (`CPU (host)`)                                                                                                                                  |
 
 A status returns to `healthy` at the next check below the warning threshold. A check that cannot read its value, or does not finish within the interval (at most 30 seconds), sets its status to `warning` with the message `Health check unavailable` or `Health check timed out`.
 
