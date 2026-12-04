@@ -1061,7 +1061,10 @@ const isSubscriptionOverflow = (value: any) => value instanceof SubscriptionOver
 function failOnOverflow(queue: IterableEventQueue, stream: any) {
 	if (typeof stream?.destroy !== 'function') return;
 	const onClose = () => {
-		if (queue.closedWith instanceof SubscriptionOverflowError) stream.destroy(queue.closedWith);
+		if (!(queue.closedWith instanceof SubscriptionOverflowError)) return;
+		// the response may not be attached yet; it fails one it is handed already destroyed with what it was destroyed with
+		if (stream.listenerCount?.('error') === 0) stream.once('error', () => {});
+		stream.destroy(queue.closedWith);
 	};
 	if (queue.closed) onClose();
 	else queue.once('close', onClose);

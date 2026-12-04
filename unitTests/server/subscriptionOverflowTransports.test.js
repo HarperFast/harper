@@ -198,6 +198,16 @@ describe('A subscriber that falls past subscriptions.maxQueuedEvents', function 
 			});
 		}
 
+		it('fails a response that is not yet attached when the subscription overflows', async () => {
+			const queue = new IterableEventQueue();
+			queue.limitQueued(2);
+			const stream = respond(queue, 'application/json');
+			for (const value of [1, 2, 3]) queue.send({ value });
+			await new Promise((resolve) => setImmediate(resolve));
+			assert.ok(stream.destroyed);
+			assert.ok(stream.errored instanceof SubscriptionOverflowError);
+		});
+
 		it('fails a response that is read after the overflow rather than completing it', async () => {
 			const queue = new IterableEventQueue();
 			queue.limitQueued(2);

@@ -13573,12 +13573,13 @@ export function makeTable(options): TableResourceClass {
 			if (state.pendingRealTimeQueue) {
 				event[QUEUED_ORIGIN] = auditRecord.nodeId ?? 0;
 				state.pendingRealTimeQueue.push(event);
-				// credited with the replay events the reader took since the last, so the array grows past the limit only by
-				// what the reader has already taken
-				const taken = state.replaySent - (this.queue?.length ?? 0);
+				// credited with the replay events the reader took since the last. A reader holding nothing it was sent is not
+				// behind: the replay has nothing for it yet (a history it is still collecting, rows its filter hides)
+				const queued = this.queue?.length ?? 0;
+				const taken = state.replaySent - queued;
 				state.pendingLag = Math.max(0, (state.pendingLag ?? 0) - (taken - (state.pendingTaken ?? 0)));
 				state.pendingTaken = taken;
-				if (++state.pendingLag > state.queueLimit) {
+				if (queued > 0 && ++state.pendingLag > state.queueLimit) {
 					state.pendingRealTimeQueue.length = 0;
 					this.overflow();
 				}
