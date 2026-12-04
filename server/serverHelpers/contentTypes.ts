@@ -242,8 +242,7 @@ const ndjsonHandler = {
 				(msg: any) => JSONStringify(msg) + '\n',
 				(error) => JSONStringify({ $harperStreamError: streamErrorRecord(error) }) + '\n',
 				request?.method === 'GET',
-				// a resource can return a table subscription to stream
-				(value) => value instanceof SubscriptionOverflowError
+				data instanceof IterableEventQueue ? isSubscriptionOverflow : undefined
 			);
 		}
 		return JSONStringify(data) + '\n';
@@ -280,7 +279,7 @@ function serializeSSEFieldValue(value: any) {
 	return SSE_LINE_BREAK.test(text) ? text.replace(SSE_LINE_BREAKS, '') : text;
 }
 
-mediaTypes.set('text/event-stream', {
+const eventStreamHandler = {
 	// Server-Sent Events (SSE)
 	serializeStream: function (iterable, _response?: Response, request?: any) {
 <<<<<<< HEAD
@@ -323,8 +322,14 @@ mediaTypes.set('text/event-stream', {
 			// a subscription delivers what it closes with as its last event
 			cursor
 				? (value) => value instanceof Error || (value !== undefined && Object.is(value, iterable.closedWith))
+<<<<<<< HEAD
 				: (value) => value instanceof SubscriptionOverflowError
 >>>>>>> a42158549 (Cap the events a table subscription queues for a slow subscriber, and disconnect it past the cap)
+=======
+				: iterable instanceof IterableEventQueue
+					? isSubscriptionOverflow
+					: undefined
+>>>>>>> c4874821f (Fail a JSON, CBOR or MessagePack subscription response on overflow, and send nothing after an MQTT DISCONNECT)
 		);
 	},
 	serialize: function (message) {
@@ -359,7 +364,10 @@ mediaTypes.set('text/event-stream', {
 	},
 	compressible: false,
 	q: 0.8,
-});
+};
+mediaTypes.set('text/event-stream', eventStreamHandler);
+// the encoders that write a subscription's overflow as their own terminal error frame
+const framesSubscriptionOverflow = new Set<object>([ndjsonHandler, eventStreamHandler]);
 mediaTypes.set('application/x-www-form-urlencoded', {
 	deserialize(data) {
 		const stringData = Buffer.isBuffer(data) ? data.toString('utf8') : data;
@@ -680,6 +688,8 @@ export function serialize(responseData, request, responseObject, target?, resour
 				responseData.getColumns = getColumns;
 				if (appliedSelect) appliedSelects.set(responseData, appliedSelect);
 			}
+			if (responseData instanceof IterableEventQueue && !framesSubscriptionOverflow.has(serializer.serializer))
+				responseData = failingOnOverflow(responseData);
 			const serialized = serializer.serializer.serializeStream(responseData, responseObject, request, target, resource);
 			if (!canCompress) return serialized;
 			// a handler may return a complete body (msgpack does for arrays)
@@ -1055,6 +1065,7 @@ function pipelineOnRead(source: Readable, transform: Transform): Transform {
 
 <<<<<<< HEAD
 <<<<<<< HEAD
+<<<<<<< HEAD
 function errorFrameStream(iterable, transform, serializeError, eager: boolean) {
 	const transformed = transformIterable(iterable, transform, serializeError, eager);
 =======
@@ -1064,6 +1075,35 @@ function errorFrameStream(iterable, transform, serializeError, eager: boolean) {
  */
 export function countSubscriptionOverflow(iterable: any, transport: string): boolean {
 =======
+=======
+const isSubscriptionOverflow = (value: any) => value instanceof SubscriptionOverflowError;
+
+/**
+ * A subscription that overflows delivers its error as its last value. An encoder without its own error frame would
+ * write that value as a row and end the response cleanly, so the stream fails on it instead.
+ */
+function failingOnOverflow(queue: IterableEventQueue) {
+	return {
+		[Symbol.asyncIterator]() {
+			const iterator: any = queue[Symbol.asyncIterator]();
+			return {
+				next() {
+					const step = iterator.next();
+					return typeof step.then === 'function' ? step.then(throwOverflow) : throwOverflow(step);
+				},
+				return: (value?: any) => iterator.return(value),
+				throw: (error?: any) => iterator.throw(error),
+			};
+		},
+	};
+}
+
+function throwOverflow(step: IteratorResult<any>) {
+	if (step.value instanceof SubscriptionOverflowError) throw step.value;
+	return step;
+}
+
+>>>>>>> c4874821f (Fail a JSON, CBOR or MessagePack subscription response on overflow, and send nothing after an MQTT DISCONNECT)
 /** Counts an overflow when the subscription closes: a stream that stopped reading may never read its error. */
 function countSubscriptionOverflow(iterable: any, transport: string): boolean {
 >>>>>>> 26e1dd215 (Keep late-commit holds when an overflow discards them, and close a replay reader that falls behind the write rate)

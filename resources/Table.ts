@@ -2401,6 +2401,28 @@ function isSubscriptionActive(subscription: any): boolean {
 	return !subscription.closed && Boolean(subscription.subscriptions);
 }
 
+<<<<<<< HEAD
+=======
+/**
+ * A reload an in-band consumer is re-sent ends its positions: the copy also removed rows without a history, which
+ * the re-send cannot report, so a resume must send the client back to resynchronize rather than pass the marker.
+ */
+function fenceReload(state: SubscriberState, markerKey: number) {
+	if (!state.resendsReloadInBand) return;
+	const { subscription } = state;
+	subscription.unresumableThrough = Infinity;
+	const progress: ProgressState | undefined = subscription.progressState;
+	if (progress) {
+		progress.unresumableThrough = Infinity;
+		progress.emitCheckpoint = undefined;
+		subscription.send = progress.queueSend;
+	}
+	// during a replay the frame is one more event its reader takes, which the replay's lag is credited from
+	if (subscription.send({ type: 'checkpoint', reloadedAt: markerKey }) && state.pendingRealTimeQueue)
+		state.replaySent++;
+}
+
+>>>>>>> c4874821f (Fail a JSON, CBOR or MessagePack subscription response on overflow, and send nothing after an MQTT DISCONNECT)
 function failSubscription(subscription: any, error: any) {
 	if (subscription.closed) return;
 	harperLogger.error?.('Error in real-time subscription:', error);
