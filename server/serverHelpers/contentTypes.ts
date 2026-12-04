@@ -3,7 +3,6 @@ import { pack, unpack, Packr } from 'msgpackr';
 import { decode, Encoder } from 'cbor-x';
 import { createBrotliCompress, brotliCompress, constants } from 'node:zlib';
 import { ClientError, ReadSnapshotExpiredError, SubscriptionOverflowError } from '../../utility/errors/hdbError.ts';
-import { recordAction } from '../../resources/analytics/write.ts';
 import { IterableEventQueue } from '../../resources/IterableEventQueue.ts';
 import { METRIC } from '../../resources/analytics/metadata.ts';
 import stream, { Readable, Transform } from 'node:stream';
@@ -291,7 +290,7 @@ mediaTypes.set('text/event-stream', {
 			cursor ? tableEventSerializer(iterable, cursor, this.serialize) : this.serialize,
 			(error) => {
 				if (!countsOverflow && error instanceof SubscriptionOverflowError)
-					recordAction(1, METRIC.SUBSCRIPTION_OVERFLOW, 'sse');
+					server.recordAnalytics?.(1, METRIC.SUBSCRIPTION_OVERFLOW, 'sse');
 				return this.serialize({
 					event: 'harper-error',
 					data: streamErrorRecord(error),
@@ -1045,9 +1044,10 @@ function pipelineOnRead(source: Readable, transform: Transform): Transform {
  */
 export function countSubscriptionOverflow(iterable: any, transport: string): boolean {
 	if (!(iterable instanceof IterableEventQueue)) return false;
+	// recorded through the server: the analytics module's own imports lead back to this one
 	const onClose = () => {
 		if (iterable.closedWith instanceof SubscriptionOverflowError)
-			recordAction(1, METRIC.SUBSCRIPTION_OVERFLOW, transport);
+			server.recordAnalytics?.(1, METRIC.SUBSCRIPTION_OVERFLOW, transport);
 	};
 	if (iterable.closed) onClose();
 	else iterable.once('close', onClose);
