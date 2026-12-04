@@ -356,6 +356,7 @@ const DELIVERIES_PER_TURN = 1000;
  */
 const QOS_2_DELIVERY_WEIGHT = Math.ceil(DELIVERIES_PER_TURN / 16);
 let latencyCountdown = LATENCY_SAMPLE_STRIDE;
+const BACKLOG_AGE_SCAN_LIMIT = 64;
 let deliveriesSinceYield = 0;
 let budgetResetScheduled = false;
 /** Counts a delivery at `qos` against this turn's budget: true once it is spent. */
@@ -995,7 +996,7 @@ class SubscriptionsSession {
 		// commits can be delivered out of order, so the oldest is not necessarily the first sent
 		if (this.awaitingAcks) {
 			for (const { timestamp } of this.awaitingAcks.values()) {
-				if (typeof timestamp === 'number' && timestamp < totals.oldestCommittedAt) totals.oldestCommittedAt = timestamp;
+				if (Number.isFinite(timestamp) && timestamp < totals.oldestCommittedAt) totals.oldestCommittedAt = timestamp;
 			}
 		}
 		let queued = 0;
@@ -1003,9 +1004,13 @@ class SubscriptionsSession {
 			const queue = subscription.queue;
 			if (!(queue?.length > 0)) continue;
 			queued += queue.length;
-			for (const event of queue) {
+			// a queue has no size limit, and this runs on the thread that is behind; commits arrive in order to within
+			// milliseconds, so the oldest is among the first few
+			const scanned = Math.min(queue.length, BACKLOG_AGE_SCAN_LIMIT);
+			for (let i = 0; i < scanned; i++) {
+				const event = queue[i];
 				const committedAt = event?.localTime;
-				if (event?.fromScan || typeof committedAt !== 'number') continue;
+				if (event?.fromScan || !Number.isFinite(committedAt)) continue;
 				if (committedAt < totals.oldestCommittedAt) totals.oldestCommittedAt = committedAt;
 			}
 		}
@@ -1018,11 +1023,7 @@ class SubscriptionsSession {
 	needsAcknowledge(update, qos: number, messageId = this.newMessageId(), _topic?: string) {
 		if (update.acknowledge || qos === 2) {
 			if (!this.awaitingAcks) this.awaitingAcks = new Map();
-			this.awaitingAcks.set(messageId, {
-				qos,
-				acknowledge: update.acknowledge,
-				timestamp: update.fromScan ? undefined : update.localTime,
-			});
+			this.awaitingAcks.set(messageId, { qos, acknowledge: update.acknowledge });
 		}
 		return messageId;
 	}

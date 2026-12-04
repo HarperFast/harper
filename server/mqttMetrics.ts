@@ -107,7 +107,7 @@ export function sampleDeliveryLatency(update: { localTime?: unknown; fromScan?: 
 	if (!checkAnalyticsEnabled()) return;
 	try {
 		const committedAt = update.localTime;
-		if (typeof committedAt !== 'number' || update.fromScan) return;
+		if (typeof committedAt !== 'number' || !Number.isFinite(committedAt) || update.fromScan) return;
 		const now = Date.now();
 		if (now >= latencyWindowEndsAt) {
 			latencyWindowEndsAt = now + 1000;

@@ -208,7 +208,7 @@ The `mqtt-refused`, `mqtt-disconnect`, and `mqtt-backpressure` rows count events
 - `connect`: the connection was refused, once per connection. This includes a TLS handshake that Harper rejected on the MQTT secure port, which never reaches MQTT, and a connection that sent anything other than a valid CONNECT first. A TLS handshake that fails on the HTTP port, which MQTT over WebSocket shares, is not counted.
 - `certificate`: the client certificate failed verification after the handshake ([`mtls.certificateVerification`](../security/certificate-verification.md)) or names no user. The connection continues, and can still be admitted by the credentials in its CONNECT; if it is then refused, that refusal is counted too, under `connect`.
 - `subscribe`: one refused filter in a SUBSCRIBE packet.
-- `publish`: one refused PUBLISH, at any QoS.
+- `publish`: one refused PUBLISH, at any QoS. A QoS 2 PUBLISH past the Receive Maximum ends the connection instead, and is counted as a `protocol-error` disconnect.
 
 Every `path` value is one of these, so the number of rows is bounded and a row never names a client, user, topic, or certificate:
 
@@ -260,7 +260,7 @@ A forced exit that skips the shutdown sequence can lose the last second of these
 | `mqtt-backlog-peak` | `maxQueued`         | The most any one session on the thread has queued                                                  |
 | `mqtt-backlog-peak` | `maxAge`            | Milliseconds since the commit of the oldest message a session holds unacknowledged or queued, or 0 |
 
-`maxAge` reads every unacknowledged delivery and every queued message. It leaves out retained state sent when a subscription starts, and QoS 2 deliveries the client has acknowledged with PUBREC but not yet completed.
+`maxAge` reads every unacknowledged delivery of a durable session and the first 64 queued messages of each subscription; a clean session's age shows once its unacknowledged deliveries reach the limit and messages queue. It leaves out retained state sent when a subscription starts, and QoS 2 deliveries the client has acknowledged with PUBREC but not yet completed.
 
 These cover connected sessions only. A durable session whose client is disconnected holds no state in memory, so the messages it will receive when it reconnects are not counted. A thread reports these gauges only in a second in which it recorded other analytics, and reports none when it has no connected sessions, so a missing row is not a reading of 0. Being sampled once a report, a queue that fills and empties between reports is not seen.
 
