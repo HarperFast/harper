@@ -26,6 +26,17 @@ suite('invalidate operation', (ctx: ContextWithHarper) => {
 		send(ctx.harper.operationsAPIURL, 'POST', { operation: 'invalidate', database: 'data', table: 'Product', ...body });
 	const setOrigin = (state: { price?: number; hold?: boolean }) => rest('/Origin/', 'POST', state);
 	const cachedPrice = async (id: string) => (await rest(`/Product/${id}`, 'GET', undefined, 3_000)).price;
+	// a REST read answers before its fill is stored, and a refresh skips a record it does not hold yet
+	async function storedPrice(id: string) {
+		const response = await send(ctx.harper.operationsAPIURL, 'POST', {
+			operation: 'search_by_id',
+			database: 'data',
+			table: 'Product',
+			ids: [id],
+			get_attributes: ['*'],
+		});
+		return response.status === 200 ? response.body[0]?.price : undefined;
+	}
 
 	before(async () => {
 		await setupHarperWithFixture(ctx, resolve(import.meta.dirname, 'invalidate-operation'), {
@@ -60,7 +71,10 @@ suite('invalidate operation', (ctx: ContextWithHarper) => {
 
 	test('a refresh keeps serving the cached copies until the source answers', async () => {
 		await setOrigin({ price: 20, hold: false });
-		for (const id of ['e', 'f']) assert.strictEqual(await cachedPrice(id), 20);
+		for (const id of ['e', 'f']) {
+			assert.strictEqual(await cachedPrice(id), 20);
+			await waitFor(async () => (await storedPrice(id)) === 20, { timeout: 10_000 });
+		}
 		const { calls } = await setOrigin({ price: 21, hold: true });
 		const refreshing = operation({ ids: ['e', 'f'], refresh: true });
 		await waitFor(async () => (await setOrigin({})).calls >= calls + 2, {

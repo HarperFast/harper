@@ -7,7 +7,7 @@ import { validateInvalidateRequest } from '../validation/invalidateValidator.ts'
 import { assertDatabaseResidencyAvailable, getDatabases } from './databases.ts';
 import { transaction } from './transaction.ts';
 import { isReadOnlyMode, readOnlyModeError } from './readOnlyMode.ts';
-import { APPLICATION_STATE_MISSING } from '../server/serverHelpers/registeredOperations.ts';
+import { APPLICATION_STATE_MISSING, configuredExecuteTimeoutMs } from '../server/serverHelpers/registeredOperations.ts';
 import { operationLogViewOf } from '../utility/operationLogView.ts';
 import { EVICTED, INVALIDATED } from './Table.ts';
 import type { Context, Id } from './ResourceInterface.ts';
@@ -34,18 +34,12 @@ export async function invalidateRecords(request: any): Promise<InvalidateRespons
 	assertDatabaseResidencyAvailable(databaseName);
 	const Table: any = Object.hasOwn(tables, request.table) ? tables[request.table] : undefined;
 	if (!Table) throw notOnThisWorker(new ClientError(HDB_ERROR_MSGS.TABLE_NOT_FOUND(databaseName, request.table), 404));
-	// invalidating a record of a table without a source would leave only the stub
-	if (!Table.isCaching) {
+	// an invalidated record of a table without a source, or with only an intermediate one, could not be reloaded
+	if (!Table.isCaching || !Table.source) {
 		throw notOnThisWorker(
 			new ClientError(
 				`Table '${databaseName}.${request.table}' is not a caching table, so it has no source to reload records from`
 			)
-		);
-	}
-	// a table whose source getter came only from an intermediate source has nothing to reload from
-	if (value.refresh && !Table.source) {
-		throw notOnThisWorker(
-			new ClientError(`Table '${databaseName}.${request.table}' has no source to reload records from`)
 		);
 	}
 	const ids = distinctIds(request.ids);
@@ -60,7 +54,7 @@ function distinctIds(ids: Id[]): Id[] {
 	const seenComposite = new Set<string>();
 	return ids.filter((id) => {
 		if (!Array.isArray(id)) return !seen.has(id) && Boolean(seen.add(id));
-		const identity = JSON.stringify(id, (_key, part) => (typeof part === 'bigint' ? `${part}n` : part));
+		const identity = JSON.stringify(id.map((part) => [typeof part, String(part)]));
 		return !seenComposite.has(identity) && Boolean(seenComposite.add(identity));
 	});
 }
@@ -103,11 +97,19 @@ function invalidateCachedRecords(Table: any, ids: Id[], user: any): Promise<Inva
 
 async function refreshRecords(Table: any, ids: Id[], user: any, sealed: boolean): Promise<InvalidateResponse> {
 	const outcomes: ('refreshed' | 'skipped' | 'failed')[] = new Array(ids.length);
+	// leaves the reloads in flight time to finish before a forwarding caller stops waiting
+	const startBy = Date.now() + configuredExecuteTimeoutMs() * 0.8;
+	let unreached = 0;
 	let next = 0;
 	const refreshNext = async () => {
 		while (next < ids.length) {
 			const index = next++;
 			const id = ids[index];
+			if (Date.now() > startBy) {
+				outcomes[index] = 'failed';
+				unreached++;
+				continue;
+			}
 			try {
 				if (!holdsRecord(Table.primaryStore.getEntry(id))) {
 					outcomes[index] = 'skipped';
@@ -126,6 +128,9 @@ async function refreshRecords(Table: any, ids: Id[], user: any, sealed: boolean)
 	const workers = [];
 	for (let i = 0; i < Math.min(REFRESH_CONCURRENCY, ids.length); i++) workers.push(refreshNext());
 	await Promise.all(workers);
+	if (unreached > 0) {
+		harperLogger.warn(`A refresh of ${Table.tableName} ran out of time and did not reach ${unreached} of its records`);
+	}
 	const refreshed = ids.filter((_id, index) => outcomes[index] === 'refreshed');
 	const failed = ids.filter((_id, index) => outcomes[index] === 'failed');
 	return {

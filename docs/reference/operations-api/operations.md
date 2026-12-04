@@ -327,9 +327,16 @@ To refresh records from the source while still answering reads with the cached c
 }
 ```
 
-The operation then reloads each record from the source and responds once every reloaded record is stored, so a read after the response no longer gets the old cached copy of an id in `refreshed_hashes`. Until then, a read of a record that still has a cached copy gets that copy without waiting; a record that was already invalidated, or whose copy expires meanwhile, waits for the reload. A reload already in progress for a record, started by an earlier read, is waited out and the record is loaded again, since that reload may have read the source before the request. A record the source no longer has is removed from the cache. A record written by something else during its reload keeps that write and counts as refreshed; one deleted, invalidated or evicted meanwhile is listed in `failed_hashes`, as is one this node does not keep because it is outside the record's residency. A record the source fails or declines to load, including when the connection to it fails, keeps its cached copy and is listed in `failed_hashes`, and the error is logged. A refresh reloads the records on the node that runs the operation; other nodes of a cluster may keep their cached copies.
+The operation then reloads each record from the source and responds once every reloaded record is stored, so a read after the response no longer gets the old cached copy of an id in `refreshed_hashes`. Until then, a read of a record that still has a cached copy gets that copy without waiting; a record that was already invalidated, or whose copy expires meanwhile, waits for the reload. A reload already in progress for a record, started by an earlier read, is waited out and the record is loaded again, since that reload may have read the source before the request. A record the source returns nothing for is removed from the cache. These records are not reloaded, and are listed in `failed_hashes`:
 
-`ids` (or its alias `hash_values`) takes primary key values, as for [`delete`](#delete). An id that the table holds no record for is listed in `skipped_hashes` and is not loaded; without `refresh`, so is an id whose record is already invalidated. A table without a source is rejected with a `400`, and a server in read-only mode rejects the operation with a `405`.
+- a record the source fails or declines to load, including a source error such as a `404` and a failed connection; it keeps its cached copy, and the error is logged
+- a record written, deleted, invalidated or evicted by something else during its reload, which keeps that write
+- a record this node does not keep, because it is outside the record's residency
+- a record the refresh did not reach: it stops starting reloads once it has run for most of the Operations API's [`network.timeout`](../configuration/options.md#operationsapi)
+
+A refresh reloads the records on the node that runs the operation; other nodes of a cluster may keep their cached copies.
+
+`ids` (or its alias `hash_values`) takes primary key values, as for [`delete`](#delete). An id that the table holds no record for is listed in `skipped_hashes` and is not loaded; without `refresh`, so is an id whose record is already invalidated. The operation treats every record of a caching table as a copy of its source, so invalidating a record the source does not have discards it. A table without a source, or whose only source is an intermediate one, is rejected with a `400`, and a server in read-only mode rejects the operation with a `405`.
 
 Response:
 
