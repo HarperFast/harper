@@ -193,14 +193,24 @@ describe('an index build under concurrent writes', function () {
 		} finally {
 			setIndexingCheckpointPeriod(policy.ms, policy.minRecords);
 		}
-		assert.ok(Resumed.dbisDB.getSync('Resumed/a').lastIndexedKey, 'the interrupted build left a checkpoint');
+		const checkpoint = Resumed.dbisDB.getSync('Resumed/a').lastIndexedKey;
+		assert.ok(checkpoint, 'the interrupted build left a checkpoint');
 		// rows below the checkpoint change before the build resumes above it
 		for (let i = 0; i < 200; i += 3) await Resumed.put({ id: rowId(i), a: valueOf(i + 1), tags: tagsOf(i + 1), n: -1 });
 
 		resetDatabases();
 		Resumed = await declare('Resumed', true);
 		assert.ok(Resumed.indexingOperation, 'the parked build retriggers');
+		const store = Resumed.primaryStore;
+		const original = store.getRange;
+		let firstStart;
+		store.getRange = function (options) {
+			store.getRange = original;
+			firstStart = options?.start;
+			return original.call(this, options);
+		};
 		await writeUntilBuilt(Resumed, 3);
+		assert.strictEqual(firstStart, checkpoint, 'the build resumed at its checkpoint');
 		assertIndexed(Resumed, 'after the resumed build');
 		await assertQueries(Resumed, 'after the resumed build');
 	});
@@ -345,9 +355,11 @@ describe('an index build whose row another thread rewrites at a chosen point', f
 	let quietOpens;
 	async function chunksOfQuietBuild() {
 		if (quietOpens === undefined) {
+			const active = worker;
 			await populated('HeldQuiet');
 			quietOpens = (await buildWhileWriting('HeldQuiet', rowId(120), [], () => false)).opens;
 			await worker.terminate();
+			worker = active;
 		}
 		return quietOpens;
 	}
@@ -393,32 +405,22 @@ describe('an index build whose row another thread rewrites at a chosen point', f
 		assert.strictEqual((await Table.get(id)).n, 9);
 	});
 
-	rocksOnly(
-		'leaves the index incomplete when one row is rewritten on every attempt, and completes on the next load',
-		async () => {
-			await populated('HeldAlways');
-			const id = rowId(0);
-			let holding = true;
-			const { writes, Table } = await buildWhileWriting(
-				'HeldAlways',
-				id,
-				[{ put: { id, a: 'x1', tags: ['x1'], n: 1 } }, { put: { id, a: 'x2', tags: ['x2'], n: 2 } }],
-				() => holding
-			);
-			assert.ok(writes > 100, `the build gives up only after many attempts at the row alone, not after ${writes}`);
-			assert.strictEqual(Table.indices.a.isIndexing, true, 'the index is not certified complete');
-			await assert.rejects(idsWhere(Table, 'a', 'v1'), /not indexed yet/);
-			assert.strictEqual(Table.dbisDB.getSync('HeldAlways/a').indexingFailed, true, 'the build is parked for a retry');
-
-			holding = false;
-			resetDatabases();
-			const Retried = await declare('HeldAlways', true);
-			assert.ok(Retried.indexingOperation, 'the parked build retriggers');
-			await Retried.indexingOperation;
-			assert.strictEqual(Retried.indices.a.isIndexing, false);
-			assertIndexed(Retried, 'after the retried build');
-		}
-	);
+	rocksOnly('reads a row again for as long as it is rewritten on every attempt, then completes', async () => {
+		await populated('HeldAlways');
+		const id = rowId(0);
+		const REWRITES = 150;
+		const { writes, visits, Table } = await buildWhileWriting(
+			'HeldAlways',
+			id,
+			[{ put: { id, a: 'x1', tags: ['x1'], n: 1 } }, { put: { id, a: 'x2', tags: ['x2'], n: 2 } }],
+			(visit) => visit <= REWRITES
+		);
+		assert.strictEqual(writes, REWRITES);
+		assert.strictEqual(visits, REWRITES + 1, 'every refused attempt read the row again, and the last one committed');
+		assert.strictEqual(Table.indices.a.isIndexing, false);
+		assertIndexed(Table, 'after the build');
+		assert.deepStrictEqual(rawIndexKeysFor(Table, 'a', id), ['x2']);
+	});
 
 	// A custom index is fed after the chunk that read its row has committed. A writer that replaces the row
 	// in between has already fed the index its new value, which the build must not replace with the old one.

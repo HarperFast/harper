@@ -6516,7 +6516,8 @@ export function requestComputedIndexRepair(Table: any): void {
 const MAX_OUTSTANDING_INDEXING = 1000;
 const MIN_OUTSTANDING_INDEXING = 10;
 const INDEXING_YIELD_INTERVAL = 100;
-const INDEXING_ROW_REFUSAL_LIMIT = 100;
+// how long one chunk may hold LMDB's write lock, which every writer of the environment waits for
+const LMDB_INDEXING_CHUNK_MS = 20;
 // A resumable checkpoint is written only after a flush (see flushIndexStores), at most once per period
 // and never before this many more records: the flush seals every column family in the database, so a
 // slow backfill must not impose the period's flush rate on unrelated tables.
@@ -6714,7 +6715,7 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 			let restarted = false;
 			const primaryStore = Table.primaryStore;
 			const isRocks = primaryStore.rootStore instanceof RocksDatabase;
-			// attribute positions: a custom index (e.g. HNSW) maintains its own storage outside the transactions below
+			// a custom index (e.g. HNSW) maintains its own storage, outside the transactions below
 			const plainIndexes: number[] = [];
 			const customIndexes: number[] = [];
 			for (let i = 0; i < attributesLength; i++) (attributes[i].dbi.customIndex ? customIndexes : plainIndexes).push(i);
@@ -6763,13 +6764,14 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 							resolvedThroughout[i] = false;
 				}
 				const putOptions = transaction && { transaction };
+				const lockDeadline = transactional && !isRocks ? performance.now() + LMDB_INDEXING_CHUNK_MS : Infinity;
 				const chunk = {
 					resolverArrived: false,
 					rows: 0,
 					entries: 0,
 					lastKey: undefined,
 					exhausted: true,
-					// [attribute name, error] pairs, reported only if the chunk commits
+					// reported only if the chunk commits
 					errors: [] as any[],
 					customKeys: [] as any[],
 					fedCustomIndexes: false,
@@ -6811,7 +6813,10 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					// A custom index indexes synchronously, so the event loop is yielded after each row fed to
 					// one. A row's own fan-out can overshoot the entry bound.
 					if (
-						(chunk.rows >= limit || chunk.entries >= MAX_OUTSTANDING_INDEXING || chunk.fedCustomIndexes) &&
+						(chunk.rows >= limit ||
+							chunk.entries >= MAX_OUTSTANDING_INDEXING ||
+							chunk.fedCustomIndexes ||
+							performance.now() > lockDeadline) &&
 						isSeekable(key, version, transaction)
 					) {
 						chunk.exhausted = false;
@@ -6859,17 +6864,24 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 				let from = start;
 				let exclusiveStart = false;
 				let chunkLimit = INDEXING_YIELD_INTERVAL;
-				let refusals = 0;
+				const stopInterrupted = async (covered) => {
+					await drainMutations();
+					await checkpointing;
+					if (covered !== undefined) await persistCheckpoint(covered);
+				};
 				for (;;) {
-					const chunk = await indexChunk(from, exclusiveStart, chunkLimit);
+					// chunks end on the interval at the latest, which is where a checkpoint is taken
+					const chunk = await indexChunk(
+						from,
+						exclusiveStart,
+						Math.min(chunkLimit, INDEXING_YIELD_INTERVAL - (indexed % INDEXING_YIELD_INTERVAL))
+					);
 					if (!chunk) {
-						// writes to other rows cannot refuse a chunk of one row
-						if (chunkLimit === 1 && ++refusals > INDEXING_ROW_REFUSAL_LIMIT)
-							throw new Error(
-								`Writes to one record of ${Table.tableName} refused its index entries ${refusals} times in a row`
-							);
+						// read again, smaller, until it commits: skipping it would leave its rows unindexed
 						chunkLimit = Math.max(chunkLimit >> 1, 1);
 						await yieldEventTurn();
+						if (ownsNoRow()) return;
+						if (restartSignalled()) return stopInterrupted(exclusiveStart ? from : undefined);
 						continue;
 					}
 					if (chunk.resolverArrived) {
@@ -6877,7 +6889,6 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 						break;
 					}
 					if (chunk.rows === 0) break;
-					refusals = 0;
 					chunkLimit = Math.min(chunkLimit << 1, INDEXING_YIELD_INTERVAL);
 					for (let i = 0; i < chunk.errors.length; i += 2) onIndexingThrew(chunk.errors[i], chunk.errors[i + 1]);
 					// A custom index is fed each row once, so not inside a transaction that may be read again, and
@@ -6894,7 +6905,7 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					}
 					// a chunk whose custom indexes were not all fed is covered again by the build that resumes
 					const covered = fedEveryKey ? chunk.lastKey : from;
-					// a refused chunk is retried smaller, so chunks do not always end on the interval
+					// a chunk that could not end on its last key runs past the interval
 					const atInterval =
 						Math.floor((indexed + chunk.rows) / INDEXING_YIELD_INTERVAL) >
 						Math.floor(indexed / INDEXING_YIELD_INTERVAL);
@@ -6904,12 +6915,7 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					if (restartSignalled()) {
 						interrupted = true;
 					}
-					if (interrupted) {
-						await drainMutations();
-						await checkpointing;
-						if (covered !== undefined) await persistCheckpoint(covered);
-						return;
-					}
+					if (interrupted) return stopInterrupted(covered);
 					if (chunk.exhausted) break;
 					if (atInterval && indexed >= nextCheckpointRecord && performance.now() >= nextCheckpointAt) {
 						nextCheckpointAt = performance.now() + indexingCheckpointPeriodMs;
