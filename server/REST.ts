@@ -1038,6 +1038,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 
 					let result;
 					while (!closed && !overflowed && !(result = await iterator.next()).done) {
+						if (closed) break;
 						if (result.value instanceof SubscriptionOverflowError) {
 							closeForOverflow(result.value);
 							break;

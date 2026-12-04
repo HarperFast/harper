@@ -991,6 +991,8 @@ const RELOAD_REFUSAL =
  * subscription issues no position after it.
  */
 export const RESENDS_RELOAD_IN_BAND = Symbol('resendsReloadInBand');
+/** Set on a subscribe request by an in-process consumer that cannot resubscribe, so no queued event limit applies. */
+export const UNLIMITED_QUEUE = Symbol('unlimitedQueue');
 const RESEND_FAILURE = 'The current records could not be sent again after a bulk reload; resubscribe to resynchronize';
 const UNREADABLE_LOG_REFUSAL =
 	'Part of the transaction log after this resume position could not be read; resubscribe to resynchronize';
@@ -2375,12 +2377,11 @@ type SubscriberState = {
 	resendsReloadInBand: boolean;
 	endsAtReload: boolean;
 	queueLimit: number;
-	/**
-	 * How far live events arriving while the replay waits for the consumer have outrun what the consumer took to end
-	 * those waits (`drainedByWaits`, as of `pendingCredited`).
-	 */
+	/** Events sent through `sendSubscriptionEvent`: while it replays, less what is queued, what the consumer took. */
+	replaySent: number;
+	/** How far live events arriving while the replay waits for the consumer have outrun what it took, as of `pendingTaken`. */
 	pendingLag?: number;
-	pendingCredited?: number;
+	pendingTaken?: number;
 };
 
 type ProgressState = {
@@ -3754,6 +3755,8 @@ export function makeTable(options): TableResourceClass {
 						supportsTransactions: true,
 						// don't need the current state, should be up-to-date
 						omitCurrent: true,
+						// the apply loop subscribes once: a limit that closed it would end the source's updates for good
+						[UNLIMITED_QUEUE]: true,
 					};
 					const subscribeOnThisThread = source.subscribeOnThisThread
 						? source.subscribeOnThisThread(applicationWorkerIndex(), subscriptionOptions)
@@ -11011,7 +11014,8 @@ export function makeTable(options): TableResourceClass {
 				reportingProgress: false,
 				resendsReloadInBand: inBand && resendCoversScope,
 				endsAtReload: inBand && !resendCoversScope,
-				queueLimit: subscriptionQueueLimit(),
+				queueLimit: (request as any)[UNLIMITED_QUEUE] === true ? Infinity : subscriptionQueueLimit(),
+				replaySent: 0,
 			};
 			const { getFullRecord, includeSuperseded } = state;
 			const resnapshotsReload = !request.rawEvents && databaseName !== 'system';
@@ -13564,9 +13568,9 @@ export function makeTable(options): TableResourceClass {
 				state.pendingRealTimeQueue.push(event);
 				// every retained event counts, filtered or not: filters run only when the pending events are sent
 				if (this.drainWaiters > 0) {
-					const drained = this.drainedByWaits ?? 0;
-					state.pendingLag = Math.max(0, (state.pendingLag ?? 0) - (drained - (state.pendingCredited ?? 0)));
-					state.pendingCredited = drained;
+					const taken = state.replaySent - (this.queue?.length ?? 0);
+					state.pendingLag = Math.max(0, (state.pendingLag ?? 0) - (taken - (state.pendingTaken ?? 0)));
+					state.pendingTaken = taken;
 					if (++state.pendingLag > state.queueLimit) {
 						state.pendingRealTimeQueue.length = 0;
 						this.overflow();
@@ -13901,7 +13905,9 @@ export function makeTable(options): TableResourceClass {
 		if (databaseName !== 'system') {
 			recordAction(event.size ?? 1, 'db-message', tableName, null);
 		}
-		return subscription.send(event);
+		if (!subscription.send(event)) return false;
+		state.replaySent++;
+		return true;
 	}
 	// A copyApply base copy back-fills rows as snapshots with NO per-row audit entries, so the live
 	// listener never fires for them and an already-connected subscriber would miss them until

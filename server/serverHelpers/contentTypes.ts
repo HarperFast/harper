@@ -291,8 +291,13 @@ mediaTypes.set('text/event-stream', {
 			iterable,
 			cursor ? tableEventSerializer(iterable, cursor, this.serialize) : this.serialize,
 			(error) => {
-				if (!countsOverflow && error instanceof SubscriptionOverflowError)
-					server.recordAnalytics?.(true, METRIC.SUBSCRIPTION_OVERFLOW, 'sse');
+				if (!countsOverflow && error instanceof SubscriptionOverflowError) {
+					try {
+						server.recordAnalytics?.(true, METRIC.SUBSCRIPTION_OVERFLOW, 'sse');
+					} catch (recordError) {
+						logger.warn?.('Could not record a subscription overflow', recordError);
+					}
+				}
 				return this.serialize({
 					event: 'harper-error',
 					data: streamErrorRecord(error),

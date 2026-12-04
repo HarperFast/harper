@@ -629,7 +629,6 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		// a failure can reach here through its session and again through the packet that raised it
 		if (closingConnection) return;
 		closingConnection = true;
-		// nothing more is written to a connection that is closing
 		aborted = true;
 		const overflowed = error instanceof SubscriptionOverflowError;
 		if (overflowed) {
@@ -848,6 +847,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	};
 
 	const handlePacket = async (packet: any) => {
+		if (closingConnection) return;
 		try {
 			if (user?.then) user = await user;
 		} catch (error) {

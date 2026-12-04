@@ -736,7 +736,6 @@ class SubscriptionsSession {
 		if (!isPullable(subscription)) return this.deliverMessages(delivery);
 		delivery.scope = new AsyncResource('MqttDelivery');
 		subscription.consumer = delivery;
-		// closed before it had a consumer to tell, as one that falls behind during its replay can be
 		if (subscription.closed) delivery.closed();
 		// messages a replay queued before the delivery existed
 		if (subscription.queue?.length > 0) delivery.wake();
