@@ -1,4 +1,4 @@
-import type { Socket } from 'node:net';
+import type { Server as NetServer, Socket } from 'node:net';
 import { _assignPackageExport } from '../globals.js';
 import type { Value } from '../resources/analytics/write.ts';
 import type { Resources } from '../resources/Resources.ts';
@@ -8,6 +8,10 @@ import type { OperationDefinition } from './serverHelpers/serverUtilities.ts';
 import type { Duplex } from 'node:stream';
 import type { Request } from './serverHelpers/Request.ts';
 import { isValidChallengeUrl } from '../security/challengeUrl.ts';
+
+/** Closes every listener one `server.socket()` call bound, so it takes no new connection; open connections stay. */
+export const STOP_ACCEPTING = Symbol('stopAccepting');
+export type SocketServer = NetServer & { [STOP_ACCEPTING]?: () => void };
 
 export type HttpListener = (request: Request, nextLayer: (request: Request) => Response) => void;
 // based on `upgrade` event in Node.js http server: https://nodejs.org/docs/latest/api/http.html#event-upgrade-1
@@ -63,7 +67,7 @@ export interface BearerValidatorEntry {
  * incoming connections and requests.
  */
 export interface Server {
-	socket?(listener: (socket: Socket) => void, options: ServerOptions): void;
+	socket?(listener: (socket: Socket) => void, options: ServerOptions): SocketServer | void;
 	http?(listener: HttpListener, options?: HttpOptions): void;
 	request?(listener: HttpListener, options?: HttpOptions): void;
 	ws?(

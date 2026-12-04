@@ -16,7 +16,7 @@ export const whenComponentsLoaded: any = new Promise<any>((resolve) => {
 import harperLogger from '../../utility/logging/harper_logger.ts';
 import * as env from '../../utility/environment/environmentManager.ts';
 import * as terms from '../../utility/hdbTerms.ts';
-import { server } from '../Server.ts';
+import { server, STOP_ACCEPTING } from '../Server.ts';
 import { createServer as _createSecureSocketServer } from 'node:tls';
 let createSecureSocketServer = _createSecureSocketServer;
 import {
@@ -892,6 +892,7 @@ if (
  */
 function onSocket(listener?: any, options?: any) {
 	let socketServer: any;
+	const created: any[] = [];
 	const { threadType } = options;
 	for (const port of [options.securePort, options.port]) {
 		if (!port) continue;
@@ -935,6 +936,7 @@ function onSocket(listener?: any, options?: any) {
 			listener
 		);
 		socketServer = secureSocketServer;
+		created.push(secureSocketServer);
 		secureSocketServer.appliedCiphers = effectiveCiphers ?? null;
 		secureSocketServer.verifiesClientCerts = Boolean(options.mtls);
 		secureSocketServer.mtlsRequired = Boolean(options.mtls?.required);
@@ -975,6 +977,7 @@ function onSocket(listener?: any, options?: any) {
 
 			udsServer.isPerThreadSocket = true;
 			udsServer.rawSocketListener = true;
+			created.push(udsServer);
 			if (threadType) claimListener(udsPath, threadType);
 			SERVERS[udsPath] = udsServer;
 			httpComponent.registerUdsCleanupPaths(udsPath, yamlPath);
@@ -992,6 +995,18 @@ function onSocket(listener?: any, options?: any) {
 		socketServer.dedicatedListener = true;
 		socketServer.rawSocketListener = true;
 		SERVERS[options.port] = socketServer;
+		created.push(socketServer);
 	}
+	if (socketServer)
+		socketServer[STOP_ACCEPTING] = () => {
+			// not gated on `listening`: a bind still resolving its host would otherwise complete after this
+			for (const server of created) {
+				try {
+					server.close();
+				} catch (error) {
+					harperLogger.trace('Could not stop a socket listener accepting', error);
+				}
+			}
+		};
 	return socketServer;
 }

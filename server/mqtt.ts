@@ -27,6 +27,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { listReplicationPeers } from './replicationMembership.ts';
 import { registerMqttProcessDrain } from './threads/mqttProcessShutdown.ts';
 import { registerShutdownDrain } from '../components/shutdownDrain.ts';
+import { STOP_ACCEPTING, type SocketServer } from './Server.ts';
 import { onStartup } from '../utility/lifecycle.ts';
 import { toCloseReason } from './serverHelpers/webSocketCloseReason.ts';
 import { isLocalPeerAddress } from './serverHelpers/peerAddress.ts';
@@ -131,10 +132,9 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 			mqttLog.warn?.(`Error emitting MQTT event '${type}':`, error);
 		}
 	}
-	let serverInstances = [];
 	const mtls = network?.mtls;
 	if (webSocket)
-		serverInstances = (server as any).ws(
+		(server as any).ws(
 			(ws, request, chainCompletion, next: any) => {
 				if (request.headers.get('sec-websocket-protocol') !== 'mqtt') {
 					return next(ws, request, chainCompletion);
@@ -173,7 +173,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 		); // if there is no port, we are piggy-backing off of default app http server
 	// standard TCP socket
 	if (port || securePort) {
-		serverInstances.push(
+		mqttListeners.push(
 			server.socket(
 				async (socket) => {
 					let user;
@@ -265,6 +265,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 	}
 }
 const SERVER_SHUTTING_DOWN = 0x8b; // MQTT v5 DISCONNECT reason code
+const WEBSOCKET_GOING_AWAY = 1001;
 const REASON_STRING_LIMIT = 256; // bytes
 /** Fixed header, message id and reason code, plus the property identifier and its length prefix. */
 const ACK_PACKET_OVERHEAD = 16;
@@ -315,6 +316,11 @@ interface MqttConnection {
 	drainingWill?: boolean;
 }
 const liveConnections = new Set<MqttConnection>();
+/**
+ * This thread's MQTT TCP/TLS listeners. A draining worker closes them, so the OS refuses a new connection or hands it to a
+ * sibling worker still sharing the port, instead of this worker admitting it only to end it before CONNACK.
+ */
+const mqttListeners: (SocketServer | void)[] = [];
 let draining = false;
 /** Settles once every CONNECT so far for each client id on this thread has finished or given up its turn. */
 const connecting = new Map<string, Promise<void>>();
@@ -400,6 +406,7 @@ async function prepareShutdownWills(
 	workerRestart: boolean
 ): Promise<() => Promise<void>> {
 	draining = true;
+	for (const listening of mqttListeners) listening?.[STOP_ACCEPTING]?.();
 	if (liveConnections.size === 0) return async () => {};
 	const deadline = Math.min(deadlineMs, Date.now() + 5000);
 	const settled: { session: DurableSubscriptionsSession; id: [string, string] }[] = [];
@@ -611,7 +618,9 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	numberOfConnections++;
 	const mqttOptions = { protocolVersion: 4 };
 	if (draining) {
-		closeSocket(socket);
+		// MQTT over WebSocket comes in on the HTTP listener, which stays open through every shutdown drain
+		if (socket.close) socket.close(WEBSOCKET_GOING_AWAY, 'Server shutting down');
+		else socket.end();
 		numberOfConnections--;
 		return { onMessage() {}, onClose() {} };
 	}

@@ -14,7 +14,7 @@ const { handleApplication } = require('#src/server/mqtt');
 describe('mqtt.ts handleApplication raw-socket registration', () => {
 	function recordingServer() {
 		const calls = [];
-		// handleApplication stores server.socket()'s return value (serverInstances.push(...)), so
+		// handleApplication keeps server.socket()'s return value to stop it accepting at a drain, so
 		// the recorder returns an object rather than calls.push()'s length to match that shape.
 		return { socket: (...args) => (calls.push(args), {}), calls };
 	}
