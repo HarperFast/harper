@@ -12,6 +12,7 @@ const { setupTestDBPath } = require('../testUtils.js');
 const { table } = require('#src/resources/databases');
 const { transaction } = require('#src/resources/transaction');
 const { waitFor } = require('../waitFor.js');
+const { LOG_CURSORS } = require('#src/resources/subscriptionCheckpoint');
 
 const SUBSCRIBERS = Number(process.env.LOG_POSITIONS_BENCH_SUBSCRIBERS ?? 200);
 const WRITES = Number(process.env.LOG_POSITIONS_BENCH_WRITES ?? 2000);
@@ -59,6 +60,37 @@ describe('Transaction-log positions benchmark (harper#4516)', function () {
 		);
 	});
 
+	it('tracked (durable cursor) delivery of two-record transactions', async () => {
+		const results = [];
+		for (let round = 0; round < ROUNDS; round++) {
+			const T = freshTable();
+			let delivered = 0;
+			const subscriptions = [];
+			for (let index = 0; index < SUBSCRIBERS; index++)
+				subscriptions.push(
+					await T.subscribe({
+						omitCurrent: true,
+						reportProgress: true,
+						[LOG_CURSORS]: true,
+						listener: () => delivered++,
+					})
+				);
+			const startCpu = cpuMicros();
+			for (let index = 0; index < WRITES; index += 2)
+				await transaction(async (txn) => {
+					T.put(`r${index}`, { value: index }, txn);
+					T.put(`r${index + 1}`, { value: index + 1 }, txn);
+				});
+			await waitFor(() => delivered === SUBSCRIBERS * WRITES, 120_000, 1);
+			const cpu = cpuMicros() - startCpu;
+			for (const subscription of subscriptions) subscription.end();
+			results.push((cpu * 1000) / (SUBSCRIBERS * WRITES));
+		}
+		console.log(
+			`tracked delivery: ${median(results).toFixed(1)} ns CPU per delivered event (median of ${ROUNDS}; rounds ${results.map((value) => value.toFixed(1)).join(', ')})`
+		);
+	});
+
 	it('positional read and heads', async function () {
 		const T = freshTable();
 		if (typeof T.readLogEvents !== 'function') return this.skip();
@@ -86,21 +118,28 @@ describe('Transaction-log positions benchmark (harper#4516)', function () {
 			oneRecordFull.push(((performance.now() - start) * 1e6) / (LOG + 10));
 		}
 		const recovery = [];
+		const recoveryWithHeads = [];
 		for (let round = 0; round < ROUNDS * 20; round++) {
-			const start = performance.now();
+			let start = performance.now();
 			const events = [...T.readLogEvents({ from: beforeTail, id: 'hot' })];
 			recovery.push((performance.now() - start) * 1000);
 			if (events.length !== 1) throw new Error(`expected the hot record once, got ${events.length}`);
+			const through = T.getLogHeads();
+			start = performance.now();
+			[...T.readLogEvents({ from: beforeTail, through, id: 'hot' })];
+			recoveryWithHeads.push((performance.now() - start) * 1000);
 		}
 		const store = T.auditStore;
 		const cold = [];
-		const warm = [];
-		for (let round = 0; round < ROUNDS * 20; round++) {
+		for (let round = 0; round < ROUNDS * 4; round++) {
 			store.knownPositions.clear();
-			let start = performance.now();
+			const start = performance.now();
 			T.getLogHeads();
 			cold.push((performance.now() - start) * 1000);
-			start = performance.now();
+		}
+		const warm = [];
+		for (let round = 0; round < ROUNDS * 200; round++) {
+			const start = performance.now();
 			T.getLogHeads();
 			warm.push((performance.now() - start) * 1000);
 		}
@@ -110,7 +149,7 @@ describe('Transaction-log positions benchmark (harper#4516)', function () {
 				`log: ${LOG / batch} transactions of ${batch} puts + 10, ${(logBytes / 1e6).toFixed(1)} MB`,
 				`readLogEvents, whole table from the start: ${median(full).toFixed(0)} ns per event`,
 				`readLogEvents, one record from the start: ${median(oneRecordFull).toFixed(0)} ns per log entry walked`,
-				`readLogEvents, one record over the last 10 transactions (recovery): ${median(recovery).toFixed(1)} µs per call`,
+				`readLogEvents, one record over the last 10 transactions (recovery): ${median(recovery).toFixed(1)} µs per call, ${median(recoveryWithHeads).toFixed(1)} µs given the heads as through`,
 				`getLogHeads, first call on the thread (nothing known): ${median(cold).toFixed(1)} µs`,
 				`getLogHeads, repeat call: ${median(warm).toFixed(1)} µs`,
 			].join('\n')

@@ -244,7 +244,6 @@ export class SubscriptionOverflowError extends ServerError {
 	}
 }
 
-/** Why a transaction-log position cannot be read from here (`readLogEvents`). */
 export type LogPositionUnusableReason = 'malformed' | 'node' | 'generation' | 'not-found' | 'purged' | 'unknown-log';
 
 /**
@@ -264,6 +263,7 @@ export class LogPositionUnusableError extends ClientError {
 		this.logs = logs;
 	}
 }
+
 export class DatabaseDrainTimeoutError extends DatabaseClosingError {
 	constructor(databaseName: string, timeoutMilliseconds: number) {
 		super(databaseName);

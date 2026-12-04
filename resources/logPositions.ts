@@ -27,7 +27,6 @@ export interface LogVector {
 	positions: Map<string, SavedPosition>;
 }
 
-/** One log of a positional read: read after `start`, up to the place `bound` (never past it). */
 export interface LogReadPlan {
 	logName: string;
 	log: TransactionLog;
@@ -46,7 +45,6 @@ export function logHeads(auditStore: any): LogVector {
 	const positions = new Map<string, SavedPosition>();
 	for (const [logName, log] of auditStore.logByName as Map<string, TransactionLog>) {
 		const head = auditStore.committedHead(log);
-		// a log whose head cannot be found has no position a later read could start from
 		if (!head) throw new ServerError(`The committed head of transaction log ${logName} could not be read`);
 		positions.set(logName, savePosition(head));
 	}
@@ -116,19 +114,23 @@ export function planLogRead(
 				continue;
 			}
 		} else {
+			// a reader that still maps a purged file can read it, so retention is checked first
+			if (isPurged(log, start)) {
+				reasons.set(logName, 'purged');
+				continue;
+			}
 			startPlace = auditStore.positionAfter(log, start);
 			if (!startPlace) {
-				reasons.set(logName, isPurged(log, start) ? 'purged' : 'not-found');
+				reasons.set(logName, 'not-found');
 				continue;
 			}
 		}
 		ends.set(logName, savePosition(last));
 		if (last.sequence === 0) {
-			// nothing was committed to the log when `through` was read
 			if (start.sequence !== 0) throw new ClientError(`from is past through for transaction log ${logName}`);
 			continue;
 		}
-		const bound = auditStore.positionAfter(log, last);
+		const bound = isPurged(log, last) ? undefined : auditStore.positionAfter(log, last);
 		if (!bound) {
 			reasons.set(logName, isPurged(log, last) ? 'purged' : 'not-found');
 			continue;
@@ -160,5 +162,7 @@ function sourceMismatch(vector: LogVector, here: PositionSource): LogPositionUnu
 }
 
 function isPurged(log: TransactionLog, position: LogPosition): boolean {
-	return position.sequence < log.getStats().oldestSequenceNumber;
+	const { oldestSequenceNumber } = log.getStats();
+	// no file left at all
+	return oldestSequenceNumber === 0 || position.sequence < oldestSequenceNumber;
 }
