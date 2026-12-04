@@ -642,9 +642,8 @@ describe('Harper full-text analytics lifecycle and persistence', function () {
 			assert.strictEqual(writer.native_histogramsEnabled, false);
 			assert.strictEqual(writer.native_snapshotBytesEnabled, false);
 			await waitFor(async () => {
-				// Suites that ran earlier in this process leave raw reports, and a 1 ms window rolls up about one per
-				// cycle. A cycle that stops at its window edge skips the cadence guard, so the second drains the rest.
 				await analytics.runAggregationCycle(1000, 1);
+				// Runs only when the 1 ms cycle stopped at its window edge, and then drains what earlier suites left.
 				await analytics.runAggregationCycle(1000, Number.MAX_SAFE_INTEGER);
 				const found = [];
 				for await (const row of await analyticsRead.getOp({
