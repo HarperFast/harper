@@ -2262,7 +2262,7 @@ With an `id`, it returns that one status record:
 
 #### Component status
 
-Each `componentStatus` entry is one status key: a component, or a key set with [`logger.status()`](../logging/api.md#status) or by Harper itself. Each thread holds its own status for a key, and the entry combines them. `get_status` asks every worker thread (job workers excepted) and waits up to 5 seconds; a worker that has not answered by then is left out, so its status is missing from the entry. If the request to the workers fails, only the statuses of the thread that served the request are returned.
+Each `componentStatus` entry is one status key: a component, or a key set with [`logger.status()`](../logging/api.md#status) or by Harper itself. Each thread holds its own status for a key, and the entry combines them. `get_status` asks every worker thread (job workers excepted) and waits up to 5 seconds by default; a worker that has not answered by then is left out, so its status is missing from the entry. If the request to the workers fails, only the statuses of the thread that served the request are returned.
 
 `componentStatus` holds the statuses already recorded on the node that served the request: `get_status` runs no checks of its own, and it does not ask other cluster nodes. A key appears only once something has reported it, so an all-`healthy` list does not show that every check your application expects has run, or that the rest of the cluster is healthy.
 
@@ -2276,9 +2276,9 @@ Each `componentStatus` entry is one status key: a component, or a key set with [
 | `abnormalities`   | Present only when threads disagree: the threads whose status differs from `status`, one entry per thread label (the worst, when a restarted thread reuses a label), keyed `<name>@<thread>` (`main` or `worker-<n>`), with its `workerIndex` (`-1` for the main thread), `status`, `message` and `error` |
 | `source`          | How the last collected report that records a source was set, which need not be the report behind `latestMessage`: `log` (a logger `status()` call), `health-check`, or `explicit` (Harper's internal status calls). Absent on a component's own load status                                              |
 | `occurrenceCount` | Reports each thread has made at its current status, summed across threads. A thread's count restarts when its status changes, so this is not a lifetime count                                                                                                                                            |
-| `loadedAt`        | For a component, the most recent time a thread recorded a load result for it, including a failed or skipped load. It can be absent, or left from an earlier load, when the component reported a `warning` while loading                                                                                  |
+| `loadedAt`        | For a component, the most recent time a thread recorded a load result for it, including a failed or skipped load. It can be absent, or left from an earlier load, when the component reported its own status while loading                                                                               |
 
-`lastChecked` is the time of the last report, not of the last check. Code that reports only when its state changes leaves it old while nothing changes, and an [expiry](../logging/api.md#expiry) updates it too. An application that needs to show how recent its checks are tracks that itself.
+`lastChecked` is the time of the last report, not of the last check. Code that reports only when its state changes leaves it old while nothing changes, and an [expiry](../logging/api.md#expiry) updates it too. An application that needs to show how recent its checks are tracks that itself. While a restarted worker and its replacement share a worker index, that index holds the newer of their two times, which need not belong to the thread behind `status`.
 
 Harper reports some keys itself. With [health checks](../configuration/options.md#status) on, the main thread sets `system.disk`, `system.memory` and `system.cpu`. The keys below record a problem in Harper's own operation. These names are what the current release reports; read `componentStatus` for the full set on a running node.
 
@@ -2303,7 +2303,7 @@ For worker errors, uncaught exceptions, aborted write transactions and records t
 
 <VersionBadge version="v5.4.0" />
 
-With `components: true`, `get_status` also returns `components`, the same statuses arranged as a tree. A key is split at each dot, so `system.disk` is the `disk` child of `system`. A parent's `status` is the worst status of itself and its children, so a monitor can read the top level alone and follow the parent that is not `healthy` down to the cause.
+With `components: true` and no `id`, `get_status` also returns `components`, the same statuses arranged as a tree. A key is split at each dot, so `system.disk` is the `disk` child of `system`. A parent's `status` is the worst status of itself and its children, so a monitor can read the top level alone and follow the parent that is not `healthy` down to the cause.
 
 ```json
 { "operation": "get_status", "components": true }
