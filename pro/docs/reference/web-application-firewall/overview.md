@@ -47,7 +47,7 @@ Harper percent-decodes request paths up to two times, so a value encoded twice t
 
 A query condition matches a parameter either as its once-decoded name and value, which is what an application reads, or as its twice-decoded name and value, so `%2527` also reaches a query rule as `'`. Query `name` and `value` literals, including `regex` values, are compared as written.
 
-A `%` that is not followed by two hexadecimal digits stays as it is, and the escapes around it are still decoded. Header values are not decoded.
+A `%` that is not followed by two hexadecimal digits stays as it is, and the escapes around it are still decoded. Escaped bytes that are not valid UTF-8 decode to U+FFFD. Header values are not decoded.
 
 Harper normalizes both request paths and authored `path.exact` and `path.prefix` values before matching. Normalization:
 

@@ -85,6 +85,15 @@ describe('WAF path and query decode to the same depth', () => {
 		assert.strictEqual(statusFor([block('all', 451, '0.0.0.0/0'), block('ten', 452, '10.0.0.0/8')]), 452);
 		assert.strictEqual(statusFor([block('low', 453, '0.0.0.0/4'), block('all', 451, '0.0.0.0/0')]), 451);
 		assert.strictEqual(statusFor([block('all-a', 451, '0.0.0.0/0'), block('all-b', 454, '0.0.0.0/0')]), 454);
+		assert.strictEqual(statusFor([block('all', 451, '0.0.0.0/0'), block('low-v6', 452, ['0.0.0.0/4', '::/0'])]), 451);
+		assert.strictEqual(statusFor([block('both', 451, ['0.0.0.0/0', '::/0'])]), 451);
+	});
+
+	it('decodes a path dense with escapes', () => {
+		assert.strictEqual(canonicalizePath('/' + '%41'.repeat(5000)), '/' + 'A'.repeat(5000));
+		assert.strictEqual(decodePercent('%41'.repeat(3) + '%ZZ'), 'AAA%ZZ');
+		assert.strictEqual(decodePercent('50%-off'), '50%-off');
+		assert.strictEqual(decodePercent('%c0%af'), '\ufffd\ufffd');
 	});
 
 	it('decodes ASCII-only and multi-byte escapes alike', () => {
