@@ -19,6 +19,7 @@ export const MQTT_REASON = Object.freeze({
 	PROTOCOL_VERSION: 'protocol-version',
 	SESSION_FAILURE: 'session-failure',
 	TOPIC_INVALID: 'topic-invalid',
+	PAYLOAD_INVALID: 'payload-invalid',
 	SERVER_ERROR: 'server-error',
 	CLIENT_DISCONNECT: 'client-disconnect',
 	CONNECTION_LOST: 'connection-lost',
@@ -32,12 +33,9 @@ export type MqttReason = (typeof MQTT_REASON)[keyof typeof MQTT_REASON];
 /** What was refused: the connection, a certificate the connection then proceeded without, a SUBSCRIBE filter, or a PUBLISH. */
 export type RefusedAction = 'connect' | 'certificate' | 'subscribe' | 'publish';
 
-export const REFUSED_METRIC = 'mqtt-refused';
-export const DISCONNECT_METRIC = 'mqtt-disconnect';
-export const BACKPRESSURE_METRIC = 'mqtt-backpressure';
-export const DELIVERY_LATENCY_METRIC = 'mqtt-delivery-latency';
-export const SUBSCRIPTIONS_METRIC = 'mqtt-subscriptions';
-export const BACKLOG_METRIC = 'mqtt-backlog';
+const REFUSED_METRIC = 'mqtt-refused';
+const DISCONNECT_METRIC = 'mqtt-disconnect';
+const DELIVERY_LATENCY_METRIC = 'mqtt-delivery-latency';
 
 export function recordRefusal(reason: MqttReason, action: RefusedAction) {
 	recordAction(true, REFUSED_METRIC, reason, action);
@@ -47,8 +45,7 @@ export function recordDisconnect(cause: MqttReason) {
 	recordAction(true, DISCONNECT_METRIC, cause);
 }
 
-/** Per delivery that finds the socket's buffer full, so its key is built once. */
-export const recordBackpressure = actionRecorder(BACKPRESSURE_METRIC);
+export const recordBackpressure = actionRecorder('mqtt-backpressure');
 
 const CLOSE_CAUSE = Symbol('mqttCloseCause');
 
@@ -61,7 +58,6 @@ export function closeCauseOf(socket: any): MqttReason | undefined {
 	return socket?.[CLOSE_CAUSE];
 }
 
-/** `TLSSocket.authorizationError` (an OpenSSL X509 verification code) to a refusal reason. */
 export function certificateRefusalReason(authorizationError: unknown): MqttReason {
 	const code = typeof authorizationError === 'string' ? authorizationError : (authorizationError as any)?.code;
 	if (code === 'CERT_HAS_EXPIRED' || code === 'CERT_NOT_YET_VALID') return MQTT_REASON.CERTIFICATE_EXPIRED;
@@ -95,24 +91,29 @@ export function parseFailureReason(error: any): MqttReason {
 
 // A prime stride does not line up with fan-outs of a power of two, which would sample the same subscriber every time.
 export const LATENCY_SAMPLE_STRIDE = 31;
-const MAX_LATENCY_SAMPLES_PER_PERIOD = 1000;
+const MAX_LATENCY_SAMPLES_PER_SECOND = 1000;
 let latencySamples = 0;
+let latencyWindowEndsAt = 0;
 
 /**
- * Records one sampled delivery, before it is written; the delivery path counts down LATENCY_SAMPLE_STRIDE itself so an
+ * Records one delivery the caller has handed to the connection; the caller counts down LATENCY_SAMPLE_STRIDE so an
  * unsampled delivery makes no call. A snapshot row (`fromScan`) is current state rather than a commit being delivered,
  * and an app-yielded message may have no commit time at all.
  */
 export function sampleDeliveryLatency(update: { localTime?: unknown; fromScan?: boolean }) {
 	const committedAt = update.localTime;
-	if (typeof committedAt !== 'number' || update.fromScan || latencySamples >= MAX_LATENCY_SAMPLES_PER_PERIOD) return;
+	if (typeof committedAt !== 'number' || update.fromScan) return;
+	const now = Date.now();
+	if (now >= latencyWindowEndsAt) {
+		latencyWindowEndsAt = now + 1000;
+		latencySamples = 0;
+	} else if (latencySamples >= MAX_LATENCY_SAMPLES_PER_SECOND) return;
 	latencySamples++;
 	// the commit clock can lead this thread's Date.now() by a millisecond or two
-	const age = Date.now() - committedAt;
+	const age = now - committedAt;
 	recordAction(age > 0 ? age : 0, DELIVERY_LATENCY_METRIC);
 }
 
-/** What `SubscriptionsSession.addBacklogTo` accumulates over a thread's connected sessions. */
 export interface BacklogTotals {
 	subscriptions: number;
 	unacknowledged: number;
@@ -128,9 +129,12 @@ interface ReportedConnection {
 	session: { addBacklogTo(totals: BacklogTotals): void } | undefined;
 }
 
-/** The thread's delivery-health gauges, from one walk of its live connections at each analytics flush. */
+/**
+ * The thread's delivery-health gauges, from one walk of its live connections at each analytics flush. Sums go in a
+ * `byThread` row, which aggregation sums across threads; per-session maxima go in a `perThread` row, since a sum of
+ * maxima across threads would overstate them.
+ */
 export function reportDeliveryHealth(metrics: any[], connections: Iterable<ReportedConnection>) {
-	latencySamples = 0;
 	const totals: BacklogTotals = {
 		subscriptions: 0,
 		unacknowledged: 0,
@@ -143,21 +147,24 @@ export function reportDeliveryHealth(metrics: any[], connections: Iterable<Repor
 	let waitingOnDrain = 0;
 	for (const { socket, session } of connections) {
 		if ((socket?._socket ?? socket)?.writableNeedDrain) waitingOnDrain++;
-		// undefined until the CONNECT is accepted; before that it is a pending promise in mqtt.ts, never here
 		if (session === undefined) continue;
 		connected++;
 		session.addBacklogTo(totals);
 	}
 	if (connected === 0 && waitingOnDrain === 0) return;
-	metrics.push({ metric: SUBSCRIPTIONS_METRIC, subscriptions: totals.subscriptions, byThread: true });
+	metrics.push({ metric: 'mqtt-subscriptions', subscriptions: totals.subscriptions, byThread: true });
 	metrics.push({
-		metric: BACKLOG_METRIC,
+		metric: 'mqtt-backlog',
 		unacknowledged: totals.unacknowledged,
-		maxUnacknowledged: totals.maxUnacknowledged,
 		queued: totals.queued,
-		maxQueued: totals.maxQueued,
-		maxAge: totals.oldestCommittedAt === Infinity ? 0 : Math.max(0, Date.now() - totals.oldestCommittedAt),
 		waitingOnDrain,
 		byThread: true,
+	});
+	metrics.push({
+		metric: 'mqtt-backlog-peak',
+		maxUnacknowledged: totals.maxUnacknowledged,
+		maxQueued: totals.maxQueued,
+		maxAge: totals.oldestCommittedAt === Infinity ? 0 : Math.max(0, Date.now() - totals.oldestCommittedAt),
+		perThread: true,
 	});
 }
