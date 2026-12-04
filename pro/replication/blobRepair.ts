@@ -20,6 +20,7 @@ const REPAIR_RETRY_MAX_MS = 1000;
 // Do not stop the sweep when this budget is spent: a later record may still be repairable.
 const REPAIR_PACING_BUDGET_MS = 60_000;
 const REPAIR_UNPACED_WARN_EVERY = 100;
+const REPAIR_ORIGINLESS_PEER_LIMIT = 3;
 
 export function createRepairPacing(deps: { now?: () => number; random?: () => number } = {}) {
 	let backoff: Backoff | undefined;
@@ -55,7 +56,8 @@ export async function repairBlobs(
 	let failed = 0;
 	let noConnection = 0;
 	const pacing = createRepairPacing({ now: deps.now });
-	const peersWithoutOrigin = new WeakSet<object>();
+	// Consecutive answers without an origin, per peer: one unnameable origin is not an older peer.
+	const originlessAnswers = new WeakMap<object, number>();
 	let pacingSpent = false;
 
 	for await (const { tableName, table, recordId } of findIncompleteBlobRefs(database, dbName)) {
@@ -112,7 +114,8 @@ export async function repairBlobs(
 		let peerRepaired = false;
 		for (const connection of peerConnections) {
 			try {
-				if (peersWithoutOrigin.has(connection)) continue;
+				if (deps.shouldStop?.()) break;
+				if ((originlessAnswers.get(connection) ?? 0) >= REPAIR_ORIGINLESS_PEER_LIMIT) continue;
 				const entry = await connection.getRecord({
 					table,
 					id: recordId,
@@ -122,14 +125,14 @@ export async function repairBlobs(
 					repairOrigin,
 				});
 				if (!entry?.value) continue; // peer doesn't have the record
-				if (entry.originNode == null && !peersWithoutOrigin.has(connection)) {
-					peersWithoutOrigin.add(connection);
+				const originless = entry.originNode == null ? (originlessAnswers.get(connection) ?? 0) + 1 : 0;
+				originlessAnswers.set(connection, originless);
+				if (originless === REPAIR_ORIGINLESS_PEER_LIMIT)
 					logger.warn?.(
 						'Peer',
 						connection.nodeName ?? connection.url,
 						'does not report record origins (an older version), so blobs cannot be repaired in place from it'
 					);
-				}
 
 				await entry.blobsSettled;
 				if (!(await isBlobComplete(target))) continue;
