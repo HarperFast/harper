@@ -28,6 +28,13 @@ import {
 	validateCheckpoint,
 	type SubscriptionCheckpoint,
 } from '../resources/subscriptionCheckpoint.ts';
+import {
+	LATENCY_SAMPLE_STRIDE,
+	MQTT_REASON,
+	markClose,
+	sampleDeliveryLatency,
+	type BacklogTotals,
+} from './mqttMetrics.ts';
 
 const SETTLED: Promise<void> = Promise.resolve();
 const AWAITING_ACKS_HIGH_WATER_MARK = 100;
@@ -351,6 +358,7 @@ const DELIVERIES_PER_TURN = 1000;
  * messages come back as one burst of PUBRECs whose saves queue behind each other.
  */
 const QOS_2_DELIVERY_WEIGHT = Math.ceil(DELIVERIES_PER_TURN / 16);
+let latencyCountdown = LATENCY_SAMPLE_STRIDE;
 let deliveriesSinceYield = 0;
 let budgetResetScheduled = false;
 /** Counts a delivery at `qos` against this turn's budget: true once it is spent. */
@@ -872,6 +880,10 @@ class SubscriptionsSession {
 		)
 			return SKIPPED;
 		if (delivery.filter && !delivery.filter(update)) return SKIPPED;
+		if (--latencyCountdown === 0) {
+			latencyCountdown = LATENCY_SAMPLE_STRIDE;
+			sampleDeliveryLatency(update);
+		}
 		let messageId;
 		let dup = false;
 		if (delivery.needsAck) {
@@ -947,6 +959,27 @@ class SubscriptionsSession {
 	}
 	pendingDeliveries(): number {
 		return (this.awaitingAcks?.size ?? 0) + (this.awaitingCompletion?.size ?? 0);
+	}
+	addBacklogTo(totals: BacklogTotals) {
+		totals.subscriptions += this.subscriptions.length;
+		const unacknowledged = this.pendingDeliveries();
+		totals.unacknowledged += unacknowledged;
+		if (unacknowledged > totals.maxUnacknowledged) totals.maxUnacknowledged = unacknowledged;
+		// a durable session's acknowledgements carry their commit time, and are kept in the order they were sent
+		if (this.awaitingAcks?.size > 0) {
+			const sentFirst = this.awaitingAcks.values().next().value?.timestamp;
+			if (sentFirst < totals.oldestCommittedAt) totals.oldestCommittedAt = sentFirst;
+		}
+		let queued = 0;
+		for (const subscription of this.subscriptions) {
+			const queue = subscription.queue;
+			if (!(queue?.length > 0)) continue;
+			queued += queue.length;
+			const committedAt = queue[0]?.localTime;
+			if (committedAt < totals.oldestCommittedAt) totals.oldestCommittedAt = committedAt;
+		}
+		totals.queued += queued;
+		if (queued > totals.maxQueued) totals.maxQueued = queued;
 	}
 	priorDelivery(_update, _topic?: string): number | undefined {
 		return undefined;
@@ -1129,6 +1162,7 @@ class SubscriptionsSession {
 				clearTimeout(this.keepaliveTimer);
 				this.keepaliveTimerFor = this.keepalive;
 				this.keepaliveTimer = setTimeout(() => {
+					markClose(this.socket, MQTT_REASON.KEEPALIVE_TIMEOUT);
 					if (this.socket?.destroy) this.socket.destroy(new Error('Keepalive timeout'));
 					else this.socket?.terminate();
 				}, this.keepalive * 1500);
@@ -2432,6 +2466,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 	/** Hands the session to a newer connection on this thread: its positions are saved, in `writes`, and it saves nothing after. */
 	yieldTo() {
 		if (!this.terminated) {
+			markClose(this.socket, MQTT_REASON.TAKEOVER);
 			const changed = this.advancePositions();
 			this.terminated = true;
 			this.stopCheckpoints();
@@ -2441,6 +2476,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 	}
 	supersede() {
 		if (this.terminated) return;
+		markClose(this.socket, MQTT_REASON.TAKEOVER);
 		this.terminated = true;
 		// the record is another connection's now, or a clean start deleted it
 		this.discarded = true;
