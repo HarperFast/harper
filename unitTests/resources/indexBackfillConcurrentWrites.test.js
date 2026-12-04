@@ -4,7 +4,7 @@ require('../testUtils');
 const assert = require('node:assert');
 const { Worker } = require('node:worker_threads');
 const { setupTestDBPath } = require('../testUtils');
-const { closeDatabase, resetDatabases } = require('#src/resources/databases');
+const { closeDatabase, getDatabases, resetDatabases } = require('#src/resources/databases');
 const { loadGQLSchema } = require('#src/resources/graphql');
 const manageThreads = require('#src/server/threads/manageThreads');
 const { setMainIsWorker } = manageThreads;
@@ -77,7 +77,7 @@ function schema(name, indexed) {
 }
 async function declare(name, indexed) {
 	await loadGQLSchema(schema(name, indexed));
-	return databases[DATABASE][name];
+	return getDatabases()[DATABASE][name];
 }
 async function populate(Table, rows = ROWS) {
 	for (let i = 0; i < rows; i += 100)
