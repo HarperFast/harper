@@ -198,7 +198,6 @@ describe('Subscriptions routed by id pattern', () => {
 		await subscribe('site/+/temp', received);
 		const prefixed = [];
 		await subscribe('site/+/temp/#', prefixed);
-		// a topic level is a string, so the number 7 does not match the level '7'
 		const typed = [];
 		await subscribe('site/+/7', typed);
 		await T.publish(['site', 'g', 7], { name: 'numeric bound level' });
@@ -386,7 +385,7 @@ describe('Subscriptions routed by id pattern', () => {
 		const { T, name } = createTopicTable();
 		class Checked extends T {
 			async allowRead(user, target, context) {
-				(await T.subscribe({ id: 'elsewhere/', isCollection: true }, context)).end();
+				(await T.subscribe(target, context)).end();
 				return super.allowRead(user, target, context);
 			}
 			async subscribe(target) {

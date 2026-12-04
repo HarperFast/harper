@@ -714,8 +714,10 @@ class SubscriptionsSession {
 		// a table's static subscribe runs another
 		let subscribeMethod: unknown;
 		if (idPattern !== undefined)
-			context[RESOLVED_SUBSCRIBER] = (_resolved: unknown, target: unknown, method: unknown) => {
-				if (target !== request) return; // another dispatch on this context, such as one an allowRead makes
+			context[RESOLVED_SUBSCRIBER] = (resolved: any, target: unknown, method: unknown) => {
+				// another dispatch on this context, such as one an allowRead makes, has another target or class
+				if (target !== request || resolved?.constructor !== ((request.isCollection && resource.Collection) || resource))
+					return;
 				context[RESOLVED_SUBSCRIBER] = undefined;
 				subscribeMethod = method;
 			};
