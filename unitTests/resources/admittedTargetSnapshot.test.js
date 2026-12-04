@@ -144,7 +144,6 @@ describe('admittedTargetSnapshot', () => {
 		}
 	}
 
-	// equal keys must mean equal copies, or one subscription's recheck would run against another's target
 	it('gives two targets one key only when cloneRequestTarget copies them alike', () => {
 		const tagged = Symbol('tag');
 		const nearMisses = [
