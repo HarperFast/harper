@@ -187,6 +187,14 @@ Harper automatically tracks the following metrics for all services. Applications
 | `connection`       | `ws`   | `disconnect` |        | %     | Percentage of explicit WebSocket disconnects     |
 | `bytes-sent`       | topic  | mqtt command | `mqtt` | bytes | Bytes sent for a given MQTT command and topic    |
 
+### Subscription Metrics
+
+<VersionBadge version="v5.4.4" />
+
+| `metric`                | `path`                | `method` | `type` | Unit  | Description                                                                                                                        |
+| ----------------------- | --------------------- | -------- | ------ | ----- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `subscription-overflow` | `sse`, `ws` or `mqtt` |          |        | count | Subscribers disconnected for falling more than [`subscriptions.maxQueuedEvents`](../configuration/options.md#subscriptions) behind |
+
 ### Replication Metrics
 
 | `metric`              | `path`              | `method`      | `type`    | Unit  | Description                                                |
