@@ -1,0 +1,4 @@
+type Items @table(audit: true) @export {
+	id: ID @primaryKey
+	value: Int
+}
