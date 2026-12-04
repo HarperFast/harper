@@ -237,11 +237,15 @@ mediaTypes.set('text/yaml', {
 const ndjsonHandler = {
 	serializeStream(data: any, _response?: Response, request?: any) {
 		if (data?.[Symbol.iterator] || data?.[Symbol.asyncIterator]) {
-			countSubscriptionOverflow(data, 'ndjson');
+			const countsOverflow = countSubscriptionOverflow(data, 'ndjson');
 			return errorFrameStream(
 				data,
 				(msg: any) => JSONStringify(msg) + '\n',
-				(error) => JSONStringify({ $harperStreamError: streamErrorRecord(error) }) + '\n',
+				(error) => {
+					// thrown by a resource that forwards a subscription
+					if (!countsOverflow && error instanceof SubscriptionOverflowError) recordSubscriptionOverflow('ndjson');
+					return JSONStringify({ $harperStreamError: streamErrorRecord(error) }) + '\n';
+				},
 				request?.method === 'GET',
 				data instanceof IterableEventQueue ? isSubscriptionOverflow : undefined
 			);
@@ -298,13 +302,7 @@ const eventStreamHandler = {
 			iterable,
 			cursor ? tableEventSerializer(iterable, cursor, this.serialize) : this.serialize,
 			(error) => {
-				if (!countsOverflow && error instanceof SubscriptionOverflowError) {
-					try {
-						server.recordAnalytics?.(true, METRIC.SUBSCRIPTION_OVERFLOW, 'sse');
-					} catch (recordError) {
-						logger.warn?.('Could not record a subscription overflow', recordError);
-					}
-				}
+				if (!countsOverflow && error instanceof SubscriptionOverflowError) recordSubscriptionOverflow('sse');
 				return this.serialize({
 					event: 'harper-error',
 					data: streamErrorRecord(error),
@@ -688,12 +686,11 @@ export function serialize(responseData, request, responseObject, target?, resour
 				responseData.getColumns = getColumns;
 				if (appliedSelect) appliedSelects.set(responseData, appliedSelect);
 			}
-			let serialized = serializer.serializer.serializeStream(responseData, responseObject, request, target, resource);
-			if (responseData instanceof IterableEventQueue && !framesSubscriptionOverflow.has(serializer.serializer)) {
-				serialized = failOnOverflow(responseData, serialized);
-				countSubscriptionOverflow(responseData, 'http');
-			}
-			if (!canCompress) return serialized;
+			const serialized = serializer.serializer.serializeStream(responseData, responseObject, request, target, resource);
+			const failsOnOverflow =
+				responseData instanceof IterableEventQueue && !framesSubscriptionOverflow.has(serializer.serializer);
+			if (failsOnOverflow) countSubscriptionOverflow(responseData, 'http');
+			if (!canCompress) return failsOnOverflow ? failOnOverflow(responseData, serialized) : serialized;
 			// a handler may return a complete body (msgpack does for arrays)
 			if (typeof serialized === 'string' || serialized instanceof Uint8Array) responseBody = serialized;
 			else {
@@ -701,7 +698,7 @@ export function serialize(responseData, request, responseObject, target?, resour
 				const source = typeof serialized.pipe === 'function' ? serialized : Readable.from(serialized);
 				const compressed = pipelineOnRead(source, createBrotliCompress(brotliOptions(contentType)));
 				if (source[streamStartup]) compressed[streamStartup] = source[streamStartup];
-				return compressed;
+				return failsOnOverflow ? failOnOverflow(responseData, compressed) : compressed;
 			}
 		} else responseBody = serializer.serializer.serialize(responseData, responseObject, request, target, resource);
 	}
@@ -1086,14 +1083,22 @@ const isSubscriptionOverflow = (value: any) => value instanceof SubscriptionOver
  * also reaches a reader that stopped reading.
  */
 function failOnOverflow(queue: IterableEventQueue, output: any) {
+	// a complete body has nothing left to fail
+	if (typeof output === 'string' || output instanceof Uint8Array) return output;
 	if (typeof output?.destroy !== 'function' && !output?.[Symbol.asyncIterator] && !output?.[Symbol.iterator])
 		return output;
 	const stream = typeof output.destroy === 'function' ? output : Readable.from(output);
 	const onClose = () => {
 		if (!(queue.closedWith instanceof SubscriptionOverflowError)) return;
-		// nothing may be listening yet: the HTTP layer fails a body that reaches it destroyed, from its `errored`
-		if (stream.listenerCount('error') === 0) stream.once('error', () => {});
-		stream.destroy(queue.closedWith);
+		// runs from the subscription's 'close', which must reach its other listeners
+		try {
+			// nothing may be listening yet: the HTTP layer fails a body that reaches it destroyed, from its `errored`
+			if (typeof stream.listenerCount === 'function' && stream.listenerCount('error') === 0)
+				stream.once('error', () => {});
+			stream.destroy(queue.closedWith);
+		} catch (error) {
+			logger.warn?.('Could not fail a subscription response', error);
+		}
 	};
 	if (queue.closed) onClose();
 	// ahead of the resource's own listeners, so one that throws cannot skip it
@@ -1101,19 +1106,25 @@ function failOnOverflow(queue: IterableEventQueue, output: any) {
 	return stream;
 }
 
+<<<<<<< HEAD
 >>>>>>> b2e3276a6 (Fail a JSON, CBOR or MessagePack subscription response on overflow, and send nothing after an MQTT DISCONNECT)
+=======
+function recordSubscriptionOverflow(transport: string) {
+	// through the server: the analytics module's own imports lead back to this one
+	try {
+		server.recordAnalytics?.(true, METRIC.SUBSCRIPTION_OVERFLOW, transport);
+	} catch (error) {
+		logger.warn?.('Could not record a subscription overflow', error);
+	}
+}
+
+>>>>>>> 21b38664d (Settle the closing review: fail the outermost subscription body, guard the close observers, count forwarded NDJSON overflows, and keep a closing MQTT connection's grace)
 /** Counts an overflow when the subscription closes: a stream that stopped reading may never read its error. */
 function countSubscriptionOverflow(iterable: any, transport: string): boolean {
 >>>>>>> c52960d54 (Keep late-commit holds when an overflow discards them, and close a replay reader that falls behind the write rate)
 	if (!(iterable instanceof IterableEventQueue)) return false;
-	// through the server: the analytics module's own imports lead back to this one
 	const onClose = () => {
-		if (!(iterable.closedWith instanceof SubscriptionOverflowError)) return;
-		try {
-			server.recordAnalytics?.(true, METRIC.SUBSCRIPTION_OVERFLOW, transport);
-		} catch (error) {
-			logger.warn?.('Could not record a subscription overflow', error);
-		}
+		if (iterable.closedWith instanceof SubscriptionOverflowError) recordSubscriptionOverflow(transport);
 	};
 	if (iterable.closed) onClose();
 	else iterable.prependOnceListener('close', onClose);

@@ -974,6 +974,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				iterator?.return?.();
 				request._abort?.();
 			});
+			// runs from the subscription's 'close', which must reach its other listeners
 			const closeForOverflow = (error: SubscriptionOverflowError) => {
 				if (overflowed || closed) return;
 				overflowed = true;
@@ -983,7 +984,11 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				} catch (error) {
 					harperLogger.warn(errorForLog(error));
 				}
-				ws.close(WS_TRY_AGAIN_LATER, toCloseReason(errorToString(error)));
+				try {
+					ws.close(WS_TRY_AGAIN_LATER, toCloseReason(errorToString(error)));
+				} catch (error) {
+					harperLogger.warn(errorForLog(error));
+				}
 			};
 			try {
 				await chainCompletion;
@@ -1053,7 +1058,6 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					}
 				}
 			} catch (error) {
-				// thrown by a resource that forwards a subscription
 				if (error instanceof SubscriptionOverflowError) closeForOverflow(error);
 				else if (error.statusCode) {
 					if (error.statusCode === 500) harperLogger.warn(errorForLog(error));
