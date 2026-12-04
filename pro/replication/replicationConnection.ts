@@ -1832,6 +1832,10 @@ export function createRepairInflater(stream: Readable, expectedSize: number): Re
 		},
 	});
 	pipeline(stream, createInflate(), bounded, () => {});
+	// The receive stream's idle watchdog must reach the writer, which reads it from its own source.
+	(bounded as { blobStreamIdleTimeoutMs?: number }).blobStreamIdleTimeoutMs = (
+		stream as { blobStreamIdleTimeoutMs?: number }
+	).blobStreamIdleTimeoutMs;
 	return bounded;
 }
 
@@ -13378,9 +13382,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		const transferId = getBlobTransferId(remoteBlob);
 		const streamKey = getBlobTransferKey(blobId, transferId);
 		if (sweepDelivery && blobsInFlight.get(streamKey)?.connectedToBlob) {
-			// Yield to the live delivery, but let the sweep wait for its save before checking the stored file.
-			const liveBlob = blobsInFlight.get(streamKey).blob;
-			const liveSave = outstandingBlobsToFinish.find((tracked: any) => tracked.blobId === blobId);
+			const { blob: liveBlob, liveSave } = blobsInFlight.get(streamKey);
 			if (liveBlob && liveSave) (sweepSaves ??= new WeakMap()).set(liveBlob, liveSave);
 			return liveBlob;
 		}
@@ -13423,7 +13425,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		let repairingInPlace = false;
 		let sweepMinted = false;
 		if (blockedBySweep) {
-			// Hold the cursor without touching the sweep's stream; the re-delivery repairs the stored file.
 			repairDeclines['repair-stream-taken'] = (repairDeclines['repair-stream-taken'] ?? 0) + 1;
 			localBlob = repairTarget;
 			inPlaceRepairedBlobs.add(repairTarget);
@@ -13442,6 +13443,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				// A refused sweep repair falls back to a fresh save of this stream, so a sweep's inflater reads it
 				// only once the repair is accepted.
 				const sweepFeed = sweepDelivery && stream.codec ? new PassThrough() : undefined;
+				if (sweepFeed) (sweepFeed as any).blobStreamIdleTimeoutMs = stream.blobStreamIdleTimeoutMs;
 				const repairSource = stream.codec ? createRepairInflater(sweepFeed ?? stream, repairSize) : stream;
 				// The verification callback below runs lazily at stream-finish (core/resources/blob.ts), by
 				// which point a record-before-chunks race (record frame processed before this transfer's own
@@ -13693,6 +13695,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			} else {
 				(tracked as any).blobId = blobId;
 				outstandingBlobsToFinish.push(tracked);
+				stream.liveSave = tracked;
 			}
 		}
 		return localBlob;
