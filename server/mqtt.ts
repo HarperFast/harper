@@ -591,11 +591,12 @@ function emitMqttEvent(mqttSettings, type: string, ...args: any[]) {
 		mqttLog.warn?.(`Error emitting MQTT event '${type}':`, error);
 	}
 }
-/** A CONNECT on a connection accepted just before this worker's drain began. */
 function refuseDrainingConnect(connection: MqttConnection, protocolVersion: number, disconnected: boolean) {
 	liveConnections.delete(connection);
 	const { socket } = connection;
-	if (disconnected || socket.writableEnded || socket.destroyed) return;
+	// a WebSocket's readyState is numeric (1 is open); a net.Socket's is a string, so it is judged by writableEnded
+	const webSocketClosing = typeof socket.readyState === 'number' && socket.readyState !== 1;
+	if (disconnected || socket.writableEnded || socket.destroyed || webSocketClosing) return;
 	connection.mqttOptions.protocolVersion = protocolVersion;
 	try {
 		connection.send(generate({ cmd: 'connack', ...CONNACK_REFUSALS.unavailable } as any, connection.mqttOptions));
@@ -641,9 +642,17 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	numberOfConnections++;
 	const mqttOptions = { protocolVersion: 4 };
 	if (draining) {
+		// announced before an asynchronous admission step that the drain overtook
 		closeSocket(socket);
 		numberOfConnections--;
-		return { onMessage() {}, onClose() {} };
+		return {
+			onMessage() {},
+			onClose() {
+				if (disconnected) return;
+				disconnected = true;
+				emitMqttEvent(mqttSettings, 'disconnected', undefined, socket);
+			},
+		};
 	}
 	const connection: MqttConnection = { mqttOptions, send, socket };
 	liveConnections.add(connection);

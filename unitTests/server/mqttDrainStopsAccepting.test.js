@@ -113,19 +113,20 @@ describe('a draining worker stops accepting MQTT connections', () => {
 
 	afterEach(() => mqtt.resetShutdownDrainForTests());
 
-	function drainableMqtt() {
+	function drainableMqtt(network = {}) {
 		const port = nextPort++;
-		let webSocketListener;
+		let webSocketListener, socketListener;
+		const events = new EventEmitter();
 		// settings already present, so no process-wide shutdown drain is registered
 		mqtt.handleApplication({
-			options: { getAll: () => ({ network: { port }, webSocket: {} }) },
+			options: { getAll: () => ({ network: { port, ...network }, webSocket: {} }) },
 			server: {
-				socket: registerSocket,
+				socket: (listener, options) => registerSocket((socketListener = listener), options),
 				ws: (listener) => (webSocketListener = listener),
-				mqtt: { requireAuthentication: false, sessions: new Set(), events: new EventEmitter() },
+				mqtt: { requireAuthentication: false, sessions: new Set(), events },
 			},
 		});
-		return { port, webSocketListener };
+		return { port, webSocketListener, socketListener, events };
 	}
 
 	it('the MQTT shutdown drain refuses a TCP connection that arrives after it starts', async () => {
@@ -172,6 +173,56 @@ describe('a draining worker stops accepting MQTT connections', () => {
 				else assert.strictEqual(packet.returnCode, 3);
 				assert.strictEqual(await ended, true);
 			}
+		} finally {
+			await close();
+		}
+	});
+
+	it('a WebSocket CONNECT the close phase overtook is not answered', async () => {
+		const { webSocketListener } = drainableMqtt();
+		const handlers = {};
+		const sent = [];
+		const closes = [];
+		const ws = {
+			readyState: 1,
+			_socket: { remoteAddress: '127.0.0.1' },
+			send: (message) => sent.push(message),
+			close: (code) => closes.push(code),
+			on: (event, handler) => (handlers[event] = handler),
+		};
+		const asObject = { 'sec-websocket-protocol': 'mqtt' };
+		const request = { headers: { asObject, get: (name) => asObject[name.toLowerCase()] } };
+		webSocketListener(ws, request, Promise.resolve({ status: 200 }));
+		const close = await mqtt.prepareWills(Date.now() + 1000);
+		try {
+			ws.readyState = 2; // CLOSING
+			handlers.message(generate({ cmd: 'connect', protocolVersion: 5, clientId: 'overtaken' }));
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			assert.deepStrictEqual(sent, []);
+			assert.deepStrictEqual(closes, []);
+		} finally {
+			await close();
+		}
+	});
+
+	it('a connection announced before the drain and admitted after it also reports disconnected', async () => {
+		const { socketListener, events } = drainableMqtt({ mtls: { user: null, certificateVerification: false } });
+		const announced = [];
+		events.on('connection', () => announced.push('connection'));
+		events.on('disconnected', () => announced.push('disconnected'));
+		const socket = Object.assign(new EventEmitter(), {
+			authorized: true,
+			remoteAddress: '127.0.0.1',
+			getPeerCertificate: () => ({ subject: { CN: 'client' } }),
+			end: () => setImmediate(() => socket.emit('close')),
+		});
+		// verifyCertificate resolves on a later turn, after the drain has begun
+		const admitted = socketListener(socket);
+		const close = await mqtt.prepareWills(Date.now() + 1000);
+		try {
+			await admitted;
+			assert.ok(await waitFor(() => announced.length === 2));
+			assert.deepStrictEqual(announced, ['connection', 'disconnected']);
 		} finally {
 			await close();
 		}
