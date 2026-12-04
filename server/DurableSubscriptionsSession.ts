@@ -961,12 +961,6 @@ class SubscriptionsSession {
 		const unacknowledged = this.pendingDeliveries();
 		totals.unacknowledged += unacknowledged;
 		if (unacknowledged > totals.maxUnacknowledged) totals.maxUnacknowledged = unacknowledged;
-		// commits can be delivered out of order, so the oldest is not necessarily the first sent
-		if (this.awaitingAcks) {
-			for (const { timestamp } of this.awaitingAcks.values()) {
-				if (Number.isFinite(timestamp) && timestamp < totals.oldestCommittedAt) totals.oldestCommittedAt = timestamp;
-			}
-		}
 		let queued = 0;
 		for (const subscription of this.subscriptions) {
 			const queue = subscription.queue;
@@ -1844,6 +1838,15 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 			this.receivedCount--;
 		}
 		state.receivedThrough = through;
+	}
+	addBacklogTo(totals: BacklogTotals) {
+		super.addBacklogTo(totals);
+		// commits can be delivered out of order, so the oldest is not necessarily the first sent
+		if (this.awaitingAcks) {
+			for (const { timestamp } of this.awaitingAcks.values()) {
+				if (Number.isFinite(timestamp) && timestamp < totals.oldestCommittedAt) totals.oldestCommittedAt = timestamp;
+			}
+		}
 	}
 	needsAcknowledge(update, qos: number, messageId = this.newMessageId(), topic = update.topic) {
 		if (!this.awaitingAcks) this.awaitingAcks = new Map();
