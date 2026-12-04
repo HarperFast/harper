@@ -203,19 +203,23 @@ describe('Querying through Resource API', () => {
 		}
 		assert.equal(results.length, 1);
 	});
-	it('Ensure that we are yielding when querying data in a table', async function () {
+	it('a query within the event-loop budget does not take a turn per row (harper#3241)', async function () {
 		let results = [];
-		let yielded = false;
-		setImmediate(() => {
-			yielded = true;
-		});
+		let turns = 0;
+		let counting = true;
+		const tick = () => {
+			turns++;
+			if (counting) setImmediate(tick);
+		};
+		setImmediate(tick);
 		for await (let record of QueryTable.search({
 			conditions: [{ attribute: 'id', comparator: 'less_than_equal', value: 'id-3' }],
 		})) {
 			results.push(record);
 		}
-		assert(yielded);
+		counting = false;
 		assert.equal(results.length, 24);
+		assert.ok(turns < results.length, `${turns} event-loop turns for ${results.length} rows`);
 	});
 	it('Query data in a table with non-indexed property', async function () {
 		let results = [];

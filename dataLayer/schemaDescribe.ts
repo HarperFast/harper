@@ -13,6 +13,7 @@ const getDatabases = _getDatabases;
 import fs from 'fs-extra';
 import * as envMngr from '../utility/environment/environmentManager.ts';
 import { isOperationAuthorizationBypassed } from '../server/serverHelpers/operationAuthorizationState.ts';
+import { EventLoopBudget } from '../utility/eventLoopBudget.ts';
 
 try {
 	envMngr.initSync();
@@ -42,6 +43,9 @@ export async function describeAll(opObj: any = {}) {
 		const exact_count = opObj?.exact_count;
 		const skip_record_count = opObj?.skip_record_count;
 		const include_computed = opObj?.include_computed;
+		// a table's count checks its own budget, so counts too short to pause would carry the describe through every table;
+		// the check follows each table, so for...in skips a table dropped during the pause
+		const budget = new EventLoopBudget();
 		for (let schema in databases) {
 			schemaList[schema] = true;
 			if (!sysCall && !isSu && !bypassAuth) schemaPerms[schema] = opObj.hdb_user?.role?.permission[schema]?.describe;
@@ -61,6 +65,8 @@ export async function describeAll(opObj: any = {}) {
 				} catch (e) {
 					logger.error(e);
 				}
+				const pause = budget.pauseNow();
+				if (pause) await pause;
 			}
 		}
 
@@ -350,6 +356,7 @@ export async function describeSchema(describeSchemaObject: any) {
 		);
 	}
 	let results = Object.create(null);
+	const budget = new EventLoopBudget();
 	for (let tableName in schema) {
 		let table_perms;
 		if (schemaPerms && schemaPerms.tables[tableName]) {
@@ -370,6 +377,8 @@ export async function describeSchema(describeSchemaObject: any) {
 				results[data.name] = data;
 			}
 		}
+		const pause = budget.pauseNow();
+		if (pause) await pause;
 	}
 	return results;
 }

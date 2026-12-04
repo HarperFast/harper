@@ -22,6 +22,7 @@ import type { AggFn, Accumulator } from '../functions/registry.ts';
 import { compileExpr } from '../expressions/compile.ts';
 import { functionRegistry } from '../functions/registry.ts';
 import { EngineUnsupportedError } from '../errors.ts';
+import { EventLoopBudget } from '../../utility/eventLoopBudget.ts';
 
 export interface AggOpSpec {
 	name: string;
@@ -97,6 +98,8 @@ async function* runAggregate(
 	type Entry = { keys: unknown[]; accs: Accumulator[] };
 	const groups = new Map<string, Entry>();
 	let rowCount = 0;
+	const budget = new EventLoopBudget();
+	budget.pause();
 
 	for await (const row of input.execute(ctx)) {
 		if (++rowCount > maxHashRows) {
@@ -128,7 +131,11 @@ async function* runAggregate(
 		return;
 	}
 
+	const aggregated = budget.pauseNow();
+	if (aggregated) await aggregated;
 	for (const { keys, accs } of groups.values()) {
+		const pause = budget.pause();
+		if (pause) await pause;
 		const outputRow: Row = {};
 		for (let i = 0; i < groupKeyNames.length; i++) {
 			outputRow[groupKeyNames[i]] = keys[i];
