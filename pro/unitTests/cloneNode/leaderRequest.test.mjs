@@ -200,11 +200,11 @@ describe('requestLeader', function () {
 			assert.deepStrictEqual(await requestLeader(transport, { operation: 'list_ssh_keys' }), [{ name: 'key-1' }]);
 		});
 
-		it('leaves an object answer alone', async () => {
-			answer = Promise.resolve({ version: '5.4.0', requestId: 1 });
-			assert.deepStrictEqual(await requestLeader(transport, { operation: 'registration_info' }), {
-				version: '5.4.0',
-				requestId: 1,
+		it('drops the request id the socket adds to an object answer, which HTTP never sends', async () => {
+			answer = Promise.resolve({ http: { port: 9926 }, my_app: { urlPath: 'app' }, requestId: 1 });
+			assert.deepStrictEqual(await requestLeader(transport, { operation: 'get_configuration' }), {
+				http: { port: 9926 },
+				my_app: { urlPath: 'app' },
 			});
 		});
 	});
