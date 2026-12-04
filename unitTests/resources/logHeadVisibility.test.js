@@ -54,6 +54,11 @@ describe('Transaction log committed head visibility', function () {
 		let from = log.getStats().lastCommittedPosition;
 		while (!done) {
 			const head = log.getStats().lastCommittedPosition;
+			if (!head || !from) {
+				from ??= head;
+				await new Promise((resolve) => setImmediate(resolve));
+				continue;
+			}
 			// the state read starts after the head was read
 			const visible = db.getSync('counter') ?? 0;
 			// the last transaction below the head, read forward from the previous head
