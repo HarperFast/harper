@@ -74,16 +74,18 @@ async function runCrashChild(args) {
 	}
 }
 
-// Wrap Table.primaryStore.getRange so the test can observe the range runIndexing actually opens
-// (its `start` option and every key it visits) and optionally abort the scan partway. runIndexing
+// Wrap Table.primaryStore.getRange so the test can observe the ranges runIndexing actually opens
+// (the `start` option of the first and every key it visits) and optionally abort the scan partway. runIndexing
 // only reads the store after awaiting a schema-change signal and an event turn, so wrapping right
 // after table() returns is early enough.
 function observeRange(Tbl, { onKey, abortAfter } = {}) {
 	const store = Tbl.primaryStore;
 	const original = store.getRange;
 	const observed = { start: undefined, keys: [] };
+	let opened = false;
 	store.getRange = function (options) {
-		observed.start = options?.start;
+		if (!opened) observed.start = options?.start;
+		opened = true;
 		const inner = original.call(this, options);
 		return {
 			[Symbol.iterator]() {
@@ -697,6 +699,53 @@ describe('index backfill convergence (#2536)', () => {
 		}
 		assert.strictEqual(resumed.start, undefined, 'an unversioned checkpoint must force a full rebuild');
 	});
+
+	// Stamps 2 and 3 certified checkpoints of builds that could index a row a writer had since replaced
+	// (harper#2099), so the entries below such a checkpoint are not trusted either.
+	for (const stamp of [2, 3])
+		it(`rebuilds instead of resuming a checkpoint stamped ${stamp}, by a build that could race writers`, async () => {
+			const TABLE = 'BackfillUnguardedStamp' + stamp;
+			setupTestDBPath();
+			setMainIsWorker(true);
+			const declare = (indexed) =>
+				table({
+					table: TABLE,
+					database: DB,
+					attributes: [
+						{ name: 'id', isPrimaryKey: true },
+						{ name: 'tag', indexed },
+					],
+				});
+
+			let Tbl = declare(false);
+			let last;
+			for (let i = 0; i < 400; i++) last = Tbl.put({ id: 'k-' + pad(i), tag: 't-' + (i % 3) });
+			await last;
+			resetDatabases();
+			Tbl = declare(true);
+			await Tbl.indexingOperation;
+
+			const { key, value } = findDescriptor(Tbl, 'tag');
+			assert.strictEqual(value.checkpointAlgorithm, CHECKPOINT_ALGORITHM);
+			assert.notStrictEqual(CHECKPOINT_ALGORITHM, stamp);
+			value.indexingFailed = true;
+			value.lastIndexedKey = 'k-' + pad(200);
+			value.checkpointCertified = value.lastIndexedKey;
+			value.checkpointAlgorithm = stamp;
+			Tbl.dbisDB.putSync(key, value);
+
+			resetDatabases();
+			const Tbl2 = declare(true);
+			assert.ok(Tbl2.indexingOperation, 'a parked index should retrigger');
+			const resumed = observeRange(Tbl2);
+			try {
+				await Tbl2.indexingOperation;
+			} finally {
+				resumed.restore();
+			}
+			assert.strictEqual(resumed.start, undefined, 'the build must start from the first record');
+			assert.strictEqual(findDescriptor(Tbl2, 'tag').value.checkpointAlgorithm, CHECKPOINT_ALGORITHM);
+		});
 
 	it('resumes from the minimum of unequal persisted checkpoints, and scans everything when one is absent', async () => {
 		const TABLE = 'BackfillUnequalCheckpoints';
