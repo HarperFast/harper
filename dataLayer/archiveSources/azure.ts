@@ -139,13 +139,16 @@ export const azureSource: ArchiveSourceAdapter<AzureSpec> = {
 	fromCli(uri, _args, env) {
 		const custom = /^azure:\/\/([^/]+)\/([^/]+)\/(.+)$/.exec(uri);
 		const https = /^https:\/\/([a-z0-9]+)\.blob\.([^/?#]+)\/([^/?#]+)\/([^?#]+)$/i.exec(uri);
-		// a blob URL with a SAS in its query is a url source; with only a key in the environment, a shared-key one
-		if (!custom && !(https && env.HARPER_SOURCE_ACCOUNT_KEY)) return undefined;
+		// a blob URL with a SAS in its query is a url source; with the credential in the environment, an azure one
+		if (!custom && !(https && (env.HARPER_SOURCE_ACCOUNT_KEY || env.HARPER_SOURCE_SAS))) return undefined;
 		const [account, container, blob] = custom ? custom.slice(1) : [https![1], https![3], decodeURIComponent(https![4])];
 		const source: Record<string, unknown> = { type: 'azure', account, container, blob };
 		if (https && https[2].toLowerCase() !== DEFAULT_ENDPOINT_SUFFIX) source.endpoint_suffix = https[2];
+		// both set reaches the server as both, which it refuses rather than picking one
 		if (env.HARPER_SOURCE_SAS) source.sas = env.HARPER_SOURCE_SAS;
-		else source.credentials = { account_key: env.HARPER_SOURCE_ACCOUNT_KEY };
+		if (env.HARPER_SOURCE_ACCOUNT_KEY || !env.HARPER_SOURCE_SAS) {
+			source.credentials = { account_key: env.HARPER_SOURCE_ACCOUNT_KEY };
+		}
 		return source;
 	},
 };

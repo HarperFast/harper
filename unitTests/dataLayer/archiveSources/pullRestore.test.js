@@ -28,6 +28,7 @@ const { openArchiveFeed, sourceFailure } = require('#src/dataLayer/archiveSource
 const { MissingAwsSdkError } = require('#src/utility/AWS/awsSdkLoader');
 const { AcquisitionScope } = require('#src/dataLayer/archiveSources/scope');
 const { blobPath, sharedKeyAuthorization } = require('#src/dataLayer/archiveSources/azure');
+const { sourceFromCli } = require('#src/dataLayer/archiveSources/index');
 const { readRestoreReceipt, restoreReceiptPath } = require('#src/dataLayer/restoreReceipt');
 const { restoringMarkerPath } = require('#src/dataLayer/restoreMarker');
 const env = require('#src/utility/environment/environmentManager');
@@ -475,6 +476,52 @@ describeUnlessLmdb('restore_backup_archive pulling from a source', function () {
 			assert.strictEqual(failure.message, 'Fetching the archive from s3://b/k failed: HTTP 403');
 			assert.strictEqual(failure.statusCode, 400);
 			assert.strictEqual(failure.cause, undefined);
+		});
+	});
+
+	describe('the CLI forms', function () {
+		it('reads each URI as the source it names, with credentials from the environment', function () {
+			const blobUrl = 'https://acct.blob.core.windows.net/backups/dir/a%20b.tar.gz';
+			assert.strictEqual(sourceFromCli('ftp://host/x', {}, {}), undefined);
+			assert.deepStrictEqual(sourceFromCli('https://host/x?sig=1', {}, {}), {
+				type: 'url',
+				url: 'https://host/x?sig=1',
+			});
+			assert.deepStrictEqual(sourceFromCli(blobUrl, {}, {}), { type: 'url', url: blobUrl });
+			const azure = { type: 'azure', account: 'acct', container: 'backups', blob: 'dir/a b.tar.gz' };
+			assert.deepStrictEqual(sourceFromCli(blobUrl, {}, { HARPER_SOURCE_SAS: 'sv=1&sig=2' }), {
+				...azure,
+				sas: 'sv=1&sig=2',
+			});
+			assert.deepStrictEqual(sourceFromCli(blobUrl, {}, { HARPER_SOURCE_ACCOUNT_KEY: 'a2V5' }), {
+				...azure,
+				credentials: { account_key: 'a2V5' },
+			});
+			// both reach the server, which refuses the pair rather than picking one
+			const both = sourceFromCli(blobUrl, {}, { HARPER_SOURCE_SAS: 'sv=1&sig=2', HARPER_SOURCE_ACCOUNT_KEY: 'a2V5' });
+			assert.ok(both.sas && both.credentials);
+			assert.deepStrictEqual(sourceFromCli('azure://acct/backups/dir/x.tar.gz', {}, {}), {
+				type: 'azure',
+				account: 'acct',
+				container: 'backups',
+				blob: 'dir/x.tar.gz',
+				credentials: { account_key: undefined },
+			});
+			assert.deepStrictEqual(
+				sourceFromCli(
+					's3://b/dir/k.tar.gz',
+					{ region: 'auto', endpoint: 'https://r2.example' },
+					{ HARPER_SOURCE_ACCESS_KEY_ID: 'id', HARPER_SOURCE_SECRET_ACCESS_KEY: 'sk' }
+				),
+				{
+					type: 's3',
+					bucket: 'b',
+					key: 'dir/k.tar.gz',
+					region: 'auto',
+					endpoint: 'https://r2.example',
+					credentials: { access_key_id: 'id', secret_access_key: 'sk' },
+				}
+			);
 		});
 	});
 
