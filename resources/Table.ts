@@ -11745,7 +11745,11 @@ export function makeTable(options): TableResourceClass {
 					state.pendingRealTimeQueue = null;
 				}
 				// a resumed record's history goes out unpaced, and counting it would close the subscription on every reconnect
-				subscription.limitQueued(state.queueLimit);
+				const taken = state.replaySent - (subscription.queue?.length ?? 0);
+				subscription.limitQueued(
+					state.queueLimit,
+					Math.max(0, (state.pendingLag ?? 0) - (taken - (state.pendingTaken ?? 0)))
+				);
 				if (state.reloadPending) scheduleReloadResnapshot(state);
 				settleResume?.(isActive());
 				if (state.reportingProgress) goLive(subscription);

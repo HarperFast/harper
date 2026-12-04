@@ -36,8 +36,9 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 	consumer: { wake(): void; closed(): void } | null = null;
 	declare maxQueued: number;
 	/**
-	 * `maxQueued` plus the events already queued when the limit was set, counting down as the consumer takes them, so
-	 * the limit applies to what is queued after it was set.
+	 * `maxQueued` plus the fewest events the consumer has left queued since the limit was set: the queue may grow
+	 * `maxQueued` past the lowest it has been, so a consumer working through a backlog faster than events arrive is
+	 * never closed, and one that falls `maxQueued` events behind is.
 	 */
 	declare queueCeiling: number;
 	constructor() {
@@ -68,9 +69,10 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 		}
 		return true;
 	}
-	limitQueued(maxQueued: number) {
+	/** `behind`: how many of the queued events the consumer is already behind on, out of the limit. */
+	limitQueued(maxQueued: number, behind = 0) {
 		this.maxQueued = maxQueued;
-		this.queueCeiling = maxQueued + (this.queue?.length ?? 0);
+		this.queueCeiling = maxQueued + Math.max(0, (this.queue?.length ?? 0) - behind);
 	}
 	overflow(): false {
 		this.close(new SubscriptionOverflowError() as any);
@@ -110,7 +112,10 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 		const message = queue?.length === 1 ? queue.pop() : queue?.shift();
 		if (!message) {
 			if (this.drainWaiters > 0) this.emit('drained');
-		} else if (this.queueCeiling > this.maxQueued) this.queueCeiling--;
+		} else {
+			const ceiling = this.maxQueued + queue.length;
+			if (this.queueCeiling > ceiling) this.queueCeiling = ceiling;
+		}
 		return message;
 	}
 

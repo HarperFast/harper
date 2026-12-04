@@ -261,16 +261,51 @@ describe('IterableEventQueue', () => {
 			assert.equal(seen.length, 10);
 		});
 
-		it('counts only what is queued after the limit is set, as the consumer takes the earlier events', () => {
+		it('lets the queue grow the limit past what was queued when it was set', () => {
 			const q = new IterableEventQueue();
 			for (let n = 0; n < 5; n++) q.send({ replayed: n });
 			q.limitQueued(2);
 			assert.equal(q.send({ live: 1 }), true);
 			assert.equal(q.send({ live: 2 }), true);
-			for (let n = 0; n < 5; n++) assert.deepEqual(q.getNextMessage(), { replayed: n });
-			assert.equal(q.queueCeiling, 2);
-			assert.equal(q.send({ live: 3 }), false, 'a third event queued after the limit was set overflows');
+			assert.equal(q.send({ live: 3 }), false);
 			assert.ok(q.closedWith instanceof SubscriptionOverflowError);
+		});
+
+		it('lets the queue grow the limit past the lowest the consumer has taken it to', () => {
+			const q = new IterableEventQueue();
+			for (let n = 0; n < 5; n++) q.send({ replayed: n });
+			q.limitQueued(2);
+			q.send({ live: 1 });
+			q.send({ live: 2 });
+			for (let n = 0; n < 5; n++) assert.deepEqual(q.getNextMessage(), { replayed: n });
+			assert.equal(q.queueCeiling, 4);
+			assert.equal(q.send({ live: 3 }), true);
+			assert.equal(q.send({ live: 4 }), true);
+			assert.equal(q.send({ live: 5 }), false);
+		});
+
+		it('starts a consumer already behind with only the rest of the limit', () => {
+			const q = new IterableEventQueue();
+			for (let n = 0; n < 5; n++) q.send({ n });
+			q.limitQueued(2, 1);
+			assert.equal(q.send({ live: 1 }), true);
+			assert.equal(q.send({ live: 2 }), false);
+		});
+
+		it('keeps a consumer that works through a backlog faster than events arrive, and closes a slower one', () => {
+			for (const [taking, arriving, closes] of [
+				[100, 50, false],
+				[50, 100, true],
+			]) {
+				const q = new IterableEventQueue();
+				for (let n = 0; n < 2500; n++) q.send({ n });
+				q.limitQueued(1000);
+				for (let round = 0; round < 60 && !q.closed; round++) {
+					for (let n = 0; n < taking; n++) q.getNextMessage();
+					for (let n = 0; n < arriving; n++) q.send({ live: n });
+				}
+				assert.equal(q.closed, closes, `taking ${taking} while ${arriving} arrive each round`);
+			}
 		});
 
 		it('drops the allowance for earlier events once a data listener takes them all', () => {

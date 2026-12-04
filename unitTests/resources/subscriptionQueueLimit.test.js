@@ -160,6 +160,29 @@ describe('Table subscription queued event limit', function () {
 			);
 		});
 
+		it('keeps a reader that keeps pace through the backlog its replay hands off', async () => {
+			const T = newTable();
+			await writeAll(3000, (i) => T.put(`seed${i}`, { value: i }));
+			const subscription = await subscribe(T, { isCollection: true });
+			let written = 0;
+			while (subscription.state.pendingRealTimeQueue) {
+				await waitFor(() => subscription.drainWaiters > 0 || !subscription.state.pendingRealTimeQueue);
+				if (!subscription.state.pendingRealTimeQueue) break;
+				while (subscription.getNextMessage());
+				await writeAll(100, () => T.publish(`live${written}`, { value: written++ }));
+			}
+			assert.equal(subscription.closed, false);
+			const backlog = subscription.queue.length;
+			assert.ok(backlog > 2 * LIMIT, `the replay handed off ${backlog} events`);
+			while (subscription.queue.length > 100 && !subscription.closed) {
+				for (let n = 0; n < 100; n++) subscription.getNextMessage();
+				const arrived = subscription.queue.length + 50;
+				await writeAll(50, () => T.publish(`live${written}`, { value: written++ }), { everyEventCounted: true });
+				await waitFor(() => subscription.closed || subscription.queue.length >= arrived);
+			}
+			assert.equal(subscription.closed, false);
+		});
+
 		it('credits every wait a reader ends against the live events that arrived while the replay waited', async () => {
 			const T = newTable();
 			const rows = 2000;
