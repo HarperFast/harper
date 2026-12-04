@@ -11244,7 +11244,9 @@ export function makeTable(options): TableResourceClass {
 										// a log created since the save was never read, and so was one past its cursor with none here
 										const sent = savedCursors.sentThrough.get(logName);
 										const place = sent && replayRange.lastPlaceBefore();
-										arrivedAfterSave = !sent || (place.sequence - sent.sequence || place.offset - sent.offset) >= 0;
+										// a place that could not be found counts as never sent: sent again rather than lost
+										arrivedAfterSave =
+											!sent || !place || (place.sequence - sent.sequence || place.offset - sent.offset) >= 0;
 										// sent before the save with a key below every held delivery's: it was taken
 										if (!arrivedAfterSave && auditRecord.txnLogKey <= savedCursors.takenThrough) continue;
 									}
@@ -11780,15 +11782,14 @@ export function makeTable(options): TableResourceClass {
 					throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
 				if (auditRecord.tableId !== tableId || auditRecord.type === 'evict') return;
 				if (isLockControlType(auditRecord.type)) return;
-				const isReload = auditRecord.type === 'reload';
-				const id = isReload ? null : auditRecord.recordId;
+				// rows a reload copied have no history a read could deliver
+				if (auditRecord.type === 'reload') throw new ResumeHistoryUnavailableError(RELOAD_REFUSAL);
+				const id = auditRecord.recordId;
 				// a record whose id failed to decode, or decoded to null, can not be ruled out of the scope either
-				if (id == null && !isReload && auditRecord.type !== 'message')
+				if (id == null && auditRecord.type !== 'message')
 					throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
-				if (!isReload && !inScope(id)) return;
-				const event: any = isReload
-					? { id: null, type: 'reload', localTime: auditRecord.txnLogKey, version: auditRecord.version }
-					: eventFromAudit(state, id, auditRecord, auditRecord.txnLogKey, undefined, true);
+				if (!inScope(id)) return;
+				const event: any = eventFromAudit(state, id, auditRecord, auditRecord.txnLogKey, undefined, true);
 				if (!event) return;
 				const place = range.lastPlaceBefore();
 				if (!place) throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
@@ -13940,7 +13941,9 @@ export function makeTable(options): TableResourceClass {
 					// a transaction delimiter is no log entry, and a transaction this joined part way through is not whole here
 					if (auditRecord.txnLogKey !== undefined && !inJoinedTransaction(state.subscription, auditRecord.txnLogKey)) {
 						// a damaged key can decode to null, which names no record
-						if (id == null && auditRecord.type !== 'message' && auditRecord.type !== 'reload')
+						// rows a reload copied have no history a position could resume through
+						if (auditRecord.type === 'reload') throw new ResumeHistoryUnavailableError(RELOAD_REFUSAL);
+						if (id == null && auditRecord.type !== 'message')
 							throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
 						const place = dispatchingPlaceBefore();
 						if (!place) throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
@@ -13992,7 +13995,6 @@ export function makeTable(options): TableResourceClass {
 	/** Whether a replayed entry's id is in the subscription's scope, as live routing decides it. */
 	function replayScope(thisId: Id, isCollection: boolean, onlyChildren: boolean | undefined): (id: Id) => boolean {
 		const subscribedKey = keyArrayToString(thisId);
-		// the walk `notifyFromTransactionData` makes
 		return (id: Id): boolean => {
 			let key = keyArrayToString(id);
 			let ancestorLevel = 0;
