@@ -189,7 +189,9 @@ import {
 	isReadOnlyMode,
 	requestComputedIndexRepair,
 	catalogExpiryBackfilledBefore,
+	catalogExpiryCutoff,
 	recordExpiryBackfill,
+	recordExpiryCutoff,
 	catalogDeclaresExpiresAt,
 	type StorageEngine,
 } from './databases.ts';
@@ -994,16 +996,14 @@ function copiesFieldExpiry(dataVersion: string): boolean {
 	const [stage, number] = prerelease.split('.');
 	return stage === 'rc' || (stage === 'beta' && Number(number) >= 2);
 }
-// a history with no version that copies the field yet: this process is the first, so its start is the cutoff
-let unrecordedCopyStart: number | undefined;
 /**
  * When this node first ran a build that copies @expiresAt fields into entry headers: the write time of its
- * first hdb_info row at such a version (now, if there is none yet). Only an older row was written by a build
- * that kept the expiry in the field alone. A later row with no header expiry can be an explicit `expiresAt: -1`
- * (which encodes the same) or the work of a build the node was downgraded to: neither is converted. Undefined
- * with no version history.
+ * first hdb_info row at such a version. Only an older row was written by a build that kept the expiry in the
+ * field alone. A later row with no header expiry can be an explicit `expiresAt: -1` (which encodes the same) or
+ * the work of a build the node was downgraded to: neither is converted. Null when the node was installed at such
+ * a version (it wrote no such row); undefined until such a row is recorded, which startup does before workers.
  */
-function fieldExpiryCutoff(): number | undefined {
+function fieldExpiryCutoff(): number | null | undefined {
 	const hdbInfo = (databases as any).system?.hdb_info;
 	if (!hdbInfo) return;
 	const rows = Array.from(hdbInfo.primaryStore.getRange({ start: false, versions: true }) as Iterable<Entry>).sort(
@@ -1013,11 +1013,12 @@ function fieldExpiryCutoff(): number | undefined {
 	for (const { value, version } of rows) {
 		const dataVersion = value?.data_version_num;
 		if (dataVersion == null || dataVersion === '') continue;
-		recorded = true;
-		if (copiesFieldExpiry(String(dataVersion)))
+		if (copiesFieldExpiry(String(dataVersion))) {
+			if (!recorded) return null;
 			return Number.isFinite(value.__createdtime__) ? value.__createdtime__ : version;
+		}
+		recorded = true;
 	}
-	return recorded ? (unrecordedCopyStart ??= Date.now()) : undefined;
 }
 const ID_ALLOCATION_TRANSACTION_OPTIONS = { retryOnBusy: true };
 const LEGACY_HEADER_COLLISION = 0x42;
@@ -2663,7 +2664,7 @@ export function makeTable(options): TableResourceClass {
 	const pendingCleanupResolvers = new Set<() => void>();
 	let disposed = false;
 	let constructed = false;
-	// while the table declares @expiresAt: the catalog's backfill marker, else fieldExpiryCutoff()
+	// while the table declares @expiresAt: the catalog's cutoff, else fieldExpiryCutoff() (0 when that is null)
 	let legacyExpiryCutoff: number | undefined;
 	let legacyExpiryResolved = false;
 	let legacyExpiryReadWarned = false;
@@ -17177,11 +17178,13 @@ export function makeTable(options): TableResourceClass {
 		if (!legacyExpiryResolved) {
 			try {
 				const field = expiresAtProperty?.name;
-				legacyExpiryCutoff =
-					field === undefined
-						? undefined
-						: (catalogExpiryBackfilledBefore(TableResource, field) ?? fieldExpiryCutoff());
-				legacyExpiryResolved = field === undefined || legacyExpiryCutoff !== undefined;
+				let cutoff = field === undefined ? undefined : catalogExpiryCutoff(TableResource, field);
+				if (field !== undefined && cutoff === undefined) {
+					const nodeCutoff = fieldExpiryCutoff();
+					cutoff = nodeCutoff === null ? 0 : nodeCutoff;
+				}
+				legacyExpiryCutoff = cutoff;
+				legacyExpiryResolved = field === undefined || cutoff !== undefined;
 			} catch (error) {
 				legacyExpiryCutoff = undefined;
 				if (!legacyExpiryReadWarned)
@@ -17206,9 +17209,17 @@ export function makeTable(options): TableResourceClass {
 		const field = expiresAtProperty?.name;
 		if (field === undefined || expiryBackfillCompletion || !backfillMayRun(field)) return;
 		const cutoff = resolvedLegacyExpiryCutoff();
+		if (cutoff === undefined) return;
 		try {
-			// a marker from the node that converted a restored database also stands
-			if (cutoff === undefined || catalogExpiryBackfilledBefore(TableResource, field) !== undefined) return;
+			if (catalogExpiryBackfilledBefore(TableResource, field) !== undefined) return;
+			// no row is older than 0, so the table is done; otherwise the cutoff goes with the database, so a copy
+			// restored on another node is dated by this node's history, not that one's
+			if (cutoff === 0) {
+				recordExpiryBackfill(TableResource, 0, field);
+				return;
+			}
+			if (catalogExpiryCutoff(TableResource, field) === undefined && !recordExpiryCutoff(TableResource, cutoff, field))
+				return;
 		} catch (error) {
 			logger.warn?.(`Error reading the @expiresAt backfill state of ${tableName}`, error);
 			return;
