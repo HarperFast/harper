@@ -1,8 +1,9 @@
 /**
  * Before 5.2 an `@expiresAt` field was a record's only expiry; later builds read expiry from the record's header
- * alone. After an upgrade from harper@5.1.22, a record 5.1 wrote keeps its field's expiry: it is hidden once that
- * passes, the node copies the field into its header in the background, and the cleanup scan removes it. A write
- * after the upgrade that sets no expiry (`expiresAt: -1`) is not given its field's. Runs on RocksDB and LMDB.
+ * alone. After an upgrade from harper@5.1.22, the table's next cleanup scan copies each record's field into its
+ * header, or removes the record if the field has passed. Until that scan a 5.1 record is judged by its header,
+ * which has no expiry. A record written later with `expiresAt: -1` and a field is treated the same way. Runs on
+ * RocksDB and LMDB.
  *
  * Needs HARPER_LEGACY_51_PATH (dist/bin/harper.js of harper@5.1.22), as CI provides; skipped without it.
  *
@@ -89,44 +90,38 @@ for (const engine of ['rocksdb', 'lmdb'] as const) {
 				return [...response.body].sort();
 			}
 
-			test('the upgraded node copies each field into its record header', async () => {
+			test('the first scan after the upgrade copies each field into its record header, or removes the record', async () => {
+				await delay(Math.max(0, pastExpiresAt + 100 - Date.now()));
+				await maintenance({ action: 'scanEvery', seconds: 1 });
 				await waitFor(async () => (await rawEntry('legacy-future')).expiresAt === futureExpiresAt, {
 					timeout: 30_000,
 					message: 'legacy-future never got its field as its expiry',
 				});
-				const past = await rawEntry('legacy-past');
-				ok(!past.present || past.expiresAt === pastExpiresAt, JSON.stringify(past));
-				strictEqual((await rawEntry('legacy-none')).expiresAt, null, 'a record with no field gets no expiry');
-			});
-
-			test('a 5.1 record past its field is hidden from search and get, and the scan removes it', async () => {
-				await delay(Math.max(0, pastExpiresAt + 100 - Date.now()));
-				deepStrictEqual(await searchIds(), ['legacy-future', 'legacy-none']);
-				await client.reqRest('/Session/legacy-past').expect(404);
-				ok((await client.reqRest('/Session/legacy-future').expect(200)).body);
-				await maintenance({ action: 'scanEvery', seconds: 1 });
 				await waitFor(async () => !(await rawEntry('legacy-past')).present, {
 					timeout: 20_000,
 					message: 'the expired 5.1 record was never removed',
 				});
+				strictEqual((await rawEntry('legacy-none')).expiresAt, null, 'a record with no field gets no expiry');
+				deepStrictEqual(await searchIds(), ['legacy-future', 'legacy-none']);
+				await client.reqRest('/Session/legacy-past').expect(404);
+				ok((await client.reqRest('/Session/legacy-future').expect(200)).body);
 			});
 
-			test('a write after the upgrade that sets no expiry keeps none, through a scan and a restart', async () => {
+			test('a record written with expiresAt -1 and a field takes the field at the next scan', async () => {
 				await maintenance({
 					action: 'putWithNoExpiry',
 					record: { id: 'explicit', kind: 'a', expiresAt: Date.now() - 60_000 },
 				});
-				strictEqual((await rawEntry('explicit')).expiresAt, null);
-				ok((await client.reqRest('/Session/explicit').expect(200)).body);
-				// several scans at the 1 s interval set above
-				await delay(3_000);
-				ok((await rawEntry('explicit')).present, 'the cleanup scan removed a record with no expiry');
+				await maintenance({ action: 'putWithNoExpiry', record: { id: 'no-field', kind: 'a' } });
+				await waitFor(async () => !(await rawEntry('explicit')).present, {
+					timeout: 20_000,
+					message: 'the scan never removed a record past its field',
+				});
 				await killHarper(ctx);
 				await startHarper(ctx, { config, env: {} });
 				client = createApiClient(ctx.harper);
-				strictEqual((await rawEntry('explicit')).expiresAt, null);
-				ok((await client.reqRest('/Session/explicit').expect(200)).body);
-				deepStrictEqual(await searchIds(), ['explicit', 'legacy-future', 'legacy-none']);
+				strictEqual((await rawEntry('no-field')).expiresAt, null);
+				deepStrictEqual(await searchIds(), ['legacy-future', 'legacy-none', 'no-field']);
 			});
 		}
 	);

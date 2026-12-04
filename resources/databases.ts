@@ -1291,72 +1291,6 @@ export function stampTableCreatedTime(
 	if (written) table.createdTime = createdTime;
 	return written;
 }
-/**
- * Every row of this table older than this time that held a timestamp in the @expiresAt `field` has it in its
- * header, or was removed once past it (`recordExpiryBackfill`). The database carries it, so a restored copy keeps
- * the conversion the node that made it did.
- */
-export function catalogExpiryBackfilledBefore(
-	table: { dbisDB: any; tableName: string; primaryKey?: string },
-	field: string
-): number | undefined {
-	const row = primaryCatalogRowFor(table)?.value;
-	const before = row?.expiryBackfilledBefore;
-	if (row?.expiryBackfilledField !== field) return;
-	return Number.isFinite(before) ? before : undefined;
-}
-/**
- * The time before which a row of this table with no header expiry keeps it in the @expiresAt `field`: the
- * backfill marker, else the cutoff the first node that backfilled it recorded (`recordExpiryCutoff`).
- */
-export function catalogExpiryCutoff(
-	table: { dbisDB: any; tableName: string; primaryKey?: string },
-	field: string
-): number | undefined {
-	const backfilledBefore = catalogExpiryBackfilledBefore(table, field);
-	if (backfilledBefore !== undefined) return backfilledBefore;
-	const row = primaryCatalogRowFor(table)?.value;
-	if (row?.expiryCutoffField !== field) return;
-	return Number.isFinite(row.expiryCutoff) ? row.expiryCutoff : undefined;
-}
-/** Keeps a cutoff the catalog already has; false when the table is gone or dropping, or `field` is not its @expiresAt. */
-export function recordExpiryCutoff(
-	table: { dbisDB: any; tableName: string; primaryKey?: string; primaryStore: any },
-	cutoff: number,
-	field: string
-): boolean {
-	const rootStore = table.primaryStore?.rootStore;
-	const attributesDbi = table.dbisDB;
-	if (!rootStore || !attributesDbi) return false;
-	return withCatalogWrite(rootStore, `expiry cutoff of '${table.tableName}'`, () => {
-		const row = primaryCatalogRowFor(table);
-		if (!row || row.value.dropping || !catalogDeclaresExpiresAt(table, field)) return false;
-		if (catalogExpiryCutoff(table, field) === undefined)
-			attributesDbi.putSync(row.key, { ...row.value, expiryCutoff: cutoff, expiryCutoffField: field });
-		return true;
-	});
-}
-/** Whether the catalog, not only this thread's schema, has `field` as the table's @expiresAt. */
-export function catalogDeclaresExpiresAt(table: { dbisDB: any; tableName: string }, field: string): boolean {
-	return table.dbisDB?.getSync(`${table.tableName}/${field}`)?.expiresAt === true;
-}
-/** False when the table is gone or dropping, or `field` is no longer its @expiresAt. */
-export function recordExpiryBackfill(
-	table: { dbisDB: any; tableName: string; primaryKey?: string; primaryStore: any },
-	before: number,
-	field: string
-): boolean {
-	const rootStore = table.primaryStore?.rootStore;
-	const attributesDbi = table.dbisDB;
-	if (!rootStore || !attributesDbi) return false;
-	return withCatalogWrite(rootStore, `expiry backfill of '${table.tableName}'`, () => {
-		const row = primaryCatalogRowFor(table);
-		if (!row || row.value.dropping || !catalogDeclaresExpiresAt(table, field)) return false;
-		if (!(catalogExpiryBackfilledBefore(table, field) >= before))
-			attributesDbi.putSync(row.key, { ...row.value, expiryBackfilledBefore: before, expiryBackfilledField: field });
-		return true;
-	});
-}
 /** The time a drop of this name carries for peers: its marker, or the live tombstone of a drop still completing. */
 export function pendingOrRecordedDropTime(databaseName: string, tableName: string): number | undefined {
 	const store = dropMarkerStoreFor(databaseName);
@@ -4743,10 +4677,6 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 
 	const hasHnswAtEntry = attributes.some((attribute) => attribute.indexed?.type === 'HNSW');
 	const declaresExpiresAt = attributes.some((attribute) => attribute.expiresAt);
-	const expiresAtField: string | undefined = attributes.find((attribute) => attribute.expiresAt)?.name;
-	// An existing table whose catalog does not yet declare @expiresAt (5.1 persisted the declared attribute): only
-	// rows written from now on carry it, so no row keeps its expiry in the field alone
-	let gainsExpiresAt = false;
 	const storedExpiresAt = () => {
 		if (Table?.attributes.some((attribute: any) => attribute.expiresAt)) return true;
 		for (const { value } of attributesDbi?.getRange({ start: tableName + '/', end: tableName + '0' }) ?? [])
@@ -5588,12 +5518,7 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 			primaryKeyAttribute.tableId = primaryStore.tableId;
 			if (generation) primaryKeyAttribute.generation = generation;
 			else delete primaryKeyAttribute.generation;
-			if (declaresExpiresAt) {
-				primaryKeyAttribute.expiryScan = true;
-				// every row of a new table is written with its @expiresAt field already in its header
-				primaryKeyAttribute.expiryBackfilledBefore = 0;
-				primaryKeyAttribute.expiryBackfilledField = expiresAtField;
-			}
+			if (declaresExpiresAt) primaryKeyAttribute.expiryScan = true;
 			Table = makeTable({
 				isBranch: Boolean(target.branch),
 				primaryStore,
@@ -5634,18 +5559,6 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 		}
 		const indices = Table.indices;
 		attributesDbi ??= internalDbisFor(rootStore, target);
-		gainsExpiresAt =
-			expiresAtField !== undefined &&
-			!deferredPrimaryRow &&
-			attributesDbi.getSync(`${tableName}/${expiresAtField}`)?.expiresAt !== true;
-		// ahead of the field's own row, whose @expiresAt ends the gaining: an interrupted declaration must not leave
-		// the field declared with the table's earlier rows still dated by the node's history
-		if (gainsExpiresAt && origin !== 'cluster') {
-			exclusiveLock();
-			const { key, descriptor } = persistedPrimaryDescriptor(attributesDbi);
-			if (descriptor && !tableIsDropping(descriptor, key))
-				attributesDbi.put(key, { ...descriptor, expiryBackfilledBefore: 0, expiryBackfilledField: expiresAtField });
-		}
 		// Any custom index is reopened: openIndex builds its state from the options.
 		const indexFor = (dbiKey: string, attribute: any) => {
 			const current = indices[attribute.name];
@@ -6232,7 +6145,6 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 				(replicaExpiration != null && replicaExpiration !== attributeDescriptor.replicaExpiration) ||
 				(replicaRefreshFraction != null && replicaRefreshFraction !== attributeDescriptor.replicaRefreshFraction) ||
 				(!attributeDescriptor.expiryScan && (declaresExpiresAt || storedExpiresAt())) ||
-				gainsExpiresAt ||
 				attribute.type !== attributeDescriptor.type)
 		) {
 			exclusiveLock();
@@ -6254,10 +6166,6 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 				storedExpiresAt()
 			)
 				updatedPrimaryAttribute.expiryScan = true;
-			if (gainsExpiresAt) {
-				updatedPrimaryAttribute.expiryBackfilledBefore = 0;
-				updatedPrimaryAttribute.expiryBackfilledField = expiresAtField;
-			}
 			if (expiration) updatedPrimaryAttribute.expiration = expiration;
 			else if (expiration === 0) delete updatedPrimaryAttribute.expiration;
 			if (eviction) updatedPrimaryAttribute.eviction = eviction;

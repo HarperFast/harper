@@ -4,10 +4,7 @@ const { setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
 const { makeTable: makeTableResource } = require('#src/resources/Table');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
-const { databases, catalogExpiryBackfilledBefore, recordExpiryBackfill } = require('#src/resources/databases');
 const { waitFor } = require('../waitFor');
-const { VERSION_REUSED } = require('#src/resources/RecordEncoder');
-const { setTimeout: sleep } = require('node:timers/promises');
 
 // A schema @expiresAt attribute must be authoritative over the table-level expiration default, in both
 // directions. Previously the field only armed a separate index-pruning sweep (which can only remove
@@ -271,173 +268,42 @@ describe(`@expiresAt rows expire by their entry header (${process.env.HARPER_STO
 		assert.strictEqual(await Table.get('expired'), null);
 	});
 
-	describe('a row written before 5.2', () => {
-		const infoIds = [];
-		async function recordDataVersion(version) {
-			const infoId = 1_000_000_000 + infoIds.length;
-			infoIds.push(infoId);
-			await hdbInfo().put(infoId, {
-				info_id: infoId,
-				data_version_num: version,
-				hdb_version_num: version,
-			});
-		}
-		// a unit run has no install, so no version history unless the test writes one
-		const hdbInfo = () =>
-			databases.system?.hdb_info ??
-			table({
-				database: 'system',
-				table: 'hdb_info',
-				attributes: [
-					{ name: 'info_id', isPrimaryKey: true },
-					{ name: 'data_version_num' },
-					{ name: 'hdb_version_num' },
-					{ name: '__createdtime__', assignCreatedTime: true },
-				],
-			});
-		after(async () => {
-			for (const infoId of infoIds) await hdbInfo().delete(infoId);
-		});
-		const attributes = (expiresAt) => [
+	it('gives a row with no header expiry its field expiry at the next cleanup scan, or removes it if past', async () => {
+		const attributes = [
 			{ name: 'id', isPrimaryKey: true },
-			{ name: 'expiresAt', expiresAt },
+			{ name: 'expiresAt', expiresAt: true },
 			{ name: 'kind', indexed: true },
 		];
-		// as 5.1 left it: the catalog declares the field @expiresAt and its rows keep their expiry in the field alone
-		function declareInCatalog(Table) {
-			const key = `${Table.tableName}/expiresAt`;
-			Table.dbisDB.putSync(key, { ...Table.dbisDB.getSync(key), expiresAt: true });
-		}
+		const Legacy = table({ table: 'ExpiresAtHeaderless', database: 'test', attributes });
+		const pastField = Date.now() - 60_000;
+		const futureField = Date.now() + 3_600_000;
+		// a header with no expiry and a field that holds one, as 5.1 wrote every @expiresAt row
+		const headerless = { expiresAt: -1 };
+		await Legacy.put('past', { id: 'past', expiresAt: pastField, kind: 'a' }, headerless);
+		await Legacy.put('future', { id: 'future', expiresAt: futureField, kind: 'a' }, headerless);
+		await Legacy.put('none', { id: 'none', kind: 'a' }, headerless);
+		// more than one stamp batch
+		for (let i = 0; i < 300; i++)
+			await Legacy.put(`bulk-${i}`, { id: `bulk-${i}`, expiresAt: futureField }, headerless);
+		await Legacy.primaryStore.committed;
+		for (const id of ['past', 'future', 'none'])
+			assert.strictEqual(Legacy.primaryStore.getEntry(id).expiresAt, undefined, 'precondition: no header expiry');
+		// until the scan reaches it, a row is judged by its header alone
+		assert.deepStrictEqual(await searchIds(Legacy), ['future', 'none', 'past']);
 
-		it('keeps its field expiry, before and after the backfill; a later explicit no-expiry write is left alone', async () => {
-			const Legacy = table({ table: 'ExpiresAtLegacy', database: 'test', attributes: attributes(false) });
-			const pastField = Date.now() - 60_000;
-			const futureField = Date.now() + 3_600_000;
-			// written while the field was not copied into the header, as 5.1 wrote every @expiresAt row
-			await Legacy.put('past', { id: 'past', expiresAt: pastField, kind: 'a' });
-			await Legacy.put('past-searched', { id: 'past-searched', expiresAt: pastField, kind: 'a' });
-			await Legacy.put('future', { id: 'future', expiresAt: futureField, kind: 'a' });
-			await Legacy.put('none', { id: 'none', kind: 'a' });
-			// past a stamp batch and a yield of the pass
-			for (let i = 0; i < 300; i++) await Legacy.put(`bulk-${i}`, { id: `bulk-${i}`, expiresAt: futureField });
-			await Legacy.primaryStore.committed;
-			for (const id of ['past', 'past-searched', 'future', 'none'])
-				assert.strictEqual(Legacy.primaryStore.getEntry(id).expiresAt, undefined, 'precondition: no header expiry');
-			await sleep(5);
-			await recordDataVersion('5.1.22');
-			// a 5.2.0 prerelease does not count as copying the field
-			await recordDataVersion('5.2.0-beta.1');
-			await recordDataVersion('5.2.0');
-			await sleep(5);
-			// written while the node ran a build that copies the field, then downgraded and upgraded again: it may be an
-			// explicit no-expiry write, so it is never converted
-			await Legacy.put('after-first-copy', { id: 'after-first-copy', expiresAt: pastField, kind: 'a' });
-			await recordDataVersion('5.1.22');
-			await recordDataVersion('5.5.0');
-			await sleep(5);
-			declareInCatalog(Legacy);
-
-			// a thread that does not own the cleanup never backfills: until the owner has, the field alone hides the row
-			setMainIsWorker(false);
-			try {
-				const Declared = table({ table: 'ExpiresAtLegacy', database: 'test', attributes: attributes(true) });
-				assert.strictEqual(Declared, Legacy);
-				await Legacy.put('explicit', { id: 'explicit', expiresAt: pastField, kind: 'a' }, { expiresAt: -1 });
-				await Legacy.primaryStore.committed;
-				assert.deepStrictEqual(await searchIds(Legacy), ['after-first-copy', 'explicit', 'future', 'none']);
-				assert.strictEqual(Legacy.primaryStore.getEntry('past-searched').expiresAt, undefined, 'not stamped yet');
-				assert.strictEqual(await Legacy.get('past'), null);
-				assert.ok(await Legacy.get('explicit'));
-			} finally {
-				setMainIsWorker(true);
-			}
-
-			Legacy._armCleanupScan();
-			await waitFor(() => catalogExpiryBackfilledBefore(Legacy, 'expiresAt') !== undefined, 10_000);
-			for (let i = 0; i < 300; i++)
-				assert.strictEqual(Legacy.primaryStore.getEntry(`bulk-${i}`).expiresAt, futureField);
-			assert.strictEqual(
-				Legacy.primaryStore.getEntry('past-searched'),
-				undefined,
-				'a row already past its field is removed'
-			);
-			assert.strictEqual(Legacy.primaryStore.getEntry('future').expiresAt, futureField);
-			// the value is unchanged, so its version still identifies it (full-text admission rejects a reused one)
-			assert.ok(!(Legacy.primaryStore.getEntry('future').metadataFlags & VERSION_REUSED));
-			assert.strictEqual(Legacy.primaryStore.getEntry('none').expiresAt, undefined);
-			assert.strictEqual(Legacy.primaryStore.getEntry('explicit').expiresAt, undefined);
-			assert.strictEqual(Legacy.primaryStore.getEntry('after-first-copy').expiresAt, undefined);
-			assert.ok(await Legacy.get('explicit'));
-			assert.deepStrictEqual(await searchIds(Legacy), ['after-first-copy', 'explicit', 'future', 'none']);
+		table({ table: 'ExpiresAtHeaderless', database: 'test', attributes, scanInterval: 0.02 });
+		await waitFor(() => Legacy.primaryStore.getEntry('past') === undefined, {
+			timeout: 10_000,
+			message: 'the scan never removed the row past its field',
 		});
-
-		it("dates rows by the marker of the node that converted a restored database, not this node's history", async () => {
-			for (const infoId of infoIds.splice(0)) await hdbInfo().delete(infoId);
-			const Restored = table({ table: 'ExpiresAtRestored', database: 'test', attributes: attributes(false) });
-			const converted = Date.now();
-			await sleep(5);
-			// explicit no-expiry writes on the node that converted this database, before its copy was restored here
-			await Restored.put('explicit-there', { id: 'explicit-there', expiresAt: Date.now() - 60_000, kind: 'a' });
-			await Restored.primaryStore.committed;
-			await sleep(5);
-			await recordDataVersion('5.1.22');
-			await recordDataVersion('5.5.0');
-			declareInCatalog(Restored);
-			assert.ok(recordExpiryBackfill(Restored, converted, 'expiresAt'));
-			setMainIsWorker(false);
-			try {
-				table({ table: 'ExpiresAtRestored', database: 'test', attributes: attributes(true) });
-				assert.ok(await Restored.get('explicit-there'));
-				assert.deepStrictEqual(await searchIds(Restored), ['explicit-there']);
-			} finally {
-				setMainIsWorker(true);
-			}
-			Restored._armCleanupScan();
-			await sleep(50);
-			assert.ok(Restored.primaryStore.getEntry('explicit-there'), 'no pass runs over a converted database');
-			assert.strictEqual(catalogExpiryBackfilledBefore(Restored, 'expiresAt'), converted);
+		await waitFor(() => Legacy.primaryStore.getEntry('bulk-299').expiresAt === futureField, {
+			timeout: 10_000,
+			message: 'the scan never stamped every row',
 		});
-
-		it('gives no expiry to rows written before the table declared @expiresAt', async () => {
-			for (const infoId of infoIds.splice(0)) await hdbInfo().delete(infoId);
-			const Gained = table({ table: 'ExpiresAtGained', database: 'test', attributes: attributes(false) });
-			await Gained.put('historical', { id: 'historical', expiresAt: Date.now() - 60_000, kind: 'a' });
-			await Gained.primaryStore.committed;
-			await sleep(5);
-			await recordDataVersion('5.1.22');
-			await recordDataVersion('5.5.0');
-			table({ table: 'ExpiresAtGained', database: 'test', attributes: attributes(true) });
-			assert.strictEqual(catalogExpiryBackfilledBefore(Gained, 'expiresAt'), 0);
-			await Gained.put('session', { id: 'session', expiresAt: Date.now() - 1_000, kind: 'a' });
-			await Gained.primaryStore.committed;
-			assert.ok(await Gained.get('historical'));
-			assert.deepStrictEqual(await searchIds(Gained), ['historical']);
-			Gained._armCleanupScan();
-			await sleep(50);
-			assert.ok(Gained.primaryStore.getEntry('historical'));
-		});
-
-		it('converts nothing on a node installed at a version that copies the field', async () => {
-			for (const infoId of infoIds.splice(0)) await hdbInfo().delete(infoId);
-			const Copied = table({ table: 'ExpiresAtCopiedOnly', database: 'test', attributes: attributes(false) });
-			// field-only rows such a node did not write itself: written elsewhere with explicit no-expiry, or by 5.1
-			await Copied.put('elsewhere', { id: 'elsewhere', expiresAt: Date.now() - 60_000, kind: 'a' });
-			await Copied.primaryStore.committed;
-			declareInCatalog(Copied);
-			await sleep(5);
-			await recordDataVersion('5.2.0');
-			table({ table: 'ExpiresAtCopiedOnly', database: 'test', attributes: attributes(true) });
-			await waitFor(() => catalogExpiryBackfilledBefore(Copied, 'expiresAt') !== undefined, 10_000);
-			assert.strictEqual(catalogExpiryBackfilledBefore(Copied, 'expiresAt'), 0);
-			assert.ok(await Copied.get('elsewhere'));
-			assert.deepStrictEqual(await searchIds(Copied), ['elsewhere']);
-			assert.ok(Copied.primaryStore.getEntry('elsewhere'));
-			// the cleanup owner creates a table under the catalog lock its backfill's catalog writes take
-			const started = performance.now();
-			const Created = table({ table: 'ExpiresAtCreatedOnOwner', database: 'test', attributes: attributes(true) });
-			assert.ok(performance.now() - started < 2_000, 'table creation waited on its own catalog lock');
-			await sleep(20);
-			assert.strictEqual(catalogExpiryBackfilledBefore(Created, 'expiresAt'), 0);
-		});
+		for (let i = 0; i < 300; i++) assert.strictEqual(Legacy.primaryStore.getEntry(`bulk-${i}`).expiresAt, futureField);
+		assert.strictEqual(Legacy.primaryStore.getEntry('future').expiresAt, futureField);
+		assert.deepStrictEqual(Legacy.primaryStore.getEntry('future').value.kind, 'a');
+		assert.strictEqual(Legacy.primaryStore.getEntry('none').expiresAt, undefined);
+		assert.deepStrictEqual(await searchIds(Legacy), ['future', 'none']);
 	});
 });
