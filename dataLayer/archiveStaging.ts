@@ -600,7 +600,6 @@ export function archiveRouter(
 						"The archive was made with exclude_blobs=true and carries no blob files. To restore its records over the blob files already in this database's blob paths, pass allow_engine_only=true; a record whose blob file is missing fails the restore unless accept_unverified_blobs=true is passed too"
 					);
 				}
-				// an engine-only archive carries no blob root, and its records address the source's by index all the same
 				if (manifest.blob_root_count > blobParts.length) {
 					throw new ClientError(
 						`The archive ${engineOnly ? 'was made from a database with' : 'has'} ${manifest.blob_root_count} blob root(s), but this instance has ${blobParts.length} blob path(s); configure matching storage.blobPaths before restoring`
@@ -788,6 +787,13 @@ export function verifyStagedSwap(record: StagedRecord, databaseDir: string, blob
 	if (record.parts[0].kind !== 'engine' || expected.join('\n') !== recorded.join('\n')) {
 		throw new ClientError(
 			`The archive was staged for ${recorded.join(', ')}, but this instance now places database '${record.database}' at ${expected.join(', ')} (storage.path or storage.blobPaths changed); restore the archive again`,
+			409
+		);
+	}
+	// admitted against the blob paths of the upload; a restart restore is applied under those of a later start
+	if (isEngineOnly(record) && record.manifest && record.manifest.blob_root_count > blobRoots.length) {
+		throw new ClientError(
+			`The archive was made from a database with ${record.manifest.blob_root_count} blob root(s), but this instance now has ${blobRoots.length} blob path(s) (storage.blobPaths changed); configure matching storage.blobPaths and resume the restore`,
 			409
 		);
 	}

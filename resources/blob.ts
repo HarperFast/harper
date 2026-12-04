@@ -2818,9 +2818,9 @@ export function getRootBlobPathsForDB(store: RootDatabase) {
  * have more than one blob root.
  */
 export function getBlobPathsForDatabaseName(databaseName: string): string[] {
-	const blobPaths: string[] = envGet(CONFIG_PARAMS.STORAGE_BLOBPATHS);
+	const blobPaths: string | string[] = envGet(CONFIG_PARAMS.STORAGE_BLOBPATHS);
 	if (blobPaths) {
-		return blobPaths.map((path) => join(path, databaseName));
+		return (Array.isArray(blobPaths) ? blobPaths : [blobPaths]).map((path) => join(path, databaseName));
 	}
 	return [join(getHdbBasePath(), 'blobs', databaseName)];
 }

@@ -301,8 +301,8 @@ backup with no manifest is incomplete: `list_backups` hides it and `verify_backu
 reject it. Restore uses the manifest's `blobs` flag, not a snapshot directory's presence. An
 engine-only backup or archive still records the source's `blob_root_count`, since its records address
 those roots by index and nothing else in it says how many there were; admission refuses a higher count
-than the target's before anything is replaced (`assertBlobSnapshotRestorable`, `admitManifest`). A
-recorded 0 predates this and is read as unknown. Engine/blob
+than the target's before anything is replaced (`assertBlobSnapshotRestorable`, `admitManifest`, and
+`verifyStagedSwap` again at apply). A recorded 0 is read as unknown: backups made before this say it. Engine/blob
 point-in-time skew remains best-effort: blob writes are not frozen.
 
 **Archive manifest (`dataLayer/backupArchiveManifest.ts`).** `harper-backup.json` is every

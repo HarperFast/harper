@@ -2,7 +2,7 @@ require('../testUtils');
 const assert = require('node:assert');
 const { randomBytes } = require('node:crypto');
 const { copyFileSync, statSync, truncateSync, unlinkSync, writeFileSync } = require('node:fs');
-const { sep } = require('node:path');
+const { join, sep } = require('node:path');
 const { RocksDatabase } = require('@harperfast/rocksdb-js');
 const { setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
@@ -12,11 +12,14 @@ const {
 	classifyRestoredBlobFile,
 	createCaptureMarker,
 	databasePaths,
+	getBlobPathsForDatabaseName,
 	getFilePathForBlob,
 	highestAuditedBlobFileId,
 	readBlobFileIdFloor,
 } = require('#src/resources/blob');
 const { waitFor } = require('../waitFor.js');
+const env = require('#src/utility/environment/environmentManager');
+const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 
 const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 const DATABASE = 'blobassess';
@@ -75,6 +78,21 @@ describe('restored blob assessment', function () {
 				for (const [store, paths] of resolved) databasePaths.set(store, paths);
 			}
 			assert.strictEqual(getFilePathForBlob(blob), path);
+		});
+	});
+
+	describe('storage.blobPaths given as one path', function () {
+		it('is one blob root, as a list of one is', function () {
+			const configured = env.get(CONFIG_PARAMS.STORAGE_BLOBPATHS);
+			const path = join(sep, 'srv', 'blobs');
+			try {
+				env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, path);
+				assert.deepStrictEqual(getBlobPathsForDatabaseName('data'), [join(path, 'data')]);
+				env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, [path]);
+				assert.deepStrictEqual(getBlobPathsForDatabaseName('data'), [join(path, 'data')]);
+			} finally {
+				env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, configured);
+			}
 		});
 	});
 

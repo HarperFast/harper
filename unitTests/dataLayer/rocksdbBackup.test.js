@@ -1435,6 +1435,7 @@ describe('rocksdbBackup', function () {
 			});
 
 			afterEach(function () {
+				if (!twoPaths) return;
 				for (const path of twoPaths) rmSync(path, { recursive: true, force: true });
 				env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, configured);
 			});
