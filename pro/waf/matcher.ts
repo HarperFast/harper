@@ -215,19 +215,27 @@ function hexDigitValue(code: number): number {
 	return -1;
 }
 
-function hasValidEscape(value: string): boolean {
-	for (let i = value.indexOf('%'); i !== -1 && i + 2 < value.length; i = value.indexOf('%', i + 1)) {
-		if (hexDigitValue(value.charCodeAt(i + 1)) !== -1 && hexDigitValue(value.charCodeAt(i + 2)) !== -1) return true;
-	}
-	return false;
-}
-
 /**
  * One WHATWG percent-decode: escaped bytes are read as UTF-8 (invalid sequences become U+FFFD) and a
  * `%` without two hex digits stays literal, so one malformed escape cannot keep the rest encoded.
  */
 function percentDecodeOnce(value: string): string {
-	if (!hasValidEscape(value)) return value;
+	let decoded = '';
+	let copiedTo = 0;
+	for (let i = value.indexOf('%'); i !== -1 && i + 2 < value.length; i = value.indexOf('%', i + 1)) {
+		const high = hexDigitValue(value.charCodeAt(i + 1));
+		const low = hexDigitValue(value.charCodeAt(i + 2));
+		if (high === -1 || low === -1) continue;
+		// a non-ASCII byte needs UTF-8 decoding over the whole byte sequence
+		if (high >= 8) return percentDecodeBytes(value);
+		decoded += value.slice(copiedTo, i) + String.fromCharCode(high * 16 + low);
+		copiedTo = i + 3;
+		i += 2;
+	}
+	return copiedTo === 0 ? value : decoded + value.slice(copiedTo);
+}
+
+function percentDecodeBytes(value: string): string {
 	const bytes = Buffer.from(value, 'utf8');
 	let length = 0;
 	for (let i = 0; i < bytes.length; i++) {
@@ -372,7 +380,6 @@ function normalizeIp(ip: string): string {
 	return ip;
 }
 
-/** Rule anchors and request addresses both fold ::ffff:0:0/96 to IPv4 through this. */
 function mappedIpv4(value: bigint): number {
 	return value >> 32n === 0xffffn ? Number(value & 0xffffffffn) : -1;
 }
@@ -569,13 +576,18 @@ function compileQueryCheck(
 let lastQuery: string | undefined;
 let lastParams: Map<string, string | string[]> | undefined;
 
-/** The anchors and every candidate's residuals read one parse of a request's query. */
+/** Cached for one evaluate() call only: releaseRequestQuery drops it so no query outlives its request. */
 function parseRequestQuery(query: string): Map<string, string | string[]> {
 	if (query !== lastQuery || lastParams === undefined) {
 		lastParams = parseQueryString(query);
 		lastQuery = query;
 	}
 	return lastParams;
+}
+
+function releaseRequestQuery(): void {
+	lastQuery = undefined;
+	lastParams = undefined;
 }
 
 function makeQueryResidual(query: WafNamedValueMatch[], errors: string[]): ResidualCheck | undefined {
@@ -1025,7 +1037,6 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 				}
 			}
 			if (v4value !== -1) {
-				for (const ruleIndex of v4CatchAll) candidateBuffer[candidateCount++] = ruleIndex;
 				if (v4Count > 0) {
 					let i = lowerBound(v4Starts, v4Count, v4value) - 1;
 					while (i >= 0 && v4PrefixMaxEnd[i] >= v4value) {
@@ -1033,6 +1044,8 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 						i--;
 					}
 				}
+				// last, where the walk used to reach a whole-space interval: equal priorities keep their order
+				for (const ruleIndex of v4CatchAll) candidateBuffer[candidateCount++] = ruleIndex;
 			} else if (hasV6Rules) {
 				if (v6value !== null) {
 					const exactList = v6Exact.get(v6value.toString());
@@ -1113,6 +1126,7 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 			if (methodList) for (const ruleIndex of methodList) candidateBuffer[candidateCount++] = ruleIndex;
 		}
 
+		if (lastParams !== undefined) releaseRequestQuery();
 		if (candidateCount === 0) return null; // the 99% path: no allocation above this line
 
 		// --- residual verification + action resolution (slow path) ---
@@ -1128,6 +1142,7 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 			if (rule.residual !== null && !rule.residual(request)) continue;
 			(matched ??= []).push(rule);
 		}
+		if (lastParams !== undefined) releaseRequestQuery();
 		if (matched === null) return null;
 		if (matched.length > 1) matched.sort((a, b) => a.priority - b.priority);
 

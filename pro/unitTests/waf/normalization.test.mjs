@@ -1,10 +1,3 @@
-/**
- * Request inputs and the rule literals compared with them share one normalization: percent-decoding
- * depth on path and query (harper#4870), IPv4-mapped IPv6 on rule anchors and request addresses
- * (harper#4869); request values are escaped where they reach a log line (harper#4879); and the rule
- * operations refuse a rule the engine would compile out (harper#4867).
- */
-
 import assert from 'node:assert';
 import {
 	canonicalizePath,
@@ -82,6 +75,23 @@ describe('WAF path and query decode to the same depth', () => {
 
 	it('cannot be evaded by a malformed escape elsewhere in the value', () => {
 		assert.deepStrictEqual(matchedIds(matcher, { path: '/s', query: 'q=%27%ZZ' }), ['query-quote']);
+	});
+
+	it("keeps main's order between a whole-space IPv4 rule and a narrower one at equal priority", () => {
+		const matcher = compileRules([
+			{ ...BASE, id: 'everyone', blockStatus: 451, match: { ip: '0.0.0.0/0' } },
+			{ ...BASE, id: 'ten', blockStatus: 452, match: { ip: '10.0.0.0/8' } },
+		]);
+		assert.strictEqual(
+			matcher.evaluate({ ip: '10.1.2.3', method: 'GET', path: '/', getHeader: () => undefined }).status,
+			452
+		);
+	});
+
+	it('decodes ASCII-only and multi-byte escapes alike', () => {
+		assert.strictEqual(decodePercent('/a%20b%2F%e2%82%ac%25'), '/a b/\u20ac%');
+		assert.strictEqual(decodePercent('%e2%82'), '\ufffd');
+		assert.strictEqual(decodePercent('/caf\u00e9%20x'), '/caf\u00e9 x');
 	});
 
 	it('compiles an exists condition whatever its unused value is', () => {
@@ -281,11 +291,10 @@ describe('WAF rules the engine compiles out', () => {
 		assert.strictEqual(listed.find((rule) => rule.id === 'r2').deferred, undefined);
 		assert.strictEqual(legacy.deferred, undefined);
 
-		table.map.set('r3', { ...RULE, id: 'r3', deferred: ['written by hand'] });
-		assert.strictEqual(
-			(await operations.listWafRules({ hdb_user: SUPER_USER })).find((rule) => rule.id === 'r3').deferred,
-			undefined
-		);
+		table.map.set('r3', { ...RULE, id: 'r3', deferred: ['written by hand'], note: 'kept' });
+		const r3 = (await operations.listWafRules({ hdb_user: SUPER_USER })).find((rule) => rule.id === 'r3');
+		assert.strictEqual(r3.deferred, undefined);
+		assert.strictEqual(r3.note, 'kept');
 
 		await operations.alterWafRule({ hdb_user: SUPER_USER, id: 'r1', enabled: false });
 		assert.strictEqual(table.map.get('r1').enabled, false);

@@ -1,10 +1,4 @@
-/**
- * The WAF's input normalization on a live server: path and query decode to the same depth (harper#4870), a
- * rule written with an IPv4-mapped IPv6 address blocks the IPv4 client it names (harper#4869), a decoded CR/LF in
- * the path cannot add a log line (harper#4879), and a rule the engine would compile out is refused rather than
- * stored (harper#4867). Each rule answers a status nothing else in Harper sends, so a probe's status names the
- * rule that decided it.
- */
+// Each rule answers a status nothing else in Harper sends, so a probe's status names the rule that decided it.
 import { suite, test, before, after } from 'node:test';
 import { deepEqual, equal, ok } from 'node:assert';
 import { request as httpRequest } from 'node:http';

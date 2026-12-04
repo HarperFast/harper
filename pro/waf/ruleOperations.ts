@@ -64,7 +64,7 @@ function requireSuperUser(request: any) {
 	}
 }
 
-/** `alreadyDeferred`: reasons a stored row already carries, which list_waf_rules reports, so a patch can keep them. */
+// A stored row's existing reasons are reported by list_waf_rules, so an alter may keep them.
 function validateOrThrow(rule: WafRule, alreadyDeferred: string[] = []) {
 	const problems = validateRule(rule);
 	if (problems.length > 0) {
@@ -148,13 +148,13 @@ export function makeWafRuleOperations(table: WafRuleStore) {
 			for (const { value } of table.primaryStore.getRange({})) {
 				// the control row is not a rule — filter it out of the listing (wave 2)
 				if (!value || value.id === WAF_CONTROL_ID) continue;
-				// Field by field, as in alterWafRule, so `deferred` always comes from the engine and never
-				// from a stored key. Rows written before add/alter refused reserved features, or by a node
-				// that still accepts them, are listed with the reasons they are not enforced.
-				const listed: WafRule & { deferred?: string[] } = { id: value.id } as WafRule;
+				// own keys keep any unknown field add stored; the rule fields are read through getters (see
+				// alterWafRule); `deferred` comes only from the engine
+				const listed: WafRule & { deferred?: string[] } = Object.assign({}, value, { id: value.id });
 				for (const field of PATCHABLE_FIELDS) {
 					if (value[field] !== undefined) (listed as any)[field] = value[field];
 				}
+				delete listed.deferred;
 				const deferred = deferralReasons(listed);
 				if (deferred.length > 0) listed.deferred = deferred;
 				rules.push(listed);

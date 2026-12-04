@@ -134,7 +134,7 @@ The rule schema reserves several fields for future versions:
 - `challenge`, `serve`, and `drop` actions
 - the `requestBody` phase
 
-`add_waf_rule` refuses a rule that uses any of these, and `alter_waf_rule` refuses a patch that adds one, with a `400` error that names the feature. A rule stored by an earlier version keeps the ones it has until they are patched to `null`, and `list_waf_rules` reports them in `deferred`. <VersionBadge type="changed" version="v5.5.0" /> In earlier versions such a rule was stored and then deferred in full.
+`add_waf_rule` refuses a rule that uses any of these, and `alter_waf_rule` refuses a patch that adds one, with a `400` error that names the feature. A rule stored by an earlier version keeps the ones it has until a patch removes them, and `list_waf_rules` reports them in `deferred`. <VersionBadge type="changed" version="v5.5.0" /> In earlier versions such a rule was stored and then deferred in full.
 
 The `scope` and `provenance` fields are metadata only. They are stored and validated but do not affect matching. In particular, `scope` does not restrict a rule; use `activation` for node-level rollout.
 
