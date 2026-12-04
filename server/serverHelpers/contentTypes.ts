@@ -1047,6 +1047,7 @@ function pipelineOnRead(source: Readable, transform: Transform): Transform {
 }
 
 <<<<<<< HEAD
+<<<<<<< HEAD
 function errorFrameStream(iterable, transform, serializeError, eager: boolean) {
 	const transformed = transformIterable(iterable, transform, serializeError, eager);
 =======
@@ -1055,11 +1056,19 @@ function errorFrameStream(iterable, transform, serializeError, eager: boolean) {
  * a stream that stopped reading can be destroyed before then. False when the source cannot report its closing.
  */
 export function countSubscriptionOverflow(iterable: any, transport: string): boolean {
+=======
+/** Counts an overflow when the subscription closes: a stream that stopped reading may never read its error. */
+function countSubscriptionOverflow(iterable: any, transport: string): boolean {
+>>>>>>> 26e1dd215 (Keep late-commit holds when an overflow discards them, and close a replay reader that falls behind the write rate)
 	if (!(iterable instanceof IterableEventQueue)) return false;
-	// recorded through the server: the analytics module's own imports lead back to this one
+	// through the server: the analytics module's own imports lead back to this one
 	const onClose = () => {
-		if (iterable.closedWith instanceof SubscriptionOverflowError)
+		if (!(iterable.closedWith instanceof SubscriptionOverflowError)) return;
+		try {
 			server.recordAnalytics?.(1, METRIC.SUBSCRIPTION_OVERFLOW, transport);
+		} catch (error) {
+			logger.warn?.('Could not record a subscription overflow', error);
+		}
 	};
 	if (iterable.closed) onClose();
 	else iterable.once('close', onClose);
