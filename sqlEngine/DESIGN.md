@@ -7,9 +7,10 @@
 - An allowed key can still lose meaning, so two are refused by value: an aggregate that keeps more than one argument (`MAX(a, b)` and `MIN(a, b)`, which legacy reads per row, and a registered `PROD(a, b)`, whose extras sit in `args`) and a bare numeric ORDER BY key (legacy reads it as a column position; `(2)` is a constant in both engines).
 - `SELECT … INTO`, `PIVOT` and `UNPIVOT` are a 400 (`EngineRuntimeError`) in `auto` and `new`, not a fallback: legacy's own refusal never sees them, because it runs the statement's `toString()` text, which omits them, so it would return the plain rows and skip the write (`sql.engine: legacy` still does).
 - A refused `DISTINCT ON` runs on legacy, which reads its columns, so `getSelectAttributes` records them for the permission check.
+- `route()` runs the `auto` fallback inside the v2 promise's rejection handler, so `runFallback` turns a synchronous throw from the legacy handler into the callback's error; unguarded, the request was never answered (#1965). Legacy refuses the INSERT forms it does not run (`unsupportedInsertForm`) before `assertLegacySqlText` reads the rows.
 - Not covered: `Column` and `Op` nodes, which are not key-checked, and expression nodes no earlier branch matches, which reach the final `could not normalize expression` throw.
 
-Enforced by `unitTests/sqlEngine/unsupportedConstructs.test.js` (every refusal, every supported shape, and `legacy` against `auto` on a real table) and `unitTests/sqlTranslator/column-attribution.test.js`.
+Enforced by `unitTests/sqlEngine/unsupportedConstructs.test.js` (the SELECT, UPDATE and DELETE refusals, every supported shape, and `legacy` against `auto` on a real table) and `unitTests/sqlTranslator/column-attribution.test.js`; the fallback guard and the INSERT refusals by `unitTests/sqlEngine/router.test.js` and `unitTests/sqlTranslator/processAST.test.js`.
 
 ## LIKE
 
