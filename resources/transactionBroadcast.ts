@@ -214,6 +214,7 @@ export function logPositions(subscription: any): Map<string, LogPosition | undef
 
 let dispatchedLog: string | undefined;
 let dispatchedBefore: LogPosition | undefined;
+let dispatchedPlace: { sequence: number; offset: number } | undefined;
 /** The transaction log the entry being dispatched came from, when the broadcast tracks log positions. */
 export function dispatchingLog(): string | undefined {
 	return dispatchedLog;
@@ -221,6 +222,10 @@ export function dispatchingLog(): string | undefined {
 /** That log's position just before the transaction of the entry being dispatched. */
 export function dispatchingPositionBefore(): LogPosition | undefined {
 	return dispatchedBefore;
+}
+/** Where that transaction starts in its log: with its timestamp, the position just after it. */
+export function dispatchingPlaceBefore(): { sequence: number; offset: number } | undefined {
+	return dispatchedPlace;
 }
 
 /**
@@ -853,7 +858,8 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 	// a listener can subscribe to another database, whose pass then runs inside this one's fan-out
 	const outerLog = dispatchedLog;
 	const outerBefore = dispatchedBefore;
-	dispatchedLog = dispatchedBefore = undefined;
+	const outerPlace = dispatchedPlace;
+	dispatchedLog = dispatchedBefore = dispatchedPlace = undefined;
 	subscriptions.dispatching = true;
 	subscriptions.passYielded = false;
 	try {
@@ -898,6 +904,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 			if (subscriptions.trackedRange === auditLogIterable) {
 				dispatchedLog = auditLogIterable.lastLogName();
 				dispatchedBefore = auditLogIterable.lastPositionBefore();
+				dispatchedPlace = auditLogIterable.lastPlaceBefore();
 			}
 			if (trackProgress && timestamp !== progressKey) {
 				// a transaction's records share its key and are appended together, so a new key completes the last one
@@ -1057,6 +1064,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 		subscriptions.logPositions = undefined;
 		dispatchedLog = outerLog;
 		dispatchedBefore = outerBefore;
+		dispatchedPlace = outerPlace;
 		// If we yielded, the continuation owns notifyScheduled; otherwise (drain or any throw) we
 		// must clear it here so a stuck flag doesn't permanently silence future commits.
 		if (allowYield && !yielded) subscriptions.notifyScheduled = false;

@@ -233,6 +233,27 @@ export class ResumeHistoryUnavailableError extends ClientError {
 	}
 }
 
+/** Why a transaction-log position cannot be read from here (`readLogEvents`). */
+export type LogPositionUnusableReason = 'malformed' | 'node' | 'generation' | 'not-found' | 'purged' | 'unknown-log';
+
+/**
+ * A read from transaction-log positions was refused before reading anything: at least one named position cannot be
+ * read from on this node. `logs` gives the reason per log name.
+ */
+export class LogPositionUnusableError extends ClientError {
+	code: string;
+	logs: Map<string, LogPositionUnusableReason>;
+	constructor(logs: Map<string, LogPositionUnusableReason>) {
+		super(
+			`Transaction log positions can not be read from: ${Array.from(logs, ([log, reason]) => `${log} (${reason})`).join(', ')}`,
+			410
+		);
+		this.name = 'LogPositionUnusableError';
+		this.code = 'LOG_POSITION_UNUSABLE';
+		this.logs = logs;
+	}
+}
+
 export class DatabaseDrainTimeoutError extends DatabaseClosingError {
 	constructor(databaseName: string, timeoutMilliseconds: number) {
 		super(databaseName);
