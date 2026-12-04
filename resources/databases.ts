@@ -1291,19 +1291,21 @@ export function stampTableCreatedTime(
 	if (written) table.createdTime = createdTime;
 	return written;
 }
-/** Every row of this table older than this time has its @expiresAt field in its header (`recordExpiryBackfill`). */
-export function catalogExpiryBackfilledBefore(table: {
-	dbisDB: any;
-	tableName: string;
-	primaryKey?: string;
-}): number | undefined {
-	const before = primaryCatalogRowFor(table)?.value?.expiryBackfilledBefore;
+/** Every row of this table older than this time has the @expiresAt `field` in its header (`recordExpiryBackfill`). */
+export function catalogExpiryBackfilledBefore(
+	table: { dbisDB: any; tableName: string; primaryKey?: string },
+	field: string
+): number | undefined {
+	const row = primaryCatalogRowFor(table)?.value;
+	const before = row?.expiryBackfilledBefore;
+	if (row?.expiryBackfilledField !== field) return;
 	return Number.isFinite(before) ? before : undefined;
 }
 /** False when the table is gone or dropping. */
 export function recordExpiryBackfill(
 	table: { dbisDB: any; tableName: string; primaryKey?: string; primaryStore: any },
-	before: number
+	before: number,
+	field: string
 ): boolean {
 	const rootStore = table.primaryStore?.rootStore;
 	const attributesDbi = table.dbisDB;
@@ -1311,8 +1313,8 @@ export function recordExpiryBackfill(
 	return withCatalogWrite(rootStore, `expiry backfill of '${table.tableName}'`, () => {
 		const row = primaryCatalogRowFor(table);
 		if (!row || row.value.dropping) return false;
-		if (!(row.value.expiryBackfilledBefore >= before))
-			attributesDbi.putSync(row.key, { ...row.value, expiryBackfilledBefore: before });
+		if (!(catalogExpiryBackfilledBefore(table, field) >= before))
+			attributesDbi.putSync(row.key, { ...row.value, expiryBackfilledBefore: before, expiryBackfilledField: field });
 		return true;
 	});
 }
@@ -5548,6 +5550,7 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 				primaryKeyAttribute.expiryScan = true;
 				// every row of a new table is written with its @expiresAt field already in its header
 				primaryKeyAttribute.expiryBackfilledBefore = Date.now();
+				primaryKeyAttribute.expiryBackfilledField = attributes.find((attribute) => attribute.expiresAt).name;
 			}
 			Table = makeTable({
 				isBranch: Boolean(target.branch),

@@ -112,7 +112,7 @@ suite('read-only mode leaves an expired record alone', { skip: skipSuite }, (ctx
 			ok((await rawEntry('SessionRef', id)).hasValue, `missing cached parent ${id}`);
 		const sessions = Object.fromEntries(response.body.map((row: any) => [row.id, row.session]));
 		deepStrictEqual(sessions.live, { id: 'live', name: 'ttl' });
-		ok(sessions.expired == null, JSON.stringify(sessions));
+		ok('expired' in sessions && sessions.expired == null, JSON.stringify(sessions));
 	});
 
 	test('the 404 for it carries no Last-Modified, and a live record keeps its validators', async () => {
