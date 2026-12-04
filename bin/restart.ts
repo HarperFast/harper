@@ -517,7 +517,7 @@ async function restartService(req: any) {
 			workerType: service,
 			scope: req.scope, // wire form, forwarded as received
 			scopeFallback: req.scopeFallback,
-			checkConfig: req.activate_deployment === undefined,
+			checkConfig: true,
 		});
 		parentPort.ref(); // don't let the parent thread exit until we're done
 		await new Promise<void>((resolve, reject) => {
