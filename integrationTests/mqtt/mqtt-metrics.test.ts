@@ -35,7 +35,7 @@ import {
 
 const FIXTURE_PATH = resolve(import.meta.dirname, 'mqtt-metrics');
 const MQTTS_PORT = 8883;
-// mqtt.js's TLS transport and raw TLS sockets behave differently on Bun; Windows runs no MQTT suites.
+// the skip every sibling MQTT suite carries
 const skipSuite = process.env.HARPER_RUNTIME === 'bun' || process.platform === 'win32';
 
 type ClientTls = { key: string; cert: string; ca: string };
