@@ -2,7 +2,10 @@ import { streamAsJSON, stringify, parse } from './JSONStream.ts';
 import { pack, unpack, Packr } from 'msgpackr';
 import { decode, Encoder } from 'cbor-x';
 import { createBrotliCompress, brotliCompress, constants } from 'node:zlib';
-import { ClientError, ReadSnapshotExpiredError } from '../../utility/errors/hdbError.ts';
+import { ClientError, ReadSnapshotExpiredError, SubscriptionOverflowError } from '../../utility/errors/hdbError.ts';
+import { recordAction } from '../../resources/analytics/write.ts';
+import { IterableEventQueue } from '../../resources/IterableEventQueue.ts';
+import { METRIC } from '../../resources/analytics/metadata.ts';
 import stream, { Readable, Transform } from 'node:stream';
 import { server } from '../Server.ts';
 import { _assignPackageExport } from '../../globals.js';
@@ -281,21 +284,33 @@ mediaTypes.set('text/event-stream', {
 	// Server-Sent Events (SSE)
 	serializeStream: function (iterable, _response?: Response, request?: any) {
 		const cursor: EventStreamCursor | undefined = request?.[EVENT_STREAM_CURSOR];
+		const countsOverflow = countSubscriptionOverflow(iterable, 'sse');
 		// create a readable stream that we use to stream out events from our subscription
 		return errorFrameStream(
 			iterable,
 			cursor ? tableEventSerializer(iterable, cursor, this.serialize) : this.serialize,
-			(error) =>
-				this.serialize({
+			(error) => {
+				if (!countsOverflow && error instanceof SubscriptionOverflowError)
+					recordAction(1, METRIC.SUBSCRIPTION_OVERFLOW, 'sse');
+				return this.serialize({
 					event: 'harper-error',
 					data: streamErrorRecord(error),
 					// An empty id clears the client's Last-Event-ID: reconnecting with a position that was just
-					// refused would replay to the same refusal on every retry.
-					id: cursor && voidsEventId(error) ? '' : undefined,
-				}),
+					// refused would replay to the same refusal on every retry. After a reload re-send the events
+					// discarded with an overflow can include the checkpoint that moved the client's position past it.
+					id:
+						cursor &&
+						(voidsEventId(error) ||
+							(error instanceof SubscriptionOverflowError && iterable.unresumableThrough === Infinity))
+							? ''
+							: undefined,
+				});
+			},
 			request?.method === 'GET',
 			// a subscription delivers what it closes with as its last event
-			cursor && ((value) => value instanceof Error || (value !== undefined && Object.is(value, iterable.closedWith)))
+			cursor
+				? (value) => value instanceof Error || (value !== undefined && Object.is(value, iterable.closedWith))
+				: (value) => value instanceof SubscriptionOverflowError
 		);
 	},
 	serialize: function (message) {
@@ -1022,6 +1037,21 @@ function pipelineOnRead(source: Readable, transform: Transform): Transform {
 		return destroy.call(this, error, callback);
 	};
 	return transform;
+}
+
+/**
+ * Counts a subscription that ends for falling too far behind once it closes, rather than when its error is next read:
+ * a stream that stopped reading can be destroyed before then. False when the source cannot report its closing.
+ */
+export function countSubscriptionOverflow(iterable: any, transport: string): boolean {
+	if (!(iterable instanceof IterableEventQueue)) return false;
+	const onClose = () => {
+		if (iterable.closedWith instanceof SubscriptionOverflowError)
+			recordAction(1, METRIC.SUBSCRIPTION_OVERFLOW, transport);
+	};
+	if (iterable.closed) onClose();
+	else iterable.once('close', onClose);
+	return true;
 }
 
 function errorFrameStream(iterable, transform, serializeError, eager: boolean, isFailure?: (value: any) => boolean) {

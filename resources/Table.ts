@@ -923,6 +923,24 @@ export function describeTtlValue(value: unknown): string {
 const TEST_WRITE_KEY_BUFFER = Buffer.allocUnsafeSlow(8192);
 const MAX_KEY_BYTES = 1978;
 const EVENT_HIGH_WATER_MARK = 100;
+const DEFAULT_MAX_QUEUED_EVENTS = 10_000;
+// a reload re-send after go-live queues up to EVENT_HIGH_WATER_MARK rows between waits for the consumer
+const MIN_MAX_QUEUED_EVENTS = 1000;
+let configuredMaxQueuedEvents: unknown = Symbol('unread');
+let maxQueuedEvents = DEFAULT_MAX_QUEUED_EVENTS;
+/** `subscriptions.maxQueuedEvents`: the most live events a subscriber may fall behind before it is disconnected. */
+export function subscriptionQueueLimit(): number {
+	const configured = envMngr.get(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS);
+	if (configured === configuredMaxQueuedEvents) return maxQueuedEvents;
+	configuredMaxQueuedEvents = configured;
+	if (configured == null) return (maxQueuedEvents = DEFAULT_MAX_QUEUED_EVENTS);
+	const limit = Number(configured);
+	if (Number.isInteger(limit) && limit >= MIN_MAX_QUEUED_EVENTS) return (maxQueuedEvents = limit);
+	harperLogger.warn?.(
+		`subscriptions.maxQueuedEvents must be an integer of at least ${MIN_MAX_QUEUED_EVENTS}, but is ${configured}; using ${DEFAULT_MAX_QUEUED_EVENTS}`
+	);
+	return (maxQueuedEvents = DEFAULT_MAX_QUEUED_EVENTS);
+}
 const REPLAY_YIELD_INTERVAL = 100; // yield to the event loop every N records during subscription replay
 const UNREACHED_LOG_POLL_MS = 100;
 const UNREACHED_LOG_LIMIT_MS = 5000;
@@ -2357,6 +2375,14 @@ type SubscriberState = {
 	reportingProgress: boolean;
 	resendsReloadInBand: boolean;
 	endsAtReload: boolean;
+	/** `subscriptions.maxQueuedEvents` when the subscription was made. */
+	queueLimit: number;
+	/**
+	 * The replay's wait for the consumer that `pendingArrivals` counts live events through: a consumer that takes
+	 * what the replay queued before `queueLimit` more arrive keeps up, however long its replay runs.
+	 */
+	pendingWait?: unknown;
+	pendingArrivals?: number;
 };
 
 type ProgressState = {
@@ -10987,6 +11013,7 @@ export function makeTable(options): TableResourceClass {
 				reportingProgress: false,
 				resendsReloadInBand: inBand && resendCoversScope,
 				endsAtReload: inBand && !resendCoversScope,
+				queueLimit: subscriptionQueueLimit(),
 			};
 			const { getFullRecord, includeSuperseded } = state;
 			const resnapshotsReload = !request.rawEvents && databaseName !== 'system';
@@ -11713,6 +11740,9 @@ export function makeTable(options): TableResourceClass {
 					}
 					state.pendingRealTimeQueue = null;
 				}
+				// only what is queued from here on counts: a resumed record's history goes out without pausing, and
+				// counting it would close the subscription on every reconnect
+				subscription.limitQueued(state.queueLimit);
 				if (state.reloadPending) scheduleReloadResnapshot(state);
 				settleResume?.(isActive());
 				if (state.reportingProgress) goLive(subscription);
@@ -11720,6 +11750,8 @@ export function makeTable(options): TableResourceClass {
 				replayReader?.memo.close();
 				replayMemo?.close();
 				replayMemo = replayReader = undefined;
+				// a replay that ended because its subscription closed leaves events no one will send
+				if (!isActive()) state.pendingRealTimeQueue = null;
 			});
 			result.catch((error) => failSubscription(subscription, error));
 			if (settleResume) {
@@ -13531,6 +13563,16 @@ export function makeTable(options): TableResourceClass {
 			if (state.pendingRealTimeQueue) {
 				event[QUEUED_ORIGIN] = auditRecord.nodeId ?? 0;
 				state.pendingRealTimeQueue.push(event);
+				// every retained event counts, filtered or not: filters run only when the pending events are sent
+				if (this.drainWaiters > 0) {
+					if (state.pendingWait !== this.currentDrainResolver) {
+						state.pendingWait = this.currentDrainResolver;
+						state.pendingArrivals = 1;
+					} else if (++state.pendingArrivals > state.queueLimit) {
+						state.pendingRealTimeQueue.length = 0;
+						this.overflow();
+					}
+				}
 			} else {
 				if (state.allowsEvent && !state.allowsEvent(event)) return;
 				if (databaseName !== 'system') {

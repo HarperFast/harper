@@ -915,6 +915,7 @@ export const CONFIG_PARAMS = {
 	MQTT_LOGGING_ROOT: 'mqtt_logging_root',
 	MQTT_LOGGING_STDSTREAMS: 'mqtt_logging_stdStreams',
 	MQTT_LOGGING_TAG: 'mqtt_logging_tag',
+	SUBSCRIPTIONS_MAXQUEUEDEVENTS: 'subscriptions_maxQueuedEvents',
 	COMPONENTSROOT: 'componentsRoot',
 	TLS_CERTIFICATE: 'tls_certificate',
 	TLS_PRIVATEKEY: 'tls_privateKey',

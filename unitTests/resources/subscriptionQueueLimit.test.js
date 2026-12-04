@@ -1,0 +1,205 @@
+const assert = require('node:assert');
+const { setupTestDBPath } = require('../testUtils.js');
+const { waitFor } = require('../waitFor.js');
+const { table } = require('#src/resources/databases');
+const { subscriptionQueueLimit } = require('#src/resources/Table');
+const { setMainIsWorker } = require('#src/server/threads/manageThreads');
+const { SubscriptionOverflowError } = require('#src/utility/errors/hdbError');
+const env = require('#src/utility/environment/environmentManager');
+const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
+require('#src/server/serverHelpers/serverUtilities');
+
+const LIMIT = 1000;
+let sequence = 0;
+
+function newTable() {
+	const name = `QueueLimit${++sequence}`;
+	return table({
+		database: `queue_limit_${sequence}`,
+		table: name,
+		audit: true,
+		attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'value' }, { name: 'owner' }],
+	});
+}
+
+const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
+
+/**
+ * Issues every write at once, so the engine commits them together. LMDB's broadcast can miss a few of many
+ * concurrently committed writes, so a test that counts every event a reader receives writes one at a time there.
+ */
+async function writeAll(count, write, { everyEventCounted = false } = {}) {
+	if (isLMDB && everyEventCounted) for (let i = 0; i < count; i++) await write(i);
+	else await Promise.all(Array.from({ length: count }, (_, i) => write(i)));
+}
+
+const sorted = (values) => values.slice().sort((a, b) => a - b);
+const upTo = (count) => Array.from({ length: count }, (_, i) => i);
+
+/** Reads every event as it arrives. */
+function drain(subscription) {
+	const events = [];
+	(async () => {
+		for await (const event of subscription) events.push(event);
+	})();
+	return events;
+}
+
+function withLimit(limit) {
+	let previous;
+	beforeEach(() => {
+		previous = env.get(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS);
+		env.setProperty(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS, limit);
+	});
+	afterEach(() => env.setProperty(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS, previous));
+}
+
+describe('Table subscription queued event limit', function () {
+	this.timeout(60_000);
+	const open = [];
+	before(() => {
+		setupTestDBPath();
+		setMainIsWorker(true);
+	});
+	afterEach(() => {
+		for (const subscription of open.splice(0)) subscription.end();
+	});
+	async function subscribe(T, request) {
+		const subscription = await T.subscribe(request);
+		open.push(subscription);
+		return subscription;
+	}
+
+	describe(`with subscriptions.maxQueuedEvents ${LIMIT}`, () => {
+		withLimit(LIMIT);
+
+		it('closes a subscriber that stops reading, and only that one', async () => {
+			const T = newTable();
+			const stalled = await subscribe(T, { isCollection: true, omitCurrent: true });
+			const reader = await subscribe(T, { isCollection: true, omitCurrent: true });
+			const read = drain(reader);
+			await waitFor(() => stalled.queueCeiling === LIMIT && reader.queueCeiling === LIMIT);
+			await writeAll(LIMIT + 50, (i) => T.publish(`r${i}`, { value: i }), { everyEventCounted: true });
+			await waitFor(() => read.length === LIMIT + 50, { timeout: 30_000, message: () => `read ${read.length}` });
+			assert.ok(stalled.closed, 'the subscriber that fell behind is closed');
+			assert.ok(stalled.closedWith instanceof SubscriptionOverflowError);
+			assert.equal(stalled.queue.length, 1, 'only the closing reason is left for it');
+			assert.ok(stalled.queue[0] instanceof SubscriptionOverflowError);
+			assert.equal(reader.closed, false, 'a subscriber that keeps up is untouched');
+			assert.deepStrictEqual(sorted(read.map((event) => event.value.value)), upTo(LIMIT + 50));
+		});
+
+		it('closes a subscriber whose replay waits on it while the table takes writes', async () => {
+			const T = newTable();
+			await writeAll(300, (i) => T.put(`seed${i}`, { value: i }));
+			const stalled = await subscribe(T, { isCollection: true });
+			// the snapshot waits for the consumer once more than 100 rows are queued
+			await waitFor(() => stalled.drainWaiters > 0);
+			const pending = stalled.state.pendingRealTimeQueue;
+			await writeAll(LIMIT + 50, (i) => T.publish(`live${i}`, { value: i }));
+			await waitFor(() => stalled.closed);
+			assert.ok(stalled.closedWith instanceof SubscriptionOverflowError);
+			assert.equal(pending.length, 0, 'the live events held for after the replay are released');
+			await waitFor(() => stalled.state.pendingRealTimeQueue === null);
+		});
+
+		it('counts events a filter rejects while the replay waits, so they cannot accumulate either', async () => {
+			const T = newTable();
+			await writeAll(300, (i) => T.put(`seed${i}`, { value: i, owner: 'me' }));
+			const stalled = await subscribe(T, { isCollection: true, rowFilter: (row) => row.owner === 'me' });
+			await waitFor(() => stalled.drainWaiters > 0);
+			await writeAll(LIMIT + 50, (i) => T.put(`other${i}`, { value: i, owner: 'other' }));
+			await waitFor(() => stalled.closed);
+			assert.ok(stalled.closedWith instanceof SubscriptionOverflowError);
+		});
+
+		it('lets a replay that keeps being read finish, however many live events wait behind it', async () => {
+			const T = newTable();
+			const rows = 1500;
+			await writeAll(rows, (i) => T.put(`seed${i}`, { value: i }));
+			const subscription = await subscribe(T, { isCollection: true });
+			const events = [];
+			let written = 0;
+			let mostPending = 0;
+			// each round the reader takes what the replay queued, and fewer writes than the limit land before it reads again
+			while (subscription.state.pendingRealTimeQueue) {
+				await waitFor(() => subscription.drainWaiters > 0 || !subscription.state.pendingRealTimeQueue);
+				for (let event; (event = subscription.getNextMessage());) events.push(event);
+				await writeAll(100, () => T.publish(`live${written}`, { value: written++ }), { everyEventCounted: true });
+				mostPending = Math.max(mostPending, subscription.state.pendingRealTimeQueue?.length ?? 0);
+			}
+			assert.ok(mostPending > LIMIT, `more than ${LIMIT} live events waited behind the replay (${mostPending})`);
+			const rest = drain(subscription);
+			await waitFor(() => events.length + rest.length === rows + written, { timeout: 30_000 });
+			assert.equal(subscription.closed, false);
+			const all = events.concat(rest);
+			assert.equal(all.filter((event) => event.fromScan).length, rows);
+			assert.deepStrictEqual(
+				sorted(all.filter((event) => event.type === 'message').map((event) => event.value.value)),
+				upTo(written)
+			);
+		});
+
+		it('lets a record resume through a history longer than the limit, then limits what follows it', async () => {
+			const T = newTable();
+			const before = Date.now() - 1;
+			const versions = LIMIT + 200;
+			for (let i = 0; i < versions; i++) await T.put('one', { value: i });
+			const subscription = await subscribe(T, { id: 'one', startTime: before, includeSuperseded: true });
+			await waitFor(() => subscription.queueCeiling !== undefined && subscription.queueCeiling < Infinity);
+			assert.ok(subscription.queue.length >= versions, 'the whole history was queued without a pause');
+			assert.equal(subscription.closed, false);
+			const events = [];
+			for (let event; (event = subscription.getNextMessage());) events.push(event);
+			assert.deepStrictEqual(
+				events.map((event) => event.value.value),
+				Array.from({ length: versions }, (_, i) => i)
+			);
+			assert.equal(subscription.queueCeiling, LIMIT, 'the history no longer counts once it is read');
+			await writeAll(LIMIT, (i) => T.publish('one', { value: versions + i }), { everyEventCounted: true });
+			await waitFor(() => subscription.queue.length === LIMIT);
+			assert.equal(subscription.closed, false);
+			await T.put('one', { value: 'past the limit' });
+			await waitFor(() => subscription.closed);
+			assert.ok(subscription.closedWith instanceof SubscriptionOverflowError);
+		});
+	});
+
+	describe('at the default limit', () => {
+		withLimit(undefined);
+
+		it('keeps a subscriber that falls more than 100 events behind and then catches up', async () => {
+			const T = newTable();
+			const subscription = await subscribe(T, { isCollection: true, omitCurrent: true });
+			const burst = 5000;
+			for (let i = 0; i < burst; i++) T.publish(`burst${i}`, { value: i });
+			await waitFor(() => subscription.queue?.length === burst, { timeout: 30_000 });
+			assert.equal(subscription.closed, false);
+			const events = drain(subscription);
+			await waitFor(() => events.length === burst);
+			assert.equal(subscription.closed, false);
+			assert.equal(subscription.queueCeiling, 10_000);
+		});
+	});
+
+	describe('subscriptions.maxQueuedEvents', () => {
+		let previous;
+		beforeEach(() => (previous = env.get(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS)));
+		afterEach(() => env.setProperty(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS, previous));
+
+		it('defaults to 10000 and reads an integer of at least 1000, as configured or as a string', () => {
+			env.setProperty(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS, undefined);
+			assert.equal(subscriptionQueueLimit(), 10_000);
+			env.setProperty(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS, 2500);
+			assert.equal(subscriptionQueueLimit(), 2500);
+			env.setProperty(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS, '1000');
+			assert.equal(subscriptionQueueLimit(), 1000);
+		});
+
+		for (const invalid of [0, 999, -5, 1500.5, 'many', Number.NaN])
+			it(`uses the default for ${String(invalid)}`, () => {
+				env.setProperty(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS, invalid);
+				assert.equal(subscriptionQueueLimit(), 10_000);
+			});
+	});
+});
