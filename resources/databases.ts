@@ -6518,6 +6518,7 @@ const MIN_OUTSTANDING_INDEXING = 10;
 const INDEXING_YIELD_INTERVAL = 100;
 // how long one chunk may hold LMDB's write lock, which every writer of the environment waits for
 const LMDB_INDEXING_CHUNK_MS = 20;
+const INDEXING_REFUSALS_WARNING = 100;
 // A resumable checkpoint is written only after a flush (see flushIndexStores), at most once per period
 // and never before this many more records: the flush seals every column family in the database, so a
 // slow backfill must not impose the period's flush rate on unrelated tables.
@@ -6750,16 +6751,17 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 			// id a record carries is its key as written, and a lookup shows whether either form finds the row.
 			const primaryKeyName = Table.primaryKey;
 			const writtenKeyOf = (key, record) => record?.[primaryKeyName] ?? key;
-			const findsRow = (key, version, transaction) => {
+			const findsRow = (key, record, version, transaction) => {
 				const entry = isRocks
 					? primaryStore.getEntry(key, { transaction, uncachedRead: true })
 					: primaryStore.getEntry(key);
-				return entry !== undefined && entry.version === version;
+				// a deleted row's decoded key can be the key of a live row written at the same version
+				return entry !== undefined && entry.version === version && (entry.value == null) === (record == null);
 			};
 			const seekKeyOf = (key, record, version, transaction) => {
 				const written = writtenKeyOf(key, record);
-				if (findsRow(written, version, transaction)) return written;
-				if (written !== key && findsRow(key, version, transaction)) return key;
+				if (findsRow(written, record, version, transaction)) return written;
+				if (written !== key && findsRow(key, record, version, transaction)) return key;
 			};
 			const RESOLVER_ARRIVED = { resolverArrived: true };
 			const indexRows = (from, exclusiveStart: boolean, limit: number, transaction?: RocksTransaction) => {
@@ -6788,6 +6790,7 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					fedCustomIndexes: false,
 				};
 				let lastKey;
+				let lastRecord;
 				let lastVersion;
 				for (const { key, value: record, version } of primaryStore.getRange({
 					start: from,
@@ -6800,6 +6803,7 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 				})) {
 					chunk.rows++;
 					lastKey = key;
+					lastRecord = record;
 					lastVersion = version;
 					if (record) {
 						for (const i of plainIndexes) {
@@ -6834,6 +6838,7 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					if (
 						chunk.rows >= limit ||
 						chunk.entries >= MAX_OUTSTANDING_INDEXING ||
+						pendingMutations.size >= MAX_OUTSTANDING_INDEXING ||
 						chunk.fedCustomIndexes ||
 						(lockDeadline !== Infinity && performance.now() > lockDeadline)
 					) {
@@ -6845,7 +6850,7 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 						}
 					}
 				}
-				if (chunk.exhausted && chunk.rows > 0 && findsRow(lastKey, lastVersion, transaction))
+				if (chunk.exhausted && chunk.rows > 0 && findsRow(lastKey, lastRecord, lastVersion, transaction))
 					chunk.seekKey = chunk.checkpointKey = lastKey;
 				return chunk;
 			};
@@ -6888,6 +6893,7 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 				let from = start;
 				let exclusiveStart = false;
 				let chunkLimit = INDEXING_YIELD_INTERVAL;
+				let refusalsOfOneRow = 0;
 				// the last key a checkpoint may name: every row up to it is indexed
 				let covered;
 				const stopInterrupted = async () => {
@@ -6903,6 +6909,10 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					);
 					if (!chunk) {
 						// skipping it would leave its rows unindexed
+						if (chunkLimit === 1 && ++refusalsOfOneRow === INDEXING_REFUSALS_WARNING)
+							logger.warn(
+								`Indexing ${Table.tableName} is waiting on one record that concurrent writes keep changing; its index stays incomplete until a read of the record commits`
+							);
 						chunkLimit = Math.max(chunkLimit >> 1, 1);
 						await yieldEventTurn();
 						if (ownsNoRow()) return;
@@ -6951,8 +6961,13 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 						if (lostRows.size === attributesLength) return;
 						if (covered !== undefined) checkpointing = persistCheckpoint(covered);
 					}
-					while (pendingMutations.size > MAX_OUTSTANDING_INDEXING) await nextSettlement();
-					if (atInterval || chunk.fedCustomIndexes || pendingMutations.size > MIN_OUTSTANDING_INDEXING)
+					while (pendingMutations.size >= MAX_OUTSTANDING_INDEXING) await nextSettlement();
+					if (
+						atInterval ||
+						chunk.fedCustomIndexes ||
+						chunk.entries >= MAX_OUTSTANDING_INDEXING ||
+						pendingMutations.size > MIN_OUTSTANDING_INDEXING
+					)
 						await yieldEventTurn();
 				}
 				await checkpointing;
