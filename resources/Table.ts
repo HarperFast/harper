@@ -996,11 +996,11 @@ function copiesFieldExpiry(dataVersion: string): boolean {
 // a history with no version that copies the field yet: this process is the first, so its start is the cutoff
 let unrecordedCopyStart: number | undefined;
 /**
- * When this node's write path last began copying @expiresAt fields into entry headers: the write time of its
- * first hdb_info row whose version does so after its last one that did not (now, if none follows). Every row
- * written since has its field in its header unless the write said otherwise (`expiresAt: -1`, which encodes
- * the same as no expiry), so only an older row can carry its expiry in the field alone. Undefined with no
- * version history.
+ * When this node first ran a build that copies @expiresAt fields into entry headers: the write time of its
+ * first hdb_info row at such a version (now, if there is none yet). Only an older row was written by a build
+ * that kept the expiry in the field alone. A later row with no header expiry can be an explicit `expiresAt: -1`
+ * (which encodes the same) or the work of a build the node was downgraded to: neither is converted. Undefined
+ * with no version history.
  */
 function fieldExpiryCutoff(): number | undefined {
 	const hdbInfo = (databases as any).system?.hdb_info;
@@ -1008,18 +1008,15 @@ function fieldExpiryCutoff(): number | undefined {
 	const rows = Array.from(hdbInfo.primaryStore.getRange({ start: false, versions: true }) as Iterable<Entry>).sort(
 		(a, b) => Number(a.key) - Number(b.key)
 	);
-	let cutoff: number | undefined;
-	let copying: boolean | undefined;
+	let recorded = false;
 	for (const { value, version } of rows) {
 		const dataVersion = value?.data_version_num;
 		if (dataVersion == null || dataVersion === '') continue;
-		if (!copiesFieldExpiry(String(dataVersion))) copying = false;
-		else if (!copying) {
-			copying = true;
-			cutoff = Number.isFinite(value.__createdtime__) ? value.__createdtime__ : version;
-		}
+		recorded = true;
+		if (copiesFieldExpiry(String(dataVersion)))
+			return Number.isFinite(value.__createdtime__) ? value.__createdtime__ : version;
 	}
-	return copying === false ? (unrecordedCopyStart ??= Date.now()) : cutoff;
+	return recorded ? (unrecordedCopyStart ??= Date.now()) : undefined;
 }
 const ID_ALLOCATION_TRANSACTION_OPTIONS = { retryOnBusy: true };
 const LEGACY_HEADER_COLLISION = 0x42;
