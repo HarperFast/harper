@@ -1,0 +1,189 @@
+import assert from 'node:assert';
+import { EventEmitter } from 'node:events';
+import { existsSync, unlinkSync } from 'node:fs';
+import { decode, encode } from 'msgpackr';
+import { setHdbBasePath } from '#src/utility/environment/environmentManager';
+import { table } from '#src/resources/databases';
+import { createBlob, findBlobsInObject, getFilePathForBlob, isBlobComplete } from '#src/resources/blob';
+import { buildLocalCapabilities } from '#src/pro/replication/protocolCapabilities';
+import { databaseSubscriptions, replicateOverWS } from '#src/pro/replication/replicationConnection';
+import { setReplicator } from '#src/pro/replication/replicator';
+import { getReplicationSharedStatus } from '#src/pro/replication/knownNodes';
+import { BLOB_FAILURE_COUNT_POSITION } from '#src/pro/replication/sharedStatusSlots';
+
+const TABLE_FIXED_STRUCTURE = 132;
+const GET_RECORD = 133;
+const GET_RECORD_RESPONSE = 134;
+const NODE_NAME = 140;
+const BLOB_CHUNK = 146;
+const DATABASE = 'sweepDeliveryWire';
+const PEER = 'sweep-delivery-peer';
+const BLOB_SIZE = 64 * 1024;
+
+class Socket extends EventEmitter {
+	readyState = 1;
+	sent = [];
+	_socket = { bytesRead: 0, bytesWritten: 0, setMaxListeners() {} };
+	send(data) {
+		this.sent.push(data[0] > 127 ? decode(Buffer.from(data)) : Buffer.from(data));
+	}
+	close(code = 1000, reason = '') {
+		if (this.readyState === 3) return;
+		this.readyState = 3;
+		this.emit('close', code, Buffer.from(reason));
+	}
+	terminate() {
+		this.close(1006);
+	}
+	ping() {}
+	pause() {}
+	resume() {}
+}
+
+async function until(predicate, what = 'condition') {
+	const deadline = Date.now() + 15_000;
+	while (!(await predicate())) {
+		assert.ok(Date.now() < deadline, `timed out waiting for ${what}`);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+	}
+}
+
+// A repair_blob_data fetch borrows the live subscription socket; its saves must stay out of that link's
+// failure accounting, and only an identity-tie answer may write into the stored record's file (harper#4831).
+describe('repair_blob_data sweep deliveries on a live replication link', function () {
+	this.timeout(30_000);
+	let Images, socket, session;
+	let requestId = 500;
+
+	const linkBlobFailures = () =>
+		getReplicationSharedStatus(Images.auditStore, DATABASE, PEER)[BLOB_FAILURE_COUNT_POSITION] || 0;
+	const storedBlob = () => {
+		let blob;
+		findBlobsInObject(Images.primaryStore.getEntry('img').value, (found) => (blob = found));
+		return blob;
+	};
+
+	before(async () => {
+		setHdbBasePath(process.env.STORAGE_PATH);
+		Images = table({
+			database: DATABASE,
+			table: 'Images',
+			attributes: [
+				{ name: 'id', isPrimaryKey: true },
+				{ name: 'image', type: 'Blob' },
+			],
+			audit: true,
+		});
+		setReplicator(DATABASE, Images, {});
+		await until(() => databaseSubscriptions.get(DATABASE)?.auditStore, 'the subscription audit store');
+	});
+
+	beforeEach(async () => {
+		// A fresh row each time: a test may leave the stored file deleted.
+		await Images.put({ id: 'img', image: createBlob(Buffer.alloc(BLOB_SIZE, 7)) });
+		socket = new Socket();
+		session = replicateOverWS(socket, {}, { name: PEER, replicates: true });
+		socket.emit('message', encode([NODE_NAME, PEER, DATABASE, [], buildLocalCapabilities(90_000, false, true)]));
+		await until(() => socket.sent.some((frame) => frame[0] === NODE_NAME), 'the handshake');
+	});
+
+	afterEach(() => socket?.close());
+
+	// The session answers GET_RECORD for its own row, which yields the exact frames a peer would send back.
+	async function servedAnswer() {
+		const id = ++requestId;
+		socket.emit('message', encode([GET_RECORD, id, Images.tableId, 'img', Images.tableName]));
+		await until(() => socket.sent.some((frame) => frame[0] === GET_RECORD_RESPONSE && frame[1] === id), 'the answer');
+		const answer = socket.sent.find((frame) => frame[0] === GET_RECORD_RESPONSE && frame[1] === id)[2];
+		await until(
+			() => socket.sent.some((frame) => frame[0] === BLOB_CHUNK && frame[1].finished),
+			'the answer blob chunks'
+		);
+		const chunks = socket.sent.filter((frame) => frame[0] === BLOB_CHUNK);
+		const structure = socket.sent.find((frame) => frame[0] === TABLE_FIXED_STRUCTURE)[1];
+		socket.emit('message', encode([TABLE_FIXED_STRUCTURE, structure, Images.tableId + 1000, Images.tableName]));
+		await new Promise((resolve) => setImmediate(resolve));
+		return { answer, chunks, fileId: chunks[0][1].fileId };
+	}
+
+	function reply(answer, chunks) {
+		const request = socket.sent.filter((frame) => frame[0] === GET_RECORD).at(-1);
+		socket.emit('message', encode([GET_RECORD_RESPONSE, request[1], answer]));
+		for (const chunk of chunks) socket.emit('message', encode(chunk));
+	}
+
+	const failingChunk = (fileId) => [
+		BLOB_CHUNK,
+		{ fileId, finished: true, error: 'source busy', errorStatus: 503 },
+		Buffer.alloc(0),
+	];
+
+	it('keeps a failed sweep save out of the link blob-failure count, unlike a non-sweep fetch', async () => {
+		const { answer, fileId } = await servedAnswer();
+		const before = linkBlobFailures();
+		const sweep = session.getRecord({
+			table: Images,
+			id: 'img',
+			blobRepairOnly: true,
+			repairTargets: [storedBlob()],
+			repairVersion: answer.version,
+			repairOrigin: 'some-other-origin',
+		});
+		reply(answer, [failingChunk(fileId)]);
+		await (
+			await sweep
+		).blobsSettled;
+		assert.equal(linkBlobFailures(), before, 'a failed sweep save was charged to the live link');
+
+		// Control: the same failure on a fetch that is not a sweep is the link's own.
+		const live = session.getRecord({ table: Images, id: 'img', blobRepairOnly: true });
+		reply(answer, [failingChunk(fileId)]);
+		await live;
+		await until(() => linkBlobFailures() > before, 'the non-sweep failure to reach the link count');
+	});
+
+	it('streams an identity-tie answer into the stored record file, and waits for that write', async () => {
+		const { answer, chunks } = await servedAnswer();
+		const target = storedBlob();
+		const path = getFilePathForBlob(target);
+		unlinkSync(path);
+		assert.equal(await isBlobComplete(target), false);
+		const sweep = session.getRecord({
+			table: Images,
+			id: 'img',
+			blobRepairOnly: true,
+			repairTargets: [target],
+			repairVersion: answer.version,
+			repairOrigin: answer.originNode,
+		});
+		reply(answer, chunks);
+		await (
+			await sweep
+		).blobsSettled;
+		assert.ok(existsSync(path), 'the stored record file was not rewritten in place');
+		assert.equal(await isBlobComplete(target), true);
+		assert.equal(getFilePathForBlob(storedBlob()), path);
+	});
+
+	it('leaves the stored record file alone when the answer comes from another origin', async () => {
+		const { answer, chunks } = await servedAnswer();
+		const target = storedBlob();
+		const path = getFilePathForBlob(target);
+		if (existsSync(path)) unlinkSync(path);
+		const before = linkBlobFailures();
+		const sweep = session.getRecord({
+			table: Images,
+			id: 'img',
+			blobRepairOnly: true,
+			repairTargets: [target],
+			repairVersion: answer.version,
+			repairOrigin: 'some-other-origin',
+		});
+		reply(answer, chunks);
+		await (
+			await sweep
+		).blobsSettled;
+		assert.equal(existsSync(path), false, 'a non-tie answer overwrote the stored record file');
+		assert.equal(linkBlobFailures(), before);
+	});
+});
