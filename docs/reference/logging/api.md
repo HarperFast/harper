@@ -29,6 +29,7 @@ interface MainLogger {
 	fatal(...messages: any[]): void;
 	notify(...messages: any[]): void;
 	withTag(tag: string): TaggedLogger;
+	status(options: StatusOptions): StatusLogger;
 }
 ```
 
@@ -49,10 +50,99 @@ interface TaggedLogger {
 	error: ((...messages: any[]) => void) | null;
 	fatal: ((...messages: any[]) => void) | null;
 	notify: ((...messages: any[]) => void) | null;
+	status(options: StatusOptions): StatusLogger;
 }
 ```
 
 `TaggedLogger` does not have a `withTag()` method.
+
+### `status()`
+
+<VersionBadge version="v5.4.0" />
+
+`status()` records the current state of a part of your application, so that monitoring can read it from [`get_status`](../operations-api/operations.md#component-status) instead of searching the log. It is available on `logger`, on every `TaggedLogger`, and on `scope.logger`. The exported TypeScript `Logger` type declares `status` optional, so under `strictNullChecks` call it as `logger.status!(...)`.
+
+```typescript
+interface StatusOptions {
+	problem?: string; // the status key to report a problem on
+	resolves?: string; // the status key to set back to healthy
+	expires?: number; // seconds until a `problem` report returns to healthy
+	level?: string; // log level that sets the status when no log method is chained; default 'error'
+}
+
+interface StatusLogger {
+	trace(...messages: any[]): void;
+	debug(...messages: any[]): void;
+	info(...messages: any[]): void;
+	warn(...messages: any[]): void;
+	error(...messages: any[]): void;
+	fatal(...messages: any[]): void;
+	notify(...messages: any[]): void;
+}
+```
+
+Chain a log method to write the log entry and set the status in one call. The log method's level sets the status, and the message becomes the status message:
+
+```javascript
+const log = logger.withTag('orders');
+let upstreamFailing = false;
+
+export async function submitOrder(order) {
+	try {
+		await submitToUpstream(order);
+		if (upstreamFailing) {
+			upstreamFailing = false;
+			log.status({ resolves: 'orders.upstream' }).info('Upstream accepting orders again');
+		}
+	} catch (error) {
+		log.warn?.('Upstream order submission failed', error);
+		if (!upstreamFailing) {
+			upstreamFailing = true;
+			log.status({ problem: 'orders.upstream' }).error('Upstream rejecting orders');
+		}
+		throw error;
+	}
+}
+```
+
+Report the status only when the state changes, as above, rather than on every request: each call writes to the status registry and, with a chained method, the log. The upstream error goes to the log alone, since its message may not be safe to show in `get_status`.
+
+| Log method                                 | Status set |
+| ------------------------------------------ | ---------- |
+| `fatal`, `error`                           | `error`    |
+| `warn`, `notify`, `info`, `debug`, `trace` | `warning`  |
+| any method, with `resolves`                | `healthy`  |
+
+The methods on a `StatusLogger` are never `null`, even on a `TaggedLogger`. The status is recorded whether or not the log entry is written: when the log level for application code ([`logging.external`](./configuration#loggingexternal)) is `warn`, `log.status({ problem: 'orders.slow' }).debug('...')` drops the log entry and still sets `orders.slow` to `warning`.
+
+To set a status without writing a log entry, call `status()` and chain nothing:
+
+```javascript
+logger.status({ problem: 'orders.backlog', level: 'warn', expires: 60 });
+```
+
+- With `problem`, the status is `error` when `level` is omitted, empty, `error` or `fatal`, and `warning` for any other log level name.
+- With `resolves`, the status is `healthy`.
+
+A call with nothing chained is recorded at the end of the current synchronous code, so that a log method chained to it in the same expression replaces it. Chain the log method directly: if you keep the returned `StatusLogger` and call a method on it after an `await`, the key is first set from the options alone, without your message.
+
+#### Status keys
+
+The `problem` or `resolves` key names the entry, and it is the same key on every component and thread: two components reporting `queue` write the same entry. Start the key with your component's name, such as `my-app.queue`, so that the [component tree](../operations-api/operations.md#component-tree) shows it under your component. Each dot in the key adds a level to the tree.
+
+A report replaces the key's previous status, message and error. The message is the log arguments joined with spaces: strings as written, an `Error` as its `message`, a `Proxy` as `[Proxy]`, and any other object as `[Object]`. It is cut to 500 characters. Pass an `Error` to also record it as the status `error`: its message, prefixed with its class name when that is not plain `Error`. In both, the user and password part of a URL (`https://user:token@host`) is replaced with `[REDACTED]`; nothing else is, including tokens in a query string. The `error` is not cut to 500 characters. Anyone who can call `get_status` reads both, so pass only text and errors that are safe to show there, and never tokens, passwords or record contents.
+
+#### Expiry
+
+With `expires`, a `problem` report returns to `healthy` after that many seconds, unless the key was reported again in the meantime. Reporting the key again with the same `expires` restarts the countdown. Without `expires`, or with a value that is not a positive finite number, the status stays until a `resolves` call or a later report replaces it. Use `expires` for events that recover on their own, such as a rejected request, and `resolves` for conditions your code can see end, such as a lost connection.
+
+An entry's `latestMessage` in `get_status` never comes from a `healthy` report, so the message of a `resolves` call and the `Auto-expired` message an expiry sets do not show there. They can show under `abnormalities` while another thread still reports the problem. An expiry writes no log entry.
+
+#### Threads
+
+Each thread keeps its own status for a key. `get_status` reports the worst status across the threads that answer it, and lists the threads that differ under `abnormalities`. A `resolves` call clears the key only on the thread that makes it, so a problem reported on several workers stays until each of them resolves it or it expires.
+
+Harper keeps an entry for each part of an application it loads, named `<application>.<plugin>` such as `my-app.rest`, set to `loading` and then `healthy`. A `warning` or `error` your code reports on that key while it loads is kept instead of being replaced by `healthy`.
 
 ### Console Capture
 
