@@ -311,7 +311,6 @@ suite(
 			await waitFor(() => stalledMqtt311.closed, 'the stalled MQTT 3.1.1 connection to close');
 			ok(!stalledMqtt311.packets.some((packet) => packet.cmd === 'disconnect'), 'MQTT 3.1.1 has no server DISCONNECT');
 
-			// the durable session resumes from its last acknowledged message, with nothing missing after it
 			const resumed = await healthyMqtt(durableId, false);
 			await waitFor(
 				() => range(WARMUP, TOTAL).every((seq) => resumed.seqs.has(seq)),
@@ -337,7 +336,6 @@ suite(
 			);
 			deepStrictEqual(counts, { sse: 1, ws: 1, mqtt: 3 });
 
-			// teardown releases what the subscriptions held: clean closes for the healthy ones, an abrupt destroy for the SSE
 			healthyWs.ws.close();
 			healthy.client.end();
 			healthySse.response.destroy();

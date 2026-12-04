@@ -949,7 +949,10 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				harperLogger.warn(errorForLog(error));
 			});
 			let deserializer;
+			let overflowed = false;
 			(ws as any).on('message', function message(body) {
+				// the server is closing this connection: the resource no longer serves it
+				if (overflowed) return;
 				if (!deserializer)
 					deserializer = getDeserializer(
 						request.requestedContentType ?? request.headers.asObject['content-type'],
@@ -962,7 +965,6 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 			let iterator;
 			const socket = (ws as any)._socket;
 			let closed = false;
-			let overflowed = false;
 			let resolveDrain: (() => void) | undefined;
 			const onDrain = () => {
 				const resolve = resolveDrain;
@@ -1017,15 +1019,15 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 						return;
 					}
 					const closeForOverflow = (error: SubscriptionOverflowError) => {
-						if (overflowed) return;
+						if (overflowed || closed) return;
 						overflowed = true;
+						onDrain();
 						try {
 							recordActionBinary(true, METRIC.SUBSCRIPTION_OVERFLOW, 'ws');
 						} catch (error) {
 							harperLogger.warn(errorForLog(error));
 						}
 						ws.close(WS_TRY_AGAIN_LATER, toCloseReason(errorToString(error)));
-						onDrain();
 					};
 					// this loop can be waiting on 'drain' when the subscription overflows, and would not read it again
 					if (responseStream instanceof IterableEventQueue) {
