@@ -63,7 +63,7 @@ export interface BearerValidatorEntry {
  * incoming connections and requests.
  */
 export interface Server {
-	socket?(listener: (socket: Socket) => void, options: SocketOptions): void;
+	socket?(listener: (socket: Socket) => void, options: ServerOptions): void;
 	http?(listener: HttpListener, options?: HttpOptions): void;
 	request?(listener: HttpListener, options?: HttpOptions): void;
 	ws?(
@@ -152,10 +152,6 @@ export interface ServerOptions {
 	urlPath?: string;
 	/** Only handle requests for this virtual hostname */
 	host?: string;
-}
-interface SocketOptions extends ServerOptions {
-	/** Called for a TLS handshake the `securePort` listener fails, which never reaches `listener` (Node's `tlsClientError`) */
-	onTlsClientError?: (error: Error, tlsSocket: import('node:tls').TLSSocket) => void;
 }
 interface WebSocketOptions extends ServerOptions {
 	subProtocol: string;

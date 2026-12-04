@@ -43,7 +43,6 @@ import {
 	recordRefusal,
 	sampleDeliveryLatency,
 	reportDeliveryHealth,
-	tlsRefusalReason,
 	verificationRefusalReason,
 } from './mqttMetrics.ts';
 import { DatabaseGenerationChangedError, ResumeHistoryUnavailableError } from '../utility/errors/hdbError.ts';
@@ -294,7 +293,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					socket.on('close', onClose);
 					socket.on('error', logSocketError);
 				},
-				{ port, securePort, mtls, usageType: 'mqtt', onTlsClientError: recordTlsRefusal }
+				{ port, securePort, mtls, usageType: 'mqtt' }
 			)
 		);
 	}
@@ -308,10 +307,6 @@ function webSocketRefusalReason(deferred: unknown, inPlaceCause: string | undefi
 	if (deferred || inPlaceCause === 'credentials') return MQTT_REASON.BAD_CREDENTIALS;
 	if (inPlaceCause === 'certificate') return MQTT_REASON.CERTIFICATE_UNVERIFIED;
 	return MQTT_REASON.SERVER_ERROR;
-}
-function recordTlsRefusal(error, tlsSocket) {
-	const reason = tlsRefusalReason(error, tlsSocket);
-	if (reason) recordRefusal(reason, 'connect');
 }
 const SERVER_SHUTTING_DOWN = 0x8b; // MQTT v5 DISCONNECT reason code
 const REASON_STRING_LIMIT = 256; // bytes

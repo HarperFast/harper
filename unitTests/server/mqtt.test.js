@@ -42,9 +42,7 @@ describe('mqtt.ts handleApplication raw-socket registration', () => {
 		handleApplication(scope);
 
 		assert.strictEqual(server.calls.length, 1);
-		const { onTlsClientError, ...options } = server.calls[0][1];
-		assert.deepStrictEqual(options, { port: undefined, securePort: 8883, mtls, usageType: 'mqtt' });
-		assert.strictEqual(typeof onTlsClientError, 'function');
+		assert.deepStrictEqual(server.calls[0][1], { port: undefined, securePort: 8883, mtls, usageType: 'mqtt' });
 	});
 
 	it('registers the listener from a plain (non-TLS) port alone, without requiring securePort', () => {
@@ -60,8 +58,7 @@ describe('mqtt.ts handleApplication raw-socket registration', () => {
 		handleApplication(scope);
 
 		assert.strictEqual(server.calls.length, 1);
-		const { onTlsClientError: _onTlsClientError, ...options } = server.calls[0][1];
-		assert.deepStrictEqual(options, {
+		assert.deepStrictEqual(server.calls[0][1], {
 			port: 1883,
 			securePort: undefined,
 			mtls: undefined,

@@ -6,8 +6,8 @@
 import {
 	actionRecorder,
 	checkAnalyticsEnabled,
-	keepAnalyticsFlushing,
 	recordAction,
+	requestAnalyticsFlush,
 } from '../resources/analytics/write.ts';
 import { forComponent as loggerForComponent } from '../utility/logging/harper_logger.ts';
 
@@ -87,6 +87,12 @@ export function tlsRefusalReason(error: any, tlsSocket: any): MqttReason | undef
 	return MQTT_REASON.TLS_HANDSHAKE;
 }
 
+/** Node's `tlsClientError` on the MQTT secure listener: a handshake that failed before the connection reached MQTT. */
+export function recordTlsRefusal(error: any, tlsSocket: any) {
+	const reason = tlsRefusalReason(error, tlsSocket);
+	if (reason) recordRefusal(reason, 'connect');
+}
+
 /** A `verifyCertificate` result that rejected the certificate: only a revocation verdict counts as revoked. */
 export function verificationRefusalReason(status: unknown): MqttReason {
 	return status === 'revoked' ? MQTT_REASON.CERTIFICATE_REVOKED : MQTT_REASON.CERTIFICATE_UNVERIFIED;
@@ -144,6 +150,8 @@ interface ReportedConnection {
 	session: { addBacklogTo(totals: BacklogTotals): void } | undefined;
 }
 
+let reportedSessions = false;
+
 /**
  * The thread's delivery-health gauges, from one walk of its live connections at each analytics flush. Sums go in a
  * `byThread` row, which aggregation sums across threads; per-session maxima go in a `perThread` row, since a sum of
@@ -173,9 +181,16 @@ export function reportDeliveryHealth(metrics: any[], connections: Iterable<Repor
 		}
 	}
 	if (failure) mqttLog.debug?.('Could not read the backlog of an MQTT session', failure);
-	if (connected === 0) return;
-	// the flusher otherwise runs only after other analytics, which a thread whose subscribers are all stalled records none of
-	if (totals.unacknowledged > 0 || totals.queued > 0 || waitingOnDrain > 0) keepAnalyticsFlushing();
+	if (connected === 0) {
+		// aggregation keeps a thread's last row until it reports again, so the thread reports zeros once when its last
+		// session leaves
+		if (!reportedSessions) return;
+		reportedSessions = false;
+	} else {
+		reportedSessions = true;
+		// the flusher otherwise runs only after other analytics are recorded, which an idle or stalled thread records none of
+		requestAnalyticsFlush();
+	}
 	metrics.push({ metric: 'mqtt-subscriptions', subscriptions: totals.subscriptions, byThread: true });
 	metrics.push({
 		metric: 'mqtt-backlog',
