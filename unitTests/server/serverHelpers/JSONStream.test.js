@@ -5,6 +5,19 @@ const { streamAsJSON } = require('#src/server/serverHelpers/JSONStream');
 const { waitFor } = require('../../waitFor');
 testUtils.preTestPrep();
 
+// A source marked as checking the event-loop budget itself, as search results are, so the serializer takes no budget
+// pause of its own: a test whose premise is a row step pending when the readable fills needs the serializer to stop
+// there, not at a pause that lands on the same row (on a slow runner, a pause can follow every row). Guarded, so the
+// suite still loads against a build that predates the budget.
+let CHECKS_BUDGET;
+try {
+	({ CHECKS_BUDGET } = require('#src/utility/eventLoopBudget'));
+} catch {}
+function checksOwnBudget(iterable) {
+	if (CHECKS_BUDGET) iterable[CHECKS_BUDGET] = true;
+	return iterable;
+}
+
 const assert = require('assert');
 function streamToJSON(stream) {
 	return new Promise((resolve, reject) => {
@@ -160,7 +173,7 @@ describe('Test JSONStream module ', () => {
 		it('fails while its consumer is backpressured, without closing the failed iterator again', async function () {
 			const rows = [];
 			let returned = false;
-			const iterable = {
+			const iterable = checksOwnBudget({
 				[Symbol.iterator]() {
 					return {
 						next() {
@@ -173,7 +186,7 @@ describe('Test JSONStream module ', () => {
 						},
 					};
 				},
-			};
+			});
 			const stream = streamAsJSON(iterable);
 			// row a flushes at once under the high-water mark; row b stays buffered until the long diagnostic
 			// flushes it and pushes the readable past the mark
@@ -496,7 +509,7 @@ describe('Test JSONStream module ', () => {
 
 		function asyncRows(count, step) {
 			let pulled = 0;
-			return {
+			return checksOwnBudget({
 				[Symbol.asyncIterator]() {
 					return {
 						next() {
@@ -505,7 +518,7 @@ describe('Test JSONStream module ', () => {
 						},
 					};
 				},
-			};
+			});
 		}
 		function withinSeconds(promise, seconds, what) {
 			let timer;
