@@ -1,7 +1,5 @@
-// Drives subscription-overflow.test.ts: Flood publishes to Feed from the worker, HeapProbe reports that worker's heap.
 import { Resource, tables, transaction } from 'harper';
 
-/** POST { from, count, size, batch }: publishes messages `from` to `from + count - 1`, `batch` per transaction. */
 export class Flood extends Resource {
 	static loadAsInstance = false;
 	async post(_target, data) {
@@ -17,7 +15,6 @@ export class Flood extends Resource {
 	}
 }
 
-/** GET: the heap of the worker serving the subscriptions, after forced collections when gc is exposed. */
 export class HeapProbe extends Resource {
 	static loadAsInstance = false;
 	get() {

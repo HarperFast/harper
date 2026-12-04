@@ -52,7 +52,6 @@ function parseFrame(text) {
 describe('A subscriber that falls past subscriptions.maxQueuedEvents', function () {
 	this.timeout(60_000);
 	let previousLimit, analyticsWasEnabled, removeListener;
-	/** subscription-overflow counts this thread reported, by transport */
 	const overflows = {};
 	function counted(transport) {
 		return waitFor(
