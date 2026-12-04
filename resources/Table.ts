@@ -1242,19 +1242,27 @@ function conditionsHaveText(target: any): boolean {
 	if (Array.isArray(conditions)) return listHasText(conditions);
 	return !conditions[Symbol.iterator] && listHasText([conditions]);
 }
-/** cloneConditions, also copying array operands, which a search deferred behind a model call reads later. */
 function copyConditionOperands(conditions: any[]): any[] {
 	const copies = cloneConditions(conditions);
 	const pending = [copies];
 	while (pending.length) {
 		for (const condition of pending.pop()) {
-			if (condition == null || typeof condition !== 'object' || Array.isArray(condition)) continue;
+			if (condition == null || typeof condition !== 'object') continue;
+			if (Array.isArray(condition)) {
+				if (Array.isArray(condition[1])) condition[1] = condition[1].slice();
+				continue;
+			}
 			if (Array.isArray(condition.value)) condition.value = condition.value.slice();
 			if (Array.isArray(condition.target)) condition.target = condition.target.slice();
 			if (Array.isArray(condition.conditions)) pending.push(condition.conditions);
 		}
 	}
 	return copies;
+}
+function sortHasText(target: any): boolean {
+	for (let order = typeof target.sort === 'object' && target.sort; order; order = order.next)
+		if (order.text !== undefined) return true;
+	return false;
 }
 function listHasText(conditions: any[]): boolean {
 	for (const condition of conditions) {
@@ -8945,9 +8953,6 @@ export function makeTable(options): TableResourceClass {
 
 		async delete(target: RequestTargetOrId): Promise<boolean> {
 			if (isSearchTarget(target)) {
-				// approximate neighbors are no way to choose rows to delete
-				if (TableResource.embedAttributes.length > 0 && conditionsHaveText(target))
-					throw new ClientError('A delete can not embed text; give its vector condition a target');
 				let scanTarget = target;
 				if ((target as any).checkPermission && (this.constructor as any).loadAsInstance === false) {
 					// False mode keeps model hooks at request scope. Authorize the destructive operation
@@ -8968,6 +8973,9 @@ export function makeTable(options): TableResourceClass {
 					);
 					(scanTarget as any).checkPermission = false;
 				}
+				// approximate neighbors are no way to choose rows to delete
+				if (TableResource.embedAttributes.length > 0 && (conditionsHaveText(scanTarget) || sortHasText(scanTarget)))
+					throw new ClientError('A delete can not embed text; give its vector condition or sort a target');
 				(scanTarget as any).select = ['$id']; // just get the primary key of each record so we can delete them
 				let inFlight: Set<Promise<void>> | undefined;
 				let freeSlot: (() => void) | undefined;
@@ -10155,7 +10163,11 @@ export function makeTable(options): TableResourceClass {
 					if (!attribute) {
 						if (attribute_name != null && !target.allowConditionsOnDynamicAttributes)
 							throw handleHDBError(new Error(), `${attribute_name} is not a defined attribute`, 404);
-					} else if (leafAttribute && condition.target === undefined && condition.text === undefined) {
+					} else if (
+						leafAttribute &&
+						condition.target === undefined &&
+						!(condition.text !== undefined && leafAttribute.embed)
+					) {
 						if (condition[1] === undefined)
 							condition.value = coerceConditionValue(condition.value, condition.comparator, leafAttribute);
 						else condition[1] = coerceConditionValue(condition[1], condition.comparator, leafAttribute);
@@ -15025,6 +15037,13 @@ export function makeTable(options): TableResourceClass {
 			if (typeof customIndex?.exactDistance !== 'function')
 				throw new ClientError(`A ${kind} with text requires a vector index, and "${name}" has none`);
 			customIndex.exactDistance({ target: [], distance: holder.distance }, null);
+			if (kind === 'condition')
+				customIndex.searchDistance?.(
+					false,
+					holder.distance,
+					holder.maxIndexLagMilliseconds,
+					holder.waitForIndexMilliseconds
+				);
 			textsByAttribute ??= new Map();
 			let group = textsByAttribute.get(attribute.name);
 			if (!group) textsByAttribute.set(attribute.name, (group = { attribute, holders: [] }));
@@ -15075,26 +15094,28 @@ export function makeTable(options): TableResourceClass {
 			for (const group of textsByAttribute.values())
 				group.holders = group.holders.map((holder) => copies.get(holder) ?? holder);
 		}
-		for (let order = sortText && sort; order; order = order.next) {
-			if (order.text !== undefined) continue;
-			if (fullTextFieldNames) assertRecordField(order.attribute);
-			if (order !== sort) assertSortAttribute(order.attribute);
-			const attribute =
-				Array.isArray(order.attribute) && order.attribute.length === 1 ? order.attribute[0] : order.attribute;
-			if (typeof attribute === 'string') indices[attribute]?.customIndex?.exactDistance?.(order, null);
-		}
 		const prepared = TableResource._prepareQueryConditions(
 			cloneConditions(withIdCondition(conditions, id)),
 			target.operator,
 			target,
 			context
 		).conditions;
-		if (sortText) {
-			if (
-				TableResource.fullTextIndexes.length > 0 &&
-				conditionsContainFullText(prepared, TableResource.fullTextIndexes)
-			)
-				throw new ClientError('Full-text results can only use descending $score order', 400);
+		const fullText =
+			TableResource.fullTextIndexes.length > 0 && conditionsContainFullText(prepared, TableResource.fullTextIndexes);
+		if (
+			fullText &&
+			(target.reverse || (sort && (sort.attribute !== '$score' || sort.next || sort.descending !== true)))
+		)
+			throw new ClientError('Full-text results can only use descending $score order', 400);
+		if (sort && !fullText) {
+			for (let order = sort; order; order = order.next) {
+				if (order.text !== undefined) continue;
+				if (fullTextFieldNames) assertRecordField(order.attribute);
+				if (order !== sort) assertSortAttribute(order.attribute);
+				const attribute =
+					Array.isArray(order.attribute) && order.attribute.length === 1 ? order.attribute[0] : order.attribute;
+				if (typeof attribute === 'string') indices[attribute]?.customIndex?.exactDistance?.(order, null);
+			}
 			const head = sort.attribute;
 			const headName = Array.isArray(head) ? head.join('.') : head;
 			if (head == null && target.operator !== 'or') throw new ClientError('Sort requires an attribute');

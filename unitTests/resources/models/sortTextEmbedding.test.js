@@ -2277,9 +2277,9 @@ describe('Vector search by sort text on an @embed attribute', () => {
 				assert.equal(embed.calls.length, 0);
 			});
 
-		for (const [label, run] of [
-			['a search', (query) => fromAsync(Doc.search(query))],
-			['a delete', (query) => Doc.delete(query)],
+		for (const [label, run, refusal] of [
+			['a search', (query) => fromAsync(Doc.search(query)), /given as an array/],
+			['a delete', (query) => Doc.delete(query), /A delete can not embed text/],
 		])
 			it(`refuses iterator conditions with text in ${label} that also sorts by text, without embedding them`, async () => {
 				const conditions = (function* () {
@@ -2288,7 +2288,7 @@ describe('Vector search by sort text on an @embed attribute', () => {
 				})();
 				await assert.rejects(
 					async () => run({ operator: 'or', conditions, sort: { attribute: 'embedding', text: 'red fruit' } }),
-					(error) => error.statusCode === 400 && /given as an array/.test(error.message)
+					(error) => error.statusCode === 400 && refusal.test(error.message)
 				);
 				assert.ok(queryCalls().every((call) => !call.input.includes('orchard fruit')));
 				assert.equal((await fromAsync(Doc.search({ select: ['id'] }))).length, 4);
@@ -2316,6 +2316,37 @@ describe('Vector search by sort text on an @embed attribute', () => {
 				{ accept: 'application/json' }
 			);
 			assert.deepEqual(contents(JSON.parse(await bodyOf(response))), ['apple', 'apricot']);
+		});
+
+		it('refuses a delete that would embed a sort text, before it calls the model or deletes a row', async () => {
+			await assert.rejects(
+				Doc.delete({ sort: { attribute: 'embedding', text: 'red fruit' } }),
+				(error) => error.statusCode === 400 && /A delete can not embed text/.test(error.message)
+			);
+			assert.equal(embed.calls.length, 0);
+			assert.equal((await fromAsync(Doc.search({ select: ['id'] }))).length, 4);
+		});
+
+		it("searches by its own copy of a tuple condition's array operand, made before the model call", async () => {
+			const between = Object.assign(['id', [1, 2]], { comparator: 'between' });
+			const release = embed.hold();
+			const results = Doc.search({ conditions: [near('orchard fruit'), between], select: ['content'] });
+			try {
+				await waitFor(() => queryCalls().length === 1);
+				between[1][0] = 3;
+				between[1][1] = 4;
+			} finally {
+				release();
+			}
+			assert.deepEqual(contents(await fromAsync(results)), ['apple', 'apricot']);
+		});
+
+		it('refuses an undefined sort attribute beside a threshold text, before it calls the model', () => {
+			assert.throws(
+				() => Doc.search({ conditions: [near('orchard fruit')], sort: { attribute: 'nope' } }),
+				(error) => error.statusCode === 404 && /nope is not a defined attribute/.test(error.message)
+			);
+			assert.equal(embed.calls.length, 0);
 		});
 
 		it('refuses a delete that would embed a text, before it calls the model or deletes a row', async () => {
@@ -2364,6 +2395,65 @@ describe('Vector search by sort text on an @embed attribute', () => {
 			});
 			assert.equal(queryCalls().length, 1);
 			results.onDone?.();
+		});
+
+		it('refuses an order full-text results can not use beside a threshold text, before it calls the model', function () {
+			if (process.env.HARPER_STORAGE_ENGINE === 'lmdb') this.skip(); // full-text indexes need RocksDB
+			const Article = table({
+				table: 'ThresholdTextOrderDoc',
+				database: 'test',
+				audit: true,
+				attributes: [
+					{ name: 'id', type: 'ID', isPrimaryKey: true },
+					{ name: 'title', type: 'String', indexed: true },
+					{
+						name: 'embedding',
+						type: 'Array',
+						embed: { source: 'title', model: 'doc-model' },
+						indexed: { type: 'HNSW', distance: 'cosine' },
+					},
+				],
+				fullTextIndexes: [{ name: 'search', fields: [{ name: 'title', weight: 1 }], analyzer: 'english@2' }],
+			});
+			const conditions = [{ attribute: 'search', comparator: 'matches', value: 'apple' }, near('orchard fruit')];
+			for (const query of [
+				{ conditions, reverse: true },
+				{ conditions, sort: { attribute: 'title' } },
+				{ conditions, sort: { attribute: '$score' } },
+			])
+				assert.throws(
+					() => Article.search(query),
+					(error) => error.statusCode === 400 && /descending \$score order/.test(error.message)
+				);
+			assert.equal(embed.calls.length, 0);
+		});
+
+		it('refuses what a nativePlane index refuses of a threshold text, before it calls the model', function () {
+			if (process.env.HARPER_STORAGE_ENGINE === 'lmdb') this.skip(); // the native plane needs RocksDB
+			const Native = table({
+				table: 'ThresholdTextNativePlaneDoc',
+				database: 'test',
+				audit: true,
+				attributes: [
+					{ name: 'id', isPrimaryKey: true },
+					{ name: 'content', type: 'String' },
+					{
+						name: 'embedding',
+						type: 'Array',
+						embed: { source: 'content', model: 'doc-model' },
+						indexed: { type: 'HNSW', nativePlane: true },
+					},
+				],
+			});
+			for (const [options, message] of [
+				[{ distance: 'euclidean' }, /only supports its configured cosine distance/],
+				[{ waitForIndexMilliseconds: 30001 }, /waitForIndexMilliseconds must be a finite number/],
+			])
+				assert.throws(
+					() => Native.search({ conditions: [near('red fruit', options)] }),
+					(error) => error.statusCode === 400 && message.test(error.message)
+				);
+			assert.equal(embed.calls.length, 0);
 		});
 
 		it('keeps a descending $score sort beside a full-text condition and a threshold text', function () {

@@ -77,11 +77,19 @@ export type SearchByConditionsRequest = Query &
 		operator?: Operator;
 	};
 
-// JSON can carry what search() never sees from code: a string in a vector, or a fractional budget
 function validateVectorOperands(condition: DirectCondition) {
-	const { target, ef, filterExpansion } = condition;
-	if (target !== undefined && !(Array.isArray(target) && target.every((element) => Number.isFinite(element))))
-		throw new ClientError('A condition target must be an array of numbers');
+	const { target, text, ef, filterExpansion } = condition;
+	if (
+		target !== undefined &&
+		!(Array.isArray(target) && target.length > 0 && target.every((element) => Number.isFinite(element)))
+	)
+		throw new ClientError('A condition target must be a non-empty array of numbers');
+	if (target !== undefined && text !== undefined)
+		throw new ClientError(
+			`A condition on "${String(condition.attribute ?? condition.search_attribute)}" can have text or a target, not both`
+		);
+	if ((target !== undefined || text !== undefined) && typeof (condition.value ?? condition.search_value) !== 'number')
+		throw new ClientError('A vector threshold needs a number as its value');
 	if (ef !== undefined && !(Number.isInteger(ef) && ef > 0))
 		throw new ClientError('A condition ef must be a positive integer');
 	if (filterExpansion !== undefined && !(Number.isFinite(filterExpansion) && filterExpansion > 0))

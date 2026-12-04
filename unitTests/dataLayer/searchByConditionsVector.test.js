@@ -42,6 +42,7 @@ describe('search_by_conditions on a vector index', () => {
 			attributes: [
 				{ name: 'id', isPrimaryKey: true },
 				{ name: 'tag', indexed: true },
+				{ name: 'count', type: 'Int', indexed: true },
 				{ name: 'vec', type: 'Array', indexed: { type: 'HNSW', distance: 'cosine' } },
 				{ name: 'quantized', type: 'Array', indexed: { type: 'HNSW', distance: 'cosine', quantization: 'int8' } },
 			],
@@ -166,12 +167,33 @@ describe('search_by_conditions on a vector index', () => {
 	});
 
 	it('refuses a malformed vector operand as a client error', async () => {
-		for (const keys of [{ target: [1, '0.1', 0] }, { target: 'apple' }, { ef: 1.5 }, { filterExpansion: -1 }])
+		for (const keys of [
+			{ target: [1, '0.1', 0] },
+			{ target: 'apple' },
+			{ target: [] },
+			{ text: 'apple' },
+			{ value: '0.2' },
+			{ distance: 'manhattan' },
+			{ ef: 1.5 },
+			{ filterExpansion: -1 },
+		])
 			await assert.rejects(
 				searchByConditions(request({ conditions: [threshold(keys)] })),
 				(error) => error.statusCode === 400,
 				JSON.stringify(keys)
 			);
+	});
+
+	it('coerces the value of a scalar condition that carries a leftover text key', async () => {
+		await Vectors.put('f', { tag: 'counted', count: 7, vec: [1, 1, 0] });
+		try {
+			assert.deepEqual(
+				await ids(Vectors.search({ conditions: [{ attribute: 'count', value: '7', text: 'x' }], select: ['id'] })),
+				['f']
+			);
+		} finally {
+			await Vectors.delete('f');
+		}
 	});
 
 	it('deletes by a condition with a leftover text key on a table with no @embed attribute, as it searches', async () => {
