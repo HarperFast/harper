@@ -159,7 +159,7 @@ else {
 					child.kill();
 					if (result.failed) throw new Error(result.failed);
 					if (result.failures) throw new Error(`${result.failures} publishes failed`);
-					// the first run warms the table and the listener up
+					// the first run, a warm-up, is not counted
 					if (run > 0) rates.push(MESSAGES / (result.elapsed / 1000));
 				}
 				rates.sort((a, b) => a - b);

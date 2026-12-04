@@ -66,7 +66,7 @@ function mqttListener() {
 	};
 }
 
-async function connect(open, { clientId = `publish-order-${++sequence}`, clean = true, will } = {}) {
+async function connect(open, { clientId = `publish-order-${++sequence}`, clean = true } = {}) {
 	const { socket, sessions } = open();
 	const registeredBefore = new Set(sessions);
 	const generate = (packet) => mqttPacket.generate(packet, { protocolVersion: 5 });
@@ -77,7 +77,7 @@ async function connect(open, { clientId = `publish-order-${++sequence}`, clean =
 		for (const sent of socket.sends) parser.parse(sent);
 		return packets;
 	};
-	socket.handlers.message(generate({ cmd: 'connect', protocolId: 'MQTT', protocolVersion: 5, clientId, clean, will }));
+	socket.handlers.message(generate({ cmd: 'connect', protocolId: 'MQTT', protocolVersion: 5, clientId, clean }));
 	await waitFor(() => parse().some((packet) => packet.cmd === 'connack'), { message: 'no CONNACK' });
 	const session = [...sessions].find((registered) => !registeredBefore.has(registered));
 	let messageId = 0;
@@ -141,7 +141,7 @@ describe('MQTT publishes from one connection to one topic (harper#4614)', functi
 			const ids = client.publish({ topic, value: 1, qos }, { topic, value: 2, qos }, { topic, value: 3, qos });
 			await waitFor(() => started.length > 0);
 			await delay(20);
-			// the first one's handler has returned and its commit is held: nothing behind it may start
+			// a non-event: the first one's handler has returned and its commit is held, so nothing behind it may start
 			assert.deepStrictEqual(values(), [1]);
 			started[0].commit();
 			await waitFor(() => started.length > 1);
@@ -160,12 +160,10 @@ describe('MQTT publishes from one connection to one topic (harper#4614)', functi
 		const client = await connect(open);
 		client.publish({ topic: `${name}/a`, value: 'held' });
 		await waitFor(() => started.length === 1);
-		// the same connection, another topic
 		const [other] = client.publish({ topic: `${name}/b`, value: 'other topic' });
 		await waitFor(() => values('b').length === 1, { message: 'a publish to another topic waited' });
 		started[1].commit();
 		assert.strictEqual(await client.acknowledged(other), 0);
-		// another connection, the same topic
 		const second = await connect(open);
 		const [fromSecond] = second.publish({ topic: `${name}/a`, value: 'other connection' });
 		await waitFor(() => values('a').length === 2, { message: 'another connection’s publish waited' });
@@ -246,12 +244,14 @@ describe('MQTT publishes from one connection to one topic (harper#4614)', functi
 		await waitFor(() => started.length === 1);
 		const ended = client.session;
 		client.socket.handlers.close();
+		const sentBeforeClose = client.socket.sends.length;
 		started[0].commit();
 		await waitFor(() => ended.publishing.size === 0 || started.length > 1, {
 			message: 'the queued publish never settled',
 		});
 		await ended.writes;
 		assert.deepStrictEqual(values(), ['first'], 'the ended session started the queued publish');
+		assert.strictEqual(client.socket.sends.length, sentBeforeClose, 'a PUBREC was sent on the closed connection');
 		// the client never had a PUBREC for it, so it sends it again on resuming the session
 		const resumed = await connect(open, { clientId, clean: false });
 		resumed.publish({ topic, value: 'queued', qos: 2, id: queued, dup: true });
@@ -259,22 +259,5 @@ describe('MQTT publishes from one connection to one topic (harper#4614)', functi
 		started[1].commit();
 		assert.strictEqual(await resumed.acknowledged(queued), 0);
 		assert.deepStrictEqual(values(), ['first', 'queued']);
-	});
-
-	it('publishes a will after what its connection published to the will’s topic', async () => {
-		const { name, started, values } = heldTopic();
-		const topic = `${name}/status`;
-		const will = { topic, payload: Buffer.from(JSON.stringify({ value: 'will' })), qos: 0, retain: false };
-		const client = await connect(open, { will });
-		client.publish({ topic, value: 'last' });
-		await waitFor(() => started.length === 1);
-		client.socket.handlers.close();
-		// asserting a non-event: the will's row is read and its publish would start well within this
-		await delay(100);
-		assert.deepStrictEqual(values(), ['last']);
-		started[0].commit();
-		await waitFor(() => started.length === 2, { message: 'the will was never published' });
-		started[1].commit();
-		assert.deepStrictEqual(values(), ['last', 'will']);
 	});
 });

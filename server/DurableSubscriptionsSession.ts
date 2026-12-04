@@ -599,7 +599,7 @@ class SubscriptionsSession {
 	releaseSends?: () => void;
 	/** While a send waits on the socket or on acknowledgements, the session's ready deliveries wait here. */
 	parked: Delivery[] | null = null;
-	/** Each topic's last publish from this connection that has not settled: the next one to it starts after it. */
+	/** Per topic, this connection's last publish that has not settled. */
 	publishing: Map<string, Promise<any>> | undefined;
 	constructor(sessionId, user) {
 		this.sessionId = sessionId;

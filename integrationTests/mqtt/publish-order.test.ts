@@ -10,7 +10,7 @@
  *   npm run test:integration -- "integrationTests/mqtt/publish-order.test.ts"
  */
 import { suite, test, before, after } from 'node:test';
-import { deepStrictEqual, strictEqual } from 'node:assert';
+import { deepStrictEqual } from 'node:assert';
 import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
@@ -23,6 +23,7 @@ const MESSAGES = 2000;
 const RECEIVE_MAXIMUM = 1000;
 const ROUNDS = Number(process.env.PUBLISH_ORDER_ROUNDS ?? 1);
 const DELIVERY_TIMEOUT_MS = 30_000;
+const TEST_TIMEOUT_MS = 60_000;
 // skipped where the sibling MQTT suites are
 const skipSuite = process.env.HARPER_RUNTIME === 'bun' || process.platform === 'win32';
 
@@ -58,7 +59,7 @@ suite(
 			return new Promise((resolvePromise) => client.end(true, {}, () => resolvePromise()));
 		}
 
-		async function publishInOrder(qos: 0 | 1) {
+		async function publishInOrder(qos: 0 | 1 | 2) {
 			const topic = `PublishOrder/qos${qos}-${Date.now().toString(36)}-${++topicSequence}`;
 			const subscriber = await connect();
 			const publisher = await connect();
@@ -67,7 +68,7 @@ suite(
 				subscriber.on('message', (_topic, payload) => received.push(JSON.parse(payload.toString()).seq));
 				await subscriber.subscribeAsync(topic, { qos: 1 });
 				const acknowledgements: Promise<unknown>[] = [];
-				// none waits on its own acknowledgement; QoS 1 keeps within the Receive Maximum the CONNACK advertises
+				// none waits on its own acknowledgement; QoS 1 and 2 keep within the Receive Maximum the CONNACK advertises
 				for (let seq = 0; seq < MESSAGES; seq++) {
 					if (qos > 0 && seq >= RECEIVE_MAXIMUM) await acknowledgements[seq - RECEIVE_MAXIMUM];
 					acknowledgements.push(publisher.publishAsync(topic, JSON.stringify({ seq }), { qos, retain: false }));
@@ -75,9 +76,12 @@ suite(
 				await Promise.all(acknowledgements);
 				const deadline = Date.now() + DELIVERY_TIMEOUT_MS;
 				while (received.length < MESSAGES && Date.now() < deadline) await sleep(20);
-				strictEqual(received.length, MESSAGES, `received ${received.length} of ${MESSAGES}`);
-				const outOfOrder = received.filter((seq, index) => index > 0 && seq < received[index - 1]);
-				deepStrictEqual(outOfOrder, [], `${outOfOrder.length} delivered after a later publish`);
+				const outOfOrder = received.filter((seq, index) => index > 0 && seq < received[index - 1]).length;
+				deepStrictEqual(
+					received,
+					Array.from({ length: MESSAGES }, (_, seq) => seq),
+					`received ${received.length} of ${MESSAGES}, ${outOfOrder} after a later publish`
+				);
 			} finally {
 				await end(publisher);
 				await end(subscriber);
@@ -95,9 +99,14 @@ suite(
 
 		for (let round = 1; round <= ROUNDS; round++) {
 			const suffix = ROUNDS > 1 ? ` (round ${round})` : '';
-			test(`QoS 1 publishes sent without waiting for PUBACK are delivered in send order${suffix}`, () =>
-				publishInOrder(1));
-			test(`QoS 0 publishes are delivered in send order${suffix}`, () => publishInOrder(0));
+			const options = { timeout: TEST_TIMEOUT_MS };
+			test(`QoS 1 publishes sent without waiting for PUBACK are delivered in send order${suffix}`, options, () =>
+				publishInOrder(1)
+			);
+			test(`QoS 0 publishes are delivered in send order${suffix}`, options, () => publishInOrder(0));
+			test(`QoS 2 publishes sent without waiting for PUBCOMP are delivered in send order${suffix}`, options, () =>
+				publishInOrder(2)
+			);
 		}
 	}
 );
