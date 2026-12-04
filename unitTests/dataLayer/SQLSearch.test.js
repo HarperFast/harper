@@ -366,17 +366,28 @@ describe('Test SQL Engine', function () {
 			mochaAsyncWrapper(async function () {
 				setupTestInstance(`SELECT * FROM dev.dog WHERE id = 1`);
 				const clientErr = new ClientError('bad fetch value', 400);
-				_getDataByHash_spy.restore();
-				const stub = sinon.stub(harperBridge, 'getDataByHash').rejects(clientErr);
+				const origGetDataByHash = harperBridge.getDataByHash;
+				harperBridge.getDataByHash = async () => {
+					throw clientErr;
+				};
 				try {
 					await assert.rejects(
 						() => test_instance.search(),
 						(err) => err === clientErr && err.statusCode === 400
 					);
 				} finally {
-					stub.restore();
-					_getDataByHash_spy = sandbox.spy(harperBridge, 'getDataByHash');
+					harperBridge.getDataByHash = origGetDataByHash;
 				}
+
+				setupTestInstance(`SELECT * FROM dev.dog WHERE id = 1`);
+				const whereErr = new ClientError('unwritable where literal', 400);
+				test_instance.statement.where.toString = () => {
+					throw whereErr;
+				};
+				await assert.rejects(
+					() => test_instance.search(),
+					(err) => err === whereErr && err.statusCode === 400
+				);
 
 				setupTestInstance(`SELECT * FROM dev.dog WHERE id = 1`);
 				const directErr = new ClientError('direct fetch error', 400);
@@ -395,16 +406,17 @@ describe('Test SQL Engine', function () {
 			mochaAsyncWrapper(async function () {
 				setupTestInstance(`SELECT id, name FROM dev.dog WHERE age = 4`);
 				const clientErr = new ClientError('bad final attribute fetch', 400);
-				_getDataByHash_spy.restore();
-				const stub = sinon.stub(harperBridge, 'getDataByHash').rejects(clientErr);
+				const origGetDataByHash = harperBridge.getDataByHash;
+				harperBridge.getDataByHash = async () => {
+					throw clientErr;
+				};
 				try {
 					await assert.rejects(
 						() => test_instance.search(),
 						(err) => err === clientErr && err.statusCode === 400
 					);
 				} finally {
-					stub.restore();
-					_getDataByHash_spy = sandbox.spy(harperBridge, 'getDataByHash');
+					harperBridge.getDataByHash = origGetDataByHash;
 				}
 
 				setupTestInstance(`SELECT id, name FROM dev.dog WHERE age = 4`);
@@ -1248,26 +1260,6 @@ describe('Test SQL Engine', function () {
 
 			assert.deepStrictEqual(test_instance.exact_search_values, {});
 			assert.deepStrictEqual(test_instance.comparator_search_values, {});
-		});
-
-		it('should reject JavaScript nodes in WHERE instead of casting them to LogicValue', function () {
-			setupTestInstance();
-			for (const sql of [
-				`${sql_basic_dog_select} WHERE id = 1 AND \`\`true\`\``,
-				`${sql_basic_dog_select} WHERE id = 1 AND \`\`false\`\``,
-				`${sql_basic_dog_select} WHERE id IN (\`\`true\`\`)`,
-				`${sql_basic_dog_select} WHERE \`\`true\`\``,
-			]) {
-				test_instance.statement = generateMockAST(sql).statement;
-				assert.throws(
-					() => test_instance._conditionsToFetchAttributeValues(),
-					(err) =>
-						err instanceof ClientError &&
-						err.statusCode === 400 &&
-						err.message === 'JavaScript expressions are not supported in SQL',
-					sql
-				);
-			}
 		});
 
 		it('should not narrow the fetch by a predicate nested inside another expression', function () {

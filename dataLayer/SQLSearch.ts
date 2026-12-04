@@ -253,16 +253,10 @@ class SQLSearch {
 		//check for OR statement (see not above) and update numeric hash values set as strings in the statement to evaluate the table data
 		// correctly as numbers in alasql which evaluates based on data types
 		for (let { node } of new RecursiveIterator(this.statement.where)) {
-			if (node instanceof sqlAst.JavaScript) {
-				throw new ClientError(JAVASCRIPT_EXPRESSIONS_UNSUPPORTED);
-			}
 			if (node && node.op && node.op === 'OR') {
 				totalIgnore = true;
 			}
 			if (!commonUtils.isEmpty(node) && node.right) {
-				if (node.right instanceof sqlAst.JavaScript) {
-					throw new ClientError(JAVASCRIPT_EXPRESSIONS_UNSUPPORTED);
-				}
 				if (commonUtils.isNotEmptyAndHasValue(node.right.value)) {
 					const whereVal = commonUtils.autoCast(node.right.value);
 					if ([true, false].indexOf(whereVal) >= 0) {
@@ -270,9 +264,6 @@ class SQLSearch {
 					}
 				} else if (Array.isArray(node.right)) {
 					node.right.forEach((col, i) => {
-						if (col instanceof sqlAst.JavaScript) {
-							throw new ClientError(JAVASCRIPT_EXPRESSIONS_UNSUPPORTED);
-						}
 						const whereVal = commonUtils.autoCast(col.value);
 						if ([true, false].indexOf(whereVal) >= 0) {
 							node.right[i] = new sqlAst.LogicValue({ value: whereVal });

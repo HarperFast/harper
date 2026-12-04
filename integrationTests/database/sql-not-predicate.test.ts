@@ -160,6 +160,8 @@ for (const sqlEngine of ['auto', 'legacy']) {
 
 			test('rejects JavaScript expressions in DELETE, UPDATE and empty-table SELECT with 400', async () => {
 				await reseed(client);
+				await sql(client, `DELETE FROM ${SCHEMA}.${VALUE_TABLE}`);
+				deepStrictEqual(await readValues(client), []);
 				for (const statement of [
 					`DELETE FROM ${SCHEMA}.${TABLE} WHERE id = 'r1' AND \`\`true\`\``,
 					`DELETE FROM ${SCHEMA}.${TABLE} WHERE id = 'r1' AND \`\`false\`\``,
