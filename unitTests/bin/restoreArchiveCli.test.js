@@ -386,4 +386,141 @@ describe('restore_backup file= from the CLI', () => {
 		}
 		assert.strictEqual(fs.readFileSync(out, 'utf8'), 'archive');
 	});
+
+	describe('source=', () => {
+		const SOURCE_ENV = [
+			'HARPER_SOURCE_ACCESS_KEY_ID',
+			'HARPER_SOURCE_SECRET_ACCESS_KEY',
+			'HARPER_SOURCE_SESSION_TOKEN',
+			'HARPER_SOURCE_ACCOUNT_KEY',
+			'HARPER_SOURCE_SAS',
+		];
+		let savedEnv;
+
+		beforeEach(() => {
+			savedEnv = Object.fromEntries(SOURCE_ENV.map((name) => [name, process.env[name]]));
+			for (const name of SOURCE_ENV) delete process.env[name];
+		});
+
+		afterEach(() => {
+			for (const [name, value] of Object.entries(savedEnv)) {
+				if (value === undefined) delete process.env[name];
+				else process.env[name] = value;
+			}
+		});
+
+		async function sent(...args) {
+			const bodies = [];
+			commonUtilsModule.httpRequest = async (options, body) => {
+				bodies.push(typeof body === 'string' ? JSON.parse(body) : body);
+				return { statusCode: 200, body: JSON.stringify({ job_id: 'j' }) };
+			};
+			process.argv = ['node', 'harper', 'restore_backup', 'database=orders', 'target=example.com', ...args];
+			await runBackupCommand('restore_backup');
+			assert.strictEqual(bodies.length, 1);
+			return bodies[0];
+		}
+
+		it('sends each source form as restore_backup_archive, with credentials from the environment', async () => {
+			const savedLog = console.log;
+			console.log = () => {};
+			try {
+				const url = 'https://store.example/redeem/TOKEN/orders.tar.gz?sig=a%2Bb';
+				const byUrl = await sent(`source=${url}`, 'on_restart=true');
+				assert.strictEqual(byUrl.operation, 'restore_backup_archive');
+				assert.deepStrictEqual(byUrl.source, { type: 'url', url });
+				assert.strictEqual(byUrl.on_restart, true);
+
+				process.env.HARPER_SOURCE_ACCESS_KEY_ID = 'AKID';
+				process.env.HARPER_SOURCE_SECRET_ACCESS_KEY = 'S3-SECRET';
+				const byS3 = await sent('source=s3://bucket/backups/orders.tar.gz', 'region=eu-west-1');
+				assert.deepStrictEqual(byS3.source, {
+					type: 's3',
+					bucket: 'bucket',
+					key: 'backups/orders.tar.gz',
+					region: 'eu-west-1',
+					credentials: { access_key_id: 'AKID', secret_access_key: 'S3-SECRET' },
+				});
+				assert.strictEqual(byS3.region, undefined, "region is the source's, not the request's");
+
+				process.env.HARPER_SOURCE_ACCOUNT_KEY = 'QUNDT1VOVC1LRVk=';
+				const byAzure = await sent('source=https://acct.blob.core.windows.net/backups/dir/orders%201.tar.gz');
+				assert.deepStrictEqual(byAzure.source, {
+					type: 'azure',
+					account: 'acct',
+					container: 'backups',
+					blob: 'dir/orders 1.tar.gz',
+					credentials: { account_key: 'QUNDT1VOVC1LRVk=' },
+				});
+			} finally {
+				console.log = savedLog;
+			}
+		});
+
+		it('refuses a source it cannot read, and source= with file, cancel or resume, before anything is sent', async () => {
+			let requests = 0;
+			commonUtilsModule.httpRequest = async () => {
+				requests++;
+				return { statusCode: 200, body: '{}' };
+			};
+			process.argv = [
+				'node',
+				'harper',
+				'restore_backup',
+				'database=orders',
+				'source=ftp://host/x',
+				'target=example.com',
+			];
+			await assert.rejects(runBackupCommand('restore_backup'), ProcessExitSignal);
+			assert.match(errorLines.join('\n'), /source= must be an https:\/\/ URL/);
+			for (const [args, refusal] of [
+				[[`source=https://store.example/x`, `file=${archive}`], /takes source= or file, not both/],
+				[[`source=https://store.example/x`, 'cancel=true'], /takes source= or cancel, not both/],
+				[[`source=https://store.example/x`, 'resume=true'], /takes source= or resume, not both/],
+			]) {
+				for (const where of [['target=example.com'], []]) {
+					process.env.HOME = path.join(testDir, where.length ? testDir : 'no-credentials');
+					process.argv = ['node', 'harper', 'restore_backup', 'database=orders', ...args, ...where];
+					await assert.rejects(runBackupCommand('restore_backup'), refusal, `${args} ${where}`);
+				}
+			}
+			assert.strictEqual(requests, 0);
+		});
+
+		it('refuses source= with Harper stopped, rather than restoring the latest managed backup', async () => {
+			const { resolveDatabasePath } = require('#src/resources/databases');
+			const { restoreReceiptPath } = require('#src/dataLayer/restoreReceipt');
+			const name = `restore_archive_cli_source_${process.pid}`;
+			const receiptPath = restoreReceiptPath(resolveDatabasePath(name));
+			fs.ensureDirSync(path.dirname(receiptPath));
+			const receipt = JSON.stringify({ version: 2, operation_id: 'op', route: 'on_restart', state: 'pending' });
+			fs.writeFileSync(receiptPath, receipt);
+			process.env.HOME = path.join(testDir, 'no-credentials');
+			try {
+				process.argv = ['node', 'harper', 'restore_backup', `database=${name}`, 'source=https://store.example/x'];
+				await assert.rejects(runBackupCommand('restore_backup'), /source= needs the server running/);
+				assert.strictEqual(fs.readFileSync(receiptPath, 'utf8'), receipt);
+			} finally {
+				fs.removeSync(path.dirname(receiptPath));
+			}
+		});
+
+		it('keeps a bearer out of the redacted request, as typed and as sent', () => {
+			const typed = cliOperationsModule.redactCredentials({
+				operation: 'restore_backup',
+				source: 'https://store.example/redeem/SECRET/orders.tar.gz?sig=SECRET',
+				sas: 'SECRET',
+				account_key: 'SECRET',
+				secret_access_key: 'SECRET',
+				session_token: 'SECRET',
+			});
+			assert.ok(!JSON.stringify(typed).includes('SECRET'), JSON.stringify(typed));
+			assert.match(typed.source, /^https:\/\/store\.example/);
+			const sent = cliOperationsModule.redactCredentials({
+				operation: 'restore_backup_archive',
+				source: { type: 's3', credentials: { secret_access_key: 'SECRET' } },
+			});
+			assert.ok(!JSON.stringify(sent).includes('SECRET'));
+		});
+	});
 });

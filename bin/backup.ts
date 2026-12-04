@@ -51,7 +51,10 @@ export async function runBackupCommand(command: string): Promise<void> {
 	// (cliOperations does the same on its first line).
 	dotenv.config();
 	const request = buildRequest();
-	if (command === OPERATIONS_ENUM.RESTORE_BACKUP) assertNoStrayWords();
+	if (command === OPERATIONS_ENUM.RESTORE_BACKUP) {
+		assertNoStrayWords();
+		assertSourceAlone(request);
+	}
 	const databaseName = request.database || 'data';
 
 	// We print results here (not by returning a string) so the CLI's top-level handler doesn't
@@ -90,6 +93,12 @@ export async function runBackupCommand(command: string): Promise<void> {
 			result = await purgeBackupsOffline(databaseName, request.keep_count);
 			break;
 		case OPERATIONS_ENUM.RESTORE_BACKUP: {
+			// falling through would restore the latest managed backup instead
+			if (request.source !== undefined) {
+				throw new ClientError(
+					`restore_backup source= needs the server running; start Harper and rerun, or download the archive and restore it with file=<path>`
+				);
+			}
 			// before cancel: an archive restore refuses `cancel`, which would otherwise withdraw a pending one
 			if (request.file !== undefined) {
 				const { file, ...rest } = request;
@@ -149,6 +158,15 @@ export async function runBackupCommand(command: string): Promise<void> {
 }
 
 const OFFLINE_RESTORE_UNSUPPORTED = ['on_restart', 'retain_previous', 'resume'];
+
+/** `source=` names a new archive to pull; with `file`, `cancel` or `resume` the request means two things. */
+function assertSourceAlone(request: any): void {
+	if (request.source === undefined) return;
+	const conflicting = ['file', 'cancel', 'resume'].filter((field) => request[field] !== undefined);
+	if (conflicting.length > 0) {
+		throw new ClientError(`restore_backup takes source= or ${conflicting.join(', ')}, not both`);
+	}
+}
 
 async function archiveRestoreToResume(databaseName: string): Promise<RestoreReceipt | undefined> {
 	const { resolveDatabasePath } = await import('../resources/databases.ts');
