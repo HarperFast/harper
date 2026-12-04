@@ -2665,7 +2665,7 @@ export function makeTable(options): TableResourceClass {
 	const pendingCleanupResolvers = new Set<() => void>();
 	let disposed = false;
 	let constructed = false;
-	// fieldExpiryCutoff() while the table declares @expiresAt; unresolved until hdb_info has loaded
+	// fieldExpiryCutoff() while the table declares @expiresAt; resolved on first use, once there is a history
 	let legacyExpiryCutoff: number | undefined;
 	let legacyExpiryResolved = false;
 	// true once a table-level expiration/eviction/scanInterval has armed the periodic cleanup scan at setup
@@ -10676,7 +10676,6 @@ export function makeTable(options): TableResourceClass {
 				let record;
 				if (context?.transaction?.stale) context.transaction.stale = false;
 				if (entry != undefined) {
-					// before materializing: an expired row's value is not read
 					if (hidesExpired && isHiddenExpiry(entry.expiresAt)) return canSkip ? SKIP : undefined;
 					record = entry.deref ? entry.deref() : entry.value;
 					if (checkLoaded && entry.metadataFlags & REPLICA && record) refreshReplicaOnRead(entry);
@@ -10691,6 +10690,7 @@ export function makeTable(options): TableResourceClass {
 							identityEntry
 						);
 						if ((entry as any)?.then) return (entry as any).then(transform.bind(this));
+						if (hidesExpired && isHiddenExpiry(entry?.expiresAt)) return canSkip ? SKIP : undefined;
 						record = entry?.value;
 					}
 					if (context?.replicateFrom === false && canSkip && entry?.metadataFlags & INVALIDATED) {
@@ -13002,8 +13002,8 @@ export function makeTable(options): TableResourceClass {
 			// the rows it stamped keep their expiry, so the scan stays
 			if (expiresAtProperty && !nextExpiresAtProperty) retainExpiryScan = true;
 			expiresAtProperty = nextExpiresAtProperty;
-			if (!expiresAtProperty) legacyExpiryCutoff = undefined;
-			else if (gainedExpiresAt && constructed) armExpiryMaintenance();
+			if (gainedExpiresAt && constructed) armExpiryMaintenance();
+			else if (!expiresAtProperty) legacyExpiryCutoff = undefined;
 			hasRelationships = nextHasRelationships;
 			this.createdTimeProperty = createdTimeProperty = nextCreatedTimeProperty;
 			this.updatedTimeProperty = updatedTimeProperty = nextUpdatedTimeProperty;
@@ -17173,15 +17173,19 @@ export function makeTable(options): TableResourceClass {
 	}
 	function armExpiryMaintenance() {
 		if (expiryScanArmed()) scheduleCleanup();
-		refreshLegacyExpiry();
+		legacyExpiryResolved = false;
 		startExpiryBackfill();
 	}
-	function refreshLegacyExpiry() {
-		legacyExpiryCutoff = expiresAtProperty ? fieldExpiryCutoff() : undefined;
-		legacyExpiryResolved = !expiresAtProperty || Boolean((databases as any).system?.hdb_info);
-	}
 	function resolvedLegacyExpiryCutoff(): number | undefined {
-		if (!legacyExpiryResolved) refreshLegacyExpiry();
+		if (!legacyExpiryResolved) {
+			try {
+				legacyExpiryCutoff = expiresAtProperty ? fieldExpiryCutoff() : undefined;
+			} catch (error) {
+				legacyExpiryCutoff = undefined;
+				logger.warn?.(`Error reading the version history for the @expiresAt rows of ${tableName}`, error);
+			}
+			legacyExpiryResolved = !expiresAtProperty || legacyExpiryCutoff !== undefined;
+		}
 		return legacyExpiryCutoff;
 	}
 	function isLegacyExpiryRow(entry: Partial<Entry> | undefined, cutoff: number): boolean {
@@ -17192,29 +17196,23 @@ export function makeTable(options): TableResourceClass {
 		);
 	}
 	// a pass stops when the field it stamps from is no longer the declared one
-	function backfillMayRun(property: Attribute): boolean {
-		return !disposed && !maintenanceClosed && !isReadOnlyMode() && expiresAtProperty === property && ownsCleanup();
+	function backfillMayRun(field: string): boolean {
+		return !disposed && !maintenanceClosed && !isReadOnlyMode() && expiresAtProperty?.name === field && ownsCleanup();
 	}
 	/** Stamps each legacy row's field into its header once, so a reader of headers alone (compaction) sees it. */
 	function startExpiryBackfill() {
-		const property = expiresAtProperty;
-		let cutoff: number | undefined;
+		const field = expiresAtProperty?.name;
+		if (field === undefined || expiryBackfillCompletion || !backfillMayRun(field)) return;
+		const cutoff = resolvedLegacyExpiryCutoff();
 		try {
-			cutoff = resolvedLegacyExpiryCutoff();
-			if (
-				cutoff === undefined ||
-				expiryBackfillCompletion ||
-				!backfillMayRun(property) ||
-				catalogExpiryBackfilledBefore(TableResource) >= cutoff
-			)
-				return;
+			if (cutoff === undefined || catalogExpiryBackfilledBefore(TableResource) >= cutoff) return;
 		} catch (error) {
 			logger.warn?.(`Error reading the @expiresAt backfill state of ${tableName}`, error);
 			return;
 		}
-		const completion = backfillFieldExpiry(cutoff, property)
+		const completion = backfillFieldExpiry(cutoff, field)
 			.then((stamped) => {
-				if (stamped === undefined || !backfillMayRun(property) || !recordExpiryBackfill(TableResource, cutoff)) return;
+				if (stamped === undefined || !backfillMayRun(field) || !recordExpiryBackfill(TableResource, cutoff)) return;
 				if (stamped > 0)
 					logger.info?.(`Stamped the @expiresAt expiry of ${stamped} records of ${tableName} into their metadata`);
 			})
@@ -17225,39 +17223,39 @@ export function makeTable(options): TableResourceClass {
 		expiryBackfillCompletion = completion;
 	}
 	/** The number of rows stamped, or undefined when the pass stopped before visiting every row. */
-	async function backfillFieldExpiry(cutoff: number, property: Attribute): Promise<number | undefined> {
+	async function backfillFieldExpiry(cutoff: number, field: string): Promise<number | undefined> {
 		let keys: Id[] = [];
 		let stamped = 0;
 		let visited = 0;
 		for (const entry of primaryStore.getRange({ start: false, snapshot: false, versions: true, lazy: true })) {
 			if (isLegacyExpiryRow(entry, cutoff)) keys.push(entry.key);
 			if (keys.length >= STRIP_BATCH_SIZE) {
-				const batchStamped = await stampLegacyBatch(keys, cutoff, property);
+				const batchStamped = await stampLegacyBatch(keys, cutoff, field);
 				if (batchStamped === undefined) return;
 				stamped += batchStamped;
 				keys = [];
 			} else if (++visited % EXPIRY_BACKFILL_YIELD_EVERY === 0) await rest();
-			if (!backfillMayRun(property)) return;
+			if (!backfillMayRun(field)) return;
 		}
 		if (keys.length > 0) {
-			const batchStamped = await stampLegacyBatch(keys, cutoff, property);
+			const batchStamped = await stampLegacyBatch(keys, cutoff, field);
 			if (batchStamped === undefined) return;
 			stamped += batchStamped;
 		}
-		if (!backfillMayRun(property)) return;
+		if (!backfillMayRun(field)) return;
 		// RocksDB primary writes skip the WAL and the catalog's do not, so the marker must not outlive any stamp,
 		// an interrupted earlier pass's included
 		if (isRocksDB) await (tableRootStore as RocksDatabase).flush();
-		return backfillMayRun(property) ? stamped : undefined;
+		return backfillMayRun(field) ? stamped : undefined;
 	}
 	function stampLegacyBatch(
 		keys: Id[],
 		cutoff: number,
-		property: Attribute,
+		field: string,
 		attempt = 1,
 		deadline = Date.now() + STRIP_RETRY_BUDGET_MS
 	): Promise<number | undefined> {
-		if (!backfillMayRun(property)) return Promise.resolve(undefined);
+		if (!backfillMayRun(field)) return Promise.resolve(undefined);
 		let stamped = 0;
 		const completions: Promise<unknown>[] = [];
 		const stampKeys = (transaction?: RocksTransaction) => {
@@ -17279,7 +17277,7 @@ export function makeTable(options): TableResourceClass {
 		if (!isRocksDB)
 			return Promise.resolve(
 				primaryStore.transaction(() => {
-					if (!backfillMayRun(property)) return false;
+					if (!backfillMayRun(field)) return false;
 					stampKeys();
 					return true;
 				})
@@ -17295,7 +17293,7 @@ export function makeTable(options): TableResourceClass {
 			if (committed) return Promise.all(completions).then(() => stamped);
 			if (attempt >= STRIP_MAX_ATTEMPTS || Date.now() > deadline) return;
 			return sleep(Math.ceil(Math.min(attempt * 20, 1000) * Math.random())).then(() =>
-				stampLegacyBatch(keys, cutoff, property, attempt + 1, deadline)
+				stampLegacyBatch(keys, cutoff, field, attempt + 1, deadline)
 			);
 		});
 	}

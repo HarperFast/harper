@@ -4703,11 +4703,12 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 	const hasHnswAtEntry = attributes.some((attribute) => attribute.indexed?.type === 'HNSW');
 	const declaresExpiresAt = attributes.some((attribute) => attribute.expiresAt);
 	// rows a removed @expiresAt stamped keep their expiry, so the table keeps its scan
-	const storedExpiresAt = () =>
-		Table?.attributes.some((attribute: any) => attribute.expiresAt) ||
-		Array.from(attributesDbi?.getRange({ start: tableName + '/', end: tableName + '0' }) ?? []).some(
-			({ value }: any) => value?.expiresAt === true
-		);
+	const storedExpiresAt = () => {
+		if (Table?.attributes.some((attribute: any) => attribute.expiresAt)) return true;
+		for (const { value } of attributesDbi?.getRange({ start: tableName + '/', end: tableName + '0' }) ?? [])
+			if (value?.expiresAt === true) return true;
+		return false;
+	};
 	const persistedPrimaryDescriptor = (catalog: any) => {
 		const declaredPrimaryKey = attributes.find((attribute) => attribute.isPrimaryKey)?.name ?? Table?.primaryKey;
 		if (declaredPrimaryKey) {
