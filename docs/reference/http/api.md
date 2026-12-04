@@ -285,10 +285,11 @@ Node.js connection listener as in [`net.createServer`](https://nodejs.org/api/ne
 
 ### `SocketOptions`
 
-| Property     | Type   | Description                                                                |
-| ------------ | ------ | -------------------------------------------------------------------------- |
-| `port`       | number | Port for a [`net.Server`](https://nodejs.org/api/net.html#class-netserver) |
-| `securePort` | number | Port for a [`tls.Server`](https://nodejs.org/api/tls.html#class-tlsserver) |
+| Property           | Type     | Description                                                                                                                                                                                                              |
+| ------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `port`             | number   | Port for a [`net.Server`](https://nodejs.org/api/net.html#class-netserver)                                                                                                                                               |
+| `securePort`       | number   | Port for a [`tls.Server`](https://nodejs.org/api/tls.html#class-tlsserver)                                                                                                                                               |
+| `onTlsClientError` | function | New in v5.5.0. `(error, tlsSocket)`, called for a TLS handshake on `securePort` that fails before the listener is called, as the server's [`tlsClientError`](https://nodejs.org/api/tls.html#event-tlsclienterror) event |
 
 ### `SocketServer`
 

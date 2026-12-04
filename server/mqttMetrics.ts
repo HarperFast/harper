@@ -1,0 +1,163 @@
+/**
+ * MQTT connection-lifecycle and delivery-health analytics. Every label written here is a member of
+ * MQTT_REASON, so the rows have bounded cardinality and never carry a client id, username, topic or
+ * certificate name.
+ */
+import { actionRecorder, recordAction } from '../resources/analytics/write.ts';
+
+export const MQTT_REASON = Object.freeze({
+	BAD_CREDENTIALS: 'bad-credentials',
+	AUTHENTICATION_REQUIRED: 'authentication-required',
+	NOT_AUTHORIZED: 'not-authorized',
+	CERTIFICATE_MISSING: 'certificate-missing',
+	CERTIFICATE_UNTRUSTED: 'certificate-untrusted',
+	CERTIFICATE_EXPIRED: 'certificate-expired',
+	CERTIFICATE_REVOKED: 'certificate-revoked',
+	CERTIFICATE_UNVERIFIED: 'certificate-unverified',
+	TLS_HANDSHAKE: 'tls-handshake',
+	PROTOCOL_ERROR: 'protocol-error',
+	PROTOCOL_VERSION: 'protocol-version',
+	SESSION_FAILURE: 'session-failure',
+	TOPIC_INVALID: 'topic-invalid',
+	SERVER_ERROR: 'server-error',
+	CLIENT_DISCONNECT: 'client-disconnect',
+	CONNECTION_LOST: 'connection-lost',
+	KEEPALIVE_TIMEOUT: 'keepalive-timeout',
+	TAKEOVER: 'takeover',
+	SHUTDOWN: 'shutdown',
+	SOCKET_ERROR: 'socket-error',
+} as const);
+export type MqttReason = (typeof MQTT_REASON)[keyof typeof MQTT_REASON];
+
+/** What was refused: the connection, a certificate the connection then proceeded without, a SUBSCRIBE filter, or a PUBLISH. */
+export type RefusedAction = 'connect' | 'certificate' | 'subscribe' | 'publish';
+
+export const REFUSED_METRIC = 'mqtt-refused';
+export const DISCONNECT_METRIC = 'mqtt-disconnect';
+export const BACKPRESSURE_METRIC = 'mqtt-backpressure';
+export const DELIVERY_LATENCY_METRIC = 'mqtt-delivery-latency';
+export const SUBSCRIPTIONS_METRIC = 'mqtt-subscriptions';
+export const BACKLOG_METRIC = 'mqtt-backlog';
+
+export function recordRefusal(reason: MqttReason, action: RefusedAction) {
+	recordAction(true, REFUSED_METRIC, reason, action);
+}
+
+export function recordDisconnect(cause: MqttReason) {
+	recordAction(true, DISCONNECT_METRIC, cause);
+}
+
+/** Per delivery that finds the socket's buffer full, so its key is built once. */
+export const recordBackpressure = actionRecorder(BACKPRESSURE_METRIC);
+
+const CLOSE_CAUSE = Symbol('mqttCloseCause');
+
+/** Notes why the transport is closing; the first cause noted for a socket is the one reported. */
+export function markClose(socket: any, cause: MqttReason) {
+	if (socket && socket[CLOSE_CAUSE] === undefined) socket[CLOSE_CAUSE] = cause;
+}
+
+export function closeCauseOf(socket: any): MqttReason | undefined {
+	return socket?.[CLOSE_CAUSE];
+}
+
+/** `TLSSocket.authorizationError` (an OpenSSL X509 verification code) to a refusal reason. */
+export function certificateRefusalReason(authorizationError: unknown): MqttReason {
+	const code = typeof authorizationError === 'string' ? authorizationError : (authorizationError as any)?.code;
+	if (code === 'CERT_HAS_EXPIRED' || code === 'CERT_NOT_YET_VALID') return MQTT_REASON.CERTIFICATE_EXPIRED;
+	if (code === 'CERT_REVOKED') return MQTT_REASON.CERTIFICATE_REVOKED;
+	return MQTT_REASON.CERTIFICATE_UNTRUSTED;
+}
+
+/**
+ * The reason a TLS handshake on an MQTT listener was refused, or undefined when the client only went away. A
+ * certificate Node rejects after verifying it surfaces as a generic ECONNRESET, its cause on the socket instead;
+ * an ECONNRESET with no cause is a client (or a TCP health check) that hung up.
+ */
+export function tlsRefusalReason(error: any, tlsSocket: any): MqttReason | undefined {
+	const authorizationError = tlsSocket?.authorizationError;
+	if (authorizationError) return certificateRefusalReason(authorizationError);
+	const code = error?.code;
+	if (code === 'ERR_SSL_PEER_DID_NOT_RETURN_A_CERTIFICATE') return MQTT_REASON.CERTIFICATE_MISSING;
+	if (code === 'ECONNRESET') return undefined;
+	return MQTT_REASON.TLS_HANDSHAKE;
+}
+
+/** A `verifyCertificate` result that rejected the certificate: only a revocation verdict counts as revoked. */
+export function verificationRefusalReason(status: unknown): MqttReason {
+	return status === 'revoked' ? MQTT_REASON.CERTIFICATE_REVOKED : MQTT_REASON.CERTIFICATE_UNVERIFIED;
+}
+
+/** mqtt-packet reports an unsupported protocol level with this message and no code. */
+export function parseFailureReason(error: any): MqttReason {
+	return error?.message === 'Invalid protocol version' ? MQTT_REASON.PROTOCOL_VERSION : MQTT_REASON.PROTOCOL_ERROR;
+}
+
+// A prime stride does not line up with fan-outs of a power of two, which would sample the same subscriber every time.
+export const LATENCY_SAMPLE_STRIDE = 31;
+const MAX_LATENCY_SAMPLES_PER_PERIOD = 1000;
+let latencySamples = 0;
+
+/**
+ * Records one sampled delivery, before it is written; the delivery path counts down LATENCY_SAMPLE_STRIDE itself so an
+ * unsampled delivery makes no call. A snapshot row (`fromScan`) is current state rather than a commit being delivered,
+ * and an app-yielded message may have no commit time at all.
+ */
+export function sampleDeliveryLatency(update: { localTime?: unknown; fromScan?: boolean }) {
+	const committedAt = update.localTime;
+	if (typeof committedAt !== 'number' || update.fromScan || latencySamples >= MAX_LATENCY_SAMPLES_PER_PERIOD) return;
+	latencySamples++;
+	// the commit clock can lead this thread's Date.now() by a millisecond or two
+	const age = Date.now() - committedAt;
+	recordAction(age > 0 ? age : 0, DELIVERY_LATENCY_METRIC);
+}
+
+/** What `SubscriptionsSession.addBacklogTo` accumulates over a thread's connected sessions. */
+export interface BacklogTotals {
+	subscriptions: number;
+	unacknowledged: number;
+	maxUnacknowledged: number;
+	queued: number;
+	maxQueued: number;
+	/** The commit time of the oldest message a session holds unacknowledged or not yet sent. */
+	oldestCommittedAt: number;
+}
+
+interface ReportedConnection {
+	socket: any;
+	session: { addBacklogTo(totals: BacklogTotals): void } | undefined;
+}
+
+/** The thread's delivery-health gauges, from one walk of its live connections at each analytics flush. */
+export function reportDeliveryHealth(metrics: any[], connections: Iterable<ReportedConnection>) {
+	latencySamples = 0;
+	const totals: BacklogTotals = {
+		subscriptions: 0,
+		unacknowledged: 0,
+		maxUnacknowledged: 0,
+		queued: 0,
+		maxQueued: 0,
+		oldestCommittedAt: Infinity,
+	};
+	let connected = 0;
+	let waitingOnDrain = 0;
+	for (const { socket, session } of connections) {
+		if ((socket?._socket ?? socket)?.writableNeedDrain) waitingOnDrain++;
+		// undefined until the CONNECT is accepted; before that it is a pending promise in mqtt.ts, never here
+		if (session === undefined) continue;
+		connected++;
+		session.addBacklogTo(totals);
+	}
+	if (connected === 0 && waitingOnDrain === 0) return;
+	metrics.push({ metric: SUBSCRIPTIONS_METRIC, subscriptions: totals.subscriptions, byThread: true });
+	metrics.push({
+		metric: BACKLOG_METRIC,
+		unacknowledged: totals.unacknowledged,
+		maxUnacknowledged: totals.maxUnacknowledged,
+		queued: totals.queued,
+		maxQueued: totals.maxQueued,
+		maxAge: totals.oldestCommittedAt === Infinity ? 0 : Math.max(0, Date.now() - totals.oldestCommittedAt),
+		waitingOnDrain,
+		byThread: true,
+	});
+}

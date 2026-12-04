@@ -940,6 +940,8 @@ function onSocket(listener?: any, options?: any) {
 		);
 		socketServer = secureSocketServer;
 		created.push(secureSocketServer);
+		// a handshake the TLS layer refuses (a client certificate under mtls.required) never reaches the listener
+		if (options.onTlsClientError) secureSocketServer.on('tlsClientError', options.onTlsClientError);
 		secureSocketServer.appliedCiphers = effectiveCiphers ?? null;
 		secureSocketServer.verifiesClientCerts = Boolean(options.mtls);
 		secureSocketServer.mtlsRequired = Boolean(options.mtls?.required);

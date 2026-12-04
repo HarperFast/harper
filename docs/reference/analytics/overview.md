@@ -187,6 +187,79 @@ Harper automatically tracks the following metrics for all services. Applications
 | `connection`       | `ws`   | `disconnect` |        | %     | Percentage of explicit WebSocket disconnects     |
 | `bytes-sent`       | topic  | mqtt command | `mqtt` | bytes | Bytes sent for a given MQTT command and topic    |
 
+#### MQTT Refusals, Disconnects, and Delivery Health
+
+<VersionBadge version="v5.5.0" />
+
+| `metric`                | `path` | `method`                                         | Unit  | Description                                                                          |
+| ----------------------- | ------ | ------------------------------------------------ | ----- | ------------------------------------------------------------------------------------ |
+| `mqtt-refused`          | reason | `connect`, `certificate`, `subscribe`, `publish` | count | A refused connection, client certificate, SUBSCRIBE filter, or PUBLISH, by reason    |
+| `mqtt-disconnect`       | cause  |                                                  | count | The end of an accepted connection, by cause                                          |
+| `mqtt-backpressure`     |        |                                                  | count | Deliveries that found the connection's socket buffer full and waited for it to drain |
+| `mqtt-delivery-latency` |        |                                                  | ms    | Time from a message's commit to its delivery being written to a subscriber, sampled  |
+| `mqtt-subscriptions`    |        |                                                  | count | Subscriptions held by connected sessions (gauge, `subscriptions`)                    |
+| `mqtt-backlog`          |        |                                                  | count | Unacknowledged and queued messages of connected sessions (gauge, see below)          |
+
+The `mqtt-refused`, `mqtt-disconnect`, and `mqtt-backpressure` rows count events: read `count` (equal to `total`). Their `ratio` is always 1 and is not a success rate. The existing `connection` rows keep their success percentages.
+
+`mqtt-refused` methods:
+
+- `connect`: the connection was refused. This includes a TLS handshake that Harper rejected on the MQTT secure port, which never reaches MQTT, and a connection that sent anything other than a valid CONNECT first.
+- `certificate`: the client certificate failed verification after the handshake ([`mtls.certificateVerification`](../security/certificate-verification.md)) or names no user. The connection continues, and can still be admitted by the credentials in its CONNECT; if it is then refused, that refusal is counted too, under `connect`.
+- `subscribe`: one refused filter in a SUBSCRIBE packet.
+- `publish`: one refused PUBLISH, at any QoS.
+
+Every `path` value is one of these, so the number of rows is bounded and a row never names a client, user, topic, or certificate:
+
+| Reason                    | Refused because                                                                                         |
+| ------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `bad-credentials`         | The username and password were rejected, or the WebSocket upgrade's credentials were                    |
+| `authentication-required` | The CONNECT carried no credentials and `mqtt.requireAuthentication` is on                               |
+| `not-authorized`          | `authorizeClient` or the resource's permissions denied it                                               |
+| `certificate-missing`     | A client certificate is required and none was presented                                                 |
+| `certificate-untrusted`   | The certificate does not chain to a trusted certificate authority                                       |
+| `certificate-expired`     | The certificate is expired or not yet valid                                                             |
+| `certificate-revoked`     | The certificate was revoked                                                                             |
+| `certificate-unverified`  | Revocation could not be checked and verification fails closed                                           |
+| `tls-handshake`           | The TLS handshake failed for another reason, such as no shared protocol version or cipher               |
+| `protocol-error`          | A packet before the CONNECT, or a malformed packet                                                      |
+| `protocol-version`        | The CONNECT asked for an unsupported MQTT protocol version                                              |
+| `session-failure`         | The session could not be started, such as an earlier connection for the client id not finishing in time |
+| `topic-invalid`           | No resource serves the topic                                                                            |
+| `server-error`            | The server failed the request                                                                           |
+
+A TLS client that disconnects before completing the handshake (as a TCP health check does) is not counted.
+
+`mqtt-disconnect` counts each connection whose CONNECT was accepted exactly once, so refused connections are not disconnects:
+
+| Cause               | The connection ended because                                                                                  |
+| ------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `client-disconnect` | The client sent DISCONNECT                                                                                    |
+| `connection-lost`   | The client closed or lost the connection without DISCONNECT                                                   |
+| `keepalive-timeout` | The client sent nothing for one and a half keepalive intervals                                                |
+| `takeover`          | A newer connection with the same client id took over the session                                              |
+| `shutdown`          | Harper or its worker threads shut down or restarted; counted when the shutdown starts, before the close lands |
+| `protocol-error`    | The client sent a malformed packet                                                                            |
+| `socket-error`      | The socket failed                                                                                             |
+| `server-error`      | Harper ended the session after a delivery or subscription failure                                             |
+
+A forced exit that skips the shutdown sequence can lose the last second of these counts.
+
+`mqtt-delivery-latency` samples one delivery in 31, and at most 1,000 per second on each thread, so its cost does not grow with traffic. It measures from the commit timestamp of the record or message to the moment Harper writes the delivery to the subscriber's socket, not to the client receiving it. It covers deliveries of committed writes, including a durable session catching up after it reconnects, and skips retained state sent when a subscription starts and messages an application resource yields without a commit time.
+
+`mqtt-subscriptions` and `mqtt-backlog` are gauges each thread computes from its connected sessions when it reports, and aggregation sums across threads like `mqtt-connections`. `mqtt-backlog` carries:
+
+| Field               | Description                                                                                          |
+| ------------------- | ---------------------------------------------------------------------------------------------------- |
+| `unacknowledged`    | QoS 1 and 2 deliveries awaiting acknowledgement (in a durable session, every one sent)               |
+| `maxUnacknowledged` | The most any one session on the thread has unacknowledged                                            |
+| `queued`            | Messages waiting in subscriptions to be sent                                                         |
+| `maxQueued`         | The most any one session on the thread has queued                                                    |
+| `maxAge`            | Milliseconds since the commit of the oldest message any session holds unacknowledged or queued, or 0 |
+| `waitingOnDrain`    | Connections whose socket buffer is full at the moment of the report                                  |
+
+These cover connected sessions only. A durable session whose client is disconnected holds no state in memory, so the messages it will receive when it reconnects are not counted. A thread reports these gauges only in a second in which it recorded other analytics, and reports none when it has no connected sessions, so a missing row is not a reading of 0. Being sampled once a report, a queue that fills and empties between reports is not seen.
+
 ### Replication Metrics
 
 | `metric`              | `path`              | `method`      | `type`    | Unit  | Description                                                |
