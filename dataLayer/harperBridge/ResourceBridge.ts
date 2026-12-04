@@ -85,15 +85,19 @@ function validateVectorOperands(condition: DirectCondition) {
 		!(Array.isArray(target) && target.length > 0 && target.every((element) => Number.isFinite(element)))
 	)
 		throw new ClientError('A condition target must be a non-empty array of numbers');
-	if (target !== undefined && text !== undefined)
+	if (target !== undefined && text !== undefined) {
+		const name = condition.attribute ?? condition.search_attribute;
 		throw new ClientError(
-			`A condition on "${String(condition.attribute ?? condition.search_attribute)}" can have text or a target, not both`
+			`A condition ${typeof name === 'string' ? `on "${name}" ` : ''}can have text or a target, not both`
 		);
+	}
 	const value = condition.value !== undefined ? condition.value : condition.search_value;
 	if ((target !== undefined || text !== undefined) && typeof value !== 'number')
 		throw new ClientError('A vector threshold needs a number as its value');
 	if (distance !== undefined && !DISTANCES.has(distance))
-		throw new ClientError(`Unknown distance "${distance}"; use cosine, euclidean or dotProduct`);
+		throw new ClientError(
+			`Unknown distance ${typeof distance === 'string' ? `"${distance}"` : typeof distance}; use cosine, euclidean or dotProduct`
+		);
 	if (ef !== undefined && !(Number.isInteger(ef) && ef > 0))
 		throw new ClientError('A condition ef must be a positive integer');
 	if (filterExpansion !== undefined && !(Number.isFinite(filterExpansion) && filterExpansion > 0))

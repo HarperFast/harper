@@ -429,7 +429,9 @@ describe('mcp/tools/operations — catalog coverage lint', () => {
 			assert.ok(condition.properties[key], `condition ${key}`);
 			assert.ok(sort.properties[key], `sort ${key}`);
 		}
-		assert.ok(condition.properties.comparator.enum.includes('less_than_equal'));
+		for (const field of ['comparator', 'search_type'])
+			for (const comparator of ['less_than_equal', 'lt', 'le', 'gt', 'ge', 'ne', 'eq', 'matches'])
+				assert.ok(condition.properties[field].enum.includes(comparator), `${field} ${comparator}`);
 	});
 
 	it('every DEFAULT_ALLOW operation has an entry in OPERATION_INPUT_SCHEMAS', () => {
