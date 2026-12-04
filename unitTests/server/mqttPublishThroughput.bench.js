@@ -1,20 +1,23 @@
 /**
- * Benchmark: one connection's pipelined QoS 1 publish throughput, to ONE topic and across MANY topics. The real MQTT
- * TCP listener runs in this process; the client runs in a child process over loopback and keeps
- * PUBLISH_BENCH_WINDOW publishes awaiting their PUBACK (the v5 Receive Maximum the server advertises is 1,000), so
- * the server, not the client, sets the pace. A case sends PUBLISH_BENCH_MESSAGES publishes and is timed from the
- * first PUBLISH to the last PUBACK; each case runs PUBLISH_BENCH_RUNS times and reports the median.
+ * Benchmark: one connection's pipelined publish throughput: QoS 1 on a clean session to ONE topic and across MANY
+ * topics, and QoS 2 on a durable session to ONE topic. The real MQTT TCP listener runs in this process; the client
+ * runs in a child process over loopback and keeps PUBLISH_BENCH_WINDOW publishes awaiting their PUBACK or PUBCOMP
+ * (the v5 Receive Maximum the server advertises is 1,000), so the server, not the client, sets the pace. A case
+ * sends PUBLISH_BENCH_MESSAGES publishes and is timed from the first PUBLISH to the last PUBACK or PUBCOMP; each
+ * case runs PUBLISH_BENCH_RUNS times and reports the median.
  * Run via: npm run build && npx mocha unitTests/server/mqttPublishThroughput.bench.js
  * PUBLISH_BENCH_MESSAGES (20000), PUBLISH_BENCH_WINDOW (1000), PUBLISH_BENCH_TOPICS (topics in the MANY case, 1000),
  * PUBLISH_BENCH_RUNS (5); PUBLISH_BENCH_OUT appends one JSON line per case, for A/B runs.
  */
-const PUBACK = 4;
 const CONNACK = 2;
+const PUBACK = 4;
+const PUBREC = 5;
+const PUBCOMP = 7;
 
 function runClient() {
 	const net = require('node:net');
 	const { generate } = require('mqtt-packet');
-	process.on('message', async ({ port, topics, messages, window }) => {
+	process.on('message', async ({ port, topics, messages, window, qos, clientId, durable }) => {
 		const socket = net.connect({ port, host: '127.0.0.1', noDelay: true });
 		let sent = 0;
 		let acknowledged = 0;
@@ -28,7 +31,7 @@ function runClient() {
 						cmd: 'publish',
 						topic: topics[i % topics.length],
 						payload: Buffer.from(JSON.stringify({ seq: i })),
-						qos: 1,
+						qos,
 						messageId: (i % 65000) + 1,
 						retain: false,
 						dup: false,
@@ -60,11 +63,14 @@ function runClient() {
 				} while (byte & 0x80);
 				if (byte & 0x80 || index + length > buffer.length) break;
 				const type = buffer[offset] >> 4;
-				if (type === PUBACK) {
-					// a v5 PUBACK with no reason code is a success
-					if (length > 2 && buffer[index + 2] >= 0x80) failures++;
-					acknowledged++;
-				} else if (type === CONNACK) {
+				if (type === PUBACK || type === PUBREC) {
+					// a v5 PUBACK or PUBREC with no reason code is a success
+					const failed = length > 2 && buffer[index + 2] >= 0x80;
+					if (failed) failures++;
+					if (type === PUBACK || failed) acknowledged++;
+					else socket.write(Buffer.from([0x62, 2, buffer[index], buffer[index + 1]]));
+				} else if (type === PUBCOMP) acknowledged++;
+				else if (type === CONNACK) {
 					start = performance.now();
 					fill();
 				}
@@ -80,7 +86,14 @@ function runClient() {
 		socket.on('error', (error) => process.send({ failed: error.message }));
 		socket.write(
 			generate(
-				{ cmd: 'connect', protocolId: 'MQTT', protocolVersion: 5, clientId: `publish-bench-${port}`, clean: true },
+				{
+					cmd: 'connect',
+					protocolId: 'MQTT',
+					protocolVersion: 5,
+					clientId,
+					clean: !durable,
+					properties: durable ? { sessionExpiryInterval: 300 } : undefined,
+				},
 				{ protocolVersion: 5 }
 			)
 		);
@@ -105,7 +118,7 @@ else {
 	const MANY = Number(process.env.PUBLISH_BENCH_TOPICS ?? 1000);
 	const RUNS = Number(process.env.PUBLISH_BENCH_RUNS ?? 5);
 
-	describe('MQTT pipelined QoS 1 publish throughput, one connection (bench)', function () {
+	describe('MQTT pipelined publish throughput, one connection (bench)', function () {
 		this.timeout(600_000);
 		let port;
 		let socketServer;
@@ -134,11 +147,12 @@ else {
 			socketServer?.close();
 		});
 
-		for (const [name, topicCount] of [
-			['ONE topic', 1],
-			['MANY topics', MANY],
+		for (const [name, topicCount, qos, durable] of [
+			['ONE topic', 1, 1, false],
+			['MANY topics', MANY, 1, false],
+			['ONE topic, durable session, QoS 2', 1, 2, true],
 		]) {
-			it(`${name}: ${MESSAGES} publishes, ${WINDOW} awaiting PUBACK`, async () => {
+			it(`${name}: ${MESSAGES} publishes, ${WINDOW} awaiting ${qos === 2 ? 'PUBCOMP' : 'PUBACK'}`, async () => {
 				const rates = [];
 				for (let run = 0; run < RUNS + 1; run++) {
 					const tableName = `PublishThroughput${++tableCount}`;
@@ -154,7 +168,8 @@ else {
 					const result = await new Promise((resolve, reject) => {
 						child.once('message', resolve);
 						child.once('error', reject);
-						child.send({ port, topics, messages: MESSAGES, window: WINDOW });
+						const clientId = `publish-bench-${tableName}`;
+						child.send({ port, topics, messages: MESSAGES, window: WINDOW, qos, clientId, durable });
 					});
 					child.kill();
 					if (result.failed) throw new Error(result.failed);

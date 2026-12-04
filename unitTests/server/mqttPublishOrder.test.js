@@ -235,26 +235,53 @@ describe('MQTT publishes from one connection to one topic (harper#4614)', functi
 		started[1].commit();
 	});
 
-	it('publishes a queued QoS 2 publish once when it starts while its ended durable session saves', async () => {
+	it('leaves a QoS 2 publish still queued when its durable session’s connection closes to the resumed session', async () => {
 		const { name, started, values } = heldTopic();
 		const clientId = `publish-order-durable-${++sequence}`;
 		const client = await connect(open, { clientId, clean: false });
 		const topic = `${name}/a`;
-		const [, queued] = client.publish({ topic, value: 'first', qos: 2 }, { topic, value: 'queued', qos: 2 });
+		const [first, queued] = client.publish({ topic, value: 'first', qos: 2 }, { topic, value: 'queued', qos: 2 });
 		await waitFor(() => started.length === 1);
 		const ended = client.session;
 		client.socket.handlers.close();
 		const sentBeforeClose = client.socket.sends.length;
 		started[0].commit();
-		await waitFor(() => started.length === 2, { message: 'the queued publish did not start while the session saved' });
-		started[1].commit();
 		await ended.writes;
+		await waitFor(() => ended.publishing.size === 0, { message: 'the queued publish never settled' });
+		assert.deepStrictEqual(values(), ['first'], 'the queued publish started on the closed connection');
 		assert.strictEqual(client.socket.sends.length, sentBeforeClose, 'a PUBREC was sent on the closed connection');
-		// the client never had a PUBREC for it, so it sends it again on resuming the session
+		// the client never had a PUBREC for either, so it sends both again on resuming the session
 		const resumed = await connect(open, { clientId, clean: false });
-		resumed.publish({ topic, value: 'queued', qos: 2, id: queued, dup: true });
+		resumed.publish(
+			{ topic, value: 'first', qos: 2, id: first, dup: true },
+			{ topic, value: 'queued', qos: 2, id: queued, dup: true }
+		);
+		await waitFor(() => started.length === 2, { message: 'the resumed session did not publish the queued one' });
+		started[1].commit();
+		assert.strictEqual(await resumed.acknowledged(first), 0);
 		assert.strictEqual(await resumed.acknowledged(queued), 0);
 		assert.deepStrictEqual(values(), ['first', 'queued']);
+	});
+
+	it('takes a closed durable session’s final save without waiting for a QoS 2 publish queued behind a slow one', async () => {
+		const { name, started, values } = heldTopic();
+		const clientId = `publish-order-durable-${++sequence}`;
+		const client = await connect(open, { clientId, clean: false });
+		const topic = `${name}/a`;
+		const [, queued] = client.publish({ topic, value: 'slow', qos: 1 }, { topic, value: 'queued', qos: 2 });
+		await waitFor(() => started.length === 1);
+		const ended = client.session;
+		client.socket.handlers.close();
+		// well inside the five seconds the final save gives a QoS 2 publish that is committing
+		await waitFor(() => ended.sealed, { message: 'the final save waited for a publish that had not started' });
+		const resumed = await connect(open, { clientId, clean: false });
+		resumed.publish({ topic, value: 'queued', qos: 2, id: queued, dup: true });
+		await waitFor(() => started.length === 2, { message: 'the resumed session did not publish the queued one' });
+		started[1].commit();
+		assert.strictEqual(await resumed.acknowledged(queued), 0);
+		started[0].commit();
+		await waitFor(() => ended.publishing.size === 0, { message: 'the closed connection’s queue never settled' });
+		assert.deepStrictEqual(values(), ['slow', 'queued']);
 	});
 
 	it('refuses a queued QoS 2 publish, and the rest of its topic’s queue, once its durable session has ended', async () => {

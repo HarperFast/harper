@@ -1059,11 +1059,9 @@ class SubscriptionsSession {
 		const topic = message.topic;
 		const context = this.createContext();
 		const previous = this.publishing?.get(topic);
-		let published: Promise<any>;
-		if (previous) {
-			const publishNext = () => this.publishQueued(message, data, context);
-			published = previous.then(publishNext, publishNext);
-		} else published = publishMessage(message, data, context);
+		const published = previous
+			? this.publishQueued(previous, message, data, context)
+			: publishMessage(message, data, context);
 		(this.publishing ??= new Map()).set(topic, published);
 		try {
 			return await published;
@@ -1071,8 +1069,10 @@ class SubscriptionsSession {
 			if (this.publishing.get(topic) === published) this.publishing.delete(topic);
 		}
 	}
-	publishQueued(message, data, context) {
-		return publishMessage(message, data, context);
+	/** Starts the publish once `previous`, the connection's last publish to its topic, has committed or failed. */
+	publishQueued(previous: Promise<any>, message, data, context): Promise<any> {
+		const publishNext = () => publishMessage(message, data, context);
+		return previous.then(publishNext, publishNext);
 	}
 	createContext(): any {
 		const context: any = {
@@ -1556,6 +1556,8 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 	/** Set while the final save waits for inbound publishes; `sealed` follows once it is taken. */
 	sealing = false;
 	fencedTopics: Set<string> | undefined;
+	/** Packet ids of inbound QoS 2 publishes still waiting behind another publish to their topic. */
+	unstarted: Set<number> | undefined;
 	savesStarted = 0;
 	saveWaiters: { needed: number; resolve: () => void; reject: (error: Error) => void }[] = [];
 	constructor(sessionId, user, record?) {
@@ -1990,15 +1992,22 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		return super.receiveExactlyOnce(messageId, publish);
 	}
 	/**
-	 * After the final save, a queued QoS 2 publish that has not started is left to the client's retransmission, which
-	 * publishes it once, and the rest of its topic's queue is refused with it, so nothing commits ahead of it.
+	 * A QoS 2 publish still waiting its turn when the session ends is not started: another thread may already have
+	 * resumed the session, where the client's retransmission publishes it. The rest of its topic's queue is refused
+	 * with it, so nothing commits ahead of the retransmission.
 	 */
-	publishQueued(message, data, context) {
-		if (this.sealed || this.discarded) {
-			if (message.qos === 2) (this.fencedTopics ??= new Set()).add(message.topic);
-			if (this.fencedTopics?.has(message.topic)) throw this.endedError();
-		}
-		return super.publishQueued(message, data, context);
+	publishQueued(previous: Promise<any>, message, data, context): Promise<any> {
+		const exactlyOnce = message.qos === 2;
+		if (exactlyOnce) (this.unstarted ??= new Set()).add(message.messageId);
+		const publishNext = () => {
+			if (exactlyOnce) this.unstarted.delete(message.messageId);
+			if (this.hasEnded()) {
+				if (exactlyOnce) (this.fencedTopics ??= new Set()).add(message.topic);
+				if (this.fencedTopics?.has(message.topic)) throw this.endedError();
+			}
+			return publishMessage(message, data, context);
+		};
+		return previous.then(publishNext, publishNext);
 	}
 	/** Settles once a save that read the session after this call has landed: later saves are not waited for. */
 	saveExchanges(): Promise<void> {
@@ -2014,9 +2023,9 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 	seal(save: boolean) {
 		if (this.sealing || this.sealed) return;
 		const publishing = [];
-		for (const exchange of this.awaitingRelease?.values() ?? []) {
+		for (const [messageId, exchange] of this.awaitingRelease ?? []) {
 			// bounded within the takeover deadline: one that misses it is saved as not published, so a retransmission publishes
-			if (!exchange.published && !exchange.release)
+			if (!exchange.published && !exchange.release && !this.unstarted?.has(messageId))
 				publishing.push(Promise.race([exchange.reply.catch(() => {}), sealWait()]));
 		}
 		if (publishing.length === 0) {
