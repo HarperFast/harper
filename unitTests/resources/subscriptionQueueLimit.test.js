@@ -2,6 +2,7 @@ const assert = require('node:assert');
 const { setupTestDBPath } = require('../testUtils.js');
 const { waitFor } = require('../waitFor.js');
 const { table } = require('#src/resources/databases');
+const { transaction } = require('#src/resources/transaction');
 const { subscriptionQueueLimit, UNLIMITED_QUEUE } = require('#src/resources/Table');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { SubscriptionOverflowError } = require('#src/utility/errors/hdbError');
@@ -89,6 +90,36 @@ describe('Table subscription queued event limit', function () {
 			assert.deepStrictEqual(sorted(read.map((event) => event.value.value)), upTo(LIMIT + 50));
 		});
 
+		it('keeps a sourcedFrom adapter that forwards its options exempt, so its apply loop sees every write', async function () {
+			if (isLMDB) this.skip();
+			const Source = newTable();
+			const Destination = newTable();
+			let release;
+			const applying = new Promise((resolve) => (release = resolve));
+			let forwarded;
+			Destination.sourcedFrom({
+				subscribeOnThisThread: () => true,
+				async subscribe(options) {
+					forwarded = await Source.subscribe({ ...options });
+					return (async function* () {
+						await applying;
+						yield* forwarded;
+					})();
+				},
+			});
+			await waitFor(() => forwarded?.state.pendingRealTimeQueue === null);
+			await transaction({}, async (context) => {
+				for (let i = 0; i < LIMIT + 50; i++) await Source.put(`r${i}`, { value: i }, context);
+			});
+			await waitFor(() => forwarded.closed || forwarded.queue?.length >= LIMIT + 50);
+			assert.equal(forwarded.closed, false);
+			release();
+			await waitFor(async () => (await Destination.get(`r${LIMIT + 49}`))?.value === LIMIT + 49, {
+				message: 'the destination never received the last write',
+			});
+			for (let i = 0; i < LIMIT + 50; i += 97) assert.equal((await Destination.get(`r${i}`))?.value, i);
+		});
+
 		it('does not limit a consumer that subscribes once and cannot resubscribe', async () => {
 			const T = newTable();
 			const unlimited = await subscribe(T, { isCollection: true, omitCurrent: true, [UNLIMITED_QUEUE]: true });
@@ -126,12 +157,27 @@ describe('Table subscription queued event limit', function () {
 
 		it('counts live events that arrive while the replay is not waiting on its reader', async () => {
 			const T = newTable();
+			await T.put('a0', { value: 0, owner: 'me' });
 			// rows the filter hides are scanned without being sent, so this replay never waits on its reader
 			await writeAll(20_000, (i) => T.put(`hidden${i}`, { value: i, owner: 'other' }));
 			const stalled = await subscribe(T, { isCollection: true, rowFilter: (row) => row.owner === 'me' });
+			await waitFor(() => stalled.queue?.length > 0);
 			await writeAll(LIMIT + 50, (i) => T.put(`visible${i}`, { value: i, owner: 'me' }));
 			await waitFor(() => stalled.closed, { message: 'the stalled subscription was not closed' });
 			assert.ok(stalled.closedWith instanceof SubscriptionOverflowError);
+		});
+
+		it('charges a reader nothing while its replay has sent it nothing', async () => {
+			const T = newTable();
+			await writeAll(20_000, (i) => T.put(`hidden${i}`, { value: i, owner: 'other' }));
+			const subscription = await subscribe(T, { isCollection: true, rowFilter: (row) => row.owner === 'me' });
+			const events = drain(subscription);
+			await writeAll(LIMIT + 50, (i) => T.put(`visible${i}`, { value: i, owner: 'me' }), { everyEventCounted: true });
+			// distinct: on LMDB a row written while the scan runs can arrive in the scan and live
+			await waitFor(() => new Set(events.map((event) => event.id)).size === LIMIT + 50 || subscription.closed, {
+				timeout: 30_000,
+			});
+			assert.equal(subscription.closed, false);
 		});
 
 		it('lets a replay that keeps being read finish, however many live events wait behind it', async () => {
