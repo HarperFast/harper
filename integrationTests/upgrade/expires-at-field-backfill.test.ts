@@ -4,7 +4,7 @@
  * passes, the node copies the field into its header in the background, and the cleanup scan removes it. A write
  * after the upgrade that sets no expiry (`expiresAt: -1`) is not given its field's. Runs on RocksDB and LMDB.
  *
- * Needs HARPER_LEGACY_51_PATH (dist/bin/harper.js of harper@5.1.22), as CI provides, or the local default below.
+ * Needs HARPER_LEGACY_51_PATH (dist/bin/harper.js of harper@5.1.22), as CI provides; skipped without it.
  *
  *   npm run test:integration -- "integrationTests/upgrade/expires-at-field-backfill.test.ts"
  */
@@ -26,11 +26,12 @@ import { waitFor } from '../../unitTests/waitFor.js';
 import { createApiClient } from '../apiTests/utils/client.mjs';
 
 const FIXTURE_PATH = resolve(import.meta.dirname, 'expires-at-field-backfill');
-const LEGACY_51_BIN_PATH =
-	process.env.HARPER_LEGACY_51_PATH ??
-	resolve(process.env.HOME ?? '', 'dev/tmp/qa658-harper51/node_modules/harper/dist/bin/harper.js');
+const LEGACY_51_BIN_PATH = process.env.HARPER_LEGACY_51_PATH;
 const skipSuite =
-	process.platform === 'win32' || process.env.HARPER_RUNTIME === 'bun' || !existsSync(LEGACY_51_BIN_PATH);
+	process.platform === 'win32' ||
+	process.env.HARPER_RUNTIME === 'bun' ||
+	!LEGACY_51_BIN_PATH ||
+	!existsSync(LEGACY_51_BIN_PATH);
 
 for (const engine of ['rocksdb', 'lmdb'] as const) {
 	suite(
