@@ -55,7 +55,6 @@ export function logHeads(auditStore: any): LogVector {
 	return { node, generation, positions };
 }
 
-/** An event a positional read returns: as `subscribe` delivers it, with its log and the position of its transaction. */
 export interface LogEvent {
 	id: any;
 	type: string;
@@ -123,23 +122,29 @@ export function planLogRead(
 				reasons.set(logName, 'not-found');
 				continue;
 			}
-		}
+		} else if (!fileCanExist(log, start.sequence)) {
+			reasons.set(logName, 'not-found');
+			continue;
+		} else startPlace = { sequence: start.sequence, offset: 0 };
 		ends.set(logName, savePosition(last));
+		let bound: { sequence: number; offset: number } | undefined;
 		if (last.timestamp === 0) {
-			// nothing was retained or committed before `through`
-			if (retainedFrom === undefined) throw new ClientError(`from is past through for transaction log ${logName}`);
-			continue;
+			if (!fileCanExist(log, last.sequence)) {
+				reasons.set(logName, 'not-found');
+				continue;
+			}
+			bound = { sequence: last.sequence, offset: 0 };
+		} else {
+			bound = auditStore.filePurged(log, last.sequence) ? undefined : auditStore.positionAfter(log, last);
+			if (!bound) {
+				reasons.set(logName, auditStore.filePurged(log, last.sequence) ? 'purged' : 'not-found');
+				continue;
+			}
 		}
-		const bound = auditStore.filePurged(log, last.sequence) ? undefined : auditStore.positionAfter(log, last);
-		if (!bound) {
-			reasons.set(logName, auditStore.filePurged(log, last.sequence) ? 'purged' : 'not-found');
-			continue;
-		}
-		if (startPlace) {
-			const order = comparePositions(startPlace as LogPosition, bound);
-			if (order > 0) throw new ClientError(`from is past through for transaction log ${logName}`);
-			if (order === 0) continue;
-		}
+		const order = comparePositions(startPlace as LogPosition, bound as LogPosition);
+		if (order > 0) throw new ClientError(`from is past through for transaction log ${logName}`);
+		// nothing between them, or nothing was retained or committed before `through`
+		if (order === 0 || last.timestamp === 0) continue;
 		plans.push({ logName, log, start: retainedFrom === undefined ? start : LOG_START, bound, retainedFrom });
 	}
 	if (reasons.size > 0) throw new LogPositionUnusableError(reasons);
@@ -159,6 +164,11 @@ function assertVector(vector: LogVector, name: string) {
 function sourceMismatch(vector: LogVector, here: PositionSource): LogPositionUnusableReason | undefined {
 	if (vector.node !== here.node) return 'node';
 	if (vector.generation !== here.generation) return 'generation';
+}
+
+/** Whether file `sequence` of the log is one it has or will write next. */
+function fileCanExist(log: TransactionLog, sequence: number): boolean {
+	return sequence <= log.getStats().currentSequenceNumber;
 }
 
 /** A saved position, or `[sequence, 0, 0]`: before the first transaction of that file (`committedHead`). */
