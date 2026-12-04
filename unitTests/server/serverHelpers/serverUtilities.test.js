@@ -708,7 +708,7 @@ describe('Test serverUtilities.js module ', () => {
 		});
 
 		it('sends a pull restore to the main thread, and keeps an upload on the thread that received it', async function () {
-			const worker = new Worker(join(__dirname, 'fixtures', 'pullRoutingWorker.js'), {
+			const worker = new Worker(join(__dirname, 'fixtures', 'pullRoutingWorker.cjs'), {
 				workerData: { mainThreadOperations: [] },
 			});
 			try {

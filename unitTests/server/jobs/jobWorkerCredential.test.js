@@ -5,7 +5,7 @@ const { join } = require('node:path');
 const manageThreads = require('#js/server/threads/manageThreads');
 const { startJobWorker } = require('#js/server/jobs/jobRunner');
 
-const FIXTURE = join(__dirname, 'fixtures', 'reportWorkerData.js');
+const FIXTURE = join(__dirname, 'fixtures', 'reportWorkerData.cjs');
 
 describe('a job worker started with transient credentials', function () {
 	this.timeout(60000);
