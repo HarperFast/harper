@@ -130,11 +130,12 @@ import {
 	dispatchingPositionBefore,
 	dispatchingPlaceBefore,
 	dispatchingLog,
+	missedSinceRegistered,
 	isDispatching,
 	logPositions,
 } from './transactionBroadcast.ts';
 import { keyArrayToString } from './Resources.ts';
-import { NOT_ROCKSDB, logHeads, planLogRead, throughForRead, type LogVector } from './logPositions.ts';
+import { NOT_ROCKSDB, logHeads, planLogRead, type LogEvent, type LogVector } from './logPositions.ts';
 import {
 	ARRIVED_AFTER_SAVE,
 	LOG_BEFORE,
@@ -991,6 +992,8 @@ export const RESENDS_RELOAD_IN_BAND = Symbol('resendsReloadInBand');
 const RESEND_FAILURE = 'The current records could not be sent again after a bulk reload; resubscribe to resynchronize';
 const UNREADABLE_LOG_REFUSAL =
 	'Part of the transaction log after this resume position could not be read; resubscribe to resynchronize';
+const POSITION_GAP_REFUSAL =
+	'Part of the transaction log could not be read since this subscription started; read on from its last position';
 const ID_ALLOCATION_KEY = Symbol.for('id_allocation');
 const STRIP_BATCH_SIZE = 100;
 const STRIP_MAX_ATTEMPTS = 20;
@@ -1786,7 +1789,7 @@ interface TableResourceClass {
 		id?: Id;
 		isCollection?: boolean;
 		onlyChildren?: boolean;
-	}): Iterable<any> & { through: LogVector };
+	}): Iterable<LogEvent> & { through: LogVector };
 	/**
 	 * Write a single table-reload marker for this table (harper-pro#489): a LOCAL_ONLY audit entry of
 	 * type 'reload' with no record, committed in its own transaction. Subscribers driven off the audit
@@ -2497,7 +2500,6 @@ function subscriptionEventFilter(
 	};
 }
 
-// the log store ends a failed or corrupt log's iteration quietly and records it on the range
 /** Whether `context` already reads from a snapshot of the database at `path` (opened by an earlier read). */
 function holdsReadSnapshotOf(context: any, path: string): boolean {
 	for (let transaction = context?.transaction; transaction; transaction = transaction.next) {
@@ -2507,6 +2509,7 @@ function holdsReadSnapshotOf(context: any, path: string): boolean {
 	return false;
 }
 
+// the log store ends a failed or corrupt log's iteration quietly and records it on the range
 function unreadableLogRefusal(range: any): Error | undefined {
 	if (range.failedLogs?.size || range.corruptFrameStop?.breaks) {
 		return new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
@@ -11958,25 +11961,30 @@ export function makeTable(options): TableResourceClass {
 			id?: Id;
 			isCollection?: boolean;
 			onlyChildren?: boolean;
-		}): Iterable<any> & { through: LogVector } {
+		}): Iterable<LogEvent> & { through: LogVector } {
 			if (!isRocksDB) throw new ClientError(NOT_ROCKSDB);
-			const through = request.through ?? logHeads(auditStore);
-			const plans = planLogRead(auditStore, request.from, through);
+			const { plans, through } = planLogRead(auditStore, request.from, request.through);
 			const thisId = request.id ?? null;
-			const isCollection = request.isCollection ?? (thisId == null || request.onlyChildren === true);
-			const inScope = replayScope(thisId, isCollection, request.onlyChildren);
+			const inScope = replayScope(thisId, request.isCollection ?? thisId == null, request.onlyChildren);
 			const state = { getFullRecord: true, includeSuperseded: false } as SubscriberState;
 			function* readLogs() {
 				for (const { logName, log, start, bound } of plans) {
-					const until = log.query({ startPosition: bound } as any) as any;
-					const range: any = auditStore.getRange({
-						startPositions: new Map([[logName, start]]),
-						onlyNamedLogs: true,
-						trackPositions: true,
-						snapshot: false,
-						until: { sourceOf: (source: any) => (source === log ? until : undefined) },
-					} as any);
+					let until: any;
+					let range: any;
 					try {
+						try {
+							until = log.query({ startPosition: bound } as any);
+							range = auditStore.getRange({
+								startPositions: new Map([[logName, start]]),
+								onlyNamedLogs: true,
+								trackPositions: true,
+								snapshot: false,
+								until: { sourceOf: (source: any) => (source === log ? until : undefined) },
+							} as any);
+						} catch (error) {
+							logger.debug?.(`Could not open transaction log ${logName} to read from a position`, error);
+							throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
+						}
 						for (const auditRecord of range) {
 							// an entry that failed to decode names no table, so it can not be ruled out
 							if (auditRecord.recordId === undefined && auditRecord.type === undefined)
@@ -11985,6 +11993,8 @@ export function makeTable(options): TableResourceClass {
 							if (isLockControlType(auditRecord.type)) continue;
 							const isReload = auditRecord.type === 'reload';
 							const id = isReload ? null : auditRecord.recordId;
+							// a record whose id failed to decode can not be ruled out of the scope either
+							if (id === undefined) throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
 							if (!isReload && !inScope(id)) continue;
 							const event: any = isReload
 								? { id: null, type: 'reload', localTime: auditRecord.txnLogKey, version: auditRecord.version }
@@ -12005,11 +12015,12 @@ export function makeTable(options): TableResourceClass {
 							throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
 						throw error;
 					} finally {
-						until.close();
+						range?.close();
+						until?.close();
 					}
 				}
 			}
-			return { through: throughForRead(request.from, through), [Symbol.iterator]: readLogs };
+			return { through, [Symbol.iterator]: readLogs };
 		}
 
 		/**
@@ -14100,10 +14111,14 @@ export function makeTable(options): TableResourceClass {
 			if (state.keepsCursors) {
 				event[LOG_NAME] = dispatchingLog();
 				event[LOG_BEFORE] = dispatchingPositionBefore();
-				if (state.logPositions) {
+				// a transaction delimiter is no log entry
+				if (state.logPositions && auditRecord.txnLogKey !== undefined) {
 					const place = dispatchingPlaceBefore();
+					// an event that follows one it never got would tell its consumer nothing was missed between them
+					if (!place || missedSinceRegistered(state.subscription))
+						throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
 					(event as any).logName = event[LOG_NAME];
-					(event as any).logPosition = place && [place.sequence, place.offset, auditRecord.txnLogKey];
+					(event as any).logPosition = [place.sequence, place.offset, auditRecord.txnLogKey];
 				}
 			}
 		}
@@ -14147,10 +14162,11 @@ export function makeTable(options): TableResourceClass {
 		const prefix = thisId == null ? '' : String(keyArrayToString(thisId)).replace(/\/$/, '') + '/';
 		return (id: Id): boolean => {
 			if (!isCollection) return keyArrayToString(id) === targetKey;
-			if (thisId != null && !isDescendantId(thisId, id)) return false;
+			const path = String(keyArrayToString(id));
+			// live routing walks an id's path segments, so `ab` is no descendant of `a`
+			if (prefix && path !== prefix.slice(0, -1) && !path.startsWith(prefix)) return false;
 			if (!onlyChildren) return true;
 			// a direct child, as live routing's ancestor depth decides it
-			const path = String(keyArrayToString(id));
 			const rest = (path.startsWith(prefix) ? path.slice(prefix.length) : path).replace(/\/$/, '');
 			return !rest.includes('/');
 		};

@@ -7,6 +7,12 @@ const { getThisNodeName } = require('#src/server/nodeName');
 const { transaction } = require('#src/resources/transaction');
 const { LogPositionUnusableError, ResumeHistoryUnavailableError } = require('#src/utility/errors/hdbError');
 const { waitFor } = require('../waitFor');
+const { RocksDatabase } = require('@harperfast/rocksdb-js');
+const { mkdtempSync, rmSync } = require('node:fs');
+const { join } = require('node:path');
+const { tmpdir } = require('node:os');
+const { openAuditStore } = require('#src/resources/auditStore');
+const { LOG_START } = require('#src/resources/subscriptionCheckpoint');
 
 const isRocksDB = process.env.HARPER_STORAGE_ENGINE !== 'lmdb';
 
@@ -196,6 +202,124 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 			assert.deepStrictEqual(placeOf(), d.saved.slice(0, 2));
 		});
 
+		it('are named alike by every reader when transactions fill one log file after another', async () => {
+			const scratch = mkdtempSync(join(tmpdir(), 'harper-log-positions-files-'));
+			const rootStore = new RocksDatabase(scratch, { transactionLogMaxSize: 128 }).open();
+			try {
+				const store = openAuditStore(rootStore);
+				const log = rootStore.useLog('files');
+				for (let index = 1; index <= 6; index++)
+					await rootStore.transaction(async (transaction) => {
+						log.addEntry(Buffer.alloc(40, index), transaction.id);
+						// two entries in some, so a transaction can start before it ends
+						if (index % 2) log.addEntry(Buffer.alloc(40, index), transaction.id);
+						rootStore.putSync(`key-${index}`, index, { transaction });
+					});
+				const transactions = transactionsOf(log);
+				assert.ok(new Set(transactions.map(({ end }) => end.sequence)).size > 2, 'the log spans several files');
+				// a continuous read from the start of the log
+				const range = store.getRange({
+					startPositions: new Map([['files', LOG_START]]),
+					onlyNamedLogs: true,
+					trackPositions: true,
+				});
+				const continuous = new Map();
+				for (const entry of range) {
+					const place = range.lastPlaceBefore();
+					if (entry.endTxn) continuous.set(entry.txnLogKey, [place.sequence, place.offset, entry.txnLogKey]);
+				}
+				// the first transaction of a file is named from that file's start, as a read that knows nothing names it
+				let crossings = 0;
+				for (const { key, end, saved } of transactions) {
+					const named = continuous.get(key);
+					if (end.sequence === saved[0]) assert.deepStrictEqual(named, saved);
+					else {
+						crossings++;
+						assert.deepStrictEqual(named, [end.sequence, store.fileStart(log, end.sequence).offset, key]);
+					}
+					store.knownPositions.clear();
+					const before = store.transactionBefore(log, end);
+					assert.deepStrictEqual([before.position.sequence, before.position.offset, before.position.timestamp], named);
+				}
+				assert.ok(crossings > 0, 'a raw read names some transaction from the end of the file before');
+				// a read that starts tracking in the middle of the log, and one that reads on from a saved position
+				const partway = store.getRange({ peekAhead: true });
+				const iterator = partway[Symbol.iterator]();
+				iterator.next();
+				iterator.next();
+				iterator.next();
+				store.knownPositions.clear();
+				partway.trackPositions(true);
+				for (let next = iterator.next(); !next.done; next = iterator.next()) {
+					const place = partway.lastPlaceBefore();
+					if (!next.value.endTxn) continue;
+					assert.deepStrictEqual(
+						[place.sequence, place.offset, next.value.txnLogKey],
+						continuous.get(next.value.txnLogKey)
+					);
+				}
+				const [, second] = transactions;
+				const fromSecond = store.getRange({
+					startPositions: new Map([
+						['files', { sequence: second.saved[0], offset: second.saved[1], timestamp: second.saved[2] }],
+					]),
+					onlyNamedLogs: true,
+					trackPositions: true,
+				});
+				for (const entry of fromSecond) {
+					const place = fromSecond.lastPlaceBefore();
+					if (entry.endTxn)
+						assert.deepStrictEqual([place.sequence, place.offset, entry.txnLogKey], continuous.get(entry.txnLogKey));
+				}
+				// a place between transactions, once found, is found again without reading the log
+				const last = transactions.at(-1);
+				const fileStart = store.fileStart(log, last.end.sequence);
+				store.knownPositions.clear();
+				store.transactionBefore(log, fileStart);
+				let queries = 0;
+				const counted = { name: log.name, query: (options) => (queries++, log.query(options)) };
+				store.transactionBefore(counted, fileStart);
+				assert.strictEqual(queries, 0);
+			} finally {
+				rootStore.close();
+				rmSync(scratch, { recursive: true, force: true });
+			}
+		});
+
+		it('leave a transaction delimiter untagged', async () => {
+			const T = tableInOwnDatabase();
+			const tracked = collector();
+			const subscription = await T.subscribe({
+				omitCurrent: true,
+				logPositions: true,
+				supportsTransactions: true,
+				listener: tracked,
+			});
+			await T.put('a', { value: 'a' });
+			await waitFor(() => tracked.events.some((event) => event.type === 'end_txn'));
+			for (const event of tracked.events) {
+				if (event.type === 'end_txn') assert.strictEqual(event.logPosition, undefined);
+				else assert.ok(event.logPosition);
+			}
+			subscription.end();
+		});
+
+		it('end the subscription at the next event after live delivery passes over an entry it can not read', async () => {
+			const T = tableInOwnDatabase();
+			const tracked = collector();
+			const subscription = await T.subscribe({ omitCurrent: true, logPositions: true, listener: tracked });
+			await T.put('a', { value: 'a' });
+			await waitFor(() => tracked.values().includes('a'));
+			const rootStore = T.auditStore.rootStore;
+			await rootStore.transaction(async (transaction) => {
+				transaction.useLog('local').addEntry(Buffer.from([0xff, 0xff, 0xff]));
+				rootStore.putSync('not-a-record', 1, { transaction });
+			});
+			await T.put('b', { value: 'b' });
+			await waitFor(() => subscription.closed || subscription.subscriptions == null);
+			assert.ok(!tracked.values().includes('b'), 'nothing is delivered past what was missed');
+		});
+
 		for (const [option, value] of [
 			['startTime', 1],
 			['previousCount', 3],
@@ -352,6 +476,79 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 			const heads = T.getLogHeads();
 			const { events } = read(T, { from: { ...heads, positions: new Map([['local', [0, 0, 0]]]) } });
 			assert.deepStrictEqual(values(events), ['a']);
+		});
+
+		it('keeps a record id’s sibling with a longer name out of its children', async () => {
+			const T = tableInOwnDatabase();
+			const from = T.getLogHeads();
+			await T.put('a', { value: 'a' });
+			await T.put(['a', 'child'], { value: 'child' });
+			await T.put('ab', { value: 'ab' });
+			assert.deepStrictEqual(values(read(T, { from, id: 'a', isCollection: true }).events), ['a', 'child']);
+		});
+
+		it('refuses a through before from, and returns its own copy of where it ended', async () => {
+			const T = tableInOwnDatabase();
+			const empty = T.getLogHeads();
+			await T.put('a', { value: 'a' });
+			const afterA = T.getLogHeads();
+			assert.throws(() => T.readLogEvents({ from: afterA, through: empty }), { statusCode: 400 });
+			await T.put('b', { value: 'b' });
+			const through = T.getLogHeads();
+			const result = T.readLogEvents({ from: afterA, through });
+			const ended = [...result.through.positions.get('local')];
+			through.positions.get('local')[1] = 0;
+			assert.deepStrictEqual(result.through.positions.get('local'), ended);
+			assert.deepStrictEqual(values([...result]), ['b']);
+		});
+
+		it('closes what it opened when the caller stops early', async () => {
+			const T = tableInOwnDatabase();
+			const from = T.getLogHeads();
+			await T.put('a', { value: 'a' });
+			await T.put('b', { value: 'b' });
+			const getRange = T.auditStore.getRange;
+			let closed = 0;
+			T.auditStore.getRange = function (options) {
+				const range = getRange.call(this, options);
+				const close = range.close;
+				range.close = () => {
+					closed++;
+					close();
+				};
+				return range;
+			};
+			try {
+				for (const event of T.readLogEvents({ from })) {
+					assert.strictEqual(event.value.value, 'a');
+					break;
+				}
+				assert.strictEqual(closed, 1);
+			} finally {
+				T.auditStore.getRange = getRange;
+			}
+		});
+
+		it('fails when a record of the table has an id it can not read', async () => {
+			const T = tableInOwnDatabase();
+			const from = T.getLogHeads();
+			await T.put('a', { value: 'a' });
+			const getRange = T.auditStore.getRange;
+			T.auditStore.getRange = function (options) {
+				const range = getRange.call(this, options);
+				const iterate = range[Symbol.iterator].bind(range);
+				range[Symbol.iterator] = function* () {
+					const iterator = iterate();
+					for (let next = iterator.next(); !next.done; next = iterator.next())
+						yield Object.defineProperty(Object.create(next.value), 'recordId', { value: undefined });
+				};
+				return range;
+			};
+			try {
+				assert.throws(() => [...T.readLogEvents({ from })], ResumeHistoryUnavailableError);
+			} finally {
+				T.auditStore.getRange = getRange;
+			}
 		});
 
 		it('reads nothing for an empty from', () => {

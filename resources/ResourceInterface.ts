@@ -453,4 +453,8 @@ export interface ListenerPayload<Payload extends object = any> {
 	version: number;
 	type: string;
 	beginTxn: boolean;
+	/** With `logPositions`: the transaction log the event was read from. */
+	logName?: string;
+	/** With `logPositions`: `[sequence, offset, timestamp]`, just after the event's transaction in `logName`. */
+	logPosition?: [sequence: number, offset: number, timestamp: number];
 }

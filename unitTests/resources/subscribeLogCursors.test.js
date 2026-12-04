@@ -351,7 +351,7 @@ describe('Subscription positions per transaction log (harper#3790)', function ()
 			);
 			assert.deepStrictEqual(
 				store.transactionBefore(fileLog('i', { 1: two, 2: many }), { sequence: 2, offset: 50 }),
-				{ position: { sequence: 1, offset: 100, timestamp: 6 }, end: { sequence: 1, offset: 200 } },
+				{ position: { sequence: 1, offset: 100, timestamp: 6 }, end: { sequence: 1, offset: 200 }, partial: true },
 				'inside the first transaction of a file: the last one of the file before, and where it ends'
 			);
 			assert.strictEqual(

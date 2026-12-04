@@ -1,6 +1,5 @@
 import { LogPositionUnusableError } from 'harper';
 
-// a plugin's publisher: one table-wide subscription whose events carry their log positions
 const published = [];
 let publisher;
 
