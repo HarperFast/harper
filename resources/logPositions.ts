@@ -41,7 +41,6 @@ export function positionSource(auditStore: any): PositionSource {
 	return { node: getThisNodeName(), generation: getDatabaseGeneration(auditStore)?.id };
 }
 
-/** The committed head of every log of the database, as `getLogHeads()` returns it. */
 export function logHeads(auditStore: any): LogVector {
 	auditStore.loadLogs();
 	const positions = new Map<string, SavedPosition>();
@@ -55,19 +54,36 @@ export function logHeads(auditStore: any): LogVector {
 	return { node, generation, positions };
 }
 
+/** An event a positional read returns: as `subscribe` delivers it, with its log and the position of its transaction. */
+export interface LogEvent {
+	id: any;
+	type: string;
+	value?: any;
+	version?: number;
+	localTime: number;
+	logName: string;
+	logPosition: SavedPosition;
+}
+
 /**
- * Checks every position of a read before anything is read, and returns the logs to read: those `from` names that
- * have something between their two positions. Throws `LogPositionUnusableError` naming every log whose position
- * cannot be read from here; a read never falls back to one by key.
+ * Checks every position of a read before anything is read, and returns the logs to read (those `from` names that have
+ * something between their two positions) with the end position of each log `from` names. Without `through`, each named
+ * log is read to its committed head. Throws `LogPositionUnusableError` naming every log whose position cannot be read
+ * from here; a read never falls back to one by key.
  */
-export function planLogRead(auditStore: any, from: LogVector, through: LogVector): LogReadPlan[] {
+export function planLogRead(
+	auditStore: any,
+	from: LogVector,
+	through?: LogVector
+): { plans: LogReadPlan[]; through: LogVector } {
 	assertVector(from, 'from');
-	assertVector(through, 'through');
+	if (through !== undefined) assertVector(through, 'through');
 	const here = positionSource(auditStore);
 	auditStore.loadLogs();
 	const reasons = new Map<string, LogPositionUnusableReason>();
 	const plans: LogReadPlan[] = [];
-	const boundTo = sourceMismatch(from, here) ?? sourceMismatch(through, here);
+	const ends = new Map<string, SavedPosition>();
+	const boundTo = sourceMismatch(from, here) ?? (through && sourceMismatch(through, here));
 	for (const [logName, saved] of from.positions) {
 		const start = loadPosition(saved);
 		if (!start) {
@@ -83,9 +99,15 @@ export function planLogRead(auditStore: any, from: LogVector, through: LogVector
 			reasons.set(logName, 'unknown-log');
 			continue;
 		}
-		if (!through.positions.has(logName)) throw new ClientError(`through does not name transaction log ${logName}`);
-		const last = loadPosition(through.positions.get(logName));
-		if (!last) throw new ClientError(`through has a malformed position for transaction log ${logName}`);
+		let last: LogPosition | undefined;
+		if (through) {
+			if (!through.positions.has(logName)) throw new ClientError(`through does not name transaction log ${logName}`);
+			last = loadPosition(through.positions.get(logName));
+			if (!last) throw new ClientError(`through has a malformed position for transaction log ${logName}`);
+		} else {
+			last = auditStore.committedHead(log);
+			if (!last) throw new ServerError(`The committed head of transaction log ${logName} could not be read`);
+		}
 		let startPlace: { sequence: number; offset: number } | undefined;
 		if (start.sequence === 0) {
 			// what was written before the oldest retained file is gone, and a read from the start would skip it
@@ -100,8 +122,12 @@ export function planLogRead(auditStore: any, from: LogVector, through: LogVector
 				continue;
 			}
 		}
-		// nothing was committed to the log when `through` was read
-		if (last.sequence === 0) continue;
+		ends.set(logName, savePosition(last));
+		if (last.sequence === 0) {
+			// nothing was committed to the log when `through` was read
+			if (start.sequence !== 0) throw new ClientError(`from is past through for transaction log ${logName}`);
+			continue;
+		}
 		const bound = auditStore.positionAfter(log, last);
 		if (!bound) {
 			reasons.set(logName, isPurged(log, last) ? 'purged' : 'not-found');
@@ -115,17 +141,7 @@ export function planLogRead(auditStore: any, from: LogVector, through: LogVector
 		plans.push({ logName, log, start, bound });
 	}
 	if (reasons.size > 0) throw new LogPositionUnusableError(reasons);
-	return plans;
-}
-
-/** `through` as a read returns it: only the logs `from` names. */
-export function throughForRead(from: LogVector, through: LogVector): LogVector {
-	const positions = new Map<string, SavedPosition>();
-	for (const logName of from.positions.keys()) {
-		const position = through.positions.get(logName);
-		if (position) positions.set(logName, position);
-	}
-	return { node: through.node, generation: through.generation, positions };
+	return { plans, through: { node: here.node, generation: here.generation, positions: ends } };
 }
 
 function assertVector(vector: LogVector, name: string) {
