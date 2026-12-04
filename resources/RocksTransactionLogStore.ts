@@ -40,6 +40,7 @@ type TransactionLogIterator = Iterator<TransactionEntry | number> & {
 	lastLogName(): string | undefined;
 	lastPositionBefore(): LogPosition | undefined;
 	lastPlaceBefore(): RawPosition | undefined;
+	close(): void;
 };
 /** A place in a log as rocksdb-js reports and reads it: unchecked, so only one a read of this process returned is read from. */
 type RawPosition = { sequence: number; offset: number };
@@ -60,6 +61,8 @@ type TrackedIterator = IterableIterator<TransactionEntry> & {
 	/** With positions tracked: `completed` and `end` as they were before the transaction of the entry returned last. */
 	before?: LogPosition;
 	placeBefore?: RawPosition;
+	/** With positions tracked: the next entry starts a transaction. */
+	boundary?: boolean;
 	/** Read from a saved position whose segment turned out to be purged. */
 	gap?: boolean;
 	/** The log's name, read once: on the log itself it is a native accessor. */
@@ -111,6 +114,8 @@ export type TransactionLogIterable = Iterable<AuditRecord> & {
 	 * so it orders exactly against what `positionAfter` returns.
 	 */
 	lastPlaceBefore?(): RawPosition | undefined;
+	/** On a range over every log: closes the reader of each log, for a range that is not read to its end. */
+	close?(): void;
 };
 
 const reportCorruptFrame = createCorruptFrameReporter(harperLogger);
@@ -137,7 +142,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 	// the first entry per (log, table) — a redundant, idempotent structure resend, never an under-flag.
 	structureVersionByLogTable: WeakMap<TransactionLog, Map<number, number>> = new WeakMap();
 	/** By log name: the furthest place a read on this thread has stood at, with the transaction before it. */
-	knownPositions: Map<string, { end: RawPosition; position: LogPosition }> = new Map();
+	knownPositions: Map<string, { end: RawPosition; position: LogPosition; next: RawPosition }> = new Map();
 	constructor(rootDatabase: RocksDatabase) {
 		super();
 		this.log = rootDatabase.useLog('local');
@@ -521,6 +526,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 			iterator.unmarked = undefined;
 			iterator.before = undefined;
 			iterator.placeBefore = undefined;
+			iterator.boundary = undefined;
 			iterator.gap = undefined;
 			return iterator;
 		};
@@ -685,25 +691,59 @@ export class RocksTransactionLogStore extends EventEmitter {
 				iterator.end = iterator.unfiltered ? iterator.source.position : undefined;
 				iterator.completed = completed;
 				iterator.unmarked = completed === undefined && iterator.end !== undefined;
+				iterator.boundary = completed !== undefined;
 				iterator.before = iterator.placeBefore = undefined;
 			};
+			/**
+			 * A transaction is never split across files, and one that is not the first of its file is named from where the
+			 * transaction before it ended; the first is named from the start of its file, as `transactionBefore` names it.
+			 * `after` is a place inside or just after the transaction.
+			 */
+			const nameInFile = (i: number, after: RawPosition) => {
+				const iterator = iterators[i];
+				const place = iterator.end;
+				if (place && after.sequence > place.sequence) {
+					iterator.end = this.fileStart(logs[i], after.sequence);
+					if (iterator.placeBefore === place) iterator.placeBefore = iterator.end;
+				}
+			};
+			/** With the entry that starts a transaction of more than one entry, once the log has returned it. */
+			const startTransaction = (i: number) => {
+				if (!iterators[i].boundary) return;
+				iterators[i].boundary = false;
+				nameInFile(i, iterators[i].source.position);
+			};
 			/** The transaction just returned whole becomes the log's position: it starts where the one before it ended. */
-			const passTransaction = (iterator: TrackedIterator, timestamp: number) => {
-				const completed = iterator.end as LogPosition | undefined;
-				if (!completed) return;
+			const passTransaction = (i: number, timestamp: number) => {
+				const iterator = iterators[i];
+				if (!iterator.end) return;
 				// read once per transaction; rocksdb-js returns a new object each time, which the next transaction completes
-				iterator.end = iterator.source.position;
+				const after = iterator.source.position;
+				if (iterator.boundary) nameInFile(i, after);
+				const completed = iterator.end as LogPosition;
+				iterator.end = after;
+				iterator.boundary = true;
 				completed.timestamp = timestamp;
 				iterator.completed = completed;
 			};
 			const findCompleted = (i: number) => {
 				const iterator = iterators[i];
 				iterator.unmarked = false;
-				const before = this.transactionBefore(logs[i], iterator.end!);
+				const here = iterator.end!;
+				const before = this.transactionBefore(logs[i], here);
 				iterator.completed = before?.position;
-				// tracking can start inside a transaction or past an aborted one: the next transaction is named from where
-				// the one before it ended, as every other read of the log names it
-				if (before) iterator.end = { sequence: before.end.sequence, offset: before.end.offset };
+				if (!before) {
+					// no place every reader would name the next transaction from: give it none rather than another
+					iterator.end = undefined;
+					return;
+				}
+				// tracking can start inside a transaction or past an aborted one: the next transaction is named as every other
+				// read of the log names it, and one in the file tracking started in is in that file
+				iterator.end =
+					before.end.sequence < here.sequence
+						? this.fileStart(logs[i], here.sequence)
+						: { sequence: before.end.sequence, offset: before.end.offset };
+				iterator.boundary = !before.partial;
 			};
 			/** Leaves each log's position for a later range to find its own from (`positionBefore`). */
 			const rememberPositions = () => {
@@ -803,8 +843,11 @@ export class RocksTransactionLogStore extends EventEmitter {
 									if (iterator.unmarked) findCompleted(earliestIndex);
 									iterator.before = iterator.completed;
 									iterator.placeBefore = iterator.end;
-									// this entry is the last one pulled from its log
-									if (earliest.endTxn && !peekAhead) passTransaction(iterator, earliest.timestamp);
+									if (!peekAhead) {
+										// this entry is the last one pulled from its log
+										if (earliest.endTxn) passTransaction(earliestIndex, earliest.timestamp);
+										else startTransaction(earliestIndex);
+									}
 								}
 								// before the refill, which is where a break surfaces and needs this entry's version
 								iterator.lastVersion = earliest.timestamp;
@@ -813,7 +856,10 @@ export class RocksTransactionLogStore extends EventEmitter {
 							if (peekAhead) {
 								// consumed only once returned, so the log's iterator stands at the first entry not returned
 								iterators[earliestIndex].next();
-								if (positionsTracked && earliest.endTxn) passTransaction(iterators[earliestIndex], earliest.timestamp);
+								if (positionsTracked) {
+									if (earliest.endTxn) passTransaction(earliestIndex, earliest.timestamp);
+									else startTransaction(earliestIndex);
+								}
 							}
 							nextEntries[earliestIndex] = read(iterators[earliestIndex], logs[earliestIndex]);
 							midTransaction = !earliest.endTxn;
@@ -885,6 +931,9 @@ export class RocksTransactionLogStore extends EventEmitter {
 					}
 					rememberPositions();
 					return positions;
+				},
+				close: () => {
+					for (const iterator of iterators) iterator.close();
 				},
 				lastLogName: () => lastReturned?.logName,
 				lastPositionBefore: () => lastReturned?.before,
@@ -965,6 +1014,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 			mappedAggregateIterable.lastLogName = aggregateIterator.lastLogName;
 			mappedAggregateIterable.lastPositionBefore = aggregateIterator.lastPositionBefore;
 			mappedAggregateIterable.lastPlaceBefore = aggregateIterator.lastPlaceBefore;
+			mappedAggregateIterable.close = aggregateIterator.close;
 		}
 		mappedAggregateIterable.corruptFrameStop = corruptFrameStop;
 		mappedAggregateIterable.failedLogs = failedLogs;
@@ -1048,23 +1098,28 @@ export class RocksTransactionLogStore extends EventEmitter {
 	}
 
 	/**
-	 * `positionBefore`, with where that transaction ends: the place every read names the next transaction from, which
-	 * is `end` itself only when `end` is a transaction boundary. Before `LOG_START` it is the first retained place.
+	 * `positionBefore`, with the place every read names the next transaction from (`end`), and whether `end` is
+	 * inside a transaction (`partial`). Before `LOG_START` the next transaction is named from the first retained place.
 	 */
-	transactionBefore(log: TransactionLog, end: RawPosition): { position: LogPosition; end: RawPosition } | undefined {
+	transactionBefore(
+		log: TransactionLog,
+		end: RawPosition
+	): { position: LogPosition; end: RawPosition; partial: boolean } | undefined {
 		const known = this.knownPositions.get(log.name);
 		const sameFile = known?.end.sequence === end.sequence && known.end.offset <= end.offset;
-		if (sameFile && known!.end.offset === end.offset) return known;
+		if (sameFile && known!.end.offset === end.offset)
+			return { position: known!.position, end: known!.next, partial: false };
 		let found: LogPosition | undefined = sameFile ? known!.position : undefined;
-		let foundEnd: RawPosition | undefined = sameFile ? known!.end : undefined;
-		/** Reads on from `sequence`/`offset` up to `end`; returns where the read started. */
-		const readOn = (sequence: number, offset: number): RawPosition => {
+		let foundEnd: RawPosition | undefined = sameFile ? known!.next : undefined;
+		let partial = false;
+		/** Reads on from `sequence`/`offset` up to `end`, naming the first transaction from `place`; returns where it started. */
+		const readOn = (sequence: number, offset: number, place?: RawPosition): RawPosition => {
 			const reader: TrackedIterator['source'] = log.query({ startPosition: { sequence, offset } } as any) as any;
 			try {
 				const from = reader.position;
 				// nothing is read from `end` on: what follows can be a transaction of any size
 				if (from.sequence === end.sequence && from.offset >= end.offset) return from;
-				let start = from;
+				let start = place ?? from;
 				for (;;) {
 					const { value: entry, done } = reader.next();
 					if (done) break;
@@ -1074,7 +1129,10 @@ export class RocksTransactionLogStore extends EventEmitter {
 						continue;
 					}
 					const after = reader.position;
-					if (after.sequence > end.sequence || (after.sequence === end.sequence && after.offset > end.offset)) break;
+					if (after.sequence > end.sequence || (after.sequence === end.sequence && after.offset > end.offset)) {
+						if (sequence === end.sequence) partial = true;
+						break;
+					}
 					found = { sequence: start.sequence, offset: start.offset, timestamp: entry.timestamp };
 					foundEnd = after;
 					if (after.sequence === end.sequence && after.offset === end.offset) break;
@@ -1087,23 +1145,42 @@ export class RocksTransactionLogStore extends EventEmitter {
 		};
 		let firstPlace: RawPosition | undefined;
 		try {
-			const from = sameFile ? readOn(end.sequence, known!.end.offset) : readOn(end.sequence, 0);
+			const from = sameFile
+				? readOn(
+						end.sequence,
+						known!.end.offset,
+						known!.next.sequence === end.sequence ? known!.next : this.fileStart(log, end.sequence)
+					)
+				: readOn(end.sequence, 0);
 			if (!found) {
-				if (end.sequence === 1) return { position: LOG_START, end: from };
+				if (end.sequence === 1) return { position: LOG_START, end: from, partial };
 				firstPlace = from;
 				readOn(end.sequence - 1, 0);
 			}
 		} catch (error) {
 			// the file before is purged, so nothing before `end` is retained
-			if (firstPlace && error instanceof TransactionLogGapError) return { position: LOG_START, end: firstPlace };
+			if (firstPlace && error instanceof TransactionLogGapError)
+				return { position: LOG_START, end: firstPlace, partial };
 			harperLogger.debug?.('Could not find the transaction before a transaction log position', error, {
 				log: log.name,
 			});
 			return;
 		}
 		if (!found) return;
-		this.notePosition(log.name, foundEnd!, found);
-		return { position: found, end: foundEnd! };
+		// a place between transactions is noted too, so a read that stands there again finds it without reading
+		this.notePosition(log.name, partial ? foundEnd! : end, found, foundEnd);
+		return { position: found, end: foundEnd!, partial };
+	}
+
+	/** Where a log file starts: where every read names the first transaction in that file from. */
+	fileStart(log: TransactionLog, sequence: number): RawPosition {
+		const reader = log.query({ startPosition: { sequence, offset: 0 } } as any) as any;
+		try {
+			const { offset } = reader.position;
+			return { sequence, offset };
+		} finally {
+			reader.close();
+		}
 	}
 
 	/**
@@ -1120,10 +1197,11 @@ export class RocksTransactionLogStore extends EventEmitter {
 		return log.getStats().oldestSequenceNumber > 1;
 	}
 
-	notePosition(logName: string, end: RawPosition, position: LogPosition) {
+	/** `end` is a place between transactions that `position` is the last before; `next` is where the next is named from. */
+	notePosition(logName: string, end: RawPosition, position: LogPosition, next: RawPosition = end) {
 		const known = this.knownPositions.get(logName);
 		if (known && (known.end.sequence - end.sequence || known.end.offset - end.offset) >= 0) return;
-		this.knownPositions.set(logName, { end, position });
+		this.knownPositions.set(logName, { end, position, next });
 	}
 
 	/** Removes nothing: a transaction log loses entries only as whole files (`purgeLogs`). */
