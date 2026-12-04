@@ -87,6 +87,14 @@ No id is issued for a position before such a copy, or before the server last sta
 
 On LMDB retention is recorded for the whole database, so pruning another table's history can also refuse a collection stream's position with `410`.
 
+### When a Subscriber Falls Behind
+
+<VersionBadge version="v5.4.4" />
+
+Harper holds the events of a subscriber that is not reading them, up to [`subscriptions.maxQueuedEvents`](../configuration/options.md#subscriptions) (10,000 by default). When more than that wait for one subscriber, Harper ends its subscription rather than hold more, and other subscribers are unaffected. A stream that is reading its initial records or a resume is ended the same way when that many changes arrive while Harper waits for the client to take what it has sent. The stream then ends with an `event: harper-error` event whose `data` is `{"error":"SUBSCRIPTION_OVERFLOW","status":503,...}`. A client that stopped reading receives it after the events it had not yet read. The event carries no `id`, so an `EventSource` keeps its last id and resumes from it on its next reconnect, through the replay above; the events that were waiting are not lost to it. Only after another node's data was copied into the database, when the stream issues no positions, does the event's `id` come empty, so the client loads the current state again.
+
+The same limit applies to a [WebSocket](./websockets.md#when-a-subscriber-falls-behind) and to [MQTT](../mqtt/overview.md#when-a-subscriber-falls-behind). In application code, a `for await` loop over a table's `subscribe()` that falls this far behind receives the `SubscriptionOverflowError` as its last value.
+
 ### In a Custom Resource
 
 These ids belong to a table's own stream. A resource that defines its own `connect()` or `subscribe()`, including a class that extends a table, issues its own ids (the `id` of each event it yields) and reads the header itself, as `lastEventId` on the request:
