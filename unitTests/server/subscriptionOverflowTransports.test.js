@@ -6,6 +6,9 @@ const { Resources } = require('#src/resources/Resources');
 const { setMainIsWorker } = require('#js/server/threads/manageThreads');
 const { handleApplication } = require('#src/server/REST');
 const { Headers } = require('#src/server/serverHelpers/Headers');
+const { serialize } = require('#src/server/serverHelpers/contentTypes');
+const { IterableEventQueue } = require('#src/resources/IterableEventQueue');
+const { SubscriptionOverflowError } = require('#src/utility/errors/hdbError');
 const {
 	addAnalyticsListener,
 	checkAnalyticsEnabled,
@@ -30,7 +33,6 @@ function newTable() {
 	});
 }
 
-/** Enough writes that a subscriber reading none of them passes the limit. */
 function overflow(T) {
 	return Promise.all(Array.from({ length: LIMIT + 50 }, (_, i) => T.publish(`m${i}`, { value: i })));
 }
@@ -104,10 +106,8 @@ describe('A subscriber that falls past subscriptions.maxQueuedEvents', function 
 		it('ends the stream with a harper-error that keeps the client position, once it reads again', async () => {
 			const T = newTable();
 			const body = await openStream(T);
-			// nothing reads the body, so the stream stops pulling from the subscription
 			await T.publish('first', { value: 'first' });
 			await overflow(T);
-			// counted when it happens, not when the stream is next read
 			await counted('sse');
 			let text = '';
 			body.on('data', (chunk) => (text += chunk));
@@ -144,7 +144,6 @@ describe('A subscriber that falls past subscriptions.maxQueuedEvents', function 
 			const closes = [];
 			const sent = [];
 			const ws = {
-				// the client has stopped reading: the socket stays over its high-water mark and never drains
 				_socket: { writableNeedDrain: true, once() {}, off() {} },
 				close: (code, reason) => closes.push({ code, reason }),
 				send: (message) => sent.push(message),
@@ -160,8 +159,8 @@ describe('A subscriber that falls past subscriptions.maxQueuedEvents', function 
 				user: admin,
 				headers: { asObject: headers, get: (name) => headers[name.toLowerCase()] },
 			};
-			listener(ws, request, Promise.resolve(undefined));
-			// the subscription registers after the upgrade's chain completes
+			let handled = false;
+			listener(ws, request, Promise.resolve(undefined)).then(() => (handled = true));
 			await waitFor(async () => {
 				await T.publish('first', { value: 'first' });
 				return sent.length > 0;
@@ -172,7 +171,44 @@ describe('A subscriber that falls past subscriptions.maxQueuedEvents', function 
 			assert.match(closes[0].reason, /^SubscriptionOverflowError: /);
 			assert.ok(Buffer.byteLength(closes[0].reason) <= 123);
 			assert.strictEqual(sent.length, 1, 'nothing queued for it is sent after the overflow');
+			await waitFor(() => handled, { message: 'the handler parked on drain returns once the overflow closes it' });
+			assert.strictEqual(closes.length, 1);
 			await counted('ws');
+		});
+	});
+
+	describe('returned in a format without an error frame', () => {
+		function overflowedQueue() {
+			const queue = new IterableEventQueue();
+			queue.limitQueued(2);
+			for (const value of [1, 2, 3]) queue.send({ value });
+			assert.ok(queue.closedWith instanceof SubscriptionOverflowError);
+			return queue;
+		}
+		function read(stream) {
+			return new Promise((resolve) => {
+				const chunks = [];
+				stream.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+				stream.once('end', () => resolve({ ended: true, body: Buffer.concat(chunks) }));
+				stream.once('error', (error) => resolve({ error, body: Buffer.concat(chunks) }));
+			});
+		}
+		for (const accept of ['application/json', 'application/cbor', 'application/x-msgpack']) {
+			it(`fails a ${accept} response rather than completing it`, async () => {
+				const request = { headers: { asObject: { accept } } };
+				const stream = serialize(overflowedQueue(), request, { headers: new Headers() });
+				const result = await read(stream);
+				assert.ok(result.error instanceof SubscriptionOverflowError, `${accept} ended without the overflow`);
+			});
+		}
+
+		it('still completes a subscription that ends without overflowing', async () => {
+			const queue = new IterableEventQueue();
+			queue.close({ value: 1 });
+			const request = { headers: { asObject: { accept: 'application/json' } } };
+			const result = await read(serialize(queue, request, { headers: new Headers() }));
+			assert.ok(result.ended);
+			assert.deepStrictEqual(JSON.parse(result.body.toString()), [{ value: 1 }]);
 		});
 	});
 });

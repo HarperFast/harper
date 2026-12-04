@@ -217,7 +217,6 @@ describe('IterableEventQueue', () => {
 			assert.equal(q.closedWith.mqttReasonCode, 0x97);
 			assert.equal(q.send({ n: 5 }), false, 'a closed queue takes nothing');
 			const iterator = q[Symbol.asyncIterator]();
-			// the queued events are discarded: the consumer gets the reason, then the end
 			assert.deepEqual(await iterator.next(), { value: q.closedWith, done: false });
 			assert.deepEqual(await iterator.next(), { value: undefined, done: true });
 		});
