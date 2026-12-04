@@ -163,7 +163,7 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 			trackLogPositions(databaseSubscriptions, table.auditStore.subscriptionLogRange);
 			databaseSubscriptions.cursorConsumers = (databaseSubscriptions.cursorConsumers || 0) + 1;
 			subscription.keepsCursors = true;
-			subscription.unroutedAtRegistration = databaseSubscriptions.unroutedEntries ?? 0;
+			subscription.missedAtRegistration = missedEntries(databaseSubscriptions);
 		}
 	} else if (committedThrough !== undefined) subscription.localResumeStart = committedThrough;
 	return subscription;
@@ -234,7 +234,19 @@ export function dispatchingPlaceBefore(): { sequence: number; offset: number } |
  * delivers from that database can follow a change it never delivered.
  */
 export function missedSinceRegistered(subscription: any): boolean {
-	return (subscription.subscriptions?.tables?.envs?.unroutedEntries ?? 0) !== subscription.unroutedAtRegistration;
+	return missedEntries(subscription.subscriptions?.tables?.envs) !== subscription.missedAtRegistration;
+}
+
+/** Entries the broadcast of a database could not read or route: a failed or corrupt log stops without one. */
+function missedEntries(databaseSubscriptions: any): number {
+	return (
+		(databaseSubscriptions?.unroutedEntries ?? 0) +
+		rangeFailures(databaseSubscriptions?.auditStore?.subscriptionLogRange)
+	);
+}
+
+function noteUnrouted(databaseSubscriptions: any) {
+	databaseSubscriptions.unroutedEntries = (databaseSubscriptions.unroutedEntries ?? 0) + 1;
 }
 
 /**
@@ -508,7 +520,7 @@ class Subscription extends IterableEventQueue {
 	declare reportsProgress?: boolean;
 	/** The broadcast tracks log positions for it (`logPositions`), and its events carry their log and position. */
 	declare keepsCursors?: boolean;
-	declare unroutedAtRegistration?: number;
+	declare missedAtRegistration?: number;
 	declare registeredThrough?: number;
 	declare unresumableThrough?: number;
 	/**
@@ -883,6 +895,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 		} catch (error) {
 			if (registrationDrain) throw error;
 			warn('Audit log iterator failed during broadcast; stopping this pass', error);
+			noteUnrouted(subscriptions);
 			if (trackProgress) stopProgress(subscriptions);
 			return; // before end_txn: open transactions finish in a later pass
 		}
@@ -903,6 +916,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 				// commit reschedules another notify cycle.
 				warn('Audit log iterator failed during broadcast; stopping this pass', error);
 				iteratorFailed = true;
+				noteUnrouted(subscriptions);
 				if (trackProgress) stopProgress(subscriptions);
 				break;
 			}
@@ -922,7 +936,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 				progressKey = timestamp;
 			}
 			if (auditRecord.type === undefined) {
-				subscriptions.unroutedEntries = (subscriptions.unroutedEntries ?? 0) + 1;
+				noteUnrouted(subscriptions);
 				if (trackProgress) {
 					// the decoder's sentinel for an entry it could not read names no table to rule out
 					stopProgress(subscriptions);
@@ -937,7 +951,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 				if (tableSubscriptions) {
 					const recordId = auditRecord.recordId;
 					if (recordId === undefined) {
-						subscriptions.unroutedEntries = (subscriptions.unroutedEntries ?? 0) + 1;
+						noteUnrouted(subscriptions);
 						if (trackProgress) {
 							// a record id that failed to decode cannot be routed, so its subscribers miss it
 							stopProgress(subscriptions);

@@ -1,4 +1,4 @@
-import { LogPositionUnusableError } from 'harper';
+import { LogPositionUnusableError, ResumeHistoryUnavailableError } from 'harper';
 
 const published = [];
 let publisher;
@@ -48,8 +48,8 @@ export class Replay extends Resource {
 				});
 			return { events, through: toObject(result.through) };
 		} catch (error) {
-			if (!(error instanceof LogPositionUnusableError)) throw error;
-			return { refused: error.name, status: error.statusCode, logs: Object.fromEntries(error.logs) };
+			if (!(error instanceof LogPositionUnusableError || error instanceof ResumeHistoryUnavailableError)) throw error;
+			return { refused: error.name, status: error.statusCode, logs: error.logs && Object.fromEntries(error.logs) };
 		}
 	}
 }

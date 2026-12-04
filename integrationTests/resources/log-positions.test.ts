@@ -57,12 +57,16 @@ suite(
 		});
 
 		test('the publisher, the heads and a read from positions name every transaction alike', async () => {
+			// each write is published before the next, so a later one to the same record can not supersede it first
+			let count = 0;
 			for (const [id, value] of [
 				['a', 1],
 				['b', 2],
 				['a', 3],
-			] as const)
+			] as const) {
 				await call('PUT', `/Items/${id}`, { id, value });
+				await published(++count);
+			}
 			const events = await published(3);
 			deepStrictEqual(
 				events.map(({ id, value, logName }) => [id, value, logName]),

@@ -320,6 +320,22 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 			assert.ok(!tracked.values().includes('b'), 'nothing is delivered past what was missed');
 		});
 
+		it('end the subscription at the next event once a log stopped on a read failure', async () => {
+			const T = tableInOwnDatabase();
+			const tracked = collector();
+			const subscription = await T.subscribe({ omitCurrent: true, logPositions: true, listener: tracked });
+			await T.put('a', { value: 'a' });
+			await waitFor(() => tracked.values().includes('a'));
+			T.auditStore.subscriptionLogRange.failedLogs.add('a-peer');
+			try {
+				await T.put('b', { value: 'b' });
+				await waitFor(() => subscription.subscriptions == null);
+				assert.ok(!tracked.values().includes('b'));
+			} finally {
+				T.auditStore.subscriptionLogRange.failedLogs.delete('a-peer');
+			}
+		});
+
 		for (const [option, value] of [
 			['startTime', 1],
 			['previousCount', 3],
@@ -411,9 +427,8 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 			await T.put(['one', 'child'], { value: 'child' });
 			await T.put(['one', 'child', 'grandchild'], { value: 'grandchild' });
 			assert.deepStrictEqual(values(read(T, { from, id: 'one' }).events), ['one']);
-			// the record itself is in its children's scope, as subscribe delivers it
-			assert.deepStrictEqual(values(read(T, { from, id: 'one', isCollection: true, onlyChildren: true }).events), [
-				'one',
+			assert.deepStrictEqual(values(read(T, { from, id: 'one/', isCollection: true }).events), ['child', 'grandchild']);
+			assert.deepStrictEqual(values(read(T, { from, id: 'one/', isCollection: true, onlyChildren: true }).events), [
 				'child',
 			]);
 			assert.deepStrictEqual(values(read(T, { from }).events), ['one', 'two', 'child', 'grandchild']);
@@ -478,13 +493,33 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 			assert.deepStrictEqual(values(events), ['a']);
 		});
 
-		it('keeps a record id’s sibling with a longer name out of its children', async () => {
+		it('scopes a read to what live delivery routes to the same subscription', async () => {
 			const T = tableInOwnDatabase();
+			const scopes = [
+				{ id: 'a', isCollection: true },
+				{ id: 'a/', isCollection: true },
+				{ id: 'a/', isCollection: true, onlyChildren: true },
+				{ id: ['a', null], isCollection: true },
+				{ id: 'a' },
+			];
+			const live = [];
+			for (const scope of scopes) {
+				const listener = collector();
+				live.push({ scope, listener, subscription: await T.subscribe({ ...scope, omitCurrent: true, listener }) });
+			}
+			// one broadcast pass delivers each write to every subscription, so the whole table's seeing the last is enough
+			const everything = collector();
+			const all = await T.subscribe({ omitCurrent: true, listener: everything });
 			const from = T.getLogHeads();
-			await T.put('a', { value: 'a' });
-			await T.put(['a', 'child'], { value: 'child' });
-			await T.put('ab', { value: 'ab' });
-			assert.deepStrictEqual(values(read(T, { from, id: 'a', isCollection: true }).events), ['a', 'child']);
+			for (const id of ['a', 'a/child', 'ab', 'a/child/deeper', 'last']) await T.put(id, { value: id });
+			await T.put(['a', 'last'], { value: 'a/last' });
+			await waitFor(() => everything.values().includes('a/last'));
+			all.end();
+			for (const { scope, listener, subscription } of live) {
+				subscription.end();
+				assert.deepStrictEqual(values(read(T, { from, ...scope }).events), listener.values(), JSON.stringify(scope));
+			}
+			assert.deepStrictEqual(live[1].listener.values(), ['a/child', 'a/child/deeper', 'a/last']);
 		});
 
 		it('refuses a through before from, and returns its own copy of where it ended', async () => {
@@ -551,6 +586,24 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 			}
 		});
 
+		it('is refused on a table without auditing, whose writes leave no log entry', () => {
+			const T = table({
+				table: `Unaudited${++sequence}`,
+				database: `log_positions_api_unaudited_${sequence}`,
+				audit: false,
+				attributes: [{ name: 'id', isPrimaryKey: true }],
+			});
+			assert.throws(() => T.getLogHeads(), { statusCode: 400, message: /auditing/ });
+			assert.throws(() => T.readLogEvents({ from: { node: 'a', generation: 'g', positions: new Map() } }), {
+				statusCode: 400,
+			});
+		});
+
+		it('is refused without a request', () => {
+			const T = tableInOwnDatabase();
+			assert.throws(() => T.readLogEvents(), { statusCode: 400 });
+		});
+
 		it('reads nothing for an empty from', () => {
 			const T = tableInOwnDatabase();
 			const { events, through } = read(T, { from: { ...T.getLogHeads(), positions: new Map() } });
@@ -578,7 +631,7 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 					);
 					assert.deepStrictEqual(reads, [], 'nothing was read');
 				};
-				return { T, heads, unusable, restore: () => (T.auditStore.getRange = getRange) };
+				return { T, heads, through, unusable, restore: () => (T.auditStore.getRange = getRange) };
 			}
 
 			it('whose transaction fails its fingerprint check', async () => {
@@ -624,6 +677,29 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 				T.auditStore.nodeLogs[index] = standIn;
 				try {
 					unusable(heads, { local: 'purged' });
+					unusable({ ...heads, positions: new Map([['local', [0, 0, 0]]]) }, { local: 'purged' });
+				} finally {
+					T.auditStore.logByName.set('local', log);
+					T.auditStore.nodeLogs[index] = log;
+					restore();
+				}
+			});
+
+			it('in a file retention removed, even while a reader still maps it, or once no file is left', async () => {
+				const { T, heads, unusable, restore } = await written();
+				const log = localLog(T);
+				const index = T.auditStore.nodeLogs.indexOf(log);
+				let stats = { oldestSequenceNumber: heads.positions.get('local')[0] + 1 };
+				const standIn = {
+					name: log.name,
+					getStats: () => ({ ...log.getStats(), ...stats }),
+					query: (options) => log.query(options),
+				};
+				T.auditStore.logByName.set('local', standIn);
+				T.auditStore.nodeLogs[index] = standIn;
+				try {
+					unusable(heads, { local: 'purged' });
+					stats = { oldestSequenceNumber: 0, currentSequenceNumber: 4 };
 					unusable({ ...heads, positions: new Map([['local', [0, 0, 0]]]) }, { local: 'purged' });
 				} finally {
 					T.auditStore.logByName.set('local', log);

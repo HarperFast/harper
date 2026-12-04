@@ -2500,11 +2500,10 @@ function subscriptionEventFilter(
 	};
 }
 
-/** Whether `context` already reads from a snapshot of the database at `path` (opened by an earlier read). */
 function holdsReadSnapshotOf(context: any, path: string): boolean {
 	for (let transaction = context?.transaction; transaction; transaction = transaction.next) {
-		if (transaction.db?.path === path)
-			return Boolean(transaction.transaction && !transaction.transaction.snapshotDisabled);
+		if (transaction.db?.path === path && transaction.transaction && !transaction.transaction.snapshotDisabled)
+			return true;
 	}
 	return false;
 }
@@ -11939,7 +11938,7 @@ export function makeTable(options): TableResourceClass {
 		 * snapshot can be older than the heads. RocksDB only.
 		 */
 		static getLogHeads(): LogVector {
-			if (!isRocksDB) throw new ClientError(NOT_ROCKSDB);
+			assertLogPositionsReadable();
 			if (holdsReadSnapshotOf(contextStorage.getStore(), primaryStore.path))
 				throw new ClientError(
 					`getLogHeads() must be called before this context reads database ${databaseName}: its read snapshot can be older than the heads`,
@@ -11962,8 +11961,8 @@ export function makeTable(options): TableResourceClass {
 			isCollection?: boolean;
 			onlyChildren?: boolean;
 		}): Iterable<LogEvent> & { through: LogVector } {
-			if (!isRocksDB) throw new ClientError(NOT_ROCKSDB);
-			const { plans, through } = planLogRead(auditStore, request.from, request.through);
+			assertLogPositionsReadable();
+			const { plans, through } = planLogRead(auditStore, request?.from, request?.through);
 			const thisId = request.id ?? null;
 			const inScope = replayScope(thisId, request.isCollection ?? thisId == null, request.onlyChildren);
 			const state = { getFullRecord: true, includeSuperseded: false } as SubscriberState;
@@ -12001,9 +12000,13 @@ export function makeTable(options): TableResourceClass {
 								: eventFromAudit(state, id, auditRecord, auditRecord.txnLogKey, undefined, true);
 							if (!event) continue;
 							const place = range.lastPlaceBefore();
+							if (!place) throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
 							event.logName = logName;
 							event.logPosition = [place.sequence, place.offset, auditRecord.txnLogKey];
 							yield event;
+							// the caller can come back after the database closed, and the range has read ahead on its handle
+							if (auditStore.rootStore.status !== 'open')
+								throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
 						}
 						const refusal = unreadableLogRefusal(range);
 						if (refusal) throw refusal;
@@ -14111,14 +14114,17 @@ export function makeTable(options): TableResourceClass {
 			if (state.keepsCursors) {
 				event[LOG_NAME] = dispatchingLog();
 				event[LOG_BEFORE] = dispatchingPositionBefore();
-				// a transaction delimiter is no log entry
-				if (state.logPositions && auditRecord.txnLogKey !== undefined) {
-					const place = dispatchingPlaceBefore();
-					// an event that follows one it never got would tell its consumer nothing was missed between them
-					if (!place || missedSinceRegistered(state.subscription))
-						throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
-					(event as any).logName = event[LOG_NAME];
-					(event as any).logPosition = [place.sequence, place.offset, auditRecord.txnLogKey];
+				if (state.logPositions) {
+					// an event, or a transaction's end, that follows one it never got would tell its consumer nothing was
+					// missed between them
+					if (missedSinceRegistered(state.subscription)) throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
+					// a transaction delimiter is no log entry
+					if (auditRecord.txnLogKey !== undefined) {
+						const place = dispatchingPlaceBefore();
+						if (!place) throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
+						(event as any).logName = event[LOG_NAME];
+						(event as any).logPosition = [place.sequence, place.offset, auditRecord.txnLogKey];
+					}
 				}
 			}
 		}
@@ -14156,19 +14162,26 @@ export function makeTable(options): TableResourceClass {
 		auditRecord[SHARED_LIVE_EVENTS] = { store: primaryStore, id, localTime, variant, event, next: first };
 		return event;
 	}
+	/** An unaudited table's writes leave nothing in the transaction log, so a position read could not see them. */
+	function assertLogPositionsReadable() {
+		if (!isRocksDB) throw new ClientError(NOT_ROCKSDB);
+		if (!audit) throw new ClientError(`Transaction log positions require auditing on table ${tableName}`);
+	}
 	/** Whether a replayed entry's id is in the subscription's scope, as live routing decides it. */
 	function replayScope(thisId: Id, isCollection: boolean, onlyChildren: boolean | undefined): (id: Id) => boolean {
-		const targetKey = isCollection ? undefined : keyArrayToString(thisId);
-		const prefix = thisId == null ? '' : String(keyArrayToString(thisId)).replace(/\/$/, '') + '/';
+		const subscribedKey = keyArrayToString(thisId);
+		// the key hierarchy the broadcast walks for a record (`notifyFromTransactionData`), and the depths it delivers at
 		return (id: Id): boolean => {
-			if (!isCollection) return keyArrayToString(id) === targetKey;
-			const path = String(keyArrayToString(id));
-			// live routing walks an id's path segments, so `ab` is no descendant of `a`
-			if (prefix && path !== prefix.slice(0, -1) && !path.startsWith(prefix)) return false;
-			if (!onlyChildren) return true;
-			// a direct child, as live routing's ancestor depth decides it
-			const rest = (path.startsWith(prefix) ? path.slice(prefix.length) : path).replace(/\/$/, '');
-			return !rest.includes('/');
+			let key = keyArrayToString(id);
+			let ancestorLevel = 0;
+			for (;;) {
+				if (key === subscribedKey) return ancestorLevel === 0 || (isCollection && !(onlyChildren && ancestorLevel > 1));
+				if (key == null) return false;
+				const lastSlash = key.lastIndexOf?.('/', key.length - 2);
+				if (lastSlash !== key.length - 1) ancestorLevel++;
+				const parentKey = lastSlash > -1 ? key.slice(0, lastSlash + 1) : null;
+				key = parentKey === key ? null : parentKey;
+			}
 		};
 	}
 	function eventFromAudit(
