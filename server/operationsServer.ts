@@ -37,7 +37,7 @@ import {
 import { registerFastifyInstance } from './http.ts';
 import { registerContentHandlers } from './serverHelpers/contentTypes.ts';
 import { getConfigObj } from '../config/configUtils.ts';
-import { registerMcpProfile } from '../components/mcp/index.ts';
+import { operationsOriginGuardMiddleware, registerMcpProfile } from '../components/mcp/index.ts';
 import type { OperationFunctionName } from './serverHelpers/serverUtilities.ts';
 type ParsedSqlObject = any;
 import { generateJsonApi } from '../resources/openApi.ts';
@@ -96,12 +96,17 @@ async function operationsServer(options: ServerOptions & { resources?: Resources
 			// tags each responder entry with `options.port || port`, so passing both ports in one
 			// call would mis-tag the secure entry with the plain port and leave the secure
 			// listener's chain without authentication.
+			// The MCP Origin guard goes first: this middleware answers a refused credential with 401 before Fastify runs.
 			if (typeof globalThis.Bun === 'undefined') {
-				if (options.port) serverRegistration.http(authentication, { port: options.port, name: 'authentication' });
-				if (options.securePort)
-					serverRegistration.http(authentication, { securePort: options.securePort, name: 'authentication' });
-				if (!options.port && !options.securePort)
-					serverRegistration.http(authentication, { port: 'all', name: 'authentication' });
+				const mcpOriginGuard = operationsOriginGuardMiddleware(getConfigObj() ?? {});
+				const registerAuthentication = (port: { port?: unknown; securePort?: unknown }) => {
+					if (mcpOriginGuard)
+						serverRegistration.http(mcpOriginGuard, { ...port, name: 'mcp-origin', before: 'authentication' });
+					serverRegistration.http(authentication, { ...port, name: 'authentication' });
+				};
+				if (options.port) registerAuthentication({ port: options.port });
+				if (options.securePort) registerAuthentication({ securePort: options.securePort });
+				if (!options.port && !options.securePort) registerAuthentication({ port: 'all' });
 			}
 			// On Bun, register the Fastify instance so requests can be delegated via inject()
 			if (typeof globalThis.Bun !== 'undefined') {

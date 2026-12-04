@@ -63,7 +63,7 @@ describe('mcp/serverCard (#4347)', () => {
 				{
 					type: 'streamable-http',
 					url: 'https://fabric.harper.fast/mcp',
-					supportedProtocolVersions: ['2025-06-18', '2025-03-26'],
+					supportedProtocolVersions: ['2025-11-25', '2025-06-18', '2025-03-26'],
 				},
 			],
 		});
