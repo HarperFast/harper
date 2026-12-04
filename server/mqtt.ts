@@ -491,9 +491,13 @@ async function prepareShutdownWills(
 		for (const connection of liveConnections) {
 			if (connection.closing) continue;
 <<<<<<< HEAD
+<<<<<<< HEAD
 >>>>>>> 9e30bb675 (Let a shutdown publish the will of an MQTT connection that is already closing)
 =======
 			// as after any DISCONNECT, a packet still being handled sends no reply
+=======
+			// its DISCONNECT is its last packet too
+>>>>>>> e970b3376 (Send no delivery after the MQTT shutdown DISCONNECT)
 			connection.closing = true;
 >>>>>>> c369d0f6f (Send no reply after the MQTT shutdown DISCONNECT)
 			try {
@@ -842,9 +846,9 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	};
 	const listener = (topic, message, messageId, subscription, version, dup) => {
 		try {
-			if (disconnected || aborted) {
-				// a delivery already past the subscription when the client left or a failed delivery aborted
-				// the connection; onClose ends the session
+			if (disconnected || aborted || connection.closing) {
+				// a delivery already past the subscription when the client left, a failed delivery aborted the
+				// connection, or a shutdown sent its DISCONNECT; onClose ends the session
 				mqttLog.debug?.(
 					`Session ${session?.sessionId} ${aborted ? 'aborted' : 'disconnected'} while trying to send message to ${topic}`
 				);
@@ -858,7 +862,9 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 			if (typeof (encoded as any)?.then === 'function') {
 				const serialized: any = resolveSharedPayload(encoding, message, request, version).then(
 					(payload) =>
-						disconnected || aborted ? false : deliver(topic, payload, encoding, messageId, subscription, dup),
+						disconnected || aborted || connection.closing
+							? false
+							: deliver(topic, payload, encoding, messageId, subscription, dup),
 					failDelivery
 				);
 				serialized[SERIALIZING] = true;
