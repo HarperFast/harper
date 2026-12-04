@@ -56,6 +56,8 @@ export interface StarterWorkflowOptions {
 	shared?: boolean;
 	/** Deploy what the starter build workflow uploads, rather than have the cluster fetch the PR's commit. */
 	build?: boolean;
+	/** The deploy-action reference, for rendering a starter an earlier release wrote. */
+	action?: string;
 }
 
 /**
@@ -64,6 +66,8 @@ export interface StarterWorkflowOptions {
  * PR's head: check that again before moving the pin.
  */
 const DEPLOY_ACTION = 'HarperFast/deploy-action@d4abfe2dc005ddc3a2466695daac2836dbb8836b # v1.1.0';
+/** What earlier releases pinned in the starters they wrote, which setup still takes as its own when one is kept. */
+const EARLIER_DEPLOY_ACTIONS = ['HarperFast/deploy-action@a4a8af4e47add946657310b546f9e483d44b5cc5 # v1.0.1'];
 
 export const PREVIEW_BUILD_WORKFLOW = 'preview-build.yaml';
 const PREVIEW_ARTIFACT = 'preview-app';
@@ -84,6 +88,7 @@ export function starterPreviewWorkflow({
 	credential,
 	shared,
 	build,
+	action = DEPLOY_ACTION,
 }: StarterWorkflowOptions): string {
 	const job = (name: string, condition: string, jobEnvironment: string, step: string, extra: string[]) => [
 		`  ${name}:`,
@@ -97,7 +102,7 @@ export function starterPreviewWorkflow({
 		...extra,
 		'    steps:',
 		`      - name: ${step}`,
-		`        uses: ${DEPLOY_ACTION}`,
+		`        uses: ${action}`,
 		'        with:',
 		`          target: \${{ vars.${PREVIEW_TARGET_VARIABLE} }}`,
 		`          app: ${JSON.stringify(app)}`,
@@ -405,12 +410,17 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 			default: true,
 		});
 	}
-	const [referenceStarter, credentialStarter] = [false, true].map((withCredential) =>
-		starterPreviewWorkflow({ ...starterOptions, credential: withCredential })
+	const [referenceStarters, credentialStarters] = [false, true].map((withCredential) =>
+		[DEPLOY_ACTION, ...EARLIER_DEPLOY_ACTIONS].map((action) =>
+			starterPreviewWorkflow({ ...starterOptions, credential: withCredential, action })
+		)
 	);
+	const [referenceStarter] = referenceStarters;
+	const [credentialStarter] = credentialStarters;
+	const isOneOf = (content: string, starters: string[]) =>
+		starters.some((candidate) => normalized(candidate) === normalized(content));
 	if (prebuiltNext && args.build === undefined && checkout?.content !== undefined) {
-		const kept = normalized(checkout.content);
-		if (kept === normalized(referenceStarter) || kept === normalized(credentialStarter)) {
+		if (isOneOf(checkout.content, [...referenceStarters, ...credentialStarters])) {
 			notes.push(
 				`The application config serves a prebuilt Next.js app, and ${workflow} deploys the PR's commit by reference, which has ` +
 					`no build. To deploy a build, remove ${workflow} and run setup again with write_workflow=true build=true.`
@@ -424,7 +434,7 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 		repository.private === true &&
 		args.credential !== false &&
 		inEffect !== undefined &&
-		normalized(inEffect) === normalized(referenceStarter)
+		isOneOf(inEffect, referenceStarters)
 			? `${repository.fullName} is private, and ${workflow} has the cluster fetch each PR's commit with no credential, ` +
 				`which it cannot do. Remove ${workflow} and run setup again with write_workflow=true and credential=true, or ` +
 				'build=true for a starter that deploys a build.'
@@ -438,7 +448,7 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 		repository,
 		workflow,
 		checkoutWorkflow: starter ?? checkout?.content,
-		starterWorkflows: [referenceStarter, credentialStarter, buildStarter],
+		starterWorkflows: [...referenceStarters, ...credentialStarters, buildStarter],
 		consent: args.actions_policy,
 		interactive,
 	});

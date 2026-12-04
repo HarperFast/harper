@@ -653,6 +653,12 @@ describe('harper preview setup (harper#3609)', () => {
 			Object.defineProperty(process.stdin, 'isTTY', { value, configurable: true, writable: true });
 		const dispatchWorkflow = () =>
 			starterPreviewWorkflow({ app: 'shop', branch: 'main' }).replace('\non:\n', '\non:\n  workflow_dispatch:\n');
+		// What v5.4.3 through v5.4.x wrote: today's starter with deploy-action v1.0.1 pinned.
+		const earlierStarter = (options = {}) =>
+			starterPreviewWorkflow({ app: 'shop', branch: 'main', ...options }).replace(
+				/HarperFast\/deploy-action@[0-9a-f]{40} # v[\d.]+/g,
+				'HarperFast/deploy-action@a4a8af4e47add946657310b546f9e483d44b5cc5 # v1.0.1'
+			);
 		const writeCheckoutWorkflow = async (content) => {
 			await fs.mkdir(path.dirname(path.join(directory, WORKFLOW)), { recursive: true });
 			await fs.writeFile(path.join(directory, WORKFLOW), content);
@@ -726,6 +732,18 @@ describe('harper preview setup (harper#3609)', () => {
 			assert.ok(await wasPosted());
 		});
 
+		it('still takes a starter an earlier release wrote, pinned to an earlier deploy-action, as its own', async () => {
+			for (const credential of [false, true]) {
+				await fs.rm(file('posted.json'), { force: true });
+				await writeCheckoutWorkflow(earlierStarter({ credential }));
+				await fakeGh({ contents: earlierStarter({ credential }) });
+				await setup({ write_workflow: undefined, actions_policy: true });
+				assert.ok(await wasPosted(), printed());
+				assert.doesNotMatch(printed(), /only for the starter workflow it writes/);
+				assert.match(printed(), /✓ acme\/shop can deploy previews of shop to /);
+			}
+		});
+
 		it('creates none for a workflow other than its starter, and prints only the steps', async () => {
 			await writeCheckoutWorkflow(dispatchWorkflow());
 			await fakeGh({ contents: dispatchWorkflow() });
@@ -794,6 +812,18 @@ describe('harper preview setup (harper#3609)', () => {
 				text
 			);
 			assert.doesNotMatch(text, /can deploy previews|Commit \.github|until a credential is set up/);
+		});
+
+		it('ends with the credential reminder for a private repository that kept a starter an earlier release wrote', async () => {
+			await writeCheckoutWorkflow(earlierStarter());
+			await fakeGh({ repositoryAnswer: { ...publicRepository(), private: true, visibility: 'private' } });
+			await setup({ write_workflow: undefined });
+			const text = printed();
+			assert.match(
+				text.split('\n').at(-1),
+				/acme\/shop is private, and \.github\/workflows\/preview\.yaml has the cluster fetch/
+			);
+			assert.doesNotMatch(text, /can deploy previews/);
 		});
 
 		it('ends with the credential reminder when the credential prompt is declined', async () => {
