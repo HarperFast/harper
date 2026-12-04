@@ -7,8 +7,10 @@ const {
 	getDatabases,
 	resetDatabases,
 	setIndexingCheckpointPeriod,
+	table,
 } = require('#src/resources/databases');
 const { loadGQLSchema } = require('#src/resources/graphql');
+const { transaction } = require('#src/resources/transaction');
 const manageThreads = require('#src/server/threads/manageThreads');
 const { setMainIsWorker } = manageThreads;
 const {
@@ -242,6 +244,94 @@ describe('an index build under concurrent writes', function () {
 		assert.deepStrictEqual(rawIndexEntries(Lossy, 'a'), expectedIndexEntries(Lossy, 'a'));
 		assert.deepStrictEqual(rawIndexKeysFor(Lossy, 'a', '\u0080').sort(), ['binary-key', 'string-key']);
 		assert.deepStrictEqual(await idsWhere(Lossy, 'a', 'string-key'), ['\u0080']);
+	});
+
+	// an id attribute with no type takes a one-element numeric array, and a binary element
+	const declareUntyped = (name, indexed) =>
+		table({
+			table: name,
+			database: DATABASE,
+			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'a', indexed }, { name: 'tags' }, { name: 'n' }],
+		});
+
+	// A one-element numeric array id is stored as an array and decodes to its element, so the decoded key of
+	// every row here finds no row. The id each record carries is what the next chunk seeks from.
+	it('indexes a table of one-element array ids in bounded chunks', async () => {
+		const COUNT = 250;
+		let Wrapped = declareUntyped('WrappedKey', false);
+		for (let i = 0; i < COUNT; i++) await Wrapped.put({ id: [i], a: valueOf(i), tags: tagsOf(i), n: 0 });
+		const [first] = Wrapped.primaryStore.getRange({ start: true, versions: true });
+		assert.strictEqual(Wrapped.primaryStore.getEntry(first.key), undefined, 'premise: the decoded key finds no row');
+
+		resetDatabases();
+		Wrapped = declareUntyped('WrappedKey', true);
+		assert.ok(Wrapped.indexingOperation, 'declaring the index starts a backfill');
+		const store = Wrapped.primaryStore;
+		const original = store.getRange;
+		const chunkSizes = [];
+		store.getRange = function (options) {
+			const inner = original.call(this, options);
+			let rows = 0;
+			chunkSizes.push(() => rows);
+			return {
+				[Symbol.iterator]() {
+					const iterator = inner[Symbol.iterator]();
+					return {
+						next: () => {
+							const result = iterator.next();
+							if (!result.done) rows++;
+							return result;
+						},
+						return: () => iterator.return?.(),
+					};
+				},
+			};
+		};
+		try {
+			await Wrapped.indexingOperation;
+		} finally {
+			store.getRange = original;
+		}
+		const sizes = chunkSizes.map((size) => size());
+		assert.ok(Math.max(...sizes) <= 100, `no chunk reads past its bound: ${sizes}`);
+		assert.ok(
+			sizes.reduce((a, b) => a + b) >= COUNT && sizes.reduce((a, b) => a + b) <= COUNT + 2,
+			`every row is read once: ${sizes}`
+		);
+		assert.deepStrictEqual(rawIndexEntries(Wrapped, 'a'), expectedIndexEntries(Wrapped, 'a'));
+	});
+
+	// Two ids that decode alike and share a version, written in one transaction: the binary element decodes to
+	// the string. Seeking from the decoded key of the first would pass over the second.
+	it('indexes both of two rows whose ids decode to the same key', async () => {
+		let Alias = declareUntyped('AliasKey', false);
+		await transaction(async () => {
+			await Alias.put({ id: ['t', Buffer.from([0x80, 0])], a: 'binary-element', tags: [], n: 0 });
+			await Alias.put({ id: ['t', '\u0080'], a: 'string-element', tags: [], n: 0 });
+		});
+		await Alias.put({ id: ['u', 'last'], a: 'after', tags: [], n: 0 });
+		const scanned = () => Array.from(Alias.primaryStore.getRange({}), ({ key }) => key);
+		const firstAlias = () => scanned().findIndex((key) => Array.isArray(key) && key[0] === 't');
+		for (let i = 0; firstAlias() < 99; i++)
+			await Alias.put({ id: ['a', rowId(i)], a: valueOf(i), tags: tagsOf(i), n: 0 });
+		assert.deepStrictEqual(
+			scanned().slice(99, 101),
+			[
+				['t', '\u0080'],
+				['t', '\u0080'],
+			],
+			'premise: the last row of the first chunk and the row after it decode alike'
+		);
+		const versions = Array.from(Alias.primaryStore.getRange({ versions: true }), ({ version }) => version);
+		assert.strictEqual(versions.at(-3), versions.at(-2), 'premise: they share a version');
+
+		resetDatabases();
+		Alias = declareUntyped('AliasKey', true);
+		assert.ok(Alias.indexingOperation, 'declaring the index starts a backfill');
+		await Alias.indexingOperation;
+		assert.deepStrictEqual(rawIndexEntries(Alias, 'a'), expectedIndexEntries(Alias, 'a'));
+		const values = rawIndexEntries(Alias, 'a').map(([value]) => value);
+		assert.ok(values.includes('binary-element') && values.includes('string-element'), 'both rows are indexed');
 	});
 
 	it('the built indexes are intact after a restart', async () => {
