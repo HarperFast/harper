@@ -1039,19 +1039,27 @@ describe('bounded history readers', function () {
 		let written;
 		let writeError;
 		let readWrite = false;
-		let events;
+		let replaying = 0;
 		T.primaryStore.getEntry = function (...args) {
 			if (++calls === 100) {
 				written = T.patch('a', { name: 'during' });
 				written.catch((error) => (writeError = error));
 			}
 			const entry = getEntry.apply(this, args);
-			if (calls > 100 && !(events?.length > 1000) && entry?.value?.name === 'during') readWrite = true;
+			if (replaying && calls > 100 && entry?.value?.name === 'during') readWrite = true;
 			return entry;
 		};
+		const read = ReplayReader.prototype.read;
+		ReplayReader.prototype.read = function (...args) {
+			replaying++;
+			try {
+				return read.apply(this, args);
+			} finally {
+				replaying--;
+			}
+		};
 		try {
-			let subscription;
-			({ subscription, events } = await replay(T, { id: 'a', startTime }));
+			const { subscription, events } = await replay(T, { id: 'a', startTime });
 			try {
 				const delivered = (count) =>
 					waitFor(() => writeError || events.length >= count, {
@@ -1062,7 +1070,7 @@ describe('bounded history readers', function () {
 				await written;
 				await T.patch('a', { n: 1001 });
 				await delivered(1003);
-				// RocksDB reads a pending write; an LMDB commit lands a few replay yields later
+				// RocksDB reads a pending write; an LMDB commit is not certain to land before the replay's last read
 				if (!lmdb) assert(readWrite, 'the replay delivered its history before reading the write it raced');
 				assert.strictEqual(events.length, 1003);
 				assert.deepStrictEqual(replayed(events.slice(0, 1001)), expected);
@@ -1073,6 +1081,7 @@ describe('bounded history readers', function () {
 			}
 		} finally {
 			T.primaryStore.getEntry = getEntry;
+			ReplayReader.prototype.read = read;
 		}
 	});
 
