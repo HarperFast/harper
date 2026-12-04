@@ -382,7 +382,8 @@ function refuseConnection(connection: MqttConnection, reason: MqttReason) {
 	recordRefusal(reason, 'connect');
 }
 function recordConnectionEnd(connection: MqttConnection, cause: MqttReason) {
-	if (connection.session === undefined || connection.disconnectRecorded) return;
+	// a CONNECT that completes sets `session` even on a connection already refused, which was not accepted
+	if (connection.session === undefined || connection.refused || connection.disconnectRecorded) return;
 	connection.disconnectRecorded = true;
 	recordDisconnect(cause);
 }
