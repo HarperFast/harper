@@ -2458,6 +2458,19 @@ export function scheduleNotKeptCleanupForTest(scheduler?: (cleanup: () => unknow
 	scheduleNotKeptCleanup = scheduler ?? scheduleNotKeptCleanupDefault;
 }
 
+/**
+ * A live identity-tie delivery whose stream a repair_blob_data fetch already bound to a fresh file must not
+ * adopt that file, or its stored record stays on the damaged one while the cursor moves past it.
+ */
+export function liveRepairBlockedBySweep(
+	sweepDelivery: boolean | undefined,
+	repairTarget: unknown,
+	streamBlob: object | undefined,
+	sweepMinted: WeakSet<object> | undefined
+): boolean {
+	return !sweepDelivery && !!repairTarget && !!streamBlob && !!sweepMinted?.has(streamBlob);
+}
+
 export function sweepRepairTargets(
 	answer: { version?: number; originNode?: string },
 	repair: { repairTargets?: any[]; repairVersion?: number; repairOrigin?: string }
@@ -13397,7 +13410,16 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		let finished: Promise<void> | undefined;
 		let repairingInPlace = false;
 		let sweepMinted = false;
-		if (repairTarget && !stream.blob) {
+		const blockedBySweep = liveRepairBlockedBySweep(sweepDelivery, repairTarget, stream.blob, sweepMintedBlobs);
+		if (blockedBySweep) {
+			// Hold the cursor without touching the sweep's stream; the re-delivery repairs the stored file.
+			repairDeclines['repair-stream-taken'] = (repairDeclines['repair-stream-taken'] ?? 0) + 1;
+			localBlob = repairTarget;
+			inPlaceRepairedBlobs.add(repairTarget);
+			finished = Promise.reject(
+				new Error(`Blob repair deferred for damaged file ${getFileId(repairTarget)} (stream taken by a sweep)`)
+			);
+		} else if (repairTarget && !stream.blob) {
 			const sizesMatch =
 				repairTarget.size === undefined || remoteBlob.size === undefined || repairTarget.size === remoteBlob.size;
 			if (sizesMatch) {
@@ -13460,7 +13482,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				tableSubscriptionToReplicator.auditStore?.rootStore
 			);
 		}
-		stream.blob = localBlob; // record the blob so we can reuse it if another request uses the same blob
+		if (!blockedBySweep) stream.blob = localBlob; // record the blob so we can reuse it if another request uses the same blob
 		if (sweepMinted) (sweepMintedBlobs ??= new WeakSet()).add(localBlob);
 		if (finished && !stream.writableEnded && !stream.destroyed) {
 			// The close handler may have swept blobsInFlight before this already-queued record handler

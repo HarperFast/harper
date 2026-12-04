@@ -2,7 +2,7 @@ import assert from 'node:assert';
 import { EventEmitter } from 'node:events';
 import { Worker } from 'node:worker_threads';
 import { repairBlobsWhereConnected, repairOnWorker, startBlobRepair } from '#src/pro/replication/blobRepair';
-import { sweepRepairTargets } from '#src/pro/replication/replicationConnection';
+import { liveRepairBlockedBySweep, sweepRepairTargets } from '#src/pro/replication/replicationConnection';
 
 describe('repairBlobsWhereConnected (harper-pro#684)', () => {
 	const twoWorkers = [{ threadId: 1 }, { threadId: 2 }];
@@ -224,5 +224,27 @@ describe('sweepRepairTargets (harper-pro#684)', () => {
 			sweepRepairTargets({ version: 5, originNode: 'a' }, { repairVersion: 5, repairOrigin: 'a' }),
 			undefined
 		);
+	});
+});
+
+describe('liveRepairBlockedBySweep (harper#4831)', () => {
+	const target = { stored: true };
+	const fresh = { fresh: true };
+	const minted = new WeakSet([fresh]);
+
+	it('blocks a live repair from adopting a fresh file a sweep saved on its stream', () => {
+		assert.equal(liveRepairBlockedBySweep(false, target, fresh, minted), true);
+	});
+
+	it('lets every other delivery through', () => {
+		assert.equal(liveRepairBlockedBySweep(true, target, fresh, minted), false, 'the sweep itself');
+		assert.equal(liveRepairBlockedBySweep(false, undefined, fresh, minted), false, 'no stored file to repair');
+		assert.equal(liveRepairBlockedBySweep(false, target, undefined, minted), false, 'no file on the stream yet');
+		assert.equal(
+			liveRepairBlockedBySweep(false, target, { live: true }, minted),
+			false,
+			'a file a live delivery saved'
+		);
+		assert.equal(liveRepairBlockedBySweep(false, target, fresh, undefined), false, 'a link that never swept');
 	});
 });
