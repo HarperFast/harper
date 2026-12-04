@@ -313,6 +313,7 @@ describe('WAF matcher — actions, scoring, priority', () => {
 			{ ...BASE, id: 'body-phase', phase: 'requestBody', match: { path: { prefix: '/p/' } } },
 		]);
 		expect(matcher.isEmpty).to.equal(true);
+		expect(matcher.unsupportedRules.has('body-phase')).to.equal(true);
 		expect(matcher.evaluate(makeRequest({ path: '/p/a' }))).to.equal(null);
 	});
 	it('skips invalid rules (bad regex) and reports them', () => {

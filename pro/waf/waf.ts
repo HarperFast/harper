@@ -202,16 +202,14 @@ const requestInfo: WafRequestInfo & {
 	},
 };
 
-// A request value that could end a log line or pose as further fields of it: whitespace (the
-// fields' separator), C0, DEL, C1, and the quote and backslash the quoted form uses.
+// whitespace separates a log line's fields; the quote and backslash are the quoted form's own syntax
 // eslint-disable-next-line no-control-regex -- deliberate: these are the characters to escape
 const LOG_UNSAFE = /["\\\s\x00-\x1f\x7f-\x9f]/;
 const LEFT_RAW_BY_JSON = /[\x7f-\x9f\u2028\u2029]/g;
 
 /**
- * Renders a request-derived value for a log line: as itself when it is safe, else JSON-quoted with
- * the characters JSON.stringify leaves raw also escaped. A plain value never contains a quote, so
- * the two forms cannot be confused (CWE-117).
+ * A request value as one log field (CWE-117): JSON-quoted when it could end the line or pose as
+ * further fields. A plain value never contains a quote, so the two forms cannot be confused.
  */
 export function logValue(value: unknown): string {
 	const text = String(value);
@@ -223,7 +221,7 @@ export function logValue(value: unknown): string {
 }
 
 function describeRequest(request: any): string {
-	return `${logValue(request.method)} ${logValue(requestInfo.path)} from ${logValue(request.ip)}`;
+	return `${logValue(requestInfo.method)} ${logValue(requestInfo.path)} from ${logValue(request.ip)}`;
 }
 
 /**

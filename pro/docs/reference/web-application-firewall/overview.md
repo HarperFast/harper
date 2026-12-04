@@ -80,7 +80,7 @@ Regexes use RE2 to guarantee linear-time evaluation. Backreferences and lookarou
 | `log`   | Allows the request and writes a rate-limited WAF match entry to the Harper log.                                            |
 | `score` | Adds the rule's `score` to the request total. Harper blocks with `403` when the total reaches `scoreThreshold`.            |
 
-The schema also reserves `challenge`, `serve`, and `drop` actions for future versions. `add_waf_rule` and `alter_waf_rule` refuse a rule that uses one of them. See [Reserved features](#reserved-features).
+The schema also reserves `challenge`, `serve`, and `drop` actions for future versions. `add_waf_rule` refuses a rule that uses one of them, and `alter_waf_rule` refuses a patch that adds one. See [Reserved features](#reserved-features).
 
 ### Match log entries
 
@@ -134,7 +134,7 @@ The rule schema reserves several fields for future versions:
 - `challenge`, `serve`, and `drop` actions
 - the `requestBody` phase
 
-`add_waf_rule` and `alter_waf_rule` refuse a rule that uses any of these, with a `400` error that names the feature. <VersionBadge type="changed" version="v5.5.0" /> In earlier versions such a rule was stored and then deferred in full.
+`add_waf_rule` refuses a rule that uses any of these, and `alter_waf_rule` refuses a patch that adds one, with a `400` error that names the feature. A rule stored by an earlier version keeps the ones it has until they are patched to `null`, and `list_waf_rules` reports them in `deferred`. <VersionBadge type="changed" version="v5.5.0" /> In earlier versions such a rule was stored and then deferred in full.
 
 The `scope` and `provenance` fields are metadata only. They are stored and validated but do not affect matching. In particular, `scope` does not restrict a rule; use `activation` for node-level rollout.
 

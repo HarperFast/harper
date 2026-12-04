@@ -202,51 +202,52 @@ function removeDotSegments(path: string): string {
 }
 
 /**
- * The rule-authoring contract for encoded input: request paths, query names and query values, and
- * the path and query literals rules compare them with, are percent-decoded up to this many times,
- * so a value double-encoded to evade a rule (`%2527` for `'`) reaches the rule in its decoded form
- * on every surface. Regex patterns are written against the decoded form. Header values are not
- * decoded.
+ * The rule-authoring contract for encoded input: request paths, query names and values, and the
+ * path and query literals compared with them are percent-decoded up to this many times. Regex
+ * values are written against the decoded form. Header values are not decoded.
  */
-export const MAX_DECODE_PASSES = 2;
+const MAX_DECODE_PASSES = 2;
 
-function hexDigitValue(byte: number): number {
-	if (byte >= 0x30 && byte <= 0x39) return byte - 0x30;
-	const lower = byte | 0x20;
+function hexDigitValue(code: number): number {
+	if (code >= 0x30 && code <= 0x39) return code - 0x30;
+	const lower = code | 0x20;
 	if (lower >= 0x61 && lower <= 0x66) return lower - 0x57;
 	return -1;
 }
 
+function hasValidEscape(value: string): boolean {
+	for (let i = value.indexOf('%'); i !== -1 && i + 2 < value.length; i = value.indexOf('%', i + 1)) {
+		if (hexDigitValue(value.charCodeAt(i + 1)) !== -1 && hexDigitValue(value.charCodeAt(i + 2)) !== -1) return true;
+	}
+	return false;
+}
+
 /**
- * One WHATWG percent-decode: each `%HH` becomes a byte and the bytes are read as UTF-8 (invalid
- * sequences become U+FFFD), while a `%` not followed by two hex digits stays literal. Unlike
- * decodeURIComponent, one malformed escape never leaves the rest of the value encoded, and nothing
- * throws.
+ * One WHATWG percent-decode: escaped bytes are read as UTF-8 (invalid sequences become U+FFFD) and a
+ * `%` without two hex digits stays literal, so one malformed escape cannot keep the rest encoded.
  */
 function percentDecodeOnce(value: string): string {
-	const input = Buffer.from(value, 'utf8');
-	const output = Buffer.allocUnsafe(input.length);
+	if (!hasValidEscape(value)) return value;
+	const bytes = Buffer.from(value, 'utf8');
 	let length = 0;
-	for (let i = 0; i < input.length; i++) {
-		const byte = input[i];
-		if (byte === 0x25 && i + 2 < input.length) {
-			const high = hexDigitValue(input[i + 1]);
-			const low = hexDigitValue(input[i + 2]);
+	for (let i = 0; i < bytes.length; i++) {
+		const byte = bytes[i];
+		if (byte === 0x25 && i + 2 < bytes.length) {
+			const high = hexDigitValue(bytes[i + 1]);
+			const low = hexDigitValue(bytes[i + 2]);
 			if (high !== -1 && low !== -1) {
-				output[length++] = high * 16 + low;
+				bytes[length++] = high * 16 + low;
 				i += 2;
 				continue;
 			}
 		}
-		output[length++] = byte;
+		bytes[length++] = byte;
 	}
-	return output.toString('utf8', 0, length);
+	return bytes.toString('utf8', 0, length);
 }
 
-/** Percent-decodes `value` up to MAX_DECODE_PASSES times, stopping early once it stops changing. */
 export function decodePercent(value: string): string {
 	for (let pass = 0; pass < MAX_DECODE_PASSES; pass++) {
-		if (value.indexOf('%') === -1) break;
 		const next = percentDecodeOnce(value);
 		if (next === value) break;
 		value = next;
@@ -362,9 +363,8 @@ export function parseIpv6(ip: string): bigint | null {
 const IPV6_ALL_ONES = (1n << 128n) - 1n;
 
 /**
- * Strips the IPv4-mapped form Node sockets report ("::ffff:1.2.3.4") down to the IPv4 literal
- * without parsing it as IPv6; every other spelling of a mapped address is folded by mappedIpv4.
- * Null-safe (M4): a non-string ip yields '' (parses as neither v4 nor v6 → no match).
+ * Strips the IPv4-mapped form Node sockets report ("::ffff:1.2.3.4") without an IPv6 parse; other
+ * spellings of a mapped address are folded by mappedIpv4. Null-safe (M4): a non-string ip yields ''.
  */
 function normalizeIp(ip: string): string {
 	if (typeof ip !== 'string') return '';
@@ -372,27 +372,24 @@ function normalizeIp(ip: string): string {
 	return ip;
 }
 
-/**
- * The IPv4 address an IPv4-mapped IPv6 value (::ffff:0:0/96) stands for, or -1. Rule anchors and
- * request addresses both go through it, so a mapped address is one IPv4 address on both sides.
- */
+/** Rule anchors and request addresses both fold ::ffff:0:0/96 to IPv4 through this. */
 function mappedIpv4(value: bigint): number {
 	return value >> 32n === 0xffffn ? Number(value & 0xffffffffn) : -1;
 }
 
 const IPV4_MAPPED_RANGE = 0xffffn << 32n;
 
-/**
- * Whether an IPv6 prefix contains all of ::ffff:0:0/96. parseCidr turns a prefix of /96 or longer
- * inside that range into an IPv4 interval; a shorter one that contains it (::/0, ::ffff:0:0/80)
- * covers every IPv4 client.
- */
+/** A prefix shorter than /96 that contains ::ffff:0:0/96 (::/0, ::ffff:0:0/80) covers every IPv4 client. */
 function coversAllMappedIpv4(prefix: { value: bigint; mask: bigint; bits: number }): boolean {
 	return prefix.bits < 96 && (IPV4_MAPPED_RANGE & prefix.mask) === prefix.value;
 }
 
-/** An address that is not dotted-quad IPv4 can be IPv4-mapped only if it spells a ffff group. */
-const MAYBE_IPV4_MAPPED = /ffff/i;
+// Every spelling of a mapped address has only zero groups before its ffff group.
+const MAYBE_IPV4_MAPPED = /^[0:]*ffff:/i;
+function maybeIpv4Mapped(ip: string): boolean {
+	const first = ip.charCodeAt(0);
+	return (first === 0x3a || first === 0x30) && MAYBE_IPV4_MAPPED.test(ip);
+}
 
 function lowerBound(haystack: Float64Array, length: number, needle: number): number {
 	let low = 0;
@@ -470,8 +467,7 @@ export function parseCidr(cidr: string): ParsedCidr | null {
 	if (v6 === null) return null;
 	if (bits === -1) bits = 128;
 	if (bits > 128) return null;
-	// A prefix shorter than /96 spans more than the mapped range, so it stays an IPv6 prefix, and
-	// a mapped request address (looked up as IPv4) does not reach it.
+	// shorter prefixes span more than the mapped range and stay IPv6 (see coversAllMappedIpv4)
 	const mapped = mappedIpv4(v6);
 	if (mapped !== -1 && bits >= 96) return ipv4Interval(mapped, bits - 96);
 	const mask = bits === 0 ? 0n : (IPV6_ALL_ONES << BigInt(128 - bits)) & IPV6_ALL_ONES;
@@ -545,7 +541,7 @@ export function parseQueryString(query: string): Map<string, string | string[]> 
 			name = pair.slice(0, eq);
 			value = pair.slice(eq + 1);
 		}
-		// '+' means space only in the form-encoded wire text, so it is mapped before any decode pass.
+		// '+' is a space only in the raw form-encoded text, never after a decode
 		name = decodePercent(name.indexOf('+') === -1 ? name : name.replaceAll('+', ' '));
 		value = decodePercent(value.indexOf('+') === -1 ? value : value.replaceAll('+', ' '));
 		const existing = result.get(name);
@@ -556,7 +552,6 @@ export function parseQueryString(query: string): Map<string, string | string[]> 
 	return result;
 }
 
-/** Decodes a query condition's literals with the request's own decoding, as path literals are. */
 function compileQueryCheck(
 	entry: WafNamedValueMatch,
 	errors: string[]
@@ -566,8 +561,21 @@ function compileQueryCheck(
 		regex = compileRuleRegex(entry.value!, `match.query[${entry.name}]`, errors);
 		if (!regex) return undefined;
 	}
-	const value = entry.value == null ? '' : entry.op === 'regex' ? entry.value : decodePercent(entry.value);
+	// an `exists` value is never validated or read, so it may not be a string
+	const value = typeof entry.value !== 'string' ? '' : entry.op === 'regex' ? entry.value : decodePercent(entry.value);
 	return { name: decodePercent(entry.name), check: { op: entry.op, value, regex, ruleIndex: -1 } };
+}
+
+let lastQuery: string | undefined;
+let lastParams: Map<string, string | string[]> | undefined;
+
+/** The anchors and every candidate's residuals read one parse of a request's query. */
+function parseRequestQuery(query: string): Map<string, string | string[]> {
+	if (query !== lastQuery || lastParams === undefined) {
+		lastParams = parseQueryString(query);
+		lastQuery = query;
+	}
+	return lastParams;
 }
 
 function makeQueryResidual(query: WafNamedValueMatch[], errors: string[]): ResidualCheck | undefined {
@@ -579,7 +587,7 @@ function makeQueryResidual(query: WafNamedValueMatch[], errors: string[]): Resid
 	}
 	return (request) => {
 		if (request.query === undefined || request.query.length === 0) return false;
-		const params = parseQueryString(request.query);
+		const params = parseRequestQuery(request.query);
 		for (const { name, check } of checks) {
 			if (!checkHeaderValue(params.get(name), check)) return false;
 		}
@@ -625,12 +633,17 @@ export interface CompileOptions {
 
 const DEFERRED_ACTIONS = new Set<string>(['challenge', 'serve', 'drop']);
 
-/**
- * Only the schema's phases reach validateRule: a restored row with an out-of-schema phase value
- * (a BigInt, say) is skipped rather than formatted into a problem message.
- */
 function isKnownPhase(phase: unknown): boolean {
 	return phase === 'request' || phase === 'requestBody';
+}
+
+/** One stored row whose values validateRule cannot even format (a BigInt) must not stop every rule compiling. */
+function ruleProblems(rule: WafRule): string[] {
+	try {
+		return validateRule(rule);
+	} catch (error) {
+		return [`unreadable rule: ${(error as Error).message}`];
+	}
 }
 
 /**
@@ -696,7 +709,7 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 	if (mode === 'off') {
 		for (const rule of rules) {
 			if (!rule || rule.enabled === false || !isKnownPhase(rule.phase)) continue;
-			const problems = validateRule(rule);
+			const problems = ruleProblems(rule);
 			if (problems.length > 0) {
 				invalidRules.set(String(rule.id), problems);
 				options.onInvalidRule?.(String(rule.id), problems);
@@ -722,6 +735,8 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 
 	// Anchor index builders
 	const v4Intervals: { start: number; end: number; ruleIndex: number }[] = [];
+	// kept out of v4Intervals: a whole-space interval would make every lookup walk the full index
+	const v4CatchAll: number[] = [];
 	const v6Exact = new Map<string, number[]>(); // BigInt.toString() key → rule indexes
 	const v6Prefixes: Ipv6Prefix[] = [];
 	const pathExact = new Map<string, number[]>();
@@ -734,7 +749,7 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 	for (const rule of rules) {
 		if (!rule || rule.enabled === false) continue;
 		if (!isKnownPhase(rule.phase)) continue;
-		const problems = validateRule(rule);
+		const problems = ruleProblems(rule);
 		if (problems.length > 0) {
 			invalidRules.set(String(rule.id), problems);
 			options.onInvalidRule?.(String(rule.id), problems);
@@ -875,7 +890,10 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 		}
 
 		// ---- commit: the rule is valid, merge staged index entries under ruleIndex ----
-		for (const range of staged.v4) v4Intervals.push({ start: range.start, end: range.end, ruleIndex });
+		for (const range of staged.v4) {
+			if (range.start === 0 && range.end === 0xffffffff) v4CatchAll.push(ruleIndex);
+			else v4Intervals.push({ start: range.start, end: range.end, ruleIndex });
+		}
 		for (const value of staged.v6Exact) {
 			const key = value.toString();
 			let list = v6Exact.get(key);
@@ -978,7 +996,8 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 	// Scratch buffer reused across evaluate() calls (a matcher is used by one worker thread).
 	// Sized to the total index-entry count, not the rule count: a multi-CIDR rule contributes an
 	// interval per CIDR and all of them can fire for one ip. Only fills on the slow path.
-	let totalAnchorEntries = v4Count + v6Prefixes.length + prefixEntries.length + pathRegexes.length + queryChecks.length;
+	let totalAnchorEntries =
+		v4Count + v4CatchAll.length + v6Prefixes.length + prefixEntries.length + pathRegexes.length + queryChecks.length;
 	for (const list of v6Exact.values()) totalAnchorEntries += list.length;
 	for (const list of pathExact.values()) totalAnchorEntries += list.length;
 	for (const list of headerAnchors.values()) totalAnchorEntries += list.length;
@@ -993,12 +1012,12 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 		// M4: treat null / non-string ip the same as absent so evaluate() can never throw on
 		// malformed requestInfo (it runs pre-auth; a throw would 500 all traffic).
 		const rawIp = request.ip;
-		if (typeof rawIp === 'string' && (v4Count > 0 || hasV6Rules)) {
+		if (typeof rawIp === 'string' && (v4Count > 0 || v4CatchAll.length > 0 || hasV6Rules)) {
 			const ip = normalizeIp(rawIp);
 			let v4value = parseIpv4(ip);
 			let v6value: bigint | null = null;
-			if (v4value === -1 && (hasV6Rules || MAYBE_IPV4_MAPPED.test(ip))) {
-				v6value = parseIpv6(ip);
+			if (v4value === -1 && (hasV6Rules || maybeIpv4Mapped(rawIp))) {
+				v6value = parseIpv6(rawIp);
 				const mapped = v6value === null ? -1 : mappedIpv4(v6value);
 				if (mapped !== -1) {
 					v4value = mapped;
@@ -1006,6 +1025,7 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 				}
 			}
 			if (v4value !== -1) {
+				for (const ruleIndex of v4CatchAll) candidateBuffer[candidateCount++] = ruleIndex;
 				if (v4Count > 0) {
 					let i = lowerBound(v4Starts, v4Count, v4value) - 1;
 					while (i >= 0 && v4PrefixMaxEnd[i] >= v4value) {
@@ -1079,7 +1099,7 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 
 		// --- query anchor: parse the query string once, then run every check against it ---
 		if (queryChecks.length > 0 && request.query !== undefined && request.query.length > 0) {
-			const params = parseQueryString(request.query);
+			const params = parseRequestQuery(request.query);
 			for (let i = 0; i < queryChecks.length; i++) {
 				const entry = queryChecks[i];
 				if (checkHeaderValue(params.get(entry.name), entry.check))

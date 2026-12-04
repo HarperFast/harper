@@ -84,6 +84,15 @@ describe('WAF path and query decode to the same depth', () => {
 		assert.deepStrictEqual(matchedIds(matcher, { path: '/s', query: 'q=%27%ZZ' }), ['query-quote']);
 	});
 
+	it('compiles an exists condition whatever its unused value is', () => {
+		const exists = compileRules([
+			{ ...BASE, id: 'has-debug', match: { query: [{ name: 'debug', op: 'exists', value: true }] } },
+			{ ...BASE, id: 'other', match: { path: { exact: '/other' } } },
+		]);
+		assert.strictEqual(exists.ruleCount, 2);
+		assert.deepStrictEqual(matchedIds(exists, { path: '/s', query: 'debug' }), ['has-debug']);
+	});
+
 	it('decodes query rule literals as it decodes requests', () => {
 		assert.deepStrictEqual(matchedIds(matcher, { path: '/s', query: "enc='x" }), ['encoded-literal']);
 		assert.deepStrictEqual(matchedIds(matcher, { path: '/s', query: 'enc=%27x' }), ['encoded-literal']);
@@ -128,8 +137,13 @@ describe('WAF IPv4-mapped IPv6 addresses', () => {
 		for (const ip of ['203.0.113.9', '::ffff:203.0.113.9', '::FFFF:CB00:7109'])
 			assert.deepStrictEqual(matchedIds(wide, { ip }), ['mapped-80'], ip);
 		assert.deepStrictEqual(matchedIds(wide, { ip: '2001:db8::5' }), ['doc-v6']);
-		const everything = compileRules([{ ...BASE, id: 'all', match: { ip: '::/0' } }]);
-		assert.deepStrictEqual(matchedIds(everything, { ip: '198.51.100.1' }), ['all']);
+		const everything = compileRules([
+			{ ...BASE, id: 'all', priority: 2, match: { ip: '::/0' } },
+			{ ...BASE, id: 'net', priority: 1, match: { ip: ['10.0.0.0/8', '198.51.100.0/24', '203.0.113.0/24'] } },
+		]);
+		assert.deepStrictEqual(matchedIds(everything, { ip: '198.51.100.1' }), ['net']);
+		assert.deepStrictEqual(matchedIds(everything, { ip: '192.0.2.1' }), ['all']);
+		assert.deepStrictEqual(matchedIds(everything, { ip: '::ffff:192.0.2.1' }), ['all']);
 		assert.deepStrictEqual(matchedIds(everything, { ip: '2001:db8::5' }), ['all']);
 	});
 
@@ -203,6 +217,15 @@ describe('WAF rules the engine compiles out', () => {
 		assert.fail('expected the operation to be refused');
 	}
 
+	it('reports a stored row it cannot read as invalid and compiles the rest', () => {
+		const matcher = compileRules([
+			{ ...RULE, id: 'unreadable', action: 10n },
+			{ ...RULE, id: 'fine' },
+		]);
+		assert.strictEqual(matcher.ruleCount, 1);
+		assert.ok(matcher.invalidRules.has('unreadable'));
+	});
+
 	it('defers a requestBody-phase rule and reports it', () => {
 		const rule = { ...RULE, phase: 'requestBody' };
 		assert.deepStrictEqual(deferralReasons(rule), ["phase 'requestBody' is not enforced in this version"]);
@@ -245,7 +268,7 @@ describe('WAF rules the engine compiles out', () => {
 		assert.strictEqual(table.map.get('r1'), before);
 	});
 
-	it('list_waf_rules marks a stored deferred rule, and alter can clear the feature', async () => {
+	it('list_waf_rules marks a stored deferred rule, which alter can patch without adding a reserved feature', async () => {
 		const table = makeFakeTable();
 		const operations = makeWafRuleOperations(table);
 		const legacy = { ...RULE, rateLimit: { key: ['ip'], limit: 5 } };
@@ -257,6 +280,18 @@ describe('WAF rules the engine compiles out', () => {
 		]);
 		assert.strictEqual(listed.find((rule) => rule.id === 'r2').deferred, undefined);
 		assert.strictEqual(legacy.deferred, undefined);
+
+		table.map.set('r3', { ...RULE, id: 'r3', deferred: ['written by hand'] });
+		assert.strictEqual(
+			(await operations.listWafRules({ hdb_user: SUPER_USER })).find((rule) => rule.id === 'r3').deferred,
+			undefined
+		);
+
+		await operations.alterWafRule({ hdb_user: SUPER_USER, id: 'r1', enabled: false });
+		assert.strictEqual(table.map.get('r1').enabled, false);
+		const added = await rejection(operations.alterWafRule({ hdb_user: SUPER_USER, id: 'r1', action: 'challenge' }));
+		assert.strictEqual(added.statusCode, 400);
+		assert.ok(!/rateLimit/.test(added.message), added.message);
 
 		await operations.alterWafRule({ hdb_user: SUPER_USER, id: 'r1', rateLimit: null });
 		const relisted = await operations.listWafRules({ hdb_user: SUPER_USER });

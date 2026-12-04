@@ -52,7 +52,7 @@ export interface WafRule {
 	enabled: boolean;
 	/** Lower number = evaluated first when resolving actions. */
 	priority: number;
-	/** Only 'request' is evaluated today; 'requestBody' rules are skipped (future work). */
+	/** Only 'request' is evaluated today; a 'requestBody' rule is deferred (see deferralReasons). */
 	phase: 'request' | 'requestBody';
 	description?: string;
 	match: WafRuleMatch;
