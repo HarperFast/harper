@@ -136,11 +136,13 @@ A report replaces the key's previous status, message and error. The message is t
 
 With `expires`, a `problem` report returns to `healthy` after that many seconds, unless the key was reported again in the meantime. Reporting the key again with the same `expires` restarts the countdown. Without `expires`, or with a value that is not a positive finite number, the status stays until a `resolves` call or a later report replaces it. Use `expires` for events that recover on their own, such as a rejected request, and `resolves` for conditions your code can see end, such as a lost connection.
 
-An entry's `latestMessage` in `get_status` never comes from a `healthy` report, so the message of a `resolves` call and the `Auto-expired` message an expiry sets do not show there. They can show under `abnormalities` while another thread still reports the problem. An expiry writes no log entry.
+An entry's `latestMessage` in `get_status` never comes from a `healthy` report, so the message of a `resolves` call and the `Auto-expired` message an expiry sets do not show there. They can show under `abnormalities` while another thread still reports the problem. An expiry writes no log entry. It is a timer, not a check: the `healthy` it sets means only that the key was not reported again in time, not that anything confirmed the recovery.
 
 #### Threads
 
 Each thread keeps its own status for a key. `get_status` reports the worst status across the threads that answer it, and lists the threads that differ under `abnormalities`. A `resolves` call clears the key only on the thread that makes it, so a problem reported on several workers stays until each of them resolves it or it expires.
+
+Job workers, the threads that run operations API jobs such as CSV imports and exports, are [not asked](../operations-api/operations.md#component-status) by `get_status`, so a status set on one, including Harper's own `database.*` keys, does not appear there. Application code does not run on job workers; a status your code sets on the main thread or a worker thread, a scheduled task included, does appear.
 
 Harper keeps an entry for each part of an application it loads, named `<application>.<plugin>` such as `my-app.rest`, set to `loading` and then `healthy`. A `warning` or `error` your code reports on that key while it loads is kept instead of being replaced by `healthy`.
 
