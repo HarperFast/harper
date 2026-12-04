@@ -142,7 +142,7 @@ How Harper answers a tool that throws [`UrlElicitationRequiredError`](./tools-an
 - `error` also sends `-32042` where Harper does not know the client's capabilities, which with `stateless: true` is every call. Set it on a stateless endpoint whose clients you have tested with URL-mode elicitation, on every node. A session whose client declared no URL mode still gets the result.
 - `result` always sends the `isError` result, whatever the client declared.
 
-A client that does not handle `-32042` treats it as a failed call and usually drops the links, which travel in the error's `data`; that is why Harper sends it only to a client that declared URL mode unless told otherwise. The value is read on every tool call.
+A client that does not handle `-32042` treats it as a failed call and usually drops the links, which travel in the error's `data`; that is why Harper sends it only to a client that declared URL mode unless told otherwise. The value is read each time a tool sends the person to a URL.
 
 ### `mcp.application.instructions`
 
