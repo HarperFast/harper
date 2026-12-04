@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796368449000,
+  "lastUpdate": 1796368452926,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -24708,6 +24708,83 @@ window.BENCHMARK_DATA = {
           {
             "name": "E scan p99 — short ranges",
             "value": 194.88,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Kris Zyp",
+            "username": "kriszyp",
+            "email": "kriszyp@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "095aa23fb09d7e79212a6be49ca33212819ad7d4",
+          "message": "Fall back to the legacy SQL engine for constructs the v2 engine does not model (#4605)\n\n* Make the SQL v2 normalizer refuse constructs it does not model\n\nThe v2 normalizer read a fixed set of properties off the AlaSQL AST and\nignored the rest, so under the default `sql.engine: auto` a statement using\nUNION/EXCEPT/INTERSECT, DISTINCT ON, SELECT VALUE/ROW, OVER, COLLATE NOCASE,\nNULLS FIRST/LAST, ORDER BY <column position> or a multi-argument MAX/MIN ran\non v2 with the construct dropped and returned the wrong rows. An EXISTS or\nJavaScript node was also read as a literal, so DELETE ... WHERE id = 1 AND\nEXISTS (<no rows>) deleted row 1.\n\nThe normalizer now identifies literals by AlaSQL node class and refuses any\nproperty outside each node's supported set (statements, tables, joins, ORDER\nBY items, call nodes) with EngineUnsupportedError, so `auto` falls back to the\nlegacy engine and `new` returns a 400. Two meanings an allowed key can still\nlose are refused by value: an aggregate called with several arguments and a\nnumeric ORDER BY key.\n\nDISTINCT ON now reaches the legacy engine, which reads its columns, so\ngetSelectAttributes records them for the attribute-permission check.\n\nDispatch-Task: harper-sql-v2-normalizer-unsupported-guards\nCo-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>\n\n* Refuse only a bare numeric ORDER BY key, and extra aggregate arguments\n\nReview fixes for the SQL v2 normalizer guards.\n\n- ORDER BY (2) is a constant in both engines, so only a bare numeric key,\n  which legacy reads as a column position, falls back. Checking the\n  normalized expression had sent the parenthesized constant to legacy, which\n  fails it.\n- A registered REDUCE aggregate such as PROD(a, b) carries its arguments in\n  `args`; more than one is now refused like MAX(a, b).\n- assertSupportedKeys walks own keys only, skipping AlaSQL's enumerable\n  prototype methods.\n- Tests split the legacy comparison into constructs legacy runs and ones it\n  fails, assert which, and pair a true and a false JavaScript predicate.\n- The release note and reference no longer say legacy fails JavaScript\n  predicates in writes, and say it ignores NULLS FIRST/LAST.\n\nDispatch-Task: harper-sql-v2-normalizer-unsupported-guards\nCo-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>\n\n* Keep the design index unchanged and split the call key sets\n\nReview fixes for the SQL v2 normalizer guards.\n\n- The root DESIGN.md gets no new index text: the design-docs check in a pull\n  request fails when new text exceeds the room under the ceiling. The\n  fails-closed invariant is the preamble of sqlEngine/DESIGN.md, and the\n  trimmed neighbouring summaries are restored.\n- Aggregate and function nodes each get their own key set, so neither\n  accepts a key the other reads.\n- The literal check runs only on a node with no operator.\n- The reference page says which constructs fall back and that the legacy\n  engine ignores NULLS FIRST and NULLS LAST.\n\nDispatch-Task: harper-sql-v2-normalizer-unsupported-guards\nCo-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>\n\n* Read the literal node classes from the new parser, not AlaSQL\n\nThe rebase onto main (which removed AlaSQL) leaves the normalizer's\nliteral check and two tests importing `alasql`. The parser in\nsqlTranslator/parser/ast.ts keeps the same class names, so the check\nimports NumValue, StringValue, LogicValue and NullValue from there and\nthe tests parse with the new parser.\n\nDispatch-Task: pr-maint-b5ce1fecba0d9e0896bca85f0bc6ecd8\nCo-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>\n\n* Correct the engine note for the new parser, and cover a JavaScript predicate that reads a column\n\nThe design note still described AlaSQL's parse of `NULLS FIRST` and an\naggregate that keeps several arguments; the in-tree parser refuses a bare\n`NULLS` and hands `SUM(a, b)` to both engines as `SUM(b)`. State what it\ndoes now. A JavaScript expression that reads a column fails on the legacy\nengine, so the docs say so and a parity case pins it: before the\nnormalizer refused it, v2 read it as a constant and returned every row.\n\nDispatch-Task: pr-maint-b5ce1fecba0d9e0896bca85f0bc6ecd8\nCo-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>\n\n* Answer SELECT INTO, PIVOT and UNPIVOT with a 400, and unwrap only a SELECT predicate's Expression\n\nLegacy runs a statement's `toString()` text, which `Select.toString()`\nwrites without `into`, `pivot` and `unpivot`, so a fallback returned the\nplain rows and skipped the write. The normalizer now answers them with an\n`EngineRuntimeError` (a 400 in `auto` and `new`), as legacy itself would\nhave if the clause survived the round trip.\n\n`extractWhere` unwrapped any node that has an `expression`, so a bare\n`CAST(flag AS INT)` predicate in UPDATE or DELETE was judged on the raw\ncolumn. It unwraps only an `Expression` now, and the cast falls back.\n\nThe `IS NULL` branch checks the node class before it counts keys. The docs\nsay what legacy does with `NULLS FIRST` and `NULLS LAST` on the operation\npath: nulls sort first under `ASC` and last under `DESC`.\n\nDispatch-Task: pr-maint-b5ce1fecba0d9e0896bca85f0bc6ecd8\nCo-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>\n\n* Say only what the legacy engine does with NULLS, and that sql.engine legacy still drops INTO\n\nA null sorts where plain ASC or DESC puts it (the comparator reads a null\nas an empty string), so the docs stop claiming a fixed order. The notes\nsay the 400 for INTO, PIVOT and UNPIVOT applies in `auto` and `new`;\n`sql.engine: legacy` still returns the plain rows.\n\nDispatch-Task: pr-maint-b5ce1fecba0d9e0896bca85f0bc6ecd8\nCo-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Sonnet 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-04T05:20:25Z",
+          "url": "https://github.com/HarperFast/harper/commit/095aa23fb09d7e79212a6be49ca33212819ad7d4"
+        },
+        "date": 1796368451966,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "C read p99 — read only",
+            "value": 5.75,
+            "unit": "ms"
+          },
+          {
+            "name": "B read p99 — read mostly",
+            "value": 5.49,
+            "unit": "ms"
+          },
+          {
+            "name": "B update p99 — read mostly",
+            "value": 7.69,
+            "unit": "ms"
+          },
+          {
+            "name": "A read p99 — update heavy",
+            "value": 9.19,
+            "unit": "ms"
+          },
+          {
+            "name": "A update p99 — update heavy",
+            "value": 11.96,
+            "unit": "ms"
+          },
+          {
+            "name": "F read p99 — read-modify-write",
+            "value": 9.86,
+            "unit": "ms"
+          },
+          {
+            "name": "F rmw p99 — read-modify-write",
+            "value": 18.19,
+            "unit": "ms"
+          },
+          {
+            "name": "D read p99 — read latest",
+            "value": 7.78,
+            "unit": "ms"
+          },
+          {
+            "name": "D insert p99 — read latest",
+            "value": 9.78,
+            "unit": "ms"
+          },
+          {
+            "name": "E insert p99 — short ranges",
+            "value": 40.22,
+            "unit": "ms"
+          },
+          {
+            "name": "E scan p99 — short ranges",
+            "value": 104.31,
             "unit": "ms"
           }
         ]
