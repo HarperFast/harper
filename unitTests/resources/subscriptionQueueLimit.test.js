@@ -122,6 +122,16 @@ describe('Table subscription queued event limit', function () {
 			assert.ok(stalled.closedWith instanceof SubscriptionOverflowError);
 		});
 
+		it('counts live events that arrive while the replay is not waiting on its reader', async () => {
+			const T = newTable();
+			// rows the filter hides are scanned without being sent, so this replay never waits on its reader
+			await writeAll(20_000, (i) => T.put(`hidden${i}`, { value: i, owner: 'other' }));
+			const stalled = await subscribe(T, { isCollection: true, rowFilter: (row) => row.owner === 'me' });
+			await writeAll(LIMIT + 50, (i) => T.put(`visible${i}`, { value: i, owner: 'me' }));
+			await waitFor(() => stalled.closed, { message: 'the stalled subscription was not closed' });
+			assert.ok(stalled.closedWith instanceof SubscriptionOverflowError);
+		});
+
 		it('lets a replay that keeps being read finish, however many live events wait behind it', async () => {
 			const T = newTable();
 			const rows = 1500;
