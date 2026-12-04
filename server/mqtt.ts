@@ -635,10 +635,11 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		aborted = true;
 		// its DISCONNECT is its last packet: a shutdown must not send another
 		liveConnections.delete(connection);
-		// nor may the keepalive drop the connection before a client that reads again takes it
-		session?.stopKeepalive?.();
 		const overflowed = error instanceof SubscriptionOverflowError;
 		if (overflowed) {
+			// the grace below replaces the keepalive, which could drop the connection before a client that reads
+			// again takes its DISCONNECT; any other close keeps the keepalive, which drops a peer that never answers
+			session?.stopKeepalive?.();
 			try {
 				recordActionBinary(true, METRIC.SUBSCRIPTION_OVERFLOW, 'mqtt');
 			} catch (recordError) {
