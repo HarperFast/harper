@@ -161,9 +161,9 @@ Consumers trust `context.replicateTo`/`replicatedConfirmation`, so only super-us
 
 Every write producer passes `DatabaseTransaction.admitRequestWrite()` (405); producers before `addWrite` (`lock()`, `getNewId()`, `addAttributes`, TTL eviction) refuse themselves (`readOnlyModeWrites.test.js`).
 
-## A record's expiry is in its header
+## Expiry is in the header
 
-Readers take expiry from the header (writes copy `@expiresAt` there). The cleanup scan gives a header-less row with a field timestamp (pre-5.2, or `-1`) that timestamp, or evicts it if past (`stampFieldExpiries`). Search keeps expired rows to eviction except on a sourceless `@expiresAt` table (`hidesExpiredFromSearch`); get, only-if-cached and subscribe hide them with no source get (`isHiddenExpiry`; `expiresAtAttribute.test.js`).
+Readers and search check the header (`isHiddenExpiry`; search only on a sourceless `@expiresAt` table, `hidesExpiredFromSearch`). The cleanup scan copies a header-less row's `@expiresAt` field there, or evicts it if past (`stampFieldExpiries`).
 
 ## RocksDB range activity and snapshot expiration
 
