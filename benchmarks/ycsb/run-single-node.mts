@@ -14,13 +14,15 @@
  * See harness.mts (parseOptions) for the full flag list.
  */
 import { setTimeout as delay } from 'node:timers/promises';
-import { join, relative } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { mkdir } from 'node:fs/promises';
 import { createHarperContext, setupHarperWithFixture, teardownHarper } from '@harperfast/integration-testing';
 import { parseOptions, runBenchmark, writeResults, printReport } from './harness.mts';
 
 const REPO_ROOT = join(import.meta.dirname, '..', '..');
-const HARPER_BIN = process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT || join(REPO_ROOT, 'dist', 'bin', 'harper.js');
+const HARPER_BIN = resolve(
+	process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT || join(REPO_ROOT, 'dist', 'bin', 'harper.js')
+);
 const APP_DIR = join(import.meta.dirname, 'app');
 
 async function waitForRoute(url: string, deadlineMs: number): Promise<void> {
