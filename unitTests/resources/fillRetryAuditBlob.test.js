@@ -61,6 +61,7 @@ describe('Cache fill retried behind a raced write', function () {
 		try {
 			await T.get(id);
 			assert.ok(fillWrite, 'the fill must have staged a write');
+			assert.ok(fillWrite.savedBlobs?.includes(fillBlob), 'the fill must pre-save its blob');
 			// the fill commits after get() resolves; its writes are cleared only after skip cleanup ran
 			await waitFor(() => !fillTxn.writes.includes(fillWrite));
 			assert.ok(native.retries > 0, 'the raced put must cause a real native conflict');
