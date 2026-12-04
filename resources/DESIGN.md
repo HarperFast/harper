@@ -129,9 +129,9 @@ A source's `lastModified` caps at local time: the version is the last-writer-win
 
 Closing the owning handle releases the fill's lock (`releaseRecordLock` ignores closed stores); otherwise `releaseFill` frees it once, at commit or `LOCK_TIMEOUT`. Waiters never unlock; they recheck on timeout, as a close notifies no other thread (`cacheFillClose.test.js`, `sourceFillLockTenure.test.js`).
 
-## A query fills only the keys it names, through get()'s miss path
+## Query stand-ins never reach a filter
 
-On a caching table, a top-level primary-key equality and a selected `from` relationship stand in an absent key as an `UNCACHED_KEY` entry; `transformEntryForSelect` loads it with `ensureLoadedFromSource(source, id, undefined)`. Sibling filters skip it: conditions judge the local record, so **never let a stand-in reach a filter or join** (`sourceFillSearch.test.js`).
+An `UNCACHED_KEY` stand-in loads via `ensureLoadedFromSource` with its tombstone, as `get()`; writes and SQL joins set `fillsUncachedKeys: false`.
 
 ## Blob orphan cleanup: pre-saved files outlive cancelled commits
 

@@ -365,7 +365,7 @@ export async function runUpdate(bound: BoundUpdate, ctx: SqlEngineContext): Prom
 	// applies. Without includeExpiredRows, the row-finder would drop such a row from
 	// its result, so the UPDATE silently touches nothing and the TTL never resets
 	// (QA-269).
-	const selectCtx: SqlEngineContext = { ...ctx, includeExpiredRows: true };
+	const selectCtx: SqlEngineContext = { ...ctx, includeExpiredRows: true, cacheOnlyRows: true };
 
 	return transaction(context, async () => {
 		// Auto-create + validate any new columns the SET clause introduces
@@ -410,7 +410,7 @@ export async function runDelete(bound: BoundDelete, ctx: SqlEngineContext): Prom
 	// Same reasoning as runUpdate: REST DELETE removes a not-yet-swept-but-expired
 	// row immediately because it targets by id directly; the row-finder here should
 	// match that rather than silently skipping a row the sweep hasn't caught up to yet.
-	const selectCtx: SqlEngineContext = { ...ctx, includeExpiredRows: true };
+	const selectCtx: SqlEngineContext = { ...ctx, includeExpiredRows: true, cacheOnlyRows: true };
 
 	return transaction(context, async () => {
 		const rows = await runSelect(selector, selectCtx);

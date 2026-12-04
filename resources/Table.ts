@@ -8948,7 +8948,7 @@ export function makeTable(options): TableResourceClass {
 					(scanTarget as any).checkPermission = false;
 				}
 				(scanTarget as any).select = ['$id']; // just get the primary key of each record so we can delete them
-				(scanTarget as any).ensureLoaded = false; // a key the cache lacks is not fetched just to be deleted
+				(scanTarget as any).fillsUncachedKeys = false; // a key the cache lacks is not fetched just to be deleted
 				let inFlight: Set<Promise<void>> | undefined;
 				let freeSlot: (() => void) | undefined;
 				let failure: { error: unknown } | undefined;
@@ -10301,6 +10301,8 @@ export function makeTable(options): TableResourceClass {
 				}
 				const clauseCount = clauses.length;
 				const prepareForSort = sortReadsRecord(clauses) ? (transformToRecord as any).prepareForSort : undefined;
+				// set only on a caching read, the only one that yields stand-ins
+				const prepareUncached = (transformToRecord as any).prepareForSort;
 				// if we are doing post-ordering, we need to get records first, then sort them
 				results.iterate = function (options: { async: boolean }) {
 					let ordered: any[];
@@ -10328,9 +10330,10 @@ export function makeTable(options): TableResourceClass {
 					let firstEntry = true;
 					function collect(entry): Promise<unknown> | undefined {
 						// a stand-in has no sort keys of its own, whatever the sort reads
-						const prepare = entry[UNCACHED_KEY]
-							? (transformToRecord as any).prepareForSort
-							: entry.metadataFlags & (INVALIDATED | EVICTED) && prepareForSort;
+						const prepare =
+							prepareUncached && entry[UNCACHED_KEY]
+								? prepareUncached
+								: entry.metadataFlags & (INVALIDATED | EVICTED) && prepareForSort;
 						if (prepare) {
 							const prepared = prepare(entry);
 							// the read can close during the reload, or synchronously from a stale-while-revalidate hook
@@ -10634,6 +10637,21 @@ export function makeTable(options): TableResourceClass {
 					);
 				}
 			}
+			// forward edges whose targets this read loads when the related caching table lacks them
+			let fillsTargets: Set<string>;
+			if (ensure_loaded && !context?.onlyIfCached)
+				for (const attribute of Array.isArray(select) ? select : select != null ? [select] : []) {
+					const name = attribute?.name ?? attribute;
+					const resolver = propertyResolvers?.[name];
+					if (
+						resolver?.from &&
+						!resolver.to &&
+						!resolver.filterMissing &&
+						resolver.loadEntries &&
+						resolver.definition?.tableClass?.isCaching
+					)
+						(fillsTargets ??= new Set()).add(name);
+				}
 			const source = this.source;
 			const resourceClass = this;
 			let selectionStopped = false;
@@ -10647,6 +10665,8 @@ export function makeTable(options): TableResourceClass {
 			const loadUncached = (standIn: Entry): MaybePromise<Entry | typeof SKIP | undefined> => {
 				if (!ensure_loaded || context?.onlyIfCached || !hasSourceGet) return canSkip ? SKIP : undefined;
 				const localEntry = standIn[UNCACHED_KEY];
+				// what the row reads next (its relationships) needs the snapshot the origin wait may have outlived
+				const checkActive = getReadTransactionGuard(readTxn);
 				return when(
 					ensureLoadedFromSource(
 						source,
@@ -10654,7 +10674,11 @@ export function makeTable(options): TableResourceClass {
 						localEntry === true ? undefined : localEntry,
 						context
 					) as MaybePromise<Entry>,
-					(loaded) => (selectionStopped ? SKIP : loaded?.value != null ? loaded : canSkip ? SKIP : undefined),
+					(loaded) => {
+						if (selectionStopped) return SKIP;
+						checkActive?.();
+						return loaded?.value != null ? loaded : canSkip ? SKIP : undefined;
+					},
 					(error) => {
 						if (isNotFoundFailure(error)) return canSkip ? SKIP : undefined;
 						throw error;
@@ -10758,15 +10782,13 @@ export function makeTable(options): TableResourceClass {
 								}
 							} else if (resolver.loadEntries && !this?.isSync) {
 								value = resolver.loadEntries(record, context);
-								if (
-									resolver.from &&
-									!resolver.to &&
-									!resolver.filterMissing &&
-									ensure_loaded &&
-									!context?.onlyIfCached &&
-									resolver.definition?.tableClass?.isCaching
-								)
-									value = when(value, (loaded) => markUncachedTargets(resolver, record, loaded));
+								if (fillsTargets?.has(attribute_name))
+									value =
+										typeof value?.then === 'function'
+											? value.then((loaded) =>
+													selectionStopped ? loaded : markUncachedTargets(resolver, record, loaded)
+												)
+											: markUncachedTargets(resolver, record, value);
 							} else {
 								value = resolver(record, context, entry, true, sort);
 							}
@@ -15371,8 +15393,8 @@ export function makeTable(options): TableResourceClass {
 		if (TableResource.loadAsInstance === false) for (const entry of entries) freezeRecord(entry?.value);
 		return filterMissing ? entries.filter(exists) : entries;
 	}
-	// Loaded entries line up with the foreign keys only on a forward edge that keeps missing positions
-	// (not filterMissing, not a `to` search), which the caller checks
+	// Loaded entries line up with the foreign keys only on a forward edge that keeps missing positions:
+	// not filterMissing, and not a `to` search
 	function markUncachedTargets(resolver: any, record: any, loaded: any) {
 		const ids = record[resolver.from];
 		if (ids == null) return loaded;

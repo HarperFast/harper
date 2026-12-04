@@ -47,4 +47,9 @@ export interface SqlEngineContext {
 	 * mutation touches nothing and the TTL never resets (QA-269).
 	 */
 	includeExpiredRows?: boolean;
+	/**
+	 * Set with includeExpiredRows by UPDATE/DELETE: a caching table's scan does not fetch a key it lacks from the
+	 * source, as a REST query delete does not.
+	 */
+	cacheOnlyRows?: boolean;
 }

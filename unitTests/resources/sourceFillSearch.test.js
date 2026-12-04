@@ -6,11 +6,11 @@ const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { waitFor } = require('../waitFor.js');
 const { RequestTarget } = require('#src/resources/RequestTarget');
 
-// harper#1293: a query that names one primary key, or a forward relationship's target, reads a key the cache lacks
-// from the source the way get() does; a query that only describes a set reads what is cached.
+// A query that names one primary key, or a forward relationship's target, reads a key the cache lacks from the
+// source the way get() does; a query that only describes a set reads what is cached.
 describe('Source fills from search', function () {
 	this.timeout(10_000);
-	let Node, calls;
+	let Node, Owner, calls, ownerCalls;
 	// every key the source has is its own record; each test reads keys no other test has cached
 	const absent = new Set(['missing', 'nowhere']);
 	const originRecord = (id) => ({ id, name: `node ${id}`, rank: 1 });
@@ -24,6 +24,20 @@ describe('Source fills from search', function () {
 	before(() => {
 		setupTestDBPath();
 		setMainIsWorker(true);
+		Owner = table({
+			database: 'test',
+			table: 'SourceFillSearchOwner',
+			attributes: [
+				{ name: 'id', type: 'ID', isPrimaryKey: true },
+				{ name: 'label', type: 'String' },
+			],
+		});
+		Owner.sourcedFrom({
+			get(id) {
+				ownerCalls.push(id);
+				return { id, label: `owner ${id}` };
+			},
+		});
 		Node = table({
 			database: 'test',
 			table: 'SourceFillSearchNode',
@@ -32,6 +46,13 @@ describe('Source fills from search', function () {
 				{ name: 'name', type: 'String', indexed: true },
 				{ name: 'parentId', type: 'ID', indexed: true },
 				{ name: 'rank', type: 'Int' },
+				{ name: 'ownerId', type: 'ID' },
+				{
+					name: 'owner',
+					relationship: { from: 'ownerId' },
+					type: 'SourceFillSearchOwner',
+					definition: { tableClass: Owner },
+				},
 				{ name: 'parent', relationship: { from: 'parentId' }, type: 'Node', definition: {} },
 				{ name: 'children', relationship: { to: 'parentId' }, elements: { type: 'Node', definition: {} } },
 				{ name: 'relatedIds', type: 'Array', elements: { type: 'ID' } },
@@ -53,6 +74,7 @@ describe('Source fills from search', function () {
 
 	beforeEach(() => {
 		calls = [];
+		ownerCalls = [];
 	});
 
 	it('a primary key query reads an uncached key from the source and caches it', async () => {
@@ -88,6 +110,7 @@ describe('Source fills from search', function () {
 		await Node.delete('t1');
 		assert.deepEqual(await search({ conditions: [{ attribute: 'id', value: 't1' }] }), [originRecord('t1')]);
 		assert.deepEqual(calls, ['t1']);
+		await waitFor(() => Node.primaryStore.getEntry('t1')?.value?.name === 'node t1');
 	});
 
 	it('a null primary key does not go to the source', async () => {
@@ -103,6 +126,7 @@ describe('Source fills from search', function () {
 	});
 
 	it('a union sorted by an entry attribute loads its uncached keys before ordering', async () => {
+		await Node.put('s1', { id: 's1', name: 'cached first' });
 		const results = await search({
 			operator: 'or',
 			conditions: [
@@ -110,10 +134,14 @@ describe('Source fills from search', function () {
 				{ attribute: 'id', value: 's2' },
 			],
 			select: ['id'],
-			sort: { attribute: '$updatedtime' },
+			sort: { attribute: '$updatedtime', descending: true },
 		});
-		assert.deepEqual(results.map((record) => record.id).sort(), ['s1', 's2']);
-		assert.deepEqual(calls.sort(), ['s1', 's2']);
+		// s2 is filled now, so it was updated after s1 was cached
+		assert.deepEqual(
+			results.map((record) => record.id),
+			['s2', 's1']
+		);
+		assert.deepEqual(calls, ['s2']);
 	});
 
 	it('a key the source does not have is no row', async () => {
@@ -204,6 +232,17 @@ describe('Source fills from search', function () {
 		};
 		assert.deepEqual(await search(query), [{ id: 'm1', related: [{ id: 'r1' }, { id: 'r2' }] }]);
 		assert.deepEqual(calls.sort(), ['r1', 'r2']);
+	});
+
+	it("a forward relationship to another caching table reads from that table's source", async () => {
+		await Node.put('x1', { id: 'x1', name: 'owned', ownerId: 'w1' });
+		const query = {
+			conditions: [{ attribute: 'id', value: 'x1' }],
+			select: ['id', { name: 'owner', select: ['label'] }],
+		};
+		assert.deepEqual(await search(query), [{ id: 'x1', owner: { label: 'owner w1' } }]);
+		assert.deepEqual(ownerCalls, ['w1']);
+		assert.deepEqual(calls, []);
 	});
 
 	it('a forward relationship to a key the source lacks is empty', async () => {

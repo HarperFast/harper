@@ -178,7 +178,11 @@ export function executeConditions(
 			leaseHost: filtered,
 			covered,
 			// not a join's related table: a stand-in must not reach its join map
-			readsUncachedKey: request.ensureLoaded !== false && !context?.onlyIfCached && table.isCaching,
+			readsUncachedKey:
+				request.ensureLoaded !== false &&
+				request.fillsUncachedKeys !== false &&
+				!context?.onlyIfCached &&
+				table.isCaching,
 			minResults:
 				request.limit === 0 ? 0 : request.limit !== undefined ? (request.offset || 0) + request.limit : undefined,
 			resultOffset: request.offset || 0,
@@ -1120,8 +1124,6 @@ export function searchByIndex(
 		leaseHost?: any;
 		leaseContext?: any;
 		covered?: CoveredSelect;
-		// a primary key equality on a caching table yields a stand-in for a key the store lacks, which the read
-		// transform loads from the source
 		readsUncachedKey?: boolean;
 	} = {}
 ): AsyncIterable<Id | { key: Id; value: any }> {
