@@ -2454,7 +2454,6 @@ export function describeBlobGapEscalation(
 
 const scheduleNotKeptCleanupDefault = (cleanup: () => unknown) => setTimeout(cleanup, 60_000).unref();
 let scheduleNotKeptCleanup: (cleanup: () => unknown) => unknown = scheduleNotKeptCleanupDefault;
-/** Replaces how getRecord's 60 s not-kept cleanup is scheduled; no argument restores it. */
 export function scheduleNotKeptCleanupForTest(scheduler?: (cleanup: () => unknown) => unknown) {
 	scheduleNotKeptCleanup = scheduler ?? scheduleNotKeptCleanupDefault;
 }
@@ -13420,7 +13419,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					() => repairBlobFile(repairTarget, repairSource, () => repairSize ?? stream.expectedSize),
 					tableSubscriptionToReplicator.auditStore?.rootStore
 				);
-				if (finished && sweepFeed) pipeline(stream, sweepFeed, () => {});
+				if (sweepFeed) {
+					if (finished) pipeline(stream, sweepFeed, () => {});
+					else sweepFeed.destroy(); // tears down the unused inflater with it
+				}
 			}
 			if (!finished) {
 				const reason = sizesMatch ? 'repair-start-declined' : 'repair-size-mismatch';

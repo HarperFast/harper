@@ -198,7 +198,6 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 		assert.equal(linkBlobFailures(), before);
 	});
 
-	// getRecord's not-kept cleanup runs 60 s after an answer; capture it and run it now.
 	async function withCapturedCleanup(run) {
 		const cleanups = [];
 		scheduleNotKeptCleanupForTest((cleanup) => cleanups.push(cleanup));
