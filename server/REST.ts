@@ -1020,11 +1020,11 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 						if (overflowed) return;
 						overflowed = true;
 						try {
-							recordAction(1, METRIC.SUBSCRIPTION_OVERFLOW, 'ws');
-							ws.close(WS_TRY_AGAIN_LATER, toCloseReason(errorToString(error)));
+							recordActionBinary(true, METRIC.SUBSCRIPTION_OVERFLOW, 'ws');
 						} catch (error) {
 							harperLogger.warn(errorForLog(error));
 						}
+						ws.close(WS_TRY_AGAIN_LATER, toCloseReason(errorToString(error)));
 					};
 					// this loop can be waiting on 'drain' when the subscription overflows, and would not read it again
 					if (responseStream instanceof IterableEventQueue) {
@@ -1059,11 +1059,12 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					if (error.statusCode === 500) harperLogger.warn(errorForLog(error));
 					else harperLogger.info(errorForLog(error));
 				} else harperLogger.error(errorForLog(error));
-				ws.close(
-					HTTP_TO_WEBSOCKET_CLOSE_CODES[error.statusCode] || // try to return a helpful code
-						1011, // otherwise generic internal error
-					toCloseReason(errorToString(error))
-				);
+				if (!overflowed)
+					ws.close(
+						HTTP_TO_WEBSOCKET_CLOSE_CODES[error.statusCode] || // try to return a helpful code
+							1011, // otherwise generic internal error
+						toCloseReason(errorToString(error))
+					);
 			}
 			if (!overflowed) ws.close();
 		},

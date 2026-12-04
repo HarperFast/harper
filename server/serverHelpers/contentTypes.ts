@@ -242,7 +242,9 @@ const ndjsonHandler = {
 				data,
 				(msg: any) => JSONStringify(msg) + '\n',
 				(error) => JSONStringify({ $harperStreamError: streamErrorRecord(error) }) + '\n',
-				request?.method === 'GET'
+				request?.method === 'GET',
+				// a resource can return a table subscription to stream
+				(value) => value instanceof SubscriptionOverflowError
 			);
 		}
 		return JSONStringify(data) + '\n';
@@ -290,7 +292,7 @@ mediaTypes.set('text/event-stream', {
 			cursor ? tableEventSerializer(iterable, cursor, this.serialize) : this.serialize,
 			(error) => {
 				if (!countsOverflow && error instanceof SubscriptionOverflowError)
-					server.recordAnalytics?.(1, METRIC.SUBSCRIPTION_OVERFLOW, 'sse');
+					server.recordAnalytics?.(true, METRIC.SUBSCRIPTION_OVERFLOW, 'sse');
 				return this.serialize({
 					event: 'harper-error',
 					data: streamErrorRecord(error),
@@ -1045,7 +1047,7 @@ function countSubscriptionOverflow(iterable: any, transport: string): boolean {
 	const onClose = () => {
 		if (!(iterable.closedWith instanceof SubscriptionOverflowError)) return;
 		try {
-			server.recordAnalytics?.(1, METRIC.SUBSCRIPTION_OVERFLOW, transport);
+			server.recordAnalytics?.(true, METRIC.SUBSCRIPTION_OVERFLOW, transport);
 		} catch (error) {
 			logger.warn?.('Could not record a subscription overflow', error);
 		}

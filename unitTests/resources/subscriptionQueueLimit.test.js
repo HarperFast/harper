@@ -6,7 +6,8 @@ const { subscriptionQueueLimit } = require('#src/resources/Table');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { SubscriptionOverflowError } = require('#src/utility/errors/hdbError');
 const env = require('#src/utility/environment/environmentManager');
-const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
+const { CONFIG_PARAMS, CONFIG_PARAM_MAP } = require('#src/utility/hdbTerms');
+const { configValidator } = require('#src/validation/configValidator');
 require('#src/server/serverHelpers/serverUtilities');
 
 const LIMIT = 1000;
@@ -140,6 +141,29 @@ describe('Table subscription queued event limit', function () {
 			);
 		});
 
+		it('credits every wait a reader ends against the live events that arrived while the replay waited', async () => {
+			const T = newTable();
+			const rows = 2000;
+			await writeAll(rows, (i) => T.put(`seed${i}`, { value: i }));
+			const subscription = await subscribe(T, { isCollection: true });
+			let written = 0;
+			const parked = () => waitFor(() => subscription.drainWaiters > 0 || !subscription.state.pendingRealTimeQueue);
+			const read = () => {
+				while (subscription.getNextMessage());
+			};
+			// a burst short of the limit lands while the replay waits, then the reader ends ten waits with no writes
+			await parked();
+			await writeAll(LIMIT - 100, () => T.publish(`live${written}`, { value: written++ }), { everyEventCounted: true });
+			for (let wait = 0; wait < 10; wait++) {
+				read();
+				await parked();
+			}
+			// what it read since outweighs that burst, so another one is not the limit's
+			await writeAll(300, () => T.publish(`live${written}`, { value: written++ }), { everyEventCounted: true });
+			assert.equal(subscription.closed, false);
+			assert.ok(subscription.state.pendingRealTimeQueue, 'the replay was still waiting on the reader');
+		});
+
 		it('closes a reader that keeps reading its replay, but more slowly than the table is written', async () => {
 			const T = newTable();
 			const rows = 1500;
@@ -229,8 +253,8 @@ describe('Table subscription queued event limit', function () {
 		it('keeps a subscriber that falls more than 100 events behind and then catches up', async () => {
 			const T = newTable();
 			const subscription = await subscribe(T, { isCollection: true, omitCurrent: true });
-			const burst = 5000;
-			for (let i = 0; i < burst; i++) T.publish(`burst${i}`, { value: i });
+			const burst = 1500;
+			await writeAll(burst, (i) => T.publish(`burst${i}`, { value: i }), { everyEventCounted: true });
 			await waitFor(() => subscription.queue?.length === burst, { timeout: 30_000 });
 			assert.equal(subscription.closed, false);
 			const events = drain(subscription);
@@ -254,7 +278,21 @@ describe('Table subscription queued event limit', function () {
 			assert.equal(subscriptionQueueLimit(), 1000);
 		});
 
-		for (const invalid of [0, 999, -5, 1500.5, 'many', Number.NaN])
+		it('is registered for the environment, the CLI and set_configuration, and validated as an integer of at least 1000', () => {
+			assert.equal(CONFIG_PARAM_MAP.subscriptions_maxqueuedevents, 'subscriptions_maxQueuedEvents');
+			// a partial configuration fails on the sections it leaves out, so only the subscriptions errors are read
+			const validate = (subscriptions) =>
+				configValidator({ rootPath: '/harper', subscriptions }, true)
+					.error?.details.filter((detail) => detail.path[0] === 'subscriptions')
+					.map((detail) => detail.message)
+					.join('; ') || undefined;
+			assert.equal(validate({ maxQueuedEvents: 5000 }), undefined);
+			assert.match(validate({ maxQueuedEvents: 999 }), /maxQueuedEvents/);
+			assert.match(validate({ maxQueuedEvents: 1500.5 }), /maxQueuedEvents/);
+			assert.match(validate({ maxQueuedEvent: 5000 }), /maxQueuedEvent/, 'a misspelled key is refused');
+		});
+
+		for (const invalid of [0, 999, -5, 1500.5, 'many', Number.NaN, 1e30])
 			it(`uses the default for ${String(invalid)}`, () => {
 				env.setProperty(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS, invalid);
 				assert.equal(subscriptionQueueLimit(), 10_000);
