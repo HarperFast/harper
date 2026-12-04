@@ -289,8 +289,8 @@ describe('MQTT publishes from one connection to one topic (harper#4614)', functi
 		const client = await connect(open, { clientId: `publish-order-durable-${++sequence}`, clean: false });
 		client.publish(
 			{ topic: `${name}/a`, value: 'first', qos: 1 },
-			{ topic: `${name}/a`, value: 'refused', qos: 2 },
-			{ topic: `${name}/a`, value: 'behind the refused one', qos: 1 },
+			{ topic: `${name}/a`, value: 'fenced', qos: 2 },
+			{ topic: `${name}/a`, value: 'behind the fenced one', qos: 1 },
 			{ topic: `${name}/b`, value: 'first', qos: 1 },
 			{ topic: `${name}/b`, value: 'next', qos: 0 }
 		);
