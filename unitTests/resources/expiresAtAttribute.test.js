@@ -4,7 +4,7 @@ const { setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
 const { makeTable: makeTableResource } = require('#src/resources/Table');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
-const { databases, catalogExpiryBackfilledBefore } = require('#src/resources/databases');
+const { databases, catalogExpiryBackfilledBefore, recordExpiryBackfill } = require('#src/resources/databases');
 const { waitFor } = require('../waitFor');
 const { setTimeout: sleep } = require('node:timers/promises');
 
@@ -360,6 +360,37 @@ describe(`@expiresAt rows expire by their entry header (${process.env.HARPER_STO
 			assert.strictEqual(Legacy.primaryStore.getEntry('after-first-copy').expiresAt, undefined);
 			assert.ok(await Legacy.get('explicit'));
 			assert.deepStrictEqual(await searchIds(Legacy), ['after-first-copy', 'explicit', 'future', 'none']);
+		});
+
+		it("dates rows by the marker of the node that converted a restored database, not this node's history", async () => {
+			for (const infoId of infoIds.splice(0)) await hdbInfo().delete(infoId);
+			const attributes = (expiresAt) => [
+				{ name: 'id', isPrimaryKey: true },
+				{ name: 'expiresAt', expiresAt },
+				{ name: 'kind', indexed: true },
+			];
+			const Restored = table({ table: 'ExpiresAtRestored', database: 'test', attributes: attributes(false) });
+			const converted = Date.now();
+			await sleep(5);
+			// explicit no-expiry writes on the node that converted this database, before its copy was restored here
+			await Restored.put('explicit-there', { id: 'explicit-there', expiresAt: Date.now() - 60_000, kind: 'a' });
+			await Restored.primaryStore.committed;
+			await sleep(5);
+			await recordDataVersion('5.1.22');
+			await recordDataVersion('5.5.0');
+			setMainIsWorker(false);
+			try {
+				table({ table: 'ExpiresAtRestored', database: 'test', attributes: attributes(true) });
+				assert.ok(recordExpiryBackfill(Restored, converted, 'expiresAt'));
+				assert.ok(await Restored.get('explicit-there'));
+				assert.deepStrictEqual(await searchIds(Restored), ['explicit-there']);
+			} finally {
+				setMainIsWorker(true);
+			}
+			Restored._armCleanupScan();
+			await sleep(50);
+			assert.ok(Restored.primaryStore.getEntry('explicit-there'), 'no pass runs over a converted database');
+			assert.strictEqual(catalogExpiryBackfilledBefore(Restored, 'expiresAt'), converted);
 		});
 	});
 });

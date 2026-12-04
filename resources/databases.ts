@@ -1291,7 +1291,11 @@ export function stampTableCreatedTime(
 	if (written) table.createdTime = createdTime;
 	return written;
 }
-/** Every row of this table older than this time has the @expiresAt `field` in its header (`recordExpiryBackfill`). */
+/**
+ * Every row of this table older than this time that held a timestamp in the @expiresAt `field` has it in its
+ * header, or was removed once past it (`recordExpiryBackfill`). The database carries it, so a restored copy keeps
+ * the conversion the node that made it did.
+ */
 export function catalogExpiryBackfilledBefore(
 	table: { dbisDB: any; tableName: string; primaryKey?: string },
 	field: string
@@ -1301,7 +1305,11 @@ export function catalogExpiryBackfilledBefore(
 	if (row?.expiryBackfilledField !== field) return;
 	return Number.isFinite(before) ? before : undefined;
 }
-/** False when the table is gone or dropping. */
+/** Whether the catalog, not only this thread's schema, has `field` as the table's @expiresAt. */
+export function catalogDeclaresExpiresAt(table: { dbisDB: any; tableName: string }, field: string): boolean {
+	return table.dbisDB?.getSync(`${table.tableName}/${field}`)?.expiresAt === true;
+}
+/** False when the table is gone or dropping, or `field` is no longer its @expiresAt. */
 export function recordExpiryBackfill(
 	table: { dbisDB: any; tableName: string; primaryKey?: string; primaryStore: any },
 	before: number,
@@ -1312,7 +1320,7 @@ export function recordExpiryBackfill(
 	if (!rootStore || !attributesDbi) return false;
 	return withCatalogWrite(rootStore, `expiry backfill of '${table.tableName}'`, () => {
 		const row = primaryCatalogRowFor(table);
-		if (!row || row.value.dropping) return false;
+		if (!row || row.value.dropping || !catalogDeclaresExpiresAt(table, field)) return false;
 		if (!(catalogExpiryBackfilledBefore(table, field) >= before))
 			attributesDbi.putSync(row.key, { ...row.value, expiryBackfilledBefore: before, expiryBackfilledField: field });
 		return true;
@@ -4704,7 +4712,6 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 
 	const hasHnswAtEntry = attributes.some((attribute) => attribute.indexed?.type === 'HNSW');
 	const declaresExpiresAt = attributes.some((attribute) => attribute.expiresAt);
-	// rows a removed @expiresAt stamped keep their expiry, so the table keeps its scan
 	const storedExpiresAt = () => {
 		if (Table?.attributes.some((attribute: any) => attribute.expiresAt)) return true;
 		for (const { value } of attributesDbi?.getRange({ start: tableName + '/', end: tableName + '0' }) ?? [])
