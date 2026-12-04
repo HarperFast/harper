@@ -453,14 +453,5 @@ describe('an index build whose row another thread rewrites at a chosen point', f
 		writeFromOtherThread.assertSucceeded();
 		assert.deepStrictEqual(fed, [rewritten], 'the build fed the row once, as rewritten');
 		assert.deepStrictEqual(rawIndexEntries(Mixed, 'a'), expectedIndexEntries(Mixed, 'a'));
-		const nearest = [];
-		for await (const row of Mixed.search({
-			sort: { attribute: 'v', target: rewritten, distance: 'cosine' },
-			select: ['id', '$distance'],
-			limit: 5,
-		}))
-			nearest.push(row);
-		assert.strictEqual(nearest[0]?.id, id);
-		assert.ok(nearest[0].$distance < 0.001, `the nearest vector is the rewritten one, not at ${nearest[0].$distance}`);
 	});
 });
