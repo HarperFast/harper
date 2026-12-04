@@ -475,6 +475,8 @@ async function prepareShutdownWills(
 		});
 		for (const connection of liveConnections) {
 			if (connection.closing) continue;
+			// as after any DISCONNECT, a packet still being handled sends no reply
+			connection.closing = true;
 			try {
 				if (connection.mqttOptions.protocolVersion >= 5) connection.send(disconnectPacket);
 			} catch (error) {
