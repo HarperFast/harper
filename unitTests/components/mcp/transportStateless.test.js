@@ -82,11 +82,11 @@ describe('mcp/transport stateless application profile (#4346)', () => {
 	});
 
 	it('initializes without a session id, writing nothing, and advertises no session-bound capability', async () => {
-		const response = await handleMcpRequest(request({ body: rpc(1, 'initialize', { protocolVersion: '2025-06-18' }) }));
+		const response = await handleMcpRequest(request({ body: rpc(1, 'initialize', { protocolVersion: '2025-11-25' }) }));
 
 		assert.equal(response.status, 200);
 		assert.equal(response.headers['Mcp-Session-Id'], undefined);
-		assert.equal(response.jsonBody.result.protocolVersion, '2025-06-18');
+		assert.equal(response.jsonBody.result.protocolVersion, '2025-11-25');
 		assert.deepEqual(response.jsonBody.result.capabilities, {
 			tools: {},
 			resources: {},
@@ -132,7 +132,7 @@ describe('mcp/transport stateless application profile (#4346)', () => {
 	});
 
 	it('accepts any supported MCP-Protocol-Version and refuses an unsupported one', async () => {
-		for (const version of [undefined, '2025-06-18', '2025-03-26']) {
+		for (const version of [undefined, '2025-11-25', '2025-06-18', '2025-03-26']) {
 			const headers = version ? { 'mcp-protocol-version': version } : {};
 			const response = await handleMcpRequest(request({ headers, body: rpc(5, 'ping') }));
 			assert.equal(response.status, 200, String(version));

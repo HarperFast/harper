@@ -1091,6 +1091,22 @@ describe('Test configValidator module', () => {
 			assert.equal(configValidator(config, true).error, undefined, 'application-only keys stay valid');
 		});
 
+		it('accepts mcp.application.urlElicitation as auto, error or result only (#4678)', () => {
+			const config = testUtils.deepClone(FAKE_CONFIG);
+			for (const urlElicitation of ['auto', 'error', 'result']) {
+				config.mcp = { application: { stateless: true, urlElicitation } };
+				assert.equal(configValidator(config, true).error, undefined, urlElicitation);
+			}
+			for (const urlElicitation of ['always', true, '']) {
+				config.mcp = { application: { urlElicitation } };
+				const message = configValidator(config, true).error?.message ?? '';
+				assert.ok(message.includes("'mcp.application.urlElicitation'"), `${urlElicitation}: ${message}`);
+			}
+			config.mcp = { operations: { urlElicitation: 'error' } };
+			const message = configValidator(config, true).error?.message ?? '';
+			assert.ok(message.includes("'mcp.operations.urlElicitation' is not allowed"), message);
+		});
+
 		it('accepts a partial mcp.application.serverCard and names the field of an invalid one (#4347)', () => {
 			const config = testUtils.deepClone(FAKE_CONFIG);
 			config.mcp = {

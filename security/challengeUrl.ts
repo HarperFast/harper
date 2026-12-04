@@ -21,5 +21,9 @@ export function isValidChallengeUrl(value: unknown): value is string {
 		return false;
 	}
 	if (url.protocol === 'https:') return true;
-	return url.protocol === 'http:' && (LOOPBACK_HOSTNAMES.has(url.hostname) || IPV4_LOOPBACK.test(url.hostname));
+	return url.protocol === 'http:' && isLoopbackHostname(url.hostname);
+}
+
+export function isLoopbackHostname(hostname: string): boolean {
+	return LOOPBACK_HOSTNAMES.has(hostname) || IPV4_LOOPBACK.test(hostname);
 }
