@@ -365,10 +365,7 @@ async function executeRemoteOperation(name: string, body: any, bypassAuth: boole
 	);
 }
 
-/**
- * The code of the error a forwarded built-in operation throws when the application state it needs is not on the worker
- * that ran it. An isolated application registers its state only on its own worker, so the operation is then tried there.
- */
+/** Thrown by a forwarded operation that needs application state its worker lacks, so the next worker is tried. */
 export const APPLICATION_STATE_MISSING = 'APPLICATION_STATE_MISSING';
 
 /**
@@ -391,29 +388,28 @@ export function runOnApplicationWorker<T extends (body: any) => any>(name: strin
 async function executeOnApplicationWorker(name: string, body: any, bypassAuth: boolean): Promise<any> {
 	const forwardBody = withoutNonForwardableFields(body);
 	const logView = forwardedLogView(body);
-	const loaded = workers.filter(
-		(worker: any) =>
-			worker.name === terms.THREAD_TYPES.HTTP && !worker.wasShutdown && worker.loadedApplications !== undefined
-	);
-	const shared = loaded.filter((worker: any) => worker.application === undefined);
+	const runnable = (worker: any) =>
+		worker.name === terms.THREAD_TYPES.HTTP &&
+		!worker.wasShutdown &&
+		!worker.loadedAcrossRelease &&
+		worker.loadedApplications !== undefined;
+	const shared = workers.filter((worker: any) => runnable(worker) && worker.application === undefined);
 	const start = rotation++;
 	const targets = [
 		...shared.map((_worker, index) => shared[(start + index) % shared.length]),
-		...loaded.filter((worker: any) => worker.application !== undefined),
+		...workers.filter((worker: any) => runnable(worker) && worker.application !== undefined),
 	];
 	let missing: any;
-	let sharedAnswered = false;
 	for (const target of targets) {
-		// every shared worker holds the same applications, so one answer speaks for all of them
-		if (sharedAnswered && target.application === undefined) continue;
+		// during a rolling deploy, workers of the old release can lack a source the new release added
+		if (!runnable(target)) continue;
 		const pending = sendExecuteRequest(name, target.threadId, forwardBody, bypassAuth, logView);
 		if (!pending) continue;
 		try {
 			return await pending;
 		} catch (error) {
 			if (error?.code !== APPLICATION_STATE_MISSING) throw error;
-			missing = error;
-			if (target.application === undefined) sharedAnswered = true;
+			missing ??= error;
 		}
 	}
 	if (missing) throw missing;

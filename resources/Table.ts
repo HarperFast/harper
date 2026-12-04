@@ -706,7 +706,6 @@ function finishDroppedTableBlobSweep(rootStore: RocksDatabase, primaryStore, lab
 			}
 		});
 }
-/** What `throttledCallToSource` returns when the source's `available()` declines to be asked. */
 const SOURCE_DECLINED = Symbol('source declined');
 
 function isServableToWaiter(entry: Entry | undefined): boolean {
@@ -16547,6 +16546,11 @@ export function makeTable(options): TableResourceClass {
 			when(
 				commitPromise,
 				() => {
+					if (awaitsStore) {
+						// a skipped write lost to another write of the record, which replaced the old copy too
+						if (stagedWrite) resolve(sharedEntry);
+						else reject(new ServerError(`Record ${id} reloaded from the source of ${tableName} was not stored`));
+					}
 					if (sharedEntry && (!stagedWrite || stagedWrite.skipped === false)) {
 						fill.outcome = sharedEntry;
 						fill.unstoredRecord = !stagedWrite && (sharedEntry.value != null || existingEntry != null);
@@ -16559,11 +16563,6 @@ export function makeTable(options): TableResourceClass {
 						} catch (error) {
 							logger.warn?.(`Error deleting blobs of record ${id} removed from ${tableName}`, error);
 						}
-					}
-					if (awaitsStore) {
-						// a skipped write lost the race to another write of the record, which the cache keeps
-						if (stagedWrite) resolve(sharedEntry);
-						else reject(new ServerError(`Record ${id} reloaded from the source of ${tableName} was not stored`));
 					}
 				},
 				(error) => {
