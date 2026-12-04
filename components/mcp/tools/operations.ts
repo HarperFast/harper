@@ -178,6 +178,7 @@ const DESTRUCTIVE_OPERATIONS: ReadonlySet<string> = new Set([
 	'drop_table',
 	'drop_attribute',
 	'delete',
+	'invalidate',
 	'delete_files_before',
 	'delete_records_before',
 	'delete_audit_logs_before',

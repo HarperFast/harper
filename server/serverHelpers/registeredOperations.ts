@@ -366,9 +366,16 @@ async function executeRemoteOperation(name: string, body: any, bypassAuth: boole
 }
 
 /**
+ * The code of the error a forwarded built-in operation throws when the application state it needs is not on the worker
+ * that ran it. An isolated application registers its state only on its own worker, so the operation is then tried there.
+ */
+export const APPLICATION_STATE_MISSING = 'APPLICATION_STATE_MISSING';
+
+/**
  * Wraps a built-in operation that needs application state, such as a table's source, which components register on
  * each worker. On a main thread that does not load applications, the operation runs on a shared HTTP worker that has
- * reported its load; that worker runs the permission check again with the forwarded `hdb_user`.
+ * reported its load, or on an isolated application's worker; that worker runs the permission check again with the
+ * forwarded `hdb_user`.
  */
 export function runOnApplicationWorker<T extends (body: any) => any>(name: string, handler: T): T {
 	const onWorker = function (body: any) {
@@ -381,21 +388,35 @@ export function runOnApplicationWorker<T extends (body: any) => any>(name: strin
 	return onWorker as T;
 }
 
-function executeOnApplicationWorker(name: string, body: any, bypassAuth: boolean): Promise<any> {
+async function executeOnApplicationWorker(name: string, body: any, bypassAuth: boolean): Promise<any> {
 	const forwardBody = withoutNonForwardableFields(body);
 	const logView = forwardedLogView(body);
-	const candidates = workers.filter(
+	const loaded = workers.filter(
 		(worker: any) =>
-			worker.name === terms.THREAD_TYPES.HTTP &&
-			worker.application === undefined &&
-			!worker.wasShutdown &&
-			worker.loadedApplications !== undefined
+			worker.name === terms.THREAD_TYPES.HTTP && !worker.wasShutdown && worker.loadedApplications !== undefined
 	);
-	for (let attempt = 0; attempt < candidates.length; attempt++) {
-		const target = candidates[rotation++ % candidates.length];
+	const shared = loaded.filter((worker: any) => worker.application === undefined);
+	const start = rotation++;
+	const targets = [
+		...shared.map((_worker, index) => shared[(start + index) % shared.length]),
+		...loaded.filter((worker: any) => worker.application !== undefined),
+	];
+	let missing: any;
+	let sharedAnswered = false;
+	for (const target of targets) {
+		// every shared worker holds the same applications, so one answer speaks for all of them
+		if (sharedAnswered && target.application === undefined) continue;
 		const pending = sendExecuteRequest(name, target.threadId, forwardBody, bypassAuth, logView);
-		if (pending) return pending;
+		if (!pending) continue;
+		try {
+			return await pending;
+		} catch (error) {
+			if (error?.code !== APPLICATION_STATE_MISSING) throw error;
+			missing = error;
+			if (target.application === undefined) sharedAnswered = true;
+		}
 	}
+	if (missing) throw missing;
 	throw new ServerError(`Operation '${name}' runs on a worker thread, and no worker thread is available`, 503);
 }
 

@@ -59,24 +59,25 @@ suite('invalidate operation', (ctx: ContextWithHarper) => {
 	});
 
 	test('a refresh keeps serving the cached copies until the source answers', async () => {
+		await setOrigin({ price: 20, hold: false });
+		for (const id of ['e', 'f']) assert.strictEqual(await cachedPrice(id), 20);
 		const { calls } = await setOrigin({ price: 21, hold: true });
-		const refreshing = operation({ ids: ['c', 'd'], refresh: true });
+		const refreshing = operation({ ids: ['e', 'f'], refresh: true });
 		await waitFor(async () => (await setOrigin({})).calls >= calls + 2, {
 			timeout: 10_000,
 			message: 'the refresh did not reach the source',
 		});
 		// the source is held: reads answer from the cached copies without waiting for it
-		assert.strictEqual(await cachedPrice('c'), 10);
-		assert.strictEqual(await cachedPrice('d'), 10);
+		assert.strictEqual(await cachedPrice('e'), 20);
+		assert.strictEqual(await cachedPrice('f'), 20);
 
 		await setOrigin({ hold: false });
 		const response = await refreshing;
 		assert.strictEqual(response.status, 200, JSON.stringify(response.body));
-		assert.deepStrictEqual(response.body.refreshed_hashes, ['c', 'd']);
+		assert.deepStrictEqual(response.body.refreshed_hashes, ['e', 'f']);
 		assert.deepStrictEqual(response.body.failed_hashes, []);
-		// the operation answers once the reloaded records are stored
-		assert.strictEqual(await cachedPrice('c'), 21);
-		assert.strictEqual(await cachedPrice('d'), 21);
+		assert.strictEqual(await cachedPrice('e'), 21);
+		assert.strictEqual(await cachedPrice('f'), 21);
 	});
 
 	test('a table without a source is refused', async () => {

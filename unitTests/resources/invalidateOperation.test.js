@@ -20,11 +20,12 @@ describe('invalidate operation', function () {
 	this.timeout(10_000);
 	let Cached;
 	let Plain;
-	let origin; // the source's current record for each id
+	let origin;
 	let sourceCalls;
 	let held; // when set, source gets wait on it
-	let failing; // ids whose source get throws
-	let failureCode; // the code of the error a failing source get throws
+	let failing;
+	let failureCode;
+	let declining;
 
 	before(async function () {
 		setupTestDBPath();
@@ -37,6 +38,9 @@ describe('invalidate operation', function () {
 		Plain = table({ table: 'InvalidatePlain', database: DATABASE, attributes });
 		Cached.sourcedFrom(
 			class Origin extends Resource {
+				static available() {
+					return !declining;
+				}
 				async get() {
 					const id = this.getId();
 					sourceCalls.push(id);
@@ -61,6 +65,7 @@ describe('invalidate operation', function () {
 		held = undefined;
 		failing = new Set();
 		failureCode = undefined;
+		declining = false;
 		// Fill the cache for 1 and 2 only. A fill commits, then releases its record lock, after the read
 		// returns, and a reload that finds the lock held takes that fill's result instead of calling the source.
 		for (const id of [1, 2]) {
@@ -163,13 +168,11 @@ describe('invalidate operation', function () {
 		assert.deepStrictEqual(result.skipped_hashes, [3]);
 		assert.deepStrictEqual(result.failed_hashes, []);
 		assert.strictEqual(result.message, '2 of 3 records successfully refreshed');
-		// the operation answers once the reloaded copies are stored
 		assert.strictEqual(cachedName(1), 'one, updated');
 		assert.strictEqual(cachedName(2), 'two, updated');
 		sourceCalls = [];
 		assert.strictEqual((await Cached.get(1)).name, 'one, updated');
 		assert.strictEqual((await Cached.get(2)).name, 'two, updated');
-		// the refreshed copies are served from the cache
 		assert.deepStrictEqual(sourceCalls, []);
 	});
 
@@ -219,6 +222,13 @@ describe('invalidate operation', function () {
 		failureCode = 'ECONNREFUSED';
 		const result = await invalidateRecords(request({ ids: [1], refresh: true }));
 		assert.deepStrictEqual(result.refreshed_hashes, []);
+		assert.deepStrictEqual(result.failed_hashes, [1]);
+		assert.strictEqual(cachedName(1), 'one');
+	});
+
+	it('with refresh, reports a source that declines to load a record and keeps its cached copy', async function () {
+		declining = true;
+		const result = await invalidateRecords(request({ ids: [1], refresh: true }));
 		assert.deepStrictEqual(result.failed_hashes, [1]);
 		assert.strictEqual(cachedName(1), 'one');
 	});

@@ -706,6 +706,9 @@ function finishDroppedTableBlobSweep(rootStore: RocksDatabase, primaryStore, lab
 			}
 		});
 }
+/** What `throttledCallToSource` returns when the source's `available()` declines to be asked. */
+const SOURCE_DECLINED = Symbol('source declined');
+
 function isServableToWaiter(entry: Entry | undefined): boolean {
 	return Boolean(
 		entry?.value &&
@@ -13477,11 +13480,10 @@ export function makeTable(options): TableResourceClass {
 		async (source, id, sourceContext, existingEntry) => {
 			// call the data source if it exists and will fulfill our request for data
 			if (source && source.get && (!source.get.reliesOnPrototype || source.prototype.get)) {
-				if (source.available?.(existingEntry) !== false) {
-					sourceContext.source = source;
-					const resolvedData = await source.get(id, sourceContext);
-					if (resolvedData) return resolvedData;
-				}
+				if (source.available?.(existingEntry) === false) return SOURCE_DECLINED;
+				sourceContext.source = source;
+				const resolvedData = await source.get(id, sourceContext);
+				if (resolvedData) return resolvedData;
 			}
 		},
 		() => {
@@ -16066,7 +16068,7 @@ export function makeTable(options): TableResourceClass {
 			});
 			clearTimeout(timer);
 			if (heldFill) heldFill.waiters--;
-			// that fill may have read the source before this request was made, or failed and left the old copy
+			// that fill may have read the source before this reload was asked for
 			if (awaitsStore) return getFromSource(source, id, primaryStore.getEntry(id), context, target, false, true);
 			const entry = primaryStore.getEntry(id);
 			if (!isServableToWaiter(entry)) {
@@ -16142,6 +16144,11 @@ export function makeTable(options): TableResourceClass {
 				let hasChanges, invalidated;
 				try {
 					updatedRecord = await throttledCallToSource(source, id, sourceContext, existingEntry);
+					if (updatedRecord === SOURCE_DECLINED) {
+						// a declined reload says nothing of whether the source still has the record
+						if (awaitsStore) throw new ServerError(`The source of ${tableName} declined to load record ${id}`, 503);
+						updatedRecord = undefined;
+					}
 					invalidated = metadataFlags & INVALIDATED;
 					const reportedVersion = sourceContext.lastModified;
 					const validReportedVersion =
@@ -16554,8 +16561,8 @@ export function makeTable(options): TableResourceClass {
 						}
 					}
 					if (awaitsStore) {
-						// a skipped write lost to a newer version of the record, which is what the cache now holds
-						if (stagedWrite) resolve(stagedWrite.skipped ? primaryStore.getEntry(id) : sharedEntry);
+						// a skipped write lost the race to another write of the record, which the cache keeps
+						if (stagedWrite) resolve(sharedEntry);
 						else reject(new ServerError(`Record ${id} reloaded from the source of ${tableName} was not stored`));
 					}
 				},
