@@ -122,15 +122,15 @@ export function planLogRead(
 				reasons.set(logName, 'not-found');
 				continue;
 			}
-		} else if (!fileCanExist(log, start.sequence)) {
+		} else if (start.sequence > 0 && !frontierHolds(log, start.sequence)) {
 			reasons.set(logName, 'not-found');
 			continue;
 		} else startPlace = { sequence: start.sequence, offset: 0 };
 		ends.set(logName, savePosition(last));
 		let bound: { sequence: number; offset: number } | undefined;
 		if (last.timestamp === 0) {
-			if (!fileCanExist(log, last.sequence)) {
-				reasons.set(logName, 'not-found');
+			if (last.sequence > 0 && !frontierHolds(log, last.sequence)) {
+				reasons.set(logName, auditStore.filePurged(log, last.sequence) ? 'purged' : 'not-found');
 				continue;
 			}
 			bound = { sequence: last.sequence, offset: 0 };
@@ -166,9 +166,13 @@ function sourceMismatch(vector: LogVector, here: PositionSource): LogPositionUnu
 	if (vector.generation !== here.generation) return 'generation';
 }
 
-/** Whether file `sequence` of the log is one it has or will write next. */
-function fileCanExist(log: TransactionLog, sequence: number): boolean {
-	return sequence <= log.getStats().currentSequenceNumber;
+/**
+ * Whether `[sequence, 0, 0]` is a position this log could have been given: no file before `sequence` is retained,
+ * and the log has that file or writes it next.
+ */
+function frontierHolds(log: TransactionLog, sequence: number): boolean {
+	const { oldestSequenceNumber, currentSequenceNumber } = log.getStats();
+	return sequence <= currentSequenceNumber && (oldestSequenceNumber === 0 || oldestSequenceNumber === sequence);
 }
 
 /** A saved position, or `[sequence, 0, 0]`: before the first transaction of that file (`committedHead`). */
