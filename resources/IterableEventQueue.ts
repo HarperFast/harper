@@ -28,8 +28,6 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 	declare currentDrainResolver: null | ((draining: boolean) => void);
 	/** Pending waitForDrain calls; with none, an empty read has no one to tell. */
 	drainWaiters = 0;
-	/** The events consumers took to end waitForDrain calls: each ends once what was queued when it began is taken. */
-	declare drainedByWaits: number;
 	/**
 	 * A consumer that pulls with getNextMessage() rather than iterating: woken when a message is queued
 	 * while the queue was empty, and expected to read until getNextMessage() returns undefined; told when
@@ -128,14 +126,12 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 				// attach loop and the resolveNext bypass), so a waiter relying on the event alone
 				// can hang forever on an already-empty queue. Poll as a fallback wakeup.
 				let settled = false;
-				const queued = this.queue.length;
 				const settle = (drained: boolean) => {
 					clearInterval(poll);
 					this.removeListener('drained', onDrained);
 					if (!settled) {
 						settled = true;
 						this.drainWaiters--;
-						if (drained) this.drainedByWaits = (this.drainedByWaits ?? 0) + queued;
 					}
 					resolve(drained);
 				};
