@@ -3,8 +3,8 @@ name: Pro YCSB Single-Node
 # No trend history and no regression alert: ubuntu-latest lands on hardware that
 # differs by up to ~2.7x in this test with no code change (ycsb-nightly.yml measured
 # the same commit that far apart on consecutive nights), so comparing one run against
-# one stored baseline alerts on unrelated PRs. The trend lives in ycsb-nightly.yml;
-# for a production-realistic comparison use the cluster YCSB (workflow_dispatch on
+# one stored baseline alerts on unrelated PRs. ycsb-nightly.yml's trend measures core,
+# not this Pro build; to compare Pro, run the cluster YCSB (workflow_dispatch on
 # pro-ycsb-cluster-nightly.yml from the branch to compare).
 
 on:
