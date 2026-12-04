@@ -137,10 +137,16 @@ describe('repairOnWorker (harper-pro#684)', () => {
 		return worker;
 	}
 
-	it('gives up on a worker that stops answering, freeing the sweep', async () => {
-		const worker = fakeWorker();
+	it('gives up on a worker that stops answering, and tells it to stop the pass', async () => {
+		const posted = [];
+		const worker = fakeWorker((message) => posted.push(message));
 		await assert.rejects(repairOnWorker(worker, 'data', 60), /stopped answering during blob repair of data/);
 		assert.equal(worker.listenerCount('exit'), 0);
+		assert.deepEqual(
+			posted.map((message) => message.type),
+			['repair-blob-data', 'repair-blob-data-cancel']
+		);
+		assert.equal(posted[1].requestId, posted[0].requestId);
 	});
 
 	it('keeps waiting on a worker that keeps reporting it is alive', async () => {

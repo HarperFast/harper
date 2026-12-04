@@ -44,7 +44,7 @@ type RepairResult = { checked: number; repaired: number; failed: number; noConne
 
 export async function repairBlobs(
 	dbName: string,
-	deps: { sleep?: (ms: number) => Promise<unknown>; now?: () => number } = {}
+	deps: { sleep?: (ms: number) => Promise<unknown>; now?: () => number; shouldStop?: () => boolean } = {}
 ): Promise<RepairResult> {
 	const database = (databases as any)[dbName];
 	if (!database) throw new Error(`Unknown database '${dbName}'`);
@@ -59,6 +59,10 @@ export async function repairBlobs(
 	let pacingSpent = false;
 
 	for await (const { tableName, table, recordId } of findIncompleteBlobRefs(database, dbName)) {
+		if (deps.shouldStop?.()) {
+			logger.warn?.('Blob repair pass for', dbName, 'was abandoned by the main thread; stopping');
+			break;
+		}
 		checked++;
 		// Refresh connection list per record — connections can change mid-sweep, and this is a
 		// cold-path operation so the overhead of re-querying is acceptable.
@@ -108,6 +112,7 @@ export async function repairBlobs(
 		let peerRepaired = false;
 		for (const connection of peerConnections) {
 			try {
+				if (peersWithoutOrigin.has(connection)) continue;
 				const entry = await connection.getRecord({
 					table,
 					id: recordId,
@@ -173,6 +178,9 @@ export async function repairBlobs(
 const REPAIR_REQUEST = 'repair-blob-data';
 const REPAIR_RESULT = 'repair-blob-data-done';
 const REPAIR_ALIVE = 'repair-blob-data-alive';
+const REPAIR_CANCEL = 'repair-blob-data-cancel';
+// Worker: passes the main thread abandoned, which must stop rather than run beside a later sweep.
+const cancelledRepairs = new Set<number>();
 const REPAIR_ALIVE_INTERVAL_MS = 30_000;
 // A pass can take hours, so the main thread gives up only on a worker that stops answering at all.
 const REPAIR_WORKER_SILENCE_MS = 5 * 60_000;
@@ -198,13 +206,20 @@ export function noteRepairAlive(message: { requestId: number }) {
 }
 onMessageByType(REPAIR_ALIVE, noteRepairAlive);
 
+onMessageByType(REPAIR_CANCEL, (message) => cancelledRepairs.add(message.requestId));
+
 onMessageByType(REPAIR_REQUEST, async (message) => {
-	const alive = setInterval(
-		() => parentPort?.postMessage({ type: REPAIR_ALIVE, requestId: message.requestId }),
-		REPAIR_ALIVE_INTERVAL_MS
-	).unref();
+	const alive = setInterval(() => {
+		try {
+			parentPort?.postMessage({ type: REPAIR_ALIVE, requestId: message.requestId });
+		} catch (error) {
+			logger.debug?.('Could not report blob repair progress for', message.database, error);
+		}
+	}, REPAIR_ALIVE_INTERVAL_MS).unref();
 	try {
-		const result = await repairBlobs(message.database);
+		const result = await repairBlobs(message.database, {
+			shouldStop: () => cancelledRepairs.has(message.requestId),
+		});
 		parentPort?.postMessage({ type: REPAIR_RESULT, requestId: message.requestId, result });
 	} catch (error) {
 		try {
@@ -219,6 +234,7 @@ onMessageByType(REPAIR_REQUEST, async (message) => {
 		}
 	} finally {
 		clearInterval(alive);
+		cancelledRepairs.delete(message.requestId);
 	}
 });
 
@@ -241,8 +257,14 @@ export function repairOnWorker(
 		const watchdog = setInterval(
 			() => {
 				const pending = repairResolvers.get(requestId);
-				if (pending && Date.now() - pending.lastHeard > silenceMs)
+				if (pending && Date.now() - pending.lastHeard > silenceMs) {
+					try {
+						worker.postMessage({ type: REPAIR_CANCEL, requestId });
+					} catch {
+						// a worker that cannot take the message cannot be running the pass either
+					}
 					settle(() => reject(new Error(`worker ${threadId} stopped answering during blob repair of ${dbName}`)));
+				}
 			},
 			Math.min(REPAIR_ALIVE_INTERVAL_MS, silenceMs / 2)
 		).unref();
