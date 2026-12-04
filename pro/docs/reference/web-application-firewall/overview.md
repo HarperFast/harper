@@ -33,16 +33,21 @@ A request matches a rule only when all conditions present in its `match` object 
 - Multiple `headers` or `query` entries must all match.
 - If `path` contains more than one of `exact`, `prefix`, and `regex`, all specified path conditions must match.
 - Header names are case-insensitive. Header values and query parameter names and values are case-sensitive.
+- An IPv4-mapped IPv6 address, such as `::ffff:203.0.113.9`, is the IPv4 address it maps, in a rule and in a client address alike. An IPv6 prefix that contains all of `::ffff:0:0/96`, such as `::/0`, also matches every IPv4 client. <VersionBadge type="changed" version="v5.5.0" />
 
 The v5.2 rule language supports positive matches only; it does not have a negation operator.
 
 Matched rules are evaluated from lowest `priority` number to highest. The first explicit `block` action or score total that reaches the configured threshold determines the block. Matching `log` rules are still logged even when another rule blocks the request.
 
-### Path normalization
+### Decoding and path normalization
+
+<VersionBadge type="changed" version="v5.5.0" />
+
+Harper percent-decodes request paths and query parameter names and values up to two times, so a value encoded twice to evade a rule, such as `%2527` for `'`, reaches the rule decoded on every surface. Authored `path.exact`, `path.prefix`, and query `name` and `value` literals are decoded the same way; a `regex` value is not decoded and runs against the decoded request value. A `%` that is not followed by two hexadecimal digits stays as it is, and the escapes around it are still decoded. Header values are not decoded.
 
 Harper normalizes both request paths and authored `path.exact` and `path.prefix` values before matching. Normalization:
 
-- Percent-decodes the path up to two times
+- Percent-decodes the path as described above
 - Resolves `.` and `..` path segments
 - Collapses duplicate slashes
 - Preserves case and meaningful trailing slashes
@@ -75,7 +80,11 @@ Regexes use RE2 to guarantee linear-time evaluation. Backreferences and lookarou
 | `log`   | Allows the request and writes a rate-limited WAF match entry to the Harper log.                                            |
 | `score` | Adds the rule's `score` to the request total. Harper blocks with `403` when the total reaches `scoreThreshold`.            |
 
-The schema also reserves `challenge`, `serve`, and `drop` actions for future versions. In v5.2, a rule using one of these actions is stored but deferred: the entire rule is excluded from the matcher and Harper logs the reason.
+The schema also reserves `challenge`, `serve`, and `drop` actions for future versions. `add_waf_rule` and `alter_waf_rule` refuse a rule that uses one of them. See [Reserved features](#reserved-features).
+
+### Match log entries
+
+`WAF blocked`, `WAF rule match (log)`, and `WAF would block` entries name the request's method, normalized path, and client address. A value that contains whitespace, a quote, a backslash, or a control character is written as a JSON string, so a request cannot add a line to the log or pose as other fields of its entry. <VersionBadge type="changed" version="v5.5.0" />
 
 ## Monitor and shadow modes
 
@@ -112,23 +121,22 @@ The WAF is designed to preserve availability:
 - If a later recompile fails, the worker keeps its previous matcher.
 - If request evaluation throws an internal error, Harper allows the request and writes a rate-limited error log.
 - Malformed rules are skipped and logged.
-- Valid rules using a reserved but unenforced feature are deferred in full rather than partially enforced.
+- A stored rule that uses a reserved feature, written before v5.5 or by a node that has not been upgraded, is deferred in full rather than partially enforced, and `list_waf_rules` lists the reasons in its `deferred` field.
 
 Use defense in depth for critical exposure: upstream network controls, TLS, authentication, and Harper role permissions remain necessary even when WAF rules are active.
 
-## v5.2 reserved features
+## Reserved features
 
-The v5.2 rule schema accepts several fields for forward compatibility:
+The rule schema reserves several fields for future versions:
 
 - `match.ja4`, `match.ja4h`, `match.model`, and `match.agent`
 - `rateLimit`
 - `challenge`, `serve`, and `drop` actions
+- the `requestBody` phase
 
-A rule using any of these fields is deferred in full and does not match or enforce in v5.2.
+`add_waf_rule` and `alter_waf_rule` refuse a rule that uses any of these, with a `400` error that names the feature. <VersionBadge type="changed" version="v5.5.0" /> In earlier versions such a rule was stored and then deferred in full.
 
 The `scope` and `provenance` fields are metadata only. They are stored and validated but do not affect matching. In particular, `scope` does not restrict a rule; use `activation` for node-level rollout.
-
-The `requestBody` phase is also reserved. Only `request` phase rules are evaluated in v5.2.
 
 ## Related
 

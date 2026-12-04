@@ -64,6 +64,14 @@ When `provenance` is omitted, Harper records the rule as human-authored and sets
 
 If the ID already exists, Harper returns `409`. Use `alter_waf_rule` to modify it.
 
+A rule that uses a [reserved feature](./overview.md#reserved-features) is refused with `400`, and the error names the feature:
+
+```json
+{
+	"error": "WAF rule block-admin-from-scanner-network would not be enforced: action 'challenge' is not enforced in this version"
+}
+```
+
 ## `alter_waf_rule`
 
 Patches an existing rule. Supply `id` plus any fields to replace. Harper combines the patch with the stored rule and validates the complete result before writing it. The rule ID cannot be changed.
@@ -86,6 +94,8 @@ Patches an existing rule. Supply `id` plus any fields to replace. Harper combine
 	"message": "Updated WAF rule block-admin-from-scanner-network"
 }
 ```
+
+`alter_waf_rule` refuses a patch whose result uses a reserved feature, and leaves the stored rule unchanged. To clear a reserved field from a stored rule, patch it to `null`.
 
 Nested objects are replaced, not deeply patched. To change one property inside `match`, `activation`, `scope`, `provenance`, or `rateLimit`, send the complete replacement object.
 
@@ -113,6 +123,8 @@ Deletes an existing rule.
 ## `list_waf_rules`
 
 Returns all stored WAF rules. The internal global-control record is not included.
+
+A stored rule that uses a reserved feature, written before v5.5 or by a node that has not been upgraded, is not enforced. Its entry has a `deferred` array with one reason per feature.
 
 ### Request
 
@@ -208,31 +220,31 @@ The control record is stored with the WAF rules and replicates to the other node
 | `id`          | Yes         | string  | -       | Unique rule identifier.                                                 |
 | `enabled`     | No          | boolean | `true`  | Set to `false` to keep the rule stored but exclude it from matching.    |
 | `priority`    | No          | number  | `0`     | Evaluation order; lower numbers run first. Must be finite.              |
-| `phase`       | Yes         | string  | -       | `request` is enforced. `requestBody` is reserved and skipped in v5.2.   |
+| `phase`       | Yes         | string  | -       | `request`. `requestBody` is reserved and refused.                       |
 | `description` | No          | string  | -       | Operator-facing description.                                            |
 | `match`       | Yes         | object  | -       | Match conditions. At least one condition is required.                   |
-| `action`      | Yes         | string  | -       | `block`, `log`, or `score`. Reserved actions are accepted but deferred. |
+| `action`      | Yes         | string  | -       | `block`, `log`, or `score`. Reserved actions are refused.               |
 | `score`       | Conditional | number  | -       | Required and finite when `action` is `score`.                           |
 | `blockStatus` | No          | number  | `403`   | HTTP status for `block`; must be from `400` through `599`.              |
 | `shadow`      | No          | boolean | `false` | Logs a would-block result for `block` and `score` without enforcing it. |
 | `activation`  | No          | object  | -       | Limits which nodes arm the rule.                                        |
 | `scope`       | No          | object  | -       | Reserved metadata only; does not restrict matching in v5.2.             |
 | `provenance`  | No          | object  | -       | Authorship metadata.                                                    |
-| `rateLimit`   | No          | object  | -       | Reserved; a rule containing it is deferred in full in v5.2.             |
+| `rateLimit`   | No          | object  | -       | Reserved; a rule containing it is refused.                              |
 
 ### Match fields
 
-| Field     | Type                 | Description                                                                                                  |
-| --------- | -------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `ip`      | `string \| string[]` | IPv4, IPv6, or CIDR values. Array entries are alternatives.                                                  |
-| `method`  | `string[]`           | HTTP methods. Matching is case-insensitive. Array entries are alternatives.                                  |
-| `path`    | object               | `exact`, `prefix`, and/or RE2-compatible `regex`. Present fields are combined with AND.                      |
-| `headers` | object[]             | Header name/value conditions. Header names are case-insensitive; all entries must match.                     |
-| `query`   | object[]             | Query parameter conditions. Names and values are percent-decoded and case-sensitive; all entries must match. |
-| `ja4`     | `string \| string[]` | Reserved; defers the complete rule in v5.2.                                                                  |
-| `ja4h`    | `string \| string[]` | Reserved; defers the complete rule in v5.2.                                                                  |
-| `model`   | object               | Reserved; defers the complete rule in v5.2.                                                                  |
-| `agent`   | object               | Reserved; defers the complete rule in v5.2.                                                                  |
+| Field     | Type                 | Description                                                                                                                      |
+| --------- | -------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `ip`      | `string \| string[]` | IPv4, IPv6, or CIDR values. Array entries are alternatives.                                                                      |
+| `method`  | `string[]`           | HTTP methods. Matching is case-insensitive. Array entries are alternatives.                                                      |
+| `path`    | object               | `exact`, `prefix`, and/or RE2-compatible `regex`. Present fields are combined with AND.                                          |
+| `headers` | object[]             | Header name/value conditions. Header names are case-insensitive; all entries must match.                                         |
+| `query`   | object[]             | Query parameter conditions. Names and values are percent-decoded up to two times and are case-sensitive; all entries must match. |
+| `ja4`     | `string \| string[]` | Reserved; a rule containing it is refused.                                                                                       |
+| `ja4h`    | `string \| string[]` | Reserved; a rule containing it is refused.                                                                                       |
+| `model`   | object               | Reserved; a rule containing it is refused.                                                                                       |
+| `agent`   | object               | Reserved; a rule containing it is refused.                                                                                       |
 
 `ip`, `headers`, and `query` arrays cannot be empty. `method` must be a non-empty array. Multiple top-level match fields are combined with AND.
 
@@ -328,7 +340,7 @@ The accepted shape is:
 
 Allowed `key` values are `ip`, `ja4`, `session`, `agent`, and `user`. `limit` and `windowMs` must be positive finite numbers.
 
-The complete rule is deferred in v5.2. No rate limiting is enforced.
+`add_waf_rule` and `alter_waf_rule` refuse a rule containing it. No rate limiting is enforced.
 
 ## Related
 

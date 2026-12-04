@@ -13,14 +13,16 @@
  * Operations (all JSON bodies):
  * - add_waf_rule    { rule }         — validates and inserts a new rule
  * - alter_waf_rule  { id, ...patch } — merges the patch into an existing rule and re-validates
+ *   (both refuse a rule the engine would compile out, naming the feature: see deferralReasons)
  * - drop_waf_rule   { id }
- * - list_waf_rules  {}
+ * - list_waf_rules  {}               — a stored rule the engine compiles out carries `deferred`
  * - set_waf_mode    { mode?, scoreThreshold? } — upserts the replicated control row (wave 2,
  *                    decision b); unspecified fields are preserved from the existing row
  */
 
 import { ClientError } from '../../utility/errors/hdbError.ts';
 import { type WafRule, validateRule } from './rules.ts';
+import { deferralReasons } from './matcher.ts';
 
 /**
  * Sentinel id of the replicated WAF control row (wave 2). It carries the global mode and is NOT a
@@ -66,6 +68,10 @@ function validateOrThrow(rule: WafRule) {
 	const problems = validateRule(rule);
 	if (problems.length > 0) {
 		throw new ClientError(`Invalid WAF rule: ${problems.join('; ')}`);
+	}
+	const deferred = deferralReasons(rule);
+	if (deferred.length > 0) {
+		throw new ClientError(`WAF rule ${rule.id} would not be enforced: ${deferred.join('; ')}`);
 	}
 }
 
@@ -136,10 +142,13 @@ export function makeWafRuleOperations(table: WafRuleStore) {
 
 		async listWafRules(request: any) {
 			requireSuperUser(request);
-			const rules: WafRule[] = [];
+			const rules: (WafRule & { deferred?: string[] })[] = [];
 			for (const { value } of table.primaryStore.getRange({})) {
 				// the control row is not a rule — filter it out of the listing (wave 2)
-				if (value && value.id !== WAF_CONTROL_ID) rules.push(value);
+				if (!value || value.id === WAF_CONTROL_ID) continue;
+				// rows stored before add/alter refused these, or replicated from a node that still accepts them
+				const deferred = deferralReasons(value);
+				rules.push(deferred.length > 0 ? { ...value, deferred } : value);
 			}
 			return rules;
 		},

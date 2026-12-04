@@ -202,11 +202,63 @@ function removeDotSegments(path: string): string {
 }
 
 /**
+ * The rule-authoring contract for encoded input: request paths, query names and query values, and
+ * the path and query literals rules compare them with, are percent-decoded up to this many times,
+ * so a value double-encoded to evade a rule (`%2527` for `'`) reaches the rule in its decoded form
+ * on every surface. Regex patterns are written against the decoded form. Header values are not
+ * decoded.
+ */
+export const MAX_DECODE_PASSES = 2;
+
+function hexDigitValue(byte: number): number {
+	if (byte >= 0x30 && byte <= 0x39) return byte - 0x30;
+	const lower = byte | 0x20;
+	if (lower >= 0x61 && lower <= 0x66) return lower - 0x57;
+	return -1;
+}
+
+/**
+ * One WHATWG percent-decode: each `%HH` becomes a byte and the bytes are read as UTF-8 (invalid
+ * sequences become U+FFFD), while a `%` not followed by two hex digits stays literal. Unlike
+ * decodeURIComponent, one malformed escape never leaves the rest of the value encoded, and nothing
+ * throws.
+ */
+function percentDecodeOnce(value: string): string {
+	const input = Buffer.from(value, 'utf8');
+	const output = Buffer.allocUnsafe(input.length);
+	let length = 0;
+	for (let i = 0; i < input.length; i++) {
+		const byte = input[i];
+		if (byte === 0x25 && i + 2 < input.length) {
+			const high = hexDigitValue(input[i + 1]);
+			const low = hexDigitValue(input[i + 2]);
+			if (high !== -1 && low !== -1) {
+				output[length++] = high * 16 + low;
+				i += 2;
+				continue;
+			}
+		}
+		output[length++] = byte;
+	}
+	return output.toString('utf8', 0, length);
+}
+
+/** Percent-decodes `value` up to MAX_DECODE_PASSES times, stopping early once it stops changing. */
+export function decodePercent(value: string): string {
+	for (let pass = 0; pass < MAX_DECODE_PASSES; pass++) {
+		if (value.indexOf('%') === -1) break;
+		const next = percentDecodeOnce(value);
+		if (next === value) break;
+		value = next;
+	}
+	return value;
+}
+
+/**
  * Canonicalizes a request/rule path into one normalized matching space so encoding- and
  * traversal-based evasions (/admin%2F, /./admin, //admin, /admin/../admin, double-encoding) can't
  * slip past a path rule. Steps, in order:
- *   1. bounded iterative percent-decoding — up to 2 decodeURIComponent passes, or until the string
- *      stops changing; a malformed-escape throw stops decoding and keeps the last good value.
+ *   1. decodePercent (bounded, see MAX_DECODE_PASSES).
  *   2. RFC 3986 §5.2.4 remove_dot_segments (resolve `.` and `..`, folding in duplicate-slash collapse).
  * A leading `/` is preserved. Deliberately NOT case-folded: case-sensitive paths are legitimate
  * app semantics and lowercasing would cause false matches. A future per-rule case-insensitive
@@ -218,21 +270,7 @@ export function canonicalizePath(path: string): string {
 	// matcher's allocation-free non-candidate path. A legit segment containing '/.' (e.g.
 	// '/.well-known') harmlessly takes the slow path and still canonicalizes to itself.
 	if (path.indexOf('%') === -1 && path.indexOf('//') === -1 && path.indexOf('/.') === -1) return path;
-	// 1. bounded iterative percent-decoding
-	let decoded = path;
-	for (let pass = 0; pass < 2; pass++) {
-		if (decoded.indexOf('%') === -1) break;
-		let next: string;
-		try {
-			next = decodeURIComponent(decoded);
-		} catch {
-			break; // malformed escape: keep the last successfully-decoded value, never throw out
-		}
-		if (next === decoded) break;
-		decoded = next;
-	}
-	// 2. resolve dot segments (duplicate-slash collapse is folded into this single pass)
-	return removeDotSegments(decoded);
+	return removeDotSegments(decodePercent(path));
 }
 
 /** Parses a dotted-quad IPv4 address to an unsigned 32-bit integer, or -1 when not IPv4. */
@@ -324,17 +362,37 @@ export function parseIpv6(ip: string): bigint | null {
 const IPV6_ALL_ONES = (1n << 128n) - 1n;
 
 /**
- * Strips an IPv4-mapped IPv6 form ("::ffff:1.2.3.4") down to the IPv4 literal.
+ * Strips the IPv4-mapped form Node sockets report ("::ffff:1.2.3.4") down to the IPv4 literal
+ * without parsing it as IPv6; every other spelling of a mapped address is folded by mappedIpv4.
  * Null-safe (M4): a non-string ip yields '' (parses as neither v4 nor v6 → no match).
- * TODO(M5, when XFF trust lands): only the canonical lowercase "::ffff:" form is stripped;
- * handle the full ::ffff:0:0/96 range (uppercase hex, "::ffff:0102:0304") once untrusted,
- * non-canonical client-supplied addresses can reach here.
  */
 function normalizeIp(ip: string): string {
 	if (typeof ip !== 'string') return '';
 	if (ip.startsWith('::ffff:') && ip.indexOf('.') !== -1) return ip.slice(7);
 	return ip;
 }
+
+/**
+ * The IPv4 address an IPv4-mapped IPv6 value (::ffff:0:0/96) stands for, or -1. Rule anchors and
+ * request addresses both go through it, so a mapped address is one IPv4 address on both sides.
+ */
+function mappedIpv4(value: bigint): number {
+	return value >> 32n === 0xffffn ? Number(value & 0xffffffffn) : -1;
+}
+
+const IPV4_MAPPED_RANGE = 0xffffn << 32n;
+
+/**
+ * Whether an IPv6 prefix contains all of ::ffff:0:0/96. parseCidr turns a prefix of /96 or longer
+ * inside that range into an IPv4 interval; a shorter one that contains it (::/0, ::ffff:0:0/80)
+ * covers every IPv4 client.
+ */
+function coversAllMappedIpv4(prefix: { value: bigint; mask: bigint; bits: number }): boolean {
+	return prefix.bits < 96 && (IPV4_MAPPED_RANGE & prefix.mask) === prefix.value;
+}
+
+/** An address that is not dotted-quad IPv4 can be IPv4-mapped only if it spells a ffff group. */
+const MAYBE_IPV4_MAPPED = /ffff/i;
 
 function lowerBound(haystack: Float64Array, length: number, needle: number): number {
 	let low = 0;
@@ -382,6 +440,12 @@ type ParsedCidr =
 /** Matches a plain base-10 non-negative integer with no sign, whitespace, or radix prefix. */
 const CANONICAL_BITS = /^[0-9]+$/;
 
+function ipv4Interval(address: number, bits: number): ParsedCidr {
+	const span = bits === 0 ? 0xffffffff : 2 ** (32 - bits) - 1;
+	const start = bits === 0 ? 0 : (address & ~span) >>> 0;
+	return { kind: 'v4', start, end: (start + span) >>> 0 };
+}
+
 export function parseCidr(cidr: string): ParsedCidr | null {
 	if (typeof cidr !== 'string') return null;
 	let address = cidr;
@@ -400,14 +464,16 @@ export function parseCidr(cidr: string): ParsedCidr | null {
 	if (v4 !== -1) {
 		if (bits === -1) bits = 32;
 		if (bits > 32) return null;
-		const span = bits === 0 ? 0xffffffff : 2 ** (32 - bits) - 1;
-		const start = bits === 0 ? 0 : (v4 & ~span) >>> 0;
-		return { kind: 'v4', start, end: (start + span) >>> 0 };
+		return ipv4Interval(v4, bits);
 	}
 	const v6 = parseIpv6(address);
 	if (v6 === null) return null;
 	if (bits === -1) bits = 128;
 	if (bits > 128) return null;
+	// A prefix shorter than /96 spans more than the mapped range, so it stays an IPv6 prefix, and
+	// a mapped request address (looked up as IPv4) does not reach it.
+	const mapped = mappedIpv4(v6);
+	if (mapped !== -1 && bits >= 96) return ipv4Interval(mapped, bits - 96);
 	const mask = bits === 0 ? 0n : (IPV6_ALL_ONES << BigInt(128 - bits)) & IPV6_ALL_ONES;
 	return { kind: 'v6', value: v6 & mask, mask, bits };
 }
@@ -479,18 +545,9 @@ export function parseQueryString(query: string): Map<string, string | string[]> 
 			name = pair.slice(0, eq);
 			value = pair.slice(eq + 1);
 		}
-		// Decode name and value independently: a malformed escape in one must not leave the other in a
-		// mixed decoded/raw state. Each keeps its raw form on failure.
-		try {
-			name = decodeURIComponent(name.replaceAll('+', ' '));
-		} catch {
-			// keep the raw name when percent-decoding fails
-		}
-		try {
-			value = decodeURIComponent(value.replaceAll('+', ' '));
-		} catch {
-			// keep the raw value when percent-decoding fails
-		}
+		// '+' means space only in the form-encoded wire text, so it is mapped before any decode pass.
+		name = decodePercent(name.indexOf('+') === -1 ? name : name.replaceAll('+', ' '));
+		value = decodePercent(value.indexOf('+') === -1 ? value : value.replaceAll('+', ' '));
 		const existing = result.get(name);
 		if (existing === undefined) result.set(name, value);
 		else if (Array.isArray(existing)) existing.push(value);
@@ -499,15 +556,26 @@ export function parseQueryString(query: string): Map<string, string | string[]> 
 	return result;
 }
 
+/** Decodes a query condition's literals with the request's own decoding, as path literals are. */
+function compileQueryCheck(
+	entry: WafNamedValueMatch,
+	errors: string[]
+): { name: string; check: HeaderCheck } | undefined {
+	let regex: RegExp | undefined;
+	if (entry.op === 'regex') {
+		regex = compileRuleRegex(entry.value!, `match.query[${entry.name}]`, errors);
+		if (!regex) return undefined;
+	}
+	const value = entry.value == null ? '' : entry.op === 'regex' ? entry.value : decodePercent(entry.value);
+	return { name: decodePercent(entry.name), check: { op: entry.op, value, regex, ruleIndex: -1 } };
+}
+
 function makeQueryResidual(query: WafNamedValueMatch[], errors: string[]): ResidualCheck | undefined {
 	const checks: { name: string; check: HeaderCheck }[] = [];
 	for (const entry of query) {
-		let regex: RegExp | undefined;
-		if (entry.op === 'regex') {
-			regex = compileRuleRegex(entry.value!, `match.query[${entry.name}]`, errors);
-			if (!regex) return undefined;
-		}
-		checks.push({ name: entry.name, check: { op: entry.op, value: entry.value ?? '', regex, ruleIndex: -1 } });
+		const compiled = compileQueryCheck(entry, errors);
+		if (!compiled) return undefined;
+		checks.push(compiled);
 	}
 	return (request) => {
 		if (request.query === undefined || request.query.length === 0) return false;
@@ -558,14 +626,23 @@ export interface CompileOptions {
 const DEFERRED_ACTIONS = new Set<string>(['challenge', 'serve', 'drop']);
 
 /**
+ * Only the schema's phases reach validateRule: a restored row with an out-of-schema phase value
+ * (a BigInt, say) is skipped rather than formatted into a problem message.
+ */
+function isKnownPhase(phase: unknown): boolean {
+	return phase === 'request' || phase === 'requestBody';
+}
+
+/**
  * Reasons a VALID rule is DEFERRED (compiled out, not enforced) by the v1 engine — see decision a.
  * Returns an empty array when the rule uses only v1-enforceable features. A deferred rule is never
  * partially enforced: any single deferred feature removes the whole rule from the matcher.
  * NOTE: scope and provenance are reserved METADATA in v1 — validated + persisted, NOT enforced, and
  * deliberately do NOT cause deferral (a rule with scope/provenance still compiles and enforces).
  */
-function deferralReasons(rule: WafRule): string[] {
+export function deferralReasons(rule: WafRule): string[] {
 	const reasons: string[] = [];
+	if (rule.phase === 'requestBody') reasons.push(`phase 'requestBody' is not enforced in this version`);
 	if (DEFERRED_ACTIONS.has(rule.action)) reasons.push(`action '${rule.action}' is not enforced in this version`);
 	const match = rule.match;
 	if (match) {
@@ -618,7 +695,7 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 	// all index building, since nothing is ever evaluated.
 	if (mode === 'off') {
 		for (const rule of rules) {
-			if (!rule || rule.enabled === false || rule.phase !== 'request') continue;
+			if (!rule || rule.enabled === false || !isKnownPhase(rule.phase)) continue;
 			const problems = validateRule(rule);
 			if (problems.length > 0) {
 				invalidRules.set(String(rule.id), problems);
@@ -656,7 +733,7 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 
 	for (const rule of rules) {
 		if (!rule || rule.enabled === false) continue;
-		if (rule.phase !== 'request') continue; // requestBody phase: future work
+		if (!isKnownPhase(rule.phase)) continue;
 		const problems = validateRule(rule);
 		if (problems.length > 0) {
 			invalidRules.set(String(rule.id), problems);
@@ -710,7 +787,11 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 				}
 				if (parsed.kind === 'v4') staged.v4.push({ start: parsed.start, end: parsed.end });
 				else if (parsed.bits === 128) staged.v6Exact.push(parsed.value);
-				else staged.v6Prefix.push({ value: parsed.value, mask: parsed.mask });
+				else {
+					staged.v6Prefix.push({ value: parsed.value, mask: parsed.mask });
+					// IPv4 clients are looked up only in the v4 index; their mapped addresses all lie in this prefix
+					if (coversAllMappedIpv4(parsed)) staged.v4.push({ start: 0, end: 0xffffffff });
+				}
 			}
 			if (allParsed) anchored = true;
 		}
@@ -765,10 +846,9 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 			// anchor on the first query condition (checked against the once-per-request parsed
 			// params); any further query conditions become a residual
 			const [first, ...rest] = match.query;
-			let regex: RegExp | undefined;
-			if (first.op === 'regex') regex = compileRuleRegex(first.value!, `match.query[${first.name}]`, errors);
-			if (first.op !== 'regex' || regex) {
-				staged.query = { name: first.name, check: { op: first.op, value: first.value ?? '', regex } };
+			const compiled = compileQueryCheck(first, errors);
+			if (compiled) {
+				staged.query = compiled;
 				if (rest.length > 0) {
 					const residual = makeQueryResidual(rest, errors);
 					if (residual) residuals.push(residual);
@@ -915,7 +995,16 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 		const rawIp = request.ip;
 		if (typeof rawIp === 'string' && (v4Count > 0 || hasV6Rules)) {
 			const ip = normalizeIp(rawIp);
-			const v4value = parseIpv4(ip);
+			let v4value = parseIpv4(ip);
+			let v6value: bigint | null = null;
+			if (v4value === -1 && (hasV6Rules || MAYBE_IPV4_MAPPED.test(ip))) {
+				v6value = parseIpv6(ip);
+				const mapped = v6value === null ? -1 : mappedIpv4(v6value);
+				if (mapped !== -1) {
+					v4value = mapped;
+					v6value = null;
+				}
+			}
 			if (v4value !== -1) {
 				if (v4Count > 0) {
 					let i = lowerBound(v4Starts, v4Count, v4value) - 1;
@@ -925,7 +1014,6 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 					}
 				}
 			} else if (hasV6Rules) {
-				const v6value = parseIpv6(ip);
 				if (v6value !== null) {
 					const exactList = v6Exact.get(v6value.toString());
 					if (exactList) for (const ruleIndex of exactList) candidateBuffer[candidateCount++] = ruleIndex;

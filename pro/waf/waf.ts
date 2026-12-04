@@ -202,6 +202,30 @@ const requestInfo: WafRequestInfo & {
 	},
 };
 
+// A request value that could end a log line or pose as further fields of it: whitespace (the
+// fields' separator), C0, DEL, C1, and the quote and backslash the quoted form uses.
+// eslint-disable-next-line no-control-regex -- deliberate: these are the characters to escape
+const LOG_UNSAFE = /["\\\s\x00-\x1f\x7f-\x9f]/;
+const LEFT_RAW_BY_JSON = /[\x7f-\x9f\u2028\u2029]/g;
+
+/**
+ * Renders a request-derived value for a log line: as itself when it is safe, else JSON-quoted with
+ * the characters JSON.stringify leaves raw also escaped. A plain value never contains a quote, so
+ * the two forms cannot be confused (CWE-117).
+ */
+export function logValue(value: unknown): string {
+	const text = String(value);
+	if (!LOG_UNSAFE.test(text)) return text;
+	return JSON.stringify(text).replace(
+		LEFT_RAW_BY_JSON,
+		(character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`
+	);
+}
+
+function describeRequest(request: any): string {
+	return `${logValue(request.method)} ${logValue(requestInfo.path)} from ${logValue(request.ip)}`;
+}
+
 /**
  * Main-thread init: define the rule table and register the dedicated management operations
  * (the operations API only runs on the main thread in v5.1+). Generic CRUD operations cannot
@@ -388,10 +412,7 @@ export function start(options: WafComponentOptions) {
 		if (shadowRuleIds === undefined || shadowRuleIds.length === 0) return;
 		const { allow, summary } = rateLimiter.consume(shadowRuleIds[0], now);
 		if (summary) logger.info?.(summary);
-		if (allow)
-			logger.info?.(
-				`WAF would block ${request.method} ${requestInfo.path} from ${request.ip} (shadow rules: ${shadowRuleIds.join(', ')})`
-			);
+		if (allow) logger.info?.(`WAF would block ${describeRequest(request)} (shadow rules: ${shadowRuleIds.join(', ')})`);
 	}
 
 	// --- request-phase middleware, as early in the chain as possible ---
@@ -432,7 +453,7 @@ export function start(options: WafComponentOptions) {
 				if (summary) logger.info?.(summary);
 				if (allow)
 					logger.info?.(
-						`WAF blocked ${request.method} ${requestInfo.path} from ${request.ip} (rules: ${decision.ruleIds.join(', ')}${decision.score !== undefined ? `, score ${decision.score}` : ''})`
+						`WAF blocked ${describeRequest(request)} (rules: ${decision.ruleIds.join(', ')}${decision.score !== undefined ? `, score ${decision.score}` : ''})`
 					);
 				// Enforcement short-circuits, telemetry must not: log-action rules that also matched
 				// this request are still recorded (rate-limited) even though the request is blocked.
@@ -442,7 +463,7 @@ export function start(options: WafComponentOptions) {
 					if (logGate.summary) logger.warn?.(logGate.summary);
 					if (logGate.allow)
 						logger.warn?.(
-							`WAF rule match (log) ${request.method} ${requestInfo.path} from ${request.ip} (rules: ${logRuleIds.join(', ')}) [request blocked by ${decision.ruleIds.join(', ')}]`
+							`WAF rule match (log) ${describeRequest(request)} (rules: ${logRuleIds.join(', ')}) [request blocked by ${decision.ruleIds.join(', ')}]`
 						);
 				}
 				// Shadow would-block preview alongside a real block (rate-limited).
@@ -468,9 +489,7 @@ export function start(options: WafComponentOptions) {
 				const { allow, summary } = rateLimiter.consume(decision.ruleIds[0], now);
 				if (summary) logger.warn?.(summary);
 				if (allow)
-					logger.warn?.(
-						`WAF rule match (log) ${request.method} ${requestInfo.path} from ${request.ip} (rules: ${decision.ruleIds.join(', ')})`
-					);
+					logger.warn?.(`WAF rule match (log) ${describeRequest(request)} (rules: ${decision.ruleIds.join(', ')})`);
 			}
 			logWouldBlock(decision.shadowRuleIds, request, now);
 			return nextHandler(request);
