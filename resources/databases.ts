@@ -6924,6 +6924,7 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 						break;
 					}
 					if (chunk.rows === 0) break;
+					refusalsOfOneRow = 0;
 					chunkLimit = Math.min(chunkLimit << 1, INDEXING_YIELD_INTERVAL);
 					for (let i = 0; i < chunk.errors.length; i += 2) onIndexingThrew(chunk.errors[i], chunk.errors[i + 1]);
 					// A custom index is fed each row once, so not inside a transaction that may be read again, and
