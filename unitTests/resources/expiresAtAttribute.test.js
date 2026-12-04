@@ -297,13 +297,18 @@ describe(`@expiresAt rows expire by their entry header (${process.env.HARPER_STO
 		after(async () => {
 			for (const infoId of infoIds) await hdbInfo().delete(infoId);
 		});
+		const attributes = (expiresAt) => [
+			{ name: 'id', isPrimaryKey: true },
+			{ name: 'expiresAt', expiresAt },
+			{ name: 'kind', indexed: true },
+		];
+		// as 5.1 left it: the catalog declares the field @expiresAt and its rows keep their expiry in the field alone
+		function declareInCatalog(Table) {
+			const key = `${Table.tableName}/expiresAt`;
+			Table.dbisDB.putSync(key, { ...Table.dbisDB.getSync(key), expiresAt: true });
+		}
 
 		it('keeps its field expiry, before and after the backfill; a later explicit no-expiry write is left alone', async () => {
-			const attributes = (expiresAt) => [
-				{ name: 'id', isPrimaryKey: true },
-				{ name: 'expiresAt', expiresAt },
-				{ name: 'kind', indexed: true },
-			];
 			const Legacy = table({ table: 'ExpiresAtLegacy', database: 'test', attributes: attributes(false) });
 			const pastField = Date.now() - 60_000;
 			const futureField = Date.now() + 3_600_000;
@@ -329,6 +334,7 @@ describe(`@expiresAt rows expire by their entry header (${process.env.HARPER_STO
 			await recordDataVersion('5.1.22');
 			await recordDataVersion('5.5.0');
 			await sleep(5);
+			declareInCatalog(Legacy);
 
 			// a thread that does not own the cleanup never backfills: until the owner has, the field alone hides the row
 			setMainIsWorker(false);
@@ -364,11 +370,6 @@ describe(`@expiresAt rows expire by their entry header (${process.env.HARPER_STO
 
 		it("dates rows by the marker of the node that converted a restored database, not this node's history", async () => {
 			for (const infoId of infoIds.splice(0)) await hdbInfo().delete(infoId);
-			const attributes = (expiresAt) => [
-				{ name: 'id', isPrimaryKey: true },
-				{ name: 'expiresAt', expiresAt },
-				{ name: 'kind', indexed: true },
-			];
 			const Restored = table({ table: 'ExpiresAtRestored', database: 'test', attributes: attributes(false) });
 			const converted = Date.now();
 			await sleep(5);
@@ -378,10 +379,11 @@ describe(`@expiresAt rows expire by their entry header (${process.env.HARPER_STO
 			await sleep(5);
 			await recordDataVersion('5.1.22');
 			await recordDataVersion('5.5.0');
+			declareInCatalog(Restored);
+			assert.ok(recordExpiryBackfill(Restored, converted, 'expiresAt'));
 			setMainIsWorker(false);
 			try {
 				table({ table: 'ExpiresAtRestored', database: 'test', attributes: attributes(true) });
-				assert.ok(recordExpiryBackfill(Restored, converted, 'expiresAt'));
 				assert.ok(await Restored.get('explicit-there'));
 				assert.deepStrictEqual(await searchIds(Restored), ['explicit-there']);
 			} finally {
@@ -391,6 +393,42 @@ describe(`@expiresAt rows expire by their entry header (${process.env.HARPER_STO
 			await sleep(50);
 			assert.ok(Restored.primaryStore.getEntry('explicit-there'), 'no pass runs over a converted database');
 			assert.strictEqual(catalogExpiryBackfilledBefore(Restored, 'expiresAt'), converted);
+		});
+
+		it('gives no expiry to rows written before the table declared @expiresAt', async () => {
+			for (const infoId of infoIds.splice(0)) await hdbInfo().delete(infoId);
+			const Gained = table({ table: 'ExpiresAtGained', database: 'test', attributes: attributes(false) });
+			await Gained.put('historical', { id: 'historical', expiresAt: Date.now() - 60_000, kind: 'a' });
+			await Gained.primaryStore.committed;
+			await sleep(5);
+			await recordDataVersion('5.1.22');
+			await recordDataVersion('5.5.0');
+			table({ table: 'ExpiresAtGained', database: 'test', attributes: attributes(true) });
+			assert.strictEqual(catalogExpiryBackfilledBefore(Gained, 'expiresAt'), 0);
+			await Gained.put('session', { id: 'session', expiresAt: Date.now() - 1_000, kind: 'a' });
+			await Gained.primaryStore.committed;
+			assert.ok(await Gained.get('historical'));
+			assert.deepStrictEqual(await searchIds(Gained), ['historical']);
+			Gained._armCleanupScan();
+			await sleep(50);
+			assert.ok(Gained.primaryStore.getEntry('historical'));
+		});
+
+		it('converts nothing on a node installed at a version that copies the field', async () => {
+			for (const infoId of infoIds.splice(0)) await hdbInfo().delete(infoId);
+			const Copied = table({ table: 'ExpiresAtCopiedOnly', database: 'test', attributes: attributes(false) });
+			// field-only rows such a node did not write itself: written elsewhere with explicit no-expiry, or by 5.1
+			await Copied.put('elsewhere', { id: 'elsewhere', expiresAt: Date.now() - 60_000, kind: 'a' });
+			await Copied.primaryStore.committed;
+			declareInCatalog(Copied);
+			await sleep(5);
+			await recordDataVersion('5.2.0');
+			table({ table: 'ExpiresAtCopiedOnly', database: 'test', attributes: attributes(true) });
+			await waitFor(() => catalogExpiryBackfilledBefore(Copied, 'expiresAt') !== undefined, 10_000);
+			assert.strictEqual(catalogExpiryBackfilledBefore(Copied, 'expiresAt'), 0);
+			assert.ok(await Copied.get('elsewhere'));
+			assert.deepStrictEqual(await searchIds(Copied), ['elsewhere']);
+			assert.ok(Copied.primaryStore.getEntry('elsewhere'));
 		});
 	});
 });

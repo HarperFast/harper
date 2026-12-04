@@ -1305,6 +1305,37 @@ export function catalogExpiryBackfilledBefore(
 	if (row?.expiryBackfilledField !== field) return;
 	return Number.isFinite(before) ? before : undefined;
 }
+/**
+ * The time before which a row of this table with no header expiry keeps it in the @expiresAt `field`: the
+ * backfill marker, else the cutoff the first node that backfilled it recorded (`recordExpiryCutoff`).
+ */
+export function catalogExpiryCutoff(
+	table: { dbisDB: any; tableName: string; primaryKey?: string },
+	field: string
+): number | undefined {
+	const backfilledBefore = catalogExpiryBackfilledBefore(table, field);
+	if (backfilledBefore !== undefined) return backfilledBefore;
+	const row = primaryCatalogRowFor(table)?.value;
+	if (row?.expiryCutoffField !== field) return;
+	return Number.isFinite(row.expiryCutoff) ? row.expiryCutoff : undefined;
+}
+/** Keeps a cutoff the catalog already has; false when the table is gone or dropping, or `field` is not its @expiresAt. */
+export function recordExpiryCutoff(
+	table: { dbisDB: any; tableName: string; primaryKey?: string; primaryStore: any },
+	cutoff: number,
+	field: string
+): boolean {
+	const rootStore = table.primaryStore?.rootStore;
+	const attributesDbi = table.dbisDB;
+	if (!rootStore || !attributesDbi) return false;
+	return withCatalogWrite(rootStore, `expiry cutoff of '${table.tableName}'`, () => {
+		const row = primaryCatalogRowFor(table);
+		if (!row || row.value.dropping || !catalogDeclaresExpiresAt(table, field)) return false;
+		if (catalogExpiryCutoff(table, field) === undefined)
+			attributesDbi.putSync(row.key, { ...row.value, expiryCutoff: cutoff, expiryCutoffField: field });
+		return true;
+	});
+}
 /** Whether the catalog, not only this thread's schema, has `field` as the table's @expiresAt. */
 export function catalogDeclaresExpiresAt(table: { dbisDB: any; tableName: string }, field: string): boolean {
 	return table.dbisDB?.getSync(`${table.tableName}/${field}`)?.expiresAt === true;
@@ -4712,6 +4743,10 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 
 	const hasHnswAtEntry = attributes.some((attribute) => attribute.indexed?.type === 'HNSW');
 	const declaresExpiresAt = attributes.some((attribute) => attribute.expiresAt);
+	const expiresAtField: string | undefined = attributes.find((attribute) => attribute.expiresAt)?.name;
+	// An existing table whose catalog does not yet declare @expiresAt (5.1 persisted the declared attribute): only
+	// rows written from now on carry it, so no row keeps its expiry in the field alone
+	let gainsExpiresAt = false;
 	const storedExpiresAt = () => {
 		if (Table?.attributes.some((attribute: any) => attribute.expiresAt)) return true;
 		for (const { value } of attributesDbi?.getRange({ start: tableName + '/', end: tableName + '0' }) ?? [])
@@ -5556,8 +5591,8 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 			if (declaresExpiresAt) {
 				primaryKeyAttribute.expiryScan = true;
 				// every row of a new table is written with its @expiresAt field already in its header
-				primaryKeyAttribute.expiryBackfilledBefore = Date.now();
-				primaryKeyAttribute.expiryBackfilledField = attributes.find((attribute) => attribute.expiresAt).name;
+				primaryKeyAttribute.expiryBackfilledBefore = 0;
+				primaryKeyAttribute.expiryBackfilledField = expiresAtField;
 			}
 			Table = makeTable({
 				isBranch: Boolean(target.branch),
@@ -5599,6 +5634,10 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 		}
 		const indices = Table.indices;
 		attributesDbi ??= internalDbisFor(rootStore, target);
+		gainsExpiresAt =
+			expiresAtField !== undefined &&
+			!deferredPrimaryRow &&
+			attributesDbi.getSync(`${tableName}/${expiresAtField}`)?.expiresAt !== true;
 		// Any custom index is reopened: openIndex builds its state from the options.
 		const indexFor = (dbiKey: string, attribute: any) => {
 			const current = indices[attribute.name];
@@ -6185,6 +6224,7 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 				(replicaExpiration != null && replicaExpiration !== attributeDescriptor.replicaExpiration) ||
 				(replicaRefreshFraction != null && replicaRefreshFraction !== attributeDescriptor.replicaRefreshFraction) ||
 				(!attributeDescriptor.expiryScan && (declaresExpiresAt || storedExpiresAt())) ||
+				gainsExpiresAt ||
 				attribute.type !== attributeDescriptor.type)
 		) {
 			exclusiveLock();
@@ -6206,6 +6246,10 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 				storedExpiresAt()
 			)
 				updatedPrimaryAttribute.expiryScan = true;
+			if (gainsExpiresAt) {
+				updatedPrimaryAttribute.expiryBackfilledBefore = 0;
+				updatedPrimaryAttribute.expiryBackfilledField = expiresAtField;
+			}
 			if (expiration) updatedPrimaryAttribute.expiration = expiration;
 			else if (expiration === 0) delete updatedPrimaryAttribute.expiration;
 			if (eviction) updatedPrimaryAttribute.eviction = eviction;
