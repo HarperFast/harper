@@ -1,5 +1,6 @@
 import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import {
 	serialize,
 	serializeMessage,
@@ -14,7 +15,14 @@ import { addAnalyticsListener, recordAction, recordActionBinary } from '../resou
 import * as harperLogger from '../utility/logging/harper_logger.ts';
 import { ServerError, ClientError } from '../utility/errors/hdbError.ts';
 import { Resources } from '../resources/Resources.ts';
-import { Resource, WRITE_CONDITION, missingMethod, allowedMethods } from '../resources/Resource.ts';
+import {
+	Resource,
+	WRITE_CONDITION,
+	missingMethod,
+	allowedMethods,
+	searchOpening,
+	releaseSearchOpening,
+} from '../resources/Resource.ts';
 import { IterableEventQueue } from '../resources/IterableEventQueue.ts';
 import { transaction } from '../resources/transaction.ts';
 import { Headers, mergeHeaders, addVaryHeader } from '../server/serverHelpers/Headers.ts';
@@ -30,6 +38,7 @@ import {
 } from '../security/deferredAuthentication.ts';
 import { toCloseReason } from './serverHelpers/webSocketCloseReason.ts';
 import { completeMultipartBody, cancelMultipartBody } from './serverHelpers/multipartForm.ts';
+import { resumeTableEventStream } from './serverHelpers/eventStreamResume.ts';
 
 import { Request } from '../server/serverHelpers/Request.ts';
 import { RequestTarget } from '../resources/RequestTarget.ts';
@@ -244,7 +253,9 @@ function isDeferredRead(data): boolean {
 
 function discardReadResponse(response, sourceData) {
 	try {
+		const opening = searchOpening(sourceData);
 		if (typeof sourceData?.onDone === 'function') ownDiscard(sourceData.onDone());
+		else if (opening?.release) releaseSearchOpening(opening);
 		else if (!closesSourceOnDiscard(response.body) && isDeferredRead(sourceData)) {
 			// A serializer that never started never opened the source; return() on a fresh iterator is how one
 			// without onDone (a transform of search results) releases what it holds.
@@ -258,6 +269,42 @@ function discardReadResponse(response, sourceData) {
 	} finally {
 		discardSerializedStream(response.body);
 	}
+}
+
+// An awaited opening started every search a concatenation joined, and its cursor closes only the one it is reading.
+function releaseWithBody(response, opening, serialized: boolean) {
+	let body = response.body;
+	if (typeof body?.then === 'function') {
+		// Node ends the reply with what the promise settles to, so it is left as it is
+		body.then((settled) => watchBody(settled, opening, serialized)).catch(() => releaseSearchOpening(opening));
+		return;
+	}
+	// every transport adapts a non-stream async-iterable body with Readable.from; adapting it here lets the release see it end
+	if (
+		serialized &&
+		body?.[Symbol.asyncIterator] &&
+		typeof body.pipe !== 'function' &&
+		!(body instanceof ReadableStream)
+	)
+		response.body = body = Readable.from(body);
+	watchBody(body, opening, serialized);
+}
+
+function watchBody(body, opening, serialized: boolean) {
+	if (typeof body?.once === 'function') body.once('close', () => releaseSearchOpening(opening, body.readableEnded));
+	// a complete body REST serialized has read whatever it was going to
+	else if (!isProducedBody(body)) releaseSearchOpening(opening, serialized && body != null);
+}
+
+// a stream, a Web stream or another iterable: a transport has yet to produce it
+function isProducedBody(body): boolean {
+	return Boolean(
+		body &&
+		typeof body === 'object' &&
+		!(body instanceof Uint8Array) &&
+		!Array.isArray(body) &&
+		(body[Symbol.asyncIterator] || body[Symbol.iterator] || typeof body.pipe === 'function')
+	);
 }
 
 function ownDiscard(result) {
@@ -340,6 +387,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 	const conditionalRead =
 		preconditionsEnabled && (method === 'GET' || method === 'HEAD') && hasPreconditions(headersObject);
 	let writeCondition;
+	let openedSearch;
 	// declared outside the try so a thrown Response is serialized against the same target
 	let target: RequestTarget;
 	let resource: typeof Resource;
@@ -349,6 +397,10 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 			status: undefined,
 			headers,
 		};
+		const lastEventId = headersObject['last-event-id'];
+		// a repeated header reads as Node joins one, on every server
+		if (lastEventId !== undefined)
+			request.lastEventId = Array.isArray(lastEventId) ? lastEventId.join(', ') : lastEventId;
 		const url = request.url.slice(1);
 
 		if (url !== OPENAPI_DOMAIN) {
@@ -559,6 +611,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 					return completeMultipartBody(request.data, undefined);
 				case 'CONNECT':
 					// websockets? and event-stream
+					if (isSse) resumeTableEventStream(resource, target, request);
 					return completeMultipartBody(
 						request.data,
 						resource.connect ? resource.connect(target, null, request) : missingMethod(resource, 'connect')
@@ -613,6 +666,11 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 			await writeCondition.release();
 			writeCondition.release = undefined;
 		}
+		// a write has committed, and a failure status would deny it
+		if (method === 'GET' || method === 'HEAD' || method === 'QUERY') {
+			openedSearch = searchOpening(responseData);
+			if (openedSearch) await openedSearch;
+		}
 		let status = request.response.status;
 		let lastModification = request.lastModified;
 		let deferredRead = false;
@@ -636,6 +694,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 				target,
 				resource
 			);
+			if (openedSearch) releaseWithBody(response, openedSearch, !responseData.body);
 			const startup = readStreamStartup(response.body, request.method, method);
 			if (startup) await startup;
 			if (deferred) {
@@ -719,6 +778,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 				serializationTarget(method, target, responseObject.status),
 				resource
 			);
+			if (openedSearch) releaseWithBody(responseObject, openedSearch, true);
 			const startup = readStreamStartup(responseObject.body, request.method, method);
 			if (startup) await startup;
 			if (deferredRead) {
@@ -740,6 +800,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 		return response;
 	} catch (error) {
 		cancelMultipartBody(request.data);
+		if (openedSearch) releaseSearchOpening(openedSearch);
 		error ??= new Error('Unknown error occurred');
 		// a thrown Response short-circuits as the response, the same as returning one
 		if (error instanceof Response) {
@@ -839,6 +900,14 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 const startedMounts = new Set<string>();
 let addedMetrics;
 let connectionCount = 0;
+function reportConnections(metrics) {
+	if (connectionCount > 0)
+		metrics.push({
+			metric: 'ws-connections',
+			connections: connectionCount,
+			byThread: true,
+		});
+}
 
 export function handleApplication(scope: import('../components/Scope.ts').Scope) {
 	const httpOptions = scope.options.getAll();
@@ -870,14 +939,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 			const incomingMessages = new IterableEventQueue();
 			if (!addedMetrics) {
 				addedMetrics = true;
-				addAnalyticsListener((metrics) => {
-					if (connectionCount > 0)
-						metrics.push({
-							metric: 'ws-connections',
-							connections: connectionCount,
-							byThread: true,
-						});
-				});
+				addAnalyticsListener(reportConnections);
 			}
 			// TODO: We should set a lower keep-alive ws.socket.setKeepAlive(600000);
 			let hasError;

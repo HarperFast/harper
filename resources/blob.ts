@@ -162,6 +162,7 @@ let encodeForStorageForRecordId: number = undefined; // only enable encoding of 
 let promisedWrites: Array<Promise<void>>;
 let currentStore: any; // the root store of the database we are currently encoding for
 export let blobsWereEncoded = false; // keep track of whether blobs were encoded with file paths
+let restagedBlobSizes: Map<string, number> | undefined;
 // the header is 8 bytes
 const DEFAULT_BLOB_READ_TIMEOUT = 20000;
 /**
@@ -2836,7 +2837,7 @@ export async function deleteBlobPaths(paths: Iterable<string>): Promise<void> {
  * recursively delete a directory and all of its contents, but do it one at a time, so that we don't run out of memory and hog resources
  * @param path
  */
-async function rimrafSteadily(path: string): Promise<unknown[]> {
+export async function rimrafSteadily(path: string): Promise<unknown[]> {
 	if (!existsSync(path)) return [];
 	const failures: unknown[] = [];
 	for (const entry of await readdir(path, { withFileTypes: true })) {
@@ -2904,6 +2905,41 @@ function generateFilePath(storageInfo: StorageInfo) {
 	storageInfo.filePath = filePath;
 }
 const idIncrementers = new Map<RootDatabase, BigInt64Array>();
+/**
+ * Audit metadata at or above every blob file id this database's records reference. The counter seeds from
+ * the highest file in the blob roots, which an engine-only restore can leave below ids its records already
+ * reference, so a restore's proof raises this and the seed takes whichever is higher. RocksDB only.
+ */
+const BLOB_FILE_ID_FLOOR_KEY = Symbol.for('blob-file-id-floor');
+
+/** Throws rather than read an unreadable floor as none, which would hand out ids restored records reference. */
+export function readBlobFileIdFloor(auditStore: any): number {
+	const stored: any = auditStore?.getBinary?.(BLOB_FILE_ID_FLOOR_KEY);
+	if (stored == null) return 0;
+	const floor = stored.byteLength === 8 ? Buffer.from(stored.buffer, stored.byteOffset, 8).readDoubleLE(0) : NaN;
+	if (!Number.isSafeInteger(floor) || floor <= 0) {
+		throw new Error(`The blob file id floor in the audit metadata is not valid (${stored.byteLength} bytes)`);
+	}
+	return floor;
+}
+
+/** Raises the floor to `fileId`, never lowers it; durable once the caller flushes the store. */
+export async function raiseBlobFileIdFloor(auditStore: any, fileId: number): Promise<void> {
+	if (!Number.isSafeInteger(fileId) || fileId <= 0) return;
+	const { commitAuditMetadata } = await import('./auditStore.ts');
+	commitAuditMetadata(
+		auditStore,
+		(read) => {
+			const existing = readBlobFileIdFloor({ getBinary: read });
+			if (existing >= fileId) return undefined;
+			const bytes = Buffer.alloc(8);
+			bytes.writeDoubleLE(fileId, 0);
+			return [[BLOB_FILE_ID_FLOOR_KEY, new Uint8Array(bytes)]];
+		},
+		'blob file id floor'
+	);
+}
+
 function getNextFileId(): number {
 	// all threads will use a shared buffer to atomically increment the id
 	// first, we create our proposed incrementer buffer that will be used if we are the first thread to get here
@@ -2937,6 +2973,7 @@ function getNextFileId(): number {
 			}
 			highestId = Math.max(highestId, id);
 		}
+		highestId = Math.max(highestId, readBlobFileIdFloor((currentStore as any).auditStore));
 		idIncrementer = new BigInt64Array([BigInt(highestId) + 1n]);
 		// now get the selected incrementer buffer, this is the shared buffer was first registered and that all threads will use
 		idIncrementer = new BigInt64Array(currentStore.getUserSharedBuffer('blob-file-id', idIncrementer.buffer));
@@ -3034,6 +3071,23 @@ export function encodeBlobsWithFilePath<T>(callback: () => T, encodingId: number
 	} finally {
 		encodeForStorageForRecordId = undefined;
 		currentStore = undefined;
+	}
+}
+
+export function withRestagedBlobSizes<T>(blobs: Blob[] | undefined, callback: () => T): T {
+	if (!blobs) return callback();
+	const sizes = new Map<string, number>();
+	for (const blob of blobs) {
+		const storageInfo = storageInfoForBlob.get(blob);
+		if (storageInfo?.fileId && storageInfo.start === undefined && storageInfo.end === undefined && blob.size != null)
+			sizes.set(storageInfo.fileId, blob.size);
+	}
+	const previous = restagedBlobSizes;
+	restagedBlobSizes = sizes;
+	try {
+		return callback();
+	} finally {
+		restagedBlobSizes = previous;
 	}
 }
 
@@ -3427,6 +3481,15 @@ addExtension({
 		const { saveBeforeCommit: _sbc, saveInRecord: _sir, ...options } = blob as any;
 		if (blob.type) options.type = blob.type;
 		if (blob.size !== undefined) options.size = blob.size;
+		else if (
+			restagedBlobSizes !== undefined &&
+			storageInfo?.fileId &&
+			storageInfo.start === undefined &&
+			storageInfo.end === undefined
+		) {
+			const size = restagedBlobSizes.get(storageInfo.fileId);
+			if (size !== undefined) options.size = blob.size = size;
+		}
 		if (storageInfo) {
 			if (
 				storageInfo.contentBuffer &&
@@ -3719,11 +3782,18 @@ export async function cleanupOrphans(database: any, databaseName?: string) {
 	}
 }
 
-async function isBlobFileComplete(storageInfo: StorageInfo): Promise<boolean> {
-	return isBlobFileCompleteAtPath(getFilePath(storageInfo));
+async function isBlobFileComplete(storageInfo: StorageInfo, expectedSize?: number): Promise<boolean> {
+	return isBlobFileCompleteAtPath(getFilePath(storageInfo), expectedSize);
 }
 
-async function isBlobFileCompleteAtPath(filePath: string): Promise<boolean> {
+// A slice's descriptor size is the slice's, not its file's.
+function descriptorSizeToVerify(blob: Blob, storageInfo: StorageInfo): number | undefined {
+	return storageInfo.start === undefined && storageInfo.end === undefined
+		? ((blob as { size?: number }).size ?? undefined)
+		: undefined;
+}
+
+async function isBlobFileCompleteAtPath(filePath: string, expectedSize?: number): Promise<boolean> {
 	let fileSize: number;
 	try {
 		fileSize = statSync(filePath).size;
@@ -3746,6 +3816,7 @@ async function isBlobFileCompleteAtPath(filePath: string): Promise<boolean> {
 	// uncompressed byte count). For an uncompressed blob that equals the on-disk body length;
 	// for a compressed blob it does not, so the body length can't be compared to it directly.
 	const size = Number(headerValue & 0xffffffffffffn);
+	if (expectedSize !== undefined && expectedSize < UNKNOWN_SIZE && size !== expectedSize) return false;
 	if (header[1] === DEFLATE_TYPE) {
 		// This function's contract is to resolve true/false; harper-pro's repair sweep awaits it without a
 		// catch (replication/blobRepair.ts), so an I/O fault must not become a rejection here. The capture
@@ -3798,15 +3869,15 @@ export function inflatesToExactly(filePath: string, size: number): Promise<boole
 
 /**
  * Resolves true if the given blob's backing file is present and complete: no error stub, not an
- * in-flight placeholder, and the content matches the header (uncompressed blobs by body length,
- * compressed blobs by a streamed inflate). Used by the repair sweep to verify a blob was durably
- * written after a peer fetch.
+ * in-flight placeholder, the header matches a full blob's descriptor size, and the content matches the
+ * header (uncompressed blobs by body length, compressed blobs by a streamed inflate). Used by the
+ * repair sweep to verify a blob was durably written after a peer fetch.
  */
 export async function isBlobComplete(blob: Blob): Promise<boolean> {
 	if (!(blob instanceof FileBackedBlob)) return true; // inline blobs are always complete
 	const storageInfo = storageInfoForBlob.get(blob);
 	if (!storageInfo?.fileId) return false;
-	return isBlobFileComplete(storageInfo);
+	return isBlobFileComplete(storageInfo, descriptorSizeToVerify(blob, storageInfo));
 }
 
 export type StoredBlobBody = {
@@ -4010,6 +4081,8 @@ export interface BlobReferenceAssessment {
 	markers: number;
 	/** The first few references that resolve to neither a whole file nor a capture marker. */
 	failures: { table: string; id: unknown; state: RestoredBlobFileState }[];
+	/** The highest blob file id any record references, which the id counter must never fall to. */
+	highestFileId: number;
 }
 
 const REPORTED_BLOB_FAILURES = 20;
@@ -4017,9 +4090,13 @@ const REPORTED_BLOB_FAILURES = 20;
 /**
  * Decodes every record of every table and resolves each file-backed blob reference, for a restore that
  * must not publish a generation it cannot read. Unlike {@link findIncompleteBlobRefs}, a record that
- * cannot be decoded is an error rather than a skip.
+ * cannot be decoded is an error rather than a skip. `resolvePath` moves each reference's path before its
+ * file is checked, so a generation opened over other roots can be checked against these.
  */
-export async function assessBlobReferences(database: Record<string, any>): Promise<BlobReferenceAssessment> {
+export async function assessBlobReferences(
+	database: Record<string, any>,
+	{ resolvePath }: { resolvePath?: (path: string) => string } = {}
+): Promise<BlobReferenceAssessment> {
 	const { HAS_BLOBS } = await import('./auditStore.ts');
 	const { decodeStrictly } = await import('./RecordEncoder.ts');
 	const assessment: BlobReferenceAssessment = {
@@ -4028,6 +4105,7 @@ export async function assessBlobReferences(database: Record<string, any>): Promi
 		references: 0,
 		markers: 0,
 		failures: [],
+		highestFileId: 0,
 	};
 	let failed = false;
 	// It runs in the restore child, with nothing to share the CPU with; a short yield keeps it
@@ -4050,12 +4128,15 @@ export async function assessBlobReferences(database: Record<string, any>): Promi
 					findBlobsInObject(value, (blob) => {
 						if (blob instanceof FileBackedBlob) {
 							const storageInfo = storageInfoForBlob.get(blob);
-							if (storageInfo?.fileId != null) references.push({ path: getFilePath(storageInfo), size: blob.size });
+							if (storageInfo?.fileId == null) return;
+							references.push({ path: getFilePath(storageInfo), size: blob.size });
+							const fileId = parseInt(storageInfo.fileId, 16);
+							if (fileId > assessment.highestFileId) assessment.highestFileId = fileId;
 						}
 					});
 					for (const { path, size } of references) {
 						assessment.references++;
-						const state = await classifyRestoredBlobFile(path, size);
+						const state = await classifyRestoredBlobFile(resolvePath ? resolvePath(path) : path, size);
 						if (state === 'marker') assessment.markers++;
 						else if (state !== 'complete') {
 							failed = true;
@@ -4082,6 +4163,35 @@ export async function assessBlobReferences(database: Record<string, any>): Promi
 }
 
 /**
+ * The highest blob file ID a retained audit entry references. History can hold a file no current record
+ * does, as the orphan scan recognizes, so a floor from current records alone could let a new blob take the
+ * path of one a historical read still returns.
+ */
+export async function highestAuditedBlobFileId(auditStore: any): Promise<number> {
+	let highest = 0;
+	if (!auditStore?.tableStores) return highest;
+	let i = 0;
+	for (const auditRecord of auditStore.getRange({ start: 1, snapshot: false })) {
+		const primaryStore = auditStore.tableStores[auditRecord.tableId];
+		if (primaryStore) {
+			let value: unknown;
+			try {
+				value = auditRecord.getValue(primaryStore);
+			} catch {
+				// replay and cleanupOrphans skip an entry that will not decode (harper#1163); no reader gets a blob out of it either
+			}
+			findBlobsInObject(value, (blob) => {
+				if (!(blob instanceof FileBackedBlob)) return;
+				const fileId = storageInfoForBlob.get(blob)?.fileId;
+				if (fileId != null) highest = Math.max(highest, parseInt(fileId, 16));
+			});
+		}
+		if (++i % 1000 === 0) await rest();
+	}
+	return highest;
+}
+
+/**
  * Async generator that yields records whose referenced blob files are missing, truncated, or in an
  * error state. Used by the blob repair sweep to find candidates for peer-fetched recovery.
  * Only scans the primary store (current record versions); audit-log blobs are not checked.
@@ -4099,17 +4209,15 @@ export async function* findIncompleteBlobRefs(
 		for (const entry of table.primaryStore.getRange({ versions: true, snapshot: false, lazy: true })) {
 			try {
 				if (entry.metadataFlags & HAS_BLOBS && entry.value) {
-					const storageInfos: StorageInfo[] = [];
+					const blobs: Blob[] = [];
 					findBlobsInObject(entry.value, (blob) => {
-						if (blob instanceof FileBackedBlob) {
-							const storageInfo = storageInfoForBlob.get(blob);
-							if (storageInfo?.fileId != null) storageInfos.push(storageInfo);
-						}
+						if (blob instanceof FileBackedBlob && storageInfoForBlob.get(blob)?.fileId != null) blobs.push(blob);
 					});
 					let hasIncomplete = false;
-					for (const storageInfo of storageInfos) {
+					for (const blob of blobs) {
+						const storageInfo = storageInfoForBlob.get(blob);
 						try {
-							if (!(await isBlobFileComplete(storageInfo))) {
+							if (!(await isBlobFileComplete(storageInfo, descriptorSizeToVerify(blob, storageInfo)))) {
 								hasIncomplete = true;
 								break;
 							}

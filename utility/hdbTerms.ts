@@ -369,6 +369,8 @@ export const OPERATIONS_ENUM = {
 	DELETE_BACKUP: 'delete_backup',
 	PURGE_BACKUPS: 'purge_backups',
 	RESTORE_BACKUP: 'restore_backup',
+	// the upload of an archive: a server that predates it refuses it, where restore_backup would ignore the archive
+	RESTORE_BACKUP_ARCHIVE: 'restore_backup_archive',
 	CLEANUP_ORPHAN_BLOBS: 'cleanup_orphan_blobs',
 	GET_ANALYTICS: 'get_analytics',
 	LIST_METRICS: 'list_metrics',
@@ -720,6 +722,15 @@ export const CONFIG_PARAMS = {
 	MCP_APPLICATION_ALLOW: 'mcp_application_allow',
 	MCP_APPLICATION_DENY: 'mcp_application_deny',
 	MCP_APPLICATION_GENERATEDTOOLS: 'mcp_application_generatedTools',
+	MCP_APPLICATION_STATELESS: 'mcp_application_stateless',
+	MCP_APPLICATION_INSTRUCTIONS: 'mcp_application_instructions',
+	MCP_APPLICATION_SERVERCARD_NAME: 'mcp_application_serverCard_name',
+	MCP_APPLICATION_SERVERCARD_TITLE: 'mcp_application_serverCard_title',
+	MCP_APPLICATION_SERVERCARD_DESCRIPTION: 'mcp_application_serverCard_description',
+	MCP_APPLICATION_SERVERCARD_VERSION: 'mcp_application_serverCard_version',
+	MCP_APPLICATION_SERVERCARD_WEBSITEURL: 'mcp_application_serverCard_websiteUrl',
+	MCP_APPLICATION_SERVERCARD_ICONS: 'mcp_application_serverCard_icons',
+	MCP_APPLICATION_SERVERCARD_URL: 'mcp_application_serverCard_url',
 	MCP_APPLICATION_MAXTOOLS: 'mcp_application_maxTools',
 	MCP_APPLICATION_SEARCHMAXRESULTS: 'mcp_application_searchMaxResults',
 	MCP_APPLICATION_RATELIMIT_PERTOOLPERSECOND: 'mcp_application_rateLimit_perToolPerSecond',
@@ -1122,6 +1133,7 @@ export const JWT_ENUM = {
 
 /** ITC Channel Event types */
 export const ITC_EVENT_TYPES = {
+	DRAIN_MQTT_WILLS: 'drain-mqtt-wills',
 	SHUTDOWN: 'shutdown',
 	CHILD_STARTED: 'child_started',
 	CHILD_STARTUP_PHASE: 'child_startup_phase',

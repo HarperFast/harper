@@ -5,7 +5,6 @@ import { isMainThread, parentPort } from 'node:worker_threads';
 import * as hdbTerms from '../utility/hdbTerms.ts';
 import hdbLogger from '../utility/logging/harper_logger.ts';
 import * as processMan from '../utility/processManagement/processManagement.ts';
-import { compactOnStart } from './copyDb.ts';
 import {
 	beginProcessShutdown,
 	restartWorkers,
@@ -14,7 +13,7 @@ import {
 	onMessageByType,
 	shutdownWorkersNow,
 } from '../server/threads/manageThreads.ts';
-import { handleHDBError, hdbErrors } from '../utility/errors/hdbError.ts';
+import { ClientError, handleHDBError, hdbErrors } from '../utility/errors/hdbError.ts';
 const { HTTP_STATUS_CODES } = hdbErrors;
 import * as envMgr from '../utility/environment/environmentManager.ts';
 import * as path from 'node:path';
@@ -76,21 +75,10 @@ async function restart(req: any) {
 		return;
 	}
 
-	if (calledFromCli) {
-		const hdbPid = processMan.getHdbPid();
-		console.error(hdbPid ? `Restarting ${PRODUCT_NAME}...` : `Starting ${PRODUCT_NAME}...`);
-		enableCompileCache(envMgr.get(hdbTerms.CONFIG_PARAMS.ROOTPATH));
-		(await import('./run.ts')).launch(true);
-		return RESTART_RESPONSE;
-	}
+	if (calledFromCli) return restartFromCli();
 
 	if (isMainThread) {
 		hdbLogger.notify(RESTART_RESPONSE);
-
-		if (envMgr.get(hdbTerms.CONFIG_PARAMS.STORAGE_COMPACTONSTART)) {
-			hdbLogger.info('Compacting storage before restart; the restart timeout begins after compaction completes');
-			await compactOnStart();
-		}
 
 		setTimeout(async () => {
 			try {
@@ -155,6 +143,31 @@ async function restart(req: any) {
 	}
 
 	return RESTART_RESPONSE;
+}
+
+async function restartFromCli() {
+	const cliOperations = await import('./cliOperations.ts');
+	const request = cliOperations.buildRequest();
+	request.operation = hdbTerms.OPERATIONS_ENUM.RESTART;
+	if (request.replicated) {
+		throw new ClientError(
+			'`harper restart` restarts one instance; to restart every node in the cluster, use `harper restart_service service=http_workers replicated=true`'
+		);
+	}
+	if ('target' in request) {
+		if (typeof request.target !== 'string' || request.target.trim() === '') {
+			throw new ClientError('`target=` must name the Harper instance to restart');
+		}
+		await cliOperations.cliOperations(request);
+		return;
+	}
+	// Without `target=`, a saved login or HARPER_CLI_TARGET must not redirect a restart off this machine.
+	if (processMan.getHdbPid()) {
+		await cliOperations.cliOperations(request, false, { local: true });
+		return;
+	}
+	enableCompileCache(envMgr.get(hdbTerms.CONFIG_PARAMS.ROOTPATH));
+	await (await import('./run.ts')).launch(true);
 }
 
 const DEPLOYMENT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;

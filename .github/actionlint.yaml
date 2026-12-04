@@ -1,0 +1,6 @@
+# actionlint does not know the `queue` key of `concurrency` yet (rhysd/actionlint#654); GitHub documents it under
+# jobs.<job_id>.concurrency. Remove this once actionlint does.
+paths:
+  .github/workflows/release.yaml:
+    ignore:
+      - 'unexpected key "queue" for "concurrency" section'

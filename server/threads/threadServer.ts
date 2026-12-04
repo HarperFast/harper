@@ -23,6 +23,7 @@ import {
 	restartNumber,
 	getWorkerIndex,
 	extendShutdownDeadline,
+	notifyListenersClosing,
 	restoreShutdownDeadline,
 	beginProcessShutdown,
 	isProcessShuttingDown,
@@ -155,6 +156,7 @@ function closeServers() {
 				stopped.push(new Promise((resolve) => server.close(resolve)));
 			}
 		}
+		notifyListenersClosing();
 		return Promise.race([Promise.all(stopped), new Promise<any>((resolve) => setTimeout(resolve, 5000).unref())]);
 	}
 	const promises: any = [];
@@ -222,6 +224,7 @@ function closeServers() {
 			})
 		);
 	}
+	notifyListenersClosing();
 	serversClosed = Promise.all(promises);
 	requestsDrainedHere = Promise.all(requestDrains);
 	closeWebSocketsForExit();

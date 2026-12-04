@@ -46,7 +46,30 @@ function refuseWriteInReadOnlyMode(...args: any[]): Promise<never> {
 const AUTHORIZATION_SELECT = Symbol.for('harper.authorizationSelect');
 const RELATIONSHIPS_LISTED = Symbol.for('harper.relationshipsListed');
 export const SEARCH_AUTHORIZATION = Symbol.for('harper.searchAuthorization');
+export const SEARCH_OPENING = Symbol.for('harper.searchOpening');
 export const WRITE_CONDITION = Symbol('writeCondition');
+
+// a result that can not take a property keeps its opening here; created on first use, so other reads skip it
+let sealedOpenings: WeakMap<object, any> | undefined;
+export function searchOpening(result: any): (Promise<unknown> & { release?: () => unknown }) | undefined {
+	return (
+		result?.[SEARCH_OPENING] ??
+		(result?.headers ? result.data?.[SEARCH_OPENING] : undefined) ??
+		sealedOpenings?.get(result?.headers ? result.data : result)
+	);
+}
+
+/** `consumed`: the consumer may have read an operand to its end, and such an operand can refuse a new cursor. */
+export function releaseSearchOpening(opening: any, consumed?: boolean): void {
+	try {
+		opening.release?.(consumed)?.then?.(null, logReleaseFailure);
+	} catch (error) {
+		logReleaseFailure(error);
+	}
+}
+function logReleaseFailure(error: unknown) {
+	logger.error?.('Releasing a search whose opening failed:', error);
+}
 
 const EXTENSION_TYPES = {
 	json: 'application/json',
@@ -54,6 +77,13 @@ const EXTENSION_TYPES = {
 	msgpack: 'application/x-msgpack',
 	csv: 'text/csv',
 };
+
+/**
+ * A transport sets this on the request context to shape the subscription the default `connect()` makes. It is
+ * called with the resolved resource and the subscription request, so it can tell which `connect` and
+ * `subscribe` are about to run.
+ */
+export const PREPARE_DEFAULT_SUBSCRIPTION = Symbol('prepareDefaultSubscription');
 
 /**
  * This is the main class that can be extended for any resource in Harper and provides the essential reusable
@@ -562,6 +592,7 @@ export class Resource<Record extends object = any> implements ResourceInterface<
 		const query = (this.constructor as any).loadAsInstance === false ? target : incomingMessages;
 		if ((query as any)?.subscribe !== false) {
 			// subscribing is the default action, but can be turned off
+			(this.getContext() as any)?.[PREPARE_DEFAULT_SUBSCRIPTION]?.(this, query);
 			return this.subscribe?.(query as any) as any;
 		}
 		return new IterableEventQueue();
@@ -885,9 +916,11 @@ function transactional(
 					}
 					if (id.length === 0) id = null;
 					else {
-						if (id.length === 1) id = id[0];
+						const idPartCount = id.length;
+						// `['a']` and `'a'` are one stored key; `[5]` and `5` are two, so only a string unwraps
+						if (idPartCount === 1 && typeof id[0] === 'string') id = id[0];
 						if (query.slice) {
-							query = query.slice(id.length, query.length);
+							query = query.slice(idPartCount, query.length);
 							if (query.length === 0) {
 								query = new RequestTarget();
 								query.id = id;
@@ -1110,6 +1143,13 @@ function authorizeSearchResult(result: any, user: any) {
 						if (result.headers && result.data === gate) {
 							if (Object.isFrozen(result)) return { ...result, data: state.results };
 							result.data = state.results;
+						} else {
+							const opening = searchOpening(state.results);
+							const derived = result.headers ? result.data : result;
+							if (opening && derived && typeof derived === 'object') {
+								if (Object.isExtensible(derived)) derived[SEARCH_OPENING] ??= opening;
+								else if (!derived[SEARCH_OPENING]) (sealedOpenings ??= new WeakMap()).set(derived, opening);
+							}
 						}
 					}
 				} else if (!state) throw new AccessViolation(user);
@@ -1378,6 +1418,10 @@ export function assertNestedQueryOptions(select, resource) {
 			(!resource?._prepareRelationshipSelection || !related)
 		)
 			throw new ClientError('Nested query constraints require a relationship attribute');
+		for (let order = typeof property.sort === 'object' && property.sort; order; order = order.next) {
+			if (order.text !== undefined)
+				throw new ClientError(`The select of "${property.name}" can not sort by text; sort it by a target vector`);
+		}
 		assertNestedQueryOptions(property.select || (Array.isArray(property) ? property : undefined), related);
 	}
 }

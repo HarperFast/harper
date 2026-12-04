@@ -9,6 +9,7 @@ import * as user from '../../security/user.ts';
 import * as role from '../../security/role.ts';
 import * as customFunctionOperations from '../../components/operations.ts';
 import { setMcpQuotaHandler } from '../../components/mcp/quota.ts';
+import { setMcpInstructions, setMcpServerCard } from '../../components/mcp/applicationInfo.ts';
 import harperLogger from '../../utility/logging/harper_logger.ts';
 import readLog from '../../utility/logging/readLog.ts';
 import * as export_ from '../../dataLayer/export.ts';
@@ -16,7 +17,7 @@ import * as rocksdbBackup from '../../dataLayer/rocksdbBackup.ts';
 import * as opAuth from '../../utility/operation_authorization.ts';
 import * as jobs from '../jobs/jobs.ts';
 import * as terms from '../../utility/hdbTerms.ts';
-import { hdbErrors, handleHDBError } from '../../utility/errors/hdbError.ts';
+import { ClientError, hdbErrors, handleHDBError } from '../../utility/errors/hdbError.ts';
 const { HTTP_STATUS_CODES } = hdbErrors;
 import * as restart from '../../bin/restart.ts';
 import * as util from 'node:util';
@@ -249,6 +250,8 @@ function registerOperation(operationDefinition: OperationDefinition) {
 server.setMcpQuotaHandler = (handler) => {
 	setMcpQuotaHandler(handler);
 };
+server.setMcpInstructions = setMcpInstructions;
+server.setMcpServerCard = setMcpServerCard;
 
 // The nested `search_operation` operations dataLayer/export.ts's getRecords can actually run (its
 // VALID_SEARCH_OPERATIONS). Validated at dispatch so an unsupported or missing nested operation is a
@@ -633,6 +636,30 @@ export async function executeJob(json: OperationRequestBody): Promise<JobResult>
 	}
 }
 
+// these two are the only routes to a restore job, so a staging area named in a job is always one this server minted
+async function restoreBackupRequest(json: OperationRequestBody): Promise<JobResult> {
+	if ((json as any).staging_id !== undefined) throw new ClientError(`'staging_id' is set by the server`);
+	if ((json as any).payload !== undefined) {
+		throw new ClientError(
+			`send an archive as operation '${terms.OPERATIONS_ENUM.RESTORE_BACKUP_ARCHIVE}': a server that predates archive restore ignores restore_backup's payload and restores its latest managed backup`
+		);
+	}
+	// a CLI before v5.5 sends file= as a field, which would otherwise be ignored and the latest managed backup restored
+	if ((json as any).file !== undefined) {
+		throw new ClientError(
+			`'file' is a CLI option that uploads the archive as operation '${terms.OPERATIONS_ENUM.RESTORE_BACKUP_ARCHIVE}'; restore_backup takes no archive. Use a v5.5 or later CLI, or send the archive as the payload of ${terms.OPERATIONS_ENUM.RESTORE_BACKUP_ARCHIVE}`
+		);
+	}
+	return executeJob(json);
+}
+
+/** The archive is extracted into staging on the worker that received it, before the restore job is queued. */
+async function restoreBackupArchiveRequest(json: OperationRequestBody): Promise<Record<string, unknown>> {
+	if ((json as any).staging_id !== undefined) throw new ClientError(`'staging_id' is set by the server`);
+	const { restoreBackupFromUpload } = await import('../../dataLayer/restoreArchive.ts');
+	return restoreBackupFromUpload({ ...json, operation: terms.OPERATIONS_ENUM.RESTORE_BACKUP }, executeJob);
+}
+
 function initializeOperationFunctionMap(): Map<OperationFunctionName, OperationFunctionObject> {
 	const opFuncMap = new Map<OperationFunctionName, OperationFunctionObject>();
 
@@ -864,7 +891,11 @@ function initializeOperationFunctionMap(): Map<OperationFunctionName, OperationF
 	opFuncMap.set(terms.OPERATIONS_ENUM.PURGE_BACKUPS, new OperationFunctionObject(rocksdbBackup.purgeBackups));
 	opFuncMap.set(
 		terms.OPERATIONS_ENUM.RESTORE_BACKUP,
-		new OperationFunctionObject(executeJob, rocksdbBackup.restoreBackup)
+		new OperationFunctionObject(restoreBackupRequest, rocksdbBackup.restoreBackup)
+	);
+	opFuncMap.set(
+		terms.OPERATIONS_ENUM.RESTORE_BACKUP_ARCHIVE,
+		new OperationFunctionObject(restoreBackupArchiveRequest, rocksdbBackup.restoreBackup)
 	);
 	opFuncMap.set(terms.OPERATIONS_ENUM.CLEANUP_ORPHAN_BLOBS, new OperationFunctionObject(schema.cleanupOrphanBlobs));
 
