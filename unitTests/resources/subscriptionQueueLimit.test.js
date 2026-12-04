@@ -166,6 +166,22 @@ describe('Table subscription queued event limit', function () {
 			assert.ok(stalled.closedWith instanceof SubscriptionOverflowError);
 		});
 
+		it('delivers a write a filter accepts after one it rejected on arrival during the replay', async () => {
+			const T = newTable();
+			await writeAll(300, (i) => T.put(`seed${i}`, { value: i, owner: 'me' }));
+			const subscription = await subscribe(T, { isCollection: true, rowFilter: (row) => row.owner === 'me' });
+			await waitFor(() => subscription.drainWaiters > 0);
+			await T.put('moving', { value: 'hidden', owner: 'other' });
+			await T.put('moving', { value: 'shown', owner: 'me' });
+			await waitFor(() => subscription.state.pendingRealTimeQueue?.length === 1);
+			const events = drain(subscription);
+			await waitFor(() => events.some((event) => event.id === 'moving'));
+			assert.deepStrictEqual(
+				events.filter((event) => event.id === 'moving').map((event) => event.value.value),
+				['shown']
+			);
+		});
+
 		it('charges a reader nothing while its replay has sent it nothing', async () => {
 			const T = newTable();
 			await writeAll(20_000, (i) => T.put(`hidden${i}`, { value: i, owner: 'other' }));

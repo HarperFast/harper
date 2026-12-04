@@ -89,7 +89,6 @@ suite(
 					response.setEncoding('utf8');
 					response.on('data', (chunk: string) => {
 						stream.raw += chunk;
-						// count message events as they arrive, without holding the whole body for a healthy reader
 						const end = stream.raw.lastIndexOf('\n\n');
 						if (end < 0) return;
 						for (const frame of parseSseBlocks(stream.raw.slice(0, end))) {
@@ -112,7 +111,6 @@ suite(
 			return stream;
 		}
 
-		/** A JSON response a custom GET streams a subscription through, which has no error frame of its own. */
 		function json() {
 			const url = new URL(`${restBase}/FeedStream/`);
 			const lib = url.protocol === 'https:' ? https : http;
@@ -223,7 +221,6 @@ suite(
 			});
 		}
 
-		/** Stops reading the client's socket, so the server's writes back up and its subscription's queue grows. */
 		const stall = (socket: any) => socket.pause();
 		const unstall = (socket: any) => socket.resume();
 

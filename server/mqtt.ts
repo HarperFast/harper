@@ -635,6 +635,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		aborted = true;
 		// its DISCONNECT is its last packet: a shutdown must not send another
 		liveConnections.delete(connection);
+		// nor may the keepalive drop the connection before a client that reads again takes it
+		session?.stopKeepalive?.();
 		const overflowed = error instanceof SubscriptionOverflowError;
 		if (overflowed) {
 			try {
@@ -1064,6 +1066,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 					// a SUBACK carries one reason string for the whole packet, so the first refusal's is the one sent
 					let refusalMessage: string | undefined;
 					for (const subscription of packet.subscriptions) {
+						if (closingConnection) break;
 						let grantedQos;
 						try {
 							const grantedSubscription = await session.addSubscription(subscription, subscription.qos >= 1);

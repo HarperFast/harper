@@ -2379,7 +2379,7 @@ type SubscriberState = {
 	queueLimit: number;
 	/** Events sent through `sendSubscriptionEvent`: while it replays, less what is queued, what the consumer took. */
 	replaySent: number;
-	/** How far live events arriving while the replay waits for the consumer have outrun what it took, as of `pendingTaken`. */
+	/** How far live events held during the replay have outrun what the consumer took, as of `pendingTaken`. */
 	pendingLag?: number;
 	pendingTaken?: number;
 };

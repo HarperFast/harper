@@ -1074,12 +1074,15 @@ class SubscriptionsSession {
 	setListener(listener: (topic, message, messageId, subscription, version?, dup?: boolean) => any) {
 		this.listener = listener;
 	}
-	disconnect(clientTerminated, drainOwnsWill = false) {
+	stopKeepalive() {
 		if (this.keepaliveTimer) {
 			clearTimeout(this.keepaliveTimer);
 			// a packet after this starts a timer of its own, rather than reviving this one
 			this.keepaliveTimer = undefined;
 		}
+	}
+	disconnect(clientTerminated, drainOwnsWill = false) {
+		this.stopKeepalive();
 		const willId = this.willId;
 		if (willId && !drainOwnsWill) {
 			this.willId = undefined;
