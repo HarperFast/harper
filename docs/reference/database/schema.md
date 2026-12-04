@@ -541,10 +541,10 @@ The `@expiresAt` field is authoritative over the table-level [`expiration`](#tab
 - A full-record `put` that omits the field **clears** it (the record then follows the table default, or never expires if there is none). A `patch` of other fields preserves it — so a session-renewal write must re-include `expiresAt`.
 - On caching tables (with a [source](../resources/resource-api.md#sourcedfromresource-options)), set the per-record TTL via `context.expiresAt` in the source `get()` rather than an `@expiresAt` field.
 - Search on a table without a source does not return a record past its expiry; SQL `UPDATE` and `DELETE` still match it. A table without `@expiresAt` returns an expired record from search until the cleanup scan removes it.
-- The cleanup scan runs once a day, or every [`scanInterval`](#table) seconds when one is set, so a record can stay on disk that long after it expires.
+- The cleanup scan runs every [`scanInterval`](#table) seconds when one is set, every quarter of `expiration` plus `eviction` when the table has those, and otherwise once a day, so a record can stay on disk that long after it expires.
 - <VersionBadge type="changed" version="v5.5.0" /> The field is indexed only when it is also declared [`@indexed`](#indexed). Before 5.5 `@expiresAt` indexed it implicitly; add `@indexed` to keep filtering or sorting on it through an index.
-- Records written before 5.2 carried their expiry only in the field. After an upgrade, Harper copies each one's field into its expiry once, in the background, and honors the field until that is done. A record with `-1` written after the node's upgrade to 5.2 or later keeps no expiry.
-- To move off the directive, remove it and set `context.expiresAt` on each write. Records already written keep their expiry and the table keeps its daily cleanup scan; search then returns expired records until the scan removes them.
+- Records written before 5.2 carried their expiry only in the field, and Harper still honors it. After an upgrade, each node copies the field into the expiry of those records once, in the background. A record written with `-1` after the node's upgrade to 5.2 or later keeps no expiry; one written before cannot be told apart and gets its field's.
+- To move off the directive, start each node on 5.5 with it first, so the records written before 5.2 get their expiry copied, then remove it and set `context.expiresAt` on each write. Records already written keep their expiry and the table keeps its cleanup scan; search then returns expired records until the scan removes them.
 
 ### `@hidden` (Field Directive)
 

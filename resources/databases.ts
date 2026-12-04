@@ -1291,24 +1291,28 @@ export function stampTableCreatedTime(
 	if (written) table.createdTime = createdTime;
 	return written;
 }
-/** Whether every row of this table that predates 5.2 has its @expiresAt field in its header (`recordExpiryBackfill`). */
-export function catalogExpiryBackfilled(table: { dbisDB: any; tableName: string; primaryKey?: string }): boolean {
-	return primaryCatalogRowFor(table)?.value?.expiryBackfilled === true;
-}
-/** Records that the backfill stamped every such row; false when the table is gone or dropping. */
-export function recordExpiryBackfill(table: {
+/** Every row of this table older than this time has its @expiresAt field in its header (`recordExpiryBackfill`). */
+export function catalogExpiryBackfilledBefore(table: {
 	dbisDB: any;
 	tableName: string;
 	primaryKey?: string;
-	primaryStore: any;
-}): boolean {
+}): number | undefined {
+	const before = primaryCatalogRowFor(table)?.value?.expiryBackfilledBefore;
+	return Number.isFinite(before) ? before : undefined;
+}
+/** False when the table is gone or dropping. */
+export function recordExpiryBackfill(
+	table: { dbisDB: any; tableName: string; primaryKey?: string; primaryStore: any },
+	before: number
+): boolean {
 	const rootStore = table.primaryStore?.rootStore;
 	const attributesDbi = table.dbisDB;
 	if (!rootStore || !attributesDbi) return false;
 	return withCatalogWrite(rootStore, `expiry backfill of '${table.tableName}'`, () => {
 		const row = primaryCatalogRowFor(table);
 		if (!row || row.value.dropping) return false;
-		if (row.value.expiryBackfilled !== true) attributesDbi.putSync(row.key, { ...row.value, expiryBackfilled: true });
+		if (!(row.value.expiryBackfilledBefore >= before))
+			attributesDbi.putSync(row.key, { ...row.value, expiryBackfilledBefore: before });
 		return true;
 	});
 }
@@ -4698,6 +4702,12 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 
 	const hasHnswAtEntry = attributes.some((attribute) => attribute.indexed?.type === 'HNSW');
 	const declaresExpiresAt = attributes.some((attribute) => attribute.expiresAt);
+	// rows a removed @expiresAt stamped keep their expiry, so the table keeps its scan
+	const storedExpiresAt = () =>
+		Table?.attributes.some((attribute: any) => attribute.expiresAt) ||
+		Array.from(attributesDbi?.getRange({ start: tableName + '/', end: tableName + '0' }) ?? []).some(
+			({ value }: any) => value?.expiresAt === true
+		);
 	const persistedPrimaryDescriptor = (catalog: any) => {
 		const declaredPrimaryKey = attributes.find((attribute) => attribute.isPrimaryKey)?.name ?? Table?.primaryKey;
 		if (declaredPrimaryKey) {
@@ -5533,8 +5543,11 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 			primaryKeyAttribute.tableId = primaryStore.tableId;
 			if (generation) primaryKeyAttribute.generation = generation;
 			else delete primaryKeyAttribute.generation;
-			// every row of a new table is written with its @expiresAt field already in its header
-			if (declaresExpiresAt) primaryKeyAttribute.expiryScan = primaryKeyAttribute.expiryBackfilled = true;
+			if (declaresExpiresAt) {
+				primaryKeyAttribute.expiryScan = true;
+				// every row of a new table is written with its @expiresAt field already in its header
+				primaryKeyAttribute.expiryBackfilledBefore = Date.now();
+			}
 			Table = makeTable({
 				isBranch: Boolean(target.branch),
 				primaryStore,
@@ -6160,7 +6173,7 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 				ttlChanged(eviction, attributeDescriptor.eviction) ||
 				(replicaExpiration != null && replicaExpiration !== attributeDescriptor.replicaExpiration) ||
 				(replicaRefreshFraction != null && replicaRefreshFraction !== attributeDescriptor.replicaRefreshFraction) ||
-				(declaresExpiresAt && !attributeDescriptor.expiryScan) ||
+				(!attributeDescriptor.expiryScan && (declaresExpiresAt || storedExpiresAt())) ||
 				attribute.type !== attributeDescriptor.type)
 		) {
 			exclusiveLock();
@@ -6178,7 +6191,8 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 			if (
 				(expiration === 0 && savedTtlSeconds(currentPrimaryAttribute.expiration)) ||
 				(eviction === 0 && savedTtlSeconds(currentPrimaryAttribute.eviction)) ||
-				declaresExpiresAt
+				declaresExpiresAt ||
+				storedExpiresAt()
 			)
 				updatedPrimaryAttribute.expiryScan = true;
 			if (expiration) updatedPrimaryAttribute.expiration = expiration;
