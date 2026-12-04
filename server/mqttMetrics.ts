@@ -149,6 +149,7 @@ export interface BacklogTotals {
 interface ReportedConnection {
 	socket: any;
 	session: { addBacklogTo(totals: BacklogTotals): void } | undefined;
+	refused?: boolean;
 }
 
 // a report averages a thread's samples within its period, so a period that also held sessions would not read 0
@@ -172,8 +173,8 @@ export function reportDeliveryHealth(metrics: any[], connections: Iterable<Repor
 	let connected = 0;
 	let waitingOnDrain = 0;
 	let failure;
-	for (const { socket, session } of connections) {
-		if (session === undefined) continue;
+	for (const { socket, session, refused } of connections) {
+		if (session === undefined || refused) continue;
 		const own: BacklogTotals = {
 			subscriptions: 0,
 			unacknowledged: 0,
