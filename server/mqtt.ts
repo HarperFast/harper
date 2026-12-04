@@ -672,7 +672,25 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	let aborted = false;
 	numberOfConnections++;
 	const mqttOptions = { protocolVersion: 4 };
+<<<<<<< HEAD
 	const connection = { mqttOptions, send, socket };
+=======
+	if (draining) {
+		// announced before an asynchronous admission step that the drain overtook
+		closeSocket(socket);
+		numberOfConnections--;
+		return {
+			onMessage() {},
+			setUser() {},
+			onClose() {
+				if (disconnected) return;
+				disconnected = true;
+				emitMqttEvent(mqttSettings, 'disconnected', undefined, socket);
+			},
+		};
+	}
+	const connection: MqttConnection = { mqttOptions, send, socket, closing: false };
+>>>>>>> d45842b75 (Give an MQTT connection its closing flag from the start)
 	liveConnections.add(connection);
 	let session: DurableSubscriptionsSession;
 	function closeConnection(error?: Error) {
