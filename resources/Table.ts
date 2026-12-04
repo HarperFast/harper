@@ -13563,12 +13563,12 @@ export function makeTable(options): TableResourceClass {
 				? sharedLiveEvent(state, id, auditRecord, txnLogKey, beginTxn)
 				: liveEventFor(state, id, auditRecord, txnLogKey, beginTxn);
 			if (!event) return;
-			// Queued events are filtered when the queue drains through send() below; events sent
-			// directly (queue already drained) are filtered here. Each event is filtered once.
+			// Filtered on arrival. An event held for after a replay is filtered again when the replay sends it, since what
+			// it sends can be refreshed to the record's current value.
+			if (state.allowsEvent && !state.allowsEvent(event)) return;
 			if (state.pendingRealTimeQueue) {
 				event[QUEUED_ORIGIN] = auditRecord.nodeId ?? 0;
 				state.pendingRealTimeQueue.push(event);
-				// every retained event counts, filtered or not: filters run only when the pending events are sent. Each is
 				// credited with the replay events the reader took since the last, so the array grows past the limit only by
 				// what the reader has already taken
 				const taken = state.replaySent - (this.queue?.length ?? 0);
@@ -13579,7 +13579,6 @@ export function makeTable(options): TableResourceClass {
 					this.overflow();
 				}
 			} else {
-				if (state.allowsEvent && !state.allowsEvent(event)) return;
 				if (databaseName !== 'system') {
 					recordAction(auditRecord.size ?? 1, 'db-message', tableName, null);
 				}
