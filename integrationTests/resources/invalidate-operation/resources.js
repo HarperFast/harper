@@ -11,10 +11,13 @@ Product.sourcedFrom(
 		async get() {
 			calls++;
 			if (hold) await new Promise((resolve) => held.push(resolve));
-			return { id: this.getId(), price };
+			return { id: this.getId(), price, loads: calls };
 		}
 	}
 );
+
+// cached when the application loads, for a test that cannot reach an isolated application over HTTP
+Product.get('preloaded').catch(() => {});
 
 export class Origin extends Resource {
 	static loadAsInstance = false;

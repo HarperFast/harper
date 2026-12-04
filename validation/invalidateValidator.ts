@@ -7,7 +7,6 @@ const invalidateSchema = Joi.object({
 	schema: hdbDatabase,
 	database: hdbDatabase,
 	table: hdbTable,
-	// dataLayer callers copy `hash_values` into `ids` first (resources/invalidateOperation.ts)
 	ids: Joi.array().items(recordIdValue).required(),
 	refresh: Joi.boolean(),
 });

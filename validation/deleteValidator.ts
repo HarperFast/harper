@@ -21,7 +21,6 @@ export function isRecordId(id: unknown): boolean {
 	return true;
 }
 
-/** A primary key value, as `Table.delete(id)` and `Table.invalidate(id)` read one. */
 export const recordIdValue = Joi.any()
 	.custom((value, helpers) =>
 		isRecordId(value) ? value : helpers.error(value == null ? 'recordId.null' : 'recordId.invalid')
