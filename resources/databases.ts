@@ -6891,14 +6891,13 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					if (covered !== undefined) await persistCheckpoint(covered);
 				};
 				for (;;) {
-					// chunks end on the interval at the latest, which is where a checkpoint is taken
 					const chunk = await indexChunk(
 						from,
 						exclusiveStart,
 						Math.min(chunkLimit, INDEXING_YIELD_INTERVAL - (indexed % INDEXING_YIELD_INTERVAL))
 					);
 					if (!chunk) {
-						// read again, smaller, until it commits: skipping it would leave its rows unindexed
+						// skipping it would leave its rows unindexed
 						chunkLimit = Math.max(chunkLimit >> 1, 1);
 						await yieldEventTurn();
 						if (ownsNoRow()) return;
