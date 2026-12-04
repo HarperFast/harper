@@ -252,7 +252,7 @@ export async function* bucketResults(
 			};
 			open.set(key, accumulator);
 		}
-		foldIntoBucket(accumulator, input, time);
+		foldIntoBucket(accumulator, input, time, stored);
 	}
 	for (const accumulator of open.values()) yield finishBucket(accumulator);
 }
@@ -262,8 +262,9 @@ function keyPart(value: unknown) {
 	return typeof value === 'bigint' ? { bigint: String(value) } : (value ?? null);
 }
 
-function foldIntoBucket(accumulator: BucketAccumulator, input: Metric, time: number) {
-	const weight = Number.isFinite(input.bucketRows) && input.bucketRows > 0 ? input.bucketRows : 1;
+function foldIntoBucket(accumulator: BucketAccumulator, input: Metric, time: number, stored: boolean) {
+	// only a peer's response can be a folded row; a stored row's `bucketRows` is a caller's measure
+	const weight = !stored && Number.isFinite(input.bucketRows) && input.bucketRows > 0 ? input.bucketRows : 1;
 	const isLatest = time >= accumulator.latest;
 	if (isLatest) accumulator.latest = time;
 	const cumulative = input.cumulative === true;
