@@ -112,6 +112,44 @@ suite(
 			return stream;
 		}
 
+		/** A JSON response a custom GET streams a subscription through, which has no error frame of its own. */
+		function json() {
+			const url = new URL(`${restBase}/FeedStream/`);
+			const lib = url.protocol === 'https:' ? https : http;
+			const stream = {
+				seqs: new Set<number>(),
+				tail: '',
+				ended: false,
+				closed: false,
+				complete: true,
+				response: undefined as any,
+			};
+			const request = lib.request(
+				url,
+				{ headers: { Authorization: authorization, Accept: 'application/json' }, rejectUnauthorized: false } as any,
+				(response) => {
+					stream.response = response;
+					response.setEncoding('utf8');
+					response.on('data', (chunk: string) => {
+						const text = stream.tail + chunk;
+						for (const [, seq] of text.matchAll(/"seq":(\d+)/g)) stream.seqs.add(Number(seq));
+						stream.tail = text.slice(-16);
+					});
+					response.on('end', () => (stream.ended = true));
+					response.on('error', () => {});
+					response.on('close', () => {
+						stream.closed = true;
+						stream.complete = response.complete;
+					});
+				}
+			);
+			request.setTimeout(0);
+			request.on('error', () => {});
+			request.end();
+			cleanup.push(() => request.destroy());
+			return stream;
+		}
+
 		function webSocket() {
 			const ws = new WebSocket(`${restBase.replace(/^http/, 'ws')}/Feed/`, {
 				headers: { Authorization: authorization },
@@ -224,6 +262,7 @@ suite(
 			const healthyWs = webSocket();
 			const healthy = await healthyMqtt(`healthy-${startTime}`);
 			const stalledSse = sse();
+			const stalledJson = json();
 			const stalledWs = webSocket();
 			const stalledMqtt5 = await rawMqtt(`stalled5-${startTime}`, 5, true);
 			const stalledMqtt311 = await rawMqtt(`stalled311-${startTime}`, 4, true);
@@ -241,6 +280,7 @@ suite(
 				healthyWs,
 				healthy,
 				stalledSse,
+				stalledJson,
 				stalledWs,
 				stalledMqtt5,
 				stalledMqtt311,
@@ -254,6 +294,7 @@ suite(
 			const baseline = await heap();
 			durable.acknowledges = false;
 			stall(stalledSse.response.socket);
+			stall(stalledJson.response.socket);
 			stall((stalledWs.ws as any)._socket);
 			for (const client of [stalledMqtt5, stalledMqtt311, durable]) stall((client.ws as any)._socket);
 
@@ -281,6 +322,7 @@ suite(
 
 			for (const socket of [
 				stalledSse.response.socket,
+				stalledJson.response.socket,
 				(stalledWs.ws as any)._socket,
 				...[stalledMqtt5, stalledMqtt311, durable].map((client) => (client.ws as any)._socket),
 			])
@@ -296,6 +338,9 @@ suite(
 			);
 			strictEqual(sseError.id, undefined, 'the client keeps its Last-Event-ID');
 			ok(stalledSse.seqs.size < TOTAL, 'what was queued for it was not sent');
+
+			await waitFor(() => stalledJson.closed, 'the stalled JSON response to close');
+			ok(!stalledJson.ended && !stalledJson.complete, 'the JSON response is cut off, not completed');
 
 			await waitFor(() => stalledWs.close, 'the stalled WebSocket to close');
 			strictEqual(stalledWs.close!.code, 1013);
