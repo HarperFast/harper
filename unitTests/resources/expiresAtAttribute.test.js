@@ -4,7 +4,7 @@ const { setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
 const { makeTable: makeTableResource } = require('#src/resources/Table');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
-const { databases, catalogExpiryBackfilled } = require('#src/resources/databases');
+const { databases, catalogExpiryBackfilledBefore } = require('#src/resources/databases');
 const { waitFor } = require('../waitFor');
 const { setTimeout: sleep } = require('node:timers/promises');
 
@@ -285,11 +285,15 @@ describe(`@expiresAt rows expire by their entry header (${process.env.HARPER_STO
 			await Legacy.put('past-searched', { id: 'past-searched', expiresAt: pastField, kind: 'a' });
 			await Legacy.put('future', { id: 'future', expiresAt: futureField, kind: 'a' });
 			await Legacy.put('none', { id: 'none', kind: 'a' });
+			// past a stamp batch and a yield of the pass
+			for (let i = 0; i < 300; i++) await Legacy.put(`bulk-${i}`, { id: `bulk-${i}`, expiresAt: futureField });
 			await Legacy.primaryStore.committed;
 			for (const id of ['past', 'past-searched', 'future', 'none'])
 				assert.strictEqual(Legacy.primaryStore.getEntry(id).expiresAt, undefined, 'precondition: no header expiry');
 			await sleep(5);
 			await recordDataVersion('5.1.22');
+			// a 5.2.0 prerelease does not count as copying the field
+			await recordDataVersion('5.2.0-beta.1');
 			await recordDataVersion('5.2.0');
 			await sleep(5);
 
@@ -309,7 +313,9 @@ describe(`@expiresAt rows expire by their entry header (${process.env.HARPER_STO
 			}
 
 			Legacy._armCleanupScan();
-			await waitFor(() => catalogExpiryBackfilled(Legacy), 5_000);
+			await waitFor(() => catalogExpiryBackfilledBefore(Legacy) !== undefined, 10_000);
+			for (let i = 0; i < 300; i++)
+				assert.strictEqual(Legacy.primaryStore.getEntry(`bulk-${i}`).expiresAt, futureField);
 			assert.strictEqual(Legacy.primaryStore.getEntry('past-searched').expiresAt, pastField);
 			assert.strictEqual(Legacy.primaryStore.getEntry('future').expiresAt, futureField);
 			assert.strictEqual(Legacy.primaryStore.getEntry('none').expiresAt, undefined);
