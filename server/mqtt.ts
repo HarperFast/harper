@@ -378,7 +378,7 @@ function refuseConnection(connection: MqttConnection, reason: MqttReason) {
 	recordRefusal(reason, 'connect');
 }
 function recordConnectionEnd(connection: MqttConnection, cause: MqttReason) {
-	// main sets `session` on any CONNECT that completes, so a connection refused meanwhile (WebSocket auth) is excluded here
+	// `session` is set by any CONNECT that completes, including on a connection refused meanwhile (WebSocket auth)
 	if (connection.session === undefined || connection.refused || connection.disconnectRecorded) return;
 	connection.disconnectRecorded = true;
 	recordDisconnect(cause);
