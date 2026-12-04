@@ -29,7 +29,7 @@ export interface RouteOptions {
 	legacy: LegacyHandler;
 }
 
-function getLogger(): { info: (msg: string) => void; warn: (msg: string) => void } {
+function getLogger(): { info: (msg: string) => void; warn: (...args: unknown[]) => void } {
 	try {
 		const harperLogger = harper_loggerCjsModule;
 		return harperLogger.loggerWithTag ? harperLogger.loggerWithTag('sql-engine') : harperLogger;
@@ -63,8 +63,8 @@ export function route(opts: RouteOptions, callback: (err: unknown, data?: unknow
 	);
 }
 
-// Runs inside a rejection handler, where a throw would become a rejection nobody observes and the request would
-// never be answered (#1965). The legacy branch needs no guard: processAST's own try/catch is still on its stack.
+// Runs inside a rejection handler, where a throw would become a rejection nobody observes and the request would never
+// be answered. The `legacy` branch runs on processAST's stack, inside its try/catch.
 function runFallback(opts: RouteOptions, callback: (err: unknown, data?: unknown) => void): void {
 	let settled = false;
 	const answer = (err: unknown, data?: unknown) => {
@@ -76,7 +76,7 @@ function runFallback(opts: RouteOptions, callback: (err: unknown, data?: unknown
 		opts.legacy(opts.statement, answer);
 	} catch (err) {
 		if (settled) {
-			getLogger().warn(`SQL engine legacy fallback threw after answering: ${String(err)}`);
+			getLogger().warn('SQL engine legacy fallback threw after answering:', err);
 			return;
 		}
 		answer(err || new Error('SQL engine legacy fallback failed'));

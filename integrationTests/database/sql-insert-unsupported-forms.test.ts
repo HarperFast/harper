@@ -1,6 +1,5 @@
 /**
- * INSERT forms no SQL engine runs answer a prompt 400 as super user under every `sql.engine` (#1965); under `auto`
- * they used to get no response.
+ * INSERT forms no SQL engine runs answer a prompt 400 as super user under every `sql.engine`.
  */
 
 import { suite, test, before, after } from 'node:test';
@@ -17,8 +16,7 @@ const ENGINE = process.env.HARPER_STORAGE_ENGINE ?? 'rocksdb';
 // A hung request is the failure under test, so each one gets a short bound instead of the suite's.
 const RESPONSE_BOUND_MS = 10_000;
 
-// `legacy` is the refusal convertInsert gives (and `auto` too, after v2 hands the statement to it); `v2` is the
-// normalizer's own EngineUnsupportedError under `new`.
+// `auto` answers with legacy's refusal, since v2 hands these statements to legacy; `new` answers with v2's own.
 const CASES: { sql: string; legacy: RegExp; v2: RegExp }[] = [
 	{
 		sql: 'INSERT INTO data.ItemCopy SELECT id, label FROM data.Item',

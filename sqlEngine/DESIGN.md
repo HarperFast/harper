@@ -10,7 +10,7 @@
 - `route()` runs the `auto` fallback inside the v2 promise's rejection handler, so `runFallback` turns a synchronous throw from the legacy handler into the callback's error; unguarded, the request was never answered (#1965). Legacy refuses the INSERT forms it does not run (`unsupportedInsertForm`) before `assertLegacySqlText` reads the rows.
 - Not covered: `Column` and `Op` nodes, which are not key-checked, and expression nodes no earlier branch matches, which reach the final `could not normalize expression` throw.
 
-Enforced by `unitTests/sqlEngine/unsupportedConstructs.test.js` (every refusal, every supported shape, and `legacy` against `auto` on a real table) and `unitTests/sqlTranslator/column-attribution.test.js`; the fallback guard and the INSERT refusals by `unitTests/sqlEngine/router.test.js` and `unitTests/sqlTranslator/processAST.test.js`.
+Enforced by `unitTests/sqlEngine/unsupportedConstructs.test.js` (the SELECT, UPDATE and DELETE refusals, every supported shape, and `legacy` against `auto` on a real table) and `unitTests/sqlTranslator/column-attribution.test.js`; the fallback guard and the INSERT refusals by `unitTests/sqlEngine/router.test.js` and `unitTests/sqlTranslator/processAST.test.js`.
 
 ## LIKE
 

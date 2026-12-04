@@ -167,13 +167,19 @@ describe('sqlTranslator unsupported INSERT forms (#1965)', function () {
 		for (const [sql, message] of CASES) {
 			it(`answers a 400 for ${sql} under ${engine}`, async function () {
 				process.env.HARPER_SQL_ENGINE = engine;
-				const err = await operationAuthorizationState.runWithOperationAuthorizationBypass(
-					true,
-					() =>
-						new Promise((resolve) => {
-							sqlTranslator.evaluateSQL({ sql, hdb_user: { username: 'nobody' } }, (err) => resolve(err));
-						})
-				);
+				let timer;
+				const err = await Promise.race([
+					operationAuthorizationState.runWithOperationAuthorizationBypass(
+						true,
+						() =>
+							new Promise((resolve) => {
+								sqlTranslator.evaluateSQL({ sql, hdb_user: { username: 'nobody' } }, (err) => resolve(err));
+							})
+					),
+					new Promise((_, reject) => {
+						timer = setTimeout(() => reject(new Error('evaluateSQL never answered')), 5_000);
+					}),
+				]).finally(() => clearTimeout(timer));
 				assert.ok(err, 'expected an error');
 				assert.strictEqual(err.statusCode, 400);
 				assert.strictEqual(err.message, message);
