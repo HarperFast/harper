@@ -81,6 +81,12 @@ export class Example extends Resource {
 }
 ```
 
+## When a Subscriber Falls Behind
+
+<VersionBadge version="v5.4.4" />
+
+A WebSocket subscribed to a table is closed with code `1013` (Try Again Later) and a reason starting `SubscriptionOverflowError:` when it falls more than [`subscriptions.maxQueuedEvents`](../configuration/options.md#subscriptions) events behind, because the client is not reading or reads more slowly than the table is written. A client that stopped reading receives the close after the messages it had not yet read. The messages that were waiting are not sent, so a client that reconnects reloads the current state of the records it follows; a custom `connect` can instead subscribe with `startTime` from the last change the client applied (see [Resuming from a position](../resources/resource-api.md#resuming-from-a-position)). See [When a Subscriber Falls Behind](./server-sent-events.md#when-a-subscriber-falls-behind).
+
 ## MQTT over WebSockets
 
 Harper also supports MQTT over WebSockets. The sub-protocol must be set to `mqtt` as required by the MQTT specification:

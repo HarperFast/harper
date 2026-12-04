@@ -13,7 +13,9 @@ const { setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
 const Resources = require('#src/resources/Resources');
 const { transaction } = require('#src/resources/transaction');
-const { handleApplication, bypassAuth } = require('#src/server/mqtt');
+const { handleApplication, bypassAuth, setCloseGraceForTests } = require('#src/server/mqtt');
+const env = require('#src/utility/environment/environmentManager');
+const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const mqttPacket = require('mqtt-packet');
 const { waitFor } = require('../waitFor');
@@ -190,6 +192,91 @@ describe('MQTT TCP socket writes', function () {
 		assert.strictEqual(received.length, 4, `received ${received}`);
 		assert.strictEqual(new Set(received).size, 4, `received ${received}`);
 		for (const value of received) assert.ok(value >= 0 && value < 10, `received ${received}`);
+	});
+
+	// keepalive in seconds; a client that asks for none is bounded by the close grace instead
+	for (const [keepalive, bound] of [
+		[1, 'its keepalive'],
+		[0, 'the close grace, as it asked for no keepalive'],
+	]) {
+		it(`drops the connection a takeover replaced, whose peer never closes, after ${bound}`, async () => {
+			/** A durable v5 connection that has its CONNACK; `server` is its side of the socket. */
+			async function open(clientId, keepalive) {
+				const socket = net.connect({ port, host: '127.0.0.1', noDelay: true });
+				const parser = mqttPacket.parser({ protocolVersion: 5 });
+				const client = { socket, connacked: false };
+				parser.on('packet', (packet) => {
+					if (packet.cmd === 'connack') client.connacked = true;
+				});
+				socket.on('data', (data) => parser.parse(data));
+				const acceptedBefore = accepted.length;
+				socket.write(
+					mqttPacket.generate({
+						cmd: 'connect',
+						protocolId: 'MQTT',
+						protocolVersion: 5,
+						clientId,
+						clean: false,
+						keepalive,
+					})
+				);
+				clients.push(client);
+				await waitFor(() => client.connacked);
+				client.server = accepted[acceptedBefore].socket;
+				return client;
+			}
+			const disconnected = [];
+			const onDisconnected = (session) => disconnected.push(session);
+			mqttSettings.events.on('disconnected', onDisconnected);
+			// with a keepalive, the grace is left too long to be what closes the connection
+			const previousGrace = keepalive ? undefined : setCloseGraceForTests(500);
+			try {
+				const dead = await open(`dead-peer-${keepalive}`, keepalive);
+				// a dead peer: it reads nothing more, so it never answers the server's end with its own
+				dead.socket.pause();
+				const successor = await open(`dead-peer-${keepalive}`, 0);
+				await waitFor(() => dead.server.writableFinished);
+				assert.strictEqual(dead.server.closed, false, 'a graceful end waits for the peer');
+				await waitFor(() => dead.server.closed, {
+					timeout: 4000,
+					message: `the replaced connection stayed open past ${bound}`,
+				});
+				// the listener ends the session from the socket's 'close', which follows `closed`
+				await waitFor(() => disconnected.length > 0);
+				assert.strictEqual(disconnected.length, 1);
+				assert.strictEqual(successor.server.closed, false);
+			} finally {
+				if (previousGrace !== undefined) setCloseGraceForTests(previousGrace);
+				mqttSettings.events.off('disconnected', onDisconnected);
+			}
+		});
+	}
+
+	it('drops a connection closed for an overflow whose client never reads again', async () => {
+		const previousLimit = env.get(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS);
+		env.setProperty(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS, 1000);
+		const previousGrace = setCloseGraceForTests(500);
+		try {
+			const { T, name } = topicTable();
+			const client = await connect('overflow-never-reads', `${name}/r0`);
+			const server = client.server.socket;
+			client.socket.pause();
+			const filler = 'x'.repeat(8192);
+			// past what the kernel buffers for a client that does not read, and then past the queue limit
+			const count = 2500;
+			await transaction({}, async (context) => {
+				for (let i = 0; i < count; i++) await T.publish('r0', { value: i, filler }, context);
+			});
+			// its end is queued behind bytes the client never takes, so only the grace closes it
+			await waitFor(() => server.closed, {
+				timeout: 10_000,
+				message: 'the overflowed connection stayed open past the close grace',
+			});
+			assert.ok(client.publishes.length < count, 'the client did not read everything');
+		} finally {
+			setCloseGraceForTests(previousGrace);
+			env.setProperty(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS, previousLimit);
+		}
 	});
 
 	it('keeps QoS 1 packet identifiers and acknowledgements in step with a batched burst', async () => {

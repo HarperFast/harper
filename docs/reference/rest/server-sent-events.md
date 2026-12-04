@@ -29,6 +29,14 @@ eventSource.onmessage = (event) => {
 
 The URL path maps to the resource in the same way as REST and WebSocket connections. Connecting to `/my-resource/341` subscribes to updates for the record with id `341` in the `my-resource` table (or custom resource).
 
+## When a Subscriber Falls Behind
+
+<VersionBadge version="v5.4.4" />
+
+Harper holds the events of a subscriber that is not reading them, up to [`subscriptions.maxQueuedEvents`](../configuration/options.md#subscriptions) (10,000 by default). When one subscriber falls more than that many events behind, because they arrive faster than it reads them, Harper ends its subscription rather than hold more, and other subscribers are unaffected. A stream still reading its initial records is ended the same way once the changes that arrived meanwhile outnumber what it has read by that many. The stream ends with an `event: harper-error` event whose `data` is `{"error":"SUBSCRIPTION_OVERFLOW","status":503,...}`; a client that stopped reading receives it after the events it had not yet read. An `EventSource` then reconnects, which starts a new subscription: the events in between are not delivered again, so the client loads the current state again.
+
+The same limit applies to a [WebSocket](./websockets.md#when-a-subscriber-falls-behind) and to [MQTT](../mqtt/overview.md#when-a-subscriber-falls-behind). A subscription a resource returns as NDJSON ends with a `$harperStreamError` record, and one returned as JSON, CBOR or MessagePack ends with its response cut off rather than completed. In application code, a `for await` loop over a table's `subscribe()` that falls this far behind receives the `SubscriptionOverflowError` as its last value; a resource that forwards a subscription through its own generator throws that value rather than yielding it, so its response ends as failed rather than with an ordinary event.
+
 ## `connect()` Handler
 
 SSE connections use the same `connect()` method as WebSockets on resource classes, with one key difference: since SSE is one-directional, `connect()` is called without an `incomingMessages` argument.

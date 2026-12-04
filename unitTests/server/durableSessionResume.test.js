@@ -15,7 +15,10 @@ const {
 	DatabaseClosingError,
 	DatabaseGenerationChangedError,
 	ResumeHistoryUnavailableError,
+	SubscriptionOverflowError,
 } = require('#src/utility/errors/hdbError');
+const env = require('#src/utility/environment/environmentManager');
+const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { waitFor } = require('../waitFor');
 const commonUtility = require('#src/utility/lmdb/commonUtility');
@@ -59,6 +62,7 @@ function mqttListener() {
 		socket.terminate = () => (socket.terminated = true);
 		socket.send = (message) => socket.sends.push(message);
 		socket.on = (event, handler) => (socket.handlers[event] = handler);
+		socket.once = () => {};
 		const headers = { 'sec-websocket-protocol': 'mqtt' };
 		const request = { headers: { asObject: headers, get: (name) => headers[name.toLowerCase()] }, user };
 		listener(socket, request, Promise.resolve({ status: 200 }), () => {});
@@ -1240,6 +1244,16 @@ describe('MQTT durable sessions resuming through the checked subscription', func
 		const older = open();
 		older.handlers.message(connectPacket(clientId));
 		await waitFor(() => older.sends.length > 0);
+		const olderSession = [...open.sessions].find((session) => session.sessionId === clientId);
+		let subscribed;
+		const addSubscription = olderSession.addSubscription;
+		olderSession.addSubscription = function (...args) {
+			const adding = addSubscription.apply(this, args);
+			subscribed = Promise.resolve(adding)
+				.then(() => this.committed)
+				.catch(() => {});
+			return adding;
+		};
 		older.handlers.message(
 			generate(
 				{ cmd: 'subscribe', messageId: 1, subscriptions: [{ topic: `${name}/#`, qos: 1 }] },
@@ -1251,7 +1265,14 @@ describe('MQTT durable sessions resuming through the checked subscription', func
 		newer.handlers.message(connectPacket(clientId));
 		await waitFor(() => newer.sends.length > 0);
 		releaseSubscribe();
-		await waitFor(() => sentPackets(older).some((packet) => packet.cmd === 'suback'));
+		assert.ok(subscribed, 'the SUBSCRIBE reached the older session');
+		await subscribed;
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.strictEqual(
+			sentPackets(older).at(-1).cmd,
+			'disconnect',
+			'the older connection sends nothing after the DISCONNECT for its takeover'
+		);
 		const newerSession = [...open.sessions].find((session) => session.sessionId === clientId && !session.terminated);
 		await newerSession.persist();
 		assert.deepStrictEqual(newer.closes, [], 'the older connection did not take the session back');
@@ -3232,6 +3253,117 @@ describe('MQTT durable collection topics on retained delivery', function () {
 		await waitFor(() => values(second.received).includes('late'));
 		second.session.disconnect(true);
 	});
+
+	it('resumes a durable session whose retained-record replay overflowed with every write after it subscribed', async function () {
+		if (!isRocksDB) this.skip();
+		const previousLimit = env.get(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS);
+		env.setProperty(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS, 1000);
+		try {
+			const { T, name } = topicTable();
+			const topic = `${name}/#`;
+			for (let i = 0; i < 300; i++) await T.put(`seed${i}`, { value: `seed${i}` });
+			const clientId = `overflow-replay-${name}`;
+			const { session, closed } = await connect(clientId);
+			let unstall;
+			const stalled = new Promise((resolve) => (unstall = resolve));
+			session.setListener((_topic, _message, messageId) => {
+				session.acknowledge(messageId);
+				return stalled;
+			});
+			await session.addSubscription({ topic, qos: 1, rh: 0 }, true);
+			const { subscription } = session.topics.get(topic);
+			await waitFor(() => subscription.drainWaiters > 0);
+			assert.ok(subscription.state.pendingRealTimeQueue, 'the retained records are still being replayed');
+			const flood = Array.from({ length: 1050 }, (_, i) => `flood${i}`);
+			await transaction({}, async (context) => {
+				for (const id of flood) await T.put(id, { value: id }, context);
+			});
+			await waitFor(() => closed.length > 0, { message: 'the session was not closed when its replay overflowed' });
+			assert.ok(closed[0] instanceof SubscriptionOverflowError, `closed with ${closed[0]}`);
+			session.disconnect(false);
+			await session.writes;
+			unstall();
+			const second = await connect(clientId);
+			second.session.setListener((topic, message, messageId) => {
+				second.received.push({ topic, message, messageId });
+				second.session.acknowledge(messageId);
+				return true;
+			});
+			await second.session.resume();
+			await waitFor(() => flood.every((id) => values(second.received).includes(id)), {
+				timeout: 15_000,
+				message: () => `resumed with ${second.received.length} messages`,
+			});
+			second.session.disconnect(true);
+		} finally {
+			env.setProperty(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS, previousLimit);
+		}
+	});
+
+	for (const [scenario, lateBeforeSubscribing] of [
+		['queued behind a delivery', false],
+		['that took its key before the topic was subscribed, while the position is unbound', true],
+	])
+		it(`keeps its saved position below a late lower key ${scenario} when a transaction behind it overflows the queue, and resumes from it`, async function () {
+			if (!isRocksDB) this.skip();
+			const previousLimit = env.get(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS);
+			env.setProperty(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS, 1000);
+			try {
+				const { T, name } = topicTable();
+				const topic = `${name}/#`;
+				await T.put('seed', { value: 0 });
+				const clientId = `overflow-late-${lateBeforeSubscribing}-${name}`;
+				const { session, closed } = await connect(clientId);
+				let unstall;
+				const stalled = new Promise((resolve) => (unstall = resolve));
+				session.setListener((_topic, message, messageId) => {
+					session.acknowledge(messageId);
+					return message?.value === 'stall' ? stalled : true;
+				});
+				let commitLate = lateBeforeSubscribing ? await heldTransaction(T, 'late') : undefined;
+				await session.addSubscription({ topic, qos: 1, rh: 2 }, true);
+				commitLate ??= await heldTransaction(T, 'late');
+				await T.put('early', { value: 'early' });
+				await T.put('stall', { value: 'stall' });
+				const state = session.topics.get(topic);
+				await waitFor(() => state.deliveredKey === T.primaryStore.getEntry('stall').version);
+				await commitLate();
+				const lateKey = T.primaryStore.getEntry('late').version;
+				await waitFor(() => state.subscription.queue?.some((event) => event.localTime === lateKey));
+				if (lateBeforeSubscribing)
+					assert.strictEqual(state.entry.databaseGeneration, undefined, 'the position is still unbound');
+				const flood = Array.from({ length: 1050 }, (_, i) => `flood${i}`);
+				await transaction({}, async (context) => {
+					for (const id of flood) await T.put(id, { value: id }, context);
+				});
+				await waitFor(() => closed.length > 0, { message: 'the session was not closed when its queue overflowed' });
+				assert.ok(closed[0] instanceof SubscriptionOverflowError, `closed with ${closed[0]}`);
+				assert.strictEqual(
+					state.subscription.lowestLateUnconsumed(state.consumed),
+					lateKey,
+					'the overflow discarded the late write unread, so it still holds the position'
+				);
+				session.disconnect(false);
+				await session.writes;
+				unstall();
+				assert.ok((await stored(clientId)).subscriptions[0].startTime < lateKey, 'the saved position passed it');
+				const second = await connect(clientId);
+				second.session.setListener((topic, message, messageId) => {
+					second.received.push({ topic, message, messageId });
+					second.session.acknowledge(messageId);
+					return true;
+				});
+				await second.session.resume();
+				await waitFor(() => flood.every((id) => values(second.received).includes(id)), {
+					timeout: 15_000,
+					message: () => `resumed with ${second.received.length} messages`,
+				});
+				assert.ok(values(second.received).includes('late'), 'the late write is replayed');
+				second.session.disconnect(true);
+			} finally {
+				env.setProperty(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS, previousLimit);
+			}
+		});
 
 	it('QoS 2: keeps receipts below a late lower key that is queued behind received deliveries, and delivers it after a reconnect', async function () {
 		if (!isRocksDB) this.skip();

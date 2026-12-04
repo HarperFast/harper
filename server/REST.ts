@@ -13,7 +13,8 @@ import {
 } from '../server/serverHelpers/contentTypes.ts';
 import { addAnalyticsListener, recordAction, recordActionBinary } from '../resources/analytics/write.ts';
 import * as harperLogger from '../utility/logging/harper_logger.ts';
-import { ServerError, ClientError } from '../utility/errors/hdbError.ts';
+import { ServerError, ClientError, SubscriptionOverflowError } from '../utility/errors/hdbError.ts';
+import { METRIC } from '../resources/analytics/metadata.ts';
 import { Resources } from '../resources/Resources.ts';
 import {
 	Resource,
@@ -942,7 +943,9 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				harperLogger.warn(errorForLog(error));
 			});
 			let deserializer;
+			let overflowed = false;
 			(ws as any).on('message', function message(body) {
+				if (overflowed) return;
 				if (!deserializer)
 					deserializer = getDeserializer(
 						request.requestedContentType ?? request.headers.asObject['content-type'],
@@ -971,6 +974,22 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				iterator?.return?.();
 				request._abort?.();
 			});
+			// runs from the subscription's 'close', which must reach its other listeners
+			const closeForOverflow = (error: SubscriptionOverflowError) => {
+				if (overflowed || closed) return;
+				overflowed = true;
+				onDrain();
+				try {
+					recordActionBinary(true, METRIC.SUBSCRIPTION_OVERFLOW, 'ws');
+				} catch (error) {
+					harperLogger.warn(errorForLog(error));
+				}
+				try {
+					ws.close(WS_TRY_AGAIN_LATER, toCloseReason(errorToString(error)));
+				} catch (error) {
+					harperLogger.warn(errorForLog(error));
+				}
+			};
 			try {
 				await chainCompletion;
 				if (closed) return;
@@ -1008,11 +1027,26 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 						await iterator.return?.();
 						return;
 					}
+					// this loop can be waiting on 'drain' when the subscription overflows, and would not read it again
+					if (responseStream instanceof IterableEventQueue) {
+						const onSourceClose = () => {
+							if (responseStream.closedWith instanceof SubscriptionOverflowError)
+								closeForOverflow(responseStream.closedWith);
+						};
+						if (responseStream.closed) onSourceClose();
+						// ahead of the resource's own listeners, so one that throws cannot skip it
+						else responseStream.prependOnceListener('close', onSourceClose);
+					}
 
 					let result;
-					while (!closed && !(result = await iterator.next()).done) {
+					while (!closed && !overflowed && !(result = await iterator.next()).done) {
+						if (closed || overflowed) break;
+						if (result.value instanceof SubscriptionOverflowError) {
+							closeForOverflow(result.value);
+							break;
+						}
 						const messageBinary = await serializeMessage(result.value, request);
-						if (closed) break;
+						if (closed || overflowed) break;
 						ws.send(messageBinary as string | Buffer<ArrayBuffer>);
 						recordAction(messageBinary.length, 'bytes-sent', request.handlerPath, 'message', 'ws');
 						if (socket?.writableNeedDrain && !closed) {
@@ -1024,21 +1058,24 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					}
 				}
 			} catch (error) {
-				if (error.statusCode) {
+				if (error instanceof SubscriptionOverflowError) closeForOverflow(error);
+				else if (error.statusCode) {
 					if (error.statusCode === 500) harperLogger.warn(errorForLog(error));
 					else harperLogger.info(errorForLog(error));
 				} else harperLogger.error(errorForLog(error));
-				ws.close(
-					HTTP_TO_WEBSOCKET_CLOSE_CODES[error.statusCode] || // try to return a helpful code
-						1011, // otherwise generic internal error
-					toCloseReason(errorToString(error))
-				);
+				if (!overflowed)
+					ws.close(
+						HTTP_TO_WEBSOCKET_CLOSE_CODES[error.statusCode] || // try to return a helpful code
+							1011, // otherwise generic internal error
+						toCloseReason(errorToString(error))
+					);
 			}
-			ws.close();
+			if (!overflowed) ws.close();
 		},
 		{ after: 'authentication', ...(httpOptions as any) }
 	);
 }
+const WS_TRY_AGAIN_LATER = 1013;
 const HTTP_TO_WEBSOCKET_CLOSE_CODES = {
 	401: 3000,
 	403: 3003,
