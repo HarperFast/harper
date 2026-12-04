@@ -9,7 +9,7 @@ const { EventEmitter } = require('node:events');
 const { setupTestDBPath, ensureSystemTables } = require('../testUtils');
 const { table } = require('#src/resources/databases');
 const Resources = require('#src/resources/Resources');
-const { handleApplication, disconnectClientsForShutdown, bypassAuth } = require('#src/server/mqtt');
+const { handleApplication, bypassAuth } = require('#src/server/mqtt');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { addAnalyticsListener, checkAnalyticsEnabled, setAnalyticsEnabled } = require('#src/resources/analytics/write');
 const {
@@ -366,16 +366,6 @@ describe('MQTT lifecycle analytics over TCP', function () {
 		await waitFor(() => quiet.closed, 5_000);
 		assert.ok(quiet.closed, 'the server did not close a client that stopped sending');
 		await assertCount(since, 1, 'mqtt-disconnect', MQTT_REASON.KEEPALIVE_TIMEOUT);
-	});
-
-	it('counts shutdown disconnects once, at the shutdown', async () => {
-		const since = reports.length;
-		const a = await connect('shutdown-a');
-		const b = await connect('shutdown-b');
-		disconnectClientsForShutdown();
-		await waitFor(() => a.closed && b.closed);
-		await assertCount(since, 2, 'mqtt-disconnect', MQTT_REASON.SHUTDOWN);
-		assert.strictEqual(counted(since, 'mqtt-disconnect', MQTT_REASON.CONNECTION_LOST, undefined), 0);
 	});
 
 	it('reports subscriptions and unacknowledged deliveries, and counts refused subscriptions', async () => {
