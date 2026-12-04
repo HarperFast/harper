@@ -127,11 +127,13 @@ import {
 	certifiedThrough,
 	completedReplayThrough,
 	dispatchingPositionBefore,
+	dispatchingPlaceBefore,
 	dispatchingLog,
 	isDispatching,
 	logPositions,
 } from './transactionBroadcast.ts';
 import { keyArrayToString } from './Resources.ts';
+import { NOT_ROCKSDB, logHeads, planLogRead, throughForRead, type LogVector } from './logPositions.ts';
 import {
 	ARRIVED_AFTER_SAVE,
 	LOG_BEFORE,
@@ -1673,6 +1675,16 @@ interface TableResourceClass {
 	 * Subscribe on one thread unless this is a per-thread subscription
 	 */
 	subscribeOnThisThread(workerIndex: any, options: any): boolean;
+	/** The committed head of every transaction log of the table's database (RocksDB). */
+	getLogHeads(): LogVector;
+	/** The table's events after transaction-log positions, up to `through` (RocksDB). */
+	readLogEvents(request: {
+		from: LogVector;
+		through?: LogVector;
+		id?: Id;
+		isCollection?: boolean;
+		onlyChildren?: boolean;
+	}): Iterable<any> & { through: LogVector };
 	/**
 	 * Write a single table-reload marker for this table (harper-pro#489): a LOCAL_ONLY audit entry of
 	 * type 'reload' with no record, committed in its own transaction. Subscribers driven off the audit
@@ -2256,6 +2268,8 @@ type SubscriberState = {
 	pendingRealTimeQueue: any[] | null;
 	/** Its events carry their transaction log and that log's position before them (`LOG_CURSORS`). */
 	keepsCursors: boolean;
+	/** Its live events carry `logName` and the position of their own transaction, `logPosition` (`logPositions`). */
+	logPositions: boolean;
 	/**
 	 * Set during the startTime audit-log replay. The cursor iterates the audit log forward with
 	 * snapshot:false, which catches any commits that land during yield points; dropping in the
@@ -2382,6 +2396,15 @@ function subscriptionEventFilter(
 }
 
 // the log store ends a failed or corrupt log's iteration quietly and records it on the range
+/** Whether `context` already reads from a snapshot of the database at `path` (opened by an earlier read). */
+function holdsReadSnapshotOf(context: any, path: string): boolean {
+	for (let transaction = context?.transaction; transaction; transaction = transaction.next) {
+		if (transaction.db?.path === path)
+			return Boolean(transaction.transaction && !transaction.transaction.snapshotDisabled);
+	}
+	return false;
+}
+
 function unreadableLogRefusal(range: any): Error | undefined {
 	if (range.failedLogs?.size || range.corruptFrameStop?.breaks) {
 		return new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
@@ -10797,6 +10820,23 @@ export function makeTable(options): TableResourceClass {
 					onlyChildren: request.onlyChildren,
 					filterKey: request.filterKey,
 				});
+			if (request.logPositions) {
+				if (!isRocksDB) throw new ClientError(NOT_ROCKSDB);
+				if (
+					request.startTime !== undefined ||
+					request.previousCount != null ||
+					request.resume !== undefined ||
+					request.databaseGeneration !== undefined ||
+					request.checkRetention
+				) {
+					throw new ClientError(
+						'logPositions can not be combined with startTime, previousCount, resume, databaseGeneration or checkRetention; read from positions with readLogEvents'
+					);
+				}
+				if ((request as any).crossThreads === false) throw new ClientError('logPositions requires crossThreads');
+				request.reportProgress = true;
+				(request as any)[LOG_CURSORS] ??= true;
+			}
 			const checkpointToken = request.resume === undefined ? undefined : validateCheckpoint(request.resume);
 			let plan: ResumePlan | undefined;
 			let admittedEpoch = 0;
@@ -10880,6 +10920,7 @@ export function makeTable(options): TableResourceClass {
 				allowsEvent: null,
 				pendingRealTimeQueue: [],
 				keepsCursors: false,
+				logPositions: false,
 				dropDuringReplay: false,
 				reloadResnapshotRunning: false,
 				reloadResnapshotPending: false,
@@ -10910,6 +10951,7 @@ export function makeTable(options): TableResourceClass {
 			));
 			subscription.state = state;
 			state.keepsCursors = subscription.keepsCursors === true;
+			state.logPositions = state.keepsCursors && request.logPositions === true;
 			if (plan) subscription.ungated = true;
 			// Every delivery (live, replay, history, current record, reload re-snapshot) passes send; a path that
 			// bypassed it would deliver attributes the role cannot read. Installed before the progress hooks, which
@@ -11687,6 +11729,89 @@ export function makeTable(options): TableResourceClass {
 				result.then(settleUnverified, settleUnverified);
 			}
 			return subscription;
+		}
+
+		/**
+		 * The committed head of every transaction log of this table's database, as positions bound to this node and
+		 * database generation. A read of current state started after this call sees every transaction at or below the
+		 * heads, so it is refused once the calling context already holds a read snapshot of this database: that
+		 * snapshot can be older than the heads. RocksDB only.
+		 */
+		static getLogHeads(): LogVector {
+			if (!isRocksDB) throw new ClientError(NOT_ROCKSDB);
+			if (holdsReadSnapshotOf(contextStorage.getStore(), primaryStore.path))
+				throw new ClientError(
+					`getLogHeads() must be called before this context reads database ${databaseName}: its read snapshot can be older than the heads`,
+					409
+				);
+			return logHeads(auditStore);
+		}
+
+		/**
+		 * This table's events (or one record's, or its children's) after the positions in `from`, up to `through`
+		 * (default: the heads at the call), as subscribe delivers them, each with `logName` and `logPosition`. Reads only
+		 * the logs `from` names, each in its commit order; the order between logs is unspecified. Every position is
+		 * checked before anything is read: one that cannot be read from here throws `LogPositionUnusableError`. A log that
+		 * fails while it is read throws `ResumeHistoryUnavailableError` from the iterator. Does not authorize. RocksDB only.
+		 */
+		static readLogEvents(request: {
+			from: LogVector;
+			through?: LogVector;
+			id?: Id;
+			isCollection?: boolean;
+			onlyChildren?: boolean;
+		}): Iterable<any> & { through: LogVector } {
+			if (!isRocksDB) throw new ClientError(NOT_ROCKSDB);
+			const through = request.through ?? logHeads(auditStore);
+			const plans = planLogRead(auditStore, request.from, through);
+			const thisId = request.id ?? null;
+			const isCollection = request.isCollection ?? (thisId == null || request.onlyChildren === true);
+			const inScope = replayScope(thisId, isCollection, request.onlyChildren);
+			const state = { getFullRecord: true, includeSuperseded: false } as SubscriberState;
+			function* readLogs() {
+				for (const { logName, log, start, bound } of plans) {
+					const until = log.query({ startPosition: bound } as any) as any;
+					const range: any = auditStore.getRange({
+						startPositions: new Map([[logName, start]]),
+						onlyNamedLogs: true,
+						trackPositions: true,
+						snapshot: false,
+						until: { sourceOf: (source: any) => (source === log ? until : undefined) },
+					} as any);
+					try {
+						for (const auditRecord of range) {
+							// an entry that failed to decode names no table, so it can not be ruled out
+							if (auditRecord.recordId === undefined && auditRecord.type === undefined)
+								throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
+							if (auditRecord.tableId !== tableId || auditRecord.type === 'evict') continue;
+							if (isLockControlType(auditRecord.type)) continue;
+							const isReload = auditRecord.type === 'reload';
+							const id = isReload ? null : auditRecord.recordId;
+							if (!isReload && !inScope(id)) continue;
+							const event: any = isReload
+								? { id: null, type: 'reload', localTime: auditRecord.txnLogKey, version: auditRecord.version }
+								: eventFromAudit(state, id, auditRecord, auditRecord.txnLogKey, undefined, true);
+							if (!event) continue;
+							const place = range.lastPlaceBefore();
+							event.logName = logName;
+							event.logPosition = [place.sequence, place.offset, auditRecord.txnLogKey];
+							yield event;
+						}
+						const refusal = unreadableLogRefusal(range);
+						if (refusal) throw refusal;
+						// a purge during the read removed the first file of a log read from its start
+						if (start.sequence === 0 && auditStore.startPurged(log))
+							throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
+					} catch (error) {
+						if (error instanceof TransactionLogUntilUnreachedError)
+							throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
+						throw error;
+					} finally {
+						until.close();
+					}
+				}
+			}
+			return { through: throughForRead(request.from, through), [Symbol.iterator]: readLogs };
 		}
 
 		/**
@@ -13769,6 +13894,11 @@ export function makeTable(options): TableResourceClass {
 			if (state.keepsCursors) {
 				event[LOG_NAME] = dispatchingLog();
 				event[LOG_BEFORE] = dispatchingPositionBefore();
+				if (state.logPositions) {
+					const place = dispatchingPlaceBefore();
+					(event as any).logName = event[LOG_NAME];
+					(event as any).logPosition = place && [place.sequence, place.offset, auditRecord.txnLogKey];
+				}
 			}
 		}
 		return event;
@@ -13789,7 +13919,8 @@ export function makeTable(options): TableResourceClass {
 			(state.includeSuperseded ? 2 : 0) |
 			(state.reportingProgress ? 4 : 0) |
 			(beginTxn ? 8 : 0) |
-			(state.keepsCursors ? 16 : 0);
+			(state.keepsCursors ? 16 : 0) |
+			(state.logPositions ? 32 : 0);
 		const first: SharedLiveEvent | undefined = auditRecord[SHARED_LIVE_EVENTS];
 		for (let shared = first; shared; shared = shared.next) {
 			if (
