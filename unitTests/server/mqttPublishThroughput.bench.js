@@ -3,8 +3,8 @@
  * topics, and QoS 2 on a durable session to ONE topic. The real MQTT TCP listener runs in this process; the client
  * runs in a child process over loopback and keeps PUBLISH_BENCH_WINDOW publishes awaiting their PUBACK or PUBCOMP
  * (the v5 Receive Maximum the server advertises is 1,000), so the server, not the client, sets the pace. A case
- * sends PUBLISH_BENCH_MESSAGES publishes and is timed from the first PUBLISH to the last PUBACK or PUBCOMP; each
- * case runs PUBLISH_BENCH_RUNS times and reports the median.
+ * sends PUBLISH_BENCH_MESSAGES publishes and is timed from the CONNACK to the last PUBACK or PUBCOMP; each case
+ * runs PUBLISH_BENCH_RUNS times and reports the median.
  * Run via: npm run build && npx mocha unitTests/server/mqttPublishThroughput.bench.js
  * PUBLISH_BENCH_MESSAGES (20000), PUBLISH_BENCH_WINDOW (1000), PUBLISH_BENCH_TOPICS (topics in the MANY case, 1000),
  * PUBLISH_BENCH_RUNS (5); PUBLISH_BENCH_OUT appends one JSON line per case, for A/B runs.
@@ -63,14 +63,13 @@ function runClient() {
 				} while (byte & 0x80);
 				if (byte & 0x80 || index + length > buffer.length) break;
 				const type = buffer[offset] >> 4;
-				if (type === PUBACK || type === PUBREC) {
-					// a v5 PUBACK or PUBREC with no reason code is a success
+				if (type === PUBACK || type === PUBREC || type === PUBCOMP) {
+					// a v5 acknowledgement with no reason code is a success
 					const failed = length > 2 && buffer[index + 2] >= 0x80;
 					if (failed) failures++;
-					if (type === PUBACK || failed) acknowledged++;
+					if (type !== PUBREC || failed) acknowledged++;
 					else socket.write(Buffer.from([0x62, 2, buffer[index], buffer[index + 1]]));
-				} else if (type === PUBCOMP) acknowledged++;
-				else if (type === CONNACK) {
+				} else if (type === CONNACK) {
 					start = performance.now();
 					fill();
 				}

@@ -1069,7 +1069,6 @@ class SubscriptionsSession {
 			if (this.publishing.get(topic) === published) this.publishing.delete(topic);
 		}
 	}
-	/** Starts the publish once `previous`, the connection's last publish to its topic, has committed or failed. */
 	publishQueued(previous: Promise<any>, message, data, context): Promise<any> {
 		const publishNext = () => publishMessage(message, data, context);
 		return previous.then(publishNext, publishNext);
