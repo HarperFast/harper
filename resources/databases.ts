@@ -6746,13 +6746,21 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 				}
 			};
 			const isRefusal = (error) => error?.code === 'ERR_BUSY' || error?.code === 'ERR_TRY_AGAIN';
-			// The next chunk seeks from the last key of this one, re-encoded. That lands just past the row only
-			// when the key encodes back to the bytes it was read from, which a lookup by it shows.
-			const isSeekable = (key, version, transaction) => {
+			// A decoded key does not always encode back to the bytes it was read from: a one-element array decodes
+			// to its element. Such a key neither finds its row nor marks its place for the next chunk's seek. The
+			// id a record carries is its key as written, and a lookup shows whether either form finds the row.
+			const primaryKeyName = Table.primaryKey;
+			const writtenKeyOf = (key, record) => record?.[primaryKeyName] ?? key;
+			const findsRow = (key, version, transaction) => {
 				const entry = isRocks
 					? primaryStore.getEntry(key, { transaction, uncachedRead: true })
 					: primaryStore.getEntry(key);
 				return entry !== undefined && entry.version === version;
+			};
+			const seekKeyOf = (key, record, version, transaction) => {
+				const written = writtenKeyOf(key, record);
+				if (findsRow(written, version, transaction)) return written;
+				if (written !== key && findsRow(key, version, transaction)) return key;
 			};
 			const RESOLVER_ARRIVED = { resolverArrived: true };
 			const indexRows = (from, exclusiveStart: boolean, limit: number, transaction?: RocksTransaction) => {
@@ -6769,13 +6777,17 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					resolverArrived: false,
 					rows: 0,
 					entries: 0,
-					lastKey: undefined,
+					// where the next chunk seeks from; undefined when the last row read has no key that finds it
+					seekKey: undefined as any,
 					exhausted: true,
 					// reported only if the chunk commits
 					errors: [] as any[],
+					// each row's decoded key, then the key that finds it
 					customKeys: [] as any[],
 					fedCustomIndexes: false,
 				};
+				let lastKey;
+				let lastVersion;
 				for (const { key, value: record, version } of primaryStore.getRange({
 					start: from,
 					exclusiveStart,
@@ -6786,24 +6798,30 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					transaction,
 				})) {
 					chunk.rows++;
-					chunk.lastKey = key;
+					lastKey = key;
+					lastVersion = version;
 					if (record) {
 						for (const i of plainIndexes) {
 							const index = attributes[i].dbi;
+							let values;
 							try {
-								const values = getIndexedValues(indexedValueOf(i, record), index.indexNulls);
-								if (values) {
-									for (let j = 0, l = values.length; j < l; j++)
-										track(index.put(values[j], key, putOptions), putRejectionHandlers[i]);
-									chunk.entries += values.length;
-								}
+								values = getIndexedValues(indexedValueOf(i, record), index.indexNulls);
+							} catch (error) {
+								chunk.errors.push(attributes[i].name, error);
+								continue;
+							}
+							if (!values) continue;
+							try {
+								for (let j = 0, l = values.length; j < l; j++)
+									track(index.put(values[j], key, putOptions), putRejectionHandlers[i]);
+								chunk.entries += values.length;
 							} catch (error) {
 								if (isRefusal(error)) throw error;
 								chunk.errors.push(attributes[i].name, error);
 							}
 						}
 						if (customIndexes.length > 0) {
-							if (transactional) chunk.customKeys.push(key);
+							if (transactional) chunk.customKeys.push(key, writtenKeyOf(key, record));
 							else {
 								feedCustomIndexes(key, record);
 								chunk.fedCustomIndexes = true;
@@ -6813,16 +6831,19 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					// A custom index indexes synchronously, so the event loop is yielded after each row fed to
 					// one. A row's own fan-out can overshoot the entry bound.
 					if (
-						(chunk.rows >= limit ||
-							chunk.entries >= MAX_OUTSTANDING_INDEXING ||
-							chunk.fedCustomIndexes ||
-							performance.now() > lockDeadline) &&
-						isSeekable(key, version, transaction)
+						chunk.rows >= limit ||
+						chunk.entries >= MAX_OUTSTANDING_INDEXING ||
+						chunk.fedCustomIndexes ||
+						(lockDeadline !== Infinity && performance.now() > lockDeadline)
 					) {
-						chunk.exhausted = false;
-						break;
+						chunk.seekKey = seekKeyOf(key, record, version, transaction);
+						if (chunk.seekKey !== undefined) {
+							chunk.exhausted = false;
+							break;
+						}
 					}
 				}
+				if (chunk.exhausted && chunk.rows > 0 && findsRow(lastKey, lastVersion, transaction)) chunk.seekKey = lastKey;
 				return chunk;
 			};
 			// A chunk's rows are read and their plain-index entries written in one transaction, so that no entry
@@ -6894,9 +6915,9 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 					// A custom index is fed each row once, so not inside a transaction that may be read again, and
 					// from the row as it is now: once the chunk commits, the writers it excluded can replace the row.
 					let fedEveryKey = true;
-					for (const key of chunk.customKeys) {
-						const record = primaryStore.getEntry(key)?.value;
-						if (record) feedCustomIndexes(key, record);
+					for (let i = 0; i < chunk.customKeys.length; i += 2) {
+						const record = primaryStore.getEntry(chunk.customKeys[i + 1])?.value;
+						if (record) feedCustomIndexes(chunk.customKeys[i], record);
 						await yieldEventTurn();
 						if (restartSignalled()) {
 							fedEveryKey = false;
@@ -6904,14 +6925,16 @@ async function runIndexing(Table, attributes, buildIds: Map<any, string>, branch
 						}
 					}
 					// a chunk whose custom indexes were not all fed is covered again by the build that resumes
-					const covered = fedEveryKey ? chunk.lastKey : from;
+					const covered = fedEveryKey && chunk.seekKey !== undefined ? chunk.seekKey : from;
 					// a chunk that could not end on its last key runs past the interval
 					const atInterval =
 						Math.floor((indexed + chunk.rows) / INDEXING_YIELD_INTERVAL) >
 						Math.floor(indexed / INDEXING_YIELD_INTERVAL);
 					indexed += chunk.rows;
-					from = chunk.lastKey;
-					exclusiveStart = true;
+					if (chunk.seekKey !== undefined) {
+						from = chunk.seekKey;
+						exclusiveStart = true;
+					}
 					if (restartSignalled()) {
 						interrupted = true;
 					}
