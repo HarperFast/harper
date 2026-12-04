@@ -2668,6 +2668,7 @@ export function makeTable(options): TableResourceClass {
 	// fieldExpiryCutoff() while the table declares @expiresAt; resolved on first use, once there is a history
 	let legacyExpiryCutoff: number | undefined;
 	let legacyExpiryResolved = false;
+	let legacyExpiryReadWarned = false;
 	// true once a table-level expiration/eviction/scanInterval has armed the periodic cleanup scan at setup
 	let expirationScanScheduled = false;
 	// rows stamped under a TTL since cleared keep their expiry, so their (daily) scan outlives the TTL
@@ -14985,7 +14986,7 @@ export function makeTable(options): TableResourceClass {
 					if (
 						!entry.value ||
 						entry.metadataFlags & (INVALIDATED | EVICTED) || // invalidated or evicted should go to load from source
-						hasExpired(entry)
+						(entry.expiresAt != undefined && entry.expiresAt < Date.now())
 					)
 						needsSourceData = true;
 					// else needsSourceData is left falsy
@@ -17181,8 +17182,9 @@ export function makeTable(options): TableResourceClass {
 				legacyExpiryResolved = !expiresAtProperty || legacyExpiryCutoff !== undefined;
 			} catch (error) {
 				legacyExpiryCutoff = undefined;
-				legacyExpiryResolved = true;
-				logger.warn?.(`Error reading the version history for the @expiresAt rows of ${tableName}`, error);
+				if (!legacyExpiryReadWarned)
+					logger.warn?.(`Error reading the version history for the @expiresAt rows of ${tableName}`, error);
+				legacyExpiryReadWarned = true;
 			}
 		}
 		return legacyExpiryCutoff;
@@ -17439,7 +17441,8 @@ export function makeTable(options): TableResourceClass {
 	 */
 	function entryExpiresAt(entry: Partial<Entry> | undefined, record?: any): number | undefined {
 		const expiresAt = entry?.expiresAt;
-		if (expiresAt !== undefined || !expiresAtProperty) return expiresAt;
+		// a caching table refreshes by its header, which a 304 from the source leaves as it was
+		if (expiresAt !== undefined || !expiresAtProperty || hasSourceGet) return expiresAt;
 		const cutoff = resolvedLegacyExpiryCutoff();
 		if (cutoff === undefined || !isLegacyExpiryRow(entry, cutoff)) return expiresAt;
 		const fieldDeadline = fieldExpiresAtMs(record ?? entry.value);
