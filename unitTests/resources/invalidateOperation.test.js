@@ -12,6 +12,7 @@ const { OPERATION_FUNCTION_MAP } = require('#src/server/serverHelpers/serverUtil
 const { verifyPerms } = require('#src/utility/operation_authorization');
 const { setSchemaDataToGlobal } = require('#src/utility/globalSchema');
 const { setMainIsWorker } = require('#js/server/threads/manageThreads');
+const { __setReadOnlyModeForTest } = require('#src/resources/readOnlyMode');
 
 const DATABASE = 'invalidateOperation';
 
@@ -23,6 +24,7 @@ describe('invalidate operation', function () {
 	let sourceCalls;
 	let held; // when set, source gets wait on it
 	let failing; // ids whose source get throws
+	let failureCode; // the code of the error a failing source get throws
 
 	before(async function () {
 		setupTestDBPath();
@@ -38,9 +40,11 @@ describe('invalidate operation', function () {
 				async get() {
 					const id = this.getId();
 					sourceCalls.push(id);
+					// read before waiting, as a source request in flight has already read the origin
+					const record = origin.get(id);
 					if (held) await held.promise;
-					if (failing.has(id)) throw new Error('source unavailable');
-					return origin.get(id);
+					if (failing.has(id)) throw Object.assign(new Error('source unavailable'), { code: failureCode });
+					return record;
 				}
 			}
 		);
@@ -56,6 +60,7 @@ describe('invalidate operation', function () {
 		sourceCalls = [];
 		held = undefined;
 		failing = new Set();
+		failureCode = undefined;
 		// Fill the cache for 1 and 2 only. A fill commits, then releases its record lock, after the read
 		// returns, and a reload that finds the lock held takes that fill's result instead of calling the source.
 		for (const id of [1, 2]) {
@@ -96,8 +101,12 @@ describe('invalidate operation', function () {
 		return { operation: 'invalidate', database: DATABASE, table: 'InvalidateCached', ...fields };
 	}
 
-	it('is dispatched by the operations API', function () {
-		assert.strictEqual(OPERATION_FUNCTION_MAP.get('invalidate').operation_function, invalidateRecords);
+	it('is dispatched by the operations API, running here on a main thread that loads applications', async function () {
+		const dispatched = OPERATION_FUNCTION_MAP.get('invalidate').operation_function;
+		// operation permissions are looked up by the handler's name
+		assert.strictEqual(dispatched.name, invalidateRecords.name);
+		const result = await dispatched(request({ ids: [1] }));
+		assert.deepStrictEqual(result.invalidated_hashes, [1]);
 	});
 
 	it('invalidates the cached records, so the next read waits for the source', async function () {
@@ -126,6 +135,18 @@ describe('invalidate operation', function () {
 		assert.deepStrictEqual(result.invalidated_hashes, [2]);
 	});
 
+	it('reports a repeated id once', async function () {
+		const result = await invalidateRecords(request({ ids: [1, 1, 3, 3] }));
+		assert.deepStrictEqual(result.invalidated_hashes, [1]);
+		assert.deepStrictEqual(result.skipped_hashes, [3]);
+	});
+
+	it('invalidates without calling the source when refresh is the string false', async function () {
+		const result = await invalidateRecords(request({ ids: [2], refresh: 'false' }));
+		assert.deepStrictEqual(result.invalidated_hashes, [2]);
+		assert.deepStrictEqual(sourceCalls, []);
+	});
+
 	it('with refresh, keeps serving the cached copies until the source answers', async function () {
 		origin.set(1, { id: 1, name: 'one, updated' });
 		origin.set(2, { id: 2, name: 'two, updated' });
@@ -142,8 +163,9 @@ describe('invalidate operation', function () {
 		assert.deepStrictEqual(result.skipped_hashes, [3]);
 		assert.deepStrictEqual(result.failed_hashes, []);
 		assert.strictEqual(result.message, '2 of 3 records successfully refreshed');
-		// the reloaded copies commit after the source answers
-		await waitFor(() => cachedName(1) === 'one, updated' && cachedName(2) === 'two, updated');
+		// the operation answers once the reloaded copies are stored
+		assert.strictEqual(cachedName(1), 'one, updated');
+		assert.strictEqual(cachedName(2), 'two, updated');
 		sourceCalls = [];
 		assert.strictEqual((await Cached.get(1)).name, 'one, updated');
 		assert.strictEqual((await Cached.get(2)).name, 'two, updated');
@@ -156,7 +178,7 @@ describe('invalidate operation', function () {
 		origin.set(1, { id: 1, name: 'one, updated' });
 		const result = await invalidateRecords(request({ ids: [1], refresh: 'true' }));
 		assert.deepStrictEqual(result.refreshed_hashes, [1]);
-		await waitFor(() => cachedName(1) === 'one, updated');
+		assert.strictEqual(cachedName(1), 'one, updated');
 		assert.ok(!(Cached.primaryStore.getEntry(1).metadataFlags & INVALIDATED));
 		sourceCalls = [];
 		assert.strictEqual((await Cached.get(1)).name, 'one, updated');
@@ -174,6 +196,63 @@ describe('invalidate operation', function () {
 		sourceCalls = [];
 		assert.strictEqual((await Cached.get(1)).name, 'one');
 		assert.deepStrictEqual(sourceCalls, []);
+	});
+
+	it('with refresh, reloads again rather than take the result of a fill that was already in flight', async function () {
+		await invalidateRecords(request({ ids: [1] }));
+		const release = hold();
+		const reading = Cached.get(1);
+		await waitFor(() => sourceCalls.length === 1);
+		// the source changes after that fill read it
+		origin.set(1, { id: 1, name: 'one, updated' });
+		const refreshing = invalidateRecords(request({ ids: [1], refresh: true }));
+		release();
+		assert.strictEqual((await reading).name, 'one');
+		const result = await refreshing;
+		assert.deepStrictEqual(result.refreshed_hashes, [1]);
+		assert.deepStrictEqual(sourceCalls, [1, 1]);
+		assert.strictEqual(cachedName(1), 'one, updated');
+	});
+
+	it('with refresh, reports a refused source connection instead of serving the cached copy', async function () {
+		failing.add(1);
+		failureCode = 'ECONNREFUSED';
+		const result = await invalidateRecords(request({ ids: [1], refresh: true }));
+		assert.deepStrictEqual(result.refreshed_hashes, []);
+		assert.deepStrictEqual(result.failed_hashes, [1]);
+		assert.strictEqual(cachedName(1), 'one');
+	});
+
+	it('with refresh, waits for the source even when the table allows serving stale records', async function () {
+		Cached.prototype.allowStaleWhileRevalidate = () => true;
+		try {
+			failing.add(1);
+			const result = await invalidateRecords(request({ ids: [1], refresh: true }));
+			assert.deepStrictEqual(result.failed_hashes, [1]);
+			assert.deepStrictEqual(sourceCalls, [1]);
+		} finally {
+			delete Cached.prototype.allowStaleWhileRevalidate;
+		}
+	});
+
+	it('removes a record the source no longer has', async function () {
+		origin.delete(2);
+		const result = await invalidateRecords(request({ ids: [2], refresh: true }));
+		assert.deepStrictEqual(result.refreshed_hashes, [2]);
+		assert.strictEqual(Cached.primaryStore.getEntry(2)?.value ?? undefined, undefined);
+	});
+
+	it('is refused on a read-only node', async function () {
+		__setReadOnlyModeForTest(true);
+		try {
+			for (const refresh of [false, true]) {
+				await assert.rejects(invalidateRecords(request({ ids: [1], refresh })), { statusCode: 405 });
+			}
+		} finally {
+			__setReadOnlyModeForTest(undefined);
+		}
+		assert.deepStrictEqual(sourceCalls, []);
+		assert.strictEqual(cachedName(1), 'one');
 	});
 
 	it('refuses a table without a source', async function () {
@@ -252,9 +331,11 @@ describe('invalidate operation', function () {
 			};
 		}
 
-		it('requires update permission on the table', function () {
+		it('requires read and update permission on the table', function () {
 			const denied = verifyPerms(asRole({}), invalidateRecords.name);
 			assert.deepStrictEqual(denied?.unauthorized_access?.[0]?.required_table_permissions, ['update']);
+			const unreadable = verifyPerms(asRole({ read: false, update: true }), invalidateRecords.name);
+			assert.deepStrictEqual(unreadable?.unauthorized_access?.[0]?.required_table_permissions, ['read']);
 			assert.strictEqual(verifyPerms(asRole({ update: true }), invalidateRecords.name), null);
 		});
 	});

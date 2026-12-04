@@ -2,8 +2,8 @@
  * The `invalidate` operation: invalidates cached records of a caching table (one with a source) by primary key.
  *
  * Without `refresh`, each cached copy is invalidated as `Table.invalidate()` does, so the next read waits for
- * the source. With `refresh`, each record is reloaded from the source now, the way a `Cache-Control: no-cache`
- * read reloads it; the cached copy keeps serving reads until the reloaded one is written.
+ * the source. With `refresh`, each record is reloaded from the source now with `Table.reloadFromSource()`, so the
+ * cached copy keeps serving reads until the reloaded one is stored.
  */
 import { ClientError } from '../utility/errors/hdbError.ts';
 import { HDB_ERROR_MSGS } from '../utility/errors/commonErrors.ts';
@@ -12,6 +12,7 @@ import harperLogger from '../utility/logging/harper_logger.ts';
 import { validateInvalidateRequest } from '../validation/invalidateValidator.ts';
 import { assertDatabaseResidencyAvailable, getDatabases } from './databases.ts';
 import { transaction } from './transaction.ts';
+import { isReadOnlyMode, readOnlyModeError } from './readOnlyMode.ts';
 import { EVICTED, INVALIDATED } from './Table.ts';
 import type { Context, Id } from './ResourceInterface.ts';
 
@@ -22,11 +23,11 @@ export interface InvalidateResponse {
 	message: string;
 	/** Without `refresh`: the ids whose cached copy was invalidated. */
 	invalidated_hashes?: Id[];
-	/** With `refresh`: the ids reloaded from the source. */
+	/** With `refresh`: the ids reloaded from the source and stored, or removed because the source no longer has them. */
 	refreshed_hashes?: Id[];
 	/** Ids with nothing in the cache to invalidate or refresh. */
 	skipped_hashes: Id[];
-	/** With `refresh`: the ids whose reload failed; their cached copy is unchanged and the error is logged. */
+	/** With `refresh`: the ids whose reload failed or was not stored; their cached copy is unchanged and the error is logged. */
 	failed_hashes?: Id[];
 }
 
@@ -34,6 +35,7 @@ export async function invalidateRecords(request: any): Promise<InvalidateRespons
 	if (request.ids === undefined && request.hash_values !== undefined) request.ids = request.hash_values;
 	const { error, value } = validateInvalidateRequest(request);
 	if (error) throw new ClientError(error.message);
+	if (isReadOnlyMode()) throw readOnlyModeError();
 	const databaseName = resolveTargetDatabase(request);
 	const tables = getDatabases()[databaseName];
 	if (!tables) throw new ClientError(HDB_ERROR_MSGS.SCHEMA_NOT_FOUND(databaseName), 404);
@@ -46,7 +48,7 @@ export async function invalidateRecords(request: any): Promise<InvalidateRespons
 			`Table '${databaseName}.${request.table}' is not a caching table, so it has no source to reload records from`
 		);
 	}
-	const ids: Id[] = request.ids;
+	const ids: Id[] = [...new Set<Id>(request.ids)];
 	return value.refresh
 		? refreshRecords(Table, ids, request.hdb_user)
 		: invalidateCachedRecords(Table, ids, request.hdb_user);
@@ -95,8 +97,7 @@ async function refreshRecords(Table: any, ids: Id[], user: any): Promise<Invalid
 				continue;
 			}
 			try {
-				// The base table class asks no stale-while-revalidate hook of a no-cache read, so this waits for the source.
-				await Table.get(id, { user, noCache: true });
+				await Table.reloadFromSource(id, { user });
 				outcomes[index] = 'refreshed';
 			} catch (error) {
 				harperLogger.warn(

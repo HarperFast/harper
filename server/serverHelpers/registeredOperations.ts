@@ -34,16 +34,21 @@ import { ServerError } from '../../utility/errors/hdbError.ts';
 import PermissionResponseObject from '../../security/data_objects/PermissionResponseObject.ts';
 import { sendItcEvent } from '../threads/itc.ts';
 import {
+	getWorkerCount,
 	hasThreadExited,
 	onMessageByType,
 	onThreadExit,
 	registerWorkerDataProvider,
+	workers,
 } from '../threads/manageThreads.ts';
 import {
 	registerWorkerGrantableOperation,
 	unregisterWorkerGrantableOperation,
 } from '../../utility/operationPermissions.ts';
-import { runWithOperationAuthorizationBypass } from './operationAuthorizationState.ts';
+import {
+	isOperationAuthorizationBypassed,
+	runWithOperationAuthorizationBypass,
+} from './operationAuthorizationState.ts';
 import { isOperationLogEnabled, operationLogViewOf, setOperationLogView } from '../../utility/operationLogView.ts';
 import { onStartup } from '../../utility/lifecycle.ts';
 
@@ -358,6 +363,40 @@ async function executeRemoteOperation(name: string, body: any, bypassAuth: boole
 		`Operation '${name}' is registered by a component but no worker thread is available to run it`,
 		503
 	);
+}
+
+/**
+ * Wraps a built-in operation that needs application state, such as a table's source, which components register on
+ * each worker. On a main thread that does not load applications, the operation runs on a shared HTTP worker that has
+ * reported its load; that worker runs the permission check again with the forwarded `hdb_user`.
+ */
+export function runOnApplicationWorker<T extends (body: any) => any>(name: string, handler: T): T {
+	const onWorker = function (body: any) {
+		// a main thread that loads applications (threads.count 0) has a worker count
+		if (!isMainThread || getWorkerCount() !== undefined) return handler(body);
+		return executeOnApplicationWorker(name, body, isOperationAuthorizationBypassed());
+	};
+	// verifyPerms finds an operation's permissions by its handler's name
+	Object.defineProperty(onWorker, 'name', { value: handler.name, configurable: true });
+	return onWorker as T;
+}
+
+function executeOnApplicationWorker(name: string, body: any, bypassAuth: boolean): Promise<any> {
+	const forwardBody = withoutNonForwardableFields(body);
+	const logView = forwardedLogView(body);
+	const candidates = workers.filter(
+		(worker: any) =>
+			worker.name === terms.THREAD_TYPES.HTTP &&
+			worker.application === undefined &&
+			!worker.wasShutdown &&
+			worker.loadedApplications !== undefined
+	);
+	for (let attempt = 0; attempt < candidates.length; attempt++) {
+		const target = candidates[rotation++ % candidates.length];
+		const pending = sendExecuteRequest(name, target.threadId, forwardBody, bypassAuth, logView);
+		if (pending) return pending;
+	}
+	throw new ServerError(`Operation '${name}' runs on a worker thread, and no worker thread is available`, 503);
 }
 
 /**

@@ -1687,6 +1687,11 @@ interface TableResourceClass {
 	 */
 	_storeReplica(existingEntry: Entry, entry: Entry & { originNode?: string; fullWriteHead?: number }): Promise<boolean>;
 	/**
+	 * Reloads a record of a caching table from its source now, settling once the reloaded record is stored, or
+	 * removed if the source no longer has it. Reads keep getting the cached copy until then.
+	 */
+	reloadFromSource(id: Id, context?: Context): Promise<void>;
+	/**
 	 * Evicting a record will remove it from a caching table. This is not considered a canonical data change, and it is assumed that retrieving this record from the source will still yield the same record, this is only removing the local copy of the record.
 	 * `observedExpiresAt` is the expiry of the entry the caller read (`null` when it had none); omitted, only the version is checked.
 	 */
@@ -6299,6 +6304,18 @@ export function makeTable(options): TableResourceClass {
 				entry.originNode,
 				entry.fullWriteHead
 			);
+		}
+		/**
+		 * Reloads a record of a caching table from its source now, settling once the reloaded record is stored, or
+		 * removed if the source no longer has it. Reads keep getting the cached copy until then. A source error rejects
+		 * and leaves the cached copy, and no stale-while-revalidate hook is asked.
+		 */
+		static async reloadFromSource(id: Id, context?: Context): Promise<void> {
+			const source = this.source;
+			if (!hasSourceGet || !source) throw new ClientError(`Table ${tableName} has no source to reload records from`);
+			if (isReadOnlyMode()) throw readOnlyModeError();
+			const reloadContext = { ...context, mustRevalidate: true };
+			await getFromSource(source, id, primaryStore.getEntry(id), reloadContext, undefined, false, true);
 		}
 		/**
 		 * Evicting a record will remove it from a caching table. This is not considered a canonical data change, and it is assumed that retrieving this record from the source will still yield the same record, this is only removing the local copy of the record.
@@ -15980,7 +15997,9 @@ export function makeTable(options): TableResourceClass {
 		existingEntry: Entry,
 		context: Context,
 		target?,
-		lockHeld?: boolean
+		lockHeld?: boolean,
+		// settle once the reloaded record is stored, and load it again rather than take a fill already in flight
+		awaitsStore?: boolean
 	): Promise<Entry> {
 		const metadataFlags = existingEntry?.metadataFlags;
 
@@ -16047,6 +16066,8 @@ export function makeTable(options): TableResourceClass {
 			});
 			clearTimeout(timer);
 			if (heldFill) heldFill.waiters--;
+			// that fill may have read the source before this request was made, or failed and left the old copy
+			if (awaitsStore) return getFromSource(source, id, primaryStore.getEntry(id), context, target, false, true);
 			const entry = primaryStore.getEntry(id);
 			if (!isServableToWaiter(entry)) {
 				const outcome = heldFill?.source === source ? heldFill.outcome : undefined;
@@ -16284,7 +16305,7 @@ export function makeTable(options): TableResourceClass {
 						sharedEntry = resolvedEntry;
 						if (!requesterPin) moveClockPast(requesterLink?.transaction, resolvedVersion);
 					}
-					resolve(resolvedEntry);
+					if (!awaitsStore) resolve(resolvedEntry);
 				} catch (error) {
 					// A source may reject with anything at all, so deciding how to settle is itself
 					// fallible: `message` is not assignable on every error (a DOMException from
@@ -16532,12 +16553,18 @@ export function makeTable(options): TableResourceClass {
 							logger.warn?.(`Error deleting blobs of record ${id} removed from ${tableName}`, error);
 						}
 					}
+					if (awaitsStore) {
+						// a skipped write lost to a newer version of the record, which is what the cache now holds
+						if (stagedWrite) resolve(stagedWrite.skipped ? primaryStore.getEntry(id) : sharedEntry);
+						else reject(new ServerError(`Record ${id} reloaded from the source of ${tableName} was not stored`));
+					}
 				},
 				(error) => {
 					const dropped = disposed && error?.code === 'ERR_COLUMN_FAMILY_DROPPED';
 					if (!dropped) warnWaitersOfFailedFill(fill, id, error);
 					releaseFill();
-					if (resolved && !dropped) logger.error?.('Error committing cache update', error);
+					if (awaitsStore) reject(error);
+					else if (resolved && !dropped) logger.error?.('Error committing cache update', error);
 					// else the error was already propagated as part of the promise that we returned
 				}
 			);
