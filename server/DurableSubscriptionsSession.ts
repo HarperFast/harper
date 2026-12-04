@@ -1009,8 +1009,13 @@ class SubscriptionsSession {
 			const queue = subscription.queue;
 			if (!(queue?.length > 0)) continue;
 			queued += queue.length;
-			const committedAt = queue[0]?.localTime;
-			if (committedAt < totals.oldestCommittedAt) totals.oldestCommittedAt = committedAt;
+			// past the retained state a subscription starts with, the queue is in commit order to within a few milliseconds
+			for (const event of queue) {
+				if (event?.fromScan) continue;
+				const committedAt = event?.localTime;
+				if (committedAt < totals.oldestCommittedAt) totals.oldestCommittedAt = committedAt;
+				break;
+			}
 		}
 		totals.queued += queued;
 		if (queued > totals.maxQueued) totals.maxQueued = queued;
@@ -1021,7 +1026,11 @@ class SubscriptionsSession {
 	needsAcknowledge(update, qos: number, messageId = this.newMessageId(), _topic?: string) {
 		if (update.acknowledge || qos === 2) {
 			if (!this.awaitingAcks) this.awaitingAcks = new Map();
-			this.awaitingAcks.set(messageId, { qos, acknowledge: update.acknowledge });
+			this.awaitingAcks.set(messageId, {
+				qos,
+				acknowledge: update.acknowledge,
+				timestamp: update.fromScan ? undefined : update.localTime,
+			});
 		}
 		return messageId;
 	}

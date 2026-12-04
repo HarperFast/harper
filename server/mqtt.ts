@@ -59,6 +59,7 @@ import {
 	assertNoDeferredCredentialRejection,
 	getAuthenticationRejectedInPlace,
 	getDeferredCredentialRejection,
+	isCredentialRejection,
 } from '../security/deferredAuthentication.ts';
 
 /** RFC 6455 private-use close code Harper already maps HTTP 401 to (see server/REST.ts). */
@@ -186,7 +187,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				const rawSocket = ws._socket;
 				const send = !isBun && typeof rawSocket?.cork === 'function' ? holdingWriter(rawSocket, sendFrame) : sendFrame;
 				// the principal is set at the verdict, before any held frame is parsed
-				const { onMessage, onClose, setUser } = onSocket(ws, send, request, undefined, mqttSettings);
+				const { onMessage, onClose, setUser, connection } = onSocket(ws, send, request, undefined, mqttSettings);
 				// unparsed until the verdict: a parsed packet costs more than its bytes, and each would wait
 				// on the verdict in a handler of its own
 				let heldFrames: Buffer[] | undefined = [];
@@ -227,7 +228,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 						const deferred = getDeferredCredentialRejection(request);
 						const inPlace = getAuthenticationRejectedInPlace(request);
 						const rejection = deferred ?? inPlace;
-						recordRefusal(webSocketRefusalReason(deferred, inPlace?.cause), 'connect');
+						refuseConnection(connection, webSocketRefusalReason(deferred, inPlace?.cause));
 						closeAndStopReading(
 							ws,
 							WEBSOCKET_UNAUTHORIZED_CLOSE_CODE,
@@ -289,7 +290,9 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 											});
 										}
 									} catch (error) {
-										certificateRefusal = MQTT_REASON.BAD_CREDENTIALS;
+										certificateRefusal = isCredentialRejection(error)
+											? MQTT_REASON.BAD_CREDENTIALS
+											: MQTT_REASON.SERVER_ERROR;
 										if (get(CONFIG_PARAMS.LOGGING_AUDITAUTHEVENTS_LOGFAILED)) {
 											authEventLog.error?.({
 												username,
@@ -1106,7 +1109,13 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 							}
 							emitMqttEvent(mqttSettings, 'auth-failed', packet, socket, error);
 							recordActionBinary(false, 'connection', 'mqtt', 'connect');
-							refuseConnection(connection, MQTT_REASON.BAD_CREDENTIALS);
+							// a username with no password fails before the user store is asked
+							refuseConnection(
+								connection,
+								isCredentialRejection(error) || !packet.password
+									? MQTT_REASON.BAD_CREDENTIALS
+									: MQTT_REASON.SERVER_ERROR
+							);
 							return refuseWithConnack(CONNACK_REFUSALS.badCredentials);
 						}
 					}
@@ -1258,10 +1267,9 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 								: mqttOptions.protocolVersion < 5
 									? 0x80 // only error code in v3.1.1
 									: 0x8f; // invalid topic indicated
-							// none either when the session ended while the resource subscribed
 							if (!grantedSubscription && !session.terminated) recordRefusal(MQTT_REASON.TOPIC_INVALID, 'subscribe');
 						} catch (error) {
-							recordRefusal(refusalReasonFor(error), 'subscribe');
+							if (!session.terminated) recordRefusal(refusalReasonFor(error), 'subscribe');
 							emitMqttEvent(mqttSettings, 'error', error, socket, subscription, session);
 							if (error.statusCode) {
 								if (error.statusCode === 500) mqttLog.warn?.(error);
@@ -1461,6 +1469,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	return {
 		onMessage,
 		onClose,
+		connection,
 		setUser(verdict) {
 			user = verdict;
 		},

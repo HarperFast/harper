@@ -6,7 +6,7 @@
 const assert = require('node:assert');
 const net = require('node:net');
 const { EventEmitter } = require('node:events');
-const { setupTestDBPath } = require('../testUtils');
+const { setupTestDBPath, ensureSystemTables } = require('../testUtils');
 const { table } = require('#src/resources/databases');
 const Resources = require('#src/resources/Resources');
 const { handleApplication, disconnectClientsForShutdown, bypassAuth } = require('#src/server/mqtt');
@@ -155,6 +155,8 @@ describe('MQTT lifecycle analytics over TCP', function () {
 
 	before(async () => {
 		setupTestDBPath();
+		// a wrong password is a credential rejection only when the user store exists to reject it
+		await ensureSystemTables();
 		setMainIsWorker(true);
 		if (!Resources.resources) Resources.resetResources();
 		// a loopback client is a super user, unless a test gives its connection another address
