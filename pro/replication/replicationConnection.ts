@@ -13405,12 +13405,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		stream.recordId = id;
 		if (remoteBlob.size === undefined && stream.expectedSize !== undefined)
 			(remoteBlob as any).size = stream.expectedSize;
-		const blockedBySweep = liveRepairBlockedBySweep(
-			sweepDelivery,
-			repairTarget && getFileId(repairTarget),
-			stream.blob && getFileId(stream.blob),
-			stream.sweptStream
-		);
+		const blockedBySweep =
+			!!repairTarget &&
+			!!stream.sweptStream &&
+			liveRepairBlockedBySweep(sweepDelivery, getFileId(repairTarget), stream.blob && getFileId(stream.blob), true);
 		if (!blockedBySweep && stream.blob && inPlaceRepairedBlobs.has(stream.blob)) {
 			if (!sweepDelivery && stream.sweepSettled) holdForSweepRepair(stream, copyFrameIndex);
 			return stream.blob;
@@ -13695,7 +13693,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			} else {
 				(tracked as any).blobId = blobId;
 				outstandingBlobsToFinish.push(tracked);
-				stream.liveSave = tracked;
+				if (!blockedBySweep) stream.liveSave = tracked;
 			}
 		}
 		return localBlob;
