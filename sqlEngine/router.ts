@@ -54,10 +54,28 @@ export function route(opts: RouteOptions, callback: (err: unknown, data?: unknow
 		(err: unknown) => {
 			if (config.engine === 'auto' && err instanceof EngineUnsupportedError) {
 				getLogger().info(`SQL engine v2 fallback: ${err.reason}`);
-				opts.legacy(opts.statement, callback);
+				runFallback(opts, callback);
 				return;
 			}
 			callback(err);
 		}
 	);
+}
+
+// Runs inside a rejection handler, where a throw would become a rejection nobody observes and the request would
+// never be answered (#1965). The legacy branch needs no guard: processAST's own try/catch is still on its stack.
+function runFallback(opts: RouteOptions, callback: (err: unknown, data?: unknown) => void): void {
+	let answered = false;
+	try {
+		opts.legacy(opts.statement, (err, data) => {
+			answered = true;
+			callback(err, data);
+		});
+	} catch (err) {
+		if (answered) {
+			getLogger().warn(`SQL engine legacy fallback threw after answering: ${err}`);
+			return;
+		}
+		callback(err ?? new Error('SQL legacy fallback failed'));
+	}
 }

@@ -129,6 +129,75 @@ describe('sqlEngine router', () => {
 			}
 		);
 	});
+
+	// #1965: under auto the fallback runs inside a promise rejection handler, so a throw there used to leave the
+	// request unanswered.
+	describe('auto fallback that throws', () => {
+		let unhandled;
+		const onUnhandled = (reason) => unhandled.push(reason);
+		beforeEach(() => {
+			process.env.HARPER_SQL_ENGINE = 'auto';
+			unhandled = [];
+			process.on('unhandledRejection', onUnhandled);
+		});
+		afterEach(() => {
+			process.off('unhandledRejection', onUnhandled);
+		});
+
+		function routeWith(legacy) {
+			const calls = [];
+			const answered = new Promise((resolve) => {
+				router.route(
+					{ variant: 'select', jsonMessage: { hdb_user: {} }, statement: { fake: 'ast' }, legacy },
+					(err, data) => {
+						calls.push({ err, data });
+						resolve();
+					}
+				);
+			});
+			return { calls, answered };
+		}
+
+		async function settle() {
+			await new Promise((resolve) => setImmediate(resolve));
+			await new Promise((resolve) => setImmediate(resolve));
+		}
+
+		it('answers with the error the fallback threw before calling back', async () => {
+			const thrown = new TypeError('translator bug');
+			const { calls, answered } = routeWith(() => {
+				throw thrown;
+			});
+			await answered;
+			await settle();
+			assert.strictEqual(calls.length, 1);
+			assert.strictEqual(calls[0].err, thrown);
+			assert.strictEqual(unhandled.length, 0);
+		});
+
+		it('answers with an error when the fallback throws undefined', async () => {
+			const { calls, answered } = routeWith(() => {
+				throw undefined;
+			});
+			await answered;
+			await settle();
+			assert.strictEqual(calls.length, 1);
+			assert.ok(calls[0].err instanceof Error);
+		});
+
+		it('keeps the first answer when the fallback throws after calling back', async () => {
+			const { calls, answered } = routeWith((statement, callback) => {
+				callback(null, 'first');
+				throw new Error('after answering');
+			});
+			await answered;
+			await settle();
+			assert.strictEqual(calls.length, 1);
+			assert.strictEqual(calls[0].err, null);
+			assert.strictEqual(calls[0].data, 'first');
+			assert.strictEqual(unhandled.length, 0);
+		});
+	});
 });
 
 describe('sqlEngine config: harper config integration', () => {

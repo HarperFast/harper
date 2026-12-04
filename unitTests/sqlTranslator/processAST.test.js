@@ -143,3 +143,40 @@ describe('sqlTranslator processAST permission denial', function () {
 		assert.notStrictEqual(error, 403, 'a pre-checked statement must not be re-denied here');
 	});
 });
+
+describe('sqlTranslator unsupported INSERT forms (#1965)', function () {
+	let originalEngine;
+	beforeEach(function () {
+		originalEngine = process.env.HARPER_SQL_ENGINE;
+	});
+	afterEach(function () {
+		if (originalEngine === undefined) delete process.env.HARPER_SQL_ENGINE;
+		else process.env.HARPER_SQL_ENGINE = originalEngine;
+	});
+
+	const CASES = [
+		['INSERT INTO dev.dog SELECT id FROM dev.cat', 'INSERT … SELECT is not supported'],
+		['INSERT INTO dev.dog (id) SELECT id FROM dev.cat', 'INSERT … SELECT is not supported'],
+		[`INSERT INTO dev.dog SET id = 1`, 'INSERT … SET is not supported'],
+		['INSERT INTO dev.dog DEFAULT VALUES', 'INSERT … DEFAULT VALUES is not supported'],
+		['INSERT INTO dev.dog VALUES (1)', 'INSERT requires an explicit column list'],
+	];
+
+	for (const engine of ['legacy', 'auto']) {
+		for (const [sql, message] of CASES) {
+			it(`answers a 400 for ${sql} under ${engine}`, async function () {
+				process.env.HARPER_SQL_ENGINE = engine;
+				const err = await operationAuthorizationState.runWithOperationAuthorizationBypass(
+					true,
+					() =>
+						new Promise((resolve) => {
+							sqlTranslator.evaluateSQL({ sql, hdb_user: { username: 'nobody' } }, (err) => resolve(err));
+						})
+				);
+				assert.ok(err, 'expected an error');
+				assert.strictEqual(err.statusCode, 400);
+				assert.strictEqual(err.message, message);
+			});
+		}
+	}
+});
