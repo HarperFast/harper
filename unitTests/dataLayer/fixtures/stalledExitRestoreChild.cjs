@@ -1,6 +1,5 @@
 'use strict';
 
-// Preloaded (--require) into a real restore child: its exit never finishes.
 const { writeFileSync } = require('node:fs');
 
 if (process.env.HARPER_RESTORE_CHILD_SPEC && process.send) {
