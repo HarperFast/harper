@@ -140,6 +140,25 @@ describe('Table subscription queued event limit', function () {
 			);
 		});
 
+		it('closes a reader that keeps reading its replay, but more slowly than the table is written', async () => {
+			const T = newTable();
+			const rows = 1500;
+			await writeAll(rows, (i) => T.put(`seed${i}`, { value: i }));
+			const subscription = await subscribe(T, { isCollection: true });
+			let written = 0;
+			let rounds = 0;
+			// each round the reader takes what the replay queued, about 100 events, while 250 live events arrive
+			while (subscription.state.pendingRealTimeQueue && !subscription.closed) {
+				await waitFor(() => subscription.drainWaiters > 0 || !subscription.state.pendingRealTimeQueue);
+				while (subscription.getNextMessage());
+				await writeAll(250, () => T.publish(`live${written}`, { value: written++ }));
+				rounds++;
+			}
+			assert.ok(subscription.closed, `the replay finished after ${rounds} rounds instead`);
+			assert.ok(subscription.closedWith instanceof SubscriptionOverflowError);
+			assert.ok(rounds < rows / 100, `it was closed in round ${rounds}, before its replay could finish`);
+		});
+
 		it('lets a record resume through a history longer than the limit, then limits what follows it', async () => {
 			const T = newTable();
 			const before = Date.now() - 1;
