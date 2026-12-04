@@ -584,10 +584,13 @@ const OVERFLOW_CLOSE_GRACE_MS = 10_000;
 function closeSocket(socket) {
 	return socket.close ? socket.close() : socket.end();
 }
+function dropSocket(socket) {
+	if (socket?.destroy) socket.destroy();
+	else socket?.terminate?.();
+}
 function parseFailed(socket, error) {
 	mqttLog.warn?.('MQTT parsing error, closing connection:', error.message);
-	if (socket?.destroy) socket.destroy();
-	else socket?.terminate();
+	dropSocket(socket);
 }
 function releaseParser(reading) {
 	reading.target = reading.socket = null;
@@ -663,8 +666,11 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 			mqttLog.warn?.('Could not send DISCONNECT before closing the connection', sendError);
 		} finally {
 			closeSocket(socket);
-			// a client that stopped reading never takes the end queued behind what was already written to it
-			if (overflowed && !socket.close) setTimeout(() => socket.destroy?.(), OVERFLOW_CLOSE_GRACE_MS).unref();
+			if (overflowed) {
+				// a client that stopped reading never takes the end queued behind what was already written to it
+				const dropTimer = setTimeout(dropSocket, OVERFLOW_CLOSE_GRACE_MS, socket).unref();
+				socket.once('close', () => clearTimeout(dropTimer));
+			}
 		}
 	}
 	// [MQTT-3.1.2-29]: a client that asks for no problem information must not be sent a reason
@@ -1091,7 +1097,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 						delete subackPacket.properties;
 						suback = generate(subackPacket, mqttOptions);
 					}
-					sendPacket(send, suback, 'suback');
+					if (!closingConnection) sendPacket(send, suback, 'suback');
 					break;
 				case 'unsubscribe': {
 					const granted = [];
@@ -1144,7 +1150,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 						pubrel[0] = 0x62;
 						pubrel[1] = 2;
 						pubrel.writeUInt16BE(packet.messageId, 2);
-						sendPacket(send, pubrel, 'pubrel');
+						if (!closingConnection) sendPacket(send, pubrel, 'pubrel');
 					} else generateAndSendPacket({ cmd: 'pubrel', messageId: packet.messageId, reasonCode: 0x92 }); // packet identifier not found
 					break;
 				}
@@ -1182,7 +1188,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 				});
 		}
 		function generateAndSendPacket(packetData, path?) {
-			sendPacket(send, generate(packetData, mqttOptions), packetMethodName(packetData), path);
+			// a packet handled across an await can finish after the connection sent its DISCONNECT
+			if (!closingConnection) sendPacket(send, generate(packetData, mqttOptions), packetMethodName(packetData), path);
 		}
 		async function publish(packet) {
 			const responseCmd = packet.qos === 2 ? 'pubrec' : 'puback';

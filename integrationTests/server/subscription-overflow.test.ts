@@ -74,7 +74,6 @@ suite(
 			ok(response.ok, `POST /Flood answered ${response.status}`);
 		}
 
-		/** An SSE subscriber to Feed. */
 		function sse() {
 			const url = new URL(`${restBase}/Feed/`);
 			const lib = url.protocol === 'https:' ? https : http;
@@ -113,7 +112,6 @@ suite(
 			return stream;
 		}
 
-		/** A REST WebSocket subscriber to Feed. */
 		function webSocket() {
 			const ws = new WebSocket(`${restBase.replace(/^http/, 'ws')}/Feed/`, {
 				headers: { Authorization: authorization },

@@ -37,7 +37,6 @@ async function writeAll(count, write, { everyEventCounted = false } = {}) {
 const sorted = (values) => values.slice().sort((a, b) => a - b);
 const upTo = (count) => Array.from({ length: count }, (_, i) => i);
 
-/** Reads every event as it arrives. */
 function drain(subscription) {
 	const events = [];
 	(async () => {
@@ -131,7 +130,6 @@ describe('Table subscription queued event limit', function () {
 			const events = [];
 			let written = 0;
 			let mostPending = 0;
-			// each round the reader takes what the replay queued, and fewer writes than the limit land before it reads again
 			while (subscription.state.pendingRealTimeQueue) {
 				await waitFor(() => subscription.drainWaiters > 0 || !subscription.state.pendingRealTimeQueue);
 				for (let event; (event = subscription.getNextMessage());) events.push(event);
@@ -160,14 +158,12 @@ describe('Table subscription queued event limit', function () {
 			const read = () => {
 				while (subscription.getNextMessage());
 			};
-			// a burst short of the limit lands while the replay waits, then the reader ends ten waits with no writes
 			await parked();
 			await writeAll(LIMIT - 100, () => T.publish(`live${written}`, { value: written++ }), { everyEventCounted: true });
 			for (let wait = 0; wait < 10; wait++) {
 				read();
 				await parked();
 			}
-			// what it read since outweighs that burst, so another one is not the limit's
 			await writeAll(300, () => T.publish(`live${written}`, { value: written++ }), { everyEventCounted: true });
 			assert.equal(subscription.closed, false);
 			assert.ok(subscription.state.pendingRealTimeQueue, 'the replay was still waiting on the reader');
@@ -180,7 +176,6 @@ describe('Table subscription queued event limit', function () {
 			const subscription = await subscribe(T, { isCollection: true });
 			let written = 0;
 			let rounds = 0;
-			// each round the reader takes what the replay queued, about 100 events, while 250 live events arrive
 			while (subscription.state.pendingRealTimeQueue && !subscription.closed) {
 				await waitFor(() => subscription.drainWaiters > 0 || !subscription.state.pendingRealTimeQueue);
 				while (subscription.getNextMessage());

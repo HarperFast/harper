@@ -2434,7 +2434,9 @@ function fenceReload(state: SubscriberState, markerKey: number) {
 		progress.emitCheckpoint = undefined;
 		subscription.send = progress.queueSend;
 	}
-	subscription.send({ type: 'checkpoint', reloadedAt: markerKey });
+	// during a replay the frame is one more event its reader takes, which the replay's lag is credited from
+	if (subscription.send({ type: 'checkpoint', reloadedAt: markerKey }) && state.pendingRealTimeQueue)
+		state.replaySent++;
 }
 
 function failSubscription(subscription: any, error: any) {

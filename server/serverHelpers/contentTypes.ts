@@ -243,8 +243,7 @@ const ndjsonHandler = {
 				(msg: any) => JSONStringify(msg) + '\n',
 				(error) => JSONStringify({ $harperStreamError: streamErrorRecord(error) }) + '\n',
 				request?.method === 'GET',
-				// a resource can return a table subscription to stream
-				(value) => value instanceof SubscriptionOverflowError
+				data instanceof IterableEventQueue ? isSubscriptionOverflow : undefined
 			);
 		}
 		return JSONStringify(data) + '\n';
@@ -281,7 +280,7 @@ function serializeSSEFieldValue(value: any) {
 	return SSE_LINE_BREAK.test(text) ? text.replace(SSE_LINE_BREAKS, '') : text;
 }
 
-mediaTypes.set('text/event-stream', {
+const eventStreamHandler = {
 	// Server-Sent Events (SSE)
 	serializeStream: function (iterable, _response?: Response, request?: any) {
 		const cursor: EventStreamCursor | undefined = request?.[EVENT_STREAM_CURSOR];
@@ -316,7 +315,9 @@ mediaTypes.set('text/event-stream', {
 			// a subscription delivers what it closes with as its last event
 			cursor
 				? (value) => value instanceof Error || (value !== undefined && Object.is(value, iterable.closedWith))
-				: (value) => value instanceof SubscriptionOverflowError
+				: iterable instanceof IterableEventQueue
+					? isSubscriptionOverflow
+					: undefined
 		);
 	},
 	serialize: function (message) {
@@ -351,7 +352,10 @@ mediaTypes.set('text/event-stream', {
 	},
 	compressible: false,
 	q: 0.8,
-});
+};
+mediaTypes.set('text/event-stream', eventStreamHandler);
+// the encoders that write a subscription's overflow as their own terminal error frame
+const framesSubscriptionOverflow = new Set<object>([ndjsonHandler, eventStreamHandler]);
 mediaTypes.set('application/x-www-form-urlencoded', {
 	deserialize(data) {
 		const stringData = Buffer.isBuffer(data) ? data.toString('utf8') : data;
@@ -672,6 +676,8 @@ export function serialize(responseData, request, responseObject, target?, resour
 				responseData.getColumns = getColumns;
 				if (appliedSelect) appliedSelects.set(responseData, appliedSelect);
 			}
+			if (responseData instanceof IterableEventQueue && !framesSubscriptionOverflow.has(serializer.serializer))
+				responseData = failingOnOverflow(responseData);
 			const serialized = serializer.serializer.serializeStream(responseData, responseObject, request, target, resource);
 			if (!canCompress) return serialized;
 			// a handler may return a complete body (msgpack does for arrays)
@@ -1043,6 +1049,33 @@ function pipelineOnRead(source: Readable, transform: Transform): Transform {
 		return destroy.call(this, error, callback);
 	};
 	return transform;
+}
+
+const isSubscriptionOverflow = (value: any) => value instanceof SubscriptionOverflowError;
+
+/**
+ * A subscription that overflows delivers its error as its last value. An encoder without its own error frame would
+ * write that value as a row and end the response cleanly, so the stream fails on it instead.
+ */
+function failingOnOverflow(queue: IterableEventQueue) {
+	return {
+		[Symbol.asyncIterator]() {
+			const iterator: any = queue[Symbol.asyncIterator]();
+			return {
+				next() {
+					const step = iterator.next();
+					return typeof step.then === 'function' ? step.then(throwOverflow) : throwOverflow(step);
+				},
+				return: (value?: any) => iterator.return(value),
+				throw: (error?: any) => iterator.throw(error),
+			};
+		},
+	};
+}
+
+function throwOverflow(step: IteratorResult<any>) {
+	if (step.value instanceof SubscriptionOverflowError) throw step.value;
+	return step;
 }
 
 /** Counts an overflow when the subscription closes: a stream that stopped reading may never read its error. */

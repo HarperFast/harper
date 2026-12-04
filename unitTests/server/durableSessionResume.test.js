@@ -1243,6 +1243,16 @@ describe('MQTT durable sessions resuming through the checked subscription', func
 		const older = open();
 		older.handlers.message(connectPacket(clientId));
 		await waitFor(() => older.sends.length > 0);
+		const olderSession = [...open.sessions].find((session) => session.sessionId === clientId);
+		let subscribed;
+		const addSubscription = olderSession.addSubscription;
+		olderSession.addSubscription = function (...args) {
+			const adding = addSubscription.apply(this, args);
+			subscribed = Promise.resolve(adding)
+				.then(() => this.committed)
+				.catch(() => {});
+			return adding;
+		};
 		older.handlers.message(
 			generate(
 				{ cmd: 'subscribe', messageId: 1, subscriptions: [{ topic: `${name}/#`, qos: 1 }] },
@@ -1254,7 +1264,14 @@ describe('MQTT durable sessions resuming through the checked subscription', func
 		newer.handlers.message(connectPacket(clientId));
 		await waitFor(() => newer.sends.length > 0);
 		releaseSubscribe();
-		await waitFor(() => sentPackets(older).some((packet) => packet.cmd === 'suback'));
+		assert.ok(subscribed, 'the SUBSCRIBE reached the older session');
+		await subscribed;
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.strictEqual(
+			sentPackets(older).at(-1).cmd,
+			'disconnect',
+			'the older connection sends nothing after the DISCONNECT for its takeover'
+		);
 		const newerSession = [...open.sessions].find((session) => session.sessionId === clientId && !session.terminated);
 		await newerSession.persist();
 		assert.deepStrictEqual(newer.closes, [], 'the older connection did not take the session back');

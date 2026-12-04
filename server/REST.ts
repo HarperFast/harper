@@ -1025,6 +1025,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 							harperLogger.warn(errorForLog(error));
 						}
 						ws.close(WS_TRY_AGAIN_LATER, toCloseReason(errorToString(error)));
+						onDrain();
 					};
 					// this loop can be waiting on 'drain' when the subscription overflows, and would not read it again
 					if (responseStream instanceof IterableEventQueue) {
@@ -1038,7 +1039,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 
 					let result;
 					while (!closed && !overflowed && !(result = await iterator.next()).done) {
-						if (closed) break;
+						if (closed || overflowed) break;
 						if (result.value instanceof SubscriptionOverflowError) {
 							closeForOverflow(result.value);
 							break;
