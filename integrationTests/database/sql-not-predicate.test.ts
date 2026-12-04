@@ -157,6 +157,28 @@ for (const sqlEngine of ['auto', 'legacy']) {
 					deepStrictEqual(sortedIds((await readTable(client)).filter((row) => row.flag === 'hit')), expected);
 				});
 			}
+
+			test('rejects JavaScript expressions in DELETE, UPDATE and empty-table SELECT with 400', async () => {
+				await reseed(client);
+				for (const statement of [
+					`DELETE FROM ${SCHEMA}.${TABLE} WHERE id = 'r1' AND \`\`true\`\``,
+					`DELETE FROM ${SCHEMA}.${TABLE} WHERE id = 'r1' AND \`\`false\`\``,
+					`UPDATE ${SCHEMA}.${TABLE} SET flag = 'hit' WHERE id = 'r1' AND \`\`true\`\``,
+					`SELECT id FROM ${SCHEMA}.${TABLE} WHERE id = 'r1' AND \`\`true\`\``,
+					`SELECT \`\`1+1\`\` AS v FROM ${SCHEMA}.${VALUE_TABLE}`,
+					`SELECT id, \`\`1+1\`\` AS v FROM ${SCHEMA}.${VALUE_TABLE}`,
+				]) {
+					const response = await client.req().send({ operation: 'sql', sql: statement }).timeout(60_000);
+					strictEqual(response.status, 400, `${statement} -> ${response.status} ${JSON.stringify(response.body)}`);
+					strictEqual(response.body?.error, 'JavaScript expressions are not supported in SQL', statement);
+				}
+				const rows = await readTable(client);
+				deepStrictEqual(sortedIds(rows), ALL_IDS);
+				deepStrictEqual(
+					rows.filter((row) => row.flag === 'hit'),
+					[]
+				);
+			});
 		}
 	);
 }

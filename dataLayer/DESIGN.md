@@ -317,12 +317,15 @@ a completion manifest's optional `producer` block.
 ## Legacy SQL pre-fetch narrows only by top-level AND conjuncts (`dataLayer/SQLSearch.ts`)
 
 The legacy executor loads each WHERE column into one row pool and lets its in-memory engine evaluate the
-WHERE over it. `_conditionsToFetchAttributeValues` may narrow a column's fetch only by a leaf of the top-level AND
+WHERE over it. `assertNoJavaScript` rejects any `sqlAst.JavaScript` node in the statement with a 400
+`ClientError` before `_conditionsToFetchAttributeValues` can cast `node.right.value` into a `LogicValue`
+or empty-table early returns skip compilation, and `isRefusal` preserves `ClientError` across every
+stage wrapper. `_conditionsToFetchAttributeValues` may narrow a column's fetch only by a leaf of the top-level AND
 chain, which every result row must satisfy; a predicate under `NOT` or inside another expression must
 see every row (`NOT (c = 'alpha')` returned nothing, #1397 §D). Any `OR` or self-join disables
 narrowing, since the maps are keyed by physical table. Under the default `auto` engine only queries
-`sqlEngine` v2 rejects fall back here. Enforced by `unitTests/dataLayer/SQLSearch.test.js` and
-`integrationTests/database/sql-not-predicate.test.ts`.
+`sqlEngine` v2 rejects fall back here. Enforced by `unitTests/dataLayer/SQLSearch.test.js`,
+`unitTests/sqlEngine/unsupportedConstructs.test.js` and `integrationTests/database/sql-not-predicate.test.ts`.
 
 ## SQL preserves sharding recovery refusals (`dataLayer/SQLSearch.ts`)
 

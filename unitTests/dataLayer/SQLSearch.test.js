@@ -17,6 +17,7 @@ console.log('SQLSearch IS', SQLSearch);
 const harperBridge = require('#src/dataLayer/harperBridge/harperBridge').default;
 const log = require('#src/utility/logging/harper_logger');
 const hdb_utils = require('#src/utility/common_utils');
+const { ClientError } = require('#src/utility/errors/hdbError');
 
 const { TEST_DATA_AGGR, TEST_DATA_CAT, TEST_DATA_DOG, TEST_DATA_LONGTEXT } = require('../test_data');
 
@@ -143,6 +144,26 @@ describe('Test SQL Engine', function () {
 				err = e;
 			}
 			expect(err).to.equal('statement cannot be null');
+		});
+
+		it('should reject JavaScript expressions anywhere in the statement with a 400 ClientError', function () {
+			for (const sql of [
+				`SELECT id FROM dev.dog WHERE id = 1 AND \`\`true\`\``,
+				`SELECT id FROM dev.dog WHERE id = 1 AND \`\`false\`\``,
+				`SELECT id FROM dev.dog WHERE NOT \`\`false\`\``,
+				`SELECT id FROM dev.dog WHERE id IN (\`\`true\`\`)`,
+				`SELECT \`\`1+1\`\` AS v FROM dev.dog`,
+				`SELECT id FROM dev.dog ORDER BY \`\`1\`\``,
+			]) {
+				assert.throws(
+					() => setupTestInstance(sql),
+					(err) =>
+						err instanceof ClientError &&
+						err.statusCode === 400 &&
+						err.message === 'JavaScript expressions are not supported in SQL',
+					sql
+				);
+			}
 		});
 	});
 
@@ -337,6 +358,64 @@ describe('Test SQL Engine', function () {
 				expect(_getFinalAttributeData_spy.called).to.equal(false);
 				expect(_getData_spy.called).to.equal(false);
 				expect(_finalSQL_spy.called).to.equal(false);
+			})
+		);
+
+		it(
+			'should propagate ClientError from _getFetchAttributeValues instead of wrapping it as 500',
+			mochaAsyncWrapper(async function () {
+				setupTestInstance(`SELECT * FROM dev.dog WHERE id = 1`);
+				const clientErr = new ClientError('bad fetch value', 400);
+				_getDataByHash_spy.restore();
+				const stub = sinon.stub(harperBridge, 'getDataByHash').rejects(clientErr);
+				try {
+					await assert.rejects(
+						() => test_instance.search(),
+						(err) => err === clientErr && err.statusCode === 400
+					);
+				} finally {
+					stub.restore();
+					_getDataByHash_spy = sandbox.spy(harperBridge, 'getDataByHash');
+				}
+
+				setupTestInstance(`SELECT * FROM dev.dog WHERE id = 1`);
+				const directErr = new ClientError('direct fetch error', 400);
+				test_instance._getFetchAttributeValues = async () => {
+					throw directErr;
+				};
+				await assert.rejects(
+					() => test_instance.search(),
+					(err) => err === directErr && err.statusCode === 400
+				);
+			})
+		);
+
+		it(
+			'should propagate ClientError from _getFinalAttributeData instead of wrapping it as 500',
+			mochaAsyncWrapper(async function () {
+				setupTestInstance(`SELECT id, name FROM dev.dog WHERE age = 4`);
+				const clientErr = new ClientError('bad final attribute fetch', 400);
+				_getDataByHash_spy.restore();
+				const stub = sinon.stub(harperBridge, 'getDataByHash').rejects(clientErr);
+				try {
+					await assert.rejects(
+						() => test_instance.search(),
+						(err) => err === clientErr && err.statusCode === 400
+					);
+				} finally {
+					stub.restore();
+					_getDataByHash_spy = sandbox.spy(harperBridge, 'getDataByHash');
+				}
+
+				setupTestInstance(`SELECT id, name FROM dev.dog WHERE age = 4`);
+				const directErr = new ClientError('direct final attribute error', 400);
+				test_instance._getFinalAttributeData = async () => {
+					throw directErr;
+				};
+				await assert.rejects(
+					() => test_instance.search(),
+					(err) => err === directErr && err.statusCode === 400
+				);
 			})
 		);
 	});
@@ -1169,6 +1248,26 @@ describe('Test SQL Engine', function () {
 
 			assert.deepStrictEqual(test_instance.exact_search_values, {});
 			assert.deepStrictEqual(test_instance.comparator_search_values, {});
+		});
+
+		it('should reject JavaScript nodes in WHERE instead of casting them to LogicValue', function () {
+			setupTestInstance();
+			for (const sql of [
+				`${sql_basic_dog_select} WHERE id = 1 AND \`\`true\`\``,
+				`${sql_basic_dog_select} WHERE id = 1 AND \`\`false\`\``,
+				`${sql_basic_dog_select} WHERE id IN (\`\`true\`\`)`,
+				`${sql_basic_dog_select} WHERE \`\`true\`\``,
+			]) {
+				test_instance.statement = generateMockAST(sql).statement;
+				assert.throws(
+					() => test_instance._conditionsToFetchAttributeValues(),
+					(err) =>
+						err instanceof ClientError &&
+						err.statusCode === 400 &&
+						err.message === 'JavaScript expressions are not supported in SQL',
+					sql
+				);
+			}
 		});
 
 		it('should not narrow the fetch by a predicate nested inside another expression', function () {
