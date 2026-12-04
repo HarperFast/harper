@@ -2001,7 +2001,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		let readRecord = exactlyOnce;
 		const publishNext = () => {
 			// A session resumed on another thread while this socket stayed open is found only by reading its record.
-			// A save in flight does that, so only an idle session reads it here; a read that fails leaves it to the save.
+			// A save in flight does that, so only an idle session reads it here.
 			if (readRecord && !this.saving && !this.hasEnded()) {
 				readRecord = false;
 				return this.endIfClaimed().then(publishNext, publishNext);
@@ -2016,7 +2016,14 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		return previous.then(publishNext, publishNext);
 	}
 	async endIfClaimed() {
-		const stored = await getDurableSession().get(this.sessionId);
+		let stored;
+		try {
+			stored = await getDurableSession().get(this.sessionId);
+		} catch (error) {
+			// the publish goes ahead unverified, as it would with a save in flight
+			warn(`Could not read MQTT session ${this.sessionId} before a queued publish`, error);
+			return;
+		}
 		if (stored ? stored.incarnation !== this.incarnation : !this.mayCreate) this.supersede();
 	}
 	/** Settles once a save that read the session after this call has landed: later saves are not waited for. */
