@@ -1425,61 +1425,60 @@ describe('rocksdbBackup', function () {
 		});
 
 		describe('an engine-only backup of a database with two blob paths', function () {
-			let configured;
-			let twoPaths;
-
-			beforeEach(function () {
-				configured = env.get(CONFIG_PARAMS.STORAGE_BLOBPATHS);
-				twoPaths = [join(storageDir, 'blob-path-0'), join(storageDir, 'blob-path-1')];
+			async function withTwoBlobPaths(run) {
+				const configured = env.get(CONFIG_PARAMS.STORAGE_BLOBPATHS);
+				const twoPaths = [join(storageDir, 'blob-path-0'), join(storageDir, 'blob-path-1')];
 				env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, twoPaths);
-			});
-
-			afterEach(function () {
-				if (!twoPaths) return;
-				for (const path of twoPaths) rmSync(path, { recursive: true, force: true });
-				env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, configured);
-			});
+				try {
+					await run(twoPaths);
+				} finally {
+					for (const path of twoPaths) rmSync(path, { recursive: true, force: true });
+					env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, configured);
+				}
+			}
 
 			it('records both roots in its manifest', async function () {
 				this.timeout(30000);
-				await writeBlobDbBlob('blob-payload');
-				const created = await createBackupOffline(BLOB_DB, true);
-				const manifest = await readBackupManifest(backupDirForDatabase(BLOB_DB), created.backup_id);
-				assert.strictEqual(manifest.blobs, false);
-				assert.strictEqual(manifest.producer.blob_root_count, 2);
+				await withTwoBlobPaths(async () => {
+					await writeBlobDbBlob('blob-payload');
+					const created = await createBackupOffline(BLOB_DB, true);
+					const manifest = await readBackupManifest(backupDirForDatabase(BLOB_DB), created.backup_id);
+					assert.strictEqual(manifest.blobs, false);
+					assert.strictEqual(manifest.producer.blob_root_count, 2);
+				});
 			});
 
 			it('is refused before anything is replaced where there is one blob path, and restores where there are two', async function () {
 				this.timeout(60000);
-				const blobPath = await writeBlobDbBlob('blob-payload');
-				const payload = readFileSync(blobPath);
-				const created = await createBackupOffline(BLOB_DB, true);
-				await harperDatabase.writeRecords(BLOB_DB, [['after-backup', { n: 2 }]]);
+				await withTwoBlobPaths(async (twoPaths) => {
+					const blobPath = await writeBlobDbBlob('blob-payload');
+					const payload = readFileSync(blobPath);
+					const created = await createBackupOffline(BLOB_DB, true);
+					await harperDatabase.writeRecords(BLOB_DB, [['after-backup', { n: 2 }]]);
 
-				env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, [twoPaths[0]]);
-				await assert.rejects(
-					restoreBackupOffline(BLOB_DB, created.backup_id, undefined, true),
-					(error) =>
-						error.statusCode === 400 &&
-						/its database had 2 blob root\(s\) but the database is now configured with 1/.test(error.message)
-				);
-				assert.strictEqual(checkRestoreState(blobDbDir()), 'clear');
-				assertNoRestoreDebris(blobDbDir(), backupDirForDatabase(BLOB_DB));
-				assert.deepStrictEqual(readFileSync(blobPath), payload);
+					env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, [twoPaths[0]]);
+					await assert.rejects(
+						restoreBackupOffline(BLOB_DB, created.backup_id, undefined, true),
+						(error) =>
+							error.statusCode === 400 &&
+							/its database had 2 blob root\(s\) but the database is now configured with 1/.test(error.message)
+					);
+					assert.strictEqual(checkRestoreState(blobDbDir()), 'clear');
+					assertNoRestoreDebris(blobDbDir(), backupDirForDatabase(BLOB_DB));
+					assert.deepStrictEqual(readFileSync(blobPath), payload);
 
-				env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, twoPaths);
-				assert.deepStrictEqual(
-					await harperDatabase.readRecord(BLOB_DB, 'after-backup'),
-					{ n: 2 },
-					'the refused restore left the live records in place'
-				);
-				await closeLoadedDatabases();
+					env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, twoPaths);
+					assert.deepStrictEqual(
+						await readRecord(BLOB_DB, 'after-backup'),
+						{ n: 2 },
+						'the refused restore left the live records in place'
+					);
 
-				const restored = await restoreBackupOffline(BLOB_DB, created.backup_id, undefined, true);
-				assert.strictEqual(restored.allow_engine_only, true);
-				assert.strictEqual(restored.blob_integrity, 'verified');
-				assert.strictEqual(await harperDatabase.readRecord(BLOB_DB, 'after-backup'), undefined);
-				await closeLoadedDatabases();
+					const restored = await restoreBackupOffline(BLOB_DB, created.backup_id, undefined, true);
+					assert.strictEqual(restored.allow_engine_only, true);
+					assert.strictEqual(restored.blob_integrity, 'verified');
+					assert.strictEqual(await readRecord(BLOB_DB, 'after-backup'), undefined);
+				});
 			});
 		});
 

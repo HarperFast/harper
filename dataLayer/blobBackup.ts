@@ -335,11 +335,12 @@ export async function assertBlobSnapshotRestorable(
 ): Promise<void> {
 	const indices = await snapshotRootIndices(blobSnapshotDir(backupDir, backupId));
 	let sourceRoots = indices.length > 0 ? indices[indices.length - 1] + 1 : 0;
-	const recorded = manifest?.blobs === false ? manifest.producer?.blob_root_count : undefined;
-	if (recorded !== undefined && !(Number.isSafeInteger(recorded) && recorded >= 0)) {
+	const producer = manifest?.blobs === false ? manifest.producer : undefined;
+	const recorded = producer ? producer.blob_root_count : 0;
+	if (!(Number.isSafeInteger(recorded) && recorded >= 0)) {
 		throw new ClientError(`Cannot restore backup ${backupId}: its manifest has no valid 'blob_root_count'`);
 	}
-	const engineOnly = recorded !== undefined && recorded > sourceRoots;
+	const engineOnly = recorded > sourceRoots;
 	if (engineOnly) sourceRoots = recorded;
 	if (sourceRoots > blobRoots.length) {
 		throw new ClientError(

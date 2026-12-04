@@ -793,7 +793,7 @@ export function verifyStagedSwap(record: StagedRecord, databaseDir: string, blob
 	// admitted against the blob paths of the upload; a restart restore is applied under those of a later start
 	if (isEngineOnly(record) && record.manifest && record.manifest.blob_root_count > blobRoots.length) {
 		throw new ClientError(
-			`The archive was made from a database with ${record.manifest.blob_root_count} blob root(s), but this instance now has ${blobRoots.length} blob path(s) (storage.blobPaths changed); configure matching storage.blobPaths and resume the restore`,
+			`The archive was made from a database with ${record.manifest.blob_root_count} blob root(s), but this instance now has ${blobRoots.length} blob path(s) (storage.blobPaths changed); configure matching storage.blobPaths, then resume the restore if it is still pending, or restore the archive again`,
 			409
 		);
 	}
@@ -824,8 +824,9 @@ export function applyStagedSwap(record: StagedRecord): void {
 }
 
 function configuredBlobPaths(): string[] {
-	const blobPaths: string[] | undefined = envGet(CONFIG_PARAMS.STORAGE_BLOBPATHS);
-	return blobPaths?.length ? blobPaths : [join(getHdbBasePath(), 'blobs')];
+	const blobPaths: string | string[] | undefined = envGet(CONFIG_PARAMS.STORAGE_BLOBPATHS);
+	if (typeof blobPaths === 'string' && blobPaths) return [blobPaths];
+	return blobPaths?.length ? (blobPaths as string[]) : [join(getHdbBasePath(), 'blobs')];
 }
 
 /** Unread, it may hold space the report has not counted, and admitting against a guess could pass the quota. */
