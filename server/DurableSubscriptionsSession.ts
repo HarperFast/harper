@@ -1054,10 +1054,7 @@ class SubscriptionsSession {
 			return true;
 		}
 	}
-	/**
-	 * Each publish commits its own transaction, and one to a topic starts only once this connection's previous
-	 * publish to that topic has settled, so they commit, and are delivered, in the order received [MQTT-4.6.0-5].
-	 */
+	/** One connection's publishes to a topic commit, and so are delivered, in the order received [MQTT-4.6.0-5]. */
 	async publish(message, data) {
 		const topic = message.topic;
 		const context = this.createContext();
@@ -1558,6 +1555,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 	receiptsReclaimedAt?: number;
 	/** Set while the final save waits for inbound publishes; `sealed` follows once it is taken. */
 	sealing = false;
+	fencedTopics: Set<string> | undefined;
 	savesStarted = 0;
 	saveWaiters: { needed: number; resolve: () => void; reject: (error: Error) => void }[] = [];
 	constructor(sessionId, user, record?) {
@@ -1991,9 +1989,15 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		if (this.terminated) return Promise.reject(this.endedError());
 		return super.receiveExactlyOnce(messageId, publish);
 	}
-	/** A queued QoS 2 publish that has not started when the session ends is left to the client's retransmission. */
+	/**
+	 * After the final save, a queued QoS 2 publish that has not started is left to the client's retransmission, which
+	 * publishes it once, and the rest of its topic's queue is refused with it, so nothing commits ahead of it.
+	 */
 	publishQueued(message, data, context) {
-		if (message.qos === 2 && this.hasEnded()) throw this.endedError();
+		if (this.sealed || this.discarded) {
+			if (message.qos === 2) (this.fencedTopics ??= new Set()).add(message.topic);
+			if (this.fencedTopics?.has(message.topic)) throw this.endedError();
+		}
 		return super.publishQueued(message, data, context);
 	}
 	/** Settles once a save that read the session after this call has landed: later saves are not waited for. */
@@ -2521,7 +2525,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 	}
 }
 
-class SessionEndedError extends ClientError {
+export class SessionEndedError extends ClientError {
 	constructor(sessionId: string) {
 		super(`MQTT session ${sessionId} has ended`, 409);
 		this.name = 'SessionEndedError';

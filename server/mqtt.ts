@@ -7,6 +7,7 @@ import {
 	DurableSubscriptionsSession,
 	RECEIVE_MAXIMUM,
 	SERIALIZING,
+	SessionEndedError,
 } from './DurableSubscriptionsSession.ts';
 import { certificatePrincipal, getTrackedUser, localPrincipal, type UserProvenance } from '../security/user.ts';
 import { getDeserializer } from './serverHelpers/contentTypes.ts';
@@ -608,6 +609,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	let disconnected;
 	// set by a failed delivery, so sibling subscriptions stop writing before the aborted socket's 'close' arrives
 	let aborted = false;
+	// set once closeConnection ends the transport, so a publish settling later writes no acknowledgement after the end
+	let closing = false;
 	numberOfConnections++;
 	const mqttOptions = { protocolVersion: 4 };
 	if (draining) {
@@ -642,6 +645,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		} catch (sendError) {
 			mqttLog.warn?.('Could not send DISCONNECT before closing the connection', sendError);
 		} finally {
+			closing = true;
 			closeSocket(socket);
 		}
 	}
@@ -1105,7 +1109,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 					if (track) connection.publishing = (connection.publishing ?? 0) + 1;
 					try {
 						const acknowledgement = await publication;
-						if (acknowledgement && !disconnected) generateAndSendPacket(acknowledgement, packet.topic);
+						if (acknowledgement && !(disconnected || aborted || closing))
+							generateAndSendPacket(acknowledgement, packet.topic);
 					} finally {
 						if (track && --connection.publishing === 0) connection.publishesFinished?.();
 					}
@@ -1172,8 +1177,12 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 			try {
 				published = await session.publish(packet, data);
 			} catch (error) {
-				emitMqttEvent(mqttSettings, 'error', error, socket, packet, session);
-				mqttLog.warn?.(error);
+				// refused by an ended session (publishQueued), not a failure: a QoS 1 or 2 client sends it again on resume
+				if (error instanceof SessionEndedError) mqttLog.debug?.(error);
+				else {
+					emitMqttEvent(mqttSettings, 'error', error, socket, packet, session);
+					mqttLog.warn?.(error);
+				}
 				if (!(packet.qos > 0)) return;
 				// A publish to a topic no resource handles is the same miss addSubscription already
 				// answers with a specific code; reporting it as "unspecified error" leaves it

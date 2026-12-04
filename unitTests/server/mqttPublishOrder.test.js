@@ -235,7 +235,7 @@ describe('MQTT publishes from one connection to one topic (harper#4614)', functi
 		started[1].commit();
 	});
 
-	it('leaves a queued QoS 2 publish to the retransmission once its durable session ends', async () => {
+	it('publishes a queued QoS 2 publish once when it starts while its ended durable session saves', async () => {
 		const { name, started, values } = heldTopic();
 		const clientId = `publish-order-durable-${++sequence}`;
 		const client = await connect(open, { clientId, clean: false });
@@ -246,18 +246,44 @@ describe('MQTT publishes from one connection to one topic (harper#4614)', functi
 		client.socket.handlers.close();
 		const sentBeforeClose = client.socket.sends.length;
 		started[0].commit();
-		await waitFor(() => ended.publishing.size === 0 || started.length > 1, {
-			message: 'the queued publish never settled',
-		});
+		await waitFor(() => started.length === 2, { message: 'the queued publish did not start while the session saved' });
+		started[1].commit();
 		await ended.writes;
-		assert.deepStrictEqual(values(), ['first'], 'the ended session started the queued publish');
 		assert.strictEqual(client.socket.sends.length, sentBeforeClose, 'a PUBREC was sent on the closed connection');
 		// the client never had a PUBREC for it, so it sends it again on resuming the session
 		const resumed = await connect(open, { clientId, clean: false });
 		resumed.publish({ topic, value: 'queued', qos: 2, id: queued, dup: true });
-		await waitFor(() => started.length === 2, { message: 'the retransmission was not published' });
-		started[1].commit();
 		assert.strictEqual(await resumed.acknowledged(queued), 0);
 		assert.deepStrictEqual(values(), ['first', 'queued']);
+	});
+
+	it('refuses a queued QoS 2 publish, and the rest of its topic’s queue, once its durable session has ended', async () => {
+		const { name, started, values } = heldTopic();
+		const client = await connect(open, { clientId: `publish-order-durable-${++sequence}`, clean: false });
+		client.publish(
+			{ topic: `${name}/a`, value: 'first', qos: 1 },
+			{ topic: `${name}/a`, value: 'refused', qos: 2 },
+			{ topic: `${name}/a`, value: 'behind the refused one', qos: 1 },
+			{ topic: `${name}/b`, value: 'first', qos: 1 },
+			{ topic: `${name}/b`, value: 'next', qos: 0 }
+		);
+		await waitFor(() => started.length === 2);
+		const ended = client.session;
+		// the record was claimed elsewhere, so nothing this session publishes from now on can be saved
+		ended.supersede();
+		const sentAtEnd = client.socket.sends.length;
+		started[0].commit();
+		started[1].commit();
+		await waitFor(() => values('b').length === 2, { message: 'a topic with nothing refused stopped draining' });
+		started[2].commit();
+		await waitFor(() => ended.publishing.size === 0, { message: 'the queued publishes never settled' });
+		assert.deepStrictEqual(values('a'), ['first']);
+		assert.deepStrictEqual(values('b'), ['first', 'next']);
+		assert.strictEqual(
+			client.socket.sends.length,
+			sentAtEnd,
+			'an acknowledgement was sent after the connection closed'
+		);
+		client.socket.handlers.close();
 	});
 });
