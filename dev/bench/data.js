@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796373003630,
+  "lastUpdate": 1796375523639,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -32691,6 +32691,58 @@ window.BENCHMARK_DATA = {
           {
             "name": "concurrent-rw write ops",
             "value": 2313,
+            "unit": "ops"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "harperfastbot[bot]",
+            "username": "harperfastbot[bot]",
+            "email": "260521749+harperfastbot[bot]@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "1afc375fdf69a26a1932740ce5f0d8c9f2e1142f",
+          "message": "chore(deps): Update rocksdb-js to 2.16.0 (#5219)\n\nCo-authored-by: cb1kenobi <97262+cb1kenobi@users.noreply.github.com>",
+          "timestamp": "2026-12-04T08:18:47Z",
+          "url": "https://github.com/HarperFast/harper/commit/1afc375fdf69a26a1932740ce5f0d8c9f2e1142f"
+        },
+        "date": 1796375517805,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "indexed-write baseline",
+            "value": 16721,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "indexed-write indexed3",
+            "value": 10886,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "indexed-write indexed5",
+            "value": 8378,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "ttl-churn total inserts",
+            "value": 14296512,
+            "unit": "records"
+          },
+          {
+            "name": "concurrent-rw read ops",
+            "value": 3931,
+            "unit": "ops"
+          },
+          {
+            "name": "concurrent-rw write ops",
+            "value": 337298,
             "unit": "ops"
           }
         ]
