@@ -279,6 +279,9 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 								`Unauthorized connection attempt, no authorized client certificate provided, error: ${(socket as any).authorizationError}`
 							);
 							return socket.end();
+						} else if ((socket as any).authorizationError) {
+							// optional mTLS: the connection goes on without the certificate TLS rejected
+							recordRefusal(certificateRefusalReason((socket as any).authorizationError), 'certificate');
 						}
 					}
 					if (!user && authorizeLocal(socket.remoteAddress)) {
@@ -333,7 +336,6 @@ function connackRefusalFor(error: any, protocolVersion: number | undefined, fall
 	if (isNotAuthorized(error) || code === 401 || code === 403) return CONNACK_REFUSALS.notAuthorized;
 	return fallback;
 }
-/** The SUBACK/PUBACK codes below make the same three-way split. */
 function refusalReasonFor(error: any): MqttReason {
 	if (isNotAuthorized(error)) return MQTT_REASON.NOT_AUTHORIZED;
 	return error?.statusCode === 404 ? MQTT_REASON.TOPIC_INVALID : MQTT_REASON.SERVER_ERROR;
@@ -873,7 +875,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 				}
 				sendPacket(send, packet, 'publish', generalTopic);
 			}
-			if (latencySample !== undefined) sampleDeliveryLatency(latencySample);
+			if (latencySample !== undefined && liveConnections.has(connection)) sampleDeliveryLatency(latencySample);
 			// wait if there is back-pressure
 			const rawSocket = socket._socket ?? socket;
 			if (rawSocket.writableNeedDrain) {

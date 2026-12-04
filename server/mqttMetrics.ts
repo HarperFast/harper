@@ -55,15 +55,16 @@ export function recordDisconnect(cause: MqttReason) {
 
 export const recordBackpressure = actionRecorder('mqtt-backpressure');
 
-const CLOSE_CAUSE = Symbol('mqttCloseCause');
+// a WeakMap rather than a property, so noting a cause cannot throw midway through a session state change
+const closeCauses = new WeakMap<object, MqttReason>();
 
 /** Notes why the transport is closing; the first cause noted for a socket is the one reported. */
 export function markClose(socket: any, cause: MqttReason) {
-	if (socket && socket[CLOSE_CAUSE] === undefined) socket[CLOSE_CAUSE] = cause;
+	if (socket && typeof socket === 'object' && !closeCauses.has(socket)) closeCauses.set(socket, cause);
 }
 
 export function closeCauseOf(socket: any): MqttReason | undefined {
-	return socket?.[CLOSE_CAUSE];
+	return socket && typeof socket === 'object' ? closeCauses.get(socket) : undefined;
 }
 
 export function certificateRefusalReason(authorizationError: unknown): MqttReason {
@@ -173,14 +174,29 @@ export function reportDeliveryHealth(metrics: any[], connections: Iterable<Repor
 	let failure;
 	for (const { socket, session } of connections) {
 		if (session === undefined) continue;
-		if ((socket?._socket ?? socket)?.writableNeedDrain) waitingOnDrain++;
-		connected++;
+		const own: BacklogTotals = {
+			subscriptions: 0,
+			unacknowledged: 0,
+			maxUnacknowledged: 0,
+			queued: 0,
+			maxQueued: 0,
+			oldestCommittedAt: Infinity,
+		};
 		try {
-			session.addBacklogTo(totals);
+			session.addBacklogTo(own);
 		} catch (error) {
 			// a resource's subscription can throw from its queue; it only drops that session from the gauges
 			failure = error;
+			continue;
 		}
+		connected++;
+		if ((socket?._socket ?? socket)?.writableNeedDrain) waitingOnDrain++;
+		totals.subscriptions += own.subscriptions;
+		totals.unacknowledged += own.unacknowledged;
+		totals.queued += own.queued;
+		if (own.maxUnacknowledged > totals.maxUnacknowledged) totals.maxUnacknowledged = own.maxUnacknowledged;
+		if (own.maxQueued > totals.maxQueued) totals.maxQueued = own.maxQueued;
+		if (own.oldestCommittedAt < totals.oldestCommittedAt) totals.oldestCommittedAt = own.oldestCommittedAt;
 	}
 	if (failure) mqttLog.debug?.('Could not read the backlog of an MQTT session', failure);
 	if (connected === 0) {
