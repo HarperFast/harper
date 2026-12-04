@@ -684,7 +684,6 @@ class IdPatternGroup {
 			let comparable = true;
 			for (let i = 0; i < shape.bound.length; i++) {
 				const level = levels[shape.bound[i]];
-				// a number never equals a topic level
 				if (typeof level !== 'string') {
 					comparable = false;
 					break;

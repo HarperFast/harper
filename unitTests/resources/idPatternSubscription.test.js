@@ -349,7 +349,6 @@ describe('Subscriptions routed by id pattern', () => {
 	it('keeps a resource whose instance field delegates to the table’s static subscribe on the key walk, so the ids it rewrites still match', async () => {
 		const { T, name } = createTopicTable();
 		class Delegating extends T {
-			// the table's static subscribe runs the table's own subscribe on a fresh instance
 			subscribe = async (target) => {
 				const subscription = await T.subscribe(target, this.getContext());
 				const send = subscription.send;
@@ -372,7 +371,6 @@ describe('Subscriptions routed by id pattern', () => {
 		const { T, name } = createTopicTable();
 		class Accessor extends T {
 			#subscribe = (target) => super.subscribe(target);
-			// throws when read from the prototype, which has no private field
 			get subscribe() {
 				return this.#subscribe;
 			}
@@ -384,10 +382,34 @@ describe('Subscriptions routed by id pattern', () => {
 		assert.strictEqual(subscription.subscriptions.key, 'site/');
 	});
 
+	it('takes the subscribe of its own request’s dispatch, not of one its resource’s allowRead makes first', async () => {
+		const { T, name } = createTopicTable();
+		class Checked extends T {
+			async allowRead(user, target, context) {
+				(await T.subscribe({ id: 'elsewhere/', isCollection: true }, context)).end();
+				return super.allowRead(user, target, context);
+			}
+			async subscribe(target) {
+				const subscription = await super.subscribe(target);
+				const send = subscription.send;
+				subscription.send = (event) => send.call(subscription, { ...event, id: event.id.replace(/\/raw$/, '/temp') });
+				return subscription;
+			}
+		}
+		Resources.resources.set(`Checked${name}`, Checked, { mqtt: true });
+		const received = [];
+		const session = await mqttSession(`id-pattern-checked-${tableCount}`, received, `Checked${name}/`);
+		const subscription = await session.addSubscription({ topic: `Checked${name}/site/+/temp`, qos: 0 }, false);
+		ended.push(subscription);
+		assert.strictEqual(subscription.subscriptions.key, 'site/');
+		await T.publish('site/x/raw', { name: 'x' });
+		await waitFor(() => received.length > 0);
+		assert.deepStrictEqual(received, ['site/x/temp']);
+	});
+
 	it('keeps a table whose Collection class overrides subscribe on the key walk, so the ids it rewrites still match', async () => {
 		const { T, name } = createTopicTable();
 		class Collected extends T {
-			// a collection target is served by this class, which subscribes through a fresh table instance
 			static Collection = class extends T {
 				async subscribe(target) {
 					const subscription = await T.subscribe(target, this.getContext());

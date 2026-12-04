@@ -710,13 +710,14 @@ class SubscriptionsSession {
 		context.topic = topic;
 		context.retainHandling = retainHandling;
 		context.isCollection = request.isCollection;
-		// the instance the default static subscribe dispatches to; only its first, as an override's own call to a
-		// table's static subscribe resolves another instance
-		let subscriber: any;
+		// the subscribe the default static subscribe runs for this request; only its first, as an override's own call to
+		// a table's static subscribe runs another
+		let subscribeMethod: unknown;
 		if (idPattern !== undefined)
-			context[RESOLVED_SUBSCRIBER] = (resolved: any) => {
+			context[RESOLVED_SUBSCRIBER] = (_resolved: unknown, target: unknown, method: unknown) => {
+				if (target !== request) return; // another dispatch on this context, such as one an allowRead makes
 				context[RESOLVED_SUBSCRIBER] = undefined;
-				subscriber = resolved;
+				subscribeMethod = method;
 			};
 		const subscription = await transaction(context, async () => {
 			const subscription = await resource.subscribe(request, context);
@@ -733,9 +734,9 @@ class SubscriptionsSession {
 			// an override can narrow, filter or rewrite what it hands on, which the pattern would bypass, so only a
 			// subscription the dispatch got from a table's own subscribe() moves
 			if (
-				subscriber !== undefined &&
+				subscribeMethod !== undefined &&
 				resource.subscribe === Resource.subscribe &&
-				isTableSubscribe(subscriber.subscribe)
+				isTableSubscribe(subscribeMethod)
 			)
 				routeByIdPattern(subscription, idPattern);
 			subscription.topic = topic;

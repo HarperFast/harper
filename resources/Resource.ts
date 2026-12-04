@@ -85,9 +85,9 @@ const EXTENSION_TYPES = {
  */
 export const PREPARE_DEFAULT_SUBSCRIPTION = Symbol('prepareDefaultSubscription');
 /**
- * A transport sets this on the request context to learn which instance the default static `subscribe` resolved: it
- * is called with that instance just before its `subscribe` runs, so the transport can tell whose `subscribe` made
- * the subscription it gets back.
+ * A transport sets this on the request context to learn what the default static `subscribe` dispatches to: it is
+ * called with the resolved instance, the subscription request and the `subscribe` function about to run, so the
+ * transport can tell whose `subscribe` made the subscription it gets back.
  */
 export const RESOLVED_SUBSCRIBER = Symbol('resolvedSubscriber');
 
@@ -393,8 +393,9 @@ export class Resource<Record extends object = any> implements ResourceInterface<
 
 	static subscribe = transactional(
 		function (resource: any, query: RequestTarget, context: Context, _data: any) {
-			(context as any)?.[RESOLVED_SUBSCRIBER]?.(resource);
-			return resource.subscribe ? resource.subscribe(query) : missingMethod(resource, 'subscribe');
+			const subscribe = resource.subscribe;
+			(context as any)?.[RESOLVED_SUBSCRIBER]?.(resource, query, subscribe);
+			return subscribe ? subscribe.call(resource, query) : missingMethod(resource, 'subscribe');
 		},
 		{ type: 'read', method: 'subscribe', syncAllowed: true }
 	);
