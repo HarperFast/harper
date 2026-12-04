@@ -599,6 +599,8 @@ class SubscriptionsSession {
 	releaseSends?: () => void;
 	/** While a send waits on the socket or on acknowledgements, the session's ready deliveries wait here. */
 	parked: Delivery[] | null = null;
+	/** Each topic's last publish from this connection that has not settled: the next one to it starts after it. */
+	publishing: Map<string, Promise<any>> | undefined;
 	constructor(sessionId, user) {
 		this.sessionId = sessionId;
 		this.user = user;
@@ -1052,9 +1054,28 @@ class SubscriptionsSession {
 			return true;
 		}
 	}
+	/**
+	 * Each publish commits its own transaction, and one to a topic starts only once this connection's previous
+	 * publish to that topic has settled, so they commit, and are delivered, in the order received [MQTT-4.6.0-5].
+	 */
 	async publish(message, data) {
-		// each publish gets it own context so that each publish gets it own transaction
-		return publishMessage(message, data, this.createContext());
+		const topic = message.topic;
+		const context = this.createContext();
+		const previous = this.publishing?.get(topic);
+		let published: Promise<any>;
+		if (previous) {
+			const publishNext = () => this.publishQueued(message, data, context);
+			published = previous.then(publishNext, publishNext);
+		} else published = publishMessage(message, data, context);
+		(this.publishing ??= new Map()).set(topic, published);
+		try {
+			return await published;
+		} finally {
+			if (this.publishing.get(topic) === published) this.publishing.delete(topic);
+		}
+	}
+	publishQueued(message, data, context) {
+		return publishMessage(message, data, context);
 	}
 	createContext(): any {
 		const context: any = {
@@ -1969,6 +1990,11 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 	receiveExactlyOnce(messageId: number, publish: () => Promise<any>) {
 		if (this.terminated) return Promise.reject(this.endedError());
 		return super.receiveExactlyOnce(messageId, publish);
+	}
+	/** A queued QoS 2 publish that has not started when the session ends is left to the client's retransmission. */
+	publishQueued(message, data, context) {
+		if (message.qos === 2 && this.hasEnded()) throw this.endedError();
+		return super.publishQueued(message, data, context);
 	}
 	/** Settles once a save that read the session after this call has landed: later saves are not waited for. */
 	saveExchanges(): Promise<void> {

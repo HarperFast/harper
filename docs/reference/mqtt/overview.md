@@ -117,6 +117,8 @@ Harper handles structured data natively. Messages can be published and received 
 
 Harper is designed for distributed, low-latency message delivery. Messages are delivered to subscribers immediately on arrival — Harper does not delay delivery to coordinate consensus across nodes.
 
+The messages one client publishes to a topic are delivered to subscribers in the order the client sent them, as MQTT 5 requires, whether or not the client waits for each acknowledgement before sending the next. Harper starts each publish to a topic once the same connection's previous publish to that topic has been committed or has failed, so a slow publish delays that connection's later messages to that topic, but not its messages to other topics or other clients' messages. A client's will is published after the messages it published to that topic before it disconnected. Messages to different topics, or from different clients, have no order relative to each other.
+
 In a distributed cluster, messages may arrive out of order due to network topology. The behavior depends on whether the message is retained or non-retained:
 
 - **Retained messages** (published with `retain: true`, or written via PUT/upsert) maintain eventual consistency across the cluster. Harper keeps the message with the latest timestamp as the winning record state. Ordinary subscriptions skip superseded updates. Durable QoS 1/2 subscriptions include superseded versions, so their delivered history can include older updates even though the stored record converges to the most recent state.

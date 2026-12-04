@@ -1,0 +1,280 @@
+/**
+ * harper#4614: a connection's publishes to one topic commit, and so are delivered, in the order they arrive
+ * [MQTT-4.6.0-5]. Each topic here is a resource whose publishes the test commits by hand: a publish's handler
+ * returns at once and its transaction's commit waits until the test releases it, so a publish that started before
+ * the previous one to its topic had committed is visible as soon as its packet is handled.
+ */
+const assert = require('node:assert');
+const { EventEmitter } = require('node:events');
+const { setTimeout: delay } = require('node:timers/promises');
+const mqttPacket = require('mqtt-packet');
+const { setupTestDBPath } = require('../testUtils');
+const Resources = require('#src/resources/Resources');
+const { Resource } = require('#src/resources/Resource');
+const { handleApplication } = require('#src/server/mqtt');
+const { AccessViolation } = require('#src/utility/errors/hdbError');
+const { setMainIsWorker } = require('#src/server/threads/manageThreads');
+const { waitFor } = require('../waitFor');
+require('#src/server/serverHelpers/serverUtilities');
+
+const NOT_AUTHORIZED = 0x87;
+const UNSPECIFIED_ERROR = 0x80;
+const superUser = { role: { permission: { super_user: true } } };
+
+let sequence = 0;
+
+/** Each publish to the topic is recorded as it starts; `commit()` or `fail()` settles its transaction. */
+function heldTopic() {
+	const name = `HeldPublish${++sequence}`;
+	const started = [];
+	class Held extends Resource {
+		publish(data) {
+			const context = this.getContext();
+			if (data?.value === 'refused') throw new AccessViolation(context.user);
+			const transaction = context.transaction;
+			const commit = transaction.commit;
+			let settle;
+			const held = new Promise((resolve, reject) => (settle = { resolve, reject }));
+			transaction.commit = (options) => held.then(() => commit.call(transaction, options));
+			started.push({ id: this.getId(), value: data?.value, commit: () => settle.resolve(), fail: settle.reject });
+		}
+	}
+	Resources.resources.set(name, Held, { mqtt: true });
+	const values = (id) => started.filter((publish) => id === undefined || publish.id === id).map(({ value }) => value);
+	return { name, started, values };
+}
+
+function mqttListener() {
+	let listener;
+	const mqtt = { sessions: new Set(), events: new EventEmitter() };
+	const server = { ws: (fn) => ((listener = fn), []), socket: () => ({}), mqtt };
+	handleApplication({ options: { getAll: () => ({ webSocket: {} }) }, server });
+	return () => {
+		const socket = { sends: [], handlers: {}, _socket: { remoteAddress: '127.0.0.1' } };
+		socket.close = () => {};
+		socket.terminate = () => setImmediate(() => socket.handlers.close?.());
+		socket.send = (message) => socket.sends.push(message);
+		socket.on = (event, handler) => (socket.handlers[event] = handler);
+		const headers = { 'sec-websocket-protocol': 'mqtt' };
+		listener(
+			socket,
+			{ headers: { asObject: headers, get: (name) => headers[name.toLowerCase()] }, user: superUser },
+			Promise.resolve({ status: 200 }),
+			() => {}
+		);
+		return { socket, sessions: mqtt.sessions };
+	};
+}
+
+async function connect(open, { clientId = `publish-order-${++sequence}`, clean = true, will } = {}) {
+	const { socket, sessions } = open();
+	const registeredBefore = new Set(sessions);
+	const generate = (packet) => mqttPacket.generate(packet, { protocolVersion: 5 });
+	const parse = () => {
+		const parser = mqttPacket.parser({ protocolVersion: 5 });
+		const packets = [];
+		parser.on('packet', (packet) => packets.push(packet));
+		for (const sent of socket.sends) parser.parse(sent);
+		return packets;
+	};
+	socket.handlers.message(generate({ cmd: 'connect', protocolId: 'MQTT', protocolVersion: 5, clientId, clean, will }));
+	await waitFor(() => parse().some((packet) => packet.cmd === 'connack'), { message: 'no CONNACK' });
+	const session = [...sessions].find((registered) => !registeredBefore.has(registered));
+	let messageId = 0;
+	return {
+		socket,
+		session,
+		/** Sends the publishes in one read, as a client that does not wait for acknowledgements does; returns their ids. */
+		publish(...publishes) {
+			const ids = [];
+			const packets = publishes.map(({ topic, value, qos = 1, id = ++messageId, dup = false }) => {
+				ids.push(id);
+				const payload = Buffer.from(JSON.stringify({ value }));
+				return generate({
+					cmd: 'publish',
+					topic,
+					payload,
+					qos,
+					messageId: qos > 0 ? id : undefined,
+					dup,
+					retain: false,
+				});
+			});
+			socket.handlers.message(Buffer.concat(packets));
+			return ids;
+		},
+		acknowledgement(id) {
+			return parse().find((packet) => (packet.cmd === 'puback' || packet.cmd === 'pubrec') && packet.messageId === id);
+		},
+		async acknowledged(id) {
+			await waitFor(() => this.acknowledgement(id), { message: `no acknowledgement for publish ${id}` });
+			return this.acknowledgement(id).reasonCode ?? 0;
+		},
+	};
+}
+
+describe('MQTT publishes from one connection to one topic (harper#4614)', function () {
+	this.timeout(30_000);
+	let open;
+	let unhandled;
+	const onUnhandled = (error) => unhandled.push(error);
+	before(() => {
+		setupTestDBPath();
+		setMainIsWorker(true);
+		if (!Resources.resources) Resources.resetResources();
+		open = mqttListener();
+	});
+	beforeEach(() => {
+		unhandled = [];
+		process.on('unhandledRejection', onUnhandled);
+	});
+	afterEach(() => {
+		process.removeListener('unhandledRejection', onUnhandled);
+		assert.deepStrictEqual(unhandled, [], 'a publish left a rejection unhandled');
+	});
+
+	for (const qos of [0, 1, 2]) {
+		it(`starts a QoS ${qos} publish only once the previous one to its topic has committed`, async () => {
+			const { name, started, values } = heldTopic();
+			const client = await connect(open);
+			const topic = `${name}/a`;
+			const ids = client.publish({ topic, value: 1, qos }, { topic, value: 2, qos }, { topic, value: 3, qos });
+			await waitFor(() => started.length > 0);
+			await delay(20);
+			// the first one's handler has returned and its commit is held: nothing behind it may start
+			assert.deepStrictEqual(values(), [1]);
+			started[0].commit();
+			await waitFor(() => started.length > 1);
+			await delay(20);
+			assert.deepStrictEqual(values(), [1, 2]);
+			started[1].commit();
+			await waitFor(() => started.length > 2);
+			started[2].commit();
+			if (qos > 0) for (const id of ids) assert.strictEqual(await client.acknowledged(id), 0);
+			await waitFor(() => client.session.publishing.size === 0, { message: 'the topic was never released' });
+		});
+	}
+
+	it('keeps publishes to other topics, and other connections’ publishes, concurrent with a held one', async () => {
+		const { name, started, values } = heldTopic();
+		const client = await connect(open);
+		client.publish({ topic: `${name}/a`, value: 'held' });
+		await waitFor(() => started.length === 1);
+		// the same connection, another topic
+		const [other] = client.publish({ topic: `${name}/b`, value: 'other topic' });
+		await waitFor(() => values('b').length === 1, { message: 'a publish to another topic waited' });
+		started[1].commit();
+		assert.strictEqual(await client.acknowledged(other), 0);
+		// another connection, the same topic
+		const second = await connect(open);
+		const [fromSecond] = second.publish({ topic: `${name}/a`, value: 'other connection' });
+		await waitFor(() => values('a').length === 2, { message: 'another connection’s publish waited' });
+		started[2].commit();
+		assert.strictEqual(await second.acknowledged(fromSecond), 0);
+		assert.deepStrictEqual(values('a'), ['held', 'other connection']);
+		started[0].commit();
+	});
+
+	it('does not hold the next publish to a topic behind a refused one', async () => {
+		const { name, started, values } = heldTopic();
+		const client = await connect(open);
+		const topic = `${name}/a`;
+		const [refused, next] = client.publish({ topic, value: 'refused' }, { topic, value: 'next' });
+		assert.strictEqual(await client.acknowledged(refused), NOT_AUTHORIZED);
+		await waitFor(() => started.length === 1, { message: 'the publish after a refused one never started' });
+		started[0].commit();
+		assert.strictEqual(await client.acknowledged(next), 0);
+		assert.deepStrictEqual(values(), ['next']);
+	});
+
+	it('does not hold the next publish to a topic behind one whose commit failed', async () => {
+		const { name, started, values } = heldTopic();
+		const client = await connect(open);
+		const topic = `${name}/a`;
+		const [failed, next] = client.publish(
+			{ topic, value: 'fails' },
+			{ topic, value: 'next' },
+			{ topic, value: 0, qos: 0 }
+		);
+		await waitFor(() => started.length === 1);
+		started[0].fail(new Error('commit failed'));
+		assert.strictEqual(await client.acknowledged(failed), UNSPECIFIED_ERROR);
+		await waitFor(() => started.length === 2, { message: 'the publish after a failed one never started' });
+		started[1].commit();
+		assert.strictEqual(await client.acknowledged(next), 0);
+		await waitFor(() => started.length === 3);
+		started[2].commit();
+		assert.deepStrictEqual(values(), ['fails', 'next', 0]);
+		await waitFor(() => client.session.publishing.size === 0, { message: 'the topic was never released' });
+	});
+
+	it('keeps no state for a topic once its publishes have settled', async () => {
+		const { name, started } = heldTopic();
+		const client = await connect(open);
+		const publishes = [];
+		for (let i = 0; i < 200; i++)
+			publishes.push({ topic: `${name}/${i}`, value: i }, { topic: `${name}/${i}`, value: i });
+		const ids = client.publish(...publishes);
+		for (let committed = 0; committed < publishes.length; committed++) {
+			await waitFor(() => started.length > committed);
+			started[committed].commit();
+		}
+		for (const id of ids) assert.strictEqual(await client.acknowledged(id), 0);
+		await waitFor(() => client.session.publishing.size === 0, {
+			message: () => `${client.session.publishing.size} topics still held`,
+		});
+	});
+
+	it('starts a publish to a topic with nothing pending in the same turn its packet is handled', async () => {
+		const { name, started } = heldTopic();
+		const client = await connect(open);
+		client.publish({ topic: `${name}/a`, value: 1 });
+		assert.strictEqual(started.length, 1);
+		started[0].commit();
+		await waitFor(() => client.session.publishing.size === 0);
+		client.publish({ topic: `${name}/a`, value: 2, qos: 0 });
+		assert.strictEqual(started.length, 2);
+		started[1].commit();
+	});
+
+	it('leaves a queued QoS 2 publish to the retransmission once its durable session ends', async () => {
+		const { name, started, values } = heldTopic();
+		const clientId = `publish-order-durable-${++sequence}`;
+		const client = await connect(open, { clientId, clean: false });
+		const topic = `${name}/a`;
+		const [, queued] = client.publish({ topic, value: 'first', qos: 2 }, { topic, value: 'queued', qos: 2 });
+		await waitFor(() => started.length === 1);
+		const ended = client.session;
+		client.socket.handlers.close();
+		started[0].commit();
+		await waitFor(() => ended.publishing.size === 0 || started.length > 1, {
+			message: 'the queued publish never settled',
+		});
+		await ended.writes;
+		assert.deepStrictEqual(values(), ['first'], 'the ended session started the queued publish');
+		// the client never had a PUBREC for it, so it sends it again on resuming the session
+		const resumed = await connect(open, { clientId, clean: false });
+		resumed.publish({ topic, value: 'queued', qos: 2, id: queued, dup: true });
+		await waitFor(() => started.length === 2, { message: 'the retransmission was not published' });
+		started[1].commit();
+		assert.strictEqual(await resumed.acknowledged(queued), 0);
+		assert.deepStrictEqual(values(), ['first', 'queued']);
+	});
+
+	it('publishes a will after what its connection published to the will’s topic', async () => {
+		const { name, started, values } = heldTopic();
+		const topic = `${name}/status`;
+		const will = { topic, payload: Buffer.from(JSON.stringify({ value: 'will' })), qos: 0, retain: false };
+		const client = await connect(open, { will });
+		client.publish({ topic, value: 'last' });
+		await waitFor(() => started.length === 1);
+		client.socket.handlers.close();
+		// asserting a non-event: the will's row is read and its publish would start well within this
+		await delay(100);
+		assert.deepStrictEqual(values(), ['last']);
+		started[0].commit();
+		await waitFor(() => started.length === 2, { message: 'the will was never published' });
+		started[1].commit();
+		assert.deepStrictEqual(values(), ['last', 'will']);
+	});
+});
