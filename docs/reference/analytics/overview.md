@@ -196,7 +196,7 @@ Harper automatically tracks the following metrics for all services. Applications
 | `mqtt-refused`          | reason | `connect`, `certificate`, `subscribe`, `publish` | count | A refused connection, client certificate, SUBSCRIBE filter, or PUBLISH, by reason    |
 | `mqtt-disconnect`       | cause  |                                                  | count | The end of an accepted connection, by cause                                          |
 | `mqtt-backpressure`     |        |                                                  | count | Deliveries that found the connection's socket buffer full and waited for it to drain |
-| `mqtt-delivery-latency` |        |                                                  | ms    | Time from a message's commit to its delivery being written to a subscriber, sampled  |
+| `mqtt-delivery-latency` |        |                                                  | ms    | Time from a message's write to its delivery being written to a subscriber, sampled   |
 | `mqtt-subscriptions`    |        |                                                  | count | Subscriptions held by connected sessions (gauge, `subscriptions`)                    |
 | `mqtt-backlog`          |        |                                                  | count | Unacknowledged and queued messages of connected sessions (gauge, see below)          |
 | `mqtt-backlog-peak`     |        |                                                  | count | The largest backlog and oldest message of any one connected session (gauge, below)   |
@@ -247,22 +247,22 @@ A TLS client that disconnects before completing the handshake (as a TCP health c
 
 A forced exit that skips the shutdown sequence can lose the last second of these counts.
 
-`mqtt-delivery-latency` samples one delivery in 31, and at most 1,000 per second on each thread, so its cost does not grow with traffic. It measures from the commit timestamp of the record or message to the moment Harper writes the delivery to the subscriber's connection, not to the client receiving it. A delivery that is never written, because the connection closed first, is not sampled. It covers deliveries of committed writes, including a durable session catching up after it reconnects, and skips retained state sent when a subscription starts and messages an application resource yields without a commit time.
+`mqtt-delivery-latency` samples one delivery in 31, and at most 1,000 per second on each thread, so its cost does not grow with traffic. It measures from the write's transaction timestamp to the moment Harper writes the delivery to the subscriber's connection, not to the client receiving it. That timestamp is taken when the transaction starts writing, so time a transaction stays open before it commits is included. A delivery that is never written, because the connection closed first, is not sampled. It covers deliveries of writes, including a durable session catching up after it reconnects, and skips retained state sent when a subscription starts and messages an application resource yields without a transaction timestamp.
 
 `mqtt-subscriptions`, `mqtt-backlog` and `mqtt-backlog-peak` are gauges each thread computes from its connected sessions when it reports. Aggregation sums `mqtt-subscriptions` and `mqtt-backlog` across threads, like `mqtt-connections`. It keeps one `mqtt-backlog-peak` row per thread, with a `thread` field, since a sum of maxima would overstate them: take the largest value across threads.
 
-| Row                 | Field               | Description                                                                                        |
-| ------------------- | ------------------- | -------------------------------------------------------------------------------------------------- |
-| `mqtt-backlog`      | `unacknowledged`    | QoS 1 and 2 deliveries awaiting acknowledgement (in a durable session, every one sent)             |
-| `mqtt-backlog`      | `queued`            | Messages waiting in subscriptions to be sent                                                       |
-| `mqtt-backlog`      | `waitingOnDrain`    | Connections whose socket buffer is full at the moment of the report                                |
-| `mqtt-backlog-peak` | `maxUnacknowledged` | The most any one session on the thread has unacknowledged                                          |
-| `mqtt-backlog-peak` | `maxQueued`         | The most any one session on the thread has queued                                                  |
-| `mqtt-backlog-peak` | `maxAge`            | Milliseconds since the commit of the oldest message a session holds unacknowledged or queued, or 0 |
+| Row                 | Field               | Description                                                                                                       |
+| ------------------- | ------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `mqtt-backlog`      | `unacknowledged`    | QoS 1 and 2 deliveries awaiting acknowledgement (in a durable session, every one sent)                            |
+| `mqtt-backlog`      | `queued`            | Messages waiting in subscriptions to be sent                                                                      |
+| `mqtt-backlog`      | `waitingOnDrain`    | Connections whose socket buffer is full at the moment of the report                                               |
+| `mqtt-backlog-peak` | `maxUnacknowledged` | The most any one session on the thread has unacknowledged                                                         |
+| `mqtt-backlog-peak` | `maxQueued`         | The most any one session on the thread has queued                                                                 |
+| `mqtt-backlog-peak` | `maxAge`            | Milliseconds since the transaction timestamp of the oldest message a session holds unacknowledged or queued, or 0 |
 
 `maxAge` reads every unacknowledged delivery of a durable session and the first 64 queued messages of each subscription; a clean session's age shows once its unacknowledged deliveries reach the limit and messages queue. It leaves out retained state sent when a subscription starts, and QoS 2 deliveries the client has acknowledged with PUBREC but not yet completed.
 
-These cover connected sessions only. A durable session whose client is disconnected holds no state in memory, so the messages it will receive when it reconnects are not counted. A thread reports these gauges only in a second in which it recorded other analytics, and reports none when it has no connected sessions, so a missing row is not a reading of 0. Being sampled once a report, a queue that fills and empties between reports is not seen.
+These cover connected sessions only. A durable session whose client is disconnected holds no state in memory, so the messages it will receive when it reconnects are not counted. A thread reports these gauges each second while any of its sessions has unacknowledged or queued messages or a full socket; otherwise only in a second in which it recorded other analytics. It reports none when it has no connected sessions, so a missing row is not a reading of 0. Being sampled once a report, a queue that fills and empties between reports is not seen.
 
 ### Replication Metrics
 

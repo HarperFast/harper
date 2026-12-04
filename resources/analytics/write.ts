@@ -218,6 +218,11 @@ function armFlush() {
 	if (!sendAnalyticsTimeout) contextStorage.exit(sendAnalytics);
 }
 
+/** Schedules the next report although nothing was recorded, for a listener whose gauges must keep reporting. */
+export function keepAnalyticsFlushing() {
+	if (checkAnalyticsEnabled() && !analyticsExiting) armFlush();
+}
+
 // Let the storage layer emit write-commit latency without statically depending on this module.
 setCommitLatencyRecorder((durationMs) => recordAction(durationMs, METRIC.TRANSACTION_COMMIT_TIME));
 
