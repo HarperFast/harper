@@ -731,7 +731,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 			},
 		};
 	}
-	const connection: MqttConnection = { mqttOptions, send, socket };
+	const connection: MqttConnection = { mqttOptions, send, socket, closing: false };
 	liveConnections.add(connection);
 	let session: DurableSubscriptionsSession;
 	function closeConnection(error?: Error) {
