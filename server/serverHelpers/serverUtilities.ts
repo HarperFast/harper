@@ -17,10 +17,11 @@ import * as rocksdbBackup from '../../dataLayer/rocksdbBackup.ts';
 import * as opAuth from '../../utility/operation_authorization.ts';
 import * as jobs from '../jobs/jobs.ts';
 import * as terms from '../../utility/hdbTerms.ts';
-import { ClientError, hdbErrors, handleHDBError } from '../../utility/errors/hdbError.ts';
+import { ClientError, hdbErrors, handleHDBError, ServerError } from '../../utility/errors/hdbError.ts';
 const { HTTP_STATUS_CODES } = hdbErrors;
 import * as restart from '../../bin/restart.ts';
 import * as util from 'node:util';
+import { isMainThread } from 'node:worker_threads';
 import * as insert from '../../dataLayer/insert.ts';
 import * as globalSchema from '../../utility/globalSchema.ts';
 import { systemInformation } from '../../utility/environment/systemInformation.ts';
@@ -51,6 +52,7 @@ import * as previewOperations from '../../components/previewOperations.ts';
 import { contextStorage } from '../../resources/transaction.ts';
 import {
 	announceRegisteredOperation,
+	forwardToMainThread,
 	getRemoteOperationFunction,
 	setLocalOperationDispatch,
 } from './registeredOperations.ts';
@@ -128,6 +130,9 @@ const UNLOGGABLE_FIELDS_BY_OPERATION = new Map<string, ReadonlySet<string>>([
 	['update_ssh_key', new Set(['key'])],
 	// fields mode: the visible operation text, whose sealed leaves would print as ciphertext
 	[terms.OPERATIONS_ENUM.ENCRYPTED_OPERATION, new Set(['op'])],
+	// a pull source: a signed URL, a SAS or keys; restore_backup refuses one, but logs before it does
+	[terms.OPERATIONS_ENUM.RESTORE_BACKUP_ARCHIVE, new Set(['source'])],
+	[terms.OPERATIONS_ENUM.RESTORE_BACKUP, new Set(['source'])],
 ]);
 
 /** Callers gate this on log level: it allocates, and the operations log is often off. */
@@ -269,6 +274,8 @@ export function isJobOperation(operation: string): boolean {
 }
 
 export function chooseOperation(json: OperationRequestBody, bypassAuth = false, forwarded = false) {
+	// a pull's job worker gets its credentials from the main thread's spawn, so the job is created there
+	if (!forwarded && !isMainThread && isArchivePull(json)) return forwardToMainThread(json.operation, bypassAuth);
 	let getOpResult: OperationFunctionObject;
 	try {
 		getOpResult = getOperationFunction(json);
@@ -610,7 +617,14 @@ interface JobResult {
 	job_id: string;
 }
 
-export async function executeJob(json: OperationRequestBody): Promise<JobResult> {
+/**
+ * `transient` goes to the job's first worker in its spawn data and nowhere else: never into the row, and
+ * never to a replacement worker. Only the main thread spawns job workers, so only it may pass one.
+ */
+export async function executeJob(json: OperationRequestBody, transient?: unknown): Promise<JobResult> {
+	if (transient !== undefined && !isMainThread) {
+		throw new ServerError(`A job with transient credentials can only be started on the main thread`);
+	}
 	transformReq(json);
 
 	try {
@@ -618,7 +632,7 @@ export async function executeJob(json: OperationRequestBody): Promise<JobResult>
 		const newJobObject = result.createdJob;
 		if (!newJobObject) throw new Error(result.error || result.message || `Unable to create a ${json.operation} job`);
 		operationLog.info('addJob result', result);
-		const jobRunnerMessage = new jobRunner.RunnerMessage(newJobObject, json);
+		const jobRunnerMessage = new jobRunner.RunnerMessage(newJobObject, json, transient);
 		const returnMessage = await jobRunner.parseMessage(jobRunnerMessage);
 
 		return {
@@ -639,6 +653,13 @@ export async function executeJob(json: OperationRequestBody): Promise<JobResult>
 // these two are the only routes to a restore job, so a staging area named in a job is always one this server minted
 async function restoreBackupRequest(json: OperationRequestBody): Promise<JobResult> {
 	if ((json as any).staging_id !== undefined) throw new ClientError(`'staging_id' is set by the server`);
+	if ((json as any).archive_source !== undefined) throw new ClientError(`'archive_source' is set by the server`);
+	// a server that predates pulls reads restore_backup's source as nothing, and restores its latest managed backup
+	if ((json as any).source !== undefined) {
+		throw new ClientError(
+			`pull an archive with operation '${terms.OPERATIONS_ENUM.RESTORE_BACKUP_ARCHIVE}': restore_backup takes no 'source'`
+		);
+	}
 	if ((json as any).payload !== undefined) {
 		throw new ClientError(
 			`send an archive as operation '${terms.OPERATIONS_ENUM.RESTORE_BACKUP_ARCHIVE}': a server that predates archive restore ignores restore_backup's payload and restores its latest managed backup`
@@ -653,9 +674,25 @@ async function restoreBackupRequest(json: OperationRequestBody): Promise<JobResu
 	return executeJob(json);
 }
 
-/** The archive is extracted into staging on the worker that received it, before the restore job is queued. */
+function isArchivePull(json: OperationRequestBody): boolean {
+	return json.operation === terms.OPERATIONS_ENUM.RESTORE_BACKUP_ARCHIVE && (json as any).source !== undefined;
+}
+
+/**
+ * An upload is extracted into staging on the thread that received it, before the restore job is queued; a
+ * pull is admitted here, on the main thread, and extracted by the job.
+ */
 async function restoreBackupArchiveRequest(json: OperationRequestBody): Promise<Record<string, unknown>> {
 	if ((json as any).staging_id !== undefined) throw new ClientError(`'staging_id' is set by the server`);
+	if ((json as any).archive_source !== undefined) {
+		throw new ClientError(`'archive_source' is set by the server; name where to pull the archive from as 'source'`);
+	}
+	if (isArchivePull(json)) {
+		if (!isMainThread)
+			throw new ServerError(`A pull restore is started on the main thread, and this request did not reach it`, 503);
+		const { restoreBackupFromSource } = await import('../../dataLayer/restorePull.ts');
+		return restoreBackupFromSource({ ...json, operation: terms.OPERATIONS_ENUM.RESTORE_BACKUP }, executeJob);
+	}
 	const { restoreBackupFromUpload } = await import('../../dataLayer/restoreArchive.ts');
 	return restoreBackupFromUpload({ ...json, operation: terms.OPERATIONS_ENUM.RESTORE_BACKUP }, executeJob);
 }

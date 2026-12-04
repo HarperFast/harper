@@ -867,6 +867,9 @@ export const CONFIG_PARAMS = {
 	STORAGE_LONGTRANSACTIONREPORTTHRESHOLD: 'storage_longTransactionReportThreshold',
 	STORAGE_PATH: 'storage_path',
 	STORAGE_BACKUPPATH: 'storage_backupPath',
+	STORAGE_RESTOREPULL_ALLOWPRIVATENETWORKS: 'storage_restorePull_allowPrivateNetworks',
+	STORAGE_RESTOREPULL_TIMEOUT: 'storage_restorePull_timeout',
+	STORAGE_RESTOREPULL_IDLETIMEOUT: 'storage_restorePull_idleTimeout',
 	STORAGE_BLOBPATHS: 'storage_blobPaths',
 	STORAGE_BLOBS_COMPRESSION: 'storage_blobs_compression',
 	STORAGE_BLOBCLEANUPSPEED: 'storage_blobCleanupSpeed',
@@ -948,6 +951,12 @@ export const STUDIO_CONFIG_PARAMS = {
  * dynamically included in this mapping via the subsequent for loop, eliminating the need for manual updates.
  * Additionally, this constant serves to map old configuration parameters to their updated counterparts.
  */
+/** `storage.restorePull`'s durations: the defaults, and the bounds the config validator holds them to, in ms. */
+export const RESTORE_PULL_TIMEOUTS = {
+	timeout: { default: '6h', min: 1000, max: 7 * 24 * 3600_000 },
+	idleTimeout: { default: '60s', min: 1000, max: 3600_000 },
+} as const;
+
 export const CONFIG_PARAM_MAP = {
 	settings_path: BOOT_PROP_PARAMS.SETTINGS_PATH_KEY,
 	hdb_root_key: CONFIG_PARAMS.ROOTPATH,
