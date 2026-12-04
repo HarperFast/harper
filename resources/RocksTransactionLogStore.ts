@@ -654,6 +654,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 							} catch (error) {
 								// the log is listed now, so it is not opened again: it stays a failed log, which stops what certifies it read
 								harperLogger.error('Could not open a transaction log; it is not read', error, { log: log.name });
+								iterator?.close();
 								iterator = failedReader(log);
 							}
 							iterators.push(iterator);
@@ -1223,8 +1224,13 @@ export class RocksTransactionLogStore extends EventEmitter {
 		// retention removes every file of an idle log, and the next transaction goes to a new one
 		if (!head || fileCount === 0) return currentSequenceNumber > 1 ? fileFrontier(currentSequenceNumber) : LOG_START;
 		const position = this.positionBefore(log, head);
-		// nothing retained before the head, but transactions were: what follows is named from the file it is in
-		if (position === LOG_START && this.filePurged(log, 1)) return fileFrontier(head.sequence);
+		// nothing retained before the head, but transactions were (a known one can have been purged since it was
+		// found): what follows is named from the file it is in
+		if (
+			(position === LOG_START && this.filePurged(log, 1)) ||
+			(position?.sequence && this.filePurged(log, position.sequence))
+		)
+			return fileFrontier(head.sequence);
 		return position;
 	}
 
