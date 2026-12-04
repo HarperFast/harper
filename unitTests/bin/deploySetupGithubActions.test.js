@@ -659,7 +659,7 @@ jobs:
 			const [deploy, cleanup] = shaped.split('  cleanup:\n');
 			assert.match(
 				deploy,
-				/uses: HarperFast\/deploy-action@a4a8af4e47add946657310b546f9e483d44b5cc5 # v1\.0\.1\n {8}with:\n {10}target: \$\{\{ vars\.HARPER_PREVIEW_TARGET \}\}\n {10}app: "shop"\n {10}preview: true\n {10}credential: true\n {10}domain: "previews\.example\.com"\n {10}branched_databases: false\n$/
+				/uses: HarperFast\/deploy-action@d4abfe2dc005ddc3a2466695daac2836dbb8836b # v1\.1\.0\n {8}with:\n {10}target: \$\{\{ vars\.HARPER_PREVIEW_TARGET \}\}\n {10}app: "shop"\n {10}preview: true\n {10}credential: true\n {10}domain: "previews\.example\.com"\n {10}branched_databases: false\n$/
 			);
 			assert.match(cleanup, /\n {10}app: "shop"\n {10}preview: true\n$/);
 			assert.match(cleanup, /environment: preview-cleanup\n/);

@@ -203,7 +203,7 @@ suite('harper preview setup and teardown (harper#3042)', { skip: UNSUPPORTED_HER
 		const workflow = await readFile(join(checkout, '.github', 'workflows', 'preview.yaml'), 'utf8');
 		match(
 			workflow,
-			/uses: HarperFast\/deploy-action@a4a8af4e47add946657310b546f9e483d44b5cc5 # v1\.0\.1\n\s+with:\n\s+target: \$\{\{ vars\.HARPER_PREVIEW_TARGET \}\}\n\s+app: "shop"\n\s+preview: true\n\s+domain: "app\.qa\.invalid"\n/
+			/uses: HarperFast\/deploy-action@d4abfe2dc005ddc3a2466695daac2836dbb8836b # v1\.1\.0\n\s+with:\n\s+target: \$\{\{ vars\.HARPER_PREVIEW_TARGET \}\}\n\s+app: "shop"\n\s+preview: true\n\s+domain: "app\.qa\.invalid"\n/
 		);
 
 		const policy = await policyOf('shop');
