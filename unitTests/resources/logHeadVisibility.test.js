@@ -51,7 +51,6 @@ describe('Transaction log committed head visibility', function () {
 			worker.on('error', reject);
 		}).then(() => (done = true));
 		let checks = 0;
-		let headsAhead = 0;
 		let from = log.getStats().lastCommittedPosition;
 		while (!done) {
 			const head = log.getStats().lastCommittedPosition;
@@ -75,7 +74,6 @@ describe('Transaction log committed head visibility', function () {
 			if (below) {
 				checks++;
 				assert(visible >= below, `transaction ${below} is below the head but the state read saw ${visible}`);
-				if (visible > below) headsAhead++;
 			}
 			from = head;
 			await new Promise((resolve) => setImmediate(resolve));
