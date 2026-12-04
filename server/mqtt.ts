@@ -483,6 +483,25 @@ function emitMqttEvent(mqttSettings, type: string, ...args: any[]) {
 		mqttLog.warn?.(`Error emitting MQTT event '${type}':`, error);
 	}
 }
+<<<<<<< HEAD
+=======
+function refuseDrainingConnect(connection: MqttConnection, protocolVersion: number, disconnected: boolean) {
+	liveConnections.delete(connection);
+	const { socket } = connection;
+	// a WebSocket's readyState is numeric (1 is open); a net.Socket's is a string, so it is judged by writableEnded
+	const webSocketClosing = typeof socket.readyState === 'number' && socket.readyState !== 1;
+	if (disconnected || socket.writableEnded || socket.destroyed || webSocketClosing) return;
+	connection.mqttOptions.protocolVersion = protocolVersion;
+	try {
+		connection.send(generate({ cmd: 'connack', ...CONNACK_REFUSALS.unavailable } as any, connection.mqttOptions));
+	} catch (error) {
+		mqttLog.debug?.('Could not refuse an MQTT CONNECT during shutdown', error);
+	} finally {
+		closeSocket(socket);
+	}
+}
+const OVERFLOW_CLOSE_GRACE_MS = 10_000;
+>>>>>>> 5c7abca69 (Credit each wait a replay reader ends, and finish the transport close paths)
 function closeSocket(socket) {
 	return socket.close ? socket.close() : socket.end();
 }
@@ -526,8 +545,17 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		// a failure can reach here through its session and again through the packet that raised it
 		if (closingConnection) return;
 		closingConnection = true;
+		// nothing more is written to a connection that is closing
+		aborted = true;
+		const overflowed = error instanceof SubscriptionOverflowError;
+		if (overflowed) {
+			try {
+				recordActionBinary(true, METRIC.SUBSCRIPTION_OVERFLOW, 'mqtt');
+			} catch (recordError) {
+				mqttLog.warn?.('Could not record a subscription overflow', recordError);
+			}
+		}
 		try {
-			if (error instanceof SubscriptionOverflowError) recordAction(1, METRIC.SUBSCRIPTION_OVERFLOW, 'mqtt');
 			if (mqttOptions.protocolVersion >= 5) {
 				const packet: any = {
 					cmd: 'disconnect',
@@ -552,6 +580,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 			mqttLog.warn?.('Could not send DISCONNECT before closing the connection', sendError);
 		} finally {
 			closeSocket(socket);
+			// a client that stopped reading never takes the end queued behind what was already written to it
+			if (overflowed && !socket.close) setTimeout(() => socket.destroy?.(), OVERFLOW_CLOSE_GRACE_MS).unref();
 		}
 	}
 	// [MQTT-3.1.2-29]: a client that asks for no problem information must not be sent a reason
