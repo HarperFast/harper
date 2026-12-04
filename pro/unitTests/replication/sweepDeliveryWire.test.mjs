@@ -6,6 +6,7 @@ import { setHdbBasePath } from '#src/utility/environment/environmentManager';
 import { table } from '#src/resources/databases';
 import {
 	createBlob,
+	deleteBlob,
 	findBlobsInObject,
 	getFileId,
 	getFilePathForBlob,
@@ -299,5 +300,35 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 		}
 		assert.equal(existsSync(path), false, 'the refused repair still wrote the stored record file');
 		assert.equal(linkBlobFailures(), before, 'the refused sweep repair failed a live delivery');
+	});
+
+	it('keeps a repaired file whose deletion was queued before the repair', async () => {
+		const { answer, chunks } = await servedAnswer();
+		const target = await storedBlob();
+		const path = getFilePathForBlob(target);
+		unlinkSync(path);
+		// A failed live save queues the stored file for reclamation; the sweep then repairs it before the deadline.
+		setDeletionDelay(1000);
+		try {
+			deleteBlob(target);
+			const sweep = session.getRecord({
+				table: Images,
+				id: 'img',
+				blobRepairOnly: true,
+				repairTargets: [target],
+				repairVersion: answer.version,
+				repairOrigin: answer.originNode,
+			});
+			reply(answer, chunks);
+			await (
+				await sweep
+			).blobsSettled;
+			assert.equal(await isBlobComplete(target), true);
+			await new Promise((resolve) => setTimeout(resolve, 2000));
+		} finally {
+			setDeletionDelay(0);
+		}
+		assert.ok(existsSync(path), 'the reclamation queued before the repair removed the repaired file');
+		assert.equal(await isBlobComplete(target), true);
 	});
 });
