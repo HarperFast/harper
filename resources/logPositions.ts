@@ -172,7 +172,7 @@ function sourceMismatch(vector: LogVector, here: PositionSource): LogPositionUnu
  */
 function frontierHolds(log: TransactionLog, sequence: number): boolean {
 	const { oldestSequenceNumber, currentSequenceNumber } = log.getStats();
-	return sequence <= currentSequenceNumber && (oldestSequenceNumber === 0 || oldestSequenceNumber === sequence);
+	return oldestSequenceNumber === 0 ? sequence === currentSequenceNumber : oldestSequenceNumber === sequence;
 }
 
 /** A saved position, or `[sequence, 0, 0]`: before the first transaction of that file (`committedHead`). */
