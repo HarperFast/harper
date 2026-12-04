@@ -11,6 +11,7 @@ const { table } = require('#src/resources/databases');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { transaction } = require('#src/resources/transaction');
 const { ImmediateTransaction } = require('#src/resources/DatabaseTransaction');
+const { rawIndexEntries, expectedIndexEntries, rawIndexKeysFor } = require('./nullIndexDamage.js');
 
 async function collect(iter) {
 	const out = [];
@@ -131,6 +132,83 @@ describe('secondary index vs. write staging order in one transaction', () => {
 		});
 		const record = await assertConsistent('burst', 'same-key burst');
 		assert.strictEqual(record?.n, 99, 'the last staged write must win');
+	});
+
+	// An explicit null is an index entry of its own, unlike a deleted row or an omitted attribute, so the same
+	// orderings must leave exactly the committed row's entries when a null is staged (harper#3919).
+	describe('with an explicit null', () => {
+		const ID = 'explicit-null';
+		const linesOf = () => rawIndexKeysFor(Inst, 'line', ID);
+		const usersOf = () => rawIndexKeysFor(Inst, 'user', ID);
+		// stages the writes in one transaction: an object is a put of those fields, null is a delete
+		const stage = async (...writes) => {
+			const context = {};
+			await transaction(context, async () => {
+				for (const write of writes) {
+					if (write) await applyPut(Inst, ID, { id: ID, user: 'U', ...write }, context);
+					else await applyDelete(Inst, ID, context);
+				}
+			});
+		};
+		async function assertNullQuery(matches) {
+			const rows = await collect(Inst.search({ conditions: [{ attribute: 'line', value: null }] }));
+			assert.strictEqual(
+				rows.some((row) => row.id === ID),
+				matches,
+				`a line=null search ${matches ? 'misses' : 'returns'} the row`
+			);
+		}
+		afterEach(() => {
+			for (const attribute of ['line', 'user'])
+				assert.deepStrictEqual(rawIndexEntries(Inst, attribute), expectedIndexEntries(Inst, attribute), attribute);
+		});
+
+		it('delete staged before a null put: the null is indexed', async () => {
+			await Inst.put({ id: ID, line: null, user: 'U', n: 0 });
+			assert.deepStrictEqual(linesOf(), [null], 'precondition: the null starts indexed');
+			await stage(null, { line: null, n: 1 });
+			assert.strictEqual((await Inst.get(ID))?.n, 1);
+			assert.deepStrictEqual(linesOf(), [null]);
+			assert.deepStrictEqual(usersOf(), ['U']);
+			await assertNullQuery(true);
+		});
+
+		it('null put staged before a delete: no entry is left', async () => {
+			await stage({ line: null, n: 2 }, null);
+			assert.ok((await Inst.get(ID)) == null);
+			assert.deepStrictEqual(linesOf(), []);
+			assert.deepStrictEqual(usersOf(), []);
+			await assertNullQuery(false);
+		});
+
+		it('a null put over the tombstone is indexed', async () => {
+			await stage({ line: null, n: 3 });
+			assert.deepStrictEqual(linesOf(), [null]);
+			assert.deepStrictEqual(usersOf(), ['U']);
+			await assertNullQuery(true);
+		});
+
+		it('an intermediate null leaves no entry behind a final value', async () => {
+			await stage({ line: null, n: 4 }, { line: 'M', n: 5 });
+			assert.deepStrictEqual(linesOf(), ['M']);
+			await assertNullQuery(false);
+		});
+
+		it('a final null replaces the value, with a delete staged between', async () => {
+			await stage({ line: 'N', n: 6 }, null, { line: null, n: 7 });
+			assert.strictEqual((await Inst.get(ID))?.n, 7);
+			assert.deepStrictEqual(linesOf(), [null]);
+			assert.deepStrictEqual(usersOf(), ['U']);
+			await assertNullQuery(true);
+		});
+
+		it('an omitted attribute after a null leaves no null entry', async () => {
+			await stage({ line: null, n: 8 }, { n: 9 });
+			assert.strictEqual((await Inst.get(ID))?.n, 9);
+			assert.deepStrictEqual(linesOf(), []);
+			assert.deepStrictEqual(usersOf(), ['U']);
+			await assertNullQuery(false);
+		});
 	});
 
 	// ImmediateTransaction.save() IS its commit trigger, so a write deferred there would have nothing to

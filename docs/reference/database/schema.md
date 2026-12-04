@@ -378,6 +378,33 @@ If the field value is an array, each element in the array is individually indexe
 
 Null values are indexed by default (Added in: v4.3.0), enabling queries like `GET /Product/?category=null`. That query matches records that store `null`, not records that omit the attribute; see [Null and Omitted Values](../rest/querying.md#null-and-omitted-values).
 
+#### Adding an Index to a Table That Has Records
+
+<VersionBadge type="changed" version="v5.5.0" />
+
+Adding `@indexed` to an attribute of a table that already has records starts a build of the index in the background. The table stays readable and writable while it builds.
+
+Until the build finishes, a query that needs the index is refused with a retryable `503` whose code is `INDEX_REBUILDING`, instead of returning some of the matching records. See [Querying an Attribute Whose Index Is Still Building](../resources/query-optimization.md#querying-an-attribute-whose-index-is-still-building). The index is ready when such a query succeeds. Harper also logs `Indexing <table> attributes` when a build starts and `Finished indexing <table> attributes` when it completes, at the `info` level.
+
+A build that is interrupted, for example by a restart, continues from its last checkpoint the next time the table loads. A build that fails is retried the same way. In both cases the index stays unavailable until a build completes.
+
+From v5.5.0, a build indexes every record as it was last written, including records written while the build runs. In earlier releases, a record written during a build could keep an index entry for a value it no longer had, so a query for the old value returned it, or lack the entry for its new value. [Rebuild](#rebuilding-an-index) an index that an earlier release built while its table was taking writes. On LMDB, a build now takes about twice as long.
+
+#### Rebuilding an Index
+
+Removing `@indexed` from an attribute and adding it back builds the index again from the table's records. Use this to repair an index whose entries do not match its records:
+
+- An index built before v5.5.0 while its table was taking writes.
+- An index with `null` entries left wrong by a release before v5.4.0. A record that stores `null` can be missing from `attribute=null` queries, or a record with a value can be returned by them. Writing the record again with the same value does not repair either.
+
+To rebuild:
+
+1. Remove `@indexed` from the attribute and deploy the schema. Until step 2, a query that filters on the attribute scans the table, or is refused where a full scan is not allowed.
+2. Add `@indexed` back and deploy the schema again. Harper clears the index and starts the build.
+3. Wait until a query on the attribute succeeds rather than returning `503` `INDEX_REBUILDING`, then check a query whose result you know, including `attribute=null` if the attribute holds nulls.
+
+From v5.5.0 the table can keep taking writes during these steps. On an earlier release, stop writes to the table from step 2 until the build completes, or the rebuilt index can be wrong in the same way.
+
 ### `@embed`
 
 <VersionBadge version="v5.1.0" />
