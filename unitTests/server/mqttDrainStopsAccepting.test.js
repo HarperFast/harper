@@ -102,7 +102,6 @@ describe('a draining worker stops accepting MQTT connections', () => {
 		open.write('still here');
 		assert.strictEqual(String(await received), 'still here');
 
-		// closeServers() closes it again
 		let closed = false;
 		SERVERS[port].close(() => (closed = true));
 		await new Promise((resolve) => setTimeout(resolve, 50));
@@ -259,5 +258,29 @@ describe('a draining worker stops accepting MQTT connections', () => {
 		const request = { headers: { asObject, get: (name) => asObject[name.toLowerCase()] } };
 		webSocketListener(ws, request, Promise.resolve({ status: 200 }));
 		assert.deepStrictEqual(closes, [{ code: 1001, reason: 'Server shutting down' }]);
+	});
+});
+
+describe('an MQTT process drain requested before MQTT registers', () => {
+	const {
+		registerMqttProcessDrain,
+		drainMqttInThread,
+		resetMqttProcessDrainForTests,
+	} = require('#src/server/threads/mqttProcessShutdown');
+	beforeEach(() => resetMqttProcessDrainForTests());
+	after(() => resetMqttProcessDrainForTests());
+
+	it('runs at registration, once, with the latest phase requested', async () => {
+		const deadline = Date.now() + 1000;
+		await drainMqttInThread(deadline, false);
+		await drainMqttInThread(deadline, true);
+		const calls = [];
+		const phase = (name) => async (at) => calls.push([name, at]);
+		registerMqttProcessDrain(phase('prepare'), phase('close'));
+		assert.ok(await waitFor(() => calls.length === 1));
+		assert.deepStrictEqual(calls, [['close', deadline]]);
+		registerMqttProcessDrain(phase('prepare'), phase('close'));
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		assert.strictEqual(calls.length, 1);
 	});
 });

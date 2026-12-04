@@ -333,7 +333,6 @@ const connecting = new Map<string, Promise<void>>();
 const clientSessions = new Map<string, DurableSubscriptionsSession | Set<DurableSubscriptionsSession>>();
 let takeoverTimeout = 10_000;
 
-/** A worker drains once and exits; a test process runs several drains. */
 export function resetShutdownDrainForTests() {
 	draining = false;
 	preparingWills = undefined;
