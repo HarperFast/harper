@@ -11,6 +11,7 @@ const { table } = require('#src/resources/databases');
 const Resources = require('#src/resources/Resources');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { waitFor } = require('../waitFor');
+const { setTimeout: delay } = require('node:timers/promises');
 require('#src/server/serverHelpers/serverUtilities');
 
 const SESSION_TAKEN_OVER = 0x8e;
@@ -29,15 +30,17 @@ function freshMqtt() {
 	}
 }
 
-function disconnectsSentTo(socket) {
+function packetsSentTo(socket) {
 	const parser = mqttPacket.parser({ protocolVersion: 5 });
-	const reasonCodes = [];
-	parser.on('packet', (packet) => {
-		if (packet.cmd === 'disconnect') reasonCodes.push(packet.reasonCode);
-	});
+	const packets = [];
+	parser.on('packet', (packet) => packets.push(packet));
 	for (const sent of socket.sends) parser.parse(sent);
-	return reasonCodes;
+	return packets;
 }
+const disconnectsSentTo = (socket) =>
+	packetsSentTo(socket)
+		.filter((packet) => packet.cmd === 'disconnect')
+		.map((packet) => packet.reasonCode);
 
 describe('MQTT shutdown with a connection that is already closing', function () {
 	this.timeout(30_000);
@@ -99,6 +102,13 @@ describe('MQTT shutdown with a connection that is already closing', function () 
 		await waitFor(() => newer.sends.length > 0 && older.closes > 0);
 		assert.deepStrictEqual(disconnectsSentTo(older), [SESSION_TAKEN_OVER]);
 		assert.ok(!(await T.get('older')), 'the will waits for the connection to close');
+		newer.handlers.message(
+			mqttPacket.generate(
+				{ cmd: 'subscribe', messageId: 1, subscriptions: [{ topic: `${name}/live`, qos: 0, rh: 2 }] },
+				{ protocolVersion: 5 }
+			)
+		);
+		await waitFor(() => packetsSentTo(newer).some((packet) => packet.cmd === 'suback'));
 
 		await disconnectClientsForShutdown(Date.now() + 5000);
 
@@ -106,9 +116,11 @@ describe('MQTT shutdown with a connection that is already closing', function () 
 		assert.deepStrictEqual(disconnectsSentTo(older), [SESSION_TAKEN_OVER]);
 		assert.deepStrictEqual(disconnectsSentTo(newer), [SERVER_SHUTTING_DOWN]);
 
+		// neither a reply nor a delivery follows it
 		const sent = newer.sends.length;
 		newer.handlers.message(mqttPacket.generate({ cmd: 'pingreq' }));
-		await new Promise((resolve) => setImmediate(resolve));
+		await T.publish('live', { value: 'after the shutdown' });
+		await delay(100);
 		assert.strictEqual(newer.sends.length, sent, 'nothing follows the shutdown DISCONNECT');
 	});
 });
