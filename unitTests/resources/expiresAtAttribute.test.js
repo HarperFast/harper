@@ -343,11 +343,14 @@ describe(`@expiresAt rows expire by their entry header (${process.env.HARPER_STO
 			await waitFor(() => catalogExpiryBackfilledBefore(Legacy, 'expiresAt') !== undefined, 10_000);
 			for (let i = 0; i < 300; i++)
 				assert.strictEqual(Legacy.primaryStore.getEntry(`bulk-${i}`).expiresAt, futureField);
-			assert.strictEqual(Legacy.primaryStore.getEntry('past-searched').expiresAt, pastField);
+			assert.strictEqual(
+				Legacy.primaryStore.getEntry('past-searched'),
+				undefined,
+				'a row already past its field is removed'
+			);
 			assert.strictEqual(Legacy.primaryStore.getEntry('future').expiresAt, futureField);
 			assert.strictEqual(Legacy.primaryStore.getEntry('none').expiresAt, undefined);
 			assert.strictEqual(Legacy.primaryStore.getEntry('explicit').expiresAt, undefined);
-			assert.strictEqual(await Legacy.get('past-searched'), null);
 			assert.ok(await Legacy.get('explicit'));
 			assert.deepStrictEqual(await searchIds(Legacy), ['explicit', 'future', 'none']);
 		});
