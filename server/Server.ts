@@ -157,7 +157,7 @@ export interface ServerOptions {
 	/** Only handle requests for this virtual hostname */
 	host?: string;
 }
-export interface SocketOptions extends ServerOptions {
+interface SocketOptions extends ServerOptions {
 	/** Called for a TLS handshake the `securePort` listener fails, which never reaches `listener` (Node's `tlsClientError`) */
 	onTlsClientError?: (error: Error, tlsSocket: import('node:tls').TLSSocket) => void;
 }

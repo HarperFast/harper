@@ -99,8 +99,8 @@ let latencySamples = 0;
 let latencyWindowEndsAt = 0;
 
 /**
- * Records one delivery the caller has handed to the connection; the caller counts down LATENCY_SAMPLE_STRIDE so an
- * unsampled delivery makes no call. A snapshot row (`fromScan`) is current state rather than a commit being delivered,
+ * Records one delivery just written to its connection; the session counts down LATENCY_SAMPLE_STRIDE so an unsampled
+ * delivery makes no call. A snapshot row (`fromScan`) is current state rather than a commit being delivered,
  * and an app-yielded message may have no commit time at all.
  */
 export function sampleDeliveryLatency(update: { localTime?: unknown; fromScan?: boolean }) {
@@ -118,7 +118,7 @@ export function sampleDeliveryLatency(update: { localTime?: unknown; fromScan?: 
 		const age = now - committedAt;
 		recordAction(age > 0 ? age : 0, DELIVERY_LATENCY_METRIC);
 	} catch (error) {
-		// runs after the delivery was handed over, so a resource's event that throws on these reads must not fail it
+		// runs after the delivery was written, so a resource's event that throws on these reads must not fail it
 		mqttLog.debug?.('Could not sample MQTT delivery latency', error);
 	}
 }
@@ -156,8 +156,8 @@ export function reportDeliveryHealth(metrics: any[], connections: Iterable<Repor
 	let waitingOnDrain = 0;
 	let failure;
 	for (const { socket, session } of connections) {
-		if ((socket?._socket ?? socket)?.writableNeedDrain) waitingOnDrain++;
 		if (session === undefined) continue;
+		if ((socket?._socket ?? socket)?.writableNeedDrain) waitingOnDrain++;
 		connected++;
 		try {
 			session.addBacklogTo(totals);
@@ -167,7 +167,7 @@ export function reportDeliveryHealth(metrics: any[], connections: Iterable<Repor
 		}
 	}
 	if (failure) mqttLog.debug?.('Could not read the backlog of an MQTT session', failure);
-	if (connected === 0 && waitingOnDrain === 0) return;
+	if (connected === 0) return;
 	metrics.push({ metric: 'mqtt-subscriptions', subscriptions: totals.subscriptions, byThread: true });
 	metrics.push({
 		metric: 'mqtt-backlog',
