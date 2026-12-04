@@ -461,3 +461,75 @@ describe('sqlEngine literal-on-the-left comparators (SELECT, UPDATE, DELETE)', f
 		});
 	}
 });
+
+describe('sqlEngine on a caching table reads only cached rows', function () {
+	this.timeout(60000);
+	let Cached, calls, originalEngine;
+
+	before(() => {
+		setupTestDBPath();
+		setMainIsWorker(true);
+		originalEngine = process.env.HARPER_SQL_ENGINE;
+		process.env.HARPER_SQL_ENGINE = 'auto';
+		Cached = table({
+			table: 'SqlCachedProduct',
+			database: 'test',
+			attributes: [
+				{ name: 'id', isPrimaryKey: true, type: 'ID' },
+				{ name: 'qty', type: 'Int' },
+			],
+		});
+		Cached.sourcedFrom({
+			get(id) {
+				calls.push(id);
+				return { id, qty: 1 };
+			},
+		});
+		binder._setDatabasesLoader(() => ({ test: { SqlCachedProduct: Cached } }));
+		mutation._setTransactionRunner(transaction);
+	});
+
+	beforeEach(() => {
+		calls = [];
+	});
+
+	after(async () => {
+		binder._setDatabasesLoader(null);
+		mutation._setTransactionRunner(null);
+		if (originalEngine === undefined) delete process.env.HARPER_SQL_ENGINE;
+		else process.env.HARPER_SQL_ENGINE = originalEngine;
+		await Cached?.dropTable();
+	});
+
+	it('UPDATE and DELETE by an uncached primary key do not fetch it from the source', async () => {
+		const updated = await runSql(`UPDATE test.SqlCachedProduct SET qty = 5 WHERE id = 'cold-update'`);
+		const deleted = await runSql(`DELETE FROM test.SqlCachedProduct WHERE id = 'cold-delete'`);
+		assert.deepStrictEqual(updated.update_hashes, []);
+		assert.deepStrictEqual(deleted.deleted_hashes, []);
+		assert.deepStrictEqual(calls, []);
+	});
+
+	it('a join probe into a caching table does not fetch the inner rows it lacks', async () => {
+		const { physicalIndexNestedLoopJoin } = require('#src/sqlEngine/physical/PhysicalIndexNestedLoopJoin');
+		const outer = {
+			schema: [],
+			async *execute() {
+				yield { 'o.id': 'o1' };
+			},
+		};
+		const join = physicalIndexNestedLoopJoin(outer, {
+			innerResource: Cached,
+			innerAlias: 'p',
+			innerAttribute: 'id',
+			outerKey: { kind: 'literal', value: 'cold-joined', sqlType: 'string' },
+			innerBaseConditions: [],
+			innerOperator: 'and',
+			type: 'inner',
+			rightNullKeys: [],
+		});
+		const rows = [];
+		for await (const row of join.execute({ user: undefined })) rows.push(row);
+		assert.deepStrictEqual(rows, []);
+		assert.deepStrictEqual(calls, []);
+	});
+});
