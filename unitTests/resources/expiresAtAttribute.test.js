@@ -323,6 +323,12 @@ describe(`@expiresAt rows expire by their entry header (${process.env.HARPER_STO
 			await recordDataVersion('5.2.0-beta.1');
 			await recordDataVersion('5.2.0');
 			await sleep(5);
+			// written while the node ran a build that copies the field, then downgraded and upgraded again: it may be an
+			// explicit no-expiry write, so it is never converted
+			await Legacy.put('after-first-copy', { id: 'after-first-copy', expiresAt: pastField, kind: 'a' });
+			await recordDataVersion('5.1.22');
+			await recordDataVersion('5.5.0');
+			await sleep(5);
 
 			// a thread that does not own the cleanup never backfills: until the owner has, the field alone hides the row
 			setMainIsWorker(false);
@@ -331,7 +337,7 @@ describe(`@expiresAt rows expire by their entry header (${process.env.HARPER_STO
 				assert.strictEqual(Declared, Legacy);
 				await Legacy.put('explicit', { id: 'explicit', expiresAt: pastField, kind: 'a' }, { expiresAt: -1 });
 				await Legacy.primaryStore.committed;
-				assert.deepStrictEqual(await searchIds(Legacy), ['explicit', 'future', 'none']);
+				assert.deepStrictEqual(await searchIds(Legacy), ['after-first-copy', 'explicit', 'future', 'none']);
 				assert.strictEqual(Legacy.primaryStore.getEntry('past-searched').expiresAt, undefined, 'not stamped yet');
 				assert.strictEqual(await Legacy.get('past'), null);
 				assert.ok(await Legacy.get('explicit'));
@@ -351,8 +357,9 @@ describe(`@expiresAt rows expire by their entry header (${process.env.HARPER_STO
 			assert.strictEqual(Legacy.primaryStore.getEntry('future').expiresAt, futureField);
 			assert.strictEqual(Legacy.primaryStore.getEntry('none').expiresAt, undefined);
 			assert.strictEqual(Legacy.primaryStore.getEntry('explicit').expiresAt, undefined);
+			assert.strictEqual(Legacy.primaryStore.getEntry('after-first-copy').expiresAt, undefined);
 			assert.ok(await Legacy.get('explicit'));
-			assert.deepStrictEqual(await searchIds(Legacy), ['explicit', 'future', 'none']);
+			assert.deepStrictEqual(await searchIds(Legacy), ['after-first-copy', 'explicit', 'future', 'none']);
 		});
 	});
 });
