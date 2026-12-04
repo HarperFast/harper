@@ -3,7 +3,7 @@
 require('../testUtils');
 const assert = require('node:assert');
 const { setupTestDBPath } = require('../testUtils');
-const { closeDatabase, resetDatabases } = require('#src/resources/databases');
+const { closeDatabase, getDatabases, resetDatabases } = require('#src/resources/databases');
 const { loadGQLSchema } = require('#src/resources/graphql');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { seedMissingNull, seedPhantomNull, rawIndexEntries, expectedIndexEntries } = require('./nullIndexDamage.js');
@@ -17,7 +17,7 @@ const schema = (indexed) =>
 
 async function declare(indexed) {
 	await loadGQLSchema(schema(indexed));
-	return databases[DATABASE].Damaged;
+	return getDatabases()[DATABASE].Damaged;
 }
 
 async function idsWhere(Table, value) {
