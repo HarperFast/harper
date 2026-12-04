@@ -2,9 +2,16 @@ import assert from 'node:assert';
 import { EventEmitter } from 'node:events';
 import { existsSync, unlinkSync } from 'node:fs';
 import { decode, encode } from 'msgpackr';
+import sinon from 'sinon';
 import { setHdbBasePath } from '#src/utility/environment/environmentManager';
 import { table } from '#src/resources/databases';
-import { createBlob, findBlobsInObject, getFilePathForBlob, isBlobComplete } from '#src/resources/blob';
+import {
+	createBlob,
+	findBlobsInObject,
+	getFilePathForBlob,
+	isBlobComplete,
+	setDeletionDelay,
+} from '#src/resources/blob';
 import { buildLocalCapabilities } from '#src/pro/replication/protocolCapabilities';
 import { databaseSubscriptions, replicateOverWS } from '#src/pro/replication/replicationConnection';
 import { setReplicator } from '#src/pro/replication/replicator';
@@ -48,8 +55,6 @@ async function until(predicate, what = 'condition') {
 	}
 }
 
-// A repair_blob_data fetch borrows the live subscription socket; its saves must stay out of that link's
-// failure accounting, and only an identity-tie answer may write into the stored record's file (harper#4831).
 describe('repair_blob_data sweep deliveries on a live replication link', function () {
 	this.timeout(30_000);
 	let Images, socket, session;
@@ -57,14 +62,16 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 
 	const linkBlobFailures = () =>
 		getReplicationSharedStatus(Images.auditStore, DATABASE, PEER)[BLOB_FAILURE_COUNT_POSITION] || 0;
-	const storedBlob = () => {
+	const storedBlob = async () => {
 		let blob;
-		findBlobsInObject(Images.primaryStore.getEntry('img').value, (found) => (blob = found));
+		findBlobsInObject((await Images.primaryStore.getEntry('img')).value, (found) => (blob = found));
 		return blob;
 	};
 
 	before(async () => {
 		setHdbBasePath(process.env.STORAGE_PATH);
+		// Reclaim queued files at once, so a cleanup that wrongly queues a file shows up within a test.
+		setDeletionDelay(0);
 		Images = table({
 			database: DATABASE,
 			table: 'Images',
@@ -88,6 +95,7 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 	});
 
 	afterEach(() => socket?.close());
+	after(() => setDeletionDelay(undefined));
 
 	// The session answers GET_RECORD for its own row, which yields the exact frames a peer would send back.
 	async function servedAnswer() {
@@ -125,7 +133,7 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 			table: Images,
 			id: 'img',
 			blobRepairOnly: true,
-			repairTargets: [storedBlob()],
+			repairTargets: [await storedBlob()],
 			repairVersion: answer.version,
 			repairOrigin: 'some-other-origin',
 		});
@@ -135,7 +143,6 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 		).blobsSettled;
 		assert.equal(linkBlobFailures(), before, 'a failed sweep save was charged to the live link');
 
-		// Control: the same failure on a fetch that is not a sweep is the link's own.
 		const live = session.getRecord({ table: Images, id: 'img', blobRepairOnly: true });
 		reply(answer, [failingChunk(fileId)]);
 		await live;
@@ -144,7 +151,7 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 
 	it('streams an identity-tie answer into the stored record file, and waits for that write', async () => {
 		const { answer, chunks } = await servedAnswer();
-		const target = storedBlob();
+		const target = await storedBlob();
 		const path = getFilePathForBlob(target);
 		unlinkSync(path);
 		assert.equal(await isBlobComplete(target), false);
@@ -162,12 +169,12 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 		).blobsSettled;
 		assert.ok(existsSync(path), 'the stored record file was not rewritten in place');
 		assert.equal(await isBlobComplete(target), true);
-		assert.equal(getFilePathForBlob(storedBlob()), path);
+		assert.equal(getFilePathForBlob(await storedBlob()), path);
 	});
 
 	it('leaves the stored record file alone when the answer comes from another origin', async () => {
 		const { answer, chunks } = await servedAnswer();
-		const target = storedBlob();
+		const target = await storedBlob();
 		const path = getFilePathForBlob(target);
 		if (existsSync(path)) unlinkSync(path);
 		const before = linkBlobFailures();
@@ -185,5 +192,76 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 		).blobsSettled;
 		assert.equal(existsSync(path), false, 'a non-tie answer overwrote the stored record file');
 		assert.equal(linkBlobFailures(), before);
+	});
+
+	// getRecord's not-kept cleanup runs 60 s after an answer; capture it and run it now.
+	async function withCapturedCleanup(run) {
+		const realSetTimeout = globalThis.setTimeout;
+		const cleanups = [];
+		const timer = sinon.stub(globalThis, 'setTimeout').callsFake((callback, ms, ...args) => {
+			if (ms !== 60000) return realSetTimeout(callback, ms, ...args);
+			cleanups.push(callback);
+			return { unref() {} };
+		});
+		try {
+			await run();
+		} finally {
+			timer.restore();
+		}
+		for (const cleanup of cleanups) await cleanup();
+		await new Promise((resolve) => setTimeout(resolve, 500));
+	}
+
+	it("keeps the stored record's repaired file out of the sweep answer's cleanup", async () => {
+		const { answer, chunks } = await servedAnswer();
+		const target = await storedBlob();
+		const path = getFilePathForBlob(target);
+		unlinkSync(path);
+		await withCapturedCleanup(async () => {
+			const sweep = session.getRecord({
+				table: Images,
+				id: 'img',
+				blobRepairOnly: true,
+				repairTargets: [target],
+				repairVersion: answer.version,
+				repairOrigin: answer.originNode,
+			});
+			reply(answer, chunks);
+			await (
+				await sweep
+			).blobsSettled;
+		});
+		assert.ok(existsSync(path), "the cleanup removed the stored record's repaired file");
+	});
+
+	it("keeps another fetch's cleanup off a file a sweep is repairing in place", async () => {
+		const { answer, chunks } = await servedAnswer();
+		const target = await storedBlob();
+		const path = getFilePathForBlob(target);
+		unlinkSync(path);
+		await withCapturedCleanup(async () => {
+			const sweep = session.getRecord({
+				table: Images,
+				id: 'img',
+				blobRepairOnly: true,
+				repairTargets: [target],
+				repairVersion: answer.version,
+				repairOrigin: answer.originNode,
+			});
+			reply(answer, []);
+			// A plain fetch of another record whose answer carries the same source file joins that stream.
+			const structure = socket.sent.find((frame) => frame[0] === TABLE_FIXED_STRUCTURE)[1];
+			socket.emit('message', encode([TABLE_FIXED_STRUCTURE, structure, Images.tableId, Images.tableName]));
+			await new Promise((resolve) => setImmediate(resolve));
+			const other = session.getRecord({ table: Images, id: 'other' });
+			reply(answer, []);
+			for (const chunk of chunks) socket.emit('message', encode(chunk));
+			await (
+				await sweep
+			).blobsSettled;
+			await other;
+		});
+		assert.equal(await isBlobComplete(target), true);
+		assert.ok(existsSync(path), "another fetch's cleanup removed the stored record's repaired file");
 	});
 });

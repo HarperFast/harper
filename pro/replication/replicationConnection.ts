@@ -9698,7 +9698,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 												}
 												for (const blob of blobsToDelete) {
 													try {
-														if (!retained?.has(getFileId(blob)) && (!repair || sweepMintedBlobs?.has(blob)))
+														if (
+															!retained?.has(getFileId(blob)) &&
+															!inPlaceRepairedBlobs.has(blob) &&
+															(!repair || sweepMintedBlobs?.has(blob))
+														)
 															deleteBlob(blob);
 													} catch (error) {
 														logger.debug?.(connectionId, 'Could not clean up a fetched blob of', key, error);
@@ -9720,7 +9724,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 										repair !== undefined
 									);
 									// track the blobs that were written in case we need to delete them if the record is not kept as a replica
-									if (!repair || sweepMintedBlobs?.has(localBlob)) (blobsToDelete ??= []).push(localBlob);
+									// Never a file a stored record references: an in-place repair, perhaps another fetch's.
+									if (!inPlaceRepairedBlobs.has(localBlob) && (!repair || sweepMintedBlobs?.has(localBlob)))
+										(blobsToDelete ??= []).push(localBlob);
 									const saving = repair && sweepSaves?.get(localBlob);
 									if (saving) (sweepSettles ??= []).push(saving);
 									return localBlob;
