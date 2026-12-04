@@ -5638,6 +5638,14 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 			expiresAtField !== undefined &&
 			!deferredPrimaryRow &&
 			attributesDbi.getSync(`${tableName}/${expiresAtField}`)?.expiresAt !== true;
+		// ahead of the field's own row, whose @expiresAt ends the gaining: an interrupted declaration must not leave
+		// the field declared with the table's earlier rows still dated by the node's history
+		if (gainsExpiresAt && origin !== 'cluster') {
+			exclusiveLock();
+			const { key, descriptor } = persistedPrimaryDescriptor(attributesDbi);
+			if (descriptor && !tableIsDropping(descriptor, key))
+				attributesDbi.put(key, { ...descriptor, expiryBackfilledBefore: 0, expiryBackfilledField: expiresAtField });
+		}
 		// Any custom index is reopened: openIndex builds its state from the options.
 		const indexFor = (dbiKey: string, attribute: any) => {
 			const current = indices[attribute.name];

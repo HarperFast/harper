@@ -2667,6 +2667,8 @@ export function makeTable(options): TableResourceClass {
 	// while the table declares @expiresAt: the catalog's cutoff, else fieldExpiryCutoff() (0 when that is null)
 	let legacyExpiryCutoff: number | undefined;
 	let legacyExpiryResolved = false;
+	// a read of a header-less row retries an unresolved cutoff, at most this often
+	let legacyExpiryRetryAt = 0;
 	let legacyExpiryReadWarned = false;
 	// true once a table-level expiration/eviction/scanInterval has armed the periodic cleanup scan at setup
 	let expirationScanScheduled = false;
@@ -8639,8 +8641,8 @@ export function makeTable(options): TableResourceClass {
 								: residencyStub(recordToStore, id);
 					}
 					if (expiresAt == undefined) {
-						// an @expiresAt field overrides the table default in both directions; the header is the only
-						// expiry readers and the cleanup scan check
+						// an @expiresAt field overrides the table default in both directions; readers and the cleanup
+						// scan check the header (the field only for a row from before 5.2, entryExpiresAt)
 						const fieldDeadline = fieldExpiresAtMs(recordToStore);
 						expiresAt = Number.isFinite(fieldDeadline) ? fieldDeadline : expirationMs ? expirationMs + Date.now() : -1;
 					}
@@ -17170,10 +17172,12 @@ export function makeTable(options): TableResourceClass {
 	function armExpiryMaintenance() {
 		if (expiryScanArmed()) scheduleCleanup();
 		legacyExpiryResolved = false;
+		legacyExpiryRetryAt = 0;
 		startExpiryBackfill();
 	}
 	function resolvedLegacyExpiryCutoff(): number | undefined {
-		if (!legacyExpiryResolved) {
+		if (!legacyExpiryResolved && performance.now() >= legacyExpiryRetryAt) {
+			legacyExpiryRetryAt = performance.now() + 1000;
 			try {
 				const field = expiresAtProperty?.name;
 				let cutoff = field === undefined ? undefined : catalogExpiryCutoff(TableResource, field);
@@ -17202,38 +17206,38 @@ export function makeTable(options): TableResourceClass {
 	function backfillMayRun(field: string): boolean {
 		return !disposed && !maintenanceClosed && !isReadOnlyMode() && expiresAtProperty?.name === field && ownsCleanup();
 	}
-	/** Stamps each legacy row's field into its header once, so a reader of headers alone (compaction) sees it. */
+	/**
+	 * Once per table, stamps each legacy row's future field deadline into its header, so a reader of headers alone
+	 * (compaction) sees it, and removes the rows already past it.
+	 */
 	function startExpiryBackfill() {
 		const field = expiresAtProperty?.name;
 		if (field === undefined || expiryBackfillCompletion || !backfillMayRun(field)) return;
-		const cutoff = resolvedLegacyExpiryCutoff();
-		if (cutoff === undefined) return;
-		try {
-			if (catalogExpiryBackfilledBefore(TableResource, field) !== undefined) return;
-			// no row is older than 0, so the table is done; otherwise the cutoff goes with the database, so a copy
-			// restored on another node is dated by this node's history, not that one's
-			if (cutoff === 0) {
-				recordExpiryBackfill(TableResource, 0, field);
-				return;
-			}
-			if (catalogExpiryCutoff(TableResource, field) === undefined && !recordExpiryCutoff(TableResource, cutoff, field))
-				return;
-		} catch (error) {
-			logger.warn?.(`Error reading the @expiresAt backfill state of ${tableName}`, error);
-			return;
-		}
-		const completion = backfillFieldExpiry(cutoff, field)
-			.then((stamped) => {
-				if (stamped === undefined || !backfillMayRun(field) || !recordExpiryBackfill(TableResource, cutoff, field))
-					return;
-				if (stamped > 0)
-					logger.info?.(`Stamped the @expiresAt expiry of ${stamped} records of ${tableName} into their metadata`);
-			})
+		// a table is constructed under the catalog lock the writes below take, and that lock is not reentrant
+		const completion = rest()
+			.then(() => backfillFromCatalog(field))
 			.catch((error) => logger.warn?.(`Error stamping @expiresAt expiries of ${tableName} into their metadata`, error))
 			.finally(() => {
 				if (expiryBackfillCompletion === completion) expiryBackfillCompletion = undefined;
 			});
 		expiryBackfillCompletion = completion;
+	}
+	async function backfillFromCatalog(field: string) {
+		if (!backfillMayRun(field)) return;
+		const cutoff = resolvedLegacyExpiryCutoff();
+		if (cutoff === undefined || catalogExpiryBackfilledBefore(TableResource, field) !== undefined) return;
+		// no row is older than 0, so the table is done; otherwise the cutoff goes with the database, so a copy
+		// restored on another node is dated by this node's history, not that one's
+		if (cutoff === 0) {
+			recordExpiryBackfill(TableResource, 0, field);
+			return;
+		}
+		if (catalogExpiryCutoff(TableResource, field) === undefined && !recordExpiryCutoff(TableResource, cutoff, field))
+			return;
+		const stamped = await backfillFieldExpiry(cutoff, field);
+		if (stamped === undefined || !backfillMayRun(field) || !recordExpiryBackfill(TableResource, cutoff, field)) return;
+		if (stamped > 0)
+			logger.info?.(`Stamped the @expiresAt expiry of ${stamped} records of ${tableName} into their metadata`);
 	}
 	/** The number of rows stamped, or undefined when the pass stopped before visiting every row. */
 	async function backfillFieldExpiry(cutoff: number, field: string): Promise<number | undefined> {
@@ -17340,8 +17344,10 @@ export function makeTable(options): TableResourceClass {
 		});
 	}
 	/**
-	 * Rewrites a row's header with an expiry at the same version, appending no audit entry and replicating
-	 * nothing. The reused version sets VERSION_REUSED, so another thread's cache does not vouch for the old header.
+	 * Rewrites a row's header with an expiry at the same version, appending no audit entry and replicating nothing.
+	 * The value is unchanged, so its version still identifies it (full-text admission and history carry keep the
+	 * row); another thread's cached copy keeps the old header until re-read, and a sourceless table still judges
+	 * that copy by its field.
 	 */
 	function stampExpiry(key: Id, entry: Entry, expiresAt: number, transaction?: RocksTransaction) {
 		return updateRecord(
@@ -17359,6 +17365,7 @@ export function makeTable(options): TableResourceClass {
 				additionalAuditRefs: entry.additionalAuditRefs,
 				receivedIdentityRefs: entry.receivedIdentityRefs,
 				copiedDeleteBoundary: entry.copiedDeleteBoundary,
+				unchangedValue: true,
 				transaction,
 			},
 			'put',
@@ -17481,7 +17488,7 @@ export function makeTable(options): TableResourceClass {
 	 */
 	function entryExpiresAt(entry: Partial<Entry> | undefined, record?: any): number | undefined {
 		const expiresAt = entry?.expiresAt;
-		// a caching table refreshes by its header, which a 304 from the source leaves as it was
+		// a caching table's expiry is the header its source fills set, not the field
 		if (expiresAt !== undefined || !expiresAtProperty || hasSourceGet) return expiresAt;
 		const cutoff = resolvedLegacyExpiryCutoff();
 		if (cutoff === undefined || !isLegacyExpiryRow(entry, cutoff)) return expiresAt;
