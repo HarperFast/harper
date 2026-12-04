@@ -1,5 +1,5 @@
 ---
-section: Querying
+section: Storage
 ---
 
 ### Index Builds Are Correct While the Table Takes Writes

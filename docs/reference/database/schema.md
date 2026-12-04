@@ -380,7 +380,7 @@ Null values are indexed by default (Added in: v4.3.0), enabling queries like `GE
 
 #### Adding an Index to a Table That Has Records
 
-<VersionBadge type="changed" version="v5.5.0" />
+<VersionBadge type="changed" version="v5.4.4" />
 
 Adding `@indexed` to an attribute of a table that already has records starts a build of the index in the background. The table stays readable and writable while it builds.
 
@@ -388,7 +388,7 @@ Until the build finishes, a query that needs the index is refused with a retryab
 
 A build that is interrupted, for example by a restart, continues from its last checkpoint the next time the table loads. A build that fails is retried the same way. In both cases the index stays unavailable until a build completes.
 
-From v5.5.0, a build of a plain `@indexed` index indexes every record as it was last written, including records written while the build runs. In earlier releases, a record written during a build could keep an index entry for a value it no longer had, so a query for the old value returned it, or lack the entry for its new value. [Rebuild](#rebuilding-an-index) an index that an earlier release built while its table was taking writes. On LMDB, a build now takes about twice as long.
+From v5.4.4, a build of a plain `@indexed` index indexes every record as it was last written, including records written while the build runs. In earlier releases, a record written during a build could keep an index entry for a value it no longer had, so a query for the old value returned it, or lack the entry for its new value. [Rebuild](#rebuilding-an-index) an index that an earlier release built while its table was taking writes. On LMDB, a build now takes about twice as long.
 
 Two cases are outside that guarantee:
 
@@ -399,7 +399,7 @@ Two cases are outside that guarantee:
 
 Removing `@indexed` from an attribute and adding it back builds the index again from the table's records. Use this to repair an index whose entries do not match its records:
 
-- An index built before v5.5.0 while its table was taking writes.
+- An index built before v5.4.4 while its table was taking writes.
 - An index with `null` entries left wrong by a release before v5.4.0. A record that stores `null` can be missing from `attribute=null` queries, or a record with a value can be returned by them. Writing the record again with the same value does not repair either.
 
 To rebuild:
@@ -408,7 +408,7 @@ To rebuild:
 2. Add `@indexed` back and deploy the schema again. Harper clears the index and starts the build.
 3. Wait until a query on the attribute succeeds rather than returning `503` `INDEX_REBUILDING`, then check a query whose result you know, including `attribute=null` if the attribute holds nulls.
 
-From v5.5.0 the table can keep taking writes during these steps, with the limit of any build: a write can miss the index when the worker handling it has not loaded the schema change yet. To rule that out, stop writes to the table from step 2 until the build completes. On an earlier release, stop all writes to the table from step 2 until the build completes, or the rebuilt index can be wrong in the same way.
+From v5.4.4 the table can keep taking writes during these steps, with the limit of any build: a write can miss the index when the worker handling it has not loaded the schema change yet. To rule that out, stop writes to the table from step 2 until the build completes. On an earlier release, stop all writes to the table from step 2 until the build completes, or the rebuilt index can be wrong in the same way.
 
 ### `@embed`
 
