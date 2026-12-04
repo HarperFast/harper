@@ -1,0 +1,492 @@
+const assert = require('node:assert');
+const { setupTestDBPath } = require('../testUtils');
+const { table } = require('#src/resources/databases');
+const { getDatabaseGeneration } = require('#src/resources/auditStore');
+const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
+const { getThisNodeName } = require('#src/server/nodeName');
+const { transaction } = require('#src/resources/transaction');
+const { LogPositionUnusableError, ResumeHistoryUnavailableError } = require('#src/utility/errors/hdbError');
+const { waitFor } = require('../waitFor');
+
+const isRocksDB = process.env.HARPER_STORAGE_ENGINE !== 'lmdb';
+
+let sequence = 0;
+/** A table in a database of its own, so its transaction logs hold only what the test writes. */
+function tableInOwnDatabase() {
+	const name = `LogPositionsApi${++sequence}`;
+	return table({
+		table: name,
+		database: `log_positions_api_${name}`,
+		audit: true,
+		attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'value' }],
+	});
+}
+
+function collector() {
+	const events = [];
+	const listener = (event) => events.push(event);
+	listener.events = events;
+	listener.values = () => events.map((event) => event.value?.value).filter((value) => value !== undefined);
+	return listener;
+}
+
+/** Applies a publish as replication does: logged in the origin's log under the origin's key, whenever it arrives. */
+function applyFromOrigin(T, nodeId, logKey, id) {
+	const context = { source: {}, sourceApply: true, timestamp: logKey };
+	return transaction(context, async () => {
+		const resource = await T.getResource(id, context);
+		resource._writePublish(id, { value: id }, { isNotification: true, nodeId, version: logKey });
+	});
+}
+
+/** Every transaction of a log in append order, with the saved position (`[sequence, offset, timestamp]`) naming it. */
+function transactionsOf(log) {
+	const iterator = log.query({ start: 0 });
+	const transactions = [];
+	let start = iterator.position;
+	for (let next = iterator.next(); !next.done; next = iterator.next()) {
+		if (!next.value.endTxn) continue;
+		const end = iterator.position;
+		transactions.push({ key: next.value.timestamp, saved: [start.sequence, start.offset, next.value.timestamp], end });
+		start = end;
+	}
+	return transactions;
+}
+
+function localLog(T) {
+	T.auditStore.loadLogs();
+	return T.auditStore.logByName.get('local');
+}
+
+const read = (T, request) => {
+	const result = T.readLogEvents(request);
+	return { events: [...result], through: result.through };
+};
+const values = (events) => events.map((event) => event.value?.value);
+
+function refusal(error, reasons) {
+	assert.ok(error instanceof LogPositionUnusableError, String(error));
+	assert.strictEqual(error.statusCode, 410);
+	assert.deepStrictEqual(Object.fromEntries(error.logs), reasons);
+	return true;
+}
+
+describe('Transaction-log positions for plugins (harper#4516)', function () {
+	this.timeout(60_000);
+	before(setupTestDBPath);
+
+	if (!isRocksDB) {
+		it('is refused on LMDB, by every call', async () => {
+			const T = tableInOwnDatabase();
+			assert.throws(() => T.getLogHeads(), { statusCode: 400, message: /RocksDB/ });
+			assert.throws(() => T.readLogEvents({ from: { node: 'a', generation: 'g', positions: new Map() } }), {
+				statusCode: 400,
+				message: /RocksDB/,
+			});
+			await assert.rejects(() => T.subscribe({ logPositions: true }), { statusCode: 400, message: /RocksDB/ });
+		});
+		return;
+	}
+
+	describe('events with positions', () => {
+		it('carry their log and the position of their own transaction when asked, and not otherwise', async () => {
+			const T = tableInOwnDatabase();
+			await T.put('seed', { value: 'seed' });
+			const tracked = collector();
+			const plain = collector();
+			const withPositions = await T.subscribe({ omitCurrent: true, logPositions: true, listener: tracked });
+			const without = await T.subscribe({ omitCurrent: true, listener: plain });
+			await T.put('a', { value: 'a' });
+			await transaction(async (txn) => {
+				await T.put('b', { value: 'b' }, txn);
+				await T.put('c', { value: 'c' }, txn);
+			});
+			await waitFor(() => tracked.values().includes('c') && plain.values().includes('c'));
+			const [, a, bc] = transactionsOf(localLog(T));
+			assert.deepStrictEqual(
+				tracked.events.map((event) => [event.value.value, event.logName, event.logPosition]),
+				[
+					['a', 'local', a.saved],
+					['b', 'local', bc.saved],
+					['c', 'local', bc.saved],
+				],
+				'every event of one transaction shares its position'
+			);
+			for (const event of plain.events) {
+				assert.strictEqual('logName' in event, false);
+				assert.strictEqual('logPosition' in event, false);
+			}
+			withPositions.end();
+			without.end();
+		});
+
+		it('carry positions on a subscription to one record, whose current-record event has none', async () => {
+			const T = tableInOwnDatabase();
+			await T.put('one', { value: 'first' });
+			const tracked = collector();
+			const subscription = await T.subscribe({ id: 'one', logPositions: true, listener: tracked });
+			await T.put('other', { value: 'other' });
+			await T.put('one', { value: 'second' });
+			await waitFor(() => tracked.values().includes('second'));
+			const second = transactionsOf(localLog(T)).at(-1);
+			assert.deepStrictEqual(
+				tracked.events.map((event) => [event.value.value, event.logPosition]),
+				[
+					['first', undefined],
+					['second', second.saved],
+				]
+			);
+			subscription.end();
+		});
+
+		it('name a transaction by where the one before it ended, even when tracking starts inside it', async () => {
+			const T = tableInOwnDatabase();
+			await T.put('seed', { value: 'seed' });
+			const tracked = collector();
+			let late;
+			// the first subscriber that asks for positions registers while the pass is inside a two-record transaction
+			const starter = await T.subscribe({
+				omitCurrent: true,
+				listener: (event) => {
+					if (event.value?.value === 'b' && !late)
+						late = T.subscribe({ omitCurrent: true, logPositions: true, listener: tracked });
+				},
+			});
+			await transaction(async (txn) => {
+				await T.put('b', { value: 'b' }, txn);
+				await T.put('c', { value: 'c' }, txn);
+			});
+			await T.put('d', { value: 'd' });
+			await waitFor(() => tracked.values().includes('d'));
+			const [, bc, d] = transactionsOf(localLog(T));
+			const positions = Object.fromEntries(tracked.events.map((event) => [event.value.value, event.logPosition]));
+			if ('c' in positions)
+				assert.deepStrictEqual(positions.c, bc.saved, 'the rest of the transaction it started inside');
+			assert.deepStrictEqual(positions.d, d.saved);
+			starter.end();
+			late.then((subscription) => subscription.end());
+		});
+
+		it('are named the same by a range that starts tracking inside a transaction or past an earlier one', async () => {
+			const T = tableInOwnDatabase();
+			await T.put('seed', { value: 'seed' });
+			const range = T.auditStore.getRange({ peekAhead: true });
+			const iterator = range[Symbol.iterator]();
+			assert.strictEqual(iterator.next().done, true);
+			await transaction(async (txn) => {
+				await T.put('b', { value: 'b' }, txn);
+				await T.put('c', { value: 'c' }, txn);
+			});
+			await T.put('d', { value: 'd' });
+			assert.strictEqual(iterator.next().value.recordId, 'b');
+			range.trackPositions(true);
+			const [seed, bc, d] = transactionsOf(localLog(T));
+			const placeOf = () => {
+				const place = range.lastPlaceBefore();
+				return [place.sequence, place.offset];
+			};
+			assert.strictEqual(iterator.next().value.recordId, 'c');
+			assert.deepStrictEqual(placeOf(), bc.saved.slice(0, 2), 'where the seed ended, not where tracking started');
+			assert.deepStrictEqual(range.lastPositionBefore(), {
+				sequence: seed.saved[0],
+				offset: seed.saved[1],
+				timestamp: seed.saved[2],
+			});
+			assert.strictEqual(iterator.next().value.recordId, 'd');
+			assert.deepStrictEqual(placeOf(), d.saved.slice(0, 2));
+		});
+
+		for (const [option, value] of [
+			['startTime', 1],
+			['previousCount', 3],
+			['databaseGeneration', 'g'],
+			['crossThreads', false],
+		])
+			it(`are refused with ${option}`, async () => {
+				const T = tableInOwnDatabase();
+				await assert.rejects(() => T.subscribe({ logPositions: true, [option]: value }), { statusCode: 400 });
+			});
+	});
+
+	describe('committed heads', () => {
+		it('name the last transaction of every log, with the node and database generation', async () => {
+			const T = tableInOwnDatabase();
+			const peerName = `peer-${sequence}`;
+			const peer = getIdOfRemoteNode(peerName, T.auditStore);
+			await T.put('a', { value: 'a' });
+			await applyFromOrigin(T, peer, Date.now(), 'p');
+			T.auditStore.loadLogs();
+			const heads = T.getLogHeads();
+			assert.strictEqual(heads.node, getThisNodeName());
+			assert.strictEqual(heads.generation, getDatabaseGeneration(T.auditStore).id);
+			assert.deepStrictEqual(heads.positions.get('local'), transactionsOf(localLog(T)).at(-1).saved);
+			const peerLog = T.auditStore.logByName.get(peerName);
+			assert.deepStrictEqual(heads.positions.get(peerName), transactionsOf(peerLog).at(-1).saved);
+			assert.deepStrictEqual(T.getLogHeads(), heads, 'an idle log keeps its head');
+		});
+
+		it('name the start of a log nothing was written to', () => {
+			const T = tableInOwnDatabase();
+			T.auditStore.ensureLogExists(`empty-${sequence}`);
+			assert.deepStrictEqual(T.getLogHeads().positions.get(`empty-${sequence}`), [0, 0, 0]);
+		});
+
+		it('are refused once the calling context reads the database, whose snapshot can be older', async () => {
+			const T = tableInOwnDatabase();
+			await T.put('a', { value: 'a' });
+			await transaction(async (txn) => {
+				T.getLogHeads();
+				await T.get('a', txn);
+				assert.throws(() => T.getLogHeads(), { statusCode: 409 });
+			});
+		});
+	});
+
+	describe('a read from positions', () => {
+		it('returns what follows the positions, up to the heads, as subscribe delivers it, and where it ended', async () => {
+			const T = tableInOwnDatabase();
+			await T.put('a', { value: 'a' });
+			const tracked = collector();
+			const publisher = await T.subscribe({ omitCurrent: true, logPositions: true, listener: tracked });
+			await T.put('b', { value: 'b' });
+			await T.put('c', { value: 'c' });
+			await waitFor(() => tracked.values().includes('c'));
+			const [b, c] = tracked.events;
+			const from = { ...T.getLogHeads(), positions: new Map([['local', b.logPosition]]) };
+			const { events, through } = read(T, { from });
+			assert.deepStrictEqual(
+				events.map((event) => [event.value.value, event.type, event.logName, event.logPosition]),
+				[['c', 'put', 'local', c.logPosition]]
+			);
+			assert.deepStrictEqual(
+				through.positions.get('local'),
+				c.logPosition,
+				'a read from the transaction before ends where the publisher put the next one'
+			);
+			publisher.end();
+		});
+
+		it('stops at a given through, and reads nothing past it', async () => {
+			const T = tableInOwnDatabase();
+			await T.put('a', { value: 'a' });
+			const start = T.getLogHeads();
+			await T.put('b', { value: 'b' });
+			const middle = T.getLogHeads();
+			await T.put('c', { value: 'c' });
+			assert.deepStrictEqual(values(read(T, { from: start, through: middle }).events), ['b']);
+			assert.deepStrictEqual(values(read(T, { from: middle }).events), ['c']);
+			assert.deepStrictEqual(read(T, { from: middle, through: middle }).events, []);
+			assert.throws(() => T.readLogEvents({ from: middle, through: start }), { statusCode: 400 });
+		});
+
+		it('reads one record, or a record’s children', async () => {
+			const T = tableInOwnDatabase();
+			const from = T.getLogHeads();
+			await T.put('one', { value: 'one' });
+			await T.put('two', { value: 'two' });
+			await T.put(['one', 'child'], { value: 'child' });
+			await T.put(['one', 'child', 'grandchild'], { value: 'grandchild' });
+			assert.deepStrictEqual(values(read(T, { from, id: 'one' }).events), ['one']);
+			// the record itself is in its children's scope, as subscribe delivers it
+			assert.deepStrictEqual(values(read(T, { from, id: 'one', isCollection: true, onlyChildren: true }).events), [
+				'one',
+				'child',
+			]);
+			assert.deepStrictEqual(values(read(T, { from }).events), ['one', 'two', 'child', 'grandchild']);
+		});
+
+		it('returns a transaction appended after the position with a lower key, which a read by key skips', async () => {
+			const T = tableInOwnDatabase();
+			const peerName = `peer-${sequence}`;
+			const peer = getIdOfRemoteNode(peerName, T.auditStore);
+			const base = Date.now();
+			await applyFromOrigin(T, peer, base + 10, 'k10');
+			await applyFromOrigin(T, peer, base + 50, 'k50');
+			const from = T.getLogHeads();
+			// committed later than k50, with a lower key
+			await applyFromOrigin(T, peer, base + 40, 'k40');
+			const { events } = read(T, { from: { ...from, positions: new Map([[peerName, from.positions.get(peerName)]]) } });
+			assert.deepStrictEqual(values(events), ['k40']);
+		});
+
+		it('omits a version a later commit to the record superseded', async () => {
+			const T = tableInOwnDatabase();
+			const from = T.getLogHeads();
+			await T.put('a', { value: 'first' });
+			await T.put('b', { value: 'b' });
+			await T.put('a', { value: 'second' });
+			assert.deepStrictEqual(values(read(T, { from }).events), ['b', 'second']);
+		});
+
+		it('loses nothing a state read after the heads misses: a write during it is above the heads', async () => {
+			const T = tableInOwnDatabase();
+			for (let index = 0; index < 50; index++) await T.put(`r${index}`, { value: `r${index}` });
+			const heads = T.getLogHeads();
+			const state = new Set();
+			let wrote;
+			for (const record of T.search({})) {
+				state.add(record.value);
+				if (!wrote) wrote = T.put('during', { value: 'during' });
+			}
+			await wrote;
+			const replay = values(read(T, { from: heads }).events);
+			assert.ok(state.has('during') || replay.includes('during'), 'the write during the state read is delivered');
+			assert.deepStrictEqual(replay, ['during']);
+			for (let index = 0; index < 50; index++) assert.ok(state.has(`r${index}`));
+		});
+
+		it('delivers a reload marker for the table in the range', async () => {
+			const T = tableInOwnDatabase();
+			const from = T.getLogHeads();
+			await T.writeReloadMarker();
+			const { events } = read(T, { from });
+			assert.deepStrictEqual(
+				events.map((event) => [event.type, event.id]),
+				[['reload', null]]
+			);
+		});
+
+		it('reads a log named with the start position from its first transaction', async () => {
+			const T = tableInOwnDatabase();
+			await T.put('a', { value: 'a' });
+			const heads = T.getLogHeads();
+			const { events } = read(T, { from: { ...heads, positions: new Map([['local', [0, 0, 0]]]) } });
+			assert.deepStrictEqual(values(events), ['a']);
+		});
+
+		it('reads nothing for an empty from', () => {
+			const T = tableInOwnDatabase();
+			const { events, through } = read(T, { from: { ...T.getLogHeads(), positions: new Map() } });
+			assert.deepStrictEqual(events, []);
+			assert.strictEqual(through.positions.size, 0);
+		});
+
+		describe('reports a position it can not read from, and reads nothing by key', () => {
+			async function written() {
+				const T = tableInOwnDatabase();
+				await T.put('a', { value: 'a' });
+				const heads = T.getLogHeads();
+				await T.put('b', { value: 'b' });
+				const reads = [];
+				const getRange = T.auditStore.getRange;
+				T.auditStore.getRange = function (options) {
+					reads.push(options);
+					return getRange.call(this, options);
+				};
+				const through = T.getLogHeads();
+				const unusable = (from, reasons) => {
+					assert.throws(
+						() => T.readLogEvents({ from, through }),
+						(error) => refusal(error, reasons)
+					);
+					assert.deepStrictEqual(reads, [], 'nothing was read');
+				};
+				return { T, heads, unusable, restore: () => (T.auditStore.getRange = getRange) };
+			}
+
+			it('whose transaction fails its fingerprint check', async () => {
+				const { heads, unusable, restore } = await written();
+				const [sequenceNumber, offset, timestamp] = heads.positions.get('local');
+				unusable(
+					{ ...heads, positions: new Map([['local', [sequenceNumber, offset, timestamp + 1]]]) },
+					{
+						local: 'not-found',
+					}
+				);
+				restore();
+			});
+
+			it('saved on another node or in another database generation', async () => {
+				const { heads, unusable, restore } = await written();
+				unusable({ ...heads, node: 'another-node' }, { local: 'node' });
+				unusable({ ...heads, generation: 'another-generation' }, { local: 'generation' });
+				restore();
+			});
+
+			it('in a file that was purged', async () => {
+				const { T, heads, unusable, restore } = await written();
+				const log = localLog(T);
+				const getStats = log.getStats;
+				const stats = () => ({ ...getStats.call(log), oldestSequenceNumber: 2 });
+				const index = T.auditStore.nodeLogs.indexOf(log);
+				const standIn = {
+					name: log.name,
+					getStats: stats,
+					query: (options) =>
+						options.startPosition
+							? {
+									position: options.startPosition,
+									next() {
+										throw new RangeError('purged');
+									},
+									close() {},
+								}
+							: log.query(options),
+				};
+				T.auditStore.logByName.set('local', standIn);
+				T.auditStore.nodeLogs[index] = standIn;
+				try {
+					unusable(heads, { local: 'purged' });
+					unusable({ ...heads, positions: new Map([['local', [0, 0, 0]]]) }, { local: 'purged' });
+				} finally {
+					T.auditStore.logByName.set('local', log);
+					T.auditStore.nodeLogs[index] = log;
+					restore();
+				}
+			});
+
+			it('whose place holds a corrupt frame', async () => {
+				const { T, heads, unusable, restore } = await written();
+				const log = localLog(T);
+				const index = T.auditStore.nodeLogs.indexOf(log);
+				const standIn = {
+					name: log.name,
+					getStats: () => log.getStats(),
+					query: (options) =>
+						options.startPosition
+							? {
+									position: options.startPosition,
+									next() {
+										throw Object.assign(new Error('corrupt frame'), { code: 'ERR_CORRUPT_FRAME' });
+									},
+									close() {},
+								}
+							: log.query(options),
+				};
+				T.auditStore.logByName.set('local', standIn);
+				T.auditStore.nodeLogs[index] = standIn;
+				try {
+					unusable(heads, { local: 'not-found' });
+				} finally {
+					T.auditStore.logByName.set('local', log);
+					T.auditStore.nodeLogs[index] = log;
+					restore();
+				}
+			});
+
+			it('that is malformed, or names a log this node does not have', async () => {
+				const { heads, unusable, restore } = await written();
+				unusable({ ...heads, positions: new Map([['local', [1, 2]]]) }, { local: 'malformed' });
+				unusable({ ...heads, positions: new Map([['nowhere', [1, 13, 5]]]) }, { nowhere: 'unknown-log' });
+				restore();
+			});
+		});
+
+		it('fails from the iterator when a log can not be read through to its bound', async () => {
+			const T = tableInOwnDatabase();
+			const from = T.getLogHeads();
+			await T.put('a', { value: 'a' });
+			const getRange = T.auditStore.getRange;
+			T.auditStore.getRange = function (options) {
+				const range = getRange.call(this, options);
+				range.failedLogs.add('local');
+				return range;
+			};
+			try {
+				assert.throws(() => [...T.readLogEvents({ from })], ResumeHistoryUnavailableError);
+			} finally {
+				T.auditStore.getRange = getRange;
+			}
+		});
+	});
+});

@@ -344,10 +344,15 @@ describe('Subscription positions per transaction log (harper#3790)', function ()
 				'the file before was purged'
 			);
 			assert.deepStrictEqual(before('d', { 1: [] }, { sequence: 1, offset: 13 }), LOG_START, 'a log with no entry');
-			assert.strictEqual(
+			assert.deepStrictEqual(
 				before('e', { 1: two }, { sequence: 1, offset: 60 }),
-				undefined,
-				'inside its first transaction'
+				LOG_START,
+				'inside its first transaction, which nothing comes before'
+			);
+			assert.deepStrictEqual(
+				store.transactionBefore(fileLog('i', { 1: two, 2: many }), { sequence: 2, offset: 50 }),
+				{ position: { sequence: 1, offset: 100, timestamp: 6 }, end: { sequence: 1, offset: 200 } },
+				'inside the first transaction of a file: the last one of the file before, and where it ends'
 			);
 			assert.strictEqual(
 				before('f', { 1: [], 2: [] }, { sequence: 2, offset: 13 }),
