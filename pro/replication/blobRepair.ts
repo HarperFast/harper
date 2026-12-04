@@ -20,7 +20,6 @@ const REPAIR_RETRY_MAX_MS = 1000;
 // Do not stop the sweep when this budget is spent: a later record may still be repairable.
 const REPAIR_PACING_BUDGET_MS = 60_000;
 const REPAIR_UNPACED_WARN_EVERY = 100;
-const REPAIR_ORIGINLESS_PEER_LIMIT = 3;
 
 export function createRepairPacing(deps: { now?: () => number; random?: () => number } = {}) {
 	let backoff: Backoff | undefined;
@@ -56,8 +55,8 @@ export async function repairBlobs(
 	let failed = 0;
 	let noConnection = 0;
 	const pacing = createRepairPacing({ now: deps.now });
-	// Consecutive answers without an origin, per peer: one unnameable origin is not an older peer.
-	const originlessAnswers = new WeakMap<object, number>();
+	// A current peer always sends the originNode key, even when it cannot name the origin; an older one never does.
+	const peersWithoutOrigin = new WeakSet<object>();
 	let pacingSpent = false;
 
 	for await (const { tableName, table, recordId } of findIncompleteBlobRefs(database, dbName)) {
@@ -115,7 +114,7 @@ export async function repairBlobs(
 		for (const connection of peerConnections) {
 			try {
 				if (deps.shouldStop?.()) break;
-				if ((originlessAnswers.get(connection) ?? 0) >= REPAIR_ORIGINLESS_PEER_LIMIT) continue;
+				if (peersWithoutOrigin.has(connection)) continue;
 				const entry = await connection.getRecord({
 					table,
 					id: recordId,
@@ -125,14 +124,14 @@ export async function repairBlobs(
 					repairOrigin,
 				});
 				if (!entry?.value) continue; // peer doesn't have the record
-				const originless = entry.originNode == null ? (originlessAnswers.get(connection) ?? 0) + 1 : 0;
-				originlessAnswers.set(connection, originless);
-				if (originless === REPAIR_ORIGINLESS_PEER_LIMIT)
+				if (!('originNode' in entry)) {
+					peersWithoutOrigin.add(connection);
 					logger.warn?.(
 						'Peer',
 						connection.nodeName ?? connection.url,
 						'does not report record origins (an older version), so blobs cannot be repaired in place from it'
 					);
+				}
 
 				await entry.blobsSettled;
 				if (!(await isBlobComplete(target))) continue;
@@ -146,6 +145,7 @@ export async function repairBlobs(
 			}
 		}
 
+		if (!peerRepaired && deps.shouldStop?.()) break; // abandoned mid-record: not a failure of this record
 		if (peerRepaired) {
 			pacing.reset();
 			pacingSpent = false;
