@@ -160,6 +160,7 @@ describe('sqlTranslator unsupported INSERT forms (#1965)', function () {
 		[`INSERT INTO dev.dog SET id = 1`, 'INSERT … SET is not supported'],
 		['INSERT INTO dev.dog DEFAULT VALUES', 'INSERT … DEFAULT VALUES is not supported'],
 		['INSERT INTO dev.dog VALUES (1)', 'INSERT requires an explicit column list'],
+		['INSERT INTO dev.dog (id) VALUES {id: 1}', 'INSERT VALUES rows must be parenthesized lists'],
 	];
 
 	for (const engine of ['legacy', 'auto']) {

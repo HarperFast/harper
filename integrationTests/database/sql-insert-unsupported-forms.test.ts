@@ -1,8 +1,6 @@
 /**
- * INSERT forms no SQL engine implements (`INSERT … SELECT`, `INSERT … SET`, `DEFAULT VALUES`, no column list) answer
- * a prompt 400 naming the construct, as super user, under every `sql.engine` (#1965). `INSERT … SELECT` used to
- * leave the request with no response under `auto`: v2 rejected it, and the legacy fallback threw inside the router's
- * rejection handler, where nothing delivered the error.
+ * INSERT forms no SQL engine runs answer a prompt 400 as super user under every `sql.engine` (#1965); under `auto`
+ * they used to get no response.
  */
 
 import { suite, test, before, after } from 'node:test';
@@ -46,6 +44,11 @@ const CASES: { sql: string; legacy: RegExp; v2: RegExp }[] = [
 		sql: `INSERT INTO data.ItemCopy VALUES ('t1', 'x')`,
 		legacy: /^INSERT requires an explicit column list$/,
 		v2: /unsupported query — INSERT requires an explicit column list/,
+	},
+	{
+		sql: `INSERT INTO data.ItemCopy (id, label) VALUES {id: 't1', label: 'x'}`,
+		legacy: /^INSERT VALUES rows must be parenthesized lists$/,
+		v2: /unsupported query — INSERT VALUES row must be a list/,
 	},
 ];
 

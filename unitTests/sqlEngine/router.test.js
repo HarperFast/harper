@@ -130,9 +130,7 @@ describe('sqlEngine router', () => {
 		);
 	});
 
-	// #1965: under auto the fallback runs inside a promise rejection handler, so a throw there used to leave the
-	// request unanswered.
-	describe('auto fallback that throws', () => {
+	describe('auto fallback that throws (#1965)', () => {
 		let unhandled;
 		const onUnhandled = (reason) => unhandled.push(reason);
 		beforeEach(() => {
@@ -146,15 +144,21 @@ describe('sqlEngine router', () => {
 
 		function routeWith(legacy) {
 			const calls = [];
-			const answered = new Promise((resolve) => {
-				router.route(
-					{ variant: 'select', jsonMessage: { hdb_user: {} }, statement: { fake: 'ast' }, legacy },
-					(err, data) => {
-						calls.push({ err, data });
-						resolve();
-					}
-				);
-			});
+			let timer;
+			const answered = Promise.race([
+				new Promise((resolve) => {
+					router.route(
+						{ variant: 'select', jsonMessage: { hdb_user: {} }, statement: { fake: 'ast' }, legacy },
+						(err, data) => {
+							calls.push({ err, data });
+							resolve();
+						}
+					);
+				}),
+				new Promise((_, reject) => {
+					timer = setTimeout(() => reject(new Error('route() never answered')), 5_000);
+				}),
+			]).finally(() => clearTimeout(timer));
 			return { calls, answered };
 		}
 
@@ -175,14 +179,28 @@ describe('sqlEngine router', () => {
 			assert.strictEqual(unhandled.length, 0);
 		});
 
-		it('answers with an error when the fallback throws undefined', async () => {
-			const { calls, answered } = routeWith(() => {
-				throw undefined;
+		for (const thrown of [undefined, null, '', 0, false]) {
+			it(`answers with an error when the fallback throws ${JSON.stringify(thrown)}`, async () => {
+				const { calls, answered } = routeWith(() => {
+					throw thrown;
+				});
+				await answered;
+				await settle();
+				assert.strictEqual(calls.length, 1);
+				assert.ok(calls[0].err instanceof Error);
+			});
+		}
+
+		it('answers once when the fallback queues its callback and then throws', async () => {
+			const thrown = new Error('thrown after queueing');
+			const { calls, answered } = routeWith((statement, callback) => {
+				setImmediate(() => callback(null, 'late'));
+				throw thrown;
 			});
 			await answered;
 			await settle();
 			assert.strictEqual(calls.length, 1);
-			assert.ok(calls[0].err instanceof Error);
+			assert.strictEqual(calls[0].err, thrown);
 		});
 
 		it('keeps the first answer when the fallback throws after calling back', async () => {

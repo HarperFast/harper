@@ -19,6 +19,7 @@ import { runStatement } from './index.ts';
 
 export type SqlVariant = 'select' | 'insert' | 'update' | 'delete';
 
+// Answers through the callback only: a returned promise is ignored.
 export type LegacyHandler = (statement: unknown, callback: (err: unknown, data?: unknown) => void) => void;
 
 export interface RouteOptions {
@@ -65,17 +66,19 @@ export function route(opts: RouteOptions, callback: (err: unknown, data?: unknow
 // Runs inside a rejection handler, where a throw would become a rejection nobody observes and the request would
 // never be answered (#1965). The legacy branch needs no guard: processAST's own try/catch is still on its stack.
 function runFallback(opts: RouteOptions, callback: (err: unknown, data?: unknown) => void): void {
-	let answered = false;
+	let settled = false;
+	const answer = (err: unknown, data?: unknown) => {
+		if (settled) return;
+		settled = true;
+		callback(err, data);
+	};
 	try {
-		opts.legacy(opts.statement, (err, data) => {
-			answered = true;
-			callback(err, data);
-		});
+		opts.legacy(opts.statement, answer);
 	} catch (err) {
-		if (answered) {
-			getLogger().warn(`SQL engine legacy fallback threw after answering: ${err}`);
+		if (settled) {
+			getLogger().warn(`SQL engine legacy fallback threw after answering: ${String(err)}`);
 			return;
 		}
-		callback(err ?? new Error('SQL legacy fallback failed'));
+		answer(err || new Error('SQL engine legacy fallback failed'));
 	}
 }

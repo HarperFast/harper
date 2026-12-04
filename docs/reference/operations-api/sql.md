@@ -187,7 +187,7 @@ These can't be served from an index. Under the default `auto` mode with `sql.all
 - **`SEARCH_JSON`** — evaluates JSONata over each candidate row's nested JSON; it is not index-backed. Narrow the candidate set with an indexed `WHERE` condition first.
 - **`RIGHT`/`FULL OUTER JOIN`, no-`WHERE` `UPDATE`/`DELETE`, `COUNT(DISTINCT ...)`** — the new engine doesn't plan these yet, so they run on the legacy engine (legacy results and cost).
 
-Note that `UNION`, sub-`SELECT`, and `INSERT … SELECT` are not supported by either engine — see the [Features Matrix](#features-matrix). An INSERT must list its columns and give its rows with `VALUES`: `INSERT … SELECT`, `INSERT … SET`, `INSERT … DEFAULT VALUES` and `VALUES` with no column list return a 400 error naming the form.
+Note that `UNION`, sub-`SELECT`, and `INSERT … SELECT` are not supported by either engine — see the [Features Matrix](#features-matrix). An INSERT must list its columns and give its rows with `VALUES`: `INSERT … SELECT`, `INSERT … SET`, `INSERT … DEFAULT VALUES`, `VALUES` with no column list and a `VALUES` row that is not a parenthesized list return a 400 error naming the form.
 
 ### The fallback contract
 
