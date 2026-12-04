@@ -1191,6 +1191,45 @@ describe('liveSubscriptionAuth.ts registerLiveSubscription', () => {
 			assert.strictEqual(_liveSubscriptionCount(), 6, 'every subscription still authorizes');
 		});
 
+		it('revokes one subscriber sharing an admitted target, and keeps the others on it', async () => {
+			const noReadRole = readRole('shared_revoked_role');
+			noReadRole.permission.test.tables.ReauthDocs.read = false;
+			await testUtils.seedUsers([
+				{ username: 'shared_kept', active: true, role: readRole('shared_kept_role') },
+				{ username: 'shared_revoked', active: true, role: readRole('shared_revoked_role') },
+			]);
+			const admitted = [];
+			const ended = new Map();
+			const Recording = class extends Docs {
+				static _referencesRelationship(target) {
+					admitted.push(target);
+					return super._referencesRelationship(target);
+				}
+				subscribe() {
+					const subscription = super.subscribe();
+					ended.set(subscription, subscription.end);
+					return subscription;
+				}
+			};
+			const kept = await subscribe(Recording, await resolve('shared_kept'));
+			const revoked = await subscribe(Recording, await resolve('shared_revoked'));
+			assert.strictEqual(admitted[1], admitted[0], 'both subscriptions share one admitted target');
+
+			await testUtils.seedUsers([
+				{ username: 'shared_kept', active: true, role: readRole('shared_kept_role') },
+				{ username: 'shared_revoked', active: true, role: noReadRole },
+			]);
+			await _sweepNow();
+
+			assert.strictEqual(ended.get(revoked.subscription).calls.length, 1, 'the subscriber that lost read is ended');
+			assert.strictEqual(ended.get(kept.subscription).calls.length, 0, 'the other subscriber is kept');
+			assert.strictEqual(_liveSubscriptionCount(), 1);
+			assert.ok(Object.isFrozen(admitted[0]), 'revoking one sharer leaves the snapshot intact');
+			await _sweepNow();
+			assert.strictEqual(_liveSubscriptionCount(), 1, 'the remaining subscriber still authorizes on the shared target');
+			assert.strictEqual(ended.get(kept.subscription).calls.length, 0);
+		});
+
 		it('evaluates an overridden allowRead per subscription, on every tick', async () => {
 			await testUtils.seedUsers([{ username: 'override_user', active: true, role: readRole('override_role') }]);
 			const user = await resolve('override_user');
