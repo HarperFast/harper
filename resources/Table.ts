@@ -17061,7 +17061,7 @@ export function makeTable(options): TableResourceClass {
 						!(metadataFlags & (INVALIDATED | EVICTED | REPLICA))
 					) {
 						// a header with no expiry (written before 5.2, or with -1) takes the field's here
-						const fieldDeadline = fieldExpiresAtMs(record);
+						const fieldDeadline = storedFieldExpiresAtMs(record);
 						if (fieldDeadline < Date.now()) {
 							action = 'evict';
 							count++;
@@ -17145,20 +17145,21 @@ export function makeTable(options): TableResourceClass {
 		if (expiryScanArmed()) scheduleCleanup();
 	}
 	/**
-	 * Copies each row's @expiresAt field into its header where the header has none and the field is still ahead,
-	 * rereading each row in the writing transaction. One that conflicts is left to the next scan.
+	 * Copies each row's @expiresAt field into its header where the header has none, rereading each row in the
+	 * writing transaction; a field that has passed since the scan queued the row expires it at once. A row whose
+	 * write conflicts is left to the next scan.
 	 */
 	function stampFieldExpiries(keys: Id[], attempt = 1, deadline = Date.now() + STRIP_RETRY_BUDGET_MS): Promise<void> {
+		if (maintenanceClosed || disposed) return Promise.resolve();
 		const completions: Promise<unknown>[] = [];
 		const stampKeys = (transaction?: RocksTransaction) => {
 			completions.length = 0;
-			const now = Date.now();
 			for (const key of keys) {
 				const entry = primaryStore.getEntry(key, transaction && { transaction, uncachedRead: true });
 				if (!entry?.value || entry.expiresAt !== undefined || entry.metadataFlags & (INVALIDATED | EVICTED | REPLICA))
 					continue;
-				const fieldDeadline = fieldExpiresAtMs(entry.value);
-				if (!(fieldDeadline >= now)) continue;
+				const fieldDeadline = storedFieldExpiresAtMs(entry.value);
+				if (!Number.isFinite(fieldDeadline)) continue;
 				const completion = stampExpiry(key, entry, fieldDeadline, transaction);
 				if (completion?.then) {
 					completion.then(undefined, () => {});
@@ -17181,7 +17182,7 @@ export function makeTable(options): TableResourceClass {
 		}
 		return commitRawTransaction(transaction).then((committed) => {
 			if (committed) return Promise.all(completions).then(() => {});
-			if (attempt >= STRIP_MAX_ATTEMPTS || Date.now() > deadline || maintenanceClosed || disposed) return;
+			if (attempt >= STRIP_MAX_ATTEMPTS || Date.now() > deadline) return;
 			return sleep(Math.ceil(Math.min(attempt * 20, 1000) * Math.random())).then(() =>
 				stampFieldExpiries(keys, attempt + 1, deadline)
 			);
@@ -17347,6 +17348,15 @@ export function makeTable(options): TableResourceClass {
 			epoch = Number.isFinite(numeric) ? numeric : Date.parse(fieldExpiresAt);
 		}
 		return Number.isFinite(epoch) && epoch >= 0 ? epoch : NaN;
+	}
+	/** fieldExpiresAtMs for maintenance, where a field whose getter throws counts as unset rather than ending the scan. */
+	function storedFieldExpiresAtMs(record: any): number {
+		try {
+			return fieldExpiresAtMs(record);
+		} catch (error) {
+			logger.trace?.(`Could not read the @expiresAt field of a ${tableName} record`, error);
+			return NaN;
+		}
 	}
 	/** The record's own expiry for a replica row: the resident's reported one, else the table's rule. */
 	function rowExpiresAtFor(record: any, residentExpiresAt?: number): number | undefined {
