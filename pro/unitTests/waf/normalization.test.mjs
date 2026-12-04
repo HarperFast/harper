@@ -6,6 +6,7 @@ import {
 	deferralReasons,
 	parseCidr,
 	parseQueryString,
+	parseQueryViews,
 } from '#src/pro/waf/matcher';
 import { logValue } from '#src/pro/waf/waf';
 import { makeWafRuleOperations } from '#src/pro/waf/ruleOperations';
@@ -26,7 +27,9 @@ describe('WAF decodePercent', () => {
 		assert.strictEqual(decodePercent('%2527'), "'");
 		assert.strictEqual(decodePercent('%252527'), '%27');
 		assert.strictEqual(canonicalizePath('/a%2527'), "/a'");
-		assert.deepStrictEqual(parseQueryString('q=%2527').get('q'), ['%27', "'"]);
+		assert.strictEqual(parseQueryViews('q=%2527').once.get('q'), '%27');
+		assert.strictEqual(parseQueryViews('q=%2527').twice.get('q'), "'");
+		assert.strictEqual(parseQueryViews('q=plain&flag').twice, null);
 	});
 
 	it('decodes the valid escapes around a malformed one', () => {
@@ -43,9 +46,11 @@ describe('WAF decodePercent', () => {
 	});
 
 	it("maps '+' to a space only in the raw query text", () => {
-		const params = parseQueryString('a+b=%2B&c=%252B');
-		assert.strictEqual(params.get('a b'), '+');
-		assert.deepStrictEqual(params.get('c'), ['%2B', '+']);
+		const { once, twice } = parseQueryViews('a+b=%2B&c=%252B');
+		assert.strictEqual(once.get('a b'), '+');
+		assert.strictEqual(once.get('c'), '%2B');
+		assert.strictEqual(twice.get('c'), '+');
+		assert.strictEqual(parseQueryString('c=%252B').get('c'), '%2B');
 	});
 });
 
@@ -132,6 +137,39 @@ describe('WAF path and query decode to the same depth', () => {
 		assert.deepStrictEqual(matchedIds(pairs, { path: '/s', query: 'q=%2541' }), ['q-encoded']);
 	});
 
+	it('requires every query condition of a rule to hold in the same decode view', () => {
+		const both = compileRules([
+			{
+				...BASE,
+				id: 'both',
+				action: 'log',
+				match: {
+					query: [
+						{ name: 'q', op: 'equals', value: '%41' },
+						{ name: 'q', op: 'equals', value: 'A' },
+					],
+				},
+			},
+			{
+				...BASE,
+				id: 'ip-both',
+				action: 'log',
+				match: {
+					ip: '198.51.100.7',
+					query: [
+						{ name: 'q', op: 'equals', value: '%41' },
+						{ name: 'q', op: 'equals', value: 'A' },
+					],
+				},
+			},
+		]);
+		assert.deepStrictEqual(matchedIds(both, { ip: '198.51.100.7', path: '/s', query: 'q=%2541' }), []);
+		assert.deepStrictEqual(matchedIds(both, { ip: '198.51.100.7', path: '/s', query: 'q=%41&q=%2541' }).sort(), [
+			'both',
+			'ip-both',
+		]);
+	});
+
 	it('matches a twice-encoded parameter name', () => {
 		assert.deepStrictEqual(matchedIds(matcher, { path: '/s', query: '%2571=%27' }), ['query-quote']);
 	});
@@ -167,22 +205,14 @@ describe('WAF IPv4-mapped IPv6 addresses', () => {
 		assert.deepStrictEqual(matchedIds(matcher, { ip: '198.51.101.0' }), []);
 	});
 
-	it('lets an IPv6 prefix that contains the whole mapped range cover IPv4 clients', () => {
+	it('keeps an IPv6 prefix shorter than /96 an IPv6-only rule, as on main', () => {
 		const wide = compileRules([
 			{ ...BASE, id: 'mapped-80', match: { ip: '::ffff:0:0/80' } },
-			{ ...BASE, id: 'doc-v6', match: { ip: '2001:db8::/32' } },
+			{ ...BASE, id: 'all-v6', match: { ip: '::/0' } },
 		]);
 		for (const ip of ['203.0.113.9', '::ffff:203.0.113.9', '::FFFF:CB00:7109'])
-			assert.deepStrictEqual(matchedIds(wide, { ip }), ['mapped-80'], ip);
-		assert.deepStrictEqual(matchedIds(wide, { ip: '2001:db8::5' }), ['doc-v6']);
-		const everything = compileRules([
-			{ ...BASE, id: 'all', priority: 2, match: { ip: '::/0' } },
-			{ ...BASE, id: 'net', priority: 1, match: { ip: ['10.0.0.0/8', '198.51.100.0/24', '203.0.113.0/24'] } },
-		]);
-		assert.deepStrictEqual(matchedIds(everything, { ip: '198.51.100.1' }), ['net']);
-		assert.deepStrictEqual(matchedIds(everything, { ip: '192.0.2.1' }), ['all']);
-		assert.deepStrictEqual(matchedIds(everything, { ip: '::ffff:192.0.2.1' }), ['all']);
-		assert.deepStrictEqual(matchedIds(everything, { ip: '2001:db8::5' }), ['all']);
+			assert.deepStrictEqual(matchedIds(wide, { ip }), [], ip);
+		assert.deepStrictEqual(matchedIds(wide, { ip: '2001:db8::5' }), ['all-v6']);
 	});
 
 	it('still matches native IPv6 rules', () => {
@@ -306,7 +336,7 @@ describe('WAF rules the engine compiles out', () => {
 		assert.strictEqual(table.map.get('r1'), before);
 	});
 
-	it('list_waf_rules marks a stored deferred rule, which alter can patch without adding a reserved feature', async () => {
+	it('list_waf_rules marks a stored deferred rule, which alter can disable or make enforceable', async () => {
 		const table = makeFakeTable();
 		const operations = makeWafRuleOperations(table);
 		const legacy = { ...RULE, rateLimit: { key: ['ip'], limit: 5 } };
@@ -326,7 +356,12 @@ describe('WAF rules the engine compiles out', () => {
 
 		await operations.alterWafRule({ hdb_user: SUPER_USER, id: 'r1', enabled: false });
 		assert.strictEqual(table.map.get('r1').enabled, false);
-		const added = await rejection(operations.alterWafRule({ hdb_user: SUPER_USER, id: 'r1', action: 'challenge' }));
+		const edited = await rejection(operations.alterWafRule({ hdb_user: SUPER_USER, id: 'r1', description: 'tuned' }));
+		assert.strictEqual(edited.statusCode, 400);
+		assert.ok(/rateLimit/.test(edited.message), edited.message);
+		const added = await rejection(
+			operations.alterWafRule({ hdb_user: SUPER_USER, id: 'r1', enabled: false, action: 'challenge' })
+		);
 		assert.strictEqual(added.statusCode, 400);
 		assert.ok(!/rateLimit/.test(added.message), added.message);
 

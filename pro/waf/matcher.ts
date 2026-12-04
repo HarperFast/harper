@@ -40,7 +40,7 @@ export interface WafRequestInfo {
 	/** Raw query string without the leading '?', or undefined. */
 	query?: string;
 	/** Set by evaluate(); a caller that reuses this object clears both after each request. */
-	parsedQuery?: Map<string, string | string[]>;
+	parsedQuery?: QueryViews;
 	parsedQueryOf?: string;
 	getHeader(name: string): string | string[] | undefined;
 	/**
@@ -380,12 +380,6 @@ function mappedIpv4(value: bigint): number {
 	return value >> 32n === 0xffffn ? Number(value & 0xffffffffn) : -1;
 }
 
-const IPV4_MAPPED_RANGE = 0xffffn << 32n;
-
-function coversAllMappedIpv4(prefix: { value: bigint; mask: bigint; bits: number }): boolean {
-	return prefix.bits < 96 && (IPV4_MAPPED_RANGE & prefix.mask) === prefix.value;
-}
-
 // Every spelling of a mapped address has only zero groups before its ffff group.
 const MAYBE_IPV4_MAPPED = /^[0:]*ffff:/i;
 function maybeIpv4Mapped(ip: string): boolean {
@@ -469,7 +463,7 @@ export function parseCidr(cidr: string): ParsedCidr | null {
 	if (v6 === null) return null;
 	if (bits === -1) bits = 128;
 	if (bits > 128) return null;
-	// shorter prefixes span more than the mapped range and stay IPv6 (see coversAllMappedIpv4)
+	// a shorter prefix spans more than the mapped range: it stays an IPv6 rule, as on main
 	const mapped = mappedIpv4(v6);
 	if (mapped !== -1 && bits >= 96) return ipv4Interval(mapped, bits - 96);
 	const mask = bits === 0 ? 0n : (IPV6_ALL_ONES << BigInt(128 - bits)) & IPV6_ALL_ONES;
@@ -528,14 +522,22 @@ function makeHeaderResidual(headers: WafNamedValueMatch[], errors: string[]): Re
 	};
 }
 
+export interface QueryViews {
+	/** Each name and value decoded once: what an application reads. */
+	once: Map<string, string | string[]>;
+	/** Each name and value decoded twice, or null when that changes nothing. */
+	twice: Map<string, string | string[]> | null;
+}
+
 /**
- * Parses `a=1&b=2` into a Map; multiple values for a name are kept as an array. Each parameter is
- * present once-decoded and twice-decoded, name paired with value, so a query condition matches either
- * view: rules written for the value an application reads keep matching, and one more encoding level
- * cannot evade them.
+ * Parses `a=1&b=2`; multiple values for a name are kept as an array. A rule's query conditions must
+ * all hold in one view, so rules written for the value an application reads keep matching, and one
+ * more encoding level cannot evade them.
  */
-export function parseQueryString(query: string): Map<string, string | string[]> {
-	const result = new Map<string, string | string[]>();
+export function parseQueryViews(query: string): QueryViews {
+	const once = new Map<string, string | string[]>();
+	const twicePairs: string[] = [];
+	let twiceDiffers = false;
 	for (const pair of query.split('&')) {
 		if (pair.length === 0) continue;
 		const eq = pair.indexOf('=');
@@ -546,13 +548,22 @@ export function parseQueryString(query: string): Map<string, string | string[]> 
 		const spacedValue = rawValue.indexOf('+') === -1 ? rawValue : rawValue.replaceAll('+', ' ');
 		const name = percentDecodeOnce(spacedName);
 		const value = percentDecodeOnce(spacedValue);
-		addQueryValue(result, name, value);
+		addQueryValue(once, name, value);
 		// a pass that decoded nothing leaves nothing for a second pass
 		const twiceName = name === spacedName ? name : percentDecodeOnce(name);
 		const twiceValue = value === spacedValue ? value : percentDecodeOnce(value);
-		if (twiceName !== name || twiceValue !== value) addQueryValue(result, twiceName, twiceValue);
+		twicePairs.push(twiceName, twiceValue);
+		if (twiceName !== name || twiceValue !== value) twiceDiffers = true;
 	}
-	return result;
+	if (!twiceDiffers) return { once, twice: null };
+	const twice = new Map<string, string | string[]>();
+	for (let i = 0; i < twicePairs.length; i += 2) addQueryValue(twice, twicePairs[i], twicePairs[i + 1]);
+	return { once, twice };
+}
+
+/** The once-decoded view of a query string. */
+export function parseQueryString(query: string): Map<string, string | string[]> {
+	return parseQueryViews(query).once;
 }
 
 function addQueryValue(result: Map<string, string | string[]>, name: string, value: string): void {
@@ -576,12 +587,19 @@ function compileQueryCheck(
 	return { name: entry.name, check: { op: entry.op, value, regex, ruleIndex: -1 } };
 }
 
-function parseRequestQuery(request: WafRequestInfo & { query: string }): Map<string, string | string[]> {
+function parseRequestQuery(request: WafRequestInfo & { query: string }): QueryViews {
 	if (request.parsedQuery === undefined || request.parsedQueryOf !== request.query) {
-		request.parsedQuery = parseQueryString(request.query);
+		request.parsedQuery = parseQueryViews(request.query);
 		request.parsedQueryOf = request.query;
 	}
 	return request.parsedQuery;
+}
+
+function allQueryChecksHold(params: Map<string, string | string[]>, checks: { name: string; check: HeaderCheck }[]) {
+	for (const { name, check } of checks) {
+		if (!checkHeaderValue(params.get(name), check)) return false;
+	}
+	return true;
 }
 
 function makeQueryResidual(query: WafNamedValueMatch[], errors: string[]): ResidualCheck | undefined {
@@ -593,11 +611,8 @@ function makeQueryResidual(query: WafNamedValueMatch[], errors: string[]): Resid
 	}
 	return (request) => {
 		if (request.query === undefined || request.query.length === 0) return false;
-		const params = parseRequestQuery(request as WafRequestInfo & { query: string });
-		for (const { name, check } of checks) {
-			if (!checkHeaderValue(params.get(name), check)) return false;
-		}
-		return true;
+		const views = parseRequestQuery(request as WafRequestInfo & { query: string });
+		return allQueryChecksHold(views.once, checks) || (views.twice !== null && allQueryChecksHold(views.twice, checks));
 	};
 }
 
@@ -741,10 +756,6 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 
 	// Anchor index builders
 	const v4Intervals: { start: number; end: number; ruleIndex: number }[] = [];
-	// kept out of v4Intervals: a whole-space interval would make every lookup walk the full index
-	const v4CatchAll: number[] = [];
-	// rules matching every IPv4 client only through an IPv6 prefix: candidates after all others
-	const v4MappedCover: number[] = [];
 	const v6Exact = new Map<string, number[]>(); // BigInt.toString() key → rule indexes
 	const v6Prefixes: Ipv6Prefix[] = [];
 	const pathExact = new Map<string, number[]>();
@@ -785,7 +796,6 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 		// push to `compiled`) is never aliased by stale entries when the NEXT valid rule reuses it.
 		const staged = {
 			v4: [] as { start: number; end: number }[],
-			coversMappedIpv4: false,
 			v6Exact: [] as bigint[],
 			v6Prefix: [] as { value: bigint; mask: bigint }[],
 			pathExact: undefined as string | undefined,
@@ -811,11 +821,7 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 				}
 				if (parsed.kind === 'v4') staged.v4.push({ start: parsed.start, end: parsed.end });
 				else if (parsed.bits === 128) staged.v6Exact.push(parsed.value);
-				else {
-					staged.v6Prefix.push({ value: parsed.value, mask: parsed.mask });
-					// IPv4 clients are looked up only in the v4 index; their mapped addresses all lie in this prefix
-					if (coversAllMappedIpv4(parsed)) staged.coversMappedIpv4 = true;
-				}
+				else staged.v6Prefix.push({ value: parsed.value, mask: parsed.mask });
 			}
 			if (allParsed) anchored = true;
 		}
@@ -867,14 +873,13 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 		}
 
 		if (!anchored && match.query != null && match.query.length > 0) {
-			// anchor on the first query condition (checked against the once-per-request parsed
-			// params); any further query conditions become a residual
-			const [first, ...rest] = match.query;
-			const compiled = compileQueryCheck(first, errors);
+			// anchor on the first query condition in either view; with more conditions, a residual
+			// re-checks them all so that every one holds in the same view
+			const compiled = compileQueryCheck(match.query[0], errors);
 			if (compiled) {
 				staged.query = compiled;
-				if (rest.length > 0) {
-					const residual = makeQueryResidual(rest, errors);
+				if (match.query.length > 1) {
+					const residual = makeQueryResidual(match.query, errors);
 					if (residual) residuals.push(residual);
 				}
 				anchored = true;
@@ -899,13 +904,7 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 		}
 
 		// ---- commit: the rule is valid, merge staged index entries under ruleIndex ----
-		let wholeSpace = false;
-		for (const range of staged.v4) {
-			if (range.start === 0 && range.end === 0xffffffff) wholeSpace = true;
-			else v4Intervals.push({ start: range.start, end: range.end, ruleIndex });
-		}
-		if (wholeSpace) v4CatchAll.push(ruleIndex);
-		else if (staged.coversMappedIpv4) v4MappedCover.push(ruleIndex);
+		for (const range of staged.v4) v4Intervals.push({ start: range.start, end: range.end, ruleIndex });
 		for (const value of staged.v6Exact) {
 			const key = value.toString();
 			let list = v6Exact.get(key);
@@ -1008,14 +1007,7 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 	// Scratch buffer reused across evaluate() calls (a matcher is used by one worker thread).
 	// Sized to the total index-entry count, not the rule count: a multi-CIDR rule contributes an
 	// interval per CIDR and all of them can fire for one ip. Only fills on the slow path.
-	let totalAnchorEntries =
-		v4Count +
-		v4CatchAll.length +
-		v4MappedCover.length +
-		v6Prefixes.length +
-		prefixEntries.length +
-		pathRegexes.length +
-		queryChecks.length;
+	let totalAnchorEntries = v4Count + v6Prefixes.length + prefixEntries.length + pathRegexes.length + queryChecks.length;
 	for (const list of v6Exact.values()) totalAnchorEntries += list.length;
 	for (const list of pathExact.values()) totalAnchorEntries += list.length;
 	for (const list of headerAnchors.values()) totalAnchorEntries += list.length;
@@ -1030,7 +1022,7 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 		// M4: treat null / non-string ip the same as absent so evaluate() can never throw on
 		// malformed requestInfo (it runs pre-auth; a throw would 500 all traffic).
 		const rawIp = request.ip;
-		if (typeof rawIp === 'string' && (v4Count > 0 || v4CatchAll.length > 0 || v4MappedCover.length > 0 || hasV6Rules)) {
+		if (typeof rawIp === 'string' && (v4Count > 0 || hasV6Rules)) {
 			const ip = normalizeIp(rawIp);
 			let v4value = parseIpv4(ip);
 			let v6value: bigint | null = null;
@@ -1043,19 +1035,13 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 				}
 			}
 			if (v4value !== -1) {
-				let i = v4Count > 0 ? lowerBound(v4Starts, v4Count, v4value) - 1 : -1;
-				while (i >= 0 && v4Starts[i] > 0 && v4PrefixMaxEnd[i] >= v4value) {
-					if (v4Ends[i] >= v4value) candidateBuffer[candidateCount++] = v4RuleIndexes[i];
-					i--;
+				if (v4Count > 0) {
+					let i = lowerBound(v4Starts, v4Count, v4value) - 1;
+					while (i >= 0 && v4PrefixMaxEnd[i] >= v4value) {
+						if (v4Ends[i] >= v4value) candidateBuffer[candidateCount++] = v4RuleIndexes[i];
+						i--;
+					}
 				}
-				// candidate order breaks priority ties: the sorted walk would reach whole-space intervals
-				// here, before the narrower ones that start at 0, latest rule first
-				for (let c = v4CatchAll.length - 1; c >= 0; c--) candidateBuffer[candidateCount++] = v4CatchAll[c];
-				while (i >= 0 && v4PrefixMaxEnd[i] >= v4value) {
-					if (v4Ends[i] >= v4value) candidateBuffer[candidateCount++] = v4RuleIndexes[i];
-					i--;
-				}
-				for (const ruleIndex of v4MappedCover) candidateBuffer[candidateCount++] = ruleIndex;
 			} else if (hasV6Rules) {
 				if (v6value !== null) {
 					const exactList = v6Exact.get(v6value.toString());
@@ -1122,10 +1108,13 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 
 		// --- query anchor: parse the query string once, then run every check against it ---
 		if (queryChecks.length > 0 && request.query !== undefined && request.query.length > 0) {
-			const params = parseRequestQuery(request as WafRequestInfo & { query: string });
+			const views = parseRequestQuery(request as WafRequestInfo & { query: string });
 			for (let i = 0; i < queryChecks.length; i++) {
 				const entry = queryChecks[i];
-				if (checkHeaderValue(params.get(entry.name), entry.check))
+				if (
+					checkHeaderValue(views.once.get(entry.name), entry.check) ||
+					(views.twice !== null && checkHeaderValue(views.twice.get(entry.name), entry.check))
+				)
 					candidateBuffer[candidateCount++] = entry.check.ruleIndex;
 			}
 		}

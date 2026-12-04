@@ -34,8 +34,8 @@
  * - match logging is rate-limited per rule to prevent a log-flood DoS (O3).
  *
  * Prototype scope notes / known limitations:
- * - phase 'requestBody' rules are not evaluated (future work: needs body access after the
- *   body-parsing point in the chain, without forcing body reads for non-matching requests).
+ * - phase 'requestBody' rules are deferred and refused by add/alter (future work: needs body access
+ *   after the body-parsing point in the chain, without forcing body reads for non-matching requests).
  * - client ip is the socket peer address (request.ip); X-Forwarded-For is NOT trusted. In the
  *   standard Symphony-over-UDS topology Harper recovers the real client ip via PROXY protocol,
  *   so socket-ip rules are correct there today; explicit XFF trust is the future-work case (O6).

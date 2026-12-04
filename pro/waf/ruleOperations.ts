@@ -13,7 +13,7 @@
  * Operations (all JSON bodies):
  * - add_waf_rule    { rule }         — validates and inserts a new rule
  * - alter_waf_rule  { id, ...patch } — merges the patch into an existing rule and re-validates
- *   (add refuses a rule the engine would compile out, alter a patch that adds a reason to: see deferralReasons)
+ *   (both refuse a result the engine would compile out, except an alter that only disables it: see deferralReasons)
  * - drop_waf_rule   { id }
  * - list_waf_rules  {}               — a stored rule the engine compiles out carries `deferred`
  * - set_waf_mode    { mode?, scoreThreshold? } — upserts the replicated control row (wave 2,
@@ -123,7 +123,8 @@ export function makeWafRuleOperations(table: WafRuleStore) {
 			for (const field of PATCHABLE_FIELDS) {
 				if (field in request) (updated as any)[field] = request[field];
 			}
-			validateOrThrow(updated, deferralReasons(stored));
+			// a stored rule that is not enforced may still be disabled; any other edit must make it enforceable
+			validateOrThrow(updated, request.enabled === false ? deferralReasons(stored) : []);
 			await table.put(String(id), updated, { user: request.hdb_user }); // explicit audit user (harper#1592)
 			return { message: `Updated WAF rule ${id}` };
 		},

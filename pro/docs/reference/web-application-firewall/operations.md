@@ -95,7 +95,7 @@ Patches an existing rule. Supply `id` plus any fields to replace. Harper combine
 }
 ```
 
-`alter_waf_rule` refuses a patch that adds a reserved feature, and leaves the stored rule unchanged. A rule stored by an earlier version can keep the reserved features it already has, and `list_waf_rules` reports them in `deferred`. To remove a reserved feature, patch `rateLimit` to `null`, send a `match` without the reserved field, or replace a reserved `action` or `phase` with a supported value.
+`alter_waf_rule` refuses a patch whose result uses a reserved feature, and leaves the stored rule unchanged. The one exception is a rule stored by an earlier version that already uses one: a patch that sets `enabled: false` is accepted, and `list_waf_rules` keeps reporting the rule in `deferred`. To remove a reserved feature, patch `rateLimit` to `null`, send a `match` without the reserved field, or replace a reserved `action` or `phase` with a supported value.
 
 Nested objects are replaced, not deeply patched. To change one property inside `match`, `activation`, `scope`, `provenance`, or `rateLimit`, send the complete replacement object.
 
@@ -220,17 +220,17 @@ The control record is stored with the WAF rules and replicates to the other node
 | `id`          | Yes         | string  | -       | Unique rule identifier.                                                 |
 | `enabled`     | No          | boolean | `true`  | Set to `false` to keep the rule stored but exclude it from matching.    |
 | `priority`    | No          | number  | `0`     | Evaluation order; lower numbers run first. Must be finite.              |
-| `phase`       | Yes         | string  | -       | `request`. `requestBody` is reserved and refused when added.            |
+| `phase`       | Yes         | string  | -       | `request`. `requestBody` is reserved and refused.                       |
 | `description` | No          | string  | -       | Operator-facing description.                                            |
 | `match`       | Yes         | object  | -       | Match conditions. At least one condition is required.                   |
-| `action`      | Yes         | string  | -       | `block`, `log`, or `score`. Reserved actions are refused when added.    |
+| `action`      | Yes         | string  | -       | `block`, `log`, or `score`. Reserved actions are refused.               |
 | `score`       | Conditional | number  | -       | Required and finite when `action` is `score`.                           |
 | `blockStatus` | No          | number  | `403`   | HTTP status for `block`; must be from `400` through `599`.              |
 | `shadow`      | No          | boolean | `false` | Logs a would-block result for `block` and `score` without enforcing it. |
 | `activation`  | No          | object  | -       | Limits which nodes arm the rule.                                        |
 | `scope`       | No          | object  | -       | Reserved metadata only; does not restrict matching in v5.2.             |
 | `provenance`  | No          | object  | -       | Authorship metadata.                                                    |
-| `rateLimit`   | No          | object  | -       | Reserved; refused when added (see below).                               |
+| `rateLimit`   | No          | object  | -       | Reserved; a rule containing it is refused.                              |
 
 ### Match fields
 
@@ -241,10 +241,10 @@ The control record is stored with the WAF rules and replicates to the other node
 | `path`    | object               | `exact`, `prefix`, and/or RE2-compatible `regex`. Present fields are combined with AND.                                   |
 | `headers` | object[]             | Header name/value conditions. Header names are case-insensitive; all entries must match.                                  |
 | `query`   | object[]             | Query parameter conditions. Names and values match once- or twice-decoded and are case-sensitive; all entries must match. |
-| `ja4`     | `string \| string[]` | Reserved; refused when added (see below).                                                                                 |
-| `ja4h`    | `string \| string[]` | Reserved; refused when added (see below).                                                                                 |
-| `model`   | object               | Reserved; refused when added (see below).                                                                                 |
-| `agent`   | object               | Reserved; refused when added (see below).                                                                                 |
+| `ja4`     | `string \| string[]` | Reserved; a rule containing it is refused.                                                                                |
+| `ja4h`    | `string \| string[]` | Reserved; a rule containing it is refused.                                                                                |
+| `model`   | object               | Reserved; a rule containing it is refused.                                                                                |
+| `agent`   | object               | Reserved; a rule containing it is refused.                                                                                |
 
 `ip`, `headers`, and `query` arrays cannot be empty. `method` must be a non-empty array. Multiple top-level match fields are combined with AND.
 
@@ -340,7 +340,7 @@ The accepted shape is:
 
 Allowed `key` values are `ip`, `ja4`, `session`, `agent`, and `user`. `limit` and `windowMs` must be positive finite numbers.
 
-`add_waf_rule` refuses a rule containing it, and `alter_waf_rule` refuses a patch that adds it. No rate limiting is enforced.
+`add_waf_rule` and `alter_waf_rule` refuse a rule containing it. No rate limiting is enforced.
 
 ## Related
 

@@ -33,7 +33,7 @@ A request matches a rule only when all conditions present in its `match` object 
 - Multiple `headers` or `query` entries must all match.
 - If `path` contains more than one of `exact`, `prefix`, and `regex`, all specified path conditions must match.
 - Header names are case-insensitive. Header values and query parameter names and values are case-sensitive.
-- An IPv4-mapped IPv6 address, such as `::ffff:203.0.113.9`, is the IPv4 address it maps, in a rule and in a client address alike. An IPv6 prefix that contains all of `::ffff:0:0/96`, such as `::/0`, also matches every IPv4 client. <VersionBadge type="changed" version="v5.5.0" />
+- An IPv4-mapped IPv6 address, such as `::ffff:203.0.113.9`, is the IPv4 address it maps, in a rule and in a client address alike. So does a prefix of `/96` or longer inside `::ffff:0:0/96`; a shorter IPv6 prefix, such as `::/0`, matches only native IPv6 clients. <VersionBadge type="changed" version="v5.5.0" />
 
 The v5.2 rule language supports positive matches only; it does not have a negation operator.
 
@@ -45,7 +45,7 @@ Matched rules are evaluated from lowest `priority` number to highest. The first 
 
 Harper percent-decodes request paths up to two times, so a value encoded twice to evade a rule, such as `%2527` for `'`, reaches a path rule decoded. Authored `path.exact` and `path.prefix` literals are decoded the same way; a path `regex` runs against the decoded path.
 
-A query condition matches a parameter either as its once-decoded name and value, which is what an application reads, or as its twice-decoded name and value, so `%2527` also reaches a query rule as `'`. Query `name` and `value` literals, including `regex` values, are compared as written.
+A query condition matches a parameter either as its once-decoded name and value, which is what an application reads, or as its twice-decoded name and value, so `%2527` also reaches a query rule as `'`. All of a rule's query conditions must hold in the same form. Query `name` and `value` literals, including `regex` values, are compared as written.
 
 A `%` that is not followed by two hexadecimal digits stays as it is, and the escapes around it are still decoded. Escaped bytes that are not valid UTF-8 decode to U+FFFD. Header values are not decoded.
 
@@ -84,7 +84,7 @@ Regexes use RE2 to guarantee linear-time evaluation. Backreferences and lookarou
 | `log`   | Allows the request and writes a rate-limited WAF match entry to the Harper log.                                            |
 | `score` | Adds the rule's `score` to the request total. Harper blocks with `403` when the total reaches `scoreThreshold`.            |
 
-The schema also reserves `challenge`, `serve`, and `drop` actions for future versions. `add_waf_rule` refuses a rule that uses one of them, and `alter_waf_rule` refuses a patch that adds one. See [Reserved features](#reserved-features).
+The schema also reserves `challenge`, `serve`, and `drop` actions for future versions. `add_waf_rule` and `alter_waf_rule` refuse a rule that uses one of them. See [Reserved features](#reserved-features).
 
 ### Match log entries
 
@@ -138,7 +138,7 @@ The rule schema reserves several fields for future versions:
 - `challenge`, `serve`, and `drop` actions
 - the `requestBody` phase
 
-`add_waf_rule` refuses a rule that uses any of these, and `alter_waf_rule` refuses a patch that adds one, with a `400` error that names the feature. A rule stored by an earlier version keeps the ones it has until a patch removes them, and `list_waf_rules` reports them in `deferred`. <VersionBadge type="changed" version="v5.5.0" /> In earlier versions such a rule was stored and then deferred in full.
+`add_waf_rule` and `alter_waf_rule` refuse a rule that uses any of these, with a `400` error that names the feature. A rule stored by an earlier version, or by a node still running one, is listed with `deferred` reasons by `list_waf_rules`; `alter_waf_rule` can disable it, or must remove every reserved feature in the same patch. <VersionBadge type="changed" version="v5.5.0" /> In earlier versions such a rule was stored and then deferred in full.
 
 The `scope` and `provenance` fields are metadata only. They are stored and validated but do not affect matching. In particular, `scope` does not restrict a rule; use `activation` for node-level rollout.
 
