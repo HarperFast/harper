@@ -987,12 +987,19 @@ class SubscriptionsSession {
 	setListener(listener: (topic, message, messageId, subscription, version?, dup?: boolean) => any) {
 		this.listener = listener;
 	}
+<<<<<<< HEAD
 	disconnect(clientTerminated) {
+=======
+	stopKeepalive() {
+>>>>>>> eca300d66 (Settle the closing review: fail the outermost subscription body, guard the close observers, count forwarded NDJSON overflows, and keep a closing MQTT connection's grace)
 		if (this.keepaliveTimer) {
 			clearTimeout(this.keepaliveTimer);
 			// a packet after this starts a timer of its own, rather than reviving this one
 			this.keepaliveTimer = undefined;
 		}
+	}
+	disconnect(clientTerminated, drainOwnsWill = false) {
+		this.stopKeepalive();
 		const willId = this.willId;
 		this.willId = undefined;
 		if (willId) {
