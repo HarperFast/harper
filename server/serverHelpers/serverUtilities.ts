@@ -55,6 +55,7 @@ import {
 	announceRegisteredOperation,
 	forwardToMainThread,
 	getRemoteOperationFunction,
+	runOnApplicationWorker,
 	setLocalOperationDispatch,
 } from './registeredOperations.ts';
 import { runWithOperationAuthorizationBypass } from './operationAuthorizationState.ts';
@@ -746,7 +747,10 @@ function initializeOperationFunctionMap(): Map<OperationFunctionName, OperationF
 	opFuncMap.set(terms.OPERATIONS_ENUM.DESCRIBE_TABLE, new OperationFunctionObject(schemaDescribe.describeTable));
 	opFuncMap.set(terms.OPERATIONS_ENUM.DESCRIBE_ALL, new OperationFunctionObject(schemaDescribe.describeAll));
 	opFuncMap.set(terms.OPERATIONS_ENUM.DELETE, new OperationFunctionObject(delete_.deleteRecord));
-	opFuncMap.set(terms.OPERATIONS_ENUM.INVALIDATE, new OperationFunctionObject(invalidateRecords));
+	opFuncMap.set(
+		terms.OPERATIONS_ENUM.INVALIDATE,
+		new OperationFunctionObject(runOnApplicationWorker(terms.OPERATIONS_ENUM.INVALIDATE, invalidateRecords))
+	);
 	opFuncMap.set(terms.OPERATIONS_ENUM.ADD_USER, new OperationFunctionObject(user.addUser));
 	opFuncMap.set(terms.OPERATIONS_ENUM.ALTER_USER, new OperationFunctionObject(user.alterUser));
 	opFuncMap.set(terms.OPERATIONS_ENUM.DROP_USER, new OperationFunctionObject(user.dropUser));

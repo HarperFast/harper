@@ -207,8 +207,12 @@ requiredPermissions.set(
 	new permission(false, [READ_PERM], terms.OPERATIONS_ENUM.DESCRIBE_TABLE)
 );
 requiredPermissions.set(delete_.deleteRecord.name, new permission(false, [DELETE_PERM], terms.OPERATIONS_ENUM.DELETE));
-// a refresh writes the reloaded record, and `Resource.invalidate` dispatches as an update
-requiredPermissions.set(invalidateRecords.name, new permission(false, [UPDATE_PERM], terms.OPERATIONS_ENUM.INVALIDATE));
+// update: a refresh writes the reloaded record, and `Resource.invalidate` dispatches as an update; read: the
+// result reports which ids the cache holds
+requiredPermissions.set(
+	invalidateRecords.name,
+	new permission(false, [READ_PERM, UPDATE_PERM], terms.OPERATIONS_ENUM.INVALIDATE)
+);
 requiredPermissions.set(user.addUser.name, new permission(true, [], terms.OPERATIONS_ENUM.ADD_USER));
 requiredPermissions.set(user.alterUser.name, new permission(true, [], terms.OPERATIONS_ENUM.ALTER_USER));
 requiredPermissions.set(user.dropUser.name, new permission(true, [], terms.OPERATIONS_ENUM.DROP_USER));

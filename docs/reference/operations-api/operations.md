@@ -302,7 +302,7 @@ Each item of `ids` (or its alias `hash_values`) is a primary key value: a string
 
 <VersionBadge version="v5.5.0" />
 
-Invalidates cached records of a caching table (a table with a source, see [`sourcedFrom`](../resources/resource-api.md#sourcedfromresource-options)) by primary key, so they are reloaded from the source. It requires `update` permission on the table.
+Invalidates cached records of a caching table (a table with a source, see [`sourcedFrom`](../resources/resource-api.md#sourcedfromresource-options)) by primary key, so they are reloaded from the source. It requires `read` and `update` permission on the table.
 
 ```json
 {
@@ -313,7 +313,7 @@ Invalidates cached records of a caching table (a table with a source, see [`sour
 }
 ```
 
-Each cached record is invalidated as [`invalidate()`](../resources/resource-api.md#invalidatetarget-requesttarget--id-context) does: the next read of it waits for the source.
+Each cached record is invalidated as [`invalidate()`](../resources/resource-api.md#invalidatetarget-requesttarget--id-context) does: the next read of it waits for the source. In a cluster, the invalidation is replicated to the other nodes.
 
 To refresh records from the source while still answering reads with the cached copies, set `refresh` to `true`:
 
@@ -327,9 +327,9 @@ To refresh records from the source while still answering reads with the cached c
 }
 ```
 
-The operation then reloads each record from the source, as a read with `Cache-Control: no-cache` does, and responds once every reload has finished. Until a record's reload is stored, reads of it get the cached copy without waiting. A record whose reload from an earlier read is still in progress takes that reload's result. A record the source fails to load keeps its cached copy, is listed in `failed_hashes`, and the error is logged.
+The operation then reloads each record from the source and responds once every reloaded record is stored, so a read after the response gets it. Until then, reads of the record get the cached copy without waiting. A reload already in progress for a record, started by an earlier read, is waited out and the record is loaded again, since that reload may have read the source before the request. A record the source no longer has is removed from the cache. A record the source fails to load, including when the connection to it fails, keeps its cached copy and is listed in `failed_hashes`, and the error is logged. A refresh reloads the records on the node that runs the operation; other nodes of a cluster may keep their cached copies.
 
-`ids` (or its alias `hash_values`) takes primary key values, as for [`delete`](#delete). An id that the table holds no cached record for is listed in `skipped_hashes` and is not loaded. A table without a source is rejected with a `400`.
+`ids` (or its alias `hash_values`) takes primary key values, as for [`delete`](#delete). An id that the table holds no cached record for is listed in `skipped_hashes` and is not loaded. A table without a source is rejected with a `400`, and a server in read-only mode rejects the operation with a `405`.
 
 Response:
 
