@@ -707,7 +707,7 @@ describe('Test serverUtilities.js module ', () => {
 			});
 		});
 
-		it('sends a pull restore to the main thread, and keeps an upload on the thread that received it', async function () {
+		it('sends a pull restore to the main thread, and keeps an upload, or an upload with a source, where it arrived', async function () {
 			const worker = new Worker(join(__dirname, 'fixtures', 'pullRoutingWorker.cjs'), {
 				workerData: { mainThreadOperations: [] },
 			});
@@ -722,6 +722,12 @@ describe('Test serverUtilities.js module ', () => {
 				assert.strictEqual(result.sent[0].threadId, 0);
 				assert.strictEqual(result.sent[0].operation, 'restore_backup_archive');
 				assert.strictEqual(result.sent[0].source.type, 'url', 'the source crosses in the in-memory message');
+				assert.strictEqual(
+					result.both.statusCode,
+					400,
+					'a payload and a source together are refused where they arrive'
+				);
+				assert.match(result.both.message, /not both/);
 			} finally {
 				await worker.terminate();
 			}

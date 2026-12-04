@@ -12,7 +12,7 @@ const ignore = () => {};
 /**
  * Owns everything one archive acquisition opens. Created before the source is opened, so a stall before
  * headers, an `open()` rejection and a refusal mid-body are torn down the same way: `settle()` aborts,
- * destroys every tracked resource, and resolves once each has closed.
+ * destroys every tracked resource, and resolves once each has closed, or after a bounded wait.
  */
 export class AcquisitionScope implements HttpsGetScope {
 	readonly deadline: number;
@@ -22,6 +22,7 @@ export class AcquisitionScope implements HttpsGetScope {
 	#deadlineTimer: NodeJS.Timeout | undefined;
 	#idleTimer: NodeJS.Timeout | undefined;
 	#timersStopped = false;
+	#idlePaused = false;
 
 	constructor({ deadline, idleTimeoutMs }: { deadline: number; idleTimeoutMs: number }) {
 		this.deadline = deadline;
@@ -37,16 +38,21 @@ export class AcquisitionScope implements HttpsGetScope {
 		return this.#controller.signal;
 	}
 
-	/** Bytes arrived, or the consumer asked for more: the idle window starts again. */
 	touch(): void {
-		clearTimeout(this.#idleTimer);
 		if (this.#timersStopped || this.signal.aborted) return;
-		this.#idleTimer = setTimeout(() => this.fail(new HttpsGetError('IDLE_TIMEOUT')), this.idleTimeoutMs);
+		// called per chunk: re-arm one timer rather than allocate one
+		if (this.#idleTimer && !this.#idlePaused) this.#idleTimer.refresh();
+		else {
+			clearTimeout(this.#idleTimer);
+			this.#idleTimer = setTimeout(() => this.fail(new HttpsGetError('IDLE_TIMEOUT')), this.idleTimeoutMs);
+		}
+		this.#idlePaused = false;
 	}
 
 	/** The consumer is not reading, so a quiet source is not idle. */
 	pauseIdle(): void {
 		clearTimeout(this.#idleTimer);
+		this.#idlePaused = true;
 	}
 
 	/** The source has delivered everything; nothing it does now can fail the restore. */
@@ -66,6 +72,8 @@ export class AcquisitionScope implements HttpsGetScope {
 		if (this.#open.has(resource)) return;
 		// a late socket error after teardown is absorbed here, never uncaught
 		(resource as any).on?.('error', ignore);
+		// it will not emit `close` again, and waiting on it would hold settle() for the fallback
+		if ((resource as any).closed === true) return;
 		this.#open.set(
 			resource,
 			new Promise<void>((resolve) =>

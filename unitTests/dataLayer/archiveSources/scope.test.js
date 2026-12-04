@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('node:assert');
-const { EventEmitter } = require('node:events');
+const { EventEmitter, once } = require('node:events');
 const { PassThrough } = require('node:stream');
 const { AcquisitionScope } = require('#src/dataLayer/archiveSources/scope');
 
@@ -26,7 +26,7 @@ describe('AcquisitionScope', function () {
 		scope.track(early);
 		scope.track(late);
 		early.destroy();
-		await new Promise((resolve) => early.once('close', resolve));
+		await once(early, 'close', { signal: AbortSignal.timeout(5000) });
 		await scope.settle();
 		assert.strictEqual(late.destroyed, 1);
 		assert.ok(scope.signal.aborted);
@@ -39,6 +39,17 @@ describe('AcquisitionScope', function () {
 		scope.track(late);
 		assert.strictEqual(late.destroyed, 1);
 		late.emit('error', new Error('late socket error'));
+	});
+
+	it('settles at once over a resource that had already closed when it was tracked', async function () {
+		const scope = new AcquisitionScope({ deadline: Date.now() + 10000, idleTimeoutMs: 10000 });
+		const closed = new PassThrough();
+		closed.destroy();
+		await once(closed, 'close', { signal: AbortSignal.timeout(5000) });
+		scope.track(closed);
+		const started = Date.now();
+		await scope.settle();
+		assert.ok(Date.now() - started < 1000);
 	});
 
 	it('does not wait forever on a resource that never closes', async function () {

@@ -344,7 +344,7 @@ An Azure blob URL, `https://<account>.blob.core.windows.net/<container>/<blob>`,
 
 ##### What is kept, and what is not
 
-The source's credentials (a URL's path and query, a key, a session token, a SAS) are never written to the job record, the extracted archive's record, the restore's receipt, the job's result or message, the log, or the CLI's output. Harper records a source only as its description: a URL's origin and a short hash of the whole URL (`https://store.example.com (url 1a2b3c4d)`), `s3://<bucket>/<key>`, or `azure://<account>/<container>/<blob>`. A failed fetch reports that description and an HTTP status or a fixed code, never the store's own message, which can repeat a signed URL.
+The source's credentials (a URL's path and query, a key, a session token, a SAS) are never written to the job record, the extracted archive's record, the restore's receipt, the job's result or message, the log, or the CLI's output. Harper records a source only as its description: a URL's origin and a short hash of the whole URL (`https://store.example.com (url 1a2b3c4d)`), `s3://<bucket>/<key>`, or `azure://<account>/<container>/<blob>`. A failed fetch reports that description and an HTTP status or a fixed code, never the store's own message, which can repeat a signed URL. What the archive contains, its manifest and entry names, is reported as an uploaded archive's is, so a store that writes a credential into the archive it serves can have it reported.
 
 So the credentials reach the job's first thread only, and a job whose thread is lost cannot be run again: it ends in `ERROR`, and the restore must be sent again. The fetch is made once, with no retry, for the same reason.
 

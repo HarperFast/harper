@@ -17,8 +17,8 @@ import type { TransientCredential } from './archiveSources/types.ts';
 import { archiveTarget, assertTargetAdmitsArchive, readArchiveRestoreOptions, stageArchive } from './restoreArchive.ts';
 import { requireSuperUser } from './rocksdbBackup.ts';
 
-/** The workerData key the main thread hands a pull job's first worker its source under. */
-export const ARCHIVE_CREDENTIAL_WORKER_DATA = 'archiveCredential';
+// server/jobs/jobRunner.ts registers it under the same name
+const ARCHIVE_CREDENTIAL_WORKER_DATA = 'archiveCredential';
 
 // what a pull job's row may hold besides `archive_source`; anything else the client sent is not copied
 const DURABLE_FIELDS = [
@@ -63,7 +63,6 @@ function spawnCredential(): TransientCredential | undefined {
 	return isMainThread ? undefined : workerData?.[ARCHIVE_CREDENTIAL_WORKER_DATA];
 }
 
-/** Whether a persisted `archive_source` names a registered source; the job checks the rest against its credential. */
 export function assertArchiveSourceQueued(archiveSource: unknown): void {
 	adapterFor(archiveSource, 'archive_source');
 }

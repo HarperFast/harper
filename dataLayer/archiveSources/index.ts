@@ -14,11 +14,10 @@ const ADAPTERS = new Map<string, ArchiveSourceAdapter<any>>(
 	[azureSource, s3Source, urlSource].map((adapter) => [adapter.type, adapter])
 );
 
-export function archiveSourceTypes(): string[] {
+function archiveSourceTypes(): string[] {
 	return [...ADAPTERS.keys()];
 }
 
-/** The adapter a `source` (or a persisted `archive_source`) names by its `type`. */
 export function adapterFor(source: unknown, field = 'source'): ArchiveSourceAdapter<any> {
 	const object = requireObject(source, field);
 	const adapter = typeof object.type === 'string' ? ADAPTERS.get(object.type) : undefined;
@@ -32,7 +31,6 @@ export function adapterFor(source: unknown, field = 'source'): ArchiveSourceAdap
 	return adapter;
 }
 
-/** The `source` object a CLI `source=<uri>` stands for, or undefined when no adapter takes the URI. */
 export function sourceFromCli(
 	uri: string,
 	args: Record<string, unknown>,

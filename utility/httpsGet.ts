@@ -14,7 +14,7 @@ import type { Readable } from 'node:stream';
 
 const MAX_REDIRECTS = 5;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
-export const MAX_ERROR_BODY_BYTES = 64 * 1024;
+const MAX_ERROR_BODY_BYTES = 64 * 1024;
 
 /**
  * Test-only: `{ ca, hosts: { name: 'address' | 'address:port' }, allow: ['address:port'] }`, installed by a
@@ -364,7 +364,6 @@ export async function readBoundedBody(body: Readable, limit = MAX_ERROR_BODY_BYT
 	return Buffer.concat(chunks);
 }
 
-/** The declared length of a response body, if it is a plain decimal number. */
 export function declaredLength(headers: IncomingHttpHeaders): number | undefined {
 	const header = headers['content-length'];
 	return typeof header === 'string' && /^\d+$/.test(header) ? Number(header) : undefined;

@@ -16,7 +16,6 @@ function configuredDuration(
 	return Number.isFinite(ms) && ms >= min && ms <= max ? ms : parseDurationMs(fallback);
 }
 
-/** `storage.restorePull`, which the config validator has already bounded. */
 export function pullPolicy(): { allowPrivateNetworks: boolean; timeoutMs: number; idleTimeoutMs: number } {
 	return {
 		allowPrivateNetworks: env.get(CONFIG_PARAMS.STORAGE_RESTOREPULL_ALLOWPRIVATENETWORKS) === true,
@@ -36,6 +35,7 @@ const REQUEST_CODES = new Set([
 	'ENOTFOUND',
 ]);
 const SCRUBBED = Symbol('scrubbed source error');
+const ignore = () => {};
 
 /**
  * What a failed acquisition may say: the source's description and an HTTP status or a fixed transport
@@ -67,7 +67,6 @@ export function sourceFailure(description: string, error: any): Error {
 	return failure;
 }
 
-/** For a response that is not the archive: its status, after reading at most 64 KiB of its body. */
 export async function refuseStatus(statusCode: number, body: Readable): Promise<never> {
 	await readBoundedBody(body);
 	throw new HttpsGetError(undefined, statusCode);
@@ -129,5 +128,10 @@ export async function openArchiveFeed<Spec>(
 	};
 	if (scope.signal.aborted) onAbort();
 	else scope.signal.addEventListener('abort', onAbort, { once: true });
+	// it may have failed while the adapter's promise settled, before these listeners existed
+	if (source.errored) fail(source.errored);
+	else if (source.closed && !source.readableEnded) fail(new HttpsGetError('ERR_STREAM_PREMATURE_CLOSE'));
+	// a failure before extraction attaches would otherwise be uncaught; extraction still reads it from `errored`
+	feed.on('error', ignore);
 	return { stream: feed, contentLength: opened.contentLength };
 }

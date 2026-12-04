@@ -945,18 +945,18 @@ export const STUDIO_CONFIG_PARAMS = {
 	LANDING: 'studio_landing',
 } as const;
 
+// storage.restorePull's durations, in ms; the config validator holds a configured value to these bounds
+export const RESTORE_PULL_TIMEOUTS = {
+	timeout: { default: '6h', min: 1000, max: 7 * 24 * 3600_000 },
+	idleTimeout: { default: '60s', min: 1000, max: 3600_000 },
+} as const;
+
 /**
  * This constant maps user-provided configuration parameters (from CLI, environment variables, etc.) to the
  * case-sensitive configuration parameters. New parameters added to the CONFIG_PARAMS constant above are
  * dynamically included in this mapping via the subsequent for loop, eliminating the need for manual updates.
  * Additionally, this constant serves to map old configuration parameters to their updated counterparts.
  */
-/** `storage.restorePull`'s durations: the defaults, and the bounds the config validator holds them to, in ms. */
-export const RESTORE_PULL_TIMEOUTS = {
-	timeout: { default: '6h', min: 1000, max: 7 * 24 * 3600_000 },
-	idleTimeout: { default: '60s', min: 1000, max: 3600_000 },
-} as const;
-
 export const CONFIG_PARAM_MAP = {
 	settings_path: BOOT_PROP_PARAMS.SETTINGS_PATH_KEY,
 	hdb_root_key: CONFIG_PARAMS.ROOTPATH,

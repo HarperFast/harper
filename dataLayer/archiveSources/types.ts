@@ -11,10 +11,7 @@ export interface OpenedArchive {
 	contentLength?: number;
 }
 
-/**
- * One kind of place a `get_backup` archive can be pulled from. Registering one takes its file, a line in
- * `index.ts`, and a pass of the shared contract suite (`unitTests/dataLayer/archiveSources/`).
- */
+/** One kind of place a `get_backup` archive can be pulled from. */
 export interface ArchiveSourceAdapter<Spec> {
 	readonly type: string;
 	/** Refuses a malformed `source` with a ClientError that quotes none of its values. */

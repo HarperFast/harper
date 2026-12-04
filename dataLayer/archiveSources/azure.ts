@@ -14,7 +14,7 @@ interface AzureSpec {
 	accountKey?: string;
 }
 
-export const AZURE_STORAGE_VERSION = '2023-11-03';
+const AZURE_STORAGE_VERSION = '2023-11-03';
 const DEFAULT_ENDPOINT_SUFFIX = 'core.windows.net';
 const ACCOUNT = /^[a-z0-9]{3,24}$/;
 const CONTAINER = /^(?:\$root|[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){2,62})$/;
@@ -22,9 +22,9 @@ const ENDPOINT_SUFFIX = /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i;
 const SAS = /^[^\s#?][^\s#]*$/;
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
 
-/** The request target: each segment of the blob name percent-encoded, `/` kept as the separator. */
+// encoded as @azure/storage-blob sends it (`$root` as `%24root`), so the signed path is the sent one
 export function blobPath(container: string, blob: string): string {
-	return `/${container}/${blob.split('/').map(encodeURIComponent).join('/')}`;
+	return `/${encodeURIComponent(container)}/${blob.split('/').map(encodeURIComponent).join('/')}`;
 }
 
 /**
@@ -141,7 +141,14 @@ export const azureSource: ArchiveSourceAdapter<AzureSpec> = {
 		const https = /^https:\/\/([a-z0-9]+)\.blob\.([^/?#]+)\/([^/?#]+)\/([^?#]+)$/i.exec(uri);
 		// a blob URL with a SAS in its query is a url source; with the credential in the environment, an azure one
 		if (!custom && !(https && (env.HARPER_SOURCE_ACCOUNT_KEY || env.HARPER_SOURCE_SAS))) return undefined;
-		const [account, container, blob] = custom ? custom.slice(1) : [https![1], https![3], decodeURIComponent(https![4])];
+		let account: string, container: string, blob: string;
+		try {
+			[account, container, blob] = custom
+				? custom.slice(1)
+				: [https![1], decodeURIComponent(https![3]), decodeURIComponent(https![4])];
+		} catch {
+			throw new ClientError(`source= is not a well-formed Azure blob URL`);
+		}
 		const source: Record<string, unknown> = { type: 'azure', account, container, blob };
 		if (https && https[2].toLowerCase() !== DEFAULT_ENDPOINT_SUFFIX) source.endpoint_suffix = https[2];
 		// both set reaches the server as both, which it refuses rather than picking one

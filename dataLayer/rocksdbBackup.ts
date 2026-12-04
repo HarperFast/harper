@@ -691,7 +691,6 @@ export async function validateRestoreBackup(request: any) {
 	}
 }
 
-/** An archive staged at the request (`staging_id`) or pulled by the job (`archive_source`); never both. */
 function isArchiveRestore(request: any): boolean {
 	if (request.staging_id !== undefined && request.archive_source !== undefined) {
 		throw new ClientError(`A restore names either 'staging_id' or 'archive_source', not both`);

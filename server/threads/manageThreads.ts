@@ -65,6 +65,11 @@ function getImportModules() {
 		);
 	return importModules;
 }
+/** Test seam: the preloads are resolved once per process, at the first spawn, which any earlier suite may make. */
+function resetPreloadModules() {
+	importModules = undefined;
+	requireModules = undefined;
+}
 let requireModules;
 function getRequireModules() {
 	if (requireModules === undefined)
@@ -277,6 +282,7 @@ export {
 	failedClosedInMemory,
 	setCanaryVerdictTimeout,
 	setRootComponentsReload,
+	resetPreloadModules,
 	processIncarnation,
 	whenThreadsStarted,
 	threadsHaveStarted,

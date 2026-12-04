@@ -674,8 +674,13 @@ async function restoreBackupRequest(json: OperationRequestBody): Promise<JobResu
 	return executeJob(json);
 }
 
+// with a payload too it is refused where it is, since an upload stream cannot be forwarded
 function isArchivePull(json: OperationRequestBody): boolean {
-	return json.operation === terms.OPERATIONS_ENUM.RESTORE_BACKUP_ARCHIVE && (json as any).source !== undefined;
+	return (
+		json.operation === terms.OPERATIONS_ENUM.RESTORE_BACKUP_ARCHIVE &&
+		(json as any).source !== undefined &&
+		(json as any).payload === undefined
+	);
 }
 
 /**
@@ -686,6 +691,9 @@ async function restoreBackupArchiveRequest(json: OperationRequestBody): Promise<
 	if ((json as any).staging_id !== undefined) throw new ClientError(`'staging_id' is set by the server`);
 	if ((json as any).archive_source !== undefined) {
 		throw new ClientError(`'archive_source' is set by the server; name where to pull the archive from as 'source'`);
+	}
+	if ((json as any).source !== undefined && (json as any).payload !== undefined) {
+		throw new ClientError(`Send the archive either as 'payload' (an upload) or as 'source' (a pull), not both`);
 	}
 	if (isArchivePull(json)) {
 		if (!isMainThread)

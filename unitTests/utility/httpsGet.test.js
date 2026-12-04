@@ -137,12 +137,12 @@ describe('httpsGet', function () {
 		});
 
 		afterEach(function () {
-			restoreTransport();
+			restoreTransport?.();
 		});
 
 		after(async function () {
-			await double.close();
-			await other.close();
+			await double?.close();
+			await other?.close();
 		});
 
 		it('reads the body from the admitted address, sending the path as written and no client certificate', async function () {

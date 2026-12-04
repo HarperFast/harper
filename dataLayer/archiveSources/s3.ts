@@ -56,7 +56,7 @@ function queryString(query: Record<string, string | string[] | null> | undefined
  * `httpsGet` byte for byte as signed — the path as the SDK escaped it, never re-parsed, since S3 forbids
  * normalizing it — and follows no redirect, since its headers carry the credential.
  */
-export function s3RequestHandler(scope: AcquisitionScope, allowPrivateNetworks: boolean) {
+function s3RequestHandler(scope: AcquisitionScope, allowPrivateNetworks: boolean) {
 	return {
 		async handle(request: any) {
 			if (request.protocol !== 'https:') throw new HttpsGetError('NOT_HTTPS');

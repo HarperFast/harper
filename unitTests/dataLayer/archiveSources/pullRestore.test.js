@@ -4,10 +4,12 @@ const testUtils = require('../../testUtils');
 testUtils.preTestPrep();
 
 const assert = require('node:assert');
+const { once } = require('node:events');
 const { createHash, randomBytes } = require('node:crypto');
 const { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } = require('node:fs');
 const { dirname, join } = require('node:path');
-const { PassThrough } = require('node:stream');
+const { PassThrough, Writable } = require('node:stream');
+const { pipeline } = require('node:stream/promises');
 const { CONFIG_PARAMS, SYSTEM_TABLE_NAMES } = require('#src/utility/hdbTerms');
 const { closeDatabase, getDatabases, resetDatabases, resolveDatabasePath, table } = require('#src/resources/databases');
 const { createBlob, getBlobPathsForDatabaseName } = require('#src/resources/blob');
@@ -78,7 +80,7 @@ describeUnlessLmdb('restore_backup_archive pulling from a source', function () {
 	});
 
 	afterEach(function () {
-		restoreTransport();
+		restoreTransport?.();
 		env.setProperty(CONFIG_PARAMS.STORAGE_RESTOREPULL_TIMEOUT, undefined);
 		env.setProperty(CONFIG_PARAMS.STORAGE_RESTOREPULL_IDLETIMEOUT, undefined);
 		assert.strictEqual(existsSync(extractionLockPath()), false, 'every extraction released its lock');
@@ -86,8 +88,8 @@ describeUnlessLmdb('restore_backup_archive pulling from a source', function () {
 
 	after(async function () {
 		setAnalyticsEnabled(true);
-		await double.close();
-		await elsewhere.close();
+		await double?.close();
+		await elsewhere?.close();
 		const jobTable = getDatabases().system[SYSTEM_TABLE_NAMES.JOB_TABLE_NAME];
 		for (const id of jobIds) await jobTable.delete(id).catch(() => {});
 		for (const name of databases) {
@@ -322,7 +324,7 @@ describeUnlessLmdb('restore_backup_archive pulling from a source', function () {
 				route = (req, res) => {
 					res.writeHead(200, { 'content-length': String(2 ** 52) });
 					res.write(Buffer.alloc(1024));
-					closed = new Promise((resolve) => res.once('close', resolve));
+					closed = once(res, 'close', { signal: AbortSignal.timeout(10000) });
 				};
 				await refusedPull(fixture.name, sources[type](), (error) => assert.strictEqual(error.statusCode, 507));
 				await closed;
@@ -386,6 +388,7 @@ describeUnlessLmdb('restore_backup_archive pulling from a source', function () {
 			}
 			assert.strictEqual(blobPath('backups', 'dir/a b+c#d.tar.gz'), vectors[1][0]);
 			assert.strictEqual(blobPath('backups', 'ü€📦.tar.gz'), vectors[2][0]);
+			assert.strictEqual(blobPath('$root', 'x.tar'), vectors[3][0]);
 		});
 
 		it('takes exactly one of a SAS and an account key', async function () {
@@ -466,6 +469,39 @@ describeUnlessLmdb('restore_backup_archive pulling from a source', function () {
 			await scope.settle();
 		});
 
+		it('fails a source that failed before extraction read it, at once and without an uncaught error', async function () {
+			const reset = () => Object.assign(new Error('socket hang up at https://h/SECRET'), { code: 'ECONNRESET' });
+			const failedEarly = async () => {
+				const source = new PassThrough();
+				source.on('error', () => {});
+				source.destroy(reset());
+				return { stream: source };
+			};
+			let late;
+			const failedLate = async () => {
+				late = new PassThrough();
+				return { stream: late };
+			};
+			for (const [open, afterOpen] of [
+				[failedEarly, () => {}],
+				[failedLate, () => late.destroy(reset())],
+			]) {
+				const scope = new AcquisitionScope({ deadline: Date.now() + 60000, idleTimeoutMs: 60000 });
+				const { stream } = await openArchiveFeed({ type: 'test', describe: () => 'test source', open }, {}, scope);
+				afterOpen();
+				await new Promise((resolve) => setImmediate(resolve));
+				const started = Date.now();
+				await assert.rejects(
+					pipeline(stream, new Writable({ write: (chunk, encoding, callback) => callback() })),
+					(error) => error.message === 'Fetching the archive from test source failed: ECONNRESET'
+				);
+				assert.ok(Date.now() - started < 5000);
+				const settling = Date.now();
+				await scope.settle();
+				assert.ok(Date.now() - settling < 4000, 'a closed source does not hold settle() for its fallback');
+			}
+		});
+
 		it('reports a missing AWS SDK as the 501 it is, and scrubs any other SDK error', function () {
 			const missing = new MissingAwsSdkError('npm install @aws-sdk/client-s3');
 			assert.strictEqual(sourceFailure('s3://b/k', missing), missing);
@@ -500,6 +536,16 @@ describeUnlessLmdb('restore_backup_archive pulling from a source', function () {
 			// both reach the server, which refuses the pair rather than picking one
 			const both = sourceFromCli(blobUrl, {}, { HARPER_SOURCE_SAS: 'sv=1&sig=2', HARPER_SOURCE_ACCOUNT_KEY: 'a2V5' });
 			assert.ok(both.sas && both.credentials);
+			assert.strictEqual(
+				sourceFromCli('https://acct.blob.core.windows.net/%24root/x.tar', {}, { HARPER_SOURCE_ACCOUNT_KEY: 'a2V5' })
+					.container,
+				'$root'
+			);
+			assert.throws(
+				() =>
+					sourceFromCli('https://acct.blob.core.windows.net/c/%E0%A4%A.tar', {}, { HARPER_SOURCE_ACCOUNT_KEY: 'a2V5' }),
+				{ statusCode: 400 }
+			);
 			assert.deepStrictEqual(sourceFromCli('azure://acct/backups/dir/x.tar.gz', {}, {}), {
 				type: 'azure',
 				account: 'acct',
@@ -565,6 +611,16 @@ describeUnlessLmdb('restore_backup_archive pulling from a source', function () {
 				restoreBackupFromSource({ ...SU, database: 'x', source: { ...sources.s3(), secret: S3_SECRET } }, queue),
 				(error) => /'source\.secret' is not a field/.test(error.message) && !error.message.includes(S3_SECRET)
 			);
+			const { credentials } = sources.s3();
+			for (const stray of [{ type: S3_SECRET }, { [S3_SECRET]: 'x' }]) {
+				await assert.rejects(
+					restoreBackupFromSource(
+						{ ...SU, database: 'x', source: { ...sources.s3(), credentials: { ...credentials, ...stray } } },
+						queue
+					),
+					(error) => error.statusCode === 400 && !error.message.includes(S3_SECRET)
+				);
+			}
 			await assert.rejects(
 				restoreBackupFromSource(
 					{

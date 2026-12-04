@@ -16,7 +16,7 @@ import { parentPort, isMainThread } from 'node:worker_threads';
 import { onMessageByType } from '../threads/manageThreads.ts';
 import { join } from 'node:path';
 
-// restorePull.ts's ARCHIVE_CREDENTIAL_WORKER_DATA, not imported: this module loads at startup and that one only on a pull
+// dataLayer/restorePull.ts reads it under the same name; not imported, since that module loads only on a pull
 const ARCHIVE_CREDENTIAL_WORKER_DATA = 'archiveCredential';
 import { RUNTIME_SRC_ROOT, RUNTIME_FILE_EXT } from '../../utility/packageUtils.js';
 

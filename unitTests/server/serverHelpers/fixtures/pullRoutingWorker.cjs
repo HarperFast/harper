@@ -28,4 +28,13 @@ const upload = { operation: 'restore_backup_archive', database: 'x', payload: Re
 const pullFunction = chooseOperation(pull);
 const uploadFunction = chooseOperation(upload);
 pullFunction(pull).catch(() => {});
-parentPort.postMessage({ sent, sameFunction: pullFunction === uploadFunction, uploadName: uploadFunction.name });
+const both = { ...pull, payload: Readable.from([]) };
+chooseOperation(both)(both).then(
+	() => parentPort.postMessage({ sent, sameFunction: pullFunction === uploadFunction, both: 'accepted' }),
+	(error) =>
+		parentPort.postMessage({
+			sent,
+			sameFunction: pullFunction === uploadFunction,
+			both: { statusCode: error.statusCode, message: error.message },
+		})
+);

@@ -403,7 +403,7 @@ describe('restore_backup file= from the CLI', () => {
 		});
 
 		afterEach(() => {
-			for (const [name, value] of Object.entries(savedEnv)) {
+			for (const [name, value] of Object.entries(savedEnv ?? {})) {
 				if (value === undefined) delete process.env[name];
 				else process.env[name] = value;
 			}

@@ -1,12 +1,16 @@
 import { ClientError } from '../../utility/errors/hdbError.ts';
 
-/** Refuses a field this source does not take, naming the field but never echoing its value. */
+// a field's name is echoed only when it looks like one: a pasted key or token can arrive as a name too
+const FIELD_NAME = /^[a-z][a-z0-9_]{0,31}$/;
+
+/** Refuses a field `path` does not take, never echoing a value. */
 export function assertOnlyFields(raw: Record<string, unknown>, fields: readonly string[], path = 'source'): void {
 	for (const field of Object.keys(raw)) {
 		if (!fields.includes(field)) {
-			throw new ClientError(
-				`'${path}.${field}' is not a field of a '${raw.type ?? path}' source; it takes ${fields.map((name) => `'${name}'`).join(', ')}`
-			);
+			const named = FIELD_NAME.test(field)
+				? `'${path}.${field}' is not a field`
+				: `'${path}' has a field it does not take`;
+			throw new ClientError(`${named}; it takes ${fields.map((name) => `'${name}'`).join(', ')}`);
 		}
 	}
 }
