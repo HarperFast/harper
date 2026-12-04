@@ -112,8 +112,7 @@ suite('MQTT refusal and delivery-health analytics', { skip: skipSuite }, (ctx: C
 		await rm(certsPath, { recursive: true, force: true, maxRetries: 3 });
 	});
 
-	/** Every metric entry the workers reported at or after `since` (ms since epoch). */
-	async function reportedSince(since: number): Promise<any[]> {
+	async function rowsSince(since: number): Promise<any[]> {
 		const response = await client
 			.req()
 			.send({
@@ -123,7 +122,11 @@ suite('MQTT refusal and delivery-health analytics', { skip: skipSuite }, (ctx: C
 				conditions: [{ search_attribute: 'id', search_type: 'between', search_value: [since, Date.now() + 60_000] }],
 			})
 			.expect(200);
-		return response.body.flatMap((row: any) => row.metrics ?? []);
+		return response.body;
+	}
+	/** Every metric entry the workers reported at or after `since` (ms since epoch). */
+	async function reportedSince(since: number): Promise<any[]> {
+		return (await rowsSince(since)).flatMap((row: any) => row.metrics ?? []);
 	}
 	async function counted(since: number, metric: string, path?: string, method?: string): Promise<number> {
 		let total = 0;
@@ -131,10 +134,14 @@ suite('MQTT refusal and delivery-health analytics', { skip: skipSuite }, (ctx: C
 			if (entry.metric === metric && entry.path === path && entry.method === method) total += entry.count;
 		return total;
 	}
-	/** Waits for the count to reach `expected`, then for the next reports, so a late duplicate would be seen. */
+	/** Waits for the count to reach `expected`, then for a report a full period later, so a late duplicate would be seen. */
 	async function assertCount(since: number, expected: number, metric: string, path?: string, method?: string) {
 		await waitFor(async () => (await counted(since, metric, path, method)) >= expected);
-		await sleep(2_500);
+		const reachedAt = Date.now();
+		ok(
+			await waitFor(async () => (await rowsSince(reachedAt + 1_100)).length > 0),
+			'no analytics report after the count was reached'
+		);
 		strictEqual(await counted(since, metric, path, method), expected, `${metric} ${path ?? ''} ${method ?? ''}`);
 	}
 

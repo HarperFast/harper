@@ -228,7 +228,9 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 						const deferred = getDeferredCredentialRejection(request);
 						const inPlace = getAuthenticationRejectedInPlace(request);
 						const rejection = deferred ?? inPlace;
-						refuseConnection(connection, webSocketRefusalReason(deferred, inPlace?.cause));
+						// a peer that left while authentication was pending was not refused
+						if (liveConnections.has(connection))
+							refuseConnection(connection, webSocketRefusalReason(deferred, inPlace?.cause));
 						closeAndStopReading(
 							ws,
 							WEBSOCKET_UNAUTHORIZED_CLOSE_CODE,
@@ -348,6 +350,11 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 		if (draining) mqttListeners.at(-1)?.[STOP_ACCEPTING]?.();
 	}
 }
+/** MQTT v5 reason codes for a client breaking the protocol: malformed, protocol error, receive maximum, topic alias, size. */
+const CLIENT_VIOLATION_CODES = new Set([0x81, 0x82, 0x93, 0x94, 0x95]);
+function closeCauseFor(error: any): MqttReason {
+	return CLIENT_VIOLATION_CODES.has(error?.mqttReasonCode) ? MQTT_REASON.PROTOCOL_ERROR : MQTT_REASON.SERVER_ERROR;
+}
 function webSocketRefusalReason(deferred: unknown, inPlaceCause: string | undefined): MqttReason {
 	if (deferred || inPlaceCause === 'credentials') return MQTT_REASON.BAD_CREDENTIALS;
 	if (inPlaceCause === 'certificate') return MQTT_REASON.CERTIFICATE_UNVERIFIED;
@@ -428,7 +435,8 @@ function refuseConnection(connection: MqttConnection, reason: MqttReason) {
 	recordRefusal(reason, 'connect');
 }
 function recordConnectionEnd(connection: MqttConnection, cause: MqttReason) {
-	if (connection.session === undefined || connection.disconnectRecorded) return;
+	// main sets `session` on any CONNECT that completes, so a connection refused meanwhile (WebSocket auth) is excluded here
+	if (connection.session === undefined || connection.refused || connection.disconnectRecorded) return;
 	connection.disconnectRecorded = true;
 	recordDisconnect(cause);
 }
@@ -753,12 +761,7 @@ function reportConnections(metrics) {
 			connections: numberOfConnections,
 			byThread: true,
 		});
-	try {
-		reportDeliveryHealth(metrics, liveConnections);
-	} catch (error) {
-		// a resource's subscription can throw from its queue; the thread's other rows still go out
-		mqttLog.warn?.('Could not report MQTT delivery health', error);
-	}
+	reportDeliveryHealth(metrics, liveConnections);
 }
 function onSocket(socket, send, request, user, mqttSettings, userProvenance?: UserProvenance) {
 	if (!addingMetrics) {
@@ -799,7 +802,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	liveConnections.add(connection);
 	let session: DurableSubscriptionsSession;
 	function closeConnection(error?: Error) {
-		if (error) markClose(socket, MQTT_REASON.SERVER_ERROR);
+		if (error) markClose(socket, closeCauseFor(error));
 		try {
 			if (mqttOptions.protocolVersion >= 5) {
 				const packet: any = {
@@ -1267,9 +1270,10 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 								: mqttOptions.protocolVersion < 5
 									? 0x80 // only error code in v3.1.1
 									: 0x8f; // invalid topic indicated
-							if (!grantedSubscription && !session.terminated) recordRefusal(MQTT_REASON.TOPIC_INVALID, 'subscribe');
+							const ended = session.terminated || disconnected;
+							if (!grantedSubscription && !ended) recordRefusal(MQTT_REASON.TOPIC_INVALID, 'subscribe');
 						} catch (error) {
-							if (!session.terminated) recordRefusal(refusalReasonFor(error), 'subscribe');
+							if (!(session.terminated || disconnected)) recordRefusal(refusalReasonFor(error), 'subscribe');
 							emitMqttEvent(mqttSettings, 'error', error, socket, subscription, session);
 							if (error.statusCode) {
 								if (error.statusCode === 500) mqttLog.warn?.(error);

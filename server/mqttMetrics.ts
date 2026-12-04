@@ -154,12 +154,19 @@ export function reportDeliveryHealth(metrics: any[], connections: Iterable<Repor
 	};
 	let connected = 0;
 	let waitingOnDrain = 0;
+	let failure;
 	for (const { socket, session } of connections) {
 		if ((socket?._socket ?? socket)?.writableNeedDrain) waitingOnDrain++;
 		if (session === undefined) continue;
 		connected++;
-		session.addBacklogTo(totals);
+		try {
+			session.addBacklogTo(totals);
+		} catch (error) {
+			// a resource's subscription can throw from its queue; it only drops that session from the gauges
+			failure = error;
+		}
 	}
+	if (failure) mqttLog.debug?.('Could not read the backlog of an MQTT session', failure);
 	if (connected === 0 && waitingOnDrain === 0) return;
 	metrics.push({ metric: 'mqtt-subscriptions', subscriptions: totals.subscriptions, byThread: true });
 	metrics.push({

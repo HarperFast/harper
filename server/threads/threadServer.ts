@@ -942,7 +942,7 @@ function onSocket(listener?: any, options?: any) {
 		created.push(secureSocketServer);
 		const { onTlsClientError } = options;
 		if (onTlsClientError) {
-			// a throw here would escape the TLS server's emitter and end the worker
+			// a throw here would escape into the TLS server's handshake handling
 			secureSocketServer.on('tlsClientError', (error, tlsSocket) => {
 				try {
 					const result: any = onTlsClientError(error, tlsSocket);
