@@ -44,6 +44,7 @@ const MESSAGES = Number(process.env.SUBSCRIPTION_THROUGHPUT_MESSAGES ?? 10_000);
 const BATCH = Number(process.env.SUBSCRIPTION_THROUGHPUT_BATCH ?? 20);
 const WINDOW = Number(process.env.SUBSCRIPTION_THROUGHPUT_WINDOW ?? 1000);
 const ROUNDS = Number(process.env.SUBSCRIPTION_THROUGHPUT_ROUNDS ?? 7);
+const ROUND_TIMEOUT_MS = Number(process.env.SUBSCRIPTION_THROUGHPUT_ROUND_TIMEOUT_MS ?? 120_000);
 const TRANSPORTS = (process.env.SUBSCRIPTION_THROUGHPUT_TRANSPORTS ?? 'ws,mqtt').split(',');
 const user = { username: 'subscription-throughput', role: { permission: { super_user: true } } };
 const PUBLISH = 3;
@@ -51,7 +52,7 @@ const SUBACK = 9;
 const turn = () => new Promise((resolve) => setImmediate(resolve));
 const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
-/** Calls `onFrame(firstByte)` for each length-prefixed frame in a byte stream; `sizeOf` reads a frame's size, or 0. */
+/** `sizeOf(buffer, offset)` returns a frame's whole size, or 0 while its length prefix is incomplete. */
 function frameCounter(sizeOf, onFrame) {
 	let pending = null;
 	return (data) => {
@@ -262,12 +263,22 @@ describe('Subscription delivery throughput', function () {
 						await settled();
 						const cpuStart = process.threadCpuUsage();
 						const start = performance.now();
+						// a lost delivery or a closed connection fails the round instead of waiting on it for good
+						const deadline = start + ROUND_TIMEOUT_MS;
+						const waitWhile = async (behind) => {
+							while (behind()) {
+								assert.ok(!clients.some((client) => client.closed), 'a subscriber was disconnected');
+								assert.ok(performance.now() < deadline, `a subscriber has only ${slowest()} of ${published} messages`);
+								await turn();
+							}
+						};
 						while (published < MESSAGES) {
-							await publish(BATCH);
-							published += BATCH;
-							while (published - slowest() > WINDOW) await turn();
+							const count = Math.min(BATCH, MESSAGES - published);
+							await publish(count);
+							published += count;
+							await waitWhile(() => published - slowest() > WINDOW);
 						}
-						while (slowest() < MESSAGES) await turn();
+						await waitWhile(() => slowest() < MESSAGES);
 						const seconds = (performance.now() - start) / 1000;
 						const cpu = process.threadCpuUsage(cpuStart);
 						const counts = clients.map((client) => (client.closed ? 'closed' : client.received));

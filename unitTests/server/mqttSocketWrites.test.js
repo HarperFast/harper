@@ -223,7 +223,7 @@ describe('MQTT TCP socket writes', function () {
 		mqttSettings.events.on('disconnected', onDisconnected);
 		try {
 			const dead = await open('dead-peer', 1);
-			// it takes nothing more and never closes its side, so the server's end is never answered
+			// a dead peer: it reads nothing more, so it never answers the server's end with its own
 			dead.socket.pause();
 			const successor = await open('dead-peer', 0);
 			await waitFor(() => dead.server.writableFinished);
