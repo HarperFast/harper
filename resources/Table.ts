@@ -6367,7 +6367,7 @@ export function makeTable(options): TableResourceClass {
 				}
 				committed = true;
 				// Eviction is best-effort cleanup, run fire-and-forget from the read path as well as the
-				// concurrency-limited cleanup scan and the @expiresAt backfill. A concurrent write to the same record
+				// concurrency-limited cleanup scan. A concurrent write to the same record
 				// makes the commit conflict — that is expected, not a failure: lazy-expiry-on-read keeps queries
 				// correct and the active writer resets the record's expiry/version. So evict() must (a) always
 				// return a thenable (the cleanup scan awaits it for backpressure) and (b) never reject, so a
@@ -14972,8 +14972,7 @@ export function makeTable(options): TableResourceClass {
 			}
 		} else if (entry?.value) {
 			if (hasExpired(entry)) {
-				// nulling the shared cached entry would not hide the record from LMDB's weak reference; a field-only
-				// expiry has no header expiry for evict() to recheck a same-version renewal against
+				// nulling the shared cached entry would not hide the record from LMDB's weak reference
 				if (isReadOnlyMode()) return ABSENT_ENTRY;
 				// if it has expired and there is no source, we evict it and then return null, using a fake promise to indicate that this is providing the response
 				TableResource.evict(entry.key, entry.value, entry.version, undefined, entry.expiresAt);
