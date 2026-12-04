@@ -6,6 +6,7 @@ import uniqBy from 'lodash/uniqBy.js';
 import * as memoryEngine from '../sqlTranslator/memoryEngine/index.ts';
 import * as sqlAst from '../sqlTranslator/parser/ast.ts';
 import { generatedName } from '../sqlTranslator/legacySqlText.ts';
+import { astNodes } from '../sqlTranslator/sql_statement_bucket.ts';
 import clone from 'clone';
 import RecursiveIterator from 'recursive-iterator';
 import log from '../utility/logging/harper_logger.ts';
@@ -24,13 +25,23 @@ import { relatedRecordData } from '../resources/Table.ts';
 
 const WHERE_CLAUSE_IS_NULL = 'IS NULL';
 const SEARCH_ERROR_MSG = 'There was a problem performing this search. Please check the logs and try again.';
+const JAVASCRIPT_EXPRESSIONS_UNSUPPORTED = 'JavaScript expressions are not supported in SQL';
 
 function isRefusal(error: unknown): boolean {
 	return (
 		error instanceof AccessViolation ||
+		error instanceof ClientError ||
 		error instanceof DatabaseShardingHeldError ||
 		(error instanceof DatabaseClosingError && error.code === 'DATABASE_SHARDING_BLOCKED')
 	);
+}
+
+function assertNoJavaScript(root: unknown): void {
+	for (const node of astNodes(root)) {
+		if (node instanceof sqlAst.JavaScript) {
+			throw new ClientError(JAVASCRIPT_EXPRESSIONS_UNSUPPORTED);
+		}
+	}
 }
 
 interface SearchObject {
@@ -80,6 +91,8 @@ class SQLSearch {
 			throw 'statement cannot be null';
 		}
 
+		assertNoJavaScript(statement);
+
 		this.statement = statement;
 		this.hdb_user = hdbUser;
 		//this is every attribute that we need to pull data for
@@ -118,7 +131,7 @@ class SQLSearch {
 				return emptySqlResults;
 			}
 		} catch (err) {
-			if (isRefusal(err) || err instanceof ClientError) throw err;
+			if (isRefusal(err)) throw err;
 			log.error('Error thrown from checkEmptySQL in SQLSearch class method search.');
 			log.error(err);
 			throw new Error(SEARCH_ERROR_MSG);
@@ -148,7 +161,7 @@ class SQLSearch {
 			// Consolidate initial data required for first pass of sql join - narrows list of hash ids for second pass to collect all data resulting from sql request
 			joinResults = await this._processJoins();
 		} catch (err) {
-			if (isRefusal(err) || err instanceof ClientError) throw err;
+			if (isRefusal(err)) throw err;
 			log.error('Error thrown from processJoins in SQLSearch class method search.');
 			log.error(err);
 			throw new Error(SEARCH_ERROR_MSG);
@@ -168,7 +181,7 @@ class SQLSearch {
 			searchResults = await this._finalSQL();
 			return searchResults;
 		} catch (err) {
-			if (isRefusal(err) || err instanceof ClientError) throw err;
+			if (isRefusal(err)) throw err;
 			log.error('Error thrown from finalSQL in SQLSearch class method search.');
 			log.error(err);
 			throw new Error(SEARCH_ERROR_MSG);
@@ -602,7 +615,8 @@ class SQLSearch {
 		let whereString = null;
 		try {
 			whereString = this.statement.where ? this.statement.where.toString() : '';
-		} catch {
+		} catch (err) {
+			if (err instanceof ClientError) throw err;
 			throw new Error('Could not generate proper where clause');
 		}
 		if (this.columns.where) {
