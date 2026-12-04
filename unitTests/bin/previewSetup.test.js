@@ -653,12 +653,55 @@ describe('harper preview setup (harper#3609)', () => {
 			Object.defineProperty(process.stdin, 'isTTY', { value, configurable: true, writable: true });
 		const dispatchWorkflow = () =>
 			starterPreviewWorkflow({ app: 'shop', branch: 'main' }).replace('\non:\n', '\non:\n  workflow_dispatch:\n');
-		// What v5.4.3 through v5.4.x wrote: today's starter with deploy-action v1.0.1 pinned.
-		const earlierStarter = (options = {}) =>
-			starterPreviewWorkflow({ app: 'shop', branch: 'main', ...options }).replace(
-				/HarperFast\/deploy-action@[0-9a-f]{40} # v[\d.]+/g,
-				'HarperFast/deploy-action@a4a8af4e47add946657310b546f9e483d44b5cc5 # v1.0.1'
-			);
+		// What v5.4.3 wrote for app=shop, kept literal so that a later template change cannot move both sides.
+		const V5_4_3_STARTER = [
+			'# Written by `harper preview setup`.',
+			'# From December 2, 2026, in a public repository, pull_request_target runs only if an Actions event policy targeting this repository and this file allows it. https://docs.github.com/actions/how-tos/administer/control-workflow-execution',
+			'name: Preview',
+			'on:',
+			'  pull_request_target:',
+			'    types: [opened, reopened, synchronize, closed]',
+			'    branches: ["main"]',
+			'permissions: {}',
+			'jobs:',
+			'  deploy:',
+			"    if: vars.HARPER_PREVIEW_TARGET != '' && github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository",
+			'    runs-on: ubuntu-latest',
+			'    environment: preview',
+			'    permissions:',
+			'      id-token: write',
+			'      pull-requests: write',
+			'      deployments: write',
+			'    concurrency:',
+			'      group: harper-preview-${{ github.event.pull_request.number }}',
+			'    steps:',
+			'      - name: Deploy the preview',
+			'        uses: HarperFast/deploy-action@a4a8af4e47add946657310b546f9e483d44b5cc5 # v1.0.1',
+			'        with:',
+			'          target: ${{ vars.HARPER_PREVIEW_TARGET }}',
+			'          app: "shop"',
+			'          preview: true',
+			'  cleanup:',
+			"    if: vars.HARPER_PREVIEW_TARGET != '' && github.event.action == 'closed' && github.event.pull_request.head.repo.full_name == github.repository",
+			'    runs-on: ubuntu-latest',
+			'    environment: preview-cleanup',
+			'    permissions:',
+			'      id-token: write',
+			'      pull-requests: write',
+			'      deployments: write',
+			'    steps:',
+			'      - name: Remove the preview',
+			'        uses: HarperFast/deploy-action@a4a8af4e47add946657310b546f9e483d44b5cc5 # v1.0.1',
+			'        with:',
+			'          target: ${{ vars.HARPER_PREVIEW_TARGET }}',
+			'          app: "shop"',
+			'          preview: true',
+			'',
+		].join('\n');
+		const earlierStarter = ({ credential = false } = {}) =>
+			credential
+				? V5_4_3_STARTER.replace('          preview: true\n', '          preview: true\n          credential: true\n')
+				: V5_4_3_STARTER;
 		const writeCheckoutWorkflow = async (content) => {
 			await fs.mkdir(path.dirname(path.join(directory, WORKFLOW)), { recursive: true });
 			await fs.writeFile(path.join(directory, WORKFLOW), content);
