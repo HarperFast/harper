@@ -408,7 +408,7 @@ To rebuild:
 2. Add `@indexed` back and deploy the schema again. Harper clears the index and starts the build.
 3. Wait until a query on the attribute succeeds rather than returning `503` `INDEX_REBUILDING`, then check a query whose result you know, including `attribute=null` if the attribute holds nulls.
 
-From v5.5.0 the table can keep taking writes during these steps. As for any build, a write can miss the index when the worker handling it has not loaded the schema change yet, so let operations that are already running at step 2, such as an import job, finish first. On an earlier release, stop all writes to the table from step 2 until the build completes, or the rebuilt index can be wrong in the same way.
+From v5.5.0 the table can keep taking writes during these steps, with the limit of any build: a write can miss the index when the worker handling it has not loaded the schema change yet. To rule that out, stop writes to the table from step 2 until the build completes. On an earlier release, stop all writes to the table from step 2 until the build completes, or the rebuilt index can be wrong in the same way.
 
 ### `@embed`
 
