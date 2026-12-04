@@ -14985,7 +14985,7 @@ export function makeTable(options): TableResourceClass {
 					if (
 						!entry.value ||
 						entry.metadataFlags & (INVALIDATED | EVICTED) || // invalidated or evicted should go to load from source
-						(entry.expiresAt != undefined && entry.expiresAt < Date.now())
+						hasExpired(entry)
 					)
 						needsSourceData = true;
 					// else needsSourceData is left falsy
@@ -17178,11 +17178,12 @@ export function makeTable(options): TableResourceClass {
 		if (!legacyExpiryResolved) {
 			try {
 				legacyExpiryCutoff = expiresAtProperty ? fieldExpiryCutoff() : undefined;
+				legacyExpiryResolved = !expiresAtProperty || legacyExpiryCutoff !== undefined;
 			} catch (error) {
 				legacyExpiryCutoff = undefined;
+				legacyExpiryResolved = true;
 				logger.warn?.(`Error reading the version history for the @expiresAt rows of ${tableName}`, error);
 			}
-			legacyExpiryResolved = !expiresAtProperty || legacyExpiryCutoff !== undefined;
 		}
 		return legacyExpiryCutoff;
 	}
@@ -17203,14 +17204,15 @@ export function makeTable(options): TableResourceClass {
 		if (field === undefined || expiryBackfillCompletion || !backfillMayRun(field)) return;
 		const cutoff = resolvedLegacyExpiryCutoff();
 		try {
-			if (cutoff === undefined || catalogExpiryBackfilledBefore(TableResource) >= cutoff) return;
+			if (cutoff === undefined || catalogExpiryBackfilledBefore(TableResource, field) >= cutoff) return;
 		} catch (error) {
 			logger.warn?.(`Error reading the @expiresAt backfill state of ${tableName}`, error);
 			return;
 		}
 		const completion = backfillFieldExpiry(cutoff, field)
 			.then((stamped) => {
-				if (stamped === undefined || !backfillMayRun(field) || !recordExpiryBackfill(TableResource, cutoff)) return;
+				if (stamped === undefined || !backfillMayRun(field) || !recordExpiryBackfill(TableResource, cutoff, field))
+					return;
 				if (stamped > 0)
 					logger.info?.(`Stamped the @expiresAt expiry of ${stamped} records of ${tableName} into their metadata`);
 			})

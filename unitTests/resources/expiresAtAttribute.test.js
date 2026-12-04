@@ -187,6 +187,33 @@ describe('@expiresAt attribute is authoritative over the table default', () => {
 		assert.strictEqual(cleanupTimersArmedBy(hydrated(40_000)), 1, 'the preserved eviction arms the cleanup scan');
 		assert.strictEqual(cleanupTimersArmedBy(hydrated(0)), 0, 'with nothing loaded to clean up, none is armed');
 	});
+
+	it('keeps a loaded TTL when an ownership-only redeclaration adds the attribute', async () => {
+		table({
+			table: 'ExpiresAtAddedAfterTtl',
+			database: 'test',
+			expiration: 60,
+			isolatedApplicationOwner: true,
+			attributes: [{ name: 'id', isPrimaryKey: true }],
+		});
+		const AddedAfterTtl = table({
+			table: 'ExpiresAtAddedAfterTtl',
+			database: 'test',
+			isolatedApplicationOwner: true,
+			attributes: [
+				{ name: 'id', isPrimaryKey: true },
+				{ name: 'expiresAt', expiresAt: true },
+			],
+		});
+		assert.strictEqual(AddedAfterTtl.expirationMS, 60_000);
+		const beforeDefaultExpiry = Date.now();
+		await AddedAfterTtl.put(1, { id: 1 });
+		const storedDefaultExpiry = await storedExpiresAt(AddedAfterTtl, 1);
+		assert(
+			storedDefaultExpiry >= beforeDefaultExpiry + 60_000 && storedDefaultExpiry <= Date.now() + 60_000,
+			`unexpected retained default expiry ${storedDefaultExpiry}`
+		);
+	});
 });
 
 // A record's expiry is its entry header's; only a row from before 5.2 with none there is judged by its field.
@@ -313,7 +340,7 @@ describe(`@expiresAt rows expire by their entry header (${process.env.HARPER_STO
 			}
 
 			Legacy._armCleanupScan();
-			await waitFor(() => catalogExpiryBackfilledBefore(Legacy) !== undefined, 10_000);
+			await waitFor(() => catalogExpiryBackfilledBefore(Legacy, 'expiresAt') !== undefined, 10_000);
 			for (let i = 0; i < 300; i++)
 				assert.strictEqual(Legacy.primaryStore.getEntry(`bulk-${i}`).expiresAt, futureField);
 			assert.strictEqual(Legacy.primaryStore.getEntry('past-searched').expiresAt, pastField);
