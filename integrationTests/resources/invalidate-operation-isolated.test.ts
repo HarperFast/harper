@@ -1,7 +1,7 @@
 import { suite, test, before, after } from 'node:test';
 import assert from 'node:assert';
 import { join, resolve } from 'node:path';
-import { cp, mkdtemp } from 'node:fs/promises';
+import { cp, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { startHarper, teardownHarper, type ContextWithHarper } from '@harperfast/integration-testing';
 import { waitFor } from '../../unitTests/waitFor.js';
@@ -13,6 +13,7 @@ const APPLICATION = 'cacheapp';
 
 suite('invalidate operation on an isolated application', { skip: UNSUPPORTED_HERE }, (ctx: ContextWithHarper) => {
 	let headers: Record<string, string>;
+	let dataRootDir: string | undefined;
 
 	async function operation(body: object) {
 		const response = await fetch(ctx.harper.operationsAPIURL, {
@@ -35,7 +36,7 @@ suite('invalidate operation on an isolated application', { skip: UNSUPPORTED_HER
 	}
 
 	before(async () => {
-		const dataRootDir = await mkdtemp(
+		dataRootDir = await mkdtemp(
 			join(process.env.HARPER_INTEGRATION_TEST_INSTALL_PARENT_DIR || tmpdir(), 'harper-integration-test-')
 		);
 		ctx.harper = { dataRootDir } as any;
@@ -60,6 +61,8 @@ suite('invalidate operation on an isolated application', { skip: UNSUPPORTED_HER
 
 	after(async () => {
 		await teardownHarper(ctx);
+		// teardown leaves the directory in place when Harper never started
+		if (dataRootDir) await rm(dataRootDir, { recursive: true, force: true });
 	});
 
 	// only the application's own worker registers the table's source

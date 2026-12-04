@@ -707,6 +707,7 @@ function finishDroppedTableBlobSweep(rootStore: RocksDatabase, primaryStore, lab
 		});
 }
 const SOURCE_DECLINED = Symbol('source declined');
+const RELOAD_LOST_TO_WRITE = Symbol('reload lost to another write');
 
 function isServableToWaiter(entry: Entry | undefined): boolean {
 	return Boolean(
@@ -6316,8 +6317,21 @@ export function makeTable(options): TableResourceClass {
 			const source = this.source;
 			if (!hasSourceGet || !source) throw new ClientError(`Table ${tableName} has no source to reload records from`);
 			if (isReadOnlyMode()) throw readOnlyModeError();
-			const reloadContext = { ...context, mustRevalidate: true };
-			await getFromSource(source, id, primaryStore.getEntry(id), reloadContext, undefined, false, true);
+			// a stale copy served on a source error would read as a reload
+			const reloadContext = { ...context, mustRevalidate: true, staleIfError: false };
+			const startingEntry = primaryStore.getEntry(id);
+			try {
+				await getFromSource(source, id, startingEntry, reloadContext, undefined, false, true);
+			} catch (error) {
+				if (!error?.[RELOAD_LOST_TO_WRITE]) throw error;
+				// a put that won over the reload replaced the old copy as well
+				const entry = primaryStore.getEntry(id);
+				const replaced =
+					entry?.value != null &&
+					!(entry.metadataFlags & (INVALIDATED | EVICTED)) &&
+					entry.version !== startingEntry?.version;
+				if (!replaced) throw error;
+			}
 		}
 		/**
 		 * Evicting a record will remove it from a caching table. This is not considered a canonical data change, and it is assumed that retrieving this record from the source will still yield the same record, this is only removing the local copy of the record.
@@ -16135,6 +16149,7 @@ export function makeTable(options): TableResourceClass {
 			// and let the transaction commit in the background
 			let resolved, sharedEntry: Entry;
 			let stagedWrite: any;
+			let omittedLocally = false;
 			let removedRecordWithBlobs;
 			const commitPromise = transaction(sourceContext, async (_txn) => {
 				const start = performance.now();
@@ -16372,6 +16387,7 @@ export function makeTable(options): TableResourceClass {
 					nodeName: 'source',
 					commit: (_txnTime, existingEntry, _retry, transaction: any) => {
 						sourceWrite.skipped = false; // reset on each retry; cleanup happens after commit if still true
+						omittedLocally = false;
 						removedRecordWithBlobs = undefined;
 						const racedVersion = existingEntry?.version;
 						// A first fill may replace a record that raced it only when its candidate version strictly
@@ -16427,6 +16443,7 @@ export function makeTable(options): TableResourceClass {
 									// if we aren't in the residency list, specify that our local record should be omitted or be partial
 									auditRecord = recordToStore;
 									omitLocalRecord = true;
+									omittedLocally = true;
 									recordToStore = (residencyPolicy ? !hasSecondaryIndices() : TableResource.getResidencyById)
 										? undefined
 										: residencyStub(auditRecord, id);
@@ -16547,9 +16564,20 @@ export function makeTable(options): TableResourceClass {
 				commitPromise,
 				() => {
 					if (awaitsStore) {
-						// a skipped write lost to another write of the record, which replaced the old copy too
-						if (stagedWrite) resolve(sharedEntry);
-						else reject(new ServerError(`Record ${id} reloaded from the source of ${tableName} was not stored`));
+						if (stagedWrite?.skipped === false && !omittedLocally) resolve(sharedEntry);
+						else {
+							const lostToWrite = Boolean(stagedWrite) && !omittedLocally;
+							const reason = omittedLocally
+								? 'this node is outside its residency'
+								: lostToWrite
+									? 'another write of the record won'
+									: 'nothing was written';
+							const error = new ServerError(
+								`Record ${id} reloaded from the source of ${tableName} was not stored: ${reason}`
+							);
+							if (lostToWrite) error[RELOAD_LOST_TO_WRITE] = true;
+							reject(error);
+						}
 					}
 					if (sharedEntry && (!stagedWrite || stagedWrite.skipped === false)) {
 						fill.outcome = sharedEntry;

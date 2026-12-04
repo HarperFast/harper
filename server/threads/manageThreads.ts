@@ -1800,8 +1800,10 @@ function withPoolFor(application?: string) {
 function admitWorker(worker) {
 	if (worker.name === hdbTerms.THREAD_TYPES.HTTP && worker.application === undefined)
 		decideWorkerPools(worker.poolUnsupportedTables);
-	const admit = () =>
+	const admit = () => {
+		worker.admitted = true;
 		worker.postMessage({ type: hdbTerms.ITC_EVENT_TYPES.CHILD_ADMITTED, workerPools: activeWorkerPools() });
+	};
 	const decision = workerPoolDecision();
 	if (decision) void decision.then(admit);
 	else admit();

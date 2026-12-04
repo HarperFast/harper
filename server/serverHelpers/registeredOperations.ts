@@ -370,9 +370,8 @@ export const APPLICATION_STATE_MISSING = 'APPLICATION_STATE_MISSING';
 
 /**
  * Wraps a built-in operation that needs application state, such as a table's source, which components register on
- * each worker. On a main thread that does not load applications, the operation runs on a shared HTTP worker that has
- * reported its load, or on an isolated application's worker; that worker runs the permission check again with the
- * forwarded `hdb_user`.
+ * each worker. On a main thread that does not load applications, the operation runs on an admitted shared HTTP worker,
+ * or on an isolated application's worker; that worker runs the permission check again with the forwarded `hdb_user`.
  */
 export function runOnApplicationWorker<T extends (body: any) => any>(name: string, handler: T): T {
 	const onWorker = function (body: any) {
@@ -388,11 +387,9 @@ export function runOnApplicationWorker<T extends (body: any) => any>(name: strin
 async function executeOnApplicationWorker(name: string, body: any, bypassAuth: boolean): Promise<any> {
 	const forwardBody = withoutNonForwardableFields(body);
 	const logView = forwardedLogView(body);
+	// a worker held for a deploy's certification could run the release that deploy is still deciding on
 	const runnable = (worker: any) =>
-		worker.name === terms.THREAD_TYPES.HTTP &&
-		!worker.wasShutdown &&
-		!worker.loadedAcrossRelease &&
-		worker.loadedApplications !== undefined;
+		worker.name === terms.THREAD_TYPES.HTTP && !worker.wasShutdown && worker.admitted === true;
 	const shared = workers.filter((worker: any) => runnable(worker) && worker.application === undefined);
 	const start = rotation++;
 	const targets = [
@@ -409,7 +406,8 @@ async function executeOnApplicationWorker(name: string, body: any, bypassAuth: b
 			return await pending;
 		} catch (error) {
 			if (error?.code !== APPLICATION_STATE_MISSING) throw error;
-			missing ??= error;
+			// a missing table says less than one found without its source
+			if (!missing || missing.statusCode === 404) missing = error;
 		}
 	}
 	if (missing) throw missing;
