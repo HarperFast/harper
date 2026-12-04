@@ -3,7 +3,12 @@
  * MQTT_REASON, so the rows have bounded cardinality and never carry a client id, username, topic or
  * certificate name.
  */
-import { actionRecorder, checkAnalyticsEnabled, recordAction } from '../resources/analytics/write.ts';
+import {
+	actionRecorder,
+	checkAnalyticsEnabled,
+	keepAnalyticsFlushing,
+	recordAction,
+} from '../resources/analytics/write.ts';
 import { forComponent as loggerForComponent } from '../utility/logging/harper_logger.ts';
 
 const mqttLog = loggerForComponent('mqtt');
@@ -100,8 +105,9 @@ let latencyWindowEndsAt = 0;
 
 /**
  * Records one delivery just written to its connection; the session counts down LATENCY_SAMPLE_STRIDE so an unsampled
- * delivery makes no call. A snapshot row (`fromScan`) is current state rather than a commit being delivered,
- * and an app-yielded message may have no commit time at all.
+ * delivery makes no call. `localTime` is the write's transaction log key, reserved when it starts writing. A snapshot
+ * row (`fromScan`) is current state rather than a write being delivered, and an app-yielded message may have no
+ * `localTime` at all.
  */
 export function sampleDeliveryLatency(update: { localTime?: unknown; fromScan?: boolean }) {
 	if (!checkAnalyticsEnabled()) return;
@@ -114,7 +120,7 @@ export function sampleDeliveryLatency(update: { localTime?: unknown; fromScan?: 
 			latencySamples = 0;
 		} else if (latencySamples >= MAX_LATENCY_SAMPLES_PER_SECOND) return;
 		latencySamples++;
-		// the commit clock can lead this thread's Date.now() by a millisecond or two
+		// the log-key clock can lead this thread's Date.now() by a millisecond or two
 		const age = now - committedAt;
 		recordAction(age > 0 ? age : 0, DELIVERY_LATENCY_METRIC);
 	} catch (error) {
@@ -129,7 +135,7 @@ export interface BacklogTotals {
 	maxUnacknowledged: number;
 	queued: number;
 	maxQueued: number;
-	/** The commit time of the oldest message a session holds unacknowledged or not yet sent. */
+	/** The transaction timestamp of the oldest message a session holds unacknowledged or not yet sent. */
 	oldestCommittedAt: number;
 }
 
@@ -168,6 +174,8 @@ export function reportDeliveryHealth(metrics: any[], connections: Iterable<Repor
 	}
 	if (failure) mqttLog.debug?.('Could not read the backlog of an MQTT session', failure);
 	if (connected === 0) return;
+	// the flusher otherwise runs only after other analytics, which a thread whose subscribers are all stalled records none of
+	if (totals.unacknowledged > 0 || totals.queued > 0 || waitingOnDrain > 0) keepAnalyticsFlushing();
 	metrics.push({ metric: 'mqtt-subscriptions', subscriptions: totals.subscriptions, byThread: true });
 	metrics.push({
 		metric: 'mqtt-backlog',
