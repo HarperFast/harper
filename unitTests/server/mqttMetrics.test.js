@@ -83,7 +83,6 @@ describe('MQTT refusal and disconnect reasons', function () {
 				totals.subscriptions += 2;
 				totals.unacknowledged += 3;
 				totals.maxUnacknowledged = Math.max(totals.maxUnacknowledged, 3);
-				totals.oldestCommittedAt = Math.min(totals.oldestCommittedAt, Date.now() - 1000);
 			},
 		};
 		reportDeliveryHealth(metrics, [
@@ -98,10 +97,8 @@ describe('MQTT refusal and disconnect reasons', function () {
 		assert.strictEqual(backlog.waitingOnDrain, 1);
 		// aggregation sums byThread rows across threads, which would overstate a maximum
 		assert.strictEqual(backlog.byThread, true);
-		assert.strictEqual(backlog.maxAge, undefined);
 		assert.strictEqual(peak.perThread, true);
 		assert.strictEqual(peak.maxUnacknowledged, 3);
-		assert.ok(peak.maxAge >= 1000, `maxAge ${peak.maxAge}`);
 		// aggregation keeps a thread's last row, so the first report after the last session leaves is zeros
 		const emptied = [];
 		reportDeliveryHealth(emptied, []);
@@ -121,33 +118,20 @@ describe('MQTT refusal and disconnect reasons', function () {
 		assert.strictEqual(none.length, 0);
 	});
 
-	it('takes the oldest commit over every outstanding delivery, not the first sent', () => {
-		const now = Date.now();
-		const totals = {
-			subscriptions: 0,
-			unacknowledged: 0,
-			maxUnacknowledged: 0,
-			queued: 0,
-			maxQueued: 0,
-			oldestCommittedAt: Infinity,
-		};
+	it("counts a session's unacknowledged deliveries and queued messages", () => {
+		const totals = { subscriptions: 0, unacknowledged: 0, maxUnacknowledged: 0, queued: 0, maxQueued: 0 };
 		const session = {
-			subscriptions: [],
-			awaitingAcks: new Map([
-				[1, { timestamp: now - 200 }],
-				[2, { timestamp: now - 5_000 }],
-				// a retained-state delivery records no commit time
-				[3, { timestamp: undefined }],
-			]),
+			subscriptions: [{ queue: [{}, {}] }, { queue: undefined }, { queue: [{}] }],
 			pendingDeliveries: () => 3,
 		};
 		DurableSubscriptionsSession.prototype.addBacklogTo.call(session, totals);
-		assert.strictEqual(totals.oldestCommittedAt, now - 5_000);
-		assert.strictEqual(totals.unacknowledged, 3);
-		session.subscriptions = [{ queue: [{ localTime: now - 8_000 }, { localTime: now - 100 }] }];
-		DurableSubscriptionsSession.prototype.addBacklogTo.call(session, totals);
-		assert.strictEqual(totals.oldestCommittedAt, now - 8_000);
-		assert.strictEqual(totals.maxQueued, 2);
+		assert.deepStrictEqual(totals, {
+			subscriptions: 3,
+			unacknowledged: 3,
+			maxUnacknowledged: 3,
+			queued: 3,
+			maxQueued: 3,
+		});
 	});
 });
 
