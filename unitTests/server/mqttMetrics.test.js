@@ -113,6 +113,9 @@ describe('MQTT refusal and disconnect reasons', function () {
 				['mqtt-backlog-peak', 0],
 			]
 		);
+		const again = [];
+		reportDeliveryHealth(again, []);
+		assert.strictEqual(again.length, 3);
 		const none = [];
 		reportDeliveryHealth(none, []);
 		assert.strictEqual(none.length, 0);

@@ -119,7 +119,7 @@ export function sampleDeliveryLatency(update: { localTime?: unknown; fromScan?: 
 	if (!checkAnalyticsEnabled()) return;
 	try {
 		const committedAt = update.localTime;
-		if (typeof committedAt !== 'number' || !Number.isFinite(committedAt) || update.fromScan) return;
+		if (typeof committedAt !== 'number' || !Number.isFinite(committedAt) || committedAt <= 0 || update.fromScan) return;
 		const now = Date.now();
 		if (now >= latencyWindowEndsAt) {
 			latencyWindowEndsAt = now + 1000;
@@ -150,7 +150,9 @@ interface ReportedConnection {
 	session: { addBacklogTo(totals: BacklogTotals): void } | undefined;
 }
 
-let reportedSessions = false;
+// a report averages a thread's samples within its period, so a period that also held sessions would not read 0
+const ZERO_REPORTS = 2;
+let zeroReportsLeft = 0;
 
 /**
  * The thread's delivery-health gauges, from one walk of its live connections at each analytics flush. Sums go in a
@@ -182,12 +184,11 @@ export function reportDeliveryHealth(metrics: any[], connections: Iterable<Repor
 	}
 	if (failure) mqttLog.debug?.('Could not read the backlog of an MQTT session', failure);
 	if (connected === 0) {
-		// aggregation keeps a thread's last row until it reports again, so the thread reports zeros once when its last
-		// session leaves
-		if (!reportedSessions) return;
-		reportedSessions = false;
+		// aggregation keeps a thread's last row until it reports again, so a thread whose last session left reports zeros
+		if (zeroReportsLeft === 0) return;
+		if (--zeroReportsLeft > 0) requestAnalyticsFlush();
 	} else {
-		reportedSessions = true;
+		zeroReportsLeft = ZERO_REPORTS;
 		// the flusher otherwise runs only after other analytics are recorded, which an idle or stalled thread records none of
 		requestAnalyticsFlush();
 	}

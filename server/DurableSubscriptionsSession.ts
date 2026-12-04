@@ -353,6 +353,7 @@ const DELIVERIES_PER_TURN = 1000;
  */
 const QOS_2_DELIVERY_WEIGHT = Math.ceil(DELIVERIES_PER_TURN / 16);
 let latencyCountdown = LATENCY_SAMPLE_STRIDE;
+let latencyWraps = 0;
 const BACKLOG_AGE_SCAN_LIMIT = 64;
 let deliveriesSinceYield = 0;
 let budgetResetScheduled = false;
@@ -906,7 +907,8 @@ class SubscriptionsSession {
 		// mutable envelope — only the former is safe to encode once and share
 		let latencySample;
 		if (--latencyCountdown === 0) {
-			latencyCountdown = LATENCY_SAMPLE_STRIDE;
+			// alternating the stride moves the phase, so a fan-out of a multiple of it does not sample one subscriber
+			latencyCountdown = LATENCY_SAMPLE_STRIDE + (++latencyWraps & 1);
 			latencySample = update;
 		}
 		return this.listener(delivery.recordTopic, update.value, messageId, delivery, update.version, dup, latencySample);
@@ -972,7 +974,7 @@ class SubscriptionsSession {
 			for (let i = 0; i < scanned; i++) {
 				const event = queue[i];
 				const committedAt = event?.localTime;
-				if (event?.fromScan || !Number.isFinite(committedAt)) continue;
+				if (event?.fromScan || !(Number.isFinite(committedAt) && committedAt > 0)) continue;
 				if (committedAt < totals.oldestCommittedAt) totals.oldestCommittedAt = committedAt;
 			}
 		}
@@ -1844,7 +1846,8 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		// commits can be delivered out of order, so the oldest is not necessarily the first sent
 		if (this.awaitingAcks) {
 			for (const { timestamp } of this.awaitingAcks.values()) {
-				if (Number.isFinite(timestamp) && timestamp < totals.oldestCommittedAt) totals.oldestCommittedAt = timestamp;
+				if (Number.isFinite(timestamp) && timestamp > 0 && timestamp < totals.oldestCommittedAt)
+					totals.oldestCommittedAt = timestamp;
 			}
 		}
 	}
