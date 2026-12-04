@@ -59,7 +59,7 @@ describe('restored blob assessment', function () {
 
 	describe('a blob stored under a blob path this instance no longer has', function () {
 		it('is refused by name, where the path used to be joined from undefined', async function () {
-			const { Table } = newTable();
+			const { name, Table } = newTable();
 			const blob = await createBlob(randomBytes(20000));
 			await Table.put({ id: 1, blob });
 			const path = getFilePathForBlob(blob);
@@ -73,6 +73,10 @@ describe('restored blob assessment', function () {
 						!(error instanceof TypeError) &&
 						error.statusCode === 500 &&
 						/is stored under blob path index 0, but database 'blobassess' has 0 blob path\(s\)/.test(error.message)
+				);
+				await assert.rejects(
+					assessBlobReferences({ [name]: Table }),
+					/Could not read record \d+ of table \w+ .*while checking its blob references: Blob \w+ is stored under blob path index 0/
 				);
 			} finally {
 				for (const [store, paths] of resolved) databasePaths.set(store, paths);

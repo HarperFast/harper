@@ -4155,8 +4155,10 @@ export async function assessBlobReferences(
 				if (++i % 1000 === 0) await rest();
 			}
 		} catch (error) {
+			// a blob under a blob path this instance lacks explains itself, and the caller reports only this message
+			const reason = error instanceof ServerError ? `: ${error.message}` : '';
 			throw new Error(
-				`Could not read record ${scanned + 1} of table ${tableName}${entry ? ` (after id ${JSON.stringify(entry.key)})` : ''} while checking its blob references`,
+				`Could not read record ${scanned + 1} of table ${tableName}${entry ? ` (after id ${JSON.stringify(entry.key)})` : ''} while checking its blob references${reason}`,
 				{ cause: error }
 			);
 		} finally {
