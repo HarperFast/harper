@@ -273,7 +273,6 @@ suite(
 				'the WebSockets'
 			);
 
-			// every subscriber, stalled ones included, is live: each receives (and the durable one acknowledges) these
 			await flood(0, WARMUP, 0);
 			const subscribers = {
 				healthySse,
@@ -301,7 +300,6 @@ suite(
 			const heaps: number[] = [];
 			for (let round = 0; round < ROUNDS; round++) {
 				await flood(WARMUP + round * ROUND, ROUND, FILLER);
-				// the round has reached every healthy subscriber, so it has been delivered or queued for every stalled one
 				await waitFor(
 					() => [healthySse, healthyWs, healthy].every(({ seqs }) => seqs.size === WARMUP + (round + 1) * ROUND),
 					`healthy subscribers to receive round ${round}`
@@ -374,12 +372,12 @@ suite(
 					});
 					counts = {};
 					for (const row of rows) counts[row.path] = (counts[row.path] ?? 0) + row.count;
-					return counts.sse >= 1 && counts.ws >= 1 && counts.mqtt >= 3;
+					return counts.sse >= 1 && counts.ws >= 1 && counts.mqtt >= 3 && counts.http >= 1;
 				},
 				'the overflows to be counted by transport',
 				30_000
 			);
-			deepStrictEqual(counts, { sse: 1, ws: 1, mqtt: 3 });
+			deepStrictEqual(counts, { sse: 1, ws: 1, mqtt: 3, http: 1 });
 
 			healthyWs.ws.close();
 			healthy.client.end();

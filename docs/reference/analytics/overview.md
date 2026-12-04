@@ -191,9 +191,9 @@ Harper automatically tracks the following metrics for all services. Applications
 
 <VersionBadge version="v5.4.4" />
 
-| `metric`                | `path`                | `method` | `type` | Unit  | Description                                                                                                                        |
-| ----------------------- | --------------------- | -------- | ------ | ----- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `subscription-overflow` | `sse`, `ws` or `mqtt` |          |        | count | Subscribers disconnected for falling more than [`subscriptions.maxQueuedEvents`](../configuration/options.md#subscriptions) behind |
+| `metric`                | `path`                                  | `method` | `type` | Unit  | Description                                                                                                                                                                                                              |
+| ----------------------- | --------------------------------------- | -------- | ------ | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `subscription-overflow` | `sse`, `ws`, `mqtt`, `ndjson` or `http` |          |        | count | Subscribers disconnected for falling more than [`subscriptions.maxQueuedEvents`](../configuration/options.md#subscriptions) behind; `http` is a subscription streamed in any other format (JSON, CBOR, MessagePack, CSV) |
 
 ### Replication Metrics
 

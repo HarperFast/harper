@@ -238,6 +238,7 @@ mediaTypes.set('text/yaml', {
 const ndjsonHandler = {
 	serializeStream(data: any, _response?: Response, request?: any) {
 		if (data?.[Symbol.iterator] || data?.[Symbol.asyncIterator]) {
+			countSubscriptionOverflow(data, 'ndjson');
 			return errorFrameStream(
 				data,
 				(msg: any) => JSONStringify(msg) + '\n',
@@ -354,7 +355,6 @@ const eventStreamHandler = {
 	q: 0.8,
 };
 mediaTypes.set('text/event-stream', eventStreamHandler);
-// the encoders that end a subscription's stream with a frame for its overflow
 const framesSubscriptionOverflow = new Set<object>([ndjsonHandler, eventStreamHandler]);
 mediaTypes.set('application/x-www-form-urlencoded', {
 	deserialize(data) {
@@ -676,9 +676,11 @@ export function serialize(responseData, request, responseObject, target?, resour
 				responseData.getColumns = getColumns;
 				if (appliedSelect) appliedSelects.set(responseData, appliedSelect);
 			}
-			const serialized = serializer.serializer.serializeStream(responseData, responseObject, request, target, resource);
-			if (responseData instanceof IterableEventQueue && !framesSubscriptionOverflow.has(serializer.serializer))
-				failOnOverflow(responseData, serialized);
+			let serialized = serializer.serializer.serializeStream(responseData, responseObject, request, target, resource);
+			if (responseData instanceof IterableEventQueue && !framesSubscriptionOverflow.has(serializer.serializer)) {
+				serialized = failOnOverflow(responseData, serialized);
+				countSubscriptionOverflow(responseData, 'http');
+			}
 			if (!canCompress) return serialized;
 			// a handler may return a complete body (msgpack does for arrays)
 			if (typeof serialized === 'string' || serialized instanceof Uint8Array) responseBody = serialized;
@@ -1058,16 +1060,20 @@ const isSubscriptionOverflow = (value: any) => value instanceof SubscriptionOver
  * write as a row before ending the response cleanly. Its stream is failed when the subscription closes instead, which
  * also reaches a reader that stopped reading.
  */
-function failOnOverflow(queue: IterableEventQueue, stream: any) {
-	if (typeof stream?.destroy !== 'function') return;
+function failOnOverflow(queue: IterableEventQueue, output: any) {
+	if (typeof output?.destroy !== 'function' && !output?.[Symbol.asyncIterator] && !output?.[Symbol.iterator])
+		return output;
+	const stream = typeof output.destroy === 'function' ? output : Readable.from(output);
 	const onClose = () => {
 		if (!(queue.closedWith instanceof SubscriptionOverflowError)) return;
-		// the response may not be attached yet; it fails one it is handed already destroyed with what it was destroyed with
-		if (stream.listenerCount?.('error') === 0) stream.once('error', () => {});
+		// nothing may be listening yet: the HTTP layer fails a body that reaches it destroyed, from its `errored`
+		if (stream.listenerCount('error') === 0) stream.once('error', () => {});
 		stream.destroy(queue.closedWith);
 	};
 	if (queue.closed) onClose();
-	else queue.once('close', onClose);
+	// ahead of the resource's own listeners, so one that throws cannot skip it
+	else queue.prependOnceListener('close', onClose);
+	return stream;
 }
 
 /** Counts an overflow when the subscription closes: a stream that stopped reading may never read its error. */
@@ -1083,7 +1089,7 @@ function countSubscriptionOverflow(iterable: any, transport: string): boolean {
 		}
 	};
 	if (iterable.closed) onClose();
-	else iterable.once('close', onClose);
+	else iterable.prependOnceListener('close', onClose);
 	return true;
 }
 
