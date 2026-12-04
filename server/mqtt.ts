@@ -726,7 +726,6 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		// a failure can reach here through its session and again through the packet that raised it
 		if (closingConnection) return;
 		closingConnection = true;
-		// nothing more is written to a connection that is closing
 		aborted = true;
 		const overflowed = error instanceof SubscriptionOverflowError;
 		if (overflowed) {
@@ -976,6 +975,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	};
 
 	const handlePacket = async (packet: any, reading?: any) => {
+		if (closingConnection) return;
 		const command = packet.cmd;
 		// before any wait, so a refusal lands in the turn that parsed the packet, and stops its parser
 		if (command === 'connect') {
