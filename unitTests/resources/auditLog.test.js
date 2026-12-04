@@ -66,8 +66,7 @@ describe('Audit log', () => {
 		setAuditRetention(60000);
 	});
 	after(function () {
-		// later files inherit these settings; 10_000 is setAuditRetention's own default cleanup delay
-		setAuditRetention(configuredAuditRetention, 10_000);
+		setAuditRetention(configuredAuditRetention, 10_000); // setAuditRetention's own default cleanup delay
 	});
 	it('check log after writes and prune', async () => {
 		events = [];

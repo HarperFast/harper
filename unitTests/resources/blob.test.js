@@ -1894,7 +1894,7 @@ describe('Blob test', () => {
 	});
 	after(function () {
 		setDeletionDelay(500); // restore original
-		setAuditRetention(configuredAuditRetention); // later files inherit it
+		setAuditRetention(configuredAuditRetention);
 	});
 
 	// The restore-fence tests run last on purpose. Lifting a fence discards every queued reclamation for
