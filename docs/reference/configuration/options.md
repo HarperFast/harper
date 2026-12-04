@@ -351,6 +351,10 @@ storage:
 - `path` — Database files directory; _Default_: `<rootPath>/database`
 - `backupPath` — Directory for managed database backups (created by [`create_backup`](../backups/operations.md#create_backup)), one subdirectory per database; _Default_: `<rootPath>/backup` (Added in: v5.2.0)
 - `blobPaths` — Blob storage directory or directories; _Default_: `<rootPath>/blobs` (Added in: v4.5.0)
+- `restorePull` <VersionBadge version="v5.5.0" /> — How a [restore pulls an archive from a source](../backups/operations.md#from-a-url-s3-or-azure). Sub-options:
+  - `allowPrivateNetworks` — Fetch from private addresses (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`, `fec0::/10`); loopback, link-local and metadata addresses stay refused; _Default_: `false`
+  - `timeout` — The whole fetch, from `1s` to `7d`; _Default_: `6h`
+  - `idleTimeout` — How long a fetch may go with no bytes arriving while the restore is reading, from `1s` to `1h`; _Default_: `60s`
 - `pageSize` — Database page size (bytes); _Default_: OS default
 - `reclamation.threshold` — Free-space ratio below which reclamation begins evicting from caching tables and [demoting local replicas](../database/storage-tuning.md#local-replicas-under-storage-pressure); _Default_: `0.4` (Added in: v4.5.0)
 - `reclamation.interval` — Free-space check interval; _Default_: `1h`

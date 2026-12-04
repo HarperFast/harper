@@ -299,6 +299,77 @@ The CLI sends the file as the `payload` of a `restore_backup_archive` request, t
 
 `database` is the database the archive replaces. It may be a database that does not exist yet; the archive's own database name is reported but not used. `backup_id`, `target_database` and `immutable_source` do not apply to an archive and are refused with status code 400. `on_restart`, `retain_previous`, `accept_incompatible_backup` and `accept_unverified_blobs` apply as they do to a managed backup, and `allow_engine_only` admits an archive made with `exclude_blobs` ([below](#an-archive-made-with-exclude_blobs)). The `system` database is restored from an archive only with Harper stopped.
 
+#### From a URL, S3 or Azure
+
+<VersionBadge version="v5.5.0" />
+
+Instead of uploading the archive, a `restore_backup_archive` request can name where it is kept, in a `source` object, and the restore job fetches it from there. Everything after the fetch is the same as for an upload.
+
+```json
+{ "operation": "restore_backup_archive", "database": "data",
+  "source": { "type": "url", "url": "https://store.example.com/backups/data.tar.gz?X-Amz-Signature=..." } }
+
+{ "operation": "restore_backup_archive", "database": "data",
+  "source": { "type": "s3", "bucket": "backups", "key": "nightly/data.tar.gz", "region": "us-east-1",
+    "credentials": { "access_key_id": "...", "secret_access_key": "...", "session_token": "..." } } }
+
+{ "operation": "restore_backup_archive", "database": "data",
+  "source": { "type": "azure", "account": "acct", "container": "backups", "blob": "nightly/data.tar.gz",
+    "credentials": { "account_key": "..." } } }
+```
+
+| `type`  | Fields                                                                                                                                                                                                                                                                                                            |
+| ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `url`   | `url`: an `https:` URL with no user name or password. A presigned S3 URL or an Azure SAS URL works here. Up to 5 redirects are followed, each to `https:` only, and no header is carried across one.                                                                                                              |
+| `s3`    | `bucket`, `key` (at most 1024 bytes), `region`, and `credentials` with `access_key_id`, `secret_access_key` and an optional `session_token`. `endpoint`, optional, is the `https:` origin of an S3-compatible store; the default is `https://s3.<region>.amazonaws.com`. Needs the [AWS SDK](#needs-the-aws-sdk). |
+| `azure` | `account`, `container`, `blob`, and exactly one of `credentials` with `account_key` (Shared Key), or `sas`, the query string of a SAS. `endpoint_suffix`, optional, replaces `core.windows.net`.                                                                                                                  |
+
+Only a super user can send one. A request with both `payload` and `source` is refused with status code 400, and `restore_backup` refuses `source` with status code 400 naming `restore_backup_archive`, since an older server would ignore it and restore its latest managed backup. A worker thread's [`server.operation()`](../http/api.md#serveroperationoperation-context-authorize) call is run on the main thread.
+
+The request is checked as an upload is, before the job is queued, and the response carries the `job_id` and `pulling_from`, what the source is recorded as. The job's `result` reports the same in `restored_from`, and `archive_sha256`.
+
+From the CLI, `source=` takes a URI, and credentials come from environment variables, so they stay out of the shell history and the process list. A signed URL is the one credential passed as `source=` itself.
+
+```bash
+harper restore_backup database=data source='https://store.example.com/backups/data.tar.gz?X-Amz-Signature=...'
+# HARPER_SOURCE_ACCESS_KEY_ID, HARPER_SOURCE_SECRET_ACCESS_KEY and, optionally, HARPER_SOURCE_SESSION_TOKEN
+harper restore_backup database=data source=s3://backups/nightly/data.tar.gz region=us-east-1
+# endpoint= for an S3-compatible store
+harper restore_backup database=data source=s3://backups/data.tar.gz region=auto endpoint=https://acct.r2.cloudflarestorage.com
+# HARPER_SOURCE_ACCOUNT_KEY, or HARPER_SOURCE_SAS
+harper restore_backup database=data source=azure://acct/backups/nightly/data.tar.gz
+```
+
+An Azure blob URL, `https://<account>.blob.core.windows.net/<container>/<blob>`, is read as an `azure` source when `HARPER_SOURCE_ACCOUNT_KEY` or `HARPER_SOURCE_SAS` is set, and as a `url` source otherwise. `source=` is refused with `file`, `cancel` or `resume`, and with Harper stopped: download the archive and restore it with `file=` instead.
+
+##### What is kept, and what is not
+
+The source's credentials (a URL's path and query, a key, a session token, a SAS) are never written to the job record, the extracted archive's record, the restore's receipt, the job's result or message, the log, or the CLI's output. Harper records a source only as its description: a URL's origin and a short hash of the whole URL (`https://store.example.com (url 1a2b3c4d)`), `s3://<bucket>/<key>`, or `azure://<account>/<container>/<blob>`. A failed fetch reports that description and an HTTP status or a fixed code, never the store's own message, which can repeat a signed URL.
+
+So the credentials reach the job's first thread only, and a job whose thread is lost cannot be run again: it ends in `ERROR`, and the restore must be sent again. The fetch is made once, with no retry, for the same reason.
+
+##### The network
+
+Harper fetches over `https:` only, verifies the server's certificate, and presents no client certificate. It connects only to an address it has checked: never loopback, link-local (including cloud metadata addresses), multicast, or another special-purpose address, whichever the name resolves to, and never a private one (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`, `fec0::/10`) unless allowed. A name with any answer that is refused is refused.
+
+```yaml
+storage:
+  restorePull:
+    allowPrivateNetworks: false # true to fetch from a store on a private network
+    timeout: 6h # the whole fetch, from 1s to 7d
+    idleTimeout: 60s # with no bytes arriving, from 1s to 1h
+```
+
+The fetch fails at `timeout`, or when no bytes arrive for `idleTimeout`. A restore that is not reading, because it is waiting on the disk, does not count as idle. A change takes effect after a restart.
+
+##### Errors
+
+A fetch that fails ends the job in `ERROR`, with the database as it was. Its message names the source's description and either the store's HTTP status or a fixed code, such as `Fetching the archive from s3://backups/nightly/data.tar.gz failed: HTTP 403`. A 4xx answer (a bad credential, a missing archive), an address the policy refuses (`ADDRESS_DENIED`), a certificate that does not verify, or a redirect to `http:` is a request to correct; a 5xx answer, a 429, a connection that fails, `IDLE_TIMEOUT` or `DEADLINE` is a store or network to try again. The archive itself is checked as an upload's is, including [space](#space-and-one-upload-at-a-time): a `Content-Length` larger than the space left is refused before anything is read, and while another archive is being extracted, the job ends with the same refusal an upload gets.
+
+##### Needs the AWS SDK
+
+An `s3` source uses the optional `@aws-sdk/client-s3` package, as [`import_from_s3`](../operations-api/operations.md#import_from_s3) does. Without it, the request is refused with status code 501 naming the package to install.
+
 #### Which archives are accepted
 
 - **Made by `get_backup` of a RocksDB database.** The archive's first entry, `harper-backup.json`, says what a reader needs to restore it, and an archive needing something this version lacks is refused before anything is written. An archive with no such entry, made before v5.3.2, is restored only with `accept_incompatible_backup: true`. An LMDB database's `get_backup` is a database file, not this archive, and an LMDB database cannot be restored this way.
