@@ -55,6 +55,7 @@ export async function repairBlobs(
 	let failed = 0;
 	let noConnection = 0;
 	const pacing = createRepairPacing({ now: deps.now });
+	const peersWithoutOrigin = new WeakSet<object>();
 	let pacingSpent = false;
 
 	for await (const { tableName, table, recordId } of findIncompleteBlobRefs(database, dbName)) {
@@ -116,6 +117,14 @@ export async function repairBlobs(
 					repairOrigin,
 				});
 				if (!entry?.value) continue; // peer doesn't have the record
+				if (entry.originNode == null && !peersWithoutOrigin.has(connection)) {
+					peersWithoutOrigin.add(connection);
+					logger.warn?.(
+						'Peer',
+						connection.nodeName ?? connection.url,
+						'does not report record origins (an older version), so blobs cannot be repaired in place from it'
+					);
+				}
 
 				await entry.blobsSettled;
 				if (!(await isBlobComplete(target))) continue;
@@ -163,8 +172,15 @@ export async function repairBlobs(
 
 const REPAIR_REQUEST = 'repair-blob-data';
 const REPAIR_RESULT = 'repair-blob-data-done';
+const REPAIR_ALIVE = 'repair-blob-data-alive';
+const REPAIR_ALIVE_INTERVAL_MS = 30_000;
+// A pass can take hours, so the main thread gives up only on a worker that stops answering at all.
+const REPAIR_WORKER_SILENCE_MS = 5 * 60_000;
 
-const repairResolvers = new Map<number, { resolve: (result: RepairResult) => void; reject: (error: Error) => void }>();
+const repairResolvers = new Map<
+	number,
+	{ resolve: (result: RepairResult) => void; reject: (error: Error) => void; lastHeard: number }
+>();
 let nextRepairRequestId = 1;
 const sweepsRunning = new Set<string>();
 
@@ -176,7 +192,17 @@ onMessageByType(REPAIR_RESULT, (message) => {
 	else pending.resolve(message.result);
 });
 
+export function noteRepairAlive(message: { requestId: number }) {
+	const pending = repairResolvers.get(message.requestId);
+	if (pending) pending.lastHeard = Date.now();
+}
+onMessageByType(REPAIR_ALIVE, noteRepairAlive);
+
 onMessageByType(REPAIR_REQUEST, async (message) => {
+	const alive = setInterval(
+		() => parentPort?.postMessage({ type: REPAIR_ALIVE, requestId: message.requestId }),
+		REPAIR_ALIVE_INTERVAL_MS
+	).unref();
 	try {
 		const result = await repairBlobs(message.database);
 		parentPort?.postMessage({ type: REPAIR_RESULT, requestId: message.requestId, result });
@@ -191,10 +217,16 @@ onMessageByType(REPAIR_REQUEST, async (message) => {
 		} catch (postError) {
 			logger.error?.('Could not report blob repair failure for', message.database, error, postError);
 		}
+	} finally {
+		clearInterval(alive);
 	}
 });
 
-export function repairOnWorker(worker: any, dbName: string): Promise<RepairResult> {
+export function repairOnWorker(
+	worker: any,
+	dbName: string,
+	silenceMs = REPAIR_WORKER_SILENCE_MS
+): Promise<RepairResult> {
 	// A worker that exited while an earlier pass ran will never emit 'exit' again or answer.
 	const { threadId } = worker;
 	if (threadId === -1) return Promise.reject(new Error(`worker exited before blob repair of ${dbName}`));
@@ -203,13 +235,23 @@ export function repairOnWorker(worker: any, dbName: string): Promise<RepairResul
 		const settle = (outcome: () => void) => {
 			repairResolvers.delete(requestId);
 			worker.off('exit', onExit);
+			clearInterval(watchdog);
 			outcome();
 		};
+		const watchdog = setInterval(
+			() => {
+				const pending = repairResolvers.get(requestId);
+				if (pending && Date.now() - pending.lastHeard > silenceMs)
+					settle(() => reject(new Error(`worker ${threadId} stopped answering during blob repair of ${dbName}`)));
+			},
+			Math.min(REPAIR_ALIVE_INTERVAL_MS, silenceMs / 2)
+		).unref();
 		const onExit = () => settle(() => reject(new Error(`worker ${threadId} exited during blob repair of ${dbName}`)));
 		worker.once('exit', onExit);
 		repairResolvers.set(requestId, {
 			resolve: (result) => settle(() => resolve(result)),
 			reject: (error) => settle(() => reject(error)),
+			lastHeard: Date.now(),
 		});
 		try {
 			worker.postMessage({ type: REPAIR_REQUEST, requestId, database: dbName });

@@ -1,7 +1,12 @@
 import assert from 'node:assert';
 import { EventEmitter } from 'node:events';
 import { Worker } from 'node:worker_threads';
-import { repairBlobsWhereConnected, repairOnWorker, startBlobRepair } from '#src/pro/replication/blobRepair';
+import {
+	noteRepairAlive,
+	repairBlobsWhereConnected,
+	repairOnWorker,
+	startBlobRepair,
+} from '#src/pro/replication/blobRepair';
 import { liveRepairBlockedBySweep, sweepRepairTargets } from '#src/pro/replication/replicationConnection';
 
 describe('repairBlobsWhereConnected (harper-pro#684)', () => {
@@ -131,6 +136,23 @@ describe('repairOnWorker (harper-pro#684)', () => {
 		worker.postMessage = postMessage;
 		return worker;
 	}
+
+	it('gives up on a worker that stops answering, freeing the sweep', async () => {
+		const worker = fakeWorker();
+		await assert.rejects(repairOnWorker(worker, 'data', 60), /stopped answering during blob repair of data/);
+		assert.equal(worker.listenerCount('exit'), 0);
+	});
+
+	it('keeps waiting on a worker that keeps reporting it is alive', async () => {
+		let requestId;
+		const worker = fakeWorker((message) => (requestId = message.requestId));
+		const pass = repairOnWorker(worker, 'data', 60);
+		const alive = setInterval(() => noteRepairAlive({ requestId }), 10);
+		await new Promise((resolve) => setTimeout(resolve, 250));
+		clearInterval(alive);
+		worker.emit('exit', 0);
+		await assert.rejects(pass, /exited during blob repair of data/);
+	});
 
 	it('rejects at once for a worker that exited while an earlier pass ran', async () => {
 		const worker = new Worker('process.exit(0)', { eval: true });
