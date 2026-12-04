@@ -13421,7 +13421,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				);
 				if (sweepFeed) {
 					if (finished) pipeline(stream, sweepFeed, () => {});
-					else sweepFeed.destroy(); // tears down the unused inflater with it
+					else sweepFeed.destroy();
 				}
 			}
 			if (!finished) {

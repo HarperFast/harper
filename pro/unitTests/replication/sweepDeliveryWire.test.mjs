@@ -248,7 +248,6 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 				repairOrigin: answer.originNode,
 			});
 			reply(answer, []);
-			// A plain fetch of another record whose answer carries the same source file joins that stream.
 			const structure = socket.sent.find((frame) => frame[0] === TABLE_FIXED_STRUCTURE)[1];
 			socket.emit('message', encode([TABLE_FIXED_STRUCTURE, structure, Images.tableId, Images.tableName]));
 			await new Promise((resolve) => setImmediate(resolve));
@@ -307,7 +306,6 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 		const target = await storedBlob();
 		const path = getFilePathForBlob(target);
 		unlinkSync(path);
-		// A failed live save queues the stored file for reclamation; the sweep then repairs it before the deadline.
 		setDeletionDelay(1000);
 		try {
 			deleteBlob(target);
