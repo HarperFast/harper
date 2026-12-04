@@ -108,8 +108,8 @@ A handful of design points are non-obvious and easy to break:
   `makeCustomMethodHandler` rethrows it, and the transport validates it again, then replies with -32042 and
   `data.elicitations[]` (spec 2025-11-25) or with an `isError` result carrying the same links. It is the call's own
   reply, so nothing is kept between the call and the client's retry, and a stateless profile can send it. Which reply
-  is `urlElicitationDelivery`. A session's declared `elicitation.url` decides (the declaration, not the negotiated
-  version: URL mode is 2025-11-25 and Harper negotiates 2025-06-18); `mcp.application.urlElicitation: error` only fills
+  is `urlElicitationDelivery`. A session's declared `elicitation.url` decides, not its negotiated version;
+  `mcp.application.urlElicitation: error` only fills
   in where capabilities are unknown, which is every stateless call, so it never overrides a client's declaration;
   `result` always sends the result. Always sending -32042 was rejected: the spec forbids a mode the client did not
   declare, and a client that lacks it drops the links with the error's `data`. Reading

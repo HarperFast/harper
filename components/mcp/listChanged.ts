@@ -256,21 +256,20 @@ async function onUserChange(): Promise<void> {
 /**
  * Refreshes the user, then announces a changed list through the record holding the session. A GET that replaced the
  * record during the await gets its own user refreshed too, since it may have authenticated before the change; the
- * ownership check and the push share one continuation, because only the current record can send.
+ * ownership check and the push share one continuation, because only the current record can send. Each further pass
+ * needs another GET to replace the record during the lookup, so the loop costs one lookup per GET.
  */
 async function refreshAndNotify(record: RegisteredSession, tools: boolean): Promise<void> {
 	let current = record;
-	for (let attempt = 0; attempt < 3; attempt++) {
+	for (;;) {
 		await refreshSessionUser(current);
 		const live = getRegisteredSession(current.sessionId);
 		if (!live) return;
 		if (live === current) break;
 		current = live;
 	}
-	const live = getRegisteredSession(current.sessionId);
-	if (!live) return;
-	if (tools) maybeNotifyToolsChanged(live);
-	maybeNotifyResourcesChanged(live);
+	if (tools) maybeNotifyToolsChanged(current);
+	maybeNotifyResourcesChanged(current);
 }
 
 /**

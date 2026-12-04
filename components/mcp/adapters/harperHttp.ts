@@ -182,12 +182,14 @@ function originOf(headers: HarperHttpRequest['headers']): string | undefined {
 }
 
 /**
- * The path Fastify's router matches: an absolute-form target loses its origin, and `decodeURI` decodes the path but
- * keeps an encoded separator, so `/%6dcp` routes to `/mcp` and `/m%2Fcp` routes nowhere.
+ * The path Fastify's router matches: an absolute-form target loses its origin, the path ends at `#` as well as `?`,
+ * and `decodeURI` decodes it but keeps an encoded separator, so `/%6dcp` routes to `/mcp` and `/m%2Fcp` routes nowhere.
  */
 function routedPath(pathname: string | undefined): string | undefined {
 	if (pathname === undefined) return undefined;
-	const path = pathname.charCodeAt(0) === 47 ? pathname : pathname.replace(ABSOLUTE_FORM_ORIGIN, '/');
+	let path = pathname.charCodeAt(0) === 47 ? pathname : pathname.replace(ABSOLUTE_FORM_ORIGIN, '/');
+	const fragment = path.indexOf('#');
+	if (fragment !== -1) path = path.slice(0, fragment);
 	if (!path.includes('%')) return path;
 	try {
 		return decodeURI(path);
