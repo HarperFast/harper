@@ -22,10 +22,23 @@ import { getThisNodeName } from './nodeName.ts';
 import { ClientError, ServerError } from '../utility/errors/hdbError.ts';
 import { isLocalPrincipal, localPrincipal, type UserProvenance } from '../security/user.ts';
 import {
+	ARRIVED_AFTER_SAVE,
+	LOG_BEFORE,
+	LOG_CURSORS,
+	LOG_NAME,
 	ORIGIN_ID,
 	admitCheckpoint,
 	positionBefore,
 	validateCheckpoint,
+	LOG_START,
+	comparePositions,
+	loadPosition,
+	savePosition,
+	type LogCursor,
+	type LogPosition,
+	type PositionSource,
+	type SavedPosition,
+	type ResumeCursors,
 	type SubscriptionCheckpoint,
 } from '../resources/subscriptionCheckpoint.ts';
 
@@ -695,6 +708,9 @@ class SubscriptionsSession {
 			includeSuperseded: this instanceof DurableSubscriptionsSession && subscriptionRequest.qos > 0 ? true : undefined,
 			checkPermission: this.user?.role?.permission ?? {},
 		});
+		// log positions are kept for a wildcard topic only: a single record resumes by its own history
+		if (isCollection && subscriptionRequest[LOG_CURSORS] !== undefined)
+			request[LOG_CURSORS] = subscriptionRequest[LOG_CURSORS];
 		const resourcePath = entry.path;
 		const resource = entry.Resource;
 		const context = this.createContext();
@@ -1227,7 +1243,97 @@ type DurableEntry = {
 	 * as `databaseGeneration` until this node certifies a position of its own, so a reconnect still knows it is foreign.
 	 */
 	foreignGeneration?: string;
+	/**
+	 * While the topic holds a delivery not yet taken: just below the lowest key among them, so every delivery sent
+	 * with a key at or below this was taken. A late entry of another origin can sit below the scalar, which never
+	 * moves back for it.
+	 */
+	takenThrough?: number;
+	/**
+	 * The topic's position in each origin's transaction log (see `SavedCursors`): the logs it differs in from its
+	 * database's shared vector, or its whole vector with the node and generation that saved it.
+	 */
+	cursors?: SavedCursor[] | SavedCursors;
 };
+/**
+ * Positions in each origin's transaction log (`LogPosition`, stored by `savePosition`): `readThrough` is just before
+ * the topic's earliest delivery never sent, and `cursor` just before its earliest not yet taken. A resume in `generation`
+ * (the database generation that saved them) reads each log from its cursor in arrival order, so an entry that
+ * arrived late, with a key below `startTime`, is delivered. Keyed by origin node name: the record replicates,
+ * and this node's own log has another name on every other node.
+ */
+type SavedCursors = PositionSource & { logs: SavedCursor[] };
+/** `readThrough` is left out when it is the cursor, and both when the cursor is not known: that log is read by key. */
+type SavedCursor = [origin: string, cursor?: SavedPosition, readThrough?: SavedPosition];
+/** A record's `cursors`, by database name: the read-through its live topics share. */
+type SharedCursors = {
+	[database: string]: PositionSource & { logs: [origin: string, readThrough?: SavedPosition][] };
+};
+function saveCursor(origin: string, { cursor, readThrough }: LogCursor): SavedCursor {
+	if (!cursor) return [origin];
+	if (!readThrough || comparePositions(readThrough, cursor) === 0) return [origin, savePosition(cursor)];
+	return [origin, savePosition(cursor), savePosition(readThrough)];
+}
+/** One log of a saved vector, or undefined when it is not what `saveCursor` writes. */
+function loadCursor(saved: unknown): [origin: string, cursor: LogCursor] | undefined {
+	if (!Array.isArray(saved) || typeof saved[0] !== 'string' || saved.length > 3) return;
+	const cursor = saved.length > 1 ? loadPosition(saved[1]) : undefined;
+	const readThrough = saved.length > 2 ? loadPosition(saved[2]) : cursor;
+	if ((saved.length > 1 && !cursor) || (saved.length > 2 && !readThrough)) return;
+	return [saved[0], { cursor, readThrough }];
+}
+function samePosition(a: LogPosition | undefined, b: LogPosition | undefined): boolean {
+	return a === b || (a !== undefined && b !== undefined && comparePositions(a, b) === 0);
+}
+const MAX_CURSOR_LOGS = 1024;
+function isLogKey(value: unknown): value is number {
+	return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+/** A saved topic vector by origin name, or undefined when any part of it is not what a save writes. */
+function loadCursors(
+	saved: unknown,
+	shared: SharedCursors[string] | undefined
+): { source: PositionSource; logs: Map<string, LogCursor> } | undefined {
+	const logs = new Map<string, LogCursor>();
+	let from: any;
+	let own: unknown;
+	if (Array.isArray(saved)) {
+		if (!shared || !Array.isArray(shared.logs) || shared.logs.length > MAX_CURSOR_LOGS) return;
+		from = shared;
+		for (const log of shared.logs) {
+			const loaded = Array.isArray(log) && log.length < 3 ? loadCursor(log) : undefined;
+			if (!loaded) return;
+			logs.set(loaded[0], loaded[1]);
+		}
+		own = saved;
+	} else if (saved && typeof saved === 'object') {
+		from = saved;
+		own = from.logs;
+	}
+	const { node, generation } = from ?? {};
+	if (typeof generation !== 'string' || typeof node !== 'string') return;
+	if (!Array.isArray(own) || own.length > MAX_CURSOR_LOGS) return;
+	for (const log of own) {
+		const loaded = loadCursor(log);
+		if (!loaded) return;
+		logs.set(loaded[0], loaded[1]);
+	}
+	if (logs.size === 0 || logs.size > MAX_CURSOR_LOGS) return;
+	return { source: { node, generation }, logs };
+}
+function sameCursors(a: Map<string, LogCursor> | undefined, b: Map<string, LogCursor>): boolean {
+	if (a?.size !== b.size) return false;
+	for (const [origin, position] of b) {
+		const other = a.get(origin);
+		if (
+			!other ||
+			!samePosition(other.cursor, position.cursor) ||
+			!samePosition(other.readThrough, position.readThrough)
+		)
+			return false;
+	}
+	return true;
+}
 function deliveryId(id: unknown) {
 	if (Array.isArray(id)) return keyArrayToString(id);
 	if (id instanceof Uint8Array) return Buffer.from(id).toString('base64');
@@ -1250,7 +1356,20 @@ type TopicState = {
 	 */
 	unacked: Map<
 		number,
-		{ key: number; ordinal: number; id: unknown; previousKey?: number; late?: boolean; origin?: number }
+		{
+			key: number;
+			ordinal: number;
+			id: unknown;
+			previousKey?: number;
+			late?: boolean;
+			origin?: number;
+			/**
+			 * Its transaction log, and that log's position just before its transaction: what the log's cursor holds at.
+			 * With a log and no position, it came from a log read by key.
+			 */
+			log?: string;
+			before?: LogPosition;
+		}
 	>;
 	received?: Map<string, DeliveryIdentity>;
 	receivedRuns?: Map<number, number>;
@@ -1265,6 +1384,11 @@ type TopicState = {
 	checkpointComputedAt?: number;
 	/** At or below this a receipt may be missing (pruned, never kept, or before the topic's start). */
 	prunedThrough?: number;
+	/** By origin node name: the topic's position in each transaction log, and the database generation they are of. */
+	cursors?: Map<string, LogCursor>;
+	cursorSource?: PositionSource;
+	/** The positions were read from this connection's subscription; otherwise they are the ones the record held. */
+	cursorsLive?: boolean;
 };
 /**
  * The empty Map or Set every idle topic or session shares, so it keeps none of its own. A write to one would reach every
@@ -1480,6 +1604,10 @@ function auditStoreOf(topic: string): any {
 	return resources.getMatch(topic.split('?')[0], 'mqtt')?.Resource?.auditStore;
 }
 
+function databaseOf(topic: string): string | undefined {
+	return resources.getMatch(topic.split('?')[0], 'mqtt')?.Resource?.databaseName;
+}
+
 function originNameOf(topic: string, origin: number | undefined): string | undefined {
 	if (origin === undefined) return;
 	if (origin === 0) return getThisNodeName();
@@ -1509,6 +1637,39 @@ function boundToCurrentGeneration(entry: DurableEntry): boolean {
 function resumesFromCheckpoint(entry: DurableEntry): boolean {
 	if (entry.checkpoint === undefined || boundToCurrentGeneration(entry)) return false;
 	return (entry.foreignGeneration ?? entry.databaseGeneration) !== undefined;
+}
+
+/**
+ * Resumes from the topic's scalar and, when its log positions were saved in this database generation, from them:
+ * each log is then read after its cursor in arrival order, and the start is the key every earlier delivery at or
+ * below which was taken. From here on the subscription keeps log positions either way.
+ */
+function fromScalar(request: any, state: TopicState): any {
+	const entry = state.entry;
+	request.startTime = entry.startTime;
+	request[LOG_CURSORS] = true;
+	const bound = boundToCurrentGeneration(entry);
+	if (bound) request.databaseGeneration = entry.databaseGeneration;
+	// a start no pass has certified yet came from this node's clock, and the positions bind it to their generation;
+	// one of another generation resumes unchecked, by key
+	if (!bound && (entry.databaseGeneration ?? entry.foreignGeneration) !== undefined) return request;
+	// positions are places in the logs of the node that saved them, in its generation: any others name nothing here
+	const thisNode = getThisNodeName();
+	const source = state.cursorSource;
+	if (!state.cursors || source?.node !== thisNode || source.generation !== currentGeneration(entry.topic))
+		return request;
+	// nothing certified this start, so it is never refused: below the resume floor it resumes by key alone, as before
+	const auditStore = resources.getMatch(entry.topic.split('?')[0], 'mqtt')?.Resource?.auditStore;
+	if (!bound && !isResumablePosition(auditStore, source.generation, entry.startTime)) return request;
+	request.databaseGeneration = source.generation;
+	const logs = new Map<string, LogCursor>();
+	for (const [origin, position] of state.cursors) logs.set(origin === thisNode ? 'local' : origin, position);
+	request[LOG_CURSORS] = {
+		takenThrough: entry.takenThrough ?? entry.startTime,
+		logs,
+		savedBy: source,
+	} satisfies ResumeCursors;
+	return request;
 }
 
 export class DurableSubscriptionsSession extends SubscriptionsSession {
@@ -1551,6 +1712,8 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		for (const messageId of record?.awaitingCompletion || []) {
 			(this.awaitingCompletion ??= new Map()).set(messageId, true);
 		}
+		const sharedCursors: SharedCursors | undefined =
+			record?.cursors && typeof record.cursors === 'object' ? record.cursors : undefined;
 		for (const entry of record?.subscriptions || []) {
 			const { qos, topic, startTime, databaseGeneration, checkpoint } = entry;
 			const state = newTopicState(
@@ -1565,6 +1728,14 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 						}
 					: { qos, topic }
 			);
+			if (qos > 0 && entry.cursors !== undefined) {
+				const cursors = loadCursors(entry.cursors, sharedCursors?.[databaseOf(topic)!]);
+				if (cursors) {
+					state.cursors = cursors.logs;
+					state.cursorSource = cursors.source;
+					if (isLogKey(entry.takenThrough)) state.entry.takenThrough = entry.takenThrough;
+				}
+			}
 			// keys from another node's log, or from before a restore or copy, name nothing here; receipts kept with
 			// a checkpoint name origin keys, which are the same on every node
 			if (entry.receiptsGeneration === currentGeneration(topic) || checkpoint !== undefined) {
@@ -1598,13 +1769,21 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		if (this.topics.size > 0) this.startCheckpoints();
 		for (const state of [...this.topics.values()]) {
 			if (this.terminated) return;
-			const { qos, topic, startTime, databaseGeneration, checkpoint } = state.entry;
+			const { qos, topic, checkpoint } = state.entry;
 			const durable = qos > 0;
 			try {
 				if (durable && resumesFromCheckpoint(state.entry)) {
 					try {
 						await this.resumeSubscription(
-							{ topic, qos, rh: 2, resume: checkpoint, filterKey: topic, reportProgress: true },
+							{
+								topic,
+								qos,
+								rh: 2,
+								resume: checkpoint,
+								filterKey: topic,
+								reportProgress: true,
+								[LOG_CURSORS]: true,
+							},
 							durable
 						);
 						continue;
@@ -1621,7 +1800,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 				}
 				await this.resumeSubscription(
 					durable
-						? { topic, qos, rh: 2, startTime, databaseGeneration, reportProgress: true, filterKey: topic }
+						? fromScalar({ topic, qos, rh: 2, reportProgress: true, filterKey: topic }, state)
 						: { topic, qos, rh: 2 },
 					durable
 				);
@@ -1652,6 +1831,8 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		} else {
 			const replaced = state;
 			state = newTopicState({ ...state.entry, qos: subscription.qos });
+			state.cursors = replaced.cursors;
+			state.cursorSource = replaced.cursorSource;
 			this.topics.set(subscription.topic, state);
 			if (subscription.qos === 2) {
 				state.received = replaced.received;
@@ -1682,6 +1863,8 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		}
 		state.subscription = subscription;
 		if (subscription.progress === undefined) state.keysPerEntry = logKeysPerEntry(subscription.topic);
+		// a new topic's first save names where it registered in each log
+		if (!subscription.resumeVerified) this.advanceCursors(state);
 		if (subscription.resumeVerified) {
 			state.verified = false;
 			subscription.resumeVerified
@@ -1757,8 +1940,12 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 			this.reservedIds.delete(resend[3]);
 			return resend[3];
 		}
-		// a live transaction that commits below what was delivered before it is new, not a replay
-		if (key <= state.receivedThrough && !(key < state.highestKey)) return ALREADY_RECEIVED;
+		// A key range is consulted only for a log read by key, where a transaction below what was delivered before
+		// it committed late: new, not a replay. An event replayed from a saved position was either never sent, or
+		// has a key at or above the lowest held delivery's (`takenThrough`), where a range compacted before that
+		// delivery arrived can cover one never taken: exact receipts alone say whether it was.
+		if (key <= state.receivedThrough && update[ARRIVED_AFTER_SAVE] === undefined && !(key < state.highestKey))
+			return ALREADY_RECEIVED;
 		if (state.ordinal < (state.receivedRuns?.get(key) ?? 0)) return ALREADY_RECEIVED;
 		if (state.received?.get(slot)?.[2] === id) return ALREADY_RECEIVED;
 	}
@@ -1841,6 +2028,8 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 				previousKey: state.keyBefore,
 				late,
 				origin: typeof update[ORIGIN_ID] === 'number' ? update[ORIGIN_ID] : undefined,
+				log: update[LOG_NAME],
+				before: update[LOG_BEFORE],
 			});
 		}
 		return messageId;
@@ -2029,12 +2218,11 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 			if (existing?.entry.qos > 0) {
 				// replacing a subscription must lose nothing, so the new one continues the topic's position
 				this.advancePositions();
-				if (resumesFromCheckpoint(existing.entry)) request.resume = existing.entry.checkpoint;
-				else {
-					request.startTime = existing.entry.startTime;
-					if (boundToCurrentGeneration(existing.entry)) request.databaseGeneration = existing.entry.databaseGeneration;
-				}
+				if (resumesFromCheckpoint(existing.entry)) {
+					request.resume = existing.entry.checkpoint;
+				} else fromScalar(request, existing);
 			}
+			request[LOG_CURSORS] ??= true;
 		}
 		let started;
 		try {
@@ -2051,9 +2239,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 					this.dropForeignReceipts(existing);
 					if (this.hasEnded()) throw this.endedError();
 					delete request.resume;
-					request.startTime = existing.entry.startTime;
-					if (boundToCurrentGeneration(existing.entry)) request.databaseGeneration = existing.entry.databaseGeneration;
-					started = await this.resumeSubscription(request, needsAck);
+					started = await this.resumeSubscription(fromScalar(request, existing), needsAck);
 				}
 			} else started = await this.resumeSubscription(request, needsAck);
 			if (durable) this.startCheckpoints();
@@ -2162,23 +2348,29 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		if (fresh) this.advanceCount++;
 		for (const state of this.topics.values()) {
 			if (!(state.entry.qos > 0)) continue;
-			const next = this.nextPosition(state);
-			if (next === undefined) continue;
-			const bound = state.entry.databaseGeneration !== undefined;
-			// an unbound start came from a clock, so a certified position replaces it rather than racing it
-			if (bound && !(next > state.entry.startTime)) continue;
-			if (!bound && next === state.entry.startTime) continue;
-			state.entry.startTime = next;
-			// a checkpoint replay revisits receipts below the scalar, so once one is certified only its floor prunes them
-			if ((this.currentCheckpoint(state) ?? state.entry.checkpoint) === undefined) {
-				this.pruneReceipts(state, next);
-				if (!(state.prunedThrough >= next)) state.prunedThrough = next;
+			// the scalar and the log positions are saved as of one moment, so neither moves without the other
+			const positions = this.readCursors(state);
+			if (positions === null) {
+				// a start no node certified, saved with no positions, is still lowered; nothing else moves
+				const { databaseGeneration, foreignGeneration } = state.entry;
+				if ((databaseGeneration ?? foreignGeneration) === undefined && !state.cursors) {
+					const next = this.nextPosition(state);
+					if (next < state.entry.startTime) {
+						state.entry.startTime = next;
+						changed = true;
+					}
+				}
+				continue;
 			}
-			// only a certified position may be checked on resume, and only that one replaces a foreign scalar
-			state.entry.databaseGeneration =
-				state.subscription.progress?.() === undefined ? undefined : state.subscription.databaseGeneration;
-			if (state.entry.databaseGeneration !== undefined) state.entry.foreignGeneration = undefined;
-			changed = true;
+			if (this.advanceScalar(state)) {
+				changed = true;
+				// positions saved for an earlier scalar would replay, as never sent, what has been taken since
+				if (!positions && state.cursors) {
+					state.cursors = state.cursorSource = state.entry.takenThrough = undefined;
+					state.cursorsLive = false;
+				}
+			}
+			if (positions && this.setCursors(state, positions)) changed = true;
 		}
 		for (const state of this.topics.values()) {
 			if (!(state.entry.qos > 0)) continue;
@@ -2199,6 +2391,98 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 			}
 		}
 		return changed;
+	}
+	advanceScalar(state: TopicState): boolean {
+		const next = this.nextPosition(state);
+		if (next === undefined) return false;
+		const bound = state.entry.databaseGeneration !== undefined;
+		// an unbound start came from a clock, so a certified position replaces it rather than racing it
+		if (bound && !(next > state.entry.startTime)) return false;
+		if (!bound && next === state.entry.startTime) return false;
+		state.entry.startTime = next;
+		// a checkpoint replay revisits receipts below the scalar, so once one is certified only its floor prunes them
+		if ((this.currentCheckpoint(state) ?? state.entry.checkpoint) === undefined) {
+			this.pruneReceipts(state, next);
+			if (!(state.prunedThrough >= next)) state.prunedThrough = next;
+		}
+		// only a certified position may be checked on resume, and only that one replaces a foreign scalar
+		state.entry.databaseGeneration =
+			state.subscription.progress?.() === undefined ? undefined : state.subscription.databaseGeneration;
+		if (state.entry.databaseGeneration !== undefined) state.entry.foreignGeneration = undefined;
+		return true;
+	}
+	/**
+	 * The topic's position in each transaction log as of now, by origin node name, with the lowest key among its
+	 * deliveries not yet taken. A log's cursor is just before the earliest delivery from it that is unacknowledged or
+	 * still queued, and its `readThrough` just before the earliest still queued, so everything after that was never
+	 * sent; with none, both are what the subscription has read. Deliveries of one log arrive in that log's order, so
+	 * the first found is the earliest. Undefined for a topic that keeps none or whose replay has no verdict yet; null
+	 * when they cannot be read now.
+	 */
+	readCursors(state: TopicState): { logs: Map<string, LogCursor>; lowest: number } | null | undefined {
+		const subscription = state.subscription;
+		// only a pulled queue hands each message from the queue to `unacked` in one step
+		if (
+			!state.verified ||
+			!subscription?.logCursors ||
+			!(subscription.consumer instanceof Delivery || isPullable(subscription))
+		)
+			return;
+		const positions: Map<string, LogPosition | undefined> | undefined = subscription.logCursors();
+		if (!positions) return null;
+		const thisNode = getThisNodeName();
+		const logs = new Map<string, LogCursor>();
+		for (const [log, readThrough] of positions)
+			logs.set(log === 'local' ? thisNode : log, { cursor: readThrough, readThrough });
+		const held = new Set<string>();
+		let lowest = Infinity;
+		let unplaced = false;
+		const queued = new Set<string>();
+		const hold = (key: number, log: string | undefined, before: LogPosition | undefined, sent: boolean) => {
+			if (key < lowest) lowest = key;
+			const origin = log === 'local' ? thisNode : log;
+			const position = origin === undefined ? undefined : logs.get(origin);
+			if (!position) {
+				unplaced = true;
+				return;
+			}
+			if (!held.has(origin!)) {
+				held.add(origin!);
+				position.cursor = before;
+			}
+			if (!sent && !queued.has(origin!)) {
+				queued.add(origin!);
+				position.readThrough = before;
+			}
+		};
+		for (const sent of state.unacked.values()) hold(sent.key, sent.log, sent.before, true);
+		for (const event of subscription.queue ?? []) {
+			const key = event?.localTime;
+			if (typeof key === 'number' && !event.fromScan) hold(key, event[LOG_NAME], event[LOG_BEFORE], false);
+		}
+		// a delivery from no known log holds every log where it was
+		if (unplaced) return null;
+		return { logs, lowest };
+	}
+	setCursors(state: TopicState, positions: { logs: Map<string, LogCursor>; lowest: number }): boolean {
+		const entry = state.entry;
+		// whatever was sent with a key below the lowest held one is not among the held, so it was taken
+		const takenThrough = positions.lowest === Infinity ? undefined : positionBefore(positions.lowest);
+		const generation = state.subscription.databaseGeneration;
+		const changed =
+			!state.cursorsLive ||
+			state.cursorSource?.generation !== generation ||
+			entry.takenThrough !== takenThrough ||
+			!sameCursors(state.cursors, positions.logs);
+		state.cursors = positions.logs;
+		if (changed) state.cursorSource = { node: getThisNodeName(), generation };
+		state.cursorsLive = true;
+		entry.takenThrough = takenThrough;
+		return changed;
+	}
+	advanceCursors(state: TopicState): boolean {
+		const positions = this.readCursors(state);
+		return Boolean(positions) && this.setCursors(state, positions!);
 	}
 	/** The checkpoint the topic's subscription certifies now, computed once per `advancePositions` pass. */
 	currentCheckpoint(state: TopicState): SubscriptionCheckpoint | undefined {
@@ -2306,10 +2590,41 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		const subscriptions = [];
 		this.inFlightChanged = false;
 		this.qos1ReceiptsUnsaved = false;
+		let sharedCursors: Map<string, { source: PositionSource; logs: Map<string, LogCursor> }> | undefined;
 		for (const state of this.topics.values()) {
 			const { qos, topic, startTime, databaseGeneration, foreignGeneration } = state.entry;
 			const saved: DurableEntry = { qos, topic };
 			if (startTime !== undefined) saved.startTime = startTime;
+			if (qos > 0 && state.cursors && state.cursorSource?.generation !== undefined) {
+				if (state.entry.takenThrough !== undefined) saved.takenThrough = state.entry.takenThrough;
+				const database = state.cursorsLive ? databaseOf(topic) : undefined;
+				let shared = database === undefined ? undefined : sharedCursors?.get(database);
+				if (database !== undefined && !shared) {
+					// the database's live topics have read the same broadcast, so the first one's read-through is shared
+					shared = { source: state.cursorSource, logs: state.cursors };
+					(sharedCursors ??= new Map()).set(database, shared);
+				}
+				if (shared?.source.generation === state.cursorSource.generation) {
+					// every log it differs in is written out whole, so it takes nothing else from the shared vector
+					const own: SavedCursor[] = [];
+					for (const [origin, position] of state.cursors) {
+						const through = shared.logs.get(origin);
+						const same =
+							through &&
+							samePosition(position.cursor, through.readThrough) &&
+							samePosition(position.readThrough, through.readThrough);
+						if (!same) own.push(saveCursor(origin, position));
+					}
+					// a log the topic has no position in is one it reads from the start
+					for (const origin of shared.logs.keys())
+						if (!state.cursors.has(origin)) own.push([origin, savePosition(LOG_START)]);
+					saved.cursors = own;
+				} else {
+					const logs: SavedCursor[] = [];
+					for (const [origin, position] of state.cursors) logs.push(saveCursor(origin, position));
+					saved.cursors = { ...state.cursorSource, logs };
+				}
+			}
 			if ((databaseGeneration ?? foreignGeneration) !== undefined)
 				saved.databaseGeneration = databaseGeneration ?? foreignGeneration;
 			// QoS 1 receipts at or below a scalar of this generation are read only by a checkpoint replay on another node,
@@ -2336,6 +2651,14 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 			subscriptions.push(saved);
 		}
 		const record: any = { id: this.sessionId, incarnation: this.incarnation, subscriptions };
+		if (sharedCursors) {
+			const cursors: SharedCursors = (record.cursors = {});
+			for (const [database, { source, logs }] of sharedCursors) {
+				cursors[database] = { ...source, logs: [] };
+				for (const [origin, { readThrough }] of logs)
+					cursors[database].logs.push(readThrough ? [origin, savePosition(readThrough)] : [origin]);
+			}
+		}
 		const awaitingRelease = [];
 		for (const [messageId, exchange] of this.awaitingRelease ?? []) {
 			// one still publishing must publish again if retransmitted, and one being released is gone once saved

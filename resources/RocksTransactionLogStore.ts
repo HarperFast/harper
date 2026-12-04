@@ -1,5 +1,6 @@
 import {
 	TransactionLog,
+	TransactionLogGapError,
 	TransactionLogUntilUnreachedError,
 	RocksDatabase,
 	type TransactionEntry,
@@ -16,6 +17,7 @@ import {
 	isMidLogBreak,
 	type CorruptFrameStop,
 } from './replayLogsGuards.ts';
+import { LOG_START, type LogPosition } from './subscriptionCheckpoint.ts';
 import { EventEmitter } from 'node:events';
 import { asBinary } from './asBinary.ts';
 import * as harperLogger from '../utility/logging/harper_logger.ts';
@@ -33,17 +35,39 @@ type TransactionLogIterator = Iterator<TransactionEntry | number> & {
 	sourceOf(log: TransactionLog): IterableIterator<TransactionEntry> | undefined;
 	openTransactionFloor(): number | undefined;
 	hasUnreturnedEntry(): boolean;
+	trackPositions(enable: boolean): void;
+	logPositions(): Map<string, LogPosition | undefined>;
+	lastLogName(): string | undefined;
+	lastPositionBefore(): LogPosition | undefined;
+	lastPlaceBefore(): RawPosition | undefined;
 };
+/** A place in a log as rocksdb-js reports and reads it: unchecked, so only one a read of this process returned is read from. */
+type RawPosition = { sequence: number; offset: number };
 /** A log that stopped short of the range it reads `until`: not done, and not failed. */
 type LogResult = IteratorResult<TransactionEntry> & { unreached?: TransactionLogUntilUnreachedError };
 
 type TrackedIterator = IterableIterator<TransactionEntry> & {
 	lastVersion?: number;
 	lastEndTxn?: boolean;
+	/** Returns every entry from where it started, so each transaction starts where the one returned before it ended. */
+	unfiltered?: boolean;
+	/** With positions tracked, on an unfiltered log: just after the last transaction returned whole, or where it started. */
+	end?: RawPosition;
+	/** With positions tracked: the last transaction returned whole, as a position; undefined when it is not known. */
+	completed?: LogPosition;
+	/** `completed` has not been looked for yet (`positionBefore`). */
+	unmarked?: boolean;
+	/** With positions tracked: `completed` and `end` as they were before the transaction of the entry returned last. */
+	before?: LogPosition;
+	placeBefore?: RawPosition;
+	/** Read from a saved position whose segment turned out to be purged. */
+	gap?: boolean;
+	/** The log's name, read once: on the log itself it is a native accessor. */
+	logName?: string;
 	peek(): IteratorResult<TransactionEntry>;
 	close(): void;
 	/** The log's own iterator, the only thing rocksdb-js accepts as another reader's `until`. */
-	source: IterableIterator<TransactionEntry>;
+	source: IterableIterator<TransactionEntry> & { readonly position: RawPosition };
 };
 type NamedTransactionEntry = TransactionEntry & { logName?: string };
 export type ExactStartFailure = 'missing' | 'incomplete' | 'duplicate';
@@ -67,6 +91,26 @@ export type TransactionLogIterable = Iterable<AuditRecord> & {
 	openTransactionFloor?(): number | undefined;
 	/** On a `peekAhead` range: whether any log has an entry this range has not returned yet, as of now. */
 	hasUnreturnedEntry?(): boolean;
+	/**
+	 * On a range over every log: start or stop tracking each log's read position. A log starts at where its iterator
+	 * stands, which on a `peekAhead` range is just after the last entry it returned.
+	 */
+	trackPositions?(enable: boolean): void;
+	/**
+	 * With positions tracked: by log name, the position just after the last transaction this range returned whole
+	 * from the log, or where its read of the log started. A read from it returns what the range has yet to return.
+	 * Undefined for a log read by key, where the transaction before that place is not known.
+	 */
+	logPositions?(): Map<string, LogPosition | undefined>;
+	/** With positions tracked: the log the entry returned last came from. */
+	lastLogName?(): string | undefined;
+	/** With positions tracked: that log's position just before the transaction of the entry returned last. */
+	lastPositionBefore?(): LogPosition | undefined;
+	/**
+	 * With positions tracked: the same place as rocksdb-js reports it, which is one place for every read of the log,
+	 * so it orders exactly against what `positionAfter` returns.
+	 */
+	lastPlaceBefore?(): RawPosition | undefined;
 };
 
 const reportCorruptFrame = createCorruptFrameReporter(harperLogger);
@@ -92,6 +136,8 @@ export class RocksTransactionLogStore extends EventEmitter {
 	// another table's first use of a new structure. In-memory only: a reset to 0 on restart at most re-flags
 	// the first entry per (log, table) — a redundant, idempotent structure resend, never an under-flag.
 	structureVersionByLogTable: WeakMap<TransactionLog, Map<number, number>> = new WeakMap();
+	/** By log name: the furthest place a read on this thread has stood at, with the transaction before it. */
+	knownPositions: Map<string, { end: RawPosition; position: LogPosition }> = new Map();
 	constructor(rootDatabase: RocksDatabase) {
 		super();
 		this.log = rootDatabase.useLog('local');
@@ -342,6 +388,19 @@ export class RocksTransactionLogStore extends EventEmitter {
 		/** Validate and consume one complete exact-start transaction per entry in `startByLog`. */
 		resumeAfterExactStart?: boolean;
 		/**
+		 * Read each log it names from that position, in the order the log was appended, whatever the keys; a log it
+		 * does not name is read from its start. Only on a range over every log, and not with `start` or `startByLog`.
+		 * Each position is checked first (`positionAfter`).
+		 */
+		startPositions?: Map<string, LogPosition | undefined>;
+		/**
+		 * With `startPositions`: called for a log named with no position, or with one the log no longer holds the
+		 * transaction of. A number reads that log by key from it, exclusive; undefined ends the log.
+		 */
+		positionFallback?: (logName: string) => number | undefined;
+		/** Track each log's read position from the start (`logPositions`, `lastPositionBefore`); only on a range over every log. */
+		trackPositions?: boolean;
+		/**
 		 * Track which version a break truncated, in `corruptFrameStop.truncatedVersions`. Costs two
 		 * property stores per yielded entry (see below), so it defaults off: only boot replay reads
 		 * `truncatedVersions`, but this range is also the always-on source for live subscriptions and
@@ -371,6 +430,10 @@ export class RocksTransactionLogStore extends EventEmitter {
 		const exactStartFailures = new Map<string, ExactStartFailure>();
 		const failedIterators = new WeakSet<IterableIterator<TransactionEntry>>();
 		const failLog = (iterator: TrackedIterator, log: TransactionLog, error: unknown): LogResult => {
+			if (iterator.gap === false && error instanceof TransactionLogGapError) {
+				iterator.gap = true;
+				return { value: undefined, done: true };
+			}
 			// its entries are still there, below the bound: reporting the log done would hand off past them
 			if (error instanceof TransactionLogUntilUnreachedError) return { value: undefined, done: true, unreached: error };
 			failedIterators.add(iterator);
@@ -439,13 +502,21 @@ export class RocksTransactionLogStore extends EventEmitter {
 				if (isMidLogBreak(error)) corruptFrameStop.midLogBreak = true;
 				report(error);
 			}) as TrackedIterator;
-			iterator.source = source;
+			iterator.source = source as unknown as TrackedIterator['source'];
+			iterator.logName = log.name;
 			// Set here, once, rather than left for the per-entry write sites below to add these fields
 			// on their first call: every TrackedIterator then reaches its final shape before any entry
 			// is consumed, so the hot per-entry writes hit an already-stable shape instead of each
 			// triggering its own transition on that iterator's first entry.
 			iterator.lastVersion = undefined;
 			iterator.lastEndTxn = undefined;
+			iterator.unfiltered = undefined;
+			iterator.end = undefined;
+			iterator.completed = undefined;
+			iterator.unmarked = undefined;
+			iterator.before = undefined;
+			iterator.placeBefore = undefined;
+			iterator.gap = undefined;
 			return iterator;
 		};
 		let log: TransactionLog | undefined;
@@ -500,6 +571,8 @@ export class RocksTransactionLogStore extends EventEmitter {
 			let excludeLogsChanged = false;
 			let midTransaction = false;
 			const iterators: TrackedIterator[] = [];
+			let positionsTracked = options.trackPositions === true;
+			let lastReturned: TrackedIterator | undefined;
 			const expectedExactStarts: Array<number | undefined> = [];
 			const observedExactStarts = new Set<string>();
 			const syncLogs = () => {
@@ -513,7 +586,11 @@ export class RocksTransactionLogStore extends EventEmitter {
 							logs.push(log);
 							let queryOptions = options;
 							let expectedExactStart: number | undefined;
-							if (options.startByLog) {
+							const savedPosition = options.startPositions?.get(log.name);
+							const startPosition = savedPosition?.sequence ? this.positionAfter(log, savedPosition) : undefined;
+							if (startPosition) queryOptions = { ...options, startPosition } as any;
+							else if (options.startPositions) queryOptions = { ...options, start: 0 };
+							else if (options.startByLog) {
 								if (options.startByLog.has(log.name)) {
 									expectedExactStart = options.startByLog.get(log.name)!;
 									queryOptions = {
@@ -533,7 +610,31 @@ export class RocksTransactionLogStore extends EventEmitter {
 							if (options.until) {
 								queryOptions = { ...queryOptions, until: options.until.sourceOf(log) } as any;
 							}
-							iterators.push(trackCorruptFrames(log, queryOptions));
+							let iterator: TrackedIterator | undefined;
+							if (startPosition) {
+								try {
+									iterator = trackCorruptFrames(log, queryOptions);
+									if (options.positionFallback) iterator.gap = false;
+									iterator.unfiltered = true;
+									if (positionsTracked) trackFrom(iterator, savedPosition);
+								} catch (error) {
+									// a position the log refuses outright is no more usable than one in a purged file
+									harperLogger.warn('Could not read a transaction log from a saved position', error, { log: log.name });
+									iterator?.close();
+									iterator = undefined;
+								}
+							}
+							// named with no position, or with one the log does not hold or would not open at
+							if (!iterator && (savedPosition?.sequence || (!savedPosition && options.startPositions?.has(log.name))))
+								iterator = openFallback(log);
+							if (!iterator) {
+								iterator = trackCorruptFrames(log, queryOptions);
+								iterator.unfiltered = readsEveryEntry(queryOptions);
+								// read from the log's first entry, there is no transaction before where it starts
+								if (positionsTracked)
+									trackFrom(iterator, iterator.unfiltered && queryOptions.start === 0 ? LOG_START : undefined);
+							}
+							iterators.push(iterator);
 							expectedExactStarts.push(expectedExactStart);
 						}
 					}
@@ -553,10 +654,57 @@ export class RocksTransactionLogStore extends EventEmitter {
 				}
 			};
 			const read = peekAhead ? safePeek : safeNext;
-			const trackLastEntry = attributeCorruption || bounded;
+			let trackLastEntry = attributeCorruption || bounded || positionsTracked;
+			/** Tracks a log's position from where its iterator stands; `completed` is the transaction before that, when known. */
+			const trackFrom = (iterator: TrackedIterator, completed?: LogPosition) => {
+				// a log read by key skips entries without moving, so where a returned transaction starts is not known
+				iterator.end = iterator.unfiltered ? iterator.source.position : undefined;
+				iterator.completed = completed;
+				iterator.unmarked = completed === undefined && iterator.end !== undefined;
+				iterator.before = iterator.placeBefore = undefined;
+			};
+			/** The transaction just returned whole becomes the log's position: it starts where the one before it ended. */
+			const passTransaction = (iterator: TrackedIterator, timestamp: number) => {
+				const completed = iterator.end as LogPosition | undefined;
+				if (!completed) return;
+				// read once per transaction; rocksdb-js returns a new object each time, which the next transaction completes
+				iterator.end = iterator.source.position;
+				completed.timestamp = timestamp;
+				iterator.completed = completed;
+			};
+			const findCompleted = (i: number) => {
+				iterators[i].unmarked = false;
+				iterators[i].completed = this.positionBefore(logs[i], iterators[i].end!);
+			};
+			/** Leaves each log's position for a later range to find its own from (`positionBefore`). */
+			const rememberPositions = () => {
+				for (const { end, completed, logName } of iterators)
+					if (end && completed) this.notePosition(logName!, end, completed);
+			};
+			/** Reads by key a log that cannot be read from a saved position. */
+			const openFallback = (log: TransactionLog): TrackedIterator => {
+				const fallback = options.positionFallback?.(log.name);
+				let queryOptions: any = { ...options, start: fallback ?? 0, exclusiveStart: true };
+				if (options.until) queryOptions = { ...queryOptions, until: options.until.sourceOf(log) };
+				const iterator = trackCorruptFrames(log, queryOptions);
+				if (fallback === undefined) {
+					iterator.close();
+					failedIterators.add(iterator);
+					if (!options.positionFallback) failedLogs.add(log.name);
+				}
+				return iterator;
+			};
+			const readPastGap = (i: number): LogResult => {
+				iterators[i].close();
+				iterators[i] = openFallback(logs[i]);
+				return read(iterators[i], logs[i]);
+			};
 			const pull = (i: number) => {
 				const iterator = iterators[i];
-				const result = read(iterator, logs[i]);
+				let result = read(iterator, logs[i]);
+				// a purged start is reported by the log's first read, which is always one of these
+				if (iterator.gap) result = readPastGap(i);
+				else if (iterator.gap === false && !result.done) iterator.gap = undefined;
 				const expected = expectedExactStarts[i];
 				if (expected !== undefined && !observedExactStarts.has(logs[i].name)) {
 					observedExactStarts.add(logs[i].name);
@@ -620,13 +768,23 @@ export class RocksTransactionLogStore extends EventEmitter {
 						if (earliestIndex >= 0) {
 							if (options.includeLogName) (earliest as NamedTransactionEntry).logName = logs[earliestIndex].name;
 							if (trackLastEntry) {
+								const iterator = iterators[earliestIndex];
+								if (positionsTracked) {
+									lastReturned = iterator;
+									if (iterator.unmarked) findCompleted(earliestIndex);
+									iterator.before = iterator.completed;
+									iterator.placeBefore = iterator.end;
+									// this entry is the last one pulled from its log
+									if (earliest.endTxn && !peekAhead) passTransaction(iterator, earliest.timestamp);
+								}
 								// before the refill, which is where a break surfaces and needs this entry's version
-								iterators[earliestIndex].lastVersion = earliest.timestamp;
-								iterators[earliestIndex].lastEndTxn = earliest.endTxn;
+								iterator.lastVersion = earliest.timestamp;
+								iterator.lastEndTxn = earliest.endTxn;
 							}
 							if (peekAhead) {
 								// consumed only once returned, so the log's iterator stands at the first entry not returned
 								iterators[earliestIndex].next();
+								if (positionsTracked && earliest.endTxn) passTransaction(iterators[earliestIndex], earliest.timestamp);
 								nextEntries[earliestIndex] = safePeek(iterators[earliestIndex], logs[earliestIndex]);
 							} else nextEntries[earliestIndex] = safeNext(iterators[earliestIndex], logs[earliestIndex]);
 							midTransaction = !earliest.endTxn;
@@ -638,6 +796,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 						// All current entries are done; force the retry pass to re-poll
 						nextEntries.length = 0;
 					}
+					if (positionsTracked) rememberPositions();
 					return { value: undefined, done: true };
 				},
 				addLog(logName: string) {
@@ -676,6 +835,30 @@ export class RocksTransactionLogStore extends EventEmitter {
 					syncLogs();
 					return iterators.some((iterator, i) => !safePeek(iterator, logs[i]).done);
 				},
+				trackPositions: (enable: boolean) => {
+					if (enable === positionsTracked) return;
+					if (enable) {
+						syncLogs();
+						for (const iterator of iterators) trackFrom(iterator);
+					}
+					positionsTracked = enable;
+					trackLastEntry = attributeCorruption || bounded || enable;
+					lastReturned = undefined;
+				},
+				logPositions: () => {
+					// a log this range has not opened yet is read from its start
+					syncLogs();
+					const positions = new Map<string, LogPosition | undefined>();
+					for (let i = 0; i < iterators.length; i++) {
+						if (iterators[i].unmarked) findCompleted(i);
+						positions.set(iterators[i].logName!, iterators[i].completed);
+					}
+					rememberPositions();
+					return positions;
+				},
+				lastLogName: () => lastReturned?.logName,
+				lastPositionBefore: () => lastReturned?.before,
+				lastPlaceBefore: () => lastReturned?.placeBefore,
 			};
 			iterable.iterate = () => aggregateIterator;
 		}
@@ -746,6 +929,11 @@ export class RocksTransactionLogStore extends EventEmitter {
 			mappedAggregateIterable.sourceOf = aggregateIterator.sourceOf;
 			mappedAggregateIterable.openTransactionFloor = aggregateIterator.openTransactionFloor;
 			mappedAggregateIterable.hasUnreturnedEntry = aggregateIterator.hasUnreturnedEntry;
+			mappedAggregateIterable.trackPositions = aggregateIterator.trackPositions;
+			mappedAggregateIterable.logPositions = aggregateIterator.logPositions;
+			mappedAggregateIterable.lastLogName = aggregateIterator.lastLogName;
+			mappedAggregateIterable.lastPositionBefore = aggregateIterator.lastPositionBefore;
+			mappedAggregateIterable.lastPlaceBefore = aggregateIterator.lastPlaceBefore;
 		}
 		mappedAggregateIterable.corruptFrameStop = corruptFrameStop;
 		mappedAggregateIterable.failedLogs = failedLogs;
@@ -792,8 +980,111 @@ export class RocksTransactionLogStore extends EventEmitter {
 		return this.rootStore.path;
 	}
 
+	/**
+	 * Where a read resumes after the transaction `position` names: the place just after it, or undefined when the log
+	 * does not hold, at that offset, a transaction with that timestamp. Nothing reads from a saved offset except
+	 * through here.
+	 */
+	positionAfter(log: TransactionLog, position: LogPosition): RawPosition | undefined {
+		let reader: TrackedIterator['source'] | undefined;
+		try {
+			reader = log.query({ startPosition: { sequence: position.sequence, offset: position.offset } } as any) as any;
+			for (;;) {
+				const { value: entry, done } = reader!.next();
+				if (done || entry.timestamp !== position.timestamp) return;
+				if (entry.endTxn) {
+					const end = reader!.position;
+					this.notePosition(log.name, end, position);
+					return end;
+				}
+			}
+		} catch (error) {
+			// an offset outside the file, a purged file, or bytes that are no entry
+			harperLogger.debug?.('A saved transaction log position could not be read', error, { log: log.name });
+		} finally {
+			(reader as any)?.close();
+		}
+	}
+
+	/**
+	 * The last transaction `log` returns before `end`, a place a read of it stands at. A log cannot be read backwards,
+	 * so it is read forwards: from the furthest position known for it in the file `end` is in, else from the start of
+	 * that file (16 MB by default), or of the file before when `end` is where its own starts. `LOG_START` when no
+	 * retained file holds a transaction before `end`; undefined when none can be found.
+	 */
+	positionBefore(log: TransactionLog, end: RawPosition): LogPosition | undefined {
+		const known = this.knownPositions.get(log.name);
+		const sameFile = known?.end.sequence === end.sequence && known.end.offset <= end.offset;
+		if (sameFile && known!.end.offset === end.offset) return known!.position;
+		let found: LogPosition | undefined = sameFile ? known!.position : undefined;
+		/** Reads on from `sequence`/`offset` up to `end`; returns where the read started. */
+		const readOn = (sequence: number, offset: number): RawPosition => {
+			const reader: TrackedIterator['source'] = log.query({ startPosition: { sequence, offset } } as any) as any;
+			try {
+				const from = reader.position;
+				// nothing is read from `end` on: what follows can be a transaction of any size
+				if (from.sequence === end.sequence && from.offset >= end.offset) return from;
+				let start = from;
+				for (;;) {
+					const { value: entry, done } = reader.next();
+					if (done) break;
+					if (!entry.endTxn) {
+						// the read of the file before runs into the file `end` is in, at or past `end`
+						if (sequence !== end.sequence && reader.position.sequence !== sequence) break;
+						continue;
+					}
+					const after = reader.position;
+					if (after.sequence > end.sequence || (after.sequence === end.sequence && after.offset > end.offset)) break;
+					found = { sequence: start.sequence, offset: start.offset, timestamp: entry.timestamp };
+					if (after.sequence === end.sequence && after.offset === end.offset) break;
+					start = after;
+				}
+				return from;
+			} finally {
+				(reader as any).close();
+			}
+		};
+		let inFileBefore = false;
+		try {
+			const from = sameFile ? readOn(end.sequence, known!.end.offset) : readOn(end.sequence, 0);
+			if (!found) {
+				// entries before `end` that make up no whole transaction: not a file that holds nothing before it
+				if (end.offset > from.offset) return;
+				if (end.sequence === 1) return LOG_START;
+				inFileBefore = true;
+				readOn(end.sequence - 1, 0);
+			}
+		} catch (error) {
+			// the file before is purged, so nothing before `end` is retained
+			if (inFileBefore && error instanceof TransactionLogGapError) return LOG_START;
+			harperLogger.debug?.('Could not find the transaction before a transaction log position', error, {
+				log: log.name,
+			});
+			return;
+		}
+		if (found) this.notePosition(log.name, end, found);
+		return found;
+	}
+
+	notePosition(logName: string, end: RawPosition, position: LogPosition) {
+		const known = this.knownPositions.get(logName);
+		if (known && (known.end.sequence - end.sequence || known.end.offset - end.offset) >= 0) return;
+		this.knownPositions.set(logName, { end, position });
+	}
+
 	/** Removes nothing: a transaction log loses entries only as whole files (`purgeLogs`). */
 	async remove() {}
+}
+
+/** Whether a log query returns every committed entry from where it starts, so none is skipped between two it returns. */
+function readsEveryEntry(queryOptions: any): boolean {
+	return (
+		!queryOptions.start &&
+		queryOptions.end === undefined &&
+		!queryOptions.exactStart &&
+		!queryOptions.startFromLastFlushed &&
+		!queryOptions.readUncommitted
+	);
 }
 
 function sameRecordBytes(entry: any, recordBytes: Buffer): boolean {
