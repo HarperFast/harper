@@ -587,12 +587,18 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		} catch (sendError) {
 			mqttLog.warn?.('Could not send DISCONNECT before closing the connection', sendError);
 		} finally {
+<<<<<<< HEAD
 			closeSocket(socket);
+=======
+			closing = true;
+>>>>>>> faaee213b (Close an overflowing MQTT connection only through its DISCONNECT, and arm table subscriptions with the limit fields from construction)
 			if (overflowed) {
 				// a client that stopped reading never takes the end queued behind what was already written to it
 				const dropTimer = setTimeout(dropSocket, OVERFLOW_CLOSE_GRACE_MS, socket).unref();
+				// before the close: a transport can emit 'close' from within it
 				socket.once('close', () => clearTimeout(dropTimer));
 			}
+			closeSocket(socket);
 		}
 	}
 	// [MQTT-3.1.2-29]: a client that asks for no problem information must not be sent a reason
@@ -604,6 +610,15 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	let lastReadStraddled = false;
 	let parserSettings = PARSER_SETTINGS[5];
 	function onMessage(data) {
+<<<<<<< HEAD
+=======
+		if (closingConnection) return;
+		// a destroyed socket can still deliver what it had already read
+		if (admission === REFUSED) {
+			parser = undefined;
+			return;
+		}
+>>>>>>> faaee213b (Close an overflowing MQTT connection only through its DISCONNECT, and arm table subscriptions with the limit fields from construction)
 		if (!midPacket && onlyAcknowledgements(data)) {
 			// a second read in a row that ends between packets: a parser kept for a stream goes back
 			if (parser) {
@@ -670,8 +685,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		aborted = true;
 		// what this turn sent before the failed delivery goes out, as it would had it not been held
 		send.release?.();
-		if (socket.destroy) socket.destroy();
-		else socket.terminate();
+		// a closing connection has its DISCONNECT queued, which a destroy would discard
+		if (!closingConnection) dropSocket(socket);
 		return false;
 	};
 	// consecutive messages under one topic string (a record's, or one fan-out's) share its first
