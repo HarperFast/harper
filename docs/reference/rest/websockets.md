@@ -101,6 +101,12 @@ After Harper refuses a connection with one of these codes, or a resource's respo
 
 MQTT over WebSockets has the same limit before a connection is accepted, and the same disconnect when the credentials sent with the WebSocket upgrade request are rejected. A refusal of the MQTT `CONNECT` packet itself is answered with a `CONNACK`, as described in [MQTT Overview](../mqtt/overview.md).
 
+## When a Subscriber Falls Behind
+
+<VersionBadge version="v5.4.4" />
+
+A WebSocket subscribed to a table is closed with code `1013` (Try Again Later) and a reason starting `SubscriptionOverflowError:` when more than [`subscriptions.maxQueuedEvents`](../configuration/options.md#subscriptions) events wait for it, because the client is not reading or reads more slowly than the table is written. A client that stopped reading receives the close after the messages it had not yet read. The messages that were waiting are not sent; a client that needs them reconnects and subscribes again from the last change it applied. See [When a Subscriber Falls Behind](./server-sent-events.md#when-a-subscriber-falls-behind).
+
 ## MQTT over WebSockets
 
 Harper also supports MQTT over WebSockets. The sub-protocol must be set to `mqtt` as required by the MQTT specification:
