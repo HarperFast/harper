@@ -492,7 +492,12 @@ async function prepareShutdownWills(
 		});
 		for (const connection of liveConnections) {
 			if (connection.closing) continue;
+<<<<<<< HEAD
 >>>>>>> 7f6c1a5b1 (Let a shutdown publish the will of an MQTT connection that is already closing)
+=======
+			// as after any DISCONNECT, a packet still being handled sends no reply
+			connection.closing = true;
+>>>>>>> 459e47801 (Send no reply after the MQTT shutdown DISCONNECT)
 			try {
 				closeSocket(connection.socket);
 			} catch (error) {
