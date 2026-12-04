@@ -223,8 +223,8 @@ describe('A subscriber that falls past subscriptions.maxQueuedEvents', function 
 	});
 
 	describe('returned in a format without an error frame', () => {
-		const respond = (queue, accept) =>
-			serialize(queue, { headers: { asObject: { accept } } }, { headers: new Headers() });
+		const respond = (queue, accept, encoding) =>
+			serialize(queue, { headers: { asObject: { accept, 'accept-encoding': encoding } } }, { headers: new Headers() });
 		function read(stream) {
 			return new Promise((resolve) => {
 				const chunks = [];
@@ -243,6 +243,38 @@ describe('A subscriber that falls past subscriptions.maxQueuedEvents', function 
 				assert.ok((await failed) instanceof SubscriptionOverflowError);
 			});
 		}
+
+		it('fails a compressed response whose reader stopped reading', async () => {
+			const queue = new IterableEventQueue();
+			queue.limitQueued(2);
+			const stream = respond(queue, 'application/json', 'br');
+			const failed = new Promise((resolve) => stream.once('error', resolve));
+			for (const value of [1, 2, 3]) queue.send({ value });
+			assert.ok((await failed) instanceof SubscriptionOverflowError);
+		});
+
+		it('leaves a complete body a registered encoder returns as it is', () => {
+			contentTypes.set('application/x-test-text', { serializeStream: () => 'complete' });
+			try {
+				assert.strictEqual(respond(new IterableEventQueue(), 'application/x-test-text'), 'complete');
+			} finally {
+				contentTypes.delete('application/x-test-text');
+			}
+		});
+
+		it('counts an overflow a resource forwarding the subscription throws into NDJSON', async () => {
+			const before = overflows.ndjson ?? 0;
+			const forwarded = (async function* () {
+				yield { value: 1 };
+				throw new SubscriptionOverflowError();
+			})();
+			const result = await read(respond(forwarded, 'application/x-ndjson'));
+			assert.match(result.body.toString(), /SUBSCRIPTION_OVERFLOW/);
+			await waitFor(() => {
+				requestAnalyticsFlush();
+				return (overflows.ndjson ?? 0) > before;
+			});
+		});
 
 		it('fails a registered encoder that returns a plain async iterable', async () => {
 			contentTypes.set('application/x-test-rows', {

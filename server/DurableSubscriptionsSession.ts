@@ -1195,14 +1195,17 @@ class SubscriptionsSession {
 	setListener(listener: (topic, message, messageId, subscription, version?, dup?: boolean, latencySample?) => any) {
 		this.listener = listener;
 	}
-	disconnect(clientTerminated, drainOwnsWill = false) {
-		// a SUBSCRIBE whose resource resolves after this is released rather than started
-		this.terminated = true;
+	stopKeepalive() {
 		if (this.keepaliveTimer) {
 			clearTimeout(this.keepaliveTimer);
 			// a packet after this starts a timer of its own, rather than reviving this one
 			this.keepaliveTimer = undefined;
 		}
+	}
+	disconnect(clientTerminated, drainOwnsWill = false) {
+		// a SUBSCRIBE whose resource resolves after this is released rather than started
+		this.terminated = true;
+		this.stopKeepalive();
 		const willId = this.willId;
 		if (willId && !drainOwnsWill) {
 			this.willId = undefined;
