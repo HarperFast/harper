@@ -401,6 +401,8 @@ export class RocksTransactionLogStore extends EventEmitter {
 		 * transaction of. A number reads that log by key from it, exclusive; undefined ends the log.
 		 */
 		positionFallback?: (logName: string) => number | undefined;
+		/** With `startPositions`: a log it does not name is not read, instead of read from its start. */
+		onlyNamedLogs?: boolean;
 		/** Track each log's read position from the start (`logPositions`, `lastPositionBefore`); only on a range over every log. */
 		trackPositions?: boolean;
 		/**
@@ -582,7 +584,9 @@ export class RocksTransactionLogStore extends EventEmitter {
 				if (latestUpdates !== this.updates || excludeLogsChanged) {
 					excludeLogsChanged = false;
 					const latestLogs = (this.nodeLogs || this.loadLogs()).filter(
-						(log) => !options.excludeLogs?.includes(log.name)
+						(log) =>
+							!options.excludeLogs?.includes(log.name) &&
+							(!options.onlyNamedLogs || options.startPositions!.has(log.name))
 					);
 					for (let log of latestLogs) {
 						if (!logs.includes(log)) {
@@ -693,8 +697,13 @@ export class RocksTransactionLogStore extends EventEmitter {
 				iterator.completed = completed;
 			};
 			const findCompleted = (i: number) => {
-				iterators[i].unmarked = false;
-				iterators[i].completed = this.positionBefore(logs[i], iterators[i].end!);
+				const iterator = iterators[i];
+				iterator.unmarked = false;
+				const before = this.transactionBefore(logs[i], iterator.end!);
+				iterator.completed = before?.position;
+				// tracking can start inside a transaction or past an aborted one: the next transaction is named from where
+				// the one before it ended, as every other read of the log names it
+				if (before) iterator.end = { sequence: before.end.sequence, offset: before.end.offset };
 			};
 			/** Leaves each log's position for a later range to find its own from (`positionBefore`). */
 			const rememberPositions = () => {
@@ -1031,14 +1040,23 @@ export class RocksTransactionLogStore extends EventEmitter {
 	/**
 	 * The last transaction `log` returns before `end`, a place a read of it stands at. A log cannot be read backwards,
 	 * so it is read forwards: from the furthest position known for it in the file `end` is in, else from the start of
-	 * that file (16 MB by default), or of the file before when `end` is where its own starts. `LOG_START` when no
-	 * retained file holds a transaction before `end`; undefined when none can be found.
+	 * that file (16 MB by default), and on into the file before when that file holds no whole transaction before
+	 * `end`. `LOG_START` when no retained file holds a transaction before `end`; undefined when none can be found.
 	 */
 	positionBefore(log: TransactionLog, end: RawPosition): LogPosition | undefined {
+		return this.transactionBefore(log, end)?.position;
+	}
+
+	/**
+	 * `positionBefore`, with where that transaction ends: the place every read names the next transaction from, which
+	 * is `end` itself only when `end` is a transaction boundary. Before `LOG_START` it is the first retained place.
+	 */
+	transactionBefore(log: TransactionLog, end: RawPosition): { position: LogPosition; end: RawPosition } | undefined {
 		const known = this.knownPositions.get(log.name);
 		const sameFile = known?.end.sequence === end.sequence && known.end.offset <= end.offset;
-		if (sameFile && known!.end.offset === end.offset) return known!.position;
+		if (sameFile && known!.end.offset === end.offset) return known;
 		let found: LogPosition | undefined = sameFile ? known!.position : undefined;
+		let foundEnd: RawPosition | undefined = sameFile ? known!.end : undefined;
 		/** Reads on from `sequence`/`offset` up to `end`; returns where the read started. */
 		const readOn = (sequence: number, offset: number): RawPosition => {
 			const reader: TrackedIterator['source'] = log.query({ startPosition: { sequence, offset } } as any) as any;
@@ -1058,6 +1076,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 					const after = reader.position;
 					if (after.sequence > end.sequence || (after.sequence === end.sequence && after.offset > end.offset)) break;
 					found = { sequence: start.sequence, offset: start.offset, timestamp: entry.timestamp };
+					foundEnd = after;
 					if (after.sequence === end.sequence && after.offset === end.offset) break;
 					start = after;
 				}
@@ -1066,26 +1085,39 @@ export class RocksTransactionLogStore extends EventEmitter {
 				(reader as any).close();
 			}
 		};
-		let inFileBefore = false;
+		let firstPlace: RawPosition | undefined;
 		try {
 			const from = sameFile ? readOn(end.sequence, known!.end.offset) : readOn(end.sequence, 0);
 			if (!found) {
-				// entries before `end` that make up no whole transaction: not a file that holds nothing before it
-				if (end.offset > from.offset) return;
-				if (end.sequence === 1) return LOG_START;
-				inFileBefore = true;
+				if (end.sequence === 1) return { position: LOG_START, end: from };
+				firstPlace = from;
 				readOn(end.sequence - 1, 0);
 			}
 		} catch (error) {
 			// the file before is purged, so nothing before `end` is retained
-			if (inFileBefore && error instanceof TransactionLogGapError) return LOG_START;
+			if (firstPlace && error instanceof TransactionLogGapError) return { position: LOG_START, end: firstPlace };
 			harperLogger.debug?.('Could not find the transaction before a transaction log position', error, {
 				log: log.name,
 			});
 			return;
 		}
-		if (found) this.notePosition(log.name, end, found);
-		return found;
+		if (!found) return;
+		this.notePosition(log.name, foundEnd!, found);
+		return { position: found, end: foundEnd! };
+	}
+
+	/**
+	 * The committed head of `log`: the last transaction every reader on any thread can see, and a state read started
+	 * after this call sees (rocksdb-js advances the committed position only once the commit is visible).
+	 */
+	committedHead(log: TransactionLog): LogPosition | undefined {
+		const head = log.getStats().lastCommittedPosition;
+		return head ? this.positionBefore(log, head) : LOG_START;
+	}
+
+	/** Whether the log's first file is gone, so a read from `LOG_START` would no longer see its first transactions. */
+	startPurged(log: TransactionLog): boolean {
+		return log.getStats().oldestSequenceNumber > 1;
 	}
 
 	notePosition(logName: string, end: RawPosition, position: LogPosition) {

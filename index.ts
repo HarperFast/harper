@@ -21,6 +21,8 @@ export { getContext, getResponse, getUser } from './security/jsLoader.ts';
 // An untagged error from a `server.getUser` override is treated as an internal fault; these tag one
 // as a rejected credential, which authentication defers to the route owner instead (#2703).
 export { markCredentialRejection, credentialRejectionError } from './security/credentialRejection.ts';
+// What `Table.readLogEvents` throws: an unusable position (before reading), or a log that failed while read.
+export { LogPositionUnusableError, ResumeHistoryUnavailableError } from './utility/errors/hdbError.ts';
 // Code-first schema authoring: declare a table as a TypeScript value; the returned
 // handle is the live, registered table class with per-verb shapes inferred from the definition.
 export { defineTable, types } from './resources/defineTable.ts';
@@ -49,6 +51,10 @@ export type {
 	WritableRecord,
 } from './resources/ResourceInterface.ts';
 export type { User } from './security/user.ts';
+// Transaction-log positions (`subscribe({ logPositions: true })`, `Table.getLogHeads()`, `Table.readLogEvents()`).
+export type { SavedPosition as LogPosition } from './resources/subscriptionCheckpoint.ts';
+export type { LogVector } from './resources/logPositions.ts';
+export type { LogPositionUnusableReason } from './utility/errors/hdbError.ts';
 export type {
 	BearerValidator,
 	BearerValidatorChallenge,
