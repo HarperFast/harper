@@ -545,7 +545,6 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		// a failure can reach here through its session and again through the packet that raised it
 		if (closingConnection) return;
 		closingConnection = true;
-		// nothing more is written to a connection that is closing
 		aborted = true;
 		const overflowed = error instanceof SubscriptionOverflowError;
 		if (overflowed) {
@@ -763,6 +762,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		}
 	};
 
+<<<<<<< HEAD
 	const handlePacket = async (packet: any) => {
 		try {
 			if (user?.then) user = await user;
@@ -770,6 +770,16 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 			socket.close?.(1008, 'Unauthorized');
 			mqttLog.info?.(error); // should already be handled elsewhere
 			return;
+=======
+	const handlePacket = async (packet: any, reading?: any) => {
+		if (closingConnection) return;
+		const command = packet.cmd;
+		// before any wait, so a refusal lands in the turn that parsed the packet, and stops its parser
+		if (command === 'connect') {
+			// [MQTT-3.1.0-2]; each would otherwise start a credential check of its own
+			if (admission !== AWAITING_CONNECT) return refuse('Received a second CONNECT', reading);
+			admission = CONNECT_RECEIVED;
+>>>>>>> 5e15304c5 (Exempt sourcedFrom from the queue limit, credit exactly what a replay reader took, and fence a closing MQTT connection)
 		}
 		const command = packet.cmd;
 		if (session) {

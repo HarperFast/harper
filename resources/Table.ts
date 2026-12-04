@@ -954,6 +954,18 @@ const QUEUED_ORIGIN = Symbol('queued-origin');
 const VERSION_CAP_REFUSAL = `More than ${MAX_PREVIOUS_COUNT_SCAN} versions follow this resume position; resubscribe to resynchronize`;
 const RELOAD_REFUSAL =
 	'A bulk reload after this resume position left rows with no history; resubscribe to resynchronize';
+<<<<<<< HEAD
+=======
+/**
+ * Marks a subscription request whose consumer takes its positions only from the subscription's own events, as a
+ * table's event stream does: a reload re-sends the current records instead of ending a progress report, and the
+ * subscription issues no position after it.
+ */
+export const RESENDS_RELOAD_IN_BAND = Symbol('resendsReloadInBand');
+/** Set on a subscribe request by an in-process consumer that cannot resubscribe, so no queued event limit applies. */
+export const UNLIMITED_QUEUE = Symbol('unlimitedQueue');
+const RESEND_FAILURE = 'The current records could not be sent again after a bulk reload; resubscribe to resynchronize';
+>>>>>>> 5e15304c5 (Exempt sourcedFrom from the queue limit, credit exactly what a replay reader took, and fence a closing MQTT connection)
 const UNREADABLE_LOG_REFUSAL =
 	'Part of the transaction log after this resume position could not be read; resubscribe to resynchronize';
 const ID_ALLOCATION_KEY = Symbol.for('id_allocation');
@@ -2339,11 +2351,11 @@ type SubscriberState = {
 	resendsReloadInBand: boolean;
 	endsAtReload: boolean;
 	queueLimit: number;
-	/**
-	 * How far live events arriving while the replay waits for the consumer have outrun what the consumer took to end
-	 * those waits (`drainedByWaits`, as of `pendingCredited`).
-	 */
+	/** Events sent through `sendSubscriptionEvent`: while it replays, less what is queued, what the consumer took. */
+	replaySent: number;
+	/** How far live events arriving while the replay waits for the consumer have outrun what it took, as of `pendingTaken`. */
 	pendingLag?: number;
+<<<<<<< HEAD
 <<<<<<< HEAD
 	pendingWait?: unknown;
 <<<<<<< HEAD
@@ -2355,6 +2367,9 @@ type SubscriberState = {
 =======
 	pendingCredited?: number;
 >>>>>>> 5c7abca69 (Credit each wait a replay reader ends, and finish the transport close paths)
+=======
+	pendingTaken?: number;
+>>>>>>> 5e15304c5 (Exempt sourcedFrom from the queue limit, credit exactly what a replay reader took, and fence a closing MQTT connection)
 };
 
 type ProgressState = {
@@ -3695,6 +3710,8 @@ export function makeTable(options): TableResourceClass {
 						supportsTransactions: true,
 						// don't need the current state, should be up-to-date
 						omitCurrent: true,
+						// the apply loop subscribes once: a limit that closed it would end the source's updates for good
+						[UNLIMITED_QUEUE]: true,
 					};
 					const subscribeOnThisThread = source.subscribeOnThisThread
 						? source.subscribeOnThisThread(applicationWorkerIndex(), subscriptionOptions)
@@ -10895,8 +10912,13 @@ export function makeTable(options): TableResourceClass {
 =======
 				resendsReloadInBand: inBand && resendCoversScope,
 				endsAtReload: inBand && !resendCoversScope,
+<<<<<<< HEAD
 				queueLimit: subscriptionQueueLimit(),
 >>>>>>> a42158549 (Cap the events a table subscription queues for a slow subscriber, and disconnect it past the cap)
+=======
+				queueLimit: (request as any)[UNLIMITED_QUEUE] === true ? Infinity : subscriptionQueueLimit(),
+				replaySent: 0,
+>>>>>>> 5e15304c5 (Exempt sourcedFrom from the queue limit, credit exactly what a replay reader took, and fence a closing MQTT connection)
 			};
 			const { getFullRecord, includeSuperseded } = state;
 			const resnapshotsReload = !request.rawEvents && databaseName !== 'system';
@@ -13429,9 +13451,9 @@ export function makeTable(options): TableResourceClass {
 				state.pendingRealTimeQueue.push(event);
 				// every retained event counts, filtered or not: filters run only when the pending events are sent
 				if (this.drainWaiters > 0) {
-					const drained = this.drainedByWaits ?? 0;
-					state.pendingLag = Math.max(0, (state.pendingLag ?? 0) - (drained - (state.pendingCredited ?? 0)));
-					state.pendingCredited = drained;
+					const taken = state.replaySent - (this.queue?.length ?? 0);
+					state.pendingLag = Math.max(0, (state.pendingLag ?? 0) - (taken - (state.pendingTaken ?? 0)));
+					state.pendingTaken = taken;
 					if (++state.pendingLag > state.queueLimit) {
 						state.pendingRealTimeQueue.length = 0;
 						this.overflow();
@@ -13738,7 +13760,9 @@ export function makeTable(options): TableResourceClass {
 		if (databaseName !== 'system') {
 			recordAction(event.size ?? 1, 'db-message', tableName, null);
 		}
-		return subscription.send(event);
+		if (!subscription.send(event)) return false;
+		state.replaySent++;
+		return true;
 	}
 	// A copyApply base copy back-fills rows as snapshots with NO per-row audit entries, so the live
 	// listener never fires for them and an already-connected subscriber would miss them until

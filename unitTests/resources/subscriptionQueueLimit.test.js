@@ -2,7 +2,7 @@ const assert = require('node:assert');
 const { setupTestDBPath } = require('../testUtils.js');
 const { waitFor } = require('../waitFor.js');
 const { table } = require('#src/resources/databases');
-const { subscriptionQueueLimit } = require('#src/resources/Table');
+const { subscriptionQueueLimit, UNLIMITED_QUEUE } = require('#src/resources/Table');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { SubscriptionOverflowError } = require('#src/utility/errors/hdbError');
 const env = require('#src/utility/environment/environmentManager');
@@ -88,6 +88,15 @@ describe('Table subscription queued event limit', function () {
 			assert.ok(stalled.queue[0] instanceof SubscriptionOverflowError);
 			assert.equal(reader.closed, false, 'a subscriber that keeps up is untouched');
 			assert.deepStrictEqual(sorted(read.map((event) => event.value.value)), upTo(LIMIT + 50));
+		});
+
+		it('does not limit a consumer that subscribes once and cannot resubscribe', async () => {
+			const T = newTable();
+			const unlimited = await subscribe(T, { isCollection: true, omitCurrent: true, [UNLIMITED_QUEUE]: true });
+			await waitFor(() => unlimited.state.pendingRealTimeQueue === null);
+			await writeAll(LIMIT + 50, (i) => T.publish(`r${i}`, { value: i }), { everyEventCounted: true });
+			await waitFor(() => unlimited.queue?.length === LIMIT + 50);
+			assert.equal(unlimited.closed, false);
 		});
 
 		it('closes a subscriber whose replay waits on it while the table takes writes', async () => {
