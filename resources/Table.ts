@@ -17262,14 +17262,26 @@ export function makeTable(options): TableResourceClass {
 		if (!backfillMayRun(field)) return Promise.resolve(undefined);
 		let stamped = 0;
 		const completions: Promise<unknown>[] = [];
+		// Removed rather than stamped, as the 5.1 sweep removed them: a caching table refetches a row whose header
+		// expiry has passed on every read, and its source can answer with the same past field.
+		const expired: Entry[] = [];
+		const evictExpired = () =>
+			Promise.all(expired.map((entry) => TableResource.evict(entry.key, entry.value, entry.version, undefined, null)));
 		const stampKeys = (transaction?: RocksTransaction) => {
 			stamped = 0;
 			completions.length = 0;
+			expired.length = 0;
+			const now = Date.now();
 			for (const key of keys) {
 				const entry = primaryStore.getEntry(key, transaction && { transaction, uncachedRead: true });
 				if (!isLegacyExpiryRow(entry, cutoff)) continue;
 				const fieldDeadline = fieldExpiresAtMs(entry.value);
 				if (!Number.isFinite(fieldDeadline)) continue;
+				if (fieldDeadline < now) {
+					entry.key = key;
+					expired.push(entry);
+					continue;
+				}
 				const completion = stampExpiry(key, entry, fieldDeadline, transaction);
 				if (completion?.then) {
 					completion.then(undefined, () => {});
@@ -17285,7 +17297,13 @@ export function makeTable(options): TableResourceClass {
 					stampKeys();
 					return true;
 				})
-			).then((staged) => (staged ? Promise.all(completions).then(() => stamped) : undefined));
+			).then((staged) =>
+				staged
+					? Promise.all(completions)
+							.then(evictExpired)
+							.then(() => stamped)
+					: undefined
+			);
 		const transaction = new RocksTransaction(primaryStore.store, { coordinatedRetry: true });
 		try {
 			stampKeys(transaction);
@@ -17294,7 +17312,10 @@ export function makeTable(options): TableResourceClass {
 			throw error;
 		}
 		return commitRawTransaction(transaction).then((committed) => {
-			if (committed) return Promise.all(completions).then(() => stamped);
+			if (committed)
+				return Promise.all(completions)
+					.then(evictExpired)
+					.then(() => stamped);
 			if (attempt >= STRIP_MAX_ATTEMPTS || Date.now() > deadline) return;
 			return sleep(Math.ceil(Math.min(attempt * 20, 1000) * Math.random())).then(() =>
 				stampLegacyBatch(keys, cutoff, field, attempt + 1, deadline)
