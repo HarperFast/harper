@@ -47,7 +47,7 @@ JS-level scoping is a slowdown layer, not a hard security boundary — component
 
 Secrets can be managed graphically in [Harper Studio](../studio/overview.md), which provides a friendly interface for creating, granting, and rotating secrets without hand-crafting operation requests. The operations below are the underlying API that Studio (and your own tooling) drives.
 
-All secret operations are **`super_user` only** and are documented in the [Operations Reference](../operations-api/operations.md#secrets). The core operations:
+Secret operations require `super_user`, except `set_secret`, `delete_secret` and `get_secrets_public_key`, which a role can be granted ([Delegating secret writes](#delegating-secret-writes)). They are documented in the [Operations Reference](../operations-api/operations.md#secrets). The core operations:
 
 | Operation                        | Purpose                                                 |
 | -------------------------------- | ------------------------------------------------------- |
@@ -83,7 +83,9 @@ models:
       model: claude-opus-5-5
 ```
 
-Set `ANTHROPIC_API_KEY` as a global secret and restart Harper; the model registers with the stored key. A changed secret reaches the model on the next restart.
+Set `ANTHROPIC_API_KEY` as a global secret and restart Harper; the model registers with the stored key. A changed or deleted secret reaches the model on the next restart.
+
+<VersionBadge type="changed" version="v5.5.0" /> A `restart_service` of `http_workers` also delivers it, on the main thread as well as the workers: a model built with the old key is rebuilt with the new one, and one whose key was deleted is removed. Earlier releases rebuilt the workers' models only, so a model called from the main thread kept the old key until Harper restarted.
 
 ### Create a scoped secret and grant it
 
@@ -113,6 +115,34 @@ Granting a not-yet-deployed component is legal — grants may precede the deploy
 ```json
 { "operation": "grant_secret", "name": "deploy.my-app-pr-_.git.github.com", "component": "my-app-pr-*" }
 ```
+
+### Delegating secret writes
+
+<VersionBadge version="v5.5.0" />
+
+A role that is not `super_user` can write secrets when its [`operations` allowlist](../users-and-roles/overview.md#operation-permissions) names `set_secret`, `delete_secret` or `get_secrets_public_key`. It is how a deploy pipeline can rotate its application's credentials without holding `super_user`:
+
+```json
+{
+	"operation": "add_role",
+	"role": "payments-secrets-writer",
+	"permission": {
+		"operations": ["set_secret", "delete_secret", "get_secrets_public_key"]
+	}
+}
+```
+
+The grant is write-only. Nothing a delegated role can call returns a value, and `grant_secret`, `revoke_secret` and `list_secrets` stay `super_user` only, so such a role can set a secret's `grants` when it writes the secret but cannot list the store. `get_secrets_public_key` lets it [seal a value](#client-side-encryption-encrypt-before-it-leaves-the-client) before sending it rather than send plaintext. The grant is not limited to some secrets: such a role can overwrite or delete any secret, and set any component's `grants` on a secret it writes, though never read a value back. Each operation must be listed on its own. A token minted with an [`operations` scope](./jwt-authentication.md#scoped-tokens-inline-role) must list it too, a `super_user`'s token included.
+
+A delegated role can write a global (`processEnv: true`) secret, but not under a name Harper, Node.js or the tools Harper runs read from the environment:
+
+- a name starting with `HARPER_`, `HDB_`, `CLONE_`, `CLI_`, `ROCKSDB_`, `HNSW_`, `GITHUB_`, `ACTIONS_`, `AWS_`, `NODE_`, `UV_`, `OPENSSL_`, `SSL_`, `NPM_`, `YARN_`, `PNPM_`, `COREPACK_`, `BUN_`, `GIT_`, `SSH_`, `LD_`, `DYLD_`, `BASH_FUNC_`, `PYTHON`, `PERL5`, `LC_`, or one of the native-build prefixes `CC_`, `CXX_`, `AR_`, `LINK_`, `CFLAGS_`, `CXXFLAGS_`, `CPPFLAGS_` and `LDFLAGS_`;
+- a [configuration key](../configuration/overview.md#2-environment-variables) such as `THREADS_COUNT`;
+- operating-system, shell, proxy and build names such as `PATH`, `HOME`, `TZ`, `BASH_ENV`, `HTTPS_PROXY` and `CC`, and a few of Harper's own, such as `ROOTPATH`.
+
+Names are compared without regard to case and with `.` and `-` read as `_`, and a prefix covers every name that starts with it, so `PYTHON_SERVICE_KEY` and `AWS_ACCESS_KEY_ID` are refused too. The refusal is a `403` naming the program that reads the variable. It applies to every write that changes such a global secret: creating it, rotating it, making it scoped, or deleting it, so a role cannot change one a `super_user` created. A scoped secret can use any name. The check covers well-known names, not every variable a component's dependencies might read, so give a delegated role's global secrets names your application owns. A [model entry](../models/overview.md#credentials) names its key in config, as in `apiKey: ${ANTHROPIC_API_KEY}`, so its secret can have any unreserved name. A Bedrock entry is the exception: it takes credentials from the AWS SDK's default chain, whose environment variables start with `AWS_`, so only a `super_user` can supply them as global secrets.
+
+A role that can deploy but is not allowed `set_secret`, or a token whose operation scope leaves `set_secret` out, cannot store a deploy's literal [`credentials`](#private-source-deploy-credentials) token, since storing it writes a secret. It can still deploy with a `secret` reference.
 
 ## Consuming secrets in a component
 
