@@ -16,6 +16,7 @@ import * as search from '../dataLayer/search.ts';
 import * as schema from '../dataLayer/schema.ts';
 import * as schemaDescribe from '../dataLayer/schemaDescribe.ts';
 import * as delete_ from '../dataLayer/delete.ts';
+import { invalidateRecords } from '../resources/invalidateOperation.ts';
 import readAuditLog from '../dataLayer/readAuditLog.ts';
 import getBackup from '../dataLayer/getBackup.ts';
 import * as rocksdbBackup from '../dataLayer/rocksdbBackup.ts';
@@ -206,6 +207,8 @@ requiredPermissions.set(
 	new permission(false, [READ_PERM], terms.OPERATIONS_ENUM.DESCRIBE_TABLE)
 );
 requiredPermissions.set(delete_.deleteRecord.name, new permission(false, [DELETE_PERM], terms.OPERATIONS_ENUM.DELETE));
+// a refresh writes the reloaded record, and `Resource.invalidate` dispatches as an update
+requiredPermissions.set(invalidateRecords.name, new permission(false, [UPDATE_PERM], terms.OPERATIONS_ENUM.INVALIDATE));
 requiredPermissions.set(user.addUser.name, new permission(true, [], terms.OPERATIONS_ENUM.ADD_USER));
 requiredPermissions.set(user.alterUser.name, new permission(true, [], terms.OPERATIONS_ENUM.ALTER_USER));
 requiredPermissions.set(user.dropUser.name, new permission(true, [], terms.OPERATIONS_ENUM.DROP_USER));
