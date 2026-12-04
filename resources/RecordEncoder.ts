@@ -1376,7 +1376,6 @@ export function recordUpdater(
 function noteStagedAudit(options: any, extendedType: number) {
 	const write = options?.write;
 	if (!write || (options.transaction?.isRetry && !options.transaction.relogOnRetry)) return;
-	// the appended entry owns the write's saved blobs (see TransactionWrite.blobsAuditReferenced)
 	write.blobsAuditReferenced = true;
 	if (write.stagedAudit !== 'replicable') write.stagedAudit = extendedType & LOCAL_ONLY ? 'local' : 'replicable';
 }
