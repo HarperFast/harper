@@ -6,6 +6,7 @@ const { makeTable: makeTableResource } = require('#src/resources/Table');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { databases, catalogExpiryBackfilledBefore, recordExpiryBackfill } = require('#src/resources/databases');
 const { waitFor } = require('../waitFor');
+const { VERSION_REUSED } = require('#src/resources/RecordEncoder');
 const { setTimeout: sleep } = require('node:timers/promises');
 
 // A schema @expiresAt attribute must be authoritative over the table-level expiration default, in both
@@ -361,6 +362,8 @@ describe(`@expiresAt rows expire by their entry header (${process.env.HARPER_STO
 				'a row already past its field is removed'
 			);
 			assert.strictEqual(Legacy.primaryStore.getEntry('future').expiresAt, futureField);
+			// the value is unchanged, so its version still identifies it (full-text admission rejects a reused one)
+			assert.ok(!(Legacy.primaryStore.getEntry('future').metadataFlags & VERSION_REUSED));
 			assert.strictEqual(Legacy.primaryStore.getEntry('none').expiresAt, undefined);
 			assert.strictEqual(Legacy.primaryStore.getEntry('explicit').expiresAt, undefined);
 			assert.strictEqual(Legacy.primaryStore.getEntry('after-first-copy').expiresAt, undefined);
@@ -429,6 +432,12 @@ describe(`@expiresAt rows expire by their entry header (${process.env.HARPER_STO
 			assert.ok(await Copied.get('elsewhere'));
 			assert.deepStrictEqual(await searchIds(Copied), ['elsewhere']);
 			assert.ok(Copied.primaryStore.getEntry('elsewhere'));
+			// the cleanup owner creates a table under the catalog lock its backfill's catalog writes take
+			const started = performance.now();
+			const Created = table({ table: 'ExpiresAtCreatedOnOwner', database: 'test', attributes: attributes(true) });
+			assert.ok(performance.now() - started < 2_000, 'table creation waited on its own catalog lock');
+			await sleep(20);
+			assert.strictEqual(catalogExpiryBackfilledBefore(Created, 'expiresAt'), 0);
 		});
 	});
 });

@@ -8,7 +8,7 @@ const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { getRegistryStatus } = require('../rocksdbBindings.mts').rocksdbBindings();
 
 // Regression for #1287 (RocksDB leg). The cleanup scan's batcher retries ERR_BUSY, but the two
-// fire-and-forget evict() call sites (the read-path expiry check and runRecordExpirationEviction on
+// fire-and-forget evict() call sites (the read-path expiry check and the @expiresAt backfill on
 // worker 0) commit the raw transaction directly, bypassing DatabaseTransaction's ERR_BUSY retry. A
 // concurrent write to the same record makes that raw commit reject with TransactionIsBusyError, which
 // escaped as an unhandledRejection on [main/0] and could exit the process. evict() must swallow the

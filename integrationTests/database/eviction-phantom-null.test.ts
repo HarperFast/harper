@@ -13,7 +13,7 @@
  * All three removal call sites funnel through this same function with `record=null`:
  *   1. Table.delete() -> _writeDelete()'s commit callback -> updateIndices(id, existingRecord, null)
  *   2. TableResource.evict() (used by BOTH the read-triggered lazy-eviction path in
- *      ensureLoadedFromSource() AND runRecordExpirationEviction()) -> updateIndices(id, existing, null)
+ *      ensureLoadedFromSource() AND the @expiresAt backfill) -> updateIndices(id, existing, null)
  *   3. RocksDB's createEvictionBatcher().stageInto() (the background scheduleCleanup() sweep) ->
  *      updateIndices(item.key, entry.value, null, options) directly
  * getIndexedValues(undefined, indexNulls) always returns undefined (utility/lmdb/commonUtility.ts),
