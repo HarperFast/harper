@@ -65,6 +65,7 @@ describe('native compiled-core guard', () => {
 				'mocha.init.js',
 				'perPidRoot.js',
 				'perFileDatabaseTeardown.js',
+				'restoreChildGuard.js',
 				'nativeModules.mts',
 				'rocksdbBindings.mts',
 				'packageBindings.mts',

@@ -10,6 +10,9 @@ const RESTORE_CHILD_SLOT_FILE = '.restore-child.lock';
 const OUTPUT_CAP_BYTES = 64 * 1024;
 const DEFAULT_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 const AUTHORIZE_TIMEOUT_MS = 30_000;
+// A child that has reported is only tearing down. RocksDB's exit-time close of a database that failed its
+// close can wait out background-error back-offs, so it gets time, but never the timeout's 24 hours.
+const EXIT_AFTER_OUTCOME_MS = 30_000;
 const DEFAULT_HEAP_MB = 1024;
 // Native budgets for the child's own RocksDB handles. The server's default (25% of memory) is per
 // process, so inheriting it would let one child double the instance's block cache.
@@ -57,6 +60,8 @@ export interface RestoreChildOptions {
 	/** When set, the child re-reads the receipt and proceeds only if it still names this attempt. */
 	receipt?: ReceiptAuthorization;
 	timeoutMs?: number;
+	/** How long a child that has reported its result may take to exit before it is killed. */
+	exitGraceMs?: number;
 	heapMb?: number;
 	/**
 	 * Called when the child is about to destroy the target, before it may; the child waits for it.
@@ -115,6 +120,9 @@ function capped(stream: NodeJS.ReadableStream | null): () => string {
 	return () => text;
 }
 
+/** Children this process forked that have not exited yet. */
+export const liveRestoreChildren = new Set<ChildProcess>();
+
 function killGroup(child: ChildProcess): void {
 	try {
 		if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, 'SIGKILL');
@@ -139,8 +147,10 @@ function registerChildGroup(child: ChildProcess): (() => void) | undefined {
 
 /**
  * Runs one command in a bounded child process and returns its result. Child death of any kind —
- * signal, non-zero exit, timeout, refusal — rejects; nothing the child left behind is cleaned up
- * here, because the receipt, marker and pins that protect the target are the parent's, unchanged.
+ * signal, non-zero exit, timeout, refusal — rejects, except the runner's own kill of a child that had
+ * already reported its result: every command finishes and checks its work before reporting. Nothing
+ * the child left behind is cleaned up here, because the receipt, marker and pins that protect the
+ * target are the parent's, unchanged.
  */
 export function runRestoreChild<T = any>(
 	command: RestoreChildCommand,
@@ -168,6 +178,7 @@ export function runRestoreChild<T = any>(
 		} catch (error) {
 			return reject(new RestoreChildError(`Could not start the restore child for ${command}`, undefined, error));
 		}
+		liveRestoreChildren.add(child);
 		const unregister = registerChildGroup(child);
 		const stdout = capped(child.stdout);
 		const stderr = capped(child.stderr);
@@ -176,24 +187,35 @@ export function runRestoreChild<T = any>(
 		let outcome: ChildToParent | undefined;
 		// a failure is settled from the exit handler, so a retry never races the child it is replacing
 		let failure: Error | undefined;
+		let exitWait: NodeJS.Timeout | undefined;
+		let killed = false;
+		// once: a failed group kill falls back to child.kill(), whose failure emits 'error' synchronously
+		const kill = () => {
+			if (killed) return;
+			killed = true;
+			killGroup(child);
+		};
 		const settle = (error: Error | undefined, value?: T) => {
 			if (settled) return;
 			settled = true;
 			clearTimeout(timer);
+			clearTimeout(exitWait);
+			liveRestoreChildren.delete(child);
 			unregister?.();
 			if (error) reject(Object.assign(error, { destructionBegan: destructionPermitted }));
 			else resolve(value as T);
 		};
 		const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+		const grace = options.exitGraceMs ?? EXIT_AFTER_OUTCOME_MS;
 		let timedOut = false;
 		const timer = setTimeout(() => {
 			timedOut = true;
-			killGroup(child);
+			kill();
 		}, timeoutMs);
 		child.on('message', (message: ChildToParent) => {
-			// after a timeout or failure the claim may already be released: a late child gets nothing
-			if (settled || timedOut || failure) {
-				if (message?.type === 'ready' || message?.type === 'destroying') killGroup(child);
+			// after a timeout, failure or report the claim may already be released: a late child gets nothing
+			if (settled || timedOut || failure || outcome) {
+				if (message?.type === 'ready' || message?.type === 'destroying') kill();
 				return;
 			}
 			if (message?.type === 'ready') {
@@ -206,7 +228,7 @@ export function runRestoreChild<T = any>(
 					child.send({ type: 'proceed' } satisfies ParentToChild);
 				} catch (error) {
 					failure = new RestoreChildError(`Could not mark the target before ${command} destroyed it`, undefined, error);
-					killGroup(child);
+					kill();
 				}
 			} else if (message?.type === 'refused') {
 				outcome = message;
@@ -221,22 +243,24 @@ export function runRestoreChild<T = any>(
 				);
 			} else if (message?.type === 'result' || message?.type === 'error') {
 				outcome = message;
+				exitWait = setTimeout(() => {
+					logger.warn?.(
+						`The restore child running ${command} reported but had not exited after ${grace}ms; killing it`
+					);
+					kill();
+				}, grace);
 			}
 		});
 		child.on('error', (error) => {
 			failure ??= new RestoreChildError(`The restore child running ${command} failed`, undefined, error);
 			// a child that never spawned emits no exit
 			if (child.pid === undefined) return settle(failure);
-			killGroup(child);
+			kill();
 		});
 		child.on('exit', (code, signal) => {
 			if (failure) return settle(failure);
-			if (timedOut) {
-				return settle(
-					new RestoreChildError(`The restore child running ${command} did not finish within ${timeoutMs}ms`)
-				);
-			}
-			if (outcome?.type === 'result' && code === 0) return settle(undefined, outcome.result);
+			// a report precedes any kill (later messages are ignored): only its teardown was cut short
+			if (outcome?.type === 'result' && (code === 0 || killed)) return settle(undefined, outcome.result);
 			if (outcome?.type === 'error') {
 				const error: any =
 					outcome.statusCode && outcome.statusCode < 500
@@ -244,6 +268,11 @@ export function runRestoreChild<T = any>(
 						: new RestoreChildError(outcome.message, outcome.statusCode);
 				if (outcome.phase) error.phase = outcome.phase;
 				return settle(error);
+			}
+			if (timedOut) {
+				return settle(
+					new RestoreChildError(`The restore child running ${command} did not finish within ${timeoutMs}ms`)
+				);
 			}
 			const tail = stderr().trim().split('\n').slice(-5).join('\n');
 			logger.debug?.(`restore child output for ${command}`, { stdout: stdout(), stderr: stderr() });

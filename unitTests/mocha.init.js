@@ -43,6 +43,7 @@ const fs = require('fs-extra');
 const { isMainThread } = require('worker_threads');
 const { materializePerPidRoot, removePerPidRoot, ENV_DIR_PATH, PID_DIR_PATH } = require('./perPidRoot.js');
 const { installPerFileDatabaseTeardown, assertNativeCoreTree } = require('./perFileDatabaseTeardown.js');
+const { releaseRestoreChildSlot } = require('./restoreChildGuard.js');
 
 /**
  * Fail a mocha run that dies mid-flight instead of letting it look like a pass.
@@ -81,6 +82,13 @@ module.exports.mochaHooks = () => {
 			const root = this.test.parent;
 			observedTotal = root.total();
 			installPerFileDatabaseTeardown(root);
+		},
+		async afterEach() {
+			const released = await releaseRestoreChildSlot();
+			if (!released) return;
+			const test = this.currentTest;
+			if (test?.err) test.err.message += ` (${released})`;
+			else console.error(`${test?.fullTitle()}: ${released}`);
 		},
 	};
 };

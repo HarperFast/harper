@@ -130,7 +130,10 @@ restored generation is usable.
   → prove, so a native abort on untrusted data costs only the child. It takes the instance slot and the
   target's `<key>.child.lock`, waits for `authorize`, and exits untouched if its receipt names another
   attempt. It sends `destroying` and waits for the marker before its purge, so the marker exists
-  exactly when destruction may have begun.
+  exactly when destruction may have begun. A child whose IPC channel is open never exits on its own,
+  and its exit can stall in native teardown (RocksDB retrying a close that failed), so the runner
+  kills one that has not exited `EXIT_AFTER_OUTCOME_MS` after it reported; the run still settles from
+  `exit`, so a retry never meets the child's locks.
 - **Receipts (`<key>.intent`).** Written under the lock before anything destructive; `committed`, with
   the evidence, before the marker clears; deleted last, only by its `operation_id`. Clearing the marker
   is the publication boundary: before it a failure leaves the target blocked and rerunnable; after it

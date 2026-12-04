@@ -3,12 +3,13 @@
 require('../testUtils');
 const assert = require('node:assert');
 const { execFileSync, fork } = require('node:child_process');
-const { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { fileLockRelease, RocksDatabase, tryFileLock } = require('@harperfast/rocksdb-js');
 const { setupTestDBPath } = require('../testUtils');
 const { waitFor } = require('../waitFor.js');
+const { releaseRestoreChildSlot } = require('../restoreChildGuard.js');
 const { writeUnsupportedTableFormat } = require('./fixtures/backupFiles.js');
 const { closeDatabase, table } = require('#src/resources/databases');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
@@ -130,7 +131,11 @@ describeUnlessLmdb('restore child', function () {
 	}
 
 	// A child started outside the runner, so a test controls when, and whether, it is authorized.
-	async function startHeldChild({ slotLockPath = join(tempDir, `slot-${held.size}.lock`), targetLockPath } = {}) {
+	async function startHeldChild({
+		slotLockPath = join(tempDir, `slot-${held.size}.lock`),
+		targetLockPath,
+		beforeReady,
+	} = {}) {
 		const spec = {
 			slotLockPath,
 			targetLockPath,
@@ -145,6 +150,7 @@ describeUnlessLmdb('restore child', function () {
 		held.add(child);
 		child.messages = [];
 		child.on('message', (message) => child.messages.push(message));
+		beforeReady?.(child);
 		const deadline = setTimeout(() => child.kill('SIGKILL'), HELD_CHILD_MAX_MS);
 		deadline.unref();
 		child.exited = new Promise((resolve) =>
@@ -248,6 +254,18 @@ describeUnlessLmdb('restore child', function () {
 	});
 
 	describe('receipt authorization', function () {
+		it('takes an authorize sent before it listens for one', async function () {
+			// Node holds an IPC message until the child adds a listener, so no order of the two loses it
+			const child = await startHeldChild({
+				beforeReady: (forked) => forked.send({ type: 'authorize', command: 'verify', args: verifyArgs() }),
+			});
+			assert.deepStrictEqual(await child.exited, { code: 0, signal: null });
+			assert.deepStrictEqual(
+				child.messages.map((message) => message.type),
+				['ready', 'result']
+			);
+		});
+
 		it('exits without touching the target when the receipt it was started for is not on disk', async function () {
 			const target = targetWithSentinel('no-receipt');
 			const before = snapshotTree(target);
@@ -343,6 +361,25 @@ describeUnlessLmdb('restore child', function () {
 	});
 
 	(isPosix ? describe : describe.skip)('bounded lifetime', function () {
+		let stalledRuns = 0;
+		/** Runs a command in a child whose exit blocks forever once its command is done. */
+		function runStalledExit(args, options) {
+			const pidFile = join(tempDir, `stalled-exit-${stalledRuns++}.pid`);
+			const savedExecArgv = process.execArgv;
+			process.execArgv = [...savedExecArgv, '--require', require.resolve('./fixtures/stalledExitRestoreChild.cjs')];
+			process.env.HARPER_STALLED_CHILD_PID_FILE = pidFile;
+			try {
+				return {
+					pending: runRestoreChild('verify', args, options),
+					pidFile,
+					pid: () => Number(readFileSync(pidFile, 'utf8')),
+				};
+			} finally {
+				process.execArgv = savedExecArgv;
+				delete process.env.HARPER_STALLED_CHILD_PID_FILE;
+			}
+		}
+
 		it('kills a child that outlives its timeout, and frees the slot', async function () {
 			const pending = runRestoreChild('verify', verifyArgs(), { timeoutMs: 2000 });
 			const settled = pending.then(
@@ -359,6 +396,38 @@ describeUnlessLmdb('restore child', function () {
 			const outcome = await settled;
 			assert.match(outcome?.message ?? String(outcome), /did not finish within 2000ms/);
 			await waitFor(() => !alive(pid), { timeout: CHILD_START_MS, message: `child ${pid} survived its timeout` });
+			assert.deepStrictEqual(await runRestoreChild('verify', verifyArgs()), { ok: true });
+		});
+
+		it('kills a child that reported its result but never exits, keeps the result, and frees the slot', async function () {
+			const { pending, pid } = runStalledExit(verifyArgs(), { exitGraceMs: 1000, timeoutMs: 30000 });
+			assert.deepStrictEqual(await pending, { ok: true });
+			assert.ok(!alive(pid()), `child ${pid()} was settled while still alive`);
+			assert.deepStrictEqual(await runRestoreChild('verify', verifyArgs()), { ok: true }, 'the slot is free');
+		});
+
+		it('kills a child that reported an error but never exits, and rejects with that error', async function () {
+			const { pending, pid } = runStalledExit(
+				{ ...verifyArgs(), backupId: backupId + 1000 },
+				{ exitGraceMs: 1000, timeoutMs: 30000 }
+			);
+			await assert.rejects(pending, /Backup \d+ of database '\w+' .*\(corrupt backup\)/);
+			assert.ok(!alive(pid()), 'the child was settled while still alive');
+			assert.deepStrictEqual(await runRestoreChild('verify', verifyArgs()), { ok: true }, 'the slot is free');
+		});
+
+		it('kills a restore child still running after a test, so the next one is admitted', async function () {
+			const { pending, pidFile, pid } = runStalledExit(verifyArgs(), { exitGraceMs: 120000, timeoutMs: 120000 });
+			const settled = pending.then(
+				() => 'resolved',
+				(error) => error.message
+			);
+			await waitFor(() => existsSync(pidFile), { timeout: CHILD_START_MS, message: 'the child never started' });
+			assert.strictEqual(
+				await releaseRestoreChildSlot(100),
+				`restore child ${pid()} was still running 100ms after the test; killed it`
+			);
+			assert.match(await settled, /SIGKILL/);
 			assert.deepStrictEqual(await runRestoreChild('verify', verifyArgs()), { ok: true });
 		});
 

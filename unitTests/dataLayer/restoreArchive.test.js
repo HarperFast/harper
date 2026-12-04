@@ -22,6 +22,7 @@ const { basename, dirname, join, relative } = require('node:path');
 const { Readable } = require('node:stream');
 const { gunzipSync, gzipSync } = require('node:zlib');
 const { Packr, unpack } = require('msgpackr');
+const { fileLockRelease, tryFileLock } = require('@harperfast/rocksdb-js');
 const tarStream = require('tar-stream');
 const { JOB_STATUS_ENUM, SYSTEM_TABLE_NAMES } = require('#src/utility/hdbTerms');
 const {
@@ -89,7 +90,7 @@ const { reconcileInterruptedJobs, settleAbandonedJob } = require('#src/server/jo
 const restoreChildRunnerModule = require('#js/dataLayer/restoreChildRunner');
 const archiveStagingModule = require('#js/dataLayer/archiveStaging');
 const { waitFor } = require('../waitFor.js');
-const { runRestoreChild } = restoreChildRunnerModule;
+const { restoreChildSlotLockPath, runRestoreChild } = restoreChildRunnerModule;
 
 const describeUnlessLmdb = process.env.HARPER_STORAGE_ENGINE === 'lmdb' ? describe.skip : describe;
 
@@ -534,8 +535,10 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 					restoredFrom: 'upload',
 				});
 
+			// bounded well inside the test's own timeout, so a stalled child fails this test and frees the slot
+			const bounded = { timeoutMs: 60000 };
 			const whole = await stage();
-			await runRestoreChild('prove-staged', { stagingDir: whole.stagingDir, databaseName: fixture.name });
+			await runRestoreChild('prove-staged', { stagingDir: whole.stagingDir, databaseName: fixture.name }, bounded);
 			const proven = readStagedRecord(whole.stagingDir);
 			assert.strictEqual(proven.state, 'proven');
 			assert.ok(proven.evidence.stores_read.includes('leftover_family'), JSON.stringify(proven.evidence.stores_read));
@@ -552,10 +555,13 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			contents[8] ^= 0xff;
 			writeFileSync(familyTables[0], contents);
 			await assert.rejects(
-				runRestoreChild('prove-staged', { stagingDir: damaged.stagingDir, databaseName: fixture.name }),
+				runRestoreChild('prove-staged', { stagingDir: damaged.stagingDir, databaseName: fixture.name }, bounded),
 				// RocksDB itself may meet the damaged block first, when the proof's stamp flushes on close
 				/could not read its store 'leftover_family'|block checksum mismatch/
 			);
+			const slot = tryFileLock(restoreChildSlotLockPath());
+			if (slot) fileLockRelease(slot);
+			assert.ok(slot, 'the failed proof left no child holding the instance slot');
 			for (const area of stagingLeft(fixture.name)) rmSync(area, { recursive: true, force: true });
 		});
 
