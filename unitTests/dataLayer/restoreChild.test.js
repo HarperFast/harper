@@ -2,7 +2,7 @@
 
 require('../testUtils');
 const assert = require('node:assert');
-const { execFileSync, fork } = require('node:child_process');
+const { execFileSync, fork, spawnSync } = require('node:child_process');
 const { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
@@ -362,12 +362,12 @@ describeUnlessLmdb('restore child', function () {
 
 	(isPosix ? describe : describe.skip)('bounded lifetime', function () {
 		let stalledRuns = 0;
-		/** Runs a command in a child whose exit blocks forever once its command is done. */
-		function runStalledExit(args, options) {
+		function runStalledExit(args, options, lateMessage) {
 			const pidFile = join(tempDir, `stalled-exit-${stalledRuns++}.pid`);
 			const savedExecArgv = process.execArgv;
 			process.execArgv = [...savedExecArgv, '--require', require.resolve('./fixtures/stalledExitRestoreChild.cjs')];
 			process.env.HARPER_STALLED_CHILD_PID_FILE = pidFile;
+			if (lateMessage) process.env.HARPER_STALLED_CHILD_LATE_MESSAGE = lateMessage;
 			try {
 				return {
 					pending: runRestoreChild('verify', args, options),
@@ -377,6 +377,7 @@ describeUnlessLmdb('restore child', function () {
 			} finally {
 				process.execArgv = savedExecArgv;
 				delete process.env.HARPER_STALLED_CHILD_PID_FILE;
+				delete process.env.HARPER_STALLED_CHILD_LATE_MESSAGE;
 			}
 		}
 
@@ -400,19 +401,52 @@ describeUnlessLmdb('restore child', function () {
 		});
 
 		it('kills a child that reported its result but never exits, keeps the result, and frees the slot', async function () {
-			const { pending, pid } = runStalledExit(verifyArgs(), { exitGraceMs: 1000, timeoutMs: 30000 });
+			const started = performance.now();
+			const { pending, pid } = runStalledExit(verifyArgs(), { exitGraceMs: 1000, timeoutMs: 60000 });
 			assert.deepStrictEqual(await pending, { ok: true });
+			assert.ok(performance.now() - started < 15000, 'the grace, not the timeout, ended the child');
 			assert.ok(!alive(pid()), `child ${pid()} was settled while still alive`);
 			assert.deepStrictEqual(await runRestoreChild('verify', verifyArgs()), { ok: true }, 'the slot is free');
 		});
 
 		it('kills a child that reported an error but never exits, and rejects with that error', async function () {
+			const started = performance.now();
 			const { pending, pid } = runStalledExit(
 				{ ...verifyArgs(), backupId: backupId + 1000 },
-				{ exitGraceMs: 1000, timeoutMs: 30000 }
+				{ exitGraceMs: 1000, timeoutMs: 60000 }
 			);
 			await assert.rejects(pending, /Backup \d+ of database '\w+' .*\(corrupt backup\)/);
+			assert.ok(performance.now() - started < 15000, 'the grace, not the timeout, ended the child');
 			assert.ok(!alive(pid()), 'the child was settled while still alive');
+			assert.deepStrictEqual(await runRestoreChild('verify', verifyArgs()), { ok: true }, 'the slot is free');
+		});
+
+		it('rejects a result whose child then asks to destroy, never letting it', async function () {
+			let marked = false;
+			const { pending } = runStalledExit(
+				verifyArgs(),
+				{ exitGraceMs: 60000, timeoutMs: 60000, beforeDestruction: () => (marked = true) },
+				'destroying'
+			);
+			await assert.rejects(pending, /reported a result, then exited on SIGKILL during teardown/);
+			assert.strictEqual(marked, false);
+			assert.deepStrictEqual(await runRestoreChild('verify', verifyArgs()), { ok: true }, 'the slot is free');
+		});
+
+		it('kills a refused child that never exits, and still reports the refusal', async function () {
+			const target = join(tempDir, 'stalled-refusal-target');
+			const holder = await startHeldChild({ targetLockPath: restoreChildLockPath(target) });
+			const started = performance.now();
+			const { pending, pid } = runStalledExit(verifyArgs(), {
+				databasePath: target,
+				exitGraceMs: 1000,
+				timeoutMs: 60000,
+			});
+			await assert.rejects(pending, (error) => error.statusCode === 409);
+			assert.ok(performance.now() - started < 15000, 'the grace, not the timeout, ended the child');
+			assert.ok(!alive(pid()), 'the child was settled while still alive');
+			holder.kill('SIGKILL');
+			await holder.exited;
 			assert.deepStrictEqual(await runRestoreChild('verify', verifyArgs()), { ok: true }, 'the slot is free');
 		});
 
@@ -429,6 +463,34 @@ describeUnlessLmdb('restore child', function () {
 			);
 			assert.match(await settled, /SIGKILL/);
 			assert.deepStrictEqual(await runRestoreChild('verify', verifyArgs()), { ok: true });
+		});
+
+		it('fails the run, not the rest of it, when a passing test leaves a restore child running', function () {
+			const result = spawnSync(
+				process.execPath,
+				[
+					require.resolve('mocha/bin/mocha.js'),
+					require.resolve('./fixtures/leakedRestoreChild.spec.cjs'),
+					'--no-config',
+					'--require',
+					require.resolve('../mocha.init.js'),
+					'--exit',
+				],
+				{
+					cwd: join(__dirname, '../..'),
+					encoding: 'utf8',
+					timeout: 90000,
+					env: { ...process.env, LEAK_FIXTURE_DIR: tempDir },
+				}
+			);
+			assert.notStrictEqual(result.status, 0, result.stdout + result.stderr);
+			assert.match(result.stdout, /the next test ran/);
+			assert.match(result.stdout, /2 passing/);
+			assert.match(
+				result.stderr,
+				/A test passed but left a restore child running: .*starts a restore child.*: restore child \d+ was still running 10000ms after the test; killed it/
+			);
+			assert.ok(!alive(Number(readFileSync(join(tempDir, 'leaked.pid'), 'utf8'))));
 		});
 
 		it('kills a child whose destroying message arrives after the run settled, and never lets it destroy', async function () {

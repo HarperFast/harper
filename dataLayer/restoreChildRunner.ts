@@ -60,7 +60,7 @@ export interface RestoreChildOptions {
 	/** When set, the child re-reads the receipt and proceeds only if it still names this attempt. */
 	receipt?: ReceiptAuthorization;
 	timeoutMs?: number;
-	/** How long a child that has reported its result may take to exit before it is killed. */
+	/** How long a child that has reported may take to exit before it is killed. */
 	exitGraceMs?: number;
 	heapMb?: number;
 	/**
@@ -120,8 +120,9 @@ function capped(stream: NodeJS.ReadableStream | null): () => string {
 	return () => text;
 }
 
-/** Children this process forked that have not exited yet. */
-export const liveRestoreChildren = new Set<ChildProcess>();
+// global, so the unit-test harness sees children of the source and the compiled runner, however loaded
+const liveRestoreChildren: Set<ChildProcess> = ((globalThis as any)[Symbol.for('harper.liveRestoreChildren')] ??=
+	new Set());
 
 function killGroup(child: ChildProcess): void {
 	try {
@@ -147,8 +148,8 @@ function registerChildGroup(child: ChildProcess): (() => void) | undefined {
 
 /**
  * Runs one command in a bounded child process and returns its result. Child death of any kind —
- * signal, non-zero exit, timeout, refusal — rejects, except the runner's own kill of a child that had
- * already reported its result: every command finishes and checks its work before reporting. Nothing
+ * signal, non-zero exit, timeout, refusal — rejects, except the runner's own kill of a child whose
+ * teardown outlived its reported result: every command finishes and checks its work before reporting. Nothing
  * the child left behind is cleaned up here, because the receipt, marker and pins that protect the
  * target are the parent's, unchanged.
  */
@@ -189,6 +190,8 @@ export function runRestoreChild<T = any>(
 		let failure: Error | undefined;
 		let exitWait: NodeJS.Timeout | undefined;
 		let killed = false;
+		// the runner's own timer killed a child that had reported, so only its teardown was cut short
+		let teardownCut = false;
 		// once: a failed group kill falls back to child.kill(), whose failure emits 'error' synchronously
 		const kill = () => {
 			if (killed) return;
@@ -210,8 +213,16 @@ export function runRestoreChild<T = any>(
 		let timedOut = false;
 		const timer = setTimeout(() => {
 			timedOut = true;
+			if (outcome && !killed) teardownCut = true;
 			kill();
 		}, timeoutMs);
+		const awaitExit = () => {
+			exitWait = setTimeout(() => {
+				logger.warn?.(`The restore child running ${command} reported but had not exited after ${grace}ms; killing it`);
+				if (!killed) teardownCut = true;
+				kill();
+			}, grace);
+		};
 		child.on('message', (message: ChildToParent) => {
 			// after a timeout, failure or report the claim may already be released: a late child gets nothing
 			if (settled || timedOut || failure || outcome) {
@@ -241,26 +252,23 @@ export function runRestoreChild<T = any>(
 					),
 					{ refused: message.reason }
 				);
+				awaitExit();
 			} else if (message?.type === 'result' || message?.type === 'error') {
 				outcome = message;
-				exitWait = setTimeout(() => {
-					logger.warn?.(
-						`The restore child running ${command} reported but had not exited after ${grace}ms; killing it`
-					);
-					kill();
-				}, grace);
+				awaitExit();
 			}
 		});
 		child.on('error', (error) => {
-			failure ??= new RestoreChildError(`The restore child running ${command} failed`, undefined, error);
+			// after a report this is the kill failing, which must not replace what the child reported
+			if (!outcome) failure ??= new RestoreChildError(`The restore child running ${command} failed`, undefined, error);
 			// a child that never spawned emits no exit
 			if (child.pid === undefined) return settle(failure);
 			kill();
 		});
 		child.on('exit', (code, signal) => {
 			if (failure) return settle(failure);
-			// a report precedes any kill (later messages are ignored): only its teardown was cut short
-			if (outcome?.type === 'result' && (code === 0 || killed)) return settle(undefined, outcome.result);
+			if (outcome?.type === 'result' && (code === 0 || (teardownCut && signal === 'SIGKILL')))
+				return settle(undefined, outcome.result);
 			if (outcome?.type === 'error') {
 				const error: any =
 					outcome.statusCode && outcome.statusCode < 500
@@ -278,7 +286,7 @@ export function runRestoreChild<T = any>(
 			logger.debug?.(`restore child output for ${command}`, { stdout: stdout(), stderr: stderr() });
 			settle(
 				new RestoreChildError(
-					`The restore child running ${command} exited ${signal ? `on ${signal}` : `with code ${code}`} without a result${tail ? `: ${tail}` : ''}`
+					`The restore child running ${command} ${outcome ? 'reported a result, then ' : ''}exited ${signal ? `on ${signal}` : `with code ${code}`} ${outcome ? 'during teardown' : 'without a result'}${tail ? `: ${tail}` : ''}`
 				)
 			);
 		});

@@ -65,6 +65,7 @@ const resultsPath = process.env.HARPER_UNIT_RESULTS;
 let pendingResults;
 let activeRuns = 0;
 let resultFiles;
+const leakedRestoreChildren = [];
 delete process.env.HARPER_UNIT_RESULTS;
 
 function registerRootRemoval() {
@@ -84,11 +85,13 @@ module.exports.mochaHooks = () => {
 			installPerFileDatabaseTeardown(root);
 		},
 		async afterEach() {
+			this.timeout(0);
 			const released = await releaseRestoreChildSlot();
 			if (!released) return;
 			const test = this.currentTest;
 			if (test?.err) test.err.message += ` (${released})`;
-			else console.error(`${test?.fullTitle()}: ${released}`);
+			// a passing test cannot be failed from here without skipping the rest; the run fails instead
+			else leakedRestoreChildren.push(`${test?.fullTitle()}: ${released}`);
 		},
 	};
 };
@@ -117,6 +120,11 @@ module.exports.mochaGlobalTeardown = function () {
 					assertNativeCoreTree();
 				} catch (error) {
 					fs.writeSync(2, `${error.stack ?? error}\n`);
+					if (failures && typeof failures === 'object') failures.failureCount++;
+					else failures = (failures || 0) + 1;
+				}
+				for (const leak of leakedRestoreChildren.splice(0)) {
+					fs.writeSync(2, `A test passed but left a restore child running: ${leak}\n`);
 					if (failures && typeof failures === 'object') failures.failureCount++;
 					else failures = (failures || 0) + 1;
 				}

@@ -535,7 +535,6 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 					restoredFrom: 'upload',
 				});
 
-			// bounded well inside the test's own timeout, so a stalled child fails this test and frees the slot
 			const bounded = { timeoutMs: 60000 };
 			const whole = await stage();
 			await runRestoreChild('prove-staged', { stagingDir: whole.stagingDir, databaseName: fixture.name }, bounded);

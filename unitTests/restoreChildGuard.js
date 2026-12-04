@@ -2,30 +2,15 @@
 
 /**
  * A restore child that outlives its test keeps the instance slot (`.restore-child.lock`), and every
- * later restore or backup verification in the run is refused with 409: one stalled child once failed
- * 133 tests across four files. After each test, a child the runner still has live once the grace has
- * passed is killed. It reports rather than throws: a failing root `afterEach` makes Mocha skip every
- * later test.
+ * later restore or backup verification in the run is refused with 409. After each test, a child the
+ * runner still has live once the grace has passed is killed. It reports rather than throws: a failing
+ * root `afterEach` makes Mocha skip every later test.
  */
 const RELEASE_GRACE_MS = 10_000;
 const KILL_WAIT_MS = 10_000;
-let runnerPaths;
 
-// Reads only a runner a test already loaded: the source lane can hold both the TypeScript and the
-// compiled copy, and this guard must load neither.
 function liveChildren() {
-	runnerPaths ??= [
-		...new Set(
-			['#src', '#js'].flatMap((prefix) => {
-				try {
-					return [require.resolve(`${prefix}/dataLayer/restoreChildRunner`)];
-				} catch {
-					return [];
-				}
-			})
-		),
-	];
-	return runnerPaths.flatMap((path) => [...(require.cache[path]?.exports.liveRestoreChildren ?? [])]);
+	return [...(globalThis[Symbol.for('harper.liveRestoreChildren')] ?? [])];
 }
 
 async function exitedWithin(ms) {
@@ -37,16 +22,18 @@ async function exitedWithin(ms) {
 	return true;
 }
 
-/** Undefined when no restore child is left running; otherwise what was found and done. */
 async function releaseRestoreChildSlot(graceMs = RELEASE_GRACE_MS) {
 	if (await exitedWithin(graceMs)) return;
 	const left = liveChildren();
 	for (const child of left) {
 		try {
 			// the runner starts each child as its own process group, except on Windows
-			process.kill(process.platform === 'win32' ? child.pid : -child.pid, 'SIGKILL');
+			if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, 'SIGKILL');
+			else child.kill('SIGKILL');
 		} catch {
-			child.kill('SIGKILL');
+			try {
+				child.kill('SIGKILL');
+			} catch {}
 		}
 	}
 	const ended = await exitedWithin(KILL_WAIT_MS);
