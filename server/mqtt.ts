@@ -40,7 +40,12 @@ import {
 } from './serverHelpers/webSocketAdmission.ts';
 import { isLocalPeerAddress } from './serverHelpers/peerAddress.ts';
 import { isBun } from './serverHelpers/Request.ts';
-import { DatabaseGenerationChangedError, ResumeHistoryUnavailableError } from '../utility/errors/hdbError.ts';
+import {
+	DatabaseGenerationChangedError,
+	ResumeHistoryUnavailableError,
+	SubscriptionOverflowError,
+} from '../utility/errors/hdbError.ts';
+import { METRIC } from '../resources/analytics/metadata.ts';
 import {
 	assertNoDeferredCredentialRejection,
 	getAuthenticationRejectedInPlace,
@@ -717,6 +722,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	let session: DurableSubscriptionsSession;
 	function closeConnection(error?: Error) {
 		try {
+			if (error instanceof SubscriptionOverflowError) recordAction(1, METRIC.SUBSCRIPTION_OVERFLOW, 'mqtt');
 			if (mqttOptions.protocolVersion >= 5) {
 				const packet: any = {
 					cmd: 'disconnect',
@@ -726,6 +732,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 				const describable =
 					error instanceof DatabaseGenerationChangedError ||
 					error instanceof ResumeHistoryUnavailableError ||
+					error instanceof SubscriptionOverflowError ||
 					hasClientSafeMessage(error);
 				const reasonString =
 					describable && error.message && sendProblemInformation ? boundedReasonString(error.message) : undefined;

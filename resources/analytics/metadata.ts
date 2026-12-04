@@ -15,6 +15,7 @@ export const METRIC = {
 	EVENT_LOOP_DELAY: 'event-loop-delay',
 	REQUEST_TIME: 'request-time',
 	DURATION_BY_THREAD: 'duration-by-thread',
+	SUBSCRIPTION_OVERFLOW: 'subscription-overflow',
 } as const;
 
 export type BuiltInMetricName = (typeof METRIC)[keyof typeof METRIC];

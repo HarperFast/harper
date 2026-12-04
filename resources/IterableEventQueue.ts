@@ -1,4 +1,5 @@
 import { EventEmitter } from 'events';
+import { SubscriptionOverflowError } from '../utility/errors/hdbError.ts';
 
 /**
  * Set on a queue class whose end() always closes it (emitting 'close'), so a consumer that listens for
@@ -33,6 +34,13 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 	 * the queue closes, after its 'close' listeners, rather than adding one more listener per queue.
 	 */
 	consumer: { wake(): void; closed(): void } | null = null;
+	/** Most events a consumer may leave queued; a send past `queueCeiling` closes the queue. Unlimited unless set. */
+	declare maxQueued: number;
+	/**
+	 * `maxQueued` plus the events that were already queued when the limit was set, which then count down as the
+	 * consumer takes them, so the limit applies to what is queued after it was set.
+	 */
+	declare queueCeiling: number;
 	constructor() {
 		super();
 		(this as any)._events = new (EventSlots as any)();
@@ -55,9 +63,21 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 			this.emit('data', message);
 		} else {
 			if (!this.queue) this.queue = [];
-			if (this.queue.push(message) === 1) this.consumer?.wake();
+			const queued = this.queue.push(message);
+			if (queued === 1) this.consumer?.wake();
+			else if (queued > this.queueCeiling) return this.overflow();
 		}
 		return true;
+	}
+	/** Sets the limit, counting only what is queued after this call against it. */
+	limitQueued(maxQueued: number) {
+		this.maxQueued = maxQueued;
+		this.queueCeiling = maxQueued + (this.queue?.length ?? 0);
+	}
+	/** Ends a queue whose consumer fell too far behind, rather than holding more for it. */
+	overflow(): false {
+		this.close(new SubscriptionOverflowError() as any);
+		return false;
 	}
 	/**
 	 * Permanently close the queue. A final message is delivered before iteration ends when supplied. The queue
@@ -91,7 +111,9 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 		// a queue fed at a steady rate holds one message at a time, and V8 shifts a one-element array several
 		// times slower than it pops one
 		const message = queue?.length === 1 ? queue.pop() : queue?.shift();
-		if (!message && this.drainWaiters > 0) this.emit('drained');
+		if (!message) {
+			if (this.drainWaiters > 0) this.emit('drained');
+		} else if (this.queueCeiling > this.maxQueued) this.queueCeiling--;
 		return message;
 	}
 
@@ -137,6 +159,7 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 		if (eventName === 'data' && !this.hasDataListeners) {
 			this.hasDataListeners = true;
 			while (this.queue?.length > 0) listener(this.queue.shift());
+			if (this.queueCeiling > this.maxQueued) this.queueCeiling = this.maxQueued;
 		}
 		return super.on(eventName, listener);
 	}
@@ -156,6 +179,9 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 		return this.removeListener(eventName, listener);
 	}
 }
+
+IterableEventQueue.prototype.maxQueued = Infinity;
+IterableEventQueue.prototype.queueCeiling = Infinity;
 
 class EventQueueIterator<Event extends object = any> implements AsyncIterator<Event> {
 	queue: IterableEventQueue<Event>;
