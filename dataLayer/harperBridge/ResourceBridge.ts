@@ -77,8 +77,9 @@ export type SearchByConditionsRequest = Query &
 		operator?: Operator;
 	};
 
+const DISTANCES = new Set(['cosine', 'euclidean', 'dotProduct']);
 function validateVectorOperands(condition: DirectCondition) {
-	const { target, text, ef, filterExpansion } = condition;
+	const { target, text, distance, ef, filterExpansion } = condition;
 	if (
 		target !== undefined &&
 		!(Array.isArray(target) && target.length > 0 && target.every((element) => Number.isFinite(element)))
@@ -88,8 +89,11 @@ function validateVectorOperands(condition: DirectCondition) {
 		throw new ClientError(
 			`A condition on "${String(condition.attribute ?? condition.search_attribute)}" can have text or a target, not both`
 		);
-	if ((target !== undefined || text !== undefined) && typeof (condition.value ?? condition.search_value) !== 'number')
+	const value = condition.value !== undefined ? condition.value : condition.search_value;
+	if ((target !== undefined || text !== undefined) && typeof value !== 'number')
 		throw new ClientError('A vector threshold needs a number as its value');
+	if (distance !== undefined && !DISTANCES.has(distance))
+		throw new ClientError(`Unknown distance "${distance}"; use cosine, euclidean or dotProduct`);
 	if (ef !== undefined && !(Number.isInteger(ef) && ef > 0))
 		throw new ClientError('A condition ef must be a positive integer');
 	if (filterExpansion !== undefined && !(Number.isFinite(filterExpansion) && filterExpansion > 0))
@@ -125,7 +129,6 @@ export class ResourceBridge extends BridgeMethods {
 		}
 
 		if (Array.isArray(searchObject.conditions)) searchObject.conditions = searchObject.conditions.map(mapTopCondition);
-		// the validator answers a malformed top-level entry; it does not look inside a group
 		function mapTopCondition(condition: Condition) {
 			return condition == null || typeof condition !== 'object' ? condition : mapCondition(condition);
 		}

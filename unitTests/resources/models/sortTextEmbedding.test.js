@@ -2327,6 +2327,22 @@ describe('Vector search by sort text on an @embed attribute', () => {
 			assert.equal((await fromAsync(Doc.search({ select: ['id'] }))).length, 4);
 		});
 
+		it("searches by its own copy of a tuple's named target and of an attribute path, made before the model call", async () => {
+			const tuple = Object.assign(['embedding', 0.1], { comparator: 'lt', target: queryVector('orchard fruit') });
+			const path = { attribute: ['id'], comparator: 'between', value: [1, 2] };
+			const release = embed.hold();
+			const results = Doc.search({ conditions: [near('orchard fruit'), tuple, path], select: ['content'] });
+			try {
+				await waitFor(() => queryCalls().length === 1);
+				tuple.target.fill(0);
+				tuple.target[2] = 1;
+				path.attribute[0] = 'tag';
+			} finally {
+				release();
+			}
+			assert.deepEqual(contents(await fromAsync(results)), ['apple', 'apricot']);
+		});
+
 		it("searches by its own copy of a tuple condition's array operand, made before the model call", async () => {
 			const between = Object.assign(['id', [1, 2]], { comparator: 'between' });
 			const release = embed.hold();

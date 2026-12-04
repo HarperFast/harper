@@ -174,6 +174,8 @@ describe('search_by_conditions on a vector index', () => {
 			{ text: 'apple' },
 			{ value: '0.2' },
 			{ distance: 'manhattan' },
+			{ distance: '' },
+			{ value: null, search_value: 0.2 },
 			{ ef: 1.5 },
 			{ filterExpansion: -1 },
 		])

@@ -1248,12 +1248,13 @@ function copyConditionOperands(conditions: any[]): any[] {
 	while (pending.length) {
 		for (const condition of pending.pop()) {
 			if (condition == null || typeof condition !== 'object') continue;
+			if (Array.isArray(condition.target)) condition.target = condition.target.slice();
+			if (Array.isArray(condition.attribute)) condition.attribute = condition.attribute.slice();
 			if (Array.isArray(condition)) {
-				if (Array.isArray(condition[1])) condition[1] = condition[1].slice();
+				for (const index of [0, 1]) if (Array.isArray(condition[index])) condition[index] = condition[index].slice();
 				continue;
 			}
 			if (Array.isArray(condition.value)) condition.value = condition.value.slice();
-			if (Array.isArray(condition.target)) condition.target = condition.target.slice();
 			if (Array.isArray(condition.conditions)) pending.push(condition.conditions);
 		}
 	}
@@ -8973,7 +8974,6 @@ export function makeTable(options): TableResourceClass {
 					);
 					(scanTarget as any).checkPermission = false;
 				}
-				// approximate neighbors are no way to choose rows to delete
 				if (TableResource.embedAttributes.length > 0 && (conditionsHaveText(scanTarget) || sortHasText(scanTarget)))
 					throw new ClientError('A delete can not embed text; give its vector condition or sort a target');
 				(scanTarget as any).select = ['$id']; // just get the primary key of each record so we can delete them

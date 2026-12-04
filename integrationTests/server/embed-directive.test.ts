@@ -333,7 +333,6 @@ suite('@embed directive end-to-end with fake Ollama', (ctx: any) => {
 				})
 				.expect(200)
 		).body;
-		// a cutoff between the nearest two, so the threshold keeps exactly one
 		const value = (nearest[0].$distance + nearest[1].$distance) / 2;
 		const search = (condition: object) =>
 			client
