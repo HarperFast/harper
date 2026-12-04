@@ -51,6 +51,13 @@ function mqttListener() {
 		};
 		socket.send = (message) => socket.sends.push(message);
 		socket.on = (event, handler) => (socket.handlers[event] = handler);
+<<<<<<< HEAD
+=======
+		socket.removeListener = (event, handler) => {
+			if (socket.handlers[event] === handler) delete socket.handlers[event];
+		};
+		socket.once = () => {};
+>>>>>>> 3bad68d1b (Drop an MQTT connection the server is closing after ten seconds when no keepalive bounds it)
 		const headers = { 'sec-websocket-protocol': 'mqtt' };
 		listener(
 			socket,

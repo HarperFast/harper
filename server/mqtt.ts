@@ -608,8 +608,17 @@ function refuseDrainingConnect(connection: MqttConnection, protocolVersion: numb
 		closeSocket(socket);
 	}
 }
+<<<<<<< HEAD
 const OVERFLOW_CLOSE_GRACE_MS = 10_000;
 >>>>>>> 5c7abca69 (Credit each wait a replay reader ends, and finish the transport close paths)
+=======
+let closeGrace = 10_000;
+export function setCloseGraceForTests(milliseconds: number): number {
+	const previous = closeGrace;
+	closeGrace = milliseconds;
+	return previous;
+}
+>>>>>>> 3bad68d1b (Drop an MQTT connection the server is closing after ten seconds when no keepalive bounds it)
 function closeSocket(socket) {
 	return socket.close ? socket.close() : socket.end();
 }
@@ -664,8 +673,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		aborted = true;
 		const overflowed = error instanceof SubscriptionOverflowError;
 		if (overflowed) {
-			// the grace below replaces the keepalive, which could drop the connection before a client that reads
-			// again takes its DISCONNECT; any other close keeps the keepalive, which drops a peer that never answers
+			// the keepalive could drop the connection before a client that reads again takes its DISCONNECT
 			session?.stopKeepalive?.();
 			try {
 				recordActionBinary(true, METRIC.SUBSCRIPTION_OVERFLOW, 'mqtt');
@@ -701,10 +709,17 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 			closeSocket(socket);
 =======
 			closing = true;
+<<<<<<< HEAD
 >>>>>>> faaee213b (Close an overflowing MQTT connection only through its DISCONNECT, and arm table subscriptions with the limit fields from construction)
 			if (overflowed) {
 				// a client that stopped reading never takes the end queued behind what was already written to it
 				const dropTimer = setTimeout(dropSocket, OVERFLOW_CLOSE_GRACE_MS, socket).unref();
+=======
+			// A peer that is gone, or stopped reading, never answers the end. Its keepalive drops it then; with none
+			// running (an overflow stopped it, or the client asked for none) this does.
+			if (!session?.keepaliveTimer) {
+				const dropTimer = setTimeout(dropSocket, closeGrace, socket).unref();
+>>>>>>> 3bad68d1b (Drop an MQTT connection the server is closing after ten seconds when no keepalive bounds it)
 				// before the close: a transport can emit 'close' from within it
 				socket.once('close', () => clearTimeout(dropTimer));
 			}
