@@ -6895,7 +6895,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	// The copy-tail duplicate window (replication/DESIGN.md note 8): log frames keyed below it are checked for a tie.
 	// 0 when closed.
 	let copyTailTieBelowKey = 0;
-	let copyStartedOnConnection = false;
+	// the copy source's own log, the one origin whose resume point is the route's cursor
+	let copySourceOriginId: number | undefined;
 	// Not yet readable when the tail's re-delivery of them can arrive.
 	const queuedCopyRows = new Map<string, Map<unknown, { version: number; nodeId: number; blob: any }>>();
 	function releaseQueuedCopyRows(queued: any[]) {
@@ -9163,7 +9164,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						repairWindowMissRunByNode.clear();
 						inCopyMode = true;
 						copyTailTieBelowKey = Infinity;
-						copyStartedOnConnection = true;
 						tiedLogBlobAliases.clear();
 						if (!copyWasAlreadyActive) subscriptionSetupWatchdog?.pause();
 						copiedTablesThisPass.clear(); // reset per-pass reload-marker tracking (harper-pro#495)
@@ -9240,6 +9240,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						copyModeOrderVersion = message[2];
 						copyOriginAnchors = !projectionCopy && recordsOriginCursors() ? parseOriginKeyMap(message[3]) : undefined;
 						copyFromNodeId = getIdOfRemoteNode(remoteNodeName, auditStore);
+						copySourceOriginId = copyFromNodeId;
 						noteCopyStall((tracker) =>
 							tracker.noteCopyStart(
 								copyStartKey(readDbisCursorSync(getDatabaseStores().dbisDB, 'copyCursor', copyFromNodeId), encode)
@@ -13396,8 +13397,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		const budget = options.connection?.blobGapBudget;
 		if (budget && budget.size > 0) budget.resolve(blobGapDeliveryKey(blobId, id, tableName), blobGapGeneration);
 	}
-	// A finished copy's tail resumes by key, so no reconnect re-sends a log entry keyed at or below the durable
-	// cursor: a failed save of one is reported as a hole rather than left silently dangling.
+	// A finished copy resumes its source's own log by key, so no reconnect re-sends an entry of it keyed at or below
+	// the durable cursor: a failed save of one is reported as a hole rather than left silently dangling. Relayed
+	// origins resume from their own cursors, and a closing connection cannot persist the route's hole.
 	async function reportUnreplayableBlobSave(
 		blobId,
 		id,
@@ -13407,18 +13409,15 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	) {
 		if (
 			!STORAGE_IS_ROCKSDB ||
-			!copyStartedOnConnection ||
+			copySourceOriginId === undefined ||
+			originId !== copySourceOriginId ||
 			inCopyMode ||
-			originId === 0 ||
+			wsClosed ||
 			logKey === undefined ||
 			logKey > lastDurableSequenceId
 		)
 			return;
 		markersWithheldRoutes.add(`${remoteNodeName}/${databaseName}`);
-		logger.error?.(
-			`Blob ${blobId} for record ${id} failed below the resume cursor from ${remoteNodeName}; no reconnect re-sends it, so it is recorded as a replication hole until a re-copy fills it`
-		);
-		const closedBefore = wsClosed;
 		if (
 			!(await recordReplicationHole(
 				originId,
@@ -13426,11 +13425,14 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				'blob save failed below the resume cursor',
 				logKey,
 				false
-			)) &&
-			!closedBefore
+			))
 		)
 			logger.error?.(
-				`Could not record the hole for record ${id} from ${remoteNodeName}; it stays dangling and unrecorded`
+				`Blob ${blobId} for record ${id} failed below the resume cursor from ${remoteNodeName} and its hole could not be recorded; the record stays dangling`
+			);
+		else
+			logger.error?.(
+				`Blob ${blobId} for record ${id} failed below the resume cursor from ${remoteNodeName}; no reconnect re-sends it, so it is recorded as a replication hole until the node is recloned`
 			);
 	}
 	function receiveBlobs(
@@ -13583,7 +13585,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						// so the healing reconnect is already in motion (#683).
 						hasBlobGap = true;
 						copyBlobGapped = true;
-						await reportUnreplayableBlobSave(blobId, id, originId, tableName, logKey);
 						return;
 					}
 					// A source-reported 503 would hold below; charge it against the connection's cross-reconnect
