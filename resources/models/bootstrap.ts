@@ -423,14 +423,15 @@ async function applyModels(block: ModelsConfig | null | undefined, isBoot: boole
 			failedKeys.add(key);
 			continue;
 		}
-		// A credential whose variable was set when this entry was built and is unset now was withdrawn (a deleted
-		// or descoped global secret), not mistyped: the backend still holding it stops serving, instead of being
-		// kept as the last known good build the way a failed rebuild is (harper#4471).
+		// A credential whose variable was set when this entry was built and is unset or empty now was withdrawn (a
+		// deleted, emptied or descoped global secret), not mistyped: the backend still holding it stops serving, instead
+		// of being kept as the last known good build the way a failed rebuild is (harper#4471). Empty counts because the
+		// built-ins that require a credential refuse one, so a fresh worker would not build this entry either.
 		const withdrawn = slot ? withdrawnCredential(entry, config, slot) : undefined;
 		if (!isBoot && (!FACTORIES[entry.backend as string] || slot?.builtin === false)) {
 			harperLogger.warn(
 				withdrawn
-					? `models.${kind}.${logicalName}: '${withdrawn}' names an environment variable that is no longer set, ` +
+					? `models.${kind}.${logicalName}: '${withdrawn}' names an environment variable that is now unset or empty, ` +
 							`but a module-backed entry keeps its previous value until Harper restarts`
 					: `models.${kind}.${logicalName}: module-backed entries require a restart to add or change; ` +
 							`keeping the previous projection for this entry`
@@ -442,7 +443,7 @@ async function applyModels(block: ModelsConfig | null | undefined, isBoot: boole
 			if (isBoot) retireSlot(key, slot);
 			else withdrawnSlots.set(key, slot);
 			harperLogger.warn(
-				`models.${kind}.${logicalName}: '${withdrawn}' names an environment variable that is no longer set; ` +
+				`models.${kind}.${logicalName}: '${withdrawn}' names an environment variable that is now unset or empty; ` +
 					`removing the backend built with its previous value`
 			);
 			continue;
@@ -547,21 +548,22 @@ function retireSlot(key: string, slot: InstalledSlot): void {
 	restoreSuppressedHelper(slot.kind, slot.logicalName);
 }
 
-/**
- * The credential field of `entry` written as `${VAR}` that `slot` was built from too, when the variable resolved then
- * and is unset now. A field rewritten to a placeholder that does not resolve is a config error instead.
- */
 function withdrawnCredential(entry: ModelEntry, config: ModelEntry, slot: InstalledSlot): string | undefined {
 	let applied: Record<string, unknown> | undefined;
 	let built: Record<string, unknown> | undefined;
 	for (const field of CREDENTIAL_FIELDS) {
 		const raw = (entry as Record<string, unknown>)[field];
-		if (!isUnresolvedEnvVarPlaceholder(raw) || (config as Record<string, unknown>)[field] !== raw) continue;
+		if (!isUnresolvedEnvVarPlaceholder(raw) || heldCredential((config as Record<string, unknown>)[field], raw))
+			continue;
 		applied ??= JSON.parse(slot.entryJson);
 		built ??= slot.configJson ? JSON.parse(slot.configJson) : {};
-		if (applied![field] === raw && built![field] !== undefined && built![field] !== raw) return field;
+		if (applied![field] === raw && heldCredential(built![field], raw)) return field;
 	}
 	return undefined;
+}
+
+function heldCredential(value: unknown, placeholder: unknown): boolean {
+	return value !== undefined && value !== '' && value !== placeholder;
 }
 
 function installedConfiguration(): Record<string, unknown> | undefined {
