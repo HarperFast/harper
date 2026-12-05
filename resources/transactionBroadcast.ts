@@ -252,6 +252,12 @@ export function missedSinceRegistered(subscription: any): boolean {
  * Holds `subscription`'s events of a transaction until the broadcast dispatches that transaction's last entry from its
  * log: it then calls `subscription.endTransaction(log, key)`, and `endTransaction()` at the end of a pass.
  */
+/** Checked at the end of every drained pass of its database: `subscription.endTransaction()` (`missedSinceRegistered`). */
+export function watchForGaps(subscription: any) {
+	const databaseSubscriptions = subscription.subscriptions?.tables?.envs;
+	if (databaseSubscriptions) (databaseSubscriptions.positioned ??= new Set()).add(subscription);
+}
+
 export function holdUntilTransactionEnds(subscription: any) {
 	const databaseSubscriptions = subscription.subscriptions?.tables?.envs;
 	if (!databaseSubscriptions) return;
@@ -620,6 +626,7 @@ class Subscription extends IterableEventQueue {
 			}
 			if (this.keepsCursors) {
 				releaseHold(this);
+				envSubscriptions?.positioned?.delete(this);
 				this.keepsCursors = false;
 				if (envSubscriptions) releaseLogPositions(envSubscriptions);
 			}
@@ -913,7 +920,22 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 					: undefined;
 			subscriptions.passCapture = undefined;
 		}
-		if (subscriptions.holding?.size > 0) endTransaction(subscriptions, undefined);
+		// a drained pass ends between transactions: a missed entry ends a positioned feed even with nothing after it
+		if (subscriptions.positioned?.size > 0) {
+			for (const subscription of subscriptions.positioned) {
+				if (!subscription.subscriptions) {
+					subscriptions.positioned.delete(subscription);
+					continue;
+				}
+				// a transaction it joined part way through has ended
+				subscription.joinedTransaction = undefined;
+				try {
+					subscription.endTransaction(undefined, undefined);
+				} catch (error) {
+					warn(error);
+				}
+			}
+		}
 		if (subscribersWithTxns) {
 			// any subscribers with open transactions need to have an event to indicate that their transaction has been ended
 			for (const subscription of subscribersWithTxns) {
