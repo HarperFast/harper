@@ -377,8 +377,12 @@ function normalizeIp(ip: string): string {
 	return ip;
 }
 
+const MAPPED_FIRST = 0xffff00000000n;
+const MAPPED_LAST = 0xffffffffffffn;
+
+// comparisons, not shifts: a native IPv6 lookup must not allocate a BigInt
 function mappedIpv4(value: bigint): number {
-	return value >> 32n === 0xffffn ? Number(value & 0xffffffffn) : -1;
+	return value >= MAPPED_FIRST && value <= MAPPED_LAST ? Number(value - MAPPED_FIRST) : -1;
 }
 
 // Every spelling of a mapped address has only zero groups before its ffff group.
@@ -464,10 +468,13 @@ export function parseCidr(cidr: string): ParsedCidr | null {
 	if (v6 === null) return null;
 	if (bits === -1) bits = 128;
 	if (bits > 128) return null;
-	// a shorter prefix spans more than the mapped range, so it stays an IPv6 rule; parseIpv6 drops a zone,
-	// which must not widen a mapped prefix into all of IPv4
-	const mapped = bits === 128 || address.indexOf('%') === -1 ? mappedIpv4(v6) : -1;
-	if (mapped !== -1 && bits >= 96) return ipv4Interval(mapped, bits - 96);
+	// a shorter prefix spans more than the mapped range, so it stays an IPv6 rule
+	const mapped = mappedIpv4(v6);
+	if (mapped !== -1 && bits >= 96) {
+		// parseIpv6 drops a zone; a zone names one host's link, never an IPv4 network
+		if (bits < 128 && address.indexOf('%') !== -1) return null;
+		return ipv4Interval(mapped, bits - 96);
+	}
 	const mask = bits === 0 ? 0n : (IPV6_ALL_ONES << BigInt(128 - bits)) & IPV6_ALL_ONES;
 	return { kind: 'v6', value: v6 & mask, mask, bits };
 }

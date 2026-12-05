@@ -207,8 +207,13 @@ describe('WAF IPv4-mapped IPv6 addresses', () => {
 		assert.deepStrictEqual(matchedIds(matcher, { ip: '198.51.101.0' }), []);
 	});
 
-	it('folds a zoned mapped host but not a zoned mapped prefix', () => {
-		const zoned = compileRules([{ ...BASE, id: 'zoned', match: { ip: '::ffff:c000:201%/96' } }]);
+	it('folds a zoned mapped host and reports a zoned mapped prefix invalid', () => {
+		const zoned = compileRules([
+			{ ...BASE, id: 'zoned', match: { ip: '::ffff:c000:201%/96' } },
+			{ ...BASE, id: 'zoned-120', match: { ip: '::ffff:203.0.113.0%eth0/120' } },
+		]);
+		assert.ok(zoned.invalidRules.has('zoned'));
+		assert.ok(zoned.invalidRules.has('zoned-120'));
 		assert.deepStrictEqual(matchedIds(zoned, { ip: '203.0.113.9' }), []);
 		const zonedHost = compileRules([{ ...BASE, id: 'zoned-host', match: { ip: '::ffff:c000:201%eth0' } }]);
 		assert.deepStrictEqual(matchedIds(zonedHost, { ip: '192.0.2.1' }), ['zoned-host']);
