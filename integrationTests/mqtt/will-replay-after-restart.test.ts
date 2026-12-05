@@ -31,6 +31,8 @@ const CONFIG = { threads: { count: 2 }, mqtt: { requireAuthentication: false } }
 const skipSuite = process.platform === 'win32';
 // worker 0 replays stored wills 2 s after its components load
 const REPLAY_DELAY_MS = 2_000;
+// a closed listener, a CONNACK "server unavailable", or a DISCONNECT "server shutting down"
+const RETRYABLE_DURING_RESTART = new Set<unknown>(['ECONNREFUSED', 'ECONNRESET', 0x88, `MQTT_${0x8b}`]);
 
 suite('MQTT will replay after a crash (harper#3034, harper#4427)', { skip: skipSuite }, (ctx: ContextWithHarper) => {
 	let mqttURL = '';
@@ -57,16 +59,36 @@ suite('MQTT will replay after a crash (harper#3034, harper#4427)', { skip: skipS
 					onMessage(topic, JSON.parse(payload.toString()).value, packet.dup)
 				);
 			const timer = setTimeout(() => reject(new Error(`connect timed out for ${overrides.clientId}`)), 10_000);
+			const fail = (error: Error) => {
+				clearTimeout(timer);
+				mqttClient.removeListener('disconnect', onDisconnect);
+				mqttClient.removeListener('close', onClose);
+				mqttClient.end(true);
+				reject(error);
+			};
+			const onDisconnect = (packet: { reasonCode?: number }) =>
+				fail(
+					Object.assign(new Error(`disconnected before CONNACK for ${overrides.clientId}`), {
+						code: `MQTT_${packet.reasonCode}`,
+					})
+				);
+			// mqtt.js reports a server's FIN before CONNACK as 'close' alone
+			const onClose = () =>
+				fail(
+					Object.assign(new Error(`connection closed before CONNACK for ${overrides.clientId}`), {
+						code: 'CLOSED_BEFORE_CONNACK',
+					})
+				);
+			mqttClient.once('disconnect', onDisconnect);
+			mqttClient.once('close', onClose);
 			mqttClient.once('connect', () => {
 				clearTimeout(timer);
+				mqttClient.removeListener('disconnect', onDisconnect);
+				mqttClient.removeListener('close', onClose);
 				mqttClient.on('error', () => {});
 				resolvePromise(mqttClient);
 			});
-			mqttClient.once('error', (error) => {
-				clearTimeout(timer);
-				mqttClient.end(true);
-				reject(error);
-			});
+			mqttClient.once('error', fail);
 		});
 	}
 
@@ -202,8 +224,32 @@ suite('MQTT will replay after a crash (harper#3034, harper#4427)', { skip: skipS
 			const closed = new Promise<void>((resolve) => first.once('close', resolve));
 			try {
 				const since = Date.now();
-				const result = await sendOperation(ctx.harper, { operation: 'restart_service', service: 'http' });
-				ok(!result.error, String(result.error));
+				let firstClosed = false;
+				closed.then(() => (firstClosed = true));
+				// the probes are sequential, so each worker can accept at most one in the instant before its listener stops
+				let closedBeforeConnack = 0;
+				const retryable = (error: unknown) => {
+					const code = (error as NodeJS.ErrnoException).code;
+					if (code === 'CLOSED_BEFORE_CONNACK' && ++closedBeforeConnack <= CONFIG.threads.count) return true;
+					return RETRYABLE_DURING_RESTART.has(code);
+				};
+				let restartFailure: unknown;
+				const restarted = sendOperation(ctx.harper, { operation: 'restart_service', service: 'http' }).then(
+					(result) => {
+						if (result.error) restartFailure = new Error(String(result.error));
+					},
+					(error) => (restartFailure = error)
+				);
+				for (let probes = 0; !firstClosed && !restartFailure; probes++) {
+					try {
+						await (await connect({ clientId: `${id}-probe-${probes}` })).endAsync();
+					} catch (error) {
+						if (!retryable(error)) throw error;
+					}
+					await sleep(10);
+				}
+				await restarted;
+				if (restartFailure) throw restartFailure;
 				await closed;
 				ok(Date.now() - since >= 2000, 'the old socket stayed open for the will delay');
 				let next: MqttClient;
@@ -213,8 +259,7 @@ suite('MQTT will replay after a crash (harper#3034, harper#4427)', { skip: skipS
 							next = await connect({ clientId: id });
 							return true;
 						} catch (error) {
-							const code = (error as NodeJS.ErrnoException).code;
-							if (code !== 'ECONNREFUSED' && code !== 'ECONNRESET') throw error;
+							if (!retryable(error)) throw error;
 							return false;
 						}
 					}, 30_000),
