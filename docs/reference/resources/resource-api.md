@@ -259,17 +259,18 @@ Called for MQTT subscribe commands. Returns a `Subscription` — an `AsyncIterab
 
 All properties are optional:
 
-| Property             | Description                                                                                                                                                                                     |
-| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `includeDescendants` | Include all updates with an id prefixed by the subscribed id (e.g. `sub/*`)                                                                                                                     |
-| `startTime`          | Resume after a local audit-log cursor; all events at that cursor are excluded. Cannot be used with `previousCount`.                                                                             |
-| `databaseGeneration` | Resume from `startTime` as a checked position. See [Resuming from a position](#resuming-from-a-position).                                                                                       |
-| `previousCount`      | Return up to the last N accepted updates/messages, capped at 1,000. Cannot be used with `startTime`.                                                                                            |
-| `includeSuperseded`  | Include record mutations superseded by a later version. Defaults to `false`, or `true` when `rawEvents` is enabled. An explicit value overrides that default. <VersionBadge version="v5.3.0" /> |
-| `rawEvents`          | Return raw audit events rather than reconstructing full records. Defaults to `false`.                                                                                                           |
-| `omitCurrent`        | Do not send the current/retained record as the first update.                                                                                                                                    |
-| `rowFilter`          | Synchronous JavaScript predicate applied to row payloads; sharded non-owner invalidations contain only indexed projections.                                                                     |
-| `eventFilter`        | Synchronous JavaScript predicate for events that may not carry an authoritative row.                                                                                                            |
+| Property             | Description                                                                                                                                                                                                     |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `includeDescendants` | Include all updates with an id prefixed by the subscribed id (e.g. `sub/*`)                                                                                                                                     |
+| `startTime`          | Resume after a local audit-log cursor; all events at that cursor are excluded. Cannot be used with `previousCount`.                                                                                             |
+| `databaseGeneration` | Resume from `startTime` as a checked position. See [Resuming from a position](#resuming-from-a-position).                                                                                                       |
+| `previousCount`      | Return up to the last N accepted updates/messages, capped at 1,000. Cannot be used with `startTime`.                                                                                                            |
+| `includeSuperseded`  | Include record mutations superseded by a later version. Defaults to `false`, or `true` when `rawEvents` is enabled. An explicit value overrides that default. <VersionBadge version="v5.3.0" />                 |
+| `rawEvents`          | Return raw audit events rather than reconstructing full records. Defaults to `false`.                                                                                                                           |
+| `omitCurrent`        | Do not send the current/retained record as the first update.                                                                                                                                                    |
+| `logPositions`       | Tag each event read from a transaction log with `logName` and `logPosition` (RocksDB). See [Reading from transaction-log positions](#reading-from-transaction-log-positions). <VersionBadge version="v5.5.0" /> |
+| `rowFilter`          | Synchronous JavaScript predicate applied to row payloads; sharded non-owner invalidations contain only indexed projections.                                                                                     |
+| `eventFilter`        | Synchronous JavaScript predicate for events that may not carry an authoritative row.                                                                                                                            |
 
 On a sharded non-owner, `rowFilter` sees indexed fields from the invalidation payload even when a full replica is cached locally. Use indexed fields in these predicates: missing unindexed fields can suppress matching updates or satisfy a negated predicate. Do not use such a predicate to decide whether a subscriber may learn a record's id or indexed fields. See [subscription filters](../replication/residency.md#subscription-filters).
 
@@ -328,6 +329,56 @@ A refusal found before the replay starts rejects `subscribe()`. A prune that lan
 The returned subscription's `resumeVerified` promise resolves `true` once the replay after the position is complete and checked, and `false` if it was refused or ended first. It never rejects. Do not record a new position from replayed events until it resolves `true`.
 
 The check covers retention and database replacement, not ordering. A transaction's `localTime` is assigned when the transaction starts, so a transaction that commits after you recorded a position can carry a `localTime` below it, and a resume from that position does not replay it.
+
+#### Reading from transaction-log positions
+
+<VersionBadge version="v5.5.0" />
+
+A table on a RocksDB database can name each change by its place in a transaction log, and read on from such places. This is for components and plugins that keep their own record of what a client has seen, such as a proxy that holds client connections and asks the component to fill a gap. Each origin node writes to its own log on this node (`local` is this node's own), and a log keeps its commit order whatever timestamps its transactions carry, so a transaction that replicates in late is read after the ones before it in that log.
+
+A position is `[sequence, offset, timestamp]`: the place just after the transaction that starts at that place in a log, with that timestamp. Every event of one transaction has the same position. `[0, 0, 0]` is the start of a log, and `[sequence, 0, 0]` is the start of one of its files: `getLogHeads()` gives that for a log none of whose transactions is retained any more (retention removes every file of a log that stays idle long enough), and a read from it stays usable as long as that file is not removed. Positions belong to one node and one database generation, so they travel as a log vector:
+
+```typescript
+interface LogVector {
+	node: string; // this node's name
+	generation: string; // the database generation
+	positions: Map<string, LogPosition>; // by transaction-log name
+}
+```
+
+`LogPosition`, `LogVector`, `LogPositionUnusableError` and `ResumeHistoryUnavailableError` are exported from `harper`.
+
+All three calls require a RocksDB database and an audited table (a write to a table without auditing leaves no log entry), and are refused with a 400 otherwise.
+
+- **`subscribe({ logPositions: true })`** tags each live event with `logName` and `logPosition`. The current-record event of a one-record subscription is not read from a log and has neither, and neither do the events of a transaction that was already being delivered when the subscription started, since it receives only the rest of that transaction. Publish nothing for an event without a `logPosition`. The option implies `reportProgress`, and is refused with a `ResumeHistoryUnavailableError` while a log of the database has stopped on a read failure, and with a 400 on LMDB, with `crossThreads: false`, and with `startTime`, `previousCount`, `resume`, `databaseGeneration` or `checkRetention`: to catch up from positions, use `readLogEvents`.
+  - **`Table.getLogHeads(): LogVector`** returns the committed head of every log of the table's database. A read of current state started after this call sees every transaction at or below the heads, so read the heads first, then the state. A component that also publishes live events subscribes before it reads the heads: a subscription started after them misses a commit made in between. The call is refused with a 409 when the current request context has already read this database, because that read's snapshot can be older than the heads; a read through a context passed explicitly is not checked, so read the heads first there too. The first call on a thread can read up to one log file per log to find each head's transaction; later calls read only what was appended since.
+- **`Table.readLogEvents({ from, through?, id?, isCollection?, onlyChildren? })`** returns the table's events after the positions in `from`, up to `through` (by default, the heads when it is called), as `subscribe` delivers them, each with `logName` and `logPosition`. `id`, `isCollection` and `onlyChildren` scope it exactly as live delivery routes changes to a `subscribe` with the same options: an `id` is one record unless `isCollection` is set, and a record's children are the collection `'a/'` (or `['a', null]`). The result is a lazy iterable with a `through` property: the end position of each log it reads, known before you iterate. It reads only the logs `from` names, each in its commit order. The order between logs is unspecified. An empty `from.positions` reads nothing. It does not authorize: check the caller's access first. Positions belong to the database, not the table: a client that saved them against a table that was dropped and created again under the same name reads only the new table's events, so a component that drops tables rebuilds such a client from the current state.
+
+Like a subscription's catch-up, the read skips a record change that a later commit to the same record superseded, including a commit past `through`. That later commit's event comes from the read or live delivery that covers it. A table reload (a bulk copy that back-fills rows with no history) cannot be read past: `readLogEvents` throws a `ResumeHistoryUnavailableError` when it reaches one, and a `logPositions` subscription ends with one, as other progress-reporting subscriptions do. Read the table's current state again.
+
+`readLogEvents` checks every position before it reads anything, and never falls back to reading by timestamp:
+
+| Error                           | Status | Code                         | When                                                                                                                                                                               |
+| ------------------------------- | ------ | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `LogPositionUnusableError`      | 410    | `LOG_POSITION_UNUSABLE`      | A position cannot be read from here. `error.logs` maps each such log to `malformed`, `node`, `generation`, `not-found`, `purged` or `unknown-log`. Thrown before anything is read. |
+| `ResumeHistoryUnavailableError` | 410    | `RESUME_HISTORY_UNAVAILABLE` | A log could not be read through to its end position (a damaged entry, a purge during the read), or the range holds a table reload. Thrown by the iterator.                         |
+| `ClientError`                   | 400    |                              | `from` or `through` is not a log vector, `through` does not name a log `from` names, or `from` is past `through`.                                                                  |
+
+A `logPositions` subscription hands over a transaction's events together, once the transaction's last entry in its log has been read, and never past one it missed: if live delivery passes over an entry it cannot read, or a log stops on a read failure, the subscription ends with a `ResumeHistoryUnavailableError` and the transaction is not delivered. Every event of a transaction carries the same position, and the last one also carries `endsTransaction: true`: the position is complete only there, so save or hand a client a position only from an event with `endsTransaction`, or send a transaction's events as one message. A transaction is held whole, up to 10,000 events: a larger one ends the subscription, and makes `readLogEvents` throw, with a `ResumeHistoryUnavailableError`, and the caller reads the current state again. If the subscription ends part way through a transaction's events (a listener that throws or ends it), discard what was sent of that transaction and read on with `readLogEvents` from the last position sent on an event with `endsTransaction`, which also returns a transaction only once all of its entries were read, and marks its last event the same way.
+
+`not-found` means the log does not hold a transaction with that timestamp at that place: the position is from before a restart that lost the end of the log, or it is damaged. A position is checked by its timestamp only, so after a machine crash that rewrote the end of a log, a transaction delivered again at its old place behind entries of the same total length is accepted, and a read from it can then skip or repeat the transactions around it without an error. Nothing in a position can detect that case; a client that must rule it out reads the current state again after a node crashes, after first reading the heads, and from then on uses those heads in place of its saved positions.
+
+```javascript
+// a component handling a client that last saw `seen` (a LogVector it kept)
+const heads = tables.Product.getLogHeads();
+// a log that appeared since the client last saw this node is read from its start
+const positions = new Map(seen.positions);
+for (const logName of heads.positions.keys()) if (!positions.has(logName)) positions.set(logName, [0, 0, 0]);
+const changes = tables.Product.readLogEvents({ from: { ...seen, positions }, through: heads, id: productId });
+for (const event of changes) await send(event);
+// only once every event was sent: where this client is now
+seen = changes.through;
+```
 
 ---
 
