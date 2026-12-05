@@ -68,6 +68,8 @@ describe('WAF ip parsing', () => {
 		expect(parseIpv6('::ffff:1.2.3.4')).to.equal((0xffffn << 32n) | 0x01020304n);
 		expect(parseIpv6('not-an-ip')).to.equal(null);
 		expect(parseIpv6('1:2:3:4:5:6:7:8:9')).to.equal(null);
+		// a '::' standing for no zero groups is accepted, as stored rules may spell it
+		expect(parseIpv6('2001:db8::0:0:0:0:0:1')).to.equal((0x2001n << 112n) | (0xdb8n << 96n) | 1n);
 	});
 	it('rejects IPv6 groups with non-hex garbage (parseInt trailing-garbage guard)', () => {
 		expect(parseIpv6('2001:db8::12g4')).to.equal(null);
@@ -313,6 +315,7 @@ describe('WAF matcher — actions, scoring, priority', () => {
 			{ ...BASE, id: 'body-phase', phase: 'requestBody', match: { path: { prefix: '/p/' } } },
 		]);
 		expect(matcher.isEmpty).to.equal(true);
+		expect(matcher.unsupportedRules.has('body-phase')).to.equal(true);
 		expect(matcher.evaluate(makeRequest({ path: '/p/a' }))).to.equal(null);
 	});
 	it('skips invalid rules (bad regex) and reports them', () => {

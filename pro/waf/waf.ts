@@ -34,8 +34,8 @@
  * - match logging is rate-limited per rule to prevent a log-flood DoS (O3).
  *
  * Prototype scope notes / known limitations:
- * - phase 'requestBody' rules are not evaluated (future work: needs body access after the
- *   body-parsing point in the chain, without forcing body reads for non-matching requests).
+ * - phase 'requestBody' rules are deferred and refused by add/alter (future work: needs body access
+ *   after the body-parsing point in the chain, without forcing body reads for non-matching requests).
  * - client ip is the socket peer address (request.ip); X-Forwarded-For is NOT trusted. In the
  *   standard Symphony-over-UDS topology Harper recovers the real client ip via PROXY protocol,
  *   so socket-ip rules are correct there today; explicit XFF trust is the future-work case (O6).
@@ -201,6 +201,27 @@ const requestInfo: WafRequestInfo & {
 		return this.headers!.keys?.();
 	},
 };
+
+// eslint-disable-next-line no-control-regex -- deliberate: these are the characters to escape
+const LOG_UNSAFE = /["\\\s\x00-\x1f\x7f-\x9f]/;
+const LEFT_RAW_BY_JSON = /[\x7f-\x9f\u2028\u2029]/g;
+
+/**
+ * A request value as one log field (CWE-117): JSON-quoted when it could end the line or pose as
+ * further fields. A plain value never contains a quote, so the two forms cannot be confused.
+ */
+export function logValue(value: unknown): string {
+	const text = String(value);
+	if (!LOG_UNSAFE.test(text)) return text;
+	return JSON.stringify(text).replace(
+		LEFT_RAW_BY_JSON,
+		(character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`
+	);
+}
+
+function describeRequest(): string {
+	return `${logValue(requestInfo.method)} ${logValue(requestInfo.path)} from ${logValue(requestInfo.ip)}`;
+}
 
 /**
  * Main-thread init: define the rule table and register the dedicated management operations
@@ -384,14 +405,11 @@ export function start(options: WafComponentOptions) {
 	 * matched WOULD have blocked but does not enforce. Rate-limited like every other WAF log line
 	 * (keyed on the first would-block rule id) and never returns a block response.
 	 */
-	function logWouldBlock(shadowRuleIds: (string | number)[] | undefined, request: any, now: number) {
+	function logWouldBlock(shadowRuleIds: (string | number)[] | undefined, now: number) {
 		if (shadowRuleIds === undefined || shadowRuleIds.length === 0) return;
 		const { allow, summary } = rateLimiter.consume(shadowRuleIds[0], now);
 		if (summary) logger.info?.(summary);
-		if (allow)
-			logger.info?.(
-				`WAF would block ${request.method} ${requestInfo.path} from ${request.ip} (shadow rules: ${shadowRuleIds.join(', ')})`
-			);
+		if (allow) logger.info?.(`WAF would block ${describeRequest()} (shadow rules: ${shadowRuleIds.join(', ')})`);
 	}
 
 	// --- request-phase middleware, as early in the chain as possible ---
@@ -423,7 +441,10 @@ export function start(options: WafComponentOptions) {
 				if (allow) logger.error?.('WAF evaluation error; failing open (request allowed)', error);
 				return nextHandler(request);
 			} finally {
-				requestInfo.headers = null; // never retain the request's headers past this call
+				requestInfo.headers = null;
+				requestInfo.query = undefined;
+				requestInfo.parsedQuery = undefined;
+				requestInfo.parsedQueryOf = undefined;
 			}
 			if (decision === null) return nextHandler(request);
 			const now = Date.now();
@@ -432,7 +453,7 @@ export function start(options: WafComponentOptions) {
 				if (summary) logger.info?.(summary);
 				if (allow)
 					logger.info?.(
-						`WAF blocked ${request.method} ${requestInfo.path} from ${request.ip} (rules: ${decision.ruleIds.join(', ')}${decision.score !== undefined ? `, score ${decision.score}` : ''})`
+						`WAF blocked ${describeRequest()} (rules: ${decision.ruleIds.join(', ')}${decision.score !== undefined ? `, score ${decision.score}` : ''})`
 					);
 				// Enforcement short-circuits, telemetry must not: log-action rules that also matched
 				// this request are still recorded (rate-limited) even though the request is blocked.
@@ -442,11 +463,11 @@ export function start(options: WafComponentOptions) {
 					if (logGate.summary) logger.warn?.(logGate.summary);
 					if (logGate.allow)
 						logger.warn?.(
-							`WAF rule match (log) ${request.method} ${requestInfo.path} from ${request.ip} (rules: ${logRuleIds.join(', ')}) [request blocked by ${decision.ruleIds.join(', ')}]`
+							`WAF rule match (log) ${describeRequest()} (rules: ${logRuleIds.join(', ')}) [request blocked by ${decision.ruleIds.join(', ')}]`
 						);
 				}
 				// Shadow would-block preview alongside a real block (rate-limited).
-				logWouldBlock(decision.shadowRuleIds, request, now);
+				logWouldBlock(decision.shadowRuleIds, now);
 				// O4: opaque body (no ruleIds to the client — server log only), correct reason
 				// phrase for the status, explicit JSON content type. Never touches request.body.
 				const status = decision.status;
@@ -467,12 +488,9 @@ export function start(options: WafComponentOptions) {
 			if (decision.ruleIds.length > 0) {
 				const { allow, summary } = rateLimiter.consume(decision.ruleIds[0], now);
 				if (summary) logger.warn?.(summary);
-				if (allow)
-					logger.warn?.(
-						`WAF rule match (log) ${request.method} ${requestInfo.path} from ${request.ip} (rules: ${decision.ruleIds.join(', ')})`
-					);
+				if (allow) logger.warn?.(`WAF rule match (log) ${describeRequest()} (rules: ${decision.ruleIds.join(', ')})`);
 			}
-			logWouldBlock(decision.shadowRuleIds, request, now);
+			logWouldBlock(decision.shadowRuleIds, now);
 			return nextHandler(request);
 		},
 		{ name: 'waf', before: 'authentication', runFirst: true }
