@@ -843,7 +843,12 @@ export async function runRestartAttempt(found: RestoreReceipt): Promise<boolean>
 			staged = record;
 		} else {
 			const early = await readBackupManifest(receipt.backup_dir, receipt.backup_id!).catch(() => null);
-			if (early && (await refusedForBlobRoots(lock, receipt, countCheck(early)))) return false;
+			// best effort: only a refusal decides here, anything else is the full check's to report
+			const earlyCheck = () =>
+				countCheck(early!)().catch((error) => {
+					if (error instanceof ClientError) throw error;
+				});
+			if (early && (await refusedForBlobRoots(lock, receipt, earlyCheck))) return false;
 		}
 		if (receipt.state === 'pending' && receipt.retain_previous && receipt.pre_restore_backup_id === undefined) {
 			try {
