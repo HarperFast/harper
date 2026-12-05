@@ -42,6 +42,7 @@ import {
 	type StagedRestoreSource,
 } from './restorePublication.ts';
 import {
+	assertRestoreTargetNotLmdb,
 	backupDirForDatabase,
 	readRestoreRequest,
 	requireRocksRootStore,
@@ -382,6 +383,7 @@ export async function resumeArchiveRestoreOffline(databaseName: string) {
 	if (!receipt || !interruptedArchiveRestoreReceipt(receipt)) {
 		throw new ClientError(`Database '${databaseName}' has no interrupted archive restore to resume`, 404);
 	}
+	assertRestoreTargetNotLmdb(databaseDir, databaseName);
 	return publishRestore({
 		route: 'offline',
 		sourceDatabase: receipt.source_database,

@@ -30,12 +30,12 @@ import {
 	DEFAULT_RESTORE_MAX_ATTEMPTS,
 	describeRestoreSource,
 	inheritedStagingDirs,
-	interruptedArchiveRestoreReceipt,
 	isStagedReceipt,
 	newRestoreReceipt,
 	readRestoreReceipt,
 	removeRestoreReceipt,
 	removeUnreadableRestoreReceipt,
+	resumableReceipt,
 	writeRestoreReceipt,
 	type RestoreReceipt,
 	type RestoreReceiptRead,
@@ -57,6 +57,7 @@ import {
 } from './restorePublication.ts';
 import {
 	acquireRestoreLockFor,
+	assertRestoreTargetNotLmdb,
 	isRocksDbLockError,
 	listBackupsInDir,
 	resolveCompleteBackup,
@@ -340,6 +341,7 @@ function cancelUnreadableRestore(lock: RestoreLock, databaseName: string): boole
 
 export async function requestRestartRestore(request: RestartRestoreRequest): Promise<DeferredJobCompletion> {
 	const { databaseName, databaseDir, backupDir } = request;
+	assertRestoreTargetNotLmdb(databaseDir, databaseName);
 	await finishOutstandingRestore(databaseDir);
 	const releaseMembership = await acquireMembershipFence();
 	let receipt!: RestoreReceipt;
@@ -382,6 +384,7 @@ export async function requestRestartRestore(request: RestartRestoreRequest): Pro
 			}
 			const lock = claimTarget(databaseName, databaseDir);
 			try {
+				assertRestoreTargetNotLmdb(databaseDir, databaseName);
 				const existing = readRestoreReceipt(databaseDir);
 				if (existing.kind === 'unreadable') {
 					throw new ClientError(
@@ -468,26 +471,6 @@ export async function requestRestartRestore(request: RestartRestoreRequest): Pro
 	);
 }
 
-/**
- * `archive` admits an interrupted online or offline archive restore too, which the request routes to its
- * own resume; the restart resume, under the lock, never takes one, since startup does not retry that route.
- */
-function resumableReceipt(databaseName: string, read: RestoreReceiptRead, { archive = false } = {}): RestoreReceipt {
-	if (archive && read.kind === 'valid' && interruptedArchiveRestoreReceipt(read.receipt)) return read.receipt;
-	if (
-		read.kind !== 'valid' ||
-		read.receipt.route !== 'on_restart' ||
-		read.receipt.state === 'committed' ||
-		read.receipt.record_lost
-	) {
-		throw new ClientError(
-			`Database '${databaseName}' has no restore to resume: no restart restore is pending and no archive restore was interrupted`,
-			404
-		);
-	}
-	return read.receipt;
-}
-
 /** A record that cannot be read is cancellable: removing it is what cancel is for. */
 function assertCancellable(databaseName: string, read: RestoreReceiptRead): void {
 	if (read.kind === 'absent') throw new ClientError(`Database '${databaseName}' has no restore to cancel`, 404);
@@ -510,8 +493,10 @@ export function assertRestartRestoreActionable(
 	action: 'resume' | 'cancel'
 ): void {
 	const read = readRestoreReceipt(databaseDir);
-	if (action === 'resume') resumableReceipt(databaseName, read, { archive: true });
-	else assertCancellable(databaseName, read);
+	if (action === 'resume') {
+		resumableReceipt(databaseName, read, { archive: true });
+		assertRestoreTargetNotLmdb(databaseDir, databaseName);
+	} else assertCancellable(databaseName, read);
 }
 
 export async function resumeRestartRestore(
@@ -524,6 +509,7 @@ export async function resumeRestartRestore(
 	let previous: RestoreReceipt;
 	try {
 		previous = resumableReceipt(databaseName, readRestoreReceipt(databaseDir));
+		assertRestoreTargetNotLmdb(databaseDir, databaseName);
 		receipt = writeReceiptReconciled(lock, {
 			...previous,
 			state: previous.state === 'terminal' ? (previous.pre_terminal_state ?? 'pending') : previous.state,
@@ -793,6 +779,7 @@ export async function runRestartAttempt(found: RestoreReceipt): Promise<boolean>
 	try {
 		releaseMembership = await acquireMembershipFence();
 		try {
+			assertRestoreTargetNotLmdb(receipt.database_path, receipt.database);
 			assertNoReplicationPeers(receipt.database);
 		} catch (error: any) {
 			await failAttempt(lock, receipt, error.message, true);
