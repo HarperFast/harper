@@ -239,6 +239,30 @@ export function missedSinceRegistered(subscription: any): boolean {
 	return missedEntries(subscription.subscriptions?.tables?.envs) !== subscription.missedAtRegistration;
 }
 
+/**
+ * Holds `subscription`'s events of a transaction until the broadcast dispatches that transaction's last entry from its
+ * log: it then calls `subscription.endTransaction(log, key)`, and `endTransaction()` at the end of a pass.
+ */
+export function holdUntilTransactionEnds(subscription: any) {
+	const databaseSubscriptions = subscription.subscriptions?.tables?.envs;
+	if (databaseSubscriptions) (databaseSubscriptions.holding ??= new Set()).add(subscription);
+}
+
+export function releaseHold(subscription: any) {
+	subscription.subscriptions?.tables?.envs?.holding?.delete(subscription);
+}
+
+function endTransaction(databaseSubscriptions: any, key: number | undefined) {
+	const log = key === undefined ? undefined : dispatchedLog;
+	for (const subscription of databaseSubscriptions.holding) {
+		try {
+			subscription.endTransaction(log, key);
+		} catch (error) {
+			warn(error);
+		}
+	}
+}
+
 /** Whether the entry being dispatched is of the transaction `subscription` registered part way through. */
 export function inJoinedTransaction(subscription: any, key: number): boolean {
 	const joined = subscription.joinedTransaction;
@@ -535,6 +559,8 @@ class Subscription extends IterableEventQueue {
 	declare keepsCursors?: boolean;
 	declare missedAtRegistration?: number;
 	declare joinedTransaction?: { key: number; log: string | undefined };
+	/** With held transactions (`holdUntilTransactionEnds`): called when one of a log's transactions ends. */
+	declare endTransaction?: (log: string | undefined, key: number | undefined) => void;
 	declare registeredThrough?: number;
 	declare unresumableThrough?: number;
 	/**
@@ -575,6 +601,7 @@ class Subscription extends IterableEventQueue {
 				if (envSubscriptions && !envSubscriptions.progressConsumers) stopOriginTracking(envSubscriptions);
 			}
 			if (this.keepsCursors) {
+				releaseHold(this);
 				this.keepsCursors = false;
 				if (envSubscriptions) releaseLogPositions(envSubscriptions);
 			}
@@ -1053,6 +1080,8 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 					}
 				}
 			}
+			// a log's transaction is whole at its own last entry, whichever table that entry is for
+			if (auditRecord.endTxn && subscriptions.holding?.size > 0) endTransaction(subscriptions, timestamp);
 			if ((allowYield || registrationDrain) && ++processed >= NOTIFY_BATCH_SIZE) {
 				// Yield the event loop. Save in-progress txn state so the next batch can resume.
 				// Reusable iterables (rocksdb) can be passed back in directly; LMDB-style iterables
@@ -1092,6 +1121,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 					: undefined;
 			subscriptions.passCapture = undefined;
 		}
+		if (subscriptions.holding?.size > 0) endTransaction(subscriptions, undefined);
 		if (subscribersWithTxns) {
 			// any subscribers with open transactions need to have an event to indicate that their transaction has been ended
 			for (const subscription of subscribersWithTxns) {
