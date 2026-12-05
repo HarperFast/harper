@@ -608,7 +608,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 			let positionsTracked = options.trackPositions === true;
 			let lastReturned: TrackedIterator | undefined;
 			// kept untracked too: a registration that turns tracking on names the transaction it joined from it
-			let lastNamed: TrackedIterator | undefined;
+			let lastNamedLog: string | undefined;
 			const expectedExactStarts: Array<number | undefined> = [];
 			const observedExactStarts = new Set<string>();
 			const syncLogs = () => {
@@ -882,7 +882,6 @@ export class RocksTransactionLogStore extends EventEmitter {
 						}
 						if (earliestIndex >= 0) {
 							if (options.includeLogName) (earliest as NamedTransactionEntry).logName = logs[earliestIndex].name;
-							lastNamed = iterators[earliestIndex];
 							if (trackLastEntry) {
 								const iterator = iterators[earliestIndex];
 								if (positionsTracked) {
@@ -917,6 +916,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 							}
 							nextEntries[earliestIndex] = read(iterators[earliestIndex], logs[earliestIndex]);
 							midTransaction = !earliest.endTxn;
+							lastNamedLog = logs[earliestIndex].name;
 							return {
 								value: onlyKeys ? earliest.timestamp : earliest,
 								done: false,
@@ -989,7 +989,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 				close: () => {
 					for (const iterator of iterators) iterator.close();
 				},
-				lastLogName: () => lastNamed?.logName,
+				lastLogName: () => lastNamedLog,
 				lastPositionBefore: () => lastReturned?.before,
 				lastPlaceBefore: () => lastReturned?.placeBefore,
 			};
