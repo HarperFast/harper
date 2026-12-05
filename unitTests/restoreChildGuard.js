@@ -4,7 +4,8 @@
  * A restore child that outlives its test keeps the instance slot (`.restore-child.lock`), and every
  * later restore or backup verification in the run is refused with 409. After each test, a child the
  * runner still has live once the grace has passed is killed. It reports rather than throws: a failing
- * root `afterEach` makes Mocha skip every later test.
+ * root `afterEach` makes Mocha skip every later test. It sees only children this thread forked; a
+ * worker thread's runner keeps its own registry.
  */
 const RELEASE_GRACE_MS = 10_000;
 const KILL_WAIT_MS = 10_000;

@@ -231,6 +231,7 @@ export function runRestoreChild<T = any>(
 			exitWait = setTimeout(() => {
 				logger.warn?.(`The restore child running ${command} reported but had not exited after ${grace}ms; killing it`);
 				if (kill()) teardownCut = true;
+				else if (!killed) awaitExit();
 			}, grace);
 		};
 		child.on('message', (message: ChildToParent) => {
@@ -287,7 +288,7 @@ export function runRestoreChild<T = any>(
 				if (outcome.phase) error.phase = outcome.phase;
 				return settle(error);
 			}
-			if (timedOut) {
+			if (timedOut && !outcome) {
 				return settle(
 					new RestoreChildError(`The restore child running ${command} did not finish within ${timeoutMs}ms`)
 				);
