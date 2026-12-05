@@ -1022,30 +1022,66 @@ describe('bounded history readers', function () {
 	}
 
 	it('replays a record written during the computation of its values', async () => {
-		const T = newTable();
+		// its own database: a history read with no known origin opens every origin log the database holds
+		const T = newTable({ database: `${database}_record_written_during` });
 		const startTime = Date.now() - 1;
 		await T.put({ id: 'a', n: 0, name: 'start' });
 		for (let n = 1; n <= 1000; n++) await T.patch('a', { n });
-		const { expected } = plainEvents(T, startTime, 'a');
+		await commitsLanded(T);
+		const expected = entries(T).map((entry, n) => ({
+			id: 'a',
+			value: { id: 'a', n, name: 'start' },
+			time: entry.txnLogKey,
+		}));
+		assert.strictEqual(expected.length, 1001);
 		const getEntry = T.primaryStore.getEntry;
 		let calls = 0;
 		let written;
+		let writeError;
+		let readWrite = false;
+		let replaying = 0;
 		T.primaryStore.getEntry = function (...args) {
-			if (++calls === 100) written = T.patch('a', { name: 'during' });
-			return getEntry.apply(this, args);
+			if (++calls === 100) {
+				written = T.patch('a', { name: 'during' });
+				written.catch((error) => (writeError = error));
+			}
+			const entry = getEntry.apply(this, args);
+			if (replaying && calls > 100 && entry?.value?.name === 'during') readWrite = true;
+			return entry;
+		};
+		const read = ReplayReader.prototype.read;
+		ReplayReader.prototype.read = function (...args) {
+			replaying++;
+			try {
+				return read.apply(this, args);
+			} finally {
+				replaying--;
+			}
 		};
 		try {
 			const { subscription, events } = await replay(T, { id: 'a', startTime });
 			try {
-				await waitFor(() => events.length >= 1002);
+				const delivered = (count) =>
+					waitFor(() => writeError || events.length >= count, {
+						timeout: 10_000,
+						message: () => `${events.length} of ${count} events delivered`,
+					});
+				await delivered(1002);
 				await written;
+				await T.patch('a', { n: 1001 });
+				await delivered(1003);
+				// RocksDB reads a pending write; an LMDB commit is not certain to land before the replay's last read
+				if (!lmdb) assert(readWrite, 'the replay delivered its history before reading the write it raced');
+				assert.strictEqual(events.length, 1003);
 				assert.deepStrictEqual(replayed(events.slice(0, 1001)), expected);
 				assert.deepStrictEqual(events[1001].value, { id: 'a', n: 1000, name: 'during' });
+				assert.deepStrictEqual(events[1002].value, { id: 'a', n: 1001, name: 'during' });
 			} finally {
 				subscription.end();
 			}
 		} finally {
 			T.primaryStore.getEntry = getEntry;
+			ReplayReader.prototype.read = read;
 		}
 	});
 
