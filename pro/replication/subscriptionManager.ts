@@ -7,9 +7,14 @@ import { anchorResidencySender } from './residencyTopology.ts';
  */
 import { getDatabases } from '../../resources/databases.ts';
 import { transaction } from '../../resources/transaction.ts';
-import { onMessageByType, whenThreadsStarted, getWorkerCount } from '../../server/threads/manageThreads.js';
+import {
+	onMessageByType,
+	whenThreadsStarted,
+	getWorkerCount,
+	sinceLastWorkerReport,
+} from '../../server/threads/manageThreads.js';
 import { collectRecordLockStatus } from './recordLockTransport.ts';
-import { replicationWorkers } from './replicationWorkers.ts';
+import { isWorkerSilent, replicationWorkers } from './replicationWorkers.ts';
 import { isWorkerPoolActive } from '../../server/threads/workerPools.ts';
 import { setSessionHolderReader } from './recordLockRpc.ts';
 import { lastTimeInAuditStore } from '../../resources/nodeIdMapping.ts';
@@ -60,6 +65,7 @@ import {
 	formatTruthSnapshot,
 	stampWorkerExitDown,
 	describeRefusedWorkerExitStamp,
+	WORKER_STALLED_ERROR_CODE,
 	classifyFire,
 	recordFire,
 	formatFireClassification,
@@ -114,6 +120,8 @@ type ConnectedWorkerStatus = {
 	// The single recovery timer the reconcile has armed for this entry (wedge re-drive or stall kick).
 	reDriveTimer?: ReturnType<typeof setTimeout>;
 	connectGeneration?: number;
+	// Per-entry id that fences a retired owner's late reports; see isRetiredSessionReport.
+	assignment?: number;
 	// Kept for the entry's life: the main thread cannot see catchup finish, so a replacement worker (a
 	// recreated entry) is sent it again rather than losing the range with the worker that died mid-catchup.
 	selfCatchupNode?: SelfCatchupNode;
@@ -208,6 +216,101 @@ const reportedNonMemberStatus = new Set<string>();
 // level, not an edge, and the 5s reconcile would otherwise report it forever.
 const reportedUnstampedDeadOwner = new Set<string>();
 const connectionReplicationMap = new Map<string, DBReplicationStatusMap>();
+let nextAssignment = 0;
+let lastReconcileAt: number | undefined;
+// The live workers that read silent on the previous reconcile tick, and those the latest tick confirmed
+// silent across two ticks. Only the reconcile updates these (updateSilenceTracking); every other placement
+// caller reads the confirmed set rather than re-measuring report ages, which are stale right after a pause.
+let previouslySilentWorkers: any[] = [];
+let confirmedSilentWorkers: any[] = [];
+
+/**
+ * Whether a worker's report silence says anything about that worker. A gap longer than two reconcile
+ * intervals means the main thread itself missed ticks (the process was paused, or its clock jumped), so every
+ * report is stale by that gap; one on-cadence tick later every live worker has reported again and silence is
+ * readable. Bounded by the cadence, not the silence threshold: a ~29 s gap is under the 30 s threshold yet
+ * still leaves healthy workers reading silent, so the threshold would wrongly trust it.
+ */
+export function trustWorkerSilence(lastTickAt: number | undefined, now: number): boolean {
+	return lastTickAt === undefined || now - lastTickAt <= 2 * RECONCILE_INTERVAL_MS;
+}
+
+/**
+ * The live workers confirmed to have stopped yielding: silent on this reconcile tick AND the previous one,
+ * so a single post-pause tick reading stale report ages cannot evict a healthy worker. An untrusted tick
+ * (the main thread was itself blocked past the threshold) confirms nothing and restarts the count. Pure, so
+ * the two-tick logic is unit-testable without real workers. See harper#4923.
+ */
+export function confirmSilentWorkers(args: {
+	liveWorkers: any[];
+	previouslySilent: any[];
+	now: number;
+	trusted: boolean;
+	isSilent: (worker: any, now: number) => boolean;
+}): { silentNow: any[]; confirmed: any[] } {
+	const { liveWorkers, previouslySilent, now, trusted, isSilent } = args;
+	if (!trusted) return { silentNow: [], confirmed: [] };
+	const silentNow = liveWorkers.filter((worker) => isSilent(worker, now));
+	return { silentNow, confirmed: silentNow.filter((worker) => previouslySilent.includes(worker)) };
+}
+
+/** `pool` minus the excluded workers, or the whole pool when that would empty it (nowhere to move to). */
+export function poolMinusSilent(pool: any[], silent: any[]): any[] {
+	if (silent.length === 0) return pool;
+	const responsive = pool.filter((worker) => !silent.includes(worker));
+	return responsive.length > 0 ? responsive : pool;
+}
+
+// The workers a subscription may be placed on or dispatched to right now: live membership (read fresh, so an
+// exited worker is never a target) minus the reconcile's confirmed non-yielding set (harper#4923).
+function placementPool(): any[] {
+	return poolMinusSilent(replicationWorkers(), confirmedSilentWorkers);
+}
+
+// Refresh the confirmed non-yielding set from this reconcile tick and the previous one, and return the pool
+// to place on this tick. The only writer of the tracking state the other callers read through placementPool.
+function updateSilenceTracking(liveWorkers: any[], now: number, onCadence: boolean): any[] {
+	// Only the interval timer advances the two-tick confirmation and the clock it is judged against. The
+	// worker-exit handler calls in between (off cadence) to rebind an exited owner at once, which hasDeadOwner
+	// catches on its own; it must not count as a confirmation tick or re-arm trust, or two exits handled
+	// before queued reports drain could confirm healthy workers silent (harper#4923).
+	if (!onCadence) return poolMinusSilent(liveWorkers, confirmedSilentWorkers);
+	const { silentNow, confirmed } = confirmSilentWorkers({
+		liveWorkers,
+		previouslySilent: previouslySilentWorkers,
+		now,
+		trusted: trustWorkerSilence(lastReconcileAt, now),
+		isSilent: isWorkerSilent,
+	});
+	previouslySilentWorkers = silentNow;
+	confirmedSilentWorkers = confirmed;
+	lastReconcileAt = now;
+	return poolMinusSilent(liveWorkers, confirmed);
+}
+
+/**
+ * A connect or disconnect report from the connection a previous owner of this entry still holds. It is
+ * posted once that worker yields again, which can be long after its subscription was rebound, and only the
+ * live owner's reports may move the entry. Main-thread corrections carry no assignment and always pass.
+ */
+export function isRetiredSessionReport(
+	entry: { assignment?: number } | undefined,
+	report: { assignment?: number } | undefined
+): boolean {
+	return entry?.assignment !== undefined && report?.assignment !== undefined && report.assignment !== entry.assignment;
+}
+
+/**
+ * Tell a previous owner that is still a live thread to drop the subscription once it yields again, releasing
+ * its claim on the shared status buffer first so its teardown cannot stamp over the new owner's. Returns
+ * whether there was such an owner: an exited worker has no port to post to.
+ */
+function retireStalledOwner(entry: ReplicationConnectionStatus, database: string, url: string, name: string): boolean {
+	const worker = entry.worker;
+	if (!worker || !replicationWorkers().includes(worker)) return false;
+	worker.postMessage({ type: 'unsubscribe-from-node', database, url, name, nodes: entry.nodes, clearStatus: true });
+	return true;
+}
 
 interface SubscribeSchedule {
 	timer?: ReturnType<typeof setTimeout>;
@@ -413,11 +516,12 @@ function dispatchSubscribeSetup(url: string, database: string, nodes: any[]) {
 				// Computed at send time so the worker's initial excludeNodes list reflects the
 				// current registry, not the state when this subscribe was scheduled.
 				exclusionOrigins: computeExclusionOrigins(database),
+				assignment: entry.assignment,
 			};
 			const target = dispatchSubscriptionRequest(
 				entry,
 				request,
-				replicationWorkers(),
+				placementPool(),
 				getWorkerCount() === 1,
 				subscribeToNode
 			);
@@ -644,7 +748,8 @@ export function shouldFireStallKick(args: {
 // boundary: a worker that wedges or is dropped from the pool without its 'exit' ever landing leaves entries
 // pointing at an owner that is gone. The reconcile applies this per entry so the bound is one tick either way.
 //
-// It requires a worker OBJECT that is no longer in the pool, which is provably dead. `worker: undefined` is
+// It requires a worker OBJECT that is no longer in the pool it is handed: exited, or absent from placementPool
+// because its event loop stopped turning over (harper#4923). `worker: undefined` is
 // NOT that: in single-thread mode the entry's subscription runs on the main thread, and that main-thread
 // session writes CONNECTED into the same buffer. Stamping it would flap a healthy link DOWN on every tick and
 // leave a sticky worker-exit code on it. An entry registered while the pool was empty defers its setup until
@@ -1200,7 +1305,7 @@ export async function startOnMainThread(options) {
 	setSessionHolderReader((nodeName, database) => {
 		const node = nodeMap.get(nodeName);
 		const entry = node ? connectionReplicationMap.get(getNodeURL(node))?.get(database) : undefined;
-		if (!entry || hasDeadOwner(entry, replicationWorkers())) return undefined;
+		if (!entry || hasDeadOwner(entry, placementPool())) return undefined;
 		return entry.worker;
 	});
 	// Round-robin regardless of record-lock ownership: a control entry applied off the coordinating
@@ -1550,7 +1655,7 @@ export async function startOnMainThread(options) {
 			}
 			// Existing-entry re-drives also consume this payload, so resolve its URL before the early return.
 			nodes[0].url ??= getNodeURL(nodes[0] as any);
-			const replicationPool = replicationWorkers();
+			const replicationPool = placementPool();
 			// Defensively detect entries that point at a worker no longer in the replication pool.
 			// This happens when the worker.on('exit') handler below never fired (hung WebSocket
 			// refs blocking exit), the identity check rejected the reassignment, or its
@@ -1562,10 +1667,14 @@ export async function startOnMainThread(options) {
 			// since a peer renamed while its worker was down owns a different buffer.
 			let carriedSharedStatus: Float64Array | undefined;
 			if (existingEntry && replicationPool.length > 0 && !replicationPool.includes(existingEntry.worker as any)) {
-				logger.warn(`Subscription for ${databaseName} on node ${node.name} has no live worker; reassigning`);
 				clearTimeout(existingEntry.reDriveTimer);
 				dbReplicationWorkers.delete(databaseName);
 				carriedSharedStatus = existingEntry.sharedStatus;
+				if (retireStalledOwner(existingEntry, databaseName, getNodeURL(node), node.name))
+					logger.warn(
+						`Subscription for ${databaseName} on node ${node.name} is on a worker that stopped yielding; reassigning`
+					);
+				else logger.warn(`Subscription for ${databaseName} on node ${node.name} has no live worker; reassigning`);
 				existingEntry = undefined;
 			}
 			if (existingEntry) {
@@ -1609,6 +1718,7 @@ export async function startOnMainThread(options) {
 					// never reaches 'open' (so connectedToNode never clears it and disconnectedFromNode never
 					// stamps disconnectedAt) would otherwise be invisible to findWedgedNodeUrls. See harper-pro#466.
 					createdAt: Date.now(),
+					assignment: ++nextAssignment,
 					// Before the subscribe dispatched below. Resolves nothing for a database the main thread
 					// cannot see yet (clone/leader bootstrap), which leaves the worker sole holder until one
 					// of the re-takes above reaches it.
@@ -1706,6 +1816,10 @@ export async function startOnMainThread(options) {
 				logger.warn('Disconnected node not found in replication map', connection.database, dbReplicationWorkers);
 				return;
 			}
+			if (isRetiredSessionReport(existingWorkerEntry, connection)) {
+				logger.info('Ignoring a disconnect reported by a retired owner of', connection.database, connection.url);
+				return;
+			}
 			// Record the first transition to disconnected so the reconcile can tell a wedged connection
 			// from one that is briefly mid-retry; don't reset it on repeated disconnect notifications.
 			if (existingWorkerEntry.connected !== false) existingWorkerEntry.disconnectedAt = Date.now();
@@ -1790,6 +1904,10 @@ export async function startOnMainThread(options) {
 			);
 			return;
 		}
+		if (isRetiredSessionReport(mainWorkerEntry, connection)) {
+			logger.info('Ignoring a connect reported by a retired owner of', connection.database, connection.url);
+			return;
+		}
 		mainWorkerEntry.connected = true;
 		if (connectReportAdvancesGeneration(mainWorkerEntry, connection))
 			advanceConnectGeneration(mainWorkerEntry, Date.now(), RECEIVE_STALL_THRESHOLD_MS);
@@ -1838,7 +1956,7 @@ export async function startOnMainThread(options) {
 		}
 	};
 	function connectToNextWorker(node: any, database: string, connectingNode = node) {
-		const replicationPool = replicationWorkers();
+		const replicationPool = placementPool();
 		const worker = placeSubscription(database, replicationPool);
 		// not enumerable property, we don't want this to be serialized in the postMessage
 		Object.defineProperty(node, 'worker', { value: worker, configurable: true });
@@ -1902,7 +2020,7 @@ export async function startOnMainThread(options) {
 					if (reason) (unstamped ??= []).push(`${databaseName}/${nodeName} ${reason}`);
 				})
 			)
-				reconcileWorkers();
+				reconcileWorkers(false); // off cadence: rebind this exited owner now without advancing silence tracking
 			reportUnstamped('worker exit', unstamped);
 		});
 	}
@@ -1934,12 +2052,15 @@ export async function startOnMainThread(options) {
 			/* a failing log sink is not worth the recovery path */
 		}
 	}
-	function reconcileWorkers() {
+	function reconcileWorkers(onCadence = true) {
 		const now = Date.now();
-		const replicationPool = replicationWorkers();
+		// Pool members that stopped yielding are absent from replicationPool but still threads to retire.
+		const liveWorkers = replicationWorkers();
+		const replicationPool = updateSilenceTracking(liveWorkers, now, onCadence);
 		// Diagnostics for the two lifecycle corrections below, batched into one line each so a mass worker
 		// exit does not emit one log per (database, peer). Allocated only once something is actually wrong.
 		let stampedDeadOwner: string[] | undefined;
+		let stampedStalledOwner: string[] | undefined;
 		let unstampedDeadOwner: string[] | undefined;
 		let clearedNonMembers: string[] | undefined;
 		// Reconcile the inferred `connected` flag against the authoritative shared-memory truth the owning
@@ -1988,7 +2109,13 @@ export async function startOnMainThread(options) {
 						// The entry's owning worker is gone from the live pool. Stamped before the truth read below
 						// so the correction lands on this tick rather than the next one.
 						if (!hasDeadOwner(entry, replicationPool)) reportedUnstampedDeadOwner.delete(key);
-						else if (stampWorkerExitDown(status, now)) {
+						else if (liveWorkers.includes(entry.worker)) {
+							if (stampWorkerExitDown(status, now, WORKER_STALLED_ERROR_CODE))
+								(stampedStalledOwner ??= []).push(
+									`${key} (worker ${entry.worker.threadId}, no report for ${Math.round((sinceLastWorkerReport(entry.worker, now) ?? 0) / 1000)}s)`
+								);
+							reportedUnstampedDeadOwner.delete(key);
+						} else if (stampWorkerExitDown(status, now)) {
 							(stampedDeadOwner ??= []).push(key);
 							reportedUnstampedDeadOwner.delete(key);
 						} else if (!reportedUnstampedDeadOwner.has(key)) {
@@ -2029,6 +2156,11 @@ export async function startOnMainThread(options) {
 			logger.warn(
 				'Marked replication connection truth down for subscriptions whose owning worker is gone:',
 				stampedDeadOwner.join(', ')
+			);
+		if (stampedStalledOwner)
+			logger.warn(
+				'Marked replication connection truth down for subscriptions whose owning worker stopped yielding:',
+				stampedStalledOwner.join(', ')
 			);
 		reportUnstamped('reconcile sweep', unstampedDeadOwner);
 		if (clearedNonMembers)
@@ -2075,7 +2207,7 @@ export async function startOnMainThread(options) {
 		const reDriveBaseDelay = createSubscribeBackoff().nextDelay() ?? NODE_SUBSCRIBE_DELAY;
 		if (staleNodeUrls.size > 0)
 			logger.warn(
-				'Reconciling replication subscriptions for nodes pointing at exited workers:',
+				'Reconciling replication subscriptions for nodes pointing at exited or non-yielding workers:',
 				Array.from(staleNodeUrls)
 			);
 		if (wedgedNodeUrls.size > 0)
@@ -2127,9 +2259,14 @@ export async function startOnMainThread(options) {
 					const nodes = entry.nodes;
 					if (!worker || !nodes) continue;
 					if (!claimRecovery(entry, 'disconnectedAt', reconcileNow)) continue;
-					// W1 T1 (#431): record the fire and what the truth + earlier layers said at this moment.
+					// W1 T1 (#431): record the fire and what the truth + earlier layers said at this moment,
+					// annotated with the owner's report silence when it has stopped yielding (harper#4923).
+					const ownerSilence = isWorkerSilent(worker, reconcileNow)
+						? ` owner=no report for ${Math.round((sinceLastWorkerReport(worker, reconcileNow) ?? 0) / 1000)}s`
+						: '';
 					fireDetails.push(
-						recordMainThreadFire('wedge-reconcile', databaseName, entry.nodes?.[0]?.name, entry, reconcileNow)
+						recordMainThreadFire('wedge-reconcile', databaseName, entry.nodes?.[0]?.name, entry, reconcileNow) +
+							ownerSilence
 					);
 					entry.lastRecovery = { mechanism: 'wedge-reconcile', at: reconcileNow };
 					// Stagger reconnects (RECONNECT_STAGGER_MS apart) so opening N TLS connections
@@ -2152,6 +2289,7 @@ export async function startOnMainThread(options) {
 							database: databaseName,
 							nodes: requestNodes,
 							forceReconnect: true,
+							assignment: entry.assignment,
 						});
 					});
 				}

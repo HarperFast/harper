@@ -395,6 +395,9 @@ export { CONNECTION_STATE_CONNECTED } from './sharedStatusSlots.ts';
 // Deliberately outside the 16-bit WebSocket close-code space so it can never collide with a real one, and
 // so an operator reading `lastConnectionError` can tell "the owning worker died" from "the peer closed us".
 export const WORKER_EXIT_ERROR_CODE = 100_001;
+// The owning worker is alive but its event loop has not turned over for WORKER_SILENCE_THRESHOLD_MS
+// (replicationWorkers.ts), so the main thread rebinds its subscriptions as if it had exited (harper#4923).
+export const WORKER_STALLED_ERROR_CODE = 100_002;
 // LIVENESS_STALE_MS is defined below, after PING_TIMEOUT, so it can be derived from the configured
 // keepalive window rather than a fixed default.
 export type ConnectionTruth = {
@@ -461,10 +464,14 @@ export function formatTruthSnapshot(truth: ConnectionTruth | undefined, now: num
 //
 // The CALLER owns the ownership guard. Refusing to overwrite a state that is not CONNECTED keeps this
 // idempotent across both writers and stops it rewriting a real close code with the inferred one.
-export function stampWorkerExitDown(status: Float64Array | undefined, now: number = Date.now()): boolean {
+export function stampWorkerExitDown(
+	status: Float64Array | undefined,
+	now: number = Date.now(),
+	code: number = WORKER_EXIT_ERROR_CODE
+): boolean {
 	if (!status || status[CONNECTION_STATE_POSITION] !== CONNECTION_STATE_CONNECTED) return false;
 	status[CONNECTION_STATE_POSITION] = CONNECTION_STATE_DOWN;
-	status[LAST_ERROR_CODE_POSITION] = WORKER_EXIT_ERROR_CODE;
+	status[LAST_ERROR_CODE_POSITION] = code;
 	status[LAST_ERROR_TIME_POSITION] = now;
 	return true;
 }
@@ -5122,6 +5129,10 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 	configuredNodeName?: string;
 	// The subscription half of this connection's key; differs from `url` only for a proxied failover subscription.
 	subscriptionUrl?: string;
+	// The main thread's assignment this connection serves, set from the subscribe-to-node that placed it; a
+	// primary subscription's reports carry it so a retired owner's late report cannot speak for its
+	// replacement. A proxied failover subscription has none — those reports are not owner-fenced.
+	assignment?: number;
 	// Shared-memory connection-health buffer for this outbound (db, peer) link, stashed by replicateOverWS
 	// once resolved so close()/forceReconnect() can record DOWN/error without re-resolving auditStore (W1).
 	sharedStatus?: Float64Array;
@@ -5236,6 +5247,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 					url: this.url,
 					threadId,
 					subscriptionUrl: this.subscriptionUrl,
+					assignment: this.assignment,
 					// This socket has learned nothing yet, so anything the main-thread entry still holds came
 					// from the socket this one replaces. Only the connect edge sets it; a reconcile
 					// up-correction replays the same path and must not blank a live socket's capabilities.
@@ -5494,6 +5506,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 				database: this.databaseName,
 				url: this.url,
 				finished,
+				assignment: this.assignment,
 			});
 		}
 		this.isConnected = false;
@@ -12720,6 +12733,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					database: databaseName,
 					url: options.url,
 					latency,
+					assignment: options.connection?.assignment,
 					...metadata,
 				});
 				commitConnectionMetadata(metadata);
@@ -12769,6 +12783,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			// connectedToNode assigns latency unconditionally, so omitting it here would blank the
 			// cluster_status latency for this link until the next pong.
 			latency: options.connection.latency,
+			assignment: options.connection.assignment,
 			...metadata,
 		});
 		commitConnectionMetadata(metadata);
