@@ -87,8 +87,7 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 		const auditStore = table.auditStore;
 		// A new subscriber receives only what commits after it registers (resources/DESIGN.md).
 		if (!databaseSubscriptions.activeCount) {
-			// what a pass left belongs to the range before
-			databaseSubscriptions.transactionOpen = false;
+			// counted on the range before
 			databaseSubscriptions.missedAtLastCheck = undefined;
 			// with rocksdb-js iterator we can and should not specify a start time so we just start at the end of the txn log
 			// and still match older version numbers that may commit in the future. But we have to start
