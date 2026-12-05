@@ -649,10 +649,10 @@ export class RocksTransactionLogStore extends EventEmitter {
 										trackFrom(iterator, iterator.unfiltered && queryOptions.start === 0 ? LOG_START : undefined);
 								}
 							} catch (error) {
-								// the log is listed now, so it is not opened again: it stays a failed log, which stops what certifies it read
-								harperLogger.error('Could not open a transaction log; it is not read', error, { log: log.name });
+								// unlisted again, so the next sync opens it, and the caller sees the failure
 								iterator?.close();
-								iterator = failedReader(log);
+								logs.pop();
+								throw error;
 							}
 							iterators.push(iterator);
 							expectedExactStarts.push(expectedExactStart);
@@ -753,13 +753,6 @@ export class RocksTransactionLogStore extends EventEmitter {
 			const rememberPositions = () => {
 				for (const { end, completed, logName, trusted } of iterators)
 					if (end && completed && trusted) this.notePosition(logName!, end, completed);
-			};
-			const failedReader = (log: TransactionLog): TrackedIterator => {
-				const done = () => ({ value: undefined, done: true }) as IteratorResult<TransactionEntry>;
-				const iterator = { next: done, peek: done, close() {}, logName: log.name } as unknown as TrackedIterator;
-				failedIterators.add(iterator);
-				failedLogs.add(log.name);
-				return iterator;
 			};
 			/** Reads by key a log that cannot be read from a saved position. */
 			const openFallback = (log: TransactionLog): TrackedIterator => {
@@ -1207,6 +1200,11 @@ export class RocksTransactionLogStore extends EventEmitter {
 		// retention removes every file of an idle log, and the next transaction goes to a new one
 		if (!head || fileCount === 0) return currentSequenceNumber > 1 ? fileFrontier(currentSequenceNumber) : LOG_START;
 		const position = this.positionBefore(log, head);
+		// retention can remove the head's own file while it is looked for
+		if (position === undefined && this.filePurged(log, head.sequence)) {
+			const now = log.getStats();
+			return fileFrontier(now.fileCount === 0 ? now.currentSequenceNumber : now.oldestSequenceNumber);
+		}
 		// nothing retained before the head, but transactions were (a known one can have been purged since it was
 		// found): what follows is named from the file it is in
 		if (

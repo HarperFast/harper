@@ -271,6 +271,24 @@ export function releaseHold(subscription: any) {
 	subscription.holdingIn = undefined;
 }
 
+/** A drained pass ends between transactions: a missed entry ends a positioned feed even with nothing after it. */
+function checkPositionedFeeds(subscriptions: any) {
+	if (!(subscriptions.positioned?.size > 0)) return;
+	for (const subscription of subscriptions.positioned) {
+		if (!subscription.subscriptions) {
+			subscriptions.positioned.delete(subscription);
+			continue;
+		}
+		// a transaction it joined part way through has ended
+		subscription.joinedTransaction = undefined;
+		try {
+			subscription.endTransaction(undefined, undefined);
+		} catch (error) {
+			warn(error);
+		}
+	}
+}
+
 function endTransaction(databaseSubscriptions: any, key: number | undefined) {
 	const log = key === undefined ? undefined : dispatchedLog;
 	for (const subscription of databaseSubscriptions.holding) {
@@ -731,6 +749,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 			if (registrationDrain) throw error;
 			warn('Audit log iterator failed during broadcast; stopping this pass', error);
 			noteUnrouted(subscriptions);
+			checkPositionedFeeds(subscriptions);
 			if (trackProgress) stopProgress(subscriptions);
 			return; // before end_txn: open transactions finish in a later pass
 		}
@@ -920,22 +939,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 					: undefined;
 			subscriptions.passCapture = undefined;
 		}
-		// a drained pass ends between transactions: a missed entry ends a positioned feed even with nothing after it
-		if (subscriptions.positioned?.size > 0) {
-			for (const subscription of subscriptions.positioned) {
-				if (!subscription.subscriptions) {
-					subscriptions.positioned.delete(subscription);
-					continue;
-				}
-				// a transaction it joined part way through has ended
-				subscription.joinedTransaction = undefined;
-				try {
-					subscription.endTransaction(undefined, undefined);
-				} catch (error) {
-					warn(error);
-				}
-			}
-		}
+		checkPositionedFeeds(subscriptions);
 		if (subscribersWithTxns) {
 			// any subscribers with open transactions need to have an event to indicate that their transaction has been ended
 			for (const subscription of subscribersWithTxns) {

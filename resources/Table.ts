@@ -11800,9 +11800,8 @@ export function makeTable(options): TableResourceClass {
 			const inScope = replayScope(thisId, request.isCollection ?? thisId == null, request.onlyChildren);
 			const state = { getFullRecord: true, includeSuperseded: false } as SubscriberState;
 			const logEventFor = (auditRecord: any, range: any): any => {
-				// an entry that failed to decode names no table, so it can not be ruled out
-				if (auditRecord.recordId === undefined && auditRecord.type === undefined)
-					throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
+				// an entry whose action failed to decode can not be ruled out
+				if (auditRecord.type === undefined) throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
 				if (auditRecord.tableId !== tableId) return;
 				// rows a reload copied have no history a read could deliver
 				if (auditRecord.type === 'reload') throw new ResumeHistoryUnavailableError(RELOAD_REFUSAL);
@@ -11855,6 +11854,9 @@ export function makeTable(options): TableResourceClass {
 							if (event) {
 								if (pending.length >= MAX_HELD_TRANSACTION_EVENTS)
 									throw new ResumeHistoryUnavailableError(TRANSACTION_TOO_LARGE_REFUSAL);
+								// a transaction whose end was lost would run into the next one
+								if (pending.length > 0 && pending[0].logPosition[2] !== event.logPosition[2])
+									throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
 								event.logName = logName;
 								pending.push(event);
 							}
@@ -13752,7 +13754,9 @@ export function makeTable(options): TableResourceClass {
 			// every filter runs before any event goes out, so the one that ends the transaction is known, and a filter
 			// that throws stops the whole transaction; a queue that drains later filters the same way again
 			const allowsEvent = state.allowsEvent;
-			const deliverable = allowsEvent ? transaction.events.filter(([event]) => allowsEvent(event)) : transaction.events;
+			const deliverable = allowsEvent
+				? transaction.events.filter(([event]) => isSubscriptionActive(subscription) && allowsEvent(event))
+				: transaction.events;
 			const last = deliverable.length - 1;
 			if (last >= 0) deliverable[last][0].endsTransaction = true;
 			for (const [event, nodeId, size] of deliverable) {
