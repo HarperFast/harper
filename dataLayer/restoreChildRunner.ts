@@ -3,6 +3,8 @@ import { fork, type ChildProcess } from 'node:child_process';
 import { join } from 'node:path';
 import { ClientError } from '../utility/errors/hdbError.ts';
 import { getHdbBasePath, getConfigOverrides } from '../utility/environment/environmentManager.ts';
+import { getEnvCliRootPath } from '../utility/common_utils.ts';
+import { CONFIG_PARAMS } from '../utility/hdbTerms.ts';
 import { restoreChildLockPath } from './restoreMarker.ts';
 import logger from '../utility/logging/harper_logger.ts';
 
@@ -156,11 +158,17 @@ export function runRestoreChild<T = any>(
 		writeBufferManagerSize: CHILD_WRITE_BUFFER_BYTES,
 	};
 	const execArgv = [...childExecArgv(process.execArgv), `--max-old-space-size=${options.heapMb ?? DEFAULT_HEAP_MB}`];
+	const rootPath = getEnvCliRootPath();
 	return new Promise<T>((resolve, reject) => {
 		let child: ChildProcess;
 		try {
 			child = fork(childScriptPath(), [], {
-				env: { ...process.env, HARPER_RESTORE_CHILD_SPEC: JSON.stringify(spec) },
+				env: {
+					...process.env,
+					// the offline CLI can name its installation in argv alone, which a fork does not inherit
+					...(rootPath ? { [CONFIG_PARAMS.ROOTPATH.toUpperCase()]: rootPath } : {}),
+					HARPER_RESTORE_CHILD_SPEC: JSON.stringify(spec),
+				},
 				execArgv,
 				stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
 				detached: process.platform !== 'win32',

@@ -254,6 +254,21 @@ describe('archive extraction from a stream', function () {
 			/2 blob root\(s\), but this instance has 1/
 		);
 		assert.deepStrictEqual(listTree(engine()), []);
+		await assert.rejects(
+			extract(
+				gzipSync(await archiveOf([{ name: 'CURRENT', body: 'x' }], { manifest: { blobs: false, blob_root_count: 2 } })),
+				{ allowEngineOnly: true }
+			),
+			(error) =>
+				error.statusCode === 400 &&
+				/was made from a database with 2 blob root\(s\), but this instance has 1/.test(error.message)
+		);
+		assert.deepStrictEqual(listTree(engine()), []);
+		await extract(
+			gzipSync(await archiveOf([{ name: 'CURRENT', body: 'x' }], { manifest: { blobs: false, blob_root_count: 1 } })),
+			{ allowEngineOnly: true }
+		);
+		assert.deepStrictEqual(listTree(engine()), ['CURRENT']);
 	});
 
 	it('refuses a manifest past its size limit, and a malformed one', async function () {
