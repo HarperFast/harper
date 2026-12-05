@@ -865,6 +865,13 @@ export class RocksTransactionLogStore extends EventEmitter {
 								if (positionsTracked) {
 									lastReturned = iterator;
 									if (iterator.unmarked) findCompleted(earliestIndex);
+									// a new timestamp inside an open transaction: that one lost its end, and what follows has no known place
+									if (
+										!iterator.boundary &&
+										iterator.lastEndTxn === false &&
+										earliest.timestamp !== iterator.lastVersion
+									)
+										iterator.end = undefined;
 									iterator.before = iterator.completed;
 									iterator.placeBefore = iterator.end;
 									if (!peekAhead) {
