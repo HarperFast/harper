@@ -28,6 +28,7 @@ import {
 	validateCheckpoint,
 	type SubscriptionCheckpoint,
 } from '../resources/subscriptionCheckpoint.ts';
+import { LATENCY_SAMPLE_STRIDE, MQTT_REASON, markClose, type BacklogTotals } from './mqttMetrics.ts';
 
 const SETTLED: Promise<void> = Promise.resolve();
 const AWAITING_ACKS_HIGH_WATER_MARK = 100;
@@ -351,6 +352,8 @@ const DELIVERIES_PER_TURN = 1000;
  * messages come back as one burst of PUBRECs whose saves queue behind each other.
  */
 const QOS_2_DELIVERY_WEIGHT = Math.ceil(DELIVERIES_PER_TURN / 16);
+let latencyCountdown = LATENCY_SAMPLE_STRIDE;
+let latencyWraps = 0;
 let deliveriesSinceYield = 0;
 let budgetResetScheduled = false;
 /** Counts a delivery at `qos` against this turn's budget: true once it is spent. */
@@ -571,7 +574,7 @@ const ALREADY_RECEIVED = -1;
 const MESSAGE_IDS_EXHAUSTED = 'MESSAGE_IDS_EXHAUSTED';
 
 class SubscriptionsSession {
-	listener: (topic, message, messageId, subscription, version?, dup?: boolean) => any;
+	listener: (topic, message, messageId, subscription, version?, dup?: boolean, latencySample?) => any;
 	sessionId: any;
 	user: any;
 	/** What this connection's CONNECT recorded for `user` (`getTrackedUser`). */
@@ -901,7 +904,13 @@ class SubscriptionsSession {
 		// the version is forwarded so the delivery side can tell a store-sourced event (whose
 		// value is a fresh object per version) from an app-yielded one that may be a reused
 		// mutable envelope — only the former is safe to encode once and share
-		return this.listener(delivery.recordTopic, update.value, messageId, delivery, update.version, dup);
+		let latencySample;
+		if (--latencyCountdown === 0) {
+			// alternating strides of 31 and 30 move the phase; their sum, 61, is prime, so small fan-outs are all sampled
+			latencyCountdown = LATENCY_SAMPLE_STRIDE - (++latencyWraps & 1);
+			latencySample = update;
+		}
+		return this.listener(delivery.recordTopic, update.value, messageId, delivery, update.version, dup, latencySample);
 	}
 	/** Iterates a subscription the session can not pull from, with a loop of its own. */
 	async deliverMessages(delivery: Delivery) {
@@ -947,6 +956,19 @@ class SubscriptionsSession {
 	}
 	pendingDeliveries(): number {
 		return (this.awaitingAcks?.size ?? 0) + (this.awaitingCompletion?.size ?? 0);
+	}
+	addBacklogTo(totals: BacklogTotals) {
+		totals.subscriptions += this.subscriptions.length;
+		const unacknowledged = this.pendingDeliveries();
+		totals.unacknowledged += unacknowledged;
+		if (unacknowledged > totals.maxUnacknowledged) totals.maxUnacknowledged = unacknowledged;
+		let queued = 0;
+		for (const subscription of this.subscriptions) {
+			const length = subscription.queue?.length;
+			if (length > 0) queued += length;
+		}
+		totals.queued += queued;
+		if (queued > totals.maxQueued) totals.maxQueued = queued;
 	}
 	priorDelivery(_update, _topic?: string): number | undefined {
 		return undefined;
@@ -1070,7 +1092,8 @@ class SubscriptionsSession {
 		}
 		return context;
 	}
-	setListener(listener: (topic, message, messageId, subscription, version?, dup?: boolean) => any) {
+	/** `latencySample`, on one delivery in LATENCY_SAMPLE_STRIDE, is the event to pass to sampleDeliveryLatency once written. */
+	setListener(listener: (topic, message, messageId, subscription, version?, dup?: boolean, latencySample?) => any) {
 		this.listener = listener;
 	}
 	disconnect(clientTerminated, drainOwnsWill = false) {
@@ -1129,6 +1152,7 @@ class SubscriptionsSession {
 				clearTimeout(this.keepaliveTimer);
 				this.keepaliveTimerFor = this.keepalive;
 				this.keepaliveTimer = setTimeout(() => {
+					markClose(this.socket, MQTT_REASON.KEEPALIVE_TIMEOUT);
 					if (this.socket?.destroy) this.socket.destroy(new Error('Keepalive timeout'));
 					else this.socket?.terminate();
 				}, this.keepalive * 1500);
@@ -2434,6 +2458,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		if (!this.terminated) {
 			const changed = this.advancePositions();
 			this.terminated = true;
+			markClose(this.socket, MQTT_REASON.TAKEOVER);
 			this.stopCheckpoints();
 			this.seal(changed || this.dirty || this.hasInFlight() || this.receivedCount > 0);
 			this.closeConnection?.();
@@ -2441,6 +2466,7 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 	}
 	supersede() {
 		if (this.terminated) return;
+		markClose(this.socket, MQTT_REASON.TAKEOVER);
 		this.terminated = true;
 		// the record is another connection's now, or a clean start deleted it
 		this.discarded = true;
