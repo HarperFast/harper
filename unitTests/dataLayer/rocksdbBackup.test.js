@@ -2462,7 +2462,7 @@ describe('rocksdbBackup', function () {
 			}
 		});
 
-		it("counts the open handle's blob roots in an engine-only manifest, not current configuration", async function () {
+		it("counts the larger of the open handle's blob roots and configuration in an engine-only manifest", async function () {
 			this.timeout(30000);
 			const MANIFEST_DB = `${DB_NAME}-archive-manifest-handle-roots`;
 			const dir = join(storageDir, MANIFEST_DB);
@@ -2474,15 +2474,24 @@ describe('rocksdbBackup', function () {
 			}
 
 			const store = RocksDatabase.open(dir);
-			// The handle resolved two roots (configuration since shrank to one, which takes effect at
-			// restart), so its records can address index 1.
 			const configured = getBlobPathsForDatabaseName(MANIFEST_DB);
-			databasePaths.set(store, [...configured, join(storageDir, 'handle-root-1')]);
-			try {
+			const recordedCount = async () => {
 				const entries = await extractTarNames(createBackupStream(store, MANIFEST_DB, false, true));
-				const manifest = parseArchiveManifest(entries.get(ARCHIVE_MANIFEST_ENTRY).toString('utf8'));
-				assert.strictEqual(manifest.blobs, false);
-				assert.strictEqual(manifest.blob_root_count, configured.length + 1);
+				return parseArchiveManifest(entries.get(ARCHIVE_MANIFEST_ENTRY).toString('utf8')).blob_root_count;
+			};
+			try {
+				databasePaths.set(store, [...configured, join(storageDir, 'handle-root-1')]);
+				assert.strictEqual(
+					await recordedCount(),
+					configured.length + 1,
+					'configuration shortened since the handle resolved'
+				);
+				databasePaths.set(store, []);
+				assert.strictEqual(
+					await recordedCount(),
+					configured.length,
+					'configuration lengthened since the handle resolved'
+				);
 			} finally {
 				databasePaths.delete(store);
 				store.close();

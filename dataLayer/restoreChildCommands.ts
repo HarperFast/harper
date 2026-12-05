@@ -168,7 +168,7 @@ async function applyAndProve(args: ApplyAndProveArgs): Promise<RestoreEvidence> 
 		for (const root of roots) await makeOwnerWritable(root);
 		await stampDatabaseDirectory(args.databasePath, { carriesLog: true });
 	});
-	return inPhase('prove', () => prove(args, { engineOnly: args.manifest!.blobs === false }));
+	return inPhase('prove', () => prove(args, { engineOnly: !args.manifest!.blobs }));
 }
 
 async function makeOwnerWritable(root: string): Promise<void> {

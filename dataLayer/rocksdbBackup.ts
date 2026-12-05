@@ -427,13 +427,14 @@ export async function assertBackupStillPresent(
 }
 
 /**
- * The blob roots an open database writes through: a record's `storageIndex` is a position in the
- * list its handle resolved, which can differ from current configuration until a restart. Only a
- * handle that has resolved them (a request thread's, for `get_backup`) has that list; a `create_backup`
- * job's fresh handle falls back to configuration as it reads it now.
+ * How many blob roots an engine-only backup's records can address. A record's `storageIndex` is a
+ * position in the list its thread's handle resolved, which can differ from configuration until a
+ * restart, so take the larger of the two. A `create_backup` job's handle is fresh and has resolved
+ * nothing, which leaves configuration as the job reads it now.
  */
-function liveBlobRoots(rootStore: RocksDatabase, databaseName: string): string[] {
-	return databasePaths.get(rootStore as never) ?? getBlobPathsForDatabaseName(databaseName);
+function engineOnlyRootCount(rootStore: RocksDatabase | undefined, configured: string[]): number {
+	const resolved = rootStore ? databasePaths.get(rootStore as never) : undefined;
+	return Math.max(configured.length, resolved?.length ?? 0);
 }
 
 /**
@@ -450,8 +451,7 @@ async function finalizeBackup(
 	preRestoreFor?: string
 ): Promise<void> {
 	try {
-		// the offline producer has no live handle, so configuration is all it can count
-		const blobRoots = rootStore ? liveBlobRoots(rootStore, databaseName) : getBlobPathsForDatabaseName(databaseName);
+		const blobRoots = getBlobPathsForDatabaseName(databaseName);
 		// Before the snapshot so gigabytes are not copied for a backup already gone, and after it
 		// because that copy is the longest stretch an outside writer could remove it in.
 		await assertBackupStillPresent(backupDir, backupId, databaseName);
@@ -468,7 +468,7 @@ async function finalizeBackup(
 			buildArchiveManifest({
 				databaseName,
 				blobs,
-				blobRootCount: blobRoots.length,
+				blobRootCount: blobs ? blobRoots.length : engineOnlyRootCount(rootStore, blobRoots),
 				roles: await collectDatabaseRoleNames(databaseName),
 			}),
 			preRestoreFor
@@ -1126,7 +1126,7 @@ async function streamBackupArchive(
 	excludeBlobs: boolean,
 	out: PassThrough
 ): Promise<void> {
-	const blobRoots = liveBlobRoots(rootStore, databaseName);
+	const blobRoots = getBlobPathsForDatabaseName(databaseName);
 	const plain = new PassThrough(); // the combined, uncompressed tar
 	const nativeTar = new PassThrough(); // native (plain) tar, before its trailer is stripped
 	// consumer side: gzip the combined archive (or pass it through) into the response stream
@@ -1148,7 +1148,7 @@ async function streamBackupArchive(
 		const manifest = buildArchiveManifest({
 			databaseName,
 			blobs: !excludeBlobs,
-			blobRootCount: blobRoots.length,
+			blobRootCount: excludeBlobs ? engineOnlyRootCount(rootStore, blobRoots) : blobRoots.length,
 			roles: await collectDatabaseRoleNames(databaseName),
 		});
 		await writeWithBackpressure(
