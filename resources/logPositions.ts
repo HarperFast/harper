@@ -44,7 +44,7 @@ export function positionSource(auditStore: any): PositionSource {
 }
 
 export function logHeads(auditStore: any): LogVector {
-	auditStore.loadLogs();
+	loadEveryLog(auditStore);
 	const positions = new Map<string, SavedPosition>();
 	for (const [logName, log] of auditStore.logByName as Map<string, TransactionLog>) {
 		const head = auditStore.committedHead(log);
@@ -86,7 +86,7 @@ export function planLogRead(
 	const here = positionSource(auditStore);
 	if (here.generation === undefined)
 		throw new ServerError('The database generation is not known, so log positions can not be read', 503);
-	auditStore.loadLogs();
+	loadEveryLog(auditStore);
 	const reasons = new Map<string, LogPositionUnusableReason>();
 	const plans: LogReadPlan[] = [];
 	const ends = new Map<string, SavedPosition>();
@@ -158,6 +158,12 @@ export function planLogRead(
 	}
 	if (reasons.size > 0) throw new LogPositionUnusableError(reasons);
 	return { plans, through: { node: here.node, generation: here.generation, positions: ends } };
+}
+
+/** Every log the database has now, including one another thread created that this one has not been told of yet. */
+function loadEveryLog(auditStore: any) {
+	auditStore.loadLogs();
+	for (const logName of auditStore.rootStore.listLogs()) auditStore.ensureLogExists(logName);
 }
 
 function assertVector(vector: LogVector, name: string) {
