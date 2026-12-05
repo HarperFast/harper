@@ -348,6 +348,20 @@ Full-text conditions (Added in: v5.3.0):
 
 Conditions can query a declared full-text index with the `matches`, `matches_all`, `matches_phrase`, `matches_prefix`, `matches_fuzzy`, and `matches_fuzzy_prefix` comparators and their `not_` forms. A negated full-text condition requires a non-negated condition on the same full-text index. The Operations API preserves advanced condition options such as source `fields`, `includeHighlights`, `maxIndexLagMilliseconds`, and `waitForIndexMilliseconds`. It preserves the [v5.4 fuzzy controls](../full-text-search/querying.md#fuzzy-controls-in-v54), `fuzzyDistance` and `fuzzyTranspositions`, and the v5.4 [`should` and `boost` relevance controls](../full-text-search/querying.md#query-time-relevance-controls). See [Querying Full-Text Indexes](../full-text-search/querying.md#operations-api).
 
+Vector conditions (Added in: v5.5.0):
+
+On a vector (HNSW) attribute, a `less_than` or `less_than_equal` condition with a `target` vector returns the records within `value` of it, and keeps the condition's `distance` and `ef`. On an `@embed` attribute, `text` in place of `target` is embedded with that attribute's model. A top-level `sort` on the vector orders by distance instead. See [Filtering by Distance Threshold](../database/schema.md#filtering-by-distance-threshold) and [Searching by Text](../database/schema.md#searching-by-text).
+
+```json
+{
+	"operation": "search_by_conditions",
+	"database": "dev",
+	"table": "Document",
+	"get_attributes": ["title"],
+	"conditions": [{ "attribute": "embedding", "comparator": "less_than", "value": 0.3, "text": "what is harper?" }]
+}
+```
+
 ---
 
 ## Bulk Operations

@@ -78,6 +78,33 @@ export type SearchByConditionsRequest = Query &
 		operator?: Operator;
 	};
 
+const DISTANCES = new Set(['cosine', 'euclidean', 'dotProduct']);
+function validateVectorOperands(condition: DirectCondition) {
+	const { target, text, distance, ef, filterExpansion } = condition;
+	if (
+		target !== undefined &&
+		!(Array.isArray(target) && target.length > 0 && target.every((element) => Number.isFinite(element)))
+	)
+		throw new ClientError('A condition target must be a non-empty array of numbers');
+	if (target !== undefined && text !== undefined) {
+		const name = condition.attribute ?? condition.search_attribute;
+		throw new ClientError(
+			`A condition ${typeof name === 'string' ? `on "${name}" ` : ''}can have text or a target, not both`
+		);
+	}
+	const value = condition.value !== undefined ? condition.value : condition.search_value;
+	if ((target !== undefined || text !== undefined) && typeof value !== 'number')
+		throw new ClientError('A vector threshold needs a number as its value');
+	if (distance !== undefined && !DISTANCES.has(distance))
+		throw new ClientError(
+			`Unknown distance ${typeof distance === 'string' ? `"${distance}"` : typeof distance}; use cosine, euclidean or dotProduct`
+		);
+	if (ef !== undefined && !(Number.isInteger(ef) && ef > 0))
+		throw new ClientError('A condition ef must be a positive integer');
+	if (filterExpansion !== undefined && !(Number.isFinite(filterExpansion) && filterExpansion > 0))
+		throw new ClientError('A condition filterExpansion must be a positive number');
+}
+
 function afterOpening(results: any) {
 	const opening = searchOpening(results);
 	return opening
@@ -106,14 +133,21 @@ export class ResourceBridge extends BridgeMethods {
 			throw new ClientError(`Table ${searchObject.table} not found`);
 		}
 
-		searchObject.conditions = searchObject.conditions.map(mapCondition);
+		if (Array.isArray(searchObject.conditions)) searchObject.conditions = searchObject.conditions.map(mapTopCondition);
+		function mapTopCondition(condition: Condition) {
+			return condition == null || typeof condition !== 'object' ? condition : mapCondition(condition);
+		}
 		function mapCondition(condition: Condition) {
+			if (condition == null || typeof condition !== 'object')
+				throw new ClientError('Each condition in a group must be an object');
 			if ('conditions' in condition && condition.conditions) {
+				if (!Array.isArray(condition.conditions)) throw new ClientError("A group's conditions must be an array");
 				condition.conditions = condition.conditions.map(mapCondition);
 				return condition;
 			} else {
 				const c = condition as DirectCondition;
 				validateFullTextScoringOptions(c, fullTextComparatorMode(c.comparator ?? c.search_type));
+				validateVectorOperands(c);
 				return {
 					attribute: c.attribute ?? c.search_attribute,
 					comparator: c.comparator ?? c.search_type,
@@ -128,6 +162,12 @@ export class ResourceBridge extends BridgeMethods {
 					...(c.waitForIndexMilliseconds === undefined
 						? null
 						: { waitForIndexMilliseconds: c.waitForIndexMilliseconds }),
+					...(c.target === undefined ? null : { target: c.target }),
+					...(c.text === undefined ? null : { text: c.text }),
+					...(c.distance === undefined ? null : { distance: c.distance }),
+					...(c.ef === undefined ? null : { ef: c.ef }),
+					...(c.filterExpansion === undefined ? null : { filterExpansion: c.filterExpansion }),
+					...((c as any).model === undefined ? null : { model: (c as any).model }),
 				};
 			}
 		}
