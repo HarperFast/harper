@@ -164,7 +164,7 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 			databaseSubscriptions.cursorConsumers = (databaseSubscriptions.cursorConsumers || 0) + 1;
 			subscription.keepsCursors = true;
 			subscription.missedAtRegistration = missedEntries(databaseSubscriptions);
-			// a pass that last dispatched a transaction's end stands between transactions, as across a yield there
+			// a pass that yielded after a transaction's last entry, or has drained, stands between transactions
 			if (
 				databaseSubscriptions.transactionOpen &&
 				(databaseSubscriptions.dispatching || databaseSubscriptions.passYielded)
@@ -991,6 +991,8 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 	dispatchedLog = dispatchedBefore = dispatchedRange = undefined;
 	subscriptions.dispatching = true;
 	subscriptions.passYielded = false;
+	// a listener registers inside the transaction of the entry it is given
+	subscriptions.transactionOpen = true;
 	try {
 		try {
 			if (!auditLogIterable)
@@ -1033,7 +1035,6 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 			const auditRecord = result.value;
 			const timestamp: number = auditRecord.txnLogKey;
 			subscriptions.lastTxnTime = timestamp;
-			subscriptions.transactionOpen = true;
 			// read per entry: a listener can register the first subscription that keeps cursors during the pass
 			if (subscriptions.trackedRange === auditLogIterable) {
 				dispatchedLog = auditLogIterable.lastLogName();
@@ -1150,11 +1151,8 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 				}
 			}
 			// a log's transaction is whole at its own last entry, whichever table that entry is for
-			if (auditRecord.endTxn) {
-				if (subscriptions.holding?.size > 0) endTransaction(subscriptions, timestamp);
-				if (subscriptions.joined?.size > 0) endJoinedTransactions(subscriptions, timestamp);
-				subscriptions.transactionOpen = false;
-			}
+			if (auditRecord.endTxn && subscriptions.holding?.size > 0) endTransaction(subscriptions, timestamp);
+			if (auditRecord.endTxn && subscriptions.joined?.size > 0) endJoinedTransactions(subscriptions, timestamp);
 			if ((allowYield || registrationDrain) && ++processed >= NOTIFY_BATCH_SIZE) {
 				// Yield the event loop. Save in-progress txn state so the next batch can resume.
 				// Reusable iterables (rocksdb) can be passed back in directly; LMDB-style iterables
@@ -1164,6 +1162,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 				subscriptions.pendingProgressKey = progressKey;
 				yielded = true;
 				subscriptions.passYielded = true;
+				subscriptions.transactionOpen = !auditRecord.endTxn;
 				if (registrationDrain) {
 					if (subscriptions.notifyScheduled) return;
 					subscriptions.notifyScheduled = true;
@@ -1179,6 +1178,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 			}
 		}
 		subscriptions.pendingTxnSubscribers = null;
+		subscriptions.transactionOpen = false;
 		if (trackProgress && progressKey !== undefined && !iteratorFailed) {
 			trackProgress = advanceProgress(subscriptions, progressKey, auditLogIterable);
 		}
