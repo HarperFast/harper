@@ -1207,8 +1207,11 @@ export class RocksTransactionLogStore extends EventEmitter {
 		if (
 			(position === LOG_START && this.filePurged(log, 1)) ||
 			(position?.sequence && this.filePurged(log, position.sequence))
-		)
-			return fileFrontier(head.sequence);
+		) {
+			// as retention left it after the lookup, which a purge can have overtaken
+			const now = log.getStats();
+			return fileFrontier(now.fileCount === 0 ? now.currentSequenceNumber : now.oldestSequenceNumber);
+		}
 		return position;
 	}
 
@@ -1216,8 +1219,8 @@ export class RocksTransactionLogStore extends EventEmitter {
 	 * Whether retention removed file `sequence` of the log (files go in order, oldest first). A log with no file left
 	 * was written to only if it moved past its first.
 	 */
-	filePurged(log: TransactionLog, sequence: number): boolean {
-		const { oldestSequenceNumber, currentSequenceNumber } = log.getStats();
+	filePurged(log: TransactionLog, sequence: number, stats = log.getStats()): boolean {
+		const { oldestSequenceNumber, currentSequenceNumber } = stats;
 		return oldestSequenceNumber === 0 ? currentSequenceNumber > sequence : oldestSequenceNumber > sequence;
 	}
 

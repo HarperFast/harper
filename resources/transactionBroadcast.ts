@@ -254,11 +254,15 @@ export function missedSinceRegistered(subscription: any): boolean {
  */
 export function holdUntilTransactionEnds(subscription: any) {
 	const databaseSubscriptions = subscription.subscriptions?.tables?.envs;
-	if (databaseSubscriptions) (databaseSubscriptions.holding ??= new Set()).add(subscription);
+	if (!databaseSubscriptions) return;
+	(databaseSubscriptions.holding ??= new Set()).add(subscription);
+	// kept on it: an ended subscription no longer reaches its database's state
+	subscription.holdingIn = databaseSubscriptions;
 }
 
 export function releaseHold(subscription: any) {
-	subscription.subscriptions?.tables?.envs?.holding?.delete(subscription);
+	subscription.holdingIn?.holding?.delete(subscription);
+	subscription.holdingIn = undefined;
 }
 
 function endTransaction(databaseSubscriptions: any, key: number | undefined) {
@@ -275,7 +279,11 @@ function endTransaction(databaseSubscriptions: any, key: number | undefined) {
 /** Whether the entry being dispatched is of the transaction `subscription` registered part way through. */
 export function inJoinedTransaction(subscription: any, key: number): boolean {
 	const joined = subscription.joinedTransaction;
-	return joined !== undefined && joined.key === key && (joined.log === undefined || joined.log === dispatchedLog);
+	if (joined === undefined) return false;
+	if (joined.key === key) return joined.log === undefined || joined.log === dispatchedLog;
+	// a later transaction of the same log: the joined one has ended
+	if (joined.log !== undefined && joined.log === dispatchedLog) subscription.joinedTransaction = undefined;
+	return false;
 }
 
 /** Whether a log of the broadcast `subscription` reads from has stopped on a failure: it delivers nothing more. */
@@ -570,6 +578,7 @@ class Subscription extends IterableEventQueue {
 	declare joinedTransaction?: { key: number; log: string | undefined };
 	/** With held transactions (`holdUntilTransactionEnds`): called when one of a log's transactions ends. */
 	declare endTransaction?: (log: string | undefined, key: number | undefined) => void;
+	declare holdingIn?: any;
 	declare registeredThrough?: number;
 	declare unresumableThrough?: number;
 	/**
