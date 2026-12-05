@@ -1,0 +1,4 @@
+jsResource:
+  files: resources.js
+rest: true
+login: true
