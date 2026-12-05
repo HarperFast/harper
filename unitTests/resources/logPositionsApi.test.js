@@ -1012,6 +1012,43 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 				}
 			});
 
+			it('in the oldest file, purged after planning as the read opens it, hand out nothing', async () => {
+				const { T, heads, through, restore } = await written();
+				restore();
+				const log = localLog(T);
+				const index = T.auditStore.nodeLogs.indexOf(log);
+				let purged = false;
+				const standIn = {
+					name: log.name,
+					getStats: () => {
+						const stats = log.getStats();
+						return purged ? { ...stats, oldestSequenceNumber: stats.oldestSequenceNumber + 1 } : stats;
+					},
+					query: (options) => {
+						// the read opens its reader, with no start position, when it sets up its range
+						if (!options.startPosition) purged = true;
+						return log.query(options);
+					},
+				};
+				T.auditStore.logByName.set('local', standIn);
+				T.auditStore.nodeLogs[index] = standIn;
+				const events = [];
+				try {
+					assert.throws(() => {
+						for (const event of T.readLogEvents({
+							from: { ...heads, positions: new Map([['local', [0, 0, 0]]]) },
+							through,
+						}))
+							events.push(event);
+					}, ResumeHistoryUnavailableError);
+					assert(purged, 'the purge happened after planning');
+					assert.deepStrictEqual(events, [], 'nothing from a later file was handed out');
+				} finally {
+					T.auditStore.logByName.set('local', log);
+					T.auditStore.nodeLogs[index] = log;
+				}
+			});
+
 			it('whose place holds a corrupt frame', async () => {
 				const { T, heads, unusable, restore } = await written();
 				const log = localLog(T);
