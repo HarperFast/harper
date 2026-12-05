@@ -330,6 +330,21 @@ export function reloadSync() {
 	loadConfig(true);
 }
 
+/**
+ * `reloadSync()` for a restart message: a file that would not load is left alone, since a load can rewrite the file
+ * before it validates it, and this process keeps the config it has. Returns whether it reloaded.
+ */
+export function reloadOrKeepSync(): boolean {
+	try {
+		configUtils.assertBootConfigLoads();
+		reloadSync();
+		return true;
+	} catch (error) {
+		log.error('Could not re-read the root config; keeping the config already in force', error);
+		return false;
+	}
+}
+
 function loadConfig(force: boolean) {
 	if (propFileExists || doesPropFileExist() || commonUtils.noBootFile() || force) {
 		configUtils.initConfig(force);

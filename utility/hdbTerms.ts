@@ -1169,6 +1169,7 @@ export const ITC_EVENT_TYPES = {
 	OPERATION_EXECUTE_REQUEST: 'operation_execute_request',
 	OPERATION_EXECUTE_RESPONSE: 'operation_execute_response',
 	DROP_COMPONENT_REQUEST: 'drop_component_request',
+	RESTART_CONFIG_CHECK: 'restart_config_check',
 	MAIN_THREAD_RESPONSE: 'main_thread_response',
 } as const;
 
