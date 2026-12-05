@@ -37,6 +37,7 @@ function mqttListener(user) {
 		socket.terminate = () => {};
 		socket.send = (message) => parser.parse(message);
 		socket.on = (event, handler) => (socket.handlers[event] = handler);
+		socket.once = () => {};
 		const headers = { 'sec-websocket-protocol': 'mqtt' };
 		const request = { headers: { asObject: headers, get: (name) => headers[name.toLowerCase()] }, user };
 		listener(socket, request, Promise.resolve({ status: 200 }), () => {});

@@ -1080,6 +1080,20 @@
 			}
 		},
 
+		"subscriptions": {
+			"type": "object",
+			"description": "Real-time subscriptions to tables, over Server-Sent Events, WebSockets, MQTT or in-process.",
+			"additionalProperties": false,
+			"properties": {
+				"maxQueuedEvents": {
+					"type": "integer",
+					"minimum": 1000,
+					"maximum": 9007199254740991,
+					"description": "Most events a subscriber may fall behind its subscription; a subscriber that falls further behind is disconnected with a SubscriptionOverflowError (MQTT 5: DISCONNECT 0x97). Applies to subscriptions opened after it changes. Default: 10000"
+				}
+			}
+		},
+
 		"databases": {
 			"type": "object",
 			"description": "Optional mapping of databases and tables to file system paths.",

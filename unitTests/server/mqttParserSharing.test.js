@@ -36,6 +36,7 @@ function client(listener, protocolVersion) {
 	const socket = { handlers: {}, sent: [], _socket: rawSocket, close() {}, terminate() {}, destroy() {} };
 	socket.send = (packet) => socket.sent.push(packet);
 	socket.on = (event, handler) => (socket.handlers[event] = handler);
+	socket.once = () => {};
 	const headers = { 'sec-websocket-protocol': 'mqtt' };
 	const request = { headers: { asObject: headers, get: (name) => headers[name.toLowerCase()] }, user };
 	listener(socket, request, Promise.resolve({ status: 200 }), () => {});

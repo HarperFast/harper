@@ -465,6 +465,9 @@ class Subscription extends IterableEventQueue {
 	constructor(listener) {
 		super();
 		this.listener = listener;
+		// own from the start, so arming the limit when it goes live changes no subscription's shape
+		this.maxQueued = Infinity;
+		this.queueCeiling = Infinity;
 		this.on('close', endSubscription);
 	}
 	end() {
