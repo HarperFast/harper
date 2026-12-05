@@ -400,6 +400,33 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 			assert.ok(!tracked.values().includes('b'), 'nothing is delivered past what was missed');
 		});
 
+		it('hand over a transaction only once its last entry was read, and none of one with an entry missed', async () => {
+			const T = tableInOwnDatabase();
+			const tracked = collector();
+			const subscription = await T.subscribe({ omitCurrent: true, logPositions: true, listener: tracked });
+			// registered after it, so it sees each entry after the positioned subscription did
+			const missing = await T.subscribe({
+				omitCurrent: true,
+				listener: (event) => {
+					// stands in for an entry of the same transaction the broadcast could not read
+					if (event.value?.value === 'second') T.auditStore.subscriptionLogRange.failedLogs.add('a-peer');
+				},
+			});
+			try {
+				await T.put('before', { value: 'before' });
+				await waitFor(() => tracked.values().includes('before'));
+				await transaction(async (txn) => {
+					await T.put('first', { value: 'first' }, txn);
+					await T.put('second', { value: 'second' }, txn);
+				});
+				await waitFor(() => subscription.subscriptions == null);
+				assert.deepStrictEqual(tracked.values(), ['before']);
+			} finally {
+				T.auditStore.subscriptionLogRange.failedLogs.delete('a-peer');
+				missing.end();
+			}
+		});
+
 		it('end the subscription at the next event once a log stopped on a read failure', async () => {
 			const T = tableInOwnDatabase();
 			const tracked = collector();

@@ -28,7 +28,7 @@ export interface LogVector {
 	positions: Map<string, SavedPosition>;
 }
 
-export interface LogReadPlan {
+interface LogReadPlan {
 	logName: string;
 	log: TransactionLog;
 	start: LogPosition;
@@ -52,6 +52,9 @@ export function logHeads(auditStore: any): LogVector {
 		positions.set(logName, savePosition(head));
 	}
 	const { node, generation } = positionSource(auditStore);
+	// positions bound to no generation could never be read from
+	if (generation === undefined)
+		throw new ServerError('The database generation is not known, so log positions can not be issued', 503);
 	return { node, generation, positions };
 }
 
