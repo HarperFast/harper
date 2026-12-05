@@ -132,6 +132,7 @@ import {
 	dispatchingLog,
 	holdUntilTransactionEnds,
 	inJoinedTransaction,
+	watchForGaps,
 	logStopped,
 	releaseHold,
 	missedSinceRegistered,
@@ -998,6 +999,8 @@ const UNREADABLE_LOG_REFUSAL =
 	'Part of the transaction log after this resume position could not be read; resubscribe to resynchronize';
 /** The record actions the broadcast delivers to a table's subscribers (`notifyFromTransactionData`). */
 const LIVE_ACTIONS = new Set(['put', 'patch', 'delete', 'message', 'invalidate']);
+/** On a queued event whose filters already ran when its transaction was handed over. */
+const PREFILTERED = Symbol('prefiltered');
 /** The most events of one transaction a positioned subscription holds for the transaction to end. */
 const MAX_HELD_TRANSACTION_EVENTS = 10_000;
 const TRANSACTION_TOO_LARGE_REFUSAL =
@@ -11167,9 +11170,11 @@ export function makeTable(options): TableResourceClass {
 			subscription.state = state;
 			state.keepsCursors = subscription.keepsCursors === true;
 			state.logPositions = state.keepsCursors && request.logPositions === true;
-			if (state.logPositions)
+			if (state.logPositions) {
 				subscription.endTransaction = (log: string | undefined, key: number | undefined) =>
 					endHeldTransaction(subscription, state, log, key);
+				watchForGaps(subscription);
+			}
 			if (request.logPositions && (!state.logPositions || logStopped(subscription))) {
 				subscription.end();
 				throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
@@ -11935,7 +11940,7 @@ export function makeTable(options): TableResourceClass {
 				// now send any queued messages
 				if (state.pendingRealTimeQueue) {
 					for (const event of state.pendingRealTimeQueue) {
-						if (!send(event)) return;
+						if (!send(event, event[PREFILTERED] === true)) return;
 					}
 					state.pendingRealTimeQueue = null;
 				}
@@ -13889,7 +13894,7 @@ export function makeTable(options): TableResourceClass {
 					: liveEventFor(state, id, auditRecord, txnLogKey, beginTxn);
 			if (!event) return;
 			// its position names the whole transaction, so it is usable only once every entry of it was read
-			if (event.logPosition) return void holdEvent(this, state, event, auditRecord);
+			if (state.logPositions && event.logPosition) return void holdEvent(this, state, event, auditRecord);
 			deliverLiveEvent(this, state, event, auditRecord.nodeId, auditRecord.size);
 		} catch (error) {
 			logger.error?.(error);
@@ -13909,6 +13914,7 @@ export function makeTable(options): TableResourceClass {
 		// directly (queue already drained) are filtered here. Each event is filtered once.
 		if (state.pendingRealTimeQueue) {
 			event[QUEUED_ORIGIN] = nodeId ?? 0;
+			if (alreadyFiltered) event[PREFILTERED] = true;
 			state.pendingRealTimeQueue.push(event);
 		} else {
 			if (!alreadyFiltered && state.allowsEvent && !state.allowsEvent(event)) return;
@@ -13954,11 +13960,11 @@ export function makeTable(options): TableResourceClass {
 			const allowsEvent = state.allowsEvent;
 			const deliverable = allowsEvent ? transaction.events.filter(([event]) => allowsEvent(event)) : transaction.events;
 			const last = deliverable.length - 1;
-			for (let index = 0; index <= last; index++) {
-				const [event, nodeId, size] = deliverable[index];
-				// a shared event is not written to: the last one goes out as a copy
-				const handed = index === last ? { ...event, endsTransaction: true } : event;
-				deliverLiveEvent(subscription, state, handed, nodeId, size, Boolean(allowsEvent));
+			if (last >= 0) deliverable[last][0].endsTransaction = true;
+			for (const [event, nodeId, size] of deliverable) {
+				// a listener can end the subscription part way through
+				if (!isSubscriptionActive(subscription)) return;
+				deliverLiveEvent(subscription, state, event, nodeId, size, Boolean(allowsEvent));
 			}
 		} catch (error) {
 			held?.clear();
@@ -14270,8 +14276,7 @@ export function makeTable(options): TableResourceClass {
 			(state.includeSuperseded ? 2 : 0) |
 			(state.reportingProgress ? 4 : 0) |
 			(beginTxn ? 8 : 0) |
-			(state.keepsCursors ? 16 : 0) |
-			(state.logPositions ? 32 : 0);
+			(state.keepsCursors ? 16 : 0);
 		const first: SharedLiveEvent | undefined = auditRecord[SHARED_LIVE_EVENTS];
 		for (let shared = first; shared; shared = shared.next) {
 			if (
