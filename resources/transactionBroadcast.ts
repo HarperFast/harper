@@ -164,7 +164,11 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 			databaseSubscriptions.cursorConsumers = (databaseSubscriptions.cursorConsumers || 0) + 1;
 			subscription.keepsCursors = true;
 			subscription.missedAtRegistration = missedEntries(databaseSubscriptions);
-			if (databaseSubscriptions.dispatching || databaseSubscriptions.passYielded) {
+			// a pass that last dispatched a transaction's end stands between transactions, as across a yield there
+			if (
+				databaseSubscriptions.transactionOpen &&
+				(databaseSubscriptions.dispatching || databaseSubscriptions.passYielded)
+			) {
 				// this database's own range: `dispatchedLog` is cleared across a yield and names a nested pass's log
 				subscription.joinedTransaction = {
 					key: databaseSubscriptions.lastTxnTime,
@@ -248,7 +252,10 @@ export function missedSinceRegistered(subscription: any): boolean {
 /** Ends `subscription` (`subscription.endTransaction()`) at the end of a drained pass of its database that missed an entry. */
 export function watchForGaps(subscription: any) {
 	const databaseSubscriptions = subscription.subscriptions?.tables?.envs;
-	if (databaseSubscriptions) (databaseSubscriptions.positioned ??= new Set()).add(subscription);
+	if (!databaseSubscriptions) return;
+	(databaseSubscriptions.positioned ??= new Set()).add(subscription);
+	// its count is its own, and of a range that can be newer than the one last checked
+	databaseSubscriptions.missedAtLastCheck = undefined;
 }
 
 /**
@@ -277,7 +284,7 @@ function checkPositionedFeeds(subscriptions: any) {
 	}
 	if (!(subscriptions.positioned?.size > 0)) return;
 	const missed = missedEntries(subscriptions);
-	// every feed registered at this count or was checked against it, so an idle one costs a pass nothing
+	// every feed was checked against this count since the last one registered, so an idle one costs a pass nothing
 	if (missed === subscriptions.missedAtLastCheck) return;
 	subscriptions.missedAtLastCheck = missed;
 	for (const subscription of subscriptions.positioned) {
@@ -1026,6 +1033,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 			const auditRecord = result.value;
 			const timestamp: number = auditRecord.txnLogKey;
 			subscriptions.lastTxnTime = timestamp;
+			subscriptions.transactionOpen = true;
 			// read per entry: a listener can register the first subscription that keeps cursors during the pass
 			if (subscriptions.trackedRange === auditLogIterable) {
 				dispatchedLog = auditLogIterable.lastLogName();
@@ -1142,8 +1150,11 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 				}
 			}
 			// a log's transaction is whole at its own last entry, whichever table that entry is for
-			if (auditRecord.endTxn && subscriptions.holding?.size > 0) endTransaction(subscriptions, timestamp);
-			if (auditRecord.endTxn && subscriptions.joined?.size > 0) endJoinedTransactions(subscriptions, timestamp);
+			if (auditRecord.endTxn) {
+				if (subscriptions.holding?.size > 0) endTransaction(subscriptions, timestamp);
+				if (subscriptions.joined?.size > 0) endJoinedTransactions(subscriptions, timestamp);
+				subscriptions.transactionOpen = false;
+			}
 			if ((allowYield || registrationDrain) && ++processed >= NOTIFY_BATCH_SIZE) {
 				// Yield the event loop. Save in-progress txn state so the next batch can resume.
 				// Reusable iterables (rocksdb) can be passed back in directly; LMDB-style iterables
