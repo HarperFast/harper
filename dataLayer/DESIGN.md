@@ -301,10 +301,11 @@ backup with no manifest is incomplete: `list_backups` hides it and `verify_backu
 reject it. Restore uses the manifest's `blobs` flag, not a snapshot directory's presence. An
 engine-only backup or archive still records the source's `blob_root_count`, since its records address
 those roots by index and nothing else in it says how many there were. The count is the layout the
-producer sees: the larger of configuration and the roots its thread's handle resolved, which assign
-`storageIndex` (`engineOnlyRootCount`). It is not the highest index in the data, so a source whose
-`storage.blobPaths` was shortened can still yield a short count (a `create_backup` job's handle is
-fresh); that restore then fails its proof naming the index. Admission refuses a higher count
+producer reads from configuration (`engineOnlyRootCount`), not the highest `storageIndex` in the data:
+a source whose `storage.blobPaths` was shortened can record a short count. A managed restore of it then
+fails its proof naming the index after replacing the database; an archive restore fails before its
+swap. An open handle's resolved roots would raise the count only for `get_backup`, whose archives
+already prove before swapping. Admission refuses a higher count
 than the target's before anything is replaced (`assertBlobSnapshotRestorable`, `admitManifest`, and
 `verifyStagedSwap` again at apply). A recorded 0 is read as unknown: backups made before this say it. Engine/blob
 point-in-time skew remains best-effort: blob writes are not frozen.

@@ -24,7 +24,6 @@ import {
 	type BlobCaptureDisposition,
 	classifyBlobFileForCapture,
 	createCaptureMarker,
-	databasePaths,
 	getBlobPathsForDatabaseName,
 	isSystemicIoError,
 } from '../resources/blob.ts';
@@ -427,20 +426,15 @@ export async function assertBackupStillPresent(
 }
 
 /**
- * How many blob roots an engine-only backup's records can address. A record's `storageIndex` is a
- * position in the list its thread's handle resolved, which can differ from configuration until a
- * restart, so take the larger of the two. A `create_backup` job's handle is fresh and has resolved
- * nothing, which leaves configuration as the job reads it now.
+ * How many blob roots an engine-only backup's records can address, as configuration lists them now.
+ * A `storage.blobPaths` no blob can be stored under (`true`, say) records the unknown count.
  */
-function engineOnlyRootCount(rootStore: RocksDatabase | undefined, databaseName: string): number {
-	const resolved = rootStore ? databasePaths.get(rootStore as never) : undefined;
-	let configured = 0;
+function engineOnlyRootCount(databaseName: string): number {
 	try {
-		configured = getBlobPathsForDatabaseName(databaseName).length;
+		return getBlobPathsForDatabaseName(databaseName).length;
 	} catch {
-		// a `storage.blobPaths` no blob can be stored under (`true`, say): record the unknown count
+		return 0;
 	}
-	return Math.max(configured, resolved?.length ?? 0);
 }
 
 /**
@@ -452,7 +446,6 @@ async function finalizeBackup(
 	backupDir: string,
 	backupId: number,
 	databaseName: string,
-	rootStore: RocksDatabase | undefined,
 	blobs: boolean,
 	preRestoreFor?: string
 ): Promise<void> {
@@ -474,7 +467,7 @@ async function finalizeBackup(
 			buildArchiveManifest({
 				databaseName,
 				blobs,
-				blobRootCount: blobs ? blobRoots.length : engineOnlyRootCount(rootStore, databaseName),
+				blobRootCount: blobs ? blobRoots.length : engineOnlyRootCount(databaseName),
 				roles: await collectDatabaseRoleNames(databaseName),
 			}),
 			preRestoreFor
@@ -540,7 +533,7 @@ export async function createBackup(request: any) {
 			} catch (error) {
 				throw mapLockedError(error, databaseName);
 			}
-			await finalizeBackup(backupDir, id, databaseName, rootStore, !excludeBlobs);
+			await finalizeBackup(backupDir, id, databaseName, !excludeBlobs);
 			return id;
 		},
 		true
@@ -1154,7 +1147,7 @@ async function streamBackupArchive(
 		const manifest = buildArchiveManifest({
 			databaseName,
 			blobs: !excludeBlobs,
-			blobRootCount: excludeBlobs ? engineOnlyRootCount(rootStore, databaseName) : blobRoots.length,
+			blobRootCount: excludeBlobs ? engineOnlyRootCount(databaseName) : blobRoots.length,
 			roles: await collectDatabaseRoleNames(databaseName),
 		});
 		await writeWithBackpressure(
@@ -1475,7 +1468,7 @@ async function backupDatabaseDirectory(
 				} catch (error) {
 					throw mapLockedError(error, databaseName);
 				}
-				await finalizeBackup(backupDir, id, databaseName, undefined, blobs, preRestoreFor);
+				await finalizeBackup(backupDir, id, databaseName, blobs, preRestoreFor);
 				return id;
 			},
 			true
