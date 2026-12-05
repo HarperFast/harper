@@ -228,7 +228,7 @@ function percentDecodeOnce(value: string, afterDecode: boolean): string {
 		// the same result as the byte decoder whenever every escape is well-formed UTF-8
 		return decodeURIComponent(value);
 	} catch {
-		return percentDecodeBytes(value);
+		return VALID_ESCAPE.test(value) ? percentDecodeBytes(value) : value;
 	}
 }
 
@@ -338,7 +338,7 @@ export function parseIpv6(ip: string): bigint | null {
 	}
 	const missing = 8 - parts.length;
 	if (doubleColon === -1 && missing !== 0) return null;
-	if (doubleColon !== -1 && missing <= 0) return null;
+	if (doubleColon !== -1 && missing < 0) return null;
 	let result = 0n;
 	let consumed = 0;
 	for (let i = 0; i < parts.length; i++) {
@@ -551,7 +551,6 @@ export function parseQueryViews(query: string): QueryViews {
 		const name = percentDecodeOnce(spacedName, false);
 		const value = percentDecodeOnce(spacedValue, false);
 		addQueryValue(once, name, value);
-		// a pass that decoded nothing leaves nothing for a second pass
 		if (!mayDecodeTwice) continue;
 		const twiceName = name === spacedName ? name : percentDecodeOnce(name, true);
 		const twiceValue = value === spacedValue ? value : percentDecodeOnce(value, true);
@@ -584,7 +583,6 @@ function compileQueryCheck(
 		regex = compileRuleRegex(entry.value!, `match.query[${entry.name}]`, errors);
 		if (!regex) return undefined;
 	}
-	// an `exists` value is never validated or read, so it may not be a string
 	const value = typeof entry.value === 'string' ? entry.value : '';
 	return { name: entry.name, check: { op: entry.op, value, regex, ruleIndex: -1 } };
 }
@@ -876,8 +874,6 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 		}
 
 		if (!anchored && match.query != null && match.query.length > 0) {
-			// anchor on the first query condition in either view; with more conditions, a residual
-			// re-checks them all so that every one holds in the same view
 			const compiled = compileQueryCheck(match.query[0], errors);
 			if (compiled) {
 				staged.query = compiled;
