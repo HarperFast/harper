@@ -46,9 +46,13 @@ describe('Transaction log committed head visibility', function () {
 			env: { ...process.env },
 		});
 		let done = false;
-		const finished = new Promise((resolve, reject) => {
+		let writerError;
+		const finished = new Promise((resolve) => {
 			worker.on('message', () => resolve());
-			worker.on('error', reject);
+			worker.on('error', (error) => {
+				writerError = error;
+				resolve();
+			});
 		}).then(() => (done = true));
 		let checks = 0;
 		// a failed check must not leave the writer running into a directory `after` removes
@@ -86,6 +90,7 @@ describe('Transaction log committed head visibility', function () {
 				await new Promise((resolve) => setImmediate(resolve));
 			}
 			await finished;
+			if (writerError) throw writerError;
 		} finally {
 			await worker.terminate();
 		}
