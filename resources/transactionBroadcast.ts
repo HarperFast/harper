@@ -87,6 +87,8 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 		const auditStore = table.auditStore;
 		// A new subscriber receives only what commits after it registers (resources/DESIGN.md).
 		if (!databaseSubscriptions.activeCount) {
+			// what a pass left belongs to the range before
+			databaseSubscriptions.transactionOpen = false;
 			// with rocksdb-js iterator we can and should not specify a start time so we just start at the end of the txn log
 			// and still match older version numbers that may commit in the future. But we have to start
 			// immediately so we are at the right position.
@@ -252,10 +254,7 @@ export function missedSinceRegistered(subscription: any): boolean {
 /** Ends `subscription` (`subscription.endTransaction()`) at the end of a drained pass of its database that missed an entry. */
 export function watchForGaps(subscription: any) {
 	const databaseSubscriptions = subscription.subscriptions?.tables?.envs;
-	if (!databaseSubscriptions) return;
-	(databaseSubscriptions.positioned ??= new Set()).add(subscription);
-	// its count is its own, and of a range that can be newer than the one last checked
-	databaseSubscriptions.missedAtLastCheck = undefined;
+	if (databaseSubscriptions) (databaseSubscriptions.positioned ??= new Set()).add(subscription);
 }
 
 /**
@@ -284,9 +283,11 @@ function checkPositionedFeeds(subscriptions: any) {
 	}
 	if (!(subscriptions.positioned?.size > 0)) return;
 	const missed = missedEntries(subscriptions);
-	// every feed was checked against this count since the last one registered, so an idle one costs a pass nothing
-	if (missed === subscriptions.missedAtLastCheck) return;
+	const range = subscriptions.auditStore?.subscriptionLogRange;
+	// every feed registered at this count of this range or was checked against it, so an idle one costs a pass nothing
+	if (missed === subscriptions.missedAtLastCheck && range === subscriptions.rangeAtLastCheck) return;
 	subscriptions.missedAtLastCheck = missed;
+	subscriptions.rangeAtLastCheck = range;
 	for (const subscription of subscriptions.positioned) {
 		try {
 			subscription.endTransaction(undefined, undefined);
@@ -1006,6 +1007,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 			if (registrationDrain) throw error;
 			warn('Audit log iterator failed during broadcast; stopping this pass', error);
 			noteUnrouted(subscriptions);
+			subscriptions.transactionOpen = false;
 			checkPositionedFeeds(subscriptions);
 			if (trackProgress) stopProgress(subscriptions);
 			return; // before end_txn: open transactions finish in a later pass

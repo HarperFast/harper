@@ -1170,8 +1170,8 @@ export class RocksTransactionLogStore extends EventEmitter {
 				for (;;) {
 					const { value: entry, done } = reader.next();
 					if (done) {
-						// the log ends inside a transaction: what is appended next is named from after it
-						if (sequence === end.sequence && begun) partial = true;
+						// the log ends inside a transaction that lost its end: what is appended next is named from after it
+						if (sequence === end.sequence && begun && found) foundEnd = openEnd;
 						break;
 					}
 					// a new timestamp inside an open transaction: that one lost its end, and this one starts where it stopped
@@ -1181,8 +1181,13 @@ export class RocksTransactionLogStore extends EventEmitter {
 						const at = (openEnd = reader.position);
 						// the read of the file before runs into the file `end` is in, at or past `end`
 						if (sequence !== end.sequence && at.sequence !== sequence) break;
-						if (at.sequence < end.sequence || (at.sequence === end.sequence && at.offset <= end.offset)) begun = true;
-						continue;
+						if (at.sequence < end.sequence || (at.sequence === end.sequence && at.offset <= end.offset)) {
+							begun = true;
+							continue;
+						}
+						// `end` is inside this transaction, however many entries it has past it
+						if (sequence === end.sequence && begun) partial = true;
+						break;
 					}
 					const after = reader.position;
 					if (after.sequence > end.sequence || (after.sequence === end.sequence && after.offset > end.offset)) {

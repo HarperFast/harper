@@ -603,6 +603,9 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 				await Other.put('third', { value: 'third' });
 				await waitFor(() => others.values().includes('third'));
 				assert.strictEqual(checks, 0);
+				// nor does another registration, whose drain is a pass too
+				(await T.subscribe({ omitCurrent: true, logPositions: true, listener: () => {} })).end();
+				assert.strictEqual(checks, 0);
 			} finally {
 				subscription.end();
 				other.end();
