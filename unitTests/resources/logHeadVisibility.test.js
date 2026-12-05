@@ -51,40 +51,44 @@ describe('Transaction log committed head visibility', function () {
 			worker.on('error', reject);
 		}).then(() => (done = true));
 		let checks = 0;
-		let from = log.getStats().lastCommittedPosition;
-		while (!done) {
-			const head = log.getStats().lastCommittedPosition;
-			if (!head || !from) {
-				from ??= head;
+		// a failed check must not leave the writer running into a directory `after` removes
+		try {
+			let from = log.getStats().lastCommittedPosition;
+			while (!done) {
+				const head = log.getStats().lastCommittedPosition;
+				if (!head || !from) {
+					from ??= head;
+					await new Promise((resolve) => setImmediate(resolve));
+					continue;
+				}
+				// the state read starts after the head was read
+				const visible = db.getSync('counter') ?? 0;
+				// the last transaction below the head, read forward from the previous head
+				const reader = log.query({ startPosition: from });
+				let below = 0;
+				for (;;) {
+					const position = reader.position;
+					if (
+						position.sequence > head.sequence ||
+						(position.sequence === head.sequence && position.offset >= head.offset)
+					)
+						break;
+					const { value, done: ended } = reader.next();
+					if (ended) break;
+					below = Number(value.data.toString());
+				}
+				reader.close?.();
+				if (below) {
+					checks++;
+					assert(visible >= below, `transaction ${below} is below the head but the state read saw ${visible}`);
+				}
+				from = head;
 				await new Promise((resolve) => setImmediate(resolve));
-				continue;
 			}
-			// the state read starts after the head was read
-			const visible = db.getSync('counter') ?? 0;
-			// the last transaction below the head, read forward from the previous head
-			const reader = log.query({ startPosition: from });
-			let below = 0;
-			for (;;) {
-				const position = reader.position;
-				if (
-					position.sequence > head.sequence ||
-					(position.sequence === head.sequence && position.offset >= head.offset)
-				)
-					break;
-				const { value, done: ended } = reader.next();
-				if (ended) break;
-				below = Number(value.data.toString());
-			}
-			reader.close?.();
-			if (below) {
-				checks++;
-				assert(visible >= below, `transaction ${below} is below the head but the state read saw ${visible}`);
-			}
-			from = head;
-			await new Promise((resolve) => setImmediate(resolve));
+			await finished;
+		} finally {
+			await worker.terminate();
 		}
-		await finished;
-		await worker.terminate();
 		assert(checks > 50, `only ${checks} heads were checked while the writer ran`);
 	});
 });
