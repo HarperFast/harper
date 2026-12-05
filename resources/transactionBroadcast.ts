@@ -165,7 +165,11 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 			subscription.keepsCursors = true;
 			subscription.missedAtRegistration = missedEntries(databaseSubscriptions);
 			if (databaseSubscriptions.dispatching || databaseSubscriptions.passYielded)
-				subscription.joinedTransaction = { key: databaseSubscriptions.lastTxnTime, log: dispatchedLog };
+				// this database's own range: `dispatchedLog` is cleared across a yield and names a nested pass's log
+				subscription.joinedTransaction = {
+					key: databaseSubscriptions.lastTxnTime,
+					log: databaseSubscriptions.passRange?.lastLogName?.(),
+				};
 		}
 	} else if (committedThrough !== undefined) subscription.localResumeStart = committedThrough;
 	return subscription;
@@ -634,6 +638,8 @@ class Subscription extends IterableEventQueue {
 				if (envSubscriptions && !envSubscriptions.progressConsumers) stopOriginTracking(envSubscriptions);
 			}
 			if (this.keepsCursors) {
+				// an inactive subscription drops what it holds
+				this.endTransaction?.(undefined, undefined);
 				releaseHold(this);
 				envSubscriptions?.positioned?.delete(this);
 				this.keepsCursors = false;
@@ -967,6 +973,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 					exclusiveStart: true,
 				});
 			iterator = auditLogIterable[Symbol.iterator]?.() ?? auditLogIterable;
+			subscriptions.passRange = auditLogIterable;
 		} catch (error) {
 			if (registrationDrain) throw error;
 			warn('Audit log iterator failed during broadcast; stopping this pass', error);
