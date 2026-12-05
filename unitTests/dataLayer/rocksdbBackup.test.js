@@ -2492,6 +2492,14 @@ describe('rocksdbBackup', function () {
 					configured.length,
 					'configuration lengthened since the handle resolved'
 				);
+				const configuredSetting = env.get(CONFIG_PARAMS.STORAGE_BLOBPATHS);
+				env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, true);
+				try {
+					databasePaths.set(store, ['handle-root-0', 'handle-root-1']);
+					assert.strictEqual(await recordedCount(), 2, 'a storage.blobPaths no path can be joined from');
+				} finally {
+					env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, configuredSetting);
+				}
 			} finally {
 				databasePaths.delete(store);
 				store.close();

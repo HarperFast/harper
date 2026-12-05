@@ -432,9 +432,15 @@ export async function assertBackupStillPresent(
  * restart, so take the larger of the two. A `create_backup` job's handle is fresh and has resolved
  * nothing, which leaves configuration as the job reads it now.
  */
-function engineOnlyRootCount(rootStore: RocksDatabase | undefined, configured: string[]): number {
+function engineOnlyRootCount(rootStore: RocksDatabase | undefined, databaseName: string): number {
 	const resolved = rootStore ? databasePaths.get(rootStore as never) : undefined;
-	return Math.max(configured.length, resolved?.length ?? 0);
+	let configured = 0;
+	try {
+		configured = getBlobPathsForDatabaseName(databaseName).length;
+	} catch {
+		// a `storage.blobPaths` no blob can be stored under (`true`, say): record the unknown count, as before
+	}
+	return Math.max(configured, resolved?.length ?? 0);
 }
 
 /**
@@ -468,7 +474,7 @@ async function finalizeBackup(
 			buildArchiveManifest({
 				databaseName,
 				blobs,
-				blobRootCount: blobs ? blobRoots.length : engineOnlyRootCount(rootStore, blobRoots),
+				blobRootCount: blobs ? blobRoots.length : engineOnlyRootCount(rootStore, databaseName),
 				roles: await collectDatabaseRoleNames(databaseName),
 			}),
 			preRestoreFor
@@ -1126,7 +1132,7 @@ async function streamBackupArchive(
 	excludeBlobs: boolean,
 	out: PassThrough
 ): Promise<void> {
-	const blobRoots = getBlobPathsForDatabaseName(databaseName);
+	const blobRoots = excludeBlobs ? [] : getBlobPathsForDatabaseName(databaseName);
 	const plain = new PassThrough(); // the combined, uncompressed tar
 	const nativeTar = new PassThrough(); // native (plain) tar, before its trailer is stripped
 	// consumer side: gzip the combined archive (or pass it through) into the response stream
@@ -1148,7 +1154,7 @@ async function streamBackupArchive(
 		const manifest = buildArchiveManifest({
 			databaseName,
 			blobs: !excludeBlobs,
-			blobRootCount: excludeBlobs ? engineOnlyRootCount(rootStore, blobRoots) : blobRoots.length,
+			blobRootCount: excludeBlobs ? engineOnlyRootCount(rootStore, databaseName) : blobRoots.length,
 			roles: await collectDatabaseRoleNames(databaseName),
 		});
 		await writeWithBackpressure(
