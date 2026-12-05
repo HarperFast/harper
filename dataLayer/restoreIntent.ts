@@ -714,6 +714,26 @@ async function adoptOrTakePreRestoreBackup(lock: RestoreLock, receipt: RestoreRe
 	return writeRestoreReceipt(lock, { ...receipt, pre_restore_backup_id: backupId, pre_restore_pin_id: pinId });
 }
 
+/**
+ * A source with more blob roots than this start configures is refused the way a moved database path
+ * is: terminally, since another boot under the same configuration would refuse it again.
+ */
+async function refusedForBlobRoots(lock: RestoreLock, receipt: RestoreReceipt, check: () => unknown): Promise<boolean> {
+	try {
+		await check();
+		return false;
+	} catch (error) {
+		if (!(error instanceof ClientError)) throw error;
+		await failAttempt(
+			lock,
+			receipt,
+			`${error.message} This attempt replaced nothing; finish it with restore_backup resume=true once storage.blobPaths matches, or withdraw it with restore_backup cancel=true`,
+			true
+		);
+		return true;
+	}
+}
+
 async function failAttempt(lock: RestoreLock, receipt: RestoreReceipt, reason: string, terminal: boolean) {
 	// the caller's copy can predate this attempt's pre-restore checkpoint
 	const current = readRestoreReceipt(lock.dbPath);
@@ -816,7 +836,7 @@ export async function runRestartAttempt(found: RestoreReceipt): Promise<boolean>
 		if (isStagedReceipt(receipt)) {
 			const { assertStagedRootCount, readStagedRecord } = await import('./archiveStaging.ts');
 			const staged = readStagedRecord(receipt.staging_dir!, receipt.database);
-			assertStagedRootCount(staged, blobRoots);
+			if (await refusedForBlobRoots(lock, receipt, () => assertStagedRootCount(staged, blobRoots))) return false;
 			source = { waived: staged.waived ?? [] };
 			if (source.waived.length > 0) {
 				logger.warn(
@@ -830,7 +850,9 @@ export async function runRestartAttempt(found: RestoreReceipt): Promise<boolean>
 				receipt.source_database,
 				receipt.options.accept_incompatible_backup === true
 			);
-			await assertBlobSnapshotRestorable(receipt.backup_dir, receipt.backup_id!, blobRoots, source.manifest);
+			const { manifest } = source;
+			const check = () => assertBlobSnapshotRestorable(receipt.backup_dir, receipt.backup_id!, blobRoots, manifest);
+			if (await refusedForBlobRoots(lock, receipt, check)) return false;
 		}
 		if (receipt.state === 'pending' && receipt.retain_previous && receipt.pre_restore_backup_id === undefined) {
 			try {

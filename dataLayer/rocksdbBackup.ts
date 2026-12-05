@@ -438,7 +438,7 @@ function engineOnlyRootCount(rootStore: RocksDatabase | undefined, databaseName:
 	try {
 		configured = getBlobPathsForDatabaseName(databaseName).length;
 	} catch {
-		// a `storage.blobPaths` no blob can be stored under (`true`, say): record the unknown count, as before
+		// a `storage.blobPaths` no blob can be stored under (`true`, say): record the unknown count
 	}
 	return Math.max(configured, resolved?.length ?? 0);
 }
@@ -457,7 +457,7 @@ async function finalizeBackup(
 	preRestoreFor?: string
 ): Promise<void> {
 	try {
-		const blobRoots = getBlobPathsForDatabaseName(databaseName);
+		const blobRoots = blobs ? getBlobPathsForDatabaseName(databaseName) : [];
 		// Before the snapshot so gigabytes are not copied for a backup already gone, and after it
 		// because that copy is the longest stretch an outside writer could remove it in.
 		await assertBackupStillPresent(backupDir, backupId, databaseName);
