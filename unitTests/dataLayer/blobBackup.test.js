@@ -456,6 +456,15 @@ describe('blobBackup', function () {
 			await assertBlobSnapshotRestorable(backupDir, 1, [rootA], engineOnly(1));
 		});
 
+		it('holds a manifest whose blobs flag is missing or not a boolean to its count, as apply treats it as engine-only', async function () {
+			for (const blobs of [null, undefined, 0]) {
+				await assert.rejects(
+					assertBlobSnapshotRestorable(backupDir, 1, [rootA], { blobs, producer: { blob_root_count: 2 } }),
+					refusal
+				);
+			}
+		});
+
 		it('admits an engine-only backup that recorded no count: 0 before it was recorded, or no producer at all', async function () {
 			await assertBlobSnapshotRestorable(backupDir, 1, [rootA], engineOnly(0));
 			await assertBlobSnapshotRestorable(backupDir, 1, [rootA], { blobs: false });
