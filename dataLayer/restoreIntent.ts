@@ -16,7 +16,7 @@ import { getStorageSpaceStats } from '../server/storageReclamation.ts';
 import { DeferredJobCompletion, JobCompletion } from '../server/jobs/deferredJobCompletion.ts';
 import { acquireMembershipFence, assertNoReplicationPeers } from '../server/replicationMembership.ts';
 import { pinBackup, readBackupPins, withBackupRepositoryLock } from './backupRepository.ts';
-import { readAllManifests, readBackupManifest } from './backupManifest.ts';
+import { type BackupManifest, readAllManifests, readBackupManifest } from './backupManifest.ts';
 import { assertBlobSnapshotRestorable, assertEngineOnlyRestoreAllowed, nearestExistingAncestor } from './blobBackup.ts';
 import {
 	acquireRestoreLock,
@@ -830,29 +830,20 @@ export async function runRestartAttempt(found: RestoreReceipt): Promise<boolean>
 			);
 			return false;
 		}
-		// ahead of the rollback copy, which a source this instance cannot address would waste
 		const blobRoots = getBlobPathsForDatabaseName(receipt.database);
-		let source: Pick<ApplyOptions, 'manifest' | 'waived'>;
+		const countCheck = (manifest?: BackupManifest) => () =>
+			assertBlobSnapshotRestorable(receipt.backup_dir, receipt.backup_id!, blobRoots, manifest);
+		let staged: { waived?: string[] } | undefined;
+		// A source this instance cannot address is refused ahead of the rollback copy it would waste. A
+		// managed manifest that cannot be read yet is left to the full resolution after the copy.
 		if (isStagedReceipt(receipt)) {
 			const { assertStagedRootCount, readStagedRecord } = await import('./archiveStaging.ts');
-			const staged = readStagedRecord(receipt.staging_dir!, receipt.database);
-			if (await refusedForBlobRoots(lock, receipt, () => assertStagedRootCount(staged, blobRoots))) return false;
-			source = { waived: staged.waived ?? [] };
-			if (source.waived.length > 0) {
-				logger.warn(
-					`Restoring database '${receipt.database}' from ${describeRestoreSource(receipt)} with accept_incompatible_backup; waived: ${source.waived.join('; ')}`
-				);
-			}
+			const record = readStagedRecord(receipt.staging_dir!, receipt.database);
+			if (await refusedForBlobRoots(lock, receipt, () => assertStagedRootCount(record, blobRoots))) return false;
+			staged = record;
 		} else {
-			source = await resolveCompleteBackup(
-				receipt.backup_dir,
-				receipt.backup_id,
-				receipt.source_database,
-				receipt.options.accept_incompatible_backup === true
-			);
-			const { manifest } = source;
-			const check = () => assertBlobSnapshotRestorable(receipt.backup_dir, receipt.backup_id!, blobRoots, manifest);
-			if (await refusedForBlobRoots(lock, receipt, check)) return false;
+			const early = await readBackupManifest(receipt.backup_dir, receipt.backup_id!).catch(() => null);
+			if (early && (await refusedForBlobRoots(lock, receipt, countCheck(early)))) return false;
 		}
 		if (receipt.state === 'pending' && receipt.retain_previous && receipt.pre_restore_backup_id === undefined) {
 			try {
@@ -872,6 +863,23 @@ export async function runRestartAttempt(found: RestoreReceipt): Promise<boolean>
 				);
 				return false;
 			}
+		}
+		let source: Pick<ApplyOptions, 'manifest' | 'waived'>;
+		if (staged) {
+			source = { waived: staged.waived ?? [] };
+			if (source.waived.length > 0) {
+				logger.warn(
+					`Restoring database '${receipt.database}' from ${describeRestoreSource(receipt)} with accept_incompatible_backup; waived: ${source.waived.join('; ')}`
+				);
+			}
+		} else {
+			source = await resolveCompleteBackup(
+				receipt.backup_dir,
+				receipt.backup_id,
+				receipt.source_database,
+				receipt.options.accept_incompatible_backup === true
+			);
+			if (await refusedForBlobRoots(lock, receipt, countCheck(source.manifest))) return false;
 		}
 		receipt = writeRestoreReceipt(lock, { ...receipt, state: 'applying' });
 		receipt = await applyProveAndCommit(lock, receipt, {
