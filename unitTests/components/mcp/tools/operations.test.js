@@ -593,6 +593,20 @@ describe('mcp/tools/operations — handler dispatch', () => {
 			assert.equal(calls.length, 4);
 		});
 
+		it('reads records through toJSON, and keeps rows that have nothing to drop', async () => {
+			const record = { toJSON: () => ({ ...userRow, created: new Date(0) }) };
+			const clean = { username: 'reader', active: true };
+			dispatch({ search_by_value: [record, clean], search_by_conditions: [clean] });
+			const res = await getTool('search_by_value').handler({ database: 'system', table: 'hdb_user' }, ctx);
+			assertNoCredentials(res);
+			assert.deepEqual(JSON.parse(res.content[0].text), [
+				{ username: 'admin', created: new Date(0).toJSON() },
+				{ username: 'reader', active: true },
+			]);
+			const untouched = await getTool('search_by_conditions').handler({ database: 'system', table: 'hdb_user' }, ctx);
+			assert.deepEqual(untouched.structuredContent.results, [{ username: 'reader', active: true }]);
+		});
+
 		it('leaves a result that is not JSON-representable alone', async () => {
 			dispatch({ search_by_value: undefined });
 			const res = await getTool('search_by_value').handler({ database: 'system', table: 'hdb_user' }, ctx);

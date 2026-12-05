@@ -194,9 +194,36 @@ function targetsUserTable(body: Record<string, unknown>): boolean {
 }
 
 function withoutUserCredentials(data: unknown): unknown {
-	// Re-serializing at the same point wrapToolResult would, so nothing but the dropped keys changes.
-	const text = JSON.stringify(data, (key, value) => (USER_TABLE_CREDENTIAL_FIELDS.has(key) ? undefined : value));
-	return text === undefined ? data : JSON.parse(text);
+	// A single copying walk, only for requests that name the user table. Values with `toJSON`
+	// (records, dates) are read through it, as wrapToolResult's serialization would, and
+	// branches with nothing to drop are returned as they are, without a copy.
+	if (data === null || typeof data !== 'object') return data;
+	const toJSON = (data as { toJSON?: unknown }).toJSON;
+	if (typeof toJSON === 'function') {
+		const plain = toJSON.call(data);
+		return plain === data ? data : withoutUserCredentials(plain);
+	}
+	if (Array.isArray(data)) {
+		let changed = false;
+		const items = data.map((item) => {
+			const next = withoutUserCredentials(item);
+			if (next !== item) changed = true;
+			return next;
+		});
+		return changed ? items : data;
+	}
+	let changed = false;
+	const out: Record<string, unknown> = {};
+	for (const [key, value] of Object.entries(data)) {
+		if (USER_TABLE_CREDENTIAL_FIELDS.has(key)) {
+			changed = true;
+			continue;
+		}
+		const next = withoutUserCredentials(value);
+		if (next !== value) changed = true;
+		out[key] = next;
+	}
+	return changed ? out : data;
 }
 
 /**
