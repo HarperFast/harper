@@ -218,17 +218,18 @@ function hexDigitValue(code: number): number {
  * One WHATWG percent-decode: escaped bytes are read as UTF-8 (invalid sequences become U+FFFD) and a
  * `%` without two hex digits stays literal, so one malformed escape cannot keep the rest encoded.
  */
-function percentDecodeOnce(value: string): string {
+function percentDecodeOnce(value: string, afterDecode: boolean): string {
 	if (value.indexOf('%') === -1) return value;
-	if (!MALFORMED_ESCAPE.test(value)) {
-		try {
-			// the same result as the byte decoder whenever every escape is well-formed UTF-8
-			return decodeURIComponent(value);
-		} catch {
-			return percentDecodeBytes(value);
-		}
+	// a decoded `%25` leaves a bare `%`, so a later pass checks for one rather than throw on each such value
+	if (afterDecode && MALFORMED_ESCAPE.test(value)) {
+		return VALID_ESCAPE.test(value) ? percentDecodeBytes(value) : value;
 	}
-	return VALID_ESCAPE.test(value) ? percentDecodeBytes(value) : value;
+	try {
+		// the same result as the byte decoder whenever every escape is well-formed UTF-8
+		return decodeURIComponent(value);
+	} catch {
+		return percentDecodeBytes(value);
+	}
 }
 
 const MALFORMED_ESCAPE = /%(?![0-9A-Fa-f]{2})/;
@@ -255,7 +256,7 @@ function percentDecodeBytes(value: string): string {
 
 export function decodePercent(value: string): string {
 	for (let pass = 0; pass < MAX_DECODE_PASSES; pass++) {
-		const next = percentDecodeOnce(value);
+		const next = percentDecodeOnce(value, pass > 0);
 		if (next === value) break;
 		value = next;
 	}
@@ -337,7 +338,7 @@ export function parseIpv6(ip: string): bigint | null {
 	}
 	const missing = 8 - parts.length;
 	if (doubleColon === -1 && missing !== 0) return null;
-	if (doubleColon !== -1 && missing < 0) return null;
+	if (doubleColon !== -1 && missing <= 0) return null;
 	let result = 0n;
 	let consumed = 0;
 	for (let i = 0; i < parts.length; i++) {
@@ -463,7 +464,7 @@ export function parseCidr(cidr: string): ParsedCidr | null {
 	if (v6 === null) return null;
 	if (bits === -1) bits = 128;
 	if (bits > 128) return null;
-	// a shorter prefix spans more than the mapped range: it stays an IPv6 rule, as on main
+	// a shorter prefix spans more than the mapped range, so it stays an IPv6 rule
 	const mapped = mappedIpv4(v6);
 	if (mapped !== -1 && bits >= 96) return ipv4Interval(mapped, bits - 96);
 	const mask = bits === 0 ? 0n : (IPV6_ALL_ONES << BigInt(128 - bits)) & IPV6_ALL_ONES;
@@ -536,6 +537,7 @@ export interface QueryViews {
  */
 export function parseQueryViews(query: string): QueryViews {
 	const once = new Map<string, string | string[]>();
+	const mayDecodeTwice = query.indexOf('%') !== -1;
 	const twicePairs: string[] = [];
 	let twiceDiffers = false;
 	for (const pair of query.split('&')) {
@@ -546,12 +548,13 @@ export function parseQueryViews(query: string): QueryViews {
 		// '+' is a space only in the raw form-encoded text, never after a decode
 		const spacedName = rawName.indexOf('+') === -1 ? rawName : rawName.replaceAll('+', ' ');
 		const spacedValue = rawValue.indexOf('+') === -1 ? rawValue : rawValue.replaceAll('+', ' ');
-		const name = percentDecodeOnce(spacedName);
-		const value = percentDecodeOnce(spacedValue);
+		const name = percentDecodeOnce(spacedName, false);
+		const value = percentDecodeOnce(spacedValue, false);
 		addQueryValue(once, name, value);
 		// a pass that decoded nothing leaves nothing for a second pass
-		const twiceName = name === spacedName ? name : percentDecodeOnce(name);
-		const twiceValue = value === spacedValue ? value : percentDecodeOnce(value);
+		if (!mayDecodeTwice) continue;
+		const twiceName = name === spacedName ? name : percentDecodeOnce(name, true);
+		const twiceValue = value === spacedValue ? value : percentDecodeOnce(value, true);
 		twicePairs.push(twiceName, twiceValue);
 		if (twiceName !== name || twiceValue !== value) twiceDiffers = true;
 	}
@@ -561,7 +564,6 @@ export function parseQueryViews(query: string): QueryViews {
 	return { once, twice };
 }
 
-/** The once-decoded view of a query string. */
 export function parseQueryString(query: string): Map<string, string | string[]> {
 	return parseQueryViews(query).once;
 }
@@ -807,7 +809,8 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 		};
 
 		// Anchor preference: ip > path.exact > path.prefix > path.regex > header > query > method.
-		// The anchor's own condition is baked into its index; everything else goes to residuals.
+		// The anchor's own condition is baked into its index; everything else goes to residuals, which for
+		// a multi-condition query anchor re-check the anchor's condition too.
 		let anchored = false;
 
 		if (match.ip != null) {

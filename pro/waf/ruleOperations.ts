@@ -123,8 +123,10 @@ export function makeWafRuleOperations(table: WafRuleStore) {
 			for (const field of PATCHABLE_FIELDS) {
 				if (field in request) (updated as any)[field] = request[field];
 			}
-			// a stored rule that is not enforced may still be disabled; any other edit must make it enforceable
-			validateOrThrow(updated, request.enabled === false ? deferralReasons(stored) : []);
+			// a stored rule that is not enforced may be disabled on its own; any other edit must make it enforceable
+			const patched = PATCHABLE_FIELDS.filter((field) => field in request);
+			const disableOnly = patched.length === 1 && patched[0] === 'enabled' && request.enabled === false;
+			validateOrThrow(updated, disableOnly ? deferralReasons(stored) : []);
 			await table.put(String(id), updated, { user: request.hdb_user }); // explicit audit user (harper#1592)
 			return { message: `Updated WAF rule ${id}` };
 		},
@@ -148,8 +150,7 @@ export function makeWafRuleOperations(table: WafRuleStore) {
 			for (const { value } of table.primaryStore.getRange({})) {
 				// the control row is not a rule — filter it out of the listing (wave 2)
 				if (!value || value.id === WAF_CONTROL_ID) continue;
-				// own keys keep any unknown field add stored; the rule fields are read through getters (see
-				// alterWafRule); `deferred` comes only from the engine
+				// rule fields are getters on a stored record, not own keys; `deferred` comes only from the engine
 				const listed: WafRule & { deferred?: string[] } = Object.assign({}, value, { id: value.id });
 				for (const field of PATCHABLE_FIELDS) {
 					if (value[field] !== undefined) (listed as any)[field] = value[field];

@@ -202,7 +202,6 @@ const requestInfo: WafRequestInfo & {
 	},
 };
 
-// whitespace separates a log line's fields; the quote and backslash are the quoted form's own syntax
 // eslint-disable-next-line no-control-regex -- deliberate: these are the characters to escape
 const LOG_UNSAFE = /["\\\s\x00-\x1f\x7f-\x9f]/;
 const LEFT_RAW_BY_JSON = /[\x7f-\x9f\u2028\u2029]/g;

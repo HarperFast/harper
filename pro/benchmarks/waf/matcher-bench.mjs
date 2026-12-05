@@ -101,15 +101,23 @@ function makeRequest(overrides = {}, headerOverrides = {}) {
 
 let sink = 0; // defeats dead-code elimination
 
+// clears the per-request query parse as the middleware does, so each call parses the query again
+function evaluateRequest(matcher, request) {
+	const result = matcher.evaluate(request);
+	request.parsedQuery = undefined;
+	request.parsedQueryOf = undefined;
+	return result;
+}
+
 function bench(label, matcher, request, { warmup = 50_000, batch = 200_000, samples = 7 } = {}) {
 	for (let i = 0; i < warmup; i++) {
-		if (matcher.evaluate(request) !== null) sink++;
+		if (evaluateRequest(matcher, request) !== null) sink++;
 	}
 	const timings = [];
 	for (let s = 0; s < samples; s++) {
 		const start = performance.now();
 		for (let i = 0; i < batch; i++) {
-			if (matcher.evaluate(request) !== null) sink++;
+			if (evaluateRequest(matcher, request) !== null) sink++;
 		}
 		const elapsed = performance.now() - start;
 		timings.push((elapsed * 1e6) / batch); // ns/op

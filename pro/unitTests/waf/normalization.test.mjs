@@ -83,7 +83,7 @@ describe('WAF path and query decode to the same depth', () => {
 		assert.deepStrictEqual(matchedIds(matcher, { path: '/s', query: 'q=%27%ZZ' }), ['query-quote']);
 	});
 
-	it("resolves equal-priority IPv4 rules in main's order", () => {
+	it('breaks equal-priority IPv4 ties in interval-walk order', () => {
 		const statusFor = (rules) =>
 			compileRules(rules).evaluate({ ip: '10.1.2.3', method: 'GET', path: '/', getHeader: () => undefined }).status;
 		const block = (id, blockStatus, ip) => ({ ...BASE, id, blockStatus, match: { ip } });
@@ -205,7 +205,7 @@ describe('WAF IPv4-mapped IPv6 addresses', () => {
 		assert.deepStrictEqual(matchedIds(matcher, { ip: '198.51.101.0' }), []);
 	});
 
-	it('keeps an IPv6 prefix shorter than /96 an IPv6-only rule, as on main', () => {
+	it('keeps an IPv6 prefix shorter than /96 an IPv6-only rule', () => {
 		const wide = compileRules([
 			{ ...BASE, id: 'mapped-80', match: { ip: '::ffff:0:0/80' } },
 			{ ...BASE, id: 'all-v6', match: { ip: '::/0' } },
@@ -357,13 +357,17 @@ describe('WAF rules the engine compiles out', () => {
 		await operations.alterWafRule({ hdb_user: SUPER_USER, id: 'r1', enabled: false });
 		assert.strictEqual(table.map.get('r1').enabled, false);
 		const edited = await rejection(operations.alterWafRule({ hdb_user: SUPER_USER, id: 'r1', description: 'tuned' }));
+		const disabledEdit = await rejection(
+			operations.alterWafRule({ hdb_user: SUPER_USER, id: 'r1', enabled: false, description: 'tuned' })
+		);
+		assert.strictEqual(disabledEdit.statusCode, 400);
 		assert.strictEqual(edited.statusCode, 400);
 		assert.ok(/rateLimit/.test(edited.message), edited.message);
 		const added = await rejection(
 			operations.alterWafRule({ hdb_user: SUPER_USER, id: 'r1', enabled: false, action: 'challenge' })
 		);
 		assert.strictEqual(added.statusCode, 400);
-		assert.ok(!/rateLimit/.test(added.message), added.message);
+		assert.ok(/action 'challenge'/.test(added.message), added.message);
 
 		await operations.alterWafRule({ hdb_user: SUPER_USER, id: 'r1', rateLimit: null });
 		const relisted = await operations.listWafRules({ hdb_user: SUPER_USER });

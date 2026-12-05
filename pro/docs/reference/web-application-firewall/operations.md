@@ -95,7 +95,7 @@ Patches an existing rule. Supply `id` plus any fields to replace. Harper combine
 }
 ```
 
-`alter_waf_rule` refuses a patch whose result uses a reserved feature, and leaves the stored rule unchanged. The one exception is a rule stored by an earlier version that already uses one: a patch that sets `enabled: false` is accepted, and `list_waf_rules` keeps reporting the rule in `deferred`. To remove a reserved feature, patch `rateLimit` to `null`, send a `match` without the reserved field, or replace a reserved `action` or `phase` with a supported value.
+`alter_waf_rule` refuses a patch whose result uses a reserved feature, and leaves the stored rule unchanged. The one exception is a rule stored by an earlier version that already uses one: a patch that sets only `enabled: false` is accepted, and `list_waf_rules` keeps reporting the rule in `deferred`. To remove a reserved feature, patch `rateLimit` to `null`, send a `match` without the reserved field, or replace a reserved `action` or `phase` with a supported value.
 
 Nested objects are replaced, not deeply patched. To change one property inside `match`, `activation`, `scope`, `provenance`, or `rateLimit`, send the complete replacement object.
 
