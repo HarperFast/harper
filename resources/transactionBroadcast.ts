@@ -179,6 +179,7 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 					key: databaseSubscriptions.lastTxnTime,
 					log: databaseSubscriptions.passRange?.lastLogName?.(),
 				};
+			(databaseSubscriptions.joined ??= new Set()).add(subscription);
 		}
 	} else if (committedThrough !== undefined) subscription.localResumeStart = committedThrough;
 	return subscription;
@@ -277,6 +278,7 @@ export function releaseHold(subscription: any) {
 
 /** A drained pass ends between transactions: a missed entry ends a positioned feed even with nothing after it. */
 function checkPositionedFeeds(subscriptions: any) {
+	subscriptions.joined?.clear();
 	if (!(subscriptions.positioned?.size > 0)) return;
 	for (const subscription of subscriptions.positioned) {
 		if (!subscription.subscriptions) {
@@ -308,9 +310,13 @@ function endTransaction(databaseSubscriptions: any, key: number | undefined) {
 function endJoinedTransactions(subscriptions: any, key: number) {
 	const log = subscriptions.passRange?.lastLogName?.();
 	if (log === undefined) return;
-	for (const subscription of subscriptions.positioned) {
+	for (const subscription of subscriptions.joined) {
 		const joined = subscription.joinedTransaction;
-		if (joined?.key === key && joined.log === log) subscription.joinedTransaction = undefined;
+		if (joined === undefined || !subscription.subscriptions) subscriptions.joined.delete(subscription);
+		else if (joined.key === key && joined.log === log) {
+			subscription.joinedTransaction = undefined;
+			subscriptions.joined.delete(subscription);
+		}
 	}
 }
 
@@ -917,7 +923,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 			}
 			// a log's transaction is whole at its own last entry, whichever table that entry is for
 			if (auditRecord.endTxn && subscriptions.holding?.size > 0) endTransaction(subscriptions, timestamp);
-			if (auditRecord.endTxn && subscriptions.positioned?.size > 0) endJoinedTransactions(subscriptions, timestamp);
+			if (auditRecord.endTxn && subscriptions.joined?.size > 0) endJoinedTransactions(subscriptions, timestamp);
 			if ((allowYield || registrationDrain) && ++processed >= NOTIFY_BATCH_SIZE) {
 				// Yield the event loop. Save in-progress txn state so the next batch can resume.
 				// Reusable iterables (rocksdb) can be passed back in directly; LMDB-style iterables
