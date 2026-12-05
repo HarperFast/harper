@@ -52,7 +52,7 @@ describe('Stale-while-revalidate refreshes', function () {
 			],
 		});
 		getDatabases();
-		StaleTable.sourcedFrom(heldSource);
+		StaleTable.sourcedFrom(heldSource, { timeout: 0 });
 		StaleQueryTable.sourcedFrom(heldSource);
 		StaleQueryTable.prototype.allowStaleWhileRevalidate = () => true;
 		StaleAllowed = class extends StaleTable {

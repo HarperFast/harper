@@ -37,7 +37,9 @@ describe('Write after ensureLoaded() on a caching table', function () {
 					return { id: this.getId(), value };
 				}
 				put() {}
-			}
+			},
+			// no deadline: the overlapping-fills test relies on the fill lock tenure releasing the record
+			{ timeout: 0 }
 		);
 	});
 

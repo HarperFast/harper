@@ -423,8 +423,10 @@ type SourceFill = {
 	sharable?: boolean;
 	failure?: unknown;
 	waiters?: number;
+	deadline?: number;
+	expired?: boolean;
 };
-// a busy record's refill can gather this many waiters; only a failed one sends them back to the source in turn
+// a busy record's refill can gather this many waiters; only an unshared failure sends them back to the source in turn
 const SOURCE_FILL_WAITERS_WARNING = 50;
 const KEY_FOR_LOG = { maxStringLength: 100, maxArrayLength: 4, depth: 1, breakLength: Infinity };
 const UNCACHEABLE_TIMESTAMP = Infinity; // we use this when dynamic content is accessed that we can't safely cache, and this prevents earlier timestamps from change the "last" modification
@@ -449,6 +451,14 @@ const MAX_CONCURRENT_QUERY_DELETES = 16;
 const EVICTION_BATCH_SIZE = 100;
 const COMMITTED_READ = { uncachedRead: true };
 const UNRESOLVED = Symbol('unresolved');
+const DROPPED_SOURCE_CALL = Symbol('droppedSourceCall');
+const callFunction = Function.prototype.call;
+// when an opted-out fill failed with each error: a fill running then (its source read that table) keeps it unshared
+const unsharedFailures = new WeakMap<object, number>();
+// the fill that gave each failure its record context; an outer fill (another table's, or one started earlier) adds
+// none, since every request holding the error would show it
+const annotatedFailures = new WeakMap<object, { start: number; table: unknown }>();
+const STALE_IF_ERROR_STATUSES = new Set([500, 502, 503, 504]);
 // Cap on eviction-batch commits in flight at once, so commit I/O overlaps scan/staging without
 // letting an unbounded number of open transactions (and their snapshots) accumulate.
 const MAX_INFLIGHT_EVICTION_BATCHES = 4;
@@ -506,8 +516,12 @@ try {
 }
 const LMDB_PREFETCH_WRITES = envMngr.get(CONFIG_PARAMS.STORAGE_PREFETCHWRITES);
 const LOCK_TIMEOUT = 10000;
+const DEFAULT_SOURCE_TIMEOUT = 30_000;
 let sourceFillLockTimeout = LOCK_TIMEOUT;
-/** Tests only: how long a source fill's record lock is held before it is released; `undefined` restores it. */
+/**
+ * Tests only: how often a waiter rechecks a source fill's record lock, and how long a fill without a deadline
+ * (`timeout: 0`) holds it; `undefined` restores it.
+ */
 export function setSourceFillLockTimeoutForTesting(ms: number | undefined) {
 	sourceFillLockTimeout = ms ?? LOCK_TIMEOUT;
 }
@@ -715,11 +729,6 @@ function isServableToWaiter(entry: Entry | undefined): boolean {
 		!(entry.expiresAt != undefined && entry.expiresAt < Date.now())
 	);
 }
-const NOT_FOUND_STATUSES = new Set([404, 410]);
-// Not a thrown Response: REST serves it as the response, reading its body once and merging into its headers.
-function isNotFoundFailure(error: unknown): boolean {
-	return utilTypes.isNativeError(error) && NOT_FOUND_STATUSES.has((error as any).statusCode ?? (error as any).status);
-}
 // A response consumes a stream or iterator once, merges into Headers in place and assigns onto a record
 // it cannot copy, so only a copyable record of plain data goes to several requests.
 function isSharableRecord(record: any): boolean {
@@ -910,6 +919,16 @@ export function ttlSecondsOf(table: string, field: string, value: unknown): numb
 	throw new ClientError(
 		`${field} of '${table}' must be a non-negative number of seconds, got ${describeTtlValue(value)}`
 	);
+}
+function sourceTimeoutMsOf(table: string, value: unknown): number {
+	if (value === undefined) return DEFAULT_SOURCE_TIMEOUT;
+	if (value === null) throw new ClientError(`timeout of '${table}' must be a non-negative number of seconds, got null`);
+	const number = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
+	const seconds =
+		typeof number === 'number' && Number.isFinite(number) && number > MAX_TTL_SECONDS
+			? MAX_TTL_SECONDS
+			: ttlSecondsOf(table, 'timeout', value);
+	return seconds === 0 ? 0 : Math.min(Math.ceil(seconds * 1000), MAX_SET_TIMEOUT_MS);
 }
 /** A TTL field as the catalog holds it: absent unless a valid positive number of seconds. */
 export function savedTtlSeconds(value: unknown): number | undefined {
@@ -2574,6 +2593,8 @@ export function makeTable(options): TableResourceClass {
 	let sourceLoad: any; // if a source has a load function (replicator), record it here
 	let hasSourceGet: any;
 	let sourceFills: Map<unknown, SourceFill> | undefined;
+	// keyed by source object, as fills are: classes registering one object share its fills, so they share its timeout
+	const sourceTimeouts = new WeakMap<object, number>();
 	let primaryKeyAttribute: Attribute | undefined;
 	let lastEvictionCompletion: Promise<void> = Promise.resolve();
 	let recordExpirationCompletion: Promise<void> = Promise.resolve();
@@ -3530,6 +3551,7 @@ export function makeTable(options): TableResourceClass {
 		// #section: resource-registry
 		static sourcedFrom(source: any, options: any): any {
 			// define a source for retrieving invalidated entries for caching purposes
+			const timeoutMs = options?.intermediateSource ? undefined : sourceTimeoutMsOf(tableName, options?.timeout);
 			if (options) {
 				this.sourceOptions = options;
 				if (options.expiration || options.eviction || options.scanInterval) this.setTTLExpiration(options);
@@ -3541,11 +3563,13 @@ export function makeTable(options): TableResourceClass {
 				if (this.source) {
 					if (this.source.name === source.name) {
 						// if we are adding a source that is already set, we don't add it again
+						if (options?.timeout !== undefined) sourceTimeouts.set(this.source, timeoutMs);
 						return;
 					}
 					throw new Error('Can not have multiple sources');
 				}
 				this.source = source;
+				sourceTimeouts.set(source, timeoutMs);
 			}
 			hasSourceGet = hasSourceGet || (source.get && (!source.get.reliesOnPrototype || source.prototype.get));
 			sourceLoad = sourceLoad || source.load;
@@ -13420,7 +13444,8 @@ export function makeTable(options): TableResourceClass {
 			const armers = replicaEvictionArmers.get(armerKey);
 			armers?.delete(armReplicaEviction);
 			if (armers?.size === 0) replicaEvictionArmers.delete(armerKey);
-			TableResource.getResource = closing ? closedResource : unavailableResource;
+			if (TableResource.getResource !== unavailableResource)
+				TableResource.getResource = closing ? closedResource : unavailableResource;
 			void TableResource.derivedIndexRuntime
 				?.close()
 				.catch((error) => logger.warn?.(`Derived index shutdown failed for ${databaseName}.${tableName}`, error));
@@ -13513,14 +13538,22 @@ export function makeTable(options): TableResourceClass {
 	});
 	const defaultGetResidency = TableResource.getResidency;
 	const throttledCallToSource = throttle(
-		async (source, id, sourceContext, existingEntry) => {
+		async (source, id, sourceContext, existingEntry, fill: SourceFill) => {
+			// a call queued past its fill's deadline has no request left to answer; the queue can dispatch it before
+			// the deadline's timer runs
+			if (fill.expired || (fill.deadline !== undefined && performance.now() >= fill.deadline))
+				throw DROPPED_SOURCE_CALL;
 			// call the data source if it exists and will fulfill our request for data
 			if (source && source.get && (!source.get.reliesOnPrototype || source.prototype.get)) {
-				if (source.available?.(existingEntry) !== false) {
-					sourceContext.source = source;
-					const resolvedData = await source.get(id, sourceContext);
-					if (resolvedData) return resolvedData;
+				const available = source.available;
+				if (available) {
+					const allowed = callFunction.call(available, source, existingEntry) !== false;
+					if (fill.deadline !== undefined && performance.now() >= fill.deadline) throw DROPPED_SOURCE_CALL;
+					if (!allowed) return;
 				}
+				sourceContext.source = source;
+				const resolvedData = await source.get(id, sourceContext);
+				if (resolvedData) return resolvedData;
 			}
 		},
 		() => {
@@ -16061,7 +16094,9 @@ export function makeTable(options): TableResourceClass {
 		existingEntry: Entry,
 		context: Context,
 		target?,
-		lockHeld?: boolean
+		lockHeld?: boolean,
+		waitingSince?: number,
+		waitBudget?: number
 	): Promise<Entry> {
 		const metadataFlags = existingEntry?.metadataFlags;
 
@@ -16114,20 +16149,34 @@ export function makeTable(options): TableResourceClass {
 		const lockAcquired = lockHeld || primaryStore.tryLock(id, () => wake());
 
 		if (!lockAcquired) {
+			const budget = waitBudget ?? sourceTimeouts.get(source) ?? DEFAULT_SOURCE_TIMEOUT;
+			const waitStart = budget ? (waitingSince ?? performance.now()) : undefined;
+			// a retry joins a fill of its own thread that ends within a full budget from now, as it would one it led
+			const parkedAt = waitStart !== undefined && waitingSince !== undefined ? performance.now() : waitStart;
 			let timer: ReturnType<typeof setTimeout>;
 			if (heldFill) heldFill.waiters = (heldFill.waiters ?? 0) + 1;
 			await new Promise<void>((resolve) => {
 				wake = resolve;
 				// only the fill holding the lock releases it; this thread's closed handle never hears of another
-				// thread's release, and its hasLock() throws, so a wait still settles
+				// thread's release, and its hasLock() throws, so a wait still settles; one no fill here settles in time
+				// ends at its budget
+				const waitUntil =
+					waitStart !== undefined &&
+					!(heldFill?.source === source && heldFill.deadline !== undefined && heldFill.deadline <= parkedAt + budget)
+						? waitStart + budget
+						: undefined;
 				const recheck = () => {
-					if (recordLockHeld(id)) timer = setTimeout(recheck, sourceFillLockTimeout);
+					const now = waitUntil === undefined ? 0 : performance.now();
+					if (recordLockHeld(id) && !(waitUntil !== undefined && now >= waitUntil))
+						timer = setTimeout(recheck, recheckDelay(waitUntil, now));
 					else resolve();
 				};
-				timer = setTimeout(recheck, sourceFillLockTimeout);
+				timer = setTimeout(recheck, recheckDelay(waitUntil, parkedAt));
 			});
 			clearTimeout(timer);
 			if (heldFill) heldFill.waiters--;
+			setLoadedFromSource(target, false);
+			if (TableResource.getResource === unavailableResource) unavailableResource();
 			const entry = primaryStore.getEntry(id);
 			if (!isServableToWaiter(entry)) {
 				const outcome = heldFill?.source === source ? heldFill.outcome : undefined;
@@ -16136,23 +16185,45 @@ export function makeTable(options): TableResourceClass {
 					(!heldFill.unstoredRecord || context?.noCacheStore) &&
 					(outcome.value == null || (heldFill.sharable ??= isSharableRecord(outcome.value)))
 				) {
-					setLoadedFromSource(target, false);
 					advanceClockPast(clockLink(context), outcome.version);
 					return outcome;
 				}
-				if (heldFill?.source === source && heldFill.failure) throw heldFill.failure;
+				if (heldFill?.source === source && heldFill.failure) {
+					const stale = staleOnError(
+						heldFill.failure,
+						context,
+						id,
+						entry?.value,
+						entry?.version,
+						entry?.receivedIdentityRefs
+					);
+					if (stale) return stale;
+					throw heldFill.failure;
+				}
+				if (waitStart !== undefined && performance.now() - waitStart >= budget) {
+					const error = new ServerError(
+						`Timed out after ${budget / 1000} seconds waiting for the record from its source`,
+						504
+					);
+					annotatedFailures.set(error, { start: waitStart, table: TableResource });
+					appendRecordContext(error, id);
+					const stale = staleOnError(error, context, id, entry?.value, entry?.version, entry?.receivedIdentityRefs);
+					if (stale) return stale;
+					throw error;
+				}
 				// try again — entry still not valid, need to actually fetch from source
-				return getFromSource(source, id, primaryStore.getEntry(id), context, target);
+				return getFromSource(source, id, primaryStore.getEntry(id), context, target, false, waitStart, budget);
 			} else {
 				// served from cache after waiting for another request to resolve
-				setLoadedFromSource(target, false);
 				advanceClockPast(clockLink(context), entry.version);
 				return entry;
 			}
 		}
 		// lock acquired — this request will actually load from source
-		setLoadedFromSource(target, true);
-		const fill: SourceFill = { source };
+		// a full timeout even after a wait, since the waiters that join this fill share its deadline
+		const deadline = sourceTimeouts.get(source) ?? DEFAULT_SOURCE_TIMEOUT;
+		const start = performance.now();
+		const fill: SourceFill = { source, deadline: deadline ? start + deadline : undefined };
 		(sourceFills ??= new Map()).set(fillKey, fill);
 		let tenure: ReturnType<typeof setTimeout>;
 		let lockReleased = false;
@@ -16163,45 +16234,96 @@ export function makeTable(options): TableResourceClass {
 			if (sourceFills.get(fillKey) === fill) sourceFills.delete(fillKey);
 			releaseRecordLock(id);
 		};
-		// a fill still running after its tenure lets the next request have the key; its late release is a no-op
-		tenure = setTimeout(releaseFill, sourceFillLockTimeout);
-		tenure.unref?.();
 
-		// it is important to remember that this is _NOT_ part of the current transaction; nothing is changing
-		// with the canonical data, we are simply fulfilling our local copy of the canonical data.
-		// we create a new context for the source, we want to determine the timestamp and don't want to
-		// attribute this to the current user
-		const sourceContext = {
-			requestContext: context,
-			// provide access to previous data
-			replacingRecord: existingRecord,
-			replacingEntry: existingEntry,
-			replacingVersion: existingVersion,
-			// Once dropTable() has started, no new source-fill write may begin; still resolve the
-			// caller's read with fresh source data, just don't cache it into a table that's going away.
-			// No write can commit on a read-only node, so a fill there is served but never staged.
-			noCacheStore: issuanceFailed || droppingTable || isReadOnlyMode(),
-			source: null,
-			transaction: undefined,
-			expiresAt: undefined,
-			lastModified: undefined,
-			// a fill is a copy the source can supply again, so a configured confirmation default does not apply
-			replicatedConfirmation: 0,
-		};
-		const responseHeaders = (context as any)?.responseHeaders;
 		return new Promise((resolve, reject) => {
 			// we don't want to wait for the transaction because we want to return as fast as possible
 			// and let the transaction commit in the background
-			let resolved, sharedEntry: Entry;
+			let resolved, settled, sharedEntry: Entry;
 			let stagedWrite: any;
 			let removedRecordWithBlobs;
-			const commitPromise = transaction(sourceContext, async (_txn) => {
-				const start = performance.now();
+			let responseHeaders: any;
+			// publishes before the release that wakes the waiters, and settles before anything that can throw
+			const expireFill = deadline
+				? (pastDeadline?: boolean) => {
+						if (!pastDeadline) {
+							const early = fill.deadline - performance.now();
+							if (early > 0) {
+								tenure = setTimeout(expireFill, early);
+								tenure.unref?.();
+								return;
+							}
+						}
+						try {
+							if (fill.outcome || fill.failure || fill.expired) return;
+							fill.expired = true;
+							const error = new ServerError(
+								`Timed out after ${deadline / 1000} seconds waiting for the record from its source`,
+								504
+							);
+							const leaderWaiting = !settled;
+							if (leaderWaiting) {
+								settled = true;
+								const stale =
+									!lockHeld && staleOnError(error, context, id, existingRecord, existingVersion, existingIdentityRefs);
+								if (stale) resolve(stale);
+								else reject(error);
+							}
+							if (TableResource.getResource !== unavailableResource) fill.failure = error;
+							annotatedFailures.set(error, { start, table: TableResource });
+							appendRecordContext(error, id);
+							if (leaderWaiting) {
+								const elapsed = performance.now() - start;
+								recordAction(elapsed, 'cache-resolution', tableName, null, 'fail');
+								if (responseHeaders)
+									appendHeader(responseHeaders, 'Server-Timing', `cache-resolve;dur=${elapsed.toFixed(2)}`, true);
+							}
+						} catch (error) {
+							logger.error?.(`Error timing out a source fill of ${tableName}`, error);
+						} finally {
+							releaseFill();
+						}
+					}
+				: undefined;
+			// without a deadline, a fill that outlives its tenure lets the next request have the key
+			tenure = setTimeout(expireFill ?? releaseFill, deadline || sourceFillLockTimeout);
+			tenure.unref?.();
+			try {
+				setLoadedFromSource(target, true);
+				responseHeaders = (context as any)?.responseHeaders;
+			} catch (error) {
+				settled = true;
+				releaseFill();
+				reject(error);
+				return;
+			}
+			const presetNoCacheStore = issuanceFailed || droppingTable || isReadOnlyMode();
+			// it is important to remember that this is _NOT_ part of the current transaction; nothing is changing
+			// with the canonical data, we are simply fulfilling our local copy of the canonical data.
+			// we create a new context for the source, we want to determine the timestamp and don't want to
+			// attribute this to the current user
+			const sourceContext = {
+				requestContext: context,
+				// provide access to previous data
+				replacingRecord: existingRecord,
+				replacingEntry: existingEntry,
+				replacingVersion: existingVersion,
+				// Once dropTable() has started, no new source-fill write may begin; still resolve the
+				// caller's read with fresh source data, just don't cache it into a table that's going away.
+				// No write can commit on a read-only node, so a fill there is served but never staged.
+				noCacheStore: presetNoCacheStore,
+				source: null,
+				transaction: undefined,
+				expiresAt: undefined,
+				lastModified: undefined,
+				// a fill is a copy the source can supply again, so a configured confirmation default does not apply
+				replicatedConfirmation: 0,
+			};
+			const fillFromSource = async () => {
 				let updatedRecord, createdTimeToAssign, sourceVersion;
 				let reusedCachedRecord = false;
 				let hasChanges, invalidated;
 				try {
-					updatedRecord = await throttledCallToSource(source, id, sourceContext, existingEntry);
+					updatedRecord = await throttledCallToSource(source, id, sourceContext, existingEntry, fill);
 					invalidated = metadataFlags & INVALIDATED;
 					const reportedVersion = sourceContext.lastModified;
 					const validReportedVersion =
@@ -16229,10 +16351,6 @@ export function makeTable(options): TableResourceClass {
 						}
 					} else sourceVersion = sourceTimestamp;
 					hasChanges = invalidated || (validReportedVersion && reportedVersion > existingVersion) || !existingRecord;
-					const resolveDuration = performance.now() - start;
-					recordAction(resolveDuration, 'cache-resolution', tableName, null, 'success');
-					if (responseHeaders)
-						appendHeader(responseHeaders, 'Server-Timing', `cache-resolve;dur=${resolveDuration.toFixed(2)}`, true);
 					if (expirationMs && sourceContext.expiresAt == undefined) sourceContext.expiresAt = Date.now() + expirationMs;
 					if (updatedRecord) {
 						if (typeof updatedRecord !== 'object') throw new Error('Only objects can be cached and stored in tables');
@@ -16361,41 +16479,55 @@ export function makeTable(options): TableResourceClass {
 						Object.setPrototypeOf(updatedRecord, primaryStore.encoder.structPrototype);
 						entryMap.set(updatedRecord, resolvedEntry);
 					}
-					if (!issuanceFailed && !sourceContext.noCacheStore) {
+					const resolveDuration = performance.now() - start;
+					// an answer past the deadline is the deadline's, even if its timer has not run yet
+					if (deadline && resolveDuration >= deadline) expireFill(true);
+					if (!settled) {
+						try {
+							recordAction(resolveDuration, 'cache-resolution', tableName, null, 'success');
+							if (responseHeaders)
+								appendHeader(responseHeaders, 'Server-Timing', `cache-resolve;dur=${resolveDuration.toFixed(2)}`, true);
+						} catch (error) {
+							logger.trace?.(`Could not record the cache resolution of ${tableName}`, error);
+						}
+					}
+					if (!presetNoCacheStore && !sourceContext.noCacheStore) {
 						sharedEntry = resolvedEntry;
 						if (!requesterPin) moveClockPast(requesterLink?.transaction, resolvedVersion);
 					}
+					settled = true;
 					resolve(resolvedEntry);
 				} catch (error) {
+					if (error === DROPPED_SOURCE_CALL || (deadline && performance.now() - start >= deadline)) expireFill(true);
+					if (settled) {
+						sourceContext.transaction.abort();
+						return;
+					}
+					settled = true;
 					// A source may reject with anything at all, so deciding how to settle is itself
 					// fallible: `message` is not assignable on every error (a DOMException from
-					// AbortSignal.timeout), and a nullish rejection makes the reads below throw.
-					// Leaving this promise unsettled hangs the caller forever, so every path here
-					// has to end in resolve() or reject().
+					// AbortSignal.timeout). Leaving this promise unsettled hangs the caller forever,
+					// so every path here has to end in resolve() or reject().
 					try {
-						appendErrorContext(error, ` while resolving record ${id} for ${tableName}`);
-						if (
-							existingRecord &&
-							(((error.code === 'ECONNRESET' || error.code === 'ECONNREFUSED' || error.code === 'EAI_AGAIN') &&
-								!context?.mustRevalidate) ||
-								(context?.staleIfError &&
-									(error.statusCode === 500 ||
-										error.statusCode === 502 ||
-										error.statusCode === 503 ||
-										error.statusCode === 504)))
-						) {
-							// these are conditions under which we can use stale data after an error
-							resolve({
-								key: id,
-								version: existingVersion,
-								value: existingRecord,
-								receivedIdentityRefs: audit ? undefined : existingIdentityRefs,
-							} as any);
-							logger.trace?.((error as Error)?.message, '(returned stale record)');
-						} else {
-							if (!issuanceFailed && !sourceContext.noCacheStore && isNotFoundFailure(error)) fill.failure = error;
-							reject(error);
+						const annotatedBy = annotatedFailures.get(error);
+						const annotate = !(annotatedBy && (annotatedBy.table !== TableResource || annotatedBy.start > start));
+						// Not a thrown Response: REST serves it as the response, reading its body once and merging into its headers.
+						if (utilTypes.isNativeError(error)) {
+							if (presetNoCacheStore || sourceContext.noCacheStore) unsharedFailures.set(error, performance.now());
+							else if (TableResource.getResource !== unavailableResource && !(unsharedFailures.get(error) >= start)) {
+								fill.failure = error;
+							}
 						}
+						if (annotate) {
+							if (typeof error === 'object' && error !== null)
+								annotatedFailures.set(error, { start, table: TableResource });
+							appendRecordContext(error, id);
+						}
+						const stale = staleOnError(error, context, id, existingRecord, existingVersion, existingIdentityRefs);
+						if (stale) {
+							resolve(stale);
+							logger.trace?.((error as Error)?.message, '(returned stale record)');
+						} else reject(error);
 					} catch (settlingError) {
 						reject(error ?? settlingError);
 					}
@@ -16407,7 +16539,7 @@ export function makeTable(options): TableResourceClass {
 					sourceContext.transaction.abort();
 					return;
 				}
-				if (issuanceFailed || context?.noCacheStore || sourceContext.noCacheStore || droppingTable) {
+				if (presetNoCacheStore || context?.noCacheStore || sourceContext.noCacheStore || droppingTable) {
 					// abort before we write any change. droppingTable is re-checked live (not just
 					// the noCacheStore snapshot taken at call start) because a call admitted before
 					// dropTable() began can still be sitting here after it started - the await above
@@ -16596,11 +16728,21 @@ export function makeTable(options): TableResourceClass {
 				sourceWrite.beforeIntermediate = preCommitBlobsForRecordBefore(sourceWrite, updatedRecord);
 				dbTxn.addWrite(sourceWrite);
 				stagedWrite = sourceWrite;
-			});
+			};
+			let commitPromise;
+			try {
+				commitPromise = transaction(sourceContext, fillFromSource);
+			} catch (error) {
+				settled = true;
+				releaseFill();
+				reject(error);
+				return;
+			}
 			when(
 				commitPromise,
 				() => {
-					if (sharedEntry && (!stagedWrite || stagedWrite.skipped === false)) {
+					if (deadline && (!settled || fill.waiters) && performance.now() - start >= deadline) expireFill(true);
+					if (sharedEntry && !fill.expired && (!stagedWrite || stagedWrite.skipped === false)) {
 						fill.outcome = sharedEntry;
 						fill.unstoredRecord = !stagedWrite && (sharedEntry.value != null || existingEntry != null);
 					}
@@ -16615,8 +16757,9 @@ export function makeTable(options): TableResourceClass {
 					}
 				},
 				(error) => {
+					if (deadline && (!settled || fill.waiters) && performance.now() - start >= deadline) expireFill(true);
 					const dropped = disposed && error?.code === 'ERR_COLUMN_FAMILY_DROPPED';
-					if (!dropped) warnWaitersOfFailedFill(fill, id, error);
+					if (!dropped && !fill.expired) warnWaitersOfFailedFill(fill, id, error);
 					releaseFill();
 					if (resolved && !dropped) logger.error?.('Error committing cache update', error);
 					// else the error was already propagated as part of the promise that we returned
@@ -16625,9 +16768,44 @@ export function makeTable(options): TableResourceClass {
 		});
 	}
 
+	function recheckDelay(waitUntil: number | undefined, now: number): number {
+		return waitUntil === undefined
+			? sourceFillLockTimeout
+			: Math.min(sourceFillLockTimeout, Math.max(waitUntil - now, 0));
+	}
+	function appendRecordContext(error: unknown, id: Id): void {
+		try {
+			appendErrorContext(error, ` while resolving record ${id} for ${tableName}`);
+		} catch {} // a key that cannot be stringified leaves the message as it is
+	}
+	function staleOnError(
+		error: any,
+		context: Context,
+		id: Id,
+		record: any,
+		version: number,
+		identityRefs: unknown
+	): Entry | undefined {
+		if (!record) return;
+		try {
+			const code = error?.code;
+			if (!(
+				((code === 'ECONNRESET' || code === 'ECONNREFUSED' || code === 'EAI_AGAIN') && !context?.mustRevalidate) ||
+				(context?.staleIfError &&
+					STALE_IF_ERROR_STATUSES.has(
+						error?.statusCode ?? (utilTypes.isNativeError(error) ? (error as any).status : undefined)
+					))
+			))
+				return;
+		} catch {
+			return;
+		}
+		return { key: id, version, value: record, receivedIdentityRefs: audit ? undefined : identityRefs } as any;
+	}
 	function warnWaitersOfFailedFill(fill: SourceFill, id: Id, error: any): void {
 		const waiting = fill.waiters;
 		if (!(waiting >= SOURCE_FILL_WAITERS_WARNING)) return;
+		if (TableResource.getResource === unavailableResource) return;
 		const now = performance.now();
 		if (now - lastSourceFillWaitersWarn < 60_000) return;
 		try {
