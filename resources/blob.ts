@@ -4101,7 +4101,11 @@ const REPORTED_BLOB_FAILURES = 20;
 function formatKey(key: unknown): string {
 	if (typeof key === 'bigint') return `${key}n`;
 	if (Array.isArray(key)) return `[${key.map(formatKey).join(',')}]`;
-	return JSON.stringify(key);
+	try {
+		return JSON.stringify(key);
+	} catch {
+		return String(key);
+	}
 }
 
 /**
@@ -4168,7 +4172,7 @@ export async function assessBlobReferences(
 				if (++i % 1000 === 0) await rest();
 			}
 		} catch (error) {
-			// the caller reports only this message, so carry a missing blob path's explanation into it
+			// the caller reports only this message
 			const reason = error instanceof ServerError ? `: ${error.message}` : '';
 			const where = inEntry
 				? `record ${scanned} of table ${tableName} (id ${formatKey(entry.key)})`

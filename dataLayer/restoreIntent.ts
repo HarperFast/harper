@@ -810,7 +810,7 @@ export async function runRestartAttempt(found: RestoreReceipt): Promise<boolean>
 			);
 			return false;
 		}
-		// before the rollback copy: a source this instance cannot address fails the same way after it
+		// ahead of the rollback copy, which a source this instance cannot address would waste
 		const blobRoots = getBlobPathsForDatabaseName(receipt.database);
 		let source: Pick<ApplyOptions, 'manifest' | 'waived'>;
 		if (isStagedReceipt(receipt)) {
