@@ -211,6 +211,35 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 			late.then((subscription) => subscription.end());
 		});
 
+		it("leave untagged the rest of a transaction joined as the database's only other subscription ends", async () => {
+			const T = tableInOwnDatabase();
+			const tracked = collector();
+			let late;
+			const starter = await T.subscribe({
+				omitCurrent: true,
+				listener: (event) => {
+					if (event.value?.value !== 'b' || late) return;
+					// the database has no subscription left, so the next one starts its broadcast over, inside the pass
+					starter.end();
+					late = T.subscribe({ omitCurrent: true, logPositions: true, listener: tracked });
+				},
+			});
+			await transaction(async (txn) => {
+				await T.put('b', { value: 'b' }, txn);
+				await T.put('c', { value: 'c' }, txn);
+			});
+			await T.put('d', { value: 'd' });
+			const subscription = await late;
+			// it goes on past the transaction, or ends: either way it hands over no part of it as a whole one
+			await waitFor(() => tracked.values().includes('d') || subscription.subscriptions == null);
+			for (const event of tracked.events)
+				if (event.value?.value === 'c') {
+					assert.strictEqual(event.logPosition, undefined);
+					assert.strictEqual(event.endsTransaction, undefined);
+				}
+			subscription.end();
+		});
+
 		it('name the log of a transaction joined by the first subscription that keeps positions', async () => {
 			const T = tableInOwnDatabase();
 			await T.put('seed', { value: 'seed' });
