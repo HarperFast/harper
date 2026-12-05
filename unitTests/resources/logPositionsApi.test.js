@@ -509,6 +509,24 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 			}
 		});
 
+		it('end the subscription at the end of a pass that missed an entry, with nothing more for it', async () => {
+			const T = tableInOwnDatabase();
+			const Other = table({
+				table: `Other${sequence}`,
+				database: `log_positions_api_LogPositionsApi${sequence}`,
+				audit: true,
+				attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'value' }],
+			});
+			const subscription = await T.subscribe({ omitCurrent: true, logPositions: true, listener: () => {} });
+			T.auditStore.subscriptionLogRange.failedLogs.add('a-peer');
+			try {
+				await Other.put('elsewhere', { value: 1 });
+				await waitFor(() => subscription.subscriptions == null);
+			} finally {
+				T.auditStore.subscriptionLogRange.failedLogs.delete('a-peer');
+			}
+		});
+
 		it('end the subscription at the next event once a log stopped on a read failure', async () => {
 			const T = tableInOwnDatabase();
 			const tracked = collector();
