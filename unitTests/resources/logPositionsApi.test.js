@@ -189,6 +189,37 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 			late.then((subscription) => subscription.end());
 		});
 
+		it('name the log of a transaction joined by the first subscription that keeps positions', async () => {
+			const T = tableInOwnDatabase();
+			await T.put('seed', { value: 'seed' });
+			let late;
+			let joinedLog;
+			const starter = await T.subscribe({
+				omitCurrent: true,
+				listener: (event) => {
+					if (event.value?.value !== 'b' || late) return;
+					late = T.subscribe({
+						omitCurrent: true,
+						logPositions: true,
+						listener: (lateEvent) => {
+							if (lateEvent.value?.value !== 'c') return;
+							const [joiner] = starter.subscriptions.tables.envs.positioned;
+							joinedLog = joiner.joinedTransaction?.log;
+						},
+					});
+				},
+			});
+			await transaction(async (txn) => {
+				await T.put('b', { value: 'b' }, txn);
+				await T.put('c', { value: 'c' }, txn);
+			});
+			await waitFor(() => joinedLog !== undefined);
+			// the range was not tracked when it joined, and only the log keeps a same-key transaction of another one tagged
+			assert.strictEqual(joinedLog, 'local');
+			starter.end();
+			(await late).end();
+		});
+
 		it('are named the same by a range that starts tracking inside a transaction or past an earlier one', async () => {
 			const T = tableInOwnDatabase();
 			await T.put('seed', { value: 'seed' });
@@ -465,6 +496,7 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 			await T.put('after', { value: 'after' });
 			assert.strictEqual(subscription.holdingIn, undefined);
 			assert.ok(!envs.holding?.has(subscription));
+			assert.ok(!subscription.state.heldTransactions?.size, 'it keeps none of the held events');
 			ender.end();
 		});
 
