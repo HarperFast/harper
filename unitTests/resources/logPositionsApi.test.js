@@ -559,6 +559,34 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 			}
 		});
 
+		it('cost a pass nothing for a subscription that registered between passes and receives none of it', async () => {
+			const T = tableInOwnDatabase();
+			const Other = table({
+				table: `Other${sequence}`,
+				database: `log_positions_api_LogPositionsApi${sequence}`,
+				audit: true,
+				attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'value' }],
+			});
+			const subscription = await T.subscribe({ omitCurrent: true, logPositions: true, listener: () => {} });
+			const others = collector();
+			const other = await Other.subscribe({ omitCurrent: true, listener: others });
+			try {
+				assert.ok(!(subscription.subscriptions.tables.envs.joined?.size > 0));
+				await Other.put('first', { value: 'first' });
+				await waitFor(() => others.values().includes('first'));
+				let checks = 0;
+				const endTransaction = subscription.endTransaction;
+				subscription.endTransaction = (...args) => (checks++, endTransaction(...args));
+				await Other.put('second', { value: 'second' });
+				await Other.put('third', { value: 'third' });
+				await waitFor(() => others.values().includes('third'));
+				assert.strictEqual(checks, 0);
+			} finally {
+				subscription.end();
+				other.end();
+			}
+		});
+
 		it('end the subscription at the next event once a log stopped on a read failure', async () => {
 			const T = tableInOwnDatabase();
 			const tracked = collector();
@@ -602,6 +630,44 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 			const peerLog = T.auditStore.logByName.get(peerName);
 			assert.deepStrictEqual(heads.positions.get(peerName), transactionsOf(peerLog).at(-1).saved);
 			assert.deepStrictEqual(T.getLogHeads(), heads, 'an idle log keeps its head');
+		});
+
+		it('name a transaction that follows one whose end was lost by where it starts itself', async () => {
+			const T = tableInOwnDatabase();
+			await T.put('torn', { value: 'torn' });
+			await T.put('whole', { value: 'whole' });
+			const log = localLog(T);
+			const [torn, whole] = transactionsOf(log).slice(-2);
+			// the log as a read finds it when the first transaction's last entry does not end it
+			const tornLog = {
+				name: log.name,
+				getStats: () => log.getStats(),
+				query(options) {
+					const reader = log.query(options);
+					return {
+						get position() {
+							return reader.position;
+						},
+						next() {
+							const next = reader.next();
+							if (!next.done && next.value.timestamp === torn.key) next.value.endTxn = false;
+							return next;
+						},
+						close: () => reader.close?.(),
+					};
+				},
+			};
+			T.auditStore.knownPositions.delete('local');
+			try {
+				const head = T.auditStore.positionBefore(tornLog, whole.end);
+				assert.deepStrictEqual(
+					[head.sequence, head.offset, head.timestamp],
+					[torn.end.sequence, torn.end.offset, whole.key]
+				);
+				assert.deepStrictEqual(T.auditStore.positionAfter(log, head), whole.end);
+			} finally {
+				T.auditStore.knownPositions.delete('local');
+			}
 		});
 
 		it('name the start of a log nothing was written to', () => {
@@ -1108,6 +1174,60 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 				...T.readLogEvents({ from: { ...from, positions: new Map([[peerName, from.positions.get(peerName)]]) } }),
 			];
 			assert.deepStrictEqual(values(events), ['p2']);
+		});
+
+		it('yields nothing of a transaction whose end was lost before a transaction of another table', async () => {
+			const T = tableInOwnDatabase();
+			const Other = table({
+				table: `Other${sequence}`,
+				database: `log_positions_api_LogPositionsApi${sequence}`,
+				audit: true,
+				attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'value' }],
+			});
+			const from = T.getLogHeads();
+			await T.put('torn', { value: 'torn' });
+			await Other.put('elsewhere', { value: 'elsewhere' });
+			const getRange = T.auditStore.getRange;
+			T.auditStore.getRange = function (options) {
+				const range = getRange.call(this, options);
+				const iterate = range[Symbol.iterator].bind(range);
+				range[Symbol.iterator] = function* () {
+					const iterator = iterate();
+					for (let next = iterator.next(); !next.done; next = iterator.next()) {
+						if (next.value.recordId === 'torn') next.value.endTxn = false;
+						yield next.value;
+					}
+				};
+				return range;
+			};
+			const yielded = [];
+			try {
+				assert.throws(() => {
+					for (const event of T.readLogEvents({ from })) yielded.push(event);
+				}, ResumeHistoryUnavailableError);
+				assert.deepStrictEqual(yielded, []);
+			} finally {
+				T.auditStore.getRange = getRange;
+			}
+		});
+
+		it('reads a log on the retry after a thread failed to list the logs of the database', async () => {
+			const T = tableInOwnDatabase();
+			const from = T.getLogHeads();
+			await T.put('a', { value: 'a' });
+			const store = T.auditStore;
+			// as on a thread that was told of the log but has not listed the database's logs yet
+			store.nodeLogs = undefined;
+			const useLog = store.rootStore.useLog;
+			store.rootStore.useLog = () => {
+				throw new Error('could not open a log');
+			};
+			try {
+				assert.throws(() => [...T.readLogEvents({ from })], ResumeHistoryUnavailableError);
+			} finally {
+				store.rootStore.useLog = useLog;
+			}
+			assert.deepStrictEqual(values([...T.readLogEvents({ from })]), ['a']);
 		});
 
 		it('fails from the iterator when a log can not be read through to its bound', async () => {
