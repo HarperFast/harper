@@ -155,9 +155,25 @@ suite(
 		const logDirectories: string[] = [];
 		const noteLogDirectory = () => logDirectories.push(ctx.harper.logDir ?? join(ctx.harper.dataRootDir, 'log'));
 
+		// restart_service answers once its job is queued and then rolls the workers, so until the job completes a
+		// request can reach a worker from before it, which would satisfy a wait for the previous step's answer.
 		async function restartHttpWorkers() {
 			const restarted = await operation(ctx, { operation: 'restart_service', service: 'http_workers' });
-			assert.equal(restarted.status, 200, await restarted.text());
+			const text = await restarted.text();
+			assert.equal(restarted.status, 200, text);
+			const jobId = JSON.parse(text).job_id;
+			assert.ok(jobId, `no job id in ${text}`);
+			const deadline = Date.now() + 60_000;
+			let last = '';
+			while (Date.now() < deadline) {
+				const job = await operation(ctx, { operation: 'get_job', id: jobId });
+				last = await job.text();
+				const record = [JSON.parse(last)].flat()[0];
+				if (record?.status === 'COMPLETE') return;
+				assert.notEqual(record?.status, 'ERROR', last);
+				await new Promise((resolve) => setTimeout(resolve, 250));
+			}
+			assert.fail(`restart_service job ${jobId} did not complete: ${last}`);
 		}
 
 		/** The bearer the main thread sends, or the reason it sent none. */
