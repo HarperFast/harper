@@ -230,7 +230,7 @@ import { threadId, workerData } from 'node:worker_threads';
 import harperLogger from '../../utility/logging/harper_logger.js';
 const { forComponent, errorToString } = harperLogger;
 import { disconnectedFromNode, connectedToNode, ensureNode } from './subscriptionManager.ts';
-import { materializeOperationResponse } from './materializeOperationResponse.ts';
+import { materializeOperationResponse, withRequestId } from './materializeOperationResponse.ts';
 import { deferSubscribeUntilSessionForTest, subscribeDeferralAllowedForTest } from './subscribeDeferralForTest.ts';
 import {
 	copyStartHoldDatabaseForTest,
@@ -5737,6 +5737,16 @@ function configuredPeerIdentity(
 const isErrorStatus = (status: unknown): status is number =>
 	Number.isInteger(status) && (status as number) >= 400 && (status as number) <= 599;
 
+// Earlier versions send and read the session's `requestId` inside the body, so it is taken off here, not moved.
+function takeRequestId(frame: any): unknown {
+	if (frame === null || typeof frame !== 'object') return undefined;
+	const requestId = frame.requestId;
+	delete frame.requestId;
+	return requestId;
+}
+
+const encodeOperationResponse = (answer: unknown) => encode([OPERATION_RESPONSE, answer]);
+
 function operationErrorAnswer(requestId: unknown, error: unknown) {
 	const text = errorToString(error);
 	// the requester reads an answer without error text as a success
@@ -8846,13 +8856,14 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					case DISCONNECT:
 						close();
 						break;
-					case OPERATION_REQUEST:
+					case OPERATION_REQUEST: {
+						const requestId = takeRequestId(data);
 						try {
 							if (data?.operation === SHARDING_BOOTSTRAP_OPERATION) {
 								receiveShardingBootstrap(data, authorization)
 									.then(
-										(response) => answerOperation(data, { ...response, requestId: data.requestId }),
-										(error) => answerOperationError(data, error)
+										(response) => answerOperation(data, { ...response, requestId }),
+										(error) => answerOperationError(data, requestId, error)
 									)
 									.catch((error) => logger.warn?.('Could not answer private sharding bootstrap request', error));
 								break;
@@ -8874,30 +8885,32 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 										logger.debug?.('Requested request from finished', remoteNodeName, response);
 										// Drain streaming responses (e.g. get_analytics) into a concrete value so this
 										// single replication message can be encoded — see materializeOperationResponse.
-										response = await materializeOperationResponse(response);
-										response.requestId = data.requestId;
-										answerOperation(data, response);
+										answerOperationResult(data, requestId, await materializeOperationResponse(response));
 									} catch (error) {
 										logger.debug?.('Failed encoding operation response for', remoteNodeName, error);
-										answerOperationError(data, error);
+										answerOperationError(data, requestId, error);
 									}
 								},
 								(error) => {
 									logger.debug?.('Failed requested operation from', remoteNodeName, error);
-									answerOperationError(data, error);
+									answerOperationError(data, requestId, error);
 								}
 							);
 						} catch (error) {
-							answerOperationError(data, error);
+							answerOperationError(data, requestId, error);
 						}
 						break;
+					}
 					case OPERATION_RESPONSE: {
-						const pending = awaitingResponse.get(data.requestId);
+						const requestId = takeRequestId(data);
+						const pending = awaitingResponse.get(requestId);
 						logger.debug?.('Received completed operation request', remoteNodeName, data);
 						if (!pending) break;
-						if (data.error) pending.reject(operationAnswerError(data));
+						// Read before the entry is retired: if the answer throws here, the closing socket still rejects it.
+						const refusal = data.error ? operationAnswerError(data) : undefined;
+						awaitingResponse.delete(requestId);
+						if (refusal) pending.reject(refusal);
 						else pending.resolve(data);
-						awaitingResponse.delete(data.requestId);
 						break;
 					}
 					case TABLE_FIXED_STRUCTURE:
@@ -12871,19 +12884,23 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	}
 	// The requester stops waiting at its own deadline or when it restarts, and this node's work goes on,
 	// so an answer can be ready after its connection is gone. A send then drops it without a trace.
+	function canAnswerOperation(request): boolean {
+		if (ws.readyState === WebSocket.OPEN) return true;
+		logger.warn?.(
+			`${request?.operation ?? 'An operation'} requested by ${remoteNodeName ?? authorization?.name} finished after its connection closed; the answer was not delivered`
+		);
+		return false;
+	}
 	function answerOperation(request, answer) {
-		if (ws.readyState !== WebSocket.OPEN) {
-			logger.warn?.(
-				`${request?.operation ?? 'An operation'} requested by ${remoteNodeName ?? authorization?.name} finished after its connection closed; the answer was not delivered`
-			);
-			return;
-		}
-		ws.send(encode([OPERATION_RESPONSE, answer]));
+		if (canAnswerOperation(request)) ws.send(encodeOperationResponse(answer));
+	}
+	function answerOperationResult(request, requestId, result) {
+		if (canAnswerOperation(request)) ws.send(withRequestId(result, requestId, encodeOperationResponse));
 	}
 	// An encode or send failure in a detached promise reaction must not become an unhandled rejection.
-	function answerOperationError(request, error) {
+	function answerOperationError(request, requestId, error) {
 		try {
-			answerOperation(request, operationErrorAnswer(request?.requestId, error));
+			answerOperation(request, operationErrorAnswer(requestId, error));
 		} catch (sendError) {
 			logger.warn?.('Could not answer a failed operation request from', remoteNodeName, sendError);
 		}
