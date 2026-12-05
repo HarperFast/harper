@@ -19,15 +19,16 @@
  * of not-yet-replicated keys to surface as errors.
  */
 import { setTimeout as delay } from 'node:timers/promises';
-import { join } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { mkdtemp, cp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { startHarper, teardownHarper, getNextAvailableLoopbackAddress } from '@harperfast/integration-testing';
 import { parseOptions, runBenchmark, writeResults, printReport } from '../../../benchmarks/ycsb/harness.mts';
 
 const REPO_ROOT = join(import.meta.dirname, '..', '..');
-const HARPER_BIN =
-	process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT ?? join(REPO_ROOT, '..', 'dist', 'pro', 'bin', 'harper.js');
+const HARPER_BIN = resolve(
+	process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT || join(REPO_ROOT, '..', 'dist', 'pro', 'bin', 'harper.js')
+);
 const APP_DIR = join(REPO_ROOT, '..', 'benchmarks', 'ycsb', 'app');
 const REPLICATION_PORT = 9933;
 
@@ -176,6 +177,7 @@ async function main(): Promise<void> {
 		} catch {}
 		console.log(`Driving load round-robin across ${baseUrls.length} nodes.`);
 		const results = await runBenchmark(baseUrls, options, {
+			harperBin: relative(join(REPO_ROOT, '..'), HARPER_BIN),
 			topology: 'round-robin',
 			nodeCount,
 			replicationThreads,
