@@ -60,6 +60,28 @@ function transactionsOf(log) {
 	return transactions;
 }
 
+/** `log` as a read finds it when the last entry of the transaction with `key` does not end it. */
+function withLostEnd(log, key) {
+	return {
+		name: log.name,
+		getStats: () => log.getStats(),
+		query(options) {
+			const reader = log.query(options);
+			return {
+				get position() {
+					return reader.position;
+				},
+				next() {
+					const next = reader.next();
+					if (!next.done && next.value.timestamp === key) next.value.endTxn = false;
+					return next;
+				},
+				close: () => reader.close?.(),
+			};
+		},
+	};
+}
+
 function localLog(T) {
 	T.auditStore.loadLogs();
 	return T.auditStore.logByName.get('local');
@@ -587,6 +609,60 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 			}
 		});
 
+		it('end a subscription at a missed entry that brings the count back to one checked before it registered', async () => {
+			const T = tableInOwnDatabase();
+			const Other = table({
+				table: `Other${sequence}`,
+				database: `log_positions_api_LogPositionsApi${sequence}`,
+				audit: true,
+				attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'value' }],
+			});
+			const earlier = await T.subscribe({ omitCurrent: true, logPositions: true, listener: () => {} });
+			T.auditStore.subscriptionLogRange.failedLogs.add('a-peer');
+			await Other.put('one', { value: 1 });
+			await waitFor(() => earlier.subscriptions == null);
+			// the database's last subscription ended, so this one starts a range that has missed nothing yet
+			const later = await T.subscribe({ omitCurrent: true, logPositions: true, listener: () => {} });
+			const range = T.auditStore.subscriptionLogRange;
+			assert.strictEqual(range.failedLogs.size, 0);
+			range.failedLogs.add('a-peer');
+			try {
+				await Other.put('two', { value: 2 });
+				await waitFor(() => later.subscriptions == null);
+			} finally {
+				range.failedLogs.delete('a-peer');
+			}
+		});
+
+		it('tag a transaction that reuses the key of the one a subscription registered just after', async () => {
+			const T = tableInOwnDatabase();
+			const peer = getIdOfRemoteNode('redelivering-peer', T.auditStore);
+			const logKey = Date.now();
+			const tracked = collector();
+			let late;
+			const starter = await T.subscribe({
+				omitCurrent: true,
+				supportsTransactions: true,
+				listener: (event) => {
+					// the pass has dispatched the whole transaction and has not finished
+					if (event.type === 'end_txn' && !late)
+						late = T.subscribe({ omitCurrent: true, logPositions: true, listener: tracked });
+				},
+			});
+			try {
+				await applyFromOrigin(T, peer, logKey, 'p1');
+				await waitFor(() => late);
+				await applyFromOrigin(T, peer, logKey, 'p2');
+				await waitFor(() => tracked.values().includes('p2'));
+				const [event] = tracked.events.filter((event) => event.value?.value === 'p2');
+				assert.strictEqual(event.logName, 'redelivering-peer');
+				assert.ok(event.logPosition);
+			} finally {
+				starter.end();
+				(await late)?.end();
+			}
+		});
+
 		it('end the subscription at the next event once a log stopped on a read failure', async () => {
 			const T = tableInOwnDatabase();
 			const tracked = collector();
@@ -638,25 +714,7 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 			await T.put('whole', { value: 'whole' });
 			const log = localLog(T);
 			const [torn, whole] = transactionsOf(log).slice(-2);
-			// the log as a read finds it when the first transaction's last entry does not end it
-			const tornLog = {
-				name: log.name,
-				getStats: () => log.getStats(),
-				query(options) {
-					const reader = log.query(options);
-					return {
-						get position() {
-							return reader.position;
-						},
-						next() {
-							const next = reader.next();
-							if (!next.done && next.value.timestamp === torn.key) next.value.endTxn = false;
-							return next;
-						},
-						close: () => reader.close?.(),
-					};
-				},
-			};
+			const tornLog = withLostEnd(log, torn.key);
 			T.auditStore.knownPositions.delete('local');
 			try {
 				const head = T.auditStore.positionBefore(tornLog, whole.end);
@@ -665,6 +723,28 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 					[torn.end.sequence, torn.end.offset, whole.key]
 				);
 				assert.deepStrictEqual(T.auditStore.positionAfter(log, head), whole.end);
+			} finally {
+				T.auditStore.knownPositions.delete('local');
+			}
+		});
+
+		it('name a transaction appended after a log ended inside one by where it starts itself', async () => {
+			const T = tableInOwnDatabase();
+			await T.put('first', { value: 'first' });
+			await T.put('torn', { value: 'torn' });
+			const log = localLog(T);
+			const [first, torn] = transactionsOf(log).slice(-2);
+			const tornLog = withLostEnd(log, torn.key);
+			T.auditStore.knownPositions.delete('local');
+			try {
+				assert.strictEqual(T.auditStore.positionBefore(tornLog, torn.end).timestamp, first.key);
+				await T.put('whole', { value: 'whole' });
+				const whole = transactionsOf(log).at(-1);
+				const head = T.auditStore.positionBefore(tornLog, whole.end);
+				assert.deepStrictEqual(
+					[head.sequence, head.offset, head.timestamp],
+					[torn.end.sequence, torn.end.offset, whole.key]
+				);
 			} finally {
 				T.auditStore.knownPositions.delete('local');
 			}

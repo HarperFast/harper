@@ -1147,7 +1147,11 @@ export class RocksTransactionLogStore extends EventEmitter {
 				let openEnd: RawPosition | undefined;
 				for (;;) {
 					const { value: entry, done } = reader.next();
-					if (done) break;
+					if (done) {
+						// the log ends inside a transaction: what is appended next is named from after it
+						if (sequence === end.sequence && begun) partial = true;
+						break;
+					}
 					// a new timestamp inside an open transaction: that one lost its end, and this one starts where it stopped
 					if (open !== undefined && entry.timestamp !== open) start = openEnd!;
 					open = entry.endTxn ? undefined : entry.timestamp;
