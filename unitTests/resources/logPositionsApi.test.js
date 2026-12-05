@@ -772,8 +772,12 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 			}
 		});
 
-		for (const damaged of [undefined, null])
-			it(`fails when a record of the table has an id it can not read (${damaged})`, async () => {
+		for (const [property, damaged] of [
+			['recordId', undefined],
+			['recordId', null],
+			['type', undefined],
+		])
+			it(`fails when a record of the table has a ${property} it can not read (${damaged})`, async () => {
 				const T = tableInOwnDatabase();
 				const from = T.getLogHeads();
 				await T.put('a', { value: 'a' });
@@ -784,7 +788,7 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 					range[Symbol.iterator] = function* () {
 						const iterator = iterate();
 						for (let next = iterator.next(); !next.done; next = iterator.next())
-							yield Object.defineProperty(Object.create(next.value), 'recordId', { value: damaged });
+							yield Object.defineProperty(Object.create(next.value), property, { value: damaged });
 					};
 					return range;
 				};
