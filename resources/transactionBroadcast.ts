@@ -89,6 +89,7 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 		if (!databaseSubscriptions.activeCount) {
 			// what a pass left belongs to the range before
 			databaseSubscriptions.transactionOpen = false;
+			databaseSubscriptions.missedAtLastCheck = undefined;
 			// with rocksdb-js iterator we can and should not specify a start time so we just start at the end of the txn log
 			// and still match older version numbers that may commit in the future. But we have to start
 			// immediately so we are at the right position.
@@ -292,11 +293,9 @@ function checkPositionedFeeds(subscriptions: any) {
 	}
 	if (!(subscriptions.positioned?.size > 0)) return;
 	const missed = missedEntries(subscriptions);
-	const range = subscriptions.auditStore?.subscriptionLogRange;
 	// every feed registered at this count of this range or was checked against it, so an idle one costs a pass nothing
-	if (missed === subscriptions.missedAtLastCheck && range === subscriptions.rangeAtLastCheck) return;
+	if (missed === subscriptions.missedAtLastCheck) return;
 	subscriptions.missedAtLastCheck = missed;
-	subscriptions.rangeAtLastCheck = range;
 	for (const subscription of subscriptions.positioned) {
 		try {
 			subscription.endTransaction(undefined, undefined);
