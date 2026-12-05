@@ -2904,6 +2904,81 @@ function generateFilePath(storageInfo: StorageInfo) {
 	if (!existsSync(fileDir)) ensureDirSync(fileDir);
 	storageInfo.filePath = filePath;
 }
+const HEX_DIR_RE = /^[0-9a-f]{1,3}$/i;
+const HEX_FILE_RE = /^[0-9a-f]+$/i;
+
+function isDirectoryPath(entryPath: string): boolean {
+	try {
+		return statSync(entryPath).isDirectory();
+	} catch (error) {
+		const code = (error as { code?: string })?.code;
+		if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'ELOOP') return false;
+		throw error;
+	}
+}
+
+function findHighestBlobFileIdAtDepth(dirPath: string, depth: number, prefixId: number): number {
+	const baseId = prefixId * 0x1000;
+	let entries: string[];
+	try {
+		entries = readdirSync(dirPath);
+	} catch (error) {
+		if ((error as { code?: string })?.code === 'ENOENT') {
+			return depth === 2 ? baseId : baseId * (depth === 0 ? 0x1000000 : 0x1000);
+		}
+		throw error;
+	}
+	if (depth === 2) {
+		let highest = 0;
+		for (let name of entries) {
+			// A repair killed before its rename leaves `<id>.repair` as the only file of an id a record still references.
+			if (name.endsWith(BLOB_REPAIR_SUFFIX)) name = name.slice(0, -BLOB_REPAIR_SUFFIX.length);
+			if (!HEX_FILE_RE.test(name)) continue;
+			const n =
+				name.length > 3
+					? parseInt(name.slice(-3), 16) + parseInt(name.slice(0, -3), 16) * 0x1000000000
+					: parseInt(name, 16);
+			if (Number.isSafeInteger(baseId + n) && n > highest) {
+				highest = n;
+			}
+		}
+		return baseId + highest;
+	}
+	const candidates: { name: string; value: number }[] = [];
+	for (const name of entries) {
+		if (!HEX_DIR_RE.test(name)) continue;
+		candidates.push({ name, value: parseInt(name, 16) });
+	}
+	candidates.sort((a, b) => b.value - a.value);
+	let highest = -1;
+	const highestEntries: string[] = [];
+	for (const candidate of candidates) {
+		if (highest !== -1 && candidate.value < highest) break;
+		if (!isDirectoryPath(join(dirPath, candidate.name))) continue;
+		highest = candidate.value;
+		highestEntries.push(candidate.name);
+	}
+	if (highest === -1) {
+		return depth === 0 ? 0 : baseId * 0x1000;
+	}
+	// getFilePath zero-pads these names, so `highest.toString(16)` may not be the name on disk.
+	let bestId = 0;
+	for (const name of highestEntries) {
+		const candidate = findHighestBlobFileIdAtDepth(join(dirPath, name), depth + 1, baseId + highest);
+		if (candidate > bestId) bestId = candidate;
+	}
+	return bestId;
+}
+
+export function findHighestBlobFileId(blobStoragePaths: Iterable<string>): number {
+	let highestId = 0;
+	for (const rootPath of blobStoragePaths) {
+		const id = findHighestBlobFileIdAtDepth(rootPath, 0, 0);
+		if (id > highestId) highestId = id;
+	}
+	return highestId;
+}
+
 const idIncrementers = new Map<RootDatabase, BigInt64Array>();
 /**
  * Audit metadata at or above every blob file id this database's records reference. The counter seeds from
@@ -2947,33 +3022,10 @@ function getNextFileId(): number {
 	let idIncrementer = idIncrementers.get(currentStore);
 	if (!idIncrementer) {
 		// get the last id by checking the highest id in all the blob storage paths
-		let highestId = 0;
-		const blobStoragePaths = getRootBlobPathsForDB(currentStore);
-		for (let path of blobStoragePaths) {
-			let id = 0;
-			// we need to get the highest id in the directory structure, so we need to iterate through all the directories to find the highest byte sequence
-			for (let i = 0; i < 3; i++) {
-				id = id * 0x1000;
-				let highest = 0;
-				if (existsSync(path)) {
-					for (const entry of readdirSync(path)) {
-						let n = parseInt(entry, 16);
-						if (i === 2 && entry.length > 3) {
-							// the last iteration is filenames, and if they are longer than 3 characters then the last 3 characters of the id, and the preceding characters are the highest value
-							n = parseInt(entry.slice(-3), 16);
-							n += parseInt(entry.slice(0, -3), 16) * 0x1000000000;
-						}
-						if (n > highest) {
-							highest = n;
-						}
-					}
-				}
-				id += highest;
-				path = join(path, highest.toString(16));
-			}
-			highestId = Math.max(highestId, id);
-		}
-		highestId = Math.max(highestId, readBlobFileIdFloor((currentStore as any).auditStore));
+		const highestId = Math.max(
+			findHighestBlobFileId(getRootBlobPathsForDB(currentStore)),
+			readBlobFileIdFloor((currentStore as any).auditStore)
+		);
 		idIncrementer = new BigInt64Array([BigInt(highestId) + 1n]);
 		// now get the selected incrementer buffer, this is the shared buffer was first registered and that all threads will use
 		idIncrementer = new BigInt64Array(currentStore.getUserSharedBuffer('blob-file-id', idIncrementer.buffer));
