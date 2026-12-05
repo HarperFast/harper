@@ -998,6 +998,10 @@ const UNREADABLE_LOG_REFUSAL =
 	'Part of the transaction log after this resume position could not be read; resubscribe to resynchronize';
 /** The record actions the broadcast delivers to a table's subscribers (`notifyFromTransactionData`). */
 const LIVE_ACTIONS = new Set(['put', 'patch', 'delete', 'message', 'invalidate']);
+/** The most events of one transaction a positioned subscription holds for the transaction to end. */
+const MAX_HELD_TRANSACTION_EVENTS = 10_000;
+const TRANSACTION_TOO_LARGE_REFUSAL =
+	'A transaction has more events than can be held until it ends; read the current state again';
 const POSITION_GAP_REFUSAL =
 	'Part of the transaction log could not be read since this subscription started; read on from its last position';
 const ID_ALLOCATION_KEY = Symbol.for('id_allocation');
@@ -11030,6 +11034,9 @@ export function makeTable(options): TableResourceClass {
 				});
 			if (request.logPositions) {
 				assertLogPositionsReadable();
+				// positions bound to no generation could never be read from
+				if (getDatabaseGeneration(auditStore)?.id === undefined)
+					throw new ServerError('The database generation is not known, so log positions can not be issued', 503);
 				if (
 					request.startTime !== undefined ||
 					request.previousCount != null ||
@@ -11956,6 +11963,7 @@ export function makeTable(options): TableResourceClass {
 		 */
 		static getLogHeads(): LogVector {
 			assertLogPositionsReadable();
+			if (auditStore.rootStore.status !== 'open') throw new ServerError(`Database ${databaseName} is not open`, 503);
 			if (holdsReadSnapshotOf(contextStorage.getStore(), primaryStore.path))
 				throw new ClientError(
 					`getLogHeads() must be called before this context reads database ${databaseName}: its read snapshot can be older than the heads`,
@@ -11979,6 +11987,7 @@ export function makeTable(options): TableResourceClass {
 			onlyChildren?: boolean;
 		}): Iterable<LogEvent> & { through: LogVector } {
 			assertLogPositionsReadable();
+			if (auditStore.rootStore.status !== 'open') throw new ServerError(`Database ${databaseName} is not open`, 503);
 			const { plans, through } = planLogRead(auditStore, request?.from, request?.through);
 			const thisId = request.id ?? null;
 			const inScope = replayScope(thisId, request.isCollection ?? thisId == null, request.onlyChildren);
@@ -12037,6 +12046,8 @@ export function makeTable(options): TableResourceClass {
 						for (const auditRecord of range) {
 							const event = logEventFor(auditRecord, range);
 							if (event) {
+								if (pending.length >= MAX_HELD_TRANSACTION_EVENTS)
+									throw new ResumeHistoryUnavailableError(TRANSACTION_TOO_LARGE_REFUSAL);
 								event.logName = logName;
 								pending.push(event);
 							}
@@ -13871,9 +13882,11 @@ export function makeTable(options): TableResourceClass {
 				if (state.pendingRealTimeQueue) return void (state.reloadPending = true);
 				return scheduleReloadResnapshot(state);
 			}
-			const event = this.sharesLiveEvents
-				? sharedLiveEvent(state, id, auditRecord, txnLogKey, beginTxn)
-				: liveEventFor(state, id, auditRecord, txnLogKey, beginTxn);
+			// a positioned subscription's events depend on where it joined, which no other subscription shares
+			const event =
+				this.sharesLiveEvents && !state.logPositions
+					? sharedLiveEvent(state, id, auditRecord, txnLogKey, beginTxn)
+					: liveEventFor(state, id, auditRecord, txnLogKey, beginTxn);
 			if (!event) return;
 			// its position names the whole transaction, so it is usable only once every entry of it was read
 			if (event.logPosition) return void holdEvent(this, state, event, auditRecord);
@@ -13915,6 +13928,9 @@ export function makeTable(options): TableResourceClass {
 			held.set(event.logName, (transaction = { key: auditRecord.txnLogKey, events: [] }));
 			holdUntilTransactionEnds(subscription);
 		}
+		// a transaction is handed over whole or not at all, and one too large to hold is not
+		if (transaction.events.length >= MAX_HELD_TRANSACTION_EVENTS)
+			throw new ResumeHistoryUnavailableError(TRANSACTION_TOO_LARGE_REFUSAL);
 		transaction.events.push([event, auditRecord.nodeId, auditRecord.size]);
 	}
 	/** Hands over a held transaction once its log's last entry of it was dispatched with nothing missed before it. */
@@ -13929,11 +13945,13 @@ export function makeTable(options): TableResourceClass {
 			if (!isSubscriptionActive(subscription)) return void held?.clear();
 			if (missedSinceRegistered(subscription)) throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
 			const transaction = log === undefined ? undefined : held?.get(log);
-			if (!transaction || transaction.key !== key) return;
+			if (!transaction) return;
+			// one log's transactions end in order, so another one ending here means the held one never did
+			if (transaction.key !== key) throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
 			held!.delete(log!);
 			// every filter runs before any event goes out, so the one that ends the transaction is known, and a filter
-			// that throws stops the whole transaction
-			const allowsEvent = state.pendingRealTimeQueue ? null : state.allowsEvent;
+			// that throws stops the whole transaction; a queue that drains later filters the same way again
+			const allowsEvent = state.allowsEvent;
 			const deliverable = allowsEvent ? transaction.events.filter(([event]) => allowsEvent(event)) : transaction.events;
 			const last = deliverable.length - 1;
 			for (let index = 0; index <= last; index++) {
