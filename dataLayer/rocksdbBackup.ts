@@ -24,6 +24,7 @@ import {
 	type BlobCaptureDisposition,
 	classifyBlobFileForCapture,
 	createCaptureMarker,
+	databasePaths,
 	getBlobPathsForDatabaseName,
 	isSystemicIoError,
 } from '../resources/blob.ts';
@@ -426,6 +427,16 @@ export async function assertBackupStillPresent(
 }
 
 /**
+ * The blob roots an open database writes through: a record's `storageIndex` is a position in the
+ * list its handle resolved, which can differ from current configuration until a restart. An
+ * engine-only manifest's `blob_root_count` must count that list, or a restore onto fewer paths
+ * passes admission. Configuration answers for a handle that has not resolved its roots yet.
+ */
+function liveBlobRoots(rootStore: RocksDatabase, databaseName: string): string[] {
+	return databasePaths.get(rootStore as never) ?? getBlobPathsForDatabaseName(databaseName);
+}
+
+/**
  * Publish a backup's completion manifest after the engine backup and (when included) blob snapshot
  * are durable. On failure, best-effort roll back the just-created engine backup, its partial blob
  * snapshot, and any manifest so an incomplete backup never lingers as usable.
@@ -434,11 +445,11 @@ async function finalizeBackup(
 	backupDir: string,
 	backupId: number,
 	databaseName: string,
+	blobRoots: string[],
 	blobs: boolean,
 	preRestoreFor?: string
 ): Promise<void> {
 	try {
-		const blobRoots = getBlobPathsForDatabaseName(databaseName);
 		// Before the snapshot so gigabytes are not copied for a backup already gone, and after it
 		// because that copy is the longest stretch an outside writer could remove it in.
 		await assertBackupStillPresent(backupDir, backupId, databaseName);
@@ -521,7 +532,7 @@ export async function createBackup(request: any) {
 			} catch (error) {
 				throw mapLockedError(error, databaseName);
 			}
-			await finalizeBackup(backupDir, id, databaseName, !excludeBlobs);
+			await finalizeBackup(backupDir, id, databaseName, liveBlobRoots(rootStore, databaseName), !excludeBlobs);
 			return id;
 		},
 		true
@@ -1113,7 +1124,7 @@ async function streamBackupArchive(
 	excludeBlobs: boolean,
 	out: PassThrough
 ): Promise<void> {
-	const blobRoots = getBlobPathsForDatabaseName(databaseName);
+	const blobRoots = liveBlobRoots(rootStore, databaseName);
 	const plain = new PassThrough(); // the combined, uncompressed tar
 	const nativeTar = new PassThrough(); // native (plain) tar, before its trailer is stripped
 	// consumer side: gzip the combined archive (or pass it through) into the response stream
@@ -1456,7 +1467,14 @@ async function backupDatabaseDirectory(
 				} catch (error) {
 					throw mapLockedError(error, databaseName);
 				}
-				await finalizeBackup(backupDir, id, databaseName, blobs, preRestoreFor);
+				await finalizeBackup(
+					backupDir,
+					id,
+					databaseName,
+					getBlobPathsForDatabaseName(databaseName),
+					blobs,
+					preRestoreFor
+				);
 				return id;
 			},
 			true
