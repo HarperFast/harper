@@ -72,14 +72,36 @@ describe('resolveNodeForAuth', () => {
 		expect(resolveNodeForAuth(store, 'ipnode4')).to.deep.equal({ name: 'ipnode4' });
 	});
 
-	it('reconstructs { name } when the row is present but decodes to null', () => {
+	it('refuses a remove_node tombstone: a clean-null point read whose key is still range-visible (harper#4859)', () => {
 		const store = fakeStore({ data: { ipnode4: null }, present: new Set(['ipnode4']) });
-		expect(resolveNodeForAuth(store, 'ipnode4')).to.deep.equal({ name: 'ipnode4' });
+		expect([...store.getKeys({ start: 'ipnode4', limit: 1 })]).to.deep.equal(['ipnode4']);
+		expect(resolveNodeForAuth(store, 'ipnode4')).to.equal(undefined);
+	});
+
+	it('refuses a tombstone even when the point lookup (doesExist) still claims presence', () => {
+		const store = fakeStore({
+			data: { ipnode4: null },
+			present: new Set(['ipnode4']),
+			rangeKeys: new Set(['ipnode4']),
+		});
+		expect(store.doesExist('ipnode4')).to.equal(true);
+		expect(resolveNodeForAuth(store, 'ipnode4')).to.equal(undefined);
+	});
+
+	it('a static route still authorizes a peer whose row is a tombstone (config is operator authorization)', () => {
+		const store = fakeStore({ data: { ipnode4: null }, present: new Set(['ipnode4']) });
+		const route = { name: 'ipnode4', url: 'wss://ipnode4:9933' };
+		expect(resolveNodeForAuth(store, 'ipnode4', route)).to.equal(route);
 	});
 
 	it('reconstructs { name } when get() throws (missing shared structure) but the row exists', () => {
 		const store = fakeStore({ present: new Set(['ipnode4']), throwOnGet: new Set(['ipnode4']) });
 		expect(resolveNodeForAuth(store, 'ipnode4')).to.deep.equal({ name: 'ipnode4' });
+	});
+
+	it('does not reconstruct from a throwing point read when the key is not range-visible', () => {
+		const store = fakeStore({ present: new Set(), throwOnGet: new Set(['ipnode4']) });
+		expect(resolveNodeForAuth(store, 'ipnode4')).to.equal(undefined);
 	});
 
 	it('reconstructs { name } when range-visible even though the point lookup (doesExist) is falsy', () => {
@@ -171,6 +193,7 @@ describe('resolveNodeForAuth against a real lmdb shared-structure store (harper-
 	let lmdbDir;
 	let undecodableStore; // structures table absent -> get() throws (the late-flipped-node condition)
 	let emptyStore; // genuinely empty store -> unknown hostname must stay unknown
+	let tombstoneStore;
 
 	before(async () => {
 		const { open } = await import('lmdb');
@@ -205,11 +228,17 @@ describe('resolveNodeForAuth against a real lmdb shared-structure store (harper-
 		undecodableStore = open({ path: path.join(lmdbDir, 'hdb_nodes'), encoding: 'msgpack' });
 
 		emptyStore = open({ path: path.join(lmdbDir, 'empty'), encoding: 'msgpack' });
+
+		// Phase 3 — remove_node's shape: a delete writes the row as a null value and keeps its key.
+		tombstoneStore = open({ path: path.join(lmdbDir, 'tombstone'), encoding: 'msgpack' });
+		await tombstoneStore.put('ipnode4', { name: 'ipnode4', url: 'wss://ipnode4:9933', replicates: true });
+		await tombstoneStore.put('ipnode4', null);
 	});
 
 	after(async () => {
 		await undecodableStore?.close();
 		await emptyStore?.close();
+		await tombstoneStore?.close();
 		if (lmdbDir) fs.rmSync(lmdbDir, { recursive: true, force: true });
 	});
 
@@ -238,5 +267,70 @@ describe('resolveNodeForAuth against a real lmdb shared-structure store (harper-
 		const resolved = resolveNodeForAuth(emptyStore, 'stranger');
 		expect(resolved).to.equal(undefined);
 		expect(isValidNodeRecord(resolved)).to.equal(false);
+	});
+
+	it('a remove_node tombstone is range-visible yet resolves to undefined (removed peer refused, harper#4859)', () => {
+		expect([...tombstoneStore.getKeys({ start: 'ipnode4', limit: 1 })]).to.deep.equal(['ipnode4']);
+		expect(tombstoneStore.get('ipnode4')).to.equal(null);
+		const resolved = resolveNodeForAuth(tombstoneStore, 'ipnode4');
+		expect(resolved).to.equal(undefined);
+		expect(isValidNodeRecord(resolved)).to.equal(false);
+	});
+});
+
+describe('resolveNodeForAuth through the production encoder (decode failure is null unless strict)', () => {
+	let decodeStrictly;
+	let probeNodeRow;
+	let reader;
+	let bytes;
+
+	before(async () => {
+		const { RecordEncoder, decodeStrictly: strictly } = await import('#src/resources/RecordEncoder');
+		({ probeNodeRow } = await import('#src/pro/replication/knownNodes'));
+		decodeStrictly = strictly;
+		// The writer persists structures the reader never receives: a replica that got the row but not
+		// the structure update (harper#1163).
+		let structures;
+		const writer = new RecordEncoder({
+			structures: [],
+			randomAccessStructure: true,
+			getStructures: () => structures,
+			saveStructures: (saved) => {
+				structures = saved;
+				return true;
+			},
+		});
+		const row = { name: 'ipnode4', url: 'wss://ipnode4:9933', subscriptions: [], replicates: true };
+		writer.encode(row);
+		bytes = Buffer.from(writer.encode(row));
+		reader = new RecordEncoder({
+			structures: [],
+			randomAccessStructure: true,
+			getStructures: () => undefined,
+			saveStructures: () => false,
+		});
+	});
+
+	function encoderStore() {
+		return {
+			getSync: (key) => (key === 'ipnode4' ? reader.decode(bytes) : undefined),
+			getKeys({ start, limit } = {}) {
+				const keys = ['ipnode4'].filter((key) => start == null || key >= start);
+				return limit == null ? keys : keys.slice(0, limit);
+			},
+		};
+	}
+
+	it('the encoder reads the missing-structure row as null, the shape of a tombstone, unless strict', () => {
+		expect(reader.decode(bytes)).to.equal(null);
+		expect(() => decodeStrictly(() => reader.decode(bytes))).to.throw();
+	});
+
+	it('probeNodeRow reads strictly, so the row is a decode failure rather than a deletion', () => {
+		expect(probeNodeRow(encoderStore(), 'ipnode4').outcome).to.equal('decode-failure');
+	});
+
+	it('the gate still rebuilds { name } for the range-visible row (the peer is authorized, not 1008)', () => {
+		expect(resolveNodeForAuth(encoderStore(), 'ipnode4')).to.deep.equal({ name: 'ipnode4' });
 	});
 });
