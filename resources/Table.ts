@@ -129,8 +129,10 @@ import {
 	dispatchingPositionBefore,
 	dispatchingPlaceBefore,
 	dispatchingLog,
+	holdUntilTransactionEnds,
 	inJoinedTransaction,
 	logStopped,
+	releaseHold,
 	missedSinceRegistered,
 	isDispatching,
 	logPositions,
@@ -994,6 +996,8 @@ export const RESENDS_RELOAD_IN_BAND = Symbol('resendsReloadInBand');
 const RESEND_FAILURE = 'The current records could not be sent again after a bulk reload; resubscribe to resynchronize';
 const UNREADABLE_LOG_REFUSAL =
 	'Part of the transaction log after this resume position could not be read; resubscribe to resynchronize';
+/** The record actions the broadcast delivers to a table's subscribers (`notifyFromTransactionData`). */
+const LIVE_ACTIONS = new Set(['put', 'patch', 'delete', 'message', 'invalidate']);
 const POSITION_GAP_REFUSAL =
 	'Part of the transaction log could not be read since this subscription started; read on from its last position';
 const ID_ALLOCATION_KEY = Symbol.for('id_allocation');
@@ -2275,6 +2279,8 @@ type SubscriberState = {
 	keepsCursors: boolean;
 	/** Its live events carry `logName` and the position of their own transaction, `logPosition` (`logPositions`). */
 	logPositions: boolean;
+	/** By log name, the events of a transaction it holds until that transaction's last entry was dispatched. */
+	heldTransactions?: Map<string, { key: number; events: any[][] }>;
 	/**
 	 * Set during the startTime audit-log replay. The cursor iterates the audit log forward with
 	 * snapshot:false, which catches any commits that land during yield points; dropping in the
@@ -10956,6 +10962,9 @@ export function makeTable(options): TableResourceClass {
 			subscription.state = state;
 			state.keepsCursors = subscription.keepsCursors === true;
 			state.logPositions = state.keepsCursors && request.logPositions === true;
+			if (state.logPositions)
+				subscription.endTransaction = (log: string | undefined, key: number | undefined) =>
+					endHeldTransaction(subscription, state, log, key);
 			if (request.logPositions && (!state.logPositions || logStopped(subscription))) {
 				subscription.end();
 				throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
@@ -11780,16 +11789,23 @@ export function makeTable(options): TableResourceClass {
 				// an entry that failed to decode names no table, so it can not be ruled out
 				if (auditRecord.recordId === undefined && auditRecord.type === undefined)
 					throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
-				if (auditRecord.tableId !== tableId || auditRecord.type === 'evict') return;
-				if (isLockControlType(auditRecord.type)) return;
+				if (auditRecord.tableId !== tableId) return;
 				// rows a reload copied have no history a read could deliver
 				if (auditRecord.type === 'reload') throw new ResumeHistoryUnavailableError(RELOAD_REFUSAL);
+				// what live delivery passes over (`relocate`, `evict`, lock control) a read passes over too
+				if (!LIVE_ACTIONS.has(auditRecord.type)) return;
 				const id = auditRecord.recordId;
 				// a record whose id failed to decode, or decoded to null, can not be ruled out of the scope either
-				if (id == null && auditRecord.type !== 'message')
+				if (id === undefined || (id === null && auditRecord.type !== 'message'))
 					throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
 				if (!inScope(id)) return;
-				const event: any = eventFromAudit(state, id, auditRecord, auditRecord.txnLogKey, undefined, true);
+				let event: any;
+				try {
+					event = eventFromAudit(state, id, auditRecord, auditRecord.txnLogKey, undefined, true);
+				} catch (error) {
+					logger.debug?.('Could not read a change from a transaction log', error);
+					throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
+				}
 				if (!event) return;
 				const place = range.lastPlaceBefore();
 				if (!place) throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
@@ -11802,6 +11818,7 @@ export function makeTable(options): TableResourceClass {
 					let range: any;
 					try {
 						try {
+							if (auditStore.rootStore.status !== 'open') throw new Error('The database is closed');
 							until = log.query({ startPosition: bound } as any);
 							range = auditStore.getRange({
 								startPositions: new Map([[logName, start]]),
@@ -13651,22 +13668,62 @@ export function makeTable(options): TableResourceClass {
 				? sharedLiveEvent(state, id, auditRecord, txnLogKey, beginTxn)
 				: liveEventFor(state, id, auditRecord, txnLogKey, beginTxn);
 			if (!event) return;
-			// Queued events are filtered when the queue drains through send() below; events sent
-			// directly (queue already drained) are filtered here. Each event is filtered once.
-			if (state.pendingRealTimeQueue) {
-				event[QUEUED_ORIGIN] = auditRecord.nodeId ?? 0;
-				state.pendingRealTimeQueue.push(event);
-			} else {
-				if (state.allowsEvent && !state.allowsEvent(event)) return;
-				if (databaseName !== 'system') {
-					recordAction(auditRecord.size ?? 1, 'db-message', tableName, null);
-				}
-				this.send(event);
-			}
+			// its position names the whole transaction, so it is usable only once every entry of it was read
+			if (event.logPosition) return void holdEvent(this, state, event, auditRecord);
+			deliverLiveEvent(this, state, event, auditRecord.nodeId, auditRecord.size);
 		} catch (error) {
 			logger.error?.(error);
 			// a certificate cannot pass an event it failed to deliver
 			if (state.reportingProgress) this.close(error);
+		}
+	}
+	function deliverLiveEvent(subscription: any, state: SubscriberState, event: any, nodeId: number, size: number) {
+		// Queued events are filtered when the queue drains through send() below; events sent
+		// directly (queue already drained) are filtered here. Each event is filtered once.
+		if (state.pendingRealTimeQueue) {
+			event[QUEUED_ORIGIN] = nodeId ?? 0;
+			state.pendingRealTimeQueue.push(event);
+		} else {
+			if (state.allowsEvent && !state.allowsEvent(event)) return;
+			if (databaseName !== 'system') {
+				recordAction(size ?? 1, 'db-message', tableName, null);
+			}
+			subscription.send(event);
+		}
+	}
+	function holdEvent(subscription: any, state: SubscriberState, event: any, auditRecord: any) {
+		const held = (state.heldTransactions ??= new Map());
+		let transaction = held.get(event.logName);
+		// one log's transactions end in order, so another one here means the last never ended
+		if (transaction && transaction.key !== auditRecord.txnLogKey)
+			throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
+		if (!transaction) {
+			held.set(event.logName, (transaction = { key: auditRecord.txnLogKey, events: [] }));
+			holdUntilTransactionEnds(subscription);
+		}
+		transaction.events.push([event, auditRecord.nodeId, auditRecord.size]);
+	}
+	/** Hands over a held transaction once its log's last entry of it was dispatched with nothing missed before it. */
+	function endHeldTransaction(
+		subscription: any,
+		state: SubscriberState,
+		log: string | undefined,
+		key: number | undefined
+	) {
+		const held = state.heldTransactions;
+		try {
+			if (missedSinceRegistered(subscription)) throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
+			const transaction = log === undefined ? undefined : held?.get(log);
+			if (!transaction || transaction.key !== key) return;
+			held!.delete(log!);
+			for (const [event, nodeId, size] of transaction.events)
+				deliverLiveEvent(subscription, state, event, nodeId, size);
+		} catch (error) {
+			held?.clear();
+			logger.error?.(error);
+			subscription.close(error);
+		} finally {
+			if (!held?.size) releaseHold(subscription);
 		}
 	}
 	/**
@@ -13995,6 +14052,8 @@ export function makeTable(options): TableResourceClass {
 	/** Whether a replayed entry's id is in the subscription's scope, as live routing decides it. */
 	function replayScope(thisId: Id, isCollection: boolean, onlyChildren: boolean | undefined): (id: Id) => boolean {
 		const subscribedKey = keyArrayToString(thisId);
+		if (!isCollection) return (id: Id): boolean => keyArrayToString(id) === subscribedKey;
+		if (subscribedKey == null && !onlyChildren) return () => true;
 		return (id: Id): boolean => {
 			let key = keyArrayToString(id);
 			let ancestorLevel = 0;
