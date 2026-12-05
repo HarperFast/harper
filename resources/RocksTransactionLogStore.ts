@@ -356,9 +356,15 @@ export class RocksTransactionLogStore extends EventEmitter {
 			return this.nodeLogs;
 		}
 		this.nodeLogs = [];
-		for (const logName of this.rootStore.listLogs()) {
-			const log = this.rootStore.useLog(logName);
-			this.addLogToMaps(logName, log);
+		try {
+			for (const logName of this.rootStore.listLogs()) {
+				const log = this.rootStore.useLog(logName);
+				this.addLogToMaps(logName, log);
+			}
+		} catch (error) {
+			// a partial list would read as every log there is
+			this.nodeLogs = undefined;
+			throw error;
 		}
 		this.rootStore.on('new-transaction-log', (logName) => {
 			if (this.logByName.has(logName)) return; // already added
@@ -1136,11 +1142,17 @@ export class RocksTransactionLogStore extends EventEmitter {
 				let start = place ?? from;
 				// entries of a transaction not yet ended were read before `end`
 				let begun = false;
+				// the open transaction's timestamp, and where its last entry read ended
+				let open: number | undefined;
+				let openEnd: RawPosition | undefined;
 				for (;;) {
 					const { value: entry, done } = reader.next();
 					if (done) break;
+					// a new timestamp inside an open transaction: that one lost its end, and this one starts where it stopped
+					if (open !== undefined && entry.timestamp !== open) start = openEnd!;
+					open = entry.endTxn ? undefined : entry.timestamp;
 					if (!entry.endTxn) {
-						const at = reader.position;
+						const at = (openEnd = reader.position);
 						// the read of the file before runs into the file `end` is in, at or past `end`
 						if (sequence !== end.sequence && at.sequence !== sequence) break;
 						if (at.sequence < end.sequence || (at.sequence === end.sequence && at.offset <= end.offset)) begun = true;

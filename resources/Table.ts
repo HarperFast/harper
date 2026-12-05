@@ -11851,19 +11851,19 @@ export function makeTable(options): TableResourceClass {
 						let pending: any[] = [];
 						for (const auditRecord of range) {
 							const event = logEventFor(auditRecord, range);
+							// a transaction whose end was lost would run into the next one, whichever table that one is for
+							if (pending.length > 0 && pending[0].logPosition[2] !== auditRecord.txnLogKey)
+								throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
 							if (event) {
 								if (pending.length >= MAX_HELD_TRANSACTION_EVENTS)
 									throw new ResumeHistoryUnavailableError(TRANSACTION_TOO_LARGE_REFUSAL);
-								// a transaction whose end was lost would run into the next one
-								if (pending.length > 0 && pending[0].logPosition[2] !== event.logPosition[2])
-									throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
 								event.logName = logName;
 								pending.push(event);
 							}
-							if (!auditRecord.endTxn) continue;
+							if (!auditRecord.endTxn || pending.length === 0) continue;
 							const whole = pending;
 							pending = [];
-							if (whole.length > 0) whole[whole.length - 1].endsTransaction = true;
+							whole[whole.length - 1].endsTransaction = true;
 							for (const ready of whole) {
 								yield ready;
 								// the caller can come back after the database closed, and the range has read ahead on its handle
@@ -11882,8 +11882,11 @@ export function makeTable(options): TableResourceClass {
 							throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
 						throw error;
 					} finally {
-						range?.close();
-						until?.close();
+						try {
+							range?.close();
+						} finally {
+							until?.close();
+						}
 					}
 				}
 			}

@@ -173,13 +173,14 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 			databaseSubscriptions.cursorConsumers = (databaseSubscriptions.cursorConsumers || 0) + 1;
 			subscription.keepsCursors = true;
 			subscription.missedAtRegistration = missedEntries(databaseSubscriptions);
-			if (databaseSubscriptions.dispatching || databaseSubscriptions.passYielded)
+			if (databaseSubscriptions.dispatching || databaseSubscriptions.passYielded) {
 				// this database's own range: `dispatchedLog` is cleared across a yield and names a nested pass's log
 				subscription.joinedTransaction = {
 					key: databaseSubscriptions.lastTxnTime,
 					log: databaseSubscriptions.passRange?.lastLogName?.(),
 				};
-			(databaseSubscriptions.joined ??= new Set()).add(subscription);
+				(databaseSubscriptions.joined ??= new Set()).add(subscription);
+			}
 		}
 	} else if (committedThrough !== undefined) subscription.localResumeStart = committedThrough;
 	return subscription;
@@ -253,16 +254,16 @@ export function missedSinceRegistered(subscription: any): boolean {
 	return missedEntries(subscription.subscriptions?.tables?.envs) !== subscription.missedAtRegistration;
 }
 
-/**
- * Holds `subscription`'s events of a transaction until the broadcast dispatches that transaction's last entry from its
- * log: it then calls `subscription.endTransaction(log, key)`, and `endTransaction()` at the end of a pass.
- */
-/** Checked at the end of every drained pass of its database: `subscription.endTransaction()` (`missedSinceRegistered`). */
+/** Ends `subscription` (`subscription.endTransaction()`) at the end of a drained pass of its database that missed an entry. */
 export function watchForGaps(subscription: any) {
 	const databaseSubscriptions = subscription.subscriptions?.tables?.envs;
 	if (databaseSubscriptions) (databaseSubscriptions.positioned ??= new Set()).add(subscription);
 }
 
+/**
+ * Holds `subscription`'s events of a transaction until the broadcast dispatches that transaction's last entry from its
+ * log: it then calls `subscription.endTransaction(log, key)`.
+ */
 export function holdUntilTransactionEnds(subscription: any) {
 	const databaseSubscriptions = subscription.subscriptions?.tables?.envs;
 	if (!databaseSubscriptions) return;
@@ -278,15 +279,17 @@ export function releaseHold(subscription: any) {
 
 /** A drained pass ends between transactions: a missed entry ends a positioned feed even with nothing after it. */
 function checkPositionedFeeds(subscriptions: any) {
-	subscriptions.joined?.clear();
+	if (subscriptions.joined?.size > 0) {
+		// a transaction joined part way through has ended
+		for (const subscription of subscriptions.joined) subscription.joinedTransaction = undefined;
+		subscriptions.joined.clear();
+	}
 	if (!(subscriptions.positioned?.size > 0)) return;
+	const missed = missedEntries(subscriptions);
+	// every feed registered at this count or was checked against it, so an idle one costs a pass nothing
+	if (missed === subscriptions.missedAtLastCheck) return;
+	subscriptions.missedAtLastCheck = missed;
 	for (const subscription of subscriptions.positioned) {
-		if (!subscription.subscriptions) {
-			subscriptions.positioned.delete(subscription);
-			continue;
-		}
-		// a transaction it joined part way through has ended
-		subscription.joinedTransaction = undefined;
 		try {
 			subscription.endTransaction(undefined, undefined);
 		} catch (error) {
