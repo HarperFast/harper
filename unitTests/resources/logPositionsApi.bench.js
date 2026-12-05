@@ -6,7 +6,7 @@
  * LOG_POSITIONS_BENCH_SUBSCRIBERS: untracked table-wide subscribers in the delivery measurement (default 200).
  * LOG_POSITIONS_BENCH_WRITES: transactions in it (default 2000) and in the log the reads measure (default 100000,
  * _LOG). LOG_POSITIONS_BENCH_ROUNDS: rounds per measurement (default 5).
- * On a build without `readLogEvents` (an earlier head) only the delivery measurement runs.
+ * On a build without `readLogEvents` (an earlier head) only the untracked and tracked delivery measurements run.
  */
 const { setupTestDBPath } = require('../testUtils.js');
 const { table } = require('#src/resources/databases');
@@ -88,6 +88,60 @@ describe('Transaction-log positions benchmark (harper#4516)', function () {
 		}
 		console.log(
 			`tracked delivery: ${median(results).toFixed(1)} ns CPU per delivered event (median of ${ROUNDS}; rounds ${results.map((value) => value.toFixed(1)).join(', ')})`
+		);
+	});
+
+	it('positioned (logPositions) delivery of two-record transactions', async function () {
+		const results = [];
+		for (let round = 0; round < ROUNDS; round++) {
+			const T = freshTable();
+			if (typeof T.readLogEvents !== 'function') return this.skip();
+			let delivered = 0;
+			const subscriptions = [];
+			for (let index = 0; index < SUBSCRIBERS; index++)
+				subscriptions.push(await T.subscribe({ omitCurrent: true, logPositions: true, listener: () => delivered++ }));
+			const startCpu = cpuMicros();
+			for (let index = 0; index < WRITES; index += 2)
+				await transaction(async (txn) => {
+					T.put(`r${index}`, { value: index }, txn);
+					T.put(`r${index + 1}`, { value: index + 1 }, txn);
+				});
+			await waitFor(() => delivered === SUBSCRIBERS * WRITES, 120_000, 1);
+			const cpu = cpuMicros() - startCpu;
+			for (const subscription of subscriptions) subscription.end();
+			results.push((cpu * 1000) / (SUBSCRIBERS * WRITES));
+		}
+		console.log(
+			`positioned delivery: ${median(results).toFixed(1)} ns CPU per delivered event (median of ${ROUNDS}; rounds ${results.map((value) => value.toFixed(1)).join(', ')})`
+		);
+	});
+
+	it('untracked delivery beside idle positioned subscribers of another table', async function () {
+		const results = [];
+		for (let round = 0; round < ROUNDS; round++) {
+			const T = freshTable();
+			if (typeof T.readLogEvents !== 'function') return this.skip();
+			const Idle = table({
+				table: `Idle${sequence}`,
+				database: `log_positions_bench_LogPositionsBench${sequence}`,
+				audit: true,
+				attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'value' }],
+			});
+			let delivered = 0;
+			const subscriptions = [];
+			for (let index = 0; index < SUBSCRIBERS; index++) {
+				subscriptions.push(await T.subscribe({ omitCurrent: true, listener: () => delivered++ }));
+				subscriptions.push(await Idle.subscribe({ omitCurrent: true, logPositions: true, listener: () => {} }));
+			}
+			const startCpu = cpuMicros();
+			for (let index = 0; index < WRITES; index++) await T.put(`r${index}`, { value: index });
+			await waitFor(() => delivered === SUBSCRIBERS * WRITES, 120_000, 1);
+			const cpu = cpuMicros() - startCpu;
+			for (const subscription of subscriptions) subscription.end();
+			results.push((cpu * 1000) / (SUBSCRIBERS * WRITES));
+		}
+		console.log(
+			`untracked delivery beside ${SUBSCRIBERS} idle positioned subscribers: ${median(results).toFixed(1)} ns CPU per delivered event (median of ${ROUNDS}; rounds ${results.map((value) => value.toFixed(1)).join(', ')})`
 		);
 	});
 
