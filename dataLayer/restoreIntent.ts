@@ -715,8 +715,8 @@ async function adoptOrTakePreRestoreBackup(lock: RestoreLock, receipt: RestoreRe
 }
 
 /**
- * A source with more blob roots than this start configures is refused the way a moved database path
- * is: terminally, since another boot under the same configuration would refuse it again.
+ * A source this start's blob paths cannot address, or whose recorded count is malformed, is refused
+ * the way a moved database path is: terminally, since another boot would refuse it again.
  */
 async function refusedForBlobRoots(lock: RestoreLock, receipt: RestoreReceipt, check: () => unknown): Promise<boolean> {
 	try {
@@ -727,7 +727,7 @@ async function refusedForBlobRoots(lock: RestoreLock, receipt: RestoreReceipt, c
 		await failAttempt(
 			lock,
 			receipt,
-			`${error.message} This attempt replaced nothing; finish it with restore_backup resume=true once storage.blobPaths matches, or withdraw it with restore_backup cancel=true`,
+			`${error.message} This attempt replaced nothing; once that is fixed, finish it with restore_backup resume=true, or withdraw it with restore_backup cancel=true`,
 			true
 		);
 		return true;
