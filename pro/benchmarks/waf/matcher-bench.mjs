@@ -101,7 +101,7 @@ function makeRequest(overrides = {}, headerOverrides = {}) {
 
 let sink = 0; // defeats dead-code elimination
 
-// clears the per-request query parse as the middleware does, so each call parses the query again
+// the middleware clears the per-request query parse after each request
 function evaluateRequest(matcher, request) {
 	const result = matcher.evaluate(request);
 	request.parsedQuery = undefined;

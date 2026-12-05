@@ -464,8 +464,9 @@ export function parseCidr(cidr: string): ParsedCidr | null {
 	if (v6 === null) return null;
 	if (bits === -1) bits = 128;
 	if (bits > 128) return null;
-	// a shorter prefix spans more than the mapped range, so it stays an IPv6 rule
-	const mapped = mappedIpv4(v6);
+	// a shorter prefix spans more than the mapped range, so it stays an IPv6 rule; parseIpv6 drops a zone,
+	// which names no IPv4 client
+	const mapped = address.indexOf('%') === -1 ? mappedIpv4(v6) : -1;
 	if (mapped !== -1 && bits >= 96) return ipv4Interval(mapped, bits - 96);
 	const mask = bits === 0 ? 0n : (IPV6_ALL_ONES << BigInt(128 - bits)) & IPV6_ALL_ONES;
 	return { kind: 'v6', value: v6 & mask, mask, bits };
@@ -524,9 +525,8 @@ function makeHeaderResidual(headers: WafNamedValueMatch[], errors: string[]): Re
 }
 
 export interface QueryViews {
-	/** Each name and value decoded once: what an application reads. */
 	once: Map<string, string | string[]>;
-	/** Each name and value decoded twice, or null when that changes nothing. */
+	/** null when a second pass changes nothing */
 	twice: Map<string, string | string[]> | null;
 }
 
@@ -602,13 +602,20 @@ function allQueryChecksHold(params: Map<string, string | string[]>, checks: { na
 	return true;
 }
 
-function makeQueryResidual(query: WafNamedValueMatch[], errors: string[]): ResidualCheck | undefined {
+function compileQueryChecks(
+	query: WafNamedValueMatch[],
+	errors: string[]
+): { name: string; check: HeaderCheck }[] | undefined {
 	const checks: { name: string; check: HeaderCheck }[] = [];
 	for (const entry of query) {
 		const compiled = compileQueryCheck(entry, errors);
 		if (!compiled) return undefined;
 		checks.push(compiled);
 	}
+	return checks;
+}
+
+function makeQueryResidual(checks: { name: string; check: HeaderCheck }[]): ResidualCheck {
 	return (request) => {
 		if (request.query === undefined || request.query.length === 0) return false;
 		const views = parseRequestQuery(request as WafRequestInfo & { query: string });
@@ -653,10 +660,6 @@ export interface CompileOptions {
 }
 
 const DEFERRED_ACTIONS = new Set<string>(['challenge', 'serve', 'drop']);
-
-function isKnownPhase(phase: unknown): boolean {
-	return phase === 'request' || phase === 'requestBody';
-}
 
 /** One stored row whose values validateRule cannot even format (a BigInt) must not stop every rule compiling. */
 function ruleProblems(rule: WafRule): string[] {
@@ -729,7 +732,7 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 	// all index building, since nothing is ever evaluated.
 	if (mode === 'off') {
 		for (const rule of rules) {
-			if (!rule || rule.enabled === false || !isKnownPhase(rule.phase)) continue;
+			if (!rule || rule.enabled === false) continue;
 			const problems = ruleProblems(rule);
 			if (problems.length > 0) {
 				invalidRules.set(String(rule.id), problems);
@@ -767,7 +770,6 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 
 	for (const rule of rules) {
 		if (!rule || rule.enabled === false) continue;
-		if (!isKnownPhase(rule.phase)) continue;
 		const problems = ruleProblems(rule);
 		if (problems.length > 0) {
 			invalidRules.set(String(rule.id), problems);
@@ -874,18 +876,15 @@ export function compileRules(rules: WafRule[], options: CompileOptions = {}): Wa
 		}
 
 		if (!anchored && match.query != null && match.query.length > 0) {
-			const compiled = compileQueryCheck(match.query[0], errors);
-			if (compiled) {
-				staged.query = compiled;
-				if (match.query.length > 1) {
-					const residual = makeQueryResidual(match.query, errors);
-					if (residual) residuals.push(residual);
-				}
+			const checks = compileQueryChecks(match.query, errors);
+			if (checks) {
+				staged.query = checks[0];
+				if (checks.length > 1) residuals.push(makeQueryResidual(checks));
 				anchored = true;
 			}
 		} else if (anchored && match.query != null && match.query.length > 0) {
-			const residual = makeQueryResidual(match.query, errors);
-			if (residual) residuals.push(residual);
+			const checks = compileQueryChecks(match.query, errors);
+			if (checks) residuals.push(makeQueryResidual(checks));
 		}
 
 		if (!anchored && match.method != null && match.method.length > 0) {

@@ -98,6 +98,8 @@ describe('WAF path and query decode to the same depth', () => {
 		assert.strictEqual(canonicalizePath('/' + '%41'.repeat(5000)), '/' + 'A'.repeat(5000));
 		assert.strictEqual(decodePercent('%41'.repeat(3) + '%ZZ'), 'AAA%ZZ');
 		assert.strictEqual(decodePercent('50%-off'), '50%-off');
+		assert.strictEqual(decodePercent('%2541%ZZ'), 'A%ZZ');
+		assert.strictEqual(decodePercent('%ZZ%2541'), '%ZZA');
 		assert.strictEqual(decodePercent('%c0%af'), '\ufffd\ufffd');
 	});
 
@@ -205,6 +207,11 @@ describe('WAF IPv4-mapped IPv6 addresses', () => {
 		assert.deepStrictEqual(matchedIds(matcher, { ip: '198.51.101.0' }), []);
 	});
 
+	it('does not fold a mapped rule address that carries a zone', () => {
+		const zoned = compileRules([{ ...BASE, id: 'zoned', match: { ip: '::ffff:c000:201%/96' } }]);
+		assert.deepStrictEqual(matchedIds(zoned, { ip: '203.0.113.9' }), []);
+	});
+
 	it('keeps an IPv6 prefix shorter than /96 an IPv6-only rule', () => {
 		const wide = compileRules([
 			{ ...BASE, id: 'mapped-80', match: { ip: '::ffff:0:0/80' } },
@@ -292,6 +299,15 @@ describe('WAF rules the engine compiles out', () => {
 		]);
 		assert.strictEqual(matcher.ruleCount, 1);
 		assert.ok(matcher.invalidRules.has('unreadable'));
+	});
+
+	it('reports a stored row with an unknown phase as invalid', () => {
+		const matcher = compileRules([
+			{ ...RULE, id: 'bogus', phase: 'bogus' },
+			{ ...RULE, id: 'fine' },
+		]);
+		assert.strictEqual(matcher.ruleCount, 1);
+		assert.ok(matcher.invalidRules.has('bogus'));
 	});
 
 	it('defers a requestBody-phase rule and reports it', () => {
