@@ -84,6 +84,8 @@ export function planLogRead(
 	assertVector(from, 'from');
 	if (through !== undefined) assertVector(through, 'through');
 	const here = positionSource(auditStore);
+	if (here.generation === undefined)
+		throw new ServerError('The database generation is not known, so log positions can not be read', 503);
 	auditStore.loadLogs();
 	const reasons = new Map<string, LogPositionUnusableReason>();
 	const plans: LogReadPlan[] = [];

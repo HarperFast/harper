@@ -151,7 +151,10 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 			await T.put('seed', { value: 'seed' });
 			const tracked = collector();
 			let late;
-			// the first subscriber that asks for positions registers while the pass is inside a two-record transaction
+			// a positioned subscriber already present, whose events are its own
+			const first = collector();
+			const positioned = await T.subscribe({ omitCurrent: true, logPositions: true, listener: first });
+			// registers the late one while the pass is inside a two-record transaction
 			const starter = await T.subscribe({
 				omitCurrent: true,
 				listener: (event) => {
@@ -168,11 +171,21 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 			const [, bc, d] = transactionsOf(localLog(T));
 			const positions = Object.fromEntries(tracked.events.map((event) => [event.value.value, event.logPosition]));
 			// it got only the rest of the transaction it joined, which is not whole here
-			assert.ok('c' in positions && !('b' in positions));
+			assert.ok('c' in positions && !('b' in positions), 'it got the rest of the transaction only');
 			assert.strictEqual(positions.c, undefined);
 			assert.deepStrictEqual(positions.d, d.saved);
-			assert.ok(bc);
+			assert.deepStrictEqual(
+				first.events
+					.filter((event) => event.value.value !== 'seed')
+					.map((event) => [event.value.value, event.logPosition]),
+				[
+					['b', bc.saved],
+					['c', bc.saved],
+					['d', d.saved],
+				]
+			);
 			starter.end();
+			positioned.end();
 			late.then((subscription) => subscription.end());
 		});
 
@@ -298,7 +311,11 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 				store.knownPositions.clear();
 				store.transactionBefore(log, fileStart);
 				let queries = 0;
-				const counted = { name: log.name, query: (options) => (queries++, log.query(options)) };
+				const counted = {
+					name: log.name,
+					getStats: () => log.getStats(),
+					query: (options) => (queries++, log.query(options)),
+				};
 				store.transactionBefore(counted, fileStart);
 				assert.strictEqual(queries, 0);
 			} finally {
@@ -309,10 +326,10 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 
 		it('name a log none of whose transactions is retained by the start of the file its next one goes to', async () => {
 			const scratch = mkdtempSync(join(tmpdir(), 'harper-log-positions-purged-'));
-			const rootStore = new RocksDatabase(scratch, { transactionLogMaxSize: 128 }).open();
+			let rootStore = new RocksDatabase(scratch, { transactionLogMaxSize: 128 }).open();
 			try {
-				const store = openAuditStore(rootStore);
-				const log = rootStore.useLog('idle');
+				let store = openAuditStore(rootStore);
+				let log = rootStore.useLog('idle');
 				store.loadLogs();
 				const vector = (positions) => ({ ...positionSource(store), positions: new Map(Object.entries(positions)) });
 				assert.deepStrictEqual(store.committedHead(log), LOG_START, 'never written');
@@ -327,6 +344,13 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 				assert.strictEqual(head.timestamp, 0);
 				assert.ok(head.sequence > 1);
 				const frontier = [head.sequence, 0, 0];
+				// the log's sequence survives a restart, so a purged log is still told apart from a new one
+				rootStore.close();
+				rootStore = new RocksDatabase(scratch, { transactionLogMaxSize: 128 }).open();
+				store = openAuditStore(rootStore);
+				log = rootStore.useLog('idle');
+				store.loadLogs();
+				assert.deepStrictEqual(store.committedHead(log), head);
 				assert.deepStrictEqual(planLogRead(store, vector({ idle: frontier }), vector({ idle: frontier })).plans, []);
 				// the zero position the log had before it was written is not usable: what it held is gone
 				assert.throws(
@@ -442,6 +466,20 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 			assert.strictEqual(subscription.holdingIn, undefined);
 			assert.ok(!envs.holding?.has(subscription));
 			ender.end();
+		});
+
+		it('end the subscription at a transaction too large to hold whole, and refuse to read one', async function () {
+			this.timeout(120_000);
+			const T = tableInOwnDatabase();
+			const from = T.getLogHeads();
+			const tracked = collector();
+			const subscription = await T.subscribe({ omitCurrent: true, logPositions: true, listener: tracked });
+			await transaction(async (txn) => {
+				for (let index = 0; index <= 10_000; index++) T.put(`r${index}`, { value: index }, txn);
+			});
+			await waitFor(() => subscription.subscriptions == null, 60_000);
+			assert.deepStrictEqual(tracked.values(), []);
+			assert.throws(() => [...T.readLogEvents({ from })], ResumeHistoryUnavailableError);
 		});
 
 		it('hand over a transaction only once its last entry was read, and none of one with an entry missed', async () => {
