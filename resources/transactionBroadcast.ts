@@ -304,6 +304,16 @@ function endTransaction(databaseSubscriptions: any, key: number | undefined) {
 	}
 }
 
+/** A joined transaction ends at its log's last entry of it, so a later one of that log reusing its key is tagged. */
+function endJoinedTransactions(subscriptions: any, key: number) {
+	const log = subscriptions.passRange?.lastLogName?.();
+	if (log === undefined) return;
+	for (const subscription of subscriptions.positioned) {
+		const joined = subscription.joinedTransaction;
+		if (joined?.key === key && joined.log === log) subscription.joinedTransaction = undefined;
+	}
+}
+
 /** Whether the entry being dispatched is of the transaction `subscription` registered part way through. */
 export function inJoinedTransaction(subscription: any, key: number): boolean {
 	const joined = subscription.joinedTransaction;
@@ -907,6 +917,7 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 			}
 			// a log's transaction is whole at its own last entry, whichever table that entry is for
 			if (auditRecord.endTxn && subscriptions.holding?.size > 0) endTransaction(subscriptions, timestamp);
+			if (auditRecord.endTxn && subscriptions.positioned?.size > 0) endJoinedTransactions(subscriptions, timestamp);
 			if ((allowYield || registrationDrain) && ++processed >= NOTIFY_BATCH_SIZE) {
 				// Yield the event loop. Save in-progress txn state so the next batch can resume.
 				// Reusable iterables (rocksdb) can be passed back in directly; LMDB-style iterables
@@ -962,6 +973,8 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 	} finally {
 		subscriptions.dispatching = false;
 		subscriptions.logPositions = undefined;
+		// a same-thread pass's range is the commit's own records
+		if (!yielded) subscriptions.passRange = undefined;
 		dispatchedLog = outerLog;
 		dispatchedBefore = outerBefore;
 		dispatchedRange = outerRange;
