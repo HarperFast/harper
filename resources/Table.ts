@@ -6140,7 +6140,6 @@ export function makeTable(options): TableResourceClass {
 						residencyId: residencyPolicy ? undefined : options?.residencyId,
 						residencySlot,
 					};
-					write.blobsAuditReferenced = !isCopyApply && Boolean(audit);
 					if (priorStagedOp) priorStagedOp.superseded = true;
 					if (write.trackRecordVersion) write.recordVersionApplied = true;
 					// TODO: recordDeletion?
@@ -8774,9 +8773,6 @@ export function makeTable(options): TableResourceClass {
 						// transaction (an audit-only commit stored no record, so it stages nothing and the
 						// earlier staged record, if any, remains the basis)
 						if (storeRecord) {
-							// blobs this write saved are referenced by its audit entry (if it wrote one), which
-							// then owns their lifetime
-							write.blobsAuditReferenced = Boolean(isCopyApply ? false : audit);
 							// an id-based omission stores no row, so the stored or earlier staged one stays the basis
 							if (recordToStore !== undefined) {
 								const staged: Partial<Entry> = { value: recordToStore };
