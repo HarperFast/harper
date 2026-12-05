@@ -1110,7 +1110,12 @@ export class RocksTransactionLogStore extends EventEmitter {
 		log: TransactionLog,
 		end: RawPosition
 	): { position: LogPosition; end: RawPosition; partial: boolean } | undefined {
-		const known = this.knownPositions.get(log.name);
+		let known = this.knownPositions.get(log.name);
+		// a transaction found before can have been purged since
+		if (known?.position.sequence && this.filePurged(log, known.position.sequence)) {
+			this.knownPositions.delete(log.name);
+			known = undefined;
+		}
 		const sameFile = known?.end.sequence === end.sequence && known.end.offset <= end.offset;
 		if (sameFile && known!.end.offset === end.offset)
 			return { position: known!.position, end: known!.next, partial: false };
