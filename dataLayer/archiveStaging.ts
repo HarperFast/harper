@@ -774,6 +774,19 @@ function assertRenamable(part: StagedPart, action: PartAction): void {
 }
 
 /**
+ * An engine-only archive was admitted against the blob paths of its upload; a restart restore is
+ * applied under those of a later start, so it is held to its recorded count again.
+ */
+export function assertStagedRootCount(record: StagedRecord, blobRoots: string[]): void {
+	if (isEngineOnly(record) && record.manifest && record.manifest.blob_root_count > blobRoots.length) {
+		throw new ClientError(
+			`The archive was made from a database with ${record.manifest.blob_root_count} blob root(s), but this instance now has ${blobRoots.length} blob path(s) (storage.blobPaths changed); configure matching storage.blobPaths, then resume the restore if it is still pending, or restore the archive again`,
+			409
+		);
+	}
+}
+
+/**
  * Before anything is destroyed: the record is proven, every destination is where current configuration
  * puts it and is not LMDB, and every part is either already installed or still staged and renamable.
  */
@@ -790,13 +803,7 @@ export function verifyStagedSwap(record: StagedRecord, databaseDir: string, blob
 			409
 		);
 	}
-	// admitted against the blob paths of the upload; a restart restore is applied under those of a later start
-	if (isEngineOnly(record) && record.manifest && record.manifest.blob_root_count > blobRoots.length) {
-		throw new ClientError(
-			`The archive was made from a database with ${record.manifest.blob_root_count} blob root(s), but this instance now has ${blobRoots.length} blob path(s) (storage.blobPaths changed); configure matching storage.blobPaths, then resume the restore if it is still pending, or restore the archive again`,
-			409
-		);
-	}
+	assertStagedRootCount(record, blobRoots);
 	assertDestinationsApart([databaseDir, ...blobRoots]);
 	assertRocksDestination(record.database, databaseDir);
 	for (const part of record.parts) assertRenamable(part, partAction(part));

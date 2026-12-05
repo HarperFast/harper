@@ -814,8 +814,10 @@ export async function runRestartAttempt(found: RestoreReceipt): Promise<boolean>
 		const blobRoots = getBlobPathsForDatabaseName(receipt.database);
 		let source: Pick<ApplyOptions, 'manifest' | 'waived'>;
 		if (isStagedReceipt(receipt)) {
-			const { readStagedRecord } = await import('./archiveStaging.ts');
-			source = { waived: readStagedRecord(receipt.staging_dir!, receipt.database).waived ?? [] };
+			const { assertStagedRootCount, readStagedRecord } = await import('./archiveStaging.ts');
+			const staged = readStagedRecord(receipt.staging_dir!, receipt.database);
+			assertStagedRootCount(staged, blobRoots);
+			source = { waived: staged.waived ?? [] };
 			if (source.waived.length > 0) {
 				logger.warn(
 					`Restoring database '${receipt.database}' from ${describeRestoreSource(receipt)} with accept_incompatible_backup; waived: ${source.waived.join('; ')}`
