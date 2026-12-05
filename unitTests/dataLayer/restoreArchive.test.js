@@ -1016,7 +1016,6 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			const rootStore = Items.primaryStore.rootStore;
 			const resolved = databasePaths.get(rootStore);
 			let archive;
-			// the source as a database whose handle writes through two blob roots: the manifest counts those
 			databasePaths.set(rootStore, [join(fixture.dir, 'blob-path-0'), join(fixture.dir, 'blob-path-1')]);
 			try {
 				archive = await archiveOf(Items, fixture.name, { excludeBlobs: true });
