@@ -523,7 +523,9 @@ type Event @table {
 
 ### `@expiresAt`
 
-Marks a field as the record's absolute expiration time (Unix epoch milliseconds). Once the timestamp is in the past, the record is treated as expired: it is hidden from reads and physically removed by the eviction sweep. Useful for session, token, or per-record cache-entry tables where each record carries its own expiry.
+<VersionBadge type="changed" version="v5.5.0" /> Deprecated. Give each record its expiry with `context.expiresAt` on the write (see the [source `get` context](../resources/resource-api.md#source-get--controlling-timestamp-and-expiration), or the `expiresAt` of an insert or upsert operation), or give the table an [`expiration`](#table). Harper logs a warning when a schema declares `@expiresAt`.
+
+Marks a field as the record's absolute expiration time (Unix epoch milliseconds). Each write copies the field into the record's expiry, which is what Harper reads: once that time has passed, the record is hidden from reads, subscriptions and, on a table without a source, from search, and the next cleanup scan removes it. Useful for session, token, or per-record cache-entry tables where each record carries its own expiry.
 
 ```graphql
 type Session @table {
@@ -533,11 +535,16 @@ type Session @table {
 }
 ```
 
-The `@expiresAt` field is authoritative over the table-level [`expiration`](#table) default, in both directions — a per-record value may extend a record's expiration past (since 5.2), or expire it before, the table default. When a record omits the field, the table default (if any) applies.
+The `@expiresAt` field is authoritative over the table-level [`expiration`](#table) default, in both directions — a per-record value may extend a record's expiration past (since 5.2), or expire it before, the table default. When a record omits the field, the table default (if any) applies. An expiry on the write itself (`context.expiresAt`) wins over the field. `-1` there leaves the record's expiry empty: the record never expires if its field is empty too, and otherwise takes the field's at the next cleanup scan (below).
 
 - The field must be an absolute timestamp (Unix epoch milliseconds), not a duration. Negative values are ignored and fall back to the table default.
 - A full-record `put` that omits the field **clears** it (the record then follows the table default, or never expires if there is none). A `patch` of other fields preserves it — so a session-renewal write must re-include `expiresAt`.
 - On caching tables (with a [source](../resources/resource-api.md#sourcedfromresource-options)), set the per-record TTL via `context.expiresAt` in the source `get()` rather than an `@expiresAt` field.
+- Search on a table without a source does not return a record past its expiry; SQL `UPDATE` and `DELETE` still match it. A table without `@expiresAt` returns an expired record from search until the cleanup scan removes it.
+- The cleanup scan runs every [`scanInterval`](#table) seconds when one is set, every quarter of `expiration` plus `eviction` when the table has those, and otherwise once a day, so a record can stay on disk that long after it expires.
+- <VersionBadge type="changed" version="v5.5.0" /> The field is indexed only when it is also declared [`@indexed`](#indexed). Before 5.5 `@expiresAt` indexed it implicitly; add `@indexed` to keep filtering or sorting on it through an index.
+- A record whose expiry is empty but whose field holds a timestamp gets that timestamp as its expiry at the table's next cleanup scan, or is removed then if it has passed. Until that scan it does not expire. Records written before 5.2 are such records, since earlier builds kept the expiry only in the field, and so is a record written with `expiresAt: -1` that has a field value. Adding `@expiresAt` to an existing table applies it to the records already stored the same way. To keep a record from expiring, leave the field empty.
+- To move off the directive, keep it until each node has run the table's cleanup scan on 5.5 or later (a short `scanInterval` makes that sooner), so the records written before 5.2 get their expiry, then remove it and set `context.expiresAt` on each write. Records already written keep their expiry and the table keeps its cleanup scan; search then returns expired records until the scan removes them.
 
 ### `@hidden` (Field Directive)
 
