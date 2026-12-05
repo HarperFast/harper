@@ -364,15 +364,12 @@ function compileOp(node: any, cc: CompileContext): Evaluator {
 				ref(node.left);
 				body = () => negate;
 				skipNullCheck = true;
+			} else if (node.right.every(isConstant) && !node.allsome) {
+				return compileConstantIn(node, cc, negate);
 			} else {
 				const items = node.right.map(ref);
 				const left = ref(node.left);
-				if (node.right.every(isConstant)) {
-					const set = new Set(items.map((i: number) => refs[i](undefined as any)));
-					body = (y) => negate !== set.has(getValueOf(y[left]));
-				} else {
-					body = (y) => negate !== new Set(items.map((i: number) => y[i])).has(getValueOf(y[left]));
-				}
+				body = (y) => negate !== new Set(items.map((i: number) => y[i])).has(getValueOf(y[left]));
 			}
 		} else {
 			const right = ref(node.right);
@@ -434,6 +431,26 @@ function compileOp(node: any, cc: CompileContext): Evaluator {
 		} finally {
 			spare = y;
 		}
+	};
+}
+
+/**
+ * `x [NOT] IN (<literals>)`: the list's set, and whether it holds a NULL or NaN, are known before any row, so only
+ * `x` is evaluated per row. A NULL in the list makes every row UNKNOWN, as the per-row null check of every operand did.
+ */
+function compileConstantIn(node: any, cc: CompileContext, negate: boolean): Evaluator {
+	const constants = node.right.map((item: any) => compileExpression(item, cc)(undefined as any));
+	const left = compileExpression(node.left, cc);
+	if (constants.some(isNullish)) {
+		return (env) => {
+			left(env);
+			return undefined;
+		};
+	}
+	const set = new Set(constants);
+	return (env) => {
+		const value = left(env);
+		return isNullish(value) ? undefined : negate !== set.has(getValueOf(value));
 	};
 }
 

@@ -12,6 +12,6 @@ A few statements AlaSQL ran now fail:
 - A request whose second statement is not a `SELECT`, `INSERT`, `REPLACE`, `UPDATE` or `DELETE`, such as `SELECT 1; DROP TABLE dev.dog`, returns a 400 error. Harper ran the first statement and ignored the rest. A request whose only statement is of another kind is now a 400 parse error as well.
 - SQL that AlaSQL could read only by silently dropping words while recovering from a syntax error returns a 400 error. For example, AlaSQL ran `SELECT MIN(DISTINCT right, show.id) FROM dev.dog` as `SELECT MIN(DISTINCT show.id) FROM dev.dog`.
 - A GROUP BY that expands to more than 4,096 grouping sets, such as a `CUBE` of more than 12 expressions, returns a 400 error.
-- The `__ala__()` and `OBJECT_ID()` functions are removed, and a call to a name that every JavaScript object inherits, such as `toString(name)`, no longer runs that inherited method. Either fails as an unknown function.
+- The `__ala__()` and `OBJECT_ID()` functions are removed, and a call to either returns a 400 error that names it. A call to a name that every JavaScript object inherits, such as `toString(name)`, no longer runs that inherited method and fails as an unknown function.
 
 GROUP BY, DISTINCT and joins now treat a value that names a JavaScript object property, such as `constructor` or `toString`, like any other value. AlaSQL returned wrong results for those values or failed the query.
