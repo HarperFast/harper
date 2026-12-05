@@ -1123,11 +1123,12 @@ export class RocksTransactionLogStore extends EventEmitter {
 	 */
 	transactionBefore(
 		log: TransactionLog,
-		end: RawPosition
+		end: RawPosition,
+		stats?: any
 	): { position: LogPosition; end: RawPosition; partial: boolean } | undefined {
 		let known = this.knownPositions.get(log.name);
 		// a transaction found before can have been purged since
-		if (known?.position.sequence && this.filePurged(log, known.position.sequence)) {
+		if (known?.position.sequence && this.filePurged(log, known.position.sequence, stats ?? log.getStats())) {
 			this.knownPositions.delete(log.name);
 			known = undefined;
 		}
@@ -1218,25 +1219,21 @@ export class RocksTransactionLogStore extends EventEmitter {
 	 * after this call sees (rocksdb-js advances the committed position only once the commit is visible).
 	 */
 	committedHead(log: TransactionLog): LogPosition | undefined {
-		const { lastCommittedPosition: head, fileCount, currentSequenceNumber } = log.getStats();
+		const stats = log.getStats();
+		const { lastCommittedPosition: head, fileCount, currentSequenceNumber } = stats;
 		// retention removes every file of an idle log, and the next transaction goes to a new one
 		if (!head || fileCount === 0) return currentSequenceNumber > 1 ? fileFrontier(currentSequenceNumber) : LOG_START;
-		const position = this.positionBefore(log, head);
-		// retention can remove the head's own file while it is looked for
-		if (position === undefined && this.filePurged(log, head.sequence)) {
-			const now = log.getStats();
-			return fileFrontier(now.fileCount === 0 ? now.currentSequenceNumber : now.oldestSequenceNumber);
-		}
-		// nothing retained before the head, but transactions were (a known one can have been purged since it was
-		// found): what follows is named from the file it is in
+		const position = this.transactionBefore(log, head, stats)?.position;
+		// retention as it stands after the lookup, which a purge can have overtaken
+		const now = log.getStats();
 		if (
-			(position === LOG_START && this.filePurged(log, 1)) ||
-			(position?.sequence && this.filePurged(log, position.sequence))
-		) {
-			// as retention left it after the lookup, which a purge can have overtaken
-			const now = log.getStats();
+			// the head's own file removed while it was looked for
+			(position === undefined && this.filePurged(log, head.sequence, now)) ||
+			// nothing retained before the head, but transactions were: what follows is named from the file it is in
+			(position === LOG_START && this.filePurged(log, 1, now)) ||
+			(position?.sequence && this.filePurged(log, position.sequence, now))
+		)
 			return fileFrontier(now.fileCount === 0 ? now.currentSequenceNumber : now.oldestSequenceNumber);
-		}
 		return position;
 	}
 
