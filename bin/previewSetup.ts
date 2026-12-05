@@ -7,12 +7,13 @@ import { cliOperations, transportContext } from './cliOperations.ts';
 import {
 	assertGithubVariableSettable,
 	checkPreviewWorkflowFile,
+	deployActionUse,
 	rawStringArg,
 	readCheckoutWorkflow,
 	resolveGithubRepository,
 	resolveSetupTarget,
-	LOOPBACK_HOST,
 	passesTargetToDeployAction,
+	PINNED_DEPLOY_ACTION,
 	setupGithubVariable,
 	VariableNamesAnotherCluster,
 } from './deploySetupGithubActions.ts';
@@ -50,7 +51,7 @@ export interface StarterWorkflowOptions {
  * read inside an action, so keeping a PR's code away from that identity rests on this version never checking out the
  * PR's head: check that again before moving the pin.
  */
-const DEPLOY_ACTION = 'HarperFast/deploy-action@a4a8af4e47add946657310b546f9e483d44b5cc5 # v1.0.1';
+const DEPLOY_ACTION = `${PINNED_DEPLOY_ACTION} # v1.0.1`;
 
 /**
  * The smallest workflow the preview policies match. It runs from the default branch and
@@ -190,18 +191,15 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 				})));
 	}
 	// The starter passes HARPER_PREVIEW_TARGET to deploy-action, whose target rules are narrower than the CLI's.
-	const passesToDeployAction =
+	const deployAction = deployActionUse(
 		writeWorkflow ||
-		(checkout?.content !== undefined && passesTargetToDeployAction(checkout.content, PREVIEW_TARGET_VARIABLE));
-	const target = new URL(audience);
-	if (passesToDeployAction && target.protocol === 'http:' && !LOOPBACK_HOST.test(target.hostname)) {
-		throw usageError(
-			`${writeWorkflow ? `The starter ${workflow}` : workflow} runs HarperFast/deploy-action, which refuses an http:// ` +
-				`target other than a loopback address, so it could never reach ${audience}. Set up previews against the ` +
-				`cluster's https:// URL, or ${writeWorkflow ? 'write your own workflow' : `change ${workflow}`}. Nothing was changed.`
-		);
-	}
-	const deployAction = passesToDeployAction ? `${workflow} passes it to HarperFast/deploy-action` : undefined;
+			(checkout?.content !== undefined && passesTargetToDeployAction(checkout.content, PREVIEW_TARGET_VARIABLE)),
+		audience,
+		workflow,
+		PREVIEW_TARGET_VARIABLE,
+		notes,
+		writeWorkflow
+	);
 	if ((!checkout || (checkout.content === undefined && !writeWorkflow)) && args.allow_unverified !== true) {
 		throw usageError(
 			`Setup could not check ${workflow} ${checkout ? 'because it is not in this checkout' : `from a checkout of ${repository.fullName}`}, ` +

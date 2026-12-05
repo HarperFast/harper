@@ -52,7 +52,7 @@ const POLICY_ID_PATTERN = /^[A-Za-z0-9_.-]{1,128}$/;
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const CHILD_PROCESS_TIMEOUT_MS = 15_000;
 /** The hosts HarperFast/deploy-action lets an http:// target name (`src/inputs.ts`). */
-export const LOOPBACK_HOST = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])$/;
+const LOOPBACK_HOST = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])$/;
 const TARGET_VARIABLE = 'HARPER_CLI_TARGET';
 
 function cliError(message: string): Error {
@@ -100,6 +100,21 @@ function asList(value: unknown): unknown[] {
 }
 
 const isExpression = (value: unknown) => typeof value === 'string' && value.includes('${{');
+/** A mapping the file cannot read: an expression, or one with a key that is (it can supply or shadow any name). */
+const opaqueMapping = (mapping: unknown) =>
+	isExpression(mapping) || (!!mapping && typeof mapping === 'object' && Object.keys(mapping).some(isExpression));
+
+/** GitHub's parser refuses a mapping with two keys that differ only in case, so there is at most one. */
+function keyNamed(mapping: unknown, name: string): string | undefined {
+	if (!mapping || typeof mapping !== 'object' || Array.isArray(mapping)) return undefined;
+	const wanted = name.toLowerCase();
+	return Object.keys(mapping).find((key) => key.toLowerCase() === wanted);
+}
+
+function actionInput(step: any, name: string): unknown {
+	const key = keyNamed(step?.with, name);
+	return key === undefined ? undefined : step.with[key];
+}
 
 const environmentName = (job: any) => (typeof job?.environment === 'object' ? job.environment?.name : job?.environment);
 
@@ -196,15 +211,21 @@ export function workflowTriggerEvents(content: string): string[] | undefined {
 	return names.length > 0 ? names : undefined;
 }
 
-const HEAD_REPOSITORY = String.raw`github\.event\.pull_request\.head\.repo`;
-const BASE_REPOSITORY = String.raw`(?:github\.repository|github\.event\.pull_request\.base\.repo\.full_name)`;
+/** For a pattern compiled with `i`: GitHub reads context and property names ignoring case. */
+function contextPath(context: string, ...properties: string[]): string {
+	return context + properties.map((property) => String.raw`\s*(?:\.\s*${property}|\[\s*'${property}'\s*\])`).join('');
+}
+
+const HEAD_FULL_NAME = contextPath('github', 'event', 'pull_request', 'head', 'repo', 'full_name');
+const BASE_REPOSITORY = `(?:${contextPath('github', 'repository')}|${contextPath('github', 'event', 'pull_request', 'base', 'repo', 'full_name')})`;
 /**
  * A whole `&&` term that admits only same-repository pull requests. Not `head.repo.fork`: it describes the head
  * repository alone, so it is false for a PR from the root of the base's own fork network, and a deleted fork's null
  * head passes `!fork`.
  */
 const SAME_REPOSITORY_TERM = new RegExp(
-	`^(?:${HEAD_REPOSITORY}\\.full_name\\s*==\\s*${BASE_REPOSITORY}|${BASE_REPOSITORY}\\s*==\\s*${HEAD_REPOSITORY}\\.full_name)$`
+	`^(?:${HEAD_FULL_NAME}\\s*==\\s*${BASE_REPOSITORY}|${BASE_REPOSITORY}\\s*==\\s*${HEAD_FULL_NAME})$`,
+	'i'
 );
 
 function withoutEnclosingParentheses(term: string): string {
@@ -212,11 +233,14 @@ function withoutEnclosingParentheses(term: string): string {
 	for (;;) {
 		if (!text.startsWith('(') || !text.endsWith(')')) return text;
 		let depth = 0;
+		let quoted = false;
 		const inner = text.slice(1, -1);
 		for (const character of inner) {
-			depth += character === '(' ? 1 : character === ')' ? -1 : 0;
+			if (character === "'") quoted = !quoted;
+			else if (!quoted) depth += character === '(' ? 1 : character === ')' ? -1 : 0;
 			if (depth < 0) return text;
 		}
+		if (depth !== 0 || quoted) return text;
 		text = inner.trim();
 	}
 }
@@ -293,7 +317,7 @@ function checkPullRequestCheckout(name: string, job: any, workflow: any, problem
 		const earlierScripts = scripts.slice(0, index).join('\n');
 		if (typeof step?.uses === 'string' && /^actions\/checkout@/i.test(step.uses.trim())) {
 			for (const field of ['ref', 'repository']) {
-				const value = step.with?.[field];
+				const value = actionInput(step, field);
 				if (value === undefined) continue;
 				if (namesPullRequestHead(String(value), scopes, earlierScripts)) {
 					problems.push(
@@ -365,14 +389,17 @@ function checkSameRepositoryCondition(
 	);
 }
 
-const ACTION_IS_CLOSED = /^(?:github\.event\.action\s*==\s*'closed'|'closed'\s*==\s*github\.event\.action)$/i;
-const ACTION_IS_NOT_CLOSED = /^(?:github\.event\.action\s*!=\s*'closed'|'closed'\s*!=\s*github\.event\.action)$/i;
+const ACTION = contextPath('github', 'event', 'action');
+const ACTION_IS_CLOSED = new RegExp(`^(?:${ACTION}\\s*==\\s*'closed'|'closed'\\s*==\\s*${ACTION})$`, 'i');
+const ACTION_IS_NOT_CLOSED = new RegExp(`^(?:${ACTION}\\s*!=\\s*'closed'|'closed'\\s*!=\\s*${ACTION})$`, 'i');
+const PREVIEW_TARGET = contextPath('vars', PREVIEW_TARGET_VARIABLE);
 /**
  * True on every run once setup has finished, since setup ends only with this variable set to the cluster's target. A
  * workflow, like create-harper's, can test it to stay dormant until then.
  */
 const TARGET_VARIABLE_IS_SET = new RegExp(
-	`^(?:vars\\.${PREVIEW_TARGET_VARIABLE}(?:\\s*!=\\s*'')?|''\\s*!=\\s*vars\\.${PREVIEW_TARGET_VARIABLE})$`
+	`^(?:${PREVIEW_TARGET}(?:\\s*!=\\s*'')?|''\\s*!=\\s*${PREVIEW_TARGET})$`,
+	'i'
 );
 
 /** Undefined when a condition says more than that the job runs for a closed same-repository pull request. */
@@ -841,37 +868,114 @@ export class VariableNamesAnotherCluster extends Error {
 	statusCode = 400;
 }
 
+// A GitHub-hosted runner carries only its image label. Any other selector, or a label not listed here, reads as unknown,
+// which degrades a verdict that turns on the OS to a "Not verified" note, never a refusal.
+const WINDOWS_IMAGES = new Set(['windows-latest', 'windows-2022', 'windows-2025', 'windows-11-arm']);
+const LINUX_OR_MACOS_IMAGES = new Set([
+	'ubuntu-latest',
+	'ubuntu-slim',
+	'ubuntu-22.04',
+	'ubuntu-24.04',
+	'ubuntu-22.04-arm',
+	'ubuntu-24.04-arm',
+	'macos-latest',
+	'macos-latest-large',
+	'macos-latest-xlarge',
+	'macos-15',
+	'macos-15-large',
+	'macos-15-xlarge',
+	'macos-15-intel',
+]);
+
+/** Windows runners read env names ignoring case, Linux and macOS ones exactly (`VarUtil.EnvironmentVariableKeyComparer`). */
+function envNamesIgnoreCase(job: any): boolean | undefined {
+	const runsOn = job?.['runs-on'];
+	const [label, ...others] = Array.isArray(runsOn) ? runsOn : [runsOn];
+	if (others.length > 0 || typeof label !== 'string') return undefined;
+	const image = label.toLowerCase();
+	return WINDOWS_IMAGES.has(image) ? true : LINUX_OR_MACOS_IMAGES.has(image) ? false : undefined;
+}
+
+const exactKey = (mapping: unknown, name: string) =>
+	mapping && typeof mapping === 'object' && Object.hasOwn(mapping, name) ? name : undefined;
+
+/** The revision the starter workflow pins: a composite action, so it has no pre hook. */
+export const PINNED_DEPLOY_ACTION = 'HarperFast/deploy-action@a4a8af4e47add946657310b546f9e483d44b5cc5';
+
+const literallyFalse = (entry: any) => /^false$/i.test(withoutEnclosingParentheses(jobCondition(entry)));
+const isDeployAction = (step: any) =>
+	typeof step?.uses === 'string' && /^HarperFast\/deploy-action@/i.test(step.uses.trim());
+const isPinnedDeployAction = (step: any) =>
+	typeof step?.uses === 'string' && step.uses.trim().toLowerCase() === PINNED_DEPLOY_ACTION.toLowerCase();
+
 /**
  * Whether a step of the workflow runs HarperFast/deploy-action with the variable, unchanged, as its `target`: the
- * whole input is one expression naming it, or naming an `env` entry of the step, job or workflow that is. A target
- * computed from it, such as with `format()`, is the workflow's to get right.
+ * whole input is one expression naming it, or naming an `env` entry of the step, job or workflow that is. A job or
+ * step whose condition is literally false never runs. Undefined when the file cannot settle it: any other expression,
+ * the runner's OS deciding the env name's case, or an inherited env entry something running first could rewrite.
  */
-export function passesTargetToDeployAction(content: string, name: string): boolean {
+export function passesTargetToDeployAction(content: string, name: string): boolean | undefined {
 	const { workflow } = parseWorkflow(content);
-	const variable = new RegExp(String.raw`^\s*vars\s*(?:\.\s*${name}|\[\s*(['"])${name}\1\s*\])\s*$`, 'i');
-	const envEntry = /^\s*env\s*(?:\.\s*([A-Za-z_][\w-]*)|\[\s*(['"])([^'"]+)\2\s*\])\s*$/;
-	const passes = (value: unknown, scopes: any[], depth: number): boolean => {
-		const whole = typeof value === 'string' ? /^\s*\$\{\{([\s\S]*?)\}\}\s*$/.exec(value)?.[1] : undefined;
-		if (whole === undefined) return false;
+	const variable = new RegExp(String.raw`^\s*vars\s*(?:\.\s*${name}|\[\s*'${name}'\s*\])\s*$`, 'i');
+	const otherVariable = /^\s*vars\s*(?:\.\s*\w+|\[\s*'[^']*'\s*\])\s*$/i;
+	const envEntry = /^\s*env\s*(?:\.\s*([A-Za-z_][\w-]*)|\[\s*'([^']+)'\s*\])\s*$/i;
+	const passes = (
+		value: unknown,
+		scopes: any[],
+		keyOf: typeof exactKey,
+		inheritedHolds: boolean,
+		ownScope = true
+	): boolean | undefined => {
+		if (!isExpression(value)) return false;
+		const whole = /^\s*\$\{\{([\s\S]*?)\}\}\s*$/.exec(value as string)?.[1];
+		if (whole === undefined) return undefined;
 		const expression = withoutEnclosingParentheses(whole);
 		if (variable.test(expression)) return true;
-		const entry = envEntry.exec(expression);
-		const key = entry?.[1] ?? entry?.[3];
+		const [, dotted, bracketed] = envEntry.exec(expression) ?? [];
+		const entryName = dotted ?? bracketed;
+		if (!entryName) return otherVariable.test(expression) ? false : undefined;
 		// An entry reads the environment it inherits: a step's from its job's and the workflow's, and so on out.
-		const index = key ? scopes.findIndex((env) => env && typeof env === 'object' && Object.hasOwn(env, key)) : -1;
-		return index >= 0 && depth < 3 && passes(scopes[index][key], scopes.slice(index + 1), depth + 1);
+		for (const [index, env] of scopes.entries()) {
+			if (opaqueMapping(env)) return undefined;
+			const key = keyOf(env, entryName);
+			if (key === undefined) continue;
+			// A step's own entry wins over GITHUB_ENV; an inherited one, whatever ran first can rewrite.
+			if ((index > 0 || !ownScope) && !inheritedHolds) return undefined;
+			return passes(env[key], scopes.slice(index + 1), keyOf, inheritedHolds, false);
+		}
+		return inheritedHolds ? false : undefined;
 	};
+	let verdict: boolean | undefined = false;
 	const jobs = workflow?.jobs && typeof workflow.jobs === 'object' ? Object.values(workflow.jobs) : [];
-	return jobs.some(
-		(job: any) =>
-			Array.isArray(job?.steps) &&
-			job.steps.some(
-				(step: any) =>
-					typeof step?.uses === 'string' &&
-					/^HarperFast\/deploy-action@/i.test(step.uses.trim()) &&
-					passes(step.with?.target, [step.env, job.env, workflow?.env], 0)
-			)
-	);
+	for (const job of jobs as any[]) {
+		if (!Array.isArray(job?.steps) || literallyFalse(job)) continue;
+		const ignoreCase = envNamesIgnoreCase(job);
+		const readings = ignoreCase === undefined ? [exactKey, keyNamed] : [ignoreCase ? keyNamed : exactKey];
+		// What a step inherits holds for the first step that runs, on a GitHub-hosted runner (no job-start hook), in a job
+		// whose actions have no pre hook to run before it.
+		const settled =
+			ignoreCase !== undefined &&
+			job.steps.every((step: any) => typeof step?.uses !== 'string' || isPinnedDeployAction(step));
+		const firstToRun = job.steps.findIndex((step: any) => !literallyFalse(step));
+		const results = new Set(
+			readings.map((keyOf) => {
+				let reading: boolean | undefined = false;
+				for (const [index, step] of job.steps.entries()) {
+					if (!isDeployAction(step) || literallyFalse(step)) continue;
+					const scopes = [step.env, job.env, workflow?.env];
+					const found = opaqueMapping(step.with)
+						? undefined
+						: passes(actionInput(step, 'target'), scopes, keyOf, settled && index === firstToRun);
+					if (found === true) return true;
+					if (found === undefined) reading = undefined;
+				}
+				return reading;
+			})
+		);
+		if (results.size === 1 && results.has(true)) return true;
+		if (results.size > 1 || results.has(undefined)) verdict = undefined;
+	}
+	return verdict;
 }
 
 /** The target rules of the pinned HarperFast/deploy-action (`src/inputs.ts`), which are narrower than the CLI's. */
@@ -883,6 +987,35 @@ function deployActionTakes(target: string): boolean {
 	} catch {
 		return false;
 	}
+}
+
+/**
+ * A description comes back only for an audience the action takes, so the variable checks it is passed to need to judge
+ * only a kept value.
+ */
+export function deployActionUse(
+	passes: boolean | undefined,
+	audience: string,
+	workflow: string,
+	name: string,
+	notes: string[],
+	starter = false
+): string | undefined {
+	if (passes === undefined) {
+		notes.push(
+			`Not verified from ${workflow}: whether HarperFast/deploy-action's target there is ${name}. Setup reads only a ` +
+				`target of \${{ vars.${name} }}, or an env entry holding it that nothing can rewrite or read in another case.`
+		);
+	}
+	if (passes !== true) return undefined;
+	if (!deployActionTakes(audience)) {
+		throw cliError(
+			`${starter ? `The starter ${workflow}` : workflow} runs HarperFast/deploy-action, which refuses an http:// target ` +
+				`other than a loopback address, so it could never reach ${audience}. Run setup against the cluster's https:// ` +
+				`URL, or ${starter ? 'write your own workflow' : `change ${workflow}`}. Nothing was changed.`
+		);
+	}
+	return `${workflow} passes it to HarperFast/deploy-action`;
 }
 
 /** Sets a repository variable to the cluster's target unless it already names one; throws, after the cluster part, when it can't. */
@@ -956,6 +1089,13 @@ export async function setupGithubActions(req: any, transport: any, component: st
 	} else if (checkout) {
 		notes.push(`${workflow} is not in this checkout, so its branch and environment were not checked.`);
 	}
+	const deployAction = deployActionUse(
+		checkout?.content !== undefined && passesTargetToDeployAction(checkout.content, TARGET_VARIABLE),
+		audience,
+		workflow,
+		TARGET_VARIABLE,
+		notes
+	);
 
 	const desired: DesiredRecords = {
 		role: { role: names.role, permission: { super_user: false, operations: CI_DEPLOY_OPERATIONS } },
@@ -984,7 +1124,7 @@ export async function setupGithubActions(req: any, transport: any, component: st
 	if (plan.conflicts.length > 0) {
 		throw cliError(`Nothing was changed.\n${plan.conflicts.map((conflict) => `  - ${conflict}`).join('\n')}`);
 	}
-	assertGithubVariableSettable(repository, TARGET_VARIABLE, audience, true);
+	assertGithubVariableSettable(repository, TARGET_VARIABLE, audience, true, deployAction);
 
 	const created: string[] = [];
 	const policiesNow = async () =>
@@ -1034,7 +1174,7 @@ export async function setupGithubActions(req: any, transport: any, component: st
 		throw cliError(`Trust policy "${names.policy}" did not verify: ${verifyProblems.join('; ')}.`);
 	}
 
-	console.log(chalk.green(`\n✓ ${fullName} can deploy ${component} to ${audience} from GitHub Actions.`));
+	console.log(chalk.green(`\n✓ The cluster is set up for GitHub Actions deploys of ${component} from ${fullName}.`));
 	console.log(
 		chalk.gray(
 			`  ${created.length > 0 ? `Created ${created.join(', ')}.` : 'Everything already matched; nothing was changed.'}\n` +
@@ -1050,5 +1190,6 @@ export async function setupGithubActions(req: any, transport: any, component: st
 		)
 	);
 
-	setupGithubVariable(fullName, TARGET_VARIABLE, audience);
+	setupGithubVariable(fullName, TARGET_VARIABLE, audience, deployAction);
+	console.log(chalk.green(`✓ ${fullName} can deploy ${component} to ${audience} from GitHub Actions.`));
 }
