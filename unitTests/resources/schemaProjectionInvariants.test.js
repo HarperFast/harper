@@ -7,6 +7,72 @@ const emit = (attribute) =>
 
 describe('programmatic schema projection invariants', () => {
 	before(() => require('../testUtils').setupTestDBPath());
+	for (const [label, attribute] of [
+		['scalar', { name: 'value', type: 'string' }],
+		['null-only', { name: 'value', types: ['null'] }],
+		['conditional properties', { name: 'value', type: 'string', properties: [] }],
+		['collapsed union', { name: 'value', types: ['String', 'string'] }],
+		['multi-member union', { name: 'value', types: ['string', 'integer'] }],
+	]) {
+		it(`copies only primitive schema keywords for a ${label}`, () => {
+			const schema = attributeToSchema(attribute, {
+				dialect: 'openapi-3.0.3',
+				mapPrimitive: (type) => ({
+					type: type === 'String' ? 'string' : type,
+					description: 'Mapped description',
+					format: 'custom',
+					contentEncoding: 'base64',
+					['__proto__']: { polluted: true },
+					hidden: true,
+					primaryKey: true,
+					items: { type: 'boolean' },
+				}),
+			});
+			for (const fragment of schema.anyOf ?? [schema]) {
+				assert.strictEqual(Object.getPrototypeOf(fragment), Object.prototype);
+				assert.strictEqual(Object.hasOwn(fragment, '__proto__'), false);
+				assert.strictEqual(Object.hasOwn(fragment, 'hidden'), false);
+				assert.strictEqual(Object.hasOwn(fragment, 'primaryKey'), false);
+				assert.strictEqual(Object.hasOwn(fragment, 'items'), false);
+				assert.strictEqual(fragment.description, 'Mapped description');
+				assert.strictEqual(fragment.format, 'custom');
+				assert.strictEqual(fragment.contentEncoding, 'base64');
+			}
+		});
+	}
+
+	for (const [attribute, expected] of [
+		[
+			{ name: 'value', types: ['array', 'Unknown'], elements: { name: '', type: 'string' } },
+			{ type: 'array', items: { type: 'string' } },
+		],
+		[
+			{
+				name: 'value',
+				types: ['object', 'Unknown'],
+				properties: [{ name: 'label', type: 'string' }],
+				required: ['label'],
+				additionalProperties: false,
+			},
+			{ type: 'object', properties: { label: { type: 'string' } }, required: ['label'], additionalProperties: false },
+		],
+	]) {
+		it(`preserves structural keywords when a union collapses to ${expected.type}`, () => {
+			const schema = attributeToSchema(attribute, {
+				dialect: 'openapi-3.0.3',
+				mapPrimitive: (type) => (type === 'Unknown' ? undefined : { type }),
+			});
+			assert.deepStrictEqual(JSON.parse(JSON.stringify(schema)), expected);
+		});
+	}
+
+	it('treats a missing primitive mapping as an unconstrained schema', () => {
+		assert.deepStrictEqual(
+			attributeToSchema({ name: 'value', type: 'Any' }, { dialect: 'json-schema', mapPrimitive: () => undefined }),
+			{}
+		);
+	});
+
 	it('refreshes projections after in-place additions, deletions, and nested edits', () => {
 		const source = { properties: { profile: { type: 'object', properties: { name: { type: 'string' } } } } };
 		const first = resolveAttributes(source);
