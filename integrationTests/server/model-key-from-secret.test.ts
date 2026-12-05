@@ -295,6 +295,20 @@ suite(
 			assert.equal(await mainThreadBearer(), 'Bearer sk-v2');
 		});
 
+		test('after the secret is set to an empty value and restart_service, the main thread stops sending the old key', async () => {
+			const emptied = await operation(ctx, { operation: 'set_secret', name: SECRET_NAME, value: '' });
+			assert.equal(emptied.status, 200, await emptied.text());
+			await restartHttpWorkers();
+			await eventually(workerBearer, 'HTTP 404 model_not_found');
+			assert.equal(await mainThreadBearer(), "not generated: No backend registered for 'generative.default'");
+
+			const restored = await operation(ctx, { operation: 'set_secret', name: SECRET_NAME, value: 'sk-v3' });
+			assert.equal(restored.status, 200, await restored.text());
+			await restartHttpWorkers();
+			await eventually(workerBearer, 'Bearer sk-v3');
+			assert.equal(await mainThreadBearer(), 'Bearer sk-v3');
+		});
+
 		test('after a delete and restart_service, the main thread stops sending the deleted key', async () => {
 			const deleted = await operation(ctx, { operation: 'delete_secret', name: SECRET_NAME });
 			assert.equal(deleted.status, 200, await deleted.text());

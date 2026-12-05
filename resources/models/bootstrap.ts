@@ -425,7 +425,8 @@ async function applyModels(block: ModelsConfig | null | undefined, isBoot: boole
 		}
 		// A credential whose variable was set when this entry was built and is unset or empty now was withdrawn (a
 		// deleted, emptied or descoped global secret), not mistyped: the backend still holding it stops serving, instead
-		// of being kept as the last known good build the way a failed rebuild is (harper#4471).
+		// of being kept as the last known good build the way a failed rebuild is (harper#4471). Empty counts because the
+		// built-ins that require a credential refuse one, so a fresh worker would not build this entry either.
 		const withdrawn = slot ? withdrawnCredential(entry, config, slot) : undefined;
 		if (!isBoot && (!FACTORIES[entry.backend as string] || slot?.builtin === false)) {
 			harperLogger.warn(
@@ -565,8 +566,6 @@ function withdrawnCredential(entry: ModelEntry, config: ModelEntry, slot: Instal
 	return undefined;
 }
 
-// `set_secret` accepts an empty value and expansion passes it through, but no backend accepts an empty credential:
-// a fresh worker fails to build the entry, so main must withdraw it as it does for a deleted secret.
 function heldCredential(value: unknown, placeholder: unknown): boolean {
 	return value !== undefined && value !== '' && value !== placeholder;
 }
