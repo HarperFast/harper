@@ -103,7 +103,7 @@ jobs:
             '{channel: "#development-ci", text: "\($text): \($status)", blocks: [{type: "header", text: {type: "plain_text", text: $text}},
               {type: "context", elements: [{type: "mrkdwn", text: "*Status*"}, {type: "mrkdwn", text: $status}, {type: "mrkdwn", text: $link}]}]}')
           echo "payload=$payload" >> "$GITHUB_OUTPUT"
-      - uses: slackapi/slack-github-action@dcb1066f776dd043e64d0e8ba94ca15cc7e1875d # v4.0.0
+      - uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
         with:
           method: chat.postMessage
           token: ${{ secrets.SLACK_BOT_TOKEN }}
@@ -916,7 +916,7 @@ jobs:
             blocks: [{type: "header", text: {type: "plain_text", text: $text}}, {type: "context", elements: [$ARGS.positional[] | {type: "mrkdwn", text: .}]}]}' "${lines[@]}")
           echo "payload=$payload" >> "$GITHUB_OUTPUT"
       - if: steps.message.outputs.payload != ''
-        uses: slackapi/slack-github-action@dcb1066f776dd043e64d0e8ba94ca15cc7e1875d # v4.0.0
+        uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
         with:
           method: chat.postMessage
           token: ${{ secrets.SLACK_BOT_TOKEN }}
