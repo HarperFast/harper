@@ -54,7 +54,7 @@ const blobBackupModule = require('#js/dataLayer/blobBackup');
 const { blobSnapshotDir } = blobBackupModule;
 const { deleteBackupManifest, isBackupComplete } = require('#src/dataLayer/backupManifest');
 const backupManifestModule = require('#src/dataLayer/backupManifest');
-const { getBlobPathsForDatabaseName } = require('#src/resources/blob');
+const { databasePaths, getBlobPathsForDatabaseName } = require('#src/resources/blob');
 
 // managed-backup ops self-enforce super_user (see requireSuperUser in rocksdbBackup.ts); requests
 // in the online-operation tests below must therefore carry a super_user role.
@@ -2457,6 +2457,34 @@ describe('rocksdbBackup', function () {
 					'exclude_blobs must still carry no blob entries'
 				);
 			} finally {
+				store.close();
+				rmSync(dir, { recursive: true, force: true });
+			}
+		});
+
+		it("counts the open handle's blob roots in an engine-only manifest, not current configuration", async function () {
+			this.timeout(30000);
+			const MANIFEST_DB = `${DB_NAME}-archive-manifest-handle-roots`;
+			const dir = join(storageDir, MANIFEST_DB);
+			const seed = RocksDatabase.open(dir);
+			try {
+				seed.putSync('rec', { n: 1 });
+			} finally {
+				seed.close();
+			}
+
+			const store = RocksDatabase.open(dir);
+			// The handle resolved two roots (configuration since shrank to one, which takes effect at
+			// restart), so its records can address index 1.
+			const configured = getBlobPathsForDatabaseName(MANIFEST_DB);
+			databasePaths.set(store, [...configured, join(storageDir, 'handle-root-1')]);
+			try {
+				const entries = await extractTarNames(createBackupStream(store, MANIFEST_DB, false, true));
+				const manifest = parseArchiveManifest(entries.get(ARCHIVE_MANIFEST_ENTRY).toString('utf8'));
+				assert.strictEqual(manifest.blobs, false);
+				assert.strictEqual(manifest.blob_root_count, configured.length + 1);
+			} finally {
+				databasePaths.delete(store);
 				store.close();
 				rmSync(dir, { recursive: true, force: true });
 			}
