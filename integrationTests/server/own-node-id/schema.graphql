@@ -1,0 +1,4 @@
+type OwnNodeIdRecord @table(database: "ownnodeid", audit: true) @export {
+	id: ID @primaryKey
+	value: String
+}
