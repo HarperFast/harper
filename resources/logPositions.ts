@@ -86,7 +86,6 @@ export function planLogRead(
 	const here = positionSource(auditStore);
 	if (here.generation === undefined)
 		throw new ServerError('The database generation is not known, so log positions can not be read', 503);
-	loadEveryLog(auditStore);
 	const reasons = new Map<string, LogPositionUnusableReason>();
 	const plans: LogReadPlan[] = [];
 	const ends = new Map<string, SavedPosition>();
@@ -101,7 +100,7 @@ export function planLogRead(
 			reasons.set(logName, boundTo);
 			continue;
 		}
-		const log: TransactionLog | undefined = auditStore.logByName.get(logName);
+		const log = namedLog(auditStore, logName);
 		if (!log) {
 			reasons.set(logName, 'unknown-log');
 			continue;
@@ -166,6 +165,13 @@ function loadEveryLog(auditStore: any) {
 	for (const logName of auditStore.rootStore.listLogs()) auditStore.ensureLogExists(logName);
 }
 
+/** A log a read names, including one another thread created that this one has not been told of yet. */
+function namedLog(auditStore: any, logName: string): TransactionLog | undefined {
+	if (!auditStore.logByName.has(logName) && auditStore.rootStore.listLogs().includes(logName))
+		auditStore.ensureLogExists(logName);
+	return auditStore.logByName.get(logName);
+}
+
 function assertVector(vector: LogVector, name: string) {
 	if (
 		!vector ||
@@ -174,6 +180,8 @@ function assertVector(vector: LogVector, name: string) {
 		!(vector.positions instanceof Map)
 	)
 		throw new ClientError(`${name} must be a log vector: { node, generation, positions: Map }`);
+	for (const logName of vector.positions.keys())
+		if (typeof logName !== 'string') throw new ClientError(`${name} must name each transaction log by a string`);
 }
 
 function sourceMismatch(vector: LogVector, here: PositionSource): LogPositionUnusableReason | undefined {

@@ -1049,6 +1049,30 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 			});
 		});
 
+		it('refuses a vector that names a log by anything but a string', () => {
+			const T = tableInOwnDatabase();
+			const heads = T.getLogHeads();
+			assert.throws(
+				() => T.readLogEvents({ from: { ...heads, positions: new Map([[Symbol('local'), [0, 0, 0]]]) } }),
+				(error) => error.statusCode === 400
+			);
+		});
+
+		it('reads a log another thread created that this one has not been told of', async () => {
+			const T = tableInOwnDatabase();
+			const peerName = 'unannounced-peer';
+			const peer = getIdOfRemoteNode(peerName, T.auditStore);
+			await applyFromOrigin(T, peer, Date.now(), 'p1');
+			const from = T.getLogHeads();
+			await applyFromOrigin(T, peer, Date.now() + 1, 'p2');
+			// as on a thread whose log registry has not caught up with the log
+			T.auditStore.logByName.delete(peerName);
+			const events = [
+				...T.readLogEvents({ from: { ...from, positions: new Map([[peerName, from.positions.get(peerName)]]) } }),
+			];
+			assert.deepStrictEqual(values(events), ['p2']);
+		});
+
 		it('fails from the iterator when a log can not be read through to its bound', async () => {
 			const T = tableInOwnDatabase();
 			const from = T.getLogHeads();
