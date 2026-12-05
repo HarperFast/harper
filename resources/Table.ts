@@ -13755,7 +13755,7 @@ export function makeTable(options): TableResourceClass {
 			if (transaction.key !== key) throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
 			held!.delete(log!);
 			// every filter runs before any event goes out, so the one that ends the transaction is known, and a filter
-			// that throws stops the whole transaction; a queue that drains later filters the same way again
+			// that throws stops the whole transaction
 			const allowsEvent = state.allowsEvent;
 			const deliverable = allowsEvent
 				? transaction.events.filter(([event]) => isSubscriptionActive(subscription) && allowsEvent(event))
