@@ -140,6 +140,7 @@ jobs:
             resources/derivedIndexes.ts
             resources/derivedIndexRuntime.ts
             resources/indexes/HierarchicalNavigableSmallWorld.ts
+            resources/logPositions.ts
             resources/longLivedTransactions.ts
             resources/nodeIdMapping.ts
             resources/originClosedFloor.ts
