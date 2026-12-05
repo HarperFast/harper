@@ -548,10 +548,7 @@ function retireSlot(key: string, slot: InstalledSlot): void {
 	restoreSuppressedHelper(slot.kind, slot.logicalName);
 }
 
-/**
- * The credential field of `entry` written as `${VAR}` that `slot` was built from too, when the variable held a value
- * then and is unset or empty now. A field rewritten to a placeholder that does not resolve is a config error instead.
- */
+/** The `${VAR}` credential field `slot` was built from whose variable is now unset or empty, if any. */
 function withdrawnCredential(entry: ModelEntry, config: ModelEntry, slot: InstalledSlot): string | undefined {
 	let applied: Record<string, unknown> | undefined;
 	let built: Record<string, unknown> | undefined;
