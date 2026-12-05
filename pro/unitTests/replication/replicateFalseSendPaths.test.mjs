@@ -12,6 +12,7 @@ import { setHdbBasePath } from '#src/utility/environment/environmentManager';
 import { loadGQLSchema } from '#src/resources/graphql';
 import { tables } from '#src/resources/databases';
 import { HAS_BLOBS, createAuditEntry } from '#src/resources/auditStore';
+import { createBlob, getFileId, isBlobReceiveInFlight } from '#src/resources/blob';
 import { FrameWriter } from '#src/pro/replication/frameWriter';
 import { buildLocalCapabilities } from '#src/pro/replication/protocolCapabilities';
 import {
@@ -20,6 +21,7 @@ import {
 	replicateOverWS,
 } from '#src/pro/replication/replicationConnection';
 import { setReplicator } from '#src/pro/replication/replicator';
+import { getThisNodeName } from '#src/server/nodeName';
 
 const SUBSCRIPTION_REQUEST = 129;
 const TABLE_FIXED_STRUCTURE = 132;
@@ -34,6 +36,7 @@ const COPY_COMPLETE = 149;
 // Above FILE_STORAGE_THRESHOLD (8 KiB): the value is stored as a blob file, so a copy of the row would
 // have to stream it.
 const BLOB_PAYLOAD = 'stays here '.repeat(2048);
+const BLOB_BYTES = Buffer.alloc(16384, 7);
 
 const SCHEMA = () => `
 	type ReplicateFalseLocal @table(replicate: false) {
@@ -43,6 +46,10 @@ const SCHEMA = () => `
 	type ReplicateFalseShared @table {
 		id: ID @primaryKey
 		payload: String
+	}
+	type ReplicateFalseBlobs @table {
+		id: ID @primaryKey
+		payload: Blob
 	}
 `;
 const OPEN = 1;
@@ -86,6 +93,7 @@ describe('replicate: false on the send paths (harper-pro#883)', function () {
 		await loadGQLSchema(SCHEMA());
 		await tables.ReplicateFalseLocal.put({ id: 'local', payload: BLOB_PAYLOAD });
 		await tables.ReplicateFalseShared.put({ id: 'shared', payload: 'travels' });
+		await tables.ReplicateFalseBlobs.put({ id: 'blob', payload: createBlob(BLOB_BYTES) });
 	});
 
 	beforeEach(async () => {
@@ -314,13 +322,165 @@ describe('replicate: false on the send paths (harper-pro#883)', function () {
 		});
 	}
 
-	it('refuses blob repair before receiving a usable subscription decoder', async () => {
+	it("asks under this node's own table id for blob repair before receiving a usable subscription decoder", async () => {
 		const table = tables.ReplicateFalseShared;
 		const unknown = session.getRecord({ table, id: 'shared', entry: {}, blobRepairOnly: true });
 		const earlyRequest = socket.sent.find((frame) => frame[0] === GET_RECORD);
-		if (earlyRequest) socket.emit('message', encode([GET_RECORD_RESPONSE, earlyRequest[1], { error: 'test cleanup' }]));
-		await assert.rejects(unknown, /No subscription decoder/);
-		assert.equal(earlyRequest, undefined);
+		assert.ok(earlyRequest, 'the repair request must go out');
+		assert.equal(earlyRequest[2], table.tableId);
+		assert.equal(earlyRequest[4], table.tableName);
+		socket.emit(
+			'message',
+			encode([GET_RECORD_RESPONSE, earlyRequest[1], { error: 'is not available for replication' }])
+		);
+		await assert.rejects(unknown, /is not available for replication/);
+	});
+
+	it("refuses a repair request locally when this node's table id already names another structure on the socket (harper#2134)", async () => {
+		const table = tables.ReplicateFalseBlobs;
+		socket.emit('message', structureFrame(tables.ReplicateFalseShared, table.tableId));
+		for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+		const sentBefore = socket.sent.filter((frame) => frame[0] === GET_RECORD).length;
+		await assert.rejects(
+			session.getRecord({ table, id: 'blob', entry: {}, blobRepairOnly: true }),
+			/already names another structure/
+		);
+		assert.equal(socket.sent.filter((frame) => frame[0] === GET_RECORD).length, sentBefore, 'nothing may go out');
+	});
+
+	it('resolves a repair-only answer to false, streaming nothing, when it does not tie with the stored row (harper#2134)', async () => {
+		const table = tables.ReplicateFalseBlobs;
+		socket.emit('message', structureFrame(table, 22));
+		for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+		const stored = table.primaryStore.getEntry('blob');
+		const pending = session.getRecord({
+			table,
+			id: 'blob',
+			blobRepairOnly: true,
+			entry: stored,
+			repairTarget: stored.value.payload,
+		});
+		const request = socket.sent.filter((frame) => frame[0] === GET_RECORD).at(-1);
+		const value = Buffer.from(encodeCopyRecordValue(table.primaryStore, stored.value, () => {}));
+		socket.emit(
+			'message',
+			encode([GET_RECORD_RESPONSE, request[1], { value, version: stored.version + 1, originNode: 'peer-a' }])
+		);
+		assert.equal(await pending, false);
+		const after = table.primaryStore.getEntry('blob');
+		assert.equal(after.version, stored.version, 'the stored row is untouched');
+		assert.equal(getFileId(after.value.payload), getFileId(stored.value.payload));
+		assert.deepEqual(Buffer.from(await after.value.payload.bytes()), BLOB_BYTES, 'and so are its bytes');
+	});
+
+	it("resolves a tied repair-only answer to 'superseded' when the stored row no longer references the target (harper#2134)", async () => {
+		const table = tables.ReplicateFalseBlobs;
+		socket.emit('message', structureFrame(table, 25));
+		for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+		const stored = table.primaryStore.getEntry('blob');
+		const pending = session.getRecord({ table, id: 'blob', blobRepairOnly: true, entry: stored, repairTarget: {} });
+		const request = socket.sent.filter((frame) => frame[0] === GET_RECORD).at(-1);
+		const value = Buffer.from(encodeCopyRecordValue(table.primaryStore, stored.value, () => {}));
+		socket.emit(
+			'message',
+			encode([GET_RECORD_RESPONSE, request[1], { value, version: stored.version, originNode: getThisNodeName() }])
+		);
+		assert.equal(await pending, 'superseded');
+	});
+
+	it("resolves a repair-only answer to 'behind' when the donor's version is older than the stored row (harper#2134)", async () => {
+		const table = tables.ReplicateFalseBlobs;
+		socket.emit('message', structureFrame(table, 23));
+		for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+		const stored = table.primaryStore.getEntry('blob');
+		const pending = session.getRecord({
+			table,
+			id: 'blob',
+			blobRepairOnly: true,
+			entry: stored,
+			repairTarget: stored.value.payload,
+		});
+		const request = socket.sent.filter((frame) => frame[0] === GET_RECORD).at(-1);
+		const value = Buffer.from(encodeCopyRecordValue(table.primaryStore, stored.value, () => {}));
+		socket.emit(
+			'message',
+			encode([GET_RECORD_RESPONSE, request[1], { value, version: stored.version - 1, originNode: 'peer-a' }])
+		);
+		assert.equal(await pending, 'behind');
+	});
+
+	it("resolves 'superseded' when the stored row no longer references the target, whatever version the donor holds (harper#2134)", async () => {
+		const table = tables.ReplicateFalseBlobs;
+		socket.emit('message', structureFrame(table, 26));
+		for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+		const stored = table.primaryStore.getEntry('blob');
+		const pending = session.getRecord({
+			table,
+			id: 'blob',
+			blobRepairOnly: true,
+			entry: stored,
+			repairTarget: {},
+		});
+		const request = socket.sent.filter((frame) => frame[0] === GET_RECORD).at(-1);
+		const value = Buffer.from(encodeCopyRecordValue(table.primaryStore, stored.value, () => {}));
+		socket.emit(
+			'message',
+			encode([GET_RECORD_RESPONSE, request[1], { value, version: stored.version + 1, originNode: 'peer-a' }])
+		);
+		assert.equal(await pending, 'superseded');
+	});
+
+	it('a record request with a timeout rejects when no answer comes, and a late answer is ignored (harper#2134)', async () => {
+		const table = tables.ReplicateFalseShared;
+		const pending = session.getRecord({ table, id: 'shared', blobRepairOnly: true, entry: {}, timeoutMs: 20 });
+		const request = socket.sent.filter((frame) => frame[0] === GET_RECORD).at(-1);
+		await assert.rejects(pending, /No answer from peer-a for record shared within 20ms/);
+		socket.emit('message', encode([GET_RECORD_RESPONSE, request[1], { error: 'late' }]));
+		await settle(socket, socket.sent.length + 1);
+		assert.equal(socket.closes.length, 0, 'a late answer to an expired request must not disturb the socket');
+	});
+
+	it("a late answer's blobs, announced ahead of it, are discarded rather than buffered until the sweep (harper#2134)", async () => {
+		const table = tables.ReplicateFalseBlobs;
+		const turns = async () => {
+			for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+		};
+		socket.emit('message', structureFrame(table, 24));
+		await turns();
+		const stored = table.primaryStore.getEntry('blob');
+		// a record answer carries the stored value as the sender's copy-row encode does, its blobs keyed by fileId alone
+		const announced = [];
+		const value = Buffer.from(encodeCopyRecordValue(table.primaryStore, stored.value, (blob) => announced.push(blob)));
+		const fileId = getFileId(announced[0]);
+		assert.ok(fileId, 'premise: the wire value carries a file-backed blob');
+		const store = table.primaryStore.rootStore ?? table.primaryStore;
+		const pending = session.getRecord({
+			table,
+			id: 'blob',
+			blobRepairOnly: true,
+			entry: stored,
+			repairTarget: {},
+			timeoutMs: 20,
+		});
+		const request = socket.sent.filter((frame) => frame[0] === GET_RECORD).at(-1);
+		await assert.rejects(pending, /within 20ms/);
+		const chunk = (finished, body) => encode([BLOB_CHUNK, { fileId, size: BLOB_BYTES.length, finished }, body]);
+		socket.emit('message', chunk(false, BLOB_BYTES.subarray(0, 4096)));
+		await turns();
+		assert.equal(isBlobReceiveInFlight(fileId, store), true, 'the first chunk opens a transfer');
+		socket.emit(
+			'message',
+			encode([GET_RECORD_RESPONSE, request[1], { value, version: stored.version, originNode: 'peer-a' }])
+		);
+		await turns();
+		socket.emit('message', chunk(true, BLOB_BYTES.subarray(4096)));
+		await turns();
+		assert.equal(
+			isBlobReceiveInFlight(fileId, store),
+			false,
+			'the final chunk retires the transfer instead of leaving it buffered until the sweep'
+		);
+		assert.equal(socket.closes.length, 0);
 	});
 
 	it("uses the subscription's remote table id for blob repair and always sends the name", async () => {

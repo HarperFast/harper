@@ -295,7 +295,7 @@ export function watchInProgressFile(
 	});
 	return watcher;
 }
-class BlobReclamationBusyError extends Error {
+export class BlobReclamationBusyError extends Error {
 	statusCode = 503;
 	code = 'BLOB_RECLAMATION_BUSY';
 	retryable = true;
@@ -1247,6 +1247,7 @@ class FileBackedBlob extends (Blob as unknown as { new (): Blob }) implements Bl
 }
 const DEFAULT_RECLAMATION_DELAY = 2000;
 let reclamationDelayOverride: number | undefined;
+let reclamationAgeCapOverride: number | undefined;
 // A held file is reclaimed once its wait reaches this age, so a hold that is never released (an
 // abandoned replication send whose thread died with the lock) cannot pin a file forever. Set above
 // the replication blob timeout (900s) so it cannot expire under a send that is still legitimately
@@ -1419,13 +1420,25 @@ function snapshotStillSees(storageInfo: BlobFileInfo | undefined, supersededAt: 
 	return oldestSnapshotSeconds * 1000 <= supersededAt + 1000;
 }
 
-/** Undo a reclaimer's claim once its unlink has landed, leaving the slot usable again. */
+/**
+ * Claim the slot for an expired entry over its holders. Additive rather than an exchange, so the
+ * stale holds survive underneath it and a concurrent claim on a colliding fileId composes.
+ */
+function forceReclaimClaim(storageInfo: BlobFileInfo | undefined): void {
+	const store = storageInfo?.store;
+	const fileId = storageInfo?.fileId;
+	if (!store || !fileId) return;
+	const state = blobHoldState(store, fileId);
+	if (state) Atomics.add(state.table, state.slot + HOLDS, RECLAIMING);
+}
+
+/** Undo a claim that was taken, once its unlink has landed, leaving the slot usable again. */
 function releaseReclaimClaim(storageInfo: BlobFileInfo | undefined): void {
 	const store = storageInfo?.store;
 	const fileId = storageInfo?.fileId;
 	if (!store || !fileId) return;
 	const state = blobHoldState(store, fileId);
-	if (state) Atomics.compareExchange(state.table, state.slot + HOLDS, RECLAIMING, 0);
+	if (state) Atomics.sub(state.table, state.slot + HOLDS, RECLAIMING);
 }
 
 /**
@@ -1597,7 +1610,7 @@ function runReclamation(): void {
 	reclamationTimer = undefined;
 	nextReclamationDeadline = Infinity;
 	const now = Date.now();
-	const ageCap = Math.max(RECLAMATION_AGE_CAP, getReclamationDelay());
+	const ageCap = Math.max(reclamationAgeCapOverride ?? RECLAMATION_AGE_CAP, getReclamationDelay());
 	let earliest = Infinity;
 	for (const [filePath, pending] of pendingReclamation) {
 		if (pending.unlinking) continue;
@@ -1610,6 +1623,7 @@ function runReclamation(): void {
 		const storageInfo = pending.fileInfo;
 		const expired = now - pending.enqueuedAt >= ageCap;
 		let held: boolean;
+		let claimed = false;
 		try {
 			if (blobReferenceGeneration(storageInfo) !== pending.referenceGeneration) {
 				// A record version referencing this file again was written, possibly on another worker.
@@ -1626,10 +1640,17 @@ function runReclamation(): void {
 				continue;
 			}
 			// Claim it in the same operation that establishes there are no holders, so a hold cannot
-			// slip in between. Not claimed once expired: the age cap deliberately reclaims held bytes.
-			held = isBlobHeld(storageInfo, !expired);
+			// slip in between. The age cap deliberately reclaims held bytes, so an expired entry is
+			// claimed over its holders: on either path the claim is what makes a repair refuse to
+			// publish under the unlink (cancelBlobReclamation).
+			held = isBlobHeld(storageInfo, true);
+			claimed = !held;
+			if (held && expired) {
+				forceReclaimClaim(storageInfo);
+				claimed = true;
+			}
 			if (blobReferenceGeneration(storageInfo) !== pending.referenceGeneration) {
-				if (!held && !expired) releaseReclaimClaim(storageInfo);
+				if (claimed) releaseReclaimClaim(storageInfo);
 				pendingReclamation.delete(filePath);
 				settleReclamationWaiters(pending);
 				continue;
@@ -1638,6 +1659,10 @@ function runReclamation(): void {
 			// Reading shared state can fail on a closed store, and this is a timer callback: throwing
 			// here takes the worker down. A store that never reopens would retry forever, so an
 			// unreadable entry still ages out through the cap.
+			if (claimed) {
+				releaseReclaimClaim(storageInfo);
+				claimed = false;
+			}
 			logger.debug?.('Could not determine blob hold state; deferring reclamation', filePath, error);
 			if (!expired) {
 				const deferred = enqueue(filePath, pending, now + HELD_RECHECK_INTERVAL);
@@ -1686,7 +1711,7 @@ function runReclamation(): void {
 			if (pendingReclamation.size === 0) queueTailDeadline = 0;
 			// Hand the slot back: it is shared by hash, so leaving it claimed would make every later
 			// hold on a colliding fileId report the file as already reclaimed.
-			releaseReclaimClaim(storageInfo);
+			if (claimed) releaseReclaimClaim(storageInfo);
 			if (error && (error as NodeJS.ErrnoException).code !== 'ENOENT') {
 				logger.debug?.('Error trying to remove blob file', error);
 				settleReclamationWaiters(pending, error);
@@ -1702,6 +1727,9 @@ function runReclamation(): void {
  */
 export function setDeletionDelay(delay: number | undefined) {
 	reclamationDelayOverride = delay;
+}
+export function setReclamationAgeCap(ageCap: number | undefined) {
+	reclamationAgeCapOverride = ageCap;
 }
 export type BlobCreationOptions = {
 	type?: string; // the MIME type of the blob
@@ -2355,6 +2383,11 @@ function writeBlobWithStream(
 					const replaceTarget = async () => {
 						try {
 							closeWriteStreamFile();
+							// A reclamation queued for this path before the repair (a receiver's deleted stub, or a
+							// supersession the stored record has since outlived) would unlink the published bytes.
+							// Cancelled here, under the blob lock, so a reclaimer that already holds the claim makes
+							// the publish fail instead of racing it.
+							cancelBlobReclamation(storageInfo);
 							await rename(filePath, repairTargetPath);
 							unlockWriteLocks();
 							resolve();
@@ -3878,6 +3911,23 @@ export async function isBlobComplete(blob: Blob): Promise<boolean> {
 	const storageInfo = storageInfoForBlob.get(blob);
 	if (!storageInfo?.fileId) return false;
 	return isBlobFileComplete(storageInfo, descriptorSizeToVerify(blob, storageInfo));
+}
+
+/**
+ * Whether a stored row is still the version a repair was asked for and still references the target
+ * file. A row still being read (a thenable) cannot vouch for anything.
+ */
+export function entryReferencesBlobFile(entry: any, version: unknown, fileId: string | undefined): boolean {
+	if (!entry || typeof entry.then === 'function' || entry.version !== version || !fileId) return false;
+	let referenced = false;
+	try {
+		findBlobsInObject(entry.value, (blob) => {
+			if (getFileId(blob) === fileId) referenced = true;
+		});
+	} catch {
+		return false;
+	}
+	return referenced;
 }
 
 export type StoredBlobBody = {
