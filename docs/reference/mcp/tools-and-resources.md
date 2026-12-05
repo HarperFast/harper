@@ -25,6 +25,8 @@ The default `mcp.operations.allow` list is intentionally narrow and read-only:
 - `system_information` — server-level information.
 - `read_log`, `read_audit_log` — log readers.
 
+A request that names `system.hdb_user` (a `search_*` or `read_audit_log` call with that `database` and `table`, or a `sql` statement that mentions `hdb_user`) comes back without the `password`, `hash`, `hash_function` and `refresh_token` fields, the same fields `list_users` removes. Other `system` tables are returned as stored.
+
 `get_*` is deliberately **not** a wildcard. That glob would otherwise pull in:
 
 - `get_configuration` — returns TLS, S3, and authentication secrets.
