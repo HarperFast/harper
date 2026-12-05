@@ -47,6 +47,7 @@ export interface ComponentStatusSummary {
 	loadedAt?: Date;
 	/** How the status was set */
 	source?: ComponentStatusSource;
+	loadFailed?: boolean;
 	/** Reports at this thread's current level; resets to 1 when the level changes. */
 	occurrenceCount?: number;
 }

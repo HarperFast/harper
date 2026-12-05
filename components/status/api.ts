@@ -152,6 +152,10 @@ export const lifecycle = {
 		componentStatusRegistry.markLoaded(componentName, message);
 	},
 
+	completed(componentName: string): void {
+		componentStatusRegistry.markLoadSucceeded(componentName);
+	},
+
 	/**
 	 * Mark component as failed to load
 	 */
