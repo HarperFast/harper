@@ -896,7 +896,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 							}
 							nextEntries[earliestIndex] = read(iterators[earliestIndex], logs[earliestIndex]);
 							midTransaction = !earliest.endTxn;
-							lastNamedLog = logs[earliestIndex].name;
+							lastNamedLog = iterators[earliestIndex].logName;
 							return {
 								value: onlyKeys ? earliest.timestamp : earliest,
 								done: false,
