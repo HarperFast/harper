@@ -12043,6 +12043,7 @@ export function makeTable(options): TableResourceClass {
 							if (!auditRecord.endTxn) continue;
 							const whole = pending;
 							pending = [];
+							if (whole.length > 0) whole[whole.length - 1].endsTransaction = true;
 							for (const ready of whole) {
 								yield ready;
 								// the caller can come back after the database closed, and the range has read ahead on its handle
@@ -13883,14 +13884,21 @@ export function makeTable(options): TableResourceClass {
 			if (state.reportingProgress) this.close(error);
 		}
 	}
-	function deliverLiveEvent(subscription: any, state: SubscriberState, event: any, nodeId: number, size: number) {
+	function deliverLiveEvent(
+		subscription: any,
+		state: SubscriberState,
+		event: any,
+		nodeId: number,
+		size: number,
+		alreadyFiltered = false
+	) {
 		// Queued events are filtered when the queue drains through send() below; events sent
 		// directly (queue already drained) are filtered here. Each event is filtered once.
 		if (state.pendingRealTimeQueue) {
 			event[QUEUED_ORIGIN] = nodeId ?? 0;
 			state.pendingRealTimeQueue.push(event);
 		} else {
-			if (state.allowsEvent && !state.allowsEvent(event)) return;
+			if (!alreadyFiltered && state.allowsEvent && !state.allowsEvent(event)) return;
 			if (databaseName !== 'system') {
 				recordAction(size ?? 1, 'db-message', tableName, null);
 			}
@@ -13918,12 +13926,22 @@ export function makeTable(options): TableResourceClass {
 	) {
 		const held = state.heldTransactions;
 		try {
+			if (!isSubscriptionActive(subscription)) return void held?.clear();
 			if (missedSinceRegistered(subscription)) throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
 			const transaction = log === undefined ? undefined : held?.get(log);
 			if (!transaction || transaction.key !== key) return;
 			held!.delete(log!);
-			for (const [event, nodeId, size] of transaction.events)
-				deliverLiveEvent(subscription, state, event, nodeId, size);
+			// every filter runs before any event goes out, so the one that ends the transaction is known, and a filter
+			// that throws stops the whole transaction
+			const allowsEvent = state.pendingRealTimeQueue ? null : state.allowsEvent;
+			const deliverable = allowsEvent ? transaction.events.filter(([event]) => allowsEvent(event)) : transaction.events;
+			const last = deliverable.length - 1;
+			for (let index = 0; index <= last; index++) {
+				const [event, nodeId, size] = deliverable[index];
+				// a shared event is not written to: the last one goes out as a copy
+				const handed = index === last ? { ...event, endsTransaction: true } : event;
+				deliverLiveEvent(subscription, state, handed, nodeId, size, Boolean(allowsEvent));
+			}
 		} catch (error) {
 			held?.clear();
 			logger.error?.(error);

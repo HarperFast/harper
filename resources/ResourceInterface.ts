@@ -457,4 +457,6 @@ export interface ListenerPayload<Payload extends object = any> {
 	logName?: string;
 	/** With `logPositions`: `[sequence, offset, timestamp]`, just after the event's transaction in `logName`. */
 	logPosition?: [sequence: number, offset: number, timestamp: number];
+	/** With `logPositions`: on the last event of its transaction, where its position becomes complete. */
+	endsTransaction?: true;
 }

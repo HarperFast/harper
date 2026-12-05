@@ -400,6 +400,50 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 			assert.ok(!tracked.values().includes('b'), 'nothing is delivered past what was missed');
 		});
 
+		it('mark the last event of each transaction, live and read, as where its position is complete', async () => {
+			const T = tableInOwnDatabase();
+			const from = T.getLogHeads();
+			const tracked = collector();
+			const subscription = await T.subscribe({ omitCurrent: true, logPositions: true, listener: tracked });
+			await transaction(async (txn) => {
+				await T.put('a', { value: 'a' }, txn);
+				await T.put('b', { value: 'b' }, txn);
+			});
+			await T.put('c', { value: 'c' });
+			await waitFor(() => tracked.values().includes('c'));
+			const marks = (events) => events.map((event) => [event.value.value, event.endsTransaction === true]);
+			const expected = [
+				['a', false],
+				['b', true],
+				['c', true],
+			];
+			assert.deepStrictEqual(marks(tracked.events), expected);
+			assert.deepStrictEqual(marks(read(T, { from }).events), expected);
+			subscription.end();
+		});
+
+		it('let go of a held transaction when the subscription ends inside it', async () => {
+			const T = tableInOwnDatabase();
+			const subscription = await T.subscribe({ omitCurrent: true, logPositions: true, listener: () => {} });
+			const envs = subscription.subscriptions.tables.envs;
+			// ends it while its first record is held
+			const ender = await T.subscribe({
+				omitCurrent: true,
+				listener: (event) => {
+					if (event.value?.value === 'first') subscription.end();
+				},
+			});
+			await transaction(async (txn) => {
+				await T.put('first', { value: 'first' }, txn);
+				await T.put('second', { value: 'second' }, txn);
+			});
+			await waitFor(() => subscription.subscriptions == null);
+			await T.put('after', { value: 'after' });
+			assert.strictEqual(subscription.holdingIn, undefined);
+			assert.ok(!envs.holding?.has(subscription));
+			ender.end();
+		});
+
 		it('hand over a transaction only once its last entry was read, and none of one with an entry missed', async () => {
 			const T = tableInOwnDatabase();
 			const tracked = collector();

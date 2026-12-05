@@ -66,6 +66,8 @@ export interface LogEvent {
 	localTime: number;
 	logName: string;
 	logPosition: SavedPosition;
+	/** On the last event of a transaction: a position is complete, and can be saved, only here. */
+	endsTransaction?: true;
 }
 
 /**
@@ -111,10 +113,12 @@ export function planLogRead(
 			last = auditStore.committedHead(log);
 			if (!last) throw new ServerError(`The committed head of transaction log ${logName} could not be read`);
 		}
+		// one view of retention for both ends, so a purge between two checks can not admit an interval across it
+		const stats = log.getStats();
 		// before every transaction of the log, or of a file whose earlier ones are gone: read from the oldest retained
 		const retainedFrom = start.timestamp === 0 ? Math.max(start.sequence, 1) : undefined;
 		// a reader that still maps a purged file can read it, so retention is checked before the transaction
-		if (auditStore.filePurged(log, retainedFrom ?? start.sequence)) {
+		if (auditStore.filePurged(log, retainedFrom ?? start.sequence, stats)) {
 			reasons.set(logName, 'purged');
 			continue;
 		}
@@ -125,22 +129,22 @@ export function planLogRead(
 				reasons.set(logName, 'not-found');
 				continue;
 			}
-		} else if (start.sequence > 0 && !frontierHolds(log, start.sequence)) {
+		} else if (start.sequence > 0 && !frontierHolds(stats, start.sequence)) {
 			reasons.set(logName, 'not-found');
 			continue;
 		} else startPlace = { sequence: start.sequence, offset: 0 };
 		ends.set(logName, savePosition(last));
 		let bound: { sequence: number; offset: number } | undefined;
 		if (last.timestamp === 0) {
-			if (last.sequence > 0 && !frontierHolds(log, last.sequence)) {
-				reasons.set(logName, auditStore.filePurged(log, last.sequence) ? 'purged' : 'not-found');
+			if (last.sequence > 0 && !frontierHolds(stats, last.sequence)) {
+				reasons.set(logName, auditStore.filePurged(log, last.sequence, stats) ? 'purged' : 'not-found');
 				continue;
 			}
 			bound = { sequence: last.sequence, offset: 0 };
 		} else {
-			bound = auditStore.filePurged(log, last.sequence) ? undefined : auditStore.positionAfter(log, last);
+			bound = auditStore.filePurged(log, last.sequence, stats) ? undefined : auditStore.positionAfter(log, last);
 			if (!bound) {
-				reasons.set(logName, auditStore.filePurged(log, last.sequence) ? 'purged' : 'not-found');
+				reasons.set(logName, auditStore.filePurged(log, last.sequence, stats) ? 'purged' : 'not-found');
 				continue;
 			}
 		}
@@ -173,8 +177,8 @@ function sourceMismatch(vector: LogVector, here: PositionSource): LogPositionUnu
  * Whether `[sequence, 0, 0]` is a position this log could have been given: no file before `sequence` is retained,
  * and the log has that file or writes it next.
  */
-function frontierHolds(log: TransactionLog, sequence: number): boolean {
-	const { oldestSequenceNumber, currentSequenceNumber } = log.getStats();
+function frontierHolds(stats: any, sequence: number): boolean {
+	const { oldestSequenceNumber, currentSequenceNumber } = stats;
 	return oldestSequenceNumber === 0 ? sequence === currentSequenceNumber : oldestSequenceNumber === sequence;
 }
 
