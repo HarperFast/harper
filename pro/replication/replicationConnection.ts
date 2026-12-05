@@ -9271,7 +9271,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						copyCompleteAt = performance.now();
 						maybeFinishCopy();
 						if (inCopyMode) copyFinalizeWatchdog?.reset();
-						logger.debug?.(connectionId, 'bulk copy complete from', remoteNodeName);
+						logger.debug?.(connectionId, `bulk copy complete from ${remoteNodeName} (db: "${databaseName}")`);
 						break;
 					case CONFIRMATION_MARKER: {
 						if (!Number.isSafeInteger(data) || data <= 0 || projectionCopy) break;
