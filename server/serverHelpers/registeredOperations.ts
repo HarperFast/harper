@@ -34,16 +34,21 @@ import { ServerError } from '../../utility/errors/hdbError.ts';
 import PermissionResponseObject from '../../security/data_objects/PermissionResponseObject.ts';
 import { sendItcEvent } from '../threads/itc.ts';
 import {
+	getWorkerCount,
 	hasThreadExited,
 	onMessageByType,
 	onThreadExit,
 	registerWorkerDataProvider,
+	workers,
 } from '../threads/manageThreads.ts';
 import {
 	registerWorkerGrantableOperation,
 	unregisterWorkerGrantableOperation,
 } from '../../utility/operationPermissions.ts';
-import { runWithOperationAuthorizationBypass } from './operationAuthorizationState.ts';
+import {
+	isOperationAuthorizationBypassed,
+	runWithOperationAuthorizationBypass,
+} from './operationAuthorizationState.ts';
 import { isOperationLogEnabled, operationLogViewOf, setOperationLogView } from '../../utility/operationLogView.ts';
 import { onStartup } from '../../utility/lifecycle.ts';
 
@@ -61,10 +66,15 @@ const NON_FORWARDABLE_FIELDS = ['baseRequest', 'baseResponse', 'fastifyResponse'
 // Bound how long the main thread waits for a worker to finish a forwarded operation. Past the
 // operations-API connection timeout the client socket is gone anyway; this just prevents a
 // wedged-but-alive worker from leaking pending forwards forever.
-let EXECUTE_TIMEOUT_MS = env.get(terms.CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT) || 120_000;
+let EXECUTE_TIMEOUT_MS = configuredExecuteTimeoutMs();
 onStartup(() => {
-	EXECUTE_TIMEOUT_MS = env.get(terms.CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT) || 120_000;
+	EXECUTE_TIMEOUT_MS = configuredExecuteTimeoutMs();
 });
+
+/** How long the caller of a forwarded operation waits for it to finish. */
+export function configuredExecuteTimeoutMs(): number {
+	return env.get(terms.CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT) || 120_000;
+}
 
 // Dispatch functions injected by serverUtilities at its module load (it statically imports this
 // module, so a plain import here would be a cycle; a runtime require of a .ts path doesn't
@@ -358,6 +368,55 @@ async function executeRemoteOperation(name: string, body: any, bypassAuth: boole
 		`Operation '${name}' is registered by a component but no worker thread is available to run it`,
 		503
 	);
+}
+
+/** Thrown by a forwarded operation that needs application state its worker lacks, so the next worker is tried. */
+export const APPLICATION_STATE_MISSING = 'APPLICATION_STATE_MISSING';
+
+/**
+ * Wraps a built-in operation that needs application state, such as a table's source, which components register on
+ * each worker. On a main thread that does not load applications, the operation runs on an admitted shared HTTP worker,
+ * or on an isolated application's worker; that worker runs the permission check again with the forwarded `hdb_user`.
+ */
+export function runOnApplicationWorker<T extends (body: any) => any>(name: string, handler: T): T {
+	const onWorker = function (body: any) {
+		// a main thread that loads applications (threads.count 0) has a worker count
+		if (!isMainThread || getWorkerCount() !== undefined) return handler(body);
+		return executeOnApplicationWorker(name, body, isOperationAuthorizationBypassed());
+	};
+	// verifyPerms finds an operation's permissions by its handler's name
+	Object.defineProperty(onWorker, 'name', { value: handler.name, configurable: true });
+	return onWorker as T;
+}
+
+async function executeOnApplicationWorker(name: string, body: any, bypassAuth: boolean): Promise<any> {
+	const forwardBody = withoutNonForwardableFields(body);
+	const logView = forwardedLogView(body);
+	// a worker held for a deploy's certification could run the release that deploy is still deciding on
+	const runnable = (worker: any) =>
+		worker.name === terms.THREAD_TYPES.HTTP && !worker.wasShutdown && worker.admitted === true;
+	const shared = workers.filter((worker: any) => runnable(worker) && worker.application === undefined);
+	const start = rotation++;
+	const targets = [
+		...shared.map((_worker, index) => shared[(start + index) % shared.length]),
+		...workers.filter((worker: any) => runnable(worker) && worker.application !== undefined),
+	];
+	let missing: any;
+	for (const target of targets) {
+		// during a rolling deploy, workers of the old release can lack a source the new release added
+		if (!runnable(target)) continue;
+		const pending = sendExecuteRequest(name, target.threadId, forwardBody, bypassAuth, logView);
+		if (!pending) continue;
+		try {
+			return await pending;
+		} catch (error) {
+			if (error?.code !== APPLICATION_STATE_MISSING) throw error;
+			// a missing table says less than one found without its source
+			if (!missing || missing.statusCode === 404) missing = error;
+		}
+	}
+	if (missing) throw missing;
+	throw new ServerError(`Operation '${name}' runs on a worker thread, and no worker thread is available`, 503);
 }
 
 /**

@@ -1,0 +1,9 @@
+type Product @table @export {
+	id: ID @primaryKey
+	price: Int
+	loads: Int
+}
+
+type Plain @table @export {
+	id: ID @primaryKey
+}

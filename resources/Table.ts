@@ -708,6 +708,8 @@ function finishDroppedTableBlobSweep(rootStore: RocksDatabase, primaryStore, lab
 			}
 		});
 }
+const SOURCE_DECLINED = Symbol('source declined');
+
 function isServableToWaiter(entry: Entry | undefined): boolean {
 	return Boolean(
 		entry?.value &&
@@ -1688,6 +1690,11 @@ interface TableResourceClass {
 	 * Optional-cache callers must handle synchronous admission errors as well as rejected commits.
 	 */
 	_storeReplica(existingEntry: Entry, entry: Entry & { originNode?: string; fullWriteHead?: number }): Promise<boolean>;
+	/**
+	 * Reloads a record of a caching table from its source now, settling once the reloaded record is stored, or
+	 * removed if the source no longer has it. Reads keep getting the cached copy until then.
+	 */
+	reloadFromSource(id: Id, context?: Context): Promise<void>;
 	/**
 	 * Evicting a record will remove it from a caching table. This is not considered a canonical data change, and it is assumed that retrieving this record from the source will still yield the same record, this is only removing the local copy of the record.
 	 * `observedExpiresAt` is the expiry of the entry the caller read (`null` when it had none); omitted, only the version is checked.
@@ -6303,6 +6310,19 @@ export function makeTable(options): TableResourceClass {
 				entry.originNode,
 				entry.fullWriteHead
 			);
+		}
+		/**
+		 * Reloads a record of a caching table from its source now, settling once the reloaded record is stored, or
+		 * removed if the source no longer has it. Reads keep getting the cached copy until then. A source error rejects
+		 * and leaves the cached copy, and no stale-while-revalidate hook is asked.
+		 */
+		static async reloadFromSource(id: Id, context?: Context): Promise<void> {
+			const source = this.source;
+			if (!hasSourceGet || !source) throw new ClientError(`Table ${tableName} has no source to reload records from`);
+			if (isReadOnlyMode()) throw readOnlyModeError();
+			// a stale copy served on a source error would read as a reload
+			const reloadContext = { ...context, mustRevalidate: true, staleIfError: false };
+			await getFromSource(source, id, primaryStore.getEntry(id), reloadContext, undefined, false, true);
 		}
 		/**
 		 * Evicting a record will remove it from a caching table. This is not considered a canonical data change, and it is assumed that retrieving this record from the source will still yield the same record, this is only removing the local copy of the record.
@@ -13516,11 +13536,10 @@ export function makeTable(options): TableResourceClass {
 		async (source, id, sourceContext, existingEntry) => {
 			// call the data source if it exists and will fulfill our request for data
 			if (source && source.get && (!source.get.reliesOnPrototype || source.prototype.get)) {
-				if (source.available?.(existingEntry) !== false) {
-					sourceContext.source = source;
-					const resolvedData = await source.get(id, sourceContext);
-					if (resolvedData) return resolvedData;
-				}
+				if (source.available?.(existingEntry) === false) return SOURCE_DECLINED;
+				sourceContext.source = source;
+				const resolvedData = await source.get(id, sourceContext);
+				if (resolvedData) return resolvedData;
 			}
 		},
 		() => {
@@ -16061,7 +16080,9 @@ export function makeTable(options): TableResourceClass {
 		existingEntry: Entry,
 		context: Context,
 		target?,
-		lockHeld?: boolean
+		lockHeld?: boolean,
+		// settle once the reloaded record is stored, and load it again rather than take a fill already in flight
+		awaitsStore?: boolean
 	): Promise<Entry> {
 		const metadataFlags = existingEntry?.metadataFlags;
 
@@ -16128,6 +16149,8 @@ export function makeTable(options): TableResourceClass {
 			});
 			clearTimeout(timer);
 			if (heldFill) heldFill.waiters--;
+			// that fill may have read the source before this reload was asked for
+			if (awaitsStore) return getFromSource(source, id, primaryStore.getEntry(id), context, target, false, true);
 			const entry = primaryStore.getEntry(id);
 			if (!isServableToWaiter(entry)) {
 				const outcome = heldFill?.source === source ? heldFill.outcome : undefined;
@@ -16194,6 +16217,7 @@ export function makeTable(options): TableResourceClass {
 			// and let the transaction commit in the background
 			let resolved, sharedEntry: Entry;
 			let stagedWrite: any;
+			let omittedLocally = false;
 			let removedRecordWithBlobs;
 			const commitPromise = transaction(sourceContext, async (_txn) => {
 				const start = performance.now();
@@ -16202,6 +16226,11 @@ export function makeTable(options): TableResourceClass {
 				let hasChanges, invalidated;
 				try {
 					updatedRecord = await throttledCallToSource(source, id, sourceContext, existingEntry);
+					if (updatedRecord === SOURCE_DECLINED) {
+						// a declined reload says nothing of whether the source still has the record
+						if (awaitsStore) throw new ServerError(`The source of ${tableName} declined to load record ${id}`, 503);
+						updatedRecord = undefined;
+					}
 					invalidated = metadataFlags & INVALIDATED;
 					const reportedVersion = sourceContext.lastModified;
 					const validReportedVersion =
@@ -16365,7 +16394,7 @@ export function makeTable(options): TableResourceClass {
 						sharedEntry = resolvedEntry;
 						if (!requesterPin) moveClockPast(requesterLink?.transaction, resolvedVersion);
 					}
-					resolve(resolvedEntry);
+					if (!awaitsStore) resolve(resolvedEntry);
 				} catch (error) {
 					// A source may reject with anything at all, so deciding how to settle is itself
 					// fallible: `message` is not assignable on every error (a DOMException from
@@ -16426,6 +16455,7 @@ export function makeTable(options): TableResourceClass {
 					nodeName: 'source',
 					commit: (_txnTime, existingEntry, _retry, transaction: any) => {
 						sourceWrite.skipped = false; // reset on each retry; cleanup happens after commit if still true
+						omittedLocally = false;
 						removedRecordWithBlobs = undefined;
 						const racedVersion = existingEntry?.version;
 						// A first fill may replace a record that raced it only when its candidate version strictly
@@ -16481,6 +16511,7 @@ export function makeTable(options): TableResourceClass {
 									// if we aren't in the residency list, specify that our local record should be omitted or be partial
 									auditRecord = recordToStore;
 									omitLocalRecord = true;
+									omittedLocally = true;
 									recordToStore = (residencyPolicy ? !hasSecondaryIndices() : TableResource.getResidencyById)
 										? undefined
 										: residencyStub(auditRecord, id);
@@ -16600,6 +16631,19 @@ export function makeTable(options): TableResourceClass {
 			when(
 				commitPromise,
 				() => {
+					if (awaitsStore) {
+						if (stagedWrite?.skipped === false && !omittedLocally) resolve(sharedEntry);
+						else {
+							const reason = omittedLocally
+								? 'this node is outside its residency'
+								: stagedWrite
+									? 'another write of the record came first'
+									: 'nothing was written';
+							reject(
+								new ServerError(`Record ${id} reloaded from the source of ${tableName} was not stored: ${reason}`)
+							);
+						}
+					}
 					if (sharedEntry && (!stagedWrite || stagedWrite.skipped === false)) {
 						fill.outcome = sharedEntry;
 						fill.unstoredRecord = !stagedWrite && (sharedEntry.value != null || existingEntry != null);
@@ -16618,7 +16662,8 @@ export function makeTable(options): TableResourceClass {
 					const dropped = disposed && error?.code === 'ERR_COLUMN_FAMILY_DROPPED';
 					if (!dropped) warnWaitersOfFailedFill(fill, id, error);
 					releaseFill();
-					if (resolved && !dropped) logger.error?.('Error committing cache update', error);
+					if (awaitsStore) reject(error);
+					else if (resolved && !dropped) logger.error?.('Error committing cache update', error);
 					// else the error was already propagated as part of the promise that we returned
 				}
 			);

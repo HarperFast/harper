@@ -341,6 +341,8 @@ Called for WebSocket and Server-Sent Events connections. `incomingMessages` is p
 
 Marks the specified record as invalid in a caching table, so it will be reloaded from the source on next access.
 
+To invalidate many records at once, or to refresh them from the source while their cached copies keep serving reads, use the [`invalidate` operation](../operations-api/operations.md#invalidate).
+
 ---
 
 ### `sourcedFrom(Resource, options?)`
