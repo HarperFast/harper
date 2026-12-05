@@ -221,7 +221,7 @@ Unless `retain_previous` is `false`, the startup first takes a managed backup of
 
 #### Failed attempts
 
-A startup that cannot apply the restore records the error, leaves the database unloaded, and tries again at the next restart, up to 3 attempts. After the third, or at once if the node has [replication peers](#replication-peers), the restore stops and its job ends in `ERROR`. The database stays unloaded until one of these finishes or withdraws it:
+A startup that cannot apply the restore records the error, leaves the database unloaded, and tries again at the next restart, up to 3 attempts. After the third, or at once if the node has [replication peers](#replication-peers) or the backup has more blob roots than this start's [`storage.blobPaths`](../configuration/options.md#storage), the restore stops and its job ends in `ERROR`. The database stays unloaded until one of these finishes or withdraws it:
 
 - `resume: true` runs it again with the options it was requested with and its attempt count reset, and restarts Harper. Its job continues the restore, and the earlier job, if it had not already failed, ends in `ERROR`.
 - Another request with `on_restart: true` replaces the pending restore, with the same or another `backup_id`. This is also how to change an option. The replaced restore's job ends in `ERROR`.
