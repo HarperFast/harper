@@ -297,9 +297,11 @@ atomically only after both phases are durable; a failed snapshot rolls the engin
 backup with no manifest is incomplete: `list_backups` hides it and `verify_backup`/`restore_backup`
 reject it. Restore uses the manifest's `blobs` flag, not a snapshot directory's presence. An
 engine-only backup or archive still records the source's `blob_root_count`, since its records address
-those roots by index and nothing else in it says how many there were. A live producer counts the
-roots its open handle resolved (`liveBlobRoots`): those assign `storageIndex`, and configuration can
-differ from them until a restart. Admission refuses a higher count
+those roots by index and nothing else in it says how many there were. The count is the layout the
+producer sees: the roots a resolved handle assigns `storageIndex` from (`liveBlobRoots`), else
+configuration. It is not the highest index in the data, so a `storage.blobPaths` shortened without a
+restart can still yield a short count from a `create_backup` job, whose fresh handle reads the file;
+that restore then fails its proof naming the index. Admission refuses a higher count
 than the target's before anything is replaced (`assertBlobSnapshotRestorable`, `admitManifest`, and
 `verifyStagedSwap` again at apply). A recorded 0 is read as unknown: backups made before this say it. Engine/blob
 point-in-time skew remains best-effort: blob writes are not frozen.

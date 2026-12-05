@@ -76,12 +76,27 @@ describe('restored blob assessment', function () {
 				);
 				await assert.rejects(
 					assessBlobReferences({ [name]: Table }),
-					/Could not read record \d+ of table \w+ .*while checking its blob references: Blob \w+ is stored under blob path index 0/
+					/Could not read record 1 of table \w+ \(id 1\) while checking its blob references: Blob \w+ is stored under blob path index 0/
 				);
 			} finally {
 				for (const [store, paths] of resolved) databasePaths.set(store, paths);
 			}
 			assert.strictEqual(getFilePathForBlob(blob), path);
+		});
+
+		it('names a BigInt-keyed record in the proof error instead of failing to format its key', async function () {
+			const { name, Table } = newTable();
+			await Table.put({ id: 12345678901234567890n, blob: await createBlob(randomBytes(20000)) });
+			const resolved = [...databasePaths];
+			for (const [store] of resolved) databasePaths.set(store, []);
+			try {
+				await assert.rejects(
+					assessBlobReferences({ [name]: Table }),
+					/Could not read record 1 of table \w+ \(id 12345678901234567890n\) while checking its blob references: Blob \w+ is stored under blob path index 0/
+				);
+			} finally {
+				for (const [store, paths] of resolved) databasePaths.set(store, paths);
+			}
 		});
 	});
 

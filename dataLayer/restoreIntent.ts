@@ -810,25 +810,7 @@ export async function runRestartAttempt(found: RestoreReceipt): Promise<boolean>
 			);
 			return false;
 		}
-		if (receipt.state === 'pending' && receipt.retain_previous && receipt.pre_restore_backup_id === undefined) {
-			try {
-				receipt = await adoptOrTakePreRestoreBackup(lock, receipt);
-			} catch (error: any) {
-				// a conflict (a busy restore child slot, a held repository or engine lock) means something else holds
-				// what the copy needs, which a later attempt may not find
-				const cause = error?.cause ?? error;
-				if (!error?.preRestoreBackupFailed || cause?.statusCode === 409 || isRocksDbLockError(cause)) throw error;
-				// retrying reopens the same directory, so a database the backup cannot read stays unrestorable
-				// until the operator chooses to replace it without a copy
-				await failAttempt(
-					lock,
-					receipt,
-					`could not take the pre-restore backup (${error?.message ?? error}); to replace '${receipt.database}' without a rollback copy, request it again with retain_previous=false`,
-					true
-				);
-				return false;
-			}
-		}
+		// before the rollback copy: a source this instance cannot address fails the same way after it
 		const blobRoots = getBlobPathsForDatabaseName(receipt.database);
 		let source: Pick<ApplyOptions, 'manifest' | 'waived'>;
 		if (isStagedReceipt(receipt)) {
@@ -847,6 +829,25 @@ export async function runRestartAttempt(found: RestoreReceipt): Promise<boolean>
 				receipt.options.accept_incompatible_backup === true
 			);
 			await assertBlobSnapshotRestorable(receipt.backup_dir, receipt.backup_id!, blobRoots, source.manifest);
+		}
+		if (receipt.state === 'pending' && receipt.retain_previous && receipt.pre_restore_backup_id === undefined) {
+			try {
+				receipt = await adoptOrTakePreRestoreBackup(lock, receipt);
+			} catch (error: any) {
+				// a conflict (a busy restore child slot, a held repository or engine lock) means something else holds
+				// what the copy needs, which a later attempt may not find
+				const cause = error?.cause ?? error;
+				if (!error?.preRestoreBackupFailed || cause?.statusCode === 409 || isRocksDbLockError(cause)) throw error;
+				// retrying reopens the same directory, so a database the backup cannot read stays unrestorable
+				// until the operator chooses to replace it without a copy
+				await failAttempt(
+					lock,
+					receipt,
+					`could not take the pre-restore backup (${error?.message ?? error}); to replace '${receipt.database}' without a rollback copy, request it again with retain_previous=false`,
+					true
+				);
+				return false;
+			}
 		}
 		receipt = writeRestoreReceipt(lock, { ...receipt, state: 'applying' });
 		receipt = await applyProveAndCommit(lock, receipt, {

@@ -4095,6 +4095,16 @@ export interface BlobReferenceAssessment {
 const REPORTED_BLOB_FAILURES = 20;
 
 /**
+ * A record key for an error message. `JSON.stringify` cannot take a BigInt, even with a replacer:
+ * Harper's `BigInt.prototype.toJSON` (server/serverHelpers/JSONStream.ts) throws before it runs.
+ */
+function formatKey(key: unknown): string {
+	if (typeof key === 'bigint') return `${key}n`;
+	if (Array.isArray(key)) return `[${key.map(formatKey).join(',')}]`;
+	return JSON.stringify(key);
+}
+
+/**
  * Decodes every record of every table and resolves each file-backed blob reference, for a restore that
  * must not publish a generation it cannot read. Unlike {@link findIncompleteBlobRefs}, a record that
  * cannot be decoded is an error rather than a skip. `resolvePath` moves each reference's path before its
@@ -4122,6 +4132,7 @@ export async function assessBlobReferences(
 		const table = database[tableName];
 		let scanned = 0;
 		let entry: any;
+		let inEntry = false;
 		const entries = table.primaryStore.getRange({ versions: true, snapshot: false })[Symbol.iterator]();
 		try {
 			// strict only for the synchronous read of each entry: the scan yields between entries, and
@@ -4129,6 +4140,7 @@ export async function assessBlobReferences(
 			for (let step = decodeStrictly(() => entries.next()); !step.done; step = decodeStrictly(() => entries.next())) {
 				entry = step.value;
 				scanned++;
+				inEntry = true;
 				const value = entry.value;
 				if (entry.metadataFlags & HAS_BLOBS && value) {
 					const references: { path: string; size?: number }[] = [];
@@ -4152,15 +4164,16 @@ export async function assessBlobReferences(
 						}
 					}
 				}
+				inEntry = false;
 				if (++i % 1000 === 0) await rest();
 			}
 		} catch (error) {
-			// a blob under a blob path this instance lacks explains itself, and the caller reports only this message
+			// the caller reports only this message, so carry a missing blob path's explanation into it
 			const reason = error instanceof ServerError ? `: ${error.message}` : '';
-			throw new Error(
-				`Could not read record ${scanned + 1} of table ${tableName}${entry ? ` (after id ${JSON.stringify(entry.key)})` : ''} while checking its blob references${reason}`,
-				{ cause: error }
-			);
+			const where = inEntry
+				? `record ${scanned} of table ${tableName} (id ${formatKey(entry.key)})`
+				: `record ${scanned + 1} of table ${tableName}${entry ? ` (after id ${formatKey(entry.key)})` : ''}`;
+			throw new Error(`Could not read ${where} while checking its blob references${reason}`, { cause: error });
 		} finally {
 			entries.return?.();
 		}

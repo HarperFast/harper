@@ -428,9 +428,9 @@ export async function assertBackupStillPresent(
 
 /**
  * The blob roots an open database writes through: a record's `storageIndex` is a position in the
- * list its handle resolved, which can differ from current configuration until a restart. An
- * engine-only manifest's `blob_root_count` must count that list, or a restore onto fewer paths
- * passes admission. Configuration answers for a handle that has not resolved its roots yet.
+ * list its handle resolved, which can differ from current configuration until a restart. Only a
+ * handle that has resolved them (a request thread's, for `get_backup`) has that list; a `create_backup`
+ * job's fresh handle falls back to configuration as it reads it now.
  */
 function liveBlobRoots(rootStore: RocksDatabase, databaseName: string): string[] {
 	return databasePaths.get(rootStore as never) ?? getBlobPathsForDatabaseName(databaseName);
@@ -445,11 +445,13 @@ async function finalizeBackup(
 	backupDir: string,
 	backupId: number,
 	databaseName: string,
-	blobRoots: string[],
+	rootStore: RocksDatabase | undefined,
 	blobs: boolean,
 	preRestoreFor?: string
 ): Promise<void> {
 	try {
+		// the offline producer has no live handle, so configuration is all it can count
+		const blobRoots = rootStore ? liveBlobRoots(rootStore, databaseName) : getBlobPathsForDatabaseName(databaseName);
 		// Before the snapshot so gigabytes are not copied for a backup already gone, and after it
 		// because that copy is the longest stretch an outside writer could remove it in.
 		await assertBackupStillPresent(backupDir, backupId, databaseName);
@@ -532,7 +534,7 @@ export async function createBackup(request: any) {
 			} catch (error) {
 				throw mapLockedError(error, databaseName);
 			}
-			await finalizeBackup(backupDir, id, databaseName, liveBlobRoots(rootStore, databaseName), !excludeBlobs);
+			await finalizeBackup(backupDir, id, databaseName, rootStore, !excludeBlobs);
 			return id;
 		},
 		true
@@ -1467,14 +1469,7 @@ async function backupDatabaseDirectory(
 				} catch (error) {
 					throw mapLockedError(error, databaseName);
 				}
-				await finalizeBackup(
-					backupDir,
-					id,
-					databaseName,
-					getBlobPathsForDatabaseName(databaseName),
-					blobs,
-					preRestoreFor
-				);
+				await finalizeBackup(backupDir, id, databaseName, undefined, blobs, preRestoreFor);
 				return id;
 			},
 			true

@@ -324,8 +324,8 @@ async function snapshotRootIndices(snapshotDir: string): Promise<number[]> {
  * roots as the backup before restoring. Callers invoke this ahead of the engine restore so a mismatch
  * never purges the database.
  *
- * An engine-only backup has no snapshot to count, so its root count is the one its manifest recorded.
- * One made before that count was recorded says 0, or has no `producer`: unknown, and admitted.
+ * An engine-only backup made before its manifest recorded the count says 0, or has no `producer`:
+ * unknown, and admitted.
  */
 export async function assertBlobSnapshotRestorable(
 	backupDir: string,
@@ -335,7 +335,8 @@ export async function assertBlobSnapshotRestorable(
 ): Promise<void> {
 	const indices = await snapshotRootIndices(blobSnapshotDir(backupDir, backupId));
 	let sourceRoots = indices.length > 0 ? indices[indices.length - 1] + 1 : 0;
-	const producer = manifest?.blobs === false ? manifest.producer : undefined;
+	// the apply step treats any falsy `blobs` as engine-only, so admission must too
+	const producer = manifest && !manifest.blobs ? manifest.producer : undefined;
 	const recorded = producer ? producer.blob_root_count : 0;
 	if (!(Number.isSafeInteger(recorded) && recorded >= 0)) {
 		throw new ClientError(`Cannot restore backup ${backupId}: its manifest has no valid 'blob_root_count'`);
