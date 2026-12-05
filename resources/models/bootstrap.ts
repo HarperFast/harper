@@ -548,7 +548,6 @@ function retireSlot(key: string, slot: InstalledSlot): void {
 	restoreSuppressedHelper(slot.kind, slot.logicalName);
 }
 
-/** The `${VAR}` credential field `slot` was built from whose variable is now unset or empty, if any. */
 function withdrawnCredential(entry: ModelEntry, config: ModelEntry, slot: InstalledSlot): string | undefined {
 	let applied: Record<string, unknown> | undefined;
 	let built: Record<string, unknown> | undefined;
