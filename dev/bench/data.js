@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796461505650,
+  "lastUpdate": 1796461510775,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -40122,6 +40122,53 @@ window.BENCHMARK_DATA = {
           {
             "name": "concurrent-rw read p99",
             "value": 1435.7,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Kris Zyp",
+            "username": "kriszyp",
+            "email": "kriszyp@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "84842fb243d6bf84dc2f399acbd2f43fe48726e5",
+          "message": "Merge pull request #5221 from HarperFast/fix/copied-delete-boundary-fill-race\n\nWait for a source fill to commit in the copied-delete boundary cross-worker test",
+          "timestamp": "2026-12-05T01:20:06Z",
+          "url": "https://github.com/HarperFast/harper/commit/84842fb243d6bf84dc2f399acbd2f43fe48726e5"
+        },
+        "date": 1796461509290,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "ttl-churn peak size",
+            "value": 26295.59,
+            "unit": "MB"
+          },
+          {
+            "name": "ttl-churn final size",
+            "value": 26295.59,
+            "unit": "MB"
+          },
+          {
+            "name": "concurrent-rw read p50",
+            "value": 463.5,
+            "unit": "ms"
+          },
+          {
+            "name": "concurrent-rw read p95",
+            "value": 2534.6,
+            "unit": "ms"
+          },
+          {
+            "name": "concurrent-rw read p99",
+            "value": 3369.1,
             "unit": "ms"
           }
         ]
