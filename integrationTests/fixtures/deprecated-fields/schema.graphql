@@ -1,0 +1,7 @@
+type DeprecatedProduct @table @export {
+	sku: ID @primaryKey
+	title: String
+	"The display name."
+	name: String @deprecated(reason: "renamed to title", sunset: "2027-06-01")
+	legacyCode: String @indexed @deprecated
+}
