@@ -83,9 +83,11 @@ models:
       model: claude-opus-5-5
 ```
 
-Set `ANTHROPIC_API_KEY` as a global secret and restart Harper; the model registers with the stored key. A changed or deleted secret reaches the model on the next restart.
+Set `ANTHROPIC_API_KEY` as a global secret and restart Harper; the model registers with the stored key. A changed or deleted secret reaches the model when Harper is next stopped and started.
 
-<VersionBadge type="changed" version="v5.5.0" /> A `restart_service` of `http_workers` also delivers it, on the main thread as well as the workers: a model built with the old key is rebuilt with the new one, and one whose key was deleted is removed. Earlier releases rebuilt the workers' models only, so a model called from the main thread kept the old key until Harper restarted.
+<VersionBadge type="changed" version="v5.5.0" /> A `restart_service` of `http_workers` also delivers it, on the main thread as well as the workers: a model built with the old key is rebuilt with the new one, and one whose key was deleted or set to an empty value is removed. Earlier releases rebuilt the workers' models only, so a model called from the main thread kept the old key until Harper restarted.
+
+An in-band restart does not deliver a change to a secret that was already set, and neither does a `restart_service` after one. See [How each tier sees a change](#how-each-tier-sees-a-change).
 
 ### Create a scoped secret and grant it
 
@@ -258,7 +260,9 @@ The two tiers observe changes differently:
 
 **Scoped-tier** consumers see grants, rotations, revokes, and late-arriving custody take effect live, through the accessor or a subscription.
 
-**Global-tier** secrets are materialized into `process.env` once at startup, before components load, and are deliberately **not** re-materialized under running code: child processes inherit `process.env`, and the "a pre-existing real environment variable always wins" precedence must hold. A change to a global secret — or custody that only came up after boot — heals on the next **restart or component reload**, when the store is re-read.
+**Global-tier** secrets are materialized into `process.env` once at startup, before components load, and are deliberately **not** re-materialized under running code: child processes inherit `process.env`, and the "a pre-existing real environment variable always wins" precedence must hold. A change to a global secret — or custody that only came up after boot — heals on the next **component reload**, or when Harper is **stopped and started**, when the store is re-read.
+
+An in-band restart — the [`restart`](../operations-api/operations.md#restart) operation, or `harper restart`, which asks for the same restart — does not heal a global secret that was already set. The new process inherits the old value in its environment and treats it as a real environment variable, which wins. It keeps that value through every later reload, until Harper is stopped and started: a rotated value is ignored, and a deleted or descoped secret stays in `process.env` ([harper#4466](https://github.com/HarperFast/harper/issues/4466)). A secret that was not set before the restart is delivered.
 
 ## Client-side encryption (encrypt before it leaves the client)
 
