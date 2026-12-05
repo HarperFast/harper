@@ -207,9 +207,11 @@ describe('WAF IPv4-mapped IPv6 addresses', () => {
 		assert.deepStrictEqual(matchedIds(matcher, { ip: '198.51.101.0' }), []);
 	});
 
-	it('does not fold a mapped rule address that carries a zone', () => {
+	it('folds a zoned mapped host but not a zoned mapped prefix', () => {
 		const zoned = compileRules([{ ...BASE, id: 'zoned', match: { ip: '::ffff:c000:201%/96' } }]);
 		assert.deepStrictEqual(matchedIds(zoned, { ip: '203.0.113.9' }), []);
+		const zonedHost = compileRules([{ ...BASE, id: 'zoned-host', match: { ip: '::ffff:c000:201%eth0' } }]);
+		assert.deepStrictEqual(matchedIds(zonedHost, { ip: '192.0.2.1' }), ['zoned-host']);
 	});
 
 	it('keeps an IPv6 prefix shorter than /96 an IPv6-only rule', () => {

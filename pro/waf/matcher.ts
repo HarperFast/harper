@@ -465,8 +465,8 @@ export function parseCidr(cidr: string): ParsedCidr | null {
 	if (bits === -1) bits = 128;
 	if (bits > 128) return null;
 	// a shorter prefix spans more than the mapped range, so it stays an IPv6 rule; parseIpv6 drops a zone,
-	// which names no IPv4 client
-	const mapped = address.indexOf('%') === -1 ? mappedIpv4(v6) : -1;
+	// which must not widen a mapped prefix into all of IPv4
+	const mapped = bits === 128 || address.indexOf('%') === -1 ? mappedIpv4(v6) : -1;
 	if (mapped !== -1 && bits >= 96) return ipv4Interval(mapped, bits - 96);
 	const mask = bits === 0 ? 0n : (IPV6_ALL_ONES << BigInt(128 - bits)) & IPV6_ALL_ONES;
 	return { kind: 'v6', value: v6 & mask, mask, bits };
@@ -537,8 +537,7 @@ export interface QueryViews {
  */
 export function parseQueryViews(query: string): QueryViews {
 	const once = new Map<string, string | string[]>();
-	const mayDecodeTwice = query.indexOf('%') !== -1;
-	const twicePairs: string[] = [];
+	const twicePairs: string[] | null = query.indexOf('%') === -1 ? null : [];
 	let twiceDiffers = false;
 	for (const pair of query.split('&')) {
 		if (pair.length === 0) continue;
@@ -551,13 +550,13 @@ export function parseQueryViews(query: string): QueryViews {
 		const name = percentDecodeOnce(spacedName, false);
 		const value = percentDecodeOnce(spacedValue, false);
 		addQueryValue(once, name, value);
-		if (!mayDecodeTwice) continue;
+		if (twicePairs === null) continue;
 		const twiceName = name === spacedName ? name : percentDecodeOnce(name, true);
 		const twiceValue = value === spacedValue ? value : percentDecodeOnce(value, true);
 		twicePairs.push(twiceName, twiceValue);
 		if (twiceName !== name || twiceValue !== value) twiceDiffers = true;
 	}
-	if (!twiceDiffers) return { once, twice: null };
+	if (twicePairs === null || !twiceDiffers) return { once, twice: null };
 	const twice = new Map<string, string | string[]>();
 	for (let i = 0; i < twicePairs.length; i += 2) addQueryValue(twice, twicePairs[i], twicePairs[i + 1]);
 	return { once, twice };
