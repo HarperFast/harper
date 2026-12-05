@@ -384,12 +384,12 @@ describe('Subscription positions per transaction log (harper#3790)', function ()
 			iterator.next();
 			await applyFromOrigin(T, peer, base + 20, 'k20');
 			iterator.next();
-			assert.strictEqual(range.lastLogName(), undefined);
+			assert.strictEqual(range.lastPositionBefore(), undefined);
 			range.trackPositions(true);
 			range.trackPositions(false);
 			await applyFromOrigin(T, peer, base + 30, 'k30');
 			iterator.next();
-			assert.strictEqual(range.lastLogName(), undefined);
+			assert.strictEqual(range.lastPositionBefore(), undefined);
 		});
 
 		it('resumes after the transaction a position names only while the log holds it there', async () => {
