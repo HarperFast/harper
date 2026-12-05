@@ -54,7 +54,7 @@ const blobBackupModule = require('#js/dataLayer/blobBackup');
 const { blobSnapshotDir } = blobBackupModule;
 const { deleteBackupManifest, isBackupComplete } = require('#src/dataLayer/backupManifest');
 const backupManifestModule = require('#src/dataLayer/backupManifest');
-const { databasePaths, getBlobPathsForDatabaseName } = require('#src/resources/blob');
+const { getBlobPathsForDatabaseName } = require('#src/resources/blob');
 
 // managed-backup ops self-enforce super_user (see requireSuperUser in rocksdbBackup.ts); requests
 // in the online-operation tests below must therefore carry a super_user role.
@@ -2462,9 +2462,9 @@ describe('rocksdbBackup', function () {
 			}
 		});
 
-		it("counts the larger of the open handle's blob roots and configuration in an engine-only manifest", async function () {
+		it('records the unknown count in an engine-only archive when storage.blobPaths names no usable path', async function () {
 			this.timeout(30000);
-			const MANIFEST_DB = `${DB_NAME}-archive-manifest-handle-roots`;
+			const MANIFEST_DB = `${DB_NAME}-archive-manifest-unusable-paths`;
 			const dir = join(storageDir, MANIFEST_DB);
 			const seed = RocksDatabase.open(dir);
 			try {
@@ -2474,34 +2474,15 @@ describe('rocksdbBackup', function () {
 			}
 
 			const store = RocksDatabase.open(dir);
-			const configured = getBlobPathsForDatabaseName(MANIFEST_DB);
-			const recordedCount = async () => {
-				const entries = await extractTarNames(createBackupStream(store, MANIFEST_DB, false, true));
-				return parseArchiveManifest(entries.get(ARCHIVE_MANIFEST_ENTRY).toString('utf8')).blob_root_count;
-			};
+			const configured = env.get(CONFIG_PARAMS.STORAGE_BLOBPATHS);
+			env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, true);
 			try {
-				databasePaths.set(store, [...configured, join(storageDir, 'handle-root-1')]);
-				assert.strictEqual(
-					await recordedCount(),
-					configured.length + 1,
-					'configuration shortened since the handle resolved'
-				);
-				databasePaths.set(store, []);
-				assert.strictEqual(
-					await recordedCount(),
-					configured.length,
-					'configuration lengthened since the handle resolved'
-				);
-				const configuredSetting = env.get(CONFIG_PARAMS.STORAGE_BLOBPATHS);
-				env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, true);
-				try {
-					databasePaths.set(store, ['handle-root-0', 'handle-root-1']);
-					assert.strictEqual(await recordedCount(), 2, 'a storage.blobPaths no path can be joined from');
-				} finally {
-					env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, configuredSetting);
-				}
+				const entries = await extractTarNames(createBackupStream(store, MANIFEST_DB, false, true));
+				const manifest = parseArchiveManifest(entries.get(ARCHIVE_MANIFEST_ENTRY).toString('utf8'));
+				assert.strictEqual(manifest.blobs, false);
+				assert.strictEqual(manifest.blob_root_count, 0);
 			} finally {
-				databasePaths.delete(store);
+				env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, configured);
 				store.close();
 				rmSync(dir, { recursive: true, force: true });
 			}

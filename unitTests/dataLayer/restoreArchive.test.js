@@ -34,7 +34,6 @@ const {
 } = require('#src/resources/databases');
 const {
 	createBlob,
-	databasePaths,
 	decodeFromDatabase,
 	getBlobPathsForDatabaseName,
 	getFilePathForBlob,
@@ -1006,17 +1005,19 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 		});
 
 		it('from a database with more blob paths than this instance is refused at its manifest, and changes nothing', async function () {
+			const configured = env.get(CONFIG_PARAMS.STORAGE_BLOBPATHS);
 			const fixture = await engineOnlyDatabase();
 			const Items = getDatabases()[fixture.name].Items;
-			const rootStore = Items.primaryStore.rootStore;
-			const resolved = databasePaths.get(rootStore);
 			let archive;
-			databasePaths.set(rootStore, [join(fixture.dir, 'blob-path-0'), join(fixture.dir, 'blob-path-1')]);
+			// only the manifest reads configuration here: the open database keeps the blob roots it resolved
+			env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, [
+				join(fixture.dir, 'blob-path-0'),
+				join(fixture.dir, 'blob-path-1'),
+			]);
 			try {
 				archive = await archiveOf(Items, fixture.name, { excludeBlobs: true });
 			} finally {
-				if (resolved) databasePaths.set(rootStore, resolved);
-				else databasePaths.delete(rootStore);
+				env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, configured);
 			}
 			const blobsBefore = blobFilesOf(fixture.name);
 			await assert.rejects(
