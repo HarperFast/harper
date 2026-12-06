@@ -441,8 +441,8 @@ class Delivery {
 	topicId: any;
 	recordTopic: string | undefined;
 	scope: AsyncResource | undefined;
-	/** Cleared once returned, so the stream's iterator is returned only once. */
-	declare iterator: AsyncIterator<any> | undefined;
+	/** null once returned or ended, so the session returns it at most once. */
+	declare iterator: AsyncIterator<any> | null | undefined;
 	/** Set when the session releases an iterated subscription: what a read still pending then (a generator's) returns is not sent. */
 	declare retired: boolean | undefined;
 	declare onClose: (() => void) | undefined;
@@ -928,10 +928,22 @@ class SubscriptionsSession {
 			(this.iterated ??= new Map()).set(subscription, delivery);
 			// an iterable can make a fresh iterator per call, and only the one this loop reads releases what it holds
 			const iterator = subscription[Symbol.asyncIterator]();
-			delivery.iterator = iterator;
+			// a release while it was made left it to this loop
+			if (delivery.iterator === undefined) delivery.iterator = iterator;
 			// not `for await`: leaving one returns the iterator, which a release may already have returned
 			while (!delivery.retired) {
-				const step = await iterator.next();
+				let step;
+				try {
+					step = await iterator.next();
+				} catch (error) {
+					// a failed read ends the iterator, as it does for `for await`
+					ended = true;
+					throw error;
+				}
+				if (typeof step !== 'object' || step === null) {
+					ended = true;
+					throw new TypeError('An MQTT subscription iterator returned a result that is not an object');
+				}
 				if (step.done) {
 					ended = true;
 					break;
@@ -940,7 +952,7 @@ class SubscriptionsSession {
 				try {
 					let result = this.sendUpdate(delivery, step.value);
 					if (typeof result?.then === 'function') result = await result;
-					if (result === false) break;
+					if (result === false || delivery.retired) break;
 					if (result !== SKIPPED) {
 						const pause = this.pace(delivery.qos);
 						if (pause) await pause;
@@ -955,10 +967,11 @@ class SubscriptionsSession {
 			if (delivery.retired) trace('A released MQTT subscription ended with an error', error);
 			else this.subscriptionFailed(subscription, error);
 		} finally {
-			if (this.iterated?.get(subscription) === delivery) this.iterated.delete(subscription);
 			settleRelease(this.sessionId, subscription, stopListening, delivery);
-			// stopping before the stream ends returns its iterator, as leaving a for await does
-			if (!ended) settleRelease(this.sessionId, subscription, returnIterator, delivery);
+			// stopping before the stream ends returns its iterator, as leaving a for await does; the delivery stays
+			// registered, so a release after this does not return the stream again
+			if (ended) delivery.iterator = null;
+			else settleRelease(this.sessionId, subscription, returnIterator, delivery);
 		}
 	}
 	/**
@@ -972,11 +985,8 @@ class SubscriptionsSession {
 			this.iterated.delete(subscription);
 			settleRelease(this.sessionId, subscription, stopListening, iterated);
 		}
-		const consumer = subscription.consumer;
-		const pulled = consumer instanceof Delivery && consumer.session === this;
 		settleRelease(this.sessionId, subscription, releaseStream, iterated);
-		// a pulled delivery stops only when its queue closes, whatever the stream's own end() did
-		if (pulled) settleRelease(this.sessionId, subscription, closePulled);
+		settleRelease(this.sessionId, subscription, closePulled, this);
 	}
 	resume() {
 		// nothing to do in a clean session
@@ -1200,16 +1210,21 @@ class SubscriptionsSession {
 }
 /** The stream's own release, in the order MCP releases a custom one (harper#3257). */
 function releaseStream(subscription: any, delivery: Delivery | undefined) {
+	// after end(), the session's loop still returns its own iterator when it stops, as leaving a for await did
 	if (typeof subscription.end === 'function') return subscription.end();
-	if (typeof delivery?.iterator?.return === 'function') return returnIterator(subscription, delivery);
-	if (typeof subscription.return === 'function') return subscription.return();
+	if (delivery) {
+		const iterator = delivery.iterator;
+		// none yet (its loop returns it once made), or already returned or ended
+		if (!iterator) return;
+		if (typeof iterator.return === 'function') return returnIterator(subscription, delivery);
+	} else if (typeof subscription.return === 'function') return subscription.return();
 	if (typeof subscription.close === 'function') return subscription.close();
 }
 
 function returnIterator(_subscription: any, delivery: Delivery) {
 	const iterator = delivery.iterator;
 	if (!iterator) return;
-	delivery.iterator = undefined;
+	delivery.iterator = null;
 	return iterator.return?.();
 }
 
@@ -1220,18 +1235,26 @@ function stopListening(subscription: any, delivery: Delivery) {
 	subscription.removeListener?.('close', onClose);
 }
 
-function closePulled(subscription: any) {
-	if (!subscription.closed) subscription.close();
+/** A pulled delivery stops only when its queue closes, whatever the stream's own end() did. */
+function closePulled(subscription: any, session: SubscriptionsSession) {
+	const consumer = subscription.consumer;
+	if (
+		typeof subscription.end === 'function' &&
+		consumer instanceof Delivery &&
+		consumer.session === session &&
+		!subscription.closed
+	)
+		subscription.close();
 }
 
 function settleRelease(
 	sessionId: string,
 	subscription: any,
-	release: (subscription: any, delivery?: Delivery) => any,
-	delivery?: Delivery
+	release: (subscription: any, argument?: any) => any,
+	argument?: any
 ) {
 	try {
-		const releasing = release(subscription, delivery);
+		const releasing = release(subscription, argument);
 		if (typeof releasing?.then === 'function')
 			releasing.then(undefined, (error) => releaseFailed(sessionId, subscription, error));
 	} catch (error) {
