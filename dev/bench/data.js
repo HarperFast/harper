@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796541102970,
+  "lastUpdate": 1796541105995,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -24976,6 +24976,83 @@ window.BENCHMARK_DATA = {
           {
             "name": "E insert p99 — short ranges",
             "value": 119.05,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Kris Zyp",
+            "username": "kriszyp",
+            "email": "kriszyp@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "56a629742f62c4626a22079a8db750768683a0f0",
+          "message": "Bring resources/DESIGN.md back within its byte budget (fix red lint on main) (#5249)\n\n* Bring resources/DESIGN.md back within its byte budget\n\n#4588 added a bullet that took the note to 40,972 bytes, 12 over its\n40,960 budget, so check:design-docs failed the Lint Source Code run on\nmain. Tighten that bullet's wording; the facts and test pointers stay.\n\nDispatch-Task: main-red-kriszyp_harper_e1985d34b_5684deb1\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Reword the onlyStartKey bullet for clarity, leaving 11 bytes of headroom\n\nDispatch-Task: main-red-kriszyp_harper_e1985d34b_5684deb1\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-06T01:23:37Z",
+          "url": "https://github.com/HarperFast/harper/commit/56a629742f62c4626a22079a8db750768683a0f0"
+        },
+        "date": 1796541105264,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "C read p99 — read only",
+            "value": 6.29,
+            "unit": "ms"
+          },
+          {
+            "name": "B read p99 — read mostly",
+            "value": 6.22,
+            "unit": "ms"
+          },
+          {
+            "name": "B update p99 — read mostly",
+            "value": 8.74,
+            "unit": "ms"
+          },
+          {
+            "name": "A read p99 — update heavy",
+            "value": 10.64,
+            "unit": "ms"
+          },
+          {
+            "name": "A update p99 — update heavy",
+            "value": 15.4,
+            "unit": "ms"
+          },
+          {
+            "name": "F read p99 — read-modify-write",
+            "value": 10.78,
+            "unit": "ms"
+          },
+          {
+            "name": "F rmw p99 — read-modify-write",
+            "value": 21.87,
+            "unit": "ms"
+          },
+          {
+            "name": "D read p99 — read latest",
+            "value": 7.48,
+            "unit": "ms"
+          },
+          {
+            "name": "D insert p99 — read latest",
+            "value": 9.13,
+            "unit": "ms"
+          },
+          {
+            "name": "E scan p99 — short ranges",
+            "value": 94.88,
+            "unit": "ms"
+          },
+          {
+            "name": "E insert p99 — short ranges",
+            "value": 133.22,
             "unit": "ms"
           }
         ]
