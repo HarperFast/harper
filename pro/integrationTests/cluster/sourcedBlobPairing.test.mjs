@@ -42,9 +42,9 @@ const BOOTSTRAP_PHASE_MS = 60000;
 // staged must fail inside the suite timeout rather than spend TRIALS x attempts x the barrier
 // window discovering it.
 const RESTAGE_BUDGET = 3;
-// A RocksDB fill version is a raw wall-clock sample, so two idle nodes woken by requests sent together
-// can mint the same one. `distinct` asks the second node only after the first node's fill has reached
-// the origin, which is after it minted its version, and this much later again.
+// A node mints its fill version before it calls the source, and on RocksDB from the wall clock itself, so
+// two idle nodes woken by requests sent together can mint the same version. `distinct` requests the second
+// fill this long after the first fill's source call reached the origin.
 const MINT_GAP_MS = 2;
 // The two race shapes the convergence claim has to hold for. They reach different arbiters, so a
 // regression in one is invisible to the other: `distinct` is settled by version ordering, while
@@ -391,10 +391,8 @@ async function releaseLateFill(ctx, id) {
 }
 
 /**
- * Requests node `first`'s fill, then the other node's once the first fill's source call is parked at the
- * origin and MINT_GAP_MS has passed, so the two fills mint their versions apart while the barrier still
- * makes them concurrent. Resolves with both responses in node order, or null when the first fill never
- * parked, which leaves nothing to race.
+ * Resolves with both fills' responses in node order, or null when the first fill did not stay parked at the
+ * origin long enough to race.
  */
 async function sequenceFills(ctx, id, fill, first) {
 	const firstFill = fill(first);
@@ -406,12 +404,16 @@ async function sequenceFills(ctx, id, fill, first) {
 	const deadline = Date.now() + BARRIER_MS;
 	while (!ctx.origin.trial(id)?.calls.length && !firstSettled && Date.now() < deadline) await delay(1);
 	const trial = ctx.origin.trial(id);
-	if (!trial?.calls.length || trial.released) {
+	const parked = () => trial.calls.length > 0 && !trial.released && !firstSettled;
+	if (parked()) await delay(MINT_GAP_MS);
+	if (!parked()) {
+		// a first fill that reaches the origin after this would otherwise wait out a fresh barrier timer
+		// past its own request timeout
+		ctx.origin.release(id);
 		// a failed first fill is a test failure, not a staging miss
 		await firstFill;
 		return null;
 	}
-	await delay(MINT_GAP_MS);
 	const fills = [];
 	fills[first] = firstFill;
 	fills[1 - first] = fill(1 - first);
@@ -566,7 +568,7 @@ function sourcedBlobPairing(ctx) {
 			const shape = {
 				...rest,
 				lastModified: rest.tied ? Date.now() - TIE_BACKDATE_MS : undefined,
-				// each node leads every other trial of a shape
+				// the node whose fill goes first alternates between `distinct` trials
 				first: Math.floor(trial / SHAPES.length) % 2,
 			};
 			let unstaged = await raceTrial(ctx, `${id}-${trial}`, shape);
