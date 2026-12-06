@@ -1,12 +1,12 @@
 const assert = require('node:assert');
-const { mkdtempSync, rmSync, writeFileSync } = require('node:fs');
-const { tmpdir } = require('node:os');
+const { mkdtempSync, rmSync, statSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { stringify } = require('yaml');
 const { RootConfigWatcher } = require('#src/config/RootConfigWatcher');
 const { atomicWriteFile } = require('#src/config/configUtils');
 const { waitFor } = require('../waitFor');
+const { PID_DIR_PATH } = require('../perPidRoot');
 
 // On darwin chokidar watches the file through kqueue, whose registration lands only at the next event
 // loop poll: a replace queued as a microtask from a `change` listener runs after chokidar re-watched the
@@ -18,7 +18,8 @@ describe('RootConfigWatcher after the config file is replaced inside a re-watch'
 	let watcher;
 
 	beforeEach(async () => {
-		directory = mkdtempSync(join(tmpdir(), 'harper.unit-test.root-config-replaced-inode-'));
+		// The checkout's filesystem rather than tmpdir(), which can be a tmpfs: ext4 reuses a freed inode number, tmpfs does not.
+		directory = mkdtempSync(join(PID_DIR_PATH, 'root-config-replaced-inode-'));
 		file = join(directory, 'harper-config.yaml');
 		atomicWriteFile(file, stringify({ value: 'initial' }));
 		watcher = new RootConfigWatcher(file);
@@ -72,23 +73,44 @@ describe('RootConfigWatcher after the config file is replaced inside a re-watch'
 		await assertLaterWriteDelivered(seen);
 	});
 
-	it('does not re-open the watch for a single replace', async () => {
+	it('keeps delivering writes after back-to-back replaces reuse the watched inode number', async () => {
+		const seen = [];
+		watcher.on('change', (config) => seen.push(config.value));
+		const watchedIno = statSync(file).ino;
+		atomicWriteFile(file, stringify({ value: 'first' }));
+		atomicWriteFile(file, stringify({ value: 'second' }));
+		const reused = statSync(file).ino === watchedIno;
+		await waitFor(() => seen.at(-1) === 'second', 5000);
+		await delay(500);
+		writeFileSync(file, stringify({ value: 'in-place' }));
+		await waitFor(() => seen.at(-1) === 'in-place', {
+			timeout: 5000,
+			message: () =>
+				`a write after two replaces was never delivered (inode number reused: ${reused}); saw ${JSON.stringify(seen)}`,
+		});
+	});
+
+	it('re-opens a native watch once for a single replace, and an in-place write not at all', async () => {
 		const seen = [];
 		watcher.on('change', (config) => seen.push(config.value));
 		atomicWriteFile(file, stringify({ value: 'first' }));
 		await waitFor(() => seen.includes('first'), 5000);
 		await delay(300);
-		assert.strictEqual(watcher._openCountForTests, 1);
+		const opens = process.platform === 'win32' ? 1 : 2;
+		assert.strictEqual(watcher._openCountForTests, opens);
 		writeFileSync(file, stringify({ value: 'in-place' }));
 		await waitFor(() => seen.at(-1) === 'in-place', 5000);
+		await delay(300);
+		assert.strictEqual(watcher._openCountForTests, opens);
 	});
 
 	it('does not re-open a watch that was closed while its verify-read was pending', async () => {
 		const seen = raceReplaceOnFirstChange('second');
 		atomicWriteFile(file, stringify({ value: 'first' }));
 		await waitFor(() => seen.includes('first'), 5000);
+		const opens = watcher._openCountForTests;
 		watcher.close();
 		await delay(300);
-		assert.strictEqual(watcher._openCountForTests, 1);
+		assert.strictEqual(watcher._openCountForTests, opens);
 	});
 });

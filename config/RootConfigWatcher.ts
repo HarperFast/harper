@@ -99,6 +99,11 @@ export class RootConfigWatcher extends EventEmitter {
 			// `ready` still queued on it would arm the gate on the replacement's behalf and the
 			// replacement's own `ready` would then be a no-op — leaving its scan window unre-read.
 			.on('ready', () => this.#handleArmed(generation));
+		// config/DESIGN.md: a native `rename` means the watched inode is gone
+		if (!this.#usingPolling && process.platform !== 'win32')
+			this.#watcher.on('raw', (event: string) => {
+				if (event === 'rename' && generation === this.#generation) this.#reopenWatcher();
+			});
 	}
 
 	#handleArmed(generation: number) {
