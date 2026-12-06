@@ -3,6 +3,7 @@ import { getConfigFilePath } from './configUtils.ts';
 import { readConfigFileSync } from './readConfigFileSync.ts';
 import { EventEmitter, once } from 'node:events';
 import { statSync, type Stats } from 'node:fs';
+import { normalize } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { parseConfigFile } from './parseConfigFile.ts';
 import {
@@ -100,10 +101,14 @@ export class RootConfigWatcher extends EventEmitter {
 			// replacement's own `ready` would then be a no-op — leaving its scan window unre-read.
 			.on('ready', () => this.#handleArmed(generation));
 		// config/DESIGN.md: a native `rename` means the watched inode is gone
-		if (!this.#usingPolling && process.platform !== 'win32')
-			this.#watcher.on('raw', (event: string) => {
-				if (event === 'rename' && generation === this.#generation) this.#reopenWatcher();
+		if (!this.#usingPolling && process.platform !== 'win32') {
+			// chokidar watches the parent directory while the file is missing, and reports each sibling's events too
+			const filePath = normalize(this.#watchPath);
+			this.#watcher.on('raw', (event: string, _path: string, details: { watchedPath?: string }) => {
+				if (event === 'rename' && details?.watchedPath === filePath && generation === this.#generation)
+					this.#reopenWatcher();
 			});
+		}
 	}
 
 	#handleArmed(generation: number) {
