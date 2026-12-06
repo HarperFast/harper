@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796461510775,
+  "lastUpdate": 1796541102970,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -10598,6 +10598,63 @@ window.BENCHMARK_DATA = {
           {
             "name": "workload E — Short ranges (95% scan / 5% insert)",
             "value": 2047.61,
+            "unit": "ops/sec"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Kris Zyp",
+            "username": "kriszyp",
+            "email": "kriszyp@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "56a629742f62c4626a22079a8db750768683a0f0",
+          "message": "Bring resources/DESIGN.md back within its byte budget (fix red lint on main) (#5249)\n\n* Bring resources/DESIGN.md back within its byte budget\n\n#4588 added a bullet that took the note to 40,972 bytes, 12 over its\n40,960 budget, so check:design-docs failed the Lint Source Code run on\nmain. Tighten that bullet's wording; the facts and test pointers stay.\n\nDispatch-Task: main-red-kriszyp_harper_e1985d34b_5684deb1\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Reword the onlyStartKey bullet for clarity, leaving 11 bytes of headroom\n\nDispatch-Task: main-red-kriszyp_harper_e1985d34b_5684deb1\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-06T01:23:37Z",
+          "url": "https://github.com/HarperFast/harper/commit/56a629742f62c4626a22079a8db750768683a0f0"
+        },
+        "date": 1796541099902,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "load — bulk insert",
+            "value": 12920.47,
+            "unit": "records/sec"
+          },
+          {
+            "name": "workload C — Read only (100% read)",
+            "value": 24794.02,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload B — Read mostly (95% read / 5% update)",
+            "value": 23354.56,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload A — Update heavy (50% read / 50% update)",
+            "value": 13639.55,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload F — Read-modify-write (50% read / 50% read-modify-write)",
+            "value": 10667.24,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload D — Read latest (95% read / 5% insert), read recently inserted",
+            "value": 22750.46,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload E — Short ranges (95% scan / 5% insert)",
+            "value": 3494.54,
             "unit": "ops/sec"
           }
         ]
