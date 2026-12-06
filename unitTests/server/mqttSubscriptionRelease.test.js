@@ -440,10 +440,65 @@ describe('MQTT releases a subscription whose stream has no end()', function () {
 				assert.deepStrictEqual(await subscribe(socket, topic, qos), [qos]);
 				await waitFor(() => streams[0]?.resolve);
 
-				// an Error ends the delivery, and the session with it
 				streams[0].resolve({ done: false, value: new Error('the stream failed') });
 				await ended(socket);
 				assert.strictEqual(streams[0].returns, 1);
+			});
+
+			it('is closed when the session ends after its delivery stopped, if its iterator has no return()', async () => {
+				const streams = [];
+				const topic = `${register(
+					class extends Resource {
+						subscribe() {
+							const stream = {
+								closed: false,
+								resolve: undefined,
+								close: () => (stream.closed = true),
+								[Symbol.asyncIterator]: () => ({
+									next: () => new Promise((resolve) => (stream.resolve = resolve)),
+								}),
+							};
+							streams.push(stream);
+							return stream;
+						}
+					}
+				)}/a`;
+				const socket = await client.connect(`release-stopped-close-${sequence}`, clean);
+				assert.deepStrictEqual(await subscribe(socket, topic, qos), [qos]);
+				await waitFor(() => streams[0]?.resolve);
+
+				streams[0].resolve({ done: false, value: new Error('the stream failed') });
+				await ended(socket);
+				assert.strictEqual(streams[0].closed, true);
+			});
+		});
+
+		describe(`a pulled queue with a return() of its own (${label})`, () => {
+			it('is closed by UNSUBSCRIBE, and nothing more is sent', async () => {
+				const queues = [];
+				const topic = `${register(
+					class extends Resource {
+						subscribe(request) {
+							const queue = super.subscribe(request);
+							queue.return = () => (queue.returnCalled = true);
+							queues.push(queue);
+							return queue;
+						}
+					}
+				)}/a`;
+				const socket = await client.connect(`release-queue-return-${sequence}`, clean);
+				assert.deepStrictEqual(await subscribe(socket, topic, qos), [qos]);
+				await waitFor(() => queues.length === 1);
+
+				assert.deepStrictEqual(await unsubscribe(socket, topic), [0]);
+				assert.strictEqual(queues[0].returnCalled, true);
+				assert.strictEqual(queues[0].closed, true, 'the queue was left open');
+				queues[0].send(LATE);
+				await new Promise((resolve) => setImmediate(resolve));
+				assert.deepStrictEqual(payloads(socket), []);
+
+				send(socket, { cmd: 'disconnect' });
+				await ended(socket);
 			});
 		});
 	}
