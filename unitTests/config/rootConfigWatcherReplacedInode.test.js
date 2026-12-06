@@ -5,6 +5,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { stringify } = require('yaml');
 const { RootConfigWatcher } = require('#src/config/RootConfigWatcher');
 const { atomicWriteFile } = require('#src/config/configUtils');
+const { _setRetryBudgetForTests } = require('#src/config/configReadRetry');
 const { waitFor } = require('../waitFor');
 const { PID_DIR_PATH } = require('../perPidRoot');
 
@@ -138,6 +139,8 @@ describe('RootConfigWatcher after the config file is replaced inside a re-watch'
 	it('holds a pending ready for the replacement watch when a replace lands during a boot read retry', async () => {
 		const bootFile = join(directory, 'boot.yaml');
 		writeFileSync(bootFile, 'value: [unclosed');
+		// the ladder must still be retrying when the repair lands, however slow the runner
+		_setRetryBudgetForTests(30_000);
 		const booting = new RootConfigWatcher(bootFile);
 		try {
 			let armedAtReady;
@@ -153,6 +156,7 @@ describe('RootConfigWatcher after the config file is replaced inside a re-watch'
 			assert.strictEqual(armedAtReady, true);
 		} finally {
 			booting.close();
+			_setRetryBudgetForTests();
 		}
 	});
 

@@ -154,6 +154,8 @@ export class RootConfigWatcher extends EventEmitter {
 		const generation = ++this.#generation;
 		this.#armGate.reset();
 		if (!this.#readyEmitted) this.#barrierOpen = false;
+		// the replacement's arming re-read covers it
+		this.#clearTrailingRead();
 		this.#watchedIno = undefined;
 		const previous = this.#watcher;
 		// Start close() from a microtask, so a synchronous throw cannot escape the caller (an 'error'
