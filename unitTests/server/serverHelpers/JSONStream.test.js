@@ -3,9 +3,23 @@
 const testUtils = require('../../testUtils.js');
 const { streamAsJSON } = require('#src/server/serverHelpers/JSONStream');
 const { waitFor } = require('../../waitFor');
+const assert = require('assert');
 testUtils.preTestPrep();
 
-const assert = require('assert');
+// on a slow runner a serializer pause can fill the readable before the row step a test expects to settle is pulled
+let CHECKS_BUDGET;
+try {
+	({ CHECKS_BUDGET } = require('#src/utility/eventLoopBudget'));
+	assert.strictEqual(typeof CHECKS_BUDGET, 'symbol');
+} catch (error) {
+	// a build that predates the budget has nothing to mark
+	if (error.code !== 'MODULE_NOT_FOUND') throw error;
+}
+function checksOwnBudget(iterable) {
+	if (CHECKS_BUDGET) iterable[CHECKS_BUDGET] = true;
+	return iterable;
+}
+
 function streamToJSON(stream) {
 	return new Promise((resolve, reject) => {
 		let buffers = [];
@@ -160,7 +174,7 @@ describe('Test JSONStream module ', () => {
 		it('fails while its consumer is backpressured, without closing the failed iterator again', async function () {
 			const rows = [];
 			let returned = false;
-			const iterable = {
+			const iterable = checksOwnBudget({
 				[Symbol.iterator]() {
 					return {
 						next() {
@@ -173,7 +187,7 @@ describe('Test JSONStream module ', () => {
 						},
 					};
 				},
-			};
+			});
 			const stream = streamAsJSON(iterable);
 			// row a flushes at once under the high-water mark; row b stays buffered until the long diagnostic
 			// flushes it and pushes the readable past the mark
@@ -496,7 +510,7 @@ describe('Test JSONStream module ', () => {
 
 		function asyncRows(count, step) {
 			let pulled = 0;
-			return {
+			return checksOwnBudget({
 				[Symbol.asyncIterator]() {
 					return {
 						next() {
@@ -505,7 +519,7 @@ describe('Test JSONStream module ', () => {
 						},
 					};
 				},
-			};
+			});
 		}
 		function withinSeconds(promise, seconds, what) {
 			let timer;
