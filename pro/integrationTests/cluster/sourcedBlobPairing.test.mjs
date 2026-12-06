@@ -42,9 +42,9 @@ const BOOTSTRAP_PHASE_MS = 60000;
 // staged must fail inside the suite timeout rather than spend TRIALS x attempts x the barrier
 // window discovering it.
 const RESTAGE_BUDGET = 3;
-// A node mints its fill version before it calls the source, and on RocksDB from the wall clock itself, so
-// two idle nodes woken by requests sent together can mint the same version. `distinct` requests the second
-// fill this long after the first fill's source call reached the origin.
+// A node mints its fill version before it calls the source, so two idle nodes woken by requests sent
+// together can mint the same version. `distinct` requests the second fill this long after the first
+// fill's source call reached the origin.
 const MINT_GAP_MS = 2;
 // The two race shapes the convergence claim has to hold for. They reach different arbiters, so a
 // regression in one is invisible to the other: `distinct` is settled by version ordering, while
@@ -417,7 +417,13 @@ async function sequenceFills(ctx, id, fill, first) {
 	const fills = [];
 	fills[first] = firstFill;
 	fills[1 - first] = fill(1 - first);
-	return Promise.all(fills);
+	try {
+		return await Promise.all(fills);
+	} catch (error) {
+		ctx.origin.release(id);
+		await Promise.allSettled(fills);
+		throw error;
+	}
 }
 
 /**
@@ -568,7 +574,6 @@ function sourcedBlobPairing(ctx) {
 			const shape = {
 				...rest,
 				lastModified: rest.tied ? Date.now() - TIE_BACKDATE_MS : undefined,
-				// the node whose fill goes first alternates between `distinct` trials
 				first: Math.floor(trial / SHAPES.length) % 2,
 			};
 			let unstaged = await raceTrial(ctx, `${id}-${trial}`, shape);
