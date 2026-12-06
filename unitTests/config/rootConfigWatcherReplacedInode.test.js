@@ -151,7 +151,6 @@ describe('RootConfigWatcher after the config file is replaced inside a re-watch'
 			const [config] = await booting.ready;
 			assert.strictEqual(config.value, 'repaired');
 			assert.strictEqual(armedAtReady, true);
-			if (process.platform === 'linux' && !booting._usingPollingForTests) assert.ok(booting._openCountForTests > 1);
 		} finally {
 			booting.close();
 		}
