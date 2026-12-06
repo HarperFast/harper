@@ -63,13 +63,14 @@ describe('RootConfigWatcher after the config file is replaced inside a re-watch'
 
 	async function assertLaterWriteDelivered(seen) {
 		// The raced replace re-opens a native watch (darwin: it strands; Linux: its native `rename`), so the write
-		// must go to the re-opened, armed watch rather than reach the test through that watch's arming re-read.
+		// must go to the re-opened, armed watch, after its pending verify-read, rather than reach the test through
+		// either read.
 		if (process.platform !== 'win32' && !watcher._usingPollingForTests)
 			await waitFor(() => watcher._openCountForTests > opensAtRace && watcher._armedForTests, {
 				timeout: 5000,
 				message: 'the stranded watch was never re-opened and armed',
 			});
-		else await delay(500);
+		await delay(500);
 		writeFileSync(file, stringify({ value: 'in-place' }));
 		await waitFor(() => seen.at(-1) === 'in-place', {
 			timeout: 5000,
@@ -142,6 +143,9 @@ describe('RootConfigWatcher after the config file is replaced inside a re-watch'
 			let armedAtReady;
 			booting.once('ready', () => (armedAtReady = booting._armedForTests));
 			await waitFor(() => booting._armedForTests, 5000);
+			// one retry rung after arming, so the next is a full backoff away when the replace lands
+			const reads = booting._readCountForTests;
+			await waitFor(() => booting._readCountForTests > reads, 5000);
 			assert.strictEqual(armedAtReady, undefined);
 			atomicWriteFile(bootFile, stringify({ value: 'repaired' }));
 			const [config] = await booting.ready;
