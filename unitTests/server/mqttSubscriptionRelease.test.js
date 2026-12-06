@@ -54,7 +54,6 @@ function mqttListener(user) {
 	return { connect, sessions: server.mqtt.sessions };
 }
 
-/** `released` is set by the generator's `finally`, which runs only once the value it awaits arrives. */
 async function* awaitValues(stream, failRelease) {
 	try {
 		while (true) {
@@ -314,7 +313,6 @@ describe('MQTT releases a subscription whose stream has no end()', function () {
 				assert.deepStrictEqual(await unsubscribe(socket, topic), [0]);
 				assert.strictEqual(failing[0].endCalled, true);
 				assert.strictEqual(socket.session.subscriptions.length, 0);
-				// the session stops pulling from the queue even though its end() failed
 				assert.strictEqual(failing[0].closed, true, 'the queue was left open');
 				failing[0].send(LATE);
 				await new Promise((resolve) => setImmediate(resolve));
@@ -379,6 +377,45 @@ describe('MQTT releases a subscription whose stream has no end()', function () {
 				open();
 				await waitFor(() => generators[0].returned, { message: 'the late generator was not returned' });
 				assert.strictEqual(generators[0].waits, 0, 'the late generator was started');
+			});
+		});
+
+		describe(`a stream released while a read is pending (${label})`, () => {
+			it('has its iterator returned once, and the value that read returns is not sent', async () => {
+				const iterators = [];
+				const topic = `${register(
+					class extends Resource {
+						subscribe() {
+							return {
+								[Symbol.asyncIterator]() {
+									// return() leaves the pending read pending, and counts calls, as a stream sharing a source might
+									const iterator = {
+										returns: 0,
+										resolve: undefined,
+										next: () => new Promise((resolve) => (iterator.resolve = resolve)),
+										return: async () => (iterator.returns++, { done: true, value: undefined }),
+									};
+									iterators.push(iterator);
+									return iterator;
+								},
+							};
+						}
+					}
+				)}/a`;
+				const socket = await client.connect(`release-pending-read-${sequence}`, clean);
+				assert.deepStrictEqual(await subscribe(socket, topic, qos), [qos]);
+				await waitFor(() => iterators[0]?.resolve);
+
+				assert.deepStrictEqual(await unsubscribe(socket, topic), [0]);
+				assert.strictEqual(iterators[0].returns, 1);
+				iterators[0].resolve({ done: false, value: LATE });
+				await new Promise((resolve) => setImmediate(resolve));
+				assert.strictEqual(iterators[0].returns, 1, 'the iterator was returned again');
+				assert.deepStrictEqual(payloads(socket), []);
+
+				send(socket, { cmd: 'disconnect' });
+				await ended(socket);
+				assert.strictEqual(iterators[0].returns, 1);
 			});
 		});
 	}
