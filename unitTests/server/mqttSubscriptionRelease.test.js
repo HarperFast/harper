@@ -21,7 +21,7 @@ const SESSIONS = [
 	{ label: 'durable session, QoS 1', qos: 1, clean: false },
 ];
 
-/** A WebSocket client of `server/mqtt.ts`, as durableSessionReplayBacklog.test.js drives it. */
+/** A WebSocket client of `server/mqtt.ts`; closing the socket reaches its close handler, as a real socket does. */
 function mqttListener(user) {
 	let listener;
 	const server = {
@@ -34,8 +34,13 @@ function mqttListener(user) {
 		const parser = mqttPacket.parser(v5);
 		const socket = { packets: [], handlers: {}, closed: false, _socket: { remoteAddress: '127.0.0.1' } };
 		parser.on('packet', (packet) => socket.packets.push(packet));
-		socket.close = () => (socket.closed = true);
-		socket.terminate = () => (socket.closed = true);
+		const close = () => {
+			if (socket.closed) return;
+			socket.closed = true;
+			setImmediate(() => socket.handlers.close?.());
+		};
+		socket.close = close;
+		socket.terminate = close;
 		socket.send = (message) => parser.parse(message);
 		socket.on = (event, handler) => (socket.handlers[event] = handler);
 		const headers = { 'sec-websocket-protocol': 'mqtt' };
@@ -49,7 +54,7 @@ function mqttListener(user) {
 	return { connect, sessions: server.mqtt.sessions };
 }
 
-/** Values a generator awaits one at a time, supplied by the test; `released` is set by its `finally`. */
+/** `released` is set by the generator's `finally`, which runs only once the value it awaits arrives. */
 async function* awaitValues(stream, failRelease) {
 	try {
 		while (true) {
@@ -63,7 +68,6 @@ async function* awaitValues(stream, failRelease) {
 }
 const newStream = () => ({ released: false, waits: 0, wake: undefined });
 
-/** An `async *subscribe()`: no end() or close(), only the generator's own return(). */
 function generatorResource(streams, { failRelease = false } = {}) {
 	return class extends Resource {
 		subscribe() {
@@ -92,7 +96,6 @@ function iterableResource(queues) {
 	};
 }
 
-/** The stream the default Resource.subscribe() returns: an IterableEventQueue, which has close() and no end(). */
 function queueResource(streams) {
 	return class extends Resource {
 		subscribe(request) {
@@ -103,7 +106,6 @@ function queueResource(streams) {
 	};
 }
 
-/** A stream whose end() throws, as a resource's own stream might. */
 function failingEndResource(streams) {
 	return class extends Resource {
 		subscribe(request) {
@@ -268,7 +270,7 @@ describe('MQTT releases a subscription whose stream has no end()', function () {
 					assert.deepStrictEqual(await subscribe(socket, `${name}/b`, qos), [qos]);
 					await waitFor(() => streams.length === 2);
 
-					socket.handlers.close();
+					socket.close();
 					await ended(socket);
 					assert.strictEqual(socket.session.subscriptions.length, 0);
 					for (const stream of streams) await shape.released(stream);
@@ -300,16 +302,24 @@ describe('MQTT releases a subscription whose stream has no end()', function () {
 				assert.strictEqual(socket.closed, true, 'the server did not close the connection');
 			});
 
-			it('does not fail UNSUBSCRIBE', async () => {
+			it('does not fail UNSUBSCRIBE, and nothing more is sent', async () => {
 				const failing = [];
 				const topic = `${register(failingEndResource(failing))}/a`;
 				const socket = await client.connect(`release-failing-unsubscribe-${sequence}`, clean);
 				assert.deepStrictEqual(await subscribe(socket, topic, qos), [qos]);
 				await waitFor(() => failing.length === 1);
+				failing[0].send({ type: 'message', id: 'a', value: { n: 1 } });
+				await waitFor(() => payloads(socket).length === 1);
 
 				assert.deepStrictEqual(await unsubscribe(socket, topic), [0]);
 				assert.strictEqual(failing[0].endCalled, true);
 				assert.strictEqual(socket.session.subscriptions.length, 0);
+				// the session stops pulling from the queue even though its end() failed
+				assert.strictEqual(failing[0].closed, true, 'the queue was left open');
+				failing[0].send(LATE);
+				await new Promise((resolve) => setImmediate(resolve));
+				assert.deepStrictEqual(payloads(socket), [{ n: 1 }]);
+				assert.strictEqual(socket.session.awaitingAcks?.size ?? 0, qos > 0 ? 1 : 0);
 
 				send(socket, { cmd: 'disconnect' });
 				await ended(socket);
@@ -335,7 +345,7 @@ describe('MQTT releases a subscription whose stream has no end()', function () {
 				send(socket, { cmd: 'subscribe', messageId: ++sequence, subscriptions: [{ topic, qos }] });
 				await waitFor(() => queues.length === 1);
 
-				socket.handlers.close();
+				socket.close();
 				await ended(socket);
 				open();
 				await waitFor(() => queues[0].closed, { message: 'the late queue was not closed' });
@@ -364,7 +374,7 @@ describe('MQTT releases a subscription whose stream has no end()', function () {
 				send(socket, { cmd: 'subscribe', messageId: ++sequence, subscriptions: [{ topic, qos }] });
 				await waitFor(() => generators.length === 1);
 
-				socket.handlers.close();
+				socket.close();
 				await ended(socket);
 				open();
 				await waitFor(() => generators[0].returned, { message: 'the late generator was not returned' });
@@ -429,7 +439,7 @@ describe('MQTT releases a subscription whose stream has no end()', function () {
 		assert.strictEqual(socket.session.subscriptions.length, 0);
 		await SHAPES.generator.released(generators[0]);
 		await SHAPES.queue.released(queues[0]);
-		socket.handlers.close();
+		socket.close();
 		await waitFor(() => !client.sessions.has(socket.session));
 		await socket.session.writes;
 
