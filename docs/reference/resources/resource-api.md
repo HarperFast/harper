@@ -255,6 +255,8 @@ This is called for MQTT publish commands. The default behavior records the messa
 
 Called for MQTT subscribe commands. Returns a `Subscription` — an `AsyncIterable` of messages/changes.
 
+When the client unsubscribes, subscribes to the same topic again, or disconnects, Harper releases the subscription: it calls its `end()` if it has one, otherwise `return()` on the iterator it reads, otherwise `close()` (the default stream's). An async generator cannot be stopped while it waits for its next value; it runs its `finally` only once that wait settles, and Harper does not send what it yields then. To release a source at once, return a table subscription or the default stream from `super.subscribe()`.
+
 #### `SubscriptionRequest` options
 
 All properties are optional:
