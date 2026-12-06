@@ -54,8 +54,8 @@ const MINT_GAP_MS = 2;
 // record before its peer's arrives — is deliberately absent: it does not converge, on either
 // engine. The replicas settle holding each other's record at the same version, which is an open
 // defect (harper-pro#888) rather than a property this regression can assert. Adding
-// `{ id: 'tied', stagger: false, tied: true }` here reproduces it. `distinct` still lands in that
-// shape if both nodes mint the same version despite MINT_GAP_MS, so such a trial is restaged.
+// `{ id: 'tied', stagger: false, tied: true }` here reproduces it. A `distinct` trial whose two nodes
+// still mint the same version despite MINT_GAP_MS can reach that shape, so it is restaged.
 const SHAPES = [
 	{ id: 'distinct', stagger: false, tied: false },
 	{ id: 'tied-late', stagger: true, tied: true },
