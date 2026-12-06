@@ -235,7 +235,6 @@ describe('MQTT releases a subscription whose stream has no end()', function () {
 					await shape.deliver(streams[1], { type: 'message', id: 'a', value: { n: 2 } });
 					await waitFor(() => payloads(socket).length === 1);
 					assert.deepStrictEqual(payloads(socket), [{ n: 2 }]);
-					// nothing from the old stream took an acknowledgement slot of the replacement's topic
 					assert.strictEqual(socket.session.awaitingAcks?.size ?? 0, qos > 0 ? 1 : 0);
 
 					send(socket, { cmd: 'disconnect' });
@@ -423,7 +422,6 @@ describe('MQTT releases a subscription whose stream has no end()', function () {
 				const topic = `${register(
 					class extends Resource {
 						subscribe() {
-							// its own iterator, as a hand-written stream can be
 							const stream = {
 								returns: 0,
 								resolve: undefined,
