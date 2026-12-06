@@ -1,7 +1,7 @@
 import { types } from 'node:util';
 import { isMainThread } from 'node:worker_threads';
 
-// invariants: resources/DESIGN.md, Per-row read work on RocksDB index scans
+// invariants: utility/DESIGN.md, Async reads pause on an event-loop budget
 export const EVENT_LOOP_BUDGET_MS = 2;
 // one clock read per row cost about 4% of an indexed 100-row REST query on a worker
 const CHECKS_PER_CLOCK_READ = isMainThread ? 1 : 32;
