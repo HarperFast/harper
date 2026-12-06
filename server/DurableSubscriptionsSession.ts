@@ -941,12 +941,12 @@ class SubscriptionsSession {
 						ended = true;
 						break;
 					}
+					if (delivery.retired) break;
 					update = step.value;
 				} catch (error) {
 					ended = true;
 					throw error;
 				}
-				if (delivery.retired) break;
 				try {
 					let result = this.sendUpdate(delivery, update);
 					if (typeof result?.then === 'function') result = await result;
@@ -971,8 +971,9 @@ class SubscriptionsSession {
 		}
 	}
 	/**
-	 * Never awaited, and a failure is only logged: a generator's return() waits for the read it is suspended at, and one
-	 * release must not keep the session from releasing the rest or from ending.
+	 * Best effort for a well-behaved stream, and isolated: a stream whose own methods misbehave can at worst leak itself,
+	 * never keep the session from releasing the rest or from ending. Never awaited, since a generator's return() waits
+	 * for the read it is suspended at.
 	 */
 	releaseSubscription(subscription) {
 		const iterated = this.iterated?.get(subscription);
@@ -1234,7 +1235,7 @@ function stopListening(subscription: any, delivery: Delivery) {
 /** A pulled delivery stops only when its queue closes, whatever the stream's own release did. */
 function closePulled(subscription: any, session: SubscriptionsSession) {
 	const consumer = subscription.consumer;
-	if (consumer instanceof Delivery && consumer.session === session && !subscription.closed) subscription.close();
+	if (consumer instanceof Delivery && consumer.session === session && !subscription.closed) return subscription.close();
 }
 
 function settleRelease(subscription: any, release: (subscription: any, argument?: any) => any, argument?: any) {
