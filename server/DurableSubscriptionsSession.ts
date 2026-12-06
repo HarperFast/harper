@@ -441,8 +441,12 @@ class Delivery {
 	topicId: any;
 	recordTopic: string | undefined;
 	scope: AsyncResource | undefined;
-	/** null once returned or ended, so the session returns it at most once. */
+	/**
+	 * The iterator this session reads, one of the many an iterable can make, so only its return() releases this read;
+	 * null once the read ends or it is returned, and `returned` once return() is called, so it is called at most once.
+	 */
 	declare iterator: AsyncIterator<any> | null | undefined;
+	declare returned: boolean | undefined;
 	/** Set when the session releases an iterated subscription: what a read still pending then (a generator's) returns is not sent. */
 	declare retired: boolean | undefined;
 	declare onClose: (() => void) | undefined;
@@ -924,33 +928,27 @@ class SubscriptionsSession {
 		delivery.onClose = onClose;
 		let ended = false;
 		try {
-			// registered before the iterator is made, so a release while it is made is seen below
 			(this.iterated ??= new Map()).set(subscription, delivery);
-			// an iterable can make a fresh iterator per call, and only the one this loop reads releases what it holds
-			const iterator = subscription[Symbol.asyncIterator]();
-			// a release while it was made left it to this loop
-			if (delivery.iterator === undefined) delivery.iterator = iterator;
+			const iterator = (delivery.iterator = subscription[Symbol.asyncIterator]());
 			// not `for await`: leaving one returns the iterator, which a release may already have returned
 			while (!delivery.retired) {
-				let step;
+				let update;
 				try {
-					step = await iterator.next();
+					const step = await iterator.next();
+					if ((typeof step !== 'object' && typeof step !== 'function') || step === null)
+						throw new TypeError('An MQTT subscription iterator returned a result that is not an object');
+					if (step.done) {
+						ended = true;
+						break;
+					}
+					update = step.value;
 				} catch (error) {
-					// a failed read ends the iterator, as it does for `for await`
 					ended = true;
 					throw error;
 				}
-				if (typeof step !== 'object' || step === null) {
-					ended = true;
-					throw new TypeError('An MQTT subscription iterator returned a result that is not an object');
-				}
-				if (step.done) {
-					ended = true;
-					break;
-				}
 				if (delivery.retired) break;
 				try {
-					let result = this.sendUpdate(delivery, step.value);
+					let result = this.sendUpdate(delivery, update);
 					if (typeof result?.then === 'function') result = await result;
 					if (result === false || delivery.retired) break;
 					if (result !== SKIPPED) {
@@ -967,11 +965,9 @@ class SubscriptionsSession {
 			if (delivery.retired) trace('A released MQTT subscription ended with an error', error);
 			else this.subscriptionFailed(subscription, error);
 		} finally {
-			settleRelease(this.sessionId, subscription, stopListening, delivery);
-			// stopping before the stream ends returns its iterator, as leaving a for await does; the delivery stays
-			// registered, so a release after this does not return the stream again
-			if (ended) delivery.iterator = null;
-			else settleRelease(this.sessionId, subscription, returnIterator, delivery);
+			settleRelease(subscription, stopListening, delivery);
+			if (ended || !delivery.iterator) delivery.iterator = null;
+			else settleRelease(subscription, returnIterator, delivery);
 		}
 	}
 	/**
@@ -983,10 +979,10 @@ class SubscriptionsSession {
 		if (iterated) {
 			iterated.retired = true;
 			this.iterated.delete(subscription);
-			settleRelease(this.sessionId, subscription, stopListening, iterated);
+			settleRelease(subscription, stopListening, iterated);
 		}
-		settleRelease(this.sessionId, subscription, releaseStream, iterated);
-		settleRelease(this.sessionId, subscription, closePulled, this);
+		settleRelease(subscription, releaseStream, iterated);
+		settleRelease(subscription, closePulled, this);
 	}
 	resume() {
 		// nothing to do in a clean session
@@ -1210,22 +1206,22 @@ class SubscriptionsSession {
 }
 /** The stream's own release, in the order MCP releases a custom one (harper#3257). */
 function releaseStream(subscription: any, delivery: Delivery | undefined) {
-	// after end(), the session's loop still returns its own iterator when it stops, as leaving a for await did
 	if (typeof subscription.end === 'function') return subscription.end();
 	if (delivery) {
 		const iterator = delivery.iterator;
-		// none yet (its loop returns it once made), or already returned or ended
-		if (!iterator) return;
-		if (typeof iterator.return === 'function') return returnIterator(subscription, delivery);
+		if (iterator) {
+			if (typeof iterator.return === 'function') return returnIterator(subscription, delivery);
+		} else if (iterator === undefined || delivery.returned) return;
 	} else if (typeof subscription.return === 'function') return subscription.return();
 	if (typeof subscription.close === 'function') return subscription.close();
 }
 
 function returnIterator(_subscription: any, delivery: Delivery) {
 	const iterator = delivery.iterator;
-	if (!iterator) return;
 	delivery.iterator = null;
-	return iterator.return?.();
+	if (typeof iterator?.return !== 'function') return;
+	delivery.returned = true;
+	return iterator.return();
 }
 
 function stopListening(subscription: any, delivery: Delivery) {
@@ -1235,46 +1231,31 @@ function stopListening(subscription: any, delivery: Delivery) {
 	subscription.removeListener?.('close', onClose);
 }
 
-/** A pulled delivery stops only when its queue closes, whatever the stream's own end() did. */
+/** A pulled delivery stops only when its queue closes, whatever the stream's own release did. */
 function closePulled(subscription: any, session: SubscriptionsSession) {
 	const consumer = subscription.consumer;
-	if (
-		typeof subscription.end === 'function' &&
-		consumer instanceof Delivery &&
-		consumer.session === session &&
-		!subscription.closed
-	)
-		subscription.close();
+	if (consumer instanceof Delivery && consumer.session === session && !subscription.closed) subscription.close();
 }
 
-function settleRelease(
-	sessionId: string,
-	subscription: any,
-	release: (subscription: any, argument?: any) => any,
-	argument?: any
-) {
+function settleRelease(subscription: any, release: (subscription: any, argument?: any) => any, argument?: any) {
 	try {
 		const releasing = release(subscription, argument);
-		if (typeof releasing?.then === 'function')
-			releasing.then(undefined, (error) => releaseFailed(sessionId, subscription, error));
+		if (typeof releasing?.then === 'function') releasing.then(undefined, (error) => releaseFailed(subscription, error));
 	} catch (error) {
-		releaseFailed(sessionId, subscription, error);
+		releaseFailed(subscription, error);
 	}
 }
 
-function releaseFailed(sessionId: string, subscription: any, error: unknown) {
-	let topic: string;
-	let kind: string;
+function releaseFailed(subscription: any, error: unknown) {
 	try {
 		// a topic's query string, and so an application's error text, can carry a client's lookup values
-		topic = String(subscription.topic ?? 'a topic').split('?')[0];
-		kind = error instanceof Error ? error.name : typeof error;
+		const topic = String(subscription.topic ?? 'a topic').split('?')[0];
+		const kind = String(error instanceof Error ? error.name : typeof error);
+		warn(`Failed to release the MQTT subscription to ${topic}: ${kind}`);
+		trace('MQTT subscription release failure', error);
 	} catch {
-		topic = 'a topic';
-		kind = 'error';
+		warn('Failed to release an MQTT subscription');
 	}
-	warn(`MQTT session ${sessionId} failed to release its subscription to ${topic}: ${kind}`);
-	trace('MQTT subscription release failure', error);
 }
 
 async function publishStoredWill(message: any, data: any, context: any) {
