@@ -6,14 +6,31 @@ import { threadId } from 'node:worker_threads';
 type Phase = (deadline: number) => Promise<unknown>;
 let prepare: Phase, close: Phase;
 let shuttingDown: Promise<void>;
+let requestedBeforeRegistration: { deadline: number; closeSockets: boolean } | undefined;
 
 export function registerMqttProcessDrain(prepareWills: Phase, closeClients: Phase) {
 	prepare = prepareWills;
 	close = closeClients;
+	const requested = requestedBeforeRegistration;
+	requestedBeforeRegistration = undefined;
+	if (requested)
+		drainMqttInThread(requested.deadline, requested.closeSockets).catch((error) =>
+			warn('Failed to drain MQTT wills before process exit', error)
+		);
+}
+
+export function resetMqttProcessDrainForTests() {
+	prepare = close = requestedBeforeRegistration = undefined;
 }
 
 export async function drainMqttInThread(deadline: number, closeSockets: boolean) {
-	await (closeSockets ? close : prepare)?.(deadline);
+	const phase = closeSockets ? close : prepare;
+	if (!phase)
+		requestedBeforeRegistration = {
+			deadline,
+			closeSockets: closeSockets || Boolean(requestedBeforeRegistration?.closeSockets),
+		};
+	await phase?.(deadline);
 }
 
 // All MQTT workers finish publishing while every peer transport and subscriber socket is still available.

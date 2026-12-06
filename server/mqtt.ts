@@ -27,6 +27,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { listReplicationPeers } from './replicationMembership.ts';
 import { registerMqttProcessDrain } from './threads/mqttProcessShutdown.ts';
 import { registerShutdownDrain } from '../components/shutdownDrain.ts';
+import { STOP_ACCEPTING, type SocketServer } from './Server.ts';
 import { onStartup } from '../utility/lifecycle.ts';
 import { toCloseReason } from './serverHelpers/webSocketCloseReason.ts';
 import { isLocalPeerAddress } from './serverHelpers/peerAddress.ts';
@@ -131,14 +132,15 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 			mqttLog.warn?.(`Error emitting MQTT event '${type}':`, error);
 		}
 	}
-	let serverInstances = [];
 	const mtls = network?.mtls;
 	if (webSocket)
-		serverInstances = (server as any).ws(
+		(server as any).ws(
 			(ws, request, chainCompletion, next: any) => {
 				if (request.headers.get('sec-websocket-protocol') !== 'mqtt') {
 					return next(ws, request, chainCompletion);
 				}
+				// the HTTP listener stays open through every shutdown drain, so a draining worker still receives these
+				if (draining) return ws.close(WEBSOCKET_GOING_AWAY, 'Server shutting down');
 
 				emitEvent('connection', ws);
 				mqttLog.debug?.('Received WebSocket connection for MQTT from', ws._socket.remoteAddress);
@@ -173,9 +175,10 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 		); // if there is no port, we are piggy-backing off of default app http server
 	// standard TCP socket
 	if (port || securePort) {
-		serverInstances.push(
+		mqttListeners.push(
 			server.socket(
 				async (socket) => {
+					if (draining) return socket.on('error', logSocketError).end();
 					let user;
 					const admission: { provenance?: UserProvenance } = {};
 					emitEvent('connection', socket);
@@ -262,9 +265,12 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				{ port, securePort, mtls, usageType: 'mqtt' }
 			)
 		);
+		// a process stop can reach this worker before its components finish loading
+		if (draining) mqttListeners.at(-1)?.[STOP_ACCEPTING]?.();
 	}
 }
 const SERVER_SHUTTING_DOWN = 0x8b; // MQTT v5 DISCONNECT reason code
+const WEBSOCKET_GOING_AWAY = 1001;
 const REASON_STRING_LIMIT = 256; // bytes
 /** Fixed header, message id and reason code, plus the property identifier and its length prefix. */
 const ACK_PACKET_OVERHEAD = 16;
@@ -275,6 +281,7 @@ const CONNACK_REFUSALS = {
 	badCredentials: { reasonCode: 0x86, returnCode: 4 },
 	notAuthorized: { reasonCode: 0x87, returnCode: 5 },
 	unspecified: { reasonCode: 0x80, returnCode: 3 }, // 3.1.1 has no generic refusal; "server unavailable" is closest
+	unavailable: { reasonCode: 0x88, returnCode: 3 },
 };
 const V5_CONNACK_REFUSAL_CODES = new Set([
 	0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8c, 0x90, 0x95, 0x97, 0x99, 0x9a, 0x9b, 0x9c,
@@ -315,6 +322,7 @@ interface MqttConnection {
 	drainingWill?: boolean;
 }
 const liveConnections = new Set<MqttConnection>();
+const mqttListeners: (SocketServer | void)[] = [];
 let draining = false;
 /** Settles once every CONNECT so far for each client id on this thread has finished or given up its turn. */
 const connecting = new Map<string, Promise<void>>();
@@ -324,6 +332,12 @@ const connecting = new Map<string, Promise<void>>();
  */
 const clientSessions = new Map<string, DurableSubscriptionsSession | Set<DurableSubscriptionsSession>>();
 let takeoverTimeout = 10_000;
+
+export function resetShutdownDrainForTests() {
+	draining = false;
+	preparingWills = undefined;
+	closingClients = undefined;
+}
 
 export function setTakeoverTimeoutForTests(milliseconds: number): number {
 	const previous = takeoverTimeout;
@@ -382,7 +396,7 @@ function beforeDeadline<T>(promise: Promise<T>, deadline: number, protocolVersio
 let shutdownDisconnectRegistered = false;
 
 let preparingWills: Promise<() => Promise<void>>;
-function prepareWills(deadlineMs: number, signal?: AbortSignal, workerRestart = false) {
+export function prepareWills(deadlineMs: number, signal?: AbortSignal, workerRestart = false) {
 	return (preparingWills ??= prepareShutdownWills(deadlineMs, signal, workerRestart));
 }
 let closingClients: Promise<void>;
@@ -400,6 +414,7 @@ async function prepareShutdownWills(
 	workerRestart: boolean
 ): Promise<() => Promise<void>> {
 	draining = true;
+	for (const listening of mqttListeners) listening?.[STOP_ACCEPTING]?.();
 	if (liveConnections.size === 0) return async () => {};
 	const deadline = Math.min(deadlineMs, Date.now() + 5000);
 	const settled: { session: DurableSubscriptionsSession; id: [string, string] }[] = [];
@@ -575,6 +590,21 @@ function emitMqttEvent(mqttSettings, type: string, ...args: any[]) {
 		mqttLog.warn?.(`Error emitting MQTT event '${type}':`, error);
 	}
 }
+function refuseDrainingConnect(connection: MqttConnection, protocolVersion: number, disconnected: boolean) {
+	liveConnections.delete(connection);
+	const { socket } = connection;
+	// a WebSocket's readyState is numeric (1 is open); a net.Socket's is a string, so it is judged by writableEnded
+	const webSocketClosing = typeof socket.readyState === 'number' && socket.readyState !== 1;
+	if (disconnected || socket.writableEnded || socket.destroyed || webSocketClosing) return;
+	connection.mqttOptions.protocolVersion = protocolVersion;
+	try {
+		connection.send(generate({ cmd: 'connack', ...CONNACK_REFUSALS.unavailable } as any, connection.mqttOptions));
+	} catch (error) {
+		mqttLog.debug?.('Could not refuse an MQTT CONNECT during shutdown', error);
+	} finally {
+		closeSocket(socket);
+	}
+}
 function closeSocket(socket) {
 	return socket.close ? socket.close() : socket.end();
 }
@@ -611,9 +641,17 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	numberOfConnections++;
 	const mqttOptions = { protocolVersion: 4 };
 	if (draining) {
+		// announced before an asynchronous admission step that the drain overtook
 		closeSocket(socket);
 		numberOfConnections--;
-		return { onMessage() {}, onClose() {} };
+		return {
+			onMessage() {},
+			onClose() {
+				if (disconnected) return;
+				disconnected = true;
+				emitMqttEvent(mqttSettings, 'disconnected', undefined, socket);
+			},
+		};
 	}
 	const connection: MqttConnection = { mqttOptions, send, socket };
 	liveConnections.add(connection);
@@ -848,7 +886,10 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 			else socket?.terminate();
 			return;
 		}
-		if (draining && (command === 'connect' || (connection.drainingWill && command === 'publish'))) return;
+		if (draining) {
+			if (command === 'connect') return refuseDrainingConnect(connection, packet.protocolVersion, disconnected);
+			if (connection.drainingWill && command === 'publish') return;
+		}
 		const topic = (packet as any).topic;
 		const slashIndex = topic?.indexOf('/', 1);
 		const generalTopic = slashIndex > 0 ? topic.slice(0, slashIndex) : topic;
@@ -976,8 +1017,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 								const rejected = session;
 								session = undefined;
 								rejected?.disconnect(true);
-								if (!disconnected) closeSocket(socket);
-								return;
+								return refuseDrainingConnect(connection, packet.protocolVersion, disconnected);
 							}
 							if (!session) return;
 							connection.session = session;
