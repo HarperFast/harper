@@ -145,6 +145,8 @@ export class RootConfigWatcher extends EventEmitter {
 		if (this.#closed || this.#reopening) return;
 		const generation = ++this.#generation;
 		this.#armGate.reset();
+		// a `ready` still pending waits for the replacement to arm
+		if (!this.#readyEmitted) this.#barrierOpen = false;
 		this.#watchedIno = undefined;
 		const previous = this.#watcher;
 		// Start close() from a microtask, so a synchronous throw cannot escape the caller (an 'error'
@@ -161,6 +163,9 @@ export class RootConfigWatcher extends EventEmitter {
 			.catch((error) => {
 				this.#reopening = undefined;
 				logger().warn(`Could not reopen the ${this.#configFilePath} watch`, errorForLog(error));
+				// no replacement will arm, and `harper_logger.start()` awaits `ready` with no timeout
+				this.#barrierOpen = true;
+				this.#stageBootFallback(false);
 			});
 	}
 
