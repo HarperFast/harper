@@ -355,7 +355,6 @@ class Delivery {
 	topicId: any;
 	recordTopic: string | undefined;
 	scope: AsyncResource | undefined;
-	/** The iterator deliverMessages reads; a pulled delivery has none. */
 	declare iterator: AsyncIterator<any> | undefined;
 	/** Set when the session releases the subscription: a read still pending then (a generator's) is not sent. */
 	declare retired: boolean | undefined;
@@ -550,8 +549,8 @@ class SubscriptionsSession {
 		let omitCurrent = subscriptionRequest.omitCurrent === true;
 		if (existingSubscription) {
 			omitCurrent ||= retainHandling > 0;
-			this.releaseSubscription(existingSubscription);
 			this.subscriptions.splice(this.subscriptions.indexOf(existingSubscription), 1);
+			this.releaseSubscription(existingSubscription);
 		} else {
 			omitCurrent ||= retainHandling === 2;
 		}
@@ -831,14 +830,18 @@ class SubscriptionsSession {
 	async deliverMessages(delivery: Delivery) {
 		const subscription = delivery.subscription;
 		// a consumer blocked on socket back-pressure would not reach a final error for a long time
-		subscription.on?.('close', () => {
-			if (subscription.closedWith instanceof Error) this.subscriptionFailed(subscription, subscription.closedWith);
-		});
+		const onClose = () => {
+			if (!delivery.retired && subscription.closedWith instanceof Error)
+				this.subscriptionFailed(subscription, subscription.closedWith);
+		};
+		subscription.on?.('close', onClose);
 		try {
+			// registered before the iterator is made, so a release while it is made is seen below
+			(this.iterated ??= new Map()).set(subscription, delivery);
 			// an iterable can make a fresh iterator per call, and only the one this loop reads releases what it holds
 			const iterator = subscription[Symbol.asyncIterator]();
 			delivery.iterator = iterator;
-			(this.iterated ??= new Map()).set(subscription, delivery);
+			if (delivery.retired) return settleRelease(this.sessionId, subscription, () => iterator.return?.());
 			for await (const update of { [Symbol.asyncIterator]: () => iterator }) {
 				if (delivery.retired) break;
 				try {
@@ -850,7 +853,7 @@ class SubscriptionsSession {
 						if (pause) await pause;
 					}
 				} catch (error) {
-					if (this.sendFailed(delivery, error) === false) break;
+					if (delivery.retired || this.sendFailed(delivery, error) === false) break;
 				} finally {
 					this.consumed(subscription);
 				}
@@ -859,14 +862,13 @@ class SubscriptionsSession {
 			if (delivery.retired) trace('A released MQTT subscription ended with an error', error);
 			else this.subscriptionFailed(subscription, error);
 		} finally {
+			subscription.removeListener?.('close', onClose);
 			if (this.iterated?.get(subscription) === delivery) this.iterated.delete(subscription);
 		}
 	}
 	/**
-	 * Releases a subscription the session is letting go of, in the order MCP releases a custom one: end() if it has
-	 * one, else return() on the iterator the session reads (or on the stream, when it is its own iterator and was never
-	 * read), else close(). Never awaited, and a failure is only logged: a generator's return() waits for the read it is
-	 * suspended at, and one release must not keep the session from releasing the rest or from ending.
+	 * Never awaited, and a failure is only logged: a generator's return() waits for the read it is suspended at, and one
+	 * release must not keep the session from releasing the rest or from ending.
 	 */
 	releaseSubscription(subscription) {
 		const delivery = this.iterated?.get(subscription);
@@ -874,20 +876,16 @@ class SubscriptionsSession {
 			delivery.retired = true;
 			this.iterated.delete(subscription);
 		}
-		let releasing;
-		try {
-			if (typeof subscription.end === 'function') releasing = subscription.end();
-			else {
-				const iterator = delivery?.iterator ?? subscription;
-				if (typeof iterator.return === 'function') releasing = iterator.return();
-				else if (typeof subscription.close === 'function') releasing = subscription.close();
-			}
-		} catch (error) {
-			releaseFailed(this.sessionId, subscription, error);
-			return;
-		}
-		if (typeof releasing?.then === 'function')
-			releasing.then(undefined, (error) => releaseFailed(this.sessionId, subscription, error));
+		settleRelease(this.sessionId, subscription, () => {
+			if (typeof subscription.end === 'function') return subscription.end();
+			const iterator = typeof delivery?.iterator?.return === 'function' ? delivery.iterator : subscription;
+			if (typeof iterator.return === 'function') return iterator.return();
+			if (typeof subscription.close === 'function') return subscription.close();
+		});
+		// a pulled delivery stops only when its queue closes, whatever the stream's own end() did
+		settleRelease(this.sessionId, subscription, () => {
+			if (subscription.consumer?.session === this && !subscription.closed) subscription.close();
+		});
 	}
 	resume() {
 		// nothing to do in a clean session
@@ -1004,9 +1002,8 @@ class SubscriptionsSession {
 		// might be faster to somehow modify existing subscription and re-get the retained record, but this should work for now
 		const existingSubscription = this.subscriptions.find((subscription) => subscription.topic === topic);
 		if (existingSubscription) {
-			this.releaseSubscription(existingSubscription);
-			// remove from our list of subscriptions
 			this.subscriptions.splice(this.subscriptions.indexOf(existingSubscription), 1);
+			this.releaseSubscription(existingSubscription);
 			return true;
 		}
 	}
@@ -1088,7 +1085,20 @@ class SubscriptionsSession {
 	}
 }
 <<<<<<< HEAD
+<<<<<<< HEAD
 =======
+=======
+function settleRelease(sessionId: string, subscription: any, release: () => any) {
+	try {
+		const releasing = release();
+		if (typeof releasing?.then === 'function')
+			releasing.then(undefined, (error) => releaseFailed(sessionId, subscription, error));
+	} catch (error) {
+		releaseFailed(sessionId, subscription, error);
+	}
+}
+
+>>>>>>> cacb1b7d3 (Stop a pulled delivery whose end() fails, and isolate every release step)
 function releaseFailed(sessionId: string, subscription: any, error: unknown) {
 	// a topic's query string can carry a client's lookup values
 	const topic = typeof subscription.topic === 'string' ? subscription.topic.split('?')[0] : 'a topic';
@@ -2038,9 +2048,10 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		return subscription;
 	}
 	endSubscription(subscription) {
-		if (!subscription) return;
-		const index = this.subscriptions.indexOf(subscription);
-		if (index > -1) this.subscriptions.splice(index, 1);
+		const index = subscription ? this.subscriptions.indexOf(subscription) : -1;
+		// one no longer listed was released by what removed it
+		if (index === -1) return;
+		this.subscriptions.splice(index, 1);
 		this.releaseSubscription(subscription);
 	}
 	/** Replacing ends the old subscription before the new one can fail, so a failed SUBSCRIBE leaves its topic unsubscribed. */
