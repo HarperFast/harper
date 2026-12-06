@@ -8,6 +8,8 @@ const { atomicWriteFile } = require('#src/config/configUtils');
 const { waitFor } = require('../waitFor');
 const { PID_DIR_PATH } = require('../perPidRoot');
 
+const EXT4_SUPER_MAGIC = 0xef53;
+
 // On darwin chokidar watches the file through kqueue, whose registration lands only at the next event
 // loop poll: a replace queued as a microtask from a `change` listener runs after chokidar re-watched the
 // previous replacement and before that registration, so it reaches the window deterministically.
@@ -19,7 +21,7 @@ describe('RootConfigWatcher after the config file is replaced inside a re-watch'
 	let opensAtRace;
 	let envPolling;
 
-	// chokidar polls when this is set, whatever Harper asked for, and polling reports no native `rename`
+	// CHOKIDAR_USEPOLLING overrides the backend Harper asks for, and polling reports no native `rename`
 	before(() => {
 		envPolling = process.env.CHOKIDAR_USEPOLLING;
 		delete process.env.CHOKIDAR_USEPOLLING;
@@ -30,7 +32,8 @@ describe('RootConfigWatcher after the config file is replaced inside a re-watch'
 	});
 
 	beforeEach(async () => {
-		// The checkout's filesystem rather than tmpdir(), which can be a tmpfs: ext4 reuses a freed inode number, tmpfs does not.
+		// The checkout's filesystem rather than tmpdir(), which can be a tmpfs: ext4 (the CI checkout's) reuses a freed
+		// inode number; btrfs, tmpfs and APFS do not.
 		directory = mkdtempSync(join(PID_DIR_PATH, 'root-config-replaced-inode-'));
 		file = join(directory, 'harper-config.yaml');
 		atomicWriteFile(file, stringify({ value: 'initial' }));
@@ -61,7 +64,7 @@ describe('RootConfigWatcher after the config file is replaced inside a re-watch'
 	async function assertLaterWriteDelivered(seen) {
 		// On darwin the watch always strands, so the write must go to the re-opened, armed watch rather
 		// than reach the test through that watch's arming re-read; elsewhere it need not strand.
-		if (process.platform === 'darwin')
+		if (process.platform === 'darwin' && !watcher._usingPollingForTests)
 			await waitFor(() => watcher._openCountForTests > opensAtRace && watcher._armedForTests, {
 				timeout: 5000,
 				message: 'the stranded watch was never re-opened and armed',
@@ -91,16 +94,22 @@ describe('RootConfigWatcher after the config file is replaced inside a re-watch'
 	it('keeps delivering writes after back-to-back replaces reuse the watched inode number', async () => {
 		const seen = [];
 		watcher.on('change', (config) => seen.push(config.value));
+		const native = process.platform !== 'win32' && !watcher._usingPollingForTests;
 		let reused = false;
 		for (let attempt = 0; attempt < 3 && !reused; attempt++) {
 			const watchedIno = statSync(file).ino;
+			const opens = watcher._openCountForTests;
 			atomicWriteFile(file, stringify({ value: `first-${attempt}` }));
 			atomicWriteFile(file, stringify({ value: `second-${attempt}` }));
 			reused = statSync(file).ino === watchedIno;
 			await waitFor(() => seen.at(-1) === `second-${attempt}`, 5000);
+			if (native)
+				await waitFor(() => watcher._openCountForTests > opens && watcher._armedForTests, {
+					timeout: 5000,
+					message: `the watch was not re-opened and armed after the replaces (inode number reused: ${reused})`,
+				});
 		}
-		// ext4 (the CI checkout's filesystem) reuses a freed inode number; btrfs, tmpfs and APFS do not
-		if (process.platform === 'linux' && statfsSync(directory).type === 0xef53)
+		if (process.platform === 'linux' && statfsSync(directory).type === EXT4_SUPER_MAGIC)
 			assert.ok(reused, 'ext4 never gave the second replace the watched inode number');
 		await delay(500);
 		writeFileSync(file, stringify({ value: 'in-place' }));

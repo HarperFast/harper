@@ -3,7 +3,7 @@ import { getConfigFilePath } from './configUtils.ts';
 import { readConfigFileSync } from './readConfigFileSync.ts';
 import { EventEmitter, once } from 'node:events';
 import { statSync, type Stats } from 'node:fs';
-import { normalize } from 'node:path';
+import { basename, normalize } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { parseConfigFile } from './parseConfigFile.ts';
 import {
@@ -101,10 +101,17 @@ export class RootConfigWatcher extends EventEmitter {
 			// replacement's own `ready` would then be a no-op — leaving its scan window unre-read.
 			.on('ready', () => this.#handleArmed(generation));
 		if (!this.#usingPolling && process.platform !== 'win32') {
-			// chokidar watches the parent directory while the file is missing, and reports each sibling's events too
+			// Only the file's own watch: chokidar watches the parent directory while the file is missing, and a
+			// directory at the path reports its children's names.
 			const filePath = normalize(this.#watchPath);
-			this.#watcher.on('raw', (event: string, _path: string, details: { watchedPath?: string }) => {
-				if (event === 'rename' && details?.watchedPath === filePath && generation === this.#generation)
+			const fileName = basename(filePath);
+			this.#watcher.on('raw', (event: string, name: string | null, details: { watchedPath?: string }) => {
+				if (
+					event === 'rename' &&
+					details?.watchedPath === filePath &&
+					(!name || name === fileName) &&
+					generation === this.#generation
+				)
 					this.#reopenWatcher();
 			});
 		}
@@ -162,7 +169,7 @@ export class RootConfigWatcher extends EventEmitter {
 			.catch((error) => {
 				this.#reopening = undefined;
 				logger().warn(`Could not reopen the ${this.#configFilePath} watch`, errorForLog(error));
-				// no replacement will arm, and `harper_logger.start()` awaits `ready` with no timeout
+				// no replacement will arm to settle `ready`
 				this.#barrierOpen = true;
 				this.#stageBootFallback(false);
 			});
