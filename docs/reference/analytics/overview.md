@@ -205,7 +205,7 @@ The `mqtt-refused`, `mqtt-disconnect`, and `mqtt-backpressure` rows count events
 
 `mqtt-refused` methods:
 
-- `connect`: the connection was refused, once per connection. This includes a TLS handshake that Harper rejected on the MQTT secure port, which never reaches MQTT, and a connection that sent anything other than a valid CONNECT first. A TLS handshake that fails on the HTTP port, which MQTT over WebSocket shares, is not counted.
+- `connect`: the connection was refused, once per connection. This includes a TLS handshake that Harper rejected on the MQTT secure port, which never reaches MQTT, and a connection that sent anything other than a valid CONNECT first. A TLS handshake that fails on the HTTP port, which MQTT over WebSocket shares, is not counted. Neither is a connection that a worker turns away because it is [shutting down](../mqtt/overview.md), including a CONNECT answered with `0x88` (server unavailable).
 - `certificate`: the client certificate failed verification after the handshake ([`mtls.certificateVerification`](../security/certificate-verification.md)), failed TLS verification when `mtls.required` is off, or names no user. The connection continues, and can still be admitted by the credentials in its CONNECT; if it is then refused, that refusal is counted too, under `connect`.
 - `subscribe`: one refused filter in a SUBSCRIBE packet.
 - `publish`: one refused PUBLISH, at any QoS. A QoS 2 PUBLISH past the Receive Maximum ends the connection instead, and is counted as a `protocol-error` disconnect.
