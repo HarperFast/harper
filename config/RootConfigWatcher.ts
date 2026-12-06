@@ -172,9 +172,10 @@ export class RootConfigWatcher extends EventEmitter {
 			.catch((error) => {
 				this.#reopening = undefined;
 				logger().warn(`Could not reopen the ${this.#configFilePath} watch`, errorForLog(error));
-				// no replacement will arm to settle `ready`
+				// no replacement will arm, so settle `ready` as arming does
 				this.#barrierOpen = true;
-				this.#stageBootFallback(false);
+				this.#read(true);
+				if (!this.#readRetry.pending) this.#emitReady();
 			});
 	}
 
