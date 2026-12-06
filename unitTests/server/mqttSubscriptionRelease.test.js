@@ -5,6 +5,7 @@ const { setupTestDBPath, ensureSystemTables } = require('../testUtils');
 const { databases } = require('#src/resources/databases');
 const Resources = require('#src/resources/Resources');
 const { Resource } = require('#src/resources/Resource');
+const { IterableEventQueue } = require('#src/resources/IterableEventQueue');
 const { handleApplication } = require('#src/server/mqtt');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { waitFor } = require('../waitFor');
@@ -73,13 +74,20 @@ function generatorResource(streams, { failRelease = false } = {}) {
 	};
 }
 
-/** An iterable that makes a fresh iterator per call, so only the iterator the session reads has a return(). */
-function iterableResource(streams) {
+/**
+ * An iterable that makes a fresh iterator per call, so only the iterator the session reads has a return(). Each is a
+ * queue's iterator, whose return() closes its queue and ends a pending read, with no value needed to wake it.
+ */
+function iterableResource(queues) {
 	return class extends Resource {
 		subscribe() {
-			const stream = newStream();
-			streams.push(stream);
-			return { [Symbol.asyncIterator]: () => awaitValues(stream) };
+			return {
+				[Symbol.asyncIterator]() {
+					const queue = new IterableEventQueue();
+					queues.push(queue);
+					return queue[Symbol.asyncIterator]();
+				},
+			};
 		}
 	};
 }
@@ -123,14 +131,14 @@ const awaitedValues = {
 		await waitFor(() => stream.released, { message: 'the generator was not released' });
 	},
 };
+const queued = {
+	deliver: async (queue, message) => queue.send(message),
+	released: async (queue) => assert.strictEqual(queue.closed, true, 'the queue was not closed'),
+};
 const SHAPES = {
 	'generator': { make: generatorResource, ...awaitedValues },
-	'fresh-iterator iterable': { make: iterableResource, ...awaitedValues },
-	'queue': {
-		make: queueResource,
-		deliver: async (queue, message) => queue.send(message),
-		released: async (queue) => assert.strictEqual(queue.closed, true, 'the queue was not closed'),
-	},
+	'fresh-iterator iterable': { make: iterableResource, ...queued },
+	'queue': { make: queueResource, ...queued },
 };
 
 describe('MQTT releases a subscription whose stream has no end()', function () {
