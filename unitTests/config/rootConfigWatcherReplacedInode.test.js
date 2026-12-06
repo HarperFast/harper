@@ -62,9 +62,9 @@ describe('RootConfigWatcher after the config file is replaced inside a re-watch'
 	}
 
 	async function assertLaterWriteDelivered(seen) {
-		// On darwin the watch always strands, so the write must go to the re-opened, armed watch rather
-		// than reach the test through that watch's arming re-read; elsewhere it need not strand.
-		if (process.platform === 'darwin' && !watcher._usingPollingForTests)
+		// The raced replace re-opens a native watch (darwin: it strands; Linux: its native `rename`), so the write
+		// must go to the re-opened, armed watch rather than reach the test through that watch's arming re-read.
+		if (process.platform !== 'win32' && !watcher._usingPollingForTests)
 			await waitFor(() => watcher._openCountForTests > opensAtRace && watcher._armedForTests, {
 				timeout: 5000,
 				message: 'the stranded watch was never re-opened and armed',
@@ -94,7 +94,7 @@ describe('RootConfigWatcher after the config file is replaced inside a re-watch'
 	it('keeps delivering writes after back-to-back replaces reuse the watched inode number', async () => {
 		const seen = [];
 		watcher.on('change', (config) => seen.push(config.value));
-		const native = process.platform !== 'win32' && !watcher._usingPollingForTests;
+		const native = process.platform === 'linux' && !watcher._usingPollingForTests;
 		let reused = false;
 		for (let attempt = 0; attempt < 3 && !reused; attempt++) {
 			const watchedIno = statSync(file).ino;
@@ -120,13 +120,13 @@ describe('RootConfigWatcher after the config file is replaced inside a re-watch'
 		});
 	});
 
-	it('re-opens a native watch once for a single replace, and an in-place write not at all', async () => {
+	it('re-opens a Linux native watch once for a single replace, and an in-place write not at all', async () => {
 		const seen = [];
 		watcher.on('change', (config) => seen.push(config.value));
 		atomicWriteFile(file, stringify({ value: 'first' }));
 		await waitFor(() => seen.includes('first'), 5000);
 		await delay(300);
-		const opens = process.platform === 'win32' || watcher._usingPollingForTests ? 1 : 2;
+		const opens = process.platform === 'linux' && !watcher._usingPollingForTests ? 2 : 1;
 		assert.strictEqual(watcher._openCountForTests, opens);
 		writeFileSync(file, stringify({ value: 'in-place' }));
 		await waitFor(() => seen.at(-1) === 'in-place', 5000);
@@ -140,13 +140,14 @@ describe('RootConfigWatcher after the config file is replaced inside a re-watch'
 		const booting = new RootConfigWatcher(bootFile);
 		try {
 			let armedAtReady;
-			booting.ready.then(() => (armedAtReady = booting._armedForTests));
+			booting.once('ready', () => (armedAtReady = booting._armedForTests));
 			await waitFor(() => booting._armedForTests, 5000);
 			assert.strictEqual(armedAtReady, undefined);
 			atomicWriteFile(bootFile, stringify({ value: 'repaired' }));
 			const [config] = await booting.ready;
 			assert.strictEqual(config.value, 'repaired');
 			assert.strictEqual(armedAtReady, true);
+			if (process.platform === 'linux' && !booting._usingPollingForTests) assert.ok(booting._openCountForTests > 1);
 		} finally {
 			booting.close();
 		}

@@ -100,7 +100,9 @@ export class RootConfigWatcher extends EventEmitter {
 			// `ready` still queued on it would arm the gate on the replacement's behalf and the
 			// replacement's own `ready` would then be a no-op — leaving its scan window unre-read.
 			.on('ready', () => this.#handleArmed(generation));
-		if (!this.#usingPolling && process.platform !== 'win32') {
+		// Linux only: inotify reports `rename` on a file watch only when the inode is deleted or moved, while
+		// kqueue also reports a write that does not extend the file as `rename`.
+		if (!this.#usingPolling && process.platform === 'linux') {
 			// Only the file's own watch: chokidar watches the parent directory while the file is missing, and a
 			// directory at the path reports its children's names.
 			const filePath = normalize(this.#watchPath).replaceAll('\\', '/');
@@ -151,7 +153,6 @@ export class RootConfigWatcher extends EventEmitter {
 		if (this.#closed || this.#reopening) return;
 		const generation = ++this.#generation;
 		this.#armGate.reset();
-		// a `ready` still pending waits for the replacement to arm
 		if (!this.#readyEmitted) this.#barrierOpen = false;
 		this.#watchedIno = undefined;
 		const previous = this.#watcher;
