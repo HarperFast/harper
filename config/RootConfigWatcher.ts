@@ -103,8 +103,8 @@ export class RootConfigWatcher extends EventEmitter {
 		if (!this.#usingPolling && process.platform !== 'win32') {
 			// Only the file's own watch: chokidar watches the parent directory while the file is missing, and a
 			// directory at the path reports its children's names.
-			const filePath = normalize(this.#watchPath);
-			const fileName = basename(filePath);
+			const filePath = normalize(this.#watchPath).replaceAll('\\', '/');
+			const fileName = basename(this.#watchPath);
 			this.#watcher.on('raw', (event: string, name: string | null, details: { watchedPath?: string }) => {
 				if (
 					event === 'rename' &&
