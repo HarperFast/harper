@@ -417,6 +417,34 @@ describe('MQTT releases a subscription whose stream has no end()', function () {
 				await ended(socket);
 				assert.strictEqual(iterators[0].returns, 1);
 			});
+
+			it('is not returned again when the session ends after its delivery stopped', async () => {
+				const streams = [];
+				const topic = `${register(
+					class extends Resource {
+						subscribe() {
+							// its own iterator, as a hand-written stream can be
+							const stream = {
+								returns: 0,
+								resolve: undefined,
+								[Symbol.asyncIterator]: () => stream,
+								next: () => new Promise((resolve) => (stream.resolve = resolve)),
+								return: async () => (stream.returns++, { done: true, value: undefined }),
+							};
+							streams.push(stream);
+							return stream;
+						}
+					}
+				)}/a`;
+				const socket = await client.connect(`release-stopped-${sequence}`, clean);
+				assert.deepStrictEqual(await subscribe(socket, topic, qos), [qos]);
+				await waitFor(() => streams[0]?.resolve);
+
+				// an Error ends the delivery, and the session with it
+				streams[0].resolve({ done: false, value: new Error('the stream failed') });
+				await ended(socket);
+				assert.strictEqual(streams[0].returns, 1);
+			});
 		});
 	}
 
