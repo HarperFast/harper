@@ -100,7 +100,6 @@ export class RootConfigWatcher extends EventEmitter {
 			// `ready` still queued on it would arm the gate on the replacement's behalf and the
 			// replacement's own `ready` would then be a no-op — leaving its scan window unre-read.
 			.on('ready', () => this.#handleArmed(generation));
-		// config/DESIGN.md: a native `rename` means the watched inode is gone
 		if (!this.#usingPolling && process.platform !== 'win32') {
 			// chokidar watches the parent directory while the file is missing, and reports each sibling's events too
 			const filePath = normalize(this.#watchPath);
