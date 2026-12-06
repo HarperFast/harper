@@ -42,6 +42,10 @@ const BOOTSTRAP_PHASE_MS = 60000;
 // staged must fail inside the suite timeout rather than spend TRIALS x attempts x the barrier
 // window discovering it.
 const RESTAGE_BUDGET = 3;
+// A RocksDB fill version is a raw wall-clock sample, so two idle nodes woken by requests sent together
+// can mint the same one. `distinct` asks the second node only after the first node's fill has reached
+// the origin, which is after it minted its version, and this much later again.
+const MINT_GAP_MS = 2;
 // The two race shapes the convergence claim has to hold for. They reach different arbiters, so a
 // regression in one is invisible to the other: `distinct` is settled by version ordering, while
 // `tied-late` has to be settled by the cache-fill resolution itself, at an equal version.
@@ -50,8 +54,8 @@ const RESTAGE_BUDGET = 3;
 // record before its peer's arrives — is deliberately absent: it does not converge, on either
 // engine. The replicas settle holding each other's record at the same version, which is an open
 // defect (harper-pro#888) rather than a property this regression can assert. Adding
-// `{ id: 'tied', stagger: false, tied: true }` here reproduces it. `distinct` can land in that shape
-// by accident, when both nodes' clocks mint the same version, so such a trial is restaged.
+// `{ id: 'tied', stagger: false, tied: true }` here reproduces it. `distinct` still lands in that
+// shape if both nodes mint the same version despite MINT_GAP_MS, so such a trial is restaged.
 const SHAPES = [
 	{ id: 'distinct', stagger: false, tied: false },
 	{ id: 'tied-late', stagger: true, tied: true },
@@ -387,6 +391,34 @@ async function releaseLateFill(ctx, id) {
 }
 
 /**
+ * Requests node `first`'s fill, then the other node's once the first fill's source call is parked at the
+ * origin and MINT_GAP_MS has passed, so the two fills mint their versions apart while the barrier still
+ * makes them concurrent. Resolves with both responses in node order, or null when the first fill never
+ * parked, which leaves nothing to race.
+ */
+async function sequenceFills(ctx, id, fill, first) {
+	const firstFill = fill(first);
+	let firstSettled = false;
+	firstFill.then(
+		() => (firstSettled = true),
+		() => (firstSettled = true)
+	);
+	const deadline = Date.now() + BARRIER_MS;
+	while (!ctx.origin.trial(id)?.calls.length && !firstSettled && Date.now() < deadline) await delay(1);
+	const trial = ctx.origin.trial(id);
+	if (!trial?.calls.length || trial.released) {
+		// a failed first fill is a test failure, not a staging miss
+		await firstFill;
+		return null;
+	}
+	await delay(MINT_GAP_MS);
+	const fills = [];
+	fills[first] = firstFill;
+	fills[1 - first] = fill(1 - first);
+	return Promise.all(fills);
+}
+
+/**
  * Races one key across both nodes and asserts the whole cluster settles on a single write.
  * Returns why the trial was not staged, or undefined once convergence is demonstrated: the barrier
  * never held two concurrent fills (one node learned the key by replication before issuing its own),
@@ -395,18 +427,19 @@ async function releaseLateFill(ctx, id) {
 async function raceTrial(ctx, id, shape) {
 	ctx.origin.stage(id, shape);
 	const fillAgents = ctx.agentsByNode.map((agents) => agents.values().next().value);
-	const pendingFills = Promise.all(
-		ctx.nodes.map((node, index) =>
-			requestJson(`${node.httpURL}/PairRecord/${id}`, fillAgents[index], { withEtag: true })
-		)
-	);
-	// releaseLateFill awaits before this is, so an unhandled rejection here would kill the runner
-	pendingFills.catch(() => {});
+	const fill = (index) =>
+		requestJson(`${ctx.nodes[index].httpURL}/PairRecord/${id}`, fillAgents[index], { withEtag: true });
+	let pendingFills;
+	if (shape.stagger) {
+		pendingFills = Promise.all([fill(0), fill(1)]);
+		// releaseLateFill awaits before this is, so an unhandled rejection here would kill the runner
+		pendingFills.catch(() => {});
+	} else pendingFills = sequenceFills(ctx, id, fill, shape.first);
 	const lateFillRacedAPeer = shape.stagger ? await releaseLateFill(ctx, id) : true;
 	const fills = await pendingFills;
 	const originTrial = ctx.origin.trial(id);
 	ok(originTrial, `${id} performed no source fills`);
-	if (originTrial.timedOut || originTrial.calls.length < 2 || !lateFillRacedAPeer)
+	if (!fills || originTrial.timedOut || originTrial.calls.length < 2 || !lateFillRacedAPeer)
 		return 'never staged two concurrent source fills';
 	equal(originTrial.calls.length, 2, `${id} must perform exactly two independent source fills`);
 	equal(
@@ -417,7 +450,8 @@ async function raceTrial(ctx, id, shape) {
 	notEqual(fills[0].body.token, fills[1].body.token, `${id} source fills must be distinguishable`);
 	for (const fill of fills) ok(fill.etag, `${id} source fill response carried no ETag`);
 	// the ETag encodes the version each node minted for its own fill
-	if (!shape.tied && fills[0].etag === fills[1].etag) return 'source fills minted the same version';
+	if (!shape.tied && fills[0].etag === fills[1].etag)
+		return `source fills minted the same version (ETag ${fills[0].etag})`;
 
 	await waitForConvergence(ctx.nodes, id, ctx.agentsByNode);
 	await waitForAllWorkers(ctx.nodes, id, ctx.agentsByNode, 'PairPointProbe');
@@ -529,9 +563,15 @@ function sourcedBlobPairing(ctx) {
 		let restagesLeft = RESTAGE_BUDGET;
 		for (let trial = 0; trial < TRIALS; trial++) {
 			const { id, ...rest } = SHAPES[trial % SHAPES.length];
-			const shape = { ...rest, lastModified: rest.tied ? Date.now() - TIE_BACKDATE_MS : undefined };
+			const shape = {
+				...rest,
+				lastModified: rest.tied ? Date.now() - TIE_BACKDATE_MS : undefined,
+				// each node leads every other trial of a shape
+				first: Math.floor(trial / SHAPES.length) % 2,
+			};
 			let unstaged = await raceTrial(ctx, `${id}-${trial}`, shape);
 			for (let restage = 1; unstaged && restagesLeft > 0; restage++) {
+				console.log(`[sourcedBlobPairing] restaging ${id}-${trial} (attempt ${restage}): ${unstaged}`);
 				restagesLeft--;
 				unstaged = await raceTrial(ctx, `${id}-${trial}-restage${restage}`, shape);
 			}
