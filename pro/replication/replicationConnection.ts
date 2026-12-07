@@ -12257,14 +12257,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							const repairTarget = repairTargets?.[repairIndex++];
 							let localBlob;
 							try {
-								localBlob = receiveBlobs(
-									blob,
-									id,
-									copyFrameIndex,
-									repairTarget,
-									tableDecoder.name,
-									localSourceNodeId
-								);
+								localBlob = receiveBlobs(blob, id, copyFrameIndex, repairTarget, tableDecoder.name, localSourceNodeId);
 							} catch (blobSetupFault) {
 								// A sync throw here is a local blob-store fault, not an undecodable value; tag it so
 								// the catch below holds instead of skip-and-advancing (harper-pro#715).
