@@ -261,6 +261,21 @@ export function poolMinusSilent(pool: any[], silent: any[]): any[] {
 	return responsive.length > 0 ? responsive : pool;
 }
 
+/**
+ * Whether a wedged entry's re-drive is suppressed because its owner is confirmed non-yielding (harper#4923,
+ * the issue's Expected item 2: do not re-fire indefinitely on a dead worker). A silent worker never drains
+ * its port, so re-driving it is one of the "redundant" fires the issue's 553/1616-fire traces show, and it
+ * cannot reconnect. A multi-worker silent owner is relocated through the stale path before the wedge loop is
+ * reached (placementPool drops it, so findStaleNodeUrls reassigns it); the only entry that reaches this guard
+ * is a SOLE owner the pool had to keep (poolMinusSilent keeps it rather than empty the pool), with nowhere to
+ * relocate to — its recovery is a worker recycle (#5189) or a restart. Suppressing stops the indefinite
+ * re-fire without the false eviction a fire-count escalation would cause on a legitimate slow hold. Pure, so
+ * the decision is unit-testable without real workers.
+ */
+export function isSuppressedSilentReDrive(worker: any, confirmedSilent: readonly any[]): boolean {
+	return confirmedSilent.includes(worker);
+}
+
 // The workers a subscription may be placed on or dispatched to right now: live membership (read fresh, so an
 // exited worker is never a target) minus the reconcile's confirmed non-yielding set (harper#4923).
 function placementPool(): any[] {
@@ -2239,6 +2254,7 @@ export async function startOnMainThread(options) {
 				const entries = connectionReplicationMap.get(url);
 				if (!entries) continue;
 				let reconnectCount = 0;
+				let suppressedSilentSoleOwner = 0;
 				const reconcileNow = Date.now();
 				const fireDetails: string[] = []; // W1 T1 (#431): per-entry truth snapshot + prior signals
 				for (const [databaseName, entry] of entries) {
@@ -2258,6 +2274,14 @@ export async function startOnMainThread(options) {
 					const worker = entry.worker;
 					const nodes = entry.nodes;
 					if (!worker || !nodes) continue;
+					// harper#4923 Expected item 2: do not re-fire indefinitely on a dead worker. A confirmed
+					// non-yielding owner cannot drain its port, so this re-drive is a no-op "redundant" fire. Only a
+					// sole owner reaches here (multi-worker silent owners relocate through the stale path above), so
+					// there is nowhere to move it — recovery is a worker recycle (#5189) or a restart. Count and skip.
+					if (isSuppressedSilentReDrive(worker, confirmedSilentWorkers)) {
+						suppressedSilentSoleOwner++;
+						continue;
+					}
 					if (!claimRecovery(entry, 'disconnectedAt', reconcileNow)) continue;
 					// W1 T1 (#431): record the fire and what the truth + earlier layers said at this moment,
 					// annotated with the owner's report silence when it has stopped yielding (harper#4923).
@@ -2296,6 +2320,11 @@ export async function startOnMainThread(options) {
 				if (reconnectCount > 0)
 					logger.warn(
 						`Reconciling ${reconnectCount} wedged subscription(s) for ${url} (staggered over ${reconnectCount * RECONNECT_STAGGER_MS}ms) [${fireDetails.join(' | ')}]`
+					);
+				if (suppressedSilentSoleOwner > 0)
+					logger.warn(
+						`Suppressed ${suppressedSilentSoleOwner} wedge re-drive(s) to a non-yielding sole owner for ${url}; ` +
+							`no responsive worker to relocate to — recovery is a worker recycle (#5189) or a restart`
 					);
 			}
 			if (stalledDatabases) {

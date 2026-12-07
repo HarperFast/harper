@@ -16,6 +16,7 @@ import {
 	findStaleNodeUrls,
 	hasDeadOwner,
 	isRetiredSessionReport,
+	isSuppressedSilentReDrive,
 	poolMinusSilent,
 	trustWorkerSilence,
 } from '#src/pro/replication/subscriptionManager';
@@ -90,6 +91,39 @@ describe('poolMinusSilent', () => {
 	it('keeps the whole pool when every member is silent, so nothing is unsubscribed with nowhere to go', () => {
 		const pool = [silent(1), silent(2)];
 		assert.deepStrictEqual(poolMinusSilent(pool, pool), pool);
+	});
+});
+
+describe('isSuppressedSilentReDrive (harper#4923 Expected item 2)', () => {
+	it('suppresses the wedge re-drive to a confirmed-silent sole owner', () => {
+		// A single-worker node: poolMinusSilent keeps the sole owner (emptying the pool would leave nowhere to
+		// place anything), yet the two-tick confirmation still marks it silent. So the stale path cannot relocate
+		// it and, without the guard, the wedge loop re-fires on the dead owner forever (the issue's 553/1616 fires).
+		const sole = silent(1);
+		const confirmed = confirm([sole], [sole]).confirmed;
+		assert.deepStrictEqual(poolMinusSilent([sole], confirmed), [sole]); // kept, not emptied
+		assert.strictEqual(isSuppressedSilentReDrive(sole, confirmed), true);
+	});
+
+	it('never suppresses a responsive owner', () => {
+		const stalled = silent(1);
+		const live = reporting(2);
+		assert.strictEqual(isSuppressedSilentReDrive(live, confirm([stalled, live], [stalled]).confirmed), false);
+	});
+
+	it('is a backstop only: a multi-worker silent owner is relocated by the stale path before the wedge loop', () => {
+		const stalled = silent(1);
+		const live = reporting(2);
+		const confirmed = confirm([stalled, live], [stalled]).confirmed;
+		// poolMinusSilent drops the silent owner, so findStaleNodeUrls reassigns its entry and the wedge loop
+		// never sees it on the stalled worker — the guard matching here is a defense-in-depth, not the mover.
+		assert.deepStrictEqual(poolMinusSilent([stalled, live], confirmed), [live]);
+		assert.strictEqual(isSuppressedSilentReDrive(stalled, confirmed), true);
+	});
+
+	it('suppresses nothing while no owner is confirmed silent', () => {
+		const live = reporting(2);
+		assert.strictEqual(isSuppressedSilentReDrive(live, confirm([live], []).confirmed), false);
 	});
 });
 
