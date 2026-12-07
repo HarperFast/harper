@@ -146,6 +146,11 @@ describe('Source fills from search', function () {
 		assert.deepEqual(calls, ['eq1']);
 	});
 
+	it('an equality with no attribute is on the primary key and fills', async () => {
+		assert.deepEqual(await search({ conditions: [{ value: 'bare1' }] }), [originRecord('bare1')]);
+		assert.deepEqual(calls, ['bare1']);
+	});
+
 	it('a key the source does not have is no row', async () => {
 		assert.deepEqual(await search({ conditions: [{ attribute: 'id', value: 'missing' }] }), []);
 		assert.deepEqual(calls, ['missing']);
@@ -266,6 +271,19 @@ describe('Source fills from search', function () {
 			fillsUncachedKeys: false,
 		};
 		assert.deepEqual(await search(query), [{ id: 'g3', parent: { id: 'g2', parent: undefined } }]);
+		assert.deepEqual(calls, []);
+	});
+
+	it('an opted-out read keeps a paged relationship selection from filling', async () => {
+		await Node.put('h3', { id: 'h3', name: 'paged child', parentId: 'h2' });
+		await Node.put('h2', { id: 'h2', name: 'cached parent', parentId: 'h1' });
+		const query = {
+			conditions: [{ attribute: 'id', value: 'h3' }],
+			select: ['id', { name: 'parent', limit: 1, select: ['id', { name: 'parent', select: ['id'] }] }],
+			fillsUncachedKeys: false,
+		};
+		const [record] = await search(query);
+		assert.equal(record.id, 'h3');
 		assert.deepEqual(calls, []);
 	});
 
