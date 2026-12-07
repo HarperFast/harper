@@ -22,8 +22,10 @@ import type { Context, Id } from './ResourceInterface.ts';
 const REFRESH_CONCURRENCY = 8;
 // bounds the records one transaction invalidates, so a selection of any size commits in steps
 const INVALIDATE_BATCH_SIZE = 1000;
-// a scan whose steps settle synchronously would otherwise hold the worker until the deadline
-const SELECTION_YIELD_INTERVAL = 1024;
+// a scan, or a run of records with nothing to refresh, settles synchronously and would otherwise hold the worker
+const YIELD_INTERVAL = 1024;
+// setTimeout fires at once for a delay past this
+const MAX_TIMER_DELAY = 2 ** 31 - 1;
 const DEADLINE_PASSED = Symbol('deadlinePassed');
 
 interface InvalidateResponse {
@@ -103,13 +105,15 @@ async function selectCachedIds(Table: any, conditions: any[], operator: string, 
 	let wake: ((value: typeof DEADLINE_PASSED) => void) | undefined;
 	// a timer can fire just before the clock reaches the deadline, and while no read is waiting to be woken
 	let timedOut = false;
-	const timer = setTimeout(
-		() => {
-			timedOut = true;
-			wake?.(DEADLINE_PASSED);
-		},
-		Math.max(0, deadline - Date.now())
-	);
+	const delay = Math.max(0, deadline - Date.now());
+	// a deadline too far off for a timer is still checked between steps
+	const timer =
+		delay <= MAX_TIMER_DELAY
+			? setTimeout(() => {
+					timedOut = true;
+					wake?.(DEADLINE_PASSED);
+				}, delay)
+			: undefined;
 	const untilDeadline = (pending: PromiseLike<any>) =>
 		new Promise<any>((resolve, reject) => {
 			pending.then(resolve, reject);
@@ -163,7 +167,7 @@ async function selectCachedIds(Table: any, conditions: any[], operator: string, 
 				selected.add(identity);
 				ids.push(id);
 			}
-			if (++scanned % SELECTION_YIELD_INTERVAL === 0) await new Promise((resolve) => setImmediate(resolve));
+			if (++scanned % YIELD_INTERVAL === 0) await new Promise((resolve) => setImmediate(resolve));
 		}
 		throw selectionTimedOut(Table);
 	} finally {
@@ -326,6 +330,7 @@ async function refreshRecords(
 	const outcomes: ('refreshed' | 'skipped' | 'failed')[] = new Array(ids.length);
 	let unreached = 0;
 	let next = 0;
+	let examined = 0;
 	const refreshNext = async () => {
 		while (next < ids.length) {
 			const index = next++;
@@ -333,21 +338,21 @@ async function refreshRecords(
 			if (Date.now() > startBy) {
 				outcomes[index] = 'failed';
 				unreached++;
-				continue;
-			}
-			try {
-				if (!holdsRecord(Table.primaryStore.getEntry(id))) {
-					outcomes[index] = 'skipped';
-					continue;
+			} else {
+				try {
+					if (holdsRecord(Table.primaryStore.getEntry(id))) {
+						await Table.reloadFromSource(id, { user }, startBy);
+						outcomes[index] = 'refreshed';
+					} else outcomes[index] = 'skipped';
+				} catch (error) {
+					// a sealed request's ids stay out of the log, and the error names its id
+					if (sealed) harperLogger.warn(`Failed to refresh a record of ${Table.tableName} from its source`);
+					else
+						harperLogger.warn(`Failed to refresh record ${inspect(id)} of ${Table.tableName} from its source`, error);
+					outcomes[index] = 'failed';
 				}
-				await Table.reloadFromSource(id, { user }, startBy);
-				outcomes[index] = 'refreshed';
-			} catch (error) {
-				// a sealed request's ids stay out of the log, and the error names its id
-				if (sealed) harperLogger.warn(`Failed to refresh a record of ${Table.tableName} from its source`);
-				else harperLogger.warn(`Failed to refresh record ${inspect(id)} of ${Table.tableName} from its source`, error);
-				outcomes[index] = 'failed';
 			}
+			if (++examined % YIELD_INTERVAL === 0) await new Promise((resolve) => setImmediate(resolve));
 		}
 	};
 	const workers = [];
