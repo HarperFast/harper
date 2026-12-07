@@ -972,15 +972,8 @@ export function iterateReplicatedDatabases(options, callback) {
 	}
 }
 
-/**
- * Iterate through all the databases and tables that are replicated, both those that exist now, and future databases that
- * are added or removed, calling the callback for each. Returns a handle whose remove() unsubscribes both watchers — the
- * caller must call remove() when done, otherwise listeners accumulate on databaseEventsEmitter for the life of the process.
- * @param options
- * @param callback
- */
-// Unsubscribe rather than send an empty subscription: a link waiting out a rejection has a retry armed and a
-// status entry, and once its cache entry is gone nothing else (unsubscribeFromNode included) can reach it.
+// Once its cache entry is gone, nothing else (unsubscribeFromNode included) can reach a link that still has a retry
+// armed and a status entry, so the drop has to cancel both.
 export function retireDroppedDatabase(databaseName: string, connectionsByUrl = connections) {
 	for (const [url, dbConnections] of connectionsByUrl) {
 		const dbConnection = dbConnections.get(databaseName);
@@ -993,6 +986,13 @@ export function retireDroppedDatabase(databaseName: string, connectionsByUrl = c
 		}
 	}
 }
+/**
+ * Iterate through all the databases and tables that are replicated, both those that exist now, and future databases that
+ * are added or removed, calling the callback for each. Returns a handle whose remove() unsubscribes both watchers — the
+ * caller must call remove() when done, otherwise listeners accumulate on databaseEventsEmitter for the life of the process.
+ * @param options
+ * @param callback
+ */
 export function forEachReplicatedDatabase(options, callback) {
 	iterateReplicatedDatabases(options, callback);
 	// Both listeners must be returned through the same handle, otherwise callers that

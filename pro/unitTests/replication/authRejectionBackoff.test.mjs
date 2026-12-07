@@ -87,17 +87,22 @@ describe('isAuthRejection', () => {
 
 describe('the rejection schedule and its status entry', () => {
 	let calls;
+	let originalDisconnectedFromNode;
 	beforeEach(() => {
 		componentStatusRegistry.reset();
 		calls = captureStatus();
+		originalDisconnectedFromNode = subscriptionManager.disconnectedFromNode;
+		subscriptionManager.disconnectedFromNode = () => {};
 	});
 	afterEach(() => {
+		subscriptionManager.disconnectedFromNode = originalDisconnectedFromNode;
 		initLogBridge();
 		componentStatusRegistry.reset();
 	});
 
-	function rejectedConnection() {
+	function rejectedConnection({ retrieval = false } = {}) {
 		const connection = new NodeReplicationConnection('wss://peer.example.com:9933', null, 'db', 'peer.example.com');
+		if (!retrieval) connection.nodeSubscriptions = [];
 		connection.random = () => 0.999999;
 		let now = START;
 		connection.now = () => now;
@@ -312,6 +317,18 @@ describe('the rejection schedule and its status entry', () => {
 		assert.strictEqual(connection.pendingReconnect, undefined, 'no retry left armed');
 		assert.strictEqual(connection.authRejection, undefined);
 		assert.strictEqual(componentStatusRegistry.getStatus(KEY).status, COMPONENT_STATUS_LEVELS.HEALTHY);
+	});
+
+	it('a retrieval connection keeps the slow schedule but raises no status entry it could never resolve', async () => {
+		const { connection, delays, advance } = rejectedConnection({ retrieval: true });
+		rejected(connection);
+		advance(PERSISTENCE_MS);
+		rejected(connection);
+		rejected(connection);
+		await statusSettled();
+		assert.deepStrictEqual(delays, [500, 30_000, 59_999]);
+		assert.strictEqual(componentStatusRegistry.getStatus(KEY), undefined);
+		assert.deepStrictEqual(calls, []);
 	});
 
 	it('a copy hold that ends early still waits out the rejection delay, and the entry names the armed wait', () => {

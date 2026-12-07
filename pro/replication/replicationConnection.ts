@@ -5524,12 +5524,17 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 		return `replication.connection.${this.peerLabel().replaceAll('@', '_')}/${this.databaseName}`;
 	}
 	reportAuthRejection(rejection: AuthRejection, waitMs: number) {
-		rejection.reported = true;
 		const { code, reason, count, since } = rejection;
+		const message = `Replication to ${this.peerLabel()} (${redactUrlCredentials(this.url)}, db: "${this.databaseName}") rejected ${count} time${count === 1 ? '' : 's'} since ${new Date(since).toISOString()}: code ${code}${reason ? ` "${reason}"` : ''}; next attempt in ${Math.round(waitMs / 1000)}s`;
+		// A retrieval connection is never unsubscribed, so an entry it raised could never resolve, and it would share
+		// the subscription link's key; it keeps the slow schedule and only logs.
+		if (this.nodeSubscriptions === undefined) {
+			logger.warn?.(message);
+			return;
+		}
+		rejection.reported = true;
 		const expires = Math.ceil((waitMs * 2 + AUTH_STATUS_GRACE_MS) / 1000);
-		(logger.status?.({ problem: rejection.key, expires }) ?? harperLogger).error(
-			`Replication to ${this.peerLabel()} (${redactUrlCredentials(this.url)}, db: "${this.databaseName}") rejected ${count} time${count === 1 ? '' : 's'} since ${new Date(since).toISOString()}: code ${code}${reason ? ` "${reason}"` : ''}; next attempt in ${Math.round(waitMs / 1000)}s`
-		);
+		(logger.status?.({ problem: rejection.key, expires }) ?? harperLogger).error(message);
 	}
 	// A session that merely stayed open can still be refused, so only durable progress restarts the schedule.
 	clearAuthRejection(how: 'accepted' | 'open' | 'unsubscribed') {
