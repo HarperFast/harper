@@ -1597,6 +1597,12 @@ describe('redactForOperationLog', () => {
 		}
 	});
 
+	it("leaves invalidate's condition values out, as they can be personal data", () => {
+		const conditions = [{ attribute: 'email', comparator: 'equals', value: 'someone@example.com' }];
+		const clean = redactForOperationLog({ operation: 'invalidate', table: 'Customer', conditions, refresh: true });
+		assert.deepStrictEqual(clean, { operation: 'invalidate', table: 'Customer', refresh: true });
+	});
+
 	it('handles operation names that collide with object prototype properties', () => {
 		const body = { operation: 'valueOf', key: 'auditable-identifier' };
 		assert.deepStrictEqual(redactForOperationLog(body), body);

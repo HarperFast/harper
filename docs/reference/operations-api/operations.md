@@ -233,16 +233,16 @@ Operations for inserting, updating, deleting, and querying records using NoSQL.
 
 Detailed documentation: [REST Querying Reference](../rest/querying.md)
 
-| Operation              | Description                                                               | Role Required |
-| ---------------------- | ------------------------------------------------------------------------- | ------------- |
-| `insert`               | Inserts one or more records                                               | any           |
-| `update`               | Updates one or more records by primary key                                | any           |
-| `upsert`               | Inserts or updates records                                                | any           |
-| `delete`               | Deletes records by primary key                                            | any           |
-| `invalidate`           | Invalidates or refreshes cached records of a caching table by primary key | any           |
-| `search_by_id`         | Retrieves records by primary key                                          | any           |
-| `search_by_value`      | Retrieves records matching a value on any attribute                       | any           |
-| `search_by_conditions` | Retrieves records matching complex conditions with sorting and pagination | any           |
+| Operation              | Description                                                                             | Role Required |
+| ---------------------- | --------------------------------------------------------------------------------------- | ------------- |
+| `insert`               | Inserts one or more records                                                             | any           |
+| `update`               | Updates one or more records by primary key                                              | any           |
+| `upsert`               | Inserts or updates records                                                              | any           |
+| `delete`               | Deletes records by primary key                                                          | any           |
+| `invalidate`           | Invalidates or refreshes cached records of a caching table by primary key or conditions | any           |
+| `search_by_id`         | Retrieves records by primary key                                                        | any           |
+| `search_by_value`      | Retrieves records matching a value on any attribute                                     | any           |
+| `search_by_conditions` | Retrieves records matching complex conditions with sorting and pagination               | any           |
 
 ### `insert`
 
@@ -360,7 +360,7 @@ A condition can test only the table's own stored attributes, including the prima
 
 Selecting by conditions also requires `read` permission on each attribute the conditions test and on the primary key, as a search for those keys would. If selecting has not finished once the operation has run for most of the Operations API's [`network.timeout`](../configuration/options.md#operationsapi), the operation fails with a `503` and changes nothing.
 
-Without `refresh`, records are invalidated in batches of 1,000, each committed on its own. When a batch fails after an earlier one committed, the response lists the committed ids in `invalidated_hashes` and the rest in `failed_hashes`, and the error is logged; when the first batch fails, the operation fails and invalidates nothing. Once the operation has run for most of the Operations API's `network.timeout`, it starts no more batches and lists the ids it did not reach in `failed_hashes`. Repeating the request is safe, since an id whose record is already invalidated is skipped.
+Without `refresh`, records are invalidated in batches of 1,000, each committed on its own. When a batch fails after an earlier one committed, the response lists the committed ids in `invalidated_hashes` and the rest in `failed_hashes`, and the error is logged; when the first batch fails, the operation fails and invalidates nothing. Once the operation has run for most of the Operations API's `network.timeout`, it starts no more batches and lists the ids it did not reach in `failed_hashes`. Repeating the request is safe, since an id whose record is already invalidated is skipped. A repeated selection by conditions is evaluated again, so it also reaches records that were reloaded or began to match since the first request; to retry only what a partial response reported, send its `failed_hashes` as `ids`.
 
 Response:
 
