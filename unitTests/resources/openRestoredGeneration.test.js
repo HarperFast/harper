@@ -2,11 +2,10 @@ require('../testUtils');
 const assert = require('node:assert');
 const { cpSync, mkdtempSync, readdirSync, rmSync } = require('node:fs');
 const { tmpdir } = require('node:os');
-const { join, resolve } = require('node:path');
-const { getRegistryStatus, RocksDatabase } = require('@harperfast/rocksdb-js');
-const { setupTestDBPath } = require('../testUtils');
+const { join } = require('node:path');
+const { RocksDatabase } = require('@harperfast/rocksdb-js');
+const { copyClosedDatabase, openHandlesOn, setupTestDBPath } = require('../testUtils');
 const {
-	closeDatabase,
 	closeRestoredGeneration,
 	databases,
 	getDatabases,
@@ -20,13 +19,6 @@ const describeUnlessLmdb = process.env.HARPER_STORAGE_ENGINE === 'lmdb' ? descri
 
 function catalog(rows) {
 	return { getRange: () => rows.map(([key, value]) => ({ key, value: { ...value } })) };
-}
-
-function openHandlesOn(path) {
-	const resolved = resolve(path);
-	return getRegistryStatus()
-		.filter((instance) => resolve(instance.path) === resolved)
-		.reduce((total, instance) => total + (instance.refCount ?? 0), 0);
 }
 
 describe('requiredStoreNames', function () {
@@ -102,9 +94,8 @@ describeUnlessLmdb('openRestoredGeneration', function () {
 		const Recreated = table({ table: 'Recreated', database: SOURCE, attributes: recreatedAttributes });
 		await Recreated.put({ id: 1, tag: 'again' });
 		for (let i = 0; i < 20; i++) await Orders.put({ id: i, total: i * 10, customer: `c${i % 3}` });
-		sourcePath = Orders.primaryStore.rootStore.path;
-		await closeDatabase(SOURCE);
 		tempDir = mkdtempSync(join(tmpdir(), 'harper.unit-test.restored-generation-'));
+		sourcePath = await copyClosedDatabase(SOURCE, Orders.primaryStore.rootStore.path, join(tempDir, 'source'));
 	});
 
 	after(function () {

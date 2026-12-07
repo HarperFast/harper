@@ -68,6 +68,8 @@ suite('MCP v1 conformance against @modelcontextprotocol/sdk (operations profile)
 		ok(info?.name, 'serverInfo.name present');
 		const caps = client.getServerCapabilities();
 		ok(caps && typeof caps === 'object', 'server capabilities returned');
+		strictEqual(transport.protocolVersion, '2025-11-25');
+		await client.listTools();
 		await transport.close();
 	});
 

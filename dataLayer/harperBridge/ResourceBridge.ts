@@ -40,7 +40,7 @@ import * as signalling from '../../utility/signalling.ts';
 import { SchemaEventMsg } from '../../server/threads/itc.ts';
 import { asyncSetTimeout } from '../../utility/common_utils.ts';
 import { transaction } from '../../resources/transaction.ts';
-import { searchOpening } from '../../resources/Resource.ts';
+import { searchOpening, releaseSearchOpening } from '../../resources/Resource.ts';
 import type {
 	Condition,
 	Query,
@@ -51,6 +51,7 @@ import type {
 	Operator,
 } from '../../resources/ResourceInterface.ts';
 import { collapseData } from '../../resources/tracked.ts';
+import { CHECKS_BUDGET, EventLoopBudget } from '../../utility/eventLoopBudget.ts';
 import { errorToString } from '../../utility/logging/harper_logger.ts';
 import { RocksDatabase } from '@harperfast/rocksdb-js';
 import { boundedAuditPruneEnd, raiseAuditFloor } from '../../resources/auditStore.ts';
@@ -79,7 +80,15 @@ export type SearchByConditionsRequest = Query &
 
 function afterOpening(results: any) {
 	const opening = searchOpening(results);
-	return opening ? opening.then(() => results) : results;
+	return opening
+		? opening.then(
+				() => results,
+				(error) => {
+					releaseSearchOpening(opening);
+					throw error;
+				}
+			)
+		: results;
 }
 
 /**
@@ -833,21 +842,30 @@ function getRecords(searchObject, returnKeyValue?) {
 	transaction(context, () => new Promise((resolve) => (finishedIteration = resolve)));
 	const ids = searchObject.ids || searchObject.hash_values;
 	let i = 0;
+	let closed = false;
+	const budget = new EventLoopBudget();
 	return {
+		[CHECKS_BUDGET]: true,
 		[Symbol.asyncIterator]() {
 			return {
 				async next() {
+					const pause = budget.pause();
+					if (pause) await pause;
+					if (closed) return { done: true };
 					if (i < ids.length) {
 						const id = ids[i++];
 						let record;
 						try {
 							record = await table.get({ id, lazy, select } as any, context);
+							if (closed) return { done: true };
 							record = record && collapseData(record);
 						} catch (error) {
+							if (closed) return { done: true };
 							if (
 								error instanceof DatabaseShardingHeldError ||
 								(error instanceof DatabaseClosingError && error.code === 'DATABASE_SHARDING_BLOCKED')
 							) {
+								closed = true;
 								finishedIteration();
 								throw error;
 							}
@@ -866,6 +884,7 @@ function getRecords(searchObject, returnKeyValue?) {
 					}
 				},
 				return(value) {
+					closed = true;
 					finishedIteration();
 					return {
 						value,
@@ -874,6 +893,7 @@ function getRecords(searchObject, returnKeyValue?) {
 				},
 				// eslint-disable-next-line no-unused-vars
 				throw(error) {
+					closed = true;
 					finishedIteration();
 					return {
 						done: true,

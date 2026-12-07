@@ -55,6 +55,7 @@ import {
 } from './cloneAttempt.ts';
 import { createBackoff } from '../replication/backoff.ts';
 import { CONFIG_TO_EXCLUDE_FROM_CLONE } from './configExclusions.ts';
+import { cloneRootEntries, flatCopiedRoots } from './configEntries.ts';
 import {
 	isExplicitDatabaseSubscription,
 	isReplicatedDatabase as isReplicatedDatabaseUnder,
@@ -201,6 +202,7 @@ const usingCertAuth: boolean = !(leaderUsername && leaderPassword) && !leaderTok
 let harperLogger: any;
 let leaderReplicationURL: string;
 let hdbConfig: Record<string, any> = {};
+let localConfig: Record<string, any> = {};
 let freshClone: boolean = false;
 let shardRecord: Pick<SyncStartedMarker, 'shardAware' | 'shard' | 'shardedDatabases'> = {};
 const copyFailures = new Map<string, { count: number; message: string }>();
@@ -243,8 +245,9 @@ export async function cloneNode(): Promise<void> {
 	if (harperConfigPath) {
 		try {
 			const yamlContent: string = readFileSync(harperConfigPath, 'utf8');
-			const hdbConfigJson: Record<string, any> = yaml.parse(yamlContent);
-			hdbConfig = flattenConfig(hdbConfigJson);
+			const parsedConfig: Record<string, any> = yaml.parse(yamlContent) ?? {};
+			hdbConfig = flattenConfig(parsedConfig);
+			localConfig = parsedConfig;
 		} catch (err) {
 			log(`Error reading existing config file ${harperConfigPath} on clone: ${err}`, 'error');
 		}
@@ -941,7 +944,6 @@ async function getLastUpdatedRecord(): Promise<{ targetTimestamps: Record<string
 	}
 	const allDb: Record<string, any> = await leaderRequest({ operation: 'describe_all' });
 	for (const db in allDb) {
-		// requestId is part of the describe response so we ignore it
 		if (typeof allDb[db] !== 'object') continue;
 		if (!isReplicatedDatabase(db, shardedReplicates) && !isExplicitDatabaseSubscription(leaderNode?.subscriptions, db))
 			continue;
@@ -969,7 +971,6 @@ function findMostRecentTimestamp(dbObj: Record<string, any>): number {
 	let mostRecent = 0;
 	for (const table in dbObj) {
 		const tableObj = dbObj[table];
-		// requestId is part of the describe response so we ignore it
 		if (typeof tableObj !== 'object' || tableObj == null || !tableReplicates(tableObj)) continue;
 		if (tableObj.last_updated_record > mostRecent) {
 			mostRecent = tableObj.last_updated_record;
@@ -1263,7 +1264,7 @@ function cloneConfig(leaderConfigData: Record<string, any>, shard: number | unde
 		configData[CONFIG_PARAMS.REPLICATION_PORT] = replicationPort;
 	}
 
-	const flattenedLeaderConfig: Record<string, any> = flattenConfig(leaderConfigData);
+	const flattenedLeaderConfig: Record<string, any> = flattenConfig(flatCopiedRoots(leaderConfigData));
 	for (const [param, value] of Object.entries(flattenedLeaderConfig)) {
 		// Skip objects (except arrays) and explicitly excluded parameters
 		const isNonArrayObject = value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -1283,7 +1284,7 @@ function cloneConfig(leaderConfigData: Record<string, any>, shard: number | unde
 	}
 
 	// Override with local config values (excluding nested objects, but including databases array)
-	for (const [param, value] of Object.entries(hdbConfig)) {
+	for (const [param, value] of Object.entries(flattenConfig(flatCopiedRoots(localConfig)))) {
 		const isNonArrayObject = param !== 'databases' && typeof value === 'object' && !Array.isArray(value);
 		if (isNonArrayObject) {
 			continue;
@@ -1298,7 +1299,7 @@ function cloneConfig(leaderConfigData: Record<string, any>, shard: number | unde
 	if (shard !== undefined) configData[CONFIG_PARAMS.REPLICATION_SHARD] = shard;
 
 	// Write final configuration to file
-	createConfigFile(configData, true);
+	createConfigFile(configData, true, cloneRootEntries(leaderConfigData, localConfig));
 	return configData;
 }
 
@@ -1358,8 +1359,7 @@ async function cloneSchemas(shardedDatabases: readonly string[]): Promise<void> 
 		throw new Error(`Leader returned unexpected describe_all shape (${typeof allDb})`);
 	}
 
-	// `describe_all` returns `{ databaseName: { tableName: { name, schema, attributes, hash_attribute, ... } } }`,
-	// plus a `requestId` sibling we need to skip.
+	// `describe_all` returns `{ databaseName: { tableName: { name, schema, attributes, hash_attribute, ... } } }`.
 	const { createSchema, createTable } = await import('../../dataLayer/schema.js');
 	const { databases } = await import('../../resources/databases.js');
 

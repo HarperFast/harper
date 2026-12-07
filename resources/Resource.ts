@@ -49,8 +49,26 @@ export const SEARCH_AUTHORIZATION = Symbol.for('harper.searchAuthorization');
 export const SEARCH_OPENING = Symbol.for('harper.searchOpening');
 export const WRITE_CONDITION = Symbol('writeCondition');
 
-export function searchOpening(result: any): Promise<unknown> | undefined {
-	return result?.[SEARCH_OPENING] ?? (result?.headers ? result.data?.[SEARCH_OPENING] : undefined);
+// a result that can not take a property keeps its opening here; created on first use, so other reads skip it
+let sealedOpenings: WeakMap<object, any> | undefined;
+export function searchOpening(result: any): (Promise<unknown> & { release?: () => unknown }) | undefined {
+	return (
+		result?.[SEARCH_OPENING] ??
+		(result?.headers ? result.data?.[SEARCH_OPENING] : undefined) ??
+		sealedOpenings?.get(result?.headers ? result.data : result)
+	);
+}
+
+/** `consumed`: the consumer may have read an operand to its end, and such an operand can refuse a new cursor. */
+export function releaseSearchOpening(opening: any, consumed?: boolean): void {
+	try {
+		opening.release?.(consumed)?.then?.(null, logReleaseFailure);
+	} catch (error) {
+		logReleaseFailure(error);
+	}
+}
+function logReleaseFailure(error: unknown) {
+	logger.error?.('Releasing a search whose opening failed:', error);
 }
 
 const EXTENSION_TYPES = {
@@ -1129,8 +1147,8 @@ function authorizeSearchResult(result: any, user: any) {
 							const opening = searchOpening(state.results);
 							const derived = result.headers ? result.data : result;
 							if (opening && derived && typeof derived === 'object') {
-								if (!Object.isExtensible(derived)) return opening.then(() => result);
-								derived[SEARCH_OPENING] ??= opening;
+								if (Object.isExtensible(derived)) derived[SEARCH_OPENING] ??= opening;
+								else if (!derived[SEARCH_OPENING]) (sealedOpenings ??= new WeakMap()).set(derived, opening);
 							}
 						}
 					}

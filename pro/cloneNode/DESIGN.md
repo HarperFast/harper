@@ -59,3 +59,21 @@ came from an older binary: setup replays, and a shard only in its config file is
 
 **Where.** `cloneShard.ts` (`chooseCloneShard`), `cloneNode.ts` (`readLeaderShardMaps`, `cloneSchemas`),
 `syncMonitor.ts` (`checkSyncStatus`). Test: `integrationTests/cluster/cloneShardedLeader.test.mjs`.
+
+## A clone writes non-section root entries whole, in the same write as its flat params
+
+**Invariant.** A root of the leader's config that is not Harper's own (`isHarperConfigRoot`) reaches the
+clone verbatim: components, payload routing entries, plugin settings (`rest`, `static`), `models`, `studio`.
+Only Harper's own roots (a registered param's path or a leading part of it, such as `http` or
+`operationsApi_network`) and roots holding params in `CONFIG_TO_EXCLUDE_FROM_CLONE` (a v4 leader's `clustering`) go
+through flat params, where the exclusions apply. This node's own entry is laid over the leader's key by key;
+`models` replaces it whole.
+
+**Why.** Flat params cannot carry an entry: `flattenConfig` lowercases names and nested keys (`urlPath`), `_` is
+ambiguous in a name, and `composeInstallConfig` keeps only registered params and `<component>_package`/`_port`,
+so every other key was dropped on every clone (harper#5109). Both go into one `createConfigFile` call because it
+also sets the in-memory config Harper starts on in this process; a second write would leave that stale.
+
+**Where.** `configEntries.ts` (`cloneRootEntries`, `flatCopiedRoots`), `cloneNode.ts` `cloneConfig`; core
+`createConfigFile` refuses one of Harper's own roots as a root entry. Tests: `unitTests/cloneNode/configEntries.test.mjs`,
+`integrationTests/cloneNode/cloneNode.test.mjs`.

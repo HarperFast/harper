@@ -1,8 +1,9 @@
 const assert = require('node:assert');
-const { createFastifyHandler } = require('#src/components/mcp/adapters/fastify');
+const { createFastifyHandler, createFastifyOriginGuard } = require('#src/components/mcp/adapters/fastify');
 const { _setSessionTableForTest, loadSession } = require('#src/components/mcp/session');
 const { _resetForTest, _setClockForTest } = require('#src/components/mcp/rateLimit');
 const env = require('#js/utility/environment/environmentManager');
+const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 
 function makeFakeTable() {
 	const store = new Map();
@@ -189,6 +190,55 @@ describe('mcp/adapters/fastify', () => {
 			assert.equal(await initialize(injected(undefined)), 200);
 			assert.equal(await initialize(injected(undefined)), 429);
 			assert.equal(await initialize(injected('127.0.0.1')), 200);
+		});
+	});
+
+	describe('Origin guard (runs before authentication, MCP 2025-11-25)', () => {
+		let saved;
+		beforeEach(() => {
+			saved = [
+				env.get(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_CORS),
+				env.get(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_CORSACCESSLIST),
+			];
+			env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_CORS, true);
+			env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_CORSACCESSLIST, ['https://ops.example.com']);
+		});
+		afterEach(() => {
+			if (!saved) return;
+			env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_CORS, saved[0]);
+			env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_CORSACCESSLIST, saved[1]);
+		});
+
+		function guard(headers) {
+			const reply = makeReply();
+			let passed = false;
+			createFastifyOriginGuard('operations')(
+				{ method: 'POST', headers, body: undefined },
+				reply,
+				() => (passed = true)
+			);
+			return { reply, passed };
+		}
+
+		it('answers a refused Origin with 403 and stops the request', () => {
+			const { reply, passed } = guard({ origin: 'https://evil.example.com' });
+			assert.equal(passed, false);
+			assert.equal(reply.statusCode, 403);
+			assert.equal(reply.headers['Content-Type'], 'application/json');
+			assert.deepEqual(reply.body, { error: 'origin_not_allowed' });
+			assert.equal(reply.headers.Vary, 'Origin');
+		});
+
+		it('reads the first value of an array Origin header', () => {
+			assert.equal(guard({ origin: ['https://evil.example.com', 'https://ops.example.com'] }).reply.statusCode, 403);
+		});
+
+		it('passes an allowed or absent Origin on untouched', () => {
+			for (const headers of [{ origin: 'https://ops.example.com' }, {}]) {
+				const { reply, passed } = guard(headers);
+				assert.equal(passed, true);
+				assert.equal(reply.statusCode, undefined);
+			}
 		});
 	});
 });

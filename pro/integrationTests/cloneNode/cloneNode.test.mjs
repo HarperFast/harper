@@ -23,6 +23,8 @@ import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { readLog } from '../cluster/clusterShared.mjs';
 
+const CONFIG_APP = 'config_App';
+
 process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
 	import.meta.dirname ?? module.path,
 	'..',
@@ -249,10 +251,13 @@ suite('Clone Node', (ctx) => {
 
 		// Deploy a config-referenced application via payload so it gets a config entry.
 		// cloneApplications() should skip this — it will be reinstalled via config on the clone.
+		// The name's `_` and capital and the keys beyond package are what a flattened copy of the entry cannot carry.
 		await sendOperation(nodeCtx.harper, {
 			operation: 'deploy_component',
-			project: 'config-app',
+			project: CONFIG_APP,
 			package: 'HarperFast/application-template',
+			urlPath: 'config-app',
+			install_timeout: 300000,
 		});
 
 		await deployNodeModulesOnlyApplications(nodeCtx.harper);
@@ -403,12 +408,22 @@ suite('Clone Node', (ctx) => {
 		const appEntries = cloneApps.entries ?? [];
 
 		const filesystemApp = appEntries.find((e) => e.name === 'filesystem-app');
-		const configApp = appEntries.find((e) => e.name === 'config-app');
+		const configApp = appEntries.find((e) => e.name === CONFIG_APP);
 
 		ok(filesystemApp, 'filesystem-only application should be cloned to the clone node');
 		ok(configApp, 'config-referenced application should be cloned to the clone node');
 		ok(!filesystemApp?.package, 'filesystem-only application should not have a config package reference on the clone');
 		ok(configApp?.package, 'config-referenced application should retain its package reference on the clone');
+		const [leaderConfig, cloneConfig] = await Promise.all(
+			ctx.nodes.slice(0, 2).map((node) => sendOperation(node, { operation: 'get_configuration' }))
+		);
+		equal(leaderConfig[CONFIG_APP]?.urlPath, 'config-app', "the leader's entry should keep its urlPath");
+		equal(
+			leaderConfig[CONFIG_APP]?.install?.timeout,
+			300000,
+			"the leader's entry should keep its nested install timeout"
+		);
+		deepEqual(cloneConfig[CONFIG_APP], leaderConfig[CONFIG_APP], "the clone's entry should equal the leader's");
 
 		await assertNodeModulesOnlyApplicationsServe(ctx.nodes[1]);
 	});

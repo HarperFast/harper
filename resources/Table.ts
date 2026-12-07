@@ -70,6 +70,7 @@ import {
 	NOT_HANDLED,
 } from './Resource.ts';
 import { settleBeforeDeadline, when, promiseNormalize } from '../utility/when.ts';
+import { CHECKS_BUDGET, EventLoopBudget, observePending } from '../utility/eventLoopBudget.ts';
 import { assertNestedQueryOptions, hasNestedQueryOptions } from './Resource.ts';
 import {
 	DatabaseTransaction,
@@ -480,9 +481,10 @@ function countPageApplies(target: RequestTarget): boolean {
 		offset + pageLimit <= MAX_EXACT_COUNT_SCAN
 	);
 }
-// How often the exact-count drain yields to the macrotask queue (must be a power of two for the bit-mask
-// check). Keeps a large scan from monopolizing the event loop without adding a yield per row.
 const COUNT_YIELD_INTERVAL = 2_048;
+// past this many rows a sort's own time is worth a clock read on a worker (EventLoopBudget.pauseNow); an
+// index-ordered lead sorts one small group at a time, and the next row's check covers those
+const LONG_SORT_ROWS = 256;
 // Smallest forward sample `getRecordCount` will extrapolate a record rate from; below it the scan runs
 // to completion and reports an exact count.
 const MIN_ESTIMATOR_SAMPLE = 1_000;
@@ -1017,12 +1019,110 @@ const ATTRIBUTE_PERMISSION_SELECT = Symbol('attributePermissionSelect');
 const AUTHORIZATION_TRANSFORM_METHODS = ['map', 'filter', 'concat', 'flatMap', 'slice', 'mapError'];
 
 const SEARCH_OPENING_TRANSFORMS = Symbol('searchOpeningTransforms');
+const JOINED_OPENING = Symbol('joinedOpening');
+const OPENING_EMBEDDED = Symbol('openingEmbedded');
+const releasedJoins = new WeakSet<object>();
+/** A text search starts its read when its opening is awaited, so a join starts none until every joined model call answers. */
+function startJoinedOpening(joined: any): Promise<undefined> {
+	const openings = [];
+	const pending = [joined];
+	const seen = new Set();
+	while (pending.length) {
+		const opening = pending.pop();
+		if (!opening || seen.has(opening)) continue;
+		seen.add(opening);
+		const part = opening[JOINED_OPENING];
+		if (part) pending.push(part.from, part.other);
+		else openings.push(opening);
+	}
+	return Promise.all(openings.map((opening) => opening[OPENING_EMBEDDED]))
+		.then(() => Promise.all(openings))
+		.then(() => undefined);
+}
+function joinOpenings(opening: any, other: any, operand: any) {
+	let started: Promise<undefined> | undefined;
+	const joined: any = {
+		[JOINED_OPENING]: { from: opening, other, operand },
+		then: (onFulfilled?: any, onRejected?: any) =>
+			(started ??= startJoinedOpening(joined)).then(onFulfilled, onRejected),
+		catch: (onRejected?: any) => joined.then(undefined, onRejected),
+		finally: (onFinally?: any) => (started ??= startJoinedOpening(joined)).finally(onFinally),
+	};
+	joined.release = (consumed?: boolean) => {
+		// a recursive walk overflows the stack on a deep chain, and a reused result is reached more than once
+		const pending = [joined];
+		const seen = new Set();
+		while (pending.length) {
+			const opening = pending.pop();
+			if (seen.has(opening)) continue;
+			seen.add(opening);
+			const part = opening?.[JOINED_OPENING];
+			if (!part) {
+				cleanUp(() => opening?.release?.());
+				continue;
+			}
+			if (releasedJoins.has(opening)) continue;
+			releasedJoins.add(opening);
+			pending.push(part.from);
+			if (part.other) pending.push(part.other);
+			else if (!seen.has(part.operand)) {
+				seen.add(part.operand);
+				closeUnread(part.operand, true, consumed);
+			}
+		}
+	};
+	return joined;
+}
+/** A cleanup has no caller left to take its failure, thrown or rejected, so the failure is logged. */
+function cleanUp(close: () => unknown) {
+	try {
+		const closing: any = close();
+		if (closing?.then) closing.then(null, logCleanupFailure);
+	} catch (error) {
+		logCleanupFailure(error);
+	}
+}
+function logCleanupFailure(error: unknown) {
+	harperLogger.warn?.('Closing a search result failed:', error);
+}
+/**
+ * A transform of a search result has no `onDone`; its opening's `release` reaches every search a concatenation
+ * joined, where an iterator's return reaches only the first.
+ */
+function closeUnread(results: any, openIterators = true, consumed = false) {
+	if (!results || typeof results !== 'object') return;
+	cleanUp(() => {
+		if (results.onDone !== undefined) return results.onDone?.();
+		const release = results[SEARCH_OPENING]?.release;
+		if (release) return release();
+		if (!openIterators || !(results.iterate || results[Symbol.asyncIterator] || results[Symbol.iterator])) return;
+		if (!consumed) return openIterator(results, { async: true }).return?.();
+		// a source read to its end can refuse a new cursor (LMDB: its transaction is done), and then holds nothing
+		try {
+			Promise.resolve(openIterator(results, { async: true }).return?.()).catch(() => {});
+		} catch {}
+	});
+}
+function openIterator(results: any, options: any) {
+	return results.iterate
+		? results.iterate(options)
+		: results[Symbol.asyncIterator]
+			? results[Symbol.asyncIterator](options)
+			: results[Symbol.iterator]();
+}
 
 function propagateSearchAuthorization(iterable: any, authorization: Promise<any>) {
 	return carryThroughTransforms(iterable, SEARCH_AUTHORIZATION, authorization, SEARCH_AUTHORIZATION_TRANSFORMS, true);
 }
 
-function carryThroughTransforms(iterable: any, key: symbol, value: any, wrapped: symbol, inheritSelect: boolean) {
+function carryThroughTransforms(
+	iterable: any,
+	key: symbol,
+	value: any,
+	wrapped: symbol,
+	inheritSelect: boolean,
+	combine?: (value: any, other: any, operand: any) => any
+) {
 	if (!iterable || typeof iterable !== 'object') return iterable;
 	iterable[key] = value;
 	if (iterable[wrapped]) return iterable;
@@ -1038,7 +1138,9 @@ function carryThroughTransforms(iterable: any, key: symbol, value: any, wrapped:
 					if (this.selectApplied) derived.selectApplied = true;
 					if (this.getColumns && !derived.getColumns) derived.getColumns = this.getColumns;
 				}
-				return carryThroughTransforms(derived, key, value, wrapped, inheritSelect);
+				const other = combine && methodName === 'concat' ? args[0]?.[key] : value;
+				const carried = other !== value ? combine(value, other, args[0]) : value;
+				return carryThroughTransforms(derived, key, carried, wrapped, inheritSelect, combine);
 			},
 		});
 	}
@@ -1048,7 +1150,8 @@ function deferredIterator(
 	options: any,
 	openResults: () => Promise<any>,
 	onFinish: () => void,
-	synchronousIterationMessage: string
+	synchronousIterationMessage: string,
+	acquire: (results: any, options: any, cancelled: () => boolean) => AsyncIterator<any> | undefined = openIterator
 ) {
 	const asynchronous = options === true || options?.async;
 	const iterationOptions = options === true ? { async: true } : { ...options, async: true };
@@ -1067,14 +1170,16 @@ function deferredIterator(
 		throw error;
 	};
 	const getIterator = () =>
-		(iteratorPromise ||= openResults().then(
-			(results: any) =>
-				(opened = results.iterate
-					? results.iterate(iterationOptions)
-					: results[Symbol.asyncIterator]
-						? results[Symbol.asyncIterator](iterationOptions)
-						: results[Symbol.iterator]())
-		));
+		(iteratorPromise ||= openResults().then((results: any) => {
+			if (returned) return undefined;
+			const iterator = acquire(results, iterationOptions, () => returned);
+			// a factory can return this reader before it hands over the cursor
+			if (returned) {
+				if (iterator) cleanUp(() => iterator.return?.());
+				return undefined;
+			}
+			return (opened = iterator);
+		}));
 	return {
 		next(value?: any) {
 			if (!asynchronous) {
@@ -1085,6 +1190,10 @@ function deferredIterator(
 			return getIterator().then(
 				(iterator) => {
 					if (returned) return { value: undefined, done: true };
+					if (!iterator) {
+						finish();
+						return { value: undefined, done: true };
+					}
 					let step;
 					try {
 						step = iterator.next(value);
@@ -1110,10 +1219,7 @@ function deferredIterator(
 			finish();
 			const inner = opened;
 			if (inner) return Promise.resolve().then(() => inner.return?.(value) ?? { value, done: true });
-			// a model can ignore the abort, so a close closes what opens later rather than waiting for it
-			getIterator()
-				.then((iterator) => iterator.return?.(value))
-				.catch(() => {});
+			// a model can ignore the abort, so close never waits for the opening
 			return Promise.resolve({ value, done: true });
 		},
 		throw(error: any) {
@@ -1125,9 +1231,6 @@ function deferredIterator(
 					if (inner.throw) return inner.throw(error);
 					throw error;
 				});
-			getIterator()
-				.then((iterator) => iterator.return?.())
-				.catch(() => {});
 			return Promise.reject(error);
 		},
 	};
@@ -1635,7 +1738,8 @@ interface TableResourceClass {
 		context: Context,
 		readTxn: any,
 		transformToRecord: Function,
-		canSkip?: boolean
+		canSkip?: boolean,
+		closeScans?: (() => void)[]
 	): any;
 	/**
 	 * This is responsible for select()ing the attributes/properties from returned entries
@@ -2777,6 +2881,7 @@ export function makeTable(options): TableResourceClass {
 			const range = auditStore.getRange({
 				start: ref.version,
 				exactStart: true,
+				onlyStartKey: true,
 				log: ref.nodeId,
 				readUncommitted: true,
 			});
@@ -7898,6 +8003,7 @@ export function makeTable(options): TableResourceClass {
 												for (const entry of auditStore.getRange({
 													start: localTime,
 													exactStart: true,
+													onlyStartKey: true,
 													readUncommitted: true,
 												})) {
 													if (entry.txnLogKey !== localTime) break;
@@ -7943,6 +8049,7 @@ export function makeTable(options): TableResourceClass {
 											for (const entry of auditStore.getRange({
 												start: localTime,
 												exactStart: true,
+												onlyStartKey: true,
 												log: nodeId,
 												readUncommitted: true,
 											})) {
@@ -9109,15 +9216,42 @@ export function makeTable(options): TableResourceClass {
 					const gatedResults: any = new ExtendedIterable();
 					let resolvedResults: any;
 					let earlyColumns: ColumnsList | undefined;
+					let gateClosed = false;
+					let acquiring = false;
+					let handedOver = false;
+					let acquireFailed = false;
+					const acquire = (results: any, options: any, cancelled: () => boolean) => {
+						if (gateClosed) return undefined;
+						const held = handedOver;
+						acquiring = true;
+						try {
+							const iterator = openIterator(results, options);
+							if (!iterator) throw new TypeError('A search result returned no iterator');
+							handedOver = true;
+							if (cancelled() && !iterator?.return && !held) closeUnread(results, false);
+							return iterator;
+						} catch (error) {
+							acquireFailed = true;
+							if (gateClosed && !held) closeUnread(results, false);
+							throw error;
+						} finally {
+							acquiring = false;
+						}
+					};
 					gatedResults.pendingAuth = true;
 					const authorization = Promise.resolve(allowed).then(
 						async (resolved) => {
 							if (!resolved) return { allowed: false };
+							if (gateClosed) return { allowed: true, results: [], gate: gatedResults };
 							target.checkPermission = false;
 							try {
 								// Initialize the real search before the static transaction settles so it reserves
 								// the same stable read snapshot as a synchronously-authorized search.
 								resolvedResults = await self.search(target);
+								if (gateClosed) {
+									closeUnread(resolvedResults);
+									return { allowed: true, results: [], gate: gatedResults };
+								}
 								delete gatedResults.pendingAuth;
 								if (earlyColumns) {
 									const resolvedColumns = resolvedResults?.getColumns ? resolvedResults.getColumns() : getColumns();
@@ -9137,8 +9271,9 @@ export function makeTable(options): TableResourceClass {
 					gatedResults.selectApplied = true;
 					gatedResults.getColumns = () =>
 						resolvedResults?.getColumns ? resolvedResults.getColumns() : (earlyColumns ??= getColumns());
-					gatedResults.iterate = (options: any = {}) =>
-						deferredIterator(
+					let readers = 0;
+					gatedResults.iterate = (options: any = {}) => {
+						const reader = deferredIterator(
 							options,
 							() =>
 								authorization.then((state: any) => {
@@ -9146,9 +9281,21 @@ export function makeTable(options): TableResourceClass {
 									if (!state.allowed) throw new AccessViolation((context as any).user);
 									return state.results;
 								}),
-							() => gatedResults.onDone?.(),
-							'Can not synchronously iterate while allowRead is asynchronous'
+							// one reader ending leaves a result another reader or a replay can still use
+							() => {
+								if (--readers === 0 && !handedOver) gatedResults.onDone?.();
+							},
+							'Can not synchronously iterate while allowRead is asynchronous',
+							acquire
 						);
+						readers++;
+						return reader;
+					};
+					gatedResults.onDone = () => {
+						gatedResults.onDone = null;
+						gateClosed = true;
+						if (!handedOver && !acquiring) closeUnread(resolvedResults, !acquireFailed);
+					};
 					return propagateSearchAuthorization(gatedResults, authorization);
 				}
 				if (!allowed) {
@@ -9172,29 +9319,44 @@ export function makeTable(options): TableResourceClass {
 		/** The search starts only after the model call, through `transaction()`: a model call has no deadline, so no read snapshot is reserved across it. */
 		#searchAfterEmbedding(target: RequestTarget, embedding: SortEmbedding, context: any, rowFilter: any): any {
 			const scope = context ?? {};
-			const search = (sort: any) =>
-				transaction(scope, () =>
+			const search = (sort: any) => {
+				if (context?.signal?.aborted) throw Object.assign(requestAbortedError(), { cause: context.signal.reason });
+				return transaction(scope, () =>
 					this.#searchSorted(target, sort, context, txnForContext(scope), rowFilter, embedding.conditions)
 				);
+			};
 			if (target.explain || countPageApplies(target)) return embedding.sort.then(search);
 			const deferred: any = new ExtendedIterable();
 			let results: any;
 			let discarded = false;
-			const opening = embedding.sort
-				.then(
-					(sort) => (discarded ? [] : search(sort)),
-					(error) => {
-						if (discarded) return [];
-						throw error;
-					}
-				)
-				.then((searched) => {
-					results = searched;
-					if (discarded) searched.onDone?.();
-					return searched;
-				});
-			opening.catch(() => {});
-			carryThroughTransforms(deferred, SEARCH_OPENING, opening, SEARCH_OPENING_TRANSFORMS, false);
+			let started: Promise<any> | undefined;
+			const start = () => {
+				if (started) return started;
+				started = embedding.sort
+					.then(
+						(sort) => (discarded ? [] : search(sort)),
+						(error) => {
+							if (discarded) return [];
+							throw error;
+						}
+					)
+					.then((searched) => {
+						results = searched;
+						if (discarded) searched.onDone?.();
+						return searched;
+					});
+				started.catch(() => {});
+				return started;
+			};
+			embedding.sort.catch(() => {});
+			const opening: any = {
+				[OPENING_EMBEDDED]: embedding.sort,
+				then: (onFulfilled?: any, onRejected?: any) => start().then(onFulfilled, onRejected),
+				catch: (onRejected?: any) => start().catch(onRejected),
+				finally: (onFinally?: any) => start().finally(onFinally),
+			};
+			opening.release = () => cleanUp(() => deferred.onDone?.());
+			carryThroughTransforms(deferred, SEARCH_OPENING, opening, SEARCH_OPENING_TRANSFORMS, false, joinOpenings);
 			deferred.iterate = (options: any = {}) =>
 				deferredIterator(
 					options,
@@ -9286,6 +9448,8 @@ export function makeTable(options): TableResourceClass {
 			}
 			for (let order = sort; order; order = order.next) {
 				if (fullTextFieldNames) assertRecordField(order.attribute);
+				// a condition on the head can stand in for its definition
+				if (order !== sort) assertSortAttribute(order.attribute);
 				if (typeof order.attribute !== 'string') continue;
 				const customIndex = indices[order.attribute]?.customIndex;
 				if (customIndex?.exactDistance) customIndex.exactDistance(order, null);
@@ -9412,6 +9576,7 @@ export function makeTable(options): TableResourceClass {
 				boundRowFilter || typeof target.vectorFilter === 'function'
 					? { rowFilter: boundRowFilter, vectorFilter: target.vectorFilter }
 					: undefined;
+			const closeScans: (() => void)[] = [];
 			try {
 				const coveredAttribute =
 					select !== undefined &&
@@ -9428,7 +9593,8 @@ export function makeTable(options): TableResourceClass {
 					readTxn,
 					target,
 					context,
-					(results: any[], filters: Function[]) => transformToEntries(results, select, context, readTxn, filters),
+					(results: any[], filters: Function[]) =>
+						transformToEntries(results, select, context, readTxn, filters, closeScans),
 					filtered,
 					recordAccess,
 					undefined,
@@ -9468,7 +9634,8 @@ export function makeTable(options): TableResourceClass {
 					context,
 					readTxn,
 					transformToRecord,
-					true
+					true,
+					closeScans
 				);
 				const offset = target.offset || 0;
 				const end = target.limit !== undefined ? offset + (target.limit as number) : undefined;
@@ -9511,15 +9678,13 @@ export function makeTable(options): TableResourceClass {
 						const page: any = [];
 						let scanned = 0;
 						let exact = true;
+						const budget = results[CHECKS_BUDGET] ? undefined : new EventLoopBudget();
 						try {
 							for await (const record of results) {
 								if (scanned >= offset && scanned < pageEnd) page.push(record);
 								scanned++;
-								// A store whose async iterator settles synchronously (the common indexed-scan case) would
-								// otherwise let this drain spin as one uninterrupted microtask run, blocking the event loop
-								// for the whole count. Yield to the macrotask queue periodically so concurrent requests and
-								// I/O still make progress during a large exact scan.
-								if ((scanned & (COUNT_YIELD_INTERVAL - 1)) === 0) await new Promise((resolve) => setImmediate(resolve));
+								const pause = budget?.pause();
+								if (pause) await pause;
 								// The page window [offset, pageEnd) is always collected in full first — the guardrail
 								// only ever abandons the running TOTAL, never truncates the page body.
 								if (scanned >= pageEnd) {
@@ -9580,9 +9745,14 @@ export function makeTable(options): TableResourceClass {
 					})() as any;
 				}
 				// apply any offset/limit after all the sorting and filtering
-				if (target.offset || target.limit !== undefined) results = results.slice(offset, end);
+				if (target.offset || target.limit !== undefined) {
+					const checked = results[CHECKS_BUDGET];
+					results = results.slice(offset, end);
+					if (checked) results[CHECKS_BUDGET] = true;
+				}
 				results.onDone = () => {
 					results.onDone = null; // ensure that it isn't called twice
+					for (const closeScan of closeScans) closeScan();
 					try {
 						(transformToRecord as any).return?.();
 						txn.unregisterReadIterator(results);
@@ -9656,6 +9826,7 @@ export function makeTable(options): TableResourceClass {
 			let transformReadTxn;
 			const active = new Set<() => void>();
 			let selectionStopped = false;
+			let candidateBudget: EventLoopBudget;
 			const relationshipSelection = (record, entry?, isSync = false) => {
 				if (selectionStopped) return undefined;
 				const filterMap: any = relationshipRestriction(filtered, attribute.name);
@@ -9706,9 +9877,11 @@ export function makeTable(options): TableResourceClass {
 					const readOptions = isSync ? { transaction: readTxn } : { transaction: readTxn, async: true };
 					const checkActive = getReadTransactionGuard(readTxn);
 					const matchCandidate = predicate && (isSync ? predicate : (predicate.maybeAsync ?? predicate));
-					const readCandidate = (candidate) =>
-						when(candidate, (candidate) => {
+					const readCandidate = (pending) =>
+						when(pending, (candidate) => {
 							if (stopped) return SKIP;
+							// a candidate that settled later reads on a snapshot that may have retired meanwhile
+							if (pending !== candidate) checkActive?.();
 							if (candidate == null) return predicate || skipMissing ? SKIP : candidate;
 							const entry =
 								typeof candidate === 'object' && candidate.key !== undefined
@@ -9725,12 +9898,19 @@ export function makeTable(options): TableResourceClass {
 								});
 							});
 						});
-					let examined = 0;
+					const budget = isSync ? undefined : (candidateBudget ??= new EventLoopBudget());
 					candidates = candidates.map((candidate) => {
-						if (!isSync && (++examined & (COUNT_YIELD_INTERVAL - 1)) === 0)
-							return new Promise((resolve) => setImmediate(resolve)).then(() => readCandidate(candidate));
-						return readCandidate(candidate);
+						const pause = budget?.pause();
+						if (!pause) return readCandidate(candidate);
+						// a pending read held across the pause must not reject unobserved if the scan stops meanwhile
+						observePending(candidate);
+						return pause.then(() => {
+							if (stopped) return SKIP;
+							checkActive?.();
+							return readCandidate(candidate);
+						});
 					});
+					if (budget) candidates[CHECKS_BUDGET] = true;
 					let select = attribute.select || (Array.isArray(attribute) ? attribute : undefined);
 					const sort = typeof attribute.sort === 'object' && attribute.sort;
 					let nestedSort = false;
@@ -10122,13 +10302,15 @@ export function makeTable(options): TableResourceClass {
 			context: Context,
 			readTxn: any,
 			transformToRecord: Function,
-			canSkip = false
+			canSkip = false,
+			searchCloseScans?: (() => void)[]
 		) {
 			let results = new ExtendedIterable();
 			if (sort) {
 				const skipInvalidated = canSkip && context?.replicateFrom === false;
 				// there might be some situations where we don't need to transform to entries for sorting, not sure
-				entries = transformToEntries(entries, select, context, readTxn, null);
+				const closeScans: (() => void)[] = searchCloseScans ?? [];
+				entries = transformToEntries(entries, select, context, readTxn, null, closeScans);
 				// Sort keys are resolved as entries are collected, so comparison never dereferences a record: a
 				// cached entry holds its record only weakly, and a re-read per comparison is what this avoids.
 				const clauses: Sort[] = [];
@@ -10212,10 +10394,14 @@ export function makeTable(options): TableResourceClass {
 							return { done: false, value: ordered[sortedPositions[sortedIndex++]] };
 						return { done: true, value: undefined };
 					}
+					const budget = options?.async ? new EventLoopBudget() : undefined;
+					const collectionChecks = !entries[CHECKS_BUDGET];
 					return {
 						async next() {
 							try {
 								for (;;) {
+									const pause = budget?.pause();
+									if (pause) await pause;
 									if (stopped()) return { done: true, value: undefined };
 									let iteration: IteratorResult<any>;
 									if (sortedPositions) {
@@ -10241,6 +10427,10 @@ export function makeTable(options): TableResourceClass {
 									}
 									// need to load all the entries into ordered
 									do {
+										if (collectionChecks) {
+											const pause = budget?.pause();
+											if (pause) await pause;
+										}
 										if (stopped()) return { done: true, value: undefined };
 										iteration = await dbIterator.next();
 										if (stopped()) return { done: true, value: undefined };
@@ -10293,6 +10483,11 @@ export function makeTable(options): TableResourceClass {
 									for (let i = 0; i < ordered.length; i++) sortedPositions.push(i);
 									sortedPositions.sort(comparePositions);
 									sortedIndex = 0;
+									const afterSort = ordered.length > LONG_SORT_ROWS ? budget?.pauseNow() : undefined;
+									if (afterSort) {
+										await afterSort;
+										if (stopped()) return { done: true, value: undefined };
+									}
 									iteration = nextSorted();
 									if (!iteration.done) {
 										const value = await transformToRecord.call(this, iteration.value);
@@ -10317,11 +10512,13 @@ export function makeTable(options): TableResourceClass {
 						},
 						return() {
 							closed = true;
+							for (const closeScan of closeScans) closeScan();
 							if (results.onDone) results.onDone();
 							return dbIterator.return?.() ?? { done: true, value: undefined };
 						},
 						throw(error) {
 							closed = true;
+							for (const closeScan of closeScans) closeScan();
 							if (results.onDone) results.onDone();
 							if (dbIterator.throw) return dbIterator.throw(error);
 							throw error;
@@ -10357,7 +10554,20 @@ export function makeTable(options): TableResourceClass {
 					if (options?.async && entries[Symbol.asyncIterator]) return entries[Symbol.asyncIterator]();
 					else return entries[Symbol.iterator]();
 				};
-				results = results.map(function (entry) {
+				let budget: EventLoopBudget;
+				let checkActive: (() => void) | undefined;
+				const checked = Boolean(entries[CHECKS_BUDGET]);
+				results = results.map(function transformEntry(entry) {
+					if (!checked && !this?.isSync) {
+						const pause = (budget ??= new EventLoopBudget()).pause();
+						if (pause) {
+							checkActive ??= getReadTransactionGuard(readTxn) ?? (() => {});
+							return pause.then(() => {
+								checkActive();
+								return transformEntry.call(this, entry);
+							});
+						}
+					}
 					try {
 						// because this is a part of a stream of results, we will often be continuing to iterate over the results when there are errors,
 						// but to improve the legibility of the error, we attach the primary key to the error
@@ -10375,6 +10585,7 @@ export function makeTable(options): TableResourceClass {
 					}
 				});
 			}
+			results[CHECKS_BUDGET] = true;
 			return results;
 		}
 		/**
@@ -11359,11 +11570,11 @@ export function makeTable(options): TableResourceClass {
 						for (const ref of entry?.additionalAuditRefs ?? [])
 							if (ref.version > newestRefKey) newestRefKey = ref.version;
 					if (startTime < localTime || startTime < newestRefKey) {
-						// start time specified, get the audit history for this record. Set startTime up
+						// start time specified, get the audit history for this record. Raise startTime up
 						// front so the listener gate skips any in-flight 'committed' for this version
 						// during the yields below — otherwise that event would be queued and drained as a
 						// duplicate of the entry send.
-						subscription!.startTime = localTime ?? entry?.version;
+						subscription!.startTime = Math.max(subscription!.startTime, localTime ?? entry?.version ?? 0);
 						const history = [];
 						let inspected = 0;
 						let missingVersion = false;
@@ -11422,7 +11633,7 @@ export function makeTable(options): TableResourceClass {
 								nodeId = previousHead.nodeId;
 								if (isRocksDB) chainTransactions.add(transactionIdentity(nodeId, nextTime));
 							} else {
-								missingVersion = true;
+								missingVersion = auditRecord != null || nextTime > startTime;
 								break;
 							}
 						} while (nextTime > startTime && count !== 0);
@@ -11728,13 +11939,15 @@ export function makeTable(options): TableResourceClass {
 					// a late message is a branch: the record's head stays its first ref, the one the head lookup reads first
 					const ownRefs = late
 						? isRocksDB
-							? withAuditRef(
-									existingEntry.additionalAuditRefs?.length || !audit
-										? existingEntry.additionalAuditRefs
-										: [{ version: existingEntry.version, nodeId: existingEntry.nodeId }],
-									appendedLogKey,
-									writerNodeId
-								)
+							? audit
+								? withAuditRef(
+										existingEntry.additionalAuditRefs?.length
+											? existingEntry.additionalAuditRefs
+											: [{ version: existingEntry.version, nodeId: existingEntry.nodeId }],
+										appendedLogKey,
+										writerNodeId
+									)
+								: existingEntry.additionalAuditRefs
 							: undefined
 						: appendedLogKey !== txnTime
 							? [{ version: appendedLogKey, nodeId: writerNodeId }]
@@ -12279,11 +12492,13 @@ export function makeTable(options): TableResourceClass {
 			let lastKey;
 			let limit: number;
 			let nextCheckAt = start + TIME_LIMIT;
+			const budget = new EventLoopBudget();
 			for (const { key, value } of store.getRange({ start: true, lazy: true, snapshot: false })) {
 				if (value != null) recordCount++;
 				entriesScanned++;
 				lastKey = key;
-				await rest();
+				const pause = budget.pause();
+				if (pause) await pause;
 				// a table too small to reach the floor is small enough to finish exactly
 				if (exactCount || entriesScanned < MIN_ESTIMATOR_SAMPLE) continue;
 				const now = performance.now();
@@ -12394,7 +12609,8 @@ export function makeTable(options): TableResourceClass {
 					}
 					if (value != null) recordCount++;
 					reverseScanned++;
-					await rest();
+					const pause = budget.pause();
+					if (pause) await pause;
 					if (reverseScanned >= reverseLimit) break;
 				}
 				// the samples met, so between them they covered every entry
@@ -14503,6 +14719,15 @@ export function makeTable(options): TableResourceClass {
 		}
 		return false;
 	}
+	function assertSortAttribute(name: any): void {
+		if (name == null || name === '' || (Array.isArray(name) && (name.length === 0 || name.includes(''))))
+			throw new ClientError('Sort requires an attribute');
+		// an open table can store attributes it does not declare, and they order its records
+		if (!sealed) return;
+		const root = String(Array.isArray(name) ? name[0] : name);
+		if (!propertyResolvers?.[root] && !declaredAttributeNames.has(root))
+			throw new ClientError(`${Array.isArray(name) ? name.join('.') : name} is not a defined attribute`, 404);
+	}
 	function assertRecordField(name: unknown): void {
 		const field = Array.isArray(name) ? name[0] : name;
 		if (typeof field === 'string' && fullTextFieldNames?.has(field))
@@ -14833,6 +15058,7 @@ export function makeTable(options): TableResourceClass {
 		let texts = 0;
 		for (let order = sort; order; order = order.next) {
 			if (order.text === undefined) continue;
+			if (order !== sort) assertSortAttribute(order.attribute);
 			// every text is billed before the row limit applies
 			if (++texts > MAX_SORT_TEXTS) throw new ClientError(`A sort can embed at most ${MAX_SORT_TEXTS} texts`);
 			const name = Array.isArray(order.attribute) ? order.attribute.join('.') : order.attribute;
@@ -14867,6 +15093,7 @@ export function makeTable(options): TableResourceClass {
 		for (let order = sort; order; order = order.next) {
 			if (order.text !== undefined) continue;
 			if (fullTextFieldNames) assertRecordField(order.attribute);
+			if (order !== sort) assertSortAttribute(order.attribute);
 			const attribute =
 				Array.isArray(order.attribute) && order.attribute.length === 1 ? order.attribute[0] : order.attribute;
 			if (typeof attribute === 'string') indices[attribute]?.customIndex?.exactDistance?.(order, null);
@@ -15334,7 +15561,7 @@ export function makeTable(options): TableResourceClass {
 		}
 		return false;
 	}
-	function transformToEntries(ids, select, context, readTxn, filters?) {
+	function transformToEntries(ids, select, context, readTxn, filters?, closeScans?: (() => void)[]) {
 		// TODO: Test and ensure that we break out of these loops when a connection is lost
 		const filtersLength = filters?.length ?? 0;
 		const loadOptions = {
@@ -15342,6 +15569,7 @@ export function makeTable(options): TableResourceClass {
 			lazy: filtersLength > 0 || typeof select === 'string' || select?.length < 4,
 			alwaysPrefetch: true,
 		};
+		let closed = false;
 		// for filter operations, we intentionally use async and yield the event turn so that scanning queries
 		// do not hog resources and give more processing opportunity for more efficient index-driven queries.
 		// this also gives an opportunity to prefetch and ensure any page faults happen in a different thread
@@ -15362,6 +15590,7 @@ export function makeTable(options): TableResourceClass {
 			return entry;
 		}
 		function processEntryMaybeAsync(entry: Entry, id?) {
+			if (closed) return SKIP;
 			const record = entry?.value;
 			if (!record && !(entry?.metadataFlags & (INVALIDATED | EVICTED))) return SKIP;
 			return applyFilters(record, entry, id, id === undefined ? entry.key : id, 0);
@@ -15376,14 +15605,32 @@ export function makeTable(options): TableResourceClass {
 				if (!record) return SKIP;
 				const matches = matchers[i](record, entry);
 				if (matches?.then)
-					return matches.then((matches) => (matches ? applyFilters(record, entry, id, key, i + 1) : SKIP));
+					return matches.then((matches) => (matches && !closed ? applyFilters(record, entry, id, key, i + 1) : SKIP));
 				if (!matches) return SKIP;
 			}
 			if (id !== undefined) entry.key = id;
 			return entry;
 		}
 		if (filtersLength > 0 || !ids.hasEntries) {
-			let results = ids.map(function (this: any, idOrEntry) {
+			// an eager array map would hand the SKIP filter below a promise; with filters this can skip most rows
+			const checked = Array.isArray(ids) || Boolean(ids[CHECKS_BUDGET]);
+			let budget: EventLoopBudget;
+			let checkActive: (() => void) | undefined;
+			let results = ids.map(function admitEntry(this: any, idOrEntry) {
+				if (!checked && !this?.isSync) {
+					const pause = (budget ??= new EventLoopBudget()).pause();
+					if (pause) {
+						checkActive ??= getReadTransactionGuard(readTxn) ?? (() => {});
+						return pause.then(() => {
+							// another iterator can keep the snapshot alive after this one returned
+							if (closed) return SKIP;
+							checkActive();
+							return admitEntry.call(this, idOrEntry);
+						});
+					}
+				}
+				// an in-flight step keeps scanning past rejected rows after the search ended
+				if (closed) return SKIP;
 				const process = matchers && !this?.isSync && !Array.isArray(ids) ? processEntryMaybeAsync : processEntry;
 				if (typeof idOrEntry === 'object' && idOrEntry?.key !== undefined)
 					return filtersLength > 0 ? process(idOrEntry) : idOrEntry; // already an entry
@@ -15400,6 +15647,11 @@ export function makeTable(options): TableResourceClass {
 				return loadLocalRecord(idOrEntry, context, loadOptions, Boolean(this?.isSync), process);
 			});
 			if (Array.isArray(ids)) results = results.filter((entry) => entry !== SKIP);
+			else {
+				results[CHECKS_BUDGET] = true;
+				if (!checked) results.onDone = () => (closed = true);
+				closeScans?.push(() => (closed = true));
+			}
 			results.hasEntries = true;
 			return results;
 		}

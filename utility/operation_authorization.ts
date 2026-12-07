@@ -392,8 +392,9 @@ requiredPermissions.set(
 	new permission(true, [], terms.OPERATIONS_ENUM.DELETE_DEPLOYMENT_PAYLOAD)
 );
 
-// Secrets-store operations. All SU-only; the handlers ALSO enforce super_user directly, so these
-// cannot be delegated through a role's `operations` allowlist (gate-2 bypass below).
+// Secrets-store operations. All SU-only by default. A role's `operations` allowlist can grant set_secret,
+// delete_secret and get_secrets_public_key (gate-2 bypass below; harper#4613), and their handlers re-check that
+// listing. The handlers of the rest enforce super_user directly, so a listing cannot delegate them.
 requiredPermissions.set(secretOperations.setSecret.name, new permission(true, [], terms.OPERATIONS_ENUM.SET_SECRET));
 requiredPermissions.set(
 	secretOperations.grantSecret.name,

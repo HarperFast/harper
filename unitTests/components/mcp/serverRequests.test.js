@@ -8,6 +8,7 @@ const {
 	_resetServerRequestsForTest,
 	_setItcForTest,
 } = require('#src/components/mcp/serverRequests');
+const { pickClientCapabilities } = require('#src/components/mcp/lifecycle');
 
 describe('mcp/serverRequests', () => {
 	let itcSent;
@@ -99,6 +100,215 @@ describe('mcp/serverRequests', () => {
 			/sampling/
 		);
 		assert.equal(_pendingServerRequestCount(), 0, 'no pending entry for a gated-out request');
+	});
+
+	describe('2025-11-25 sub-capability gates (harper#5188)', () => {
+		async function attempt(method, params, clientCapabilities) {
+			let frame;
+			const sent = sendServerRequest({
+				sessionId: 's1',
+				method,
+				params,
+				clientCapabilities,
+				deliver: (f) => (frame = f),
+				timeoutMs: 1000,
+			});
+			if (frame) {
+				routeClientResponse('s1', { id: frame.id, result: {} });
+				await sent;
+				return { delivered: frame.params };
+			}
+			return sent.then(
+				() => assert.fail('resolved without delivering'),
+				(err) => ({ code: err.code, message: err.message })
+			);
+		}
+
+		it('treats an empty elicitation capability as form mode only', async () => {
+			assert.deepEqual(await attempt('elicitation/create', { message: 'name?' }, { elicitation: {} }), {
+				delivered: { message: 'name?' },
+			});
+			assert.ok((await attempt('elicitation/create', { mode: 'form', message: 'x' }, { elicitation: {} })).delivered);
+			assert.deepEqual(
+				await attempt(
+					'elicitation/create',
+					{ mode: 'url', message: 'x', url: 'https://e.example' },
+					{ elicitation: {} }
+				),
+				{ code: -32602, message: "client did not declare elicitation mode 'url'" }
+			);
+		});
+
+		it('sends only the modes a client declared', async () => {
+			const urlOnly = { elicitation: { url: {} } };
+			assert.deepEqual(await attempt('elicitation/create', { message: 'name?' }, urlOnly), {
+				code: -32602,
+				message: "client did not declare elicitation mode 'form'",
+			});
+			assert.ok((await attempt('elicitation/create', { mode: 'url', message: 'x' }, urlOnly)).delivered);
+			const both = { elicitation: { form: {}, url: {} } };
+			assert.ok((await attempt('elicitation/create', { message: 'x' }, both)).delivered);
+			assert.ok((await attempt('elicitation/create', { mode: 'url', message: 'x' }, both)).delivered);
+		});
+
+		it('sends form but not url to a client that declared form explicitly', async () => {
+			const formOnly = { elicitation: { form: {} } };
+			assert.ok((await attempt('elicitation/create', { message: 'x' }, formOnly)).delivered);
+			assert.equal((await attempt('elicitation/create', { mode: 'url', message: 'x' }, formOnly)).code, -32602);
+		});
+
+		it('allows no elicitation to a client whose declaration names no mode Harper knows', async () => {
+			for (const elicitation of [{ other: {} }, { url: true }, { form: [] }, true, []]) {
+				const picked = pickClientCapabilities({ elicitation });
+				assert.equal(
+					(await attempt('elicitation/create', { message: 'x' }, picked)).code,
+					-32601,
+					JSON.stringify(elicitation)
+				);
+			}
+		});
+
+		it('refuses a mode that is not a declared key, including inherited names and non-strings', async () => {
+			const both = { elicitation: { form: {}, url: {} } };
+			for (const mode of ['constructor', '__proto__', 'toString', 'other', 7, null]) {
+				const outcome = await attempt('elicitation/create', { mode, message: 'x' }, both);
+				assert.equal(outcome.code, -32602, String(mode));
+			}
+			assert.equal(_pendingServerRequestCount(), 0);
+		});
+
+		it('rejects, without throwing, a mode that cannot be turned into a string', async () => {
+			for (const mode of [Object.create(null), { toString: null }]) {
+				assert.deepEqual(await attempt('elicitation/create', { mode, message: 'x' }, { elicitation: {} }), {
+					code: -32602,
+					message: 'elicitation mode must be a string',
+				});
+			}
+		});
+
+		it('gates on the params the client receives, not on fields JSON leaves out', async () => {
+			class Prompt {
+				constructor() {
+					this.message = 'x';
+				}
+				get mode() {
+					return 'url';
+				}
+			}
+			assert.deepEqual(await attempt('elicitation/create', new Prompt(), { elicitation: { url: {} } }), {
+				code: -32602,
+				message: "client did not declare elicitation mode 'form'",
+			});
+			assert.deepEqual(await attempt('elicitation/create', new Prompt(), { elicitation: {} }), {
+				delivered: { message: 'x' },
+			});
+			const viaToJSON = { message: 'x', toJSON: () => ({ mode: 'url', message: 'x' }) };
+			assert.equal((await attempt('elicitation/create', viaToJSON, { elicitation: {} })).code, -32602);
+			const byKey = { toJSON: (key) => (key === 'params' ? { mode: 'url', message: 'x' } : { message: 'x' }) };
+			assert.deepEqual(await attempt('elicitation/create', byKey, { elicitation: { url: {} } }), {
+				delivered: { mode: 'url', message: 'x' },
+			});
+		});
+
+		it('reads only the plain own fields of an object literal, without copying it', async () => {
+			const params = Object.assign(Object.create(null), { message: 'x' });
+			assert.equal((await attempt('elicitation/create', params, { elicitation: {} })).delivered, params);
+			const hidden = { message: 'x' };
+			Object.defineProperty(hidden, 'mode', { value: 'url', enumerable: false });
+			assert.equal(
+				(await attempt('elicitation/create', hidden, { elicitation: { url: {} } })).message,
+				"client did not declare elicitation mode 'form'"
+			);
+			Object.defineProperty(Object.prototype, 'mode', { value: 'url', configurable: true });
+			try {
+				assert.equal(
+					(await attempt('elicitation/create', { message: 'x' }, { elicitation: { url: {} } })).code,
+					-32602
+				);
+			} finally {
+				delete Object.prototype.mode;
+			}
+		});
+
+		it('rejects, without throwing, params that throw when inspected', async () => {
+			const { proxy, revoke } = Proxy.revocable({}, {});
+			revoke();
+			const throwingGet = new Proxy(
+				{ mode: 'form' },
+				{
+					get() {
+						throw new Error('trap');
+					},
+				}
+			);
+			// Its `has` trap throws, yet JSON.stringify, which never calls `has`, would copy it.
+			const throwingHas = new Proxy(
+				{ mode: 'form' },
+				{
+					has() {
+						throw new Error('trap');
+					},
+				}
+			);
+			assert.equal(JSON.stringify(throwingHas), '{"mode":"form"}');
+			for (const params of [proxy, throwingGet, throwingHas]) {
+				await assert.rejects(
+					sendServerRequest({
+						sessionId: 's1',
+						method: 'elicitation/create',
+						params,
+						clientCapabilities: { elicitation: {} },
+						deliver: () => assert.fail('delivered'),
+					}),
+					/cannot be read or sent as JSON/
+				);
+			}
+			assert.equal(_pendingServerRequestCount(), 0);
+		});
+
+		it('rejects params it must copy that cannot be sent as JSON, leaving nothing pending', async () => {
+			class Prompt {
+				constructor() {
+					this.size = 1n;
+				}
+			}
+			await assert.rejects(
+				sendServerRequest({
+					sessionId: 's1',
+					method: 'elicitation/create',
+					params: new Prompt(),
+					clientCapabilities: { elicitation: {} },
+					deliver: () => assert.fail('delivered'),
+				}),
+				(err) => err instanceof Error && /cannot be read or sent as JSON/.test(err.message) && err.cause !== undefined
+			);
+			assert.equal(_pendingServerRequestCount(), 0);
+		});
+
+		it('sends tool-enabled sampling only to a client that declared sampling.tools', async () => {
+			const tools = [{ name: 'lookup', inputSchema: { type: 'object' } }];
+			assert.ok((await attempt('sampling/createMessage', { messages: [], maxTokens: 1 }, { sampling: {} })).delivered);
+			for (const params of [
+				{ messages: [], maxTokens: 1, tools },
+				{ messages: [], maxTokens: 1, toolChoice: { mode: 'auto' } },
+			]) {
+				assert.deepEqual(await attempt('sampling/createMessage', params, { sampling: {} }), {
+					code: -32602,
+					message: "client did not declare the 'sampling.tools' capability",
+				});
+			}
+			assert.ok(
+				(await attempt('sampling/createMessage', { messages: [], maxTokens: 1, tools }, { sampling: { tools: {} } }))
+					.delivered
+			);
+		});
+
+		it('still answers a missing method capability with -32601 before looking at params', async () => {
+			assert.deepEqual(await attempt('elicitation/create', { mode: 'url' }, { sampling: {} }), {
+				code: -32601,
+				message: "client did not declare the 'elicitation' capability",
+			});
+		});
 	});
 
 	it('times out when the client never responds', async () => {

@@ -3965,7 +3965,10 @@ async function closeDatabaseStores(
 
 /**
  * Close a database's store handles on this thread and unregister every alias sharing those roots,
- * without touching files. Restore uses this before rewriting the closed directory. With
+ * without touching files. Other threads keep their handles, and a later catalog rescan on any thread can
+ * reopen the directory. A caller that copies or rewrites it, as restore does, holds its restore lock
+ * (`acquireRestoreLock`) from before this call until done, and on RocksDB first sees the process-wide
+ * registry hold no handle on it (`verifyDatabaseClosed`). With
  * `requireClosed`, any handle failure rejects and leaves the affected wrappers permanently fenced
  * for an explicit retry. Closing an LMDB environment closes every DBI and alias that shares it.
  */
