@@ -483,12 +483,15 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 			await waitFor(() => serverSockets[0].ws.readyState === WebSocket.CLOSING);
 
 			admit();
-			// a second connection, admitted after the first's verdict, shows a CONNECT would have been counted by now
+			// a second connection, admitted after the first's verdict: once its CONNECT is answered, the
+			// first one's would have been counted too
 			accept = (ws, request) => listener(ws, request, Promise.resolve(), () => {});
-			const admittedClient = await connectClient('/', 'mqtt');
-			admittedClient.removeAllListeners('message');
-			admittedClient.send(connectPacket('frame-admission-control'));
-			await waitFor(() => connected > 0);
+			const control = await connectClient('/', 'mqtt');
+			control.removeAllListeners('message');
+			let answered = false;
+			control.on('message', () => (answered = true));
+			control.send(connectPacket('frame-admission-control'));
+			await waitFor(() => answered);
 
 			assert.strictEqual(connected, 1, 'the held CONNECT made no session');
 		});

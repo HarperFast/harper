@@ -974,10 +974,10 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 							false
 						);
 					data = deserializer(body);
-				} catch (error) {
+				} catch {
 					refuse(WEBSOCKET_INVALID_PAYLOAD, UNDECODABLE_MESSAGE_REASON);
-					// the name only: a parser's message quotes the payload
-					harperLogger.info('Closing WebSocket connection, a message could not be decoded:', error?.name);
+					// the error stays out of the log: a parser's message quotes the payload
+					harperLogger.info('Closing WebSocket connection, a message could not be decoded');
 					return false;
 				}
 				recordAction(body.length, 'bytes-received', request.handlerPath, 'message', 'ws');

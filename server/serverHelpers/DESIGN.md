@@ -141,6 +141,10 @@ A peer that ignored the close therefore filled REST's incoming queue and ended t
   a `message` listener is an uncaught exception in the worker. MQTT parse failures terminate
   (`parseFailed`).
 
+On uWS, `close()` ends the server's side at once and delivers no further message, so the helper
+arms nothing there; uWS itself drops a peer that keeps writing, after its shutdown timeout (about
+16 s measured).
+
 Both budgets count complete messages. The transport assembles a fragmented message first, so an
 unfinished one is bounded by `maxPayload` (`server/http.ts`) and, after a close, by the grace timer.
 
