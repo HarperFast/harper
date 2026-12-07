@@ -230,6 +230,12 @@ describe('SQL parser', function () {
 			assert.strictEqual(uncomment('SELECT [a /* b */] FROM t'), 'SELECT [a /* b */] FROM t');
 		});
 
+		it('leave the text before a line comment that ends the statement', function () {
+			assert.strictEqual(uncomment('DELETE FROM dev.t WHERE id = 12--x'), 'DELETE FROM dev.t WHERE id = 12');
+			assert.strictEqual(uncomment('SELECT a FROM dev.dog--'), 'SELECT a FROM dev.dog');
+			assert.strictEqual(where('SELECT a FROM dev.t WHERE id = 12--x').right.value, 12);
+		});
+
 		it('are removed from every short text exactly where the lexer does not read a string', function () {
 			const expected = (input) => {
 				let out = '';
@@ -243,7 +249,7 @@ describe('SQL parser', function () {
 					} else if (input.startsWith('/*x*/', at)) {
 						at += 5;
 					} else if (input.startsWith('--', at)) {
-						while (input[at] !== '\n') at++;
+						while (at < input.length && input[at] !== '\n') at++;
 					} else {
 						out += input[at++];
 					}
@@ -253,7 +259,7 @@ describe('SQL parser', function () {
 			const pieces = ["'", '"', '\\', 'a', '\n', '/*x*/', '--y'];
 			const mismatches = [];
 			const visit = (text, left) => {
-				if (uncomment(text + '\n') !== expected(text + '\n')) mismatches.push(text);
+				if (uncomment(text) !== expected(text)) mismatches.push(text);
 				if (left > 0) for (const piece of pieces) visit(text + piece, left - 1);
 			};
 			visit('', 7);

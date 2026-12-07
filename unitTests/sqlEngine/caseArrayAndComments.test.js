@@ -137,6 +137,19 @@ describe('SQL CASE, ARRAY and comment-like string text', function () {
 				assert.deepStrictEqual(deleted.deleted_hashes, [2]);
 			});
 
+			it('DELETE compares a key with a JSON literal holding a column on each row', async () => {
+				const deleted = await sql(engine, `DELETE FROM ${TABLE} WHERE id < @[n] AND n = 3`);
+				assert.deepStrictEqual(deleted.deleted_hashes, []);
+				assert.deepStrictEqual(Object.keys(await stored('note')), ['1', '2', '3']);
+			});
+
+			it('DELETE keeps the key before a line comment that ends the statement', async () => {
+				await sql(engine, `INSERT INTO ${TABLE} (id, n) VALUES (12, 12)`);
+				const deleted = await sql(engine, `DELETE FROM ${TABLE} WHERE id = 12--x`);
+				assert.deepStrictEqual(deleted.deleted_hashes, [12]);
+				assert.deepStrictEqual(Object.keys(await stored('note')), ['1', '2', '3']);
+			});
+
 			it('INSERT stores a string holding comment text after an escaped quote', async () => {
 				await sql(engine, `INSERT INTO ${TABLE} (id, note) VALUES (10, 'a\\\\\\'/*x*/'), (11, 'b\\\\\\'--x')`);
 				await sql(engine, `UPDATE ${TABLE} SET note = 'c\\\\\\'/*x*/ --y' WHERE id = 1`);

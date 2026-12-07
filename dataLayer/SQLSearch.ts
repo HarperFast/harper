@@ -5,7 +5,7 @@ import pullAt from 'lodash/pullAt.js';
 import uniqBy from 'lodash/uniqBy.js';
 import * as memoryEngine from '../sqlTranslator/memoryEngine/index.ts';
 import * as sqlAst from '../sqlTranslator/parser/ast.ts';
-import { generatedName } from '../sqlTranslator/legacySqlText.ts';
+import { generatedName, isLiteralData } from '../sqlTranslator/legacySqlText.ts';
 import { astNodes } from '../sqlTranslator/sql_statement_bucket.ts';
 import clone from 'clone';
 import RecursiveIterator from 'recursive-iterator';
@@ -309,8 +309,8 @@ class SQLSearch {
 				continue;
 			}
 			if (node && node.left && node.right && (node.left.columnid || node.right.value) && node.op) {
-				// an ARRAY's value is its element nodes, not a value to search an index for
-				if ([node.left, node.right].flat().some((operand) => operand instanceof sqlAst.ArrayValue)) continue;
+				// an ARRAY's value, or a JSON literal's that holds a column, is syntax nodes, not a value to search an index for
+				if ([node.left, node.right].flat().some((operand) => 'value' in operand && !isLiteralData(operand))) continue;
 				let values = new Set();
 				let column = node.left.columnid ? node.left : node.right;
 				let foundColumn = this._findColumn(column);

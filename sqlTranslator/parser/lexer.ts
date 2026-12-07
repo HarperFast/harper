@@ -398,7 +398,7 @@ export function uncomment(sql: string): string {
 				chars[i] = '';
 			}
 		} else if (lineComment) {
-			if (chars[i + 1] === '\n' || chars[i + 1] === '\r' || chars.length - 2 === i) lineComment = false;
+			if (chars[i + 1] === '\n' || chars[i + 1] === '\r' || chars.length - 1 - UNCOMMENT_PAD === i) lineComment = false;
 			chars[i] = '';
 		} else if (chars[i] === '"' || chars[i] === "'") {
 			quote = true;
