@@ -7,7 +7,11 @@ import { validateInvalidateRequest } from '../validation/invalidateValidator.ts'
 import { assertDatabaseResidencyAvailable, getDatabases } from './databases.ts';
 import { transaction } from './transaction.ts';
 import { isReadOnlyMode, readOnlyModeError } from './readOnlyMode.ts';
-import { APPLICATION_STATE_MISSING, configuredExecuteTimeoutMs } from '../server/serverHelpers/registeredOperations.ts';
+import {
+	APPLICATION_STATE_MISSING,
+	configuredExecuteTimeoutMs,
+	operationForwardedAt,
+} from '../server/serverHelpers/registeredOperations.ts';
 import { operationLogViewOf } from '../utility/operationLogView.ts';
 import { EVICTED, INVALIDATED, sourceCanGet } from './Table.ts';
 import { releaseSearchOpening, searchOpening } from './Resource.ts';
@@ -32,7 +36,7 @@ interface InvalidateResponse {
 
 export async function invalidateRecords(request: any): Promise<InvalidateResponse> {
 	// leaves the work in flight time to finish before a forwarding caller stops waiting
-	const deadline = Date.now() + configuredExecuteTimeoutMs() * 0.8;
+	const deadline = (operationForwardedAt(request) ?? Date.now()) + configuredExecuteTimeoutMs() * 0.8;
 	if (request.ids === undefined && request.hash_values !== undefined) request.ids = request.hash_values;
 	const { error, value } = validateInvalidateRequest(request);
 	if (error) throw new ClientError(error.message);
@@ -124,6 +128,7 @@ async function selectCachedIds(Table: any, conditions: any[], operator: string, 
 		}
 		opening = searchOpening(results);
 		if (opening && (await untilDeadline(opening)) === DEADLINE_PASSED) throw selectionTimedOut(Table);
+		if (outOfTime()) throw selectionTimedOut(Table);
 		iterator = (results[Symbol.asyncIterator] ?? results[Symbol.iterator]).call(results);
 		let scanned = 0;
 		while (!outOfTime()) {
@@ -147,9 +152,11 @@ async function selectCachedIds(Table: any, conditions: any[], operator: string, 
 	} finally {
 		clearTimeout(timer);
 		if (!finished) {
-			try {
-				Promise.resolve(iterator?.return?.()).catch(() => {});
-			} catch {}
+			if (iterator) {
+				try {
+					Promise.resolve(iterator.return?.()).catch(() => {});
+				} catch {}
+			} else if (!opening && results !== DEADLINE_PASSED) releaseLateSearch(results);
 		}
 		if (opening) releaseSearchOpening(opening, finished);
 	}
@@ -158,14 +165,20 @@ async function selectCachedIds(Table: any, conditions: any[], operator: string, 
 // a result nothing will read still holds its read snapshot until it is closed
 function releaseLateSearch(results: any): void {
 	try {
-		if (results?.onDone !== undefined) return results.onDone?.();
+		if (results?.onDone !== undefined) {
+			Promise.resolve(results.onDone?.()).catch(logLateSearchCloseFailure);
+			return;
+		}
 		const opening = searchOpening(results);
 		if (opening) return releaseSearchOpening(opening, false);
 		const iterator = (results?.[Symbol.asyncIterator] ?? results?.[Symbol.iterator])?.call(results);
 		Promise.resolve(iterator?.return?.()).catch(() => {});
 	} catch (error) {
-		harperLogger.warn('Closing a search that answered after its deadline failed', error);
+		logLateSearchCloseFailure(error);
 	}
+}
+function logLateSearchCloseFailure(error: unknown) {
+	harperLogger.warn('Closing a search that answered after its deadline failed', error);
 }
 
 function selectionTimedOut(Table: any): ServerError {
