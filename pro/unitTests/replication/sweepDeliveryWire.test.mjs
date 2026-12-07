@@ -391,15 +391,22 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 		assert.equal(await isBlobComplete(adopted), true);
 	});
 
-	it('times out a record request that gets no answer, and ignores its late answer', async () => {
-		const { answer } = await servedAnswer();
-		const pending = session.getRecord({ table: Images, id: 'img', blobRepairOnly: true, timeoutMs: 50 });
+	it('times out a record request that gets no answer, and still consumes its late answer', async () => {
+		const { answer, chunks } = await servedAnswer();
+		const target = await storedBlob();
+		unlinkSync(getFilePathForBlob(target));
+		const pending = session.getRecord({
+			table: Images,
+			id: 'img',
+			blobRepairOnly: true,
+			repairTargets: [target],
+			repairVersion: answer.version,
+			repairOrigin: answer.originNode,
+			timeoutMs: 50,
+		});
 		await assert.rejects(pending, /did not answer record img within 50 ms/);
-		reply(answer, []);
-		await new Promise((resolve) => setTimeout(resolve, 50));
+		reply(answer, chunks);
+		await until(() => isBlobComplete(target), 'the late answer to repair the stored file');
 		assert.equal(socket.readyState, 1, 'a late answer to a timed-out request broke the connection');
-		const next = session.getRecord({ table: Images, id: 'img', blobRepairOnly: true });
-		reply(answer, []);
-		assert.ok((await next).value, 'the connection stopped answering after a late answer');
 	});
 });

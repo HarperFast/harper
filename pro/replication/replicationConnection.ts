@@ -9685,7 +9685,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					case GET_RECORD_RESPONSE: {
 						// this is a response to a record request, we need to resolve the promise
 						const pending = awaitingResponse.get(message[1]);
-						// the request timed out; its blob streams close with the connection
 						if (!pending) break;
 						const { resolve, reject, tableId, key, table: requestedTable, repair } = pending;
 						const entry = message[2];
@@ -14880,13 +14879,15 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				const message = [GET_RECORD, requestId, tableId, request.id, request.table.tableName];
 				ws.send(encode(message));
 				lastMessageTime = performance.now();
+				// The caller stops waiting, but the entry stays: a late answer must still consume its blob streams.
 				const timer = request.timeoutMs
-					? setTimeout(() => {
-							if (awaitingResponse.delete(requestId))
+					? setTimeout(
+							() =>
 								reject(
 									new Error(`${remoteNodeName} did not answer record ${request.id} within ${request.timeoutMs} ms`)
-								);
-						}, request.timeoutMs).unref()
+								),
+							request.timeoutMs
+						).unref()
 					: undefined;
 				awaitingResponse.set(requestId, {
 					tableId,
