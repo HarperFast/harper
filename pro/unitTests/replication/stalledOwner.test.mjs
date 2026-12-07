@@ -114,6 +114,16 @@ describe('isSuppressedSilentReDrive (harper#4923 Expected item 2)', () => {
 		assert.strictEqual(isSuppressedSilentReDrive(stalled, confirmed, pool), false);
 	});
 
+	it('suppresses every owner when all workers are silent, since the whole pool is kept', () => {
+		const w1 = silent(1);
+		const w2 = silent(2);
+		const confirmed = confirm([w1, w2], [w1, w2]).confirmed;
+		const pool = poolMinusSilent([w1, w2], confirmed);
+		assert.deepStrictEqual(pool, [w1, w2]); // all silent → the whole pool is kept, nowhere to relocate to
+		assert.strictEqual(isSuppressedSilentReDrive(w1, confirmed, pool), true);
+		assert.strictEqual(isSuppressedSilentReDrive(w2, confirmed, pool), true);
+	});
+
 	it('never suppresses a responsive owner', () => {
 		const stalled = silent(1);
 		const live = reporting(2);

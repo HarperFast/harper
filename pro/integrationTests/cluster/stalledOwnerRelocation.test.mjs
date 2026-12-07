@@ -38,14 +38,16 @@ process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
 const WORKER_STALLED_ERROR_CODE = 100002;
 const DB = 'data';
 const TABLE = 'StallTest';
-// Silence threshold (30s) + a reconcile tick + reassign + fresh connect and catch-up. Generous for CI.
-const RELOCATION_TIMEOUT_MS = 150_000;
 const CONNECT_TIMEOUT_MS = 60_000;
 const POLL_MS = 500;
 // The injector self-resumes a stalled worker after this long (keep in sync with workerStallInjector.mjs). The
 // test does not resume it over HTTP: while a worker is blocked, a reusePort listener cannot reliably route a
 // request onto a responsive sibling (deterministic per-client routing on macOS), so an HTTP resume can hang.
 const SELF_RESUME_MS = 75_000;
+// Relocation is silence (30s) + two reconcile ticks + reassign + reconnect (~45s), timer-driven and
+// load-independent. The wait MUST be below SELF_RESUME_MS: a relocation that has not happened by then fails
+// here with the relocation message, before the worker self-resumes and can no longer be relocated.
+const RELOCATION_TIMEOUT_MS = 65_000;
 
 function nodeConfig(hostname, env) {
 	return {
