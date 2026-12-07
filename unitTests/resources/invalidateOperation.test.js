@@ -1017,6 +1017,37 @@ describe('invalidate operation', function () {
 			}
 		});
 
+		it('answers a plan refused after its time is up as late, whether thrown or rejected', async function () {
+			const configured = env.get(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT);
+			env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, 2000);
+			const now = Date.now;
+			let offset = 0;
+			Date.now = () => now() + offset;
+			const refusal = () => Object.assign(new Error('a condition the planner refused'), { statusCode: 400 });
+			try {
+				for (const refuse of [
+					() => {
+						throw refusal();
+					},
+					() => Promise.reject(refusal()),
+				]) {
+					offset = 0;
+					const restore = replaceStatic('search', () => () => {
+						offset = 10_000;
+						return refuse();
+					});
+					try {
+						await assert.rejects(invalidateRecords(request({ conditions: toys('toys-g') })), { statusCode: 503 });
+					} finally {
+						restore();
+					}
+				}
+			} finally {
+				Date.now = now;
+				env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, configured);
+			}
+		});
+
 		it('does not wait on the opening of a search that returned after its time was up', async function () {
 			const configured = env.get(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT);
 			env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, 2000);
