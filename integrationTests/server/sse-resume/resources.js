@@ -17,6 +17,7 @@ export class BaseCopy extends Resource {
 }
 
 const broadcastWrites = [];
+const writesStarted = new Set();
 let sibling;
 
 // Commits the write a request names in x-write-during-authorization while the request is being authorized, and
@@ -24,9 +25,11 @@ let sibling;
 export class GatedFeed extends tables.ResumeFeed {
 	async allowRead(user, target, context) {
 		const value = this.getContext()?.headers?.get?.('x-write-during-authorization');
-		if (value) {
+		const id = this.getId();
+		// once per write: a live re-authorization runs this hook again with the same header
+		if (value && !writesStarted.has(`${id}|${value}`)) {
+			writesStarted.add(`${id}|${value}`);
 			const { ResumeFeed } = tables;
-			const id = this.getId();
 			sibling ??= await ResumeFeed.subscribe(
 				{ isCollection: true, omitCurrent: true, listener: (event) => broadcastWrites.push(event) },
 				{}
@@ -35,8 +38,10 @@ export class GatedFeed extends tables.ResumeFeed {
 			// contexts of their own, so the write commits instead of joining this request's transaction
 			if (value === 'delete') await ResumeFeed.delete(id, {});
 			else await ResumeFeed.put(id, { id, value }, {});
+			const isThisWrite = (event) =>
+				event.id === id && (value === 'delete' ? event.type === 'delete' : event.value?.value === value);
 			const deadline = Date.now() + 10_000;
-			while (!broadcastWrites.slice(seen).some((event) => event.id === id)) {
+			while (!broadcastWrites.slice(seen).some(isThisWrite)) {
 				if (Date.now() > deadline) throw new Error(`The write to ${id} during authorization was never broadcast`);
 				await new Promise((resolve) => setTimeout(resolve, 10));
 			}
