@@ -369,7 +369,7 @@ The fetch is the one `get` makes, so the record is cached for later reads. A rec
 - queries on other attributes and `@relationship(to: ...)` lists
 - a primary key equality combined with other conditions, which are checked against the cached record
 - a primary key equality sorted by an indexed attribute, when the sort leads the query plan (as it can on an empty table)
-- SQL `UPDATE` and `DELETE`, and the table probed for each row of a SQL join
+- SQL `UPDATE` and `DELETE`, and the table probed for each row of a SQL join (the join's driving table is read like any other query; a statement that falls back to the legacy SQL engine reads a primary key with `get`)
 - a search on a table whose `allowRead` sets a `rowFilter`
 - a delete by query, which deletes only cached records
 - a read with `onlyIfCached` or `ensureLoaded: false`
