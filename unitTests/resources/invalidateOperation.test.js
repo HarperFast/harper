@@ -352,6 +352,26 @@ describe('invalidate operation', function () {
 		}
 	});
 
+	it('with refresh, starts no load of its own after waiting past its deadline for another load of the record', async function () {
+		const configured = env.get(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT);
+		env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, 100);
+		const release = hold();
+		try {
+			const filling = Cached.get(1, { noCache: true });
+			await waitFor(() => sourceCalls.length === 1);
+			const refreshing = invalidateRecords(request({ ids: [1], refresh: true }));
+			await new Promise((resolve) => setTimeout(resolve, 150));
+			release();
+			await filling;
+			const result = await refreshing;
+			assert.deepStrictEqual(result.failed_hashes, [1]);
+			assert.strictEqual(sourceCalls.length, 1);
+		} finally {
+			release();
+			env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, configured);
+		}
+	});
+
 	it('rejects a reload that would serve the cached copy on a source error', async function () {
 		failing.add(1);
 		failureStatus = 503;

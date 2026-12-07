@@ -304,10 +304,10 @@ describe('Test serverUtilities.js module ', () => {
 		});
 
 		// each Date.now() call a step later, so a send stamped on its own would carry its own time
-		function withSteppingClock(run) {
+		function withSteppingClock(run, step = 100) {
 			const now = Date.now;
 			let clock = now();
-			Date.now = () => (clock += 100);
+			Date.now = () => (clock += step);
 			return Promise.resolve()
 				.then(run)
 				.finally(() => {
@@ -361,6 +361,40 @@ describe('Test serverUtilities.js module ', () => {
 				assert.strictEqual(sentMessages[1].message.sentAt, sentMessages[0].message.sentAt);
 			} finally {
 				for (const worker of fakeWorkers) manageThreads.workers.splice(manageThreads.workers.indexOf(worker), 1);
+				global.threads = originalThreads;
+			}
+		});
+
+		it('sends no hop once the wait that began with the first send has run out', async function () {
+			const sentMessages = [];
+			const originalThreads = global.threads;
+			global.threads = {
+				sendToThread(_threadId, message) {
+					sentMessages.push(message);
+					return true;
+				},
+			};
+			const fakeWorker = { name: 'http', admitted: true, threadId: 9_000_051 };
+			manageThreads.workers.push(fakeWorker);
+			try {
+				const onWorker = registeredOperations.runOnApplicationWorker('test_application_send_budget', () => {
+					throw new Error('ran on the main thread');
+				});
+				// each clock reading past the whole forwarding timeout
+				const refused = withSteppingClock(
+					() => assert.rejects(onWorker({ operation: 'test_application_send_budget' }), /Timed out waiting/),
+					1_000_000
+				);
+				let waiting;
+				await Promise.race([
+					refused,
+					new Promise((_resolve, reject) => {
+						waiting = setTimeout(() => reject(new Error('the hop was sent and is still waiting')), 1000);
+					}),
+				]).finally(() => clearTimeout(waiting));
+				assert.strictEqual(sentMessages.length, 0);
+			} finally {
+				manageThreads.workers.splice(manageThreads.workers.indexOf(fakeWorker), 1);
 				global.threads = originalThreads;
 			}
 		});

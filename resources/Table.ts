@@ -1694,9 +1694,10 @@ interface TableResourceClass {
 	_storeReplica(existingEntry: Entry, entry: Entry & { originNode?: string; fullWriteHead?: number }): Promise<boolean>;
 	/**
 	 * Reloads a record of a caching table from its source now, settling once the reloaded record is stored, or
-	 * removed if the source no longer has it. Reads keep getting the cached copy until then.
+	 * removed if the source no longer has it. Reads keep getting the cached copy until then. A reload that waits for
+	 * another load of the record past `startBy` (epoch ms) rejects instead of starting its own.
 	 */
-	reloadFromSource(id: Id, context?: Context): Promise<void>;
+	reloadFromSource(id: Id, context?: Context, startBy?: number): Promise<void>;
 	/**
 	 * Evicting a record will remove it from a caching table. This is not considered a canonical data change, and it is assumed that retrieving this record from the source will still yield the same record, this is only removing the local copy of the record.
 	 * `observedExpiresAt` is the expiry of the entry the caller read (`null` when it had none); omitted, only the version is checked.
@@ -6314,16 +6315,17 @@ export function makeTable(options): TableResourceClass {
 		/**
 		 * Reloads a record of a caching table from its source now, settling once the reloaded record is stored, or
 		 * removed if the source no longer has it. Reads keep getting the cached copy until then. A source error rejects
-		 * and leaves the cached copy, and no stale-while-revalidate hook is asked.
+		 * and leaves the cached copy, and no stale-while-revalidate hook is asked. A reload that waits for another load of
+		 * the record past `startBy` (epoch ms) rejects instead of starting its own.
 		 */
-		static async reloadFromSource(id: Id, context?: Context): Promise<void> {
+		static async reloadFromSource(id: Id, context?: Context, startBy?: number): Promise<void> {
 			const source = this.source;
 			// an intermediate source's get makes a table caching, but a reload asks only the canonical source
 			if (!sourceCanGet(source)) throw new ClientError(`Table ${tableName} has no source to reload records from`);
 			if (isReadOnlyMode()) throw readOnlyModeError();
 			// a stale copy served on a source error would read as a reload
 			const reloadContext = { ...context, mustRevalidate: true, staleIfError: false };
-			await getFromSource(source, id, primaryStore.getEntry(id), reloadContext, undefined, false, true);
+			await getFromSource(source, id, primaryStore.getEntry(id), reloadContext, undefined, false, true, startBy);
 		}
 		/**
 		 * Evicting a record will remove it from a caching table. This is not considered a canonical data change, and it is assumed that retrieving this record from the source will still yield the same record, this is only removing the local copy of the record.
@@ -16006,7 +16008,8 @@ export function makeTable(options): TableResourceClass {
 		target?,
 		lockHeld?: boolean,
 		// settle once the reloaded record is stored, and load it again rather than take a fill already in flight
-		awaitsStore?: boolean
+		awaitsStore?: boolean,
+		reloadStartBy?: number
 	): Promise<Entry> {
 		const metadataFlags = existingEntry?.metadataFlags;
 
@@ -16074,7 +16077,15 @@ export function makeTable(options): TableResourceClass {
 			clearTimeout(timer);
 			if (heldFill) heldFill.waiters--;
 			// that fill may have read the source before this reload was asked for
-			if (awaitsStore) return getFromSource(source, id, primaryStore.getEntry(id), context, target, false, true);
+			if (awaitsStore) {
+				if (reloadStartBy !== undefined && Date.now() > reloadStartBy) {
+					throw new ServerError(
+						`A reload of a record of ${tableName} waited for another load of it past its deadline`,
+						503
+					);
+				}
+				return getFromSource(source, id, primaryStore.getEntry(id), context, target, false, true, reloadStartBy);
+			}
 			const entry = primaryStore.getEntry(id);
 			if (!isServableToWaiter(entry)) {
 				const outcome = heldFill?.source === source ? heldFill.outcome : undefined;

@@ -297,6 +297,9 @@ function sendExecuteRequest(
 	logView: Record<string, unknown> | undefined,
 	sentAt: number
 ): Promise<any> | undefined {
+	// a fallback hop shares the wait that began with the first send
+	const remaining = sentAt + EXECUTE_TIMEOUT_MS - Date.now();
+	if (remaining <= 0) throw executeTimedOut(name);
 	const requestId = nextRequestId++;
 	let sent;
 	try {
@@ -318,8 +321,8 @@ function sendExecuteRequest(
 	return new Promise((promiseResolve, promiseReject) => {
 		const timer = setTimeout(() => {
 			pendingExecutions.delete(requestId);
-			promiseReject(new ServerError(`Timed out waiting for another thread to execute operation '${name}'`, 503));
-		}, EXECUTE_TIMEOUT_MS);
+			promiseReject(executeTimedOut(name));
+		}, remaining);
 		timer.unref();
 		pendingExecutions.set(requestId, {
 			targetThreadId,
@@ -333,6 +336,10 @@ function sendExecuteRequest(
 			},
 		});
 	});
+}
+
+function executeTimedOut(name: string): ServerError {
+	return new ServerError(`Timed out waiting for another thread to execute operation '${name}'`, 503);
 }
 
 async function executeMainThreadOperation(name: string, body: any, bypassAuth: boolean): Promise<any> {
