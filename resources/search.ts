@@ -181,6 +181,7 @@ export function executeConditions(
 			readsUncachedKey:
 				request.ensureLoaded !== false &&
 				request.fillsUncachedKeys !== false &&
+				context?.replicateFrom !== false &&
 				!context?.onlyIfCached &&
 				table.isCaching,
 			minResults:

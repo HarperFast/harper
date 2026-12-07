@@ -9601,25 +9601,32 @@ export function makeTable(options): TableResourceClass {
 				// since those never run the ensureLoaded-gated freshness check this transform
 				// otherwise applies unconditionally to every read.
 				const includeExpired = (target as any).includeExpired === true;
-				const transformToRecord = (this.constructor as typeof TableResource).transformEntryForSelect(
-					select,
-					context,
-					readTxn,
-					filtered,
-					ensure_loaded,
-					true,
-					boundRowFilter,
-					includeExpired,
-					postOrdering,
-					// a row-filtered read fills nothing, at any relationship depth
-					(target as any).fillsUncachedKeys !== false && !boundRowFilter,
-					hasSourceGet &&
-						!boundRowFilter &&
-						ensure_loaded &&
-						(target as any).fillsUncachedKeys !== false &&
-						!context?.onlyIfCached &&
-						equatesPrimaryKey(conditions)
-				);
+				// a row-filtered or local-only (X-Replicate-From: none) read fills nothing, at any relationship depth
+				const fillsUncachedKeys =
+					(target as any).fillsUncachedKeys !== false &&
+					!boundRowFilter &&
+					(context as Context)?.replicateFrom !== false;
+				const meetsStandIns =
+					hasSourceGet && ensure_loaded && fillsUncachedKeys && !context?.onlyIfCached && equatesPrimaryKey(conditions);
+				const offset = target.offset || 0;
+				const end = target.limit !== undefined ? offset + (target.limit as number) : undefined;
+				const transformFor = (fillsForwardEdges: boolean) =>
+					(this.constructor as typeof TableResource).transformEntryForSelect(
+						select,
+						context,
+						readTxn,
+						filtered,
+						ensure_loaded,
+						true,
+						boundRowFilter,
+						includeExpired,
+						postOrdering,
+						fillsForwardEdges,
+						meetsStandIns
+					);
+				let transformToRecord = transformFor(fillsUncachedKeys);
+				if ((transformToRecord as any).fillsForwardEdges && (offset > 0 || target.count))
+					transformToRecord = pageOnlyFills(transformToRecord, transformFor(false), offset, end);
 				let results = TableResource.transformToOrderedSelect(
 					entries,
 					select,
@@ -9630,8 +9637,6 @@ export function makeTable(options): TableResourceClass {
 					true,
 					closeScans
 				);
-				const offset = target.offset || 0;
-				const end = target.limit !== undefined ? offset + (target.limit as number) : undefined;
 				// `Prefer: count=` (REST pagination): materialize the requested page and attach a total record
 				// count so the HTTP layer can emit a Content-Range. `exact` drains the full matched set once,
 				// windowing the page in the same pass; `estimated` returns just the page plus a cheap planner/
@@ -10972,6 +10977,7 @@ export function makeTable(options): TableResourceClass {
 				return record;
 			};
 			(transform as any).meetsStandIns = meetsStandIns;
+			(transform as any).fillsForwardEdges = Boolean(fillsTargets);
 			(transform as any).return = () => {
 				selectionStopped = true;
 				if (relationshipSelections)
@@ -15429,6 +15435,25 @@ export function makeTable(options): TableResourceClass {
 	function settleRelatedEntries(entries: any[], filterMissing?: boolean) {
 		if (TableResource.loadAsInstance === false) for (const entry of entries) freezeRecord(entry?.value);
 		return filterMissing ? entries.filter(exists) : entries;
+	}
+	// Rows a query reads only to skip (offset) or count (past the page) resolve their forward edges without
+	// fetching from the source; rows are transformed in delivery order, one at a time
+	function pageOnlyFills(fills: any, cacheOnly: any, offset: number, end: number | undefined) {
+		let delivered = 0;
+		const transform = function (entry: Entry) {
+			const inPage = delivered >= offset && (end === undefined || delivered < end);
+			return when((inPage ? fills : cacheOnly).call(this, entry), (record) => {
+				if (record !== SKIP) delivered++;
+				return record;
+			});
+		};
+		transform.prepareForSort = fills.prepareForSort;
+		transform.meetsStandIns = fills.meetsStandIns;
+		transform.return = () => {
+			fills.return?.();
+			cacheOnly.return?.();
+		};
+		return transform;
 	}
 	function equatesPrimaryKey(conditions: any[]): boolean {
 		return conditions.some((condition) => {
