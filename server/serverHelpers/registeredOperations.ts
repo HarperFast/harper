@@ -301,7 +301,7 @@ function sendExecuteRequest(
 	try {
 		sent = threads.sendToThread(targetThreadId, {
 			type: terms.ITC_EVENT_TYPES.OPERATION_EXECUTE_REQUEST,
-			message: { requestId, body: forwardBody, bypassAuth, originator: threadId, logView },
+			message: { requestId, body: forwardBody, bypassAuth, originator: threadId, logView, sentAt: Date.now() },
 		});
 	} catch (error) {
 		// Structured-clone failure (e.g. a function or native handle on the request body) is a
@@ -370,6 +370,13 @@ async function executeRemoteOperation(name: string, body: any, bypassAuth: boole
 	);
 }
 
+const forwardedAt = new WeakMap<object, number>();
+
+/** When the thread waiting on a forwarded operation sent it; that thread's wait started then, not when this one began. */
+export function operationForwardedAt(body: unknown): number | undefined {
+	return body !== null && typeof body === 'object' ? forwardedAt.get(body) : undefined;
+}
+
 /** Thrown by a forwarded operation that needs application state its worker lacks, so the next worker is tried. */
 export const APPLICATION_STATE_MISSING = 'APPLICATION_STATE_MISSING';
 
@@ -430,10 +437,12 @@ export async function operationExecuteRequestHandler(event: {
 		bypassAuth?: boolean;
 		originator: number;
 		logView?: Record<string, unknown>;
+		sentAt?: number;
 	};
 }) {
-	const { requestId, body, bypassAuth, originator, logView } = event.message;
+	const { requestId, body, bypassAuth, originator, logView, sentAt } = event.message;
 	if (logView) setOperationLogView(body, () => logView);
+	if (typeof sentAt === 'number') forwardedAt.set(body, sentAt);
 	let response;
 	try {
 		const localDispatch = operationDispatchState.local;

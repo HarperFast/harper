@@ -739,6 +739,62 @@ describe('invalidate operation', function () {
 			}
 		});
 
+		it('lets no failure of closing a late search escape', async function () {
+			const failure = new Error('closing failed');
+			const escaped = [];
+			const onUnhandled = (reason) => reason === failure && escaped.push(reason);
+			process.on('unhandledRejection', onUnhandled);
+			let closing = false;
+			const restore = replaceStatic('search', () => async () => {
+				await new Promise((resolve) => setTimeout(resolve, 150));
+				return {
+					[Symbol.iterator]: () => [][Symbol.iterator](),
+					onDone: () => {
+						closing = true;
+						return Promise.reject(failure);
+					},
+				};
+			});
+			const configured = env.get(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT);
+			env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, 50);
+			try {
+				await assert.rejects(invalidateRecords(request({ conditions: toys('toys-g') })), { statusCode: 503 });
+				await waitFor(() => closing);
+				await new Promise((resolve) => setTimeout(resolve, 20));
+				assert.deepStrictEqual(escaped, []);
+			} finally {
+				process.off('unhandledRejection', onUnhandled);
+				restore();
+				env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, configured);
+			}
+		});
+
+		it('closes a search that returns after its time is up without reading it', async function () {
+			let read = false;
+			let released = false;
+			const configured = env.get(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT);
+			env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, 50);
+			const restore = replaceStatic('search', () => () => {
+				const until = Date.now() + 80;
+				while (Date.now() < until);
+				return {
+					[Symbol.iterator]() {
+						read = true;
+						return [][Symbol.iterator]();
+					},
+					onDone: () => (released = true),
+				};
+			});
+			try {
+				await assert.rejects(invalidateRecords(request({ conditions: toys('toys-g') })), { statusCode: 503 });
+				assert.strictEqual(read, false);
+				assert.strictEqual(released, true);
+			} finally {
+				restore();
+				env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, configured);
+			}
+		});
+
 		it('stops at its deadline when the timer fires before the clock reaches it', async function () {
 			const configured = env.get(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT);
 			env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, 50);
@@ -910,6 +966,28 @@ describe('invalidate operation', function () {
 			} finally {
 				global.threads = originalThreads;
 				global.hdb_schema = schema;
+			}
+		});
+
+		it('counts its time from when a forwarded request was sent, not from when this worker began it', async function () {
+			const { operationExecuteRequestHandler } = require('#src/server/serverHelpers/registeredOperations');
+			const sent = [];
+			const originalThreads = global.threads;
+			global.threads = {
+				sendToThread(_threadId, message) {
+					sent.push(message);
+					return true;
+				},
+			};
+			try {
+				await operationExecuteRequestHandler({
+					message: { requestId: 2, body: asRole({ update: true }), originator: 1, sentAt: Date.now() - 10_000_000 },
+				});
+				assert.deepStrictEqual(sent[0].message.result.invalidated_hashes, []);
+				assert.deepStrictEqual(sent[0].message.result.failed_hashes, [1]);
+				assert.strictEqual(cachedName(1), 'one');
+			} finally {
+				global.threads = originalThreads;
 			}
 		});
 
