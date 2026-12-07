@@ -2494,6 +2494,19 @@ export async function storedRowStillMatches(
 	}
 }
 
+/**
+ * Queues a file a sweep just wrote in place for reclamation when the stored row no longer references it: a row
+ * written after the answer-time check had its old file's reclamation cancelled by the repair's publish.
+ */
+export async function releaseIfUnreferenced(table: any, key: unknown, blob: any): Promise<void> {
+	try {
+		if (collectRetainedFileIds((await table?.primaryStore.getEntry(key))?.value)?.has(getFileId(blob))) return;
+		deleteBlob(blob);
+	} catch (error) {
+		logger.debug?.('Could not check the stored row of', key, 'after a blob repair', error);
+	}
+}
+
 export function sweepRepairTargets(
 	answer: { version?: number; originNode?: string },
 	repair: { repairTargets?: any[]; repairVersion?: number; repairOrigin?: string }
@@ -9774,7 +9787,12 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									if (!inPlaceRepairedBlobs.has(localBlob) && (!repair || sweepMintedBlobs?.has(localBlob)))
 										(blobsToDelete ??= []).push(localBlob);
 									const saving = repair && sweepSaves?.get(localBlob);
-									if (saving) (sweepSettles ??= []).push(saving);
+									if (saving)
+										(sweepSettles ??= []).push(
+											inPlaceTargets?.includes(localBlob)
+												? saving.then(() => releaseIfUnreferenced(requestedTable, key, localBlob))
+												: saving
+										);
 									return localBlob;
 								}
 							);
@@ -14910,7 +14928,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									{ timedOut: true }
 								)
 							);
-							timer = setTimeout(() => awaitingResponse.delete(requestId), blobTimeout || 900000).unref();
+							timer = setTimeout(
+								() => awaitingResponse.delete(requestId),
+								blobTimeout > 0 ? blobTimeout : 900000
+							).unref();
 						}, request.timeoutMs).unref()
 					: undefined;
 				awaitingResponse.set(requestId, {

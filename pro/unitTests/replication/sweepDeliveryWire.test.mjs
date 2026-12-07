@@ -434,6 +434,28 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 		assert.equal(existsSync(oldPath), false, 'a stale answer brought back the file of a superseded row version');
 	});
 
+	it('gives back a file the stored row stopped referencing while the answer was being written', async () => {
+		const { answer, chunks } = await servedAnswer();
+		const target = await storedBlob();
+		const oldPath = getFilePathForBlob(target);
+		unlinkSync(oldPath);
+		const sweep = session.getRecord({
+			table: Images,
+			id: 'img',
+			blobRepairOnly: true,
+			repairTargets: [target],
+			repairVersion: answer.version,
+			repairOrigin: answer.originNode,
+		});
+		reply(answer, []);
+		const fetched = await sweep;
+		await Images.put({ id: 'img', image: createBlob(Buffer.alloc(BLOB_SIZE, 9)) });
+		for (const chunk of chunks) socket.emit('message', encode(chunk));
+		await fetched.blobsSettled;
+		const queued = getBlobHoldStateForTesting(Images.primaryStore.rootStore, getFileId(target)).pendingReclamation;
+		assert.ok(queued || !existsSync(oldPath), 'the repair kept a file no stored row references');
+	});
+
 	it('asks an older peer and a silent peer only once per pass', async () => {
 		await Images.put({ id: 'img2', image: createBlob(Buffer.alloc(BLOB_SIZE, 5)) });
 		try {

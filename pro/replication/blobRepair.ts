@@ -203,6 +203,7 @@ const REPAIR_ALIVE = 'repair-blob-data-alive';
 const REPAIR_CANCEL = 'repair-blob-data-cancel';
 // Worker: passes the main thread abandoned, which must stop rather than run beside a later sweep.
 const cancelledRepairs = new Set<number>();
+const runningRepairs = new Set<number>();
 const REPAIR_ALIVE_INTERVAL_MS = 30_000;
 // A pass can take hours, so the main thread gives up only on a worker that stops answering at all.
 const REPAIR_WORKER_SILENCE_MS = 5 * 60_000;
@@ -228,9 +229,13 @@ export function noteRepairAlive(message: { requestId: number }) {
 }
 onMessageByType(REPAIR_ALIVE, noteRepairAlive);
 
-onMessageByType(REPAIR_CANCEL, (message) => cancelledRepairs.add(message.requestId));
+// A cancel that lands after its pass ended has nothing to stop and must not stay in the set.
+onMessageByType(REPAIR_CANCEL, (message) => {
+	if (runningRepairs.has(message.requestId)) cancelledRepairs.add(message.requestId);
+});
 
 onMessageByType(REPAIR_REQUEST, async (message) => {
+	runningRepairs.add(message.requestId);
 	const alive = setInterval(() => {
 		try {
 			parentPort?.postMessage({ type: REPAIR_ALIVE, requestId: message.requestId });
@@ -256,6 +261,7 @@ onMessageByType(REPAIR_REQUEST, async (message) => {
 		}
 	} finally {
 		clearInterval(alive);
+		runningRepairs.delete(message.requestId);
 		cancelledRepairs.delete(message.requestId);
 	}
 });

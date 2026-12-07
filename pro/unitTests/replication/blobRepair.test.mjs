@@ -162,7 +162,10 @@ describe('repairOnWorker (harper-pro#684)', () => {
 
 	it('rejects at once for a worker that exited while an earlier pass ran', async () => {
 		const worker = new Worker('process.exit(0)', { eval: true });
-		await new Promise((resolve) => worker.once('exit', resolve));
+		await new Promise((resolve, reject) => {
+			const deadline = setTimeout(() => reject(new Error('the worker did not exit')), 10_000);
+			worker.once('exit', () => resolve(clearTimeout(deadline)));
+		});
 		assert.equal(worker.threadId, -1);
 		await assert.rejects(repairOnWorker(worker, 'data'), /exited before blob repair of data/);
 	});
