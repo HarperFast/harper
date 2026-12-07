@@ -349,6 +349,11 @@ describe('Subscribe read gate: caller impact', () => {
 				close: (code, reason) => closes.push({ code, reason }),
 				send: () => {},
 				on: (event, handler) => (handlers[event] = handler),
+				removeListener: (event, handler) => {
+					if (handlers[event] === handler) delete handlers[event];
+				},
+				// closed at once, as a uWS socket is
+				readyState: 3,
 				// REST's WebSocket close path detaches its drain listener from the underlying net.Socket
 				_socket: new EventEmitter(),
 			};
@@ -386,6 +391,9 @@ describe('Subscribe read gate: caller impact', () => {
 			socket.terminate = () => {};
 			socket.send = (message) => socket.sends.push(message);
 			socket.on = (event, handler) => (socket.handlers[event] = handler);
+			socket.removeListener = (event, handler) => {
+				if (socket.handlers[event] === handler) delete socket.handlers[event];
+			};
 			const headers = { 'sec-websocket-protocol': 'mqtt' };
 			listener(
 				socket,
