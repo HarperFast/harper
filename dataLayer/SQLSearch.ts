@@ -309,6 +309,8 @@ class SQLSearch {
 				continue;
 			}
 			if (node && node.left && node.right && (node.left.columnid || node.right.value) && node.op) {
+				// an ARRAY's value is its element nodes, not a value to search an index for
+				if ([node.left, node.right].flat().some((operand) => operand instanceof sqlAst.ArrayValue)) continue;
 				let values = new Set();
 				let column = node.left.columnid ? node.left : node.right;
 				let foundColumn = this._findColumn(column);

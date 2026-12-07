@@ -293,6 +293,13 @@ describe('SQL parser', function () {
 			assert.strictEqual(tokenize('xARRAY[/* c */]')[1].type, 'BRALITERAL');
 		});
 
+		it('are removed after a backticked name that holds an unmatched bracket', function () {
+			assert.strictEqual(
+				uncomment('SELECT `a[b` AS [c], ARRAY[/* c */ 1], 2 AS `ARRAY[/* d */]` FROM t'),
+				'SELECT `a[b` AS [c], ARRAY[ 1], 2 AS `ARRAY[/* d */]` FROM t'
+			);
+		});
+
 		it('are removed after a string that ends at its last escaped quote', function () {
 			const sql = "INSERT INTO dev.t (id, v) VALUES (1, 'a\\\\\\') /* c */";
 			assert.strictEqual(uncomment(sql), "INSERT INTO dev.t (id, v) VALUES (1, 'a\\\\\\') ");

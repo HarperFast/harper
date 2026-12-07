@@ -58,12 +58,22 @@ function* statementNodes(statement: any): Generator<any> {
 	}
 }
 
+const DATA_NODES = [yy.NumValue, yy.StringValue, yy.LogicValue, yy.NullValue, yy.JavaScript];
+
 /**
- * Whether INSERT and SET store this value node's `value` as it is, instead of running the node's text. An ARRAY's
- * `value` is its element nodes, so it runs as text.
+ * Whether INSERT and SET store this value node's `value` as it is, instead of running the node's text. A node of
+ * any other class, or a JSON literal holding one, has syntax nodes where its data would be.
  */
 export function isLiteralData(node: any): boolean {
-	return 'value' in node && !(node instanceof yy.ArrayValue);
+	if (!(node instanceof yy.Json)) return DATA_NODES.some((dataNode) => node instanceof dataNode);
+	const pending = [node.value];
+	while (pending.length > 0) {
+		const value = pending.pop();
+		if (value === null || typeof value !== 'object') continue;
+		if (!isJsonData(value)) return false;
+		for (const child of Object.values(value)) pending.push(child);
+	}
+	return true;
 }
 
 /** Throws a 400 for a statement whose SQL text, as legacy SQL runs it, would not parse back to what it reads. */

@@ -381,6 +381,8 @@ export function uncomment(sql: string): string {
 			if (chars[i] === quoteSign) {
 				if (quoteSign === ']' || closesQuote(chars, i)) quote = false;
 				else escapedQuote = i;
+			} else if (quoteSign === ']' && backticked && chars[i] === '`') {
+				quote = backticked = false;
 			}
 			// A string with no closing quote ends at its last escaped one, as quotedPart() ends it.
 			if (quote && i === l - 1 && escapedQuote >= 0) {

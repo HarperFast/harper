@@ -118,6 +118,25 @@ describe('SQL CASE, ARRAY and comment-like string text', function () {
 				assert.deepStrictEqual(notes[2], [2, 'b']);
 			});
 
+			it('UPDATE evaluates a column inside a JSON literal, and stores a JSON literal of data as it is', async () => {
+				await sql(engine, `INSERT INTO ${TABLE} (id, note) VALUES (10, {a: @[1, 2], b: 'x'})`);
+				await sql(engine, `UPDATE ${TABLE} SET note = {n: n, b: 'x'} WHERE id = 2`);
+				await sql(engine, `UPDATE ${TABLE} SET note = {a: @[1, 2], b: 'x'} WHERE id = 3`);
+				const notes = await stored('note');
+				assert.deepStrictEqual(notes[10], { a: [1, 2], b: 'x' });
+				assert.deepStrictEqual(notes[2], { n: 2, b: 'x' });
+				assert.deepStrictEqual(notes[3], { a: [1, 2], b: 'x' });
+			});
+
+			it('SELECT, UPDATE and DELETE compare a key with an ARRAY without searching for its syntax tree', async () => {
+				const rows = await sql(engine, `SELECT id FROM ${TABLE} WHERE id < ARRAY[3]`);
+				assert.deepStrictEqual(byId(rows), [{ id: 1 }, { id: 2 }]);
+				const updated = await sql(engine, `UPDATE ${TABLE} SET note = 'hit' WHERE id < ARRAY[2]`);
+				assert.deepStrictEqual(updated.update_hashes, [1]);
+				const deleted = await sql(engine, `DELETE FROM ${TABLE} WHERE id IN (ARRAY[1], 2)`);
+				assert.deepStrictEqual(deleted.deleted_hashes, [2]);
+			});
+
 			it('INSERT stores a string holding comment text after an escaped quote', async () => {
 				await sql(engine, `INSERT INTO ${TABLE} (id, note) VALUES (10, 'a\\\\\\'/*x*/'), (11, 'b\\\\\\'--x')`);
 				await sql(engine, `UPDATE ${TABLE} SET note = 'c\\\\\\'/*x*/ --y' WHERE id = 1`);

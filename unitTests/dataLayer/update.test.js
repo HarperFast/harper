@@ -344,10 +344,10 @@ describe('Test update module', () => {
 		});
 
 		it("NOMINAL - should assign value from column expression to record's columnid", () => {
-			let column_obj = testUtils.deepClone(fake_columns);
-			column_obj[0].expression = { value: 'Hank' };
-			const result = create_update_record_rw(column_obj);
+			const { columns } = parseSql("UPDATE dev.dog SET dog_name = 'Hank', age = NULL WHERE id = 1").statements[0];
+			const result = create_update_record_rw(columns);
 			expect(result.dog_name).to.equal('Hank');
+			expect(result.age).to.equal(null);
 		});
 
 		it('Tests that an error is thrown', () => {
