@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796628066934,
+  "lastUpdate": 1796628071830,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -25110,6 +25110,83 @@ window.BENCHMARK_DATA = {
           {
             "name": "E insert p99 — short ranges",
             "value": 133.22,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Kris Zyp",
+            "username": "kriszyp",
+            "email": "kriszyp@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "74c60074a8b10b37fffa5e9f0330b62f2bd2ff40",
+          "message": "Move the event-loop budget note to utility/DESIGN.md, bringing resources/DESIGN.md back under budget (fix red lint on main) (#5300)\n\n#4646 added its 3,769-byte event-loop budget note to resources/DESIGN.md.\nIts PR lint passed against a base where that file was 31,655 bytes, but\nother merges grew it to 40,972 before the squash merge, which landed it\nat 44,741 bytes against the 40,960-byte budget. Push runs hold only the\nfiles a push touches, so main went green again on the next push. #5249\ntouched the file and Lint Source Code went red again.\n\nThe note describes utility/eventLoopBudget.ts, so it moves verbatim to\nutility/DESIGN.md under its own heading, indexed from the root, and the\nmodule's invariants comment points there. resources/DESIGN.md is back\nto 40,949 bytes; the root index stays under its ceiling.\n\nDispatch-Task: main-red-kriszyp_harper_56a629742_5684deb1\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-07T04:54:24Z",
+          "url": "https://github.com/HarperFast/harper/commit/74c60074a8b10b37fffa5e9f0330b62f2bd2ff40"
+        },
+        "date": 1796628070957,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "C read p99 — read only",
+            "value": 14.94,
+            "unit": "ms"
+          },
+          {
+            "name": "B read p99 — read mostly",
+            "value": 14.98,
+            "unit": "ms"
+          },
+          {
+            "name": "B update p99 — read mostly",
+            "value": 17.08,
+            "unit": "ms"
+          },
+          {
+            "name": "A read p99 — update heavy",
+            "value": 19.72,
+            "unit": "ms"
+          },
+          {
+            "name": "A update p99 — update heavy",
+            "value": 23.39,
+            "unit": "ms"
+          },
+          {
+            "name": "F read p99 — read-modify-write",
+            "value": 20.24,
+            "unit": "ms"
+          },
+          {
+            "name": "F rmw p99 — read-modify-write",
+            "value": 39.37,
+            "unit": "ms"
+          },
+          {
+            "name": "D read p99 — read latest",
+            "value": 15.34,
+            "unit": "ms"
+          },
+          {
+            "name": "D insert p99 — read latest",
+            "value": 19.3,
+            "unit": "ms"
+          },
+          {
+            "name": "E scan p99 — short ranges",
+            "value": 212.23,
+            "unit": "ms"
+          },
+          {
+            "name": "E insert p99 — short ranges",
+            "value": 112.39,
             "unit": "ms"
           }
         ]
