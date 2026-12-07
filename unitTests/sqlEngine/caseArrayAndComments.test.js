@@ -143,6 +143,12 @@ describe('SQL CASE, ARRAY and comment-like string text', function () {
 				assert.deepStrictEqual(Object.keys(await stored('note')), ['1', '2', '3']);
 			});
 
+			it('SELECT filters on a member of a stored object', async () => {
+				await sql(engine, `UPDATE ${TABLE} SET note = {flag: 1} WHERE id = 2`);
+				const rows = await sql(engine, `SELECT id FROM ${TABLE} WHERE note->flag AND id > 0`);
+				assert.deepStrictEqual(rows, [{ id: 2 }]);
+			});
+
 			it('DELETE keeps the key before a line comment that ends the statement', async () => {
 				await sql(engine, `INSERT INTO ${TABLE} (id, n) VALUES (12, 12)`);
 				const deleted = await sql(engine, `DELETE FROM ${TABLE} WHERE id = 12--x`);

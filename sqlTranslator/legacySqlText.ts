@@ -61,8 +61,8 @@ function* statementNodes(statement: any): Generator<any> {
 const DATA_NODES = [yy.NumValue, yy.StringValue, yy.LogicValue, yy.NullValue, yy.JavaScript];
 
 /**
- * Whether INSERT and SET store this value node's `value` as it is, instead of running the node's text. A node of
- * any other class, or a JSON literal holding one, has syntax nodes where its data would be.
+ * Whether a value node's `value` is the data it stands for, which INSERT and SET store and the WHERE index
+ * prefetch searches for as it is. A node of any other class, or a JSON literal holding one, has syntax nodes there.
  */
 export function isLiteralData(node: any): boolean {
 	if (!(node instanceof yy.Json)) return DATA_NODES.some((dataNode) => node instanceof dataNode);
