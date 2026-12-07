@@ -2719,7 +2719,7 @@ Detailed documentation: [Analytics Operations](../analytics/operations.md)
 
 ### `get_analytics`
 
-Retrieves analytics data. Supports `start_time`/`end_time` (Unix ms), `get_attributes`, and `conditions` (same format as `search_by_conditions`, including its [null and omitted value rules](../rest/querying.md#null-and-omitted-values)).
+Retrieves analytics data. Supports `start_time`/`end_time` (Unix ms), `get_attributes`, `bucket_ms` (one row per bucket for each node and series; see [Bucketing](../analytics/operations.md#bucketing)), and `conditions` (same format as `search_by_conditions`, including its [null and omitted value rules](../rest/querying.md#null-and-omitted-values)).
 
 ```json
 {

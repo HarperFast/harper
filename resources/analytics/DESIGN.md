@@ -98,6 +98,12 @@ thread record carries nothing but measures and its `count`, which the thread cou
 the fold keeps `total`/`ratio` on non-thread actions only, so a `ratio` on a thread record is
 always a caller's measure.
 
+## A bucketed read returns the mean stored row (`resources/analytics/read.ts`)
+
+`get_analytics` with `bucket_ms` folds rows into one per (epoch bucket, node, series) in `bucketResults`. A stored row's measures can be gauges or per-period deltas (the RocksDB counters, `resource-usage`) with nothing to tell them apart, so every numeric measure, `count` and `period` included, is averaged: the mean of deltas over the mean of periods is their rate, exactly. Only per-observation statistics weigh by `count`, `max[A-Z]` measures by max (`MAX_MEASURE_NAME`, shared with the writer), and `bucketRows` restores totals.
+
+A bucket is emitted when the stream passes it only when a two-sided window pins the scan to primary-key order; any other shape, an `or` of id ranges included, can revisit a bucket, so all are held to the end. With an explicit `get_attributes` the search also reads the series attributes, `count`, `total` and `cumulative` (`withBucketInputs`), because a projection pushed into the search would merge series and drop weights; the folded row is projected back. The coordinator of a `replicated` query folds every peer's rows again, weighting by `bucketRows`, so a peer that ignores `bucket_ms` cannot return raw rows into a bucketed response and a bucketed peer row folds into itself. Pinned by `bucketedRead.test.js` and the `bucket_ms` cases in `read.test.js`.
+
 ## Full-text collection follows actual handle ownership
 
 `fullTextTelemetry.ts` keeps private per-handle baselines and carries exact counters into a stable worker/index/role series. `nativeFullTextTelemetry.test.js` pins reader churn, wrap/precision, optional recording unions and peer-gauge aggregation; cached aggregate names include null leaves, so a live peer's queue age survives a newest null observation. `nativeFullTextTelemetryClose.test.js` holds backend close across live-peer timer ticks and recording changes: closing handles are neither sampled nor reconfigured until settlement. Completed registrations release references; inactive groups remain until their final row drains. Pending export has a 128-row bound with explicit drop counts. Graceful HTTP/job exit reuses the serialized analytics flush after owner cleanup, drains pending rows and samples open handles without overflowing that bound (`nativeFullTextTelemetryShutdown.test.js`).

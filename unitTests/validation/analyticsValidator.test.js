@@ -149,6 +149,20 @@ describe('validateGetAnalytics', function () {
 		assert.strictEqual(validateGetAnalytics({ metric: 'cpu-usage', coalesce_time: false }), undefined);
 	});
 
+	// ── bucket_ms ────────────────────────────────────────────────────────────
+
+	it('should accept bucket_ms as a positive integer', function () {
+		assert.strictEqual(validateGetAnalytics({ metric: 'cpu-usage', bucket_ms: 3600000 }), undefined);
+	});
+
+	for (const bucketMs of [0, -60000, 1.5, '60000', Number.MAX_SAFE_INTEGER + 2, null]) {
+		it(`should reject bucket_ms ${JSON.stringify(bucketMs)}`, function () {
+			const error = validateGetAnalytics({ metric: 'cpu-usage', bucket_ms: bucketMs });
+			assert.ok(error instanceof Error);
+			assert.ok(error.message.includes('bucket_ms'), `expected "bucket_ms" in: ${error.message}`);
+		});
+	}
+
 	// ── conditions ───────────────────────────────────────────────────────────
 
 	it('should reject conditions as a plain object instead of an array', function () {

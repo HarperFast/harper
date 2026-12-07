@@ -314,6 +314,12 @@ export const OPERATION_INPUT_SCHEMAS: Record<string, object> = {
 				type: 'string',
 				description: 'Transaction log name to filter on (rocksdb-txnlog-stats metric).',
 			},
+			bucket_ms: {
+				type: 'integer',
+				minimum: 1,
+				description:
+					'Fold rows into one per epoch-aligned bucket of this many ms per node and series (each the mean of the rows it replaces, with bucketRows). Use for wide windows.',
+			},
 		},
 		required: ['metric'],
 	},
@@ -347,6 +353,12 @@ export const OPERATION_INPUT_SCHEMAS: Record<string, object> = {
 			log: {
 				type: 'string',
 				description: 'Transaction log name to filter on (rocksdb-txnlog-stats metric).',
+			},
+			bucket_ms: {
+				type: 'integer',
+				minimum: 1,
+				description:
+					'Fold rows into one per epoch-aligned bucket of this many ms per node and series (each the mean of the rows it replaces, with bucketRows). Use for wide windows.',
 			},
 		},
 		required: ['metric'],

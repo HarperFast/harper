@@ -93,6 +93,7 @@ Queries analytics data for a specific metric over a time range.
 | `end_time`       | No       | number   | End of time range as Unix timestamp in milliseconds                                                                     |
 | `get_attributes` | No       | string[] | Attributes to include in each result. If omitted, all attributes are returned                                           |
 | `conditions`     | No       | object[] | Additional filter conditions. Same format as [`search_by_conditions`](../operations-api/operations.md#nosql-operations) |
+| `bucket_ms`      | No       | integer  | Return one row per bucket of this many milliseconds for each node and series. See [Bucketing](#bucketing)               |
 
 ### Request
 
@@ -130,6 +131,34 @@ Queries analytics data for a specific metric over a time range.
 		"systemCPUTime": 75
 	}
 ]
+```
+
+### Bucketing
+
+<VersionBadge version="v5.5.0" />
+
+Without `bucket_ms`, `get_analytics` returns every stored row in the window, one per aggregation period for each node and series. A wide window can return hundreds of thousands of rows. With `bucket_ms`, rows are folded into buckets aligned to the Unix epoch (`id` is a multiple of `bucket_ms`), and each node and series gets at most one row per bucket. A series is a distinct combination of `metric`, `path`, `method`, `type`, `thread`, `database`, `table`, `log` and `series`.
+
+A bucketed row is the mean of the stored rows it replaces:
+
+- Every numeric attribute is averaged over the rows that carry it, including `count`, `total` and `period`. A per-period counter therefore keeps its rate against `period`.
+- `bucketRows` is the number of stored rows folded into the row, so a bucket's total is `count × bucketRows` (or any other per-period counter times `bucketRows`).
+- `mean`, `median` and the percentiles (`p90` and so on) are weighted by each row's `count`. A percentile of a bucket is an approximation: it is the count-weighted mean of the stored rows' percentiles.
+- Attributes named `max…` (such as `maxDepth`) take the largest value, and `ratio` is the bucket's total over its count.
+- `time` and non-numeric attributes come from the newest row. A series whose rows are marked `cumulative` (full-text telemetry) keeps its newest row unchanged.
+
+The first bucket can start before `start_time`, because buckets are aligned to the epoch, not to the window. `coalesce_time` has no effect when `bucket_ms` is set. With `replicated: true`, each peer's rows are bucketed too, including those from a peer that does not support `bucket_ms`.
+
+Bucketing reduces what is returned, not what is read: the query still scans every stored row in the window. Measured in-process over 288,000 stored rows (30 days at 90-second periods, 2 nodes and 5 databases), a 4-hour `bucket_ms` returned 1,800 rows (221 KB of JSON instead of 29.9 MB), and the query time fell from 6.0 to 4.4 seconds.
+
+```json
+{
+	"operation": "get_analytics",
+	"metric": "database-size",
+	"start_time": 1769198332754,
+	"end_time": 1771790332754,
+	"bucket_ms": 14400000
+}
 ```
 
 ### Read behavior
