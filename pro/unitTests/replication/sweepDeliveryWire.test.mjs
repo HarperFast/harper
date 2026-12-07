@@ -390,4 +390,16 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 		assert.ok(existsSync(path), "the sweep's cleanup removed a file a live fetch adopted");
 		assert.equal(await isBlobComplete(adopted), true);
 	});
+
+	it('times out a record request that gets no answer, and ignores its late answer', async () => {
+		const { answer } = await servedAnswer();
+		const pending = session.getRecord({ table: Images, id: 'img', blobRepairOnly: true, timeoutMs: 50 });
+		await assert.rejects(pending, /did not answer record img within 50 ms/);
+		reply(answer, []);
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		assert.equal(socket.readyState, 1, 'a late answer to a timed-out request broke the connection');
+		const next = session.getRecord({ table: Images, id: 'img', blobRepairOnly: true });
+		reply(answer, []);
+		assert.ok((await next).value, 'the connection stopped answering after a late answer');
+	});
 });

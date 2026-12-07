@@ -3,7 +3,6 @@ import { EventEmitter } from 'node:events';
 import { Worker } from 'node:worker_threads';
 import {
 	noteRepairAlive,
-	settleWithin,
 	repairBlobsWhereConnected,
 	repairOnWorker,
 	startBlobRepair,
@@ -268,15 +267,5 @@ describe('liveRepairBlockedBySweep (harper#4831)', () => {
 		assert.equal(liveRepairBlockedBySweep(false, 'stored', undefined, true), false, 'no file on the stream yet');
 		assert.equal(liveRepairBlockedBySweep(false, 'stored', 'stored', true), false, 'the sweep is repairing its target');
 		assert.equal(liveRepairBlockedBySweep(false, 'stored', 'fresh', false), false, 'a stream no sweep touched');
-	});
-});
-
-describe('settleWithin (harper#4831)', () => {
-	it('gives up on a peer fetch that never answers, so the pass moves to the next peer', async () => {
-		await assert.rejects(settleWithin(new Promise(() => {}), 20, 'peer p did not answer'), /peer p did not answer/);
-	});
-
-	it('passes an answer that arrives in time through unchanged', async () => {
-		assert.equal(await settleWithin(Promise.resolve('answer'), 1000, 'late'), 'answer');
 	});
 });

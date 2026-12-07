@@ -9684,7 +9684,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					}
 					case GET_RECORD_RESPONSE: {
 						// this is a response to a record request, we need to resolve the promise
-						const { resolve, reject, tableId, key, table: requestedTable, repair } = awaitingResponse.get(message[1]);
+						const pending = awaitingResponse.get(message[1]);
+						// the request timed out; its blob streams close with the connection
+						if (!pending) break;
+						const { resolve, reject, tableId, key, table: requestedTable, repair } = pending;
 						const entry = message[2];
 						const inPlaceTargets = repair && entry && sweepRepairTargets(entry, repair);
 						if (entry?.error) reject(new Error(entry.error));
@@ -14877,6 +14880,14 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				const message = [GET_RECORD, requestId, tableId, request.id, request.table.tableName];
 				ws.send(encode(message));
 				lastMessageTime = performance.now();
+				const timer = request.timeoutMs
+					? setTimeout(() => {
+							if (awaitingResponse.delete(requestId))
+								reject(
+									new Error(`${remoteNodeName} did not answer record ${request.id} within ${request.timeoutMs} ms`)
+								);
+						}, request.timeoutMs).unref()
+					: undefined;
 				awaitingResponse.set(requestId, {
 					tableId,
 					key: request.id,
@@ -14884,6 +14895,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					repair: request.blobRepairOnly && request.repairTargets ? request : undefined,
 					resolve(entry) {
 						const { table, entry: existingEntry, blobRepairOnly, repairTargets } = request;
+						clearTimeout(timer);
 						// we can immediately resolve this because the data is available.
 						resolve(entry);
 						if (blobRepairOnly || !entry) return Promise.resolve(Boolean(blobRepairOnly) && !repairTargets);
@@ -14892,7 +14904,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							return false;
 						});
 					},
-					reject,
+					reject(error) {
+						clearTimeout(timer);
+						reject(error);
+					},
 				});
 			});
 		},
