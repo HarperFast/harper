@@ -684,13 +684,15 @@ describe('bucketResults', () => {
 			{ id: [HOUR, 1], metric: 'm', series: 10n, maxDepth: 4 },
 			{ id: [HOUR + 1, 1], metric: 'm', series: 10n, maxDepth: null },
 			{ id: [HOUR + 2, 1], metric: 'm', series: 10n, maxDepth: NaN },
+			{ id: [HOUR + 3, 1], metric: 'm', series: '10n', maxDepth: 1 },
 		];
 
 		const folded = await collect(bucketResults(rows, HOUR, true));
 
-		assert.equal(folded.length, 1);
+		assert.equal(folded.length, 2);
 		assert.equal(folded[0].maxDepth, 4);
 		assert.equal(folded[0].bucketRows, 3);
+		assert.equal(folded[1].series, '10n');
 	});
 
 	it('does not count a row from the regime a bucket has already left', async () => {
@@ -725,7 +727,6 @@ describe('getOp (bucket_ms, replicated)', () => {
 		forwarded = [];
 		global.databases = { system: { hdb_analytics: { search: () => mockSearchIterable([]), replicate: false } } };
 		const responses = {
-			// a peer that predates bucket_ms returns its stored rows
 			'old-peer': {
 				results: [
 					{ id: HOUR + 1, metric: 'm', node: 'old-peer', value: 1, count: 10, total: 5, ratio: 0.5 },
@@ -761,10 +762,12 @@ describe('getOp (bucket_ms, replicated)', () => {
 				get_attributes: ['value', 'ratio'],
 				start_time: 1,
 				end_time: 10 * HOUR,
+				coalesce_time: true,
 			})
 		);
 
 		assert.equal(forwarded[0].bucket_ms, HOUR);
+		assert.equal('coalesce_time' in forwarded[0], false);
 		assert.ok(forwarded[0].get_attributes.includes('metric') && forwarded[0].get_attributes.includes('count'));
 		assert.deepEqual(rows, [
 			{ id: HOUR, node: 'old-peer', value: 2, ratio: 0.05, bucketRows: 2 },

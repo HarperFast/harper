@@ -122,7 +122,11 @@ async function* mergeAnalyticsFromPeers(
 ): AsyncGenerator<Metric> {
 	const thisNode = getThisNodeName();
 	const peerReq = { ...req, replicated: false };
-	if (req.bucket_ms) peerReq.get_attributes = withBucketInputs(req.get_attributes);
+	if (req.bucket_ms) {
+		peerReq.get_attributes = withBucketInputs(req.get_attributes);
+		// a peer that predates bucket_ms would still coalesce, moving rows across bucket edges
+		delete peerReq.coalesce_time;
+	}
 	// `sendOperationToNode` is typed for a node name string, but the replication
 	// implementation expects the full node object (the stub-vs-impl mismatch that
 	// `restart` works around the same way).
@@ -160,11 +164,9 @@ async function* mergeAnalyticsFromPeers(
 }
 
 const SERIES_ATTRIBUTES = ['metric', 'path', 'method', 'type', 'thread', 'database', 'table', 'log', 'series'];
-// Read for folding even when the caller's `get_attributes` leaves them out, then projected away.
 const BUCKET_INPUT_ATTRIBUTES = [...SERIES_ATTRIBUTES, 'count', 'total', 'cumulative'];
 const NEWEST = 0;
 const MAX = 1;
-// a statistic of single observations, so weighted by `count`
 const PER_OBSERVATION = 2;
 const PER_ROW = 3;
 const measureKinds = new Map<string, number>();
@@ -281,14 +283,13 @@ function foldIntoBucket(accumulator: BucketAccumulator, input: Metric, time: num
 		}
 		return;
 	}
-	if (accumulator.row.cumulative === true) return;
 	const { row, sums, weights } = accumulator;
 	// `ratio` is total over count, and a period with one sample is stored without one; a peer's folded
 	// row has averaged its total and count over different rows, so its own ratio carries the sum
-	if (weight > 1 && Number.isFinite(input.ratio) && Number.isFinite(input.count)) {
+	if (weight > 1 && Number.isFinite(input.ratio) && input.count > 0) {
 		accumulator.total += input.ratio * input.count * weight;
 		accumulator.count += input.count * weight;
-	} else if (weight === 1 && Number.isFinite(input.total) && Number.isFinite(input.count)) {
+	} else if (weight === 1 && Number.isFinite(input.total) && input.count > 0) {
 		accumulator.total += input.total * weight;
 		accumulator.count += input.count * weight;
 	}
