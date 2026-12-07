@@ -19,9 +19,7 @@ const {
 } = require('#src/server/serverHelpers/webSocketAdmission');
 const { waitFor } = require('../waitFor');
 
-// A refused or not-yet-admitted WebSocket peer must not be able to make the server keep its frames:
-// they are held undecoded and bounded until the verdict, dropped on refusal, and a peer that ignores
-// the close frame is cut off rather than read for `ws`'s 30 s close timeout.
+// A refused or not-yet-admitted WebSocket peer must not be able to make the server keep its frames.
 const UNAUTHORIZED = 3000;
 const NO_RESOURCE = 1011;
 const INVALID_PAYLOAD = 1007;
@@ -30,14 +28,14 @@ const MEBIBYTE = 1024 * 1024;
 
 let mountCounter = 0;
 
-/** The REST WebSocket listener over a single resource whose connect() records what it is given. */
-function restListener({ resourceExists = true } = {}) {
+function restListener({ resourceExists = true, respond } = {}) {
 	let listener;
 	const connects = [];
 	class Recorder {
 		static connect(target, incomingMessages) {
-			const connection = { received: [] };
+			const connection = { received: [], pulls: 0 };
 			connects.push(connection);
+			if (respond) return respond(connection, incomingMessages);
 			return (async function* () {
 				for await (const message of incomingMessages) {
 					connection.received.push(message);
@@ -100,10 +98,19 @@ function clientFrame(payload, opcode = 1) {
 	return Buffer.concat([header, Buffer.alloc(4), payload]);
 }
 
+const DEADLINE_MS = 10000;
+/** Rejects rather than leaving a run with no test timeout waiting on a close that never comes. */
+function withDeadline(promise, what) {
+	let timer;
+	const deadline = new Promise((resolve, reject) => {
+		timer = setTimeout(() => reject(new Error(`timed out waiting for ${what}`)), DEADLINE_MS);
+	});
+	return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
+}
+
 describe('WebSocket frames from a connection the server has not admitted', () => {
 	let wsServer;
 	let port;
-	// set per test: what the next accepted connection is handed to
 	let accept;
 	const serverSockets = [];
 	const openClients = [];
@@ -131,7 +138,7 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 		await waitFor(() => serverSockets.every(({ closed }) => closed));
 		serverSockets.length = 0;
 	});
-	after(() => new Promise((resolve) => wsServer.close(resolve)));
+	after(() => new Promise((resolve) => (wsServer ? wsServer.close(resolve) : resolve())));
 
 	/** A well-behaved client: answers the server's close frame, and records the code it carried. */
 	async function connectClient(path = '/Recorder', protocol) {
@@ -140,19 +147,24 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 		const client = new WebSocket(`ws://127.0.0.1:${port}${path}`, protocol, { headers });
 		client.messages = [];
 		client.on('message', (data) => client.messages.push(JSON.parse(data)));
-		client.closed = new Promise((resolve) =>
-			client.on('close', (code, reason) => resolve({ code, reason: `${reason}` }))
+		client.closed = withDeadline(
+			new Promise((resolve) => client.on('close', (code, reason) => resolve({ code, reason: `${reason}` }))),
+			'the server to close the connection'
 		);
+		client.closed.catch(() => {});
 		openClients.push(client);
-		await new Promise((resolve, reject) => {
-			client.once('open', resolve);
-			client.once('error', reject);
-		});
+		await withDeadline(
+			new Promise((resolve, reject) => {
+				client.once('open', resolve);
+				client.once('error', reject);
+			}),
+			'the client to connect'
+		);
 		return client;
 	}
 
 	/** A peer that never answers a close frame and writes whatever it is told to. */
-	async function connectDeafPeer(path = '/Recorder', protocol) {
+	async function connectDeafPeer(path = '/Recorder', protocol, headers = {}) {
 		const socket = net.connect(port, '127.0.0.1');
 		openClients.push(socket);
 		socket.on('error', () => {});
@@ -160,9 +172,12 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 			`GET ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n` +
 				`Sec-WebSocket-Key: ${crypto.randomBytes(16).toString('base64')}\r\nSec-WebSocket-Version: 13\r\n` +
 				(protocol ? `Sec-WebSocket-Protocol: ${protocol}\r\n` : '') +
+				Object.entries(headers)
+					.map(([name, value]) => `${name}: ${value}\r\n`)
+					.join('') +
 				'\r\n'
 		);
-		await new Promise((resolve) => socket.once('data', resolve));
+		await withDeadline(new Promise((resolve) => socket.once('data', resolve)), 'the handshake response');
 		socket.ended = new Promise((resolve) => socket.once('close', resolve));
 		return socket;
 	}
@@ -174,7 +189,7 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 		const frame = largeJsonFrame();
 		let sent = 0;
 		const started = Date.now();
-		while (!socket.destroyed && Date.now() - started < 10000) {
+		while (!socket.destroyed && Date.now() - started < DEADLINE_MS) {
 			const flushed = socket.write(frame);
 			sent += frame.length;
 			if (!flushed) await Promise.race([new Promise((resolve) => socket.once('drain', resolve)), socket.ended]);
@@ -259,7 +274,7 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 			const peer = await connectDeafPeer();
 			const started = Date.now();
 
-			await peer.ended;
+			await withDeadline(peer.ended, 'the grace period to end the connection');
 
 			const elapsed = Date.now() - started;
 			assert.ok(elapsed < REFUSED_CLOSE_GRACE_MS + 3000, `expected the grace period, took ${elapsed} ms`);
@@ -338,7 +353,7 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 
 			const { code, reason } = await client.closed;
 			assert.strictEqual(code, INVALID_PAYLOAD);
-			assert.match(reason, /^Invalid message: /);
+			assert.strictEqual(reason, 'A message could not be decoded');
 			assert.deepStrictEqual(
 				connects[0].received.map((message) => message.sequence),
 				[0]
@@ -361,6 +376,69 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 		});
 	});
 
+	describe('REST, once the server has closed an admitted connection', () => {
+		it('stops pulling the response after a frame it cannot decode', async () => {
+			let release;
+			const { listener, connects } = restListener({
+				respond: (connection) =>
+					(async function* () {
+						for (;;) {
+							connection.pulls++;
+							await new Promise((resolve) => (release = resolve));
+							yield { pull: connection.pulls };
+						}
+					})(),
+			});
+			accept = (ws, request) => listener(ws, request, Promise.resolve());
+			const peer = await connectDeafPeer('/Recorder', undefined, { 'Content-Type': 'application/json' });
+			await waitFor(() => connects[0]?.pulls === 1);
+
+			peer.write(clientFrame(Buffer.from('{"truncated": ')));
+			await waitFor(() => serverSockets[0].ws.readyState === WebSocket.CLOSING);
+			// the pull that was pending when the connection was refused settles; no other may follow
+			release();
+			await new Promise((resolve) => setTimeout(resolve, 50));
+
+			assert.strictEqual(connects[0].pulls, 1);
+		});
+
+		it('cuts off a peer that keeps sending after the response finished', async () => {
+			const { listener, connects } = restListener({
+				respond: (connection, incomingMessages) => {
+					incomingMessages.on('data', (message) => connection.received.push(message));
+					return (async function* () {
+						yield { done: true };
+					})();
+				},
+			});
+			accept = (ws, request) => listener(ws, request, Promise.resolve());
+			const peer = await connectDeafPeer();
+			await waitFor(() => serverSockets[0].ws.readyState !== WebSocket.OPEN);
+
+			const { elapsed } = await floodUntilClosed(peer);
+
+			assert.ok(peer.destroyed, 'the server ended the connection');
+			assert.ok(elapsed < REFUSED_CLOSE_GRACE_MS, `expected a prompt cut-off, took ${elapsed} ms`);
+			assert.deepStrictEqual(connects[0].received, [], 'nothing is queued for a resource that has finished');
+		});
+
+		it('releases the frames it held when the peer leaves before the verdict', async () => {
+			const { listener, connects } = restListener();
+			let admit;
+			accept = (ws, request) => listener(ws, request, new Promise((resolve) => (admit = resolve)));
+			const client = await connectClient();
+			client.send(JSON.stringify({ sequence: 0 }));
+			await waitFor(() => serverSockets[0].frames === 1);
+			client.terminate();
+			await waitFor(() => serverSockets[0].closed);
+
+			admit();
+			await new Promise((resolve) => setImmediate(resolve));
+
+			assert.strictEqual(connects.length, 0);
+		});
+	});
+
 	describe('MQTT over WebSocket', () => {
 		const connectPacket = (clientId) =>
 			mqttPacket.generate({ cmd: 'connect', protocolId: 'MQTT', protocolVersion: 4, clientId, clean: true });
@@ -377,6 +455,51 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 			const { code, reason } = await client.closed;
 			assert.strictEqual(code, MESSAGE_TOO_BIG);
 			assert.match(reason, /before the connection was accepted/);
+		});
+
+		it('does not act on a CONNECT held for a connection that went over the limit, whatever the verdict', async () => {
+			const listener = mqttListener();
+			let admit;
+			accept = (ws, request) => listener(ws, request, new Promise((resolve) => (admit = resolve)), () => {});
+			const peer = await connectDeafPeer('/', 'mqtt');
+			const replies = [];
+			peer.on('data', (data) => replies.push(data));
+			peer.write(clientFrame(connectPacket('frame-admission-refused-connect'), 2));
+			// with the CONNECT, the last of these crosses the limit, and nothing follows it
+			for (let sent = 0; sent < PRE_VERDICT_MAX_BYTES; sent += MEBIBYTE) {
+				peer.write(clientFrame(publishPacket(MEBIBYTE), 2));
+			}
+			await waitFor(() => serverSockets[0].ws.readyState === WebSocket.CLOSING);
+			await waitFor(() => replies.length > 0);
+			const closeFrameBytes = Buffer.concat(replies).length;
+
+			admit();
+			await new Promise((resolve) => setTimeout(resolve, 50));
+
+			assert.strictEqual(Buffer.concat(replies).length, closeFrameBytes, 'no CONNACK follows the close frame');
+		});
+
+		it('holds many small packets sent before the verdict, and answers them once admitted', async () => {
+			const listener = mqttListener();
+			let admit;
+			accept = (ws, request) => listener(ws, request, new Promise((resolve) => (admit = resolve)), () => {});
+			const client = new WebSocket(`ws://127.0.0.1:${port}/`, 'mqtt');
+			openClients.push(client);
+			const packets = [];
+			const parser = mqttPacket.parser({ protocolVersion: 4 });
+			parser.on('packet', (packet) => packets.push(packet));
+			client.on('message', (data) => parser.parse(data));
+			await withDeadline(new Promise((resolve) => client.once('open', resolve)), 'the client to connect');
+			const pings = Buffer.concat(Array.from({ length: 500 }, () => mqttPacket.generate({ cmd: 'pingreq' })));
+			client.send(Buffer.concat([connectPacket('frame-admission-many-packets'), pings]));
+			await waitFor(() => serverSockets[0].frames === 1);
+			await new Promise((resolve) => setImmediate(resolve));
+			assert.strictEqual(packets.length, 0, 'nothing is answered before the verdict');
+
+			admit();
+
+			await waitFor(() => packets.filter((packet) => packet.cmd === 'pingresp').length === 500);
+			assert.strictEqual(packets[0].cmd, 'connack');
 		});
 
 		it('cuts off a peer that keeps sending after its credentials were rejected', async () => {
@@ -421,7 +544,7 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 			const parser = mqttPacket.parser({ protocolVersion: 4 });
 			parser.on('packet', (packet) => packets.push(packet));
 			client.on('message', (data) => parser.parse(data));
-			await new Promise((resolve) => client.once('open', resolve));
+			await withDeadline(new Promise((resolve) => client.once('open', resolve)), 'the client to connect');
 			// sent before the verdict, answered after it
 			client.send(connectPacket('frame-admission-admitted'));
 			await waitFor(() => serverSockets[0].frames === 1);

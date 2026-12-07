@@ -34,7 +34,7 @@ import {
 	PRE_VERDICT_LIMIT_REASON,
 	WEBSOCKET_MESSAGE_TOO_BIG,
 	preVerdictBudget,
-	refuseWebSocket,
+	closeAndStopReading,
 } from './serverHelpers/webSocketAdmission.ts';
 import { isLocalPeerAddress } from './serverHelpers/peerAddress.ts';
 import { isBun } from './serverHelpers/Request.ts';
@@ -146,15 +146,14 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					return next(ws, request, chainCompletion);
 				}
 				// the HTTP listener stays open through every shutdown drain, so a draining worker still receives these
-				if (draining) return ws.close(WEBSOCKET_GOING_AWAY, 'Server shutting down');
+				if (draining) return closeAndStopReading(ws, WEBSOCKET_GOING_AWAY, 'Server shutting down');
 
 				emitEvent('connection', ws);
 				mqttLog.debug?.('Received WebSocket connection for MQTT from', ws._socket.remoteAddress);
 				// Both WebSocket entry points invoke this listener synchronously with the HTTP chain still
 				// pending (server/http.ts), so authentication has not recorded a credential rejection yet.
-				// It settles on the same promise the session principal comes from, which onSocket awaits
-				// before it processes any packet — the handlers below still attach synchronously, so no
-				// frame that arrives in the meantime is dropped.
+				// It settles on the same promise the session principal comes from. The handlers below still
+				// attach synchronously, and hold what arrives in the meantime.
 				const authenticated = Promise.resolve(chainCompletion).then(() => {
 					assertNoDeferredCredentialRejection(request);
 					return request?.user;
@@ -166,35 +165,44 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				const rawSocket = ws._socket;
 				const send = !isBun && typeof rawSocket?.cork === 'function' ? holdingWriter(rawSocket, sendFrame) : sendFrame;
 				const { onMessage, onClose } = onSocket(ws, send, request, authenticated, mqttSettings);
-				// onSocket parses each frame as it arrives and holds the packets for the verdict, so what a
-				// peer may send before it is bounded here
+				// held unparsed until the verdict: a parsed packet costs more than its bytes, and each one
+				// would wait on the verdict in a handler of its own
+				let heldFrames: Buffer[] | undefined = [];
 				const withinPreVerdictBudget = preVerdictBudget();
-				let verdictPending = true;
-				let overBudget = false;
-				const onFrame = (data) => {
-					if (!verdictPending || withinPreVerdictBudget(data.length)) return onMessage(data);
-					overBudget = true;
+				const holdFrame = (data) => {
+					if (withinPreVerdictBudget(data.length)) return heldFrames.push(data);
+					heldFrames = undefined;
 					mqttLog.info?.('Closing MQTT WebSocket connection,', PRE_VERDICT_LIMIT_REASON);
-					refuseWebSocket(ws, onFrame, WEBSOCKET_MESSAGE_TOO_BIG, PRE_VERDICT_LIMIT_REASON);
+					closeAndStopReading(ws, WEBSOCKET_MESSAGE_TOO_BIG, PRE_VERDICT_LIMIT_REASON, holdFrame);
 				};
-				ws.on('message', onFrame);
-				ws.on('close', onClose);
+				ws.on('message', holdFrame);
+				ws.on('close', () => {
+					heldFrames = undefined;
+					onClose();
+				});
 				ws.on('error', logWebSocketError);
 				authenticated.then(
 					() => {
-						verdictPending = false;
+						const admittedFrames = heldFrames;
+						// refused over the budget, or the peer left
+						if (!admittedFrames) return;
+						heldFrames = undefined;
+						ws.on('message', onMessage);
+						ws.removeListener('message', holdFrame);
+						for (const frame of admittedFrames) onMessage(frame);
 					},
 					(error) => {
-						if (overBudget) return;
+						if (!heldFrames) return;
+						heldFrames = undefined;
 						mqttLog.info?.('Closing MQTT WebSocket connection, authentication was rejected', error);
 						// read the records rather than the error: both hold a client-safe message, while an
 						// arbitrary chain rejection landing here would not
 						const rejection = getDeferredCredentialRejection(request) ?? getAuthenticationRejectedInPlace(request);
-						refuseWebSocket(
+						closeAndStopReading(
 							ws,
-							onFrame,
 							WEBSOCKET_UNAUTHORIZED_CLOSE_CODE,
-							toCloseReason(rejection?.message ?? 'Unauthorized')
+							toCloseReason(rejection?.message ?? 'Unauthorized'),
+							holdFrame
 						);
 					}
 				);

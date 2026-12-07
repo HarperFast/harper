@@ -39,10 +39,11 @@ import {
 import { toCloseReason } from './serverHelpers/webSocketCloseReason.ts';
 import {
 	PRE_VERDICT_LIMIT_REASON,
+	UNDECODABLE_MESSAGE_REASON,
 	WEBSOCKET_INVALID_PAYLOAD,
 	WEBSOCKET_MESSAGE_TOO_BIG,
 	preVerdictBudget,
-	refuseWebSocket,
+	closeAndStopReading,
 } from './serverHelpers/webSocketAdmission.ts';
 import { completeMultipartBody, cancelMultipartBody } from './serverHelpers/multipartForm.ts';
 import { resumeTableEventStream } from './serverHelpers/eventStreamResume.ts';
@@ -955,17 +956,14 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				harperLogger.warn(errorForLog(error));
 			});
 			let deserializer;
-			// frames that arrive before the verdict are held undecoded, so a peer the server goes on to
-			// refuse costs their bytes and never reaches a deserializer
+			// held undecoded until the verdict, so a peer the server goes on to refuse reaches no deserializer
 			let heldFrames: Buffer[] | undefined = [];
 			const withinPreVerdictBudget = preVerdictBudget();
 			let refused = false;
-			const refuse = (code?: number, reason?: string) => {
-				refused = true;
-				heldFrames = undefined;
-				refuseWebSocket(ws, onMessage, code, reason);
+			const holdFrame = (body) => {
+				if (withinPreVerdictBudget(body.length)) heldFrames.push(body);
+				else refuse(WEBSOCKET_MESSAGE_TOO_BIG, PRE_VERDICT_LIMIT_REASON);
 			};
-			// returns false when the frame could not be decoded, having closed the connection for it
 			const deliver = (body) => {
 				let data;
 				try {
@@ -977,19 +975,21 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					data = deserializer(body);
 				} catch (error) {
 					harperLogger.info('Closing WebSocket connection, a message could not be decoded', errorForLog(error));
-					refuse(WEBSOCKET_INVALID_PAYLOAD, toCloseReason(`Invalid message: ${error.message}`));
+					refuse(WEBSOCKET_INVALID_PAYLOAD, UNDECODABLE_MESSAGE_REASON);
 					return false;
 				}
 				recordAction(body.length, 'bytes-received', request.handlerPath, 'message', 'ws');
 				incomingMessages.push(data);
 				return true;
 			};
-			const onMessage = (body) => {
-				if (!heldFrames) deliver(body);
-				else if (withinPreVerdictBudget(body.length)) heldFrames.push(body);
-				else refuse(WEBSOCKET_MESSAGE_TOO_BIG, PRE_VERDICT_LIMIT_REASON);
+			let messageListener = holdFrame;
+			const refuse = (code?: number, reason?: string) => {
+				refused = true;
+				heldFrames = undefined;
+				onDrain();
+				closeAndStopReading(ws, code, reason, messageListener);
 			};
-			(ws as any).on('message', onMessage);
+			(ws as any).on('message', holdFrame);
 			let iterator;
 			const socket = (ws as any)._socket;
 			let closed = false;
@@ -1002,6 +1002,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 			};
 			(ws as any).on('close', () => {
 				closed = true;
+				heldFrames = undefined;
 				onDrain();
 				connectionCount--;
 				recordActionBinary(!hasError, 'connection', 'ws', 'disconnect');
@@ -1040,23 +1041,26 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					const resource = entry.Resource;
 					const admittedFrames = heldFrames;
 					heldFrames = undefined;
+					messageListener = deliver;
+					(ws as any).on('message', deliver);
+					(ws as any).removeListener('message', holdFrame);
 					for (const body of admittedFrames) if (!deliver(body)) return;
 					const responseStream = await transaction(request, () => {
 						return resource.connect(resourceRequest, incomingMessages, request);
 					});
 					iterator = responseStream[Symbol.asyncIterator]();
-					if (closed) {
+					if (closed || refused) {
 						await iterator.return?.();
 						return;
 					}
 
 					let result;
-					while (!closed && !(result = await iterator.next()).done) {
+					while (!closed && !refused && !(result = await iterator.next()).done) {
 						const messageBinary = await serializeMessage(result.value, request);
-						if (closed) break;
+						if (closed || refused) break;
 						ws.send(messageBinary as string | Buffer<ArrayBuffer>);
 						recordAction(messageBinary.length, 'bytes-sent', request.handlerPath, 'message', 'ws');
-						if (socket?.writableNeedDrain && !closed) {
+						if (socket?.writableNeedDrain && !closed && !refused) {
 							await new Promise<void>((resolve) => {
 								resolveDrain = resolve;
 								socket.once('drain', onDrain);
@@ -1076,7 +1080,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 						toCloseReason(errorToString(error))
 					);
 			}
-			ws.close();
+			if (!refused && !closed) refuse();
 		},
 		{ after: 'authentication', ...(httpOptions as any) }
 	);

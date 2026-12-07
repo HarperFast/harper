@@ -126,14 +126,20 @@ A peer that ignored the close therefore filled REST's incoming queue and ended t
 `ERR_WORKER_OUT_OF_MEMORY`. Three rules follow, for REST and MQTT-over-WebSocket alike:
 
 - Frames before the verdict are counted by `preVerdictBudget()` and the connection is closed with
-  1009 past it. REST holds them undecoded (`heldFrames`) and decodes them only when it is about to
-  call `connect()`, so no unauthenticated byte reaches a deserializer; MQTT parses as it reads, since
-  its CONNECT is one of those frames.
-- Every close of a connection the server will not serve goes through `refuseWebSocket()`, which
-  removes the message listener and terminates a peer that outlasts `REFUSED_CLOSE_GRACE_MS` or sends
-  more than `REFUSED_MAX_DISCARDED_BYTES`. A bare `ws.close()` on a refusal path reopens the hole.
-- A frame that fails to decode closes its connection with 1007; a throw from a `message` listener is
-  an uncaught exception in the worker.
+  1009 past it. Both listeners hold them raw (`heldFrames`) and hand them on only at admission: no
+  unauthenticated byte reaches a REST deserializer, and no MQTT packet is parsed into a handler that
+  waits on the verdict, which would cost far more than its bytes. The listener is swapped at
+  admission, so an admitted message pays nothing for the gate.
+- Every close the server starts goes through `closeAndStopReading()`, which removes the message
+  listener and terminates a peer that outlasts `REFUSED_CLOSE_GRACE_MS` or sends more than
+  `REFUSED_MAX_DISCARDED_BYTES`. A bare `ws.close()` reopens the hole. REST also rechecks `refused`
+  wherever it rechecks `closed`: the socket is CLOSING, not closed, until the peer answers.
+- A REST frame that fails to decode closes its connection with 1007 and a fixed reason; a throw from
+  a `message` listener is an uncaught exception in the worker. MQTT parse failures terminate
+  (`parseFailed`).
+
+Both budgets count complete messages. The transport assembles a fragmented message first, so an
+unfinished one is bounded by `maxPayload` (`server/http.ts`) and, after a close, by the grace timer.
 
 Pinned by `unitTests/server/webSocketFrameAdmission.test.js`.
 
