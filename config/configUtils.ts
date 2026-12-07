@@ -332,8 +332,11 @@ function matchesFileContent(filePath, content): boolean {
 /**
  * Builds the Harper config file using user inputs and default values from defaultConfig.yaml
  * @param args - any args that the user provided.
+ * @param skipFsValidation - when true, skips filesystem existence checks during config validation.
+ * @param rootEntries - root entries that are not Harper config sections (components, plugin settings), written
+ * verbatim, replacing any entry of the same name; the env config layers still apply over them. A section name throws.
  */
-export function createConfigFile(args, skipFsValidation = false) {
+export function createConfigFile(args, skipFsValidation = false, rootEntries: Record<string, unknown> = {}) {
 	const configDoc = parseYamlDoc(DEFAULT_CONFIG_FILE_PATH);
 
 	flatDefaultConfigObj = flattenConfig(configDoc.toJSON());
@@ -361,7 +364,7 @@ export function createConfigFile(args, skipFsValidation = false) {
 		}
 
 		if (configParam !== undefined) {
-			const splitParam = configParam.split('_');
+			const splitParam = configParamPath(configParam, configDoc, args);
 			let value = castConfigValue(configParam, args[arg]);
 			if (configParam === 'rootPath' && value?.endsWith('/')) value = value.slice(0, -1);
 			try {
@@ -378,6 +381,11 @@ export function createConfigFile(args, skipFsValidation = false) {
 	}
 
 	if (schemasArgs) setSchemasConfig(configDoc, schemasArgs);
+	for (const [name, entry] of Object.entries(rootEntries)) {
+		// A section is written only through its registered params, so callers' per-param filtering cannot be bypassed.
+		if (isHarperConfigRoot(name)) throw new ServerError(`${name} is Harper's own config, not a root entry`);
+		configDoc.set(name, configDoc.createNode(entry));
+	}
 
 	// Apply HARPER_DEFAULT_CONFIG, HARPER_CONFIG and HARPER_SET_CONFIG environment variables BEFORE validation
 	// This allows runtime env vars to resolve port conflicts before validation
@@ -968,6 +976,23 @@ function lookupConfigParam(arg: string): string | undefined {
 	return Object.hasOwn(CONFIG_PARAM_MAP, name) ? CONFIG_PARAM_MAP[name] : undefined;
 }
 
+let configSectionNames: Set<string> | undefined;
+
+/**
+ * Whether a root config key is Harper's own: a registered param's path or a leading part of it, written at the root
+ * (`http`, `operationsApi_network`, `node_hostname`), which boot reads through the param. Other root entries
+ * (components, plugin settings, `models`, `studio`) have no registered params, so a flattened copy cannot carry them.
+ */
+export function isHarperConfigRoot(name: string): boolean {
+	configSectionNames ??= new Set(
+		Object.values(CONFIG_PARAM_MAP).flatMap((param: string) => {
+			const segments = param.toLowerCase().split('_');
+			return segments.map((_segment, index) => segments.slice(0, index + 1).join('_'));
+		})
+	);
+	return configSectionNames.has(name.toLowerCase()) || lookupConfigParam(name) !== undefined;
+}
+
 const COMPONENT_PARAM_SUFFIXES = ['_package', '_port'];
 
 function suffixEscapedComponentName(arg: string): string | undefined {
@@ -986,6 +1011,34 @@ function suffixEscapedComponentName(arg: string): string | undefined {
 function isSuffixEscapedParam(arg: string): boolean {
 	const component = suffixEscapedComponentName(arg);
 	return component !== undefined && !isReservedComponentName(component);
+}
+
+/**
+ * A component name may itself contain `_`, so the whole prefix is the name. The one exception is a component's own
+ * nested port (`my-app_network_port`): it nests under the longest strict prefix that is a user component, meaning a
+ * root entry with a `package` (built-in sections and plugins have none) or one whose `_package` or `_port` is
+ * written alongside.
+ */
+function configParamPath(configParam: string, configDoc: YAML.Document, args: object = {}): string[] {
+	const name = lookupConfigParam(configParam) === undefined ? suffixEscapedComponentName(configParam) : undefined;
+	if (name === undefined) return configParam.split('_');
+	const leaf = configParam.slice(name.length + 1);
+	if (leaf === 'port' && !configDoc.has(name) && !Object.hasOwn(args, `${name}_package`)) {
+		const segments = name.split('_');
+		for (let length = segments.length - 1; length > 0; length--) {
+			const component = segments.slice(0, length).join('_');
+			if (
+				!isReservedComponentName(component) &&
+				!isHarperConfigRoot(component) &&
+				(configDoc.hasIn([component, 'package']) ||
+					Object.hasOwn(args, `${component}_package`) ||
+					Object.hasOwn(args, `${component}_port`))
+			) {
+				return [component, ...segments.slice(length), leaf];
+			}
+		}
+	}
+	return [name, leaf];
 }
 
 function findReservedComponentParams(args: object): string[] {
@@ -1089,7 +1142,7 @@ export function updateConfigValue(
 			}
 		}
 
-		const splitParam = configParam.split('_');
+		const splitParam = configParamPath(configParam, configDoc);
 		const newValue = castConfigValue(configParam, value);
 		configDoc.setIn([...splitParam], newValue);
 	} else {
@@ -1132,7 +1185,7 @@ export function updateConfigValue(
 			}
 
 			if (configParam !== undefined) {
-				let splitParam = configParam.split('_');
+				let splitParam = configParamPath(configParam, configDoc, parsedArgs);
 				const legacyParam = hdbTerms.LEGACY_CONFIG_PARAMS[arg.toUpperCase()];
 				if (legacyParam && legacyParam.startsWith('customFunctions') && configDoc.hasIn(legacyParam.split('_'))) {
 					configParam = legacyParam;
