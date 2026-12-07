@@ -42,6 +42,9 @@ function fakeWebSocket() {
 		close: (code, reason) => closes.push({ code, reason }),
 		send: () => {},
 		on: () => {},
+		removeListener: () => {},
+		// closed at once, as a uWS socket is: the handler has no peer to wait on
+		readyState: 3,
 	};
 }
 

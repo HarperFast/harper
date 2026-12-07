@@ -81,6 +81,24 @@ export class Example extends Resource {
 }
 ```
 
+## Closed Connections
+
+Harper closes a WebSocket connection it will not serve, with a close code that says why:
+
+| Code   | Meaning                                                         |
+| ------ | --------------------------------------------------------------- |
+| `1007` | A message could not be decoded as the connection's content type |
+| `1009` | Too much data was sent before the connection was accepted       |
+| `1011` | No resource handles the path, or the resource failed            |
+| `3000` | The credentials were rejected                                   |
+| `3003` | The user is not allowed to connect to the resource              |
+
+A client may send messages as soon as the connection opens, before Harper has authenticated it. Harper holds those messages and delivers them in order once the connection is accepted. <VersionBadge type="changed" version="v5.5.0" /> It holds at most 4 MiB or 1,024 messages for a connection that is not yet accepted, and closes one that sends more with code `1009`. A client that sends large messages on open should wait for the first message from the server, or keep the first messages small.
+
+After Harper closes a connection, it reads no more messages from it. A client that does not answer the close frame within two seconds, or keeps sending, is disconnected.
+
+MQTT over WebSockets follows the same limit and the same disconnect.
+
 ## MQTT over WebSockets
 
 Harper also supports MQTT over WebSockets. The sub-protocol must be set to `mqtt` as required by the MQTT specification:

@@ -37,6 +37,13 @@ import {
 	settleDeferredCredentialRejection,
 } from '../security/deferredAuthentication.ts';
 import { toCloseReason } from './serverHelpers/webSocketCloseReason.ts';
+import {
+	PRE_VERDICT_LIMIT_REASON,
+	WEBSOCKET_INVALID_PAYLOAD,
+	WEBSOCKET_MESSAGE_TOO_BIG,
+	preVerdictBudget,
+	refuseWebSocket,
+} from './serverHelpers/webSocketAdmission.ts';
 import { completeMultipartBody, cancelMultipartBody } from './serverHelpers/multipartForm.ts';
 import { resumeTableEventStream } from './serverHelpers/eventStreamResume.ts';
 
@@ -948,16 +955,41 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				harperLogger.warn(errorForLog(error));
 			});
 			let deserializer;
-			(ws as any).on('message', function message(body) {
-				if (!deserializer)
-					deserializer = getDeserializer(
-						request.requestedContentType ?? request.headers.asObject['content-type'],
-						false
-					);
-				const data = deserializer(body);
+			// frames that arrive before the verdict are held undecoded, so a peer the server goes on to
+			// refuse costs their bytes and never reaches a deserializer
+			let heldFrames: Buffer[] | undefined = [];
+			const withinPreVerdictBudget = preVerdictBudget();
+			let refused = false;
+			const refuse = (code?: number, reason?: string) => {
+				refused = true;
+				heldFrames = undefined;
+				refuseWebSocket(ws, onMessage, code, reason);
+			};
+			// returns false when the frame could not be decoded, having closed the connection for it
+			const deliver = (body) => {
+				let data;
+				try {
+					if (!deserializer)
+						deserializer = getDeserializer(
+							request.requestedContentType ?? request.headers.asObject['content-type'],
+							false
+						);
+					data = deserializer(body);
+				} catch (error) {
+					harperLogger.info('Closing WebSocket connection, a message could not be decoded', errorForLog(error));
+					refuse(WEBSOCKET_INVALID_PAYLOAD, toCloseReason(`Invalid message: ${error.message}`));
+					return false;
+				}
 				recordAction(body.length, 'bytes-received', request.handlerPath, 'message', 'ws');
 				incomingMessages.push(data);
-			});
+				return true;
+			};
+			const onMessage = (body) => {
+				if (!heldFrames) deliver(body);
+				else if (withinPreVerdictBudget(body.length)) heldFrames.push(body);
+				else refuse(WEBSOCKET_MESSAGE_TOO_BIG, PRE_VERDICT_LIMIT_REASON);
+			};
+			(ws as any).on('message', onMessage);
 			let iterator;
 			const socket = (ws as any)._socket;
 			let closed = false;
@@ -979,7 +1011,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 			});
 			try {
 				await chainCompletion;
-				if (closed) return;
+				if (closed || refused) return;
 				// before the route lookup: the same credential is a 401 over HTTP, so a rejected client
 				// must not learn from the close code whether the resource exists
 				assertNoDeferredCredentialRejection(request);
@@ -988,7 +1020,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				recordActionBinary(Boolean(entry), 'connection', 'ws', 'connect');
 				if (!entry) {
 					// TODO: Ideally we would like to have a 404 response before upgrading to WebSocket protocol, probably
-					return ws.close(1011, toCloseReason(`No resource was found to handle ${request.pathname}`));
+					return refuse(1011, toCloseReason(`No resource was found to handle ${request.pathname}`));
 				} else {
 					request.handlerPath = entry.path;
 					recordAction(
@@ -1006,6 +1038,9 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					if (entry.params) Object.assign(resourceRequest, entry.params); // bind parameterised path segments
 					resourceRequest.checkPermission = request.user?.role?.permission ?? {};
 					const resource = entry.Resource;
+					const admittedFrames = heldFrames;
+					heldFrames = undefined;
+					for (const body of admittedFrames) if (!deliver(body)) return;
 					const responseStream = await transaction(request, () => {
 						return resource.connect(resourceRequest, incomingMessages, request);
 					});
@@ -1034,11 +1069,12 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					if (error.statusCode === 500) harperLogger.warn(errorForLog(error));
 					else harperLogger.info(errorForLog(error));
 				} else harperLogger.error(errorForLog(error));
-				ws.close(
-					HTTP_TO_WEBSOCKET_CLOSE_CODES[error.statusCode] || // try to return a helpful code
-						1011, // otherwise generic internal error
-					toCloseReason(errorToString(error))
-				);
+				if (!refused)
+					refuse(
+						HTTP_TO_WEBSOCKET_CLOSE_CODES[error.statusCode] || // try to return a helpful code
+							1011, // otherwise generic internal error
+						toCloseReason(errorToString(error))
+					);
 			}
 			ws.close();
 		},

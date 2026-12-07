@@ -30,6 +30,12 @@ import { registerShutdownDrain } from '../components/shutdownDrain.ts';
 import { STOP_ACCEPTING, type SocketServer } from './Server.ts';
 import { onStartup } from '../utility/lifecycle.ts';
 import { toCloseReason } from './serverHelpers/webSocketCloseReason.ts';
+import {
+	PRE_VERDICT_LIMIT_REASON,
+	WEBSOCKET_MESSAGE_TOO_BIG,
+	preVerdictBudget,
+	refuseWebSocket,
+} from './serverHelpers/webSocketAdmission.ts';
 import { isLocalPeerAddress } from './serverHelpers/peerAddress.ts';
 import { isBun } from './serverHelpers/Request.ts';
 import { DatabaseGenerationChangedError, ResumeHistoryUnavailableError } from '../utility/errors/hdbError.ts';
@@ -153,13 +159,6 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					assertNoDeferredCredentialRejection(request);
 					return request?.user;
 				});
-				authenticated.catch((error) => {
-					mqttLog.info?.('Closing MQTT WebSocket connection, authentication was rejected', error);
-					// read the records rather than the error: both hold a client-safe message, while an
-					// arbitrary chain rejection landing here would not
-					const rejection = getDeferredCredentialRejection(request) ?? getAuthenticationRejectedInPlace(request);
-					ws.close(WEBSOCKET_UNAUTHORIZED_CLOSE_CODE, toCloseReason(rejection?.message ?? 'Unauthorized'));
-				});
 				const sendFrame = (message) => {
 					ws.send(message);
 				};
@@ -167,9 +166,38 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				const rawSocket = ws._socket;
 				const send = !isBun && typeof rawSocket?.cork === 'function' ? holdingWriter(rawSocket, sendFrame) : sendFrame;
 				const { onMessage, onClose } = onSocket(ws, send, request, authenticated, mqttSettings);
-				ws.on('message', onMessage);
+				// onSocket parses each frame as it arrives and holds the packets for the verdict, so what a
+				// peer may send before it is bounded here
+				const withinPreVerdictBudget = preVerdictBudget();
+				let verdictPending = true;
+				let overBudget = false;
+				const onFrame = (data) => {
+					if (!verdictPending || withinPreVerdictBudget(data.length)) return onMessage(data);
+					overBudget = true;
+					mqttLog.info?.('Closing MQTT WebSocket connection,', PRE_VERDICT_LIMIT_REASON);
+					refuseWebSocket(ws, onFrame, WEBSOCKET_MESSAGE_TOO_BIG, PRE_VERDICT_LIMIT_REASON);
+				};
+				ws.on('message', onFrame);
 				ws.on('close', onClose);
 				ws.on('error', logWebSocketError);
+				authenticated.then(
+					() => {
+						verdictPending = false;
+					},
+					(error) => {
+						if (overBudget) return;
+						mqttLog.info?.('Closing MQTT WebSocket connection, authentication was rejected', error);
+						// read the records rather than the error: both hold a client-safe message, while an
+						// arbitrary chain rejection landing here would not
+						const rejection = getDeferredCredentialRejection(request) ?? getAuthenticationRejectedInPlace(request);
+						refuseWebSocket(
+							ws,
+							onFrame,
+							WEBSOCKET_UNAUTHORIZED_CLOSE_CODE,
+							toCloseReason(rejection?.message ?? 'Unauthorized')
+						);
+					}
+				);
 			},
 			{ ...webSocket, after: 'authentication' }
 		); // if there is no port, we are piggy-backing off of default app http server

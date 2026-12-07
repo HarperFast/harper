@@ -71,7 +71,6 @@ describe('mqtt.ts WebSocket listener settles authentication before the session s
 		deferCredentialRejection,
 		markAuthenticationRejectedInPlace,
 	} = require('#src/security/deferredAuthentication');
-	const { generate } = require('mqtt-packet');
 
 	function webSocketListener() {
 		let listener;
@@ -97,6 +96,11 @@ describe('mqtt.ts WebSocket listener settles authentication before the session s
 			on: (event, handler) => {
 				handlers[event] = handler;
 			},
+			removeListener: (event, handler) => {
+				if (handlers[event] === handler) delete handlers[event];
+			},
+			// closed at once, as a uWS socket is: the listener has no peer to wait on
+			readyState: 3,
 		};
 	}
 
@@ -159,12 +163,7 @@ describe('mqtt.ts WebSocket listener settles authentication before the session s
 		await chainCompletion;
 		await settle();
 
-		ws.handlers.message(
-			generate({ cmd: 'connect', protocolId: 'MQTT', protocolVersion: 4, clientId: 'woo-client', clean: true })
-		);
-		await settle();
-		await settle();
-
+		assert.strictEqual(ws.handlers.message, undefined, 'a refused connection no longer has a message listener');
 		assert.deepStrictEqual(ws.sends, [], 'no CONNACK may be sent for a rejected credential');
 		assert.ok(ws.closes.length > 0, 'the connection must be closed rather than served anonymously');
 	});
