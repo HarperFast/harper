@@ -1754,6 +1754,7 @@ interface TableResourceClass {
 	 * @param includeExpired when true, a row past its TTL but not yet swept is treated as a live
 	 * match rather than gone (used by the SQL engine's UPDATE/DELETE row-finder).
 	 * @param sort post-ordering owned by this selection
+	 * @param fillsUncachedKeys false when the read must not fetch a key the cache lacks (a write's row-finder or a join)
 	 */
 	transformEntryForSelect(
 		select: any,
@@ -1764,7 +1765,8 @@ interface TableResourceClass {
 		canSkip?: any,
 		rowFilter?: any,
 		includeExpired?: any,
-		sort?: any
+		sort?: any,
+		fillsUncachedKeys?: boolean
 	): (entry: Entry) => any;
 	/**
 	 * Subscribe on one thread unless this is a per-thread subscription
@@ -8948,7 +8950,7 @@ export function makeTable(options): TableResourceClass {
 					(scanTarget as any).checkPermission = false;
 				}
 				(scanTarget as any).select = ['$id']; // just get the primary key of each record so we can delete them
-				(scanTarget as any).fillsUncachedKeys = false; // a key the cache lacks is not fetched just to be deleted
+				(scanTarget as any).fillsUncachedKeys = false;
 				let inFlight: Set<Promise<void>> | undefined;
 				let freeSlot: (() => void) | undefined;
 				let failure: { error: unknown } | undefined;
@@ -9605,7 +9607,8 @@ export function makeTable(options): TableResourceClass {
 					true,
 					boundRowFilter,
 					includeExpired,
-					postOrdering
+					postOrdering,
+					(target as any).fillsUncachedKeys !== false
 				);
 				let results = TableResource.transformToOrderedSelect(
 					entries,
@@ -10301,8 +10304,7 @@ export function makeTable(options): TableResourceClass {
 				}
 				const clauseCount = clauses.length;
 				const prepareForSort = sortReadsRecord(clauses) ? (transformToRecord as any).prepareForSort : undefined;
-				// set only on a caching read, the only one that yields stand-ins
-				const prepareUncached = (transformToRecord as any).prepareForSort;
+				const prepareUncached = hasSourceGet ? (transformToRecord as any).prepareForSort : undefined;
 				// if we are doing post-ordering, we need to get records first, then sort them
 				results.iterate = function (options: { async: boolean }) {
 					let ordered: any[];
@@ -10333,7 +10335,7 @@ export function makeTable(options): TableResourceClass {
 						const prepare =
 							prepareUncached && entry[UNCACHED_KEY]
 								? prepareUncached
-								: entry.metadataFlags & (INVALIDATED | EVICTED) && prepareForSort;
+								: prepareForSort && entry.metadataFlags & (INVALIDATED | EVICTED) && prepareForSort;
 						if (prepare) {
 							const prepared = prepare(entry);
 							// the read can close during the reload, or synchronously from a stale-while-revalidate hook
@@ -10599,7 +10601,8 @@ export function makeTable(options): TableResourceClass {
 			canSkip?,
 			rowFilter?,
 			includeExpired?,
-			sort?
+			sort?,
+			fillsUncachedKeys = true
 		) {
 			let checkLoaded;
 			if (
@@ -10637,9 +10640,8 @@ export function makeTable(options): TableResourceClass {
 					);
 				}
 			}
-			// forward edges whose targets this read loads when the related caching table lacks them
 			let fillsTargets: Set<string>;
-			if (ensure_loaded && !context?.onlyIfCached)
+			if (ensure_loaded && fillsUncachedKeys && !context?.onlyIfCached)
 				for (const attribute of Array.isArray(select) ? select : select != null ? [select] : []) {
 					const name = attribute?.name ?? attribute;
 					const resolver = propertyResolvers?.[name];
@@ -10665,8 +10667,10 @@ export function makeTable(options): TableResourceClass {
 			const loadUncached = (standIn: Entry): MaybePromise<Entry | typeof SKIP | undefined> => {
 				if (!ensure_loaded || context?.onlyIfCached || !hasSourceGet) return canSkip ? SKIP : undefined;
 				const localEntry = standIn[UNCACHED_KEY];
-				// what the row reads next (its relationships) needs the snapshot the origin wait may have outlived
+				// the fill, and what the row reads after the origin wait (its relationships), need a live snapshot
 				const checkActive = getReadTransactionGuard(readTxn);
+				checkActive?.();
+				if (readTxn?.isDone) return canSkip ? SKIP : undefined;
 				return when(
 					ensureLoadedFromSource(
 						source,
@@ -10675,7 +10679,7 @@ export function makeTable(options): TableResourceClass {
 						context
 					) as MaybePromise<Entry>,
 					(loaded) => {
-						if (selectionStopped) return SKIP;
+						if (selectionStopped || readTxn?.isDone) return SKIP;
 						checkActive?.();
 						return loaded?.value != null ? loaded : canSkip ? SKIP : undefined;
 					},
@@ -10803,6 +10807,7 @@ export function makeTable(options): TableResourceClass {
 									return;
 								}
 								if (value && typeof value === 'object') {
+									if (selectionStopped) return;
 									const targetTable = resolver.definition?.tableClass || TableResource;
 									if (!transformCache) transformCache = new Map();
 									// Use the target table's own read transaction; each table's readTxn is

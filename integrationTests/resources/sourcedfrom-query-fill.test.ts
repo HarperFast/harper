@@ -1,6 +1,3 @@
-/**
- * https://github.com/HarperFast/harper/issues/1293
- */
 import { suite, test, before, after } from 'node:test';
 import assert from 'node:assert';
 import { resolve } from 'node:path';

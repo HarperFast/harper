@@ -131,7 +131,7 @@ Closing the owning handle releases the fill's lock (`releaseRecordLock` ignores 
 
 ## Query stand-ins never reach a filter
 
-An `UNCACHED_KEY` stand-in loads via `ensureLoadedFromSource` with its tombstone, as `get()`; writes and SQL joins set `fillsUncachedKeys: false`.
+An `UNCACHED_KEY` stand-in loads via `ensureLoadedFromSource` with its tombstone, as `get()`; writes and join probes set `fillsUncachedKeys: false`.
 
 ## Blob orphan cleanup: pre-saved files outlive cancelled commits
 
