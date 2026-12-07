@@ -20,6 +20,19 @@ const REPAIR_RETRY_MAX_MS = 1000;
 // Do not stop the sweep when this budget is spent: a later record may still be repairable.
 const REPAIR_PACING_BUDGET_MS = 60_000;
 const REPAIR_UNPACED_WARN_EVERY = 100;
+// A peer that keeps its socket alive but never answers would hold the pass forever; the answer itself is
+// small (its blob bytes follow separately, bounded by the receive stream's idle watchdog).
+const REPAIR_FETCH_TIMEOUT_MS = 60_000;
+
+/** Rejects with `message` if `promise` has not settled within `ms`. */
+export function settleWithin<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+	let timer: ReturnType<typeof setTimeout>;
+	const timeout = new Promise<never>((_, reject) => {
+		timer = setTimeout(() => reject(new Error(message)), ms);
+		timer.unref?.();
+	});
+	return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
 
 export function createRepairPacing(deps: { now?: () => number; random?: () => number } = {}) {
 	let backoff: Backoff | undefined;
@@ -115,14 +128,18 @@ export async function repairBlobs(
 			try {
 				if (deps.shouldStop?.()) break;
 				if (peersWithoutOrigin.has(connection)) continue;
-				const entry = await connection.getRecord({
-					table,
-					id: recordId,
-					blobRepairOnly: true,
-					repairTargets,
-					repairVersion: stored.version,
-					repairOrigin,
-				});
+				const entry: any = await settleWithin(
+					connection.getRecord({
+						table,
+						id: recordId,
+						blobRepairOnly: true,
+						repairTargets,
+						repairVersion: stored.version,
+						repairOrigin,
+					}),
+					REPAIR_FETCH_TIMEOUT_MS,
+					`peer ${connection.nodeName ?? connection.url} did not answer within ${REPAIR_FETCH_TIMEOUT_MS} ms`
+				);
 				if (!entry?.value) continue; // peer doesn't have the record
 				if (!('originNode' in entry)) {
 					peersWithoutOrigin.add(connection);
