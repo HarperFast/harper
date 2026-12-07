@@ -99,8 +99,10 @@ describe('mqtt.ts WebSocket listener settles authentication before the session s
 			removeListener: (event, handler) => {
 				if (handlers[event] === handler) delete handlers[event];
 			},
-			// closed at once, as a uWS socket is: the listener has no peer to wait on
-			readyState: 3,
+			// closed as soon as close() is called, as a uWS socket is
+			get readyState() {
+				return closes.length ? 3 : 1;
+			},
 		};
 	}
 

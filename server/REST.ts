@@ -42,6 +42,7 @@ import {
 	UNDECODABLE_MESSAGE_REASON,
 	WEBSOCKET_INVALID_PAYLOAD,
 	WEBSOCKET_MESSAGE_TOO_BIG,
+	WEBSOCKET_OPEN,
 	preVerdictBudget,
 	closeAndStopReading,
 } from './serverHelpers/webSocketAdmission.ts';
@@ -956,7 +957,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				harperLogger.warn(errorForLog(error));
 			});
 			let deserializer;
-			// undecoded until the verdict: a peer the server goes on to refuse reaches no deserializer
+			// undecoded until the verdict: a peer whose upgrade is refused reaches no deserializer
 			let heldFrames: Buffer[] | undefined = [];
 			const withinPreVerdictBudget = preVerdictBudget();
 			let refused = false;
@@ -974,9 +975,9 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 						);
 					data = deserializer(body);
 				} catch (error) {
+					refuse(WEBSOCKET_INVALID_PAYLOAD, UNDECODABLE_MESSAGE_REASON);
 					// the name only: a parser's message quotes the payload
 					harperLogger.info('Closing WebSocket connection, a message could not be decoded:', error?.name);
-					refuse(WEBSOCKET_INVALID_PAYLOAD, UNDECODABLE_MESSAGE_REASON);
 					return false;
 				}
 				recordAction(body.length, 'bytes-received', request.handlerPath, 'message', 'ws');
@@ -1013,7 +1014,8 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 			});
 			try {
 				await chainCompletion;
-				if (closed || refused) return;
+				// a shutdown can start the close before the verdict
+				if (closed || refused || (ws as any).readyState > WEBSOCKET_OPEN) return;
 				// before the route lookup: the same credential is a 401 over HTTP, so a rejected client
 				// must not learn from the close code whether the resource exists
 				assertNoDeferredCredentialRejection(request);

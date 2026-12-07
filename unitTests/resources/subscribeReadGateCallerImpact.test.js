@@ -352,8 +352,10 @@ describe('Subscribe read gate: caller impact', () => {
 				removeListener: (event, handler) => {
 					if (handlers[event] === handler) delete handlers[event];
 				},
-				// closed at once, as a uWS socket is
-				readyState: 3,
+				// closed as soon as close() is called, as a uWS socket is
+				get readyState() {
+					return closes.length ? 3 : 1;
+				},
 				// REST's WebSocket close path detaches its drain listener from the underlying net.Socket
 				_socket: new EventEmitter(),
 			};

@@ -196,7 +196,14 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 			sent += frame.length;
 			// a socket the server neither reads nor closes rejects here, and the loop ends on its deadline
 			if (!flushed) {
-				await Promise.race([new Promise((resolve) => socket.once('drain', resolve)), socket.ended]).catch(() => {});
+				const drained = new Promise((resolve) => socket.once('drain', resolve));
+				if (
+					await Promise.race([drained, socket.ended]).then(
+						() => false,
+						() => true
+					)
+				)
+					break;
 			} else await new Promise((resolve) => setImmediate(resolve));
 		}
 		return { sent, elapsed: Date.now() - started };
@@ -476,9 +483,14 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 			await waitFor(() => serverSockets[0].ws.readyState === WebSocket.CLOSING);
 
 			admit();
-			await new Promise((resolve) => setTimeout(resolve, 50));
+			// a second connection, admitted after the first's verdict, shows a CONNECT would have been counted by now
+			accept = (ws, request) => listener(ws, request, Promise.resolve(), () => {});
+			const admittedClient = await connectClient('/', 'mqtt');
+			admittedClient.removeAllListeners('message');
+			admittedClient.send(connectPacket('frame-admission-control'));
+			await waitFor(() => connected > 0);
 
-			assert.strictEqual(connected, 0, 'the held CONNECT made no session');
+			assert.strictEqual(connected, 1, 'the held CONNECT made no session');
 		});
 
 		it('holds many small packets sent before the verdict, and answers them once admitted', async () => {

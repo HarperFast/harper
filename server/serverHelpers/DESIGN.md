@@ -134,8 +134,9 @@ A peer that ignored the close therefore filled REST's incoming queue and ended t
   the message listener and terminates a peer that outlasts `REFUSED_CLOSE_GRACE_MS` or sends more
   than `REFUSED_MAX_DISCARDED_BYTES`. A bare `ws.close()` there reopens the hole. REST also rechecks
   `refused` wherever it rechecks `closed`: the socket is CLOSING, not closed, until the peer answers.
-  Closes an MQTT session makes (`closeSocket`) stay bare: its parser ends a connection that sends a
-  packet with no session.
+  Closes an MQTT session makes (`closeSocket`: a refused CONNECT, a takeover, a DISCONNECT) and the
+  shutdown close in `server/http.ts` stay bare, so a peer that ignores those is read until `ws`'s
+  own close timeout.
 - A REST frame that fails to decode closes its connection with 1007 and a fixed reason; a throw from
   a `message` listener is an uncaught exception in the worker. MQTT parse failures terminate
   (`parseFailed`).

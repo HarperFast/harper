@@ -895,11 +895,13 @@ try {
 		it('reads nothing more from a connection closed with closeAndStopReading, and ends it', async function () {
 			const refusingPort = await getFreeTcpPort();
 			let framesAfterClose = 0;
+			let handled = 0;
 			const refusingServer = await createUwsServer({
 				host: '127.0.0.1',
 				port: refusingPort,
 				handler: async () => ({ status: 200, body: 'http' }),
 				wsHandler: (ws) => {
+					handled++;
 					const onMessage = () => {};
 					ws.on('message', onMessage);
 					closeAndStopReading(ws, 1008, 'refused', onMessage);
@@ -910,8 +912,9 @@ try {
 			const peer = net.connect(refusingPort, '127.0.0.1');
 			try {
 				peer.on('error', () => {});
-				// flowing, or the socket never sees the server's FIN
-				peer.resume();
+				let response = '';
+				// reading, or the socket never sees the server's FIN
+				peer.on('data', (data) => (response += data.toString('latin1')));
 				const ended = new Promise((resolve) => peer.once('close', () => resolve('closed')));
 				peer.write(
 					'GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
@@ -926,6 +929,8 @@ try {
 				]);
 				clearInterval(flood);
 				assert.strictEqual(outcome, 'closed', 'uWS ends a connection the server closed, without waiting on the peer');
+				assert.match(response, /^HTTP\/1\.1 101 /, 'the upgrade was accepted');
+				assert.strictEqual(handled, 1);
 				assert.strictEqual(framesAfterClose, 0);
 			} finally {
 				peer.destroy();

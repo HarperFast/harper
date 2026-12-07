@@ -33,6 +33,7 @@ import { toCloseReason } from './serverHelpers/webSocketCloseReason.ts';
 import {
 	PRE_VERDICT_LIMIT_REASON,
 	WEBSOCKET_MESSAGE_TOO_BIG,
+	WEBSOCKET_OPEN,
 	preVerdictBudget,
 	closeAndStopReading,
 } from './serverHelpers/webSocketAdmission.ts';
@@ -187,7 +188,8 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				authenticated.then(
 					() => {
 						const admittedFrames = heldFrames;
-						if (!admittedFrames) return;
+						// a shutdown can start the close before the verdict; the bounded listener stays
+						if (!admittedFrames || ws.readyState > WEBSOCKET_OPEN) return;
 						heldFrames = undefined;
 						ws.removeListener('message', holdFrame);
 						ws.on('message', onMessage);
@@ -313,7 +315,6 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 }
 const SERVER_SHUTTING_DOWN = 0x8b; // MQTT v5 DISCONNECT reason code
 const WEBSOCKET_GOING_AWAY = 1001;
-const WEBSOCKET_OPEN = 1;
 const REASON_STRING_LIMIT = 256; // bytes
 /** Fixed header, message id and reason code, plus the property identifier and its length prefix. */
 const ACK_PACKET_OVERHEAD = 16;
