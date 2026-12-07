@@ -11563,7 +11563,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 								// A commit landed after the stop while reconnects were in their floor: still owed once it ends.
 								let sendLogRecoveryPending = false;
 								let sendLogRecoveryTimer: ReturnType<typeof setTimeout> | undefined;
-								let reportedMidLogBreakRange: unknown;
+								const reportedMidLogBreakRanges = new WeakSet<object>();
 								// Copy bounds at the start check, for an aggregate range only: a later rise reconnects the peer.
 								let sessionCopyBounds: RelayCopyBounds | undefined;
 								let sessionCopyEpoch: number | undefined;
@@ -11580,8 +11580,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									getThisNodeName()
 								);
 								const singleBoundLog = boundScope && 'log' in boundScope ? boundScope.log : undefined;
-								const replayedRelayedLogs = () =>
-									(purgeBoundLogNames(auditStore, undefined, excludedNodes) ?? []).filter(isRelayedLog);
 								// an origin held only through a base copy has a bound but no log, so the logs alone never name it
 								const unloggedOrigins = (logs: string[]) => {
 									const present = new Set(logs);
@@ -11700,7 +11698,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 															error
 														)
 												));
-											const mergedStart = currentSequenceId;
 											if (currentSequenceId > 0) {
 												const oldestLogName = subscribedNodeName === getThisNodeName() ? 'local' : subscribedNodeName;
 												// Mirror the replay scope below (single log, or all non-excluded logs) and take the
@@ -11856,26 +11853,37 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 													currentSequenceId = 0;
 												}
 											}
+											if (ownLogAnchor !== undefined && currentSequenceId > 0 && !refusesCopies) {
+												const failure = rangeBoundaryFailure(auditStore, ownLogPastAnchorRange(ownLogAnchor));
+												if (failure) {
+													const purgedThrough = getLogPurgeBounds(auditStore, 'local')?.get('local');
+													const trackedFrom = getLogPurgeTrackedFrom(auditStore);
+													// past an anchor that may be purged the entries the peer lacks may be gone too, and only a copy restores them
+													if (!(purgedThrough < ownLogAnchor && trackedFrom <= ownLogAnchor)) {
+														logger.warn?.(
+															`Peer ${remoteNodeName} holds no floor for this node on ${databaseName} and resumes this node's log past an entry (${ownLogAnchor}) that may be purged; forcing a bounded base-copy resync.`
+														);
+														currentSequenceId = 0;
+													} else {
+														logger.warn?.(
+															connectionId,
+															`${remoteNodeName} holds no floor for this node on ${databaseName}, and this node's log cannot resume past the entry it names (${ownLogAnchor}); resending the log from its oldest retained entry`,
+															failure instanceof Error ? failure : undefined
+														);
+														ownLogFromStart = true;
+													}
+												}
+											}
 											if (currentSequenceId === 0 && excludesThisNode()) {
 												refuseCopylessSession('it asked for a base copy');
 												return;
 											}
-											const ownStart = ownSubscription?.startTime;
-											// a log sent under another id replays from the merged start, as the purge check compares it
-											const relabeled = originFloors?.size ? namesSentUnderAnotherId(auditStore) : undefined;
-											const unlogged = unloggedOrigins(replayedRelayedLogs());
-											const relayedBelowOwnStart =
-												Boolean(excludedNodes) &&
-												ownStart > 0 &&
-												withCopiedOrigins(replayedRelayedLogs(), sessionCopyBounds).some((name) => {
-													const floor = relabeled?.has(name) ? undefined : originFloors?.get(name);
-													return relayedHeldFrom(floor, unlogged.has(name), mergedStart) < ownStart;
-												});
-											// The copy filters every row at or below the follower's start on this node, which holds only for a
-											// position taken from this copy (another subscription's start of 0 can have made it a copy already),
-											// and only for origins the follower holds that far: one it relays from a lower cursor, carried from
-											// another supplier, would lose the rows between.
-											if (currentSequenceId === 0 && (otherGeneration || relayedBelowOwnStart)) {
+											// The copy filters this node's rows at or below the start, which holds only for a position taken
+											// from this copy. A start the receiver asked for is a key maximum or a floor, and a row keyed below
+											// it can have been appended after the receiver's last apply, so on a copy this pass forced (another
+											// generation, a purged anchor, retention, or another subscription's start of 0) only an
+											// `add_node` start_time cutoff still filters them (harper-pro#1454).
+											if (currentSequenceId === 0) {
 												const ownId = getThisNodeId(auditStore);
 												const own = subscribedNodeIds[ownId];
 												if (typeof own === 'object' && own.startTime > 0)
@@ -12096,18 +12104,22 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 														sessionCopyBounds?.settled ?? new Map(),
 														(name) => isRelayedLog(name) && !excludedNodes?.includes(name)
 													);
+												// The copy holds every entry of this node's own log through an anchor that names one, so a
+												// follower with no floor yet resumes this log past it (harper-pro#1454).
+												const copyAnchors =
+													anchoredInLogOrder && boundaryLogName === logName && anchorKey !== 0
+														? new Map([...(relayedCursors ?? []), [getThisNodeName(), copyStartTime]])
+														: relayedCursors;
 												// Tell the follower a bulk copy is starting, its anchor, and the copy-cursor version, so it tracks
 												// a resume cursor a later leader can validate before trusting the skip or the anchor.
 												ws.send(
 													encode(
-														relayedCursors?.size &&
-															peerCapabilitiesLearned &&
-															peerSupportsOriginCursors(peerCapabilities)
+														copyAnchors?.size && peerCapabilitiesLearned && peerSupportsOriginCursors(peerCapabilities)
 															? [
 																	COPY_START,
 																	copyStartTime,
 																	COPY_ORDER_VERSION,
-																	Object.fromEntries(relayedCursors),
+																	Object.fromEntries(copyAnchors),
 																	sendingProjection ? { shardingProjection: true } : undefined,
 																]
 															: [
@@ -12602,6 +12614,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 														end: ownOriginRange.endTime,
 														exclusiveStart: true,
 														snapshot: false,
+														trackCorruptTransactions: true,
 													})
 												: [];
 											for (const auditRecord of recoveryRange) {
@@ -12620,6 +12633,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 												await sendAuditRecord(auditRecord, auditRecord.txnLogKey);
 											}
 											if (closed || wsClosed) return;
+											if (currentTransaction.txnLogKey) dropTransactionCutByCorruptFrame(recoveryRange);
 											if (frame.position - frame.encodingStart > 8)
 												sendAuditRecord({ type: 'end_txn' }, currentSequenceId);
 											settleOwnOriginRange(ownOriginRange, recoveryRange);
@@ -15516,6 +15530,13 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						? { floorGeneration: floorOnlyGeneration }
 						: takeover?.generation !== undefined &&
 							startTime === takeover.start && { floorGeneration: takeover.generation }),
+					// an older sender ignores it and filters its log by `startTime`
+					...(ownLogResumeAfter !== undefined &&
+						startTime > 1 &&
+						!copyResume &&
+						!shardingProjection && { resumeAfter: ownLogResumeAfter }),
+					// carried on its own, so a copy the sender forces still honors it
+					...(startCutoff !== undefined && { startCutoff }),
 				};
 			});
 		if (copyRefusedFor !== undefined) {
