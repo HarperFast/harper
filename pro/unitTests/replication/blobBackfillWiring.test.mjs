@@ -56,6 +56,18 @@ describe('createFrameGapGate: a gap is announced only once its record has commit
 		assert.deepStrictEqual(announced, ['two-a', 'two-b', 'one']);
 	});
 
+	it('drops a late gap from a failed frame it has since forgotten, instead of announcing it', () => {
+		const announced = [];
+		const gate = createFrameGapGate((g) => announced.push(g.id), 2);
+		gate.failed(1);
+		gate.failed(2);
+		gate.failed(3);
+		gate.committed(4);
+		assert.strictEqual(gate.gap(1, gap('forgotten-failure')), 'dropped');
+		assert.strictEqual(gate.gap(4, gap('committed')), 'announced');
+		assert.deepStrictEqual(announced, ['committed']);
+	});
+
 	it('bounds the frames it remembers, forgetting the oldest', () => {
 		const announced = [];
 		const gate = createFrameGapGate((g) => announced.push(g.id), 2);

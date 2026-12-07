@@ -255,6 +255,41 @@ describe('createBlobBackfillQueue (harper#2134)', () => {
 		assert.strictEqual(queue.stats().ready, 0);
 	});
 
+	it("waits on another worker's attempt without spending its own, up to a bound", async () => {
+		const clock = fakeClock();
+		const outcomes = ['busy', 'busy', 'busy', 'repaired'];
+		const settled = [];
+		const queue = queueWith(clock, {
+			attempt: async () => outcomes.shift(),
+			maxAttempts: 2,
+			busyDelayMs: 100,
+			busyLimitMs: 1000,
+			onSettled: (req, outcome, n) => settled.push([outcome, n]),
+		});
+		queue.schedule(request(1));
+		await clock.tick(400);
+		assert.deepStrictEqual(settled, [['repaired', 1]], 'three busy turns cost no attempt');
+	});
+
+	it('a key busy past the bound spends its attempts like a retry', async () => {
+		const clock = fakeClock();
+		const settled = [];
+		const queue = queueWith(clock, {
+			attempt: async () => 'busy',
+			maxAttempts: 2,
+			retryDelayMs: 100,
+			busyDelayMs: 100,
+			busyLimitMs: 300,
+			onSettled: (req, outcome, n) => settled.push([outcome, n]),
+		});
+		queue.schedule(request(1));
+		await clock.tick(2000);
+		assert.deepStrictEqual(
+			settled.map(([outcome]) => outcome),
+			['exhausted']
+		);
+	});
+
 	it('clear() cancels pending retries', async () => {
 		const clock = fakeClock();
 		let attempts = 0;

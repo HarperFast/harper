@@ -129,6 +129,17 @@ describe('repairRecordBlobs (harper#2134)', () => {
 		assert.strictEqual(aborted, 1);
 	});
 
+	it('a publish refused because the row stopped referencing the file mid-transfer is superseded, not a donor failure', async () => {
+		const refused = Object.assign(new Error('gone'), { name: 'BlobRepairSupersededError' });
+		const first = donor('B', () => ({ repairSettled: Promise.reject(refused) }));
+		const next = donor('C', () => ({ repairSettled: Promise.resolve() }));
+		const outcome = await repairRecordBlobs(fakeTable({ version: 5 }), 1, [first, next], {
+			deps: fakeDeps({ isComplete: async () => true }),
+		});
+		assert.strictEqual(outcome, 'superseded');
+		assert.strictEqual(next.calls.length, 0);
+	});
+
 	it('stops asking donors once one reports the stored row superseded during the round trip', async () => {
 		const moved = donor('B', 'superseded');
 		const next = donor('C', () => ({ repairSettled: Promise.resolve() }));

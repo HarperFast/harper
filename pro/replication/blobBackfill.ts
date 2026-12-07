@@ -5,7 +5,7 @@ import { toBufferKey } from 'ordered-binary';
 import { createBackoff, type Backoff } from './backoff.ts';
 
 export type BlobBackfillOutcome =
-	'repaired' | 'healthy' | 'superseded' | 'retry' | 'unrepairable' | 'exhausted' | 'error';
+	'repaired' | 'healthy' | 'superseded' | 'retry' | 'busy' | 'unrepairable' | 'exhausted' | 'error';
 
 export interface BlobBackfillRequest {
 	database: string;
@@ -24,6 +24,9 @@ export interface BlobBackfillQueueOptions {
 	maxAttempts?: number;
 	retryDelayMs?: number;
 	cooldownMs?: number;
+	/** How long a key may wait on another worker's attempt without spending its own. */
+	busyLimitMs?: number;
+	busyDelayMs?: number;
 	random?: () => number;
 	now?: () => number;
 	setTimeout?: (callback: () => void, ms: number) => unknown;
@@ -36,6 +39,7 @@ interface BlobBackfillEntry {
 	attempts: number;
 	backoff?: Backoff;
 	timer?: unknown;
+	busySince?: number;
 }
 
 const DEFAULT_MAX_PENDING = 10_000;
@@ -43,6 +47,9 @@ const DEFAULT_CONCURRENCY = 4;
 const DEFAULT_MAX_ATTEMPTS = 5;
 const DEFAULT_RETRY_DELAY_MS = 1000;
 const DEFAULT_COOLDOWN_MS = 30_000;
+// past the longest an attempt can hold the lock: the 60 s fetch deadline and its 5 s abort grace
+const DEFAULT_BUSY_LIMIT_MS = 150_000;
+const DEFAULT_BUSY_DELAY_MS = 2_000;
 const READY_COMPACTION_THRESHOLD = 1024;
 
 /**
@@ -96,7 +103,9 @@ export function createFrameGapGate(announce: (gap: BlobBackfillRequest) => void,
 	let lastCommitted = 0;
 	const parked = new Map<number, BlobBackfillRequest[]>();
 	const failed = new Set<number>();
-	const forgetOldest = (table: Map<number, unknown> | Set<number>) => {
+	// every failed frame at or below this was forgotten; a late gap from that range is dropped, not announced
+	let forgottenFailures = 0;
+	const forgetOldest = (table: Map<number, unknown>) => {
 		if (table.size < maxTracked) return;
 		const oldest = table.keys().next();
 		if (!oldest.done) table.delete(oldest.value);
@@ -114,11 +123,15 @@ export function createFrameGapGate(announce: (gap: BlobBackfillRequest) => void,
 		failed(frame: number, afterCommit = false): void {
 			if (afterCommit) return;
 			if (parked.size > 0) parked.delete(frame);
-			forgetOldest(failed);
+			if (failed.size >= maxTracked) {
+				const oldest = failed.values().next().value as number;
+				failed.delete(oldest);
+				if (oldest > forgottenFailures) forgottenFailures = oldest;
+			}
 			failed.add(frame);
 		},
 		gap(frame: number, gap: BlobBackfillRequest): 'announced' | 'parked' | 'dropped' {
-			if (failed.has(frame)) return 'dropped';
+			if (failed.has(frame) || frame <= forgottenFailures) return 'dropped';
 			if (frame <= lastCommitted) {
 				announce(gap);
 				return 'announced';
@@ -167,6 +180,8 @@ export function createBlobBackfillQueue(options: BlobBackfillQueueOptions) {
 	const maxAttempts = options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
 	const retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
 	const cooldownMs = options.cooldownMs ?? DEFAULT_COOLDOWN_MS;
+	const busyLimitMs = options.busyLimitMs ?? DEFAULT_BUSY_LIMIT_MS;
+	const busyDelayMs = options.busyDelayMs ?? DEFAULT_BUSY_DELAY_MS;
 	const now = options.now ?? Date.now;
 	const schedule = options.setTimeout ?? setTimeout;
 	const cancel = options.clearTimeout ?? clearTimeout;
@@ -251,11 +266,20 @@ export function createBlobBackfillQueue(options: BlobBackfillQueueOptions) {
 		running--;
 		if (started !== generation) {
 			// cleared while running: the entry is gone, and its key may already be admitted again
+		} else if (outcome === 'busy' && now() - (entry.busySince ??= now()) < busyLimitMs) {
+			// another worker is fetching this record: wait for it without spending an attempt
+			entry.attempts--;
+			entry.timer = schedule(() => {
+				entry.timer = undefined;
+				enqueue(entry);
+			}, busyDelayMs);
+			(entry.timer as { unref?: () => void } | undefined)?.unref?.();
 		} else if (entry.request !== request) {
 			entry.attempts = 0;
 			entry.backoff?.reset();
 			enqueue(entry);
-		} else if (outcome === 'retry') {
+		} else if (outcome === 'retry' || outcome === 'busy') {
+			entry.busySince = undefined;
 			entry.backoff ??= createBackoff({
 				initialMs: retryDelayMs,
 				maxMs: retryDelayMs * maxAttempts,

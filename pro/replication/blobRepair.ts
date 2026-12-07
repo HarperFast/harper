@@ -206,6 +206,8 @@ export async function repairRecordBlobs(
 			}
 			transient = true;
 		} catch (error) {
+			// the stored row stopped referencing the file mid-transfer: nothing to repair, from any donor
+			if ((error as Error)?.name === 'BlobRepairSupersededError') return 'superseded';
 			transient = true;
 			logger.debug?.('Blob repair fetch failed for record', recordId, 'in', table.tableName, error);
 		}
@@ -292,13 +294,11 @@ async function backfillAttempt(request: BlobBackfillRequest): Promise<BlobBackfi
 	const donors = getRepairConnectionsForDB(request.database).filter(
 		(connection) => request.sourceNode === undefined || connection.nodeName !== request.sourceNode
 	);
-	// a worker linked only to the source has nothing to ask; the relay reached the workers that do
 	if (!donors.some((connection) => connection.isConnected !== false)) return 'retry';
 	const outcome = await runExclusiveBackfill(table.primaryStore?.rootStore ?? table.primaryStore, request, () =>
 		repairRecordBlobs(table, request.id, donors, { version: request.version })
 	);
 	switch (outcome) {
-		case 'busy':
 		case 'no-entry':
 		case 'stale':
 		case 'no-donor':
@@ -339,9 +339,16 @@ export function scheduleBlobBackfill(request: BlobBackfillRequest) {
  * every other worker holding a link of the database — links are placed across workers, so the donor
  * is usually elsewhere. Never throws into the receive path.
  */
+function hasDonorLink(gap: BlobBackfillRequest): boolean {
+	return getRepairConnectionsForDB(gap.database).some(
+		(connection) => connection.nodeName !== gap.sourceNode && connection.isConnected !== false
+	);
+}
+
 export function announceBlobGap(gap: BlobBackfillRequest): void {
 	try {
-		const admitted = scheduleBlobBackfill(gap);
+		// a worker linked only to the source leaves the gap to the workers the relay reaches
+		const admitted = hasDonorLink(gap) ? scheduleBlobBackfill(gap) : 'relayed';
 		if (admitted !== 'duplicate' && admitted !== 'cooling')
 			parentPort?.postMessage({ type: 'blob-backfill', origin: threadId, ...gap });
 	} catch (error) {

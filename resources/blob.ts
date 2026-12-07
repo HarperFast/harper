@@ -3897,6 +3897,21 @@ export async function isBlobComplete(blob: Blob): Promise<boolean> {
  * Whether a stored row is still the version a repair was asked for and still references the target
  * file. A row still being read (a thenable) cannot vouch for anything.
  */
+/**
+ * Whether the row stored now, at any version, still references a file: what a repair's publish asks. A
+ * read that fails or is still pending is unknown and counts as referenced, so nothing is reclaimed on it.
+ */
+export function storedRowReferencesBlobFile(readEntry: () => any, fileId: string | undefined): boolean {
+	let entry: any;
+	try {
+		entry = readEntry();
+	} catch {
+		return true;
+	}
+	if (entry && typeof entry.then === 'function') return true;
+	return !!entry && entryReferencesBlobFile(entry, entry.version, fileId);
+}
+
 export function entryReferencesBlobFile(entry: any, version: unknown, fileId: string | undefined): boolean {
 	if (!entry || typeof entry.then === 'function' || entry.version !== version || !fileId) return false;
 	let referenced = false;

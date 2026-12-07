@@ -19,6 +19,7 @@ const {
 	setDeletionDelay,
 	setReclamationAgeCap,
 	entryReferencesBlobFile,
+	storedRowReferencesBlobFile,
 	holdBlobFile,
 	getBlobHoldStateForTesting,
 	encodeBlobsAsBuffers,
@@ -2854,6 +2855,56 @@ describe('blobFileMissingOrIncomplete (copy-apply duplicate-repair gate, harper-
 			entryReferencesBlobFile({ version: entry.version, value: { x: 'no blob' } }, entry.version, fileId),
 			false
 		);
+	});
+
+	it('storedRowReferencesBlobFile follows the row at any version, and an unreadable row counts as referenced (#2134)', async () => {
+		const { blob } = await savedBlob('row-reference');
+		const fileId = getFileId(blob);
+		const read = () => BlobRepairTest.primaryStore.getEntry('row-reference');
+		assert.strictEqual(storedRowReferencesBlobFile(read, fileId), true);
+		await BlobRepairTest.put({ id: 'row-reference', blob });
+		assert.strictEqual(
+			storedRowReferencesBlobFile(read, fileId),
+			true,
+			'a newer version that keeps the blob still references it'
+		);
+		await BlobRepairTest.put({ id: 'row-reference', blob: await createBlob(randomBytes(25000)) });
+		assert.strictEqual(storedRowReferencesBlobFile(read, fileId), false);
+		await BlobRepairTest.delete('row-reference');
+		assert.strictEqual(storedRowReferencesBlobFile(read, fileId), false);
+		assert.strictEqual(
+			storedRowReferencesBlobFile(() => {
+				throw new Error('store closing');
+			}, fileId),
+			true
+		);
+		assert.strictEqual(
+			storedRowReferencesBlobFile(() => Promise.resolve(undefined), fileId),
+			true
+		);
+	});
+
+	it('a repair publishes and keeps its file when a newer version that still references it commits mid-transfer (#2134)', async () => {
+		const { blob, filePath } = await savedBlob('repair-row-advances');
+		const original = readFileSync(filePath);
+		stampHeaderType(filePath, 0xfe);
+		setDeletionDelay(300);
+		try {
+			const stillReferenced = () =>
+				storedRowReferencesBlobFile(() => BlobRepairTest.primaryStore.getEntry('repair-row-advances'), getFileId(blob));
+			const source = new PassThrough();
+			const repair = repairBlobFile(blob, source, original.length - 8, { stillReferenced });
+			source.write(original.subarray(8, 1008));
+			await delay(20);
+			await BlobRepairTest.put({ id: 'repair-row-advances', blob });
+			source.end(original.subarray(1008));
+			await repair;
+			await delay(600);
+			assert.ok(existsSync(filePath), 'the file the newer version references must survive');
+			assert.deepStrictEqual(readFileSync(filePath).subarray(8), original.subarray(8));
+		} finally {
+			setDeletionDelay(500);
+		}
 	});
 
 	it('an expired reclamation claims the slot over its holders and hands it back after the unlink (#2134)', async () => {

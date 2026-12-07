@@ -266,6 +266,7 @@ import {
 	createBlob,
 	createBlobFromStoredBody,
 	entryReferencesBlobFile,
+	storedRowReferencesBlobFile,
 	decodeBlobsWithWrites,
 	decodeFromDatabase,
 	decodeWithBlobCallback,
@@ -9782,17 +9783,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									settled: [],
 									streams: [],
 									observed: [],
-									stillReferenced: () => {
-										try {
-											return entryReferencesBlobFile(
-												requestedTable?.primaryStore?.getEntry(key),
-												repair.entry?.version,
-												getFileId(repair.target)
-											);
-										} catch {
-											return false;
-										}
-									},
+									stillReferenced: () =>
+										storedRowReferencesBlobFile(
+											() => requestedTable?.primaryStore?.getEntry(key),
+											getFileId(repair.target)
+										),
 								};
 								let targetConsumed = false;
 								decodeBlobsWithWrites(
@@ -9811,7 +9806,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 													);
 										entry.repairAbort = () => {
 											for (const stream of repairFetch.streams)
-												stream.destroy(new Error('Blob repair transfer abandoned by the requester'));
+												// a delivery that joined the transfer holds the link's cursor on it: leave it to finish
+												if (!(stream as { joinedByDelivery?: boolean }).joinedByDelivery)
+													stream.destroy(new Error('Blob repair transfer abandoned by the requester'));
 										};
 										void resolve(entry);
 									},
@@ -13495,6 +13492,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			localBlob = stream.blob;
 			finished = stream.repairFetchFinished;
 			joinedRepairFetch = true;
+			stream.joinedByDelivery = true;
 		}
 		// In-place dangling-reference repair (#699): this record is an identity-tie duplicate and
 		// `repairTarget` is the stored record's damaged blob — stream the re-delivered bytes INTO its
