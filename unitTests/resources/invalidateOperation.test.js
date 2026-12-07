@@ -820,6 +820,52 @@ describe('invalidate operation', function () {
 			}
 		});
 
+		it('starts no search once its time is up', async function () {
+			let searched = false;
+			const restore = replaceStatic('search', () => () => {
+				searched = true;
+				return [];
+			});
+			const configured = env.get(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT);
+			env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, 50);
+			const now = Date.now;
+			let clock = now();
+			// every reading a second later, so the deadline has passed by the time selection begins
+			Date.now = () => (clock += 1000);
+			try {
+				await assert.rejects(invalidateRecords(request({ conditions: toys('toys-g') })), { statusCode: 503 });
+				assert.strictEqual(searched, false);
+			} finally {
+				Date.now = now;
+				restore();
+				env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, configured);
+			}
+		});
+
+		it('does not wait on the opening of a search that returned after its time was up', async function () {
+			const configured = env.get(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT);
+			env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, 2000);
+			const now = Date.now;
+			let offset = 0;
+			Date.now = () => now() + offset;
+			let released = false;
+			const restore = replaceStatic('search', () => () => {
+				offset = 10_000;
+				const opening = Object.assign(new Promise(() => {}), { release: () => (released = true) });
+				return { [Symbol.for('harper.searchOpening')]: opening, [Symbol.iterator]: () => [][Symbol.iterator]() };
+			});
+			const started = performance.now();
+			try {
+				await assert.rejects(invalidateRecords(request({ conditions: toys('toys-g') })), { statusCode: 503 });
+				assert.ok(performance.now() - started < 1000, `answered after ${performance.now() - started}ms`);
+				assert.strictEqual(released, true);
+			} finally {
+				Date.now = now;
+				restore();
+				env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, configured);
+			}
+		});
+
 		it('selects a key the search yields twice once', async function () {
 			await cacheRecords([{ id: 261, name: 'record 261', category: 'toys-h' }]);
 			const restore = replaceStatic('search', () => () => [{ id: 261 }, { id: 261 }]);

@@ -90,6 +90,7 @@ function unsupportedConditionAttribute(Table: any, conditions: any[]): string | 
  * stored copies only, never the source, and finishes before anything is invalidated.
  */
 async function selectCachedIds(Table: any, conditions: any[], operator: string, user: any, deadline: number) {
+	if (Date.now() >= deadline) throw selectionTimedOut(Table);
 	const primaryKey = Table.primaryKey;
 	// one replaceable waker: a race per read would leave a reaction on a shared timer promise for every match
 	let wake: ((value: typeof DEADLINE_PASSED) => void) | undefined;
@@ -126,6 +127,7 @@ async function selectCachedIds(Table: any, conditions: any[], operator: string, 
 			searching.then(releaseLateSearch, () => {});
 			throw selectionTimedOut(Table);
 		}
+		if (outOfTime()) throw selectionTimedOut(Table);
 		opening = searchOpening(results);
 		if (opening && (await untilDeadline(opening)) === DEADLINE_PASSED) throw selectionTimedOut(Table);
 		if (outOfTime()) throw selectionTimedOut(Table);

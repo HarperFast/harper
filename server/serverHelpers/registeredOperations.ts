@@ -294,14 +294,15 @@ function sendExecuteRequest(
 	targetThreadId: number,
 	forwardBody: any,
 	bypassAuth: boolean,
-	logView: Record<string, unknown> | undefined
+	logView: Record<string, unknown> | undefined,
+	sentAt: number
 ): Promise<any> | undefined {
 	const requestId = nextRequestId++;
 	let sent;
 	try {
 		sent = threads.sendToThread(targetThreadId, {
 			type: terms.ITC_EVENT_TYPES.OPERATION_EXECUTE_REQUEST,
-			message: { requestId, body: forwardBody, bypassAuth, originator: threadId, logView, sentAt: Date.now() },
+			message: { requestId, body: forwardBody, bypassAuth, originator: threadId, logView, sentAt },
 		});
 	} catch (error) {
 		// Structured-clone failure (e.g. a function or native handle on the request body) is a
@@ -340,7 +341,8 @@ async function executeMainThreadOperation(name: string, body: any, bypassAuth: b
 		MAIN_THREAD_ID,
 		withoutNonForwardableFields(body),
 		bypassAuth,
-		forwardedLogView(body)
+		forwardedLogView(body),
+		Date.now()
 	);
 	if (!pending) throw new ServerError(`Operation '${name}' runs on the main thread, which is unreachable`, 503);
 	return pending;
@@ -350,13 +352,14 @@ async function executeRemoteOperation(name: string, body: any, bypassAuth: boole
 	const workerIds = registeredByWorker.get(name);
 	const forwardBody = withoutNonForwardableFields(body);
 	const logView = forwardedLogView(body);
+	const sentAt = Date.now();
 
 	// Pick one live registering worker (rotating for spread), pruning ids whose port is gone.
 	// sendToThread returning false means the worker exited; try the next one.
 	while (workerIds?.size) {
 		const candidates = [...workerIds];
 		const targetThreadId = candidates[rotation++ % candidates.length];
-		const pending = sendExecuteRequest(name, targetThreadId, forwardBody, bypassAuth, logView);
+		const pending = sendExecuteRequest(name, targetThreadId, forwardBody, bypassAuth, logView, sentAt);
 		if (pending) return pending;
 		// The port is gone, so this thread's claims go with it — grantability included, which
 		// handleThreadExit would otherwise not retract while other workers still route the name.
@@ -399,6 +402,8 @@ export function runOnApplicationWorker<T extends (body: any) => any>(name: strin
 async function executeOnApplicationWorker(name: string, body: any, bypassAuth: boolean): Promise<any> {
 	const forwardBody = withoutNonForwardableFields(body);
 	const logView = forwardedLogView(body);
+	// a fallback hop after a worker without the application's state does not restart the caller's wait
+	const sentAt = Date.now();
 	// a worker held for a deploy's certification could run the release that deploy is still deciding on
 	const runnable = (worker: any) =>
 		worker.name === terms.THREAD_TYPES.HTTP && !worker.wasShutdown && worker.admitted === true;
@@ -412,7 +417,7 @@ async function executeOnApplicationWorker(name: string, body: any, bypassAuth: b
 	for (const target of targets) {
 		// during a rolling deploy, workers of the old release can lack a source the new release added
 		if (!runnable(target)) continue;
-		const pending = sendExecuteRequest(name, target.threadId, forwardBody, bypassAuth, logView);
+		const pending = sendExecuteRequest(name, target.threadId, forwardBody, bypassAuth, logView, sentAt);
 		if (!pending) continue;
 		try {
 			return await pending;
