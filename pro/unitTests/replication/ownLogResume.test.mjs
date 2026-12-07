@@ -6,7 +6,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
 	cutByCorruptFrame,
-	cutOnAnyRange,
 	sequenceAfterWithheld,
 	ownLogAppendAnchor,
 	ownLogFilterStart,
@@ -108,26 +107,16 @@ describe('cutByCorruptFrame', () => {
 });
 
 describe('a transaction withheld because a corrupt frame cut it', () => {
-	const stopped = { corruptFrameStop: { breaks: 1, truncatedVersions: new Set([T]), midLogBreak: true } };
-
 	it('rolls the sequence back to what preceded it, so no update reports its key as sent', () => {
-		// a cut transaction that also held a skipped record: the cursor had advanced to its key, nothing of it was sent
 		assert.strictEqual(sequenceAfterWithheld(T, T, T - 30, T, T - 10), T - 10);
 		// what was sent stays the floor of the rollback
 		assert.strictEqual(sequenceAfterWithheld(T, T, T - 5, T, T - 10), T - 5);
-		// no record of the advance for this key: only what was sent, or the cursor as it is when nothing was
 		assert.strictEqual(sequenceAfterWithheld(T, T, T - 30, T - 1, T - 10), T - 30);
 		assert.strictEqual(sequenceAfterWithheld(T, T, undefined, T + 1, T - 10), T);
 	});
 
 	it('leaves a cursor a later transaction already moved past the withheld key', () => {
 		assert.strictEqual(sequenceAfterWithheld(T + 20, T, T - 30, T, T - 10), T + 20);
-	});
-
-	it('finds the withheld key on whichever range stopped, so the skipped-record update is held back', () => {
-		assert.strictEqual(cutOnAnyRange([undefined, stopped, {}], T), true);
-		assert.strictEqual(cutOnAnyRange([undefined, stopped, {}], T - 10), false);
-		assert.strictEqual(cutOnAnyRange([undefined, undefined], T), false);
 	});
 });
 
