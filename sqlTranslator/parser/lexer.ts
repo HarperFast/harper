@@ -334,9 +334,33 @@ export function tokenize(input: string): Token[] {
 	return tokens;
 }
 
+// The characters AlaSQL's string rules take as escaped pair up from the left, so a quote closes after an even run.
+function closesQuote(chars: string[], at: number): boolean {
+	let backslashes = 0;
+	while (chars[at - 1 - backslashes] === '\\') backslashes++;
+	return backslashes % 2 === 0;
+}
+
+const UNCOMMENT_PAD = 2;
+const ARRAY_WORD = 'ARRAY';
+
+// Whether the `[` at `at` ends an `ARRAY[` token, judged on the text left once comments are removed.
+function opensArray(chars: string[], at: number): boolean {
+	let matched = 0;
+	for (let i = at - 1; i >= UNCOMMENT_PAD; i--) {
+		const char = chars[i];
+		if (char === '') continue;
+		if (matched === ARRAY_WORD.length) return !WORD_START.test(char);
+		if (char.toUpperCase() !== ARRAY_WORD[ARRAY_WORD.length - 1 - matched]) return false;
+		matched++;
+	}
+	return matched === ARRAY_WORD.length;
+}
+
 /**
  * Removes `--` line comments and `/* *\/` block comments outside quoted text, as AlaSQL did before parsing.
- * Single and double quotes and `[...]` (not `@[`) quote; backticks do not.
+ * Single and double quotes and `[...]` (not `@[` or `ARRAY[`) quote; backticks do not. AlaSQL ended a quote after
+ * three backslashes and left `ARRAY[` contents commented, neither of which matched its own lexer.
  */
 export function uncomment(sql: string): string {
 	const chars = ('__' + sql + '__').split('');
@@ -345,9 +369,8 @@ export function uncomment(sql: string): string {
 	let blockComment = false;
 	let lineComment = false;
 	for (let i = 0, l = chars.length; i < l; i++) {
-		const unescaped = chars[i - 1] !== '\\' || chars[i - 2] === '\\';
 		if (quote) {
-			if (chars[i] === quoteSign && unescaped) quote = false;
+			if (chars[i] === quoteSign && (quoteSign === ']' || closesQuote(chars, i))) quote = false;
 		} else if (blockComment) {
 			if (chars[i] === '*' && chars[i + 1] === '/') {
 				chars[i] = chars[i + 1] = '';
@@ -362,7 +385,7 @@ export function uncomment(sql: string): string {
 		} else if (chars[i] === '"' || chars[i] === "'") {
 			quote = true;
 			quoteSign = chars[i];
-		} else if (chars[i] === '[' && chars[i - 1] !== '@') {
+		} else if (chars[i] === '[' && chars[i - 1] !== '@' && !opensArray(chars, i)) {
 			quote = true;
 			quoteSign = ']';
 		} else if (chars[i] === '-' && chars[i + 1] === '-') {

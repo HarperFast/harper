@@ -1,0 +1,125 @@
+'use strict';
+/**
+ * Legacy SQL runs the text of the parsed statement, so CASE and ARRAY expressions, which `auto` also sends there,
+ * have to survive being written out and parsed again.
+ */
+const assert = require('node:assert');
+const { setupTestDBPath } = require('../testUtils');
+const { table } = require('#src/resources/databases');
+const { setMainIsWorker } = require('#src/server/threads/manageThreads');
+const { evaluateSQL } = require('#src/sqlTranslator/index');
+const { runWithOperationAuthorizationBypass } = require('#src/server/serverHelpers/operationAuthorizationState');
+const mutation = require('#src/sqlEngine/executor/runMutation');
+const { transaction } = require('#src/resources/transaction');
+
+const TABLE = 'test.SqlCaseArrayText';
+const SEED = [
+	{ id: 1, n: 1, note: 'seed' },
+	{ id: 2, n: 2, note: 'seed' },
+	{ id: 3, n: 3, note: 'seed' },
+];
+
+describe('SQL CASE, ARRAY and comment-like string text', function () {
+	this.timeout(120000);
+
+	let T;
+	let originalEngine;
+
+	before(() => {
+		setupTestDBPath();
+		setMainIsWorker(true);
+		originalEngine = process.env.HARPER_SQL_ENGINE;
+		mutation._setTransactionRunner(transaction);
+		T = table({
+			table: 'SqlCaseArrayText',
+			database: 'test',
+			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'n' }, { name: 'note' }],
+		});
+	});
+
+	beforeEach(async () => {
+		for await (const record of T.search({ select: ['id'] })) await T.delete(record.id);
+		await Promise.all(SEED.map((record) => T.put({ ...record })));
+	});
+
+	after(() => {
+		mutation._setTransactionRunner(null);
+		if (originalEngine === undefined) delete process.env.HARPER_SQL_ENGINE;
+		else process.env.HARPER_SQL_ENGINE = originalEngine;
+	});
+
+	function sql(engine, text) {
+		process.env.HARPER_SQL_ENGINE = engine;
+		return runWithOperationAuthorizationBypass(
+			true,
+			() =>
+				new Promise((resolve, reject) =>
+					evaluateSQL({ sql: text, hdb_user: { username: 'test' } }, (error, result) =>
+						error ? reject(error) : resolve(result)
+					)
+				)
+		);
+	}
+
+	async function stored(attribute) {
+		const values = {};
+		for await (const record of T.search({ select: ['id', attribute] })) values[record.id] = record[attribute];
+		return values;
+	}
+
+	const byId = (rows) => [...rows].sort((a, b) => a.id - b.id);
+
+	for (const engine of ['legacy', 'auto']) {
+		describe(engine, () => {
+			it('SELECT returns the ELSE branch of a CASE', async () => {
+				const rows = await sql(engine, `SELECT id, CASE WHEN n = 1 THEN 'one' ELSE 'other' END AS c FROM ${TABLE}`);
+				assert.deepStrictEqual(byId(rows), [
+					{ id: 1, c: 'one' },
+					{ id: 2, c: 'other' },
+					{ id: 3, c: 'other' },
+				]);
+			});
+
+			it('SELECT evaluates a CASE with several WHEN branches, searched and simple', async () => {
+				const searched = `CASE WHEN n = 1 THEN 'one' WHEN n = 2 THEN 'two' ELSE 'many' END`;
+				const simple = `CASE n WHEN 1 THEN 'one' WHEN 2 THEN 'two' END`;
+				const rows = await sql(engine, `SELECT id, ${searched} AS c, ${simple} AS d FROM ${TABLE} WHERE n <> 2`);
+				const [first, third] = byId(rows);
+				assert.deepStrictEqual({ id: first.id, c: first.c, d: first.d }, { id: 1, c: 'one', d: 'one' });
+				assert.strictEqual(third.id, 3);
+				assert.strictEqual(third.c, 'many');
+				assert.ok(third.d == null, `no branch matches, got ${third.d}`);
+			});
+
+			it('UPDATE writes the ELSE branch of a CASE', async () => {
+				await sql(engine, `UPDATE ${TABLE} SET note = CASE WHEN n = 1 THEN 'one' ELSE 'other' END`);
+				assert.deepStrictEqual(await stored('note'), { 1: 'one', 2: 'other', 3: 'other' });
+			});
+
+			it('UPDATE and DELETE match rows through the ELSE branch of a CASE in WHERE', async () => {
+				const where = `CASE WHEN n = 1 THEN 'keep' WHEN n = 2 THEN 'keep' ELSE 'drop' END = 'drop'`;
+				const updated = await sql(engine, `UPDATE ${TABLE} SET note = 'hit' WHERE ${where}`);
+				assert.deepStrictEqual(updated.update_hashes, [3]);
+				assert.deepStrictEqual(await stored('note'), { 1: 'seed', 2: 'seed', 3: 'hit' });
+				const deleted = await sql(engine, `DELETE FROM ${TABLE} WHERE ${where}`);
+				assert.deepStrictEqual(deleted.deleted_hashes, [3]);
+				assert.deepStrictEqual(Object.keys(await stored('note')), ['1', '2']);
+			});
+
+			it('SELECT returns an ARRAY of literals and columns', async () => {
+				const rows = await sql(engine, `SELECT id, ARRAY[1,2,3] AS a, ARRAY[id, n] AS b FROM ${TABLE} WHERE id = 2`);
+				assert.deepStrictEqual(rows, [{ id: 2, a: [1, 2, 3], b: [2, 2] }]);
+			});
+
+			it('INSERT stores a string holding comment text after an escaped quote', async () => {
+				await sql(engine, `INSERT INTO ${TABLE} (id, note) VALUES (10, 'a\\\\\\'/*x*/'), (11, 'b\\\\\\'--x')`);
+				await sql(engine, `UPDATE ${TABLE} SET note = 'c\\\\\\'/*x*/ --y' WHERE id = 1`);
+				const notes = await stored('note');
+				// The parser unescapes `\\'` and leaves `\\\\` as it is.
+				assert.strictEqual(notes[10], "a\\\\'/*x*/");
+				assert.strictEqual(notes[11], "b\\\\'--x");
+				assert.strictEqual(notes[1], "c\\\\'/*x*/ --y");
+			});
+		});
+	}
+});
