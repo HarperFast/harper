@@ -3444,6 +3444,18 @@ export function cutByCorruptFrame(range: any, key: number): boolean {
 	return range?.corruptFrameStop?.breaks > 0 && range.corruptFrameStop.truncatedVersions?.has(key) === true;
 }
 
+/**
+ * The lowest key a corrupt frame cut short on any stopped range. A cut transaction whose read part was only skipped
+ * records is never buffered, so it is never withheld, yet its key can be the cursor.
+ */
+export function lowestCutKey(ranges: readonly any[]): number {
+	let lowest = Infinity;
+	for (const range of ranges)
+		if (range?.corruptFrameStop?.breaks > 0)
+			for (const key of range.corruptFrameStop.truncatedVersions ?? []) if (key < lowest) lowest = key;
+	return lowest;
+}
+
 /** A withheld transaction's key must not stay the cursor: a skipped-record update would report it as sent. */
 export function sequenceAfterWithheld(
 	currentSequenceId: number,
@@ -10353,6 +10365,15 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 										skippedMessageSequenceUpdateTimer = undefined;
 										if (closed || wsClosed || copying || currentTransaction.txnLogKey) return;
 										// a peer resuming by key would pass the rest of a withheld transaction
+										if (
+											(auditLogIterable as any)?.corruptFrameStop?.breaks > 0 ||
+											ownLogRange?.corruptFrameStop?.breaks > 0 ||
+											ownLogCorruptRange?.corruptFrameStop?.breaks > 0
+										)
+											lowestWithheldKey = Math.min(
+												lowestWithheldKey,
+												lowestCutKey([auditLogIterable, ownLogRange, ownLogCorruptRange])
+											);
 										if (currentSequenceId >= lowestWithheldKey) return;
 										// check to see if we are too far behind, but if so, send a sequence update
 										if ((sentSequenceId || 0) + SKIPPED_MESSAGE_SEQUENCE_UPDATE_DELAY / 2 < currentSequenceId) {

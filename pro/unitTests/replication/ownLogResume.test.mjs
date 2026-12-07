@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
 	cutByCorruptFrame,
+	lowestCutKey,
 	sequenceAfterWithheld,
 	ownLogAppendAnchor,
 	ownLogFilterStart,
@@ -103,6 +104,14 @@ describe('cutByCorruptFrame', () => {
 
 	it('asks core to track cut transactions on the append-order range', () => {
 		assert.strictEqual(ownLogPastAnchorRange(T).trackCorruptTransactions, true);
+	});
+});
+
+describe('lowestCutKey', () => {
+	it('is the lowest cut key on any stopped range, and nothing on a range without a break', () => {
+		const stopped = (keys, breaks = 1) => ({ corruptFrameStop: { breaks, truncatedVersions: new Set(keys) } });
+		assert.strictEqual(lowestCutKey([undefined, stopped([T + 5, T]), stopped([T + 2])]), T);
+		assert.strictEqual(lowestCutKey([stopped([T - 9], 0), {}, undefined]), Infinity);
 	});
 });
 

@@ -46,6 +46,10 @@ function createSender() {
 		sentSequenceId: 0,
 		skippedMessageSequenceUpdateTimer: null,
 		lowestWithheldKey: Infinity,
+		lowestCutKey: replication.lowestCutKey,
+		auditLogIterable: undefined,
+		ownLogRange: undefined,
+		ownLogCorruptRange: undefined,
 		updateBackPressureRatio() {},
 	};
 	const senders = runInNewContext(
@@ -163,6 +167,23 @@ describe('replication sender yield budget on the main-thread fallback', function
 		sender.skipAuditRecord();
 		// another log's skipped record moved the cursor past the withheld transaction
 		sender.state.lowestWithheldKey = sender.state.currentSequenceId - 100;
+		await clock.tickAsync(300);
+		assert.deepEqual(sender.sent, []);
+	});
+
+	it('does not publish skipped progress at exactly the withheld key', async () => {
+		sender.skipAuditRecord();
+		sender.state.lowestWithheldKey = sender.state.currentSequenceId;
+		await clock.tickAsync(300);
+		assert.deepEqual(sender.sent, []);
+	});
+
+	it('does not publish the key of a cut transaction whose read part was only skipped records', async () => {
+		sender.skipAuditRecord();
+		// never buffered, so never withheld: only the stopped range names it
+		sender.state.ownLogRange = {
+			corruptFrameStop: { breaks: 1, truncatedVersions: new Set([sender.state.currentSequenceId]) },
+		};
 		await clock.tickAsync(300);
 		assert.deepEqual(sender.sent, []);
 	});
