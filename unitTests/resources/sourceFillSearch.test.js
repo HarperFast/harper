@@ -382,6 +382,25 @@ describe('Source fills from search', function () {
 		assert.deepEqual(calls, ['pgp1'], 'rows read only to count them fetched nothing');
 	});
 
+	it('a list query fetches nested forward targets only for the rows it returns', async () => {
+		for (const root of ['nr1', 'nr2', 'nr3']) {
+			await Node.put(root, { id: root, name: 'nested list' });
+			await Node.put(`${root}-child`, {
+				id: `${root}-child`,
+				name: 'nested child',
+				parentId: root,
+				ownerId: `w-${root}`,
+			});
+		}
+		const select = ['id', { name: 'children', select: ['id', { name: 'owner', select: ['label'] }] }];
+		const conditions = [{ attribute: 'name', value: 'nested list' }];
+		assert.deepEqual(await search({ conditions, select, offset: 1, limit: 1 }), [
+			{ id: 'nr2', children: [{ id: 'nr2-child', owner: { label: 'owner w-nr2' } }] },
+		]);
+		assert.deepEqual(ownerCalls, ['w-nr2'], 'rows skipped by offset fetched no nested owner');
+		assert.deepEqual(calls, []);
+	});
+
 	it('a forward relationship to a key the source lacks is empty', async () => {
 		await Node.put('c2', { id: 'c2', name: 'orphan', parentId: 'nowhere' });
 		const query = {
