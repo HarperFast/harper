@@ -65,9 +65,22 @@ export interface LogEvent {
 	version?: number;
 	localTime: number;
 	logName: string;
+	/** Just after the event's transaction when it is that transaction's last entry in the log, else just before it. */
 	logPosition: SavedPosition;
-	/** On the last event of a transaction: a position is complete, and can be saved, only here. */
-	endsTransaction?: true;
+}
+
+/**
+ * Where each log's committed transactions end. A transaction that starts before that was committed already, so heads
+ * read after it cover the transaction.
+ */
+export function committedEnds(auditStore: any): Map<string, { sequence: number; offset: number }> {
+	loadEveryLog(auditStore);
+	const ends = new Map<string, { sequence: number; offset: number }>();
+	for (const [logName, log] of auditStore.logByName as Map<string, TransactionLog>) {
+		const end = log.getStats().lastCommittedPosition;
+		if (end) ends.set(logName, end);
+	}
+	return ends;
 }
 
 /**

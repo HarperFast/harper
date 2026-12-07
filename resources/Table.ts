@@ -130,17 +130,15 @@ import {
 	dispatchingPositionBefore,
 	dispatchingPlaceBefore,
 	dispatchingLog,
-	holdUntilTransactionEnds,
-	inJoinedTransaction,
 	watchForGaps,
 	logStopped,
-	releaseHold,
 	missedSinceRegistered,
+	POSITION_GAP_REFUSAL,
 	isDispatching,
 	logPositions,
 } from './transactionBroadcast.ts';
 import { keyArrayToString } from './Resources.ts';
-import { NOT_ROCKSDB, logHeads, planLogRead, type LogEvent, type LogVector } from './logPositions.ts';
+import { NOT_ROCKSDB, committedEnds, logHeads, planLogRead, type LogEvent, type LogVector } from './logPositions.ts';
 import {
 	ARRIVED_AFTER_SAVE,
 	LOG_BEFORE,
@@ -159,10 +157,12 @@ import {
 	type CertifiedFloors,
 	type MemberBoundary,
 	loadPosition,
+	savePosition,
 	positionUsable,
 	usableCursor,
 	type LogCursor,
 	type LogPosition,
+	type SavedPosition,
 	type ResumePlan,
 	type SubscriptionCheckpoint,
 } from './subscriptionCheckpoint.ts';
@@ -999,14 +999,6 @@ const UNREADABLE_LOG_REFUSAL =
 	'Part of the transaction log after this resume position could not be read; resubscribe to resynchronize';
 /** The record actions the broadcast delivers to a table's subscribers (`notifyFromTransactionData`). */
 const LIVE_ACTIONS = new Set(['put', 'patch', 'delete', 'message', 'invalidate']);
-/** On a queued event whose filters already ran when its transaction was handed over. */
-const PREFILTERED = Symbol('prefiltered');
-/** The most events of one transaction a positioned subscription holds for the transaction to end. */
-const MAX_HELD_TRANSACTION_EVENTS = 10_000;
-const TRANSACTION_TOO_LARGE_REFUSAL =
-	'A transaction has more events than can be held until it ends; read the current state again';
-const POSITION_GAP_REFUSAL =
-	'Part of the transaction log could not be read since this subscription started; read on from its last position';
 const ID_ALLOCATION_KEY = Symbol.for('id_allocation');
 const STRIP_BATCH_SIZE = 100;
 const STRIP_MAX_ATTEMPTS = 20;
@@ -2388,8 +2380,8 @@ type SubscriberState = {
 	keepsCursors: boolean;
 	/** Its live events carry `logName` and the position of their own transaction, `logPosition` (`logPositions`). */
 	logPositions: boolean;
-	/** By log name, the events of a transaction it holds until that transaction's last entry was dispatched. */
-	heldTransactions?: Map<string, { key: number; events: any[][] }>;
+	/** With `logPositions`, by log name: where its committed transactions ended when the subscription registered. */
+	committedAtRegistration?: Map<string, { sequence: number; offset: number }>;
 	/**
 	 * Set during the startTime audit-log replay. The cursor iterates the audit log forward with
 	 * snapshot:false, which catches any commits that land during yield points; dropping in the
@@ -2521,6 +2513,20 @@ function holdsReadSnapshotOf(context: any, path: string): boolean {
 			return true;
 	}
 	return false;
+}
+
+/**
+ * A position names a whole transaction, and a read from it skips the rest of that transaction, so an entry's event
+ * carries the position after its transaction only at the transaction's last entry in the log, and the one before it
+ * otherwise. Undefined when the one before is not known.
+ */
+function logPositionOf(
+	auditRecord: any,
+	place: { sequence: number; offset: number },
+	before: LogPosition | undefined
+): SavedPosition | undefined {
+	if (auditRecord.endTxn) return [place.sequence, place.offset, auditRecord.txnLogKey];
+	if (before) return savePosition(before);
 }
 
 // the log store ends a failed or corrupt log's iteration quietly and records it on the range
@@ -11171,8 +11177,7 @@ export function makeTable(options): TableResourceClass {
 			state.keepsCursors = subscription.keepsCursors === true;
 			state.logPositions = state.keepsCursors && request.logPositions === true;
 			if (state.logPositions) {
-				subscription.endTransaction = (log: string | undefined, key: number | undefined) =>
-					endHeldTransaction(subscription, state, log, key);
+				state.committedAtRegistration = committedEnds(auditStore);
 				watchForGaps(subscription);
 			}
 			if (request.logPositions && (!state.logPositions || logStopped(subscription))) {
@@ -11940,7 +11945,7 @@ export function makeTable(options): TableResourceClass {
 				// now send any queued messages
 				if (state.pendingRealTimeQueue) {
 					for (const event of state.pendingRealTimeQueue) {
-						if (!send(event, event[PREFILTERED] === true)) return;
+						if (!send(event)) return;
 					}
 					state.pendingRealTimeQueue = null;
 				}
@@ -12000,6 +12005,9 @@ export function makeTable(options): TableResourceClass {
 			const logEventFor = (auditRecord: any, range: any): any => {
 				// an entry whose action failed to decode can not be ruled out
 				if (auditRecord.type === undefined) throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
+				// the log store names no place after a transaction that lost its end, whichever table follows it
+				const place = range.lastPlaceBefore();
+				if (!place) throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
 				if (auditRecord.tableId !== tableId) return;
 				// rows a reload copied have no history a read could deliver
 				if (auditRecord.type === 'reload') throw new ResumeHistoryUnavailableError(RELOAD_REFUSAL);
@@ -12018,9 +12026,8 @@ export function makeTable(options): TableResourceClass {
 					throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
 				}
 				if (!event) return;
-				const place = range.lastPlaceBefore();
-				if (!place) throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
-				event.logPosition = [place.sequence, place.offset, auditRecord.txnLogKey];
+				event.logPosition = logPositionOf(auditRecord, place, range.lastPositionBefore());
+				if (!event.logPosition) throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
 				return event;
 			};
 			function* readLogs() {
@@ -12045,31 +12052,15 @@ export function makeTable(options): TableResourceClass {
 						// a purge since the plan, before the read reached the oldest file, would skip what that file held
 						if (retainedFrom !== undefined && auditStore.filePurged(log, retainedFrom))
 							throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
-						// a transaction's events go out once all of its entries were read: every one carries the position after it
-						let pending: any[] = [];
 						for (const auditRecord of range) {
 							const event = logEventFor(auditRecord, range);
-							// a transaction whose end was lost would run into the next one, whichever table that one is for
-							if (pending.length > 0 && pending[0].logPosition[2] !== auditRecord.txnLogKey)
+							if (!event) continue;
+							event.logName = logName;
+							yield event;
+							// the caller can come back after the database closed, and the range has read ahead on its handle
+							if (auditStore.rootStore.status !== 'open')
 								throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
-							if (event) {
-								if (pending.length >= MAX_HELD_TRANSACTION_EVENTS)
-									throw new ResumeHistoryUnavailableError(TRANSACTION_TOO_LARGE_REFUSAL);
-								event.logName = logName;
-								pending.push(event);
-							}
-							if (!auditRecord.endTxn || pending.length === 0) continue;
-							const whole = pending;
-							pending = [];
-							whole[whole.length - 1].endsTransaction = true;
-							for (const ready of whole) {
-								yield ready;
-								// the caller can come back after the database closed, and the range has read ahead on its handle
-								if (auditStore.rootStore.status !== 'open')
-									throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
-							}
 						}
-						if (pending.length > 0) throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
 						const refusal = unreadableLogRefusal(range);
 						if (refusal) throw refusal;
 						// a purge during the read removed a file of a log read from its oldest retained one
@@ -13892,93 +13883,28 @@ export function makeTable(options): TableResourceClass {
 				if (state.pendingRealTimeQueue) return void (state.reloadPending = true);
 				return scheduleReloadResnapshot(state);
 			}
-			// a positioned subscription's events depend on where it joined, which no other subscription shares
+			// a positioned subscription's events depend on its own registration
 			const event =
 				this.sharesLiveEvents && !state.logPositions
 					? sharedLiveEvent(state, id, auditRecord, txnLogKey, beginTxn)
 					: liveEventFor(state, id, auditRecord, txnLogKey, beginTxn);
 			if (!event) return;
-			// its position names the whole transaction, so it is usable only once every entry of it was read
-			if (state.logPositions && event.logPosition) return void holdEvent(this, state, event, auditRecord);
-			deliverLiveEvent(this, state, event, auditRecord.nodeId, auditRecord.size);
+			// Queued events are filtered when the queue drains through send() below; events sent
+			// directly (queue already drained) are filtered here. Each event is filtered once.
+			if (state.pendingRealTimeQueue) {
+				event[QUEUED_ORIGIN] = auditRecord.nodeId ?? 0;
+				state.pendingRealTimeQueue.push(event);
+			} else {
+				if (state.allowsEvent && !state.allowsEvent(event)) return;
+				if (databaseName !== 'system') {
+					recordAction(auditRecord.size ?? 1, 'db-message', tableName, null);
+				}
+				this.send(event);
+			}
 		} catch (error) {
 			logger.error?.(error);
 			// a certificate cannot pass an event it failed to deliver
 			if (state.reportingProgress) this.close(error);
-		}
-	}
-	function deliverLiveEvent(
-		subscription: any,
-		state: SubscriberState,
-		event: any,
-		nodeId: number,
-		size: number,
-		alreadyFiltered = false
-	) {
-		// Queued events are filtered when the queue drains through send() below; events sent
-		// directly (queue already drained) are filtered here. Each event is filtered once.
-		if (state.pendingRealTimeQueue) {
-			event[QUEUED_ORIGIN] = nodeId ?? 0;
-			if (alreadyFiltered) event[PREFILTERED] = true;
-			state.pendingRealTimeQueue.push(event);
-		} else {
-			if (!alreadyFiltered && state.allowsEvent && !state.allowsEvent(event)) return;
-			if (databaseName !== 'system') {
-				recordAction(size ?? 1, 'db-message', tableName, null);
-			}
-			subscription.send(event);
-		}
-	}
-	function holdEvent(subscription: any, state: SubscriberState, event: any, auditRecord: any) {
-		const held = (state.heldTransactions ??= new Map());
-		let transaction = held.get(event.logName);
-		// one log's transactions end in order, so another one here means the last never ended
-		if (transaction && transaction.key !== auditRecord.txnLogKey)
-			throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
-		if (!transaction) {
-			held.set(event.logName, (transaction = { key: auditRecord.txnLogKey, events: [] }));
-			holdUntilTransactionEnds(subscription);
-		}
-		// a transaction is handed over whole or not at all, and one too large to hold is not
-		if (transaction.events.length >= MAX_HELD_TRANSACTION_EVENTS)
-			throw new ResumeHistoryUnavailableError(TRANSACTION_TOO_LARGE_REFUSAL);
-		transaction.events.push([event, auditRecord.nodeId, auditRecord.size]);
-	}
-	/** Hands over a held transaction once its log's last entry of it was dispatched with nothing missed before it. */
-	function endHeldTransaction(
-		subscription: any,
-		state: SubscriberState,
-		log: string | undefined,
-		key: number | undefined
-	) {
-		const held = state.heldTransactions;
-		try {
-			if (!isSubscriptionActive(subscription)) return void held?.clear();
-			if (missedSinceRegistered(subscription)) throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
-			const transaction = log === undefined ? undefined : held?.get(log);
-			if (!transaction) return;
-			// one log's transactions end in order, so another one ending here means the held one never did
-			if (transaction.key !== key) throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
-			held!.delete(log!);
-			// every filter runs before any event goes out, so the one that ends the transaction is known, and a filter
-			// that throws stops the whole transaction
-			const allowsEvent = state.allowsEvent;
-			const deliverable = allowsEvent
-				? transaction.events.filter(([event]) => isSubscriptionActive(subscription) && allowsEvent(event))
-				: transaction.events;
-			const last = deliverable.length - 1;
-			if (last >= 0) deliverable[last][0].endsTransaction = true;
-			for (const [event, nodeId, size] of deliverable) {
-				// a listener can end the subscription part way through
-				if (!isSubscriptionActive(subscription)) return;
-				deliverLiveEvent(subscription, state, event, nodeId, size, Boolean(allowsEvent));
-			}
-		} catch (error) {
-			held?.clear();
-			logger.error?.(error);
-			subscription.close(error);
-		} finally {
-			if (!held?.size) releaseHold(subscription);
 		}
 	}
 	/**
@@ -14247,20 +14173,26 @@ export function makeTable(options): TableResourceClass {
 				event[LOG_NAME] = dispatchingLog();
 				event[LOG_BEFORE] = dispatchingPositionBefore();
 				if (state.logPositions) {
-					// an event, or a transaction's end, that follows one it never got would tell its consumer nothing was
-					// missed between them
+					// an event that follows one it never got would carry a position past that one
 					if (missedSinceRegistered(state.subscription)) throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
 					// rows a reload copied have no history a position could resume through
 					if (auditRecord.type === 'reload') throw new ResumeHistoryUnavailableError(RELOAD_REFUSAL);
-					// a transaction delimiter is no log entry, and a transaction this joined part way through is not whole here
-					if (auditRecord.txnLogKey !== undefined && !inJoinedTransaction(state.subscription, auditRecord.txnLogKey)) {
+					// a transaction delimiter is no log entry
+					if (auditRecord.txnLogKey !== undefined) {
 						// a damaged key can decode to null, which names no record
 						if (id == null && auditRecord.type !== 'message')
 							throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
 						const place = dispatchingPlaceBefore();
 						if (!place) throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
-						(event as any).logName = event[LOG_NAME];
-						(event as any).logPosition = [place.sequence, place.offset, auditRecord.txnLogKey];
+						const committed = state.committedAtRegistration!.get(event[LOG_NAME]);
+						// one that started before the subscription registered can have been delivered only in part; it was
+						// committed then, so heads read after subscribing cover it
+						if (!committed || (place.sequence - committed.sequence || place.offset - committed.offset) >= 0) {
+							const position = logPositionOf(auditRecord, place, event[LOG_BEFORE]);
+							if (!position) throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
+							(event as any).logName = event[LOG_NAME];
+							(event as any).logPosition = position;
+						}
 					}
 				}
 			}

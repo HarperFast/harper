@@ -347,9 +347,10 @@ export interface SubscriptionRequest extends RequestTarget {
 	filterKey?: string;
 	/**
 	 * Each event read from a transaction log carries `logName`, the origin log it came from, and `logPosition`,
-	 * `[sequence, offset, timestamp]`: the position just after its transaction, which every event of that
-	 * transaction shares and `Table.readLogEvents` resumes after (RocksDB). Implies `reportProgress`; refused with
-	 * `startTime`, `previousCount`, `resume`, `databaseGeneration`, `checkRetention` or `crossThreads: false`.
+	 * `[sequence, offset, timestamp]`, which `Table.readLogEvents` resumes after (RocksDB): just after the event's
+	 * transaction on that transaction's last entry in the log, else just before the transaction. Implies
+	 * `reportProgress`; refused with `startTime`, `previousCount`, `resume`, `databaseGeneration`, `checkRetention` or
+	 * `crossThreads: false`.
 	 */
 	logPositions?: boolean;
 	/** The count of previously recorded events to return */
@@ -455,8 +456,9 @@ export interface ListenerPayload<Payload extends object = any> {
 	beginTxn: boolean;
 	/** With `logPositions`: the transaction log the event was read from. */
 	logName?: string;
-	/** With `logPositions`: `[sequence, offset, timestamp]`, just after the event's transaction in `logName`. */
+	/**
+	 * With `logPositions`: `[sequence, offset, timestamp]` in `logName`, just after the event's transaction on its last
+	 * entry, else just before the transaction.
+	 */
 	logPosition?: [sequence: number, offset: number, timestamp: number];
-	/** With `logPositions`: on the last event of its transaction, where its position becomes complete. */
-	endsTransaction?: true;
 }

@@ -107,5 +107,33 @@ suite(
 			const moved = await call('POST', '/Replay/', { from: { ...heads, generation: 'another-generation' } });
 			strictEqual(moved.logs.local, 'generation');
 		});
+
+		test('a consumer that stopped part way through a transaction is given all of it again', async () => {
+			const earlier = await published(3);
+			await call('POST', '/Batch/', [
+				{ id: 'x', value: 10 },
+				{ id: 'y', value: 11 },
+			]);
+			const [x, y] = (await published(earlier.length + 2)).slice(earlier.length);
+			deepStrictEqual(
+				[x, y].map(({ id, value }) => [id, value]),
+				[
+					['x', 10],
+					['y', 11],
+				]
+			);
+			deepStrictEqual(x.logPosition, earlier.at(-1).logPosition, 'the first record carries the position before it');
+			const heads = await call('GET', '/Heads/');
+			deepStrictEqual(heads.positions.local, y.logPosition, 'the last record carries the position after it');
+			// the last position a consumer that stopped after the first record saved
+			const resumed = await call('POST', '/Replay/', { from: { ...heads, positions: { local: x.logPosition } } });
+			deepStrictEqual(
+				resumed.events.map(({ id, logPosition }: Published) => [id, logPosition]),
+				[
+					['x', x.logPosition],
+					['y', y.logPosition],
+				]
+			);
+		});
 	}
 );

@@ -1,4 +1,4 @@
-import { LogPositionUnusableError, ResumeHistoryUnavailableError } from 'harper';
+import { LogPositionUnusableError, ResumeHistoryUnavailableError, transaction } from 'harper';
 
 const published = [];
 let publisher;
@@ -51,5 +51,16 @@ export class Replay extends Resource {
 			if (!(error instanceof LogPositionUnusableError || error instanceof ResumeHistoryUnavailableError)) throw error;
 			return { refused: error.name, status: error.statusCode, logs: error.logs && Object.fromEntries(error.logs) };
 		}
+	}
+}
+
+export class Batch extends Resource {
+	static loadAsInstance = false;
+	post(_target, records) {
+		// every record in one transaction
+		return transaction(async (txn) => {
+			for (const { id, value } of records) await tables.Items.put(id, { id, value }, txn);
+			return { written: records.length };
+		});
 	}
 }
