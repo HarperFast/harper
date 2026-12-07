@@ -161,7 +161,7 @@ Consumers trust `context.replicateTo`/`replicatedConfirmation`, so only super-us
 
 Every write producer passes `DatabaseTransaction.admitRequestWrite()` (405); producers before `addWrite` (`lock()`, `getNewId()`, `addAttributes`, TTL eviction) refuse themselves (`readOnlyModeWrites.test.js`).
 
-## Expiry is in the header
+## A past-expiry record stays queryable until eviction
 
 Readers and search check the header (`isHiddenExpiry`; search only on a sourceless `@expiresAt` table, `hidesExpiredFromSearch`). The cleanup scan copies a header-less row's `@expiresAt` field there, or evicts it if past (`stampFieldExpiries`).
 
