@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796548015906,
+  "lastUpdate": 1796628066934,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -10655,6 +10655,63 @@ window.BENCHMARK_DATA = {
           {
             "name": "workload E — Short ranges (95% scan / 5% insert)",
             "value": 3494.54,
+            "unit": "ops/sec"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Kris Zyp",
+            "username": "kriszyp",
+            "email": "kriszyp@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "74c60074a8b10b37fffa5e9f0330b62f2bd2ff40",
+          "message": "Move the event-loop budget note to utility/DESIGN.md, bringing resources/DESIGN.md back under budget (fix red lint on main) (#5300)\n\n#4646 added its 3,769-byte event-loop budget note to resources/DESIGN.md.\nIts PR lint passed against a base where that file was 31,655 bytes, but\nother merges grew it to 40,972 before the squash merge, which landed it\nat 44,741 bytes against the 40,960-byte budget. Push runs hold only the\nfiles a push touches, so main went green again on the next push. #5249\ntouched the file and Lint Source Code went red again.\n\nThe note describes utility/eventLoopBudget.ts, so it moves verbatim to\nutility/DESIGN.md under its own heading, indexed from the root, and the\nmodule's invariants comment points there. resources/DESIGN.md is back\nto 40,949 bytes; the root index stays under its ceiling.\n\nDispatch-Task: main-red-kriszyp_harper_56a629742_5684deb1\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-07T04:54:24Z",
+          "url": "https://github.com/HarperFast/harper/commit/74c60074a8b10b37fffa5e9f0330b62f2bd2ff40"
+        },
+        "date": 1796628062851,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "load — bulk insert",
+            "value": 6036.64,
+            "unit": "records/sec"
+          },
+          {
+            "name": "workload C — Read only (100% read)",
+            "value": 8919.62,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload B — Read mostly (95% read / 5% update)",
+            "value": 8709.04,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload A — Update heavy (50% read / 50% update)",
+            "value": 6549.81,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload F — Read-modify-write (50% read / 50% read-modify-write)",
+            "value": 4728.97,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload D — Read latest (95% read / 5% insert), read recently inserted",
+            "value": 8864.86,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload E — Short ranges (95% scan / 5% insert)",
+            "value": 2121.41,
             "unit": "ops/sec"
           }
         ]
