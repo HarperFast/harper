@@ -9,7 +9,6 @@ const { RequestTarget } = require('#src/resources/RequestTarget');
 describe('Source fills from search', function () {
 	this.timeout(10_000);
 	let Node, Owner, calls, ownerCalls;
-	// every key the source has is its own record; each test reads keys no other test has cached
 	const absent = new Set(['missing', 'nowhere']);
 	const originRecord = (id) => ({ id, name: `node ${id}`, rank: 1 });
 
@@ -140,6 +139,13 @@ describe('Source fills from search', function () {
 		assert.deepEqual(calls, ['s2']);
 	});
 
+	it('an equality spelled eq fills like equals', async () => {
+		assert.deepEqual(await search({ conditions: [{ attribute: 'id', comparator: 'eq', value: 'eq1' }] }), [
+			originRecord('eq1'),
+		]);
+		assert.deepEqual(calls, ['eq1']);
+	});
+
 	it('a key the source does not have is no row', async () => {
 		assert.deepEqual(await search({ conditions: [{ attribute: 'id', value: 'missing' }] }), []);
 		assert.deepEqual(calls, ['missing']);
@@ -248,6 +254,18 @@ describe('Source fills from search', function () {
 		const cold = { conditions: [{ attribute: 'id', value: 'cold-opt-out' }], select, fillsUncachedKeys: false };
 		assert.deepEqual(await search(cached), [{ id: 'c7', parent: undefined }]);
 		assert.deepEqual(await search(cold), []);
+		assert.deepEqual(calls, []);
+	});
+
+	it('an opted-out read leaves a target two relationships away uncached', async () => {
+		await Node.put('g3', { id: 'g3', name: 'grand child', parentId: 'g2' });
+		await Node.put('g2', { id: 'g2', name: 'cached parent', parentId: 'g1' });
+		const query = {
+			conditions: [{ attribute: 'id', value: 'g3' }],
+			select: ['id', { name: 'parent', select: ['id', { name: 'parent', select: ['id'] }] }],
+			fillsUncachedKeys: false,
+		};
+		assert.deepEqual(await search(query), [{ id: 'g3', parent: { id: 'g2', parent: undefined } }]);
 		assert.deepEqual(calls, []);
 	});
 
