@@ -57,8 +57,6 @@ Each element gets its own target (`elementTargetFactory`) without `checkPermissi
 
 **No readable copy keeps its source's generation; a collection position resumes only in the current generation, with a finite cursor >= the resume floor** (`isResumablePosition`, RocksDB); below the floor a single-record resume needs a complete history walk. Rechecked at each replay yield (pruning raises the floor before deleting); checkpoint only after `resumeVerified`. Gaps: filesystem copies, base-copy back-fill before `reload`, late refs hidden by a pruned head at or below a single-record cursor, commits below a recorded position (#2928; `databaseGeneration.test.js`).
 
-- **A position per transaction log resumes a collection in arrival order** (`LOG_CURSORS`, RocksDB; harper#3790): a key position is this node's watermark, and another origin can append below it. A `LogPosition` names the transaction it follows (start place and timestamp) in one log of one node and generation (`positionUsable`). rocksdb-js reads an offset unchecked and a machine crash can lose a log's end, so a saved one is read from only through `positionAfter`, which requires that transaction to still be there; else that log is read by key (`positionFallback`). Only a log read with no key filter is tracked (`trackPositions`): a filter hides where a transaction starts. A log cannot be read backwards, so `positionBefore` reads forwards to find the transaction before a place. No key bounds an arrival-order read, so the replay's highest key is the scalar candidate only once every log is read to the handoff (`subscribeLogCursors.test.js`).
-
 ## Origin-closed timestamp floor
 
 **Nothing appends to `local` below the certified floor `F`** (`originClosedFloor.ts`, harper-pro#922).
