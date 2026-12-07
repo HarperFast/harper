@@ -46,6 +46,8 @@ import {
 	clearReplicationSharedStatus,
 	type Route,
 	getNodeURL,
+	selfNodeReplicates,
+	ownWriteRecipientNames,
 	currentRegionTopology,
 	regionTopologyFor,
 	selfTopologyLabels,

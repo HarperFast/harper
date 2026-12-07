@@ -149,6 +149,15 @@ import {
 	FIRE_COUNTER_BASE_POSITION,
 	PEER_CERTIFIES_FLOORS_POSITION,
 	LAST_SEND_LOG_BREAK_RECONNECT_TIME_POSITION,
+	ACKED_CONFIRMATION_MARKER_POSITION,
+	PEER_CONFIRMATION_MARKERS_POSITION,
+	CONFIRMATION_MARKERS_SUPPORTED,
+	CONFIRMATION_MARKERS_UNKNOWN,
+	CONFIRMATION_MARKERS_UNSUPPORTED,
+	CONNECTION_PATH_POSITION,
+	PATH_PRIVATE,
+	PATH_PUBLIC,
+	PATH_PUBLIC_FALLBACK,
 } from './sharedStatusSlots.ts';
 import {
 	localNetworks,
@@ -246,6 +255,9 @@ import {
 	isGenuineNodeDeletion,
 	probeNodeRow,
 	SEND_AUTH_UNCHANGED,
+	confirmationDemand,
+	DEMAND_MARKER,
+	DEMAND_WAITERS,
 } from './knownNodes.ts';
 import {
 	holdRelayCopyLease,
@@ -348,6 +360,15 @@ const COPY_COMPLETE = 149; // leader -> follower: the bulk table copy finished; 
 // (e.g. sendSubscriptionRequestUpdate). Sent at initial handshake alongside NODE_NAME, and standalone
 // whenever this node's own active home-map digest for the database changes (on activate).
 const RECORD_LOCK_HOMES_DIGEST = 150;
+// sender -> receiver: the receiver's own-origin recovery range has been sent in full (harper-pro#1364)
+const OWN_ORIGIN_SENT = 151;
+const OWN_ORIGIN_RETRY_MS = 5_000;
+const OWN_ORIGIN_RETRY_MAX_MS = 300_000;
+// Sender → receiver after a send pass that began once `[1]` was taken (knownNodes.ts `confirmationDemand`); the
+// receiver answers CONFIRMATION_MARKER_ACK once every frame sent before it has committed. Only to a peer
+// advertising `confirmationMarkers`.
+const CONFIRMATION_MARKER = 152;
+const CONFIRMATION_MARKER_ACK = 153;
 const RELAY_LEASE_POLL_MS = 1000;
 const COPY_VETOED_REASON = 'A base copy into this node began during this copy';
 // Identifies the table ordering the leader copies in (see orderTablesForCopy). The resume skip-loop
@@ -3591,6 +3612,23 @@ export function cursorBelowFloor(floor: number): number {
 }
 
 /**
+ * Raise a non-negative status slot to `value` unless it already holds as much. Sockets on different workers write the
+ * same slot; a non-negative double's bits order like the number, so a compare-and-swap on them never lowers it.
+ */
+const statusBits = new WeakMap<Float64Array, BigInt64Array>();
+export function raiseStatusSlot(status: Float64Array, position: number, value: number): boolean {
+	let bits = statusBits.get(status);
+	if (!bits) statusBits.set(status, (bits = new BigInt64Array(status.buffer, status.byteOffset, status.length)));
+	FLOOR_SCRATCH[0] = value;
+	const next = FLOOR_BITS[0];
+	for (;;) {
+		const current = Atomics.load(bits, position);
+		if (current >= next) return false;
+		if (Atomics.compareExchange(bits, position, current, next) === current) return true;
+	}
+}
+
+/**
  * The cursor a region-topology supplier switch (harper-pro#1291) resumes a managed origin from on its new link: where
  * the relieved supplier's own link would have resumed it (its position for the origin, or the floor it certified for
  * it, whichever is higher), or a floor core certifies across routes if that is higher still. A relieved state that
@@ -3649,6 +3687,10 @@ export function borrowFromRelievedRoutes(
 	return best ?? { cursor: borrowedOriginCursor(undefined, qualified) };
 }
 
+/**
+ * A valid floor is the proven start. A received position above it is a key maximum: an entry reserved below that
+ * position and committed after the link dropped would be filtered by the sender while later floors certify past it.
+ */
 export function resumeStartWithFloor(position: number, closedFloor: unknown): number {
 	return isValidFloor(closedFloor) ? cursorBelowFloor(closedFloor) : position;
 }
@@ -5880,6 +5922,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 		this.isConnected = false;
 		if (this.sharedStatus && this.nodeSubscriptions !== undefined) {
 			this.sharedStatus[CONNECTION_STATE_POSITION] = CONNECTION_STATE_DOWN;
+			this.sharedStatus[CONNECTION_PATH_POSITION] = 0;
 			if (closeCode !== undefined) {
 				this.sharedStatus[LAST_ERROR_CODE_POSITION] = closeCode;
 				this.sharedStatus[LAST_ERROR_TIME_POSITION] = Date.now();
@@ -8583,18 +8626,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					logger.warn?.(connectionId, 'could not release earlier copy reservations for', databaseName, error);
 				}
 			}
-			// the bounds that keep earlier starts void are committed above, so another peer's row can go now; a release
-			// that fails leaves its hole, which still refuses
-			const elsewhere = new Map<number, (string | number)[][]>();
-			for (const hole of filled)
-				if (hole.peerId !== peerId) elsewhere.set(hole.peerId, [...(elsewhere.get(hole.peerId) ?? []), hole.slot]);
-			for (const [otherPeer, slots] of elsewhere) {
-				try {
-					await writeCopyBoundRows(dbisDB, otherPeer, rootStore, { release: slots });
-				} catch (error) {
-					logger.warn?.(connectionId, 'could not release a filled copy hole for', databaseName, error);
-				}
-			}
 			if (copyPassToken === pass) {
 				committedCopyBounds.clear();
 				lastCopyBoundLoadEpoch = -1;
@@ -9613,7 +9644,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						if (maybeLeakConnectionAfterCopyStartForTest(options.connection, ws, databaseName)) wedgedForTest = true;
 						copyModeStartTime = data; // copyStartTime anchor chosen by the leader
 						copyPassToken = newPassToken(data);
-						passHoles = 0;
+						passReservedBounds.clear();
 						const copyMarkOrigins = new Map<number, string | undefined>();
 						// only an engine that can certify a checkpoint has a route history to mark partial; a sharding
 						// projection publishes no route state (its end_txn carries no remote ids), so there is nothing to mark
@@ -11658,6 +11689,17 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 											const otherGeneration =
 												ownSubscription !== undefined &&
 												floorFromAnotherGeneration(auditStore, ownSubscription.floorGeneration);
+											let legacyCopyProbe: Promise<boolean> | undefined;
+											const probeLegacyCopy = () =>
+												(legacyCopyProbe ??= requiresLegacyCopyVerification(
+													peerCapabilities.safeCopyAudit,
+													sendOperation,
+													(error) =>
+														logger.warn?.(
+															`Version probe for peer ${remoteNodeName} failed; treating it as a legacy peer`,
+															error
+														)
+												));
 											const mergedStart = currentSequenceId;
 											if (currentSequenceId > 0) {
 												const oldestLogName = subscribedNodeName === getThisNodeName() ? 'local' : subscribedNodeName;
@@ -11721,6 +11763,42 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 																	Date.now() - auditRetention,
 																	getAuditFloor(auditStore)
 																)));
+												const forceCopy = forceRetentionCopyForTest(databaseName);
+												const coversRetained = (
+													oldest: number | undefined,
+													bounds: Map<string, number> | undefined,
+													tracked: number | undefined
+												) =>
+													retainedLogCoversStart(
+														currentSequenceId,
+														oldest,
+														Date.now() - auditRetention,
+														tracked,
+														purgeScope,
+														(name) => bounds?.get(name),
+														auditStore.reusableIterable !== true
+													);
+												let retainedForLegacyCopy = false;
+												// a gap found by the copy-bound check is a start below rows this node holds only from a base copy: the
+												// retained log cannot replay them, whatever it still covers
+												if (
+													retentionGap &&
+													copyGap === undefined &&
+													!otherGeneration &&
+													!forceCopy &&
+													coversRetained(oldestRetainedTime, purgeBounds, trackedFrom)
+												) {
+													const legacyPeer = await probeLegacyCopy();
+													if (closed || wsClosed) return;
+													const boundsAfterProbe = getLogPurgeBounds(auditStore, purgeScope);
+													retainedForLegacyCopy =
+														legacyPeer &&
+														coversRetained(
+															readOldestRetainedTime(),
+															boundsAfterProbe,
+															boundsAfterProbe && getLogPurgeTrackedFrom(auditStore)
+														);
+												}
 												const decision = retentionResumeDecision(
 													forceCopy,
 													otherGeneration,
@@ -12512,6 +12590,40 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 											);
 										}
 										if (relayWithheld?.parked) return;
+										// after the first live pass, so after any base copy
+										if (ownOriginRange && !ownOriginRangeSettled) {
+											ownOriginRangeSettled = true;
+											auditStore.loadLogs?.();
+											// a range over a log this node never had would create it
+											const recoveryRange: any = auditStore.logByName?.has(ownOriginRange.name)
+												? auditStore.getRange({
+														log: ownOriginRange.name,
+														start: ownOriginRange.startTime,
+														end: ownOriginRange.endTime,
+														exclusiveStart: true,
+														snapshot: false,
+													})
+												: [];
+											for (const auditRecord of recoveryRange) {
+												if (closed || wsClosed) return;
+												if (ownOriginRangeCut) break;
+												const recordTable = tableSubscriptionToReplicator.tableById?.[auditRecord.tableId];
+												if (
+													!returnedByOwnOriginRecovery(
+														liveDeclaration(recordTable, recordTable?.tableName),
+														auditRecord.type
+													)
+												) {
+													await yieldSendLoop();
+													continue;
+												}
+												await sendAuditRecord(auditRecord, auditRecord.txnLogKey);
+											}
+											if (closed || wsClosed) return;
+											if (frame.position - frame.encodingStart > 8)
+												sendAuditRecord({ type: 'end_txn' }, currentSequenceId);
+											settleOwnOriginRange(ownOriginRange, recoveryRange);
+										}
 										// Core latches a log's iterator done at a corrupt frame, and a reusable range is kept for the
 										// session, so that log sends nothing more on this connection. Recover by reconnecting: the
 										// peer's durable and per-origin cursors position the next range, which a sender-side reseed
@@ -13388,7 +13500,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					if (event.isCopyApply && event.table) copiedTablesThisPass.add(event.table);
 					if (event.isCopyApply && copyFrameSupportsCheckpoints && typeof event.nodeId === 'number') {
 						const version = auditRecord.version;
-						if (!(maxCopiedVersionByOrigin.get(event.nodeId)! >= version)) {
+						const committed = committedCopyBounds.get(event.nodeId)! >= version;
+						if (!committed && !(passReservedBounds.get(event.nodeId)! >= version)) {
 							const reserved = copyBoundReservation(version, copyModeStartTime);
 							passReservedBounds.set(event.nodeId, reserved);
 							if (!(maxCopiedVersionByOrigin.get(event.nodeId)! >= reserved)) {
@@ -14531,6 +14644,19 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		return localBlob;
 	}
 	let lastSentExcludedNodes: string[] = [];
+	let ownOriginRecoveryRequested: number | undefined;
+	let ownOriginRecoveryRequestId: number | undefined;
+	// A frame given up on since a request may be a returned own write this node never applied, so that
+	// request's report is not clean; the next request's pass re-sends it. Counted, not flagged: a frame can
+	// fail after a newer request is sent, and it counts against every request still settling.
+	let ownOriginFrameSkips = 0;
+	let ownOriginPass = { skipsBefore: 0 };
+	let ownOriginRetryTimer: ReturnType<typeof setTimeout> | undefined;
+	const ownOriginRetryBackoff = createBackoff({
+		initialMs: OWN_ORIGIN_RETRY_MS,
+		maxMs: OWN_ORIGIN_RETRY_MAX_MS,
+		minMs: OWN_ORIGIN_RETRY_MS / 2,
+	});
 	/**
 	 * This node's record of `originId` on the link that supplied it before. The origin's own link keeps its position
 	 * as the row's `seqId`, not as a per-origin key.
@@ -14699,6 +14825,19 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			logger.warn?.(connectionId, 'could not read the per-origin resume cursors for', databaseName, error);
 			return undefined;
 		}
+	}
+	function askOwnOriginAgain() {
+		if (ownOriginRetryTimer !== undefined) return;
+		ownOriginRetryTimer = setTimeout(() => {
+			ownOriginRetryTimer = undefined;
+			if (wsClosed || connectionSuperseded() || options.connection?.isFinished) return;
+			try {
+				sendSubscriptionRequestUpdate();
+			} catch (error) {
+				logger.warn?.(connectionId, 'could not ask again for own-origin writes', databaseName, error);
+				askOwnOriginAgain();
+			}
+		}, ownOriginRetryBackoff.nextDelay() ?? OWN_ORIGIN_RETRY_MAX_MS).unref();
 	}
 	function applyExclusionUpdate(origins: string[]) {
 		refreshShardingAdmission();
@@ -15146,9 +15285,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						}
 					}
 				}
-				if (nodeId === undefined) {
-					logger.warn('Starting subscription request from node', node, 'but no node id found');
-				} else receivingDataFromNodeIds.push(nodeId);
+				requestedNodeNames.push(node.name);
+				if (nodeId !== undefined) receivingDataFromNodeIds.push(nodeId);
+				else if (auditStore) logger.warn('Starting subscription request from node', node, 'but no node id found');
 				// a failover socket (subscriptionManager's `connectToNextWorker`) carries `node`'s log from a peer relaying it
 				const relayedByPeer = connectedNode === node && remoteNodeName !== undefined && node.name !== remoteNodeName;
 				if (relayedByPeer && excludesPeer) copylessLink = true;
@@ -15189,7 +15328,12 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				// originating txn time, and sequence ids should always be higher than their originating txn time, and starting from them should overlap
 				// a floor-only start is the proven one; a recorded transaction time above it would let the sender filter
 				// what committed between them, the gap the floor exists to close
-				else if (!forceFullCopyOnWidening && floorOnlyStart === undefined && lastTxnTimes.get(nodeId) > startTime) {
+				else if (
+					!forceFullCopyOnWidening &&
+					floorOnlyStart === undefined &&
+					!floorBoundedStart &&
+					lastTxnTimes.get(nodeId) > startTime
+				) {
 					startTime = lastTxnTimes.get(nodeId);
 					logger.debug?.('Updating start time from more recent txn recorded', connectedNode.name, startTime);
 				}
