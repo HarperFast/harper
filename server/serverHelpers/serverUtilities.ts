@@ -289,6 +289,9 @@ export function chooseOperation(json: OperationRequestBody, bypassAuth = false, 
 	}
 
 	const { operation_function, job_operation_function } = getOpResult;
+	// the permission check translates a role against the global schema, which a worker that serves no operations API
+	// has not set
+	if (forwarded && !(global as any).hdb_schema) globalSchema.setSchemaDataToGlobal();
 
 	const isSqlOperation = json.operation === terms.OPERATIONS_ENUM.SQL;
 	// `verifyPerms` derives the tables it checks from the object it is handed, so the caller-supplied

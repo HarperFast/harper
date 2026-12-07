@@ -5,6 +5,7 @@ const assert = require('node:assert');
 const { setupTestDBPath } = require('../testUtils');
 const { waitFor } = require('../waitFor.js');
 const { table } = require('#src/resources/databases');
+const { transaction } = require('#src/resources/transaction');
 const { Resource } = require('#src/resources/Resource');
 const { INVALIDATED } = require('#src/resources/Table');
 const { invalidateRecords } = require('#src/resources/invalidateOperation');
@@ -30,6 +31,7 @@ describe('invalidate operation', function () {
 	let failureCode;
 	let failureStatus;
 	let declining;
+	let expiring;
 
 	before(async function () {
 		setupTestDBPath();
@@ -37,6 +39,9 @@ describe('invalidate operation', function () {
 		const attributes = [
 			{ name: 'id', isPrimaryKey: true },
 			{ name: 'name', indexed: true },
+			{ name: 'category', indexed: true },
+			{ name: 'note' },
+			{ name: 'label', computed: true },
 		];
 		Cached = table({ table: 'InvalidateCached', database: DATABASE, attributes });
 		Plain = table({ table: 'InvalidatePlain', database: DATABASE, attributes });
@@ -61,6 +66,7 @@ describe('invalidate operation', function () {
 				async get() {
 					const id = this.getId();
 					sourceCalls.push(id);
+					if (expiring.has(id)) this.getContext().expiresAt = Date.now() + expiring.get(id);
 					// read before waiting, as a source request in flight has already read the origin
 					const record = origin.get(id);
 					if (held) await held.promise;
@@ -85,9 +91,15 @@ describe('invalidate operation', function () {
 		failureCode = undefined;
 		failureStatus = undefined;
 		declining = false;
-		// Fill the cache for 1 and 2 only. A fill commits, then releases its record lock, after the read
-		// returns, and a no-cache read that finds the lock held takes that fill's result instead of calling the source.
-		for (const id of [1, 2]) {
+		expiring = new Map();
+		// Fill the cache for 1 and 2 only.
+		await fill([1, 2]);
+	});
+
+	// A fill commits, then releases its record lock, after the read returns, and a no-cache read that finds the lock
+	// held takes that fill's result instead of calling the source.
+	async function fill(ids) {
+		for (const id of ids) {
 			await Cached.get(id, { noCache: true });
 			await waitFor(() => {
 				const entry = Cached.primaryStore.getEntry(id);
@@ -99,7 +111,18 @@ describe('invalidate operation', function () {
 			});
 		}
 		sourceCalls = [];
-	});
+	}
+
+	// replaces a static method of the table for one test; the returned function puts it back
+	function replaceStatic(name, replacement) {
+		const own = Object.getOwnPropertyDescriptor(Cached, name);
+		const original = Cached[name];
+		Cached[name] = replacement(original);
+		return () => {
+			if (own) Object.defineProperty(Cached, name, own);
+			else delete Cached[name];
+		};
+	}
 
 	// a fill still holding its lock would hand its result to the next test's refill
 	afterEach(async function () {
@@ -376,10 +399,10 @@ describe('invalidate operation', function () {
 		assert.ok(!(Cached.primaryStore.getEntry(1).metadataFlags & INVALIDATED));
 	});
 
-	it('requires ids', async function () {
+	it('requires ids or conditions', async function () {
 		await assert.rejects(invalidateRecords(request({})), (error) => {
 			assert.strictEqual(error.statusCode, 400);
-			assert.match(error.message, /ids/);
+			assert.match(error.message, /Either 'ids' or 'conditions' is required/);
 			return true;
 		});
 	});
@@ -388,6 +411,266 @@ describe('invalidate operation', function () {
 		await assert.rejects(invalidateRecords(request({ table: 'NoSuchTable', ids: [1] })), { statusCode: 404 });
 		await assert.rejects(invalidateRecords(request({ database: 'noSuchDatabase', ids: [1] })), {
 			statusCode: 404,
+		});
+	});
+
+	describe('in batches', function () {
+		// ids no other test reads; each test stores them again, as complete copies
+		const ids = Array.from({ length: 1001 }, (_, index) => 1001 + index);
+		const isInvalidated = (id) => Boolean(Cached.primaryStore.getEntry(id).metadataFlags & INVALIDATED);
+		beforeEach(async function () {
+			await transaction(async () => {
+				for (const id of ids) await Cached.put({ id, name: `record ${id}` });
+			});
+		});
+		function replaceInvalidate(beforeInvalidating) {
+			return replaceStatic(
+				'invalidate',
+				(invalidate) =>
+					async function (id, context) {
+						await beforeInvalidating(id, context);
+						return invalidate.call(this, id, context);
+					}
+			);
+		}
+
+		it('invalidates a long list of records in batches, each in its own transaction', async function () {
+			const contexts = new Set();
+			const restore = replaceInvalidate((_id, context) => contexts.add(context));
+			try {
+				const result = await invalidateRecords(request({ ids }));
+				assert.strictEqual(result.invalidated_hashes.length, 1001);
+				assert.deepStrictEqual(result.failed_hashes, []);
+				assert.strictEqual(contexts.size, 2);
+				assert.ok(ids.every(isInvalidated));
+			} finally {
+				restore();
+			}
+		});
+
+		it('reports the batches it committed when a later one fails', async function () {
+			const restore = replaceInvalidate((id) => {
+				if (id === ids[1000]) throw new Error('invalidation failed');
+			});
+			try {
+				const result = await invalidateRecords(request({ ids }));
+				assert.deepStrictEqual(result.invalidated_hashes, ids.slice(0, 1000));
+				assert.deepStrictEqual(result.failed_hashes, [ids[1000]]);
+				assert.strictEqual(result.message, '1000 of 1001 records successfully invalidated, 1 could not be invalidated');
+				assert.ok(!isInvalidated(ids[1000]));
+			} finally {
+				restore();
+			}
+		});
+
+		it('fails as a whole when its first batch fails, invalidating nothing', async function () {
+			const restore = replaceInvalidate((id) => {
+				if (id === ids[1]) throw new Error('invalidation failed');
+			});
+			try {
+				await assert.rejects(invalidateRecords(request({ ids })), /invalidation failed/);
+				assert.ok(!isInvalidated(ids[0]));
+			} finally {
+				restore();
+			}
+		});
+
+		it('stops starting batches when it runs out of time, and reports the records it did not reach', async function () {
+			const configured = env.get(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT);
+			env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, 100);
+			// the first batch outlasts the time left
+			const restore = replaceInvalidate((id) => id === ids[0] && new Promise((resolve) => setTimeout(resolve, 150)));
+			try {
+				const result = await invalidateRecords(request({ ids }));
+				assert.deepStrictEqual(result.invalidated_hashes, ids.slice(0, 1000));
+				assert.deepStrictEqual(result.failed_hashes, [ids[1000]]);
+				assert.ok(!isInvalidated(ids[1000]));
+			} finally {
+				restore();
+				env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, configured);
+			}
+		});
+	});
+
+	describe('by conditions', function () {
+		// each test uses its own categories, as the records stay cached across tests
+		async function cacheRecords(records) {
+			for (const record of records) origin.set(record.id, record);
+			await fill(records.map((record) => record.id));
+		}
+		const toys = (category) => [{ attribute: 'category', comparator: 'equals', value: category }];
+		const sorted = (ids) => [...ids].sort((a, b) => a - b);
+
+		it('invalidates the cached records that match, without calling the source', async function () {
+			await cacheRecords([
+				{ id: 201, name: 'record 201', category: 'toys-a' },
+				{ id: 202, name: 'record 202', category: 'toys-a' },
+				{ id: 203, name: 'record 203', category: 'games-a' },
+			]);
+			// known to the source, but not cached here
+			origin.set(204, { id: 204, name: 'record 204', category: 'toys-a' });
+			const result = await invalidateRecords(request({ conditions: toys('toys-a') }));
+			assert.deepStrictEqual(sorted(result.invalidated_hashes), [201, 202]);
+			assert.deepStrictEqual(result.skipped_hashes, []);
+			assert.strictEqual(result.message, '2 of 2 records successfully invalidated');
+			assert.deepStrictEqual(sourceCalls, []);
+			assert.strictEqual(cachedName(201), undefined);
+			assert.strictEqual(cachedName(203), 'record 203');
+		});
+
+		it('with refresh, reloads the cached records that match', async function () {
+			await cacheRecords([
+				{ id: 211, name: 'record 211', category: 'toys-b' },
+				{ id: 212, name: 'record 212', category: 'games-b' },
+			]);
+			origin.set(211, { id: 211, name: 'record 211, updated', category: 'toys-b' });
+			const result = await invalidateRecords(request({ conditions: toys('toys-b'), refresh: true }));
+			assert.deepStrictEqual(result.refreshed_hashes, [211]);
+			assert.deepStrictEqual(sourceCalls, [211]);
+			assert.strictEqual(cachedName(211), 'record 211, updated');
+		});
+
+		it('combines conditions with an operator and nested groups', async function () {
+			await cacheRecords([
+				{ id: 221, name: 'record 221', category: 'toys-c', note: 'red' },
+				{ id: 222, name: 'record 222', category: 'toys-c', note: 'blue' },
+				{ id: 223, name: 'record 223', category: 'games-c' },
+				{ id: 224, name: 'record 224', category: 'puzzles-c' },
+			]);
+			const result = await invalidateRecords(
+				request({
+					operator: 'OR',
+					conditions: [
+						{ attribute: 'category', value: 'games-c' },
+						{
+							operator: 'and',
+							conditions: [
+								{ attribute: 'category', comparator: 'equals', value: 'toys-c' },
+								{ attribute: 'note', comparator: 'equals', value: 'red' },
+							],
+						},
+					],
+				})
+			);
+			assert.deepStrictEqual(sorted(result.invalidated_hashes), [221, 223]);
+		});
+
+		it('reports empty lists when nothing matches', async function () {
+			const result = await invalidateRecords(request({ conditions: toys('no-such-category') }));
+			assert.deepStrictEqual(result.invalidated_hashes, []);
+			assert.deepStrictEqual(result.skipped_hashes, []);
+			assert.strictEqual(result.message, '0 of 0 records successfully invalidated');
+		});
+
+		it('selects an expired cached copy by its stored values', async function () {
+			expiring.set(231, 1);
+			await cacheRecords([{ id: 231, name: 'record 231', category: 'toys-d' }]);
+			await waitFor(() => Cached.primaryStore.getEntry(231).expiresAt < Date.now());
+			const result = await invalidateRecords(request({ conditions: toys('toys-d') }));
+			assert.deepStrictEqual(result.invalidated_hashes, [231]);
+			assert.deepStrictEqual(sourceCalls, []);
+		});
+
+		it('does not select an invalidated record, whose stub could not be judged by an unindexed attribute', async function () {
+			await cacheRecords([
+				{ id: 241, name: 'record 241', category: 'toys-e', note: 'keep' },
+				{ id: 242, name: 'record 242', category: 'toys-e', note: 'other' },
+			]);
+			await invalidateRecords(request({ ids: [241] }));
+			// the stub keeps its indexed category, and has no note, so it passes either selection
+			const selections = [
+				toys('toys-e'),
+				[...toys('toys-e'), { attribute: 'note', comparator: 'not_equal', value: 'keep' }],
+			];
+			for (const conditions of selections) {
+				for (const refresh of [false, true]) {
+					await fill([242]);
+					const result = await invalidateRecords(request({ conditions, refresh }));
+					assert.deepStrictEqual(result[refresh ? 'refreshed_hashes' : 'invalidated_hashes'], [242]);
+					assert.deepStrictEqual(result.skipped_hashes, []);
+					assert.deepStrictEqual(sourceCalls, refresh ? [242] : []);
+				}
+			}
+			assert.strictEqual(cachedName(241), undefined);
+		});
+
+		it('refuses a selection that runs out of time, changing nothing', async function () {
+			await cacheRecords([{ id: 251, name: 'record 251', category: 'toys-f' }]);
+			let closed = false;
+			const restore = replaceStatic(
+				'search',
+				(search) =>
+					async function (...args) {
+						const results = await search.apply(this, args);
+						return {
+							[Symbol.asyncIterator]() {
+								const iterator = results[Symbol.asyncIterator]();
+								return {
+									next: () => new Promise((resolve) => setTimeout(resolve, 200)).then(() => iterator.next()),
+									return: (value) => {
+										closed = true;
+										return iterator.return?.(value) ?? { done: true, value };
+									},
+								};
+							},
+						};
+					}
+			);
+			const configured = env.get(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT);
+			env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, 50);
+			try {
+				for (const refresh of [false, true]) {
+					await assert.rejects(invalidateRecords(request({ conditions: toys('toys-f'), refresh })), (error) => {
+						assert.strictEqual(error.statusCode, 503);
+						assert.match(error.message, /ran out of time/);
+						return true;
+					});
+				}
+			} finally {
+				restore();
+				env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, configured);
+			}
+			assert.ok(closed);
+			assert.strictEqual(cachedName(251), 'record 251');
+			assert.deepStrictEqual(sourceCalls, []);
+		});
+
+		it('refuses a condition on an attribute the table does not store', async function () {
+			for (const attribute of ['label', 'nonexistent']) {
+				await assert.rejects(
+					invalidateRecords(request({ conditions: [{ attribute, comparator: 'equals', value: 'x' }] })),
+					(error) => {
+						assert.strictEqual(error.statusCode, 400);
+						assert.match(error.message, new RegExp(`Attribute '${attribute}' is not a stored attribute`));
+						return true;
+					}
+				);
+			}
+		});
+
+		it('refuses requests it can not select by', async function () {
+			const condition = { attribute: 'category', comparator: 'equals', value: 'toys' };
+			const refused = {
+				'both ids and conditions': { ids: [1], conditions: [condition] },
+				'neither ids nor conditions': {},
+				'empty conditions': { conditions: [] },
+				'an empty group': { conditions: [{ conditions: [] }] },
+				'a group naming a related table': { conditions: [{ attribute: 'brand', conditions: [condition] }] },
+				'an attribute path': { conditions: [{ ...condition, attribute: ['brand', 'name'] }] },
+				'a full-text comparator': { conditions: [{ ...condition, comparator: 'matches' }] },
+				'a search-only key': { conditions: [{ ...condition, search_attribute: 'note' }] },
+				'a limit': { conditions: [condition], limit: 5 },
+				'a sort': { conditions: [condition], sort: { attribute: 'id' } },
+				'an operator with ids': { ids: [1], operator: 'and' },
+			};
+			for (const [description, fields] of Object.entries(refused)) {
+				await assert.rejects(invalidateRecords(request(fields)), (error) => {
+					assert.strictEqual(error.statusCode, 400, description);
+					return true;
+				});
+			}
+			assert.deepStrictEqual(sourceCalls, []);
+			assert.strictEqual(cachedName(1), 'one');
 		});
 	});
 
@@ -403,9 +686,9 @@ describe('invalidate operation', function () {
 			global.hdb_schema = priorSchema;
 		});
 
-		function asRole(tablePermissions) {
+		function asRole(tablePermissions, fields = { ids: [1] }) {
 			return {
-				...request({ ids: [1] }),
+				...request(fields),
 				hdb_user: {
 					username: 'invalidate_tester',
 					active: true,
@@ -441,6 +724,67 @@ describe('invalidate operation', function () {
 			const unreadable = verifyPerms(asRole({ read: false, update: true }), invalidateRecords.name);
 			assert.deepStrictEqual(unreadable?.unauthorized_access?.[0]?.required_table_permissions, ['read']);
 			assert.strictEqual(verifyPerms(asRole({ update: true }), invalidateRecords.name), null);
+		});
+
+		it('passes the check a worker runs again on a forwarded request, before that worker has set its global schema', async function () {
+			const { operationExecuteRequestHandler } = require('#src/server/serverHelpers/registeredOperations');
+			const sent = [];
+			const originalThreads = global.threads;
+			global.threads = {
+				sendToThread(_threadId, message) {
+					sent.push(message);
+					return true;
+				},
+			};
+			const schema = global.hdb_schema;
+			// a worker that serves no operations API never sets it
+			delete global.hdb_schema;
+			try {
+				await operationExecuteRequestHandler({
+					message: { requestId: 1, body: asRole({ update: true }), originator: 1 },
+				});
+				assert.deepStrictEqual(sent[0].message.error, undefined);
+				assert.deepStrictEqual(sent[0].message.result.invalidated_hashes, [1]);
+			} finally {
+				global.threads = originalThreads;
+				global.hdb_schema = schema;
+			}
+		});
+
+		describe('selecting by conditions', function () {
+			const attribute = (attribute_name, read, update = false) => ({ attribute_name, read, insert: false, update });
+			const byCategory = {
+				conditions: [{ operator: 'and', conditions: [{ attribute: 'category', comparator: 'equals', value: 'x' }] }],
+			};
+			function deniedAttributes(attributePermissions) {
+				const denied = verifyPerms(
+					asRole({ update: true, attribute_permissions: attributePermissions }, byCategory),
+					invalidateRecords.name
+				);
+				return denied && [...denied.unauthorized_access, ...denied.invalid_schema_items];
+			}
+
+			it('needs read, not update, on the condition attributes and the primary key', function () {
+				assert.strictEqual(deniedAttributes([attribute('id', true), attribute('category', true)]), null);
+			});
+
+			it('is refused a condition on an attribute the role can not read', function () {
+				const [denied] = deniedAttributes([attribute('id', true), attribute('category', false, true)]);
+				assert.deepEqual(denied.required_attribute_permissions, [
+					{ attribute_name: 'category', required_permissions: ['read'] },
+				]);
+				// with no permission on it at all, the attribute is hidden
+				assert.deepStrictEqual(deniedAttributes([attribute('id', true), attribute('category', false)]), [
+					`Attribute 'category' does not exist on '${DATABASE}.InvalidateCached'`,
+				]);
+			});
+
+			it('is refused when the role can not read the primary key the response lists', function () {
+				const [denied] = deniedAttributes([attribute('id', false, true), attribute('category', true)]);
+				assert.deepEqual(denied.required_attribute_permissions, [
+					{ attribute_name: 'id', required_permissions: ['read'] },
+				]);
+			});
 		});
 	});
 });

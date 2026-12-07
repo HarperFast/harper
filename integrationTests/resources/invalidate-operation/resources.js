@@ -11,7 +11,8 @@ Product.sourcedFrom(
 		async get() {
 			calls++;
 			if (hold) await new Promise((resolve) => held.push(resolve));
-			return { id: this.getId(), price, loads: calls };
+			const id = this.getId();
+			return { id, price, loads: calls, category: String(id).split('-')[0] };
 		}
 	}
 );
