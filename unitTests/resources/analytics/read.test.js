@@ -693,6 +693,17 @@ describe('bucketResults', () => {
 		assert.equal(folded[0].bucketRows, 3);
 	});
 
+	it('does not count a row from the regime a bucket has already left', async () => {
+		const rows = [
+			{ id: [HOUR + 1, 1], metric: 'm', count: 3 },
+			{ id: [HOUR, 1], metric: 'm', cumulative: true, value: '7' },
+		];
+
+		const folded = await collect(bucketResults(rows, HOUR, false));
+
+		assert.deepEqual(folded, [{ id: [HOUR, 1], metric: 'm', count: 3, bucketRows: 1 }]);
+	});
+
 	it('skips a malformed element instead of failing the stream', async () => {
 		const rows = [null, 'x', { id: HOUR, metric: 'm', node: 'peer', value: 1, bucketRows: Infinity }];
 
