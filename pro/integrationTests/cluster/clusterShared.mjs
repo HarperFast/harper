@@ -357,9 +357,8 @@ export async function pollHealth(node, { retries = 60, intervalMs = 2000 } = {})
 }
 
 /**
- * Poll `cluster_status` on `receiver` until it reports a `lastReceivedVersion` for
- * `source` greater than the version captured *now* on `source` itself. Returns the
- * final receiver-side version when caught up, throws on timeout.
+ * `after()` for a suite that restarts nodes: `stopNodeProcess` then `teardownHarper` on each node.
+ * Every step is attempted on every node, and every error is rethrown together rather than logged.
  *
  * @param {Array<Object|undefined>} nodes - unstarted (undefined) entries are skipped
  */
