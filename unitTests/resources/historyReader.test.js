@@ -988,9 +988,10 @@ describe('bounded history readers', function () {
 		}
 	});
 
+	// the first two reads are the wrapper's load and the subscription's own entry read; the rebuilds follow
 	for (const [patches, raiseAt] of [
 		[300, 150],
-		[2, 2],
+		[2, 3],
 	]) {
 		it(`refuses a record resume when the floor passes what its values read while they are computed (${patches} patch(es))`, async function () {
 			if (lmdb) this.skip();
