@@ -490,6 +490,29 @@ describe('invalidate operation', function () {
 		}
 	});
 
+	it('with refresh, lets other work run during a long run of records it has nothing to refresh', async function () {
+		// more than the refresh's concurrent workers take in the turn that starts them
+		const ids = Array.from({ length: 10_000 }, (_, index) => 500_000 + index);
+		const store = Cached.primaryStore;
+		const own = Object.getOwnPropertyDescriptor(store, 'getEntry');
+		const getEntry = store.getEntry;
+		let otherWorkRan = false;
+		let ranDuringRefresh;
+		store.getEntry = function (id, ...rest) {
+			if (id === ids[0]) setImmediate(() => (otherWorkRan = true));
+			if (id === ids.at(-1)) ranDuringRefresh = otherWorkRan;
+			return getEntry.call(this, id, ...rest);
+		};
+		try {
+			const result = await invalidateRecords(request({ ids, refresh: true }));
+			assert.strictEqual(result.skipped_hashes.length, ids.length);
+			assert.strictEqual(ranDuringRefresh, true);
+		} finally {
+			if (own) Object.defineProperty(store, 'getEntry', own);
+			else delete store.getEntry;
+		}
+	});
+
 	it('calls the source for no reload whose deadline passed while the source said whether it was available', async function () {
 		availableDelay = 80;
 		await assert.rejects(Cached.reloadFromSource(1, {}, Date.now() + 30), (error) => error.statusCode === 503);
@@ -1125,6 +1148,23 @@ describe('invalidate operation', function () {
 				assert.strictEqual(result.message, '1 of 1 record successfully invalidated');
 			} finally {
 				restore();
+			}
+		});
+
+		it('selects under a timeout too long for a timer to hold', async function () {
+			await cacheRecords([{ id: 262, name: 'record 262', category: 'toys-i' }]);
+			const configured = env.get(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT);
+			env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, 2 ** 32);
+			const restore = replaceStatic(
+				'search',
+				() => () => new Promise((resolve) => setTimeout(() => resolve([{ id: 262 }]), 20))
+			);
+			try {
+				const result = await invalidateRecords(request({ conditions: toys('toys-i') }));
+				assert.deepStrictEqual(result.invalidated_hashes, [262]);
+			} finally {
+				restore();
+				env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, configured);
 			}
 		});
 
