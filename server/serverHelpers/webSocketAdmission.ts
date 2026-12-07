@@ -12,7 +12,7 @@ export const UNDECODABLE_MESSAGE_REASON = 'A message could not be decoded';
 
 const WEBSOCKET_CLOSED = 3;
 
-/** The returned function takes a pre-verdict frame's length, and returns false once the budget is spent. */
+/** The returned function is given each pre-verdict frame's length, and returns false once the budget is spent. */
 export function preVerdictBudget(): (frameLength: number) => boolean {
 	let bytes = 0;
 	let frames = 0;

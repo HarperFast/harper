@@ -146,7 +146,10 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					return next(ws, request, chainCompletion);
 				}
 				// the HTTP listener stays open through every shutdown drain, so a draining worker still receives these
-				if (draining) return closeAndStopReading(ws, WEBSOCKET_GOING_AWAY, 'Server shutting down');
+				if (draining) {
+					ws.on('error', logWebSocketError);
+					return closeAndStopReading(ws, WEBSOCKET_GOING_AWAY, 'Server shutting down');
+				}
 
 				emitEvent('connection', ws);
 				mqttLog.debug?.('Received WebSocket connection for MQTT from', ws._socket.remoteAddress);
@@ -165,8 +168,8 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				const rawSocket = ws._socket;
 				const send = !isBun && typeof rawSocket?.cork === 'function' ? holdingWriter(rawSocket, sendFrame) : sendFrame;
 				const { onMessage, onClose } = onSocket(ws, send, request, authenticated, mqttSettings);
-				// held unparsed until the verdict: a parsed packet costs more than its bytes, and each one
-				// would wait on the verdict in a handler of its own
+				// unparsed until the verdict: a parsed packet costs more than its bytes, and each would wait
+				// on the verdict in a handler of its own
 				let heldFrames: Buffer[] | undefined = [];
 				const withinPreVerdictBudget = preVerdictBudget();
 				const holdFrame = (data) => {
@@ -184,12 +187,15 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				authenticated.then(
 					() => {
 						const admittedFrames = heldFrames;
-						// refused over the budget, or the peer left
 						if (!admittedFrames) return;
 						heldFrames = undefined;
-						ws.on('message', onMessage);
 						ws.removeListener('message', holdFrame);
-						for (const frame of admittedFrames) onMessage(frame);
+						ws.on('message', onMessage);
+						for (const frame of admittedFrames) {
+							// a held packet can close the connection, and a shutdown can overtake the verdict
+							if (ws.readyState > WEBSOCKET_OPEN) break;
+							onMessage(frame);
+						}
 					},
 					(error) => {
 						if (!heldFrames) return;
@@ -307,6 +313,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 }
 const SERVER_SHUTTING_DOWN = 0x8b; // MQTT v5 DISCONNECT reason code
 const WEBSOCKET_GOING_AWAY = 1001;
+const WEBSOCKET_OPEN = 1;
 const REASON_STRING_LIMIT = 256; // bytes
 /** Fixed header, message id and reason code, plus the property identifier and its length prefix. */
 const ACK_PACKET_OVERHEAD = 16;
@@ -645,7 +652,7 @@ function closeSocket(socket) {
 	return socket.close ? socket.close() : socket.end();
 }
 function parseFailed(socket, error) {
-	mqttLog.warn?.('MQTT parsing error, closing connection:', error.message);
+	mqttLog.warn?.('MQTT parsing error, closing connection:', error?.message);
 	if (socket?.destroy) socket.destroy();
 	else socket?.terminate();
 }

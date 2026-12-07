@@ -64,6 +64,7 @@ function mqttListener() {
 		options: { getAll: () => ({ webSocket: {} }) },
 		server: { ws: (fn) => ((listener = fn), []), socket: () => ({}), mqtt },
 	});
+	listener.events = mqtt.events;
 	return listener;
 }
 
@@ -178,7 +179,8 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 				'\r\n'
 		);
 		await withDeadline(new Promise((resolve) => socket.once('data', resolve)), 'the handshake response');
-		socket.ended = new Promise((resolve) => socket.once('close', resolve));
+		socket.ended = withDeadline(new Promise((resolve) => socket.once('close', resolve)), 'the peer socket to close');
+		socket.ended.catch(() => {});
 		return socket;
 	}
 
@@ -192,8 +194,10 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 		while (!socket.destroyed && Date.now() - started < DEADLINE_MS) {
 			const flushed = socket.write(frame);
 			sent += frame.length;
-			if (!flushed) await Promise.race([new Promise((resolve) => socket.once('drain', resolve)), socket.ended]);
-			else await new Promise((resolve) => setImmediate(resolve));
+			// a socket the server neither reads nor closes rejects here, and the loop ends on its deadline
+			if (!flushed) {
+				await Promise.race([new Promise((resolve) => socket.once('drain', resolve)), socket.ended]).catch(() => {});
+			} else await new Promise((resolve) => setImmediate(resolve));
 		}
 		return { sent, elapsed: Date.now() - started };
 	}
@@ -274,7 +278,7 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 			const peer = await connectDeafPeer();
 			const started = Date.now();
 
-			await withDeadline(peer.ended, 'the grace period to end the connection');
+			await peer.ended;
 
 			const elapsed = Date.now() - started;
 			assert.ok(elapsed < REFUSED_CLOSE_GRACE_MS + 3000, `expected the grace period, took ${elapsed} ms`);
@@ -461,22 +465,20 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 			const listener = mqttListener();
 			let admit;
 			accept = (ws, request) => listener(ws, request, new Promise((resolve) => (admit = resolve)), () => {});
+			let connected = 0;
+			listener.events.on('connected', () => connected++);
 			const peer = await connectDeafPeer('/', 'mqtt');
-			const replies = [];
-			peer.on('data', (data) => replies.push(data));
 			peer.write(clientFrame(connectPacket('frame-admission-refused-connect'), 2));
 			// with the CONNECT, the last of these crosses the limit, and nothing follows it
 			for (let sent = 0; sent < PRE_VERDICT_MAX_BYTES; sent += MEBIBYTE) {
 				peer.write(clientFrame(publishPacket(MEBIBYTE), 2));
 			}
 			await waitFor(() => serverSockets[0].ws.readyState === WebSocket.CLOSING);
-			await waitFor(() => replies.length > 0);
-			const closeFrameBytes = Buffer.concat(replies).length;
 
 			admit();
 			await new Promise((resolve) => setTimeout(resolve, 50));
 
-			assert.strictEqual(Buffer.concat(replies).length, closeFrameBytes, 'no CONNACK follows the close frame');
+			assert.strictEqual(connected, 0, 'the held CONNECT made no session');
 		});
 
 		it('holds many small packets sent before the verdict, and answers them once admitted', async () => {

@@ -130,10 +130,12 @@ A peer that ignored the close therefore filled REST's incoming queue and ended t
   unauthenticated byte reaches a REST deserializer, and no MQTT packet is parsed into a handler that
   waits on the verdict, which would cost far more than its bytes. The listener is swapped at
   admission, so an admitted message pays nothing for the gate.
-- Every close the server starts goes through `closeAndStopReading()`, which removes the message
-  listener and terminates a peer that outlasts `REFUSED_CLOSE_GRACE_MS` or sends more than
-  `REFUSED_MAX_DISCARDED_BYTES`. A bare `ws.close()` reopens the hole. REST also rechecks `refused`
-  wherever it rechecks `closed`: the socket is CLOSING, not closed, until the peer answers.
+- Every close the two listeners start themselves goes through `closeAndStopReading()`, which removes
+  the message listener and terminates a peer that outlasts `REFUSED_CLOSE_GRACE_MS` or sends more
+  than `REFUSED_MAX_DISCARDED_BYTES`. A bare `ws.close()` there reopens the hole. REST also rechecks
+  `refused` wherever it rechecks `closed`: the socket is CLOSING, not closed, until the peer answers.
+  Closes an MQTT session makes (`closeSocket`) stay bare: its parser ends a connection that sends a
+  packet with no session.
 - A REST frame that fails to decode closes its connection with 1007 and a fixed reason; a throw from
   a `message` listener is an uncaught exception in the worker. MQTT parse failures terminate
   (`parseFailed`).

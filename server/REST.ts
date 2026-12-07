@@ -956,7 +956,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				harperLogger.warn(errorForLog(error));
 			});
 			let deserializer;
-			// held undecoded until the verdict, so a peer the server goes on to refuse reaches no deserializer
+			// undecoded until the verdict: a peer the server goes on to refuse reaches no deserializer
 			let heldFrames: Buffer[] | undefined = [];
 			const withinPreVerdictBudget = preVerdictBudget();
 			let refused = false;
@@ -974,7 +974,8 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 						);
 					data = deserializer(body);
 				} catch (error) {
-					harperLogger.info('Closing WebSocket connection, a message could not be decoded', errorForLog(error));
+					// the name only: a parser's message quotes the payload
+					harperLogger.info('Closing WebSocket connection, a message could not be decoded:', error?.name);
 					refuse(WEBSOCKET_INVALID_PAYLOAD, UNDECODABLE_MESSAGE_REASON);
 					return false;
 				}
@@ -1042,8 +1043,8 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					const admittedFrames = heldFrames;
 					heldFrames = undefined;
 					messageListener = deliver;
-					(ws as any).on('message', deliver);
 					(ws as any).removeListener('message', holdFrame);
+					(ws as any).on('message', deliver);
 					for (const body of admittedFrames) if (!deliver(body)) return;
 					const responseStream = await transaction(request, () => {
 						return resource.connect(resourceRequest, incomingMessages, request);
@@ -1054,8 +1055,9 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 						return;
 					}
 
-					let result;
-					while (!closed && !refused && !(result = await iterator.next()).done) {
+					while (!closed && !refused) {
+						const result = await iterator.next();
+						if (result.done || closed || refused) break;
 						const messageBinary = await serializeMessage(result.value, request);
 						if (closed || refused) break;
 						ws.send(messageBinary as string | Buffer<ArrayBuffer>);
@@ -1073,7 +1075,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					if (error.statusCode === 500) harperLogger.warn(errorForLog(error));
 					else harperLogger.info(errorForLog(error));
 				} else harperLogger.error(errorForLog(error));
-				if (!refused)
+				if (!refused && !closed)
 					refuse(
 						HTTP_TO_WEBSOCKET_CLOSE_CODES[error.statusCode] || // try to return a helpful code
 							1011, // otherwise generic internal error

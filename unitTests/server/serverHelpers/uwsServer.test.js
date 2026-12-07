@@ -14,6 +14,7 @@ const net = require('node:net');
 const { Readable } = require('node:stream');
 const { once } = require('node:events');
 const { waitFor } = require('../../waitFor.js');
+const { closeAndStopReading } = require('#src/server/serverHelpers/webSocketAdmission');
 
 async function getFreeTcpPort() {
 	const reservation = net.createServer();
@@ -888,6 +889,47 @@ try {
 				assert.notStrictEqual(code, 'no-close', 'oversized frame must close the connection');
 			} finally {
 				cappedServer.close();
+			}
+		});
+
+		it('reads nothing more from a connection closed with closeAndStopReading, and ends it', async function () {
+			const refusingPort = await getFreeTcpPort();
+			let framesAfterClose = 0;
+			const refusingServer = await createUwsServer({
+				host: '127.0.0.1',
+				port: refusingPort,
+				handler: async () => ({ status: 200, body: 'http' }),
+				wsHandler: (ws) => {
+					const onMessage = () => {};
+					ws.on('message', onMessage);
+					closeAndStopReading(ws, 1008, 'refused', onMessage);
+					ws.on('message', () => framesAfterClose++);
+				},
+			});
+			// a raw peer, which never answers the close frame and keeps writing
+			const peer = net.connect(refusingPort, '127.0.0.1');
+			try {
+				peer.on('error', () => {});
+				// flowing, or the socket never sees the server's FIN
+				peer.resume();
+				const ended = new Promise((resolve) => peer.once('close', () => resolve('closed')));
+				peer.write(
+					'GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+						'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n'
+				);
+				// a masked 100-byte text frame; the all-zero mask leaves the payload as written
+				const frame = Buffer.concat([Buffer.from([0x81, 0x80 | 100]), Buffer.alloc(4), Buffer.alloc(100, 0x78)]);
+				const flood = setInterval(() => !peer.destroyed && peer.write(frame), 5);
+				const outcome = await Promise.race([
+					ended,
+					new Promise((resolve) => setTimeout(() => resolve('still-open'), 2000).unref()),
+				]);
+				clearInterval(flood);
+				assert.strictEqual(outcome, 'closed', 'uWS ends a connection the server closed, without waiting on the peer');
+				assert.strictEqual(framesAfterClose, 0);
+			} finally {
+				peer.destroy();
+				refusingServer.close();
 			}
 		});
 
