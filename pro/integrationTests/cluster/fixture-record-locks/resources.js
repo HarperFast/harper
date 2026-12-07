@@ -173,3 +173,31 @@ export class LockControlEntries extends Resource {
 		return entries;
 	}
 }
+
+/**
+ * POST { databases }: for each named database's own-origin recovery epoch (pro/replication/ownOriginRecovery.ts),
+ * the peers with a clean or purged report for it. These are the rows `recoveryRangeFor` reads, so a start on the
+ * same boot asks every peer not listed here again. A database with no epoch answers null.
+ */
+export class OwnOriginRecovery extends Resource {
+	async post(data) {
+		const state = {};
+		for (const name of data.databases) {
+			let dbisDB;
+			for (const tableName in databases[name]) if ((dbisDB = databases[name][tableName]?.dbisDB)) break;
+			const epoch = dbisDB?.getSync(Symbol.for('ownOriginRecovery'));
+			if (typeof epoch?.before !== 'number') {
+				state[name] = null;
+				continue;
+			}
+			const reported = new Set();
+			for (const kind of ['ownOriginRecovered', 'ownOriginPurged']) {
+				const prefix = Symbol.for(kind);
+				for (const { key, value } of dbisDB.getRange({ start: [prefix], end: [prefix, Buffer.from([0xff])] }))
+					if (value?.epoch === epoch.before) reported.add(key[1]);
+			}
+			state[name] = { finished: epoch.finished === true, requiredPeers: epoch.requiredPeers, reported: [...reported] };
+		}
+		return state;
+	}
+}

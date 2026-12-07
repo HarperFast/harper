@@ -36,12 +36,14 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { readNodePid, sendOperation, stopNodeProcess, waitForCondition } from './clusterShared.mjs';
 import {
+	CONVERGE_TIMEOUT_MS,
 	DB,
 	bootstrapHomeMap,
 	call,
 	connectMesh,
 	counter,
 	keyHomedOn,
+	nodeNames,
 	putCounter,
 	restartStoppedNode,
 	startNode,
@@ -111,6 +113,30 @@ async function readCounters(node, ids) {
 	const values = {};
 	for (const id of ids) values[id] = (await counter(node, id, AbortSignal.timeout(10_000)))?.n;
 	return values;
+}
+
+/**
+ * Until each database `node` replicates holds a recovery report from every peer for its epoch: a start on the same
+ * boot asks any peer without one again. `waitForMesh` checks only the `data` socket and the lock needs only `data`'s
+ * reports, so a `system` socket to a restarted peer can still be in its reconnect backoff (up to 30 s) here.
+ */
+async function waitForRecoveryReports(node, peers) {
+	const replicated = [DB, 'system'];
+	let state;
+	await waitForCondition(
+		async (signal) => {
+			const response = await call(node, 'OwnOriginRecovery/', { databases: replicated }, signal);
+			assert.equal(response.status, 200, JSON.stringify(response.body));
+			state = response.body;
+			return replicated.every((database) => peers.every((peer) => state[database]?.reported.includes(peer)));
+		},
+		{
+			timeoutMs: CONVERGE_TIMEOUT_MS,
+			pollMs: 250,
+			description: () =>
+				`a recovery report from each of ${peers.join(', ')} for ${replicated.join(' and ')}: ${JSON.stringify(state)}`,
+		}
+	);
 }
 
 suite('power loss on the origin: own replicated writes come back from peers', { timeout: 900_000 }, (ctx) => {
@@ -353,6 +379,7 @@ suite('power loss on the origin: own replicated writes come back from peers', { 
 	test('a process restart on the same boot keeps the recovery done and admits own lineage at once', async (t) => {
 		if (!nodeA) return t.skip('RocksDB only');
 		assert.ok(recovered, 'runs only after A recovered');
+		await waitForRecoveryReports(nodeA, await nodeNames([nodeB, nodeC]));
 		const holdDir = await crashAndRestartA({ boot: SECOND_BOOT });
 		// lockKey's last grant was A's n=4, minted on this boot: a new epoch would hold it behind the parked report
 		const increment = await call(nodeA, 'LockedIncrement/', { id: lockKey, timeout: 10_000 });
