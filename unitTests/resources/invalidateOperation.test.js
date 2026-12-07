@@ -24,6 +24,7 @@ describe('invalidate operation', function () {
 	let Cached;
 	let Plain;
 	let Intermediate;
+	let WriteOnly;
 	let origin;
 	let sourceCalls;
 	let held;
@@ -54,6 +55,21 @@ describe('invalidate operation', function () {
 			},
 			{ intermediateSource: true }
 		);
+		// as a replicated table is, whose canonical source only takes writes
+		WriteOnly = table({ table: 'InvalidateWriteOnly', database: DATABASE, attributes });
+		WriteOnly.sourcedFrom(
+			class Peer extends Resource {
+				async get() {
+					return { id: this.getId(), name: 'peer' };
+				}
+			},
+			{ intermediateSource: true }
+		);
+		WriteOnly.sourcedFrom(
+			class Sink extends Resource {
+				static put() {}
+			}
+		);
 		Cached.sourcedFrom(
 			class Origin extends Resource {
 				static available() {
@@ -77,6 +93,7 @@ describe('invalidate operation', function () {
 			}
 		);
 		await Plain.put({ id: 1, name: 'plain' });
+		await WriteOnly.put({ id: 1, name: 'only copy' });
 	});
 
 	beforeEach(async function () {
@@ -246,7 +263,7 @@ describe('invalidate operation', function () {
 		const result = await invalidateRecords(request({ ids: [1, 2], refresh: true }));
 		assert.deepStrictEqual(result.refreshed_hashes, [2]);
 		assert.deepStrictEqual(result.failed_hashes, [1]);
-		assert.strictEqual(result.message, '1 of 2 records successfully refreshed, 1 failed to load from the source');
+		assert.strictEqual(result.message, '1 of 2 records successfully refreshed, 1 could not be refreshed');
 		failing.clear();
 		sourceCalls = [];
 		assert.strictEqual((await Cached.get(1)).name, 'one');
@@ -394,6 +411,19 @@ describe('invalidate operation', function () {
 				}
 			);
 		}
+	});
+
+	it('refuses a table whose canonical source can not load a record, though another source makes it caching', async function () {
+		assert.ok(WriteOnly.isCaching);
+		for (const refresh of [false, true]) {
+			await assert.rejects(invalidateRecords(request({ table: 'InvalidateWriteOnly', ids: [1], refresh })), (error) => {
+				assert.strictEqual(error.statusCode, 400);
+				assert.match(error.message, /has no source to reload records from/);
+				return true;
+			});
+		}
+		await assert.rejects(WriteOnly.reloadFromSource(1), /has no source to reload records from/);
+		assert.strictEqual(WriteOnly.primaryStore.getEntry(1)?.value?.name, 'only copy');
 	});
 
 	it('refuses an id that is not a primary key value, invalidating nothing', async function () {
@@ -686,6 +716,63 @@ describe('invalidate operation', function () {
 			} finally {
 				restore();
 				env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, configured);
+			}
+		});
+
+		it('closes a search that answers after its time is up', async function () {
+			let released = false;
+			const restore = replaceStatic('search', () => async () => {
+				await new Promise((resolve) => setTimeout(resolve, 150));
+				return { [Symbol.iterator]: () => [][Symbol.iterator](), onDone: () => (released = true) };
+			});
+			const configured = env.get(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT);
+			env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, 50);
+			try {
+				await assert.rejects(invalidateRecords(request({ conditions: toys('toys-g') })), (error) => {
+					assert.strictEqual(error.statusCode, 503);
+					return true;
+				});
+				await waitFor(() => released);
+			} finally {
+				restore();
+				env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, configured);
+			}
+		});
+
+		it('stops at its deadline when the timer fires before the clock reaches it', async function () {
+			const configured = env.get(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT);
+			env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, 50);
+			const started = performance.now();
+			const restore = replaceStatic('search', () => () => ({
+				*[Symbol.iterator]() {
+					for (let index = 0; performance.now() - started < 2000; index++) yield { id: -1 - index };
+				},
+			}));
+			const now = Date.now;
+			const frozen = now();
+			Date.now = () => frozen;
+			try {
+				await assert.rejects(invalidateRecords(request({ conditions: toys('toys-g') })), (error) => {
+					assert.strictEqual(error.statusCode, 503);
+					return true;
+				});
+				assert.ok(performance.now() - started < 1000, `answered after ${performance.now() - started}ms`);
+			} finally {
+				Date.now = now;
+				restore();
+				env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, configured);
+			}
+		});
+
+		it('selects a key the search yields twice once', async function () {
+			await cacheRecords([{ id: 261, name: 'record 261', category: 'toys-h' }]);
+			const restore = replaceStatic('search', () => () => [{ id: 261 }, { id: 261 }]);
+			try {
+				const result = await invalidateRecords(request({ conditions: toys('toys-h') }));
+				assert.deepStrictEqual(result.invalidated_hashes, [261]);
+				assert.strictEqual(result.message, '1 of 1 record successfully invalidated');
+			} finally {
+				restore();
 			}
 		});
 
