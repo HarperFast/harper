@@ -1384,17 +1384,20 @@ export function searchByIndex(
 				throw new ClientError(`Unknown query comparator "${comparator}"`);
 		}
 	let filter;
+	let truncated = false;
 	if (typeof start === 'string' && start.length > MAX_SEARCH_KEY_LENGTH) {
 		// if the key is too long, we need to truncate it and filter the results
 		start = start.slice(0, MAX_SEARCH_KEY_LENGTH) + OVERFLOW_MARKER;
 		exclusiveStart = false;
 		filter = filterByType(searchCondition, Table, null, filtered, isPrimaryKey);
+		truncated = true;
 	}
 	if (typeof end === 'string' && end.length > MAX_SEARCH_KEY_LENGTH) {
 		// if the key is too long, we need to truncate it and filter the results
 		end = end.slice(0, MAX_SEARCH_KEY_LENGTH) + OVERFLOW_MARKER;
 		inclusiveEnd = true;
 		filter = filter ?? filterByType(searchCondition, Table, null, filtered, isPrimaryKey);
+		truncated = true;
 	}
 	if (stringPrefix && index && !needFullScan) end = getStringPrefixUpperBound(start);
 	if (reverse) {
@@ -1453,12 +1456,17 @@ export function searchByIndex(
 		};
 <<<<<<< HEAD
 <<<<<<< HEAD
+<<<<<<< HEAD
 =======
 		if (readsUncachedKey && scansOneIndexedValue && !filter) {
 			// an equality names its one key, so a miss is that key, not an empty range
 =======
 		if (readsUncachedKey && scansOneIndexedValue && !filter && value != null) {
 >>>>>>> 7c6f6a66d (Keep query fills to forward edges and leave query deletes cache-only)
+=======
+		// a truncated range needs its filter, but the exact getEntry lookup reads a long key whole
+		if (readsUncachedKey && scansOneIndexedValue && (!filter || truncated) && value != null) {
+>>>>>>> 95e47cb18 (Fill a primary key longer than the index key limit from a query)
 			const entry = index.getEntry(value, { transaction });
 			const results: any = new ExtendedIterable([
 				entry && admits(entry) ? toEntry(entry) : uncachedEntry(value, entry ?? undefined),
