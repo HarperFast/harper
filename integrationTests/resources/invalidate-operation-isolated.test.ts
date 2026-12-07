@@ -142,19 +142,21 @@ suite('invalidate operation on an isolated application', { skip: UNSUPPORTED_HER
 			);
 			assert.strictEqual(byConditions.status, 200, JSON.stringify(byConditions.body));
 			assert.deepStrictEqual(byConditions.body.invalidated_hashes, ['preloaded']);
-			// reading it reloads it, and the reload commits after the read answers
-			await waitFor(() => storedLoads('preloaded'), { timeout: 30_000 });
-			await waitFor(
-				async () => {
-					const byIds = await operation(
-						{ operation: 'invalidate', database: 'data', table: 'Product', ids: ['preloaded'] },
-						scoped
-					);
-					assert.strictEqual(byIds.status, 200, JSON.stringify(byIds.body));
-					return byIds.body.invalidated_hashes.length === 1;
-				},
-				{ timeout: 30_000, interval: 100 }
+			// an operations API read can land on a worker without the table's source, which serves the stub as it is
+			const refreshed = await operation({
+				operation: 'invalidate',
+				database: 'data',
+				table: 'Product',
+				ids: ['preloaded'],
+				refresh: true,
+			});
+			assert.deepStrictEqual(refreshed.body.refreshed_hashes, ['preloaded'], JSON.stringify(refreshed.body));
+			const byIds = await operation(
+				{ operation: 'invalidate', database: 'data', table: 'Product', ids: ['preloaded'] },
+				scoped
 			);
+			assert.strictEqual(byIds.status, 200, JSON.stringify(byIds.body));
+			assert.deepStrictEqual(byIds.body.invalidated_hashes, ['preloaded']);
 		} finally {
 			await operation({ operation: 'drop_user', username });
 			await operation({ operation: 'drop_role', id: added.body.id ?? role });

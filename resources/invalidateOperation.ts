@@ -90,7 +90,6 @@ function unsupportedConditionAttribute(Table: any, conditions: any[]): string | 
  * stored copies only, never the source, and finishes before anything is invalidated.
  */
 async function selectCachedIds(Table: any, conditions: any[], operator: string, user: any, deadline: number) {
-	if (Date.now() >= deadline) throw selectionTimedOut(Table);
 	const primaryKey = Table.primaryKey;
 	// one replaceable waker: a race per read would leave a reaction on a shared timer promise for every match
 	let wake: ((value: typeof DEADLINE_PASSED) => void) | undefined;
@@ -118,6 +117,7 @@ async function selectCachedIds(Table: any, conditions: any[], operator: string, 
 	// a range over a multi-valued index yields a key once for each value that matches
 	const selected = new Set<unknown>();
 	try {
+		if (outOfTime()) throw selectionTimedOut(Table);
 		const searching = Table.search(
 			{ conditions, operator, select: [primaryKey], allowFullScan: true },
 			{ user, onlyIfCached: true, noCacheStore: true }
@@ -158,7 +158,7 @@ async function selectCachedIds(Table: any, conditions: any[], operator: string, 
 				try {
 					Promise.resolve(iterator.return?.()).catch(() => {});
 				} catch {}
-			} else if (!opening && results !== DEADLINE_PASSED) releaseLateSearch(results);
+			} else if (results !== undefined && !opening && results !== DEADLINE_PASSED) releaseLateSearch(results);
 		}
 		if (opening) releaseSearchOpening(opening, finished);
 	}
@@ -173,6 +173,7 @@ function releaseLateSearch(results: any): void {
 		}
 		const opening = searchOpening(results);
 		if (opening) return releaseSearchOpening(opening, false);
+		// a result with neither closes only through an iterator, which is taken here just to close it
 		const iterator = (results?.[Symbol.asyncIterator] ?? results?.[Symbol.iterator])?.call(results);
 		Promise.resolve(iterator?.return?.()).catch(() => {});
 	} catch (error) {
@@ -300,7 +301,7 @@ async function refreshRecords(
 					outcomes[index] = 'skipped';
 					continue;
 				}
-				await Table.reloadFromSource(id, { user });
+				await Table.reloadFromSource(id, { user }, startBy);
 				outcomes[index] = 'refreshed';
 			} catch (error) {
 				// a sealed request's ids stay out of the log, and the error names its id
