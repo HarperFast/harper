@@ -303,6 +303,13 @@ describe('Test serverUtilities.js module ', () => {
 			}
 		});
 
+		// Other suites in this process leave the main thread counted as a worker, which runs the handler in place.
+		function onMainThreadWithoutApplications() {
+			const wasWorker = manageThreads.getWorkerCount() !== undefined;
+			manageThreads.setMainIsWorker(false);
+			return () => manageThreads.setMainIsWorker(wasWorker);
+		}
+
 		// each Date.now() call a step later, so a send stamped on its own would carry its own time
 		function withSteppingClock(run, step = 100) {
 			const now = Date.now;
@@ -350,6 +357,7 @@ describe('Test serverUtilities.js module ', () => {
 			};
 			const fakeWorkers = [9_000_041, 9_000_042].map((threadId) => ({ name: 'http', admitted: true, threadId }));
 			manageThreads.workers.push(...fakeWorkers);
+			const restoreMainThread = onMainThreadWithoutApplications();
 			try {
 				const onWorker = registeredOperations.runOnApplicationWorker('test_application_send_time', () => {
 					throw new Error('ran on the main thread');
@@ -361,6 +369,7 @@ describe('Test serverUtilities.js module ', () => {
 				assert.strictEqual(sentMessages[1].message.sentAt, sentMessages[0].message.sentAt);
 			} finally {
 				for (const worker of fakeWorkers) manageThreads.workers.splice(manageThreads.workers.indexOf(worker), 1);
+				restoreMainThread();
 				global.threads = originalThreads;
 			}
 		});
@@ -376,6 +385,7 @@ describe('Test serverUtilities.js module ', () => {
 			};
 			const fakeWorker = { name: 'http', admitted: true, threadId: 9_000_051 };
 			manageThreads.workers.push(fakeWorker);
+			const restoreMainThread = onMainThreadWithoutApplications();
 			try {
 				const onWorker = registeredOperations.runOnApplicationWorker('test_application_send_budget', () => {
 					throw new Error('ran on the main thread');
@@ -395,6 +405,7 @@ describe('Test serverUtilities.js module ', () => {
 				assert.strictEqual(sentMessages.length, 0);
 			} finally {
 				manageThreads.workers.splice(manageThreads.workers.indexOf(fakeWorker), 1);
+				restoreMainThread();
 				global.threads = originalThreads;
 			}
 		});
