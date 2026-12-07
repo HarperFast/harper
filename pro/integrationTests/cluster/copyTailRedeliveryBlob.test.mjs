@@ -162,9 +162,9 @@ async function seedCommitted(A, id, expectedCount) {
 }
 
 /** Starts a write of `id` whose transaction stays open until `release()`; resolves once the write is staged. */
-async function holdWrite(ctx, A, id) {
-	const stagedFile = join(ctx.faultDir, `held-${id}-staged`);
-	const releaseFile = join(ctx.faultDir, `held-${id}-release`);
+async function holdWrite(ctx, A, id, table = 'LargeLocation') {
+	const stagedFile = join(ctx.faultDir, `held-${table}-${id}-staged`);
+	const releaseFile = join(ctx.faultDir, `held-${table}-${id}-release`);
 	const done = fetch(A.httpURL + '/HeldLocationWrite', {
 		signal: AbortSignal.timeout(300000),
 		method: 'POST',
@@ -172,7 +172,7 @@ async function holdWrite(ctx, A, id) {
 			'Content-Type': 'application/json',
 			'Authorization': 'Basic ' + Buffer.from(`${A.admin.username}:${A.admin.password}`).toString('base64'),
 		},
-		body: JSON.stringify({ id, stagedFile, releaseFile }),
+		body: JSON.stringify({ table, id, stagedFile, releaseFile }),
 	}).then(async (response) => {
 		const body = await response.text();
 		ok(response.ok, `HeldLocationWrite of ${id} failed: HTTP ${response.status} ${body}`);
@@ -189,12 +189,14 @@ async function holdWrite(ctx, A, id) {
 }
 
 /** Asserts A's log appended an entry for `id` after its highest key, which is what the copy's tail delivers. */
-async function assertAppendedAfterAnchor(A, id) {
-	const logOrder = await (await fetchWithRetry(A.httpURL + '/LargeLocationLogOrder', { retries: 3 })).json();
+async function assertAppendedAfterAnchor(A, id, table = 'LargeLocation') {
+	const logOrder = await (
+		await fetchWithRetry(`${A.httpURL}/LargeLocationLogOrder?table=${table}`, { retries: 3 })
+	).json();
 	const maxKeyAt = logOrder.reduce((best, entry, index) => (entry[1] > logOrder[best][1] ? index : best), 0);
 	const appendedAfterAnchor = logOrder.slice(maxKeyAt + 1).map(([recordId]) => recordId);
 	ok(
-		appendedAfterAnchor.includes(id),
+		appendedAfterAnchor.some((recordId) => JSON.stringify(recordId) === JSON.stringify(id)),
 		`A's log appended no entry for record ${id} after its highest key: [${JSON.stringify(logOrder)}]`
 	);
 }
@@ -335,3 +337,60 @@ suite(
 		});
 	}
 );
+
+// A composite primary key decodes to a fresh array per frame, so a stored blob re-encoded under it (an in-place
+// repair, or a borrowed alias) must pass the owning-record check by key value (#5261).
+const COMPOSITE_HELD = ['c', HELD_ID];
+
+suite('Copy tail re-delivery on a composite-key blob table (#5261)', { timeout: 600000, skip: isLMDB }, (ctx) => {
+	before(async () => {
+		// the walk's save of the held record fails, so its tail re-delivery repairs the stored blob in place
+		await startPair(ctx, { failSaves: [`${HELD_ID}:1`], slowMs: 0 });
+		const A = ctx.nodes[0];
+		const write = async (id) => {
+			const response = await fetch(A.httpURL + '/LocationWrite', {
+				signal: AbortSignal.timeout(60000),
+				method: 'POST',
+				headers: {
+					'Content-Type': 'application/json',
+					'Authorization': 'Basic ' + Buffer.from(`${A.admin.username}:${A.admin.password}`).toString('base64'),
+				},
+				body: JSON.stringify({ table: 'CompositeLocation', id }),
+			});
+			ok(response.ok, `LocationWrite of ${id} failed: HTTP ${response.status} ${await response.text()}`);
+		};
+		const release = await holdWrite(ctx, A, COMPOSITE_HELD, 'CompositeLocation');
+		for (let n = 0; n < BLOB_RECORDS; n++) if (n !== HELD_ID) await write(['c', n]);
+		await release();
+		await assertAppendedAfterAnchor(A, COMPOSITE_HELD, 'CompositeLocation');
+	});
+
+	after(() => stopPair(ctx));
+
+	test('a damaged composite-key row is repaired in place without failing the owning-record check', async () => {
+		const [A, B] = ctx.nodes;
+		await addB(ctx);
+		const count = async (node, signal) =>
+			(
+				await sendOperation(
+					node,
+					{ operation: 'describe_table', table: 'CompositeLocation', exact_count: true },
+					{ signal }
+				).catch(() => ({}))
+			).record_count;
+		const aCount = await count(A);
+		let bCount;
+		await waitForCondition(async (signal) => (bCount = await count(B, signal)) >= aCount, {
+			timeoutMs: 180000,
+			pollMs: 1000,
+			description: () => `B to copy every composite record (${bCount}/${aCount})`,
+		});
+		let bLog = '';
+		await waitForCondition(async () => /Repaired blob file in place/.test((bLog = await readLog(B))), {
+			timeoutMs: 120000,
+			pollMs: 1000,
+			description: () => `B to repair the held composite record's blob in place`,
+		});
+		ok(!/same blob in two different records/.test(bLog), 'a repaired blob failed its owning-record check on B');
+	});
+});
