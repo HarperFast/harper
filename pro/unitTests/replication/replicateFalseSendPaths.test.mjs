@@ -322,6 +322,30 @@ describe('replicate: false on the send paths (harper-pro#883)', function () {
 		});
 	}
 
+	it('a donor answers a repair request naming another copy by version and origin alone, streaming no bytes (harper#2134)', async () => {
+		const table = tables.ReplicateFalseBlobs;
+		const stored = table.primaryStore.getEntry('blob');
+		const ask = async (requestId, expectation) => {
+			const start = socket.sent.length;
+			socket.emit('message', encode([GET_RECORD, requestId, table.tableId, 'blob', table.tableName, expectation]));
+			await settle(socket, start + 1);
+			for (let turn = 0; turn < 50; turn++) await new Promise((resolve) => setImmediate(resolve));
+			const frames = socket.sent.slice(start);
+			return {
+				answer: frames.find((frame) => frame[0] === GET_RECORD_RESPONSE)?.[2],
+				chunks: frames.filter((frame) => frame[0] === BLOB_CHUNK).length,
+			};
+		};
+		const other = await ask(71, { version: stored.version - 1 });
+		assert.equal(other.answer.version, stored.version);
+		assert.ok(other.answer.originNode, 'the copy is named so the requester can classify it');
+		assert.equal(other.answer.value, undefined);
+		assert.equal(other.chunks, 0, 'no byte of a copy the requester cannot use is sent');
+		const named = await ask(72, { version: stored.version, originNode: other.answer.originNode });
+		assert.ok(named.answer.value, 'the named copy is answered in full');
+		assert.ok(named.chunks > 0, 'and its blob is streamed');
+	});
+
 	it("asks under this node's own table id for blob repair before receiving a usable subscription decoder", async () => {
 		const table = tables.ReplicateFalseShared;
 		const unknown = session.getRecord({ table, id: 'shared', entry: {}, blobRepairOnly: true });

@@ -84,6 +84,80 @@ function keyEncodable(value: unknown): unknown {
 	return value;
 }
 
+const MAX_TRACKED_FRAMES = 1024;
+
+/**
+ * Announces a receiver's blob gaps only once the frame holding the record has committed: the stored row
+ * is what a repair pairs the donor's bytes with. A gap whose frame is still applying waits for that
+ * frame's commit; one whose frame failed is never announced. Frames are numbered by the caller in
+ * arrival order. Both tables are bounded: a frame that never reports back is forgotten oldest-first.
+ */
+export function createFrameGapGate(announce: (gap: BlobBackfillRequest) => void, maxTracked = MAX_TRACKED_FRAMES) {
+	let lastCommitted = 0;
+	const parked = new Map<number, BlobBackfillRequest[]>();
+	const failed = new Set<number>();
+	const forgetOldest = (table: Map<number, unknown> | Set<number>) => {
+		if (table.size < maxTracked) return;
+		const oldest = table.keys().next();
+		if (!oldest.done) table.delete(oldest.value);
+	};
+	return {
+		committed(frame: number): void {
+			if (frame > lastCommitted) lastCommitted = frame;
+			if (parked.size === 0) return;
+			const gaps = parked.get(frame);
+			if (!gaps) return;
+			parked.delete(frame);
+			for (const gap of gaps) announce(gap);
+		},
+		/** `afterCommit`: the frame's rows committed and only a later step failed, so its gaps stand. */
+		failed(frame: number, afterCommit = false): void {
+			if (afterCommit) return;
+			if (parked.size > 0) parked.delete(frame);
+			forgetOldest(failed);
+			failed.add(frame);
+		},
+		gap(frame: number, gap: BlobBackfillRequest): 'announced' | 'parked' | 'dropped' {
+			if (failed.has(frame)) return 'dropped';
+			if (frame <= lastCommitted) {
+				announce(gap);
+				return 'announced';
+			}
+			let gaps = parked.get(frame);
+			if (!gaps) {
+				forgetOldest(parked);
+				parked.set(frame, (gaps = []));
+			}
+			gaps.push(gap);
+			return 'parked';
+		},
+	};
+}
+
+interface LockingStore {
+	tryLock?(key: string): unknown;
+	unlock?(key: string): unknown;
+}
+
+/**
+ * Run one backfill attempt under a lock every worker thread sees, so a gap relayed to several workers
+ * has one fetch in flight; a worker that finds the lock taken is told 'busy' and retries later.
+ */
+export async function runExclusiveBackfill<T>(
+	store: LockingStore | undefined,
+	request: BlobBackfillRequest,
+	attempt: () => Promise<T>
+): Promise<T | 'busy'> {
+	if (typeof store?.tryLock !== 'function') return attempt();
+	const lockKey = 'blob-backfill:' + Buffer.from(blobBackfillKey(request), 'latin1').toString('hex');
+	if (!store.tryLock(lockKey)) return 'busy';
+	try {
+		return await attempt();
+	} finally {
+		store.unlock?.(lockKey);
+	}
+}
+
 const isNewer = (candidate: number | undefined, current: number | undefined) =>
 	typeof candidate === 'number' && (typeof current !== 'number' || candidate > current);
 

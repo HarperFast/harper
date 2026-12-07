@@ -13,7 +13,12 @@ import harperLogger from '../../utility/logging/harper_logger.js';
 import type { Logger } from '../../utility/logging/logger.ts';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createBackoff, type Backoff } from './backoff.ts';
-import { createBlobBackfillQueue, type BlobBackfillOutcome, type BlobBackfillRequest } from './blobBackfill.ts';
+import {
+	createBlobBackfillQueue,
+	runExclusiveBackfill,
+	type BlobBackfillOutcome,
+	type BlobBackfillRequest,
+} from './blobBackfill.ts';
 import { createThrottleState, decideThrottledWarn } from './blobSendWarnThrottle.ts';
 
 const logger = harperLogger.forComponent('blob-repair').conditional as Logger;
@@ -289,8 +294,11 @@ async function backfillAttempt(request: BlobBackfillRequest): Promise<BlobBackfi
 	);
 	// a worker linked only to the source has nothing to ask; the relay reached the workers that do
 	if (!donors.some((connection) => connection.isConnected !== false)) return 'retry';
-	const outcome = await repairRecordBlobs(table, request.id, donors, { version: request.version });
+	const outcome = await runExclusiveBackfill(table.primaryStore?.rootStore ?? table.primaryStore, request, () =>
+		repairRecordBlobs(table, request.id, donors, { version: request.version })
+	);
 	switch (outcome) {
+		case 'busy':
 		case 'no-entry':
 		case 'stale':
 		case 'no-donor':

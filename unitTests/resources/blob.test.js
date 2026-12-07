@@ -2772,6 +2772,52 @@ describe('blobFileMissingOrIncomplete (copy-apply duplicate-repair gate, harper-
 		}
 	});
 
+	it('a repair the stored row stopped referencing during the transfer publishes nothing and leaves its reclamation queued (#2134)', async () => {
+		const { blob, filePath } = await savedBlob('repair-superseded-in-transfer');
+		const original = readFileSync(filePath);
+		stampHeaderType(filePath, 0xfe);
+		setDeletionDelay(300);
+		try {
+			let superseded = false;
+			const source = new PassThrough();
+			const repair = repairBlobFile(blob, source, original.length - 8, { stillReferenced: () => !superseded });
+			source.write(original.subarray(8, 1008));
+			await delay(20);
+			// a newer write lands mid-transfer: the record moves to another file and this one is queued
+			superseded = true;
+			deleteBlob(blob);
+			source.end(original.subarray(1008));
+			await assert.rejects(repair, { name: 'BlobRepairSupersededError' });
+			assert.strictEqual(existsSync(filePath + '.repair'), false);
+			await delay(600);
+			assert.strictEqual(existsSync(filePath), false, 'the supersession queued this file; the repair must not keep it');
+		} finally {
+			setDeletionDelay(500);
+		}
+	});
+
+	it('a supersession that lands while a repair publishes gets its reclamation queued again (#2134)', async () => {
+		const { blob, filePath } = await savedBlob('repair-superseded-at-publish');
+		const original = readFileSync(filePath);
+		stampHeaderType(filePath, 0xfe);
+		setDeletionDelay(300);
+		try {
+			let checks = 0;
+			// referenced at the pre-publish check; superseded (and its reclamation cancelled by the publish) right after
+			const stillReferenced = () => {
+				if (checks++ > 0) return false;
+				deleteBlob(blob);
+				return true;
+			};
+			await repairBlobFile(blob, Readable.from(original.subarray(8)), original.length - 8, { stillReferenced });
+			assert.ok(existsSync(filePath), 'the repair published');
+			await delay(600);
+			assert.strictEqual(existsSync(filePath), false, 'the re-queued reclamation removed the superseded file');
+		} finally {
+			setDeletionDelay(500);
+		}
+	});
+
 	it("a repair does not publish under a reclaimer's claim, and publishes once the claim is released (#2134)", async () => {
 		const { blob, filePath, store } = await savedBlob('repair-under-reclaim-claim');
 		const original = readFileSync(filePath);

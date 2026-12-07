@@ -128,7 +128,7 @@ import {
 	urlToNodeName,
 } from './replicator.ts';
 import { announceBlobGap } from './blobRepair.ts';
-import type { BlobBackfillRequest } from './blobBackfill.ts';
+import { createFrameGapGate } from './blobBackfill.ts';
 import { redactOperationForLog } from './logRedaction.ts';
 import { CopyCursorWatermark } from './copyCursorWatermark.ts';
 import {
@@ -2518,6 +2518,31 @@ interface RepairFetch {
 	streams: Array<{ destroy(error?: Error): void; lastChunk?: number }>;
 	// streams another writer owns: read for progress, never aborted by this fetch
 	observed: Array<{ lastChunk?: number }>;
+	// whether the stored row still references the target, checked again at publish
+	stillReferenced?: () => boolean;
+}
+
+/**
+ * What a repair-only GET_RECORD can use: the stored row's version and origin, by name. A donor holding
+ * another copy answers without streaming its bytes; an origin this node cannot name is left out.
+ */
+export function repairExpectation(
+	entry: { version?: number; nodeId?: number },
+	thisNodeName: string,
+	nameToId: Record<string, number> | undefined
+): { version?: number; originNode?: string } {
+	if (!entry.nodeId) return { version: entry.version, originNode: thisNodeName };
+	for (const [name, id] of Object.entries(nameToId ?? {}))
+		if (id === entry.nodeId) return { version: entry.version, originNode: name };
+	return { version: entry.version };
+}
+
+/** A donor serves a repair request's bytes only for the copy it named; any other copy is answered by name alone. */
+export function repairExpectationMet(expected: unknown, version: unknown, originNode: string | undefined): boolean {
+	if (!expected || typeof expected !== 'object') return true;
+	const { version: wantVersion, originNode: wantOrigin } = expected as { version?: unknown; originNode?: unknown };
+	if (wantVersion !== version) return false;
+	return wantOrigin == null || wantOrigin === originNode;
 }
 
 /**
@@ -6881,12 +6906,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	// Blobs whose file was (or is being) repaired IN PLACE (#699): these are files a committed
 	// record already references, so they must never enter a decode-failure/relocation cleanup list.
 	const inPlaceRepairedBlobs = new WeakSet();
-	// A blob gap is backfilled only once its frame has committed: the stored row is what the repair pairs
-	// the donor's bytes with. lastCommittedFrame is a high-water mark, so frames that failed are remembered.
 	let frameSequence = 0;
-	let lastCommittedFrame = 0;
-	const gapsByFrame = new Map<number, BlobBackfillRequest[]>();
-	const failedFrames = new Set<number>();
+	const frameGaps = createFrameGapGate(announceBlobGap);
 	// Latch a resume's leading-duplicate repair window OFF once the resumed stream has passed the
 	// re-delivered span: a run of stored-entry misses means later records are new and the per-record
 	// getEntry would be a pure miss tax.
@@ -9645,6 +9666,20 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 								} else {
 									entry.version = recordVersion;
 								}
+								const originNode = entry.nodeId
+									? getNodeNameForId(table.auditStore, entry.nodeId, true)
+									: server.hostname;
+								if (!repairExpectationMet(message[5], entry.version, originNode)) {
+									// the requester can use only the copy it named: say which this is, without its bytes
+									ws.send(
+										encode([
+											GET_RECORD_RESPONSE,
+											requestId,
+											{ version: entry.version, nodeId: entry.nodeId, originNode },
+										])
+									);
+									break;
+								}
 								if (entry[METADATA] & HAS_BLOBS) {
 									// if there are blobs, we need to find them and send their contents
 									// but first, the decoding process can destroy our buffer above, so we need to copy it
@@ -9664,7 +9699,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									nodeId: entry.nodeId,
 									// the writer by name: the reader's retrieval socket has no map for this node's ids, and an
 									// id this node cannot name is left unnamed rather than claimed
-									originNode: entry.nodeId ? getNodeNameForId(table.auditStore, entry.nodeId, true) : server.hostname,
+									originNode,
 									user: entry.user,
 								};
 								// every uncertified answer encodes as before
@@ -9743,7 +9778,22 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									entry.version < repair.entry.version;
 								resolve(behind ? 'behind' : false);
 							} else {
-								const repairFetch: RepairFetch = { settled: [], streams: [], observed: [] };
+								const repairFetch: RepairFetch = {
+									settled: [],
+									streams: [],
+									observed: [],
+									stillReferenced: () => {
+										try {
+											return entryReferencesBlobFile(
+												requestedTable?.primaryStore?.getEntry(key),
+												repair.entry?.version,
+												getFileId(repair.target)
+											);
+										} catch {
+											return false;
+										}
+									},
+								};
 								let targetConsumed = false;
 								decodeBlobsWithWrites(
 									() => {
@@ -12640,10 +12690,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				// core skips this frame's onCommit when the transaction fails, so release what onCommit would have;
 				// a failed sequence-row write comes after onCommit already did
 				onFailure(error: unknown, position: number, afterCommit?: boolean) {
-					if (gapsByFrame.size > 0) gapsByFrame.delete(thisFrame);
+					frameGaps.failed(thisFrame, afterCommit);
 					if (!afterCommit) {
-						if (failedFrames.size >= 1024) failedFrames.delete(failedFrames.values().next().value);
-						failedFrames.add(thisFrame);
 						outstandingCommits--;
 						if (commitBacklogPaused) {
 							commitBacklogPaused = false;
@@ -12682,14 +12730,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					// visibility; this is monotonic across batches. The durable watermark below only ever
 					// catches up TO this value, never past it.
 					committedSequence = Math.max(committedSequence, endTxnEvent.localTime ?? 0);
-					if (thisFrame > lastCommittedFrame) lastCommittedFrame = thisFrame;
-					if (gapsByFrame.size > 0) {
-						const gaps = gapsByFrame.get(thisFrame);
-						if (gaps) {
-							gapsByFrame.delete(thisFrame);
-							for (const gap of gaps) announceBlobGap(gap);
-						}
-					}
+					frameGaps.committed(thisFrame);
 					if (failedFrameAttempts.size > 0) {
 						const peerKey = `${remoteNodeName}/${databaseName}`;
 						if (endTxnEvent.localTime >= failedFrameAttempts.get(peerKey)?.position)
@@ -13476,7 +13517,13 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				// here rather than freezing it alongside repairSize above, or that race permanently wedges
 				// every retry of a repair whose local descriptor never carries a size (harper-pro#699).
 				finished = decodeFromDatabase(
-					() => repairBlobFile(repairTarget, repairSource, () => repairSize ?? stream.expectedSize),
+					() =>
+						repairBlobFile(
+							repairTarget,
+							repairSource,
+							() => repairSize ?? stream.expectedSize,
+							repairFetch?.stillReferenced ? { stillReferenced: repairFetch.stillReferenced } : undefined
+						),
 					tableSubscriptionToReplicator.auditStore?.rootStore
 				);
 			}
@@ -13632,28 +13679,14 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						// repair: one peer lacking the bytes does not make it ours to destroy (it may be the
 						// origin's own file, or fillable from another peer).
 						if (!inPlaceRepairedBlobs.has(localBlob)) deleteBlob(localBlob);
-						if (frame !== undefined && tableName !== undefined && !failedFrames.has(frame)) {
-							const gap: BlobBackfillRequest = {
+						if (frame !== undefined && tableName !== undefined)
+							frameGaps.gap(frame, {
 								database: databaseName,
 								table: tableName,
 								id,
 								version,
 								sourceNode: remoteNodeName,
-							};
-							if (frame <= lastCommittedFrame) announceBlobGap(gap);
-							else {
-								let gaps = gapsByFrame.get(frame);
-								if (!gaps) {
-									// a frame that never commits leaves its entry behind; keep the table bounded
-									if (gapsByFrame.size >= 1024) {
-										const oldest = gapsByFrame.keys().next().value;
-										if (oldest !== undefined) gapsByFrame.delete(oldest);
-									}
-									gapsByFrame.set(frame, (gaps = []));
-								}
-								gaps.push(gap);
-							}
-						}
+							});
 					} else {
 						logger.error?.(`Blob save failed for ${blobId} from ${remoteNodeName}`, err);
 						// A local/transient save fault. Mark a blob gap so onCommit and the sequence-update branch
@@ -14938,7 +14971,16 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							)
 						);
 				}
-				const message = [GET_RECORD, requestId, tableId, request.id, request.table.tableName];
+				const message: unknown[] = [GET_RECORD, requestId, tableId, request.id, request.table.tableName];
+				if (request.blobRepairOnly && request.repairTarget && request.entry) {
+					let nameToId: Record<string, number> | undefined;
+					try {
+						nameToId = exportIdMapping(request.table.auditStore);
+					} catch {
+						nameToId = undefined;
+					}
+					message.push(repairExpectation(request.entry, getThisNodeName(), nameToId));
+				}
 				ws.send(encode(message));
 				lastMessageTime = performance.now();
 				let timer: NodeJS.Timeout | undefined;

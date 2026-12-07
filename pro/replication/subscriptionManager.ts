@@ -2241,7 +2241,7 @@ export async function startOnMainThread(options) {
 	onMessageByType('disconnected-from-node', disconnectedFromNode);
 	onMessageByType('connected-to-node', connectedToNode);
 	onMessageByType('request-cluster-status', requestClusterStatus);
-	onMessageByType('blob-backfill', relayBlobBackfill);
+	onMessageByType('blob-backfill', (message) => relayBlobBackfill(message));
 }
 
 /**
@@ -2249,16 +2249,23 @@ export async function startOnMainThread(options) {
  * links, placed across workers: hand the gap to every worker holding one. The detecting worker drops
  * its own echo by origin; a link on this thread is served here.
  */
-function relayBlobBackfill(message: any) {
+export function relayBlobBackfill(
+	message: any,
+	{
+		links = connectionReplicationMap as Map<string, Map<string, { worker?: { postMessage(message: any): void } }>>,
+		schedule = scheduleBlobBackfill as (message: any) => unknown,
+		ownThreadId = threadId,
+	} = {}
+) {
 	const targets = new Set<any>();
-	for (const dbReplicationWorkers of connectionReplicationMap.values()) {
+	for (const dbReplicationWorkers of links.values()) {
 		const entry = dbReplicationWorkers.get(message.database);
 		if (entry) targets.add(entry.worker ?? null);
 	}
 	for (const target of targets) {
 		try {
 			if (target) target.postMessage(message);
-			else if (message.origin !== threadId) scheduleBlobBackfill(message);
+			else if (message.origin !== ownThreadId) schedule(message);
 		} catch (error) {
 			logger.debug?.('Could not relay a blob backfill for', message.database, error);
 		}

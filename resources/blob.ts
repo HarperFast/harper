@@ -295,6 +295,14 @@ export function watchInProgressFile(
 	});
 	return watcher;
 }
+/** A repair whose target the stored row stopped referencing during the transfer: nothing is published. */
+export class BlobRepairSupersededError extends Error {
+	constructor() {
+		super('Blob repair target is no longer referenced by the stored record');
+		this.name = 'BlobRepairSupersededError';
+	}
+}
+
 export class BlobReclamationBusyError extends Error {
 	statusCode = 503;
 	code = 'BLOB_RECLAMATION_BUSY';
@@ -2209,6 +2217,7 @@ function writeBlobWithStream(
 		expectedSize?: number | (() => number | undefined);
 		repairTargetPath?: string;
 		repairTempLockKey?: string;
+		stillReferenced?: () => boolean;
 	}
 ): Blob {
 	const repairTargetPath = options?.repairTargetPath;
@@ -2383,6 +2392,9 @@ function writeBlobWithStream(
 					const replaceTarget = async () => {
 						try {
 							closeWriteStreamFile();
+							// A supersession during the transfer queued this file's reclamation; cancelling it would orphan the file.
+							const stillReferenced = options?.stillReferenced;
+							if (stillReferenced && !stillReferenced()) throw new BlobRepairSupersededError();
 							// A reclamation queued for this path before the repair (a receiver's deleted stub, or a
 							// supersession the stored record has since outlived) would unlink the published bytes.
 							// Cancelled here, under the blob lock, so a reclaimer that already holds the claim makes
@@ -2390,6 +2402,8 @@ function writeBlobWithStream(
 							cancelBlobReclamation(storageInfo);
 							await rename(filePath, repairTargetPath);
 							unlockWriteLocks();
+							// a supersession between the check and the cancel lost its reclamation: queue it again
+							if (stillReferenced && !stillReferenced()) queueBlobReclamation(blob);
 							resolve();
 						} catch (replaceError) {
 							try {
@@ -2540,7 +2554,8 @@ export function getFilePathForBlob(blob: FileBackedBlob): string {
 export function repairBlobFile(
 	blob: Blob,
 	source: Readable,
-	sourceSize: number | (() => number | undefined) | undefined = (blob as { size?: number }).size
+	sourceSize: number | (() => number | undefined) | undefined = (blob as { size?: number }).size,
+	options?: { stillReferenced?: () => boolean }
 ): Promise<void> | undefined {
 	let blobLockKey: string | undefined;
 	let repairTempLockKey: string | undefined;
@@ -2607,6 +2622,7 @@ export function repairBlobFile(
 			expectedSize,
 			repairTargetPath: filePath,
 			repairTempLockKey,
+			stillReferenced: options?.stillReferenced,
 		});
 		trackBlobSave(store, repairStorageInfo.saving);
 		locksOwnedByWriter = true;
