@@ -255,6 +255,7 @@ import {
 	isResumablePosition,
 	getDatabaseGeneration,
 	auditHistoryAbortMarked,
+	lastAbortUnmarkedFile,
 	type AuditRecord,
 } from './auditStore.ts';
 import { abortMarkersEnabled } from './transactionLogAbortMarkers.ts';
@@ -11859,17 +11860,23 @@ export function makeTable(options): TableResourceClass {
 						existingEntry?.version !== undefined ? precedesExistingVersion(txnTime, existingEntry, options?.nodeId) : 1;
 					// The record's version never moves back, so only a message at or below it, or one to a record the table can
 					// drop, can have been logged here, and the logged entry is the proof. A retry recommits the batch its first
-					// attempt staged; an earlier process's file can hold an unmarked aborted batch, so there only a record vouches.
+					// attempt staged; an earlier process's file can hold an unmarked aborted batch, so without a record to vouch
+					// only an entry in a later file counts.
 					if (
 						committedBy?.sourceApply &&
 						!committedBy.isReplay &&
 						isRocksDB &&
 						abortMarkersEnabled() &&
 						!(retry && write.appendedAuditEntry === true) &&
-						(existingEntry === undefined
-							? (evictsRecords() || !audit) && auditHistoryAbortMarked(auditStore, options?.nodeId)
-							: precedes <= 0) &&
-						isMessageLogged(committedBy, (context as any)?.timestamp, id, options?.nodeId, options?.version ?? txnTime)
+						(existingEntry === undefined ? evictsRecords() || !audit : precedes <= 0) &&
+						isMessageLogged(
+							committedBy,
+							(context as any)?.timestamp,
+							id,
+							options?.nodeId,
+							options?.version ?? txnTime,
+							existingEntry === undefined ? lastAbortUnmarkedFile(auditStore, options?.nodeId) : undefined
+						)
 					) {
 						write.skipped = true;
 						return;
@@ -15938,31 +15945,47 @@ export function makeTable(options): TableResourceClass {
 
 	/**
 	 * An origin transaction commits here all at once, so one read answers for all its messages for the applying
-	 * transaction; no write that staged its entry asks again on a retry.
+	 * transaction; no write that staged its entry asks again on a retry. Entries in files up to `untrustedThrough`
+	 * are not counted.
 	 */
 	function isMessageLogged(
 		applying: DatabaseTransaction,
 		txnLogKey: number | undefined,
 		id: Id,
 		nodeId: number | undefined,
-		version: number
+		version: number,
+		untrustedThrough: number | undefined
 	): boolean {
 		if (txnLogKey === undefined || !nodeId) return false;
 		// an unnamed origin's entries sit in `local` under minted keys, never at its received key
 		if (!auditStore.logById(nodeId)) return false;
 		let byOriginKey = loggedMessagesByTransaction.get(applying);
 		if (!byOriginKey) loggedMessagesByTransaction.set(applying, (byOriginKey = new Map()));
-		const originKey = `${nodeId}:${txnLogKey}`;
+		// a read that counts every file must not answer one that excludes some
+		const originKey = `${nodeId}:${txnLogKey}:${untrustedThrough ?? ''}`;
 		let logged = byOriginKey.get(originKey);
-		if (logged === undefined) byOriginKey.set(originKey, (logged = loggedMessagesAt(txnLogKey, nodeId)));
+		if (logged === undefined)
+			byOriginKey.set(originKey, (logged = loggedMessagesAt(txnLogKey, nodeId, untrustedThrough)));
 		return logged !== null && logged.has(messageIdentity(tableId, id, version));
 	}
 
-	function loggedMessagesAt(txnLogKey: number, nodeId: number): Set<string> | null {
+	// The exact start is the first entry at the key: when that is an untrusted file's, a later file's entry at the same
+	// key is not reached, so the message is applied again (HarperFast/rocksdb-js#1089).
+	function loggedMessagesAt(
+		txnLogKey: number,
+		nodeId: number,
+		untrustedThrough: number | undefined
+	): Set<string> | null {
 		let logged: Set<string> | null = null;
-		for (const entry of auditStore.getRange({ start: txnLogKey, exactStart: true, log: nodeId })) {
+		const bounded = untrustedThrough !== undefined;
+		for (const entry of auditStore.getRange({
+			start: txnLogKey,
+			exactStart: true,
+			log: nodeId,
+			includeLogFile: bounded,
+		})) {
 			if (entry.txnLogKey !== txnLogKey) break;
-			if (entry.type === 'message')
+			if (entry.type === 'message' && (!bounded || entry.logFile > untrustedThrough))
 				(logged ??= new Set()).add(messageIdentity(entry.tableId, entry.recordId, entry.version));
 		}
 		return logged;

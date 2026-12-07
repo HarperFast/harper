@@ -61,6 +61,8 @@ export type AuditRecord = {
 	txnLogKey: number; // position in the origin's transaction log
 	/** Physical transaction log that yielded this entry, populated only when requested by the reader. */
 	logName?: string;
+	/** Sequence number of the log file that yielded this entry, populated only when requested by the reader. */
+	logFile?: number;
 	type: string;
 	encodedRecord?: Buffer;
 	extendedType?: number;
@@ -1935,6 +1937,17 @@ export function auditHistoryAbortMarked(auditStore: any, nodeId: number | undefi
 }
 
 /**
+ * The last file of the log holding `nodeId`'s entries that can hold a batch written with abort markers off:
+ * an entry a committed reader returns from a later file committed. `undefined` once every file can be
+ * trusted, and `Infinity` when which files can is unknown.
+ */
+export function lastAbortUnmarkedFile(auditStore: any, nodeId: number | undefined): number | undefined {
+	if (auditHistoryAbortMarked(auditStore, nodeId)) return undefined;
+	const name: string | undefined = ((nodeId && auditStore?.logById(nodeId)) || auditStore?.log)?.name;
+	return auditStore?.abortMarkedHistory?.baseline.get(name) ?? Infinity;
+}
+
+/**
  * Give a copy of a database a generation of its own, before anything can read it; the caller holds
  * the copy exclusively and makes the stamp durable before publishing. A copy that kept no
  * transaction log has nothing below its epoch, so a finite floor is raised to it — raising it over
@@ -2475,6 +2488,7 @@ class AuditEntry {
 	declare previousResidencySlot?: number;
 	declare type: string;
 	declare logName: string | undefined;
+	declare logFile: number | undefined;
 	declare tableId: number;
 	declare nodeId: number;
 	declare version: number;

@@ -3,6 +3,7 @@ import {
 	TransactionLogUntilUnreachedError,
 	RocksDatabase,
 	type TransactionEntry,
+	type TransactionLogIterator as LogQueryIterator,
 } from '@harperfast/rocksdb-js';
 import { isReservedForLocalAppend } from './originClosedFloor.ts';
 import { ExtendedIterable } from '@harperfast/extended-iterable';
@@ -43,7 +44,7 @@ type TrackedIterator = IterableIterator<TransactionEntry> & {
 	peek(): IteratorResult<TransactionEntry>;
 	close(): void;
 	/** The log's own iterator, the only thing rocksdb-js accepts as another reader's `until`. */
-	source: IterableIterator<TransactionEntry>;
+	source: LogQueryIterator;
 };
 type NamedTransactionEntry = TransactionEntry & { logName?: string };
 export type ExactStartFailure = 'missing' | 'incomplete' | 'duplicate';
@@ -342,6 +343,8 @@ export class RocksTransactionLogStore extends EventEmitter {
 		readUncommitted?: boolean;
 		/** Include the source transaction-log name on each returned audit record. */
 		includeLogName?: boolean;
+		/** Include the sequence number of the file each entry was read from; read from one `log` only. */
+		includeLogFile?: boolean;
 		/** Validate and consume one complete exact-start transaction per entry in `startByLog`. */
 		resumeAfterExactStart?: boolean;
 		/**
@@ -735,6 +738,8 @@ export class RocksTransactionLogStore extends EventEmitter {
 				}
 				const auditRecord = readAuditEntry(data, position, undefined);
 				if (options.includeLogName) auditRecord.logName = logName;
+				// the end of the entry the log's iterator last returned, which is this one
+				if (options.includeLogFile) auditRecord.logFile = singleLogIterator?.source.position.sequence;
 				auditRecord.txnLogKey = timestamp;
 				auditRecord.endTxn = endTxn;
 				auditRecord.previousResidencyId = previousResidencyId;

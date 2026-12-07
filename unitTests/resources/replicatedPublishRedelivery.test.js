@@ -301,6 +301,105 @@ describe('Re-delivered replicated publishes', function () {
 		}
 	});
 
+	describe('to a table that expires records, after a restart', function () {
+		let Expiring, expiringSubscription, priorHistory;
+		let deliveries = [];
+
+		before(async function () {
+			if (isLMDB) return this.skip();
+			Expiring = table({
+				table: 'RedeliveredPublishesExpiring',
+				database: 'redeliveredPublishes',
+				attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'n' }],
+				audit: true,
+			});
+			Expiring.setTTLExpiration({ expiration: 3600 });
+			expiringSubscription = await Expiring.subscribe({ isCollection: true, omitCurrent: true });
+			expiringSubscription.on('data', (event) => {
+				if (event.type === 'message') deliveries.push(`${event.id}:${event.value?.n}`);
+			});
+		});
+		after(() => expiringSubscription?.end());
+		beforeEach(() => {
+			deliveries = [];
+			priorHistory = Topics.auditStore.abortMarkedHistory;
+		});
+		afterEach(() => {
+			Topics.auditStore.abortMarkedHistory = priorHistory;
+		});
+
+		function apply(logKey, publishes) {
+			const context = { source: {}, sourceApply: true, timestamp: logKey };
+			return transaction(context, async () => {
+				for (const { id, n } of publishes) {
+					const resource = await Expiring.getResource(id, context);
+					resource._writePublish(id, { n }, { isNotification: true, nodeId: peer, version: logKey });
+				}
+			});
+		}
+
+		async function drainExpiring() {
+			const marker = `marker-${++markers}`;
+			await apply(originClock(), [{ id: marker, n: 0 }]);
+			await waitFor(() => deliveries.includes(`${marker}:0`), { timeout: 5000, message: `${marker} not delivered` });
+			deliveries = deliveries.filter((delivery) => !delivery.startsWith('marker-'));
+		}
+
+		// evict() keeps an audited record with no value, which a publish leaves; removing it leaves the log as an eviction does
+		async function evict(id) {
+			assert.ok(Expiring.primaryStore.getEntry(id), `${id} has a record to evict`);
+			await Expiring.primaryStore.remove(id);
+			assert.equal(Expiring.primaryStore.getEntry(id), undefined, `${id} was evicted`);
+		}
+
+		// As establishAbortMarkedHistory records it at open: the last file of the peer's log an earlier process wrote.
+		// Its files predate this process until purged, which these tests never reach.
+		function restartedAfter(lastEarlierFile) {
+			const name = Topics.auditStore.logById(peer).name;
+			Topics.auditStore.abortMarkedHistory = {
+				baseline: new Map([[name, lastEarlierFile]]),
+				recheckAt: new Map([[name, Infinity]]),
+			};
+		}
+		const currentFile = () => Topics.auditStore.logById(peer).getStats().currentSequenceNumber;
+
+		it('skips a re-delivered publish whose record was evicted, by its entry in a file this process wrote', async () => {
+			restartedAfter(currentFile() - 1);
+			const logKey = originClock();
+			await apply(logKey, [{ id: 'expiring/1', n: 1 }]);
+			await evict('expiring/1');
+			await apply(logKey, [{ id: 'expiring/1', n: 1 }]);
+			await drainExpiring();
+			assert.deepEqual(deliveries, ['expiring/1:1']);
+		});
+
+		// An entry in a file an earlier process wrote can be an orphan of an attempt that aborted with markers off, and
+		// with no record to vouch it does not prove the message was delivered: delivering twice is safe, dropping is not.
+		it('delivers a publish again when its only entry is in a file an earlier process wrote', async () => {
+			const logKey = originClock();
+			await apply(logKey, [{ id: 'expiring/2', n: 1 }]);
+			await evict('expiring/2');
+			restartedAfter(currentFile());
+			await apply(logKey, [{ id: 'expiring/2', n: 1 }]);
+			await drainExpiring();
+			assert.deepEqual(deliveries, ['expiring/2:1', 'expiring/2:1']);
+		});
+
+		it('does not let the read for a held topic answer for an evicted one in the same transaction', async () => {
+			const logKey = originClock();
+			const frame = [
+				{ id: 'expiring/held', n: 1 },
+				{ id: 'expiring/3', n: 1 },
+			];
+			await apply(logKey, frame);
+			await evict('expiring/3');
+			restartedAfter(currentFile());
+			await apply(logKey, frame);
+			await drainExpiring();
+			assert.deepEqual(deliveries, ['expiring/held:1', 'expiring/3:1', 'expiring/3:1']);
+		});
+	});
+
 	it('delivers a re-delivered publish to a table without an audit log once', async () => {
 		const Unaudited = table({
 			table: 'RedeliveredPublishesUnaudited',
