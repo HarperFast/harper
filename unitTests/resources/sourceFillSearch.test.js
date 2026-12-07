@@ -6,8 +6,6 @@ const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { waitFor } = require('../waitFor.js');
 const { RequestTarget } = require('#src/resources/RequestTarget');
 
-// A query that names one primary key, or a forward relationship's target, reads a key the cache lacks from the
-// source the way get() does; a query that only describes a set reads what is cached.
 describe('Source fills from search', function () {
 	this.timeout(10_000);
 	let Node, Owner, calls, ownerCalls;
@@ -87,7 +85,6 @@ describe('Source fills from search', function () {
 	});
 
 	it('selects and sorts the record the source returned', async () => {
-		// a sort on an attribute with no index orders after the read, so the key is loaded before its sort key is taken
 		const query = { conditions: [{ attribute: 'id', value: 'n5' }], select: ['name'], sort: { attribute: 'rank' } };
 		assert.deepEqual(await search(query), [{ name: 'node n5' }]);
 		assert.deepEqual(calls, ['n5']);
@@ -136,7 +133,6 @@ describe('Source fills from search', function () {
 			select: ['id'],
 			sort: { attribute: '$updatedtime', descending: true },
 		});
-		// s2 is filled now, so it was updated after s1 was cached
 		assert.deepEqual(
 			results.map((record) => record.id),
 			['s2', 's1']
@@ -242,6 +238,16 @@ describe('Source fills from search', function () {
 		};
 		assert.deepEqual(await search(query), [{ id: 'x1', owner: { label: 'owner w1' } }]);
 		assert.deepEqual(ownerCalls, ['w1']);
+		assert.deepEqual(calls, []);
+	});
+
+	it('a read that opts out of fills leaves both its key and its forward targets uncached', async () => {
+		await Node.put('c7', { id: 'c7', name: 'opted out', parentId: 'p7' });
+		const select = ['id', { name: 'parent', select: ['id'] }];
+		const cached = { conditions: [{ attribute: 'id', value: 'c7' }], select, fillsUncachedKeys: false };
+		const cold = { conditions: [{ attribute: 'id', value: 'cold-opt-out' }], select, fillsUncachedKeys: false };
+		assert.deepEqual(await search(cached), [{ id: 'c7', parent: undefined }]);
+		assert.deepEqual(await search(cold), []);
 		assert.deepEqual(calls, []);
 	});
 
