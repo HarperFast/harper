@@ -14879,15 +14879,13 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				const message = [GET_RECORD, requestId, tableId, request.id, request.table.tableName];
 				ws.send(encode(message));
 				lastMessageTime = performance.now();
-				// The caller stops waiting, but the entry stays: a late answer must still consume its blob streams.
-				const timer = request.timeoutMs
-					? setTimeout(
-							() =>
-								reject(
-									new Error(`${remoteNodeName} did not answer record ${request.id} within ${request.timeoutMs} ms`)
-								),
-							request.timeoutMs
-						).unref()
+				// The caller stops waiting, but the entry stays for the receive idle bound, so a late answer still
+				// consumes its blob streams; past that the answer is not coming and the entry goes.
+				let timer = request.timeoutMs
+					? setTimeout(() => {
+							reject(new Error(`${remoteNodeName} did not answer record ${request.id} within ${request.timeoutMs} ms`));
+							timer = setTimeout(() => awaitingResponse.delete(requestId), blobTimeout || 900000).unref();
+						}, request.timeoutMs).unref()
 					: undefined;
 				awaitingResponse.set(requestId, {
 					tableId,
