@@ -825,7 +825,9 @@ export const INVALIDATED = 1;
 // entries are independent of the cached body. Exclusive with INVALIDATED; placement metadata stays.
 export const REPLICA = 4;
 export const EVICTED = 8; // note that 2 is reserved for timestamps
-// holds the valueless local entry a get() would hand the fill, or true when the store has none
+// A query stand-in for a key a caching table lacks, holding the valueless local entry a get() would hand the fill (or
+// true). It has no value, so transformToEntries drops it before any filter or join sees it: never give it one.
+// Writes' row-finders and join probes opt out with fillsUncachedKeys: false.
 const UNCACHED_KEY = Symbol('uncached-key');
 export function uncachedEntry(key: Id, localEntry?: Entry): Partial<Entry> {
 	return { key, value: null, [UNCACHED_KEY]: localEntry ?? true } as Partial<Entry>;
