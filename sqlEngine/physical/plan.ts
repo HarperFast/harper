@@ -42,7 +42,7 @@ export function compileToPhysical(plan: LogicalPlan): PhysicalOp {
 	return lower(plan, planHasJoin(plan));
 }
 
-function lower(plan: LogicalPlan, qualified: boolean): PhysicalOp {
+function lower(plan: LogicalPlan, qualified: boolean, filtered = false): PhysicalOp {
 	switch (plan.kind) {
 		case 'Scan': {
 			const { conditions, operator, residual } = whereToConditions(plan.pushedFilter, plan.boundTable?.attributes);
@@ -58,15 +58,20 @@ function lower(plan: LogicalPlan, qualified: boolean): PhysicalOp {
 				!indexDriven &&
 				(sortDrivesIndex(plan.pushedSort, plan.boundTable?.attributes) ||
 					(!plan.pushedSort && getSqlEngineConfig().allowFullScan));
-			let op = physicalIndexScan(plan, { conditions, operator, allowFullScan });
 			const combinedResidual = mergeResidual(residual, plan.residualFilter);
+			let op = physicalIndexScan(plan, {
+				conditions,
+				operator,
+				allowFullScan,
+				cacheOnly: filtered || Boolean(combinedResidual),
+			});
 			// Residual is single-table; compile it in bare space before qualifying.
 			if (combinedResidual) op = physicalFilter(op, combinedResidual, false);
 			if (qualified && plan.alias) op = physicalQualify(op, plan.alias);
 			return op;
 		}
 		case 'Filter':
-			return physicalFilter(lower(plan.input, qualified), plan.predicate, qualified);
+			return physicalFilter(lower(plan.input, qualified, true), plan.predicate, qualified);
 		case 'Project':
 			return physicalProject(lower(plan.input, qualified), plan.projections, qualified);
 		case 'Sort':
