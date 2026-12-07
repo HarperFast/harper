@@ -39,7 +39,9 @@ const getAnalyticsSchema = Joi.object({
 	conditions: Joi.array().items(Joi.alternatives(groupConditionSchema, directConditionSchema)),
 	log: Joi.string(),
 	replicated: Joi.boolean(),
-}).strict();
+})
+	.with('bucket_ms', 'start_time')
+	.strict();
 
 export function validateGetAnalytics(req: any): Error | undefined {
 	return validator.validateBySchema(req, getAnalyticsSchema);

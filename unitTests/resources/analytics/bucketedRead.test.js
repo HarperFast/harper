@@ -1,16 +1,19 @@
 'use strict';
 
 const { ensureSystemTables } = require('../../testUtils');
-const assert = require('node:assert/strict');
+const assert = require('node:assert');
 const { databases } = require('#src/resources/databases');
 const { server } = require('#src/server/Server');
 const { stableNodeId } = require('#src/resources/analytics/hostnames');
-const { getOp } = require('#src/resources/analytics/read');
+const { getOp, get } = require('#src/resources/analytics/read');
 
 const HOUR = 3600000;
-// far below any live analytics row, so only the seeded rows fall in these windows
-const BASE = 1000 * HOUR;
-const METRIC = 'bucketed-read-size';
+// inside aggregate retention, so a cleanup tick cannot remove the seeded rows mid-test
+const DAY = 24 * HOUR;
+const BASE = Math.floor((Date.now() - 30 * DAY) / DAY) * DAY;
+const SIZE = 'bucketed-read-size';
+const DURATION = 'bucketed-read-duration';
+const FULLTEXT = 'bucketed-read-fulltext';
 
 async function collect(result) {
 	const rows = [];
@@ -29,30 +32,69 @@ describe('get_analytics bucket_ms over stored rows', function () {
 		localNode = stableNodeId(server.hostname);
 		const analyticsTable = databases.system.hdb_analytics;
 		const writes = [];
-		// one row a minute for two hours: two databases on this node, one on another node
 		for (let minute = 0; minute < 120; minute++) {
 			const time = BASE + minute * 60000;
 			const size = minute < 60 ? 10 : 20;
-			writes.push(analyticsTable.put([time, localNode], { metric: METRIC, database: 'a', size, period: 60000 }));
+			const bytesWritten = minute % 2 ? 300 : 100;
 			writes.push(
-				analyticsTable.put([time + 1, localNode], { metric: METRIC, database: 'b', size: size * 2, period: 60000 })
+				analyticsTable.put([time, localNode], { metric: SIZE, database: 'a', size, bytesWritten, period: 60000 })
 			);
-			writes.push(
-				analyticsTable.put([time + 2, otherNode], { metric: METRIC, database: 'a', size: size * 3, period: 60000 })
-			);
+			writes.push(analyticsTable.put([time + 1, localNode], { metric: SIZE, database: 'b', size: size * 2 }));
+			writes.push(analyticsTable.put([time + 2, otherNode], { metric: SIZE, database: 'a', size: size * 3 }));
 		}
+		writes.push(
+			analyticsTable.put([BASE + 10, localNode], {
+				metric: DURATION,
+				path: 'p',
+				count: 10,
+				mean: 0,
+				p90: 0,
+				total: 5,
+				ratio: 0.5,
+				maxDepth: 3,
+				time: BASE + 10,
+			}),
+			analyticsTable.put([BASE + 11, localNode], {
+				metric: DURATION,
+				path: 'p',
+				count: 90,
+				mean: 100,
+				p90: 200,
+				total: 0,
+				ratio: 0,
+				maxDepth: 1,
+				time: BASE + 11,
+			}),
+			analyticsTable.put([BASE + 20, localNode], {
+				metric: FULLTEXT,
+				path: 'idx',
+				series: 's',
+				cumulative: true,
+				completed: '9007199254740993',
+				droppedGauge: '7',
+				activeHandles: 4,
+			}),
+			analyticsTable.put([BASE + 25, localNode], {
+				metric: FULLTEXT,
+				path: 'idx',
+				series: 's',
+				cumulative: true,
+				completed: '9007199254740997',
+				activeHandles: 2,
+			})
+		);
 		await Promise.all(writes);
 	});
 
-	const window = { metric: METRIC, start_time: BASE, end_time: BASE + 2 * HOUR };
+	const window = { metric: SIZE, start_time: BASE, end_time: BASE + 2 * HOUR };
 
-	it('returns one row per bucket, node and series in place of every stored row', async function () {
+	it('returns one mean row per bucket, node and series in place of every stored row', async function () {
 		const raw = await collect(await getOp(window));
-		assert.equal(raw.length, 360);
+		assert.strictEqual(raw.length, 360);
 
 		const rows = await collect(await getOp({ ...window, bucket_ms: HOUR, get_attributes: ['size'] }));
 
-		assert.deepEqual(
+		assert.deepStrictEqual(
 			rows.map((row) => [row.id, row.size, row.bucketRows]),
 			[
 				[BASE, 10, 60],
@@ -63,13 +105,29 @@ describe('get_analytics bucket_ms over stored rows', function () {
 				[BASE + HOUR, 60, 60],
 			]
 		);
-		for (const row of rows) assert.deepEqual(Object.keys(row).sort(), ['bucketRows', 'id', 'size']);
+		for (const row of rows) assert.deepStrictEqual(Object.keys(row).sort(), ['bucketRows', 'id', 'size']);
+	});
+
+	it('keeps a per-period counter at its rate against period, with the bucket total recoverable', async function () {
+		const rows = await collect(await getOp({ ...window, bucket_ms: HOUR }));
+		const [row] = rows.filter((candidate) => candidate.period !== undefined);
+
+		assert.strictEqual(row.bytesWritten / row.period, (100 + 300) / 2 / 60000);
+		assert.strictEqual(row.bytesWritten * row.bucketRows, 30 * 100 + 30 * 300);
+	});
+
+	it('returns every attribute for get_attributes ["*"]', async function () {
+		const [row] = await collect(await getOp({ ...window, bucket_ms: HOUR, get_attributes: ['*'] }));
+
+		assert.strictEqual(row.metric, SIZE);
+		assert.strictEqual(row.database, 'a');
+		assert.strictEqual(row.size, 10);
 	});
 
 	it('resolves the node of each bucketed row', async function () {
 		const rows = await collect(await getOp({ ...window, bucket_ms: 2 * HOUR, get_attributes: ['node', 'size'] }));
 
-		assert.deepEqual(
+		assert.deepStrictEqual(
 			rows.map((row) => [row.node, row.size]),
 			[
 				[server.hostname, 15],
@@ -79,36 +137,70 @@ describe('get_analytics bucket_ms over stored rows', function () {
 		);
 	});
 
+	it('weights per-observation statistics by count and takes peaks', async function () {
+		const [row] = await collect(
+			await getOp({ metric: DURATION, start_time: BASE, end_time: BASE + HOUR, bucket_ms: HOUR })
+		);
+
+		assert.strictEqual(row.count, 50);
+		assert.strictEqual(row.mean, 90);
+		assert.strictEqual(row.p90, 180);
+		assert.strictEqual(row.total, 2.5);
+		assert.strictEqual(row.ratio, 5 / 100);
+		assert.strictEqual(row.maxDepth, 3);
+		assert.strictEqual(row.time, BASE + 11);
+		assert.strictEqual(row.bucketRows, 2);
+	});
+
+	it('returns the newest row of a cumulative series unchanged', async function () {
+		const [row] = await collect(
+			await getOp({ metric: FULLTEXT, start_time: BASE, end_time: BASE + HOUR, bucket_ms: HOUR })
+		);
+
+		assert.strictEqual(row.completed, '9007199254740997');
+		assert.strictEqual(row.activeHandles, 2);
+		assert.strictEqual('droppedGauge' in row, false);
+		assert.strictEqual(row.bucketRows, 2);
+	});
+
+	it('closes an open end so the read streams, and ignores coalesce_time', async function () {
+		const rows = await collect(
+			await getOp({ metric: DURATION, start_time: BASE, bucket_ms: HOUR, coalesce_time: true })
+		);
+
+		assert.deepStrictEqual(
+			rows.map((row) => [row.id, row.bucketRows]),
+			[[BASE, 2]]
+		);
+	});
+
 	it('folds a bucket once when an `or` scan returns it out of time order', async function () {
 		const range = (start, end) => ({ attribute: 'id', comparator: 'between', value: [start, end] });
-		const request = {
-			metric: METRIC,
-			start_time: BASE,
-			get_attributes: ['size'],
-			conditions: [
-				{
-					operator: 'or',
-					conditions: [
-						range(BASE, BASE + 10 * 60000),
-						range(BASE + HOUR, BASE + 2 * HOUR),
-						range(BASE + 30 * 60000, BASE + 40 * 60000),
-					],
-				},
-			],
-		};
-		const raw = await collect(await getOp(request));
+		const conditions = [
+			{
+				operator: 'or',
+				conditions: [
+					range(BASE, BASE + 10 * 60000),
+					range(BASE + HOUR, BASE + 2 * HOUR),
+					range(BASE + 30 * 60000, BASE + 40 * 60000),
+				],
+			},
+		];
+		const raw = await collect(await get(SIZE, { getAttributes: ['size'], additionalConditions: conditions }));
 		assert.ok(
 			raw.some((row, index) => index > 0 && row.id < raw[index - 1].id),
 			'the scan returns rows out of time order'
 		);
 
-		// open-ended, so every bucket is held; with an end the window leads in time order and they stream
-		for (const end_time of [undefined, BASE + 2 * HOUR]) {
-			const rows = await collect(await getOp({ ...request, end_time, bucket_ms: HOUR }));
+		// no window holds every bucket to the end; a window leads the scan in time order and they stream
+		for (const opts of [{}, { startTime: BASE, endTime: BASE + 2 * HOUR }]) {
+			const rows = await collect(
+				await get(SIZE, { ...opts, bucketMs: HOUR, getAttributes: ['size'], additionalConditions: conditions })
+			);
 
 			const keys = rows.map((row) => `${row.id}:${row.size}`);
-			assert.equal(new Set(keys).size, keys.length, `one row per bucket and series: ${keys}`);
-			assert.equal(
+			assert.strictEqual(new Set(keys).size, keys.length, `one row per bucket and series: ${keys}`);
+			assert.strictEqual(
 				rows.reduce((total, row) => total + row.bucketRows, 0),
 				raw.length
 			);

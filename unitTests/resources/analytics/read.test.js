@@ -5,7 +5,12 @@ const assert = require('node:assert/strict');
 const { describe, it } = require('mocha');
 const sinon = require('sinon');
 const { METRIC } = require('#js/resources/analytics/metadata');
-const { getOp, listMetrics, describeMetric /* collectDistinctValues */ } = require('#src/resources/analytics/read');
+const {
+	getOp,
+	listMetrics,
+	describeMetric,
+	bucketResults /* collectDistinctValues */,
+} = require('#src/resources/analytics/read');
 const { getThisNodeName } = require('#src/server/nodeName');
 const hostnames = require('#src/resources/analytics/hostnames');
 
@@ -609,250 +614,90 @@ describe('getOp (time-window condition order, #1796)', () => {
 	});
 });
 
-describe('getOp (bucket_ms)', () => {
+describe('bucketResults', () => {
 	const HOUR = 3600000;
-	let searchStub;
-	let sendOperationStub;
+
+	it('emits each bucket of an ordered stream as soon as the stream passes it', async () => {
+		let pulled = 0;
+		async function* rows() {
+			for (const time of [HOUR, HOUR + 1, 2 * HOUR, 2 * HOUR + 1]) {
+				pulled++;
+				yield { id: [time, 1], metric: 'm', value: time };
+			}
+		}
+		const buckets = bucketResults(rows(), HOUR, true);
+
+		const { value: first } = await buckets.next();
+
+		assert.equal(first.id[0], HOUR);
+		assert.equal(first.bucketRows, 2);
+		assert.equal(pulled, 3);
+	});
+
+	it('skips a malformed element instead of failing the stream', async () => {
+		const rows = [null, 'x', { id: HOUR, metric: 'm', node: 'peer', value: 1, bucketRows: Infinity }];
+
+		const folded = await collect(bucketResults(rows, HOUR, false));
+
+		assert.deepEqual(folded, [{ id: HOUR, metric: 'm', node: 'peer', value: 1, bucketRows: 1 }]);
+	});
+});
+
+describe('getOp (bucket_ms, replicated)', () => {
+	const HOUR = 3600000;
 	let originalDatabases;
 	let originalServer;
+	let forwarded;
 
 	beforeEach(() => {
 		originalDatabases = global.databases;
 		originalServer = global.server;
-		searchStub = sinon.stub().returns(mockSearchIterable([]));
-		global.databases = { system: { hdb_analytics: { search: searchStub, replicate: true } } };
-		sendOperationStub = sinon.stub();
-		global.server = { hostname: 'local-host', nodes: [], replication: { sendOperationToNode: sendOperationStub } };
-		sinon.stub(hostnames, 'getAnalyticsHostnameTable').returns({
-			get: sinon.stub().callsFake(async (nodeId) => ({ hostname: `node-${nodeId}` })),
-		});
+		forwarded = [];
+		global.databases = { system: { hdb_analytics: { search: () => mockSearchIterable([]), replicate: false } } };
+		const responses = {
+			// a peer that predates bucket_ms returns its stored rows
+			'old-peer': {
+				results: [
+					{ id: HOUR + 1, metric: 'm', node: 'old-peer', value: 1, count: 10, ratio: 0.5 },
+					{ id: HOUR + 2, metric: 'm', node: 'old-peer', value: 3, count: 90, ratio: 0 },
+					null,
+				],
+			},
+			'new-peer': { results: [{ id: HOUR, metric: 'm', node: 'new-peer', value: 4, bucketRows: 60, count: 5 }] },
+		};
+		global.server = {
+			hostname: 'local-host',
+			nodes: [{ name: 'old-peer' }, { name: 'new-peer' }],
+			replication: {
+				sendOperationToNode: async (node, request) => {
+					forwarded.push(request);
+					return responses[node.name];
+				},
+			},
+		};
 	});
 
 	afterEach(() => {
-		sinon.restore();
 		global.databases = originalDatabases;
 		global.server = originalServer;
 	});
 
-	const window = { start_time: 1, end_time: 10 * HOUR };
-
-	it('folds each node and series into one mean row per bucket, keeping per-period rates', async () => {
-		searchStub.returns(
-			mockSearchIterable([
-				{ id: [HOUR + 1000, 1], metric: 'rocksdb-stats', database: 'data', bytesWritten: 100, size: 10, period: 60000 },
-				{ id: [HOUR + 1000, 2], metric: 'rocksdb-stats', database: 'data', bytesWritten: 7, size: 1, period: 60000 },
-				{ id: [HOUR + 2000, 1], metric: 'rocksdb-stats', database: 'other', bytesWritten: 5, size: 5, period: 60000 },
-				{
-					id: [HOUR + 61000, 1],
-					metric: 'rocksdb-stats',
-					database: 'data',
-					bytesWritten: 300,
-					size: 30,
-					period: 60000,
-				},
-				{ id: [2 * HOUR, 1], metric: 'rocksdb-stats', database: 'data', bytesWritten: 1, size: 1, period: 30000 },
-			])
-		);
-
-		const rows = await collect(await getOp({ metric: 'rocksdb-stats', bucket_ms: HOUR, ...window }));
-
-		assert.deepEqual(rows, [
-			{
-				id: HOUR,
-				metric: 'rocksdb-stats',
-				database: 'data',
-				bytesWritten: 200,
-				size: 20,
-				period: 60000,
-				bucketRows: 2,
-				node: 'node-1',
-			},
-			{
-				id: HOUR,
-				metric: 'rocksdb-stats',
-				database: 'data',
-				bytesWritten: 7,
-				size: 1,
-				period: 60000,
-				bucketRows: 1,
-				node: 'node-2',
-			},
-			{
-				id: HOUR,
-				metric: 'rocksdb-stats',
-				database: 'other',
-				bytesWritten: 5,
-				size: 5,
-				period: 60000,
-				bucketRows: 1,
-				node: 'node-1',
-			},
-			{
-				id: 2 * HOUR,
-				metric: 'rocksdb-stats',
-				database: 'data',
-				bytesWritten: 1,
-				size: 1,
-				period: 30000,
-				bucketRows: 1,
-				node: 'node-1',
-			},
-		]);
-		// bytes over the bucket = bytesWritten × bucketRows; the rate against period is unchanged
-		assert.equal(rows[0].bytesWritten * rows[0].bucketRows, 400);
-	});
-
-	it('weights per-observation statistics by count, takes peaks, and recomputes ratio', async () => {
-		searchStub.returns(
-			mockSearchIterable([
-				{
-					id: [HOUR, 1],
-					metric: 'duration',
-					path: 'a',
-					count: 10,
-					mean: 0,
-					p90: 0,
-					total: 5,
-					ratio: 0.5,
-					maxDepth: 3,
-					time: HOUR,
-				},
-				{
-					id: [HOUR + 1, 1],
-					metric: 'duration',
-					path: 'a',
-					count: 90,
-					mean: 100,
-					p90: 200,
-					total: 0,
-					ratio: 0,
-					maxDepth: 1,
-					time: HOUR + 1,
-				},
-				{ id: [HOUR + 2, 1], metric: 'duration', path: 'b', count: 1, mean: 7 },
-			])
-		);
-
-		const [a, b] = await collect(await getOp({ metric: 'duration', bucket_ms: HOUR, ...window }));
-
-		assert.equal(a.path, 'a');
-		assert.equal(a.count, 50);
-		assert.equal(a.mean, 90);
-		assert.equal(a.p90, 180);
-		assert.equal(a.total, 2.5);
-		assert.equal(a.ratio, 5 / 100);
-		assert.equal(a.maxDepth, 3);
-		assert.equal(a.time, HOUR + 1);
-		assert.equal(a.bucketRows, 2);
-		assert.equal(b.path, 'b');
-		assert.equal(b.mean, 7);
-	});
-
-	it('keeps the newest row of a cumulative series instead of averaging it', async () => {
-		searchStub.returns(
-			mockSearchIterable([
-				{
-					id: [HOUR, 1],
-					metric: 'fulltext',
-					path: 'idx',
-					series: 's',
-					cumulative: true,
-					completed: '9007199254740993',
-					activeHandles: 4,
-				},
-				{
-					id: [HOUR + 5, 1],
-					metric: 'fulltext',
-					path: 'idx',
-					series: 's',
-					cumulative: true,
-					completed: '9007199254740997',
-					activeHandles: 2,
-				},
-			])
-		);
-
-		const [row] = await collect(await getOp({ metric: 'fulltext', bucket_ms: HOUR, ...window }));
-
-		assert.equal(row.completed, '9007199254740997');
-		assert.equal(row.activeHandles, 2);
-		assert.equal(row.bucketRows, 2);
-	});
-
-	it('reads grouping and weight inputs it was not asked for, then projects them away', async () => {
-		searchStub.returns(
-			mockSearchIterable([
-				{ id: [HOUR, 1], metric: 'database-size', database: 'a', size: 10, count: 1 },
-				{ id: [HOUR, 1], metric: 'database-size', database: 'b', size: 30, count: 1 },
-			])
-		);
-
+	it('folds every peer response on the coordinator, whether or not the peer bucketed it', async () => {
 		const rows = await collect(
-			await getOp({ metric: 'database-size', bucket_ms: HOUR, get_attributes: ['size'], ...window })
+			await getOp({
+				metric: 'm',
+				bucket_ms: HOUR,
+				replicated: true,
+				get_attributes: ['value', 'ratio'],
+				start_time: 1,
+				end_time: 10 * HOUR,
+			})
 		);
 
-		const select = searchStub.firstCall.args[0].select;
-		for (const attribute of ['size', 'id', 'database', 'table', 'count', 'total', 'cumulative']) {
-			assert.ok(select.includes(attribute), `selects ${attribute}`);
-		}
+		assert.equal(forwarded[0].bucket_ms, HOUR);
+		assert.ok(forwarded[0].get_attributes.includes('metric') && forwarded[0].get_attributes.includes('count'));
 		assert.deepEqual(rows, [
-			{ id: HOUR, size: 10, bucketRows: 1 },
-			{ id: HOUR, size: 30, bucketRows: 1 },
-		]);
-	});
-
-	it('emits one row per bucket when the scan is not in time order', async () => {
-		// without a two-sided window the planner picks the lead, and an `or` runs branch by branch
-		searchStub.returns(
-			mockSearchIterable([
-				{ id: [HOUR + 1, 1], metric: 'm', value: 1 },
-				{ id: [2 * HOUR + 1, 1], metric: 'm', value: 5 },
-				{ id: [HOUR + 2, 1], metric: 'm', value: 3 },
-			])
-		);
-
-		const rows = await collect(await getOp({ metric: 'm', bucket_ms: HOUR, start_time: 1 }));
-
-		assert.deepEqual(
-			rows.map(({ id, value, bucketRows }) => ({ id, value, bucketRows })),
-			[
-				{ id: HOUR, value: 2, bucketRows: 2 },
-				{ id: 2 * HOUR, value: 5, bucketRows: 1 },
-			]
-		);
-	});
-
-	it('ignores coalesce_time when bucketing', async () => {
-		searchStub.returns(mockSearchIterable([{ id: [HOUR + 10, 1], metric: 'm', value: 1 }]));
-
-		const rows = await collect(await getOp({ metric: 'm', bucket_ms: HOUR, coalesce_time: true, ...window }));
-
-		assert.equal(rows[0].id, HOUR);
-	});
-
-	it('folds peer rows on the coordinator, whether or not the peer bucketed them', async () => {
-		global.databases.system.hdb_analytics.replicate = false;
-		global.server.nodes = [{ name: 'old-peer' }, { name: 'new-peer' }];
-		// a peer that predates bucket_ms returns its stored rows
-		sendOperationStub.withArgs(sinon.match({ name: 'old-peer' })).resolves({
-			results: [
-				{ id: HOUR + 1, metric: 'm', node: 'old-peer', value: 1, period: 60000 },
-				{ id: HOUR + 2, metric: 'm', node: 'old-peer', value: 3, period: 60000 },
-			],
-		});
-		sendOperationStub.withArgs(sinon.match({ name: 'new-peer' })).resolves({
-			results: [{ id: HOUR, metric: 'm', node: 'new-peer', value: 4, period: 60000, bucketRows: 60 }],
-		});
-
-		const rows = await collect(
-			await getOp({ metric: 'm', bucket_ms: HOUR, replicated: true, get_attributes: ['value'], ...window })
-		);
-
-		const forwarded = sendOperationStub.firstCall.args[1];
-		assert.equal(forwarded.bucket_ms, HOUR);
-		assert.ok(forwarded.get_attributes.includes('metric') && forwarded.get_attributes.includes('count'));
-		assert.deepEqual(rows, [
-			{ id: HOUR, node: 'old-peer', value: 2, bucketRows: 2 },
+			{ id: HOUR, node: 'old-peer', value: 2, ratio: 0.05, bucketRows: 2 },
 			{ id: HOUR, node: 'new-peer', value: 4, bucketRows: 60 },
 		]);
 	});

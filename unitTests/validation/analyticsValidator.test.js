@@ -152,12 +152,18 @@ describe('validateGetAnalytics', function () {
 	// ── bucket_ms ────────────────────────────────────────────────────────────
 
 	it('should accept bucket_ms as a positive integer', function () {
-		assert.strictEqual(validateGetAnalytics({ metric: 'cpu-usage', bucket_ms: 3600000 }), undefined);
+		assert.strictEqual(validateGetAnalytics({ metric: 'cpu-usage', start_time: 1, bucket_ms: 3600000 }), undefined);
+	});
+
+	it('should reject bucket_ms without start_time', function () {
+		const error = validateGetAnalytics({ metric: 'cpu-usage', bucket_ms: 3600000 });
+		assert.ok(error instanceof Error);
+		assert.ok(error.message.includes('start_time'), `expected "start_time" in: ${error.message}`);
 	});
 
 	for (const bucketMs of [0, -60000, 1.5, '60000', Number.MAX_SAFE_INTEGER + 2, null]) {
 		it(`should reject bucket_ms ${JSON.stringify(bucketMs)}`, function () {
-			const error = validateGetAnalytics({ metric: 'cpu-usage', bucket_ms: bucketMs });
+			const error = validateGetAnalytics({ metric: 'cpu-usage', start_time: 1, bucket_ms: bucketMs });
 			assert.ok(error instanceof Error);
 			assert.ok(error.message.includes('bucket_ms'), `expected "bucket_ms" in: ${error.message}`);
 		});
