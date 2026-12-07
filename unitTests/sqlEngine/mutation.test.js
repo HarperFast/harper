@@ -509,6 +509,12 @@ describe('sqlEngine on a caching table reads only cached rows', function () {
 		assert.deepStrictEqual(calls, []);
 	});
 
+	it('a SELECT by an uncached primary key with a predicate it cannot push does not fetch it', async () => {
+		const rows = await runSql(`SELECT id FROM test.SqlCachedProduct WHERE id = 'cold-residual' AND qty + 1 = 2`);
+		assert.deepStrictEqual(rows, []);
+		assert.deepStrictEqual(calls, []);
+	});
+
 	it('a join probe into a caching table does not fetch the inner rows it lacks', async () => {
 		const { physicalIndexNestedLoopJoin } = require('#src/sqlEngine/physical/PhysicalIndexNestedLoopJoin');
 		const outer = {
