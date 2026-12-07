@@ -438,6 +438,11 @@ export function runOnApplicationWorker<T extends (body: any) => any>(
 	return onWorker as T;
 }
 
+// a worker that found the table says most, then one that refused a table it does not have, then a missing table
+function missingStateRank(error: any): number {
+	return error.statusCode === 404 ? 0 : error.statusCode === 403 ? 1 : 2;
+}
+
 async function executeOnApplicationWorker(name: string, body: any, bypassAuth: boolean): Promise<any> {
 	const forwardBody = withoutNonForwardableFields(body);
 	const logView = forwardedLogView(body);
@@ -462,8 +467,7 @@ async function executeOnApplicationWorker(name: string, body: any, bypassAuth: b
 			return await pending;
 		} catch (error) {
 			if (error?.code !== APPLICATION_STATE_MISSING) throw error;
-			// a missing table says less than one found without its source
-			if (!missing || missing.statusCode === 404) missing = error;
+			if (!missing || missingStateRank(error) > missingStateRank(missing)) missing = error;
 		}
 	}
 	if (missing) throw withoutRoutingCode(missing);

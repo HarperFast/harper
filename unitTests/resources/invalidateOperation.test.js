@@ -35,6 +35,7 @@ describe('invalidate operation', function () {
 	let failureStatus;
 	let declining;
 	let expiring;
+	let slow;
 
 	before(async function () {
 		setupTestDBPath();
@@ -84,6 +85,10 @@ describe('invalidate operation', function () {
 				async get() {
 					const id = this.getId();
 					sourceCalls.push(id);
+					if (slow.has(id)) {
+						const until = Date.now() + 10;
+						while (Date.now() < until);
+					}
 					if (expiring.has(id)) this.getContext().expiresAt = Date.now() + expiring.get(id);
 					// read before waiting, as a source request in flight has already read the origin
 					const record = origin.get(id);
@@ -111,6 +116,7 @@ describe('invalidate operation', function () {
 		failureStatus = undefined;
 		declining = false;
 		expiring = new Map();
+		slow = new Set();
 		// Fill the cache for 1 and 2 only.
 		await fill([1, 2]);
 	});
@@ -297,6 +303,15 @@ describe('invalidate operation', function () {
 		assert.strictEqual(cachedName(1), 'one, updated');
 	});
 
+	it('refuses an id too large to encode as a key as a client error', async function () {
+		await assert.rejects(invalidateRecords(request({ ids: [1, 'x'.repeat(70_000)] })), (error) => {
+			assert.strictEqual(error.statusCode, 400);
+			assert.match(error.message, /too large/);
+			return true;
+		});
+		assert.strictEqual(cachedName(1), 'one');
+	});
+
 	it('with refresh, reports a refused source connection instead of serving the cached copy', async function () {
 		failing.add(1);
 		failureCode = 'ECONNREFUSED';
@@ -407,6 +422,30 @@ describe('invalidate operation', function () {
 		}
 	});
 
+	it('gives up a reload waiting on another load of the record when the timer fires before the clock reaches it', async function () {
+		const release = hold();
+		const filling = Cached.get(1, { noCache: true });
+		await waitFor(() => sourceCalls.length === 1);
+		const now = Date.now;
+		const frozen = now();
+		Date.now = () => frozen;
+		let waiting;
+		try {
+			await Promise.race([
+				assert.rejects(Cached.reloadFromSource(1, {}, frozen + 50), (error) => error.statusCode === 503),
+				new Promise((_resolve, reject) => {
+					waiting = setTimeout(() => reject(new Error('the reload kept waiting once its timer fired')), 2000);
+				}),
+			]);
+		} finally {
+			clearTimeout(waiting);
+			Date.now = now;
+			release();
+			await filling;
+		}
+		assert.strictEqual(sourceCalls.length, 1);
+	});
+
 	it('with refresh, calls the source for no reload still queued for it at its deadline', async function () {
 		const configured = env.get(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT);
 		env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, 100);
@@ -420,6 +459,28 @@ describe('invalidate operation', function () {
 			assert.deepStrictEqual(sourceCalls, [1]);
 			assert.deepStrictEqual(result.refreshed_hashes, [1]);
 			assert.deepStrictEqual(result.failed_hashes, [2]);
+		} finally {
+			env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, configured);
+		}
+	});
+
+	it('with refresh, gives up at its deadline on a reload still queued behind other source calls', async function () {
+		// ids no other test reads; each load holds the thread for one cycle of the source queue
+		const backlog = Array.from({ length: 40 }, (_, index) => 301 + index);
+		for (const id of backlog) {
+			origin.set(id, { id, name: `record ${id}` });
+			slow.add(id);
+		}
+		const configured = env.get(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT);
+		env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, 100);
+		try {
+			const loads = backlog.map((id) => Cached.get(id, { noCache: true }));
+			await waitFor(() => sourceCalls.length > 0);
+			const result = await invalidateRecords(request({ ids: [1], refresh: true }));
+			assert.deepStrictEqual(result.failed_hashes, [1]);
+			assert.ok(sourceCalls.length < backlog.length, `the refresh waited out ${sourceCalls.length} queued loads`);
+			await Promise.all(loads);
+			assert.ok(!sourceCalls.includes(1));
 		} finally {
 			env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, configured);
 		}

@@ -423,6 +423,8 @@ type SourceFill = {
 	failure?: unknown;
 	waiters?: number;
 };
+// a reload still waiting for its source call to start, and whether its caller stopped waiting
+type QueuedReload = { startBy: number; started: boolean; abandoned?: boolean };
 // a busy record's refill can gather this many waiters; only a failed one sends them back to the source in turn
 const SOURCE_FILL_WAITERS_WARNING = 50;
 const KEY_FOR_LOG = { maxStringLength: 100, maxArrayLength: 4, depth: 1, breakLength: Infinity };
@@ -13484,10 +13486,11 @@ export function makeTable(options): TableResourceClass {
 	});
 	const defaultGetResidency = TableResource.getResidency;
 	const throttledCallToSource = throttle(
-		async (source, id, sourceContext, existingEntry, startBy?: number) => {
+		async (source, id, sourceContext, existingEntry, reload?: QueuedReload) => {
 			// a reload queued here past its deadline would call the source after its caller stopped waiting
-			if (startBy !== undefined && Date.now() > startBy) {
-				throw new ServerError(`A reload of a record of ${tableName} waited for its source past its deadline`, 503);
+			if (reload) {
+				if (reload.abandoned || Date.now() > reload.startBy) throw sourceQueueTimedOut();
+				reload.started = true;
 			}
 			// call the data source if it exists and will fulfill our request for data
 			if (sourceCanGet(source)) {
@@ -13503,6 +13506,23 @@ export function makeTable(options): TableResourceClass {
 		undefined,
 		`cache resolution for ${tableName}`
 	);
+	const sourceQueueTimedOut = () =>
+		new ServerError(`A reload of a record of ${tableName} waited for its source past its deadline`, 503);
+	// the throttle starts one call per event-loop cycle, so a reload behind a backlog stops waiting at its deadline
+	function startedBy(call: Promise<any>, reload: QueuedReload): Promise<any> {
+		let timer: ReturnType<typeof setTimeout>;
+		const expired = new Promise<never>((_resolve, reject) => {
+			timer = setTimeout(
+				() => {
+					if (reload.started) return;
+					reload.abandoned = true;
+					reject(sourceQueueTimedOut());
+				},
+				Math.max(0, reload.startBy - Date.now() + 1)
+			);
+		});
+		return Promise.race([call, expired]).finally(() => clearTimeout(timer));
+	}
 
 	defaultAllowReads.add(TableResource.prototype.allowRead);
 	try {
@@ -16068,6 +16088,7 @@ export function makeTable(options): TableResourceClass {
 		if (!lockAcquired) {
 			let timer: ReturnType<typeof setTimeout>;
 			let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+			let deadlineFired = false;
 			if (heldFill) heldFill.waiters = (heldFill.waiters ?? 0) + 1;
 			await new Promise<void>((resolve) => {
 				wake = resolve;
@@ -16080,15 +16101,22 @@ export function makeTable(options): TableResourceClass {
 				timer = setTimeout(recheck, sourceFillLockTimeout);
 				// a load holding the record can outlast the reload's caller, who learns so only once this wait ends
 				if (awaitsStore && reloadStartBy !== undefined) {
-					deadlineTimer = setTimeout(resolve, Math.max(0, reloadStartBy - Date.now() + 1));
+					deadlineTimer = setTimeout(
+						() => {
+							deadlineFired = true;
+							resolve();
+						},
+						Math.max(0, reloadStartBy - Date.now() + 1)
+					);
 				}
 			});
 			clearTimeout(timer);
-			clearTimeout(deadlineTimer);
+			if (deadlineTimer) clearTimeout(deadlineTimer);
 			if (heldFill) heldFill.waiters--;
 			// that fill may have read the source before this reload was asked for
 			if (awaitsStore) {
-				if (reloadStartBy !== undefined && Date.now() > reloadStartBy) {
+				// the timer's clock can run ahead of Date.now()
+				if (deadlineFired || (reloadStartBy !== undefined && Date.now() > reloadStartBy)) {
 					throw new ServerError(
 						`A reload of a record of ${tableName} waited for another load of it past its deadline`,
 						503
@@ -16170,13 +16198,10 @@ export function makeTable(options): TableResourceClass {
 				let reusedCachedRecord = false;
 				let hasChanges, invalidated;
 				try {
-					updatedRecord = await throttledCallToSource(
-						source,
-						id,
-						sourceContext,
-						existingEntry,
-						awaitsStore ? reloadStartBy : undefined
-					);
+					const reload: QueuedReload | undefined =
+						awaitsStore && reloadStartBy !== undefined ? { startBy: reloadStartBy, started: false } : undefined;
+					const sourceCall = throttledCallToSource(source, id, sourceContext, existingEntry, reload);
+					updatedRecord = await (reload ? startedBy(sourceCall, reload) : sourceCall);
 					if (updatedRecord === SOURCE_DECLINED) {
 						// a declined reload says nothing of whether the source still has the record
 						if (awaitsStore) throw new ServerError(`The source of ${tableName} declined to load record ${id}`, 503);

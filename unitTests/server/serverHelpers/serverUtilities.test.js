@@ -455,6 +455,60 @@ describe('Test serverUtilities.js module ', () => {
 			}
 		});
 
+		it('answers with what the worker that found the table said, after workers that refused or lacked it', async function () {
+			const { ITC_EVENT_TYPES } = require('#src/utility/hdbTerms');
+			const sent = [];
+			const originalThreads = global.threads;
+			global.threads = {
+				sendToThread(threadId, message) {
+					sent.push({ threadId, message });
+					return true;
+				},
+			};
+			const fakeWorkers = [9_000_071, 9_000_072, 9_000_073].map((threadId) => ({
+				name: 'http',
+				admitted: true,
+				threadId,
+			}));
+			manageThreads.workers.push(...fakeWorkers);
+			const restoreMainThread = onMainThreadWithoutApplications();
+			try {
+				const onWorker = registeredOperations.runOnApplicationWorker('test_application_best_answer', () => {
+					throw new Error('ran on the main thread');
+				});
+				const pending = onWorker({ operation: 'test_application_best_answer' });
+				const answers = [
+					{ message: 'not permitted', statusCode: 403 },
+					{ message: 'not a caching table', statusCode: 400 },
+					{ message: 'no such table here', statusCode: 404 },
+				];
+				for (let hop = 0; hop < answers.length; hop++) {
+					await waitFor(() => sent.length > hop);
+					const { threadId, message } = sent[hop];
+					await manageThreads.broadcast(
+						{
+							type: ITC_EVENT_TYPES.OPERATION_EXECUTE_RESPONSE,
+							message: {
+								requestId: message.message.requestId,
+								originator: threadId,
+								error: { ...answers[hop], code: 'APPLICATION_STATE_MISSING' },
+							},
+						},
+						true
+					);
+				}
+				await assert.rejects(pending, (error) => {
+					assert.strictEqual(error.statusCode, 400);
+					assert.strictEqual(error.message, 'not a caching table');
+					return true;
+				});
+			} finally {
+				for (const worker of fakeWorkers) manageThreads.workers.splice(manageThreads.workers.indexOf(worker), 1);
+				restoreMainThread();
+				global.threads = originalThreads;
+			}
+		});
+
 		it('refuses a hop whose posting used up the rest of the wait, rather than wait past it', async function () {
 			const sentMessages = [];
 			const originalThreads = global.threads;

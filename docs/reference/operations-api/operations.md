@@ -332,7 +332,7 @@ The operation then reloads each record from the source and responds once every r
 - a record the source fails or declines to load, including a source error such as a `404` and a failed connection; it keeps its cached copy, and the error is logged
 - a record written, deleted, invalidated or evicted by something else during its reload, which keeps that write
 - a record this node does not keep, because it is outside the record's residency
-- a record the refresh did not reach: once it has run for most of the Operations API's [`network.timeout`](../configuration/options.md#operationsapi), it starts no reload, stops waiting for a reload already in progress, and calls the source for no reload still waiting its turn
+- a record the refresh did not reach: once it has run for most of the Operations API's [`network.timeout`](../configuration/options.md#operationsapi), it starts no reload, stops waiting for a reload already in progress, and gives up a reload still waiting its turn for the source without calling it
 
 A refresh reloads the records on the node that runs the operation; other nodes of a cluster may keep their cached copies.
 

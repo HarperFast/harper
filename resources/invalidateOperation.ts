@@ -203,7 +203,12 @@ function selectionTimedOut(Table: any): ServerError {
 function distinctIds(ids: Id[]): Id[] {
 	const seen = new Set<unknown>();
 	return ids.filter((id) => {
-		const identity = writeKeyId(id);
+		let identity: unknown;
+		try {
+			identity = writeKeyId(id);
+		} catch {
+			throw new ClientError('Primary key size is too large to encode as a key', 400);
+		}
 		return !seen.has(identity) && Boolean(seen.add(identity));
 	});
 }
