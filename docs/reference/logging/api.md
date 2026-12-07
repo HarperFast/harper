@@ -112,7 +112,7 @@ Report the status only when the state changes, as above, rather than on every re
 | `warn`, `notify`, `info`, `debug`, `trace` | `warning`  |
 | any method, with `resolves`                | `healthy`  |
 
-The methods on a `StatusLogger` are never `null`, even on a `TaggedLogger`. The status is recorded whether or not the log entry is written: when the log level for application code ([`logging.external`](./configuration.md#loggingexternal)) is `warn`, `logger.status({ problem: 'orders.slow' }).debug('...')` drops the log entry and still sets `orders.slow` to `warning`.
+The methods on a `StatusLogger` are never `null`, even on a `TaggedLogger`. The status is recorded whether or not the log entry is written: when the logger's level is `warn`, `logger.status({ problem: 'orders.slow' }).debug('...')` drops the log entry and still sets `orders.slow` to `warning`.
 
 To set a status without writing a log entry, call `status()` and chain nothing:
 
