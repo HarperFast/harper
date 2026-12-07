@@ -61,8 +61,8 @@ export type AuditRecord = {
 	txnLogKey: number; // position in the origin's transaction log
 	/** Physical transaction log that yielded this entry, populated only when requested by the reader. */
 	logName?: string;
-	/** Sequence number of the log file that yielded this entry, populated only when requested by the reader. */
-	logFile?: number;
+	/** Where this entry ends in its log, populated only when requested by the reader. */
+	logPosition?: { sequence: number; offset: number };
 	type: string;
 	encodedRecord?: Buffer;
 	extendedType?: number;
@@ -1887,9 +1887,9 @@ function isEmptyLog(log: any): boolean {
 }
 
 /**
- * Record at open, per transaction log, the file this process started writing in. Every batch in a later
- * file was written with abort markers on, so a committed reader returns it only if it committed; an
- * earlier file can hold an orphan of a logged attempt aborted with markers off, by this build or any other.
+ * Record at open, per transaction log, the file this process started writing in and where in it. Every
+ * batch after that was written with abort markers on, so a committed reader returns it only if it committed;
+ * an earlier one can be an orphan of a logged attempt aborted with markers off, by this build or any other.
  * Nothing is persisted: a record could not tell whether an older build wrote the log since.
  */
 export function establishAbortMarkedHistory(auditStore: any): void {
@@ -1898,11 +1898,17 @@ export function establishAbortMarkedHistory(auditStore: any): void {
 	try {
 		const rootStore = auditStore.rootStore;
 		const baseline = new Map<string, number>();
+		const openOffset = new Map<string, number>();
 		for (const name of rootStore.listLogs()) {
 			const log = rootStore.useLog(name);
-			if (!isEmptyLog(log)) baseline.set(name, log.getStats().currentSequenceNumber);
+			if (isEmptyLog(log)) continue;
+			const stats = log.getStats();
+			baseline.set(name, stats.currentSequenceNumber);
+			// a reopened log appends to its current file, past every entry an earlier process wrote there
+			if (stats.nextLogPosition?.sequence === stats.currentSequenceNumber)
+				openOffset.set(name, stats.nextLogPosition.offset);
 		}
-		auditStore.abortMarkedHistory = { baseline, recheckAt: new Map<string, number>() };
+		auditStore.abortMarkedHistory = { baseline, openOffset, recheckAt: new Map<string, number>() };
 	} catch (error) {
 		warnContained('Error recording which transaction-log files predate abort markers', error);
 	}
@@ -1937,14 +1943,31 @@ export function auditHistoryAbortMarked(auditStore: any, nodeId: number | undefi
 }
 
 /**
- * The last file of the log holding `nodeId`'s entries that can hold a batch written with abort markers off:
- * an entry a committed reader returns from a later file committed. `undefined` once every file can be
- * trusted, and `Infinity` when which files can is unknown.
+ * Where this process started writing the log holding `nodeId`'s entries: an entry a committed reader returns
+ * that ends past it committed, and one at or before it may be an orphan written with abort markers off.
+ * `undefined` once every entry can be trusted, and `null` when which can is unknown.
  */
-export function lastAbortUnmarkedFile(auditStore: any, nodeId: number | undefined): number | undefined {
+export function abortMarkedFrom(
+	auditStore: any,
+	nodeId: number | undefined
+): { sequence: number; offset: number } | null | undefined {
 	if (auditHistoryAbortMarked(auditStore, nodeId)) return undefined;
+	const history = auditStore?.abortMarkedHistory;
 	const name: string | undefined = ((nodeId && auditStore?.logById(nodeId)) || auditStore?.log)?.name;
-	return auditStore?.abortMarkedHistory?.baseline.get(name) ?? Infinity;
+	const sequence = history?.baseline.get(name);
+	if (sequence === undefined) return null;
+	return { sequence, offset: history.openOffset?.get(name) ?? Infinity };
+}
+
+/** Whether an entry ending at `position` was written after `from`, as `abortMarkedFrom` returns it. */
+export function endsAfter(
+	position: { sequence: number; offset: number } | undefined,
+	from: { sequence: number; offset: number }
+): boolean {
+	return (
+		position !== undefined &&
+		(position.sequence > from.sequence || (position.sequence === from.sequence && position.offset > from.offset))
+	);
 }
 
 /**
@@ -2488,7 +2511,7 @@ class AuditEntry {
 	declare previousResidencySlot?: number;
 	declare type: string;
 	declare logName: string | undefined;
-	declare logFile: number | undefined;
+	declare logPosition: { sequence: number; offset: number } | undefined;
 	declare tableId: number;
 	declare nodeId: number;
 	declare version: number;
@@ -2527,6 +2550,7 @@ class AuditEntry {
 		// identical to the historical `& 7` for every pre-reload entry (bit 3 was always clear).
 		this.type = EVENT_TYPES[action & 0xf];
 		this.logName = undefined;
+		this.logPosition = undefined;
 		this.tableId = tableId;
 		this.nodeId = nodeId;
 		this.version = version;

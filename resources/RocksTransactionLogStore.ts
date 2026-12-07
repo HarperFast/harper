@@ -343,8 +343,8 @@ export class RocksTransactionLogStore extends EventEmitter {
 		readUncommitted?: boolean;
 		/** Include the source transaction-log name on each returned audit record. */
 		includeLogName?: boolean;
-		/** Include the sequence number of the file each entry was read from; read from one `log` only. */
-		includeLogFile?: boolean;
+		/** Include where each entry ends in its log, as `logPosition`; with one `log` only. */
+		includeLogPosition?: boolean;
 		/** Validate and consume one complete exact-start transaction per entry in `startByLog`. */
 		resumeAfterExactStart?: boolean;
 		/**
@@ -739,7 +739,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 				const auditRecord = readAuditEntry(data, position, undefined);
 				if (options.includeLogName) auditRecord.logName = logName;
 				// the end of the entry the log's iterator last returned, which is this one
-				if (options.includeLogFile) auditRecord.logFile = singleLogIterator?.source.position.sequence;
+				if (options.includeLogPosition) auditRecord.logPosition = singleLogIterator?.source.position;
 				auditRecord.txnLogKey = timestamp;
 				auditRecord.endTxn = endTxn;
 				auditRecord.previousResidencyId = previousResidencyId;

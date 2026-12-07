@@ -7,6 +7,7 @@ const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { transaction } = require('#src/resources/transaction');
 const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
 const { setAbortMarkersForTests } = require('#src/resources/transactionLogAbortMarkers');
+const { establishAbortMarkedHistory } = require('#src/resources/auditStore');
 
 // LMDB keys its log by local time, so an applied publish carries no origin log key to find it by.
 const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
@@ -314,6 +315,7 @@ describe('Re-delivered replicated publishes', function () {
 				audit: true,
 			});
 			Expiring.setTTLExpiration({ expiration: 3600 });
+			await applyFrame(originClock(), [{ id: 'expiring-warm', n: 0 }]);
 			expiringSubscription = await Expiring.subscribe({ isCollection: true, omitCurrent: true });
 			expiringSubscription.on('data', (event) => {
 				if (event.type === 'message') deliveries.push(`${event.id}:${event.value?.n}`);
@@ -352,19 +354,21 @@ describe('Re-delivered replicated publishes', function () {
 			assert.equal(Expiring.primaryStore.getEntry(id), undefined, `${id} was evicted`);
 		}
 
-		// As establishAbortMarkedHistory records it at open: the last file of the peer's log an earlier process wrote.
-		// Its files predate this process until purged, which these tests never reach.
-		function restartedAfter(lastEarlierFile) {
+		// As establishAbortMarkedHistory records it at open: where this process started writing the peer's log. What an
+		// earlier process wrote stays untrusted until purged, which these tests never reach.
+		function restartedAt({ sequence, offset }) {
 			const name = Topics.auditStore.logById(peer).name;
 			Topics.auditStore.abortMarkedHistory = {
-				baseline: new Map([[name, lastEarlierFile]]),
+				baseline: new Map([[name, sequence]]),
+				openOffset: new Map(offset === undefined ? [] : [[name, offset]]),
 				recheckAt: new Map([[name, Infinity]]),
 			};
 		}
-		const currentFile = () => Topics.auditStore.logById(peer).getStats().currentSequenceNumber;
+		// a reopened log keeps appending to its current file
+		const writeHead = () => Topics.auditStore.logById(peer).getStats().nextLogPosition;
 
-		it('skips a re-delivered publish whose record was evicted, by its entry in a file this process wrote', async () => {
-			restartedAfter(currentFile() - 1);
+		it('skips a re-delivered publish whose record was evicted, by its entry written since the restart', async () => {
+			establishAbortMarkedHistory(Topics.auditStore);
 			const logKey = originClock();
 			await apply(logKey, [{ id: 'expiring/1', n: 1 }]);
 			await evict('expiring/1');
@@ -373,30 +377,65 @@ describe('Re-delivered replicated publishes', function () {
 			assert.deepEqual(deliveries, ['expiring/1:1']);
 		});
 
-		// An entry in a file an earlier process wrote can be an orphan of an attempt that aborted with markers off, and
-		// with no record to vouch it does not prove the message was delivered: delivering twice is safe, dropping is not.
-		it('delivers a publish again when its only entry is in a file an earlier process wrote', async () => {
+		it('skips one whose entry is in a file after the one open, without an offset recorded', async () => {
+			restartedAt({ sequence: writeHead().sequence - 1 });
 			const logKey = originClock();
 			await apply(logKey, [{ id: 'expiring/2', n: 1 }]);
 			await evict('expiring/2');
-			restartedAfter(currentFile());
 			await apply(logKey, [{ id: 'expiring/2', n: 1 }]);
 			await drainExpiring();
-			assert.deepEqual(deliveries, ['expiring/2:1', 'expiring/2:1']);
+			assert.deepEqual(deliveries, ['expiring/2:1']);
 		});
 
-		it('does not let the read for a held topic answer for an evicted one in the same transaction', async () => {
+		// What an earlier process wrote can be an orphan of an attempt that aborted with markers off, and with no record to
+		// vouch it does not prove the message was delivered: delivering twice is safe, dropping is not.
+		it('delivers a publish again when its only entry was written before the restart', async () => {
+			const logKey = originClock();
+			await apply(logKey, [{ id: 'expiring/3', n: 1 }]);
+			await evict('expiring/3');
+			establishAbortMarkedHistory(Topics.auditStore);
+			await apply(logKey, [{ id: 'expiring/3', n: 1 }]);
+			await drainExpiring();
+			assert.deepEqual(deliveries, ['expiring/3:1', 'expiring/3:1']);
+		});
+
+		it('lets a held topic skip while an evicted one in the same transaction is delivered again', async () => {
 			const logKey = originClock();
 			const frame = [
 				{ id: 'expiring/held', n: 1 },
-				{ id: 'expiring/3', n: 1 },
+				{ id: 'expiring/4', n: 1 },
 			];
 			await apply(logKey, frame);
-			await evict('expiring/3');
-			restartedAfter(currentFile());
+			await evict('expiring/4');
+			restartedAt(writeHead());
 			await apply(logKey, frame);
 			await drainExpiring();
-			assert.deepEqual(deliveries, ['expiring/held:1', 'expiring/3:1', 'expiring/3:1']);
+			assert.deepEqual(deliveries, ['expiring/held:1', 'expiring/4:1', 'expiring/4:1']);
+		});
+
+		it('reads no log for an evicted topic while which entries to trust is unknown', async () => {
+			const logKey = originClock();
+			await apply(logKey, [{ id: 'expiring/5', n: 1 }]);
+			await evict('expiring/5');
+			Topics.auditStore.abortMarkedHistory = undefined;
+			const log = Topics.auditStore.logById(peer);
+			const originalQuery = log.query;
+			let probes = 0;
+			Object.defineProperty(log, 'query', {
+				configurable: true,
+				value(...args) {
+					probes++;
+					return originalQuery.apply(this, args);
+				},
+			});
+			try {
+				await apply(logKey, [{ id: 'expiring/5', n: 1 }]);
+			} finally {
+				delete log.query;
+			}
+			await drainExpiring();
+			assert.equal(probes, 0);
+			assert.deepEqual(deliveries, ['expiring/5:1', 'expiring/5:1']);
 		});
 	});
 

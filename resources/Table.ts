@@ -255,7 +255,8 @@ import {
 	isResumablePosition,
 	getDatabaseGeneration,
 	auditHistoryAbortMarked,
-	lastAbortUnmarkedFile,
+	abortMarkedFrom,
+	endsAfter,
 	type AuditRecord,
 } from './auditStore.ts';
 import { abortMarkersEnabled } from './transactionLogAbortMarkers.ts';
@@ -398,11 +399,12 @@ export type Attribute = {
 };
 
 type MaybePromise<T> = T | Promise<T>;
+type LogPosition = { sequence: number; offset: number };
 
 const NULL_WITH_TIMESTAMP = new Uint8Array(9);
 NULL_WITH_TIMESTAMP[8] = 0xc0; // null
 const sourceWriteTypes = new Set(['put', 'patch', 'delete', 'publish', 'message', 'invalidate', 'relocate']);
-const loggedMessagesByTransaction = new WeakMap<object, Map<string, Set<string> | null>>();
+const loggedMessagesByTransaction = new WeakMap<object, Map<string, Map<string, LogPosition> | null>>();
 // the storage-key encoding, so ids the store treats as one key match
 const messageIdentity = (tableId: number, id: Id, version: number) =>
 	`${tableId}:${version}:${toBufferKey(id).toString('latin1')}`;
@@ -11860,8 +11862,8 @@ export function makeTable(options): TableResourceClass {
 						existingEntry?.version !== undefined ? precedesExistingVersion(txnTime, existingEntry, options?.nodeId) : 1;
 					// The record's version never moves back, so only a message at or below it, or one to a record the table can
 					// drop, can have been logged here, and the logged entry is the proof. A retry recommits the batch its first
-					// attempt staged; an earlier process's file can hold an unmarked aborted batch, so without a record to vouch
-					// only an entry in a later file counts.
+					// attempt staged; an earlier process can have logged an unmarked aborted batch, so without a record to vouch
+					// only an entry this process wrote counts.
 					if (
 						committedBy?.sourceApply &&
 						!committedBy.isReplay &&
@@ -11875,7 +11877,7 @@ export function makeTable(options): TableResourceClass {
 							id,
 							options?.nodeId,
 							options?.version ?? txnTime,
-							existingEntry === undefined ? lastAbortUnmarkedFile(auditStore, options?.nodeId) : undefined
+							existingEntry === undefined
 						)
 					) {
 						write.skipped = true;
@@ -15945,8 +15947,7 @@ export function makeTable(options): TableResourceClass {
 
 	/**
 	 * An origin transaction commits here all at once, so one read answers for all its messages for the applying
-	 * transaction; no write that staged its entry asks again on a retry. Entries in files up to `untrustedThrough`
-	 * are not counted.
+	 * transaction; no write that staged its entry asks again on a retry.
 	 */
 	function isMessageLogged(
 		applying: DatabaseTransaction,
@@ -15954,39 +15955,36 @@ export function makeTable(options): TableResourceClass {
 		id: Id,
 		nodeId: number | undefined,
 		version: number,
-		untrustedThrough: number | undefined
+		unvouched: boolean
 	): boolean {
 		if (txnLogKey === undefined || !nodeId) return false;
 		// an unnamed origin's entries sit in `local` under minted keys, never at its received key
 		if (!auditStore.logById(nodeId)) return false;
+		const markedFrom = unvouched ? abortMarkedFrom(auditStore, nodeId) : undefined;
+		if (markedFrom === null) return false;
 		let byOriginKey = loggedMessagesByTransaction.get(applying);
 		if (!byOriginKey) loggedMessagesByTransaction.set(applying, (byOriginKey = new Map()));
-		// a read that counts every file must not answer one that excludes some
-		const originKey = `${nodeId}:${txnLogKey}:${untrustedThrough ?? ''}`;
+		const originKey = `${nodeId}:${txnLogKey}`;
 		let logged = byOriginKey.get(originKey);
-		if (logged === undefined)
-			byOriginKey.set(originKey, (logged = loggedMessagesAt(txnLogKey, nodeId, untrustedThrough)));
-		return logged !== null && logged.has(messageIdentity(tableId, id, version));
+		if (logged === undefined) byOriginKey.set(originKey, (logged = loggedMessagesAt(txnLogKey, nodeId)));
+		const identity = messageIdentity(tableId, id, version);
+		if (!logged?.has(identity)) return false;
+		return markedFrom === undefined || endsAfter(logged.get(identity), markedFrom);
 	}
 
-	// The exact start is the first entry at the key: when that is an untrusted file's, a later file's entry at the same
-	// key is not reached, so the message is applied again (HarperFast/rocksdb-js#1089).
-	function loggedMessagesAt(
-		txnLogKey: number,
-		nodeId: number,
-		untrustedThrough: number | undefined
-	): Set<string> | null {
-		let logged: Set<string> | null = null;
-		const bounded = untrustedThrough !== undefined;
+	// The exact start is the first entry at the key: when an earlier process wrote that one, a later entry at the same
+	// key is not reached, so an unvouched message is applied again (HarperFast/rocksdb-js#1089).
+	function loggedMessagesAt(txnLogKey: number, nodeId: number): Map<string, LogPosition> | null {
+		let logged: Map<string, LogPosition> | null = null;
 		for (const entry of auditStore.getRange({
 			start: txnLogKey,
 			exactStart: true,
 			log: nodeId,
-			includeLogFile: bounded,
+			includeLogPosition: true,
 		})) {
 			if (entry.txnLogKey !== txnLogKey) break;
-			if (entry.type === 'message' && (!bounded || entry.logFile > untrustedThrough))
-				(logged ??= new Set()).add(messageIdentity(entry.tableId, entry.recordId, entry.version));
+			if (entry.type === 'message')
+				(logged ??= new Map()).set(messageIdentity(entry.tableId, entry.recordId, entry.version), entry.logPosition);
 		}
 		return logged;
 	}
