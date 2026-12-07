@@ -120,12 +120,17 @@ describe('get_analytics bucket_ms over stored rows', function () {
 		assert.strictEqual(row.bytesWritten * row.bucketRows, 30 * 100 + 30 * 300);
 	});
 
-	it('returns every attribute for get_attributes ["*"]', async function () {
-		const [row] = await collect(await getOp({ ...window, bucket_ms: HOUR, get_attributes: ['*'] }));
+	it('returns every attribute for get_attributes ["*"], node included, without touching the caller\'s list', async function () {
+		const getAttributes = Object.freeze(['*']);
+		for (const bucketing of [{ bucket_ms: HOUR }, {}]) {
+			const [row] = await collect(await getOp({ ...window, ...bucketing, get_attributes: getAttributes }));
 
-		assert.strictEqual(row.metric, SIZE);
-		assert.strictEqual(row.database, 'a');
-		assert.strictEqual(row.size, 10);
+			assert.strictEqual(row.metric, SIZE);
+			assert.strictEqual(row.database, 'a');
+			assert.strictEqual(row.size, 10);
+			assert.strictEqual(row.node, server.hostname);
+		}
+		assert.deepStrictEqual(getAttributes, ['*']);
 	});
 
 	it('resolves the node of each bucketed row', async function () {

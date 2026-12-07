@@ -24,7 +24,7 @@ async function lookupHostname(nodeId: number): Promise<string | undefined> {
 }
 
 function isSelected(querySelect: string[], attr: string) {
-	return querySelect.length === 0 || querySelect.includes(attr);
+	return selectsAll(querySelect) || querySelect.includes(attr);
 }
 
 interface GetAnalyticsRequest {
@@ -401,11 +401,11 @@ export async function get(metric: string, opts?: GetAnalyticsOpts): Promise<GetA
 		}
 	}
 
-	const select = (bucketMs ? withBucketInputs(getAttributes) : getAttributes) ?? [];
+	let select = (bucketMs ? withBucketInputs(getAttributes) : getAttributes) ?? [];
 
 	// ensure we're always selecting id (an empty select array already selects everything, including id)
 	if (!isSelected(select, 'id')) {
-		select.push('id');
+		select = [...select, 'id'];
 	}
 
 	// `snapshot: false` lets these (potentially long-running) analytics scans read against the
