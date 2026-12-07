@@ -157,6 +157,7 @@ const LEADING_RULES: [Rule, string | null][] = [
 	[/``([^`])+``/y, 'JAVASCRIPT'],
 	[/\[\?\]/y, 'BRAQUESTION'],
 	[/@\[/y, 'ATLBRA'],
+	// uncomment()'s opensArray() follows this rule.
 	[/ARRAY\[/iy, 'ARRAYLBRA'],
 	[/\[([^\]'])*?\]/y, 'BRALITERAL'],
 	[/`([^`'])*?`/y, 'BRALITERAL'],
@@ -334,7 +335,7 @@ export function tokenize(input: string): Token[] {
 	return tokens;
 }
 
-// The characters AlaSQL's string rules take as escaped pair up from the left, so a quote closes after an even run.
+// quotedPart() pairs backslashes from the left, so a quote after an even run of them closes the string.
 function closesQuote(chars: string[], at: number): boolean {
 	let backslashes = 0;
 	while (chars[at - 1 - backslashes] === '\\') backslashes++;
@@ -344,33 +345,48 @@ function closesQuote(chars: string[], at: number): boolean {
 const UNCOMMENT_PAD = 2;
 const ARRAY_WORD = 'ARRAY';
 
-// Whether the `[` at `at` ends an `ARRAY[` token, judged on the text left once comments are removed.
+// The index of the character a removed comment leaves before `at`.
+function keptBefore(chars: string[], at: number): number {
+	let i = at - 1;
+	while (i >= UNCOMMENT_PAD && chars[i] === '') i--;
+	return i;
+}
+
+// Whether the lexer reads the `[` at `at` as the end of an ARRAYLBRA token.
 function opensArray(chars: string[], at: number): boolean {
-	let matched = 0;
-	for (let i = at - 1; i >= UNCOMMENT_PAD; i--) {
-		const char = chars[i];
-		if (char === '') continue;
-		if (matched === ARRAY_WORD.length) return !WORD_START.test(char);
-		if (char.toUpperCase() !== ARRAY_WORD[ARRAY_WORD.length - 1 - matched]) return false;
-		matched++;
+	let i = at;
+	for (let matched = ARRAY_WORD.length - 1; matched >= 0; matched--) {
+		i = keptBefore(chars, i);
+		if (i < UNCOMMENT_PAD || chars[i].toUpperCase() !== ARRAY_WORD[matched]) return false;
 	}
-	return matched === ARRAY_WORD.length;
+	i = keptBefore(chars, i);
+	return i < UNCOMMENT_PAD || !WORD_START.test(chars[i]);
 }
 
 /**
  * Removes `--` line comments and `/* *\/` block comments outside quoted text, as AlaSQL did before parsing.
- * Single and double quotes and `[...]` (not `@[` or `ARRAY[`) quote; backticks do not. AlaSQL ended a quote after
- * three backslashes and left `ARRAY[` contents commented, neither of which matched its own lexer.
+ * Single and double quotes and `[...]` (not `@[` or `ARRAY[`) quote, ending where the lexer ends them; backticks
+ * do not, except that `ARRAY[` between backticks is still a bracketed name.
  */
 export function uncomment(sql: string): string {
 	const chars = ('__' + sql + '__').split('');
 	let quote = false;
 	let quoteSign = '';
+	let escapedQuote = -1;
+	let backticked = false;
 	let blockComment = false;
 	let lineComment = false;
 	for (let i = 0, l = chars.length; i < l; i++) {
 		if (quote) {
-			if (chars[i] === quoteSign && (quoteSign === ']' || closesQuote(chars, i))) quote = false;
+			if (chars[i] === quoteSign) {
+				if (quoteSign === ']' || closesQuote(chars, i)) quote = false;
+				else escapedQuote = i;
+			}
+			// A string with no closing quote ends at its last escaped one, as quotedPart() ends it.
+			if (quote && i === l - 1 && escapedQuote >= 0) {
+				quote = false;
+				i = escapedQuote;
+			}
 		} else if (blockComment) {
 			if (chars[i] === '*' && chars[i + 1] === '/') {
 				chars[i] = chars[i + 1] = '';
@@ -385,9 +401,13 @@ export function uncomment(sql: string): string {
 		} else if (chars[i] === '"' || chars[i] === "'") {
 			quote = true;
 			quoteSign = chars[i];
-		} else if (chars[i] === '[' && chars[i - 1] !== '@' && !opensArray(chars, i)) {
+			escapedQuote = -1;
+		} else if (chars[i] === '`') {
+			backticked = !backticked;
+		} else if (chars[i] === '[' && chars[keptBefore(chars, i)] !== '@' && (backticked || !opensArray(chars, i))) {
 			quote = true;
 			quoteSign = ']';
+			escapedQuote = -1;
 		} else if (chars[i] === '-' && chars[i + 1] === '-') {
 			chars[i] = '';
 			lineComment = true;

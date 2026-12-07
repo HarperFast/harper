@@ -58,13 +58,21 @@ function* statementNodes(statement: any): Generator<any> {
 	}
 }
 
+/**
+ * Whether INSERT and SET store this value node's `value` as it is, instead of running the node's text. An ARRAY's
+ * `value` is its element nodes, so it runs as text.
+ */
+export function isLiteralData(node: any): boolean {
+	return 'value' in node && !(node instanceof yy.ArrayValue);
+}
+
 /** Throws a 400 for a statement whose SQL text, as legacy SQL runs it, would not parse back to what it reads. */
 export function assertLegacySqlText(statement: any) {
 	if (statement instanceof yy.Insert) {
 		// INSERT takes literal values as data, and runs each other value as `SELECT <value> AS [...] FROM ?`.
 		for (const row of statement.values ?? []) {
 			for (const value of row) {
-				if ('value' in value) continue;
+				if (isLiteralData(value)) continue;
 				assertWritableNodes(value);
 				const authorized = referenceCounts(value);
 				authorized.set('param=0', (authorized.get('param=0') ?? 0) + 1);

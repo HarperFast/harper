@@ -13,7 +13,7 @@ import * as sqlAst from './parser/ast.ts';
 import { parse } from './parser/parser.ts';
 import * as opAuth from '../utility/operation_authorization.ts';
 import logger from '../utility/logging/harper_logger.ts';
-import { assertLegacySqlText } from './legacySqlText.ts';
+import { assertLegacySqlText, isLiteralData } from './legacySqlText.ts';
 import * as hdbUtils from '../utility/common_utils.ts';
 import * as terms from '../utility/hdbTerms.ts';
 import { ClientError, handleHDBError } from '../utility/errors/hdbError.ts';
@@ -279,7 +279,7 @@ function createDataObjects(columns, values) {
 					throw 'cannot use a column in insert value';
 				}
 
-				if ('value' in value) {
+				if (isLiteralData(value)) {
 					record[columns[x]] = value.value;
 				} else {
 					record[columns[x]] = memoryEngine.compile(`SELECT ${value.toString()} AS [${terms.FUNC_VAL}] FROM ?`);

@@ -230,19 +230,34 @@ describe('SQL parser', function () {
 			assert.strictEqual(uncomment('SELECT [a /* b */] FROM t'), 'SELECT [a /* b */] FROM t');
 		});
 
-		it('are kept in every short string the lexer reads as one string', function () {
-			const pieces = ["'", '"', '\\', 'a', '\n', '/*x*/', '--y'];
-			const changed = [];
-			const visit = (literal, left) => {
-				const token = tokenize(literal)[0];
-				if (token.end === literal.length && token.type.endsWith('STRING') && uncomment(literal) !== literal) {
-					changed.push(literal);
+		it('are removed from every short text exactly where the lexer does not read a string', function () {
+			const expected = (input) => {
+				let out = '';
+				let at = 0;
+				while (at < input.length) {
+					if (input[at] === "'" || input[at] === '"') {
+						const token = tokenize(input.slice(at))[0];
+						if (!token.type.endsWith('STRING')) return out + input.slice(at);
+						out += input.slice(at, at + token.end);
+						at += token.end;
+					} else if (input.startsWith('/*x*/', at)) {
+						at += 5;
+					} else if (input.startsWith('--', at)) {
+						while (input[at] !== '\n') at++;
+					} else {
+						out += input[at++];
+					}
 				}
-				if (left > 0) for (const piece of pieces) visit(literal + piece, left - 1);
+				return out;
 			};
-			visit("'", 6);
-			visit('"', 6);
-			assert.deepStrictEqual(changed, []);
+			const pieces = ["'", '"', '\\', 'a', '\n', '/*x*/', '--y'];
+			const mismatches = [];
+			const visit = (text, left) => {
+				if (uncomment(text + '\n') !== expected(text + '\n')) mismatches.push(text);
+				if (left > 0) for (const piece of pieces) visit(text + piece, left - 1);
+			};
+			visit('', 7);
+			assert.deepStrictEqual(mismatches, []);
 		});
 
 		it('are kept in a string after an odd run of backslashes and a quote', function () {
@@ -261,10 +276,27 @@ describe('SQL parser', function () {
 			assert.strictEqual(first('SELECT ARRAY[/* c */ 1] AS v FROM t').columns[0].toString(), 'ARRAY[1]');
 			assert.strictEqual(first('SELECT array[1, -- c\n 2] AS v FROM t').columns[0].toString(), 'ARRAY[1,2]');
 			assert.strictEqual(uncomment("SELECT ARRAY['/* c */', [a--b]] FROM t"), "SELECT ARRAY['/* c */', [a--b]] FROM t");
-			// `xARRAY[...]` and, once the comment is gone, `x/**/ARRAY[...]` are a name followed by a bracketed name.
-			assert.strictEqual(uncomment('SELECT xARRAY[/* c */] FROM t'), 'SELECT xARRAY[/* c */] FROM t');
-			assert.strictEqual(uncomment('SELECT x/**/ARRAY[/* c */] FROM t'), 'SELECT xARRAY[/* c */] FROM t');
 			assert.strictEqual(uncomment('ARRAY[/* c */1]'), 'ARRAY[1]');
+			assert.strictEqual(uncomment('SELECT AR/**/RAY[/* c */1] FROM t'), 'SELECT ARRAY[1] FROM t');
+			assert.strictEqual(uncomment('SELECT @/**/[/* c */ 1] FROM t'), 'SELECT @[ 1] FROM t');
+		});
+
+		it('are kept in a bracketed name that follows a name ending in ARRAY', function () {
+			for (const sql of [
+				'SELECT xARRAY[/* c */] FROM t',
+				'SELECT a1ARRAY[a--b] FROM t',
+				'SELECT `ARRAY[/* c */]` FROM t',
+			]) {
+				assert.strictEqual(uncomment(sql), sql);
+			}
+			assert.strictEqual(uncomment('SELECT x/**/ARRAY[/* c */] FROM t'), 'SELECT xARRAY[/* c */] FROM t');
+			assert.strictEqual(tokenize('xARRAY[/* c */]')[1].type, 'BRALITERAL');
+		});
+
+		it('are removed after a string that ends at its last escaped quote', function () {
+			const sql = "INSERT INTO dev.t (id, v) VALUES (1, 'a\\\\\\') /* c */";
+			assert.strictEqual(uncomment(sql), "INSERT INTO dev.t (id, v) VALUES (1, 'a\\\\\\') ");
+			assert.strictEqual(first(sql).values[0][1].value, 'a' + '\\'.repeat(3));
 		});
 	});
 

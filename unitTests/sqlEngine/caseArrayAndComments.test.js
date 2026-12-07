@@ -1,8 +1,4 @@
 'use strict';
-/**
- * Legacy SQL runs the text of the parsed statement, so CASE and ARRAY expressions, which `auto` also sends there,
- * have to survive being written out and parsed again.
- */
 const assert = require('node:assert');
 const { setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
@@ -83,12 +79,15 @@ describe('SQL CASE, ARRAY and comment-like string text', function () {
 			it('SELECT evaluates a CASE with several WHEN branches, searched and simple', async () => {
 				const searched = `CASE WHEN n = 1 THEN 'one' WHEN n = 2 THEN 'two' ELSE 'many' END`;
 				const simple = `CASE n WHEN 1 THEN 'one' WHEN 2 THEN 'two' END`;
-				const rows = await sql(engine, `SELECT id, ${searched} AS c, ${simple} AS d FROM ${TABLE} WHERE n <> 2`);
-				const [first, third] = byId(rows);
-				assert.deepStrictEqual({ id: first.id, c: first.c, d: first.d }, { id: 1, c: 'one', d: 'one' });
-				assert.strictEqual(third.id, 3);
-				assert.strictEqual(third.c, 'many');
-				assert.ok(third.d == null, `no branch matches, got ${third.d}`);
+				const rows = byId(await sql(engine, `SELECT id, ${searched} AS c, ${simple} AS d FROM ${TABLE}`));
+				assert.deepStrictEqual(
+					rows.map((row) => [row.id, row.c, row.d ?? null]),
+					[
+						[1, 'one', 'one'],
+						[2, 'two', 'two'],
+						[3, 'many', null],
+					]
+				);
 			});
 
 			it('UPDATE writes the ELSE branch of a CASE', async () => {
@@ -109,6 +108,14 @@ describe('SQL CASE, ARRAY and comment-like string text', function () {
 			it('SELECT returns an ARRAY of literals and columns', async () => {
 				const rows = await sql(engine, `SELECT id, ARRAY[1,2,3] AS a, ARRAY[id, n] AS b FROM ${TABLE} WHERE id = 2`);
 				assert.deepStrictEqual(rows, [{ id: 2, a: [1, 2, 3], b: [2, 2] }]);
+			});
+
+			it('INSERT and UPDATE store the elements of an ARRAY, not its syntax tree', async () => {
+				await sql(engine, `INSERT INTO ${TABLE} (id, note) VALUES (10, ARRAY['a', 2])`);
+				await sql(engine, `UPDATE ${TABLE} SET note = ARRAY[n, 'b'] WHERE id = 2`);
+				const notes = await stored('note');
+				assert.deepStrictEqual(notes[10], ['a', 2]);
+				assert.deepStrictEqual(notes[2], [2, 'b']);
 			});
 
 			it('INSERT stores a string holding comment text after an escaped quote', async () => {
