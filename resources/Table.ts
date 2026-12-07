@@ -1757,7 +1757,6 @@ interface TableResourceClass {
 	 * match rather than gone (used by the SQL engine's UPDATE/DELETE row-finder).
 	 * @param sort post-ordering owned by this selection
 	 * @param fillsUncachedKeys false when the read must not fetch a key the cache lacks (a write's row-finder or a join)
-	 * @param meetsStandIns whether the entries can include UNCACHED_KEY stand-ins
 	 */
 	transformEntryForSelect(
 		select: any,
@@ -10661,7 +10660,7 @@ export function makeTable(options): TableResourceClass {
 				}
 			}
 			let fillsTargets: Set<string>;
-			if (ensure_loaded && fillsUncachedKeys && propertyResolvers && !context?.onlyIfCached)
+			if (ensure_loaded && fillsUncachedKeys && !rowFilter && propertyResolvers && !context?.onlyIfCached)
 				for (const attribute of Array.isArray(select) ? select : select != null ? [select] : []) {
 					const name = attribute?.name ?? attribute;
 					const resolver = propertyResolvers?.[name];
@@ -10719,8 +10718,9 @@ export function makeTable(options): TableResourceClass {
 					return when(loaded, (loaded) => {
 						if (!loaded || loaded === SKIP) return loaded;
 						if (selectionStopped) return SKIP;
+						if (readTxn?.isDone) return canSkip ? SKIP : undefined;
 						getReadTransactionGuard(readTxn)?.();
-						return readTxn?.isDone ? (canSkip ? SKIP : undefined) : transform.call(this, loaded);
+						return transform.call(this, loaded);
 					});
 				}
 				if (entry != undefined) {
@@ -15426,7 +15426,6 @@ export function makeTable(options): TableResourceClass {
 		if (TableResource.loadAsInstance === false) for (const entry of entries) freezeRecord(entry?.value);
 		return filterMissing ? entries.filter(exists) : entries;
 	}
-	// the query conditions searchByIndex can answer with a stand-in (readsUncachedKey)
 	function equatesPrimaryKey(conditions: any[]): boolean {
 		return conditions.some((condition) => {
 			if (condition.conditions) return !isRelationshipGroup(condition) && equatesPrimaryKey(condition.conditions);
