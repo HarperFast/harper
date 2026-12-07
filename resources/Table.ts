@@ -9611,8 +9611,10 @@ export function makeTable(options): TableResourceClass {
 					boundRowFilter,
 					includeExpired,
 					postOrdering,
-					(target as any).fillsUncachedKeys !== false,
+					// a row-filtered read fills nothing, at any relationship depth
+					(target as any).fillsUncachedKeys !== false && !boundRowFilter,
 					hasSourceGet &&
+						!boundRowFilter &&
 						ensure_loaded &&
 						(target as any).fillsUncachedKeys !== false &&
 						!context?.onlyIfCached &&
@@ -10660,7 +10662,7 @@ export function makeTable(options): TableResourceClass {
 				}
 			}
 			let fillsTargets: Set<string>;
-			if (ensure_loaded && fillsUncachedKeys && !rowFilter && propertyResolvers && !context?.onlyIfCached)
+			if (ensure_loaded && fillsUncachedKeys && propertyResolvers && !context?.onlyIfCached)
 				for (const attribute of Array.isArray(select) ? select : select != null ? [select] : []) {
 					const name = attribute?.name ?? attribute;
 					const resolver = propertyResolvers?.[name];
@@ -10686,9 +10688,9 @@ export function makeTable(options): TableResourceClass {
 				if (!ensure_loaded || context?.onlyIfCached || !hasSourceGet) return canSkip ? SKIP : undefined;
 				const localEntry = standIn[UNCACHED_KEY];
 				// the fill, and what the row reads after the origin wait (its relationships), need a live snapshot
+				if (readTxn?.isDone) return canSkip ? SKIP : undefined;
 				const checkActive = getReadTransactionGuard(readTxn);
 				checkActive?.();
-				if (readTxn?.isDone) return canSkip ? SKIP : undefined;
 				return when(
 					ensureLoadedFromSource(
 						source,
