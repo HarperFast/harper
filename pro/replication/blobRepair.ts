@@ -97,15 +97,17 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, what: string): P
 }
 
 function withIdleTimeout<T>(promise: Promise<T>, idleMs: number, lastProgress: () => number): Promise<T> {
-	const started = Date.now();
+	let lastSeen = Date.now();
 	let timer: NodeJS.Timeout | undefined;
 	const expiry = new Promise<never>((_, reject) => {
 		timer = setInterval(
 			() => {
-				if (Date.now() - Math.max(started, lastProgress() || 0) >= idleMs)
+				// latched: progress reported through a socket pause restarts the clock when the pause ends
+				lastSeen = Math.max(lastSeen, lastProgress() || 0);
+				if (Date.now() - lastSeen >= idleMs)
 					reject(new Error(`Blob repair transfer made no progress within ${idleMs}ms`));
 			},
-			Math.min(idleMs, REPAIR_PROGRESS_CHECK_MS)
+			Math.max(1, Math.min(Math.floor(idleMs / 4), REPAIR_PROGRESS_CHECK_MS))
 		);
 		timer.unref?.();
 	});
@@ -340,9 +342,7 @@ export function scheduleBlobBackfill(request: BlobBackfillRequest) {
  * is usually elsewhere. Never throws into the receive path.
  */
 function hasDonorLink(gap: BlobBackfillRequest): boolean {
-	return getRepairConnectionsForDB(gap.database).some(
-		(connection) => connection.nodeName !== gap.sourceNode && connection.isConnected !== false
-	);
+	return getRepairConnectionsForDB(gap.database).some((connection) => connection.nodeName !== gap.sourceNode);
 }
 
 export function announceBlobGap(gap: BlobBackfillRequest): void {

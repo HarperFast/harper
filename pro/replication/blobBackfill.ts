@@ -182,6 +182,7 @@ export function createBlobBackfillQueue(options: BlobBackfillQueueOptions) {
 	const cooldownMs = options.cooldownMs ?? DEFAULT_COOLDOWN_MS;
 	const busyLimitMs = options.busyLimitMs ?? DEFAULT_BUSY_LIMIT_MS;
 	const busyDelayMs = options.busyDelayMs ?? DEFAULT_BUSY_DELAY_MS;
+	const random = options.random ?? Math.random;
 	const now = options.now ?? Date.now;
 	const schedule = options.setTimeout ?? setTimeout;
 	const cancel = options.clearTimeout ?? clearTimeout;
@@ -266,18 +267,22 @@ export function createBlobBackfillQueue(options: BlobBackfillQueueOptions) {
 		running--;
 		if (started !== generation) {
 			// cleared while running: the entry is gone, and its key may already be admitted again
-		} else if (outcome === 'busy' && now() - (entry.busySince ??= now()) < busyLimitMs) {
-			// another worker is fetching this record: wait for it without spending an attempt
-			entry.attempts--;
-			entry.timer = schedule(() => {
-				entry.timer = undefined;
-				enqueue(entry);
-			}, busyDelayMs);
-			(entry.timer as { unref?: () => void } | undefined)?.unref?.();
 		} else if (entry.request !== request) {
 			entry.attempts = 0;
 			entry.backoff?.reset();
+			entry.busySince = undefined;
 			enqueue(entry);
+		} else if (outcome === 'busy' && now() - (entry.busySince ??= now()) < busyLimitMs) {
+			// another worker is fetching this record: wait for it without spending an attempt
+			entry.attempts--;
+			entry.timer = schedule(
+				() => {
+					entry.timer = undefined;
+					enqueue(entry);
+				},
+				Math.round(busyDelayMs * (0.5 + random() / 2))
+			);
+			(entry.timer as { unref?: () => void } | undefined)?.unref?.();
 		} else if (outcome === 'retry' || outcome === 'busy') {
 			entry.busySince = undefined;
 			entry.backoff ??= createBackoff({

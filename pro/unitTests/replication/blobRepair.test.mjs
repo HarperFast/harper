@@ -140,6 +140,22 @@ describe('repairRecordBlobs (harper#2134)', () => {
 		assert.strictEqual(next.calls.length, 0);
 	});
 
+	it('restarts the idle clock when a socket pause ends, instead of measuring from the last chunk before it', async () => {
+		const start = Date.now();
+		const paused = donor('B', () => ({
+			repairSettled: new Promise((resolve) => setTimeout(resolve, 75)),
+			// progress is reported while the socket is paused, then falls back to the chunk before the pause
+			repairProgress: () => (Date.now() - start < 50 ? Date.now() : start),
+		}));
+		assert.strictEqual(
+			await repairRecordBlobs(fakeTable({ version: 5 }), 1, [paused], {
+				timeoutMs: 40,
+				deps: fakeDeps({ isComplete: async () => true }),
+			}),
+			'repaired'
+		);
+	});
+
 	it('stops asking donors once one reports the stored row superseded during the round trip', async () => {
 		const moved = donor('B', 'superseded');
 		const next = donor('C', () => ({ repairSettled: Promise.resolve() }));

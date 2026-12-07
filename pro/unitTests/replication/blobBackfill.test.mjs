@@ -271,6 +271,31 @@ describe('createBlobBackfillQueue (harper#2134)', () => {
 		assert.deepStrictEqual(settled, [['repaired', 1]], 'three busy turns cost no attempt');
 	});
 
+	it('a newer version replacing a key whose attempt came back busy runs at once with a clean budget', async () => {
+		const clock = fakeClock();
+		const seen = [];
+		const resolvers = [];
+		const settled = [];
+		const queue = queueWith(clock, {
+			attempt: (req) =>
+				new Promise((resolve) => {
+					seen.push(req.version);
+					resolvers.push(resolve);
+				}),
+			busyDelayMs: 1000,
+			onSettled: (req, outcome, n) => settled.push([req.version, outcome, n]),
+		});
+		queue.schedule(request(1, { version: 5 }));
+		await clock.flush();
+		assert.strictEqual(queue.schedule(request(1, { version: 6 })), 'updated');
+		resolvers[0]('busy');
+		await clock.flush();
+		assert.deepStrictEqual(seen, [5, 6], 'the newer version does not wait out a busy delay');
+		resolvers[1]('repaired');
+		await clock.flush();
+		assert.deepStrictEqual(settled, [[6, 'repaired', 1]]);
+	});
+
 	it('a key busy past the bound spends its attempts like a retry', async () => {
 		const clock = fakeClock();
 		const settled = [];

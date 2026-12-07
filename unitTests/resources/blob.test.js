@@ -2884,6 +2884,28 @@ describe('blobFileMissingOrIncomplete (copy-apply duplicate-repair gate, harper-
 		);
 	});
 
+	it('a repair does not re-queue a file a write re-referenced while it published (#2134)', async () => {
+		const { blob, filePath, store } = await savedBlob('repair-rereferenced-at-publish');
+		const original = readFileSync(filePath);
+		stampHeaderType(filePath, 0xfe);
+		const { table, slot } = getBlobHoldStateForTesting(store, getFileId(blob));
+		setDeletionDelay(300);
+		try {
+			let checks = 0;
+			const stillReferenced = () => {
+				if (checks++ === 0) return true;
+				// another thread's write encodes the file again before its row commits
+				Atomics.add(table, slot + 1, 1);
+				return false;
+			};
+			await repairBlobFile(blob, Readable.from(original.subarray(8)), original.length - 8, { stillReferenced });
+			await delay(600);
+			assert.ok(existsSync(filePath), 'a re-referenced file must not be reclaimed on the stale read');
+		} finally {
+			setDeletionDelay(500);
+		}
+	});
+
 	it('a repair publishes and keeps its file when a newer version that still references it commits mid-transfer (#2134)', async () => {
 		const { blob, filePath } = await savedBlob('repair-row-advances');
 		const original = readFileSync(filePath);

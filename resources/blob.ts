@@ -2400,10 +2400,18 @@ function writeBlobWithStream(
 							// Cancelled here, under the blob lock, so a reclaimer that already holds the claim makes
 							// the publish fail instead of racing it.
 							cancelBlobReclamation(storageInfo);
+							let publishedGeneration: number | undefined;
+							try {
+								publishedGeneration = blobReferenceGeneration(storageInfo);
+							} catch {
+								publishedGeneration = undefined;
+							}
 							await rename(filePath, repairTargetPath);
 							unlockWriteLocks();
 							// a supersession between the check and the cancel lost its reclamation: queue it again
-							if (stillReferenced && !stillReferenced()) queueBlobReclamation(blob);
+							// …unless a write has re-referenced the file since, which the generation records
+							if (stillReferenced && publishedGeneration !== undefined && !stillReferenced())
+								queueBlobReclamation(blob, undefined, publishedGeneration);
 							resolve();
 						} catch (replaceError) {
 							try {
@@ -3894,10 +3902,6 @@ export async function isBlobComplete(blob: Blob): Promise<boolean> {
 }
 
 /**
- * Whether a stored row is still the version a repair was asked for and still references the target
- * file. A row still being read (a thenable) cannot vouch for anything.
- */
-/**
  * Whether the row stored now, at any version, still references a file: what a repair's publish asks. A
  * read that fails or is still pending is unknown and counts as referenced, so nothing is reclaimed on it.
  */
@@ -3912,6 +3916,10 @@ export function storedRowReferencesBlobFile(readEntry: () => any, fileId: string
 	return !!entry && entryReferencesBlobFile(entry, entry.version, fileId);
 }
 
+/**
+ * Whether a stored row is still the version a repair was asked for and still references the target
+ * file. A row still being read (a thenable) cannot vouch for anything.
+ */
 export function entryReferencesBlobFile(entry: any, version: unknown, fileId: string | undefined): boolean {
 	if (!entry || typeof entry.then === 'function' || entry.version !== version || !fileId) return false;
 	let referenced = false;
