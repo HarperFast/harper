@@ -287,6 +287,17 @@ describe('Source fills from search', function () {
 		assert.deepEqual(calls, []);
 	});
 
+	it('a read with a row filter leaves its forward targets uncached', async () => {
+		await Node.put('rf1', { id: 'rf1', name: 'filtered', parentId: 'rf0' });
+		const query = {
+			conditions: [{ attribute: 'id', value: 'rf1' }],
+			select: ['id', { name: 'parent', select: ['id'] }],
+			rowFilter: () => true,
+		};
+		assert.deepEqual(await search(query), [{ id: 'rf1', parent: undefined }]);
+		assert.deepEqual(calls, []);
+	});
+
 	it('a forward relationship to a key the source lacks is empty', async () => {
 		await Node.put('c2', { id: 'c2', name: 'orphan', parentId: 'nowhere' });
 		const query = {
