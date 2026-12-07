@@ -298,8 +298,7 @@ function sendExecuteRequest(
 	sentAt: number
 ): Promise<any> | undefined {
 	// a fallback hop shares the wait that began with the first send
-	const remaining = sentAt + EXECUTE_TIMEOUT_MS - Date.now();
-	if (remaining <= 0) throw executeTimedOut(name);
+	if (sentAt + EXECUTE_TIMEOUT_MS <= Date.now()) throw executeTimedOut(name);
 	const requestId = nextRequestId++;
 	let sent;
 	try {
@@ -318,6 +317,9 @@ function sendExecuteRequest(
 		);
 	}
 	if (!sent) return undefined;
+	// posting clones the body first, which takes time out of the same wait
+	const remaining = sentAt + EXECUTE_TIMEOUT_MS - Date.now();
+	if (remaining <= 0) throw executeTimedOut(name);
 	return new Promise((promiseResolve, promiseReject) => {
 		const timer = setTimeout(() => {
 			pendingExecutions.delete(requestId);
@@ -391,18 +393,48 @@ export function operationForwardedAt(body: unknown): number | undefined {
 export const APPLICATION_STATE_MISSING = 'APPLICATION_STATE_MISSING';
 
 /**
+ * Whether this worker lacks the application state a forwarded request to `operationFunction` needs. The permission
+ * check runs before the handler, against that same state, so its refusal can mean only that.
+ */
+export function lacksApplicationState(operationFunction: any, body: any): boolean {
+	try {
+		return operationFunction?.lacksApplicationState?.(body) === true;
+	} catch {
+		return false;
+	}
+}
+
+// a forwarding thread reads the code to try the next worker; a client is never meant to see it
+function withoutRoutingCode(error: any): any {
+	if (error?.code === APPLICATION_STATE_MISSING) delete error.code;
+	return error;
+}
+
+/**
  * Wraps a built-in operation that needs application state, such as a table's source, which components register on
  * each worker. On a main thread that does not load applications, the operation runs on an admitted shared HTTP worker,
  * or on an isolated application's worker; that worker runs the permission check again with the forwarded `hdb_user`.
  */
-export function runOnApplicationWorker<T extends (body: any) => any>(name: string, handler: T): T {
-	const onWorker = function (body: any) {
+export function runOnApplicationWorker<T extends (body: any) => any>(
+	name: string,
+	handler: T,
+	lacksState?: (body: any) => boolean
+): T {
+	const onWorker = async function (body: any) {
 		// a main thread that loads applications (threads.count 0) has a worker count
-		if (!isMainThread || getWorkerCount() !== undefined) return handler(body);
+		if (!isMainThread || getWorkerCount() !== undefined) {
+			if (operationForwardedAt(body) !== undefined) return handler(body);
+			try {
+				return await handler(body);
+			} catch (error) {
+				throw withoutRoutingCode(error);
+			}
+		}
 		return executeOnApplicationWorker(name, body, isOperationAuthorizationBypassed());
 	};
 	// verifyPerms finds an operation's permissions by its handler's name
 	Object.defineProperty(onWorker, 'name', { value: handler.name, configurable: true });
+	if (lacksState) Object.defineProperty(onWorker, 'lacksApplicationState', { value: lacksState });
 	return onWorker as T;
 }
 
@@ -434,7 +466,7 @@ async function executeOnApplicationWorker(name: string, body: any, bypassAuth: b
 			if (!missing || missing.statusCode === 404) missing = error;
 		}
 	}
-	if (missing) throw missing;
+	if (missing) throw withoutRoutingCode(missing);
 	throw new ServerError(`Operation '${name}' runs on a worker thread, and no worker thread is available`, 503);
 }
 

@@ -13484,7 +13484,11 @@ export function makeTable(options): TableResourceClass {
 	});
 	const defaultGetResidency = TableResource.getResidency;
 	const throttledCallToSource = throttle(
-		async (source, id, sourceContext, existingEntry) => {
+		async (source, id, sourceContext, existingEntry, startBy?: number) => {
+			// a reload queued here past its deadline would call the source after its caller stopped waiting
+			if (startBy !== undefined && Date.now() > startBy) {
+				throw new ServerError(`A reload of a record of ${tableName} waited for its source past its deadline`, 503);
+			}
 			// call the data source if it exists and will fulfill our request for data
 			if (sourceCanGet(source)) {
 				if (source.available?.(existingEntry) === false) return SOURCE_DECLINED;
@@ -16063,6 +16067,7 @@ export function makeTable(options): TableResourceClass {
 
 		if (!lockAcquired) {
 			let timer: ReturnType<typeof setTimeout>;
+			let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
 			if (heldFill) heldFill.waiters = (heldFill.waiters ?? 0) + 1;
 			await new Promise<void>((resolve) => {
 				wake = resolve;
@@ -16073,8 +16078,13 @@ export function makeTable(options): TableResourceClass {
 					else resolve();
 				};
 				timer = setTimeout(recheck, sourceFillLockTimeout);
+				// a load holding the record can outlast the reload's caller, who learns so only once this wait ends
+				if (awaitsStore && reloadStartBy !== undefined) {
+					deadlineTimer = setTimeout(resolve, Math.max(0, reloadStartBy - Date.now() + 1));
+				}
 			});
 			clearTimeout(timer);
+			clearTimeout(deadlineTimer);
 			if (heldFill) heldFill.waiters--;
 			// that fill may have read the source before this reload was asked for
 			if (awaitsStore) {
@@ -16160,7 +16170,13 @@ export function makeTable(options): TableResourceClass {
 				let reusedCachedRecord = false;
 				let hasChanges, invalidated;
 				try {
-					updatedRecord = await throttledCallToSource(source, id, sourceContext, existingEntry);
+					updatedRecord = await throttledCallToSource(
+						source,
+						id,
+						sourceContext,
+						existingEntry,
+						awaitsStore ? reloadStartBy : undefined
+					);
 					if (updatedRecord === SOURCE_DECLINED) {
 						// a declined reload says nothing of whether the source still has the record
 						if (awaitsStore) throw new ServerError(`The source of ${tableName} declined to load record ${id}`, 503);

@@ -4,7 +4,7 @@ import * as bulkLoad from '../../dataLayer/bulkLoad.ts';
 import * as schema from '../../dataLayer/schema.ts';
 import * as schemaDescribe from '../../dataLayer/schemaDescribe.ts';
 import * as delete_ from '../../dataLayer/delete.ts';
-import { invalidateRecords } from '../../resources/invalidateOperation.ts';
+import { invalidateRecords, lacksCachingTable } from '../../resources/invalidateOperation.ts';
 import readAuditLog from '../../dataLayer/readAuditLog.ts';
 import * as user from '../../security/user.ts';
 import * as role from '../../security/role.ts';
@@ -52,7 +52,9 @@ import * as previewOperations from '../../components/previewOperations.ts';
 import { contextStorage } from '../../resources/transaction.ts';
 import {
 	announceRegisteredOperation,
+	APPLICATION_STATE_MISSING,
 	getRemoteOperationFunction,
+	lacksApplicationState,
 	runOnApplicationWorker,
 	setLocalOperationDispatch,
 } from './registeredOperations.ts';
@@ -445,7 +447,7 @@ export function chooseOperation(json: OperationRequestBody, bypassAuth = false, 
 				operationLog.warn(
 					`User '${operation_json.hdb_user?.username}' is not permitted to ${operation_json.operation}`
 				);
-				throw handleHDBError(
+				const denial = handleHDBError(
 					new Error(),
 					verifyPermsResult,
 					hdbErrors.HTTP_STATUS_CODES.FORBIDDEN,
@@ -453,6 +455,10 @@ export function chooseOperation(json: OperationRequestBody, bypassAuth = false, 
 					false,
 					true
 				);
+				// a worker of an older release, or without an isolated application, can lack the table it checks against
+				if (forwarded && lacksApplicationState(operation_function, operation_json))
+					denial.code = APPLICATION_STATE_MISSING;
+				throw denial;
 			}
 
 			// The check above authorizes invoking the operation, but for a non-SQL export it returns
@@ -699,7 +705,9 @@ function initializeOperationFunctionMap(): Map<OperationFunctionName, OperationF
 	opFuncMap.set(terms.OPERATIONS_ENUM.DELETE, new OperationFunctionObject(delete_.deleteRecord));
 	opFuncMap.set(
 		terms.OPERATIONS_ENUM.INVALIDATE,
-		new OperationFunctionObject(runOnApplicationWorker(terms.OPERATIONS_ENUM.INVALIDATE, invalidateRecords))
+		new OperationFunctionObject(
+			runOnApplicationWorker(terms.OPERATIONS_ENUM.INVALIDATE, invalidateRecords, lacksCachingTable)
+		)
 	);
 	opFuncMap.set(terms.OPERATIONS_ENUM.ADD_USER, new OperationFunctionObject(user.addUser));
 	opFuncMap.set(terms.OPERATIONS_ENUM.ALTER_USER, new OperationFunctionObject(user.alterUser));
