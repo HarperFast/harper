@@ -11177,7 +11177,12 @@ export function makeTable(options): TableResourceClass {
 			state.keepsCursors = subscription.keepsCursors === true;
 			state.logPositions = state.keepsCursors && request.logPositions === true;
 			if (state.logPositions) {
-				state.committedAtRegistration = committedEnds(auditStore);
+				try {
+					state.committedAtRegistration = committedEnds(auditStore);
+				} catch (error) {
+					subscription.end();
+					throw error;
+				}
 				watchForGaps(subscription);
 			}
 			if (request.logPositions && (!state.logPositions || logStopped(subscription))) {

@@ -442,6 +442,28 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 			}
 		});
 
+		it('are refused, leaving nothing registered, when the logs of the database can not be listed', async () => {
+			const T = tableInOwnDatabase();
+			const keeper = await T.subscribe({ omitCurrent: true, listener: () => {} });
+			const envs = keeper.subscriptions.tables.envs;
+			const active = envs.activeCount;
+			const rootStore = T.auditStore.rootStore;
+			const listLogs = rootStore.listLogs;
+			rootStore.listLogs = () => {
+				throw new Error('could not list the logs');
+			};
+			try {
+				await assert.rejects(
+					async () => T.subscribe({ omitCurrent: true, logPositions: true, listener: () => {} }),
+					/could not list the logs/
+				);
+			} finally {
+				rootStore.listLogs = listLogs;
+			}
+			assert.strictEqual(envs.activeCount, active);
+			keeper.end();
+		});
+
 		it('leave a transaction delimiter untagged', async () => {
 			const T = tableInOwnDatabase();
 			const tracked = collector();
