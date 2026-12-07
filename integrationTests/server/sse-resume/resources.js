@@ -15,3 +15,30 @@ export class BaseCopy extends Resource {
 		return { copied: ids.length };
 	}
 }
+
+const broadcastWrites = [];
+let sibling;
+
+// Commits the write a request names in x-write-during-authorization while the request is being authorized, and
+// returns once a collection subscriber has received it, so the broadcast has passed it before the stream registers.
+export class GatedFeed extends tables.ResumeFeed {
+	async allowRead(user, target, context) {
+		const value = this.getContext()?.headers?.get?.('x-write-during-authorization');
+		if (value) {
+			const { ResumeFeed } = tables;
+			const id = this.getId();
+			sibling ??= await ResumeFeed.subscribe(
+				{ isCollection: true, omitCurrent: true, listener: (event) => broadcastWrites.push(event) },
+				{}
+			);
+			const seen = broadcastWrites.length;
+			// contexts of their own, so the write commits instead of joining this request's transaction
+			if (value === 'delete') await ResumeFeed.delete(id, {});
+			else await ResumeFeed.put(id, { id, value }, {});
+			while (!broadcastWrites.slice(seen).some((event) => event.id === id)) {
+				await new Promise((resolve) => setTimeout(resolve, 10));
+			}
+		}
+		return super.allowRead(user, target, context);
+	}
+}

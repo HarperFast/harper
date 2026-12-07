@@ -51,7 +51,7 @@ suite(
 			}
 		}
 
-		function connect(path: string, lastEventId?: string): Promise<Stream> {
+		function connect(path: string, lastEventId?: string, extraHeaders?: Record<string, string>): Promise<Stream> {
 			const url = new URL(`${restBase}${path}`);
 			const lib = url.protocol === 'https:' ? https : http;
 			return new Promise((resolveStream, reject) => {
@@ -64,6 +64,7 @@ suite(
 							...headers,
 							Accept: 'text/event-stream',
 							...(lastEventId === undefined ? {} : { 'Last-Event-ID': lastEventId }),
+							...extraHeaders,
 						},
 						rejectUnauthorized: false,
 					} as any,
@@ -95,11 +96,11 @@ suite(
 			});
 		}
 
-		async function put(id: string) {
+		async function put(id: string, value = id) {
 			const response = await fetch(`${restBase}/ResumeFeed/${id}`, {
 				method: 'PUT',
 				headers: { ...headers, 'Content-Type': 'application/json' },
-				body: JSON.stringify({ value: id }),
+				body: JSON.stringify({ value }),
 			});
 			ok(response.ok, `PUT ${id} answered ${response.status}`);
 		}
@@ -145,6 +146,64 @@ suite(
 			deepStrictEqual(resumed.values().slice(-2), ['missed-1', 'missed-2']);
 			ok(!resumed.values().includes('seed'), 'a resume replays the log and takes no snapshot');
 			resumed.close();
+		});
+
+		// GatedFeed commits the named write while the stream's request is being authorized: after the record is
+		// loaded, before the stream registers for it
+		const writeDuringAuthorization = (value: string) => ({ 'x-write-during-authorization': value });
+
+		test('a record stream starts from a write committed while it was being authorized', async () => {
+			await put('gated-fresh', 'fresh-1');
+			const updated = await connect('/GatedFeed/gated-fresh', undefined, writeDuringAuthorization('fresh-2'));
+			strictEqual(updated.status, 200);
+			await waitFor(() => updated.values().length > 0, "the record's current value");
+			await put('gated-fresh', 'fresh-3');
+			await waitFor(() => frameOf(updated, 'fresh-3'), 'a later write');
+			deepStrictEqual(updated.values(), ['fresh-2', 'fresh-3']);
+			updated.close();
+
+			// with no current value its response starts at the first live event
+			const connecting = connect('/GatedFeed/gated-fresh', undefined, writeDuringAuthorization('delete'));
+			await waitFor(
+				async () => (await fetch(`${restBase}/ResumeFeed/gated-fresh`, { headers })).status === 404,
+				'the delete committed during authorization'
+			);
+			// before the stream registers this is its current value, after it a live event
+			await put('gated-fresh', 'fresh-4');
+			const deleted = await connecting;
+			strictEqual(deleted.status, 200);
+			await waitFor(() => frameOf(deleted, 'fresh-4'), 'a write after the delete');
+			deepStrictEqual(deleted.values(), ['fresh-4'], 'the deleted record was sent as current');
+			deleted.close();
+		});
+
+		test('a record stream resumed with the last event id replays a write committed while it was being authorized', async () => {
+			await put('gated-resume', 'resume-1');
+			const first = await connect('/GatedFeed/gated-resume');
+			strictEqual(first.status, 200);
+			await waitFor(() => frameOf(first, 'resume-1'), "the record's current value");
+			await put('gated-resume', 'resume-2');
+			await waitFor(() => frameOf(first, 'resume-2'), 'a live event');
+			const id = await waitFor(() => first.lastEventId(), 'an event id');
+			first.close();
+
+			const updated = await connect('/GatedFeed/gated-resume', id, writeDuringAuthorization('resume-3'));
+			strictEqual(updated.status, 200);
+			await waitFor(() => frameOf(updated, 'resume-3'), 'the update committed during authorization');
+			await put('gated-resume', 'resume-4');
+			await waitFor(() => frameOf(updated, 'resume-4'), 'a later write');
+			deepStrictEqual(updated.values(), ['resume-3', 'resume-4']);
+			const afterUpdate = updated.lastEventId()!;
+			updated.close();
+
+			const deleted = await connect('/GatedFeed/gated-resume', afterUpdate, writeDuringAuthorization('delete'));
+			strictEqual(deleted.status, 200);
+			await waitFor(
+				() => deleted.frames().some((frame) => frame.data && JSON.parse(frame.data).type === 'delete'),
+				'the delete committed during authorization'
+			);
+			deepStrictEqual(deleted.values(), [], 'the deleted record was sent as current');
+			deleted.close();
 		});
 
 		test('an id the table did not issue is refused before the stream starts', async () => {
