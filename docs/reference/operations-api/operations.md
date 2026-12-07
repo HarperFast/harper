@@ -302,7 +302,7 @@ Each item of `ids` (or its alias `hash_values`) is a primary key value: a string
 
 <VersionBadge version="v5.5.0" />
 
-Invalidates cached records of a caching table (a table with a source, see [`sourcedFrom`](../resources/resource-api.md#sourcedfromresource-options)) by primary key, so they are reloaded from the source. It requires `read` and `update` permission on the table.
+Invalidates cached records of a caching table (a table with a source, see [`sourcedFrom`](../resources/resource-api.md#sourcedfromresource-options)), selected by primary key or by conditions, so they are reloaded from the source. It requires `read` and `update` permission on the table.
 
 ```json
 {
@@ -338,6 +338,30 @@ A refresh reloads the records on the node that runs the operation; other nodes o
 
 `ids` (or its alias `hash_values`) takes primary key values, as for [`delete`](#delete). An id that the table holds no record for is listed in `skipped_hashes` and is not loaded; without `refresh`, so is an id whose record is already invalidated. The operation treats every record of a caching table as a copy of its source, so invalidating a record the source does not have discards it. A table without a source, or whose only source is an intermediate one, is rejected with a `400`, and a server in read-only mode rejects the operation with a `405`.
 
+To act on the records that match conditions without listing their ids, give `conditions`, and optionally `operator`, in place of `ids`, in the form [`search_by_conditions`](#search_by_conditions) takes:
+
+```json
+{
+	"operation": "invalidate",
+	"database": "dev",
+	"table": "ProductCache",
+	"conditions": [{ "attribute": "category", "comparator": "equals", "value": "toys" }],
+	"refresh": true
+}
+```
+
+The conditions are matched against the copies this node stores, without calling the source, and only a record with a complete cached copy is selected; an expired copy is matched on its stored values. A record that is already invalidated or evicted is not selected, since what it keeps stored is only its indexed attributes. So invalidating by conditions and then refreshing by the same conditions does not reach the records the first request invalidated: refresh those by `ids`, or let reads reload them. Selecting finishes before any record changes, and the operation acts on the records that matched then. Every match is selected, with no limit, and the response lists each selected id.
+
+A condition can test only the table's own stored attributes, including the primary key, with the comparators `equals`, `contains`, `starts_with`, `ends_with`, `greater_than`, `greater_than_equal`, `less_than`, `less_than_equal`, `between` and `not_equal`, and conditions can be nested in groups such as `{ "operator": "or", "conditions": [...] }`. These are rejected with a `400`:
+
+- a condition on a relationship or computed attribute, a full-text comparator, or a group that names a related table
+- the search controls `limit`, `offset`, `sort`, `get_attributes` and `select`
+- a request with both `ids` and `conditions`, or with neither
+
+Selecting by conditions also requires `read` permission on each attribute the conditions test and on the primary key, as a search for those keys would. If selecting has not finished once the operation has run for most of the Operations API's [`network.timeout`](../configuration/options.md#operationsapi), the operation fails with a `503` and changes nothing.
+
+Without `refresh`, records are invalidated in batches of 1,000, each committed on its own. When a batch fails after an earlier one committed, the response lists the committed ids in `invalidated_hashes` and the rest in `failed_hashes`, and the error is logged; when the first batch fails, the operation fails and invalidates nothing. Once the operation has run for most of the Operations API's `network.timeout`, it starts no more batches and lists the ids it did not reach in `failed_hashes`. Repeating the request is safe, since an id whose record is already invalidated is skipped.
+
 Response:
 
 ```json
@@ -349,7 +373,7 @@ Response:
 }
 ```
 
-Without `refresh`, the response lists the invalidated ids in `invalidated_hashes` and has no `failed_hashes`.
+Without `refresh`, the response lists the invalidated ids in `invalidated_hashes` in place of `refreshed_hashes`.
 
 ### `search_by_id`
 

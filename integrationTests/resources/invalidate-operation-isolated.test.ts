@@ -82,4 +82,18 @@ suite('invalidate operation on an isolated application', { skip: UNSUPPORTED_HER
 		assert.deepStrictEqual(response.body.refreshed_hashes, ['preloaded']);
 		assert.ok((await storedLoads('preloaded')) > loads, 'the record was reloaded from the source');
 	});
+
+	test('a selection by conditions runs on the worker of the isolated application', async () => {
+		const loads = await waitFor(() => storedLoads('preloaded'), { timeout: 30_000 });
+		const response = await operation({
+			operation: 'invalidate',
+			database: 'data',
+			table: 'Product',
+			conditions: [{ attribute: 'category', comparator: 'equals', value: 'preloaded' }],
+			refresh: true,
+		});
+		assert.strictEqual(response.status, 200, JSON.stringify(response.body));
+		assert.deepStrictEqual(response.body.refreshed_hashes, ['preloaded']);
+		assert.ok((await storedLoads('preloaded')) > loads, 'the record was reloaded from the source');
+	});
 });

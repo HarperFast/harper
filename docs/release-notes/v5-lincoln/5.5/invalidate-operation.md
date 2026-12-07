@@ -9,3 +9,14 @@ The new [`invalidate` operation](/reference/v5/operations-api/operations#invalid
 ```json
 { "operation": "invalidate", "database": "dev", "table": "ProductCache", "ids": ["sku-1", "sku-2"], "refresh": true }
 ```
+
+In place of `ids`, it also takes `conditions` in the form `search_by_conditions` takes, and acts on every cached record that matches them. The conditions are matched against the stored copies, without calling the source:
+
+```json
+{
+	"operation": "invalidate",
+	"database": "dev",
+	"table": "ProductCache",
+	"conditions": [{ "attribute": "category", "comparator": "equals", "value": "toys" }]
+}
+```

@@ -1,4 +1,4 @@
-import { ClientError } from '../utility/errors/hdbError.ts';
+import { ClientError, ServerError } from '../utility/errors/hdbError.ts';
 import { HDB_ERROR_MSGS } from '../utility/errors/commonErrors.ts';
 import { resolveTargetDatabase } from '../utility/common_utils.ts';
 import { inspect } from 'node:util';
@@ -10,10 +10,14 @@ import { isReadOnlyMode, readOnlyModeError } from './readOnlyMode.ts';
 import { APPLICATION_STATE_MISSING, configuredExecuteTimeoutMs } from '../server/serverHelpers/registeredOperations.ts';
 import { operationLogViewOf } from '../utility/operationLogView.ts';
 import { EVICTED, INVALIDATED } from './Table.ts';
+import { releaseSearchOpening, searchOpening } from './Resource.ts';
 import type { Context, Id } from './ResourceInterface.ts';
 
 // bounds the source calls one request makes at once
 const REFRESH_CONCURRENCY = 8;
+// bounds the records one transaction invalidates, so a selection of any size commits in steps
+const INVALIDATE_BATCH_SIZE = 1000;
+const DEADLINE_PASSED = Symbol('deadlinePassed');
 
 interface InvalidateResponse {
 	message: string;
@@ -24,6 +28,8 @@ interface InvalidateResponse {
 }
 
 export async function invalidateRecords(request: any): Promise<InvalidateResponse> {
+	// leaves the work in flight time to finish before a forwarding caller stops waiting
+	const deadline = Date.now() + configuredExecuteTimeoutMs() * 0.8;
 	if (request.ids === undefined && request.hash_values !== undefined) request.ids = request.hash_values;
 	const { error, value } = validateInvalidateRequest(request);
 	if (error) throw new ClientError(error.message);
@@ -42,10 +48,90 @@ export async function invalidateRecords(request: any): Promise<InvalidateRespons
 			)
 		);
 	}
-	const ids = distinctIds(request.ids);
+	let ids: Id[];
+	if (value.conditions) {
+		const unsupported = unsupportedConditionAttribute(Table, value.conditions);
+		if (unsupported !== undefined) {
+			throw new ClientError(
+				`Attribute '${unsupported}' is not a stored attribute of '${databaseName}.${request.table}'; invalidate conditions can only test the table's own stored attributes`
+			);
+		}
+		ids = await selectCachedIds(Table, value.conditions, value.operator, request.hdb_user, deadline);
+	} else ids = distinctIds(request.ids);
+	const sealed = operationLogViewOf(request) !== undefined;
 	return value.refresh
-		? refreshRecords(Table, ids, request.hdb_user, operationLogViewOf(request) !== undefined)
-		: invalidateCachedRecords(Table, ids, request.hdb_user);
+		? refreshRecords(Table, ids, request.hdb_user, sealed, deadline)
+		: invalidateCachedRecords(Table, ids, request.hdb_user, sealed, deadline);
+}
+
+// a relationship or computed attribute is not stored on the record, so a stored copy can not be judged by it
+function unsupportedConditionAttribute(Table: any, conditions: any[]): string | undefined {
+	const pending = [...conditions];
+	while (pending.length > 0) {
+		const condition = pending.pop();
+		if (condition.conditions) {
+			for (const child of condition.conditions) pending.push(child);
+			continue;
+		}
+		const attribute = Table.attributes.find((declared: any) => declared.name === condition.attribute);
+		if (!attribute || attribute.relationship || attribute.computed) return condition.attribute;
+	}
+}
+
+/**
+ * The keys of the records that match the conditions and whose complete copy this node holds. The search runs over the
+ * stored copies only, never the source, and finishes before anything is invalidated.
+ */
+async function selectCachedIds(Table: any, conditions: any[], operator: string, user: any, deadline: number) {
+	const primaryKey = Table.primaryKey;
+	const results = await Table.search(
+		{ conditions, operator, select: [primaryKey], allowFullScan: true },
+		{ user, onlyIfCached: true, noCacheStore: true }
+	);
+	const opening = searchOpening(results);
+	// one replaceable waker: a race per read would leave a reaction on a shared timer promise for every match
+	let wake: ((value: typeof DEADLINE_PASSED) => void) | undefined;
+	const timer = setTimeout(() => wake?.(DEADLINE_PASSED), Math.max(0, deadline - Date.now()));
+	const untilDeadline = (pending: PromiseLike<any>) =>
+		new Promise<any>((resolve, reject) => {
+			wake = resolve;
+			pending.then(resolve, reject);
+		});
+	let iterator: Iterator<any> | AsyncIterator<any> | undefined;
+	let finished = false;
+	const ids: Id[] = [];
+	try {
+		if (opening && (await untilDeadline(opening)) === DEADLINE_PASSED) throw selectionTimedOut(Table);
+		iterator = (results[Symbol.asyncIterator] ?? results[Symbol.iterator]).call(results);
+		while (Date.now() < deadline) {
+			let step: any = iterator.next();
+			if (typeof step?.then === 'function') step = await untilDeadline(step);
+			if (step === DEADLINE_PASSED) break;
+			if (step.done) {
+				finished = true;
+				return ids;
+			}
+			const id = step.value?.[primaryKey];
+			// a stub keeps only its indexed values, so a condition on any other attribute can not judge it
+			if (id !== undefined && holdsCachedCopy(Table.primaryStore.getEntry(id))) ids.push(id);
+		}
+		throw selectionTimedOut(Table);
+	} finally {
+		clearTimeout(timer);
+		if (!finished) {
+			try {
+				Promise.resolve(iterator?.return?.()).catch(() => {});
+			} catch {}
+		}
+		if (opening) releaseSearchOpening(opening, finished);
+	}
+}
+
+function selectionTimedOut(Table: any): ServerError {
+	return new ServerError(
+		`Selecting the records of ${Table.tableName} that match the conditions ran out of time, so no record was changed`,
+		503
+	);
 }
 
 // composite keys are arrays, so equal ones are distinct objects
@@ -74,31 +160,71 @@ function holdsRecord(entry: any): boolean {
 	return Boolean(entry && (entry.value != null || entry.metadataFlags & (INVALIDATED | EVICTED)));
 }
 
-function invalidateCachedRecords(Table: any, ids: Id[], user: any): Promise<InvalidateResponse> {
-	const context: Context = { user };
-	return transaction(context, async () => {
-		const invalidated: Id[] = [];
-		const skipped: Id[] = [];
-		for (const id of ids) {
-			if (!holdsCachedCopy(Table.primaryStore.getEntry(id))) {
-				skipped.push(id);
-				continue;
-			}
-			await Table.invalidate(id, context);
-			invalidated.push(id);
+async function invalidateCachedRecords(
+	Table: any,
+	ids: Id[],
+	user: any,
+	sealed: boolean,
+	deadline: number
+): Promise<InvalidateResponse> {
+	const invalidated: Id[] = [];
+	const skipped: Id[] = [];
+	let committed = 0;
+	let batchFailed = false;
+	while (committed < ids.length && Date.now() < deadline) {
+		const end = Math.min(committed + INVALIDATE_BATCH_SIZE, ids.length);
+		const batchInvalidated: Id[] = [];
+		const batchSkipped: Id[] = [];
+		const context: Context = { user };
+		try {
+			await transaction(context, async () => {
+				for (let index = committed; index < end; index++) {
+					const id = ids[index];
+					if (!holdsCachedCopy(Table.primaryStore.getEntry(id))) {
+						batchSkipped.push(id);
+						continue;
+					}
+					await Table.invalidate(id, context);
+					batchInvalidated.push(id);
+				}
+			});
+		} catch (error) {
+			// with nothing committed the request fails as a whole; after a commit, the response says what changed
+			if (committed === 0) throw error;
+			// a sealed request's ids stay out of the log, and the error can name one
+			if (sealed) harperLogger.warn(`Failed to invalidate a batch of records of ${Table.tableName}`);
+			else harperLogger.warn(`Failed to invalidate a batch of records of ${Table.tableName}`, error);
+			batchFailed = true;
+			break;
 		}
-		return {
-			message: `${invalidated.length} of ${countOf(ids)} successfully invalidated`,
-			invalidated_hashes: invalidated,
-			skipped_hashes: skipped,
-		};
-	});
+		for (const id of batchInvalidated) invalidated.push(id);
+		for (const id of batchSkipped) skipped.push(id);
+		committed = end;
+	}
+	const failed = ids.slice(committed);
+	if (failed.length > 0 && !batchFailed) {
+		harperLogger.warn(
+			`An invalidation of ${Table.tableName} ran out of time and did not reach ${failed.length} of its records`
+		);
+	}
+	return {
+		message:
+			`${invalidated.length} of ${countOf(ids)} successfully invalidated` +
+			(failed.length > 0 ? `, ${failed.length} could not be invalidated` : ''),
+		invalidated_hashes: invalidated,
+		skipped_hashes: skipped,
+		failed_hashes: failed,
+	};
 }
 
-async function refreshRecords(Table: any, ids: Id[], user: any, sealed: boolean): Promise<InvalidateResponse> {
+async function refreshRecords(
+	Table: any,
+	ids: Id[],
+	user: any,
+	sealed: boolean,
+	startBy: number
+): Promise<InvalidateResponse> {
 	const outcomes: ('refreshed' | 'skipped' | 'failed')[] = new Array(ids.length);
-	// leaves the reloads in flight time to finish before a forwarding caller stops waiting
-	const startBy = Date.now() + configuredExecuteTimeoutMs() * 0.8;
 	let unreached = 0;
 	let next = 0;
 	const refreshNext = async () => {
