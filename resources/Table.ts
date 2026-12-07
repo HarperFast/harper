@@ -11521,13 +11521,13 @@ export function makeTable(options): TableResourceClass {
 					let entry: Entry | undefined;
 					let localTime: number | undefined;
 					if (!(request.omitCurrent && startTime === undefined)) {
-						// Not this.#entry: it was read before the listener registered, so a commit broadcast since then
-						// reached no listener and is delivered only through an entry read after registering.
+						// Read once the listener is registered: a commit broadcast before that reached no listener, so only
+						// this read delivers it. The instance's own entry was loaded before authorization, and may be staged.
 						if (!isRocksDB) {
 							// a read of a closing LMDB store arms a reset timer that throws outside this subscription
 							const status = (primaryStore.rootStore ?? primaryStore).status;
 							if (status === 'closing' || status === 'closed') throw new DatabaseClosingError(databaseName);
-							// LMDB answers from the snapshot of that earlier read until its read transaction is reset
+							// LMDB answers from the snapshot of an earlier read until its read transaction is reset
 							primaryStore.resetReadTxn?.();
 						}
 						entry = primaryStore.getEntry(thisId);
@@ -11540,7 +11540,7 @@ export function makeTable(options): TableResourceClass {
 							logger.trace?.('re-retrieved record', localTime, entry?.localTime);
 							localTime = entry?.localTime;
 						}
-						// as loadLocalRecord freezes the entry this replaces: the value is shared with the record cache
+						// the value is shared with the record cache
 						freezeRecord(entry?.value);
 					}
 					let nodeId = entry?.nodeId;
