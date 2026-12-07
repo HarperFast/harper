@@ -336,15 +336,15 @@ export function scheduleBlobBackfill(request: BlobBackfillRequest) {
 	return backfillQueue.schedule(request);
 }
 
+function hasDonorLink(gap: BlobBackfillRequest): boolean {
+	return hasRepairLinkForDB(gap.database, gap.sourceNode);
+}
+
 /**
  * Announce a gap this worker detected: queue it here and hand it to the main thread, which relays it to
  * every other worker holding a link of the database — links are placed across workers, so the donor
  * is usually elsewhere. Never throws into the receive path.
  */
-function hasDonorLink(gap: BlobBackfillRequest): boolean {
-	return hasRepairLinkForDB(gap.database, gap.sourceNode);
-}
-
 export function announceBlobGap(gap: BlobBackfillRequest): void {
 	try {
 		// a worker linked only to the source leaves the gap to the workers the relay reaches
