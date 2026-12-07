@@ -3018,3 +3018,34 @@ describe('watchInProgressFile (in-progress read watcher fallback)', () => {
 		});
 	});
 });
+
+describe('Blob record ownership by key value (#5261)', () => {
+	let CompositeBlobTest;
+	before(async function () {
+		setupTestDBPath();
+		setMainIsWorker(true);
+		CompositeBlobTest = table({
+			table: 'CompositeBlobTest',
+			database: 'test',
+			attributes: [
+				{ name: 'id', isPrimaryKey: true },
+				{ name: 'blob', type: 'Blob' },
+				{ name: 'phase', type: 'String' },
+			],
+		});
+	});
+	it('re-puts one blob under an equal composite key held in a new array', async () => {
+		const blob = await createBlob(randomBytes(20000));
+		await CompositeBlobTest.put({ id: ['a', 1], blob, phase: 'first' });
+		await CompositeBlobTest.put({ id: ['a', 1], blob, phase: 'second' });
+		assert.equal((await CompositeBlobTest.get(['a', 1])).phase, 'second');
+	});
+	it('still refuses one blob under two different composite keys', async () => {
+		const blob = await createBlob(randomBytes(20000));
+		await CompositeBlobTest.put({ id: ['b', 1], blob });
+		await assert.rejects(
+			async () => CompositeBlobTest.put({ id: ['b', 2], blob }),
+			/same blob in two different records/
+		);
+	});
+});

@@ -12,6 +12,7 @@
  */
 
 import { addExtension, Packr } from 'msgpackr';
+import { toBufferKey } from 'ordered-binary';
 import {
 	readFile,
 	rename,
@@ -154,6 +155,12 @@ export function isBlobReceiveInFlight(fileId: string | null | undefined, store: 
 		return false;
 	}
 	return true;
+}
+/** A composite or binary primary key decodes to a fresh object per read, so equal keys compare by their stored bytes. */
+function isSameRecordId(a: unknown, b: unknown): boolean {
+	if (a === b) return true;
+	if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false;
+	return toBufferKey(a as any).equals(toBufferKey(b as any));
 }
 let currentBlobCallback: (blob: Blob) => Blob | void;
 export const Blob = global.Blob || polyfillBlob(); // use the global Blob class if it exists (it doesn't on Node v16)
@@ -3436,7 +3443,7 @@ addExtension({
 		let storageInfo = storageInfoForBlob.get(blob);
 		if (encodeForStorageForRecordId !== undefined) {
 			blobsWereEncoded = true;
-			if (storageInfo?.recordId !== undefined && storageInfo.recordId !== encodeForStorageForRecordId) {
+			if (storageInfo?.recordId !== undefined && !isSameRecordId(storageInfo.recordId, encodeForStorageForRecordId)) {
 				throw new Error('Cannot use the same blob in two different records');
 			}
 		}
