@@ -12,6 +12,9 @@ import { Readable } from 'node:stream';
 const CHUNK = 1024;
 const CHUNKS = 50; // 50 KB, above FILE_STORAGE_THRESHOLD (8192) so it is file-backed
 
+// a composite key's last element seeds its image
+const seedOf = (id) => (Array.isArray(id) ? id[id.length - 1] : id);
+
 function imageFor(id) {
 	const seed = Number(id) | 0;
 	return createBlob(
@@ -39,10 +42,10 @@ tables.LargeLocation.sourcedFrom({
 // with later keys: a log inversion.
 export class HeldLocationWrite extends Resource {
 	static loadAsInstance = false;
-	async post(target, { id, stagedFile, releaseFile }) {
+	async post(target, { table = 'LargeLocation', id, stagedFile, releaseFile }) {
 		const context = {};
 		await transaction(context, async () => {
-			await tables.LargeLocation.put({ id, name: 'large location ' + id, image: imageFor(id) }, context);
+			await tables[table].put({ id, name: 'large location ' + id, image: imageFor(seedOf(id)) }, context);
 			writeFileSync(stagedFile, '');
 			while (!existsSync(releaseFile)) await new Promise((resolve) => setTimeout(resolve, 50));
 		});
@@ -50,11 +53,24 @@ export class HeldLocationWrite extends Resource {
 	}
 }
 
+// POST { table, id }: writes record `id` (a composite key is an array) with its deterministic image.
+export class LocationWrite extends Resource {
+	static loadAsInstance = false;
+	async post(target, { table, id }) {
+		await tables[table].put({ id, name: 'large location ' + id, image: imageFor(seedOf(id)) });
+		return { id };
+	}
+}
+
 export class LargeLocationLogOrder extends Resource {
 	static loadAsInstance = false;
-	get() {
+	get(target) {
 		const entries = [];
-		for (const entry of tables.LargeLocation.auditStore.getRange({ start: 0, log: 'local', snapshot: false }))
+		for (const entry of tables[target.get('table') ?? 'LargeLocation'].auditStore.getRange({
+			start: 0,
+			log: 'local',
+			snapshot: false,
+		}))
 			if (entry.recordId !== undefined) entries.push([entry.recordId, entry.txnLogKey]);
 		return entries;
 	}

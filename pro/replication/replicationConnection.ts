@@ -27,6 +27,7 @@ import {
 	recordShardingWait,
 } from './shardingRecovery.ts';
 import { HAS_RESIDENCY_SLOT, FULL_WRITE_HEAD } from '../../resources/RecordEncoder.ts';
+import { writeKeyId } from '../../resources/DatabaseTransaction.ts';
 import {
 	readResidencyMap,
 	installResidencyMap,
@@ -2507,19 +2508,6 @@ export async function collectBlobRepairTargets(
 	} catch {
 		return decline('error');
 	}
-}
-
-/** Composite and binary keys decode to a fresh object per frame, so they key a Map by their tagged content. */
-function copyRowKey(id: unknown): unknown {
-	if (typeof id === 'string') return id.startsWith('\u0000') ? '\u0000s' + id : id;
-	return typeof id === 'object' && id !== null
-		? '\u0000o' +
-				JSON.stringify(id, (_key, value) =>
-					typeof value === 'bigint' || (typeof value === 'number' && !Number.isFinite(value))
-						? { [`$${typeof value}`]: String(value) }
-						: value
-				)
-		: id;
 }
 
 const COPY_TAIL_CLOCK_SKEW_MS = 60_000;
@@ -12171,7 +12159,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				let incompleteCopyTie = false;
 				const queuedCopyRow =
 					inCopyTail && auditRecord.extendedType & HAS_BLOBS
-						? queuedCopyRows.get(tableDecoder.name)?.get(copyRowKey(id))
+						? queuedCopyRows.get(tableDecoder.name)?.get(writeKeyId(id))
 						: undefined;
 				const queuedCopyTie =
 					queuedCopyRow?.version === auditRecord.version && queuedCopyRow.nodeId === localSourceNodeId;
@@ -12541,7 +12529,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							nodeId: localSourceNodeId,
 							blob: recordLocalBlobs?.length === 1 ? recordLocalBlobs[0] : undefined,
 						};
-						const rowKey = copyRowKey(id);
+						const rowKey = writeKeyId(id);
 						rows.set(rowKey, queued);
 						(frameQueuedCopyRows ??= []).push(rows, rowKey, queued);
 					}
