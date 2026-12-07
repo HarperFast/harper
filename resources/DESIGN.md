@@ -334,9 +334,9 @@ Peers acknowledge a position even for a stub, so `confirmationTarget` counts onl
 
 `replicationUnconfirmed` is `retryable: false`: the writes committed locally, so a replay could duplicate them. A nested commit's flag never vouches for an enclosing scope (`replicationConfirmationOutcome.test.js`).
 
-## This node's short id is the mapping's, never assumed 0
+## This node's short id comes from the mapping
 
-`getIdMappingRecord` gives this node the stored `ownNodeId` (absent: 0); callers ask `getThisNodeId`. An absent row id decodes as 0, whoever holds it. A write's writer is `writerNodeId`, never `options.nodeId` (`thisNodeId.test.js`, `nonZeroOwnNodeId.test.js`).
+`getThisNodeId` is the stored `ownNodeId`, else 0 (`thisNodeId.test.js`).
 
 ## Query primary-key identity is the stored encoding
 
