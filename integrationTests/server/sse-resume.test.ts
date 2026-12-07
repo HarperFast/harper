@@ -148,8 +148,6 @@ suite(
 			resumed.close();
 		});
 
-		// GatedFeed commits the named write while the stream's request is being authorized: after the record is
-		// loaded, before the stream registers for it
 		const writeDuringAuthorization = (value: string) => ({ 'x-write-during-authorization': value });
 
 		test('a record stream starts from a write committed while it was being authorized', async () => {
@@ -177,14 +175,20 @@ suite(
 			deleted.close();
 		});
 
-		test('a record stream resumed with the last event id replays a write committed while it was being authorized', async () => {
+		test('a record stream resumed with the last event id replays a write committed while it was being authorized', async (t) => {
+			// a record's log position is the resume this covers; a stream already holding a checkpoint token issues none
+			const positionOf = (stream: Stream, value: string) => {
+				const id = frameOf(stream, value)!.id ?? stream.lastEventId()!;
+				if (TOKEN_ID.test(id)) t.diagnostic(`resumed after ${value} from a checkpoint token, not a log position`);
+				return id;
+			};
 			await put('gated-resume', 'resume-1');
 			const first = await connect('/GatedFeed/gated-resume');
 			strictEqual(first.status, 200);
 			await waitFor(() => frameOf(first, 'resume-1'), "the record's current value");
 			await put('gated-resume', 'resume-2');
 			await waitFor(() => frameOf(first, 'resume-2'), 'a live event');
-			const id = await waitFor(() => first.lastEventId(), 'an event id');
+			const id = positionOf(first, 'resume-2');
 			first.close();
 
 			const updated = await connect('/GatedFeed/gated-resume', id, writeDuringAuthorization('resume-3'));
@@ -193,7 +197,7 @@ suite(
 			await put('gated-resume', 'resume-4');
 			await waitFor(() => frameOf(updated, 'resume-4'), 'a later write');
 			deepStrictEqual(updated.values(), ['resume-3', 'resume-4']);
-			const afterUpdate = updated.lastEventId()!;
+			const afterUpdate = positionOf(updated, 'resume-4');
 			updated.close();
 
 			const deleted = await connect('/GatedFeed/gated-resume', afterUpdate, writeDuringAuthorization('delete'));
