@@ -90,6 +90,29 @@ describe('Source fills from search', function () {
 		await waitFor(() => Node.primaryStore.getEntry(id)?.value?.id === id);
 		assert.deepEqual(await search({ conditions: [{ attribute: 'id', value: id }] }), [originRecord(id)]);
 		assert.deepEqual(calls, [id], 'a cached long key does not go to the source again');
+		assert.deepEqual(await search({ conditions: [{ attribute: 'id', value: id }] }, { onlyIfCached: true }), [
+			originRecord(id),
+		]);
+	});
+
+	it('a primary key longer than the index key limit is found by a query on a plain table', async () => {
+		const Plain = table({
+			database: 'test',
+			table: 'SourceFillSearchPlain',
+			attributes: [
+				{ name: 'id', type: 'ID', isPrimaryKey: true },
+				{ name: 'name', type: 'String' },
+			],
+		});
+		const id = 'https://example.com/' + 'b'.repeat(300);
+		await Plain.put(id, { id, name: 'plain' });
+		const found = [];
+		for await (const record of Plain.search({ conditions: [{ attribute: 'id', value: id }] })) found.push(record.name);
+		assert.deepEqual(found, ['plain']);
+		const missing = [];
+		for await (const record of Plain.search({ conditions: [{ attribute: 'id', value: id + 'c' }] }))
+			missing.push(record);
+		assert.deepEqual(missing, []);
 	});
 
 	it('selects and sorts the record the source returned', async () => {
