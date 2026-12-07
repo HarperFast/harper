@@ -2,7 +2,10 @@ import assert from 'node:assert';
 import { EventEmitter } from 'node:events';
 import { existsSync, unlinkSync } from 'node:fs';
 import { decode, encode } from 'msgpackr';
+import * as env from '#src/utility/environment/environmentManager';
 import { setHdbBasePath } from '#src/utility/environment/environmentManager';
+import { CONFIG_PARAMS } from '#src/utility/hdbTerms';
+import { repairBlobs } from '#src/pro/replication/blobRepair';
 import { table } from '#src/resources/databases';
 import {
 	createBlob,
@@ -408,5 +411,94 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 		reply(answer, chunks);
 		await until(() => isBlobComplete(target), 'the late answer to repair the stored file');
 		assert.equal(socket.readyState, 1, 'a late answer to a timed-out request broke the connection');
+	});
+
+	it('does not write an answer into a file the stored row stopped referencing while it was in flight', async () => {
+		const { answer, chunks } = await servedAnswer();
+		const target = await storedBlob();
+		const oldPath = getFilePathForBlob(target);
+		unlinkSync(oldPath);
+		const sweep = session.getRecord({
+			table: Images,
+			id: 'img',
+			blobRepairOnly: true,
+			repairTargets: [target],
+			repairVersion: answer.version,
+			repairOrigin: answer.originNode,
+		});
+		await Images.put({ id: 'img', image: createBlob(Buffer.alloc(BLOB_SIZE, 9)) });
+		reply(answer, chunks);
+		await (
+			await sweep
+		).blobsSettled;
+		assert.equal(existsSync(oldPath), false, 'a stale answer brought back the file of a superseded row version');
+	});
+
+	it('asks an older peer and a silent peer only once per pass', async () => {
+		await Images.put({ id: 'img2', image: createBlob(Buffer.alloc(BLOB_SIZE, 5)) });
+		try {
+			for (const id of ['img', 'img2']) {
+				let blob;
+				findBlobsInObject((await Images.primaryStore.getEntry(id)).value, (found) => (blob = found));
+				unlinkSync(getFilePathForBlob(blob));
+			}
+			const calls = { older: 0, silent: 0 };
+			const older = { nodeName: 'older', getRecord: async () => (calls.older++, { value: {} }) };
+			const silent = {
+				nodeName: 'silent',
+				getRecord: async () => {
+					calls.silent++;
+					throw Object.assign(new Error('silent did not answer'), { timedOut: true });
+				},
+			};
+			const result = await repairBlobs(DATABASE, { connections: () => [older, silent], sleep: async () => {} });
+			assert.equal(result.checked, 2);
+			assert.deepEqual(calls, { older: 1, silent: 1 }, 'a peer that cannot help was asked again');
+		} finally {
+			await Images.delete('img2');
+		}
+	});
+
+	it('stops a pass the main thread abandoned before asking any peer', async () => {
+		unlinkSync(getFilePathForBlob(await storedBlob()));
+		let asked = 0;
+		const peer = { getRecord: async () => (asked++, {}) };
+		const result = await repairBlobs(DATABASE, { connections: () => [peer], shouldStop: () => true });
+		assert.equal(asked, 0);
+		assert.equal(result.checked, 0);
+	});
+
+	it('ignores an answer that arrives after a timed-out request was dropped', async () => {
+		const { answer, chunks } = await servedAnswer();
+		const target = await storedBlob();
+		unlinkSync(getFilePathForBlob(target));
+		const previous = env.get(CONFIG_PARAMS.REPLICATION_BLOBTIMEOUT);
+		env.setProperty(CONFIG_PARAMS.REPLICATION_BLOBTIMEOUT, 100);
+		try {
+			socket.close();
+			socket = new Socket();
+			session = replicateOverWS(socket, {}, { name: PEER, replicates: true });
+			socket.emit('message', encode([NODE_NAME, PEER, DATABASE, [], buildLocalCapabilities(90_000, false, true)]));
+			await until(() => socket.sent.some((frame) => frame[0] === NODE_NAME), 'the handshake');
+			const structure = (await servedAnswer()) && socket.sent.find((frame) => frame[0] === TABLE_FIXED_STRUCTURE)[1];
+			assert.ok(structure);
+			const pending = session.getRecord({
+				table: Images,
+				id: 'img',
+				blobRepairOnly: true,
+				repairTargets: [target],
+				repairVersion: answer.version,
+				repairOrigin: answer.originNode,
+				timeoutMs: 20,
+			});
+			await assert.rejects(pending, /did not answer/);
+			await new Promise((resolve) => setTimeout(resolve, 300));
+			reply(answer, chunks);
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			assert.equal(await isBlobComplete(target), false, 'an answer past the grace period still wrote the file');
+			assert.equal(socket.readyState, 1);
+		} finally {
+			env.setProperty(CONFIG_PARAMS.REPLICATION_BLOBTIMEOUT, previous);
+		}
 	});
 });

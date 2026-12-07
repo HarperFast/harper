@@ -47,7 +47,12 @@ type RepairResult = { checked: number; repaired: number; failed: number; noConne
 
 export async function repairBlobs(
 	dbName: string,
-	deps: { sleep?: (ms: number) => Promise<unknown>; now?: () => number; shouldStop?: () => boolean } = {}
+	deps: {
+		sleep?: (ms: number) => Promise<unknown>;
+		now?: () => number;
+		shouldStop?: () => boolean;
+		connections?: (dbName: string) => any[];
+	} = {}
 ): Promise<RepairResult> {
 	const database = (databases as any)[dbName];
 	if (!database) throw new Error(`Unknown database '${dbName}'`);
@@ -60,6 +65,8 @@ export async function repairBlobs(
 	const pacing = createRepairPacing({ now: deps.now });
 	// A current peer always sends the originNode key, even when it cannot name the origin; an older one never does.
 	const peersWithoutOrigin = new WeakSet<object>();
+	// One unanswered fetch is enough: a peer that stays connected but silent would cost the timeout per record.
+	const unresponsivePeers = new WeakSet<object>();
 	let pacingSpent = false;
 
 	for await (const { tableName, table, recordId } of findIncompleteBlobRefs(database, dbName)) {
@@ -70,7 +77,7 @@ export async function repairBlobs(
 		checked++;
 		// Refresh connection list per record — connections can change mid-sweep, and this is a
 		// cold-path operation so the overhead of re-querying is acceptable.
-		const peerConnections = getRepairConnectionsForDB(dbName);
+		const peerConnections = (deps.connections ?? getRepairConnectionsForDB)(dbName);
 		if (!peerConnections.length) {
 			noConnection++;
 			logger.warn?.('No peer connections available for blob repair, stopping', dbName, 'checked so far', checked);
@@ -117,7 +124,7 @@ export async function repairBlobs(
 		for (const connection of peerConnections) {
 			try {
 				if (deps.shouldStop?.()) break;
-				if (peersWithoutOrigin.has(connection)) continue;
+				if (peersWithoutOrigin.has(connection) || unresponsivePeers.has(connection)) continue;
 				const entry: any = await connection.getRecord({
 					table,
 					id: recordId,
@@ -146,7 +153,14 @@ export async function repairBlobs(
 				logger.info?.('Repaired blob for record', recordId, 'in', tableName);
 				break;
 			} catch (error) {
-				if (logRecord) logger.warn?.('Blob repair fetch failed for record', recordId, 'in', tableName, error);
+				if ((error as { timedOut?: boolean })?.timedOut) {
+					unresponsivePeers.add(connection);
+					logger.warn?.(
+						'Peer',
+						connection.nodeName ?? connection.url,
+						'did not answer; skipping it for the rest of the pass'
+					);
+				} else if (logRecord) logger.warn?.('Blob repair fetch failed for record', recordId, 'in', tableName, error);
 			}
 		}
 

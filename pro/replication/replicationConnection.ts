@@ -2475,6 +2475,25 @@ export function liveRepairBlockedBySweep(
 	return !sweepDelivery && !!targetFileId && !!sweptStream && !!streamFileId && streamFileId !== targetFileId;
 }
 
+/**
+ * Whether the stored row is still the version a sweep fetched for and still references every repair target,
+ * read when the answer arrives: a row written since must not get its old file back.
+ */
+export async function storedRowStillMatches(
+	table: any,
+	key: unknown,
+	repair: { repairTargets?: any[]; repairVersion?: number }
+): Promise<boolean> {
+	try {
+		const stored = await table?.primaryStore.getEntry(key);
+		if (!stored || stored.version !== repair.repairVersion) return false;
+		const referenced = collectRetainedFileIds(stored.value);
+		return !!repair.repairTargets?.every((target) => referenced?.has(getFileId(target)));
+	} catch {
+		return false;
+	}
+}
+
 export function sweepRepairTargets(
 	answer: { version?: number; originNode?: string },
 	repair: { repairTargets?: any[]; repairVersion?: number; repairOrigin?: string }
@@ -9688,7 +9707,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						if (!pending) break;
 						const { resolve, reject, tableId, key, table: requestedTable, repair } = pending;
 						const entry = message[2];
-						const inPlaceTargets = repair && entry && sweepRepairTargets(entry, repair);
+						let inPlaceTargets = repair && entry && sweepRepairTargets(entry, repair);
+						if (inPlaceTargets && !(await storedRowStillMatches(requestedTable, key, repair)))
+							inPlaceTargets = undefined;
 						if (entry?.error) reject(new Error(entry.error));
 						else if (entry && (!tableDecoders[tableId]?.decoder || peerGenerationRefused(tableDecoders[tableId]))) {
 							if (tableDecoders[tableId]?.decoder && entry.value)
@@ -14883,7 +14904,12 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				// consumes its blob streams; past that the answer is not coming and the entry goes.
 				let timer = request.timeoutMs
 					? setTimeout(() => {
-							reject(new Error(`${remoteNodeName} did not answer record ${request.id} within ${request.timeoutMs} ms`));
+							reject(
+								Object.assign(
+									new Error(`${remoteNodeName} did not answer record ${request.id} within ${request.timeoutMs} ms`),
+									{ timedOut: true }
+								)
+							);
 							timer = setTimeout(() => awaitingResponse.delete(requestId), blobTimeout || 900000).unref();
 						}, request.timeoutMs).unref()
 					: undefined;
