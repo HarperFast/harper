@@ -74,7 +74,7 @@ export interface BlobRepairDonor {
 }
 
 export interface RepairRecordBlobsOptions {
-	/** The version the caller saw fail: an older stored row is not there yet, a newer one no longer needs this. */
+	/** The version the caller saw fail: an older stored row is not there yet, so the attempt waits. */
 	version?: number;
 	timeoutMs?: number;
 	deps?: Partial<RepairRecordBlobsDeps>;
@@ -138,10 +138,10 @@ export async function repairRecordBlobs(
 	let entry = deps.readEntry(table, recordId);
 	if (entry && typeof entry.then === 'function') entry = await entry;
 	if (!entry) return 'no-entry';
-	if (options.version !== undefined && typeof entry.version === 'number') {
-		if (entry.version < options.version) return 'stale';
-		if (entry.version > options.version) return 'superseded';
-	}
+	// a newer row is repaired as it stands: it may still reference the damaged file, and if it does not,
+	// collectTargets finds nothing to repair
+	if (options.version !== undefined && typeof entry.version === 'number' && entry.version < options.version)
+		return 'stale';
 	const declines: Record<string, number> = {};
 	const targets = await deps.collectTargets(
 		undefined,

@@ -40,22 +40,37 @@ function donor(nodeName, answer, { connected = true } = {}) {
 }
 
 describe('repairRecordBlobs (harper#2134)', () => {
-	it('classifies a missing, an older and a newer stored row without asking any donor', async () => {
+	it('classifies a missing and an older stored row without asking any donor', async () => {
 		const peer = donor('B', false);
 		const deps = fakeDeps();
 		assert.strictEqual(await repairRecordBlobs(fakeTable(undefined), 1, [peer], { version: 5, deps }), 'no-entry');
 		assert.strictEqual(await repairRecordBlobs(fakeTable({ version: 4 }), 1, [peer], { version: 5, deps }), 'stale');
-		assert.strictEqual(
-			await repairRecordBlobs(fakeTable({ version: 6 }), 1, [peer], { version: 5, deps }),
-			'superseded'
-		);
 		assert.strictEqual(peer.calls.length, 0);
+	});
+
+	it('repairs a newer stored row that still references the damaged file, and leaves one that does not', async () => {
+		const entry = { version: 6, nodeId: 2, value: {} };
+		const peer = donor('B', () => ({ repairSettled: Promise.resolve() }));
+		assert.strictEqual(
+			await repairRecordBlobs(fakeTable(entry), 1, [peer], {
+				version: 5,
+				deps: fakeDeps({ isComplete: async () => true }),
+			}),
+			'repaired'
+		);
+		assert.strictEqual(peer.calls[0].entry, entry, 'the donor is asked for the row as it stands now');
+		const idle = donor('C', false);
+		assert.strictEqual(
+			await repairRecordBlobs(fakeTable({ version: 6 }), 1, [idle], { version: 5, deps: fakeDeps({ healthy: true }) }),
+			'healthy'
+		);
+		assert.strictEqual(idle.calls.length, 0);
 	});
 
 	it('awaits a stored row handed back as a promise', async () => {
 		const peer = donor('B', false);
 		const table = { tableName: 'Thing', primaryStore: { getEntry: async () => ({ version: 7 }) } };
-		assert.strictEqual(await repairRecordBlobs(table, 1, [peer], { version: 5, deps: fakeDeps() }), 'superseded');
+		assert.strictEqual(await repairRecordBlobs(table, 1, [peer], { version: 9, deps: fakeDeps() }), 'stale');
 	});
 
 	it('classifies a healthy row and a row it cannot repair in place without asking any donor', async () => {

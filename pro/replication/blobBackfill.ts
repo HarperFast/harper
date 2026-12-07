@@ -47,7 +47,7 @@ const DEFAULT_CONCURRENCY = 4;
 const DEFAULT_MAX_ATTEMPTS = 5;
 const DEFAULT_RETRY_DELAY_MS = 1000;
 const DEFAULT_COOLDOWN_MS = 30_000;
-// past the longest an attempt can hold the lock: the 60 s fetch deadline and its 5 s abort grace
+// well past a typical fetch (a 60 s answer deadline, then an idle-bounded transfer); a longer hold spends attempts
 const DEFAULT_BUSY_LIMIT_MS = 150_000;
 const DEFAULT_BUSY_DELAY_MS = 2_000;
 const READY_COMPACTION_THRESHOLD = 1024;
