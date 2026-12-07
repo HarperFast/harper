@@ -135,7 +135,8 @@ function lowerJoin(join: LogicalJoin, filtered = false): PhysicalOp {
 		});
 	}
 
-	const right = lower(join.right, true, filtered);
+	// the joined (inner) table is read only for what the cache holds, whatever the join strategy
+	const right = lower(join.right, true, true);
 
 	if (join.strategy === 'hash') {
 		return physicalHashJoin(left, right, {
