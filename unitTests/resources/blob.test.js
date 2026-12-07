@@ -2797,28 +2797,6 @@ describe('blobFileMissingOrIncomplete (copy-apply duplicate-repair gate, harper-
 		}
 	});
 
-	it('a supersession that lands while a repair publishes gets its reclamation queued again (#2134)', async () => {
-		const { blob, filePath } = await savedBlob('repair-superseded-at-publish');
-		const original = readFileSync(filePath);
-		stampHeaderType(filePath, 0xfe);
-		setDeletionDelay(300);
-		try {
-			let checks = 0;
-			// referenced at the pre-publish check; superseded (and its reclamation cancelled by the publish) right after
-			const stillReferenced = () => {
-				if (checks++ > 0) return false;
-				deleteBlob(blob);
-				return true;
-			};
-			await repairBlobFile(blob, Readable.from(original.subarray(8)), original.length - 8, { stillReferenced });
-			assert.ok(existsSync(filePath), 'the repair published');
-			await delay(600);
-			assert.strictEqual(existsSync(filePath), false, 'the re-queued reclamation removed the superseded file');
-		} finally {
-			setDeletionDelay(500);
-		}
-	});
-
 	it("a repair does not publish under a reclaimer's claim, and publishes once the claim is released (#2134)", async () => {
 		const { blob, filePath, store } = await savedBlob('repair-under-reclaim-claim');
 		const original = readFileSync(filePath);
@@ -2881,6 +2859,17 @@ describe('blobFileMissingOrIncomplete (copy-apply duplicate-repair gate, harper-
 		assert.strictEqual(
 			storedRowReferencesBlobFile(() => Promise.resolve(undefined), fileId),
 			true
+		);
+		const undecodable = {
+			version: 1,
+			get value() {
+				throw new Error('cannot decode');
+			},
+		};
+		assert.strictEqual(
+			storedRowReferencesBlobFile(() => undecodable, fileId),
+			true,
+			'an undecodable row counts as referenced'
 		);
 	});
 

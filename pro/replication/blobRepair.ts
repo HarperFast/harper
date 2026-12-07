@@ -5,7 +5,7 @@ import {
 	blobFileMissingOrIncompleteAsync,
 	getFileId,
 } from '../../resources/blob.ts';
-import { getRepairConnectionsForDB } from './replicator.ts';
+import { getRepairConnectionsForDB, hasRepairLinkForDB } from './replicator.ts';
 import { collectBlobRepairTargets } from './replicationConnection.ts';
 import { databases } from '../../resources/databases.ts';
 import { server } from '../../server/Server.ts';
@@ -342,7 +342,7 @@ export function scheduleBlobBackfill(request: BlobBackfillRequest) {
  * is usually elsewhere. Never throws into the receive path.
  */
 function hasDonorLink(gap: BlobBackfillRequest): boolean {
-	return getRepairConnectionsForDB(gap.database).some((connection) => connection.nodeName !== gap.sourceNode);
+	return hasRepairLinkForDB(gap.database, gap.sourceNode);
 }
 
 export function announceBlobGap(gap: BlobBackfillRequest): void {

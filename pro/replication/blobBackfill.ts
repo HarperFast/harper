@@ -203,6 +203,7 @@ export function createBlobBackfillQueue(options: BlobBackfillQueueOptions) {
 			existing.request = request;
 			existing.attempts = 0;
 			existing.backoff?.reset();
+			existing.busySince = undefined;
 			if (existing.timer !== undefined) {
 				cancel(existing.timer);
 				existing.timer = undefined;
@@ -284,7 +285,8 @@ export function createBlobBackfillQueue(options: BlobBackfillQueueOptions) {
 			);
 			(entry.timer as { unref?: () => void } | undefined)?.unref?.();
 		} else if (outcome === 'retry' || outcome === 'busy') {
-			entry.busySince = undefined;
+			// a key whose busy allowance is spent keeps it spent
+			if (outcome === 'retry') entry.busySince = undefined;
 			entry.backoff ??= createBackoff({
 				initialMs: retryDelayMs,
 				maxMs: retryDelayMs * maxAttempts,

@@ -623,6 +623,15 @@ export function isReusableConnection(connection?: NodeReplicationConnection): bo
  * reported to the repair alone (harper#2134): it neither latches hasBlobGap nor touches the durable
  * watermark of the subscription it borrows.
  */
+/** Whether this thread holds a link of the database to a node other than `excludedNode`, connected or reconnecting. */
+export function hasRepairLinkForDB(dbName: string, excludedNode?: string): boolean {
+	for (const dbConnections of connections.values()) {
+		const conn = dbConnections.get(dbName);
+		if (isReusableConnection(conn) && conn.nodeName !== excludedNode) return true;
+	}
+	return false;
+}
+
 export function getRepairConnectionsForDB(dbName: string): NodeReplicationConnection[] {
 	const result: NodeReplicationConnection[] = [];
 	const seen = new Set<NodeReplicationConnection>();

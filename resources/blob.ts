@@ -2393,6 +2393,7 @@ function writeBlobWithStream(
 						try {
 							closeWriteStreamFile();
 							// A supersession during the transfer queued this file's reclamation; cancelling it would orphan the file.
+							// One landing between this check and the cancel leaves an orphan for the sweeper, never a live file unlinked.
 							const stillReferenced = options?.stillReferenced;
 							if (stillReferenced && !stillReferenced()) throw new BlobRepairSupersededError();
 							// A reclamation queued for this path before the repair (a receiver's deleted stub, or a
@@ -2400,18 +2401,8 @@ function writeBlobWithStream(
 							// Cancelled here, under the blob lock, so a reclaimer that already holds the claim makes
 							// the publish fail instead of racing it.
 							cancelBlobReclamation(storageInfo);
-							let publishedGeneration: number | undefined;
-							try {
-								publishedGeneration = blobReferenceGeneration(storageInfo);
-							} catch {
-								publishedGeneration = undefined;
-							}
 							await rename(filePath, repairTargetPath);
 							unlockWriteLocks();
-							// a supersession between the check and the cancel lost its reclamation: queue it again
-							// …unless a write has re-referenced the file since, which the generation records
-							if (stillReferenced && publishedGeneration !== undefined && !stillReferenced())
-								queueBlobReclamation(blob, undefined, publishedGeneration);
 							resolve();
 						} catch (replaceError) {
 							try {
@@ -3913,7 +3904,16 @@ export function storedRowReferencesBlobFile(readEntry: () => any, fileId: string
 		return true;
 	}
 	if (entry && typeof entry.then === 'function') return true;
-	return !!entry && entryReferencesBlobFile(entry, entry.version, fileId);
+	if (!entry || !fileId) return false;
+	let referenced = false;
+	try {
+		findBlobsInObject(entry.value, (blob) => {
+			if (getFileId(blob) === fileId) referenced = true;
+		});
+	} catch {
+		return true;
+	}
+	return referenced;
 }
 
 /**
