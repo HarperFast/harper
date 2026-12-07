@@ -679,6 +679,18 @@ describe('bucketResults', () => {
 		assert.equal(refolded.bucketRows, 2);
 	});
 
+	it('weighs every stored row as one row, whatever measure it carries', async () => {
+		const stored = [
+			{ id: [HOUR, 1], metric: 'custom', count: 1, bucketRows: 100 },
+			{ id: [HOUR + 1, 1], metric: 'custom', count: 3, bucketRows: 1 },
+		];
+
+		const [folded] = await collect(bucketResults(stored, HOUR, true));
+
+		assert.equal(folded.count, 2);
+		assert.equal(folded.bucketRows, 2);
+	});
+
 	it('keeps a peak through non-finite values and groups bigint series values', async () => {
 		const rows = [
 			{ id: [HOUR, 1], metric: 'm', series: 10n, maxDepth: 4 },
