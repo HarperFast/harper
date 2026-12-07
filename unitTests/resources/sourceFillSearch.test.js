@@ -83,6 +83,15 @@ describe('Source fills from search', function () {
 		assert.deepEqual(calls, ['n1'], 'a cached key does not go to the source again');
 	});
 
+	it('a primary key longer than the index key limit fills and is then read from the cache', async () => {
+		const id = 'https://example.com/' + 'a'.repeat(300);
+		assert.deepEqual(await search({ conditions: [{ attribute: 'id', value: id }] }), [originRecord(id)]);
+		assert.deepEqual(calls, [id]);
+		await waitFor(() => Node.primaryStore.getEntry(id)?.value?.id === id);
+		assert.deepEqual(await search({ conditions: [{ attribute: 'id', value: id }] }), [originRecord(id)]);
+		assert.deepEqual(calls, [id], 'a cached long key does not go to the source again');
+	});
+
 	it('selects and sorts the record the source returned', async () => {
 		const query = { conditions: [{ attribute: 'id', value: 'n5' }], select: ['name'], sort: { attribute: 'rank' } };
 		assert.deepEqual(await search(query), [{ name: 'node n5' }]);
