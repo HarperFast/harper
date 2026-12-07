@@ -164,7 +164,7 @@ const SERIES_ATTRIBUTES = ['metric', 'path', 'method', 'type', 'thread', 'databa
 const BUCKET_INPUT_ATTRIBUTES = [...SERIES_ATTRIBUTES, 'count', 'total', 'cumulative'];
 const NEWEST = 0;
 const MAX = 1;
-// a statistic of single observations (Σtotal/Σcount for `ratio`), so weighted by `count`
+// a statistic of single observations, so weighted by `count`
 const PER_OBSERVATION = 2;
 const PER_ROW = 3;
 const measureKinds = new Map<string, number>();
@@ -174,7 +174,7 @@ function measureKind(attribute: string): number {
 	if (kind === undefined) {
 		if (attribute === 'time' || attribute === 'node' || SERIES_ATTRIBUTES.includes(attribute)) kind = NEWEST;
 		else if (MAX_MEASURE_NAME.test(attribute)) kind = MAX;
-		else if (/^(mean|median|ratio|p\d+)$/.test(attribute)) kind = PER_OBSERVATION;
+		else if (/^(mean|median|p\d+)$/.test(attribute)) kind = PER_OBSERVATION;
 		else kind = PER_ROW;
 		if (measureKinds.size < 4096) measureKinds.set(attribute, kind);
 	}
@@ -204,6 +204,8 @@ interface BucketAccumulator {
 	rows: number;
 	sums: Record<string, number>;
 	weights: Record<string, number>;
+	total: number;
+	count: number;
 }
 
 /**
@@ -216,7 +218,7 @@ export async function* bucketResults(
 	bucketMs: number,
 	ordered: boolean
 ): AsyncGenerator<Metric> {
-	let open = new Map<string, BucketAccumulator>();
+	const open = new Map<string, BucketAccumulator>();
 	let openBucket: number | undefined;
 	const keyParts: unknown[] = [];
 	for await (const input of rows) {
@@ -228,7 +230,7 @@ export async function* bucketResults(
 		const bucket = Math.floor(time / bucketMs) * bucketMs;
 		if (ordered && bucket !== openBucket) {
 			for (const accumulator of open.values()) yield finishBucket(accumulator);
-			open = new Map();
+			open.clear();
 			openBucket = bucket;
 		}
 		keyParts.length = 0;
@@ -243,6 +245,8 @@ export async function* bucketResults(
 				rows: 0,
 				sums: Object.create(null),
 				weights: Object.create(null),
+				total: 0,
+				count: 0,
 			};
 			open.set(key, accumulator);
 		}
@@ -256,14 +260,28 @@ function foldIntoBucket(accumulator: BucketAccumulator, input: Metric, time: num
 	const isLatest = time >= accumulator.latest;
 	if (isLatest) accumulator.latest = time;
 	accumulator.rows += weight;
-	if (input.cumulative === true) {
+	const cumulative = input.cumulative === true;
+	// a series that turns cumulative (or stops being) within a bucket starts over from its newest row
+	if (isLatest && (cumulative || accumulator.row.cumulative === true)) {
+		accumulator.row = { id: accumulator.row.id };
+		accumulator.sums = Object.create(null);
+		accumulator.weights = Object.create(null);
+		accumulator.total = accumulator.count = 0;
+	}
+	if (cumulative) {
 		if (isLatest) {
 			const { bucketRows: _bucketRows, ...newest } = input;
-			accumulator.row = { ...newest, id: accumulator.row.id };
+			Object.assign(accumulator.row, newest, { id: accumulator.row.id });
 		}
 		return;
 	}
+	if (accumulator.row.cumulative === true) return;
 	const { row, sums, weights } = accumulator;
+	// `ratio` is total over count, and a period with one sample is stored without one
+	if (Number.isFinite(input.total) && Number.isFinite(input.count)) {
+		accumulator.total += input.total * weight;
+		accumulator.count += input.count * weight;
+	}
 	const observations = Number.isFinite(input.count) && input.count > 0 ? input.count * weight : 0;
 	for (const attribute in input) {
 		if (attribute === 'id' || attribute === 'bucketRows') continue;
@@ -286,8 +304,9 @@ function foldIntoBucket(accumulator: BucketAccumulator, input: Metric, time: num
 	}
 }
 
-function finishBucket({ row, rows, sums, weights }: BucketAccumulator): Metric {
+function finishBucket({ row, rows, sums, weights, total, count }: BucketAccumulator): Metric {
 	for (const attribute in sums) row[attribute] = sums[attribute] / weights[attribute];
+	if ('ratio' in row && count > 0) row.ratio = total / count;
 	row.bucketRows = rows;
 	return row;
 }

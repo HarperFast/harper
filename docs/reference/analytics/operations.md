@@ -143,11 +143,11 @@ A bucketed row is the mean of the stored rows it replaces:
 
 - Every numeric attribute is averaged over the rows that carry it, including `count`, `total` and `period`. A per-period counter therefore keeps its rate against `period`.
 - `bucketRows` is the number of stored rows folded into the row, so a bucket's total is `count × bucketRows` (or any other per-period counter times `bucketRows`).
-- `mean`, `median`, `ratio` and the percentiles (`p90` and so on) are weighted by each row's `count`, so `ratio` is the bucket's total over its count. A percentile of a bucket is an approximation: it is the count-weighted mean of the stored rows' percentiles.
-- Attributes named `max…` (such as `maxDepth`) take the largest value.
+- `mean`, `median` and the percentiles (`p90` and so on) are weighted by each row's `count`. A percentile of a bucket is an approximation: it is the count-weighted mean of the stored rows' percentiles.
+- `ratio` is the bucket's total over its count, and attributes named `max…` (such as `maxDepth`) take the largest value.
 - `time` and non-numeric attributes come from the newest row. A series whose rows are marked `cumulative` (full-text telemetry) keeps its newest row unchanged.
 
-`bucket_ms` requires `start_time`. Without `end_time` the window runs to the newest row. The first bucket can start before `start_time`, because buckets are aligned to the epoch, not to the window. `coalesce_time` has no effect when `bucket_ms` is set. With `replicated: true`, the node that receives the request buckets each peer's rows too, including those from a peer that does not support `bucket_ms`; a receiving node that does not support it returns its own rows unbucketed.
+`bucket_ms` requires `start_time`. Without `end_time` the window runs to the newest row. The first bucket can start before `start_time`, because buckets are aligned to the epoch, not to the window. `coalesce_time` has no effect when `bucket_ms` is set. With `replicated: true`, the node that receives the request buckets each peer's rows too, including those from a peer that does not support `bucket_ms`. If the receiving node does not support `bucket_ms`, only the rows from peers that do come back bucketed.
 
 Bucketing reduces what is returned, not what is read: the query still scans every stored row in the window. Measured in-process over 288,000 stored rows (30 days at 90-second periods, 2 nodes and 5 databases), a 4-hour `bucket_ms` returned 1,800 rows (221 KB of JSON instead of 29.9 MB), and the query time fell from 6.0 to 4.4 seconds.
 
