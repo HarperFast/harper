@@ -1,6 +1,7 @@
-// Test-only component for harper#4923. Its endpoints run on an HTTP worker and relay stall/resume commands
-// to workerStallInjector.mjs, preloaded on every worker thread. Blocking a worker's event loop is the fault
-// that subscription relocation recovers from, and no operation produces it on demand within a bounded time.
+// Test-only component for harper#4923. Its endpoint runs on an HTTP worker and relays a stall command to
+// workerStallInjector.mjs, preloaded on every worker thread. Blocking a worker's event loop is the fault that
+// subscription relocation recovers from, and no operation produces it on demand within a bounded time. The
+// stall self-releases after a timeout (see the injector), so there is no resume endpoint.
 //
 // Inert unless the node was started with HARPER_TEST_WORKER_STALL=1 and the injector preloaded.
 import { BroadcastChannel } from 'node:worker_threads';
@@ -21,15 +22,16 @@ function sendStallCommand(command, untilThreadId, windowMs = 5000) {
 		const timer = setTimeout(finish, windowMs);
 		channel.onmessage = ({ data }) => {
 			if (data?.ack !== id) return;
-			acks.push({ threadId: data.threadId, threadType: data.threadType, resumed: data.resumed });
-			if (data.threadId === untilThreadId || data.resumed === untilThreadId) finish();
+			acks.push({ threadId: data.threadId, threadType: data.threadType });
+			if (data.threadId === untilThreadId) finish();
 		};
 		channel.postMessage({ ...command, id });
 	});
 }
 
-// GET /StallWorker/<threadId>: the named worker thread blocks its event loop until resumed. The response may
-// be lost if the stalled thread is the one serving it; the test confirms the stall by its observable effect.
+// GET /StallWorker/<threadId>: the named worker thread blocks its event loop until the injector self-resumes
+// it. The response may be lost if the stalled thread is the one serving it; the test confirms the stall by its
+// observable effect (the subscription relocating off it).
 export class StallWorker extends Resource {
 	static loadAsInstance = false;
 
@@ -38,17 +40,5 @@ export class StallWorker extends Resource {
 		const threadId = Number(target.id);
 		const [stalled] = await sendStallCommand({ type: 'stall', threadId }, threadId);
 		return { stalled: stalled?.threadId ?? null };
-	}
-}
-
-// GET /ResumeWorker/<threadId>: release a stalled worker's event loop. A sibling holding its control acks.
-export class ResumeWorker extends Resource {
-	static loadAsInstance = false;
-
-	async get(target) {
-		target.checkPermission = false;
-		const threadId = Number(target.id);
-		const acks = await sendStallCommand({ type: 'resume', threadId }, threadId);
-		return { resumed: acks.some((ack) => ack.resumed === threadId) };
 	}
 }

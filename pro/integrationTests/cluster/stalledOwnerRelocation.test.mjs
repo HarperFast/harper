@@ -12,7 +12,7 @@
  * changes and the relocation wait times out.
  */
 import { suite, test, before, after } from 'node:test';
-import { ok, equal, notEqual } from 'node:assert/strict';
+import { ok, notEqual } from 'node:assert/strict';
 import {
 	startHarper,
 	teardownHarper,
@@ -42,6 +42,10 @@ const TABLE = 'StallTest';
 const RELOCATION_TIMEOUT_MS = 150_000;
 const CONNECT_TIMEOUT_MS = 60_000;
 const POLL_MS = 500;
+// The injector self-resumes a stalled worker after this long (keep in sync with workerStallInjector.mjs). The
+// test does not resume it over HTTP: while a worker is blocked, a reusePort listener cannot reliably route a
+// request onto a responsive sibling (deterministic per-client routing on macOS), so an HTTP resume can hang.
+const SELF_RESUME_MS = 75_000;
 
 function nodeConfig(hostname, env) {
 	return {
@@ -84,37 +88,14 @@ async function waitForReplicated(subscriber, peer, id, timeoutMs, description) {
 	await waitForCondition((signal) => hasRow(subscriber, id, signal), { timeoutMs, pollMs: POLL_MS, description });
 }
 
-// A reusePort listener lets the kernel route a request to the very worker we are driving, whose socket then
-// accepts it and never answers. Each attempt gets its own short timeout so the next retry lands on a
-// responsive worker; the endpoint broadcasts its command to every thread, so whichever worker serves it
-// arms the action on the target.
-async function driveWorker(subscriber, action, threadId, until) {
-	const deadline = Date.now() + 30_000;
-	for (let attempt = 0; Date.now() < deadline; attempt++) {
-		try {
-			const response = await fetch(`${subscriber.httpURL}/${action}/${threadId}`, {
-				signal: AbortSignal.timeout(3_000),
-			});
-			const body = await response.json();
-			if (until(body)) return body;
-		} catch {
-			/* timed out on a stalled worker or transient; retry on the next attempt */
-		}
-	}
-	throw new Error(`${action} for thread ${threadId} was not acknowledged within 30s`);
-}
-
-// Fire the stall exactly once, best-effort: the broadcast arms the worker whether or not its own HTTP
-// response survives the block, and a retry could queue a second stall that re-blocks the worker after the
-// resume drains it. The relocation below is the confirmation that it landed.
+// Fire the stall exactly once, best-effort: the StallWorker endpoint broadcasts to every thread, so whichever
+// worker serves the request arms the stall on the target whether or not its own HTTP response survives the
+// block. The relocation below is the confirmation that it landed. There is no resume request — the injector
+// self-resumes the worker after SELF_RESUME_MS, because while a worker is blocked a reusePort listener cannot
+// reliably route an HTTP request onto a responsive sibling.
 async function stallWorker(subscriber, threadId) {
 	await fetch(`${subscriber.httpURL}/StallWorker/${threadId}`, { signal: AbortSignal.timeout(3_000) }).catch(() => {});
 }
-
-// Resume must succeed, so it retries; the stalled worker cannot answer, so a sibling that holds its control
-// acks instead.
-const resumeWorker = (subscriber, threadId) =>
-	driveWorker(subscriber, 'ResumeWorker', threadId, (body) => body.resumed);
 
 suite('Stalled-owner subscription relocation (harper#4923)', { timeout: 450_000 }, (ctx) => {
 	let stalledThreadId;
@@ -148,11 +129,8 @@ suite('Stalled-owner subscription relocation (harper#4923)', { timeout: 450_000 
 
 	after(async () => {
 		const nodes = ctx.nodes ?? [];
-		// Always release the stall so a failed assertion never leaves a blocked worker for teardown to wait on.
-		// stalledThreadId is set only after the subscriber (nodes[1]) exists, so this dereference is safe.
-		if (stalledThreadId !== undefined && nodes[1]) {
-			await resumeWorker(nodes[1], stalledThreadId).catch(() => {});
-		}
+		// No stall to release here: the injector self-resumes the worker after SELF_RESUME_MS, so a failed
+		// assertion leaves a blocked worker for at most that long before teardown can stop it.
 		// Settled, not all: one node failing to tear down must not leave the others running.
 		await Promise.all(nodes.map((node) => teardownHarper({ harper: node }).catch(() => {})));
 	});
@@ -191,6 +169,7 @@ suite('Stalled-owner subscription relocation (harper#4923)', { timeout: 450_000 
 
 		// Block the owning worker's event loop (fire-and-forget; the relocation confirms it landed).
 		await stallWorker(subscriber, stalledThreadId);
+		const stallArmedAt = Date.now();
 
 		// The owner can no longer run its subscription, so the main thread must rebind it onto the responsive
 		// worker: the socket reads connected again on a DIFFERENT thread. Without the fix the thread never moves.
@@ -227,11 +206,15 @@ suite('Stalled-owner subscription relocation (harper#4923)', { timeout: 450_000 
 			'a write to replicate on the new owner'
 		);
 
-		// Resume the stalled worker: its late reports carry the retired assignment and its teardown clears its
-		// own status claim, so the subscription must stay on the new owner and keep replicating.
-		await resumeWorker(subscriber, stalledThreadId);
+		// Wait for the injector to self-resume the stalled worker (its Atomics.wait times out after
+		// SELF_RESUME_MS). The old owner's event loop runs again and drains its queue — the retired subscription's
+		// socket close and late connect/disconnect reports, which carry the retired assignment and which the fence
+		// must ignore — and its teardown clears its own status claim, so the subscription must stay on the new
+		// owner and keep replicating.
 		const resumedThreadId = stalledThreadId;
 		stalledThreadId = undefined;
+		const resumeDeadline = stallArmedAt + SELF_RESUME_MS + 3_000; // +3s covers the ~1s arm-to-block skew
+		if (Date.now() < resumeDeadline) await new Promise((resolve) => setTimeout(resolve, resumeDeadline - Date.now()));
 
 		await waitForReplicated(
 			subscriber,
@@ -240,12 +223,15 @@ suite('Stalled-owner subscription relocation (harper#4923)', { timeout: 450_000 
 			CONNECT_TIMEOUT_MS,
 			'replication to keep flowing on the new owner after the stalled worker resumes'
 		);
-		// Poll rather than sample once: a retired-owner report arrives after its worker drains its queue, so
-		// the fence only has to hold for the whole window, not at one instant.
+		// Poll rather than sample once: a retired-owner report arrives after its worker drains its queue, so the
+		// fence only has to hold for the whole window, not at one instant. Assert only the fence — the resumed
+		// owner never takes the subscription back; the link's connectivity is already proven by the after-resume
+		// replication above, and the old owner's socket close can briefly stamp the link DOWN before its
+		// unsubscribe drains (the residual documented in DESIGN item 10), which a per-sample connected check
+		// would flake on. A transient with no socket reads undefined, which is not the resumed thread either.
 		const fenceDeadline = Date.now() + 5_000;
 		do {
 			const settled = await dataSocket(subscriber);
-			equal(settled?.connected, true, 'the link must remain connected after the old owner resumes');
 			notEqual(settled?.threadId, resumedThreadId, 'the resumed owner must not take the subscription back');
 			await new Promise((resolve) => setTimeout(resolve, POLL_MS));
 		} while (Date.now() < fenceDeadline);
