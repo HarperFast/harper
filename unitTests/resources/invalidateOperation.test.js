@@ -34,6 +34,7 @@ describe('invalidate operation', function () {
 	let failureCode;
 	let failureStatus;
 	let declining;
+	let availableDelay;
 	let expiring;
 	let slow;
 
@@ -76,6 +77,8 @@ describe('invalidate operation', function () {
 		Cached.sourcedFrom(
 			class Origin extends Resource {
 				static available() {
+					const until = Date.now() + availableDelay;
+					while (Date.now() < until);
 					return !declining;
 				}
 				// a caching table's put writes through to its source
@@ -115,6 +118,7 @@ describe('invalidate operation', function () {
 		failureCode = undefined;
 		failureStatus = undefined;
 		declining = false;
+		availableDelay = 0;
 		expiring = new Map();
 		slow = new Set();
 		// Fill the cache for 1 and 2 only.
@@ -484,6 +488,46 @@ describe('invalidate operation', function () {
 		} finally {
 			env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, configured);
 		}
+	});
+
+	it('calls the source for no reload whose deadline passed while the source said whether it was available', async function () {
+		availableDelay = 80;
+		await assert.rejects(Cached.reloadFromSource(1, {}, Date.now() + 30), (error) => error.statusCode === 503);
+		assert.ok(!sourceCalls.includes(1));
+	});
+
+	describe('with a deadline too far off for a timer to hold', function () {
+		it('keeps waiting for another load of the record', async function () {
+			const release = hold();
+			const filling = Cached.get(1, { noCache: true });
+			await waitFor(() => sourceCalls.length === 1);
+			let settled = false;
+			const reloading = Cached.reloadFromSource(1, {}, Date.now() + 2 ** 32).finally(() => (settled = true));
+			try {
+				// a timer past its limit fires within a millisecond
+				await new Promise((resolve) => setTimeout(resolve, 50));
+				assert.strictEqual(settled, false);
+			} finally {
+				release();
+				await filling;
+			}
+			await reloading;
+			assert.deepStrictEqual(sourceCalls, [1, 1]);
+		});
+
+		it('keeps a reload queued behind other source calls', async function () {
+			// ids no other test reads; each load holds the thread for one cycle of the source queue
+			const backlog = Array.from({ length: 10 }, (_, index) => 351 + index);
+			for (const id of backlog) {
+				origin.set(id, { id, name: `record ${id}` });
+				slow.add(id);
+			}
+			const loads = backlog.map((id) => Cached.get(id, { noCache: true }));
+			await waitFor(() => sourceCalls.length > 0);
+			await Cached.reloadFromSource(1, {}, Date.now() + 2 ** 32);
+			await Promise.all(loads);
+			assert.ok(sourceCalls.includes(1));
+		});
 	});
 
 	it('rejects a reload that would serve the cached copy on a source error', async function () {

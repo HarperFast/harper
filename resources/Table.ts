@@ -423,8 +423,13 @@ type SourceFill = {
 	failure?: unknown;
 	waiters?: number;
 };
-// a reload still waiting for its source call to start, and whether its caller stopped waiting
 type QueuedReload = { startBy: number; started: boolean; abandoned?: boolean };
+const MAX_TIMER_DELAY = 2 ** 31 - 1;
+// setTimeout fires at once for a delay past MAX_TIMER_DELAY, so a deadline that far off gets no timer
+function deadlineDelay(startBy: number): number | undefined {
+	const delay = Math.max(0, startBy - Date.now() + 1);
+	return delay <= MAX_TIMER_DELAY ? delay : undefined;
+}
 // a busy record's refill can gather this many waiters; only a failed one sends them back to the source in turn
 const SOURCE_FILL_WAITERS_WARNING = 50;
 const KEY_FOR_LOG = { maxStringLength: 100, maxArrayLength: 4, depth: 1, breakLength: Infinity };
@@ -13487,14 +13492,14 @@ export function makeTable(options): TableResourceClass {
 	const defaultGetResidency = TableResource.getResidency;
 	const throttledCallToSource = throttle(
 		async (source, id, sourceContext, existingEntry, reload?: QueuedReload) => {
-			// a reload queued here past its deadline would call the source after its caller stopped waiting
-			if (reload) {
-				if (reload.abandoned || Date.now() > reload.startBy) throw sourceQueueTimedOut();
-				reload.started = true;
-			}
 			// call the data source if it exists and will fulfill our request for data
 			if (sourceCanGet(source)) {
 				if (source.available?.(existingEntry) === false) return SOURCE_DECLINED;
+				// a reload queued here past its deadline would call the source after its caller stopped waiting
+				if (reload) {
+					if (reload.abandoned || Date.now() > reload.startBy) throw sourceQueueTimedOut();
+					reload.started = true;
+				}
 				sourceContext.source = source;
 				const resolvedData = await source.get(id, sourceContext);
 				if (resolvedData) return resolvedData;
@@ -13510,16 +13515,15 @@ export function makeTable(options): TableResourceClass {
 		new ServerError(`A reload of a record of ${tableName} waited for its source past its deadline`, 503);
 	// the throttle starts one call per event-loop cycle, so a reload behind a backlog stops waiting at its deadline
 	function startedBy(call: Promise<any>, reload: QueuedReload): Promise<any> {
+		const delay = deadlineDelay(reload.startBy);
+		if (delay === undefined) return call;
 		let timer: ReturnType<typeof setTimeout>;
 		const expired = new Promise<never>((_resolve, reject) => {
-			timer = setTimeout(
-				() => {
-					if (reload.started) return;
-					reload.abandoned = true;
-					reject(sourceQueueTimedOut());
-				},
-				Math.max(0, reload.startBy - Date.now() + 1)
-			);
+			timer = setTimeout(() => {
+				if (reload.started) return;
+				reload.abandoned = true;
+				reject(sourceQueueTimedOut());
+			}, delay);
 		});
 		return Promise.race([call, expired]).finally(() => clearTimeout(timer));
 	}
@@ -16100,14 +16104,12 @@ export function makeTable(options): TableResourceClass {
 				};
 				timer = setTimeout(recheck, sourceFillLockTimeout);
 				// a load holding the record can outlast the reload's caller, who learns so only once this wait ends
-				if (awaitsStore && reloadStartBy !== undefined) {
-					deadlineTimer = setTimeout(
-						() => {
-							deadlineFired = true;
-							resolve();
-						},
-						Math.max(0, reloadStartBy - Date.now() + 1)
-					);
+				const deadline = awaitsStore && reloadStartBy !== undefined ? deadlineDelay(reloadStartBy) : undefined;
+				if (deadline !== undefined) {
+					deadlineTimer = setTimeout(() => {
+						deadlineFired = true;
+						resolve();
+					}, deadline);
 				}
 			});
 			clearTimeout(timer);
