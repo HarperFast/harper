@@ -99,9 +99,17 @@ Durable subscriptions with QoS 1 or 2 explicitly include superseded record versi
 
 <VersionBadge version="v4.3.0" />
 
-Harper supports the MQTT Last Will and Testament feature. If a client disconnects unexpectedly, the broker publishes the configured will message on its behalf. Will messages are persisted in the `hdb_session_will` system table at CONNECT time, so they survive a broker restart and fire reliably on unexpected disconnect.
+Harper supports the MQTT Last Will and Testament feature. If a client disconnects unexpectedly, the broker publishes the configured will message on its behalf. At CONNECT, Harper saves the will in the node-local `hdb_session_will` system table.
 
 As of v5.4.0, each connection's will is kept separately, so a connection that closes after a newer one with the same client ID has connected publishes only its own will. When the newer connection takes a durable session over, the older connection is closed and publishes its will then, as MQTT v5 specifies.
+
+During a graceful stop or restart, Harper publishes connected clients' wills before it closes their sockets. It honors a Will Delay Interval that fits within the shutdown window and starts publication immediately for a longer delay. Harper waits up to five seconds for the publications and for every configured replication peer to confirm them, subject to the remaining shutdown time. If fewer peers hold the topic's records, Harper waits for those peers instead. If this wait times out, Harper logs a warning and closes the connections. If the will committed locally, a peer can receive it after the client has reconnected. During a whole-process stop, a will that has not finished by the deadline keeps its row for crash recovery. During a worker restart, Harper removes that worker’s unpublished wills at the deadline because the replacement worker shares the same process.
+
+A worker that has started this shutdown stops accepting new MQTT connections on its TCP and TLS ports. During a restart on Linux under Node.js, another worker accepts them. Where one worker owns the port (macOS, Windows, Bun), or during a stop, the connection is refused, so clients should reconnect after a refusal. A TCP connection accepted just before the shutdown began whose CONNECT arrives before the worker closes its connections gets a CONNACK with reason code 0x88 (server unavailable; return code 3 for MQTT 3.1.1); otherwise it is closed without a reply. A new MQTT-over-WebSocket connection that reaches a stopping worker is closed with WebSocket code 1001 (going away).
+
+After a process crash, a node with configured replication peers discards leftover wills and logs how many it discarded. This protects clients that have reconnected to another node. A device that went offline when its node crashed can consequently go offline without a will. A standalone node recovers a previous process's wills after components load. A client that reconnects before its old will is recovered cancels it, including when the new connection has no will. Connections in the running process keep their own wills.
+
+Existing will rows without a process identifier, including older rows keyed only by client ID, follow the same crash-recovery rules on upgrade.
 
 ## Content Negotiation
 
@@ -172,7 +180,7 @@ Available events:
 | Last Will                                     | ✅                                                           |
 | MQTT V5 Subscribe retain handling             | ✅ (added v4.3.0)                                            |
 | MQTT V5 User properties                       | Not supported                                                |
-| MQTT V5 Will properties                       | Not supported                                                |
+| MQTT V5 Will properties                       | Will Delay Interval during graceful shutdown                 |
 | MQTT V5 Connection properties                 | Not supported                                                |
 | MQTT V5 Connection acknowledgement properties | Not supported                                                |
 | MQTT V5 Publish properties                    | Not supported                                                |

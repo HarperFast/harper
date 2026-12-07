@@ -722,6 +722,64 @@ describe('models config hot reload (#2344)', () => {
 		});
 	});
 
+	// harper#4471: a `${VAR}` credential supplied by a global secret changes in process.env, not in the entry.
+	describe('a credential named by an environment variable', () => {
+		const VARIABLE = 'MODELS_RELOAD_TEST_API_KEY';
+		const placeholder = `\${${VARIABLE}}`;
+		afterEach(() => delete process.env[VARIABLE]);
+
+		it('rebuilds an unchanged entry when the variable it names changed', async () => {
+			const captured = installFetchCapture();
+			try {
+				process.env[VARIABLE] = 'sk-before';
+				await bootstrapModels({ models: block({ default: openaiEntry(placeholder) }) });
+				process.env[VARIABLE] = 'sk-after';
+				await applyModelsConfig(block({ default: openaiEntry(placeholder) }));
+				await resolveEmbedding('default').embed('hello', { model: 'text-embedding-3-small' });
+				assert.equal(captured.sent.at(-1), 'Bearer sk-after');
+			} finally {
+				captured.restore();
+			}
+		});
+
+		it('stops serving the entry, and its fallback routing, once the variable is unset', async () => {
+			process.env[VARIABLE] = 'sk-before';
+			await bootstrapModels({
+				models: block({ default: openaiEntry(placeholder, { fallback: ['alt'] }), alt: openaiEntry('sk-alt') }),
+			});
+			const alt = getBackend('embedding', 'alt');
+			delete process.env[VARIABLE];
+			await applyModelsConfig(
+				block({ default: openaiEntry(placeholder, { fallback: ['alt'] }), alt: openaiEntry('sk-alt') })
+			);
+			assert.throws(() => resolveEmbedding('default'), ModelBackendNotFoundError);
+			assert.equal(getBackend('embedding', 'alt'), alt, 'the other entry is untouched');
+
+			process.env[VARIABLE] = 'sk-restored';
+			await applyModelsConfig(
+				block({ default: openaiEntry(placeholder, { fallback: ['alt'] }), alt: openaiEntry('sk-alt') })
+			);
+			assert.ok(getBackend('embedding', 'default'), 'set again, the entry serves again');
+		});
+
+		it('leaves an application override in place when the variable is unset', async () => {
+			process.env[VARIABLE] = 'sk-before';
+			await bootstrapModels({ models: block({ default: openaiEntry(placeholder) }) });
+			const appOwned = { name: 'app-policy-backend', capabilities: () => ({ embed: true }) };
+			setEmbedding('default', appOwned);
+			delete process.env[VARIABLE];
+			await applyModelsConfig(block({ default: openaiEntry(placeholder) }));
+			assert.equal(getBackend('embedding', 'default'), appOwned);
+		});
+
+		it('keeps the previous backend when a literal credential is removed: a config error, not a withdrawal', async () => {
+			await bootstrapModels({ models: block({ default: openaiEntry('sk-1') }) });
+			const before = getBackend('embedding', 'default');
+			await applyModelsConfig(block({ default: openaiEntry(placeholder) }));
+			assert.equal(getBackend('embedding', 'default'), before);
+		});
+	});
+
 	describe('startModelsConfigHotReload', () => {
 		const ENV_LAYERS = ['HARPER_SET_CONFIG', 'HARPER_CONFIG', 'HARPER_DEFAULT_CONFIG'];
 		let savedEnv;

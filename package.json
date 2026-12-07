@@ -235,9 +235,9 @@
 		"tsx": "^4.20.6",
 		"typescript": "^5.8.2",
 		"typescript-eslint": "^8.45.0",
-		"uWebSockets.js": "https://github.com/uNetworking/uWebSockets.js/archive/624987739d4da0acb628aaf2a10fc43e7ce27c5c.tar.gz",
 		"undici": "^8.0.0",
 		"utf-8-validate": "5.0.10",
+		"uWebSockets.js": "https://github.com/uNetworking/uWebSockets.js/archive/624987739d4da0acb628aaf2a10fc43e7ce27c5c.tar.gz",
 		"why-is-node-still-running": "^1.0.0"
 	},
 	"dependencies": {
@@ -247,7 +247,7 @@
 		"@fastify/cors": "^11.2.0",
 		"@fastify/static": "^10.0.0",
 		"@harperfast/extended-iterable": "1.0.5",
-		"@harperfast/rocksdb-js": "2.15.0",
+		"@harperfast/rocksdb-js": "2.16.1",
 		"@harperfast/skills": "^1.10.8",
 		"@inquirer/confirm": "^6.3.2",
 		"@inquirer/input": "^5.1.6",
@@ -262,7 +262,6 @@
 		"@turf/distance": "6.5.0",
 		"@turf/helpers": "6.5.0",
 		"@turf/length": "6.5.0",
-		"alasql": "4.22.0",
 		"amaro": "^1.1.8",
 		"argon2": "0.45.1",
 		"asn1js": "3.1.0",
@@ -326,9 +325,6 @@
 		"yaml": "2.9.1"
 	},
 	"overrides": {
-		"alasql": {
-			"xlsx": "0.18.5"
-		},
 		"@harperfast/integration-testing": {
 			"harper": "$harper"
 		}

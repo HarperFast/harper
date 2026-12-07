@@ -1878,7 +1878,7 @@ Register that `public_key` with your git host (e.g. as a GitHub deploy key) to a
 
 ## Secrets
 
-Operations for managing the encrypted [secrets store](../security/secrets.md) (`system.hdb_secret`). All secret operations are **`super_user` only**. Values are never returned or logged by any of these operations.
+Operations for managing the encrypted [secrets store](../security/secrets.md) (`system.hdb_secret`). They require `super_user`, except that <VersionBadge version="v5.5.0" /> a role's `operations` allowlist can grant `set_secret`, `delete_secret` and `get_secrets_public_key` ([Delegating secret writes](../security/secrets.md#delegating-secret-writes)). Values are never returned or logged by any of these operations.
 
 Detailed documentation: [Secrets](../security/secrets.md)
 
@@ -1888,12 +1888,14 @@ Prefer a UI? [Harper Studio](../studio/overview.md) provides a graphical interfa
 
 | Operation                | Description                                                    | Role Required |
 | ------------------------ | -------------------------------------------------------------- | ------------- |
-| `set_secret`             | Creates or updates a secret and chooses its delivery tier      | super_user    |
+| `set_secret`             | Creates or updates a secret and chooses its delivery tier      | super_user¹   |
 | `grant_secret`           | Adds a component to a scoped secret's grants (idempotent)      | super_user    |
 | `revoke_secret`          | Removes a component from a scoped secret's grants (idempotent) | super_user    |
 | `list_secrets`           | Lists secret metadata — never envelopes or values              | super_user    |
-| `delete_secret`          | Deletes a secret row                                           | super_user    |
-| `get_secrets_public_key` | Returns the cluster public key for client-side encryption      | super_user    |
+| `delete_secret`          | Deletes a secret row                                           | super_user¹   |
+| `get_secrets_public_key` | Returns the cluster public key for client-side encryption      | super_user¹   |
+
+¹ Or a role whose `operations` allowlist names the operation.
 
 ### `set_secret`
 
@@ -1907,6 +1909,8 @@ Creates or updates a secret. Supply exactly one of `value` (plaintext, encrypted
 | `processEnv` | boolean  | `true` delivers the secret via `process.env` (global tier).                     |
 | `grants`     | string[] | Components allowed to read the secret via the `secrets` accessor (scoped tier). |
 | `metadata`   | object   | Optional free-form label object (not a payload store).                          |
+
+A role that is not `super_user` cannot create, rotate, demote or delete a `processEnv: true` secret under a name Harper or the programs it runs read from the environment, such as `PATH`, `NODE_OPTIONS`, or a name starting with `HARPER_` or `AWS_`. The call fails with `403` ([Delegating secret writes](../security/secrets.md#delegating-secret-writes)).
 
 ```json
 {
@@ -2497,15 +2501,16 @@ Operations for backing up and restoring databases. Managed backups <VersionBadge
 
 Detailed documentation: [Backup Operations](../backups/operations.md)
 
-| Operation        | Description                                                         | Role Required |
-| ---------------- | ------------------------------------------------------------------- | ------------- |
-| `create_backup`  | Creates a managed, incremental directory backup of a database (job) | super_user    |
-| `list_backups`   | Lists the managed backups for a database                            | super_user    |
-| `verify_backup`  | Verifies a managed backup's integrity (job)                         | super_user    |
-| `delete_backup`  | Deletes a single managed backup                                     | super_user    |
-| `purge_backups`  | Deletes all but the newest `keep_count` managed backups             | super_user    |
-| `restore_backup` | Restores a database from a managed backup (job)                     | super_user    |
-| `get_backup`     | Streams a full snapshot of a database in the response for download  | super_user    |
+| Operation                | Description                                                               | Role Required |
+| ------------------------ | ------------------------------------------------------------------------- | ------------- |
+| `create_backup`          | Creates a managed, incremental directory backup of a database (job)       | super_user    |
+| `list_backups`           | Lists the managed backups for a database                                  | super_user    |
+| `verify_backup`          | Verifies a managed backup's integrity (job)                               | super_user    |
+| `delete_backup`          | Deletes a single managed backup                                           | super_user    |
+| `purge_backups`          | Deletes all but the newest `keep_count` managed backups                   | super_user    |
+| `restore_backup`         | Restores a database from a managed backup or a `get_backup` archive (job) | super_user    |
+| `restore_backup_archive` | Restores a database from an uploaded `get_backup` archive (job)           | super_user    |
+| `get_backup`             | Streams a full snapshot of a database in the response for download        | super_user    |
 
 ### `create_backup`
 
@@ -2551,8 +2556,20 @@ Deletes all but the newest `keep_count` managed backups.
 
 Restores a database in place from a managed backup, as a background [job](#jobs). `backup_id` defaults to the latest backup. Restoring the `system` database requires the server to be stopped. A database a loaded component keeps open can be restored with the server stopped, or, from v5.5.0, with `"on_restart": true`, which restores it at the next startup — see [when can a database be restored?](../backups/overview.md#when-can-a-database-be-restored)
 
+From v5.5.0 it also restores a [`get_backup`](#get_backup) archive (`harper restore_backup database=dev file=./dev.tar.gz` from the CLI), which is uploaded with [`restore_backup_archive`](#restore_backup_archive).
+
 ```json
 { "operation": "restore_backup", "database": "dev", "backup_id": 1 }
+```
+
+### `restore_backup_archive`
+
+<VersionBadge version="v5.5.0" />
+
+Restores a database from a [`get_backup`](#get_backup) archive sent as the `payload`, the last part of a `multipart/form-data` request, as a background [job](#jobs). It takes the fields `restore_backup` takes for an archive; `harper restore_backup database=dev file=./dev.tar.gz` sends it. It is an operation of its own because a server without archive restore refuses it, where it would ignore an archive sent with `restore_backup` and restore its latest managed backup — see [restoring a `get_backup` archive](../backups/operations.md#restoring-a-get_backup-archive). A role's `operations` allowlist grants it by listing `restore_backup`, the command that sends it.
+
+```bash
+curl -u admin:password -F operation=restore_backup_archive -F database=dev -F payload=@dev.tar.gz http://localhost:9925/
 ```
 
 ### `get_backup`

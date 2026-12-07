@@ -191,6 +191,7 @@ const DESTRUCTIVE_OPERATIONS: ReadonlySet<string> = new Set([
 	'set_configuration',
 	'remove_node',
 	'restore_backup',
+	'restore_backup_archive',
 	'delete_backup',
 	'purge_backups',
 	'delete_deployment_payload',
