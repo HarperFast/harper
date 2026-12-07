@@ -185,7 +185,7 @@ export class OwnOriginRecovery extends Resource {
 			let dbisDB;
 			for (const tableName in databases[name]) if ((dbisDB = databases[name][tableName]?.dbisDB)) break;
 			const epoch = dbisDB?.getSync(Symbol.for('ownOriginRecovery'));
-			if (typeof epoch?.before !== 'number') {
+			if (typeof epoch?.after !== 'number' || typeof epoch.before !== 'number') {
 				state[name] = null;
 				continue;
 			}
