@@ -303,6 +303,68 @@ describe('Test serverUtilities.js module ', () => {
 			}
 		});
 
+		// each Date.now() call a step later, so a send stamped on its own would carry its own time
+		function withSteppingClock(run) {
+			const now = Date.now;
+			let clock = now();
+			Date.now = () => (clock += 100);
+			return Promise.resolve()
+				.then(run)
+				.finally(() => {
+					Date.now = now;
+				});
+		}
+
+		it('keeps one send time across the workers a registered operation tries', async function () {
+			const operationName = 'test_remote_send_time';
+			const sentMessages = [];
+			const originalThreads = global.threads;
+			global.threads = {
+				sendToThread(_threadId, message) {
+					sentMessages.push(message);
+					return false;
+				},
+			};
+			try {
+				registeredOperations.operationRegisteredHandler({ message: { name: operationName, originator: 9_000_031 } });
+				registeredOperations.operationRegisteredHandler({ message: { name: operationName, originator: 9_000_032 } });
+				const forward = registeredOperations.getRemoteOperationFunction(operationName, false);
+				await withSteppingClock(() =>
+					assert.rejects(forward({ operation: operationName }), /no worker thread is available/)
+				);
+				assert.strictEqual(sentMessages.length, 2);
+				assert.strictEqual(sentMessages[1].message.sentAt, sentMessages[0].message.sentAt);
+			} finally {
+				global.threads = originalThreads;
+			}
+		});
+
+		it('keeps one send time across the application workers an operation falls back to', async function () {
+			const sentMessages = [];
+			const originalThreads = global.threads;
+			global.threads = {
+				sendToThread(_threadId, message) {
+					sentMessages.push(message);
+					return false;
+				},
+			};
+			const fakeWorkers = [9_000_041, 9_000_042].map((threadId) => ({ name: 'http', admitted: true, threadId }));
+			manageThreads.workers.push(...fakeWorkers);
+			try {
+				const onWorker = registeredOperations.runOnApplicationWorker('test_application_send_time', () => {
+					throw new Error('ran on the main thread');
+				});
+				await withSteppingClock(() =>
+					assert.rejects(onWorker({ operation: 'test_application_send_time' }), /no worker thread is available/)
+				);
+				assert.strictEqual(sentMessages.length, 2);
+				assert.strictEqual(sentMessages[1].message.sentAt, sentMessages[0].message.sentAt);
+			} finally {
+				for (const worker of fakeWorkers) manageThreads.workers.splice(manageThreads.workers.indexOf(worker), 1);
+				global.threads = originalThreads;
+			}
+		});
+
 		it('carries a sealed body’s log view beside the body, never in it', async function () {
 			const { setOperationLogView } = require('#src/utility/operationLogView');
 			const operationName = 'test_remote_log_view';
