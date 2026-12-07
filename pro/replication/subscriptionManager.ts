@@ -2272,16 +2272,13 @@ export async function startOnMainThread(options) {
 					const worker = entry.worker;
 					const nodes = entry.nodes;
 					if (!worker || !nodes) continue;
-					// An owner the placement pool has dropped (exited, or silent on a multi-worker node) is
-					// reassigned by the stale path above; re-driving it here would be a pointless fire and misleading
-					// telemetry, so leave it to that path.
+					// An owner dropped from the placement pool is reassigned by the stale path (findStaleNodeUrls →
+					// staleNodesToReassign, applied after this loop), so leave it to that path rather than record a
+					// pointless fire against it here.
 					if (!replicationPool.includes(worker)) continue;
-					// harper#4923 Expected item 2: do not re-fire indefinitely on a dead worker. A confirmed
-					// non-yielding owner the pool had to keep — the node's sole replication worker, or every worker
-					// silent — cannot drain its port and has nowhere to relocate to; recovery is a worker recycle
-					// (#5189) or a restart. Stamp disconnectedAt as a real re-drive would so findWedgedNodeUrls backs
-					// off to its normal cadence rather than re-flagging this URL every tick, and count it only when we
-					// actually claimed the entry (a pending re-drive timer already owns it and will not re-arm).
+					// Suppress a re-drive to an owner the pool had to keep (isSuppressedSilentReDrive). Stamp
+					// disconnectedAt as a real re-drive would so findWedgedNodeUrls backs off to its normal cadence,
+					// and count only when we claimed the entry — a pending re-drive timer already owns it.
 					if (isSuppressedSilentReDrive(worker, confirmedSilentWorkers, replicationPool)) {
 						if (claimRecovery(entry, 'disconnectedAt', reconcileNow)) suppressedSilentNoTarget++;
 						continue;
