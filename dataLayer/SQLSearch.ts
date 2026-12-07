@@ -67,7 +67,7 @@ interface SelectAST {
 	toString(): string;
 }
 
-// An ARRAY's `value`, or a JSON literal's that holds a column, is syntax nodes, not a value to search an index for.
+// An ARRAY's `value`, or that of a JSON literal holding an expression, is syntax nodes, not a value to search for.
 function holdsSyntaxNodes(operand: any): boolean {
 	if (Array.isArray(operand)) return operand.some(holdsSyntaxNodes);
 	return operand !== null && typeof operand === 'object' && 'value' in operand && !isLiteralData(operand);
