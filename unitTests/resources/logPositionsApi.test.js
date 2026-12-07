@@ -170,7 +170,7 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 			subscription.end();
 		});
 
-		it('leave untagged a transaction committed before the subscription, of which it got only the rest', async () => {
+		it('keep the position before a transaction committed before the subscription, of which it got only the rest', async () => {
 			const T = tableInOwnDatabase();
 			await T.put('seed', { value: 'seed' });
 			const tracked = collector();
@@ -196,9 +196,9 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 			await waitFor(() => tracked.values().includes('d'));
 			const [seed, bc, d] = transactionsOf(localLog(T));
 			const positions = Object.fromEntries(tracked.events.map((event) => [event.value.value, event.logPosition]));
-			// it got only the rest of the transaction, which heads read after it subscribed cover
+			// it got only the rest of the transaction, which heads read after it subscribed pass
 			assert.ok('c' in positions && !('b' in positions), 'it got the rest of the transaction only');
-			assert.strictEqual(positions.c, undefined);
+			assert.deepStrictEqual(positions.c, seed.saved);
 			assert.deepStrictEqual(positions.d, d.saved);
 			assert.deepStrictEqual(
 				first.events
@@ -215,7 +215,7 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 			late.then((subscription) => subscription.end());
 		});
 
-		it("leave untagged the rest of a transaction joined as the database's only other subscription ends", async () => {
+		it("keep the position before a transaction joined as the database's only other subscription ends", async () => {
 			const T = tableInOwnDatabase();
 			const tracked = collector();
 			let late;
@@ -236,8 +236,10 @@ describe('Transaction-log positions for plugins (harper#4516)', function () {
 			const subscription = await late;
 			// it goes on past the transaction, or ends: either way it hands over no part of it as a whole one
 			await waitFor(() => tracked.values().includes('d') || subscription.subscriptions == null);
+			const [bc] = transactionsOf(localLog(T));
 			for (const event of tracked.events)
-				if (event.value?.value === 'c') assert.strictEqual(event.logPosition, undefined);
+				if (event.value?.value === 'c')
+					assert.notDeepStrictEqual(event.logPosition, bc.saved, 'it got only part of it');
 			subscription.end();
 		});
 
