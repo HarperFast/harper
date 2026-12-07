@@ -1457,6 +1457,7 @@ export function searchByIndex(
 <<<<<<< HEAD
 <<<<<<< HEAD
 <<<<<<< HEAD
+<<<<<<< HEAD
 =======
 		if (readsUncachedKey && scansOneIndexedValue && !filter) {
 			// an equality names its one key, so a miss is that key, not an empty range
@@ -1467,10 +1468,15 @@ export function searchByIndex(
 		// a truncated range needs its filter, but the exact getEntry lookup reads a long key whole
 		if (readsUncachedKey && scansOneIndexedValue && (!filter || truncated) && value != null) {
 >>>>>>> 95e47cb18 (Fill a primary key longer than the index key limit from a query)
+=======
+		// The exact lookup reads a key whole, where a truncated range's bounds sort above the stored long key
+		if (scansOneIndexedValue && value != null && (readsUncachedKey || truncated)) {
+>>>>>>> 0d9bb08e8 (Find a primary key longer than the index key limit by exact lookup)
 			const entry = index.getEntry(value, { transaction });
-			const results: any = new ExtendedIterable([
-				entry && admits(entry) ? toEntry(entry) : uncachedEntry(value, entry ?? undefined),
-			]);
+			const found = entry ? toEntry(entry) : SKIP;
+			const results: any = new ExtendedIterable(
+				found !== SKIP ? [found] : readsUncachedKey ? [uncachedEntry(value, entry ?? undefined)] : []
+			);
 			results.hasEntries = true;
 			return results;
 		}
