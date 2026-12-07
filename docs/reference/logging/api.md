@@ -84,7 +84,6 @@ interface StatusLogger {
 Chain a log method to write the log entry and set the status in one call. The log method's level sets the status, and the message becomes the status message:
 
 ```javascript
-const log = logger.withTag('orders');
 let upstreamFailing = false;
 
 export async function submitOrder(order) {
@@ -92,13 +91,13 @@ export async function submitOrder(order) {
 		await submitToUpstream(order);
 		if (upstreamFailing) {
 			upstreamFailing = false;
-			log.status({ resolves: 'orders.upstream' }).info('Upstream accepting orders again');
+			logger.status({ resolves: 'orders.upstream' }).info('Upstream accepting orders again');
 		}
 	} catch (error) {
-		log.warn?.('Upstream order submission failed', error);
+		logger.warn('Upstream order submission failed', error);
 		if (!upstreamFailing) {
 			upstreamFailing = true;
-			log.status({ problem: 'orders.upstream' }).error('Upstream rejecting orders');
+			logger.status({ problem: 'orders.upstream' }).error('Upstream rejecting orders');
 		}
 		throw error;
 	}
@@ -113,7 +112,7 @@ Report the status only when the state changes, as above, rather than on every re
 | `warn`, `notify`, `info`, `debug`, `trace` | `warning`  |
 | any method, with `resolves`                | `healthy`  |
 
-The methods on a `StatusLogger` are never `null`, even on a `TaggedLogger`. The status is recorded whether or not the log entry is written: when the log level for application code ([`logging.external`](./configuration.md#loggingexternal)) is `warn`, `log.status({ problem: 'orders.slow' }).debug('...')` drops the log entry and still sets `orders.slow` to `warning`.
+The methods on a `StatusLogger` are never `null`, even on a `TaggedLogger`. The status is recorded whether or not the log entry is written: when the log level for application code ([`logging.external`](./configuration.md#loggingexternal)) is `warn`, `logger.status({ problem: 'orders.slow' }).debug('...')` drops the log entry and still sets `orders.slow` to `warning`.
 
 To set a status without writing a log entry, call `status()` and chain nothing:
 
