@@ -96,12 +96,10 @@ describe('poolMinusSilent', () => {
 
 describe('isSuppressedSilentReDrive (harper#4923 Expected item 2)', () => {
 	it('suppresses the re-drive to a confirmed-silent sole owner the pool had to keep', () => {
-		// One replication worker: poolMinusSilent keeps it (emptying the pool would leave nowhere to place
-		// anything), yet two ticks confirm it silent. It cannot be relocated, so the wedge re-drive is suppressed.
 		const sole = silent(1);
 		const confirmed = confirm([sole], [sole]).confirmed;
 		const pool = poolMinusSilent([sole], confirmed);
-		assert.deepStrictEqual(pool, [sole]); // kept, not emptied
+		assert.deepStrictEqual(pool, [sole]);
 		assert.strictEqual(isSuppressedSilentReDrive(sole, confirmed, pool), true);
 	});
 
@@ -110,7 +108,7 @@ describe('isSuppressedSilentReDrive (harper#4923 Expected item 2)', () => {
 		const live = reporting(2);
 		const confirmed = confirm([stalled, live], [stalled]).confirmed;
 		const pool = poolMinusSilent([stalled, live], confirmed);
-		assert.deepStrictEqual(pool, [live]); // the silent owner is dropped from the pool, not suppressed in place
+		assert.deepStrictEqual(pool, [live]);
 		assert.strictEqual(isSuppressedSilentReDrive(stalled, confirmed, pool), false);
 	});
 
@@ -119,7 +117,7 @@ describe('isSuppressedSilentReDrive (harper#4923 Expected item 2)', () => {
 		const w2 = silent(2);
 		const confirmed = confirm([w1, w2], [w1, w2]).confirmed;
 		const pool = poolMinusSilent([w1, w2], confirmed);
-		assert.deepStrictEqual(pool, [w1, w2]); // all silent → the whole pool is kept, nowhere to relocate to
+		assert.deepStrictEqual(pool, [w1, w2]);
 		assert.strictEqual(isSuppressedSilentReDrive(w1, confirmed, pool), true);
 		assert.strictEqual(isSuppressedSilentReDrive(w2, confirmed, pool), true);
 	});
