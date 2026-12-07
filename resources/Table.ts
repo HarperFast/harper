@@ -10650,22 +10650,12 @@ export function makeTable(options): TableResourceClass {
 			const scalarSelect = isScalarSelect(select);
 			const tupleSelect = isTupleSelect(select);
 			let relationshipSelections;
-			for (const attribute of Array.isArray(select) ? select : select?.name !== undefined ? [select] : []) {
-				if (propertyResolvers?.[attribute.name]?.definition?.tableClass && hasNestedQueryOptions(attribute)) {
-					(relationshipSelections ||= Object.create(null))[attribute.name] = this._prepareRelationshipSelection(
-						attribute,
-						context,
-						filtered,
-						ensure_loaded,
-						fillsUncachedKeys
-					);
-				}
-			}
 			let fillsTargets: Set<string>;
-			if (ensure_loaded && fillsUncachedKeys && propertyResolvers && !context?.onlyIfCached)
-				for (const attribute of Array.isArray(select) ? select : select != null ? [select] : []) {
+			const marksTargets = ensure_loaded && fillsUncachedKeys && propertyResolvers && !context?.onlyIfCached;
+			for (const attribute of Array.isArray(select) ? select : select != null ? [select] : []) {
+				if (marksTargets) {
 					const name = attribute?.name ?? attribute;
-					const resolver = propertyResolvers?.[name];
+					const resolver = propertyResolvers[name];
 					if (
 						resolver?.from &&
 						!resolver.to &&
@@ -10675,6 +10665,16 @@ export function makeTable(options): TableResourceClass {
 					)
 						(fillsTargets ??= new Set()).add(name);
 				}
+				if (propertyResolvers?.[attribute?.name]?.definition?.tableClass && hasNestedQueryOptions(attribute)) {
+					(relationshipSelections ||= Object.create(null))[attribute.name] = this._prepareRelationshipSelection(
+						attribute,
+						context,
+						filtered,
+						ensure_loaded,
+						fillsUncachedKeys
+					);
+				}
+			}
 			const source = this.source;
 			const resourceClass = this;
 			let selectionStopped = false;
@@ -15434,12 +15434,15 @@ export function makeTable(options): TableResourceClass {
 		return conditions.some((condition) => {
 			if (condition.conditions) return !isRelationshipGroup(condition) && equatesPrimaryKey(condition.conditions);
 			const comparator = condition.comparator;
-			const attribute = [].concat(condition.attribute ?? condition[0]);
+			let attribute = condition.attribute ?? condition[0];
+			if (Array.isArray(attribute)) {
+				if (attribute.length !== 1) return false;
+				attribute = attribute[0];
+			}
 			return (
 				!condition.negated &&
 				(comparator == null || (ALTERNATE_COMPARATOR_NAMES[comparator] ?? comparator) === 'equals') &&
-				attribute.length === 1 &&
-				(attribute[0] === primaryKey || attribute[0] == null)
+				(attribute === primaryKey || attribute == null)
 			);
 		});
 	}

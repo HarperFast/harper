@@ -73,19 +73,25 @@ function lower(plan: LogicalPlan, qualified: boolean, filtered = false): Physica
 		case 'Filter':
 			return physicalFilter(lower(plan.input, qualified, true), plan.predicate, qualified);
 		case 'Project':
-			return physicalProject(lower(plan.input, qualified), plan.projections, qualified);
+			return physicalProject(lower(plan.input, qualified, filtered), plan.projections, qualified);
 		case 'Sort':
-			return physicalSort(lower(plan.input, qualified), plan.keys, qualified);
+			return physicalSort(lower(plan.input, qualified, filtered), plan.keys, qualified);
 		case 'Limit':
-			return physicalLimit(lower(plan.input, qualified), plan.limit, plan.offset);
+			return physicalLimit(lower(plan.input, qualified, filtered), plan.limit, plan.offset);
 		case 'Distinct':
-			return physicalDistinct(lower(plan.input, qualified));
+			return physicalDistinct(lower(plan.input, qualified, filtered));
 		case 'Aggregate': {
 			const { maxHashRows } = getSqlEngineConfig();
-			return physicalHashAggregate(lower(plan.input, qualified), plan.groupKeys, plan.aggs, maxHashRows, qualified);
+			return physicalHashAggregate(
+				lower(plan.input, qualified, filtered),
+				plan.groupKeys,
+				plan.aggs,
+				maxHashRows,
+				qualified
+			);
 		}
 		case 'Join':
-			return lowerJoin(plan);
+			return lowerJoin(plan, filtered);
 		case 'Insert':
 		case 'Update':
 		case 'Delete':
@@ -93,13 +99,13 @@ function lower(plan: LogicalPlan, qualified: boolean, filtered = false): Physica
 	}
 }
 
-function lowerJoin(join: LogicalJoin): PhysicalOp {
+function lowerJoin(join: LogicalJoin, filtered = false): PhysicalOp {
 	const { maxHashRows } = getSqlEngineConfig();
 	const analysis = analyzeJoin(join);
 	if (!analysis) {
 		throw new EngineUnsupportedError('join right side is not a single base table');
 	}
-	const left = lower(join.left, true);
+	const left = lower(join.left, true, filtered);
 	const rightNullKeys = qualifiedAttrKeys(analysis.rightScan);
 	const joinType: 'inner' | 'left' = join.type === 'left' ? 'left' : 'inner';
 
@@ -129,7 +135,7 @@ function lowerJoin(join: LogicalJoin): PhysicalOp {
 		});
 	}
 
-	const right = lower(join.right, true);
+	const right = lower(join.right, true, filtered);
 
 	if (join.strategy === 'hash') {
 		return physicalHashJoin(left, right, {
