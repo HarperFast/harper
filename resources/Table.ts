@@ -827,7 +827,6 @@ export const REPLICA = 4;
 export const EVICTED = 8; // note that 2 is reserved for timestamps
 // A query stand-in for a key a caching table lacks, holding the valueless local entry a get() would hand the fill (or
 // true). It has no value, so transformToEntries drops it before any filter or join sees it: never give it one.
-// Writes' row-finders and join probes opt out with fillsUncachedKeys: false.
 const UNCACHED_KEY = Symbol('uncached-key');
 export function uncachedEntry(key: Id, localEntry?: Entry): Partial<Entry> {
 	return { key, value: null, [UNCACHED_KEY]: localEntry ?? true } as Partial<Entry>;
@@ -1723,7 +1722,8 @@ interface TableResourceClass {
 		attribute: any,
 		context: any,
 		filtered?: any,
-		ensureLoaded?: boolean
+		ensureLoaded?: boolean,
+		fillsUncachedKeys?: boolean
 	): (record: any, entry?: any, isSync?: boolean) => any;
 	/** @internal */
 	_prepareQueryConditions(
@@ -9772,7 +9772,8 @@ export function makeTable(options): TableResourceClass {
 			attribute,
 			context,
 			filtered?,
-			ensureLoaded = true
+			ensureLoaded = true,
+			fillsUncachedKeys = true
 		): (record: any, entry?: any, isSync?: boolean) => any {
 			if (attribute.conditions !== undefined && !Array.isArray(attribute.conditions))
 				throw new ClientError('Nested conditions must be an array');
@@ -9924,7 +9925,10 @@ export function makeTable(options): TableResourceClass {
 							childFiltered,
 							ensureLoaded,
 							Boolean(predicate),
-							predicate
+							predicate,
+							undefined,
+							undefined,
+							fillsUncachedKeys
 						);
 						offsetGuard =
 							predicate && offset
@@ -9935,7 +9939,10 @@ export function makeTable(options): TableResourceClass {
 										undefined,
 										ensureLoaded,
 										true,
-										predicate
+										predicate,
+										undefined,
+										undefined,
+										fillsUncachedKeys
 									)
 								: undefined;
 						transformReadTxn = readTxn;
@@ -10344,7 +10351,7 @@ export function makeTable(options): TableResourceClass {
 					function collect(entry): Promise<unknown> | undefined {
 						// a stand-in has no sort keys of its own, whatever the sort reads
 						const prepare =
-							prepareUncached && entry[UNCACHED_KEY]
+							prepareUncached && entry.value === null && entry[UNCACHED_KEY]
 								? prepareUncached
 								: prepareForSort && entry.metadataFlags & (INVALIDATED | EVICTED) && prepareForSort;
 						if (prepare) {
@@ -10648,7 +10655,8 @@ export function makeTable(options): TableResourceClass {
 						attribute,
 						context,
 						filtered,
-						ensure_loaded
+						ensure_loaded,
+						fillsUncachedKeys
 					);
 				}
 			}
@@ -10706,10 +10714,11 @@ export function makeTable(options): TableResourceClass {
 				if (selectionStopped) return SKIP;
 				let record;
 				if (context?.transaction?.stale) context.transaction.stale = false;
-				if (meetsStandIns && entry?.[UNCACHED_KEY]) {
+				if (meetsStandIns && entry?.value === null && entry[UNCACHED_KEY]) {
 					const loaded = loadUncached(entry);
 					return when(loaded, (loaded) => {
 						if (!loaded || loaded === SKIP) return loaded;
+						if (selectionStopped) return SKIP;
 						getReadTransactionGuard(readTxn)?.();
 						return readTxn?.isDone ? (canSkip ? SKIP : undefined) : transform.call(this, loaded);
 					});
@@ -15427,7 +15436,7 @@ export function makeTable(options): TableResourceClass {
 				!condition.negated &&
 				(comparator == null || (ALTERNATE_COMPARATOR_NAMES[comparator] ?? comparator) === 'equals') &&
 				attribute.length === 1 &&
-				attribute[0] === primaryKey
+				(attribute[0] === primaryKey || attribute[0] == null)
 			);
 		});
 	}
