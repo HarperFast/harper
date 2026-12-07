@@ -10511,32 +10511,34 @@ export function makeTable(options): TableResourceClass {
 			const asyncLoadOptions = { transaction: readTxn, lazy, ensureLoaded: checkLoaded, async: true };
 			// so the materializer does not consult the stale-while-revalidate hook a second time
 			let staleKept: WeakSet<Entry>;
-			const loadUncached = (standIn: Entry): MaybePromise<Entry | typeof SKIP | undefined> => {
-				if (!ensure_loaded || context?.onlyIfCached || !hasSourceGet) return canSkip ? SKIP : undefined;
-				const localEntry = standIn[UNCACHED_KEY];
-				// the fill, and what the row reads after the origin wait (its relationships), need a live snapshot
-				if (readTxn?.isDone) return canSkip ? SKIP : undefined;
-				const checkActive = getReadTransactionGuard(readTxn);
-				checkActive?.();
-				return when(
-					ensureLoadedFromSource(
-						source,
-						standIn.key,
-						localEntry === true ? undefined : localEntry,
-						context
-					) as MaybePromise<Entry>,
-					(loaded) => {
-						if (selectionStopped) return SKIP;
-						if (readTxn?.isDone) return canSkip ? SKIP : undefined;
-						checkActive?.();
-						return loaded?.value != null ? loaded : canSkip ? SKIP : undefined;
-					},
-					(error) => {
-						if (isNotFoundFailure(error)) return canSkip ? SKIP : undefined;
-						throw error;
-					}
-				) as MaybePromise<Entry | typeof SKIP | undefined>;
-			};
+			const loadUncached =
+				meetsStandIns &&
+				((standIn: Entry): MaybePromise<Entry | typeof SKIP | undefined> => {
+					if (!ensure_loaded || context?.onlyIfCached || !hasSourceGet) return canSkip ? SKIP : undefined;
+					const localEntry = standIn[UNCACHED_KEY];
+					// the fill, and what the row reads after the origin wait (its relationships), need a live snapshot
+					if (readTxn?.isDone) return canSkip ? SKIP : undefined;
+					const checkActive = getReadTransactionGuard(readTxn);
+					checkActive?.();
+					return when(
+						ensureLoadedFromSource(
+							source,
+							standIn.key,
+							localEntry === true ? undefined : localEntry,
+							context
+						) as MaybePromise<Entry>,
+						(loaded) => {
+							if (selectionStopped) return SKIP;
+							if (readTxn?.isDone) return canSkip ? SKIP : undefined;
+							checkActive?.();
+							return loaded?.value != null ? loaded : canSkip ? SKIP : undefined;
+						},
+						(error) => {
+							if (isNotFoundFailure(error)) return canSkip ? SKIP : undefined;
+							throw error;
+						}
+					) as MaybePromise<Entry | typeof SKIP | undefined>;
+				});
 			// Transform an entry to a record. Note that *this* instance is intended to be the iterator.
 			const transform = function (entry: Entry) {
 				if (selectionStopped) return SKIP;
@@ -10806,7 +10808,7 @@ export function makeTable(options): TableResourceClass {
 			if (ensure_loaded && (hasSourceGet || sourceLoad))
 				(transform as any).prepareForSort = (entry: Entry) => {
 					if (selectionStopped) return SKIP;
-					if (entry[UNCACHED_KEY])
+					if (loadUncached && entry.value === null && entry[UNCACHED_KEY])
 						return when(loadUncached(entry), (loaded) => loaded ?? { key: entry.key, value: null });
 					if (!(entry.metadataFlags & (INVALIDATED | EVICTED)) || context?.onlyIfCached) return entry;
 					const id = entry.key;
