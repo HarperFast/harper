@@ -1757,6 +1757,7 @@ interface TableResourceClass {
 	 * match rather than gone (used by the SQL engine's UPDATE/DELETE row-finder).
 	 * @param sort post-ordering owned by this selection
 	 * @param fillsUncachedKeys false when the read must not fetch a key the cache lacks (a write's row-finder or a join)
+	 * @param meetsStandIns whether the entries can include UNCACHED_KEY stand-ins
 	 */
 	transformEntryForSelect(
 		select: any,
@@ -1768,7 +1769,8 @@ interface TableResourceClass {
 		rowFilter?: any,
 		includeExpired?: any,
 		sort?: any,
-		fillsUncachedKeys?: boolean
+		fillsUncachedKeys?: boolean,
+		meetsStandIns?: boolean
 	): (entry: Entry) => any;
 	/**
 	 * Subscribe on one thread unless this is a per-thread subscription
@@ -9610,7 +9612,12 @@ export function makeTable(options): TableResourceClass {
 					boundRowFilter,
 					includeExpired,
 					postOrdering,
-					(target as any).fillsUncachedKeys !== false
+					(target as any).fillsUncachedKeys !== false,
+					hasSourceGet &&
+						ensure_loaded &&
+						(target as any).fillsUncachedKeys !== false &&
+						!context?.onlyIfCached &&
+						equatesPrimaryKey(conditions)
 				);
 				let results = TableResource.transformToOrderedSelect(
 					entries,
@@ -10306,7 +10313,9 @@ export function makeTable(options): TableResourceClass {
 				}
 				const clauseCount = clauses.length;
 				const prepareForSort = sortReadsRecord(clauses) ? (transformToRecord as any).prepareForSort : undefined;
-				const prepareUncached = hasSourceGet ? (transformToRecord as any).prepareForSort : undefined;
+				const prepareUncached = (transformToRecord as any).meetsStandIns
+					? (transformToRecord as any).prepareForSort
+					: undefined;
 				// if we are doing post-ordering, we need to get records first, then sort them
 				results.iterate = function (options: { async: boolean }) {
 					let ordered: any[];
@@ -10604,7 +10613,8 @@ export function makeTable(options): TableResourceClass {
 			rowFilter?,
 			includeExpired?,
 			sort?,
-			fillsUncachedKeys = true
+			fillsUncachedKeys = true,
+			meetsStandIns = false
 		) {
 			let checkLoaded;
 			if (
@@ -10643,7 +10653,7 @@ export function makeTable(options): TableResourceClass {
 				}
 			}
 			let fillsTargets: Set<string>;
-			if (ensure_loaded && fillsUncachedKeys && !context?.onlyIfCached)
+			if (ensure_loaded && fillsUncachedKeys && propertyResolvers && !context?.onlyIfCached)
 				for (const attribute of Array.isArray(select) ? select : select != null ? [select] : []) {
 					const name = attribute?.name ?? attribute;
 					const resolver = propertyResolvers?.[name];
@@ -10665,7 +10675,6 @@ export function makeTable(options): TableResourceClass {
 			const asyncLoadOptions = { transaction: readTxn, lazy, ensureLoaded: checkLoaded, async: true };
 			// so the materializer does not consult the stale-while-revalidate hook a second time
 			let staleKept: WeakSet<Entry>;
-			// an origin's not-found is no row, as an absent key is to any query
 			const loadUncached = (standIn: Entry): MaybePromise<Entry | typeof SKIP | undefined> => {
 				if (!ensure_loaded || context?.onlyIfCached || !hasSourceGet) return canSkip ? SKIP : undefined;
 				const localEntry = standIn[UNCACHED_KEY];
@@ -10681,7 +10690,8 @@ export function makeTable(options): TableResourceClass {
 						context
 					) as MaybePromise<Entry>,
 					(loaded) => {
-						if (selectionStopped || readTxn?.isDone) return SKIP;
+						if (selectionStopped) return SKIP;
+						if (readTxn?.isDone) return canSkip ? SKIP : undefined;
 						checkActive?.();
 						return loaded?.value != null ? loaded : canSkip ? SKIP : undefined;
 					},
@@ -10696,9 +10706,13 @@ export function makeTable(options): TableResourceClass {
 				if (selectionStopped) return SKIP;
 				let record;
 				if (context?.transaction?.stale) context.transaction.stale = false;
-				if (hasSourceGet && entry?.[UNCACHED_KEY]) {
+				if (meetsStandIns && entry?.[UNCACHED_KEY]) {
 					const loaded = loadUncached(entry);
-					return when(loaded, (loaded) => (loaded && loaded !== SKIP ? transform.call(this, loaded) : loaded));
+					return when(loaded, (loaded) => {
+						if (!loaded || loaded === SKIP) return loaded;
+						getReadTransactionGuard(readTxn)?.();
+						return readTxn?.isDone ? (canSkip ? SKIP : undefined) : transform.call(this, loaded);
+					});
 				}
 				if (entry != undefined) {
 					record = entry.deref ? entry.deref() : entry.value;
@@ -10831,7 +10845,9 @@ export function makeTable(options): TableResourceClass {
 											undefined,
 											undefined,
 											undefined,
-											typeof attribute.sort === 'object' && attribute.sort
+											typeof attribute.sort === 'object' && attribute.sort,
+											fillsUncachedKeys,
+											Boolean(fillsTargets?.has(attribute_name))
 										);
 										transformCache.set(attribute, transform);
 									}
@@ -10942,6 +10958,7 @@ export function makeTable(options): TableResourceClass {
 				}
 				return record;
 			};
+			(transform as any).meetsStandIns = meetsStandIns;
 			(transform as any).return = () => {
 				selectionStopped = true;
 				if (relationshipSelections)
@@ -15399,6 +15416,20 @@ export function makeTable(options): TableResourceClass {
 	function settleRelatedEntries(entries: any[], filterMissing?: boolean) {
 		if (TableResource.loadAsInstance === false) for (const entry of entries) freezeRecord(entry?.value);
 		return filterMissing ? entries.filter(exists) : entries;
+	}
+	// the query conditions searchByIndex can answer with a stand-in (readsUncachedKey)
+	function equatesPrimaryKey(conditions: any[]): boolean {
+		return conditions.some((condition) => {
+			if (condition.conditions) return !isRelationshipGroup(condition) && equatesPrimaryKey(condition.conditions);
+			const comparator = condition.comparator;
+			const attribute = [].concat(condition.attribute ?? condition[0]);
+			return (
+				!condition.negated &&
+				(comparator == null || (ALTERNATE_COMPARATOR_NAMES[comparator] ?? comparator) === 'equals') &&
+				attribute.length === 1 &&
+				attribute[0] === primaryKey
+			);
+		});
 	}
 	// Loaded entries line up with the foreign keys only on a forward edge that keeps missing positions:
 	// not filterMissing, and not a `to` search
