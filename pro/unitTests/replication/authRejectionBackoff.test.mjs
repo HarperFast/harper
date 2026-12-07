@@ -8,6 +8,7 @@ import {
 	AUTH_RETRY_MAX_MS,
 } from '#src/pro/replication/replicationConnection';
 import { inRejectionWait, findWedgedNodeUrls } from '#src/pro/replication/subscriptionManager';
+import { retireDroppedDatabase } from '#src/pro/replication/replicator';
 import { notifyShardingRecoveryChange } from '#src/pro/replication/shardingRecovery';
 import { componentStatusRegistry } from '#src/components/status/registry';
 import { initLogBridge, handleStatusLog } from '#src/components/status/logBridge';
@@ -295,6 +296,22 @@ describe('the rejection schedule and its status entry', () => {
 		assert.strictEqual(connection.pendingReconnect, undefined);
 		assert.strictEqual(componentStatusRegistry.getStatus(KEY).status, COMPONENT_STATUS_LEVELS.HEALTHY);
 		assert.deepStrictEqual(calls, [{ options: { resolves: KEY }, level: null, message: '' }]);
+	});
+
+	it('dropping the database cancels a link waiting out a rejection and resolves its entry', async () => {
+		const { connection, advance } = rejectedConnection();
+		rejected(connection);
+		advance(PERSISTENCE_MS);
+		rejected(connection);
+		assert.strictEqual(componentStatusRegistry.getStatus(KEY).status, COMPONENT_STATUS_LEVELS.ERROR);
+		const dbConnections = new Map([['db', connection]]);
+		retireDroppedDatabase('db', new Map([['wss://peer.example.com:9933', dbConnections]]));
+		await statusSettled();
+		assert.strictEqual(dbConnections.has('db'), false);
+		assert.strictEqual(connection.intentionallyUnsubscribed, true);
+		assert.strictEqual(connection.pendingReconnect, undefined, 'no retry left armed');
+		assert.strictEqual(connection.authRejection, undefined);
+		assert.strictEqual(componentStatusRegistry.getStatus(KEY).status, COMPONENT_STATUS_LEVELS.HEALTHY);
 	});
 
 	it('a copy hold that ends early still waits out the rejection delay, and the entry names the armed wait', () => {

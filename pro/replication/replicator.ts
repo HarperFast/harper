@@ -460,15 +460,8 @@ function assignReplicationSource(options) {
 	forEachReplicatedDatabase(options, (database, databaseName) => {
 		if (!database) {
 			// if no database, then the notification means the database was removed
-			const dbSubscriptions = options.databaseSubscriptions || databaseSubscriptions;
-			for (const [_url, dbConnections] of connections) {
-				const dbConnection = dbConnections.get(databaseName);
-				if (dbConnection) {
-					dbConnection.subscribe([], false);
-					dbConnections.delete(databaseName);
-				}
-			}
-			dbSubscriptions.delete(databaseName);
+			retireDroppedDatabase(databaseName);
+			(options.databaseSubscriptions || databaseSubscriptions).delete(databaseName);
 			releaseRecordLockTransport(databaseName);
 			return;
 		}
@@ -986,6 +979,20 @@ export function iterateReplicatedDatabases(options, callback) {
  * @param options
  * @param callback
  */
+// Unsubscribe rather than send an empty subscription: a link waiting out a rejection has a retry armed and a
+// status entry, and once its cache entry is gone nothing else (unsubscribeFromNode included) can reach it.
+export function retireDroppedDatabase(databaseName: string, connectionsByUrl = connections) {
+	for (const [url, dbConnections] of connectionsByUrl) {
+		const dbConnection = dbConnections.get(databaseName);
+		if (!dbConnection) continue;
+		dbConnections.delete(databaseName);
+		try {
+			dbConnection.unsubscribe();
+		} catch (error) {
+			logger.error('Error unsubscribing from a dropped database', url, databaseName, error);
+		}
+	}
+}
 export function forEachReplicatedDatabase(options, callback) {
 	iterateReplicatedDatabases(options, callback);
 	// Both listeners must be returned through the same handle, otherwise callers that

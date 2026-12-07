@@ -13047,7 +13047,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			// through to NodeReplicationConnection's normal retry path instead of marking the
 			// connection as finished or emitting 'finished' (which would remove it from the
 			// worker's connections map).
-			if (intentional && options.connection) options.connection.intentionallyUnsubscribed = true;
+			if (intentional && options.connection) {
+				options.connection.intentionallyUnsubscribed = true;
+				options.connection.clearAuthRejection?.('unsubscribed');
+			}
 			logger.debug?.(connectionId, 'closing', remoteNodeName, databaseName, code, reason);
 			ws.close(code, truncateCloseReason(reason));
 			if (intentional) options.connection?.emit('finished'); // synchronously indicate that the connection is finished, so it is not accidentally reused

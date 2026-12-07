@@ -27,8 +27,8 @@ describe('shouldFinishEmptySubscriptionClose', () => {
 		expect(shouldFinishEmptySubscriptionClose(true)).to.equal(false);
 	});
 
-	// Genuine terminal case: the database was removed (assignReplicationSource's subscribe([], false) on
-	// database removal). The idle "no subscriptions -> close" cleanup must still finish the connection.
+	// Genuine terminal case: the database was removed. The idle "no subscriptions -> close" cleanup must still
+	// finish the connection.
 	it('returns true (finish) when the local database is gone (database removal)', () => {
 		expect(shouldFinishEmptySubscriptionClose(false)).to.equal(true);
 	});
