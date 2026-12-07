@@ -820,6 +820,10 @@ export function frozenRecordView(record: any): any {
 		},
 	});
 }
+// a source class whose get only relies on a prototype get it does not define can not load a record
+export function sourceCanGet(source: any): boolean {
+	return Boolean(source?.get && (!source.get.reliesOnPrototype || source.prototype.get));
+}
 export const INVALIDATED = 1;
 // A complete local cache, never served as a resident or counted toward confirmation. Canonical audit
 // entries are independent of the cached body. Exclusive with INVALIDATED; placement metadata stays.
@@ -3550,7 +3554,7 @@ export function makeTable(options): TableResourceClass {
 				}
 				this.source = source;
 			}
-			hasSourceGet = hasSourceGet || (source.get && (!source.get.reliesOnPrototype || source.prototype.get));
+			hasSourceGet = hasSourceGet || sourceCanGet(source);
 			sourceLoad = sourceLoad || source.load;
 			// Revalidation down-converts incoming put/patch events to invalidate so a cache re-fetches
 			// from its source on next read. It must apply ONLY to events from the canonical caching
@@ -6314,7 +6318,8 @@ export function makeTable(options): TableResourceClass {
 		 */
 		static async reloadFromSource(id: Id, context?: Context): Promise<void> {
 			const source = this.source;
-			if (!hasSourceGet || !source) throw new ClientError(`Table ${tableName} has no source to reload records from`);
+			// an intermediate source's get makes a table caching, but a reload asks only the canonical source
+			if (!sourceCanGet(source)) throw new ClientError(`Table ${tableName} has no source to reload records from`);
 			if (isReadOnlyMode()) throw readOnlyModeError();
 			// a stale copy served on a source error would read as a reload
 			const reloadContext = { ...context, mustRevalidate: true, staleIfError: false };
@@ -13479,7 +13484,7 @@ export function makeTable(options): TableResourceClass {
 	const throttledCallToSource = throttle(
 		async (source, id, sourceContext, existingEntry) => {
 			// call the data source if it exists and will fulfill our request for data
-			if (source && source.get && (!source.get.reliesOnPrototype || source.prototype.get)) {
+			if (sourceCanGet(source)) {
 				if (source.available?.(existingEntry) === false) return SOURCE_DECLINED;
 				sourceContext.source = source;
 				const resolvedData = await source.get(id, sourceContext);

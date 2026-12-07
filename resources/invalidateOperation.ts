@@ -9,7 +9,7 @@ import { transaction } from './transaction.ts';
 import { isReadOnlyMode, readOnlyModeError } from './readOnlyMode.ts';
 import { APPLICATION_STATE_MISSING, configuredExecuteTimeoutMs } from '../server/serverHelpers/registeredOperations.ts';
 import { operationLogViewOf } from '../utility/operationLogView.ts';
-import { EVICTED, INVALIDATED } from './Table.ts';
+import { EVICTED, INVALIDATED, sourceCanGet } from './Table.ts';
 import { releaseSearchOpening, searchOpening } from './Resource.ts';
 import { writeKeyId } from './DatabaseTransaction.ts';
 import type { Context, Id } from './ResourceInterface.ts';
@@ -43,8 +43,8 @@ export async function invalidateRecords(request: any): Promise<InvalidateRespons
 	assertDatabaseResidencyAvailable(databaseName);
 	const Table: any = Object.hasOwn(tables, request.table) ? tables[request.table] : undefined;
 	if (!Table) throw notOnThisWorker(new ClientError(HDB_ERROR_MSGS.TABLE_NOT_FOUND(databaseName, request.table), 404));
-	// an invalidated record of a table without a source, or with only an intermediate one, could not be reloaded
-	if (!Table.isCaching || !Table.source) {
+	// only the canonical source reloads a record; an intermediate one, such as replication, does not
+	if (!sourceCanGet(Table.source)) {
 		throw notOnThisWorker(
 			new ClientError(
 				`Table '${databaseName}.${request.table}' is not a caching table, so it has no source to reload records from`
@@ -89,17 +89,29 @@ async function selectCachedIds(Table: any, conditions: any[], operator: string, 
 	const primaryKey = Table.primaryKey;
 	// one replaceable waker: a race per read would leave a reaction on a shared timer promise for every match
 	let wake: ((value: typeof DEADLINE_PASSED) => void) | undefined;
-	const timer = setTimeout(() => wake?.(DEADLINE_PASSED), Math.max(0, deadline - Date.now()));
+	// a timer can fire just before the clock reaches the deadline, and while no read is waiting to be woken
+	let timedOut = false;
+	const timer = setTimeout(
+		() => {
+			timedOut = true;
+			wake?.(DEADLINE_PASSED);
+		},
+		Math.max(0, deadline - Date.now())
+	);
 	const untilDeadline = (pending: PromiseLike<any>) =>
 		new Promise<any>((resolve, reject) => {
-			wake = resolve;
 			pending.then(resolve, reject);
+			if (timedOut) resolve(DEADLINE_PASSED);
+			else wake = resolve;
 		});
+	const outOfTime = () => timedOut || Date.now() >= deadline;
 	let results: any;
 	let opening: ReturnType<typeof searchOpening>;
 	let iterator: Iterator<any> | AsyncIterator<any> | undefined;
 	let finished = false;
 	const ids: Id[] = [];
+	// a range over a multi-valued index yields a key once for each value that matches
+	const selected = new Set<unknown>();
 	try {
 		const searching = Table.search(
 			{ conditions, operator, select: [primaryKey], allowFullScan: true },
@@ -114,17 +126,21 @@ async function selectCachedIds(Table: any, conditions: any[], operator: string, 
 		if (opening && (await untilDeadline(opening)) === DEADLINE_PASSED) throw selectionTimedOut(Table);
 		iterator = (results[Symbol.asyncIterator] ?? results[Symbol.iterator]).call(results);
 		let scanned = 0;
-		while (Date.now() < deadline) {
+		while (!outOfTime()) {
 			let step: any = iterator.next();
 			if (typeof step?.then === 'function') step = await untilDeadline(step);
-			if (step === DEADLINE_PASSED || Date.now() >= deadline) break;
+			if (step === DEADLINE_PASSED || outOfTime()) break;
 			if (step.done) {
 				finished = true;
 				return ids;
 			}
 			const id = step.value?.[primaryKey];
+			const identity = id === undefined ? undefined : writeKeyId(id);
 			// a stub keeps only its indexed values, so a condition on any other attribute can not judge it
-			if (id !== undefined && holdsCachedCopy(Table.primaryStore.getEntry(id))) ids.push(id);
+			if (identity !== undefined && !selected.has(identity) && holdsCachedCopy(Table.primaryStore.getEntry(id))) {
+				selected.add(identity);
+				ids.push(id);
+			}
 			if (++scanned % SELECTION_YIELD_INTERVAL === 0) await new Promise((resolve) => setImmediate(resolve));
 		}
 		throw selectionTimedOut(Table);
@@ -139,9 +155,17 @@ async function selectCachedIds(Table: any, conditions: any[], operator: string, 
 	}
 }
 
+// a result nothing will read still holds its read snapshot until it is closed
 function releaseLateSearch(results: any): void {
-	const opening = searchOpening(results);
-	if (opening) releaseSearchOpening(opening, false);
+	try {
+		if (results?.onDone !== undefined) return results.onDone?.();
+		const opening = searchOpening(results);
+		if (opening) return releaseSearchOpening(opening, false);
+		const iterator = (results?.[Symbol.asyncIterator] ?? results?.[Symbol.iterator])?.call(results);
+		Promise.resolve(iterator?.return?.()).catch(() => {});
+	} catch (error) {
+		harperLogger.warn('Closing a search that answered after its deadline failed', error);
+	}
 }
 
 function selectionTimedOut(Table: any): ServerError {
@@ -282,7 +306,7 @@ async function refreshRecords(
 	return {
 		message:
 			`${refreshed.length} of ${countOf(ids)} successfully refreshed` +
-			(failed.length > 0 ? `, ${failed.length} failed to load from the source` : ''),
+			(failed.length > 0 ? `, ${failed.length} could not be refreshed` : ''),
 		refreshed_hashes: refreshed,
 		skipped_hashes: ids.filter((_id, index) => outcomes[index] === 'skipped'),
 		failed_hashes: failed,
