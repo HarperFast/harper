@@ -410,6 +410,88 @@ describe('Test serverUtilities.js module ', () => {
 			}
 		});
 
+		it('gives up with no routing code once every application worker lacks the state', async function () {
+			const { ITC_EVENT_TYPES } = require('#src/utility/hdbTerms');
+			const sent = [];
+			const originalThreads = global.threads;
+			global.threads = {
+				sendToThread(threadId, message) {
+					sent.push({ threadId, message });
+					return true;
+				},
+			};
+			const fakeWorkers = [9_000_061, 9_000_062].map((threadId) => ({ name: 'http', admitted: true, threadId }));
+			manageThreads.workers.push(...fakeWorkers);
+			const restoreMainThread = onMainThreadWithoutApplications();
+			try {
+				const onWorker = registeredOperations.runOnApplicationWorker('test_application_missing_everywhere', () => {
+					throw new Error('ran on the main thread');
+				});
+				const pending = onWorker({ operation: 'test_application_missing_everywhere' });
+				for (let hop = 0; hop < 2; hop++) {
+					await waitFor(() => sent.length > hop);
+					const { threadId, message } = sent[hop];
+					await manageThreads.broadcast(
+						{
+							type: ITC_EVENT_TYPES.OPERATION_EXECUTE_RESPONSE,
+							message: {
+								requestId: message.message.requestId,
+								originator: threadId,
+								error: { message: 'no such table here', statusCode: 404, code: 'APPLICATION_STATE_MISSING' },
+							},
+						},
+						true
+					);
+				}
+				await assert.rejects(pending, (error) => {
+					assert.strictEqual(error.statusCode, 404);
+					assert.strictEqual(error.code, undefined);
+					return true;
+				});
+			} finally {
+				for (const worker of fakeWorkers) manageThreads.workers.splice(manageThreads.workers.indexOf(worker), 1);
+				restoreMainThread();
+				global.threads = originalThreads;
+			}
+		});
+
+		it('refuses a hop whose posting used up the rest of the wait, rather than wait past it', async function () {
+			const sentMessages = [];
+			const originalThreads = global.threads;
+			const now = Date.now;
+			let clock = now();
+			global.threads = {
+				sendToThread(_threadId, message) {
+					sentMessages.push(message);
+					// cloning a large body takes the whole forwarding timeout
+					clock += 10_000_000;
+					return true;
+				},
+			};
+			const fakeWorker = { name: 'http', admitted: true, threadId: 9_000_071 };
+			manageThreads.workers.push(fakeWorker);
+			const restoreMainThread = onMainThreadWithoutApplications();
+			Date.now = () => clock;
+			try {
+				const onWorker = registeredOperations.runOnApplicationWorker('test_application_slow_post', () => {
+					throw new Error('ran on the main thread');
+				});
+				let waiting;
+				await Promise.race([
+					assert.rejects(onWorker({ operation: 'test_application_slow_post' }), /Timed out waiting/),
+					new Promise((_resolve, reject) => {
+						waiting = setTimeout(() => reject(new Error('the hop is still waiting')), 1000);
+					}),
+				]).finally(() => clearTimeout(waiting));
+				assert.strictEqual(sentMessages.length, 1);
+			} finally {
+				Date.now = now;
+				manageThreads.workers.splice(manageThreads.workers.indexOf(fakeWorker), 1);
+				restoreMainThread();
+				global.threads = originalThreads;
+			}
+		});
+
 		it('carries a sealed body’s log view beside the body, never in it', async function () {
 			const { setOperationLogView } = require('#src/utility/operationLogView');
 			const operationName = 'test_remote_log_view';

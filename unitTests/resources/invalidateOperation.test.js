@@ -16,6 +16,8 @@ const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { __setReadOnlyModeForTest } = require('#src/resources/readOnlyMode');
 const env = require('#src/utility/environment/environmentManager');
 const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
+const { replicationConfirmation, setReplicationConfirmationDefaults } = require('#src/resources/DatabaseTransaction');
+const { ServerError } = require('#src/utility/errors/hdbError');
 
 const DATABASE = 'invalidateOperation';
 
@@ -164,6 +166,15 @@ describe('invalidate operation', function () {
 	function request(fields) {
 		return { operation: 'invalidate', database: DATABASE, table: 'InvalidateCached', ...fields };
 	}
+
+	it('gives a client that asked this worker directly no routing code on a table it lacks', async function () {
+		const dispatched = OPERATION_FUNCTION_MAP.get('invalidate').operation_function;
+		await assert.rejects(dispatched(request({ table: 'NotOnThisWorker', ids: [1] })), (error) => {
+			assert.strictEqual(error.statusCode, 404);
+			assert.strictEqual(error.code, undefined);
+			return true;
+		});
+	});
 
 	it('is dispatched by the operations API, running here on a main thread that loads applications', async function () {
 		const dispatched = OPERATION_FUNCTION_MAP.get('invalidate').operation_function;
@@ -372,6 +383,48 @@ describe('invalidate operation', function () {
 		}
 	});
 
+	it('with refresh, gives up at its deadline on another load of the record that is still running', async function () {
+		const configured = env.get(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT);
+		env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, 100);
+		const release = hold();
+		try {
+			const filling = Cached.get(1, { noCache: true });
+			await waitFor(() => sourceCalls.length === 1);
+			let waiting;
+			const result = await Promise.race([
+				invalidateRecords(request({ ids: [1], refresh: true })),
+				new Promise((_resolve, reject) => {
+					waiting = setTimeout(() => reject(new Error('the refresh waited out the other load')), 2000);
+				}),
+			]).finally(() => clearTimeout(waiting));
+			assert.deepStrictEqual(result.failed_hashes, [1]);
+			release();
+			await filling;
+			assert.strictEqual(sourceCalls.length, 1);
+		} finally {
+			release();
+			env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, configured);
+		}
+	});
+
+	it('with refresh, calls the source for no reload still queued for it at its deadline', async function () {
+		const configured = env.get(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT);
+		env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, 100);
+		// holds the thread past the deadline before the source calls queued behind the first are taken
+		setImmediate(() => {
+			const until = Date.now() + 150;
+			while (Date.now() < until);
+		});
+		try {
+			const result = await invalidateRecords(request({ ids: [1, 2], refresh: true }));
+			assert.deepStrictEqual(sourceCalls, [1]);
+			assert.deepStrictEqual(result.refreshed_hashes, [1]);
+			assert.deepStrictEqual(result.failed_hashes, [2]);
+		} finally {
+			env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, configured);
+		}
+	});
+
 	it('rejects a reload that would serve the cached copy on a source error', async function () {
 		failing.add(1);
 		failureStatus = 503;
@@ -528,6 +581,47 @@ describe('invalidate operation', function () {
 			} finally {
 				restore();
 			}
+		});
+
+		// as Harper Pro does when a write must be confirmed by a peer, refusing the confirmations the test names
+		async function withUnconfirmedCommits(refuse, run) {
+			let commits = 0;
+			setReplicationConfirmationDefaults({ writes: 1 });
+			replicationConfirmation(() =>
+				refuse(++commits) ? Promise.reject(new ServerError('Replication confirmation timed out', 504)) : undefined
+			);
+			try {
+				return await run();
+			} finally {
+				replicationConfirmation(undefined);
+				setReplicationConfirmationDefaults({ writes: 0 });
+			}
+		}
+
+		it('reports a first batch replication did not confirm as invalidated, unconfirmed, and starts no other', async function () {
+			const result = await withUnconfirmedCommits(
+				(commit) => commit === 1,
+				() => invalidateRecords(request({ ids }))
+			);
+			assert.deepStrictEqual(result.invalidated_hashes, ids.slice(0, 1000));
+			assert.deepStrictEqual(result.unconfirmed_hashes, ids.slice(0, 1000));
+			assert.deepStrictEqual(result.failed_hashes, [ids[1000]]);
+			assert.strictEqual(
+				result.message,
+				'1000 of 1001 records successfully invalidated, 1 could not be invalidated, 1000 not confirmed by replication'
+			);
+			assert.ok(isInvalidated(ids[0]));
+			assert.ok(!isInvalidated(ids[1000]));
+		});
+
+		it('reports a later batch replication did not confirm apart from the confirmed ones', async function () {
+			const result = await withUnconfirmedCommits(
+				(commit) => commit === 2,
+				() => invalidateRecords(request({ ids }))
+			);
+			assert.deepStrictEqual(result.invalidated_hashes, ids);
+			assert.deepStrictEqual(result.unconfirmed_hashes, [ids[1000]]);
+			assert.deepStrictEqual(result.failed_hashes, []);
 		});
 
 		it('stops invalidating when it runs out of time, inside a batch too, and reports the records it did not reach', async function () {
@@ -1033,6 +1127,36 @@ describe('invalidate operation', function () {
 				global.threads = originalThreads;
 				global.hdb_schema = schema;
 			}
+		});
+
+		async function forwardedAnswer(body) {
+			const { operationExecuteRequestHandler } = require('#src/server/serverHelpers/registeredOperations');
+			const sent = [];
+			const originalThreads = global.threads;
+			global.threads = {
+				sendToThread(_threadId, message) {
+					sent.push(message);
+					return true;
+				},
+			};
+			try {
+				await operationExecuteRequestHandler({ message: { requestId: 3, body, originator: 1 } });
+				return sent[0].message;
+			} finally {
+				global.threads = originalThreads;
+			}
+		}
+
+		it('sends a forwarding thread on to another worker when this one lacks the table the check needs', async function () {
+			const answer = await forwardedAnswer({ ...asRole({ update: true }), table: 'NotOnThisWorker' });
+			assert.strictEqual(answer.error.statusCode, 403);
+			assert.strictEqual(answer.error.code, 'APPLICATION_STATE_MISSING');
+		});
+
+		it('sends a forwarding thread no further when this worker holds the table and the role is refused', async function () {
+			const answer = await forwardedAnswer(asRole({}));
+			assert.strictEqual(answer.error.statusCode, 403);
+			assert.strictEqual(answer.error.code, undefined);
 		});
 
 		it('counts its time from when a forwarded request was sent, not from when this worker began it', async function () {

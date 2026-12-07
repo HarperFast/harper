@@ -32,6 +32,7 @@ interface InvalidateResponse {
 	refreshed_hashes?: Id[];
 	skipped_hashes: Id[];
 	failed_hashes?: Id[];
+	unconfirmed_hashes?: Id[];
 }
 
 export async function invalidateRecords(request: any): Promise<InvalidateResponse> {
@@ -69,6 +70,13 @@ export async function invalidateRecords(request: any): Promise<InvalidateRespons
 	return value.refresh
 		? refreshRecords(Table, ids, request.hdb_user, sealed, deadline)
 		: invalidateCachedRecords(Table, ids, request.hdb_user, sealed, deadline);
+}
+
+/** Whether this worker lacks the caching table a request names, which another worker's application may hold. */
+export function lacksCachingTable(request: any): boolean {
+	const tables = getDatabases()[resolveTargetDatabase(request)];
+	const Table: any = tables && Object.hasOwn(tables, request.table) ? tables[request.table] : undefined;
+	return !Table || !sourceCanGet(Table.source);
 }
 
 // a relationship or computed attribute is not stored on the record, so a stored copy can not be judged by it
@@ -224,6 +232,7 @@ async function invalidateCachedRecords(
 ): Promise<InvalidateResponse> {
 	const invalidated: Id[] = [];
 	const skipped: Id[] = [];
+	const unconfirmed: Id[] = [];
 	let committed = 0;
 	let batchFailed = false;
 	while (committed < ids.length && Date.now() < deadline) {
@@ -249,6 +258,21 @@ async function invalidateCachedRecords(
 				}
 			});
 		} catch (error) {
+			// the batch landed here, and only its replication is unknown; a peer that did not answer would hold the next
+			if (error?.replicationUnconfirmed === true) {
+				if (sealed)
+					harperLogger.warn(`Replication did not confirm a batch of invalidated records of ${Table.tableName}`);
+				else
+					harperLogger.warn(`Replication did not confirm a batch of invalidated records of ${Table.tableName}`, error);
+				for (const id of batchInvalidated) {
+					invalidated.push(id);
+					unconfirmed.push(id);
+				}
+				for (const id of batchSkipped) skipped.push(id);
+				committed = end;
+				batchFailed = true;
+				break;
+			}
 			// with nothing committed the request fails as a whole; after a commit, the response says what changed
 			if (committed === 0) throw error;
 			// a sealed request's ids stay out of the log, and the error can name one
@@ -267,14 +291,17 @@ async function invalidateCachedRecords(
 			`An invalidation of ${Table.tableName} ran out of time and did not reach ${failed.length} of its records`
 		);
 	}
-	return {
+	const response: InvalidateResponse = {
 		message:
 			`${invalidated.length} of ${countOf(ids)} successfully invalidated` +
-			(failed.length > 0 ? `, ${failed.length} could not be invalidated` : ''),
+			(failed.length > 0 ? `, ${failed.length} could not be invalidated` : '') +
+			unconfirmedNote(unconfirmed),
 		invalidated_hashes: invalidated,
 		skipped_hashes: skipped,
 		failed_hashes: failed,
 	};
+	if (unconfirmed.length > 0) response.unconfirmed_hashes = unconfirmed;
+	return response;
 }
 
 async function refreshRecords(
@@ -327,6 +354,10 @@ async function refreshRecords(
 		skipped_hashes: ids.filter((_id, index) => outcomes[index] === 'skipped'),
 		failed_hashes: failed,
 	};
+}
+
+function unconfirmedNote(unconfirmed: Id[]): string {
+	return unconfirmed.length > 0 ? `, ${unconfirmed.length} not confirmed by replication` : '';
 }
 
 function countOf(ids: Id[]): string {
