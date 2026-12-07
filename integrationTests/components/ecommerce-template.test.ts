@@ -1,9 +1,12 @@
 /**
  * ecommerce-template component integration test.
  *
- * Automates the manual plan in harper-qe-logbook releases/v5/harper-ecommerce-template.mdx. The
- * template ships `prebuilt: true` without a committed `.next`, so the test builds it inside the
- * running instance instead (the HARPER_READONLY build path, Harper v5.1+).
+ * Automates the single-node rows of the plan in harper-qe-logbook
+ * releases/v5/harper-ecommerce-template.mdx: page rendering, REST reads and CRUD, and the 404 edge
+ * cases. It runs one instance, so the plan's replication rows (create/update/delete propagating to the
+ * other nodes of a replicated deploy) stay manual, as do its GraphQL rows (the template does not enable
+ * `graphql`). The template ships `prebuilt: true` without a committed `.next`, so the test builds it
+ * inside the running instance instead (the HARPER_READONLY build path, Harper v5.1+).
  */
 import { suite, test, before, after } from 'node:test';
 import { strictEqual, ok } from 'node:assert';
