@@ -29,6 +29,8 @@ export interface PhysicalIndexScanOptions {
 	 * blanket full-scan escape hatch.
 	 */
 	allowFullScan?: boolean;
+	/** A predicate applies above this scan, so it must not fetch a key the cache lacks (judged on a record no filter saw). */
+	cacheOnly?: boolean;
 }
 
 export function physicalIndexScan(scan: LogicalScan, opts: PhysicalIndexScanOptions): PhysicalOp {
@@ -56,7 +58,7 @@ async function* executeScan(
 
 	const target: Record<string, unknown> = { allowFullScan: opts.allowFullScan === true };
 	if (ctx.includeExpiredRows) target.includeExpired = true;
-	if (ctx.cacheOnlyRows) target.fillsUncachedKeys = false;
+	if (ctx.cacheOnlyRows || opts.cacheOnly) target.fillsUncachedKeys = false;
 	// Only attach conditions/operator when there is at least one — Table.search
 	// rejects an empty `and`/`or` group ("requires at least one condition"). A
 	// scan with no conditions is driven by its pushed sort/limit alone.
