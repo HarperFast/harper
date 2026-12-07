@@ -95,35 +95,36 @@ describe('poolMinusSilent', () => {
 });
 
 describe('isSuppressedSilentReDrive (harper#4923 Expected item 2)', () => {
-	it('suppresses the wedge re-drive to a confirmed-silent sole owner', () => {
-		// A single-worker node: poolMinusSilent keeps the sole owner (emptying the pool would leave nowhere to
-		// place anything), yet the two-tick confirmation still marks it silent. So the stale path cannot relocate
-		// it and, without the guard, the wedge loop re-fires on the dead owner forever (the issue's 553/1616 fires).
+	it('suppresses the re-drive to a confirmed-silent sole owner the pool had to keep', () => {
+		// One replication worker: poolMinusSilent keeps it (emptying the pool would leave nowhere to place
+		// anything), yet two ticks confirm it silent. It cannot be relocated, so the wedge re-drive is suppressed.
 		const sole = silent(1);
 		const confirmed = confirm([sole], [sole]).confirmed;
-		assert.deepStrictEqual(poolMinusSilent([sole], confirmed), [sole]); // kept, not emptied
-		assert.strictEqual(isSuppressedSilentReDrive(sole, confirmed), true);
+		const pool = poolMinusSilent([sole], confirmed);
+		assert.deepStrictEqual(pool, [sole]); // kept, not emptied
+		assert.strictEqual(isSuppressedSilentReDrive(sole, confirmed, pool), true);
+	});
+
+	it('does not suppress a multi-worker silent owner — the pool drops it and the stale path relocates it', () => {
+		const stalled = silent(1);
+		const live = reporting(2);
+		const confirmed = confirm([stalled, live], [stalled]).confirmed;
+		const pool = poolMinusSilent([stalled, live], confirmed);
+		assert.deepStrictEqual(pool, [live]); // the silent owner is dropped from the pool, not suppressed in place
+		assert.strictEqual(isSuppressedSilentReDrive(stalled, confirmed, pool), false);
 	});
 
 	it('never suppresses a responsive owner', () => {
 		const stalled = silent(1);
 		const live = reporting(2);
-		assert.strictEqual(isSuppressedSilentReDrive(live, confirm([stalled, live], [stalled]).confirmed), false);
-	});
-
-	it('is a backstop only: a multi-worker silent owner is relocated by the stale path before the wedge loop', () => {
-		const stalled = silent(1);
-		const live = reporting(2);
 		const confirmed = confirm([stalled, live], [stalled]).confirmed;
-		// poolMinusSilent drops the silent owner, so findStaleNodeUrls reassigns its entry and the wedge loop
-		// never sees it on the stalled worker — the guard matching here is a defense-in-depth, not the mover.
-		assert.deepStrictEqual(poolMinusSilent([stalled, live], confirmed), [live]);
-		assert.strictEqual(isSuppressedSilentReDrive(stalled, confirmed), true);
+		assert.strictEqual(isSuppressedSilentReDrive(live, confirmed, poolMinusSilent([stalled, live], confirmed)), false);
 	});
 
 	it('suppresses nothing while no owner is confirmed silent', () => {
 		const live = reporting(2);
-		assert.strictEqual(isSuppressedSilentReDrive(live, confirm([live], []).confirmed), false);
+		const confirmed = confirm([live], []).confirmed;
+		assert.strictEqual(isSuppressedSilentReDrive(live, confirmed, poolMinusSilent([live], confirmed)), false);
 	});
 });
 
