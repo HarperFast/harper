@@ -11520,12 +11520,16 @@ export function makeTable(options): TableResourceClass {
 					if (count && !startTime) startTime = 0;
 					let entry: Entry | undefined;
 					let localTime: number | undefined;
-					// a live-only subscription reads neither the current record nor its history
 					if (!(request.omitCurrent && startTime === undefined)) {
 						// Not this.#entry: it was read before the listener registered, so a commit broadcast since then
-						// reached no listener and is delivered only through an entry read after registering. LMDB
-						// answers from the snapshot of that earlier read until its read transaction is reset.
-						if (!isRocksDB) primaryStore.resetReadTxn?.();
+						// reached no listener and is delivered only through an entry read after registering.
+						if (!isRocksDB) {
+							// a read of a closing LMDB store arms a reset timer that throws outside this subscription
+							const status = (primaryStore.rootStore ?? primaryStore).status;
+							if (status === 'closing' || status === 'closed') throw new DatabaseClosingError(databaseName);
+							// LMDB answers from the snapshot of that earlier read until its read transaction is reset
+							primaryStore.resetReadTxn?.();
+						}
 						entry = primaryStore.getEntry(thisId);
 						localTime = entry?.localTime;
 						if (localTime === PENDING_LOCAL_TIME) {
@@ -11536,6 +11540,8 @@ export function makeTable(options): TableResourceClass {
 							logger.trace?.('re-retrieved record', localTime, entry?.localTime);
 							localTime = entry?.localTime;
 						}
+						// as loadLocalRecord freezes the entry this replaces: the value is shared with the record cache
+						freezeRecord(entry?.value);
 					}
 					let nodeId = entry?.nodeId;
 					// the head locates history; with no startTime (and no count) none is read below

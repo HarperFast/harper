@@ -988,7 +988,7 @@ describe('bounded history readers', function () {
 		}
 	});
 
-	// the first two reads are the wrapper's load and the subscription's own entry read; the rebuilds follow
+	// raiseAt counts point reads: the wrapper's load, the subscription's own read, then the rebuilds
 	for (const [patches, raiseAt] of [
 		[300, 150],
 		[2, 3],

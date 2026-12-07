@@ -35,7 +35,9 @@ export class GatedFeed extends tables.ResumeFeed {
 			// contexts of their own, so the write commits instead of joining this request's transaction
 			if (value === 'delete') await ResumeFeed.delete(id, {});
 			else await ResumeFeed.put(id, { id, value }, {});
+			const deadline = Date.now() + 10_000;
 			while (!broadcastWrites.slice(seen).some((event) => event.id === id)) {
+				if (Date.now() > deadline) throw new Error(`The write to ${id} during authorization was never broadcast`);
 				await new Promise((resolve) => setTimeout(resolve, 10));
 			}
 		}

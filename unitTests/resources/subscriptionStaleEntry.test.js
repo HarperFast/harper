@@ -77,6 +77,7 @@ describe('Single-record subscription entry read', () => {
 			await waitFor(() => events.length > 0);
 			await broadcast('fresh-update-marker', 'put', (context) => StaleTable.put('fresh-update-marker', {}, context));
 			assert.deepEqual(summary(events), [['put', 'v2']]);
+			assert.ok(Object.isFrozen(events[0].value), 'the value is shared with the record cache');
 		} finally {
 			subscription.end();
 		}
@@ -180,6 +181,23 @@ describe('Single-record subscription entry read', () => {
 		}
 	});
 
+	it('leaves the snapshot of the transaction that subscribes in place', async () => {
+		await StaleTable.put('snapshot-read', { name: 'v1' });
+		await StaleTable.put('snapshot-subscribed', { name: 'v1' });
+		let subscription;
+		try {
+			const context = {};
+			await transaction(context, async () => {
+				assert.strictEqual((await StaleTable.get('snapshot-read', context)).name, 'v1');
+				await broadcast('snapshot-read', 'put', (other) => StaleTable.put('snapshot-read', { name: 'v2' }, other));
+				subscription = await StaleTable.subscribe({ id: 'snapshot-subscribed', listener: () => {} }, context);
+				assert.strictEqual((await StaleTable.get('snapshot-read', context)).name, 'v1');
+			});
+		} finally {
+			subscription?.end();
+		}
+	});
+
 	it('reads no entry for a live-only subscription', async () => {
 		// broadcast first, so no live delivery of this write reads the entry while reads are counted
 		await broadcast('live-only', 'put', (context) => StaleTable.put('live-only', { name: 'v1' }, context));
@@ -193,13 +211,13 @@ describe('Single-record subscription entry read', () => {
 		const subscriptions = [];
 		try {
 			subscriptions.push(await StaleTable.subscribe({ id: 'live-only', listener: () => {} }));
-			const readsWithCurrent = reads;
+			assert.strictEqual(reads, 2, "the wrapper's load and the subscription's own read");
 			reads = 0;
 			const events = [];
 			subscriptions.push(
 				await StaleTable.subscribe({ id: 'live-only', omitCurrent: true, listener: (event) => events.push(event) })
 			);
-			assert.strictEqual(reads, readsWithCurrent - 1);
+			assert.strictEqual(reads, 1, "the wrapper's load");
 			store.getEntry = getEntry;
 			await StaleTable.put('live-only', { name: 'v2' });
 			await waitFor(() => events.length > 0);
