@@ -295,6 +295,20 @@ describe('Source fills from search', function () {
 			rowFilter: () => true,
 		};
 		assert.deepEqual(await search(query), [{ id: 'rf1', parent: undefined }]);
+		await Node.put('rf3', { id: 'rf3', name: 'filtered grandchild', parentId: 'rf2' });
+		await Node.put('rf2', { id: 'rf2', name: 'cached parent', parentId: 'rf0' });
+		for (const parent of [
+			{ name: 'parent', select: ['id', { name: 'parent', select: ['id'] }] },
+			{ name: 'parent', limit: 1, select: ['id', { name: 'parent', select: ['id'] }] },
+		]) {
+			const twoHops = {
+				conditions: [{ attribute: 'id', value: 'rf3' }],
+				select: ['id', parent],
+				rowFilter: () => true,
+			};
+			const [record] = await search(twoHops);
+			assert.equal(record.id, 'rf3');
+		}
 		assert.deepEqual(calls, []);
 	});
 
