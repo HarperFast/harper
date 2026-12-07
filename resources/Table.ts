@@ -11518,18 +11518,24 @@ export function makeTable(options): TableResourceClass {
 					}
 				} else {
 					if (count && !startTime) startTime = 0;
-					let entry = this.#entry;
-					let localTime = entry?.localTime;
-					if (!entry) {
+					let entry: Entry | undefined;
+					let localTime: number | undefined;
+					// a live-only subscription reads neither the current record nor its history
+					if (!(request.omitCurrent && startTime === undefined)) {
+						// Not this.#entry: it was read before the listener registered, so a commit broadcast since then
+						// reached no listener and is delivered only through an entry read after registering. LMDB
+						// answers from the snapshot of that earlier read until its read transaction is reset.
+						if (!isRocksDB) primaryStore.resetReadTxn?.();
 						entry = primaryStore.getEntry(thisId);
 						localTime = entry?.localTime;
-					} else if (localTime === PENDING_LOCAL_TIME) {
-						// we can't use the pending commit because it doesn't have the local audit time yet,
-						// so try to retrieve the previous/committed record
-						primaryStore.cache?.delete(thisId);
-						entry = primaryStore.getEntry(thisId);
-						logger.trace?.('re-retrieved record', localTime, this.#entry?.localTime);
-						localTime = entry?.localTime;
+						if (localTime === PENDING_LOCAL_TIME) {
+							// we can't use the pending commit because it doesn't have the local audit time yet,
+							// so try to retrieve the previous/committed record
+							primaryStore.cache?.delete(thisId);
+							entry = primaryStore.getEntry(thisId);
+							logger.trace?.('re-retrieved record', localTime, entry?.localTime);
+							localTime = entry?.localTime;
+						}
 					}
 					let nodeId = entry?.nodeId;
 					// the head locates history; with no startTime (and no count) none is read below
