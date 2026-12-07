@@ -1452,6 +1452,21 @@ export function copyFailureText(error: unknown): string {
 }
 
 /**
+ * The close-vs-skip decision for a per-record value-decode failure inside `onWSMessage`'s inner
+ * catch (around `decodeBlobsWithWrites`): a resolved `tableDecoder` means the offending bytes are a
+ * real record whose structures forked from the sender's (#1163/#1453), so the caller latches the
+ * error to re-throw onto `closeOnInboundMessageError`'s close-and-reconnect path instead of skipping
+ * past it — see the inline comment at the call site for the full reasoning. An unresolved decoder
+ * (unknown tableId) is transient schema propagation, not a fork, and still skips.
+ *
+ * Exported for unit tests (`closeOnInboundMessageError.test.mjs`); the production caller is the
+ * inner value-decode catch in `onWSMessage`.
+ */
+export function shouldCloseOnRecordDecodeFailure(tableDecoder: unknown): boolean {
+	return !!tableDecoder;
+}
+
+/**
  * Decide whether the empty-subscription delayed close inside `replicateOverWS`'s `scheduleClose` should
  * be classified as INTENTIONAL/finished (mark `isFinished`/`intentionallyUnsubscribed`, emit `'finished'`,
  * remove the connection from the worker map, never reconnect) vs a transient close that falls through to
@@ -12239,15 +12254,26 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						},
 						auditStore?.rootStore,
 						(blob) => {
+							const repairTarget = repairTargets?.[repairIndex++];
 							let localBlob;
 							try {
-								localBlob = receiveBlobs(blob, id);
+								localBlob = receiveBlobs(
+									blob,
+									id,
+									copyFrameIndex,
+									repairTarget,
+									tableDecoder.name,
+									localSourceNodeId
+								);
 							} catch (blobSetupFault) {
 								// A sync throw here is a local blob-store fault, not an undecodable value; tag it so
 								// the catch below holds instead of skip-and-advancing (harper-pro#715).
 								throw new BlobSetupError(blobSetupFault);
 							}
-							(receivedBlobs ??= []).push(localBlob);
+							// An in-place-repaired blob is a file a committed record already references (possibly a
+							// coalesced reuse from an earlier record in this message) — never let the decode-failure
+							// cleanup below unlink it.
+							if (!inPlaceRepairedBlobs.has(localBlob)) (receivedBlobs ??= []).push(localBlob);
 							return localBlob;
 						}
 					);
