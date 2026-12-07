@@ -10,10 +10,9 @@
  *
  * Root-cause subtlety (Codex review): the wire subscription is a 1:1 map of connection.nodeSubscriptions,
  * so at close time that array is itself empty in BOTH the genuine-unsubscribe and the spurious-empty
- * cases — keying on it is a no-op. The only two code paths that drive subscribe([]) are
- * assignReplicationSource on DATABASE REMOVAL (the database is gone — genuinely terminal) and
- * subscribeToNode's nodes.filter(shouldReplicateFromNode) collapsing to [] while the database is still
- * present (spurious, e.g. the #470 self-gate misread for a still-desired peer). So the real discriminator
+ * cases — keying on it is a no-op. subscribe([]) comes from subscribeToNode's nodes.filter(shouldReplicateFromNode)
+ * collapsing to [], either after the local database is gone (genuinely terminal) or while it is still present
+ * (spurious, e.g. the #470 self-gate misread for a still-desired peer). So the real discriminator
  * is database presence: finish only when the local database for this connection is gone.
  */
 

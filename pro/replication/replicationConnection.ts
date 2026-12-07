@@ -1479,11 +1479,10 @@ export function shouldCloseOnRecordDecodeFailure(tableDecoder: unknown): boolean
  * `.map()`-ing it), so at this point that array is itself empty — keying the decision on
  * `connection.nodeSubscriptions` would be a no-op: it is empty in BOTH the genuine-unsubscribe and the
  * spurious-empty cases (a later repopulating `subscribe()` would have cleared `delayedClose` before this
- * timer fired). The two — and only two — code paths that drive an empty `subscribe([])` are:
- *   - replicator.assignReplicationSource on DATABASE REMOVAL (`subscribe([], false)` then delete from the
- *     connection map) — the local database is gone. Genuinely terminal → finish.
- *   - subscribeToNode's `nodes.filter(shouldReplicateFromNode)` collapsing to `[]` while the database is
- *     still present — e.g. the harper-pro#470 self-record gate misread emptied the filter for a
+ * timer fired). An empty `subscribe([])` comes from subscribeToNode's `nodes.filter(shouldReplicateFromNode)`
+ * collapsing to `[]` (a drop itself unsubscribes, `retireDroppedDatabase`). Two cases follow:
+ *   - the local database is gone, e.g. on a thread the drop has not reached (#5262). Genuinely terminal → finish.
+ *   - the database is still present — e.g. the harper-pro#470 self-record gate misread emptied the filter for a
  *     STILL-desired peer. Finishing THAT close strands the still-wanted peer at `connected:false` with no
  *     reconnect (the observed permanent wedge on a 4-node preprod cluster). Must stay retryable.
  *
@@ -5527,7 +5526,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 		const { code, reason, count, since } = rejection;
 		const message = `Replication to ${this.peerLabel()} (${redactUrlCredentials(this.url)}, db: "${this.databaseName}") rejected ${count} time${count === 1 ? '' : 's'} since ${new Date(since).toISOString()}: code ${code}${reason ? ` "${reason}"` : ''}; next attempt in ${Math.round(waitMs / 1000)}s`;
 		// A retrieval connection is never unsubscribed, so an entry it raised could never resolve, and it would share
-		// the subscription link's key; it keeps the slow schedule and only logs.
+		// the subscription link's key.
 		if (this.nodeSubscriptions === undefined) {
 			logger.warn?.(message);
 			return;
