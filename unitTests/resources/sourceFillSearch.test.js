@@ -348,6 +348,40 @@ describe('Source fills from search', function () {
 		assert.deepEqual(calls, []);
 	});
 
+	it('a local-only read (X-Replicate-From: none) leaves its key and its forward targets uncached', async () => {
+		await Node.put('lo1', { id: 'lo1', name: 'local only', parentId: 'lo0' });
+		const select = ['id', { name: 'parent', select: ['id'] }];
+		assert.deepEqual(
+			await search({ conditions: [{ attribute: 'id', value: 'lo-cold' }] }, { replicateFrom: false }),
+			[]
+		);
+		assert.deepEqual(
+			await search({ conditions: [{ attribute: 'id', value: 'lo1' }], select }, { replicateFrom: false }),
+			[{ id: 'lo1', parent: undefined }]
+		);
+		assert.deepEqual(calls, []);
+	});
+
+	it('a list query fetches forward targets only for the rows it returns', async () => {
+		for (const [id, parentId] of [
+			['pg1', 'pgp1'],
+			['pg2', 'pgp2'],
+			['pg3', 'pgp3'],
+		])
+			await Node.put(id, { id, name: 'paged list', parentId });
+		const select = ['id', { name: 'parent', select: ['id'] }];
+		const conditions = [{ attribute: 'name', value: 'paged list' }];
+		assert.deepEqual(await search({ conditions, select, offset: 1, limit: 1 }), [
+			{ id: 'pg2', parent: { id: 'pgp2' } },
+		]);
+		assert.deepEqual(calls, ['pgp2'], 'the row skipped by offset and the rows past the limit fetched nothing');
+		calls = [];
+		const page = await Node.search({ conditions, select, limit: 1, count: 'exact' });
+		assert.deepEqual(Array.from(page), [{ id: 'pg1', parent: { id: 'pgp1' } }]);
+		assert.equal(page.recordCount, 3);
+		assert.deepEqual(calls, ['pgp1'], 'rows read only to count them fetched nothing');
+	});
+
 	it('a forward relationship to a key the source lacks is empty', async () => {
 		await Node.put('c2', { id: 'c2', name: 'orphan', parentId: 'nowhere' });
 		const query = {
