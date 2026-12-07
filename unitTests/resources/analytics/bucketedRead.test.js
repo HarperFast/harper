@@ -210,7 +210,6 @@ describe('get_analytics bucket_ms over stored rows', function () {
 			'the scan returns rows out of time order'
 		);
 
-		// no window holds every bucket to the end; a window leads the scan in time order and they stream
 		for (const opts of [{}, { startTime: BASE, endTime: BASE + 2 * HOUR }]) {
 			const rows = await collect(
 				await get(SIZE, { ...opts, bucketMs: HOUR, getAttributes: ['size'], additionalConditions: conditions })

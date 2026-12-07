@@ -660,9 +660,37 @@ describe('bucketResults', () => {
 		const folded = await collect(bucketResults(rows, HOUR, true));
 
 		assert.deepEqual(folded, [
-			{ id: [HOUR, 1], metric: 'm', cumulative: true, value: '9007199254740993', bucketRows: 2 },
-			{ id: [2 * HOUR, 1], metric: 'm', value: 3, bucketRows: 2 },
+			{ id: [HOUR, 1], metric: 'm', cumulative: true, value: '9007199254740993', bucketRows: 1 },
+			{ id: [2 * HOUR, 1], metric: 'm', value: 3, bucketRows: 1 },
 		]);
+	});
+
+	it('gives a bucket of single-sample periods a ratio and keeps a peer bucket ratio on refolding', async () => {
+		const stored = [
+			{ id: [HOUR, 1], metric: 'success', count: 1, total: 1 },
+			{ id: [HOUR + 1, 1], metric: 'success', count: 3, total: 0 },
+		];
+		const [single] = await collect(bucketResults(stored, HOUR, true));
+		assert.equal(single.ratio, 1 / 4);
+
+		const peerRow = { id: HOUR, metric: 'm', node: 'peer', count: 50, total: 10, ratio: 1, bucketRows: 2 };
+		const [refolded] = await collect(bucketResults([peerRow], HOUR, false));
+		assert.equal(refolded.ratio, 1);
+		assert.equal(refolded.bucketRows, 2);
+	});
+
+	it('keeps a peak through non-finite values and groups bigint series values', async () => {
+		const rows = [
+			{ id: [HOUR, 1], metric: 'm', series: 10n, maxDepth: 4 },
+			{ id: [HOUR + 1, 1], metric: 'm', series: 10n, maxDepth: null },
+			{ id: [HOUR + 2, 1], metric: 'm', series: 10n, maxDepth: NaN },
+		];
+
+		const folded = await collect(bucketResults(rows, HOUR, true));
+
+		assert.equal(folded.length, 1);
+		assert.equal(folded[0].maxDepth, 4);
+		assert.equal(folded[0].bucketRows, 3);
 	});
 
 	it('skips a malformed element instead of failing the stream', async () => {
