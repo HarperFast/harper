@@ -299,6 +299,13 @@ describe('SQL parser', function () {
 			assert.strictEqual(tokenize('xARRAY[/* c */]')[1].type, 'BRALITERAL');
 		});
 
+		it('are kept in a backticked name from a bracket to the closing backtick', function () {
+			for (const sql of ['SELECT `x[\\]/*c*/` FROM t', 'SELECT `a[b]/*c*/d` FROM t']) {
+				assert.strictEqual(uncomment(sql), sql);
+				assert.strictEqual(first(sql).columns[0].columnid, sql.slice(8, -8));
+			}
+		});
+
 		it('are removed after a backticked name that holds an unmatched bracket', function () {
 			assert.strictEqual(
 				uncomment('SELECT `a[b` AS [c], ARRAY[/* c */ 1], 2 AS `ARRAY[/* d */]` FROM t'),

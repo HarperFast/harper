@@ -58,20 +58,26 @@ function* statementNodes(statement: any): Generator<any> {
 	}
 }
 
-const DATA_NODES = [yy.NumValue, yy.StringValue, yy.LogicValue, yy.NullValue, yy.JavaScript];
-
 /**
  * Whether a value node's `value` is the data it stands for, which INSERT and SET store and the WHERE index
  * prefetch searches for as it is. A node of any other class, or a JSON literal holding one, has syntax nodes there.
  */
 export function isLiteralData(node: any): boolean {
-	if (!(node instanceof yy.Json)) return DATA_NODES.some((dataNode) => node instanceof dataNode);
+	if (!(node instanceof yy.Json)) {
+		return (
+			node instanceof yy.NumValue ||
+			node instanceof yy.StringValue ||
+			node instanceof yy.LogicValue ||
+			node instanceof yy.NullValue ||
+			node instanceof yy.JavaScript
+		);
+	}
 	const pending = [node.value];
 	while (pending.length > 0) {
 		const value = pending.pop();
 		if (value === null || typeof value !== 'object') continue;
 		if (!isJsonData(value)) return false;
-		for (const child of Object.values(value)) pending.push(child);
+		for (const key in value) pending.push(value[key]);
 	}
 	return true;
 }

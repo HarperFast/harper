@@ -67,9 +67,8 @@ interface SelectAST {
 	toString(): string;
 }
 
-// An ARRAY's `value`, or that of a JSON literal holding an expression, is syntax nodes, not a value to search for.
-function holdsSyntaxNodes(operand: any): boolean {
-	if (Array.isArray(operand)) return operand.some(holdsSyntaxNodes);
+function isNotLiteralData(operand: any): boolean {
+	if (Array.isArray(operand)) return operand.some(isNotLiteralData);
 	return operand !== null && typeof operand === 'object' && 'value' in operand && !isLiteralData(operand);
 }
 
@@ -315,7 +314,7 @@ class SQLSearch {
 				continue;
 			}
 			if (node && node.left && node.right && (node.left.columnid || node.right.value) && node.op) {
-				if (holdsSyntaxNodes(node.left) || holdsSyntaxNodes(node.right)) continue;
+				if (isNotLiteralData(node.left) || isNotLiteralData(node.right)) continue;
 				let values = new Set();
 				let column = node.left.columnid ? node.left : node.right;
 				let foundColumn = this._findColumn(column);

@@ -345,28 +345,26 @@ function closesQuote(chars: string[], at: number): boolean {
 const UNCOMMENT_PAD = 2;
 const ARRAY_WORD = 'ARRAY';
 
-// The index of the character a removed comment leaves before `at`.
-function keptBefore(chars: string[], at: number): number {
+function keptIndexBefore(chars: string[], at: number): number {
 	let i = at - 1;
 	while (i >= UNCOMMENT_PAD && chars[i] === '') i--;
 	return i;
 }
 
-// Whether the lexer reads the `[` at `at` as the end of an ARRAYLBRA token.
 function opensArray(chars: string[], at: number): boolean {
 	let i = at;
 	for (let matched = ARRAY_WORD.length - 1; matched >= 0; matched--) {
-		i = keptBefore(chars, i);
+		i = keptIndexBefore(chars, i);
 		if (i < UNCOMMENT_PAD || chars[i].toUpperCase() !== ARRAY_WORD[matched]) return false;
 	}
-	i = keptBefore(chars, i);
+	i = keptIndexBefore(chars, i);
 	return i < UNCOMMENT_PAD || !WORD_START.test(chars[i]);
 }
 
 /**
  * Removes `--` line comments and `/* *\/` block comments outside quoted text, as AlaSQL did before parsing.
  * Single and double quotes and `[...]` (not `@[` or `ARRAY[`) quote, ending where the lexer ends them; backticks
- * do not, except that `ARRAY[` between backticks is still a bracketed name.
+ * do not, except that a `[` between backticks quotes up to the closing backtick.
  */
 export function uncomment(sql: string): string {
 	const chars = ('__' + sql + '__').split('');
@@ -379,10 +377,10 @@ export function uncomment(sql: string): string {
 	for (let i = 0, l = chars.length; i < l; i++) {
 		if (quote) {
 			if (chars[i] === quoteSign) {
-				if (quoteSign === ']' || closesQuote(chars, i)) quote = false;
+				if (quoteSign === ']') quote = false;
+				else if (quoteSign === '`') quote = backticked = false;
+				else if (closesQuote(chars, i)) quote = false;
 				else escapedQuote = i;
-			} else if (quoteSign === ']' && backticked && chars[i] === '`') {
-				quote = backticked = false;
 			}
 			// A string with no closing quote ends at its last escaped one, as quotedPart() ends it.
 			if (quote && i === l - 1 && escapedQuote >= 0) {
@@ -406,9 +404,9 @@ export function uncomment(sql: string): string {
 			escapedQuote = -1;
 		} else if (chars[i] === '`') {
 			backticked = !backticked;
-		} else if (chars[i] === '[' && chars[keptBefore(chars, i)] !== '@' && (backticked || !opensArray(chars, i))) {
+		} else if (chars[i] === '[' && chars[keptIndexBefore(chars, i)] !== '@' && (backticked || !opensArray(chars, i))) {
 			quote = true;
-			quoteSign = ']';
+			quoteSign = backticked ? '`' : ']';
 			escapedQuote = -1;
 		} else if (chars[i] === '-' && chars[i + 1] === '-') {
 			chars[i] = '';
