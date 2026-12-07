@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796634621465,
+  "lastUpdate": 1796634627203,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -40588,6 +40588,53 @@ window.BENCHMARK_DATA = {
           {
             "name": "concurrent-rw read p99",
             "value": 660.6,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Kris Zyp",
+            "username": "kriszyp",
+            "email": "kriszyp@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "74c60074a8b10b37fffa5e9f0330b62f2bd2ff40",
+          "message": "Move the event-loop budget note to utility/DESIGN.md, bringing resources/DESIGN.md back under budget (fix red lint on main) (#5300)\n\n#4646 added its 3,769-byte event-loop budget note to resources/DESIGN.md.\nIts PR lint passed against a base where that file was 31,655 bytes, but\nother merges grew it to 40,972 before the squash merge, which landed it\nat 44,741 bytes against the 40,960-byte budget. Push runs hold only the\nfiles a push touches, so main went green again on the next push. #5249\ntouched the file and Lint Source Code went red again.\n\nThe note describes utility/eventLoopBudget.ts, so it moves verbatim to\nutility/DESIGN.md under its own heading, indexed from the root, and the\nmodule's invariants comment points there. resources/DESIGN.md is back\nto 40,949 bytes; the root index stays under its ceiling.\n\nDispatch-Task: main-red-kriszyp_harper_56a629742_5684deb1\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-07T04:54:24Z",
+          "url": "https://github.com/HarperFast/harper/commit/74c60074a8b10b37fffa5e9f0330b62f2bd2ff40"
+        },
+        "date": 1796634625508,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "ttl-churn peak size",
+            "value": 26191.46,
+            "unit": "MB"
+          },
+          {
+            "name": "ttl-churn final size",
+            "value": 26191.46,
+            "unit": "MB"
+          },
+          {
+            "name": "concurrent-rw read p50",
+            "value": 201.4,
+            "unit": "ms"
+          },
+          {
+            "name": "concurrent-rw read p95",
+            "value": 2841,
+            "unit": "ms"
+          },
+          {
+            "name": "concurrent-rw read p99",
+            "value": 3758.3,
             "unit": "ms"
           }
         ]
