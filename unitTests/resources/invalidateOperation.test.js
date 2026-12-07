@@ -12,7 +12,7 @@ const { invalidateRecords } = require('#src/resources/invalidateOperation');
 const { OPERATION_FUNCTION_MAP } = require('#src/server/serverHelpers/serverUtilities');
 const { verifyPerms } = require('#src/utility/operation_authorization');
 const { setSchemaDataToGlobal } = require('#src/utility/globalSchema');
-const { setMainIsWorker } = require('#js/server/threads/manageThreads');
+const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { __setReadOnlyModeForTest } = require('#src/resources/readOnlyMode');
 const env = require('#src/utility/environment/environmentManager');
 const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
@@ -185,6 +185,11 @@ describe('invalidate operation', function () {
 	it('reports a repeated composite id once', async function () {
 		const result = await invalidateRecords(request({ ids: [['x', 1], ['x', 1], 'x', ['x', '1']] }));
 		assert.deepStrictEqual(result.skipped_hashes, [['x', 1], 'x', ['x', '1']]);
+	});
+
+	it('reports ids that name one stored key once, and ids that name two stored keys apart', async function () {
+		const result = await invalidateRecords(request({ ids: ['x', ['x'], [0, 'p'], [-0, 'p']] }));
+		assert.deepStrictEqual(result.skipped_hashes, ['x', [0, 'p'], [-0, 'p']]);
 	});
 
 	it('reports a repeated id once', async function () {
@@ -427,9 +432,9 @@ describe('invalidate operation', function () {
 			return replaceStatic(
 				'invalidate',
 				(invalidate) =>
-					async function (id, context) {
-						await beforeInvalidating(id, context);
-						return invalidate.call(this, id, context);
+					async function (target, context) {
+						await beforeInvalidating(target.id, context);
+						return invalidate.call(this, target, context);
 					}
 			);
 		}
@@ -475,16 +480,17 @@ describe('invalidate operation', function () {
 			}
 		});
 
-		it('stops starting batches when it runs out of time, and reports the records it did not reach', async function () {
+		it('stops invalidating when it runs out of time, inside a batch too, and reports the records it did not reach', async function () {
 			const configured = env.get(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT);
 			env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, 100);
-			// the first batch outlasts the time left
+			// the first invalidation outlasts the time left
 			const restore = replaceInvalidate((id) => id === ids[0] && new Promise((resolve) => setTimeout(resolve, 150)));
 			try {
 				const result = await invalidateRecords(request({ ids }));
-				assert.deepStrictEqual(result.invalidated_hashes, ids.slice(0, 1000));
-				assert.deepStrictEqual(result.failed_hashes, [ids[1000]]);
-				assert.ok(!isInvalidated(ids[1000]));
+				assert.deepStrictEqual(result.invalidated_hashes, [ids[0]]);
+				assert.deepStrictEqual(result.failed_hashes, ids.slice(1));
+				assert.ok(isInvalidated(ids[0]));
+				assert.ok(!isInvalidated(ids[1]));
 			} finally {
 				restore();
 				env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, configured);
@@ -635,6 +641,73 @@ describe('invalidate operation', function () {
 			assert.deepStrictEqual(sourceCalls, []);
 		});
 
+		it('answers at the deadline while its search is still opening, rather than once it opens', async function () {
+			const restore = replaceStatic(
+				'search',
+				(search) =>
+					async function (...args) {
+						await new Promise((resolve) => setTimeout(resolve, 1000));
+						return search.apply(this, args);
+					}
+			);
+			const configured = env.get(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT);
+			env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, 50);
+			const started = Date.now();
+			try {
+				await assert.rejects(invalidateRecords(request({ conditions: toys('toys-g') })), (error) => {
+					assert.strictEqual(error.statusCode, 503);
+					return true;
+				});
+				assert.ok(Date.now() - started < 500, `answered after ${Date.now() - started}ms`);
+			} finally {
+				restore();
+				env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, configured);
+			}
+		});
+
+		it('refuses a selection whose last step lands after its time is up', async function () {
+			const configured = env.get(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT);
+			env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, 50);
+			// the step settles before the deadline's timer can run, as one that holds the thread past it would
+			const restore = replaceStatic('search', () => () => ({
+				[Symbol.asyncIterator]: () => ({
+					next() {
+						const until = Date.now() + 80;
+						while (Date.now() < until);
+						return Promise.resolve({ done: true, value: undefined });
+					},
+				}),
+			}));
+			try {
+				await assert.rejects(invalidateRecords(request({ conditions: toys('toys-g') })), (error) => {
+					assert.strictEqual(error.statusCode, 503);
+					return true;
+				});
+			} finally {
+				restore();
+				env.setProperty(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_TIMEOUT, configured);
+			}
+		});
+
+		it('lets other work run while it reads a long selection', async function () {
+			let otherWorkRan = false;
+			let ranDuringSelection;
+			const restore = replaceStatic('search', () => () => ({
+				*[Symbol.iterator]() {
+					for (let index = 0; index < 5000; index++) yield { id: -1 - index };
+					ranDuringSelection = otherWorkRan;
+				},
+			}));
+			try {
+				setImmediate(() => (otherWorkRan = true));
+				const result = await invalidateRecords(request({ conditions: toys('toys-g') }));
+				assert.deepStrictEqual(result.invalidated_hashes, []);
+				assert.strictEqual(ranDuringSelection, true);
+			} finally {
+				restore();
+			}
+		});
+
 		it('refuses a condition on an attribute the table does not store', async function () {
 			for (const attribute of ['label', 'nonexistent']) {
 				await assert.rejects(
@@ -662,6 +735,8 @@ describe('invalidate operation', function () {
 				'a limit': { conditions: [condition], limit: 5 },
 				'a sort': { conditions: [condition], sort: { attribute: 'id' } },
 				'an operator with ids': { ids: [1], operator: 'and' },
+				'an or of one condition': { operator: 'OR', conditions: [condition] },
+				'a nested or of one condition': { conditions: [{ operator: 'or', conditions: [condition] }] },
 			};
 			for (const [description, fields] of Object.entries(refused)) {
 				await assert.rejects(invalidateRecords(request(fields)), (error) => {

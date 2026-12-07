@@ -125,7 +125,7 @@ export const OPERATION_DESCRIPTIONS: Record<string, string> = {
 		'Deletes records by primary-key value(s). Returns the count of deleted records and any hashes that did not match. Destructive — confirm before invoking.',
 	// invalidate: resources/invalidateOperation.ts — Invalidate or refresh cached records of a caching table.
 	invalidate:
-		'Invalidates cached records of a caching table by primary key, so the next read reloads them from the source. With refresh: true, reloads them from the source now while the cached copies keep serving reads.',
+		'Invalidates cached records of a caching table, selected by primary key (ids) or by conditions on its stored attributes, so the next read reloads them from the source. With refresh: true, reloads them from the source now while the cached copies keep serving reads.',
 	// sql: server/serverHelpers/serverUtilities.ts (evaluateSQL) — Arbitrary SQL.
 	sql: 'Executes arbitrary SQL — SELECT, INSERT, UPDATE, or DELETE. For SELECT-only queries prefer search (clearer intent, safer audit trail).',
 

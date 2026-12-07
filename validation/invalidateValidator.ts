@@ -11,9 +11,20 @@ const conditionLeaf = Joi.object({
 	value: conditionValue,
 }).unknown(false);
 
+// the search refuses an `or` of one condition with a plain error, which would answer as a server fault
+function conditionList(items: Joi.Schema) {
+	return Joi.array()
+		.min(1)
+		.items(items)
+		.when('operator', {
+			is: 'or',
+			then: Joi.array().min(2).messages({ 'array.min': "{#label} needs at least two conditions to join with 'or'" }),
+		});
+}
+
 const conditionGroup = Joi.object({
 	operator: conditionOperator,
-	conditions: Joi.array().min(1).items(Joi.link('#invalidateCondition')).required(),
+	conditions: conditionList(Joi.link('#invalidateCondition')).required(),
 })
 	.unknown(false)
 	.messages({ 'object.unknown': '{#label} is not allowed: a group of conditions can not name a related table' });
@@ -31,7 +42,7 @@ const invalidateSchema = Joi.object({
 	database: hdbDatabase,
 	table: hdbTable,
 	ids: Joi.array().items(recordIdValue),
-	conditions: Joi.array().min(1).items(condition),
+	conditions: conditionList(condition),
 	// no default here, which would make `operator` present beside `ids`; the search defaults it
 	operator: Joi.string().valid('and', 'or').lowercase(),
 	refresh: Joi.boolean(),

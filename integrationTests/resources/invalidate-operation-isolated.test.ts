@@ -2,6 +2,7 @@ import { suite, test, before, after } from 'node:test';
 import assert from 'node:assert';
 import { join, resolve } from 'node:path';
 import { cp, mkdtemp, rm } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { startHarper, teardownHarper, type ContextWithHarper } from '@harperfast/integration-testing';
 import { waitFor } from '../../unitTests/waitFor.js';
@@ -15,10 +16,10 @@ suite('invalidate operation on an isolated application', { skip: UNSUPPORTED_HER
 	let headers: Record<string, string>;
 	let dataRootDir: string | undefined;
 
-	async function operation(body: object) {
+	async function operation(body: object, as = headers) {
 		const response = await fetch(ctx.harper.operationsAPIURL, {
 			method: 'POST',
-			headers,
+			headers: as,
 			body: JSON.stringify(body),
 			signal: AbortSignal.timeout(30_000),
 		});
@@ -95,5 +96,68 @@ suite('invalidate operation on an isolated application', { skip: UNSUPPORTED_HER
 		assert.strictEqual(response.status, 200, JSON.stringify(response.body));
 		assert.deepStrictEqual(response.body.refreshed_hashes, ['preloaded']);
 		assert.ok((await storedLoads('preloaded')) > loads, 'the record was reloaded from the source');
+	});
+
+	// the worker that runs it checks the role again, against the catalog it loaded
+	test('a role scoped to the table invalidates on the isolated application, by conditions and by ids', async () => {
+		await waitFor(() => storedLoads('preloaded'), { timeout: 30_000 });
+		const role = `invalidate_isolated_${randomUUID().slice(0, 8)}`;
+		const attribute = (attribute_name: string) => ({ attribute_name, read: true, insert: false, update: true });
+		const added = await operation({
+			operation: 'add_role',
+			role,
+			permission: {
+				super_user: false,
+				data: {
+					tables: {
+						Product: {
+							read: true,
+							insert: false,
+							update: true,
+							delete: false,
+							attribute_permissions: ['id', 'category', 'price', 'loads'].map(attribute),
+						},
+					},
+				},
+			},
+		});
+		assert.strictEqual(added.status, 200, JSON.stringify(added.body));
+		const username = `${role}_user`;
+		const password = randomUUID();
+		const user = await operation({ operation: 'add_user', role, username, password, active: true });
+		assert.strictEqual(user.status, 200, JSON.stringify(user.body));
+		const scoped = {
+			'Authorization': `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`,
+			'Content-Type': 'application/json',
+		};
+		try {
+			const byConditions = await operation(
+				{
+					operation: 'invalidate',
+					database: 'data',
+					table: 'Product',
+					conditions: [{ attribute: 'category', comparator: 'equals', value: 'preloaded' }],
+				},
+				scoped
+			);
+			assert.strictEqual(byConditions.status, 200, JSON.stringify(byConditions.body));
+			assert.deepStrictEqual(byConditions.body.invalidated_hashes, ['preloaded']);
+			// reading it reloads it, and the reload commits after the read answers
+			await waitFor(() => storedLoads('preloaded'), { timeout: 30_000 });
+			await waitFor(
+				async () => {
+					const byIds = await operation(
+						{ operation: 'invalidate', database: 'data', table: 'Product', ids: ['preloaded'] },
+						scoped
+					);
+					assert.strictEqual(byIds.status, 200, JSON.stringify(byIds.body));
+					return byIds.body.invalidated_hashes.length === 1;
+				},
+				{ timeout: 30_000, interval: 100 }
+			);
+		} finally {
+			await operation({ operation: 'drop_user', username });
+			await operation({ operation: 'drop_role', id: added.body.id ?? role });
+		}
 	});
 });

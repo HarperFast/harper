@@ -11,12 +11,15 @@ import { APPLICATION_STATE_MISSING, configuredExecuteTimeoutMs } from '../server
 import { operationLogViewOf } from '../utility/operationLogView.ts';
 import { EVICTED, INVALIDATED } from './Table.ts';
 import { releaseSearchOpening, searchOpening } from './Resource.ts';
+import { writeKeyId } from './DatabaseTransaction.ts';
 import type { Context, Id } from './ResourceInterface.ts';
 
 // bounds the source calls one request makes at once
 const REFRESH_CONCURRENCY = 8;
 // bounds the records one transaction invalidates, so a selection of any size commits in steps
 const INVALIDATE_BATCH_SIZE = 1000;
+// a scan whose steps settle synchronously would otherwise hold the worker until the deadline
+const SELECTION_YIELD_INTERVAL = 1024;
 const DEADLINE_PASSED = Symbol('deadlinePassed');
 
 interface InvalidateResponse {
@@ -84,11 +87,6 @@ function unsupportedConditionAttribute(Table: any, conditions: any[]): string | 
  */
 async function selectCachedIds(Table: any, conditions: any[], operator: string, user: any, deadline: number) {
 	const primaryKey = Table.primaryKey;
-	const results = await Table.search(
-		{ conditions, operator, select: [primaryKey], allowFullScan: true },
-		{ user, onlyIfCached: true, noCacheStore: true }
-	);
-	const opening = searchOpening(results);
 	// one replaceable waker: a race per read would leave a reaction on a shared timer promise for every match
 	let wake: ((value: typeof DEADLINE_PASSED) => void) | undefined;
 	const timer = setTimeout(() => wake?.(DEADLINE_PASSED), Math.max(0, deadline - Date.now()));
@@ -97,16 +95,29 @@ async function selectCachedIds(Table: any, conditions: any[], operator: string, 
 			wake = resolve;
 			pending.then(resolve, reject);
 		});
+	let results: any;
+	let opening: ReturnType<typeof searchOpening>;
 	let iterator: Iterator<any> | AsyncIterator<any> | undefined;
 	let finished = false;
 	const ids: Id[] = [];
 	try {
+		const searching = Table.search(
+			{ conditions, operator, select: [primaryKey], allowFullScan: true },
+			{ user, onlyIfCached: true, noCacheStore: true }
+		);
+		results = typeof searching?.then === 'function' ? await untilDeadline(searching) : searching;
+		if (results === DEADLINE_PASSED) {
+			searching.then(releaseLateSearch, () => {});
+			throw selectionTimedOut(Table);
+		}
+		opening = searchOpening(results);
 		if (opening && (await untilDeadline(opening)) === DEADLINE_PASSED) throw selectionTimedOut(Table);
 		iterator = (results[Symbol.asyncIterator] ?? results[Symbol.iterator]).call(results);
+		let scanned = 0;
 		while (Date.now() < deadline) {
 			let step: any = iterator.next();
 			if (typeof step?.then === 'function') step = await untilDeadline(step);
-			if (step === DEADLINE_PASSED) break;
+			if (step === DEADLINE_PASSED || Date.now() >= deadline) break;
 			if (step.done) {
 				finished = true;
 				return ids;
@@ -114,6 +125,7 @@ async function selectCachedIds(Table: any, conditions: any[], operator: string, 
 			const id = step.value?.[primaryKey];
 			// a stub keeps only its indexed values, so a condition on any other attribute can not judge it
 			if (id !== undefined && holdsCachedCopy(Table.primaryStore.getEntry(id))) ids.push(id);
+			if (++scanned % SELECTION_YIELD_INTERVAL === 0) await new Promise((resolve) => setImmediate(resolve));
 		}
 		throw selectionTimedOut(Table);
 	} finally {
@@ -127,6 +139,11 @@ async function selectCachedIds(Table: any, conditions: any[], operator: string, 
 	}
 }
 
+function releaseLateSearch(results: any): void {
+	const opening = searchOpening(results);
+	if (opening) releaseSearchOpening(opening, false);
+}
+
 function selectionTimedOut(Table: any): ServerError {
 	return new ServerError(
 		`Selecting the records of ${Table.tableName} that match the conditions ran out of time, so no record was changed`,
@@ -134,14 +151,12 @@ function selectionTimedOut(Table: any): ServerError {
 	);
 }
 
-// composite keys are arrays, so equal ones are distinct objects
+// by stored key, which is not JS value identity: [0] and [-0] are two keys, 'a' and ['a'] one
 function distinctIds(ids: Id[]): Id[] {
 	const seen = new Set<unknown>();
-	const seenComposite = new Set<string>();
 	return ids.filter((id) => {
-		if (!Array.isArray(id)) return !seen.has(id) && Boolean(seen.add(id));
-		const identity = JSON.stringify(id.map((part) => [typeof part, String(part)]));
-		return !seenComposite.has(identity) && Boolean(seenComposite.add(identity));
+		const identity = writeKeyId(id);
+		return !seen.has(identity) && Boolean(seen.add(identity));
 	});
 }
 
@@ -172,19 +187,24 @@ async function invalidateCachedRecords(
 	let committed = 0;
 	let batchFailed = false;
 	while (committed < ids.length && Date.now() < deadline) {
-		const end = Math.min(committed + INVALIDATE_BATCH_SIZE, ids.length);
+		let end = Math.min(committed + INVALIDATE_BATCH_SIZE, ids.length);
 		const batchInvalidated: Id[] = [];
 		const batchSkipped: Id[] = [];
 		const context: Context = { user };
 		try {
 			await transaction(context, async () => {
 				for (let index = committed; index < end; index++) {
+					if (Date.now() >= deadline) {
+						end = index;
+						break;
+					}
 					const id = ids[index];
 					if (!holdsCachedCopy(Table.primaryStore.getEntry(id))) {
 						batchSkipped.push(id);
 						continue;
 					}
-					await Table.invalidate(id, context);
+					// as every key read back from storage is dispatched, so a composite key is never split
+					await Table.invalidate({ id }, context);
 					batchInvalidated.push(id);
 				}
 			});
