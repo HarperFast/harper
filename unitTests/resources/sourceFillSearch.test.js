@@ -284,6 +284,8 @@ describe('Source fills from search', function () {
 		};
 		const [record] = await search(query);
 		assert.equal(record.id, 'h3');
+		assert.equal(record.parent.id, 'h2');
+		assert.equal(record.parent.parent, undefined);
 		assert.deepEqual(calls, []);
 	});
 
@@ -308,6 +310,8 @@ describe('Source fills from search', function () {
 			};
 			const [record] = await search(twoHops);
 			assert.equal(record.id, 'rf3');
+			assert.equal(record.parent.id, 'rf2');
+			assert.equal(record.parent.parent, undefined);
 		}
 		assert.deepEqual(calls, []);
 	});
