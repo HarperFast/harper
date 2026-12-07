@@ -237,6 +237,10 @@ export function dispatchingPositionBefore(): LogPosition | undefined {
 export function dispatchingPlaceBefore(): { sequence: number; offset: number } | undefined {
 	return dispatchedRange?.lastPlaceBefore();
 }
+/** At a transaction's last entry: where that transaction ends in its log, as read. */
+export function dispatchingTransactionEnd(): { sequence: number; offset: number } | undefined {
+	return dispatchedRange?.lastTransactionEnd();
+}
 
 /**
  * Whether the broadcast passed over an entry it could not route since `subscription` registered: an event it then

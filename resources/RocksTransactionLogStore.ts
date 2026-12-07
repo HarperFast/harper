@@ -40,6 +40,7 @@ type TransactionLogIterator = Iterator<TransactionEntry | number> & {
 	lastLogName(): string | undefined;
 	lastPositionBefore(): LogPosition | undefined;
 	lastPlaceBefore(): RawPosition | undefined;
+	lastTransactionEnd(): RawPosition | undefined;
 	close(): void;
 };
 /** A place in a log as rocksdb-js reports and reads it: unchecked, so only one a read of this process returned is read from. */
@@ -116,6 +117,8 @@ export type TransactionLogIterable = Iterable<AuditRecord> & {
 	 * so it orders exactly against what `positionAfter` returns.
 	 */
 	lastPlaceBefore?(): RawPosition | undefined;
+	/** With positions tracked, at a transaction's last entry: where that transaction ends in the log, as read. */
+	lastTransactionEnd?(): RawPosition | undefined;
 	/** On a range over every log: closes the reader of each log, for a range that is not read to its end. */
 	close?(): void;
 };
@@ -975,6 +978,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 				lastLogName: () => lastReturned?.logName,
 				lastPositionBefore: () => lastReturned?.before,
 				lastPlaceBefore: () => lastReturned?.placeBefore,
+				lastTransactionEnd: () => lastReturned?.end,
 			};
 			if (closeSources) aggregateIterator.return = closeSources;
 			iterable.iterate = () => aggregateIterator;
@@ -1051,6 +1055,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 			mappedAggregateIterable.lastLogName = aggregateIterator.lastLogName;
 			mappedAggregateIterable.lastPositionBefore = aggregateIterator.lastPositionBefore;
 			mappedAggregateIterable.lastPlaceBefore = aggregateIterator.lastPlaceBefore;
+			mappedAggregateIterable.lastTransactionEnd = aggregateIterator.lastTransactionEnd;
 			mappedAggregateIterable.close = aggregateIterator.close;
 		}
 		mappedAggregateIterable.corruptFrameStop = corruptFrameStop;

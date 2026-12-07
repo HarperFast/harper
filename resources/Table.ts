@@ -129,6 +129,7 @@ import {
 	completedReplayThrough,
 	dispatchingPositionBefore,
 	dispatchingPlaceBefore,
+	dispatchingTransactionEnd,
 	dispatchingLog,
 	watchForGaps,
 	logStopped,
@@ -2516,16 +2517,17 @@ function holdsReadSnapshotOf(context: any, path: string): boolean {
 }
 
 /**
- * A position names a whole transaction, and a read from it skips the rest of that transaction, so an entry's event
- * carries the position after its transaction only at the transaction's last entry in the log, and the one before it
- * otherwise. Undefined when the one before is not known.
+ * A position names a whole transaction, and a read from it skips the rest of that transaction, so an event carries
+ * the position after its transaction only when `passes` (at the transaction's last entry in the log), and the one
+ * before it otherwise. Undefined when the one before is not known.
  */
 function logPositionOf(
-	auditRecord: any,
+	passes: boolean,
+	key: number,
 	place: { sequence: number; offset: number },
 	before: LogPosition | undefined
 ): SavedPosition | undefined {
-	if (auditRecord.endTxn) return [place.sequence, place.offset, auditRecord.txnLogKey];
+	if (passes) return [place.sequence, place.offset, key];
 	if (before) return savePosition(before);
 }
 
@@ -12031,7 +12033,7 @@ export function makeTable(options): TableResourceClass {
 					throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
 				}
 				if (!event) return;
-				event.logPosition = logPositionOf(auditRecord, place, range.lastPositionBefore());
+				event.logPosition = logPositionOf(auditRecord.endTxn, auditRecord.txnLogKey, place, range.lastPositionBefore());
 				if (!event.logPosition) throw new ResumeHistoryUnavailableError(UNREADABLE_LOG_REFUSAL);
 				return event;
 			};
@@ -14190,14 +14192,17 @@ export function makeTable(options): TableResourceClass {
 						const place = dispatchingPlaceBefore();
 						if (!place) throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
 						const committed = state.committedAtRegistration!.get(event[LOG_NAME]);
-						// one that started before the subscription registered can have been delivered only in part; it was
-						// committed then, so heads read after subscribing cover it
-						if (!committed || (place.sequence - committed.sequence || place.offset - committed.offset) >= 0) {
-							const position = logPositionOf(auditRecord, place, event[LOG_BEFORE]);
-							if (!position) throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
-							(event as any).logName = event[LOG_NAME];
-							(event as any).logPosition = position;
+						let passes = auditRecord.endTxn;
+						if (passes && committed) {
+							// one committed before the subscription registered can have been delivered only in part; heads read
+							// after subscribing pass it. Both places are where the log's bytes end, aborted ones included.
+							const end = dispatchingTransactionEnd();
+							passes = end !== undefined && (end.sequence - committed.sequence || end.offset - committed.offset) > 0;
 						}
+						const position = logPositionOf(passes, auditRecord.txnLogKey, place, event[LOG_BEFORE]);
+						if (!position) throw new ResumeHistoryUnavailableError(POSITION_GAP_REFUSAL);
+						(event as any).logName = event[LOG_NAME];
+						(event as any).logPosition = position;
 					}
 				}
 			}
