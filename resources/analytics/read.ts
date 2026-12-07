@@ -286,14 +286,14 @@ function foldIntoBucket(accumulator: BucketAccumulator, input: Metric, time: num
 	const { row, sums, weights } = accumulator;
 	// `ratio` is total over count, and a period with one sample is stored without one; a peer's folded
 	// row has averaged its total and count over different rows, so its own ratio carries the sum
-	if (weight > 1 && Number.isFinite(input.ratio) && input.count > 0) {
-		accumulator.total += input.ratio * input.count * weight;
-		accumulator.count += input.count * weight;
-	} else if (weight === 1 && Number.isFinite(input.total) && input.count > 0) {
-		accumulator.total += input.total * weight;
-		accumulator.count += input.count * weight;
-	}
 	const observations = Number.isFinite(input.count) && input.count > 0 ? input.count * weight : 0;
+	if (observations > 0 && weight > 1 && Number.isFinite(input.ratio)) {
+		accumulator.total += input.ratio * observations;
+		accumulator.count += observations;
+	} else if (observations > 0 && weight === 1 && Number.isFinite(input.total)) {
+		accumulator.total += input.total * weight;
+		accumulator.count += observations;
+	}
 	for (const attribute in input) {
 		if (attribute === 'id' || attribute === 'bucketRows') continue;
 		const value = input[attribute];
