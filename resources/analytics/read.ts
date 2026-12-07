@@ -421,12 +421,13 @@ export async function get(metric: string, opts?: GetAnalyticsOpts): Promise<GetA
 	log.trace?.('get_analytics hdb_analytics.search request:', JSON.stringify(request));
 	const searchResults = await databases.system.hdb_analytics.search(request);
 
+	const selectsNode = isSelected(select, 'node');
 	const toResult = async (result: Metric) => {
 		// remove nodeId from 'id' attr and resolve it to the actual hostname and
 		// add back in as 'node' attr if selected
 		const nodeId = result.id[1];
 		result = { ...result, id: result.id[0] };
-		if (isSelected(select, 'node')) {
+		if (selectsNode) {
 			log.trace?.(`get_analytics lookup hostname for nodeId: ${nodeId}`);
 			const hostname = await lookupHostname(nodeId);
 			result['node'] = hostname ?? nodeId;
