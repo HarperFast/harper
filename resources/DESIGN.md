@@ -336,7 +336,7 @@ Peers acknowledge a position even for a stub, so `confirmationTarget` counts onl
 
 ## This node's short id is the mapping's, never assumed 0
 
-`getIdMappingRecord` gives this node the stored `ownNodeId`, validated; callers ask `getThisNodeId`. A stored id absent from a row or entry decodes as 0, whoever holds 0 here. A write's writer is a resolved number (`writerNodeId`), never `options.nodeId`, which means "received from that origin". The `local` log is this node's in every database (`thisNodeId.test.js`, `nonZeroOwnNodeId.test.js`).
+`getIdMappingRecord` gives this node the stored `ownNodeId` (absent: 0); callers ask `getThisNodeId`. An absent row id decodes as 0, whoever holds it. A write's writer is `writerNodeId`, never `options.nodeId` (`thisNodeId.test.js`, `nonZeroOwnNodeId.test.js`).
 
 ## Query primary-key identity is the stored encoding
 
