@@ -34,6 +34,8 @@ const REDACTION_FIELDS_BY_TOOL = new Map<string, ReadonlySet<string>>([
 	['set_env_value', SECRET_VALUE_FIELDS],
 	['add_ssh_key', new Set(['key'])],
 	['update_ssh_key', new Set(['key'])],
+	// a condition's value can be personal data, as the operations log also assumes
+	['invalidate', new Set(['conditions'])],
 ]);
 const REDACTION_PLACEHOLDER = '[redacted]';
 const MAX_REDACTION_DEPTH = 10;

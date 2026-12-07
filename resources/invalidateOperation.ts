@@ -126,11 +126,18 @@ async function selectCachedIds(Table: any, conditions: any[], operator: string, 
 	const selected = new Set<unknown>();
 	try {
 		if (outOfTime()) throw selectionTimedOut(Table);
-		const searching = Table.search(
-			{ conditions, operator, select: [primaryKey], allowFullScan: true },
-			{ user, onlyIfCached: true, noCacheStore: true }
-		);
-		results = typeof searching?.then === 'function' ? await untilDeadline(searching) : searching;
+		let searching: any;
+		try {
+			searching = Table.search(
+				{ conditions, operator, select: [primaryKey], allowFullScan: true },
+				{ user, onlyIfCached: true, noCacheStore: true }
+			);
+			results = typeof searching?.then === 'function' ? await untilDeadline(searching) : searching;
+		} catch (error) {
+			// a plan refused after the deadline is answered as late, as a plan that succeeded after it is
+			if (outOfTime()) throw selectionTimedOut(Table);
+			throw error;
+		}
 		if (results === DEADLINE_PASSED) {
 			searching.then(releaseLateSearch, () => {});
 			throw selectionTimedOut(Table);

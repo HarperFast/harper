@@ -65,6 +65,15 @@ describe('mcp/audit', () => {
 			assert.equal(input.key, privateKey, 'redaction must not mutate the caller payload');
 		});
 
+		it("redacts invalidate's conditions, which can name personal data", () => {
+			const input = {
+				table: 'people',
+				conditions: [{ attribute: 'email', comparator: 'equals', value: 'someone@example.com' }],
+			};
+			assert.deepStrictEqual(redactArgsForTool(input, 'invalidate'), { table: 'people', conditions: '[redacted]' });
+			assert.deepStrictEqual(redactArgsForTool(input, 'search_by_conditions'), input);
+		});
+
 		it('handles tool names that collide with object prototype properties', () => {
 			const input = { key: 'auditable-identifier' };
 			assert.deepStrictEqual(redactArgsForTool(input, 'valueOf'), input);
