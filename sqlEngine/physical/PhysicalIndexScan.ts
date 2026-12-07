@@ -29,7 +29,7 @@ export interface PhysicalIndexScanOptions {
 	 * blanket full-scan escape hatch.
 	 */
 	allowFullScan?: boolean;
-	/** A predicate applies above this scan, so it must not fetch a key the cache lacks (judged on a record no filter saw). */
+	/** Do not fetch a key a caching table lacks from its source: read only what the cache holds. */
 	cacheOnly?: boolean;
 }
 
