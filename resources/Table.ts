@@ -1683,7 +1683,7 @@ interface TableResourceClass {
 		context: any,
 		filtered?: any,
 		ensureLoaded?: boolean,
-		fillsUncachedKeys?: boolean
+		fillsUncachedKeys?: boolean | { open: boolean }
 	): (record: any, entry?: any, isSync?: boolean) => any;
 	/** @internal */
 	_prepareQueryConditions(
@@ -1727,7 +1727,7 @@ interface TableResourceClass {
 		rowFilter?: any,
 		includeExpired?: any,
 		sort?: any,
-		fillsUncachedKeys?: boolean,
+		fillsUncachedKeys?: boolean | { open: boolean },
 		meetsStandIns?: boolean
 	): (entry: Entry) => any;
 	/**
@@ -9482,23 +9482,23 @@ export function makeTable(options): TableResourceClass {
 					hasSourceGet && ensure_loaded && fillsUncachedKeys && !context?.onlyIfCached && equatesPrimaryKey(conditions);
 				const offset = target.offset || 0;
 				const end = target.limit !== undefined ? offset + (target.limit as number) : undefined;
-				const transformFor = (fillsForwardEdges: boolean) =>
-					(this.constructor as typeof TableResource).transformEntryForSelect(
-						select,
-						context,
-						readTxn,
-						filtered,
-						ensure_loaded,
-						true,
-						boundRowFilter,
-						includeExpired,
-						postOrdering,
-						fillsForwardEdges,
-						meetsStandIns
-					);
-				let transformToRecord = transformFor(fillsUncachedKeys);
-				if ((transformToRecord as any).fillsForwardEdges && (offset > 0 || target.count))
-					transformToRecord = pageOnlyFills(transformToRecord, transformFor(false), offset, end);
+				// rows read only to skip (offset) or count (count=exact) must not fetch relationship targets
+				const fillGate = fillsUncachedKeys && (offset > 0 || target.count === 'exact') ? { open: true } : undefined;
+				let transformToRecord = (this.constructor as typeof TableResource).transformEntryForSelect(
+					select,
+					context,
+					readTxn,
+					filtered,
+					ensure_loaded,
+					true,
+					boundRowFilter,
+					includeExpired,
+					postOrdering,
+					fillGate ?? fillsUncachedKeys,
+					meetsStandIns
+				);
+				if (fillGate && (transformToRecord as any).selectsRelationships)
+					transformToRecord = pageOnlyFills(transformToRecord, fillGate, offset, end);
 				let results = TableResource.transformToOrderedSelect(
 					entries,
 					select,
@@ -9647,7 +9647,7 @@ export function makeTable(options): TableResourceClass {
 			context,
 			filtered?,
 			ensureLoaded = true,
-			fillsUncachedKeys = true
+			fillsUncachedKeys: boolean | { open: boolean } = true
 		): (record: any, entry?: any, isSync?: boolean) => any {
 			if (attribute.conditions !== undefined && !Array.isArray(attribute.conditions))
 				throw new ClientError('Nested conditions must be an array');
@@ -10453,7 +10453,7 @@ export function makeTable(options): TableResourceClass {
 			rowFilter?,
 			includeExpired?,
 			sort?,
-			fillsUncachedKeys = true,
+			fillsUncachedKeys: boolean | { open: boolean } = true,
 			meetsStandIns = false
 		) {
 			let checkLoaded;
@@ -10483,21 +10483,23 @@ export function makeTable(options): TableResourceClass {
 			const tupleSelect = isTupleSelect(select);
 			let relationshipSelections;
 			let fillsTargets: Set<string>;
+			let selectsRelationships = false;
 			const marksTargets = ensure_loaded && fillsUncachedKeys && propertyResolvers && !context?.onlyIfCached;
-			for (const attribute of Array.isArray(select) ? select : select != null ? [select] : []) {
-				if (marksTargets) {
-					const name = attribute?.name ?? attribute;
-					const resolver = propertyResolvers[name];
-					if (
-						resolver?.from &&
-						!resolver.to &&
-						!resolver.filterMissing &&
-						resolver.loadEntries &&
-						resolver.definition?.tableClass?.isCaching
-					)
-						(fillsTargets ??= new Set()).add(name);
-				}
-				if (propertyResolvers?.[attribute?.name]?.definition?.tableClass && hasNestedQueryOptions(attribute)) {
+			const visitSelected = (attribute: any) => {
+				const name = attribute?.name ?? attribute;
+				const resolver = propertyResolvers?.[name];
+				if (!resolver?.definition?.tableClass) return;
+				selectsRelationships = true;
+				if (
+					marksTargets &&
+					resolver.from &&
+					!resolver.to &&
+					!resolver.filterMissing &&
+					resolver.loadEntries &&
+					resolver.definition.tableClass.isCaching
+				)
+					(fillsTargets ??= new Set()).add(name);
+				if (attribute?.name !== undefined && hasNestedQueryOptions(attribute)) {
 					(relationshipSelections ||= Object.create(null))[attribute.name] = this._prepareRelationshipSelection(
 						attribute,
 						context,
@@ -10506,7 +10508,9 @@ export function makeTable(options): TableResourceClass {
 						fillsUncachedKeys
 					);
 				}
-			}
+			};
+			if (Array.isArray(select)) for (const attribute of select) visitSelected(attribute);
+			else if (select != null) visitSelected(select);
 			const source = this.source;
 			const resourceClass = this;
 			let selectionStopped = false;
@@ -10647,7 +10651,7 @@ export function makeTable(options): TableResourceClass {
 								}
 							} else if (resolver.loadEntries && !this?.isSync) {
 								value = resolver.loadEntries(record, context);
-								if (fillsTargets?.has(attribute_name))
+								if (fillsTargets?.has(attribute_name) && (fillsUncachedKeys as any).open !== false)
 									value =
 										typeof value?.then === 'function'
 											? value.then((loaded) =>
@@ -10804,7 +10808,7 @@ export function makeTable(options): TableResourceClass {
 				return record;
 			};
 			(transform as any).meetsStandIns = meetsStandIns;
-			(transform as any).fillsForwardEdges = Boolean(fillsTargets);
+			(transform as any).selectsRelationships = selectsRelationships;
 			(transform as any).return = () => {
 				selectionStopped = true;
 				if (relationshipSelections)
@@ -15188,24 +15192,22 @@ export function makeTable(options): TableResourceClass {
 		if (TableResource.loadAsInstance === false) for (const entry of entries) freezeRecord(entry?.value);
 		return filterMissing ? entries.filter(exists) : entries;
 	}
-	// Rows a query reads only to skip (offset) or count (past the page) resolve their forward edges without
-	// fetching from the source; rows are transformed in delivery order, one at a time
-	function pageOnlyFills(fills: any, cacheOnly: any, offset: number, end: number | undefined) {
+	// Rows are transformed one at a time in delivery order, so the gate holds for the whole of a row's read
+	function pageOnlyFills(transform: any, fillGate: { open: boolean }, offset: number, end: number | undefined) {
 		let delivered = 0;
-		const transform = function (entry: Entry) {
-			const inPage = delivered >= offset && (end === undefined || delivered < end);
-			return when((inPage ? fills : cacheOnly).call(this, entry), (record) => {
-				if (record !== SKIP) delivered++;
-				return record;
-			});
+		const counted = (record: any) => {
+			if (record !== SKIP) delivered++;
+			return record;
 		};
-		transform.prepareForSort = fills.prepareForSort;
-		transform.meetsStandIns = fills.meetsStandIns;
-		transform.return = () => {
-			fills.return?.();
-			cacheOnly.return?.();
+		const paged = function (entry: Entry) {
+			fillGate.open = delivered >= offset && (end === undefined || delivered < end);
+			const record = transform.call(this, entry);
+			return typeof record?.then === 'function' ? record.then(counted) : counted(record);
 		};
-		return transform;
+		paged.prepareForSort = transform.prepareForSort;
+		paged.meetsStandIns = transform.meetsStandIns;
+		paged.return = transform.return;
+		return paged;
 	}
 	function equatesPrimaryKey(conditions: any[]): boolean {
 		return conditions.some((condition) => {
