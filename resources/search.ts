@@ -1449,12 +1449,13 @@ export function searchByIndex(
 			recordRead(entry);
 			return entry;
 		};
-		// a truncated range needs its filter, but the exact getEntry lookup reads a long key whole
-		if (readsUncachedKey && scansOneIndexedValue && (!filter || truncated) && value != null) {
+		// The exact lookup reads a key whole, where a truncated range's bounds sort above the stored long key
+		if (scansOneIndexedValue && value != null && (readsUncachedKey || truncated)) {
 			const entry = index.getEntry(value, { transaction });
-			const results: any = new ExtendedIterable([
-				entry && admits(entry) ? toEntry(entry) : uncachedEntry(value, entry ?? undefined),
-			]);
+			const found = entry ? toEntry(entry) : SKIP;
+			const results: any = new ExtendedIterable(
+				found !== SKIP ? [found] : readsUncachedKey ? [uncachedEntry(value, entry ?? undefined)] : []
+			);
 			results.hasEntries = true;
 			return results;
 		}
