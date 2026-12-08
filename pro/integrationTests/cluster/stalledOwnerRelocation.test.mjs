@@ -168,8 +168,7 @@ suite('Stalled-owner subscription relocation (harper#4923)', { timeout: 450_000 
 		await stallWorker(subscriber, stalledThreadId);
 		const stallArmedAt = Date.now();
 
-		// The main thread must rebind the subscription onto the responsive worker: the socket reads connected
-		// again on a DIFFERENT thread. Without the fix the thread never moves.
+		// Without the fix the thread never moves.
 		const relocated = await waitForCondition(
 			async (signal) => {
 				const socket = await dataSocket(subscriber, signal);
@@ -182,14 +181,17 @@ suite('Stalled-owner subscription relocation (harper#4923)', { timeout: 450_000 
 			}
 		);
 		notEqual(relocated.threadId, stalledThreadId, 'the subscription must have moved off the stalled worker');
-		// Read from the log, not sampled from cluster_status: the code is only visible there for the seconds
-		// between the stamp and the replacement's reconnect.
+		// The reconcile reads the stamped code back from shared memory on the stamping tick and logs it, which
+		// cluster_status shows only for the seconds before the replacement reconnects.
 		const log = await readLog(subscriber);
+		const readBack = `from shared-memory truth for ${DB} from ${peer.hostname}: `;
 		ok(
-			log.includes(
-				`truth down (code ${WORKER_STALLED_ERROR_CODE}) for subscriptions whose owning worker stopped yielding`
-			),
-			`the subscriber must stamp the stalled-worker code ${WORKER_STALLED_ERROR_CODE} on the pinned link`
+			log
+				.split('\n')
+				.some(
+					(line) => line.includes(readBack) && line.trimEnd().endsWith(`last close code ${WORKER_STALLED_ERROR_CODE}`)
+				),
+			`the pinned ${DB} link must read back the stalled-worker code ${WORKER_STALLED_ERROR_CODE}`
 		);
 		ok(
 			log.includes('is on a worker that stopped yielding; reassigning'),
@@ -221,7 +223,7 @@ suite('Stalled-owner subscription relocation (harper#4923)', { timeout: 450_000 
 		);
 		// Assert only that the resumed owner never takes the subscription back, across a window rather than at
 		// one instant. Not `connected`: the old owner's socket close can briefly stamp the link DOWN before its
-		// unsubscribe drains (DESIGN item 10). The fence itself is unit-tested (stalledOwner, sessionSettlement).
+		// unsubscribe drains (DESIGN item 10).
 		const fenceDeadline = Date.now() + 5_000;
 		do {
 			const settled = await dataSocket(subscriber);

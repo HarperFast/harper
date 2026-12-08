@@ -2167,7 +2167,7 @@ export async function startOnMainThread(options) {
 			);
 		if (stampedStalledOwner)
 			logger.warn(
-				`Marked replication connection truth down (code ${WORKER_STALLED_ERROR_CODE}) for subscriptions whose owning worker stopped yielding:`,
+				'Marked replication connection truth down for subscriptions whose owning worker stopped yielding:',
 				stampedStalledOwner.join(', ')
 			);
 		reportUnstamped('reconcile sweep', unstampedDeadOwner);

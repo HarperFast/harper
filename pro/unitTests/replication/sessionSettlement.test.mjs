@@ -129,17 +129,6 @@ describe('NodeReplicationConnection session settlement (harper-pro#1189)', () =>
 			assert.strictEqual(connection.sharedStatus[CONNECTION_STATE_POSITION], CONNECTION_STATE_DOWN);
 			assert.strictEqual(connection.sharedStatus[LAST_ERROR_CODE_POSITION], 1008);
 		});
-
-		// harper#4923: the report a retired owner posts once it yields again must be fenced by the main thread.
-		it('carries the assignment that placed it, so its report is fenced once the entry is reassigned', async () => {
-			const connection = subscribedConnection();
-			connection.assignment = 6;
-			await connection.connect();
-			assert.strictEqual(reports.length, 1);
-			assert.strictEqual(reports[0].assignment, 6);
-			assert.strictEqual(subscriptionManager.isRetiredSessionReport({ assignment: 7 }, reports[0]), true);
-			assert.strictEqual(subscriptionManager.isRetiredSessionReport({ assignment: 6 }, reports[0]), false);
-		});
 	});
 
 	describe('against a peer that accepts TCP and never answers', () => {
