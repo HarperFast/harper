@@ -1,8 +1,8 @@
-import { Readable } from 'node:stream';
+import type { Readable } from 'node:stream';
 import { ClientError } from '../../utility/errors/hdbError.ts';
 import { requireAwsSdk } from '../../utility/AWS/awsSdkLoader.ts';
-import { httpsGet, HttpsGetError, readBoundedBody } from '../../utility/httpsGet.ts';
-import { pullPolicy } from './feed.ts';
+import { httpsGet, HttpsGetError } from '../../utility/httpsGet.ts';
+import { pullPolicy, refuseStatus } from './feed.ts';
 import type { AcquisitionScope } from './scope.ts';
 import { assertOnlyFields, requireObject, requireString } from './spec.ts';
 import type { ArchiveSourceAdapter } from './types.ts';
@@ -70,13 +70,13 @@ function s3RequestHandler(scope: AcquisitionScope, allowPrivateNetworks: boolean
 				},
 				{ scope, allowPrivateNetworks, followRedirects: false }
 			);
+			// refused here, as url and azure refuse it: the SDK's error parsing would see the store's body
+			if (response.statusCode !== 200) return refuseStatus(response.statusCode!, response);
 			const headers: Record<string, string> = {};
 			for (const [name, value] of Object.entries(response.headers)) {
 				if (value !== undefined) headers[name] = Array.isArray(value) ? value.join(', ') : value;
 			}
-			const statusCode = response.statusCode!;
-			const body = statusCode >= 200 && statusCode < 300 ? response : Readable.from([await readBoundedBody(response)]);
-			return { response: { statusCode, headers, body } };
+			return { response: { statusCode: 200, headers, body: response } };
 		},
 		destroy() {},
 	};

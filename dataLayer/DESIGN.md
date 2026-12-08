@@ -270,7 +270,7 @@ database directory and next to each blob root), and installed by rename (harper#
   reclaim marker named for its owner. Whoever finds a lock abandoned removes all its parts or none, by
   whether a receipt names the engine area; the main thread does so when the holding thread exits.
 
-### Pulled archives: a source's credentials never reach a durable record (`dataLayer/restorePull.ts`)
+### Pulled archives: Harper writes a source's credentials to no durable record (`dataLayer/restorePull.ts`)
 
 A `restore_backup_archive` `source` (harper#2639) is fetched by the job, so the request that carries its
 credentials is queued; `system.hdb_job` persists a job's whole request and replicates it. What the

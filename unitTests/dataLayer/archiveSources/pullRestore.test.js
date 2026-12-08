@@ -276,9 +276,9 @@ describeUnlessLmdb('restore_backup_archive pulling from a source', function () {
 				assert.strictEqual(double.state.requests.length, 1, 'one attempt');
 			});
 
-			it('reports 403 and 404 from the store by status, a 5xx as unavailable, and echoes no body', async function () {
+			it('reports 403, 404 and any other non-200 from the store by status, a 5xx as unavailable, and echoes no body', async function () {
 				const fixture = await seededDatabase();
-				for (const status of [403, 404, 500]) {
+				for (const status of [206, 403, 404, 500]) {
 					route = (req, res) => res.writeHead(status).end(`<Error><Message>${URL_SIGNATURE}</Message></Error>`);
 					await refusedPull(fixture.name, sources[type](), (error) => {
 						assert.match(error.message, new RegExp(`failed: HTTP ${status}$`));
