@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
 	cutByCorruptFrame,
-	lowestCutKey,
+	addCutKeys,
+	skippedProgressCursor,
 	sequenceAfterWithheld,
 	ownLogAppendAnchor,
 	ownLogFilterStart,
@@ -107,11 +108,29 @@ describe('cutByCorruptFrame', () => {
 	});
 });
 
-describe('lowestCutKey', () => {
-	it('is the lowest cut key on any stopped range, and nothing on a range without a break', () => {
-		const stopped = (keys, breaks = 1) => ({ corruptFrameStop: { breaks, truncatedVersions: new Set(keys) } });
-		assert.strictEqual(lowestCutKey([undefined, stopped([T + 5, T]), stopped([T + 2])]), T);
-		assert.strictEqual(lowestCutKey([stopped([T - 9], 0), {}, undefined]), Infinity);
+describe('skipped-record progress around a withheld or cut transaction', () => {
+	const stopped = (keys, breaks = 1) => ({ corruptFrameStop: { breaks, truncatedVersions: new Set(keys) } });
+
+	it('collects cut keys only from ranges that stopped at a corrupt frame', () => {
+		const keys = new Set();
+		addCutKeys([undefined, stopped([T + 5, T]), stopped([T - 9], 0), {}], keys);
+		assert.deepStrictEqual([...keys].sort(), [T, T + 5]);
+	});
+
+	it('reports nothing at or past a held key the sent cursor has not passed', () => {
+		assert.strictEqual(skippedProgressCursor(T + 10, T + 5, false, T - 20, new Set([T])), undefined);
+		assert.strictEqual(skippedProgressCursor(T, T - 5, false, T - 20, new Set([T])), undefined);
+		assert.strictEqual(skippedProgressCursor(T - 1, T - 5, false, T - 20, new Set([T])), T - 1);
+	});
+
+	it('reports what preceded a transaction still being read, since its rest can yet be cut', () => {
+		assert.strictEqual(skippedProgressCursor(T, T - 5, true, T - 20, new Set()), T - 5);
+	});
+
+	it('lets go of a held key once a sent frame passed it', () => {
+		const held = new Set([T, T + 50]);
+		assert.strictEqual(skippedProgressCursor(T + 10, T + 5, false, T + 1, held), T + 10);
+		assert.deepStrictEqual([...held], [T + 50]);
 	});
 });
 

@@ -15,6 +15,9 @@ const waitEnd = source.indexOf('const sendQueuedData =', waitStart);
 assert(skipStart >= 0 && skipEnd > skipStart && waitStart > skipEnd && waitEnd > waitStart);
 const skip = source.slice(skipStart, skipEnd);
 const wait = source.slice(waitStart, waitEnd).replace(/};\s*$/, '');
+const noteStart = source.indexOf('const noteCutKeys = () => {');
+const noteCutKeys = source.slice(noteStart, source.indexOf('};', noteStart) + 2);
+assert(noteStart >= 0);
 const realPerformanceNow = performance.now.bind(performance);
 
 function createSender() {
@@ -45,19 +48,18 @@ function createSender() {
 		currentSequenceId: 1000,
 		sentSequenceId: 0,
 		skippedMessageSequenceUpdateTimer: null,
-		lowestWithheldKey: Infinity,
-		lowestCutKey: replication.lowestCutKey,
-		noteCutKeys() {
-			const ranges = [state.auditLogIterable, state.ownLogRange, state.ownLogCorruptRange];
-			state.lowestWithheldKey = Math.min(state.lowestWithheldKey, replication.lowestCutKey(ranges));
-		},
+		heldKeys: new Set(),
+		transactionReadOpen: false,
+		sequenceBeforeAdvance: 900,
+		addCutKeys: replication.addCutKeys,
+		skippedProgressCursor: replication.skippedProgressCursor,
 		auditLogIterable: undefined,
 		ownLogRange: undefined,
 		ownLogCorruptRange: undefined,
 		updateBackPressureRatio() {},
 	};
 	const senders = runInNewContext(
-		`${skip}\nfunction sendRecord() { ${wait} }\n({ sendRecord, skipAuditRecord })`,
+		`${noteCutKeys}\n${skip}\nfunction sendRecord() { ${wait} }\n({ sendRecord, skipAuditRecord, noteCutKeys })`,
 		state
 	);
 	return { ...senders, state, sent, ws, socket };
@@ -169,14 +171,14 @@ describe('replication sender yield budget on the main-thread fallback', function
 
 	it('does not publish skipped progress at or past a transaction withheld on this connection', async () => {
 		sender.skipAuditRecord();
-		sender.state.lowestWithheldKey = sender.state.currentSequenceId - 100;
+		sender.state.heldKeys.add(sender.state.currentSequenceId - 100);
 		await clock.tickAsync(300);
 		assert.deepEqual(sender.sent, []);
 	});
 
 	it('does not publish skipped progress at exactly the withheld key', async () => {
 		sender.skipAuditRecord();
-		sender.state.lowestWithheldKey = sender.state.currentSequenceId;
+		sender.state.heldKeys.add(sender.state.currentSequenceId);
 		await clock.tickAsync(300);
 		assert.deepEqual(sender.sent, []);
 	});
@@ -188,6 +190,24 @@ describe('replication sender yield budget on the main-thread fallback', function
 		};
 		await clock.tickAsync(300);
 		assert.deepEqual(sender.sent, []);
+	});
+
+	it('keeps a cut key noted after the scan once the stopped range is cleared', async () => {
+		sender.state.auditLogIterable = {
+			corruptFrameStop: { breaks: 1, truncatedVersions: new Set([sender.state.currentSequenceId]) },
+		};
+		sender.noteCutKeys();
+		sender.state.auditLogIterable = undefined;
+		sender.skipAuditRecord();
+		await clock.tickAsync(300);
+		assert.deepEqual(sender.sent, []);
+	});
+
+	it('publishes only what preceded a transaction it is still reading', async () => {
+		sender.skipAuditRecord();
+		sender.state.transactionReadOpen = true;
+		await clock.tickAsync(300);
+		assert.deepEqual(sender.sent, [[sender.state.SEQUENCE_ID_UPDATE, sender.state.sequenceBeforeAdvance]]);
 	});
 
 	it('waits for socket drain even below the fairness budget', async () => {
