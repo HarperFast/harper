@@ -433,6 +433,29 @@ describe('replicate: false on the send paths (harper-pro#883)', function () {
 		assert.equal(await pending, 'behind');
 	});
 
+	it("resolves 'behind' when the stored row moved to a newer version that still references the target (harper#2134)", async () => {
+		const table = tables.ReplicateFalseBlobs;
+		socket.emit('message', structureFrame(table, 27));
+		for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+		const stored = table.primaryStore.getEntry('blob');
+		// the requester names an older version of the row; the stored row still references the same file
+		const asked = { ...stored, version: stored.version - 1 };
+		const pending = session.getRecord({
+			table,
+			id: 'blob',
+			blobRepairOnly: true,
+			entry: asked,
+			repairTarget: stored.value.payload,
+		});
+		const request = socket.sent.filter((frame) => frame[0] === GET_RECORD).at(-1);
+		const value = Buffer.from(encodeCopyRecordValue(table.primaryStore, stored.value, () => {}));
+		socket.emit(
+			'message',
+			encode([GET_RECORD_RESPONSE, request[1], { value, version: asked.version, originNode: 'peer-a' }])
+		);
+		assert.equal(await pending, 'behind');
+	});
+
 	it("resolves 'superseded' when the stored row no longer references the target, whatever version the donor holds (harper#2134)", async () => {
 		const table = tables.ReplicateFalseBlobs;
 		socket.emit('message', structureFrame(table, 26));

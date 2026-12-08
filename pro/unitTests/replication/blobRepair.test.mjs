@@ -1,6 +1,6 @@
 import assert from 'node:assert';
 import { repairRecordBlobs } from '#src/pro/replication/blobRepair';
-import { BlobReclamationBusyError } from '#src/resources/blob';
+import { BlobReclamationBusyError, BlobRepairSupersededError } from '#src/resources/blob';
 
 const target = { fileId: 'target' };
 
@@ -145,7 +145,7 @@ describe('repairRecordBlobs (harper#2134)', () => {
 	});
 
 	it('a publish refused because the row stopped referencing the file mid-transfer is superseded, not a donor failure', async () => {
-		const refused = Object.assign(new Error('gone'), { name: 'BlobRepairSupersededError' });
+		const refused = new BlobRepairSupersededError();
 		const first = donor('B', () => ({ repairSettled: Promise.reject(refused) }));
 		const next = donor('C', () => ({ repairSettled: Promise.resolve() }));
 		const outcome = await repairRecordBlobs(fakeTable({ version: 5 }), 1, [first, next], {

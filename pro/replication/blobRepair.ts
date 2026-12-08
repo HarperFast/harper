@@ -4,6 +4,7 @@ import {
 	isBlobComplete,
 	blobFileMissingOrIncompleteAsync,
 	getFileId,
+	BlobRepairSupersededError,
 } from '../../resources/blob.ts';
 import { getRepairConnectionsForDB, hasRepairLinkForDB } from './replicator.ts';
 import { collectBlobRepairTargets } from './replicationConnection.ts';
@@ -209,7 +210,7 @@ export async function repairRecordBlobs(
 			transient = true;
 		} catch (error) {
 			// the stored row stopped referencing the file mid-transfer: nothing to repair, from any donor
-			if ((error as Error)?.name === 'BlobRepairSupersededError') return 'superseded';
+			if (error instanceof BlobRepairSupersededError) return 'superseded';
 			transient = true;
 			logger.debug?.('Blob repair fetch failed for record', recordId, 'in', table.tableName, error);
 		}

@@ -9769,7 +9769,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							});
 							if (!entryReferencesBlobFile(stored, repair.entry?.version, getFileId(repair.target))) {
 								discardRecordBlobs({ getBinaryValue: () => entry.value, recordId: key } as any, tableDecoders[tableId]);
-								resolve('superseded');
+								// a row that moved on but still references the damaged file is retried against its new version
+								resolve(storedRowReferencesBlobFile(() => stored, getFileId(repair.target)) ? 'behind' : 'superseded');
 							} else if (!tie) {
 								discardRecordBlobs({ getBinaryValue: () => entry.value, recordId: key } as any, tableDecoders[tableId]);
 								// a donor still behind the stored version may catch up; any other mismatch is final
