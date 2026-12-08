@@ -29,7 +29,7 @@ describe('SQL CASE, ARRAY and comment-like string text', function () {
 		T = table({
 			table: 'SqlCaseArrayText',
 			database: 'test',
-			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'n' }, { name: 'note' }],
+			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'n' }, { name: 'note' }, { name: 'a"b' }],
 		});
 	});
 
@@ -154,6 +154,32 @@ describe('SQL CASE, ARRAY and comment-like string text', function () {
 				const deleted = await sql(engine, `DELETE FROM ${TABLE} WHERE id = 12--x`);
 				assert.deepStrictEqual(deleted.deleted_hashes, [12]);
 				assert.deepStrictEqual(Object.keys(await stored('note')), ['1', '2', '3']);
+			});
+
+			it('UPDATE and SELECT read a quote in a backticked name as part of the name', async () => {
+				const updated = await sql(
+					engine,
+					`UPDATE ${TABLE} SET \`a"b\` = 7, note = '"/*' WHERE id = 1 OR note = '*/' -- "`
+				);
+				assert.deepStrictEqual(updated.update_hashes, [1]);
+				assert.deepStrictEqual(await stored('note'), { 1: '"/*', 2: 'seed', 3: 'seed' });
+				const rows = await sql(engine, `SELECT id, \`a"b\`, '"--x' AS s FROM ${TABLE} WHERE id = 1 /* " */`);
+				assert.deepStrictEqual(rows, [{ 'id': 1, 'a"b': 7, 's': '"--x' }]);
+			});
+
+			it('SELECT, UPDATE and DELETE keep a backticked column name inside a string as text', async () => {
+				await sql(engine, `UPDATE ${TABLE} SET note = '[1]' WHERE id = 1`);
+				await sql(engine, `UPDATE ${TABLE} SET note = '\`n\`' WHERE id = 2`);
+				const rows = await sql(engine, `SELECT id, n, '\`n\`' AS s, "\`n\`" AS d FROM ${TABLE} WHERE n > 0`);
+				assert.deepStrictEqual(byId(rows)[0], { id: 1, n: 1, s: '`n`', d: '`n`' });
+				const matched = await sql(engine, `SELECT id FROM ${TABLE} WHERE n > 0 AND note = '\`n\`'`);
+				assert.deepStrictEqual(matched, [{ id: 2 }]);
+				const updated = await sql(engine, `UPDATE ${TABLE} SET n = 9 WHERE n > 0 AND note <> '\`n\`'`);
+				assert.deepStrictEqual(updated.update_hashes.sort(), [1, 3]);
+				assert.deepStrictEqual(await stored('n'), { 1: 9, 2: 2, 3: 9 });
+				const deleted = await sql(engine, `DELETE FROM ${TABLE} WHERE n > 0 AND note <> '\`n\`'`);
+				assert.deepStrictEqual(deleted.deleted_hashes.sort(), [1, 3]);
+				assert.deepStrictEqual(Object.keys(await stored('note')), ['2']);
 			});
 
 			it('INSERT stores a string holding comment text after an escaped quote', async () => {

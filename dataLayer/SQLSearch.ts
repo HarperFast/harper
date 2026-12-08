@@ -5,6 +5,7 @@ import pullAt from 'lodash/pullAt.js';
 import uniqBy from 'lodash/uniqBy.js';
 import * as memoryEngine from '../sqlTranslator/memoryEngine/index.ts';
 import * as sqlAst from '../sqlTranslator/parser/ast.ts';
+import { tokenize } from '../sqlTranslator/parser/lexer.ts';
 import { generatedName, isLiteralData } from '../sqlTranslator/legacySqlText.ts';
 import { astNodes } from '../sqlTranslator/sql_statement_bucket.ts';
 import clone from 'clone';
@@ -1377,14 +1378,14 @@ class SQLSearch {
 	}
 
 	/**
-	 * Updates the sqlStatment string to use index values instead of table column names
+	 * Replaces each backticked column name in the statement text with the index of its value in the table's merged
+	 * rows. It works from the lexer's tokens, so text inside a string literal is never read as a name.
 	 * @param sqlStatement
 	 * @param tables
 	 * @returns {string}
 	 * @private
 	 */
 	_convertColumnsToIndexes(sqlStatement, tables): string {
-		let finalSql = sqlStatement;
 		const tablesMap = {};
 		tables.forEach((table) => {
 			if (table.databaseid_orig) {
@@ -1397,25 +1398,31 @@ class SQLSearch {
 				}\``;
 			}
 		});
+		const indexesByTable = new Map<string, Map<string, number>>();
+		const firstIndexes = new Map<string, number>();
 		for (const schemaTable in this.data) {
+			const indexes = new Map<string, number>();
 			this.data[schemaTable].__mergedAttributes.forEach((attr, index) => {
-				const table = tablesMap[schemaTable];
-				let find = new RegExp(`${table}.\`${attr}\``, 'g');
-				let replace = `${table}.[${index}]`;
-
-				finalSql = finalSql.replace(find, replace);
+				const name = `\`${attr}\``;
+				if (!indexes.has(name)) indexes.set(name, index);
+				if (!firstIndexes.has(name)) firstIndexes.set(name, index);
 			});
+			indexesByTable.set(tablesMap[schemaTable], indexes);
 		}
 
-		for (const schemaTable in this.data) {
-			this.data[schemaTable].__mergedAttributes.forEach((attr, index) => {
-				let find = new RegExp(`\`${attr}\``, 'g');
-				let replace = `[${index}]`;
-
-				finalSql = finalSql.replace(find, replace);
-			});
+		const tokens = tokenize(sqlStatement);
+		let finalSql = '';
+		let copiedTo = 0;
+		for (let i = 0; i < tokens.length; i++) {
+			const token = tokens[i];
+			if (token.type !== 'BRALITERAL' || token.text[0] !== '`') continue;
+			const tableIndexes = tokens[i - 1]?.type === 'DOT' ? indexesByTable.get(tokens[i - 2]?.text) : undefined;
+			const index = tableIndexes?.get(token.text) ?? firstIndexes.get(token.text);
+			if (index === undefined) continue;
+			finalSql += `${sqlStatement.slice(copiedTo, token.start)}[${index}]`;
+			copiedTo = token.end;
 		}
-		return finalSql;
+		return finalSql + sqlStatement.slice(copiedTo);
 	}
 
 	/**

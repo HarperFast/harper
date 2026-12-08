@@ -246,6 +246,11 @@ describe('SQL parser', function () {
 						if (!token.type.endsWith('STRING')) return out + input.slice(at);
 						out += input.slice(at, at + token.end);
 						at += token.end;
+					} else if (input[at] === '`') {
+						const token = tokenize(input.slice(at))[0];
+						const length = token.type === 'BRALITERAL' || token.type === 'JAVASCRIPT' ? token.end : 1;
+						out += input.slice(at, at + length);
+						at += length;
 					} else if (input.startsWith('/*x*/', at)) {
 						at += 5;
 					} else if (input.startsWith('--', at)) {
@@ -256,13 +261,13 @@ describe('SQL parser', function () {
 				}
 				return out;
 			};
-			const pieces = ["'", '"', '\\', 'a', '\n', '/*x*/', '--y'];
 			const mismatches = [];
-			const visit = (text, left) => {
+			const visit = (pieces, text, left) => {
 				if (uncomment(text) !== expected(text)) mismatches.push(text);
-				if (left > 0) for (const piece of pieces) visit(text + piece, left - 1);
+				if (left > 0) for (const piece of pieces) visit(pieces, text + piece, left - 1);
 			};
-			visit('', 7);
+			visit(["'", '"', '\\', 'a', '\n', '/*x*/', '--y'], '', 7);
+			visit(["'", '"', '`', 'a', '\n', '/*x*/', '--y'], '', 7);
 			assert.deepStrictEqual(mismatches, []);
 		});
 
@@ -297,6 +302,24 @@ describe('SQL parser', function () {
 			}
 			assert.strictEqual(uncomment('SELECT x/**/ARRAY[/* c */] FROM t'), 'SELECT xARRAY[/* c */] FROM t');
 			assert.strictEqual(tokenize('xARRAY[/* c */]')[1].type, 'BRALITERAL');
+		});
+
+		it('are removed after a backticked name that holds a quote, and kept in the strings after it', function () {
+			assert.strictEqual(
+				uncomment('UPDATE dev.t SET `a"b` = 1, c = \'"/*\' WHERE id = 1 OR c = \'*/\' -- "\n/* " */'),
+				"UPDATE dev.t SET `a\"b` = 1, c = '\"/*' WHERE id = 1 OR c = '*/' \n"
+			);
+			const update = first("UPDATE dev.t SET `a\"b` = 1, c = '\"/*' WHERE id = 1 OR c = '*/'");
+			assert.strictEqual(update.columns[0].column.columnid, 'a"b');
+			assert.strictEqual(update.columns[1].expression.value, '"/*');
+			assert.strictEqual(update.where.op, 'OR');
+		});
+
+		it('are kept in a backticked JavaScript literal, and removed after a backtick that opens no token', function () {
+			assert.strictEqual(uncomment('SELECT ``a--b "`` /* c */ FROM t'), 'SELECT ``a--b "``  FROM t');
+			assert.strictEqual(uncomment("SELECT ` 'a' /* c */ FROM t"), "SELECT ` 'a'  FROM t");
+			assert.strictEqual(uncomment('SELECT 1 AS `a--b`, `c` -- d'), 'SELECT 1 AS `a--b`, `c` ');
+			assert.strictEqual(uncomment('SELECT 1 /* c */ ` -- d'), 'SELECT 1  ` ');
 		});
 
 		it('are kept in a backticked name from a bracket to the closing backtick', function () {
