@@ -23,6 +23,12 @@ const noteCutKeys = source.slice(noteStart, source.indexOf('};', noteStart) + 2)
 assert(noteStart >= 0);
 const realPerformanceNow = performance.now.bind(performance);
 
+/** One skipped-progress update, just below `key`: the resume point advances up to a held key but never reaches it. */
+function assertJustBelow(sent, key) {
+	assert.equal(sent.length, 1, JSON.stringify(sent));
+	assert(sent[0][1] < key && sent[0][1] > key - 1, String(sent[0][1]));
+}
+
 function createSender() {
 	const socket = new EventEmitter();
 	socket.writableNeedDrain = false;
@@ -180,18 +186,18 @@ describe('replication sender yield budget on the main-thread fallback', function
 		assert.deepEqual(sender.sent, []);
 	});
 
-	it('does not publish skipped progress at or past a transaction withheld on this connection', async () => {
+	it('publishes skipped progress up to, never at or past, a transaction withheld on this connection', async () => {
 		sender.skipAuditRecord();
 		sender.state.heldKeys.add(sender.state.currentSequenceId - 100);
 		await clock.tickAsync(300);
-		assert.deepEqual(sender.sent, []);
+		assertJustBelow(sender.sent, sender.state.currentSequenceId - 100);
 	});
 
 	it('does not publish skipped progress at exactly the withheld key', async () => {
 		sender.skipAuditRecord();
 		sender.state.heldKeys.add(sender.state.currentSequenceId);
 		await clock.tickAsync(300);
-		assert.deepEqual(sender.sent, []);
+		assertJustBelow(sender.sent, sender.state.currentSequenceId);
 	});
 
 	it('does not publish the key of a cut transaction whose read part was only skipped records', async () => {
@@ -200,7 +206,7 @@ describe('replication sender yield budget on the main-thread fallback', function
 			corruptFrameStop: { breaks: 1, truncatedVersions: new Set([sender.state.currentSequenceId]) },
 		};
 		await clock.tickAsync(300);
-		assert.deepEqual(sender.sent, []);
+		assertJustBelow(sender.sent, sender.state.currentSequenceId);
 	});
 
 	it('keeps a cut key noted after the scan once the stopped range is cleared', async () => {
@@ -211,7 +217,7 @@ describe('replication sender yield budget on the main-thread fallback', function
 		sender.state.auditLogIterable = undefined;
 		sender.skipAuditRecord();
 		await clock.tickAsync(300);
-		assert.deepEqual(sender.sent, []);
+		assertJustBelow(sender.sent, sender.state.currentSequenceId);
 	});
 
 	it('publishes only what preceded a transaction it is still reading', async () => {
@@ -250,7 +256,8 @@ describe('replication sender yield budget on the main-thread fallback', function
 		state.currentSequenceId = 2000;
 		sender.skipAuditRecord();
 		await clock.tickAsync(300);
-		assert.deepEqual(sender.sent, []);
+		// at a mid-log break nothing is sent past the key, so the resume point stops just below it, not where it was
+		assertJustBelow(sender.sent, key);
 	});
 
 	it('does not hold a key withheld from the recovery range against the live cursor', async () => {

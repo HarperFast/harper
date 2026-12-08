@@ -8,6 +8,8 @@ import {
 	cutByCorruptFrame,
 	addCutKeys,
 	skippedProgressCursor,
+	cursorBelowHeldKeys,
+	cursorBelowFloor,
 	sequenceAfterWithheld,
 	ownLogAppendAnchor,
 	ownLogFilterStart,
@@ -118,10 +120,17 @@ describe('skipped-record progress around a withheld or cut transaction', () => {
 		assert.deepStrictEqual([...keys].sort(), [T, T + 5]);
 	});
 
-	it('reports nothing at or past a held key the sent cursor has not passed', () => {
-		assert.strictEqual(skippedProgressCursor(T + 10, T + 5, 0, T - 20, new Set([T])), undefined);
-		assert.strictEqual(skippedProgressCursor(T, T - 5, 0, T - 20, new Set([T])), undefined);
+	it('reports up to, never at or past, a held key the sent cursor has not passed', () => {
+		assert.strictEqual(skippedProgressCursor(T + 10, T + 5, 0, T - 20, new Set([T])), cursorBelowFloor(T));
+		assert.strictEqual(skippedProgressCursor(T, T - 5, 0, T - 20, new Set([T])), cursorBelowFloor(T));
 		assert.strictEqual(skippedProgressCursor(T - 1, T - 5, 0, T - 20, new Set([T])), T - 1);
+	});
+
+	it('bounds a floor-certification cursor another log raised past a key a boundary fallback withheld', () => {
+		// withheld K, then a skipped record keyed K3 > K raised the cursor before the fallback rebuilt the range
+		assert.strictEqual(cursorBelowHeldKeys(T + 300, T - 20, new Set([T])), cursorBelowFloor(T));
+		assert.strictEqual(cursorBelowHeldKeys(T + 300, T + 1, new Set([T])), T + 300, 'a sent frame passed it');
+		assert.strictEqual(cursorBelowHeldKeys(T + 300, T - 20, new Set()), T + 300);
 	});
 
 	it('stays below a transaction still being read, since its rest can yet be cut', () => {

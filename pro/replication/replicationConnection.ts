@@ -3451,9 +3451,22 @@ export function addCutKeys(range: any, keys: Set<number>, passed = 0): void {
 }
 
 /**
+ * Keeps a reported cursor below the lowest withheld or cut key no sent frame has passed, so a peer resuming by key
+ * cannot pass it, while its resume point still advances up to it. Keys a sent frame passed are pruned.
+ */
+export function cursorBelowHeldKeys(cursor: number, sentSequenceId: number | undefined, heldKeys: Set<number>): number {
+	const sent = sentSequenceId || 0;
+	let lowest = Infinity;
+	for (const key of heldKeys) {
+		if (key <= sent) heldKeys.delete(key);
+		else if (key < lowest) lowest = key;
+	}
+	return lowest <= cursor ? cursorBelowFloor(lowest) : cursor;
+}
+
+/**
  * A transaction still being read can yet be cut, and append order is not key order, so while one is open (keyed
- * `openTransactionKey`) the report stays below it and below the cursor it raised. Nothing is reported at or past a
- * withheld or cut key that no sent frame has passed.
+ * `openTransactionKey`) the report stays below it and below the cursor it raised.
  */
 export function skippedProgressCursor(
 	currentSequenceId: number,
@@ -3461,17 +3474,12 @@ export function skippedProgressCursor(
 	openTransactionKey: number,
 	sentSequenceId: number | undefined,
 	heldKeys: Set<number>
-): number | undefined {
+): number {
 	const cursor =
 		openTransactionKey > 0
 			? Math.min(sequenceBeforeAdvance, currentSequenceId, cursorBelowFloor(openTransactionKey))
 			: currentSequenceId;
-	const sent = sentSequenceId || 0;
-	for (const key of heldKeys) {
-		if (key <= sent) heldKeys.delete(key);
-		else if (key <= cursor) return undefined;
-	}
-	return cursor;
+	return cursorBelowHeldKeys(cursor, sentSequenceId, heldKeys);
 }
 
 /** A withheld transaction's key must not stay the cursor: a skipped-record update would report it as sent. */
@@ -10398,10 +10406,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 											heldKeys
 										);
 										// check to see if we are too far behind, but if so, send a sequence update
-										if (
-											cursor !== undefined &&
-											(sentSequenceId || 0) + SKIPPED_MESSAGE_SEQUENCE_UPDATE_DELAY / 2 < cursor
-										) {
+										if ((sentSequenceId || 0) + SKIPPED_MESSAGE_SEQUENCE_UPDATE_DELAY / 2 < cursor) {
 											if (DEBUG_MODE) logger.trace?.(connectionId, 'sending skipped sequence update', cursor);
 											ws.send(encode([SEQUENCE_ID_UPDATE, cursor]));
 										}
@@ -10985,7 +10990,14 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 										(rising ??= new Map()).set(name, encoded);
 									}
 									if (!rising || closed || wsClosed) return;
-									ws.send(encode([SEQUENCE_ID_UPDATE, currentSequenceId, Object.fromEntries(rising)]));
+									// the receiver resumes from this cursor too, so it stays below a withheld key
+									ws.send(
+										encode([
+											SEQUENCE_ID_UPDATE,
+											cursorBelowHeldKeys(currentSequenceId, sentSequenceId, heldKeys),
+											Object.fromEntries(rising),
+										])
+									);
 									for (const [name, encoded] of rising) {
 										if (encoded === 0) {
 											revokedSent.add(name + '\0' + (lastKnownGenerations.get(name) ?? ''));
