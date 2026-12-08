@@ -13450,7 +13450,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			liveRepairBlockedBySweep(sweepDelivery, getFileId(repairTarget), stream.blob && getFileId(stream.blob), true);
 		if (!blockedBySweep && stream.blob && inPlaceRepairedBlobs.has(stream.blob)) {
 			// Another record now may reference the repaired file, so the repair can no longer judge it by its own row.
-			if (id !== stream.inPlaceRecordId) stream.inPlaceShared = true;
+			if (id !== stream.inPlaceRecordId || tableName !== stream.inPlaceTable) stream.inPlaceShared = true;
 			if (!sweepDelivery && stream.sweepSettled) holdForSweepRepair(stream, copyFrameIndex);
 			return stream.blob;
 		}
@@ -13513,6 +13513,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				inPlaceRepairedBlobs.add(repairTarget);
 				repairingInPlace = true;
 				stream.inPlaceRecordId = id;
+				stream.inPlaceTable = tableName;
 			}
 		}
 		if (!localBlob) {

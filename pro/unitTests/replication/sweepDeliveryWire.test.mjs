@@ -67,7 +67,7 @@ async function until(predicate, what = 'condition') {
 
 describe('repair_blob_data sweep deliveries on a live replication link', function () {
 	this.timeout(30_000);
-	let Images, socket, session;
+	let Images, Thumbs, socket, session;
 	let requestId = 500;
 
 	const linkBlobFailures = () =>
@@ -85,6 +85,15 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 		Images = table({
 			database: DATABASE,
 			table: 'Images',
+			attributes: [
+				{ name: 'id', isPrimaryKey: true },
+				{ name: 'image', type: 'Blob' },
+			],
+			audit: true,
+		});
+		Thumbs = table({
+			database: DATABASE,
+			table: 'Thumbs',
 			attributes: [
 				{ name: 'id', isPrimaryKey: true },
 				{ name: 'image', type: 'Blob' },
@@ -480,6 +489,33 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 		await fetched.blobsSettled;
 		const queued = getBlobHoldStateForTesting(Images.primaryStore.rootStore, getFileId(target)).pendingReclamation;
 		assert.equal(queued, false, 'the repair gave back a file another record joined');
+	});
+
+	it('keeps a repaired file a same-key record of another table joined', async () => {
+		const { answer, chunks } = await servedAnswer();
+		const target = await storedBlob();
+		unlinkSync(getFilePathForBlob(target));
+		const sweep = session.getRecord({
+			table: Images,
+			id: 'img',
+			blobRepairOnly: true,
+			repairTargets: [target],
+			repairVersion: answer.version,
+			repairOrigin: answer.originNode,
+		});
+		reply(answer, []);
+		const fetched = await sweep;
+		const structure = socket.sent.find((frame) => frame[0] === TABLE_FIXED_STRUCTURE)[1];
+		socket.emit('message', encode([TABLE_FIXED_STRUCTURE, structure, Thumbs.tableId, Thumbs.tableName]));
+		await new Promise((resolve) => setImmediate(resolve));
+		const thumb = session.getRecord({ table: Thumbs, id: 'img', blobRepairOnly: true });
+		reply(answer, []);
+		await thumb;
+		await Images.put({ id: 'img', image: createBlob(Buffer.alloc(BLOB_SIZE, 9)) });
+		for (const chunk of chunks) socket.emit('message', encode(chunk));
+		await fetched.blobsSettled;
+		const queued = getBlobHoldStateForTesting(Images.primaryStore.rootStore, getFileId(target)).pendingReclamation;
+		assert.equal(queued, false, 'the repair gave back a file a record of another table joined');
 	});
 
 	it('keeps a repaired file when its table cannot be found', async () => {
