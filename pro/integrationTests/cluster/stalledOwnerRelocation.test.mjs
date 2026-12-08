@@ -206,8 +206,7 @@ suite('Stalled-owner subscription relocation (harper#4923)', { timeout: 450_000 
 		);
 
 		// Once the injector self-resumes the old owner, it drains its queue: the retired subscription's socket
-		// close and late reports, which carry the retired assignment and must be fenced. The subscription must
-		// stay on the new owner and keep replicating.
+		// close and late reports, which carry the retired assignment and must be fenced.
 		const resumedThreadId = stalledThreadId;
 		stalledThreadId = undefined;
 		const resumeDeadline = stallArmedAt + SELF_RESUME_MS + 3_000; // +3s covers the ~1s arm-to-block skew

@@ -243,7 +243,8 @@ describe('a placed connection’s reports against the retired-owner fence', () =
 		created = [];
 		reports = [];
 		requests = [];
-		// Without a socket, placement seeds the replicator's connection cache the way production does.
+		// Stubbed, not real: subscribeToNode would otherwise dial an unreachable peer, and the report handlers
+		// are only assigned by startOnMainThread. Placement still seeds the replicator's cache as in production.
 		NodeReplicationConnection.prototype.connect = function () {
 			created.push(this);
 			return Promise.resolve();
@@ -255,8 +256,11 @@ describe('a placed connection’s reports against the retired-owner fence', () =
 	});
 	afterEach(async () => {
 		NodeReplicationConnection.prototype.connect = realConnect;
-		for (const request of requests) await unsubscribeFromNode(request);
-		Object.assign(subscriptionManager, saved);
+		try {
+			for (const request of requests) await unsubscribeFromNode(request);
+		} finally {
+			Object.assign(subscriptionManager, saved);
+		}
 	});
 
 	function place(assignment) {
@@ -292,8 +296,8 @@ describe('a placed connection’s reports against the retired-owner fence', () =
 	it('carries its placement’s assignment on a connect report', async () => {
 		const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
 		await once(server, 'listening');
+		const connection = place(6);
 		try {
-			const connection = place(6);
 			connection.url = `ws://127.0.0.1:${server.address().port}`;
 			await realConnect.call(connection);
 			const deadline = Date.now() + 2_000;
@@ -302,11 +306,11 @@ describe('a placed connection’s reports against the retired-owner fence', () =
 				await new Promise((resolve) => setTimeout(resolve, 10));
 			}
 			assertFenced(reports.find(({ handler }) => handler === 'connectedToNode'));
+		} finally {
 			// The close reports asynchronously, so let it land while the handlers are still captured.
-			const closed = once(connection.socket, 'close');
+			const closed = connection.socket && once(connection.socket, 'close');
 			await unsubscribeFromNode(requests.pop());
 			await closed;
-		} finally {
 			for (const client of server.clients) client.terminate();
 			server.close();
 		}
