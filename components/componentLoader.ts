@@ -1350,9 +1350,6 @@ export async function loadComponent(
 		}
 
 		compName = parentCompName;
-		// Past its env gate and through its plugins: an application-level failure from an earlier load
-		// no longer holds on this thread.
-		if (!isRoot) componentLifecycle.completed(basename(componentDirectory));
 		if (isMainThread && !watchesSetup && autoReload) {
 			let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 			let restarting = false; // a reload cycle (loadComponentDirectories + restartWorkers) is in flight
@@ -1401,6 +1398,7 @@ export async function loadComponent(
 				applicationScope
 			);
 			loadedPaths.set(resolvedFolder, extensionModule);
+			if (!isRoot) componentLifecycle.completed(basename(componentDirectory));
 			return extensionModule;
 		}
 		const componentFunctionalityValues = Object.values(componentFunctionality);
@@ -1413,6 +1411,8 @@ export async function loadComponent(
 			(getWorkerIndex() === 0 ? console : harperLogger).error(errorMessage);
 			componentLifecycle.failed(basename(componentDirectory), errorMessage);
 			noteBootFailure(loadingApplication, basename(componentDirectory), errorMessage);
+		} else if (!isRoot) {
+			componentLifecycle.completed(basename(componentDirectory));
 		}
 
 		for (const [componentName, functionality] of Object.entries(componentFunctionality)) {

@@ -12,6 +12,9 @@ const status = require('#src/server/status/index');
 
 const { componentStatusRegistry, crossThreadCollector } = statusInternal;
 const setDrain = (value) => env.setProperty(CONFIG_PARAMS.STATUS_DRAINONLOADFAILURE, value);
+// Main's failures count only when main serves requests itself; this process has no HTTP workers.
+const setThreadCount = (value) => env.setProperty(CONFIG_PARAMS.THREADS_COUNT, value);
+const originalThreadCount = env.get(CONFIG_PARAMS.THREADS_COUNT);
 const availability = () => status.get({ id: 'availability' });
 const freshAvailability = () => {
 	status.resetLoadFailuresCache();
@@ -22,6 +25,7 @@ describe('availability with drainOnLoadFailure', () => {
 	beforeEach(async () => {
 		componentStatusRegistry.reset();
 		setDrain(true);
+		setThreadCount(0);
 		status.resetLoadFailuresCache();
 		await status.set({ id: 'availability', status: 'Available' });
 	});
@@ -29,6 +33,7 @@ describe('availability with drainOnLoadFailure', () => {
 	afterEach(async () => {
 		componentStatusRegistry.reset();
 		setDrain(undefined);
+		setThreadCount(originalThreadCount);
 		status.resetLoadFailuresCache();
 		await status.clear({ id: 'availability' });
 	});
@@ -103,7 +108,8 @@ describe('availability with drainOnLoadFailure', () => {
 			assert.strictEqual(result.message, 'Failed to load: app.jsResource');
 		});
 
-		it('ignores a failure only main recorded once a worker answers', async () => {
+		it('ignores a failure only main recorded when the node has HTTP workers', async () => {
+			setThreadCount(2);
 			threadStatuses = [
 				['app@main', entry('error', { loadFailed: true })],
 				['app@worker-1', entry('healthy')],
@@ -111,7 +117,19 @@ describe('availability with drainOnLoadFailure', () => {
 			assert.strictEqual((await availability())?.status, 'Available');
 		});
 
-		it('counts a failure main recorded when no worker answers', async () => {
+		it('ignores it even in a collection only main answered', async () => {
+			setThreadCount(2);
+			threadStatuses = [['app@worker-1', entry('healthy')]];
+			assert.strictEqual((await freshAvailability())?.status, 'Available');
+			complete = false;
+			threadStatuses = [['app@main', entry('error', { loadFailed: true })]];
+			await delay(2100);
+			await availability();
+			await delay(0);
+			assert.strictEqual((await availability())?.status, 'Available');
+		});
+
+		it('counts a failure main recorded when main serves requests', async () => {
 			threadStatuses = [['app@main', entry('error', { loadFailed: true })]];
 			const result = await availability();
 			assert.strictEqual(result?.status, 'Unavailable');

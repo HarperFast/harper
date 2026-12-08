@@ -20,7 +20,7 @@
 				"drainOnLoadFailure": {
 					"type": "boolean",
 					"default": false,
-					"description": "Report the availability status as Unavailable while any thread has a component whose last load failed."
+					"description": "Report the availability status as Unavailable while an HTTP worker thread (or the main thread, with threads.count 0) has a component whose last load failed."
 				},
 				"healthChecks": {
 					"type": "object",

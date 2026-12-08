@@ -9,6 +9,7 @@ import { buildHierarchy, type StatusNode } from '../../components/status/hierarc
 import { restartNeeded } from '../../components/requestRestart.ts';
 import { sendItcEvent } from '../threads/itc.ts';
 import { onMessageByType, workers } from '../threads/manageThreads.ts';
+import { configuredHttpThreadCount } from '../threads/workerPools.ts';
 import { CONFIG_PARAMS, ITC_EVENT_TYPES, THREAD_TYPES } from '../../utility/hdbTerms.ts';
 import * as env from '../../utility/environment/environmentManager.ts';
 
@@ -249,13 +250,17 @@ function refreshLoadFailures(): Promise<LoadFailureCollection> {
 	const refresh: Promise<LoadFailureCollection> = statusInternal.crossThreadCollector
 		.collectReport(statusInternal.componentStatusRegistry)
 		.then(({ statuses, complete }) => {
-			const collected = statusInternal.failedLoads(statuses);
+			const collected = statusInternal.failedLoads(statuses, configuredHttpThreadCount() === 0);
 			if (loadFailuresRefresh !== refresh) return { statuses, message: loadFailureMessage(collected) };
 			const failed = complete || !loadFailures ? collected : [...new Set([...loadFailures.failed, ...collected])];
 			const message = loadFailureMessage(failed);
 			// An incomplete first collection knows nothing of the threads that did not answer, so it is not
 			// trusted for the TTL.
-			loadFailures = { failed, message, at: complete || loadFailures ? performance.now() : -Infinity };
+			loadFailures = {
+				failed,
+				message,
+				at: complete || Number.isFinite(loadFailures?.at) ? performance.now() : -Infinity,
+			};
 			return { statuses, message };
 		})
 		.finally(() => {
