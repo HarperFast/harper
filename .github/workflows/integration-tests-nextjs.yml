@@ -56,9 +56,9 @@ jobs:
           echo "relevant=$relevant" >> "$GITHUB_OUTPUT"
           # The ecommerce job deploys a component and drives REST through auth, so it also runs for the
           # rest of the published runtime (package.json "files", plus sqlEngine/ via sqlTranslator/ and
-          # build-tools/, which builds dist/). system/ holds only committed RocksDB data, not code.
+          # build-tools/ and tsconfig*.json, which build dist/). system/ holds only committed RocksDB data, not code.
           ecommerce=$relevant
-          if echo "$changed" | grep -Eq '^(agent|bin|build-tools|json|security|sqlEngine|sqlTranslator|static|upgrade|utility|validation)/|^(index\.ts|globals\.js|schema\.graphql|config-(app|root)\.schema\.json)$|^integrationTests/components/ecommerce-template\.test\.ts$|^\.github/workflows/integration-tests-nextjs\.yml$'; then
+          if echo "$changed" | grep -Eq '^(agent|bin|build-tools|json|launchServiceScripts|security|sqlEngine|sqlTranslator|static|upgrade|utility|validation)/|^(index\.ts|globals\.js|schema\.graphql|config-(app|root)\.schema\.json|tsconfig(\.build)?\.json)$|^integrationTests/components/ecommerce-template\.test\.ts$|^\.github/workflows/integration-tests-nextjs\.yml$'; then
             ecommerce=true
           fi
           echo "ecommerce=$ecommerce" >> "$GITHUB_OUTPUT"
