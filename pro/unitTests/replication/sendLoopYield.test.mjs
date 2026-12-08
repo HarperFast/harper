@@ -47,7 +47,8 @@ function createSender() {
 		isPausedForBackPressure: false,
 		currentSequenceId: 1000,
 		sentSequenceId: 0,
-		withheldKey: 0,
+		withheldKeys: undefined,
+		cursorBelowWithheld: replication.cursorBelowWithheld,
 		skippedMessageSequenceUpdateTimer: null,
 		cutByCorruptFrame: replication.cutByCorruptFrame,
 		sequenceAfterWithheld: replication.sequenceAfterWithheld,
@@ -232,6 +233,26 @@ describe('replication sender yield budget on the main-thread fallback', function
 		assert.equal(sender.sent.length, 1, JSON.stringify(sender.sent));
 		assert(sender.sent[0][1] < 1000 && sender.sent[0][1] > 999, String(sender.sent[0][1]));
 	});
+
+	for (const order of [
+		[1000, 1200],
+		[1200, 1000],
+	])
+		it(`keeps holding the higher of two withheld keys (${order}) once a sent frame passes the lower`, async () => {
+			const { state } = sender;
+			state.sentSequenceId = 800;
+			state.auditLogIterable = { corruptFrameStop: { breaks: 1, truncatedVersions: new Set(order) } };
+			for (const key of order) {
+				state.currentTransaction = { txnLogKey: key, open: new Set([1]) };
+				assert.equal(sender.dropTransactionCutByCorruptFrame(), true);
+			}
+			state.sentSequenceId = 1020;
+			state.currentSequenceId = 1400;
+			sender.skipAuditRecord();
+			await clock.tickAsync(300);
+			assert.equal(sender.sent.length, 1, JSON.stringify(sender.sent));
+			assert(sender.sent[0][1] < 1200 && sender.sent[0][1] > 1199, String(sender.sent[0][1]));
+		});
 
 	it('lets the report pass a withheld key once a sent frame passed it', async () => {
 		const { state } = sender;
