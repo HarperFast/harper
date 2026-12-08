@@ -99,7 +99,7 @@ A client may send messages as soon as the connection opens, before Harper has au
 
 After Harper refuses a connection with one of these codes, or a resource's response ends, it reads no more messages from that connection. A client that does not answer the close frame within two seconds, or keeps sending, is disconnected.
 
-MQTT over WebSockets has the same limit before a connection is accepted, and the same disconnect when the credentials sent with the WebSocket upgrade request are rejected. A refusal of the MQTT `CONNECT` packet itself is closed as described in [MQTT Overview](../mqtt/overview.md).
+MQTT over WebSockets has the same limit before a connection is accepted, and the same disconnect when the credentials sent with the WebSocket upgrade request are rejected. A refusal of the MQTT `CONNECT` packet itself is answered with a `CONNACK`, as described in [MQTT Overview](../mqtt/overview.md).
 
 ## MQTT over WebSockets
 

@@ -135,7 +135,8 @@ A peer that ignored the close therefore filled REST's incoming queue and ended t
   millions of packets. `handlePacket` (`server/mqtt.ts`, TCP and WebSocket alike) refuses before
   its first `await`, so in the turn that parsed it, any packet that is not a CONNECT while none has
   arrived, any packet behind a CONNECT that made no session, and any second CONNECT (each would
-  start a credential check). `refuse()` stops the parser mid-message, so the rest is never parsed.
+  start a credential check). `refuse()` stops the parser mid-message, so the rest is never parsed;
+  the connection's state for this is one variable (`admission`), read once per read.
   Bytes before a complete CONNECT are capped at `MAX_BYTES_BEFORE_CONNECT`. Packets behind an
   accepted CONNECT whose session is still being set up do wait on it, uncapped (harper#5319).
 - REST chooses a connection's deserializer once, at its first message, so the path extension's type

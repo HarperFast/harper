@@ -96,7 +96,7 @@ function mqttListener() {
 		socket.pubrecSentAt = new Map();
 		socket.on = (event, handler) => (socket.handlers[event] = handler);
 		socket.removeListener = (event, handler) => {
-			if (socket.handlers[event] === handler) delete socket.handlers[event];
+			if (socket.handlers[event] === handler) socket.handlers[event] = undefined;
 		};
 		const headers = { 'sec-websocket-protocol': 'mqtt' };
 		const request = { headers: { asObject: headers, get: (name) => headers[name.toLowerCase()] }, user };

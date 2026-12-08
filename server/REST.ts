@@ -981,7 +981,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 			const withinPreVerdictBudget = preVerdictBudget();
 			let refused = false;
 			const holdFrame = (body) => {
-				if (withinPreVerdictBudget(body.length)) heldFrames.push(body);
+				if (withinPreVerdictBudget(body.length)) heldFrames?.push(body);
 				else refuse(WEBSOCKET_MESSAGE_TOO_BIG, PRE_VERDICT_LIMIT_REASON);
 			};
 			const deliver = (body) => {

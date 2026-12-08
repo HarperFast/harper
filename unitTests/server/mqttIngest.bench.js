@@ -55,7 +55,8 @@ describe('MQTT ingest of packets split across reads (bench)', function () {
 			socket.send = () => responses++;
 			socket.on = (event, handler) => (socket.handlers[event] = handler);
 			socket.removeListener = (event, handler) => {
-				if (socket.handlers[event] === handler) delete socket.handlers[event];
+				// not `delete`: that would slow every later lookup of the handler this bench times
+				if (socket.handlers[event] === handler) socket.handlers[event] = undefined;
 			};
 			listener(socket, request, Promise.resolve({ status: 200 }), () => {});
 			connections.push(socket);
