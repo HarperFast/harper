@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796716256330,
+  "lastUpdate": 1796716260879,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -41539,6 +41539,73 @@ window.BENCHMARK_DATA = {
           {
             "name": "E insert p99 — short ranges",
             "value": 51.48,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Kris Zyp",
+            "username": "kriszyp",
+            "email": "kriszyp@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "4bf132d7f7ca7abf4d931743018ebd00f4ccf633",
+          "message": "Preserve receipts and subscription bounds after late publishes (#4422)\n\n* Preserve receipts and subscription bounds after late publishes\n\nDo not add audit refs for unaudited late publishes, including retries, and\nkeep existing head locators. Preserve the subscription's requested live\nbound while replaying late refs. Only relax an absent audit head at or\nbelow the requested cursor; unreadable or missing requested history still\nrefuses resume.\n\nDispatch-Task: harper-late-publish-4384-residuals\nCo-Authored-By: GPT-5 Codex <noreply@openai.com>\n\n* Clarify unaudited replay and verify the logged retry path\n\nState the unaudited late-message history boundary, qualify the original\nrelease note, and place the new fragment in the open minor. Assert that\nsubscribe enables auditing and that the native retry retains its log base.\nCheck the retry guard only after the existing retry/replay predicate.\n\nDispatch-Task: harper-late-publish-4384-residuals\nCo-Authored-By: GPT-5 Codex <noreply@openai.com>\n\n* Clarify the audited history replay wording\n\nDispatch-Task: harper-late-publish-4384-residuals\nCo-Authored-By: GPT-5 Codex <noreply@openai.com>\n\n* Record the accepted pruned-head resume limitation\n\nKeep the single-record resume design note accurate about hidden late refs.\nCross-node release wording remains with #2928.\n\nDispatch-Task: harper-late-publish-4384-residuals\nCo-Authored-By: GPT-5 Codex <noreply@openai.com>\n\n---------\n\nCo-authored-by: GPT-5 Codex <noreply@openai.com>",
+          "timestamp": "2026-12-07T17:17:25Z",
+          "url": "https://github.com/HarperFast/harper/commit/4bf132d7f7ca7abf4d931743018ebd00f4ccf633"
+        },
+        "date": 1796716260340,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "C read p99 — read only",
+            "value": 6.98,
+            "unit": "ms"
+          },
+          {
+            "name": "B read p99 — read mostly",
+            "value": 11.47,
+            "unit": "ms"
+          },
+          {
+            "name": "B update p99 — read mostly",
+            "value": 12.27,
+            "unit": "ms"
+          },
+          {
+            "name": "A read p99 — update heavy",
+            "value": 25.76,
+            "unit": "ms"
+          },
+          {
+            "name": "A update p99 — update heavy",
+            "value": 26.27,
+            "unit": "ms"
+          },
+          {
+            "name": "F read p99 — read-modify-write",
+            "value": 25.11,
+            "unit": "ms"
+          },
+          {
+            "name": "F rmw p99 — read-modify-write",
+            "value": 49.67,
+            "unit": "ms"
+          },
+          {
+            "name": "E scan p99 — short ranges",
+            "value": 55.39,
+            "unit": "ms"
+          },
+          {
+            "name": "E insert p99 — short ranges",
+            "value": 57.68,
             "unit": "ms"
           }
         ]
