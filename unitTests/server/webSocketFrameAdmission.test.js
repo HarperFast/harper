@@ -4,13 +4,16 @@ const net = require('node:net');
 const { EventEmitter } = require('node:events');
 const { WebSocket, WebSocketServer } = require('ws');
 const mqttPacket = require('mqtt-packet');
+const { encode: encodeCbor } = require('cbor-x');
+const { pack: encodeMsgpack } = require('msgpackr');
 
 const testUtils = require('../testUtils.js');
 testUtils.preTestPrep();
 
 const { credentialRejectionError, deferCredentialRejection } = require('#src/security/deferredAuthentication');
 const { handleApplication: handleRest } = require('#src/server/REST');
-const { handleApplication: handleMqtt } = require('#src/server/mqtt');
+const { handleApplication: handleMqtt, MAX_BYTES_BEFORE_CONNECT } = require('#src/server/mqtt');
+const { Resource } = require('#src/resources/Resource');
 const {
 	PRE_VERDICT_MAX_BYTES,
 	PRE_VERDICT_MAX_FRAMES,
@@ -28,10 +31,11 @@ const MEBIBYTE = 1024 * 1024;
 
 let mountCounter = 0;
 
-function restListener({ resourceExists = true, respond } = {}) {
+function restListener({ resourceExists = true, respond, relativeURL = '/' } = {}) {
 	let listener;
 	const connects = [];
-	class Recorder {
+	// a Resource for its parsePath, which is what reads a `.cbor` extension
+	class Recorder extends Resource {
 		static connect(target, incomingMessages) {
 			const connection = { received: [], pulls: 0 };
 			connects.push(connection);
@@ -46,7 +50,7 @@ function restListener({ resourceExists = true, respond } = {}) {
 	}
 	const scope = {
 		resources: {
-			getMatch: () => (resourceExists ? { path: 'Recorder', relativeURL: '/', Resource: Recorder } : undefined),
+			getMatch: () => (resourceExists ? { path: 'Recorder', relativeURL, Resource: Recorder } : undefined),
 		},
 		options: { getAll: () => ({ webSocket: {} }) },
 		routeFor: () => ({ host: undefined, urlPath: `/ws-frame-admission-${mountCounter++}` }),
@@ -56,9 +60,9 @@ function restListener({ resourceExists = true, respond } = {}) {
 	return { listener, connects };
 }
 
-function mqttListener() {
+function mqttListener(settings = {}) {
 	let listener;
-	const mqtt = { sessions: new Set(), events: new EventEmitter() };
+	const mqtt = { sessions: new Set(), events: new EventEmitter(), ...settings };
 	mqtt.events.on('error', () => {});
 	handleMqtt({
 		options: { getAll: () => ({ webSocket: {} }) },
@@ -387,6 +391,38 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 		});
 	});
 
+	describe('REST, on a path whose extension names the content type', () => {
+		for (const [extension, encode] of [
+			['cbor', encodeCbor],
+			['msgpack', encodeMsgpack],
+		]) {
+			it(`decodes a .${extension} connection's early frames as ${extension}`, async () => {
+				const received = [];
+				const { listener } = restListener({
+					relativeURL: `/7.${extension}`,
+					// reads nothing itself: the frames were decoded before connect() parsed the path
+					respond: (connection, incomingMessages) => {
+						incomingMessages.on('data', (message) => received.push(message));
+						return (async function* () {})();
+					},
+				});
+				let admit;
+				accept = (ws, request) => listener(ws, request, new Promise((resolve) => (admit = resolve)));
+				const client = new WebSocket(`ws://127.0.0.1:${port}/Recorder/7.${extension}`);
+				openClients.push(client);
+				await withDeadline(new Promise((resolve) => client.once('open', resolve)), 'the client to connect');
+				client.send(encode({ sequence: 0, nested: { text: 'early' } }));
+				client.send(encode({ sequence: 1 }));
+				await waitFor(() => serverSockets[0].frames === 2);
+
+				admit();
+
+				await waitFor(() => received.length === 2);
+				assert.deepStrictEqual(received, [{ sequence: 0, nested: { text: 'early' } }, { sequence: 1 }]);
+			});
+		}
+	});
+
 	describe('REST, once the server has closed an admitted connection', () => {
 		it('stops pulling the response after a frame it cannot decode', async () => {
 			let release;
@@ -571,6 +607,124 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 			await waitFor(() => packets.some((packet) => packet.cmd === 'connack'));
 			client.send(mqttPacket.generate({ cmd: 'pingreq' }));
 			await waitFor(() => packets.some((packet) => packet.cmd === 'pingresp'));
+		});
+
+		describe('before a CONNECT', () => {
+			let parsed;
+			let newPacket;
+			const parserPrototype = Object.getPrototypeOf(mqttPacket.parser());
+			beforeEach(() => {
+				// every packet the server's parsers complete, from any connection
+				parsed = 0;
+				newPacket = parserPrototype._newPacket;
+				parserPrototype._newPacket = function () {
+					parsed++;
+					return newPacket.call(this);
+				};
+			});
+			afterEach(() => {
+				parserPrototype._newPacket = newPacket;
+			});
+			const PACKETS = 1_000_000;
+			const HEAP_ALLOWANCE = 64 * MEBIBYTE;
+
+			/** Sends one message to an admitted connection and returns the heap it left held, in bytes. */
+			async function heapHeldBy(client, message) {
+				const { ws } = serverSockets[0];
+				let heapAfter;
+				// after the handler's own listener, so it samples what that listener left waiting
+				await new Promise((resolve) => setImmediate(resolve));
+				ws.on('message', () => (heapAfter = process.memoryUsage().heapUsed));
+				global.gc?.();
+				const heapBefore = process.memoryUsage().heapUsed;
+				client.send(message);
+				await waitFor(() => heapAfter !== undefined);
+				return heapAfter - heapBefore;
+			}
+
+			for (const [name, packet] of [
+				['PINGREQ', mqttPacket.generate({ cmd: 'pingreq' })],
+				// acknowledgements take a path of their own, with no parser
+				['PUBACK', mqttPacket.generate({ cmd: 'puback', messageId: 1 })],
+			]) {
+				it(`closes a connection whose first message is a million ${name} packets, and handles none`, async () => {
+					const listener = mqttListener();
+					accept = (ws, request) => listener(ws, request, Promise.resolve(), () => {});
+					const client = await connectClient('/', 'mqtt');
+					client.removeAllListeners('message');
+					let answers = 0;
+					client.on('message', () => answers++);
+					const message = Buffer.alloc(packet.length * PACKETS);
+					for (let offset = 0; offset < message.length; offset += packet.length) packet.copy(message, offset);
+
+					const held = await heapHeldBy(client, message);
+
+					await client.closed;
+					assert.ok(parsed <= 1, `parsed ${parsed} packets from a connection that sent no CONNECT`);
+					assert.strictEqual(answers, 0);
+					assert.ok(held < HEAP_ALLOWANCE, `the message left ${held} bytes of heap held`);
+				});
+			}
+
+			it('stops at the first packet behind a CONNECT it refused', async () => {
+				const listener = mqttListener({ requireAuthentication: true });
+				accept = (ws, request) => listener(ws, request, Promise.resolve(), () => {});
+				const client = await connectClient('/', 'mqtt');
+				client.removeAllListeners('message');
+				const packets = [];
+				const parser = mqttPacket.parser({ protocolVersion: 4 });
+				parser.on('packet', (packet) => packets.push(packet));
+				client.on('message', (data) => parser.parse(data));
+				const ping = mqttPacket.generate({ cmd: 'pingreq' });
+				const pings = Buffer.alloc(ping.length * PACKETS);
+				for (let offset = 0; offset < pings.length; offset += ping.length) ping.copy(pings, offset);
+
+				const held = await heapHeldBy(client, Buffer.concat([connectPacket('frame-admission-refused'), pings]));
+
+				await client.closed;
+				// the CONNECT, the packet that ended it, and the CONNACK this test's own parser read
+				assert.ok(parsed <= 3, `parsed ${parsed} packets behind a refused CONNECT`);
+				assert.ok(!packets.some((packet) => packet.cmd === 'pingresp'));
+				assert.ok(held < HEAP_ALLOWANCE, `the message left ${held} bytes of heap held`);
+			});
+
+			it('closes a connection whose CONNECT is still incomplete past the byte limit', async () => {
+				const listener = mqttListener();
+				accept = (ws, request) => listener(ws, request, Promise.resolve(), () => {});
+				const client = await connectClient('/', 'mqtt');
+				// a CONNECT header announcing 64 MiB, which then arrives a mebibyte at a time
+				client.send(Buffer.from([0x10, 0x80, 0x80, 0x80, 0x20]));
+				let sent = 0;
+				client.on('error', () => {});
+				while (client.readyState === WebSocket.OPEN && sent <= MAX_BYTES_BEFORE_CONNECT + MEBIBYTE) {
+					client.send(Buffer.alloc(MEBIBYTE));
+					sent += MEBIBYTE;
+					await new Promise((resolve) => setImmediate(resolve));
+				}
+
+				await client.closed;
+				assert.ok(serverSockets[0].bytes <= MAX_BYTES_BEFORE_CONNECT + 2 * MEBIBYTE);
+				assert.strictEqual(parsed, 0);
+			});
+
+			it('serves a CONNECT and the packets behind it in one message on an admitted connection', async () => {
+				const listener = mqttListener();
+				accept = (ws, request) => listener(ws, request, Promise.resolve(), () => {});
+				const client = await connectClient('/', 'mqtt');
+				client.removeAllListeners('message');
+				const packets = [];
+				const parser = mqttPacket.parser({ protocolVersion: 4 });
+				parser.on('packet', (packet) => packets.push(packet));
+				client.on('message', (data) => parser.parse(data));
+				// past the verdict, so nothing here is a held frame
+				await new Promise((resolve) => setImmediate(resolve));
+				const pings = Buffer.concat(Array.from({ length: 200 }, () => mqttPacket.generate({ cmd: 'pingreq' })));
+				client.send(Buffer.concat([connectPacket('frame-admission-pipelined'), pings]));
+
+				await waitFor(() => packets.filter((packet) => packet.cmd === 'pingresp').length === 200);
+				assert.strictEqual(packets[0].cmd, 'connack');
+				assert.strictEqual(packets[0].returnCode, 0);
+			});
 		});
 	});
 });

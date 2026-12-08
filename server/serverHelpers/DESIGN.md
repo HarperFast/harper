@@ -123,13 +123,23 @@ close rather than `1011 No resource was found` — which would otherwise disclos
 arrive from then on. Until the chain settles they belong to no principal, and `ws` keeps emitting
 `message` after `ws.close()` until the peer answers the close frame or its 30 s close timeout ends.
 A peer that ignored the close therefore filled REST's incoming queue and ended the worker with
-`ERR_WORKER_OUT_OF_MEMORY`. Three rules follow, for REST and MQTT-over-WebSocket alike:
+`ERR_WORKER_OUT_OF_MEMORY`. These rules follow, for REST and MQTT-over-WebSocket alike:
 
 - Frames before the verdict are counted by `preVerdictBudget()` and the connection is closed with
   1009 past it. Both listeners hold them raw (`heldFrames`) and hand them on only at admission: no
   unauthenticated byte reaches a REST deserializer, and no MQTT packet is parsed into a handler that
   waits on the verdict, which would cost far more than its bytes. The listener is swapped at
-  admission, so an admitted message pays nothing for the gate.
+  admission, so an admitted message pays nothing for the gate. MQTT's `onSocket` is given the
+  principal then (`setUser`), so no packet handler ever waits on it.
+- An admitted MQTT connection is still no session until its CONNECT, and one message can hold
+  millions of packets. `receivePacket` (`server/mqtt.ts`, TCP and WebSocket alike) refuses, in the
+  turn that parsed it, any packet that is not a CONNECT while there is no session, and `refuse()`
+  stops the parser mid-message, so the rest is never parsed. Bytes before a complete CONNECT are
+  capped at `MAX_BYTES_BEFORE_CONNECT`. Packets behind an accepted CONNECT whose session is still
+  being set up do wait on it, uncapped (harper#5319).
+- REST chooses a connection's deserializer once, at its first message, so the path extension's type
+  is resolved (`pathExtensionContentType`) before the held frames are decoded: `connect()` parses
+  the path only afterwards.
 - Every close the two listeners start themselves goes through `closeAndStopReading()`, which removes
   the message listener and terminates a peer that outlasts `REFUSED_CLOSE_GRACE_MS` or sends more
   than `REFUSED_MAX_DISCARDED_BYTES`. A bare `ws.close()` there reopens the hole. REST also rechecks

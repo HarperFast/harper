@@ -168,7 +168,8 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				// held only on a Node socket: uWS's shim has no cork, and Bun's is unverified
 				const rawSocket = ws._socket;
 				const send = !isBun && typeof rawSocket?.cork === 'function' ? holdingWriter(rawSocket, sendFrame) : sendFrame;
-				const { onMessage, onClose } = onSocket(ws, send, request, authenticated, mqttSettings);
+				// the principal is set at the verdict, before any held frame is parsed
+				const { onMessage, onClose, setUser } = onSocket(ws, send, request, undefined, mqttSettings);
 				// unparsed until the verdict: a parsed packet costs more than its bytes, and each would wait
 				// on the verdict in a handler of its own
 				let heldFrames: Buffer[] | undefined = [];
@@ -186,7 +187,8 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				});
 				ws.on('error', logWebSocketError);
 				authenticated.then(
-					() => {
+					(user) => {
+						setUser(user);
 						const admittedFrames = heldFrames;
 						// a shutdown can start the close before the verdict; the bounded listener stays
 						if (!admittedFrames || ws.readyState > WEBSOCKET_OPEN) return;
@@ -565,6 +567,8 @@ function registerShutdownDisconnect() {
  */
 const idleParsers: any[] = [];
 const MAX_IDLE_PARSERS = 64;
+/** What a connection may send before its CONNECT is complete; a CONNECT's own fields come to far less. */
+export const MAX_BYTES_BEFORE_CONNECT = 4 * 1024 * 1024;
 function newParser() {
 	const parser: any = makeParser({ protocolVersion: 5 });
 	parser.target = null;
@@ -690,6 +694,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		numberOfConnections--;
 		return {
 			onMessage() {},
+			setUser() {},
 			onClose() {
 				if (disconnected) return;
 				disconnected = true;
@@ -735,15 +740,40 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	let midPacket = false;
 	let lastReadStraddled = false;
 	let parserSettings = PARSER_SETTINGS[5];
+	// A connection has no session until its CONNECT, so until then it gets no work beyond parsing that one packet:
+	// whatever else it sends first ends it, in the turn that parsed it and with nothing waiting on it.
+	let connectReceived = false;
+	let bytesBeforeConnect = 0;
+	let refused = false;
+	// the parser inside parse(), which a refusal stops: one message can hold millions of packets
+	let parsing: any;
+	function refuse(reason: string) {
+		if (refused) return;
+		refused = true;
+		if (parsing) parsing.error = new Error(reason);
+		mqttLog.info?.(reason + ', closing connection');
+		if (socket?.destroy) socket.destroy();
+		else socket?.terminate();
+	}
+	function receivePacket(packet) {
+		if (refused) return;
+		if (!connectReceived) {
+			if (packet.cmd !== 'connect') return refuse('Received packet before connection was established');
+			connectReceived = true;
+		}
+		handlePacket(packet);
+	}
 	function onMessage(data) {
+		// a destroyed socket can still deliver what it had already read
+		if (refused) return;
 		if (!midPacket && onlyAcknowledgements(data)) {
 			// a second read in a row that ends between packets: a parser kept for a stream goes back
 			if (parser) {
 				releaseParser(parser);
 				parser = undefined;
 			}
-			for (let offset = 0; offset < data.length; offset += 4) {
-				handlePacket(acknowledgementPacket(data[offset], data.readUInt16BE(offset + 2), mqttOptions.protocolVersion));
+			for (let offset = 0; offset < data.length && !refused; offset += 4) {
+				receivePacket(acknowledgementPacket(data[offset], data.readUInt16BE(offset + 2), mqttOptions.protocolVersion));
 			}
 			return;
 		}
@@ -752,20 +782,29 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		let reading = parser;
 		if (!reading) {
 			reading = idleParsers.pop() ?? newParser();
-			reading.target = handlePacket;
+			reading.target = receivePacket;
 			reading.socket = socket;
 			reading.settings = parserSettings;
 		}
 		let remaining: number;
+		parsing = reading;
 		try {
 			remaining = reading.parse(data);
 		} finally {
+			parsing = undefined;
 			// parsing a CONNECT makes its packet, credentials included, the parser's settings: what the next packets
 			// parse by is kept instead
 			if (reading.settings !== parserSettings) reading.settings = parserSettings = parserSettingsFor(reading.settings);
 		}
 		// The parser consumes a packet's fixed header before its body arrives, so holding no bytes does not
 		// mean it is between packets; its state counter returns to 0 only once a packet is complete.
+		if (!connectReceived && (bytesBeforeConnect += data.length) > MAX_BYTES_BEFORE_CONNECT)
+			refuse('Received too much data before an MQTT CONNECT');
+		if (refused) {
+			// not pooled: it still holds the rest of the message
+			parser = undefined;
+			return;
+		}
 		midPacket = !(remaining === 0 && reading._stateCounter === 0 && !reading.error);
 		// uWS runs the close handler inside parse() when a DISCONNECT closes the socket
 		if (midPacket || lastReadStraddled) parser = disconnected ? undefined : reading;
@@ -907,13 +946,6 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	};
 
 	const handlePacket = async (packet: any) => {
-		try {
-			if (user?.then) user = await user;
-		} catch (error) {
-			socket.close?.(1008, 'Unauthorized');
-			mqttLog.info?.(error); // should already be handled elsewhere
-			return;
-		}
 		const command = packet.cmd;
 		if (session) {
 			if ((session as any).then) {
@@ -925,10 +957,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 				if (!session) return; // the client left before its CONNECT finished
 			}
 		} else if (command !== 'connect') {
-			mqttLog.info?.('Received packet before connection was established, closing connection');
-			if (socket?.destroy) socket.destroy();
-			else socket?.terminate();
-			return;
+			// a CONNECT that was refused, or is still checking its credentials, has no session either
+			return refuse('Received packet before connection was established');
 		}
 		if (draining) {
 			if (command === 'connect') return refuseDrainingConnect(connection, packet.protocolVersion, disconnected);
@@ -1295,5 +1325,11 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 				};
 		}
 	};
-	return { onMessage, onClose };
+	return {
+		onMessage,
+		onClose,
+		setUser(verdict) {
+			user = verdict;
+		},
+	};
 }

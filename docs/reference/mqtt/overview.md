@@ -137,6 +137,8 @@ On raw-TCP loopback connections, [`authentication.authorizeLocal`](../security/c
 
 Authentication is otherwise required by default (`requireAuthentication: true`). See [MQTT Configuration](./configuration) for details on disabling authentication or configuring mTLS options.
 
+The first packet on a connection must be `CONNECT`. Harper closes a connection that sends any other packet first, without a reply and without processing the rest of what it sent. <VersionBadge type="changed" version="v5.5.0" /> It also closes a connection that has sent more than 4 MiB without completing its `CONNECT` packet.
+
 ## Server Events API
 
 JavaScript components can listen for MQTT connection events via `server.mqtt.events`:

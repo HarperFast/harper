@@ -245,6 +245,23 @@ function conditionRecordId(resource, target: RequestTarget, request) {
 	}
 }
 
+// The content type a `.cbor`/`.msgpack`/`.json` path asks for, parsed as Resource parses a target. `connect()` makes
+// this parse itself, but only after the WebSocket handler has decoded the messages that arrived early, and the first
+// decoded message fixes the connection's deserializer.
+function pathExtensionContentType(resource, target: RequestTarget, request): string | undefined {
+	if (resource.directURLMapping || typeof target.id !== 'string') return;
+	const { requestedContentType } = request;
+	try {
+		request.requestedContentType = undefined;
+		resource.parsePath(target.id, request);
+		return request.requestedContentType;
+	} catch {
+		return;
+	} finally {
+		request.requestedContentType = requestedContentType;
+	}
+}
+
 function unapplied(writeCondition): boolean {
 	return Boolean(writeCondition && !writeCondition.consumed && !writeCondition.optional);
 }
@@ -957,6 +974,8 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				harperLogger.warn(errorForLog(error));
 			});
 			let deserializer;
+			// the path extension's type once the route is known, which is before any message is decoded
+			let extensionContentType: string | undefined;
 			// undecoded until the verdict: a peer whose upgrade is refused reaches no deserializer
 			let heldFrames: Buffer[] | undefined = [];
 			const withinPreVerdictBudget = preVerdictBudget();
@@ -969,10 +988,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				let data;
 				try {
 					if (!deserializer)
-						deserializer = getDeserializer(
-							request.requestedContentType ?? request.headers.asObject['content-type'],
-							false
-						);
+						deserializer = getDeserializer(extensionContentType ?? request.headers.asObject['content-type'], false);
 					data = deserializer(body);
 				} catch {
 					refuse(WEBSOCKET_INVALID_PAYLOAD, UNDECODABLE_MESSAGE_REASON);
@@ -1042,6 +1058,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					if (entry.params) Object.assign(resourceRequest, entry.params); // bind parameterised path segments
 					resourceRequest.checkPermission = request.user?.role?.permission ?? {};
 					const resource = entry.Resource;
+					extensionContentType = pathExtensionContentType(resource, resourceRequest, request);
 					const admittedFrames = heldFrames;
 					heldFrames = undefined;
 					messageListener = deliver;
