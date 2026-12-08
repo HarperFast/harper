@@ -100,6 +100,7 @@ export type Entry = {
 	version: number;
 	localTime: number;
 	expiresAt: number;
+	replicaDeadline?: number;
 	metadataFlags: number;
 	nodeId: number;
 	residencyId: number;
@@ -156,10 +157,11 @@ export const RECEIVED_IDENTITY_REF = 0x80000000;
 // copy it into an audit entry's previous refs, where it later reads as missing history. Each degrades that row to
 // the behavior before boundaries existed, and only rows that held a delete under a record-less or later write carry one.
 const COPIED_DELETE_REF = 0x40000000;
-// A resequenced write keeps the (newer) version it merged onto, so one version identifies two
-// different stored values and version equality proves nothing. The metadata word this is set in is
-// the same header word the VerificationTable reads at value offset 8 — ACTION_32_BIT is the tag
-// byte its predicate requires — so the bit is what stops the native layer vouching for the version.
+// A resequenced write keeps the (newer) version it merged onto (RocksDB) or a version no newer than it
+// (LMDB), so one version can identify two different stored values and version equality proves nothing.
+// The metadata word this is set in is the same header word the RocksDB VerificationTable reads at value
+// offset 8 — ACTION_32_BIT is the tag byte its predicate requires — so the bit is what stops the native
+// layer vouching for the version.
 export const VERSION_REUSED = constants.VERSION_NOT_UNIQUE_FLAG;
 // The bit is persisted in every resequenced record, so a rocksdb-js that moved it down onto one of
 // the flags above (or up into the tag byte) would silently change what records already on disk
@@ -177,8 +179,17 @@ if (
 // changed the body since, so no older write can (set in Table.ts). RocksDB, audited tables; clear proves
 // nothing. Record-only: harper-pro's copy walk masks it from the audit flags it mirrors.
 export const FULL_WRITE_HEAD = 0x40000;
+// Primary rows only. createAuditEntry strips this bit when a copy sender forwards row flags.
+export const HAS_REPLICA_DEADLINE = 0x200000;
+const PAYLOAD_FLAGS = HAS_EXPIRATION | HAS_RESIDENCY_ID | HAS_RESIDENCY_SLOT | HAS_NODE_ID | HAS_ADDITIONAL_AUDIT_REFS;
+if (VERSION_REUSED === HAS_REPLICA_DEADLINE) throw new Error('VERSION_REUSED collides with HAS_REPLICA_DEADLINE');
 if (VERSION_REUSED === FULL_WRITE_HEAD)
 	throw new Error(`rocksdb-js VERSION_NOT_UNIQUE_FLAG (${VERSION_REUSED}) collides with FULL_WRITE_HEAD`);
+// storage-format.md, "Primary-record null marker"
+export const NULL_RECORD = 0x80000;
+const MSGPACK_NIL = 0xc0;
+if (VERSION_REUSED === NULL_RECORD)
+	throw new Error(`rocksdb-js VERSION_NOT_UNIQUE_FLAG (${VERSION_REUSED}) collides with NULL_RECORD`);
 function versionIsReused(newVersion: number, existingEntry: { version?: number } | undefined): boolean {
 	return existingEntry?.version != null && newVersion <= existingEntry.version;
 }
@@ -211,6 +222,7 @@ export let lastValueEncoding: Buffer | undefined;
 let timestampNextEncoding = 0,
 	metadataInNextEncoding = -1,
 	expiresAtNextEncoding = -1,
+	replicaDeadlineNextEncoding: number | undefined,
 	residencyIdAtNextEncoding = 0,
 	residencySlotAtNextEncoding: number | undefined,
 	nodeIdAtNextEncoding = -1,
@@ -414,6 +426,7 @@ export class RecordEncoder extends StructonEncoder {
 				}
 				let metadata = metadataInNextEncoding;
 				const expiresAt = expiresAtNextEncoding;
+				let replicaDeadline: number | undefined;
 				const residencyId = residencyIdAtNextEncoding;
 				const residencySlot = residencySlotAtNextEncoding;
 				const nodeId = nodeIdAtNextEncoding;
@@ -426,19 +439,28 @@ export class RecordEncoder extends StructonEncoder {
 				let auditRefsToEncode = 0;
 				let logKeyRefsToDrop = 0;
 				let identityRefsToDrop = 0;
+				let writtenPayloadFlags = 0;
 				if (metadata >= 0) {
 					valueStart += 4; // make room for metadata bytes
 					metadataInNextEncoding = -1; // reset indicator to mean no metadata
 					if (expiresAt >= 0) {
 						valueStart += 8; // make room for expiration timestamp
 						expiresAtNextEncoding = -1; // reset indicator to mean no expiration
+						writtenPayloadFlags |= HAS_EXPIRATION;
 						if (!(metadata & HAS_EXPIRATION)) {
 							throw new Error('Expiration included, but not in metadata flags');
 						}
 					}
+					if (metadata & HAS_REPLICA_DEADLINE) {
+						replicaDeadline = replicaDeadlineNextEncoding;
+						if (!Number.isFinite(replicaDeadline)) throw new Error('Replica deadline missing from flagged record');
+						valueStart += 8;
+						replicaDeadlineNextEncoding = undefined;
+					}
 					if (residencyId) {
 						valueStart += 4; // make room for residency id
 						residencyIdAtNextEncoding = 0; // reset indicator to mean no residency id
+						writtenPayloadFlags |= HAS_RESIDENCY_ID;
 						if (!(metadata & HAS_RESIDENCY_ID)) {
 							throw new Error('Residency id included, but not in metadata flags');
 						}
@@ -446,11 +468,13 @@ export class RecordEncoder extends StructonEncoder {
 					if (residencySlot !== undefined) {
 						valueStart += 2;
 						residencySlotAtNextEncoding = undefined;
+						writtenPayloadFlags |= HAS_RESIDENCY_SLOT;
 						if (!(metadata & HAS_RESIDENCY_SLOT)) throw new Error('Residency slot missing its metadata flag');
 					}
 					if (nodeId >= 0) {
 						valueStart += 4; // make room for node id
 						nodeIdAtNextEncoding = -1; // reset indicator to mean no node id
+						writtenPayloadFlags |= HAS_NODE_ID;
 						if (!(metadata & HAS_NODE_ID)) {
 							throw new Error('Node id included, but not in metadata flags');
 						}
@@ -474,11 +498,19 @@ export class RecordEncoder extends StructonEncoder {
 						additionalAuditRefsNextEncoding = undefined;
 						receivedIdentityRefsNextEncoding = undefined;
 						copiedDeleteBoundaryNextEncoding = undefined;
+						writtenPayloadFlags |= HAS_ADDITIONAL_AUDIT_REFS;
 					}
+					// decode reads a payload for each of these flags, so a bare flag would shift the body into the header
+					const missingPayloadFlags = metadata & PAYLOAD_FLAGS & ~writtenPayloadFlags;
+					if (missingPayloadFlags)
+						throw new Error(
+							`Record metadata flags 0x${missingPayloadFlags.toString(16)} are set without their payload`
+						);
 				}
 				const encoded = superEncode.call(this, record, options | 2048 | valueStart); // encode with 8 bytes reserved space for txnId
-				lastValueEncoding = encoded.subarray((encoded.start || 0) + valueStart, encoded.end);
 				let position = encoded.start || 0;
+				const bodyStart = position + valueStart;
+				lastValueEncoding = encoded.subarray(bodyStart, encoded.end);
 				const dataView =
 					encoded.dataView || (encoded.dataView = new DataView(encoded.buffer, encoded.byteOffset, encoded.byteLength));
 				if (timestamp) {
@@ -496,10 +528,19 @@ export class RecordEncoder extends StructonEncoder {
 				if (blobsWereEncoded) metadata |= HAS_BLOBS;
 				if (auditRefsToEncode > 0) metadata |= HAS_ADDITIONAL_AUDIT_REFS;
 				if (metadata >= 0) {
+					metadata =
+						lastValueEncoding.length === 1 && lastValueEncoding[0] === MSGPACK_NIL
+							? metadata | NULL_RECORD
+							: metadata & ~NULL_RECORD;
 					dataView.setUint32(position, metadata | (ACTION_32_BIT << 24)); // use the extended action byte
 					position += 4;
+					if (position === bodyStart) return encoded;
 					if (expiresAt >= 0) {
 						dataView.setFloat64(position, expiresAt);
+						position += 8;
+					}
+					if (metadata & HAS_REPLICA_DEADLINE) {
+						dataView.setFloat64(position, replicaDeadline);
 						position += 8;
 					}
 					if (residencyId) {
@@ -690,6 +731,7 @@ export class RecordEncoder extends StructonEncoder {
 					nextByte = buffer[position];
 				}
 				let expiresAt,
+					replicaDeadline,
 					residencyId,
 					residencySlot,
 					nodeId,
@@ -700,17 +742,23 @@ export class RecordEncoder extends StructonEncoder {
 					if (nextByte === ACTION_32_BIT) {
 						const dataView =
 							buffer.dataView || (buffer.dataView = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength));
-						metadataFlags = dataView.getUint32(position);
+						metadataFlags = dataView.getUint32(position) & ~NULL_RECORD;
 						position += 4;
 					} else {
 						metadataFlags = nextByte | (buffer[position + 1] << 5);
 						position += 2;
 					}
-					if (metadataFlags & HAS_EXPIRATION) {
+					if (metadataFlags & (HAS_EXPIRATION | HAS_REPLICA_DEADLINE)) {
 						const dataView =
 							buffer.dataView || (buffer.dataView = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength));
-						expiresAt = dataView.getFloat64(position);
-						position += 8;
+						if (metadataFlags & HAS_EXPIRATION) {
+							expiresAt = dataView.getFloat64(position);
+							position += 8;
+						}
+						if (metadataFlags & HAS_REPLICA_DEADLINE) {
+							replicaDeadline = dataView.getFloat64(position);
+							position += 8;
+						}
 					}
 					if (metadataFlags & HAS_RESIDENCY_ID) {
 						// we need to read the residency id
@@ -771,6 +819,7 @@ export class RecordEncoder extends StructonEncoder {
 					size: end - start,
 					value,
 				} as any;
+				if (replicaDeadline !== undefined) lastMetadata.replicaDeadline = replicaDeadline;
 				if (residencySlot !== undefined) lastMetadata.residencySlot = residencySlot;
 				if (this.isRocksDB) return lastMetadata;
 				return value;
@@ -843,6 +892,7 @@ export function handleLocalTimeForGets(store, rootStore) {
 			entry.metadataFlags = lastMetadata[METADATA];
 			entry.localTime = lastMetadata.localTime;
 			entry.residencyId = lastMetadata.residencyId;
+			if (lastMetadata.replicaDeadline !== undefined) entry.replicaDeadline = lastMetadata.replicaDeadline;
 			if (lastMetadata.residencySlot !== undefined) entry.residencySlot = lastMetadata.residencySlot;
 			entry.nodeId = lastMetadata.nodeId;
 			entry.additionalAuditRefs = lastMetadata.additionalAuditRefs;
@@ -901,6 +951,7 @@ export function handleLocalTimeForGets(store, rootStore) {
 				entry.metadataFlags = lastMetadata[METADATA];
 				entry.localTime = lastMetadata.localTime;
 				entry.residencyId = lastMetadata.residencyId;
+				if (lastMetadata.replicaDeadline !== undefined) entry.replicaDeadline = lastMetadata.replicaDeadline;
 				if (lastMetadata.residencySlot !== undefined) entry.residencySlot = lastMetadata.residencySlot;
 				entry.nodeId = lastMetadata.nodeId;
 				entry.additionalAuditRefs = lastMetadata.additionalAuditRefs;
@@ -997,8 +1048,16 @@ export function setNextEncoding(
 	expiresAt = -1,
 	nodeId = -1,
 	residencyId = 0,
-	residencySlot?: number
+	residencySlot?: number,
+	replicaDeadline?: number,
+	auditRefs?: Pick<Entry, 'additionalAuditRefs' | 'receivedIdentityRefs' | 'copiedDeleteBoundary'>
 ) {
+	replicaDeadlineNextEncoding = replicaDeadline;
+	additionalAuditRefsNextEncoding =
+		auditRefs?.additionalAuditRefs?.length > 0 ? auditRefs.additionalAuditRefs : undefined;
+	receivedIdentityRefsNextEncoding =
+		auditRefs?.receivedIdentityRefs?.length > 0 ? auditRefs.receivedIdentityRefs : undefined;
+	copiedDeleteBoundaryNextEncoding = auditRefs?.copiedDeleteBoundary;
 	timestampNextEncoding = timestamp;
 	metadataInNextEncoding = metadata;
 	expiresAtNextEncoding = expiresAt;
@@ -1017,6 +1076,7 @@ export function clearNextEncoding() {
 	timestampNextEncoding = 0;
 	metadataInNextEncoding = -1;
 	expiresAtNextEncoding = -1;
+	replicaDeadlineNextEncoding = undefined;
 	nodeIdAtNextEncoding = -1;
 	residencyIdAtNextEncoding = 0;
 	residencySlotAtNextEncoding = undefined;
@@ -1074,12 +1134,13 @@ export function recordUpdater(
 				: NO_TIMESTAMP;
 		const expiresAt = options?.expiresAt;
 		if (expiresAt >= 0) assignMetadata |= HAS_EXPIRATION;
+		replicaDeadlineNextEncoding = options?.replicaDeadline;
+		if (replicaDeadlineNextEncoding !== undefined) assignMetadata |= HAS_REPLICA_DEADLINE;
 		metadataInNextEncoding = assignMetadata;
 		expiresAtNextEncoding = expiresAt;
 		const auditExpiresAt = options?.auditExpiresAt ?? expiresAt;
 		// A rewrite of the unchanged value keeps the row's own answer: its version still identifies that value.
 		if (
-			isRocksDB &&
 			record !== undefined &&
 			(options?.unchangedValue
 				? existingEntry?.metadataFlags & VERSION_REUSED

@@ -120,7 +120,7 @@ Each step prints `[OK]` or `[FAIL]` with a short detail line. Exit code is `0` o
 
 ```bash
 $ harper mcp doctor --target https://node.example.com:9926 --bearer $TOKEN
-[OK  ] initialize - session=ab12... protocol=2025-06-18
+[OK  ] initialize - session=ab12... protocol=2025-11-25
 [OK  ] tools/list - 14 tool(s) visible
 [OK  ] session cleanup
 

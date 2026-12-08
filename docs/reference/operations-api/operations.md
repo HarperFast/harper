@@ -106,15 +106,14 @@ The response also includes the table's ordinary schema and storage metadata. The
 
 #### Replicas
 
-<VersionBadge version="v5.4.0" />
+<VersionBadge version="v5.4.0" /> <VersionBadge type="changed" version="v5.5.0" />
 
-A table that has kept [local replicas](../database/schema.md#replicaexpiration-and-replicarefreshfraction) on this node reports how much of it is cache. The fields are absent on a table that never kept one, on LMDB, and when the request sets `skip_record_count`.
+An indexed RocksDB table whose sharding policy admits [local replicas](../database/schema.md#replicaexpiration-and-replicarefreshfraction) reports the last completed cleanup pass’s tally. Until its first full pass after startup the node omits both fields. Later admissions and demotions can make the tally stale. Set `exact_count: true` to walk every primary row on this node and obtain the current count, including zero for an empty table. Set `skip_record_count` to omit the record and replica counts and their scans.
 
-| Field                     | Description                                                                                                                                                                                                                                    |
-| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `replica_count`           | Replicas this node holds of the table's records, counted from their deadlines, so one whose row was lost in a crash can count until its deadline passes. Estimated on large tables, like `record_count`; `"exact_count": true` counts them all |
-| `estimated_replica_range` | The range of an estimated `replica_count`; absent when the count is exact                                                                                                                                                                      |
-| `replica_size_estimate`   | Estimated bytes of those replicas: the average size of up to 100 of their rows, blobs included, times the count. A rough figure, since the rows sampled are the first by key                                                                   |
+| Field                   | Description                                                                                                                        |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `replica_count`         | Number of primary rows carrying the replica flag on this node, from the last complete cleanup pass or the requested exact scan.    |
+| `replica_size_estimate` | Average stored size of the first 100 replicas by key (or all replicas if fewer), including blobs, multiplied by the replica count. |
 
 See [Local replicas under storage pressure](../database/storage-tuning.md#local-replicas-under-storage-pressure).
 
@@ -296,6 +295,8 @@ Deletes records by primary key values.
 }
 ```
 
+Each item of `ids` (or its alias `hash_values`) is a primary key value: a string, a number, or, for a composite key, an array of key parts. Any other item, such as `null` or an object, is rejected with a `400` and no record is deleted.
+
 ### `search_by_id`
 
 Returns records matching the given primary key values. Use `"get_attributes": ["*"]` to return all attributes.
@@ -324,6 +325,8 @@ Returns records with a matching value on any attribute. Supports wildcards (e.g.
 	"get_attributes": ["id", "dog_name"]
 }
 ```
+
+Also takes `limit`, `offset`, and `sort`, including a vector sort. <VersionBadge type="changed" version="v5.5.0" /> On an `@embed` attribute, the sort can pass `text` instead of a `target` vector; see [Searching by Text](../database/schema.md#searching-by-text).
 
 ### `search_by_conditions`
 
@@ -1652,7 +1655,7 @@ With `"replicated": true` the response is `{ "nodes": [...] }`, one entry per no
 
 <VersionBadge version="v5.4.0" />
 
-Three operations manage the identity CI deploys an application's pull-request previews as. [`harper preview setup`](../cli/commands.md#harper-preview-setup) and `harper preview teardown` call them, and [Per-PR previews](/learn/developers/deploying-from-ci#per-pr-previews) covers the whole flow.
+Three operations manage the identity CI deploys an application's pull-request previews as. [`harper preview setup`](../cli/commands.md#harper-preview-setup) and `harper preview teardown` call them, and [Per-PR previews](/learn/developers/deploying-from-ci#per-pr-previews) covers the whole flow. A public repository also needs an Actions event policy that allows `pull_request_target` for the preview workflow. `harper preview setup` creates it when you let it; these operations do not: see [Public repositories: allow `pull_request_target`](../cli/commands.md#public-repositories-allow-pull_request_target).
 
 | Operation            | Description                                                                      | Role Required |
 | -------------------- | -------------------------------------------------------------------------------- | ------------- |
@@ -1875,7 +1878,7 @@ Register that `public_key` with your git host (e.g. as a GitHub deploy key) to a
 
 ## Secrets
 
-Operations for managing the encrypted [secrets store](../security/secrets.md) (`system.hdb_secret`). All secret operations are **`super_user` only**. Values are never returned or logged by any of these operations.
+Operations for managing the encrypted [secrets store](../security/secrets.md) (`system.hdb_secret`). They require `super_user`, except that <VersionBadge version="v5.5.0" /> a role's `operations` allowlist can grant `set_secret`, `delete_secret` and `get_secrets_public_key` ([Delegating secret writes](../security/secrets.md#delegating-secret-writes)). Values are never returned or logged by any of these operations.
 
 Detailed documentation: [Secrets](../security/secrets.md)
 
@@ -1885,12 +1888,14 @@ Prefer a UI? [Harper Studio](../studio/overview.md) provides a graphical interfa
 
 | Operation                | Description                                                    | Role Required |
 | ------------------------ | -------------------------------------------------------------- | ------------- |
-| `set_secret`             | Creates or updates a secret and chooses its delivery tier      | super_user    |
+| `set_secret`             | Creates or updates a secret and chooses its delivery tier      | super_user¹   |
 | `grant_secret`           | Adds a component to a scoped secret's grants (idempotent)      | super_user    |
 | `revoke_secret`          | Removes a component from a scoped secret's grants (idempotent) | super_user    |
 | `list_secrets`           | Lists secret metadata — never envelopes or values              | super_user    |
-| `delete_secret`          | Deletes a secret row                                           | super_user    |
-| `get_secrets_public_key` | Returns the cluster public key for client-side encryption      | super_user    |
+| `delete_secret`          | Deletes a secret row                                           | super_user¹   |
+| `get_secrets_public_key` | Returns the cluster public key for client-side encryption      | super_user¹   |
+
+¹ Or a role whose `operations` allowlist names the operation.
 
 ### `set_secret`
 
@@ -1904,6 +1909,8 @@ Creates or updates a secret. Supply exactly one of `value` (plaintext, encrypted
 | `processEnv` | boolean  | `true` delivers the secret via `process.env` (global tier).                     |
 | `grants`     | string[] | Components allowed to read the secret via the `secrets` accessor (scoped tier). |
 | `metadata`   | object   | Optional free-form label object (not a payload store).                          |
+
+A role that is not `super_user` cannot create, rotate, demote or delete a `processEnv: true` secret under a name Harper or the programs it runs read from the environment, such as `PATH`, `NODE_OPTIONS`, or a name starting with `HARPER_` or `AWS_`. The call fails with `403` ([Delegating secret writes](../security/secrets.md#delegating-secret-writes)).
 
 ```json
 {
@@ -2496,15 +2503,16 @@ Operations for backing up and restoring databases. Managed backups <VersionBadge
 
 Detailed documentation: [Backup Operations](../backups/operations.md)
 
-| Operation        | Description                                                         | Role Required |
-| ---------------- | ------------------------------------------------------------------- | ------------- |
-| `create_backup`  | Creates a managed, incremental directory backup of a database (job) | super_user    |
-| `list_backups`   | Lists the managed backups for a database                            | super_user    |
-| `verify_backup`  | Verifies a managed backup's integrity (job)                         | super_user    |
-| `delete_backup`  | Deletes a single managed backup                                     | super_user    |
-| `purge_backups`  | Deletes all but the newest `keep_count` managed backups             | super_user    |
-| `restore_backup` | Restores a database from a managed backup (job)                     | super_user    |
-| `get_backup`     | Streams a full snapshot of a database in the response for download  | super_user    |
+| Operation                | Description                                                               | Role Required |
+| ------------------------ | ------------------------------------------------------------------------- | ------------- |
+| `create_backup`          | Creates a managed, incremental directory backup of a database (job)       | super_user    |
+| `list_backups`           | Lists the managed backups for a database                                  | super_user    |
+| `verify_backup`          | Verifies a managed backup's integrity (job)                               | super_user    |
+| `delete_backup`          | Deletes a single managed backup                                           | super_user    |
+| `purge_backups`          | Deletes all but the newest `keep_count` managed backups                   | super_user    |
+| `restore_backup`         | Restores a database from a managed backup or a `get_backup` archive (job) | super_user    |
+| `restore_backup_archive` | Restores a database from an uploaded `get_backup` archive (job)           | super_user    |
+| `get_backup`             | Streams a full snapshot of a database in the response for download        | super_user    |
 
 ### `create_backup`
 
@@ -2548,10 +2556,22 @@ Deletes all but the newest `keep_count` managed backups.
 
 ### `restore_backup`
 
-Restores a database in place from a managed backup, as a background [job](#jobs). `backup_id` defaults to the latest backup. Restoring the `system` database requires the server to be stopped. A database a loaded component keeps open can be restored with the server stopped, or, from v5.4.0, with `"on_restart": true`, which restores it at the next startup — see [when can a database be restored?](../backups/overview.md#when-can-a-database-be-restored)
+Restores a database in place from a managed backup, as a background [job](#jobs). `backup_id` defaults to the latest backup. Restoring the `system` database requires the server to be stopped. A database a loaded component keeps open can be restored with the server stopped, or, from v5.5.0, with `"on_restart": true`, which restores it at the next startup — see [when can a database be restored?](../backups/overview.md#when-can-a-database-be-restored)
+
+From v5.5.0 it also restores a [`get_backup`](#get_backup) archive (`harper restore_backup database=dev file=./dev.tar.gz` from the CLI), which is uploaded with [`restore_backup_archive`](#restore_backup_archive).
 
 ```json
 { "operation": "restore_backup", "database": "dev", "backup_id": 1 }
+```
+
+### `restore_backup_archive`
+
+<VersionBadge version="v5.5.0" />
+
+Restores a database from a [`get_backup`](#get_backup) archive sent as the `payload`, the last part of a `multipart/form-data` request, as a background [job](#jobs). It takes the fields `restore_backup` takes for an archive; `harper restore_backup database=dev file=./dev.tar.gz` sends it. It is an operation of its own because a server without archive restore refuses it, where it would ignore an archive sent with `restore_backup` and restore its latest managed backup — see [restoring a `get_backup` archive](../backups/operations.md#restoring-a-get_backup-archive). A role's `operations` allowlist grants it by listing `restore_backup`, the command that sends it.
+
+```bash
+curl -u admin:password -F operation=restore_backup_archive -F database=dev -F payload=@dev.tar.gz http://localhost:9925/
 ```
 
 ### `get_backup`
@@ -2579,7 +2599,7 @@ Detailed documentation: [Database Jobs](../database/jobs.md)
 
 Returns job status (`CREATED`, `IN_PROGRESS`, `COMPLETE`, `ERROR`), timing, and result message for the specified job ID. Bulk import/export operations return a job ID on initiation, as does a `deploy_component` with `"restart": "rolling"`, as `restartJobId`. [`restart_service`](#restart_service) also returns one; with `"replicated": true`, its job's `status` and `result.replicated` report whether each node restarted, as [`replicated`](#restart_service-replicated) describes.
 
-From v5.4.0, a job whose work is deferred to the next startup stays `IN_PROGRESS` across the restart and names what will settle it in `deferred_to`. A [`restore_backup`](../backups/operations.md#restoring-at-the-next-startup) with `"on_restart": true` reports `"deferred_to": "restore-intent"` until the startup applies the restore.
+From v5.5.0, a job whose work is deferred to the next startup stays `IN_PROGRESS` across the restart and names what will settle it in `deferred_to`. A [`restore_backup`](../backups/operations.md#restoring-at-the-next-startup) with `"on_restart": true` reports `"deferred_to": "restore-intent"` until the startup applies the restore.
 
 ```json
 { "operation": "get_job", "id": "4a982782-929a-4507-8794-26dae1132def" }

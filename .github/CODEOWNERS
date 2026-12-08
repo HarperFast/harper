@@ -1,3 +1,13 @@
 # Reviewer assignment is handled by the assign-reviewers workflow
 # (.github/workflows/assign-reviewers.yml), which adds @HarperFast/developers
 # when a PR is opened with no reviewers already set.
+
+# Harper Pro
+/pro/ @kriszyp
+/.github/workflows/release.yaml @HarperFast/developers @HarperFast/devops
+/.github/scripts/release-*.sh @HarperFast/developers @HarperFast/devops
+/.github/workflows/pro-* @HarperFast/developers @HarperFast/devops
+/.github/scripts/retry.sh @HarperFast/developers @HarperFast/devops
+/.github/scripts/check-free-disk.sh @HarperFast/developers @HarperFast/devops
+/pro/build-tools/ @HarperFast/developers @HarperFast/devops
+/pro/package.pro.json @kriszyp

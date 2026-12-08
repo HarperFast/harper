@@ -4,6 +4,7 @@ import {
 	getDatabases,
 	getDefaultCompression,
 	resetDatabases,
+	prepareLmdbCompaction,
 	getRocksCompression,
 	isPrimaryCatalogRow,
 	toRocksCompression,
@@ -14,6 +15,8 @@ import _typestrip_fs_extra from 'fs-extra';
 const { move, remove } = _typestrip_fs_extra;
 import { existsSync, mkdirSync } from 'node:fs';
 import { rename, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { get } from '../utility/environment/environmentManager.ts';
 import OpenEnvironmentObject from '../utility/lmdb/OpenEnvironmentObject.ts';
 import { OpenDBIObject } from '../utility/lmdb/OpenDBIObject.ts';
@@ -21,8 +24,7 @@ import { INTERNAL_DBIS_NAME, AUDIT_STORE_NAME } from '../utility/lmdb/terms.ts';
 import { CONFIG_PARAMS, DATABASES_DIR_NAME, MIGRATING_DIR_SUFFIX } from '../utility/hdbTerms.ts';
 import { AUDIT_STORE_OPTIONS, auditRetention, stampDatabaseGeneration } from '../resources/auditStore.ts';
 import { blobsReadmeContent, copyBlobRootsByIndex } from '../dataLayer/blobBackup.ts';
-import { describeSchema } from '../dataLayer/schemaDescribe.ts';
-import { updateConfigValue } from '../config/configUtils.ts';
+import { updateConfigObject, updateConfigValue } from '../config/configUtils.ts';
 import * as hdbLogger from '../utility/logging/harper_logger.ts';
 import { RocksDatabase, type RocksDatabaseOptions } from '@harperfast/rocksdb-js';
 import { RocksIndexStore } from '../resources/RocksIndexStore.ts';
@@ -39,6 +41,8 @@ import {
 	clearNextEncoding,
 	lastMetadata,
 	METADATA,
+	HAS_ADDITIONAL_AUDIT_REFS,
+	VERSION_REUSED,
 } from '../resources/RecordEncoder.ts';
 
 export async function compactOnStart() {
@@ -47,11 +51,29 @@ export async function compactOnStart() {
 
 	// Create compact copy and backup
 	const rootPath = get(CONFIG_PARAMS.ROOTPATH);
-	const compactedDb = new Map();
+	const compactedDb = new Map<
+		string,
+		{
+			dbPath: string;
+			copyDest: string;
+			backupDest: string;
+			recordCount: number | undefined;
+			copyCreated: boolean;
+			backedUp: boolean;
+		}
+	>();
 	const databases = getDatabases();
 
-	updateConfigValue(CONFIG_PARAMS.STORAGE_COMPACTONSTART, false); // don't run this again, and update it before starting so that it fails we don't just keep retrying over and over
+	try {
+		// Consume the saved request before attempting compaction so a boot retry does not repeat it.
+		updateConfigValue(CONFIG_PARAMS.STORAGE_COMPACTONSTART, false);
+		updateConfigObject(CONFIG_PARAMS.STORAGE_COMPACTONSTART, false);
+	} catch (error) {
+		hdbLogger.warn('Skipping compaction because the startup flag could not be cleared', error);
+		return;
+	}
 
+	let sourceCloseFailed = false;
 	try {
 		for (const databaseName in databases) {
 			if (databaseName === 'system') continue;
@@ -75,9 +97,17 @@ export async function compactOnStart() {
 				console.warn(message);
 				continue;
 			}
-			const dbPath = [...rootStores][0].path;
+			const [rootStore] = rootStores;
+			const closeSource = prepareLmdbCompaction(databaseName, rootStore);
+			if (!closeSource) {
+				const message = `Skipping compaction of database ${databaseName}: its storage is shared with the system database or other database handles`;
+				hdbLogger.warn(message);
+				console.warn(message);
+				continue;
+			}
+			const dbPath = rootStore.path;
 
-			const backupDest = join(rootPath, 'backup', databaseName + '.mdb');
+			const backupDest = join(rootPath, 'backup', `${databaseName}-unverified-compaction-${randomUUID()}.mdb`);
 			const copyDest = join(rootPath, DATABASES_DIR_NAME, databaseName + '-copy.mdb');
 			if (existsSync(copyDest)) {
 				const message = `Skipping compaction of database ${databaseName}: ${copyDest} already exists; inspect and rename or remove it, then re-enable '${CONFIG_PARAMS.STORAGE_COMPACTONSTART}' before retrying (this run already disabled it)`;
@@ -85,100 +115,114 @@ export async function compactOnStart() {
 				console.warn(message);
 				continue;
 			}
-			let recordCount = 0;
-			try {
-				recordCount = await getTotalDBRecordCount(databaseName);
-				console.log('Database', databaseName, 'before compact has a total record count of', recordCount);
-			} catch (error) {
-				hdbLogger.error('Error getting record count for database', databaseName, error);
-				console.error('Error getting record count for database', databaseName, error);
-			}
+			const recordCount = await getTotalDBRecordCount(databaseName);
+			console.log('Database', databaseName, 'before compact has a total record count of', recordCount ?? 'unavailable');
 			const compactionState = {
 				dbPath,
 				copyDest,
 				backupDest,
 				recordCount,
+				copyCreated: false,
 				backedUp: false,
 			};
 			compactedDb.set(databaseName, compactionState);
 
 			await remove(copyDest + '-lock');
 
-			await copyDb(databaseName, copyDest, { blobs: 'preserve-source-roots' });
+			try {
+				await copyDb(databaseName, copyDest, { blobs: 'preserve-source-roots' });
+				compactionState.copyCreated = true;
+			} finally {
+				// Even a failed copy can leave no-op writers installed on the source graph.
+				sourceCloseFailed = true;
+				await closeSource();
+				sourceCloseFailed = false;
+			}
 
 			// The backup is the only rollback for the overwrite below, so a failed backup fails the
 			// compaction (leaving the source in place) instead of overwriting the only copy.
 			console.log('Backing up', databaseName, 'to', backupDest);
-			await move(dbPath, backupDest, { overwrite: true });
+			await move(dbPath, backupDest);
 			compactionState.backedUp = true;
 			// Move compacted DB to back to original DB path
 			console.log('Moving copy compacted', databaseName, 'to', dbPath);
 			await move(copyDest, dbPath, { overwrite: true });
-			await remove(join(rootPath, DATABASES_DIR_NAME, `${databaseName}-copy.mdb-lock`));
-		}
-		try {
-			resetDatabases();
-		} catch (err) {
-			hdbLogger.error('Error resetting databases after backup', err);
-			console.error('Error resetting databases after backup', err);
-		}
-
-		try {
-			resetDatabases();
-		} catch (err) {
-			hdbLogger.error('Error resetting databases after backup', err);
-			console.error('Error resetting databases after backup', err);
-			process.exit(0); // just let the process restart
+			await remove(copyDest + '-lock').catch((error) => hdbLogger.warn('Could not remove compaction lock', error));
 		}
 	} catch (err) {
 		hdbLogger.error('Error compacting database, rolling back operation', err);
 		console.error('Error compacting database, rolling back operation', err);
 
-		updateConfigValue(CONFIG_PARAMS.STORAGE_COMPACTONSTART, false);
-
-		for (const [_db, { dbPath, backupDest, backedUp }] of compactedDb) {
-			// Only a backup this run created is this run's source to restore. `backupDest` is a fixed
-			// path per database, so a retained backup from an earlier run can be sitting there — moving
-			// that over a database whose compaction failed before its own backup was taken would
-			// replace healthy data with a stale snapshot.
-			if (!backedUp) continue;
-			console.error('Moving backup database', backupDest, 'back to', dbPath);
+		let canReopenSources = !sourceCloseFailed;
+		for (const { dbPath, copyDest, backupDest, copyCreated, backedUp } of compactedDb.values()) {
+			if (copyCreated) {
+				try {
+					await remove(copyDest);
+				} catch (error) {
+					canReopenSources = false;
+					hdbLogger.error('Could not remove staged compaction file', copyDest, error);
+				}
+				await remove(copyDest + '-lock').catch((error) => hdbLogger.warn('Could not remove compaction lock', error));
+			}
 			try {
-				await move(backupDest, dbPath, { overwrite: true });
-			} catch (err) {
-				console.error(err);
+				if (backedUp) {
+					console.error('Moving backup database', backupDest, 'back to', dbPath);
+					await move(backupDest, dbPath, { overwrite: true });
+				}
+				if (!existsSync(dbPath) || existsSync(copyDest)) canReopenSources = false;
+			} catch (error) {
+				canReopenSources = false;
+				hdbLogger.error('Could not restore source database after compaction', dbPath, 'from', backupDest, error);
 			}
 		}
+		if (!canReopenSources) throw err;
 		resetDatabases();
-
-		throw err;
+		hdbLogger.warn('Starting with the original database files after compaction failed');
+		return;
 	}
+
+	resetDatabases();
 
 	// Clean up backups
 	for (const [db, { backupDest, recordCount }] of compactedDb) {
 		const compactRecordCount = await getTotalDBRecordCount(db);
 		console.log('Database', db, 'after compact has a total record count of', compactRecordCount);
 
-		if (recordCount !== compactRecordCount) {
-			const errMsg = `There is a discrepancy between pre and post compact record count for database ${db}.\nTotal record count before compaction: ${recordCount}, total after: ${compactRecordCount}.\nDatabase backup has not been removed and can be found here: ${backupDest}`;
+		if (recordCount === undefined || compactRecordCount === undefined || recordCount !== compactRecordCount) {
+			const errMsg = `Could not verify the record count after compacting database ${db}.\nTotal record count before compaction: ${recordCount ?? 'unavailable'}, total after: ${compactRecordCount ?? 'unavailable'}.\nDatabase backup retained at: ${backupDest}`;
 			hdbLogger.warn(errMsg);
 			console.warn(errMsg);
+			continue;
 		}
 
-		if (get(CONFIG_PARAMS.STORAGE_COMPACTONSTARTKEEPBACKUP) === true) continue;
-		console.log('Removing backup', backupDest);
-		await remove(backupDest);
+		try {
+			if (get(CONFIG_PARAMS.STORAGE_COMPACTONSTARTKEEPBACKUP) === true) {
+				await rename(backupDest, join(rootPath, 'backup', db + '.mdb'));
+			} else {
+				console.log('Removing backup', backupDest);
+				await remove(backupDest);
+			}
+		} catch (error) {
+			hdbLogger.warn('Could not finish compaction backup cleanup', backupDest, error);
+		}
 	}
 }
 
 async function getTotalDBRecordCount(database: string) {
-	const dbDescribe = await describeSchema({ database });
-	let total = 0;
-	for (const table in dbDescribe) {
-		total += dbDescribe[table].record_count;
+	try {
+		let total = 0;
+		let scanned = 0;
+		for (const table of Object.values(getDatabases()[database])) {
+			for (const { key, value } of table.primaryStore.getRange({ start: null, lazy: true, snapshot: false })) {
+				if (typeof key !== 'symbol' && value != null) total++;
+				if (++scanned % 10_000 === 0) await yieldToEventLoop();
+			}
+		}
+		return total;
+	} catch (error) {
+		hdbLogger.error('Error getting record count for database', database, error);
+		console.error('Error getting record count for database', database, error);
 	}
-
-	return total;
 }
 
 // we replace the write functions with a noop during this process, just in case they get called
@@ -195,6 +239,26 @@ function getRootStores(database): Set<any> {
 const BLOB_COPY_SUFFIX = '-blobs';
 
 const STRUCTURES_KEY = Symbol.for('structures');
+// The catalog's Symbol-keyed rows that hold without the source's transaction log. The rest (`seq`, `copyBound`)
+// certify coverage of that log, which a migration does not carry.
+const LOG_INDEPENDENT_CATALOG_KEYS = new Set(['residency_by_id', 'residency_by_set', 'next-table-id']);
+
+function describeKey(key: unknown): string {
+	if (typeof key === 'symbol') return 'symbol';
+	return JSON.stringify(key, (_, part) =>
+		typeof part === 'bigint' ? `${part}n` : typeof part === 'symbol' ? 'symbol' : part
+	);
+}
+
+function catalogSymbolName(key: unknown): string | undefined {
+	const head = Array.isArray(key) ? key[0] : key;
+	if (typeof head === 'symbol') return Symbol.keyFor(head) ?? head.description ?? '';
+}
+
+/** The runtime's catalog codec: a plain encoder writes a scalar of 32-63 as a fixint the runtime reads as a struct. */
+function catalogDbiOptions() {
+	return new OpenDBIObject(false);
+}
 
 const MAX_COPY_RETRIES = 1000;
 
@@ -351,15 +415,27 @@ async function copyDbEnvironment(
 	const targetEnv = (loadNativePackage('lmdb') as typeof import('lmdb')).open(
 		new OpenEnvironmentObject(targetDatabasePath)
 	);
-	const targetDbisDb = targetEnv.openDB({ name: INTERNAL_DBIS_NAME });
-	let written;
-	let outstandingWrites = 0;
-	// One cutoff for the whole copy so a long copy classifies every tombstone against the same instant
-	const tombstoneCutoff = Date.now() - auditRetention;
-	// we use a single transaction to get a snapshot, also we can't use snapshot: false on dupsort dbs
-	const transaction = sourceDbisDb.useReadTransaction();
+	let transaction;
 	try {
-		for (const { key, value: attribute } of sourceDbisDb.getRange({ transaction })) {
+		const targetDbisDb = targetEnv.openDB(INTERNAL_DBIS_NAME, catalogDbiOptions() as any);
+		(targetDbisDb as any).encoder.useVersions = false;
+		let written;
+		let observedWrite;
+		let writeFailure;
+		let outstandingWrites = 0;
+		// One cutoff for the whole copy so a long copy classifies every tombstone against the same instant
+		const tombstoneCutoff = Date.now() - auditRetention;
+		// we use a single transaction to get a snapshot, also we can't use snapshot: false on dupsort dbs
+		transaction = sourceDbisDb.useReadTransaction();
+		// written after the data and audit log they describe, so an interrupted copy claims none of it
+		const symbolKeyedRows: { key: any; value: unknown }[] = [];
+		// lmdb-js's default start skips Symbol keys
+		for (const { key, value: attribute } of sourceDbisDb.getRange({ start: null, transaction })) {
+			if (catalogSymbolName(key) !== undefined) {
+				// the target's encoder keeps its own structures dictionary
+				if (key !== STRUCTURES_KEY) symbolKeyedRows.push({ key, value: attribute });
+				continue;
+			}
 			const isPrimary = isPrimaryCatalogRow(key, attribute);
 			let existingCompression, newCompression;
 			if (isPrimary) {
@@ -373,7 +449,7 @@ async function copyDbEnvironment(
 					newCompression = null;
 				}
 			}
-			targetDbisDb.put(key, attribute);
+			targetDbisDb.putSync(key, attribute);
 			if (!(isPrimary || attribute.indexed)) continue;
 			const dbiInit = new OpenDBIObject(!isPrimary, isPrimary);
 			// we want to directly copy bytes so we don't have the overhead of
@@ -397,6 +473,9 @@ async function copyDbEnvironment(
 			console.log('copying audit log for', sourceDatabase, 'to', targetDatabasePath);
 			await copyDbi(useRawBytes(sourceAuditDbi), useRawBytes(targetAuditStore), false, transaction);
 		}
+		await written;
+		if (writeFailure) throw writeFailure;
+		for (const { key, value } of symbolKeyedRows) targetDbisDb.putSync(key, value);
 
 		/**
 		 * A primary DBI's shared-structures dictionary is the whole table's decodability: without it
@@ -440,6 +519,7 @@ async function copyDbEnvironment(
 			let retries = MAX_COPY_RETRIES;
 			let start = null;
 			let completed = false;
+			let lastError;
 			while (!completed && retries-- > 0) {
 				try {
 					// getRange, not getKeys + getEntry: on a dupSort index the latter yields one entry per
@@ -462,6 +542,14 @@ async function copyDbEnvironment(
 								continue;
 							}
 							written = targetDbi.put(key, value, isPrimary ? version : undefined);
+							// lmdb-js also rejects a failed commit's commitError, separately
+							if (written !== observedWrite) {
+								observedWrite = written;
+								written.catch((error) => {
+									error?.commitError?.catch?.(() => {});
+									writeFailure ??= error;
+								});
+							}
 							recordsCopied++;
 							if (transaction.openTimer) transaction.openTimer = 0; // reset the timer, don't want it to time out
 							bytesCopied += (key?.length || 10) + value.length;
@@ -494,11 +582,12 @@ async function copyDbEnvironment(
 					}
 					completed = true;
 				} catch (error) {
+					lastError = error;
 					// Resume from the last key read, never past it: re-copying that key is idempotent (an
 					// identical put, and an identical dupSort pair, is a no-op) while advancing the key
 					// would jump the copy over everything in between and still reach the success path.
 					console.error(
-						`Error iterating ${sourceDatabase} near key ${typeof start === 'symbol' ? 'symbol' : JSON.stringify(start)}, retrying (${retries} retries left):`,
+						`Error iterating ${sourceDatabase} near key ${describeKey(start)}, retrying (${retries} retries left):`,
 						error
 					);
 				}
@@ -507,7 +596,8 @@ async function copyDbEnvironment(
 			if (!completed)
 				throw new Error(
 					`Copy of ${sourceDatabase} to ${targetDatabasePath} could not get past key ` +
-						`${typeof start === 'symbol' ? 'symbol' : JSON.stringify(start)} in ${MAX_COPY_RETRIES} attempts`
+						`${describeKey(start)} in ${MAX_COPY_RETRIES} attempts`,
+					{ cause: lastError }
 				);
 			if (failedRecords > 0)
 				throw new Error(
@@ -527,8 +617,11 @@ async function copyDbEnvironment(
 		await written;
 		console.log('copied database ' + sourceDatabase + ' to ' + targetDatabasePath);
 	} finally {
-		transaction.done();
-		await targetEnv.close();
+		try {
+			transaction?.done();
+		} finally {
+			await targetEnv.close();
+		}
 	}
 }
 
@@ -777,19 +870,14 @@ export async function copyDbToRocks(sourceRootStore, sourceDatabase: string, tar
 	// path string, so a handle left open on the staging path would hold the DB lock against the
 	// runtime's open of the renamed directory (harper#2012 restart-safety).
 	const targetHandles: RocksDatabase[] = [targetRootStore];
-	// sharedStructuresKey wires the rocksdb-js getStructures/saveStructures closures
-	// so that the plain msgpackr.Encoder used here persists structures within the
-	// __dbis__ CF at Symbol.for('structures'). The runtime attributesDbi RecordEncoder
-	// takes the non-isRocksDB path (handleLocalTimeForGets is never called on it) and
-	// reads from the same CF key via superGetStructures. Without this, own structure
-	// IDs starting at 0x40 are minted in-memory and silently lost on restart →
-	// runtime decoder interprets 0x40 as fixint 64 → "Data read, but end of buffer
-	// not reached 64" (harper#1260).
+	// The runtime reads __dbis__ shared structures from this CF's Symbol.for('structures'), so they must
+	// persist there, not be minted in memory and lost on restart (harper#1260).
 	const targetDbisDb = openRocksDb(targetPath, {
+		...catalogDbiOptions(),
 		disableWAL: false,
 		name: INTERNAL_DBIS_NAME,
-		sharedStructuresKey: Symbol.for('structures'),
-	});
+	} as any);
+	(targetDbisDb.encoder as any).useVersions = false;
 	targetHandles.push(targetDbisDb);
 
 	const copyStructures = (sourceDbi, storeName: string, extraTarget?: RocksDatabase) => {
@@ -819,9 +907,14 @@ export async function copyDbToRocks(sourceRootStore, sourceDatabase: string, tar
 	let transaction;
 	try {
 		transaction = sourceDbisDb.useReadTransaction();
-		for (const { key, value: attribute } of sourceDbisDb.getRange({ transaction })) {
+		for (const { key, value: attribute } of sourceDbisDb.getRange({ start: null, transaction })) {
+			const symbolName = catalogSymbolName(key);
+			if (symbolName !== undefined) {
+				if (LOG_INDEPENDENT_CATALOG_KEYS.has(symbolName)) targetDbisDb.putSync(key, attribute);
+				continue;
+			}
 			const isPrimary = isPrimaryCatalogRow(key, attribute);
-			targetDbisDb.put(key, attribute);
+			targetDbisDb.putSync(key, attribute);
 			if (!(isPrimary || attribute.indexed)) continue;
 
 			// Open source LMDB dbi with default encoding so values are decoded.
@@ -893,6 +986,8 @@ export async function copyDbToRocks(sourceRootStore, sourceDatabase: string, tar
 
 			console.log('migrating', key, 'from', sourceDatabase, 'to RocksDB');
 			const copied = await copyDbiToRocks(sourceDbi, targetDbi, isPrimary, transaction, observerEncoder);
+			if (copied?.failedRecords > 0)
+				throw new Error(`Migration of ${sourceDatabase}/${key} failed to write ${copied.failedRecords} record(s)`);
 			if (copied?.firstVersioned !== undefined) {
 				const { firstVersioned, versionlessKeys } = copied;
 				// Invariant tripwire (#2012): a versioned record must round-trip with its 8-byte
@@ -901,7 +996,6 @@ export async function copyDbToRocks(sourceRootStore, sourceDatabase: string, tar
 				// also lead with 0x42 (structure ref id 2). Failing here keeps the migration
 				// incomplete (LMDB source intact, migrateOnStart flag retained) instead of
 				// shipping a database whose records silently lost versions and record prototypes.
-				await firstVersioned.written;
 				await written;
 				const roundTrip = targetDbi.getBinarySync(firstVersioned.key);
 				const roundTripVersion = roundTrip && roundTrip.length >= 8 ? roundTrip.readDoubleBE(0) : undefined;
@@ -1017,6 +1111,7 @@ export async function copyDbToRocks(sourceRootStore, sourceDatabase: string, tar
 	async function copyDbiToRocks(sourceDbi, targetDbi, isPrimary, transaction, observerEncoder?) {
 		let recordsCopied = 0;
 		let skippedRecord = 0;
+		let failedRecords = 0;
 		let firstVersioned;
 		// keys (normalized for compound keys) of source records with no version, deliberately
 		// encoded plain — the verification sweep exempts them by key, never by byte sniffing
@@ -1024,6 +1119,11 @@ export async function copyDbToRocks(sourceRootStore, sourceDatabase: string, tar
 		const MAX_RETRIES = 1000;
 		let retries = MAX_RETRIES;
 		let start = null;
+		let hasStart = false;
+		// A resumed primary read starts after the last key read: re-putting that record would save its blobs again.
+		// An index read resumes at it, since its remaining duplicates share that key.
+		let resumed = false;
+		let lastError;
 		while (retries-- > 0) {
 			try {
 				if (isPrimary) {
@@ -1032,13 +1132,18 @@ export async function copyDbToRocks(sourceRootStore, sourceDatabase: string, tar
 						value,
 						version,
 						expiresAt: entryExpiresAt,
+						replicaDeadline: entryReplicaDeadline,
 						nodeId: entryNodeId,
 						residencyId: entryResidencyId,
 						residencySlot: entryResidencySlot,
 						metadataFlags: entryMetadataFlags,
-					} of sourceDbi.getRange({ start, transaction, versions: true })) {
+						additionalAuditRefs: entryAdditionalAuditRefs,
+						receivedIdentityRefs: entryReceivedIdentityRefs,
+						copiedDeleteBoundary: entryCopiedDeleteBoundary,
+					} of sourceDbi.getRange({ start, transaction, versions: true, exclusiveStart: resumed })) {
 						try {
 							start = key;
+							hasStart = true;
 							if (typeof key === 'symbol') {
 								skippedRecord++;
 								continue;
@@ -1051,13 +1156,24 @@ export async function copyDbToRocks(sourceRootStore, sourceDatabase: string, tar
 							// entry fields are set by handleLocalTimeForGets for patched stores
 							const sourceMeta = lastMetadata;
 							if (version) {
+								// it speaks only for readers of the source store, and RocksDB full-text search and
+								// history carry would treat every migrated row that had it as unverifiable
+								const metadataFlags = (entryMetadataFlags ?? sourceMeta?.[METADATA] ?? 0) & ~VERSION_REUSED;
 								setNextEncoding(
 									version,
-									entryMetadataFlags ?? sourceMeta?.[METADATA] ?? 0,
+									metadataFlags,
 									entryExpiresAt ?? sourceMeta?.expiresAt ?? -1,
 									entryNodeId ?? sourceMeta?.nodeId ?? -1,
 									entryResidencyId ?? sourceMeta?.residencyId ?? 0,
-									entryResidencySlot ?? sourceMeta?.residencySlot
+									entryResidencySlot ?? sourceMeta?.residencySlot,
+									entryReplicaDeadline ?? sourceMeta?.replicaDeadline,
+									metadataFlags & HAS_ADDITIONAL_AUDIT_REFS
+										? {
+												additionalAuditRefs: entryAdditionalAuditRefs ?? sourceMeta?.additionalAuditRefs,
+												receivedIdentityRefs: entryReceivedIdentityRefs ?? sourceMeta?.receivedIdentityRefs,
+												copiedDeleteBoundary: entryCopiedDeleteBoundary ?? sourceMeta?.copiedDeleteBoundary,
+											}
+										: undefined
 								);
 							} else {
 								// A flags-word-only prefix (no leading timestamp) is misparsed by the RocksDB
@@ -1069,13 +1185,11 @@ export async function copyDbToRocks(sourceRootStore, sourceDatabase: string, tar
 								versionlessKeys.add(typeof key === 'object' ? JSON.stringify(key) : key);
 							}
 							written = encodeBlobsWithFilePath(
-								() => targetDbi.put(key, value, version),
+								() => targetDbi.putSync(key, value, version),
 								typeof key === 'number' ? key : recordsCopied,
 								sourceRootStore
 							);
-							// Capture the put promise so the tripwire awaits THIS record's write, not
-							// an ordering assumption about later puts in the batch.
-							if (version) firstVersioned ??= { key, version, written };
+							if (version) firstVersioned ??= { key, version };
 							// Feed only the record's SHAPE to the observer so it accumulates the canonical
 							// classic structure (key list) for this shape; the encoded output is discarded.
 							// A classic/named structure depends only on the keys, so we stub every leaf value
@@ -1096,6 +1210,9 @@ export async function copyDbToRocks(sourceRootStore, sourceDatabase: string, tar
 								outstandingWrites = 0;
 							}
 						} catch (error) {
+							failedRecords++;
+							// an aborted write's staged header would prefix the next encode, on any store
+							clearNextEncoding();
 							console.error(
 								'Error migrating record',
 								typeof key === 'symbol' ? 'symbol' : key,
@@ -1109,10 +1226,11 @@ export async function copyDbToRocks(sourceRootStore, sourceDatabase: string, tar
 					for (const { key, value } of sourceDbi.getRange({ start, transaction })) {
 						try {
 							start = key;
+							hasStart = true;
 							if (typeof key === 'symbol') {
 								continue;
 							}
-							written = targetDbi.put(key, value);
+							written = targetDbi.putSync(key, value);
 							recordsCopied++;
 							if (transaction.openTimer) transaction.openTimer = 0;
 							if (outstandingWrites++ > 5000) {
@@ -1121,6 +1239,7 @@ export async function copyDbToRocks(sourceRootStore, sourceDatabase: string, tar
 								outstandingWrites = 0;
 							}
 						} catch (error) {
+							failedRecords++;
 							console.error(
 								'Error migrating index record',
 								typeof key === 'symbol' ? 'symbol' : key,
@@ -1132,29 +1251,22 @@ export async function copyDbToRocks(sourceRootStore, sourceDatabase: string, tar
 					}
 				}
 				console.log('finish migrating, copied', recordsCopied, 'entries, skipped', skippedRecord, 'delete records');
-				return { firstVersioned, versionlessKeys };
+				return { firstVersioned, versionlessKeys, failedRecords };
 			} catch (err) {
+				// resuming from the last key read, never past it, skips no unread entry
+				resumed = hasStart;
+				lastError = err;
 				console.error(
-					`Error iterating dbi for ${sourceDatabase} near key ${JSON.stringify(start)}, retrying (${retries} retries left):`,
+					`Error iterating dbi for ${sourceDatabase} near key ${describeKey(start)}, retrying (${retries} retries left):`,
 					err
 				);
-				if (typeof start === 'string') {
-					if (start === 'z') {
-						console.error('Reached end of dbi', start, 'for', sourceDatabase);
-						return;
-					}
-					start = start.slice(0, -2) + 'z';
-				} else if (typeof start === 'number') start++;
-				else {
-					console.error('Unknown key type', start, 'for', sourceDatabase);
-					return;
-				}
 			}
 		}
 		// Fail loudly so migrateOnStart's try/catch preserves the migrateOnStart flag and
 		// skips moving the LMDB files to backup, instead of leaving a partial copy.
 		throw new Error(
-			`Migration of ${sourceDatabase} exceeded ${MAX_RETRIES} retries, giving up at key ${JSON.stringify(start)}`
+			`Migration of ${sourceDatabase} exceeded ${MAX_RETRIES} retries, giving up at key ${describeKey(start)}`,
+			{ cause: lastError }
 		);
 	}
 }

@@ -2,7 +2,7 @@ name: Docker Image Smoke Test
 
 # Builds the container image and boots it to catch breakage that only shows up
 # at runtime (e.g. an empty/unexecutable entrypoint producing "exec format
-# error"). publish-docker.yaml calls this workflow with `publish: true`: every
+# error"). release.yaml calls this workflow with `publish: true`: every
 # step here gates the release image.
 
 on:
@@ -49,10 +49,11 @@ on:
         required: false
 
 concurrency:
-  # Not github.workflow: a called workflow sees the caller's name, and a group equal to the
-  # caller's own cancels the run as a deadlock.
-  group: docker-smoke-${{ github.ref }}
-  cancel-in-progress: true
+  # A called workflow sees the caller's github.workflow: the literal prefix keeps this group from
+  # equalling the caller's own (a deadlock), and the name keeps a caller's run and this workflow's
+  # own run on the same ref from cancelling each other. A release is never cancelled.
+  group: docker-smoke-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 # Building and booting the image only needs read access to the checkout.
 permissions:
@@ -202,7 +203,7 @@ jobs:
         run: |
           wait_for_start_count() {
             expected=$1
-            for i in $(seq 1 180); do
+            for _ in $(seq 1 180); do
               count=$(docker logs harper-smoke 2>&1 | grep -cF '[notify]: Harper successfully started.' || true)
               if [ "$count" -ge "$expected" ]; then return 0; fi
               if ! docker ps --filter name=harper-smoke --filter status=running -q | grep -q .; then
@@ -234,7 +235,7 @@ jobs:
           docker run --rm --volumes-from harper-smoke --entrypoint /bin/sh \
             harperfast/harper:smoke-test -c 'test "$(cat /home/harperdb/harper/hdb.pid)" = 1'
           docker start harper-smoke
-          for i in $(seq 1 30); do
+          for _ in $(seq 1 30); do
             code=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' http://localhost:9925/ || true)
             if [ -n "$code" ] && [ "$code" != "000" ]; then break; fi
             sleep 1
@@ -259,7 +260,7 @@ jobs:
             -p 19925:9925 \
             harperfast/harper:smoke-test
 
-          for i in $(seq 1 180); do
+          for _ in $(seq 1 180); do
             if docker logs harper-restart-smoke 2>&1 | grep -qF '[notify]: Harper successfully started.'; then break; fi
             if ! docker ps --filter name=harper-restart-smoke --filter status=running -q | grep -q .; then
               echo "::error::Container exited before Harper completed startup"
@@ -273,7 +274,7 @@ jobs:
             -H 'Content-Type: application/json' \
             -d '{"operation":"restart"}' \
             http://localhost:19925/ || true
-          for i in $(seq 1 70); do
+          for _ in $(seq 1 70); do
             if ! docker ps --filter name=harper-restart-smoke --filter status=running -q | grep -q .; then break; fi
             sleep 1
           done
@@ -298,7 +299,7 @@ jobs:
                 Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
               });
             '
-          for i in $(seq 1 10); do
+          for _ in $(seq 1 10); do
             if ! docker ps --filter name=harper-watchdog-smoke --filter status=running -q | grep -q .; then break; fi
             sleep 1
           done
@@ -349,7 +350,8 @@ jobs:
         if: inputs.publish && success()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: digest-${{ matrix.platform == 'linux/amd64' && 'amd64' || 'arm64' }}
+          name: digest-harper-${{ matrix.platform == 'linux/amd64' && 'amd64' || 'arm64' }}
           path: /tmp/digests/*
           if-no-files-found: error
-          retention-days: 1
+          # Long enough for a re-run of the release's tag job to tag this smoke-tested image, not a rebuild.
+          retention-days: 30

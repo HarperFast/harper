@@ -17,19 +17,22 @@ Harper implements the [Model Context Protocol](https://modelcontextprotocol.io) 
 - **Server-push notifications.** `notifications/tools/list_changed` and `notifications/resources/list_changed` fire over an open Server-Sent Events channel when role mutations or schema changes alter what a session can see.
 - **Resource subscriptions.** <VersionBadge version="v5.1.10" /> Subscribe to a row-backed application resource with `resources/subscribe` and receive a `notifications/resources/updated` push whenever that record (or table) changes, driven by Harper's audit-log change feed. Custom resources can be subscribable too, by declaring `subscribe` (Added in: v5.4.0). See [Resource Subscriptions](./subscriptions.md).
 - **Resumable notification streams.** <VersionBadge version="v5.1.10" /> A dropped GET-SSE connection can reconnect with a `Last-Event-ID` header and replay the notifications it missed from a bounded per-session buffer, so a brief network blip doesn't lose `list_changed` / `resources/updated` events. See [Resource Subscriptions](./subscriptions.md#resuming-a-dropped-stream).
-- **Per-session bookkeeping.** Sessions persist for the configured idle window; `Mcp-Session-Id` ties JSON-RPC requests, GET-SSE notifications, and the optional DELETE-session cleanup together.
+- **Per-session bookkeeping.** Sessions persist for the configured idle window; `Mcp-Session-Id` ties JSON-RPC requests, GET-SSE notifications, and the optional DELETE-session cleanup together. Sessions are local to the node that created them; an application profile served by several nodes behind DNS load balancing can run [without sessions](./configuration.md#mcpapplicationstateless) instead.
 - **Built-in auth and RBAC.** Harper's existing Basic, JWT, and mTLS authentication paths run unchanged on the MCP endpoint. Tool and resource visibility is filtered through your role's `permission` block (`super_user`, `structure_user`, per-operation, per-table, per-attribute).
 - **Audit + rate limits.** Every `tools/call` writes to Harper's audit log (with credential redaction); per-session and per-tool token-bucket rate limits prevent a runaway agent from overwhelming a Harper worker, and a per-client limit on `initialize` (on by default, 5.4.0+) bounds how fast one client can create sessions. See [`mcp.<profile>.rateLimit.*`](./configuration.md#mcpprofileratelimit).
 
 ## Protocol versions supported
 
-| Version      | Status     | Notes                                                                                  |
-| ------------ | ---------- | -------------------------------------------------------------------------------------- |
-| `2025-06-18` | Preferred  | The version Harper reports in the `initialize` response.                               |
-| `2025-03-26` | Backcompat | Accepted for clients that pin to the earlier rev.                                      |
-| Other        | Negotiated | Per spec, Harper responds with the preferred version; clients downgrade or disconnect. |
+| Version      | Status     | Notes                                                                                                                               |
+| ------------ | ---------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `2025-11-25` | Preferred  | <VersionBadge version="v5.5.0" /> Answered to a client that asks for it, and to any client that asks for a version not listed here. |
+| `2025-06-18` | Supported  | Answered to a client that asks for it; the preferred version before 5.5.0.                                                          |
+| `2025-03-26` | Backcompat | Accepted for clients that pin to the earlier rev.                                                                                   |
+| Other        | Negotiated | Per spec, Harper responds with the preferred version; clients downgrade or disconnect.                                              |
 
-The negotiation behavior follows the MCP spec's "server MUST respond with a value it does support" rule, so newer SDKs (which may default to a later protocol version Harper does not yet implement) connect cleanly by accepting the downgrade.
+A client gets the version it asks for when Harper supports it, and the preferred version otherwise, as the MCP lifecycle requires. Every later request on the session must carry that version in `MCP-Protocol-Version` or omit the header; any other value gets `400`, once the request passes the method checks (a `DELETE` with [`allowClientDelete`](./configuration.md#mcpsessionallowclientdelete) off gets `405` first). A [stateless](./configuration.md#mcpapplicationstateless) endpoint accepts any supported version on each request.
+
+Harper treats the client's declared capabilities the same way under every version. In particular, a tool's server-to-client requests follow the 2025-11-25 rules for every client: an elicitation is sent only in a mode the client declared (`elicitation: {}` means form mode only), and a sampling request with `tools` only to a client that declared `sampling.tools`. See [Server-to-client requests](./tools-and-resources.md#server-to-client-requests).
 
 ## The two profiles
 

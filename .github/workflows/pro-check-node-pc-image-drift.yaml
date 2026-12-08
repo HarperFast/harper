@@ -1,0 +1,188 @@
+name: Pro Check Node Pointer-Compression Image Drift
+
+# Daily check that the published harperfast/node-pointer-compression:<major> base
+# image still matches the repo's pins. It recomputes the build-input signature —
+# the exact Node patch of the pinned major, the uWebSockets.js source_commit, and
+# the @datadog/pprof version — and probes Docker Hub for the sig-<hash> tag that
+# pro-publish-node-pc-image.yaml records. If that tag is absent (a pin changed, or a
+# new patch of the pinned Node major shipped) it dispatches that workflow to
+# rebuild; otherwise it is a no-op, so running daily is cheap. Only the majors the
+# pc variant targets are checked — not "latest Node".
+
+on:
+  schedule:
+    - cron: '17 7 * * *' # 07:17 UTC daily; off the top of the hour (GH delays busy times)
+  workflow_dispatch: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write # dispatch pro-publish-node-pc-image.yaml
+
+jobs:
+  lines:
+    name: Pro lines
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.lines.outputs.matrix }}
+    steps:
+      - name: Resolve each release line's Node major
+        id: lines
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Each release line of this repository that ships a pc image; drop one at end of life. v5.3
+          # and v5.4 still release Pro from HarperFast/harper-pro (harper#5117).
+          REFS: main
+        run: |
+          set -euo pipefail
+          lines='[]'
+          for ref in $REFS; do
+            major=$(gh api "repos/${{ github.repository }}/contents/pro/Dockerfile?ref=${ref}" \
+              -H 'Accept: application/vnd.github.raw' | sed -n 's/^ARG NODE_VERSION=//p' | cut -d- -f1)
+            if [ -z "$major" ]; then
+              echo "::error::no ARG NODE_VERSION default in ${ref}'s Dockerfile"; exit 1
+            fi
+            lines=$(jq -c --arg ref "$ref" --arg major "$major" '. + [{ref: $ref, major: $major}]' <<<"$lines")
+          done
+          # A base is built from its line's pins, so two lines on one major would publish over
+          # each other's :<major> tag, and their builds would cancel each other.
+          shared=$(jq -r 'group_by(.major) | map(select(length > 1) | "\(map(.ref) | join(" and ")) both default to Node \(.[0].major)") | .[]' <<<"$lines")
+          if [ -n "$shared" ]; then
+            echo "::error::${shared}; keep one release line per Node major in REFS"; exit 1
+          fi
+          echo "lines: ${lines}"
+          echo "matrix=${lines}" >> "$GITHUB_OUTPUT"
+  check:
+    name: Pro check
+    needs: lines
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.lines.outputs.matrix) }}
+    env:
+      IMAGE: harperfast/node-pointer-compression
+      REF: ${{ matrix.ref }}
+      MAJOR: ${{ matrix.major }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.ref }}
+          sparse-checkout: |
+            pro/build-tools/pc-image-signature.sh
+            package.json
+            package-lock.json
+          sparse-checkout-cone-mode: false
+      - name: Login to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Resolve desired build inputs and check for drift
+        id: drift
+        run: |
+          set -euo pipefail
+
+          # Exact Node patch for the pinned major — what a rebuild would bake in.
+          node_exact=$(docker run --rm "node:${MAJOR}" node -p 'process.versions.node')
+
+          # uWebSockets.js source_commit: the archive commit pinned in package.json,
+          # then the source_commit file at the root of that archive.
+          uws_url=$(jq -r '.dependencies["uWebSockets.js"] // .devDependencies["uWebSockets.js"] // .optionalDependencies["uWebSockets.js"] // empty' package.json)
+          uws_archive=$(printf '%s' "$uws_url" | sed -nE 's#.*/archive/([0-9a-f]{40})\.tar\.gz#\1#p')
+          if [ -z "$uws_archive" ]; then
+            echo "::error::could not parse uWebSockets.js archive commit from package.json ('${uws_url}')"; exit 1
+          fi
+          if ! uws_commit=$(curl -fsSL "https://raw.githubusercontent.com/uNetworking/uWebSockets.js/${uws_archive}/source_commit" | tr -d '[:space:]') || [ -z "$uws_commit" ]; then
+            echo "::error::could not fetch source_commit for uWebSockets.js archive ${uws_archive}"; exit 1
+          fi
+
+          # @datadog/pprof version from the lockfile.
+          pprof_version=$(jq -r '.packages["node_modules/@datadog/pprof"].version // empty' package-lock.json)
+          if [ -z "$pprof_version" ]; then
+            echo "::error::could not read @datadog/pprof version from package-lock.json"; exit 1
+          fi
+
+          sig=$(pro/build-tools/pc-image-signature.sh "$node_exact" "$uws_commit" "$pprof_version")
+          echo "desired: node=${node_exact} uws=${uws_commit} pprof=${pprof_version} sig=${sig}"
+
+          # Probe Docker Hub for the sig tag (public repo — the read needs no auth).
+          code=$(curl -s -o "$RUNNER_TEMP/sig.json" -w '%{http_code}' \
+            "https://hub.docker.com/v2/repositories/${IMAGE}/tags/sig-${sig}")
+          echo "sig-${sig} probe -> HTTP ${code}"
+
+          {
+            echo "uws_commit=${uws_commit}"
+            echo "pprof_version=${pprof_version}"
+            echo "sig=${sig}"
+          } >> "$GITHUB_OUTPUT"
+
+          if [ "$code" = "200" ]; then
+            # Releases build FROM :<major>, so the signature is current only while :<major> is that same index; a
+            # signature tag outlives the next build that moves :<major>.
+            sig_digest=$(jq -r '.digest // empty' "$RUNNER_TEMP/sig.json")
+            major_code=$(curl -s -o "$RUNNER_TEMP/major.json" -w '%{http_code}' \
+              "https://hub.docker.com/v2/repositories/${IMAGE}/tags/${MAJOR}")
+            case "$major_code" in
+              200) major_digest=$(jq -r '.digest // empty' "$RUNNER_TEMP/major.json") ;;
+              404) major_digest= ;;
+              *) echo "::error::unexpected HTTP ${major_code} reading ${IMAGE}:${MAJOR}; treating as inconclusive"; exit 1 ;;
+            esac
+            if [ -n "$sig_digest" ] && [ "$sig_digest" = "$major_digest" ]; then
+              echo "up-to-date=true" >> "$GITHUB_OUTPUT"
+              echo "✅ node ${MAJOR} base image is current (:${MAJOR} is sig-${sig}) — no rebuild"
+            else
+              echo "up-to-date=false" >> "$GITHUB_OUTPUT"
+              echo "⚠️ :${MAJOR} (${major_digest:-missing}) is not sig-${sig} (${sig_digest:-unknown}) — rebuild needed"
+            fi
+          elif [ "$code" = "404" ]; then
+            echo "up-to-date=false" >> "$GITHUB_OUTPUT"
+            echo "⚠️ node ${MAJOR} base image is stale (sig-${sig} missing) — rebuild needed"
+          else
+            echo "::error::unexpected HTTP ${code} probing sig-${sig}; treating as inconclusive"; exit 1
+          fi
+      - name: Skip if a build is already in flight
+        id: inflight
+        if: steps.drift.outputs.up-to-date == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # pro-publish-node-pc-image.yaml cancels in-progress runs per node-version, so
+          # dispatching while one runs would kill it. Its run-name carries the major; a
+          # run without that title (dispatched from a branch whose workflow predates the
+          # run-name) could be any major, so it blocks every major.
+          active=$(gh run list --workflow=pro-publish-node-pc-image.yaml \
+            --repo "${{ github.repository }}" \
+            --json status,displayTitle \
+            --jq "[.[] | select((.status==\"in_progress\" or .status==\"queued\") and (.displayTitle==\"Publish node-pointer-compression:${MAJOR}\" or (.displayTitle | startswith(\"Publish node-pointer-compression:\") | not)))] | length")
+          echo "active publish-node-pc-image runs: ${active}"
+          if [ "${active}" -gt 0 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "a pro-publish-node-pc-image.yaml run is already active — not dispatching"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Dispatch rebuild
+        if: steps.drift.outputs.up-to-date == 'false' && steps.inflight.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UWS_COMMIT: ${{ steps.drift.outputs.uws_commit }}
+          PPROF_VERSION: ${{ steps.drift.outputs.pprof_version }}
+        run: |
+          set -euo pipefail
+          echo "dispatching pro-publish-node-pc-image.yaml from ${REF}: node=${MAJOR} uws=${UWS_COMMIT} pprof=${PPROF_VERSION}"
+          # workflow_dispatch/repository_dispatch are the documented exceptions to
+          # GITHUB_TOKEN recursion prevention, so this triggers the run (needs the
+          # actions:write permission above). `gh workflow run` exits non-zero if the
+          # API rejects it (e.g. missing rights) — under set -e that fails the job
+          # loudly rather than silently skipping a needed rebuild.
+          gh workflow run pro-publish-node-pc-image.yaml \
+            --repo "${{ github.repository }}" \
+            --ref "${REF}" \
+            -f node-version="${MAJOR}" \
+            -f uws-source-commit="${UWS_COMMIT}" \
+            -f pprof-version="${PPROF_VERSION}"

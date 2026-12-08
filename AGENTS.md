@@ -6,7 +6,7 @@ This file provides guidance when working with code in this repository.
 
 ## What This Is
 
-Harper is a Node.js unified development platform that fuses a document database (RocksDB-backed), in-memory cache, application runtime, and messaging broker (WebSockets, MQTT, NATS) into a single in-process runtime. This directory is the open-source core (`harper` npm package, Apache-2.0), which is the base for the enterprise `harper-pro` wrapper above it.
+Harper is a Node.js unified development platform that fuses a document database (RocksDB-backed), in-memory cache, application runtime, and messaging broker (WebSockets, MQTT, NATS) into a single in-process runtime. The Apache-2.0 core is published as `harper`. The enterprise distribution shares this checkout and adds the Elastic-2.0 code in [pro/](pro/AGENTS.md).
 
 ---
 
@@ -87,7 +87,7 @@ Static methods (`Resource.get`, `Resource.put`, `Resource.post`, `Resource.delet
 `Table.ts` is the database table implementation (over ten thousand lines, one giant `makeTable()` factory) — the most complex file in the codebase. **Find code through [resources/MAP.md](resources/MAP.md) instead of reading top-to-bottom, and read the [resources/DESIGN.md](resources/DESIGN.md) note before changing code it names.**
 
 **Data Layer** (`dataLayer/`)  
-Legacy translation modules plus SQL translation (`sqlTranslator/`) via AlaSQL; these should be avoided. The storage engine is selectable via `HARPER_STORAGE_ENGINE=lmdb`.
+Legacy translation modules plus legacy SQL (`sqlTranslator/`); these should be avoided. The storage engine is selectable via `HARPER_STORAGE_ENGINE=lmdb`.
 
 **Configuration** (`config/`)  
 YAML-based. `configUtils.js` parses config; `RootConfigWatcher.ts` enables hot reload. Environment variables override YAML values.
@@ -114,11 +114,15 @@ Use this to land in the right folder before grepping. Every top-level folder is 
 
 - **`bin/`** — CLI entry points. `harper.js` is the executable; `run.js` initializes and runs the server; `cliOperations.js` translates CLI args → API operations. Tests: `unitTests/bin/`. **Don't look here for** business logic.
 - **`security/`** — auth, authz, certificate handling, context. Entry: `jsLoader.ts` exposes `getContext()`, `getResponse()`, `getUser()`; `user.ts` for User/Role; `certificateVerification/` for TLS validation; `data_objects/` for permission/role models. **See [security/DESIGN.md](security/DESIGN.md).** Tests: `unitTests/security/`.
-- **`sqlTranslator/`** — SQL → internal operations via AlaSQL AST. Entry: `sqlTranslator/index.js` exports `evaluateSQL`, `processAST`, `convertSQLToAST`, `checkASTPermissions`. **Legacy — avoid for new code.** Tests: `unitTests/sqlTranslator/`.
+- **`sqlTranslator/`** — SQL parsing (`parser/`), permission checks on the parsed AST, and legacy SQL's in-memory engine (`memoryEngine/`). Entry: `sqlTranslator/index.js` exports `evaluateSQL`, `processAST`, `convertSQLToAST`, `checkASTPermissions`. **Legacy — avoid for new code.** Tests: `unitTests/sqlTranslator/`.
 - **`validation/`** — input shape validation (Joi + `validate.js`). Entry: `validationWrapper.js`. **Not authorization** — that's in `security/`. Tests: `unitTests/validation/`.
 - **`upgrade/`** — version-upgrade orchestration. Entry: `directivesManager.js` exports `processDirectives()`. Per-version logic in `directives/`. Tests: `integrationTests/upgrade/`.
 - **`launchServiceScripts/`** — thin launchers that delegate to `server/operationsServer.ts`. `checkNodeVersion.js` is the pre-flight Node version check.
 - **`json/`** — system schema definitions. `systemSchema.json` defines built-in tables (`hdb_user`, `hdb_role`, `hdb_permission`). Loaded at startup; no code.
+
+### Harper Pro (`pro/`)
+
+- **`pro/`** — Harper Pro (Elastic-2.0): replication, certificate and key custody, licensing, analytics, clone-node, WAF, with their tests, benchmarks, docs and build tools. Run pro commands from the repository root. Nothing outside `pro/` may import from it (`npm run check:pro-boundary`). After a pro build, `npm run check:harper-pack` verifies that the harper tarball excludes pro. Core reaches pro only through data a distribution supplies (its manifest's `harper.entry`, and the `HARPER_BUILTIN_COMPONENTS` registrations `pro/bin/harper.js` makes). One build emits core to `dist/` and pro to `dist/pro/`; pro's scripts are the root's `pro:*` scripts (`pro:build`, `pro:typecheck`, `pro:test:unit`, `pro:test:integration:cluster`, `pro:package`). **See [pro/build-tools/DESIGN.md](pro/build-tools/DESIGN.md)** and [pro/AGENTS.md](pro/AGENTS.md).
 
 ### Non-source
 
@@ -185,35 +189,6 @@ For megafiles and complex subsystems, the design notes to read first:
 **An error's class name is its error code, and it is public** — Harper's error taxonomy (`ClientError`, `ServerError`, and the rest of `utility/errors/hdbError.ts`) is a contract clients code against: the class name is documented, clients branch on it, and it guides support. So `errorToString`'s `ClassName: message` rendering is deliberate wherever a client reads it — terminal HTTP error bodies (`server/http.ts`), REST WebSocket close reasons — and `streamErrorRecord` (`server/serverHelpers/contentTypes.ts`) publishes the class name in its own `error` field for the same reason. Do not "sanitize" it away as an internal implementation detail, and treat renaming an error class as a breaking change. What must not reach a client is an internal fault's _message_ — see `AUTHENTICATION_ERROR_MSGS.GENERIC_AUTH_FAIL`, which replaces the text while keeping the code.
 
 **Use error constructors, never `handleHDBError`** — Do not use the legacy `handleHDBError` helper. Throw `new ClientError(...)`, `new ServerError(...)`, or a descriptive error subclass with the appropriate `statusCode`, and let the top-level handler report it. Preserve an original error as `cause` only when its message and stack are safe to expose; YAML parser errors can contain credentials.
-
----
-
-## Git / Worktree Setup — Read Before Any Git Operation
-
-This repo lives as a submodule of `harper-pro`. The submodule's git data directory is at
-`../harper-pro/.git/modules/core/` (relative to this repo's root). That directory must contain
-**only git metadata** — `objects/`, `refs/`, `config`, `HEAD`, etc.
-
-**Known recurring failure mode:** If `../harper-pro/.git/modules/core/config` is ever absent or
-replaced by a directory, git silently treats the git data dir as its own work tree. The next
-`git checkout` deposits source files there — including a `config/` directory from the harper
-source tree — which permanently shadows git's config file. Every subsequent agent then hits
-`fatal: unknown error occurred while reading the configuration files` and the cycle repeats.
-
-**Rules to prevent recurrence:**
-
-- Never run `git submodule deinit core` + re-init from the `harper-pro` parent — it regenerates
-  the module config without the required `core.worktree` setting.
-- Never run `git checkout` or `git reset` while your working directory is inside
-  `harper-pro/.git/modules/core/`.
-- If you ever recreate `../harper-pro/.git/modules/core/config` from scratch, it **must** include:
-  ```
-  [core]
-      worktree = ../../../core
-  ```
-- If you see source-tree files (e.g. `server/`, `resources/`, `config/`) appearing inside
-  `../harper-pro/.git/modules/core/`, stop immediately and remove them — they are corrupting the
-  git data directory.
 
 ---
 

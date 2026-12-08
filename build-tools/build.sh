@@ -27,6 +27,7 @@ packageFile="harper-${version}.tgz"
 mkdir node_modules/.cache/harper-package/packed
 tar -xzf "node_modules/.cache/harper-package/$packageFile" --strip-components=1 -C node_modules/.cache/harper-package/packed
 node build-tools/bundleDependencies.ts check "$PWD/node_modules/.cache/harper-package/packed" "$PWD/package-lock.json"
+node build-tools/check-harper-pack.mts --packed "$PWD/node_modules/.cache/harper-package/packed"
 mv "node_modules/.cache/harper-package/$packageFile" "$packageFile"
 echo -e "\n📦 Built Harper ${version} in ${packageFile}"
 echo "📦 Run 'npm publish ${packageFile}' to release"

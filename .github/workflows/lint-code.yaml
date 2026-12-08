@@ -44,3 +44,5 @@ jobs:
           fi
           npm run check:design-docs -- ${base:+--base "$base"} $push
       - run: npm run check:unit-partition
+      - run: npm run check:pro-boundary
+      - run: npm run check:harper-pack

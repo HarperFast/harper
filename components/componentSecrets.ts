@@ -42,12 +42,14 @@
  * heals on reload (each load cycle re-reads and re-decrypts the store).
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { workerData } from 'node:worker_threads';
 import { databases } from '../resources/databases.ts';
 import { SYSTEM_TABLE_NAMES } from '../utility/hdbTerms.ts';
 import { getSecretDecryptor } from '../resources/secretDecryptor.ts';
 import { isEncryptedEnvValue } from '../utility/envFile.ts';
 import logger from '../utility/logging/harper_logger.ts';
 import { _assignPackageExport } from '../globals.js';
+import { registerWorkerDataProvider } from '../server/threads/manageThreads.ts';
 
 const SECRET_TABLE = SYSTEM_TABLE_NAMES.SECRET_TABLE_NAME;
 
@@ -100,6 +102,25 @@ let storeAvailable = false;
 // Keys THIS module wrote into process.env, so a reload can update them (changed secret) or retract
 // them (row deleted / grants tightened to scoped) without ever touching genuinely pre-existing env.
 const ownedEnvKeys = new Set<string>();
+
+// A worker's process.env is a copy of its spawner's, so it starts with every value the spawner materialized. Those
+// came from the store, not the operator: the spawner hands their names over, and the worker owns them as its own.
+// Otherwise its first pass reads each as operator environment and warns that it wins (harper#5162). A name the
+// spawn's own `env` sets to another value is that caller's, not the store's.
+const INHERITED_ENV_KEYS = 'materializedSecretEnvKeys';
+registerWorkerDataProvider(INHERITED_ENV_KEYS, (options?: { env?: Record<string, string | undefined> }) => {
+	const env = options?.env && typeof options.env === 'object' ? options.env : process.env;
+	const names = [...ownedEnvKeys].filter((name) => env[name] === process.env[name]);
+	return names.length > 0 ? names : undefined;
+});
+adoptInheritedEnvKeys(workerData?.[INHERITED_ENV_KEYS]);
+
+export function adoptInheritedEnvKeys(names: unknown): void {
+	if (!Array.isArray(names)) return;
+	for (const name of names) {
+		if (typeof name === 'string' && process.env[name] !== undefined) ownedEnvKeys.add(name);
+	}
+}
 
 // Per-component registries, rebuilt as each component's env block is processed.
 const declaredEnvNames = new Map<string, Set<string>>();

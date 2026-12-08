@@ -17,6 +17,7 @@ console.log('SQLSearch IS', SQLSearch);
 const harperBridge = require('#src/dataLayer/harperBridge/harperBridge').default;
 const log = require('#src/utility/logging/harper_logger');
 const hdb_utils = require('#src/utility/common_utils');
+const { ClientError } = require('#src/utility/errors/hdbError');
 
 const { TEST_DATA_AGGR, TEST_DATA_CAT, TEST_DATA_DOG, TEST_DATA_LONGTEXT } = require('../test_data');
 
@@ -143,6 +144,26 @@ describe('Test SQL Engine', function () {
 				err = e;
 			}
 			expect(err).to.equal('statement cannot be null');
+		});
+
+		it('should reject JavaScript expressions anywhere in the statement with a 400 ClientError', function () {
+			for (const sql of [
+				`SELECT id FROM dev.dog WHERE id = 1 AND \`\`true\`\``,
+				`SELECT id FROM dev.dog WHERE id = 1 AND \`\`false\`\``,
+				`SELECT id FROM dev.dog WHERE NOT \`\`false\`\``,
+				`SELECT id FROM dev.dog WHERE id IN (\`\`true\`\`)`,
+				`SELECT \`\`1+1\`\` AS v FROM dev.dog`,
+				`SELECT id FROM dev.dog ORDER BY \`\`1\`\``,
+			]) {
+				assert.throws(
+					() => setupTestInstance(sql),
+					(err) =>
+						err instanceof ClientError &&
+						err.statusCode === 400 &&
+						err.message === 'JavaScript expressions are not supported in SQL',
+					sql
+				);
+			}
 		});
 	});
 
@@ -337,6 +358,76 @@ describe('Test SQL Engine', function () {
 				expect(_getFinalAttributeData_spy.called).to.equal(false);
 				expect(_getData_spy.called).to.equal(false);
 				expect(_finalSQL_spy.called).to.equal(false);
+			})
+		);
+
+		it(
+			'should propagate ClientError from _getFetchAttributeValues instead of wrapping it as 500',
+			mochaAsyncWrapper(async function () {
+				setupTestInstance(`SELECT * FROM dev.dog WHERE id = 1`);
+				const clientErr = new ClientError('bad fetch value', 400);
+				const origGetDataByHash = harperBridge.getDataByHash;
+				harperBridge.getDataByHash = async () => {
+					throw clientErr;
+				};
+				try {
+					await assert.rejects(
+						() => test_instance.search(),
+						(err) => err === clientErr && err.statusCode === 400
+					);
+				} finally {
+					harperBridge.getDataByHash = origGetDataByHash;
+				}
+
+				setupTestInstance(`SELECT * FROM dev.dog WHERE id = 1`);
+				const whereErr = new ClientError('unwritable where literal', 400);
+				test_instance.statement.where.toString = () => {
+					throw whereErr;
+				};
+				await assert.rejects(
+					() => test_instance.search(),
+					(err) => err === whereErr && err.statusCode === 400
+				);
+
+				setupTestInstance(`SELECT * FROM dev.dog WHERE id = 1`);
+				const directErr = new ClientError('direct fetch error', 400);
+				test_instance._getFetchAttributeValues = async () => {
+					throw directErr;
+				};
+				await assert.rejects(
+					() => test_instance.search(),
+					(err) => err === directErr && err.statusCode === 400
+				);
+			})
+		);
+
+		it(
+			'should propagate ClientError from _getFinalAttributeData instead of wrapping it as 500',
+			mochaAsyncWrapper(async function () {
+				setupTestInstance(`SELECT id, name FROM dev.dog WHERE age = 4`);
+				const clientErr = new ClientError('bad final attribute fetch', 400);
+				const origGetDataByHash = harperBridge.getDataByHash;
+				harperBridge.getDataByHash = async () => {
+					throw clientErr;
+				};
+				try {
+					await assert.rejects(
+						() => test_instance.search(),
+						(err) => err === clientErr && err.statusCode === 400
+					);
+				} finally {
+					harperBridge.getDataByHash = origGetDataByHash;
+				}
+
+				setupTestInstance(`SELECT id, name FROM dev.dog WHERE age = 4`);
+				const directErr = new ClientError('direct final attribute error', 400);
+				test_instance._getFinalAttributeData = async () => {
+					throw directErr;
+				};
+				await assert.rejects(
+					() => test_instance.search(),
+					(err) => err === directErr && err.statusCode === 400
+				);
 			})
 		);
 	});
