@@ -1,8 +1,8 @@
 /**
  * End-to-end regressions for two SQL 500s:
  * 1. Multi-line and tab-separated SELECT/INSERT/UPDATE/DELETE across auto, new, and legacy sql.engine modes.
- * 2. Legacy and auto-fallback multi-pass reads (_getData) over expired-but-unswept rows returning 200 without those
- *    rows (including LIMIT/OFFSET paging) on RocksDB and LMDB.
+ * 2. Legacy and auto-fallback reads fetching non-filter columns over expired-but-unswept rows returning 200 without
+ *    those rows (including LIMIT/OFFSET paging) on RocksDB and LMDB.
  */
 
 import { suite, test, before, after } from 'node:test';
@@ -67,7 +67,6 @@ async function seedExpiredFixture(client: Client, extraLive = false) {
 	});
 	strictEqual(upsertPartner.status, 200, JSON.stringify(upsertPartner.body));
 
-	// Confirm the expired row is still physically present (unswept) so the SQL query exercises _getData's null path.
 	const raw = await send(client, {
 		operation: 'search_by_value',
 		schema: 'data',
