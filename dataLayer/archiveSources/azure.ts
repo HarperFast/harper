@@ -136,7 +136,7 @@ export const azureSource: ArchiveSourceAdapter<AzureSpec> = {
 		if (response.statusCode !== 200) return refuseStatus(response.statusCode!, response);
 		return { stream: response, contentLength: declaredLength(response.headers) };
 	},
-	fromCli(uri, _args, env) {
+	fromCli(uri, args, env) {
 		const custom = /^azure:\/\/([^/]+)\/([^/]+)\/(.+)$/.exec(uri);
 		const https = /^https:\/\/([a-z0-9]+)\.blob\.([^/?#]+)\/([^/?#]+)\/([^?#]+)$/i.exec(uri);
 		// a blob URL with a SAS in its query is a url source; with the credential in the environment, an azure one
@@ -149,13 +149,20 @@ export const azureSource: ArchiveSourceAdapter<AzureSpec> = {
 		} catch {
 			throw new ClientError(`source= is not a well-formed Azure blob URL`);
 		}
+		if (!env.HARPER_SOURCE_ACCOUNT_KEY && !env.HARPER_SOURCE_SAS) {
+			throw new ClientError(
+				`source=azure:// reads its credential from HARPER_SOURCE_ACCOUNT_KEY or HARPER_SOURCE_SAS; set one`
+			);
+		}
+		if (https && args.endpoint_suffix !== undefined) {
+			throw new ClientError(`endpoint_suffix= is for an azure:// source; a blob URL names its own`);
+		}
 		const source: Record<string, unknown> = { type: 'azure', account, container, blob };
 		if (https && https[2].toLowerCase() !== DEFAULT_ENDPOINT_SUFFIX) source.endpoint_suffix = https[2];
+		if (custom && args.endpoint_suffix !== undefined) source.endpoint_suffix = args.endpoint_suffix;
 		// both set reaches the server as both, which it refuses rather than picking one
 		if (env.HARPER_SOURCE_SAS) source.sas = env.HARPER_SOURCE_SAS;
-		if (env.HARPER_SOURCE_ACCOUNT_KEY || !env.HARPER_SOURCE_SAS) {
-			source.credentials = { account_key: env.HARPER_SOURCE_ACCOUNT_KEY };
-		}
+		if (env.HARPER_SOURCE_ACCOUNT_KEY) source.credentials = { account_key: env.HARPER_SOURCE_ACCOUNT_KEY };
 		return source;
 	},
 };

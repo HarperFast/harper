@@ -23,9 +23,9 @@ function missingModuleName(err: any): string | undefined {
 	return match ? match[1] : undefined;
 }
 
-function missingSdkMessage(rootPath: string | null | undefined): string {
+function missingSdkMessage(missing: string, rootPath: string | null | undefined): string {
 	const where = rootPath ? `in the Harper instance root (${rootPath})` : 'in the Harper instance root';
-	return `S3 export/import requires the optional AWS SDK — npm install @aws-sdk/client-s3 @aws-sdk/lib-storage ${where}, or alongside Harper globally`;
+	return `S3 access requires the optional AWS SDK, and ${missing} is not installed — npm install @aws-sdk/client-s3 @aws-sdk/lib-storage ${where}, or alongside Harper globally`;
 }
 
 function defaultResolveRootRequire(rootPath: string): RequireLike {
@@ -51,6 +51,6 @@ export function requireAwsSdk(
 				if (!rootMissing || !OPTIONAL_S3_PACKAGES.has(rootMissing)) throw rootErr;
 			}
 		}
-		throw new MissingAwsSdkError(missingSdkMessage(rootPath));
+		throw new MissingAwsSdkError(missingSdkMessage(missing, rootPath));
 	}
 }

@@ -546,13 +546,35 @@ describeUnlessLmdb('restore_backup_archive pulling from a source', function () {
 					sourceFromCli('https://acct.blob.core.windows.net/c/%E0%A4%A.tar', {}, { HARPER_SOURCE_ACCOUNT_KEY: 'a2V5' }),
 				{ statusCode: 400 }
 			);
-			assert.deepStrictEqual(sourceFromCli('azure://acct/backups/dir/x.tar.gz', {}, {}), {
-				type: 'azure',
-				account: 'acct',
-				container: 'backups',
-				blob: 'dir/x.tar.gz',
-				credentials: { account_key: undefined },
+			assert.throws(() => sourceFromCli('azure://acct/backups/dir/x.tar.gz', {}, {}), {
+				statusCode: 400,
+				message: /HARPER_SOURCE_ACCOUNT_KEY or HARPER_SOURCE_SAS/,
 			});
+			assert.deepStrictEqual(
+				sourceFromCli(
+					'azure://acct/backups/dir/x.tar.gz',
+					{ endpoint_suffix: 'core.chinacloudapi.cn' },
+					{ HARPER_SOURCE_SAS: 'sv=1&sig=2' }
+				),
+				{
+					type: 'azure',
+					account: 'acct',
+					container: 'backups',
+					blob: 'dir/x.tar.gz',
+					endpoint_suffix: 'core.chinacloudapi.cn',
+					sas: 'sv=1&sig=2',
+				}
+			);
+			assert.throws(
+				() => sourceFromCli(blobUrl, { endpoint_suffix: 'core.chinacloudapi.cn' }, { HARPER_SOURCE_SAS: 'sv=1&sig=2' }),
+				{ statusCode: 400, message: /a blob URL names its own/ }
+			);
+			for (const env of [{}, { HARPER_SOURCE_ACCESS_KEY_ID: 'id' }, { HARPER_SOURCE_SECRET_ACCESS_KEY: 'sk' }]) {
+				assert.throws(() => sourceFromCli('s3://b/k', { region: 'us-east-1' }, env), {
+					statusCode: 400,
+					message: /HARPER_SOURCE_ACCESS_KEY_ID and HARPER_SOURCE_SECRET_ACCESS_KEY/,
+				});
+			}
 			assert.deepStrictEqual(
 				sourceFromCli(
 					's3://b/dir/k.tar.gz',

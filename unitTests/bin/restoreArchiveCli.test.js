@@ -452,6 +452,13 @@ describe('restore_backup file= from the CLI', () => {
 					blob: 'dir/orders 1.tar.gz',
 					credentials: { account_key: 'QUNDT1VOVC1LRVk=' },
 				});
+
+				const bySuffix = await sent(
+					'source=azure://acct/backups/orders.tar.gz',
+					'endpoint_suffix=core.chinacloudapi.cn'
+				);
+				assert.strictEqual(bySuffix.source.endpoint_suffix, 'core.chinacloudapi.cn');
+				assert.strictEqual(bySuffix.endpoint_suffix, undefined, "endpoint_suffix is the source's, not the request's");
 			} finally {
 				console.log = savedLog;
 			}

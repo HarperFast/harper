@@ -338,13 +338,17 @@ harper restore_backup database=data source=s3://backups/nightly/data.tar.gz regi
 harper restore_backup database=data source=s3://backups/data.tar.gz region=auto endpoint=https://acct.r2.cloudflarestorage.com
 # HARPER_SOURCE_ACCOUNT_KEY, or HARPER_SOURCE_SAS
 harper restore_backup database=data source=azure://acct/backups/nightly/data.tar.gz
+# endpoint_suffix= for an Azure cloud other than core.windows.net
+harper restore_backup database=data source=azure://acct/backups/data.tar.gz endpoint_suffix=core.chinacloudapi.cn
 ```
 
-An Azure blob URL, `https://<account>.blob.core.windows.net/<container>/<blob>`, is read as an `azure` source when `HARPER_SOURCE_ACCOUNT_KEY` or `HARPER_SOURCE_SAS` is set, and as a `url` source otherwise. `source=` is refused with `file`, `cancel` or `resume`, and with Harper stopped: download the archive and restore it with `file=` instead.
+An `s3://` source without both `HARPER_SOURCE_ACCESS_KEY_ID` and `HARPER_SOURCE_SECRET_ACCESS_KEY`, or an `azure://` source without `HARPER_SOURCE_ACCOUNT_KEY` or `HARPER_SOURCE_SAS`, is refused before anything is sent.
+
+An Azure blob URL, `https://<account>.blob.<endpoint suffix>/<container>/<blob>`, names its own endpoint suffix and is read as an `azure` source when `HARPER_SOURCE_ACCOUNT_KEY` or `HARPER_SOURCE_SAS` is set, and as a `url` source otherwise. `source=` is refused with `file`, `cancel` or `resume`, and with Harper stopped: download the archive and restore it with `file=` instead.
 
 ##### What is kept, and what is not
 
-The source's credentials (a URL's path and query, a key, a session token, a SAS) are never written to the job record, the extracted archive's record, the restore's receipt, the job's result or message, the log, or the CLI's output. Harper records a source only as its description: a URL's origin and a short hash of the whole URL (`https://store.example.com (url 1a2b3c4d)`), `s3://<bucket>/<key>`, or `azure://<account>/<container>/<blob>`. A failed fetch reports that description and an HTTP status or a fixed code, never the store's own message, which can repeat a signed URL. What the archive contains, its manifest and entry names, is reported as an uploaded archive's is, so a store that writes a credential into the archive it serves can have it reported.
+The source's credentials (a URL's path and query, a key, a session token, a SAS) are never written to the job record, the extracted archive's record, the restore's receipt, the job's result or message, the log, or the CLI's output. Harper records a source only as its description: a URL's origin and a short hash of the whole URL (`https://store.example.com (url 1a2b3c4d)`), `s3://<bucket>/<key>`, or `azure://<account>/<container>/<blob>`. A source with an `endpoint`, or an `endpoint_suffix` other than `core.windows.net`, adds it: `s3://<bucket>/<key> at <endpoint>`, `azure://<account>/<container>/<blob> at <endpoint suffix>`. A failed fetch reports that description and an HTTP status or a fixed code, never the store's own message, which can repeat a signed URL. What the archive contains, its manifest and entry names, is reported as an uploaded archive's is, so a store that writes a credential into the archive it serves can have it reported.
 
 So the credentials reach the job's first thread only, and a job whose thread is lost cannot be run again: it ends in `ERROR`, and the restore must be sent again. The fetch is made once, with no retry, for the same reason.
 
@@ -368,7 +372,7 @@ A fetch that fails ends the job in `ERROR`, with the database as it was. Its mes
 
 ##### Needs the AWS SDK
 
-An `s3` source uses the optional `@aws-sdk/client-s3` package, as [`import_from_s3`](../operations-api/operations.md#import_from_s3) does. Without it, the request is refused with status code 501 naming the package to install.
+An `s3` source uses the optional `@aws-sdk/client-s3` package, as [`import_from_s3`](../operations-api/operations.md#import_from_s3) does. Without it, the request is refused with status code 501 naming the missing package and how to install it.
 
 #### Which archives are accepted
 
@@ -408,7 +412,7 @@ The `result` reports `allow_engine_only: true`, and `blob_integrity: unverified`
 
 #### Space, and one upload at a time
 
-An instance extracts one archive at a time. Another upload is refused with status code 409, before any of it is read, until the first is extracted. The extracted archive takes about the space of the database it holds, plus its blobs, until the restore publishes; the database it replaces is removed only then. Each filesystem the archive is extracted to may take the space left on it, less a reserve of 5% of the filesystem (at least 1 GiB). Extraction stops with status code 507 when it would go past that on any of them, or when a filesystem fills. When the request has a `Content-Length`, as the CLI's does, an upload larger than all of them together is refused with 507 before any of it is read. On Node.js the whole upload must arrive within the operations API's request timeout, [`operationsApi.network.timeout`](../configuration/options.md#operationsapi), which is 5 minutes when it is not set; raise it to send an archive that takes longer.
+An instance extracts one archive at a time. Another, uploaded or pulled from a source, is refused with status code 409, before any of it is read, until the first is extracted. The extracted archive takes about the space of the database it holds, plus its blobs, until the restore publishes; the database it replaces is removed only then. Each filesystem the archive is extracted to may take the space left on it, less a reserve of 5% of the filesystem (at least 1 GiB). Extraction stops with status code 507 when it would go past that on any of them, or when a filesystem fills. When the request has a `Content-Length`, as the CLI's does, an upload larger than all of them together is refused with 507 before any of it is read. On Node.js the whole upload must arrive within the operations API's request timeout, [`operationsApi.network.timeout`](../configuration/options.md#operationsapi), which is 5 minutes when it is not set; raise it to send an archive that takes longer.
 
 Where a storage quota limits the instance, as on Fabric clusters that Harper hosts, what the archive writes under Harper's root directory also takes from the quota, whichever filesystems it is on: together, those writes may take what the quota's last usage report leaves, less what archive restores have taken since that report and less the reserve. Harper keeps a record of that space until a report counts it. While such a record cannot be read, an upload is refused with status code 503 before any of it is read, since admitting it could go past the quota. The message names what could not be read; send the upload again shortly. With Harper stopped, the restore ends with the same message.
 

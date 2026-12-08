@@ -6,8 +6,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { requireAwsSdk, MissingAwsSdkError } = require('#src/utility/AWS/awsSdkLoader');
 
-const MISSING_SDK_MESSAGE =
-	'S3 export/import requires the optional AWS SDK — npm install @aws-sdk/client-s3 @aws-sdk/lib-storage in the Harper instance root, or alongside Harper globally';
+const missingSdkMessage = (missing) =>
+	`S3 access requires the optional AWS SDK, and ${missing} is not installed — npm install @aws-sdk/client-s3 @aws-sdk/lib-storage in the Harper instance root, or alongside Harper globally`;
 
 function moduleNotFoundError(moduleName, requireStack) {
 	const err = new Error(`Cannot find module '${moduleName}'\nRequire stack:\n${requireStack.join('\n')}`);
@@ -31,7 +31,7 @@ describe('Test awsSdkLoader module', () => {
 			assert.fail('expected requireAwsSdk to throw');
 		} catch (err) {
 			assert(err instanceof MissingAwsSdkError);
-			assert.strictEqual(err.message, MISSING_SDK_MESSAGE);
+			assert.strictEqual(err.message, missingSdkMessage('@aws-sdk/client-s3'));
 			assert.strictEqual(err.statusCode, 501);
 		}
 	});
@@ -45,7 +45,7 @@ describe('Test awsSdkLoader module', () => {
 			assert.fail('expected requireAwsSdk to throw');
 		} catch (err) {
 			assert(err instanceof MissingAwsSdkError);
-			assert.strictEqual(err.message, MISSING_SDK_MESSAGE);
+			assert.strictEqual(err.message, missingSdkMessage('@aws-sdk/lib-storage'));
 			assert.strictEqual(err.statusCode, 501);
 		}
 	});

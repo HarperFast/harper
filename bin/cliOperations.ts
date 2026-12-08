@@ -641,7 +641,7 @@ const PREPARE_OPERATION: any = {
 			if (!source) {
 				throw new Error('source= must be an https:// URL, s3://<bucket>/<key> or azure://<account>/<container>/<blob>');
 			}
-			for (const consumed of ['region', 'endpoint']) delete req[consumed];
+			for (const consumed of ['region', 'endpoint', 'endpoint_suffix']) delete req[consumed];
 			req.source = source;
 			// only restore_backup_archive pulls: restore_backup elsewhere would restore the latest managed backup
 			req.operation = terms.OPERATIONS_ENUM.RESTORE_BACKUP_ARCHIVE;

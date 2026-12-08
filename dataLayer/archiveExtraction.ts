@@ -439,7 +439,7 @@ function classify(error: any): unknown {
 	const decoding = code ? code.startsWith('Z_') : TAR_DECODE_ERROR.test(String(error?.message ?? ''));
 	if (!decoding) return error;
 	return Object.assign(
-		new ClientError(`The upload is not a whole get_backup archive (a .tar or .tar.gz): ${error?.message ?? error}`),
+		new ClientError(`The archive is not a whole get_backup archive (a .tar or .tar.gz): ${error?.message ?? error}`),
 		{ cause: error }
 	);
 }

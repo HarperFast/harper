@@ -140,6 +140,11 @@ export const s3Source: ArchiveSourceAdapter<S3Spec> = {
 	fromCli(uri, args, env) {
 		const match = /^s3:\/\/([^/]+)\/(.+)$/.exec(uri);
 		if (!match) return undefined;
+		if (!env.HARPER_SOURCE_ACCESS_KEY_ID || !env.HARPER_SOURCE_SECRET_ACCESS_KEY) {
+			throw new ClientError(
+				`source=s3:// reads its credentials from HARPER_SOURCE_ACCESS_KEY_ID and HARPER_SOURCE_SECRET_ACCESS_KEY; set both`
+			);
+		}
 		const credentials: Record<string, unknown> = {
 			access_key_id: env.HARPER_SOURCE_ACCESS_KEY_ID,
 			secret_access_key: env.HARPER_SOURCE_SECRET_ACCESS_KEY,
