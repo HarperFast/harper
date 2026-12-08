@@ -11758,6 +11758,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 												if (closed || wsClosed) return;
 												if (endsOwnLogSlice(count, next.value)) break;
 											}
+											noteCutKeys();
 											// before a record of another log can flush the frame a failure cut short
 											if (ownLogReadFailed(ownLogRange) && failOwnLogRead()) return;
 										}
