@@ -6,8 +6,9 @@
  */
 import assert from 'node:assert';
 import { createRequire } from 'node:module';
-import sinon from 'sinon';
-import { subscribeToNode } from '#src/pro/replication/replicator';
+import { once } from 'node:events';
+import { WebSocketServer } from 'ws';
+import { subscribeToNode, unsubscribeFromNode } from '#src/pro/replication/replicator';
 import {
 	isWorkerSilent,
 	replicationWorkers,
@@ -229,48 +230,85 @@ describe('isRetiredSessionReport', () => {
 });
 
 describe('a placed connection’s reports against the retired-owner fence', () => {
-	// The dist module object, whose disconnectedFromNode the connection reads at call time.
+	// The dist module object, whose report handlers the connection reads at call time.
 	const subscriptionManager = createRequire(import.meta.url)('#src/pro/replication/subscriptionManager');
+	const realConnect = NodeReplicationConnection.prototype.connect;
+	const saved = {};
 	let created;
 	let reports;
-	let original;
+	let requests;
 	let caseId = 0;
 
 	beforeEach(() => {
 		created = [];
 		reports = [];
-		// Stubbing connect seeds the replicator's connection cache the way production does, without a socket.
-		sinon.stub(NodeReplicationConnection.prototype, 'connect').callsFake(function () {
+		requests = [];
+		// Without a socket, placement seeds the replicator's connection cache the way production does.
+		NodeReplicationConnection.prototype.connect = function () {
 			created.push(this);
 			return Promise.resolve();
-		});
-		original = subscriptionManager.disconnectedFromNode;
-		subscriptionManager.disconnectedFromNode = (report) => reports.push(report);
+		};
+		for (const handler of ['connectedToNode', 'disconnectedFromNode']) {
+			saved[handler] = subscriptionManager[handler];
+			subscriptionManager[handler] = (report) => reports.push({ handler, ...report });
+		}
 	});
-	afterEach(() => {
-		sinon.restore();
-		subscriptionManager.disconnectedFromNode = original;
+	afterEach(async () => {
+		NodeReplicationConnection.prototype.connect = realConnect;
+		for (const request of requests) await unsubscribeFromNode(request);
+		Object.assign(subscriptionManager, saved);
 	});
 
 	function place(assignment) {
 		const id = ++caseId;
-		subscribeToNode({
+		const request = {
 			url: `wss://fence-a-${id}:9933`,
 			nodes: [{ url: `wss://fence-b-${id}:9933`, name: `fence-b-${id}` }],
 			database: 'data',
 			assignment,
-		});
+		};
+		subscribeToNode(request);
+		requests.push(request);
 		return created.at(-1);
 	}
 
-	it('is fenced once the entry is reassigned, and accepted while it is the live owner', () => {
+	function assertFenced(report) {
+		assert.strictEqual(report.assignment, 6);
+		assert.strictEqual(subscriptionManager.isRetiredSessionReport({ assignment: 7 }, report), true);
+		assert.strictEqual(subscriptionManager.isRetiredSessionReport({ assignment: 6 }, report), false);
+	}
+
+	it('carries its placement’s assignment on a disconnect report', () => {
 		const connection = place(6);
-		assert.strictEqual(connection.assignment, 6);
 		connection.isConnected = true;
 		connection.reportDisconnected(false);
-		assert.strictEqual(reports.length, 1);
-		assert.strictEqual(reports[0].assignment, 6);
-		assert.strictEqual(subscriptionManager.isRetiredSessionReport({ assignment: 7 }, reports[0]), true);
-		assert.strictEqual(subscriptionManager.isRetiredSessionReport({ assignment: 6 }, reports[0]), false);
+		assert.deepStrictEqual(
+			reports.map(({ handler }) => handler),
+			['disconnectedFromNode']
+		);
+		assertFenced(reports[0]);
+	});
+
+	it('carries its placement’s assignment on a connect report', async () => {
+		const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+		await once(server, 'listening');
+		try {
+			const connection = place(6);
+			connection.url = `ws://127.0.0.1:${server.address().port}`;
+			await realConnect.call(connection);
+			const deadline = Date.now() + 2_000;
+			while (!reports.some(({ handler }) => handler === 'connectedToNode')) {
+				assert.ok(Date.now() < deadline, 'the connection did not report its connect edge');
+				await new Promise((resolve) => setTimeout(resolve, 10));
+			}
+			assertFenced(reports.find(({ handler }) => handler === 'connectedToNode'));
+			// The close reports asynchronously, so let it land while the handlers are still captured.
+			const closed = once(connection.socket, 'close');
+			await unsubscribeFromNode(requests.pop());
+			await closed;
+		} finally {
+			for (const client of server.clients) client.terminate();
+			server.close();
+		}
 	});
 });

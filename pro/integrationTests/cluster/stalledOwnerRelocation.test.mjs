@@ -168,7 +168,6 @@ suite('Stalled-owner subscription relocation (harper#4923)', { timeout: 450_000 
 		await stallWorker(subscriber, stalledThreadId);
 		const stallArmedAt = Date.now();
 
-		// Without the fix the thread never moves.
 		const relocated = await waitForCondition(
 			async (signal) => {
 				const socket = await dataSocket(subscriber, signal);
@@ -221,9 +220,8 @@ suite('Stalled-owner subscription relocation (harper#4923)', { timeout: 450_000 
 			CONNECT_TIMEOUT_MS,
 			'replication to keep flowing on the new owner after the stalled worker resumes'
 		);
-		// Assert only that the resumed owner never takes the subscription back, across a window rather than at
-		// one instant. Not `connected`: the old owner's socket close can briefly stamp the link DOWN before its
-		// unsubscribe drains (DESIGN item 10).
+		// Not `connected`: the old owner's socket close can briefly stamp the link DOWN before its unsubscribe
+		// drains (DESIGN item 10).
 		const fenceDeadline = Date.now() + 5_000;
 		do {
 			const settled = await dataSocket(subscriber);
