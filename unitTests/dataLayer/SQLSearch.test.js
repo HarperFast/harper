@@ -1986,12 +1986,34 @@ describe('Test SQL Engine', function () {
 			const firstPage = await test_instance.search();
 			assert.deepStrictEqual(firstPage, [{ id: 'live1', secret: 'live-secret' }]);
 
+			// With exp1 already evicted, a plain LIMIT 1 query stays on the fast first-pass path.
+			setupTestInstance(`SELECT id, secret FROM ${EXP_DB}.expiring WHERE tag = 'shared' ORDER BY id ASC LIMIT 1`);
+			const fastPage = await test_instance.search();
+			assert.strictEqual(test_instance.first_pass_limit_applied, true);
+			assert.deepStrictEqual(fastPage, [{ id: 'live1', secret: 'live-secret' }]);
+
 			await seedExpiredFixture(true);
 			setupTestInstance(
 				`SELECT id, secret FROM ${EXP_DB}.expiring WHERE tag = 'shared' ORDER BY id ASC LIMIT 1 OFFSET 1`
 			);
 			const secondPage = await test_instance.search();
 			assert.deepStrictEqual(secondPage, [{ id: 'live2', secret: 'live-secret-2' }]);
+		});
+
+		it('refills a LIMIT page when a plain non-TTL table has a per-write expired row', async function () {
+			const Plain = table({
+				table: 'plain_per_write_exp',
+				database: EXP_DB,
+				attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'tag', indexed: true }, { name: 'secret' }],
+			});
+			await Plain.put('exp1', { id: 'exp1', tag: 'shared', secret: 'gone' }, { expiresAt: Date.now() - 10_000 });
+			await Plain.put('live1', { id: 'live1', tag: 'shared', secret: 'kept' });
+
+			setupTestInstance(
+				`SELECT id, secret FROM ${EXP_DB}.plain_per_write_exp WHERE tag = 'shared' ORDER BY id ASC LIMIT 1`
+			);
+			const results = await test_instance.search();
+			assert.deepStrictEqual(results, [{ id: 'live1', secret: 'kept' }]);
 		});
 
 		it('treats an expired-but-unswept left-side row as absent in a RIGHT JOIN', async function () {
