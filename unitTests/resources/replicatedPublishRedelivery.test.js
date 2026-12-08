@@ -442,6 +442,31 @@ describe('Re-delivered replicated publishes', function () {
 			assert.deepEqual(deliveries, ['expiring/6:1']);
 		});
 
+		it('reads the log once for a first delivery of many new topics', async () => {
+			restartedAt(writeHead());
+			const log = Topics.auditStore.logById(peer);
+			const originalQuery = log.query;
+			let probes = 0;
+			Object.defineProperty(log, 'query', {
+				configurable: true,
+				value(...args) {
+					probes++;
+					return originalQuery.apply(this, args);
+				},
+			});
+			try {
+				await apply(
+					originClock(),
+					Array.from({ length: 20 }, (_, n) => ({ id: `expiring/wide/${n}`, n: 1 }))
+				);
+			} finally {
+				delete log.query;
+			}
+			await drainExpiring();
+			assert.equal(probes, 1);
+			assert.equal(deliveries.length, 20);
+		});
+
 		it('reads no log for an evicted topic while which entries to trust is unknown', async () => {
 			const logKey = originClock();
 			await apply(logKey, [{ id: 'expiring/5', n: 1 }]);
@@ -469,7 +494,7 @@ describe('Re-delivered replicated publishes', function () {
 	});
 
 	it('reads an entry at the end of the file it is in, and finds a reopened log at the end of its last entry', async () => {
-		const { RocksDatabase } = require('@harperfast/rocksdb-js');
+		const { RocksDatabase } = require('../rocksdbBindings.mts').rocksdbBindings();
 		const path = mkdtempSync(join(tmpdir(), 'log-positions-'));
 		const write = async (db, log, n) => {
 			for (let i = 0; i < n; i++)
@@ -500,6 +525,7 @@ describe('Re-delivered replicated publishes', function () {
 					assert.equal(ends[i].offset, db.useLog('peer').getLogFileSize(ends[i].sequence));
 			}
 			db.close();
+			db = undefined;
 			db = RocksDatabase.open(path, { transactionLogMaxSize: 200 });
 			const log = db.useLog('peer');
 			const head = log.getStats().nextLogPosition;

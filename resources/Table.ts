@@ -15963,6 +15963,7 @@ export function makeTable(options): TableResourceClass {
 		if (txnLogKey === undefined || !nodeId) return false;
 		// an unnamed origin's entries sit in `local` under minted keys, never at its received key
 		if (!auditStore.logById(nodeId)) return false;
+		if (unvouched && !auditStore.abortMarkedHistory) return false;
 		let byOriginKey = loggedMessagesByTransaction.get(applying);
 		if (!byOriginKey) loggedMessagesByTransaction.set(applying, (byOriginKey = new Map()));
 		const originKey = `${nodeId}:${txnLogKey}`;
@@ -15971,7 +15972,8 @@ export function makeTable(options): TableResourceClass {
 		const { markedFrom } = read;
 		if (unvouched && markedFrom === null) return false;
 		// read once a message can use it, so an unknown bound reads only for a vouched one
-		const logged = (read.logged ??= loggedMessagesAt(txnLogKey, nodeId, Boolean(markedFrom)));
+		if (read.logged === undefined) read.logged = loggedMessagesAt(txnLogKey, nodeId, Boolean(markedFrom));
+		const { logged } = read;
 		if (!logged) return false;
 		if (!unvouched || markedFrom === undefined) return logged.has(messageIdentity(tableId, id, version));
 		return markedFrom !== null && endsAfter(logged.get(messageIdentity(tableId, id, version)), markedFrom);
