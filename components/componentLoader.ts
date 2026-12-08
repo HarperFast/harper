@@ -905,6 +905,9 @@ export async function loadComponent(
 		collectLoadedModules,
 	} = options;
 	const loadingApplication = isRoot ? undefined : (appName ?? basename(componentDirectory));
+	// A nested `package:` load runs in its parent's scope, and its directory name can match another
+	// application's, so only a top-level application load may clear its application-level failure.
+	const ownsApplicationStatus = !isRoot && !options.applicationScope;
 	applicationScope.runtimeRoot ??= resolvedFolder;
 	applicationScope.allowedPath ??= realpathSync(componentDirectory);
 	if (providedLoadedComponents) loadedComponents = providedLoadedComponents;
@@ -955,7 +958,10 @@ export async function loadComponent(
 		}
 
 		// Empty non-root configurations declare no plugins to load.
-		if (!config) return undefined;
+		if (!config) {
+			if (ownsApplicationStatus) componentLifecycle.completed(basename(componentDirectory));
+			return undefined;
+		}
 
 		// #629 (Phase 2 of #510): populate the model-backend registry from the root
 		// config's `models:` block before any user `handleApplication(scope)` runs,
@@ -1398,7 +1404,7 @@ export async function loadComponent(
 				applicationScope
 			);
 			loadedPaths.set(resolvedFolder, extensionModule);
-			if (!isRoot) componentLifecycle.completed(basename(componentDirectory));
+			if (ownsApplicationStatus) componentLifecycle.completed(basename(componentDirectory));
 			return extensionModule;
 		}
 		const componentFunctionalityValues = Object.values(componentFunctionality);
@@ -1411,7 +1417,7 @@ export async function loadComponent(
 			(getWorkerIndex() === 0 ? console : harperLogger).error(errorMessage);
 			componentLifecycle.failed(basename(componentDirectory), errorMessage);
 			noteBootFailure(loadingApplication, basename(componentDirectory), errorMessage);
-		} else if (!isRoot) {
+		} else if (ownsApplicationStatus) {
 			componentLifecycle.completed(basename(componentDirectory));
 		}
 

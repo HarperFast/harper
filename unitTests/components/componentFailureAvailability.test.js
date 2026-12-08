@@ -8,6 +8,8 @@ const testUtils = require('../testUtils.js');
 testUtils.preTestPrep();
 
 const { loadComponent, loadedPaths, TRUSTED_RESOURCE_PLUGINS } = require('#src/components/componentLoader');
+const { ApplicationScope } = require('#src/components/ApplicationScope');
+const { server } = require('#src/server/Server');
 const { resetResources } = require('#src/resources/Resources');
 const configUtils = require('#src/config/configUtils');
 const { internal: statusInternal, statusForComponent } = require('#src/components/status/index');
@@ -146,6 +148,38 @@ describe('availability with drainOnLoadFailure, through the real loader', () => 
 		} finally {
 			delete process.env[variable];
 		}
+	});
+
+	it("a nested package load does not clear another application's failure, and an emptied config does", async () => {
+		const appName = 'availability-collision-app';
+		const variable = 'HARPER_AVAILABILITY_DRAIN_TEST_COLLISION';
+		const dir = path.join(tempRoot, appName);
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(path.join(dir, 'config.yaml'), `env:\n  ${variable}:\n    required: true\n`);
+		const nestedDir = path.join(tempRoot, 'other-app', 'node_modules', appName);
+		mkdirSync(nestedDir, { recursive: true });
+		writeFileSync(path.join(nestedDir, 'config.yaml'), `${PLUGIN_NAME}:\n  timeout: 30000\n`);
+		const forget = (name) => {
+			for (const key of loadedPaths.keys()) if (key.endsWith(name)) loadedPaths.delete(key);
+		};
+		delete process.env[variable];
+		forget(appName);
+		await loadComponent(dir, resources, 'test-origin', { isRoot: false, appName });
+		assert.strictEqual(componentStatusRegistry.getStatus(appName)?.loadFailed, true, 'fixture guard');
+
+		await loadComponent(nestedDir, resources, 'test-origin', {
+			isRoot: false,
+			appName: 'other-app',
+			applicationScope: new ApplicationScope(appName, resources, server, false),
+		});
+		assert.strictEqual(componentStatusRegistry.getStatus(appName)?.loadFailed, true);
+		assert.strictEqual((await availability())?.status, 'Unavailable');
+
+		writeFileSync(path.join(dir, 'config.yaml'), '');
+		forget(appName);
+		await loadComponent(dir, resources, 'test-origin', { isRoot: false, appName });
+		assert.strictEqual(componentStatusRegistry.getStatus(appName)?.loadFailed, false);
+		assert.strictEqual((await availability())?.status, 'Available');
 	});
 
 	it('stays out when a root-config package application fails as a whole', async () => {
