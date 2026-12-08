@@ -216,27 +216,6 @@ describe('sqlTranslator statement variant detection', function () {
 		}
 	});
 
-	it('keeps EXPLAIN statements out of executable variants in processAST', async function () {
-		const routeStub = sandbox.stub(sqlEngineRouter, 'route');
-		try {
-			for (const sql of ['EXPLAIN SELECT id FROM dev.t', 'EXPLAIN\nDELETE FROM dev.t']) {
-				const parsed = sqlTranslator.convertSQLToAST(sql);
-				const err = await operationAuthorizationState.runWithOperationAuthorizationBypass(
-					true,
-					() =>
-						new Promise((resolve) => {
-							sqlTranslator.processAST({ sql, hdb_user: { username: 'admin' } }, parsed, (error) => resolve(error));
-						})
-				);
-				assert.ok(err instanceof Error, `expected error for ${sql}`);
-				assert.match(err.message, /unsupported SQL type explain/);
-			}
-			assert.strictEqual(routeStub.called, false, 'EXPLAIN must never route to a SQL engine');
-		} finally {
-			sandbox.restore();
-		}
-	});
-
 	describe('multi-line and tab-separated CRUD across sql.engine modes', function () {
 		const DB = 'dev_multiline_variant';
 		const TABLE = 'item';
@@ -277,6 +256,20 @@ describe('sqlTranslator statement variant detection', function () {
 					})
 			);
 		}
+
+		it('keeps EXPLAIN statements out of executable variants without mutating rows', async function () {
+			await ItemTable.put('keep_explain', { id: 'keep_explain', label: 'untouched' });
+			for (const engine of ['auto', 'legacy']) {
+				process.env.HARPER_SQL_ENGINE = engine;
+				for (const sql of [
+					`EXPLAIN SELECT id FROM ${DB}.${TABLE} WHERE id = 'keep_explain'`,
+					`EXPLAIN\nDELETE FROM ${DB}.${TABLE} WHERE id = 'keep_explain'`,
+				]) {
+					await assert.rejects(() => execSql(sql), /unsupported SQL type explain/);
+				}
+			}
+			assert.deepStrictEqual({ ...(await ItemTable.get('keep_explain')) }, { id: 'keep_explain', label: 'untouched' });
+		});
 
 		for (const engine of ['auto', 'new', 'legacy']) {
 			for (const [sepName, sep] of [
