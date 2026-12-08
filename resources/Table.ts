@@ -15965,12 +15965,12 @@ export function makeTable(options): TableResourceClass {
 		const originKey = `${nodeId}:${txnLogKey}`;
 		let logged = byOriginKey.get(originKey);
 		if (logged === undefined) {
-			// with no way to tell which entries to trust, an unvouched message has nothing to read for
 			if (unvouched && abortMarkedFrom(auditStore, nodeId) === null) return false;
 			byOriginKey.set(originKey, (logged = loggedMessagesAt(txnLogKey, nodeId)));
 		}
+		if (!logged) return false;
 		const identity = messageIdentity(tableId, id, version);
-		if (!logged?.has(identity)) return false;
+		if (!logged.has(identity)) return false;
 		if (!unvouched) return true;
 		const markedFrom = abortMarkedFrom(auditStore, nodeId);
 		return markedFrom === undefined || (markedFrom !== null && endsAfter(logged.get(identity), markedFrom));
@@ -15984,8 +15984,7 @@ export function makeTable(options): TableResourceClass {
 			start: txnLogKey,
 			exactStart: true,
 			log: nodeId,
-			// only an entry ending before where this process started writing can be untrusted
-			includeLogPosition: auditStore.abortMarkedHistory?.baseline.size > 0,
+			includeLogPosition: auditStore.abortMarkedHistory?.baseline.has(auditStore.logById(nodeId).name) === true,
 		})) {
 			if (entry.txnLogKey !== txnLogKey) break;
 			if (entry.type === 'message')

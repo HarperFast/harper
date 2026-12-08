@@ -357,8 +357,7 @@ describe('Re-delivered replicated publishes', function () {
 			assert.equal(Expiring.primaryStore.getEntry(id), undefined, `${id} was evicted`);
 		}
 
-		// As establishAbortMarkedHistory records it at open: where this process started writing the peer's log. What an
-		// earlier process wrote stays untrusted until purged, which these tests never reach.
+		// recheckAt keeps the earlier process's entries untrusted: these tests never purge them
 		function restartedAt({ sequence, offset }) {
 			const name = Topics.auditStore.logById(peer).name;
 			Topics.auditStore.abortMarkedHistory = {
@@ -367,7 +366,6 @@ describe('Re-delivered replicated publishes', function () {
 				recheckAt: new Map([[name, Infinity]]),
 			};
 		}
-		// a reopened log keeps appending to its current file
 		const writeHead = () => Topics.auditStore.logById(peer).getStats().nextLogPosition;
 
 		it('skips a re-delivered publish whose record was evicted, by its entry written since the restart', async () => {
@@ -414,6 +412,32 @@ describe('Re-delivered replicated publishes', function () {
 			assert.deepEqual(deliveries, ['expiring/held:1', 'expiring/4:1', 'expiring/4:1']);
 		});
 
+		it('reads positions only from a log that still holds entries from before the restart', async () => {
+			const logKey = originClock();
+			await apply(logKey, [{ id: 'expiring/6', n: 1 }]);
+			const read = [];
+			const getRange = Topics.auditStore.getRange;
+			Topics.auditStore.getRange = function (options) {
+				if (options?.exactStart) read.push(options.includeLogPosition);
+				return getRange.call(this, options);
+			};
+			try {
+				Topics.auditStore.abortMarkedHistory = {
+					baseline: new Map([['local', 1]]),
+					from: new Map([['local', { sequence: 1, offset: Infinity }]]),
+					recheckAt: new Map([['local', Infinity]]),
+				};
+				await apply(logKey, [{ id: 'expiring/6', n: 1 }]);
+				restartedAt(writeHead());
+				await apply(logKey, [{ id: 'expiring/6', n: 1 }]);
+			} finally {
+				Topics.auditStore.getRange = getRange;
+			}
+			await drainExpiring();
+			assert.deepEqual(read, [false, true]);
+			assert.deepEqual(deliveries, ['expiring/6:1']);
+		});
+
 		it('reads no log for an evicted topic while which entries to trust is unknown', async () => {
 			const logKey = originClock();
 			await apply(logKey, [{ id: 'expiring/5', n: 1 }]);
@@ -440,7 +464,6 @@ describe('Re-delivered replicated publishes', function () {
 		});
 	});
 
-	// isMessageLogged trusts an entry by where it ends against the write head recorded at open, so it relies on both
 	it('reads an entry at the end of the file it is in, and finds a reopened log at the end of its last entry', async () => {
 		const { RocksDatabase } = require('@harperfast/rocksdb-js');
 		const path = mkdtempSync(join(tmpdir(), 'log-positions-'));
@@ -464,14 +487,24 @@ describe('Re-delivered replicated publishes', function () {
 			assert.ok(db.useLog('peer').getStats().fileCount > 1, 'the log rotated');
 			for (let i = 1; i < ends.length; i++) {
 				if (ends[i].sequence === ends[i - 1].sequence) assert.ok(ends[i].offset > ends[i - 1].offset);
-				else assert.equal(ends[i].sequence, ends[i - 1].sequence + 1, 'a file ends on its own last entry');
+				else assert.equal(ends[i].sequence, ends[i - 1].sequence + 1);
+			}
+			// a file's last entry ends where that file does, not at the start of the next one
+			for (let i = 0; i < ends.length - 1; i++) {
+				if (ends[i + 1].sequence !== ends[i].sequence)
+					assert.equal(ends[i].offset, db.useLog('peer').getLogFileSize(ends[i].sequence));
 			}
 			db.close();
 			db = RocksDatabase.open(path, { transactionLogMaxSize: 200 });
 			const log = db.useLog('peer');
-			assert.deepEqual(log.getStats().nextLogPosition, ends.at(-1));
-			await write(db, log, 1);
-			assert.ok(endsAfter(positions(log).at(-1), ends.at(-1)), 'a write after reopening ends past it');
+			const head = log.getStats().nextLogPosition;
+			assert.deepEqual(head, ends.at(-1));
+			await write(db, log, 8);
+			const after = positions(log);
+			assert.ok(after.at(-1).sequence > head.sequence, 'the reopened log rotated');
+			assert.deepEqual(after.slice(0, ends.length), ends);
+			assert.ok(!endsAfter(after[ends.length - 1], head));
+			assert.ok(after.slice(ends.length).every((end) => endsAfter(end, head)));
 			db.close();
 		} finally {
 			rmSync(path, { recursive: true, force: true });
