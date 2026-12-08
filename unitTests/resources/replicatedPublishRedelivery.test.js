@@ -11,6 +11,7 @@ const { establishAbortMarkedHistory, endsAfter } = require('#src/resources/audit
 const { mkdtempSync, rmSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
+const { spawnSync } = require('node:child_process');
 
 // LMDB keys its log by local time, so an applied publish carries no origin log key to find it by.
 const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
@@ -412,7 +413,7 @@ describe('Re-delivered replicated publishes', function () {
 			assert.deepEqual(deliveries, ['expiring/held:1', 'expiring/4:1', 'expiring/4:1']);
 		});
 
-		it('reads positions only from a log that still holds entries from before the restart', async () => {
+		it('reads positions only for a message no record vouches for, from a log holding pre-restart entries', async () => {
 			const logKey = originClock();
 			await apply(logKey, [{ id: 'expiring/6', n: 1 }]);
 			const read = [];
@@ -430,6 +431,8 @@ describe('Re-delivered replicated publishes', function () {
 				await apply(logKey, [{ id: 'expiring/6', n: 1 }]);
 				restartedAt(writeHead());
 				await apply(logKey, [{ id: 'expiring/6', n: 1 }]);
+				await evict('expiring/6');
+				await apply(logKey, [{ id: 'expiring/6', n: 1 }]);
 				// a record that vouches still lets the lookup find the earlier files purged
 				restartedAt({ sequence: 0 });
 				Topics.auditStore.abortMarkedHistory.recheckAt.clear();
@@ -438,8 +441,8 @@ describe('Re-delivered replicated publishes', function () {
 				Topics.auditStore.getRange = getRange;
 			}
 			await drainExpiring();
-			assert.deepEqual(read, [false, true, false]);
-			assert.deepEqual(deliveries, ['expiring/6:1']);
+			assert.deepEqual(read, [false, false, true, false]);
+			assert.deepEqual(deliveries, ['expiring/6:1', 'expiring/6:1']);
 		});
 
 		it('reads the log once for a first delivery of many new topics', async () => {
@@ -536,6 +539,43 @@ describe('Re-delivered replicated publishes', function () {
 			assert.deepEqual(after.slice(0, ends.length), ends);
 			assert.ok(!endsAfter(after[ends.length - 1], head));
 			assert.ok(after.slice(ends.length).every((end) => endsAfter(end, head)));
+		} finally {
+			db?.close();
+			rmSync(path, { recursive: true, force: true });
+		}
+	});
+
+	it('finds a log reopened after a killed process at the end of its last readable entry', async () => {
+		const { RocksDatabase } = require('../rocksdbBindings.mts').rocksdbBindings();
+		const path = mkdtempSync(join(tmpdir(), 'log-crash-'));
+		const script = `
+			const { RocksDatabase } = require(${JSON.stringify(require.resolve('@harperfast/rocksdb-js'))});
+			(async () => {
+				const db = RocksDatabase.open(${JSON.stringify(path)});
+				const log = db.useLog('peer');
+				for (let i = 0; i < 5; i++)
+					await db.transaction(async (txn) => {
+						log.addEntry(Buffer.from('entry-' + i), txn.id);
+						await db.put('key-' + i, 'value');
+					});
+				process.kill(process.pid, 'SIGKILL');
+			})();`;
+		const child = spawnSync(process.execPath, ['-e', script], { stdio: 'ignore' });
+		assert.equal(child.signal, 'SIGKILL');
+		let db;
+		try {
+			db = RocksDatabase.open(path);
+			const log = db.useLog('peer');
+			const head = log.getStats().nextLogPosition;
+			let entries = 0;
+			for (const readUncommitted of [false, true]) {
+				const iterator = log.query({ start: 0, readUncommitted });
+				for (const _entry of iterator) {
+					entries++;
+					assert.ok(!endsAfter(iterator.position, head));
+				}
+			}
+			assert.equal(entries, 10);
 		} finally {
 			db?.close();
 			rmSync(path, { recursive: true, force: true });

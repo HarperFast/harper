@@ -406,7 +406,14 @@ NULL_WITH_TIMESTAMP[8] = 0xc0; // null
 const sourceWriteTypes = new Set(['put', 'patch', 'delete', 'publish', 'message', 'invalidate', 'relocate']);
 const loggedMessagesByTransaction = new WeakMap<
 	object,
-	Map<string, { logged?: Map<string, LogPosition | undefined> | null; markedFrom: LogPosition | null | undefined }>
+	Map<
+		string,
+		{
+			logged?: Map<string, LogPosition | undefined> | null;
+			markedFrom: LogPosition | null | undefined;
+			withPositions?: boolean;
+		}
+	>
 >();
 // the storage-key encoding, so ids the store treats as one key match
 const messageIdentity = (tableId: number, id: Id, version: number) =>
@@ -15971,8 +15978,12 @@ export function makeTable(options): TableResourceClass {
 		if (!read) byOriginKey.set(originKey, (read = { markedFrom: abortMarkedFrom(auditStore, nodeId) }));
 		const { markedFrom } = read;
 		if (unvouched && markedFrom === null) return false;
-		// read once a message can use it, so an unknown bound reads only for a vouched one
-		if (read.logged === undefined) read.logged = loggedMessagesAt(txnLogKey, nodeId, Boolean(markedFrom));
+		// positions only for a message no record vouches for; one that follows a vouched read reads again
+		const withPositions = unvouched && Boolean(markedFrom);
+		if (read.logged === undefined || (withPositions && read.logged && !read.withPositions)) {
+			read.logged = loggedMessagesAt(txnLogKey, nodeId, withPositions);
+			read.withPositions = withPositions;
+		}
 		const { logged } = read;
 		if (!logged) return false;
 		if (!unvouched || markedFrom === undefined) return logged.has(messageIdentity(tableId, id, version));
