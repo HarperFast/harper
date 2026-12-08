@@ -370,8 +370,7 @@ export class ResourceBridge extends BridgeMethods {
 				// `update`, so such a record takes the `id == undefined → Table.create` path and stored an
 				// auto-keyed record with the named attributes stripped, returning 200.
 				if (id == undefined) {
-					// Declared as resolving to the id, `create` resolves to the new resource, or to the record on a
-					// `loadAsInstance = false` table.
+					// Typed `Promise<Id>`, `create` resolves to the resource, or the record on a `loadAsInstance = false` table.
 					const created: any = await Table.create(record, context);
 					keys.push(Table.loadAsInstance === false ? created?.[Table.primaryKey] : created.getId());
 				} else {
