@@ -406,7 +406,7 @@ NULL_WITH_TIMESTAMP[8] = 0xc0; // null
 const sourceWriteTypes = new Set(['put', 'patch', 'delete', 'publish', 'message', 'invalidate', 'relocate']);
 const loggedMessagesByTransaction = new WeakMap<
 	object,
-	Map<string, { logged: Map<string, LogPosition> | null; markedFrom: LogPosition | null | undefined }>
+	Map<string, { logged?: Map<string, LogPosition | undefined> | null; markedFrom: LogPosition | null | undefined }>
 >();
 // the storage-key encoding, so ids the store treats as one key match
 const messageIdentity = (tableId: number, id: Id, version: number) =>
@@ -15967,14 +15967,11 @@ export function makeTable(options): TableResourceClass {
 		if (!byOriginKey) loggedMessagesByTransaction.set(applying, (byOriginKey = new Map()));
 		const originKey = `${nodeId}:${txnLogKey}`;
 		let read = byOriginKey.get(originKey);
-		if (!read) {
-			const markedFrom = abortMarkedFrom(auditStore, nodeId);
-			// not cached, so a vouched message later in the transaction still reads the log
-			if (unvouched && markedFrom === null) return false;
-			read = { logged: loggedMessagesAt(txnLogKey, nodeId, Boolean(markedFrom)), markedFrom };
-			byOriginKey.set(originKey, read);
-		}
-		const { logged, markedFrom } = read;
+		if (!read) byOriginKey.set(originKey, (read = { markedFrom: abortMarkedFrom(auditStore, nodeId) }));
+		const { markedFrom } = read;
+		if (unvouched && markedFrom === null) return false;
+		// read once a message can use it, so an unknown bound reads only for a vouched one
+		const logged = (read.logged ??= loggedMessagesAt(txnLogKey, nodeId, Boolean(markedFrom)));
 		if (!logged) return false;
 		if (!unvouched || markedFrom === undefined) return logged.has(messageIdentity(tableId, id, version));
 		return markedFrom !== null && endsAfter(logged.get(messageIdentity(tableId, id, version)), markedFrom);
@@ -15986,8 +15983,8 @@ export function makeTable(options): TableResourceClass {
 		txnLogKey: number,
 		nodeId: number,
 		includeLogPosition: boolean
-	): Map<string, LogPosition> | null {
-		let logged: Map<string, LogPosition> | null = null;
+	): Map<string, LogPosition | undefined> | null {
+		let logged: Map<string, LogPosition | undefined> | null = null;
 		for (const entry of auditStore.getRange({
 			start: txnLogKey,
 			exactStart: true,

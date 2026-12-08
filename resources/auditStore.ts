@@ -1900,9 +1900,8 @@ export function establishAbortMarkedHistory(auditStore: any): void {
 		const baseline = new Map<string, number>();
 		const from = new Map<string, { sequence: number; offset: number }>();
 		for (const name of rootStore.listLogs()) {
-			const log = rootStore.useLog(name);
-			if (isEmptyLog(log)) continue;
-			const { currentSequenceNumber: sequence, nextLogPosition } = log.getStats();
+			const { fileCount, currentSequenceNumber: sequence, nextLogPosition } = rootStore.useLog(name).getStats();
+			if (fileCount === 0) continue;
 			baseline.set(name, sequence);
 			// a reopened log appends to its current file, past every entry an earlier process wrote there
 			from.set(name, { sequence, offset: nextLogPosition?.sequence === sequence ? nextLogPosition.offset : Infinity });
@@ -1938,6 +1937,8 @@ export function auditHistoryAbortMarked(auditStore: any, nodeId: number | undefi
 		return false;
 	}
 	history.baseline.delete(name);
+	history.from?.delete(name);
+	history.recheckAt.delete(name);
 	return true;
 }
 

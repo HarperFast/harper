@@ -484,8 +484,9 @@ describe('Re-delivered replicated publishes', function () {
 			for (const _entry of iterator) ends.push(iterator.position);
 			return ends;
 		};
+		let db;
 		try {
-			let db = RocksDatabase.open(path, { transactionLogMaxSize: 200 });
+			db = RocksDatabase.open(path, { transactionLogMaxSize: 200 });
 			await write(db, db.useLog('peer'), 8);
 			const ends = positions(db.useLog('peer'));
 			assert.ok(db.useLog('peer').getStats().fileCount > 1, 'the log rotated');
@@ -509,8 +510,8 @@ describe('Re-delivered replicated publishes', function () {
 			assert.deepEqual(after.slice(0, ends.length), ends);
 			assert.ok(!endsAfter(after[ends.length - 1], head));
 			assert.ok(after.slice(ends.length).every((end) => endsAfter(end, head)));
-			db.close();
 		} finally {
+			db?.close();
 			rmSync(path, { recursive: true, force: true });
 		}
 	});
