@@ -126,9 +126,9 @@ import {
 	fullTextClearInProgress,
 	fullTextRetirementInProgress,
 } from './derivedIndexRegistry.ts';
-import { totalmem } from 'node:os';
 import { RocksIndexStore } from './RocksIndexStore.ts';
 import {
+	availableMemory,
 	resolveRecordCacheSize,
 	resolveRocksArenaBlockSize,
 	resolveRocksMemoryConfig,
@@ -489,7 +489,7 @@ function sizeVerificationTable(): void {
 	const verificationTableEntries = resolveVerificationTableEntries({
 		recordCacheSize: resolveRecordCacheSize(envGet(CONFIG_PARAMS.STORAGE_RECORDCACHESIZE)),
 		threadCount: plannedTableThreadCount(),
-		availableMemory: Math.min(process.constrainedMemory?.() || Infinity, totalmem()),
+		availableMemory: availableMemory(),
 	});
 	try {
 		RocksDatabase.config({ verificationTableEntries });
@@ -538,7 +538,7 @@ export function openRocksDatabase(path: string, options: RocksDatabaseOptions & 
 			configuredCostToCache: envGet(CONFIG_PARAMS.STORAGE_ROCKS_WRITEBUFFERMANAGERCOSTTOCACHE),
 			configuredAllowStall: envGet(CONFIG_PARAMS.STORAGE_ROCKS_WRITEBUFFERMANAGERALLOWSTALL),
 			configuredFlushPolicy: envGet(CONFIG_PARAMS.STORAGE_ROCKS_WRITEBUFFERMANAGERFLUSHPOLICY),
-			availableMemory: Math.min(process.constrainedMemory?.() ?? Infinity, totalmem()),
+			availableMemory: availableMemory(),
 		}),
 		transactionLogAbortMarkers: latchAbortMarkers(envGet(CONFIG_PARAMS.STORAGE_ROCKS_TRANSACTIONLOGABORTMARKERS)),
 		transactionLogWriteIntents: latchWriteIntents(envGet(CONFIG_PARAMS.STORAGE_ROCKS_TRANSACTIONLOGWRITEINTENTS)),
