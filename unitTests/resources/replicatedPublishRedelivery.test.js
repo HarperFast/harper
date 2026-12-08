@@ -7,7 +7,10 @@ const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { transaction } = require('#src/resources/transaction');
 const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
 const { setAbortMarkersForTests } = require('#src/resources/transactionLogAbortMarkers');
-const { establishAbortMarkedHistory } = require('#src/resources/auditStore');
+const { establishAbortMarkedHistory, endsAfter } = require('#src/resources/auditStore');
+const { mkdtempSync, rmSync } = require('node:fs');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
 
 // LMDB keys its log by local time, so an applied publish carries no origin log key to find it by.
 const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
@@ -360,7 +363,7 @@ describe('Re-delivered replicated publishes', function () {
 			const name = Topics.auditStore.logById(peer).name;
 			Topics.auditStore.abortMarkedHistory = {
 				baseline: new Map([[name, sequence]]),
-				openOffset: new Map(offset === undefined ? [] : [[name, offset]]),
+				from: new Map([[name, { sequence, offset: offset ?? Infinity }]]),
 				recheckAt: new Map([[name, Infinity]]),
 			};
 		}
@@ -387,8 +390,6 @@ describe('Re-delivered replicated publishes', function () {
 			assert.deepEqual(deliveries, ['expiring/2:1']);
 		});
 
-		// What an earlier process wrote can be an orphan of an attempt that aborted with markers off, and with no record to
-		// vouch it does not prove the message was delivered: delivering twice is safe, dropping is not.
 		it('delivers a publish again when its only entry was written before the restart', async () => {
 			const logKey = originClock();
 			await apply(logKey, [{ id: 'expiring/3', n: 1 }]);
@@ -437,6 +438,44 @@ describe('Re-delivered replicated publishes', function () {
 			assert.equal(probes, 0);
 			assert.deepEqual(deliveries, ['expiring/5:1', 'expiring/5:1']);
 		});
+	});
+
+	// isMessageLogged trusts an entry by where it ends against the write head recorded at open, so it relies on both
+	it('reads an entry at the end of the file it is in, and finds a reopened log at the end of its last entry', async () => {
+		const { RocksDatabase } = require('@harperfast/rocksdb-js');
+		const path = mkdtempSync(join(tmpdir(), 'log-positions-'));
+		const write = async (db, log, n) => {
+			for (let i = 0; i < n; i++)
+				await db.transaction(async (txn) => {
+					log.addEntry(Buffer.from('entry'.padEnd(30, '-')), txn.id);
+					await db.put(`key-${i}`, 'value');
+				});
+		};
+		const positions = (log) => {
+			const iterator = log.query({ start: 0 });
+			const ends = [];
+			for (const _entry of iterator) ends.push(iterator.position);
+			return ends;
+		};
+		try {
+			let db = RocksDatabase.open(path, { transactionLogMaxSize: 200 });
+			await write(db, db.useLog('peer'), 8);
+			const ends = positions(db.useLog('peer'));
+			assert.ok(db.useLog('peer').getStats().fileCount > 1, 'the log rotated');
+			for (let i = 1; i < ends.length; i++) {
+				if (ends[i].sequence === ends[i - 1].sequence) assert.ok(ends[i].offset > ends[i - 1].offset);
+				else assert.equal(ends[i].sequence, ends[i - 1].sequence + 1, 'a file ends on its own last entry');
+			}
+			db.close();
+			db = RocksDatabase.open(path, { transactionLogMaxSize: 200 });
+			const log = db.useLog('peer');
+			assert.deepEqual(log.getStats().nextLogPosition, ends.at(-1));
+			await write(db, log, 1);
+			assert.ok(endsAfter(positions(log).at(-1), ends.at(-1)), 'a write after reopening ends past it');
+			db.close();
+		} finally {
+			rmSync(path, { recursive: true, force: true });
+		}
 	});
 
 	it('delivers a re-delivered publish to a table without an audit log once', async () => {

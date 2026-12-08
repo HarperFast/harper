@@ -738,7 +738,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 				}
 				const auditRecord = readAuditEntry(data, position, undefined);
 				if (options.includeLogName) auditRecord.logName = logName;
-				// the end of the entry the log's iterator last returned, which is this one
+				// mapped per pull, so the iterator's position is still the end of this entry
 				if (options.includeLogPosition) auditRecord.logPosition = singleLogIterator?.source.position;
 				auditRecord.txnLogKey = timestamp;
 				auditRecord.endTxn = endTxn;

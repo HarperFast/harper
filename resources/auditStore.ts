@@ -1898,17 +1898,16 @@ export function establishAbortMarkedHistory(auditStore: any): void {
 	try {
 		const rootStore = auditStore.rootStore;
 		const baseline = new Map<string, number>();
-		const openOffset = new Map<string, number>();
+		const from = new Map<string, { sequence: number; offset: number }>();
 		for (const name of rootStore.listLogs()) {
 			const log = rootStore.useLog(name);
 			if (isEmptyLog(log)) continue;
-			const stats = log.getStats();
-			baseline.set(name, stats.currentSequenceNumber);
+			const { currentSequenceNumber: sequence, nextLogPosition } = log.getStats();
+			baseline.set(name, sequence);
 			// a reopened log appends to its current file, past every entry an earlier process wrote there
-			if (stats.nextLogPosition?.sequence === stats.currentSequenceNumber)
-				openOffset.set(name, stats.nextLogPosition.offset);
+			from.set(name, { sequence, offset: nextLogPosition?.sequence === sequence ? nextLogPosition.offset : Infinity });
 		}
-		auditStore.abortMarkedHistory = { baseline, openOffset, recheckAt: new Map<string, number>() };
+		auditStore.abortMarkedHistory = { baseline, from, recheckAt: new Map<string, number>() };
 	} catch (error) {
 		warnContained('Error recording which transaction-log files predate abort markers', error);
 	}
@@ -1953,13 +1952,10 @@ export function abortMarkedFrom(
 ): { sequence: number; offset: number } | null | undefined {
 	if (auditHistoryAbortMarked(auditStore, nodeId)) return undefined;
 	const history = auditStore?.abortMarkedHistory;
-	const name: string | undefined = ((nodeId && auditStore?.logById(nodeId)) || auditStore?.log)?.name;
-	const sequence = history?.baseline.get(name);
-	if (sequence === undefined) return null;
-	return { sequence, offset: history.openOffset?.get(name) ?? Infinity };
+	if (!history) return null;
+	return history.from?.get(((nodeId && auditStore.logById(nodeId)) || auditStore.log).name) ?? null;
 }
 
-/** Whether an entry ending at `position` was written after `from`, as `abortMarkedFrom` returns it. */
 export function endsAfter(
 	position: { sequence: number; offset: number } | undefined,
 	from: { sequence: number; offset: number }
