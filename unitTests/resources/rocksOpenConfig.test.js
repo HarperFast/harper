@@ -4,6 +4,7 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
+const { totalmem } = require('node:os');
 const { setupTestDBPath, stubMethod } = require('../testUtils');
 const { PID_DIR_PATH } = require('../perPidRoot.js');
 const env = require('#src/utility/environment/environmentManager');
@@ -124,5 +125,21 @@ describe('openRocksDatabase storage.rocks config', function () {
 		assert.strictEqual(configCalls[0].writeBufferManagerFlushPolicy, 'largestAcrossDBs');
 		assert.ok(!('writeBufferManagerFlushPolicy' in configCalls[1]));
 		assert.ok(!('writeBufferManagerFlushPolicy' in configCalls[2]));
+	});
+
+	it('sizes the block cache and write buffer manager from total memory when no memory limit applies', function () {
+		const configCalls = [];
+		const restoreConfig = stubMethod(RocksDatabase, 'config', (config) => configCalls.push(config));
+		// Node 22+ reports no cgroup limit as 0 (always, on macOS)
+		const restoreConstrained = stubMethod(process, 'constrainedMemory', () => 0);
+		try {
+			open({});
+		} finally {
+			restoreConstrained();
+			restoreConfig();
+		}
+		const memoryConfig = configCalls.find((config) => 'blockCacheSize' in config);
+		assert.strictEqual(memoryConfig.blockCacheSize, Math.floor(totalmem() * 0.25));
+		assert.ok(memoryConfig.writeBufferManagerSize > 0);
 	});
 });
