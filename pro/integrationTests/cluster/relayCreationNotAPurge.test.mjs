@@ -151,7 +151,7 @@ function chain(ctx, auditRetention, env) {
 		return { cursorForA, startForB };
 	}
 
-	// A copy's rows are readable before the receiver settles it, and the route's full coverage is stored last.
+	// A copy's rows are readable before the receiver stores the route's full coverage and clears its copy cursor.
 	// Stopping either end sooner leaves it unsettled, so a later connection can copy again and write the receiver's log
 	async function cursorStored(node, source, minSeqId, relayed) {
 		let last;
