@@ -2,6 +2,7 @@ import { suite, test, before, after } from 'node:test';
 import assert from 'node:assert';
 import { resolve } from 'node:path';
 import { setupHarperWithFixture, teardownHarper, type ContextWithHarper } from '@harperfast/integration-testing';
+import { waitFor } from '../../unitTests/waitFor.js';
 
 suite('sourcedFrom fills from REST queries and GraphQL', (ctx: ContextWithHarper) => {
 	let headers: Record<string, string>;
@@ -42,6 +43,13 @@ suite('sourcedFrom fills from REST queries and GraphQL', (ctx: ContextWithHarper
 	test('a REST query by primary key reads an uncached record from the source', async () => {
 		assert.deepEqual(await request('/Node/?id=12&select(id,name)'), [{ id: '12', name: 'by query' }]);
 		assert.deepEqual(await sourceCalls(), ['12']);
+		// the fill commits after the read resolves
+		await waitFor(
+			async () =>
+				(await fetch(`${ctx.harper.httpURL}/Node/12`, { headers: { ...headers, 'Cache-Control': 'only-if-cached' } }))
+					.status === 200,
+			{ message: 'the fill of 12 was not committed' }
+		);
 		assert.deepEqual(await request('/Node/?id=12&select(id,name)'), [{ id: '12', name: 'by query' }]);
 		assert.deepEqual(await sourceCalls(), ['12'], 'the second query was served from the cache');
 	});
