@@ -688,13 +688,17 @@ function isArchivePull(json: OperationRequestBody): boolean {
  * pull is admitted here, on the main thread, and extracted by the job.
  */
 async function restoreBackupArchiveRequest(json: OperationRequestBody): Promise<Record<string, unknown>> {
-	if ((json as any).staging_id !== undefined) throw new ClientError(`'staging_id' is set by the server`);
-	if ((json as any).archive_source !== undefined) {
-		throw new ClientError(`'archive_source' is set by the server; name where to pull the archive from as 'source'`);
+	const request = json as any;
+	const refuse = (message: string) => {
+		discardPayload(request.payload);
+		return new ClientError(message);
+	};
+	if (request.staging_id !== undefined) throw refuse(`'staging_id' is set by the server`);
+	if (request.archive_source !== undefined) {
+		throw refuse(`'archive_source' is set by the server; name where to pull the archive from as 'source'`);
 	}
-	if ((json as any).source !== undefined && (json as any).payload !== undefined) {
-		(json as any).payload?.destroy?.();
-		throw new ClientError(`Send the archive either as 'payload' (an upload) or as 'source' (a pull), not both`);
+	if (request.source !== undefined && request.payload !== undefined) {
+		throw refuse(`Send the archive either as 'payload' (an upload) or as 'source' (a pull), not both`);
 	}
 	if (isArchivePull(json)) {
 		if (!isMainThread)
@@ -704,6 +708,11 @@ async function restoreBackupArchiveRequest(json: OperationRequestBody): Promise<
 	}
 	const { restoreBackupFromUpload } = await import('../../dataLayer/restoreArchive.ts');
 	return restoreBackupFromUpload({ ...json, operation: terms.OPERATIONS_ENUM.RESTORE_BACKUP }, executeJob);
+}
+
+// a programmatic caller's open stream is otherwise left holding its descriptor or connection
+function discardPayload(payload: any): void {
+	if (typeof payload?.destroy === 'function' && !payload.destroyed) payload.destroy();
 }
 
 function initializeOperationFunctionMap(): Map<OperationFunctionName, OperationFunctionObject> {

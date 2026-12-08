@@ -650,6 +650,37 @@ describeUnlessLmdb('restore_backup_archive pulling from a source', function () {
 			);
 		});
 
+		it('closes a supplied payload on every refusal before dispatch, and refuses a non-stream payload as a 400', async function () {
+			const archive = getOperationFunction({ operation: 'restore_backup_archive' }).operation_function;
+			for (const fields of [{ staging_id: 'x' }, { archive_source: { type: 'url' } }, { source: sources.url() }]) {
+				const payload = new PassThrough();
+				await assert.rejects(
+					archive({ ...SU, operation: 'restore_backup_archive', database: 'x', payload, ...fields }),
+					(error) => error.statusCode === 400
+				);
+				assert.ok(payload.destroyed, JSON.stringify(Object.keys(fields)));
+			}
+			await assert.rejects(
+				archive({
+					...SU,
+					operation: 'restore_backup_archive',
+					database: 'x',
+					source: sources.url(),
+					payload: { destroy: true },
+				}),
+				(error) => error.statusCode === 400 && /not both/.test(error.message)
+			);
+			const payload = new PassThrough();
+			await assert.rejects(
+				restoreBackupFromSource(
+					{ hdb_user: { role: { permission: {} } }, database: 'x', source: sources.url(), payload },
+					() => assert.fail('queued')
+				),
+				/not both/
+			);
+			assert.ok(payload.destroyed, 'a non-super-user payload is closed too');
+		});
+
 		it('refuses a payload and a source together, an unknown type, a stray field, and a non-super-user', async function () {
 			const queue = () => assert.fail('nothing is queued');
 			const payload = new PassThrough();

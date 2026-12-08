@@ -42,12 +42,12 @@ export async function restoreBackupFromSource(
 	request: any,
 	executeJob: (json: any, transient: TransientCredential) => Promise<{ message: string; job_id: string }>
 ): Promise<Record<string, unknown>> {
-	requireSuperUser(request, OPERATIONS_ENUM.RESTORE_BACKUP);
 	const { source, payload, ...rest } = request;
 	if (payload !== undefined) {
-		payload?.destroy?.();
+		if (typeof payload?.destroy === 'function' && !payload.destroyed) payload.destroy();
 		throw new ClientError(`Send the archive either as 'payload' (an upload) or as 'source' (a pull), not both`);
 	}
+	requireSuperUser(request, OPERATIONS_ENUM.RESTORE_BACKUP);
 	const options = readArchiveRestoreOptions(rest);
 	const adapter = adapterFor(source);
 	const { spec, transient } = adapter.parse(source);
