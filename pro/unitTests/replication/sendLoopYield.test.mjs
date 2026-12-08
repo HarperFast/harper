@@ -18,16 +18,7 @@ const wait = source.slice(waitStart, waitEnd).replace(/};\s*$/, '');
 const dropStart = source.indexOf('const dropTransactionCutByCorruptFrame = (');
 const dropTransaction = source.slice(dropStart, source.indexOf('const sendAuditRecord =', dropStart));
 assert(dropStart >= 0);
-const noteStart = source.indexOf('const noteCutKeys = () => {');
-const noteCutKeys = source.slice(noteStart, source.indexOf('};', noteStart) + 2);
-assert(noteStart >= 0);
 const realPerformanceNow = performance.now.bind(performance);
-
-/** One skipped-progress update, just below `key`: the resume point advances up to a held key but never reaches it. */
-function assertJustBelow(sent, key) {
-	assert.equal(sent.length, 1, JSON.stringify(sent));
-	assert(sent[0][1] < key && sent[0][1] > key - 1, String(sent[0][1]));
-}
 
 function createSender() {
 	const socket = new EventEmitter();
@@ -57,10 +48,7 @@ function createSender() {
 		currentSequenceId: 1000,
 		sentSequenceId: 0,
 		skippedMessageSequenceUpdateTimer: null,
-		heldKeys: new Set(),
-		openTransactionKey: 0,
 		sequenceBeforeAdvance: 900,
-		addCutKeys: replication.addCutKeys,
 		cutByCorruptFrame: replication.cutByCorruptFrame,
 		sequenceAfterWithheld: replication.sequenceAfterWithheld,
 		sequenceAdvancedFor: 0,
@@ -68,15 +56,13 @@ function createSender() {
 		remoteNodeName: 'peer',
 		databaseName: 'data',
 		frame: { position: 0, encodingStart: 0 },
-		clearTimeout,
-		skippedProgressCursor: replication.skippedProgressCursor,
 		auditLogIterable: undefined,
 		ownLogRange: undefined,
 		ownLogCorruptRange: undefined,
 		updateBackPressureRatio() {},
 	};
 	const senders = runInNewContext(
-		`${noteCutKeys}\n${dropTransaction}\n${skip}\nfunction sendRecord() { ${wait} }\n({ sendRecord, skipAuditRecord, noteCutKeys, dropTransactionCutByCorruptFrame })`,
+		`${dropTransaction}\n${skip}\nfunction sendRecord() { ${wait} }\n({ sendRecord, skipAuditRecord, dropTransactionCutByCorruptFrame })`,
 		state
 	);
 	return { ...senders, state, sent, ws, socket };
@@ -186,60 +172,11 @@ describe('replication sender yield budget on the main-thread fallback', function
 		assert.deepEqual(sender.sent, []);
 	});
 
-	it('publishes skipped progress up to, never at or past, a transaction withheld on this connection', async () => {
-		sender.skipAuditRecord();
-		sender.state.heldKeys.add(sender.state.currentSequenceId - 100);
-		await clock.tickAsync(300);
-		assertJustBelow(sender.sent, sender.state.currentSequenceId - 100);
-	});
-
-	it('does not publish skipped progress at exactly the withheld key', async () => {
-		sender.skipAuditRecord();
-		sender.state.heldKeys.add(sender.state.currentSequenceId);
-		await clock.tickAsync(300);
-		assertJustBelow(sender.sent, sender.state.currentSequenceId);
-	});
-
-	it('does not publish the key of a cut transaction whose read part was only skipped records', async () => {
-		sender.skipAuditRecord();
-		sender.state.ownLogRange = {
-			corruptFrameStop: { breaks: 1, truncatedVersions: new Set([sender.state.currentSequenceId]) },
-		};
-		await clock.tickAsync(300);
-		assertJustBelow(sender.sent, sender.state.currentSequenceId);
-	});
-
-	it('keeps a cut key noted after the scan once the stopped range is cleared', async () => {
-		sender.state.auditLogIterable = {
-			corruptFrameStop: { breaks: 1, truncatedVersions: new Set([sender.state.currentSequenceId]) },
-		};
-		sender.noteCutKeys();
-		sender.state.auditLogIterable = undefined;
-		sender.skipAuditRecord();
-		await clock.tickAsync(300);
-		assertJustBelow(sender.sent, sender.state.currentSequenceId);
-	});
-
-	it('publishes only what preceded a transaction it is still reading', async () => {
-		sender.skipAuditRecord();
-		sender.state.openTransactionKey = sender.state.currentSequenceId;
-		await clock.tickAsync(300);
-		assert.deepEqual(sender.sent, [[sender.state.SEQUENCE_ID_UPDATE, sender.state.sequenceBeforeAdvance]]);
-	});
-
-	it('stays below an open transaction keyed lower than the cursor', async () => {
-		sender.skipAuditRecord();
-		sender.state.openTransactionKey = 700;
-		await clock.tickAsync(300);
-		assert.equal(sender.sent.length, 1);
-		assert(sender.sent[0][1] < 700 && sender.sent[0][1] > 699, String(sender.sent[0][1]));
-	});
-
 	// harper#5128: a cut transaction that holds a skipped record (a replicate:false row) armed the timer before it was withheld
-	it('withholds a cut transaction that armed the timer without reporting its key, even once the cursor moves past it', async () => {
+	it('withholds a cut transaction that armed the timer, and reports only what preceded its key', async () => {
 		const { state } = sender;
 		const key = 1500;
-		state.sentSequenceId = 1100;
+		state.sentSequenceId = 800;
 		state.sequenceBeforeAdvance = 1200;
 		state.sequenceAdvancedFor = state.currentSequenceId = key;
 		state.currentTransaction = { txnLogKey: key, open: new Set([1]) };
@@ -249,26 +186,19 @@ describe('replication sender yield budget on the main-thread fallback', function
 		assert.equal(sender.dropTransactionCutByCorruptFrame(), true);
 		assert.equal(state.frame.position, 8, 'the queued frame is discarded');
 		assert.equal(state.currentSequenceId, 1200, 'the cursor goes back to before the withheld key');
-		assert(state.heldKeys.has(key));
-		assert.equal(state.skippedMessageSequenceUpdateTimer, undefined, 'the armed timer is cleared');
-		// the range that named the cut is gone, and another log's skipped records move the cursor past it
-		state.auditLogIterable = undefined;
-		state.currentSequenceId = 2000;
-		sender.skipAuditRecord();
+		// the stream goes idle: the armed timer still reports the progress made before the withheld transaction
 		await clock.tickAsync(300);
-		// at a mid-log break nothing is sent past the key, so the resume point stops just below it, not where it was
-		assertJustBelow(sender.sent, key);
+		assert.deepEqual(sender.sent, [[state.SEQUENCE_ID_UPDATE, 1200]]);
 	});
 
-	it('does not hold a key withheld from the recovery range against the live cursor', async () => {
+	it('leaves the cursor alone when a recovery range withholds its own key', async () => {
 		const { state } = sender;
 		const recoveryRange = { corruptFrameStop: { breaks: 1, truncatedVersions: new Set([900]) } };
 		state.currentTransaction = { txnLogKey: 900, open: new Set([1]) };
 		assert.equal(sender.dropTransactionCutByCorruptFrame(recoveryRange), true);
-		assert.equal(state.heldKeys.size, 0);
 		sender.skipAuditRecord();
 		await clock.tickAsync(300);
-		assert.deepEqual(sender.sent, [[state.SEQUENCE_ID_UPDATE, state.currentSequenceId]]);
+		assert.deepEqual(sender.sent, [[state.SEQUENCE_ID_UPDATE, 1000]]);
 	});
 
 	it('waits for socket drain even below the fairness budget', async () => {

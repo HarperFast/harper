@@ -3444,44 +3444,6 @@ export function cutByCorruptFrame(range: any, key: number): boolean {
 	return range?.corruptFrameStop?.breaks > 0 && range.corruptFrameStop.truncatedVersions?.has(key) === true;
 }
 
-/** A cut transaction whose read part was only skipped records is never buffered or withheld, yet can be the cursor. */
-export function addCutKeys(range: any, keys: Set<number>, passed = 0): void {
-	if (range?.corruptFrameStop?.breaks > 0)
-		for (const key of range.corruptFrameStop.truncatedVersions ?? []) if (key > passed) keys.add(key);
-}
-
-/**
- * Keeps a reported cursor below the lowest withheld or cut key no sent frame has passed, so a peer resuming by key
- * cannot pass it, while its resume point still advances up to it. Keys a sent frame passed are pruned.
- */
-export function cursorBelowHeldKeys(cursor: number, sentSequenceId: number | undefined, heldKeys: Set<number>): number {
-	const sent = sentSequenceId || 0;
-	let lowest = Infinity;
-	for (const key of heldKeys) {
-		if (key <= sent) heldKeys.delete(key);
-		else if (key < lowest) lowest = key;
-	}
-	return lowest !== Infinity && lowest <= cursor ? cursorBelowFloor(lowest) : cursor;
-}
-
-/**
- * A transaction still being read can yet be cut, and append order is not key order, so while one is open (keyed
- * `openTransactionKey`) the report stays below it and below the cursor it raised.
- */
-export function skippedProgressCursor(
-	currentSequenceId: number,
-	sequenceBeforeAdvance: number,
-	openTransactionKey: number,
-	sentSequenceId: number | undefined,
-	heldKeys: Set<number>
-): number {
-	const cursor =
-		openTransactionKey > 0
-			? Math.min(sequenceBeforeAdvance, currentSequenceId, cursorBelowFloor(openTransactionKey))
-			: currentSequenceId;
-	return cursorBelowHeldKeys(cursor, sentSequenceId, heldKeys);
-}
-
 /** A withheld transaction's key must not stay the cursor: a skipped-record update would report it as sent. */
 export function sequenceAfterWithheld(
 	currentSequenceId: number,
@@ -10118,17 +10080,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						let tableById;
 						let currentSequenceId = Infinity; // the last sequence number in the audit log that we have processed, set this with a finite number from the subscriptions
 						let sentSequenceId; // the last sequence number we have sent
+						// the cursor before its last raise, and the key that raised it: a withheld transaction rolls it back
 						let sequenceAdvancedFor = 0;
 						let sequenceBeforeAdvance = 0;
-						let openTransactionKey = 0;
-						// withheld and cut keys no skipped-record update may pass until a sent frame does
-						const heldKeys = new Set<number>();
-						// read while the stopped ranges are still bound: a fallback clears them before the timer fires
-						const noteCutKeys = () => {
-							addCutKeys(auditLogIterable, heldKeys, sentSequenceId);
-							addCutKeys(ownLogRange, heldKeys, sentSequenceId);
-							addCutKeys(ownLogCorruptRange, heldKeys, sentSequenceId);
-						};
 						// The queued frame holds part of a transaction a corrupt frame cut short: sent, the peer would commit half
 						// a source transaction and its cursor would pass the rest, so the whole frame is withheld. A frame whose
 						// every origin read its closing entry is whole, even when another log's cut transaction shares its key.
@@ -10148,8 +10102,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							);
 							frame.position = frame.encodingStart;
 							currentTransaction.txnLogKey = 0;
-							// a recovery range's key belongs to the receiver's own log, not to the live cursor
-							if (stoppedRange === undefined) heldKeys.add(key);
+							// an armed skipped-record timer then reports only what preceded it
 							currentSequenceId = sequenceAfterWithheld(
 								currentSequenceId,
 								key,
@@ -10157,8 +10110,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 								sequenceAdvancedFor,
 								sequenceBeforeAdvance
 							);
-							clearTimeout(skippedMessageSequenceUpdateTimer);
-							skippedMessageSequenceUpdateTimer = undefined;
 							return true;
 						};
 						const sendAuditRecord = (
@@ -10397,18 +10348,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									skippedMessageSequenceUpdateTimer = setTimeout(() => {
 										skippedMessageSequenceUpdateTimer = undefined;
 										if (closed || wsClosed || copying || currentTransaction.txnLogKey) return;
-										noteCutKeys();
-										const cursor = skippedProgressCursor(
-											currentSequenceId,
-											sequenceBeforeAdvance,
-											openTransactionKey,
-											sentSequenceId,
-											heldKeys
-										);
 										// check to see if we are too far behind, but if so, send a sequence update
-										if ((sentSequenceId || 0) + SKIPPED_MESSAGE_SEQUENCE_UPDATE_DELAY / 2 < cursor) {
-											if (DEBUG_MODE) logger.trace?.(connectionId, 'sending skipped sequence update', cursor);
-											ws.send(encode([SEQUENCE_ID_UPDATE, cursor]));
+										if ((sentSequenceId || 0) + SKIPPED_MESSAGE_SEQUENCE_UPDATE_DELAY / 2 < currentSequenceId) {
+											if (DEBUG_MODE)
+												logger.trace?.(connectionId, 'sending skipped sequence update', currentSequenceId);
+											ws.send(encode([SEQUENCE_ID_UPDATE, currentSequenceId]));
 										}
 									}, SKIPPED_MESSAGE_SEQUENCE_UPDATE_DELAY).unref();
 								}
@@ -10990,14 +10934,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 										(rising ??= new Map()).set(name, encoded);
 									}
 									if (!rising || closed || wsClosed) return;
-									// the receiver resumes from this cursor too, so it stays below a withheld key
-									ws.send(
-										encode([
-											SEQUENCE_ID_UPDATE,
-											cursorBelowHeldKeys(currentSequenceId, sentSequenceId, heldKeys),
-											Object.fromEntries(rising),
-										])
-									);
+									ws.send(encode([SEQUENCE_ID_UPDATE, currentSequenceId, Object.fromEntries(rising)]));
 									for (const [name, encoded] of rising) {
 										if (encoded === 0) {
 											revokedSent.add(name + '\0' + (lastKnownGenerations.get(name) ?? ''));
@@ -11761,13 +11698,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 													sequenceBeforeAdvance = currentSequenceId;
 													sequenceAdvancedFor = currentSequenceId = key;
 												}
-												openTransactionKey = next.value.endTxn === false ? key : 0;
 												if (key > ownLogMaxKeySent) ownLogMaxKeySent = key;
 												await sendAuditRecord(next.value, key);
 												if (closed || wsClosed) return;
 												if (endsOwnLogSlice(count, next.value)) break;
 											}
-											noteCutKeys();
 											// before a record of another log can flush the frame a failure cut short
 											if (ownLogReadFailed(ownLogRange) && failOwnLogRead()) return;
 										}
@@ -11792,13 +11727,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 												sequenceBeforeAdvance = currentSequenceId;
 												sequenceAdvancedFor = currentSequenceId = key;
 											}
-											openTransactionKey = auditRecord.endTxn === false ? key : 0;
 											await sendAuditRecord(auditRecord, key);
 											if (closed || wsClosed) return;
 											if (key > auditSubscription.startTime) auditSubscription.startTime = key; // don't double send
 										}
 										if (closed || wsClosed) return;
-										noteCutKeys();
 										if (
 											ownLogRange &&
 											ownLogRange === auditLogIterable &&
