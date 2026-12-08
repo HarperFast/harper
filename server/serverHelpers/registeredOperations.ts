@@ -282,9 +282,16 @@ function toForwardedError(error: {
 	return forwarded;
 }
 
+const forwardedErrorClasses = new Map<string, typeof ClientError>();
+
 function forwardedErrorClass(name: string | undefined): typeof ClientError {
 	if (!name || name === 'ClientError' || !/^[A-Za-z_$][\w$]*$/.test(name)) return ClientError;
-	return { [name]: class extends ClientError {} }[name];
+	let errorClass = forwardedErrorClasses.get(name);
+	if (!errorClass) {
+		errorClass = { [name]: class extends ClientError {} }[name];
+		forwardedErrorClasses.set(name, errorClass);
+	}
+	return errorClass;
 }
 
 function withoutNonForwardableFields(body: any) {

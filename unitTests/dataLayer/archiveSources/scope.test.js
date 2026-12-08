@@ -5,7 +5,6 @@ const { EventEmitter, once } = require('node:events');
 const { PassThrough } = require('node:stream');
 const { AcquisitionScope } = require('#src/dataLayer/archiveSources/scope');
 
-/** A resource that closes when destroyed, or never if `closes` is false. */
 function resource({ closes = true } = {}) {
 	const emitter = new EventEmitter();
 	emitter.destroyed = 0;

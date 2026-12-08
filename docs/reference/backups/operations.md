@@ -344,7 +344,7 @@ harper restore_backup database=data source=azure://acct/backups/data.tar.gz endp
 
 An `s3://` source without both `HARPER_SOURCE_ACCESS_KEY_ID` and `HARPER_SOURCE_SECRET_ACCESS_KEY`, or an `azure://` source without `HARPER_SOURCE_ACCOUNT_KEY` or `HARPER_SOURCE_SAS`, is refused before anything is sent.
 
-An Azure blob URL, `https://<account>.blob.<endpoint suffix>/<container>/<blob>`, names its own endpoint suffix and is read as an `azure` source when `HARPER_SOURCE_ACCOUNT_KEY` or `HARPER_SOURCE_SAS` is set, and as a `url` source otherwise. `source=` is refused with `file`, `cancel` or `resume`, and with Harper stopped: download the archive and restore it with `file=` instead.
+An Azure blob URL, `https://<account>.blob.<endpoint suffix>/<container>/<blob>`, names its own endpoint suffix and is read as an `azure` source when `HARPER_SOURCE_ACCOUNT_KEY` or `HARPER_SOURCE_SAS` is set, and as a `url` source otherwise. In either form, the container and blob are percent-decoded, so `%24root` names `$root`. `source=` is refused with `file`, `cancel` or `resume`, and with Harper stopped: download the archive and restore it with `file=` instead.
 
 ##### What is kept, and what is not
 

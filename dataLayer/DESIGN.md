@@ -270,10 +270,12 @@ database directory and next to each blob root), and installed by rename (harper#
   reclaim marker named for its owner. Whoever finds a lock abandoned removes all its parts or none, by
   whether a receipt names the engine area; the main thread does so when the holding thread exits.
 
-## Pulled archives: a source's credentials never reach a durable record (`dataLayer/restorePull.ts`)
+### Pulled archives: a source's credentials never reach a durable record (`dataLayer/restorePull.ts`)
 
 A `restore_backup_archive` `source` (harper#2639) is fetched by the job, so the request that carries its
-credentials is queued; `system.hdb_job` persists a job's whole request and replicates it.
+credentials is queued; `system.hdb_job` persists a job's whole request and replicates it. What the
+archive itself carries (manifest, entry names) is recorded as an upload's is, unscrubbed: a store
+that echoes its bearer into the archive it serves gets it recorded (docs: backups/operations.md).
 
 - **The durable request is built, not filtered.** `restoreBackupFromSource` copies `DURABLE_FIELDS`
   and the adapter's `persisted()` form (`archive_source`, descriptions only) into the job; a field

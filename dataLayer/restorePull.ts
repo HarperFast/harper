@@ -45,6 +45,7 @@ export async function restoreBackupFromSource(
 	requireSuperUser(request, OPERATIONS_ENUM.RESTORE_BACKUP);
 	const { source, payload, ...rest } = request;
 	if (payload !== undefined) {
+		payload?.destroy?.();
 		throw new ClientError(`Send the archive either as 'payload' (an upload) or as 'source' (a pull), not both`);
 	}
 	const options = readArchiveRestoreOptions(rest);

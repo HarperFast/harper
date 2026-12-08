@@ -508,13 +508,24 @@ describe('Test serverUtilities.js module ', () => {
 				},
 				true
 			);
+			let first;
 			await assert.rejects(pending, (error) => {
 				assert.ok(error instanceof ClientError);
 				assert.strictEqual(error.constructor.name, 'BackupInProgressError');
 				assert.strictEqual(error.statusCode, 409);
 				assert.strictEqual(error.message, 'Another restore is extracting an archive');
+				first = error;
 				return true;
 			});
+			const again = registeredOperations.getRemoteOperationFunction(operationName)({ operation: operationName });
+			await manageThreads.broadcast(
+				{
+					type: ITC_EVENT_TYPES.OPERATION_EXECUTE_RESPONSE,
+					message: { requestId: sentMessages[2].message.requestId, originator: REMOTE_THREAD, error: responseError },
+				},
+				true
+			);
+			await assert.rejects(again, (error) => error.constructor === first.constructor);
 		});
 
 		let forwardedCount = 0;

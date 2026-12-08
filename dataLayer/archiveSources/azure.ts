@@ -19,7 +19,8 @@ const DEFAULT_ENDPOINT_SUFFIX = 'core.windows.net';
 const ACCOUNT = /^[a-z0-9]{3,24}$/;
 const CONTAINER = /^(?:\$root|[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){2,62})$/;
 const ENDPOINT_SUFFIX = /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i;
-const SAS = /^[^\s#?][^\s#]*$/;
+// printable ASCII but `#`: it is sent raw in the request path
+const SAS = /^(?!\?)[!-"$-~]+$/;
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
 
 // encoded as @azure/storage-blob sends it (`$root` as `%24root`), so the signed path is the sent one
@@ -143,9 +144,8 @@ export const azureSource: ArchiveSourceAdapter<AzureSpec> = {
 		if (!custom && !(https && (env.HARPER_SOURCE_ACCOUNT_KEY || env.HARPER_SOURCE_SAS))) return undefined;
 		let account: string, container: string, blob: string;
 		try {
-			[account, container, blob] = custom
-				? custom.slice(1)
-				: [https![1], decodeURIComponent(https![3]), decodeURIComponent(https![4])];
+			const [accountName, containerName, blobName] = custom ? custom.slice(1) : [https![1], https![3], https![4]];
+			[account, container, blob] = [accountName, decodeURIComponent(containerName), decodeURIComponent(blobName)];
 		} catch {
 			throw new ClientError(`source= is not a well-formed Azure blob URL`);
 		}

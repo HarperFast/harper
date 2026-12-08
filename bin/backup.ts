@@ -159,7 +159,6 @@ export async function runBackupCommand(command: string): Promise<void> {
 
 const OFFLINE_RESTORE_UNSUPPORTED = ['on_restart', 'retain_previous', 'resume'];
 
-/** `source=` names a new archive to pull; with `file`, `cancel` or `resume` the request means two things. */
 function assertSourceAlone(request: any): void {
 	if (request.source === undefined) return;
 	const conflicting = ['file', 'cancel', 'resume'].filter((field) => request[field] !== undefined);

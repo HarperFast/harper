@@ -400,6 +400,16 @@ describeUnlessLmdb('restore_backup_archive pulling from a source', function () {
 				);
 			}
 		});
+
+		it('refuses a SAS with a character it cannot send, before queuing', async function () {
+			const base = sources['azure sas']();
+			for (const sas of ['sv=1&sig=\x01', 'sv=1&sig=\u00fc', 'sv=1#sig=2']) {
+				await assert.rejects(
+					restoreBackupFromSource({ ...SU, database: 'x', source: { ...base, sas } }, () => assert.fail('queued')),
+					(error) => error.statusCode === 400 && /'source\.sas' must be a SAS token/.test(error.message)
+				);
+			}
+		});
 	});
 
 	describe('the job', function () {
@@ -502,6 +512,23 @@ describeUnlessLmdb('restore_backup_archive pulling from a source', function () {
 			}
 		});
 
+		it('ends with a source that had already ended when it was opened', async function () {
+			const open = async () => {
+				const source = new PassThrough();
+				source.end('whole');
+				source.resume();
+				await once(source, 'end');
+				source.pause();
+				return { stream: source };
+			};
+			const scope = new AcquisitionScope({ deadline: Date.now() + 60000, idleTimeoutMs: 60000 });
+			const { stream } = await openArchiveFeed({ type: 'test', describe: () => 'test source', open }, {}, scope);
+			const started = Date.now();
+			await pipeline(stream, new Writable({ write: (chunk, encoding, callback) => callback() }));
+			assert.ok(Date.now() - started < 5000, 'it ends rather than idling to IDLE_TIMEOUT');
+			await scope.settle();
+		});
+
 		it('reports a missing AWS SDK as the 501 it is, and scrubs any other SDK error', function () {
 			const missing = new MissingAwsSdkError('npm install @aws-sdk/client-s3');
 			assert.strictEqual(sourceFailure('s3://b/k', missing), missing);
@@ -545,6 +572,10 @@ describeUnlessLmdb('restore_backup_archive pulling from a source', function () {
 				() =>
 					sourceFromCli('https://acct.blob.core.windows.net/c/%E0%A4%A.tar', {}, { HARPER_SOURCE_ACCOUNT_KEY: 'a2V5' }),
 				{ statusCode: 400 }
+			);
+			assert.strictEqual(
+				sourceFromCli('azure://acct/%24root/a%20b.tar', {}, { HARPER_SOURCE_SAS: 'sv=1&sig=2' }).container,
+				'$root'
 			);
 			assert.throws(() => sourceFromCli('azure://acct/backups/dir/x.tar.gz', {}, {}), {
 				statusCode: 400,
@@ -621,10 +652,12 @@ describeUnlessLmdb('restore_backup_archive pulling from a source', function () {
 
 		it('refuses a payload and a source together, an unknown type, a stray field, and a non-super-user', async function () {
 			const queue = () => assert.fail('nothing is queued');
+			const payload = new PassThrough();
 			await assert.rejects(
-				restoreBackupFromSource({ ...SU, database: 'x', source: sources.url(), payload: new PassThrough() }, queue),
+				restoreBackupFromSource({ ...SU, database: 'x', source: sources.url(), payload }, queue),
 				/not both/
 			);
+			assert.ok(payload.destroyed, 'the refused payload is not left open');
 			await assert.rejects(
 				restoreBackupFromSource({ ...SU, database: 'x', source: { type: 'ftp' } }, queue),
 				/'source\.type' must be one of 'azure', 's3', 'url'/

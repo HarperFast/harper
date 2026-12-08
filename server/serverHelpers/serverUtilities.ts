@@ -693,6 +693,7 @@ async function restoreBackupArchiveRequest(json: OperationRequestBody): Promise<
 		throw new ClientError(`'archive_source' is set by the server; name where to pull the archive from as 'source'`);
 	}
 	if ((json as any).source !== undefined && (json as any).payload !== undefined) {
+		(json as any).payload?.destroy?.();
 		throw new ClientError(`Send the archive either as 'payload' (an upload) or as 'source' (a pull), not both`);
 	}
 	if (isArchivePull(json)) {

@@ -130,7 +130,10 @@ export async function openArchiveFeed<Spec>(
 	else scope.signal.addEventListener('abort', onAbort, { once: true });
 	// it may have failed while the adapter's promise settled, before these listeners existed
 	if (source.errored) fail(source.errored);
-	else if (source.closed && !source.readableEnded) fail(new HttpsGetError('ERR_STREAM_PREMATURE_CLOSE'));
+	else if (source.readableEnded) {
+		scope.stopTimers();
+		feed.push(null);
+	} else if (source.closed) fail(new HttpsGetError('ERR_STREAM_PREMATURE_CLOSE'));
 	// a failure before extraction attaches would otherwise be uncaught; extraction still reads it from `errored`
 	feed.on('error', ignore);
 	return { stream: feed, contentLength: opened.contentLength };
