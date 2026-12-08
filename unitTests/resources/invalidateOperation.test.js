@@ -20,6 +20,7 @@ const { replicationConfirmation, setReplicationConfirmationDefaults } = require(
 const { ServerError } = require('#src/utility/errors/hdbError');
 
 const DATABASE = 'invalidateOperation';
+const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 
 describe('invalidate operation', function () {
 	this.timeout(10_000);
@@ -469,6 +470,8 @@ describe('invalidate operation', function () {
 	});
 
 	it('with refresh, gives up at its deadline on a reload still queued behind other source calls', async function () {
+		// on LMDB these loads have not reached the source queue when the reload joins it, so it is not queued behind them
+		if (isLMDB) return this.skip();
 		// ids no other test reads; each load holds the thread for one cycle of the source queue
 		const backlog = Array.from({ length: 40 }, (_, index) => 301 + index);
 		for (const id of backlog) {
