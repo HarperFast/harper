@@ -1986,7 +1986,7 @@ describe('Test SQL Engine', function () {
 			const firstPage = await test_instance.search();
 			assert.deepStrictEqual(firstPage, [{ id: 'live1', secret: 'live-secret' }]);
 
-			// With exp1 already evicted, a plain LIMIT 1 query stays on the fast first-pass path.
+			await Expiring.delete('exp1');
 			setupTestInstance(`SELECT id, secret FROM ${EXP_DB}.expiring WHERE tag = 'shared' ORDER BY id ASC LIMIT 1`);
 			const fastPage = await test_instance.search();
 			assert.strictEqual(test_instance.first_pass_limit_applied, true);

@@ -1177,8 +1177,7 @@ class SQLSearch {
 	}
 
 	_canApplyFirstPassLimit(): boolean {
-		// With OFFSET on an expiring table, expired rows in the skipped prefix never reach _getData,
-		// so defer OFFSET+LIMIT to _finalSQL. Without OFFSET, apply LIMIT in pass 1 and refill only on a drop.
+		// With OFFSET on an expiring table, expired rows in the skipped prefix never reach _getData.
 		return (
 			!this.has_aggregator &&
 			!this.statement.group &&
