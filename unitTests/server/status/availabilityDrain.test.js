@@ -103,6 +103,21 @@ describe('availability with drainOnLoadFailure', () => {
 			assert.strictEqual(result.message, 'Failed to load: app.jsResource');
 		});
 
+		it('ignores a failure only main recorded once a worker answers', async () => {
+			threadStatuses = [
+				['app@main', entry('error', { loadFailed: true })],
+				['app@worker-1', entry('healthy')],
+			];
+			assert.strictEqual((await availability())?.status, 'Available');
+		});
+
+		it('counts a failure main recorded when no worker answers', async () => {
+			threadStatuses = [['app@main', entry('error', { loadFailed: true })]];
+			const result = await availability();
+			assert.strictEqual(result?.status, 'Unavailable');
+			assert.strictEqual(result.message, 'Failed to load: app');
+		});
+
 		it('does not drain on another thread error that is not a load failure', async () => {
 			threadStatuses = [
 				['app.jsResource@worker-1', entry('error', { source: 'explicit' })],

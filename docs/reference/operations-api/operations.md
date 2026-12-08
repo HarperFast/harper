@@ -2230,7 +2230,7 @@ Values are **persisted**, stored in the `hdb_status` table in the `system` datab
 
 These are a coordination primitive for your own automation: Harper core stores and returns them but does not change its own behavior based on them, so they are not a substitute for a real health check. A `get_status` call with no `id` additionally returns Harper-derived state, including a `restartRequired` flag that tracks pending component and code restarts (not configuration changes).
 
-On Harper Fabric, the `status-check` component answers the load balancer from the `availability` record, so that record decides whether a node receives traffic. See [Load Balancing and Node Availability](/fabric/load-balancing).
+On Harper Fabric, the `status-check` component answers the load balancer from `get_status {id: 'availability'}`, so that value decides whether a node receives traffic; a component that reads the `hdb_status` record directly does not see a drain from `status.drainOnLoadFailure`. See [Load Balancing and Node Availability](/fabric/load-balancing).
 
 With [`status.drainOnLoadFailure`](../configuration/options.md#statusdrainonloadfailure) <VersionBadge version="v5.5.0" /> on, `get_status` reports `availability` as `Unavailable`, with a `message` naming the failed components, while a component has failed to load on any thread, in both the `id` form and the `systemStatus` of the summary. An operator's `Unavailable` always wins, and the stored record is served again once the component loads.
 

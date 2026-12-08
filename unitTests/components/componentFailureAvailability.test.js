@@ -111,6 +111,38 @@ describe('availability with drainOnLoadFailure, through the real loader', () => 
 		assert.strictEqual((await availability())?.status, 'Available');
 	});
 
+	it('returns once an application whose env gate failed loads again', async () => {
+		const appName = 'availability-env-gated-app';
+		const variable = 'HARPER_AVAILABILITY_DRAIN_TEST_REQUIRED';
+		const dir = path.join(tempRoot, appName);
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(
+			path.join(dir, 'config.yaml'),
+			`env:\n  ${variable}:\n    required: true\n${PLUGIN_NAME}:\n  timeout: 30000\n`
+		);
+		const loadApp = () => {
+			for (const key of loadedPaths.keys()) if (key.endsWith(appName)) loadedPaths.delete(key);
+			return loadComponent(dir, resources, 'test-origin', { isRoot: false, appName });
+		};
+		delete process.env[variable];
+		try {
+			await loadApp();
+			assert.strictEqual(
+				componentStatusRegistry.getStatus(appName)?.loadFailed,
+				true,
+				'fixture guard: the env gate fails'
+			);
+			assert.strictEqual((await availability())?.status, 'Unavailable');
+
+			process.env[variable] = 'set';
+			await loadApp();
+			assert.strictEqual(componentStatusRegistry.getStatus(appName)?.loadFailed, false);
+			assert.strictEqual((await availability())?.status, 'Available');
+		} finally {
+			delete process.env[variable];
+		}
+	});
+
 	it('stays out when a root-config package application fails as a whole', async () => {
 		const root = path.join(tempRoot, 'root');
 		const packageDir = path.join(root, 'components', 'broken-package-app');

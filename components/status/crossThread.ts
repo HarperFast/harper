@@ -307,10 +307,22 @@ export class CrossThreadStatusCollector {
 	}
 }
 
+// With worker threads, only their failures count. They serve the requests and run the same env gates
+// and application loads as main, and a replaced worker takes its failures with it, whereas main keeps
+// what it recorded until it next reloads the application, which restarting the workers does not do.
 export function failedLoads(threadStatuses: Map<string, ComponentStatusSummary>): string[] {
+	let workersAnswered = false;
+	for (const statusKey of threadStatuses.keys()) {
+		if (parseStatusKey(statusKey).threadLabel !== 'main') {
+			workersAnswered = true;
+			break;
+		}
+	}
 	const failed = new Set<string>();
 	for (const [statusKey, status] of threadStatuses) {
-		if (status.loadFailed) failed.add(parseStatusKey(statusKey).componentName);
+		if (!status.loadFailed) continue;
+		const { componentName, threadLabel } = parseStatusKey(statusKey);
+		if (!workersAnswered || threadLabel !== 'main') failed.add(componentName);
 	}
 	return [...failed];
 }

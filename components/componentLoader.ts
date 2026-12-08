@@ -1350,6 +1350,9 @@ export async function loadComponent(
 		}
 
 		compName = parentCompName;
+		// Past its env gate and through its plugins: an application-level failure from an earlier load
+		// no longer holds on this thread.
+		if (!isRoot) componentLifecycle.completed(basename(componentDirectory));
 		if (isMainThread && !watchesSetup && autoReload) {
 			let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 			let restarting = false; // a reload cycle (loadComponentDirectories + restartWorkers) is in flight
