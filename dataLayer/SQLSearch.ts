@@ -1415,9 +1415,12 @@ class SQLSearch {
 		let copiedTo = 0;
 		for (let i = 0; i < tokens.length; i++) {
 			const token = tokens[i];
-			if (token.type !== 'BRALITERAL' || token.text[0] !== '`') continue;
+			if (token.type !== 'BRALITERAL') continue;
+			// Column.toString() writes a name holding a space, dot, dash or bracket as [`name`].
+			const name = token.text.startsWith('[`') ? token.text.slice(1, -1) : token.text;
+			if (name[0] !== '`') continue;
 			const tableIndexes = tokens[i - 1]?.type === 'DOT' ? indexesByTable.get(tokens[i - 2]?.text) : undefined;
-			const index = tableIndexes?.get(token.text) ?? firstIndexes.get(token.text);
+			const index = tableIndexes?.get(name) ?? firstIndexes.get(name);
 			if (index === undefined) continue;
 			finalSql += `${sqlStatement.slice(copiedTo, token.start)}[${index}]`;
 			copiedTo = token.end;

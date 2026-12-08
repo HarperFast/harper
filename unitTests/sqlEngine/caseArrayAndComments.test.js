@@ -29,7 +29,13 @@ describe('SQL CASE, ARRAY and comment-like string text', function () {
 		T = table({
 			table: 'SqlCaseArrayText',
 			database: 'test',
-			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'n' }, { name: 'note' }, { name: 'a"b' }],
+			attributes: [
+				{ name: 'id', isPrimaryKey: true },
+				{ name: 'n' },
+				{ name: 'note' },
+				{ name: 'a"b' },
+				{ name: 'pet name' },
+			],
 		});
 	});
 
@@ -180,6 +186,15 @@ describe('SQL CASE, ARRAY and comment-like string text', function () {
 				const deleted = await sql(engine, `DELETE FROM ${TABLE} WHERE n > 0 AND note <> '\`n\`'`);
 				assert.deepStrictEqual(deleted.deleted_hashes.sort(), [1, 3]);
 				assert.deepStrictEqual(Object.keys(await stored('note')), ['2']);
+			});
+
+			it('SELECT reads a column whose name holds a space, and keeps that name inside a string as text', async () => {
+				await T.put({ 'id': 2, 'n': 2, 'note': 'seed', 'pet name': 'Rex' });
+				const rows = await sql(
+					engine,
+					`SELECT id, [pet name], '[\`pet name\`]' AS s FROM ${TABLE} WHERE n > 0 AND [pet name] = 'Rex'`
+				);
+				assert.deepStrictEqual(rows, [{ 'id': 2, 'pet name': 'Rex', 's': '[`pet name`]' }]);
 			});
 
 			it('INSERT stores a string holding comment text after an escaped quote', async () => {
