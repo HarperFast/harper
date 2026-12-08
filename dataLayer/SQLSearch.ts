@@ -79,6 +79,7 @@ class SQLSearch {
 	has_aggregator: boolean;
 	has_ordinal: boolean;
 	has_outer_join: boolean;
+	has_expiring_table: boolean;
 	hdb_user: any;
 	budget = new EventLoopBudget();
 	/**
@@ -112,6 +113,7 @@ class SQLSearch {
 		this.has_aggregator = false;
 		this.has_ordinal = false;
 		this.has_outer_join = false;
+		this.has_expiring_table = false;
 
 		this._getColumns();
 		this._getTables();
@@ -221,6 +223,14 @@ class SQLSearch {
 			const schemaTable = `${table.databaseid}_${table.as ? table.as : table.tableid}`;
 			this.data[schemaTable] = {};
 			const tableClass = getDatabases()[table.databaseid][table.tableid];
+			if (
+				!tableClass.source?.get &&
+				(tableClass.expirationMS > 0 ||
+					tableClass.evictionMS > 0 ||
+					Boolean(tableClass.attributes?.some((attribute) => attribute.expiresAt)))
+			) {
+				this.has_expiring_table = true;
+			}
 			this.data[schemaTable].__hashName = tableClass.primaryKey;
 			// The in-memory engine evaluates what it reads, so a non-super caller's related records reach it as data
 			if (tableClass.hasRelationships && this.hdb_user && !this.hdb_user.role?.permission?.super_user)
@@ -1037,6 +1047,7 @@ class SQLSearch {
 			!this.has_ordinal &&
 			!this.has_aggregator &&
 			!this.statement.group &&
+			!this.has_expiring_table &&
 			this.statement.limit
 		) {
 			orderClause = 'ORDER BY ' + this.statement.order.toString();
@@ -1057,7 +1068,7 @@ class SQLSearch {
 
 		let limit = '';
 		let offset = '';
-		if (!this.has_aggregator && !this.statement.group && !this.has_ordinal && !this.statement.joins) {
+		if (this._canApplyFirstPassLimit()) {
 			limit = this.statement.limit ? 'LIMIT ' + this.statement.limit : '';
 			offset = this.statement.offset ? 'OFFSET ' + this.statement.offset : '';
 		}
@@ -1155,6 +1166,17 @@ class SQLSearch {
 		}
 	}
 
+	_canApplyFirstPassLimit(): boolean {
+		// Defer LIMIT/OFFSET to _finalSQL when a table can hide expired rows in _getData, so expired rows are not counted toward the page window.
+		return (
+			!this.has_aggregator &&
+			!this.statement.group &&
+			!this.has_ordinal &&
+			!this.statement.joins &&
+			!this.has_expiring_table
+		);
+	}
+
 	/**
 	 * Organizes the final data searches based on tables being search to ensure we are only searching each table once
 	 * @param allColumns - remaining columns to be searched in
@@ -1180,10 +1202,12 @@ class SQLSearch {
 			for (const schemaTable in tableSearches) {
 				const table = tableSearches[schemaTable];
 				const mergedData = this.data[schemaTable].__mergedData;
+				const mergedKeys = [];
 				const mergedHashKeys = [];
 				for (let key in mergedData) {
 					const pause = this.budget.pause();
 					if (pause) await pause;
+					mergedKeys.push(key);
 					mergedHashKeys.push(mergedData[key][0]);
 				}
 				//we do not need to update the mergedAttrMap values here b/c we will use the index value from
@@ -1209,17 +1233,15 @@ class SQLSearch {
 					const theId = mergedHashKeys[i];
 					const theRow = searchResult.get(theId);
 					if (theRow == null) {
-						// Pass 1 reads via table.search() (which sees expired-but-unswept rows), while
-						// getDataByHash reads via table.get() (which hides/evicts them as null, or returns
-						// undefined for concurrently removed rows). Drop absent rows from the join pool.
-						delete mergedData[theId];
+						// get() hides expired rows on tables without a source, and a row can be deleted concurrently.
+						delete mergedData[mergedKeys[i]];
 						continue;
 					}
 					for (let j = 0; j < tableColsLength; j++) {
 						const val = table.columns[j];
 						let attrVal = theRow[val] === undefined ? null : theRow[val];
 						if (asData?.[j]) attrVal = relatedRecordData(attrVal);
-						this.data[schemaTable].__mergedData[theId].push(attrVal);
+						mergedData[mergedKeys[i]].push(attrVal);
 					}
 				}
 			}
@@ -1295,13 +1317,7 @@ class SQLSearch {
 
 		//if we processed the offset in first sql pass it will force it again which will cause no records to be returned
 		// this deletes the offset and also the limit if they were already run in the first pass
-		if (
-			!this.has_aggregator &&
-			!this.statement.group &&
-			!this.has_ordinal &&
-			this.statement.limit &&
-			!this.statement.joins
-		) {
+		if (this.statement.limit && this._canApplyFirstPassLimit()) {
 			delete this.statement.limit;
 			delete this.statement.offset;
 		}

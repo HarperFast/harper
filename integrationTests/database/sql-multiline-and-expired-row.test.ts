@@ -1,7 +1,8 @@
 /**
  * End-to-end regressions for two SQL 500s:
  * 1. Multi-line and tab-separated SELECT/INSERT/UPDATE/DELETE across auto, new, and legacy sql.engine modes.
- * 2. Legacy and auto-fallback reads over expired-but-unswept rows returning 200 without those rows on RocksDB and LMDB.
+ * 2. Legacy and auto-fallback multi-pass reads (_getData) over expired-but-unswept rows returning 200 without those
+ *    rows (including LIMIT/OFFSET paging) on RocksDB and LMDB.
  */
 
 import { suite, test, before, after } from 'node:test';
@@ -28,19 +29,32 @@ async function runSql(client: Client, sql: string) {
 	return response.body;
 }
 
-async function seedExpiredFixture(client: Client) {
+async function seedExpiredFixture(client: Client, extraLive = false) {
 	const past = Date.now() - 10_000;
 	const future = Date.now() + 600_000;
+	const records = [
+		{ id: 'exp1', tag: 'shared', secret: 'expired-secret', expiresAt: past },
+		{ id: 'live1', tag: 'shared', secret: 'live-secret', expiresAt: future },
+	];
+	if (extraLive) {
+		records.push({ id: 'live2', tag: 'shared', secret: 'live-secret-2', expiresAt: future });
+	}
 	const upsertExpiring = await send(client, {
 		operation: 'upsert',
 		schema: 'data',
 		table: 'Expiring',
-		records: [
-			{ id: 'exp1', tag: 'shared', secret: 'expired-secret', expiresAt: past },
-			{ id: 'live1', tag: 'shared', secret: 'live-secret', expiresAt: future },
-		],
+		records,
 	});
 	strictEqual(upsertExpiring.status, 200, JSON.stringify(upsertExpiring.body));
+	if (!extraLive) {
+		const delExtra = await send(client, {
+			operation: 'delete',
+			schema: 'data',
+			table: 'Expiring',
+			hash_values: ['live2'],
+		});
+		strictEqual(delExtra.status, 200, JSON.stringify(delExtra.body));
+	}
 
 	const upsertPartner = await send(client, {
 		operation: 'upsert',
@@ -63,7 +77,10 @@ async function seedExpiredFixture(client: Client) {
 		get_attributes: ['id'],
 	});
 	strictEqual(raw.status, 200, JSON.stringify(raw.body));
-	deepStrictEqual(raw.body.map((row: { id: string }) => row.id).sort(), ['exp1', 'live1']);
+	deepStrictEqual(
+		raw.body.map((row: { id: string }) => row.id).sort(),
+		extraLive ? ['exp1', 'live1', 'live2'] : ['exp1', 'live1']
+	);
 }
 
 const ARMS: {
@@ -135,6 +152,22 @@ for (const { storageEngine, sqlEngine, runCrud, runExpired } of ARMS) {
 						await seedExpiredFixture(client);
 						const rows = await runSql(client, `SELECT id, tag, secret FROM data.Expiring WHERE tag = 'shared'`);
 						deepStrictEqual(rows, [{ id: 'live1', tag: 'shared', secret: 'live-secret' }]);
+					});
+
+					test('legacy LIMIT and OFFSET do not count an expired-but-unswept row toward the page window', async () => {
+						await seedExpiredFixture(client, true);
+						const firstPage = await runSql(
+							client,
+							`SELECT id, secret FROM data.Expiring WHERE tag = 'shared' ORDER BY id ASC LIMIT 1`
+						);
+						deepStrictEqual(firstPage, [{ id: 'live1', secret: 'live-secret' }]);
+
+						await seedExpiredFixture(client, true);
+						const secondPage = await runSql(
+							client,
+							`SELECT id, secret FROM data.Expiring WHERE tag = 'shared' ORDER BY id ASC LIMIT 1 OFFSET 1`
+						);
+						deepStrictEqual(secondPage, [{ id: 'live2', secret: 'live-secret-2' }]);
 					});
 				}
 
