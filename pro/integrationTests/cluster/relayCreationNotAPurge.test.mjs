@@ -56,7 +56,9 @@ function chain(ctx, auditRetention, env) {
 	const options = (node) => ({
 		config: {
 			analytics: { aggregatePeriod: -1 },
-			logging: { colors: false, stdStreams: false, console: true, level: 'debug', ...auditRetention },
+			// Only the relay purges: an origin that purges its own log can force the relay into a copy,
+			// and the copy appends to the relay's own log
+			logging: { colors: false, stdStreams: false, console: true, level: 'debug', ...(node.relay && auditRetention) },
 			replication: { port: node.hostname + ':9933', securePort: null, databases: ['data'] },
 			resumeCursorFixture: { package: join(TEST_DIR, 'fixture-resume-cursor') },
 		},
@@ -75,7 +77,7 @@ function chain(ctx, auditRetention, env) {
 	}
 
 	async function create(name) {
-		const node = await start({ hostname: await getNextAvailableLoopbackAddress() });
+		const node = await start({ hostname: await getNextAvailableLoopbackAddress(), relay: name === 'B' });
 		nodes[name] = node;
 		await sendOperation(node, { operation: 'create_table', database: 'data', table: TABLE, primary_key: 'id' });
 		return node;
@@ -143,8 +145,8 @@ function chain(ctx, auditRetention, env) {
 		return { cursorForA, startForB };
 	}
 
-	// A copy's rows are readable before the receiver stores the cursor that settles it; stopping either end in between
-	// leaves the copy unsettled, so a later connection copies again and can write the receiver's own log
+	// A copy's rows are readable before the receiver settles it, and the route's full coverage is stored last.
+	// Stopping either end sooner leaves the copy unsettled: a later connection copies again and can write the receiver's log.
 	async function cursorStored(node, source, minSeqId, relayed) {
 		let last;
 		await waitForCondition(
@@ -156,7 +158,7 @@ function chain(ctx, auditRetention, env) {
 					!last.copyCursor &&
 					(!relayed || last.nodes?.[relayed.hostname]?.originLogKey > 0) &&
 					own?.partialHistory !== true &&
-					own?.fullCoverage !== false
+					own?.fullCoverage === true
 				);
 			},
 			{
