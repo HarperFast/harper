@@ -1208,6 +1208,13 @@ class SQLSearch {
 					if (pause) await pause;
 					const theId = mergedHashKeys[i];
 					const theRow = searchResult.get(theId);
+					if (theRow == null) {
+						// Pass 1 reads via table.search() (which sees expired-but-unswept rows), while
+						// getDataByHash reads via table.get() (which hides/evicts them as null, or returns
+						// undefined for concurrently removed rows). Drop absent rows from the join pool.
+						delete mergedData[theId];
+						continue;
+					}
 					for (let j = 0; j < tableColsLength; j++) {
 						const val = table.columns[j];
 						let attrVal = theRow[val] === undefined ? null : theRow[val];

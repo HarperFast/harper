@@ -1,0 +1,16 @@
+type Item @table @export {
+	id: ID @primaryKey
+	label: String @indexed
+}
+
+type Expiring @table @export {
+	id: ID @primaryKey
+	tag: String @indexed
+	secret: String
+	expiresAt: Float @expiresAt @indexed
+}
+
+type Partner @table @export {
+	id: ID @primaryKey
+	label: String
+}
