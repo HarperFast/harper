@@ -3444,18 +3444,19 @@ export function cutByCorruptFrame(range: any, key: number): boolean {
 	return range?.corruptFrameStop?.breaks > 0 && range.corruptFrameStop.truncatedVersions?.has(key) === true;
 }
 
-/** A withheld transaction's key must not stay the cursor: a skipped-record update would report it as sent. */
+/**
+ * A withheld transaction's key must not be reported as sent, and another log may already have raised the cursor past
+ * it: a cursor at or past a key no sent frame passed goes back to just below it.
+ */
 export function sequenceAfterWithheld(
 	currentSequenceId: number,
 	withheldKey: number,
-	sentSequenceId: number | undefined,
-	advancedFor: number,
-	before: number
+	sentSequenceId: number | undefined
 ): number {
-	if (currentSequenceId !== withheldKey) return currentSequenceId;
-	if (advancedFor === withheldKey) return Math.max(sentSequenceId || 0, before);
-	// not raised by the send loop (a subscription's start): only what was sent is known, and the timer guard holds the rest
-	return sentSequenceId ?? currentSequenceId;
+	const sent = sentSequenceId || 0;
+	if (withheldKey <= sent || currentSequenceId < withheldKey || currentSequenceId === Infinity)
+		return currentSequenceId;
+	return Math.max(sent, cursorBelowFloor(withheldKey));
 }
 
 const NO_STOPPED_RANGES: readonly any[] = [];
@@ -10080,9 +10081,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						let tableById;
 						let currentSequenceId = Infinity; // the last sequence number in the audit log that we have processed, set this with a finite number from the subscriptions
 						let sentSequenceId; // the last sequence number we have sent
-						// the cursor before its last raise, and the key that raised it: a withheld transaction rolls it back
-						let sequenceAdvancedFor = 0;
-						let sequenceBeforeAdvance = 0;
 						// The queued frame holds part of a transaction a corrupt frame cut short: sent, the peer would commit half
 						// a source transaction and its cursor would pass the rest, so the whole frame is withheld. A frame whose
 						// every origin read its closing entry is whole, even when another log's cut transaction shares its key.
@@ -10102,14 +10100,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							);
 							frame.position = frame.encodingStart;
 							currentTransaction.txnLogKey = 0;
-							// an armed skipped-record timer then reports only what preceded it
-							currentSequenceId = sequenceAfterWithheld(
-								currentSequenceId,
-								key,
-								sentSequenceId,
-								sequenceAdvancedFor,
-								sequenceBeforeAdvance
-							);
+							// a recovery range's key belongs to the receiver's own log, not to the live cursor
+							if (stoppedRange === undefined)
+								currentSequenceId = sequenceAfterWithheld(currentSequenceId, key, sentSequenceId);
 							return true;
 						};
 						const sendAuditRecord = (
@@ -11694,10 +11687,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 												const key: number = next.value.txnLogKey;
 												const status = getSharedStatus();
 												if (key > status[SENDING_TIME_POSITION]) status[SENDING_TIME_POSITION] = key;
-												if (key > currentSequenceId) {
-													sequenceBeforeAdvance = currentSequenceId;
-													sequenceAdvancedFor = currentSequenceId = key;
-												}
+												if (key > currentSequenceId) currentSequenceId = key;
 												if (key > ownLogMaxKeySent) ownLogMaxKeySent = key;
 												await sendAuditRecord(next.value, key);
 												if (closed || wsClosed) return;
@@ -11723,10 +11713,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 											if (key > status[SENDING_TIME_POSITION]) status[SENDING_TIME_POSITION] = key;
 											// The frame carries the real key; this cursor only climbs. Append order is not key order, so a
 											// late-committed older entry would otherwise drag the resume point back over records sent.
-											if (key > currentSequenceId) {
-												sequenceBeforeAdvance = currentSequenceId;
-												sequenceAdvancedFor = currentSequenceId = key;
-											}
+											if (key > currentSequenceId) currentSequenceId = key;
 											await sendAuditRecord(auditRecord, key);
 											if (closed || wsClosed) return;
 											if (key > auditSubscription.startTime) auditSubscription.startTime = key; // don't double send

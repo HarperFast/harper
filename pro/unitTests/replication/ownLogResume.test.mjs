@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import {
 	cutByCorruptFrame,
 	sequenceAfterWithheld,
+	cursorBelowFloor,
 	ownLogAppendAnchor,
 	ownLogFilterStart,
 	ownLogPastAnchorRange,
@@ -107,16 +108,16 @@ describe('cutByCorruptFrame', () => {
 });
 
 describe('a transaction withheld because a corrupt frame cut it', () => {
-	it('rolls the sequence back to what preceded it, so no update reports its key as sent', () => {
-		assert.strictEqual(sequenceAfterWithheld(T, T, T - 30, T, T - 10), T - 10);
-		// what was sent stays the floor of the rollback
-		assert.strictEqual(sequenceAfterWithheld(T, T, T - 5, T, T - 10), T - 5);
-		assert.strictEqual(sequenceAfterWithheld(T, T, T - 30, T - 1, T - 10), T - 30);
-		assert.strictEqual(sequenceAfterWithheld(T, T, undefined, T + 1, T - 10), T);
+	it('puts a cursor at or past its key just below it, so no update reports it as sent', () => {
+		assert.strictEqual(sequenceAfterWithheld(T, T, T - 30), cursorBelowFloor(T));
+		assert.strictEqual(sequenceAfterWithheld(T + 200, T, T - 30), cursorBelowFloor(T), 'another log raised it past');
+		assert.strictEqual(sequenceAfterWithheld(T, T, undefined), cursorBelowFloor(T), 'nothing sent yet');
 	});
 
-	it('leaves a cursor a later transaction already moved past the withheld key', () => {
-		assert.strictEqual(sequenceAfterWithheld(T + 20, T, T - 30, T, T - 10), T + 20);
+	it('leaves a cursor below its key, one a sent frame carried past it, and an unset one', () => {
+		assert.strictEqual(sequenceAfterWithheld(T - 10, T, T - 30), T - 10);
+		assert.strictEqual(sequenceAfterWithheld(T + 200, T, T + 100), T + 200);
+		assert.strictEqual(sequenceAfterWithheld(Infinity, T, undefined), Infinity);
 	});
 });
 
