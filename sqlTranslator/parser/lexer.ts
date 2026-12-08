@@ -378,8 +378,8 @@ function backtickedEnd(chars: string[], at: number): number {
 
 /**
  * Removes `--` line comments and `/* *\/` block comments outside quoted text, as AlaSQL did before parsing.
- * Single and double quotes and `[...]` (not `@[` or `ARRAY[`) quote, ending where the lexer ends them, and so do
- * the backticked spans the lexer reads as one token.
+ * Single and double quotes quote, ending where the lexer ends them, and so do the backticked spans the lexer reads
+ * as one token. `[` (not `@[` or `ARRAY[`) quotes up to the next `]`.
  */
 export function uncomment(sql: string): string {
 	const chars = ('__' + sql + '__').split('');
