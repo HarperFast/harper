@@ -434,6 +434,41 @@ See [Full-text analytics](../analytics/overview.md#full-text-analytics) for fiel
 
 ---
 
+## `status`
+
+<VersionBadge version="v5.4.0" />
+
+Health checks that report disk, memory and CPU use as the `system.disk`, `system.memory` and `system.cpu` statuses in [`get_status`](../operations-api/operations.md#component-status). They run on the main thread once the shared HTTP listeners and the shared worker threads are ready, which can be before an isolated application finishes loading. Health checks are on by default; add only the settings you want to change:
+
+```yaml
+status:
+  healthChecks:
+    intervalSeconds: 30
+    thresholds:
+      disk:
+        warning: 70
+```
+
+- `healthChecks.enabled` — Run the health checks; _Default_: `true`
+- `healthChecks.intervalSeconds` — Seconds to wait after one round of checks finishes before starting the next, from `1` to `2147483`; _Default_: `60`
+- `healthChecks.thresholds.disk` — Percent used at which `system.disk` becomes `warning` and `error`; _Default_: `warning: 80`, `error: 95`
+- `healthChecks.thresholds.memory` — The same for `system.memory`; _Default_: `warning: 80`, `error: 95`
+- `healthChecks.thresholds.cpu` — The same for `system.cpu`; _Default_: `warning: 85`, `error: 95`
+
+Each threshold must be from `0` to `100`, and `warning` must not be above `error`, counting the default for a side you leave out. A value that breaks either rule is a configuration error, and Harper does not start. Changes take effect on restart.
+
+Each check measures against the limit described below, and its `warning` or `error` message labels the measurement, such as `Disk (quota) at 84.2% utilization`:
+
+| Check    | Measures                                                                                                                                                                                                                                                                                                                                                |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `disk`   | Space used where the storage path is, against the storage quota when a current one is reported for that path (`quota`), otherwise against the filesystem (`filesystem`)                                                                                                                                                                                 |
+| `memory` | With a memory limit below the host's memory, the cgroup v2 working set (usage less inactive file cache) against that limit (`cgroup working set`). If that accounting cannot be read, Harper's own resident memory against the limit (`process RSS`). With no limit, used memory against the host's total (`Memory`)                                    |
+| `cpu`    | In a cgroup v2 with a CPU quota or a CPU set smaller than the host, use against the smaller of the two, taking the highest across nested cgroups that have such a limit, each against its own; labelled `CPU (cgroup quota)` when any quota is set and `CPU (cgroup affinity)` otherwise. With neither, or under cgroup v1, host CPU use (`CPU (host)`) |
+
+A status returns to `healthy` at the next check below the warning threshold. A check that cannot read its value, or does not finish within the interval (at most 30 seconds), sets its status to `warning` with the message `Health check unavailable` or `Health check timed out`.
+
+---
+
 ## `localStudio`
 
 Local Harper Studio GUI. See [Studio](../studio/overview.md).
