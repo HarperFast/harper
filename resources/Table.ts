@@ -15978,7 +15978,7 @@ export function makeTable(options): TableResourceClass {
 		if (!read) byOriginKey.set(originKey, (read = { markedFrom: abortMarkedFrom(auditStore, nodeId) }));
 		const { markedFrom } = read;
 		if (unvouched && markedFrom === null) return false;
-		// positions only for a message no record vouches for; one that follows a vouched read reads again
+		// a record vouches without positions, so a message with none reads again after a vouched read
 		const withPositions = unvouched && Boolean(markedFrom);
 		if (read.logged === undefined || (withPositions && read.logged && !read.withPositions)) {
 			read.logged = loggedMessagesAt(txnLogKey, nodeId, withPositions);

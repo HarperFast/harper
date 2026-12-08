@@ -413,6 +413,31 @@ describe('Re-delivered replicated publishes', function () {
 			assert.deepEqual(deliveries, ['expiring/held:1', 'expiring/4:1', 'expiring/4:1']);
 		});
 
+		it('skips an evicted topic written since the restart after a held one in the same transaction', async () => {
+			restartedAt(writeHead());
+			const logKey = originClock();
+			const frame = [
+				{ id: 'expiring/held2', n: 1 },
+				{ id: 'expiring/7', n: 1 },
+			];
+			await apply(logKey, frame);
+			await evict('expiring/7');
+			const read = [];
+			const getRange = Topics.auditStore.getRange;
+			Topics.auditStore.getRange = function (options) {
+				if (options?.exactStart) read.push(options.includeLogPosition);
+				return getRange.call(this, options);
+			};
+			try {
+				await apply(logKey, frame);
+			} finally {
+				Topics.auditStore.getRange = getRange;
+			}
+			await drainExpiring();
+			assert.deepEqual(read, [false, true]);
+			assert.deepEqual(deliveries, ['expiring/held2:1', 'expiring/7:1']);
+		});
+
 		it('reads positions only for a message no record vouches for, from a log holding pre-restart entries', async () => {
 			const logKey = originClock();
 			await apply(logKey, [{ id: 'expiring/6', n: 1 }]);
@@ -433,7 +458,8 @@ describe('Re-delivered replicated publishes', function () {
 				await apply(logKey, [{ id: 'expiring/6', n: 1 }]);
 				await evict('expiring/6');
 				await apply(logKey, [{ id: 'expiring/6', n: 1 }]);
-				// a record that vouches still lets the lookup find the earlier files purged
+				// once the earlier files are gone every entry counts, so no positions are needed
+				await evict('expiring/6');
 				restartedAt({ sequence: 0 });
 				Topics.auditStore.abortMarkedHistory.recheckAt.clear();
 				await apply(logKey, [{ id: 'expiring/6', n: 1 }]);
@@ -441,6 +467,7 @@ describe('Re-delivered replicated publishes', function () {
 				Topics.auditStore.getRange = getRange;
 			}
 			await drainExpiring();
+			assert.equal(Topics.auditStore.abortMarkedHistory.baseline.size, 0);
 			assert.deepEqual(read, [false, false, true, false]);
 			assert.deepEqual(deliveries, ['expiring/6:1', 'expiring/6:1']);
 		});
@@ -558,24 +585,31 @@ describe('Re-delivered replicated publishes', function () {
 						log.addEntry(Buffer.from('entry-' + i), txn.id);
 						await db.put('key-' + i, 'value');
 					});
-				process.kill(process.pid, 'SIGKILL');
+				await db.transaction(async (txn) => {
+					log.addEntry(Buffer.from('in-flight'), txn.id);
+					await db.put('key-in-flight', 'value');
+					process.kill(process.pid, 'SIGKILL');
+				});
 			})();`;
-		const child = spawnSync(process.execPath, ['-e', script], { stdio: 'ignore' });
-		assert.equal(child.signal, 'SIGKILL');
+		const child = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 30000 });
+		assert.equal(child.signal, 'SIGKILL', child.stderr);
 		let db;
 		try {
 			db = RocksDatabase.open(path);
 			const log = db.useLog('peer');
 			const head = log.getStats().nextLogPosition;
-			let entries = 0;
+			const entries = [];
 			for (const readUncommitted of [false, true]) {
+				let count = 0;
 				const iterator = log.query({ start: 0, readUncommitted });
 				for (const _entry of iterator) {
-					entries++;
+					count++;
 					assert.ok(!endsAfter(iterator.position, head));
 				}
+				entries.push(count);
 			}
-			assert.equal(entries, 10);
+			assert.equal(entries[0], 5);
+			assert.ok(entries[1] >= 5);
 		} finally {
 			db?.close();
 			rmSync(path, { recursive: true, force: true });
