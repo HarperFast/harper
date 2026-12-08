@@ -1,9 +1,8 @@
 /**
  * A record's expiry lives in its entry header, which the write path copies an `@expiresAt` field into. On a table
- * with no source that declares `@expiresAt`, a record past its expiry is hidden from get and search at once, and the
- * cleanup scan removes it, before and after a restart. A table with only a table-level TTL keeps returning an
- * expired record from search until the scan removes it. Runs each suite on RocksDB and LMDB.
- *
+ * with no source that declares `@expiresAt`, get hides a record past its expiry at once; search, like on any table,
+ * keeps returning it until the cleanup scan removes it, before and after a restart. Runs each suite on RocksDB and
+ * LMDB. *
  *   npm run test:integration -- "integrationTests/resources/expires-at-metadata.test.ts"
  */
 import { suite, test, before, after } from 'node:test';
@@ -55,7 +54,7 @@ for (const engine of ['rocksdb', 'lmdb'] as const) {
 			return response.body.map((row: any) => (typeof row === 'string' ? row : row.id)).sort();
 		}
 
-		test('a record past its @expiresAt is hidden from search and get at once, then removed', async () => {
+		test('get hides a record past its @expiresAt at once; search returns it until the scan removes it', async () => {
 			const expiresAt = Date.now() + 1_500;
 			await put('Session', 'expiring', { expiresAt });
 			await put('Session', 'searched', { expiresAt });
@@ -63,15 +62,22 @@ for (const engine of ['rocksdb', 'lmdb'] as const) {
 			strictEqual((await rawEntry('Session', 'searched')).expiresAt, expiresAt, 'the write copies the field');
 			await delay(Math.max(0, expiresAt + 100 - Date.now()));
 
-			deepStrictEqual(await searchIds('Session'), ['live']);
-			deepStrictEqual(await searchIds('Session', 'id'), ['live'], 'a select an index could answer');
-			ok((await rawEntry('Session', 'searched')).present, 'hidden, not yet removed');
+			deepStrictEqual(await searchIds('Session'), ['expiring', 'live', 'searched']);
+			deepStrictEqual(
+				await searchIds('Session', 'id'),
+				['expiring', 'live', 'searched'],
+				'a select an index could answer'
+			);
+			ok(Date.now() < expiresAt + 3_000, 'the searches ran before the eviction window opened');
 			await client.reqRest('/Session/expiring').expect(404);
 			await waitFor(async () => !(await rawEntry('Session', 'searched')).present, {
 				timeout: EVICTION_WAIT_MS,
 				message: 'the cleanup scan never removed the expired record',
 			});
-			ok((await rawEntry('Session', 'live')).present);
+			// an LMDB read snapshot can trail the eviction commit briefly
+			await waitFor(async () => (await searchIds('Session')).join() === 'live', { timeout: EVICTION_WAIT_MS });
+			deepStrictEqual(await searchIds('Session', 'id'), ['live']);
+			ok(!(await rawEntry('Session', 'expiring')).present);
 		});
 
 		test('a TTL-only table returns an expired record from search until the scan removes it', async () => {
@@ -86,7 +92,7 @@ for (const engine of ['rocksdb', 'lmdb'] as const) {
 			});
 		});
 
-		test('after a restart, an expired record is still hidden and removed', async () => {
+		test('after a restart, get still hides an expired record and the scan removes it', async () => {
 			const expiresAt = Date.now() + 500;
 			await put('Session', 'restart-searched', { expiresAt });
 			await put('Session', 'restart-got', { expiresAt });
@@ -96,13 +102,15 @@ for (const engine of ['rocksdb', 'lmdb'] as const) {
 			client = createApiClient(ctx.harper);
 			await delay(Math.max(0, expiresAt + 100 - Date.now()));
 
-			deepStrictEqual(await searchIds('Session'), ['live', 'restart-live']);
 			await client.reqRest('/Session/restart-got').expect(404);
 			await waitFor(async () => !(await rawEntry('Session', 'restart-searched')).present, {
 				timeout: EVICTION_WAIT_MS,
 				message: 'the cleanup scan never removed the expired record after the restart',
 			});
-			ok((await rawEntry('Session', 'restart-live')).present);
+			await waitFor(async () => (await searchIds('Session')).join() === 'live,restart-live', {
+				timeout: EVICTION_WAIT_MS,
+			});
+			ok(!(await rawEntry('Session', 'restart-got')).present);
 		});
 	});
 }

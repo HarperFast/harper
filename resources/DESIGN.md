@@ -163,7 +163,7 @@ Every write producer passes `DatabaseTransaction.admitRequestWrite()` (405); pro
 
 ## A past-expiry record stays queryable until eviction
 
-Readers and search check the header (`isHiddenExpiry`; search only on a sourceless `@expiresAt` table, `hidesExpiredFromSearch`). The cleanup scan copies a header-less row's `@expiresAt` field there, or evicts it if past (`stampFieldExpiries`).
+Eviction trails expiry (`ttlCleanupInterval.test.js`): search returns expired rows (caching tables' loaded selects refresh); with no source get, get, only-if-cached (504) and subscribe hide them (`isHiddenExpiry`, `onlyIfCachedExpiry.test.js`).
 
 ## RocksDB range activity and snapshot expiration
 

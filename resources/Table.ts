@@ -9539,21 +9539,12 @@ export function makeTable(options): TableResourceClass {
 					: undefined;
 			const closeScans: (() => void)[] = [];
 			try {
-				// A row that is past its TTL but not yet swept by the background eviction
-				// scan is still physically present. A write that is about to overwrite it
-				// anyway (e.g. the SQL engine locating UPDATE/DELETE targets) needs to see
-				// it as a match — the same leniency a direct by-id put/patch already gets,
-				// since those never run the ensureLoaded-gated freshness check this transform
-				// otherwise applies unconditionally to every read.
-				const includeExpired = (target as any).includeExpired === true;
 				const coveredAttribute =
 					select !== undefined &&
 					!postOrdering &&
 					!recordAccess &&
 					(context as Context)?.replicateFrom !== false &&
-					!residencyPolicy &&
-					// an index entry carries no expiry
-					(includeExpired || !hidesExpiredFromSearch())
+					!residencyPolicy
 						? coveredSelectAttribute(select)
 						: undefined;
 				const entries = executeConditions(
@@ -9578,6 +9569,14 @@ export function makeTable(options): TableResourceClass {
 				// there, after materialization (the earlier evaluation stays as a prune that also bounds HNSW
 				// traversal). vectorFilter and condition filters intentionally keep the local-record
 				// semantics all query filters have on caching tables.
+				//
+				// A row that is past its TTL but not yet swept by the background eviction
+				// scan is still physically present. A write that is about to overwrite it
+				// anyway (e.g. the SQL engine locating UPDATE/DELETE targets) needs to see
+				// it as a match — the same leniency a direct by-id put/patch already gets,
+				// since those never run the ensureLoaded-gated freshness check this transform
+				// otherwise applies unconditionally to every read.
+				const includeExpired = (target as any).includeExpired === true;
 				const transformToRecord = (this.constructor as typeof TableResource).transformEntryForSelect(
 					select,
 					context,
@@ -10614,7 +10613,6 @@ export function makeTable(options): TableResourceClass {
 			}
 			const source = this.source;
 			const resourceClass = this;
-			const hidesExpired = !includeExpired && hidesExpiredFromSearch();
 			let selectionStopped = false;
 			const lazy = select?.length < 4;
 			const syncLoadOptions = { transaction: readTxn, lazy, ensureLoaded: checkLoaded };
@@ -10628,7 +10626,6 @@ export function makeTable(options): TableResourceClass {
 				let record;
 				if (context?.transaction?.stale) context.transaction.stale = false;
 				if (entry != undefined) {
-					if (hidesExpired && isHiddenExpiry(entry.expiresAt)) return canSkip ? SKIP : undefined;
 					record = entry.deref ? entry.deref() : entry.value;
 					if (checkLoaded && entry.metadataFlags & REPLICA && record) refreshReplicaOnRead(entry);
 					if (!record && (entry.key === undefined || entry.deref)) {
@@ -10642,7 +10639,6 @@ export function makeTable(options): TableResourceClass {
 							identityEntry
 						);
 						if ((entry as any)?.then) return (entry as any).then(transform.bind(this));
-						if (hidesExpired && isHiddenExpiry(entry?.expiresAt)) return canSkip ? SKIP : undefined;
 						record = entry?.value;
 					}
 					if (context?.replicateFrom === false && canSkip && entry?.metadataFlags & INVALIDATED) {
@@ -14803,10 +14799,6 @@ export function makeTable(options): TableResourceClass {
 	}
 	function isHiddenExpiry(expiresAt: number | undefined, now?: number) {
 		return !hasSourceGet && expiresAt != undefined && expiresAt < (now ?? Date.now());
-	}
-	/** Search hides expired rows at once on a sourceless @expiresAt table; elsewhere they stay until evicted. */
-	function hidesExpiredFromSearch(): boolean {
-		return Boolean(expiresAtProperty) && !hasSourceGet;
 	}
 	function evictsRecords() {
 		return Boolean(

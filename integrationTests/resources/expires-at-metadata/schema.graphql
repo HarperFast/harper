@@ -1,4 +1,4 @@
-# Hidden as soon as the @expiresAt field passes; the cleanup scan removes a row `eviction` seconds later.
+# get hides a row once its @expiresAt field passes; search returns it until the cleanup scan removes it `eviction` seconds later.
 type Session @table(database: "expiresatmeta", eviction: 3, scanInterval: 1) @export {
 	id: ID @primaryKey
 	kind: String @indexed

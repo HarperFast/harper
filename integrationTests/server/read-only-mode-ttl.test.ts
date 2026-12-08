@@ -1,8 +1,7 @@
 /**
  * A read-only server (`storage.readOnly`) answers a get for an expired record on a table with no source as if it
- * were absent, and leaves it on disk (harper#474), which a read-only server never evicts. The table declares
- * `@expiresAt`, so queries leave the record out too (resources/DESIGN.md). Runs on whichever engine
- * HARPER_STORAGE_ENGINE selects.
+ * were absent, and leaves it on disk (harper#474); a query returns it until eviction, which a read-only server
+ * never runs (resources/DESIGN.md). Runs on whichever engine HARPER_STORAGE_ENGINE selects.
  *
  *   npm run test:integration -- "integrationTests/server/read-only-mode-ttl.test.ts"
  */
@@ -80,19 +79,16 @@ suite('read-only mode leaves an expired record alone', { skip: skipSuite }, (ctx
 		for (let i = 0; i < 3; i++) await client.reqRest('/Session/expired').expect(404);
 	});
 
-	test('a query by an indexed attribute leaves it out, whether or not it would load the record', async () => {
+	test('a query by an indexed attribute returns it, whether or not it loads the record', async () => {
 		const loaded = await client.reqRest('/Session/?name=ttl&select(id,expiresAt)').expect(200);
-		deepStrictEqual(
-			loaded.body.map((row: any) => row.id),
-			['live']
-		);
+		deepStrictEqual(loaded.body.map((row: any) => row.id).sort(), ['expired', 'live']);
 		const covered = await client.reqRest('/Session/?name=ttl&select(id)').expect(200);
-		deepStrictEqual([...covered.body], ['live']);
+		deepStrictEqual([...covered.body].sort(), ['expired', 'live']);
 	});
 
-	test('a query with no index to use leaves it out', async () => {
+	test('a query with no index to use returns it', async () => {
 		const response = await client.reqRest('/Session/?id=ne=nothing&select(id)').expect(200);
-		deepStrictEqual([...response.body], ['live']);
+		deepStrictEqual([...response.body].sort(), ['expired', 'live']);
 	});
 
 	test('a live record on the same table is still served', async () => {
@@ -103,7 +99,7 @@ suite('read-only mode leaves an expired record alone', { skip: skipSuite }, (ctx
 		strictEqual((await client.reqRest('/Plain/live').expect(200)).body.name, 'ttl');
 	});
 
-	test('an only-if-cached query of a caching table resolves a relationship to it as absent', async () => {
+	test('an only-if-cached query of a caching table resolves a relationship to it as stored', async () => {
 		const response = await client
 			.reqRest('/SessionRef/?select(id,session{id,name})')
 			.set('Cache-Control', 'only-if-cached')
@@ -111,8 +107,7 @@ suite('read-only mode leaves an expired record alone', { skip: skipSuite }, (ctx
 		for (const id of ['expired', 'live'])
 			ok((await rawEntry('SessionRef', id)).hasValue, `missing cached parent ${id}`);
 		const sessions = Object.fromEntries(response.body.map((row: any) => [row.id, row.session]));
-		deepStrictEqual(sessions.live, { id: 'live', name: 'ttl' });
-		ok('expired' in sessions && sessions.expired == null, JSON.stringify(sessions));
+		deepStrictEqual(sessions, { live: { id: 'live', name: 'ttl' }, expired: { id: 'expired', name: 'ttl' } });
 	});
 
 	test('the 404 for it carries no Last-Modified, and a live record keeps its validators', async () => {

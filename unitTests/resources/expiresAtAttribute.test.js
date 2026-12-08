@@ -249,23 +249,29 @@ describe(`@expiresAt rows expire by their entry header (${process.env.HARPER_STO
 		assert.ok(Indexed.indices.expiresAt);
 	});
 
-	it('hides an expired row from search at once, also from a covered select; includeExpired still finds it', async () => {
-		const Table = table({
-			table: 'ExpiresAtSearchHidden',
-			database: 'test',
-			attributes: [
-				{ name: 'id', isPrimaryKey: true },
-				{ name: 'expiresAt', expiresAt: true },
-				{ name: 'kind', indexed: true },
-			],
-		});
+	it('keeps an expired row in search, also in a covered select, until the cleanup scan removes it; get hides it', async () => {
+		const attributes = [
+			{ name: 'id', isPrimaryKey: true },
+			{ name: 'expiresAt', expiresAt: true },
+			{ name: 'kind', indexed: true },
+		];
+		const Table = table({ table: 'ExpiresAtSearchGrace', database: 'test', attributes });
 		await Table.put('expired', { id: 'expired', expiresAt: Date.now() - 1_000, kind: 'a' });
+		await Table.put('got', { id: 'got', expiresAt: Date.now() - 1_000 });
 		await Table.put('live', { id: 'live', expiresAt: Date.now() + 3_600_000, kind: 'a' });
 		await Table.primaryStore.committed;
+		assert.deepStrictEqual(await searchIds(Table), ['expired', 'live']);
+		assert.deepStrictEqual(await searchIds(Table, { select: ['id'] }), ['expired', 'live']);
+		assert.ok(Table.primaryStore.getEntry('got').value, 'precondition: the expired row is still stored');
+		assert.strictEqual(await Table.get('got'), null);
+
+		table({ table: 'ExpiresAtSearchGrace', database: 'test', attributes, scanInterval: 0.02 });
+		await waitFor(() => Table.primaryStore.getEntry('expired') === undefined, {
+			timeout: 10_000,
+			message: 'the scan never removed the expired row',
+		});
 		assert.deepStrictEqual(await searchIds(Table), ['live']);
 		assert.deepStrictEqual(await searchIds(Table, { select: ['id'] }), ['live']);
-		assert.deepStrictEqual(await searchIds(Table, { includeExpired: true }), ['expired', 'live']);
-		assert.strictEqual(await Table.get('expired'), null);
 	});
 
 	it('gives a row with no header expiry its field expiry at the next cleanup scan, or removes it if past', async () => {
