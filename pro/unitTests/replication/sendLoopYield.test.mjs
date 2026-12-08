@@ -15,6 +15,9 @@ const waitEnd = source.indexOf('const sendQueuedData =', waitStart);
 assert(skipStart >= 0 && skipEnd > skipStart && waitStart > skipEnd && waitEnd > waitStart);
 const skip = source.slice(skipStart, skipEnd);
 const wait = source.slice(waitStart, waitEnd).replace(/};\s*$/, '');
+const dropStart = source.indexOf('const dropTransactionCutByCorruptFrame = (');
+const dropTransaction = source.slice(dropStart, source.indexOf('const sendAuditRecord =', dropStart));
+assert(dropStart >= 0);
 const noteStart = source.indexOf('const noteCutKeys = () => {');
 const noteCutKeys = source.slice(noteStart, source.indexOf('};', noteStart) + 2);
 assert(noteStart >= 0);
@@ -52,6 +55,14 @@ function createSender() {
 		openTransactionKey: 0,
 		sequenceBeforeAdvance: 900,
 		addCutKeys: replication.addCutKeys,
+		cutByCorruptFrame: replication.cutByCorruptFrame,
+		sequenceAfterWithheld: replication.sequenceAfterWithheld,
+		sequenceAdvancedFor: 0,
+		connectionId: 'test',
+		remoteNodeName: 'peer',
+		databaseName: 'data',
+		frame: { position: 0, encodingStart: 0 },
+		clearTimeout,
 		skippedProgressCursor: replication.skippedProgressCursor,
 		auditLogIterable: undefined,
 		ownLogRange: undefined,
@@ -59,7 +70,7 @@ function createSender() {
 		updateBackPressureRatio() {},
 	};
 	const senders = runInNewContext(
-		`${noteCutKeys}\n${skip}\nfunction sendRecord() { ${wait} }\n({ sendRecord, skipAuditRecord, noteCutKeys })`,
+		`${noteCutKeys}\n${dropTransaction}\n${skip}\nfunction sendRecord() { ${wait} }\n({ sendRecord, skipAuditRecord, noteCutKeys, dropTransactionCutByCorruptFrame })`,
 		state
 	);
 	return { ...senders, state, sent, ws, socket };
@@ -216,6 +227,41 @@ describe('replication sender yield budget on the main-thread fallback', function
 		await clock.tickAsync(300);
 		assert.equal(sender.sent.length, 1);
 		assert(sender.sent[0][1] < 700 && sender.sent[0][1] > 699, String(sender.sent[0][1]));
+	});
+
+	// harper#5128: a cut transaction that holds a skipped record (a replicate:false row) armed the timer before it was withheld
+	it('withholds a cut transaction that armed the timer without reporting its key, even once the cursor moves past it', async () => {
+		const { state } = sender;
+		const key = 1500;
+		state.sentSequenceId = 1100;
+		state.sequenceBeforeAdvance = 1200;
+		state.sequenceAdvancedFor = state.currentSequenceId = key;
+		state.currentTransaction = { txnLogKey: key, open: new Set([1]) };
+		state.frame = { position: 64, encodingStart: 8 };
+		state.auditLogIterable = { corruptFrameStop: { breaks: 1, truncatedVersions: new Set([key]) } };
+		sender.skipAuditRecord();
+		assert.equal(sender.dropTransactionCutByCorruptFrame(), true);
+		assert.equal(state.frame.position, 8, 'the queued frame is discarded');
+		assert.equal(state.currentSequenceId, 1200, 'the cursor goes back to before the withheld key');
+		assert(state.heldKeys.has(key));
+		assert.equal(state.skippedMessageSequenceUpdateTimer, undefined, 'the armed timer is cleared');
+		// the range that named the cut is gone, and another log's skipped records move the cursor past it
+		state.auditLogIterable = undefined;
+		state.currentSequenceId = 2000;
+		sender.skipAuditRecord();
+		await clock.tickAsync(300);
+		assert.deepEqual(sender.sent, []);
+	});
+
+	it('does not hold a key withheld from the recovery range against the live cursor', async () => {
+		const { state } = sender;
+		const recoveryRange = { corruptFrameStop: { breaks: 1, truncatedVersions: new Set([900]) } };
+		state.currentTransaction = { txnLogKey: 900, open: new Set([1]) };
+		assert.equal(sender.dropTransactionCutByCorruptFrame(recoveryRange), true);
+		assert.equal(state.heldKeys.size, 0);
+		sender.skipAuditRecord();
+		await clock.tickAsync(300);
+		assert.deepEqual(sender.sent, [[state.SEQUENCE_ID_UPDATE, state.currentSequenceId]]);
 	});
 
 	it('waits for socket drain even below the fairness budget', async () => {
