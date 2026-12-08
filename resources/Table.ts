@@ -15960,31 +15960,33 @@ export function makeTable(options): TableResourceClass {
 		if (txnLogKey === undefined || !nodeId) return false;
 		// an unnamed origin's entries sit in `local` under minted keys, never at its received key
 		if (!auditStore.logById(nodeId)) return false;
+		const markedFrom = abortMarkedFrom(auditStore, nodeId);
+		if (unvouched && markedFrom === null) return false;
 		let byOriginKey = loggedMessagesByTransaction.get(applying);
 		if (!byOriginKey) loggedMessagesByTransaction.set(applying, (byOriginKey = new Map()));
 		const originKey = `${nodeId}:${txnLogKey}`;
 		let logged = byOriginKey.get(originKey);
-		if (logged === undefined) {
-			if (unvouched && abortMarkedFrom(auditStore, nodeId) === null) return false;
-			byOriginKey.set(originKey, (logged = loggedMessagesAt(txnLogKey, nodeId)));
-		}
+		if (logged === undefined)
+			byOriginKey.set(originKey, (logged = loggedMessagesAt(txnLogKey, nodeId, Boolean(markedFrom))));
 		if (!logged) return false;
 		const identity = messageIdentity(tableId, id, version);
 		if (!logged.has(identity)) return false;
-		if (!unvouched) return true;
-		const markedFrom = abortMarkedFrom(auditStore, nodeId);
-		return markedFrom === undefined || (markedFrom !== null && endsAfter(logged.get(identity), markedFrom));
+		return !unvouched || markedFrom === undefined || endsAfter(logged.get(identity), markedFrom);
 	}
 
 	// The exact start is the first entry at the key: when an earlier process wrote that one, a later entry at the same
 	// key is not reached, so an unvouched message is applied again (HarperFast/rocksdb-js#1089).
-	function loggedMessagesAt(txnLogKey: number, nodeId: number): Map<string, LogPosition> | null {
+	function loggedMessagesAt(
+		txnLogKey: number,
+		nodeId: number,
+		includeLogPosition: boolean
+	): Map<string, LogPosition> | null {
 		let logged: Map<string, LogPosition> | null = null;
 		for (const entry of auditStore.getRange({
 			start: txnLogKey,
 			exactStart: true,
 			log: nodeId,
-			includeLogPosition: auditStore.abortMarkedHistory?.baseline.has(auditStore.logById(nodeId).name) === true,
+			includeLogPosition,
 		})) {
 			if (entry.txnLogKey !== txnLogKey) break;
 			if (entry.type === 'message')

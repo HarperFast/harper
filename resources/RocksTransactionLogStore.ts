@@ -370,6 +370,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 		let aggregateIterator: TransactionLogIterator;
 		let singleLogIterator: TrackedIterator;
 		const attributeCorruption = options.trackCorruptTransactions === true;
+		const includeLogPosition = options.includeLogPosition === true;
 		const peekAhead = options.peekAhead === true;
 		const bounded = options.until !== undefined;
 		const corruptFrameStop: CorruptFrameStop = { breaks: 0, truncatedVersions: new Set(), midLogBreak: false };
@@ -739,7 +740,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 				const auditRecord = readAuditEntry(data, position, undefined);
 				if (options.includeLogName) auditRecord.logName = logName;
 				// mapped per pull, so the iterator's position is still the end of this entry
-				if (options.includeLogPosition) auditRecord.logPosition = singleLogIterator?.source.position;
+				if (includeLogPosition) auditRecord.logPosition = singleLogIterator?.source.position;
 				auditRecord.txnLogKey = timestamp;
 				auditRecord.endTxn = endTxn;
 				auditRecord.previousResidencyId = previousResidencyId;

@@ -430,11 +430,15 @@ describe('Re-delivered replicated publishes', function () {
 				await apply(logKey, [{ id: 'expiring/6', n: 1 }]);
 				restartedAt(writeHead());
 				await apply(logKey, [{ id: 'expiring/6', n: 1 }]);
+				// a record that vouches still lets the lookup find the earlier files purged
+				restartedAt({ sequence: 0 });
+				Topics.auditStore.abortMarkedHistory.recheckAt.clear();
+				await apply(logKey, [{ id: 'expiring/6', n: 1 }]);
 			} finally {
 				Topics.auditStore.getRange = getRange;
 			}
 			await drainExpiring();
-			assert.deepEqual(read, [false, true]);
+			assert.deepEqual(read, [false, true, false]);
 			assert.deepEqual(deliveries, ['expiring/6:1']);
 		});
 
