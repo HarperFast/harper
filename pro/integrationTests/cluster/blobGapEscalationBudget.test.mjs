@@ -311,11 +311,16 @@ suite('Blob-gap escalation budget bounds a 503-forever source (#432)', { timeout
 				intact: bytes.length === BLOB_SIZE && bytes.equals(expectedBytesForId(recordId)),
 			};
 		};
+		// Only the lines B writes while serving this read count, not an earlier refusal of another file.
+		const logBeforeRead = (await readLog(B)).length;
 		const beforeRepair = await readBlobOnB();
 		const bBlobDir = join(B.dataRootDir, 'blobs', 'data').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-		const classifiedUnavailable = new RegExp(
-			`BlobReadError: (Blob pending replication|Blob file not found) for ${bBlobDir}`
-		).test(await readLog(B));
+		const refusal = new RegExp(`BlobReadError: (Blob pending replication|Blob file not found) for ${bBlobDir}`);
+		let classifiedUnavailable = false;
+		for (let deadline = Date.now() + 5000; !classifiedUnavailable && Date.now() < deadline;) {
+			classifiedUnavailable = refusal.test((await readLog(B)).slice(logBeforeRead));
+			if (!classifiedUnavailable) await new Promise((resolve) => setTimeout(resolve, 100));
+		}
 		console.log(
 			`[#432] record ${recordId} blob on B before the sweep: HTTP ${beforeRepair.status}, ${beforeRepair.length} bytes, intact=${beforeRepair.intact}, classifiedUnavailable=${classifiedUnavailable}`
 		);

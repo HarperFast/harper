@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import { Worker } from 'node:worker_threads';
 import {
 	noteRepairAlive,
+	registerRepairOperation,
 	repairBlobsWhereConnected,
 	repairOnWorker,
 	startBlobRepair,
@@ -68,7 +69,26 @@ describe('repairBlobsWhereConnected (harper-pro#684)', () => {
 			},
 		});
 		assert.deepEqual(order, [1, 2]);
-		assert.deepEqual(total, { checked: 4, repaired: 4, failed: 0, noConnection: 0, workersFailed: 1 });
+		assert.deepEqual(total, {
+			checked: 4,
+			repaired: 4,
+			failed: 0,
+			noConnection: 0,
+			workersFailed: 1,
+			incomplete: true,
+		});
+	});
+
+	it('keeps what an interrupted pass reported repairing, and marks the totals incomplete', async () => {
+		const total = await repairBlobsWhereConnected('data', {
+			owners: () => [{ threadId: 1 }],
+			runOnWorker: async () => {
+				throw Object.assign(new Error('worker 1 exited during blob repair of data'), { partial: result(3, 2) });
+			},
+		});
+		assert.equal(total.repaired, 2, 'the repairs a worker made before it died dropped out of the totals');
+		assert.equal(total.checked, 3);
+		assert.equal(total.incomplete, true);
 	});
 
 	it('stops once as many passes have failed as there were owners', async () => {
@@ -137,16 +157,27 @@ describe('repairOnWorker (harper-pro#684)', () => {
 		return worker;
 	}
 
-	it('gives up on a worker that stops answering, and tells it to stop the pass', async () => {
+	it('tells a worker that stops answering to stop, and holds the pass until it exits', async () => {
 		const posted = [];
 		const worker = fakeWorker((message) => posted.push(message));
-		await assert.rejects(repairOnWorker(worker, 'data', 60), /stopped answering during blob repair of data/);
-		assert.equal(worker.listenerCount('exit'), 0);
+		let settled = false;
+		const pass = repairOnWorker(worker, 'data', 60).finally(() => (settled = true));
+		await new Promise((resolve) => setTimeout(resolve, 250));
 		assert.deepEqual(
 			posted.map((message) => message.type),
 			['repair-blob-data', 'repair-blob-data-cancel']
 		);
 		assert.equal(posted[1].requestId, posted[0].requestId);
+		assert.equal(settled, false, 'the pass was released before the cancelled worker stopped');
+		noteRepairAlive({
+			requestId: posted[0].requestId,
+			progress: { checked: 2, repaired: 1, failed: 0, noConnection: 0 },
+		});
+		worker.emit('exit', 1);
+		const error = await pass.catch((rejection) => rejection);
+		assert.match(error.message, /exited during blob repair of data/);
+		assert.equal(error.partial.repaired, 1, 'the repairs the worker reported did not ride on the rejection');
+		assert.equal(worker.listenerCount('exit'), 0);
 	});
 
 	it('keeps waiting on a worker that keeps reporting it is alive', async () => {
@@ -185,6 +216,17 @@ describe('repairOnWorker (harper-pro#684)', () => {
 		});
 		await assert.rejects(repairOnWorker(worker, 'data'), /port closed/);
 		assert.equal(worker.listenerCount('exit'), 0);
+	});
+});
+
+describe('registerRepairOperation (harper#4831)', () => {
+	it('registers repair_blob_data on the main thread only', () => {
+		const registered = [];
+		const server = { registerOperation: (operation) => registered.push(operation.name) };
+		registerRepairOperation(server, false);
+		assert.deepEqual(registered, [], 'a worker registered the operation and could admit its own sweep');
+		registerRepairOperation(server, true);
+		assert.deepEqual(registered, ['repair_blob_data']);
 	});
 });
 

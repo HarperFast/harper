@@ -267,7 +267,6 @@ import {
 	decodeFromDatabase,
 	decodeWithBlobCallback,
 	collectRetainedFileIds,
-	captureBlobReclamation,
 	deleteBlob,
 	saveBlob,
 	getFileId,
@@ -889,6 +888,8 @@ function forceRetentionCopyForTest(databaseName: string): boolean {
 
 // A peer naming more new origins than this on one connection is not sending orphan v4-era ids.
 const MAX_MINTED_ORIGINS_PER_CONNECTION = 64;
+// A peer that misses one repair fetch is skipped for the rest of the pass, so this bounds only a pathological backlog.
+const MAX_DRAIN_ONLY_REQUESTS = 1024;
 // Integration tests stand in for a build without orphan-origin naming on either side (harper-pro#1235).
 const SKIP_ORIGIN_NAMING_FOR_TEST = process.env.HARPER_TEST_SKIP_ORPHAN_ORIGIN_NAMING === '1';
 // Integration tests make one copy row fail on every attempt, to exercise the same-position bound.
@@ -2492,21 +2493,6 @@ export async function storedRowStillMatches(
 		return !!repair.repairTargets?.every((target) => referenced?.has(getFileId(target)));
 	} catch {
 		return false;
-	}
-}
-
-/**
- * Queues a file just repaired in place for reclamation when the stored row no longer references it: a row
- * written after the repair started had its old file's reclamation cancelled by the repair's publish. The
- * reference generation is taken before the read, so a write that references the file again meanwhile voids it.
- */
-export async function releaseIfUnreferenced(table: any, key: unknown, blob: any): Promise<void> {
-	if (!table?.primaryStore) return;
-	try {
-		const reclaim = captureBlobReclamation(blob);
-		reclaim(collectRetainedFileIds((await table?.primaryStore.getEntry(key))?.value));
-	} catch (error) {
-		logger.debug?.('Could not check the stored row of', key, 'after a blob repair', error);
 	}
 }
 
@@ -5901,6 +5887,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			options.connection?.nodeName ??
 			options.connection?.nodeSubscriptions?.[0]?.name);
 	const awaitingResponse = new Map();
+	// Timed-out record requests kept only to drop a late answer's blob chunks, oldest first.
+	const drainOnlyRequests: number[] = [];
 	let receivingDataFromNodeIds = [];
 	let requestedNodeNames: string[] = [];
 	/**
@@ -9723,6 +9711,14 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						if (!pending) break;
 						const { resolve, reject, tableId, key, table: requestedTable, repair } = pending;
 						const entry = message[2];
+						if (pending.drainOnly) {
+							awaitingResponse.delete(message[1]);
+							const drained = drainOnlyRequests.indexOf(message[1]);
+							if (drained > -1) drainOnlyRequests.splice(drained, 1);
+							if (entry?.value && tableDecoders[tableId]?.decoder)
+								discardRecordBlobs({ getBinaryValue: () => entry.value, recordId: key } as any, tableDecoders[tableId]);
+							break;
+						}
 						let inPlaceTargets = repair && entry && sweepRepairTargets(entry, repair);
 						if (inPlaceTargets && !(await storedRowStillMatches(requestedTable, key, repair)))
 							inPlaceTargets = undefined;
@@ -13449,8 +13445,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			!!stream.sweptStream &&
 			liveRepairBlockedBySweep(sweepDelivery, getFileId(repairTarget), stream.blob && getFileId(stream.blob), true);
 		if (!blockedBySweep && stream.blob && inPlaceRepairedBlobs.has(stream.blob)) {
-			// Another record now may reference the repaired file, so the repair can no longer judge it by its own row.
-			if (id !== stream.inPlaceRecordId || tableName !== stream.inPlaceTable) stream.inPlaceShared = true;
 			if (!sweepDelivery && stream.sweepSettled) holdForSweepRepair(stream, copyFrameIndex);
 			return stream.blob;
 		}
@@ -13512,8 +13506,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				localBlob = repairTarget;
 				inPlaceRepairedBlobs.add(repairTarget);
 				repairingInPlace = true;
-				stream.inPlaceRecordId = id;
-				stream.inPlaceTable = tableName;
 			}
 		}
 		if (!localBlob) {
@@ -13539,11 +13531,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		if (!blockedBySweep) stream.blob = localBlob; // record the blob so we can reuse it if another request uses the same blob
 		if (sweepDelivery) stream.sweptStream = true;
 		if (sweepMinted) (sweepMintedBlobs ??= new WeakSet()).add(localBlob);
-		// The publish cancelled any reclamation queued for this file, so a row rewritten during the write gives it back.
-		if (repairingInPlace)
-			finished = finished.then(
-				() => stream.inPlaceShared || releaseIfUnreferenced(getDatabases()[databaseName]?.[tableName], id, localBlob)
-			);
 		if (finished && !stream.writableEnded && !stream.destroyed) {
 			// The close handler may have swept blobsInFlight before this already-queued record handler
 			// creates and attaches its stream. Without this post-attach ownership check, the orphaned
@@ -14912,33 +14899,43 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				if (wsClosed) return reject(new Error('Replication connection closed before the record request was sent'));
 				let tableId = request.table.tableId;
 				if (request.blobRepairOnly) {
-					// Repair shares the subscription stream's decoder namespace: use the peer's id, not ours.
+					// Repair shares the subscription stream's decoder namespace: use the peer's id, not ours. Until
+					// a frame of the table has arrived on this socket (a quiet table after a reconnect) there is
+					// none, so ask under this node's id: the responder answers only when that is its own id for
+					// the same table, and announces the structure first, so the answer decodes like a retrieval.
+					// Only while that id is free here: a slot already holding a structure (a refused generation
+					// of this table, or another table) would be overwritten by that announcement.
 					const peerTableId = Object.keys(tableDecoders).find(
 						(id) => tableDecoders[id]?.name === request.table.tableName && !peerGenerationRefused(tableDecoders[id])
 					);
-					if (peerTableId === undefined) {
-						reject(new Error(`No subscription decoder for blob repair of ${request.table.tableName}`));
-						return;
-					}
-					tableId = Number(peerTableId);
+					if (peerTableId !== undefined) tableId = Number(peerTableId);
+					else if (tableDecoders[tableId])
+						return reject(
+							new Error(
+								`No subscription decoder for ${request.table.tableName} from ${remoteNodeName}, and this node's id ${tableId} already names another structure on the socket`
+							)
+						);
 				}
 				const message = [GET_RECORD, requestId, tableId, request.id, request.table.tableName];
 				ws.send(encode(message));
 				lastMessageTime = performance.now();
-				// The caller stops waiting, but the entry stays for the receive idle bound, so a late answer still
-				// consumes its blob streams; past that the answer is not coming and the entry goes.
-				let timer = request.timeoutMs
+				// The caller stops waiting, and the entry turns drain-only: a late answer drops its blob chunks rather
+				// than write anything (an in-place write would hold the file's lock against the next donor).
+				const timer = request.timeoutMs
 					? setTimeout(() => {
+							const pending = awaitingResponse.get(requestId);
+							if (pending) {
+								pending.drainOnly = true;
+								drainOnlyRequests.push(requestId);
+								if (drainOnlyRequests.length > MAX_DRAIN_ONLY_REQUESTS)
+									awaitingResponse.delete(drainOnlyRequests.shift());
+							}
 							reject(
 								Object.assign(
 									new Error(`${remoteNodeName} did not answer record ${request.id} within ${request.timeoutMs} ms`),
 									{ timedOut: true }
 								)
 							);
-							timer = setTimeout(
-								() => awaitingResponse.delete(requestId),
-								blobTimeout > 0 ? blobTimeout : 900000
-							).unref();
 						}, request.timeoutMs).unref()
 					: undefined;
 				awaitingResponse.set(requestId, {

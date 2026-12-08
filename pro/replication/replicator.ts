@@ -619,10 +619,9 @@ export function isReusableConnection(connection?: NodeReplicationConnection): bo
  * Returns active subscription connections for the given database, for use by the blob repair sweep.
  * Uses subscription connections (not retrieval connections) so that tableSubscriptionToReplicator
  * is valid inside receiveBlobs — retrieval connections created without a subscription would
- * crash with a TypeError at replicationConnection.ts:receiveBlobs. A side effect is that a
- * blob-save failure during repair sets hasBlobGap on the subscription connection; this stalls
- * lastDurableSequenceId advancement until the next reconnect, which is the same recovery path
- * as any normal blob-save failure (#368).
+ * crash with a TypeError at replicationConnection.ts:receiveBlobs. A sweep's own failed save stays off
+ * the link (no hasBlobGap, no cursor hold); only a live delivery that joins a sweep's in-place write
+ * holds the cursor until that write settles, as any live blob save would (#368).
  */
 export function getRepairConnectionsForDB(dbName: string): NodeReplicationConnection[] {
 	const result: NodeReplicationConnection[] = [];

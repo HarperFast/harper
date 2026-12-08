@@ -7,7 +7,7 @@ import harperLogger from '../../utility/logging/harper_logger.js';
 import type { Logger } from '../../utility/logging/logger.ts';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createBackoff, type Backoff } from './backoff.ts';
-import { parentPort } from 'node:worker_threads';
+import { isMainThread, parentPort } from 'node:worker_threads';
 import { onMessageByType } from '../../server/threads/manageThreads.js';
 import { subscriptionOwnersOfDatabase } from './subscriptionManager.ts';
 import { getNodeNameForId } from '../../resources/nodeIdMapping.ts';
@@ -52,6 +52,7 @@ export async function repairBlobs(
 		now?: () => number;
 		shouldStop?: () => boolean;
 		connections?: (dbName: string) => any[];
+		onProgress?: (progress: RepairResult) => void;
 	} = {}
 ): Promise<RepairResult> {
 	const database = (databases as any)[dbName];
@@ -68,6 +69,26 @@ export async function repairBlobs(
 	// One unanswered fetch is enough: a peer that stays connected but silent would cost the timeout per record.
 	const unresponsivePeers = new WeakSet<object>();
 	let pacingSpent = false;
+	// Every unrepaired row goes through the same sampled warning and pacing, whatever stopped it.
+	const noteFailure = async (...detail: unknown[]) => {
+		failed++;
+		if (!pacingSpent || failed % REPAIR_UNPACED_WARN_EVERY === 0)
+			logger.warn?.(
+				...detail,
+				pacingSpent ? `(${failed} failed so far; sampling 1 in ${REPAIR_UNPACED_WARN_EVERY})` : ''
+			);
+		const delay = pacing.nextDelay();
+		if (delay === undefined) {
+			if (!pacingSpent) {
+				pacingSpent = true;
+				logger.warn?.(
+					'Blob repair pacing budget spent for',
+					dbName,
+					`after ${REPAIR_PACING_BUDGET_MS}ms of unrepairable records; continuing the sweep unpaced`
+				);
+			}
+		} else await pause(delay);
+	};
 
 	for await (const { tableName, table, recordId } of findIncompleteBlobRefs(database, dbName)) {
 		if (deps.shouldStop?.()) {
@@ -93,8 +114,7 @@ export async function repairBlobs(
 			repairOrigin =
 				stored && (stored.nodeId ? getNodeNameForId(table.auditStore, stored.nodeId, true) : server.hostname);
 		} catch (error) {
-			failed++;
-			logger.warn?.('Could not read record', recordId, 'in', tableName, 'for blob repair', error);
+			await noteFailure('Could not read record', recordId, 'in', tableName, 'for blob repair', error);
 			continue;
 		}
 		const declines: Record<string, number> = {};
@@ -112,8 +132,7 @@ export async function repairBlobs(
 		if (!repairTargets || repairOrigin == null) {
 			if (!stored || declines.healthy) continue;
 			if (repairTargets) declines['origin-unnamed'] = 1;
-			failed++;
-			logger.warn?.('Cannot repair blob in place for record', recordId, 'in', tableName, declines);
+			await noteFailure('Cannot repair blob in place for record', recordId, 'in', tableName, declines);
 			continue;
 		}
 		const [target] = repairTargets;
@@ -168,29 +187,9 @@ export async function repairBlobs(
 		if (peerRepaired) {
 			pacing.reset();
 			pacingSpent = false;
-		} else {
-			failed++;
-			if (logRecord)
-				logger.warn?.(
-					'Could not repair blob for record',
-					recordId,
-					'in',
-					tableName,
-					'— no peer had a complete copy',
-					pacingSpent ? `(${failed} failed so far; sampling 1 in ${REPAIR_UNPACED_WARN_EVERY})` : ''
-				);
-			const delay = pacing.nextDelay();
-			if (delay === undefined) {
-				if (!pacingSpent) {
-					pacingSpent = true;
-					logger.warn?.(
-						'Blob repair pacing budget spent for',
-						dbName,
-						`after ${REPAIR_PACING_BUDGET_MS}ms of unrepairable records; continuing the sweep unpaced`
-					);
-				}
-			} else await pause(delay);
-		}
+			deps.onProgress?.({ checked, repaired, failed, noConnection });
+		} else
+			await noteFailure('Could not repair blob for record', recordId, 'in', tableName, '— no peer had a complete copy');
 	}
 
 	logger.warn?.('Blob repair complete for', dbName, { checked, repaired, failed, noConnection });
@@ -210,7 +209,12 @@ const REPAIR_WORKER_SILENCE_MS = 5 * 60_000;
 
 const repairResolvers = new Map<
 	number,
-	{ resolve: (result: RepairResult) => void; reject: (error: Error) => void; lastHeard: number }
+	{
+		resolve: (result: RepairResult) => void;
+		reject: (error: Error) => void;
+		lastHeard: number;
+		progress?: RepairResult;
+	}
 >();
 let nextRepairRequestId = 1;
 const sweepsRunning = new Set<string>();
@@ -223,9 +227,11 @@ onMessageByType(REPAIR_RESULT, (message) => {
 	else pending.resolve(message.result);
 });
 
-export function noteRepairAlive(message: { requestId: number }) {
+export function noteRepairAlive(message: { requestId: number; progress?: RepairResult }) {
 	const pending = repairResolvers.get(message.requestId);
-	if (pending) pending.lastHeard = Date.now();
+	if (!pending) return;
+	pending.lastHeard = Date.now();
+	if (message.progress) pending.progress = message.progress;
 }
 onMessageByType(REPAIR_ALIVE, noteRepairAlive);
 
@@ -236,16 +242,23 @@ onMessageByType(REPAIR_CANCEL, (message) => {
 
 onMessageByType(REPAIR_REQUEST, async (message) => {
 	runningRepairs.add(message.requestId);
-	const alive = setInterval(() => {
+	let progress: RepairResult | undefined;
+	const reportAlive = () => {
 		try {
-			parentPort?.postMessage({ type: REPAIR_ALIVE, requestId: message.requestId });
+			parentPort?.postMessage({ type: REPAIR_ALIVE, requestId: message.requestId, progress });
 		} catch (error) {
 			logger.debug?.('Could not report blob repair progress for', message.database, error);
 		}
-	}, REPAIR_ALIVE_INTERVAL_MS).unref();
+	};
+	const alive = setInterval(reportAlive, REPAIR_ALIVE_INTERVAL_MS).unref();
 	try {
 		const result = await repairBlobs(message.database, {
 			shouldStop: () => cancelledRepairs.has(message.requestId),
+			// Each repair is reported as it lands, so a worker that dies later does not take it out of the totals.
+			onProgress: (latest) => {
+				progress = latest;
+				reportAlive();
+			},
 		});
 		parentPort?.postMessage({ type: REPAIR_RESULT, requestId: message.requestId, result });
 	} catch (error) {
@@ -276,6 +289,10 @@ export function repairOnWorker(
 	if (threadId === -1) return Promise.reject(new Error(`worker exited before blob repair of ${dbName}`));
 	const requestId = nextRepairRequestId++;
 	return new Promise((resolve, reject) => {
+		let cancelled = false;
+		// The pass's last reported totals ride on the rejection, so its repairs still count.
+		const interrupted = (reason: string, partial = repairResolvers.get(requestId)?.progress) =>
+			Object.assign(new Error(`worker ${threadId} ${reason} during blob repair of ${dbName}`), { partial });
 		const settle = (outcome: () => void) => {
 			repairResolvers.delete(requestId);
 			worker.off('exit', onExit);
@@ -285,22 +302,41 @@ export function repairOnWorker(
 		const watchdog = setInterval(
 			() => {
 				const pending = repairResolvers.get(requestId);
-				if (pending && Date.now() - pending.lastHeard > silenceMs) {
-					try {
-						worker.postMessage({ type: REPAIR_CANCEL, requestId });
-					} catch {
-						// a worker that cannot take the message cannot be running the pass either
-					}
-					settle(() => reject(new Error(`worker ${threadId} stopped answering during blob repair of ${dbName}`)));
+				if (!pending || Date.now() - pending.lastHeard <= silenceMs) return;
+				// The database stays reserved until the worker acknowledges the cancel or exits, so a later sweep
+				// cannot run beside a pass that is still writing.
+				clearInterval(watchdog);
+				cancelled = true;
+				try {
+					worker.postMessage({ type: REPAIR_CANCEL, requestId });
+				} catch {
+					// a worker that cannot take the message cannot be running the pass either
+					const error = interrupted('stopped answering');
+					settle(() => reject(error));
+					return;
 				}
+				logger.warn?.(
+					'Worker',
+					threadId,
+					'stopped answering during blob repair of',
+					dbName,
+					'; waiting for it to stop'
+				);
 			},
 			Math.min(REPAIR_ALIVE_INTERVAL_MS, silenceMs / 2)
 		).unref();
-		const onExit = () => settle(() => reject(new Error(`worker ${threadId} exited during blob repair of ${dbName}`)));
+		const onExit = () => {
+			const error = interrupted('exited');
+			settle(() => reject(error));
+		};
 		worker.once('exit', onExit);
 		repairResolvers.set(requestId, {
-			resolve: (result) => settle(() => resolve(result)),
-			reject: (error) => settle(() => reject(error)),
+			resolve: (result) =>
+				settle(() => (cancelled ? reject(interrupted('stopped answering', result)) : resolve(result))),
+			reject: (error) => {
+				const partial = repairResolvers.get(requestId)?.progress;
+				settle(() => reject(Object.assign(error, { partial })));
+			},
 			lastHeard: Date.now(),
 		});
 		try {
@@ -319,7 +355,7 @@ export async function repairBlobsWhereConnected(
 		runLocal?: (dbName: string) => Promise<RepairResult>;
 		runOnWorker?: (worker: any, dbName: string) => Promise<RepairResult>;
 	} = {}
-): Promise<RepairResult & { workersFailed?: number }> {
+): Promise<RepairResult & { workersFailed?: number; incomplete?: boolean }> {
 	const owners = deps.owners ?? subscriptionOwnersOfDatabase;
 	const ownerCount = owners(dbName).length;
 	if (!ownerCount) return (deps.runLocal ?? repairBlobs)(dbName);
@@ -329,6 +365,7 @@ export async function repairBlobsWhereConnected(
 	let failed = 0;
 	let noConnection = 0;
 	let workersFailed = 0;
+	let incomplete = false;
 	// Re-read before each pass: a worker restarted mid-sweep hands its subscriptions to a new one.
 	const swept = new Set<any>();
 	for (let worker; swept.size < ownerCount * 2 && (worker = owners(dbName).find((owner) => !swept.has(owner)));) {
@@ -343,12 +380,19 @@ export async function repairBlobsWhereConnected(
 			noConnection += result.noConnection;
 		} catch (error) {
 			workersFailed++;
+			// An interrupted pass's totals are only what it reported before it stopped.
+			incomplete = true;
+			const partial = (error as { partial?: RepairResult })?.partial;
+			if (partial) {
+				checked = Math.max(checked, partial.checked);
+				repaired += partial.repaired;
+			}
 			logger.error?.('Blob repair failed on worker', threadId, 'for', dbName, error);
 			// Do not follow a sweep that takes down every worker it runs on through each respawn.
 			if (workersFailed >= ownerCount) break;
 		}
 	}
-	const total = { checked, repaired, failed, noConnection, workersFailed };
+	const total = { checked, repaired, failed, noConnection, workersFailed, ...(incomplete && { incomplete }) };
 	logger.warn?.('Blob repair finished for', dbName, 'on', swept.size, 'worker(s)', total);
 	return total;
 }
@@ -364,14 +408,19 @@ export function startBlobRepair(
 		.finally(() => sweepsRunning.delete(dbName));
 }
 
-server.registerOperation?.({
-	name: 'repair_blob_data',
-	execute: async (request: any) => {
-		if (!request.database) throw new Error('Must provide "database" name for blob repair');
-		const dbName = request.database;
-		if (!(databases as any)[dbName]) throw new Error(`Unknown database '${dbName}'`);
-		startBlobRepair(dbName);
-		return { message: 'Blob repair started, check logs for progress' };
-	},
-	httpMethod: 'POST',
-});
+// Main thread only: single-sweep admission lives there, and a worker that receives the operation forwards it.
+export function registerRepairOperation(target: any = server, mainThread = isMainThread): void {
+	if (!mainThread) return;
+	target.registerOperation?.({
+		name: 'repair_blob_data',
+		execute: async (request: any) => {
+			if (!request.database) throw new Error('Must provide "database" name for blob repair');
+			const dbName = request.database;
+			if (!(databases as any)[dbName]) throw new Error(`Unknown database '${dbName}'`);
+			startBlobRepair(dbName);
+			return { message: 'Blob repair started, check logs for progress' };
+		},
+		httpMethod: 'POST',
+	});
+}
+registerRepairOperation();

@@ -2,9 +2,7 @@ import assert from 'node:assert';
 import { EventEmitter } from 'node:events';
 import { existsSync, unlinkSync } from 'node:fs';
 import { decode, encode } from 'msgpackr';
-import * as env from '#src/utility/environment/environmentManager';
 import { setHdbBasePath } from '#src/utility/environment/environmentManager';
-import { CONFIG_PARAMS } from '#src/utility/hdbTerms';
 import { repairBlobs } from '#src/pro/replication/blobRepair';
 import { table } from '#src/resources/databases';
 import {
@@ -15,12 +13,12 @@ import {
 	getFileId,
 	getFilePathForBlob,
 	isBlobComplete,
+	isBlobReceiveInFlight,
 	setDeletionDelay,
 } from '#src/resources/blob';
 import { buildLocalCapabilities } from '#src/pro/replication/protocolCapabilities';
 import {
 	databaseSubscriptions,
-	releaseIfUnreferenced,
 	replicateOverWS,
 	scheduleNotKeptCleanupForTest,
 } from '#src/pro/replication/replicationConnection';
@@ -67,7 +65,7 @@ async function until(predicate, what = 'condition') {
 
 describe('repair_blob_data sweep deliveries on a live replication link', function () {
 	this.timeout(30_000);
-	let Images, Thumbs, socket, session;
+	let Images, Pairs, socket, session;
 	let requestId = 500;
 
 	const linkBlobFailures = () =>
@@ -91,12 +89,13 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 			],
 			audit: true,
 		});
-		Thumbs = table({
+		Pairs = table({
 			database: DATABASE,
-			table: 'Thumbs',
+			table: 'Pairs',
 			attributes: [
 				{ name: 'id', isPrimaryKey: true },
-				{ name: 'image', type: 'Blob' },
+				{ name: 'front', type: 'Blob' },
+				{ name: 'back', type: 'Blob' },
 			],
 			audit: true,
 		});
@@ -344,7 +343,7 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 		assert.equal(await isBlobComplete(target), true);
 	});
 
-	it("holds a live delivery that joins a sweep's in-place write until it settles, without a gap", async () => {
+	it("holds a point fetch that joins a sweep's in-place write until it settles, without a gap", async () => {
 		const { answer, chunks } = await servedAnswer();
 		const target = await storedBlob();
 		unlinkSync(getFilePathForBlob(target));
@@ -404,25 +403,6 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 		assert.equal(await isBlobComplete(adopted), true);
 	});
 
-	it('times out a record request that gets no answer, and still consumes its late answer', async () => {
-		const { answer, chunks } = await servedAnswer();
-		const target = await storedBlob();
-		unlinkSync(getFilePathForBlob(target));
-		const pending = session.getRecord({
-			table: Images,
-			id: 'img',
-			blobRepairOnly: true,
-			repairTargets: [target],
-			repairVersion: answer.version,
-			repairOrigin: answer.originNode,
-			timeoutMs: 50,
-		});
-		await assert.rejects(pending, /did not answer record img within 50 ms/);
-		reply(answer, chunks);
-		await until(() => isBlobComplete(target), 'the late answer to repair the stored file');
-		assert.equal(socket.readyState, 1, 'a late answer to a timed-out request broke the connection');
-	});
-
 	it('does not write an answer into a file the stored row stopped referencing while it was in flight', async () => {
 		const { answer, chunks } = await servedAnswer();
 		const target = await storedBlob();
@@ -442,102 +422,6 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 			await sweep
 		).blobsSettled;
 		assert.equal(existsSync(oldPath), false, 'a stale answer brought back the file of a superseded row version');
-	});
-
-	it('gives back a file the stored row stopped referencing while the answer was being written', async () => {
-		const { answer, chunks } = await servedAnswer();
-		const target = await storedBlob();
-		const oldPath = getFilePathForBlob(target);
-		unlinkSync(oldPath);
-		const sweep = session.getRecord({
-			table: Images,
-			id: 'img',
-			blobRepairOnly: true,
-			repairTargets: [target],
-			repairVersion: answer.version,
-			repairOrigin: answer.originNode,
-		});
-		reply(answer, []);
-		const fetched = await sweep;
-		await Images.put({ id: 'img', image: createBlob(Buffer.alloc(BLOB_SIZE, 9)) });
-		for (const chunk of chunks) socket.emit('message', encode(chunk));
-		await fetched.blobsSettled;
-		const queued = getBlobHoldStateForTesting(Images.primaryStore.rootStore, getFileId(target)).pendingReclamation;
-		assert.ok(queued || !existsSync(oldPath), 'the repair kept a file no stored row references');
-	});
-
-	it('keeps a repaired file another record joined, even after the repaired row is rewritten', async () => {
-		const { answer, chunks } = await servedAnswer();
-		const target = await storedBlob();
-		const path = getFilePathForBlob(target);
-		unlinkSync(path);
-		const sweep = session.getRecord({
-			table: Images,
-			id: 'img',
-			blobRepairOnly: true,
-			repairTargets: [target],
-			repairVersion: answer.version,
-			repairOrigin: answer.originNode,
-		});
-		reply(answer, []);
-		const fetched = await sweep;
-		const other = session.getRecord({ table: Images, id: 'other', blobRepairOnly: true });
-		reply(answer, []);
-		await other;
-		await Images.put({ id: 'img', image: createBlob(Buffer.alloc(BLOB_SIZE, 9)) });
-		for (const chunk of chunks) socket.emit('message', encode(chunk));
-		await fetched.blobsSettled;
-		const queued = getBlobHoldStateForTesting(Images.primaryStore.rootStore, getFileId(target)).pendingReclamation;
-		assert.equal(queued, false, 'the repair gave back a file another record joined');
-	});
-
-	it('keeps a repaired file a same-key record of another table joined', async () => {
-		const { answer, chunks } = await servedAnswer();
-		const target = await storedBlob();
-		unlinkSync(getFilePathForBlob(target));
-		const sweep = session.getRecord({
-			table: Images,
-			id: 'img',
-			blobRepairOnly: true,
-			repairTargets: [target],
-			repairVersion: answer.version,
-			repairOrigin: answer.originNode,
-		});
-		reply(answer, []);
-		const fetched = await sweep;
-		const structure = socket.sent.find((frame) => frame[0] === TABLE_FIXED_STRUCTURE)[1];
-		socket.emit('message', encode([TABLE_FIXED_STRUCTURE, structure, Thumbs.tableId, Thumbs.tableName]));
-		await new Promise((resolve) => setImmediate(resolve));
-		const thumb = session.getRecord({ table: Thumbs, id: 'img', blobRepairOnly: true });
-		reply(answer, []);
-		await thumb;
-		await Images.put({ id: 'img', image: createBlob(Buffer.alloc(BLOB_SIZE, 9)) });
-		for (const chunk of chunks) socket.emit('message', encode(chunk));
-		await fetched.blobsSettled;
-		const queued = getBlobHoldStateForTesting(Images.primaryStore.rootStore, getFileId(target)).pendingReclamation;
-		assert.equal(queued, false, 'the repair gave back a file a record of another table joined');
-	});
-
-	it('keeps a repaired file when its table cannot be found', async () => {
-		const target = await storedBlob();
-		await releaseIfUnreferenced(undefined, 'img', target);
-		const queued = getBlobHoldStateForTesting(Images.primaryStore.rootStore, getFileId(target)).pendingReclamation;
-		assert.equal(queued, false, 'a repair with no table to check queued its file for deletion');
-	});
-
-	it('keeps a repaired file that a write references again while the row is being checked', async () => {
-		const target = await storedBlob();
-		const rowReadBeforeTheWrite = {
-			primaryStore: {
-				getEntry: async () => {
-					await Images.put({ id: 'img', image: target });
-					return { value: {} };
-				},
-			},
-		};
-		await releaseIfUnreferenced(rowReadBeforeTheWrite, 'img', target);
-		const queued = getBlobHoldStateForTesting(Images.primaryStore.rootStore, getFileId(target)).pendingReclamation;
-		assert.equal(queued, false, 'a file the row references again was queued for deletion');
 	});
 
 	it('asks an older peer and a silent peer only once per pass', async () => {
@@ -574,37 +458,94 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 		assert.equal(result.checked, 0);
 	});
 
-	it('ignores an answer that arrives after a timed-out request was dropped', async () => {
+	const repairOf = (target, answer) => ({
+		table: Images,
+		id: 'img',
+		blobRepairOnly: true,
+		repairTargets: [target],
+		repairVersion: answer.version,
+		repairOrigin: answer.originNode,
+	});
+
+	it('leaves a file the stored row stopped referencing during the write to orphan GC', async () => {
+		const { answer, chunks } = await servedAnswer();
+		const target = await storedBlob();
+		const oldPath = getFilePathForBlob(target);
+		unlinkSync(oldPath);
+		const sweep = session.getRecord(repairOf(target, answer));
+		reply(answer, []);
+		const fetched = await sweep;
+		await Images.put({ id: 'img', image: createBlob(Buffer.alloc(BLOB_SIZE, 9)) });
+		for (const chunk of chunks) socket.emit('message', encode(chunk));
+		await fetched.blobsSettled;
+		const queued = getBlobHoldStateForTesting(Images.primaryStore.rootStore, getFileId(target)).pendingReclamation;
+		assert.equal(queued, false, 'the repair queued a file it cannot prove no other row references');
+		assert.ok(existsSync(oldPath));
+	});
+
+	it("drops a timed-out request's late answer instead of writing or buffering it", async () => {
+		const { answer, chunks, fileId } = await servedAnswer();
+		const target = await storedBlob();
+		unlinkSync(getFilePathForBlob(target));
+		await assert.rejects(session.getRecord({ ...repairOf(target, answer), timeoutMs: 20 }), /did not answer/);
+		reply(answer, chunks);
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		assert.equal(await isBlobComplete(target), false, 'a timed-out request still wrote the stored file');
+		assert.equal(
+			isBlobReceiveInFlight(fileId, Images.primaryStore.rootStore),
+			false,
+			'the late answer left its chunks buffering with no reader'
+		);
+		assert.equal(socket.readyState, 1);
+	});
+
+	it("lets a healthy donor repair the file after another donor's request timed out", async () => {
 		const { answer, chunks } = await servedAnswer();
 		const target = await storedBlob();
 		unlinkSync(getFilePathForBlob(target));
-		const previous = env.get(CONFIG_PARAMS.REPLICATION_BLOBTIMEOUT);
-		env.setProperty(CONFIG_PARAMS.REPLICATION_BLOBTIMEOUT, 100);
+		await assert.rejects(session.getRecord({ ...repairOf(target, answer), timeoutMs: 20 }), /did not answer/);
+		reply(answer, []); // the slow donor's record arrives; its chunks never do
+		await new Promise((resolve) => setImmediate(resolve));
+		const healthy = new Socket();
+		const donor = replicateOverWS(healthy, {}, { name: PEER, replicates: true });
 		try {
-			socket.close();
-			socket = new Socket();
-			session = replicateOverWS(socket, {}, { name: PEER, replicates: true });
-			socket.emit('message', encode([NODE_NAME, PEER, DATABASE, [], buildLocalCapabilities(90_000, false, true)]));
-			await until(() => socket.sent.some((frame) => frame[0] === NODE_NAME), 'the handshake');
-			const structure = (await servedAnswer()) && socket.sent.find((frame) => frame[0] === TABLE_FIXED_STRUCTURE)[1];
-			assert.ok(structure);
-			const pending = session.getRecord({
-				table: Images,
-				id: 'img',
-				blobRepairOnly: true,
-				repairTargets: [target],
-				repairVersion: answer.version,
-				repairOrigin: answer.originNode,
-				timeoutMs: 20,
-			});
-			await assert.rejects(pending, /did not answer/);
-			await new Promise((resolve) => setTimeout(resolve, 300));
-			reply(answer, chunks);
-			await new Promise((resolve) => setTimeout(resolve, 200));
-			assert.equal(await isBlobComplete(target), false, 'an answer past the grace period still wrote the file');
-			assert.equal(socket.readyState, 1);
+			healthy.emit('message', encode([NODE_NAME, PEER, DATABASE, [], buildLocalCapabilities(90_000, false, true)]));
+			await until(() => healthy.sent.some((frame) => frame[0] === NODE_NAME), 'the second handshake');
+			const structure = socket.sent.find((frame) => frame[0] === TABLE_FIXED_STRUCTURE)[1];
+			healthy.emit('message', encode([TABLE_FIXED_STRUCTURE, structure, Images.tableId + 1000, Images.tableName]));
+			await new Promise((resolve) => setImmediate(resolve));
+			const fetched = donor.getRecord(repairOf(target, answer));
+			const request = healthy.sent.filter((frame) => frame[0] === GET_RECORD).at(-1);
+			healthy.emit('message', encode([GET_RECORD_RESPONSE, request[1], answer]));
+			for (const chunk of chunks) healthy.emit('message', encode(chunk));
+			await (
+				await fetched
+			).blobsSettled;
+			assert.equal(await isBlobComplete(target), true, "the timed-out donor's answer held the file");
 		} finally {
-			env.setProperty(CONFIG_PARAMS.REPLICATION_BLOBTIMEOUT, previous);
+			healthy.close();
+		}
+	});
+
+	it('paces and samples a row it cannot repair in place like any other unrepaired row', async () => {
+		await Pairs.put({
+			id: 'pair',
+			front: createBlob(Buffer.alloc(BLOB_SIZE, 1)),
+			back: createBlob(Buffer.alloc(BLOB_SIZE, 2)),
+		});
+		try {
+			const stored = (await Pairs.primaryStore.getEntry('pair')).value;
+			unlinkSync(getFilePathForBlob(stored.front));
+			unlinkSync(getFilePathForBlob(stored.back));
+			const pauses = [];
+			const result = await repairBlobs(DATABASE, {
+				connections: () => [{ getRecord: async () => undefined }],
+				sleep: async (ms) => pauses.push(ms),
+			});
+			assert.ok(result.failed >= 1);
+			assert.equal(pauses.length, result.failed, 'a declined row skipped the pacing other failures get');
+		} finally {
+			await Pairs.delete('pair');
 		}
 	});
 });
