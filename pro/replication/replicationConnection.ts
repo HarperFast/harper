@@ -3461,7 +3461,7 @@ export function cursorBelowWithheld(
 	withheldKeys: Set<number> | undefined,
 	sentSequenceId: number | undefined
 ): number {
-	if (!withheldKeys) return currentSequenceId;
+	if (!withheldKeys?.size) return currentSequenceId;
 	const sent = sentSequenceId || 0;
 	let lowest = 0;
 	for (const key of withheldKeys) {
