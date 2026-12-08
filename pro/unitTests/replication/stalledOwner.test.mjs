@@ -5,6 +5,9 @@
  * reports cannot move the entry its replacement now owns.
  */
 import assert from 'node:assert';
+import { createRequire } from 'node:module';
+import sinon from 'sinon';
+import { subscribeToNode } from '#src/pro/replication/replicator';
 import {
 	isWorkerSilent,
 	replicationWorkers,
@@ -31,6 +34,7 @@ import {
 	deriveConnectionTruth,
 	LAST_ERROR_CODE_POSITION,
 	LAST_LIVENESS_TIME_POSITION,
+	NodeReplicationConnection,
 	stampWorkerExitDown,
 	WORKER_EXIT_ERROR_CODE,
 	WORKER_STALLED_ERROR_CODE,
@@ -313,5 +317,52 @@ describe('a replacement whose retired owner writes the shared buffer before drai
 		status[CONNECTION_STATE_POSITION] = CONNECTION_STATE_CONNECTED;
 		status[LAST_LIVENESS_TIME_POSITION] = NOW - 1_000;
 		assert.strictEqual(reconcileEntryWithTruth(entry, deriveConnectionTruth(status, NOW), NOW), 'up');
+	});
+});
+
+describe('a placed connection’s reports against the retired-owner fence', () => {
+	// The dist module object, whose disconnectedFromNode the connection reads at call time.
+	const subscriptionManager = createRequire(import.meta.url)('#src/pro/replication/subscriptionManager');
+	let created;
+	let reports;
+	let original;
+	let caseId = 0;
+
+	beforeEach(() => {
+		created = [];
+		reports = [];
+		// Stubbing connect seeds the replicator's connection cache the way production does, without a socket.
+		sinon.stub(NodeReplicationConnection.prototype, 'connect').callsFake(function () {
+			created.push(this);
+			return Promise.resolve();
+		});
+		original = subscriptionManager.disconnectedFromNode;
+		subscriptionManager.disconnectedFromNode = (report) => reports.push(report);
+	});
+	afterEach(() => {
+		sinon.restore();
+		subscriptionManager.disconnectedFromNode = original;
+	});
+
+	function place(assignment) {
+		const id = ++caseId;
+		subscribeToNode({
+			url: `wss://fence-a-${id}:9933`,
+			nodes: [{ url: `wss://fence-b-${id}:9933`, name: `fence-b-${id}` }],
+			database: 'data',
+			assignment,
+		});
+		return created.at(-1);
+	}
+
+	it('is fenced once the entry is reassigned, and accepted while it is the live owner', () => {
+		const connection = place(6);
+		assert.strictEqual(connection.assignment, 6);
+		connection.isConnected = true;
+		connection.reportDisconnected(false);
+		assert.strictEqual(reports.length, 1);
+		assert.strictEqual(reports[0].assignment, 6);
+		assert.strictEqual(subscriptionManager.isRetiredSessionReport({ assignment: 7 }, reports[0]), true);
+		assert.strictEqual(subscriptionManager.isRetiredSessionReport({ assignment: 6 }, reports[0]), false);
 	});
 });
