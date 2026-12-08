@@ -49,8 +49,26 @@ export const SEARCH_AUTHORIZATION = Symbol.for('harper.searchAuthorization');
 export const SEARCH_OPENING = Symbol.for('harper.searchOpening');
 export const WRITE_CONDITION = Symbol('writeCondition');
 
-export function searchOpening(result: any): Promise<unknown> | undefined {
-	return result?.[SEARCH_OPENING] ?? (result?.headers ? result.data?.[SEARCH_OPENING] : undefined);
+// a result that can not take a property keeps its opening here; created on first use, so other reads skip it
+let sealedOpenings: WeakMap<object, any> | undefined;
+export function searchOpening(result: any): (Promise<unknown> & { release?: () => unknown }) | undefined {
+	return (
+		result?.[SEARCH_OPENING] ??
+		(result?.headers ? result.data?.[SEARCH_OPENING] : undefined) ??
+		sealedOpenings?.get(result?.headers ? result.data : result)
+	);
+}
+
+/** `consumed`: the consumer may have read an operand to its end, and such an operand can refuse a new cursor. */
+export function releaseSearchOpening(opening: any, consumed?: boolean): void {
+	try {
+		opening.release?.(consumed)?.then?.(null, logReleaseFailure);
+	} catch (error) {
+		logReleaseFailure(error);
+	}
+}
+function logReleaseFailure(error: unknown) {
+	logger.error?.('Releasing a search whose opening failed:', error);
 }
 
 const EXTENSION_TYPES = {
@@ -898,9 +916,11 @@ function transactional(
 					}
 					if (id.length === 0) id = null;
 					else {
-						if (id.length === 1) id = id[0];
+						const idPartCount = id.length;
+						// `['a']` and `'a'` are one stored key; `[5]` and `5` are two, so only a string unwraps
+						if (idPartCount === 1 && typeof id[0] === 'string') id = id[0];
 						if (query.slice) {
-							query = query.slice(id.length, query.length);
+							query = query.slice(idPartCount, query.length);
 							if (query.length === 0) {
 								query = new RequestTarget();
 								query.id = id;
@@ -1127,8 +1147,8 @@ function authorizeSearchResult(result: any, user: any) {
 							const opening = searchOpening(state.results);
 							const derived = result.headers ? result.data : result;
 							if (opening && derived && typeof derived === 'object') {
-								if (!Object.isExtensible(derived)) return opening.then(() => result);
-								derived[SEARCH_OPENING] ??= opening;
+								if (Object.isExtensible(derived)) derived[SEARCH_OPENING] ??= opening;
+								else if (!derived[SEARCH_OPENING]) (sealedOpenings ??= new WeakMap()).set(derived, opening);
 							}
 						}
 					}

@@ -1,0 +1,185 @@
+name: Pro Stress Tests
+
+# Long-running replication stress regressions. These are gated on the
+# HARPER_RUN_STRESS_TESTS env var so they never run in the normal
+# integration matrix (they'd blow the 15-minute shard timeout). Triggered
+# manually from the Actions tab, or on a schedule: a full-duration soak weekly
+# (Sundays) plus a short-soak regression pass nightly (Mon–Sat) for early
+# warning. The nightly run shortens only the 4-hour soak (see the
+# HARPER_STRESS_SOAK_MINUTES expression below); the other, already-brief knobs
+# are unchanged.
+
+on:
+  workflow_dispatch:
+    inputs:
+      node-version:
+        description: 'Node.js version'
+        required: true
+        type: choice
+        default: '26'
+        options:
+          - '22'
+          - '24'
+          - '26'
+      soak-minutes:
+        description: 'Soak duration in minutes (Priority 1)'
+        required: false
+        default: '240'
+      orphan-minutes:
+        description: 'Orphan-race duration in minutes (Priority 3)'
+        required: false
+        default: '60'
+      adversity-minutes:
+        description: 'Rapid-reconnect duration in minutes (Priority 4)'
+        required: false
+        default: '30'
+      backlog-offline-minutes:
+        description: 'Backlog-recovery offline window in minutes'
+        required: false
+        default: '30'
+      slow-minutes:
+        description: 'Slow-consumer churn duration in minutes'
+        required: false
+        default: '30'
+  schedule:
+    # Full-duration soak — 06:11 UTC on Sundays (off-peak, off the canonical :00 mark)
+    - cron: '11 6 * * 0'
+    # Short-soak nightly regression pass — 06:11 UTC Mon–Sat (soak trimmed below)
+    - cron: '11 6 * * 1-6'
+
+jobs:
+  build:
+    name: Pro Build Harper Pro (Node.js v${{ inputs.node-version || '26' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup Node.js ${{ inputs.node-version || '26' }}
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node-version || '26' }}
+          package-manager-cache: false
+      - name: Install dependencies
+        run: .github/scripts/retry.sh "npm install" -- npm install
+      - name: Build
+        run: npm run pro:build
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: harper-stress-build-${{ inputs.node-version || '26' }}
+          path: |
+            dist/
+            pro/static/
+            node_modules/
+            package.json
+          retention-days: 1
+
+  stress:
+    name: Pro Stress ${{ matrix.test.name }} (Node.js v${{ inputs.node-version || '26' }})
+    needs: build
+    runs-on: ubuntu-latest
+    # Each test gets its own slot; the soak's worst case (240 min) drives
+    # the overall budget. Other tests will finish well before this.
+    timeout-minutes: 260
+    strategy:
+      fail-fast: false
+      matrix:
+        test:
+          - name: 'worker-exit-cascade'
+            file: 'pro/integrationTests/stress/workerExitCascade.test.mjs'
+            env_vars: ''
+          - name: 'soak-rolling-restarts'
+            file: 'pro/integrationTests/stress/soakWithRollingRestarts.test.mjs'
+            env_vars: 'HARPER_STRESS_SOAK_MINUTES'
+          - name: 'blob-orphan-race'
+            file: 'pro/integrationTests/stress/blobOrphanRace.test.mjs'
+            env_vars: 'HARPER_STRESS_ORPHAN_MINUTES'
+          - name: 'rapid-reconnect-adversity'
+            file: 'pro/integrationTests/stress/rapidReconnectAdversity.test.mjs'
+            env_vars: 'HARPER_STRESS_ADVERSITY_MINUTES'
+          - name: 'wedged-peer-subscribe-storm'
+            file: 'pro/integrationTests/stress/wedgedPeerSubscribeStorm.test.mjs'
+            env_vars: ''
+          - name: 'replay-catchup-seam'
+            file: 'pro/integrationTests/stress/replayCatchupSeam.test.mjs'
+            env_vars: ''
+          - name: 'backlog-recovery'
+            file: 'pro/integrationTests/stress/backlogRecovery.test.mjs'
+            env_vars: 'HARPER_STRESS_BACKLOG_OFFLINE_MINUTES'
+          - name: 'slow-consumer-backpressure'
+            file: 'pro/integrationTests/stress/slowConsumerBackpressure.test.mjs'
+            env_vars: 'HARPER_STRESS_SLOW_MINUTES'
+          # Receive-side regression suites. They live in integrationTests/cluster/
+          # and are gated behind HARPER_RUN_STRESS_TESTS (which this workflow sets),
+          # so they're skipped in the regular PR matrix but exercised here. The files
+          # land via PR #243 (the blob-receive stall fix); these entries become live
+          # once that merges.
+          - name: 'blob-save-rejection-containment'
+            file: 'pro/integrationTests/cluster/blobSaveRejectionContainment.test.mjs'
+            env_vars: ''
+          - name: 'receive-backlog-memory'
+            file: 'pro/integrationTests/cluster/receiveBacklogMemory.test.mjs'
+            env_vars: ''
+          - name: 'blob-resync-on-failure'
+            file: 'pro/integrationTests/cluster/replicationBlobResyncOnFailure.test.mjs'
+            env_vars: ''
+          - name: 'blob-gap-deadlock'
+            file: 'pro/integrationTests/cluster/blobGapDeadlock.test.mjs'
+            env_vars: ''
+          - name: 'blob-copy-interruption-integrity'
+            file: 'pro/integrationTests/cluster/blobCopyInterruptionIntegrity.test.mjs'
+            env_vars: ''
+          - name: 'decode-drop-recovery'
+            file: 'pro/integrationTests/cluster/decodeDropRecovery.test.mjs'
+            env_vars: ''
+          - name: 'send-log-break-recovery'
+            file: 'pro/integrationTests/cluster/sendLogBreakRecovery.test.mjs'
+            env_vars: ''
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup Node.js ${{ inputs.node-version || '26' }}
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node-version || '26' }}
+          package-manager-cache: false
+      - name: Download build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: harper-stress-build-${{ inputs.node-version || '26' }}
+      # The artifact-restored node_modules/ already has everything resolved; this only needs to
+      # recreate node_modules/.bin symlinks, so --offline keeps it off the registry entirely.
+      - name: Relink bin scripts
+        run: npm rebuild --ignore-scripts --offline
+      # re2 downloads its native binary from a post-install script (unlike lmdb/msgpackr/rocksdb,
+      # which bundle prebuilds), so --ignore-scripts above leaves it absent. Materialize it here.
+      # This does touch the network (GitHub releases, not the npm registry), so retry on blips.
+      - name: Build re2 native binary
+        run: .github/scripts/retry.sh "npm rebuild re2" -- npm rebuild re2
+      - name: Run ${{ matrix.test.name }}
+        env:
+          HARPER_RUN_STRESS_TESTS: '1'
+          HARPER_INTEGRATION_TEST_LOG_DIR: /tmp/harper-integration-test-logs
+          HARPER_INTEGRATION_TEST_INSTALL_PARENT_DIR: /home/runner
+          # Per-test duration knobs, sourced from workflow inputs (or scheduled defaults).
+          # The nightly Mon–Sat cron runs a 60-minute soak for early regression warning;
+          # the weekly Sunday cron (and manual dispatch) keep the full 240-minute soak.
+          HARPER_STRESS_SOAK_MINUTES: ${{ inputs.soak-minutes || (github.event.schedule == '11 6 * * 1-6' && '60' || '240') }}
+          HARPER_STRESS_ORPHAN_MINUTES: ${{ inputs.orphan-minutes || '60' }}
+          HARPER_STRESS_ADVERSITY_MINUTES: ${{ inputs.adversity-minutes || '30' }}
+          HARPER_STRESS_BACKLOG_OFFLINE_MINUTES: ${{ inputs.backlog-offline-minutes || '30' }}
+          HARPER_STRESS_SLOW_MINUTES: ${{ inputs.slow-minutes || '30' }}
+        run: |
+          # No coverage: run.mjs defaults it off, and passing --experimental-test-coverage
+          # (even =false) ENABLES collection — its presence turns it on — whose large-blob
+          # serialization can be reported as a spurious file-level failure on long runs.
+          node pro/integrationTests/run.mjs ${{ matrix.test.file }}
+      - name: Upload Harper server logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stress-logs-${{ matrix.test.name }}-node-${{ inputs.node-version || '26' }}
+          path: /tmp/harper-integration-test-logs/
+          retention-days: 7
+          if-no-files-found: ignore

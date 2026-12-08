@@ -1,6 +1,6 @@
 # resources/ — map
 
-Where things are in `resources/`. The rules live in [DESIGN.md](DESIGN.md): read the note before you change code it names. To list the symbols in a file, run `npm run outline -- <file>` or use the LSP tool's document/workspace symbol lookup. `grep -n '#section:' resources/Table.ts` lists the sections of the `makeTable()` factory.
+Where things are in `resources/`. The rules live in [DESIGN.md](DESIGN.md): read the note before you change code it names. To list the symbols in a file, run `npm run outline -- <file>` or the LSP tool's symbol lookup. `grep -n '#section:' resources/Table.ts` lists the sections of the `makeTable()` factory.
 
 ## Files
 

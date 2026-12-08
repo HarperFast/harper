@@ -1,18 +1,12 @@
 'use strict';
 
-/**
- * SQLSearch.js
- * This class is used to receive the alasql generated AST from a SQL SELECT,
- * process and return results by passing the raw values into the alasql SQL parser
- */
-
 import difference from 'lodash/difference.js';
 import pullAt from 'lodash/pullAt.js';
 import uniqBy from 'lodash/uniqBy.js';
-import alasql from 'alasql';
-alasql.options.cache = false;
-import alasqlFunctionImporter from '../sqlTranslator/alasqlFunctionImporter.ts';
+import * as memoryEngine from '../sqlTranslator/memoryEngine/index.ts';
+import * as sqlAst from '../sqlTranslator/parser/ast.ts';
 import { generatedName } from '../sqlTranslator/legacySqlText.ts';
+import { astNodes } from '../sqlTranslator/sql_statement_bucket.ts';
 import clone from 'clone';
 import RecursiveIterator from 'recursive-iterator';
 import log from '../utility/logging/harper_logger.ts';
@@ -28,20 +22,28 @@ import {
 } from '../utility/errors/hdbError.ts';
 import { getDatabases } from '../resources/databases.ts';
 import { relatedRecordData } from '../resources/Table.ts';
+import { EventLoopBudget } from '../utility/eventLoopBudget.ts';
 
 const WHERE_CLAUSE_IS_NULL = 'IS NULL';
 const SEARCH_ERROR_MSG = 'There was a problem performing this search. Please check the logs and try again.';
+const JAVASCRIPT_EXPRESSIONS_UNSUPPORTED = 'JavaScript expressions are not supported in SQL';
 
 function isRefusal(error: unknown): boolean {
 	return (
 		error instanceof AccessViolation ||
+		error instanceof ClientError ||
 		error instanceof DatabaseShardingHeldError ||
 		(error instanceof DatabaseClosingError && error.code === 'DATABASE_SHARDING_BLOCKED')
 	);
 }
 
-//here we call to define and import custom functions to alasql
-alasqlFunctionImporter(alasql);
+function assertNoJavaScript(root: unknown): void {
+	for (const node of astNodes(root)) {
+		if (node instanceof sqlAst.JavaScript) {
+			throw new ClientError(JAVASCRIPT_EXPRESSIONS_UNSUPPORTED);
+		}
+	}
+}
 
 interface SearchObject {
 	schema: string;
@@ -53,7 +55,7 @@ interface SearchObject {
 	hash_values?: any[];
 }
 
-interface AlaSQLAST {
+interface SelectAST {
 	where?: any;
 	columns?: any[];
 	from?: any[];
@@ -65,21 +67,8 @@ interface AlaSQLAST {
 	toString(): string;
 }
 
-interface AlaSQLYY {
-	LogicValue: new (props: { value: any }) => any;
-	StringValue: new (props: { value: any }) => any;
-	NumValue: new (props: { value: any }) => any;
-	Op: new (props: any) => any;
-	UniOp: new (props: any) => any;
-	Columnid: new (props: any) => any;
-	Param: new (props: any) => any;
-	FuncValue: new (props?: any) => any;
-	Select: new (props: any) => any;
-	Column: new (props?: any) => any;
-}
-
 class SQLSearch {
-	statement: AlaSQLAST;
+	statement: SelectAST;
 	columns: Record<string, any[]>;
 	all_table_attributes: any[];
 	fetch_attributes: any[];
@@ -91,6 +80,7 @@ class SQLSearch {
 	has_ordinal: boolean;
 	has_outer_join: boolean;
 	hdb_user: any;
+	budget = new EventLoopBudget();
 	/**
 	 * Constructor for FileSearch class
 	 *
@@ -102,6 +92,8 @@ class SQLSearch {
 			log.error('AST statement for SQL select process cannot be empty');
 			throw 'statement cannot be null';
 		}
+
+		assertNoJavaScript(statement);
 
 		this.statement = statement;
 		this.hdb_user = hdbUser;
@@ -141,7 +133,7 @@ class SQLSearch {
 				return emptySqlResults;
 			}
 		} catch (err) {
-			if (isRefusal(err) || err instanceof ClientError) throw err;
+			if (isRefusal(err)) throw err;
 			log.error('Error thrown from checkEmptySQL in SQLSearch class method search.');
 			log.error(err);
 			throw new Error(SEARCH_ERROR_MSG);
@@ -171,7 +163,7 @@ class SQLSearch {
 			// Consolidate initial data required for first pass of sql join - narrows list of hash ids for second pass to collect all data resulting from sql request
 			joinResults = await this._processJoins();
 		} catch (err) {
-			if (isRefusal(err) || err instanceof ClientError) throw err;
+			if (isRefusal(err)) throw err;
 			log.error('Error thrown from processJoins in SQLSearch class method search.');
 			log.error(err);
 			throw new Error(SEARCH_ERROR_MSG);
@@ -191,7 +183,7 @@ class SQLSearch {
 			searchResults = await this._finalSQL();
 			return searchResults;
 		} catch (err) {
-			if (isRefusal(err) || err instanceof ClientError) throw err;
+			if (isRefusal(err)) throw err;
 			log.error('Error thrown from finalSQL in SQLSearch class method search.');
 			log.error(err);
 			throw new Error(SEARCH_ERROR_MSG);
@@ -230,7 +222,7 @@ class SQLSearch {
 			this.data[schemaTable] = {};
 			const tableClass = getDatabases()[table.databaseid][table.tableid];
 			this.data[schemaTable].__hashName = tableClass.primaryKey;
-			// AlaSQL evaluates what it reads, so a non-super caller's related records reach it as data
+			// The in-memory engine evaluates what it reads, so a non-super caller's related records reach it as data
 			if (tableClass.hasRelationships && this.hdb_user && !this.hdb_user.role?.permission?.super_user)
 				this.data[schemaTable].__relationshipColumns = new Set(
 					Object.keys(tableClass.propertyResolvers).filter(
@@ -269,18 +261,16 @@ class SQLSearch {
 			if (!commonUtils.isEmpty(node) && node.right) {
 				if (commonUtils.isNotEmptyAndHasValue(node.right.value)) {
 					const whereVal = commonUtils.autoCast(node.right.value);
-					const yy = (alasql as any).yy as AlaSQLYY;
 					if ([true, false].indexOf(whereVal) >= 0) {
-						node.right = new yy.LogicValue({ value: whereVal });
+						node.right = new sqlAst.LogicValue({ value: whereVal });
 					}
 				} else if (Array.isArray(node.right)) {
-					const yy = (alasql as any).yy as AlaSQLYY;
 					node.right.forEach((col, i) => {
 						const whereVal = commonUtils.autoCast(col.value);
 						if ([true, false].indexOf(whereVal) >= 0) {
-							node.right[i] = new yy.LogicValue({ value: whereVal });
-						} else if (col instanceof yy.StringValue && commonUtils.autoCasterIsNumberCheck(whereVal.toString())) {
-							node.right[i] = new yy.NumValue({ value: whereVal });
+							node.right[i] = new sqlAst.LogicValue({ value: whereVal });
+						} else if (col instanceof sqlAst.StringValue && commonUtils.autoCasterIsNumberCheck(whereVal.toString())) {
+							node.right[i] = new sqlAst.NumValue({ value: whereVal });
 						}
 					});
 				}
@@ -306,16 +296,15 @@ class SQLSearch {
 		}
 
 		// only a top-level AND conjunct holds for every result row; a predicate under NOT or inside any other expression must see every row
-		const yy = (alasql as any).yy as AlaSQLYY;
 		const conjuncts = [this.statement.where.expression];
 		while (conjuncts.length > 0) {
 			const node = conjuncts.pop();
-			if (node instanceof yy.Op && node.op === 'AND') {
+			if (node instanceof sqlAst.Op && node.op === 'AND') {
 				conjuncts.push(node.right, node.left);
 				continue;
 			}
 			// AlaSQL parses parentheses as a UniOp with no op
-			if (node instanceof yy.UniOp && node.op === undefined) {
+			if (node instanceof sqlAst.UniOp && node.op === undefined) {
 				conjuncts.push(node.right);
 				continue;
 			}
@@ -537,10 +526,10 @@ class SQLSearch {
 			//this scenario is reached by doing a select with only calculations
 			try {
 				let sql = this._buildSQL(false);
-				results = await alasql.promise(sql);
+				results = memoryEngine.query(sql);
 			} catch (e) {
 				if (e instanceof ClientError) throw e;
-				log.error('Error thrown from AlaSQL in SQLSearch class method checkEmptySQL.');
+				log.error('Error thrown from the in-memory SQL engine in SQLSearch class method checkEmptySQL.');
 				log.error(e);
 				throw new Error('There was a problem with the SQL statement');
 			}
@@ -628,15 +617,14 @@ class SQLSearch {
 		let whereString = null;
 		try {
 			whereString = this.statement.where ? this.statement.where.toString() : '';
-		} catch {
+		} catch (err) {
+			if (err instanceof ClientError) throw err;
 			throw new Error('Could not generate proper where clause');
 		}
 		if (this.columns.where) {
 			this._addFetchColumns(this.columns.where);
 		}
 
-		//We need to check if statement only includes basic columns and a from value in the statement
-		// - if so, cannot treat as a simple select query and need to run through alasql
 		const simpleSelectQuery = this._isSimpleSelect();
 		if (simpleSelectQuery) {
 			this._addFetchColumns(this.columns.columns);
@@ -728,6 +716,8 @@ class SQLSearch {
 						const attributeValues = await harperBridge.getDataByHash(searchObject);
 
 						for (const hashVal of searchObject.hash_values) {
+							const pause = this.budget.pause();
+							if (pause) await pause;
 							if (attributeValues.get(hashVal) && !this.data[schemaTable].__mergedData[hashVal]) {
 								this.data[schemaTable].__mergedData[hashVal] = [...fetchAttrRowTemplates[schemaTable]];
 								this._setMergedHashAttribute(schemaTable, hashVal);
@@ -785,6 +775,8 @@ class SQLSearch {
 
 						if (isHash) {
 							for (const [hashVal] of matchingData) {
+								const pause = this.budget.pause();
+								if (pause) await pause;
 								if (!this.data[schemaTable].__mergedData[hashVal]) {
 									this.data[schemaTable].__mergedData[hashVal] = [...fetchAttrRowTemplates[schemaTable]];
 									this._setMergedHashAttribute(schemaTable, hashVal);
@@ -792,6 +784,8 @@ class SQLSearch {
 							}
 						} else {
 							for (const [hashVal, record] of matchingData) {
+								const pause = this.budget.pause();
+								if (pause) await pause;
 								if (!this.data[schemaTable].__mergedData[hashVal]) {
 									this.data[schemaTable].__mergedData[hashVal] = [...fetchAttrRowTemplates[schemaTable]];
 									this._updateMergedAttribute(schemaTable, hashVal, attribute.attribute, record[attribute.attribute]);
@@ -818,6 +812,8 @@ class SQLSearch {
 
 					if (isHash) {
 						for (const [hashVal] of matchingData) {
+							const pause = this.budget.pause();
+							if (pause) await pause;
 							if (!this.data[schemaTable].__mergedData[hashVal]) {
 								this.data[schemaTable].__mergedData[hashVal] = [...fetchAttrRowTemplates[schemaTable]];
 								this._setMergedHashAttribute(schemaTable, hashVal);
@@ -825,6 +821,8 @@ class SQLSearch {
 						}
 					} else {
 						for (const [hashVal, record] of matchingData) {
+							const pause = this.budget.pause();
+							if (pause) await pause;
 							if (!this.data[schemaTable].__mergedData[hashVal]) {
 								this.data[schemaTable].__mergedData[hashVal] = [...fetchAttrRowTemplates[schemaTable]];
 								this._updateMergedAttribute(schemaTable, hashVal, attribute.attribute, record[attribute.attribute]);
@@ -865,8 +863,7 @@ class SQLSearch {
 		}
 
 		this.statement.columns.forEach((col) => {
-			const yy = (alasql as any).yy as AlaSQLYY;
-			if (!(col instanceof yy.Column)) {
+			if (!(col instanceof sqlAst.Column)) {
 				isSimpleSelect = false;
 			}
 		});
@@ -923,8 +920,7 @@ class SQLSearch {
 			orderBy.is_aggregator = !!selectColumn.aggregatorid;
 
 			if (!selectColumn.as) {
-				const yy = (alasql as any).yy as AlaSQLYY;
-				orderBy.initial_select_column = Object.assign(new yy.Column(), orderBy.expression);
+				orderBy.initial_select_column = Object.assign(new sqlAst.Column(), orderBy.expression);
 				orderBy.initial_select_column.as = `[${orderBy.expression.columnid_orig}]`;
 				orderBy.expression.columnid = `\`${orderBy.expression.columnid_orig}\``;
 				return;
@@ -933,16 +929,14 @@ class SQLSearch {
 				orderBy.expression.columnid_orig = selectColumn.as_orig;
 				orderBy.expression.toString = () => selectColumn.as;
 			} else {
-				const yy = (alasql as any).yy as AlaSQLYY;
-				let aliasExpression = new yy.Column();
+				let aliasExpression = new sqlAst.Column();
 				aliasExpression.columnid = selectColumn.as_orig;
 				aliasExpression.columnid_orig = selectColumn.as_orig;
 				aliasExpression.toString = () => selectColumn.as;
 				orderBy.expression = aliasExpression;
 			}
 			if (!orderBy.is_aggregator) {
-				const yy = (alasql as any).yy as AlaSQLYY;
-				const targetObj = orderBy.is_func ? new yy.FuncValue() : new yy.Column();
+				const targetObj = orderBy.is_func ? new sqlAst.FuncValue() : new sqlAst.Column();
 				orderBy.initial_select_column = Object.assign(targetObj, selectColumn);
 			}
 		});
@@ -1075,11 +1069,11 @@ class SQLSearch {
 				' '
 			)} ${whereClause} ${orderClause} ${limit} ${offset}`;
 			const finalSqlOperation = this._convertColumnsToIndexes(initialSql, tables);
-			joined = await alasql.promise(finalSqlOperation, tableData);
+			joined = memoryEngine.query(finalSqlOperation, tableData);
 			tableData = null;
 		} catch (err) {
 			if (err instanceof ClientError) throw err;
-			log.error('Error thrown from AlaSQL in SQLSearch class method processJoins.');
+			log.error('Error thrown from the in-memory SQL engine in SQLSearch class method processJoins.');
 			log.error(err);
 			throw new Error('There was a problem processing the data.');
 		}
@@ -1087,6 +1081,8 @@ class SQLSearch {
 		//collect returned hash values and remove others from table's __mergedData
 		if (joined && joined.length > 0) {
 			for (let i = 0, len = joined.length; i < len; i++) {
+				const pause = this.budget.pause();
+				if (pause) await pause;
 				const row = joined[i];
 				hashAttributes.forEach((hash) => {
 					if (row[hash.key] !== null && row[hash.key] !== undefined) {
@@ -1095,17 +1091,19 @@ class SQLSearch {
 				});
 			}
 
-			hashAttributes.forEach((hash) => {
+			for (const hash of hashAttributes) {
 				let keys = Object.keys(this.data[`${hash.schema}_${hash.table}`].__mergedData);
 				let deleteKeys = difference(
 					keys,
 					[...hash.keys].map((key) => key.toString())
 				);
 				for (let i = 0, len = deleteKeys.length; i < len; i++) {
+					const pause = this.budget.pause();
+					if (pause) await pause;
 					const key = deleteKeys[i];
 					delete this.data[`${hash.schema}_${hash.table}`].__mergedData[key];
 				}
-			});
+			}
 		}
 		return {
 			existing_attributes: existingAttributes,
@@ -1184,6 +1182,8 @@ class SQLSearch {
 				const mergedData = this.data[schemaTable].__mergedData;
 				const mergedHashKeys = [];
 				for (let key in mergedData) {
+					const pause = this.budget.pause();
+					if (pause) await pause;
 					mergedHashKeys.push(mergedData[key][0]);
 				}
 				//we do not need to update the mergedAttrMap values here b/c we will use the index value from
@@ -1204,6 +1204,8 @@ class SQLSearch {
 				const asData = relationshipColumns && table.columns.map((column) => relationshipColumns.has(column));
 
 				for (let i = 0, len = mergedHashKeys.length; i < len; i++) {
+					const pause = this.budget.pause();
+					if (pause) await pause;
 					const theId = mergedHashKeys[i];
 					const theRow = searchResult.get(theId);
 					for (let j = 0; j < tableColsLength; j++) {
@@ -1301,14 +1303,14 @@ class SQLSearch {
 		try {
 			let sql = this._buildSQL();
 			log.trace(`Final SQL: ${sql}`);
-			finalResults = await alasql.promise(sql, tableData);
+			finalResults = memoryEngine.query(sql, tableData);
 			if (this.has_outer_join) {
 				finalResults = this._translateUndefinedValues(finalResults);
 			}
-			log.trace(`Final AlaSQL results data included ${finalResults.length} rows`);
+			log.trace(`Final in-memory SQL results data included ${finalResults.length} rows`);
 		} catch (err) {
 			if (err instanceof ClientError) throw err;
-			log.error('Error thrown from AlaSQL in SQLSearch class method finalSQL.');
+			log.error('Error thrown from the in-memory SQL engine in SQLSearch class method finalSQL.');
 			log.error(err);
 			throw new Error('There was a problem running the generated sql.');
 		}
@@ -1411,7 +1413,6 @@ class SQLSearch {
 	}
 
 	/**
-	 * Builds out the final result JSON for a simple SQL query to return to the main search method without using alasql
 	 * @returns {Promise<any[]>}
 	 * @private
 	 */
@@ -1452,6 +1453,8 @@ class SQLSearch {
 				const matchingData = await harperBridge.getDataByValue(searchObject);
 
 				for (const [hashVal, record] of matchingData) {
+					const pause = this.budget.pause();
+					if (pause) await pause;
 					if (!this.data[schemaTable].__mergedData[hashVal]) {
 						if (record[attribute.attribute] === undefined) record[attribute.attribute] = null;
 						this.data[schemaTable].__mergedData[hashVal] = { ...fetchAttributesObjs[schemaTable] };
@@ -1466,7 +1469,15 @@ class SQLSearch {
 				throw new Error(SEARCH_ERROR_MSG);
 			}
 		}
-		return Object.values(Object.values(this.data)[0].__mergedData);
+		// Object.keys gives Object.values' order, and building the rows here keeps one call over every row off the loop
+		const mergedData = Object.values(this.data)[0].__mergedData;
+		const rows = [];
+		for (const hashVal of Object.keys(mergedData)) {
+			const pause = this.budget.pause();
+			if (pause) await pause;
+			rows.push(mergedData[hashVal]);
+		}
+		return rows;
 	}
 }
 

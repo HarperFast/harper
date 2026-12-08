@@ -89,20 +89,29 @@ export async function acquireMembershipFence(timeoutMs = MEMBERSHIP_DRAIN_TIMEOU
  * replication, so it answers before any plugin has loaded. Routes come from the configuration this
  * process started with: `set_configuration` writes the file and takes effect at the next restart.
  */
-function listReplicationPeers({ routesOnly = false }: { routesOnly?: boolean } = {}): string[] {
+export function listReplicationPeers({ routesOnly = false }: { routesOnly?: boolean } = {}): string[] {
 	const peers: string[] = [];
+	const known = new Set<string>();
 	if (!routesOnly) {
 		const thisNode = getThisNodeName();
+		known.add(thisNode);
 		forEachNodeRow((key, value) => {
-			if (value != null && key !== thisNode) peers.push(String(key));
+			if (value != null) {
+				known.add(String(key));
+				if (typeof (value as any).host === 'string') known.add((value as any).host);
+				if (key !== thisNode) peers.push(String(key));
+			}
 		});
 	}
 	const routes = envGet(CONFIG_PARAMS.REPLICATION_ROUTES);
 	if (Array.isArray(routes)) {
 		for (const route of routes) {
 			const label = typeof route === 'string' ? route : (route?.hostname ?? route?.host ?? route?.url);
-			if (label != null) peers.push(`route ${label}`);
-			else peers.push('a configured route');
+			if (label == null) peers.push('a configured route');
+			else if (!known.has(label)) {
+				known.add(label);
+				peers.push(`route ${label}`);
+			}
 		}
 	}
 	return peers;

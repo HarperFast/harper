@@ -6,7 +6,7 @@
  * JSON body or SSE iterable). The Fastify adapter (operations port) and
  * Harper-HTTP adapter (application port) each translate to/from this shape.
  *
- * All spec MUSTs from MCP §basic/transports (rev 2025-06-18) live here:
+ * All spec MUSTs from MCP §basic/transports (rev 2025-11-25) live here:
  *   - Origin validation
  *   - Mcp-Session-Id lifecycle
  *   - MCP-Protocol-Version enforcement
@@ -22,16 +22,26 @@ import {
 	buildSuccess,
 	isClientFireAndForget,
 	parseMessage,
+	type JsonRpcErrorObject,
+	type JsonRpcErrorResponse,
 	type JsonRpcId,
 	type JsonRpcMessage,
+	type JsonRpcSuccessResponse,
 } from './jsonrpc.ts';
+import {
+	auditedElicitations,
+	readUrlElicitationRequired,
+	urlElicitationDelivery,
+	urlElicitationErrorObject,
+	urlElicitationFallbackResult,
+} from './elicitation.ts';
 import {
 	handleInitialize,
 	handleInitialized,
 	SUPPORTED_PROTOCOL_VERSIONS,
 	type InitializeOutcome,
 } from './lifecycle.ts';
-import { emitAuditEntry } from './audit.ts';
+import { emitAuditEntry, type AuditEntry } from './audit.ts';
 import { emitMcpLogToSession, isValidMcpLogLevel, setSessionLogLevel } from './logging.ts';
 import { decodeCursor } from './pagination.ts';
 import { seedSessionSnapshot } from './listChanged.ts';
@@ -49,7 +59,13 @@ import {
 	dropSessionServerRequests,
 	isClientResponse,
 } from './serverRequests.ts';
-import { registerSession, touchRegisteredSession, replaySince, type SseEvent } from './sessionRegistry.ts';
+import {
+	getRegisteredSession,
+	registerSession,
+	touchRegisteredSession,
+	replaySince,
+	type SseEvent,
+} from './sessionRegistry.ts';
 import { getTool, listTools, type AuthedUser, type ToolCallContext, type ToolResult } from './toolRegistry.ts';
 import { cancelCall, registerCall, unregisterCall } from './callRegistry.ts';
 import { IterableEventQueue } from '../../resources/IterableEventQueue.ts';
@@ -124,9 +140,8 @@ const LAST_EVENT_ID_HEADER = 'last-event-id';
  */
 export async function handleMcpRequest(request: NormRequest): Promise<NormResponse> {
 	try {
-		if (!isOriginAllowed(request)) {
-			return jsonResponse(403, { error: 'origin_not_allowed' });
-		}
+		const originRefused = mcpOriginRefusal(request.profile, request.headers[ORIGIN_HEADER]);
+		if (originRefused) return originRefused;
 		// Component entry loading is asynchronous past the boot awaits, so Resource
 		// classes (and their custom mcpTools/mcpPrompts/mcpResources) can register
 		// after the initial walk with no schema event to trigger a refresh. Rebuild
@@ -174,20 +189,26 @@ export async function handleMcpRequest(request: NormRequest): Promise<NormRespon
  * for operations) — that is what turns on DNS-rebinding protection. The default
  * (CORS off) is appropriate only for localhost-only / non-browser clients.
  */
-function isOriginAllowed(request: NormRequest): boolean {
-	const origin = request.headers[ORIGIN_HEADER];
+function isOriginAllowed(profile: McpProfile, origin: string | undefined): boolean {
 	if (!origin) return true;
 	const corsEnabled =
-		request.profile === 'operations'
-			? env.get(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_CORS)
-			: env.get(CONFIG_PARAMS.HTTP_CORS);
+		profile === 'operations' ? env.get(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_CORS) : env.get(CONFIG_PARAMS.HTTP_CORS);
 	if (!corsEnabled) return true;
 	const list =
-		request.profile === 'operations'
+		profile === 'operations'
 			? env.get(CONFIG_PARAMS.OPERATIONSAPI_NETWORK_CORSACCESSLIST)
 			: env.get(CONFIG_PARAMS.HTTP_CORSACCESSLIST);
 	if (!Array.isArray(list) || list.length === 0) return true;
 	return corsAccessListAllows(list, origin);
+}
+
+/** Asked before authentication too, so a refused Origin learns nothing about its credential (MCP 2025-11-25). */
+export function mcpOriginRefusal(profile: McpProfile, origin: string | undefined): NormResponse | undefined {
+	if (isOriginAllowed(profile, origin)) return undefined;
+	const refused = jsonResponse(403, { error: 'origin_not_allowed' });
+	// Answered before `authentication`, which adds `Vary: Origin` to CORS-dependent responses.
+	refused.headers.Vary = 'Origin';
+	return refused;
 }
 
 /**
@@ -441,26 +462,23 @@ async function handleGet(request: NormRequest): Promise<NormResponse> {
 			jsonBody: { error: { message: fail.reason } },
 		};
 	}
-	const record = registerSession(sessionId, request.profile, effectiveUser(request));
-	if (!(await claimSubscriptionOwner(sessionId, record.streamToken))) {
-		record.queue.emit('close');
+	const lastEventId = request.headers[LAST_EVENT_ID_HEADER];
+	const record = registerSession(sessionId, request.profile, effectiveUser(request), lastEventId);
+	// Resumability (#3.8): replay the frames the client missed now, before the claim's await, so a frame pushed during
+	// it follows them instead of overtaking them and then being replayed again. Re-sent raw so their original event ids
+	// are preserved. Best-effort + per-worker: nothing replays unless this GET continued the stream the id names.
+	if (lastEventId) {
+		for (const frame of replaySince(record, lastEventId)) record.queue.send(frame);
+	}
+	// Before the claim's await, so a log notification sent during it is not dropped.
+	record.logLevel = session.logLevel;
+	if (!(await claimSubscriptionOwner(sessionId, record.streamToken)) || getRegisteredSession(sessionId) !== record) {
+		record.queue.close();
 		return (await loadSession(sessionId))
 			? { status: 503, headers: { 'Retry-After': '1' } }
 			: { status: 404, headers: {} };
 	}
-	// Seed the live record with any previously-set logging level so a reconnect
-	// (or a setLevel that preceded this stream) keeps delivering notifications/message.
-	// (A fresh record's logLevel is already undefined, so a direct assign is safe.)
-	record.logLevel = session.logLevel;
 	seedSessionSnapshot(sessionId);
-	// Resumability (#3.8): on reconnect with Last-Event-ID, replay buffered frames
-	// the client missed (those with a higher id) before live frames flow. Re-sent
-	// raw so their original event ids are preserved. Best-effort + per-worker: the
-	// buffer is empty if this GET landed on a worker without the prior stream.
-	const lastEventId = request.headers[LAST_EVENT_ID_HEADER];
-	if (lastEventId) {
-		for (const frame of replaySince(record, lastEventId)) record.queue.send(frame);
-	}
 	return {
 		status: 200,
 		headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' },
@@ -645,16 +663,18 @@ async function dispatchToolsCall(
 	const controller = new AbortController();
 	if (sessionId) registerCall(sessionId, messageId, controller);
 
-	// Invoke the handler, normalize errors to an isError tool result, release the
-	// rate-limit slot, and emit the audit entry. `progress` is wired only on the
-	// streaming path; absent here it's a no-op.
+	// Invoke the handler, normalize errors to an isError tool result (or, for a URL
+	// elicitation, a JSON-RPC error), release the rate-limit slot, and emit the audit
+	// entry. `progress` is wired only on the streaming path; absent here it's a no-op.
 	const invoke = async (
 		progress?: ToolCallContext['progress'],
 		serverRequest?: ToolCallContext['serverRequest']
-	): Promise<ToolResult> => {
+	): Promise<JsonRpcSuccessResponse | JsonRpcErrorResponse> => {
 		let toolResult: ToolResult;
-		let status: 'ok' | 'isError' = 'ok';
+		let rpcError: JsonRpcErrorObject | undefined;
+		let status: AuditEntry['status'] = 'ok';
 		let errorMessage: string | undefined;
+		let elicitations: AuditEntry['elicitations'];
 		try {
 			toolResult = await tool.handler(args, {
 				user,
@@ -666,27 +686,47 @@ async function dispatchToolsCall(
 			});
 			if (toolResult?.isError) status = 'isError';
 		} catch (err) {
-			// Per MCP §server/tools → Error Handling: tool-execution errors come
-			// back as a successful JSON-RPC result with isError:true so the LLM
-			// can see and adapt. Stack traces stay in the server log; only the
-			// message goes to the wire (Harper-style hygiene).
-			const errMsg = (err as Error).message ?? 'tool execution failed';
-			harperLogger.warn(`MCP tools/call ${name} threw: ${(err as Error).stack ?? errMsg}`);
-			errorMessage = errMsg;
-			status = 'isError';
-			toolResult = {
-				isError: true,
-				content: [
-					{
-						type: 'text',
-						text: JSON.stringify({ kind: 'harper_error', message: errMsg }),
-					},
-				],
-			};
+			const elicitation = request.profile === 'application' ? readUrlElicitationRequired(err) : undefined;
+			if (elicitation?.ok === true) {
+				status = 'url_elicitation_required';
+				elicitations = auditedElicitations(elicitation.elicitations);
+				const delivery = urlElicitationDelivery(
+					env.get(CONFIG_PARAMS.MCP_APPLICATION_URLELICITATION),
+					request.stateless === true,
+					session?.clientCapabilities
+				);
+				if (delivery === 'error') rpcError = urlElicitationErrorObject(elicitation.message, elicitation.elicitations);
+				else toolResult = urlElicitationFallbackResult(name, elicitation.message, elicitation.elicitations);
+			} else {
+				// Per MCP §server/tools → Error Handling: tool-execution errors come
+				// back as a successful JSON-RPC result with isError:true so the LLM
+				// can see and adapt. Stack traces stay in the server log; only the
+				// message goes to the wire (Harper-style hygiene).
+				let errMsg: string;
+				if (elicitation) {
+					errMsg = `${name} raised an invalid URL elicitation: ${(elicitation as { problem: string }).problem}`;
+					// the thrown value's own fields already failed to read cleanly, so log only the problem
+					harperLogger.warn(`MCP tools/call ${errMsg}`);
+				} else {
+					errMsg = (err as Error).message ?? 'tool execution failed';
+					harperLogger.warn(`MCP tools/call ${name} threw: ${(err as Error).stack ?? errMsg}`);
+				}
+				errorMessage = errMsg;
+				status = 'isError';
+				toolResult = {
+					isError: true,
+					content: [
+						{
+							type: 'text',
+							text: JSON.stringify({ kind: 'harper_error', message: errMsg }),
+						},
+					],
+				};
+			}
 		} finally {
 			decision.release();
 		}
-		emitAuditEntry({
+		const entry: AuditEntry = {
 			timestamp: new Date(callStartedAt).toISOString(),
 			profile: request.profile,
 			sessionId,
@@ -695,9 +735,13 @@ async function dispatchToolsCall(
 			args: args as object,
 			status,
 			durationMs: Date.now() - callStartedAt,
-			...(errorMessage ? { errorMessage } : {}),
-		});
-		return toolResult;
+		};
+		if (errorMessage) entry.errorMessage = errorMessage;
+		if (elicitations) entry.elicitations = elicitations;
+		emitAuditEntry(entry);
+		return rpcError
+			? buildError(messageId, rpcError.code, rpcError.message, rpcError.data)
+			: buildSuccess(messageId, toolResult);
 	};
 
 	// Stream the response (#1349 §3.4) only when the client both supplied a
@@ -709,8 +753,7 @@ async function dispatchToolsCall(
 
 	if (!wantsStream) {
 		try {
-			const toolResult = await invoke();
-			return jsonResponse(200, buildSuccess(messageId, toolResult));
+			return jsonResponse(200, await invoke());
 		} finally {
 			if (sessionId) unregisterCall(sessionId, messageId);
 		}
@@ -765,10 +808,9 @@ async function dispatchToolsCall(
 	setImmediate(() => {
 		void (async () => {
 			try {
-				const toolResult = await invoke(emitProgress, serverRequest);
-				queue.send({ event: 'message', data: buildSuccess(messageId, toolResult) });
+				queue.send({ event: 'message', data: await invoke(emitProgress, serverRequest) });
 			} catch (err) {
-				// `invoke` normalizes handler errors to an isError result, so reaching here
+				// `invoke` normalizes handler errors to a response, so reaching here
 				// means something unexpected threw outside that (e.g. emitAuditEntry or
 				// queue.send). Log and push a JSON-RPC error frame so the stream carries a
 				// terminal response instead of just closing; never let it become an
@@ -1081,6 +1123,11 @@ async function handleDelete(request: NormRequest): Promise<NormResponse> {
 	}
 	if (session.user !== request.user) {
 		return { status: 403, headers: {} };
+	}
+	const protocolCheck = validateProtocolHeader(request.headers[PROTOCOL_HEADER], session.protocolVersion);
+	if (protocolCheck.ok !== true) {
+		const fail = protocolCheck as { ok: false; reason: string };
+		return { status: 400, headers: {}, jsonBody: { error: { message: fail.reason } } };
 	}
 	// Explicit teardown: stop live subscriptions and reject any pending server→client
 	// requests for this session (the GET 'close' covers subscriptions on disconnect,

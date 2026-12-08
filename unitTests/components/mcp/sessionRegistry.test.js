@@ -183,47 +183,131 @@ describe('mcp/sessionRegistry', () => {
 			return out;
 		}
 
-		it('pushSessionFrame assigns monotonic event ids and sends the frame', () => {
+		it('pushSessionFrame assigns stream-encoded event ids and sends the frame', () => {
 			const rec = registerSession('r1', 'application', SUPER);
 			const seen = framesOf(rec);
 			pushSessionFrame(rec, { event: 'message', data: { method: 'a' } });
 			pushSessionFrame(rec, { event: 'message', data: { method: 'b' } });
+			assert.match(rec.streamId, /^[0-9a-f]{16}$/);
 			assert.deepEqual(
 				seen.map((f) => f.id),
-				['1', '2']
+				[`${rec.streamId}-1`, `${rec.streamId}-2`]
 			);
 			assert.equal(seen[1].data.method, 'b');
 		});
 
-		it('replaySince returns only frames after the given id', () => {
+		it('replaySince returns only frames after the given id, and only for this stream', () => {
 			const rec = registerSession('r1', 'application', SUPER);
 			framesOf(rec);
 			for (const m of ['a', 'b', 'c']) pushSessionFrame(rec, { event: 'message', data: { method: m } });
-			const after1 = replaySince(rec, '1').map((f) => f.data.method);
+			const after1 = replaySince(rec, `${rec.streamId}-1`).map((f) => f.data.method);
 			assert.deepEqual(after1, ['b', 'c']);
-			assert.deepEqual(replaySince(rec, '3'), [], 'nothing after the latest id');
-			assert.deepEqual(
-				replaySince(rec, 'not-a-number').map((f) => f.data.method),
-				['a', 'b', 'c'],
-				'unparseable id replays the whole buffer'
-			);
+			assert.deepEqual(replaySince(rec, `${rec.streamId}-3`), [], 'nothing after the latest id');
+			assert.deepEqual(replaySince(rec, `${rec.streamId}-9`), [], 'nothing after an id not yet sent');
+			assert.deepEqual(replaySince(rec, '1'), [], 'a bare number names no stream');
+			assert.deepEqual(replaySince(rec, 'not-an-id'), [], 'an unparseable id replays nothing');
+			const other = rec.streamId === 'aaaaaaaaaaaaaaaa' ? 'bbbbbbbbbbbbbbbb' : 'aaaaaaaaaaaaaaaa';
+			assert.deepEqual(replaySince(rec, `${other}-1`), [], "another stream's id replays nothing");
 		});
 
-		it('carries the event-id sequence and replay buffer across a reconnect (supersede)', () => {
+		it('replaySince returns the whole buffer when the client missed more than it holds', () => {
+			const rec = registerSession('r1', 'application', SUPER);
+			framesOf(rec);
+			for (let i = 0; i < 105; i++) pushSessionFrame(rec, { event: 'message', data: { i } });
+			const replayed = replaySince(rec, `${rec.streamId}-1`);
+			assert.equal(replayed.length, 100);
+			assert.equal(replayed[0].id, `${rec.streamId}-6`);
+			assert.equal(replayed.at(-1).id, `${rec.streamId}-105`);
+		});
+
+		it('a GET whose Last-Event-ID names the superseded stream continues it', () => {
 			const first = registerSession('r1', 'application', SUPER);
 			framesOf(first);
-			pushSessionFrame(first, { event: 'message', data: { method: 'a' } }); // id 1
-			pushSessionFrame(first, { event: 'message', data: { method: 'b' } }); // id 2
-			// Reconnect: a fresh GET supersedes, but ids keep going and the buffer survives.
-			const second = registerSession('r1', 'application', SUPER);
+			pushSessionFrame(first, { event: 'message', data: { method: 'a' } });
+			pushSessionFrame(first, { event: 'message', data: { method: 'b' } });
+			const second = registerSession('r1', 'application', SUPER, `${first.streamId}-1`);
+			assert.equal(second.streamId, first.streamId);
 			assert.deepEqual(
-				replaySince(second, '1').map((f) => f.id),
-				['2'],
+				replaySince(second, `${first.streamId}-1`).map((f) => f.id),
+				[`${first.streamId}-2`],
 				'buffer carried over'
 			);
 			const seen = framesOf(second);
 			pushSessionFrame(second, { event: 'message', data: { method: 'c' } });
-			assert.equal(seen[0].id, '3', 'event ids continue monotonically after reconnect');
+			assert.equal(seen[0].id, `${first.streamId}-3`, 'event numbers continue on the resumed stream');
+		});
+
+		it('continues a stream only from an id it has sent, in canonical form', () => {
+			const first = registerSession('r1', 'application', SUPER);
+			framesOf(first);
+			pushSessionFrame(first, { event: 'message', data: { method: 'a' } });
+			pushSessionFrame(first, { event: 'message', data: { method: 'b' } });
+			const fromOne = registerSession('r1', 'application', SUPER, `${first.streamId}-1`);
+			assert.equal(fromOne.streamId, first.streamId);
+			assert.deepEqual(
+				replaySince(fromOne, `${first.streamId}-1`).map((f) => f.data.method),
+				['b']
+			);
+			// Numbering starts at 1, so no frame was ever sent as `-0`.
+			for (const unsent of [`${first.streamId}-0`, `${first.streamId}-01`, `${first.streamId}-3`]) {
+				const live = getRegisteredSession('r1');
+				const next = registerSession('r1', 'application', SUPER, unsent);
+				assert.notEqual(next.streamId, live.streamId, `${unsent} starts a new stream`);
+				assert.deepEqual(next.replayBuffer, []);
+			}
+		});
+
+		it('closes a superseded record for good, so a stream that attaches later still sees it closed', () => {
+			const first = registerSession('r1', 'application', SUPER);
+			registerSession('r1', 'application', SUPER);
+			assert.equal(first.queue.closed, true);
+		});
+
+		it('drops a frame pushed through a superseded record, so a resumed stream never repeats an id', () => {
+			const first = registerSession('r1', 'application', SUPER);
+			framesOf(first);
+			pushSessionFrame(first, { event: 'message', data: { method: 'a' } });
+			pushSessionFrame(first, { event: 'message', data: { method: 'b' } });
+			const second = registerSession('r1', 'application', SUPER, `${first.streamId}-1`);
+			const seen = framesOf(second);
+			// A producer that captured the old record before an await pushes through it afterwards.
+			pushSessionFrame(first, { event: 'message', data: { method: 'stale' } });
+			pushSessionFrame(second, { event: 'message', data: { method: 'c' } });
+			assert.deepEqual(
+				second.replayBuffer.map((f) => [f.id, f.data.method]),
+				[
+					[`${first.streamId}-1`, 'a'],
+					[`${first.streamId}-2`, 'b'],
+					[`${first.streamId}-3`, 'c'],
+				]
+			);
+			assert.deepEqual(
+				seen.map((f) => f.data.method),
+				['c']
+			);
+		});
+
+		it('any other GET starts a new stream whose ids no earlier stream used', () => {
+			const ids = [];
+			const live = (rec) => {
+				assert.equal(rec.nextEventId, 0);
+				assert.deepEqual(rec.replayBuffer, [], 'no other stream is replayed');
+				const seen = framesOf(rec);
+				pushSessionFrame(rec, { event: 'message', data: { method: 'x' } });
+				ids.push(seen[0].id);
+				return rec;
+			};
+			const first = live(registerSession('r1', 'application', SUPER));
+			const second = live(registerSession('r1', 'application', SUPER));
+			const third = live(registerSession('r1', 'application', SUPER, 'aaaaaaaaaaaaaaaa-1'));
+			// The stream closes (client disconnect), and a later GET names it: the entry is gone, so it is a new stream.
+			third.queue.emit('close');
+			assert.equal(getRegisteredSession('r1'), undefined);
+			const fourth = live(registerSession('r1', 'application', SUPER, `${third.streamId}-1`));
+			const streams = [first, second, third, fourth];
+			assert.equal(new Set(streams.map((r) => r.streamId)).size, 4, 'each GET got its own stream id');
+			for (const rec of [second, third, fourth]) assert.equal(rec.replayBuffer.length, 1, 'only its own frame');
+			assert.equal(new Set(ids).size, 4, 'no event id repeats across the session');
 		});
 	});
 });

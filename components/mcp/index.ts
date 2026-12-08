@@ -18,8 +18,8 @@
  */
 import harperLogger from '../../utility/logging/harper_logger.ts';
 import { getConfigObj as realGetConfigObj } from '../../config/configUtils.ts';
-import { createFastifyHandler } from './adapters/fastify.ts';
-import { createHarperHttpHandler, type McpAuthentication } from './adapters/harperHttp.ts';
+import { createFastifyHandler, createFastifyOriginGuard } from './adapters/fastify.ts';
+import { createHarperHttpHandler, createOriginGuardMiddleware, type McpAuthentication } from './adapters/harperHttp.ts';
 import { isValidChallengeUrl } from '../../security/challengeUrl.ts';
 import { ensureSessionTable } from './session.ts';
 import { configureApplicationInstructions, configureApplicationServerCard } from './applicationInfo.ts';
@@ -88,12 +88,14 @@ export function registerMcpProfile({ profile, host, config, routeOptions }: Regi
 		harperLogger.trace(`MCP ${profile} profile not configured or disabled, skipping registration`);
 		return;
 	}
+	const mountPath = profileConfig.mountPath ?? DEFAULT_MOUNT_PATH;
+	const routePath = literalRoutePath(profile, mountPath);
+	if (routePath === undefined) return;
 	ensureSessionTable();
 	initListChanged();
 	if (profile === 'operations') {
 		registerOperationsTools();
 	}
-	const mountPath = profileConfig.mountPath ?? DEFAULT_MOUNT_PATH;
 	const handler = createFastifyHandler(profile);
 	// Register POST, GET, and DELETE on the same mount path. The transport
 	// core decides whether to handle (POST initialize / JSON-RPC dispatch),
@@ -101,14 +103,37 @@ export function registerMcpProfile({ profile, host, config, routeOptions }: Regi
 	// when `mcp.session.allowClientDelete` is false), or process (DELETE
 	// when enabled). Without explicit GET/DELETE routes Fastify would
 	// short-circuit to its built-in 404 before the transport runs.
-	for (const method of ['post', 'get', 'delete'] as const) {
-		if (routeOptions) {
-			host[method](mountPath, routeOptions, handler);
-		} else {
-			host[method](mountPath, handler);
-		}
-	}
+	const options = {
+		...routeOptions,
+		onRequest: ([createFastifyOriginGuard(profile)] as unknown[]).concat(routeOptions?.onRequest ?? []),
+	};
+	for (const method of ['post', 'get', 'delete'] as const) host[method](routePath, options, handler);
 	harperLogger.info(`MCP ${profile} profile registered at ${mountPath}`);
+}
+
+/**
+ * The operations profile's Origin guard for Harper's HTTP chain, to register `before: 'authentication'` on each
+ * port the operations `authentication` middleware is registered on. Undefined when the profile is off.
+ */
+export function operationsOriginGuardMiddleware(config: FullConfig) {
+	const profileConfig = config?.mcp?.operations;
+	if (!profileConfig || profileConfig.enabled === false) return undefined;
+	const mountPath = profileConfig.mountPath ?? DEFAULT_MOUNT_PATH;
+	if (literalRoutePath('operations', mountPath, false) === undefined) return undefined;
+	return createOriginGuardMiddleware('operations', mountPath);
+}
+
+/**
+ * `mountPath` as a Fastify route for exactly that path, so the Origin guard, which runs before Fastify routes,
+ * matches what Fastify matches. A `:` would declare a parameter, so it is doubled. A `*` (a wildcard) and a `?` (which
+ * makes even an escaped parameter optional) have no literal form, so such a path is refused.
+ */
+function literalRoutePath(profile: string, mountPath: string, report = true): string | undefined {
+	if (/[*?]/.test(mountPath)) {
+		if (report) harperLogger.error(`MCP ${profile} profile not registered: mountPath ${mountPath} contains '*' or '?'`);
+		return undefined;
+	}
+	return mountPath.replaceAll(':', '::');
 }
 
 let applicationStarted = false;
@@ -148,6 +173,11 @@ export function handleApplication(scope: ScopeLike): void {
 	scope.server.http(handler, { urlPath: mountPath, after: 'authentication' });
 	// no `after: 'authentication'`: components/mcp/DESIGN.md
 	scope.server.http(createServerCardHandler(mountPath), { urlPath: serverCardUrlPath(mountPath) });
+	scope.server.http(createOriginGuardMiddleware('application'), {
+		urlPath: mountPath,
+		name: 'mcp-origin',
+		before: 'authentication',
+	});
 	harperLogger.info(
 		`MCP application profile registered at ${mountPath}${authentication.required ? ' (authentication required)' : ''}${stateless ? ' (stateless)' : ''}`
 	);

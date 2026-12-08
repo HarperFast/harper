@@ -242,6 +242,7 @@ jobs:
         run: |
           cp .github/scripts/upsert-sticky-comment.js "$RUNNER_TEMP/upsert-sticky-comment.js"
           cp .github/scripts/apply-picks.sh "$RUNNER_TEMP/apply-picks.sh"
+          cp .github/scripts/check-pro-backport.sh "$RUNNER_TEMP/"
           cp .github/scripts/change-landed.sh "$RUNNER_TEMP/change-landed.sh"
 
       - name: Configure git
@@ -361,6 +362,8 @@ jobs:
             HOLD=$(printf 'merge commit(s) `%s` resolved content of their own and cannot be replayed' "$EXCLUDED_MERGES")
           fi
 
+          "$RUNNER_TEMP/check-pro-backport.sh" "$RELEASE_BRANCH" "$PICK_SHAS" "$CHANGE_BASE" "$CHANGE_HEAD"
+
           # ── Create / reset cherry-pick branch off release branch ────────
           git checkout -B "$BRANCH" "origin/$RELEASE_BRANCH"
 
@@ -448,6 +451,7 @@ jobs:
           REBUILD_CONFLICT=false
           for ATTEMPT in 1 2 3; do
             git fetch origin "+refs/heads/${RELEASE_BRANCH}:refs/remotes/origin/${RELEASE_BRANCH}"
+            "$RUNNER_TEMP/check-pro-backport.sh" "$RELEASE_BRANCH" "$PICK_SHAS"
             if [ "$ATTEMPT" -gt 1 ]; then
               git checkout -B "$BRANCH" "origin/$RELEASE_BRANCH"
               # Same classifier as the first pass: a commit the concurrent

@@ -1,6 +1,7 @@
 const assert = require('node:assert');
 const { serializeSseFrame, toSseStream } = require('#src/components/mcp/sse');
 const { IterableEventQueue } = require('#src/resources/IterableEventQueue');
+const { waitFor } = require('../../waitFor');
 
 async function collect(stream) {
 	let out = '';
@@ -148,6 +149,18 @@ describe('mcp/sse', () => {
 			const out = await collected;
 			assert.match(out, /^: mcp stream open\n\n/);
 			assert.match(out, /notifications\/tools\/list_changed/);
+		});
+
+		it('ends at once on a source that closed before it attached', async () => {
+			const queue = new IterableEventQueue();
+			queue.close();
+			const stream = toSseStream(queue);
+			let out = '';
+			let ended = false;
+			stream.on('data', (chunk) => (out += chunk.toString()));
+			stream.once('end', () => (ended = true));
+			await waitFor(() => ended);
+			assert.equal(out, ': mcp stream open\n\n');
 		});
 	});
 });

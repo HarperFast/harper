@@ -2,7 +2,7 @@
 
 This directory holds the source of the Harper v5 [reference](https://docs.harper.fast/reference/v5) and the release notes of the open minor release. A PR that changes behavior changes its docs here, in the same PR.
 
-The site itself — theme, the Learn and Fabric sections, the archived v4 reference, older release notes, redirects for old URLs, search and deployment — lives in [HarperFast/documentation](https://github.com/HarperFast/documentation). Its build assembles the published pages from this directory and from `docs/` in [HarperFast/harper-pro](https://github.com/HarperFast/harper-pro), and redeploys when what it publishes changes ([when docs publish](#when-docs-publish)).
+The site itself — theme, the Learn and Fabric sections, the archived v4 reference, older release notes, redirects for old URLs, search and deployment — lives in [HarperFast/documentation](https://github.com/HarperFast/documentation). Its build assembles the published pages from this directory and from [`pro/docs/`](../pro/docs/), and redeploys when what it publishes changes ([when docs publish](#when-docs-publish)).
 
 ```
 docs/
@@ -14,9 +14,9 @@ docs/
     └── <change>.md                    one fragment per change
 ```
 
-## Which repo a page belongs in
+## Where a page belongs
 
-Each page lives in the repo whose code it documents. Pages for Harper Pro features (replication, the web application firewall) live in harper-pro's `docs/reference/`, at the same paths they are published under; a path provided by both repos fails the build. When a core page has a section that only Harper Pro implements, that section is a partial in harper-pro named `_pro-<topic>.md` next to the page's path, and the core page renders it:
+Core pages live in `docs/reference/` and Pro pages in `pro/docs/reference/`. A path provided by both directories fails the site build. A core page can render a Pro partial named `_pro-<topic>.md` at the matching relative path:
 
 ```mdx
 import ProReplicationOperations from './_pro-replication-operations.md';
@@ -45,35 +45,17 @@ What changed and what a user needs to do about it, with links to the PR and the 
 
 ## Previewing
 
-The site repo builds against a local checkout when given its path:
+From a sibling HarperFast/documentation checkout, install dependencies with `npm ci` and select both directories from the same checkout.
 
 ```bash
-git clone https://github.com/HarperFast/documentation.git
-cd documentation && npm ci
-HARPER_DOCS_PATH=../harper npm run dev        # live reload of edits here
-HARPER_DOCS_PATH=../harper npm run build      # fails on broken links, as CI does
+HARPER_DOCS_PATH=../harper HARPER_PRO_DOCS_PATH=../harper/pro npm run dev
 ```
 
-`HARPER_PRO_DOCS_PATH` does the same for a harper-pro checkout; a harper-pro without a path is fetched at what the site publishes (`HARPER_PRO_DOCS_REF=main` fetches `main` instead). CI runs that build on every PR that changes `docs/`, against harper-pro at the PR's base branch, and uploads the built site as an artifact.
-
-Adding the `docs-preview` label to a PR requests a deployed preview: a comment on the PR links to the site built from its head, with harper-pro at the PR's base branch. It rebuilds on each push while the label stays on. Removing the label, or closing the PR, takes the preview down and the comment says so. A fork's PR waits for a maintainer to approve the build. HarperFast/documentation builds and hosts it ([how](https://github.com/HarperFast/documentation/blob/main/CONTRIBUTING.md#reference-and-release-notes-content)).
+Use `npm run build` with the same variables to check links as CI does. The `docs-preview` label requests a deployed preview from HarperFast/documentation. Until that site switches its Pro source to the merged checkout, use the local build or CI artifact to review changes to Pro pages.
 
 ## When docs publish
 
-The site publishes harper-pro's latest published stable release, with harper's docs at the commit its `core` submodule points to, so docs merged with a change on `main` go live when the release containing it ships. A correction to docs that are already live goes in a PR milestoned to that release line; it is cherry-picked there and goes live with the next patch release.
-
-Until a release contains `docs/` (5.4.0 is the first), the site publishes `main` instead, so docs go live when they merge there. Release lines cut before then (5.3 and older) have no `docs/`, so docs corrections for them go to `main` only.
-
-To publish a correction before then, tag a harper-pro commit `docs/<release>-<n>`, numbering from 1 for each release (`docs/v5.3.5-1`, then `docs/v5.3.5-2`). The site publishes the highest such tag of its current release, and the next release replaces it. A `docs/` tag runs no release workflow.
-
-- Everything in that commit's `docs/` publishes. Tag the release branch head when every docs change on it since the release is ready to go live; otherwise tag a commit on top of the release tag with only the correction:
-
-  ```bash
-  git switch --detach v5.3.5 && git cherry-pick <correction>
-  git tag docs/v5.3.5-1 && git push origin docs/v5.3.5-1
-  ```
-
-- A correction in harper publishes only once harper-pro's `core` points to a harper commit containing it, so commit that `core` bump in harper-pro and tag the result. A harper commit made on top of its release tag needs pushing too (a tag of the same name keeps it fetchable).
+Changes to release documentation belong on the release line they describe. Commit related core pages and Pro partials together. For stable versions still published from Harper Pro, corrections to live pages follow the site guide’s `docs/<release>-<n>` tag procedure for that release. The documentation site controls deployment and its published release selection. See [the site publishing guide](https://github.com/HarperFast/documentation/blob/main/CONTRIBUTING.md#reference-and-release-notes-content).
 
 ## Reference Section Structure
 
@@ -106,7 +88,7 @@ Sections are ordered in the sidebar by who needs them first:
 
 ### Sidebar
 
-The site builds the reference sidebar from the directory tree. Each section directory has a `_category_.json` with its `label`, its `position` and `"className": "reference-category-header"` (compact styling; never `learn-category-header`). Each page orders itself within its section with `sidebar_position` and names its sidebar entry with `sidebar_label` front matter. Positions step by 10, so a page or section from the other repo can slot in between without renumbering.
+The site builds the reference sidebar from the directory tree. Each section directory has a `_category_.json` with its `label`, its `position` and `"className": "reference-category-header"` (compact styling; never `learn-category-header`). Each page orders itself within its section with `sidebar_position` and names its sidebar entry with `sidebar_label` front matter. Positions step by 10, so a page or section from the other product can slot in between without renumbering.
 
 ### Legacy Section
 

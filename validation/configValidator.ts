@@ -414,6 +414,7 @@ export function configValidator(configJson, skipFsValidation = false) {
 		searchMaxResults: number.min(1).optional(),
 		generatedTools: boolean.optional().prefs({ convert: false }),
 		stateless: boolean.optional().prefs({ convert: false }),
+		urlElicitation: string.valid('auto', 'error', 'result').optional(),
 		instructions: string.max(MAX_INSTRUCTIONS_LENGTH).optional(),
 		serverCard: Joi.object()
 			.custom((value, helpers: any) => {

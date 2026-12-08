@@ -1,4 +1,5 @@
 import { streamAsJSON, stringify, parse } from './JSONStream.ts';
+import { CHECKS_BUDGET } from '../../utility/eventLoopBudget.ts';
 import { pack, unpack, Packr } from 'msgpackr';
 import { decode, Encoder } from 'cbor-x';
 import { createBrotliCompress, brotliCompress, constants } from 'node:zlib';
@@ -485,8 +486,10 @@ const registerFastifySerializers = fp(
 					if (data.mapError && recoversRowErrors(type)) {
 						// indicate that we want iterator errors to be returned so we can serialize them in a meaningful way, if possible
 						const getColumns = data.getColumns;
+						const checked = data[CHECKS_BUDGET];
 						data = data.mapError(recoverRowError);
 						data.getColumns = getColumns;
+						if (checked) data[CHECKS_BUDGET] = true;
 					}
 					serialize = serializer.serializeStream;
 				} else serialize = serializer.serialize;
@@ -643,12 +646,14 @@ export function serialize(responseData, request, responseObject, target?, resour
 				// indicate that we want iterator errors to be returned so we can serialize them in a meaningful way, if possible
 				const getColumns = responseData.getColumns;
 				const appliedSelect = contentType === 'text/csv' && appliedSelects.get(responseData);
+				const checked = responseData[CHECKS_BUDGET];
 				responseData = responseData.mapError((error) => {
 					const row = recoverRowError(error);
 					logger.warn?.(`Error serializing error ${request?.url || request}: ${error}`);
 					return row;
 				});
 				responseData.getColumns = getColumns;
+				if (checked) responseData[CHECKS_BUDGET] = true;
 				if (appliedSelect) appliedSelects.set(responseData, appliedSelect);
 			}
 			const serialized = serializer.serializer.serializeStream(responseData, responseObject, request, target, resource);

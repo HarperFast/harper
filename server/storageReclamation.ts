@@ -23,7 +23,7 @@ const RECLAMATION_INTERVAL = convertToMS(envMgr.get(CONFIG_PARAMS.STORAGE_RECLAM
 // Written by host-manager every ~90s alongside the instance's hdb root
 const QUOTA_STATUS_FILE = 'quota-status.json';
 // Use statfs fallback if the file is older than this (host-manager outage, container start race, etc.)
-const QUOTA_STATUS_MAX_AGE_MS = 5 * 60 * 1000;
+export const QUOTA_STATUS_MAX_AGE_MS = 5 * 60 * 1000;
 
 export type QuotaStatusData = {
 	usedBytes: number;
@@ -65,6 +65,12 @@ async function isPathWithinRoot(root: string, target: string): Promise<boolean> 
 	// convention) is not a parent-traversal and must not be rejected as escaping the root.
 	const firstSegment = relativePath.split(sep)[0];
 	return firstSegment !== '..';
+}
+
+/** Whether `path` is under the root a `quota-status.json` describes, whether or not a fresh one exists. */
+export async function isWithinQuotaRoot(path: string): Promise<boolean> {
+	const rootPath = envMgr.get(CONFIG_PARAMS.ROOTPATH);
+	return Boolean(rootPath) && isPathWithinRoot(rootPath, path);
 }
 
 /**

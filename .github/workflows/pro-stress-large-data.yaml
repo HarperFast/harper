@@ -1,0 +1,138 @@
+name: Pro Large-Data Stress Tests
+
+# Catch-up and clone performance at production data scale (10–20 GB).
+# Requires the self-hosted harper-bench runner (adequate disk, no GH runner
+# disk cap). Runs nightly to catch replication throughput regressions early.
+
+on:
+  workflow_dispatch:
+    inputs:
+      node-version:
+        description: 'Node.js version'
+        required: true
+        type: choice
+        default: '26'
+        options:
+          - '22'
+          - '24'
+          - '26'
+      data-gb:
+        description: 'Dataset size in GiB'
+        required: false
+        default: '10'
+      test-filter:
+        description: 'Which test to run (leave blank for both)'
+        required: false
+        type: choice
+        default: 'both'
+        options:
+          - 'both'
+          - 'large-catchup'
+          - 'large-clone'
+  schedule:
+    # :20 avoids GitHub's top-of-the-hour scheduler backlog. Slot order, local times and how
+    # the sequence degrades: benchmarks/ycsb/runner/README.md.
+    - cron: '20 6 * * *'
+
+# The `harper-bench` self-hosted box is shared with ycsb-cluster-nightly.yml. GitHub
+# concurrency groups are repo-scoped and matched by name across workflows, so using the
+# same group name in both serializes them on that one box. cancel-in-progress: false so a
+# queued run waits for the in-progress test rather than killing it mid-run.
+concurrency:
+  group: harper-bench-exclusive
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Pro Build Harper Pro (Node.js v${{ inputs.node-version || '26' }})
+    runs-on: [self-hosted, harper-bench]
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup Node.js ${{ inputs.node-version || '26' }}
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node-version || '26' }}
+          package-manager-cache: false
+      - name: Install dependencies
+        run: .github/scripts/retry.sh "npm install" -- npm install
+      - name: Build
+        run: npm run pro:build
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: harper-large-stress-build-${{ inputs.node-version || '26' }}
+          path: |
+            dist/
+            pro/static/
+            node_modules/
+            package.json
+          retention-days: 1
+
+  large-data-stress:
+    name: Pro Large-data ${{ matrix.test.name }} (Node.js v${{ inputs.node-version || '26' }})
+    needs: build
+    runs-on: [self-hosted, harper-bench]
+    timeout-minutes: 180
+    env:
+      HARPER_INTEGRATION_TEST_INSTALL_PARENT_DIR: /home/runner
+      HARPER_STRESS_LARGE_DATA_GB: ${{ inputs.data-gb || '10' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        test:
+          - name: 'large-catchup'
+            file: 'pro/integrationTests/stress/largeCatchup.test.mjs'
+          - name: 'large-clone'
+            file: 'pro/integrationTests/stress/largeClone.test.mjs'
+        exclude:
+          - test:
+              name: ${{ (inputs.test-filter == 'large-clone') && 'large-catchup' || '' }}
+          - test:
+              name: ${{ (inputs.test-filter == 'large-catchup') && 'large-clone' || '' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup Node.js ${{ inputs.node-version || '26' }}
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node-version || '26' }}
+          package-manager-cache: false
+      - name: Download build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: harper-large-stress-build-${{ inputs.node-version || '26' }}
+      # The artifact-restored node_modules/ already has everything resolved; this only needs to
+      # recreate node_modules/.bin symlinks, so --offline keeps it off the registry entirely
+      # (a registry 5xx here previously killed the nightly before any test ran, gh#630).
+      - name: Relink bin scripts
+        run: npm rebuild --ignore-scripts --offline
+      # re2 downloads its native binary from a post-install script (unlike lmdb/msgpackr/rocksdb,
+      # which bundle prebuilds), so --ignore-scripts above leaves it absent. Materialize it here.
+      # This does touch the network (GitHub releases, not the npm registry), so retry on blips.
+      - name: Build re2 native binary
+        run: .github/scripts/retry.sh "npm rebuild re2" -- npm rebuild re2
+      # Both tests document a >= 3x-dataset disk requirement (a 2 GiB catch-up measured a 2.2x peak).
+      - name: Check free disk
+        run: .github/scripts/check-free-disk.sh "$HARPER_INTEGRATION_TEST_INSTALL_PARENT_DIR" "$HARPER_STRESS_LARGE_DATA_GB" 3
+      - name: Run ${{ matrix.test.name }}
+        env:
+          HARPER_RUN_STRESS_TESTS: '1'
+          HARPER_INTEGRATION_TEST_LOG_DIR: /home/runner/harper-large-stress-logs
+        run: |
+          # No coverage: run.mjs's run() defaults coverage off, and passing
+          # --experimental-test-coverage (even =false) actually ENABLES collection —
+          # its mere presence turns it on. On a ~400s stress run the coverage blob is
+          # huge and its serialization across the process-isolation boundary truncates,
+          # which node:test then reports as a file-level failure even when every test
+          # passes. Omitting the flag keeps coverage off and the run clean.
+          node pro/integrationTests/run.mjs ${{ matrix.test.file }}
+      - name: Upload Harper server logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: large-stress-logs-${{ matrix.test.name }}-node-${{ inputs.node-version || '26' }}
+          path: /home/runner/harper-large-stress-logs/
+          retention-days: 7
+          if-no-files-found: ignore
