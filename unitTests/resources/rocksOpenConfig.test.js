@@ -134,9 +134,13 @@ describe('openRocksDatabase storage.rocks config', function () {
 		env.setProperty(CONFIG_PARAMS.STORAGE_ROCKS_WRITEBUFFERMANAGERSIZE, undefined);
 		const configCalls = [];
 		const originalConfig = RocksDatabase.config;
+		// Recorded, and applied without the sizes the stubbed constraint produced.
 		const restoreConfig = stubMethod(RocksDatabase, 'config', (config) => {
 			configCalls.push(config);
-			originalConfig.call(RocksDatabase, config);
+			const rest = Object.fromEntries(
+				Object.entries(config).filter(([key]) => key !== 'blockCacheSize' && !key.startsWith('writeBufferManager'))
+			);
+			originalConfig.call(RocksDatabase, rest);
 		});
 		// Node 22+ reports no cgroup limit as 0 (always, on macOS)
 		const restoreConstrained = stubMethod(process, 'constrainedMemory', () => 0);
@@ -149,6 +153,6 @@ describe('openRocksDatabase storage.rocks config', function () {
 		const memoryConfig = configCalls.find((config) => 'blockCacheSize' in config);
 		assert.ok(memoryConfig, 'no RocksDatabase.config call carried blockCacheSize');
 		assert.strictEqual(memoryConfig.blockCacheSize, Math.floor(totalmem() * 0.25));
-		assert.ok(memoryConfig.writeBufferManagerSize > 0);
+		assert.strictEqual(memoryConfig.writeBufferManagerSize, Math.floor(memoryConfig.blockCacheSize / 3));
 	});
 });
