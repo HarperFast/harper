@@ -4,6 +4,7 @@ const testUtils = require('../testUtils.js');
 testUtils.preTestPrep();
 
 const assert = require('assert');
+const { generate } = require('mqtt-packet');
 
 const { handleApplication } = require('#src/server/mqtt');
 
@@ -162,6 +163,10 @@ describe('mqtt.ts WebSocket listener settles authentication before the session s
 		})();
 
 		listener(ws, request, chainCompletion, () => {});
+		// held until the verdict, which must drop it
+		ws.handlers.message(
+			generate({ cmd: 'connect', protocolId: 'MQTT', protocolVersion: 4, clientId: 'held-client', clean: true })
+		);
 		await chainCompletion;
 		await settle();
 

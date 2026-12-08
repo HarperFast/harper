@@ -988,7 +988,10 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				let data;
 				try {
 					if (!deserializer)
-						deserializer = getDeserializer(extensionContentType ?? request.headers.asObject['content-type'], false);
+						deserializer = getDeserializer(
+							extensionContentType ?? request.requestedContentType ?? request.headers.asObject['content-type'],
+							false
+						);
 					data = deserializer(body);
 				} catch {
 					refuse(WEBSOCKET_INVALID_PAYLOAD, UNDECODABLE_MESSAGE_REASON);

@@ -755,14 +755,6 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		if (socket?.destroy) socket.destroy();
 		else socket?.terminate();
 	}
-	function receivePacket(packet) {
-		if (refused) return;
-		if (!connectReceived) {
-			if (packet.cmd !== 'connect') return refuse('Received packet before connection was established');
-			connectReceived = true;
-		}
-		handlePacket(packet);
-	}
 	function onMessage(data) {
 		// a destroyed socket can still deliver what it had already read
 		if (refused) return;
@@ -773,7 +765,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 				parser = undefined;
 			}
 			for (let offset = 0; offset < data.length && !refused; offset += 4) {
-				receivePacket(acknowledgementPacket(data[offset], data.readUInt16BE(offset + 2), mqttOptions.protocolVersion));
+				handlePacket(acknowledgementPacket(data[offset], data.readUInt16BE(offset + 2), mqttOptions.protocolVersion));
 			}
 			return;
 		}
@@ -782,7 +774,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		let reading = parser;
 		if (!reading) {
 			reading = idleParsers.pop() ?? newParser();
-			reading.target = receivePacket;
+			reading.target = handlePacket;
 			reading.socket = socket;
 			reading.settings = parserSettings;
 		}
@@ -947,6 +939,13 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 
 	const handlePacket = async (packet: any) => {
 		const command = packet.cmd;
+		// before any wait, so a refusal lands in the turn that parsed the packet
+		if (refused) return;
+		if (command === 'connect') {
+			// [MQTT-3.1.0-2]; each would otherwise start a credential check of its own
+			if (connectReceived) return refuse('Received a second CONNECT');
+			connectReceived = true;
+		} else if (!connectReceived) return refuse('Received packet before connection was established');
 		if (session) {
 			if ((session as any).then) {
 				try {

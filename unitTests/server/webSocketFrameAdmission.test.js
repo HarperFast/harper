@@ -688,6 +688,22 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 				assert.ok(held < HEAP_ALLOWANCE, `the message left ${held} bytes of heap held`);
 			});
 
+			it('closes a connection at its second CONNECT, and checks no credentials for the rest', async () => {
+				const listener = mqttListener({ requireAuthentication: true });
+				accept = (ws, request) => listener(ws, request, Promise.resolve(), () => {});
+				let authFailures = 0;
+				listener.events.on('auth-failed', () => authFailures++);
+				const client = await connectClient('/', 'mqtt');
+				client.removeAllListeners('message');
+				await new Promise((resolve) => setImmediate(resolve));
+				const connect = connectPacket('frame-admission-repeated');
+				client.send(Buffer.concat(Array.from({ length: 1000 }, () => connect)));
+
+				await client.closed;
+				assert.strictEqual(authFailures, 1);
+				assert.ok(parsed <= 2, `parsed ${parsed} CONNECT packets`);
+			});
+
 			it('closes a connection whose CONNECT is still incomplete past the byte limit', async () => {
 				const listener = mqttListener();
 				accept = (ws, request) => listener(ws, request, Promise.resolve(), () => {});

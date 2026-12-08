@@ -132,11 +132,12 @@ A peer that ignored the close therefore filled REST's incoming queue and ended t
   admission, so an admitted message pays nothing for the gate. MQTT's `onSocket` is given the
   principal then (`setUser`), so no packet handler ever waits on it.
 - An admitted MQTT connection is still no session until its CONNECT, and one message can hold
-  millions of packets. `receivePacket` (`server/mqtt.ts`, TCP and WebSocket alike) refuses, in the
-  turn that parsed it, any packet that is not a CONNECT while there is no session, and `refuse()`
-  stops the parser mid-message, so the rest is never parsed. Bytes before a complete CONNECT are
-  capped at `MAX_BYTES_BEFORE_CONNECT`. Packets behind an accepted CONNECT whose session is still
-  being set up do wait on it, uncapped (harper#5319).
+  millions of packets. `handlePacket` (`server/mqtt.ts`, TCP and WebSocket alike) refuses before
+  its first `await`, so in the turn that parsed it, any packet that is not a CONNECT while none has
+  arrived, any packet behind a CONNECT that made no session, and any second CONNECT (each would
+  start a credential check). `refuse()` stops the parser mid-message, so the rest is never parsed.
+  Bytes before a complete CONNECT are capped at `MAX_BYTES_BEFORE_CONNECT`. Packets behind an
+  accepted CONNECT whose session is still being set up do wait on it, uncapped (harper#5319).
 - REST chooses a connection's deserializer once, at its first message, so the path extension's type
   is resolved (`pathExtensionContentType`) before the held frames are decoded: `connect()` parses
   the path only afterwards.
@@ -144,7 +145,7 @@ A peer that ignored the close therefore filled REST's incoming queue and ended t
   the message listener and terminates a peer that outlasts `REFUSED_CLOSE_GRACE_MS` or sends more
   than `REFUSED_MAX_DISCARDED_BYTES`. A bare `ws.close()` there reopens the hole. REST also rechecks
   `refused` wherever it rechecks `closed`: the socket is CLOSING, not closed, until the peer answers.
-  Closes an MQTT session makes (`closeSocket`: a refused CONNECT, a takeover, a DISCONNECT) and the
+  Closes an MQTT session makes (`closeSocket`: a CONNECT refused during shutdown, a takeover, a DISCONNECT) and the
   shutdown close in `server/http.ts` stay bare, so a peer that ignores those is read until `ws`'s
   own close timeout.
 - A REST frame that fails to decode closes its connection with 1007 and a fixed reason; a throw from
