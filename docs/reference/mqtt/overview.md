@@ -139,7 +139,9 @@ Authentication is otherwise required by default (`requireAuthentication: true`).
 
 The first packet on a connection must be `CONNECT`, and a connection sends it once. Harper closes a connection that sends any other packet first, or a second `CONNECT`, without a reply and without processing the rest of what it sent.
 
-<VersionBadge type="changed" version="v5.5.0" /> Harper closes the connection after it refuses a `CONNECT` (a `CONNACK` with a failure code), and reads nothing sent behind that `CONNECT`. It also closes a connection that sends more than 4 MiB without completing its `CONNECT` packet, or that sends more than 1,024 packets or 4 MiB behind its `CONNECT` before Harper has answered it. A client that publishes in bulk should wait for the `CONNACK` first.
+<VersionBadge type="changed" version="v5.5.0" /> Harper closes the connection after it refuses a `CONNECT` (a `CONNACK` with a failure code), and reads nothing sent behind that `CONNECT`. It also closes a connection that sends more than 4 MiB without completing its `CONNECT` packet, or that sends more than 1,024 packets or 4 MiB behind its `CONNECT` before Harper has answered it.
+
+A client should wait for the `CONNACK` before sending anything else. When the `CONNECT` carries a user name and password, Harper closes a connection that sends another packet while it is still checking them.
 
 ## Server Events API
 
