@@ -144,7 +144,7 @@ function chain(ctx, auditRetention, env) {
 	}
 
 	// A copy's rows are readable before the receiver stores the cursor that settles it; stopping either end in between
-	// leaves the copy unsettled, and the next connection copies again, writing the receiver's own log
+	// leaves the copy unsettled, so a later connection copies again and can write the receiver's own log
 	async function cursorStored(node, source, minSeqId, relayed) {
 		let last;
 		await waitForCondition(
