@@ -527,8 +527,9 @@ registration, including Fastify's non-function listener) and cascade to Fastify 
 on the **main thread**, and the main thread loads components with `resources.isWorker = false`
 (`server/loadRootComponents.ts`), so the componentLoader's `resources.isWorker &&
 extensionModule.handleApplication` gate (`components/componentLoader.ts`) means http's
-`handleApplication` never runs there — the main thread's `universalHeaders` array stays empty.
-`universalHeaders` is per-thread module state, populated only where the http component loads.
+`handleApplication` never runs there — the main thread's `universalHeaders` array holds no
+configured headers. `universalHeaders` is per-thread module state. The one entry the main thread can
+carry is Pro's unlicensed notice, which `recordUsage` (`pro/licensing/usageLicensing.ts`) adds there.
 Corollary: with `threads: 0` the ops API shares the worker where `handleApplication` _did_ run,
 so ops responses **will** carry the headers there (benign).
 
