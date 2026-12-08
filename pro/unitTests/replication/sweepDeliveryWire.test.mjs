@@ -20,6 +20,7 @@ import {
 import { buildLocalCapabilities } from '#src/pro/replication/protocolCapabilities';
 import {
 	databaseSubscriptions,
+	releaseIfUnreferenced,
 	replicateOverWS,
 	scheduleNotKeptCleanupForTest,
 } from '#src/pro/replication/replicationConnection';
@@ -454,6 +455,21 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 		await fetched.blobsSettled;
 		const queued = getBlobHoldStateForTesting(Images.primaryStore.rootStore, getFileId(target)).pendingReclamation;
 		assert.ok(queued || !existsSync(oldPath), 'the repair kept a file no stored row references');
+	});
+
+	it('keeps a repaired file that a write references again while the row is being checked', async () => {
+		const target = await storedBlob();
+		const rowReadBeforeTheWrite = {
+			primaryStore: {
+				getEntry: async () => {
+					await Images.put({ id: 'img', image: target });
+					return { value: {} };
+				},
+			},
+		};
+		await releaseIfUnreferenced(rowReadBeforeTheWrite, 'img', target);
+		const queued = getBlobHoldStateForTesting(Images.primaryStore.rootStore, getFileId(target)).pendingReclamation;
+		assert.equal(queued, false, 'a file the row references again was queued for deletion');
 	});
 
 	it('asks an older peer and a silent peer only once per pass', async () => {

@@ -267,6 +267,7 @@ import {
 	decodeFromDatabase,
 	decodeWithBlobCallback,
 	collectRetainedFileIds,
+	captureBlobReclamation,
 	deleteBlob,
 	saveBlob,
 	getFileId,
@@ -2496,12 +2497,13 @@ export async function storedRowStillMatches(
 
 /**
  * Queues a file a sweep just wrote in place for reclamation when the stored row no longer references it: a row
- * written after the answer-time check had its old file's reclamation cancelled by the repair's publish.
+ * written after the answer-time check had its old file's reclamation cancelled by the repair's publish. The
+ * reference generation is taken before the read, so a write that references the file again meanwhile voids it.
  */
 export async function releaseIfUnreferenced(table: any, key: unknown, blob: any): Promise<void> {
 	try {
-		if (collectRetainedFileIds((await table?.primaryStore.getEntry(key))?.value)?.has(getFileId(blob))) return;
-		deleteBlob(blob);
+		const reclaim = captureBlobReclamation(blob);
+		reclaim(collectRetainedFileIds((await table?.primaryStore.getEntry(key))?.value));
 	} catch (error) {
 		logger.debug?.('Could not check the stored row of', key, 'after a blob repair', error);
 	}
@@ -9787,12 +9789,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									if (!inPlaceRepairedBlobs.has(localBlob) && (!repair || sweepMintedBlobs?.has(localBlob)))
 										(blobsToDelete ??= []).push(localBlob);
 									const saving = repair && sweepSaves?.get(localBlob);
-									if (saving)
-										(sweepSettles ??= []).push(
-											inPlaceTargets?.includes(localBlob)
-												? saving.then(() => releaseIfUnreferenced(requestedTable, key, localBlob))
-												: saving
-										);
+									if (saving) (sweepSettles ??= []).push(saving);
 									return localBlob;
 								}
 							);
@@ -13537,6 +13534,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		if (!blockedBySweep) stream.blob = localBlob; // record the blob so we can reuse it if another request uses the same blob
 		if (sweepDelivery) stream.sweptStream = true;
 		if (sweepMinted) (sweepMintedBlobs ??= new WeakSet()).add(localBlob);
+		// The publish cancelled any reclamation queued for this file, so a row rewritten during the write gives it back.
+		if (repairingInPlace)
+			finished = finished.then(() => releaseIfUnreferenced(getDatabases()[databaseName]?.[tableName], id, localBlob));
 		if (finished && !stream.writableEnded && !stream.destroyed) {
 			// The close handler may have swept blobsInFlight before this already-queued record handler
 			// creates and attaches its stream. Without this post-attach ownership check, the orphaned
