@@ -11851,7 +11851,12 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 											}
 											if (closed || wsClosed) return;
 											if (currentTransaction.txnLogKey) dropTransactionCutByCorruptFrame(recoveryRange);
-											if (frame.position - frame.encodingStart > 8) sendAuditRecord({ type: 'end_txn' }, flushCursor());
+											// recovery keys are the receiver's own clock, never the live cursor
+											if (frame.position - frame.encodingStart > 8)
+												sendAuditRecord(
+													{ type: 'end_txn' },
+													cursorBelowWithheld(currentSequenceId, withheldKeys, sentSequenceId)
+												);
 											settleOwnOriginRange(ownOriginRange, recoveryRange);
 										}
 										// Core latches a log's iterator done at a corrupt frame, and a reusable range is kept for the
