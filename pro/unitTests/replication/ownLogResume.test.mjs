@@ -118,18 +118,21 @@ describe('skipped-record progress around a withheld or cut transaction', () => {
 	});
 
 	it('reports nothing at or past a held key the sent cursor has not passed', () => {
-		assert.strictEqual(skippedProgressCursor(T + 10, T + 5, false, T - 20, new Set([T])), undefined);
-		assert.strictEqual(skippedProgressCursor(T, T - 5, false, T - 20, new Set([T])), undefined);
-		assert.strictEqual(skippedProgressCursor(T - 1, T - 5, false, T - 20, new Set([T])), T - 1);
+		assert.strictEqual(skippedProgressCursor(T + 10, T + 5, 0, T - 20, new Set([T])), undefined);
+		assert.strictEqual(skippedProgressCursor(T, T - 5, 0, T - 20, new Set([T])), undefined);
+		assert.strictEqual(skippedProgressCursor(T - 1, T - 5, 0, T - 20, new Set([T])), T - 1);
 	});
 
-	it('reports what preceded a transaction still being read, since its rest can yet be cut', () => {
-		assert.strictEqual(skippedProgressCursor(T, T - 5, true, T - 20, new Set()), T - 5);
+	it('stays below a transaction still being read, since its rest can yet be cut', () => {
+		assert.strictEqual(skippedProgressCursor(T, T - 5, T, T - 20, new Set()), T - 5);
+		// read later but keyed lower than the cursor: append order is not key order
+		const below = skippedProgressCursor(T + 100, T + 50, T - 10, T - 20, new Set());
+		assert.ok(below < T - 10 && below > T - 11, String(below));
 	});
 
 	it('lets go of a held key once a sent frame passed it', () => {
 		const held = new Set([T, T + 50]);
-		assert.strictEqual(skippedProgressCursor(T + 10, T + 5, false, T + 1, held), T + 10);
+		assert.strictEqual(skippedProgressCursor(T + 10, T + 5, 0, T + 1, held), T + 10);
 		assert.deepStrictEqual([...held], [T + 50]);
 	});
 });

@@ -49,7 +49,7 @@ function createSender() {
 		sentSequenceId: 0,
 		skippedMessageSequenceUpdateTimer: null,
 		heldKeys: new Set(),
-		transactionReadOpen: false,
+		openTransactionKey: 0,
 		sequenceBeforeAdvance: 900,
 		addCutKeys: replication.addCutKeys,
 		skippedProgressCursor: replication.skippedProgressCursor,
@@ -205,9 +205,17 @@ describe('replication sender yield budget on the main-thread fallback', function
 
 	it('publishes only what preceded a transaction it is still reading', async () => {
 		sender.skipAuditRecord();
-		sender.state.transactionReadOpen = true;
+		sender.state.openTransactionKey = sender.state.currentSequenceId;
 		await clock.tickAsync(300);
 		assert.deepEqual(sender.sent, [[sender.state.SEQUENCE_ID_UPDATE, sender.state.sequenceBeforeAdvance]]);
+	});
+
+	it('stays below an open transaction keyed lower than the cursor', async () => {
+		sender.skipAuditRecord();
+		sender.state.openTransactionKey = 700;
+		await clock.tickAsync(300);
+		assert.equal(sender.sent.length, 1);
+		assert(sender.sent[0][1] < 700 && sender.sent[0][1] > 699, String(sender.sent[0][1]));
 	});
 
 	it('waits for socket drain even below the fairness budget', async () => {

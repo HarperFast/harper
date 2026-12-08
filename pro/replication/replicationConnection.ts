@@ -3452,17 +3452,21 @@ export function addCutKeys(ranges: readonly any[], keys: Set<number>): void {
 }
 
 /**
- * The cursor a skipped-record update may report, or undefined for none. A transaction still being read can yet be
- * cut, so it reports what preceded it; and a peer resuming by key must not pass a withheld or cut key it has not.
+ * A transaction still being read can yet be cut, and append order is not key order, so while one is open (keyed
+ * `openTransactionKey`) the report stays below it and below the cursor it raised. Nothing is reported at or past a
+ * withheld or cut key that no sent frame has passed.
  */
 export function skippedProgressCursor(
 	currentSequenceId: number,
 	sequenceBeforeAdvance: number,
-	transactionReadOpen: boolean,
+	openTransactionKey: number,
 	sentSequenceId: number | undefined,
 	heldKeys: Set<number>
 ): number | undefined {
-	const cursor = transactionReadOpen ? sequenceBeforeAdvance : currentSequenceId;
+	const cursor =
+		openTransactionKey > 0
+			? Math.min(sequenceBeforeAdvance, currentSequenceId, cursorBelowFloor(openTransactionKey))
+			: currentSequenceId;
 	const sent = sentSequenceId || 0;
 	for (const key of heldKeys) {
 		if (key <= sent) heldKeys.delete(key);
@@ -10109,7 +10113,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						let sentSequenceId; // the last sequence number we have sent
 						let sequenceAdvancedFor = 0;
 						let sequenceBeforeAdvance = 0;
-						let transactionReadOpen = false;
+						let openTransactionKey = 0;
 						// withheld and cut keys no skipped-record update may pass until a sent frame does
 						const heldKeys = new Set<number>();
 						// read while the stopped ranges are still bound: a fallback clears them before the timer fires
@@ -10392,7 +10396,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 										const cursor = skippedProgressCursor(
 											currentSequenceId,
 											sequenceBeforeAdvance,
-											transactionReadOpen,
+											openTransactionKey,
 											sentSequenceId,
 											heldKeys
 										);
@@ -11748,7 +11752,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 													sequenceBeforeAdvance = currentSequenceId;
 													sequenceAdvancedFor = currentSequenceId = key;
 												}
-												transactionReadOpen = next.value.endTxn === false;
+												openTransactionKey = next.value.endTxn === false ? key : 0;
 												if (key > ownLogMaxKeySent) ownLogMaxKeySent = key;
 												await sendAuditRecord(next.value, key);
 												if (closed || wsClosed) return;
@@ -11778,7 +11782,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 												sequenceBeforeAdvance = currentSequenceId;
 												sequenceAdvancedFor = currentSequenceId = key;
 											}
-											transactionReadOpen = auditRecord.endTxn === false;
+											openTransactionKey = auditRecord.endTxn === false ? key : 0;
 											await sendAuditRecord(auditRecord, key);
 											if (closed || wsClosed) return;
 											if (key > auditSubscription.startTime) auditSubscription.startTime = key; // don't double send
