@@ -171,8 +171,7 @@ describe('replication sender yield budget on the main-thread fallback', function
 		assert.deepEqual(sender.sent, []);
 	});
 
-	// a replicate:false row in the cut transaction arms the timer before the withhold
-	it('withholds a cut transaction that armed the timer, and reports progress only up to its key', async () => {
+	it('withholds a cut transaction whose replicate:false row armed the timer, and reports progress only up to its key', async () => {
 		const { state } = sender;
 		const key = 1500;
 		state.sentSequenceId = 800;

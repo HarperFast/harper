@@ -10078,7 +10078,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						let tableById;
 						let currentSequenceId = Infinity; // the last sequence number in the audit log that we have processed, set this with a finite number from the subscriptions
 						let sentSequenceId; // the last sequence number we have sent
-						let withheldKey = 0; // the lowest withheld key; another log can raise the cursor past it after the withhold
+						let withheldKey = 0; // another log can raise the cursor past it after the withhold
 						// The queued frame holds part of a transaction a corrupt frame cut short: sent, the peer would commit half
 						// a source transaction and its cursor would pass the rest, so the whole frame is withheld. A frame whose
 						// every origin read its closing entry is whole, even when another log's cut transaction shares its key.
