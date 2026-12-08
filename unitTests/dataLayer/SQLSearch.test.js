@@ -1919,4 +1919,114 @@ describe('Test SQL Engine', function () {
 			expect(test_result).to.equal(initial_statement_string);
 		});
 	});
+
+	describe('_getData() absent and expired-but-unswept rows', function () {
+		const { table } = require('#src/resources/databases');
+		const EXP_DB = 'dev_sqlsearch_expired';
+		let Expiring;
+		let Partner;
+		let localSandbox;
+
+		before(function () {
+			Expiring = table({
+				table: 'expiring',
+				database: EXP_DB,
+				attributes: [
+					{ name: 'id', isPrimaryKey: true },
+					{ name: 'tag', indexed: true },
+					{ name: 'secret' },
+					{ name: 'expiresAt', expiresAt: true, indexed: true },
+				],
+			});
+			Partner = table({
+				table: 'partner',
+				database: EXP_DB,
+				attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'label' }],
+			});
+		});
+
+		beforeEach(function () {
+			localSandbox = sinon.createSandbox();
+		});
+
+		afterEach(function () {
+			localSandbox.restore();
+		});
+
+		async function seedExpiredFixture() {
+			const past = Date.now() - 10_000;
+			const future = Date.now() + 600_000;
+			await Expiring.put('exp1', { id: 'exp1', tag: 'shared', secret: 'expired-secret', expiresAt: past });
+			await Expiring.put('live1', { id: 'live1', tag: 'shared', secret: 'live-secret', expiresAt: future });
+			await Partner.put('exp1', { id: 'exp1', label: 'partner-exp' });
+			await Partner.put('live1', { id: 'live1', label: 'partner-live' });
+			const unsweptIds = [];
+			for await (const row of Expiring.search({ conditions: [{ attribute: 'tag', value: 'shared' }] })) {
+				unsweptIds.push(row.id);
+			}
+			assert.deepStrictEqual(unsweptIds.sort(), ['exp1', 'live1'], 'expected exp1 to remain unswept before query');
+		}
+
+		it('omits an expired-but-unswept row during a multi-pass SELECT', async function () {
+			await seedExpiredFixture();
+			const getDataSpy = localSandbox.spy(SQLSearch.prototype, '_getData');
+			setupTestInstance(`SELECT id, tag, secret FROM ${EXP_DB}.expiring WHERE tag = 'shared'`);
+
+			const results = await test_instance.search();
+
+			assert.strictEqual(getDataSpy.calledOnce, true, 'expected _getData pass to run');
+			assert.deepStrictEqual(results, [{ id: 'live1', tag: 'shared', secret: 'live-secret' }]);
+		});
+
+		it('treats an expired-but-unswept left-side row as absent in a RIGHT JOIN', async function () {
+			await seedExpiredFixture();
+			const getDataSpy = localSandbox.spy(SQLSearch.prototype, '_getData');
+			setupTestInstance(
+				`SELECT a.id AS aid, a.secret, b.id AS bid, b.label FROM ${EXP_DB}.expiring AS a RIGHT JOIN ${EXP_DB}.partner AS b ON a.id = b.id ORDER BY b.id ASC`
+			);
+
+			const results = await test_instance.search();
+
+			assert.strictEqual(getDataSpy.calledOnce, true, 'expected _getData pass to run');
+			assert.deepStrictEqual(
+				results.map((row) => ({ ...row })),
+				[
+					{ aid: null, secret: null, bid: 'exp1', label: 'partner-exp' },
+					{ aid: 'live1', secret: 'live-secret', bid: 'live1', label: 'partner-live' },
+				]
+			);
+		});
+
+		it('omits an expired-but-unswept right-side row in a RIGHT JOIN', async function () {
+			await seedExpiredFixture();
+			const getDataSpy = localSandbox.spy(SQLSearch.prototype, '_getData');
+			setupTestInstance(
+				`SELECT b.id AS bid, b.label, a.id AS aid, a.secret FROM ${EXP_DB}.partner AS b RIGHT JOIN ${EXP_DB}.expiring AS a ON b.id = a.id ORDER BY a.id ASC`
+			);
+
+			const results = await test_instance.search();
+
+			assert.strictEqual(getDataSpy.calledOnce, true, 'expected _getData pass to run');
+			assert.deepStrictEqual(
+				results.map((row) => ({ ...row })),
+				[{ bid: 'live1', label: 'partner-live', aid: 'live1', secret: 'live-secret' }]
+			);
+		});
+
+		it('skips a row that returns undefined from getDataByHash (concurrent delete)', async function () {
+			await seedExpiredFixture();
+			const originalGetDataByHash = harperBridge.getDataByHash.bind(harperBridge);
+			_getDataByHash_spy.restore();
+			localSandbox.stub(harperBridge, 'getDataByHash').callsFake(async (searchObj) => {
+				const map = await originalGetDataByHash(searchObj);
+				map.set('live1', undefined);
+				return map;
+			});
+
+			setupTestInstance(`SELECT id, tag, secret FROM ${EXP_DB}.expiring WHERE tag = 'shared'`);
+			const results = await test_instance.search();
+
+			assert.deepStrictEqual(results, []);
+		});
+	});
 });
