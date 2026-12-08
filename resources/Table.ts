@@ -404,7 +404,10 @@ type LogPosition = { sequence: number; offset: number };
 const NULL_WITH_TIMESTAMP = new Uint8Array(9);
 NULL_WITH_TIMESTAMP[8] = 0xc0; // null
 const sourceWriteTypes = new Set(['put', 'patch', 'delete', 'publish', 'message', 'invalidate', 'relocate']);
-const loggedMessagesByTransaction = new WeakMap<object, Map<string, Map<string, LogPosition> | null>>();
+const loggedMessagesByTransaction = new WeakMap<
+	object,
+	Map<string, { logged: Map<string, LogPosition> | null; markedFrom: LogPosition | null | undefined }>
+>();
 // the storage-key encoding, so ids the store treats as one key match
 const messageIdentity = (tableId: number, id: Id, version: number) =>
 	`${tableId}:${version}:${toBufferKey(id).toString('latin1')}`;
@@ -15960,18 +15963,21 @@ export function makeTable(options): TableResourceClass {
 		if (txnLogKey === undefined || !nodeId) return false;
 		// an unnamed origin's entries sit in `local` under minted keys, never at its received key
 		if (!auditStore.logById(nodeId)) return false;
-		const markedFrom = abortMarkedFrom(auditStore, nodeId);
-		if (unvouched && markedFrom === null) return false;
 		let byOriginKey = loggedMessagesByTransaction.get(applying);
 		if (!byOriginKey) loggedMessagesByTransaction.set(applying, (byOriginKey = new Map()));
 		const originKey = `${nodeId}:${txnLogKey}`;
-		let logged = byOriginKey.get(originKey);
-		if (logged === undefined)
-			byOriginKey.set(originKey, (logged = loggedMessagesAt(txnLogKey, nodeId, Boolean(markedFrom))));
+		let read = byOriginKey.get(originKey);
+		if (!read) {
+			const markedFrom = abortMarkedFrom(auditStore, nodeId);
+			// not cached, so a vouched message later in the transaction still reads the log
+			if (unvouched && markedFrom === null) return false;
+			read = { logged: loggedMessagesAt(txnLogKey, nodeId, Boolean(markedFrom)), markedFrom };
+			byOriginKey.set(originKey, read);
+		}
+		const { logged, markedFrom } = read;
 		if (!logged) return false;
-		const identity = messageIdentity(tableId, id, version);
-		if (!logged.has(identity)) return false;
-		return !unvouched || markedFrom === undefined || endsAfter(logged.get(identity), markedFrom);
+		if (!unvouched || markedFrom === undefined) return logged.has(messageIdentity(tableId, id, version));
+		return markedFrom !== null && endsAfter(logged.get(messageIdentity(tableId, id, version)), markedFrom);
 	}
 
 	// The exact start is the first entry at the key: when an earlier process wrote that one, a later entry at the same
