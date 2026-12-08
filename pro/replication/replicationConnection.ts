@@ -3444,7 +3444,7 @@ export function cutByCorruptFrame(range: any, key: number): boolean {
 	return range?.corruptFrameStop?.breaks > 0 && range.corruptFrameStop.truncatedVersions?.has(key) === true;
 }
 
-/** A withheld transaction's key must not be reported as sent, so a cursor at or past it goes just below it. */
+/** A withheld transaction's key must not be reported as sent. */
 export function sequenceAfterWithheld(
 	currentSequenceId: number,
 	withheldKey: number,
@@ -10101,7 +10101,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							// a recovery range's key belongs to the receiver's own log, not to the live cursor
 							if (stoppedRange === undefined) {
 								currentSequenceId = sequenceAfterWithheld(currentSequenceId, key, sentSequenceId);
-								if (!(withheldKey > (sentSequenceId || 0)) || key < withheldKey) withheldKey = key;
+								const sent = sentSequenceId || 0;
+								if (key > sent && (!(withheldKey > sent) || key < withheldKey)) withheldKey = key;
 							}
 							return true;
 						};

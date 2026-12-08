@@ -218,6 +218,21 @@ describe('replication sender yield budget on the main-thread fallback', function
 		assert(sender.sent[0][1] < key && sender.sent[0][1] > key - 1, String(sender.sent[0][1]));
 	});
 
+	it('keeps holding a withheld key when a later withhold names one the peer already passed', async () => {
+		const { state } = sender;
+		state.sentSequenceId = 800;
+		state.auditLogIterable = { corruptFrameStop: { breaks: 1, truncatedVersions: new Set([1000, 700]) } };
+		for (const key of [1000, 700]) {
+			state.currentTransaction = { txnLogKey: key, open: new Set([1]) };
+			assert.equal(sender.dropTransactionCutByCorruptFrame(), true);
+		}
+		state.currentSequenceId = 1200;
+		sender.skipAuditRecord();
+		await clock.tickAsync(300);
+		assert.equal(sender.sent.length, 1, JSON.stringify(sender.sent));
+		assert(sender.sent[0][1] < 1000 && sender.sent[0][1] > 999, String(sender.sent[0][1]));
+	});
+
 	it('lets the report pass a withheld key once a sent frame passed it', async () => {
 		const { state } = sender;
 		state.sentSequenceId = 800;
