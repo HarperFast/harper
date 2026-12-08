@@ -136,10 +136,11 @@ A peer that ignored the close therefore filled REST's incoming queue and ended t
   before its first `await`, so in the turn that parsed it: any packet with no CONNECT before it, any
   packet behind a CONNECT that made no session (refused, or still checking its credentials), and a
   second CONNECT (each would start a credential check). Packets behind a CONNECT whose session is
-  being set up wait on it, at most `MAX_PACKETS_BEFORE_SESSION` and `MAX_BYTES_BEFORE_CONNECT` of
-  them. `refuse()` stops the parser mid-message, so the rest is never parsed, and a CONNECT refused
-  with a CONNACK closes the socket (`refuseWithConnack`). Bytes before a complete CONNECT are
-  capped at `MAX_BYTES_BEFORE_CONNECT`. The state is one variable (`admission`).
+  being set up wait on it, at most `MAX_PACKETS_BEFORE_SESSION` of them, and a connection refused
+  meanwhile clears its session so they find none. `refuse()` stops the parser mid-message, so the rest is never parsed, and a CONNECT refused
+  with a CONNACK closes the socket (`refuseWithConnack`). Bytes are counted per read and
+  capped at `MAX_BYTES_BEFORE_CONNECT` until the session is ready. The state is one variable
+  (`admission`).
 - REST chooses a connection's deserializer once, at its first message, so the path extension's type
   is resolved (`pathExtensionContentType`) before the held frames are decoded: `connect()` parses
   the path only afterwards.
@@ -147,7 +148,7 @@ A peer that ignored the close therefore filled REST's incoming queue and ended t
   the message listener and terminates a peer that outlasts `REFUSED_CLOSE_GRACE_MS` or sends more
   than `REFUSED_MAX_DISCARDED_BYTES`. A bare `ws.close()` there reopens the hole. REST also rechecks
   `refused` wherever it rechecks `closed`: the socket is CLOSING, not closed, until the peer answers.
-  Closes an MQTT session makes (`closeSocket`: a CONNECT refused during shutdown, a takeover, a DISCONNECT) and the
+  Closes an MQTT session makes (`closeSocket`: a refused CONNECT, a takeover, a DISCONNECT) and the
   shutdown close in `server/http.ts` stay bare, so a peer that ignores those is read until `ws`'s
   own close timeout.
 - A REST frame that fails to decode closes its connection with 1007 and a fixed reason; a throw from

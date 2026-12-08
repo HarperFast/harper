@@ -574,6 +574,7 @@ export const MAX_PACKETS_BEFORE_SESSION = 1024;
 const AWAITING_CONNECT = 0;
 const CONNECT_RECEIVED = 1;
 const REFUSED = 2;
+const SESSION_READY = 3;
 function newParser() {
 	const parser: any = makeParser({ protocolVersion: 5 });
 	parser.target = null;
@@ -763,7 +764,10 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	}
 	function onMessage(data) {
 		// a destroyed socket can still deliver what it had already read
-		if (admission === REFUSED) return;
+		if (admission === REFUSED) {
+			parser = undefined;
+			return;
+		}
 		if (!midPacket && onlyAcknowledgements(data)) {
 			// a second read in a row that ends between packets: a parser kept for a stream goes back
 			if (parser) {
@@ -794,9 +798,10 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		}
 		// The parser consumes a packet's fixed header before its body arrives, so holding no bytes does not
 		// mean it is between packets; its state counter returns to 0 only once a packet is complete.
-		if (admission !== CONNECT_RECEIVED) {
-			if (admission === AWAITING_CONNECT && (bytesBeforeSession += data.length) > MAX_BYTES_BEFORE_CONNECT)
-				refuse('Received too much data before an MQTT CONNECT');
+		if (admission !== SESSION_READY) {
+			// counted per read, so a packet still arriving is counted too
+			if (admission !== REFUSED && (bytesBeforeSession += data.length) > MAX_BYTES_BEFORE_CONNECT)
+				refuse('Received too much data before the MQTT CONNECT was accepted');
 			if (admission === REFUSED) {
 				// not pooled: it still holds the rest of the message
 				parser = undefined;
@@ -954,10 +959,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		if (session) {
 			if ((session as any).then) {
 				// each waits on the session in a handler of its own, so what may wait is bounded
-				if (
-					++packetsBeforeSession > MAX_PACKETS_BEFORE_SESSION ||
-					(bytesBeforeSession += packet.length) > MAX_BYTES_BEFORE_CONNECT
-				)
+				if (++packetsBeforeSession > MAX_PACKETS_BEFORE_SESSION)
 					return refuse('Received too much data before the MQTT CONNECT was accepted', reading);
 				try {
 					await session;
@@ -1110,12 +1112,17 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 							mqttSettings.sessions.add(session);
 							addClientSession(session);
 							if (disconnected || admission === REFUSED) {
-								// the client left or was refused while this CONNECT waited, and nothing else will end its session
-								session.disconnect(false);
-								mqttSettings.sessions.delete(session);
-								releaseClientSession(session);
+								// the client left or was refused while this CONNECT waited, and nothing else will end its
+								// session; packets waiting on it must see none
+								const ended = session;
+								session = undefined;
+								connection.session = undefined;
+								ended.disconnect(false);
+								mqttSettings.sessions.delete(ended);
+								releaseClientSession(ended);
 								return;
 							}
+							admission = SESSION_READY;
 						} finally {
 							releaseClaim?.();
 						}

@@ -262,6 +262,10 @@ function pathExtensionContentType(resource, target: RequestTarget, request): str
 	}
 }
 
+function logIteratorReturnFailure(error) {
+	harperLogger.warn('Ending the response of a refused WebSocket connection failed:', errorForLog(error));
+}
+
 function unapplied(writeCondition): boolean {
 	return Boolean(writeCondition && !writeCondition.consumed && !writeCondition.optional);
 }
@@ -1008,8 +1012,12 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				refused = true;
 				heldFrames = undefined;
 				onDrain();
-				iterator?.return?.();
 				closeAndStopReading(ws, code, reason, messageListener);
+				try {
+					Promise.resolve(iterator?.return?.()).catch(logIteratorReturnFailure);
+				} catch (error) {
+					logIteratorReturnFailure(error);
+				}
 			};
 			(ws as any).on('message', holdFrame);
 			let iterator;

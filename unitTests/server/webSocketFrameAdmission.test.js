@@ -73,6 +73,7 @@ function mqttListener(settings = {}) {
 		server: { ws: (fn) => ((listener = fn), []), socket: () => ({}), mqtt },
 	});
 	listener.events = mqtt.events;
+	listener.sessions = mqtt.sessions;
 	return listener;
 }
 
@@ -780,6 +781,30 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 				await client.closed;
 				assert.strictEqual(authFailures, 1);
 				assert.ok(parsed <= 2, `parsed ${parsed} CONNECT packets`);
+			});
+
+			it('makes no session for a CONNECT that a second one overtook, nor serves what waited behind it', async () => {
+				const listener = mqttListener();
+				accept = (ws, request) => listener(ws, request, Promise.resolve(), () => {});
+				let connected = 0;
+				listener.events.on('connected', () => connected++);
+				const client = await connectClient('/', 'mqtt');
+				client.removeAllListeners('message');
+				let answers = 0;
+				client.on('message', () => answers++);
+				await new Promise((resolve) => setImmediate(resolve));
+				const connect = connectPacket('frame-admission-overtaken');
+				const subscribe = mqttPacket.generate({
+					cmd: 'subscribe',
+					messageId: 1,
+					subscriptions: [{ topic: 'frame-admission/1', qos: 0 }],
+				});
+				client.send(Buffer.concat([connect, subscribe, connect]));
+
+				await client.closed;
+				await waitFor(() => listener.sessions.size === 0);
+				assert.strictEqual(connected, 0);
+				assert.strictEqual(answers, 0);
 			});
 
 			it('closes a connection whose CONNECT is still incomplete past the byte limit', async () => {
