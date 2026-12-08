@@ -43,6 +43,8 @@ describe('openRocksDatabase storage.rocks config', function () {
 		for (const key of [
 			CONFIG_PARAMS.STORAGE_ROCKS_ARENABLOCKSIZE,
 			CONFIG_PARAMS.STORAGE_ROCKS_WRITEBUFFERMANAGERFLUSHPOLICY,
+			CONFIG_PARAMS.STORAGE_ROCKS_BLOCKCACHESIZE,
+			CONFIG_PARAMS.STORAGE_ROCKS_WRITEBUFFERMANAGERSIZE,
 		]) {
 			priorValues.set(key, env.get(key));
 		}
@@ -128,8 +130,14 @@ describe('openRocksDatabase storage.rocks config', function () {
 	});
 
 	it('sizes the block cache and write buffer manager from total memory when no memory limit applies', function () {
+		env.setProperty(CONFIG_PARAMS.STORAGE_ROCKS_BLOCKCACHESIZE, undefined);
+		env.setProperty(CONFIG_PARAMS.STORAGE_ROCKS_WRITEBUFFERMANAGERSIZE, undefined);
 		const configCalls = [];
-		const restoreConfig = stubMethod(RocksDatabase, 'config', (config) => configCalls.push(config));
+		const originalConfig = RocksDatabase.config;
+		const restoreConfig = stubMethod(RocksDatabase, 'config', (config) => {
+			configCalls.push(config);
+			originalConfig.call(RocksDatabase, config);
+		});
 		// Node 22+ reports no cgroup limit as 0 (always, on macOS)
 		const restoreConstrained = stubMethod(process, 'constrainedMemory', () => 0);
 		try {
@@ -139,6 +147,7 @@ describe('openRocksDatabase storage.rocks config', function () {
 			restoreConfig();
 		}
 		const memoryConfig = configCalls.find((config) => 'blockCacheSize' in config);
+		assert.ok(memoryConfig, 'no RocksDatabase.config call carried blockCacheSize');
 		assert.strictEqual(memoryConfig.blockCacheSize, Math.floor(totalmem() * 0.25));
 		assert.ok(memoryConfig.writeBufferManagerSize > 0);
 	});

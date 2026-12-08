@@ -19,7 +19,6 @@ export interface RocksMemoryConfigInput {
 	configuredCostToCache: unknown;
 	configuredAllowStall: unknown;
 	configuredFlushPolicy: unknown;
-	// availableMemory()
 	availableMemory: number;
 }
 
