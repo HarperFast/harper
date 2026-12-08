@@ -10097,6 +10097,18 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						// no skipped-record update may report this key or past it: another log can advance the cursor
 						// beyond a withheld transaction before it is withheld
 						let lowestWithheldKey = Infinity;
+						// read while the stopped ranges are still bound: a fallback clears them before the timer fires
+						const noteCutKeys = () => {
+							if (
+								(auditLogIterable as any)?.corruptFrameStop?.breaks > 0 ||
+								ownLogRange?.corruptFrameStop?.breaks > 0 ||
+								ownLogCorruptRange?.corruptFrameStop?.breaks > 0
+							)
+								lowestWithheldKey = Math.min(
+									lowestWithheldKey,
+									lowestCutKey([auditLogIterable, ownLogRange, ownLogCorruptRange])
+								);
+						};
 						// The queued frame holds part of a transaction a corrupt frame cut short: sent, the peer would commit half
 						// a source transaction and its cursor would pass the rest, so the whole frame is withheld. A frame whose
 						// every origin read its closing entry is whole, even when another log's cut transaction shares its key.
@@ -10364,16 +10376,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									skippedMessageSequenceUpdateTimer = setTimeout(() => {
 										skippedMessageSequenceUpdateTimer = undefined;
 										if (closed || wsClosed || copying || currentTransaction.txnLogKey) return;
-										// a peer resuming by key would pass the rest of a withheld transaction
-										if (
-											(auditLogIterable as any)?.corruptFrameStop?.breaks > 0 ||
-											ownLogRange?.corruptFrameStop?.breaks > 0 ||
-											ownLogCorruptRange?.corruptFrameStop?.breaks > 0
-										)
-											lowestWithheldKey = Math.min(
-												lowestWithheldKey,
-												lowestCutKey([auditLogIterable, ownLogRange, ownLogCorruptRange])
-											);
+										noteCutKeys();
 										if (currentSequenceId >= lowestWithheldKey) return;
 										// check to see if we are too far behind, but if so, send a sequence update
 										if ((sentSequenceId || 0) + SKIPPED_MESSAGE_SEQUENCE_UPDATE_DELAY / 2 < currentSequenceId) {
@@ -11759,6 +11762,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 											if (key > auditSubscription.startTime) auditSubscription.startTime = key; // don't double send
 										}
 										if (closed || wsClosed) return;
+										noteCutKeys();
 										if (
 											ownLogRange &&
 											ownLogRange === auditLogIterable &&
