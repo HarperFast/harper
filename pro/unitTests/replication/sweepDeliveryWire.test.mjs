@@ -520,6 +520,15 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 		assert.equal(await isBlobComplete(target), false, 'an answer to a timed-out request still wrote the stored file');
 	});
 
+	it('still fails every waiting request when the link closes with a timed-out one in the map', async () => {
+		const { answer } = await servedAnswer();
+		const target = await storedBlob();
+		await assert.rejects(session.getRecord({ ...repairOf(target, answer), timeoutMs: 20 }), /did not answer/);
+		const waiting = session.getRecord({ table: Images, id: 'img' });
+		socket.close();
+		await assert.rejects(waiting, /Connection closed/);
+	});
+
 	it("lets a healthy donor repair the file after another donor's request timed out", async () => {
 		const { answer, chunks } = await servedAnswer();
 		const target = await storedBlob();

@@ -12940,8 +12940,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			while (callbacks.length > 0) callbacks.shift()?.();
 		}
 		blobFileSentCallbacks.clear();
+		// a drain-only entry has no caller left to reject
 		for (const [_id, { reject }] of awaitingResponse) {
-			reject(new Error(`Connection closed ${reasonBuffer?.toString()} ${code}`));
+			reject?.(new Error(`Connection closed ${reasonBuffer?.toString()} ${code}`));
 		}
 		if (Object.keys(repairDeclines).length > 0)
 			logger.warn?.(connectionId, 'blob repair declines for this connection', repairDeclines);
