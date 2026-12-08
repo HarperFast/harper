@@ -254,8 +254,8 @@ function refreshLoadFailures(): Promise<LoadFailureCollection> {
 			if (loadFailuresRefresh !== refresh) return { statuses, message: loadFailureMessage(collected) };
 			const failed = complete || !loadFailures ? collected : [...new Set([...loadFailures.failed, ...collected])];
 			const message = loadFailureMessage(failed);
-			// An incomplete first collection knows nothing of the threads that did not answer, so it is not
-			// trusted for the TTL.
+			// Until one collection has had an answer from every thread, nothing is known of the threads that
+			// did not answer, so the result is not trusted for the TTL.
 			loadFailures = {
 				failed,
 				message,
@@ -270,8 +270,7 @@ function refreshLoadFailures(): Promise<LoadFailureCollection> {
 	return refresh;
 }
 
-// The first read waits for a collection; after that a probe gets the last result while a stale one
-// refreshes in the background, so a thread slow to answer cannot stall it.
+// A thread slow to answer must not stall a health probe once a result is cached.
 function currentLoadFailures(): string | undefined | Promise<string | undefined> {
 	if (!loadFailures) return refreshLoadFailures().then(({ message }) => message);
 	if (!loadFailuresRefresh && performance.now() - loadFailures.at > LOAD_FAILURES_TTL_MS)
@@ -284,7 +283,7 @@ export function resetLoadFailuresCache(): void {
 	loadFailuresRefresh = undefined;
 }
 
-// Reads every thread because get_status runs on the main thread, which never runs `handleApplication`.
+// Reads the other threads because the ones that serve requests are not necessarily this one.
 async function getAvailabilityStatus(): Promise<StatusRecord<'availability'> | undefined> {
 	const stored = (await getStatusTable().get('availability')) as StatusRecord<'availability'> | undefined;
 	if (stored?.status === 'Unavailable') return stored;
