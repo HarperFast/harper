@@ -9711,7 +9711,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						if (!pending) break;
 						const { resolve, reject, tableId, key, table: requestedTable, repair } = pending;
 						const entry = message[2];
-						if (pending.drainOnly) {
+						let inPlaceTargets = !pending.drainOnly && repair && entry && sweepRepairTargets(entry, repair);
+						if (inPlaceTargets && !(await storedRowStillMatches(requestedTable, key, repair)))
+							inPlaceTargets = undefined;
+						// The request may have timed out while the stored row was read.
+						if (pending.drainOnly || awaitingResponse.get(message[1]) !== pending) {
 							awaitingResponse.delete(message[1]);
 							const drained = drainOnlyRequests.indexOf(message[1]);
 							if (drained > -1) drainOnlyRequests.splice(drained, 1);
@@ -9719,9 +9723,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 								discardRecordBlobs({ getBinaryValue: () => entry.value, recordId: key } as any, tableDecoders[tableId]);
 							break;
 						}
-						let inPlaceTargets = repair && entry && sweepRepairTargets(entry, repair);
-						if (inPlaceTargets && !(await storedRowStillMatches(requestedTable, key, repair)))
-							inPlaceTargets = undefined;
 						if (entry?.error) reject(new Error(entry.error));
 						else if (entry && (!tableDecoders[tableId]?.decoder || peerGenerationRefused(tableDecoders[tableId]))) {
 							if (tableDecoders[tableId]?.decoder && entry.value)
@@ -14923,9 +14924,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				// than write anything (an in-place write would hold the file's lock against the next donor).
 				const timer = request.timeoutMs
 					? setTimeout(() => {
-							const pending = awaitingResponse.get(requestId);
-							if (pending) {
-								pending.drainOnly = true;
+							if (awaitingResponse.has(requestId)) {
+								// Only what the drain needs, not the request and its repair targets.
+								awaitingResponse.set(requestId, { drainOnly: true, tableId, key: request.id });
 								drainOnlyRequests.push(requestId);
 								if (drainOnlyRequests.length > MAX_DRAIN_ONLY_REQUESTS)
 									awaitingResponse.delete(drainOnlyRequests.shift());

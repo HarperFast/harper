@@ -499,6 +499,27 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 		assert.equal(socket.readyState, 1);
 	});
 
+	it('drops an answer whose request timed out while the stored row was being read', async () => {
+		const { answer, chunks } = await servedAnswer();
+		const target = await storedBlob();
+		unlinkSync(getFilePathForBlob(target));
+		const slowRowRead = {
+			tableId: Images.tableId,
+			tableName: Images.tableName,
+			primaryStore: {
+				getEntry: async (key) => {
+					await new Promise((resolve) => setTimeout(resolve, 100));
+					return Images.primaryStore.getEntry(key);
+				},
+			},
+		};
+		const pending = session.getRecord({ ...repairOf(target, answer), table: slowRowRead, timeoutMs: 30 });
+		reply(answer, chunks);
+		await assert.rejects(pending, /did not answer/);
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		assert.equal(await isBlobComplete(target), false, 'an answer to a timed-out request still wrote the stored file');
+	});
+
 	it("lets a healthy donor repair the file after another donor's request timed out", async () => {
 		const { answer, chunks } = await servedAnswer();
 		const target = await storedBlob();

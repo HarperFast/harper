@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import { Worker } from 'node:worker_threads';
 import {
 	noteRepairAlive,
+	noteRepairResult,
 	registerRepairOperation,
 	repairBlobsWhereConnected,
 	repairOnWorker,
@@ -178,6 +179,17 @@ describe('repairOnWorker (harper-pro#684)', () => {
 		assert.match(error.message, /exited during blob repair of data/);
 		assert.equal(error.partial.repaired, 1, 'the repairs the worker reported did not ride on the rejection');
 		assert.equal(worker.listenerCount('exit'), 0);
+	});
+
+	it("keeps a pass's reported repairs when the worker answers with an error", async () => {
+		let requestId;
+		const worker = fakeWorker((message) => (requestId ??= message.requestId));
+		const pass = repairOnWorker(worker, 'data');
+		noteRepairAlive({ requestId, progress: { checked: 2, repaired: 1, failed: 0, noConnection: 0 } });
+		noteRepairResult({ requestId, error: 'boom' });
+		const error = await pass.catch((rejection) => rejection);
+		assert.match(error.message, /boom/);
+		assert.equal(error.partial?.repaired, 1, "the error reply dropped the pass's reported repairs");
 	});
 
 	it('keeps waiting on a worker that keeps reporting it is alive', async () => {

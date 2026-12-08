@@ -219,13 +219,14 @@ const repairResolvers = new Map<
 let nextRepairRequestId = 1;
 const sweepsRunning = new Set<string>();
 
-onMessageByType(REPAIR_RESULT, (message) => {
+// The resolver removes itself as it settles, after reading the pass's last reported progress.
+export function noteRepairResult(message: { requestId: number; result?: RepairResult; error?: string }) {
 	const pending = repairResolvers.get(message.requestId);
 	if (!pending) return;
-	repairResolvers.delete(message.requestId);
 	if (message.error !== undefined) pending.reject(new Error(message.error || 'blob repair failed on the worker'));
 	else pending.resolve(message.result);
-});
+}
+onMessageByType(REPAIR_RESULT, noteRepairResult);
 
 export function noteRepairAlive(message: { requestId: number; progress?: RepairResult }) {
 	const pending = repairResolvers.get(message.requestId);
