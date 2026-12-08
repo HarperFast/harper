@@ -111,9 +111,10 @@ describe('cutByCorruptFrame', () => {
 describe('skipped-record progress around a withheld or cut transaction', () => {
 	const stopped = (keys, breaks = 1) => ({ corruptFrameStop: { breaks, truncatedVersions: new Set(keys) } });
 
-	it('collects cut keys only from ranges that stopped at a corrupt frame', () => {
+	it('collects cut keys the sent cursor has not passed, only from a range that stopped at a corrupt frame', () => {
 		const keys = new Set();
-		addCutKeys([undefined, stopped([T + 5, T]), stopped([T - 9], 0), {}], keys);
+		for (const range of [undefined, stopped([T + 5, T]), stopped([T - 9], 0), {}]) addCutKeys(range, keys, T - 1);
+		addCutKeys(stopped([T - 3]), keys, T - 1);
 		assert.deepStrictEqual([...keys].sort(), [T, T + 5]);
 	});
 

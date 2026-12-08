@@ -3445,10 +3445,9 @@ export function cutByCorruptFrame(range: any, key: number): boolean {
 }
 
 /** A cut transaction whose read part was only skipped records is never buffered or withheld, yet can be the cursor. */
-export function addCutKeys(ranges: readonly any[], keys: Set<number>): void {
-	for (const range of ranges)
-		if (range?.corruptFrameStop?.breaks > 0)
-			for (const key of range.corruptFrameStop.truncatedVersions ?? []) keys.add(key);
+export function addCutKeys(range: any, keys: Set<number>, passed = 0): void {
+	if (range?.corruptFrameStop?.breaks > 0)
+		for (const key of range.corruptFrameStop.truncatedVersions ?? []) if (key > passed) keys.add(key);
 }
 
 /**
@@ -10118,12 +10117,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						const heldKeys = new Set<number>();
 						// read while the stopped ranges are still bound: a fallback clears them before the timer fires
 						const noteCutKeys = () => {
-							if (
-								(auditLogIterable as any)?.corruptFrameStop?.breaks > 0 ||
-								ownLogRange?.corruptFrameStop?.breaks > 0 ||
-								ownLogCorruptRange?.corruptFrameStop?.breaks > 0
-							)
-								addCutKeys([auditLogIterable, ownLogRange, ownLogCorruptRange], heldKeys);
+							addCutKeys(auditLogIterable, heldKeys, sentSequenceId);
+							addCutKeys(ownLogRange, heldKeys, sentSequenceId);
+							addCutKeys(ownLogCorruptRange, heldKeys, sentSequenceId);
 						};
 						// The queued frame holds part of a transaction a corrupt frame cut short: sent, the peer would commit half
 						// a source transaction and its cursor would pass the rest, so the whole frame is withheld. A frame whose
@@ -10144,7 +10140,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							);
 							frame.position = frame.encodingStart;
 							currentTransaction.txnLogKey = 0;
-							heldKeys.add(key);
+							// a recovery range's key belongs to the receiver's own log, not to the live cursor
+							if (stoppedRange === undefined) heldKeys.add(key);
 							currentSequenceId = sequenceAfterWithheld(
 								currentSequenceId,
 								key,
