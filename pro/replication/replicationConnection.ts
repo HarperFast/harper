@@ -2496,11 +2496,12 @@ export async function storedRowStillMatches(
 }
 
 /**
- * Queues a file a sweep just wrote in place for reclamation when the stored row no longer references it: a row
- * written after the answer-time check had its old file's reclamation cancelled by the repair's publish. The
+ * Queues a file just repaired in place for reclamation when the stored row no longer references it: a row
+ * written after the repair started had its old file's reclamation cancelled by the repair's publish. The
  * reference generation is taken before the read, so a write that references the file again meanwhile voids it.
  */
 export async function releaseIfUnreferenced(table: any, key: unknown, blob: any): Promise<void> {
+	if (!table?.primaryStore) return;
 	try {
 		const reclaim = captureBlobReclamation(blob);
 		reclaim(collectRetainedFileIds((await table?.primaryStore.getEntry(key))?.value));
@@ -13448,6 +13449,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			!!stream.sweptStream &&
 			liveRepairBlockedBySweep(sweepDelivery, getFileId(repairTarget), stream.blob && getFileId(stream.blob), true);
 		if (!blockedBySweep && stream.blob && inPlaceRepairedBlobs.has(stream.blob)) {
+			// Another record now may reference the repaired file, so the repair can no longer judge it by its own row.
+			if (id !== stream.inPlaceRecordId) stream.inPlaceShared = true;
 			if (!sweepDelivery && stream.sweepSettled) holdForSweepRepair(stream, copyFrameIndex);
 			return stream.blob;
 		}
@@ -13509,6 +13512,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				localBlob = repairTarget;
 				inPlaceRepairedBlobs.add(repairTarget);
 				repairingInPlace = true;
+				stream.inPlaceRecordId = id;
 			}
 		}
 		if (!localBlob) {
@@ -13536,7 +13540,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		if (sweepMinted) (sweepMintedBlobs ??= new WeakSet()).add(localBlob);
 		// The publish cancelled any reclamation queued for this file, so a row rewritten during the write gives it back.
 		if (repairingInPlace)
-			finished = finished.then(() => releaseIfUnreferenced(getDatabases()[databaseName]?.[tableName], id, localBlob));
+			finished = finished.then(
+				() => stream.inPlaceShared || releaseIfUnreferenced(getDatabases()[databaseName]?.[tableName], id, localBlob)
+			);
 		if (finished && !stream.writableEnded && !stream.destroyed) {
 			// The close handler may have swept blobsInFlight before this already-queued record handler
 			// creates and attaches its stream. Without this post-attach ownership check, the orphaned

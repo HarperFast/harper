@@ -457,6 +457,38 @@ describe('repair_blob_data sweep deliveries on a live replication link', functio
 		assert.ok(queued || !existsSync(oldPath), 'the repair kept a file no stored row references');
 	});
 
+	it('keeps a repaired file another record joined, even after the repaired row is rewritten', async () => {
+		const { answer, chunks } = await servedAnswer();
+		const target = await storedBlob();
+		const path = getFilePathForBlob(target);
+		unlinkSync(path);
+		const sweep = session.getRecord({
+			table: Images,
+			id: 'img',
+			blobRepairOnly: true,
+			repairTargets: [target],
+			repairVersion: answer.version,
+			repairOrigin: answer.originNode,
+		});
+		reply(answer, []);
+		const fetched = await sweep;
+		const other = session.getRecord({ table: Images, id: 'other', blobRepairOnly: true });
+		reply(answer, []);
+		await other;
+		await Images.put({ id: 'img', image: createBlob(Buffer.alloc(BLOB_SIZE, 9)) });
+		for (const chunk of chunks) socket.emit('message', encode(chunk));
+		await fetched.blobsSettled;
+		const queued = getBlobHoldStateForTesting(Images.primaryStore.rootStore, getFileId(target)).pendingReclamation;
+		assert.equal(queued, false, 'the repair gave back a file another record joined');
+	});
+
+	it('keeps a repaired file when its table cannot be found', async () => {
+		const target = await storedBlob();
+		await releaseIfUnreferenced(undefined, 'img', target);
+		const queued = getBlobHoldStateForTesting(Images.primaryStore.rootStore, getFileId(target)).pendingReclamation;
+		assert.equal(queued, false, 'a repair with no table to check queued its file for deletion');
+	});
+
 	it('keeps a repaired file that a write references again while the row is being checked', async () => {
 		const target = await storedBlob();
 		const rowReadBeforeTheWrite = {
