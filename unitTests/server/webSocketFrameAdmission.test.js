@@ -12,7 +12,11 @@ testUtils.preTestPrep();
 
 const { credentialRejectionError, deferCredentialRejection } = require('#src/security/deferredAuthentication');
 const { handleApplication: handleRest } = require('#src/server/REST');
-const { handleApplication: handleMqtt, MAX_BYTES_BEFORE_CONNECT } = require('#src/server/mqtt');
+const {
+	handleApplication: handleMqtt,
+	MAX_BYTES_BEFORE_CONNECT,
+	MAX_PACKETS_BEFORE_SESSION,
+} = require('#src/server/mqtt');
 const { Resource } = require('#src/resources/Resource');
 const {
 	PRE_VERDICT_MAX_BYTES,
@@ -524,10 +528,12 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 			accept = (ws, request) => listener(ws, request, Promise.resolve(), () => {});
 			const control = await connectClient('/', 'mqtt');
 			control.removeAllListeners('message');
-			let answered = false;
-			control.on('message', () => (answered = true));
+			let answer;
+			control.on('message', (data) => (answer = data));
 			control.send(connectPacket('frame-admission-control'));
-			await waitFor(() => answered);
+			await waitFor(() => answer);
+			// CONNACK, accepted: so the one session counted below is the control's
+			assert.deepStrictEqual([...answer], [0x20, 2, 0, 0]);
 
 			assert.strictEqual(connected, 1, 'the held CONNECT made no session');
 		});
@@ -686,6 +692,78 @@ describe('WebSocket frames from a connection the server has not admitted', () =>
 				assert.ok(parsed <= 3, `parsed ${parsed} packets behind a refused CONNECT`);
 				assert.ok(!packets.some((packet) => packet.cmd === 'pingresp'));
 				assert.ok(held < HEAP_ALLOWANCE, `the message left ${held} bytes of heap held`);
+			});
+
+			const manyPings = () => {
+				const ping = mqttPacket.generate({ cmd: 'pingreq' });
+				const pings = Buffer.alloc(ping.length * PACKETS);
+				for (let offset = 0; offset < pings.length; offset += ping.length) ping.copy(pings, offset);
+				return pings;
+			};
+
+			it('stops at the first packet behind a CONNECT whose credentials are still being checked', async () => {
+				const listener = mqttListener({ requireAuthentication: true });
+				accept = (ws, request) => listener(ws, request, Promise.resolve(), () => {});
+				const client = await connectClient('/', 'mqtt');
+				client.removeAllListeners('message');
+				let answers = 0;
+				client.on('message', () => answers++);
+				const connect = mqttPacket.generate({
+					cmd: 'connect',
+					protocolId: 'MQTT',
+					protocolVersion: 4,
+					clientId: 'frame-admission-bad-credentials',
+					clean: true,
+					username: 'frame-admission-no-such-user',
+					password: Buffer.from('wrong'),
+				});
+
+				const held = await heapHeldBy(client, Buffer.concat([connect, manyPings()]));
+
+				await client.closed;
+				assert.ok(parsed <= 2, `parsed ${parsed} packets behind a CONNECT with bad credentials`);
+				assert.strictEqual(answers, 0, 'no PINGRESP, and no CONNACK to a connection already ended');
+				assert.ok(held < HEAP_ALLOWANCE, `the message left ${held} bytes of heap held`);
+			});
+
+			it('closes a connection that sends more packets than may wait behind an accepted CONNECT', async () => {
+				const listener = mqttListener();
+				accept = (ws, request) => listener(ws, request, Promise.resolve(), () => {});
+				const client = await connectClient('/', 'mqtt');
+				client.removeAllListeners('message');
+				let pingResponses = 0;
+				const parser = mqttPacket.parser({ protocolVersion: 4 });
+				parser.on('packet', (packet) => packet.cmd === 'pingresp' && pingResponses++);
+				client.on('message', (data) => parser.parse(data));
+
+				const held = await heapHeldBy(
+					client,
+					Buffer.concat([connectPacket('frame-admission-behind-connect'), manyPings()])
+				);
+
+				await client.closed;
+				// the CONNECT, those that may wait, the one that went over, and the CONNACK this test's parser may read
+				assert.ok(parsed <= MAX_PACKETS_BEFORE_SESSION + 3, `parsed ${parsed} packets behind a pending CONNECT`);
+				assert.strictEqual(pingResponses, 0);
+				assert.ok(held < HEAP_ALLOWANCE, `the message left ${held} bytes of heap held`);
+			});
+
+			it('closes the connection after refusing its CONNECT', async () => {
+				const listener = mqttListener({ requireAuthentication: true });
+				accept = (ws, request) => listener(ws, request, Promise.resolve(), () => {});
+				const client = await connectClient('/', 'mqtt');
+				client.removeAllListeners('message');
+				const packets = [];
+				const parser = mqttPacket.parser({ protocolVersion: 4 });
+				parser.on('packet', (packet) => packets.push(packet));
+				client.on('message', (data) => parser.parse(data));
+				await new Promise((resolve) => setImmediate(resolve));
+				client.send(connectPacket('frame-admission-refused-alone'));
+
+				await client.closed;
+				assert.strictEqual(packets.length, 1);
+				assert.strictEqual(packets[0].cmd, 'connack');
+				assert.notStrictEqual(packets[0].returnCode, 0);
 			});
 
 			it('closes a connection at its second CONNECT, and checks no credentials for the rest', async () => {

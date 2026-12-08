@@ -567,8 +567,10 @@ function registerShutdownDisconnect() {
  */
 const idleParsers: any[] = [];
 const MAX_IDLE_PARSERS = 64;
-/** What a connection may send before its CONNECT is complete; a CONNECT's own fields come to far less. */
+/** What a connection may send before its CONNECT is complete, and again behind it until its session is ready. */
 export const MAX_BYTES_BEFORE_CONNECT = 4 * 1024 * 1024;
+/** The packets that may wait behind a CONNECT whose session is still being set up. */
+export const MAX_PACKETS_BEFORE_SESSION = 1024;
 const AWAITING_CONNECT = 0;
 const CONNECT_RECEIVED = 1;
 const REFUSED = 2;
@@ -744,17 +746,17 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	let midPacket = false;
 	let lastReadStraddled = false;
 	let parserSettings = PARSER_SETTINGS[5];
-	// A connection has no session until its CONNECT, so until then it gets no work beyond parsing that one packet:
-	// whatever else it sends first ends it, in the turn that parsed it and with nothing waiting on it.
-	// One variable, read once per read: each connection's state is its own closure, so every one a read touches
-	// is a memory load of its own across thousands of connections.
+	// A connection has no session until its CONNECT is accepted, and until then what it sends is refused or bounded
+	// (server/serverHelpers/DESIGN.md, "A connection the server has not admitted costs only bounded bytes").
 	let admission = AWAITING_CONNECT;
-	let bytesBeforeConnect = 0;
+	let bytesBeforeSession = 0;
+	let packetsBeforeSession = 0;
 	/** `reading` is the parser inside parse(), which stops there: one message can hold millions of packets. */
 	function refuse(reason: string, reading?: any) {
+		// also when a refused CONNECT has already ended the connection, and its CONNACK is still going out
+		if (reading) reading.error = new Error(reason);
 		if (admission === REFUSED) return;
 		admission = REFUSED;
-		if (reading) reading.error = new Error(reason);
 		mqttLog.info?.(reason + ', closing connection');
 		if (socket?.destroy) socket.destroy();
 		else socket?.terminate();
@@ -793,7 +795,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		// The parser consumes a packet's fixed header before its body arrives, so holding no bytes does not
 		// mean it is between packets; its state counter returns to 0 only once a packet is complete.
 		if (admission !== CONNECT_RECEIVED) {
-			if (admission === AWAITING_CONNECT && (bytesBeforeConnect += data.length) > MAX_BYTES_BEFORE_CONNECT)
+			if (admission === AWAITING_CONNECT && (bytesBeforeSession += data.length) > MAX_BYTES_BEFORE_CONNECT)
 				refuse('Received too much data before an MQTT CONNECT');
 			if (admission === REFUSED) {
 				// not pooled: it still holds the rest of the message
@@ -951,6 +953,12 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		}
 		if (session) {
 			if ((session as any).then) {
+				// each waits on the session in a handler of its own, so what may wait is bounded
+				if (
+					++packetsBeforeSession > MAX_PACKETS_BEFORE_SESSION ||
+					(bytesBeforeSession += packet.length) > MAX_BYTES_BEFORE_CONNECT
+				)
+					return refuse('Received too much data before the MQTT CONNECT was accepted', reading);
 				try {
 					await session;
 				} catch {
@@ -1006,32 +1014,22 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 							}
 							emitMqttEvent(mqttSettings, 'auth-failed', packet, socket, error);
 							recordActionBinary(false, 'connection', 'mqtt', 'connect');
-							return generateAndSendPacket({
-								// Send a connection acknowledgment with indication of auth failure
-								cmd: 'connack',
-								...CONNACK_REFUSALS.badCredentials,
-							});
+							return refuseWithConnack(CONNACK_REFUSALS.badCredentials);
 						}
 					}
 					if (!user && mqttSettings.requireAuthentication) {
 						emitMqttEvent(mqttSettings, 'auth-failed', packet, socket);
 						recordActionBinary(false, 'connection', 'mqtt', 'connect');
-						return generateAndSendPacket({
-							// Send a connection acknowledgment with indication of auth failure
-							cmd: 'connack',
-							...CONNACK_REFUSALS.badCredentials,
-						});
+						return refuseWithConnack(CONNACK_REFUSALS.badCredentials);
 					}
 					const refuseConnect = (error, fallback?) => {
 						mqttLog.error?.(error);
 						emitMqttEvent(mqttSettings, 'auth-failed', packet, socket, error);
 						recordActionBinary(false, 'connection', 'mqtt', 'connect');
-						return generateAndSendPacket({
-							// Send a connection acknowledgment with indication of auth failure
-							cmd: 'connack',
-							...connackRefusalFor(error, packet.protocolVersion, fallback),
-						});
+						return refuseWithConnack(connackRefusalFor(error, packet.protocolVersion, fallback));
 					};
+					// refused while its credentials were being checked
+					if (admission === REFUSED) return;
 					try {
 						// TODO: Do we want to prefix the user name to the client id (to prevent collisions when poor ids are used) or is this sufficient?
 						try {
@@ -1111,8 +1109,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 							}
 							mqttSettings.sessions.add(session);
 							addClientSession(session);
-							if (disconnected) {
-								// the client left while this CONNECT waited, and nothing else will end its session
+							if (disconnected || admission === REFUSED) {
+								// the client left or was refused while this CONNECT waited, and nothing else will end its session
 								session.disconnect(false);
 								mqttSettings.sessions.delete(session);
 								releaseClientSession(session);
@@ -1273,6 +1271,17 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 					// Send a subscription acknowledgment
 					cmd: 'disconnect',
 				});
+		}
+		// [MQTT-3.2.2-5]: a refused CONNECT ends the connection, so nothing sent behind it is read
+		function refuseWithConnack(refusal) {
+			// a packet sent behind the CONNECT has already ended the connection
+			if (admission === REFUSED) return;
+			admission = REFUSED;
+			try {
+				generateAndSendPacket({ cmd: 'connack', ...refusal });
+			} finally {
+				closeSocket(socket);
+			}
 		}
 		function generateAndSendPacket(packetData, path?) {
 			sendPacket(send, generate(packetData, mqttOptions), packetMethodName(packetData), path);

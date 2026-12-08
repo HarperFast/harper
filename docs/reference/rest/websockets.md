@@ -97,7 +97,7 @@ A connection's content type comes from the path extension (`.json`, `.cbor`, `.m
 
 A client may send messages as soon as the connection opens, before Harper has authenticated it. Harper holds those messages and delivers them in order once the connection is accepted. <VersionBadge type="changed" version="v5.5.0" /> It holds at most 4 MiB or 1,024 messages for a connection that is not yet accepted, and closes one that sends more with code `1009`. A client that sends large messages on open should wait for the first message from the server, or keep the first messages small.
 
-After Harper refuses a connection with one of these codes, or a resource's response ends, it reads no more messages from that connection. A client that does not answer the close frame within two seconds, or keeps sending, is disconnected.
+After Harper refuses a connection with one of these codes, or a resource's response ends, it reads no more messages from that connection. A client that does not answer the close frame, or keeps sending, is disconnected: within two seconds on the default HTTP server.
 
 MQTT over WebSockets has the same limit before a connection is accepted, and the same disconnect when the credentials sent with the WebSocket upgrade request are rejected. A refusal of the MQTT `CONNECT` packet itself is answered with a `CONNACK`, as described in [MQTT Overview](../mqtt/overview.md).
 

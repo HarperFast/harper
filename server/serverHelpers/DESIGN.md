@@ -131,14 +131,15 @@ A peer that ignored the close therefore filled REST's incoming queue and ended t
   waits on the verdict, which would cost far more than its bytes. The listener is swapped at
   admission, so an admitted message pays nothing for the gate. MQTT's `onSocket` is given the
   principal then (`setUser`), so no packet handler ever waits on it.
-- An admitted MQTT connection is still no session until its CONNECT, and one message can hold
-  millions of packets. `handlePacket` (`server/mqtt.ts`, TCP and WebSocket alike) refuses before
-  its first `await`, so in the turn that parsed it, any packet that is not a CONNECT while none has
-  arrived, any packet behind a CONNECT that made no session, and any second CONNECT (each would
-  start a credential check). `refuse()` stops the parser mid-message, so the rest is never parsed;
-  the connection's state for this is one variable (`admission`), read once per read.
-  Bytes before a complete CONNECT are capped at `MAX_BYTES_BEFORE_CONNECT`. Packets behind an
-  accepted CONNECT whose session is still being set up do wait on it, uncapped (harper#5319).
+- An admitted MQTT connection is still no session until its CONNECT is accepted, and one message
+  can hold millions of packets. `handlePacket` (`server/mqtt.ts`, TCP and WebSocket alike) refuses
+  before its first `await`, so in the turn that parsed it: any packet with no CONNECT before it, any
+  packet behind a CONNECT that made no session (refused, or still checking its credentials), and a
+  second CONNECT (each would start a credential check). Packets behind a CONNECT whose session is
+  being set up wait on it, at most `MAX_PACKETS_BEFORE_SESSION` and `MAX_BYTES_BEFORE_CONNECT` of
+  them. `refuse()` stops the parser mid-message, so the rest is never parsed, and a CONNECT refused
+  with a CONNACK closes the socket (`refuseWithConnack`). Bytes before a complete CONNECT are
+  capped at `MAX_BYTES_BEFORE_CONNECT`. The state is one variable (`admission`).
 - REST chooses a connection's deserializer once, at its first message, so the path extension's type
   is resolved (`pathExtensionContentType`) before the held frames are decoded: `connect()` parses
   the path only afterwards.

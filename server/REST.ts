@@ -989,7 +989,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				try {
 					if (!deserializer)
 						deserializer = getDeserializer(
-							extensionContentType ?? request.requestedContentType ?? request.headers.asObject['content-type'],
+							request.requestedContentType ?? extensionContentType ?? request.headers.asObject['content-type'],
 							false
 						);
 					data = deserializer(body);
@@ -1008,6 +1008,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				refused = true;
 				heldFrames = undefined;
 				onDrain();
+				iterator?.return?.();
 				closeAndStopReading(ws, code, reason, messageListener);
 			};
 			(ws as any).on('message', holdFrame);
