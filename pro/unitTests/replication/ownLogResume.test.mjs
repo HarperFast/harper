@@ -131,6 +131,7 @@ describe('skipped-record progress around a withheld or cut transaction', () => {
 		assert.strictEqual(cursorBelowHeldKeys(T + 300, T - 20, new Set([T])), cursorBelowFloor(T));
 		assert.strictEqual(cursorBelowHeldKeys(T + 300, T + 1, new Set([T])), T + 300, 'a sent frame passed it');
 		assert.strictEqual(cursorBelowHeldKeys(T + 300, T - 20, new Set()), T + 300);
+		assert.strictEqual(cursorBelowHeldKeys(Infinity, undefined, new Set()), Infinity, 'an unset cursor stays unset');
 	});
 
 	it('stays below a transaction still being read, since its rest can yet be cut', () => {

@@ -3461,7 +3461,7 @@ export function cursorBelowHeldKeys(cursor: number, sentSequenceId: number | und
 		if (key <= sent) heldKeys.delete(key);
 		else if (key < lowest) lowest = key;
 	}
-	return lowest <= cursor ? cursorBelowFloor(lowest) : cursor;
+	return lowest !== Infinity && lowest <= cursor ? cursorBelowFloor(lowest) : cursor;
 }
 
 /**
