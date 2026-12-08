@@ -16,8 +16,9 @@ assert(skipStart >= 0 && skipEnd > skipStart && waitStart > skipEnd && waitEnd >
 const skip = source.slice(skipStart, skipEnd);
 const wait = source.slice(waitStart, waitEnd).replace(/};\s*$/, '');
 const dropStart = source.indexOf('const dropTransactionCutByCorruptFrame = (');
-const dropTransaction = source.slice(dropStart, source.indexOf('const sendAuditRecord =', dropStart));
-assert(dropStart >= 0);
+const dropEnd = source.indexOf('const sendAuditRecord =', dropStart);
+assert(dropStart >= 0 && dropEnd > dropStart);
+const dropTransaction = source.slice(dropStart, dropEnd);
 const realPerformanceNow = performance.now.bind(performance);
 
 function createSender() {
