@@ -371,7 +371,7 @@ export class ResourceBridge extends BridgeMethods {
 				// auto-keyed record with the named attributes stripped, returning 200.
 				if (id == undefined) {
 					// Declared as resolving to the id, `create` resolves to the new resource, or to the record on a
-					// `loadAsInstance = false` table. `record` gains a generated key only at commit, after this loop.
+					// `loadAsInstance = false` table.
 					const created: any = await Table.create(record, context);
 					keys.push(Table.loadAsInstance === false ? created?.[Table.primaryKey] : created.getId());
 				} else {
