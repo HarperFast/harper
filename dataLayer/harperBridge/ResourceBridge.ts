@@ -369,6 +369,8 @@ export class ResourceBridge extends BridgeMethods {
 				// write one branch over: `insertUpdateValidate` requires a hash attribute only for
 				// `update`, so such a record takes the `id == undefined → Table.create` path and stored an
 				// auto-keyed record with the named attributes stripped, returning 200.
+				// A default resource's `create` keeps the key it generates off `record`, and the answer reports `record`'s key.
+				if (id == undefined) record[Table.primaryKey] = Table.getNewId();
 				await (id == undefined
 					? Table.create(record, context)
 					: existingRecord && !fullRecord

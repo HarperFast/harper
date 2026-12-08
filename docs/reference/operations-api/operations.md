@@ -245,7 +245,7 @@ Detailed documentation: [REST Querying Reference](../rest/querying.md)
 
 ### `insert`
 
-Inserts one or more records. If a primary key is not provided, a GUID or auto-increment value is generated.
+Inserts one or more records. If a primary key is not provided, a GUID or auto-increment value is generated. The response lists the key of each inserted record in `inserted_hashes`, generated keys included, and the key of each record skipped because it already exists in `skipped_hashes`.
 
 ```json
 {
@@ -271,7 +271,7 @@ Updates one or more records. Primary key must be supplied for each record.
 
 ### `upsert`
 
-Updates existing records and inserts new ones. Matches on primary key if provided.
+Updates existing records and inserts new ones. Matches on primary key if provided. The response lists the key of each record written in `upserted_hashes`, including any key generated for a record sent without one.
 
 ```json
 {
