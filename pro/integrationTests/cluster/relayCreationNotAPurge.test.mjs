@@ -56,9 +56,15 @@ function chain(ctx, auditRetention, env) {
 	const options = (node) => ({
 		config: {
 			analytics: { aggregatePeriod: -1 },
-			// Only the relay purges: an origin that purges its own log can force the relay into a copy,
-			// and the copy appends to the relay's own log
-			logging: { colors: false, stdStreams: false, console: true, level: 'debug', ...(node.relay && auditRetention) },
+			// A suite's retention applies to the relay alone: an origin that purges its own log can force the
+			// relay into a copy, and the copy can append to the relay's own log
+			logging: {
+				colors: false,
+				stdStreams: false,
+				console: true,
+				level: 'debug',
+				...(auditRetention && (node.relay ? auditRetention : { auditRetention: '3d' })),
+			},
 			replication: { port: node.hostname + ':9933', securePort: null, databases: ['data'] },
 			resumeCursorFixture: { package: join(TEST_DIR, 'fixture-resume-cursor') },
 		},
@@ -146,7 +152,7 @@ function chain(ctx, auditRetention, env) {
 	}
 
 	// A copy's rows are readable before the receiver settles it, and the route's full coverage is stored last.
-	// Stopping either end sooner leaves the copy unsettled: a later connection copies again and can write the receiver's log.
+	// Stopping either end sooner leaves it unsettled, so a later connection can copy again and write the receiver's log
 	async function cursorStored(node, source, minSeqId, relayed) {
 		let last;
 		await waitForCondition(
