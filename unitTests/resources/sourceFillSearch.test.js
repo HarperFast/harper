@@ -401,6 +401,30 @@ describe('Source fills from search', function () {
 		assert.deepEqual(calls, []);
 	});
 
+	it('a counted query fills nested forward targets of a paged relationship in its page', async () => {
+		for (const root of ['cr1', 'cr2', 'cr3']) {
+			await Node.put(root, { id: root, name: 'counted nested' });
+			await Node.put(`${root}-child`, {
+				id: `${root}-child`,
+				name: 'counted child',
+				parentId: root,
+				ownerId: `w-${root}`,
+			});
+		}
+		const select = ['id', { name: 'children', limit: 5, select: ['id', { name: 'owner', select: ['label'] }] }];
+		const page = await Node.search({
+			conditions: [{ attribute: 'name', value: 'counted nested' }],
+			select,
+			limit: 1,
+			count: 'exact',
+		});
+		const [first] = Array.from(page);
+		const children = [];
+		for await (const child of first.children) children.push(child);
+		assert.deepEqual(children, [{ id: 'cr1-child', owner: { label: 'owner w-cr1' } }]);
+		assert.deepEqual(ownerCalls, ['w-cr1']);
+	});
+
 	it('a forward relationship to a key the source lacks is empty', async () => {
 		await Node.put('c2', { id: 'c2', name: 'orphan', parentId: 'nowhere' });
 		const query = {

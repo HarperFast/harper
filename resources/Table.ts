@@ -1756,7 +1756,8 @@ interface TableResourceClass {
 	 * @param includeExpired when true, a row past its TTL but not yet swept is treated as a live
 	 * match rather than gone (used by the SQL engine's UPDATE/DELETE row-finder).
 	 * @param sort post-ordering owned by this selection
-	 * @param fillsUncachedKeys false when the read must not fetch a key the cache lacks (a write's row-finder or a join)
+	 * @param fillsUncachedKeys false when the read must not fetch a key the cache lacks (a write's row-finder or a join),
+	 * or a `{ open }` gate that decides it per row
 	 */
 	transformEntryForSelect(
 		select: any,
@@ -9610,8 +9611,11 @@ export function makeTable(options): TableResourceClass {
 					hasSourceGet && ensure_loaded && fillsUncachedKeys && !context?.onlyIfCached && equatesPrimaryKey(conditions);
 				const offset = target.offset || 0;
 				const end = target.limit !== undefined ? offset + (target.limit as number) : undefined;
-				// rows read only to skip (offset) or count (count=exact) must not fetch relationship targets
-				const fillGate = fillsUncachedKeys && (offset > 0 || target.count === 'exact') ? { open: true } : undefined;
+				// opened by pageOnlyFills only for rows the query returns
+				const fillGate =
+					fillsUncachedKeys && (offset > 0 || (target.count === 'exact' && end !== undefined))
+						? { open: true }
+						: undefined;
 				let transformToRecord = (this.constructor as typeof TableResource).transformEntryForSelect(
 					select,
 					context,
@@ -10682,8 +10686,10 @@ export function makeTable(options): TableResourceClass {
 					);
 				}
 			};
-			if (Array.isArray(select)) for (const attribute of select) visitSelected(attribute);
-			else if (select != null) visitSelected(select);
+			if (propertyResolvers) {
+				if (Array.isArray(select)) for (const attribute of select) visitSelected(attribute);
+				else if (select != null) visitSelected(select);
+			}
 			const source = this.source;
 			const resourceClass = this;
 			let selectionStopped = false;
