@@ -92,9 +92,7 @@ async function waitForReplicated(subscriber, peer, id, timeoutMs, description) {
 
 // Fire the stall exactly once, best-effort: the StallWorker endpoint broadcasts to every thread, so whichever
 // worker serves the request arms the stall on the target whether or not its own HTTP response survives the
-// block. The relocation below is the confirmation that it landed. There is no resume request — the injector
-// self-resumes the worker after SELF_RESUME_MS, because while a worker is blocked a reusePort listener cannot
-// reliably route an HTTP request onto a responsive sibling.
+// block. The relocation below is the confirmation that it landed.
 async function stallWorker(subscriber, threadId) {
 	await fetch(`${subscriber.httpURL}/StallWorker/${threadId}`, { signal: AbortSignal.timeout(3_000) }).catch(() => {});
 }
@@ -131,8 +129,6 @@ suite('Stalled-owner subscription relocation (harper#4923)', { timeout: 450_000 
 
 	after(async () => {
 		const nodes = ctx.nodes ?? [];
-		// No stall to release here: the injector self-resumes the worker after SELF_RESUME_MS, so a failed
-		// assertion leaves a blocked worker for at most that long before teardown can stop it.
 		// Settled, not all: one node failing to tear down must not leave the others running.
 		await Promise.all(nodes.map((node) => teardownHarper({ harper: node }).catch(() => {})));
 	});
@@ -169,18 +165,14 @@ suite('Stalled-owner subscription relocation (harper#4923)', { timeout: 450_000 
 		);
 		stalledThreadId = owning.threadId;
 
-		// Block the owning worker's event loop (fire-and-forget; the relocation confirms it landed).
 		await stallWorker(subscriber, stalledThreadId);
 		const stallArmedAt = Date.now();
 
-		// The owner can no longer run its subscription, so the main thread must rebind it onto the responsive
-		// worker: the socket reads connected again on a DIFFERENT thread. Without the fix the thread never moves.
-		// Before it reconnects the socket reads down with the distinct stalled-worker code; capture it.
-		let sawStalledCode = false;
+		// The main thread must rebind the subscription onto the responsive worker: the socket reads connected
+		// again on a DIFFERENT thread. Without the fix the thread never moves.
 		const relocated = await waitForCondition(
 			async (signal) => {
 				const socket = await dataSocket(subscriber, signal);
-				if (socket?.lastConnectionError?.code === WORKER_STALLED_ERROR_CODE) sawStalledCode = true;
 				return socket?.connected === true && socket.threadId !== stalledThreadId ? socket : false;
 			},
 			{
@@ -190,16 +182,20 @@ suite('Stalled-owner subscription relocation (harper#4923)', { timeout: 450_000 
 			}
 		);
 		notEqual(relocated.threadId, stalledThreadId, 'the subscription must have moved off the stalled worker');
+		// Read from the log, not sampled from cluster_status: the code is only visible there for the seconds
+		// between the stamp and the replacement's reconnect.
+		const log = await readLog(subscriber);
 		ok(
-			sawStalledCode,
-			`cluster_status must report the stalled-worker code ${WORKER_STALLED_ERROR_CODE} while the owner is pinned`
+			log.includes(
+				`truth down (code ${WORKER_STALLED_ERROR_CODE}) for subscriptions whose owning worker stopped yielding`
+			),
+			`the subscriber must stamp the stalled-worker code ${WORKER_STALLED_ERROR_CODE} on the pinned link`
 		);
 		ok(
-			/stopped yielding/.test(await readLog(subscriber)),
+			log.includes('is on a worker that stopped yielding; reassigning'),
 			'the subscriber must log that it rebound a subscription off a worker that stopped yielding'
 		);
 
-		// The relocated owner carries fresh writes.
 		await waitForReplicated(
 			subscriber,
 			peer,
@@ -208,11 +204,9 @@ suite('Stalled-owner subscription relocation (harper#4923)', { timeout: 450_000 
 			'a write to replicate on the new owner'
 		);
 
-		// Wait for the injector to self-resume the stalled worker (its Atomics.wait times out after
-		// SELF_RESUME_MS). The old owner's event loop runs again and drains its queue — the retired subscription's
-		// socket close and late connect/disconnect reports, which carry the retired assignment and which the fence
-		// must ignore — and its teardown clears its own status claim, so the subscription must stay on the new
-		// owner and keep replicating.
+		// Once the injector self-resumes the old owner, it drains its queue: the retired subscription's socket
+		// close and late reports, which carry the retired assignment and must be fenced. The subscription must
+		// stay on the new owner and keep replicating.
 		const resumedThreadId = stalledThreadId;
 		stalledThreadId = undefined;
 		const resumeDeadline = stallArmedAt + SELF_RESUME_MS + 3_000; // +3s covers the ~1s arm-to-block skew
@@ -225,12 +219,9 @@ suite('Stalled-owner subscription relocation (harper#4923)', { timeout: 450_000 
 			CONNECT_TIMEOUT_MS,
 			'replication to keep flowing on the new owner after the stalled worker resumes'
 		);
-		// Poll rather than sample once: a retired-owner report arrives after its worker drains its queue, so the
-		// fence only has to hold for the whole window, not at one instant. Assert only the fence — the resumed
-		// owner never takes the subscription back; the link's connectivity is already proven by the after-resume
-		// replication above, and the old owner's socket close can briefly stamp the link DOWN before its
-		// unsubscribe drains (the residual documented in DESIGN item 10), which a per-sample connected check
-		// would flake on. A transient with no socket reads undefined, which is not the resumed thread either.
+		// Assert only that the resumed owner never takes the subscription back, across a window rather than at
+		// one instant. Not `connected`: the old owner's socket close can briefly stamp the link DOWN before its
+		// unsubscribe drains (DESIGN item 10). The fence itself is unit-tested (stalledOwner, sessionSettlement).
 		const fenceDeadline = Date.now() + 5_000;
 		do {
 			const settled = await dataSocket(subscriber);
