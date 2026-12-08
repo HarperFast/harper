@@ -80,6 +80,8 @@ class SQLSearch {
 	has_ordinal: boolean;
 	has_outer_join: boolean;
 	has_expiring_table: boolean;
+	first_pass_limit_applied: boolean;
+	trimmed_first_pass_rows: Record<string, Record<string, any[]>>;
 	hdb_user: any;
 	budget = new EventLoopBudget();
 	/**
@@ -114,6 +116,8 @@ class SQLSearch {
 		this.has_ordinal = false;
 		this.has_outer_join = false;
 		this.has_expiring_table = false;
+		this.first_pass_limit_applied = false;
+		this.trimmed_first_pass_rows = Object.create(null);
 
 		this._getColumns();
 		this._getTables();
@@ -224,7 +228,7 @@ class SQLSearch {
 			this.data[schemaTable] = {};
 			const tableClass = getDatabases()[table.databaseid][table.tableid];
 			if (
-				!tableClass.source?.get &&
+				!tableClass.isCaching &&
 				(tableClass.expirationMS > 0 ||
 					tableClass.evictionMS > 0 ||
 					Boolean(tableClass.attributes?.some((attribute) => attribute.expiresAt)))
@@ -1047,7 +1051,7 @@ class SQLSearch {
 			!this.has_ordinal &&
 			!this.has_aggregator &&
 			!this.statement.group &&
-			!this.has_expiring_table &&
+			!(this.has_expiring_table && this.statement.offset) &&
 			this.statement.limit
 		) {
 			orderClause = 'ORDER BY ' + this.statement.order.toString();
@@ -1068,6 +1072,7 @@ class SQLSearch {
 
 		let limit = '';
 		let offset = '';
+		this.first_pass_limit_applied = Boolean(this.statement.limit && this._canApplyFirstPassLimit());
 		if (this._canApplyFirstPassLimit()) {
 			limit = this.statement.limit ? 'LIMIT ' + this.statement.limit : '';
 			offset = this.statement.offset ? 'OFFSET ' + this.statement.offset : '';
@@ -1103,7 +1108,9 @@ class SQLSearch {
 			}
 
 			for (const hash of hashAttributes) {
-				let keys = Object.keys(this.data[`${hash.schema}_${hash.table}`].__mergedData);
+				const schemaTable = `${hash.schema}_${hash.table}`;
+				const merged = this.data[schemaTable].__mergedData;
+				let keys = Object.keys(merged);
 				let deleteKeys = difference(
 					keys,
 					[...hash.keys].map((key) => key.toString())
@@ -1112,7 +1119,10 @@ class SQLSearch {
 					const pause = this.budget.pause();
 					if (pause) await pause;
 					const key = deleteKeys[i];
-					delete this.data[`${hash.schema}_${hash.table}`].__mergedData[key];
+					if (this.first_pass_limit_applied) {
+						(this.trimmed_first_pass_rows[schemaTable] ??= Object.create(null))[key] = merged[key];
+					}
+					delete merged[key];
 				}
 			}
 		}
@@ -1167,13 +1177,14 @@ class SQLSearch {
 	}
 
 	_canApplyFirstPassLimit(): boolean {
-		// Defer LIMIT/OFFSET to _finalSQL when a table can hide expired rows in _getData, so expired rows are not counted toward the page window.
+		// With OFFSET on an expiring table, expired rows in the skipped prefix never reach _getData,
+		// so defer OFFSET+LIMIT to _finalSQL. Without OFFSET, apply LIMIT in pass 1 and refill only on a drop.
 		return (
 			!this.has_aggregator &&
 			!this.statement.group &&
 			!this.has_ordinal &&
 			!this.statement.joins &&
-			!this.has_expiring_table
+			!(this.has_expiring_table && this.statement.offset)
 		);
 	}
 
@@ -1214,37 +1225,60 @@ class SQLSearch {
 				// __mergedAttributes when do the final translation of the SQL statement
 				this.data[schemaTable].__mergedAttributes.push(...table.columns);
 
-				const searchObject = {
-					schema: table.schema,
-					table: table.table,
-					hash_values: mergedHashKeys,
-					get_attributes: table.columns,
-					hdb_user: this.hdb_user,
-				};
-
-				const searchResult = await harperBridge.getDataByHash(searchObject);
 				const tableColsLength = table.columns.length;
 				const relationshipColumns = this.data[schemaTable].__relationshipColumns;
 				const asData = relationshipColumns && table.columns.map((column) => relationshipColumns.has(column));
 
-				for (let i = 0, len = mergedHashKeys.length; i < len; i++) {
-					const pause = this.budget.pause();
-					if (pause) await pause;
-					const theId = mergedHashKeys[i];
-					const theRow = searchResult.get(theId);
-					if (theRow == null) {
-						// get() hides expired rows on tables without a source, and a row can be deleted concurrently.
-						delete mergedData[mergedKeys[i]];
-						continue;
+				const populateRows = async (keys: string[], hashKeys: any[]): Promise<boolean> => {
+					const searchObject = {
+						schema: table.schema,
+						table: table.table,
+						hash_values: hashKeys,
+						get_attributes: table.columns,
+						hdb_user: this.hdb_user,
+					};
+					const searchResult = await harperBridge.getDataByHash(searchObject);
+					let dropped = false;
+					for (let i = 0, len = hashKeys.length; i < len; i++) {
+						const pause = this.budget.pause();
+						if (pause) await pause;
+						const theRow = searchResult.get(hashKeys[i]);
+						if (theRow == null) {
+							// get() hides expired rows on tables without a source, and a row can be deleted concurrently.
+							delete mergedData[keys[i]];
+							dropped = true;
+							continue;
+						}
+						for (let j = 0; j < tableColsLength; j++) {
+							const val = table.columns[j];
+							let attrVal = theRow[val] === undefined ? null : theRow[val];
+							if (asData?.[j]) attrVal = relatedRecordData(attrVal);
+							mergedData[keys[i]].push(attrVal);
+						}
 					}
-					for (let j = 0; j < tableColsLength; j++) {
-						const val = table.columns[j];
-						let attrVal = theRow[val] === undefined ? null : theRow[val];
-						if (asData?.[j]) attrVal = relatedRecordData(attrVal);
-						mergedData[mergedKeys[i]].push(attrVal);
+					return dropped;
+				};
+
+				const dropped = await populateRows(mergedKeys, mergedHashKeys);
+				const trimmed =
+					dropped && this.first_pass_limit_applied ? this.trimmed_first_pass_rows[schemaTable] : undefined;
+				if (trimmed) {
+					const refillKeys = [];
+					const refillHashKeys = [];
+					for (let key in trimmed) {
+						const pause = this.budget.pause();
+						if (pause) await pause;
+						mergedData[key] = trimmed[key];
+						refillKeys.push(key);
+						refillHashKeys.push(trimmed[key][0]);
 					}
+					if (refillKeys.length > 0) {
+						await populateRows(refillKeys, refillHashKeys);
+					}
+					this.first_pass_limit_applied = false;
 				}
 			}
+			this.trimmed_first_pass_rows = Object.create(null);
 		} catch (e) {
 			log.error('Error thrown from getDataByHash function in SQLSearch class method getData.');
 			log.error(e);
@@ -1317,7 +1351,7 @@ class SQLSearch {
 
 		//if we processed the offset in first sql pass it will force it again which will cause no records to be returned
 		// this deletes the offset and also the limit if they were already run in the first pass
-		if (this.statement.limit && this._canApplyFirstPassLimit()) {
+		if (this.statement.limit && this.first_pass_limit_applied) {
 			delete this.statement.limit;
 			delete this.statement.offset;
 		}
