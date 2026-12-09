@@ -54,6 +54,10 @@ const PREDICATES = [
 	["big = '9.007199254740993e15'", [6], false],
 	["big < '9007199254740993.5'", [1, 2, 3, 4, 5, 6], false],
 	["big > '9007199254740992.5'", [6, 7], false],
+	["big = '100.5'", [], false],
+	["big = '99.9999999999999999999'", [], false],
+	["big <= '99.9999999999999999999'", [1, 2, 3], false],
+	["big BETWEEN '8.5' AND '100.0'", [2, 3, 4], false],
 	["big BETWEEN '9007199254740993' AND '9007199254740993'", [6]],
 	["big = '0x20000000000001'", [6]],
 	['big < 9.5', [1, 2], false],
@@ -108,7 +112,6 @@ describe('BigInt values on the v2 SQL engine', function () {
 		else process.env.HARPER_SQL_ENGINE = originalEngine;
 	});
 
-	// `new` rejects instead of falling back, so a result here is always the v2 executor's.
 	function sql(statement, engine = 'new') {
 		process.env.HARPER_SQL_ENGINE = engine;
 		return runWithOperationAuthorizationBypass(
@@ -190,10 +193,12 @@ describe('BigInt values on the v2 SQL engine', function () {
 			);
 		});
 
-		it('IN (NULL) selects no row, on an indexed or an unindexed column', async () => {
-			for (const column of ['big', 'bigIndexed', 'category']) {
-				const rows = await sql(`SELECT id FROM test.SqlBigintAccount WHERE id < 10 AND ${column} IN (NULL)`);
-				assert.deepStrictEqual(rows, [], column);
+		it('a one-item IN list of NULL or a blank string selects no row, on an indexed or an unindexed column', async () => {
+			for (const column of ['big', 'bigIndexed']) {
+				for (const item of ['NULL', "''", "'  '"]) {
+					const rows = await sql(`SELECT id FROM test.SqlBigintAccount WHERE id < 10 AND ${column} IN (${item})`);
+					assert.deepStrictEqual(rows, [], `${column} IN (${item})`);
+				}
 			}
 		});
 

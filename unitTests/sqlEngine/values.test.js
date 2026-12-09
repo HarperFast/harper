@@ -8,6 +8,7 @@ const {
 	compareNumeric,
 	compareValues,
 	looseEquals,
+	readText,
 	strictEquals,
 	valueKey,
 } = require('#src/sqlEngine/expressions/values');
@@ -200,14 +201,77 @@ describe('sqlEngine value comparison and keys', () => {
 			assert.strictEqual(strictEquals(NaN, NaN), false);
 		});
 
-		it('reads a string as its double up to 2^53, as a number is compared with it', () => {
-			assert.strictEqual(compareBigintToText(4n, '4.0000000000000000001', 4), 0);
-			assert.strictEqual(compareBigintToText(4n, '4.5', 4.5), -1);
-			assert.strictEqual(compareBigintToText(9007199254740991n, '9007199254740991', 9007199254740991), 0);
-			assert.ok(Number.isNaN(compareBigintToText(4n, 'x', NaN)));
+		it('reads a string exactly below 2^53 too, where its double can be another number', () => {
+			const EXACT = [
+				[4n, '4.0000000000000000001', -1],
+				[5n, '4.0000000000000000001', 1],
+				[4n, '4.0', 0],
+				[4n, '4.5', -1],
+				// the double this string reads as is 1700000000000001
+				[1700000000000001n, '1700000000000000.9', 1],
+				[1700000000000000n, '1700000000000000.9', -1],
+				[9007199254740991n, '9007199254740991', 0],
+				[0n, '1e-999999999', -1],
+				[0n, '-1e-999999999', 1],
+				[0n, '0e-999999999', 0],
+				[0n, '0.000', 0],
+				[0n, '-0', 0],
+				[1n, '0.99999', 1],
+				[0n, '-0.5', 1],
+				[-1n, '-0.5', -1],
+				[5n, '.5e1', 0],
+				[5n, '5.', 0],
+			];
+			for (const [big, text, expected] of EXACT) {
+				assert.deepStrictEqual(sign(compareValues(big, text)), expected, `${big}n against ${text}`);
+				assert.deepStrictEqual(sign(compareValues(text, big)), sign(-expected), `${text} against ${big}n`);
+				assert.strictEqual(looseEquals(big, text), expected === 0, `${big}n = ${text}`);
+				assert.strictEqual(looseEquals(text, big), expected === 0, `${text} = ${big}n`);
+			}
+			assert.ok(Number.isNaN(compareBigintToText(4n, readText('x'))));
+			assert.strictEqual(compareBigintToText(4n, readText('')), 1);
 		});
 
-		it('reads more distinct strings than it remembers', () => {
+		it('gives a prepared reading the result of reading the string each time', () => {
+			const TEXTS = [
+				'9007199254740993',
+				'9007199254740993.5',
+				'1e30',
+				'1e401',
+				' 100 ',
+				'',
+				'  ',
+				'x',
+				'Infinity',
+				'0x10',
+			];
+			const BIGS = [0n, 16n, 100n, TWO_53 + 1n, 10n ** 30n, 10n ** 401n];
+			for (const text of TEXTS) {
+				const reading = readText(text);
+				for (let pass = 0; pass < 2; pass++) {
+					for (const big of BIGS) {
+						assert.deepStrictEqual(compareValues(big, text, undefined, reading), compareValues(big, text));
+						assert.deepStrictEqual(compareValues(text, big, reading), compareValues(text, big));
+						assert.strictEqual(looseEquals(big, text, undefined, reading), looseEquals(big, text));
+						assert.strictEqual(looseEquals(text, big, reading), looseEquals(text, big));
+					}
+				}
+			}
+		});
+
+		it('reads a padded or very long bound in time linear in its length', () => {
+			const started = process.hrtime.bigint();
+			const padding = ' '.repeat(200000);
+			assert.strictEqual(compareValues(5n, `${padding}Infinity`), -1);
+			assert.strictEqual(compareValues(5n, `${padding}-Infinity${padding}`), 1);
+			assert.strictEqual(compareValues(5n, `${padding}6${padding}`), -1);
+			assert.strictEqual(compareValues(5n, `${'0'.repeat(200000)}6`), -1);
+			assert.strictEqual(compareValues(5n, `6.${'0'.repeat(200000)}`), -1);
+			assert.strictEqual(compareValues(5n, `${padding}x`), -1);
+			assert.ok(Number(process.hrtime.bigint() - started) / 1e6 < 5000);
+		});
+
+		it('reads each of many distinct strings', () => {
 			for (let pass = 0; pass < 3; pass++) {
 				for (let i = 0n; i < 40n; i++) {
 					const value = TWO_53 + 1n + 2n * i;

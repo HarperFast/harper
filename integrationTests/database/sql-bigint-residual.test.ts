@@ -12,7 +12,6 @@ const FIXTURE = resolve(import.meta.dirname, 'sql-bigint-residual');
 const TWO_53 = 9007199254740992n;
 const BALANCES = [-100n, 9n, 50n, 100n, TWO_53, TWO_53 + 1n, 10000000000000000n];
 const DUPLICATES = [100n, 100n, TWO_53, TWO_53 + 1n, TWO_53 + 1n, TWO_53 + 1n];
-// JSON carries a BigInt beyond 2^53 as text; the BigInt attribute reads it back exactly
 const ACCOUNTS = [
 	...BALANCES.map((balance, i) => ({ id: i + 1, category: 'a', bigBalance: String(balance), flag: 'seed' })),
 	...DUPLICATES.map((balance, i) => ({ id: i + 11, category: 'd', bigBalance: String(balance), flag: 'seed' })),
