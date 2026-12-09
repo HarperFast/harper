@@ -38,7 +38,7 @@ export class IterableEventQueue<Event extends object = any> extends EventEmitter
 	/**
 	 * `maxQueued` plus the fewest events the consumer has left queued since the limit was set: the queue may grow
 	 * `maxQueued` past the lowest it has been, so a consumer working through a backlog faster than events arrive is
-	 * never closed, and one that falls `maxQueued` events behind is.
+	 * never closed, and one that falls `maxQueued` events behind is. Design note: resources/subscription-queue-limit.md.
 	 */
 	declare queueCeiling: number;
 	constructor() {
