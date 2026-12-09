@@ -7,6 +7,7 @@ const { Resource } = require('#src/resources/Resource');
 const { transaction } = require('#src/resources/transaction');
 const { GenericTrackedObject } = require('#src/resources/tracked');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
+const { waitFor } = require('../waitFor');
 // might want to enable an iteration with NATS being assigned as a source
 describe('Permissions through Resource API', () => {
 	let TestTable, restricted_user, authorized_role, attribute_authorized_role;
@@ -933,9 +934,18 @@ describe('A PUT or PATCH that creates its record needs insert', () => {
 			},
 		};
 		const batch = HeldPolicy.put([{ id: 'batch-held', title: 'replaced' }], { user: both_user, authorize: true });
-		while (!heldContext) await new Promise((resolve) => setImmediate(resolve));
-		heldContext.transaction.timedOut = true;
-		release();
+		let settled = false;
+		batch.then(
+			() => (settled = true),
+			() => (settled = true)
+		);
+		try {
+			await waitFor(() => heldContext || settled, { message: 'the batch never reached the row policy' });
+			assert.ok(heldContext, 'the batch settled without checking the row policy');
+			heldContext.transaction.timedOut = true;
+		} finally {
+			release();
+		}
 		await assert.rejects(batch, /maximum open-transaction time/);
 		assert.deepEqual(puts, []);
 		assert.equal((await WriteTable.get('batch-held')).title, 'stored');

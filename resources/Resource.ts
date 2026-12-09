@@ -48,7 +48,7 @@ const RELATIONSHIPS_LISTED = Symbol.for('harper.relationshipsListed');
 export const SEARCH_AUTHORIZATION = Symbol.for('harper.searchAuthorization');
 export const SEARCH_OPENING = Symbol.for('harper.searchOpening');
 export const WRITE_CONDITION = Symbol('writeCondition');
-// resources whose allowCreate is authorizing the creation of their record, until that check settles
+// held until allowCreate settles, so an override that awaits before calling super still checks insert
 export const recordCreations = new WeakSet<object>();
 
 // a result that can not take a property keeps its opening here; created on first use, so other reads skip it
@@ -760,13 +760,6 @@ function elementTargetFactory(query: any): (id: any) => RequestTarget {
  * Report a fanned-out batch write's outcome only once every element has staged or failed its own
  * write, so the enclosing transaction cannot unwind under one. Rejects with the first failure.
  */
-function settleAfterThrow(results: any[], error: unknown): Promise<never> {
-	return Promise.allSettled(results).then((settled) => {
-		const failed = settled.find((sibling) => sibling.status === 'rejected');
-		throw failed ? (failed as PromiseRejectedResult).reason : error;
-	});
-}
-
 function settleElements(results: any[]): Promise<any[]> {
 	return Promise.allSettled(results).then((settled) => {
 		const values = new Array(settled.length);
@@ -776,6 +769,13 @@ function settleElements(results: any[]): Promise<any[]> {
 			values[index] = element.value;
 		}
 		return values;
+	});
+}
+
+function settleAfterThrow(results: any[], error: unknown): Promise<never> {
+	return Promise.allSettled(results).then((settled) => {
+		const failed = settled.find((sibling) => sibling.status === 'rejected');
+		throw failed ? (failed as PromiseRejectedResult).reason : error;
 	});
 }
 
@@ -1161,23 +1161,25 @@ function putAdmittedElements(
 	request: Context
 ) {
 	const transaction = (request as any).transaction;
-	const targets = new Array(data.length);
-	const admitted = new Array(data.length);
+	// the collection's own authorization may have waited
+	transaction?.assertWritable?.();
+	const targets = [];
+	const admitted = [];
 	let pending = false;
 	try {
-		for (let index = 0; index < data.length; index++) {
-			const element = data[index];
-			const target = (targets[index] = elementTarget(element[primaryKey]));
+		for (const element of data) {
+			const target = elementTarget(element[primaryKey]);
+			targets.push(target);
 			const resource = resourceClass.getResource(target, request, { async: true });
 			const result =
 				typeof resource.then === 'function'
 					? resource.then((resource: any) => {
 							transaction?.assertWritable?.();
-							return when(admitElement(resource, element, request), () => resource);
+							return admitLoaded(resource, element, request);
 						})
-					: when(admitElement(resource, element, request), () => resource);
+					: admitLoaded(resource, element, request);
 			if (typeof result?.then === 'function') pending = true;
-			admitted[index] = result;
+			admitted.push(result);
 		}
 	} catch (error) {
 		return settleAfterThrow(admitted, error);
@@ -1187,6 +1189,11 @@ function putAdmittedElements(
 		transaction?.assertWritable?.();
 		return putElements(resources, data, targets);
 	});
+}
+
+function admitLoaded(resource: any, element: any, context: Context): any {
+	const verdict = admitElement(resource, element, context);
+	return verdict ? verdict.then(() => resource) : resource;
 }
 
 function putElements(resources: any[], data: any[], targets: any[]): Promise<any[]> {
@@ -1202,7 +1209,7 @@ function putElements(resources: any[], data: any[], targets: any[]): Promise<any
 	return settleElements(results);
 }
 
-// the batch passed the collection's insert check; a local miss on a sourced table may be an upstream record
+// the collection check covered insert; a replaced row, or a sourced miss (see createsRecord), also needs update
 function admitElement(resource: any, element: any, context: Context): void | Promise<void> {
 	if (resource.doesExist() === false && !resource.constructor.source) return;
 	let allowed: boolean | Promise<boolean>;
@@ -1211,15 +1218,18 @@ function admitElement(resource: any, element: any, context: Context): void | Pro
 	} catch {
 		throw new AccessViolation(context.user);
 	}
-	return when(
-		allowed,
+	if (typeof (allowed as any)?.then !== 'function') {
+		if (!allowed) throw new AccessViolation(context.user);
+		return;
+	}
+	return (allowed as Promise<boolean>).then(
 		(allowed) => {
 			if (!allowed) throw new AccessViolation(context.user);
 		},
 		() => {
 			throw new AccessViolation(context.user);
 		}
-	) as void | Promise<void>;
+	);
 }
 
 // a table's allowCreate on a record otherwise means writing within it (a POST or publish), which needs update
