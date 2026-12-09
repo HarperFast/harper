@@ -371,7 +371,7 @@ function withheldBigintBound(expr: ExprNode, attributes: IndexedAttribute[] | un
 		name = expr.expr.name;
 		bounds = expr.list;
 	} else if (expr.kind === 'between') {
-		if (expr.expr.kind !== 'column' || expr.negated) return undefined;
+		if (expr.expr.kind !== 'column') return undefined;
 		name = expr.expr.name;
 		bounds = [expr.low, expr.high];
 		nullable = true;
