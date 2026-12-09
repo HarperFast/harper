@@ -1,6 +1,6 @@
 /**
- * PhysicalHashAggregate: groups all input rows in a Map keyed on JSON-serialised
- * group-key values, then finalises accumulators and yields one output row per
+ * PhysicalHashAggregate: groups all input rows in a Map keyed on the `valueKey` of
+ * the group-key values, then finalises accumulators and yields one output row per
  * group.
  *
  * Memory is bounded by maxHashRows (total input rows consumed), after which an
@@ -20,6 +20,7 @@ import type { Row, SqlEngineContext } from '../types.ts';
 import type { PhysicalOp } from './op.ts';
 import type { AggFn, Accumulator } from '../functions/registry.ts';
 import { compileExpr } from '../expressions/compile.ts';
+import { valueKey } from '../expressions/values.ts';
 import { functionRegistry } from '../functions/registry.ts';
 import { EngineUnsupportedError } from '../errors.ts';
 import { EventLoopBudget } from '../../utility/eventLoopBudget.ts';
@@ -106,7 +107,7 @@ async function* runAggregate(
 			throw new EngineUnsupportedError(`aggregate exceeded maxHashRows (${maxHashRows})`);
 		}
 		const keyVals = groupKeyEvals.map((fn) => fn(row));
-		const groupKey = JSON.stringify(keyVals);
+		const groupKey = valueKey(keyVals);
 
 		let entry = groups.get(groupKey);
 		if (!entry) {
