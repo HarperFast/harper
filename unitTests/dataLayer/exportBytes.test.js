@@ -96,4 +96,26 @@ describe('Exporting Bytes values', function () {
 		await saveToLocal(filePath, 'json', [row]);
 		assert.deepStrictEqual(JSON.parse(fs.readFileSync(filePath, 'utf8')), [{ id: 'a', data: tagged(bytes) }]);
 	});
+
+	it('does not modify a record whose toJSON returns the record itself', async function () {
+		const filePath = path.join(dir, 'self.json');
+		const row = {
+			id: 'a',
+			data: bytes,
+			toJSON() {
+				return this;
+			},
+		};
+		await saveToLocal(filePath, 'json', [row]);
+		assert.deepStrictEqual(JSON.parse(fs.readFileSync(filePath, 'utf8')), [{ id: 'a', data: tagged(bytes) }]);
+		assert.strictEqual(row.data, bytes);
+	});
+
+	it('picks the columns of a CSV export from the record, not its toJSON projection', async function () {
+		const filePath = path.join(dir, 'columns.csv');
+		const row = { id: 'a', data: bytes };
+		Object.defineProperty(row, 'toJSON', { value: () => ({ id: 'a', data: bytes, computed: 'x' }) });
+		await saveToLocal(filePath, 'csv', [row]);
+		assert.strictEqual(fs.readFileSync(filePath, 'utf8').split('\n')[0], '"id","data"');
+	});
 });

@@ -159,7 +159,7 @@ export async function saveToLocal(filePath: string, sourceDataFormat: string, da
 			true
 		);
 	}
-	data = encodeBytes(data);
+	data = encodeBytes(data, sourceDataFormat === JSON_TEXT);
 
 	if (sourceDataFormat === JSON_TEXT) {
 		// so a failure never leaves a partial file at the path; an existing file keeps its mode, and a symlink
@@ -272,7 +272,7 @@ export async function export_to_s3(exportObject: any) {
 
 	if (exportObject.format === CSV) {
 		s3Name = exportObject.s3.key + '.csv';
-		stream.pipeline(toCsvStream(encodeBytes(data), data.getColumns?.()), passThrough, () => {});
+		stream.pipeline(toCsvStream(encodeBytes(data, false), data.getColumns?.()), passThrough, () => {});
 	} else if (exportObject.format === JSON_TEXT) {
 		s3Name = exportObject.s3.key + '.json';
 		// Initialize an empty read stream.
@@ -288,7 +288,7 @@ export async function export_to_s3(exportObject: any) {
 		let chunk = '';
 		// Loop through the data and build chunks to push to the read stream.
 		for (const [index, row] of data.entries()) {
-			const record = encodeBytesInRecord(row);
+			const record = encodeBytesInRecord(row, true);
 			let stringChunk = index === dataLength - 1 ? JSON.stringify(record) : JSON.stringify(record) + ',';
 			chunk += stringChunk;
 
@@ -323,15 +323,16 @@ export async function export_to_s3(exportObject: any) {
 }
 
 // JSON and CSV have no binary type: a Bytes value is exported as {"$base64": "..."}, which Bytes writes decode
-function encodeBytes(records: any) {
+// serialized: scan the JSON a record serializes to (JSON output) rather than its own fields (CSV picks its columns from them)
+function encodeBytes(records: any, serialized: boolean) {
 	if (!records || typeof records !== 'object') return records;
 	const asyncIterator = records[Symbol.asyncIterator];
-	if (!asyncIterator && !records[Symbol.iterator]) return encodeBytesInRecord(records);
+	if (!asyncIterator && !records[Symbol.iterator]) return encodeBytesInRecord(records, serialized);
 	const encoded: any = asyncIterator
-		? { [Symbol.asyncIterator]: () => encodeAsyncSteps(records[Symbol.asyncIterator]()) }
+		? { [Symbol.asyncIterator]: () => encodeAsyncSteps(records[Symbol.asyncIterator](), serialized) }
 		: {
 				*[Symbol.iterator]() {
-					for (const record of records) yield encodeBytesInRecord(record);
+					for (const record of records) yield encodeBytesInRecord(record, serialized);
 				},
 			};
 	if (records.getColumns) encoded.getColumns = () => records.getColumns();
@@ -340,8 +341,17 @@ function encodeBytes(records: any) {
 }
 
 // maps each step without adding a promise to a step the source already has in hand
-function encodeAsyncSteps(iterator: any) {
-	const encodeStep = (step: any) => (step.done ? step : { done: false, value: encodeBytesInRecord(step.value) });
+function encodeAsyncSteps(iterator: any, serialized: boolean) {
+	const encodeStep = (step: any) => {
+		if (step.done) return step;
+		try {
+			return { done: false, value: encodeBytesInRecord(step.value, serialized) };
+		} catch (error) {
+			// the consumer stops reading after a failed step and never calls return
+			iterator.return?.();
+			throw error;
+		}
+	};
 	const mapper: any = {
 		next() {
 			const step = iterator.next();
@@ -355,17 +365,13 @@ function encodeAsyncSteps(iterator: any) {
 	return mapper;
 }
 
-function encodeBytesInRecord(record: any) {
-	if (typeof record?.then === 'function') return record.then(encodeBytesInRecord);
+function encodeBytesInRecord(record: any, serialized: boolean) {
+	if (typeof record?.then === 'function') return record.then((row: any) => encodeBytesInRecord(row, serialized));
 	if (!record || typeof record !== 'object' || Array.isArray(record)) return record;
-	// scan what the record serializes to, which can differ from its own fields (computed and enumerable attributes)
 	let source = record;
-	let copied = false;
-	if (typeof record.toJSON === 'function') {
-		source = record.toJSON();
-		copied = true;
-	}
+	if (serialized && typeof record.toJSON === 'function') source = record.toJSON();
 	if (!source || typeof source !== 'object') return source;
+	let copied = false;
 	for (const key of Object.keys(source)) {
 		const value = source[key];
 		let replacement;
@@ -373,6 +379,7 @@ function encodeBytesInRecord(record: any) {
 		else if (Array.isArray(value) && value.some((element) => element instanceof Uint8Array))
 			replacement = value.map((element) => (element instanceof Uint8Array ? toTagged(element) : element));
 		else continue;
+		// toJSON can return the record itself or a frozen object
 		if (!copied) {
 			source = { ...source };
 			copied = true;

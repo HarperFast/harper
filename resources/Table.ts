@@ -18077,37 +18077,49 @@ function decodeBytesObject(value: any): Buffer | undefined {
 		numbers = value.data;
 		length = numbers.length;
 	}
-	// n keys that are all 0..n-1: read 0..n-1 as own values
-	for (let i = 0; i < length; i++) {
-		if (!Object.hasOwn(numbers, i) || !isByte(numbers[i])) return;
-	}
+	// a sparse array is caught at its ends before it can size an allocation
+	if (length > 0 && !(isOwnByte(numbers, 0) && isOwnByte(numbers, length - 1))) return;
+	// n keys that are all 0..n-1; each value is read once, so the bytes are the ones that were checked
 	const bytes = Buffer.allocUnsafe(length);
-	for (let i = 0; i < length; i++) bytes[i] = numbers[i];
+	for (let i = 0; i < length; i++) {
+		if (!Object.prototype.propertyIsEnumerable.call(numbers, i)) return;
+		const byte = numbers[i];
+		if (!isByte(byte)) return;
+		bytes[i] = byte;
+	}
 	return bytes;
+}
+function isOwnByte(numbers: any, index: number) {
+	return Object.prototype.propertyIsEnumerable.call(numbers, index) && isByte(numbers[index]);
 }
 /**
  * The value of a CSV cell for a Bytes attribute: an exported cell (a JSON form of Bytes, or a JSON array of them for an
- * array of Bytes) is decoded, any other text stays text. A cell that parses as an object but is not a form throws, so the
- * load fails before it writes a row.
+ * array of Bytes) is decoded, any other text stays text. A cell that is meant as a form but malformed throws, so the load
+ * fails before it writes a row.
  */
 export function decodeBytesCell(value: any, attribute: any): any {
 	if (typeof value !== 'string') return value;
+	const text = value.trim();
 	const elementCell = attribute.type === 'array' && attribute.elements?.type === 'Bytes';
-	if (elementCell ? !(value.startsWith('[') && value.endsWith(']')) : !(value.startsWith('{') && value.endsWith('}')))
+	if (elementCell ? !(text.startsWith('[') && text.endsWith(']')) : !(text.startsWith('{') && text.endsWith('}')))
 		return value;
 	let parsed;
 	try {
-		parsed = JSON.parse(value);
+		parsed = JSON.parse(text);
 	} catch {
 		return value;
 	}
 	const decodeForm = (form: any) => {
-		if (!form || typeof form !== 'object' || ArrayBuffer.isView(form)) return form;
 		const decoded = decodeBytesObject(form);
 		if (!decoded) throw new ClientError(`Invalid Bytes value ${stringify(form)} in attribute ${attribute.name}`);
 		return decoded;
 	};
-	return elementCell ? (Array.isArray(parsed) ? parsed.map(decodeForm) : value) : decodeForm(parsed);
+	if (elementCell) return Array.isArray(parsed) ? parsed.map(decodeForm) : value;
+	// an object that is none of the forms is ordinary text
+	return isBytesForm(parsed) ? decodeForm(parsed) : value;
+}
+function isBytesForm(value: any) {
+	return Object.hasOwn(value, '$base64') || (value.type === 'Buffer' && 'data' in value) || Object.hasOwn(value, '0');
 }
 // a scan rather than a regex over the groups, which overflows the stack on a multi-megabyte value
 function decodeBase64(text: any): Buffer | undefined {

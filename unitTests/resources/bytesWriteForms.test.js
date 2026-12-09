@@ -82,6 +82,8 @@ describe('Writing Bytes values from their JSON forms', function () {
 			new Date(0),
 			new Uint16Array([1, 2]),
 			Object.create({ 0: 1 }),
+			Object.defineProperty({ other: true }, '0', { value: 65 }),
+			{ type: 'Buffer', data: new Array(1000) },
 		];
 		for (const value of malformed) {
 			await assert.rejects(
@@ -115,13 +117,19 @@ describe('Writing Bytes values from their JSON forms', function () {
 			assertBytes(first, [0, 1, 2]);
 			assertBytes(second, [9]);
 		});
+		it('decodes a cell with whitespace around it', function () {
+			assertBytes(decodeBytesCell(' {"$base64":"AAEC"} ', bytesAttribute), [0, 1, 2]);
+		});
+		it('leaves an object that is none of the forms as text', function () {
+			assert.strictEqual(decodeBytesCell('{"a":1}', bytesAttribute), '{"a":1}');
+		});
 		it('leaves text as text', function () {
 			assert.strictEqual(decodeBytesCell('Hello', bytesAttribute), 'Hello');
 			assert.strictEqual(decodeBytesCell('{not json}', bytesAttribute), '{not json}');
 			assert.strictEqual(decodeBytesCell(null, bytesAttribute), null);
 		});
 		it('fails a malformed exported cell', function () {
-			for (const cell of ['{"$base64":"!"}', '{"type":"Buffer","data":[256]}', '{"0":256}', '{"a":1}']) {
+			for (const cell of ['{"$base64":"!"}', '{"type":"Buffer","data":[256]}', '{"0":256}']) {
 				assert.throws(
 					() => decodeBytesCell(cell, bytesAttribute),
 					(error) => error.statusCode === 400,
