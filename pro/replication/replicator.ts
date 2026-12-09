@@ -476,10 +476,7 @@ function assignReplicationSource(options) {
 }
 
 const sweptSubscriptionMaps = new Set<Map<string, any>>();
-/**
- * schemaHandler calls listeners after a schema event's closes and before acknowledging it, so a restore's close
- * (which emits no dropDatabase) has retired the subscription before the restore proceeds.
- */
+// schemaHandler calls listeners after an event's closes and before acknowledging it
 export function retireClosedSubscriptionsOnSchemaEvents(subscriptions: Map<string, any>): void {
 	if (sweptSubscriptionMaps.size === 0)
 		schemaHandler.addListener(() => {

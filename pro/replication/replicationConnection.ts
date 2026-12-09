@@ -3035,12 +3035,13 @@ export function registeredDatabaseSubscription(
 	retireDatabaseSubscription(databaseName, subscription, subscriptions);
 }
 
-/** For a connection's setup: its cached subscription unless that is retired or its stores have closed. */
 export function cachedDatabaseSubscription(
 	cached: DatabaseSubscription | undefined,
 	databaseName: string,
 	subscriptions: Map<string, any>
 ): DatabaseSubscription | undefined {
+	// a settled placeholder resolved to a queue that may since have been retired; the registry holds what replaced it
+	if (cached?.then) return subscriptions.get(databaseName) === cached ? activeDatabaseSubscription(cached) : undefined;
 	if (databaseSubscriptionClosed(cached)) retireDatabaseSubscription(databaseName, cached, subscriptions);
 	return activeDatabaseSubscription(cached);
 }
@@ -5916,7 +5917,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	if (tableSubscriptionToReplicator?.then)
 		(tableSubscriptionToReplicator as Promise<any>)
 			.then((sub) => {
-				if (!sub) return;
+				if (!sub || sub.retired) return;
 				tableSubscriptionToReplicator = sub;
 				if (tableSubscriptionToReplicator.auditStore) auditStore = tableSubscriptionToReplicator.auditStore;
 				bindReceivingNodeIds();
@@ -6790,13 +6791,14 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		)
 			return;
 		try {
-			if (closeIfQueueRetired()) return;
-			if (tableSubscriptionToReplicator?.retired)
+			if (tableSubscriptionToReplicator?.retired) {
+				if (closeIfQueueRetired()) return;
 				tableSubscriptionToReplicator = subscriptionForConnection(
 					tableSubscriptionToReplicator,
 					databaseName,
 					dbSubscriptions
 				);
+			}
 			if (!tableSubscriptionToReplicator?.send) {
 				if (attempt < 60) {
 					setTimeout(() => flushRouteState(attempt + 1), 1000).unref();
@@ -7985,7 +7987,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	 * retired, so the retries would otherwise keep reading the placeholder.
 	 */
 	function afterRefusedSend(removalNodeId?: number): void {
-		if (closeIfQueueRetired()) return;
+		if (closeIfQueueRetired(true)) return;
 		const replacement = subscriptionForDatabase(databaseName, dbSubscriptions);
 		tableSubscriptionToReplicator = replacement;
 		if (replacement?.then)
@@ -7998,15 +8000,15 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		if (removalNodeId !== undefined) deferCopyCursorRemoval(removalNodeId);
 		else scheduleRouteStateFlushRetry();
 	}
-	/**
-	 * A registered queue retired under this session belongs to stores that closed (a restore): the session's
-	 * positions and store bindings are that generation's, so it reconnects instead of carrying them to the
-	 * replacement. Only an expired placeholder is re-derived in place.
-	 */
+	// The session's positions and store bindings belong to the retired queue's generation: it reconnects rather than
+	// carry them to a replacement. Only an expired placeholder is re-derived in place.
 	function closeIfQueueRetired(checkStores = false): boolean {
 		const subscription = tableSubscriptionToReplicator;
 		if (!subscription || subscription.then) return false;
-		if (!subscription.retired && !(checkStores && databaseSubscriptionClosed(subscription))) return false;
+		if (!subscription.retired) {
+			if (!checkStores || !databaseSubscriptionClosed(subscription)) return false;
+			retireDatabaseSubscription(databaseName, subscription, dbSubscriptions);
+		}
 		logger.info?.(connectionId, 'the subscription for', databaseName, 'was retired; reconnecting');
 		close(1011, `Subscription for database ${databaseName} was retired`);
 		return true;
@@ -8626,13 +8628,14 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	 * then abandon the message rather than fall through to a `.send()`.
 	 */
 	async function whenSubscriptionResolved(): Promise<boolean> {
-		if (closeIfQueueRetired()) return false;
-		if (tableSubscriptionToReplicator?.retired)
+		if (tableSubscriptionToReplicator?.retired) {
+			if (closeIfQueueRetired()) return false;
 			tableSubscriptionToReplicator = subscriptionForConnection(
 				tableSubscriptionToReplicator,
 				databaseName,
 				dbSubscriptions
 			);
+		}
 		if (!tableSubscriptionToReplicator?.then) return true;
 		// Socket intake is paused for the duration of the wait — see awaitPendingSubscription. Liveness while
 		// paused belongs to the pause-stall watchdog, whose threshold is floored above
@@ -8655,6 +8658,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			return false;
 		}
 		tableSubscriptionToReplicator = resolved;
+		if (closeIfQueueRetired(true)) return false;
 		auditStore ??= resolved.auditStore;
 		return true;
 	}
@@ -10719,6 +10723,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 								);
 								if (!resolvedDatabaseSubscription || closed || wsClosed || connectionSuperseded()) return;
 								tableSubscriptionToReplicator = resolvedDatabaseSubscription;
+								if (closeIfQueueRetired(true)) return;
 								auditStore = tableSubscriptionToReplicator.auditStore;
 								bindReceivingNodeIds();
 								residencySender = subscriptionResidencySender = registerResidencySender(
@@ -14758,12 +14763,12 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		return true;
 	}
 	function setDatabase(databaseName) {
-		tableSubscriptionToReplicator =
-			cachedDatabaseSubscription(tableSubscriptionToReplicator, databaseName, dbSubscriptions) ??
-			registeredDatabaseSubscription(databaseName, dbSubscriptions);
 		if (!checkDatabaseAccess(databaseName)) {
 			throw new Error(`Access to database "${databaseName}" is not permitted`);
 		}
+		tableSubscriptionToReplicator =
+			cachedDatabaseSubscription(tableSubscriptionToReplicator, databaseName, dbSubscriptions) ??
+			registeredDatabaseSubscription(databaseName, dbSubscriptions);
 		if (!tableSubscriptionToReplicator) {
 			logger.warn?.(`No database named "${databaseName}" was declared and registered`);
 		}

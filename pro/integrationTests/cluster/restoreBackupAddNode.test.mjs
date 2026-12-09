@@ -1,13 +1,6 @@
 /**
- * The documented recovery flow: restore a database online on a standalone node, then add a fresh peer without
- * restarting. A restore closes the database on every thread and reloads it under new stores; replication must not
- * keep serving the subscription bound to the closed ones, or every socket for the database closes 1011 with
- * "Database not open" and nothing replicates until a restart. A failed restore (the backup fails verification after
- * the close) reloads the unmodified files, which leaves the same closed subscription behind.
- *
- * Each suite: node A creates `restored.Items` with blob-backed rows, backs it up, writes past the backup, restores
- * (or fails to), and node B joins with `add_node isLeader:true`. Rows and blob hashes must reach B, writes and live
- * SSE events must flow both ways, A must still be the same process, and neither log may report "Database not open".
+ * Restore a database online on a standalone node (or fail to, after the close), then add a fresh peer without
+ * restarting: the restored database must replicate both ways, and no socket may close with "Database not open".
  */
 import { suite, test, before, after } from 'node:test';
 import { deepStrictEqual, equal, match, ok } from 'node:assert';

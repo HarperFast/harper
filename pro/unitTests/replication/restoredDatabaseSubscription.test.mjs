@@ -70,7 +70,6 @@ function declare(database, tableName) {
 	return table({ database, table: tableName, audit: true, attributes: [{ name: 'id', isPrimaryKey: true }] });
 }
 
-/** The ITC close and reload phases one thread runs for an online restore, with no file swap between them. */
 async function restoreInPlace(database, Table) {
 	const databaseDir = Table.primaryStore.rootStore.path;
 	const restoreToken = `${database}-restore`;
@@ -163,6 +162,31 @@ describe('replication subscription across an online restore', function () {
 		assert.strictEqual(socket.closedWith.code, 1011);
 		assert.match(socket.closedWith.reason, /was retired/);
 		assert.deepStrictEqual(streamedIds(socket), []);
+	});
+
+	it('retires a closed queue a live session finds before any sweep, and closes the session', async () => {
+		const database = 'restoredSubscriptionUnsweptSession';
+		const subscriptions = new Map();
+		const Rows = declare(database, 'Rows');
+		setReplicator(database, Rows, { databaseSubscriptions: subscriptions });
+		await until(() => subscriptions.get(database)?.auditStore, 'initial subscription');
+		const stale = subscriptions.get(database);
+		socket = new Socket();
+		replicateOverWS(socket, { databaseSubscriptions: subscriptions }, { name: `${database}-peer`, replicates: true });
+		socket.emit(
+			'message',
+			encode([NODE_NAME, `${database}-peer`, database, [], buildLocalCapabilities(90_000, false, true)])
+		);
+		await until(() => socket.sent.some((frame) => frame[0] === NODE_NAME), 'handshake');
+
+		assert.ok(await closeDatabase(database));
+		requestSubscription(socket, ['Rows']);
+
+		await until(() => socket.closedWith, 'the session to close');
+		assert.match(socket.closedWith.reason, /was retired/);
+		assert.strictEqual(stale.retired, true, 'retired for every session on it, not only this one');
+		assert.strictEqual(subscriptions.has(database), false);
+		resetDatabases();
 	});
 
 	it('leaves no subscription when nothing in the reloaded database replicates', async () => {
