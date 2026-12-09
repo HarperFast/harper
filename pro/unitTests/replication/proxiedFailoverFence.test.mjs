@@ -1,0 +1,91 @@
+/**
+ * A REPLICATION_FAILOVER subscription proxied through another peer reports on that peer's entry, so it is
+ * fenced by its own assignment from the proxied registry, and the reconcile re-places one whose worker exited
+ * or stopped yielding (harper#5189).
+ */
+import assert from 'node:assert';
+import {
+	findStrandedProxiedSubscriptions,
+	isProxiedReport,
+	isRetiredSessionReport,
+	proxiedSubscriptionKey,
+} from '#src/pro/replication/subscriptionManager';
+
+const peerUrl = 'wss://peer:9933';
+const failedUrl = 'wss://failed:9933';
+
+describe('isProxiedReport', () => {
+	it('is a report whose connection dials a peer for another node', () => {
+		assert.strictEqual(isProxiedReport({ url: peerUrl, subscriptionUrl: failedUrl }), true);
+	});
+	it('is not a primary connection’s report, nor one without a subscription url', () => {
+		assert.strictEqual(isProxiedReport({ url: peerUrl, subscriptionUrl: peerUrl }), false);
+		assert.strictEqual(isProxiedReport({ url: peerUrl }), false);
+		assert.strictEqual(isProxiedReport(undefined), false);
+	});
+});
+
+describe('isRetiredSessionReport for proxied reports', () => {
+	const entry = { assignment: 7 };
+	const proxied = (assignment) => ({ url: peerUrl, subscriptionUrl: failedUrl, assignment });
+
+	it('accepts the live proxied subscription’s report, whose assignment is not the entry’s', () => {
+		assert.strictEqual(isRetiredSessionReport(entry, proxied(9), { assignment: 9 }), false);
+	});
+	it('rejects a report from a proxied subscription that was re-placed since', () => {
+		assert.strictEqual(isRetiredSessionReport(entry, proxied(8), { assignment: 9 }), true);
+	});
+	it('rejects a proxied report once its subscription is torn down', () => {
+		assert.strictEqual(isRetiredSessionReport(entry, proxied(8), undefined), true);
+	});
+	it('rejects a proxied report even when it matches the entry’s own assignment', () => {
+		assert.strictEqual(isRetiredSessionReport(entry, proxied(7), { assignment: 9 }), true);
+	});
+	it('accepts a proxied report without an assignment', () => {
+		assert.strictEqual(isRetiredSessionReport(entry, proxied(undefined), undefined), false);
+	});
+	it('still fences a primary report by the entry’s assignment', () => {
+		const primary = { url: peerUrl, subscriptionUrl: peerUrl, assignment: 6 };
+		assert.strictEqual(isRetiredSessionReport(entry, primary, { assignment: 6 }), true);
+		assert.strictEqual(isRetiredSessionReport(entry, { ...primary, assignment: 7 }), false);
+	});
+});
+
+describe('proxiedSubscriptionKey', () => {
+	it('separates databases, relaying peers and proxied nodes', () => {
+		const keys = new Set([
+			proxiedSubscriptionKey('data', peerUrl, failedUrl),
+			proxiedSubscriptionKey('other', peerUrl, failedUrl),
+			proxiedSubscriptionKey('data', failedUrl, peerUrl),
+		]);
+		assert.strictEqual(keys.size, 3);
+	});
+});
+
+describe('findStrandedProxiedSubscriptions', () => {
+	const responsive = { threadId: 1 };
+	const silent = { threadId: 2 };
+	const subscription = (worker, name) => ({
+		database: 'data',
+		node: { name },
+		connectingNode: {},
+		worker,
+		assignment: 1,
+	});
+
+	it('finds those on a worker outside the pool: exited, never placed, or silent', () => {
+		const onResponsive = subscription(responsive, 'a');
+		const onSilent = subscription(silent, 'b');
+		const unplaced = subscription(undefined, 'c');
+		assert.deepStrictEqual(findStrandedProxiedSubscriptions([onResponsive, onSilent, unplaced], [responsive]), [
+			onSilent,
+			unplaced,
+		]);
+	});
+	it('finds none when the pool is empty, so nothing is re-placed with nowhere to go', () => {
+		assert.deepStrictEqual(findStrandedProxiedSubscriptions([subscription(silent, 'b')], []), []);
+	});
+	it('keeps one on a sole silent worker that the pool had to keep', () => {
+		assert.deepStrictEqual(findStrandedProxiedSubscriptions([subscription(silent, 'b')], [silent]), []);
+	});
+});

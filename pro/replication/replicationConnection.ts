@@ -5505,6 +5505,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 				name: this.nodeName,
 				database: this.databaseName,
 				url: this.url,
+				subscriptionUrl: this.subscriptionUrl,
 				finished,
 				assignment: this.assignment,
 			});

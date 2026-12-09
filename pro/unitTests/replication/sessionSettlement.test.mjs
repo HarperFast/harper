@@ -108,7 +108,7 @@ describe('NodeReplicationConnection session settlement (harper-pro#1189)', () =>
 			await connection.connect();
 			// assignment is undefined here: this connection was never placed by a subscribe-to-node that carries one.
 			assert.deepStrictEqual(reports, [
-				{ name: 'peer', database: 'db', url: null, finished: false, assignment: undefined },
+				{ name: 'peer', database: 'db', url: null, subscriptionUrl: undefined, finished: false, assignment: undefined },
 			]);
 			assert.strictEqual(connection.sharedStatus[CONNECTION_STATE_POSITION], CONNECTION_STATE_DOWN);
 			assert.strictEqual(connection.sharedStatus[LAST_ERROR_CODE_POSITION], 0);
@@ -124,7 +124,7 @@ describe('NodeReplicationConnection session settlement (harper-pro#1189)', () =>
 			connection.unsubscribe();
 			await attempt;
 			assert.deepStrictEqual(reports, [
-				{ name: 'peer', database: 'db', url: null, finished: true, assignment: undefined },
+				{ name: 'peer', database: 'db', url: null, subscriptionUrl: undefined, finished: true, assignment: undefined },
 			]);
 			assert.strictEqual(connection.sharedStatus[CONNECTION_STATE_POSITION], CONNECTION_STATE_DOWN);
 			assert.strictEqual(connection.sharedStatus[LAST_ERROR_CODE_POSITION], 1008);
