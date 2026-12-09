@@ -338,6 +338,18 @@ describe('usage licensing', () => {
 				assert.equal((await databases.system.hdb_license.get('same')).__updatedtime__, updatedTime);
 			});
 
+			it('keeps the installed license when another one is signed for its id', async () => {
+				const license = await installSigned('reissued', { reads: 10 });
+				const { __updatedtime__: updatedTime } = await databases.system.hdb_license.get('reissued');
+				const otherLicense = signLicense(signedPayload('reissued', { reads: -1 }));
+
+				await assert.rejects(installUsageLicense(otherLicense, publicKey), /already exists/);
+				const stored = await databases.system.hdb_license.get('reissued');
+				assert.equal(stored.license, license);
+				assert.equal(stored.__updatedtime__, updatedTime);
+				assert.equal((await getActiveLicense(publicKey))?.reads, 10);
+			});
+
 			it('restores stored fields that differ from the signed license', async () => {
 				const license = await installSigned('drifted', { reads: 10 });
 				await databases.system.hdb_license.patch('drifted', { reads: -1, region: 'west' });

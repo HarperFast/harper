@@ -175,7 +175,12 @@ export async function installUsageLicense(license: string, publicKey?: KeyObject
 	}
 	// the optional fields are named so a stale value is cleared
 	const signedFields = { region: null, autoRenew: null, ...validatedLicense, license };
-	if (Object.keys(signedFields).every((field) => (existingLicense[field] ?? null) === signedFields[field])) {
+	const isStored = Object.keys(signedFields).every((field) => (existingLicense[field] ?? null) === signedFields[field]);
+	const hasAnotherLicense =
+		existingLicense.license != null &&
+		existingLicense.license !== license &&
+		readLicense(existingLicense, publicKey) !== undefined;
+	if (isStored || hasAnotherLicense) {
 		throw new ExistingLicenseError(`A usage license with ${id} already exists`);
 	}
 	logger.info?.('Storing the signed usage license over the installed one:', id);
