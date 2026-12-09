@@ -615,44 +615,53 @@ describe('Blob test', () => {
 		setDeletionDelay(500);
 	});
 	it('a record that references a queued file again keeps it (#5309)', async () => {
-		setDeletionDelay(300);
+		setDeletionDelay(0);
 		const payload = randomBytes(20000);
 		await BlobTest.put({ id: 530904, blob: await createBlob(payload) });
 		// resolved before the supersession, the way a concurrent request would hold it
 		const held = await BlobTest.get(530904);
 		const filePath = getFilePathForBlob(held.blob);
-		await BlobTest.put({ id: 530904, blob: await createBlob(randomBytes(20000)) });
-		await BlobTest.put({ id: 530905, blob: held.blob });
-
+		const release = holdBlobFile(held.blob);
+		try {
+			await BlobTest.put({ id: 530904, blob: await createBlob(randomBytes(20000)) });
+			await BlobTest.put({ id: 530905, blob: held.blob });
+		} finally {
+			release();
+			setDeletionDelay(500);
+		}
 		await reclamationBarrier(530906);
 		assert.ok(existsSync(filePath), 'a file a committed record references again is kept');
 		assert.deepEqual(Buffer.from(await (await BlobTest.get(530905)).blob.bytes()), payload);
 
 		await BlobTest.delete(530904);
 		await BlobTest.delete(530905);
-		setDeletionDelay(500);
 	});
 	it('a file superseded again after a reference is reclaimed (#5309)', async () => {
-		setDeletionDelay(300);
+		setDeletionDelay(0);
 		const store = BlobTest.primaryStore.rootStore;
 		await BlobTest.put({ id: 530907, blob: await createBlob(randomBytes(20000)) });
 		const held = await BlobTest.get(530907);
 		const filePath = getFilePathForBlob(held.blob);
-		await BlobTest.put({ id: 530907, blob: await createBlob(randomBytes(20000)) });
 		const state = getBlobHoldStateForTesting(store, getFileId(held.blob));
-		// Another worker's record references the file again, and the file is queued again here, as it is
-		// when that record is superseded, before the first reclamation has drained.
-		state.reference();
-		deleteBlob(held.blob);
-
-		await reclamationBarrier(530908);
+		const release = holdBlobFile(held.blob);
+		try {
+			await BlobTest.put({ id: 530907, blob: await createBlob(randomBytes(20000)) });
+			assert.equal(state.pendingReclamation, true);
+			// Another worker's record references the file again, and the file is queued again here, as it is
+			// when that record is superseded, before the first reclamation has drained.
+			state.reference();
+			deleteBlob(held.blob);
+		} finally {
+			release();
+			setDeletionDelay(500);
+		}
 		await waitFor(() => !existsSync(filePath), {
+			timeout: 8000,
 			message: 'the later supersession is not swallowed by the earlier reference',
 		});
 		await waitFor(() => state.watches === 0);
 
 		await BlobTest.delete(530907);
-		setDeletionDelay(500);
 	});
 	it('watches a file only under the spelling of its id that its path came from', () => {
 		const store = BlobTest.primaryStore.rootStore;
@@ -799,6 +808,19 @@ describe('Blob test', () => {
 			},
 		};
 		assert.throws(() => captureBlobReclamation(failing), /walk failed/);
+		assert.equal(state.watches, 0);
+
+		// the same file in two fields, referenced by another worker between the two
+		const twice = captureBlobReclamation({
+			blob,
+			get again() {
+				state.reference();
+				return blob;
+			},
+		});
+		assert.equal(state.watches, 1);
+		twice();
+		assert.equal(state.pendingReclamation, false, 'the second field does not absorb the reference');
 		assert.equal(state.watches, 0);
 
 		await BlobTest.delete(530911);
