@@ -13,7 +13,7 @@ const {
 	runReclamationHandlers,
 	setAvailableSpaceRatioGetter,
 } = require('#src/server/storageReclamation');
-const { setMainIsWorker } = require('#src/server/threads/manageThreads');
+const { getWorkerIndex, setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { RocksDatabase } = require('../rocksdbBindings.mts').rocksdbBindings();
 const { setTimeout: delay } = require('node:timers/promises');
 
@@ -67,7 +67,10 @@ describe('RocksDB audit cleanup catches up on a backlog', function () {
 	const scratches = [];
 	const opened = [];
 
+	let mainWasWorker;
+
 	before(function () {
+		mainWasWorker = getWorkerIndex() === 0;
 		setMainIsWorker(true);
 	});
 	afterEach(async function () {
@@ -81,6 +84,7 @@ describe('RocksDB audit cleanup catches up on a backlog', function () {
 	});
 	after(function () {
 		setAuditRetention(configuredAuditRetention, 10_000);
+		setMainIsWorker(mainWasWorker);
 	});
 
 	/** Opens an aged store with `purgeLogs` replaced by `purge`, which is handed the options and the real purge. */
@@ -237,6 +241,11 @@ describe('RocksDB audit cleanup catches up on a backlog', function () {
 			afterPurge = true;
 			return purged;
 		});
+		// a log written now has nothing old enough to remove
+		await rootStore.transaction(async (transaction) => {
+			rootStore.useLog('healthy').addEntry(Buffer.alloc(16), transaction.id);
+			rootStore.putSync('healthy', 'written', { transaction });
+		});
 		const useLog = rootStore.useLog;
 		rootStore.useLog = function (name) {
 			const log = useLog.call(this, name);
@@ -247,18 +256,16 @@ describe('RocksDB audit cleanup catches up on a backlog', function () {
 				},
 			};
 		};
-		const delays = [];
-		for (let i = 0; i < 3; i++) {
-			delays.push(await pass());
+		const purging = async (from) => {
+			purged = from ? [join(logDirectory(scratch, from), '1.txnlog')] : [];
+			const next = await pass();
 			afterPurge = false;
-		}
-		assert.deepStrictEqual(delays, [10_000, 20_000, 40_000]);
-
-		purged = [join(logDirectory(scratch, 'unreadable'), '1.txnlog')];
-		assert.strictEqual(await pass(), SHORT_DELAY, 'a purge may have come from the log that cannot say');
-		afterPurge = false;
-		purged = [];
-		assert.strictEqual(await pass(), 80_000, 'and leaves the backoff where it was');
+			return next;
+		};
+		assert.deepStrictEqual([await purging(), await purging(), await purging()], [10_000, 20_000, 40_000]);
+		assert.strictEqual(await purging('healthy'), 80_000, 'a purge from a log that is caught up is not progress');
+		assert.strictEqual(await purging('unreadable'), SHORT_DELAY, 'one from the log that cannot say may be');
+		assert.strictEqual(await purging(), 160_000, 'and it leaves the backoff where it was');
 	});
 
 	it('waits at least four times as long as a pass took before the pass that follows it', async function () {
@@ -391,7 +398,7 @@ describe('RocksDB audit cleanup catches up on a backlog', function () {
 				aged
 			);
 			const expected = [20, 40, 80, 160, 320, 320, 320];
-			result.calls.slice(1).forEach((call, index) => {
+			result.calls.slice(1, expected.length + 1).forEach((call, index) => {
 				assert.ok(
 					call.scheduledAfter >= expected[index] && call.scheduledAfter <= cadence,
 					`pass ${index + 2} was scheduled ${call.scheduledAfter}ms out, expected ${expected[index]}ms: ${JSON.stringify(result.calls)}`

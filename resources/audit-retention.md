@@ -284,8 +284,9 @@ purge stats the file, so the two can disagree; every pass still takes a fresh cu
 syncs the floor before it purges, and a pass the ages wrongly asked for purges nothing and backs off.
 `logsLeftBehind` allows a millisecond for that rounding; the boot purge's `hasPurgeableLogFile` does
 not, because its answer costs a flush. A log whose age cannot be read is skipped, so it does not hide
-another log's backlog, and while one is skipped any purge counts as progress (it may be that log's)
-without clearing the backoff; with no purge and no readable log behind, the ordinary cadence holds.
+another log's backlog, and a purge from a log that was not read as caught up counts as progress (it may
+be the skipped log's) without clearing the backoff; otherwise, with no readable log behind, the ordinary
+cadence holds.
 
 A pass blocks its thread while it purges (the scan budget is per log), and the maintenance owner also
 serves requests. So a delay chosen to drain a backlog is never shorter than `CATCH_UP_IDLE_RATIO` times
