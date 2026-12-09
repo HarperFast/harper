@@ -1624,7 +1624,7 @@ export function assertRestoreTargetNotLmdb(databaseDir: string, databaseName: st
 	const lmdbPath = `${resolve(databaseDir)}.mdb`;
 	if (existsSync(lmdbPath)) {
 		throw new ClientError(
-			`Cannot claim database '${databaseName}': an LMDB database already exists; choose a different target, or stop Harper if it is running and move the conflicting LMDB store to a safe location before retrying. cancel=true withdraws a restart restore if one exists; after replacement has begun, the database stays blocked`,
+			`Cannot claim database '${databaseName}': an LMDB database already exists; choose a different target, or stop Harper if it is running and move the conflicting LMDB store, with this database's blob directories, to a safe location before retrying. cancel=true withdraws a restart restore if one exists; after replacement has begun, the database stays blocked`,
 			409
 		);
 	}
