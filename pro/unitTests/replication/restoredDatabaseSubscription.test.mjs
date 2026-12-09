@@ -9,6 +9,7 @@ import { schemaHandler } from '#src/server/itc/serverHandlers';
 import { Decoder, readAuditEntry } from '#src/resources/auditStore';
 import { buildLocalCapabilities } from '#src/pro/replication/protocolCapabilities';
 import {
+	createPendingDatabaseSubscription,
 	databaseSubscriptions,
 	registeredDatabaseSubscription,
 	replicateOverWS,
@@ -186,6 +187,29 @@ describe('replication subscription across an online restore', function () {
 		assert.strictEqual(stale.retired, true, 'retired for every session on it, not only this one');
 		assert.strictEqual(subscriptions.has(database), false);
 		resetDatabases();
+	});
+
+	it('closes a session whose first subscription resolves to a queue that has already closed', async () => {
+		const database = 'restoredSubscriptionClosedResolution';
+		declare(database, 'Rows');
+		const subscriptions = new Map();
+		const placeholder = createPendingDatabaseSubscription(database, subscriptions);
+		socket = new Socket();
+		replicateOverWS(
+			socket,
+			{ database, subscription: placeholder, databaseSubscriptions: subscriptions },
+			{ name: `${database}-peer`, replicates: true }
+		);
+		const closedQueue = { auditStore: { rootStore: { status: 'closed' } }, send: () => true, close() {} };
+		const replacement = { auditStore: { rootStore: { status: 'open' } }, send: () => true, tableById: [] };
+		subscriptions.set(database, closedQueue);
+		placeholder.ready(closedQueue);
+		subscriptions.set(database, replacement);
+
+		await until(() => socket.closedWith, 'the session to close');
+		assert.match(socket.closedWith.reason, /was retired/);
+		assert.strictEqual(closedQueue.retired, true);
+		assert.strictEqual(subscriptions.get(database), replacement, 'the replacement stays registered');
 	});
 
 	it('leaves no subscription when nothing in the reloaded database replicates', async () => {

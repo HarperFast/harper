@@ -477,7 +477,7 @@ function assignReplicationSource(options) {
 
 const sweptSubscriptionMaps = new Set<WeakRef<Map<string, any>>>();
 let sweepingOnSchemaEvents = false;
-// schemaHandler calls listeners after an event's closes and before acknowledging it
+// schemaHandler calls listeners after a restore's close and before acknowledging it
 export function retireClosedSubscriptionsOnSchemaEvents(subscriptions: Map<string, any>): void {
 	if (!sweepingOnSchemaEvents) {
 		sweepingOnSchemaEvents = true;
