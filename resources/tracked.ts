@@ -535,7 +535,11 @@ function isTracked(value) {
  */
 export function updateAndFreeze(target, changes = target.getChanges?.(), mergeOwnProperties = true) {
 	let mergedUpdatedObject: any;
-	if (!target) return changes;
+	if (!target) {
+		if (!changes) return changes;
+		// no record is an empty base: an operation resolves against it rather than being stored as data
+		target = {};
+	}
 	if (isTracked(target) && target.constructor === Array && !Object.isFrozen(target)) {
 		if (!hasChanges(target)) return (target as any).getRecord();
 		// Materialize a plain array so the stored value retains neither the mutation proxy nor its owner.
