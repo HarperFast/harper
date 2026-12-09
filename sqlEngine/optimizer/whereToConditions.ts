@@ -377,13 +377,14 @@ function withheldBigintBound(expr: ExprNode, attributes: IndexedAttribute[] | un
 		nullable = true;
 	} else return undefined;
 	if (typeOf(name, attributes) !== 'BigInt') return undefined;
+	let withheld = false;
 	for (const bound of bounds) {
 		if (bound.kind !== 'literal') return undefined;
 		const { value } = bound;
 		if (value == null ? nullable : typeof value === 'number' ? Number.isInteger(value) : isIntegerText(value)) continue;
-		return name;
+		withheld = true;
 	}
-	return undefined;
+	return withheld ? name : undefined;
 }
 
 function isIntegerText(value: unknown): boolean {
@@ -528,7 +529,7 @@ function pickColumnAndLiteral(
 function isReadAsWritten(value: unknown, type: string | undefined): boolean {
 	if (value == null) return false;
 	if (typeof value !== 'string' || value.trim() !== '') return true;
-	return type === undefined || type === 'String' || type === 'Any' || type === 'ID';
+	return type === undefined || type === 'String' || type === 'Any' || (type === 'ID' && value !== '');
 }
 
 function typeOf(name: string, attributes: IndexedAttribute[] | undefined): string | undefined {
