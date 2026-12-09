@@ -2,6 +2,7 @@ import { createPublicKey, verify, type KeyObject } from 'node:crypto';
 
 export class PublicKey {
 	pem: string;
+	key?: KeyObject;
 
 	constructor(mode?: string) {
 		if (mode && (mode === 'test' || mode === 'development')) {
@@ -18,7 +19,7 @@ MCowBQYDK2VwAyEAMtpzMn9YfS0fGaDLcAmYQx2OH8kVevwbNyQ1RIj5cvw=
 	}
 
 	getKey() {
-		return createPublicKey(this.pem);
+		return (this.key ??= createPublicKey(this.pem));
 	}
 
 	toString() {

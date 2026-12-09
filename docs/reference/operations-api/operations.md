@@ -2842,7 +2842,7 @@ Returns the instance's Harper version, and `deprecated: true`. It no longer retu
 
 Installs a usage license block. A license is a JWT-like structure (`header.payload.signature`) signed by Harper. Multiple blocks may be installed; earliest blocks are consumed first.
 
-The signed license is stored with the block <VersionBadge type="changed" version="v5.5.0" /> and its signature is checked again each time licenses are read. Installing a block that is already installed changes nothing, with one exception: a block installed by an earlier release, which did not store the signed license, gets it stored and keeps its consumption counts.
+The signed license is stored with the block <VersionBadge type="changed" version="v5.5.0" /> and its signature is checked again each time licenses are read. Installing a block again changes nothing when the stored license and fields already match it. Otherwise the signed license and its fields are written over the stored ones, and the consumption counts are kept. This is how a block installed by an earlier release, which did not store the signed license, gets it.
 
 ```json
 {

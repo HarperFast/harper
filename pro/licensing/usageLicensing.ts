@@ -67,6 +67,7 @@ let licenseWarningIntervalId: NodeJS.Timeout | undefined;
 let unlicensedHeaderRefreshIntervalId: NodeJS.Timeout | undefined;
 let startedOnMainThread = false;
 let usageRecording: Promise<void> = Promise.resolve();
+const rejectedLicenses = new Map<string, unknown>();
 const LICENSE_NAG_PERIOD = 600000; // ten minutes
 const UNLICENSED_HEADER_REFRESH_PERIOD = 60000;
 const UNLICENSED_HEADER: [string, string] = [
@@ -172,7 +173,7 @@ export async function installUsageLicense(license: string, publicKey?: KeyObject
 		logger.info?.('Installing usage license:', validatedLicense);
 		return databases.system.hdb_license.put(id, { ...validatedLicense, license });
 	}
-	// A patch leaves the usage counters alone. The optional fields are named so a stale value is cleared.
+	// the optional fields are named so a stale value is cleared
 	const signedFields = { region: null, autoRenew: null, ...validatedLicense, license };
 	if (Object.keys(signedFields).every((field) => (existingLicense[field] ?? null) === signedFields[field])) {
 		throw new ExistingLicenseError(`A usage license with ${id} already exists`);
@@ -181,10 +182,7 @@ export async function installUsageLicense(license: string, publicKey?: KeyObject
 	return databases.system.hdb_license.patch(id, signedFields);
 }
 
-/**
- * A row that carries its signed license counts as what the signature says, whatever its other columns hold.
- * A row installed before the signed license was stored has nothing to check, and counts as stored.
- */
+/** A row installed before the signed license was stored has nothing to check, and counts as stored. */
 function readLicense(row: StoredLicense, publicKey?: KeyObject): UsageLicense | undefined {
 	if (row.license == null) return row;
 	let signedLicense: ValidatedLicense;
@@ -192,7 +190,11 @@ function readLicense(row: StoredLicense, publicKey?: KeyObject): UsageLicense | 
 		signedLicense = validateLicense(row.license, publicKey);
 		if (signedLicense.id !== row.id) throw new InvalidLicenseError(`License is signed for ${signedLicense.id}`);
 	} catch (error) {
-		logger.warn?.(`Ignoring usage license ${row.id}, its stored license does not verify:`, error.message);
+		// every thread reads the licenses each minute
+		if (rejectedLicenses.get(row.id) !== row.license) {
+			rejectedLicenses.set(row.id, row.license);
+			logger.warn?.(`Ignoring usage license ${row.id}, its stored license does not verify:`, error.message);
+		}
 		return undefined;
 	}
 	const license: StoredLicense = {

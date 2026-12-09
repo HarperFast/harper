@@ -1,6 +1,7 @@
 import { generateKeyPairSync, sign } from 'node:crypto';
 
-export const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+export { publicKey };
 export const otherPrivateKey = generateKeyPairSync('ed25519').privateKey;
 
 const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
