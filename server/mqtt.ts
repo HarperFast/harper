@@ -247,7 +247,10 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 		mqttListeners.push(
 			server.socket(
 				async (socket) => {
-					if (draining) return socket.on('error', logSocketError).end();
+					if (draining) {
+						recordRefusal(MQTT_REASON.SHUTDOWN, 'connect');
+						return socket.on('error', logSocketError).end();
+					}
 					let user;
 					const admission: { provenance?: UserProvenance } = {};
 					emitEvent('connection', socket);

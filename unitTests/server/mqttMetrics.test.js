@@ -343,7 +343,7 @@ describe('MQTT lifecycle analytics over TCP', function () {
 		assert.strictEqual(counted(since, 'mqtt-refused', MQTT_REASON.PROTOCOL_ERROR, 'connect'), 0);
 	});
 
-	it('counts a CONNECT a shutting-down worker turns away as a shutdown refusal', async () => {
+	it('counts connections a shutting-down worker turns away as shutdown refusals', async () => {
 		const since = reports.length;
 		const late = open();
 		await waitFor(() => accepted.length > 0 && !late.socket.connecting);
@@ -352,7 +352,10 @@ describe('MQTT lifecycle analytics over TCP', function () {
 			late.socket.write(connectPacket('late'));
 			await waitFor(() => late.packets.some((packet) => packet.cmd === 'connack'));
 			assert.strictEqual(late.packets.find((packet) => packet.cmd === 'connack').returnCode, 3);
-			await assertCount(since, 1, 'mqtt-refused', MQTT_REASON.SHUTDOWN, 'connect');
+			// a connection that reaches the listener during the drain is ended on arrival
+			const arriving = open();
+			await waitFor(() => arriving.closed);
+			await assertCount(since, 2, 'mqtt-refused', MQTT_REASON.SHUTDOWN, 'connect');
 			assert.strictEqual(counted(since, 'mqtt-disconnect', MQTT_REASON.SHUTDOWN, undefined), 0);
 		} finally {
 			await close();
