@@ -7,19 +7,35 @@ import { pack, unpack } from 'msgpackr';
 import type { Database } from 'lmdb';
 import { server } from '../server/Server.ts';
 import { commitAuditMetadata } from './auditStore.ts';
+import { isReadOnlyMode } from './readOnlyMode.ts';
 
 const REMOTE_NODE_IDS = Symbol.for('remote-ids');
 // Ids index the per-origin log array, which is walked slot by slot, so one far past any minted id is refused.
 const MAX_OWN_NODE_ID = 0xffff;
 /**
  * The id this database stores for its own node. Absent means 0, which every database that never set one
- * uses. An unusable number must fail the open: a silent 0 would relabel every row.
+ * uses. An unusable number is refused: a silent 0 would relabel every row.
  */
 function ownNodeIdOf(record: any): number {
 	const ownNodeId = record.ownNodeId === undefined ? 0 : record.ownNodeId;
 	if (!Number.isSafeInteger(ownNodeId) || ownNodeId < 0 || ownNodeId > MAX_OWN_NODE_ID)
 		throw new Error(`The stored own node id ${ownNodeId} is not an integer from 0 to ${MAX_OWN_NODE_ID}`);
 	return ownNodeId;
+}
+// Only a stored own id came from another database's numbering, where this name's id is a different node's.
+function refuseNameHeldByAnotherId(nameToId: Record<string, number>, nodeName: string, ownNodeId: number) {
+	if (ownNodeId !== 0 && nameToId?.[nodeName] !== undefined && nameToId[nodeName] !== ownNodeId)
+		throw new Error(
+			`Node name ${nodeName} is mapped to node id ${nameToId[nodeName]}, not this database's own node id ${ownNodeId}`
+		);
+}
+/** Run on a root before it is published: a lazy check would first throw inside the detached log replay. */
+export function assertStoredOwnNodeId(rootStore: any) {
+	const stored = rootStore.getBinarySync(REMOTE_NODE_IDS);
+	const record = stored ? unpack(stored) : null;
+	if (!record) return;
+	const ownNodeId = ownNodeIdOf(record);
+	if (ownNodeId !== 0) refuseNameHeldByAnotherId(record.remoteNameToId, getThisNodeName(), ownNodeId);
 }
 function getIdMappingRecord(auditStore) {
 	const stored = auditStore.getBinary(REMOTE_NODE_IDS);
@@ -28,6 +44,8 @@ function getIdMappingRecord(auditStore) {
 	const ownNodeId = ownNodeIdOf(idMappingRecord);
 	idMappingRecord.ownNodeId = ownNodeId;
 	if (idMappingRecord.remoteNameToId[idMappingRecord.nodeName] === ownNodeId) return idMappingRecord;
+	// a read-only database cannot record the takeover; the stored own id answers without it
+	if (isReadOnlyMode()) return idMappingRecord;
 	// Take over the own id inside the mapping transaction: a plain write here would erase another worker's
 	// mint. A previous host name holding it moves to a new id, whose sequence cursor starts from our last one.
 	let reassignedId: number | undefined;
@@ -35,11 +53,7 @@ function getIdMappingRecord(auditStore) {
 		const nodeName = getThisNodeName();
 		reassignedId = undefined;
 		if (nameToId[nodeName] === storedOwnNodeId) return false;
-		// Only a stored own id came from another database's numbering, where this name's id is a different node's.
-		if (storedOwnNodeId !== 0 && nameToId[nodeName] !== undefined)
-			throw new Error(
-				`Node name ${nodeName} is mapped to node id ${nameToId[nodeName]}, not this database's own node id ${storedOwnNodeId}`
-			);
+		refuseNameHeldByAnotherId(nameToId, nodeName, storedOwnNodeId);
 		for (const name in nameToId) {
 			if (nameToId[name] === storedOwnNodeId) {
 				reassignedId = nextNodeId(nameToId);
@@ -161,7 +175,8 @@ export function getThisNodeId(auditStore: any) {
 	if (confirmed?.name === name && performance.now() - confirmed.confirmedAt < THIS_NODE_ID_CONFIRM_MS)
 		return confirmed.id;
 	const record = getIdMappingRecord(auditStore);
-	const id = record.remoteNameToId?.[name];
+	let id = record.remoteNameToId?.[name];
+	if (id !== record.ownNodeId && isReadOnlyMode()) id = record.ownNodeId;
 	if (id === record.ownNodeId) confirmedThisNode.set(auditStore, { name, id, confirmedAt: performance.now() });
 	return id;
 }

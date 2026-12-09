@@ -1,9 +1,11 @@
 const assert = require('node:assert');
+const { rmSync } = require('node:fs');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { pack, unpack } = require('msgpackr');
 const { setupTestDBPath } = require('../testUtils.js');
 const { waitFor } = require('../waitFor.js');
-const { table, closeDatabase, databases } = require('#src/resources/databases');
+const { table, database, closeDatabase, databases, resolveDatabasePath } = require('#src/resources/databases');
+const { __setReadOnlyModeForTest } = require('#src/resources/readOnlyMode');
 const { replayLogs } = require('#src/resources/replayLogs');
 const { Resource } = require('#src/resources/Resource');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
@@ -157,7 +159,7 @@ describe('A node id for this node that is not 0', function () {
 			['null', null],
 			['not a safe integer', 2 ** 53],
 		]) {
-			it(`refuses to open on a stored own id that is ${label}`, () => {
+			it(`refuses a stored own id that is ${label}`, () => {
 				useNodeName(SELF);
 				const Node = openTable(`ownid${++sequence}`);
 				storeMapping(Node.auditStore, { remoteNameToId: { [SOURCE]: 0 }, ownNodeId: invalid });
@@ -165,6 +167,50 @@ describe('A node id for this node that is not 0', function () {
 				assert.deepStrictEqual(storedMapping(Node.auditStore).remoteNameToId, { [SOURCE]: 0 });
 			});
 		}
+
+		for (const [label, record] of [
+			['an unusable stored own id', { remoteNameToId: { [SOURCE]: 0 }, ownNodeId: -1 }],
+			['this name held by another id', { remoteNameToId: { [SOURCE]: 0, [SELF]: 7 }, ownNodeId: OWN_ID }],
+		]) {
+			it(`fails the open itself on ${label}, publishing no database`, async () => {
+				useNodeName(SELF);
+				const name = `ownid${++sequence}`;
+				const Node = openTable(name);
+				storeMapping(Node.auditStore, record);
+				assert.strictEqual(await closeDatabase(name, { requireClosed: true }), true);
+				try {
+					for (let attempt = 0; attempt < 2; attempt++)
+						assert.throws(() => database({ database: name }), /own node id/);
+				} finally {
+					// every later catalogue scan would fail on this directory
+					rmSync(resolveDatabasePath(name), { recursive: true, force: true });
+				}
+			});
+		}
+
+		it('answers a read-only database from the stored id without writing the mapping', async () => {
+			useNodeName(SELF);
+			const Node = openTable(`ownid${++sequence}`, { audit: false });
+			const legacy = { remoteNameToId: { [SOURCE]: 0 } };
+			storeMapping(Node.auditStore, legacy);
+			Node.auditStore.nodeLogs = undefined;
+			Node.sourcedFrom(
+				class extends Resource {
+					get() {
+						return { id: this.getId(), value: 'from-source' };
+					}
+				}
+			);
+			__setReadOnlyModeForTest(true);
+			try {
+				assert.strictEqual((await Node.get('cold')).value, 'from-source');
+				assert.strictEqual(getThisNodeId(Node.auditStore), 0);
+				assert.strictEqual(Node.auditStore.logById(0), Node.auditStore.log);
+				assert.deepStrictEqual(storedMapping(Node.auditStore).remoteNameToId, legacy.remoteNameToId);
+			} finally {
+				__setReadOnlyModeForTest(undefined);
+			}
+		});
 
 		it('lists the logs in full once a stored own id that failed the listing is repaired', () => {
 			useNodeName(SELF);
