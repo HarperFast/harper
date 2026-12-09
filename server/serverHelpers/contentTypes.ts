@@ -248,8 +248,7 @@ const ndjsonHandler = {
 					return JSONStringify({ $harperStreamError: streamErrorRecord(error) }) + '\n';
 				},
 				request?.method === 'GET',
-				// also a resource's generator that forwards a subscription with `yield*`
-				isSubscriptionOverflow
+				carriesOverflow(data) ? isSubscriptionOverflow : undefined
 			);
 		}
 		return JSONStringify(data) + '\n';
@@ -315,7 +314,9 @@ const eventStreamHandler = {
 			// a subscription delivers what it closes with as its last event
 			cursor
 				? (value) => value instanceof Error || (value !== undefined && Object.is(value, iterable.closedWith))
-				: isSubscriptionOverflow
+				: carriesOverflow(iterable)
+					? isSubscriptionOverflow
+					: undefined
 		);
 	},
 	serialize: function (message) {
@@ -1054,6 +1055,10 @@ function pipelineOnRead(source: Readable, transform: Transform): Transform {
 }
 
 const isSubscriptionOverflow = (value: any) => value instanceof SubscriptionOverflowError;
+// A subscription arrives as its queue, or through a resource's async generator that forwards it with `yield*`.
+// Other sources skip the per-row check: it measured ~3% on an NDJSON export.
+const carriesOverflow = (source: any) =>
+	source instanceof IterableEventQueue || source?.[Symbol.toStringTag] === 'AsyncGenerator';
 
 /**
  * A subscription that overflows delivers its error as its last value, which an encoder without an error frame would
