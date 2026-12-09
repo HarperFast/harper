@@ -265,7 +265,7 @@ earlier process wrote is read in full, within `ROCKSDB_JS_PURGE_SCAN_MS` (2 s) p
 short records nothing. After a restart every segment is unread, so a pass removes the prefix it could
 read and stops, and at the ordinary cadence a log far past its retention stayed there for days. Each
 pass therefore ends by asking which logs still hold a file old enough for it to remove
-(`logsHoldingPurgeableFile`: log stats, no file read) and re-arms by the answer:
+(`logsLeftBehind`: log stats, no file read) and re-arms by the answer:
 
 - none: the ordinary cadence;
 - a log that is still behind lost a file in this pass: `DEFAULT_AUDIT_CLEANUP_DELAY`;
@@ -281,14 +281,23 @@ log's routine purge would return a stuck log to the short delay every time it ro
 
 The answer only schedules. The age is rocksdb-js's in-memory write time, while a purge stats the file,
 so the two can disagree; every pass still takes a fresh cutoff and raises and syncs the floor before it
-purges, and a pass the ages wrongly asked for purges nothing and backs off. Ages that cannot be read
-keep the ordinary cadence unless the pass itself purged.
+purges, and a pass the ages wrongly asked for purges nothing and backs off. A log whose age cannot be
+read is skipped, so it does not hide another log's backlog; when no readable log is behind and one was
+skipped, the ordinary cadence holds, unless the pass itself purged, and the backoff is left as it was.
 
 A pass blocks its thread while it raises the floor and purges (the scan budget is per log), and the
-maintenance owner also serves requests. `catchUpNotBefore` is a per-thread horizon that every pass
-pushes out by `CATCH_UP_IDLE_RATIO` times the time it blocked; no catch-up delay ends before it, and
-none exceeds the ordinary cadence. The boot purge (`purgeAgedLogs`) hands nothing over: `openAuditStore`
-arms the first pass at `DEFAULT_AUDIT_CLEANUP_DELAY`, and that pass finds what the boot purge left.
+maintenance owner also serves requests. So every pass sets `catchUpNotBefore`, a per-thread horizon
+`CATCH_UP_IDLE_RATIO` times its blocking past its end, and a pass the loop armed to drain a backlog
+checks it when its timer fires (`startCleanupPass`), waiting out the rest. Checking only when the pass
+is armed would miss a pass another store ran in between. A pass let through also moves the horizon
+`DEFAULT_AUDIT_CLEANUP_DELAY` ahead: it awaits its WAL sync before it purges, and without that a second
+store let through during the sync would purge straight after it. So a thread starts at most one
+catch-up pass per `DEFAULT_AUDIT_CLEANUP_DELAY`, across its stores. The wait ends at the ordinary
+cadence at the latest, so no pass runs later than it did before, and the order among stores waiting on
+one horizon is not fixed. An explicit `scheduleAuditCleanup(delay)` and a store's first pass after open
+do not wait.
+The boot purge (`purgeAgedLogs`) hands nothing over: `openAuditStore` arms the first pass at
+`DEFAULT_AUDIT_CLEANUP_DELAY`, and that pass finds what the boot purge left.
 
 Exactly one Rocks purge loop exists per store, and that is owned by the **arming** sites, not the
 re-arm: `onStorageReclamation` registers its handler only on the last worker (it takes no

@@ -2,7 +2,7 @@
 // purge only has to read a segment an earlier process wrote, so the store the parent seeded is opened here.
 require('../../mocha.init.js');
 const { readdirSync } = require('node:fs');
-const { join } = require('node:path');
+const { dirname, join } = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { openAuditStore, setAuditRetention } = require('#src/resources/auditStore');
 const { removeStorageReclamation } = require('#src/server/storageReclamation');
@@ -16,6 +16,7 @@ async function run({ dir, log, retention, shortDelay, passes, agedSegments, give
 	const rootStore = new RocksDatabase(dir, { transactionLogMaxSize: 128 }).open();
 	const segments = () => readdirSync(join(dir, 'transaction_logs', log)).filter((name) => name.endsWith('.txnlog'));
 	const calls = [];
+	const purgedFrom = new Set();
 	let auditStore;
 	const purgeLogs = rootStore.purgeLogs;
 	rootStore.purgeLogs = function (options) {
@@ -23,14 +24,15 @@ async function run({ dir, log, retention, shortDelay, passes, agedSegments, give
 		const call = { at: performance.now(), scheduledAfter: auditStore.auditCleanupDelay };
 		calls.push(call);
 		const purged = purgeLogs.call(this, options);
+		for (const file of purged) purgedFrom.add(dirname(file));
 		call.purged = purged.length;
 		return purged;
 	};
 	const started = performance.now();
 	try {
-		// arms the loop itself, as a database open does: nothing below schedules a pass
+		// nothing below schedules a pass: the open arms the loop
 		auditStore = openAuditStore(rootStore);
-		// a segment this process writes is younger than the cutoff, and must outlive the backlog
+		// younger than the cutoff, so it must outlive the backlog
 		await rootStore.transaction(async (transaction) => {
 			const value = Buffer.alloc(256, 1);
 			rootStore.useLog(log).addEntry(value, transaction.id);
@@ -46,6 +48,8 @@ async function run({ dir, log, retention, shortDelay, passes, agedSegments, give
 		const report = (extra) => ({
 			calls: finished().map(({ at, scheduledAfter, purged }) => ({ at, scheduledAfter, purged })),
 			segments: segments(),
+			purgedFrom: [...purgedFrom],
+			logDirectory: rootStore.useLog(log).getStats().path,
 			...extra,
 		});
 		if (passes) {
@@ -64,7 +68,6 @@ async function run({ dir, log, retention, shortDelay, passes, agedSegments, give
 		// the pass that emptied the backlog still has to choose its next delay
 		await waitFor(() => auditStore.auditCleanupDelay > shortDelay, { timeout: 10_000 });
 		const settledPasses = calls.length;
-		// a non-event: the loop must not keep running at the short delay once nothing is behind
 		await delay(shortDelay * 10);
 		return report({
 			elapsed,
