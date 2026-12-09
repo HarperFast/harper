@@ -45,7 +45,6 @@ Each element gets its own target (`elementTargetFactory`) without `checkPermissi
 - The slot map is never rebuilt from config; map writes serialize on `acquireResidencyMapFence`. `installResidencyMap` imports lazily: an eager import reorders boot.
 - `captureResidencyOwners` pins owners for a commit and its retries; replicas never own.
 - Quarantines clear only on restart; live holds are retryable (`DatabaseShardingHeldError`) and replay bypasses them.
-- `blobReferenceGeneration` fences replica blob reclaim and is never cleared; unverifiable files go to orphan cleanup (`declarativeResidency.test.js`).
 
 ## Full PUT resequencing
 
@@ -133,6 +132,7 @@ Closing the owning handle releases the fill's lock (`releaseRecordLock` ignores 
 - Skips clean up after commit, never inline: a retry can make the skipped write win. Abort spares files a durable log or audit entry owns (`blobsAuditReferenced`).
 - A deleted file tombstones its `Blob`, so `saveBlob` throws (#2062). `cleanupOrphans` scans every retained audit value: history owns its files.
 - `evict()` unlinks only from its own commit (`evictionBlobs.test.js`); an unavailable source blob never aborts a replicated apply (`blob.test.js`).
+- Only an encode of the same file cancels its reclaim, replica captures too: `watchBlobFile` publishes count, then cell (`blobReclamationCrossWorker.test.js`).
 
 ## Blob compression: policy at `saveBlob`, completeness from the writer lock
 

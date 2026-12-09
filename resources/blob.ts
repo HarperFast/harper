@@ -1259,7 +1259,9 @@ interface PendingReclamation {
 	blobs: WeakRef<Blob>[];
 	seenBlobs: WeakSet<Blob>;
 	fileInfo: BlobFileInfo;
-	referenceGeneration: number | undefined;
+	watch: BlobWatch | undefined;
+	// `watch.references` as of the last supersession; undefined while the file cannot be watched
+	references: number | undefined;
 	deadline: number;
 	enqueuedAt: number;
 	supersededAt: number;
@@ -1303,19 +1305,20 @@ let invalidRetentionLogged = false;
 // Cross-worker state for one blob file, in the store's shared buffer — the same mechanism the blob
 // file-id allocator above uses. Two Int32 slots:
 //   [HOLDS]      how many consumers are using the file right now, across every worker
-//   [REFERENCE_GENERATION] increments at encoding; a later reference invalidates an older reclamation
+//   [WATCHES]    how many reclamation watches are registered for files in this slot, across every worker
 // A lock cannot express either: it is binary, so it cannot count concurrent holders, and it carries
 // no signal a reclaiming worker can read other than "taken".
 const HOLDS = 0;
-const REFERENCE_GENERATION = 1;
+const WATCHES = 1;
 // Claimed by a reclaimer that has established there are no holders. A hold that arrives afterwards
 // sees a negative count and knows the file is already going away, which closes the window between
 // checking for holders and unlinking.
 const RECLAIMING = -1 << 20;
 // One fixed table per store rather than a buffer per fileId: `getUserSharedBuffer` documents no
 // eviction, and every other use in Harper keys a small fixed set ('next-id', 'blob-file-id'), so a
-// key per blob would grow without bound on a churning table. Hash collisions retain another file;
-// during an active reclaim claim they can also refuse an encoder or new holder conservatively.
+// key per blob would grow without bound on a churning table. A hold on a colliding file retains
+// another file, and an active reclaim claim can refuse an encoder or new holder conservatively. A
+// colliding watch only sends an encoder to the registry below, which is exact.
 const HOLD_TABLE_SLOTS = 4096;
 const holdTables = new WeakMap<object, Int32Array>();
 
@@ -1335,7 +1338,7 @@ function blobHoldSlot(fileId: string): number {
 	return ((hash >>> 0) % HOLD_TABLE_SLOTS) * 2;
 }
 
-/** The two shared counters for a blob file: `[slot + HOLDS]` and `[slot + REFERENCE_GENERATION]`. */
+/** The two shared counters for a blob file: `[slot + HOLDS]` and `[slot + WATCHES]`. */
 function blobHoldState(store: any, fileId: string): { table: Int32Array; slot: number } | undefined {
 	try {
 		return { table: blobHoldTable(store), slot: blobHoldSlot(fileId) };
@@ -1346,14 +1349,192 @@ function blobHoldState(store: any, fileId: string): { table: Int32Array; slot: n
 	}
 }
 
-/** Exposed for tests that need to act as a second worker against the same shared table. */
+// A watch is how a reclaimer learns that a record version encoded on any worker references its file
+// again. The reclaimer publishes the file's id in a cell of the store's shared registry, and an
+// encoder marks only cells holding its own file's id, so a reference to one file cannot cancel
+// another file's reclamation (#5309). Cell values: 0 free, id + 1 armed, -(id + 1) referenced. The
+// registry holds only files awaiting reclamation right now and grows by whole segments under a
+// fixed set of buffer names, never one per file.
+const WATCH_BUCKET_CELLS = 4;
+const WATCH_SEGMENT_BUCKET_BITS = 10; // segment n has 2 ** (10 + n) buckets
+const MAX_WATCH_SEGMENTS = 11;
+
+interface BlobWatch {
+	registry: WatchRegistry;
+	fileId: string;
+	table: Int32Array;
+	slot: number;
+	cells: BigInt64Array;
+	index: number;
+	armed: bigint;
+	// References harvested from the cell on this thread. Each user compares against its own snapshot,
+	// so a later supersession starts from now without hiding the reference from an earlier one.
+	references: number;
+	// The pending reclamation and the open captures on this thread that share the cell
+	users: number;
+}
+interface WatchRegistry {
+	segmentCount: Int32Array;
+	segments: BigInt64Array[];
+	watches: Map<string, BlobWatch>;
+}
+const watchRegistries = new WeakMap<object, WatchRegistry>();
+let watchRegistryFullLogged = false;
+
+function watchRegistry(store: any): WatchRegistry {
+	let registry = watchRegistries.get(store);
+	if (!registry) {
+		registry = {
+			segmentCount: new Int32Array(store.getUserSharedBuffer('blob-watch-segments', new Int32Array(1).buffer)),
+			segments: [],
+			watches: new Map(),
+		};
+		watchRegistries.set(store, registry);
+	}
+	return registry;
+}
+
+function watchSegment(store: any, registry: WatchRegistry, segment: number): BigInt64Array {
+	return (registry.segments[segment] ??= new BigInt64Array(
+		store.getUserSharedBuffer(
+			`blob-watch-segment:${segment}`,
+			new ArrayBuffer((WATCH_BUCKET_CELLS * BigInt64Array.BYTES_PER_ELEMENT) << (WATCH_SEGMENT_BUCKET_BITS + segment))
+		)
+	));
+}
+
+/**
+ * The number a file is watched under. Only the spelling its path was derived from counts, so two
+ * spellings of one number (`1`, `01`), which are two paths, never share a watch.
+ */
+function watchedFileNumber(fileId: string): number | undefined {
+	const id = parseInt(fileId, 16);
+	return Number.isSafeInteger(id) && id.toString(16) === fileId ? id : undefined;
+}
+
+function watchBucket(id: number, segment: number): number {
+	const hash = Math.imul((id / 0x100000000) ^ id, 0x9e3779b1) >>> 0;
+	return (hash >>> (32 - WATCH_SEGMENT_BUCKET_BITS - segment)) * WATCH_BUCKET_CELLS;
+}
+
+/**
+ * Start, or share, this thread's watch on a file. The order of publication is what lets an encoder
+ * that starts after this returns always find the cell: the slot's count, then the segment count,
+ * then the cell. Returns undefined when the file cannot be watched; nothing may then unlink it on
+ * the strength of "not referenced".
+ */
+function watchBlobFile(fileInfo: BlobFileInfo | undefined): BlobWatch | undefined {
+	const store = fileInfo?.store;
+	const fileId = fileInfo?.fileId;
+	if (!store || !fileId) return;
+	const id = watchedFileNumber(fileId);
+	const state = id === undefined ? undefined : blobHoldState(store, fileId);
+	if (!state) return;
+	let counted = false;
+	try {
+		const registry = watchRegistry(store);
+		const existing = registry.watches.get(fileId);
+		if (existing) {
+			existing.users++;
+			return existing;
+		}
+		const armed = BigInt(id) + 1n;
+		Atomics.add(state.table, state.slot + WATCHES, 1);
+		counted = true;
+		for (let segment = 0; segment < MAX_WATCH_SEGMENTS; segment++) {
+			const cells = watchSegment(store, registry, segment);
+			Atomics.compareExchange(registry.segmentCount, 0, segment, segment + 1);
+			const bucket = watchBucket(id, segment);
+			for (let index = bucket; index < bucket + WATCH_BUCKET_CELLS; index++) {
+				if (Atomics.compareExchange(cells, index, 0n, armed) !== 0n) continue;
+				const watch = {
+					registry,
+					fileId,
+					table: state.table,
+					slot: state.slot,
+					cells,
+					index,
+					armed,
+					references: 0,
+					users: 1,
+				};
+				registry.watches.set(fileId, watch);
+				return watch;
+			}
+		}
+		if (!watchRegistryFullLogged) {
+			watchRegistryFullLogged = true;
+			logger.warn?.(
+				'The blob reclamation watch registry is full; superseded blob files are being left for cleanup_orphan_blobs'
+			);
+		}
+	} catch (error) {
+		logger.debug?.('Could not watch blob file for reclamation', fileId, error);
+	}
+	if (counted) Atomics.sub(state.table, state.slot + WATCHES, 1);
+}
+
+/** End one user's share of a watch; the last one withdraws the cell, then the slot's count. */
+function unwatchBlobFile(watch: BlobWatch | undefined): void {
+	if (!watch || watch.users === 0 || --watch.users > 0) return;
+	if (watch.registry.watches.get(watch.fileId) === watch) watch.registry.watches.delete(watch.fileId);
+	Atomics.store(watch.cells, watch.index, 0n);
+	Atomics.sub(watch.table, watch.slot + WATCHES, 1);
+}
+
+/** How many times the watched file has been seen referenced; re-arms the cell when it takes a mark. */
+function blobReferencesSeen(watch: BlobWatch): number {
+	if (Atomics.compareExchange(watch.cells, watch.index, -watch.armed, watch.armed) === -watch.armed) watch.references++;
+	return watch.references;
+}
+
+/** Mark every watch on this file, on any worker. A watch on another file is never written. */
+function noteBlobReference(state: { table: Int32Array; slot: number }, store: any, fileId: string): void {
+	if (Atomics.load(state.table, state.slot + WATCHES) === 0) return;
+	const id = watchedFileNumber(fileId);
+	if (id === undefined) return;
+	const armed = BigInt(id) + 1n;
+	const registry = watchRegistry(store);
+	for (let segment = Atomics.load(registry.segmentCount, 0); segment-- > 0;) {
+		const cells = watchSegment(store, registry, segment);
+		const bucket = watchBucket(id, segment);
+		for (let index = bucket; index < bucket + WATCH_BUCKET_CELLS; index++) {
+			if (Atomics.load(cells, index) === armed) Atomics.compareExchange(cells, index, armed, -armed);
+		}
+	}
+}
+
+/** Exposed for tests that need to act as a second worker against the same shared state. */
 export function getBlobHoldStateForTesting(store: any, fileId: string) {
+	const state = blobHoldState(store, fileId);
 	return {
-		...blobHoldState(store, fileId),
+		...state,
 		get pendingReclamation() {
 			for (const pending of pendingReclamation.values())
 				if (pending.fileInfo?.store === store && pending.fileInfo.fileId === fileId) return true;
 			return false;
+		},
+		/** Watches registered for files in this hold-table slot, across every worker. */
+		get watches() {
+			return Atomics.load(state.table, state.slot + WATCHES);
+		},
+		/** What another worker's encode of a record referencing this file does to shared state. */
+		reference() {
+			noteBlobReference(state, store, fileId);
+		},
+		/** Watch the file the way a queued reclamation does. */
+		watch() {
+			let watch = watchBlobFile({ store, fileId });
+			const references = watch && blobReferencesSeen(watch);
+			return {
+				registered: !!watch,
+				segment: watch ? watch.registry.segments.indexOf(watch.cells) : -1,
+				referenced: () => !!watch && blobReferencesSeen(watch) !== references,
+				release: () => {
+					unwatchBlobFile(watch);
+					watch = undefined;
+				},
+			};
 		},
 	};
 }
@@ -1392,13 +1573,16 @@ export function holdBlobFile(blob: Blob): (() => void) | null {
 	};
 }
 
-function blobReferenceGeneration(storageInfo: BlobFileInfo | undefined): number {
-	const store = storageInfo?.store;
-	const fileId = storageInfo?.fileId;
-	if (!store || !fileId) return 0;
-	const state = blobHoldState(store, fileId);
-	if (!state) throw new Error(`Could not read reference generation for blob ${fileId}`);
-	return Atomics.load(state.table, state.slot + REFERENCE_GENERATION);
+/**
+ * Whether a record version referencing the file has been encoded since it was last superseded.
+ * Without a watch nothing can show that none was, so the file counts as referenced.
+ */
+function referencedSinceSuperseded(pending: PendingReclamation): boolean {
+	if (pending.watch) return blobReferencesSeen(pending.watch) !== pending.references;
+	const { store, fileId } = pending.fileInfo;
+	if (!store || !fileId) return false;
+	if (!blobHoldState(store, fileId)) throw new Error(`Could not read reclamation state for blob ${fileId}`);
+	return true;
 }
 
 /**
@@ -1456,8 +1640,16 @@ function cancelBlobReclamation(storageInfo: StorageInfo): void {
 	if (!storageInfo?.fileId || !storageInfo.store) return;
 	const state = blobHoldState(storageInfo.store, storageInfo.fileId);
 	if (state) {
-		Atomics.add(state.table, state.slot + REFERENCE_GENERATION, 1);
-		if (Atomics.load(state.table, state.slot + HOLDS) < 0) {
+		let signalled = true;
+		try {
+			noteBlobReference(state, storageInfo.store, storageInfo.fileId);
+		} catch (error) {
+			// A watch that cannot be reached cannot be told about this reference, so the write must not land.
+			logger.debug?.('Could not signal a blob reference to pending reclamations', storageInfo.fileId, error);
+			signalled = false;
+		}
+		// Marked before this load, so a reclaimer that claims afterwards reads the mark (see runReclamation).
+		if (!signalled || Atomics.load(state.table, state.slot + HOLDS) < 0) {
 			throw new BlobReclamationBusyError();
 		}
 	}
@@ -1470,9 +1662,21 @@ function cancelBlobReclamation(storageInfo: StorageInfo): void {
 		return;
 	}
 	const pending = pendingReclamation.get(filePath);
-	if (!pendingReclamation.delete(filePath)) return;
-	settleReclamationWaiters(pending);
+	if (!pending) return;
+	dropReclamation(filePath, pending);
 	if (pendingReclamation.size === 0) resetDrainedQueue();
+}
+
+/** Take an entry out of the queue without unlinking: the file stays, and its watch ends. */
+function dropReclamation(filePath: string, pending: PendingReclamation): void {
+	pendingReclamation.delete(filePath);
+	endReclamationWatch(pending);
+	settleReclamationWaiters(pending);
+}
+
+function endReclamationWatch(pending: PendingReclamation): void {
+	unwatchBlobFile(pending.watch);
+	pending.watch = undefined;
 }
 
 /** A drained queue has no tail to order against and nothing left to wake up for. */
@@ -1503,11 +1707,7 @@ export function deleteBlobAndWait(blob: Blob): Promise<void> {
 	});
 }
 
-function queueBlobReclamation(
-	blob: Blob,
-	waiter?: { resolve: () => void; reject: (error: Error) => void },
-	expectedGeneration?: number
-): void {
+function queueBlobReclamation(blob: Blob, waiter?: { resolve: () => void; reject: (error: Error) => void }): void {
 	// do we even need to check for completion here?
 	const filePath = getFilePathForBlob(blob as any);
 	if (!filePath) {
@@ -1516,26 +1716,14 @@ function queueBlobReclamation(
 	}
 	const now = Date.now();
 	const storageInfo = storageInfoForBlob.get(blob);
-	let referenceGeneration: number | undefined;
-	try {
-		referenceGeneration = blobReferenceGeneration(storageInfo);
-	} catch {
-		if (expectedGeneration !== undefined) {
-			waiter?.resolve();
-			return;
-		}
-	}
-	if (expectedGeneration !== undefined && expectedGeneration !== referenceGeneration) {
-		waiter?.resolve();
-		return;
-	}
 	// Reusing the queued entry when two writes supersede the same file keeps the age cap measuring
 	// from the first supersession and tracks every live blob instance that carries the condemned fileId.
 	const pending = pendingReclamation.get(filePath) ?? {
 		blobs: [],
 		seenBlobs: new WeakSet<Blob>(),
 		fileInfo: { store: storageInfo?.store, fileId: storageInfo?.fileId },
-		referenceGeneration,
+		watch: undefined,
+		references: undefined,
 		deadline: 0,
 		enqueuedAt: now,
 		supersededAt: now,
@@ -1549,7 +1737,10 @@ function queueBlobReclamation(
 		if (storageInfo) discardStorage(storageInfo);
 		return;
 	}
-	pending.referenceGeneration = referenceGeneration;
+	// Each supersession watches from now: a reference seen before it belongs to a version that this
+	// supersession has just replaced.
+	pending.watch ??= watchBlobFile(pending.fileInfo);
+	pending.references = pending.watch && blobReferencesSeen(pending.watch);
 	scheduleReclamation(enqueue(filePath, pending, Math.max(pending.deadline, now + getReclamationDelay())));
 }
 
@@ -1611,11 +1802,10 @@ function runReclamation(): void {
 		const expired = now - pending.enqueuedAt >= ageCap;
 		let held: boolean;
 		try {
-			if (blobReferenceGeneration(storageInfo) !== pending.referenceGeneration) {
+			if (referencedSinceSuperseded(pending)) {
 				// A record version referencing this file again was written, possibly on another worker.
 				// The file is live; drop the reclamation rather than unlinking under it.
-				pendingReclamation.delete(filePath);
-				settleReclamationWaiters(pending);
+				dropReclamation(filePath, pending);
 				continue;
 			}
 			// A snapshot that can still see the superseded version pins the file as surely as a hold.
@@ -1628,10 +1818,11 @@ function runReclamation(): void {
 			// Claim it in the same operation that establishes there are no holders, so a hold cannot
 			// slip in between. Not claimed once expired: the age cap deliberately reclaims held bytes.
 			held = isBlobHeld(storageInfo, !expired);
-			if (blobReferenceGeneration(storageInfo) !== pending.referenceGeneration) {
+			// Read again under the claim: an encoder marks before it checks for the claim, so one that
+			// did not see the claim has left its mark here.
+			if (referencedSinceSuperseded(pending)) {
 				if (!held && !expired) releaseReclaimClaim(storageInfo);
-				pendingReclamation.delete(filePath);
-				settleReclamationWaiters(pending);
+				dropReclamation(filePath, pending);
 				continue;
 			}
 		} catch (error) {
@@ -1683,6 +1874,7 @@ function runReclamation(): void {
 		unlink(filePath, (error) => {
 			unlinkDone();
 			pendingReclamation.delete(filePath);
+			endReclamationWatch(pending);
 			if (pendingReclamation.size === 0) queueTailDeadline = 0;
 			// Hand the slot back: it is shared by hash, so leaving it claimed would make every later
 			// hold on a colliding fileId report the file as already reclaimed.
@@ -1954,8 +2146,7 @@ function discardReclamationForDatabases(databaseNames: Set<string>): void {
 	for (const [filePath, pending] of [...pendingReclamation]) {
 		if (pending.unlinking) continue; // already dispatched; its callback owns the entry
 		if (!databaseNames.has(blobSaveDatabaseName(pending.fileInfo?.store))) continue;
-		pendingReclamation.delete(filePath);
-		settleReclamationWaiters(pending);
+		dropReclamation(filePath, pending);
 	}
 	if (pendingReclamation.size === 0) resetDrainedQueue();
 }
@@ -3148,24 +3339,59 @@ export function decodeFromDatabase<T>(callback: () => T, rootStore: RootDatabase
 	return callback();
 }
 
+interface CapturedBlob {
+	blob: Blob;
+	fileId: string;
+	store: object;
+	watch: BlobWatch | undefined;
+	references: number;
+}
+// A release that is never called, or that leaves a retained file for a later call that never comes,
+// still has to give its watches back.
+const abandonedCaptures = new FinalizationRegistry<CapturedBlob[]>((candidates) => {
+	for (const candidate of candidates) endCapture(candidate);
+});
+
+function endCapture(candidate: CapturedBlob): void {
+	unwatchBlobFile(candidate.watch);
+	candidate.watch = undefined;
+}
+
+/**
+ * Watch an object's blob files from now, and return a release that queues for reclamation those
+ * that no record version has referenced since. The release can be called more than once: a file it
+ * is told to retain stays watched for a later call.
+ */
 export function captureBlobReclamation(object: any): (retainedFileIds?: Set<string>) => void {
-	const candidates: { blob: Blob; fileId: string; store: object; generation: number }[] = [];
+	const candidates: CapturedBlob[] = [];
 	findBlobsInObject(object, (blob) => {
 		const info = storageInfoForBlob.get(blob);
 		if (!info?.fileId || !info.store) return;
-		try {
-			candidates.push({ blob, fileId: info.fileId, store: info.store, generation: blobReferenceGeneration(info) });
-		} catch {
-			// An unreadable generation cannot certify a later deletion.
+		// A file that cannot be watched cannot certify a later deletion.
+		const watch = watchBlobFile(info);
+		if (watch) {
+			candidates.push({ blob, fileId: info.fileId, store: info.store, watch, references: blobReferencesSeen(watch) });
 		}
 	});
-	return (retainedFileIds) => {
-		for (const { blob, fileId, store, generation } of candidates) {
+	const release = (retainedFileIds?: Set<string>) => {
+		let watching = false;
+		for (const candidate of candidates) {
+			const { blob, fileId, store, watch, references } = candidate;
+			if (!watch) continue;
 			const info = storageInfoForBlob.get(blob);
-			if (info?.fileId === fileId && info.store === store && !retainedFileIds?.has(fileId))
-				queueBlobReclamation(blob, undefined, generation);
+			if (info?.fileId === fileId && info.store === store) {
+				if (retainedFileIds?.has(fileId)) {
+					watching = true;
+					continue;
+				}
+				if (blobReferencesSeen(watch) === references) queueBlobReclamation(blob);
+			}
+			endCapture(candidate);
 		}
+		if (!watching) abandonedCaptures.unregister(candidates);
 	};
+	if (candidates.length > 0) abandonedCaptures.register(release, candidates, candidates);
+	return release;
 }
 
 /**
