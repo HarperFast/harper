@@ -132,7 +132,6 @@ describe('blob reclamation across worker threads', function () {
 		// resolved before the supersession, the way a request on this thread would hold it
 		const held = await Blobs.get(id);
 		const filePath = getFilePathForBlob(held.blob);
-		// held, so the worker cannot reclaim the file before this thread's write has landed
 		const { table: holds, slot } = getBlobHoldStateForTesting(store, getFileId(held.blob));
 		Atomics.add(holds, slot, 1);
 		const copyId = newId();
@@ -197,7 +196,6 @@ describe('blob reclamation across worker threads', function () {
 		// File ids no real file has: enough to fill every bucket of the first segment on the worker.
 		const base = 2 ** 40;
 		const fileIds = Array.from({ length: 16384 }, (_, index) => (base + index).toString(16));
-		// held, so the worker cannot reclaim the file before this thread's writes are done
 		const { table: holds, slot } = getBlobHoldStateForTesting(store, fileId);
 		const copyId = newId();
 		let holding = false;
