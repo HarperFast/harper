@@ -475,14 +475,22 @@ function assignReplicationSource(options) {
 	});
 }
 
-const sweptSubscriptionMaps = new Set<Map<string, any>>();
+const sweptSubscriptionMaps = new Set<WeakRef<Map<string, any>>>();
+let sweepingOnSchemaEvents = false;
 // schemaHandler calls listeners after an event's closes and before acknowledging it
 export function retireClosedSubscriptionsOnSchemaEvents(subscriptions: Map<string, any>): void {
-	if (sweptSubscriptionMaps.size === 0)
+	if (!sweepingOnSchemaEvents) {
+		sweepingOnSchemaEvents = true;
 		schemaHandler.addListener(() => {
-			for (const swept of sweptSubscriptionMaps) retireClosedDatabaseSubscriptions(swept);
+			for (const reference of sweptSubscriptionMaps) {
+				const swept = reference.deref();
+				if (swept) retireClosedDatabaseSubscriptions(swept);
+				else sweptSubscriptionMaps.delete(reference);
+			}
 		});
-	sweptSubscriptionMaps.add(subscriptions);
+	}
+	for (const reference of sweptSubscriptionMaps) if (reference.deref() === subscriptions) return;
+	sweptSubscriptionMaps.add(new WeakRef(subscriptions));
 }
 
 /**

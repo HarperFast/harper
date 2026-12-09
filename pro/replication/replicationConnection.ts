@@ -2747,7 +2747,7 @@ export function matchesCloneCopyCompletion(marker: DbisCursor | undefined, clone
  */
 export type DatabaseSubscription = {
 	then?: unknown; // present only on the unresolved placeholder
-	retired?: boolean; // an expired placeholder or a subscription whose stores closed — never usable, always re-derive
+	retired?: boolean; // an expired placeholder, or a subscription whose stores closed; never usable again
 	auditStore?: any;
 	dbisDB?: DbisStore;
 	[key: string]: any;
@@ -3000,12 +3000,16 @@ export function activeDatabaseSubscription(subscription?: DatabaseSubscription):
 	return subscription?.retired ? undefined : subscription;
 }
 
+function storeClosing(store: any): boolean {
+	const status = store?.status;
+	return status === 'closing' || status === 'closed';
+}
+
 export function databaseSubscriptionClosed(subscription?: DatabaseSubscription): boolean {
 	if (!subscription || subscription.then) return false;
-	const auditStore = subscription.auditStore;
-	// a standalone legacy LMDB audit root has no rootStore
-	const status = auditStore && (auditStore.rootStore ?? auditStore).status;
-	return status === 'closing' || status === 'closed';
+	const { auditStore, dbisDB } = subscription;
+	// a standalone legacy LMDB audit root has no rootStore, and a database close shuts dbisDB before the root
+	return storeClosing(auditStore?.rootStore ?? auditStore) || storeClosing(dbisDB);
 }
 
 /** Marked and unregistered before the close, which wakes its consumers and ends the apply loop iterating it. */
@@ -5917,8 +5921,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	if (tableSubscriptionToReplicator?.then)
 		(tableSubscriptionToReplicator as Promise<any>)
 			.then((sub) => {
-				if (!sub || sub.retired) return;
-				tableSubscriptionToReplicator = sub;
+				if (!sub) return;
+				tableSubscriptionToReplicator = subscriptionForConnection(sub, databaseName, dbSubscriptions);
+				if (tableSubscriptionToReplicator.then) return;
 				if (tableSubscriptionToReplicator.auditStore) auditStore = tableSubscriptionToReplicator.auditStore;
 				bindReceivingNodeIds();
 			})
@@ -8000,8 +8005,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		if (removalNodeId !== undefined) deferCopyCursorRemoval(removalNodeId);
 		else scheduleRouteStateFlushRetry();
 	}
-	// The session's positions and store bindings belong to the retired queue's generation: it reconnects rather than
-	// carry them to a replacement. Only an expired placeholder is re-derived in place.
+	let closedForRetiredQueue = false;
+	// positions belong to the queue's generation, so they are never carried to a replacement
 	function closeIfQueueRetired(checkStores = false): boolean {
 		const subscription = tableSubscriptionToReplicator;
 		if (!subscription || subscription.then) return false;
@@ -8009,6 +8014,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			if (!checkStores || !databaseSubscriptionClosed(subscription)) return false;
 			retireDatabaseSubscription(databaseName, subscription, dbSubscriptions);
 		}
+		if (closedForRetiredQueue) return true;
+		closedForRetiredQueue = true;
 		logger.info?.(connectionId, 'the subscription for', databaseName, 'was retired; reconnecting');
 		close(1011, `Subscription for database ${databaseName} was retired`);
 		return true;
@@ -12972,8 +12979,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				},
 			};
 			pendingRouteState.attachTo(endTxnEvent);
-			tableSubscriptionToReplicator.send(endTxnEvent);
+			const frameAccepted = tableSubscriptionToReplicator.send(endTxnEvent);
 			frameOpen = false;
+			if (frameAccepted === false && closeIfQueueRetired(true)) return;
 			if (drainEndTxnDeferred) {
 				drainEndTxnDeferred = false;
 				const drainEvent = seqUpdateEndTxn(

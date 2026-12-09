@@ -161,12 +161,14 @@ describe('a subscription whose stores closed', () => {
 		return subscription;
 	};
 
-	it('is closed once its audit root reports closing or closed, including a legacy root with no rootStore', () => {
+	it('is closed once its audit root or dbis store reports closing or closed, including a legacy root with no rootStore', () => {
 		assert.strictEqual(databaseSubscriptionClosed(registered('open')), false);
 		assert.strictEqual(databaseSubscriptionClosed(registered('closing')), true);
 		assert.strictEqual(databaseSubscriptionClosed(registered('closed')), true);
 		assert.strictEqual(databaseSubscriptionClosed(registered('closed', true)), true);
 		assert.strictEqual(databaseSubscriptionClosed(registered('open', true)), false);
+		const dbisClosedFirst = { auditStore: { rootStore: { status: 'open' } }, dbisDB: { status: 'closed' }, send() {} };
+		assert.strictEqual(databaseSubscriptionClosed(dbisClosedFirst), true, 'a close shuts dbisDB before the root');
 		assert.strictEqual(databaseSubscriptionClosed({ send() {} }), false);
 		assert.strictEqual(databaseSubscriptionClosed(undefined), false);
 		assert.strictEqual(databaseSubscriptionClosed(createPendingDatabaseSubscription('db1', new Map())), false);
