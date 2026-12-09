@@ -12,7 +12,7 @@ The delete is still ignored, as before, in these cases:
 - The audit history newer than the delete is no longer complete, for example below the audit retention window, or after about 1,000 newer writes to the record.
 - The table is sharded (`@sharded`), or the record is placed on a subset of nodes by `setResidency`, `setResidencyById` or `replicateTo`.
 - The record's primary key is an array (a composite key).
-- The record is a cached entry that has been invalidated and not yet reloaded from its source.
+- The record has been invalidated (`invalidate`) and not yet written or reloaded in full.
 - The delete arrives as part of a database copy from another node.
 
 Two generated values can still differ between nodes. A created time (`@createdTime`) comes from the oldest patch a node holds when the delete has been applied, so a node that receives a still older patch afterwards keeps the later time. And the rebuilt record does not inherit a deadline from the deleted record's `@expiresAt` field: where the patch's writer sent a deadline taken from that field, a node that applied the patch after the delete keeps it, so the two nodes can expire the record at different times.

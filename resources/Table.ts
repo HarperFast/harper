@@ -8653,8 +8653,8 @@ export function makeTable(options): TableResourceClass {
 						}
 					}
 					function writeCommit(storeRecord: boolean) {
-						// A record rebuilt from newer patches is as local as the head that holds them, as in order; only
-						// the logged delete is as local as the delete. A removal with no such patch is `_writeDelete`'s.
+						// A record rebuilt from newer patches is as local as the head that holds them; only the logged
+						// delete is as local as the delete. A removal with no such patch is `_writeDelete`'s.
 						const rowLocalOnly = asDelete
 							? (priorStaged ?? existingEntry).metadataFlags & LOCAL_ONLY
 							: options?.localOnly
@@ -9099,9 +9099,8 @@ export function makeTable(options): TableResourceClass {
 						const slot = residencySlot ?? calculateResidencySlot(id);
 						captureResidencyOwners(write, slot, options?.isReplay, localShardingWrite, transaction);
 					}
-					// a message keeps the flag of the row beneath it, so in order a local-only delete stays local under the head
-					const rowLocalOnly =
-						(resequenced ? existingEntry.metadataFlags & LOCAL_ONLY : 0) | (options?.localOnly ? LOCAL_ONLY : 0);
+					// only messages are newer than a resequenced removal, and a message keeps the flag of the row beneath it
+					const rowLocalOnly = options?.localOnly ? LOCAL_ONLY : 0;
 					const stagedRemoval = {
 						value: undefined,
 						localTime: isCopyApply ? txnTime : txnLogKey,
