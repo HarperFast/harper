@@ -217,6 +217,7 @@ import {
 	recordOwnBaseline,
 	releaseOwnBaseline,
 	updateAndFreeze,
+	NO_RECORD,
 	hasChanges,
 	GenericTrackedObject,
 	ASSERT_TRACKED_WRITABLE,
@@ -1235,7 +1236,6 @@ function withEmbeddedTargets(sort: any, vectors: Map<any, number[]>): any {
 }
 type UpdatePermission = boolean | { [attribute: string]: boolean };
 const RESTRICTED_REPLACEMENT = Object.freeze({});
-const NO_RECORD = Object.freeze({});
 type AuditRef = { version: number; nodeId: number };
 // A body that decodes to anything but a record is unreadable history.
 function patchBodyOf(entry: any, store: any): any {
@@ -8578,7 +8578,6 @@ export function makeTable(options): TableResourceClass {
 						const headFieldExpiresAt = fieldExpiresAtMs(existingRecord);
 						if (
 							Object.is(fieldExpiresAtMs(recordToStore), headFieldExpiresAt) ||
-							// not the erased field's deadline, so one a write the delete keeps brought
 							(asDelete && headExpiresAt !== headFieldExpiresAt)
 						) {
 							auditExpiresAt = expiresAt;
@@ -8973,11 +8972,15 @@ export function makeTable(options): TableResourceClass {
 					: undefined;
 			if (rowWriteCheck) refuseScopedSourceWrite(this.constructor, context);
 <<<<<<< HEAD
+<<<<<<< HEAD
 			const stagingTransaction = transaction; // commit's own parameter shadows it, and LMDB passes none
 >>>>>>> 33912667e (Keep replicas converged when a delete arrives after a newer patch)
 =======
 			const stagingTransaction = transaction; // commit's own parameter shadows it
 >>>>>>> fb088aa66 (Resequence a late delete only for a whole RocksDB record held here)
+=======
+			const stagingTransaction = transaction;
+>>>>>>> f5535e393 (Share one empty base and state where generated times can still differ)
 
 			const write: any = {
 				key: id,
@@ -9046,7 +9049,7 @@ export function makeTable(options): TableResourceClass {
 							write
 						);
 						resequenced = write.resequence(txnTime, existingEntry, retry, transaction, committedBy);
-						if (!resequenced) return; // it stored the rebuilt record, or marked the delete skipped
+						if (!resequenced) return;
 					} else if (
 						precedesExisting < 0 ||
 						(isCopyApply && precedesExisting === 0) ||
