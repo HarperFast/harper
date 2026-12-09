@@ -392,8 +392,9 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 				// divergence when the NOT IN is ANDed with another indexed conjunct).
 				conditions.push({ attribute, comparator: 'ne', value: null });
 			}
-			// Table.search refuses an `or` of one condition; `IN (NULL)` matches no row, which the residual answers
-			if (conditions.length === 1) return variants[0] == null ? undefined : conditions[0];
+			// Table.search refuses an `or` of one condition. NULL and a blank string stay with the residual, which
+			// matches neither to a row; Table.search would read them as no value
+			if (conditions.length === 1) return isBlank(variants[0]) ? undefined : conditions[0];
 			return { conditions, operator: expr.negated ? 'and' : 'or' };
 		}
 		case 'between': {
@@ -461,6 +462,10 @@ function pickColumnAndLiteral(
 	if (a.kind === 'column' && b.kind === 'literal') return { column: a.name, value: b.value, reversed: false };
 	if (b.kind === 'column' && a.kind === 'literal') return { column: b.name, value: a.value, reversed: true };
 	return undefined;
+}
+
+function isBlank(value: unknown): boolean {
+	return value == null || (typeof value === 'string' && value.trim() === '');
 }
 
 /**
