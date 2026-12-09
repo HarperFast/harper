@@ -1590,15 +1590,11 @@ export function holdBlobFile(blob: Blob): (() => void) | null {
 
 /**
  * Whether a record version referencing the file has been encoded since it was last superseded.
- * Without a watch nothing can show that none was, so the file counts as referenced; a store whose
- * shared state cannot be read at all throws, and its entry ages out as it always has.
+ * Without a watch nothing can show that none was, so the file counts as referenced.
  */
 function referencedSinceSuperseded(pending: PendingReclamation): boolean {
 	if (pending.watch) return blobReferencesSeen(pending.watch) !== pending.references;
-	const { store, fileId } = pending.fileInfo;
-	if (!store || !fileId) return false;
-	if (!blobHoldState(store, fileId)) throw new Error(`Could not read reclamation state for blob ${fileId}`);
-	return true;
+	return !!(pending.fileInfo.store && pending.fileInfo.fileId);
 }
 
 /**
