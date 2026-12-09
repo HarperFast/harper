@@ -1147,7 +1147,7 @@ function createsRecord(resource: any, method: string): boolean {
 }
 
 // a table's allowCreate on a record otherwise means writing within it (a POST or publish), which needs update
-export function allowRecordCreation(resource: any, context: Context, data: any): boolean | Promise<boolean> {
+function allowRecordCreation(resource: any, context: Context, data: any): boolean | Promise<boolean> {
 	recordCreations.add(resource);
 	let allowed: boolean | Promise<boolean>;
 	try {

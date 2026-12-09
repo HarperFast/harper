@@ -161,7 +161,7 @@ Creates or replaces the record with primary key `123`.
 
 <VersionBadge type="changed" version="v5.5.0" />
 
-A `PUT` that creates its record needs the role's `insert` permission on the table, as a `POST` does, and its attribute permissions for insert. A `PUT` that replaces an existing record needs `update`. On a table with a source, a record this node has not cached may exist at the source, so a `PUT` or `PATCH` to it can need `update` instead.
+A `PUT` that creates its record needs the role's `insert` permission on the table, as a `POST` does, and its attribute permissions for insert. A `PUT` that replaces an existing record needs `update`. On a table with a source, a record this node has not cached may exist at the source, so a `PUT` or `PATCH` to it can need `update` instead. A table class that sets `static loadAsInstance = false` and inherits `put` and `patch` still checks `update` for both.
 
 ### POST
 

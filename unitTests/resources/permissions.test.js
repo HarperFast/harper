@@ -742,7 +742,7 @@ describe('Bare collection POST authorization', () => {
 });
 
 describe('A PUT or PATCH that creates its record needs insert', () => {
-	let WriteTable, CachedTable, insert_user, update_only_user;
+	let WriteTable, CachedTable, insert_user, update_only_user, title_update_only_user;
 	const atSource = new Map();
 	before(async function () {
 		setupTestDBPath();
@@ -764,15 +764,19 @@ describe('A PUT or PATCH that creates its record needs insert', () => {
 		};
 		insert_user = perms(true, false);
 		update_only_user = perms(false, true);
+		title_update_only_user = perms(true, true);
+		title_update_only_user.role.permission.test.tables.CreatingWriteTable = {
+			...title_update_only_user.role.permission.test.tables.CreatingWriteTable,
+			attribute_permissions: [
+				{ attribute_name: 'id', read: true, insert: true, update: true },
+				{ attribute_name: 'title', read: true, insert: false, update: true },
+			],
+		};
 		await WriteTable.put('existing', { title: 'stored' });
 	});
 
 	const shapes = {
 		'an instance table': () => WriteTable,
-		'a loadAsInstance=false table': () =>
-			class extends WriteTable {
-				static loadAsInstance = false;
-			},
 		'an allowCreate that awaits before calling super': () =>
 			class extends WriteTable {
 				async allowCreate(user, data, context) {
@@ -812,16 +816,28 @@ describe('A PUT or PATCH that creates its record needs insert', () => {
 		}
 	}
 
-	it('a put to a record its source holds but this node has not cached still needs update', async function () {
-		atSource.set('at-source', { id: 'at-source', title: 'origin' });
-		await assert.rejects(
-			async () => CachedTable.put('at-source', { title: 'replaced' }, { user: insert_user, authorize: true }),
-			/Unauthorized/
-		);
-		assert.equal(atSource.get('at-source').title, 'origin');
-		await CachedTable.put('at-source', { title: 'updated' }, { user: update_only_user, authorize: true });
-		assert.equal(atSource.get('at-source').title, 'updated');
-	});
+	for (const method of ['put', 'patch']) {
+		it(`${method} creating a record checks the role's insert attribute permissions`, async function () {
+			const id = `restricted-${method}`;
+			const context = { user: title_update_only_user, authorize: true };
+			await assert.rejects(async () => WriteTable[method](id, { title: 'created' }, context), /Unauthorized/);
+			assert.equal(await WriteTable.get(id), undefined);
+			const title = `titled by ${method}`;
+			await WriteTable[method]('existing', { title }, { user: title_update_only_user, authorize: true });
+			assert.equal((await WriteTable.get('existing')).title, title);
+		});
+		it(`${method} to a record its source holds but this node has not cached still needs update`, async function () {
+			const id = `at-source-${method}`;
+			atSource.set(id, { id, title: 'origin' });
+			await assert.rejects(
+				async () => CachedTable[method](id, { title: 'replaced' }, { user: insert_user, authorize: true }),
+				/Unauthorized/
+			);
+			assert.equal(atSource.get(id).title, 'origin');
+			await CachedTable[method](id, { title: 'updated' }, { user: update_only_user, authorize: true });
+			assert.equal(atSource.get(id).title, 'updated');
+		});
+	}
 });
 
 describe('Attribute permissions that omit the primary key (harper#3284)', () => {

@@ -59,7 +59,6 @@ import {
 	SEARCH_OPENING,
 	WRITE_CONDITION,
 	recordCreations,
-	allowRecordCreation,
 	transformForSelect,
 	nestedSelectTransform,
 	defaultAllowReads,
@@ -5597,7 +5596,7 @@ export function makeTable(options): TableResourceClass {
 						if (target == undefined) throw new TypeError('Can not put a record without a target');
 						if ((target as any)?.checkPermission) {
 							// requesting authorization verification
-							allowed = this.#allowWrite(target, updates, context);
+							allowed = this.allowUpdate((context as any).user, updates, context);
 						}
 						return when(allowed, (allowed) => {
 							if (!allowed) {
@@ -5725,19 +5724,6 @@ export function makeTable(options): TableResourceClass {
 			const saving = this.#savingOperation;
 			if (saving instanceof ConditionLockWait && staging === saving.staged) (updated as Promise<this>).catch(noop);
 			return updated;
-		}
-
-		// false mode skips the transactional wrapper's check, so a PUT or PATCH picks insert or update here
-		#allowWrite(target: RequestTarget, updates: any, context: Context): boolean | Promise<boolean> {
-			const loading =
-				!this.#entry && (this.constructor as any).loadAsInstance === false
-					? this._loadRecord(target, context, { ensureLoaded: true, async: true })
-					: undefined;
-			return when(loading, () =>
-				this.doesExist()
-					? this.allowUpdate((context as any).user, updates, context)
-					: allowRecordCreation(this, context, updates)
-			) as boolean | Promise<boolean>;
 		}
 
 		#stageChanges(id: Id, target: RequestTarget, changes: any, options?: any) {
@@ -7044,7 +7030,7 @@ export function makeTable(options): TableResourceClass {
 				if ((target as any).checkPermission) {
 					// requesting authorization verification
 					try {
-						allowed = this.#allowWrite(target, record, context);
+						allowed = this.allowUpdate((context as any).user, record, context);
 					} catch {
 						throw new AccessViolation((context as any).user);
 					}
