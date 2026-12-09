@@ -1275,7 +1275,6 @@ function withEmbeddedTargets(sort: any, vectors: Map<any, number[]>): any {
 type UpdatePermission = boolean | { [attribute: string]: boolean };
 const RESTRICTED_REPLACEMENT = Object.freeze({});
 type AuditRef = { version: number; nodeId: number };
-// A body that decodes to anything but a record is unreadable history.
 function patchBodyOf(entry: any, store: any): any {
 	const body = entry.getValue(store);
 	if (body === null || typeof body !== 'object') return;
@@ -7581,8 +7580,6 @@ export function makeTable(options): TableResourceClass {
 					// event) across the whole source transaction. A record @expiresAt field (resolved below, once
 					// recordToStore is merged) overrides the table default in both directions; the table default is
 					// the final fallback. -1 means no expiration.
-					// A resequenced delete brings no expiry of its own: the record its newer patches rebuild resolves
-					// one as an out-of-order PUT's does.
 					let expiresAt: number | undefined = asDelete ? undefined : (options?.expiresAt ?? undefined);
 					if (expiresAt === undefined && !asDelete) {
 						const contextExpiresAt = context?.expiresAt;
@@ -8512,7 +8509,8 @@ export function makeTable(options): TableResourceClass {
 						(receivedIdentityRefs ??= []).push({ version: receivedLogKey, nodeId: options?.nodeId });
 					// No newer patch rebuilds the record: `_writeDelete` removes it, under the refs that keep the delete
 					// findable behind the head it leaves in place.
-					if (asDelete && !incrementalUpdateToApply) return { additionalAuditRefs, receivedIdentityRefs };
+					if (asDelete && !incrementalUpdateToApply)
+						return { removesRecord: true, additionalAuditRefs, receivedIdentityRefs };
 					let recordToStore: any;
 					if (applyAsReplacement) recordToStore = incrementalUpdateToApply ?? recordUpdate;
 					else {
@@ -8528,7 +8526,12 @@ export function makeTable(options): TableResourceClass {
 					// A patch that merges onto no record may lack both fields (a retry is not re-logged); fill them identically on every node
 					if (!fullUpdate && existingRecord == null && recordToStore)
 						recordToStore = completeCreatedRecord(recordToStore, id, options?.version ?? txnTime);
-					else if (asDelete) recordToStore = completeCreatedRecord(recordToStore, id, recreatedVersion);
+					else if (asDelete)
+						recordToStore = completeCreatedRecord(
+							recordToStore === NO_RECORD ? {} : recordToStore,
+							id,
+							recreatedVersion
+						);
 					if (!asDelete) this.#record = recordToStore;
 					if (recordToStore && recordToStore.getRecord)
 						throw new Error('Can not assign a record to a record, check for circular references');
@@ -9103,7 +9106,8 @@ export function makeTable(options): TableResourceClass {
 					// write (a concurrent transaction observed on a retry round, or an out-of-order delivery)
 					// that a chained delete must not destroy.
 					const precedesExisting = precedesExistingVersion(txnTime, existingEntry, options?.nodeId);
-					let resequenced: { additionalAuditRefs: AuditRef[]; receivedIdentityRefs?: AuditRef[] } | undefined;
+					let resequenced:
+						{ removesRecord: true; additionalAuditRefs: AuditRef[]; receivedIdentityRefs?: AuditRef[] } | undefined;
 					// Only a whole record held here, in a store that keeps a merged row at its head's version: LMDB
 					// stores the merged write's own, and prunes the row with that write's audit entry.
 					if (
@@ -9115,7 +9119,7 @@ export function makeTable(options): TableResourceClass {
 						!options?.copyFrame &&
 						!options?.residencyId &&
 						!existingEntry.residencyId &&
-						!(existingEntry.metadataFlags & (INVALIDATED | REPLICA)) &&
+						!(existingEntry.metadataFlags & (INVALIDATED | REPLICA | FULL_WRITE_HEAD)) &&
 						!precedesDeleteBoundary(txnTime, existingEntry, options?.nodeId)
 					) {
 						write.resequence ??= this.#stageUpdate(
@@ -9130,7 +9134,7 @@ export function makeTable(options): TableResourceClass {
 							write
 						);
 						resequenced = write.resequence(txnTime, existingEntry, retry, transaction, committedBy);
-						if (!resequenced) return;
+						if (resequenced?.removesRecord !== true) return;
 					} else if (
 						precedesExisting < 0 ||
 						(isCopyApply && precedesExisting === 0) ||
@@ -9175,11 +9179,17 @@ export function makeTable(options): TableResourceClass {
 						const slot = residencySlot ?? calculateResidencySlot(id);
 						captureResidencyOwners(write, slot, options?.isReplay, localShardingWrite, transaction);
 					}
+					// under a head it leaves in place, the tombstone is as local as that head; the logged delete as the delete
+					const rowLocalOnly = resequenced
+						? existingEntry.metadataFlags & LOCAL_ONLY
+						: options?.localOnly
+							? LOCAL_ONLY
+							: 0;
 					const stagedRemoval = {
 						value: undefined,
 						localTime: isCopyApply ? txnTime : txnLogKey,
 						nodeId: options?.nodeId,
-						metadataFlags: options?.localOnly ? LOCAL_ONLY : 0,
+						metadataFlags: rowLocalOnly,
 						residencySlot,
 					};
 					if (
@@ -9205,7 +9215,7 @@ export function makeTable(options): TableResourceClass {
 							null,
 							existingEntry,
 							resequenced ? existingEntry.version : txnTime,
-							isRocksDB && audit && !resequenced ? FULL_WRITE_HEAD : 0,
+							resequenced ? rowLocalOnly : isRocksDB && audit ? FULL_WRITE_HEAD : 0,
 							isCopyApply ? false : audit,
 							{
 								user: (context as any)?.user,
@@ -9223,7 +9233,8 @@ export function makeTable(options): TableResourceClass {
 										? [{ version: txnLogKey, nodeId: options?.nodeId }]
 										: undefined,
 								receivedIdentityRefs: resequenced?.receivedIdentityRefs,
-								localOnly: options?.localOnly,
+								localOnly: resequenced ? undefined : options?.localOnly,
+								auditLocalOnly: resequenced ? options?.localOnly : undefined,
 								copiedDeleteBoundary:
 									isCopyApply && audit
 										? outranksBoundary(txnTime, options?.nodeId, existingEntry?.copiedDeleteBoundary)
