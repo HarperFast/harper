@@ -264,11 +264,7 @@ export class Resource<Record extends object = any> implements ResourceInterface<
 					// report the earliest-index failure, the same rule `settleElements` applies: every sibling
 					// already dispatched precedes the element that threw, so the batch reports the same failure
 					// whether that element's dispatch resolved synchronously or asynchronously.
-					return Promise.allSettled(results).then((settled) => {
-						const failed = settled.find((sibling) => sibling.status === 'rejected');
-						if (!failed) throw error;
-						throw (failed as PromiseRejectedResult).reason;
-					});
+					return settleAfterThrow(results, error);
 				}
 				// Not `Promise.all`: settling the batch while a slower element is still resolving lets that
 				// element commit outside the failed batch — a partially applied array PUT.
@@ -764,6 +760,13 @@ function elementTargetFactory(query: any): (id: any) => RequestTarget {
  * Report a fanned-out batch write's outcome only once every element has staged or failed its own
  * write, so the enclosing transaction cannot unwind under one. Rejects with the first failure.
  */
+function settleAfterThrow(results: any[], error: unknown): Promise<never> {
+	return Promise.allSettled(results).then((settled) => {
+		const failed = settled.find((sibling) => sibling.status === 'rejected');
+		throw failed ? (failed as PromiseRejectedResult).reason : error;
+	});
+}
+
 function settleElements(results: any[]): Promise<any[]> {
 	return Promise.allSettled(results).then((settled) => {
 		const values = new Array(settled.length);
@@ -1157,33 +1160,46 @@ function putAdmittedElements(
 	data: any[],
 	request: Context
 ) {
-	const targets = data.map((element) => elementTarget(element[primaryKey]));
-	const admitted = data.map((element, index) => {
-		try {
-			return when(resourceClass.getResource(targets[index], request, { async: true }), (resource: any) =>
-				when(admitElement(resource, element, request), () => resource)
-			);
-		} catch (error) {
-			return Promise.reject(error);
+	const transaction = (request as any).transaction;
+	const targets = new Array(data.length);
+	const admitted = new Array(data.length);
+	let pending = false;
+	try {
+		for (let index = 0; index < data.length; index++) {
+			const element = data[index];
+			const target = (targets[index] = elementTarget(element[primaryKey]));
+			const resource = resourceClass.getResource(target, request, { async: true });
+			const result =
+				typeof resource.then === 'function'
+					? resource.then((resource: any) => {
+							transaction?.assertWritable?.();
+							return when(admitElement(resource, element, request), () => resource);
+						})
+					: when(admitElement(resource, element, request), () => resource);
+			if (typeof result?.then === 'function') pending = true;
+			admitted[index] = result;
 		}
-	});
+	} catch (error) {
+		return settleAfterThrow(admitted, error);
+	}
+	if (!pending) return putElements(admitted, data, targets);
 	return settleElements(admitted).then((resources) => {
-		(request as any).transaction?.admitRequestWrite?.();
-		const results = [];
-		try {
-			for (let index = 0; index < resources.length; index++) {
-				const resource = resources[index];
-				results.push(resource.put ? resource.put(data[index], targets[index]) : missingMethod(resource, 'put'));
-			}
-		} catch (error) {
-			return Promise.allSettled(results).then((settled) => {
-				const failed = settled.find((sibling) => sibling.status === 'rejected');
-				if (!failed) throw error;
-				throw (failed as PromiseRejectedResult).reason;
-			});
-		}
-		return settleElements(results);
+		transaction?.assertWritable?.();
+		return putElements(resources, data, targets);
 	});
+}
+
+function putElements(resources: any[], data: any[], targets: any[]): Promise<any[]> {
+	const results = [];
+	try {
+		for (let index = 0; index < resources.length; index++) {
+			const resource = resources[index];
+			results.push(resource.put ? resource.put(data[index], targets[index]) : missingMethod(resource, 'put'));
+		}
+	} catch (error) {
+		return settleAfterThrow(results, error);
+	}
+	return settleElements(results);
 }
 
 // the batch passed the collection's insert check; a local miss on a sourced table may be an upstream record

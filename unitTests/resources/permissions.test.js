@@ -908,6 +908,39 @@ describe('A PUT or PATCH that creates its record needs insert', () => {
 		assert.equal(atSource.has('batch-source-denied'), false);
 	});
 
+	it('an array put whose transaction times out during an element policy runs no put', async function () {
+		await WriteTable.put('batch-held', { title: 'stored' });
+		let release;
+		const held = new Promise((resolve) => (release = resolve));
+		let heldContext;
+		const puts = [];
+		class HeldPolicy extends WriteTable {
+			async allowUpdate(user, record, context) {
+				heldContext = context;
+				await held;
+				return true;
+			}
+			put(record, target) {
+				puts.push(record.id);
+				return super.put(record, target);
+			}
+		}
+		const both_user = {
+			role: {
+				permission: {
+					test: { tables: { CreatingWriteTable: { read: true, insert: true, update: true, delete: false } } },
+				},
+			},
+		};
+		const batch = HeldPolicy.put([{ id: 'batch-held', title: 'replaced' }], { user: both_user, authorize: true });
+		while (!heldContext) await new Promise((resolve) => setImmediate(resolve));
+		heldContext.transaction.timedOut = true;
+		release();
+		await assert.rejects(batch, /maximum open-transaction time/);
+		assert.deepEqual(puts, []);
+		assert.equal((await WriteTable.get('batch-held')).title, 'stored');
+	});
+
 	for (const method of ['put', 'patch']) {
 		it(`${method} creating a record checks the role's insert attribute permissions`, async function () {
 			const id = `restricted-${method}`;

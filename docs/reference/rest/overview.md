@@ -161,7 +161,7 @@ Creates or replaces the record with primary key `123`.
 
 <VersionBadge type="changed" version="v5.5.0" />
 
-A `PUT` that creates its record needs the role's `insert` permission on the table, as a `POST` does, and its attribute permissions for insert. A `PUT` that replaces an existing record needs `update`, and a record an invalidation left in place counts as existing. A `PUT` to the table with an array body writes each record by its primary key: it needs `insert`, and also `update` for each record that already exists. On a table with a source, a record this node has not cached may exist at the source, so a `PUT` or `PATCH` to it can need `update` instead. A table class that sets `static loadAsInstance = false` and inherits `put` and `patch` still checks `update` for both.
+A `PUT` that creates its record needs the role's `insert` permission on the table, as a `POST` does, and its attribute permissions for insert. A `PUT` that replaces an existing record needs `update`, and a key an invalidation has marked counts as existing, even if it never held a record. A `PUT` to the table with an array body writes each record by its primary key: it needs `insert`, and also `update` for each record that already exists. On a table with a source, a record this node has not cached may exist at the source, so a `PUT` or `PATCH` to it can need `update` instead. A table class that sets `static loadAsInstance = false` and inherits `put` and `patch` still checks `update` for both.
 
 ### POST
 
@@ -180,7 +180,7 @@ Partially update a record, merging only the provided properties (CRDT-style upda
 
 <VersionBadge type="changed" version="v5.5.0" />
 
-A `PATCH` to a record that does not exist creates it, and so needs the role's `insert` permission, like a `PUT` that creates its record. A `PATCH` to an existing record needs `update`. The exceptions under [PUT](#put), for a table with a source and for a `loadAsInstance = false` class, apply here too.
+A `PATCH` to a record that does not exist creates it, and so needs the role's `insert` permission, like a `PUT` that creates its record. A `PATCH` to an existing record needs `update`. The rules under [PUT](#put) for an invalidated key, a table with a source and a `loadAsInstance = false` class apply here too.
 
 <VersionBadge version="v4.3.0" />
 

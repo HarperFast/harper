@@ -3377,6 +3377,13 @@ export class DatabaseTransaction implements Transaction {
 		return !this.nativeCommitSubmitted && !this.poisonedMidCommit && Boolean(this.timedOut || this.disconnected);
 	}
 
+	/** Throws what `addWrite` would if this transaction can no longer take a write. */
+	assertWritable(): void {
+		if (this.timedOut || this.postSubmitPoisoned) throw transactionOpenTooLongError();
+		if (this.disconnected) throw requestAbortedError();
+		this.admitRequestWrite();
+	}
+
 	/**
 	 * Admission for a new write on behalf of a request. A request already cancelled poisons the chain
 	 * (releasing whatever it staged) and is refused; otherwise the chain subscribes to the cancellation
