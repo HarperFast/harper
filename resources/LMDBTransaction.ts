@@ -294,6 +294,7 @@ export class LMDBTransaction extends DatabaseTransaction {
 			let completion;
 			write.stagedAudit = 'none';
 			try {
+				if (this.presenceBindings !== undefined) this.checkBoundPresence(write);
 				completion = write.commit(txnTime, write.entry, retries, undefined, this);
 				write.saved = !write.skipped;
 			} finally {
@@ -343,7 +344,8 @@ export class LMDBTransaction extends DatabaseTransaction {
 			// will fail and retry due to contention. This is used to determine when to give up on optimistic writes and
 			// use a real (async) transaction to get exclusive access to the data
 			if (db?.retryRisk) db.retryRisk *= 0.99; // gradually decay the retry risk
-			const requiresAbortableCommit = this.requestedConfirmationCount || this.hasExclusiveWrites;
+			const requiresAbortableCommit =
+				this.requestedConfirmationCount || this.hasExclusiveWrites || this.presenceBindings !== undefined;
 			if (!requiresAbortableCommit && this.writes.length + (db?.retryRisk || 0) < MAX_OPTIMISTIC_SIZE >> retries) {
 				this.markNativeCommitSubmitted();
 				nextCondition();
@@ -392,6 +394,7 @@ export class LMDBTransaction extends DatabaseTransaction {
 		if (resolution) {
 			return resolution.then((resolution) => {
 				if (resolution) {
+					(this.root ?? this).landedWrites = true;
 					if (this.next) {
 						completions.push(this.next.commit({ ...options, continuation: true }));
 					}

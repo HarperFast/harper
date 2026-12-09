@@ -852,6 +852,16 @@ describe('A PUT or PATCH that creates its record needs insert', () => {
 		assert.equal((await WriteTable.get('batch-created-1')).title, 'one');
 		assert.equal((await WriteTable.get('batch-created-2')).title, 'two');
 	});
+	it('an array put by an insert-only user naming one new record twice creates it', async function () {
+		await WriteTable.put(
+			[
+				{ id: 'batch-twice', title: 'first' },
+				{ id: 'batch-twice', title: 'second' },
+			],
+			{ user: insert_user, authorize: true }
+		);
+		assert.equal((await WriteTable.get('batch-twice')).title, 'second');
+	});
 	it('an array put by a user with insert and update creates and replaces records', async function () {
 		await WriteTable.put('batch-both', { title: 'stored' });
 		const both_user = {
@@ -1027,10 +1037,85 @@ describe('A PUT or PATCH that creates its record needs insert', () => {
 			);
 			assert.equal((await WriteTable.get('race-batch')).title, 'concurrent');
 		});
+		it('an insert-only array put refused for a later row writes none of its rows', async function () {
+			await assert.rejects(
+				race(
+					WriteTable,
+					'put',
+					(Held) =>
+						Held.put(
+							[
+								{ id: 'race-rows-1', title: 'insert-only' },
+								{ id: 'race-rows-2', title: 'insert-only' },
+							],
+							{ user: insert_user, authorize: true }
+						),
+					() => WriteTable.put('race-rows-2', { title: 'concurrent' })
+				),
+				conflict
+			);
+			assert.equal(await WriteTable.get('race-rows-1'), undefined);
+			assert.equal((await WriteTable.get('race-rows-2')).title, 'concurrent');
+		});
+		it('an override that updates the instance before super.put is held to the presence it was authorized against', async function () {
+			class Drafting extends WriteTable {
+				put(record, target) {
+					this.update({ title: 'draft' });
+					return super.put(record, target);
+				}
+			}
+			await WriteTable.put('race-draft', { title: 'stored' });
+			await assert.rejects(
+				race(
+					Drafting,
+					'allowUpdate',
+					(Held) => Held.put('race-draft', { title: 'replaced' }, { user: update_only_user, authorize: true }),
+					() => WriteTable.delete('race-draft')
+				),
+				conflict
+			);
+			assert.equal(await WriteTable.get('race-draft'), undefined);
+		});
+		it('an override that publishes to the record before super.put is still held to its presence', async function () {
+			class Publishing extends WriteTable {
+				async put(record, target) {
+					await WriteTable.publish(this.getId(), { title: 'note' }, this.getContext());
+					return super.put(record, target);
+				}
+			}
+			await assert.rejects(
+				race(
+					Publishing,
+					'allowCreate',
+					(Held) => Held.put('race-published', { title: 'insert-only' }, { user: insert_user, authorize: true }),
+					() => WriteTable.put('race-published', { title: 'concurrent' })
+				),
+				conflict
+			);
+			assert.equal((await WriteTable.get('race-published')).title, 'concurrent');
+		});
+		it('a role with insert and update is refused when the class refuses the update its create became', async function () {
+			class CreateOnly extends WriteTable {
+				allowUpdate() {
+					return false;
+				}
+			}
+			await assert.rejects(
+				race(
+					CreateOnly,
+					'put',
+					(Held) => Held.put('race-policy', { title: 'created' }, { user: both_user, authorize: true }),
+					() => WriteTable.put('race-policy', { title: 'concurrent' })
+				),
+				conflict
+			);
+			assert.equal((await WriteTable.get('race-policy')).title, 'concurrent');
+		});
 		it('a role with insert and update is not refused when a record is created after it was authorized', async function () {
+			// held after authorization: a hook on allowCreate would be a class policy, which binds
 			await race(
 				WriteTable,
-				'allowCreate',
+				'put',
 				(Held) => Held.put('race-upsert', { title: 'both' }, { user: both_user, authorize: true }),
 				() => WriteTable.put('race-upsert', { title: 'concurrent' })
 			);

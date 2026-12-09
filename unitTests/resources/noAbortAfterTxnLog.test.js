@@ -3674,4 +3674,114 @@ describe('Transactions are never aborted once durably written to the transaction
 			assert.strictEqual(AuditedA.primaryStore.getEntry(followUpId).value.writer, 'followup-committed');
 		});
 	});
+
+	describe('8. A write bound to the presence its authorization saw, whose retry finds that presence changed', () => {
+		const insertOnly = {
+			role: {
+				permission: {
+					testNoAbortA: { tables: { NoAbortAuditedA: { read: true, insert: true, update: false, delete: false } } },
+					testNoAbortB: { tables: { NoAbortAuditedB: { read: true, insert: true, update: false, delete: false } } },
+				},
+			},
+		};
+		// the bound write's first native commit on `target` meets a create committed after its snapshot
+		function interposeCreate(target, recordId) {
+			const targetDb = target.primaryStore.store.db;
+			const originalCommit = Transaction.prototype.commit;
+			const tracked = {};
+			Transaction.prototype.commit = async function (...args) {
+				if (this.store?.db !== targetDb || (tracked.id !== undefined && this.id !== tracked.id))
+					return originalCommit.apply(this, args);
+				if (tracked.id === undefined) {
+					tracked.id = this.id;
+					await putWithTimestamp(target, { id: recordId, writer: 'interposer', count: 1 }, Date.now() - 5_000);
+					tracked.firstOutcome = await originalCommit.apply(this, args);
+					tracked.loggedFirst = this.hasStagedLog;
+					return tracked.firstOutcome;
+				}
+				return originalCommit.apply(this, args);
+			};
+			pendingRestores.push(() => {
+				Transaction.prototype.commit = originalCommit;
+			});
+			return tracked;
+		}
+		const writers = (target, recordId) =>
+			auditEntriesFor(target, recordId).map((entry) => entry.getValue(target.primaryStore).writer);
+
+		it('lands when its first attempt was logged and abort markers are off', async function () {
+			const recordId = id('bound-logged');
+			const aborted = trackAborts(AuditedA.primaryStore.store.db);
+			const tracked = interposeCreate(AuditedA, recordId);
+			await AuditedA.put(recordId, { writer: 'insert-only', count: 2 }, { user: insertOnly, authorize: true });
+			assert.strictEqual(tracked.firstOutcome, RETRY_NOW_VALUE, 'premise: a real native conflict');
+			assert.strictEqual(tracked.loggedFirst, true, 'premise: the first attempt logged its batch');
+			assert.ok(!aborted.includes(tracked.id), 'the logged native transaction must never be aborted');
+			assert.strictEqual(AuditedA.primaryStore.getEntry(recordId).value.writer, 'insert-only');
+		});
+
+		it('is refused with 409, leaving nothing to replay, when abort markers are on', async function () {
+			setAbortMarkersForTests(true);
+			pendingRestores.push(() => setAbortMarkersForTests(false));
+			const recordId = id('bound-marked');
+			const tracked = interposeCreate(AuditedB, recordId);
+			await assert.rejects(
+				AuditedB.put(recordId, { writer: 'insert-only', count: 2 }, { user: insertOnly, authorize: true }),
+				(error) => error.statusCode === 409
+			);
+			assert.strictEqual(tracked.firstOutcome, RETRY_NOW_VALUE, 'premise: a real native conflict');
+			assert.strictEqual(tracked.loggedFirst, true, 'premise: the first attempt logged its batch');
+			assert.strictEqual(AuditedB.primaryStore.getEntry(recordId).value.writer, 'interposer');
+			assert.deepStrictEqual(writers(AuditedB, recordId), ['interposer']);
+			await replayLogs(AuditedB.primaryStore.rootStore, { NoAbortAuditedB: AuditedB }, true);
+			assert.strictEqual(AuditedB.primaryStore.getEntry(recordId).value.writer, 'interposer');
+		});
+
+		it('reports an unknown outcome, not 409, when the refused attempt could not be marked aborted', async function () {
+			setAbortMarkersForTests(true);
+			pendingRestores.push(() => setAbortMarkersForTests(false));
+			const recordId = id('bound-unmarked');
+			const tracked = interposeCreate(AuditedA, recordId);
+			const targetDb = AuditedA.primaryStore.store.db;
+			const originalAbort = Transaction.prototype.abort;
+			Transaction.prototype.abort = function (...args) {
+				const result = originalAbort.apply(this, args);
+				if (this.store?.db === targetDb && this.id === tracked.id)
+					throw Object.assign(new Error('could not mark'), { code: 'ERR_TRANSACTION_ABORT_UNRESOLVED' });
+				return result;
+			};
+			pendingRestores.push(() => {
+				Transaction.prototype.abort = originalAbort;
+			});
+			await assert.rejects(
+				AuditedA.put(recordId, { writer: 'insert-only', count: 2 }, { user: insertOnly, authorize: true }),
+				(error) => {
+					assert.strictEqual(error.statusCode, 500);
+					assert.match(error.message, /may still apply after a restart/);
+					return true;
+				}
+			);
+			assert.strictEqual(tracked.firstOutcome, RETRY_NOW_VALUE, 'premise: a real native conflict');
+		});
+
+		it('lands in a transaction whose earlier database already committed', async function () {
+			setAbortMarkersForTests(true);
+			pendingRestores.push(() => setAbortMarkersForTests(false));
+			const recordId = id('bound-chained');
+			const tracked = interposeCreate(AuditedB, recordId);
+			const context = {};
+			await transaction(context, async () => {
+				await AuditedA.put({ id: recordId, writer: 'unbound', count: 1 }, context);
+				await AuditedB.put(
+					recordId,
+					{ writer: 'insert-only', count: 2 },
+					{ ...context, user: insertOnly, authorize: true }
+				);
+				assert.ok(context.transaction.next, 'premise: writes across two databases form a head -> next chain');
+			});
+			assert.strictEqual(tracked.firstOutcome, RETRY_NOW_VALUE, 'premise: a real native conflict');
+			assert.strictEqual(AuditedA.primaryStore.getEntry(recordId).value.writer, 'unbound');
+			assert.strictEqual(AuditedB.primaryStore.getEntry(recordId).value.writer, 'insert-only');
+		});
+	});
 });

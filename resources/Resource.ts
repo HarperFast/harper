@@ -50,7 +50,7 @@ export const SEARCH_OPENING = Symbol.for('harper.searchOpening');
 export const WRITE_CONDITION = Symbol('writeCondition');
 // held until allowCreate settles, so an override that awaits before calling super still checks insert
 export const recordCreations = new WeakSet<object>();
-// a table's PUT or PATCH write rechecks the presence its authorization saw, when the role lacks the other grant
+// a table's PUT or PATCH write is held to the presence its authorization saw, where that decided the permission
 export const BIND_ADMISSION = Symbol('bindAdmission');
 
 // a result that can not take a property keeps its opening here; created on first use, so other reads skip it
@@ -1167,13 +1167,13 @@ function putAdmittedElements(
 	request: Context
 ) {
 	const transaction = (request as any).transaction;
-	// the collection's own authorization may have waited
-	transaction?.assertWritable?.();
 	const targets = [];
 	const admitted = [];
 	let pending = false;
 	try {
 		for (const element of data) {
+			// the collection's authorization may have waited, and an earlier row's policy may have ended the request
+			transaction?.assertWritable?.();
 			const target = elementTarget(element[primaryKey]);
 			targets.push(target);
 			const resource = resourceClass.getResource(target, request, { async: true });

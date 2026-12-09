@@ -18,7 +18,13 @@ describe('authorized write cost', function () {
 		const Open = table({ table: 'BenchOpen', database: 'test', attributes });
 		const Restricted = table({ table: 'BenchRestricted', database: 'test', attributes });
 		const Batch = table({ table: 'BenchBatch', database: 'test', attributes });
+		const Narrow = table({ table: 'BenchNarrow', database: 'test', attributes });
 		const access = { read: true, insert: true, update: true, delete: false };
+		const narrowUser = (grant) => ({
+			role: { permission: { test: { tables: { BenchNarrow: { read: true, delete: false, ...grant } } } } },
+		});
+		const insertOnly = narrowUser({ insert: true, update: false });
+		const updateOnly = narrowUser({ insert: false, update: true });
 		const user = {
 			role: {
 				permission: {
@@ -39,7 +45,7 @@ describe('authorized write cost', function () {
 			},
 		};
 		// the wrapper consumes `authorize`, so every write needs its own context
-		const authorized = () => ({ user, authorize: true });
+		const authorized = (as = user) => ({ user: as, authorize: true });
 		const results = {};
 		async function run(name, count, perOp, write) {
 			const start = process.hrtime.bigint();
@@ -59,6 +65,15 @@ describe('authorized write cost', function () {
 			await run('existing-record PUT', WRITES, 1, (index) =>
 				Open.put(`c-${round}-${index}`, { title: 'u' }, authorized())
 			);
+			await run('creating PUT, insert-only role', WRITES, 1, (index) =>
+				Narrow.put(`n-${round}-${index}`, { title: 't' }, authorized(insertOnly))
+			);
+			await run('existing-record PATCH, update-only role', WRITES, 1, (index) =>
+				Narrow.patch(`n-${round}-${index}`, { title: 'u' }, authorized(updateOnly))
+			);
+			await run('creating PUT, no authorization', WRITES, 1, (index) =>
+				Open.put(`u-${round}-${index}`, { title: 't' })
+			);
 			await run('publish to a record', WRITES, 1, (index) =>
 				Open.publish(`c-${round}-${index}`, { note: 'n' }, authorized())
 			);
@@ -67,6 +82,12 @@ describe('authorized write cost', function () {
 			);
 			await run('array PUT replacing rows, per row', BATCHES, BATCH_SIZE, (batch) =>
 				Batch.put(rows(round, batch, 'u'), authorized())
+			);
+			await run('array PUT of new rows, insert-only role, per row', BATCHES, BATCH_SIZE, (batch) =>
+				Narrow.put(rows(round, batch, 't'), authorized(insertOnly))
+			);
+			await run('array PUT, no authorization, per row', BATCHES, BATCH_SIZE, (batch) =>
+				Batch.put(rows(round, batch, 'v'))
 			);
 		}
 		// the first round warms up; report the median of the rest

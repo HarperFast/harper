@@ -1023,6 +1023,16 @@ function abortedWithoutLog(transaction: RocksTransaction | null | undefined, err
 	return !hasDurableLog(transaction, error) || (transaction as RocksTransactionWithRetry).abortMarked === true;
 }
 
+const PRESENCE_CHANGED = Symbol('presenceChanged');
+function presenceChangedError(): ClientError {
+	const error = new ClientError(
+		'The record was created or deleted after this request was authorized; retry the request',
+		409
+	);
+	(error as any)[PRESENCE_CHANGED] = true;
+	return error;
+}
+
 // A first attempt stages its log batch; a retry reuses it, unless the attempt it retries wrote none.
 function stagesLog(transaction: RocksTransaction): boolean {
 	const txn = transaction as RocksTransactionWithRetry;
@@ -1169,6 +1179,10 @@ export class DatabaseTransaction implements Transaction {
 	ownedWrites?: WeakSet<TransactionWrite>;
 	// Conservative until the batch clears: detaching a write may leave this set.
 	declare hasExclusiveWrites?: boolean;
+	// per store, whether each key's record existed when a write to it was authorized (bindPresence)
+	declare presenceBindings?: Map<object, Map<unknown, boolean>>;
+	// on the chain root: a link has committed writes, so no later write of this transaction may be refused
+	declare landedWrites?: boolean;
 	// the last staged write per store and key, used to chain repeat writes to the same key (linkWrite)
 	declare writesByKey?: Map<any, Map<unknown, TransactionWrite>>;
 	completions: Promise<void>[] = []; // the set of outstanding async operations to complete
@@ -3146,6 +3160,7 @@ export class DatabaseTransaction implements Transaction {
 				if (wasSaved && operation.loggedBase !== undefined) operation.loggedBase = undefined;
 			}
 			try {
+				if (this.presenceBindings !== undefined) this.checkBoundPresence(operation, transaction);
 				completion = operation.commit(
 					writeVersion,
 					operation.entry,
@@ -3382,6 +3397,27 @@ export class DatabaseTransaction implements Transaction {
 		if (this.timedOut || this.postSubmitPoisoned) throw transactionOpenTooLongError();
 		if (this.disconnected) throw requestAbortedError();
 		this.admitRequestWrite();
+	}
+
+	/** Holds this transaction's writes to `key` to whether its record existed when a write to it was authorized. */
+	bindPresence(store: object, key: Id, present: boolean): void {
+		let forStore = (this.presenceBindings ??= new Map()).get(store);
+		if (!forStore) this.presenceBindings.set(store, (forStore = new Map()));
+		const keyId = writeKeyId(key);
+		if (!forStore.has(keyId)) forStore.set(keyId, present);
+	}
+
+	/**
+	 * Refuses the first write this transaction owns for a bound key when its base no longer has that presence,
+	 * unless a refusal could land part of the transaction or leave a log entry a replay would apply.
+	 */
+	checkBoundPresence(operation: TransactionWrite, transaction?: RocksTransaction): void {
+		const expected = this.presenceBindings.get(operation.store)?.get(operation.keyId ?? writeKeyId(operation.key));
+		if (expected === undefined || (operation.entry?.value != null) === expected) return;
+		for (let prior = operation.priorWrite; prior; prior = prior.priorWrite) if (this.ownedWrites?.has(prior)) return;
+		if ((this.root ?? this).landedWrites || this.rotatedAfterCommit) return;
+		if (transaction && !abortMarkersEnabled() && hasDurableLog(transaction)) return;
+		throw presenceChangedError();
 	}
 
 	/**
@@ -3701,6 +3737,12 @@ export class DatabaseTransaction implements Transaction {
 					this.startedFrom
 				);
 			this.abort(false, true, transaction);
+			if ((error as any)?.[PRESENCE_CHANGED] && transaction && !abortedWithoutLog(transaction))
+				throw new ServerError(
+					'The record was created or deleted after this request was authorized, and its write was aborted' +
+						unknownOutcomeNote(transaction),
+					500
+				);
 			throw error;
 		}
 		if (!isImmediateCommit) {
@@ -3967,6 +4009,7 @@ export class DatabaseTransaction implements Transaction {
 								(committedTransaction as RocksTransactionWithRetry | undefined)?.immediateCommit
 							);
 							this.setHandleCommitted(transaction);
+							if (stagedWrites > 0) (this.root ?? this).landedWrites = true;
 							releaseLocalKey(transaction);
 							// onCommit may be async (e.g. RocksTransactionLogStore emits 'aftercommit'). Surface a
 							// rejection — or a synchronous throw — via logging rather than failing the commit, since
