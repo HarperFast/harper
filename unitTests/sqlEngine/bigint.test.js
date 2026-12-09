@@ -18,8 +18,30 @@ const ROUNDED = [
 	[31, 1000000000000000100n],
 	[32, 1000000000000000128n],
 ];
+// ids 41 to 43 hold 0n, 1n and NULL: what an index reads a blank or boolean bound as
+const UNREAD = [
+	["= ''", []],
+	["= '  '", []],
+	["> ''", []],
+	["< ''", [41, 42]],
+	["IN ('')", []],
+	["IN ('  ')", []],
+	["IN ('', 5)", []],
+	["IN ('  ', 1)", [42]],
+	["NOT IN ('')", [41, 42]],
+	['= false', []],
+	['= true', []],
+	['IN (false)', []],
+	['IN (true, 5)', []],
+	["= '0.0'", [41]],
+	["IN ('0')", [41]],
+	['< 0.5', [41]],
+	['IN (0.5, 1)', [42]],
+	["BETWEEN '0.5' AND 1.5", [42]],
+	["= '1e0'", [42]],
+];
 
-// [predicate on the BigInt column, ids it selects, false where a pushed BigInt condition refuses the bound]
+// [predicate on the BigInt column, ids it selects]
 const PREDICATES = [
 	['big < 50', [1, 2]],
 	['big <= 50', [1, 2, 3]],
@@ -49,23 +71,23 @@ const PREDICATES = [
 	["big IN ('9007199254740993')", [6]],
 	["big NOT IN ('9007199254740993')", [1, 2, 3, 4, 5, 7]],
 	['big IN (100)', [4]],
-	["big = '9007199254740993.0'", [6], false],
-	["big != '9007199254740993.0'", [1, 2, 3, 4, 5, 7], false],
-	["big = '9.007199254740993e15'", [6], false],
-	["big < '9007199254740993.5'", [1, 2, 3, 4, 5, 6], false],
-	["big > '9007199254740992.5'", [6, 7], false],
-	["big = '100.5'", [], false],
-	["big = '99.9999999999999999999'", [], false],
-	["big <= '99.9999999999999999999'", [1, 2, 3], false],
-	["big BETWEEN '8.5' AND '100.0'", [2, 3, 4], false],
+	["big = '9007199254740993.0'", [6]],
+	["big != '9007199254740993.0'", [1, 2, 3, 4, 5, 7]],
+	["big = '9.007199254740993e15'", [6]],
+	["big < '9007199254740993.5'", [1, 2, 3, 4, 5, 6]],
+	["big > '9007199254740992.5'", [6, 7]],
+	["big = '100.5'", []],
+	["big = '99.9999999999999999999'", []],
+	["big <= '99.9999999999999999999'", [1, 2, 3]],
+	["big BETWEEN '8.5' AND '100.0'", [2, 3, 4]],
 	["big BETWEEN '9007199254740993' AND '9007199254740993'", [6]],
 	["big = '0x20000000000001'", [6]],
-	['big < 9.5', [1, 2], false],
-	['big > 99.5', [4, 5, 6, 7], false],
-	['big = 9.5', [], false],
-	["big = '1e2'", [4], false],
-	["big > 'x'", [], false],
-	["big < 'x'", [1, 2, 3, 4, 5, 6, 7], false],
+	['big < 9.5', [1, 2]],
+	['big > 99.5', [4, 5, 6, 7]],
+	['big = 9.5', []],
+	["big = '1e2'", [4]],
+	["big > 'x'", []],
+	["big < 'x'", [1, 2, 3, 4, 5, 6, 7]],
 ];
 
 describe('BigInt values on the v2 SQL engine', function () {
@@ -142,6 +164,9 @@ describe('BigInt values on the v2 SQL engine', function () {
 		for (const [id, balance] of ROUNDED) {
 			await Account.put({ id, category: 'r', big: balance, bigIndexed: balance, label: 'seed' });
 		}
+		for (const [id, balance] of [0n, 1n, null].entries()) {
+			await Account.put({ id: id + 41, category: 'z', big: balance, bigIndexed: balance, label: 'seed' });
+		}
 	}
 
 	async function stored(Table, select) {
@@ -155,12 +180,11 @@ describe('BigInt values on the v2 SQL engine', function () {
 	describe('a residual predicate', () => {
 		before(seedAccounts);
 
-		for (const [predicate, expected, indexAgrees = true] of PREDICATES) {
+		for (const [predicate, expected] of PREDICATES) {
 			it(`${predicate} selects ${JSON.stringify(expected)}`, async () => {
 				const rows = await sql(`SELECT id FROM test.SqlBigintAccount WHERE category = 'a' AND ${predicate}`);
 				assert.deepStrictEqual(ids(rows), expected);
 			});
-			if (!indexAgrees) continue;
 			it(`${predicate} selects the same rows when an index answers it`, async () => {
 				const indexed = predicate.replace(/\bbig\b/g, 'bigIndexed');
 				const rows = await sql(`SELECT id FROM test.SqlBigintAccount WHERE ${indexed} AND id < 10`);
@@ -193,12 +217,30 @@ describe('BigInt values on the v2 SQL engine', function () {
 			);
 		});
 
-		it('a one-item IN list of NULL or a blank string selects no row, on an indexed or an unindexed column', async () => {
+		for (const [predicate, expected] of UNREAD) {
 			for (const column of ['big', 'bigIndexed']) {
-				for (const item of ['NULL', "''", "'  '"]) {
-					const rows = await sql(`SELECT id FROM test.SqlBigintAccount WHERE id < 10 AND ${column} IN (${item})`);
-					assert.deepStrictEqual(rows, [], `${column} IN (${item})`);
-				}
+				it(`${column} ${predicate} selects ${JSON.stringify(expected)}`, async () => {
+					const rows = await sql(
+						`SELECT id FROM test.SqlBigintAccount WHERE category = 'z' AND ${column} ${predicate}`
+					);
+					assert.deepStrictEqual(ids(rows), expected);
+				});
+			}
+		}
+
+		it('IN (NULL) selects no row', async () => {
+			for (const column of ['big', 'bigIndexed', 'category']) {
+				const rows = await sql(`SELECT id FROM test.SqlBigintAccount WHERE id > 40 AND ${column} IN (NULL)`);
+				assert.deepStrictEqual(rows, [], column);
+			}
+		});
+
+		it('a one-item IN list of a blank string on an indexed String column selects the rows that hold it', async () => {
+			await Account.put({ id: 51, category: '', big: 5n, label: 'seed' });
+			try {
+				assert.deepStrictEqual(ids(await sql(`SELECT id FROM test.SqlBigintAccount WHERE category IN ('')`)), [51]);
+			} finally {
+				await Account.delete(51);
 			}
 		});
 
@@ -232,7 +274,7 @@ describe('BigInt values on the v2 SQL engine', function () {
 					left.filter((row) => row.id < 10),
 					[3, 4, 5, 6, 7, 8].map((id) => ({ id, big: BALANCES[id - 1] }))
 				);
-				assert.strictEqual(left.length, 17);
+				assert.strictEqual(left.length, 20);
 			});
 
 			it(`UPDATE ... big BETWEEN 9 AND 100 changes only those three rows [sql=${engine}]`, async () => {
@@ -262,7 +304,7 @@ describe('BigInt values on the v2 SQL engine', function () {
 					`DELETE FROM test.SqlBigintAccount WHERE category = 'r' AND ${column} IN (1000000000000000100)`
 				);
 				assert.deepStrictEqual(result.deleted_hashes, [32]);
-				assert.deepStrictEqual(ids((await stored(Account, ['id'])).filter((row) => row.id > 30)), [31]);
+				assert.deepStrictEqual(ids((await stored(Account, ['id'])).filter((row) => row.id > 30 && row.id < 40)), [31]);
 			});
 		}
 
