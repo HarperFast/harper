@@ -159,7 +159,9 @@ Content-Type: application/json
 
 Creates or replaces the record with primary key `123`.
 
-A `PUT` that creates its record needs the role's `insert` permission on the table, as a `POST` does, and its attribute permissions for insert. A `PUT` that replaces an existing record needs `update`.
+<VersionBadge type="changed" version="v5.5.0" />
+
+A `PUT` that creates its record needs the role's `insert` permission on the table, as a `POST` does, and its attribute permissions for insert. A `PUT` that replaces an existing record needs `update`. On a table with a source, a record this node has not cached may exist at the source, so a `PUT` or `PATCH` to it can need `update` instead.
 
 ### POST
 
@@ -175,6 +177,8 @@ Content-Type: application/json
 ### PATCH
 
 Partially update a record, merging only the provided properties (CRDT-style update). Unspecified properties are preserved.
+
+<VersionBadge type="changed" version="v5.5.0" />
 
 A `PATCH` to a record that does not exist creates it, and so needs the role's `insert` permission, like a `PUT` that creates its record. A `PATCH` to an existing record needs `update`.
 

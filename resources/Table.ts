@@ -58,7 +58,8 @@ import {
 	SEARCH_AUTHORIZATION,
 	SEARCH_OPENING,
 	WRITE_CONDITION,
-	CREATES_RECORD,
+	recordCreations,
+	allowRecordCreation,
 	transformForSelect,
 	nestedSelectTransform,
 	defaultAllowReads,
@@ -5596,7 +5597,7 @@ export function makeTable(options): TableResourceClass {
 						if (target == undefined) throw new TypeError('Can not put a record without a target');
 						if ((target as any)?.checkPermission) {
 							// requesting authorization verification
-							allowed = this.allowUpdate((context as any).user, updates, context);
+							allowed = this.#allowWrite(target, updates, context);
 						}
 						return when(allowed, (allowed) => {
 							if (!allowed) {
@@ -5724,6 +5725,19 @@ export function makeTable(options): TableResourceClass {
 			const saving = this.#savingOperation;
 			if (saving instanceof ConditionLockWait && staging === saving.staged) (updated as Promise<this>).catch(noop);
 			return updated;
+		}
+
+		// false mode skips the transactional wrapper's check, so a PUT or PATCH picks insert or update here
+		#allowWrite(target: RequestTarget, updates: any, context: Context): boolean | Promise<boolean> {
+			const loading =
+				!this.#entry && (this.constructor as any).loadAsInstance === false
+					? this._loadRecord(target, context, { ensureLoaded: true, async: true })
+					: undefined;
+			return when(loading, () =>
+				this.doesExist()
+					? this.allowUpdate((context as any).user, updates, context)
+					: allowRecordCreation(this, context, updates)
+			) as boolean | Promise<boolean>;
 		}
 
 		#stageChanges(id: Id, target: RequestTarget, changes: any, options?: any) {
@@ -7030,7 +7044,7 @@ export function makeTable(options): TableResourceClass {
 				if ((target as any).checkPermission) {
 					// requesting authorization verification
 					try {
-						allowed = this.allowUpdate((context as any).user, record, context);
+						allowed = this.#allowWrite(target, record, context);
 					} catch {
 						throw new AccessViolation((context as any).user);
 					}
@@ -14402,18 +14416,15 @@ export function makeTable(options): TableResourceClass {
 		user: User,
 		newData: Record | Promise<Record>,
 		context: Context,
-		// a PUT or PATCH to a missing record creates it (Resource.ts allowRecordCreation): a table insert
-		createsRecord = Boolean((context as any)?.[CREATES_RECORD])
+		createsRecord?: boolean
 	): boolean | Promise<boolean> {
-		if (resource.isCollection || createsRecord) {
+		if (resource.isCollection || createsRecord || recordCreations.has(resource)) {
 			const tablePermission = getTablePermissions(user);
 			if (tablePermission?.insert) {
 				const attribute_permissions = tablePermission.attribute_permissions;
 				if (attribute_permissions?.length > 0) {
 					if (typeof (newData as any)?.then === 'function')
-						return (newData as any).then((data: Record) =>
-							allowTableCreate(resource, user, data, context, createsRecord)
-						);
+						return (newData as any).then((data: Record) => allowTableCreate(resource, user, data, context, true));
 					if (Array.isArray(newData)) return false;
 					const attrsForType = attributesAsObject(attribute_permissions, 'insert');
 					for (const key in materialized(newData)) {

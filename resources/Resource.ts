@@ -48,8 +48,8 @@ const RELATIONSHIPS_LISTED = Symbol.for('harper.relationshipsListed');
 export const SEARCH_AUTHORIZATION = Symbol.for('harper.searchAuthorization');
 export const SEARCH_OPENING = Symbol.for('harper.searchOpening');
 export const WRITE_CONDITION = Symbol('writeCondition');
-// set on the context while allowCreate authorizes a PUT or PATCH that creates its record (see allowRecordCreation)
-export const CREATES_RECORD = Symbol('createsRecord');
+// resources whose allowCreate is authorizing the creation of their record, until that check settles
+export const recordCreations = new WeakSet<object>();
 
 // a result that can not take a property keeps its opening here; created on first use, so other reads skip it
 let sealedOpenings: WeakMap<object, any> | undefined;
@@ -1103,7 +1103,9 @@ function transactional(
 									? resource.allowRead(context.user, query, context)
 									: options.type === 'update'
 										? resource.doesExist?.() === false
-											? allowRecordCreation(resource, context, data)
+											? createsRecord(resource, options.method)
+												? allowRecordCreation(resource, context, data)
+												: resource.allowCreate(context.user, data, context)
 											: resource.allowUpdate(context.user, data, context)
 										: options.type === 'create'
 											? resource.allowCreate(context.user, data, context)
@@ -1139,19 +1141,22 @@ function transactional(
 	}
 }
 
-/**
- * A PUT or PATCH to a record that does not exist creates it, so it asks `allowCreate`. The context is
- * marked for the call: a table's `allowCreate` on a record otherwise means writing within an existing
- * record (a POST or a publish to it), which needs update, where creating the record needs insert.
- */
-function allowRecordCreation(resource: any, context: Context, data: any): boolean | Promise<boolean> {
-	const previous = (context as any)[CREATES_RECORD];
-	(context as any)[CREATES_RECORD] = true;
+// a missing local record may still exist at a table's source, so only a sourceless one is known to be created
+function createsRecord(resource: any, method: string): boolean {
+	return (method === 'put' || method === 'patch' || method === 'update') && !resource.constructor?.source;
+}
+
+// a table's allowCreate on a record otherwise means writing within it (a POST or publish), which needs update
+export function allowRecordCreation(resource: any, context: Context, data: any): boolean | Promise<boolean> {
+	recordCreations.add(resource);
+	let allowed: boolean | Promise<boolean>;
 	try {
-		return resource.allowCreate(context.user, data, context);
+		allowed = resource.allowCreate(context.user, data, context);
 	} finally {
-		(context as any)[CREATES_RECORD] = previous;
+		if (typeof (allowed as any)?.then !== 'function') recordCreations.delete(resource);
 	}
+	if (typeof (allowed as any)?.then !== 'function') return allowed;
+	return Promise.resolve(allowed).finally(() => recordCreations.delete(resource));
 }
 
 function authorizeSearchResult(result: any, user: any) {

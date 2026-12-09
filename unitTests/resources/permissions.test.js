@@ -742,54 +742,86 @@ describe('Bare collection POST authorization', () => {
 });
 
 describe('A PUT or PATCH that creates its record needs insert', () => {
-	let WriteTable, insert_user, update_only_user;
+	let WriteTable, CachedTable, insert_user, update_only_user;
+	const atSource = new Map();
 	before(async function () {
 		setupTestDBPath();
 		setMainIsWorker(true);
-		WriteTable = table({
-			table: 'CreatingWriteTable',
-			database: 'test',
-			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'title' }],
-		});
-		const perms = (insert, update) => ({
-			role: {
-				permission: {
-					test: { tables: { CreatingWriteTable: { read: true, insert, update, delete: false } } },
-				},
+		const attributes = [{ name: 'id', isPrimaryKey: true }, { name: 'title' }];
+		WriteTable = table({ table: 'CreatingWriteTable', database: 'test', attributes });
+		CachedTable = table({ table: 'CreatingCachedTable', database: 'test', attributes });
+		CachedTable.sourcedFrom({
+			get: (id) => atSource.get(id),
+			put: (id, record) => {
+				atSource.set(id, { ...record });
 			},
 		});
+		const perms = (insert, update) => {
+			const access = { read: true, insert, update, delete: false };
+			return {
+				role: { permission: { test: { tables: { CreatingWriteTable: access, CreatingCachedTable: access } } } },
+			};
+		};
 		insert_user = perms(true, false);
 		update_only_user = perms(false, true);
 		await WriteTable.put('existing', { title: 'stored' });
 	});
 
-	for (const method of ['put', 'patch']) {
-		it(`${method} by an update-only user does not create a missing record`, async function () {
-			const id = `absent-${method}`;
-			await assert.rejects(
-				async () => WriteTable[method](id, { title: 'created' }, { user: update_only_user, authorize: true }),
-				/Unauthorized/
-			);
-			assert.equal(await WriteTable.get(id), undefined);
-		});
-		it(`${method} by an update-only user changes an existing record`, async function () {
-			await WriteTable[method]('existing', { title: `by ${method}` }, { user: update_only_user, authorize: true });
-			assert.equal((await WriteTable.get('existing')).title, `by ${method}`);
-		});
-		it(`${method} by an insert-only user creates a missing record`, async function () {
-			const id = `new-${method}`;
-			await WriteTable[method](id, { title: 'created' }, { user: insert_user, authorize: true });
-			assert.equal((await WriteTable.get(id)).title, 'created');
-		});
-		it(`${method} by an insert-only user does not change an existing record`, async function () {
-			const before = (await WriteTable.get('existing')).title;
-			await assert.rejects(
-				async () => WriteTable[method]('existing', { title: 'replaced' }, { user: insert_user, authorize: true }),
-				/Unauthorized/
-			);
-			assert.equal((await WriteTable.get('existing')).title, before);
-		});
+	const shapes = {
+		'an instance table': () => WriteTable,
+		'a loadAsInstance=false table': () =>
+			class extends WriteTable {
+				static loadAsInstance = false;
+			},
+		'an allowCreate that awaits before calling super': () =>
+			class extends WriteTable {
+				async allowCreate(user, data, context) {
+					await new Promise((resolve) => setTimeout(resolve, 1));
+					return super.allowCreate(user, data, context);
+				}
+			},
+	};
+	for (const [shape, tableFor] of Object.entries(shapes)) {
+		for (const method of ['put', 'patch']) {
+			const key = `${method}-${shape.replace(/\W+/g, '-')}`;
+			it(`${method} by an update-only user does not create a missing record, on ${shape}`, async function () {
+				const id = `absent-${key}`;
+				await assert.rejects(
+					async () => tableFor()[method](id, { title: 'created' }, { user: update_only_user, authorize: true }),
+					/Unauthorized/
+				);
+				assert.equal(await WriteTable.get(id), undefined);
+			});
+			it(`${method} by an update-only user changes an existing record, on ${shape}`, async function () {
+				await tableFor()[method]('existing', { title: key }, { user: update_only_user, authorize: true });
+				assert.equal((await WriteTable.get('existing')).title, key);
+			});
+			it(`${method} by an insert-only user creates a missing record, on ${shape}`, async function () {
+				const id = `new-${key}`;
+				await tableFor()[method](id, { title: 'created' }, { user: insert_user, authorize: true });
+				assert.equal((await WriteTable.get(id)).title, 'created');
+			});
+			it(`${method} by an insert-only user does not change an existing record, on ${shape}`, async function () {
+				const before = (await WriteTable.get('existing')).title;
+				await assert.rejects(
+					async () => tableFor()[method]('existing', { title: 'replaced' }, { user: insert_user, authorize: true }),
+					/Unauthorized/
+				);
+				assert.equal((await WriteTable.get('existing')).title, before);
+			});
+		}
 	}
+
+	it('a put to a record its source holds but this node has not cached still needs update', async function () {
+		atSource.set('at-source', { id: 'at-source', title: 'origin' });
+		await assert.rejects(
+			async () => CachedTable.put('at-source', { title: 'replaced' }, { user: insert_user, authorize: true }),
+			/Unauthorized/
+		);
+		assert.equal(atSource.get('at-source').title, 'origin');
+		await CachedTable.put('at-source', { title: 'updated' }, { user: update_only_user, authorize: true });
+		assert.equal(atSource.get('at-source').title, 'updated');
+	});
 });
 
 describe('Attribute permissions that omit the primary key (harper#3284)', () => {

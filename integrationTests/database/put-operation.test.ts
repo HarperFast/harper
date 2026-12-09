@@ -387,8 +387,6 @@ suite('put: create-or-replace over the operations API', { skip: skipSuite }, () 
 		ok((await read('Dog', 'nar-absent')) == null, 'the denied request must not have created anything');
 	});
 
-	// REST PUT and PATCH write the same way: creating a missing record needs insert, and changing an
-	// existing one needs update. Both used to check update alone, so an update-only role could create.
 	test('REST PUT and PATCH need insert to create a record, and update to change one', async () => {
 		await insert('Dog', [{ id: 'rest-1', name: 'Penny', breed: 'Mutt' }]);
 		const dogPermission = (insert: boolean, update: boolean) => ({
