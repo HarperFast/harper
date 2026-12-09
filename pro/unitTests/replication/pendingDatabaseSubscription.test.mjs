@@ -228,6 +228,20 @@ describe('a subscription whose stores closed', () => {
 		assert.strictEqual(cachedDatabaseSubscription(replacement, 'db1', subscriptions), replacement);
 	});
 
+	it('is not reached through a settled placeholder a connection was built with', () => {
+		const subscriptions = new Map();
+		const placeholder = createPendingDatabaseSubscription('db1', subscriptions);
+		const first = registered('open');
+		subscriptions.set('db1', first);
+		placeholder.ready(first);
+		const replacement = registered('open');
+		retireDatabaseSubscription('db1', first, subscriptions);
+		subscriptions.set('db1', replacement);
+
+		assert.strictEqual(cachedDatabaseSubscription(placeholder, 'db1', subscriptions), undefined);
+		assert.strictEqual(subscriptionForConnection(placeholder, 'db1', subscriptions), replacement);
+	});
+
 	it('is never returned by a lookup, which registers a placeholder in its place', () => {
 		const closed = registered('closed');
 		const subscriptions = new Map([['db1', closed]]);
