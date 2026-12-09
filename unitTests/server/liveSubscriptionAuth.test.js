@@ -1230,6 +1230,33 @@ describe('liveSubscriptionAuth.ts registerLiveSubscription', () => {
 			assert.strictEqual(ended.get(kept.subscription).calls.length, 0);
 		});
 
+		it('rechecks a principal that the subscribe handler establishes', async () => {
+			const noReadRole = readRole('handler_principal_role');
+			noReadRole.permission.test.tables.ReauthDocs.read = false;
+			await testUtils.seedUsers([
+				{ username: 'handler_principal', active: true, role: readRole('handler_principal_role') },
+			]);
+			const user = await resolve('handler_principal');
+			let ended;
+			const Authenticating = class extends Docs {
+				subscribe() {
+					this.getContext().user = user;
+					const subscription = super.subscribe();
+					ended = subscription.end;
+					return subscription;
+				}
+			};
+			const subscription = await Authenticating.subscribe('topic', undefined, {});
+			handles.push({ unregister: () => subscription.end() });
+			assert.strictEqual(_liveSubscriptionCount(), 1);
+
+			await testUtils.seedUsers([{ username: 'handler_principal', active: true, role: noReadRole }]);
+			await _sweepNow();
+
+			assert.strictEqual(ended.calls.length, 1);
+			assert.strictEqual(_liveSubscriptionCount(), 0);
+		});
+
 		it('evaluates an overridden allowRead per subscription, on every tick', async () => {
 			await testUtils.seedUsers([{ username: 'override_user', active: true, role: readRole('override_role') }]);
 			const user = await resolve('override_user');

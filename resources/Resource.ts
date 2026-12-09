@@ -1067,8 +1067,12 @@ function transactional(
 			const runAction = (data: any) => {
 				// Capture the complete target after the initial allowRead has narrowed it, but before
 				// subscribe/connect implementations can mutate it. Every later recheck gets a fresh clone.
-				const admittedTarget =
-					isSubscribeAction && isReauthorized(context?.user) ? admittedTargetSnapshot(query) : undefined;
+				// a subscribe handler may establish the principal registration rechecks, so every subscribe keeps a target
+				const admittedTarget = isSubscribeAction
+					? isReauthorized(context?.user)
+						? admittedTargetSnapshot(query)
+						: cloneRequestTarget(query)
+					: undefined;
 				// getResource creates a fresh receiver for this dispatch. Marking that receiver, rather
 				// than caller-owned target identity, preserves the static (target, message) signature when
 				// an override copies the target or delegates asynchronously after its own return settles.
@@ -1409,8 +1413,7 @@ function registerLiveSubscriptionForContext(
 	const user: any = context?.user;
 	const username = user?.username;
 	securityUser ??= userRuntimeModule;
-	// a principal admitted with no user to recheck was authorized as no one, whoever its context names now
-	if (admittedTarget === undefined || !isReauthorized(user)) return subscription;
+	if (!isReauthorized(user)) return subscription;
 	// no subscription, or one already closed (a refused resume): nothing will be delivered to revoke
 	if (!subscription || typeof subscription !== 'object' || subscription.closed) return subscription;
 	const {
