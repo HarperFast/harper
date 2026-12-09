@@ -10,6 +10,7 @@ const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
 const { getFileId, getFilePathForBlob, isSaving, setDeletionDelay } = require('#src/resources/blob');
 const { HAS_BLOBS, LOCAL_ONLY } = require('#src/resources/auditStore');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
+const { server } = require('#src/server/Server');
 const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 const onRocksDB = isLMDB ? it.skip : it;
 
@@ -25,28 +26,20 @@ const add = (value) => ({ __op__: 'add', value });
 // Taken when the suite starts, not when the file loads, which a long run does many minutes earlier.
 let nextTimestamp;
 
-// LMDB stores an out-of-order merge at the merged write's own older version (#3388), so a write that
-// arrives next with a timestamp between the two looks in order. These arrivals of put, delete, patch,
-// patch hit that; outOfOrderFullPut.test.js excludes the same ones.
-const REVERSED_UNDER_LMDB = ['0312', '2013', '2031', '2301', '3012', '3021', '3102', '3120', '3201'];
-
-// Each write carries the timestamp of its position, so `writes` is also the in-order sequence.
+// `writes` is the in-order sequence: each write's timestamp is its position.
 const cases = [
 	{
 		name: 'drops pre-delete fields beneath a newer patch',
-		lmdbVersionRegressionOrders: ['201'],
 		writes: [['put', { score: 100, label: 'orig' }], ['delete'], ['patch', { label: 'patched' }]],
 		expected: { label: 'patched' },
 	},
 	{
 		name: 'restarts a counter beneath a newer addTo',
-		lmdbVersionRegressionOrders: ['201'],
 		writes: [['put', { score: 100, label: 'orig' }], ['delete'], ['patch', { score: add(5) }]],
 		expected: { score: 5 },
 	},
 	{
 		name: 'replays every newer patch chronologically',
-		lmdbVersionRegressionOrders: REVERSED_UNDER_LMDB,
 		writes: [
 			['put', { score: 100, label: 'orig' }],
 			['delete'],
@@ -118,12 +111,9 @@ for (const loadAsInstance of [true, false]) {
 			T.loadAsInstance = loadAsInstance;
 		});
 
-		for (const [caseIndex, { name, writes, expected, lmdbVersionRegressionOrders = [] }] of cases.entries()) {
+		for (const [caseIndex, { name, writes, expected }] of cases.entries()) {
 			for (const order of permutations(writes.map((_, index) => index))) {
-				// These orders hit the independent LMDB entry.version regression (#3388): an out-of-order PUT
-				// leaves the record at its own older version, so the delete that follows looks in order.
-				const test = isLMDB && lmdbVersionRegressionOrders.includes(order.join('')) ? it.skip : it;
-				test(`${name}: arrival ${order.join(',')}`, async () => {
+				onRocksDB(`${name}: arrival ${order.join(',')}`, async () => {
 					const id = `${caseIndex}-${order.join('-')}`;
 					const timestamp = (nextTimestamp += 1000);
 					for (const index of order) {
@@ -162,7 +152,7 @@ for (const loadAsInstance of [true, false]) {
 			}
 		});
 
-		it('logs the late delete as a bodiless delete and ignores its re-delivery', async () => {
+		onRocksDB('logs the late delete as a bodiless delete and ignores its re-delivery', async () => {
 			const id = 'redelivered';
 			const timestamp = (nextTimestamp += 1000);
 			await T.put(id, { score: 100, label: 'orig' }, { timestamp });
@@ -178,14 +168,14 @@ for (const loadAsInstance of [true, false]) {
 			assert.deepStrictEqual([...logged[0].getBinaryValue()], [...inOrder.getBinaryValue()]);
 			assert.deepStrictEqual([...logged[0].getBinaryValue()], [0xc0]);
 			const entry = T.primaryStore.getEntry(id);
-			assert.strictEqual(entry.version, isLMDB ? timestamp + 1 : timestamp + 2);
+			assert.strictEqual(entry.version, timestamp + 2);
 
 			await T.delete(id, { timestamp: timestamp + 1 });
 			assert.deepStrictEqual({ ...(await T.get(id)) }, { id, score: 5 });
 			assert.strictEqual(auditEntries(T, id).filter((entry) => entry.type === 'delete').length, 1);
 		});
 
-		it('still loses an older write that arrives after the late delete', async () => {
+		onRocksDB('still loses an older write that arrives after the late delete', async () => {
 			const id = 'older-after';
 			const timestamp = (nextTimestamp += 1000);
 			await T.put(id, { score: 100, label: 'orig' }, { timestamp });
@@ -198,7 +188,7 @@ for (const loadAsInstance of [true, false]) {
 			assert.deepStrictEqual(await idsWhere(T, 'label', 'older put'), []);
 		});
 
-		it('removes the record beneath a head that is newer only through a message', async () => {
+		onRocksDB('removes the record beneath a head that is newer only through a message', async () => {
 			const id = 'message-head';
 			const timestamp = (nextTimestamp += 1000);
 			await T.put(id, { score: 100, label: 'orig' }, { timestamp });
@@ -208,19 +198,18 @@ for (const loadAsInstance of [true, false]) {
 			assert.ok(!(await idsWhere(T, 'label', 'orig')).includes(id));
 			const entry = T.primaryStore.getEntry(id);
 			assert.equal(entry.value, null);
-			if (!isLMDB) assert.strictEqual(entry.version, timestamp + 20);
+			assert.strictEqual(entry.version, timestamp + 20);
 
 			// the delete stays findable beneath that head: an older write still loses, a re-delivery is ignored
 			await T.put(id, { label: 'older put' }, { timestamp: timestamp + 5 });
 			await T.delete(id, { timestamp: timestamp + 10 });
 			assert.equal(await T.get(id), undefined);
-			// LMDB re-logs a delete re-delivered onto its own tombstone unless the log key matches
-			if (!isLMDB) assert.strictEqual(auditEntries(T, id).filter((logged) => logged.type === 'delete').length, 1);
+			assert.strictEqual(auditEntries(T, id).filter((logged) => logged.type === 'delete').length, 1);
 			await T.patch(id, { score: add(5) }, { timestamp: timestamp + 30 });
 			assert.deepStrictEqual({ ...(await T.get(id)) }, { id, score: 5 });
 		});
 
-		it("applies a patch that shares the late delete's transaction", async () => {
+		onRocksDB("applies a patch that shares the late delete's transaction", async () => {
 			const id = 'delete-then-patch';
 			const timestamp = (nextTimestamp += 1000);
 			await T.put(id, { score: 100, label: 'orig' }, { timestamp });
@@ -234,7 +223,7 @@ for (const loadAsInstance of [true, false]) {
 			assert.deepStrictEqual(await idsWhere(T, 'label', 'recreated'), [id]);
 		});
 
-		it('delivers the rebuilt record to a live subscriber', async () => {
+		onRocksDB('delivers the rebuilt record to a live subscriber', async () => {
 			const id = 'subscribed';
 			const timestamp = (nextTimestamp += 1000);
 			await T.put(id, { score: 100, label: 'orig' }, { timestamp });
@@ -263,19 +252,20 @@ for (const loadAsInstance of [true, false]) {
 			assert.strictEqual(auditEntries(T, id).filter((entry) => entry.type === 'delete').length, 0);
 		});
 
-		(isLMDB ? it : it.skip)('keeps the skip when a newer audit entry is missing', async () => {
-			const id = 'missing';
+		// LMDB stores an out-of-order merge at the merged write's own version and prunes a row together with
+		// the delete entry that wrote it, so a record rebuilt there would later be removed.
+		(isLMDB ? it : it.skip)('keeps the skip on LMDB', async () => {
+			const id = 'lmdb';
 			const timestamp = (nextTimestamp += 1000);
-			await T.put(id, { label: 'orig' }, { timestamp });
-			await T.patch(id, { early: 'newer' }, { timestamp: timestamp + 10 });
-			const middle = auditEntries(T, id).find((entry) => entry.version === timestamp + 10);
-			await T.patch(id, { latest: 'newest' }, { timestamp: timestamp + 20 });
-			await T.auditStore.remove(middle.key);
-			await T.delete(id, { timestamp: timestamp + 5 });
-			assert.deepStrictEqual({ ...(await T.get(id)) }, { id, label: 'orig', early: 'newer', latest: 'newest' });
+			await T.put(id, { score: 100, label: 'orig' }, { timestamp });
+			await T.patch(id, { score: add(5) }, { timestamp: timestamp + 2 });
+			await T.delete(id, { timestamp: timestamp + 1 });
+			assert.deepStrictEqual({ ...(await T.get(id)) }, { id, score: 105, label: 'orig' });
+			assert.strictEqual(auditEntries(T, id).filter((entry) => entry.type === 'delete').length, 0);
 		});
 
-		(isLMDB ? it : it.skip)('keeps the skip when a newer patch body does not decode to a record', async () => {
+		// The walk a late delete shares with a late full PUT; only LMDB lets a test rewrite an audit body.
+		(isLMDB ? it : it.skip)('reads a newer patch body that is not a record as missing history', async () => {
 			const id = 'scalar-body';
 			const timestamp = (nextTimestamp += 1000);
 			await T.put(id, { label: 'orig' }, { timestamp });
@@ -283,10 +273,17 @@ for (const loadAsInstance of [true, false]) {
 			const key = T.primaryStore.getEntry(id).localTime;
 			const entry = T.auditStore.get(key);
 			const header = Buffer.from(entry.encoded.subarray(0, entry.encoded.length - entry.getBinaryValue().length));
-			await T.auditStore.put(key, Buffer.concat([header, Buffer.from([0x07])]));
-			assert.strictEqual(T.auditStore.get(key).getValue(T.primaryStore), 7);
-			await T.delete(id, { timestamp: timestamp + 5 });
-			assert.deepStrictEqual({ ...(await T.get(id)) }, { id, label: 'orig', early: 'newer' });
+			for (const [body, decoded] of [
+				[[0x07], 7],
+				[[0x91, 0x07], [7]],
+			]) {
+				await T.auditStore.put(key, Buffer.concat([header, Buffer.from(body)]));
+				assert.deepStrictEqual(T.auditStore.get(key).getValue(T.primaryStore), decoded);
+				await T.put(id, { late: decoded === 7 ? 'scalar' : 'array' }, { timestamp: timestamp + 5 });
+				const { late, ...kept } = await T.get(id);
+				assert.deepStrictEqual(kept, { id, label: 'orig', early: 'newer' }, 'the unread patch is not erased');
+				assert.ok(late);
+			}
 		});
 
 		it('keeps the skip on a table without an audit log', async () => {
@@ -306,7 +303,8 @@ for (const loadAsInstance of [true, false]) {
 
 		describe('replicated writes', () => {
 			let Replicated;
-			before(() => {
+			before(function () {
+				if (isLMDB) return this.skip();
 				Replicated = table({
 					table: `Replicated${loadAsInstance}`,
 					database: 'outOfOrderDelete',
@@ -330,8 +328,7 @@ for (const loadAsInstance of [true, false]) {
 				['patch', 'delete-writer-a', { score: add(7), label: 'last', updated: timestamp + 3 }],
 			];
 			for (const order of permutations([0, 1, 2, 3])) {
-				const test = isLMDB && REVERSED_UNDER_LMDB.includes(order.join('')) ? it.skip : it;
-				test(`converges on the record and its created time: arrival ${order.join(',')}`, async () => {
+				it(`converges on the record and its created time: arrival ${order.join(',')}`, async () => {
 					const id = `replicated-${order.join('-')}`;
 					const timestamp = (nextTimestamp += 1000);
 					const writes = events(id, timestamp);
@@ -362,10 +359,10 @@ for (const loadAsInstance of [true, false]) {
 			});
 
 			// A replicated write carries the expiry its writer computed, and a node that applies the patch after
-			// the delete stores exactly that. The head a late delete finds holds the same value.
+			// the delete stores exactly that. The head a late delete finds holds the same value, and the rebuilt
+			// record keeps it while its own @expiresAt field says nothing different.
 			for (const order of permutations([0, 1, 2])) {
-				const test = isLMDB && order.join('') === '201' ? it.skip : it;
-				test(`keeps the expiry the newest write carried: arrival ${order.join(',')}`, async () => {
+				it(`keeps the expiry the newest write carried: arrival ${order.join(',')}`, async () => {
 					const id = `expiring-${order.join('-')}`;
 					const timestamp = (nextTimestamp += 1000);
 					const expiresAt = timestamp + 86_400_000;
@@ -421,6 +418,65 @@ for (const loadAsInstance of [true, false]) {
 					assert.strictEqual(Boolean(logged.extendedType & LOCAL_ONLY), deleteLocalOnly, 'the logged delete');
 				});
 			}
+		});
+
+		describe('expiry and placement', () => {
+			let Expiring, Placed;
+			before(function () {
+				if (isLMDB) return this.skip();
+				Expiring = table({
+					table: `Expiring${loadAsInstance}`,
+					database: 'outOfOrderDelete',
+					attributes: [
+						{ name: 'id', isPrimaryKey: true },
+						{ name: 'until', expiresAt: true },
+					],
+					audit: true,
+				});
+				Expiring.loadAsInstance = loadAsInstance;
+				Placed = table({
+					table: `Placed${loadAsInstance}`,
+					database: 'outOfOrderDelete',
+					attributes: [{ name: 'id', isPrimaryKey: true }],
+					audit: true,
+				});
+				Placed.loadAsInstance = loadAsInstance;
+			});
+
+			for (const order of permutations([0, 1, 2])) {
+				it(`drops the deadline of an erased @expiresAt field: arrival ${order.join(',')}`, async () => {
+					const id = `field-${order.join('-')}`;
+					const timestamp = (nextTimestamp += 1000);
+					const writes = [
+						['put', { score: 100, until: timestamp + 86_400_000 }],
+						['delete'],
+						['patch', { score: add(5) }],
+					];
+					for (const index of order) {
+						const [method, value] = writes[index];
+						if (method === 'delete') await Expiring.delete(id, { timestamp: timestamp + index });
+						else await Expiring[method](id, value, { timestamp: timestamp + index });
+					}
+					const entry = Expiring.primaryStore.getEntry(id);
+					assert.deepStrictEqual({ ...entry.value }, { id, score: 5 });
+					assert.equal(entry.expiresAt, undefined);
+				});
+			}
+
+			it('keeps the skip for a record placed by a residency function', async () => {
+				Placed.setResidency(() => [server.hostname, 'another-node']);
+				try {
+					const id = 'placed';
+					const timestamp = (nextTimestamp += 1000);
+					await Placed.put(id, { score: 100 }, { timestamp });
+					await Placed.patch(id, { score: add(5) }, { timestamp: timestamp + 2 });
+					assert.ok(Placed.primaryStore.getEntry(id).residencyId, 'premise: the record carries a residency');
+					await Placed.delete(id, { timestamp: timestamp + 1 });
+					assert.deepStrictEqual({ ...(await Placed.get(id)) }, { id, score: 105 });
+				} finally {
+					Placed.setResidency();
+				}
+			});
 		});
 
 		describe('across a commit conflict retry', () => {
@@ -535,7 +591,8 @@ for (const loadAsInstance of [true, false]) {
 
 		describe('blobs', () => {
 			let Blobs, Sentinel;
-			before(() => {
+			before(function () {
+				if (isLMDB) return this.skip();
 				const attributes = [
 					{ name: 'id', isPrimaryKey: true },
 					{ name: 'payload', type: 'Blob' },

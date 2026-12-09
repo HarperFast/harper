@@ -1259,7 +1259,6 @@ export function recordUpdater(
 					id,
 					store.rootStore
 				);
-				// a null auditRecord logs no body, so the entry carries none of the record's blobs
 				if (blobsWereEncoded && auditRecord !== null) {
 					extendedType |= HAS_BLOBS;
 				}
