@@ -972,6 +972,24 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				iterator?.return?.();
 				request._abort?.();
 			});
+			// runs from the subscription's 'close', which must reach its other listeners
+			const closeForOverflow = (error: SubscriptionOverflowError) => {
+				if (refused || closed) return;
+				// not refuse(): its drop after two seconds would end a slow reader before it reads the close
+				refused = true;
+				onDrain();
+				(ws as any).removeListener('message', messageListener);
+				try {
+					recordActionBinary(true, METRIC.SUBSCRIPTION_OVERFLOW, 'ws');
+				} catch (error) {
+					harperLogger.warn(errorForLog(error));
+				}
+				try {
+					ws.close(WS_TRY_AGAIN_LATER, toCloseReason(errorToString(error)));
+				} catch (error) {
+					harperLogger.warn(errorForLog(error));
+				}
+			};
 			try {
 				await chainCompletion;
 				if (closed) return;
@@ -1009,13 +1027,6 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 						await iterator.return?.();
 						return;
 					}
-					let overflowed = false;
-					const closeForOverflow = (error: SubscriptionOverflowError) => {
-						if (overflowed) return;
-						overflowed = true;
-						recordAction(1, METRIC.SUBSCRIPTION_OVERFLOW, 'ws');
-						ws.close(WS_TRY_AGAIN_LATER, toCloseReason(errorToString(error)));
-					};
 					// this loop can be waiting on 'drain' when the subscription overflows, and would not read it again
 					if (responseStream instanceof IterableEventQueue) {
 						const onSourceClose = () => {
@@ -1023,7 +1034,8 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 								closeForOverflow(responseStream.closedWith);
 						};
 						if (responseStream.closed) onSourceClose();
-						else responseStream.once('close', onSourceClose);
+						// ahead of the resource's own listeners, so one that throws cannot skip it
+						else responseStream.prependOnceListener('close', onSourceClose);
 					}
 
 <<<<<<< HEAD
@@ -1051,7 +1063,8 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					}
 				}
 			} catch (error) {
-				if (error.statusCode) {
+				if (error instanceof SubscriptionOverflowError) closeForOverflow(error);
+				else if (error.statusCode) {
 					if (error.statusCode === 500) harperLogger.warn(errorForLog(error));
 					else harperLogger.info(errorForLog(error));
 				} else harperLogger.error(errorForLog(error));

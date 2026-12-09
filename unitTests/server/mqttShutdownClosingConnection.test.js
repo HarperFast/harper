@@ -78,6 +78,7 @@ describe('MQTT shutdown with a connection that is already closing', function () 
 			socket.send = (message) => socket.sends.push(message);
 			socket.on = (event, handler) => (socket.handlers[event] = handler);
 			socket.once = () => {};
+			socket.removeListener = () => {};
 			listener(socket, request, Promise.resolve({ status: 200 }), () => {});
 			socket.handlers.message(
 				mqttPacket.generate({
