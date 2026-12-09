@@ -596,6 +596,10 @@ describe('sqlEngine value comparison and keys', () => {
 		});
 
 		it('throws a TypeError on a circular value and on nothing else it revisits', () => {
+			const holder = { name: 'holder', big: 1n };
+			holder.fn = Object.assign(() => 1, { toJSON: () => holder });
+			assert.throws(() => valueKey(holder), TypeError);
+			assert.throws(() => valueKey([1n, holder.fn]), TypeError);
 			const cycle = { name: 'loop', big: 1n };
 			cycle.self = cycle;
 			const deep = { list: [{ big: 1n }] };
