@@ -5,7 +5,7 @@ testUtils.preTestPrep();
 
 const assert = require('assert');
 const { table } = require('#src/resources/databases');
-const { coerceType } = require('#src/resources/Table');
+const { decodeBytesCell } = require('#src/resources/Table');
 
 describe('Writing Bytes values from their JSON forms', function () {
 	const bytes = Buffer.from([0, 1, 2, 250, 255, 65]);
@@ -103,19 +103,33 @@ describe('Writing Bytes values from their JSON forms', function () {
 	});
 
 	describe('a CSV cell', function () {
-		const attribute = { name: 'data', type: 'Bytes' };
+		const bytesAttribute = { name: 'data', type: 'Bytes' };
+		const arrayAttribute = { name: 'chunks', type: 'array', elements: { type: 'Bytes' } };
 		it('decodes an exported cell', function () {
-			assertBytes(coerceType('{"$base64":"AAEC"}', attribute), [0, 1, 2]);
-			assertBytes(coerceType('{"$base64":""}', attribute), []);
+			assertBytes(decodeBytesCell('{"$base64":"AAEC"}', bytesAttribute), [0, 1, 2]);
+			assertBytes(decodeBytesCell('{"$base64":""}', bytesAttribute), []);
+			assertBytes(decodeBytesCell('{"type":"Buffer","data":[7]}', bytesAttribute), [7]);
 		});
-		it('leaves text as text, and an empty cell as null', function () {
-			assert.strictEqual(coerceType('Hello', attribute), 'Hello');
-			assert.strictEqual(coerceType('{not json}', attribute), '{not json}');
-			assert.strictEqual(coerceType('', attribute), null);
+		it('decodes an exported array cell', function () {
+			const [first, second] = decodeBytesCell('[{"$base64":"AAEC"},{"0":9}]', arrayAttribute);
+			assertBytes(first, [0, 1, 2]);
+			assertBytes(second, [9]);
+		});
+		it('leaves text as text', function () {
+			assert.strictEqual(decodeBytesCell('Hello', bytesAttribute), 'Hello');
+			assert.strictEqual(decodeBytesCell('{not json}', bytesAttribute), '{not json}');
+			assert.strictEqual(decodeBytesCell(null, bytesAttribute), null);
 		});
 		it('fails a malformed exported cell', function () {
+			for (const cell of ['{"$base64":"!"}', '{"type":"Buffer","data":[256]}', '{"0":256}', '{"a":1}']) {
+				assert.throws(
+					() => decodeBytesCell(cell, bytesAttribute),
+					(error) => error.statusCode === 400,
+					cell
+				);
+			}
 			assert.throws(
-				() => coerceType('{"$base64":"!"}', attribute),
+				() => decodeBytesCell('[{"$base64":"!"}]', arrayAttribute),
 				(error) => error.statusCode === 400
 			);
 		});

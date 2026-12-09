@@ -342,32 +342,44 @@ function encodeBytes(records: any) {
 // maps each step without adding a promise to a step the source already has in hand
 function encodeAsyncSteps(iterator: any) {
 	const encodeStep = (step: any) => (step.done ? step : { done: false, value: encodeBytesInRecord(step.value) });
-	return {
+	const mapper: any = {
 		next() {
 			const step = iterator.next();
 			return typeof step.then === 'function' ? step.then(encodeStep) : encodeStep(step);
 		},
 		return: (value?: any) => iterator.return?.(value) ?? { done: true, value },
-		throw: (error?: any) => iterator.throw?.(error) ?? Promise.reject(error),
 	};
+	// the consumer calls throw when it has one, and then does not call return, so it must reach the source's cleanup
+	mapper.throw = (error?: any) =>
+		iterator.throw ? iterator.throw(error) : Promise.resolve(mapper.return()).then(() => Promise.reject(error));
+	return mapper;
 }
 
 function encodeBytesInRecord(record: any) {
 	if (typeof record?.then === 'function') return record.then(encodeBytesInRecord);
 	if (!record || typeof record !== 'object' || Array.isArray(record)) return record;
-	let encoded;
-	for (const key of Object.keys(record)) {
-		const value = record[key];
+	// scan what the record serializes to, which can differ from its own fields (computed and enumerable attributes)
+	let source = record;
+	let copied = false;
+	if (typeof record.toJSON === 'function') {
+		source = record.toJSON();
+		copied = true;
+	}
+	if (!source || typeof source !== 'object') return source;
+	for (const key of Object.keys(source)) {
+		const value = source[key];
 		let replacement;
 		if (value instanceof Uint8Array) replacement = toTagged(value);
 		else if (Array.isArray(value) && value.some((element) => element instanceof Uint8Array))
 			replacement = value.map((element) => (element instanceof Uint8Array ? toTagged(element) : element));
 		else continue;
-		// the record's own toJSON carries what a plain export of it would have written
-		encoded ??= typeof record.toJSON === 'function' ? record.toJSON() : { ...record };
-		encoded[key] = replacement;
+		if (!copied) {
+			source = { ...source };
+			copied = true;
+		}
+		source[key] = replacement;
 	}
-	return encoded ?? record;
+	return source;
 }
 
 function toTagged(bytes: Uint8Array) {

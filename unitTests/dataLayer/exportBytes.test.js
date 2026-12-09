@@ -38,7 +38,7 @@ describe('Exporting Bytes values', function () {
 		dir = fs.mkdtempSync(path.join(os.tmpdir(), 'export-bytes-'));
 	});
 	afterEach(function () {
-		fs.rmSync(dir, { recursive: true, force: true });
+		if (dir) fs.rmSync(dir, { recursive: true, force: true });
 	});
 
 	it('writes Bytes as {$base64} in a JSON export of table search results', async function () {
@@ -81,5 +81,19 @@ describe('Exporting Bytes values', function () {
 			{ id: 'a', data: tagged(bytes), label: 'computed' },
 			{ id: 'b' },
 		]);
+	});
+
+	it('writes a row whose Bytes field is only in its serialized projection', async function () {
+		const filePath = path.join(dir, 'accessor.json');
+		const row = {
+			get data() {
+				return bytes;
+			},
+			toJSON() {
+				return { id: 'a', data: this.data };
+			},
+		};
+		await saveToLocal(filePath, 'json', [row]);
+		assert.deepStrictEqual(JSON.parse(fs.readFileSync(filePath, 'utf8')), [{ id: 'a', data: tagged(bytes) }]);
 	});
 });

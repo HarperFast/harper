@@ -1008,13 +1008,15 @@ Arrays of a type are expressed with `[Type]` syntax (e.g., `[Float]` for a vecto
 
 <VersionBadge type="changed" version="v5.5.0" />
 
-JSON and CSV have no binary type. `export_local` and `export_to_s3` write every binary value of a record, including each element of an array of them, as `{"$base64": "<base64 text>"}`, and an empty value as `{"$base64": ""}`, so an empty value stays distinct from `null`. In CSV the cell holds that JSON text.
+JSON and CSV have no binary type. `export_local` and `export_to_s3` write each binary property of a record, and each binary element of an array property, as `{"$base64": "<base64 text>"}`, and an empty value as `{"$base64": ""}`, so an empty value stays distinct from `null`. In CSV the cell holds that JSON text.
 
 Every write to a `Bytes` attribute (`insert`, `update`, `upsert`, REST, `csv_data_load`, `csv_file_load`, `csv_url_load`, `import_from_s3`) decodes the form, so an export loads back with the same bytes. A write also accepts the forms earlier exports used, `{"type": "Buffer", "data": [65, 66]}` and `{"0": 65, "1": 66}`. A malformed `$base64` string, a byte outside 0–255, or any other object is rejected with a `400`. A CSV load decodes a cell that is one of these forms before it writes any row, so a malformed cell fails the whole load.
 
 A plain string written to a `Bytes` attribute is still stored as its UTF-8 bytes. It is not decoded as base64, even when it is valid base64.
 
-Only declared `Bytes` attributes decode the form on import. A binary value in an `Any` attribute, a nested object or a `Bytes` primary key is exported in the same form but loads back as the object.
+Only declared `Bytes` attributes decode the form on import (a `[Bytes]` attribute decodes each element). A binary value in an `Any` attribute is exported in the same form but loads back as the object. A binary value nested in an object property is exported in the older `{"type": "Buffer", "data": [...]}` form, which a `Bytes` property of that object decodes. A `Bytes` primary key is not decoded on import.
+
+A CSV cell that is exactly one of these forms is decoded in a CSV load, so a cell that held the literal text of one of them is now loaded as the bytes it encodes.
 
 ### Blob Type
 
