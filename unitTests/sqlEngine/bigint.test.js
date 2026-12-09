@@ -124,6 +124,7 @@ describe('BigInt values on the v2 SQL engine', function () {
 				{ name: 'code', type: 'String' },
 				{ name: 'amountIndexed', type: 'Float', indexed: true },
 				{ name: 'countIndexed', type: 'Int', indexed: true },
+				{ name: 'longIndexed', type: 'Long', indexed: true },
 			],
 		});
 		Mixed = table({
@@ -257,6 +258,7 @@ describe('BigInt values on the v2 SQL engine', function () {
 					"bigIndexed IN ('')",
 					'bigIndexed IN (NULL)',
 					'bigIndexed = true',
+					"bigIndexed IN (5, '  ')",
 				]) {
 					for (const statement of [
 						`SELECT id FROM test.SqlBigintAccount WHERE ${predicate}`,
@@ -267,9 +269,16 @@ describe('BigInt values on the v2 SQL engine', function () {
 				}
 			}
 			assert.strictEqual((await stored(Account, ['id'])).length, before);
-			await assert.rejects(sql('SELECT id FROM test.SqlBigintAccount WHERE big < 9.5'), {
-				name: 'EngineUnsupportedError',
-			});
+			for (const predicate of [
+				'big < 9.5',
+				"bigIndexed IN ('  ', label)",
+				"bigIndexed IN (label, '  ')",
+				'bigIndexed BETWEEN 9.5 AND id',
+			]) {
+				await assert.rejects(sql(`SELECT id FROM test.SqlBigintAccount WHERE ${predicate}`), {
+					name: 'EngineUnsupportedError',
+				});
+			}
 		});
 
 		it('compares two BigInt columns, and a BigInt column with a number column', async () => {
@@ -356,6 +365,7 @@ describe('BigInt values on the v2 SQL engine', function () {
 					code: String(amounts[i]),
 					amountIndexed: amounts[i],
 					countIndexed: i < 3 ? amounts[i] : null,
+					longIndexed: i < 4 ? amounts[i] : null,
 				});
 			}
 			await clear(Mixed);
@@ -500,6 +510,7 @@ describe('BigInt values on the v2 SQL engine', function () {
 			assert.deepStrictEqual(await pairs('b.big = n.amount'), byValue);
 			assert.deepStrictEqual(await pairs('b.big = n.amountIndexed'), byValue);
 			assert.deepStrictEqual(await pairs('b.big = n.countIndexed'), byValue.slice(0, 2));
+			assert.deepStrictEqual(await pairs('b.big = n.longIndexed'), byValue.slice(0, 3));
 			const probing = async (on) =>
 				(
 					await sql(
@@ -518,7 +529,7 @@ describe('BigInt values on the v2 SQL engine', function () {
 			await Account.put({ id: 61, category: 'p', big: 10n ** 21n, label: 'seed' });
 			await Account.put({ id: 62, category: 'p', big: TWO_53 + 1n, label: 'seed' });
 			try {
-				for (const column of ['countIndexed', 'amountIndexed', 'amount']) {
+				for (const column of ['countIndexed', 'longIndexed', 'amountIndexed', 'amount']) {
 					const rows = await sql(
 						`SELECT b.id AS account FROM test.SqlBigintAccount b INNER JOIN test.SqlBigintAmount n ON b.big = n.${column} WHERE b.category = 'p' AND n.category = 'a'`
 					);
