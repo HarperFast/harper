@@ -372,14 +372,14 @@ function encodeBytesInRecord(record: any, serialized: boolean) {
 	if (!record || typeof record !== 'object' || Array.isArray(record)) return record;
 	let source = record;
 	if (serialized && typeof record.toJSON === 'function') source = record.toJSON();
-	if (!source || typeof source !== 'object') return source;
+	if (!source || typeof source !== 'object' || Array.isArray(source)) return source;
 	let copied = false;
 	for (const key of Object.keys(source)) {
 		const value = source[key];
 		let replacement;
 		if (value instanceof Uint8Array) replacement = toTagged(value);
 		else if (Array.isArray(value) && value.some((element) => element instanceof Uint8Array))
-			replacement = value.map((element) => (element instanceof Uint8Array ? toTagged(element) : element));
+			replacement = Array.from(value, (element) => (element instanceof Uint8Array ? toTagged(element) : element));
 		else continue;
 		// toJSON can return the record itself or a frozen object
 		if (!copied) {

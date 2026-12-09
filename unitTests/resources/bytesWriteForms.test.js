@@ -124,6 +124,13 @@ describe('Writing Bytes values from their JSON forms', function () {
 			assert.strictEqual(second, null);
 			assert.strictEqual(third, 'text');
 		});
+		it('rejects a null element of an array of non-null Bytes', function () {
+			const nonNull = { name: 'chunks', type: 'array', elements: { type: 'Bytes', nullable: false } };
+			assert.throws(
+				() => decodeBytesCell('[null]', nonNull),
+				(error) => error.statusCode === 400
+			);
+		});
 		it('decodes a cell with whitespace around it', function () {
 			assertBytes(decodeBytesCell(' {"$base64":"AAEC"} ', bytesAttribute), [0, 1, 2]);
 		});

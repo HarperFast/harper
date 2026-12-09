@@ -1016,7 +1016,9 @@ A plain string written to a `Bytes` attribute is still stored as its UTF-8 bytes
 
 Only declared `Bytes` attributes decode the form on import (a `[Bytes]` attribute decodes each element). A binary value in an `Any` attribute is exported in the same form but loads back as the object. A binary value nested in an object property is exported in an older form, `{"type": "Buffer", "data": [...]}` for a `Buffer` and `{"0": 65, ...}` for another `Uint8Array`, which a `Bytes` property of that object decodes.
 
-A CSV cell that is exactly one of these forms is decoded in a CSV load, so a cell that held the literal text of one of them is now loaded as the bytes it encodes.
+A `Bytes` primary key is not decoded on import, because an object is never accepted as a record id.
+
+A CSV cell that is exactly one of these forms, including `{}` for empty bytes, is decoded in a CSV load, so a cell that held the literal text of one of them is now loaded as the bytes it encodes.
 
 ### Blob Type
 
