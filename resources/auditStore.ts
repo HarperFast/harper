@@ -433,8 +433,8 @@ export function openAuditStore(rootStore) {
 							auditStore.auditCleanupDelay = cadence;
 							if (purgeCutoff !== undefined && !cleanupStopped && !storeClosing()) {
 								const { behind, caughtUp, complete } = logsLeftBehind(auditStore.rootStore, purgeCutoff);
-								const idle = (performance.now() - passStarted) * CATCH_UP_IDLE_RATIO;
 								const purgedFrom = purged?.map((file) => resolvePath(dirname(file))) ?? [];
+								const idle = (performance.now() - passStarted) * CATCH_UP_IDLE_RATIO;
 								if (purgedFrom.some((directory) => behind.has(directory))) {
 									stalledCleanupDelay = 0;
 									auditStore.auditCleanupDelay = Math.min(cadence, Math.max(DEFAULT_AUDIT_CLEANUP_DELAY, idle));
@@ -2087,7 +2087,6 @@ function logsLeftBehind(
 	rootStore: RocksDatabase,
 	before: number
 ): { behind: Set<string>; caughtUp: Set<string>; complete: boolean } {
-	const now = Date.now();
 	const behind = new Set<string>();
 	const caughtUp = new Set<string>();
 	let unreadable: unknown;
@@ -2099,6 +2098,7 @@ function logsLeftBehind(
 	}
 	for (const name of names) {
 		try {
+			const now = Date.now();
 			const { purge, config, path } = rootStore.useLog(name).getStats();
 			// one millisecond for the age being rounded down
 			const aged =
