@@ -523,7 +523,8 @@ function materializeArray(target) {
 	return collapsed;
 }
 const hasOwnProperty = Object.prototype.hasOwnProperty;
-const NO_RECORD = Object.freeze({});
+/** The base a write resolves against when the key holds no record. Never stored or returned. */
+export const NO_RECORD = Object.freeze({});
 // a data member named getRecord (JSON can carry one) does not make a value a tracked wrapper
 function isTracked(value) {
 	return typeof value?.getRecord === 'function';
