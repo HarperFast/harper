@@ -1295,7 +1295,10 @@ function appendKeyProperties(builder: AdmissionKeyBuilder, value: any): boolean 
 		if (name === 'checkPermission') continue;
 		// the copy assigns it through the setter, making a prototype deepFreeze never reaches
 		if (name === '__proto__') return false;
-		if (!appendKeyString(builder, name) || !appendKeyPart(builder, ':') || !appendKeyValue(builder, value[name]))
+		// a getter can answer the key and the copy differently, filing a snapshot under another target's key
+		const descriptor = Object.getOwnPropertyDescriptor(value, name);
+		if (!descriptor || !('value' in descriptor)) return false;
+		if (!appendKeyString(builder, name) || !appendKeyPart(builder, ':') || !appendKeyValue(builder, descriptor.value))
 			return false;
 		if (!appendKeyPart(builder, ',')) return false;
 	}

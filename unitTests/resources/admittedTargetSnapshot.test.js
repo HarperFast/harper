@@ -90,6 +90,25 @@ describe('admittedTargetSnapshot', () => {
 		assert.ok(Object.is(admittedTargetSnapshot(target('/distinct', { limit: -0 })).limit, -0));
 	});
 
+	it('does not key a target whose getter could answer the key and the copy differently', () => {
+		let reads = 0;
+		const flipping = () => {
+			const source = target('/accessor', {});
+			Object.defineProperty(source, 'conditions', {
+				enumerable: true,
+				get: () => (reads++ % 2 ? 'id==1' : [{ attribute: 'id', value: 2 }]),
+			});
+			return source;
+		};
+		const nested = target('/accessor', { conditions: [{ attribute: 'id' }] });
+		Object.defineProperty(nested.conditions[0], 'value', { enumerable: true, get: () => reads++ });
+		for (const source of [flipping(), nested]) assert.strictEqual(admissionKey(source), undefined);
+		const snapshot = admittedTargetSnapshot(flipping());
+		assert.ok(!Object.isFrozen(snapshot), 'an unshared clone is not frozen, as before');
+		const plain = target('/accessor', { conditions: [{ attribute: 'id', value: 2 }] });
+		assert.notStrictEqual(admittedTargetSnapshot(plain), snapshot);
+	});
+
 	it('gives a target holding a reference-identity value a clone of its own', () => {
 		const rowFilter = () => true;
 		class Marker {}
