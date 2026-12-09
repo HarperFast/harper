@@ -742,7 +742,7 @@ describe('Bare collection POST authorization', () => {
 });
 
 describe('A PUT or PATCH that creates its record needs insert', () => {
-	let WriteTable, CachedTable, insert_user, update_only_user, title_update_only_user;
+	let WriteTable, CachedTable, insert_user, update_only_user, title_update_only_user, keyless_insert_user;
 	const atSource = new Map();
 	before(async function () {
 		setupTestDBPath();
@@ -765,6 +765,14 @@ describe('A PUT or PATCH that creates its record needs insert', () => {
 		insert_user = perms(true, false);
 		update_only_user = perms(false, true);
 		title_update_only_user = perms(true, true);
+		keyless_insert_user = perms(true, false);
+		keyless_insert_user.role.permission.test.tables.CreatingWriteTable = {
+			...keyless_insert_user.role.permission.test.tables.CreatingWriteTable,
+			attribute_permissions: [
+				{ attribute_name: 'id', read: true, insert: false, update: false },
+				{ attribute_name: 'title', read: true, insert: true, update: false },
+			],
+		};
 		title_update_only_user.role.permission.test.tables.CreatingWriteTable = {
 			...title_update_only_user.role.permission.test.tables.CreatingWriteTable,
 			attribute_permissions: [
@@ -825,6 +833,14 @@ describe('A PUT or PATCH that creates its record needs insert', () => {
 			const title = `titled by ${method}`;
 			await WriteTable[method]('existing', { title }, { user: title_update_only_user, authorize: true });
 			assert.equal((await WriteTable.get('existing')).title, title);
+		});
+		it(`${method} creating a record from its URL key checks the key's insert permission`, async function () {
+			const id = `keyless-${method}`;
+			await assert.rejects(
+				async () => WriteTable[method](id, { title: 'created' }, { user: keyless_insert_user, authorize: true }),
+				/Unauthorized/
+			);
+			assert.equal(await WriteTable.get(id), undefined);
 		});
 		it(`${method} to a record its source holds but this node has not cached still needs update`, async function () {
 			const id = `at-source-${method}`;

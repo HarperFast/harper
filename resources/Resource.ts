@@ -1143,7 +1143,7 @@ function transactional(
 
 // a missing local record may still exist at a table's source, so only a sourceless one is known to be created
 function createsRecord(resource: any, method: string): boolean {
-	return (method === 'put' || method === 'patch' || method === 'update') && !resource.constructor?.source;
+	return (method === 'put' || method === 'patch') && !resource.constructor?.source;
 }
 
 // a table's allowCreate on a record otherwise means writing within it (a POST or publish), which needs update

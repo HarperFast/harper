@@ -14413,6 +14413,8 @@ export function makeTable(options): TableResourceClass {
 						return (newData as any).then((data: Record) => allowTableCreate(resource, user, data, context, true));
 					if (Array.isArray(newData)) return false;
 					const attrsForType = attributesAsObject(attribute_permissions, 'insert');
+					// a record's key can come from its URL alone, so it needs insert even when the body leaves it out
+					if (!resource.isCollection && !attrsForType[primaryKey]) return false;
 					for (const key in materialized(newData)) {
 						if (!attrsForType[key]) return false;
 					}
