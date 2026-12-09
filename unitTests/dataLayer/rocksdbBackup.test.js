@@ -1424,6 +1424,64 @@ describe('rocksdbBackup', function () {
 			);
 		});
 
+		describe('an engine-only backup of a database with two blob paths', function () {
+			async function withTwoBlobPaths(run) {
+				const configured = env.get(CONFIG_PARAMS.STORAGE_BLOBPATHS);
+				const twoPaths = [join(storageDir, 'blob-path-0'), join(storageDir, 'blob-path-1')];
+				env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, twoPaths);
+				try {
+					await run(twoPaths);
+				} finally {
+					for (const path of twoPaths) rmSync(path, { recursive: true, force: true });
+					env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, configured);
+				}
+			}
+
+			it('records both roots in its manifest', async function () {
+				this.timeout(30000);
+				await withTwoBlobPaths(async () => {
+					await writeBlobDbBlob('blob-payload');
+					const created = await createBackupOffline(BLOB_DB, true);
+					const manifest = await readBackupManifest(backupDirForDatabase(BLOB_DB), created.backup_id);
+					assert.strictEqual(manifest.blobs, false);
+					assert.strictEqual(manifest.producer.blob_root_count, 2);
+				});
+			});
+
+			it('is refused before anything is replaced where there is one blob path, and restores where there are two', async function () {
+				this.timeout(60000);
+				await withTwoBlobPaths(async (twoPaths) => {
+					const blobPath = await writeBlobDbBlob('blob-payload');
+					const payload = readFileSync(blobPath);
+					const created = await createBackupOffline(BLOB_DB, true);
+					await harperDatabase.writeRecords(BLOB_DB, [['after-backup', { n: 2 }]]);
+
+					env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, [twoPaths[0]]);
+					await assert.rejects(
+						restoreBackupOffline(BLOB_DB, created.backup_id, undefined, true),
+						(error) =>
+							error.statusCode === 400 &&
+							/its database had 2 blob root\(s\) but the database is now configured with 1/.test(error.message)
+					);
+					assert.strictEqual(checkRestoreState(blobDbDir()), 'clear');
+					assertNoRestoreDebris(blobDbDir(), backupDirForDatabase(BLOB_DB));
+					assert.deepStrictEqual(readFileSync(blobPath), payload);
+
+					env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, twoPaths);
+					assert.deepStrictEqual(
+						await readRecord(BLOB_DB, 'after-backup'),
+						{ n: 2 },
+						'the refused restore left the live records in place'
+					);
+
+					const restored = await restoreBackupOffline(BLOB_DB, created.backup_id, undefined, true);
+					assert.strictEqual(restored.allow_engine_only, true);
+					assert.strictEqual(restored.blob_integrity, 'verified');
+					assert.strictEqual(await readRecord(BLOB_DB, 'after-backup'), undefined);
+				});
+			});
+		});
+
 		it('does not publish a complete backup when a configured blob root is not a directory', async function () {
 			this.timeout(30000);
 			await writeBlobDbRecord();
@@ -2388,13 +2446,43 @@ describe('rocksdbBackup', function () {
 				const entries = await extractTarNames(createBackupStream(store, MANIFEST_DB, false, true));
 				const manifest = parseArchiveManifest(entries.get(ARCHIVE_MANIFEST_ENTRY).toString('utf8'));
 				assert.strictEqual(manifest.blobs, false);
-				assert.strictEqual(manifest.blob_root_count, 0);
+				assert.strictEqual(
+					manifest.blob_root_count,
+					getBlobPathsForDatabaseName(MANIFEST_DB).length,
+					'the roots its records address by index, though it carries none'
+				);
 				assert.deepStrictEqual(manifest.requires, ['rocksdb-stream-backup']);
 				assert.ok(
 					![...entries.keys()].some((name) => name.startsWith('blobs/')),
 					'exclude_blobs must still carry no blob entries'
 				);
 			} finally {
+				store.close();
+				rmSync(dir, { recursive: true, force: true });
+			}
+		});
+
+		it('records the unknown count in an engine-only archive when storage.blobPaths names no usable path', async function () {
+			this.timeout(30000);
+			const MANIFEST_DB = `${DB_NAME}-archive-manifest-unusable-paths`;
+			const dir = join(storageDir, MANIFEST_DB);
+			const seed = RocksDatabase.open(dir);
+			try {
+				seed.putSync('rec', { n: 1 });
+			} finally {
+				seed.close();
+			}
+
+			const store = RocksDatabase.open(dir);
+			const configured = env.get(CONFIG_PARAMS.STORAGE_BLOBPATHS);
+			env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, true);
+			try {
+				const entries = await extractTarNames(createBackupStream(store, MANIFEST_DB, false, true));
+				const manifest = parseArchiveManifest(entries.get(ARCHIVE_MANIFEST_ENTRY).toString('utf8'));
+				assert.strictEqual(manifest.blobs, false);
+				assert.strictEqual(manifest.blob_root_count, 0);
+			} finally {
+				env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, configured);
 				store.close();
 				rmSync(dir, { recursive: true, force: true });
 			}

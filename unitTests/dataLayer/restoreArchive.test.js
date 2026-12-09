@@ -69,6 +69,7 @@ const {
 const { resumeRestartRestore } = require('#src/dataLayer/restoreIntent');
 const { pinBackup, readBackupPins } = require('#src/dataLayer/backupRepository');
 const env = require('#src/utility/environment/environmentManager');
+const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 const {
 	RESTORE_META_DIR,
 	acquireRestoreLock,
@@ -1008,6 +1009,35 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
 		});
 
+		it('from a database with more blob paths than this instance is refused at its manifest, and changes nothing', async function () {
+			const configured = env.get(CONFIG_PARAMS.STORAGE_BLOBPATHS);
+			const fixture = await engineOnlyDatabase();
+			const Items = getDatabases()[fixture.name].Items;
+			let archive;
+			// only the manifest reads configuration here: the open database keeps the blob roots it resolved
+			env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, [
+				join(fixture.dir, 'blob-path-0'),
+				join(fixture.dir, 'blob-path-1'),
+			]);
+			try {
+				archive = await archiveOf(Items, fixture.name, { excludeBlobs: true });
+			} finally {
+				env.setProperty(CONFIG_PARAMS.STORAGE_BLOBPATHS, configured);
+			}
+			const blobsBefore = blobFilesOf(fixture.name);
+			await assert.rejects(
+				uploadAndRun(fixture.name, archive, { allow_engine_only: true }),
+				(error) =>
+					error.statusCode === 400 &&
+					/was made from a database with 2 blob root\(s\), but this instance has 1 blob path/.test(error.message)
+			);
+			await refusedUploadRemoved(fixture.name);
+			assert.deepStrictEqual(await snapshot(getDatabases()[fixture.name].Items), fixture.live);
+			assert.deepStrictEqual(blobFilesOf(fixture.name), blobsBefore);
+			assert.strictEqual(readRestoreReceipt(fixture.dir).kind, 'absent');
+			assert.strictEqual(restoreMarkerPresent(fixture.dir), false);
+		});
+
 		it('with allow_engine_only, installs the engine files alone and keeps the blob files already here', async function () {
 			const fixture = await engineOnlyDatabase();
 			const blobsBefore = blobFilesOf(fixture.name);
@@ -1619,7 +1649,6 @@ describeUnlessLmdb('restore_backup from a get_backup archive', function () {
 			const { jobId } = await requestRestoreOnRestart(fixture, { retain_previous: false });
 			const staged = stagingLeft(fixture.name);
 			const moved = join(scratch, `${fixture.name}-moved-root`);
-			const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 			const configured = env.get(CONFIG_PARAMS.DATABASES);
 			env.setProperty(CONFIG_PARAMS.DATABASES, { ...configured, [fixture.name]: { path: moved } });
 			try {
