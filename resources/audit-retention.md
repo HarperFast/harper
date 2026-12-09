@@ -28,8 +28,9 @@ has left a log**, since a purge can lower the first entry as well as raise it (a
 next segment), and a key that is too high skips the lookup for a key below the floor. The stamp is rocksdb-js's
 process-wide removal count (`_segmentRemovals`), which a purge on any thread moves; it is read on that log before
 the probe, so a purge is wholly before the stamp or leaves it stale. An empty log is never remembered: its first
-append changes the answer with no segment removed. A write with no origin id probes the merged range every time
-(`auditDedupOldestEntry.test.js`).
+append changes the answer with no segment removed (`auditDedupOldestEntry.test.js`). The count covers every log of
+every database, so a removal or a close anywhere costs each thread one probe per origin log on its next such write. A
+write with no origin id probes the merged range every time.
 
 `Table.commit`'s out-of-order reconciliation also
 reads the floor before entering the audit walk (harper#2642). The walk terminates at the incoming write only by

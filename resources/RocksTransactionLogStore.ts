@@ -92,7 +92,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 	// another table's first use of a new structure. In-memory only: a reset to 0 on restart at most re-flags
 	// the first entry per (log, table) — a redundant, idempotent structure resend, never an under-flag.
 	structureVersionByLogTable: WeakMap<TransactionLog, Map<number, number>> = new WeakMap();
-	oldestEntryKeys: WeakMap<TransactionLog, { key: number; removals: number }> = new WeakMap();
+	private oldestEntryKeys?: WeakMap<TransactionLog, { key: number; removals: number }>;
 	constructor(rootDatabase: RocksDatabase) {
 		super();
 		this.log = rootDatabase.useLog('local');
@@ -239,7 +239,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 		if (!log) return;
 		// read on this log and before the probe, so a purge of it is wholly before or after the stamp
 		const removals = log._segmentRemovals();
-		const remembered = this.oldestEntryKeys.get(log);
+		const remembered = this.oldestEntryKeys?.get(log);
 		if (remembered?.removals === removals) return remembered.key;
 		for (const entry of this.getRange({ start: 1, log: nodeId })) {
 			const key = entry.txnLogKey;
@@ -248,7 +248,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 				if (remembered) {
 					remembered.key = key;
 					remembered.removals = removals;
-				} else this.oldestEntryKeys.set(log, { key, removals });
+				} else (this.oldestEntryKeys ??= new WeakMap()).set(log, { key, removals });
 			}
 			return key;
 		}

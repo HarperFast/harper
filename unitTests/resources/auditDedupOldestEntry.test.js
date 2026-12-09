@@ -1,7 +1,5 @@
-// The out-of-order dedup guard compares a replicated write's origin log key with the first entry of that
-// origin's log. Finding that entry descends every segment of the log in rocksdb-js, so the store remembers
-// it per log until a segment leaves a log. A remembered key that outlived a purge could sit above the log's
-// real first entry and skip the lookup that recognizes a re-delivery (harper-pro#1306).
+// A remembered first entry that outlived a purge can sit above the log's real one and skip the lookup that
+// recognizes a re-delivery (harper-pro#1306).
 require('../testUtils');
 const assert = require('node:assert');
 const { join } = require('node:path');
@@ -50,7 +48,6 @@ describe('Remembered oldest entry of an origin log (out-of-order dedup guard)', 
 	};
 	const segmentsOf = (nodeId) => auditStore.logById(nodeId).getStats().fileCount;
 
-	/** Counts the oldest-entry probes of one origin's log while `action` runs. */
 	async function probesOf(nodeId, action) {
 		const getRange = auditStore.getRange;
 		let probes = 0;
@@ -109,7 +106,6 @@ describe('Remembered oldest entry of an origin log (out-of-order dedup guard)', 
 
 	it('probes an origin log of many segments once across many out-of-order replicated writes', async function () {
 		if (isLMDB) return this.skip();
-		// a receiver catching up on one origin, after another origin's newer writes to the same record
 		const lagging = origin();
 		const current = origin();
 		const id = 'many-writes';
@@ -144,10 +140,22 @@ describe('Remembered oldest entry of an origin log (out-of-order dedup guard)', 
 		const firstKey = nextLogKey();
 		await apply(peer, firstKey, 'first-of-origin', { id: 'first-of-origin' });
 		assert.equal(auditStore.oldestEntryKey(peer), firstKey);
-		// a later entry with a lower key appends behind it, and the log still starts at the first one
 		await apply(peer, firstKey - 500, 'late-relayed', { id: 'late-relayed' });
-		assert.equal(auditStore.oldestEntryKey(peer), firstKey);
+		assert.equal(auditStore.oldestEntryKey(peer), firstKey, 'a lower key appended later does not start the log');
 		assert.equal(await probesOf(peer, () => auditStore.oldestEntryKey(peer)), 0);
+
+		rootStore.flushSync();
+		await purgeOnAnotherThread(Date.now() + 60_000);
+		assert.equal(segmentsOf(peer), 0, 'premise: the purge emptied the log');
+		for (let i = 0; i < 2; i++) {
+			let oldest;
+			const probes = await probesOf(peer, () => (oldest = auditStore.oldestEntryKey(peer)));
+			assert.equal(oldest, undefined);
+			assert.equal(probes, 1, 'an empty log is read on every call');
+		}
+		const lowerKey = firstKey - 1000;
+		await apply(peer, lowerKey, 'first-after-purge', { id: 'first-after-purge' });
+		assert.equal(auditStore.oldestEntryKey(peer), lowerKey);
 	});
 
 	it('reads the first entry again once a purge on another thread has raised it', async function () {
