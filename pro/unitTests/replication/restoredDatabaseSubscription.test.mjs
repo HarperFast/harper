@@ -126,7 +126,6 @@ describe('replication subscription across an online restore', function () {
 		assert.strictEqual(stale.closed, true, 'its queue is closed, ending the old apply loop');
 		assert.strictEqual(databaseSubscriptions.get(database), undefined);
 
-		// as if the backup lacked Dropped: only Rows registers again
 		setReplicator(database, reloaded.Rows, {});
 		const fresh = databaseSubscriptions.get(database);
 		assert.notStrictEqual(fresh, stale);

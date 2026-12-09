@@ -3179,7 +3179,6 @@ export function databaseSubscriptionClosed(subscription?: DatabaseSubscription):
 	return storeClosing(auditStore?.rootStore ?? auditStore) || storeClosing(dbisDB);
 }
 
-/** Marked and unregistered before the close, which wakes its consumers and ends the apply loop iterating it. */
 export function retireDatabaseSubscription(
 	databaseName: string,
 	subscription: DatabaseSubscription,
@@ -6477,10 +6476,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		: undefined;
 	if (tableSubscriptionToReplicator?.then)
 		(tableSubscriptionToReplicator as Promise<any>)
-			.then((sub) => {
-				if (!sub) return;
+			.then(function adopt(sub) {
+				if (!sub || wsClosed || connectionSuperseded()) return;
 				tableSubscriptionToReplicator = subscriptionForConnection(sub, databaseName, dbSubscriptions);
-				if (tableSubscriptionToReplicator.then) return;
+				if (tableSubscriptionToReplicator.then)
+					return (tableSubscriptionToReplicator as Promise<DatabaseSubscription | undefined>).then(adopt);
 				if (tableSubscriptionToReplicator.auditStore) auditStore = tableSubscriptionToReplicator.auditStore;
 				bindReceivingNodeIds();
 			})
@@ -8564,7 +8564,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		else scheduleRouteStateFlushRetry();
 	}
 	let closedForRetiredQueue = false;
-	// positions belong to the queue's generation, so they are never carried to a replacement
 	function closeIfQueueRetired(checkStores = false): boolean {
 		const subscription = tableSubscriptionToReplicator;
 		if (!subscription || subscription.then) return false;
