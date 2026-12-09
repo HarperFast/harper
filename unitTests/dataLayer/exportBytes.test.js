@@ -72,4 +72,14 @@ describe('Exporting Bytes values', function () {
 			'3,',
 		]);
 	});
+
+	it('keeps the fields a record serializes through its own toJSON', async function () {
+		const filePath = path.join(dir, 'tojson.json');
+		const record = { id: 'a', data: bytes, toJSON: () => ({ id: 'a', data: bytes, label: 'computed' }) };
+		await saveToLocal(filePath, 'json', [record, { id: 'b' }]);
+		assert.deepStrictEqual(JSON.parse(fs.readFileSync(filePath, 'utf8')), [
+			{ id: 'a', data: tagged(bytes), label: 'computed' },
+			{ id: 'b' },
+		]);
+	});
 });

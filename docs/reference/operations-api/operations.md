@@ -429,6 +429,8 @@ Ingests CSV from a URL.
 
 Exports query results to an AWS S3 bucket as JSON or CSV.
 
+<VersionBadge type="changed" version="v5.5.0" /> A `Bytes` value is written as `{"$base64": "..."}`. See [Bytes in JSON and CSV](../database/schema.md#bytes-in-json-and-csv).
+
 ```json
 {
 	"operation": "export_to_s3",

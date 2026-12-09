@@ -5,6 +5,7 @@ testUtils.preTestPrep();
 
 const assert = require('assert');
 const { table } = require('#src/resources/databases');
+const { coerceType } = require('#src/resources/Table');
 
 describe('Writing Bytes values from their JSON forms', function () {
 	const bytes = Buffer.from([0, 1, 2, 250, 255, 65]);
@@ -78,6 +79,9 @@ describe('Writing Bytes values from their JSON forms', function () {
 			{ 0: -1 },
 			[1, 2, 3],
 			42,
+			new Date(0),
+			new Uint16Array([1, 2]),
+			Object.create({ 0: 1 }),
 		];
 		for (const value of malformed) {
 			await assert.rejects(
@@ -86,5 +90,34 @@ describe('Writing Bytes values from their JSON forms', function () {
 				JSON.stringify(value)
 			);
 		}
+	});
+
+	it('decodes a multi-megabyte value and rejects a malformed one of the same size', async function () {
+		const large = Buffer.alloc(4_000_000, 7);
+		assertBytes(await stored('large', { $base64: large.toString('base64') }), large);
+		await assert.rejects(
+			async () =>
+				await BytesWrite.put('bad-large', { id: 'bad-large', data: { $base64: large.toString('base64') + '!' } }),
+			(error) => error.statusCode === 400
+		);
+	});
+
+	describe('a CSV cell', function () {
+		const attribute = { name: 'data', type: 'Bytes' };
+		it('decodes an exported cell', function () {
+			assertBytes(coerceType('{"$base64":"AAEC"}', attribute), [0, 1, 2]);
+			assertBytes(coerceType('{"$base64":""}', attribute), []);
+		});
+		it('leaves text as text, and an empty cell as null', function () {
+			assert.strictEqual(coerceType('Hello', attribute), 'Hello');
+			assert.strictEqual(coerceType('{not json}', attribute), '{not json}');
+			assert.strictEqual(coerceType('', attribute), null);
+		});
+		it('fails a malformed exported cell', function () {
+			assert.throws(
+				() => coerceType('{"$base64":"!"}', attribute),
+				(error) => error.statusCode === 400
+			);
+		});
 	});
 });

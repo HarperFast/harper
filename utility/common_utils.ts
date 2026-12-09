@@ -208,6 +208,7 @@ export function autoCastJSON(data: any) {
 	return data;
 }
 export function autoCastJSONDeep(data: any) {
+	if (ArrayBuffer.isView(data)) return data;
 	if (data && typeof data === 'object') {
 		if (Array.isArray(data)) {
 			for (let i = 0, l = data.length; i < l; i++) {

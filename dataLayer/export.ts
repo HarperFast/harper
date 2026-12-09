@@ -322,18 +322,13 @@ export async function export_to_s3(exportObject: any) {
 	return parallelUpload.done();
 }
 
-// JSON and CSV have no binary type, so a Bytes value is exported as {"$base64": "..."}, which every Bytes write decodes;
-// JSON.stringify would write a Buffer as {type,data} and a Uint8Array as a numeric-keyed object
+// JSON and CSV have no binary type: a Bytes value is exported as {"$base64": "..."}, which Bytes writes decode
 function encodeBytes(records: any) {
 	if (!records || typeof records !== 'object') return records;
 	const asyncIterator = records[Symbol.asyncIterator];
 	if (!asyncIterator && !records[Symbol.iterator]) return encodeBytesInRecord(records);
 	const encoded: any = asyncIterator
-		? {
-				async *[Symbol.asyncIterator]() {
-					for await (const record of records) yield encodeBytesInRecord(record);
-				},
-			}
+		? { [Symbol.asyncIterator]: () => encodeAsyncSteps(records[Symbol.asyncIterator]()) }
 		: {
 				*[Symbol.iterator]() {
 					for (const record of records) yield encodeBytesInRecord(record);
@@ -344,9 +339,22 @@ function encodeBytes(records: any) {
 	return encoded;
 }
 
+// maps each step without adding a promise to a step the source already has in hand
+function encodeAsyncSteps(iterator: any) {
+	const encodeStep = (step: any) => (step.done ? step : { done: false, value: encodeBytesInRecord(step.value) });
+	return {
+		next() {
+			const step = iterator.next();
+			return typeof step.then === 'function' ? step.then(encodeStep) : encodeStep(step);
+		},
+		return: (value?: any) => iterator.return?.(value) ?? { done: true, value },
+		throw: (error?: any) => iterator.throw?.(error) ?? Promise.reject(error),
+	};
+}
+
 function encodeBytesInRecord(record: any) {
 	if (typeof record?.then === 'function') return record.then(encodeBytesInRecord);
-	if (!record || typeof record !== 'object') return record;
+	if (!record || typeof record !== 'object' || Array.isArray(record)) return record;
 	let encoded;
 	for (const key of Object.keys(record)) {
 		const value = record[key];
@@ -355,7 +363,8 @@ function encodeBytesInRecord(record: any) {
 		else if (Array.isArray(value) && value.some((element) => element instanceof Uint8Array))
 			replacement = value.map((element) => (element instanceof Uint8Array ? toTagged(element) : element));
 		else continue;
-		encoded ??= { ...record };
+		// the record's own toJSON carries what a plain export of it would have written
+		encoded ??= typeof record.toJSON === 'function' ? record.toJSON() : { ...record };
 		encoded[key] = replacement;
 	}
 	return encoded ?? record;

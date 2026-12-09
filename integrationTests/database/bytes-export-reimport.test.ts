@@ -11,6 +11,7 @@ import { setupHarperWithFixture, teardownHarper, type ContextWithHarper } from '
 
 const FIXTURE_PATH = resolve(import.meta.dirname, '..', 'fixtures', 'bytes-export-reimport');
 
+const TEXT_IDS = ['looks-base64', 'utf8-text'];
 const allByteValues = Buffer.from(Array.from({ length: 256 }, (_, i) => i));
 // id -> the bytes stored in `data` (null: the attribute is absent)
 const PAYLOADS: Record<string, Buffer | null> = {
@@ -98,12 +99,14 @@ suite('Bytes survive export_local and re-import (harper#1467)', (ctx: ContextWit
 		exportDir = mkdtempSync(join(tmpdir(), 'bytes-export-'));
 		await setupHarperWithFixture(ctx, FIXTURE_PATH, {});
 		admin = `Basic ${Buffer.from(`${ctx.harper.admin.username}:${ctx.harper.admin.password}`).toString('base64')}`;
-		// seed as text for the UTF-8 payloads and as {"$base64"} for the rest, so the expected bytes do not depend on
-		// the export path under test
+		// text is seeded as a plain string and the rest as {"$base64"}, so the expected bytes do not depend on the
+		// export path under test
 		const records = Object.entries(PAYLOADS).map(([id, bytes]) => ({
 			id,
 			note: `note ${id}`,
-			...(bytes === null ? {} : { data: { $base64: bytes.toString('base64') } }),
+			...(bytes === null
+				? {}
+				: { data: TEXT_IDS.includes(id) ? bytes.toString() : { $base64: bytes.toString('base64') } }),
 		}));
 		await expectOk({ operation: 'insert', database: 'data', table: 'BytesSource', records });
 	});
@@ -151,5 +154,34 @@ suite('Bytes survive export_local and re-import (harper#1467)', (ctx: ContextWit
 		const job = await waitForJob(load.body.job_id);
 		assert.strictEqual(job.status, 'COMPLETE', JSON.stringify(job));
 		assertPayloads(await exportedBytes('BytesCsvTarget', 'csv-roundtrip-target'));
+	});
+
+	test('the csv export re-imports through csv_data_load byte for byte', async () => {
+		const csv = readFileSync(await exportTable('BytesSource', 'csv', 'csv-inline'), 'utf8');
+		const load = await expectOk({
+			operation: 'csv_data_load',
+			database: 'data',
+			table: 'BytesInlineTarget',
+			data: csv,
+		});
+		const job = await waitForJob(load.body.job_id);
+		assert.strictEqual(job.status, 'COMPLETE', JSON.stringify(job));
+		assertPayloads(await exportedBytes('BytesInlineTarget', 'csv-inline-target'));
+	});
+
+	test('a malformed Bytes cell fails the csv load before any row is written', async () => {
+		const data = 'id,data\ngood,"{""$base64"":""AAEC""}"\nbad,"{""$base64"":""!""}"\n';
+		const load = await expectOk({ operation: 'csv_data_load', database: 'data', table: 'BytesBadTarget', data });
+		const job = await waitForJob(load.body.job_id);
+		assert.strictEqual(job.status, 'ERROR', JSON.stringify(job));
+		const rows = await expectOk({
+			operation: 'search_by_value',
+			database: 'data',
+			table: 'BytesBadTarget',
+			search_attribute: 'id',
+			search_value: '*',
+			get_attributes: ['id'],
+		});
+		assert.deepStrictEqual(rows.body, []);
 	});
 });

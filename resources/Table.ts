@@ -18050,6 +18050,20 @@ export function coerceType(value: any, attribute: any, name?: string): any {
 			case undefined:
 			case 'Any':
 				return autoCast(value);
+			case 'Bytes':
+				// an exported cell: decode it here so a malformed one fails the load before any row is written
+				if (typeof value === 'string' && value.startsWith('{') && value.endsWith('}')) {
+					let parsed;
+					try {
+						parsed = JSON.parse(value);
+					} catch {
+						return value;
+					}
+					const decoded = decodeBytesObject(parsed);
+					if (decoded) return decoded;
+					if (parsed && Object.hasOwn(parsed, '$base64')) throw new SyntaxError();
+				}
+				return value;
 			default:
 				return value;
 		}
@@ -18059,33 +18073,40 @@ export function coerceType(value: any, attribute: any, name?: string): any {
 		throw error;
 	}
 }
-const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}(?:==)?|[A-Za-z0-9+/]{3}=?)?$/;
+const BASE64_CHARACTERS = /^[A-Za-z0-9+/]*$/;
 /**
  * The bytes of a JSON form of a Bytes value, or undefined if the value is not one. The forms are what export writes,
  * `{"$base64": "..."}`, and the two a Buffer or Uint8Array serialized to before that:
  * `{"type":"Buffer","data":[...]}` and `{"0": 65, "1": 66, ...}`. A string is not decoded here: it is the UTF-8 text of the bytes.
  */
 function decodeBytesObject(value: any): Buffer | undefined {
-	if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+	if (!value || typeof value !== 'object') return;
+	const prototype = Object.getPrototypeOf(value);
+	if (prototype !== Object.prototype && prototype !== null) return;
 	const keys = Object.keys(value);
-	if (keys.length === 1 && keys[0] === '$base64') {
-		const encoded = value.$base64;
-		return typeof encoded === 'string' && BASE64.test(encoded) ? Buffer.from(encoded, 'base64') : undefined;
-	}
+	if (keys.length === 1 && keys[0] === '$base64') return decodeBase64(value.$base64);
 	let numbers = value;
 	let length = keys.length;
 	if (length === 2 && value.type === 'Buffer' && Array.isArray(value.data)) {
 		numbers = value.data;
 		length = numbers.length;
 	}
-	// for the numeric-key form, n keys that are all 0..n-1 is checked by reading 0..n-1
+	// n keys that are all 0..n-1: read 0..n-1 as own values
 	const bytes = Buffer.allocUnsafe(length);
 	for (let i = 0; i < length; i++) {
-		const byte = numbers[i];
+		const byte = Object.hasOwn(numbers, i) ? numbers[i] : undefined;
 		if (!isByte(byte)) return;
 		bytes[i] = byte;
 	}
 	return bytes;
+}
+// a scan rather than a regex over the groups, which overflows the stack on a multi-megabyte value
+function decodeBase64(text: any): Buffer | undefined {
+	if (typeof text !== 'string') return;
+	const padding = text.endsWith('==') ? 2 : text.endsWith('=') ? 1 : 0;
+	if (padding ? text.length % 4 !== 0 : text.length % 4 === 1) return;
+	if (!BASE64_CHARACTERS.test(padding ? text.slice(0, -padding) : text)) return;
+	return Buffer.from(text, 'base64');
 }
 function isByte(value: any): boolean {
 	return Number.isInteger(value) && value >= 0 && value <= 255;
