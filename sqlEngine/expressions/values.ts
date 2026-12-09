@@ -1,25 +1,28 @@
-/**
- * The one reading SQL engine v2 gives a runtime value when it compares two or keys one
- * (sqlEngine/DESIGN.md → Predicates and mixed values).
- */
+type Numeric = number | bigint;
 
-export type Numeric = number | bigint;
-
+/** The number a string spells: `floor` itself when `whole`, else a number between `floor` and `floor + 1`. */
 interface Spelled {
-	/** the number itself when `whole`, else the integer just below it */
 	floor: bigint;
 	whole: boolean;
+}
+
+/** `digits` × 10^`scale`, for a scale too large to write the number out before a bigint as long is at hand. */
+interface Scaled {
+	negative: boolean;
+	digits: string;
+	scale: number;
 }
 
 const MAX_SAFE_INTEGER = BigInt(Number.MAX_SAFE_INTEGER);
 // what BigInt() accepts, which is how Table.search reads a string against a BigInt attribute
 const BIGINT_SPELLING = /^\s*(?:[+-]?\d+|0[xX][\da-fA-F]+|0[oO][0-7]+|0[bB][01]+)\s*$/;
-const DECIMAL_SPELLING = /^\s*([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?\s*$/;
-// past the largest double's exponent, so the double such a string reads as (an infinity) already orders it
-const MAX_DECIMAL_SCALE = 400;
+const DECIMAL_SPELLING = /^\s*([+-]?)0*(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?\s*$/;
+const MAX_WRITTEN_SCALE = 400;
+const SHORTEST_SCALED = 10n ** BigInt(MAX_WRITTEN_SCALE);
+const MAX_SPELLINGS = 16;
 
-let lastSpelling: string | undefined;
-let lastSpelled: Spelled | undefined;
+// a statement compares every row with the same few literals
+const spellings = new Map<string, Spelled | Scaled | null>();
 
 export function compareNumeric(x: Numeric, y: Numeric): number {
 	return x < y ? -1 : x > y ? 1 : x == y ? 0 : Number.NaN;
@@ -37,33 +40,47 @@ export function stringToNumber(s: string): number {
  */
 export function compareBigintToText(big: bigint, text: string, n: number): number {
 	if (Math.abs(n) <= Number.MAX_SAFE_INTEGER || n !== n) return compareNumeric(big, n);
-	if (text !== lastSpelling) {
-		lastSpelled = spell(text);
-		lastSpelling = text;
+	let spelled = spellings.get(text);
+	if (spelled === undefined) {
+		if (spellings.size >= MAX_SPELLINGS) spellings.clear();
+		spellings.set(text, (spelled = spell(text)));
 	}
-	if (!lastSpelled) return compareNumeric(big, n);
-	const order = compareNumeric(big, lastSpelled.floor);
-	return order === 0 && !lastSpelled.whole ? -1 : order;
+	if (spelled === null) return compareNumeric(big, n);
+	if ('scale' in spelled) return compareToScaled(big, spelled, n);
+	const order = compareNumeric(big, spelled.floor);
+	return order === 0 && !spelled.whole ? -1 : order;
 }
 
-function spell(text: string): Spelled | undefined {
+function spell(text: string): Spelled | Scaled | null {
 	if (BIGINT_SPELLING.test(text)) return { floor: BigInt(text), whole: true };
 	const match = DECIMAL_SPELLING.exec(text);
-	if (!match) return undefined;
+	if (!match) return null;
+	const negative = match[1] === '-';
 	const fraction = match[3] ?? '';
+	const digits = match[2] + fraction;
 	const scale = Number(match[4] ?? 0) - fraction.length;
-	if (scale > MAX_DECIMAL_SCALE) return undefined;
-	const digits = BigInt(match[2] + fraction);
-	let floor: bigint;
+	if (scale > MAX_WRITTEN_SCALE) return { negative, digits: digits.replace(/^0+/, ''), scale };
+	let floor = BigInt(digits);
 	let whole = true;
-	if (scale >= 0) floor = digits * 10n ** BigInt(scale);
+	if (scale >= 0) floor *= 10n ** BigInt(scale);
 	else {
 		const unit = 10n ** BigInt(-scale);
-		floor = digits / unit;
-		whole = digits % unit === 0n;
+		whole = floor % unit === 0n;
+		floor /= unit;
 	}
-	if (match[1] === '-') floor = whole ? -floor : -floor - 1n;
+	if (negative) floor = whole ? -floor : -floor - 1n;
 	return { floor, whole };
+}
+
+function compareToScaled(big: bigint, { negative, digits, scale }: Scaled, n: number): number {
+	// the number has more digits than SHORTEST_SCALED, and `n` is the infinity of its sign
+	if (big < SHORTEST_SCALED && big > -SHORTEST_SCALED) return compareNumeric(big, n);
+	if (big < 0n !== negative) return negative ? 1 : -1;
+	const length = (negative ? -big : big).toString().length;
+	const spelledLength = digits.length + scale;
+	if (length !== spelledLength) return length < spelledLength !== negative ? -1 : 1;
+	const magnitude = BigInt(digits) * 10n ** BigInt(scale);
+	return compareNumeric(big, negative ? -magnitude : magnitude);
 }
 
 /** NULLIF's equality: strict, a bigint being the number of the same value. */
@@ -112,7 +129,6 @@ export function compareValues(a: unknown, b: unknown): number {
 
 function orderBigintAndText(big: bigint, text: string): number {
 	const n = stringToNumber(text);
-	// the same rule: a string with no numeric reading sorts after
 	return n === n ? compareBigintToText(big, text, n) : -1;
 }
 
@@ -154,7 +170,7 @@ function keyOf(value: unknown, property: string | number, ancestors: object[] | 
 	return undefined;
 }
 
-// JSON.stringify reaches no bigint and no toJSON in such a container, so its text is the walker's
+// JSON.stringify reaches no bigint in such a container, and no toJSON but a Date's own, so its text is the walker's
 function isFlat(value: object): boolean {
 	if ((value as { toJSON?: unknown }).toJSON !== undefined) return false;
 	if (Array.isArray(value)) {
@@ -168,7 +184,8 @@ function isFlat(value: object): boolean {
 
 function isJsonScalar(value: unknown): boolean {
 	const type = typeof value;
-	return type === 'string' || type === 'number' || type === 'boolean' || value == null;
+	if (type === 'string' || type === 'number' || type === 'boolean' || value == null) return true;
+	return value instanceof Date && value.toJSON === Date.prototype.toJSON;
 }
 
 function objectKey(value: object, property: string | number, ancestors: object[] | undefined): string | undefined {

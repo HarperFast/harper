@@ -190,6 +190,13 @@ describe('BigInt values on the v2 SQL engine', function () {
 			);
 		});
 
+		it('IN (NULL) selects no row, on an indexed or an unindexed column', async () => {
+			for (const column of ['big', 'bigIndexed', 'category']) {
+				const rows = await sql(`SELECT id FROM test.SqlBigintAccount WHERE id < 10 AND ${column} IN (NULL)`);
+				assert.deepStrictEqual(rows, [], column);
+			}
+		});
+
 		it('compares two BigInt columns, and a BigInt column with a number column', async () => {
 			const same = await sql(
 				`SELECT id FROM test.SqlBigintAccount WHERE category = 'a' AND big = bigIndexed AND big >= bigIndexed`
