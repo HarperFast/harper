@@ -8,7 +8,7 @@ Declarations compile to `fullTextIndexes`, never `attributes` (no stored value).
 
 ## A bare nullish id is never a collection target for `get` or `delete`
 
-`transactional()` 400s a bare `null`/`undefined` id (a bare-null delete once emptied a table). Gaps: `{ id: undefined }`, function-form `defineResource` (`deleteNullResourceApi.test.js`).
+`transactional()` 400s a bare `null`/`undefined` id. Gaps: `{ id: undefined }`, function-form `defineResource` (`deleteNullResourceApi.test.js`).
 
 `Table.delete(x)` stays overloaded for JS callers: an object is a query (`{}` and a `Date` match the whole table), a typed array is a composite key of its bytes. The `delete` operation promises delete-by-key behind table-level delete only, so `ResourceBridge.deleteRecords` admits a caller-supplied id only through `isRecordId`, before its first delete (Joi misses the SQL and internal callers). **A key read back from storage is dispatched as `{ id }`** (`records`, `deleteRecordsBefore`, the SQL engine's `runDelete`): the bare-array form is split at its first object part, so it cannot name a key with a binary or nested part. A one-part array unwraps to its part only for a string (`['a']` and `'a'` are one stored key, `[5]` and `5` are two) (`deleteNullPrimaryKey.test.js`).
 
@@ -51,7 +51,7 @@ Each element gets its own target (`elementTargetFactory`) without `checkPermissi
 
 ## Full PUT resequencing
 
-`_writeUpdate` replays every retained newer patch onto an out-of-order PUT, or skips it. A newer `invalidate` entry is a boundary: test the entry, not the `INVALIDATED` flag. An incomplete walk converges only by full copy (#1148); one with no patches still skips on an `INVALIDATED` head (#3469; `outOfOrderInvalidatedHead.test.js`).
+`_writeUpdate` replays every retained newer patch onto an out-of-order PUT, or skips it; a late delete is its empty PUT (`#stageUpdate`). A newer `invalidate` entry is a boundary: test the entry, not the `INVALIDATED` flag. An incomplete walk converges only by full copy (#1148); one with no patches still skips on an `INVALIDATED` head (#3469; `outOfOrderInvalidatedHead.test.js`).
 
 ## Database generation and resumable positions
 
