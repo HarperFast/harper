@@ -713,8 +713,6 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	let disconnected;
 	// set by a failed delivery, so sibling subscriptions stop writing before the aborted socket's 'close' arrives
 	let aborted = false;
-	// set once closeConnection ends the transport, so a publish settling later writes no acknowledgement after the end
-	let closing = false;
 	numberOfConnections++;
 	const mqttOptions = { protocolVersion: 4 };
 	if (draining) {
@@ -773,7 +771,6 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		} catch (sendError) {
 			mqttLog.warn?.('Could not send DISCONNECT before closing the connection', sendError);
 		} finally {
-			closing = true;
 			// A peer that is gone, or stopped reading, never answers the end. Its keepalive drops it then; with none
 			// running (an overflow stopped it, or the client asked for none) this does.
 			if (!session?.keepaliveTimer) {
@@ -1276,7 +1273,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 					if (track) connection.publishing = (connection.publishing ?? 0) + 1;
 					try {
 						const acknowledgement = await publication;
-						if (acknowledgement && !(disconnected || aborted || closing))
+						if (acknowledgement && !(disconnected || aborted || connection.closing))
 							generateAndSendPacket(acknowledgement, packet.topic);
 					} finally {
 						if (track && --connection.publishing === 0) connection.publishesFinished?.();
