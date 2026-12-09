@@ -110,7 +110,8 @@ lock blocks a claim until it has.
 - **A pin lives exactly as long as its restore's lock, marker or receipt (`pinIsLive`)**, so it needs
   no owner, expiry or sweep. A marked `target_database` is proved this source's debris by the marker's
   `source` line (`assertTargetClaimable`), never by a pin, except a marker that predates the line
-  (harper#3106). `assertRestoreTargetNotLmdb` checks for a sibling `.mdb` at admission on each managed-backup restore
+  (harper#3106). `assertRestoreTargetNotLmdb` checks for a sibling `.mdb` (`pathPresent`: a lookup fault refuses, and
+  at startup costs an attempt) at admission on each managed-backup restore
   route, before any in-place or recovery exemption (an archive's job keeps `assertRocksDestination`, which
   refuses where its staging is released); `resumableReceipt` first requires a resumable
   receipt for resume, so a nonexistent resume never claims a target. An in-place RocksDB restore is admitted.
