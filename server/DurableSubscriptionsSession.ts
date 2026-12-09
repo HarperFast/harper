@@ -16,6 +16,9 @@ import { RequestTarget } from '../resources/RequestTarget.ts';
 import { randomBytes } from 'node:crypto';
 import { AsyncResource } from 'node:async_hooks';
 import { IterableEventQueue } from '../resources/IterableEventQueue.ts';
+import { routeByIdPattern } from '../resources/transactionBroadcast.ts';
+import { isTableSubscribe } from '../resources/Table.ts';
+import { Resource, RESOLVED_SUBSCRIBER } from '../resources/Resource.ts';
 import { auditRetention, getDatabaseGeneration, isResumablePosition } from '../resources/auditStore.ts';
 import { exportIdMapping, getNodeNameForId } from '../resources/nodeIdMapping.ts';
 import { getThisNodeName } from './nodeName.ts';
@@ -408,7 +411,9 @@ function topicLevelFilter(matchingPath: string[], mustMatchLength: boolean) {
 				return false;
 			}
 		}
-		if (mustMatchLength && updatePath.length !== matchingPath.length) return false;
+		// accepts exactly the ids IdPatternGroup.collect matches
+		if (mustMatchLength ? updatePath.length !== matchingPath.length : updatePath.length < matchingPath.length)
+			return false;
 		for (let i = 0; i < matchingPath.length; i++) {
 			if (matchingPath[i] !== '+' && matchingPath[i] !== updatePath[i]) return false;
 		}
@@ -645,6 +650,7 @@ class SubscriptionsSession {
 		let url = entry.relativeURL;
 		let isCollection;
 		let onlyChildren;
+		let idPattern: string | undefined;
 		let hashIndex: number;
 		if (url.indexOf('+') > -1 || (hashIndex = url.indexOf('#')) > -1) {
 			const path = url.slice(1); // remove leading slash
@@ -676,7 +682,10 @@ class SubscriptionsSession {
 					matchingPath.length--;
 					mustMatchLength = false;
 				}
-				if (needsFilter) filter = topicLevelFilter(matchingPath, mustMatchLength);
+				if (needsFilter) {
+					idPattern = path;
+					filter = topicLevelFilter(matchingPath, mustMatchLength);
+				}
 				const firstWildcard = matchingPath.indexOf('+');
 				url = '/' + (firstWildcard > -1 ? matchingPath.slice(0, firstWildcard) : matchingPath).concat('').join('/');
 			}
@@ -703,8 +712,21 @@ class SubscriptionsSession {
 		context.topic = topic;
 		context.retainHandling = retainHandling;
 		context.isCollection = request.isCollection;
+		// the subscribe the default static subscribe runs for this request; only its first, as an override's own call to
+		// a table's static subscribe runs another
+		let subscribeMethod: unknown;
+		if (idPattern !== undefined)
+			context[RESOLVED_SUBSCRIBER] = (resolved: any, target: unknown, method: unknown) => {
+				// another dispatch on this context, such as one an allowRead makes, has another target or class
+				if (target !== request || resolved?.constructor !== ((request.isCollection && resource.Collection) || resource))
+					return;
+				context[RESOLVED_SUBSCRIBER] = undefined;
+				subscribeMethod = method;
+			};
 		const subscription = await transaction(context, async () => {
 			const subscription = await resource.subscribe(request, context);
+			// only where it was set: a new key on the context, which the subscription keeps, costs every subscription
+			if (idPattern !== undefined) context[RESOLVED_SUBSCRIBER] = undefined;
 			if (!subscription) {
 				return; // if no subscription, nothing to return
 			}
@@ -714,6 +736,14 @@ class SubscriptionsSession {
 				subscription.end?.();
 				return;
 			}
+			// an override can narrow, filter or rewrite what it hands on, which the pattern would bypass, so only a
+			// subscription the dispatch got from a table's own subscribe() moves
+			if (
+				subscribeMethod !== undefined &&
+				resource.subscribe === Resource.subscribe &&
+				isTableSubscribe(subscribeMethod)
+			)
+				routeByIdPattern(subscription, idPattern);
 			subscription.topic = topic;
 			subscription.qos = subscriptionRequest.qos;
 			// The session reads an event only in sendUpdate, and its one write there (topic, for the acknowledgement)
