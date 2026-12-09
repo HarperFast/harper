@@ -11,6 +11,7 @@ const {
 	readFileSync,
 	rmSync,
 	statSync,
+	symlinkSync,
 	writeFileSync,
 } = require('node:fs');
 const { dirname, join, relative } = require('node:path');
@@ -1970,6 +1971,34 @@ describe('rocksdbBackup', function () {
 					await restoreBackup({ ...SU, database: source, cancel: true });
 					assert.strictEqual(readRestoreReceipt(targetDir).kind, 'absent');
 					assert.deepStrictEqual(readFileSync(`${targetDir}.mdb`), before);
+				},
+				{ inPlace: true }
+			);
+		});
+
+		it('spends an attempt, not the restore, when the LMDB sibling cannot be read at startup', async function () {
+			if (process.platform === 'win32') this.skip(); // symlink creation needs a privilege there
+			await fixture(
+				async ({ source, targetDir, backupId }) => {
+					await restoreBackup({ ...SU, database: source, backup_id: backupId, on_restart: true });
+					const pending = readRestoreReceipt(targetDir).receipt;
+					// a link to itself: stat fails with ELOOP, which existsSync would report as absent
+					symlinkSync(`${targetDir}.mdb`, `${targetDir}.mdb`);
+					try {
+						assert.throws(
+							() => assertTargetClaimable({ databaseDir: targetDir, databaseName: source, inPlace: true }, '', false),
+							(error) => error.code === 'ELOOP' && error.statusCode === undefined
+						);
+						const { runRestartAttempt } = require('#src/dataLayer/restoreIntent');
+						assert.strictEqual(await runRestartAttempt(pending), false);
+						const failed = readRestoreReceipt(targetDir).receipt;
+						assert.strictEqual(failed.state, 'pending');
+						assert.strictEqual(failed.attempts, pending.attempts + 1);
+						assert.match(failed.last_error, /ELOOP/);
+					} finally {
+						rmSync(`${targetDir}.mdb`, { force: true });
+					}
+					await restoreBackup({ ...SU, database: source, cancel: true });
 				},
 				{ inPlace: true }
 			);
