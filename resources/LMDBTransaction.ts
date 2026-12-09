@@ -234,6 +234,7 @@ export class LMDBTransaction extends DatabaseTransaction {
 				if (write.before || write.beforeIntermediate) {
 					hasBefore = true;
 				}
+				if (write.before) (this.root ?? this).landedWrites = true;
 			}
 			// Now we need to let any "before" actions execute. These are calls to the sources,
 			// and we want to follow the order of the source sequence so that later, more canonical
@@ -394,7 +395,7 @@ export class LMDBTransaction extends DatabaseTransaction {
 		if (resolution) {
 			return resolution.then((resolution) => {
 				if (resolution) {
-					(this.root ?? this).landedWrites = true;
+					if (this.writes.some((write) => write?.saved)) (this.root ?? this).landedWrites = true;
 					if (this.next) {
 						completions.push(this.next.commit({ ...options, continuation: true }));
 					}

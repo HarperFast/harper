@@ -20,7 +20,7 @@ import {
 import { isReadOnlyMode, readOnlyModeError } from './readOnlyMode.ts';
 import { IterableEventQueue } from './IterableEventQueue.ts';
 import { _assignPackageExport } from '../globals.js';
-import { ClientError, AccessViolation } from '../utility/errors/hdbError.ts';
+import { ClientError, AccessViolation, ServerError } from '../utility/errors/hdbError.ts';
 import { transaction, contextStorage } from './transaction.ts';
 import { parseQuery } from './search.ts';
 import { RequestTarget } from './RequestTarget.ts';
@@ -50,7 +50,6 @@ export const SEARCH_OPENING = Symbol.for('harper.searchOpening');
 export const WRITE_CONDITION = Symbol('writeCondition');
 // held until allowCreate settles, so an override that awaits before calling super still checks insert
 export const recordCreations = new WeakSet<object>();
-// a table's PUT or PATCH write is held to the presence its authorization saw, where that decided the permission
 export const BIND_ADMISSION = Symbol('bindAdmission');
 
 // a result that can not take a property keeps its opening here; created on first use, so other reads skip it
@@ -1151,10 +1150,22 @@ function createsRecord(resource: any, method: string): boolean {
 
 function allowWrite(resource: any, context: Context, data: any, method: string): boolean | Promise<boolean> {
 	const exists = resource.doesExist?.() !== false;
-	const binds = createsRecord(resource, method);
-	if (binds) resource[BIND_ADMISSION]?.(context.user, exists);
-	if (exists) return resource.allowUpdate(context.user, data, context);
-	return binds ? allowRecordCreation(resource, context, data) : resource.allowCreate(context.user, data, context);
+	const creates = createsRecord(resource, method);
+	const verdict = exists
+		? resource.allowUpdate(context.user, data, context)
+		: creates
+			? allowRecordCreation(resource, context, data)
+			: resource.allowCreate(context.user, data, context);
+	if (!creates || !resource[BIND_ADMISSION]) return verdict;
+	// a denial an application catches must not leave a binding on its transaction
+	if (typeof (verdict as any)?.then !== 'function') {
+		if (verdict) resource[BIND_ADMISSION](context.user, exists);
+		return verdict;
+	}
+	return (verdict as Promise<boolean>).then((allowed) => {
+		if (allowed) resource[BIND_ADMISSION](context.user, exists);
+		return allowed;
+	});
 }
 
 // An authorized array PUT to a table admits every element before writing any, since a table with a source
@@ -1166,46 +1177,61 @@ function putAdmittedElements(
 	data: any[],
 	request: Context
 ) {
-	const transaction = (request as any).transaction;
+	const live = batchLiveness(request);
 	const targets = [];
+	const presences: boolean[] = [];
 	const admitted = [];
 	let pending = false;
 	try {
-		for (const element of data) {
-			// the collection's authorization may have waited, and an earlier row's policy may have ended the request
-			transaction?.assertWritable?.();
+		for (let index = 0; index < data.length; index++) {
+			live();
+			const element = data[index];
 			const target = elementTarget(element[primaryKey]);
 			targets.push(target);
-			const resource = resourceClass.getResource(target, request, { async: true });
-			const result =
-				typeof resource.then === 'function'
-					? resource.then((resource: any) => {
-							transaction?.assertWritable?.();
-							return admitLoaded(resource, element, request);
-						})
-					: admitLoaded(resource, element, request);
+			const admit = (resource: any) => {
+				live();
+				const exists = (presences[index] = resource.doesExist() !== false);
+				const verdict = admitElement(resource, element, request, exists);
+				return verdict ? verdict.then(() => resource) : resource;
+			};
+			const loaded = resourceClass.getResource(target, request, { async: true });
+			const result = typeof loaded.then === 'function' ? loaded.then(admit) : admit(loaded);
 			if (typeof result?.then === 'function') pending = true;
 			admitted.push(result);
 		}
 	} catch (error) {
 		return settleAfterThrow(admitted, error);
 	}
-	if (!pending) return putElements(admitted, data, targets, transaction);
-	return settleElements(admitted).then((resources) => putElements(resources, data, targets, transaction));
+	const write = (resources: any[]) => putElements(resources, presences, data, targets, request.user, live);
+	return pending ? settleElements(admitted).then(write) : write(admitted);
 }
 
-function admitLoaded(resource: any, element: any, context: Context): any {
-	const verdict = admitElement(resource, element, context);
-	return verdict ? verdict.then(() => resource) : resource;
+// A policy, loader or put override may cancel the request or end its transaction while the batch waits.
+function batchLiveness(request: Context): () => void {
+	const transaction = (request as any).transaction;
+	if (!transaction) return () => {};
+	const state = transaction.open;
+	return () => {
+		if ((request as any).transaction !== transaction || transaction.open !== state)
+			throw new ServerError('The transaction ended before this PUT wrote all of its records', 500);
+		transaction.assertWritable?.();
+	};
 }
 
-// application code (a policy or a put override) may have ended the request, so check before each put
-function putElements(resources: any[], data: any[], targets: any[], transaction: any): Promise<any[]> {
+function putElements(
+	resources: any[],
+	presences: boolean[],
+	data: any[],
+	targets: any[],
+	user: User,
+	live: () => void
+): Promise<any[]> {
 	const results = [];
 	try {
 		for (let index = 0; index < resources.length; index++) {
-			transaction?.assertWritable?.();
+			live();
 			const resource = resources[index];
+			if (!resource.constructor.source) resource[BIND_ADMISSION]?.(user, presences[index]);
 			results.push(resource.put ? resource.put(data[index], targets[index]) : missingMethod(resource, 'put'));
 		}
 	} catch (error) {
@@ -1215,11 +1241,8 @@ function putElements(resources: any[], data: any[], targets: any[], transaction:
 }
 
 // the collection check covered insert; a replaced row, or a sourced miss (see createsRecord), also needs update
-function admitElement(resource: any, element: any, context: Context): void | Promise<void> {
-	const exists = resource.doesExist() !== false;
-	const sourced = resource.constructor.source;
-	if (!sourced) resource[BIND_ADMISSION]?.(context.user, exists);
-	if (!exists && !sourced) return;
+function admitElement(resource: any, element: any, context: Context, exists: boolean): void | Promise<void> {
+	if (!exists && !resource.constructor.source) return;
 	let allowed: boolean | Promise<boolean>;
 	try {
 		allowed = resource.allowUpdate(context.user, element, context);

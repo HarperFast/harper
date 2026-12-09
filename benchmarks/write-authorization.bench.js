@@ -47,6 +47,13 @@ describe('authorized write cost', function () {
 		// the wrapper consumes `authorize`, so every write needs its own context
 		const authorized = (as = user) => ({ user: as, authorize: true });
 		const results = {};
+		// on a build where a PUT that creates a record needs update, the insert-only role cannot create one
+		const insertOnlyCreates = await Narrow.put('probe', { title: 't' }, authorized(insertOnly)).then(
+			() => true,
+			() => false
+		);
+		const inFlight = (count, write) => (batch) =>
+			Promise.all(Array.from({ length: count }, (_, index) => write(batch * count + index)));
 		async function run(name, count, perOp, write) {
 			const start = process.hrtime.bigint();
 			for (let index = 0; index < count; index++) await write(index);
@@ -65,11 +72,19 @@ describe('authorized write cost', function () {
 			await run('existing-record PUT', WRITES, 1, (index) =>
 				Open.put(`c-${round}-${index}`, { title: 'u' }, authorized())
 			);
-			await run('creating PUT, insert-only role', WRITES, 1, (index) =>
-				Narrow.put(`n-${round}-${index}`, { title: 't' }, authorized(insertOnly))
-			);
+			if (insertOnlyCreates) {
+				await run('creating PUT, insert-only role', WRITES, 1, (index) =>
+					Narrow.put(`n-${round}-${index}`, { title: 't' }, authorized(insertOnly))
+				);
+				await run('creating PUT, insert-only role, 20 in flight', WRITES / 20, 20, (batch) =>
+					inFlight(20, (index) => Narrow.put(`f-${round}-${index}`, { title: 't' }, authorized(insertOnly)))(batch)
+				);
+			} else for (let index = 0; index < WRITES; index++) await Narrow.put(`n-${round}-${index}`, { title: 't' });
 			await run('existing-record PATCH, update-only role', WRITES, 1, (index) =>
 				Narrow.patch(`n-${round}-${index}`, { title: 'u' }, authorized(updateOnly))
+			);
+			await run('creating PUT, 20 in flight', WRITES / 20, 20, (batch) =>
+				inFlight(20, (index) => Open.put(`f-${round}-${index}`, { title: 't' }, authorized()))(batch)
 			);
 			await run('creating PUT, no authorization', WRITES, 1, (index) =>
 				Open.put(`u-${round}-${index}`, { title: 't' })
@@ -90,7 +105,6 @@ describe('authorized write cost', function () {
 				Batch.put(rows(round, batch, 'v'))
 			);
 		}
-		// the first round warms up; report the median of the rest
 		const median = (runs) => {
 			const kept = runs.slice(1).sort((a, b) => a - b);
 			const middle = kept.length >> 1;

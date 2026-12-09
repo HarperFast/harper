@@ -743,7 +743,7 @@ describe('Bare collection POST authorization', () => {
 });
 
 describe('A PUT or PATCH that creates its record needs insert', () => {
-	let WriteTable, CachedTable, insert_user, update_only_user, title_update_only_user, keyless_insert_user;
+	let WriteTable, CachedTable, insert_user, update_only_user, title_update_only_user, keyless_insert_user, both_grants;
 	const atSource = new Map();
 	before(async function () {
 		setupTestDBPath();
@@ -765,6 +765,7 @@ describe('A PUT or PATCH that creates its record needs insert', () => {
 		};
 		insert_user = perms(true, false);
 		update_only_user = perms(false, true);
+		both_grants = perms(true, true);
 		title_update_only_user = perms(true, true);
 		keyless_insert_user = perms(true, false);
 		keyless_insert_user.role.permission.test.tables.CreatingWriteTable = {
@@ -919,6 +920,56 @@ describe('A PUT or PATCH that creates its record needs insert', () => {
 		assert.equal(atSource.has('batch-source-denied'), false);
 	});
 
+	it('an array put whose transaction a row policy aborts runs no later policy or put', async function () {
+		await WriteTable.put('batch-abort-1', { title: 'stored' });
+		await WriteTable.put('batch-abort-2', { title: 'stored' });
+		const policies = [];
+		const puts = [];
+		class AbortingPolicy extends WriteTable {
+			allowUpdate(user, record, context) {
+				policies.push(record.id);
+				context.transaction.abort();
+				return true;
+			}
+			put(record, target) {
+				puts.push(record.id);
+				return super.put(record, target);
+			}
+		}
+		await assert.rejects(
+			AbortingPolicy.put(
+				[
+					{ id: 'batch-abort-1', title: 'replaced' },
+					{ id: 'batch-abort-2', title: 'replaced' },
+				],
+				{ user: both_grants, authorize: true }
+			),
+			/transaction ended/
+		);
+		assert.deepEqual(policies, ['batch-abort-1']);
+		assert.deepEqual(puts, []);
+		assert.equal((await WriteTable.get('batch-abort-1')).title, 'stored');
+	});
+	it('an array put whose loader ends the transaction runs no policy for that row', async function () {
+		await WriteTable.put('batch-loader', { title: 'stored' });
+		const policies = [];
+		class EndingLoader extends WriteTable {
+			static getResource(target, request, options) {
+				request.transaction.timedOut = true;
+				return super.getResource(target, request, options);
+			}
+			allowUpdate(user, record) {
+				policies.push(record.id);
+				return true;
+			}
+		}
+		await assert.rejects(
+			EndingLoader.put([{ id: 'batch-loader', title: 'replaced' }], { user: both_grants, authorize: true }),
+			/maximum open-transaction time/
+		);
+		assert.deepEqual(policies, []);
+		assert.equal((await WriteTable.get('batch-loader')).title, 'stored');
+	});
 	it('an array put whose transaction times out during an element policy runs no put', async function () {
 		await WriteTable.put('batch-held', { title: 'stored' });
 		let release;
@@ -1093,6 +1144,37 @@ describe('A PUT or PATCH that creates its record needs insert', () => {
 				conflict
 			);
 			assert.equal((await WriteTable.get('race-published')).title, 'concurrent');
+		});
+		it('an insert-only put that follows a source write in its transaction lands', async function () {
+			class SourceFirst extends WriteTable {
+				async put(record, target) {
+					await CachedTable.put('race-upstream', { title: 'upstream' }, this.getContext());
+					return super.put(record, target);
+				}
+			}
+			await race(
+				SourceFirst,
+				'put',
+				(Held) => Held.put('race-after-source', { title: 'insert-only' }, { user: insert_user, authorize: true }),
+				() => WriteTable.put('race-after-source', { title: 'concurrent' })
+			);
+			assert.equal(atSource.get('race-upstream')?.title, 'upstream');
+		});
+		it('a denied put leaves no binding on the transaction that catches it', async function () {
+			const context = {};
+			await transaction(context, async () => {
+				await assert.rejects(
+					async () =>
+						WriteTable.put(
+							'race-denied',
+							{ title: 'update-only' },
+							{ ...context, user: update_only_user, authorize: true }
+						),
+					(error) => error.statusCode === 403
+				);
+				await transaction({}, (other) => WriteTable.put('race-denied', { title: 'concurrent' }, other));
+				await WriteTable.put('race-denied', { title: 'trusted' }, context);
+			});
 		});
 		it('a role with insert and update is refused when the class refuses the update its create became', async function () {
 			class CreateOnly extends WriteTable {
