@@ -1364,6 +1364,7 @@ interface BlobWatch {
 	fileId: string;
 	table: Int32Array;
 	slot: number;
+	segment: number;
 	cells: BigInt64Array;
 	index: number;
 	armed: bigint;
@@ -1374,18 +1375,22 @@ interface BlobWatch {
 	users: number;
 }
 interface WatchRegistry {
-	segmentCount: Int32Array;
+	// [0] how many segments exist; [1 + n] how many cells of segment n are in use
+	counts: Int32Array;
 	segments: BigInt64Array[];
 	watches: Map<string, BlobWatch>;
 }
 const watchRegistries = new WeakMap<object, WatchRegistry>();
-let watchRegistryFullLogged = false;
+const WATCH_REGISTRY_FULL_LOG_INTERVAL = 60_000;
+let watchRegistryFullLoggedAt = 0;
 
 function watchRegistry(store: any): WatchRegistry {
 	let registry = watchRegistries.get(store);
 	if (!registry) {
 		registry = {
-			segmentCount: new Int32Array(store.getUserSharedBuffer('blob-watch-segments', new Int32Array(1).buffer)),
+			counts: new Int32Array(
+				store.getUserSharedBuffer('blob-watch-segments', new Int32Array(1 + MAX_WATCH_SEGMENTS).buffer)
+			),
 			segments: [],
 			watches: new Map(),
 		};
@@ -1405,11 +1410,12 @@ function watchSegment(store: any, registry: WatchRegistry, segment: number): Big
 
 /**
  * The number a file is watched under. Only the spelling its path was derived from counts, so two
- * spellings of one number (`1`, `01`), which are two paths, never share a watch.
+ * spellings of one number (`1`, `01`), which are two paths, never share a watch. A negative number
+ * would encode as the free or the referenced value of a cell.
  */
 function watchedFileNumber(fileId: string): number | undefined {
 	const id = parseInt(fileId, 16);
-	return Number.isSafeInteger(id) && id.toString(16) === fileId ? id : undefined;
+	return Number.isSafeInteger(id) && id >= 0 && id.toString(16) === fileId ? id : undefined;
 }
 
 function watchBucket(id: number, segment: number): number {
@@ -1419,9 +1425,9 @@ function watchBucket(id: number, segment: number): number {
 
 /**
  * Start, or share, this thread's watch on a file. The order of publication is what lets an encoder
- * that starts after this returns always find the cell: the slot's count, then the segment count,
- * then the cell. Returns undefined when the file cannot be watched; nothing may then unlink it on
- * the strength of "not referenced".
+ * that starts after this returns always find the cell: the slot's count, the segment and its count,
+ * then the cell. Withdrawal runs in reverse. Returns undefined when the file cannot be watched;
+ * nothing may then unlink it on the strength of "not referenced".
  */
 function watchBlobFile(fileInfo: BlobFileInfo | undefined): BlobWatch | undefined {
 	const store = fileInfo?.store;
@@ -1443,7 +1449,8 @@ function watchBlobFile(fileInfo: BlobFileInfo | undefined): BlobWatch | undefine
 		counted = true;
 		for (let segment = 0; segment < MAX_WATCH_SEGMENTS; segment++) {
 			const cells = watchSegment(store, registry, segment);
-			Atomics.compareExchange(registry.segmentCount, 0, segment, segment + 1);
+			Atomics.compareExchange(registry.counts, 0, segment, segment + 1);
+			Atomics.add(registry.counts, 1 + segment, 1);
 			const bucket = watchBucket(id, segment);
 			for (let index = bucket; index < bucket + WATCH_BUCKET_CELLS; index++) {
 				if (Atomics.compareExchange(cells, index, 0n, armed) !== 0n) continue;
@@ -1452,6 +1459,7 @@ function watchBlobFile(fileInfo: BlobFileInfo | undefined): BlobWatch | undefine
 					fileId,
 					table: state.table,
 					slot: state.slot,
+					segment,
 					cells,
 					index,
 					armed,
@@ -1461,9 +1469,11 @@ function watchBlobFile(fileInfo: BlobFileInfo | undefined): BlobWatch | undefine
 				registry.watches.set(fileId, watch);
 				return watch;
 			}
+			Atomics.sub(registry.counts, 1 + segment, 1);
 		}
-		if (!watchRegistryFullLogged) {
-			watchRegistryFullLogged = true;
+		const now = Date.now();
+		if (now - watchRegistryFullLoggedAt >= WATCH_REGISTRY_FULL_LOG_INTERVAL) {
+			watchRegistryFullLoggedAt = now;
 			logger.warn?.(
 				'The blob reclamation watch registry is full; superseded blob files are being left for cleanup_orphan_blobs'
 			);
@@ -1474,28 +1484,35 @@ function watchBlobFile(fileInfo: BlobFileInfo | undefined): BlobWatch | undefine
 	if (counted) Atomics.sub(state.table, state.slot + WATCHES, 1);
 }
 
-/** End one user's share of a watch; the last one withdraws the cell, then the slot's count. */
 function unwatchBlobFile(watch: BlobWatch | undefined): void {
 	if (!watch || watch.users === 0 || --watch.users > 0) return;
 	if (watch.registry.watches.get(watch.fileId) === watch) watch.registry.watches.delete(watch.fileId);
 	Atomics.store(watch.cells, watch.index, 0n);
+	Atomics.sub(watch.registry.counts, 1 + watch.segment, 1);
 	Atomics.sub(watch.table, watch.slot + WATCHES, 1);
 }
 
-/** How many times the watched file has been seen referenced; re-arms the cell when it takes a mark. */
 function blobReferencesSeen(watch: BlobWatch): number {
 	if (Atomics.compareExchange(watch.cells, watch.index, -watch.armed, watch.armed) === -watch.armed) watch.references++;
 	return watch.references;
 }
 
-/** Mark every watch on this file, on any worker. A watch on another file is never written. */
+/**
+ * The count a user that has just joined the watch compares against. A cell this user's own call
+ * published has no earlier mark to discard, and harvesting it would hide an encode that found it.
+ */
+function newUserBaseline(watch: BlobWatch): number {
+	return watch.users === 1 ? watch.references : blobReferencesSeen(watch);
+}
+
 function noteBlobReference(state: { table: Int32Array; slot: number }, store: any, fileId: string): void {
 	if (Atomics.load(state.table, state.slot + WATCHES) === 0) return;
 	const id = watchedFileNumber(fileId);
 	if (id === undefined) return;
 	const armed = BigInt(id) + 1n;
 	const registry = watchRegistry(store);
-	for (let segment = Atomics.load(registry.segmentCount, 0); segment-- > 0;) {
+	for (let segment = Atomics.load(registry.counts, 0); segment-- > 0;) {
+		if (Atomics.load(registry.counts, 1 + segment) === 0) continue;
 		const cells = watchSegment(store, registry, segment);
 		const bucket = watchBucket(id, segment);
 		for (let index = bucket; index < bucket + WATCH_BUCKET_CELLS; index++) {
@@ -1514,21 +1531,19 @@ export function getBlobHoldStateForTesting(store: any, fileId: string) {
 				if (pending.fileInfo?.store === store && pending.fileInfo.fileId === fileId) return true;
 			return false;
 		},
-		/** Watches registered for files in this hold-table slot, across every worker. */
 		get watches() {
 			return Atomics.load(state.table, state.slot + WATCHES);
 		},
-		/** What another worker's encode of a record referencing this file does to shared state. */
+		// the shared-state half of another worker's encode of a record that references this file
 		reference() {
 			noteBlobReference(state, store, fileId);
 		},
-		/** Watch the file the way a queued reclamation does. */
 		watch() {
 			let watch = watchBlobFile({ store, fileId });
-			const references = watch && blobReferencesSeen(watch);
+			const references = watch && newUserBaseline(watch);
 			return {
 				registered: !!watch,
-				segment: watch ? watch.registry.segments.indexOf(watch.cells) : -1,
+				segment: watch ? watch.segment : -1,
 				referenced: () => !!watch && blobReferencesSeen(watch) !== references,
 				release: () => {
 					unwatchBlobFile(watch);
@@ -1575,7 +1590,8 @@ export function holdBlobFile(blob: Blob): (() => void) | null {
 
 /**
  * Whether a record version referencing the file has been encoded since it was last superseded.
- * Without a watch nothing can show that none was, so the file counts as referenced.
+ * Without a watch nothing can show that none was, so the file counts as referenced; a store whose
+ * shared state cannot be read at all throws, and its entry ages out as it always has.
  */
 function referencedSinceSuperseded(pending: PendingReclamation): boolean {
 	if (pending.watch) return blobReferencesSeen(pending.watch) !== pending.references;
@@ -1667,11 +1683,21 @@ function cancelBlobReclamation(storageInfo: StorageInfo): void {
 	if (pendingReclamation.size === 0) resetDrainedQueue();
 }
 
-/** Take an entry out of the queue without unlinking: the file stays, and its watch ends. */
-function dropReclamation(filePath: string, pending: PendingReclamation): void {
+function dropReclamation(filePath: string, pending: PendingReclamation, error?: Error): void {
 	pendingReclamation.delete(filePath);
 	endReclamationWatch(pending);
-	settleReclamationWaiters(pending);
+	settleReclamationWaiters(pending, error);
+}
+
+function keepReferencedFile(filePath: string, pending: PendingReclamation): void {
+	const unwatched = !pending.watch;
+	dropReclamation(
+		filePath,
+		pending,
+		unwatched
+			? new Error(`Blob ${pending.fileInfo.fileId} could not be watched for reclamation; its file was kept`)
+			: undefined
+	);
 }
 
 function endReclamationWatch(pending: PendingReclamation): void {
@@ -1707,7 +1733,11 @@ export function deleteBlobAndWait(blob: Blob): Promise<void> {
 	});
 }
 
-function queueBlobReclamation(blob: Blob, waiter?: { resolve: () => void; reject: (error: Error) => void }): void {
+function queueBlobReclamation(
+	blob: Blob,
+	waiter?: { resolve: () => void; reject: (error: Error) => void },
+	capturedReferences?: number
+): void {
 	// do we even need to check for completion here?
 	const filePath = getFilePathForBlob(blob as any);
 	if (!filePath) {
@@ -1738,9 +1768,13 @@ function queueBlobReclamation(blob: Blob, waiter?: { resolve: () => void; reject
 		return;
 	}
 	// Each supersession watches from now: a reference seen before it belongs to a version that this
-	// supersession has just replaced.
-	pending.watch ??= watchBlobFile(pending.fileInfo);
-	pending.references = pending.watch && blobReferencesSeen(pending.watch);
+	// supersession has just replaced. A capture has already compared its own count, and reading the
+	// cell again here would absorb a mark that landed since.
+	if (pending.watch) pending.references = capturedReferences ?? blobReferencesSeen(pending.watch);
+	else {
+		pending.watch = watchBlobFile(pending.fileInfo);
+		pending.references = pending.watch && (capturedReferences ?? newUserBaseline(pending.watch));
+	}
 	scheduleReclamation(enqueue(filePath, pending, Math.max(pending.deadline, now + getReclamationDelay())));
 }
 
@@ -1805,7 +1839,7 @@ function runReclamation(): void {
 			if (referencedSinceSuperseded(pending)) {
 				// A record version referencing this file again was written, possibly on another worker.
 				// The file is live; drop the reclamation rather than unlinking under it.
-				dropReclamation(filePath, pending);
+				keepReferencedFile(filePath, pending);
 				continue;
 			}
 			// A snapshot that can still see the superseded version pins the file as surely as a hold.
@@ -1822,7 +1856,7 @@ function runReclamation(): void {
 			// did not see the claim has left its mark here.
 			if (referencedSinceSuperseded(pending)) {
 				if (!held && !expired) releaseReclaimClaim(storageInfo);
-				dropReclamation(filePath, pending);
+				keepReferencedFile(filePath, pending);
 				continue;
 			}
 		} catch (error) {
@@ -1873,7 +1907,8 @@ function runReclamation(): void {
 		const unlinkDone = beginBlobUnlink(blobSaveDatabaseName(storageInfo?.store));
 		unlink(filePath, (error) => {
 			unlinkDone();
-			pendingReclamation.delete(filePath);
+			// An unclaimed age-cap unlink can be overtaken by a new entry for the same path.
+			if (pendingReclamation.get(filePath) === pending) pendingReclamation.delete(filePath);
 			endReclamationWatch(pending);
 			if (pendingReclamation.size === 0) queueTailDeadline = 0;
 			// Hand the slot back: it is shared by hash, so leaving it claimed would make every later
@@ -3346,8 +3381,7 @@ interface CapturedBlob {
 	watch: BlobWatch | undefined;
 	references: number;
 }
-// A release that is never called, or that leaves a retained file for a later call that never comes,
-// still has to give its watches back.
+// A release that is never called, or that retains a file for a later call that never comes
 const abandonedCaptures = new FinalizationRegistry<CapturedBlob[]>((candidates) => {
 	for (const candidate of candidates) endCapture(candidate);
 });
@@ -3370,7 +3404,7 @@ export function captureBlobReclamation(object: any): (retainedFileIds?: Set<stri
 		// A file that cannot be watched cannot certify a later deletion.
 		const watch = watchBlobFile(info);
 		if (watch) {
-			candidates.push({ blob, fileId: info.fileId, store: info.store, watch, references: blobReferencesSeen(watch) });
+			candidates.push({ blob, fileId: info.fileId, store: info.store, watch, references: newUserBaseline(watch) });
 		}
 	});
 	const release = (retainedFileIds?: Set<string>) => {
@@ -3384,7 +3418,7 @@ export function captureBlobReclamation(object: any): (retainedFileIds?: Set<stri
 					watching = true;
 					continue;
 				}
-				if (blobReferencesSeen(watch) === references) queueBlobReclamation(blob);
+				if (blobReferencesSeen(watch) === references) queueBlobReclamation(blob, undefined, references);
 			}
 			endCapture(candidate);
 		}

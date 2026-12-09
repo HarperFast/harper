@@ -38,7 +38,7 @@ async function handle({ command, table, key, fileId, fileIds, deletionDelay }) {
 			return {};
 		case 'put':
 			return putBlob(key);
-		// every reclamation this thread queued before the barrier has been decided once the barrier is gone
+		// the queue drains in order, so the barrier outlasts every reclamation queued before it
 		case 'drain': {
 			await putBlob(key);
 			const stored = await Records.get(key);
