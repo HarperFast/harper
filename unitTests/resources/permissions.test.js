@@ -951,6 +951,92 @@ describe('A PUT or PATCH that creates its record needs insert', () => {
 		assert.equal((await WriteTable.get('batch-held')).title, 'stored');
 	});
 
+	describe('a record created or deleted between authorization and the write', () => {
+		const both_user = {
+			role: {
+				permission: {
+					test: { tables: { CreatingWriteTable: { read: true, insert: true, update: true, delete: false } } },
+				},
+			},
+		};
+		// hold the request at `hook` until the competing write has committed, then let it write
+		async function race(Held, hook, write, compete) {
+			let release;
+			const held = new Promise((resolve) => (release = resolve));
+			let reached = false;
+			class Holding extends Held {}
+			const original = Held.prototype[hook];
+			Holding.prototype[hook] = async function (...args) {
+				reached = true;
+				await held;
+				return original.apply(this, args);
+			};
+			const pending = write(Holding);
+			let settled = false;
+			pending.then(
+				() => (settled = true),
+				() => (settled = true)
+			);
+			try {
+				await waitFor(() => reached || settled, { message: 'the request never reached its hold' });
+				assert.ok(reached, 'the request settled before reaching its hold');
+				await compete();
+			} finally {
+				release();
+			}
+			return pending;
+		}
+		const conflict = (error) => error.statusCode === 409;
+
+		it('an insert-only put does not replace a record created after it was authorized', async function () {
+			await assert.rejects(
+				race(
+					WriteTable,
+					'allowCreate',
+					(Held) => Held.put('race-created', { title: 'insert-only' }, { user: insert_user, authorize: true }),
+					() => WriteTable.put('race-created', { title: 'concurrent', keep: 'yes' })
+				),
+				conflict
+			);
+			const stored = await WriteTable.get('race-created');
+			assert.equal(stored.title, 'concurrent');
+			assert.equal(stored.keep, 'yes');
+		});
+		it('an update-only patch does not recreate a record deleted after it was authorized', async function () {
+			await WriteTable.put('race-deleted', { title: 'stored' });
+			await assert.rejects(
+				race(
+					WriteTable,
+					'allowUpdate',
+					(Held) => Held.patch('race-deleted', { title: 'patched' }, { user: update_only_user, authorize: true }),
+					() => WriteTable.delete('race-deleted')
+				),
+				conflict
+			);
+			assert.equal(await WriteTable.get('race-deleted'), undefined);
+		});
+		it('an insert-only array put does not replace a record created after it was admitted', async function () {
+			await assert.rejects(
+				race(
+					WriteTable,
+					'put',
+					(Held) => Held.put([{ id: 'race-batch', title: 'insert-only' }], { user: insert_user, authorize: true }),
+					() => WriteTable.put('race-batch', { title: 'concurrent' })
+				),
+				conflict
+			);
+			assert.equal((await WriteTable.get('race-batch')).title, 'concurrent');
+		});
+		it('a role with insert and update is not refused when a record is created after it was authorized', async function () {
+			await race(
+				WriteTable,
+				'allowCreate',
+				(Held) => Held.put('race-upsert', { title: 'both' }, { user: both_user, authorize: true }),
+				() => WriteTable.put('race-upsert', { title: 'concurrent' })
+			);
+		});
+	});
+
 	for (const method of ['put', 'patch']) {
 		it(`${method} creating a record checks the role's insert attribute permissions`, async function () {
 			const id = `restricted-${method}`;

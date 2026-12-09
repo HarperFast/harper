@@ -38,7 +38,8 @@ describe('authorized write cost', function () {
 				},
 			},
 		};
-		const context = { user, authorize: true };
+		// the wrapper consumes `authorize`, so every write needs its own context
+		const authorized = () => ({ user, authorize: true });
 		const results = {};
 		async function run(name, count, perOp, write) {
 			const start = process.hrtime.bigint();
@@ -48,24 +49,32 @@ describe('authorized write cost', function () {
 		const rows = (round, batch, title) =>
 			Array.from({ length: BATCH_SIZE }, (_, row) => ({ id: `b-${round}-${batch}-${row}`, title }));
 		for (let round = 0; round < ROUNDS; round++) {
-			await run('creating PUT', WRITES, 1, (index) => Open.put(`c-${round}-${index}`, { title: 't' }, context));
-			await run('creating PATCH', WRITES, 1, (index) => Open.patch(`p-${round}-${index}`, { title: 't' }, context));
-			await run('creating PUT, attribute permissions', WRITES, 1, (index) =>
-				Restricted.put(`c-${round}-${index}`, { title: 't' }, context)
+			await run('creating PUT', WRITES, 1, (index) => Open.put(`c-${round}-${index}`, { title: 't' }, authorized()));
+			await run('creating PATCH', WRITES, 1, (index) =>
+				Open.patch(`p-${round}-${index}`, { title: 't' }, authorized())
 			);
-			await run('existing-record PUT', WRITES, 1, (index) => Open.put(`c-${round}-${index}`, { title: 'u' }, context));
+			await run('creating PUT, attribute permissions', WRITES, 1, (index) =>
+				Restricted.put(`c-${round}-${index}`, { title: 't' }, authorized())
+			);
+			await run('existing-record PUT', WRITES, 1, (index) =>
+				Open.put(`c-${round}-${index}`, { title: 'u' }, authorized())
+			);
 			await run('publish to a record', WRITES, 1, (index) =>
-				Open.publish(`c-${round}-${index}`, { note: 'n' }, context)
+				Open.publish(`c-${round}-${index}`, { note: 'n' }, authorized())
 			);
 			await run('array PUT of new rows, per row', BATCHES, BATCH_SIZE, (batch) =>
-				Batch.put(rows(round, batch, 't'), context)
+				Batch.put(rows(round, batch, 't'), authorized())
 			);
 			await run('array PUT replacing rows, per row', BATCHES, BATCH_SIZE, (batch) =>
-				Batch.put(rows(round, batch, 'u'), context)
+				Batch.put(rows(round, batch, 'u'), authorized())
 			);
 		}
 		// the first round warms up; report the median of the rest
-		const median = (runs) => runs.slice(1).sort((a, b) => a - b)[Math.floor((runs.length - 1) / 2)];
+		const median = (runs) => {
+			const kept = runs.slice(1).sort((a, b) => a - b);
+			const middle = kept.length >> 1;
+			return kept.length % 2 ? kept[middle] : (kept[middle - 1] + kept[middle]) / 2;
+		};
 		for (const [name, runs] of Object.entries(results)) console.log(`${name}: ${median(runs).toFixed(2)} µs`);
 	});
 });

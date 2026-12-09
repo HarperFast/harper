@@ -50,6 +50,8 @@ export const SEARCH_OPENING = Symbol.for('harper.searchOpening');
 export const WRITE_CONDITION = Symbol('writeCondition');
 // held until allowCreate settles, so an override that awaits before calling super still checks insert
 export const recordCreations = new WeakSet<object>();
+// a table's PUT or PATCH write rechecks the presence its authorization saw, when the role lacks the other grant
+export const BIND_ADMISSION = Symbol('bindAdmission');
 
 // a result that can not take a property keeps its opening here; created on first use, so other reads skip it
 let sealedOpenings: WeakMap<object, any> | undefined;
@@ -1107,11 +1109,7 @@ function transactional(
 								options.type === 'read'
 									? resource.allowRead(context.user, query, context)
 									: options.type === 'update'
-										? resource.doesExist?.() === false
-											? createsRecord(resource, options.method)
-												? allowRecordCreation(resource, context, data)
-												: resource.allowCreate(context.user, data, context)
-											: resource.allowUpdate(context.user, data, context)
+										? allowWrite(resource, context, data, options.method)
 										: options.type === 'create'
 											? resource.allowCreate(context.user, data, context)
 											: resource.allowDelete(context.user, query, context);
@@ -1151,6 +1149,14 @@ function createsRecord(resource: any, method: string): boolean {
 	return (method === 'put' || method === 'patch') && !resource.constructor?.source;
 }
 
+function allowWrite(resource: any, context: Context, data: any, method: string): boolean | Promise<boolean> {
+	const exists = resource.doesExist?.() !== false;
+	const binds = createsRecord(resource, method);
+	if (binds) resource[BIND_ADMISSION]?.(context.user, exists);
+	if (exists) return resource.allowUpdate(context.user, data, context);
+	return binds ? allowRecordCreation(resource, context, data) : resource.allowCreate(context.user, data, context);
+}
+
 // An authorized array PUT to a table admits every element before writing any, since a table with a source
 // writes upstream when an element saves.
 function putAdmittedElements(
@@ -1184,11 +1190,8 @@ function putAdmittedElements(
 	} catch (error) {
 		return settleAfterThrow(admitted, error);
 	}
-	if (!pending) return putElements(admitted, data, targets);
-	return settleElements(admitted).then((resources) => {
-		transaction?.assertWritable?.();
-		return putElements(resources, data, targets);
-	});
+	if (!pending) return putElements(admitted, data, targets, transaction);
+	return settleElements(admitted).then((resources) => putElements(resources, data, targets, transaction));
 }
 
 function admitLoaded(resource: any, element: any, context: Context): any {
@@ -1196,10 +1199,12 @@ function admitLoaded(resource: any, element: any, context: Context): any {
 	return verdict ? verdict.then(() => resource) : resource;
 }
 
-function putElements(resources: any[], data: any[], targets: any[]): Promise<any[]> {
+// application code (a policy or a put override) may have ended the request, so check before each put
+function putElements(resources: any[], data: any[], targets: any[], transaction: any): Promise<any[]> {
 	const results = [];
 	try {
 		for (let index = 0; index < resources.length; index++) {
+			transaction?.assertWritable?.();
 			const resource = resources[index];
 			results.push(resource.put ? resource.put(data[index], targets[index]) : missingMethod(resource, 'put'));
 		}
@@ -1211,7 +1216,10 @@ function putElements(resources: any[], data: any[], targets: any[]): Promise<any
 
 // the collection check covered insert; a replaced row, or a sourced miss (see createsRecord), also needs update
 function admitElement(resource: any, element: any, context: Context): void | Promise<void> {
-	if (resource.doesExist() === false && !resource.constructor.source) return;
+	const exists = resource.doesExist() !== false;
+	const sourced = resource.constructor.source;
+	if (!sourced) resource[BIND_ADMISSION]?.(context.user, exists);
+	if (!exists && !sourced) return;
 	let allowed: boolean | Promise<boolean>;
 	try {
 		allowed = resource.allowUpdate(context.user, element, context);

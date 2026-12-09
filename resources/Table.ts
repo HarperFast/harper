@@ -59,6 +59,7 @@ import {
 	SEARCH_OPENING,
 	WRITE_CONDITION,
 	recordCreations,
+	BIND_ADMISSION,
 	transformForSelect,
 	nestedSelectTransform,
 	defaultAllowReads,
@@ -1493,6 +1494,7 @@ interface TableResourceInstance<Record extends object = any> {
 	getUpdatedTime(): number;
 	[ASSERT_TRACKED_WRITABLE](generation?: WriteGeneration): void;
 	[GET_TRACKED_WRITE_GENERATION](): WriteGeneration;
+	[BIND_ADMISSION](user: User, exists: boolean): void;
 	post(target: RequestTargetOrId, newRecord: Partial<Record & RecordObject>): Promise<Record & Partial<RecordObject>>;
 	get isCollection(): boolean;
 	connect(
@@ -3149,6 +3151,8 @@ export function makeTable(options): TableResourceClass {
 		#writeGeneration?: WriteGeneration;
 		// set by allowUpdate for an attribute-restricted role; restricts every later full put through this instance
 		#updatableAttributes?: { [attribute: string]: boolean };
+		// whether the record existed when a role lacking the other grant was authorized to write it
+		#admittedPresence?: boolean;
 		declare getProperty: (name: string) => any;
 		#evaluateWriteCondition(id: Id, condition: any, transaction: any): void {
 			if (!condition) return;
@@ -5461,6 +5465,14 @@ export function makeTable(options): TableResourceClass {
 		 * Determine if the user is allowed to update data from the current resource
 		 * @deprecated Override the resource operation for application-specific authorization.
 		 */
+		[BIND_ADMISSION](user: User, exists: boolean): void {
+			if (this.isCollection) return;
+			const permission = getTablePermissions(user);
+			// a role with both grants may make either change, so a concurrent create or delete cannot widen it
+			if (permission?.insert && permission.update && !(permission.attribute_permissions?.length > 0)) return;
+			this.#admittedPresence = exists;
+		}
+
 		allowUpdate(user: User, updatedData: Record, context: Context): boolean;
 		allowUpdate(user: User, updatedData: Record | Promise<Record>, context: Context): boolean | Promise<boolean>;
 		allowUpdate(user: User, updatedData: Record | Promise<Record>, _context: Context): boolean | Promise<boolean> {
@@ -7295,6 +7307,9 @@ export function makeTable(options): TableResourceClass {
 				}
 			};
 
+			// only the write an authorization admitted is held to it; later writes from this instance build on it
+			const admittedPresence = this.#admittedPresence;
+			this.#admittedPresence = undefined;
 			const receiverId = this.getId();
 			const closesReceiver =
 				!this.isCollection &&
@@ -7444,6 +7459,11 @@ export function makeTable(options): TableResourceClass {
 					const priorStaged = priorStagedOp?.stagedEntry;
 					let existingRecord =
 						priorStagedOp?.completeResidencyRecord ?? (priorStaged ? priorStaged.value : existingEntry?.value);
+					if (admittedPresence !== undefined && (existingRecord != null) !== admittedPresence)
+						throw new ClientError(
+							'The record was created or deleted after this request was authorized; retry the request',
+							409
+						);
 					// A batch re-logged after a refusal can commit under a new version (a fresh key) and onto a
 					// base the retry reloaded, neither of which validate stamped against.
 					if (
