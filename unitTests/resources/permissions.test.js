@@ -880,6 +880,34 @@ describe('A PUT or PATCH that creates its record needs insert', () => {
 		assert.equal(atSource.get('batch-at-source').title, 'origin');
 	});
 
+	it('an array put refused for one element writes no element to the source', async function () {
+		class RowPolicy extends CachedTable {
+			allowUpdate(user, record) {
+				return record.title !== 'denied';
+			}
+		}
+		const both_user = {
+			role: {
+				permission: {
+					test: { tables: { CreatingCachedTable: { read: true, insert: true, update: true, delete: false } } },
+				},
+			},
+		};
+		await assert.rejects(
+			async () =>
+				RowPolicy.put(
+					[
+						{ id: 'batch-source-allowed', title: 'allowed' },
+						{ id: 'batch-source-denied', title: 'denied' },
+					],
+					{ user: both_user, authorize: true }
+				),
+			/Unauthorized/
+		);
+		assert.equal(atSource.has('batch-source-allowed'), false);
+		assert.equal(atSource.has('batch-source-denied'), false);
+	});
+
 	for (const method of ['put', 'patch']) {
 		it(`${method} creating a record checks the role's insert attribute permissions`, async function () {
 			const id = `restricted-${method}`;

@@ -50,8 +50,6 @@ export const SEARCH_OPENING = Symbol.for('harper.searchOpening');
 export const WRITE_CONDITION = Symbol('writeCondition');
 // resources whose allowCreate is authorizing the creation of their record, until that check settles
 export const recordCreations = new WeakSet<object>();
-// targets of authorized requests with an array body, whose collection PUT then authorizes each element it writes
-const authorizedBatches = new WeakSet<object>();
 
 // a result that can not take a property keeps its opening here; created on first use, so other reads skip it
 let sealedOpenings: WeakMap<object, any> | undefined;
@@ -222,7 +220,7 @@ export class Resource<Record extends object = any> implements ResourceInterface<
 	 * A static override receives the {@link ResourceBody} and owns its resolution and authorization.
 	 */
 	static put = transactional(
-		function (resource: any, query: RequestTarget, request: Context, data: any) {
+		function (resource: any, query: RequestTarget, request: Context, data: any, authorized?: boolean) {
 			if (Array.isArray(data) && resource.#isCollection && resource.constructor.loadAsInstance !== false) {
 				const resourceClass = resource.constructor;
 				const primaryKey = resourceClass.primaryKey;
@@ -238,7 +236,8 @@ export class Resource<Record extends object = any> implements ResourceInterface<
 						);
 				}
 				const elementTarget = elementTargetFactory(query);
-				const admitsElements = authorizedBatches.has(query);
+				if (authorized && resourceClass.primaryStore)
+					return putAdmittedElements(resourceClass, elementTarget, primaryKey, data, request);
 				const results = [];
 				try {
 					for (let index = 0; index < data.length; index++) {
@@ -251,13 +250,14 @@ export class Resource<Record extends object = any> implements ResourceInterface<
 						// recognizes a RequestTarget there — a context is taken for the record.
 						// `missingMethod` rather than an unguarded call, so a resource without `put` answers 405
 						// here exactly as it does on the single-record path below.
-						const write = (resource: any) => {
-							if (!resource.put) return missingMethod(resource, 'put');
-							if (!admitsElements) return resource.put(element, target);
-							return when(admitElement(resource, element, request), () => resource.put(element, target));
-						};
-						if (typeof elementResource.then === 'function') results.push(elementResource.then(write));
-						else results.push(write(elementResource));
+						if (typeof elementResource.then === 'function')
+							results.push(
+								elementResource.then((resource) =>
+									resource.put ? resource.put(element, target) : missingMethod(resource, 'put')
+								)
+							);
+						else if (elementResource.put) results.push(elementResource.put(element, target));
+						else missingMethod(elementResource, 'put');
 					}
 				} catch (error) {
 					// Settle the already-dispatched elements or a rejection among them goes unhandled. Then
@@ -734,8 +734,8 @@ export function snakeCase(camelCase: string) {
  * must not be visible to a sibling whose dispatch resolves later — but it also needs the request's
  * query and route metadata, which a `put()` override can read. The request's contribution is
  * therefore resolved once here rather than deep-cloned per element, and nested metadata is shared
- * rather than copied. `checkPermission` never carries: the collection receiver's single verdict is
- * authoritative and per-element dispatch must not re-arm it.
+ * rather than copied. `checkPermission` never carries: per-element dispatch must not re-arm it, so an
+ * authorized table batch admits its elements in `putAdmittedElements` instead.
  */
 function elementTargetFactory(query: any): (id: any) => RequestTarget {
 	const base = cloneRequestTarget(query);
@@ -783,7 +783,7 @@ function settleElements(results: any[]): Promise<any[]> {
  * @returns
  */
 function transactional(
-	action: (resource: any, query: RequestTarget, context: Context, data: any) => any,
+	action: (resource: any, query: RequestTarget, context: Context, data: any, authorized?: boolean) => any,
 	options: {
 		hasContent?: boolean;
 		type: 'read' | 'update' | 'create' | 'delete';
@@ -1076,7 +1076,7 @@ function transactional(
 				// than caller-owned target identity, preserves the static (target, message) signature when
 				// an override copies the target or delegates asynchronously after its own return settles.
 				if (loadAsInstance === false && options.method === 'publish') markStaticResourceInstance(resource);
-				const result = action(resource, query, context, data);
+				const result = action(resource, query, context, data, checkPermission);
 				if (!isSubscribeAction) return result;
 				return when(result, (subscription: any) =>
 					registerLiveSubscriptionForContext(subscription, resource, admittedTarget, selectedByCaller, context)
@@ -1096,7 +1096,6 @@ function transactional(
 			return resolveBody(data, collectForms, authorizeResolvedBody);
 			function authorizeResolvedBody(data: any) {
 				if (checkPermission) {
-					if (Array.isArray(data) && query && typeof query === 'object') authorizedBatches.add(query);
 					if (loadAsInstance !== false) {
 						// do permission checks, with allow methods
 						let allowed;
@@ -1149,11 +1148,47 @@ function createsRecord(resource: any, method: string): boolean {
 	return (method === 'put' || method === 'patch') && !resource.constructor?.source;
 }
 
-// The collection check admitted an array PUT as inserts; a table element that replaces a stored row, or that the
-// table's source may hold, also needs update.
+// An authorized array PUT to a table admits every element before writing any, since a table with a source
+// writes upstream when an element saves.
+function putAdmittedElements(
+	resourceClass: any,
+	elementTarget: any,
+	primaryKey: string,
+	data: any[],
+	request: Context
+) {
+	const targets = data.map((element) => elementTarget(element[primaryKey]));
+	const admitted = data.map((element, index) => {
+		try {
+			return when(resourceClass.getResource(targets[index], request, { async: true }), (resource: any) =>
+				when(admitElement(resource, element, request), () => resource)
+			);
+		} catch (error) {
+			return Promise.reject(error);
+		}
+	});
+	return settleElements(admitted).then((resources) => {
+		(request as any).transaction?.admitRequestWrite?.();
+		const results = [];
+		try {
+			for (let index = 0; index < resources.length; index++) {
+				const resource = resources[index];
+				results.push(resource.put ? resource.put(data[index], targets[index]) : missingMethod(resource, 'put'));
+			}
+		} catch (error) {
+			return Promise.allSettled(results).then((settled) => {
+				const failed = settled.find((sibling) => sibling.status === 'rejected');
+				if (!failed) throw error;
+				throw (failed as PromiseRejectedResult).reason;
+			});
+		}
+		return settleElements(results);
+	});
+}
+
+// the batch passed the collection's insert check; a local miss on a sourced table may be an upstream record
 function admitElement(resource: any, element: any, context: Context): void | Promise<void> {
-	const table = resource.constructor;
-	if (!table?.primaryStore || (resource.doesExist() === false && !table.source)) return;
+	if (resource.doesExist() === false && !resource.constructor.source) return;
 	let allowed: boolean | Promise<boolean>;
 	try {
 		allowed = resource.allowUpdate(context.user, element, context);
