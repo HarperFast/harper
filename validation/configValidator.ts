@@ -736,14 +736,12 @@ export function configValidator(configJson, skipFsValidation = false) {
 		sql: sqlSchema.optional(),
 		ignoreScripts: boolean.optional(),
 		tls: Joi.alternatives([Joi.array().items(tlsConstraints), tlsConstraints]),
+		// open: an application deployed under this name before the section existed keeps its own entry here
 		subscriptions: Joi.object({
 			maxQueuedEvents: Joi.number().integer().min(1000).optional(),
 		})
-			// an application deployed under this name before the section existed has its entry here
-			.when(Joi.object({ package: Joi.exist() }).unknown(), {
-				then: Joi.object().unknown(true),
-				otherwise: Joi.object().unknown(false),
-			})
+			.unknown(true)
+			.allow(null, false)
 			.optional(),
 	});
 

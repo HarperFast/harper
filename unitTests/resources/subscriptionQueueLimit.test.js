@@ -389,12 +389,9 @@ describe('Table subscription queued event limit', function () {
 			assert.equal(validate({ maxQueuedEvents: 5000 }), undefined);
 			assert.match(validate({ maxQueuedEvents: 999 }), /maxQueuedEvents/);
 			assert.match(validate({ maxQueuedEvents: 1500.5 }), /maxQueuedEvents/);
-			assert.match(validate({ maxQueuedEvent: 5000 }), /maxQueuedEvent/, 'a misspelled key is refused');
-			assert.equal(
-				validate({ package: 'my-subscriptions-app', port: 9000 }),
-				undefined,
-				'an application named subscriptions still boots'
-			);
+			// an application named subscriptions, deployed before the section existed, still boots
+			for (const entry of [{ package: 'my-subscriptions-app', port: 9000 }, { urlPath: '/feed' }, false, null])
+				assert.equal(validate(entry), undefined, JSON.stringify(entry));
 		});
 
 		for (const invalid of [0, 999, -5, 1500.5, 'many', Number.NaN, 1e30])

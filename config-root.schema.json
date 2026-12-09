@@ -1081,9 +1081,8 @@
 		},
 
 		"subscriptions": {
-			"type": "object",
-			"description": "Real-time subscriptions to tables, over Server-Sent Events, WebSockets, MQTT or in-process.",
-			"additionalProperties": false,
+			"type": ["object", "boolean", "null"],
+			"description": "Real-time subscriptions to tables, over Server-Sent Events, WebSockets, MQTT or in-process. Other keys and a false or null value are an application deployed under this name before the section existed.",
 			"properties": {
 				"maxQueuedEvents": {
 					"type": "integer",
