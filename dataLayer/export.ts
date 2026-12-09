@@ -379,16 +379,25 @@ function encodeBytesInRecord(record: any, serialized: boolean) {
 		let replacement;
 		if (value instanceof Uint8Array) replacement = toTagged(value);
 		else if (Array.isArray(value) && value.some((element) => element instanceof Uint8Array))
-			replacement = Array.from(value, (element) => (element instanceof Uint8Array ? toTagged(element) : element));
+			replacement = indexedCopy(value, (element) => (element instanceof Uint8Array ? toTagged(element) : element));
 		else continue;
 		// toJSON can return the record itself or a frozen object
 		if (!copied) {
 			source = { ...source };
+			// a hook that returned the record would be called again by the serializer
+			delete source.toJSON;
 			copied = true;
 		}
 		source[key] = replacement;
 	}
 	return source;
+}
+
+// indexed, so a subclass's species or iterator cannot change what is copied
+function indexedCopy(array: any[], map: (element: any) => any) {
+	const copy = new Array(array.length);
+	for (let i = 0; i < array.length; i++) copy[i] = map(array[i]);
+	return copy;
 }
 
 function toTagged(bytes: Uint8Array) {

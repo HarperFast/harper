@@ -1014,7 +1014,7 @@ Every write to a `Bytes` attribute (`insert`, `update`, `upsert`, REST, `csv_dat
 
 A plain string written to a `Bytes` attribute is still stored as its UTF-8 bytes. It is not decoded as base64, even when it is valid base64.
 
-Only declared `Bytes` attributes decode the form on import (a `[Bytes]` attribute decodes each element). A binary value in an `Any` attribute is exported in the same form but loads back as the object. A binary value nested in an object property is exported in an older form, `{"type": "Buffer", "data": [...]}` for a `Buffer` and `{"0": 65, ...}` for another `Uint8Array`, which a `Bytes` property of that object decodes.
+Only declared `Bytes` attributes decode the form on import (a `[Bytes]` attribute decodes each element). A binary value in an `Any` attribute is exported in the same form but loads back as the object. A binary value nested in an object property is exported in an older form, `{"type": "Buffer", "data": [...]}` for a `Buffer` and `{"0": 65, ...}` (`{}` when empty) for another `Uint8Array`, which a `Bytes` property of that object decodes.
 
 A `Bytes` primary key is not decoded on import, because an object is never accepted as a record id.
 
