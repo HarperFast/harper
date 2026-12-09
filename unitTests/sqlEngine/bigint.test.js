@@ -122,6 +122,8 @@ describe('BigInt values on the v2 SQL engine', function () {
 				{ name: 'category', type: 'String', indexed: true },
 				{ name: 'amount', type: 'Float' },
 				{ name: 'code', type: 'String' },
+				{ name: 'amountIndexed', type: 'Float', indexed: true },
+				{ name: 'countIndexed', type: 'Int', indexed: true },
 			],
 		});
 		Mixed = table({
@@ -246,12 +248,22 @@ describe('BigInt values on the v2 SQL engine', function () {
 			}
 		});
 
-		it('a statement whose only condition is a bound the BigInt index does not answer has no driver', async () => {
-			for (const predicate of ["bigIndexed = '1e2'", 'bigIndexed < 9.5', "bigIndexed IN ('')"]) {
-				await assert.rejects(sql(`SELECT id FROM test.SqlBigintAccount WHERE ${predicate}`), {
-					name: 'EngineUnsupportedError',
-				});
+		it('a statement only a bound the BigInt index does not answer would drive is refused, not run on legacy', async () => {
+			const before = (await stored(Account, ['id'])).length;
+			for (const engine of ['new', 'auto']) {
+				for (const predicate of ["bigIndexed = '1e2'", 'bigIndexed < 9.5', "bigIndexed IN ('')", 'bigIndexed = true']) {
+					for (const statement of [
+						`SELECT id FROM test.SqlBigintAccount WHERE ${predicate}`,
+						`DELETE FROM test.SqlBigintAccount WHERE ${predicate} OR bigIndexed = 9`,
+					]) {
+						await assert.rejects(sql(statement, engine), { name: 'EngineRuntimeError', statusCode: 400 }, statement);
+					}
+				}
 			}
+			assert.strictEqual((await stored(Account, ['id'])).length, before);
+			await assert.rejects(sql('SELECT id FROM test.SqlBigintAccount WHERE big < 9.5'), {
+				name: 'EngineUnsupportedError',
+			});
 		});
 
 		it('compares two BigInt columns, and a BigInt column with a number column', async () => {
@@ -331,7 +343,14 @@ describe('BigInt values on the v2 SQL engine', function () {
 			await clear(Amount);
 			const amounts = [100, 9, 7, Number(TWO_53), 1e16, 50.5];
 			for (let i = 0; i < amounts.length; i++) {
-				await Amount.put({ id: i + 1, category: 'a', amount: amounts[i], code: String(amounts[i]) });
+				await Amount.put({
+					id: i + 1,
+					category: 'a',
+					amount: amounts[i],
+					code: String(amounts[i]),
+					amountIndexed: amounts[i],
+					countIndexed: i < 3 ? amounts[i] : null,
+				});
 			}
 			await clear(Mixed);
 			const mixed = [7n, 5, 6.5, TWO_53 + 1n, Number(TWO_53), -3n, 7, 10n, 9, 100];
@@ -455,6 +474,38 @@ describe('BigInt values on the v2 SQL engine', function () {
 				`SELECT b.id AS account, n.id AS amount FROM test.SqlBigintAccount b INNER JOIN test.SqlBigintAmount n ON b.big = n.code WHERE b.category = 'a' AND n.category = 'a'`
 			);
 			assert.deepStrictEqual(byText, []);
+		});
+
+		it('an index join matches the rows the hash join does', async () => {
+			const pairs = async (on, where = "b.category = 'a' AND n.category = 'a'") =>
+				(
+					await sql(
+						`SELECT b.id AS account, n.id AS amount FROM test.SqlBigintAccount b INNER JOIN test.SqlBigintAmount n ON ${on} WHERE ${where}`
+					)
+				)
+					.map((row) => [row.account, row.amount])
+					.sort((x, y) => x[0] - y[0]);
+			const byValue = [
+				[2, 2],
+				[4, 1],
+				[5, 4],
+				[7, 5],
+			];
+			assert.deepStrictEqual(await pairs('b.big = n.amount'), byValue);
+			assert.deepStrictEqual(await pairs('b.big = n.amountIndexed'), byValue);
+			assert.deepStrictEqual(await pairs('b.big = n.countIndexed'), byValue.slice(0, 2));
+			const probing = async (on) =>
+				(
+					await sql(
+						`SELECT b.id AS account, n.id AS amount FROM test.SqlBigintAmount n INNER JOIN test.SqlBigintAccount b ON ${on} WHERE n.category = 'a' AND b.category = 'a'`
+					)
+				)
+					.map((row) => [row.account, row.amount])
+					.sort((x, y) => x[0] - y[0]);
+			assert.deepStrictEqual(await probing('n.amount = b.big'), byValue);
+			assert.deepStrictEqual(await probing('n.amount = b.bigIndexed'), byValue);
+			assert.deepStrictEqual(await probing('n.code = b.big'), []);
+			assert.deepStrictEqual(await probing('n.code = b.bigIndexed'), []);
 		});
 
 		it('a hash join of two BigInt columns keeps adjacent values beyond 2^53 apart', async () => {

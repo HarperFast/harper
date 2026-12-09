@@ -18,6 +18,7 @@ import type { PhysicalOp } from './op.ts';
 import type { Row, SqlEngineContext } from '../types.ts';
 import type { ConditionNode } from '../optimizer/whereToConditions.ts';
 import { compileExpr, compilePredicate, neverEqual } from '../expressions/compile.ts';
+import { equalNumber } from '../expressions/values.ts';
 import type { SearchableTable } from './PhysicalIndexScan.ts';
 
 export interface IndexNLJoinOptions {
@@ -25,6 +26,7 @@ export interface IndexNLJoinOptions {
 	innerAlias: string;
 	/** Indexed inner attribute the probe equates against the outer key value. */
 	innerAttribute: string;
+	innerAttributeType?: string;
 	/** Outer-side join-key expression (compiled in qualified mode). */
 	outerKey: ExprNode;
 	/** Inner scan's own pushed-down conditions, ANDed with the probe equality. */
@@ -51,9 +53,9 @@ export function physicalIndexNestedLoopJoin(left: PhysicalOp, opts: IndexNLJoinO
 		async *execute(ctx: SqlEngineContext): AsyncIterable<Row> {
 			const innerSelect = opts.innerSelect && resource._authorizeSelectedRelationships(opts.innerSelect, ctx.user);
 			for await (const outerRow of left.execute(ctx)) {
-				const value = outerKeyEval(outerRow);
+				const value = probeValue(outerKeyEval(outerRow), opts.innerAttributeType);
 				let matched = false;
-				if (!neverEqual(value)) {
+				if (value !== undefined) {
 					const target = buildProbeTarget(opts, value, innerSelect);
 					for await (const innerRow of resource.search(target)) {
 						if (innerResidual && !innerResidual(innerRow)) continue;
@@ -72,6 +74,23 @@ export function physicalIndexNestedLoopJoin(left: PhysicalOp, opts: IndexNLJoinO
 			}
 		},
 	};
+}
+
+/**
+ * The value to probe with, or undefined for a key that equals no inner value. Table.search reads a probe by the
+ * inner attribute's type: it refuses a bigint against Int, Long or Float and a fraction against BigInt, and reads
+ * a string or boolean against BigInt as a number, where the hash join matches a bigint with the number equal to
+ * it and with nothing else.
+ */
+function probeValue(value: unknown, innerType: string | undefined): unknown {
+	if (neverEqual(value)) return undefined;
+	if (innerType === 'BigInt') {
+		return typeof value === 'bigint' || (typeof value === 'number' && Number.isInteger(value)) ? value : undefined;
+	}
+	if (typeof value === 'bigint' && (innerType === 'Int' || innerType === 'Long' || innerType === 'Float')) {
+		return equalNumber(value);
+	}
+	return value;
 }
 
 function buildProbeTarget(opts: IndexNLJoinOptions, value: unknown, innerSelect: unknown[]): Record<string, unknown> {

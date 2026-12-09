@@ -298,7 +298,13 @@ function bigintKey(value: bigint): string {
 }
 
 function numberText(value: bigint): string | undefined {
-	if (value <= MAX_SAFE_INTEGER && value >= -MAX_SAFE_INTEGER) return value.toString();
+	const number = equalNumber(value);
+	return number === undefined ? undefined : String(number);
+}
+
+/** The number equal to a bigint, when a double holds one. */
+export function equalNumber(value: bigint): number | undefined {
 	const double = Number(value);
-	return Number.isFinite(double) && BigInt(double) === value ? String(double) : undefined;
+	if (value <= MAX_SAFE_INTEGER && value >= -MAX_SAFE_INTEGER) return double;
+	return Number.isFinite(double) && BigInt(double) === value ? double : undefined;
 }
