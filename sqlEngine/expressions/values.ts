@@ -197,7 +197,7 @@ function keyOf(value: unknown, property: string | number, ancestors: object[] | 
 }
 
 // JSON.stringify reaches no bigint in such a value, and no toJSON but a Date's or Buffer's own, so its text is
-// the walker's. One key scans NATIVE_SCAN_LIMIT containers at most: a cycle spends them, and the walker reports it.
+// the walker's. One key scans NATIVE_SCAN_LIMIT members at most: a cycle spends them, and the walker reports it.
 function serializesNatively(root: object): boolean {
 	if (root instanceof Date || ArrayBuffer.isView(root)) return isNativeLeaf(root);
 	let pending: object[] | undefined;
@@ -206,8 +206,9 @@ function serializesNatively(root: object): boolean {
 		if (Array.isArray(container)) {
 			for (let i = 0; i < container.length; i++) {
 				const element: unknown = container[i];
+				if (--scansLeft < 0) return false;
 				if (isNativeLeaf(element)) continue;
-				if (typeof element !== 'object' || --scansLeft < 0) return false;
+				if (typeof element !== 'object') return false;
 				(pending ??= []).push(element as object);
 			}
 			continue;
@@ -216,8 +217,9 @@ function serializesNatively(root: object): boolean {
 		if (prototype !== Object.prototype && prototype !== null) return false;
 		for (const name in container) {
 			const member = (container as Record<string, unknown>)[name];
+			if (--scansLeft < 0) return false;
 			if (isNativeLeaf(member)) continue;
-			if (typeof member !== 'object' || --scansLeft < 0) return false;
+			if (typeof member !== 'object') return false;
 			(pending ??= []).push(member as object);
 		}
 	}

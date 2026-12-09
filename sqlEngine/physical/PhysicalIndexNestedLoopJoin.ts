@@ -88,7 +88,10 @@ function probeValue(value: unknown, innerType: string | undefined): unknown {
 	if (innerType === 'Date') return undefined;
 	if (innerType !== 'Int' && innerType !== 'Long' && innerType !== 'Float') return value;
 	const number = equalNumber(value);
-	return innerType === 'Float' || Number.isSafeInteger(number) ? number : undefined;
+	if (innerType === 'Float' || number === undefined) return number;
+	// Long holds ±2^53 as well; past its range, Table.search refuses the number's exponent form
+	const limit = innerType === 'Long' ? 2 ** 53 : Number.MAX_SAFE_INTEGER;
+	return Math.abs(number) <= limit ? number : undefined;
 }
 
 function buildProbeTarget(opts: IndexNLJoinOptions, value: unknown, innerSelect: unknown[]): Record<string, unknown> {
