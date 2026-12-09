@@ -1,0 +1,12 @@
+# get hides a row once its @expiresAt field passes; search returns it until the cleanup scan removes it `eviction` seconds later.
+type Session @table(database: "expiresatmeta", eviction: 3, scanInterval: 1) @export {
+	id: ID @primaryKey
+	kind: String @indexed
+	expiresAt: Float @expiresAt
+}
+
+# TTL only: search returns an expired row until the cleanup scan removes it.
+type Cached @table(database: "expiresatmeta", expiration: 1, eviction: 4, scanInterval: 1) @export {
+	id: ID @primaryKey
+	kind: String @indexed
+}
