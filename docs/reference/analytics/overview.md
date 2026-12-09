@@ -205,45 +205,46 @@ The `mqtt-refused`, `mqtt-disconnect`, and `mqtt-backpressure` rows count events
 
 `mqtt-refused` methods:
 
-- `connect`: the connection was refused, once per connection. This includes a TLS handshake that Harper rejected on the MQTT secure port, which never reaches MQTT, and a connection that sent anything other than a valid CONNECT first. A TLS handshake that fails on the HTTP port, which MQTT over WebSocket shares, is not counted. Neither is a connection that a worker turns away because it is [shutting down](../mqtt/overview.md), including a CONNECT answered with `0x88` (server unavailable).
+- `connect`: the connection was refused, once per connection. This includes a TLS handshake that Harper rejected on the MQTT secure port, which never reaches MQTT, and a connection that sent anything other than a valid CONNECT first. A TLS handshake that fails on the HTTP port, which MQTT over WebSocket shares, is not counted. A connection that a worker turns away because it is [shutting down](../mqtt/overview.md) is counted under `shutdown`.
 - `certificate`: the client certificate failed verification after the handshake ([`mtls.certificateVerification`](../security/certificate-verification.md)), failed TLS verification when `mtls.required` is off, or names no user. The connection continues, and can still be admitted by the credentials in its CONNECT; if it is then refused, that refusal is counted too, under `connect`.
 - `subscribe`: one refused filter in a SUBSCRIBE packet.
 - `publish`: one refused PUBLISH, at any QoS. A QoS 2 PUBLISH past the Receive Maximum ends the connection instead, and is counted as a `protocol-error` disconnect.
 
 Every `path` value is one of these, so the number of rows is bounded and a row never names a client, user, topic, or certificate:
 
-| Reason                    | Refused because                                                                                         |
-| ------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `bad-credentials`         | The username and password were rejected, or the WebSocket upgrade's credentials were                    |
-| `authentication-required` | The CONNECT carried no credentials and `mqtt.requireAuthentication` is on                               |
-| `not-authorized`          | `authorizeClient` or the resource's permissions denied it                                               |
-| `certificate-missing`     | A client certificate is required and none was presented                                                 |
-| `certificate-untrusted`   | The certificate does not chain to a trusted certificate authority                                       |
-| `certificate-expired`     | The certificate is expired or not yet valid                                                             |
-| `certificate-revoked`     | The certificate was revoked                                                                             |
-| `certificate-unverified`  | Revocation could not be checked and verification fails closed, or, over WebSocket, verification failed  |
-| `tls-handshake`           | The TLS handshake failed for another reason, such as no shared protocol version or cipher               |
-| `protocol-error`          | A packet before the CONNECT, or a malformed packet                                                      |
-| `protocol-version`        | The CONNECT asked for an unsupported MQTT protocol version                                              |
-| `session-failure`         | The session could not be started, such as an earlier connection for the client id not finishing in time |
-| `topic-invalid`           | No resource serves the topic                                                                            |
-| `payload-invalid`         | The PUBLISH payload could not be decoded in the connection's content type                               |
-| `server-error`            | The server failed the request, including an authentication backend failing                              |
+| Reason                    | Refused because                                                                                                                        |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `bad-credentials`         | The username and password were rejected, or the WebSocket upgrade's credentials were                                                   |
+| `authentication-required` | The CONNECT carried no credentials and `mqtt.requireAuthentication` is on                                                              |
+| `not-authorized`          | `authorizeClient` or the resource's permissions denied it                                                                              |
+| `certificate-missing`     | A client certificate is required and none was presented                                                                                |
+| `certificate-untrusted`   | The certificate does not chain to a trusted certificate authority                                                                      |
+| `certificate-expired`     | The certificate is expired or not yet valid                                                                                            |
+| `certificate-revoked`     | The certificate was revoked                                                                                                            |
+| `certificate-unverified`  | Revocation could not be checked and verification fails closed, or, over WebSocket, verification failed                                 |
+| `tls-handshake`           | The TLS handshake failed for another reason, such as no shared protocol version or cipher                                              |
+| `protocol-error`          | A packet before the CONNECT, a malformed packet, a second CONNECT, or more data than Harper holds for a connection it has not accepted |
+| `protocol-version`        | The CONNECT asked for an unsupported MQTT protocol version                                                                             |
+| `shutdown`                | The worker was shutting down or restarting: a CONNECT answered with `0x88` (server unavailable), or a new connection closed on arrival |
+| `session-failure`         | The session could not be started, such as an earlier connection for the client id not finishing in time                                |
+| `topic-invalid`           | No resource serves the topic                                                                                                           |
+| `payload-invalid`         | The PUBLISH payload could not be decoded in the connection's content type                                                              |
+| `server-error`            | The server failed the request, including an authentication backend failing                                                             |
 
 A TLS client that disconnects before completing the handshake (as a TCP health check does) is not counted.
 
 `mqtt-disconnect` counts each connection whose CONNECT was accepted exactly once, so refused connections are not disconnects:
 
-| Cause               | The connection ended because                                                                                  |
-| ------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `client-disconnect` | The client sent DISCONNECT                                                                                    |
-| `connection-lost`   | The client closed or lost the connection without DISCONNECT                                                   |
-| `keepalive-timeout` | The client sent nothing for one and a half keepalive intervals                                                |
-| `takeover`          | A newer connection with the same client id took over the session                                              |
-| `shutdown`          | Harper or its worker threads shut down or restarted; counted when the shutdown starts, before the close lands |
-| `protocol-error`    | After its CONNECT was accepted, the client sent a malformed packet or broke a limit such as Receive Maximum   |
-| `socket-error`      | The socket failed                                                                                             |
-| `server-error`      | Harper ended the session after a delivery or subscription failure                                             |
+| Cause               | The connection ended because                                                                                                        |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `client-disconnect` | The client sent DISCONNECT                                                                                                          |
+| `connection-lost`   | The client closed or lost the connection without DISCONNECT                                                                         |
+| `keepalive-timeout` | The client sent nothing for one and a half keepalive intervals                                                                      |
+| `takeover`          | A newer connection with the same client id took over the session                                                                    |
+| `shutdown`          | Harper or its worker threads shut down or restarted; counted when the shutdown starts, before the close lands                       |
+| `protocol-error`    | After its CONNECT was accepted, the client sent a malformed packet, sent a second CONNECT, or broke a limit such as Receive Maximum |
+| `socket-error`      | The socket failed                                                                                                                   |
+| `server-error`      | Harper ended the session after a delivery or subscription failure                                                                   |
 
 A forced exit that skips the shutdown sequence can lose the last second of these counts.
 

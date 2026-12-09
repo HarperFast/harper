@@ -167,6 +167,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				// the HTTP listener stays open through every shutdown drain, so a draining worker still receives these
 				if (draining) {
 					ws.on('error', logWebSocketError);
+					recordRefusal(MQTT_REASON.SHUTDOWN, 'connect');
 					return closeAndStopReading(ws, WEBSOCKET_GOING_AWAY, 'Server shutting down');
 				}
 
@@ -196,6 +197,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					if (withinPreVerdictBudget(data.length)) return heldFrames?.push(data);
 					heldFrames = undefined;
 					mqttLog.info?.('Closing MQTT WebSocket connection,', PRE_VERDICT_LIMIT_REASON);
+					if (connection) refuseConnection(connection, MQTT_REASON.PROTOCOL_ERROR);
 					closeAndStopReading(ws, WEBSOCKET_MESSAGE_TOO_BIG, PRE_VERDICT_LIMIT_REASON, holdFrame);
 				};
 				ws.on('message', holdFrame);
@@ -228,9 +230,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 						const deferred = getDeferredCredentialRejection(request);
 						const inPlace = getAuthenticationRejectedInPlace(request);
 						const rejection = deferred ?? inPlace;
-						// a peer that left while authentication was pending was not refused
-						if (liveConnections.has(connection))
-							refuseConnection(connection, webSocketRefusalReason(deferred, inPlace?.cause));
+						if (connection) refuseConnection(connection, webSocketRefusalReason(deferred, inPlace?.cause));
 						closeAndStopReading(
 							ws,
 							WEBSOCKET_UNAUTHORIZED_CLOSE_CODE,
@@ -726,6 +726,7 @@ function refuseDrainingConnect(connection: MqttConnection, protocolVersion: numb
 	// a WebSocket's readyState is numeric (1 is open); a net.Socket's is a string, so it is judged by writableEnded
 	const webSocketClosing = typeof socket.readyState === 'number' && socket.readyState !== 1;
 	if (disconnected || socket.writableEnded || socket.destroyed || webSocketClosing) return;
+	refuseConnection(connection, MQTT_REASON.SHUTDOWN);
 	connection.mqttOptions.protocolVersion = protocolVersion;
 	try {
 		connection.send(generate({ cmd: 'connack', ...CONNACK_REFUSALS.unavailable } as any, connection.mqttOptions));
@@ -781,6 +782,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 	const mqttOptions = { protocolVersion: 4 };
 	if (draining) {
 		// announced before an asynchronous admission step that the drain overtook
+		recordRefusal(MQTT_REASON.SHUTDOWN, 'connect');
 		closeSocket(socket);
 		numberOfConnections--;
 		return {
@@ -854,6 +856,9 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 		// also when a refused CONNECT has already ended the connection, and its CONNACK is still going out
 		if (reading) reading.error = new Error(reason);
 		if (admission === REFUSED) return;
+		// an accepted connection is not refused: breaking the protocol is the cause of its disconnect
+		if (admission !== SESSION_READY) refuseConnection(connection, MQTT_REASON.PROTOCOL_ERROR);
+		markClose(socket, MQTT_REASON.PROTOCOL_ERROR);
 		admission = REFUSED;
 		mqttLog.info?.(reason + ', closing connection');
 		if (socket?.destroy) socket.destroy();
@@ -1073,8 +1078,6 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 			}
 		} else if (command !== 'connect') {
 			// no CONNECT yet, or one that was refused or is still checking its credentials
-			refuseConnection(connection, MQTT_REASON.PROTOCOL_ERROR);
-			markClose(socket, MQTT_REASON.PROTOCOL_ERROR);
 			return refuse('Received packet before connection was established', reading);
 		}
 		if (draining) {
@@ -1122,32 +1125,29 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 							emitMqttEvent(mqttSettings, 'auth-failed', packet, socket, error);
 							recordActionBinary(false, 'connection', 'mqtt', 'connect');
 							// a username with no password fails before the user store is asked
-							refuseConnection(
-								connection,
+							return refuseWithConnack(
+								CONNACK_REFUSALS.badCredentials,
 								isCredentialRejection(error) || !packet.password
 									? MQTT_REASON.BAD_CREDENTIALS
 									: MQTT_REASON.SERVER_ERROR
 							);
-							return refuseWithConnack(CONNACK_REFUSALS.badCredentials);
 						}
 					}
 					if (!user && mqttSettings.requireAuthentication) {
 						emitMqttEvent(mqttSettings, 'auth-failed', packet, socket);
 						recordActionBinary(false, 'connection', 'mqtt', 'connect');
-						refuseConnection(connection, MQTT_REASON.AUTHENTICATION_REQUIRED);
-						return refuseWithConnack(CONNACK_REFUSALS.badCredentials);
+						return refuseWithConnack(CONNACK_REFUSALS.badCredentials, MQTT_REASON.AUTHENTICATION_REQUIRED);
 					}
 					const refuseConnect = (error, fallback?) => {
 						mqttLog.error?.(error);
 						emitMqttEvent(mqttSettings, 'auth-failed', packet, socket, error);
 						recordActionBinary(false, 'connection', 'mqtt', 'connect');
-						refuseConnection(
-							connection,
+						return refuseWithConnack(
+							connackRefusalFor(error, packet.protocolVersion, fallback),
 							fallback === CONNACK_REFUSALS.notAuthorized || isNotAuthorized(error)
 								? MQTT_REASON.NOT_AUTHORIZED
 								: MQTT_REASON.SESSION_FAILURE
 						);
-						return refuseWithConnack(connackRefusalFor(error, packet.protocolVersion, fallback));
 					};
 					// refused while its credentials were being checked
 					if (admission === REFUSED) return;
@@ -1403,9 +1403,10 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 				});
 		}
 		// [MQTT-3.2.2-5]: a refused CONNECT ends the connection, so nothing sent behind it is read
-		function refuseWithConnack(refusal) {
+		function refuseWithConnack(refusal, reason: MqttReason) {
 			// a packet sent behind the CONNECT has already ended the connection
 			if (admission === REFUSED) return;
+			refuseConnection(connection, reason);
 			admission = REFUSED;
 			try {
 				generateAndSendPacket({ cmd: 'connack', ...refusal });

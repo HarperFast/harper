@@ -9,7 +9,13 @@ const { EventEmitter } = require('node:events');
 const { setupTestDBPath, ensureSystemTables } = require('../testUtils');
 const { table } = require('#src/resources/databases');
 const Resources = require('#src/resources/Resources');
-const { handleApplication, bypassAuth } = require('#src/server/mqtt');
+const {
+	handleApplication,
+	bypassAuth,
+	prepareWills,
+	resetShutdownDrainForTests,
+	MAX_BYTES_BEFORE_CONNECT,
+} = require('#src/server/mqtt');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { addAnalyticsListener, checkAnalyticsEnabled, setAnalyticsEnabled } = require('#src/resources/analytics/write');
 const {
@@ -223,6 +229,15 @@ describe('MQTT lifecycle analytics over TCP', function () {
 		clients.push(client);
 		return client;
 	}
+	function variableByteInteger(value) {
+		const bytes = [];
+		do {
+			const byte = value % 128;
+			value = Math.floor(value / 128);
+			bytes.push(value > 0 ? byte | 0x80 : byte);
+		} while (value > 0);
+		return bytes;
+	}
 	function connectPacket(clientId, extra = {}) {
 		return mqttPacket.generate({ cmd: 'connect', protocolId: 'MQTT', protocolVersion: 4, clientId, ...extra });
 	}
@@ -302,6 +317,47 @@ describe('MQTT lifecycle analytics over TCP', function () {
 		await waitFor(() => early.closed && badVersion.closed);
 		await assertCount(since, 1, 'mqtt-refused', MQTT_REASON.PROTOCOL_ERROR, 'connect');
 		await assertCount(since, 1, 'mqtt-refused', MQTT_REASON.PROTOCOL_VERSION, 'connect');
+	});
+
+	it('counts a second CONNECT and data past the pre-CONNECT limit as protocol-error refusals', async () => {
+		const since = reports.length;
+		// the second arrives in the same read, while the first is still being set up
+		const twice = open();
+		twice.socket.write(Buffer.concat([connectPacket('twice'), connectPacket('twice')]));
+		// a CONNECT that never completes: its header promises more than the limit, and that much follows
+		const endless = open();
+		const length = MAX_BYTES_BEFORE_CONNECT + 1024;
+		endless.socket.write(Buffer.from([0x10, ...variableByteInteger(length)]));
+		endless.socket.write(Buffer.alloc(length - 1));
+		await waitFor(() => twice.closed && endless.closed, 10_000);
+		await assertCount(since, 2, 'mqtt-refused', MQTT_REASON.PROTOCOL_ERROR, 'connect');
+		assert.strictEqual(counted(since, 'mqtt-disconnect', MQTT_REASON.PROTOCOL_ERROR, undefined), 0);
+	});
+
+	it('counts a second CONNECT on an accepted connection as a protocol-error disconnect', async () => {
+		const since = reports.length;
+		const again = await connect('again');
+		again.socket.write(connectPacket('again'));
+		await waitFor(() => again.closed);
+		await assertCount(since, 1, 'mqtt-disconnect', MQTT_REASON.PROTOCOL_ERROR);
+		assert.strictEqual(counted(since, 'mqtt-refused', MQTT_REASON.PROTOCOL_ERROR, 'connect'), 0);
+	});
+
+	it('counts a CONNECT a shutting-down worker turns away as a shutdown refusal', async () => {
+		const since = reports.length;
+		const late = open();
+		await waitFor(() => accepted.length > 0 && !late.socket.connecting);
+		const close = await prepareWills(Date.now() + 1000);
+		try {
+			late.socket.write(connectPacket('late'));
+			await waitFor(() => late.packets.some((packet) => packet.cmd === 'connack'));
+			assert.strictEqual(late.packets.find((packet) => packet.cmd === 'connack').returnCode, 3);
+			await assertCount(since, 1, 'mqtt-refused', MQTT_REASON.SHUTDOWN, 'connect');
+			assert.strictEqual(counted(since, 'mqtt-disconnect', MQTT_REASON.SHUTDOWN, undefined), 0);
+		} finally {
+			await close();
+			resetShutdownDrainForTests();
+		}
 	});
 
 	it('counts each accepted connection end once, under its cause', async () => {
