@@ -217,7 +217,7 @@ describe('Write after ensureLoaded() on a caching table', function () {
 			await transaction(context, async () => {
 				await Target.getResource('warm', context); // sets this transaction's clock before the other fetch
 				const other = {};
-				// only the older fill may lose its lock early
+				// settledValue() reads a released lock as a landed commit, so only the older fill may lose its lock early
 				setSourceFillLockTimeoutForTesting(50);
 				olderFetch = transaction(other, () => Target.get('overlapped', other));
 				await fetching;
