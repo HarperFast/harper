@@ -47,10 +47,12 @@ function webSocket() {
 		readyState: 1,
 		_socket: rawSocket,
 		close() {
-			ws.readyState = 3;
+			if (ws.readyState === 1) ws.readyState = 2;
 		},
 		terminate() {
-			ws.readyState = 3;
+			if (ws.readyState === 3) return;
+			ws.readyState = 2;
+			setImmediate(() => ws.readyState !== 3 && ws.emit('close'));
 		},
 		destroy() {},
 		send() {},

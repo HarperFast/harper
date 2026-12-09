@@ -56,11 +56,12 @@ function mqttListener() {
 			readyState: 1,
 			_socket: { remoteAddress: '127.0.0.1' },
 			close() {
-				socket.readyState = 3;
+				if (socket.readyState === 1) socket.readyState = 2;
 			},
 			terminate() {
-				socket.readyState = 3;
-				setImmediate(() => socket.emit('close'));
+				if (socket.readyState === 3) return;
+				socket.readyState = 2;
+				setImmediate(() => socket.readyState !== 3 && socket.emit('close'));
 			},
 			send(message) {
 				socket.sends.push(message);
