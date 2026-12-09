@@ -63,7 +63,7 @@ describe('Remembered oldest entry of an origin log (out-of-order dedup guard)', 
 		return probes;
 	}
 
-	/** Purges every segment last written before `before`, from another thread as the retention pass does. */
+	// from another thread, as the retention pass does
 	function purgeOnAnotherThread(before) {
 		return new Promise((resolve, reject) => {
 			const worker = new Worker(join(__dirname, 'auditDedupOldestEntry-thread.js'), {
@@ -187,7 +187,6 @@ describe('Remembered oldest entry of an origin log (out-of-order dedup guard)', 
 		// record versions at or above the floor, so the walk runs and ends in the keyed duplicate lookup
 		const [baseVersion, lateVersion, newerVersion] = [floor + 1, floor + 2, floor + 3];
 
-		// the origin's log starts above the late key until its first segments are purged
 		await apply(lateOrigin, highKey, 'late-origin-high', { id: 'late-origin-high' });
 		await apply(lateOrigin, nextLogKey(), 'late-origin-higher', { id: 'late-origin-higher' });
 		const before = await cutoff();

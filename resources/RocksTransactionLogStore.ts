@@ -229,13 +229,17 @@ export class RocksTransactionLogStore extends EventEmitter {
 	logById(nodeId: number) {
 		return nodeId > -1 ? (this.nodeLogs?.[nodeId] ?? this.loadLogs()[nodeId]) : undefined;
 	}
+	/** The log a read by origin id covers: that origin's own, or the local log for a local origin. */
+	private logToRead(nodeId: number): TransactionLog | undefined {
+		return this.logById(nodeId) ?? (this.isLocalOrigin(nodeId) ? this.log : undefined);
+	}
 
 	/**
 	 * The key of the first entry `getRange({ start: 1, log: nodeId })` returns, or undefined when it returns none.
 	 * Remembered until a segment leaves a log; see resources/audit-retention.md.
 	 */
 	oldestEntryKey(nodeId: number): number | undefined {
-		const log = this.logById(nodeId) ?? (this.isLocalOrigin(nodeId) ? this.log : undefined);
+		const log = this.logToRead(nodeId);
 		if (!log) return;
 		// read on this log and before the probe, so a purge of it is wholly before or after the stamp
 		const removals = log._segmentRemovals();
@@ -479,7 +483,7 @@ export class RocksTransactionLogStore extends EventEmitter {
 		};
 		let log: TransactionLog | undefined;
 		if (typeof options.log === 'number') {
-			log = this.logById(options.log) ?? (this.isLocalOrigin(options.log) ? this.log : undefined);
+			log = this.logToRead(options.log);
 		} else if (options.log !== undefined) {
 			log = this.logByName.get(options.log);
 			if (!log) {
