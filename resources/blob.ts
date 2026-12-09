@@ -1421,14 +1421,26 @@ function watchSegment(store: any, registry: WatchRegistry, segment: number): Big
 }
 
 /**
- * The number a file is watched under. Only the spelling its path was derived from counts, so two
- * spellings of one number (`1`, `01`), which are two paths, never share a watch. A negative number
- * would encode as the free or the referenced value of a cell.
+ * The number a file is watched under. Only the spelling its path was derived from counts (lowercase
+ * hex with no leading zero), so two spellings of one number, which are two paths, never share a
+ * watch, and nothing negative can encode as the free or the referenced value of a cell.
  */
 function watchedFileNumber(fileId: string): number | undefined {
 	if (typeof fileId !== 'string') return;
-	const id = parseInt(fileId, 16);
-	return Number.isSafeInteger(id) && id >= 0 && id.toString(16) === fileId ? id : undefined;
+	const length = fileId.length;
+	// 14 digits reach past the safe integers unless the first is 1
+	if (length === 0 || length > 14 || (length === 14 && fileId.charCodeAt(0) !== 0x31)) return;
+	if (length > 1 && fileId.charCodeAt(0) === 0x30) return;
+	let id = 0;
+	for (let i = 0; i < length; i++) {
+		const code = fileId.charCodeAt(i);
+		let digit: number;
+		if (code >= 0x30 && code <= 0x39) digit = code - 0x30;
+		else if (code >= 0x61 && code <= 0x66) digit = code - 0x57;
+		else return;
+		id = id * 16 + digit;
+	}
+	return id;
 }
 
 function watchBucket(id: number, segment: number): number {
@@ -1464,10 +1476,15 @@ function watchBlobFile(fileInfo: BlobFileInfo | undefined): BlobWatch | undefine
 			const cells = watchSegment(store, registry, segment);
 			if (Atomics.load(registry.counts, 0) === segment)
 				Atomics.compareExchange(registry.counts, 0, segment, segment + 1);
-			Atomics.add(registry.counts, 1 + segment, 1);
 			const bucket = watchBucket(id, segment);
+			let full = true;
+			for (let index = bucket; full && index < bucket + WATCH_BUCKET_CELLS; index++) {
+				full = Atomics.load(cells, index) !== 0n;
+			}
+			if (full) continue;
+			Atomics.add(registry.counts, 1 + segment, 1);
 			for (let index = bucket; index < bucket + WATCH_BUCKET_CELLS; index++) {
-				if (Atomics.compareExchange(cells, index, 0n, armed) !== 0n) continue;
+				if (Atomics.load(cells, index) !== 0n || Atomics.compareExchange(cells, index, 0n, armed) !== 0n) continue;
 				const watch = {
 					registry,
 					fileId,
@@ -1784,9 +1801,9 @@ function queueBlobReclamation(
 		if (storageInfo) discardStorage(storageInfo);
 		return;
 	}
-	// Each supersession watches from now: a reference seen before it belongs to a version that this
-	// supersession has just replaced. A capture has already compared its own count, and reading the
-	// cell again here would absorb a mark that landed since.
+	// A supersession takes its baseline from now, so a later one re-arms an entry that is already
+	// marked. A capture has already compared its own count, and reading the cell again here would
+	// absorb a mark that landed since.
 	if (pending.watch) pending.references = capturedReferences ?? blobReferencesSeen(pending.watch);
 	else {
 		pending.watch = watchBlobFile(pending.fileInfo);
