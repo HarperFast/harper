@@ -4,9 +4,9 @@ const assert = require('node:assert');
 // installs the BigInt.prototype.toJSON that throws, as a running server has
 require('#src/server/serverHelpers/JSONStream');
 const {
+	compareBigintToText,
 	compareNumeric,
 	compareValues,
-	exactInteger,
 	looseEquals,
 	strictEquals,
 	valueKey,
@@ -111,8 +111,28 @@ describe('sqlEngine value comparison and keys', () => {
 			[TWO_53 + 1n, '0x20000000000001', 0],
 			[TWO_53 + 1n, '0b100000000000000000000000000000000000000000000000000001', 0],
 			[TWO_53 + 2n, '9007199254740993', 1],
-			[10n ** 30n, '1e30', -1],
-			[TWO_53 + 1n, '9007199254740993.0', 1],
+			[10n ** 30n, '1e30', 0],
+			[10n ** 30n + 1n, '1e30', 1],
+			[10n ** 30n, '1.0e+30', 0],
+			[TWO_53 + 1n, '9007199254740993.0', 0],
+			[TWO_53 + 1n, '9007199254740993.', 0],
+			[TWO_53 + 1n, ' 9.007199254740993e15 ', 0],
+			[TWO_53 + 1n, '90071992547409930E-1', 0],
+			[TWO_53, '9007199254740993.0', -1],
+			[TWO_53 + 1n, '9007199254740993.5', -1],
+			[TWO_53 + 2n, '9007199254740993.5', 1],
+			[TWO_53 + 1n, '9007199254740992.5', 1],
+			[-TWO_53 - 1n, '-9007199254740993.0', 0],
+			[-TWO_53 - 1n, '-9007199254740993.5', 1],
+			[-TWO_53 - 2n, '-9007199254740993.5', -1],
+			[-TWO_53 - 1n, '-9007199254740992.5', -1],
+			[10n ** 400n, `1${'0'.repeat(400)}`, 0],
+			[10n ** 400n, '1e400', 0],
+			[10n ** 400n - 1n, '1e400', -1],
+			[10n ** 500n, `1${'0'.repeat(400)}`, 1],
+			[10n ** 300n, 'Infinity', -1],
+			[-(10n ** 300n), '-Infinity', 1],
+			[10n ** 300n, '1e999999999', -1],
 			[5n, '1.5', 1],
 			[5n, 'x', -1],
 			[5n, '', -1],
@@ -163,13 +183,22 @@ describe('sqlEngine value comparison and keys', () => {
 			assert.strictEqual(strictEquals(NaN, NaN), false);
 		});
 
-		it('reads a string exactly only where a double cannot hold the integer it spells', () => {
-			assert.strictEqual(exactInteger('9007199254740993', 9007199254740992), 9007199254740993n);
-			assert.strictEqual(exactInteger('12', 12), 12);
-			assert.strictEqual(exactInteger('1e30', 1e30), 1e30);
-			assert.strictEqual(exactInteger('1.5', 1.5), 1.5);
-			assert.ok(Number.isNaN(exactInteger('x', NaN)));
-			assert.strictEqual(exactInteger('9'.repeat(400), Infinity), Infinity);
+		it('reads a string as its double up to 2^53, as a number is compared with it', () => {
+			assert.strictEqual(compareBigintToText(4n, '4.0000000000000000001', 4), 0);
+			assert.strictEqual(compareBigintToText(4n, '4.5', 4.5), -1);
+			assert.strictEqual(compareBigintToText(9007199254740991n, '9007199254740991', 9007199254740991), 0);
+			assert.ok(Number.isNaN(compareBigintToText(4n, 'x', NaN)));
+		});
+
+		it('reads each string it is given, whichever it read last', () => {
+			const texts = ['9007199254740993', '9007199254740994.0', '9007199254740993', '1e30', '9007199254740993'];
+			const expected = [0, -1, 0, -1, 0];
+			for (let pass = 0; pass < 2; pass++) {
+				texts.forEach((text, i) => {
+					assert.strictEqual(compareValues(TWO_53 + 1n, text), expected[i], text);
+					assert.strictEqual(looseEquals(TWO_53 + 1n, text), expected[i] === 0, text);
+				});
+			}
 		});
 	});
 
@@ -319,6 +348,22 @@ describe('sqlEngine value comparison and keys', () => {
 			[new Number(NaN)],
 			/pattern/g,
 			new Error('message'),
+			{ toJSON: 5, kept: 1 },
+			[{ toJSON: null }],
+			Object.assign(new String('boxed'), { toString: () => 'renamed' }),
+			Object.assign(new Number(4), { valueOf: () => 5 }),
+			Object.assign([1, 2], { toJSON: () => 'an array' }),
+			Object.assign([1, { nested: [2] }], { extra: true }),
+			{ list: [1, 'a', null], map: { a: true, b: undefined }, when: new Date(1) },
+			[[], {}, [[]], [{}], { a: [] }],
+			...(JSON.rawJSON
+				? [
+						JSON.rawJSON('42'),
+						{ toJSON: () => JSON.rawJSON('"raw"') },
+						[JSON.rawJSON('1e3')],
+						{ raw: JSON.rawJSON('null') },
+					]
+				: []),
 		];
 
 		it('is JSON.stringify for every value that serializes', () => {
@@ -353,6 +398,14 @@ describe('sqlEngine value comparison and keys', () => {
 				{ id: 1, big: 100 },
 			],
 			[{ list: [1n, { deep: 2n }] }, { list: [1, { deep: 2 }] }],
+			[
+				{ flat: [1, 2], big: 1n, when: new Date(5) },
+				{ flat: [1, 2], big: 1, when: new Date(5) },
+			],
+			[
+				[[1, 'a'], [2n]],
+				[[1, 'a'], [2]],
+			],
 			[Object(100n), 100],
 		];
 		for (const [left, right] of SAME) {
@@ -405,8 +458,7 @@ describe('sqlEngine value comparison and keys', () => {
 			assert.throws(() => valueKey([cycle]), TypeError);
 			assert.throws(() => valueKey(deep), TypeError);
 			assert.strictEqual(valueKey([shared, 1n, shared]), '[{"a":1},1,{"a":1}]');
-			// the next key is unaffected by the failed one
-			assert.strictEqual(valueKey({ big: 2n }), '{"big":2}');
+			assert.strictEqual(valueKey({ big: 2n, list: [{ deep: 1n }] }), '{"big":2,"list":[{"deep":1}]}');
 		});
 
 		it('fails on a value nested past the stack, as JSON.stringify does', () => {
