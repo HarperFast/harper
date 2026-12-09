@@ -133,15 +133,21 @@ On the new engine, comparisons and arithmetic operators do not read an empty or 
 
 <VersionBadge type="changed" version="v5.4.4" />
 
-On the new engine, a `BigInt` value is compared, ordered and grouped as the number of the same value, at full precision, whether or not an index answers the condition:
+On the new engine, a `BigInt` value is compared, ordered and grouped as the number of the same value, at full precision:
 
 - `=`, `<>`, `<`, `<=`, `>`, `>=`, `IN` and `BETWEEN` compare a `BigInt` with a number, another `BigInt` or a numeric string by value: `balance < 50` matches `9n` and not `100n`, and `balance = 100` and `balance = '100'` both match `100n`.
 - `ORDER BY`, `MIN` and `MAX` order `BigInt` values numerically, and tell `9007199254740993n` from `9007199254740992n`.
-- `DISTINCT`, `GROUP BY`, `MODE` and `DISTINCT_ARRAY` treat a `BigInt` and a number of the same value as one value, and a join matches them: `100n` joins `100`. A `BigInt` and a string stay two values there, as a number and a string do.
+- `DISTINCT`, `GROUP BY`, `MODE` and `DISTINCT_ARRAY` treat a `BigInt` and a number of the same value as one value. A `BigInt` and a string stay two values there, as a number and a string do. `NULLIF(balance, 100)` is `NULL` for `100n`; `NULLIF` does not read a string as a number, so `NULLIF(balance, '100')` returns `100n`.
 
 Before v5.4.4, a condition on a `BigInt` that no index answered compared it as text. With only `category` indexed, `WHERE category = 'a' AND balance < 50` selected `100n` and `-100n` and skipped `9n`, in `SELECT`, `UPDATE` and `DELETE`; `=` and `IN` matched no `BigInt`. `ORDER BY` on an unindexed `BigInt` column sorted as text, `MIN` and `MAX` could return either of two values that differ only beyond 2^53, and `DISTINCT`, `GROUP BY` and `MODE` over `BigInt` values, and a join on an unindexed `BigInt` column, failed with an error.
 
-A numeric literal is read as a double, so an unquoted integer beyond 2^53 is rounded before it is compared: `balance = 9007199254740993` matches `9007199254740992n`. Quote it to compare it exactly: `balance = '9007199254740993'`. Arithmetic on a `BigInt` is `NaN`, except the `SET col = col + N` increment described under [UPDATE](#update), and `SUM`, `AVG` and the other numeric aggregates read a `BigInt` as a double.
+A numeric literal is read as a double, so an unquoted integer beyond 2^53 is rounded before it is compared: `balance = 9007199254740993` matches `9007199254740992n`. Quote it to compare it exactly: `balance = '9007199254740993'`. A quoted decimal or exponent form is exact too (`'9007199254740993.0'`, `'9.007199254740993e15'`). Before v5.4.4, `IN` on an indexed `BigInt` column with an unquoted integer beyond 2^53 also matched the integer the rounded value prints as, and an `IN` list of one string on an indexed column failed with an error.
+
+A condition an index answers on a `BigInt` column takes integer bounds only: a bound with a fraction or an exponent (`balance < 9.5`, `balance = '1e2'`) is rejected with a 400 error there, and a blank string is read as `0`. Without an index, the same conditions compare by value, and a blank string is not a number.
+
+A join matches a `BigInt` with a number of the same value when the joined column has no index (`100n` joins `100`). When the joined column is an indexed `Int`, `Long` or `Float`, a `BigInt` join key is rejected with a 400 error.
+
+Arithmetic on a `BigInt` is `NaN`, except the `SET col = col + N` increment described under [UPDATE](#update), and `SUM`, `AVG` and the other numeric aggregates read a `BigInt` as a double.
 
 ### Relationship Columns
 

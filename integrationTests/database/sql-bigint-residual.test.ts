@@ -1,4 +1,3 @@
-/** Tests SQL statements that compare, sort, group and join an unindexed BigInt column, through the Operations API. */
 import { suite, test, before, beforeEach, after } from 'node:test';
 import { strictEqual, deepStrictEqual } from 'node:assert';
 import { resolve } from 'node:path';

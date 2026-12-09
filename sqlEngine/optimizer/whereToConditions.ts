@@ -364,13 +364,15 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 			const attribute = expr.expr.name;
 			const variants: unknown[] = [];
 			const seen = new Set<unknown>();
+			// Table.search reads either form with BigInt(), and beyond 2^53 the other form spells another integer
+			const asWritten = attributes?.find((candidate) => candidate.name === attribute)?.type === 'BigInt';
 			for (const item of expr.list) {
 				if (item.kind !== 'literal') return undefined;
 				// Legacy AlaSQL evaluates IN with loose (`==`) membership, so a quoted
 				// numeric (`id IN ('5')`) matches a numeric value (and vice versa).
 				// Single `=` is NOT loose in legacy, so this coercion is IN-only.
 				// Expanding to both forms keeps each branch an indexed equality lookup.
-				for (const variant of looseEqualVariants(item.value)) {
+				for (const variant of asWritten ? [item.value] : looseEqualVariants(item.value)) {
 					if (!seen.has(variant)) {
 						seen.add(variant);
 						variants.push(variant);
@@ -390,6 +392,8 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 				// divergence when the NOT IN is ANDed with another indexed conjunct).
 				conditions.push({ attribute, comparator: 'ne', value: null });
 			}
+			// Table.search refuses an `or` of one condition
+			if (conditions.length === 1) return conditions[0];
 			return { conditions, operator: expr.negated ? 'and' : 'or' };
 		}
 		case 'between': {

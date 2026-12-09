@@ -1,16 +1,26 @@
 /**
- * How SQL engine v2 reads a runtime value to compare it with another or to build a hash key from it.
- * A bigint reads as the number of the same value would, at full precision; operators call these
- * instead of reading a value themselves (sqlEngine/DESIGN.md → Predicates and mixed values).
+ * The one reading SQL engine v2 gives a runtime value when it compares two or keys one
+ * (sqlEngine/DESIGN.md → Predicates and mixed values).
  */
 
 export type Numeric = number | bigint;
 
-const MAX_SAFE_INTEGER = BigInt(Number.MAX_SAFE_INTEGER);
-// the spellings BigInt() accepts, which is how Table.search reads a string against a BigInt attribute
-const BIGINT_SPELLING = /^\s*(?:[+-]?\d+|0[xX][\da-fA-F]+|0[oO][0-7]+|0[bB][01]+)\s*$/;
+interface Spelled {
+	/** the number itself when `whole`, else the integer just below it */
+	floor: bigint;
+	whole: boolean;
+}
 
-/** Exact order of two numbers or bigints: negative, zero or positive, and NaN when a NaN leaves them unordered. */
+const MAX_SAFE_INTEGER = BigInt(Number.MAX_SAFE_INTEGER);
+// what BigInt() accepts, which is how Table.search reads a string against a BigInt attribute
+const BIGINT_SPELLING = /^\s*(?:[+-]?\d+|0[xX][\da-fA-F]+|0[oO][0-7]+|0[bB][01]+)\s*$/;
+const DECIMAL_SPELLING = /^\s*([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?\s*$/;
+// past the largest double's exponent, so the double such a string reads as (an infinity) already orders it
+const MAX_DECIMAL_SCALE = 400;
+
+let lastSpelling: string | undefined;
+let lastSpelled: Spelled | undefined;
+
 export function compareNumeric(x: Numeric, y: Numeric): number {
 	return x < y ? -1 : x > y ? 1 : x == y ? 0 : Number.NaN;
 }
@@ -21,20 +31,49 @@ export function stringToNumber(s: string): number {
 	return n === 0 && s.trim() === '' ? Number.NaN : n;
 }
 
-/** `n`, the double `s` reads as, unless `s` spells an integer no double holds: then that integer. */
-export function exactInteger(s: string, n: number): Numeric {
-	if (Number.isSafeInteger(n) || !Number.isInteger(n) || !BIGINT_SPELLING.test(s)) return n;
-	return BigInt(s);
+/**
+ * Order of a bigint against the number `text` spells, `n` being the double the caller reads it as. Beyond
+ * 2^53 that double is not the number spelled, so the text is read exactly there.
+ */
+export function compareBigintToText(big: bigint, text: string, n: number): number {
+	if (Math.abs(n) <= Number.MAX_SAFE_INTEGER || n !== n) return compareNumeric(big, n);
+	if (text !== lastSpelling) {
+		lastSpelled = spell(text);
+		lastSpelling = text;
+	}
+	if (!lastSpelled) return compareNumeric(big, n);
+	const order = compareNumeric(big, lastSpelled.floor);
+	return order === 0 && !lastSpelled.whole ? -1 : order;
 }
 
-/** NULLIF: strict, except that a bigint is the number of the same value. */
+function spell(text: string): Spelled | undefined {
+	if (BIGINT_SPELLING.test(text)) return { floor: BigInt(text), whole: true };
+	const match = DECIMAL_SPELLING.exec(text);
+	if (!match) return undefined;
+	const fraction = match[3] ?? '';
+	const scale = Number(match[4] ?? 0) - fraction.length;
+	if (scale > MAX_DECIMAL_SCALE) return undefined;
+	const digits = BigInt(match[2] + fraction);
+	let floor: bigint;
+	let whole = true;
+	if (scale >= 0) floor = digits * 10n ** BigInt(scale);
+	else {
+		const unit = 10n ** BigInt(-scale);
+		floor = digits / unit;
+		whole = digits % unit === 0n;
+	}
+	if (match[1] === '-') floor = whole ? -floor : -floor - 1n;
+	return { floor, whole };
+}
+
+/** NULLIF's equality: strict, a bigint being the number of the same value. */
 export function strictEquals(a: unknown, b: unknown): boolean {
 	if (a === b) return true;
 	if (typeof a === 'bigint') return typeof b === 'number' && compareNumeric(a, b) === 0;
 	return typeof b === 'bigint' && typeof a === 'number' && compareNumeric(a, b) === 0;
 }
 
-/** `=` and `IN`: strict, except that a number or bigint equals a number, bigint or numeric string of the same value. */
+/** `=` and IN: strict, except that a number or bigint equals a numeric string of the same value. */
 export function looseEquals(a: unknown, b: unknown): boolean {
 	if (a === b) return true;
 	if (typeof a === 'number' && typeof b === 'string') return a === stringToNumber(b);
@@ -46,11 +85,10 @@ export function looseEquals(a: unknown, b: unknown): boolean {
 
 function equalsBigint(a: bigint, b: unknown): boolean {
 	if (typeof b === 'number') return compareNumeric(a, b) === 0;
-	if (typeof b === 'string') return compareNumeric(a, exactInteger(b, stringToNumber(b))) === 0;
-	return false;
+	return typeof b === 'string' && compareBigintToText(a, b, stringToNumber(b)) === 0;
 }
 
-/** The order `<`, `<=`, `>`, `>=` and BETWEEN read: negative, zero or positive, and NaN when the two have no order. */
+/** NaN when the two values have no order. */
 export function compareValues(a: unknown, b: unknown): number {
 	if (typeof a === 'number' && typeof b === 'number') {
 		const difference = a - b;
@@ -58,32 +96,33 @@ export function compareValues(a: unknown, b: unknown): number {
 		return difference === difference ? difference : compareNumeric(a, b);
 	}
 	if (typeof a === 'string' && typeof b === 'string') return a < b ? -1 : a > b ? 1 : 0;
-	const exact = typeof a === 'bigint' || typeof b === 'bigint';
-	const ax = ordinal(a, exact);
-	const bx = ordinal(b, exact);
+	if (typeof a === 'bigint' && typeof b === 'string') return orderBigintAndText(a, b);
+	if (typeof b === 'bigint' && typeof a === 'string') return -orderBigintAndText(b, a);
+	const ax = ordinal(a);
+	const bx = ordinal(b);
 	if (ax === ax && bx === bx) return compareNumeric(ax, bx);
 	if (Number.isNaN(a) || Number.isNaN(b)) return Number.NaN;
 	// a string with no numeric reading sorts after a number or boolean, as Harper's indexes order them
-	if (typeof a === 'string' && sortsBeforeText(b)) return 1;
-	if (typeof b === 'string' && sortsBeforeText(a)) return -1;
+	if (typeof a === 'string' && (typeof b === 'number' || typeof b === 'boolean')) return 1;
+	if (typeof b === 'string' && (typeof a === 'number' || typeof a === 'boolean')) return -1;
 	const as = String(a);
 	const bs = String(b);
 	return as < bs ? -1 : as > bs ? 1 : 0;
 }
 
-function sortsBeforeText(v: unknown): boolean {
-	return typeof v === 'number' || typeof v === 'bigint' || typeof v === 'boolean';
+function orderBigintAndText(big: bigint, text: string): number {
+	const n = stringToNumber(text);
+	// the same rule: a string with no numeric reading sorts after
+	return n === n ? compareBigintToText(big, text, n) : -1;
 }
 
-function ordinal(v: unknown, exact: boolean): Numeric {
+function ordinal(v: unknown): Numeric {
 	switch (typeof v) {
 		case 'number':
 		case 'bigint':
 			return v;
-		case 'string': {
-			const n = stringToNumber(v);
-			return exact ? exactInteger(v, n) : n;
-		}
+		case 'string':
+			return stringToNumber(v);
 		case 'boolean':
 			return v ? 1 : 0;
 	}
@@ -91,19 +130,14 @@ function ordinal(v: unknown, exact: boolean): Numeric {
 }
 
 /**
- * The hash key DISTINCT, GROUP BY, a hash join and MODE give a value: equal keys are one value.
- * It is `JSON.stringify(value)` for whatever that serializes. A bigint, which it does not, takes the
- * key of the number equal to it, so `100n` keys as `100` does and never as `'100'` does.
+ * `JSON.stringify(value)` for whatever that serializes. A bigint, which it does not, takes the key of
+ * the number equal to it, so `100n` keys as `100` does and not as `'100'` does.
  */
 export function valueKey(value: unknown): string {
-	return keyOf(value, '') ?? 'undefined';
+	return keyOf(value, '', undefined) ?? 'undefined';
 }
 
-function keyOf(value: unknown, property: string | number, ancestors?: object[]): string | undefined {
-	if (typeof value === 'object' && value !== null && !(value instanceof BigInt)) {
-		const toJSON = (value as { toJSON?: unknown }).toJSON;
-		if (typeof toJSON === 'function') value = toJSON.call(value, String(property));
-	}
+function keyOf(value: unknown, property: string | number, ancestors: object[] | undefined): string | undefined {
 	switch (typeof value) {
 		case 'string':
 			return JSON.stringify(value);
@@ -114,36 +148,98 @@ function keyOf(value: unknown, property: string | number, ancestors?: object[]):
 		case 'bigint':
 			return bigintKey(value);
 		case 'object':
-			break;
-		default:
-			return undefined;
+			if (value === null) return 'null';
+			return isFlat(value) ? JSON.stringify(value) : objectKey(value, property, ancestors);
 	}
-	if (value === null) return 'null';
-	if (value instanceof BigInt || value instanceof Number || value instanceof String || value instanceof Boolean) {
-		return keyOf(value.valueOf(), property, ancestors);
-	}
-	if (ancestors?.includes(value)) throw new TypeError('Cannot build a SQL key from a circular structure');
-	(ancestors ??= []).push(value);
-	let key: string;
+	return undefined;
+}
+
+// JSON.stringify reaches no bigint and no toJSON in such a container, so its text is the walker's
+function isFlat(value: object): boolean {
+	if ((value as { toJSON?: unknown }).toJSON !== undefined) return false;
 	if (Array.isArray(value)) {
-		key = '[';
-		for (let i = 0; i < value.length; i++) {
-			if (i > 0) key += ',';
-			key += keyOf(value[i], i, ancestors) ?? 'null';
-		}
-		key += ']';
-	} else {
-		key = '{';
-		for (const name of Object.keys(value)) {
-			const member = keyOf((value as Record<string, unknown>)[name], name, ancestors);
-			if (member === undefined) continue;
-			if (key.length > 1) key += ',';
-			key += `${JSON.stringify(name)}:${member}`;
-		}
-		key += '}';
+		for (let i = 0; i < value.length; i++) if (!isJsonScalar(value[i])) return false;
+		return true;
 	}
-	ancestors.pop();
-	return key;
+	if (Object.getPrototypeOf(value) !== Object.prototype) return false;
+	for (const name in value) if (!isJsonScalar((value as Record<string, unknown>)[name])) return false;
+	return true;
+}
+
+function isJsonScalar(value: unknown): boolean {
+	const type = typeof value;
+	return type === 'string' || type === 'number' || type === 'boolean' || value == null;
+}
+
+function objectKey(value: object, property: string | number, ancestors: object[] | undefined): string | undefined {
+	const toJSON = (value as { toJSON?: unknown }).toJSON;
+	if (typeof toJSON === 'function') {
+		// JSONStream.ts makes BigInt.prototype.toJSON throw
+		if (value instanceof BigInt) return bigintKey(value.valueOf());
+		const replaced: unknown = toJSON.call(value, String(property));
+		if (typeof replaced !== 'object' || replaced === null) return keyOf(replaced, property, ancestors);
+		value = replaced;
+	}
+	if (Array.isArray(value)) return arrayKey(value, ancestors);
+	const prototype = Object.getPrototypeOf(value);
+	if (prototype === null) {
+		const { isRawJSON } = JSON as { isRawJSON?: (candidate: unknown) => boolean };
+		if (isRawJSON?.(value)) return (value as { rawJSON: string }).rawJSON;
+	} else if (prototype !== Object.prototype) {
+		if (value instanceof Number) return keyOf(Number(value), property, ancestors);
+		if (value instanceof String) return JSON.stringify(String(value));
+		if (value instanceof Boolean || value instanceof BigInt) return keyOf(value.valueOf(), property, ancestors);
+	}
+	let key = '{';
+	let entered = false;
+	for (const name of Object.keys(value)) {
+		const member = (value as Record<string, unknown>)[name];
+		let memberKey: string | undefined;
+		if (typeof member !== 'object' || member === null) memberKey = keyOf(member, name, ancestors);
+		else if (isFlat(member)) memberKey = JSON.stringify(member);
+		else {
+			if (!entered) {
+				ancestors = enter(value, ancestors);
+				entered = true;
+			}
+			memberKey = objectKey(member, name, ancestors);
+		}
+		if (memberKey === undefined) continue;
+		if (key.length > 1) key += ',';
+		key += `${JSON.stringify(name)}:${memberKey}`;
+	}
+	if (entered) ancestors!.pop();
+	return `${key}}`;
+}
+
+function arrayKey(value: unknown[], ancestors: object[] | undefined): string {
+	let key = '[';
+	let entered = false;
+	for (let i = 0; i < value.length; i++) {
+		const element = value[i];
+		let elementKey: string | undefined;
+		if (typeof element !== 'object' || element === null) elementKey = keyOf(element, i, ancestors);
+		else if (isFlat(element)) elementKey = JSON.stringify(element);
+		else {
+			if (!entered) {
+				ancestors = enter(value, ancestors);
+				entered = true;
+			}
+			elementKey = objectKey(element, i, ancestors);
+		}
+		if (i > 0) key += ',';
+		key += elementKey ?? 'null';
+	}
+	if (entered) ancestors!.pop();
+	return `${key}]`;
+}
+
+// only a container that holds another can be part of a cycle
+function enter(container: object, ancestors: object[] | undefined): object[] {
+	if (!ancestors) return [container];
+	if (ancestors.includes(container)) throw new TypeError('Cannot build a SQL key from a circular structure');
+	ancestors.push(container);
+	return ancestors;
 }
 
 function bigintKey(value: bigint): string {

@@ -11,12 +11,15 @@ const configUtils = require('#src/config/configUtils');
 const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 
 const TWO_53 = 9007199254740992n;
-// ids 1-7 hold the values in order; id 8 holds NULL
 const BALANCES = [-100n, 9n, 50n, 100n, TWO_53, TWO_53 + 1n, 10000000000000000n, null];
 const DUPLICATES = [100n, 100n, TWO_53, TWO_53 + 1n, TWO_53 + 1n, TWO_53 + 1n, null];
+// the SQL literal 1000000000000000100 is the double 1000000000000000128, which prints as the literal
+const ROUNDED = [
+	[31, 1000000000000000100n],
+	[32, 1000000000000000128n],
+];
 
-// [predicate on the BigInt column, ids it selects, false where an index does not answer it: a pushed BigInt
-// condition refuses a bound that is no integer, and a one-string IN list fails before it reaches the index]
+// [predicate on the BigInt column, ids it selects, false where a pushed BigInt condition refuses the bound]
 const PREDICATES = [
 	['big < 50', [1, 2]],
 	['big <= 50', [1, 2, 3]],
@@ -43,7 +46,14 @@ const PREDICATES = [
 	["big > '9007199254740992'", [6, 7]],
 	["big = '9007199254740993'", [6]],
 	["big != '9007199254740993'", [1, 2, 3, 4, 5, 7]],
-	["big IN ('9007199254740993')", [6], false],
+	["big IN ('9007199254740993')", [6]],
+	["big NOT IN ('9007199254740993')", [1, 2, 3, 4, 5, 7]],
+	['big IN (100)', [4]],
+	["big = '9007199254740993.0'", [6], false],
+	["big != '9007199254740993.0'", [1, 2, 3, 4, 5, 7], false],
+	["big = '9.007199254740993e15'", [6], false],
+	["big < '9007199254740993.5'", [1, 2, 3, 4, 5, 6], false],
+	["big > '9007199254740992.5'", [6, 7], false],
 	["big BETWEEN '9007199254740993' AND '9007199254740993'", [6]],
 	["big = '0x20000000000001'", [6]],
 	['big < 9.5', [1, 2], false],
@@ -126,6 +136,9 @@ describe('BigInt values on the v2 SQL engine', function () {
 		}
 		await Account.put({ id: 21, category: 'e', big: TWO_53 + 1n, label: 'seed' });
 		await Account.put({ id: 22, category: 'e', big: TWO_53, label: 'seed' });
+		for (const [id, balance] of ROUNDED) {
+			await Account.put({ id, category: 'r', big: balance, bigIndexed: balance, label: 'seed' });
+		}
 	}
 
 	async function stored(Table, select) {
@@ -151,6 +164,31 @@ describe('BigInt values on the v2 SQL engine', function () {
 				assert.deepStrictEqual(ids(rows), expected);
 			});
 		}
+
+		for (const [list, expected] of [
+			['(1000000000000000100)', [32]],
+			["('1000000000000000100')", [31]],
+			["(1000000000000000100, '1000000000000000100')", [31, 32]],
+		]) {
+			for (const column of ['big', 'bigIndexed']) {
+				it(`${column} IN ${list} selects ${JSON.stringify(expected)}, and NOT IN the rest`, async () => {
+					const from = `FROM test.SqlBigintAccount WHERE category = 'r' AND ${column}`;
+					assert.deepStrictEqual(ids(await sql(`SELECT id ${from} IN ${list}`)), expected);
+					assert.deepStrictEqual(
+						ids(await sql(`SELECT id ${from} NOT IN ${list}`)),
+						[31, 32].filter((id) => !expected.includes(id))
+					);
+				});
+			}
+		}
+
+		it('a one-item IN list on an indexed column selects its rows', async () => {
+			assert.deepStrictEqual(ids(await sql(`SELECT id FROM test.SqlBigintAccount WHERE category IN ('e')`)), [21, 22]);
+			assert.deepStrictEqual(
+				ids(await sql(`SELECT id FROM test.SqlBigintAccount WHERE bigIndexed IN (100) AND id < 10`)),
+				[4]
+			);
+		});
 
 		it('compares two BigInt columns, and a BigInt column with a number column', async () => {
 			const same = await sql(
@@ -182,7 +220,7 @@ describe('BigInt values on the v2 SQL engine', function () {
 					left.filter((row) => row.id < 10),
 					[3, 4, 5, 6, 7, 8].map((id) => ({ id, big: BALANCES[id - 1] }))
 				);
-				assert.strictEqual(left.length, 15);
+				assert.strictEqual(left.length, 17);
 			});
 
 			it(`UPDATE ... big BETWEEN 9 AND 100 changes only those three rows [sql=${engine}]`, async () => {
@@ -197,6 +235,22 @@ describe('BigInt values on the v2 SQL engine', function () {
 					rows.filter((row) => row.id < 10).map((row) => row.big),
 					BALANCES
 				);
+			});
+		}
+
+		it("DELETE ... big = '9007199254740993.0' removes that row and not its neighbour", async () => {
+			const result = await sql(`DELETE FROM test.SqlBigintAccount WHERE category = 'a' AND big = '9007199254740993.0'`);
+			assert.deepStrictEqual(result.deleted_hashes, [6]);
+			assert.deepStrictEqual(ids((await stored(Account, ['id'])).filter((row) => row.id < 10)), [1, 2, 3, 4, 5, 7, 8]);
+		});
+
+		for (const column of ['big', 'bigIndexed']) {
+			it(`DELETE ... ${column} IN (1000000000000000100) removes the row holding that double`, async () => {
+				const result = await sql(
+					`DELETE FROM test.SqlBigintAccount WHERE category = 'r' AND ${column} IN (1000000000000000100)`
+				);
+				assert.deepStrictEqual(result.deleted_hashes, [32]);
+				assert.deepStrictEqual(ids((await stored(Account, ['id'])).filter((row) => row.id > 30)), [31]);
 			});
 		}
 
@@ -290,6 +344,26 @@ describe('BigInt values on the v2 SQL engine', function () {
 				tied.map((row) => row.id),
 				[16, 15, 14, 13, 12, 11, 17]
 			);
+		});
+
+		it('ORDER BY on an indexed BigInt column agrees with the unindexed order', async () => {
+			for (const direction of ['ASC', 'DESC']) {
+				const indexed = await sql(
+					`SELECT id FROM test.SqlBigintAccount WHERE bigIndexed >= '-100' AND id < 10 ORDER BY bigIndexed ${direction}`
+				);
+				const unindexed = await sql(
+					`SELECT id FROM test.SqlBigintAccount WHERE category = 'a' AND big >= '-100' ORDER BY big ${direction}`
+				);
+				const expected = direction === 'ASC' ? [1, 2, 3, 4, 5, 6, 7] : [7, 6, 5, 4, 3, 2, 1];
+				assert.deepStrictEqual(
+					indexed.map((row) => row.id),
+					expected
+				);
+				assert.deepStrictEqual(
+					unindexed.map((row) => row.id),
+					expected
+				);
+			}
 		});
 
 		it('ORDER BY orders BigInt and number values of one column together', async () => {
