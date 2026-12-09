@@ -44,7 +44,6 @@ const UNREAD = [
 	["= '1e0'", [42]],
 ];
 
-// [predicate on the BigInt column, ids it selects]
 const PREDICATES = [
 	['big < 50', [1, 2]],
 	['big <= 50', [1, 2, 3]],
@@ -543,12 +542,14 @@ describe('BigInt values on the v2 SQL engine', function () {
 			}
 		});
 
-		it('a one-item IN list of a blank string on an indexed number column selects no row', async () => {
+		it("a one-item IN list of a blank string or 'null' on an indexed number column selects no row", async () => {
 			for (const predicate of [
 				"countIndexed IN ('')",
 				"countIndexed IN ('  ')",
 				"amountIndexed IN ('')",
 				"amountIndexed IN ('  ')",
+				"countIndexed IN ('null')",
+				"amountIndexed IN ('null')",
 			]) {
 				const rows = await sql(`SELECT id FROM test.SqlBigintAmount WHERE category = 'a' AND ${predicate}`);
 				assert.deepStrictEqual(rows, [], predicate);
