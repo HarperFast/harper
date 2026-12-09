@@ -63,6 +63,7 @@ const { dirname, join } = require('path');
 const { pack } = require('../packageBindings.mts').packageBindings('msgpackr');
 const { randomBytes } = require('crypto');
 const { waitFor } = require('../waitFor.js');
+const { collideNextFile } = require('./fixtures/blobSlotCollision.js');
 const env = require('#src/utility/environment/environmentManager');
 const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
 
@@ -88,19 +89,6 @@ describe('Blob test', () => {
 			],
 		});
 	});
-	/** Make the next file saved share `fileId`'s slot of the shared hold table, and return its file id. */
-	function collideNextFile(store, fileId) {
-		const { slot } = getBlobHoldStateForTesting(store, fileId);
-		const allocator = new BigInt64Array(store.getUserSharedBuffer('blob-file-id', new ArrayBuffer(8)));
-		const next = Atomics.load(allocator, 0);
-		let collision = next;
-		while (getBlobHoldStateForTesting(store, collision.toString(16)).slot !== slot) {
-			collision++;
-			assert.ok(collision - next < 1000000n, 'find a collision without allocating files');
-		}
-		assert.equal(Atomics.compareExchange(allocator, 0, next, collision), next);
-		return collision.toString(16);
-	}
 	/** Resolves once every reclamation queued before it has been decided: the queue drains in order. */
 	async function reclamationBarrier(id) {
 		const barrier = await createBlob(randomBytes(20000));
@@ -590,13 +578,14 @@ describe('Blob test', () => {
 		await deleteBlobAndWait(blob);
 	});
 	it('a reference to another file in the same hold slot does not cancel a queued reclamation (#5309)', async () => {
-		// long enough that the colliding write below lands inside the superseded file's window
-		setDeletionDelay(300);
+		setDeletionDelay(0);
 		const store = BlobTest.primaryStore.rootStore;
 		const first = await createBlob(randomBytes(20000));
 		await BlobTest.put({ id: 530901, blob: first });
 		const firstPath = getFilePathForBlob(first);
-		await BlobTest.put({ id: 530901, blob: await createBlob(randomBytes(20000)) }); // supersedes: first is queued
+		// held, so nothing but a cancellation can decide the reclamation before the colliding write lands
+		const release = holdBlobFile(first);
+		await BlobTest.put({ id: 530901, blob: await createBlob(randomBytes(20000)) });
 		assert.equal(getBlobHoldStateForTesting(store, getFileId(first)).pendingReclamation, true);
 
 		const collision = collideNextFile(store, getFileId(first));
@@ -608,13 +597,15 @@ describe('Blob test', () => {
 			getBlobHoldStateForTesting(store, collision).slot,
 			getBlobHoldStateForTesting(store, getFileId(first)).slot
 		);
+		assert.ok(existsSync(firstPath));
 
-		await reclamationBarrier(530903);
+		release();
 		await waitFor(() => !existsSync(firstPath), {
+			timeout: 8000,
 			message: 'the superseded file is reclaimed despite the reference to a colliding file',
 		});
 		assert.deepEqual(Buffer.from(await (await BlobTest.get(530902)).blob.bytes()), payload);
-		assert.equal(getBlobHoldStateForTesting(store, getFileId(first)).watches, 0);
+		await waitFor(() => getBlobHoldStateForTesting(store, getFileId(first)).watches === 0);
 
 		await BlobTest.delete(530901);
 		await BlobTest.delete(530902);
@@ -656,7 +647,7 @@ describe('Blob test', () => {
 		await waitFor(() => !existsSync(filePath), {
 			message: 'the later supersession is not swallowed by the earlier reference',
 		});
-		assert.equal(state.watches, 0);
+		await waitFor(() => state.watches === 0);
 
 		await BlobTest.delete(530907);
 		setDeletionDelay(500);
@@ -670,11 +661,20 @@ describe('Blob test', () => {
 		const second = state.watch();
 		assert.equal(first.registered, true);
 		assert.equal(state.watches, 1, 'one thread shares one watch per file');
-		for (const spelling of ['0' + fileId, fileId.toUpperCase(), fileId + ' ', '0x' + fileId]) {
+		for (const spelling of [
+			'0' + fileId,
+			fileId.toUpperCase(),
+			fileId + ' ',
+			'0x' + fileId,
+			'-' + fileId,
+			'-1',
+			'-2',
+		]) {
 			assert.equal(getBlobHoldStateForTesting(store, spelling).watch().registered, false, spelling);
 			getBlobHoldStateForTesting(store, spelling).reference();
 		}
 		assert.equal(first.referenced(), false, 'another spelling is another path, not a reference to this file');
+		assert.equal(state.watches, 1);
 
 		state.reference();
 		assert.equal(first.referenced(), true);
@@ -707,11 +707,71 @@ describe('Blob test', () => {
 		release();
 		assert.equal(getBlobHoldStateForTesting(store, getFileId(blob)).pendingReclamation, true);
 		await waitFor(() => !existsSync(filePath), { message: 'the captured file is reclaimed once released' });
-		assert.equal(getBlobHoldStateForTesting(store, getFileId(blob)).watches, 0);
+		await waitFor(() => getBlobHoldStateForTesting(store, getFileId(blob)).watches === 0);
 
 		await BlobTest.delete(530909);
 		await BlobTest.delete(530910);
 		await deleteBlobAndWait(other);
+		setDeletionDelay(500);
+	});
+	it('a reference that lands while a capture is being released keeps the file (#5309)', async () => {
+		setDeletionDelay(0);
+		const store = BlobTest.primaryStore.rootStore;
+		const blob = await createBlob(randomBytes(20000));
+		await BlobTest.put({ id: 530912, blob });
+		const filePath = getFilePathForBlob(blob);
+		const state = getBlobHoldStateForTesting(store, getFileId(blob));
+		const release = captureBlobReclamation({ blob });
+		// queueBlobReclamation reads the clock between the release's check and the entry's baseline
+		const now = Date.now;
+		let references = 0;
+		Date.now = () => {
+			if (references++ === 0) state.reference();
+			return now();
+		};
+		try {
+			release();
+		} finally {
+			Date.now = now;
+		}
+		assert.equal(references > 0, true);
+		await reclamationBarrier(530913);
+		assert.ok(existsSync(filePath), 'the reference is not absorbed into the queued entry');
+		assert.equal(state.watches, 0);
+
+		await BlobTest.delete(530912);
+		await deleteBlobAndWait(blob);
+		setDeletionDelay(500);
+	});
+	it('reports a file it could not watch as kept, not as reclaimed', async () => {
+		setDeletionDelay(0);
+		const Unwatchable = table({
+			table: 'Unwatchable',
+			database: 'blobUnwatchable',
+			attributes: [
+				{ name: 'id', isPrimaryKey: true },
+				{ name: 'blob', type: 'Blob' },
+			],
+		});
+		const store = Unwatchable.primaryStore.rootStore;
+		const blob = await createBlob(randomBytes(20000));
+		await Unwatchable.put({ id: 1, blob });
+		const filePath = getFilePathForBlob(blob);
+		const getUserSharedBuffer = store.getUserSharedBuffer;
+		store.getUserSharedBuffer = function (key, ...rest) {
+			if (String(key).startsWith('blob-watch')) throw new Error('registry unavailable');
+			return getUserSharedBuffer.call(this, key, ...rest);
+		};
+		try {
+			await assert.rejects(deleteBlobAndWait(blob), /could not be watched/);
+		} finally {
+			store.getUserSharedBuffer = getUserSharedBuffer;
+		}
+		assert.ok(existsSync(filePath), 'an unwatched file is never unlinked as unreferenced');
+		assert.equal(getBlobHoldStateForTesting(store, getFileId(blob)).pendingReclamation, false);
+
+		await deleteBlobAndWait(blob);
+		assert.equal(existsSync(filePath), false, 'a later reclamation that can watch the file reclaims it');
 		setDeletionDelay(500);
 	});
 	it('a capture that is never released gives its watch back', async () => {
