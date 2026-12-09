@@ -8653,8 +8653,8 @@ export function makeTable(options): TableResourceClass {
 						}
 					}
 					function writeCommit(storeRecord: boolean) {
-						// A rebuilt record is as local as the head whose patches it holds; only the logged delete is as
-						// local as the delete.
+						// A record rebuilt from newer patches is as local as the head that holds them, as in order; only
+						// the logged delete is as local as the delete. A removal with no such patch is `_writeDelete`'s.
 						const rowLocalOnly = asDelete
 							? (priorStaged ?? existingEntry).metadataFlags & LOCAL_ONLY
 							: options?.localOnly
