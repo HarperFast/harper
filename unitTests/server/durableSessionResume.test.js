@@ -2199,8 +2199,9 @@ describe('MQTT QoS 2 exactly-once exchanges', function () {
 		Resources.resources.set(name, SlowPublish, { mqtt: true }, true);
 		const open = mqttListener();
 		const clientId = `qos2-closing-two-${name}`;
+		// one topic each: a connection's publishes to one topic commit one at a time
 		const publish = (messageId, dup) =>
-			generate({ cmd: 'publish', topic: `${name}/m`, payload: '{"value":1}', qos: 2, messageId, dup }, v5);
+			generate({ cmd: 'publish', topic: `${name}/m${messageId}`, payload: '{"value":1}', qos: 2, messageId, dup }, v5);
 		const first = await openConnected(open, clientId);
 		first.handlers.message(publish(5, false));
 		first.handlers.message(publish(6, false));
