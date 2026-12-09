@@ -583,23 +583,25 @@ describe('Blob test', () => {
 		const first = await createBlob(randomBytes(20000));
 		await BlobTest.put({ id: 530901, blob: first });
 		const firstPath = getFilePathForBlob(first);
-		// held, so nothing but a cancellation can decide the reclamation before the colliding write lands
-		const release = holdBlobFile(first);
-		await BlobTest.put({ id: 530901, blob: await createBlob(randomBytes(20000)) });
-		assert.equal(getBlobHoldStateForTesting(store, getFileId(first)).pendingReclamation, true);
-
-		const collision = collideNextFile(store, getFileId(first));
 		const payload = randomBytes(20000);
 		const second = await createBlob(payload);
-		await BlobTest.put({ id: 530902, blob: second });
-		assert.equal(getFileId(second), collision);
-		assert.equal(
-			getBlobHoldStateForTesting(store, collision).slot,
-			getBlobHoldStateForTesting(store, getFileId(first)).slot
-		);
-		assert.ok(existsSync(firstPath));
+		// held, so nothing but a cancellation can decide the reclamation before the colliding write lands
+		const release = holdBlobFile(first);
+		try {
+			await BlobTest.put({ id: 530901, blob: await createBlob(randomBytes(20000)) });
+			assert.equal(getBlobHoldStateForTesting(store, getFileId(first)).pendingReclamation, true);
 
-		release();
+			const collision = collideNextFile(store, getFileId(first));
+			await BlobTest.put({ id: 530902, blob: second });
+			assert.equal(getFileId(second), collision);
+			assert.equal(
+				getBlobHoldStateForTesting(store, collision).slot,
+				getBlobHoldStateForTesting(store, getFileId(first)).slot
+			);
+			assert.ok(existsSync(firstPath));
+		} finally {
+			release();
+		}
 		await waitFor(() => !existsSync(firstPath), {
 			timeout: 8000,
 			message: 'the superseded file is reclaimed despite the reference to a colliding file',
@@ -619,7 +621,7 @@ describe('Blob test', () => {
 		// resolved before the supersession, the way a concurrent request would hold it
 		const held = await BlobTest.get(530904);
 		const filePath = getFilePathForBlob(held.blob);
-		await BlobTest.put({ id: 530904, blob: await createBlob(randomBytes(20000)) }); // supersedes: the file is queued
+		await BlobTest.put({ id: 530904, blob: await createBlob(randomBytes(20000)) });
 		await BlobTest.put({ id: 530905, blob: held.blob });
 
 		await reclamationBarrier(530906);
@@ -636,7 +638,7 @@ describe('Blob test', () => {
 		await BlobTest.put({ id: 530907, blob: await createBlob(randomBytes(20000)) });
 		const held = await BlobTest.get(530907);
 		const filePath = getFilePathForBlob(held.blob);
-		await BlobTest.put({ id: 530907, blob: await createBlob(randomBytes(20000)) }); // supersedes: the file is queued
+		await BlobTest.put({ id: 530907, blob: await createBlob(randomBytes(20000)) });
 		const state = getBlobHoldStateForTesting(store, getFileId(held.blob));
 		// Another worker's record references the file again, and that record is then superseded here
 		// before the first reclamation has drained.
@@ -698,12 +700,6 @@ describe('Blob test', () => {
 		await BlobTest.put({ id: 530910, blob: other });
 		assert.equal(getFileId(other), collision);
 
-		release(new Set([getFileId(blob)]));
-		assert.equal(
-			getBlobHoldStateForTesting(store, getFileId(blob)).pendingReclamation,
-			false,
-			'a retained file is not queued'
-		);
 		release();
 		assert.equal(getBlobHoldStateForTesting(store, getFileId(blob)).pendingReclamation, true);
 		await waitFor(() => !existsSync(filePath), { message: 'the captured file is reclaimed once released' });
@@ -774,15 +770,38 @@ describe('Blob test', () => {
 		assert.equal(existsSync(filePath), false, 'a later reclamation that can watch the file reclaims it');
 		setDeletionDelay(500);
 	});
-	it('a capture that is never released gives its watch back', async () => {
+	it('a capture ends its watch on a file it is told to retain, and when its walk fails', async () => {
 		const store = BlobTest.primaryStore.rootStore;
 		const blob = await createBlob(randomBytes(20000));
 		await BlobTest.put({ id: 530911, blob });
 		const state = getBlobHoldStateForTesting(store, getFileId(blob));
+		const release = captureBlobReclamation({ blob });
+		assert.equal(state.watches, 1);
+		release(new Set([getFileId(blob)]));
+		assert.equal(state.pendingReclamation, false);
+		assert.equal(state.watches, 0);
+		release();
+		assert.equal(state.pendingReclamation, false, 'a release decides each file once');
+
+		const failing = {
+			blob,
+			get later() {
+				throw new Error('walk failed');
+			},
+		};
+		assert.throws(() => captureBlobReclamation(failing), /walk failed/);
+		assert.equal(state.watches, 0);
+
+		await BlobTest.delete(530911);
+		await deleteBlobAndWait(blob);
+	});
+	it('a capture that is never released gives its watch back', async () => {
+		const store = BlobTest.primaryStore.rootStore;
+		const blob = await createBlob(randomBytes(20000));
+		await BlobTest.put({ id: 530914, blob });
+		const state = getBlobHoldStateForTesting(store, getFileId(blob));
 		(() => {
 			captureBlobReclamation({ blob });
-			// a release that retains the file leaves it watched for a later call that never comes
-			captureBlobReclamation({ blob })(new Set([getFileId(blob)]));
 		})();
 		assert.equal(state.watches, 1);
 		await waitFor(
@@ -790,9 +809,9 @@ describe('Blob test', () => {
 				global.gc();
 				return state.watches === 0;
 			},
-			{ timeout: 10000, interval: 50, message: 'the abandoned captures release their watch when collected' }
+			{ timeout: 10000, interval: 50, message: 'the abandoned capture releases its watch when collected' }
 		);
-		await BlobTest.delete(530911);
+		await BlobTest.delete(530914);
 		await deleteBlobAndWait(blob);
 	});
 	it('reports a retryable refusal for an unrelated blob in a claimed hash slot', async () => {
