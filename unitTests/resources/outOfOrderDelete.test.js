@@ -351,7 +351,6 @@ for (const loadAsInstance of [true, false]) {
 				);
 			});
 
-			// a replicated write carries the expiry its writer computed
 			for (const order of permutations([0, 1, 2])) {
 				it(`keeps the expiry the newest write carried: arrival ${order.join(',')}`, async () => {
 					const id = `expiring-${order.join('-')}`;
@@ -474,6 +473,30 @@ for (const loadAsInstance of [true, false]) {
 					assert.strictEqual(entry.expiresAt, until + 5000);
 				});
 			}
+
+			it('sends a late delete to the table source once and never the rebuilt record', async () => {
+				const Sourced = table({
+					table: `Sourced${loadAsInstance}`,
+					database: 'outOfOrderDelete',
+					attributes: [{ name: 'id', isPrimaryKey: true }],
+					audit: true,
+				});
+				Sourced.loadAsInstance = loadAsInstance;
+				const sent = [];
+				Sourced.sourcedFrom({
+					get() {},
+					put: (id) => void sent.push(`put ${id}`),
+					patch: (id) => void sent.push(`patch ${id}`),
+					delete: (id) => void sent.push(`delete ${id}`),
+				});
+				const id = 'sourced';
+				const timestamp = (nextTimestamp += 1000);
+				await Sourced.put(id, { score: 100 }, { timestamp });
+				await Sourced.patch(id, { score: add(5) }, { timestamp: timestamp + 2 });
+				await Sourced.delete(id, { timestamp: timestamp + 1 });
+				assert.deepStrictEqual(sent, ['put sourced', 'patch sourced', 'delete sourced']);
+				assert.deepStrictEqual({ ...Sourced.primaryStore.getEntry(id).value }, { id, score: 5 });
+			});
 
 			it('keeps the skip for a record placed by a residency function', async () => {
 				Placed.setResidency(() => [server.hostname, 'another-node']);

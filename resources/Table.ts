@@ -8572,7 +8572,7 @@ export function makeTable(options): TableResourceClass {
 						const headFieldExpiresAt = fieldExpiresAtMs(existingRecord);
 						if (
 							Object.is(fieldExpiresAtMs(recordToStore), headFieldExpiresAt) ||
-							// a deadline the erased record's own field did not set came with a write the delete keeps
+							// not the erased field's deadline, so one a write the delete keeps brought
 							(asDelete && headExpiresAt !== headFieldExpiresAt)
 						) {
 							auditExpiresAt = expiresAt;
