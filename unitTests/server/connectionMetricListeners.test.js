@@ -43,8 +43,21 @@ function webSocketListener(handleApplication, options) {
 function webSocket() {
 	const rawSocket = new EventEmitter();
 	rawSocket.remoteAddress = '127.0.0.1';
-	const ws = { handlers: {}, _socket: rawSocket, close() {}, terminate() {}, destroy() {}, send() {} };
-	ws.on = (event, handler) => (ws.handlers[event] = handler);
+	const ws = Object.assign(new EventEmitter(), {
+		readyState: 1,
+		_socket: rawSocket,
+		close() {
+			ws.readyState = 3;
+		},
+		terminate() {
+			ws.readyState = 3;
+		},
+		destroy() {},
+		send() {},
+	});
+	ws.once('close', () => {
+		ws.readyState = 3;
+	});
 	return ws;
 }
 
@@ -64,7 +77,7 @@ async function closedConnection(listener, protocol) {
 	const ws = webSocket();
 	const request = upgradeRequest(protocol);
 	const handled = listener(ws, request, Promise.resolve({ status: 200 }), () => {});
-	ws.handlers.close();
+	ws.emit('close');
 	await handled;
 	return { ws: new WeakRef(ws), request: new WeakRef(request) };
 }

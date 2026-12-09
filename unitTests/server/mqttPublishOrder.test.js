@@ -51,11 +51,24 @@ function mqttListener() {
 	const server = { ws: (fn) => ((listener = fn), []), socket: () => ({}), mqtt };
 	handleApplication({ options: { getAll: () => ({ webSocket: {} }) }, server });
 	return () => {
-		const socket = { sends: [], handlers: {}, _socket: { remoteAddress: '127.0.0.1' } };
-		socket.close = () => {};
-		socket.terminate = () => setImmediate(() => socket.handlers.close?.());
-		socket.send = (message) => socket.sends.push(message);
-		socket.on = (event, handler) => (socket.handlers[event] = handler);
+		const socket = Object.assign(new EventEmitter(), {
+			sends: [],
+			readyState: 1,
+			_socket: { remoteAddress: '127.0.0.1' },
+			close() {
+				socket.readyState = 3;
+			},
+			terminate() {
+				socket.readyState = 3;
+				setImmediate(() => socket.emit('close'));
+			},
+			send(message) {
+				socket.sends.push(message);
+			},
+		});
+		socket.once('close', () => {
+			socket.readyState = 3;
+		});
 		const headers = { 'sec-websocket-protocol': 'mqtt' };
 		listener(
 			socket,
@@ -78,7 +91,7 @@ async function connect(open, { clientId = `publish-order-${++sequence}`, clean =
 		for (const sent of socket.sends) parser.parse(sent);
 		return packets;
 	};
-	socket.handlers.message(generate({ cmd: 'connect', protocolId: 'MQTT', protocolVersion: 5, clientId, clean }));
+	socket.emit('message', generate({ cmd: 'connect', protocolId: 'MQTT', protocolVersion: 5, clientId, clean }));
 	await waitFor(() => parse().some((packet) => packet.cmd === 'connack'), { message: 'no CONNACK' });
 	const session = [...sessions].find((registered) => !registeredBefore.has(registered));
 	let messageId = 0;
@@ -101,7 +114,7 @@ async function connect(open, { clientId = `publish-order-${++sequence}`, clean =
 					retain: false,
 				});
 			});
-			socket.handlers.message(Buffer.concat(packets));
+			socket.emit('message', Buffer.concat(packets));
 			return ids;
 		},
 		acknowledgement(id) {
@@ -250,7 +263,7 @@ describe('MQTT publishes from one connection to one topic (harper#4614)', functi
 		const [first, queued] = client.publish({ topic, value: 'first', qos: 2 }, { topic, value: 'queued', qos: 2 });
 		await waitFor(() => started.length === 1);
 		const ended = client.session;
-		client.socket.handlers.close();
+		client.socket.emit('close');
 		const sentBeforeClose = client.socket.sends.length;
 		started[0].commit();
 		await ended.writes;
@@ -278,7 +291,7 @@ describe('MQTT publishes from one connection to one topic (harper#4614)', functi
 		const [, queued] = client.publish({ topic, value: 'slow', qos: 1 }, { topic, value: 'queued', qos: 2 });
 		await waitFor(() => started.length === 1);
 		const ended = client.session;
-		client.socket.handlers.close();
+		client.socket.emit('close');
 		// well inside the five seconds the final save gives a QoS 2 publish that is committing
 		await waitFor(() => ended.sealed, { message: 'the final save waited for a publish that had not started' });
 		const resumed = await connect(open, { clientId, clean: false });
@@ -318,6 +331,6 @@ describe('MQTT publishes from one connection to one topic (harper#4614)', functi
 			sentAtEnd,
 			'an acknowledgement was sent after the connection closed'
 		);
-		client.socket.handlers.close();
+		client.socket.emit('close');
 	});
 });
