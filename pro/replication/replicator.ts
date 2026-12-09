@@ -478,7 +478,8 @@ let sweepingOnSchemaEvents = false;
 export function retireClosedSubscriptionsOnSchemaEvents(subscriptions: Map<string, any>): void {
 	if (!sweepingOnSchemaEvents) {
 		sweepingOnSchemaEvents = true;
-		schemaHandler.addListener(() => {
+		schemaHandler.addListener((message) => {
+			if (!message?.restorePhase) return;
 			for (const reference of sweptSubscriptionMaps) {
 				const swept = reference.deref();
 				if (swept) retireClosedDatabaseSubscriptions(swept);

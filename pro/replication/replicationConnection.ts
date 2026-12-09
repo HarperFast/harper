@@ -7995,7 +7995,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	}
 	/**
 	 * A closed queue takes an event without calling its onCommit or onFailure, so the event's marks stay pending and
-	 * a cursor removal it carried goes back in line. The cached subscription may not be retired, so the replacement the
+	 * a cursor removal it carried goes back in line. The cached subscription might not be retired, so the replacement the
 	 * database now holds, if any, is taken explicitly, and a placeholder is adopted once it resolves: nothing marks it
 	 * retired, so the retries would otherwise keep reading the placeholder.
 	 */
