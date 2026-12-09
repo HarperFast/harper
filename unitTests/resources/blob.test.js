@@ -823,8 +823,21 @@ describe('Blob test', () => {
 		assert.equal(state.pendingReclamation, false, 'the second field does not absorb the reference');
 		assert.equal(state.watches, 0);
 
+		// every instance of a reclaimed file is tombstoned, not only the first one captured
+		setDeletionDelay(0);
+		try {
+			const decoded = (await BlobTest.get(530911)).blob;
+			assert.notEqual(decoded, blob);
+			const filePath = getFilePathForBlob(blob);
+			captureBlobReclamation({ blob, decoded })();
+			await waitFor(() => !existsSync(filePath));
+			for (const instance of [blob, decoded]) {
+				await assert.rejects(async () => BlobTest.put({ id: 530911, blob: instance }), /discarded/);
+			}
+		} finally {
+			setDeletionDelay(500);
+		}
 		await BlobTest.delete(530911);
-		await deleteBlobAndWait(blob);
 	});
 	it('a capture that is never released gives its watch back', async () => {
 		const store = BlobTest.primaryStore.rootStore;
