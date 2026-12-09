@@ -251,7 +251,13 @@ describe('BigInt values on the v2 SQL engine', function () {
 		it('a statement only a bound the BigInt index does not answer would drive is refused, not run on legacy', async () => {
 			const before = (await stored(Account, ['id'])).length;
 			for (const engine of ['new', 'auto']) {
-				for (const predicate of ["bigIndexed = '1e2'", 'bigIndexed < 9.5', "bigIndexed IN ('')", 'bigIndexed = true']) {
+				for (const predicate of [
+					"bigIndexed = '1e2'",
+					'bigIndexed < 9.5',
+					"bigIndexed IN ('')",
+					'bigIndexed IN (NULL)',
+					'bigIndexed = true',
+				]) {
 					for (const statement of [
 						`SELECT id FROM test.SqlBigintAccount WHERE ${predicate}`,
 						`DELETE FROM test.SqlBigintAccount WHERE ${predicate} OR bigIndexed = 9`,
@@ -506,6 +512,35 @@ describe('BigInt values on the v2 SQL engine', function () {
 			assert.deepStrictEqual(await probing('n.amount = b.bigIndexed'), byValue);
 			assert.deepStrictEqual(await probing('n.code = b.big'), []);
 			assert.deepStrictEqual(await probing('n.code = b.bigIndexed'), []);
+		});
+
+		it('an index join answers a BigInt key no value of the indexed column can equal with no match', async () => {
+			await Account.put({ id: 61, category: 'p', big: 10n ** 21n, label: 'seed' });
+			await Account.put({ id: 62, category: 'p', big: TWO_53 + 1n, label: 'seed' });
+			try {
+				for (const column of ['countIndexed', 'amountIndexed', 'amount']) {
+					const rows = await sql(
+						`SELECT b.id AS account FROM test.SqlBigintAccount b INNER JOIN test.SqlBigintAmount n ON b.big = n.${column} WHERE b.category = 'p' AND n.category = 'a'`
+					);
+					assert.deepStrictEqual(rows, [], column);
+				}
+			} finally {
+				await Account.delete(61);
+				await Account.delete(62);
+			}
+		});
+
+		it('a one-item IN list of a blank string on an indexed number column selects no row', async () => {
+			for (const predicate of [
+				"countIndexed IN ('')",
+				"countIndexed IN ('  ')",
+				"amountIndexed IN ('')",
+				"amountIndexed IN ('  ')",
+			]) {
+				const rows = await sql(`SELECT id FROM test.SqlBigintAmount WHERE category = 'a' AND ${predicate}`);
+				assert.deepStrictEqual(rows, [], predicate);
+			}
+			assert.deepStrictEqual(ids(await sql(`SELECT id FROM test.SqlBigintAmount WHERE amountIndexed IN (9)`)), [2]);
 		});
 
 		it('a hash join of two BigInt columns keeps adjacent values beyond 2^53 apart', async () => {

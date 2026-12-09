@@ -50,6 +50,14 @@ export function readText(text: string): TextReading {
 	return { text, n, blank: n === 0 && text.trim() === '' };
 }
 
+export type TextReader = (text: string) => TextReading;
+
+/** Keeps its last reading: one operand of a statement is the same literal, or often the same value, row after row. */
+export function textReader(): TextReader {
+	let last: TextReading | undefined;
+	return (text) => (last !== undefined && last.text === text ? last : (last = readText(text)));
+}
+
 /** NaN when the string spells no number. */
 export function compareBigintToText(big: bigint, reading: TextReading): number {
 	if (reading.n !== reading.n) return Number.NaN;
@@ -101,32 +109,32 @@ export function strictEquals(a: unknown, b: unknown): boolean {
 	return typeof b === 'bigint' && typeof a === 'number' && compareNumeric(a, b) === 0;
 }
 
-export function looseEquals(a: unknown, b: unknown, aText?: TextReading, bText?: TextReading): boolean {
+export function looseEquals(a: unknown, b: unknown, readA = readText, readB = readText): boolean {
 	if (a === b) return true;
 	if (typeof a === 'number' && typeof b === 'string') return a === stringToNumber(b);
 	if (typeof a === 'string' && typeof b === 'number') return stringToNumber(a) === b;
-	if (typeof a === 'bigint') return equalsBigint(a, b, bText);
-	if (typeof b === 'bigint') return equalsBigint(b, a, aText);
+	if (typeof a === 'bigint') return equalsBigint(a, b, readB);
+	if (typeof b === 'bigint') return equalsBigint(b, a, readA);
 	return false;
 }
 
-function equalsBigint(a: bigint, b: unknown, bText: TextReading | undefined): boolean {
+function equalsBigint(a: bigint, b: unknown, read: TextReader): boolean {
 	if (typeof b === 'number') return compareNumeric(a, b) === 0;
 	if (typeof b !== 'string') return false;
-	const reading = bText ?? readText(b);
+	const reading = read(b);
 	return !reading.blank && compareBigintToText(a, reading) === 0;
 }
 
 /** NaN when the two values have no order. */
-export function compareValues(a: unknown, b: unknown, aText?: TextReading, bText?: TextReading): number {
+export function compareValues(a: unknown, b: unknown, readA = readText, readB = readText): number {
 	if (typeof a === 'number' && typeof b === 'number') {
 		const difference = a - b;
 		// Infinity - Infinity is NaN, but equal infinities are ordered
 		return difference === difference ? difference : compareNumeric(a, b);
 	}
 	if (typeof a === 'string' && typeof b === 'string') return a < b ? -1 : a > b ? 1 : 0;
-	if (typeof a === 'bigint' && typeof b === 'string') return orderBigintAndText(a, bText ?? readText(b));
-	if (typeof b === 'bigint' && typeof a === 'string') return -orderBigintAndText(b, aText ?? readText(a));
+	if (typeof a === 'bigint' && typeof b === 'string') return orderBigintAndText(a, readB(b));
+	if (typeof b === 'bigint' && typeof a === 'string') return -orderBigintAndText(b, readA(a));
 	const ax = ordinal(a);
 	const bx = ordinal(b);
 	if (ax === ax && bx === bx) return compareNumeric(ax, bx);
@@ -188,16 +196,17 @@ function keyOf(value: unknown, property: string | number, ancestors: object[] | 
 	return undefined;
 }
 
-// JSON.stringify reaches no bigint in such a value, and no toJSON but a Date's own, so its text is the walker's.
-// One key scans NATIVE_SCAN_LIMIT containers at most: a cycle spends them, and the walker then reports it.
+// JSON.stringify reaches no bigint in such a value, and no toJSON but a Date's or Buffer's own, so its text is
+// the walker's. One key scans NATIVE_SCAN_LIMIT containers at most: a cycle spends them, and the walker reports it.
 function serializesNatively(root: object): boolean {
+	if (root instanceof Date || ArrayBuffer.isView(root)) return isNativeLeaf(root);
 	let pending: object[] | undefined;
 	for (let container: object | undefined = root; container !== undefined; container = pending?.pop()) {
 		if ((container as { toJSON?: unknown }).toJSON !== undefined) return false;
 		if (Array.isArray(container)) {
 			for (let i = 0; i < container.length; i++) {
 				const element: unknown = container[i];
-				if (isJsonScalar(element)) continue;
+				if (isNativeLeaf(element)) continue;
 				if (typeof element !== 'object' || --scansLeft < 0) return false;
 				(pending ??= []).push(element as object);
 			}
@@ -207,7 +216,7 @@ function serializesNatively(root: object): boolean {
 		if (prototype !== Object.prototype && prototype !== null) return false;
 		for (const name in container) {
 			const member = (container as Record<string, unknown>)[name];
-			if (isJsonScalar(member)) continue;
+			if (isNativeLeaf(member)) continue;
 			if (typeof member !== 'object' || --scansLeft < 0) return false;
 			(pending ??= []).push(member as object);
 		}
@@ -215,10 +224,13 @@ function serializesNatively(root: object): boolean {
 	return true;
 }
 
-function isJsonScalar(value: unknown): boolean {
+function isNativeLeaf(value: unknown): boolean {
 	const type = typeof value;
 	if (type === 'string' || type === 'number' || type === 'boolean' || value == null) return true;
-	return value instanceof Date && value.toJSON === Date.prototype.toJSON;
+	if (value instanceof Date) return value.toJSON === Date.prototype.toJSON;
+	if (!ArrayBuffer.isView(value) || value instanceof BigInt64Array || value instanceof BigUint64Array) return false;
+	const { toJSON } = value as { toJSON?: unknown };
+	return toJSON === undefined || toJSON === Buffer.prototype.toJSON;
 }
 
 function objectKey(value: object, property: string | number, ancestors: object[] | undefined): string | undefined {
