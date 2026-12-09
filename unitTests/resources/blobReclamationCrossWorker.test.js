@@ -165,15 +165,19 @@ describe('blob reclamation across worker threads', function () {
 
 	it('a worker that exits withdraws its watches', async () => {
 		const exiting = fixtureWorker();
-		await exiting.call('init', { table: Blobs.tableName, deletionDelay: DELETION_DELAY });
-		const fileId = (2 ** 44 + 5309).toString(16);
-		const { reports } = await exiting.call('watch', { fileIds: [fileId] });
-		assert.equal(reports[0].registered, true);
-		const state = getBlobHoldStateForTesting(store, fileId);
-		assert.equal(state.watches, 1);
-		await exiting.call('exit');
-		await exiting.exited;
-		assert.equal(state.watches, 0);
+		try {
+			await exiting.call('init', { table: Blobs.tableName, deletionDelay: DELETION_DELAY });
+			const fileId = (2 ** 44 + 5309).toString(16);
+			const { reports } = await exiting.call('watch', { fileIds: [fileId] });
+			assert.equal(reports[0].registered, true);
+			const state = getBlobHoldStateForTesting(store, fileId);
+			assert.equal(state.watches, 1);
+			await exiting.call('exit');
+			await exiting.exited;
+			assert.equal(state.watches, 0);
+		} finally {
+			await exiting.worker.terminate();
+		}
 	});
 
 	it('an encoder finds a watch another thread registered in a segment it has not opened', async () => {
@@ -187,15 +191,16 @@ describe('blob reclamation across worker threads', function () {
 		// File ids no real file has: enough to fill every bucket of the first segment on the worker.
 		const base = 2 ** 40;
 		const fileIds = Array.from({ length: 16384 }, (_, index) => (base + index).toString(16));
-		const { reports } = await worker.call('watch', { fileIds });
-		assert.ok(reports.every((report) => report.registered));
-		assert.ok(reports.some((report) => report.segment > 0));
-
 		// held, so the worker cannot reclaim the file before this thread's writes are done
 		const { table: holds, slot } = getBlobHoldStateForTesting(store, fileId);
-		Atomics.add(holds, slot, 1);
 		const copyId = newId();
+		let holding = false;
 		try {
+			const { reports } = await worker.call('watch', { fileIds });
+			assert.ok(reports.every((report) => report.registered));
+			assert.ok(reports.some((report) => report.segment > 0));
+			Atomics.add(holds, slot, 1);
+			holding = true;
 			await worker.call('put', { key: id });
 			const watched = (await worker.call('watch', { fileIds: [fileId] })).reports[0];
 			assert.ok(watched.segment > 0, 'the file is watched outside the first segment');
@@ -217,14 +222,15 @@ describe('blob reclamation across worker threads', function () {
 
 			await Blobs.put({ id: copyId, blob: held.blob });
 			assert.equal((await worker.call('referenced', { fileId })).referenced, true);
-		} finally {
 			Atomics.sub(holds, slot, 1);
+			holding = false;
+			await worker.call('drain', { key: newId() });
+			assert.ok(existsSync(filePath), 'a file a committed record references again is kept');
+			assert.deepEqual(Buffer.from(await (await Blobs.get(copyId)).blob.bytes()), payload);
+		} finally {
+			if (holding) Atomics.sub(holds, slot, 1);
+			await worker.call('unwatch');
 		}
-		await worker.call('drain', { key: newId() });
-		assert.ok(existsSync(filePath), 'a file a committed record references again is kept');
-		assert.deepEqual(Buffer.from(await (await Blobs.get(copyId)).blob.bytes()), payload);
-
-		await worker.call('unwatch');
 		assert.equal(getBlobHoldStateForTesting(store, fileIds[0]).watches, 0);
 		await Blobs.delete(copyId);
 		await Blobs.delete(id);
