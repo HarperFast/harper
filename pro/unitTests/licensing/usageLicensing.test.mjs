@@ -271,7 +271,7 @@ describe('usage licensing', () => {
 		});
 
 		it('skips a license whose stored signature does not verify and uses the next one', async () => {
-			licenseIds.push('other-key', 'other-id', 'empty', 'not-a-string');
+			licenseIds.push('other-key', 'other-id', 'empty', 'not-a-string', 'an-object');
 			await databases.system.hdb_license.put('other-key', {
 				...signedPayload('other-key'),
 				license: signLicense(signedPayload('other-key'), { key: otherPrivateKey }),
@@ -282,6 +282,10 @@ describe('usage licensing', () => {
 			});
 			await databases.system.hdb_license.put('empty', { ...signedPayload('empty'), license: '' });
 			await databases.system.hdb_license.put('not-a-string', { ...signedPayload('not-a-string'), license: 7 });
+			await databases.system.hdb_license.put('an-object', {
+				...signedPayload('an-object'),
+				license: { toString: null },
+			});
 			assert.equal(await getActiveLicense(publicKey), undefined);
 			assert.deepStrictEqual(await reportedLicenses(), []);
 

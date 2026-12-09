@@ -196,7 +196,7 @@ function readLicense(row: StoredLicense, publicKey?: KeyObject): UsageLicense | 
 		if (signedLicense.id !== row.id) throw new InvalidLicenseError(`License is signed for ${signedLicense.id}`);
 	} catch (error) {
 		// every thread reads the licenses each minute
-		const rejectedLicense = String(row.license);
+		const rejectedLicense = typeof row.license === 'string' ? row.license : typeof row.license;
 		if (rejectedLicenses.get(row.id) !== rejectedLicense) {
 			rejectedLicenses.set(row.id, rejectedLicense);
 			logger.warn?.(`Ignoring usage license ${row.id}, its stored license does not verify:`, error.message);
