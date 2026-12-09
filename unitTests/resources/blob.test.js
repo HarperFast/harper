@@ -89,7 +89,7 @@ describe('Blob test', () => {
 			],
 		});
 	});
-	/** Resolves once every reclamation queued before it has been decided: the queue drains in order. */
+	/** Resolves once every reclamation queued before it that is not held has been decided: the queue drains in deadline order. */
 	async function reclamationBarrier(id) {
 		const barrier = await createBlob(randomBytes(20000));
 		await BlobTest.put({ id, blob: barrier });
@@ -640,8 +640,8 @@ describe('Blob test', () => {
 		const filePath = getFilePathForBlob(held.blob);
 		await BlobTest.put({ id: 530907, blob: await createBlob(randomBytes(20000)) });
 		const state = getBlobHoldStateForTesting(store, getFileId(held.blob));
-		// Another worker's record references the file again, and that record is then superseded here
-		// before the first reclamation has drained.
+		// Another worker's record references the file again, and the file is queued again here, as it is
+		// when that record is superseded, before the first reclamation has drained.
 		state.reference();
 		deleteBlob(held.blob);
 
@@ -671,12 +671,20 @@ describe('Blob test', () => {
 			'-' + fileId,
 			'-1',
 			'-2',
+			(2 ** 53).toString(16),
+			'f'.repeat(14),
+			'1' + '0'.repeat(14),
 		]) {
 			assert.equal(getBlobHoldStateForTesting(store, spelling).watch().registered, false, spelling);
 			getBlobHoldStateForTesting(store, spelling).reference();
 		}
 		assert.equal(first.referenced(), false, 'another spelling is another path, not a reference to this file');
 		assert.equal(state.watches, 1);
+		for (const boundary of ['0', Number.MAX_SAFE_INTEGER.toString(16)]) {
+			const watch = getBlobHoldStateForTesting(store, boundary).watch();
+			assert.equal(watch.registered, true, boundary);
+			watch.release();
+		}
 
 		state.reference();
 		assert.equal(first.referenced(), true);
@@ -730,8 +738,9 @@ describe('Blob test', () => {
 		} finally {
 			Date.now = now;
 		}
-		assert.equal(references > 0, true);
+		assert.equal(state.pendingReclamation, true, 'the reference landed after the check, so the file was queued');
 		await reclamationBarrier(530913);
+		assert.equal(state.pendingReclamation, false);
 		assert.ok(existsSync(filePath), 'the reference is not absorbed into the queued entry');
 		assert.equal(state.watches, 0);
 
