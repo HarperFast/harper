@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796800806119,
+  "lastUpdate": 1796804616141,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -41368,6 +41368,58 @@ window.BENCHMARK_DATA = {
           {
             "name": "workload E — Short ranges (95% scan / 5% insert)",
             "value": 3854.04,
+            "unit": "ops/sec"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Kris Zyp",
+            "username": "kriszyp",
+            "email": "kriszyp@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "20722c1f4ae188211047c3a8280c66f052c33887",
+          "message": "Stop keeping WebSocket messages from connections Harper has refused or not yet accepted (#5321)\n\n* Stop keeping WebSocket frames from connections the server has refused or not yet admitted\n\nA REST WebSocket connection's message listener was attached before the\nHTTP chain settled and stayed attached after a refusal, so a peer that\nignored the close frame could fill the incoming queue for ws's 30 s close\ntimeout and end the worker with ERR_WORKER_OUT_OF_MEMORY.\n\n- Frames that arrive before the verdict are held undecoded, bounded to\n  4 MiB or 1,024 frames (close 1009), and decoded only on admission.\n- Every refusal removes the listener, drops the held frames, and\n  terminates a peer that does not answer the close within 2 s or keeps\n  sending.\n- A frame that cannot be decoded closes its connection with 1007 instead\n  of raising an uncaught exception.\n- MQTT over WebSocket gets the same pre-verdict bound and refusal.\n\nDispatch-Task: harper-ws-refused-connection-frame-queue\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* Hold MQTT frames raw until the verdict, and stop the REST response loop on refusal\n\n- MQTT over WebSocket holds pre-verdict frames unparsed, as REST does: a\n  parsed packet costs more than its bytes and each waited on the verdict\n  in a handler of its own. A CONNECT held for a connection that went over\n  the limit is never acted on.\n- Both listeners swap to the direct handler at admission, so an admitted\n  message pays nothing for the gate.\n- REST rechecks the refusal wherever it rechecks a close, stops reading\n  when a response finishes, releases held frames when the peer leaves,\n  and uses a fixed 1007 reason.\n- The draining MQTT refusal goes through the same close.\n\nDispatch-Task: harper-ws-refused-connection-frame-queue\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* Give two more WebSocket test fakes the listener removal the close path uses\n\nDispatch-Task: harper-ws-refused-connection-frame-queue\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* Recheck the refusal after each response pull, and cover the uWS close\n\n- REST checks the refusal right after a response pull, before it\n  serializes; logs only a decode error's name, since a parser's message\n  quotes the payload.\n- MQTT stops replaying held frames once the socket is closing, and the\n  draining close has an error listener for the read window it now has.\n- Listener swaps remove before they add.\n- Tests: a uWS-backed close case, broker-side assertion that a held\n  CONNECT made no session, deadlines on every wait.\n\nDispatch-Task: harper-ws-refused-connection-frame-queue\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* Admit nothing on a socket a shutdown is already closing\n\n- REST and MQTT check the socket is still open before handing held\n  frames on; MQTT keeps the bounded listener otherwise.\n- REST closes for an undecodable message before it logs.\n- The design note names the closes that stay bare (harper#5318).\n- Tests: positive controls for the uWS close and the held MQTT CONNECT,\n  fakes report closed only once close() is called.\n\nDispatch-Task: harper-ws-refused-connection-frame-queue\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* Say where the stop-reading close applies, and what uWS does instead\n\n- Docs and release note name the closes that stop reading: a refusal\n  and the end of a response.\n- The design note records that uWS ends its side at once and delivers\n  nothing further; the uWS test asserts that.\n- The decode-failure log carries no part of the error.\n\nDispatch-Task: harper-ws-refused-connection-frame-queue\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* Say which MQTT credential rejection gets the stop-reading close\n\nDispatch-Task: harper-ws-refused-connection-frame-queue\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* Refuse MQTT packets sent before a CONNECT in the turn that parsed them, and decode a REST WebSocket's early frames by its path extension\n\nAn admitted MQTT connection with no CONNECT could send one WebSocket message of\nmillions of small packets: each became an async handler waiting on the upgrade's\nprincipal before the pre-CONNECT check ran. The check now runs synchronously in\nreceivePacket, a refusal stops the parser mid-message, the principal is set at\nadmission so no handler waits on it, and bytes before a complete CONNECT are capped.\n\nREST decoded held early frames before connect() parsed the path, so a .cbor or\n.msgpack URL latched the fallback deserializer. The extension's type is now\nresolved before the held frames are decoded.\n\nDispatch-Task: harper-5321-mqtt-ws-pre-connect-and-deserializer-latch\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* Refuse a second MQTT CONNECT, and keep a content type the request already carries\n\nA second CONNECT on a connection started another credential check; it is a\nprotocol error (MQTT-3.1.0-2) and now ends the connection where it is parsed.\nThe pre-CONNECT check moves into handlePacket's synchronous prefix, so the\ningest path has no wrapper call. The REST WebSocket deserializer falls back to\nrequest.requestedContentType before the Content-Type header, as it did.\n\nDispatch-Task: harper-5321-mqtt-ws-pre-connect-and-deserializer-latch\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* Keep the MQTT pre-CONNECT state to one variable per connection, and end a pending CONNECT a refusal overtook\n\nThe refusal state is one variable read once per read, and the parser to stop is\npassed with the packet, so the ingest path writes nothing per read. A CONNECT\nstill being set up when its connection is refused takes no session over. The\ningest benches' socket fakes no longer delete a property in removeListener,\nwhich slowed the handler lookup the bench times once the listener swap ran.\n\nDispatch-Task: harper-5321-mqtt-ws-pre-connect-and-deserializer-latch\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* Bound what waits behind an MQTT CONNECT, and close the connection a CONNECT refusal ends\n\nPackets behind a CONNECT whose session is still being set up waited on it without\nlimit; at most 1,024 packets or 4 MiB may now wait. A CONNECT refused with a\nCONNACK closes the socket (MQTT-3.2.2-5) and nothing behind it is parsed, and a\nCONNECT overtaken by a refusal makes no session. The REST WebSocket handler\nreturns the response iterator when it refuses mid-stream, and prefers a content\ntype the request already carries over the path extension's.\n\nDispatch-Task: harper-5321-mqtt-ws-pre-connect-and-deserializer-latch\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* Give packets waiting behind a CONNECT no session once their connection is refused\n\nA connection refused while its CONNECT's session was being set up ended that\nsession but left it assigned, so a SUBSCRIBE or PUBLISH waiting on it ran on the\nended session. The session is cleared, as the shutdown path does. Bytes are\ncounted per read until the session is ready, so a packet still arriving is\ncounted. The REST handler sends its close before returning the response\niterator, and a failing return() is logged instead of escaping the listener.\n\nDispatch-Task: harper-5321-mqtt-ws-pre-connect-and-deserializer-latch\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n* Say that a packet behind a password CONNECT still closes the connection\n\nThe MQTT overview promised up to 1,024 packets behind a CONNECT before its\nanswer. That holds once credentials are checked; while a user name and password\nare being checked, any packet behind the CONNECT closes the connection, as before.\n\nDispatch-Task: harper-5321-mqtt-ws-pre-connect-and-deserializer-latch\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Fable 5.2 <noreply@anthropic.com>",
+          "timestamp": "2026-12-09T04:45:37Z",
+          "url": "https://github.com/HarperFast/harper/commit/20722c1f4ae188211047c3a8280c66f052c33887"
+        },
+        "date": 1796804610431,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "load — bulk insert",
+            "value": 5096.12,
+            "unit": "records/sec"
+          },
+          {
+            "name": "workload C — Read only (100% read)",
+            "value": 19497.77,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload B — Read mostly (95% read / 5% update)",
+            "value": 16382.01,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload A — Update heavy (50% read / 50% update)",
+            "value": 5418.32,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload F — Read-modify-write (50% read / 50% read-modify-write)",
+            "value": 4199.14,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload E — Short ranges (95% scan / 5% insert)",
+            "value": 4035.11,
             "unit": "ops/sec"
           }
         ]
