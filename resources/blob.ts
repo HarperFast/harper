@@ -1461,7 +1461,8 @@ function watchBlobFile(fileInfo: BlobFileInfo | undefined): BlobWatch | undefine
 		counted = true;
 		for (let segment = 0; segment < MAX_WATCH_SEGMENTS; segment++) {
 			const cells = watchSegment(store, registry, segment);
-			Atomics.compareExchange(registry.counts, 0, segment, segment + 1);
+			if (Atomics.load(registry.counts, 0) === segment)
+				Atomics.compareExchange(registry.counts, 0, segment, segment + 1);
 			Atomics.add(registry.counts, 1 + segment, 1);
 			const bucket = watchBucket(id, segment);
 			for (let index = bucket; index < bucket + WATCH_BUCKET_CELLS; index++) {
@@ -3396,7 +3397,7 @@ interface CapturedBlob {
 	watch: BlobWatch | undefined;
 	references: number;
 }
-// For a release that is never called: its write did not commit.
+// For a release that is never called: a write that did not commit, or a walk cut short by a close.
 const abandonedCaptures = new FinalizationRegistry<CapturedBlob[]>((candidates) => {
 	for (const candidate of candidates) endCapture(candidate);
 });
@@ -3428,20 +3429,24 @@ export function captureBlobReclamation(object: any): (retainedFileIds?: Set<stri
 		throw error;
 	}
 	const release = (retainedFileIds?: Set<string>) => {
-		abandonedCaptures.unregister(candidates);
-		for (const candidate of candidates) {
-			const { blob, fileId, store, watch, references } = candidate;
-			if (!watch) continue;
-			const info = storageInfoForBlob.get(blob);
-			if (
-				info?.fileId === fileId &&
-				info.store === store &&
-				!retainedFileIds?.has(fileId) &&
-				blobReferencesSeen(watch) === references
-			) {
-				queueBlobReclamation(blob, undefined, references);
+		try {
+			for (const candidate of candidates) {
+				const { blob, fileId, store, watch, references } = candidate;
+				if (!watch) continue;
+				const info = storageInfoForBlob.get(blob);
+				if (
+					info?.fileId === fileId &&
+					info.store === store &&
+					!retainedFileIds?.has(fileId) &&
+					blobReferencesSeen(watch) === references
+				) {
+					queueBlobReclamation(blob, undefined, references);
+				}
+				endCapture(candidate);
 			}
-			endCapture(candidate);
+		} finally {
+			for (const candidate of candidates) endCapture(candidate);
+			abandonedCaptures.unregister(candidates);
 		}
 	};
 	if (candidates.length > 0) abandonedCaptures.register(release, candidates, candidates);

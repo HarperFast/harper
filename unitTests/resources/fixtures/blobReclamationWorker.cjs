@@ -46,7 +46,7 @@ async function handle({ command, table, key, fromKey, fileId, fileIds, deletionD
 		case 'exit':
 			setImmediate(() => realExit(0));
 			return {};
-		// the queue drains in order, so the barrier outlasts every reclamation queued before it
+		// the queue drains in deadline order, so the barrier outlasts every reclamation queued before it that is not held
 		case 'drain': {
 			await putBlob(key);
 			const stored = await Records.get(key);
