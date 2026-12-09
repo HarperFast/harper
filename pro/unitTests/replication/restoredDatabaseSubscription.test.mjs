@@ -145,23 +145,26 @@ describe('replication subscription across an online restore', function () {
 		assert.ok(streamedIds(socket).includes('before'));
 	});
 
-	it('closes a session that outlives the queue it was bound to instead of rebinding it', async () => {
+	it('closes a session bound to the queue when the restore retires it, idle or not', async () => {
 		const database = 'restoredSubscriptionLiveSession';
 		const Rows = declare(database, 'Rows');
 		await Rows.put('before', { id: 'before' });
 		setReplicator(database, Rows, {});
 		await until(() => databaseSubscriptions.get(database)?.auditStore, 'initial subscription');
-		socket = connectPeer(database);
-		await until(() => socket.sent.some((frame) => frame[0] === NODE_NAME), 'handshake');
+		socket = subscribePeer(database, ['Rows']);
+		await until(() => streamedIds(socket).includes('before') || socket.closedWith, 'the session streams');
+		assert.strictEqual(socket.closedWith, undefined);
+		const framesBefore = socket.sent.length;
 
-		const reloaded = await restoreInPlace(database, Rows);
-		setReplicator(database, reloaded.Rows, {});
-		requestSubscription(socket, ['Rows']);
+		await restoreInPlace(database, Rows);
 
-		await until(() => socket.closedWith, 'the session to close');
-		assert.strictEqual(socket.closedWith.code, 1011);
+		assert.strictEqual(socket.closedWith?.code, 1011, 'closed by the retirement, with no further peer frame');
 		assert.match(socket.closedWith.reason, /was retired/);
-		assert.deepStrictEqual(streamedIds(socket), []);
+		assert.deepStrictEqual(
+			socket.sent.slice(framesBefore).filter((frame) => Buffer.isBuffer(frame)),
+			[],
+			'nothing streamed from the closed generation after the close began'
+		);
 	});
 
 	it('retires a closed queue a live session finds before any sweep, and closes the session', async () => {

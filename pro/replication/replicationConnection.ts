@@ -3012,6 +3012,9 @@ export function databaseSubscriptionClosed(subscription?: DatabaseSubscription):
 	return storeClosing(auditStore?.rootStore ?? auditStore) || storeClosing(dbisDB);
 }
 
+/** Each live replication session's check against a retired queue: one bound to it closes. */
+const retiredQueueSessionChecks = new Set<(retired: DatabaseSubscription) => void>();
+
 export function retireDatabaseSubscription(
 	databaseName: string,
 	subscription: DatabaseSubscription,
@@ -3021,6 +3024,13 @@ export function retireDatabaseSubscription(
 	subscription.retired = true;
 	if (subscriptions.get(databaseName) === subscription) subscriptions.delete(databaseName);
 	subscription.close?.();
+	for (const closeIfBound of retiredQueueSessionChecks) {
+		try {
+			closeIfBound(subscription);
+		} catch (error) {
+			logger.warn?.('could not close a replication session for the retired subscription to', databaseName, error);
+		}
+	}
 }
 
 export function retireClosedDatabaseSubscriptions(subscriptions: Map<string, any>): void {
@@ -8012,11 +8022,19 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			if (!checkStores || !databaseSubscriptionClosed(subscription)) return false;
 			retireDatabaseSubscription(databaseName, subscription, dbSubscriptions);
 		}
-		if (closedForRetiredQueue) return true;
+		closeForRetiredQueue();
+		return true;
+	}
+	function closeForRetiredQueue(): void {
+		if (closedForRetiredQueue) return;
 		closedForRetiredQueue = true;
+		// inbound off before the close, as closeOnInboundMessageError does: queued frames must not reach a replacement
+		wsClosed = true;
 		logger.info?.(connectionId, 'the subscription for', databaseName, 'was retired; reconnecting');
 		close(1011, `Subscription for database ${databaseName} was retired`);
-		return true;
+	}
+	function closeIfBoundTo(retired: DatabaseSubscription): void {
+		if (retired === tableSubscriptionToReplicator) closeForRetiredQueue();
 	}
 	function scheduleRouteStateVerification(_event?: any): void {
 		enqueuePostSeqWriteBarrier();
@@ -9424,7 +9442,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							acknowledgeConfirmationMarker(marker);
 							return result;
 						};
-						if (tableSubscriptionToReplicator.send(event) === false && closeIfQueueRetired(true)) return;
+						tableSubscriptionToReplicator.send(event);
 						break;
 					}
 					case SEQUENCE_ID_UPDATE:
@@ -9438,16 +9456,12 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						// Clamp: a sequence-id update carries no commit/blob-durability gate, so while any blob is not
 						// yet durable it must not push the resume cursor past the last fully-durable point (same as the
 						// inline REMOTE_SEQUENCE_UPDATE branch below). seqUpdateEndTxn also gates copy-apply durability.
-						if (
-							tableSubscriptionToReplicator.send(
-								seqUpdateEndTxn(
-									cursorBlockedByBlob() ? lastDurableSequenceId : lastSequenceIdReceived,
-									receivedOriginFloors(message[2])
-								)
-							) === false &&
-							closeIfQueueRetired(true)
-						)
-							return;
+						tableSubscriptionToReplicator.send(
+							seqUpdateEndTxn(
+								cursorBlockedByBlob() ? lastDurableSequenceId : lastSequenceIdReceived,
+								receivedOriginFloors(message[2])
+							)
+						);
 						getSharedStatus();
 						replicationSharedStatus[RECEIVED_VERSION_POSITION] = Math.max(
 							// ensure monotonicity
@@ -12981,9 +12995,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				},
 			};
 			pendingRouteState.attachTo(endTxnEvent);
-			const frameAccepted = tableSubscriptionToReplicator.send(endTxnEvent);
+			tableSubscriptionToReplicator.send(endTxnEvent);
 			frameOpen = false;
-			if (frameAccepted === false && closeIfQueueRetired(true)) return;
 			if (drainEndTxnDeferred) {
 				drainEndTxnDeferred = false;
 				const drainEvent = seqUpdateEndTxn(
@@ -13129,6 +13142,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		if (instanceRetired) return;
 		instanceRetired = true;
 		wsClosed = true;
+		retiredQueueSessionChecks.delete(closeIfBoundTo);
 		stopShardingConfigurationWatch();
 		unregisterHomesDigestAnnouncer?.();
 		if (residencySender && code === 1011 && reasonBuffer?.toString() === OWNED_SLOTS_COPY_REFUSAL) {
@@ -13196,6 +13210,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		logger.debug?.(connectionId, 'closed', code, reasonBuffer?.toString());
 	}
 	ws.on('close', retireInstance);
+	retiredQueueSessionChecks.add(closeIfBoundTo);
 
 	function close(code?, reason?, intentional?: boolean) {
 		try {
@@ -14776,8 +14791,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		if (!checkDatabaseAccess(databaseName)) {
 			throw new Error(`Access to database "${databaseName}" is not permitted`);
 		}
+		// unbound first: a handshake has no positions yet, so retiring a closed cached queue must not close it
+		const cached = tableSubscriptionToReplicator;
+		tableSubscriptionToReplicator = undefined;
 		tableSubscriptionToReplicator =
-			cachedDatabaseSubscription(tableSubscriptionToReplicator, databaseName, dbSubscriptions) ??
+			cachedDatabaseSubscription(cached, databaseName, dbSubscriptions) ??
 			registeredDatabaseSubscription(databaseName, dbSubscriptions);
 		if (!tableSubscriptionToReplicator) {
 			logger.warn?.(`No database named "${databaseName}" was declared and registered`);
