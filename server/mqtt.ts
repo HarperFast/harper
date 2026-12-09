@@ -733,6 +733,7 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 			mqttLog.warn?.('Could not send DISCONNECT before closing the connection', sendError);
 		} finally {
 <<<<<<< HEAD
+<<<<<<< HEAD
 			closeSocket(socket);
 =======
 			closing = true;
@@ -742,6 +743,8 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 				// a client that stopped reading never takes the end queued behind what was already written to it
 				const dropTimer = setTimeout(dropSocket, OVERFLOW_CLOSE_GRACE_MS, socket).unref();
 =======
+=======
+>>>>>>> 9886eb942 (Fit the rebased close path to #5215: one closing flag for the publish acknowledgement check, and a test socket with once)
 			// A peer that is gone, or stopped reading, never answers the end. Its keepalive drops it then; with none
 			// running (an overflow stopped it, or the client asked for none) this does.
 			if (!session?.keepaliveTimer) {
@@ -1224,11 +1227,25 @@ function onSocket(socket, send, request, user, mqttSettings, userProvenance?: Us
 					return;
 				}
 				case 'publish': {
+<<<<<<< HEAD
 					const acknowledgement =
 						packet.qos === 2
 							? await session.receiveExactlyOnce(packet.messageId, () => publish(packet))
 							: await publish(packet);
 					if (acknowledgement) generateAndSendPacket(acknowledgement, packet.topic);
+=======
+					const publication =
+						packet.qos === 2 ? session.receiveExactlyOnce(packet.messageId, () => publish(packet)) : publish(packet);
+					const track = Boolean(session.willId);
+					if (track) connection.publishing = (connection.publishing ?? 0) + 1;
+					try {
+						const acknowledgement = await publication;
+						if (acknowledgement && !(disconnected || aborted || connection.closing))
+							generateAndSendPacket(acknowledgement, packet.topic);
+					} finally {
+						if (track && --connection.publishing === 0) connection.publishesFinished?.();
+					}
+>>>>>>> 9886eb942 (Fit the rebased close path to #5215: one closing flag for the publish acknowledgement check, and a test socket with once)
 					break;
 				}
 				case 'pubrec': {
