@@ -1919,7 +1919,6 @@ export function readMetaDb(
 	}
 }
 
-/** Opens a database's root, refusing one whose stored own node id cannot be used before anything holds it. */
 function openRocksRoot(path: string) {
 	const rootStore = openRocksDatabase(path, { disableWAL: false, enableStats: true });
 	try {

@@ -45,7 +45,10 @@ function getIdMappingRecord(auditStore) {
 	idMappingRecord.ownNodeId = ownNodeId;
 	if (idMappingRecord.remoteNameToId[idMappingRecord.nodeName] === ownNodeId) return idMappingRecord;
 	// a read-only database cannot record the takeover; the stored own id answers without it
-	if (isReadOnlyMode()) return idMappingRecord;
+	if (isReadOnlyMode()) {
+		refuseNameHeldByAnotherId(idMappingRecord.remoteNameToId, idMappingRecord.nodeName, ownNodeId);
+		return idMappingRecord;
+	}
 	// Take over the own id inside the mapping transaction: a plain write here would erase another worker's
 	// mint. A previous host name holding it moves to a new id, whose sequence cursor starts from our last one.
 	let reassignedId: number | undefined;
