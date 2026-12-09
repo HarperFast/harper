@@ -371,6 +371,7 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 			const asWritten = type === 'BigInt';
 			for (const item of expr.list) {
 				if (item.kind !== 'literal' || !isPushableBound(item.value, type)) return undefined;
+				if (asWritten && item.value == null) return undefined;
 				// Legacy AlaSQL evaluates IN with loose (`==`) membership, so a quoted
 				// numeric (`id IN ('5')`) matches a numeric value (and vice versa).
 				// Single `=` is NOT loose in legacy, so this coercion is IN-only.
