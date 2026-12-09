@@ -8,7 +8,7 @@ const { asBinary } = require('#src/resources/asBinary');
 const { transaction } = require('#src/resources/transaction');
 const { getIdOfRemoteNode } = require('#src/resources/nodeIdMapping');
 const { getFileId, getFilePathForBlob, isSaving, setDeletionDelay } = require('#src/resources/blob');
-const { HAS_BLOBS } = require('#src/resources/auditStore');
+const { HAS_BLOBS, LOCAL_ONLY } = require('#src/resources/auditStore');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const isLMDB = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 const onRocksDB = isLMDB ? it.skip : it;
@@ -86,12 +86,12 @@ async function idsWhere(T, attribute, value) {
 }
 
 /** Applies a write the way the replication receiver does: as `origin`'s, at the origin's version. */
-async function applyFrom(T, origin, id, type, value, version, afterStage) {
+async function applyFrom(T, origin, id, type, value, version, afterStage, extra) {
 	const nodeId = getIdOfRemoteNode(origin, T.auditStore);
 	const context = { source: {}, sourceApply: true, timestamp: version };
 	await transaction(context, async () => {
 		const resource = await T.getResource(id, context);
-		const options = { isNotification: true, nodeId, version };
+		const options = { isNotification: true, nodeId, version, ...extra };
 		if (type === 'delete') await resource._writeDelete(id, options);
 		else await resource._writeUpdate(id, value, type === 'put', options);
 		await afterStage?.(context.transaction);
@@ -171,8 +171,12 @@ for (const loadAsInstance of [true, false]) {
 			const logged = auditEntries(T, id).filter((entry) => entry.type === 'delete');
 			assert.strictEqual(logged.length, 1);
 			assert.strictEqual(logged[0].version, timestamp + 1);
-			assert.equal(logged[0].getValue(T.primaryStore), null);
-			assert.strictEqual(logged[0].extendedType & HAS_BLOBS, 0);
+			// the body a delete in order logs: nil, whatever record the newer patch left
+			await T.put('in-order', { score: 1 }, { timestamp });
+			await T.delete('in-order', { timestamp: timestamp + 1 });
+			const [inOrder] = auditEntries(T, 'in-order').filter((entry) => entry.type === 'delete');
+			assert.deepStrictEqual([...logged[0].getBinaryValue()], [...inOrder.getBinaryValue()]);
+			assert.deepStrictEqual([...logged[0].getBinaryValue()], [0xc0]);
 			const entry = T.primaryStore.getEntry(id);
 			assert.strictEqual(entry.version, isLMDB ? timestamp + 1 : timestamp + 2);
 
@@ -271,6 +275,20 @@ for (const loadAsInstance of [true, false]) {
 			assert.deepStrictEqual({ ...(await T.get(id)) }, { id, label: 'orig', early: 'newer', latest: 'newest' });
 		});
 
+		(isLMDB ? it : it.skip)('keeps the skip when a newer patch body does not decode to a record', async () => {
+			const id = 'scalar-body';
+			const timestamp = (nextTimestamp += 1000);
+			await T.put(id, { label: 'orig' }, { timestamp });
+			await T.patch(id, { early: 'newer' }, { timestamp: timestamp + 10 });
+			const key = T.primaryStore.getEntry(id).localTime;
+			const entry = T.auditStore.get(key);
+			const header = Buffer.from(entry.encoded.subarray(0, entry.encoded.length - entry.getBinaryValue().length));
+			await T.auditStore.put(key, Buffer.concat([header, Buffer.from([0x07])]));
+			assert.strictEqual(T.auditStore.get(key).getValue(T.primaryStore), 7);
+			await T.delete(id, { timestamp: timestamp + 5 });
+			assert.deepStrictEqual({ ...(await T.get(id)) }, { id, label: 'orig', early: 'newer' });
+		});
+
 		it('keeps the skip on a table without an audit log', async () => {
 			const NoAudit = table({
 				table: `NoAudit${loadAsInstance}`,
@@ -328,6 +346,79 @@ for (const loadAsInstance of [true, false]) {
 					// delete out of order.
 					if (order.indexOf(2) < order.indexOf(3)) assert.strictEqual(created, timestamp + 2);
 					assert.deepStrictEqual(await idsWhere(Replicated, 'label', 'orig'), []);
+				});
+			}
+
+			it("stamps a local late delete's rebuilt record from the patch that survives it", async () => {
+				const id = 'local-times';
+				const timestamp = (nextTimestamp += 1000);
+				await Replicated.put(id, { score: 100, label: 'orig' }, { timestamp });
+				await Replicated.patch(id, { score: add(5) }, { timestamp: timestamp + 2 });
+				await Replicated.delete(id, { timestamp: timestamp + 1 });
+				assert.deepStrictEqual(
+					{ ...(await Replicated.get(id)) },
+					{ id, score: 5, created: timestamp + 2, updated: timestamp + 2 }
+				);
+			});
+
+			// A replicated write carries the expiry its writer computed, and a node that applies the patch after
+			// the delete stores exactly that. The head a late delete finds holds the same value.
+			for (const order of permutations([0, 1, 2])) {
+				const test = isLMDB && order.join('') === '201' ? it.skip : it;
+				test(`keeps the expiry the newest write carried: arrival ${order.join(',')}`, async () => {
+					const id = `expiring-${order.join('-')}`;
+					const timestamp = (nextTimestamp += 1000);
+					const expiresAt = timestamp + 86_400_000;
+					const writes = [
+						['put', 'delete-writer-a', { id, score: 100 }, { expiresAt }],
+						['delete', 'delete-writer-b'],
+						['patch', 'delete-writer-a', { score: add(5) }, { expiresAt: expiresAt + 5000 }],
+					];
+					for (const index of order) {
+						const [type, origin, value, extra] = writes[index];
+						await applyFrom(Replicated, origin, id, type, value, timestamp + index, undefined, extra);
+					}
+					const entry = Replicated.primaryStore.getEntry(id);
+					assert.strictEqual(entry.value.score, 5);
+					assert.strictEqual(entry.expiresAt, expiresAt + 5000);
+				});
+			}
+
+			for (const [name, patchLocalOnly, deleteLocalOnly] of [
+				['a public delete keeps a local-only head local', true, false],
+				['a local-only delete leaves a replicated head replicable', false, true],
+			]) {
+				it(`separates the rebuilt record's visibility from the delete's: ${name}`, async () => {
+					const id = `visibility-${patchLocalOnly}`;
+					const timestamp = (nextTimestamp += 1000);
+					const local = (localOnly) => (localOnly ? { localOnly: true } : undefined);
+					await applyFrom(Replicated, 'delete-writer-a', id, 'put', { id, score: 100 }, timestamp);
+					const patch = { score: add(5) };
+					await applyFrom(
+						Replicated,
+						'delete-writer-a',
+						id,
+						'patch',
+						patch,
+						timestamp + 2,
+						undefined,
+						local(patchLocalOnly)
+					);
+					await applyFrom(
+						Replicated,
+						'delete-writer-b',
+						id,
+						'delete',
+						undefined,
+						timestamp + 1,
+						undefined,
+						local(deleteLocalOnly)
+					);
+					const entry = Replicated.primaryStore.getEntry(id);
+					assert.strictEqual(entry.value.score, 5);
+					assert.strictEqual(Boolean(entry.metadataFlags & LOCAL_ONLY), patchLocalOnly, 'the rebuilt record');
+					const [logged] = auditEntries(Replicated, id).filter((audited) => audited.type === 'delete');
+					assert.strictEqual(Boolean(logged.extendedType & LOCAL_ONLY), deleteLocalOnly, 'the logged delete');
 				});
 			}
 		});
@@ -499,6 +590,13 @@ for (const loadAsInstance of [true, false]) {
 						await Blobs.delete(id, { timestamp: timestamp + 1 });
 						const record = await Blobs.get(id);
 						assert.strictEqual(record.score, 5);
+						const [logged] = auditEntries(Blobs, id).filter((entry) => entry.type === 'delete');
+						assert.strictEqual(logged.extendedType & HAS_BLOBS, 0, 'the logged delete carries no blob');
+						assert.strictEqual(
+							Boolean(Blobs.primaryStore.getEntry(id).metadataFlags & HAS_BLOBS),
+							patchesBlob,
+							'the rebuilt row carries the blob the newer patch wrote'
+						);
 						await afterReclamation(async () => {
 							assert.ok(!existsSync(originalPath), 'the pre-delete blob file is still there');
 							if (!patchesBlob) return assert.equal(record.payload, undefined);
