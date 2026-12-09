@@ -11,6 +11,7 @@ const {
 	readText,
 	strictEquals,
 	textOf,
+	textReader,
 	valueKey,
 } = require('#src/sqlEngine/expressions/values');
 
@@ -233,7 +234,7 @@ describe('sqlEngine value comparison and keys', () => {
 			assert.strictEqual(compareBigintToText(4n, readText('')), 1);
 		});
 
-		it('gives a prepared reading the result of reading the string each time', () => {
+		it('gives a reader that keeps its last reading the result of reading the string each time', () => {
 			const TEXTS = [
 				'9007199254740993',
 				'9007199254740993.5',
@@ -247,17 +248,18 @@ describe('sqlEngine value comparison and keys', () => {
 				'0x10',
 			];
 			const BIGS = [0n, 16n, 100n, TWO_53 + 1n, 10n ** 30n, 10n ** 401n];
-			for (const text of TEXTS) {
-				const reading = readText(text);
-				for (let pass = 0; pass < 2; pass++) {
-					for (const big of BIGS) {
-						assert.deepStrictEqual(compareValues(big, text, undefined, reading), compareValues(big, text));
-						assert.deepStrictEqual(compareValues(text, big, reading), compareValues(text, big));
-						assert.strictEqual(looseEquals(big, text, undefined, reading), looseEquals(big, text));
-						assert.strictEqual(looseEquals(text, big, reading), looseEquals(text, big));
-					}
+			const read = textReader();
+			for (const text of [...TEXTS, ...TEXTS.reverse(), TEXTS[0], TEXTS[0]]) {
+				for (const big of BIGS) {
+					assert.deepStrictEqual(compareValues(big, text, read, read), compareValues(big, text));
+					assert.deepStrictEqual(compareValues(text, big, read, read), compareValues(text, big));
+					assert.strictEqual(looseEquals(big, text, read, read), looseEquals(big, text));
+					assert.strictEqual(looseEquals(text, big, read, read), looseEquals(text, big));
 				}
 			}
+			assert.strictEqual(read('12'), read('12'));
+			assert.notStrictEqual(read('12'), readText('12'));
+			assert.strictEqual(read('13').text, '13');
 		});
 
 		it('reads a padded or very long bound in time linear in its length', () => {
@@ -473,6 +475,9 @@ describe('sqlEngine value comparison and keys', () => {
 			{ id: 1, when: new Date(5), name: 'flat' },
 			[new Date(5), new Date(NaN), 1],
 			{ when: Object.assign(new Date(5), { toJSON: () => 'renamed' }) },
+			{ id: 1, bytes: Buffer.from('ab'), view: new Uint8Array([1, 2]), floats: new Float64Array([1.5]) },
+			[Buffer.alloc(0), new DataView(new ArrayBuffer(2))],
+			{ bytes: Object.assign(Buffer.from('ab'), { toJSON: () => 'renamed' }) },
 			{ toJSON: 5, kept: 1 },
 			{ fn: Object.assign(() => 1, { toJSON: () => 'a function' }), plain: () => 2 },
 			[Object.assign(() => 1, { toJSON: () => ({ nested: [1] }) })],
@@ -543,6 +548,11 @@ describe('sqlEngine value comparison and keys', () => {
 				[[1, 'a'], [2]],
 			],
 			[Object(100n), 100],
+			[
+				{ id: 1n, bytes: Buffer.from('ab'), view: new Uint8Array([1, 2]) },
+				{ id: 1, bytes: Buffer.from('ab'), view: new Uint8Array([1, 2]) },
+			],
+			[new BigInt64Array([1n, 2n]), { 0: 1, 1: 2 }],
 		];
 		for (const [left, right] of SAME) {
 			it(`${require('node:util').inspect(left)} keys as ${require('node:util').inspect(right)}`, () => {

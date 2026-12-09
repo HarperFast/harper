@@ -2,6 +2,7 @@ type Account @table @export {
 	id: Int @primaryKey
 	category: String @indexed
 	bigBalance: BigInt
+	bigIndexed: BigInt @indexed
 	flag: String
 }
 
@@ -9,4 +10,5 @@ type Amount @table @export {
 	id: Int @primaryKey
 	category: String @indexed
 	amount: Float
+	amountIndexed: Float @indexed
 }

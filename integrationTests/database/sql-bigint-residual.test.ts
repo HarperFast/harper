@@ -13,10 +13,21 @@ const TWO_53 = 9007199254740992n;
 const BALANCES = [-100n, 9n, 50n, 100n, TWO_53, TWO_53 + 1n, 10000000000000000n];
 const DUPLICATES = [100n, 100n, TWO_53, TWO_53 + 1n, TWO_53 + 1n, TWO_53 + 1n];
 const ACCOUNTS = [
-	...BALANCES.map((balance, i) => ({ id: i + 1, category: 'a', bigBalance: String(balance), flag: 'seed' })),
-	...DUPLICATES.map((balance, i) => ({ id: i + 11, category: 'd', bigBalance: String(balance), flag: 'seed' })),
+	...BALANCES.map((balance, i) => ({ id: i + 1, category: 'a', balance })),
+	...DUPLICATES.map((balance, i) => ({ id: i + 11, category: 'd', balance })),
+].map(({ balance, ...row }) => ({ ...row, bigBalance: String(balance), bigIndexed: String(balance), flag: 'seed' }));
+const AMOUNTS = [100, 9, 7, Number(TWO_53), 1e16, 50.5].map((amount, i) => ({
+	id: i + 1,
+	category: 'a',
+	amount,
+	amountIndexed: amount,
+}));
+const JOINED = [
+	[2, 2],
+	[4, 1],
+	[5, 4],
+	[7, 5],
 ];
-const AMOUNTS = [100, 9, 7, Number(TWO_53), 1e16].map((amount, i) => ({ id: i + 1, category: 'a', amount }));
 
 for (const engine of ['auto', 'new'] as const) {
 	suite(
@@ -148,20 +159,52 @@ for (const engine of ['auto', 'new'] as const) {
 				);
 			});
 
-			test('a join matches a BigInt with the number of the same value', async () => {
-				const rows = await sql(
-					"SELECT b.id AS account, n.id AS amount FROM data.Account b INNER JOIN data.Amount n ON b.bigBalance = n.amount WHERE b.category = 'a' AND n.category = 'a'"
-				);
+			test('a join matches a BigInt with the number of the same value, through a hash or an index', async () => {
+				for (const on of [
+					'b.bigBalance = n.amount',
+					'b.bigBalance = n.amountIndexed',
+					'n.amount = b.bigIndexed',
+					'n.amountIndexed = b.bigIndexed',
+				]) {
+					const rows = await sql(
+						`SELECT b.id AS account, n.id AS amount FROM data.Account b INNER JOIN data.Amount n ON ${on} WHERE b.category = 'a' AND n.category = 'a'`
+					);
+					deepStrictEqual(
+						rows
+							.map((row: { account: number; amount: number }) => [row.account, row.amount])
+							.sort((x: number[], y: number[]) => x[0] - y[0]),
+						JOINED,
+						on
+					);
+				}
+			});
+
+			test('an indexed BigInt column selects the rows the unindexed one does', async () => {
+				for (const predicate of ['< 9.5', "= '1e2'", "= ''", "IN ('  ', 9)", "= '9007199254740993'", 'IN (9, 100)']) {
+					const select = async (column: string) =>
+						ids(await sql(`SELECT id FROM data.Account WHERE category = 'a' AND ${column} ${predicate}`));
+					deepStrictEqual(await select('bigIndexed'), await select('bigBalance'), predicate);
+				}
 				deepStrictEqual(
-					rows
-						.map((row: { account: number; amount: number }) => [row.account, row.amount])
-						.sort((x: number[], y: number[]) => x[0] - y[0]),
-					[
-						[2, 2],
-						[4, 1],
-						[5, 4],
-						[7, 5],
-					]
+					ids(await sql("SELECT id FROM data.Account WHERE bigIndexed = '9007199254740993'")),
+					[6, 14, 15, 16]
+				);
+			});
+
+			test('a statement only a bound the BigInt index does not answer would drive is a 400, and changes nothing', async () => {
+				for (const statement of [
+					'SELECT id FROM data.Account WHERE bigIndexed < 9.5',
+					"DELETE FROM data.Account WHERE bigIndexed = '1e2'",
+					"UPDATE data.Account SET flag = 'hit' WHERE bigIndexed = '' OR bigIndexed = 9",
+				]) {
+					const response = await client.req().send({ operation: 'sql', sql: statement }).timeout(60_000);
+					strictEqual(response.status, 400, `${statement}: ${JSON.stringify(response.body)}`);
+				}
+				const rows = await accounts();
+				strictEqual(rows.length, ACCOUNTS.length);
+				deepStrictEqual(
+					rows.filter((row) => row.flag !== 'seed'),
+					[]
 				);
 			});
 

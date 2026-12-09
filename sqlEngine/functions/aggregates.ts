@@ -11,7 +11,14 @@
  */
 
 import { functionRegistry } from './registry.ts';
-import { compareBigintToText, compareNumeric, readText, textOf, valueKey } from '../expressions/values.ts';
+import {
+	compareBigintToText,
+	compareNumeric,
+	textOf,
+	textReader,
+	valueKey,
+	type TextReader,
+} from '../expressions/values.ts';
 
 let registered = false;
 
@@ -100,10 +107,11 @@ export function registerAggregateFunctions(): void {
 		impl: {
 			factory: () => {
 				let minVal: unknown = null;
+				const read = textReader();
 				return {
 					step: (v: unknown) => {
 						if (v == null) return;
-						if (minVal === null || compareValues(v, minVal) < 0) minVal = v;
+						if (minVal === null || compareValues(v, minVal, read) < 0) minVal = v;
 					},
 					finalize: () => minVal,
 				};
@@ -122,10 +130,11 @@ export function registerAggregateFunctions(): void {
 		impl: {
 			factory: () => {
 				let maxVal: unknown = null;
+				const read = textReader();
 				return {
 					step: (v: unknown) => {
 						if (v == null) return;
-						if (maxVal === null || compareValues(v, maxVal) > 0) maxVal = v;
+						if (maxVal === null || compareValues(v, maxVal, read) > 0) maxVal = v;
 					},
 					finalize: () => maxVal,
 				};
@@ -270,13 +279,13 @@ export function registerAggregateFunctions(): void {
 	});
 }
 
-function compareValues(a: unknown, b: unknown): number {
+function compareValues(a: unknown, b: unknown, read: TextReader): number {
 	if (typeof a === 'number' && typeof b === 'number') return a - b;
 	if (typeof a === 'string' && typeof b === 'string') return a < b ? -1 : a > b ? 1 : 0;
 	if (typeof a === 'bigint' || typeof b === 'bigint') {
 		// as for two numbers, NaN leaves the incumbent in place
 		if (typeof a === 'number' || typeof b === 'number') return compareNumeric(a as number, b as number);
-		const order = compareWithBigint(a, b);
+		const order = compareWithBigint(a, b, read);
 		if (order === order) return order;
 	} else {
 		const an = Number(a);
@@ -288,8 +297,8 @@ function compareValues(a: unknown, b: unknown): number {
 	return as < bs ? -1 : as > bs ? 1 : 0;
 }
 
-function compareWithBigint(a: unknown, b: unknown): number {
-	if (typeof a === 'string') return -compareBigintToText(b as bigint, readText(a));
-	if (typeof b === 'string') return compareBigintToText(a as bigint, readText(b));
+function compareWithBigint(a: unknown, b: unknown, read: TextReader): number {
+	if (typeof a === 'string') return -compareBigintToText(b as bigint, read(a));
+	if (typeof b === 'string') return compareBigintToText(a as bigint, read(b));
 	return compareNumeric(typeof a === 'bigint' ? a : Number(a), typeof b === 'bigint' ? b : Number(b));
 }

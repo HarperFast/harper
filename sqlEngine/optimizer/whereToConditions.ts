@@ -335,10 +335,8 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 	return withheldBigintBound(expr, attributes) === undefined ? convertLeaf(expr, attributes) : undefined;
 }
 
-/**
- * The indexed BigInt attribute whose condition in `predicate` an index would answer but for its bound. A
- * statement nothing else drives is refused for it (`validateScannable`): legacy would read the bound its own way.
- */
+// the indexed BigInt attribute a withheld bound would have let drive a scan; `validateScannable` refuses a
+// statement nothing else drives, which legacy would run with its own reading of the bound
 export function findWithheldBound(
 	predicate: ExprNode | undefined,
 	attributes: IndexedAttribute[] | undefined
@@ -353,22 +351,18 @@ export function findWithheldBound(
 		return undefined;
 	}
 	const name = withheldBigintBound(predicate, attributes);
-	if (name === undefined || !attributes?.find((attribute) => attribute.name === name)?.indexed) return undefined;
-	return convertLeaf(predicate, attributes) ? name : undefined;
+	return name !== undefined && attributes?.find((attribute) => attribute.name === name)?.indexed ? name : undefined;
 }
 
-/**
- * The BigInt attribute `expr` compares with a bound Table.search does not read as the residual does. It reads
- * a bound with BigInt(): it refuses a fraction or an exponent, and reads a boolean or a blank string as another
- * value. Only an integer, as a number or a string BigInt() accepts, is the same on both paths.
- */
+// the BigInt attribute a pushable comparison gives a bound Table.search reads another way than the residual:
+// anything but an integer, as a number or a string BigInt() accepts (sqlEngine/DESIGN.md)
 function withheldBigintBound(expr: ExprNode, attributes: IndexedAttribute[] | undefined): string | undefined {
 	let name: string;
 	let bounds: ExprNode[];
 	let nullable = false;
 	if (expr.kind === 'binop') {
 		const column = expr.left.kind === 'column' ? expr.left : expr.right;
-		if (column.kind !== 'column') return undefined;
+		if (column.kind !== 'column' || !BINARY_TO_COMPARATOR[expr.op]) return undefined;
 		name = column.name;
 		bounds = [column === expr.left ? expr.right : expr.left];
 		nullable = true;
@@ -377,7 +371,7 @@ function withheldBigintBound(expr: ExprNode, attributes: IndexedAttribute[] | un
 		name = expr.expr.name;
 		bounds = expr.list;
 	} else if (expr.kind === 'between') {
-		if (expr.expr.kind !== 'column') return undefined;
+		if (expr.expr.kind !== 'column' || expr.negated) return undefined;
 		name = expr.expr.name;
 		bounds = [expr.low, expr.high];
 		nullable = true;
@@ -430,8 +424,9 @@ function convertLeaf(expr: ExprNode, attributes: IndexedAttribute[] | undefined)
 			const attribute = expr.expr.name;
 			const variants: unknown[] = [];
 			const seen = new Set<unknown>();
+			const type = typeOf(attribute, attributes);
 			// Table.search reads either form with BigInt(), and beyond 2^53 the other form spells another integer
-			const asWritten = typeOf(attribute, attributes) === 'BigInt';
+			const asWritten = type === 'BigInt';
 			for (const item of expr.list) {
 				if (item.kind !== 'literal') return undefined;
 				// Legacy AlaSQL evaluates IN with loose (`==`) membership, so a quoted
@@ -458,9 +453,9 @@ function convertLeaf(expr: ExprNode, attributes: IndexedAttribute[] | undefined)
 				// divergence when the NOT IN is ANDed with another indexed conjunct).
 				conditions.push({ attribute, comparator: 'ne', value: null });
 			}
-			// Table.search refuses an `or` of one condition, and a condition with no value: IN (NULL) matches no
-			// row, which the residual answers
-			if (conditions.length === 1) return variants[0] == null ? undefined : conditions[0];
+			// Table.search refuses an `or` of one condition. NULL, and a blank string on a typed attribute, it would
+			// read as no value or as 0, where the residual matches neither to a row
+			if (conditions.length === 1) return isReadAsWritten(variants[0], type) ? conditions[0] : undefined;
 			return { conditions, operator: expr.negated ? 'and' : 'or' };
 		}
 		case 'between': {
@@ -528,6 +523,12 @@ function pickColumnAndLiteral(
 	if (a.kind === 'column' && b.kind === 'literal') return { column: a.name, value: b.value, reversed: false };
 	if (b.kind === 'column' && a.kind === 'literal') return { column: b.name, value: a.value, reversed: true };
 	return undefined;
+}
+
+function isReadAsWritten(value: unknown, type: string | undefined): boolean {
+	if (value == null) return false;
+	if (typeof value !== 'string' || value.trim() !== '') return true;
+	return type === undefined || type === 'String' || type === 'Any' || type === 'ID';
 }
 
 function typeOf(name: string, attributes: IndexedAttribute[] | undefined): string | undefined {

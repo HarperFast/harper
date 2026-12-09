@@ -76,21 +76,19 @@ export function physicalIndexNestedLoopJoin(left: PhysicalOp, opts: IndexNLJoinO
 	};
 }
 
-/**
- * The value to probe with, or undefined for a key that equals no inner value. Table.search reads a probe by the
- * inner attribute's type: it refuses a bigint against Int, Long or Float and a fraction against BigInt, and reads
- * a string or boolean against BigInt as a number, where the hash join matches a bigint with the number equal to
- * it and with nothing else.
- */
+// The value to probe with, or undefined for a key the hash join would match to no inner value. Table.search
+// reads a probe by the inner attribute's type (coerceType): it refuses some bigint keys and reads others, and a
+// string or boolean against BigInt, as another value.
 function probeValue(value: unknown, innerType: string | undefined): unknown {
 	if (neverEqual(value)) return undefined;
 	if (innerType === 'BigInt') {
 		return typeof value === 'bigint' || (typeof value === 'number' && Number.isInteger(value)) ? value : undefined;
 	}
-	if (typeof value === 'bigint' && (innerType === 'Int' || innerType === 'Long' || innerType === 'Float')) {
-		return equalNumber(value);
-	}
-	return value;
+	if (typeof value !== 'bigint') return value;
+	if (innerType === 'Date') return undefined;
+	if (innerType !== 'Int' && innerType !== 'Long' && innerType !== 'Float') return value;
+	const number = equalNumber(value);
+	return innerType === 'Float' || Number.isSafeInteger(number) ? number : undefined;
 }
 
 function buildProbeTarget(opts: IndexNLJoinOptions, value: unknown, innerSelect: unknown[]): Record<string, unknown> {
