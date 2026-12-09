@@ -355,9 +355,7 @@ for (const loadAsInstance of [true, false]) {
 				);
 			});
 
-			// A replicated write carries the expiry its writer computed, and a node that applies the patch after
-			// the delete stores exactly that. The head a late delete finds holds the same value, and the rebuilt
-			// record keeps it while its own @expiresAt field says nothing different.
+			// a replicated write carries the expiry its writer computed
 			for (const order of permutations([0, 1, 2])) {
 				it(`keeps the expiry the newest write carried: arrival ${order.join(',')}`, async () => {
 					const id = `expiring-${order.join('-')}`;
@@ -457,6 +455,27 @@ for (const loadAsInstance of [true, false]) {
 					const entry = Expiring.primaryStore.getEntry(id);
 					assert.deepStrictEqual({ ...entry.value }, { id, score: 5 });
 					assert.equal(entry.expiresAt, undefined);
+				});
+			}
+
+			// Not patch, put, delete: there the late PUT has already put its own deadline in place of the patch's.
+			for (const order of permutations([0, 1, 2]).filter((order) => order.join('') !== '201')) {
+				it(`keeps a deadline the surviving patch carried over an erased field's: arrival ${order.join(',')}`, async () => {
+					const id = `carried-${order.join('-')}`;
+					const timestamp = (nextTimestamp += 1000);
+					const until = timestamp + 86_400_000;
+					const writes = [
+						['put', { id, score: 100, until }, { expiresAt: until }],
+						['delete'],
+						['patch', { score: add(5) }, { expiresAt: until + 5000 }],
+					];
+					for (const index of order) {
+						const [type, value, extra] = writes[index];
+						await applyFrom(Expiring, 'expiry-writer', id, type, value, timestamp + index, undefined, extra);
+					}
+					const entry = Expiring.primaryStore.getEntry(id);
+					assert.deepStrictEqual({ ...entry.value }, { id, score: 5 });
+					assert.strictEqual(entry.expiresAt, until + 5000);
 				});
 			}
 
