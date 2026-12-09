@@ -1372,7 +1372,6 @@ interface BlobWatch {
 	// References harvested from the cell on this thread. Each user compares against its own snapshot,
 	// so a later supersession starts from now without hiding the reference from an earlier one.
 	references: number;
-	// The pending reclamation and the open captures on this thread that share the cell
 	users: number;
 }
 interface WatchRegistry {
@@ -3480,7 +3479,6 @@ export function captureBlobReclamation(object: any): (retainedFileIds?: Set<stri
 		findBlobsInObject(object, (blob) => {
 			const info = storageInfoForBlob.get(blob);
 			if (!info?.fileId || !info.store) return;
-			// A file that cannot be watched cannot certify a later deletion.
 			const watch = watchBlobFile(info);
 			if (watch) {
 				candidates.push({ blob, fileId: info.fileId, store: info.store, watch, references: newUserBaseline(watch) });
