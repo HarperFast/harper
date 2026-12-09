@@ -23,7 +23,7 @@ import { _assignPackageExport } from '../globals.js';
 import { ClientError, AccessViolation } from '../utility/errors/hdbError.ts';
 import { transaction, contextStorage } from './transaction.ts';
 import { parseQuery } from './search.ts';
-import { RequestTarget } from './RequestTarget.ts';
+import { RequestTarget, AdmittedTarget } from './RequestTarget.ts';
 import { when, promiseNormalize } from '../utility/when.ts';
 import { registerLiveSubscription } from '../server/liveSubscriptionAuth.ts';
 import type { JsonSchemaFragment } from './jsonSchemaTypes.ts';
@@ -1221,26 +1221,6 @@ export function admittedTargetSnapshot(query: any, shareable = true): RequestTar
 	sharedSnapshots.set(key, snapshot);
 	newestSnapshotKey = key;
 	return snapshot;
-}
-
-function refuseAdmittedWrite(): never {
-	throw new TypeError('An admitted target is read-only; a recheck clones it');
-}
-
-/**
- * Freezing leaves a URLSearchParams's entries writable through its methods, so an admitted target refuses them on
- * its prototype; a route parameter of the same name is an own property that hides the method, and stays data.
- */
-class AdmittedTarget extends RequestTarget {
-	append(_name: string, _value: string): never {
-		refuseAdmittedWrite();
-	}
-	delete(_name: string): never {
-		refuseAdmittedWrite();
-	}
-	set(_name: string, _value: string): never {
-		refuseAdmittedWrite();
-	}
 }
 
 interface AdmissionKeyBuilder {
