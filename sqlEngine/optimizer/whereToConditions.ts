@@ -332,6 +332,71 @@ function fuseRangeBounds(conditions: ConditionNode[], attributes?: IndexedAttrib
 }
 
 function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefined): ConditionNode | undefined {
+	return withheldBigintBound(expr, attributes) === undefined ? convertLeaf(expr, attributes) : undefined;
+}
+
+/**
+ * The indexed BigInt attribute whose condition in `predicate` an index would answer but for its bound. A
+ * statement nothing else drives is refused for it (`validateScannable`): legacy would read the bound its own way.
+ */
+export function findWithheldBound(
+	predicate: ExprNode | undefined,
+	attributes: IndexedAttribute[] | undefined
+): string | undefined {
+	if (!predicate) return undefined;
+	if (predicate.kind === 'logical') {
+		if (predicate.op === 'not') return undefined;
+		for (const arg of predicate.args) {
+			const found = findWithheldBound(arg, attributes);
+			if (found !== undefined) return found;
+		}
+		return undefined;
+	}
+	const name = withheldBigintBound(predicate, attributes);
+	if (name === undefined || !attributes?.find((attribute) => attribute.name === name)?.indexed) return undefined;
+	return convertLeaf(predicate, attributes) ? name : undefined;
+}
+
+/**
+ * The BigInt attribute `expr` compares with a bound Table.search does not read as the residual does. It reads
+ * a bound with BigInt(): it refuses a fraction or an exponent, and reads a boolean or a blank string as another
+ * value. Only an integer, as a number or a string BigInt() accepts, is the same on both paths.
+ */
+function withheldBigintBound(expr: ExprNode, attributes: IndexedAttribute[] | undefined): string | undefined {
+	let name: string;
+	let bounds: ExprNode[];
+	let nullable = false;
+	if (expr.kind === 'binop') {
+		const column = expr.left.kind === 'column' ? expr.left : expr.right;
+		if (column.kind !== 'column') return undefined;
+		name = column.name;
+		bounds = [column === expr.left ? expr.right : expr.left];
+		nullable = true;
+	} else if (expr.kind === 'in') {
+		if (expr.expr.kind !== 'column' || !Array.isArray(expr.list)) return undefined;
+		name = expr.expr.name;
+		bounds = expr.list;
+	} else if (expr.kind === 'between') {
+		if (expr.expr.kind !== 'column') return undefined;
+		name = expr.expr.name;
+		bounds = [expr.low, expr.high];
+		nullable = true;
+	} else return undefined;
+	if (typeOf(name, attributes) !== 'BigInt') return undefined;
+	for (const bound of bounds) {
+		if (bound.kind !== 'literal') return undefined;
+		const { value } = bound;
+		if (value == null ? nullable : typeof value === 'number' ? Number.isInteger(value) : isIntegerText(value)) continue;
+		return name;
+	}
+	return undefined;
+}
+
+function isIntegerText(value: unknown): boolean {
+	return typeof value === 'string' && isBigintSpelling(value);
+}
+
+function convertLeaf(expr: ExprNode, attributes: IndexedAttribute[] | undefined): ConditionNode | undefined {
 	switch (expr.kind) {
 		case 'binop': {
 			const baseComparator = BINARY_TO_COMPARATOR[expr.op];
@@ -343,7 +408,6 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 			// residual's three-valued logic answers it (a NULL literal normalizes to `undefined`)
 			if (colLit.value == null && comparator !== 'equals' && comparator !== 'ne') return undefined;
 			const attribute = colLit.column;
-			if (!isPushableBound(colLit.value, typeOf(attribute, attributes))) return undefined;
 			// `=` matches either form (OR); `!=` must NOT match either form, and (SQL
 			// three-valued logic / legacy AlaSQL) must also exclude NULLs, so it's an
 			// AND that includes an explicit not-null guard.
@@ -366,12 +430,10 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 			const attribute = expr.expr.name;
 			const variants: unknown[] = [];
 			const seen = new Set<unknown>();
-			const type = typeOf(attribute, attributes);
 			// Table.search reads either form with BigInt(), and beyond 2^53 the other form spells another integer
-			const asWritten = type === 'BigInt';
+			const asWritten = typeOf(attribute, attributes) === 'BigInt';
 			for (const item of expr.list) {
-				if (item.kind !== 'literal' || !isPushableBound(item.value, type)) return undefined;
-				if (asWritten && item.value == null) return undefined;
+				if (item.kind !== 'literal') return undefined;
 				// Legacy AlaSQL evaluates IN with loose (`==`) membership, so a quoted
 				// numeric (`id IN ('5')`) matches a numeric value (and vice versa).
 				// Single `=` is NOT loose in legacy, so this coercion is IN-only.
@@ -405,8 +467,6 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 			if (expr.expr.kind !== 'column') return undefined;
 			if (expr.low.kind !== 'literal' || expr.high.kind !== 'literal') return undefined;
 			if (expr.negated || expr.low.value == null || expr.high.value == null) return undefined;
-			const type = typeOf(expr.expr.name, attributes);
-			if (!isPushableBound(expr.low.value, type) || !isPushableBound(expr.high.value, type)) return undefined;
 			return {
 				attribute: expr.expr.name,
 				comparator: 'between',
@@ -472,12 +532,6 @@ function pickColumnAndLiteral(
 
 function typeOf(name: string, attributes: IndexedAttribute[] | undefined): string | undefined {
 	return attributes?.find((attribute) => attribute.name === name)?.type;
-}
-
-// whether Table.search reads the bound as the residual does (sqlEngine/DESIGN.md → Predicates and mixed values)
-function isPushableBound(value: unknown, type: string | undefined): boolean {
-	if (type !== 'BigInt' || value == null) return true;
-	return typeof value === 'number' ? Number.isInteger(value) : typeof value === 'string' && isBigintSpelling(value);
 }
 
 /**
