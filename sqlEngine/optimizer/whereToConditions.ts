@@ -396,7 +396,9 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 				// divergence when the NOT IN is ANDed with another indexed conjunct).
 				conditions.push({ attribute, comparator: 'ne', value: null });
 			}
-			if (conditions.length === 1) return isPushableAlone(variants[0], type) ? conditions[0] : undefined;
+			// Table.search refuses an `or` of one condition, and a condition with no value: IN (NULL) matches no
+			// row, which the residual answers
+			if (conditions.length === 1) return variants[0] == null ? undefined : conditions[0];
 			return { conditions, operator: expr.negated ? 'and' : 'or' };
 		}
 		case 'between': {
@@ -472,24 +474,10 @@ function typeOf(name: string, attributes: IndexedAttribute[] | undefined): strin
 	return attributes?.find((attribute) => attribute.name === name)?.type;
 }
 
-/**
- * Table.search reads a bound on a BigInt attribute with BigInt(): it refuses a fraction or an exponent, and
- * reads a boolean or a string of spaces as a number. The residual compares such a bound by value, so it is
- * left there and the two select the same rows.
- */
+// whether Table.search reads the bound as the residual does (sqlEngine/DESIGN.md → Predicates and mixed values)
 function isPushableBound(value: unknown, type: string | undefined): boolean {
 	if (type !== 'BigInt' || value == null) return true;
 	return typeof value === 'number' ? Number.isInteger(value) : typeof value === 'string' && isBigintSpelling(value);
-}
-
-/**
- * Table.search refuses an `or` of one condition, so a one-item IN list is that condition. Only a number or
- * a string is: Table.search reads NULL, a boolean, or a blank string on a typed attribute as another value.
- */
-function isPushableAlone(value: unknown, type: string | undefined): boolean {
-	if (typeof value === 'number') return true;
-	if (typeof value !== 'string') return false;
-	return value.trim() !== '' || type === undefined || type === 'String' || type === 'Any';
 }
 
 /**
