@@ -14,7 +14,7 @@ interface Scaled {
 	magnitude?: bigint;
 }
 
-export interface TextReading {
+interface TextReading {
 	text: string;
 	n: number;
 	blank: boolean;

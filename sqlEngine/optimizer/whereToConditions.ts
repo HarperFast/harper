@@ -19,6 +19,7 @@
 import type { ExprNode } from '../parser/ast.ts';
 import { tokenizeLike } from '../expressions/like.ts';
 import { isBigintSpelling } from '../expressions/values.ts';
+import { autoCast } from '../../utility/common_utils.ts';
 
 export interface DirectCondition {
 	attribute?: string;
@@ -335,8 +336,7 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 	return withheldBigintBound(expr, attributes) === undefined ? convertLeaf(expr, attributes) : undefined;
 }
 
-// the indexed BigInt attribute a withheld bound would have let drive a scan; `validateScannable` refuses a
-// statement nothing else drives, which legacy would run with its own reading of the bound
+// the indexed BigInt attribute whose withheld bound (sqlEngine/DESIGN.md) would have let an index drive a scan
 export function findWithheldBound(
 	predicate: ExprNode | undefined,
 	attributes: IndexedAttribute[] | undefined
@@ -354,8 +354,6 @@ export function findWithheldBound(
 	return name !== undefined && attributes?.find((attribute) => attribute.name === name)?.indexed ? name : undefined;
 }
 
-// the BigInt attribute a pushable comparison gives a bound Table.search reads another way than the residual:
-// anything but an integer, as a number or a string BigInt() accepts (sqlEngine/DESIGN.md)
 function withheldBigintBound(expr: ExprNode, attributes: IndexedAttribute[] | undefined): string | undefined {
 	let name: string;
 	let bounds: ExprNode[];
@@ -454,8 +452,7 @@ function convertLeaf(expr: ExprNode, attributes: IndexedAttribute[] | undefined)
 				// divergence when the NOT IN is ANDed with another indexed conjunct).
 				conditions.push({ attribute, comparator: 'ne', value: null });
 			}
-			// Table.search refuses an `or` of one condition. NULL, and a blank string or 'null' on a typed attribute,
-			// it would read as no value or as 0, where the residual matches none of them to a row
+			// Table.search refuses an `or` of one condition
 			if (conditions.length === 1) return isReadAsWritten(variants[0], type) ? conditions[0] : undefined;
 			return { conditions, operator: expr.negated ? 'and' : 'or' };
 		}
@@ -526,11 +523,20 @@ function pickColumnAndLiteral(
 	return undefined;
 }
 
+// whether Table.search reads a lone IN item as the residual does: it casts a literal of another kind than the
+// attribute's (`coerceType`), and on an untyped attribute a string such as 'null' or 'true' (`autoCast`)
 function isReadAsWritten(value: unknown, type: string | undefined): boolean {
-	if (value == null) return false;
-	if (typeof value !== 'string' || type === undefined || type === 'String' || type === 'Any') return true;
-	if (value === '' || value === 'null') return false;
-	return type === 'ID' || value.trim() !== '';
+	const untyped = type === undefined || type === 'Any';
+	switch (typeof value) {
+		case 'number':
+			return untyped || type === 'Int' || type === 'Long' || type === 'Float' || type === 'BigInt';
+		case 'string':
+			if (untyped) return autoCast(value) === value;
+			return type === 'String' || type === 'BigInt' || (type === 'ID' && value !== '');
+		case 'boolean':
+			return untyped || type === 'Boolean';
+	}
+	return false;
 }
 
 function typeOf(name: string, attributes: IndexedAttribute[] | undefined): string | undefined {

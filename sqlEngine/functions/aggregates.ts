@@ -11,7 +11,7 @@
  */
 
 import { functionRegistry } from './registry.ts';
-import { compareBigintToText, compareNumeric, textOf, textReader, valueKey } from '../expressions/values.ts';
+import { compareBigintToText, compareNumeric, readText, textOf, valueKey } from '../expressions/values.ts';
 
 let registered = false;
 
@@ -269,8 +269,6 @@ export function registerAggregateFunctions(): void {
 		},
 	});
 }
-
-const readText = textReader();
 
 function compareValues(a: unknown, b: unknown): number {
 	if (typeof a === 'number' && typeof b === 'number') return a - b;
