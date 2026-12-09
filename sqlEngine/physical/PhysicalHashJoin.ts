@@ -2,8 +2,8 @@
  * PhysicalHashJoin: equi-join via an in-memory hash table on the right (inner)
  * side.
  *
- * Build phase materializes the right input into a Map keyed on the JSON-encoded
- * join-key tuple (bounded by maxHashRows). Probe phase streams the left
+ * Build phase materializes the right input into a Map keyed on the `valueKey` of
+ * the join-key tuple (bounded by maxHashRows). Probe phase streams the left
  * (outer) input, looks up each left row's key tuple, and emits the merged row
  * for every matching right row. An optional `residual` predicate (the
  * non-equi remainder of the ON clause) is checked on the merged row.
@@ -20,6 +20,11 @@ import type { ExprNode } from '../parser/ast.ts';
 import type { PhysicalOp } from './op.ts';
 import type { Row, SqlEngineContext } from '../types.ts';
 import { compileExpr, compilePredicate, neverEqual } from '../expressions/compile.ts';
+<<<<<<< HEAD
+=======
+import { valueKey } from '../expressions/values.ts';
+import { EventLoopBudget } from '../../utility/eventLoopBudget.ts';
+>>>>>>> 589afa867 (Compare, sort and group BigInt values by number in SQL v2)
 import { EngineUnsupportedError } from '../errors.ts';
 
 export interface HashJoinOptions {
@@ -79,8 +84,8 @@ export function physicalHashJoin(left: PhysicalOp, right: PhysicalOp, opts: Hash
 /**
  * Serializes the join key. Returns undefined if any key component is null/
  * undefined or NaN — SQL equi-joins never match on NULL, and NaN is never equal
- * to itself (without this guard JSON.stringify coerces NaN → "null", letting two
- * NaN keys collide and match).
+ * to itself (without this guard the key of NaN is "null", letting two NaN keys
+ * collide and match).
  */
 function keyTuple(evals: Array<(row: Row) => unknown>, row: Row): string | undefined {
 	const vals: unknown[] = [];
@@ -89,7 +94,7 @@ function keyTuple(evals: Array<(row: Row) => unknown>, row: Row): string | undef
 		if (neverEqual(v)) return undefined;
 		vals.push(v);
 	}
-	return JSON.stringify(vals);
+	return valueKey(vals);
 }
 
 function nullFill(lrow: Row, rightNullKeys: string[]): Row {

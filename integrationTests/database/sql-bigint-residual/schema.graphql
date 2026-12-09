@@ -1,0 +1,12 @@
+type Account @table @export {
+	id: Int @primaryKey
+	category: String @indexed
+	bigBalance: BigInt
+	flag: String
+}
+
+type Amount @table @export {
+	id: Int @primaryKey
+	category: String @indexed
+	amount: Float
+}
