@@ -3012,7 +3012,6 @@ export function databaseSubscriptionClosed(subscription?: DatabaseSubscription):
 	return storeClosing(auditStore?.rootStore ?? auditStore) || storeClosing(dbisDB);
 }
 
-/** Each live replication session's check against a retired queue: one bound to it closes. */
 const retiredQueueSessionChecks = new Set<(retired: DatabaseSubscription) => void>();
 
 export function retireDatabaseSubscription(
@@ -8007,8 +8006,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		if (replacement?.then)
 			(replacement as Promise<DatabaseSubscription | undefined>)
 				.then((resolved) => {
-					if (resolved?.send && tableSubscriptionToReplicator === replacement && !connectionSuperseded())
-						tableSubscriptionToReplicator = resolved;
+					if (!resolved?.send || tableSubscriptionToReplicator !== replacement || wsClosed || connectionSuperseded())
+						return;
+					tableSubscriptionToReplicator = resolved;
+					closeIfQueueRetired(true);
 				})
 				.catch((error) => logger.warn?.(connectionId, 'replacement subscription failed for', databaseName, error));
 		if (removalNodeId !== undefined) deferCopyCursorRemoval(removalNodeId);
@@ -8028,7 +8029,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	function closeForRetiredQueue(): void {
 		if (closedForRetiredQueue) return;
 		closedForRetiredQueue = true;
-		// inbound off before the close, as closeOnInboundMessageError does: queued frames must not reach a replacement
+		// inbound off before the close, as closeOnInboundMessageError does: queued frames must not apply after it
 		wsClosed = true;
 		logger.info?.(connectionId, 'the subscription for', databaseName, 'was retired; reconnecting');
 		close(1011, `Subscription for database ${databaseName} was retired`);
@@ -9452,7 +9453,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						lastSequenceIdReceived = data;
 						// The resume cursor is persisted by the subscription queue, so this needs the resolved
 						// subscription just like the record path below (harper-pro#622).
-						if (!(await whenSubscriptionResolved())) return;
+						if (!(await whenSubscriptionResolved()) || wsClosed || connectionSuperseded()) return;
 						// Clamp: a sequence-id update carries no commit/blob-durability gate, so while any blob is not
 						// yet durable it must not push the resume cursor past the last fully-durable point (same as the
 						// inline REMOTE_SEQUENCE_UPDATE branch below). seqUpdateEndTxn also gates copy-apply durability.

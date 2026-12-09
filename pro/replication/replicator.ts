@@ -38,7 +38,6 @@ import {
 	deriveConnectionTruth,
 	registeredDatabaseSubscription,
 	retireClosedDatabaseSubscriptions,
-	retireDatabaseSubscription,
 	subscriptionForDatabase,
 } from './replicationConnection.ts';
 import {
@@ -460,9 +459,7 @@ function assignReplicationSource(options) {
 					dbConnections.delete(databaseName);
 				}
 			}
-			const registered = dbSubscriptions.get(databaseName);
-			if (registered && !registered.then) retireDatabaseSubscription(databaseName, registered, dbSubscriptions);
-			else dbSubscriptions.delete(databaseName);
+			dbSubscriptions.delete(databaseName);
 			releaseRecordLockTransport(databaseName);
 			return;
 		}
