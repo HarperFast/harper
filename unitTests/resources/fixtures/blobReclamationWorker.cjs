@@ -12,6 +12,7 @@ const {
 	setDeletionDelay,
 } = require('#src/resources/blob');
 const { onMessageByType } = require('#src/server/threads/manageThreads');
+const { realExit } = require('#src/server/threads/workerProcessGuard');
 
 const { database } = workerData;
 const CONTROL = 'blob-reclamation-control';
@@ -30,7 +31,7 @@ async function putBlob(key) {
 	return { fileId: getFileId(blob), filePath: getFilePathForBlob(blob) };
 }
 
-async function handle({ command, table, key, fileId, fileIds, deletionDelay }) {
+async function handle({ command, table, key, fromKey, fileId, fileIds, deletionDelay }) {
 	switch (command) {
 		case 'init':
 			Records = resetDatabases()[database][table];
@@ -38,6 +39,13 @@ async function handle({ command, table, key, fileId, fileIds, deletionDelay }) {
 			return {};
 		case 'put':
 			return putBlob(key);
+		case 'copy':
+			await Records.put({ id: key, blob: (await Records.get(fromKey)).blob });
+			return {};
+		// the call a worker's own shutdown ends with (threadServer.ts)
+		case 'exit':
+			setImmediate(() => realExit(0));
+			return {};
 		// the queue drains in order, so the barrier outlasts every reclamation queued before it
 		case 'drain': {
 			await putBlob(key);

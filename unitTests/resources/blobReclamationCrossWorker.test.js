@@ -9,6 +9,7 @@ const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { waitFor } = require('../waitFor');
 const { collideNextFile } = require('./fixtures/blobSlotCollision.js');
 const {
+	captureBlobReclamation,
 	createBlob,
 	deleteBlobAndWait,
 	getBlobHoldStateForTesting,
@@ -38,9 +39,11 @@ function fixtureWorker() {
 		for (const settle of pending.values()) settle(error);
 	};
 	worker.on('error', fail);
+	const exited = new Promise((resolve) => worker.on('exit', resolve));
 	worker.on('exit', (code) => fail(new Error(`fixture worker exited: ${code}`)));
 	return {
 		worker,
+		exited,
 		call(command, details = {}) {
 			const id = ++nextId;
 			return new Promise((resolve, reject) => {
@@ -130,7 +133,7 @@ describe('blob reclamation across worker threads', function () {
 		const held = await Blobs.get(id);
 		const filePath = getFilePathForBlob(held.blob);
 
-		await worker.call('put', { key: id }); // supersedes on the worker, which queues the file there
+		await worker.call('put', { key: id });
 		const copyId = newId();
 		await Blobs.put({ id: copyId, blob: held.blob });
 
@@ -140,6 +143,37 @@ describe('blob reclamation across worker threads', function () {
 
 		await Blobs.delete(copyId);
 		await Blobs.delete(id);
+	});
+
+	it('a write on another thread between a capture and its release keeps the captured file', async () => {
+		const id = newId();
+		const blob = createBlob(randomBytes(20000));
+		await Blobs.put({ id, blob });
+		const filePath = getFilePathForBlob(blob);
+		const state = getBlobHoldStateForTesting(store, getFileId(blob));
+		const release = captureBlobReclamation({ blob });
+		const copyId = newId();
+		await worker.call('copy', { key: copyId, fromKey: id });
+		release();
+		assert.equal(state.pendingReclamation, false);
+		assert.equal(state.watches, 0);
+		assert.ok(existsSync(filePath));
+
+		await Blobs.delete(copyId);
+		await Blobs.delete(id);
+	});
+
+	it('a worker that exits withdraws its watches', async () => {
+		const exiting = fixtureWorker();
+		await exiting.call('init', { table: Blobs.tableName, deletionDelay: DELETION_DELAY });
+		const fileId = (2 ** 44 + 5309).toString(16);
+		const { reports } = await exiting.call('watch', { fileIds: [fileId] });
+		assert.equal(reports[0].registered, true);
+		const state = getBlobHoldStateForTesting(store, fileId);
+		assert.equal(state.watches, 1);
+		await exiting.call('exit');
+		await exiting.exited;
+		assert.equal(state.watches, 0);
 	});
 
 	it('an encoder finds a watch another thread registered in a segment it has not opened', async () => {
@@ -157,26 +191,35 @@ describe('blob reclamation across worker threads', function () {
 		assert.ok(reports.every((report) => report.registered));
 		assert.ok(reports.some((report) => report.segment > 0));
 
-		await worker.call('put', { key: id }); // supersedes on the worker, whose watch has to spill
-		const watched = (await worker.call('watch', { fileIds: [fileId] })).reports[0];
-		assert.ok(watched.segment > 0, 'the file is watched outside the first segment');
-
-		// this thread has not attached that segment; while it cannot, a write that keeps the file is refused
-		const getUserSharedBuffer = store.getUserSharedBuffer;
-		store.getUserSharedBuffer = function (key, ...rest) {
-			if (String(key).startsWith('blob-watch-segment:')) throw new Error('segment unavailable');
-			return getUserSharedBuffer.call(this, key, ...rest);
-		};
+		// held, so the worker cannot reclaim the file before this thread's writes are done
+		const { table: holds, slot } = getBlobHoldStateForTesting(store, fileId);
+		Atomics.add(holds, slot, 1);
 		const copyId = newId();
 		try {
-			await assert.rejects(async () => Blobs.put({ id: copyId, blob: held.blob }), { code: 'BLOB_RECLAMATION_BUSY' });
-		} finally {
-			store.getUserSharedBuffer = getUserSharedBuffer;
-		}
-		assert.equal(Blobs.primaryStore.getEntry(copyId), undefined);
+			await worker.call('put', { key: id });
+			const watched = (await worker.call('watch', { fileIds: [fileId] })).reports[0];
+			assert.ok(watched.segment > 0, 'the file is watched outside the first segment');
 
-		await Blobs.put({ id: copyId, blob: held.blob });
-		assert.equal((await worker.call('referenced', { fileId })).referenced, true);
+			// this thread has not attached that segment; while it cannot, a write that keeps the file is refused
+			const getUserSharedBuffer = store.getUserSharedBuffer;
+			store.getUserSharedBuffer = function (key, ...rest) {
+				if (String(key).startsWith('blob-watch-segment:')) throw new Error('segment unavailable');
+				return getUserSharedBuffer.call(this, key, ...rest);
+			};
+			try {
+				await assert.rejects(async () => Blobs.put({ id: copyId, blob: held.blob }), {
+					code: 'BLOB_RECLAMATION_BUSY',
+				});
+			} finally {
+				store.getUserSharedBuffer = getUserSharedBuffer;
+			}
+			assert.equal(Blobs.primaryStore.getEntry(copyId), undefined);
+
+			await Blobs.put({ id: copyId, blob: held.blob });
+			assert.equal((await worker.call('referenced', { fileId })).referenced, true);
+		} finally {
+			Atomics.sub(holds, slot, 1);
+		}
 		await worker.call('drain', { key: newId() });
 		assert.ok(existsSync(filePath), 'a file a committed record references again is kept');
 		assert.deepEqual(Buffer.from(await (await Blobs.get(copyId)).blob.bytes()), payload);

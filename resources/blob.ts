@@ -1382,6 +1382,17 @@ interface WatchRegistry {
 	watches: Map<string, BlobWatch>;
 }
 const watchRegistries = new WeakMap<object, WatchRegistry>();
+// A worker that exits on its own withdraws its cells; nothing else would, as they live in shared memory.
+const registriesWatching = new Set<WatchRegistry>();
+let withdrawsWatchesOnExit = false;
+function withdrawWatchesOnExit(): void {
+	for (const registry of registriesWatching) {
+		for (const watch of [...registry.watches.values()]) {
+			watch.users = 1;
+			unwatchBlobFile(watch);
+		}
+	}
+}
 const WATCH_REGISTRY_FULL_LOG_INTERVAL = 60_000;
 let watchRegistryFullLoggedAt = 0;
 
@@ -1415,6 +1426,7 @@ function watchSegment(store: any, registry: WatchRegistry, segment: number): Big
  * would encode as the free or the referenced value of a cell.
  */
 function watchedFileNumber(fileId: string): number | undefined {
+	if (typeof fileId !== 'string') return;
 	const id = parseInt(fileId, 16);
 	return Number.isSafeInteger(id) && id >= 0 && id.toString(16) === fileId ? id : undefined;
 }
@@ -1468,6 +1480,11 @@ function watchBlobFile(fileInfo: BlobFileInfo | undefined): BlobWatch | undefine
 					users: 1,
 				};
 				registry.watches.set(fileId, watch);
+				registriesWatching.add(registry);
+				if (!withdrawsWatchesOnExit) {
+					withdrawsWatchesOnExit = true;
+					process.on('exit', withdrawWatchesOnExit);
+				}
 				return watch;
 			}
 			Atomics.sub(registry.counts, 1 + segment, 1);
@@ -1487,9 +1504,11 @@ function watchBlobFile(fileInfo: BlobFileInfo | undefined): BlobWatch | undefine
 
 function unwatchBlobFile(watch: BlobWatch | undefined): void {
 	if (!watch || watch.users === 0 || --watch.users > 0) return;
-	if (watch.registry.watches.get(watch.fileId) === watch) watch.registry.watches.delete(watch.fileId);
+	const { registry } = watch;
+	if (registry.watches.get(watch.fileId) === watch) registry.watches.delete(watch.fileId);
+	if (registry.watches.size === 0) registriesWatching.delete(registry);
 	Atomics.store(watch.cells, watch.index, 0n);
-	Atomics.sub(watch.registry.counts, 1 + watch.segment, 1);
+	Atomics.sub(registry.counts, 1 + watch.segment, 1);
 	Atomics.sub(watch.table, watch.slot + WATCHES, 1);
 }
 
@@ -3420,7 +3439,7 @@ interface CapturedBlob {
 	watch: BlobWatch | undefined;
 	references: number;
 }
-// A release that is never called, or that retains a file for a later call that never comes
+// For a release that is never called: its write did not commit.
 const abandonedCaptures = new FinalizationRegistry<CapturedBlob[]>((candidates) => {
 	for (const candidate of candidates) endCapture(candidate);
 });
@@ -3432,36 +3451,41 @@ function endCapture(candidate: CapturedBlob): void {
 
 /**
  * Watch an object's blob files from now, and return a release that queues for reclamation those
- * that no record version has referenced since. The release can be called more than once: a file it
- * is told to retain stays watched for a later call.
+ * that no record version has referenced since and that it is not told to retain. The release
+ * decides every file once: a second call does nothing.
  */
 export function captureBlobReclamation(object: any): (retainedFileIds?: Set<string>) => void {
 	const candidates: CapturedBlob[] = [];
-	findBlobsInObject(object, (blob) => {
-		const info = storageInfoForBlob.get(blob);
-		if (!info?.fileId || !info.store) return;
-		// A file that cannot be watched cannot certify a later deletion.
-		const watch = watchBlobFile(info);
-		if (watch) {
-			candidates.push({ blob, fileId: info.fileId, store: info.store, watch, references: newUserBaseline(watch) });
-		}
-	});
+	try {
+		findBlobsInObject(object, (blob) => {
+			const info = storageInfoForBlob.get(blob);
+			if (!info?.fileId || !info.store) return;
+			// A file that cannot be watched cannot certify a later deletion.
+			const watch = watchBlobFile(info);
+			if (watch) {
+				candidates.push({ blob, fileId: info.fileId, store: info.store, watch, references: newUserBaseline(watch) });
+			}
+		});
+	} catch (error) {
+		for (const candidate of candidates) endCapture(candidate);
+		throw error;
+	}
 	const release = (retainedFileIds?: Set<string>) => {
-		let watching = false;
+		abandonedCaptures.unregister(candidates);
 		for (const candidate of candidates) {
 			const { blob, fileId, store, watch, references } = candidate;
 			if (!watch) continue;
 			const info = storageInfoForBlob.get(blob);
-			if (info?.fileId === fileId && info.store === store) {
-				if (retainedFileIds?.has(fileId)) {
-					watching = true;
-					continue;
-				}
-				if (blobReferencesSeen(watch) === references) queueBlobReclamation(blob, undefined, references);
+			if (
+				info?.fileId === fileId &&
+				info.store === store &&
+				!retainedFileIds?.has(fileId) &&
+				blobReferencesSeen(watch) === references
+			) {
+				queueBlobReclamation(blob, undefined, references);
 			}
 			endCapture(candidate);
 		}
-		if (!watching) abandonedCaptures.unregister(candidates);
 	};
 	if (candidates.length > 0) abandonedCaptures.register(release, candidates, candidates);
 	return release;
