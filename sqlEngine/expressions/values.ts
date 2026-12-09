@@ -11,9 +11,9 @@ interface Scaled {
 	negative: boolean;
 	digits: string;
 	scale: number;
+	magnitude?: bigint;
 }
 
-/** A string read as a number once. A literal's is made when its predicate is compiled, a row's value when compared. */
 export interface TextReading {
 	text: string;
 	n: number;
@@ -27,6 +27,11 @@ const BIGINT_SPELLING = /^(?:[+-]?\d+|0[xX][\da-fA-F]+|0[oO][0-7]+|0[bB][01]+)$/
 const DECIMAL_SPELLING = /^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/;
 const MAX_WRITTEN_SCALE = 400;
 const SHORTEST_SCALED = 10n ** BigInt(MAX_WRITTEN_SCALE);
+const NATIVE_SCAN_LIMIT = 100_000;
+
+export function isBigintSpelling(text: string): boolean {
+	return BIGINT_SPELLING.test(text.trim());
+}
 
 export function compareNumeric(x: Numeric, y: Numeric): number {
 	return x < y ? -1 : x > y ? 1 : x == y ? 0 : Number.NaN;
@@ -43,10 +48,7 @@ export function readText(text: string): TextReading {
 	return { text, n, blank: n === 0 && text.trim() === '' };
 }
 
-/**
- * Order of a bigint against the number a string spells, NaN when it spells none. The double the string
- * reads as is not that number (`'1700000000000000.9'` reads as …001), so the text is read exactly.
- */
+/** Order of a bigint against the number a string spells, read exactly; NaN when it spells none. */
 export function compareBigintToText(big: bigint, reading: TextReading): number {
 	if (reading.n !== reading.n) return Number.NaN;
 	const spelled = reading.spelled === undefined ? (reading.spelled = spell(reading.text.trim())) : reading.spelled;
@@ -56,7 +58,7 @@ export function compareBigintToText(big: bigint, reading: TextReading): number {
 	return order === 0 && !spelled.whole ? -1 : order;
 }
 
-// null for ±Infinity, the one numeric spelling that is no decimal
+// null for a string with no digits: ±Infinity, or the blank one Number() reads as 0
 function spell(text: string): Spelled | Scaled | null {
 	if (BIGINT_SPELLING.test(text)) return { floor: BigInt(text), whole: true };
 	const match = DECIMAL_SPELLING.exec(text);
@@ -72,23 +74,22 @@ function spell(text: string): Spelled | Scaled | null {
 	if (scale >= 0) floor = BigInt(digits) * 10n ** BigInt(scale);
 	else if (-scale >= digits.length) whole = false;
 	else {
-		const unit = 10n ** BigInt(-scale);
-		floor = BigInt(digits);
-		whole = floor % unit === 0n;
-		floor /= unit;
+		floor = BigInt(digits.slice(0, scale));
+		whole = !/[1-9]/.test(digits.slice(scale));
 	}
 	if (negative) floor = whole ? -floor : -floor - 1n;
 	return { floor, whole };
 }
 
-function compareToScaled(big: bigint, { negative, digits, scale }: Scaled, n: number): number {
+function compareToScaled(big: bigint, scaled: Scaled, n: number): number {
+	const { negative, digits, scale } = scaled;
 	// the number has more digits than SHORTEST_SCALED, and `n` is the infinity of its sign
 	if (big < SHORTEST_SCALED && big > -SHORTEST_SCALED) return compareNumeric(big, n);
 	if (big < 0n !== negative) return negative ? 1 : -1;
 	const length = (negative ? -big : big).toString().length;
 	const spelledLength = digits.length + scale;
 	if (length !== spelledLength) return length < spelledLength !== negative ? -1 : 1;
-	const magnitude = BigInt(digits) * 10n ** BigInt(scale);
+	const magnitude = (scaled.magnitude ??= BigInt(digits) * 10n ** BigInt(scale));
 	return compareNumeric(big, negative ? -magnitude : magnitude);
 }
 
@@ -114,7 +115,7 @@ function equalsBigint(a: bigint, b: unknown, bText: TextReading | undefined): bo
 	return !reading.blank && compareBigintToText(a, reading) === 0;
 }
 
-/** NaN when the two values have no order. `aText` and `bText` are the readings a caller already holds of `a` and `b`. */
+/** NaN when the two values have no order. */
 export function compareValues(a: unknown, b: unknown, aText?: TextReading, bText?: TextReading): number {
 	if (typeof a === 'number' && typeof b === 'number') {
 		const difference = a - b;
@@ -131,9 +132,14 @@ export function compareValues(a: unknown, b: unknown, aText?: TextReading, bText
 	// a string with no numeric reading sorts after a number or boolean, as Harper's indexes order them
 	if (typeof a === 'string' && (typeof b === 'number' || typeof b === 'boolean')) return 1;
 	if (typeof b === 'string' && (typeof a === 'number' || typeof a === 'boolean')) return -1;
-	const as = String(a);
-	const bs = String(b);
+	const as = textOf(a);
+	const bs = textOf(b);
 	return as < bs ? -1 : as > bs ? 1 : 0;
+}
+
+/** `String(value)`, a bigint printing as the number equal to it does. */
+export function textOf(value: unknown): string {
+	return typeof value === 'bigint' ? (numberText(value) ?? value.toString()) : String(value);
 }
 
 function orderBigintAndText(big: bigint, reading: TextReading): number {
@@ -171,20 +177,40 @@ function keyOf(value: unknown, property: string | number, ancestors: object[] | 
 			return bigintKey(value);
 		case 'object':
 			if (value === null) return 'null';
-			return isFlat(value) ? JSON.stringify(value) : objectKey(value, property, ancestors);
+			return serializesNatively(value) ? JSON.stringify(value) : objectKey(value, property, ancestors);
+		case 'function':
+			return typeof (value as { toJSON?: unknown }).toJSON === 'function'
+				? objectKey(value, property, ancestors)
+				: undefined;
 	}
 	return undefined;
 }
 
-// JSON.stringify reaches no bigint in such a container, and no toJSON but a Date's own, so its text is the walker's
-function isFlat(value: object): boolean {
-	if ((value as { toJSON?: unknown }).toJSON !== undefined) return false;
-	if (Array.isArray(value)) {
-		for (let i = 0; i < value.length; i++) if (!isJsonScalar(value[i])) return false;
-		return true;
+// JSON.stringify reaches no bigint in such a value, and no toJSON but a Date's own, so its text is the walker's.
+// A cycle runs the scan to its limit, and the walker then reports it.
+function serializesNatively(root: object): boolean {
+	let pending: object[] | undefined;
+	let scanned = 0;
+	for (let container: object | undefined = root; container !== undefined; container = pending?.pop()) {
+		if ((container as { toJSON?: unknown }).toJSON !== undefined) return false;
+		if (Array.isArray(container)) {
+			for (let i = 0; i < container.length; i++) {
+				const element: unknown = container[i];
+				if (isJsonScalar(element)) continue;
+				if (typeof element !== 'object' || ++scanned > NATIVE_SCAN_LIMIT) return false;
+				(pending ??= []).push(element as object);
+			}
+			continue;
+		}
+		const prototype = Object.getPrototypeOf(container);
+		if (prototype !== Object.prototype && prototype !== null) return false;
+		for (const name in container) {
+			const member = (container as Record<string, unknown>)[name];
+			if (isJsonScalar(member)) continue;
+			if (typeof member !== 'object' || ++scanned > NATIVE_SCAN_LIMIT) return false;
+			(pending ??= []).push(member as object);
+		}
 	}
-	if (Object.getPrototypeOf(value) !== Object.prototype) return false;
-	for (const name in value) if (!isJsonScalar((value as Record<string, unknown>)[name])) return false;
 	return true;
 }
 
@@ -200,6 +226,7 @@ function objectKey(value: object, property: string | number, ancestors: object[]
 		// JSONStream.ts makes BigInt.prototype.toJSON throw
 		if (value instanceof BigInt) return bigintKey(value.valueOf());
 		const replaced: unknown = toJSON.call(value, String(property));
+		if (typeof replaced === 'function') return undefined;
 		if (typeof replaced !== 'object' || replaced === null) return keyOf(replaced, property, ancestors);
 		value = replaced;
 	}
@@ -219,7 +246,7 @@ function objectKey(value: object, property: string | number, ancestors: object[]
 		const member = (value as Record<string, unknown>)[name];
 		let memberKey: string | undefined;
 		if (typeof member !== 'object' || member === null) memberKey = keyOf(member, name, ancestors);
-		else if (isFlat(member)) memberKey = JSON.stringify(member);
+		else if (serializesNatively(member)) memberKey = JSON.stringify(member);
 		else {
 			if (!entered) {
 				ancestors = enter(value, ancestors);
@@ -242,7 +269,7 @@ function arrayKey(value: unknown[], ancestors: object[] | undefined): string {
 		const element = value[i];
 		let elementKey: string | undefined;
 		if (typeof element !== 'object' || element === null) elementKey = keyOf(element, i, ancestors);
-		else if (isFlat(element)) elementKey = JSON.stringify(element);
+		else if (serializesNatively(element)) elementKey = JSON.stringify(element);
 		else {
 			if (!entered) {
 				ancestors = enter(value, ancestors);
@@ -265,8 +292,12 @@ function enter(container: object, ancestors: object[] | undefined): object[] {
 }
 
 function bigintKey(value: bigint): string {
+	// a number's key never ends in `n`, and the digits String() prints for a double can spell another integer
+	return numberText(value) ?? `${value}n`;
+}
+
+function numberText(value: bigint): string | undefined {
 	if (value <= MAX_SAFE_INTEGER && value >= -MAX_SAFE_INTEGER) return value.toString();
 	const double = Number(value);
-	// a number's key never ends in `n`, and the digits String() prints for a double can spell another integer
-	return Number.isFinite(double) && BigInt(double) === value ? String(double) : `${value}n`;
+	return Number.isFinite(double) && BigInt(double) === value ? String(double) : undefined;
 }

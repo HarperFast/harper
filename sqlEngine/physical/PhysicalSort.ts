@@ -14,7 +14,7 @@ import type { Row, SqlEngineContext } from '../types.ts';
 import { compileExpr } from '../expressions/compile.ts';
 import { EngineUnsupportedError } from '../errors.ts';
 import { getSqlEngineConfig } from '../config.ts';
-import { compareNumeric } from '../expressions/values.ts';
+import { compareNumeric, textOf } from '../expressions/values.ts';
 
 export function physicalSort(child: PhysicalOp, keys: SortNode[], qualified = false): PhysicalOp {
 	const compiled = keys.map((k) => ({ get: compileExpr(k.expr, qualified).eval, descending: k.descending }));
@@ -50,8 +50,8 @@ function compareValues(a: unknown, b: unknown): number {
 	if (typeof a === 'number' && typeof b === 'number') return a - b;
 	if (typeof a === 'string' && typeof b === 'string') return a < b ? -1 : a > b ? 1 : 0;
 	if (isNumeric(a) && isNumeric(b)) return compareNumeric(a, b);
-	const as = String(a);
-	const bs = String(b);
+	const as = textOf(a);
+	const bs = textOf(b);
 	return as < bs ? -1 : as > bs ? 1 : 0;
 }
 

@@ -10,6 +10,7 @@ const {
 	looseEquals,
 	readText,
 	strictEquals,
+	textOf,
 	valueKey,
 } = require('#src/sqlEngine/expressions/values');
 
@@ -298,7 +299,24 @@ describe('sqlEngine value comparison and keys', () => {
 		const { functionRegistry } = require('#src/sqlEngine/functions/registry');
 		const { registerAggregateFunctions } = require('#src/sqlEngine/functions/aggregates');
 		const { physicalSort } = require('#src/sqlEngine/physical/PhysicalSort');
-		const MIXED = [9n, 50n, '100', 7, null, 'x', true, 100n, '', 6.5, new Date(8), '9', -1n];
+		const MIXED = [
+			9n,
+			50n,
+			'100',
+			7,
+			null,
+			'x',
+			true,
+			100n,
+			'',
+			6.5,
+			new Date(8),
+			'9',
+			-1n,
+			10n ** 21n,
+			'15',
+			2n ** 70n,
+		];
 		const asNumbers = (values) => values.map((value) => (typeof value === 'bigint' ? Number(value) : value));
 		const fold = (name, values) => {
 			const accumulator = functionRegistry.lookup(name).impl.factory();
@@ -368,6 +386,17 @@ describe('sqlEngine value comparison and keys', () => {
 			const values = [TWO_53 + 2n, Number(TWO_53), TWO_53 + 1n, 5, 10n ** 30n, -(10n ** 30n), 1e30, null];
 			assert.deepStrictEqual(await sorted(values), [7, 5, 3, 1, 2, 0, 4, 6]);
 			assert.deepStrictEqual(await sorted(values, true), [6, 4, 0, 2, 1, 3, 5, 7]);
+		});
+
+		it('a bigint prints as the number equal to it where an operator falls back to text', () => {
+			for (const big of [0n, -5n, TWO_53, 10n ** 21n, 2n ** 70n, 2n ** 1023n]) {
+				assert.strictEqual(textOf(big), String(Number(big)));
+			}
+			assert.strictEqual(textOf(TWO_53 + 1n), '9007199254740993');
+			assert.strictEqual(textOf(10n ** 21n + 1n), '1000000000000000000001');
+			assert.strictEqual(textOf('x'), 'x');
+			assert.strictEqual(textOf(1e21), '1e+21');
+			assert.strictEqual(sign(compareValues(10n ** 21n, {})), sign(compareValues(1e21, {})));
 		});
 
 		it('MODE and DISTINCT_ARRAY count a bigint with the number of the same value', () => {
@@ -444,6 +473,9 @@ describe('sqlEngine value comparison and keys', () => {
 			[new Date(5), new Date(NaN), 1],
 			{ when: Object.assign(new Date(5), { toJSON: () => 'renamed' }) },
 			{ toJSON: 5, kept: 1 },
+			{ fn: Object.assign(() => 1, { toJSON: () => 'a function' }), plain: () => 2 },
+			[Object.assign(() => 1, { toJSON: () => ({ nested: [1] }) })],
+			{ fn: Object.assign(() => 1, { toJSON: () => () => 3 }) },
 			[{ toJSON: null }],
 			Object.assign(new String('boxed'), { toString: () => 'renamed' }),
 			Object.assign(new Number(4), { valueOf: () => 5 }),
@@ -562,6 +594,14 @@ describe('sqlEngine value comparison and keys', () => {
 			assert.throws(() => valueKey(deep), TypeError);
 			assert.strictEqual(valueKey([shared, 1n, shared]), '[{"a":1},1,{"a":1}]');
 			assert.strictEqual(valueKey({ big: 2n, list: [{ deep: 1n }] }), '{"big":2,"list":[{"deep":1}]}');
+		});
+
+		it('keys a deeply nested value that holds no bigint as JSON.stringify does', () => {
+			let nested = ['leaf'];
+			for (let depth = 0; depth < 3000; depth++) nested = depth % 2 ? [nested] : { nested };
+			assert.strictEqual(valueKey(nested), JSON.stringify(nested));
+			assert.strictEqual(valueKey({ row: 1, payload: nested }), JSON.stringify({ row: 1, payload: nested }));
+			assert.strictEqual(valueKey({ row: 1n, payload: nested }), JSON.stringify({ row: 1, payload: nested }));
 		});
 
 		it('fails on a value nested past the stack, as JSON.stringify does', () => {

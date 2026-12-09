@@ -18,6 +18,7 @@
 
 import type { ExprNode } from '../parser/ast.ts';
 import { tokenizeLike } from '../expressions/like.ts';
+import { isBigintSpelling } from '../expressions/values.ts';
 
 export interface DirectCondition {
 	attribute?: string;
@@ -342,6 +343,7 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 			// residual's three-valued logic answers it (a NULL literal normalizes to `undefined`)
 			if (colLit.value == null && comparator !== 'equals' && comparator !== 'ne') return undefined;
 			const attribute = colLit.column;
+			if (!isPushableBound(colLit.value, typeOf(attribute, attributes))) return undefined;
 			// `=` matches either form (OR); `!=` must NOT match either form, and (SQL
 			// three-valued logic / legacy AlaSQL) must also exclude NULLs, so it's an
 			// AND that includes an explicit not-null guard.
@@ -364,10 +366,11 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 			const attribute = expr.expr.name;
 			const variants: unknown[] = [];
 			const seen = new Set<unknown>();
+			const type = typeOf(attribute, attributes);
 			// Table.search reads either form with BigInt(), and beyond 2^53 the other form spells another integer
-			const asWritten = attributes?.find((candidate) => candidate.name === attribute)?.type === 'BigInt';
+			const asWritten = type === 'BigInt';
 			for (const item of expr.list) {
-				if (item.kind !== 'literal') return undefined;
+				if (item.kind !== 'literal' || !isPushableBound(item.value, type)) return undefined;
 				// Legacy AlaSQL evaluates IN with loose (`==`) membership, so a quoted
 				// numeric (`id IN ('5')`) matches a numeric value (and vice versa).
 				// Single `=` is NOT loose in legacy, so this coercion is IN-only.
@@ -392,15 +395,15 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 				// divergence when the NOT IN is ANDed with another indexed conjunct).
 				conditions.push({ attribute, comparator: 'ne', value: null });
 			}
-			// Table.search refuses an `or` of one condition. NULL and a blank string stay with the residual, which
-			// matches neither to a row; Table.search would read them as no value
-			if (conditions.length === 1) return isBlank(variants[0]) ? undefined : conditions[0];
+			if (conditions.length === 1) return isPushableAlone(variants[0], type) ? conditions[0] : undefined;
 			return { conditions, operator: expr.negated ? 'and' : 'or' };
 		}
 		case 'between': {
 			if (expr.expr.kind !== 'column') return undefined;
 			if (expr.low.kind !== 'literal' || expr.high.kind !== 'literal') return undefined;
 			if (expr.negated || expr.low.value == null || expr.high.value == null) return undefined;
+			const type = typeOf(expr.expr.name, attributes);
+			if (!isPushableBound(expr.low.value, type) || !isPushableBound(expr.high.value, type)) return undefined;
 			return {
 				attribute: expr.expr.name,
 				comparator: 'between',
@@ -410,7 +413,7 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 		case 'like': {
 			if (expr.expr.kind !== 'column') return undefined;
 			const name = expr.expr.name;
-			if (attributes?.find((attribute) => attribute.name === name)?.type !== 'String') return undefined;
+			if (typeOf(name, attributes) !== 'String') return undefined;
 			if (expr.pattern.kind !== 'literal' || typeof expr.pattern.value !== 'string') return undefined;
 			if (expr.negated) return undefined;
 			const tokens = tokenizeLike(expr.pattern.value, expr.escape);
@@ -464,8 +467,28 @@ function pickColumnAndLiteral(
 	return undefined;
 }
 
-function isBlank(value: unknown): boolean {
-	return value == null || (typeof value === 'string' && value.trim() === '');
+function typeOf(name: string, attributes: IndexedAttribute[] | undefined): string | undefined {
+	return attributes?.find((attribute) => attribute.name === name)?.type;
+}
+
+/**
+ * Table.search reads a bound on a BigInt attribute with BigInt(): it refuses a fraction or an exponent, and
+ * reads a boolean or a string of spaces as a number. The residual compares such a bound by value, so it is
+ * left there and the two select the same rows.
+ */
+function isPushableBound(value: unknown, type: string | undefined): boolean {
+	if (type !== 'BigInt' || value == null) return true;
+	return typeof value === 'number' ? Number.isInteger(value) : typeof value === 'string' && isBigintSpelling(value);
+}
+
+/**
+ * Table.search refuses an `or` of one condition, so a one-item IN list is that condition. Only a number or
+ * a string is: Table.search reads NULL, a boolean, or a blank string on a typed attribute as another value.
+ */
+function isPushableAlone(value: unknown, type: string | undefined): boolean {
+	if (typeof value === 'number') return true;
+	if (typeof value !== 'string') return false;
+	return value.trim() !== '' || type === undefined || type === 'String' || type === 'Any';
 }
 
 /**

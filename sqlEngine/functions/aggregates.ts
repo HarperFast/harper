@@ -11,7 +11,7 @@
  */
 
 import { functionRegistry } from './registry.ts';
-import { compareBigintToText, compareNumeric, readText, valueKey } from '../expressions/values.ts';
+import { compareBigintToText, compareNumeric, readText, textOf, valueKey } from '../expressions/values.ts';
 
 let registered = false;
 
@@ -281,8 +281,8 @@ function compareValues(a: unknown, b: unknown): number {
 		const bn = Number(b);
 		if (!Number.isNaN(an) && !Number.isNaN(bn)) return an - bn;
 	}
-	const as = String(a);
-	const bs = String(b);
+	const as = textOf(a);
+	const bs = textOf(b);
 	return as < bs ? -1 : as > bs ? 1 : 0;
 }
 
