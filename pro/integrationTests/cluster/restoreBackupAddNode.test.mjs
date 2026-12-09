@@ -1,7 +1,3 @@
-/**
- * Restore a database online on a standalone node (or fail to, after the close), then add a fresh peer without
- * restarting: the restored database must replicate both ways, and no socket may close with "Database not open".
- */
 import { suite, test, before, after } from 'node:test';
 import { deepStrictEqual, equal, match, ok } from 'node:assert';
 import { closeSync, existsSync, openSync, readdirSync, writeSync } from 'node:fs';
