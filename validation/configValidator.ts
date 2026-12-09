@@ -738,7 +738,11 @@ export function configValidator(configJson, skipFsValidation = false) {
 		subscriptions: Joi.object({
 			maxQueuedEvents: Joi.number().integer().min(1000).optional(),
 		})
-			.unknown(false)
+			// an application deployed under this name before the section existed has its entry here
+			.when(Joi.object({ package: Joi.exist() }).unknown(), {
+				then: Joi.object().unknown(true),
+				otherwise: Joi.object().unknown(false),
+			})
 			.optional(),
 	});
 
