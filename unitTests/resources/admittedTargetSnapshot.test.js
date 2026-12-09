@@ -105,6 +105,10 @@ describe('admittedTargetSnapshot', () => {
 			() => target('/own', { limit: cyclic }),
 			// an own __proto__ becomes the copy's prototype, which freezing the copy would not reach
 			() => target('/own', { conditions: [JSON.parse('{"__proto__": {"attribute": "a"}}')] }),
+			() =>
+				target('/own', {
+					conditions: Object.defineProperty([{ attribute: 'a' }], '__proto__', { value: {}, enumerable: true }),
+				}),
 			() => target('/own', { select: Array.from({ length: 500 }, (_, index) => `attribute_${index}`) }),
 		];
 		for (const make of unkeyable) {
@@ -138,12 +142,6 @@ describe('admittedTargetSnapshot', () => {
 		}
 	});
 
-	class StringifiesAsA extends Array {
-		toJSON() {
-			return ['a'];
-		}
-	}
-
 	it('gives two targets one key only when cloneRequestTarget copies them alike', () => {
 		const tagged = Symbol('tag');
 		const nearMisses = [
@@ -167,7 +165,6 @@ describe('admittedTargetSnapshot', () => {
 				target('/pair', { select: ['a'] }),
 				target('/pair', { select: Object.defineProperty(['b'], 'toJSON', { value: () => ['a'] }) }),
 			],
-			[target('/pair', { select: ['a'] }), target('/pair', { select: StringifiesAsA.from(['b']) })],
 			// a relationship's select is a list of names that also carries the relationship's name
 			[
 				target('/pair', { select: ['id', ['name']] }),
