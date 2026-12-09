@@ -64,7 +64,8 @@ async function run({ dir, log, retention, shortDelay, passes, agedSegments, give
 		});
 		if (gaveUp()) return report({ gaveUp: true });
 		const elapsed = performance.now() - started;
-		const settledPasses = calls.length;
+		let purgedByThen = 0;
+		const settledPasses = finished().findIndex((call) => (purgedByThen += call.purged) >= agedSegments) + 1;
 		await delay(shortDelay * 10);
 		return report({
 			elapsed,
