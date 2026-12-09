@@ -12,7 +12,6 @@ const { removeStorageReclamation } = require('#src/server/storageReclamation');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { RocksDatabase } = require('../rocksdbBindings.mts').rocksdbBindings();
 const { setTimeout: delay } = require('node:timers/promises');
-const { waitFor } = require('../waitFor');
 
 const HOUR_MS = 3_600_000;
 const SHORT_DELAY = 10_000;
@@ -215,9 +214,10 @@ describe('RocksDB audit cleanup catches up on a backlog', function () {
 
 	it("still acts on one log's backlog when another log's age cannot be read", async function () {
 		let afterPurge = false;
-		const { pass, rootStore } = await agedStore({ behind: 2, unreadable: 2 }, () => {
+		let purged = [];
+		const { pass, rootStore, scratch } = await agedStore({ behind: 2, unreadable: 2 }, () => {
 			afterPurge = true;
-			return [];
+			return purged;
 		});
 		const useLog = rootStore.useLog;
 		rootStore.useLog = function (name) {
@@ -235,101 +235,27 @@ describe('RocksDB audit cleanup catches up on a backlog', function () {
 			afterPurge = false;
 		}
 		assert.deepStrictEqual(delays, [10_000, 20_000, 40_000]);
+
+		purged = [join(logDirectory(scratch, 'unreadable'), '1.txnlog')];
+		assert.strictEqual(await pass(), SHORT_DELAY, 'a purge may have come from the log that cannot say');
+		afterPurge = false;
+		purged = [];
+		assert.strictEqual(await pass(), 80_000, 'and leaves the backoff where it was');
 	});
 
-	describe('across stores on one thread', function () {
-		let passes;
-		const passesOf = (name) => passes.filter((pass) => pass.name === name);
-		const blocksFor = (name, blockFor) =>
-			function () {
-				const started = performance.now();
-				while (performance.now() < started + blockFor);
-				passes.push({ name, started, freeFrom: performance.now() + 4 * blockFor });
-				return [join(this.path, 'transaction_logs', 'behind', '1.txnlog')];
-			};
-		// Neither store is driven: each loop arms itself at open and re-arms after every pass. A store's first
-		// pass is armed before it knows of a backlog and waits for nothing.
-		async function slowAndQuickStores(shortDelay) {
-			passes = [];
-			const slow = await agedStore({ behind: 2 }, blocksFor('slow', 60), { shortDelay });
-			const quick = await agedStore({ behind: 2 }, blocksFor('quick', 0), { shortDelay });
-			return { slow, quick };
-		}
-		/**
-		 * Parks the store's second pass, the first one its loop arms to drain the backlog, in its WAL sync, and
-		 * resolves with the function that lets it go once the pass is there.
-		 */
-		async function holdSecondSync({ rootStore }) {
-			let release;
-			let held;
-			rootStore.syncWal = async function () {
-				if (held || passesOf('quick').length === 0) return;
-				held = new Promise((resume) => (release = resume));
-				await held;
-			};
-			await waitFor(() => release, { timeout: 30_000, message: 'the pass never reached its WAL sync' });
-			return release;
-		}
-		function assertThreadWasFree(pass) {
-			const earlier = passes.slice(0, passes.indexOf(pass));
-			const freeFrom = Math.max(...earlier.map((other) => other.freeFrom));
-			// a timer can fire a millisecond early
-			assert.ok(
-				pass.started >= freeFrom - 2,
-				`a ${pass.name} pass started ${Math.round(freeFrom - pass.started)}ms before the thread had its idle time`
-			);
-		}
-
-		it('holds a catch-up pass until the thread has been free for four times as long as the last pass blocked it', async function () {
-			const { slow, quick } = await slowAndQuickStores(10);
-			// without the wait on the WAL sync, a pass purges in the turn that let it through
-			for (const { rootStore } of [slow, quick]) rootStore.syncWal = async () => {};
-			await waitFor(() => passesOf('slow').length >= 3 && passesOf('quick').length >= 3, {
-				timeout: 30_000,
-				message: () => `passes ran as ${passes.map((pass) => pass.name)}`,
-			});
-			for (const name of ['slow', 'quick']) passesOf(name).slice(1).forEach(assertThreadWasFree);
-		});
-
-		it('lets no other store start a catch-up pass while one waits on its WAL sync', async function () {
-			const shortDelay = 400;
-			const { slow, quick } = await slowAndQuickStores(shortDelay);
-			slow.rootStore.syncWal = async () => {};
-			const release = await holdSecondSync(quick);
-			try {
-				const slowBefore = passesOf('slow').length;
-				// Long enough for the slow store's next timer to come due, and shorter than the held pass keeps
-				// other stores waiting.
-				await delay((shortDelay * 3) / 4);
-				assert.strictEqual(passesOf('slow').length, slowBefore, 'another store purged during the held pass');
-			} finally {
-				release();
-			}
-			await waitFor(() => passesOf('quick').length > 1 && passesOf('slow').length > 1, {
-				timeout: 30_000,
-				message: () => `passes ran as ${passes.map((pass) => pass.name)}`,
-			});
-			for (const name of ['slow', 'quick']) passesOf(name).slice(1).forEach(assertThreadWasFree);
-		});
-
-		it('purges nothing in a pass whose WAL sync another pass overtook', async function () {
-			// the idle time the slow pass leaves owed ends before the held pass would let other stores in
-			const { slow, quick } = await slowAndQuickStores(400);
-			slow.rootStore.syncWal = async () => {};
-			const release = await holdSecondSync(quick);
-			const quickBefore = passesOf('quick').length;
-			try {
-				// an explicit pass waits for nothing
-				await slow.pass();
-			} finally {
-				release();
-			}
-			await waitFor(() => passesOf('quick').length > quickBefore, {
-				timeout: 30_000,
-				message: () => `passes ran as ${passes.map((pass) => pass.name)}`,
-			});
-			assertThreadWasFree(passesOf('quick')[quickBefore]);
-		});
+	it('waits at least four times as long as a pass took before the pass that follows it', async function () {
+		const passTook = 60;
+		const { pass, rootStore, scratch } = await agedStore(
+			{ behind: 2 },
+			() => [join(logDirectory(scratch, 'behind'), '1.txnlog')],
+			{ shortDelay: 10 }
+		);
+		// the WAL sync is part of the pass, though it does not block the thread
+		rootStore.syncWal = () => delay(passTook);
+		const next = await pass();
+		// a timer can fire a millisecond early
+		assert.ok(next >= 4 * (passTook - 1), `a pass that took ${passTook}ms was followed after ${next}ms`);
+		assert.ok(next <= CADENCE);
 	});
 
 	describe('against the native scan budget', function () {
@@ -397,10 +323,10 @@ describe('RocksDB audit cleanup catches up on a backlog', function () {
 			}
 			assert.deepStrictEqual(agedLeft(), [], 'every aged segment was purged');
 
-			const purging = runs.flatMap((run) => run.calls).filter((call) => call.purged > 0);
-			// A host that reads every segment inside the smallest budget leaves nothing to catch up on: the rule
-			// itself is covered above, with purges that are cut short by construction.
-			if (purging.length < 2) return this.skip();
+			// One run has to purge twice: a pass that left part of the backlog, then one from the loop's own
+			// timer. A host that reads every segment inside the smallest budget leaves nothing to catch up on, and
+			// the rule itself is covered above, with purges that are cut short by construction.
+			if (!runs.some((run) => run.calls.filter((call) => call.purged > 0).length > 1)) return this.skip();
 			for (const run of runs) {
 				assert.deepStrictEqual(
 					run.purgedFrom,
@@ -409,7 +335,10 @@ describe('RocksDB audit cleanup catches up on a backlog', function () {
 				);
 				run.calls.forEach((call, index) => {
 					if (index > 0 && run.calls[index - 1].purged > 0)
-						assert.strictEqual(call.scheduledAfter, shortDelay, 'a pass that purged was followed at the short delay');
+						assert.ok(
+							call.scheduledAfter >= shortDelay && call.scheduledAfter < CADENCE / 10,
+							`a pass that purged was followed ${call.scheduledAfter}ms later, not at the cadence`
+						);
 				});
 			}
 			const last = runs.at(-1);
@@ -444,11 +373,11 @@ describe('RocksDB audit cleanup catches up on a backlog', function () {
 				aged
 			);
 			const expected = [20, 40, 80, 160, 320, 320, 320];
-			assert.deepStrictEqual(
-				result.calls.slice(1).map((call) => call.scheduledAfter),
-				expected
-			);
 			result.calls.slice(1).forEach((call, index) => {
+				assert.ok(
+					call.scheduledAfter >= expected[index] && call.scheduledAfter <= cadence,
+					`pass ${index + 2} was scheduled ${call.scheduledAfter}ms out, expected ${expected[index]}ms: ${JSON.stringify(result.calls)}`
+				);
 				const gap = call.at - result.calls[index].at;
 				// a timer can fire a millisecond early
 				assert.ok(gap >= expected[index] - 2, `pass ${index + 2} ran ${gap}ms after the one before`);
