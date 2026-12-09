@@ -392,8 +392,8 @@ function leafToCondition(expr: ExprNode, attributes: IndexedAttribute[] | undefi
 				// divergence when the NOT IN is ANDed with another indexed conjunct).
 				conditions.push({ attribute, comparator: 'ne', value: null });
 			}
-			// Table.search refuses an `or` of one condition
-			if (conditions.length === 1) return conditions[0];
+			// Table.search refuses an `or` of one condition; `IN (NULL)` matches no row, which the residual answers
+			if (conditions.length === 1) return variants[0] == null ? undefined : conditions[0];
 			return { conditions, operator: expr.negated ? 'and' : 'or' };
 		}
 		case 'between': {

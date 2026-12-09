@@ -133,6 +133,23 @@ describe('sqlEngine value comparison and keys', () => {
 			[10n ** 300n, 'Infinity', -1],
 			[-(10n ** 300n), '-Infinity', 1],
 			[10n ** 300n, '1e999999999', -1],
+			[10n ** 401n, '1e401', 0],
+			[10n ** 401n + 1n, '1e401', 1],
+			[10n ** 401n - 1n, '1e401', -1],
+			[10n ** 500n, '1e401', 1],
+			[12n * 10n ** 450n, '1.2e451', 0],
+			[12n * 10n ** 450n, '0.0012E+454', 0],
+			[12n * 10n ** 450n + 1n, '1.2e451', 1],
+			[13n * 10n ** 450n, '1.2e451', 1],
+			[99n * 10n ** 449n, '1.2e451', -1],
+			[-(10n ** 401n), '-1e401', 0],
+			[-(10n ** 401n) - 1n, '-1e401', -1],
+			[-(10n ** 500n), '-1e401', -1],
+			[-(10n ** 400n), '-1e401', 1],
+			[10n ** 500n, '-1e401', 1],
+			[-(10n ** 500n), '1e401', -1],
+			[0n, '-1e401', 1],
+			[10n ** 600n, '1e999999999', -1],
 			[5n, '1.5', 1],
 			[5n, 'x', -1],
 			[5n, '', -1],
@@ -188,6 +205,17 @@ describe('sqlEngine value comparison and keys', () => {
 			assert.strictEqual(compareBigintToText(4n, '4.5', 4.5), -1);
 			assert.strictEqual(compareBigintToText(9007199254740991n, '9007199254740991', 9007199254740991), 0);
 			assert.ok(Number.isNaN(compareBigintToText(4n, 'x', NaN)));
+		});
+
+		it('reads more distinct strings than it remembers', () => {
+			for (let pass = 0; pass < 3; pass++) {
+				for (let i = 0n; i < 40n; i++) {
+					const value = TWO_53 + 1n + 2n * i;
+					assert.strictEqual(compareValues(value, String(value)), 0);
+					assert.strictEqual(compareValues(value, `${value + 1n}.0`), -1);
+					assert.strictEqual(compareValues(value, `${value - 1n}`), 1);
+				}
+			}
 		});
 
 		it('reads each string it is given, whichever it read last', () => {
@@ -348,6 +376,9 @@ describe('sqlEngine value comparison and keys', () => {
 			[new Number(NaN)],
 			/pattern/g,
 			new Error('message'),
+			{ id: 1, when: new Date(5), name: 'flat' },
+			[new Date(5), new Date(NaN), 1],
+			{ when: Object.assign(new Date(5), { toJSON: () => 'renamed' }) },
 			{ toJSON: 5, kept: 1 },
 			[{ toJSON: null }],
 			Object.assign(new String('boxed'), { toString: () => 'renamed' }),
@@ -401,6 +432,14 @@ describe('sqlEngine value comparison and keys', () => {
 			[
 				{ flat: [1, 2], big: 1n, when: new Date(5) },
 				{ flat: [1, 2], big: 1, when: new Date(5) },
+			],
+			[
+				{ id: 1n, when: new Date(5), gone: new Date(NaN) },
+				{ id: 1, when: new Date(5), gone: new Date(NaN) },
+			],
+			[
+				[new Date(5), 2n, 'x'],
+				[new Date(5), 2, 'x'],
 			],
 			[
 				[[1, 'a'], [2n]],

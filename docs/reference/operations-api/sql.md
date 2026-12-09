@@ -145,7 +145,7 @@ A numeric literal is read as a double, so an unquoted integer beyond 2^53 is rou
 
 A condition an index answers on a `BigInt` column takes integer bounds only: a bound with a fraction or an exponent (`balance < 9.5`, `balance = '1e2'`) is rejected with a 400 error there, and a blank string is read as `0`. Without an index, the same conditions compare by value, and a blank string is not a number.
 
-A join matches a `BigInt` with a number of the same value when the joined column has no index (`100n` joins `100`). When the joined column is an indexed `Int`, `Long` or `Float`, a `BigInt` join key is rejected with a 400 error.
+A join matches a `BigInt` with a number of the same value when the joined column has no index (`100n` joins `100`). When the joined column is an indexed `Int`, `Long` or `Float`, a `BigInt` join key is rejected with a 400 error, as is a number with a fraction joined to an indexed `BigInt` column.
 
 Arithmetic on a `BigInt` is `NaN`, except the `SET col = col + N` increment described under [UPDATE](#update), and `SUM`, `AVG` and the other numeric aggregates read a `BigInt` as a double.
 
@@ -373,12 +373,12 @@ These differences apply whenever the new engine serves the query — not on fall
 
 ### Logical
 
-| Function                         | Description                                             |
-| -------------------------------- | ------------------------------------------------------- |
-| `IF(cond, true_val, false_val)`  | Returns one of two values based on a condition.         |
-| `IIF(cond, true_val, false_val)` | Alias for IF.                                           |
-| `IFNULL(expr, alt)`              | Returns alt if expr is null.                            |
-| `NULLIF(expr1, expr2)`           | Returns null if expr1 = expr2, otherwise returns expr1. |
+| Function                         | Description                                                                                                                                                                  |
+| -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `IF(cond, true_val, false_val)`  | Returns one of two values based on a condition.                                                                                                                              |
+| `IIF(cond, true_val, false_val)` | Alias for IF.                                                                                                                                                                |
+| `IFNULL(expr, alt)`              | Returns alt if expr is null.                                                                                                                                                 |
+| `NULLIF(expr1, expr2)`           | Returns null if expr1 and expr2 are the same value, otherwise returns expr1. A `BigInt` and a number of the same value are the same value; a string is not read as a number. |
 
 ---
 
