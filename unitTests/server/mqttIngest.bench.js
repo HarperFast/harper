@@ -54,6 +54,10 @@ describe('MQTT ingest of packets split across reads (bench)', function () {
 			const socket = { handlers: {}, _socket: rawSocket, close() {}, terminate() {}, destroy() {} };
 			socket.send = () => responses++;
 			socket.on = (event, handler) => (socket.handlers[event] = handler);
+			socket.removeListener = (event, handler) => {
+				// `delete` would put `handlers` in dictionary mode, and the timed loop looks the handler up on every read
+				if (socket.handlers[event] === handler) socket.handlers[event] = undefined;
+			};
 			listener(socket, request, Promise.resolve({ status: 200 }), () => {});
 			connections.push(socket);
 		}
