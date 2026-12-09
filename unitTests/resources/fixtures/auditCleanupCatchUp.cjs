@@ -32,7 +32,6 @@ async function run({ dir, log, retention, shortDelay, passes, agedSegments, give
 	try {
 		// nothing below schedules a pass: the open arms the loop
 		auditStore = openAuditStore(rootStore);
-		// younger than the cutoff, so it must outlive the backlog
 		await rootStore.transaction(async (transaction) => {
 			const value = Buffer.alloc(256, 1);
 			rootStore.useLog(log).addEntry(value, transaction.id);
