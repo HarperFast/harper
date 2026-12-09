@@ -242,12 +242,12 @@ const ndjsonHandler = {
 				data,
 				(msg: any) => JSONStringify(msg) + '\n',
 				(error) => {
-					// thrown by a resource that forwards a subscription
 					if (!countsOverflow && error instanceof SubscriptionOverflowError) recordSubscriptionOverflow('ndjson');
 					return JSONStringify({ $harperStreamError: streamErrorRecord(error) }) + '\n';
 				},
 				request?.method === 'GET',
-				data instanceof IterableEventQueue ? isSubscriptionOverflow : undefined
+				// also a resource's generator that forwards a subscription with `yield*`
+				isSubscriptionOverflow
 			);
 		}
 		return JSONStringify(data) + '\n';
@@ -322,6 +322,7 @@ const eventStreamHandler = {
 			cursor
 				? (value) => value instanceof Error || (value !== undefined && Object.is(value, iterable.closedWith))
 <<<<<<< HEAD
+<<<<<<< HEAD
 				: (value) => value instanceof SubscriptionOverflowError
 >>>>>>> a42158549 (Cap the events a table subscription queues for a slow subscriber, and disconnect it past the cap)
 =======
@@ -329,6 +330,9 @@ const eventStreamHandler = {
 					? isSubscriptionOverflow
 					: undefined
 >>>>>>> c4874821f (Fail a JSON, CBOR or MessagePack subscription response on overflow, and send nothing after an MQTT DISCONNECT)
+=======
+				: isSubscriptionOverflow
+>>>>>>> a3446c252 (End an SSE or NDJSON stream with its error frame when a resource forwards an overflowed subscription with yield*)
 		);
 	},
 	serialize: function (message) {
