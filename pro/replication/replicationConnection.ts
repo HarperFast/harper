@@ -6476,11 +6476,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		: undefined;
 	if (tableSubscriptionToReplicator?.then)
 		(tableSubscriptionToReplicator as Promise<any>)
-			.then(function adopt(sub) {
+			.then((sub) => {
 				if (!sub || wsClosed || connectionSuperseded()) return;
-				tableSubscriptionToReplicator = subscriptionForConnection(sub, databaseName, dbSubscriptions);
-				if (tableSubscriptionToReplicator.then)
-					return (tableSubscriptionToReplicator as Promise<DatabaseSubscription | undefined>).then(adopt);
+				tableSubscriptionToReplicator = sub;
+				if (closeIfQueueRetired(true)) return;
 				if (tableSubscriptionToReplicator.auditStore) auditStore = tableSubscriptionToReplicator.auditStore;
 				bindReceivingNodeIds();
 			})
@@ -10131,7 +10130,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							acknowledgeConfirmationMarker(marker);
 							return result;
 						};
-						tableSubscriptionToReplicator.send(event);
+						if (tableSubscriptionToReplicator.send(event) === false && closeIfQueueRetired(true)) return;
 						break;
 					}
 					case SEQUENCE_ID_UPDATE:
@@ -10145,12 +10144,16 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						// Clamp: a sequence-id update carries no commit/blob-durability gate, so while any blob is not
 						// yet durable it must not push the resume cursor past the last fully-durable point (same as the
 						// inline REMOTE_SEQUENCE_UPDATE branch below). seqUpdateEndTxn also gates copy-apply durability.
-						tableSubscriptionToReplicator.send(
-							seqUpdateEndTxn(
-								cursorBlockedByBlob() ? lastDurableSequenceId : lastSequenceIdReceived,
-								receivedOriginFloors(message[2])
-							)
-						);
+						if (
+							tableSubscriptionToReplicator.send(
+								seqUpdateEndTxn(
+									cursorBlockedByBlob() ? lastDurableSequenceId : lastSequenceIdReceived,
+									receivedOriginFloors(message[2])
+								)
+							) === false &&
+							closeIfQueueRetired(true)
+						)
+							return;
 						getSharedStatus();
 						replicationSharedStatus[RECEIVED_VERSION_POSITION] = Math.max(
 							// ensure monotonicity
