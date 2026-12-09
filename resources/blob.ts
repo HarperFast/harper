@@ -3416,7 +3416,8 @@ export function decodeFromDatabase<T>(callback: () => T, rootStore: RootDatabase
 }
 
 interface CapturedBlob {
-	blob: Blob;
+	// every instance in the captured object that carries the file, so each is tombstoned when it goes
+	blobs: Blob[];
 	fileId: string;
 	store: object;
 	watch: BlobWatch | undefined;
@@ -3439,15 +3440,29 @@ function endCapture(candidate: CapturedBlob): void {
  */
 export function captureBlobReclamation(object: any): (retainedFileIds?: Set<string>) => void {
 	const candidates: CapturedBlob[] = [];
+	// One candidate per file: a second one would take its baseline after a mark the first still has to see.
+	const captured = new Map<BlobWatch, CapturedBlob>();
 	try {
 		findBlobsInObject(object, (blob) => {
 			const info = storageInfoForBlob.get(blob);
 			if (!info?.fileId || !info.store) return;
 			const watch = watchBlobFile(info);
 			if (!watch) return;
-			// One candidate per file: a second one would take its baseline after a mark the first still has to see.
-			if (candidates.some((candidate) => candidate.watch === watch)) return unwatchBlobFile(watch);
-			candidates.push({ blob, fileId: info.fileId, store: info.store, watch, references: newUserBaseline(watch) });
+			const candidate = captured.get(watch);
+			if (candidate) {
+				candidate.blobs.push(blob);
+				unwatchBlobFile(watch);
+				return;
+			}
+			const first = {
+				blobs: [blob],
+				fileId: info.fileId,
+				store: info.store,
+				watch,
+				references: newUserBaseline(watch),
+			};
+			captured.set(watch, first);
+			candidates.push(first);
 		});
 	} catch (error) {
 		for (const candidate of candidates) endCapture(candidate);
@@ -3456,16 +3471,13 @@ export function captureBlobReclamation(object: any): (retainedFileIds?: Set<stri
 	const release = (retainedFileIds?: Set<string>) => {
 		try {
 			for (const candidate of candidates) {
-				const { blob, fileId, store, watch, references } = candidate;
+				const { blobs, fileId, store, watch, references } = candidate;
 				if (!watch) continue;
-				const info = storageInfoForBlob.get(blob);
-				if (
-					info?.fileId === fileId &&
-					info.store === store &&
-					!retainedFileIds?.has(fileId) &&
-					blobReferencesSeen(watch) === references
-				) {
-					queueBlobReclamation(blob, undefined, references);
+				if (!retainedFileIds?.has(fileId) && blobReferencesSeen(watch) === references) {
+					for (const blob of blobs) {
+						const info = storageInfoForBlob.get(blob);
+						if (info?.fileId === fileId && info.store === store) queueBlobReclamation(blob, undefined, references);
+					}
 				}
 				endCapture(candidate);
 			}
