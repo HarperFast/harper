@@ -22,6 +22,15 @@ const RECLAMATION_SETTLE_MS = 200;
 describe('evict() leaves a renewed record and its blobs intact', function () {
 	this.timeout(10000);
 	let UnauditedBlobs;
+	const watches = [];
+	const watchBlob = (blob) => {
+		const watch = getBlobHoldStateForTesting(UnauditedBlobs.primaryStore.rootStore, getFileId(blob)).watch();
+		watches.push(watch);
+		return watch;
+	};
+	afterEach(() => {
+		for (const watch of watches.splice(0)) watch.release();
+	});
 
 	before(function () {
 		setupTestDBPath();
@@ -75,10 +84,7 @@ describe('evict() leaves a renewed record and its blobs intact', function () {
 		const { Transaction } = require('@harperfast/rocksdb-js');
 		const originalCommit = Transaction.prototype.commit;
 		const { entry, filePath } = await putWithBlob('contended', 'resident');
-		const watch = getBlobHoldStateForTesting(
-			UnauditedBlobs.primaryStore.rootStore,
-			getFileId(entry.value.blob)
-		).watch();
+		const watch = watchBlob(entry.value.blob);
 		// A competing write keeps the same blob. It has encoded (re-referencing the file) and is committing
 		// when the eviction reads and stages; the eviction's commit then lands after it and conflicts.
 		let eviction;
@@ -112,7 +118,6 @@ describe('evict() leaves a renewed record and its blobs intact', function () {
 		await delay(RECLAMATION_SETTLE_MS);
 
 		assert.equal(watch.referenced(), true, 'competing write records its reference');
-		watch.release();
 		await assert.rejects(
 			evictionCommit,
 			{ code: 'ERR_BUSY' },
@@ -130,10 +135,7 @@ describe('evict() leaves a renewed record and its blobs intact', function () {
 		const { Transaction } = require('@harperfast/rocksdb-js');
 		const originalCommit = Transaction.prototype.commit;
 		const { entry, filePath } = await putWithBlob('refilled', 'resident');
-		const watch = getBlobHoldStateForTesting(
-			UnauditedBlobs.primaryStore.rootStore,
-			getFileId(entry.value.blob)
-		).watch();
+		const watch = watchBlob(entry.value.blob);
 		Transaction.prototype.commit = function (...args) {
 			Transaction.prototype.commit = originalCommit;
 			// lands between the eviction's commit and its blob cleanup
@@ -156,7 +158,6 @@ describe('evict() leaves a renewed record and its blobs intact', function () {
 
 		assert.equal(UnauditedBlobs.primaryStore.getEntry('refilled')?.value.tag, 'refilled');
 		assert.equal(watch.referenced(), true, 'refill records its reference');
-		watch.release();
 		assert.ok(existsSync(filePath));
 	});
 
@@ -445,6 +446,11 @@ describe('eviction keeps a record a same-version write changed after the evictio
 		assert.equal(merged.expiresAt, read.expiresAt, 'precondition: the expiry is unchanged');
 		const filePath = getFilePathForBlob(blob);
 		assert.ok(filePath && existsSync(filePath), 'precondition: the blob is file-backed');
+		assert.equal(
+			getFileId(Table.primaryStore.getEntry('gained')?.value.blob),
+			getFileId(blob),
+			'precondition: the stored record references the file'
+		);
 
 		let conflicts = 0;
 		Transaction.prototype.commit = function (...args) {
