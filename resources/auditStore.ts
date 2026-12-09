@@ -229,8 +229,9 @@ let DEFAULT_AUDIT_CLEANUP_DELAY = 10000; // default delay of 10 seconds
 // the idle time a thread is owed after a RocksDB retention pass, as a multiple of the pass's blocking
 const CATCH_UP_IDLE_RATIO = 4;
 let threadIdleUntil = 0;
-// until when a pass that was let through to drain a backlog keeps other stores' such passes waiting
+// A pass let through to drain a backlog keeps other stores' such passes waiting until it ends, or this long.
 let catchUpHeldUntil = 0;
+let catchUpHolds = 0;
 let timestampErrored = false;
 export function openAuditStore(rootStore) {
 	let auditStore;
@@ -297,7 +298,7 @@ export function openAuditStore(rootStore) {
 	let cleanupPriority = 0;
 	// not auditCleanupDelay, which an explicit scheduleAuditCleanup(delay) overwrites
 	let stalledCleanupDelay = 0;
-	// the ordinary cadence while the loop is draining a backlog, else 0
+	// 0 unless the loop is draining a backlog
 	let catchUpCadence = 0;
 	let yieldedLastPass = false;
 	auditStore.auditCleanupDelay = DEFAULT_AUDIT_CLEANUP_DELAY;
@@ -334,10 +335,10 @@ export function openAuditStore(rootStore) {
 		clearTimeout(pendingCleanup);
 		const resolution = new Promise<void>((resolve) => {
 			pendingCleanupResolve = resolve;
-			let heldUntil = 0;
-			const releaseHold = () => {
-				if (heldUntil && catchUpHeldUntil === heldUntil) catchUpHeldUntil = 0;
-			};
+			// an explicit delay runs when asked, and no pass waits past the ordinary cadence
+			const drainsBacklog = !newCleanupDelay && catchUpCadence > 0;
+			const latestStart = performance.now() + catchUpCadence;
+			let hold = 0;
 			const runCleanupPass = async () => {
 				pendingCleanup = null;
 				pendingCleanupResolve = null; // started, so a later schedule can no longer cancel this pass
@@ -350,7 +351,6 @@ export function openAuditStore(rootStore) {
 				if (cleanupStopped || storeClosing()) {
 					// nothing to clean up and nothing to reschedule, but leaving `resolution` pending would
 					// wedge the loop permanently: it is now the resolution every later pass awaits
-					releaseHold();
 					resolve();
 					return;
 				}
@@ -371,6 +371,11 @@ export function openAuditStore(rootStore) {
 								blockedMs += performance.now() - started;
 							}
 						};
+						if (drainsBacklog) {
+							// the pass awaits its WAL sync before it purges, and another store's must not start meanwhile
+							hold = ++catchUpHolds;
+							catchUpHeldUntil = performance.now() + DEFAULT_AUDIT_CLEANUP_DELAY;
+						}
 						const before = (purgeCutoff = retentionCutoff(1 + passCleanupPriority * passCleanupPriority));
 						blocking(() => raiseAuditFloor(auditStore, before, true));
 						// the floor and purge bounds reach disk before the files they account for are unlinked
@@ -378,11 +383,7 @@ export function openAuditStore(rootStore) {
 						// Another pass blocked this thread, or was let through, during the sync: the thread is owed its
 						// idle time first, and the next pass purges behind the floor this one raised. Never twice
 						// running, so two stores with slow syncs cannot keep each other from purging.
-						const afterSync = performance.now();
-						overtaken =
-							heldUntil > 0 &&
-							!yieldedLastPass &&
-							(threadIdleUntil > afterSync || (catchUpHeldUntil !== heldUntil && catchUpHeldUntil > afterSync));
+						overtaken = hold > 0 && !yieldedLastPass && (threadIdleUntil > performance.now() || hold !== catchUpHolds);
 						yieldedLastPass = overtaken;
 						if (!overtaken && !cleanupStopped && !storeClosing())
 							purged = blocking(() => auditStore.rootStore.purgeLogs({ before }));
@@ -481,7 +482,7 @@ export function openAuditStore(rootStore) {
 									catchUpDelay = DEFAULT_AUDIT_CLEANUP_DELAY;
 								}
 							}
-							releaseHold();
+							if (hold === catchUpHolds) catchUpHeldUntil = 0;
 							const passEnded = performance.now();
 							blockedMs += passEnded - bookkeepingStarted;
 							threadIdleUntil = Math.max(threadIdleUntil, passEnded + blockedMs * CATCH_UP_IDLE_RATIO);
@@ -534,9 +535,6 @@ export function openAuditStore(rootStore) {
 				}
 				// we can run this pretty frequently since there is very little overhead to these queries
 			};
-			// an explicit delay runs when asked, and no pass waits past the ordinary cadence
-			const drainsBacklog = !newCleanupDelay && catchUpCadence > 0;
-			const latestStart = performance.now() + catchUpCadence;
 			const startCleanupPass = () => {
 				if (drainsBacklog && !cleanupStopped && !storeClosing()) {
 					const wait = Math.min(Math.max(threadIdleUntil, catchUpHeldUntil), latestStart) - performance.now();
@@ -544,14 +542,11 @@ export function openAuditStore(rootStore) {
 						pendingCleanup = setTimeout(startCleanupPass, wait).unref();
 						return;
 					}
-					// the pass awaits its WAL sync before it purges, and another store's must not start meanwhile
-					heldUntil = catchUpHeldUntil = performance.now() + DEFAULT_AUDIT_CLEANUP_DELAY;
 				}
 				// nothing owns the timer callback's promise, so anything the pass lets escape — including a
 				// throw from the logging inside its own containment — would land as an unhandled rejection
 				runCleanupPass().catch((error) => {
 					warnContained('Error during audit log cleanup', error);
-					releaseHold();
 					resolve();
 				});
 			};

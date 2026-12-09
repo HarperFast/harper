@@ -296,13 +296,16 @@ describe('RocksDB audit cleanup catches up on a backlog', function () {
 			const { slow, quick } = await slowAndQuickStores(shortDelay);
 			slow.rootStore.syncWal = async () => {};
 			const release = await holdSecondSync(quick);
-			const quickBefore = passesOf('quick').length;
-			const slowBefore = passesOf('slow').length;
-			// For a quarter of the time a pass that was let through holds the thread: a slow pass let through in
-			// that time would block the thread until just before the held pass purges.
-			await delay(shortDelay / 4);
-			release();
-			await waitFor(() => passesOf('quick').length > quickBefore && passesOf('slow').length > slowBefore, {
+			try {
+				const slowBefore = passesOf('slow').length;
+				// Long enough for the slow store's next timer to come due, and shorter than the held pass keeps
+				// other stores waiting.
+				await delay((shortDelay * 3) / 4);
+				assert.strictEqual(passesOf('slow').length, slowBefore, 'another store purged during the held pass');
+			} finally {
+				release();
+			}
+			await waitFor(() => passesOf('quick').length > 1 && passesOf('slow').length > 1, {
 				timeout: 30_000,
 				message: () => `passes ran as ${passes.map((pass) => pass.name)}`,
 			});
@@ -310,14 +313,17 @@ describe('RocksDB audit cleanup catches up on a backlog', function () {
 		});
 
 		it('purges nothing in a pass whose WAL sync another pass overtook', async function () {
-			// the idle time the slow pass leaves owed ends before the held pass's own hold would
+			// the idle time the slow pass leaves owed ends before the held pass would let other stores in
 			const { slow, quick } = await slowAndQuickStores(400);
 			slow.rootStore.syncWal = async () => {};
 			const release = await holdSecondSync(quick);
 			const quickBefore = passesOf('quick').length;
-			// an explicit pass waits for nothing, and blocks the thread for longer than the held pass reserved
-			await slow.pass();
-			release();
+			try {
+				// an explicit pass waits for nothing
+				await slow.pass();
+			} finally {
+				release();
+			}
 			await waitFor(() => passesOf('quick').length > quickBefore, {
 				timeout: 30_000,
 				message: () => `passes ran as ${passes.map((pass) => pass.name)}`,
