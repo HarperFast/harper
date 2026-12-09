@@ -8,7 +8,11 @@ const {
 	setAuditRetention,
 	auditRetention: configuredAuditRetention,
 } = require('#src/resources/auditStore');
-const { removeStorageReclamation } = require('#src/server/storageReclamation');
+const {
+	removeStorageReclamation,
+	runReclamationHandlers,
+	setAvailableSpaceRatioGetter,
+} = require('#src/server/storageReclamation');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { RocksDatabase } = require('../rocksdbBindings.mts').rocksdbBindings();
 const { setTimeout: delay } = require('node:timers/promises');
@@ -127,6 +131,20 @@ describe('RocksDB audit cleanup catches up on a backlog', function () {
 		assert.strictEqual(await pass(), SHORT_DELAY, 'progress ends the backoff');
 		outcome = 'throw';
 		assert.deepStrictEqual([await pass(), await pass()], [10_000, 20_000], 'a failed pass counts as an empty one');
+	});
+
+	it('keeps its backoff through a pass the disk-pressure handler schedules', async function () {
+		const { pass, store, scratch } = await agedStore({ behind: 2 }, () => []);
+		assert.deepStrictEqual([await pass(), await pass()], [10_000, 20_000]);
+		// Only this store reports pressure. Priority 0.4 / 0.2 = 2 divides the retention window by five, which
+		// leaves the segments behind and the cadence at 72s.
+		setAvailableSpaceRatioGetter(async (path) => (path === scratch ? 0.2 : 0.8));
+		try {
+			await runReclamationHandlers();
+			assert.strictEqual(store.auditCleanupDelay, 40_000);
+		} finally {
+			setAvailableSpaceRatioGetter();
+		}
 	});
 
 	it('recognizes progress from the paths a real purge returns', async function () {

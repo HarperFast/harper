@@ -430,8 +430,6 @@ export function openAuditStore(rootStore) {
 									MAX_CLEANUP_DELAY
 								)
 							);
-							// What a pass reads here only schedules (audit-retention.md): the next pass takes a fresh cutoff
-							// and raises the floor before it purges.
 							auditStore.auditCleanupDelay = cadence;
 							if (purgeCutoff !== undefined && !cleanupStopped && !storeClosing()) {
 								const { behind, complete } = logsLeftBehind(auditStore.rootStore, purgeCutoff);
