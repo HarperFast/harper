@@ -529,7 +529,7 @@ function isReadAsWritten(value: unknown, type: string | undefined): boolean {
 	const untyped = type === undefined || type === 'Any';
 	switch (typeof value) {
 		case 'number':
-			return untyped || type === 'Int' || type === 'Long' || type === 'Float' || type === 'BigInt';
+			return untyped || type === 'Int' || type === 'Long' || type === 'Float' || type === 'BigInt' || type === 'ID';
 		case 'string':
 			if (untyped) return autoCast(value) === value;
 			return type === 'String' || type === 'BigInt' || (type === 'ID' && value !== '');
