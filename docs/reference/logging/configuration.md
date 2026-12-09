@@ -126,7 +126,7 @@ logging:
 
 On RocksDB, Harper removes expired entries a whole log file at a time, in a cleanup pass that runs about every tenth of the retention period. After a restart, one pass can remove only part of a log that has grown well past its retention.
 
-<VersionBadge type="changed" version="v5.4.4" /> Harper then runs another pass about 10 seconds later (longer after a pass that itself took seconds), and keeps doing so while passes remove files, until no expired file is left. Before v5.4.4 the rest waited for the next regular pass, so such a log could take days to shrink.
+<VersionBadge type="changed" version="v5.4.4" /> Harper then runs another pass about 10 seconds later (longer after a pass that itself took seconds), and keeps doing so while passes remove files, until no expired file is left. When a pass can remove nothing, it waits twice as long before each further attempt, up to the regular interval. Before v5.4.4 the rest waited for the next regular pass, so such a log could take days to shrink.
 
 ## Log Rotation
 
