@@ -132,10 +132,16 @@ describe('blob reclamation across worker threads', function () {
 		// resolved before the supersession, the way a request on this thread would hold it
 		const held = await Blobs.get(id);
 		const filePath = getFilePathForBlob(held.blob);
-
-		await worker.call('put', { key: id });
+		// held, so the worker cannot reclaim the file before this thread's write has landed
+		const { table: holds, slot } = getBlobHoldStateForTesting(store, getFileId(held.blob));
+		Atomics.add(holds, slot, 1);
 		const copyId = newId();
-		await Blobs.put({ id: copyId, blob: held.blob });
+		try {
+			await worker.call('put', { key: id });
+			await Blobs.put({ id: copyId, blob: held.blob });
+		} finally {
+			Atomics.sub(holds, slot, 1);
+		}
 
 		await worker.call('drain', { key: newId() });
 		assert.ok(existsSync(filePath), 'a file a committed record references again is kept');
