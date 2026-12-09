@@ -286,18 +286,18 @@ read is skipped, so it does not hide another log's backlog; when no readable log
 skipped, the ordinary cadence holds, unless the pass itself purged, and the backoff is left as it was.
 
 A pass blocks its thread while it raises the floor and purges (the scan budget is per log), and the
-maintenance owner also serves requests. So every pass sets `catchUpNotBefore`, a per-thread horizon
+maintenance owner also serves requests. So every pass sets `threadIdleUntil`, a per-thread time
 `CATCH_UP_IDLE_RATIO` times its blocking past its end, and a pass the loop armed to drain a backlog
 checks it when its timer fires (`startCleanupPass`), waiting out the rest. Checking only when the pass
-is armed would miss a pass another store ran in between. A pass let through also moves the horizon
-`DEFAULT_AUDIT_CLEANUP_DELAY` ahead: it awaits its WAL sync before it purges, and without that a second
-store let through during the sync would purge straight after it. So a thread starts at most one
-catch-up pass per `DEFAULT_AUDIT_CLEANUP_DELAY`, across its stores. A pass that finds the horizon moved
-again after its sync (the sync outlasted that hold, or another pass blocked the thread meanwhile) purges
-nothing and re-arms at the short delay: its floor is already raised, and the next pass purges behind it. The wait ends at the ordinary
-cadence at the latest, so no pass runs later than it did before, and the order among stores waiting on
-one horizon is not fixed. An explicit `scheduleAuditCleanup(delay)` and a store's first pass after open
-do not wait.
+is armed would miss a pass another store ran in between. A pass awaits its WAL sync before it purges,
+so one let through also holds other stores' catch-up passes back (`catchUpHeldUntil`) until it ends, or
+for `DEFAULT_AUDIT_CLEANUP_DELAY` if its sync takes longer: without that a second store let through
+during the sync would purge straight after it. After the sync the pass looks again: if another pass
+blocked the thread meanwhile, or was let through because the hold ran out, it purges nothing and re-arms
+at the short delay. Its floor is already raised, and the next pass purges behind it; a store never
+yields twice running, so two stores with slow syncs cannot keep each other from purging. The wait at
+the timer ends at the ordinary cadence at the latest, and the order among stores waiting on one horizon
+is not fixed. An explicit `scheduleAuditCleanup(delay)` and a store's first pass after open do not wait.
 The boot purge (`purgeAgedLogs`) hands nothing over: `openAuditStore` arms the first pass at
 `DEFAULT_AUDIT_CLEANUP_DELAY`, and that pass finds what the boot purge left.
 
