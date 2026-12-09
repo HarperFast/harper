@@ -321,7 +321,7 @@ for (const loadAsInstance of [true, false]) {
 				['patch', 'delete-writer-a', { score: add(7), label: 'last', updated: timestamp + 3 }],
 			];
 			for (const order of permutations([0, 1, 2, 3])) {
-				it(`converges on the record and its created time: arrival ${order.join(',')}`, async () => {
+				it(`rebuilds one record, created by the first patch to follow the delete: arrival ${order.join(',')}`, async () => {
 					const id = `replicated-${order.join('-')}`;
 					const timestamp = (nextTimestamp += 1000);
 					const writes = events(id, timestamp);
@@ -331,7 +331,6 @@ for (const loadAsInstance of [true, false]) {
 					}
 					const { created, ...record } = await Replicated.get(id);
 					assert.deepStrictEqual(record, { id, score: 12, label: 'last', updated: timestamp + 3 });
-					// the older patch arrives once the delete and the newer patch have left a record the newer one created
 					const createdByNewer = order.indexOf(2) > order.indexOf(1) && order.indexOf(2) > order.indexOf(3);
 					assert.strictEqual(created, timestamp + (createdByNewer ? 3 : 2));
 					assert.deepStrictEqual(await idsWhere(Replicated, 'label', 'orig'), []);
