@@ -3335,6 +3335,40 @@ describe('MQTT durable collection topics on retained delivery', function () {
 		}
 	});
 
+	it('counts toward the queue limit only the records a mid-level + topic matches', async () => {
+		const previousLimit = env.get(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS);
+		env.setProperty(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS, 1000);
+		try {
+			const { T, name } = topicTable();
+			const topic = `${name}/site/+/alarm`;
+			const { session, closed } = await connect(`overflow-pattern-${name}`);
+			let unstall;
+			const stalled = new Promise((resolve) => (unstall = resolve));
+			let taken = 0;
+			session.setListener((_topic, _message, messageId) => {
+				taken++;
+				session.acknowledge(messageId);
+				return stalled;
+			});
+			await session.addSubscription({ topic, qos: 1, rh: 2 }, true);
+			const { subscription } = session.topics.get(topic);
+			await T.put('site/a/alarm', { value: 'first' });
+			await waitFor(() => taken === 1);
+			await transaction({}, async (context) => {
+				for (let i = 0; i < 1050; i++) await T.put(`site/d${i}/temperature`, { value: i }, context);
+			});
+			await T.put('site/b/alarm', { value: 'second' });
+			await waitFor(() => subscription.queue?.length === 1, {
+				message: () => `${subscription.queue?.length} queued behind the stalled delivery`,
+			});
+			assert.strictEqual(closed.length, 0, 'writes the pattern skips closed the session');
+			unstall();
+			session.disconnect(true);
+		} finally {
+			env.setProperty(CONFIG_PARAMS.SUBSCRIPTIONS_MAXQUEUEDEVENTS, previousLimit);
+		}
+	});
+
 	for (const [scenario, lateBeforeSubscribing] of [
 		['queued behind a delivery', false],
 		['that took its key before the topic was subscribed, while the position is unbound', true],

@@ -147,6 +147,7 @@ describe('A subscriber that falls past subscriptions.maxQueuedEvents', function 
 				close: (code, reason) => closes.push({ code, reason }),
 				send: (message) => sent.push(message),
 				on: () => {},
+				removeListener: () => {},
 			};
 			const headers = {};
 			const request = {
@@ -199,6 +200,7 @@ describe('A subscriber that falls past subscriptions.maxQueuedEvents', function 
 				close: (code, reason) => closes.push({ code, reason }),
 				send: () => {},
 				on: () => {},
+				removeListener: () => {},
 			};
 			const headers = {};
 			await forwardingListener(
