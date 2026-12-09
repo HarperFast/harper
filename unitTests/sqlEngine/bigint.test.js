@@ -40,6 +40,7 @@ const UNREAD = [
 	['< 0.5', [41]],
 	['IN (0.5, 1)', [42]],
 	["BETWEEN '0.5' AND 1.5", [42]],
+	["NOT BETWEEN '0.5' AND 1.5", [41]],
 	["= '1e0'", [42]],
 ];
 
@@ -259,6 +260,7 @@ describe('BigInt values on the v2 SQL engine', function () {
 					'bigIndexed IN (NULL)',
 					'bigIndexed = true',
 					"bigIndexed IN (5, '  ')",
+					"bigIndexed NOT BETWEEN '9.5' AND '20.5'",
 				]) {
 					for (const statement of [
 						`SELECT id FROM test.SqlBigintAccount WHERE ${predicate}`,
