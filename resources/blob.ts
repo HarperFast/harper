@@ -1442,7 +1442,8 @@ function watchedFileNumber(fileId: string): number | undefined {
 }
 
 function watchBucket(id: number, segment: number): number {
-	const hash = Math.imul((id / 0x100000000) ^ id, 0x9e3779b1) >>> 0;
+	// a multiplier of its own per segment, so files that share a full bucket spill to unrelated ones
+	const hash = Math.imul((id / 0x100000000) ^ id, 0x9e3779b1 + segment * 0x3c6ef372) >>> 0;
 	return (hash >>> (32 - WATCH_SEGMENT_BUCKET_BITS - segment)) * WATCH_BUCKET_CELLS;
 }
 
@@ -1468,6 +1469,11 @@ function watchBlobFile(fileInfo: BlobFileInfo | undefined): BlobWatch | undefine
 			return existing;
 		}
 		const armed = BigInt(id) + 1n;
+		// before anything is published, so a failure here leaves no cell behind
+		if (!withdrawsWatchesOnExit) {
+			process.on('exit', withdrawWatchesOnExit);
+			withdrawsWatchesOnExit = true;
+		}
 		Atomics.add(state.table, state.slot + WATCHES, 1);
 		counted = true;
 		for (let segment = 0; segment < MAX_WATCH_SEGMENTS; segment++) {
@@ -1497,10 +1503,6 @@ function watchBlobFile(fileInfo: BlobFileInfo | undefined): BlobWatch | undefine
 				};
 				registry.watches.set(fileId, watch);
 				registriesWatching.add(registry);
-				if (!withdrawsWatchesOnExit) {
-					withdrawsWatchesOnExit = true;
-					process.on('exit', withdrawWatchesOnExit);
-				}
 				return watch;
 			}
 			Atomics.sub(registry.counts, 1 + segment, 1);
