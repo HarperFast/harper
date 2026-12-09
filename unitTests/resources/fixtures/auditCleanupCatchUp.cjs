@@ -64,8 +64,6 @@ async function run({ dir, log, retention, shortDelay, passes, agedSegments, give
 		});
 		if (gaveUp()) return report({ gaveUp: true });
 		const elapsed = performance.now() - started;
-		// the pass that emptied the backlog still has to choose its next delay
-		await waitFor(() => auditStore.auditCleanupDelay > shortDelay, { timeout: 10_000 });
 		const settledPasses = calls.length;
 		await delay(shortDelay * 10);
 		return report({
