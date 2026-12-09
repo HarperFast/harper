@@ -1472,8 +1472,13 @@ function watchBlobFile(fileInfo: BlobFileInfo | undefined): BlobWatch | undefine
 		const armed = BigInt(id) + 1n;
 		// before anything is published, so a failure here leaves no cell behind
 		if (!withdrawsWatchesOnExit) {
-			process.on('exit', withdrawWatchesOnExit);
 			withdrawsWatchesOnExit = true;
+			try {
+				process.on('exit', withdrawWatchesOnExit);
+			} catch (error) {
+				withdrawsWatchesOnExit = false;
+				throw error;
+			}
 		}
 		Atomics.add(state.table, state.slot + WATCHES, 1);
 		counted = true;
@@ -3482,9 +3487,10 @@ export function captureBlobReclamation(object: any): (retainedFileIds?: Set<stri
 			const info = storageInfoForBlob.get(blob);
 			if (!info?.fileId || !info.store) return;
 			const watch = watchBlobFile(info);
-			if (watch) {
-				candidates.push({ blob, fileId: info.fileId, store: info.store, watch, references: newUserBaseline(watch) });
-			}
+			if (!watch) return;
+			// One candidate per file: a second one would take its baseline after a mark the first still has to see.
+			if (candidates.some((candidate) => candidate.watch === watch)) return unwatchBlobFile(watch);
+			candidates.push({ blob, fileId: info.fileId, store: info.store, watch, references: newUserBaseline(watch) });
 		});
 	} catch (error) {
 		for (const candidate of candidates) endCapture(candidate);
@@ -3508,7 +3514,7 @@ export function captureBlobReclamation(object: any): (retainedFileIds?: Set<stri
 			}
 		} finally {
 			for (const candidate of candidates) endCapture(candidate);
-			abandonedCaptures.unregister(candidates);
+			if (candidates.length > 0) abandonedCaptures.unregister(candidates);
 		}
 	};
 	if (candidates.length > 0) abandonedCaptures.register(release, candidates, candidates);
