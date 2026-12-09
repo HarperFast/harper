@@ -75,7 +75,8 @@ describe('Remembered oldest entry of an origin log (out-of-order dedup guard)', 
 			worker.once('exit', () => (result ? resolve(result) : reject(new Error('The purge worker reported nothing'))));
 		});
 		assert.ok(purged.length > 0, 'premise: the purge removed segments');
-		assert.equal(removals, purged.length, 'premise: the purge itself moved the removal count');
+		// the count covers every log in the process, so another removal may land in the same window
+		assert.ok(removals >= purged.length, 'premise: the purge itself moved the removal count');
 		return purged;
 	}
 
