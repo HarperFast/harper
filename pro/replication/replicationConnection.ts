@@ -2747,7 +2747,7 @@ export function matchesCloneCopyCompletion(marker: DbisCursor | undefined, clone
  */
 export type DatabaseSubscription = {
 	then?: unknown; // present only on the unresolved placeholder
-	retired?: boolean; // a placeholder given up on by a bounded wait — never usable, always re-derive
+	retired?: boolean; // an expired placeholder or a subscription whose stores closed — never usable, always re-derive
 	auditStore?: any;
 	dbisDB?: DbisStore;
 	[key: string]: any;
@@ -3000,6 +3000,49 @@ export function activeDatabaseSubscription(subscription?: DatabaseSubscription):
 	return subscription?.retired ? undefined : subscription;
 }
 
+/**
+ * Whether a registered subscription's audit store has closed. A restore closes the database on every thread and
+ * the reload opens new stores under new table classes, so such a subscription can never be served again.
+ */
+export function databaseSubscriptionClosed(subscription?: DatabaseSubscription): boolean {
+	if (!subscription || subscription.then) return false;
+	const auditStore = subscription.auditStore;
+	// a standalone legacy LMDB audit root has no rootStore
+	const status = auditStore && (auditStore.rootStore ?? auditStore).status;
+	return status === 'closing' || status === 'closed';
+}
+
+/**
+ * Retire a registered subscription: mark it before unregistering and closing, so a consumer woken by the close
+ * already re-derives. Closing the queue ends the apply loop iterating it.
+ */
+export function retireDatabaseSubscription(
+	databaseName: string,
+	subscription: DatabaseSubscription,
+	subscriptions: Map<string, any>
+): void {
+	if (subscription.retired) return;
+	subscription.retired = true;
+	if (subscriptions.get(databaseName) === subscription) subscriptions.delete(databaseName);
+	subscription.close?.();
+}
+
+export function retireClosedDatabaseSubscriptions(subscriptions: Map<string, any>): void {
+	for (const [databaseName, subscription] of subscriptions) {
+		if (databaseSubscriptionClosed(subscription)) retireDatabaseSubscription(databaseName, subscription, subscriptions);
+	}
+}
+
+/** The registered subscription for a database, never one whose stores have closed. */
+export function registeredDatabaseSubscription(
+	databaseName: string,
+	subscriptions: Map<string, any>
+): DatabaseSubscription | undefined {
+	const subscription = subscriptions.get(databaseName);
+	if (!databaseSubscriptionClosed(subscription)) return activeDatabaseSubscription(subscription);
+	retireDatabaseSubscription(databaseName, subscription, subscriptions);
+}
+
 export function subscriptionForConnection(
 	cached: DatabaseSubscription | undefined,
 	databaseName: string,
@@ -3010,7 +3053,7 @@ export function subscriptionForConnection(
 
 export function subscriptionForDatabase(databaseName: string, subscriptions: Map<string, any>): DatabaseSubscription {
 	return (
-		activeDatabaseSubscription(subscriptions.get(databaseName)) ??
+		registeredDatabaseSubscription(databaseName, subscriptions) ??
 		createPendingDatabaseSubscription(databaseName, subscriptions)
 	);
 }
@@ -7931,7 +7974,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	}
 	/**
 	 * A closed queue takes an event without calling its onCommit or onFailure, so the event's marks stay pending and
-	 * a cursor removal it carried goes back in line. The cached subscription is not retired, so the replacement the
+	 * a cursor removal it carried goes back in line. The cached subscription may not be retired, so the replacement the
 	 * database now holds, if any, is taken explicitly, and a placeholder is adopted once it resolves: nothing marks it
 	 * retired, so the retries would otherwise keep reading the placeholder.
 	 */
@@ -14695,7 +14738,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	function setDatabase(databaseName) {
 		tableSubscriptionToReplicator =
 			activeDatabaseSubscription(tableSubscriptionToReplicator) ??
-			activeDatabaseSubscription(dbSubscriptions.get(databaseName));
+			registeredDatabaseSubscription(databaseName, dbSubscriptions);
 		if (!checkDatabaseAccess(databaseName)) {
 			throw new Error(`Access to database "${databaseName}" is not permitted`);
 		}

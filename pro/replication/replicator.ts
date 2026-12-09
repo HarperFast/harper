@@ -32,11 +32,13 @@ import {
 	NodeReplicationConnection,
 	createWebSocket,
 	replicateOverWS,
-	createPendingDatabaseSubscription,
 	databaseSubscriptions,
 	tableUpdateListeners,
 	LATENCY_POSITION,
 	deriveConnectionTruth,
+	registeredDatabaseSubscription,
+	retireClosedDatabaseSubscriptions,
+	subscriptionForDatabase,
 } from './replicationConnection.ts';
 import {
 	admitRecordLocks,
@@ -62,7 +64,8 @@ import {
 	isValidNodeRecord,
 	readNodeForAuth,
 } from './knownNodes.ts';
-import { CONFIG_PARAMS, THREAD_TYPES } from '../../utility/hdbTerms.ts';
+import { CONFIG_PARAMS, OPERATIONS_ENUM, THREAD_TYPES } from '../../utility/hdbTerms.ts';
+import { schemaHandler } from '../../server/itc/serverHandlers.ts';
 import { isWorkerPoolActive, isWorkerPoolPending } from '../../server/threads/workerPools.ts';
 import { exportIdMapping, getIdOfRemoteNode } from '../../resources/nodeIdMapping.ts';
 import * as tls from 'node:tls';
@@ -443,6 +446,7 @@ function assignReplicationSource(options) {
 	getDatabases();
 	admitRecordLocks(() => replicatedLmdbDatabases(options));
 	enabledDatabases = options.databases;
+	retireSubscriptionsOnRestore(options.databaseSubscriptions || databaseSubscriptions);
 	// we need to set up the replicator as a source for each database that is replicated
 	forEachReplicatedDatabase(options, (database, databaseName) => {
 		if (!database) {
@@ -465,6 +469,20 @@ function assignReplicationSource(options) {
 			setReplicator(databaseName, Table, options);
 			tableUpdateListeners.get(Table)?.forEach((listener) => listener(Table));
 		}
+	});
+}
+
+const restoreRetirementMaps = new WeakSet<Map<string, any>>();
+/**
+ * A restore closes its database on every thread before the reload opens new stores, without a dropDatabase event.
+ * schemaHandler runs this after that close and before acknowledging it, so the closed subscription is retired
+ * before the restore proceeds, and the reload registers a fresh one (or none, if no table there replicates).
+ */
+export function retireSubscriptionsOnRestore(subscriptions: Map<string, any>): void {
+	if (restoreRetirementMaps.has(subscriptions)) return;
+	restoreRetirementMaps.add(subscriptions);
+	schemaHandler.addListener((message) => {
+		if (message?.operation === OPERATIONS_ENUM.RESTORE_BACKUP) retireClosedDatabaseSubscriptions(subscriptions);
 	});
 }
 
@@ -494,6 +512,7 @@ export function setReplicator(dbName: string, table: any, options: any) {
 				assertDatabaseResidencyAvailable(dbName);
 				const dbSubscriptions = options.databaseSubscriptions || databaseSubscriptions;
 				let subscription = dbSubscriptions.get(dbName);
+				if (subscription && !subscription.then) subscription = registeredDatabaseSubscription(dbName, dbSubscriptions);
 				const tableById = subscription?.tableById || [];
 				tableById[table.tableId] = table;
 				const resolve = subscription?.ready;
@@ -814,12 +833,8 @@ export function subscribeToNode(request: any) {
 				request.database
 			);
 		}
-		let subscriptionToTable = databaseSubscriptions.get(request.database);
-		if (!subscriptionToTable) {
-			// Wait for it to be created
-			logger.info(`Waiting for subscription to database ${request.database}`);
-			subscriptionToTable = createPendingDatabaseSubscription(request.database);
-		}
+		const subscriptionToTable = subscriptionForDatabase(request.database, databaseSubscriptions);
+		if (subscriptionToTable.then) logger.info(`Waiting for subscription to database ${request.database}`);
 		const connectionStatus = { reused: false };
 		const connection = getSubscriptionConnection(
 			request.nodes[0].url,
