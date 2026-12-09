@@ -1,7 +1,6 @@
 const assert = require('node:assert');
 const { getBlobHoldStateForTesting } = require('#src/resources/blob');
 
-// The next file saved to `store` gets the returned id, which shares `fileId`'s slot of the hold table.
 function collideNextFile(store, fileId) {
 	const { slot } = getBlobHoldStateForTesting(store, fileId);
 	const allocator = new BigInt64Array(store.getUserSharedBuffer('blob-file-id', new ArrayBuffer(8)));
