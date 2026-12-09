@@ -3842,6 +3842,54 @@ describe('Transactions are never aborted once durably written to the transaction
 			assert.strictEqual(AuditedA.primaryStore.getEntry(recordId).value.writer, 'update-only');
 		});
 
+		it('holds a put to its presence when its transaction already published to the absent record', async function () {
+			setAbortMarkersForTests(true);
+			pendingRestores.push(() => setAbortMarkersForTests(false));
+			const recordId = id('bound-published');
+			const tracked = interposeCreate(AuditedA, recordId);
+			const context = {};
+			await assert.rejects(
+				transaction(context, async () => {
+					await AuditedA.publish(recordId, { writer: 'note' }, context);
+					await AuditedA.put(
+						recordId,
+						{ writer: 'insert-only', count: 2 },
+						{ ...context, user: insertOnly, authorize: true }
+					);
+				}),
+				(error) => error.statusCode === 409
+			);
+			assert.strictEqual(tracked.firstOutcome, RETRY_NOW_VALUE, 'premise: a real native conflict');
+			assert.strictEqual(AuditedA.primaryStore.getEntry(recordId).value.writer, 'interposer');
+		});
+
+		it('observes a rejected result cleanup when its commit is refused', async function () {
+			setAbortMarkersForTests(true);
+			pendingRestores.push(() => setAbortMarkersForTests(false));
+			const recordId = id('bound-closing');
+			interposeCreate(AuditedA, recordId);
+			let closed = false;
+			const context = {};
+			await assert.rejects(
+				transaction(context, async () => {
+					await AuditedA.put(
+						recordId,
+						{ writer: 'insert-only', count: 2 },
+						{ ...context, user: insertOnly, authorize: true }
+					);
+					return {
+						onDone: () => {
+							closed = true;
+							return Promise.reject(new Error('close failed'));
+						},
+					};
+				}),
+				(error) => error.statusCode === 409
+			);
+			await delay(20);
+			assert.ok(closed, 'premise: the refused commit closed its result');
+		});
+
 		it('lands in a transaction whose earlier database already committed', async function () {
 			setAbortMarkersForTests(true);
 			pendingRestores.push(() => setAbortMarkersForTests(false));

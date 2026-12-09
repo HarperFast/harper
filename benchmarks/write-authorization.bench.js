@@ -4,9 +4,11 @@ const { setupTestDBPath } = require('../unitTests/testUtils');
 const { table } = require('#src/resources/databases');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 
+// each serial LMDB write waits for its own commit, so an LMDB run takes BENCH_SCALE=0.1
+const SCALE = Number(process.env.BENCH_SCALE ?? 1);
 const ROUNDS = 7;
-const WRITES = 4000;
-const BATCHES = 400;
+const WRITES = Math.round(4000 * SCALE);
+const BATCHES = Math.round(400 * SCALE);
 const BATCH_SIZE = 20;
 
 describe('authorized write cost', function () {
@@ -48,7 +50,7 @@ describe('authorized write cost', function () {
 		const authorized = (as = user) => ({ user: as, authorize: true });
 		const results = {};
 		// on a build where a PUT that creates a record needs update, the insert-only role cannot create one
-		const insertOnlyCreates = await Narrow.put('probe', { title: 't' }, authorized(insertOnly)).then(
+		const insertOnlyCreates = await (async () => Narrow.put('probe', { title: 't' }, authorized(insertOnly)))().then(
 			() => true,
 			() => false
 		);
