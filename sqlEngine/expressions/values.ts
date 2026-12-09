@@ -13,16 +13,20 @@ interface Scaled {
 	scale: number;
 }
 
+/** A string read as a number once. A literal's is made when its predicate is compiled, a row's value when compared. */
+export interface TextReading {
+	text: string;
+	n: number;
+	blank: boolean;
+	spelled?: Spelled | Scaled | null;
+}
+
 const MAX_SAFE_INTEGER = BigInt(Number.MAX_SAFE_INTEGER);
 // what BigInt() accepts, which is how Table.search reads a string against a BigInt attribute
-const BIGINT_SPELLING = /^\s*(?:[+-]?\d+|0[xX][\da-fA-F]+|0[oO][0-7]+|0[bB][01]+)\s*$/;
-const DECIMAL_SPELLING = /^\s*([+-]?)0*(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?\s*$/;
+const BIGINT_SPELLING = /^(?:[+-]?\d+|0[xX][\da-fA-F]+|0[oO][0-7]+|0[bB][01]+)$/;
+const DECIMAL_SPELLING = /^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/;
 const MAX_WRITTEN_SCALE = 400;
 const SHORTEST_SCALED = 10n ** BigInt(MAX_WRITTEN_SCALE);
-const MAX_SPELLINGS = 16;
-
-// a statement compares every row with the same few literals
-const spellings = new Map<string, Spelled | Scaled | null>();
 
 export function compareNumeric(x: Numeric, y: Numeric): number {
 	return x < y ? -1 : x > y ? 1 : x == y ? 0 : Number.NaN;
@@ -34,37 +38,42 @@ export function stringToNumber(s: string): number {
 	return n === 0 && s.trim() === '' ? Number.NaN : n;
 }
 
+export function readText(text: string): TextReading {
+	const n = Number(text);
+	return { text, n, blank: n === 0 && text.trim() === '' };
+}
+
 /**
- * Order of a bigint against the number `text` spells, `n` being the double the caller reads it as. Beyond
- * 2^53 that double is not the number spelled, so the text is read exactly there.
+ * Order of a bigint against the number a string spells, NaN when it spells none. The double the string
+ * reads as is not that number (`'1700000000000000.9'` reads as …001), so the text is read exactly.
  */
-export function compareBigintToText(big: bigint, text: string, n: number): number {
-	if (Math.abs(n) <= Number.MAX_SAFE_INTEGER || n !== n) return compareNumeric(big, n);
-	let spelled = spellings.get(text);
-	if (spelled === undefined) {
-		if (spellings.size >= MAX_SPELLINGS) spellings.clear();
-		spellings.set(text, (spelled = spell(text)));
-	}
-	if (spelled === null) return compareNumeric(big, n);
-	if ('scale' in spelled) return compareToScaled(big, spelled, n);
+export function compareBigintToText(big: bigint, reading: TextReading): number {
+	if (reading.n !== reading.n) return Number.NaN;
+	const spelled = reading.spelled === undefined ? (reading.spelled = spell(reading.text.trim())) : reading.spelled;
+	if (spelled === null) return compareNumeric(big, reading.n);
+	if ('scale' in spelled) return compareToScaled(big, spelled, reading.n);
 	const order = compareNumeric(big, spelled.floor);
 	return order === 0 && !spelled.whole ? -1 : order;
 }
 
+// null for ±Infinity, the one numeric spelling that is no decimal
 function spell(text: string): Spelled | Scaled | null {
 	if (BIGINT_SPELLING.test(text)) return { floor: BigInt(text), whole: true };
 	const match = DECIMAL_SPELLING.exec(text);
-	if (!match) return null;
+	if (!match || (match[2] === '' && !match[3])) return null;
 	const negative = match[1] === '-';
 	const fraction = match[3] ?? '';
-	const digits = match[2] + fraction;
+	const digits = (match[2] + fraction).replace(/^0+/, '');
 	const scale = Number(match[4] ?? 0) - fraction.length;
-	if (scale > MAX_WRITTEN_SCALE) return { negative, digits: digits.replace(/^0+/, ''), scale };
-	let floor = BigInt(digits);
+	if (digits === '') return { floor: 0n, whole: true };
+	if (scale > MAX_WRITTEN_SCALE) return { negative, digits, scale };
+	let floor = 0n;
 	let whole = true;
-	if (scale >= 0) floor *= 10n ** BigInt(scale);
+	if (scale >= 0) floor = BigInt(digits) * 10n ** BigInt(scale);
+	else if (-scale >= digits.length) whole = false;
 	else {
 		const unit = 10n ** BigInt(-scale);
+		floor = BigInt(digits);
 		whole = floor % unit === 0n;
 		floor /= unit;
 	}
@@ -83,38 +92,38 @@ function compareToScaled(big: bigint, { negative, digits, scale }: Scaled, n: nu
 	return compareNumeric(big, negative ? -magnitude : magnitude);
 }
 
-/** NULLIF's equality: strict, a bigint being the number of the same value. */
 export function strictEquals(a: unknown, b: unknown): boolean {
 	if (a === b) return true;
 	if (typeof a === 'bigint') return typeof b === 'number' && compareNumeric(a, b) === 0;
 	return typeof b === 'bigint' && typeof a === 'number' && compareNumeric(a, b) === 0;
 }
 
-/** `=` and IN: strict, except that a number or bigint equals a numeric string of the same value. */
-export function looseEquals(a: unknown, b: unknown): boolean {
+export function looseEquals(a: unknown, b: unknown, aText?: TextReading, bText?: TextReading): boolean {
 	if (a === b) return true;
 	if (typeof a === 'number' && typeof b === 'string') return a === stringToNumber(b);
 	if (typeof a === 'string' && typeof b === 'number') return stringToNumber(a) === b;
-	if (typeof a === 'bigint') return equalsBigint(a, b);
-	if (typeof b === 'bigint') return equalsBigint(b, a);
+	if (typeof a === 'bigint') return equalsBigint(a, b, bText);
+	if (typeof b === 'bigint') return equalsBigint(b, a, aText);
 	return false;
 }
 
-function equalsBigint(a: bigint, b: unknown): boolean {
+function equalsBigint(a: bigint, b: unknown, bText: TextReading | undefined): boolean {
 	if (typeof b === 'number') return compareNumeric(a, b) === 0;
-	return typeof b === 'string' && compareBigintToText(a, b, stringToNumber(b)) === 0;
+	if (typeof b !== 'string') return false;
+	const reading = bText ?? readText(b);
+	return !reading.blank && compareBigintToText(a, reading) === 0;
 }
 
-/** NaN when the two values have no order. */
-export function compareValues(a: unknown, b: unknown): number {
+/** NaN when the two values have no order. `aText` and `bText` are the readings a caller already holds of `a` and `b`. */
+export function compareValues(a: unknown, b: unknown, aText?: TextReading, bText?: TextReading): number {
 	if (typeof a === 'number' && typeof b === 'number') {
 		const difference = a - b;
 		// Infinity - Infinity is NaN, but equal infinities are ordered
 		return difference === difference ? difference : compareNumeric(a, b);
 	}
 	if (typeof a === 'string' && typeof b === 'string') return a < b ? -1 : a > b ? 1 : 0;
-	if (typeof a === 'bigint' && typeof b === 'string') return orderBigintAndText(a, b);
-	if (typeof b === 'bigint' && typeof a === 'string') return -orderBigintAndText(b, a);
+	if (typeof a === 'bigint' && typeof b === 'string') return orderBigintAndText(a, bText ?? readText(b));
+	if (typeof b === 'bigint' && typeof a === 'string') return -orderBigintAndText(b, aText ?? readText(a));
 	const ax = ordinal(a);
 	const bx = ordinal(b);
 	if (ax === ax && bx === bx) return compareNumeric(ax, bx);
@@ -127,9 +136,9 @@ export function compareValues(a: unknown, b: unknown): number {
 	return as < bs ? -1 : as > bs ? 1 : 0;
 }
 
-function orderBigintAndText(big: bigint, text: string): number {
-	const n = stringToNumber(text);
-	return n === n ? compareBigintToText(big, text, n) : -1;
+function orderBigintAndText(big: bigint, reading: TextReading): number {
+	const order = reading.blank ? Number.NaN : compareBigintToText(big, reading);
+	return order === order ? order : -1;
 }
 
 function ordinal(v: unknown): Numeric {
@@ -145,10 +154,7 @@ function ordinal(v: unknown): Numeric {
 	return v instanceof Date ? v.getTime() : Number.NaN;
 }
 
-/**
- * `JSON.stringify(value)` for whatever that serializes. A bigint, which it does not, takes the key of
- * the number equal to it, so `100n` keys as `100` does and not as `'100'` does.
- */
+/** `JSON.stringify(value)` for whatever that serializes; a bigint takes the key of the number equal to it. */
 export function valueKey(value: unknown): string {
 	return keyOf(value, '', undefined) ?? 'undefined';
 }
@@ -251,7 +257,6 @@ function arrayKey(value: unknown[], ancestors: object[] | undefined): string {
 	return `${key}]`;
 }
 
-// only a container that holds another can be part of a cycle
 function enter(container: object, ancestors: object[] | undefined): object[] {
 	if (!ancestors) return [container];
 	if (ancestors.includes(container)) throw new TypeError('Cannot build a SQL key from a circular structure');

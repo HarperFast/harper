@@ -13,7 +13,7 @@ import type { Row, SqlType } from '../types.ts';
 import { EngineUnsupportedError } from '../errors.ts';
 import { functionRegistry } from '../functions/registry.ts';
 import { compileLike, type LikeMatcher } from './like.ts';
-import { compareValues, looseEquals, stringToNumber } from './values.ts';
+import { compareValues, looseEquals, readText, stringToNumber, type TextReading } from './values.ts';
 
 export interface CompiledExpr {
 	eval(row: Row): unknown;
@@ -42,12 +42,14 @@ export function compileExpr(expr: ExprNode, qualified = false): CompiledExpr {
 		case 'binop': {
 			const l = compileExpr(expr.left, qualified);
 			const r = compileExpr(expr.right, qualified);
+			const lText = literalText(expr.left);
+			const rText = literalText(expr.right);
 			const op = expr.op;
 			return {
 				eval: (row) => {
 					const a = l.eval(row);
 					const b = r.eval(row);
-					return applyBinaryOp(op, a, b);
+					return applyBinaryOp(op, a, b, lText, rText);
 				},
 				type: arithmeticType(op),
 			};
@@ -98,16 +100,17 @@ export function compileExpr(expr: ExprNode, qualified = false): CompiledExpr {
 			}
 			const target = compileExpr(expr.expr, qualified);
 			const list = expr.list.map((e) => compileExpr(e, qualified));
+			const listText = expr.list.map(literalText);
 			const negated = expr.negated;
 			return {
 				eval: (row) => {
 					const v = target.eval(row);
 					if (v == null) return null;
 					let sawNull = false;
-					for (const l of list) {
-						const lv = l.eval(row);
+					for (let i = 0; i < list.length; i++) {
+						const lv = list[i].eval(row);
 						if (lv == null) sawNull = true;
-						else if (looseEquals(v, lv)) return !negated;
+						else if (looseEquals(v, lv, undefined, listText[i])) return !negated;
 					}
 					if (sawNull) return null;
 					return negated;
@@ -119,16 +122,18 @@ export function compileExpr(expr: ExprNode, qualified = false): CompiledExpr {
 			const e = compileExpr(expr.expr, qualified);
 			const lo = compileExpr(expr.low, qualified);
 			const hi = compileExpr(expr.high, qualified);
+			const lowText = literalText(expr.low);
+			const highText = literalText(expr.high);
 			const negated = expr.negated;
 			return {
 				eval: (row) => {
 					const v = e.eval(row);
 					if (neverEqual(v)) return null;
 					const low = lo.eval(row);
-					const fromLow = low == null ? Number.NaN : compareValues(v, low);
+					const fromLow = low == null ? Number.NaN : compareValues(v, low, undefined, lowText);
 					if (fromLow < 0) return negated;
 					const high = hi.eval(row);
-					const toHigh = high == null ? Number.NaN : compareValues(v, high);
+					const toHigh = high == null ? Number.NaN : compareValues(v, high, undefined, highText);
 					if (toHigh > 0) return negated;
 					if (Number.isNaN(fromLow) || Number.isNaN(toHigh)) return null;
 					return !negated;
@@ -234,28 +239,32 @@ export function neverEqual(v: unknown): boolean {
 	return v == null || Number.isNaN(v);
 }
 
-function applyBinaryOp(op: string, a: unknown, b: unknown): unknown {
+function literalText(expr: ExprNode): TextReading | undefined {
+	return expr.kind === 'literal' && typeof expr.value === 'string' ? readText(expr.value) : undefined;
+}
+
+function applyBinaryOp(op: string, a: unknown, b: unknown, aText?: TextReading, bText?: TextReading): unknown {
 	if (a == null || b == null) return null;
 	switch (op) {
 		case '=':
-			return looseEquals(a, b);
+			return looseEquals(a, b, aText, bText);
 		case '!=':
 		case '<>':
-			return !looseEquals(a, b);
+			return !looseEquals(a, b, aText, bText);
 		case '<': {
-			const order = compareValues(a, b);
+			const order = compareValues(a, b, aText, bText);
 			return Number.isNaN(order) ? null : order < 0;
 		}
 		case '<=': {
-			const order = compareValues(a, b);
+			const order = compareValues(a, b, aText, bText);
 			return Number.isNaN(order) ? null : order <= 0;
 		}
 		case '>': {
-			const order = compareValues(a, b);
+			const order = compareValues(a, b, aText, bText);
 			return Number.isNaN(order) ? null : order > 0;
 		}
 		case '>=': {
-			const order = compareValues(a, b);
+			const order = compareValues(a, b, aText, bText);
 			return Number.isNaN(order) ? null : order >= 0;
 		}
 		case '+':

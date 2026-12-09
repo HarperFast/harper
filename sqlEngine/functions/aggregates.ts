@@ -11,7 +11,7 @@
  */
 
 import { functionRegistry } from './registry.ts';
-import { compareBigintToText, compareNumeric, valueKey } from '../expressions/values.ts';
+import { compareBigintToText, compareNumeric, readText, valueKey } from '../expressions/values.ts';
 
 let registered = false;
 
@@ -287,7 +287,7 @@ function compareValues(a: unknown, b: unknown): number {
 }
 
 function compareWithBigint(a: unknown, b: unknown): number {
-	if (typeof a === 'string') return -compareBigintToText(b as bigint, a, Number(a));
-	if (typeof b === 'string') return compareBigintToText(a as bigint, b, Number(b));
+	if (typeof a === 'string') return -compareBigintToText(b as bigint, readText(a));
+	if (typeof b === 'string') return compareBigintToText(a as bigint, readText(b));
 	return compareNumeric(typeof a === 'bigint' ? a : Number(a), typeof b === 'bigint' ? b : Number(b));
 }
