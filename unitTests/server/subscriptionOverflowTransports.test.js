@@ -7,6 +7,8 @@ const { setMainIsWorker } = require('#js/server/threads/manageThreads');
 const { handleApplication } = require('#src/server/REST');
 const { Headers } = require('#src/server/serverHelpers/Headers');
 const { serialize, contentTypes } = require('#src/server/serverHelpers/contentTypes');
+const { server } = require('#src/server/Server');
+const { _assignPackageExport } = require('#src/globals');
 const { IterableEventQueue } = require('#src/resources/IterableEventQueue');
 const { SubscriptionOverflowError } = require('#src/utility/errors/hdbError');
 const {
@@ -246,9 +248,31 @@ describe('A subscriber that falls past subscriptions.maxQueuedEvents', function 
 		}
 
 		it('fails a compressed response whose reader stopped reading', async () => {
+			// the threshold is read when the module loads, and defaults to 0, which turns compression off
+			const modulePath = require.resolve('#src/server/serverHelpers/contentTypes');
+			const originalModule = require.cache[modulePath];
+			const originalThreshold = env.get(CONFIG_PARAMS.HTTP_COMPRESSIONTHRESHOLD);
+			env.setProperty(CONFIG_PARAMS.HTTP_COMPRESSIONTHRESHOLD, 1);
+			let compressingSerialize;
+			try {
+				delete require.cache[modulePath];
+				compressingSerialize = require(modulePath).serialize;
+			} finally {
+				require.cache[modulePath] = originalModule;
+				env.setProperty(CONFIG_PARAMS.HTTP_COMPRESSIONTHRESHOLD, originalThreshold);
+				// the fresh module registered its own map as the shared one
+				server.contentTypes = contentTypes;
+				_assignPackageExport('contentTypes', contentTypes);
+			}
 			const queue = new IterableEventQueue();
 			queue.limitQueued(2);
-			const stream = respond(queue, 'application/json', 'br');
+			const response = { headers: new Headers() };
+			const stream = compressingSerialize(
+				queue,
+				{ headers: { asObject: { 'accept': 'application/json', 'accept-encoding': 'br' } } },
+				response
+			);
+			assert.strictEqual(response.headers.get('Content-Encoding'), 'br');
 			const failed = new Promise((resolve) => stream.once('error', resolve));
 			for (const value of [1, 2, 3]) queue.send({ value });
 			assert.ok((await failed) instanceof SubscriptionOverflowError);
