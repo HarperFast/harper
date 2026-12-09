@@ -1240,7 +1240,9 @@ type AuditRef = { version: number; nodeId: number };
 // The fields a patch entry sets. A body that decodes to anything but a record is unreadable history.
 function patchBodyOf(entry: any, store: any): any {
 	const body = entry.getValue(store);
-	return body !== null && typeof body === 'object' && !Array.isArray(body) ? body : undefined;
+	if (body === null || typeof body !== 'object' || Array.isArray(body) || ArrayBuffer.isView(body)) return;
+	if (body instanceof ArrayBuffer || body instanceof Date || body instanceof Map || body instanceof Set) return;
+	return body;
 }
 // a tracked payload keeps its values behind getRecord()
 function materialized(record: any) {
@@ -7114,11 +7116,7 @@ export function makeTable(options): TableResourceClass {
 			assertDerivedIndexAdmission(options, transaction);
 			return this.#stageUpdate(id, recordUpdate, fullUpdate, options, context, transaction, condition, previous);
 		}
-		/**
-		 * Builds an update's write and stages it. Given `deleteWrite`, a delete that arrived behind newer writes,
-		 * it stages nothing and returns the commit that resequences that delete as an empty replacement
-		 * (resources/DESIGN.md).
-		 */
+		/** With `deleteWrite`, stages nothing: returns the commit that resequences that delete as an empty PUT. */
 		#stageUpdate(
 			id: Id,
 			recordUpdate: any,
@@ -8995,7 +8993,6 @@ export function makeTable(options): TableResourceClass {
 					// write (a concurrent transaction observed on a retry round, or an out-of-order delivery)
 					// that a chained delete must not destroy.
 					const precedesExisting = precedesExistingVersion(txnTime, existingEntry, options?.nodeId);
-					// Set when a delete behind newer writes still removes the record: the refs its tombstone keeps.
 					let resequenced: { additionalAuditRefs: AuditRef[]; receivedIdentityRefs?: AuditRef[] } | undefined;
 					// Only a whole record held here, in a store that keeps a merged row at its head's version: LMDB
 					// stores the merged write's own, and prunes the row with that write's audit entry.
