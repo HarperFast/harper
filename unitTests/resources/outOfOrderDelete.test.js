@@ -331,10 +331,9 @@ for (const loadAsInstance of [true, false]) {
 					}
 					const { created, ...record } = await Replicated.get(id);
 					assert.deepStrictEqual(record, { id, score: 12, label: 'last', updated: timestamp + 3 });
-					// The record is created by the earliest patch the delete does not erase. When the two patches
-					// themselves arrive reversed, the first to land keeps its own created time, with or without a
-					// delete out of order.
-					if (order.indexOf(2) < order.indexOf(3)) assert.strictEqual(created, timestamp + 2);
+					// the older patch arrives once the delete and the newer patch have left a record the newer one created
+					const createdByNewer = order.indexOf(2) > order.indexOf(1) && order.indexOf(2) > order.indexOf(3);
+					assert.strictEqual(created, timestamp + (createdByNewer ? 3 : 2));
 					assert.deepStrictEqual(await idsWhere(Replicated, 'label', 'orig'), []);
 				});
 			}
