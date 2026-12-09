@@ -159,6 +159,7 @@ export async function saveToLocal(filePath: string, sourceDataFormat: string, da
 			true
 		);
 	}
+	data = encodeBytes(data);
 
 	if (sourceDataFormat === JSON_TEXT) {
 		// so a failure never leaves a partial file at the path; an existing file keeps its mode, and a symlink
@@ -271,7 +272,7 @@ export async function export_to_s3(exportObject: any) {
 
 	if (exportObject.format === CSV) {
 		s3Name = exportObject.s3.key + '.csv';
-		stream.pipeline(toCsvStream(data, data.getColumns?.()), passThrough, () => {});
+		stream.pipeline(toCsvStream(encodeBytes(data), data.getColumns?.()), passThrough, () => {});
 	} else if (exportObject.format === JSON_TEXT) {
 		s3Name = exportObject.s3.key + '.json';
 		// Initialize an empty read stream.
@@ -286,7 +287,8 @@ export async function export_to_s3(exportObject: any) {
 		let dataLength = data.length;
 		let chunk = '';
 		// Loop through the data and build chunks to push to the read stream.
-		for (const [index, record] of data.entries()) {
+		for (const [index, row] of data.entries()) {
+			const record = encodeBytesInRecord(row);
 			let stringChunk = index === dataLength - 1 ? JSON.stringify(record) : JSON.stringify(record) + ',';
 			chunk += stringChunk;
 
@@ -318,6 +320,49 @@ export async function export_to_s3(exportObject: any) {
 		params: { Bucket: exportObject.s3.bucket, Key: s3Name, Body: passThrough },
 	});
 	return parallelUpload.done();
+}
+
+// JSON and CSV have no binary type, so a Bytes value is exported as {"$base64": "..."}, which every Bytes write decodes;
+// JSON.stringify would write a Buffer as {type,data} and a Uint8Array as a numeric-keyed object
+function encodeBytes(records: any) {
+	if (!records || typeof records !== 'object') return records;
+	const asyncIterator = records[Symbol.asyncIterator];
+	if (!asyncIterator && !records[Symbol.iterator]) return encodeBytesInRecord(records);
+	const encoded: any = asyncIterator
+		? {
+				async *[Symbol.asyncIterator]() {
+					for await (const record of records) yield encodeBytesInRecord(record);
+				},
+			}
+		: {
+				*[Symbol.iterator]() {
+					for (const record of records) yield encodeBytesInRecord(record);
+				},
+			};
+	if (records.getColumns) encoded.getColumns = () => records.getColumns();
+	Object.defineProperty(encoded, 'pendingAuth', { get: () => records.pendingAuth });
+	return encoded;
+}
+
+function encodeBytesInRecord(record: any) {
+	if (typeof record?.then === 'function') return record.then(encodeBytesInRecord);
+	if (!record || typeof record !== 'object') return record;
+	let encoded;
+	for (const key of Object.keys(record)) {
+		const value = record[key];
+		let replacement;
+		if (value instanceof Uint8Array) replacement = toTagged(value);
+		else if (Array.isArray(value) && value.some((element) => element instanceof Uint8Array))
+			replacement = value.map((element) => (element instanceof Uint8Array ? toTagged(element) : element));
+		else continue;
+		encoded ??= { ...record };
+		encoded[key] = replacement;
+	}
+	return encoded ?? record;
+}
+
+function toTagged(bytes: Uint8Array) {
+	return { $base64: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64') };
 }
 
 /**

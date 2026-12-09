@@ -12242,6 +12242,8 @@ export function makeTable(options): TableResourceClass {
 							case 'Bytes':
 								if (!(value instanceof Uint8Array)) {
 									if (typeof value === 'string') return Buffer.from(value);
+									const decoded = decodeBytesObject(value);
+									if (decoded) return decoded;
 									addError(
 										name,
 										'type',
@@ -18056,6 +18058,37 @@ export function coerceType(value: any, attribute: any, name?: string): any {
 		error.statusCode = 400;
 		throw error;
 	}
+}
+const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}(?:==)?|[A-Za-z0-9+/]{3}=?)?$/;
+/**
+ * The bytes of a JSON form of a Bytes value, or undefined if the value is not one. The forms are what export writes,
+ * `{"$base64": "..."}`, and the two a Buffer or Uint8Array serialized to before that:
+ * `{"type":"Buffer","data":[...]}` and `{"0": 65, "1": 66, ...}`. A string is not decoded here: it is the UTF-8 text of the bytes.
+ */
+function decodeBytesObject(value: any): Buffer | undefined {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+	const keys = Object.keys(value);
+	if (keys.length === 1 && keys[0] === '$base64') {
+		const encoded = value.$base64;
+		return typeof encoded === 'string' && BASE64.test(encoded) ? Buffer.from(encoded, 'base64') : undefined;
+	}
+	let numbers = value;
+	let length = keys.length;
+	if (length === 2 && value.type === 'Buffer' && Array.isArray(value.data)) {
+		numbers = value.data;
+		length = numbers.length;
+	}
+	// for the numeric-key form, n keys that are all 0..n-1 is checked by reading 0..n-1
+	const bytes = Buffer.allocUnsafe(length);
+	for (let i = 0; i < length; i++) {
+		const byte = numbers[i];
+		if (!isByte(byte)) return;
+		bytes[i] = byte;
+	}
+	return bytes;
+}
+function isByte(value: any): boolean {
+	return Number.isInteger(value) && value >= 0 && value <= 255;
 }
 // This is a simple function to throw on NaNs that can come out of parseInt, parseFloat, etc.
 function rejectNaN(value: number) {

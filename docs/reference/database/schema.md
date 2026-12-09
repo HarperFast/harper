@@ -1004,6 +1004,14 @@ For true 64-bit integers — IDs, counters, or timestamps that can exceed 2^53 �
 
 Arrays of a type are expressed with `[Type]` syntax (e.g., `[Float]` for a vector).
 
+### Bytes in JSON and CSV
+
+<VersionBadge type="changed" version="v5.5.0" />
+
+JSON and CSV have no binary type. `export_local` and `export_to_s3` write a `Bytes` value as `{"$base64": "<base64 text>"}`, and an empty value as `{"$base64": ""}`, so an empty value stays distinct from `null`. In CSV the cell holds that JSON text. Every write to a `Bytes` attribute (`insert`, `update`, `upsert`, REST, `csv_*_load`, `import_from_s3`) decodes it, so an export loads back with the same bytes. A write also accepts the forms earlier exports used, `{"type": "Buffer", "data": [65, 66]}` and `{"0": 65, "1": 66}`. A value that is none of these forms, or has a malformed base64 string or a byte outside 0–255, is rejected with a `400`.
+
+A plain string written to a `Bytes` attribute is still stored as its UTF-8 bytes. It is not decoded as base64, even when it is valid base64.
+
 ### Blob Type
 
 <VersionBadge version="v4.5.0" />
