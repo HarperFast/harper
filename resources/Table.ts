@@ -18112,7 +18112,9 @@ export function decodeBytesCell(value: any, attribute: any): any {
 	const decodeForm = (form: any) => {
 		if (form == null && attribute.elements?.nullable === false)
 			throw new ClientError(`Property ${attribute.name} does not allow null elements`);
-		if (form == null || typeof form === 'string') return form;
+		if (form == null) return form;
+		// as a Bytes write stores text, and out of reach of the file loader's JSON autocast
+		if (typeof form === 'string') return Buffer.from(form);
 		const decoded = decodeBytesObject(form);
 		if (!decoded) throw new ClientError(`Invalid Bytes value ${stringify(form)} in attribute ${attribute.name}`);
 		return decoded;

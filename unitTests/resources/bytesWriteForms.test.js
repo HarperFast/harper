@@ -122,7 +122,12 @@ describe('Writing Bytes values from their JSON forms', function () {
 			const [first, second, third] = decodeBytesCell('[{"$base64":"/w=="},null,"text"]', arrayAttribute);
 			assertBytes(first, [255]);
 			assert.strictEqual(second, null);
-			assert.strictEqual(third, 'text');
+			assertBytes(third, Buffer.from('text'));
+		});
+		it('stores a text element that looks like JSON as its UTF-8 bytes', function () {
+			const [first, second] = decodeBytesCell('["{}","[1]"]', arrayAttribute);
+			assertBytes(first, Buffer.from('{}'));
+			assertBytes(second, Buffer.from('[1]'));
 		});
 		it('rejects a null element of an array of non-null Bytes', function () {
 			const nonNull = { name: 'chunks', type: 'array', elements: { type: 'Bytes', nullable: false } };
