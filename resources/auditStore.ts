@@ -432,13 +432,14 @@ export function openAuditStore(rootStore) {
 							);
 							auditStore.auditCleanupDelay = cadence;
 							if (purgeCutoff !== undefined && !cleanupStopped && !storeClosing()) {
-								const { behind, complete } = logsLeftBehind(auditStore.rootStore, purgeCutoff);
+								const { behind, caughtUp, complete } = logsLeftBehind(auditStore.rootStore, purgeCutoff);
 								const idle = (performance.now() - passStarted) * CATCH_UP_IDLE_RATIO;
-								const progressed = complete
-									? purged?.some((file) => behind.has(resolvePath(dirname(file))))
-									: purged?.length;
-								if (progressed) {
-									if (complete) stalledCleanupDelay = 0;
+								const purgedFrom = purged?.map((file) => resolvePath(dirname(file))) ?? [];
+								if (purgedFrom.some((directory) => behind.has(directory))) {
+									stalledCleanupDelay = 0;
+									auditStore.auditCleanupDelay = Math.min(cadence, Math.max(DEFAULT_AUDIT_CLEANUP_DELAY, idle));
+								} else if (!complete && purgedFrom.some((directory) => !caughtUp.has(directory))) {
+									// it may have come from a log that could not say, so the backoff stands
 									auditStore.auditCleanupDelay = Math.min(cadence, Math.max(DEFAULT_AUDIT_CLEANUP_DELAY, idle));
 								} else if (behind.size > 0) {
 									auditStore.auditCleanupDelay = stalledCleanupDelay = Math.min(
@@ -2077,13 +2078,18 @@ function hasPurgeableLogFile(rootStore: RocksDatabase, before: number): boolean 
 
 /**
  * The directories of the logs a retention pass at `before` left holding a file it removes by age (as
- * `hasPurgeableLogFile` reads it), and whether every log could say. A log that cannot is skipped, so it does not
- * hide another log's backlog. The age is rocksdb-js's in-memory write time in whole milliseconds, while a purge
- * stats the file, so the two can disagree: the answer may schedule a pass, never justify a purge.
+ * `hasPurgeableLogFile` reads it), those of the logs it left with none, and whether every log could say. A log
+ * that cannot is in neither set, so it does not hide another log's backlog. The age is rocksdb-js's in-memory
+ * write time in whole milliseconds, while a purge stats the file, so the two can disagree: the answer may
+ * schedule a pass, never justify a purge.
  */
-function logsLeftBehind(rootStore: RocksDatabase, before: number): { behind: Set<string>; complete: boolean } {
+function logsLeftBehind(
+	rootStore: RocksDatabase,
+	before: number
+): { behind: Set<string>; caughtUp: Set<string>; complete: boolean } {
 	const now = Date.now();
 	const behind = new Set<string>();
+	const caughtUp = new Set<string>();
 	let unreadable: unknown;
 	let names: string[] = [];
 	try {
@@ -2095,18 +2101,17 @@ function logsLeftBehind(rootStore: RocksDatabase, before: number): { behind: Set
 		try {
 			const { purge, config, path } = rootStore.useLog(name).getStats();
 			// one millisecond for the age being rounded down
-			if (
+			const aged =
 				purge.oldestFileAgeMs > now - before - 1 ||
-				(config.retentionMs > 0 && purge.oldestFileAgeMs > config.retentionMs)
-			)
-				behind.add(resolvePath(path));
+				(config.retentionMs > 0 && purge.oldestFileAgeMs > config.retentionMs);
+			(aged ? behind : caughtUp).add(resolvePath(path));
 		} catch (error) {
 			unreadable ??= error;
 		}
 	}
 	if (unreadable !== undefined)
 		warnContained('Error reading transaction-log file ages after a retention pass', unreadable);
-	return { behind, complete: unreadable === undefined };
+	return { behind, caughtUp, complete: unreadable === undefined };
 }
 
 /**
