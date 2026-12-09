@@ -1,5 +1,5 @@
 /**
- * PhysicalDistinct: in-memory deduplication using a Set of row keys (`valueKey`).
+ * PhysicalDistinct: in-memory deduplication using a Set of row keys.
  *
  * Streaming: rows are yielded as they arrive; the Set grows until the iterator
  * is exhausted.  There is no row-count cap here — callers that need to bound

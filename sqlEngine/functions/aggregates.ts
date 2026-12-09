@@ -11,7 +11,7 @@
  */
 
 import { functionRegistry } from './registry.ts';
-import { compareNumeric, exactInteger, valueKey, type Numeric } from '../expressions/values.ts';
+import { compareBigintToText, compareNumeric, valueKey } from '../expressions/values.ts';
 
 let registered = false;
 
@@ -274,7 +274,7 @@ function compareValues(a: unknown, b: unknown): number {
 	if (typeof a === 'number' && typeof b === 'number') return a - b;
 	if (typeof a === 'string' && typeof b === 'string') return a < b ? -1 : a > b ? 1 : 0;
 	if (typeof a === 'bigint' || typeof b === 'bigint') {
-		const order = compareNumeric(exactNumber(a), exactNumber(b));
+		const order = compareWithBigint(a, b);
 		if (order === order) return order;
 	} else {
 		const an = Number(a);
@@ -286,7 +286,8 @@ function compareValues(a: unknown, b: unknown): number {
 	return as < bs ? -1 : as > bs ? 1 : 0;
 }
 
-function exactNumber(v: unknown): Numeric {
-	if (typeof v === 'bigint') return v;
-	return typeof v === 'string' ? exactInteger(v, Number(v)) : Number(v);
+function compareWithBigint(a: unknown, b: unknown): number {
+	if (typeof a === 'string') return -compareBigintToText(b as bigint, a, Number(a));
+	if (typeof b === 'string') return compareBigintToText(a as bigint, b, Number(b));
+	return compareNumeric(typeof a === 'bigint' ? a : Number(a), typeof b === 'bigint' ? b : Number(b));
 }

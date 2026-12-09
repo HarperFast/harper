@@ -1,6 +1,6 @@
 /**
- * PhysicalHashAggregate: groups all input rows in a Map keyed on the `valueKey` of
- * the group-key values, then finalises accumulators and yields one output row per
+ * PhysicalHashAggregate: groups all input rows in a Map keyed on the
+ * group-key values, then finalises accumulators and yields one output row per
  * group.
  *
  * Memory is bounded by maxHashRows (total input rows consumed), after which an

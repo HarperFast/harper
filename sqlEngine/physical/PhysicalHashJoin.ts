@@ -2,8 +2,8 @@
  * PhysicalHashJoin: equi-join via an in-memory hash table on the right (inner)
  * side.
  *
- * Build phase materializes the right input into a Map keyed on the `valueKey` of
- * the join-key tuple (bounded by maxHashRows). Probe phase streams the left
+ * Build phase materializes the right input into a Map keyed on the
+ * join-key tuple (bounded by maxHashRows). Probe phase streams the left
  * (outer) input, looks up each left row's key tuple, and emits the merged row
  * for every matching right row. An optional `residual` predicate (the
  * non-equi remainder of the ON clause) is checked on the merged row.
