@@ -13,13 +13,14 @@ import directive510 from './5-1-0.ts';
 import directive520 from './5-2-0.ts';
 import directive530 from './5-3-0.ts';
 import directive540 from './5-4-0.ts';
+import directive550 from './5-5-0.ts';
 const { DATA_VERSION, UPGRADE_VERSION } = hdbTerms.UPGRADE_JSON_FIELD_NAMES_ENUM as any;
 
 let versions: any = new Map();
 
 // All directive modules export an array of { version, sync_functions, async_functions }.
 // New directives must be imported above and registered here.
-for (const directive of [...directive510, ...directive520, ...directive530, ...directive540]) {
+for (const directive of [...directive510, ...directive520, ...directive530, ...directive540, ...directive550]) {
 	versions.set(directive.version, directive);
 }
 

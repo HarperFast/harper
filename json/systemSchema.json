@@ -177,6 +177,9 @@
 				"name": "autoRenew"
 			},
 			{
+				"name": "license"
+			},
+			{
 				"name": "__createdtime__",
 				"indexed": true
 			},

@@ -2842,6 +2842,8 @@ Returns the instance's Harper version, and `deprecated: true`. It no longer retu
 
 Installs a usage license block. A license is a JWT-like structure (`header.payload.signature`) signed by Harper. Multiple blocks may be installed; earliest blocks are consumed first.
 
+The signed license is stored with the block <VersionBadge type="changed" version="v5.5.0" /> and its signature is checked again each time licenses are read. Installing a block that is already installed changes nothing, with one exception: a block installed by an earlier release, which did not store the signed license, gets it stored and keeps its consumption counts.
+
 ```json
 {
 	"operation": "install_usage_license",
@@ -2852,6 +2854,8 @@ Installs a usage license block. A license is a JWT-like structure (`header.paylo
 ### `get_usage_licenses`
 
 Returns all usage licenses (including expired/exhausted) with current consumption counts. Optionally filter by `region`.
+
+For a block that has its signed license stored <VersionBadge type="changed" version="v5.5.0" />, the limits, region and expiration returned are the ones in the signed license. A block whose stored license does not verify is left out, and a warning is logged.
 
 ```json
 { "operation": "get_usage_licenses" }

@@ -3,7 +3,15 @@ import { mock } from 'node:test';
 import { databases, getDatabases, table } from '#src/resources/databases';
 import { systemSchema } from '#js/utility/systemSchema';
 import { universalHeaders } from '#src/server/http';
-import { getActiveLicense, recordUsage, start } from '#src/pro/licensing/usageLicensing';
+import { transaction } from '#src/resources/transaction';
+import {
+	getActiveLicense,
+	getUsageLicenses,
+	installUsageLicense,
+	recordUsage,
+	start,
+} from '#src/pro/licensing/usageLicensing';
+import { otherPrivateKey, publicKey, signLicense } from './signLicense.mjs';
 
 const UNLIMITED = {
 	level: 0,
@@ -17,6 +25,7 @@ const UNLIMITED = {
 	storage: -1,
 };
 const NEXT_YEAR = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString();
+const LAST_YEAR = new Date(Date.now() - 365 * 24 * 60 * 60 * 1000).toISOString();
 const OTHER_HEADER = ['X-Frame-Options', 'DENY'];
 
 function hasUnlicensedHeader() {
@@ -195,6 +204,159 @@ describe('usage licensing', () => {
 			assert.equal(await getActiveLicense(), undefined);
 			await installLicense('east-license', { region: 'east' });
 			assert.equal((await getActiveLicense())?.id, 'east-license');
+		});
+	});
+
+	describe('signed licenses', () => {
+		const signedPayload = (id, properties = {}) => ({ id, expiration: NEXT_YEAR, ...UNLIMITED, ...properties });
+
+		async function installSigned(id, properties) {
+			licenseIds.push(id);
+			const license = signLicense(signedPayload(id, properties));
+			await installUsageLicense(license, publicKey);
+			return license;
+		}
+
+		async function reportedLicenses(params) {
+			const licenses = [];
+			for await (const license of getUsageLicenses(params, publicKey)) licenses.push(license);
+			return licenses;
+		}
+
+		async function addReads(id, count) {
+			const context = {};
+			await transaction(context, async () => {
+				(await databases.system.hdb_license.update(id, context)).addTo('usedReads', count);
+			});
+		}
+
+		it('stores the signed license at install', async () => {
+			const license = await installSigned('signed', { reads: 10 });
+			assert.equal((await databases.system.hdb_license.get('signed')).license, license);
+			assert.equal((await getActiveLicense(publicKey))?.reads, 10);
+		});
+
+		it('reads the signed limits, region and expiration when the stored fields say otherwise', async () => {
+			await start({ region: 'east' });
+			await installSigned('signed', { reads: 10, region: 'east' });
+			await databases.system.hdb_license.patch('signed', { reads: -1, region: 'west', expiration: LAST_YEAR });
+
+			const active = await getActiveLicense(publicKey);
+			assert.equal(active?.id, 'signed');
+			assert.equal(active.reads, 10);
+			assert.equal(active.region, 'east');
+			assert.equal(active.expiration, NEXT_YEAR);
+
+			const [reported] = await reportedLicenses({ region: 'east' });
+			assert.equal(reported.reads, 10);
+			assert.equal(reported.expiration, NEXT_YEAR);
+			assert.deepStrictEqual(await reportedLicenses({ region: 'west' }), []);
+		});
+
+		it('does not select a license whose signed expiration has passed', async () => {
+			await installSigned('expired', { expiration: LAST_YEAR });
+			await databases.system.hdb_license.patch('expired', { expiration: NEXT_YEAR });
+			assert.equal(await getActiveLicense(publicKey), undefined);
+			assert.deepStrictEqual(
+				(await reportedLicenses()).map((license) => license.expiration),
+				[LAST_YEAR]
+			);
+		});
+
+		it('measures usage against the signed limit', async () => {
+			await installSigned('used-up', { reads: 5 });
+			await databases.system.hdb_license.patch('used-up', { reads: -1 });
+			await addReads('used-up', 5);
+			assert.equal(await getActiveLicense(publicKey), undefined);
+		});
+
+		it('skips a license whose stored signature does not verify and uses the next one', async () => {
+			licenseIds.push('other-key', 'other-id', 'empty', 'not-a-string');
+			await databases.system.hdb_license.put('other-key', {
+				...signedPayload('other-key'),
+				license: signLicense(signedPayload('other-key'), { key: otherPrivateKey }),
+			});
+			await databases.system.hdb_license.put('other-id', {
+				...signedPayload('other-id'),
+				license: signLicense(signedPayload('someone-else')),
+			});
+			await databases.system.hdb_license.put('empty', { ...signedPayload('empty'), license: '' });
+			await databases.system.hdb_license.put('not-a-string', { ...signedPayload('not-a-string'), license: 7 });
+			assert.equal(await getActiveLicense(publicKey), undefined);
+			assert.deepStrictEqual(await reportedLicenses(), []);
+
+			await installSigned('valid');
+			assert.equal((await getActiveLicense(publicKey))?.id, 'valid');
+			assert.deepStrictEqual(
+				(await reportedLicenses()).map((license) => license.id),
+				['valid']
+			);
+		});
+
+		it('reads a license installed before the signed license was stored as it is stored', async () => {
+			await installLicense('unsigned', { reads: 10 });
+			assert.equal((await getActiveLicense(publicKey))?.reads, 10);
+			assert.equal((await reportedLicenses())[0].reads, 10);
+		});
+
+		it('reports the signed fields, the counters and the timestamps, without the signed license', async () => {
+			await installSigned('reported', { reads: 10 });
+			await addReads('reported', 3);
+			const stored = await databases.system.hdb_license.get('reported');
+
+			const [reported] = await reportedLicenses();
+			assert.deepStrictEqual(reported, {
+				...signedPayload('reported', { reads: 10 }),
+				usedReads: 3,
+				__createdtime__: stored.__createdtime__,
+				__updatedtime__: stored.__updatedtime__,
+			});
+			assert.equal(typeof reported.__createdtime__, 'number');
+		});
+
+		describe('installing over an installed license', () => {
+			it('stores the signed license and keeps the counters and creation time', async () => {
+				await installLicense('upgraded', { reads: 10 });
+				await addReads('upgraded', 4);
+				const { __createdtime__: createdTime } = await databases.system.hdb_license.get('upgraded');
+
+				const license = signLicense(signedPayload('upgraded', { reads: 10 }));
+				await Promise.all([installUsageLicense(license, publicKey), addReads('upgraded', 2)]);
+				await addReads('upgraded', 1);
+
+				const stored = await databases.system.hdb_license.get('upgraded');
+				assert.equal(stored.license, license);
+				assert.equal(stored.usedReads, 7);
+				assert.equal(stored.__createdtime__, createdTime);
+				assert.equal((await getActiveLicense(publicKey))?.usedReads, 7);
+			});
+
+			it('changes nothing when the same license is already stored', async () => {
+				const license = await installSigned('same');
+				const { __updatedtime__: updatedTime } = await databases.system.hdb_license.get('same');
+				await assert.rejects(installUsageLicense(license, publicKey), /already exists/);
+				assert.equal((await databases.system.hdb_license.get('same')).__updatedtime__, updatedTime);
+			});
+
+			it('restores stored fields that differ from the signed license', async () => {
+				const license = await installSigned('drifted', { reads: 10 });
+				await databases.system.hdb_license.patch('drifted', { reads: -1, region: 'west' });
+				await installUsageLicense(license, publicKey);
+				const stored = await databases.system.hdb_license.get('drifted');
+				assert.equal(stored.reads, 10);
+				assert.equal(stored.region ?? null, null);
+			});
+
+			it('replaces a stored license that does not verify', async () => {
+				licenseIds.push('replaced');
+				await databases.system.hdb_license.put('replaced', {
+					...signedPayload('replaced'),
+					license: signLicense(signedPayload('replaced'), { key: otherPrivateKey }),
+				});
+				assert.equal(await getActiveLicense(publicKey), undefined);
+				await installUsageLicense(signLicense(signedPayload('replaced')), publicKey);
+				assert.equal((await getActiveLicense(publicKey))?.id, 'replaced');
+			});
 		});
 	});
 });

@@ -72,3 +72,30 @@ describe('5.4.0 directive: system-table attributes added after the table was cre
 		assert.deepStrictEqual(await registerAttributes(), []);
 	});
 });
+
+describe('5.5.0 directive: system-table attributes added since 5.4.0', () => {
+	const registerAttributesOf550 = () =>
+		directivesController
+			.getDirectiveByVersion('5.5.0')
+			.async_functions.find((fn) => fn.name === 'registerSystemSchemaAttributes');
+
+	before(async () => {
+		await testUtils.ensureSystemTables();
+	});
+
+	it('runs on an upgrade from 5.4 and not on one that starts at 5.5.0', () => {
+		assert.ok(directivesController.getVersionsForUpgrade(new UpgradeObject('5.4.3', '5.5.0')).includes('5.5.0'));
+		assert.ok(!directivesController.getVersionsForUpgrade(new UpgradeObject('5.5.0', '5.5.1')).includes('5.5.0'));
+	});
+
+	it('registers license on an hdb_license table created without it, unindexed as a fresh install has it', async () => {
+		await databases.system.hdb_license.removeAttributes(['license']);
+		assert.ok(!attributeNames(databases.system.hdb_license).includes('license'));
+
+		assert.deepStrictEqual(await registerAttributesOf550()(), ['hdb_license.license']);
+
+		const license = databases.system.hdb_license.attributes.find((attribute) => attribute.name === 'license');
+		assert.ok(license);
+		assert.ok(!license.indexed);
+	});
+});

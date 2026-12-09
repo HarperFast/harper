@@ -1,4 +1,4 @@
-import { createPublicKey, verify } from 'node:crypto';
+import { createPublicKey, verify, type KeyObject } from 'node:crypto';
 
 export class PublicKey {
 	pem: string;
@@ -81,7 +81,7 @@ function getPublicKey(): PublicKey {
 	return publicKey;
 }
 
-function validateLicenseSignature(encodedLicense: string): DecodedLicense {
+function validateLicenseSignature(encodedLicense: string, publicKey: KeyObject): DecodedLicense {
 	if (typeof encodedLicense !== 'string') {
 		throw new LicenseEncodingError(`License must be a string; received ${typeof encodedLicense}: ${encodedLicense}`);
 	}
@@ -102,8 +102,12 @@ function validateLicenseSignature(encodedLicense: string): DecodedLicense {
 
 	const [header, payload, signature] = licenseComponents;
 
-	const pubKey = getPublicKey().getKey();
-	const valid = verify(null, Buffer.from(header + '.' + payload, 'utf8'), pubKey, Buffer.from(signature, 'base64url'));
+	const valid = verify(
+		null,
+		Buffer.from(header + '.' + payload, 'utf8'),
+		publicKey,
+		Buffer.from(signature, 'base64url')
+	);
 	if (!valid) {
 		throw new InvalidLicenseSignatureError('License signature is invalid');
 	}
@@ -162,8 +166,11 @@ function validateLicensePayload(payload: LicensePayload): void {
 	}
 }
 
-export function validateLicense(encodedLicense: string): ValidatedLicense {
-	const { header: headerJSON, payload: payloadJSON } = validateLicenseSignature(encodedLicense);
+export function validateLicense(
+	encodedLicense: string,
+	publicKey: KeyObject = getPublicKey().getKey()
+): ValidatedLicense {
+	const { header: headerJSON, payload: payloadJSON } = validateLicenseSignature(encodedLicense, publicKey);
 
 	let header: LicenseHeader;
 	try {

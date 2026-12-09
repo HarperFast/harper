@@ -1,4 +1,4 @@
-import { type ValidatedLicense, validateLicense, initPublicKey } from './validation.ts';
+import { type ValidatedLicense, InvalidLicenseError, validateLicense, initPublicKey } from './validation.ts';
 import { ClientError } from '../../utility/errors/hdbError.js';
 import { onAnalyticsAggregate } from '../../resources/analytics/write.ts';
 import { transaction } from '../../resources/transaction.ts';
@@ -7,6 +7,7 @@ import { watch } from 'chokidar';
 import path from 'node:path';
 import * as fs from 'node:fs/promises';
 import type { Stats } from 'node:fs';
+import type { KeyObject } from 'node:crypto';
 import * as configUtils from '../../config/configUtils.js';
 import * as logger from '../../utility/logging/harper_logger.js';
 import { server } from '../../server/Server.ts';
@@ -29,6 +30,23 @@ interface UsageLicense extends ValidatedLicense {
 	usedCpuTime?: number;
 	usedStorage?: number;
 }
+
+interface StoredLicense extends UsageLicense {
+	license?: string;
+	__createdtime__?: number;
+	__updatedtime__?: number;
+}
+
+const USAGE_COUNTERS = [
+	'usedReads',
+	'usedReadBytes',
+	'usedWrites',
+	'usedWriteBytes',
+	'usedRealTimeMessages',
+	'usedRealTimeBytes',
+	'usedCpuTime',
+	'usedStorage',
+] as const;
 
 interface GetUsageLicenseParams {
 	region?: string;
@@ -106,6 +124,7 @@ export function startOnMainThread(options: LicenseComponentConfig) {
  * first check.
  */
 export async function start(options: LicenseComponentConfig) {
+	initPublicKey(options.mode);
 	licenseRegion = options.region;
 	await refreshUnlicensedHeader();
 	unlicensedHeaderRefreshIntervalId ??= setInterval(refreshUnlicensedHeader, UNLICENSED_HEADER_REFRESH_PERIOD).unref();
@@ -145,15 +164,53 @@ async function installUsageLicenseOp(req: InstallLicenseRequest): Promise<string
 	return 'Successfully installed usage license';
 }
 
-async function installUsageLicense(license: string): Promise<void> {
-	const validatedLicense = validateLicense(license);
+export async function installUsageLicense(license: string, publicKey?: KeyObject): Promise<void> {
+	const validatedLicense = validateLicense(license, publicKey);
 	const { id } = validatedLicense;
 	const existingLicense = await databases.system.hdb_license.get(id);
-	if (existingLicense) {
+	if (!existingLicense) {
+		logger.info?.('Installing usage license:', validatedLicense);
+		return databases.system.hdb_license.put(id, { ...validatedLicense, license });
+	}
+	// A patch leaves the usage counters alone. The optional fields are named so a stale value is cleared.
+	const signedFields = { region: null, autoRenew: null, ...validatedLicense, license };
+	if (Object.keys(signedFields).every((field) => (existingLicense[field] ?? null) === signedFields[field])) {
 		throw new ExistingLicenseError(`A usage license with ${id} already exists`);
 	}
-	logger.info?.('Installing usage license:', validatedLicense);
-	return databases.system.hdb_license.put(id, validatedLicense);
+	logger.info?.('Storing the signed usage license over the installed one:', id);
+	return databases.system.hdb_license.patch(id, signedFields);
+}
+
+/**
+ * A row that carries its signed license counts as what the signature says, whatever its other columns hold.
+ * A row installed before the signed license was stored has nothing to check, and counts as stored.
+ */
+function readLicense(row: StoredLicense, publicKey?: KeyObject): UsageLicense | undefined {
+	if (row.license == null) return row;
+	let signedLicense: ValidatedLicense;
+	try {
+		signedLicense = validateLicense(row.license, publicKey);
+		if (signedLicense.id !== row.id) throw new InvalidLicenseError(`License is signed for ${signedLicense.id}`);
+	} catch (error) {
+		logger.warn?.(`Ignoring usage license ${row.id}, its stored license does not verify:`, error.message);
+		return undefined;
+	}
+	const license: StoredLicense = {
+		...signedLicense,
+		__createdtime__: row.__createdtime__,
+		__updatedtime__: row.__updatedtime__,
+	};
+	for (const counter of USAGE_COUNTERS) {
+		if (row[counter] != null) license[counter] = row[counter];
+	}
+	return license;
+}
+
+function readLicenses(publicKey?: KeyObject) {
+	return databases.system.hdb_license
+		.search({ sort: { attribute: '__createdtime__' }, conditions: [] } as any)
+		.map((row: StoredLicense) => readLicense(row, publicKey))
+		.filter(Boolean);
 }
 
 export function isActiveLicense(license: UsageLicense): boolean {
@@ -169,18 +226,13 @@ export function isActiveLicense(license: UsageLicense): boolean {
 	);
 }
 
-export async function getActiveLicense(): Promise<UsageLicense | undefined> {
-	const licenseQuery = {
-		sort: { attribute: '__createdtime__' },
-		conditions: [{ attribute: 'expiration', comparator: 'greater_than', value: new Date().toISOString() }],
-	};
-	// the default config sets `license.region: null`
-	if (licenseRegion != null) {
-		licenseQuery.conditions.push({ attribute: 'region', comparator: 'equals', value: licenseRegion });
-	}
-	const results = databases.system.hdb_license?.search(licenseQuery as any);
-	for await (const license of results ?? []) {
-		if (isActiveLicense(license)) {
+export async function getActiveLicense(publicKey?: KeyObject): Promise<UsageLicense | undefined> {
+	if (!databases.system.hdb_license) return undefined;
+	const now = new Date().toISOString();
+	for await (const license of readLicenses(publicKey)) {
+		// the default config sets `license.region: null`
+		const inRegion = licenseRegion == null || license.region === licenseRegion;
+		if (license.expiration > now && inRegion && isActiveLicense(license)) {
 			return license;
 		}
 	}
@@ -268,18 +320,11 @@ function getUsageLicensesOp(req: GetUsageLicensesReq): AsyncIterable<UsageLicens
 	return getUsageLicenses(params);
 }
 
-export function getUsageLicenses(params?: GetUsageLicenseParams): AsyncIterable<UsageLicense> {
-	const conditions = [];
-	const attrs = typeof params === 'object' ? Object.keys(params) : [];
-	if (attrs.length > 0) {
-		attrs.forEach((attribute) => {
-			conditions.push({ attribute, comparator: 'equals', value: params[attribute] });
-		});
-	}
-	return databases.system.hdb_license.search({
-		sort: { attribute: '__createdtime__' },
-		conditions,
-	} as any);
+export function getUsageLicenses(params?: GetUsageLicenseParams, publicKey?: KeyObject): AsyncIterable<UsageLicense> {
+	const filters = Object.entries(params ?? {});
+	return readLicenses(publicKey).filter((license: UsageLicense) =>
+		filters.every(([attribute, value]) => license[attribute] === value)
+	);
 }
 
 async function loadLicenseFile(filePath: string) {
