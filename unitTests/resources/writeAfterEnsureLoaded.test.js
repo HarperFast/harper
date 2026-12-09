@@ -217,15 +217,16 @@ describe('Write after ensureLoaded() on a caching table', function () {
 			await transaction(context, async () => {
 				await Target.getResource('warm', context); // sets this transaction's clock before the other fetch
 				const other = {};
-				// only the older fill's lock lapses early; settledValue() needs every other fill to hold its lock until it commits
+				// only the older fill may lose its lock early
 				setSourceFillLockTimeoutForTesting(50);
 				olderFetch = transaction(other, () => Target.get('overlapped', other));
 				await fetching;
 				setSourceFillLockTimeoutForTesting(undefined);
 				sourceGate = undefined;
 				sourceValue = 2;
-				// the older fill's lock lapses, so this transaction fetches too
-				await waitFor(() => !Target.primaryStore.hasLock('overlapped'));
+				await waitFor(() => !Target.primaryStore.hasLock('overlapped'), {
+					message: "the older fill kept 'overlapped' locked past its 50 ms tenure",
+				});
 				assert.equal((await Target.get('overlapped', context)).value, 2);
 			});
 			releaseSource();
