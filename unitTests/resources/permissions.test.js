@@ -1763,6 +1763,14 @@ describe('Attribute permissions on a keyless table (harper#3284)', () => {
 		);
 	});
 
+	for (const method of ['put', 'patch']) {
+		it(`a ${method} creating a keyless record needs no primary-key grant`, async function () {
+			const id = `keyless-${method}`;
+			await Keyless[method](id, { title: 'created' }, { user, authorize: true });
+			assert.equal((await Keyless.get(id)).title, 'created');
+		});
+	}
+
 	it('a sealed table accepts a restricted full put when the role lists an undeclared attribute', async function () {
 		const Sealed = table({
 			table: 'AttrPermSealed',
