@@ -615,13 +615,13 @@ describe('Blob test', () => {
 		setDeletionDelay(500);
 	});
 	it('a record that references a queued file again keeps it (#5309)', async () => {
-		setDeletionDelay(0);
 		const payload = randomBytes(20000);
 		await BlobTest.put({ id: 530904, blob: await createBlob(payload) });
 		// resolved before the supersession, the way a concurrent request would hold it
 		const held = await BlobTest.get(530904);
 		const filePath = getFilePathForBlob(held.blob);
 		const release = holdBlobFile(held.blob);
+		setDeletionDelay(0);
 		try {
 			await BlobTest.put({ id: 530904, blob: await createBlob(randomBytes(20000)) });
 			await BlobTest.put({ id: 530905, blob: held.blob });
@@ -637,13 +637,13 @@ describe('Blob test', () => {
 		await BlobTest.delete(530905);
 	});
 	it('a file superseded again after a reference is reclaimed (#5309)', async () => {
-		setDeletionDelay(0);
 		const store = BlobTest.primaryStore.rootStore;
 		await BlobTest.put({ id: 530907, blob: await createBlob(randomBytes(20000)) });
 		const held = await BlobTest.get(530907);
 		const filePath = getFilePathForBlob(held.blob);
 		const state = getBlobHoldStateForTesting(store, getFileId(held.blob));
 		const release = holdBlobFile(held.blob);
+		setDeletionDelay(0);
 		try {
 			await BlobTest.put({ id: 530907, blob: await createBlob(randomBytes(20000)) });
 			assert.equal(state.pendingReclamation, true);

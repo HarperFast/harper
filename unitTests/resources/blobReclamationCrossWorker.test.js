@@ -95,7 +95,6 @@ describe('blob reclamation across worker threads', function () {
 	it('a write on another thread that references a different file in the same slot does not cancel it', async () => {
 		const id = newId();
 		const superseded = await worker.call('put', { key: id });
-		// held, so nothing but a cancellation can decide the reclamation before the colliding write lands
 		const { table: holds, slot } = getBlobHoldStateForTesting(store, superseded.fileId);
 		Atomics.add(holds, slot, 1);
 		let held = true;
