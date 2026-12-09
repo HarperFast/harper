@@ -542,6 +542,25 @@ describe('BigInt values on the v2 SQL engine', function () {
 			}
 		});
 
+		it('a one-item IN list on an untyped indexed column is not read as another value', async () => {
+			await Mixed.put({ id: 91, category: null, v: 1 });
+			await Mixed.put({ id: 92, category: true, v: 1 });
+			await Mixed.put({ id: 93, category: 'true', v: 1 });
+			try {
+				const select = async (item) =>
+					ids(await sql(`SELECT id FROM test.SqlBigintMixed WHERE id > 90 AND category IN (${item})`));
+				assert.deepStrictEqual(await select("'null'"), []);
+				assert.deepStrictEqual(await select("'true'"), [93]);
+				assert.deepStrictEqual(await select('NULL'), []);
+				assert.deepStrictEqual(
+					ids(await sql(`SELECT id FROM test.SqlBigintMixed WHERE category IN ('m') AND id < 3`)),
+					[1, 2]
+				);
+			} finally {
+				for (const id of [91, 92, 93]) await Mixed.delete(id);
+			}
+		});
+
 		it("a one-item IN list of a blank string or 'null' on an indexed number column selects no row", async () => {
 			for (const predicate of [
 				"countIndexed IN ('')",
