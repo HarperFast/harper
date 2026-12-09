@@ -89,7 +89,7 @@ describe('Blob test', () => {
 			],
 		});
 	});
-	/** Resolves once every reclamation queued before it that is not held has been decided: the queue drains in deadline order. */
+	/** Resolves once every reclamation that was due before it and was not deferred has been decided. */
 	async function reclamationBarrier(id) {
 		const barrier = await createBlob(randomBytes(20000));
 		await BlobTest.put({ id, blob: barrier });

@@ -1792,6 +1792,16 @@ function queueBlobReclamation(
 		enqueuedAt: now,
 		supersededAt: now,
 	};
+	// A supersession takes its baseline from now, so a later one re-arms an entry that is already
+	// marked. A capture has already compared its own count, and reading the cell again here would
+	// absorb a mark that landed since.
+	if (!pending.unlinking) {
+		if (pending.watch) pending.references = capturedReferences ?? blobReferencesSeen(pending.watch);
+		else {
+			pending.watch = watchBlobFile(pending.fileInfo);
+			pending.references = pending.watch && (capturedReferences ?? newUserBaseline(pending.watch));
+		}
+	}
 	if (!pending.seenBlobs.has(blob)) {
 		pending.seenBlobs.add(blob);
 		pending.blobs.push(new WeakRef(blob));
@@ -1800,14 +1810,6 @@ function queueBlobReclamation(
 	if (pending.unlinking) {
 		if (storageInfo) discardStorage(storageInfo);
 		return;
-	}
-	// A supersession takes its baseline from now, so a later one re-arms an entry that is already
-	// marked. A capture has already compared its own count, and reading the cell again here would
-	// absorb a mark that landed since.
-	if (pending.watch) pending.references = capturedReferences ?? blobReferencesSeen(pending.watch);
-	else {
-		pending.watch = watchBlobFile(pending.fileInfo);
-		pending.references = pending.watch && (capturedReferences ?? newUserBaseline(pending.watch));
 	}
 	scheduleReclamation(enqueue(filePath, pending, Math.max(pending.deadline, now + getReclamationDelay())));
 }
