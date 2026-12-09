@@ -1,9 +1,5 @@
-/**
- * An online restore closes the database on every thread and reloads it under new table classes and stores, without a
- * dropDatabase event. Replication's per-database subscription must not survive that: a peer added afterwards would
- * read its closed audit store and close 1011 with "Database not open". These tests drive the real ITC close and reload
- * phases (schemaHandler) over real stores, which is also exactly what a failed restore does: reload unmodified files.
- */
+// Drives the real ITC restore close and reload phases over real stores, with no file swap between them, which is what
+// a failed restore does.
 import assert from 'node:assert';
 import { EventEmitter } from 'node:events';
 import { decode, encode } from 'msgpackr';
@@ -18,7 +14,7 @@ import {
 	replicateOverWS,
 	subscriptionForDatabase,
 } from '#src/pro/replication/replicationConnection';
-import { retireSubscriptionsOnRestore, setReplicator } from '#src/pro/replication/replicator';
+import { retireClosedSubscriptionsOnSchemaEvents, setReplicator } from '#src/pro/replication/replicator';
 
 const SUBSCRIPTION_REQUEST = 129;
 const NODE_NAME = 140;
@@ -84,24 +80,33 @@ async function restoreInPlace(database, Table) {
 	return databases[database];
 }
 
-function subscribePeer(database, tables) {
+function connectPeer(database) {
 	const socket = new Socket();
 	replicateOverWS(socket, {}, { name: `${database}-peer`, replicates: true });
 	socket.emit(
 		'message',
 		encode([NODE_NAME, `${database}-peer`, database, [], buildLocalCapabilities(90_000, false, true)])
 	);
+	return socket;
+}
+
+function requestSubscription(socket, tables) {
 	socket.emit(
 		'message',
 		encode([SUBSCRIPTION_REQUEST, [{ name: server.hostname, startTime: 1, tables, replicateByDefault: false }], []])
 	);
+}
+
+function subscribePeer(database, tables) {
+	const socket = connectPeer(database);
+	requestSubscription(socket, tables);
 	return socket;
 }
 
 describe('replication subscription across an online restore', function () {
 	this.timeout(30_000);
 	let socket;
-	before(() => retireSubscriptionsOnRestore(databaseSubscriptions));
+	before(() => retireClosedSubscriptionsOnSchemaEvents(databaseSubscriptions));
 	afterEach(() => socket?.close());
 
 	it('retires the subscription at the close, and a peer streams the reloaded database', async () => {
@@ -139,6 +144,25 @@ describe('replication subscription across an online restore', function () {
 		await until(() => streamedIds(socket).includes('after') || socket.closedWith, 'the peer is streamed rows');
 		assert.strictEqual(socket.closedWith, undefined, `the peer was closed: ${JSON.stringify(socket.closedWith)}`);
 		assert.ok(streamedIds(socket).includes('before'));
+	});
+
+	it('closes a session that outlives the queue it was bound to instead of rebinding it', async () => {
+		const database = 'restoredSubscriptionLiveSession';
+		const Rows = declare(database, 'Rows');
+		await Rows.put('before', { id: 'before' });
+		setReplicator(database, Rows, {});
+		await until(() => databaseSubscriptions.get(database)?.auditStore, 'initial subscription');
+		socket = connectPeer(database);
+		await until(() => socket.sent.some((frame) => frame[0] === NODE_NAME), 'handshake');
+
+		const reloaded = await restoreInPlace(database, Rows);
+		setReplicator(database, reloaded.Rows, {});
+		requestSubscription(socket, ['Rows']);
+
+		await until(() => socket.closedWith, 'the session to close');
+		assert.strictEqual(socket.closedWith.code, 1011);
+		assert.match(socket.closedWith.reason, /was retired/);
+		assert.deepStrictEqual(streamedIds(socket), []);
 	});
 
 	it('leaves no subscription when nothing in the reloaded database replicates', async () => {

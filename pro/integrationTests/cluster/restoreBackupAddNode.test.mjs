@@ -125,9 +125,15 @@ function corruptBackup(node, backupId) {
 	throw new Error(`no backup repository for ${DATABASE}#${backupId} under ${node.dataRootDir}`);
 }
 
-async function tableExists(node, table) {
-	const { status } = await postOperation(node, { operation: 'describe_table', database: DATABASE, table });
-	return status === 200;
+async function tableExists(node, table, signal) {
+	const { status, body } = await postOperation(
+		node,
+		{ operation: 'describe_table', database: DATABASE, table },
+		{ signal: signal ?? AbortSignal.timeout(30_000) }
+	);
+	if (status === 200) return true;
+	equal(status, 404, `describe_table ${table} on ${node.hostname}: ${JSON.stringify(body)}`);
+	return false;
 }
 
 function openEvents(node) {
@@ -216,15 +222,18 @@ for (const failedRestore of [false, true]) {
 				if (startErrors.length) throw new AggregateError(startErrors, 'Failed to start the nodes');
 				await Promise.all([deployFixture(ctx.nodeA), deployFixture(ctx.nodeB)]);
 
-				const { nodeA: a } = ctx;
-				// declared up front, so no write redeclares the table and leaks a handle the restore must close
-				await sendOperation(a, {
+				const { nodeA: a, nodeB: b } = ctx;
+				// Declared up front on A, so no write redeclares the table and leaks a handle the restore must close. B
+				// declares the database too: a peer's database connection can add tables to it but not create it.
+				const items = {
 					operation: 'create_table',
 					database: DATABASE,
 					table: 'Items',
 					primary_key: 'id',
 					attributes: [{ name: 'id', is_primary_key: true }, { name: 'value' }, { name: 'data' }],
-				});
+				};
+				await sendOperation(a, items);
+				await sendOperation(b, items);
 				await fixture(a, { action: 'put', id: 'base-1', value: 'backed up', blob: 'first ' });
 				await fixture(a, { action: 'put', id: 'base-2', value: 'backed up', blob: 'second ' });
 				await fixture(a, { action: 'put', id: 'base-3', value: 'backed up' });
@@ -278,7 +287,10 @@ for (const failedRestore of [false, true]) {
 				});
 				for (const [id, record] of Object.entries(expectedOnA)) await waitForRecord(b, id, record);
 				if (failedRestore)
-					await waitForCondition(() => tableExists(b, 'Later'), { timeoutMs: 60_000, description: 'Later on B' });
+					await waitForCondition((signal) => tableExists(b, 'Later', signal), {
+						timeoutMs: 60_000,
+						description: 'Later on B',
+					});
 				else equal(await tableExists(b, 'Later'), false, 'the table the restore removed never reaches B');
 
 				const eventsOnA = openEvents(a);

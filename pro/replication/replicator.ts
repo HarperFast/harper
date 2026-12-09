@@ -38,6 +38,7 @@ import {
 	deriveConnectionTruth,
 	registeredDatabaseSubscription,
 	retireClosedDatabaseSubscriptions,
+	retireDatabaseSubscription,
 	subscriptionForDatabase,
 } from './replicationConnection.ts';
 import {
@@ -64,7 +65,7 @@ import {
 	isValidNodeRecord,
 	readNodeForAuth,
 } from './knownNodes.ts';
-import { CONFIG_PARAMS, OPERATIONS_ENUM, THREAD_TYPES } from '../../utility/hdbTerms.ts';
+import { CONFIG_PARAMS, THREAD_TYPES } from '../../utility/hdbTerms.ts';
 import { schemaHandler } from '../../server/itc/serverHandlers.ts';
 import { isWorkerPoolActive, isWorkerPoolPending } from '../../server/threads/workerPools.ts';
 import { exportIdMapping, getIdOfRemoteNode } from '../../resources/nodeIdMapping.ts';
@@ -446,7 +447,7 @@ function assignReplicationSource(options) {
 	getDatabases();
 	admitRecordLocks(() => replicatedLmdbDatabases(options));
 	enabledDatabases = options.databases;
-	retireSubscriptionsOnRestore(options.databaseSubscriptions || databaseSubscriptions);
+	retireClosedSubscriptionsOnSchemaEvents(options.databaseSubscriptions || databaseSubscriptions);
 	// we need to set up the replicator as a source for each database that is replicated
 	forEachReplicatedDatabase(options, (database, databaseName) => {
 		if (!database) {
@@ -459,7 +460,9 @@ function assignReplicationSource(options) {
 					dbConnections.delete(databaseName);
 				}
 			}
-			dbSubscriptions.delete(databaseName);
+			const registered = dbSubscriptions.get(databaseName);
+			if (registered && !registered.then) retireDatabaseSubscription(databaseName, registered, dbSubscriptions);
+			else dbSubscriptions.delete(databaseName);
 			releaseRecordLockTransport(databaseName);
 			return;
 		}
@@ -472,18 +475,17 @@ function assignReplicationSource(options) {
 	});
 }
 
-const restoreRetirementMaps = new WeakSet<Map<string, any>>();
+const sweptSubscriptionMaps = new Set<Map<string, any>>();
 /**
- * A restore closes its database on every thread before the reload opens new stores, without a dropDatabase event.
- * schemaHandler runs this after that close and before acknowledging it, so the closed subscription is retired
- * before the restore proceeds, and the reload registers a fresh one (or none, if no table there replicates).
+ * schemaHandler calls listeners after a schema event's closes and before acknowledging it, so a restore's close
+ * (which emits no dropDatabase) has retired the subscription before the restore proceeds.
  */
-export function retireSubscriptionsOnRestore(subscriptions: Map<string, any>): void {
-	if (restoreRetirementMaps.has(subscriptions)) return;
-	restoreRetirementMaps.add(subscriptions);
-	schemaHandler.addListener((message) => {
-		if (message?.operation === OPERATIONS_ENUM.RESTORE_BACKUP) retireClosedDatabaseSubscriptions(subscriptions);
-	});
+export function retireClosedSubscriptionsOnSchemaEvents(subscriptions: Map<string, any>): void {
+	if (sweptSubscriptionMaps.size === 0)
+		schemaHandler.addListener(() => {
+			for (const swept of sweptSubscriptionMaps) retireClosedDatabaseSubscriptions(swept);
+		});
+	sweptSubscriptionMaps.add(subscriptions);
 }
 
 /**
@@ -511,8 +513,7 @@ export function setReplicator(dbName: string, table: any, options: any) {
 			static async subscribe() {
 				assertDatabaseResidencyAvailable(dbName);
 				const dbSubscriptions = options.databaseSubscriptions || databaseSubscriptions;
-				let subscription = dbSubscriptions.get(dbName);
-				if (subscription && !subscription.then) subscription = registeredDatabaseSubscription(dbName, dbSubscriptions);
+				let subscription: any = registeredDatabaseSubscription(dbName, dbSubscriptions);
 				const tableById = subscription?.tableById || [];
 				tableById[table.tableId] = table;
 				const resolve = subscription?.ready;

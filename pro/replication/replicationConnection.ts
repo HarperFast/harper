@@ -3000,10 +3000,6 @@ export function activeDatabaseSubscription(subscription?: DatabaseSubscription):
 	return subscription?.retired ? undefined : subscription;
 }
 
-/**
- * Whether a registered subscription's audit store has closed. A restore closes the database on every thread and
- * the reload opens new stores under new table classes, so such a subscription can never be served again.
- */
 export function databaseSubscriptionClosed(subscription?: DatabaseSubscription): boolean {
 	if (!subscription || subscription.then) return false;
 	const auditStore = subscription.auditStore;
@@ -3012,10 +3008,7 @@ export function databaseSubscriptionClosed(subscription?: DatabaseSubscription):
 	return status === 'closing' || status === 'closed';
 }
 
-/**
- * Retire a registered subscription: mark it before unregistering and closing, so a consumer woken by the close
- * already re-derives. Closing the queue ends the apply loop iterating it.
- */
+/** Marked and unregistered before the close, which wakes its consumers and ends the apply loop iterating it. */
 export function retireDatabaseSubscription(
 	databaseName: string,
 	subscription: DatabaseSubscription,
@@ -3033,7 +3026,6 @@ export function retireClosedDatabaseSubscriptions(subscriptions: Map<string, any
 	}
 }
 
-/** The registered subscription for a database, never one whose stores have closed. */
 export function registeredDatabaseSubscription(
 	databaseName: string,
 	subscriptions: Map<string, any>
@@ -3043,12 +3035,25 @@ export function registeredDatabaseSubscription(
 	retireDatabaseSubscription(databaseName, subscription, subscriptions);
 }
 
+/** For a connection's setup: its cached subscription unless that is retired or its stores have closed. */
+export function cachedDatabaseSubscription(
+	cached: DatabaseSubscription | undefined,
+	databaseName: string,
+	subscriptions: Map<string, any>
+): DatabaseSubscription | undefined {
+	if (databaseSubscriptionClosed(cached)) retireDatabaseSubscription(databaseName, cached, subscriptions);
+	return activeDatabaseSubscription(cached);
+}
+
 export function subscriptionForConnection(
 	cached: DatabaseSubscription | undefined,
 	databaseName: string,
 	subscriptions: Map<string, any>
 ): DatabaseSubscription {
-	return activeDatabaseSubscription(cached) ?? subscriptionForDatabase(databaseName, subscriptions);
+	return (
+		cachedDatabaseSubscription(cached, databaseName, subscriptions) ??
+		subscriptionForDatabase(databaseName, subscriptions)
+	);
 }
 
 export function subscriptionForDatabase(databaseName: string, subscriptions: Map<string, any>): DatabaseSubscription {
@@ -6785,6 +6790,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		)
 			return;
 		try {
+			if (closeIfQueueRetired()) return;
 			if (tableSubscriptionToReplicator?.retired)
 				tableSubscriptionToReplicator = subscriptionForConnection(
 					tableSubscriptionToReplicator,
@@ -7979,6 +7985,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	 * retired, so the retries would otherwise keep reading the placeholder.
 	 */
 	function afterRefusedSend(removalNodeId?: number): void {
+		if (closeIfQueueRetired()) return;
 		const replacement = subscriptionForDatabase(databaseName, dbSubscriptions);
 		tableSubscriptionToReplicator = replacement;
 		if (replacement?.then)
@@ -7990,6 +7997,19 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				.catch((error) => logger.warn?.(connectionId, 'replacement subscription failed for', databaseName, error));
 		if (removalNodeId !== undefined) deferCopyCursorRemoval(removalNodeId);
 		else scheduleRouteStateFlushRetry();
+	}
+	/**
+	 * A registered queue retired under this session belongs to stores that closed (a restore): the session's
+	 * positions and store bindings are that generation's, so it reconnects instead of carrying them to the
+	 * replacement. Only an expired placeholder is re-derived in place.
+	 */
+	function closeIfQueueRetired(checkStores = false): boolean {
+		const subscription = tableSubscriptionToReplicator;
+		if (!subscription || subscription.then) return false;
+		if (!subscription.retired && !(checkStores && databaseSubscriptionClosed(subscription))) return false;
+		logger.info?.(connectionId, 'the subscription for', databaseName, 'was retired; reconnecting');
+		close(1011, `Subscription for database ${databaseName} was retired`);
+		return true;
 	}
 	function scheduleRouteStateVerification(_event?: any): void {
 		enqueuePostSeqWriteBarrier();
@@ -8606,6 +8626,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	 * then abandon the message rather than fall through to a `.send()`.
 	 */
 	async function whenSubscriptionResolved(): Promise<boolean> {
+		if (closeIfQueueRetired()) return false;
 		if (tableSubscriptionToReplicator?.retired)
 			tableSubscriptionToReplicator = subscriptionForConnection(
 				tableSubscriptionToReplicator,
@@ -9916,6 +9937,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						};
 						let skippedMessageSequenceUpdateTimer: ReturnType<typeof setTimeout> | undefined;
 						let copying = false;
+						if (closeIfQueueRetired(true)) return;
 						// dbSubscriptions, not the module-level map: that is the map Replicator.subscribe() resolves
 						// from for this connection, so writing anywhere else would leave a placeholder pending forever.
 						tableSubscriptionToReplicator = subscriptionForConnection(
@@ -14737,7 +14759,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	}
 	function setDatabase(databaseName) {
 		tableSubscriptionToReplicator =
-			activeDatabaseSubscription(tableSubscriptionToReplicator) ??
+			cachedDatabaseSubscription(tableSubscriptionToReplicator, databaseName, dbSubscriptions) ??
 			registeredDatabaseSubscription(databaseName, dbSubscriptions);
 		if (!checkDatabaseAccess(databaseName)) {
 			throw new Error(`Access to database "${databaseName}" is not permitted`);

@@ -1,6 +1,7 @@
 import assert from 'node:assert';
 import {
 	activeDatabaseSubscription,
+	cachedDatabaseSubscription,
 	createPendingDatabaseSubscription,
 	databaseSubscriptionClosed,
 	expirePendingDatabaseSubscription,
@@ -212,6 +213,19 @@ describe('a subscription whose stores closed', () => {
 		assert.strictEqual(subscriptions.get('pending'), placeholder);
 		assert.strictEqual(closed.retired, true);
 		assert.strictEqual(open.retired, undefined);
+	});
+
+	it('is not reused by a connection that cached it, which re-derives from the registry', () => {
+		const cached = registered('closed');
+		const replacement = registered('open');
+		const subscriptions = new Map([['db1', cached]]);
+
+		assert.strictEqual(cachedDatabaseSubscription(cached, 'db1', subscriptions), undefined);
+		assert.strictEqual(cached.retired, true);
+		assert.strictEqual(subscriptions.has('db1'), false);
+		subscriptions.set('db1', replacement);
+		assert.strictEqual(subscriptionForConnection(registered('closed'), 'db1', subscriptions), replacement);
+		assert.strictEqual(cachedDatabaseSubscription(replacement, 'db1', subscriptions), replacement);
 	});
 
 	it('is never returned by a lookup, which registers a placeholder in its place', () => {
