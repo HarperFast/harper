@@ -11528,7 +11528,10 @@ export function makeTable(options): TableResourceClass {
 					let entry: Entry | undefined;
 					let localTime: number | undefined;
 					if (!(request.omitCurrent && startTime === undefined)) {
-						if (this.#entryLoaded && this.#loadReadCurrent && loadedInThisRun(this)) {
+						// an override may subscribe to another record than the one this instance loaded
+						const loadedId = this.getId();
+						const ownRecord = Object.is(thisId, loadedId) || writeKeyId(thisId) === writeKeyId(loadedId);
+						if (ownRecord && this.#entryLoaded && this.#loadReadCurrent && loadedInThisRun(this)) {
 							// loaded from current committed state in this same synchronous run, so nothing was broadcast
 							// between the load and the listener
 							entry = this.#entry;
