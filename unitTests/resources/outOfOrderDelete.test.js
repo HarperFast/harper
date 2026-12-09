@@ -26,7 +26,6 @@ const add = (value) => ({ __op__: 'add', value });
 // Taken when the suite starts, not when the file loads, which a long run does many minutes earlier.
 let nextTimestamp;
 
-// `writes` is the in-order sequence: each write's timestamp is its position.
 const cases = [
 	{
 		name: 'drops pre-delete fields beneath a newer patch',
@@ -265,26 +264,24 @@ for (const loadAsInstance of [true, false]) {
 		});
 
 		// The walk a late delete shares with a late full PUT; only LMDB lets a test rewrite an audit body.
-		(isLMDB ? it : it.skip)('reads a newer patch body that is not a record as missing history', async () => {
-			const id = 'scalar-body';
-			const timestamp = (nextTimestamp += 1000);
-			await T.put(id, { label: 'orig' }, { timestamp });
-			await T.patch(id, { early: 'newer' }, { timestamp: timestamp + 10 });
-			const key = T.primaryStore.getEntry(id).localTime;
-			const entry = T.auditStore.get(key);
-			const header = Buffer.from(entry.encoded.subarray(0, entry.encoded.length - entry.getBinaryValue().length));
-			for (const [body, decoded] of [
-				[[0x07], 7],
-				[[0x91, 0x07], [7]],
-			]) {
+		for (const [name, body, decoded] of [
+			['scalar', [0x07], 7],
+			['array', [0x91, 0x07], [7]],
+		]) {
+			(isLMDB ? it : it.skip)(`reads a newer patch body that decodes to a ${name} as missing history`, async () => {
+				const id = `${name}-body`;
+				const timestamp = (nextTimestamp += 1000);
+				await T.put(id, { label: 'orig' }, { timestamp });
+				await T.patch(id, { early: 'newer' }, { timestamp: timestamp + 10 });
+				const key = T.primaryStore.getEntry(id).localTime;
+				const entry = T.auditStore.get(key);
+				const header = Buffer.from(entry.encoded.subarray(0, entry.encoded.length - entry.getBinaryValue().length));
 				await T.auditStore.put(key, Buffer.concat([header, Buffer.from(body)]));
 				assert.deepStrictEqual(T.auditStore.get(key).getValue(T.primaryStore), decoded);
-				await T.put(id, { late: decoded === 7 ? 'scalar' : 'array' }, { timestamp: timestamp + 5 });
-				const { late, ...kept } = await T.get(id);
-				assert.deepStrictEqual(kept, { id, label: 'orig', early: 'newer' }, 'the unread patch is not erased');
-				assert.ok(late);
-			}
-		});
+				await T.put(id, { late: name }, { timestamp: timestamp + 5 });
+				assert.deepStrictEqual({ ...(await T.get(id)) }, { id, label: 'orig', early: 'newer', late: name });
+			});
+		}
 
 		it('keeps the skip on a table without an audit log', async () => {
 			const NoAudit = table({
