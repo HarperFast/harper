@@ -1222,7 +1222,8 @@ export function admittedTargetSnapshot(query: any, shareable = true): RequestTar
 	const copy = cloneRequestTarget(query, search, AdmittedTarget);
 	// an own __proto__ was assigned through the setter, giving the copy a prototype deepFreeze would not reach
 	if (!shareable || Object.getPrototypeOf(copy) !== AdmittedTarget.prototype) return copy;
-	const key = admissionKey(copy, search);
+	// null, not undefined: the copy is a URLSearchParams, but a query that was not has no search to key
+	const key = admissionKey(copy, search ?? null);
 	if (key === undefined) return copy;
 	let snapshot = sharedSnapshots.get(key);
 	if (snapshot) {
@@ -1274,14 +1275,14 @@ interface AdmissionKeyBuilder {
  */
 export function admissionKey(
 	source: any,
-	search: string | undefined = source instanceof URLSearchParams ? source.toString() : undefined
+	search: string | null | undefined = source instanceof URLSearchParams ? source.toString() : undefined
 ): string | undefined {
 	// someRelationshipPath replaces an iterable non-array `conditions` with an array, which a frozen snapshot refuses
 	if (typeof source?.conditions === 'string') return undefined;
 	// a resumed subscription's position is its own, so its target is never admitted again
 	if (source?.startTime != null || source?.resume != null) return undefined;
 	const builder: AdmissionKeyBuilder = { source, parts: [], length: 0 };
-	if (search !== undefined && !(appendKeyPart(builder, '?') && appendKeyString(builder, search))) return undefined;
+	if (search != null && !(appendKeyPart(builder, '?') && appendKeyString(builder, search))) return undefined;
 	// a key built by concatenation is retained as its whole chain of pieces; join makes it one flat string
 	return appendKeyProperties(builder, source) ? builder.parts.join('') : undefined;
 }
@@ -1336,6 +1337,8 @@ function appendKeyValue(builder: AdmissionKeyBuilder, value: any): boolean {
 	(builder.seen ??= new Set()).add(value);
 	let opening: string;
 	if (Array.isArray(value)) {
+		// an own __proto__ key reached the copy's prototype through the setter, beyond deepFreeze
+		if (Object.getPrototypeOf(value) !== Array.prototype) return false;
 		if (3 * value.length >= MAX_ADMISSION_KEY_LENGTH - builder.length) return false;
 		const stringified = stringifiedStringsLength(value, MAX_ADMISSION_KEY_LENGTH - builder.length);
 		if (stringified === Infinity) return false;
