@@ -269,7 +269,7 @@ pass therefore ends by asking which logs still hold a file old enough for it to 
 
 - none: the ordinary cadence;
 - a log that is still behind lost a file in this pass: `DEFAULT_AUDIT_CLEANUP_DELAY`;
-- logs are behind and none of them lost a file, or the pass threw: `stalledCleanupDelay`, which starts at
+- logs are behind and none of them lost a file, as when the pass threw: `stalledCleanupDelay`, which starts at
   `DEFAULT_AUDIT_CLEANUP_DELAY`, doubles from the delay last applied and stops at the ordinary cadence. A segment
   the budget never covers, a backup's retention pin, an unflushed tail and a Windows sharing violation
   all end here: one ramp, then what they cost before.
@@ -291,8 +291,8 @@ A pass blocks its thread while it purges (the scan budget is per log), and the m
 serves requests. So a delay chosen to drain a backlog is never shorter than `CATCH_UP_IDLE_RATIO` times
 the pass took, start to end, and never longer than the ordinary cadence, which wins when the two
 conflict. Each store paces itself: the passes of several databases behind at once are not coordinated,
-so each can take up to its own fifth of the thread and they can run back to back, as their ordinary
-passes can. The boot purge (`purgeAgedLogs`) hands nothing over: `openAuditStore` arms the first pass
+so each can take up to its own fifth of the thread (more where the cadence caps the delay) and they can
+run back to back, as their ordinary passes can. The boot purge (`purgeAgedLogs`) hands nothing over: `openAuditStore` arms the first pass
 at `DEFAULT_AUDIT_CLEANUP_DELAY`, and that pass finds what the boot purge left.
 
 Exactly one Rocks purge loop exists per store, and that is owned by the **arming** sites, not the
