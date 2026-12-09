@@ -9099,12 +9099,9 @@ export function makeTable(options): TableResourceClass {
 						const slot = residencySlot ?? calculateResidencySlot(id);
 						captureResidencyOwners(write, slot, options?.isReplay, localShardingWrite, transaction);
 					}
-					// under a head it leaves in place, the tombstone is as local as that head; the logged delete as the delete
-					const rowLocalOnly = resequenced
-						? existingEntry.metadataFlags & LOCAL_ONLY
-						: options?.localOnly
-							? LOCAL_ONLY
-							: 0;
+					// a message keeps the flag of the row beneath it, so in order a local-only delete stays local under the head
+					const rowLocalOnly =
+						(resequenced ? existingEntry.metadataFlags & LOCAL_ONLY : 0) | (options?.localOnly ? LOCAL_ONLY : 0);
 					const stagedRemoval = {
 						value: undefined,
 						localTime: isCopyApply ? txnTime : txnLogKey,
