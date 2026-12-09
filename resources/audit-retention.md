@@ -20,7 +20,18 @@ history, the depth cap, the fully-superseded early-out), `isReDeliveredDuplicate
 lookup for an origin log key at or above the floor, since no prune removed it. Elsewhere the lookup still skips a key
 below the origin log's first appended entry (`dedupVersionCouldBeRetained`), which does not bound the log: a
 late-relayed entry appends below it, and where the walk cannot reach it, skipping the lookup re-logs every
-re-delivery, which peers forward back (harper-pro#1306, `replicatedDeleteRedelivery.test.js`). `Table.commit`'s out-of-order reconciliation also
+re-delivery, which peers forward back (harper-pro#1306, `replicatedDeleteRedelivery.test.js`).
+
+Finding that first entry descends every segment of the log, so for a write that names its origin
+`RocksTransactionLogStore.oldestEntryKey` remembers it per log. **A remembered key is used only while no segment
+has left a log**, since a purge can lower the first entry as well as raise it (a late-relayed entry can head the
+next segment), and a key that is too high skips the lookup for a key below the floor. The stamp is rocksdb-js's
+process-wide removal count (`_segmentRemovals`), which a purge on any thread moves; it is read on that log before
+the probe, so a purge is wholly before the stamp or leaves it stale. An empty log is never remembered: its first
+append changes the answer with no segment removed. A write with no origin id probes the merged range every time
+(`auditDedupOldestEntry.test.js`).
+
+`Table.commit`'s out-of-order reconciliation also
 reads the floor before entering the audit walk (harper#2642). The walk terminates at the incoming write only by
 reaching an audit entry at or below its version, so below the floor it cannot — it runs the whole
 retained chain, one RocksDB end-of-log scan per step, to an outcome the floor already determines.
