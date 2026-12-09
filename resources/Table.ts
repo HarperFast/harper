@@ -2381,8 +2381,8 @@ type SubscriberState = {
 	/** Events sent through `sendSubscriptionEvent`: while it replays, less what is queued, what the consumer took. */
 	replaySent: number;
 	/** How far live events held during the replay have outrun what the consumer took, as of `pendingTaken`. */
-	pendingLag?: number;
-	pendingTaken?: number;
+	pendingLag: number;
+	pendingTaken: number;
 };
 
 type ProgressState = {
@@ -11058,6 +11058,8 @@ export function makeTable(options): TableResourceClass {
 				endsAtReload: inBand && !resendCoversScope,
 				queueLimit: (request as any)[UNLIMITED_QUEUE] === true ? Infinity : subscriptionQueueLimit(),
 				replaySent: 0,
+				pendingLag: 0,
+				pendingTaken: 0,
 			};
 			const { getFullRecord, includeSuperseded } = state;
 			const resnapshotsReload = !request.rawEvents && databaseName !== 'system';
@@ -11786,10 +11788,7 @@ export function makeTable(options): TableResourceClass {
 				}
 				// a resumed record's history goes out unpaced, and counting it would close the subscription on every reconnect
 				const taken = state.replaySent - (subscription.queue?.length ?? 0);
-				subscription.limitQueued(
-					state.queueLimit,
-					Math.max(0, (state.pendingLag ?? 0) - (taken - (state.pendingTaken ?? 0)))
-				);
+				subscription.limitQueued(state.queueLimit, Math.max(0, state.pendingLag - (taken - state.pendingTaken)));
 				if (state.reloadPending) scheduleReloadResnapshot(state);
 				settleResume?.(isActive());
 				if (state.reportingProgress) goLive(subscription);
@@ -13625,7 +13624,7 @@ export function makeTable(options): TableResourceClass {
 				// behind: the replay has nothing for it yet (a history it is still collecting, rows its filter hides)
 				const queued = this.queue?.length ?? 0;
 				const taken = state.replaySent - queued;
-				state.pendingLag = Math.max(0, (state.pendingLag ?? 0) - (taken - (state.pendingTaken ?? 0)));
+				state.pendingLag = Math.max(0, state.pendingLag - (taken - state.pendingTaken));
 				state.pendingTaken = taken;
 				if (queued > 0 && ++state.pendingLag > state.queueLimit) {
 					state.pendingRealTimeQueue.length = 0;
