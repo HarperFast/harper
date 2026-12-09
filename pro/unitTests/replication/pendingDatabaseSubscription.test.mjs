@@ -2,8 +2,12 @@ import assert from 'node:assert';
 import {
 	activeDatabaseSubscription,
 	createPendingDatabaseSubscription,
+	databaseSubscriptionClosed,
 	expirePendingDatabaseSubscription,
+	registeredDatabaseSubscription,
 	resolveSendSubscriptionSetup,
+	retireClosedDatabaseSubscriptions,
+	retireDatabaseSubscription,
 	subscriptionForConnection,
 	subscriptionForDatabase,
 } from '#src/pro/replication/replicationConnection';
@@ -145,5 +149,82 @@ describe('persistent setup mismatch', () => {
 		assert.strictEqual(new Set(placeholders).size, 5);
 		assert.strictEqual(subscriptions.has('db1'), false);
 		assert.strictEqual(await whenAllSettled(placeholders), 'settled');
+	});
+});
+
+describe('a subscription whose stores closed', () => {
+	const registered = (status, legacy = false) => {
+		const auditStore = legacy ? { status } : { rootStore: { status } };
+		const subscription = { auditStore, send() {}, closes: 0 };
+		subscription.close = () => subscription.closes++;
+		return subscription;
+	};
+
+	it('is closed once its audit root reports closing or closed, including a legacy root with no rootStore', () => {
+		assert.strictEqual(databaseSubscriptionClosed(registered('open')), false);
+		assert.strictEqual(databaseSubscriptionClosed(registered('closing')), true);
+		assert.strictEqual(databaseSubscriptionClosed(registered('closed')), true);
+		assert.strictEqual(databaseSubscriptionClosed(registered('closed', true)), true);
+		assert.strictEqual(databaseSubscriptionClosed(registered('open', true)), false);
+		assert.strictEqual(databaseSubscriptionClosed({ send() {} }), false);
+		assert.strictEqual(databaseSubscriptionClosed(undefined), false);
+		assert.strictEqual(databaseSubscriptionClosed(createPendingDatabaseSubscription('db1', new Map())), false);
+	});
+
+	it('is retired once: marked and unregistered before its queue closes', () => {
+		const subscription = registered('closed');
+		const subscriptions = new Map([['db1', subscription]]);
+		subscription.close = () => {
+			subscription.closes++;
+			assert.strictEqual(subscription.retired, true);
+			assert.strictEqual(subscriptions.has('db1'), false);
+		};
+
+		retireDatabaseSubscription('db1', subscription, subscriptions);
+		retireDatabaseSubscription('db1', subscription, subscriptions);
+
+		assert.strictEqual(subscription.closes, 1);
+		assert.strictEqual(activeDatabaseSubscription(subscription), undefined);
+	});
+
+	it('leaves a replacement registered under its name alone', () => {
+		const stale = registered('closed');
+		const replacement = registered('open');
+		const subscriptions = new Map([['db1', replacement]]);
+
+		retireDatabaseSubscription('db1', stale, subscriptions);
+
+		assert.strictEqual(subscriptions.get('db1'), replacement);
+		assert.strictEqual(stale.closes, 1);
+	});
+
+	it('is swept out of the registry without touching open subscriptions or placeholders', () => {
+		const subscriptions = new Map();
+		const open = registered('open');
+		const closed = registered('closed');
+		subscriptions.set('open', open);
+		subscriptions.set('closed', closed);
+		const placeholder = createPendingDatabaseSubscription('pending', subscriptions);
+
+		retireClosedDatabaseSubscriptions(subscriptions);
+
+		assert.deepStrictEqual([...subscriptions.keys()], ['open', 'pending']);
+		assert.strictEqual(subscriptions.get('pending'), placeholder);
+		assert.strictEqual(closed.retired, true);
+		assert.strictEqual(open.retired, undefined);
+	});
+
+	it('is never returned by a lookup, which registers a placeholder in its place', () => {
+		const closed = registered('closed');
+		const subscriptions = new Map([['db1', closed]]);
+
+		assert.strictEqual(registeredDatabaseSubscription('db1', subscriptions), undefined);
+		assert.strictEqual(closed.retired, true);
+		const alsoClosed = registered('closed');
+		subscriptions.set('db1', alsoClosed);
+		const placeholder = subscriptionForDatabase('db1', subscriptions);
+		assert.ok(placeholder.then);
+		assert.strictEqual(alsoClosed.retired, true);
+		assert.strictEqual(subscriptions.get('db1'), placeholder);
 	});
 });
