@@ -1,5 +1,3 @@
-// The RocksDB retention pass re-arms by what it left behind: a purge reads each segment an earlier process wrote,
-// within a time budget, so after a restart one pass removes only part of a backlog (audit-retention.md).
 const assert = require('node:assert');
 const { fork } = require('node:child_process');
 const { mkdtempSync, readdirSync, rmSync, utimesSync } = require('node:fs');
@@ -13,17 +11,19 @@ const {
 const { removeStorageReclamation } = require('#src/server/storageReclamation');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { RocksDatabase } = require('../rocksdbBindings.mts').rocksdbBindings();
+const { setTimeout: delay } = require('node:timers/promises');
+const { waitFor } = require('../waitFor');
 
 const HOUR_MS = 3_600_000;
 const SHORT_DELAY = 10_000;
-// a tenth of the retention, which is what the loop holds when nothing is behind
 const CADENCE = HOUR_MS / 10;
 
 /**
- * A store whose logs hold flushed segments last written two hours ago, by a handle that has since closed: the
- * reopened store learns their ages from disk and has not read them. Each entry fills its own segment.
+ * A store whose logs hold flushed segments last written `hoursAgo`, by a handle that has since closed: the
+ * reopened store learns their ages from disk and has not read them. Each entry fills its own segment, and
+ * `hoursAgo` can give a segment's age by its position in the log.
  */
-async function storeWithAgedSegments(logs) {
+async function storeWithAgedSegments(logs, hoursAgo = () => 2) {
 	const scratch = mkdtempSync(join(tmpdir(), 'harper-audit-catch-up-'));
 	const writer = new RocksDatabase(scratch, { transactionLogMaxSize: 128 }).open();
 	try {
@@ -41,9 +41,12 @@ async function storeWithAgedSegments(logs) {
 	} finally {
 		writer.close();
 	}
-	const agedAt = (Date.now() - 2 * HOUR_MS) / 1000;
-	for (const name of Object.keys(logs))
-		for (const file of segmentsOf(scratch, name)) utimesSync(join(logDirectory(scratch, name), file), agedAt, agedAt);
+	for (const name of Object.keys(logs)) {
+		segmentsOf(scratch, name).forEach((file, position) => {
+			const agedAt = (Date.now() - hoursAgo(position) * HOUR_MS) / 1000;
+			utimesSync(join(logDirectory(scratch, name), file), agedAt, agedAt);
+		});
+	}
 	return scratch;
 }
 
@@ -52,7 +55,9 @@ function logDirectory(scratch, name) {
 }
 
 function segmentsOf(scratch, name) {
-	return readdirSync(logDirectory(scratch, name)).filter((file) => file.endsWith('.txnlog'));
+	return readdirSync(logDirectory(scratch, name))
+		.filter((file) => file.endsWith('.txnlog'))
+		.sort((a, b) => parseInt(a) - parseInt(b));
 }
 
 describe('RocksDB audit cleanup catches up on a backlog', function () {
@@ -75,9 +80,9 @@ describe('RocksDB audit cleanup catches up on a backlog', function () {
 		setAuditRetention(configuredAuditRetention, 10_000);
 	});
 
-	/** Opens the aged store with `purgeLogs` replaced by `purge`, and returns a function that runs one pass. */
-	async function agedStore(logs, purge, shortDelay = SHORT_DELAY) {
-		const scratch = await storeWithAgedSegments(logs);
+	/** Opens an aged store with `purgeLogs` replaced by `purge`, which is handed the options and the real purge. */
+	async function agedStore(logs, purge, { shortDelay = SHORT_DELAY, hoursAgo } = {}) {
+		const scratch = await storeWithAgedSegments(logs, hoursAgo);
 		scratches.push(scratch);
 		const rootStore = new RocksDatabase(scratch, { transactionLogMaxSize: 128 }).open();
 		for (const name of Object.keys(logs))
@@ -92,7 +97,7 @@ describe('RocksDB audit cleanup catches up on a backlog', function () {
 		setAuditRetention(HOUR_MS, shortDelay);
 		const store = openAuditStore(rootStore);
 		opened.push({ store, rootStore, scratch });
-		// an explicit delay only brings the pass forward: the pass then chooses the delay of the one after it
+		// an explicit delay only brings a pass forward: the pass still chooses the delay of the one after it
 		const pass = async () => {
 			await store.scheduleAuditCleanup(1);
 			return store.auditCleanupDelay;
@@ -125,26 +130,41 @@ describe('RocksDB audit cleanup catches up on a backlog', function () {
 		assert.deepStrictEqual([await pass(), await pass()], [10_000, 20_000], 'a failed pass counts as an empty one');
 	});
 
+	it('recognizes progress from the paths a real purge returns', async function () {
+		const purges = [];
+		const { pass, scratch } = await agedStore(
+			{ behind: 4 },
+			(options, purge) => {
+				// the first two passes each reach only part of the backlog, as a cut-short scan does
+				const reach = [2.75, 2.25][purges.length];
+				const purged = purge(reach ? { ...options, before: Date.now() - reach * HOUR_MS } : options);
+				purges.push(purged);
+				return purged;
+			},
+			{ hoursAgo: (position) => [3, 2.5, 2, 2][position] }
+		);
+		assert.deepStrictEqual([await pass(), await pass()], [SHORT_DELAY, SHORT_DELAY]);
+		assert.deepStrictEqual(
+			purges.map((purged) => purged.length),
+			[1, 1],
+			'precondition: each pass purged one segment and left the rest'
+		);
+		assert.strictEqual(segmentsOf(scratch, 'behind').length, 2);
+		assert.strictEqual(await pass(), CADENCE, 'and the pass that removes the rest returns to the retention cadence');
+		assert.deepStrictEqual(segmentsOf(scratch, 'behind'), []);
+	});
+
 	it('does not count a purge from a log that is no longer behind as progress', async function () {
-		const { pass, scratch } = await agedStore({ behind: 2, healthy: 2 }, (options, purge) => {
-			// only the healthy log's files go: the other log keeps every aged segment
-			return purge({ ...options, name: 'healthy' });
-		});
+		const { pass, scratch } = await agedStore({ behind: 2, healthy: 2 }, (options, purge) =>
+			purge({ ...options, name: 'healthy' })
+		);
 		const first = await pass();
 		assert.deepStrictEqual(segmentsOf(scratch, 'healthy'), [], 'precondition: the healthy log was purged');
 		assert.strictEqual(segmentsOf(scratch, 'behind').length, 2);
 		assert.deepStrictEqual([first, await pass(), await pass()], [10_000, 20_000, 40_000]);
 	});
 
-	it('returns to the retention cadence once no aged segment is left', async function () {
-		let purged;
-		const { pass, scratch } = await agedStore({ behind: 3 }, (options, purge) => (purged = purge(options)));
-		assert.strictEqual(await pass(), CADENCE);
-		assert.strictEqual(purged.length, 3, 'precondition: the pass removed the backlog');
-		assert.deepStrictEqual(segmentsOf(scratch, 'behind'), []);
-	});
-
-	it('keeps the retention cadence, and its backoff, when the log ages cannot be read', async function () {
+	it('keeps the retention cadence, and its backoff, when no log age can be read', async function () {
 		let purged = [];
 		let failAgeRead = false;
 		let afterPurge = false;
@@ -172,33 +192,106 @@ describe('RocksDB audit cleanup catches up on a backlog', function () {
 		assert.strictEqual(await pass(), 40_000, 'the unreadable passes left the backoff where it was');
 	});
 
-	it('spaces catch-up passes by the time passes block the thread, across stores', async function () {
-		const blockFor = 100;
-		const slow = await agedStore(
-			{ behind: 2 },
-			() => {
-				const until = performance.now() + blockFor;
-				while (performance.now() < until);
-				return [join(logDirectory(slow.scratch, 'behind'), '1.txnlog')];
-			},
-			10
-		);
-		const quick = await agedStore({ behind: 2 }, () => [join(logDirectory(quick.scratch, 'behind'), '1.txnlog')], 10);
-		const afterSlowPass = await slow.pass();
-		assert.ok(afterSlowPass >= 4 * blockFor, `a pass that blocked ${blockFor}ms re-armed after ${afterSlowPass}ms`);
-		assert.ok(afterSlowPass <= CADENCE);
-		const afterQuickPass = await quick.pass();
-		assert.ok(afterQuickPass > blockFor, `another store's pass re-armed ${afterQuickPass}ms after the slow one`);
+	it("still acts on one log's backlog when another log's age cannot be read", async function () {
+		let afterPurge = false;
+		const { pass, rootStore } = await agedStore({ behind: 2, unreadable: 2 }, () => {
+			afterPurge = true;
+			return [];
+		});
+		const useLog = rootStore.useLog;
+		rootStore.useLog = function (name) {
+			const log = useLog.call(this, name);
+			if (name !== 'unreadable' || !afterPurge) return log;
+			return {
+				getStats() {
+					throw new Error('stats unavailable');
+				},
+			};
+		};
+		const delays = [];
+		for (let i = 0; i < 3; i++) {
+			delays.push(await pass());
+			afterPurge = false;
+		}
+		assert.deepStrictEqual(delays, [10_000, 20_000, 40_000]);
+	});
+
+	describe('across stores on one thread', function () {
+		let passes;
+		const passesOf = (name) => passes.filter((pass) => pass.name === name);
+		const blocksFor = (name, blockFor) =>
+			function () {
+				const started = performance.now();
+				while (performance.now() < started + blockFor);
+				passes.push({ name, started, freeFrom: performance.now() + 4 * blockFor });
+				return [join(this.path, 'transaction_logs', 'behind', '1.txnlog')];
+			};
+		// Neither store is driven: each loop arms itself at open and re-arms after every pass. A store's first
+		// pass is armed before it knows of a backlog and waits for nothing.
+		async function slowAndQuickStores(shortDelay) {
+			passes = [];
+			const slow = await agedStore({ behind: 2 }, blocksFor('slow', 60), { shortDelay });
+			const quick = await agedStore({ behind: 2 }, blocksFor('quick', 0), { shortDelay });
+			return { slow, quick };
+		}
+		function assertThreadWasFree(pass) {
+			const earlier = passes.slice(0, passes.indexOf(pass));
+			const freeFrom = Math.max(...earlier.map((other) => other.freeFrom));
+			// a timer can fire a millisecond early
+			assert.ok(
+				pass.started >= freeFrom - 2,
+				`a ${pass.name} pass started ${Math.round(freeFrom - pass.started)}ms before the thread had its idle time`
+			);
+		}
+
+		it('holds a catch-up pass until the thread has been free for four times as long as the last pass blocked it', async function () {
+			const { slow, quick } = await slowAndQuickStores(10);
+			// without the wait on the WAL sync, a pass purges in the turn that let it through
+			for (const { rootStore } of [slow, quick]) rootStore.syncWal = async () => {};
+			await waitFor(() => passesOf('slow').length >= 3 && passesOf('quick').length >= 3, {
+				timeout: 30_000,
+				message: () => `passes ran as ${passes.map((pass) => pass.name)}`,
+			});
+			for (const name of ['slow', 'quick']) passesOf(name).slice(1).forEach(assertThreadWasFree);
+		});
+
+		it('lets no other store start a catch-up pass while one waits on its WAL sync', async function () {
+			const shortDelay = 200;
+			const { quick } = await slowAndQuickStores(shortDelay);
+			let held = false;
+			let release;
+			const syncWal = quick.rootStore.syncWal;
+			quick.rootStore.syncWal = async function () {
+				// the quick store's second pass, the first one its loop armed to drain the backlog
+				if (!held && passesOf('quick').length > 0) {
+					held = true;
+					await new Promise((resolve) => (release = resolve));
+				}
+				return syncWal.call(this);
+			};
+			await waitFor(() => release, { timeout: 30_000, message: 'the quick store never reached its WAL sync' });
+			const quickBefore = passesOf('quick').length;
+			const slowBefore = passesOf('slow').length;
+			// For half the time a pass that was let through holds the thread: a slow pass let through in that
+			// time would block the thread until just before the held pass purges.
+			await delay(shortDelay / 2);
+			release();
+			await waitFor(() => passesOf('quick').length > quickBefore && passesOf('slow').length > slowBefore, {
+				timeout: 30_000,
+				message: () => `passes ran as ${passes.map((pass) => pass.name)}`,
+			});
+			for (const name of ['slow', 'quick']) passesOf(name).slice(1).forEach(assertThreadWasFree);
+		});
 	});
 
 	describe('against the native scan budget', function () {
-		const AGED_SEGMENTS = 300;
+		const AGED_SEGMENTS = 600;
 		let children = [];
 
 		afterEach(async function () {
-			for (const { child, exited } of children.splice(0)) {
-				if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-				await exited;
+			for (const { child, settled } of children.splice(0)) {
+				if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+				await settled;
 			}
 		});
 
@@ -207,21 +300,24 @@ describe('RocksDB audit cleanup catches up on a backlog', function () {
 				stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
 				env: { ...process.env, ROCKSDB_JS_PURGE_SCAN_MS: String(scanBudget) },
 			});
-			const exited = new Promise((resolve) => child.once('exit', resolve));
-			children.push({ child, exited });
+			// a child that failed to spawn emits 'error' and never 'exit'
+			const settled = new Promise((resolve) => child.once('exit', resolve).once('error', resolve));
+			children.push({ child, settled });
 			let stderr = '';
 			child.stderr.on('data', (chunk) => (stderr = (stderr + chunk).slice(-8192)));
 			return new Promise((resolve, reject) => {
 				const timer = setTimeout(() => reject(new Error(`child timed out: ${stderr}`)), 150_000);
+				const fail = (error) => {
+					clearTimeout(timer);
+					reject(error);
+				};
 				child.once('message', (message) => {
 					clearTimeout(timer);
 					if (message.type === 'error') reject(new Error(message.message));
 					else resolve(message.result);
 				});
-				child.once('exit', (code, signal) => {
-					clearTimeout(timer);
-					reject(new Error(`child exited ${code}/${signal}: ${stderr}`));
-				});
+				child.once('error', fail);
+				child.once('exit', (code, signal) => fail(new Error(`child exited ${code}/${signal}: ${stderr}`)));
 			});
 		}
 
@@ -236,6 +332,7 @@ describe('RocksDB audit cleanup catches up on a backlog', function () {
 			// The budget also pays for the stat of every candidate ahead of the first read, so which budget lets a
 			// pass purge depends on the machine. Each run is a restart: it stops once several passes in a row purge
 			// nothing (the stalled case, tested below), and the next takes the rest with twice the budget.
+			const shortDelay = 5;
 			const runs = [];
 			for (let scanBudget = 1; scanBudget <= 128 && agedLeft().length > 0; scanBudget *= 2) {
 				runs.push(
@@ -243,7 +340,7 @@ describe('RocksDB audit cleanup catches up on a backlog', function () {
 						dir: scratch,
 						log: 'backlog',
 						retention: HOUR_MS,
-						shortDelay: 5,
+						shortDelay,
 						agedSegments: agedLeft().length,
 						giveUpAfterEmptyPasses: 3,
 					})
@@ -257,12 +354,14 @@ describe('RocksDB audit cleanup catches up on a backlog', function () {
 				`precondition: no one pass could purge the backlog (passes purged ${purging.map((call) => call.purged)})`
 			);
 			for (const run of runs) {
+				assert.deepStrictEqual(
+					run.purgedFrom,
+					run.purgedFrom.map(() => run.logDirectory),
+					'purged files are reported under the directory the log stats name'
+				);
 				run.calls.forEach((call, index) => {
 					if (index > 0 && run.calls[index - 1].purged > 0)
-						assert.ok(
-							call.scheduledAfter < CADENCE / 10,
-							`a pass that purged was followed ${call.scheduledAfter}ms later, not at the cadence`
-						);
+						assert.strictEqual(call.scheduledAfter, shortDelay, 'a pass that purged was followed at the short delay');
 				});
 			}
 			const last = runs.at(-1);
@@ -297,14 +396,14 @@ describe('RocksDB audit cleanup catches up on a backlog', function () {
 				aged
 			);
 			const expected = [20, 40, 80, 160, 320, 320, 320];
-			const gaps = result.calls.slice(1).map((call, index) => call.at - result.calls[index].at);
+			assert.deepStrictEqual(
+				result.calls.slice(1).map((call) => call.scheduledAfter),
+				expected
+			);
 			result.calls.slice(1).forEach((call, index) => {
-				assert.ok(
-					call.scheduledAfter >= expected[index] && call.scheduledAfter <= cadence,
-					`pass ${index + 2} was scheduled ${call.scheduledAfter}ms out, expected ${expected[index]}ms: ${JSON.stringify(result.calls)}`
-				);
+				const gap = call.at - result.calls[index].at;
 				// a timer can fire a millisecond early
-				assert.ok(gaps[index] >= expected[index] - 2, `pass ${index + 2} ran ${gaps[index]}ms after the one before`);
+				assert.ok(gap >= expected[index] - 2, `pass ${index + 2} ran ${gap}ms after the one before`);
 			});
 		});
 	});
