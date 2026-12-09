@@ -274,6 +274,8 @@ function compareValues(a: unknown, b: unknown): number {
 	if (typeof a === 'number' && typeof b === 'number') return a - b;
 	if (typeof a === 'string' && typeof b === 'string') return a < b ? -1 : a > b ? 1 : 0;
 	if (typeof a === 'bigint' || typeof b === 'bigint') {
+		// as for two numbers, NaN leaves the incumbent in place
+		if (typeof a === 'number' || typeof b === 'number') return compareNumeric(a as number, b as number);
 		const order = compareWithBigint(a, b);
 		if (order === order) return order;
 	} else {

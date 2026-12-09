@@ -29,6 +29,8 @@ const MAX_WRITTEN_SCALE = 400;
 const SHORTEST_SCALED = 10n ** BigInt(MAX_WRITTEN_SCALE);
 const NATIVE_SCAN_LIMIT = 100_000;
 
+let scansLeft = 0;
+
 export function isBigintSpelling(text: string): boolean {
 	return BIGINT_SPELLING.test(text.trim());
 }
@@ -48,7 +50,7 @@ export function readText(text: string): TextReading {
 	return { text, n, blank: n === 0 && text.trim() === '' };
 }
 
-/** Order of a bigint against the number a string spells, read exactly; NaN when it spells none. */
+/** NaN when the string spells no number. */
 export function compareBigintToText(big: bigint, reading: TextReading): number {
 	if (reading.n !== reading.n) return Number.NaN;
 	const spelled = reading.spelled === undefined ? (reading.spelled = spell(reading.text.trim())) : reading.spelled;
@@ -137,7 +139,6 @@ export function compareValues(a: unknown, b: unknown, aText?: TextReading, bText
 	return as < bs ? -1 : as > bs ? 1 : 0;
 }
 
-/** `String(value)`, a bigint printing as the number equal to it does. */
 export function textOf(value: unknown): string {
 	return typeof value === 'bigint' ? (numberText(value) ?? value.toString()) : String(value);
 }
@@ -162,6 +163,7 @@ function ordinal(v: unknown): Numeric {
 
 /** `JSON.stringify(value)` for whatever that serializes; a bigint takes the key of the number equal to it. */
 export function valueKey(value: unknown): string {
+	scansLeft = NATIVE_SCAN_LIMIT;
 	return keyOf(value, '', undefined) ?? 'undefined';
 }
 
@@ -187,17 +189,16 @@ function keyOf(value: unknown, property: string | number, ancestors: object[] | 
 }
 
 // JSON.stringify reaches no bigint in such a value, and no toJSON but a Date's own, so its text is the walker's.
-// A cycle runs the scan to its limit, and the walker then reports it.
+// One key scans NATIVE_SCAN_LIMIT containers at most: a cycle spends them, and the walker then reports it.
 function serializesNatively(root: object): boolean {
 	let pending: object[] | undefined;
-	let scanned = 0;
 	for (let container: object | undefined = root; container !== undefined; container = pending?.pop()) {
 		if ((container as { toJSON?: unknown }).toJSON !== undefined) return false;
 		if (Array.isArray(container)) {
 			for (let i = 0; i < container.length; i++) {
 				const element: unknown = container[i];
 				if (isJsonScalar(element)) continue;
-				if (typeof element !== 'object' || ++scanned > NATIVE_SCAN_LIMIT) return false;
+				if (typeof element !== 'object' || --scansLeft < 0) return false;
 				(pending ??= []).push(element as object);
 			}
 			continue;
@@ -207,7 +208,7 @@ function serializesNatively(root: object): boolean {
 		for (const name in container) {
 			const member = (container as Record<string, unknown>)[name];
 			if (isJsonScalar(member)) continue;
-			if (typeof member !== 'object' || ++scanned > NATIVE_SCAN_LIMIT) return false;
+			if (typeof member !== 'object' || --scansLeft < 0) return false;
 			(pending ??= []).push(member as object);
 		}
 	}
