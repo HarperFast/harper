@@ -244,12 +244,12 @@ const ndjsonHandler = {
 				data,
 				(msg: any) => JSONStringify(msg) + '\n',
 				(error) => {
-					// thrown by a resource that forwards a subscription
 					if (!countsOverflow && error instanceof SubscriptionOverflowError) recordSubscriptionOverflow('ndjson');
 					return JSONStringify({ $harperStreamError: streamErrorRecord(error) }) + '\n';
 				},
 				request?.method === 'GET',
-				data instanceof IterableEventQueue ? isSubscriptionOverflow : undefined
+				// also a resource's generator that forwards a subscription with `yield*`
+				isSubscriptionOverflow
 			);
 		}
 		return JSONStringify(data) + '\n';
@@ -315,9 +315,7 @@ const eventStreamHandler = {
 			// a subscription delivers what it closes with as its last event
 			cursor
 				? (value) => value instanceof Error || (value !== undefined && Object.is(value, iterable.closedWith))
-				: iterable instanceof IterableEventQueue
-					? isSubscriptionOverflow
-					: undefined
+				: isSubscriptionOverflow
 		);
 	},
 	serialize: function (message) {
