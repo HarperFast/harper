@@ -63,17 +63,20 @@ describe('Remembered oldest entry of an origin log (out-of-order dedup guard)', 
 		return probes;
 	}
 
-	// from another thread, as the retention pass does
-	function purgeOnAnotherThread(before) {
-		return new Promise((resolve, reject) => {
+	// as the retention pass does
+	async function purgeOnAnotherThread(before) {
+		const { purged, removals } = await new Promise((resolve, reject) => {
 			const worker = new Worker(join(__dirname, 'auditDedupOldestEntry-thread.js'), {
 				workerData: { purgePath: rootStore.path, before },
 			});
-			let purged;
-			worker.once('message', (message) => (purged = message));
+			let result;
+			worker.once('message', (message) => (result = message));
 			worker.once('error', reject);
-			worker.once('exit', () => (purged ? resolve(purged) : reject(new Error('The purge worker reported nothing'))));
+			worker.once('exit', () => (result ? resolve(result) : reject(new Error('The purge worker reported nothing'))));
 		});
+		assert.ok(purged.length > 0, 'premise: the purge removed segments');
+		assert.equal(removals, purged.length, 'premise: the purge itself moved the removal count');
+		return purged;
 	}
 
 	/** A point in time that every segment written so far precedes and every later one follows. */

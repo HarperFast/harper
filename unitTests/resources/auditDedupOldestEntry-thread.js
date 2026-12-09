@@ -5,7 +5,11 @@ if (workerData?.purgePath) {
 	const { RocksDatabase } = require('../rocksdbBindings.mts').rocksdbBindings();
 	const rootStore = new RocksDatabase(workerData.purgePath).open();
 	try {
-		parentPort.postMessage(rootStore.purgeLogs({ before: workerData.before }));
+		// counted before this handle closes, so the test sees what the purge alone moved
+		const log = rootStore.useLog('local');
+		const removalsBefore = log._segmentRemovals();
+		const purged = rootStore.purgeLogs({ before: workerData.before });
+		parentPort.postMessage({ purged, removals: log._segmentRemovals() - removalsBefore });
 	} finally {
 		rootStore.close();
 	}

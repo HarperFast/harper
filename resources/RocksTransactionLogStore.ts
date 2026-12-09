@@ -229,7 +229,6 @@ export class RocksTransactionLogStore extends EventEmitter {
 	logById(nodeId: number) {
 		return nodeId > -1 ? (this.nodeLogs?.[nodeId] ?? this.loadLogs()[nodeId]) : undefined;
 	}
-	/** The log a read by origin id covers: that origin's own, or the local log for a local origin. */
 	private logToRead(nodeId: number): TransactionLog | undefined {
 		return this.logById(nodeId) ?? (this.isLocalOrigin(nodeId) ? this.log : undefined);
 	}
