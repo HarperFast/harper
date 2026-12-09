@@ -764,6 +764,17 @@ function settleElements(results: any[]): Promise<any[]> {
 	});
 }
 
+// The receiver a subscribe action is being called on, set only while the wrapper that loaded its record has
+// not yet returned from that synchronous run.
+let receiverLoadedInThisRun: object | undefined;
+/**
+ * Whether `resource` is being subscribed in the same synchronous run that loaded its record, so no commit on
+ * this thread has settled since the load. The load may still have read an earlier snapshot.
+ */
+export function loadedInThisRun(resource: object): boolean {
+	return receiverLoadedInThisRun === resource;
+}
+
 /**
  * This is responsible for arranging arguments in the main static methods and creating the appropriate context and default transaction wrapping
  * @param action
@@ -1031,7 +1042,7 @@ function transactional(
 			const resource = loadingResource ?? this.getResource(query, context, resourceOptions);
 			return resource.then
 				? resource.then(authorizeActionOnResource)
-				: promiseNormalize(authorizeActionOnResource(resource), resourceOptions);
+				: promiseNormalize(authorizeActionOnResource(resource, true), resourceOptions);
 		} else {
 			// start a transaction
 			return promiseNormalize(
@@ -1042,12 +1053,14 @@ function transactional(
 						method: options.method,
 					};
 					const resource = this.getResource(query, context, resourceOptions);
-					return resource.then ? resource.then(authorizeActionOnResource) : authorizeActionOnResource(resource);
+					return resource.then ? resource.then(authorizeActionOnResource) : authorizeActionOnResource(resource, true);
 				}),
 				resourceOptions
 			);
 		}
-		function authorizeActionOnResource(resource: ResourceInterface) {
+		function authorizeActionOnResource(resource: ResourceInterface, loadedNow = false) {
+			// true only until this synchronous run returns: anything later may follow a commit
+			let stillInLoadRun = loadedNow;
 			// For subscribe, register the resulting subscription for continuous re-authorization so it is
 			// terminated if the principal later loses access or its token expires (#1414). Non-subscribe
 			// actions run unchanged.
@@ -1064,8 +1077,16 @@ function transactional(
 				// than caller-owned target identity, preserves the static (target, message) signature when
 				// an override copies the target or delegates asynchronously after its own return settles.
 				if (loadAsInstance === false && options.method === 'publish') markStaticResourceInstance(resource);
-				const result = action(resource, query, context, data);
-				if (!isSubscribeAction) return result;
+				if (!isSubscribeAction) return action(resource, query, context, data);
+				let result: any;
+				if (stillInLoadRun) {
+					receiverLoadedInThisRun = resource;
+					try {
+						result = action(resource, query, context, data);
+					} finally {
+						receiverLoadedInThisRun = undefined;
+					}
+				} else result = action(resource, query, context, data);
 				return when(result, (subscription: any) =>
 					registerLiveSubscriptionForContext(subscription, resource, admittedTarget, selectedByCaller, context)
 				);
@@ -1081,7 +1102,9 @@ function transactional(
 				context.authorize = false;
 				query.checkPermission = true;
 			}
-			return resolveBody(data, collectForms, authorizeResolvedBody);
+			const authorized = resolveBody(data, collectForms, authorizeResolvedBody);
+			stillInLoadRun = false;
+			return authorized;
 			function authorizeResolvedBody(data: any) {
 				if (checkPermission) {
 					if (loadAsInstance !== false) {

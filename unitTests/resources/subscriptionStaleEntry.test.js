@@ -10,6 +10,7 @@ const { transaction } = require('#src/resources/transaction');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 
 describe('Single-record subscription entry read', () => {
+	const lmdb = process.env.HARPER_STORAGE_ENGINE === 'lmdb';
 	let StaleTable, GatedTable, sibling, duringAuthorization;
 	const siblingEvents = [];
 	before(async () => {
@@ -198,7 +199,7 @@ describe('Single-record subscription entry read', () => {
 		}
 	});
 
-	it('reads no entry for a live-only subscription', async () => {
+	it('reads the entry again unless its load was current and synchronous with the subscribe', async () => {
 		// broadcast first, so no live delivery of this write reads the entry while reads are counted
 		await broadcast('live-only', 'put', (context) => StaleTable.put('live-only', { name: 'v1' }, context));
 		const store = StaleTable.primaryStore;
@@ -210,8 +211,26 @@ describe('Single-record subscription entry read', () => {
 		};
 		const subscriptions = [];
 		try {
+			// LMDB shares one read snapshot across requests, so its load is never known to be current
+			const reused = lmdb ? 2 : 1;
 			subscriptions.push(await StaleTable.subscribe({ id: 'live-only', listener: () => {} }));
+			assert.strictEqual(reads, reused, "the wrapper's load, reused");
+			reads = 0;
+			const opening = {};
+			await transaction(opening, async () => {
+				subscriptions.push(await StaleTable.subscribe({ id: 'live-only', listener: () => {} }, opening));
+			});
+			assert.strictEqual(reads, reused, 'the load opened the read snapshot of the transaction it joined');
+			reads = 0;
+			subscriptions.push((await subscribeDuring('live-only', { listener: () => {} }, async () => {})).subscription);
 			assert.strictEqual(reads, 2, "the wrapper's load and the subscription's own read");
+			reads = 0;
+			const context = {};
+			await transaction(context, async () => {
+				await StaleTable.get('live-only-other', context);
+				subscriptions.push(await StaleTable.subscribe({ id: 'live-only', listener: () => {} }, context));
+			});
+			assert.strictEqual(reads, 2, 'the load read the snapshot an earlier read opened');
 			reads = 0;
 			const events = [];
 			subscriptions.push(

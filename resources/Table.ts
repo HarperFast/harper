@@ -71,7 +71,7 @@ import {
 } from './Resource.ts';
 import { settleBeforeDeadline, when, promiseNormalize } from '../utility/when.ts';
 import { CHECKS_BUDGET, EventLoopBudget, observePending } from '../utility/eventLoopBudget.ts';
-import { assertNestedQueryOptions, hasNestedQueryOptions } from './Resource.ts';
+import { assertNestedQueryOptions, hasNestedQueryOptions, loadedInThisRun } from './Resource.ts';
 import {
 	DatabaseTransaction,
 	getReadTransactionGuard,
@@ -3029,6 +3029,7 @@ export function makeTable(options): TableResourceClass {
 		return { key, descriptor };
 	}
 	const COMMIT_BASE_METHODS = new Set(['put', 'patch', 'delete']);
+	const SUBSCRIBE_METHODS = new Set(['subscribe', 'connect']);
 	const recordDbRead = actionRecorder('db-read', tableName, null);
 	// a covered row is read from its index entry, whose size the scan does not report
 	const recordCoveredRead = databaseName !== 'system' ? () => recordDbRead(1) : undefined;
@@ -3144,6 +3145,7 @@ export function makeTable(options): TableResourceClass {
 		#version?: number; // version of the record
 		#entry?: Entry; // the entry from the database
 		#entryLoaded = false;
+		#loadReadCurrent = false; // a subscribe's load opened its transaction's read snapshot, with no write staged
 		#savingOperation?: any; // operation for the record is currently being saved
 		#baseReadTxn?: any; // staging handle this instance's uncached pre-load read through
 		#baseReadEntry?: Entry; // what that read returned, reusable as the commit base only while it is still #entry
@@ -4406,6 +4408,11 @@ export function makeTable(options): TableResourceClass {
 			checkValidId(id);
 			try {
 				if (this.getRecord?.()) return this; // already loaded, don't reload, current version may have modifications
+				if (isRocksDB && SUBSCRIBE_METHODS.has(resourceOptions?.method)) {
+					// LMDB shares one read snapshot across requests, so its load is never known to be current
+					const link = txnForContext(request) as any;
+					this.#loadReadCurrent = !link.transaction && !(link.writes?.length > 0);
+				}
 				return loadRecord(
 					id as Id,
 					request,
@@ -11521,16 +11528,22 @@ export function makeTable(options): TableResourceClass {
 					let entry: Entry | undefined;
 					let localTime: number | undefined;
 					if (!(request.omitCurrent && startTime === undefined)) {
-						// Read once the listener is registered: a commit broadcast before that reached no listener, so only
-						// this read delivers it. The instance's own entry was loaded before authorization, and may be staged.
-						if (!isRocksDB) {
-							// a read of a closing LMDB store arms a reset timer that throws outside this subscription
-							const status = (primaryStore.rootStore ?? primaryStore).status;
-							if (status === 'closing' || status === 'closed') throw new DatabaseClosingError(databaseName);
-							// LMDB answers from the snapshot of an earlier read until its read transaction is reset
-							primaryStore.resetReadTxn?.();
+						if (this.#entryLoaded && this.#loadReadCurrent && loadedInThisRun(this)) {
+							// loaded from current committed state in this same synchronous run, so nothing was broadcast
+							// between the load and the listener
+							entry = this.#entry;
+						} else {
+							// Read once the listener is registered: a commit broadcast before that reached no listener, so
+							// only this read delivers it. The instance's own entry was loaded before authorization.
+							if (!isRocksDB) {
+								// a read of a closing LMDB store arms a reset timer that throws outside this subscription
+								const status = (primaryStore.rootStore ?? primaryStore).status;
+								if (status === 'closing' || status === 'closed') throw new DatabaseClosingError(databaseName);
+								// LMDB answers from the snapshot of an earlier read until its read transaction is reset
+								primaryStore.resetReadTxn?.();
+							}
+							entry = primaryStore.getEntry(thisId);
 						}
-						entry = primaryStore.getEntry(thisId);
 						localTime = entry?.localTime;
 						if (localTime === PENDING_LOCAL_TIME) {
 							// we can't use the pending commit because it doesn't have the local audit time yet,
