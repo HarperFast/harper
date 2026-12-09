@@ -278,7 +278,7 @@ Harper also starts in restore safe mode while any restore record cannot be read.
 A restore (<database>) has not published, so this boot starts in safe mode and loads no component. Finish it with restore_backup for that database: resume=true or another backup_id with on_restart=true, or, once it has stopped retrying, an ordinary restore; Harper restarts by itself once no restore keeps components off. cancel=true withdraws a restore that had not begun replacing the database.
 ```
 
-For an LMDB conflict, stop Harper if it is running, preserve the conflicting LMDB store and move it to a safe location before retrying or resuming. `cancel: true` withdraws a restart restore if one exists; if replacement has begun, cancellation leaves the database blocked and does not resolve the LMDB conflict.
+For an LMDB conflict, stop Harper if it is running, preserve the conflicting LMDB store and move it to a safe location before retrying or resuming. Move the database's directory under each blob root with the `.mdb` file: both databases use the same blob directories, and a restore with blobs replaces them. `cancel: true` withdraws a restart restore if one exists; if replacement has begun, cancellation leaves the database blocked and does not resolve the LMDB conflict.
 
 The operations API keeps running, so finish or withdraw the restore as [above](#failed-attempts). Once no restore keeps components off, Harper restarts by itself and loads them. An ordinary restore that does so reports `restarting: true` in its result. If you start Harper with `HARPER_SAFE_MODE` already set, Harper keeps your value, across its own restarts too, and does not log this message.
 

@@ -1678,7 +1678,9 @@ describe('rocksdbBackup', function () {
 						assert.throws(
 							() =>
 								assertTargetClaimable({ databaseDir: target, databaseName: 'lmdb-claim', inPlace }, '', preexisting),
-							(error) => error.statusCode === 409 && /Cannot claim.*LMDB/.test(error.message)
+							(error) =>
+								error.statusCode === 409 &&
+								/Cannot claim.*LMDB.*with this database's blob directories/.test(error.message)
 						);
 						assert.ok(!existsSync(target));
 					} finally {
@@ -1902,7 +1904,9 @@ describe('rocksdbBackup', function () {
 							const before = await lmdbFile(targetDir, populated);
 							await assert.rejects(
 								validateRestoreBackup({ ...SU, database: source, backup_id: backupId, target_database: target }),
-								(error) => error.statusCode === 409 && /Cannot claim.*LMDB/.test(error.message)
+								(error) =>
+									error.statusCode === 409 &&
+									/Cannot claim.*LMDB.*with this database's blob directories/.test(error.message)
 							);
 							await assert.rejects(
 								mode === 'offline'
@@ -1914,7 +1918,9 @@ describe('rocksdbBackup', function () {
 											...(inPlace ? {} : { target_database: target }),
 											...(mode === 'on_restart' ? { on_restart: true } : {}),
 										}),
-								(error) => error.statusCode === 409 && /Cannot claim.*LMDB/.test(error.message)
+								(error) =>
+									error.statusCode === 409 &&
+									/Cannot claim.*LMDB.*with this database's blob directories/.test(error.message)
 							);
 							assert.ok(!existsSync(targetDir), 'no RocksDB directory');
 							assert.deepStrictEqual(readFileSync(`${targetDir}.mdb`), before);
