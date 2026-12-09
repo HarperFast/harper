@@ -67,7 +67,7 @@ let licenseWarningIntervalId: NodeJS.Timeout | undefined;
 let unlicensedHeaderRefreshIntervalId: NodeJS.Timeout | undefined;
 let startedOnMainThread = false;
 let usageRecording: Promise<void> = Promise.resolve();
-const rejectedLicenses = new Map<string, unknown>();
+const rejectedLicenses = new Map<string, string>();
 const LICENSE_NAG_PERIOD = 600000; // ten minutes
 const UNLICENSED_HEADER_REFRESH_PERIOD = 60000;
 const UNLICENSED_HEADER: [string, string] = [
@@ -187,7 +187,7 @@ export async function installUsageLicense(license: string, publicKey?: KeyObject
 	return databases.system.hdb_license.patch(id, signedFields);
 }
 
-/** A row installed before the signed license was stored has nothing to check, and counts as stored. */
+/** A row installed before 5.5 has no signed license to verify, and is read as it is. */
 function readLicense(row: StoredLicense, publicKey?: KeyObject): UsageLicense | undefined {
 	if (row.license == null) return row;
 	let signedLicense: ValidatedLicense;
@@ -196,12 +196,14 @@ function readLicense(row: StoredLicense, publicKey?: KeyObject): UsageLicense | 
 		if (signedLicense.id !== row.id) throw new InvalidLicenseError(`License is signed for ${signedLicense.id}`);
 	} catch (error) {
 		// every thread reads the licenses each minute
-		if (rejectedLicenses.get(row.id) !== row.license) {
-			rejectedLicenses.set(row.id, row.license);
+		const rejectedLicense = String(row.license);
+		if (rejectedLicenses.get(row.id) !== rejectedLicense) {
+			rejectedLicenses.set(row.id, rejectedLicense);
 			logger.warn?.(`Ignoring usage license ${row.id}, its stored license does not verify:`, error.message);
 		}
 		return undefined;
 	}
+	rejectedLicenses.delete(row.id);
 	const license: StoredLicense = {
 		...signedLicense,
 		__createdtime__: row.__createdtime__,
@@ -340,6 +342,7 @@ async function loadLicenseFile(filePath: string) {
 	try {
 		await installUsageLicense(encodedLicense);
 	} catch (err) {
-		logger.error?.('Failed to install usage license from file:', filePath, err);
+		if (err instanceof ExistingLicenseError) logger.trace?.('Usage license from file is already installed:', filePath);
+		else logger.error?.('Failed to install usage license from file:', filePath, err);
 	}
 }
