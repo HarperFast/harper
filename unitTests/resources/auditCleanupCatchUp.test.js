@@ -255,6 +255,21 @@ describe('RocksDB audit cleanup catches up on a backlog', function () {
 			const quick = await agedStore({ behind: 2 }, blocksFor('quick', 0), { shortDelay });
 			return { slow, quick };
 		}
+		/**
+		 * Parks the store's second pass, the first one its loop arms to drain the backlog, in its WAL sync, and
+		 * resolves with the function that lets it go once the pass is there.
+		 */
+		async function holdSecondSync({ rootStore }) {
+			let release;
+			let held;
+			rootStore.syncWal = async function () {
+				if (held || passesOf('quick').length === 0) return;
+				held = new Promise((resume) => (release = resume));
+				await held;
+			};
+			await waitFor(() => release, { timeout: 30_000, message: 'the pass never reached its WAL sync' });
+			return release;
+		}
 		function assertThreadWasFree(pass) {
 			const earlier = passes.slice(0, passes.indexOf(pass));
 			const freeFrom = Math.max(...earlier.map((other) => other.freeFrom));
@@ -280,18 +295,7 @@ describe('RocksDB audit cleanup catches up on a backlog', function () {
 			const shortDelay = 400;
 			const { slow, quick } = await slowAndQuickStores(shortDelay);
 			slow.rootStore.syncWal = async () => {};
-			let release;
-			let held;
-			const reachedSync = new Promise((resolve) => {
-				quick.rootStore.syncWal = async function () {
-					// the quick store's second pass, the first one its loop armed to drain the backlog
-					if (held || passesOf('quick').length === 0) return;
-					held = new Promise((resume) => (release = resume));
-					resolve();
-					await held;
-				};
-			});
-			await reachedSync;
+			const release = await holdSecondSync(quick);
 			const quickBefore = passesOf('quick').length;
 			const slowBefore = passesOf('slow').length;
 			// For a quarter of the time a pass that was let through holds the thread: a slow pass let through in
@@ -306,19 +310,10 @@ describe('RocksDB audit cleanup catches up on a backlog', function () {
 		});
 
 		it('purges nothing in a pass whose WAL sync another pass overtook', async function () {
-			const { slow, quick } = await slowAndQuickStores(100);
+			// the idle time the slow pass leaves owed ends before the held pass's own hold would
+			const { slow, quick } = await slowAndQuickStores(400);
 			slow.rootStore.syncWal = async () => {};
-			let release;
-			let held;
-			const reachedSync = new Promise((resolve) => {
-				quick.rootStore.syncWal = async function () {
-					if (held || passesOf('quick').length === 0) return;
-					held = new Promise((resume) => (release = resume));
-					resolve();
-					await held;
-				};
-			});
-			await reachedSync;
+			const release = await holdSecondSync(quick);
 			const quickBefore = passesOf('quick').length;
 			// an explicit pass waits for nothing, and blocks the thread for longer than the held pass reserved
 			await slow.pass();
