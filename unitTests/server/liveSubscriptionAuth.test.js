@@ -1191,6 +1191,33 @@ describe('liveSubscriptionAuth.ts registerLiveSubscription', () => {
 			assert.strictEqual(_liveSubscriptionCount(), 6, 'every subscription still authorizes');
 		});
 
+		it('rechecks a subscription whose handler sets the principal, and ends it when that principal loses read', async () => {
+			const noReadRole = readRole('handler_user_role');
+			noReadRole.permission.test.tables.ReauthDocs.read = false;
+			await testUtils.seedUsers([{ username: 'handler_user', active: true, role: readRole('handler_user_role') }]);
+			const handlerUser = await resolve('handler_user');
+			let fakeEnd;
+			const SignsIn = class extends Docs {
+				subscribe() {
+					// the handler establishes its own principal, after admission found none
+					this.getContext().user = handlerUser;
+					const fake = super.subscribe();
+					fakeEnd = fake.end;
+					return fake;
+				}
+			};
+			const context = {};
+			const subscription = await SignsIn.subscribe('topic', undefined, context);
+			handles.push({ unregister: () => subscription.end() });
+			assert.strictEqual(_liveSubscriptionCount(), 1, 'the subscription is registered for recheck');
+
+			await testUtils.seedUsers([{ username: 'handler_user', active: true, role: noReadRole }]);
+			await _sweepNow();
+
+			assert.strictEqual(_liveSubscriptionCount(), 0, 'losing read ends the subscription');
+			assert.strictEqual(fakeEnd.calls.length, 1);
+		});
+
 		it('revokes one subscriber sharing an admitted target, and keeps the others on it', async () => {
 			const noReadRole = readRole('shared_revoked_role');
 			noReadRole.permission.test.tables.ReauthDocs.read = false;

@@ -192,6 +192,43 @@ describe('admittedTargetSnapshot', () => {
 		assert.strictEqual(shared, 4);
 	});
 
+	it('reads a getter-backed property once, so the key and the snapshot agree', () => {
+		const getterTarget = (path, name, values) => {
+			let reads = 0;
+			const source = target(path);
+			Object.defineProperty(source, name, {
+				enumerable: true,
+				get: () => values[Math.min(reads++, values.length - 1)],
+			});
+			return { source, reads: () => reads };
+		};
+		// a select that changes between reads: the first read is what both the key and the snapshot hold
+		const shared = admittedTargetSnapshot(target('/getter', { select: ['a'] }));
+		const selectGetter = getterTarget('/getter', 'select', [['b'], ['a']]);
+		const fromSelect = admittedTargetSnapshot(selectGetter.source);
+		assert.strictEqual(selectGetter.reads(), 1);
+		assert.deepStrictEqual(fromSelect.select, ['b']);
+		assert.notStrictEqual(fromSelect, shared, 'a select read as b must not get the snapshot keyed for a');
+		// conditions that change between reads
+		const conditionsGetter = getterTarget('/getter-conditions', 'conditions', [
+			[{ attribute: 'x', value: 1 }],
+			[{ attribute: 'x', value: 2 }],
+		]);
+		const fromConditions = admittedTargetSnapshot(conditionsGetter.source);
+		assert.strictEqual(conditionsGetter.reads(), 1);
+		assert.strictEqual(fromConditions.conditions[0].value, 1);
+		assert.strictEqual(
+			admittedTargetSnapshot(target('/getter-conditions', { conditions: [{ attribute: 'x', value: 1 }] })),
+			fromConditions
+		);
+		// string conditions on the first read, an array after: never frozen, so someRelationshipPath can still rewrite it
+		const stringGetter = getterTarget('/getter-string', 'conditions', ['abc', [{ attribute: 'x', value: 1 }]]);
+		const fromString = admittedTargetSnapshot(stringGetter.source);
+		assert.strictEqual(stringGetter.reads(), 1);
+		assert.strictEqual(fromString.conditions, 'abc');
+		assert.ok(!Object.isFrozen(fromString));
+	});
+
 	it('copies a shared target as cloneRequestTarget would', () => {
 		const fixtures = [
 			target('/copy?a=1&b=2'),
@@ -213,7 +250,7 @@ describe('admittedTargetSnapshot', () => {
 		for (const fixture of fixtures) {
 			const snapshot = admittedTargetSnapshot(fixture);
 			assert.ok(Object.isFrozen(snapshot), 'the fixture should be shareable');
-			assert.deepStrictEqual(snapshot, cloneRequestTarget(fixture));
+			assert.deepStrictEqual(cloneRequestTarget(snapshot), cloneRequestTarget(fixture));
 			assert.strictEqual(snapshot.toString(), cloneRequestTarget(fixture).toString());
 		}
 	});

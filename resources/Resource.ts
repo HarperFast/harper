@@ -1051,8 +1051,10 @@ function transactional(
 			const runAction = (data: any) => {
 				// Capture the complete target after the initial allowRead has narrowed it, but before
 				// subscribe/connect implementations can mutate it. Every later recheck gets a fresh clone.
-				const admittedTarget =
-					isSubscribeAction && isReauthorized(context?.user) ? admittedTargetSnapshot(query) : undefined;
+				// shared only when admitted by a principal a recheck will re-read; a handler may still set one later
+				const admittedTarget = isSubscribeAction
+					? admittedTargetSnapshot(query, isReauthorized(context?.user))
+					: undefined;
 				// getResource creates a fresh receiver for this dispatch. Marking that receiver, rather
 				// than caller-owned target identity, preserves the static (target, message) signature when
 				// an override copies the target or delegates asynchronously after its own return settles.
@@ -1154,9 +1156,10 @@ function authorizeSearchResult(result: any, user: any) {
 /** @internal admissionKey encodes exactly what this copies, so a change here changes it too. */
 export function cloneRequestTarget(
 	source: any,
-	search: string | undefined = source instanceof URLSearchParams ? source.toString() : undefined
+	search: string | undefined = source instanceof URLSearchParams ? source.toString() : undefined,
+	Target: typeof RequestTarget = RequestTarget
 ): RequestTarget {
-	const clone = new RequestTarget(search);
+	const clone = new Target(search);
 	const seen = new WeakMap<object, any>();
 	const cloneValue = (value: any): any => {
 		if (value == null || typeof value !== 'object') return value;
@@ -1197,21 +1200,20 @@ const MAX_SHARED_SNAPSHOTS = 1024;
 const MAX_ADMISSION_KEY_LENGTH = 4096;
 
 /** @internal */
-export function admittedTargetSnapshot(query: any): RequestTarget {
+export function admittedTargetSnapshot(query: any, shareable = true): RequestTarget {
 	const search = query instanceof URLSearchParams ? query.toString() : undefined;
-	const key = admissionKey(query, search);
-	if (key === undefined) return cloneRequestTarget(query, search);
+	// the copy reads each property once; keying it rather than the query keeps a getter from making them disagree
+	const copy = cloneRequestTarget(query, search, AdmittedTarget);
+	// an own __proto__ was assigned through the setter, giving the copy a prototype deepFreeze would not reach
+	if (!shareable || Object.getPrototypeOf(copy) !== AdmittedTarget.prototype) return copy;
+	const key = admissionKey(copy, search);
+	if (key === undefined) return copy;
 	let snapshot = sharedSnapshots.get(key);
 	if (snapshot) {
 		if (key === newestSnapshotKey) return snapshot;
 		sharedSnapshots.delete(key);
 	} else {
-		snapshot = cloneRequestTarget(query, search);
-		// freezing leaves a URLSearchParams's entries writable through its methods; a route parameter of the same
-		// name already hides the method, and is the target's own data
-		for (const method of URL_SEARCH_PARAMS_WRITES) {
-			if (!Object.hasOwn(snapshot, method)) Object.defineProperty(snapshot, method, REFUSE_SHARED_WRITE);
-		}
+		snapshot = copy;
 		userRuntimeModule.deepFreeze(snapshot);
 		if (sharedSnapshots.size >= MAX_SHARED_SNAPSHOTS) sharedSnapshots.delete(sharedSnapshots.keys().next().value!);
 	}
@@ -1220,12 +1222,25 @@ export function admittedTargetSnapshot(query: any): RequestTarget {
 	return snapshot;
 }
 
-const URL_SEARCH_PARAMS_WRITES = ['append', 'delete', 'set'];
-const REFUSE_SHARED_WRITE: PropertyDescriptor = Object.freeze({
-	value() {
-		throw new TypeError('An admitted target shared between subscriptions is read-only');
-	},
-});
+function refuseAdmittedWrite(): never {
+	throw new TypeError('An admitted target is read-only; a recheck clones it');
+}
+
+/**
+ * Freezing leaves a URLSearchParams's entries writable through its methods, so an admitted target refuses them on
+ * its prototype; a route parameter of the same name is an own property that hides the method, and stays data.
+ */
+class AdmittedTarget extends RequestTarget {
+	append(_name: string, _value: string): never {
+		refuseAdmittedWrite();
+	}
+	delete(_name: string): never {
+		refuseAdmittedWrite();
+	}
+	set(_name: string, _value: string): never {
+		refuseAdmittedWrite();
+	}
+}
 
 interface AdmissionKeyBuilder {
 	source: any;
@@ -1393,8 +1408,7 @@ function registerLiveSubscriptionForContext(
 	const user: any = context?.user;
 	const username = user?.username;
 	securityUser ??= userRuntimeModule;
-	// a principal admitted with no user to recheck was authorized as no one, whoever its context names now
-	if (admittedTarget === undefined || !isReauthorized(user)) return subscription;
+	if (!isReauthorized(user)) return subscription;
 	// no subscription, or one already closed (a refused resume): nothing will be delivered to revoke
 	if (!subscription || typeof subscription !== 'object' || subscription.closed) return subscription;
 	const {
