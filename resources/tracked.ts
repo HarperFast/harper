@@ -523,7 +523,7 @@ function materializeArray(target) {
 	return collapsed;
 }
 const hasOwnProperty = Object.prototype.hasOwnProperty;
-/** The base a write resolves against when the key holds no record. Never stored or returned. */
+/** The base a write resolves against when the key holds no record. */
 export const NO_RECORD = Object.freeze({});
 // a data member named getRecord (JSON can carry one) does not make a value a tracked wrapper
 function isTracked(value) {
@@ -540,7 +540,6 @@ export function updateAndFreeze(target, changes = target.getChanges?.(), mergeOw
 	const absent = !target;
 	if (absent) {
 		if (!changes) return changes;
-		// no record is an empty base: an operation resolves against it rather than being stored as data
 		target = NO_RECORD;
 	}
 	if (isTracked(target) && target.constructor === Array && !Object.isFrozen(target)) {
@@ -589,7 +588,7 @@ export function updateAndFreeze(target, changes = target.getChanges?.(), mergeOw
 		}
 	}
 	if (mergedUpdatedObject) return Object.freeze(mergedUpdatedObject);
-	if (absent) return changes; // never the shared base
+	if (absent) return changes;
 	return isTracked(target) ? target.getRecord() : target;
 }
 /**
