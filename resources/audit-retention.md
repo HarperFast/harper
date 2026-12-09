@@ -268,7 +268,7 @@ pass therefore ends by asking which logs still hold a file old enough for it to 
 - none: the ordinary cadence;
 - a log that is still behind lost a file in this pass: `DEFAULT_AUDIT_CLEANUP_DELAY`;
 - logs are behind and none of them lost a file, or the pass threw: `stalledCleanupDelay`, which starts at
-  `DEFAULT_AUDIT_CLEANUP_DELAY`, doubles on each such pass and stops at the ordinary cadence. A segment
+  `DEFAULT_AUDIT_CLEANUP_DELAY`, doubles from the delay last applied and stops at the ordinary cadence. A segment
   the budget never covers, a backup's retention pin, an unflushed tail and a Windows sharing violation
   all end here: one ramp, then what they cost before.
 
@@ -277,28 +277,21 @@ log's routine purge would return a stuck log to the short delay every time it ro
 `stalledCleanupDelay` is not `auditCleanupDelay` for a like reason: the pressure handler's
 `scheduleAuditCleanup(100)` overwrites that field.
 
-The answer only schedules. The age is rocksdb-js's in-memory write time, while a purge stats the file,
-so the two can disagree; every pass still takes a fresh cutoff and raises and syncs the floor before it
-purges, and a pass the ages wrongly asked for purges nothing and backs off. A log whose age cannot be
-read is skipped, so it does not hide another log's backlog; when no readable log is behind and one was
-skipped, the ordinary cadence holds, unless the pass itself purged, and the backoff is left as it was.
+The answer only schedules. The age is rocksdb-js's in-memory write time, in whole milliseconds, while a
+purge stats the file, so the two can disagree; every pass still takes a fresh cutoff and raises and
+syncs the floor before it purges, and a pass the ages wrongly asked for purges nothing and backs off.
+`logsLeftBehind` allows a millisecond for that rounding; the boot purge's `hasPurgeableLogFile` does
+not, because its answer costs a flush. A log whose age cannot be read is skipped, so it does not hide
+another log's backlog, and while one is skipped any purge counts as progress (it may be that log's)
+without clearing the backoff; with no purge and no readable log behind, the ordinary cadence holds.
 
-A pass blocks its thread while it raises the floor and purges (the scan budget is per log), and the
-maintenance owner also serves requests. So every pass sets `threadIdleUntil`, a per-thread time
-`CATCH_UP_IDLE_RATIO` times its blocking past its end, and a pass the loop armed to drain a backlog
-checks it when its timer fires (`startCleanupPass`), waiting out the rest. Checking only when the pass
-is armed would miss a pass another store ran in between. A pass awaits its WAL sync before it purges,
-so one let through also holds other stores' catch-up passes back (`catchUpHeldUntil`) until it ends, or
-for `DEFAULT_AUDIT_CLEANUP_DELAY` if its sync takes longer: without that a second store let through
-during the sync would purge straight after it. After the sync the pass looks again: if another pass
-left the thread owed idle time meanwhile, or took the hold because this one's ran out, it purges nothing
-and re-arms at the short delay. Its floor is already raised, and the next pass purges behind it; a store
-never yields twice running, so two stores with slow syncs cannot keep each other from purging. The wait
-at the timer ends at the ordinary cadence at the latest (a pass that then yields waits once more), and
-the order among stores waiting on one horizon is not fixed. An explicit `scheduleAuditCleanup(delay)`
-and a store's first pass after open do not wait.
-The boot purge (`purgeAgedLogs`) hands nothing over: `openAuditStore` arms the first pass at
-`DEFAULT_AUDIT_CLEANUP_DELAY`, and that pass finds what the boot purge left.
+A pass blocks its thread while it purges (the scan budget is per log), and the maintenance owner also
+serves requests. So a delay chosen to drain a backlog is never shorter than `CATCH_UP_IDLE_RATIO` times
+the pass took, start to end, and never longer than the ordinary cadence, which wins when the two
+conflict. Each store paces itself: the passes of several databases behind at once are not coordinated,
+so each can take up to its own fifth of the thread and they can run back to back, as their ordinary
+passes can. The boot purge (`purgeAgedLogs`) hands nothing over: `openAuditStore` arms the first pass
+at `DEFAULT_AUDIT_CLEANUP_DELAY`, and that pass finds what the boot purge left.
 
 Exactly one Rocks purge loop exists per store, and that is owned by the **arming** sites, not the
 re-arm: `onStorageReclamation` registers its handler only on the last worker (it takes no
