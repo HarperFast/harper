@@ -824,6 +824,62 @@ describe('A PUT or PATCH that creates its record needs insert', () => {
 		}
 	}
 
+	it('an array put by an insert-only user does not replace an existing record', async function () {
+		await WriteTable.put('batch-existing', { title: 'stored' });
+		await assert.rejects(
+			async () =>
+				WriteTable.put(
+					[
+						{ id: 'batch-new', title: 'created' },
+						{ id: 'batch-existing', title: 'replaced' },
+					],
+					{ user: insert_user, authorize: true }
+				),
+			/Unauthorized/
+		);
+		assert.equal((await WriteTable.get('batch-existing')).title, 'stored');
+		assert.equal(await WriteTable.get('batch-new'), undefined);
+	});
+	it('an array put by an insert-only user creates missing records', async function () {
+		await WriteTable.put(
+			[
+				{ id: 'batch-created-1', title: 'one' },
+				{ id: 'batch-created-2', title: 'two' },
+			],
+			{ user: insert_user, authorize: true }
+		);
+		assert.equal((await WriteTable.get('batch-created-1')).title, 'one');
+		assert.equal((await WriteTable.get('batch-created-2')).title, 'two');
+	});
+	it('an array put by a user with insert and update creates and replaces records', async function () {
+		await WriteTable.put('batch-both', { title: 'stored' });
+		const both_user = {
+			role: {
+				permission: {
+					test: { tables: { CreatingWriteTable: { read: true, insert: true, update: true, delete: false } } },
+				},
+			},
+		};
+		await WriteTable.put(
+			[
+				{ id: 'batch-both', title: 'replaced' },
+				{ id: 'batch-both-new', title: 'created' },
+			],
+			{ user: both_user, authorize: true }
+		);
+		assert.equal((await WriteTable.get('batch-both')).title, 'replaced');
+		assert.equal((await WriteTable.get('batch-both-new')).title, 'created');
+	});
+	it('an array put by an insert-only user does not write a record only the source holds', async function () {
+		atSource.set('batch-at-source', { id: 'batch-at-source', title: 'origin' });
+		await assert.rejects(
+			async () =>
+				CachedTable.put([{ id: 'batch-at-source', title: 'replaced' }], { user: insert_user, authorize: true }),
+			/Unauthorized/
+		);
+		assert.equal(atSource.get('batch-at-source').title, 'origin');
+	});
+
 	for (const method of ['put', 'patch']) {
 		it(`${method} creating a record checks the role's insert attribute permissions`, async function () {
 			const id = `restricted-${method}`;

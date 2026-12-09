@@ -50,6 +50,8 @@ export const SEARCH_OPENING = Symbol.for('harper.searchOpening');
 export const WRITE_CONDITION = Symbol('writeCondition');
 // resources whose allowCreate is authorizing the creation of their record, until that check settles
 export const recordCreations = new WeakSet<object>();
+// targets of authorized requests with an array body, whose collection PUT then authorizes each element it writes
+const authorizedBatches = new WeakSet<object>();
 
 // a result that can not take a property keeps its opening here; created on first use, so other reads skip it
 let sealedOpenings: WeakMap<object, any> | undefined;
@@ -236,6 +238,7 @@ export class Resource<Record extends object = any> implements ResourceInterface<
 						);
 				}
 				const elementTarget = elementTargetFactory(query);
+				const admitsElements = authorizedBatches.has(query);
 				const results = [];
 				try {
 					for (let index = 0; index < data.length; index++) {
@@ -248,14 +251,13 @@ export class Resource<Record extends object = any> implements ResourceInterface<
 						// recognizes a RequestTarget there — a context is taken for the record.
 						// `missingMethod` rather than an unguarded call, so a resource without `put` answers 405
 						// here exactly as it does on the single-record path below.
-						if (typeof elementResource.then === 'function')
-							results.push(
-								elementResource.then((resource) =>
-									resource.put ? resource.put(element, target) : missingMethod(resource, 'put')
-								)
-							);
-						else if (elementResource.put) results.push(elementResource.put(element, target));
-						else missingMethod(elementResource, 'put');
+						const write = (resource: any) => {
+							if (!resource.put) return missingMethod(resource, 'put');
+							if (!admitsElements) return resource.put(element, target);
+							return when(admitElement(resource, element, request), () => resource.put(element, target));
+						};
+						if (typeof elementResource.then === 'function') results.push(elementResource.then(write));
+						else results.push(write(elementResource));
 					}
 				} catch (error) {
 					// Settle the already-dispatched elements or a rejection among them goes unhandled. Then
@@ -1094,6 +1096,7 @@ function transactional(
 			return resolveBody(data, collectForms, authorizeResolvedBody);
 			function authorizeResolvedBody(data: any) {
 				if (checkPermission) {
+					if (Array.isArray(data) && query && typeof query === 'object') authorizedBatches.add(query);
 					if (loadAsInstance !== false) {
 						// do permission checks, with allow methods
 						let allowed;
@@ -1144,6 +1147,28 @@ function transactional(
 // a missing local record may still exist at a table's source, so only a sourceless one is known to be created
 function createsRecord(resource: any, method: string): boolean {
 	return (method === 'put' || method === 'patch') && !resource.constructor?.source;
+}
+
+// The collection check admitted an array PUT as inserts; a table element that replaces a stored row, or that the
+// table's source may hold, also needs update.
+function admitElement(resource: any, element: any, context: Context): void | Promise<void> {
+	const table = resource.constructor;
+	if (!table?.primaryStore || (resource.doesExist() === false && !table.source)) return;
+	let allowed: boolean | Promise<boolean>;
+	try {
+		allowed = resource.allowUpdate(context.user, element, context);
+	} catch {
+		throw new AccessViolation(context.user);
+	}
+	return when(
+		allowed,
+		(allowed) => {
+			if (!allowed) throw new AccessViolation(context.user);
+		},
+		() => {
+			throw new AccessViolation(context.user);
+		}
+	) as void | Promise<void>;
 }
 
 // a table's allowCreate on a record otherwise means writing within it (a POST or publish), which needs update
