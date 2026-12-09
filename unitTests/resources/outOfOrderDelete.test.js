@@ -408,29 +408,36 @@ for (const loadAsInstance of [true, false]) {
 			}
 		});
 
-		onRocksDB('keeps a late local-only delete local beneath a replicated message, as in-order apply does', async () => {
-			const timestamp = (nextTimestamp += 1000);
-			const localDelete = (id) => {
-				const context = { timestamp: timestamp + 10 };
-				return transaction(context, async () => {
-					const resource = await T.getResource(id, context);
-					await resource._writeDelete(id, { localOnly: true });
-				});
-			};
-			for (const [id, deleteArrivesLate] of [
-				['local-tombstone-in-order', false],
-				['local-tombstone-late', true],
-			]) {
-				await T.put(id, { label: 'orig' }, { timestamp });
-				if (!deleteArrivesLate) await localDelete(id);
-				await T.publish(id, { notice: 'later' }, { timestamp: timestamp + 20 });
-				if (deleteArrivesLate) await localDelete(id);
-				const entry = T.primaryStore.getEntry(id);
-				assert.equal(entry.value, null, id);
-				assert.strictEqual(entry.version, timestamp + 20, id);
-				assert.ok(entry.metadataFlags & LOCAL_ONLY, id);
-			}
-		});
+		for (const [putLocalOnly, deleteLocalOnly] of [
+			[false, true],
+			[true, false],
+		]) {
+			onRocksDB(
+				`gives the tombstone beneath a message the delete's visibility, as in-order apply does (local-only delete: ${deleteLocalOnly})`,
+				async () => {
+					const timestamp = (nextTimestamp += 1000);
+					const apply = (id, type, offset, localOnly) => {
+						const context = { timestamp: timestamp + offset };
+						return transaction(context, async () => {
+							const resource = await T.getResource(id, context);
+							if (type === 'delete') await resource._writeDelete(id, { localOnly });
+							else await resource._writeUpdate(id, { label: 'orig' }, true, { localOnly });
+						});
+					};
+					for (const deleteArrivesLate of [false, true]) {
+						const id = `tombstone-visibility-${deleteLocalOnly}-${deleteArrivesLate}`;
+						await apply(id, 'put', 0, putLocalOnly);
+						if (!deleteArrivesLate) await apply(id, 'delete', 10, deleteLocalOnly);
+						await T.publish(id, { notice: 'later' }, { timestamp: timestamp + 20 });
+						if (deleteArrivesLate) await apply(id, 'delete', 10, deleteLocalOnly);
+						const entry = T.primaryStore.getEntry(id);
+						assert.equal(entry.value, null, id);
+						assert.strictEqual(entry.version, timestamp + 20, id);
+						assert.strictEqual(Boolean(entry.metadataFlags & LOCAL_ONLY), deleteLocalOnly, id);
+					}
+				}
+			);
+		}
 
 		describe('expiry and placement', () => {
 			let Expiring, Placed;
