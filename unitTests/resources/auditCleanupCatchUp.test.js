@@ -17,6 +17,7 @@ const { getWorkerIndex, setMainIsWorker } = require('#src/server/threads/manageT
 const { RocksDatabase } = require('../rocksdbBindings.mts').rocksdbBindings();
 const { setTimeout: delay } = require('node:timers/promises');
 
+const scratches = [];
 const HOUR_MS = 3_600_000;
 const SHORT_DELAY = 10_000;
 const CADENCE = HOUR_MS / 10;
@@ -28,6 +29,7 @@ const CADENCE = HOUR_MS / 10;
  */
 async function storeWithAgedSegments(logs, hoursAgo = () => 2) {
 	const scratch = mkdtempSync(join(tmpdir(), 'harper-audit-catch-up-'));
+	scratches.push(scratch);
 	const writer = new RocksDatabase(scratch, { transactionLogMaxSize: 128 }).open();
 	try {
 		for (const [name, count] of Object.entries(logs)) {
@@ -64,7 +66,6 @@ function segmentsOf(scratch, name) {
 }
 
 describe('RocksDB audit cleanup catches up on a backlog', function () {
-	const scratches = [];
 	const opened = [];
 
 	let mainWasWorker;
@@ -76,7 +77,7 @@ describe('RocksDB audit cleanup catches up on a backlog', function () {
 	afterEach(async function () {
 		setAuditRetention(60_000, 10_000);
 		for (const { store, rootStore, scratch } of opened.splice(0)) {
-			await store.stopAuditCleanup();
+			await store?.stopAuditCleanup();
 			removeStorageReclamation(scratch);
 			if (rootStore.status !== 'closed') rootStore.close();
 		}
@@ -90,8 +91,9 @@ describe('RocksDB audit cleanup catches up on a backlog', function () {
 	/** Opens an aged store with `purgeLogs` replaced by `purge`, which is handed the options and the real purge. */
 	async function agedStore(logs, purge, { shortDelay = SHORT_DELAY, hoursAgo } = {}) {
 		const scratch = await storeWithAgedSegments(logs, hoursAgo);
-		scratches.push(scratch);
 		const rootStore = new RocksDatabase(scratch, { transactionLogMaxSize: 128 }).open();
+		const handle = { rootStore, scratch };
+		opened.push(handle);
 		for (const name of Object.keys(logs))
 			assert.ok(
 				rootStore.useLog(name).getStats().purge.oldestFileAgeMs > HOUR_MS,
@@ -102,8 +104,7 @@ describe('RocksDB audit cleanup catches up on a backlog', function () {
 			return purge.call(this, options, (purgeOptions) => realPurgeLogs.call(this, purgeOptions));
 		};
 		setAuditRetention(HOUR_MS, shortDelay);
-		const store = openAuditStore(rootStore);
-		opened.push({ store, rootStore, scratch });
+		const store = (handle.store = openAuditStore(rootStore));
 		// an explicit delay only brings a pass forward: the pass still chooses the delay of the one after it
 		const pass = async () => {
 			await store.scheduleAuditCleanup(1);
@@ -323,7 +324,6 @@ describe('RocksDB audit cleanup catches up on a backlog', function () {
 		it('drains many cold segments through its own re-arms, far inside one retention cadence', async function () {
 			this.timeout(300_000);
 			const scratch = await storeWithAgedSegments({ backlog: AGED_SEGMENTS });
-			scratches.push(scratch);
 			const aged = segmentsOf(scratch, 'backlog');
 			assert.strictEqual(aged.length, AGED_SEGMENTS);
 			const agedLeft = () => segmentsOf(scratch, 'backlog').filter((segment) => aged.includes(segment));
@@ -376,7 +376,6 @@ describe('RocksDB audit cleanup catches up on a backlog', function () {
 		it('backs off while the budget lets no pass purge, never re-arming sooner than the short delay', async function () {
 			this.timeout(120_000);
 			const scratch = await storeWithAgedSegments({ backlog: 4 });
-			scratches.push(scratch);
 			const aged = segmentsOf(scratch, 'backlog');
 
 			const shortDelay = 20;
