@@ -293,11 +293,12 @@ is armed would miss a pass another store ran in between. A pass awaits its WAL s
 so one let through also holds other stores' catch-up passes back (`catchUpHeldUntil`) until it ends, or
 for `DEFAULT_AUDIT_CLEANUP_DELAY` if its sync takes longer: without that a second store let through
 during the sync would purge straight after it. After the sync the pass looks again: if another pass
-blocked the thread meanwhile, or was let through because the hold ran out, it purges nothing and re-arms
-at the short delay. Its floor is already raised, and the next pass purges behind it; a store never
-yields twice running, so two stores with slow syncs cannot keep each other from purging. The wait at
-the timer ends at the ordinary cadence at the latest, and the order among stores waiting on one horizon
-is not fixed. An explicit `scheduleAuditCleanup(delay)` and a store's first pass after open do not wait.
+left the thread owed idle time meanwhile, or took the hold because this one's ran out, it purges nothing
+and re-arms at the short delay. Its floor is already raised, and the next pass purges behind it; a store
+never yields twice running, so two stores with slow syncs cannot keep each other from purging. The wait
+at the timer ends at the ordinary cadence at the latest (a pass that then yields waits once more), and
+the order among stores waiting on one horizon is not fixed. An explicit `scheduleAuditCleanup(delay)`
+and a store's first pass after open do not wait.
 The boot purge (`purgeAgedLogs`) hands nothing over: `openAuditStore` arms the first pass at
 `DEFAULT_AUDIT_CLEANUP_DELAY`, and that pass finds what the boot purge left.
 
