@@ -1240,9 +1240,9 @@ type AuditRef = { version: number; nodeId: number };
 // The fields a patch entry sets. A body that decodes to anything but a record is unreadable history.
 function patchBodyOf(entry: any, store: any): any {
 	const body = entry.getValue(store);
-	if (body === null || typeof body !== 'object' || Array.isArray(body) || ArrayBuffer.isView(body)) return;
-	if (body instanceof ArrayBuffer || body instanceof Date || body instanceof Map || body instanceof Set) return;
-	return body;
+	if (body === null || typeof body !== 'object') return;
+	const prototype = Object.getPrototypeOf(body);
+	if (prototype === Object.prototype || prototype === null || body instanceof RecordObject) return body;
 }
 // a tracked payload keeps its values behind getRecord()
 function materialized(record: any) {
@@ -8567,11 +8567,18 @@ export function makeTable(options): TableResourceClass {
 					}
 					// The head is what the write merged onto; not existingEntry once the transaction wrote the key, since
 					// RocksDB reloads that through the transaction and LMDB does not.
-					if (precedesExisting < 0 && Object.is(fieldExpiresAtMs(recordToStore), fieldExpiresAtMs(existingRecord))) {
+					const headExpiresAt = (priorStaged ?? existingEntry)?.expiresAt ?? -1;
+					const headFieldExpiresAt = fieldExpiresAtMs(existingRecord);
+					if (
+						precedesExisting < 0 &&
+						(Object.is(fieldExpiresAtMs(recordToStore), headFieldExpiresAt) ||
+							// a deadline the erased record's own field did not set came with a write the delete keeps
+							(asDelete && headExpiresAt !== headFieldExpiresAt))
+					) {
 						auditExpiresAt = expiresAt;
-						expiresAt = (priorStaged ?? existingEntry).expiresAt ?? -1;
+						expiresAt = headExpiresAt;
 					}
-					if (asDelete) auditExpiresAt = -1; // a logged delete carries no expiry
+					if (asDelete) auditExpiresAt = -1;
 					if (!fullUpdate && type !== 'put') {
 						// we use our own data as the basis for the audit record, which will include information about the incremental updates, even if it was overwritten by CRDT resolution
 						auditRecordToStore = recordUpdate;
