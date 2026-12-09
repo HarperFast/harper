@@ -18110,6 +18110,7 @@ export function decodeBytesCell(value: any, attribute: any): any {
 		return value;
 	}
 	const decodeForm = (form: any) => {
+		if (form == null || typeof form === 'string') return form;
 		const decoded = decodeBytesObject(form);
 		if (!decoded) throw new ClientError(`Invalid Bytes value ${stringify(form)} in attribute ${attribute.name}`);
 		return decoded;
@@ -18119,7 +18120,12 @@ export function decodeBytesCell(value: any, attribute: any): any {
 	return isBytesForm(parsed) ? decodeForm(parsed) : value;
 }
 function isBytesForm(value: any) {
-	return Object.hasOwn(value, '$base64') || (value.type === 'Buffer' && 'data' in value) || Object.hasOwn(value, '0');
+	return (
+		Object.hasOwn(value, '$base64') ||
+		(value.type === 'Buffer' && 'data' in value) ||
+		Object.hasOwn(value, '0') ||
+		Object.keys(value).length === 0
+	);
 }
 // a scan rather than a regex over the groups, which overflows the stack on a multi-megabyte value
 function decodeBase64(text: any): Buffer | undefined {

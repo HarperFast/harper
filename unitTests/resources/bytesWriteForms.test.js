@@ -117,6 +117,13 @@ describe('Writing Bytes values from their JSON forms', function () {
 			assertBytes(first, [0, 1, 2]);
 			assertBytes(second, [9]);
 		});
+		it('decodes the empty legacy cell and keeps nulls and text in an array cell', function () {
+			assertBytes(decodeBytesCell('{}', bytesAttribute), []);
+			const [first, second, third] = decodeBytesCell('[{"$base64":"/w=="},null,"text"]', arrayAttribute);
+			assertBytes(first, [255]);
+			assert.strictEqual(second, null);
+			assert.strictEqual(third, 'text');
+		});
 		it('decodes a cell with whitespace around it', function () {
 			assertBytes(decodeBytesCell(' {"$base64":"AAEC"} ', bytesAttribute), [0, 1, 2]);
 		});

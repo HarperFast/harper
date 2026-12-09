@@ -347,8 +347,10 @@ function encodeAsyncSteps(iterator: any, serialized: boolean) {
 		try {
 			return { done: false, value: encodeBytesInRecord(step.value, serialized) };
 		} catch (error) {
-			// the consumer stops reading after a failed step and never calls return
-			iterator.return?.();
+			// the consumer stops reading after a failed step and never calls return; the step's own error is the one to report
+			try {
+				Promise.resolve(iterator.return?.()).catch(() => {});
+			} catch {}
 			throw error;
 		}
 	};
