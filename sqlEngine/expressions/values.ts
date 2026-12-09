@@ -58,7 +58,7 @@ export function textReader(): TextReader {
 	return (text) => (last !== undefined && last.text === text ? last : (last = readText(text)));
 }
 
-/** NaN when the string spells no number. */
+/** NaN when the string is no number; a blank one is the 0 Number() reads it as. */
 export function compareBigintToText(big: bigint, reading: TextReading): number {
 	if (reading.n !== reading.n) return Number.NaN;
 	const spelled = reading.spelled === undefined ? (reading.spelled = spell(reading.text.trim())) : reading.spelled;
@@ -260,14 +260,14 @@ function objectKey(value: object, property: string | number, ancestors: object[]
 	for (const name of Object.keys(value)) {
 		const member = (value as Record<string, unknown>)[name];
 		let memberKey: string | undefined;
-		if (typeof member !== 'object' || member === null) memberKey = keyOf(member, name, ancestors);
-		else if (serializesNatively(member)) memberKey = JSON.stringify(member);
+		if (!isNested(member)) memberKey = keyOf(member, name, ancestors);
+		else if (typeof member === 'object' && serializesNatively(member)) memberKey = JSON.stringify(member);
 		else {
 			if (!entered) {
 				ancestors = enter(value, ancestors);
 				entered = true;
 			}
-			memberKey = objectKey(member, name, ancestors);
+			memberKey = typeof member === 'object' ? objectKey(member, name, ancestors) : keyOf(member, name, ancestors);
 		}
 		if (memberKey === undefined) continue;
 		if (key.length > 1) key += ',';
@@ -277,20 +277,25 @@ function objectKey(value: object, property: string | number, ancestors: object[]
 	return `${key}}`;
 }
 
+// a function too: JSON.stringify calls its toJSON, which can return what holds it
+function isNested(value: unknown): value is object {
+	return (typeof value === 'object' && value !== null) || typeof value === 'function';
+}
+
 function arrayKey(value: unknown[], ancestors: object[] | undefined): string {
 	let key = '[';
 	let entered = false;
 	for (let i = 0; i < value.length; i++) {
 		const element = value[i];
 		let elementKey: string | undefined;
-		if (typeof element !== 'object' || element === null) elementKey = keyOf(element, i, ancestors);
-		else if (serializesNatively(element)) elementKey = JSON.stringify(element);
+		if (!isNested(element)) elementKey = keyOf(element, i, ancestors);
+		else if (typeof element === 'object' && serializesNatively(element)) elementKey = JSON.stringify(element);
 		else {
 			if (!entered) {
 				ancestors = enter(value, ancestors);
 				entered = true;
 			}
-			elementKey = objectKey(element, i, ancestors);
+			elementKey = typeof element === 'object' ? objectKey(element, i, ancestors) : keyOf(element, i, ancestors);
 		}
 		if (i > 0) key += ',';
 		key += elementKey ?? 'null';
@@ -316,7 +321,6 @@ function numberText(value: bigint): string | undefined {
 	return number === undefined ? undefined : String(number);
 }
 
-/** The number equal to a bigint, when a double holds one. */
 export function equalNumber(value: bigint): number | undefined {
 	const double = Number(value);
 	if (value <= MAX_SAFE_INTEGER && value >= -MAX_SAFE_INTEGER) return double;

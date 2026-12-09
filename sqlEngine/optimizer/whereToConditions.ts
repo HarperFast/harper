@@ -454,8 +454,8 @@ function convertLeaf(expr: ExprNode, attributes: IndexedAttribute[] | undefined)
 				// divergence when the NOT IN is ANDed with another indexed conjunct).
 				conditions.push({ attribute, comparator: 'ne', value: null });
 			}
-			// Table.search refuses an `or` of one condition. NULL, and a blank string on a typed attribute, it would
-			// read as no value or as 0, where the residual matches neither to a row
+			// Table.search refuses an `or` of one condition. NULL, and a blank string or 'null' on a typed attribute,
+			// it would read as no value or as 0, where the residual matches none of them to a row
 			if (conditions.length === 1) return isReadAsWritten(variants[0], type) ? conditions[0] : undefined;
 			return { conditions, operator: expr.negated ? 'and' : 'or' };
 		}
@@ -528,8 +528,9 @@ function pickColumnAndLiteral(
 
 function isReadAsWritten(value: unknown, type: string | undefined): boolean {
 	if (value == null) return false;
-	if (typeof value !== 'string' || value.trim() !== '') return true;
-	return type === undefined || type === 'String' || type === 'Any' || (type === 'ID' && value !== '');
+	if (typeof value !== 'string' || type === undefined || type === 'String' || type === 'Any') return true;
+	if (value === '' || value === 'null') return false;
+	return type === 'ID' || value.trim() !== '';
 }
 
 function typeOf(name: string, attributes: IndexedAttribute[] | undefined): string | undefined {
