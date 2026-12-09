@@ -741,6 +741,57 @@ describe('Bare collection POST authorization', () => {
 	});
 });
 
+describe('A PUT or PATCH that creates its record needs insert', () => {
+	let WriteTable, insert_user, update_only_user;
+	before(async function () {
+		setupTestDBPath();
+		setMainIsWorker(true);
+		WriteTable = table({
+			table: 'CreatingWriteTable',
+			database: 'test',
+			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'title' }],
+		});
+		const perms = (insert, update) => ({
+			role: {
+				permission: {
+					test: { tables: { CreatingWriteTable: { read: true, insert, update, delete: false } } },
+				},
+			},
+		});
+		insert_user = perms(true, false);
+		update_only_user = perms(false, true);
+		await WriteTable.put('existing', { title: 'stored' });
+	});
+
+	for (const method of ['put', 'patch']) {
+		it(`${method} by an update-only user does not create a missing record`, async function () {
+			const id = `absent-${method}`;
+			await assert.rejects(
+				async () => WriteTable[method](id, { title: 'created' }, { user: update_only_user, authorize: true }),
+				/Unauthorized/
+			);
+			assert.equal(await WriteTable.get(id), undefined);
+		});
+		it(`${method} by an update-only user changes an existing record`, async function () {
+			await WriteTable[method]('existing', { title: `by ${method}` }, { user: update_only_user, authorize: true });
+			assert.equal((await WriteTable.get('existing')).title, `by ${method}`);
+		});
+		it(`${method} by an insert-only user creates a missing record`, async function () {
+			const id = `new-${method}`;
+			await WriteTable[method](id, { title: 'created' }, { user: insert_user, authorize: true });
+			assert.equal((await WriteTable.get(id)).title, 'created');
+		});
+		it(`${method} by an insert-only user does not change an existing record`, async function () {
+			const before = (await WriteTable.get('existing')).title;
+			await assert.rejects(
+				async () => WriteTable[method]('existing', { title: 'replaced' }, { user: insert_user, authorize: true }),
+				/Unauthorized/
+			);
+			assert.equal((await WriteTable.get('existing')).title, before);
+		});
+	}
+});
+
 describe('Attribute permissions that omit the primary key (harper#3284)', () => {
 	let DocTable, title_owner_user;
 	before(async function () {

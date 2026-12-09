@@ -58,6 +58,7 @@ import {
 	SEARCH_AUTHORIZATION,
 	SEARCH_OPENING,
 	WRITE_CONDITION,
+	CREATES_RECORD,
 	transformForSelect,
 	nestedSelectTransform,
 	defaultAllowReads,
@@ -14400,15 +14401,19 @@ export function makeTable(options): TableResourceClass {
 		resource: TableResource<Record>,
 		user: User,
 		newData: Record | Promise<Record>,
-		context: Context
+		context: Context,
+		// a PUT or PATCH to a missing record creates it (Resource.ts allowRecordCreation): a table insert
+		createsRecord = Boolean((context as any)?.[CREATES_RECORD])
 	): boolean | Promise<boolean> {
-		if (resource.isCollection) {
+		if (resource.isCollection || createsRecord) {
 			const tablePermission = getTablePermissions(user);
 			if (tablePermission?.insert) {
 				const attribute_permissions = tablePermission.attribute_permissions;
 				if (attribute_permissions?.length > 0) {
 					if (typeof (newData as any)?.then === 'function')
-						return (newData as any).then((data: Record) => allowTableCreate(resource, user, data, context));
+						return (newData as any).then((data: Record) =>
+							allowTableCreate(resource, user, data, context, createsRecord)
+						);
 					if (Array.isArray(newData)) return false;
 					const attrsForType = attributesAsObject(attribute_permissions, 'insert');
 					for (const key in materialized(newData)) {

@@ -48,6 +48,8 @@ const RELATIONSHIPS_LISTED = Symbol.for('harper.relationshipsListed');
 export const SEARCH_AUTHORIZATION = Symbol.for('harper.searchAuthorization');
 export const SEARCH_OPENING = Symbol.for('harper.searchOpening');
 export const WRITE_CONDITION = Symbol('writeCondition');
+// set on the context while allowCreate authorizes a PUT or PATCH that creates its record (see allowRecordCreation)
+export const CREATES_RECORD = Symbol('createsRecord');
 
 // a result that can not take a property keeps its opening here; created on first use, so other reads skip it
 let sealedOpenings: WeakMap<object, any> | undefined;
@@ -1101,7 +1103,7 @@ function transactional(
 									? resource.allowRead(context.user, query, context)
 									: options.type === 'update'
 										? resource.doesExist?.() === false
-											? resource.allowCreate(context.user, data, context)
+											? allowRecordCreation(resource, context, data)
 											: resource.allowUpdate(context.user, data, context)
 										: options.type === 'create'
 											? resource.allowCreate(context.user, data, context)
@@ -1134,6 +1136,21 @@ function transactional(
 				return runAction(data);
 			}
 		}
+	}
+}
+
+/**
+ * A PUT or PATCH to a record that does not exist creates it, so it asks `allowCreate`. The context is
+ * marked for the call: a table's `allowCreate` on a record otherwise means writing within an existing
+ * record (a POST or a publish to it), which needs update, where creating the record needs insert.
+ */
+function allowRecordCreation(resource: any, context: Context, data: any): boolean | Promise<boolean> {
+	const previous = (context as any)[CREATES_RECORD];
+	(context as any)[CREATES_RECORD] = true;
+	try {
+		return resource.allowCreate(context.user, data, context);
+	} finally {
+		(context as any)[CREATES_RECORD] = previous;
 	}
 }
 
