@@ -1285,7 +1285,6 @@ const NEEDS_NO_ESCAPE = /^[\x20\x21\x23-\x5b\x5d-\x7e]*$/;
 function appendKeyProperties(builder: AdmissionKeyBuilder, value: any): boolean {
 	for (const name of Object.keys(value ?? {})) {
 		if (name === 'checkPermission') continue;
-		// the copy assigns it through the setter, making a prototype deepFreeze never reaches
 		if (name === '__proto__') return false;
 		if (!appendKeyString(builder, name) || !appendKeyPart(builder, ':') || !appendKeyValue(builder, value[name]))
 			return false;
