@@ -246,6 +246,14 @@ describe('BigInt values on the v2 SQL engine', function () {
 			}
 		});
 
+		it('a statement whose only condition is a bound the BigInt index does not answer has no driver', async () => {
+			for (const predicate of ["bigIndexed = '1e2'", 'bigIndexed < 9.5', "bigIndexed IN ('')"]) {
+				await assert.rejects(sql(`SELECT id FROM test.SqlBigintAccount WHERE ${predicate}`), {
+					name: 'EngineUnsupportedError',
+				});
+			}
+		});
+
 		it('compares two BigInt columns, and a BigInt column with a number column', async () => {
 			const same = await sql(
 				`SELECT id FROM test.SqlBigintAccount WHERE category = 'a' AND big = bigIndexed AND big >= bigIndexed`

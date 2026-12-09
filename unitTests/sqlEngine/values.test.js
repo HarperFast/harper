@@ -316,6 +316,7 @@ describe('sqlEngine value comparison and keys', () => {
 			10n ** 21n,
 			'15',
 			2n ** 70n,
+			NaN,
 		];
 		const asNumbers = (values) => values.map((value) => (typeof value === 'bigint' ? Number(value) : value));
 		const fold = (name, values) => {
@@ -345,8 +346,8 @@ describe('sqlEngine value comparison and keys', () => {
 					for (const name of ['min', 'max']) {
 						const picked = fold(name, [left, right]);
 						const [numberLeft, numberRight] = asNumbers([left, right]);
-						const expected = fold(name, [numberLeft, numberRight]) === numberLeft ? left : right;
-						assert.strictEqual(picked, expected, `${name}(${show(left)}, ${show(right)})`);
+						const expected = Object.is(fold(name, [numberLeft, numberRight]), numberLeft) ? left : right;
+						assert.ok(Object.is(picked, expected), `${name}(${show(left)}, ${show(right)}) picked ${show(picked)}`);
 					}
 				}
 			}
