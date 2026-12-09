@@ -39,7 +39,6 @@ import {
 	deriveConnectionTruth,
 	registeredDatabaseSubscription,
 	retireClosedDatabaseSubscriptions,
-	retireDatabaseSubscription,
 	subscriptionForDatabase,
 } from './replicationConnection.ts';
 import {
