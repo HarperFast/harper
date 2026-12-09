@@ -385,7 +385,7 @@ function encodeBytesInRecord(record: any, serialized: boolean) {
 		if (!copied) {
 			source = { ...source };
 			// a hook that returned the record would be called again by the serializer
-			delete source.toJSON;
+			if (typeof source.toJSON === 'function') delete source.toJSON;
 			copied = true;
 		}
 		source[key] = replacement;
