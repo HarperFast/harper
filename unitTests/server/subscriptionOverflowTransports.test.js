@@ -301,6 +301,33 @@ describe('A subscriber that falls past subscriptions.maxQueuedEvents', function 
 			});
 		});
 
+		for (const [accept, transport, terminal] of [
+			['application/x-ndjson', 'ndjson', /"\$harperStreamError":\{[^}]*SUBSCRIPTION_OVERFLOW/],
+			['text/event-stream', 'sse', /event: harper-error\ndata: \{[^}]*SUBSCRIPTION_OVERFLOW/],
+		]) {
+			it(`ends ${accept} with its error frame when a resource forwards the subscription with yield*`, async () => {
+				const before = overflows[transport] ?? 0;
+				const queue = new IterableEventQueue();
+				queue.limitQueued(2);
+				let resumedAfterOverflow = false;
+				const forwarded = (async function* () {
+					yield* queue;
+					resumedAfterOverflow = true;
+					yield { value: 'after' };
+				})();
+				for (const value of [1, 2, 3]) queue.send({ value });
+				const result = await read(respond(forwarded, accept));
+				const body = result.body.toString();
+				assert.match(body, terminal);
+				assert.doesNotMatch(body, /after/);
+				assert.strictEqual(resumedAfterOverflow, false);
+				await waitFor(() => {
+					requestAnalyticsFlush();
+					return (overflows[transport] ?? 0) > before;
+				});
+			});
+		}
+
 		it('fails a registered encoder that returns a plain async iterable', async () => {
 			contentTypes.set('application/x-test-rows', {
 				serializeStream: (data) =>
