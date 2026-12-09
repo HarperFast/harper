@@ -160,7 +160,6 @@ for (const loadAsInstance of [true, false]) {
 			const logged = auditEntries(T, id).filter((entry) => entry.type === 'delete');
 			assert.strictEqual(logged.length, 1);
 			assert.strictEqual(logged[0].version, timestamp + 1);
-			// the body a delete in order logs: nil, whatever record the newer patch left
 			await T.put('in-order', { score: 1 }, { timestamp });
 			await T.delete('in-order', { timestamp: timestamp + 1 });
 			const [inOrder] = auditEntries(T, 'in-order').filter((entry) => entry.type === 'delete');
@@ -199,7 +198,6 @@ for (const loadAsInstance of [true, false]) {
 			assert.equal(entry.value, null);
 			assert.strictEqual(entry.version, timestamp + 20);
 
-			// the delete stays findable beneath that head: an older write still loses, a re-delivery is ignored
 			await T.put(id, { label: 'older put' }, { timestamp: timestamp + 5 });
 			await T.delete(id, { timestamp: timestamp + 10 });
 			assert.equal(await T.get(id), undefined);
@@ -251,8 +249,6 @@ for (const loadAsInstance of [true, false]) {
 			assert.strictEqual(auditEntries(T, id).filter((entry) => entry.type === 'delete').length, 0);
 		});
 
-		// LMDB stores an out-of-order merge at the merged write's own version and prunes a row together with
-		// the delete entry that wrote it, so a record rebuilt there would later be removed.
 		(isLMDB ? it : it.skip)('keeps the skip on LMDB', async () => {
 			const id = 'lmdb';
 			const timestamp = (nextTimestamp += 1000);
