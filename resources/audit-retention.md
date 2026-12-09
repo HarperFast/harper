@@ -255,8 +255,40 @@ ordinary retention progress must not depend on pressure.
 The two engines do not share a cadence rule, because their units of progress differ. LMDB's adaptive
 backoff reads a per-entry delete count: it speeds up while entries are being removed and doubles while
 idle. Rocks reclaims whole segments whose eligibility changes only on rotation/flush, so the same
-signal would only make it rescan the same files — its delay is instead a pure function of the
-pressure-adjusted retention window (a tenth of it, floored at `DEFAULT_AUDIT_CLEANUP_DELAY`).
+signal would only make it rescan the same files. Its ordinary delay is a pure function of the
+pressure-adjusted retention window (a tenth of it, floored at `DEFAULT_AUDIT_CLEANUP_DELAY`), and it
+holds whenever a pass leaves no file it was asked to remove.
+
+**A Rocks pass can leave a backlog, and then the next pass comes soon.** `purgeLogs` records a
+segment's largest key before deleting it. It has that key for a segment this process wrote; one an
+earlier process wrote is read in full, within `ROCKSDB_JS_PURGE_SCAN_MS` (2 s) per log, and a read cut
+short records nothing. After a restart every segment is unread, so a pass removes the prefix it could
+read and stops, and at the ordinary cadence a log far past its retention stayed there for days. Each
+pass therefore ends by asking which logs still hold a file old enough for it to remove
+(`logsHoldingPurgeableFile`: log stats, no file read) and re-arms by the answer:
+
+- none: the ordinary cadence;
+- a log that is still behind lost a file in this pass: `DEFAULT_AUDIT_CLEANUP_DELAY`;
+- logs are behind and none of them lost a file, or the pass threw: `stalledCleanupDelay`, which starts at
+  `DEFAULT_AUDIT_CLEANUP_DELAY`, doubles on each such pass and stops at the ordinary cadence. A segment
+  the budget never covers, a backup's retention pin, an unflushed tail and a Windows sharing violation
+  all end here: one ramp, then what they cost before.
+
+Progress is judged per log, by the directory of each purged file. Judged for the whole store, a healthy
+log's routine purge would return a stuck log to the short delay every time it rotated.
+`stalledCleanupDelay` is not `auditCleanupDelay` for a like reason: the pressure handler's
+`scheduleAuditCleanup(100)` overwrites that field.
+
+The answer only schedules. The age is rocksdb-js's in-memory write time, while a purge stats the file,
+so the two can disagree; every pass still takes a fresh cutoff and raises and syncs the floor before it
+purges, and a pass the ages wrongly asked for purges nothing and backs off. Ages that cannot be read
+keep the ordinary cadence unless the pass itself purged.
+
+A pass blocks its thread while it raises the floor and purges (the scan budget is per log), and the
+maintenance owner also serves requests. `catchUpNotBefore` is a per-thread horizon that every pass
+pushes out by `CATCH_UP_IDLE_RATIO` times the time it blocked; no catch-up delay ends before it, and
+none exceeds the ordinary cadence. The boot purge (`purgeAgedLogs`) hands nothing over: `openAuditStore`
+arms the first pass at `DEFAULT_AUDIT_CLEANUP_DELAY`, and that pass finds what the boot purge left.
 
 Exactly one Rocks purge loop exists per store, and that is owned by the **arming** sites, not the
 re-arm: `onStorageReclamation` registers its handler only on the last worker (it takes no
@@ -275,8 +307,8 @@ Unlinking a segment a consumer has mapped is safe **on POSIX**: the inode outliv
 mapping cache (`_logBuffers`) holds `WeakRef`s, with a strong ref only on the newest segment, which is
 never purge-eligible — so nothing pins a purged inode and no cross-worker cache invalidation is
 required. Windows does not share that property: deleting a mapped segment raises a sharing violation,
-so the purge throws, is warn-logged, re-arms, and makes no progress for as long as a consumer holds the
-mapping. The continuous cadence therefore turns a Windows retention stall into a steady state rather
+so the purge makes no progress for as long as a consumer holds the mapping, and the loop backs off to
+the ordinary cadence as above. The continuous cadence therefore turns a Windows retention stall into a steady state rather
 than a one-off, and nothing covers it — the Rocks retention integration test skips win32.
 What is _not_ covered is the segment a lagging consumer has not mapped yet: `TransactionLog.query()`'s
 iterator returns `done` when its next segment cannot be mapped, indistinguishable from being caught up

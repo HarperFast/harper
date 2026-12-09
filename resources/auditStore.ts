@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { statfsSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { readKey, writeKey } from 'ordered-binary';
 import { pack, unpack } from 'msgpackr';
 import { get as envGet } from '../utility/environment/environmentManager.ts';
@@ -224,6 +225,11 @@ function warnContained(message: string, error: unknown) {
 	} catch {}
 }
 let DEFAULT_AUDIT_CLEANUP_DELAY = 10000; // default delay of 10 seconds
+// A RocksDB pass blocks its thread while it raises the floor and purges, up to rocksdb-js's scan budget per
+// log. Passes that follow each other to drain a backlog start no sooner than this multiple of the time the
+// thread's recent passes blocked it, across every store the thread maintains.
+const CATCH_UP_IDLE_RATIO = 4;
+let catchUpNotBefore = 0;
 let timestampErrored = false;
 export function openAuditStore(rootStore) {
 	let auditStore;
@@ -293,6 +299,9 @@ export function openAuditStore(rootStore) {
 	let pendingCleanupResolve: (() => void) | null = null;
 	let lastCleanupResolution: Promise<void>;
 	let cleanupPriority = 0;
+	// Its own state, not auditCleanupDelay: an explicit scheduleAuditCleanup(delay) overwrites that field, and
+	// must not restart the backoff of a backlog no pass can reduce.
+	let stalledCleanupDelay = 0;
 	auditStore.auditCleanupDelay = DEFAULT_AUDIT_CLEANUP_DELAY;
 	let cleanupStopped = false;
 	// a last-removed marker whose write failed, retried on later passes: dropping it would leave
@@ -345,13 +354,24 @@ export function openAuditStore(rootStore) {
 				const passCleanupPriority = cleanupPriority;
 				let deleted = 0;
 				let lastKey: any;
+				let purgeCutoff: number | undefined;
+				let purged: string[] = [];
+				let blockedMs = 0;
+				const blocking = <T>(work: () => T): T => {
+					const started = performance.now();
+					try {
+						return work();
+					} finally {
+						blockedMs += performance.now() - started;
+					}
+				};
 				try {
 					if (isRocksAuditStore) {
-						const before = retentionCutoff(1 + passCleanupPriority * passCleanupPriority);
-						raiseAuditFloor(auditStore, before, true);
+						const before = (purgeCutoff = retentionCutoff(1 + passCleanupPriority * passCleanupPriority));
+						blocking(() => raiseAuditFloor(auditStore, before, true));
 						// the floor and purge bounds reach disk before the files they account for are unlinked
 						if (originFloorsDurable(auditStore.rootStore)) await auditStore.rootStore.syncWal();
-						if (!cleanupStopped && !storeClosing()) auditStore.rootStore.purgeLogs({ before });
+						if (!cleanupStopped && !storeClosing()) purged = blocking(() => auditStore.rootStore.purgeLogs({ before }));
 					} else {
 						// Driven explicitly rather than with for-of: this loop suspends on the awaits below, and a
 						// close landing mid-pass closes the env under it. for-of calls next() before the body, so a
@@ -417,7 +437,7 @@ export function openAuditStore(rootStore) {
 							// delete count — would only rescan the same segments. A pass every quarter of the native
 							// retention keeps each idle log's quiet time ahead of the native horizon (logPurgeBoundsCover).
 							const nativeRetention = (!storeClosing() && nativeLogRetention(auditStore)) || Infinity;
-							auditStore.auditCleanupDelay = Math.max(
+							const cadence = Math.max(
 								DEFAULT_AUDIT_CLEANUP_DELAY,
 								Math.min(
 									auditRetention / (1 + cleanupPriority * cleanupPriority) / 10,
@@ -425,6 +445,40 @@ export function openAuditStore(rootStore) {
 									MAX_CLEANUP_DELAY
 								)
 							);
+							const now = performance.now();
+							catchUpNotBefore = Math.max(catchUpNotBefore, now) + blockedMs * CATCH_UP_IDLE_RATIO;
+							// A purge reads each file an earlier process wrote before deleting it, within a time budget,
+							// so one pass can leave most of a backlog (audit-retention.md). The age check is a scheduling
+							// hint only: the next pass takes a fresh cutoff and raises the floor again before it purges.
+							let catchUpDelay: number | undefined;
+							if (purgeCutoff !== undefined && !cleanupStopped && !storeClosing()) {
+								let behind: string[] | undefined;
+								try {
+									behind = logsHoldingPurgeableFile(auditStore.rootStore, purgeCutoff);
+								} catch (error) {
+									warnContained('Error reading transaction-log file ages after a retention pass', error);
+								}
+								if (!behind) {
+									if (purged.length > 0) catchUpDelay = DEFAULT_AUDIT_CLEANUP_DELAY;
+								} else if (behind.length === 0) {
+									stalledCleanupDelay = 0;
+								} else if (purged.some((file) => behind.includes(dirname(file)))) {
+									stalledCleanupDelay = 0;
+									catchUpDelay = DEFAULT_AUDIT_CLEANUP_DELAY;
+								} else {
+									// nothing left a log that is behind: a file the budget cannot cover, a backup's pin, an
+									// unflushed tail. Doubling to the cadence makes one that never clears cost what it did.
+									stalledCleanupDelay = Math.min(
+										cadence,
+										stalledCleanupDelay ? stalledCleanupDelay * 2 : DEFAULT_AUDIT_CLEANUP_DELAY
+									);
+									catchUpDelay = stalledCleanupDelay;
+								}
+							}
+							auditStore.auditCleanupDelay =
+								catchUpDelay === undefined
+									? cadence
+									: Math.min(cadence, Math.max(catchUpDelay, catchUpNotBefore - now));
 						} else {
 							if (deleted === 0) {
 								// if we didn't delete anything, we can increase the delay (double until we get to one tenth of
@@ -2030,21 +2084,25 @@ export function purgeAgedLogs(rootStore: RocksDatabase): string[] {
 }
 
 /**
- * Whether `purgeLogs({ before })` could unlink a file: one last written before `before`, or one past rocksdb-js's own
- * retention, which `purgeLogs` also applies. Log stats map no segment.
+ * The directories of the logs holding a file `purgeLogs({ before })` removes by age: one last written before
+ * `before`, or one past rocksdb-js's own retention, which `purgeLogs` also applies. Log stats map no segment.
+ * The age is rocksdb-js's in-memory write time, while a purge stats the file, so the two can disagree.
  */
-function hasPurgeableLogFile(rootStore: RocksDatabase, before: number): boolean {
+function logsHoldingPurgeableFile(rootStore: RocksDatabase, before: number): string[] {
 	const now = Date.now();
+	const directories: string[] = [];
+	for (const name of rootStore.listLogs()) {
+		const { purge, config, path } = rootStore.useLog(name).getStats();
+		if (purge.oldestFileAgeMs > now - before || (config.retentionMs > 0 && purge.oldestFileAgeMs > config.retentionMs))
+			directories.push(path);
+	}
+	return directories;
+}
+
+/** Whether `purgeLogs({ before })` could unlink a file; true when the logs cannot say. */
+function hasPurgeableLogFile(rootStore: RocksDatabase, before: number): boolean {
 	try {
-		for (const name of rootStore.listLogs()) {
-			const { purge, config } = rootStore.useLog(name).getStats();
-			if (
-				purge.oldestFileAgeMs > now - before ||
-				(config.retentionMs > 0 && purge.oldestFileAgeMs > config.retentionMs)
-			)
-				return true;
-		}
-		return false;
+		return logsHoldingPurgeableFile(rootStore, before).length > 0;
 	} catch (error) {
 		warnContained('Error reading transaction-log file ages before the boot purge', error);
 		return true;
