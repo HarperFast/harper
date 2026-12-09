@@ -128,7 +128,6 @@ describe('blob reclamation across worker threads', function () {
 		const id = newId();
 		const payload = randomBytes(20000);
 		await Blobs.put({ id, blob: createBlob(payload) });
-		// resolved before the supersession, the way a request on this thread would hold it
 		const held = await Blobs.get(id);
 		const filePath = getFilePathForBlob(held.blob);
 		const { table: holds, slot } = getBlobHoldStateForTesting(store, getFileId(held.blob));

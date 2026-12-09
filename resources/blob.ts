@@ -3441,14 +3441,14 @@ function endCapture(candidate: CapturedBlob): void {
 export function captureBlobReclamation(object: any): (retainedFileIds?: Set<string>) => void {
 	const candidates: CapturedBlob[] = [];
 	// One candidate per file: a second one would take its baseline after a mark the first still has to see.
-	const captured = new Map<BlobWatch, CapturedBlob>();
+	let captured: Map<BlobWatch, CapturedBlob> | undefined;
 	try {
 		findBlobsInObject(object, (blob) => {
 			const info = storageInfoForBlob.get(blob);
 			if (!info?.fileId || !info.store) return;
 			const watch = watchBlobFile(info);
 			if (!watch) return;
-			const candidate = captured.get(watch);
+			const candidate = captured ? captured.get(watch) : candidates[0]?.watch === watch ? candidates[0] : undefined;
 			if (candidate) {
 				candidate.blobs.push(blob);
 				unwatchBlobFile(watch);
@@ -3461,7 +3461,7 @@ export function captureBlobReclamation(object: any): (retainedFileIds?: Set<stri
 				watch,
 				references: newUserBaseline(watch),
 			};
-			captured.set(watch, first);
+			if (candidates.length > 0) (captured ??= new Map([[candidates[0].watch, candidates[0]]])).set(watch, first);
 			candidates.push(first);
 		});
 	} catch (error) {
