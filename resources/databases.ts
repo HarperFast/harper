@@ -84,6 +84,7 @@ import {
 	HAS_BLOBS,
 	type AuditRecord,
 } from './auditStore.ts';
+import { assertStoredOwnNodeId } from './nodeIdMapping.ts';
 import { handleLocalTimeForGets } from './RecordEncoder.ts';
 import {
 	databasePaths,
@@ -1918,6 +1919,18 @@ export function readMetaDb(
 	}
 }
 
+/** Opens a database's root, refusing one whose stored own node id cannot be used before anything holds it. */
+function openRocksRoot(path: string) {
+	const rootStore = openRocksDatabase(path, { disableWAL: false, enableStats: true });
+	try {
+		assertStoredOwnNodeId(rootStore);
+	} catch (error) {
+		rootStore.close();
+		throw error;
+	}
+	return rootStore;
+}
+
 function readRocksMetaDb(
 	path: string,
 	defaultTable?: string,
@@ -1938,7 +1951,7 @@ function readRocksMetaDb(
 		if (rootStore) {
 			initStores(path, rootStore, databaseName, { defaultTable, destination, storeName, openedStores });
 		} else {
-			rootStore = openRocksDatabase(path, { disableWAL: false, enableStats: true }) as any;
+			rootStore = openRocksRoot(path) as any;
 			rocksdbDatabaseEnvs.set(path, rootStore);
 			if (!destination) residencyRootsToValidate.add(databaseName);
 			initStores(path, rootStore, databaseName, { defaultTable, destination, storeName, openedStores });
@@ -3303,10 +3316,7 @@ function openDatabaseRoot(
 				() => {
 					// re-read under the lock: the pre-check above may no longer hold
 					if (databaseDropMarkerPresent(path)) throwBlockedByDrop(databaseName);
-					return openRocksDatabase(path, {
-						disableWAL: false,
-						enableStats: true,
-					}) as any;
+					return openRocksRoot(path) as any;
 				},
 				(state) => {
 					throwBlockedByRestore(databaseName, state);
