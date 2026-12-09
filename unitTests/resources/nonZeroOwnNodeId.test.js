@@ -172,7 +172,7 @@ describe('A node id for this node that is not 0', function () {
 			['an unusable stored own id', { remoteNameToId: { [SOURCE]: 0 }, ownNodeId: -1 }],
 			['this name held by another id', { remoteNameToId: { [SOURCE]: 0, [SELF]: 7 }, ownNodeId: OWN_ID }],
 		]) {
-			it(`fails the open itself on ${label}, publishing no database`, async () => {
+			it(`fails the open itself on ${label}, on every attempt`, async () => {
 				useNodeName(SELF);
 				const name = `ownid${++sequence}`;
 				const Node = openTable(name);
@@ -207,7 +207,10 @@ describe('A node id for this node that is not 0', function () {
 				assert.strictEqual(getThisNodeId(Node.auditStore), 0);
 				assert.strictEqual(Node.auditStore.logById(0), Node.auditStore.log);
 				assert.deepStrictEqual(storedMapping(Node.auditStore).remoteNameToId, legacy.remoteNameToId);
+				storeMapping(Node.auditStore, { remoteNameToId: { [SOURCE]: 0, [SELF]: 7 }, ownNodeId: OWN_ID });
+				assert.throws(() => getThisNodeId(Node.auditStore), /own node id/);
 			} finally {
+				storeMapping(Node.auditStore, legacy);
 				__setReadOnlyModeForTest(undefined);
 			}
 		});
