@@ -143,7 +143,7 @@ Before v5.4.4, a condition on a `BigInt` that no index answered compared it as t
 
 A numeric literal is read as a double, so an unquoted integer beyond 2^53 is rounded before it is compared: `balance = 9007199254740993` matches `9007199254740992n`. Quote it to compare it exactly: `balance = '9007199254740993'`. A quoted decimal or exponent form is exact too (`'9007199254740993.0'`, `'9.007199254740993e15'`). Before v5.4.4, `IN` on an indexed `BigInt` column with an unquoted integer beyond 2^53 also matched the integer the rounded value prints as, and an `IN` list of one string on an indexed column failed with an error.
 
-A condition an index answers on a `BigInt` column takes integer bounds only: a bound with a fraction or an exponent (`balance < 9.5`, `balance = '1e2'`) is rejected with a 400 error there, and a blank string is read as `0`. Without an index, the same conditions compare by value, and a blank string is not a number.
+A condition an index answers on a `BigInt` column takes integer bounds only: a bound with a fraction or an exponent (`balance < 9.5`, `balance = '1e2'`) is rejected with a 400 error there, and a string of spaces is read as `0`. Without an index, the same conditions compare by value, and a blank string is not a number.
 
 A join matches a `BigInt` with a number of the same value when the joined column has no index (`100n` joins `100`). When the joined column is an indexed `Int`, `Long` or `Float`, a `BigInt` join key is rejected with a 400 error, as is a number with a fraction joined to an indexed `BigInt` column.
 
