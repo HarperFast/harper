@@ -159,6 +159,8 @@ Content-Type: application/json
 
 Creates or replaces the record with primary key `123`.
 
+A `PUT` that creates its record needs the role's `insert` permission on the table, as a `POST` does, and its attribute permissions for insert. A `PUT` that replaces an existing record needs `update`.
+
 ### POST
 
 Create a new record, or trigger a custom action. Handled by the resource's `post(data)` method. The new record's primary key is returned in the `Location` response header — the value the body supplied, if it carried the primary-key property, and otherwise a Harper-assigned key.
@@ -173,6 +175,8 @@ Content-Type: application/json
 ### PATCH
 
 Partially update a record, merging only the provided properties (CRDT-style update). Unspecified properties are preserved.
+
+A `PATCH` to a record that does not exist creates it, and so needs the role's `insert` permission, like a `PUT` that creates its record. A `PATCH` to an existing record needs `update`.
 
 <VersionBadge version="v4.3.0" />
 
