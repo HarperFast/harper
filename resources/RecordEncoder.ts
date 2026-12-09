@@ -1100,7 +1100,7 @@ export function recordUpdater(
 		options?,
 		type = 'put',
 		resolveRecord?: boolean, // indicates that we are resolving (from source) record that was previously invalidated
-		auditRecord?: any
+		auditRecord?: any // what the audit entry logs when not the record; null logs no body (a delete that left a record)
 	) {
 		// harper#1309: reset so a record===undefined call (delete/no-op) cannot carry stale bytes
 		// into the audit encodedRecord or write-size analytics of this call.
@@ -1259,12 +1259,14 @@ export function recordUpdater(
 					id,
 					store.rootStore
 				);
-				if (blobsWereEncoded) {
+				// a null auditRecord logs no body, so the entry carries none of the record's blobs
+				if (blobsWereEncoded && auditRecord !== null) {
 					extendedType |= HAS_BLOBS;
 				}
 			}
 			if (audit) {
 				const username = typeof options?.user === 'string' ? options.user : options?.user?.username;
+				if (auditRecord === null && record != null) store.encoder.encode(null);
 				if (auditRecord) {
 					// The audit encodedRecord is durable record state too (it is the transaction log and the
 					// replication payload), so it takes the same projection — except for message/publish
