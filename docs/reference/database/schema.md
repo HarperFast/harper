@@ -288,7 +288,7 @@ type StrictRecord @table @sealed {
 
 <VersionBadge type="changed" version="v5.5.0" /> Sealing or unsealing an existing table takes effect on the thread that declares it as soon as the schema loads, and on other threads when they next refresh the table. Before v5.5.0 it took effect the next time the table was loaded from disk.
 
-Removing `@sealed` leaves a table sealed. To unseal it, replace `@table @sealed` with `@table(sealed: false)`; keeping `@sealed` beside it seals the table again.
+Removing `@sealed` leaves a table sealed. To unseal it, replace `@table @sealed` with `@table(sealed: false)`. When a type carries both, the later directive wins, so `@table(sealed: false) @sealed` stays sealed.
 
 ```graphql
 type StrictRecord @table(sealed: false) {
