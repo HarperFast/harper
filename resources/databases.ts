@@ -1323,6 +1323,30 @@ export function pendingOrRecordedDropTime(databaseName: string, tableName: strin
 	const candidates = [marker?.droppedTime, pending].filter((time) => Number.isFinite(time)) as number[];
 	return candidates.length ? Math.max(...candidates) : undefined;
 }
+/**
+ * Which incarnation of its name a live replicated table is: the newest drop of the name this node knows. A replicated
+ * drop carries the dropping node's time to every peer, and a recreate is stamped after the newest drop it knows, so
+ * nodes that have applied the same drops agree and a node lagging one does not. Undefined when this table is not
+ * shown to postdate that drop (no stamp, a drop still applying, or a class the catalog has since replaced).
+ */
+export function tableIncarnation(table: {
+	tableName: string;
+	dbisDB: any;
+	primaryKey?: string;
+	createdTime?: number;
+}): string | undefined {
+	try {
+		const row = primaryCatalogRowFor(table)?.value;
+		// a class loaded before another thread stamped the row has no stamp of its own
+		if (!row || row.dropping || (Number.isFinite(table.createdTime) && table.createdTime !== row.createdTime)) return;
+		const droppedTime = table.dbisDB.getSync(droppedRowKey(table.tableName))?.droppedTime;
+		if (!Number.isFinite(droppedTime)) return '0';
+		if (!(row.createdTime >= droppedTime)) return;
+		return String(droppedTime);
+	} catch (error) {
+		logger.warn(`Could not read which incarnation of ${table.tableName} this node holds`, error);
+	}
+}
 /** Right before a completion path removes the live tombstone at `tombstoneKey`; RocksDB callers hold the catalog lock. */
 export function promoteTombstoneToDropMarker(
 	rootStore: RootDatabaseKind,

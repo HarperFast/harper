@@ -2,7 +2,7 @@ const assert = require('node:assert');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { setupTestDBPath } = require('../testUtils.js');
 const { waitFor } = require('../waitFor.js');
-const { table } = require('#src/resources/databases');
+const { table, recordTableDrop } = require('#src/resources/databases');
 const { Resource } = require('#src/resources/Resource');
 const { Resources } = require('#src/resources/Resources');
 const { RequestTarget } = require('#src/resources/RequestTarget');
@@ -10,7 +10,7 @@ const { transaction } = require('#src/resources/transaction');
 const { persistOriginClosedFloor, raiseAuditFloor } = require('#src/resources/auditStore');
 const { certifyOriginFloor, publishOriginFloor, getOriginClosedFloor } = require('#src/resources/originClosedFloor');
 const { setOriginCaptureIntervalForTests } = require('#src/resources/transactionBroadcast');
-const { membersDigest, writeCopyBounds } = require('#src/resources/subscriptionCheckpoint');
+const { membersDigest, writeCopyBounds, fenceUnfencedCopies } = require('#src/resources/subscriptionCheckpoint');
 const { setMainIsWorker } = require('#js/server/threads/manageThreads');
 const { handleApplication } = require('#src/server/REST');
 const env = require('#src/utility/environment/environmentManager');
@@ -1040,9 +1040,13 @@ describe('Table event stream resume (harper#515)', function () {
 			const row = T.dbisDB.getSync(catalogKey);
 			assert.ok(Number.isFinite(row?.createdTime), 'precondition: the table carries a creation stamp');
 			await T.dbisDB.put(catalogKey, { ...row, createdTime: key + 1 });
+			// a class loaded before the stamp carries none, so only the catalog's stamp can refuse the position
+			const classStamp = T.createdTime;
+			T.createdTime = undefined;
 			try {
 				for (const path of [url, `${url}a`]) assert.strictEqual((await connect(positions, path, id)).status, 410, path);
 			} finally {
+				T.createdTime = classStamp;
 				await T.dbisDB.put(catalogKey, row);
 			}
 			assert.strictEqual((await connect(positions, url, id)).status, 200);
@@ -1065,6 +1069,101 @@ describe('Table event stream resume (harper#515)', function () {
 			await T.put('b', { value: 'b' });
 			await waitFor(() => fresh.frameOf('b'));
 			assert.strictEqual(fresh.frameOf('b').id, undefined, 'a resume from it would be refused');
+		});
+
+		it('refuses with 410 a position below a copy fence, which settling the copy never lowers', async () => {
+			const T = tableInOwnDatabase();
+			const url = servedBoth(T);
+			const stream = await connect(positions, url);
+			await T.put('a', { value: 'a' });
+			await waitFor(() => stream.frameOf('a'));
+			const id = stream.lastEventId;
+			const key = parseFloat(id);
+			const root = T.primaryStore.rootStore;
+			// a copy started above the position reserves its start, then settles to the highest version it copied
+			await writeCopyBounds(root, 92, { raise: new Map([[0, key + 1]]), at: ['reserved', 'pass'], fence: key + 1 });
+			await writeCopyBounds(root, 92, { raise: new Map([[0, key - 1000]]), release: [['reserved', 'pass']] });
+			assert.strictEqual(T.dbisDB.getSync([Symbol.for('copyBound'), 92, 'reserved', 'pass']), undefined);
+			for (const path of [url, `${url}a`]) assert.strictEqual((await connect(positions, path, id)).status, 410, path);
+			// a lower fence from a later write never lowers it
+			await writeCopyBounds(root, 92, { fence: key - 1000 });
+			assert.strictEqual((await connect(positions, url, id)).status, 410);
+			await T.put('b', { value: 'b' });
+			await waitFor(() => stream.frameOf('b'));
+			await T.put('c', { value: 'c' });
+			await waitFor(() => stream.frameOf('c'));
+			const above = stream.frameOf('b').id;
+			stream.close();
+			assert.ok(parseFloat(above) > key + 1, 'precondition: b was written above the fence');
+			const resumed = await connect(positions, url, above);
+			assert.strictEqual(resumed.status, 200);
+			await waitFor(() => resumed.frameOf('c'));
+			assert.deepStrictEqual(resumed.values(), ['b', 'c']);
+		});
+
+		it('refuses every position where a copy kept no fence, until one is recorded', async () => {
+			const T = tableInOwnDatabase();
+			const url = servedBoth(T);
+			const stream = await connect(positions, url);
+			await T.put('a', { value: 'a' });
+			await waitFor(() => stream.frameOf('a'));
+			const id = stream.lastEventId;
+			const root = T.primaryStore.rootStore;
+			// a copy applied by a build that kept no fence: its bound is below the position, its start unknown
+			await writeCopyBounds(root, 93, { raise: new Map([[0, parseFloat(id) - 1000]]) });
+			assert.strictEqual((await connect(positions, url, id)).status, 410);
+			assert.strictEqual(await fenceUnfencedCopies(root, Date.now()), 1);
+			assert.strictEqual(await fenceUnfencedCopies(root, Date.now()), 0, 'a fenced copy is not fenced again');
+			assert.strictEqual((await connect(positions, url, id)).status, 410, 'issued before the fence');
+			await T.put('b', { value: 'b' });
+			await waitFor(() => stream.frameOf('b'));
+			await T.put('c', { value: 'c' });
+			await waitFor(() => stream.frameOf('c'));
+			const after = stream.frameOf('b').id;
+			stream.close();
+			const resumed = await connect(positions, url, after);
+			assert.strictEqual(resumed.status, 200);
+			await waitFor(() => resumed.frameOf('c'));
+		});
+
+		it('refuses with 409 an id of another incarnation of the table, and one this node cannot place', async () => {
+			const T = tableInOwnDatabase();
+			const url = servedBoth(T);
+			const stream = await connect(positions, url);
+			await T.put('a', { value: 'a' });
+			await waitFor(() => stream.frameOf('a'));
+			const beforeDrop = stream.lastEventId;
+			stream.close();
+			const createdTime = T.dbisDB.getSync(`${T.tableName}/`)?.createdTime;
+			assert.ok(Number.isFinite(createdTime), 'precondition: the table carries a creation stamp');
+			// this node applies a peer's drop that this generation postdates: every other node that applied it, and
+			// recreated the table after it, issues ids of this incarnation, which a node lagging the drop does not
+			recordTableDrop(T.databaseName, T.tableName, createdTime - 1);
+			await waitFor(() => T.dbisDB.getSync(`/dropped/${T.tableName}`)?.droppedTime === createdTime - 1);
+			assert.strictEqual((await connect(positions, url, beforeDrop)).status, 409);
+			const current = await connect(positions, url);
+			await T.put('b', { value: 'b' });
+			await waitFor(() => current.frameOf('b'));
+			await T.put('c', { value: 'c' });
+			await waitFor(() => current.frameOf('c'));
+			const afterDrop = current.frameOf('b').id;
+			assert.notStrictEqual(afterDrop.split('@')[1], beforeDrop.split('@')[1]);
+			const resumed = await connect(positions, url, afterDrop);
+			assert.strictEqual(resumed.status, 200);
+			await waitFor(() => resumed.frameOf('c'));
+			assert.deepStrictEqual(resumed.values(), ['b', 'c']);
+			const classStamp = T.createdTime;
+			T.createdTime = createdTime + 5;
+			try {
+				assert.strictEqual((await connect(positions, url, afterDrop)).status, 409, 'a class the catalog replaced');
+			} finally {
+				T.createdTime = classStamp;
+			}
+			// a drop newer than this generation that has not retired it yet: no other node's id names this table
+			recordTableDrop(T.databaseName, T.tableName, createdTime + 1);
+			await waitFor(() => T.dbisDB.getSync(`/dropped/${T.tableName}`)?.droppedTime === createdTime + 1);
+			assert.strictEqual((await connect(positions, url, afterDrop)).status, 409);
+			assert.strictEqual((await connect(positions, url, beforeDrop)).status, 409);
 		});
 
 		it('ends a live stream at a reload marker with harper-error and an empty id', async () => {

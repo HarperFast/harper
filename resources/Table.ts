@@ -137,7 +137,7 @@ import {
 	checkpointScope,
 	encodeCheckpoint,
 	positionBefore,
-	readCopyBounds,
+	readCopyHistoryStart,
 	readOriginStateEpoch,
 	resumeBoundary,
 	validateCheckpoint,
@@ -2494,8 +2494,8 @@ function resumeRefusal(auditStore: any, generationId: string | undefined, cursor
 
 /**
  * Where this node's history of a table begins, for a position another node may have issued: the start of its
- * database generation, the table's creation here, or a copy bound, above which a copy wrote rows with no history.
- * A copy bound that cannot be read is an unknown start.
+ * database generation, the table's creation here, a copy bound, above which a copy wrote rows with no history, or
+ * the copy fence, below which a copy skipped the log. A bound or fence that cannot be read is an unknown start.
  */
 function portableHistoryStart(table: any): number {
 	const generation = getDatabaseGeneration(table.auditStore);
@@ -2505,7 +2505,8 @@ function portableHistoryStart(table: any): number {
 		// the class on this thread may predate a stamp another thread wrote
 		const createdTime = catalogCreatedTime(table) ?? table.createdTime;
 		if (createdTime > start) start = createdTime;
-		for (const bound of readCopyBounds(table.dbisDB).values()) if (bound > start) start = bound;
+		const copied = readCopyHistoryStart(table.dbisDB, table.primaryStore?.rootStore);
+		if (copied > start) start = copied;
 	} catch (error) {
 		harperLogger.warn?.(`Could not read where the history of ${table.tableName} begins on this node`, error);
 		return Infinity;

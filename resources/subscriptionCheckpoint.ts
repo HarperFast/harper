@@ -27,6 +27,7 @@ export interface SubscriptionCheckpoint {
 export const ORIGIN_ID = Symbol.for('subscription-origin');
 const SEQ_KEY = Symbol.for('seq');
 export const COPY_BOUND_KEY = Symbol.for('copyBound');
+const COPY_FENCE_KEY = Symbol.for('copyFence');
 const EPOCH_BUFFER = 'origin-state-epoch';
 const epochWords = new WeakMap<object, Int32Array>();
 
@@ -110,9 +111,16 @@ export function membersDigest(members: Iterable<[name: string, generation: strin
  * malformed row throws: a bound read as absent would admit.
  */
 export function readCopyBounds(dbisDb: any): Map<number, number> {
+	return scanCopyBounds(dbisDb);
+}
+
+/** Merges every bound row, adding to `peers` each peer a row other than a projection hole's names. */
+function scanCopyBounds(dbisDb: any, peers?: Set<number>): Map<number, number> {
 	const bounds = new Map<number, number>();
-	for (const { value } of dbisDb.getRange({ start: COPY_BOUND_KEY, end: [COPY_BOUND_KEY, Buffer.from([0xff])] })) {
+	for (const { key, value } of dbisDb.getRange({ start: COPY_BOUND_KEY, end: [COPY_BOUND_KEY, Buffer.from([0xff])] })) {
 		mergeCopyBoundRow(bounds, value);
+		// a projection's hole row refuses on its own, through its bound
+		if (peers && typeof key?.[1] === 'number' && key[2] !== 'hole') peers.add(key[1]);
 	}
 	return bounds;
 }
@@ -145,6 +153,11 @@ export interface CopyBoundChange {
 	 * stays; their values need not be, since a reservation can over-approximate what its pass copied.
 	 */
 	release?: (string | number)[][];
+	/**
+	 * Max-merged into `[copyFence, peerId]`: the log position a copy from the peer started at, below which this node
+	 * holds no complete log. Settling a pass never lowers it.
+	 */
+	fence?: number;
 }
 
 /**
@@ -156,7 +169,7 @@ export interface CopyBoundChange {
 export async function writeCopyBounds(
 	rootStore: any,
 	peerId: number,
-	{ raise, at = [], release = [] }: CopyBoundChange
+	{ raise, at = [], release = [], fence }: CopyBoundChange
 ): Promise<boolean> {
 	const epoch = epochWord(rootStore);
 	if (!epoch) {
@@ -178,8 +191,10 @@ export async function writeCopyBounds(
 			}
 		}
 	}
+	if (fence !== undefined && !isCopyBound(fence)) throw new Error(`Invalid copy fence: ${fence}`);
 	const dbisDb = rootStore.dbisDb;
 	const rowKey = [COPY_BOUND_KEY, peerId, ...at];
+	const fenceKey = [COPY_FENCE_KEY, peerId];
 	const plan = () => {
 		let row: { [originId: number]: number } | undefined;
 		if (raise && raise.size > 0) {
@@ -199,41 +214,151 @@ export async function writeCopyBounds(
 		const removals = release
 			.map((slot) => [COPY_BOUND_KEY, peerId, ...slot])
 			.filter((key) => dbisDb.getSync(key) !== undefined);
-		return { row, removals };
+		let fenceRow: { fence: number } | undefined;
+		if (fence !== undefined) {
+			const existing = dbisDb.getSync(fenceKey);
+			if (existing !== undefined && !isCopyBound(existing?.fence)) throw unreadableCopyBound();
+			if (!(existing?.fence >= fence)) fenceRow = { fence };
+		}
+		return { row, removals, fenceRow };
 	};
 	let changed = false;
 	if (rootStore instanceof RocksDatabase) {
-		await dbisDb.withLock([COPY_BOUND_KEY, peerId], async () => {
-			const { row, removals } = plan();
-			if (!row && removals.length === 0) return;
-			const transaction = new RocksTransaction(dbisDb.store);
-			try {
-				if (row) dbisDb.putSync(rowKey, row, { transaction });
-				for (const key of removals) dbisDb.removeSync(key, { transaction });
-				await commitTrackedRocksTransaction(transaction, dbisDb, rootStore);
-			} catch (error) {
-				// a staged or rejected transaction stays open and would pin a snapshot
-				try {
-					transaction.abort();
-				} catch {}
-				throw error;
-			}
-			changed = true;
-		});
+		let committed = false;
+		try {
+			await dbisDb.withLock([COPY_BOUND_KEY, peerId], async () => {
+				const { row, removals, fenceRow } = plan();
+				if (row || removals.length > 0 || fenceRow) {
+					const transaction = new RocksTransaction(dbisDb.store);
+					try {
+						if (row) dbisDb.putSync(rowKey, row, { transaction });
+						if (fenceRow) dbisDb.putSync(fenceKey, fenceRow, { transaction });
+						for (const key of removals) dbisDb.removeSync(key, { transaction });
+						await commitTrackedRocksTransaction(transaction, dbisDb, rootStore);
+						committed = true;
+					} catch (error) {
+						// a staged or rejected transaction stays open and would pin a snapshot
+						try {
+							transaction.abort();
+						} catch {}
+						throw error;
+					}
+					changed = true;
+				}
+				// copied rows are applied once this resolves and must not outlast the fence that refuses their gap; a
+				// fence an earlier write committed and failed to sync is synced here
+				if (fence !== undefined && typeof rootStore.syncWal === 'function') await rootStore.syncWal();
+			});
+		} catch (error) {
+			// a commit whose sync then failed is still visible, so its readers recheck
+			if (committed) Atomics.add(epoch, 0, 1);
+			throw error;
+		}
+		Atomics.add(epoch, 0, 1);
+		return changed;
 	} else {
 		// one started inside another write transaction commits with that one, or, inside an executing batch, after it
 		// while that batch waits on this
 		if (rootStore.env?.writeTxn)
 			throw new Error('A copy bound commits in a transaction of its own, never inside another');
 		changed = await rootStore.transactionAsync(() => {
-			const { row, removals } = plan();
+			const { row, removals, fenceRow } = plan();
 			if (row) dbisDb.putSync(rowKey, row);
+			if (fenceRow) dbisDb.putSync(fenceKey, fenceRow);
 			for (const key of removals) dbisDb.removeSync(key);
-			return Boolean(row) || removals.length > 0;
+			return Boolean(row) || Boolean(fenceRow) || removals.length > 0;
 		});
 	}
 	Atomics.add(epoch, 0, 1);
 	return changed;
+}
+
+/**
+ * The log position below which this node may lack history a copy skipped: the highest copy start any peer's copy
+ * recorded. A peer with copy-bound rows but no fence row copied on a build that kept no fence, so where that copy
+ * started is unknown and nothing is complete (`Infinity`) until `fenceUnfencedCopies` records one.
+ */
+export function readCopyFence(dbisDb: any): number {
+	const peers = new Set<number>();
+	scanCopyBounds(dbisDb, peers);
+	return fenceOver(dbisDb, peers);
+}
+
+/**
+ * Where a portable position's history on this node can begin as far as copies decide it: above every copy bound and
+ * at or above the copy fence (`readCopyFence`), in one pass over each range.
+ */
+export function readCopyHistoryStart(dbisDb: any, rootStore?: any): number {
+	// every bound or fence commit bumps the epoch after it lands, so a result read across an unchanged one is current
+	const epoch = rootStore && epochWord(rootStore) ? readOriginStateEpoch(rootStore) : undefined;
+	const cached = copyHistoryStarts.get(dbisDb);
+	if (epoch !== undefined && cached?.epoch === epoch) return cached.start;
+	const peers = new Set<number>();
+	let start = 0;
+	for (const bound of scanCopyBounds(dbisDb, peers).values()) if (bound > start) start = bound;
+	const fence = fenceOver(dbisDb, peers);
+	if (fence > start) start = fence;
+	if (epoch !== undefined && readOriginStateEpoch(rootStore) === epoch) copyHistoryStarts.set(dbisDb, { epoch, start });
+	return start;
+}
+const copyHistoryStarts = new WeakMap<object, { epoch: number; start: number }>();
+
+function fenceOver(dbisDb: any, boundedPeers: Set<number>): number {
+	let fence = 0;
+	for (const { key, value } of dbisDb.getRange({ start: COPY_FENCE_KEY, end: [COPY_FENCE_KEY, Buffer.from([0xff])] })) {
+		if (!isCopyBound(value?.fence)) throw unreadableCopyBound();
+		boundedPeers.delete(key[1]);
+		if (value.fence > fence) fence = value.fence;
+	}
+	return boundedPeers.size > 0 ? Infinity : fence;
+}
+
+/**
+ * A fence no lower than any this node can read: every readable fence and copy bound, and `now`. For a node whose own
+ * fence is unknown or unreadable, so a copy from it skips no gap it holds.
+ */
+export function copyFenceAtLeast(dbisDb: any, now: number): number {
+	let fence = now;
+	for (const { value } of dbisDb.getRange({ start: COPY_FENCE_KEY, end: [COPY_FENCE_KEY, Buffer.from([0xff])] })) {
+		if (isCopyBound(value?.fence) && value.fence > fence) fence = value.fence;
+	}
+	for (const { key, value } of dbisDb.getRange({ start: COPY_BOUND_KEY, end: [COPY_BOUND_KEY, Buffer.from([0xff])] })) {
+		if (key?.[2] === 'hole' || !value || typeof value !== 'object') continue;
+		for (const bound of Object.values(value)) if (isCopyBound(bound) && bound > fence) fence = bound;
+	}
+	return fence;
+}
+
+function copyBoundPeers(dbisDb: any): Set<number> {
+	const peers = new Set<number>();
+	for (const key of dbisDb.getKeys({ start: COPY_BOUND_KEY, end: [COPY_BOUND_KEY, Buffer.from([0xff])] })) {
+		if (typeof key?.[1] === 'number' && key[2] !== 'hole') peers.add(key[1]);
+	}
+	return peers;
+}
+
+/**
+ * Fences every copy that has no fence (one applied by a build that kept none) at `now`, or at its highest bound if
+ * a clock ahead of this one stamped that higher: positions from before are refused on this node, and those issued
+ * after resume again. Resolves the number of peers fenced.
+ */
+export async function fenceUnfencedCopies(rootStore: any, now: number): Promise<number> {
+	const dbisDb = rootStore?.dbisDb;
+	if (typeof dbisDb?.getKeys !== 'function') return 0;
+	let fenced = 0;
+	for (const peerId of copyBoundPeers(dbisDb)) {
+		if (dbisDb.getSync([COPY_FENCE_KEY, peerId]) !== undefined) continue;
+		let fence = now;
+		for (const { key, value } of dbisDb.getRange({
+			start: COPY_BOUND_KEY,
+			end: [COPY_BOUND_KEY, Buffer.from([0xff])],
+		})) {
+			if (key[1] !== peerId || key[2] === 'hole') continue;
+			for (const bound of Object.values(value ?? {})) if (isCopyBound(bound) && bound > fence) fence = bound;
+		}
+		if (await writeCopyBounds(rootStore, peerId, { fence })) fenced++;
+	}
+	return fenced;
 }
 
 function unreadableCopyBound(): ResumeHistoryUnavailableError {
