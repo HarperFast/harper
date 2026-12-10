@@ -428,6 +428,32 @@ describe('application status across directory scans', function () {
 		await second;
 	});
 
+	it('does not load a refused application that a retried one stops covering', async () => {
+		plugin('statusMaybeThrows', {
+			startOnMainThread(options) {
+				if (options.fail) throw new Error('threw at load');
+			},
+		});
+		await application('status-gate.eu', 'statusMaybeThrows: {}\n');
+		await scan();
+		const shop = await application('status-gate', 'eu:\n  package: eu\n');
+		await nestedPackage(shop, 'eu', 'statusMaybeThrows:\n  fail: true\n');
+		await scan();
+		assert.equal(statusOf('status-gate.eu.statusMaybeThrows'), STATUS.ERROR, 'precondition');
+
+		await fs.writeFile(path.join(shop, 'config.yaml'), '# nothing to load\n');
+		const refusal = new Error('release of status-gate.eu was rejected');
+		await componentLoader.loadComponentDirectories(
+			new Map(),
+			{ isWorker: false, set() {} },
+			new WeakMap(),
+			undefined,
+			new Map([['status-gate.eu', refusal]])
+		);
+
+		assert.equal(registry.getStatus('status-gate.eu')?.message, refusal.message);
+	});
+
 	it('retires a removed application and everything under it on the next scan', async () => {
 		const dir = await application('status-retire-probe', 'statusThrowsProbe: {}\n');
 		await scan();
