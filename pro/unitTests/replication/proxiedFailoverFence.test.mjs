@@ -144,8 +144,12 @@ describe('proxied subscription retirement', () => {
 	it('is dropped when a restored node is removed from its relay’s list', () => {
 		const node = { name: 'failed', url: failedUrl };
 		proxiedSubscriptions.set(proxiedSubscriptionKey(database, peerUrl, failedUrl), record(undefined));
-		removeRestoredNodeFromFailoverEntry({ url: peerUrl, nodes: [{ name: 'peer' }, node] }, node, database, () => {});
+		const requests = [];
+		removeRestoredNodeFromFailoverEntry({ url: peerUrl, nodes: [{ name: 'peer' }, node] }, node, database, (request) =>
+			requests.push(request)
+		);
 		assert.strictEqual(proxiedSubscriptions.size, 0);
+		assert.strictEqual(requests[0].clearStatus, true, 'its teardown must stay off the relay’s shared status');
 	});
 });
 
