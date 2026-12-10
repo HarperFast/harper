@@ -173,6 +173,18 @@ describe('App lifetime', () => {
 		app.close();
 	});
 
+	it('refuses an exclusive listen on a port another listener holds', async () => {
+		const holder = uws.App();
+		const { port } = await listen(holder);
+		const app = uws.App();
+		const second = await new Promise((resolve) =>
+			app.listen('127.0.0.1', port, uws.LIBUS_LISTEN_EXCLUSIVE_PORT, resolve)
+		);
+		assert.strictEqual(second, false);
+		app.close();
+		holder.close();
+	});
+
 	it('keeps no handler from a rejected registration', async () => {
 		const app = uws.App();
 		const refs: WeakRef<object>[] = [];

@@ -208,6 +208,18 @@ describe('closing a connection inside its own callback', () => {
 		assert.match(reply, /\r\n\r\nGzip;Q=X, Chunked$/);
 	});
 
+	it('ignores an empty line before a request line', async () => {
+		const get = 'GET /ok HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n';
+		assert.match(await exchange(port, ['\r\n' + get]), /\r\n\r\nok$/);
+		// Some clients follow a request body with a CRLF, which may arrive on its own.
+		const replies = await exchange(port, [
+			'POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nab',
+			'\r\n',
+			get,
+		]);
+		assert.deepStrictEqual(replies.match(/HTTP\/1.1 \d+/g), ['HTTP/1.1 200', 'HTTP/1.1 200']);
+	});
+
 	it('finishes an empty Content-Length body whose headers arrived in two reads', async () => {
 		const reply = await exchange(port, [
 			'POST /echo HTTP/1.1\r\nHost: x\r\n',

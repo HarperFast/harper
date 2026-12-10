@@ -9,3 +9,4 @@ patch 0006-stop-parsing-once-a-data-handler-upgrades-the-socket.patch
 patch 0007-refuse-malformed-chunk-size-lines.patch
 patch 0008-validate-body-framing-before-dispatch.patch
 patch 0009-finish-an-empty-body-whose-headers-were-split.patch
+patch 0010-ignore-empty-lines-before-a-request-line.patch
