@@ -388,6 +388,11 @@ private:
             (void) end;
         #endif
 
+        /* RFC 9112 2.2: ignore empty lines before the request-line, which some clients send after a body */
+        while (end - postPaddedBuffer >= 2 && postPaddedBuffer[0] == '\r' && postPaddedBuffer[1] == '\n') {
+            postPaddedBuffer += 2;
+        }
+
         /* It is critical for fallback buffering logic that we only return with success
          * if we managed to parse a complete HTTP request (minus data). Returning success
          * for PROXY means we can end up succeeding, yet leaving bytes in the fallback buffer
