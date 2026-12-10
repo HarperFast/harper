@@ -18,7 +18,11 @@ const { getThisNodeId, exportIdMapping } = require('#src/resources/nodeIdMapping
 const { persistOriginClosedFloor, readSnapshotJoin } = require('#src/resources/auditStore');
 const { certifyOriginFloor } = require('#src/resources/originClosedFloor');
 const { backupDirForDatabase, createBackupStream } = require('#src/dataLayer/rocksdbBackup');
-const { restoreJoinSnapshot, SnapshotJoinBlocked } = require('#src/dataLayer/restoreArchive');
+const {
+	restoreJoinSnapshot,
+	databasesReservedByRestore,
+	SnapshotJoinBlocked,
+} = require('#src/dataLayer/restoreArchive');
 const { readRestoreReceipt, restoreReceiptPath } = require('#src/dataLayer/restoreReceipt');
 const { readStagedRecord } = require('#src/dataLayer/archiveStaging');
 const restoreChildRunnerModule = require('#js/dataLayer/restoreChildRunner');
@@ -200,6 +204,7 @@ describeUnlessLmdb('Restoring another node’s archive as a joining node’s dat
 		}
 		assert.strictEqual(readRestoreReceipt(dir).receipt?.state, 'applying');
 		assert.strictEqual(getDatabases()[name], undefined, 'the half-installed database stays blocked');
+		assert.ok(databasesReservedByRestore().includes(name));
 		await assert.rejects(
 			restoreJoinSnapshot(name, () => assert.fail('requested'), { ...identity, sourceName: 'another-node' }),
 			SnapshotJoinBlocked
@@ -211,6 +216,7 @@ describeUnlessLmdb('Restoring another node’s archive as a joining node’s dat
 		assert.strictEqual((await Items.get('a')).label, 'from-source');
 		assert.strictEqual(readSnapshotJoin(Items.auditStore).source, SOURCE);
 		assert.strictEqual(readRestoreReceipt(dir).kind, 'absent');
+		assert.strictEqual(databasesReservedByRestore().includes(name), false);
 		assert.deepStrictEqual(stagingLeft(name), []);
 	});
 

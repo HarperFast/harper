@@ -1344,42 +1344,53 @@ async function cloneApplications(): Promise<void> {
  * copy, unless the restore left it reserved: then setup stops, and the next start finishes that restore.
  */
 async function cloneSnapshots(leaderName: unknown, shardedDatabases: readonly string[]): Promise<void> {
-	if (typeof leaderName !== 'string' || !leaderName) return;
+	const { restoreJoinSnapshot, databasesReservedByRestore, SnapshotJoinBlocked } =
+		await import('../../dataLayer/restoreArchive.ts');
+	const { getThisNodeName } = await import('../../server/nodeName.ts');
+	const finish = (dbName: string, restart: (() => void) | undefined) => {
+		if (!restart) return;
+		restart();
+		throw new Error(`Restarting to load the components an interrupted restore of '${dbName}' kept off`);
+	};
+	// before anything below can skip it: nothing else finishes a restore an earlier attempt left reserving a database
+	for (const dbName of databasesReservedByRestore()) {
+		if (typeof leaderName !== 'string' || !leaderName)
+			throw new SnapshotJoinBlocked(`Database '${dbName}' is reserved by an unfinished restore`);
+		const { restart } = await restoreJoinSnapshot(
+			dbName,
+			() => Promise.reject(new SnapshotJoinBlocked(`Database '${dbName}' is reserved by an unfinished restore`)),
+			snapshotJoinIdentity(leaderName, getThisNodeName())
+		);
+		log(`Finished the interrupted restore of database '${dbName}' from the leader's snapshot`);
+		finish(dbName, restart);
+	}
+	if (skipSnapshot || typeof leaderName !== 'string' || !leaderName) return;
 	if ((process.env.HARPER_STORAGE_ENGINE || envMgr.get(CONFIG_PARAMS.STORAGE_ENGINE)) === 'lmdb') return;
 	const version = await leaderVersion();
-	const copyAll = skipSnapshot
-		? 'CLONE_SKIP_SNAPSHOT is set'
-		: leaderSnapshotJoins(version, packageJson.version)
-			? undefined
-			: `the leader runs ${version ?? 'an unknown release'}`;
-	if (copyAll) log(`Databases are copied, not restored from a snapshot: ${copyAll}`);
+	if (!leaderSnapshotJoins(version, packageJson.version)) {
+		log(`Databases are copied, not restored from a snapshot: the leader runs ${version ?? 'an unknown release'}`);
+		return;
+	}
 	let allDb: Record<string, any>;
 	try {
 		allDb = await leaderRequest({ operation: OPERATIONS_ENUM.DESCRIBE_ALL });
 	} catch (err) {
-		// cloneSchemas asks again, and stops setup if it fails too
-		log(`Could not describe the leader's databases to clone from a snapshot (${err})`);
+		log(`Could not describe the leader's databases to clone from a snapshot (${err}); copying instead`);
 		return;
 	}
-	const { databases } = await import('../../resources/databases.js');
-	const { restoreJoinSnapshot, restoreReservesDatabase, SnapshotJoinBlocked } =
-		await import('../../dataLayer/restoreArchive.ts');
-	const { getThisNodeName } = await import('../../server/nodeName.ts');
+	const { databases } = await import('../../resources/databases.ts');
 	const identity = snapshotJoinIdentity(leaderName, getThisNodeName());
 	for (const dbName of Object.keys(allDb ?? {})) {
 		const describe = allDb[dbName];
 		if (!describe || typeof describe !== 'object' || dbName === SYSTEM_SCHEMA_NAME) continue;
 		if (!isReplicatedDatabase(dbName)) continue;
-		const refusal =
-			copyAll ??
-			snapshotCloneRefusal({
-				describe,
-				sharded: shardedDatabases.includes(dbName),
-				existsLocally: Object.keys(databases[dbName] ?? {}).length > 0,
-			});
-		// an earlier attempt's unfinished restore is finished whatever this attempt would have chosen
-		if (refusal && !restoreReservesDatabase(dbName)) {
-			if (!copyAll) log(`Database '${dbName}' is copied, not restored from a snapshot: ${refusal}`);
+		const refusal = snapshotCloneRefusal({
+			describe,
+			sharded: shardedDatabases.includes(dbName),
+			existsLocally: Object.keys(databases[dbName] ?? {}).length > 0,
+		});
+		if (refusal) {
+			log(`Database '${dbName}' is copied, not restored from a snapshot: ${refusal}`);
 			continue;
 		}
 		const started = Date.now();
@@ -1400,10 +1411,7 @@ async function cloneSnapshots(leaderName: unknown, shardedDatabases: readonly st
 			if (err instanceof SnapshotJoinBlocked) throw err;
 			log(`Could not restore database '${dbName}' from the leader's snapshot (${err}); copying instead`, 'error');
 		}
-		if (restart) {
-			restart();
-			throw new Error(`Restarting to load the components an interrupted restore of '${dbName}' kept off`);
-		}
+		finish(dbName, restart);
 	}
 }
 

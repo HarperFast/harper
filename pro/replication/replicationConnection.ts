@@ -8373,6 +8373,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	// already-applied tail and we drop its entry so nothing newer is ever treated as a duplicate.
 	// Keyed by the *local* node id (matching `event.nodeId` = remoteShortIdToLocalId.get(...)).
 	const leadingDupCursorByNode: Map<number, number> = new Map();
+	let ownNodeIdStore: any;
+	let ownNodeId: number | undefined;
 
 	/**
 	 * Decide whether an incoming record is a *provably-already-applied* leading duplicate that can be
@@ -12011,7 +12013,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			// Read only after proving the header is there: a body shorter than its own 8-byte header is
 			// malformed, and getFloat64 would throw a RangeError past every graceful path below.
 			const frameTxnLogKey = body.byteLength >= 8 ? decoder.getFloat64(0) : NaN;
-			const ownNodeId = getThisNodeId(auditStore);
+			if (ownNodeIdStore !== auditStore || ownNodeId === undefined) {
+				ownNodeIdStore = auditStore;
+				ownNodeId = getThisNodeId(auditStore);
+			}
 			if (!isValidFrameTxnLogKey(frameTxnLogKey)) {
 				// Hold rather than skip, as the missing-table-decoder path does: nothing durable or
 				// status-visible has moved yet, so closing leaves the cursor where it was and the peer

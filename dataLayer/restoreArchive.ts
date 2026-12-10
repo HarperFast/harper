@@ -42,6 +42,7 @@ import {
 	finishOutstandingRestore,
 	publishRestore,
 	type StagedRestoreSource,
+	scanRestoreReceipts,
 } from './restorePublication.ts';
 import {
 	backupDirForDatabase,
@@ -420,9 +421,16 @@ export class SnapshotJoinBlocked extends Error {}
 const joinArchiveLabel = (identity: SnapshotJoinIdentity) =>
 	`snapshot of ${identity.sourceName} for ${identity.nodeName}`;
 
-/** Whether an unfinished restore reserves this database's destination, so only finishing it can create the database. */
-export function restoreReservesDatabase(databaseName: string): boolean {
-	const read = readRestoreReceipt(archiveTarget(databaseName).databaseDir);
+/** Databases whose destination an unfinished restore reserves, so only finishing or withdrawing it can create them. */
+export function databasesReservedByRestore(): string[] {
+	const reserved: string[] = [];
+	for (const { read } of scanRestoreReceipts())
+		if (read.kind === 'valid' && read.receipt.state !== 'committed') reserved.push(read.receipt.database);
+	return reserved;
+}
+
+function restoreReserves(databaseDir: string): boolean {
+	const read = readRestoreReceipt(databaseDir);
 	return !(read.kind === 'absent' || (read.kind === 'valid' && read.receipt.state === 'committed'));
 }
 
@@ -443,13 +451,13 @@ export async function restoreJoinSnapshot(
 			const published = await restoreStagedOnline(databaseName, databaseDir, staged);
 			return published instanceof JobCompletion ? published.afterRecorded : undefined;
 		} catch (error) {
-			if (!restoreReservesDatabase(databaseName)) throw error;
+			if (!restoreReserves(databaseDir)) throw error;
 			throw new SnapshotJoinBlocked(`The restore of '${databaseName}' did not finish: ${(error as Error).message}`, {
 				cause: error,
 			});
 		}
 	};
-	if (restoreReservesDatabase(databaseName)) {
+	if (restoreReserves(databaseDir)) {
 		const interrupted = readRestoreReceipt(databaseDir);
 		const earlier = interrupted.kind === 'valid' ? interrupted.receipt : undefined;
 		if (!earlier || !interruptedArchiveRestoreReceipt(earlier) || earlier.restored_from !== joinArchiveLabel(identity))
