@@ -24,7 +24,7 @@ describe('uws-changes.sh', function () {
 		}
 	}
 	// A base commit, then a commit with `change` on top: a pull request's merge commit and its first parent.
-	function pullRequest(change, { native = true } = {}) {
+	function pullRequest(change, { native = true, base = {} } = {}) {
 		mkdirSync(repo());
 		git('init', '-q');
 		git('config', 'user.name', 'uws fixture');
@@ -32,6 +32,7 @@ describe('uws-changes.sh', function () {
 		git('config', 'commit.gpgSign', 'false');
 		write({ 'server/http.ts': 'base\n' });
 		if (native) write({ 'native/uws/package.json': '{"version":"0.1.0"}\n', 'native/uws/src/index.ts': 'base\n' });
+		write(base);
 		git('add', '.');
 		git('commit', '-qm', 'base');
 		write(change);
@@ -84,6 +85,39 @@ esac
 
 	it('skips the build when a pull request leaves the binding alone', () => {
 		pullRequest({ 'server/http.ts': 'changed\n' });
+		const result = run('pull_request');
+		assert.strictEqual(result.status, 0, result.stderr);
+		assert.strictEqual(result.build, 'false');
+	});
+
+	const lockfile = (packages) =>
+		JSON.stringify({
+			packages: Object.fromEntries(
+				Object.entries(packages).map(([name, version]) => [`node_modules/${name}`, { version }])
+			),
+		});
+
+	it('builds when the root lockfile moves the toolchain the binding builds with', () => {
+		const base = {
+			'package-lock.json': lockfile({ 'node-gyp': '13.1.0', 'typescript': '5.8.2', 'lodash': '4.17.21' }),
+		};
+		pullRequest(
+			{ 'package-lock.json': lockfile({ 'node-gyp': '13.1.0', 'typescript': '5.9.3', 'lodash': '4.17.21' }) },
+			{ base }
+		);
+		const result = run('pull_request');
+		assert.strictEqual(result.status, 0, result.stderr);
+		assert.strictEqual(result.build, 'true');
+	});
+
+	it('skips the build when the root lockfile leaves that toolchain alone', () => {
+		const base = {
+			'package-lock.json': lockfile({ 'node-gyp': '13.1.0', 'typescript': '5.8.2', 'lodash': '4.17.21' }),
+		};
+		pullRequest(
+			{ 'package-lock.json': lockfile({ 'node-gyp': '13.1.0', 'typescript': '5.8.2', 'lodash': '4.17.23' }) },
+			{ base }
+		);
 		const result = run('pull_request');
 		assert.strictEqual(result.status, 0, result.stderr);
 		assert.strictEqual(result.build, 'false');

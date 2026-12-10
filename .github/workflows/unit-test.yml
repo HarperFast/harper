@@ -380,7 +380,6 @@ jobs:
           unitTests/resources/nativeFullTextIndexUpgradeCrash.test.js
           --forbid-pending --fail-zero
 
-  # Builds the uWS binding only when a run changes it, or on a schedule or dispatch (.github/DESIGN.md).
   uws-changes:
     name: uWS binding changes
     runs-on: ubuntu-latest
