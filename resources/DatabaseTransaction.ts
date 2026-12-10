@@ -4062,7 +4062,7 @@ export class DatabaseTransaction implements Transaction {
 								(committedTransaction as RocksTransactionWithRetry | undefined)?.immediateCommit
 							);
 							this.setHandleCommitted(transaction);
-							// only where a later write of this transaction can follow, so a finished one never gains the property
+							// only where a later write of this transaction can follow: nothing reads it otherwise
 							const chainRoot = this.root ?? this;
 							if (
 								stagedWrites > 0 &&

@@ -381,10 +381,15 @@ export class LMDBTransaction extends DatabaseTransaction {
 				const transactionResolution = runTransaction.call(store, () => {
 					const auditStore = store.rootStore.auditStore;
 					const beforePosition = requiresAbortableCommit ? latestAuditPosition(auditStore) : undefined;
-					// we load latest data while in the transaction
-					for (const write of this.writes) write.entry = write.store.getEntry(write.key);
-					if (this.presenceBindings !== undefined) this.checkBoundWrites();
-					for (const write of this.writes) doWrite(write);
+					if (this.presenceBindings !== undefined) {
+						for (const write of this.writes) write.entry = write.store.getEntry(write.key);
+						this.checkBoundWrites();
+					}
+					for (const write of this.writes) {
+						// we load latest data while in the transaction, so a write sees an earlier one to its key
+						write.entry = write.store.getEntry(write.key);
+						doWrite(write);
+					}
 					this.refuseUnconfirmable();
 					if (this.confirmationCount) {
 						const afterPosition = latestAuditPosition(auditStore);
