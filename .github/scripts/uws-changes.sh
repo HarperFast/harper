@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Decides whether a Unit Test run builds the uWS binding, and on a pull request refuses one that changes
-# what the binding's packages ship while native/uws/package.json still names a published version.
+# Decides whether a Unit Test run builds the uWS binding, and on a pull request refuses one that ships,
+# under a version npm already has, other files than the commit that version was built from (its gitHead).
 #
 #   uws-changes.sh <event> [<base commit>]
 #
@@ -50,15 +50,22 @@ output build=true
 [[ "$event" == pull_request ]] || exit 0
 # The tests are in no package; everything else under native/uws, and the workflow that builds the
 # packages, is.
-shipped=$(grep -E '^(native/uws/|\.github/workflows/uws-build\.yml$)' <<< "$changed" | grep -v '^native/uws/test/' || true)
-[[ -n "$shipped" ]] || exit 0
+shipped=(native/uws ':(exclude)native/uws/test' .github/workflows/uws-build.yml)
+[[ -n $(git diff --name-only "$base" HEAD -- "${shipped[@]}") ]] || exit 0
 version=$(jq -r .version native/uws/package.json) || fail 'could not read native/uws/package.json'
-# npm reports E404 both for a version the package lacks and for a package not published yet.
-if published=$(npm view "@harperfast/uws@$version" version --json 2> /dev/null); then
-	if [[ -n "$published" ]]; then
-		fail "@harperfast/uws@$version is already published, and this pull request changes what it ships:" \
-			"$(tr '\n' ' ' <<< "$shipped")— raise version in native/uws/package.json"
-	fi
-elif [[ $(jq -r '.error.code? // empty' <<< "$published" 2> /dev/null) != E404 ]]; then
-	fail "could not read @harperfast/uws@$version from the registry"
+package=@harperfast/uws@$version
+# npm prints nothing for a version the package lacks, and reports E404 for a package not published yet.
+if published=$(npm view "$package" version --json 2> /dev/null); then
+	[[ -n "$published" ]] || exit 0
+elif [[ $(jq -r '.error.code? // empty' <<< "$published" 2> /dev/null) == E404 ]]; then
+	exit 0
+else
+	fail "could not read $package from the registry"
 fi
+source=$(npm view "$package" gitHead) || fail "could not read the gitHead of $package"
+[[ "$source" =~ ^[0-9a-f]{40}$ ]] || fail "$package names no commit it was built from — raise version in native/uws/package.json"
+git cat-file -e "$source^{commit}" 2> /dev/null || git fetch --quiet --no-tags --depth=1 origin "$source" ||
+	fail "could not fetch $source, the commit $package was built from"
+differs=$(git diff --name-only "$source" HEAD -- "${shipped[@]}") || fail "could not compare HEAD with $source"
+[[ -z "$differs" ]] || fail "$package is published, built from $source, and this pull request ships other files under it:" \
+	"$(tr '\n' ' ' <<< "$differs")— raise version in native/uws/package.json"

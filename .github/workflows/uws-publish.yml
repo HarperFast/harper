@@ -5,6 +5,9 @@ name: Publish uWS binding
 # uploading any, uploads the platform packages before the facade that pins them, installs the release
 # from the registry on every target before any dist-tag moves, and tags the commit last. A re-run
 # skips what is already published with the same bytes and fails on anything published with others.
+#
+# No npm token exists: each of the eight packages trusts this workflow file in the uws-npm environment
+# (npm trusted publishing), for publish and for dist-tag, and npm attaches provenance to every upload.
 on:
   workflow_dispatch:
 
@@ -58,9 +61,8 @@ jobs:
     environment: uws-npm
     permissions:
       contents: read
-      id-token: write # npm provenance
+      id-token: write # npm trusted publishing
     env:
-      NEW_PACKAGE_OK: 1
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
       - name: Checkout code
@@ -78,7 +80,10 @@ jobs:
           node-version-file: .node-version
           check-latest: true
           package-manager-cache: false
-          registry-url: https://registry.npmjs.org
+
+      # Trusted publishing reaches dist-tag from npm 11.21.0.
+      - name: Install npm
+        run: npm install --global npm@11.21.3
 
       - name: Download the tested archives
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -111,7 +116,6 @@ jobs:
 
       - name: Publish the platform packages
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           NPM_CONFIG_PROVENANCE: true
         run: |
           while read -r name archive; do
@@ -130,7 +134,6 @@ jobs:
 
       - name: Publish the facade
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           NPM_CONFIG_PROVENANCE: true
         run: |
           read -r name archive < facade.txt
@@ -153,6 +156,7 @@ jobs:
     environment: uws-npm
     permissions:
       contents: read
+      id-token: write # npm trusted publishing
     env:
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
@@ -171,11 +175,12 @@ jobs:
           node-version-file: .node-version
           check-latest: true
           package-manager-cache: false
-          registry-url: https://registry.npmjs.org
+
+      # Trusted publishing reaches dist-tag from npm 11.21.0.
+      - name: Install npm
+        run: npm install --global npm@11.21.3
 
       - name: Promote every package
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           platforms=$(npm view "@harperfast/uws@$VERSION" optionalDependencies --json | jq -r 'keys[]')
           [ "$(wc -l <<< "$platforms")" -eq 7 ] || { echo "::error::@harperfast/uws@$VERSION pins: $platforms"; exit 1; }
