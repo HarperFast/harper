@@ -379,6 +379,44 @@ describe('Re-delivered replicated publishes', function () {
 			assert.deepEqual(deliveries, ['expiring/1:1']);
 		});
 
+		it('skips a re-delivered publish on a table whose records carry @expiresAt and no TTL', async () => {
+			const WithExpiresAt = table({
+				table: 'RedeliveredPublishesExpiresAt',
+				database: 'redeliveredPublishes',
+				attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'n' }, { name: 'expiresAt', expiresAt: true }],
+				audit: true,
+			});
+			const seen = [];
+			const sub = await WithExpiresAt.subscribe({ isCollection: true, omitCurrent: true });
+			sub.on('data', (event) => {
+				if (event.type === 'message') seen.push(`${event.id}:${event.value?.n}`);
+			});
+			const publish = (logKey) => {
+				const context = { source: {}, sourceApply: true, timestamp: logKey };
+				return transaction(context, async () => {
+					const resource = await WithExpiresAt.getResource('expires/1', context);
+					resource._writePublish('expires/1', { n: 1 }, { isNotification: true, nodeId: peer, version: logKey });
+				});
+			};
+			try {
+				restartedAt(writeHead());
+				const logKey = originClock();
+				await publish(logKey);
+				await WithExpiresAt.primaryStore.remove('expires/1');
+				await publish(logKey);
+				const marker = originClock();
+				const context = { source: {}, sourceApply: true, timestamp: marker };
+				await transaction(context, async () => {
+					const resource = await WithExpiresAt.getResource('marker', context);
+					resource._writePublish('marker', { n: 0 }, { isNotification: true, nodeId: peer, version: marker });
+				});
+				await waitFor(() => seen.includes('marker:0'), { timeout: 5000, message: 'marker not delivered' });
+				assert.deepEqual(seen, ['expires/1:1', 'marker:0']);
+			} finally {
+				sub.end();
+			}
+		});
+
 		it('skips one whose entry is in a file after the one open, without an offset recorded', async () => {
 			restartedAt({ sequence: writeHead().sequence - 1 });
 			const logKey = originClock();
