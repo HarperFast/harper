@@ -46,8 +46,17 @@ advances() {
 	[[ "$highest" == "$version" ]]
 }
 
+# A package the registry does not have yet reads as having no versions only under NEW_PACKAGE_OK=1, which
+# the uWS binding's publish sets for its first release, and only on npm's E404: any other failure still fails.
 readVersions() {
-	versions=$(npm view "$1" versions --json) || fail "could not read the versions of $1"
+	local code
+	if versions=$(npm view "$1" versions --json); then return; fi
+	code=$(jq -r '.error.code? // empty' <<< "$versions" 2> /dev/null) || code=''
+	if [[ "${NEW_PACKAGE_OK:-}" == 1 && "$code" == E404 ]]; then
+		versions='[]'
+		return
+	fi
+	fail "could not read the versions of $1"
 }
 
 # <line> is X.Y or X. A stable release compares only with stable ones.
@@ -66,7 +75,11 @@ newestOfLine() {
 # backwards when release lines publish out of order.
 selectTag() {
 	local name=$1 version=$2 baseTag lineTag baseVersion lineVersion line stable=true
-	readDistTags "$name"
+	if [[ "${NEW_PACKAGE_OK:-}" == 1 ]] && readVersions "$name" && [[ "$versions" == '[]' ]]; then
+		distTags='{}'
+	else
+		readDistTags "$name"
+	fi
 	if [[ "$version" == *-* ]]; then
 		baseTag=next
 		stable=false

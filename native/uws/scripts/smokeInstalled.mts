@@ -1,0 +1,88 @@
+/**
+ * Installs the facade and its platform package the way a consumer gets them, outside the checkout,
+ * then serves a request through them and checks that the checkout-only `uws-checkout` condition
+ * cannot load anything there. `--tarballs` unpacks the archives `pack.mts` wrote; `--registry`
+ * installs a published version with npm, which also exercises npm's os/cpu/libc filter.
+ *
+ * @example node scripts/smokeInstalled.mts --tarballs ../../uws-pack
+ * @example node scripts/smokeInstalled.mts --registry 0.1.0
+ */
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+
+const [mode, source] = process.argv.slice(2);
+if (!['--tarballs', '--registry'].includes(mode) || !source) {
+	throw new Error('usage: smokeInstalled.mts --tarballs <directory> | --registry <version>');
+}
+
+function run(command: string, args: string[], cwd: string) {
+	return spawnSync(command, args, { cwd, encoding: 'utf8', shell: process.platform === 'win32' && command === 'npm' });
+}
+
+function check(condition: unknown, message: string): asserts condition {
+	if (!condition) {
+		throw new Error(message);
+	}
+}
+
+const app = mkdtempSync(join(tmpdir(), 'uws-smoke-'));
+try {
+	writeFileSync(join(app, 'package.json'), '{"private":true}\n');
+	if (mode === '--tarballs') {
+		for (const archive of readdirSync(source).filter((file) => file.endsWith('.tgz'))) {
+			const unpacked = mkdtempSync(join(app, 'unpack-'));
+			const tar = run('tar', ['-xzf', resolve(source, archive), '-C', unpacked, '--strip-components=1'], app);
+			check(tar.status === 0, `tar -xzf ${archive} failed: ${tar.stderr}`);
+			const { name } = JSON.parse(readFileSync(join(unpacked, 'package.json'), 'utf8'));
+			mkdirSync(dirname(join(app, 'node_modules', name)), { recursive: true });
+			renameSync(unpacked, join(app, 'node_modules', name));
+		}
+	} else {
+		const npm = run(
+			'npm',
+			['install', '--no-audit', '--no-fund', '--ignore-scripts', `@harperfast/uws@${source}`],
+			app
+		);
+		check(npm.status === 0, `npm install @harperfast/uws@${source} failed: ${npm.stderr}`);
+	}
+
+	const { platformPackageName } = createRequire(import.meta.url)(
+		join(app, 'node_modules', '@harperfast', 'uws', 'dist', 'loadBinding.js')
+	);
+	const installed = readdirSync(join(app, 'node_modules', '@harperfast')).filter((name) => name.startsWith('uws-'));
+	check(
+		installed.length === 1 && `@harperfast/${installed[0]}` === platformPackageName(),
+		`expected only ${platformPackageName()} beside the facade, found ${installed.join(', ') || 'none'}`
+	);
+
+	const serve = run(
+		process.execPath,
+		[
+			'-e',
+			`const uws = require('@harperfast/uws');
+			const app = uws.App().get('/*', (res) => res.end('served'));
+			app.listen('127.0.0.1', 0, async (socket) => {
+				const body = await (await fetch('http://127.0.0.1:' + uws.us_socket_local_port(socket) + '/')).text();
+				console.log(body);
+				app.close();
+			});`,
+		],
+		app
+	);
+	check(
+		serve.stdout.trim() === 'served',
+		`serving through the installed package failed: ${serve.stdout}${serve.stderr}`
+	);
+
+	const checkout = run(process.execPath, ['--conditions=uws-checkout', '-e', "require('@harperfast/uws')"], app);
+	check(
+		checkout.status !== 0 && /build[\\/]Release[\\/]uws\.node/.test(checkout.stderr),
+		`the uws-checkout condition must not load anything in an installed package: ${checkout.stdout}${checkout.stderr}`
+	);
+	console.log(`${installed[0]} installed alone, served a request, and refused uws-checkout`);
+} finally {
+	rmSync(app, { recursive: true, force: true });
+}

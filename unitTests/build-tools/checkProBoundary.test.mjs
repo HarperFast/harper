@@ -139,6 +139,13 @@ describe('pro boundary check', () => {
 });
 
 describe('harper package contents check', () => {
+	it('reports the uWS binding sources, which ship as their own packages', () => {
+		assert.deepStrictEqual(
+			forbiddenPackFiles(['native/uws/src/binding/uws.cpp', 'native/uws/package.json', 'utility/native/notes.md']),
+			['native/uws/src/binding/uws.cpp', 'native/uws/package.json']
+		);
+	});
+
 	it('reports pro sources, pro build output and a pro archive', () => {
 		const nested = [
 			'node_modules/@harperfast/harper-pro',

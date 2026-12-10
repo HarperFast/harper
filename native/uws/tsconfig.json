@@ -1,0 +1,16 @@
+{
+	"compilerOptions": {
+		"target": "es2023",
+		"module": "nodenext",
+		"moduleResolution": "nodenext",
+		"strict": true,
+		"allowImportingTsExtensions": true,
+		"rewriteRelativeImportExtensions": true,
+		"erasableSyntaxOnly": true,
+		"verbatimModuleSyntax": false,
+		"noEmit": true,
+		"types": ["node"],
+		"skipLibCheck": true
+	},
+	"include": ["src", "test", "scripts"]
+}

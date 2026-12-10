@@ -118,6 +118,7 @@ Use this to land in the right folder before grepping. Every top-level folder is 
 - **`validation/`** — input shape validation (Joi + `validate.js`). Entry: `validationWrapper.js`. **Not authorization** — that's in `security/`. Tests: `unitTests/validation/`.
 - **`upgrade/`** — version-upgrade orchestration. Entry: `directivesManager.js` exports `processDirectives()`. Per-version logic in `directives/`. Tests: `integrationTests/upgrade/`.
 - **`launchServiceScripts/`** — thin launchers that delegate to `server/operationsServer.ts`. `checkNodeVersion.js` is the pre-flight Node version check.
+- **`native/`** — native addons built and published from this tree, never shipped in harper's own package. `native/uws/` is `@harperfast/uws`, a Node-API binding over uWebSockets (vendored in `deps/`, see `deps/VERSION`): `npm run build:uws`, `npm run test:uws`. CI and publishing: `.github/workflows/uws-build.yml`, `uws-publish.yml` ([.github/DESIGN.md](.github/DESIGN.md)). Tests: `native/uws/test/` (`node:test`).
 - **`json/`** — system schema definitions. `systemSchema.json` defines built-in tables (`hdb_user`, `hdb_role`, `hdb_permission`). Loaded at startup; no code.
 
 ### Harper Pro (`pro/`)
