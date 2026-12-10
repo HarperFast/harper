@@ -41,7 +41,7 @@ import { SchemaEventMsg } from '../../server/threads/itc.ts';
 import { asyncSetTimeout } from '../../utility/common_utils.ts';
 import { transaction } from '../../resources/transaction.ts';
 import { searchOpening, releaseSearchOpening } from '../../resources/Resource.ts';
-import { ALTERNATE_COMPARATOR_NAMES } from '../../resources/search.ts';
+import { ALTERNATE_COMPARATOR_NAMES, findAttribute } from '../../resources/search.ts';
 import type {
 	Condition,
 	Query,
@@ -81,22 +81,20 @@ export type SearchByConditionsRequest = Query &
 
 const DISTANCES = new Set(['cosine', 'euclidean', 'dotProduct']);
 /**
- * A vector threshold's comparator, lt or le, after checking its operands; undefined for any other condition, whose
- * target, distance, ef and filterExpansion are dropped unchecked, as before: a target would stop the value's coercion
- * to the attribute's type.
+ * The comparator, lt or le, under which a condition on an HNSW attribute keeps its target, distance, ef and
+ * filterExpansion, after checking them. Any other condition drops those keys unchecked, as before: a target would
+ * stop the value's coercion to the attribute's type.
  */
 function vectorThreshold(condition: DirectCondition, table: any): 'lt' | 'le' | undefined {
-	const { target, distance, ef, filterExpansion } = condition;
-	if (target === undefined) return;
+	if (!vectorAttribute(table, condition.attribute ?? condition.search_attribute)) return;
 	const comparator = condition.comparator ?? condition.search_type;
 	const threshold = typeof comparator === 'string' && (ALTERNATE_COMPARATOR_NAMES[comparator] ?? comparator);
-	if (scalarAttribute(table, condition.attribute ?? condition.search_attribute)) return;
-	// the planner's own ordering comparator applies no distance limit, so a target under it is refused, not dropped
-	if (threshold === 'sort')
+	// dropping the target would drop its distance limit with it, and `sort` applies none
+	if (threshold !== 'lt' && threshold !== 'le')
 		throw new ClientError(
-			'A vector condition needs a less_than or less_than_equal comparator; order by distance with sort'
+			'A condition with a target needs a less_than or less_than_equal comparator; order by distance with sort'
 		);
-	if (threshold !== 'lt' && threshold !== 'le') return;
+	const { target, distance, ef, filterExpansion } = condition;
 	if (!(Array.isArray(target) && target.length > 0 && target.every((element) => Number.isFinite(element))))
 		throw new ClientError('A condition target must be a non-empty array of numbers');
 	const value = condition.value !== undefined ? condition.value : condition.search_value;
@@ -112,24 +110,23 @@ function vectorThreshold(condition: DirectCondition, table: any): 'lt' | 'le' | 
 		throw new ClientError('A condition filterExpansion must be a positive number');
 	return threshold;
 }
-/** A declared attribute with no custom index, such as a vector index, so a target on it is a stray key; a path names one on the table its relationships lead to. */
-function scalarAttribute(table: any, attribute: unknown): boolean {
-	const path = Array.isArray(attribute) ? attribute : [attribute];
-	const name = path[path.length - 1];
-	if (typeof name !== 'string') return false;
-	const owner = path.length > 1 ? relatedTable(table, path.slice(0, -1)) : table;
-	const declared = owner?.attributes?.find((candidate: any) => candidate.name === name);
-	return declared !== undefined && !(typeof declared.indexed === 'object' && declared.indexed?.type);
+/** Whether a condition's attribute, resolved as the planner resolves it, has an HNSW index. */
+function vectorAttribute(table: any, attribute: unknown): boolean {
+	if (!isAttributePath(attribute) || !table?.attributes) return false;
+	return findAttribute(table.attributes, attribute)?.indexed?.type === 'HNSW';
 }
-/** The table a path of relationship attributes leads to, as the search resolves a relationship group; undefined if it leads to none. */
-function relatedTable(table: any, path: unknown): any {
-	for (const name of Array.isArray(path) ? path : [path]) {
-		const relationship = table?.attributes?.find((candidate: any) => candidate.name === name);
-		table = relationship?.relationship
-			? relationship.definition?.tableClass || relationship.elements?.definition?.tableClass
-			: undefined;
-	}
-	return table;
+/** The table a relationship group's conditions run on; undefined if its attribute is not a relationship. */
+function relatedTable(table: any, attribute: unknown): any {
+	if (!isAttributePath(attribute) || !table?.attributes) return;
+	const relationship = findAttribute(table.attributes, attribute);
+	if (relationship?.relationship)
+		return relationship.definition?.tableClass || relationship.elements?.definition?.tableClass;
+}
+function isAttributePath(attribute: unknown): attribute is string | string[] {
+	return (
+		typeof attribute === 'string' ||
+		(Array.isArray(attribute) && attribute.length > 0 && attribute.every((name) => typeof name === 'string'))
+	);
 }
 
 function afterOpening(results: any) {
@@ -178,11 +175,9 @@ export class ResourceBridge extends BridgeMethods {
 			} else {
 				const c = condition as DirectCondition;
 				validateFullTextScoringOptions(c, fullTextComparatorMode(c.comparator ?? c.search_type));
-				const vector = vectorThreshold(c, owner);
-				return {
+				const mapped: any = {
 					attribute: c.attribute ?? c.search_attribute,
-					// a vector threshold's comparator in the form the index reads
-					comparator: vector ?? c.comparator ?? c.search_type,
+					comparator: c.comparator ?? c.search_type,
 					value: c.value !== undefined ? c.value : c.search_value, // null is valid value
 					...(c.fuzzyDistance === undefined ? null : { fuzzyDistance: c.fuzzyDistance }),
 					...(c.fuzzyTranspositions === undefined ? null : { fuzzyTranspositions: c.fuzzyTranspositions }),
@@ -194,11 +189,18 @@ export class ResourceBridge extends BridgeMethods {
 					...(c.waitForIndexMilliseconds === undefined
 						? null
 						: { waitForIndexMilliseconds: c.waitForIndexMilliseconds }),
-					...(!vector ? null : { target: c.target }),
-					...(!vector || c.distance === undefined ? null : { distance: c.distance }),
-					...(!vector || c.ef === undefined ? null : { ef: c.ef }),
-					...(!vector || c.filterExpansion === undefined ? null : { filterExpansion: c.filterExpansion }),
 				};
+				if (c.target !== undefined) {
+					const threshold = vectorThreshold(c, owner);
+					if (threshold) {
+						mapped.comparator = threshold; // the spelling the index reads
+						mapped.target = c.target;
+						if (c.distance !== undefined) mapped.distance = c.distance;
+						if (c.ef !== undefined) mapped.ef = c.ef;
+						if (c.filterExpansion !== undefined) mapped.filterExpansion = c.filterExpansion;
+					}
+				}
+				return mapped;
 			}
 		}
 

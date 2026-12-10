@@ -1256,8 +1256,10 @@ describe('HNSW limit above the resolved search ef', () => {
 			assert.strictEqual(await captureLayer0Ef(T, {}, { ef: 4500 }), 4500);
 			// a schema value that is not a number, as one stored before schema options were checked can be,
 			// leaves the ceiling in place
-			customIndex.efConstructionSearch = NaN;
-			assert.strictEqual(await captureLayer0Ef(T, {}, { ef: 1_000_000 }), 2 * 2048);
+			for (const legacy of [NaN, 'Infinity', '5000']) {
+				customIndex.efConstructionSearch = legacy;
+				assert.strictEqual(await captureLayer0Ef(T, {}, { ef: 1_000_000 }), 2 * 2048, String(legacy));
+			}
 		} finally {
 			Object.assign(customIndex, { efConstructionSearch, efSearchConfigured });
 		}
@@ -1301,6 +1303,14 @@ describe('HNSW limit above the resolved search ef', () => {
 			assert.deepStrictEqual(budgets({ ef: 100, filterExpansion: 1_000_000 }), [ceiling]);
 		} finally {
 			Object.assign(customIndex, { filterExpansion, filterExpansionConfigured });
+		}
+		// so is a schema ef that is not a number: the budget it would buy is not one either
+		const { efConstructionSearch, efSearchConfigured } = customIndex;
+		Object.assign(customIndex, { efConstructionSearch: 'not a number', efSearchConfigured: true });
+		try {
+			assert.deepStrictEqual(budgets({ filterExpansion: 1 }), [ceiling]);
+		} finally {
+			Object.assign(customIndex, { efConstructionSearch, efSearchConfigured });
 		}
 	});
 

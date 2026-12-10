@@ -185,9 +185,8 @@ async function queryResource(
 /**
  * Execute a threshold query (le/lt comparator) via the HTTP QUERY method.
  *
- * The `target` vector is carried on the condition object. Reaching Table.search()
- * directly through the QUERY body preserves it; the operations-API
- * search_by_conditions path would strip it via mapCondition.
+ * The `target` vector is carried on the condition object, which the QUERY body
+ * hands to Table.search() as it is.
  */
 async function vectorThresholdSearch(
 	httpURL: string,

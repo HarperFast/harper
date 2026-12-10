@@ -46,7 +46,6 @@ const SEARCH_COMPARATORS = [
 	'not_equal',
 	...FULL_TEXT_COMPARATORS,
 ];
-/** An attribute name, or a path through relationships to one. */
 const ATTRIBUTE_PATH = {
 	type: ['string', 'array'],
 	items: { type: 'string' },

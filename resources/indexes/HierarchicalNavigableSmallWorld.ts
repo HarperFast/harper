@@ -1984,10 +1984,15 @@ export class HierarchicalNavigableSmallWorld {
 		// holds as the table grows.
 		let effectiveEf = this.efConstructionSearch;
 		const explicitEf = ef !== undefined && ef > 0;
-		// a schema value that is not a number above the ceiling (one stored before schema options were
-		// checked) leaves the ceiling in place
+		// a schema value that is not a finite number above the ceiling (one stored before schema options
+		// were checked) leaves the ceiling in place
 		if (explicitEf)
-			effectiveEf = Math.min(ef, this.efSearchConfigured && effectiveEf > LIMIT_EF_MAX ? effectiveEf : LIMIT_EF_MAX);
+			effectiveEf = Math.min(
+				ef,
+				this.efSearchConfigured && Number.isFinite(effectiveEf) && effectiveEf > LIMIT_EF_MAX
+					? effectiveEf
+					: LIMIT_EF_MAX
+			);
 		else if (!this.efSearchConfigured) effectiveEf = autoScaleEf(this.approximateNodeCount());
 		// The ef the index chose for itself, before any limit-derived widening. The filter budget below
 		// stays calibrated against this rather than against what a caller's `limit` asked for.
@@ -2018,11 +2023,14 @@ export class HierarchicalNavigableSmallWorld {
 		const budgetEf = explicitEf || this.efSearchConfigured ? resolvedEf : Math.min(resolvedEf, AUTO_EF_MAX);
 		const indexVisits = budgetEf * this.filterExpansion;
 		// A per-query filterExpansion buys at most QUERY_VISITS_MAX visits, or what the index's own
-		// expansion spends at this ef if that is a larger number; a per-query 0 still means unset.
-		const queryVisits =
-			filterExpansion && filterExpansion > 0
-				? Math.min(budgetEf * filterExpansion, indexVisits > QUERY_VISITS_MAX ? indexVisits : QUERY_VISITS_MAX)
-				: undefined;
+		// expansion spends at this ef if that is a larger finite number; a per-query 0 still means unset.
+		let queryVisits: number | undefined;
+		if (filterExpansion && filterExpansion > 0) {
+			const ceiling = Number.isFinite(indexVisits) && indexVisits > QUERY_VISITS_MAX ? indexVisits : QUERY_VISITS_MAX;
+			const requested = budgetEf * filterExpansion;
+			// a request that is not a number, from a schema ef stored before options were checked, gets the ceiling
+			queryVisits = requested < ceiling ? requested : ceiling;
+		}
 		const predicateMaxVisits = queryVisits ?? indexVisits;
 		const allowedKeys =
 			filter && candidateKeys ? this.collectCandidateKeys(candidateKeys, resolvedEf, predicateMaxVisits) : undefined;

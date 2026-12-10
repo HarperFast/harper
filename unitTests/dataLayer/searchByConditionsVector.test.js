@@ -37,6 +37,7 @@ describe('search_by_conditions on a vector index', () => {
 				{ name: 'id', isPrimaryKey: true },
 				{ name: 'tag', indexed: true },
 				{ name: 'count', type: 'Int', indexed: true },
+				{ name: 'details', properties: [{ name: 'count', type: 'Int' }] },
 				{ name: 'vec', type: 'Array', indexed: { type: 'HNSW', distance: 'cosine' } },
 				{ name: 'quantized', type: 'Array', indexed: { type: 'HNSW', distance: 'cosine', quantization: 'int8' } },
 			],
@@ -248,11 +249,13 @@ describe('search_by_conditions on a vector index', () => {
 				['b'],
 				JSON.stringify(condition)
 			);
-		await Vectors.put('f', { tag: 'counted', count: 7, vec: [1, 1, 0] });
+		await Vectors.put('f', { tag: 'counted', count: 7, details: { count: 7 }, vec: [1, 1, 0] });
 		try {
-			// a stray target does not stop the value's coercion to the attribute's type, under any comparator
+			// a stray target does not stop the value's coercion to the attribute's type, under any comparator,
+			// on an object's property as on the record's own
 			for (const condition of [
 				{ attribute: 'count', comparator: 'equals', value: '7', target: [1] },
+				{ attribute: ['details', 'count'], comparator: 'less_than', value: '8', target: [1] },
 				{ attribute: 'count', comparator: 'less_than', value: '8', target: [1] },
 				{ search_attribute: 'count', search_type: 'less_than_equal', search_value: '7', target: 'apple', ef: 1.5 },
 			])
@@ -266,26 +269,24 @@ describe('search_by_conditions on a vector index', () => {
 		}
 	});
 
-	it('refuses a threshold with any other comparator', async () => {
-		await assert.rejects(
-			ids(searchByConditions(request({ conditions: [threshold({ comparator: 'greater_than' })] }))),
-			(error) => error.statusCode === 400 && /Can not use "greater_than" comparator with HNSW/.test(error.message)
-		);
-	});
-
-	it('refuses a target under the sort comparator, which applies no distance limit, wherever it sits', async () => {
-		const sorted = threshold({ comparator: 'sort', value: 0 });
-		for (const conditions of [
-			[{ operator: 'and', conditions: [sorted] }],
-			[
-				{ attribute: 'tag', value: 'odd' },
-				{ operator: 'and', conditions: [sorted] },
-			],
+	it('refuses a target under any comparator but lt or le, which would drop its distance limit, wherever it sits', async () => {
+		for (const vector of [
+			threshold({ comparator: 'greater_than' }),
+			threshold({ comparator: 'sort', value: 0 }),
+			threshold({ comparator: undefined }),
 		])
-			await assert.rejects(
-				ids(searchByConditions(request({ conditions }))),
-				(error) => error.statusCode === 400 && /needs a less_than or less_than_equal comparator/.test(error.message),
-				JSON.stringify(conditions)
-			);
+			for (const conditions of [
+				[vector],
+				[{ attribute: 'tag', value: 'odd' }, vector],
+				[
+					{ attribute: 'tag', value: 'odd' },
+					{ operator: 'and', conditions: [vector] },
+				],
+			])
+				await assert.rejects(
+					ids(searchByConditions(request({ conditions }))),
+					(error) => error.statusCode === 400 && /needs a less_than or less_than_equal comparator/.test(error.message),
+					JSON.stringify(conditions)
+				);
 	});
 });

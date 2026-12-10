@@ -350,7 +350,7 @@ Conditions can query a declared full-text index with the `matches`, `matches_all
 
 Vector conditions (Added in: v5.5.0):
 
-On a vector (HNSW) attribute, a `less_than` or `less_than_equal` condition with a `target` vector returns the records within `value` of it, and keeps the condition's `distance` and `ef`. A top-level `sort` on the vector orders by distance instead. The Operations API refuses a malformed `target`, `distance`, `ef` or `filterExpansion` before it searches; REST and `search()` leave it to the vector index, which ignores some, such as an `ef` or `filterExpansion` of 0, rather than refusing them. See [Filtering by Distance Threshold](../database/schema.md#filtering-by-distance-threshold).
+On a vector (HNSW) attribute, a `less_than` or `less_than_equal` condition with a `target` vector returns the records within `value` of it, and keeps the condition's `distance`, `ef` and `filterExpansion`. A `target` under any other comparator is a 400; a top-level `sort` on the vector orders by distance instead. On such a threshold, the Operations API refuses a malformed `target`, `distance`, `ef` or `filterExpansion` before it searches; REST and `search()` leave it to the vector index, which ignores some, such as an `ef` or `filterExpansion` of 0, rather than refusing them. See [Filtering by Distance Threshold](../database/schema.md#filtering-by-distance-threshold).
 
 ```json
 {
