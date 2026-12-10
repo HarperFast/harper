@@ -45,6 +45,12 @@ describe('routesRestrictReplication', () => {
 		['a route that excludes tables', [{ hostname: 'a', sendsTo: [{ target: 'b', excludeTables: ['Private'] }] }], true],
 		['a route that names what it receives', [{ hostname: 'a', receivesFrom: ['b'] }], true],
 		['a nested restricted route', [{ routes: [{ hostname: 'a', replicates: false }] }], true],
+		['node rows that replicate everything', [{ name: 'a', replicates: true, subscriptions: null, sendsTo: [] }], false],
+		[
+			'a node row with a replicates object',
+			[{ name: 'a', replicates: { sendsTo: [{ target: 'b', excludeTables: ['Private'] }] } }],
+			true,
+		],
 	]) {
 		it(`is ${expected} for ${label}`, () => {
 			assert.strictEqual(routesRestrictReplication(routes), expected);

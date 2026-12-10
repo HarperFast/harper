@@ -9707,7 +9707,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									nodeId: entry.nodeId,
 									// the writer by name: the reader's retrieval socket has no map for this node's ids, and an
 									// id this node cannot name is left unnamed rather than claimed
-									originNode: entry.nodeId ? getNodeNameForId(table.auditStore, entry.nodeId, true) : server.hostname,
+									originNode:
+										(entry.nodeId ?? 0) === getThisNodeId(table.auditStore)
+											? server.hostname
+											: getNodeNameForId(table.auditStore, entry.nodeId ?? 0, true),
 									user: entry.user,
 								};
 								// every uncertified answer encodes as before
@@ -11457,11 +11460,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 																.includes(remoteNodeName)
 														)
 															continue;
-														// same origin normalization as recordNodeId below: undefined means we authored it
-														if (
-															withheldOriginNodeId !== undefined &&
-															(entry.nodeId ?? nodeId) === withheldOriginNodeId
-														) {
+														// same origin normalization as recordNodeId below: a row with no id reads as id 0
+														if (withheldOriginNodeId !== undefined && (entry.nodeId ?? 0) === withheldOriginNodeId) {
 															withheldRecordCount++;
 															continue;
 														}
@@ -11477,8 +11477,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 														// The record's ORIGIN, not ours: stamping a copy with the copier's id
 														// re-attributes every copied record, so it can never tie against its true
 														// origin on the follower. `entry.nodeId` is this node's local id for that
-														// origin (undefined/0 = us) — the same id space the wire uses.
-														const recordNodeId = entry.nodeId ?? nodeId;
+														// origin (absent reads as 0, as the encoder writes it) — the same id space the wire uses.
+														const recordNodeId = entry.nodeId ?? 0;
 														const copyTxnLogKey = getCopyTxnLogKey(entry, auditStore, table.tableId, recordNodeId);
 														const isReplica = Boolean(entry.metadataFlags & REPLICA);
 														const isStub = Boolean(entry.metadataFlags & (INVALIDATED | REPLICA));

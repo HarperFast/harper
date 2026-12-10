@@ -526,9 +526,13 @@ async function establishReplicationSetup(syncStartedAt: number, priorMarker?: Sy
 	// the existing self-bootstrap (cert-auth users are bootstrapping inside an already-clustered
 	// environment that has the cluster CA chain).
 	// with certificate auth nothing is restored, but a restore an earlier credential attempt left unfinished still stops setup
-	const restrictedRoutes =
-		routesRestrictReplication(leaderConfigData.replication?.routes) ||
-		routesRestrictReplication(envMgr.get(CONFIG_PARAMS.REPLICATION_ROUTES));
+	const { getHDBNodeTable } = await import('../replication/knownNodes.ts');
+	const restrictedRoutes = [
+		leaderConfigData.replication?.routes,
+		envMgr.get(CONFIG_PARAMS.REPLICATION_ROUTES),
+		leaderStatus?.connections,
+		Array.from(getHDBNodeTable().search([])),
+	].some(routesRestrictReplication);
 	await cloneSnapshots(usingCertAuth ? undefined : leaderStatus?.node_name, shardedDatabases, restrictedRoutes);
 
 	// After the snapshots: an application's schema would create its database first, and a retried attempt
@@ -1395,6 +1399,7 @@ async function cloneSnapshots(
 		return;
 	}
 	const { databases } = await import('../../resources/databases.ts');
+	const { readSnapshotJoin } = await import('../../resources/auditStore.ts');
 	const identity = snapshotJoinIdentity(leaderName, getThisNodeName());
 	for (const dbName of Object.keys(allDb ?? {})) {
 		const describe = allDb[dbName];
@@ -1406,6 +1411,12 @@ async function cloneSnapshots(
 			existsLocally: Object.keys(databases[dbName] ?? {}).length > 0,
 			restrictedRoutes,
 		});
+		const loaded: any = Object.values(databases[dbName] ?? {})[0];
+		const joined = loaded?.auditStore && readSnapshotJoin(loaded.auditStore);
+		if (joined?.source === identity.sourceName && joined.node === identity.nodeName) {
+			log(`Database '${dbName}' was already restored from the leader's snapshot`);
+			continue;
+		}
 		if (refusal) {
 			log(`Database '${dbName}' is not restored from a snapshot: ${refusal}`);
 			continue;
@@ -1413,16 +1424,12 @@ async function cloneSnapshots(
 		const started = Date.now();
 		let restart: (() => void) | undefined;
 		try {
-			const { adopted, ...restored } = await restoreJoinSnapshot(
+			const restored = await restoreJoinSnapshot(
 				dbName,
 				() => requestLeaderSnapshot(leaderHTTPTarget(), dbName),
 				identity
 			);
-			log(
-				adopted
-					? `Database '${dbName}' was already restored from the leader's snapshot`
-					: `Restored database '${dbName}' from the leader's snapshot in ${Date.now() - started}ms`
-			);
+			log(`Restored database '${dbName}' from the leader's snapshot in ${Date.now() - started}ms`);
 			restart = restored.restart;
 		} catch (err) {
 			if (err instanceof SnapshotJoinBlocked) throw err;

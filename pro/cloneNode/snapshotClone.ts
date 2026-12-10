@@ -45,19 +45,21 @@ export function snapshotJoinIdentity(leaderName: string, nodeName: string): Snap
 }
 
 /**
- * Whether any of `routes` limits what replicates over it (a direction, a database, or excluded tables). A
- * snapshot holds everything the leader has, so only an unrestricted cluster can take one in place of a copy.
+ * Whether any of `routes` (configured routes, or `hdb_nodes` rows) limits what replicates over it: a
+ * direction, a database, or excluded tables. A snapshot holds everything the leader has, so only an
+ * unrestricted cluster can take one in place of a copy.
  */
 export function routesRestrictReplication(routes: unknown): boolean {
 	if (!Array.isArray(routes)) return false;
+	const listed = (value: unknown) => (Array.isArray(value) ? value.length > 0 : value != null);
 	return routes.some(
 		(route) =>
 			route &&
 			typeof route === 'object' &&
-			((route.replicates !== undefined && route.replicates !== true) ||
-				route.sendsTo !== undefined ||
-				route.receivesFrom !== undefined ||
-				route.subscriptions !== undefined ||
+			((route.replicates != null && route.replicates !== true) ||
+				listed(route.sendsTo) ||
+				listed(route.receivesFrom) ||
+				listed(route.subscriptions) ||
 				routesRestrictReplication(route.routes))
 	);
 }
