@@ -345,6 +345,12 @@ describe('Joining a cluster from a copy of another node’s database', function 
 			});
 			await refused(copy, {}, /holds what the source received from join-/);
 		});
+		it('an origin the source had no name for', async () => {
+			const copy = await sourceCopy({
+				prepare: async (Node) => void getIdOfRemoteNode('unnamed-7@relay', Node.auditStore),
+			});
+			await refused(copy, { refusedNamePrefixes: ['unnamed-'] }, /no name for \(unnamed-7@relay\)/);
+		});
 		it('a copy with no log of its own', async () => {
 			const copy = await sourceCopy();
 			rmSync(join(copy.path, 'transaction_logs', 'local'), { recursive: true });

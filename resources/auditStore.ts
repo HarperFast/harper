@@ -38,7 +38,7 @@ import {
 	timestampAbove,
 } from './originClosedFloor.ts';
 import { isReadOnlyMode, nonReplicatingCatalogTables, openCatalogStore, openRocksDatabase } from './databases.ts';
-import { mappingForJoiningNode, mintedIdOf } from './nodeIdMapping.ts';
+import { mappedNames, mappingForJoiningNode, mintedIdOf } from './nodeIdMapping.ts';
 import { positionBefore } from './subscriptionCheckpoint.ts';
 
 /**
@@ -2005,6 +2005,8 @@ export interface SnapshotJoinIdentity {
 	nodeLocalKeys?: string[];
 	/** Catalogue symbols whose presence means work in flight on the source, which a copy cannot take over. */
 	refusedKeys?: string[];
+	/** Refused when the copy maps a node name starting with one of these. */
+	refusedNamePrefixes?: string[];
 }
 
 export interface SnapshotJoin {
@@ -2075,7 +2077,13 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 				if (!existsSync(local)) throw new SnapshotJoinRefused('The copy holds no log of its own');
 				if (logWasWritten(root, named, nodeName))
 					throw new SnapshotJoinRefused(`The copy holds a log ${nodeName} wrote to`);
-				const mintedId = mintedIdOf(root.getBinarySync(REMOTE_NODE_IDS_KEY), nodeName);
+				const storedMapping = root.getBinarySync(REMOTE_NODE_IDS_KEY);
+				const unproven = mappedNames(storedMapping).find((name) =>
+					identity.refusedNamePrefixes?.some((prefix) => name.startsWith(prefix))
+				);
+				if (unproven)
+					throw new SnapshotJoinRefused(`The copy holds rows of an origin it has no name for (${unproven})`);
+				const mintedId = mintedIdOf(storedMapping, nodeName);
 				if (mintedId !== undefined)
 					for (const { key, value } of catalogue.getRange(catalogueRange(SEQ_KEY)))
 						if (key[1] === mintedId || value?.nodes?.some?.((node: any) => node?.id === mintedId))

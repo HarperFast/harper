@@ -265,7 +265,8 @@ suite('Clone Node - restores the leader’s snapshot (harper#5119)', { timeout: 
 	test('a node joins from a member that itself joined by snapshot', async () => {
 		ctx.second = await startClone(ctx, ctx.member);
 		await waitForAvailable(ctx.second);
-		// A member whose own copy from the first clone was cut short by that clone's restart is refused as a source.
+		// The member is refused as a source while a copy it began from the first clone stands unsettled, which
+		// nothing reports. The join itself is covered in unitTests/dataLayer/restoreJoinSnapshot.test.js.
 		const log = await readLog(ctx.second);
 		if (!log.includes('The source holds a base copy that was never settled'))
 			await assertRestoredFromSnapshot(ctx.second);

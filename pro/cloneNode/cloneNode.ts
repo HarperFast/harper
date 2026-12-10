@@ -43,6 +43,7 @@ import { postToLeader, readPackageResponse, type LeaderHTTPTarget } from './lead
 import {
 	leaderSnapshotJoins,
 	requestLeaderSnapshot,
+	routesRestrictReplication,
 	snapshotCloneRefusal,
 	snapshotJoinIdentity,
 } from './snapshotClone.ts';
@@ -528,13 +529,10 @@ async function establishReplicationSetup(syncStartedAt: number, priorMarker?: Sy
 	// the existing self-bootstrap (cert-auth users are bootstrapping inside an already-clustered
 	// environment that has the cluster CA chain).
 	// with certificate auth nothing is restored, but a restore an earlier credential attempt left unfinished still stops setup
-	try {
-		await cloneSnapshots(usingCertAuth ? undefined : leaderStatus?.node_name, shardedDatabases);
-	} finally {
-		// The workers restarted below start without it. If setup stops before that restart, the workers running
-		// keep holding, which leaves the next start's snapshot possible.
-		delete process.env[CLONE_SNAPSHOT_HOLD_ENV];
-	}
+	const restrictedRoutes =
+		routesRestrictReplication(leaderConfigData.replication?.routes) ||
+		routesRestrictReplication(envMgr.get(CONFIG_PARAMS.REPLICATION_ROUTES));
+	await cloneSnapshots(usingCertAuth ? undefined : leaderStatus?.node_name, shardedDatabases, restrictedRoutes);
 	if (!usingCertAuth) await cloneSchemas(shardedDatabases);
 
 	// Base set node request
@@ -580,6 +578,9 @@ async function establishReplicationSetup(syncStartedAt: number, priorMarker?: Sy
 
 	// Restarting workers to ensure new configuration it loaded.
 	log('Restarting workers to apply new configuration');
+	// Not before: a worker started while setup can still fail would create the databases the next start's
+	// snapshot needs absent.
+	delete process.env[CLONE_SNAPSHOT_HOLD_ENV];
 	const { restartWorkers } = await import('../../server/threads/manageThreads.js');
 	await restartWorkers();
 
@@ -1353,7 +1354,11 @@ async function cloneApplications(): Promise<void> {
  * Must run before `cloneSchemas` creates the databases empty. A database it does not restore is left to the base
  * copy, unless the restore left it reserved: then setup stops, and the next start finishes that restore.
  */
-async function cloneSnapshots(leaderName: unknown, shardedDatabases: readonly string[]): Promise<void> {
+async function cloneSnapshots(
+	leaderName: unknown,
+	shardedDatabases: readonly string[],
+	restrictedRoutes: boolean
+): Promise<void> {
 	const { restoreJoinSnapshot, databasesReservedByRestore, SnapshotJoinBlocked } =
 		await import('../../dataLayer/restoreArchive.ts');
 	const { getThisNodeName } = await import('../../server/nodeName.ts');
@@ -1398,6 +1403,7 @@ async function cloneSnapshots(leaderName: unknown, shardedDatabases: readonly st
 			describe,
 			sharded: shardedDatabases.includes(dbName),
 			existsLocally: Object.keys(databases[dbName] ?? {}).length > 0,
+			restrictedRoutes,
 		});
 		if (refusal) {
 			log(`Database '${dbName}' is not restored from a snapshot: ${refusal}`);

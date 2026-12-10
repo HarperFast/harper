@@ -4,6 +4,7 @@ import { encode } from 'cbor-x';
 import {
 	leaderSnapshotJoins,
 	requestLeaderSnapshot,
+	routesRestrictReplication,
 	snapshotCloneRefusal,
 	snapshotJoinIdentity,
 } from '#src/pro/cloneNode/snapshotClone';
@@ -34,6 +35,27 @@ describe('snapshotCloneRefusal', () => {
 			assert.match(snapshotCloneRefusal(database(changes)), pattern);
 		});
 	}
+});
+
+describe('routesRestrictReplication', () => {
+	for (const [label, routes, expected] of [
+		['no routes', undefined, false],
+		['plain routes', [{ hostname: 'a', port: 9933 }, 'wss://b:9933', { host: 'c', replicates: true }], false],
+		['a one-way route', [{ hostname: 'a', replicates: { sends: true, receives: false } }], true],
+		['a route that excludes tables', [{ hostname: 'a', sendsTo: [{ target: 'b', excludeTables: ['Private'] }] }], true],
+		['a route that names what it receives', [{ hostname: 'a', receivesFrom: ['b'] }], true],
+		['a nested restricted route', [{ routes: [{ hostname: 'a', replicates: false }] }], true],
+	]) {
+		it(`is ${expected} for ${label}`, () => {
+			assert.strictEqual(routesRestrictReplication(routes), expected);
+		});
+	}
+	it('keeps the snapshot from a cluster with one', () => {
+		assert.match(
+			snapshotCloneRefusal({ describe: { Items: {} }, sharded: false, existsLocally: false, restrictedRoutes: true }),
+			/route limits/
+		);
+	});
 });
 
 describe('leaderSnapshotJoins', () => {

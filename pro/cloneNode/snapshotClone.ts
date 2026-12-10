@@ -5,6 +5,7 @@ import type { SnapshotJoinIdentity } from '../../resources/auditStore.ts';
 import { OPERATIONS_ENUM } from '../../utility/hdbTerms.ts';
 import { postToLeader, readLeaderResponse, type LeaderHTTPTarget } from './leaderHTTP.ts';
 import { tableReplicates } from '../replication/replicatedDatabases.ts';
+import { UNNAMED_ORIGIN_PREFIX } from '../replication/unnamedOrigins.ts';
 
 /** Catalogue state of the leader as a node, which a copy of its database must not carry into this one. */
 const LEADER_OWN_KEYS = [
@@ -33,7 +34,32 @@ const SHARDING_KEYS = [
 ];
 
 export function snapshotJoinIdentity(leaderName: string, nodeName: string): SnapshotJoinIdentity {
-	return { sourceName: leaderName, nodeName, nodeLocalKeys: LEADER_OWN_KEYS, refusedKeys: SHARDING_KEYS };
+	return {
+		sourceName: leaderName,
+		nodeName,
+		nodeLocalKeys: LEADER_OWN_KEYS,
+		refusedKeys: SHARDING_KEYS,
+		// an origin a sender had no name for could be this node under its name's earlier use
+		refusedNamePrefixes: [UNNAMED_ORIGIN_PREFIX],
+	};
+}
+
+/**
+ * Whether any of `routes` limits what replicates over it (a direction, a database, or excluded tables). A
+ * snapshot holds everything the leader has, so only an unrestricted cluster can take one in place of a copy.
+ */
+export function routesRestrictReplication(routes: unknown): boolean {
+	if (!Array.isArray(routes)) return false;
+	return routes.some(
+		(route) =>
+			route &&
+			typeof route === 'object' &&
+			((route.replicates !== undefined && route.replicates !== true) ||
+				route.sendsTo !== undefined ||
+				route.receivesFrom !== undefined ||
+				route.subscriptions !== undefined ||
+				routesRestrictReplication(route.routes))
+	);
 }
 
 /**
@@ -45,8 +71,10 @@ export function snapshotCloneRefusal(database: {
 	describe: Record<string, any>;
 	sharded: boolean;
 	existsLocally: boolean;
+	restrictedRoutes?: boolean;
 }): string | undefined {
 	if (database.existsLocally) return 'it already exists here';
+	if (database.restrictedRoutes) return 'a replication route limits what replicates';
 	if (database.sharded) return 'it is sharded';
 	const tables = Object.entries(database.describe).filter(([, table]) => table && typeof table === 'object');
 	if (tables.length === 0) return 'it has no tables';

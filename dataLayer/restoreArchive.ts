@@ -490,8 +490,8 @@ export async function restoreJoinSnapshot(
 	try {
 		fence = acquireRestoreLock(databaseDir);
 	} catch (error: any) {
-		// only an open or a creation of this database holds the lock against a claim
-		if (error.statusCode === 409) throw exists();
+		if (error.statusCode === 409)
+			throw new ClientError(`Database '${databaseName}' is being created, restored or dropped here`, 409);
 		throw error;
 	}
 	try {

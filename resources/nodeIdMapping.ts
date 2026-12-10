@@ -37,7 +37,9 @@ export function assertStoredOwnNodeId(rootStore: any) {
 	const ownNodeId = ownNodeIdOf(record);
 	if (ownNodeId !== 0) refuseNameHeldByAnotherId(record.remoteNameToId, getThisNodeName(), ownNodeId);
 }
-/** The id the mapping in `stored` already holds for `nodeName`, if any. */
+export function mappedNames(stored: any): string[] {
+	return Object.keys((stored ? unpack(stored) : null)?.remoteNameToId ?? {});
+}
 export function mintedIdOf(stored: any, nodeName: string): number | undefined {
 	const nameToId = (stored ? unpack(stored) : null)?.remoteNameToId;
 	return nameToId && Object.hasOwn(nameToId, nodeName) ? nameToId[nodeName] : undefined;
