@@ -374,16 +374,24 @@ describe('application status across directory scans', function () {
 		await fs.writeFile(path.join(shop, 'config.yaml'), 'statusLoadsProbe: {}\n');
 		// list the application whose status was written over first, so its own load comes before the retry that frees it
 		const fsSync = require('node:fs');
+		const { syncBuiltinESMExports } = require('node:module');
 		const readdirSync = fsSync.readdirSync;
+		let reordered = false;
 		fsSync.readdirSync = (dir, options) => {
 			const entries = readdirSync(dir, options);
-			return dir === componentsRoot ? entries.slice().reverse() : entries;
+			if (dir !== componentsRoot) return entries;
+			reordered = true;
+			const coveredFirst = (entry) => ((entry.name ?? entry) === 'status-under.eu' ? 0 : 1);
+			return entries.slice().sort((a, b) => coveredFirst(a) - coveredFirst(b));
 		};
+		syncBuiltinESMExports();
 		try {
 			await scan();
 		} finally {
 			fsSync.readdirSync = readdirSync;
+			syncBuiltinESMExports();
 		}
+		assert.ok(reordered, 'the scan read the reordered listing');
 
 		assert.equal(statusOf('status-under.eu'), STATUS.HEALTHY);
 		assert.equal(statusOf('status-under'), STATUS.HEALTHY);
@@ -484,6 +492,32 @@ describe('application status on a thread that has run plugins', function () {
 			await componentLoader.loadComponentDirectories(new Map(), { isWorker: true, set() {} });
 
 			assert.equal(registry.getStatus('status-served-shop.eu')?.status, STATUS.HEALTHY);
+		} finally {
+			await fs.rm(shop, { recursive: true, force: true });
+			await fs.rm(shopEu, { recursive: true, force: true });
+		}
+	});
+
+	it("clears a removed application's failure over one it cannot reload here, and the keys only it declared", async () => {
+		const root = configUtils.getConfigPath(CONFIG_PARAMS.COMPONENTSROOT);
+		componentLoader.TRUSTED_RESOURCE_PLUGINS.statusServedLoadsProbe = {};
+		const shop = path.join(root, 'status-pinned');
+		const shopEu = path.join(root, 'status-pinned.eu');
+		await fs.mkdir(path.join(shop, 'node_modules', 'eu'), { recursive: true });
+		await fs.writeFile(path.join(shop, 'config.yaml'), 'eu:\n  package: eu\n');
+		await fs.writeFile(path.join(shop, 'node_modules', 'eu', 'config.yaml'), 'onlyInShop:\n  package: missing\n');
+		try {
+			await componentLoader.loadComponentDirectories(new Map(), { isWorker: true, set() {} });
+			await fs.mkdir(shopEu, { recursive: true });
+			await fs.writeFile(path.join(shopEu, 'config.yaml'), 'statusServedLoadsProbe: {}\n');
+			await componentLoader.loadComponentDirectories(new Map(), { isWorker: true, set() {} });
+			assert.equal(registry.getStatus('status-pinned.eu.onlyInShop')?.status, STATUS.ERROR, 'precondition');
+
+			await fs.rm(shop, { recursive: true, force: true });
+			await componentLoader.loadComponentDirectories(new Map(), { isWorker: true, set() {} });
+
+			assert.notEqual(registry.getStatus('status-pinned.eu')?.status, STATUS.ERROR);
+			assert.equal(registry.getStatus('status-pinned.eu.onlyInShop'), undefined);
 		} finally {
 			await fs.rm(shop, { recursive: true, force: true });
 			await fs.rm(shopEu, { recursive: true, force: true });

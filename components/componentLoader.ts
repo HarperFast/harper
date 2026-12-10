@@ -195,7 +195,12 @@ function clearLoaderReports(appName: string): void {
 		const owner = otherApplications
 			.filter((other) => key === other || key.startsWith(other + '.'))
 			.sort((a, b) => b.length - a.length)[0];
-		if (owner !== undefined && !reloadableHere(owner)) continue;
+		// One that cannot load again here keeps what it reported itself, and its own entry unless the cleared application's
+		// failure stands there, rather than losing them until restart.
+		if (owner !== undefined && !reloadableHere(owner)) {
+			if (key === owner ? statusForComponent(key).get()?.status !== STATUS.ERROR : loaderReports.get(owner)?.has(key))
+				continue;
+		}
 		componentLifecycle.cleared(key);
 		if (owner !== undefined && (key === owner || loaderReports.get(owner)?.has(key))) applicationsToReload.add(owner);
 	}
