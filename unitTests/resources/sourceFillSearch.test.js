@@ -5,6 +5,7 @@ const { table } = require('#src/resources/databases');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { waitFor } = require('../waitFor.js');
 const { RequestTarget } = require('#src/resources/RequestTarget');
+const { transaction } = require('#src/resources/transaction');
 
 describe('Source fills from search', function () {
 	this.timeout(10_000);
@@ -487,13 +488,18 @@ describe('Source fills from search', function () {
 		});
 		Held.setResidencyById(() => ['source-fill-search-peer']);
 		try {
-			const iterator = Held.search({ conditions: [{ attribute: 'id', value: 'stopped' }] })[Symbol.asyncIterator]();
-			const pending = iterator.next();
-			await waitFor(() => release);
-			await iterator.return();
-			release();
-			await pending.catch(() => {});
-			await new Promise((resolve) => setTimeout(resolve, 50));
+			// the request transaction stays open across return(), so only the stopped selection can hold back the fetch
+			await transaction({}, async (context) => {
+				const iterator = Held.search({ conditions: [{ attribute: 'id', value: 'stopped' }] }, context)[
+					Symbol.asyncIterator
+				]();
+				const pending = iterator.next();
+				await waitFor(() => release);
+				await iterator.return();
+				release();
+				await pending.catch(() => {});
+				await new Promise((resolve) => setTimeout(resolve, 50));
+			});
 			assert.deepEqual(originCalls, []);
 		} finally {
 			Held.setResidencyById(undefined);
