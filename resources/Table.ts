@@ -8944,11 +8944,15 @@ export function makeTable(options): TableResourceClass {
 					if (!reread) conditions = Array.from(conditions);
 					if (reread ? conditions[Symbol.iterator]().next().done : conditions.length === 0)
 						throw new ClientError('A delete by an iterator of conditions needs at least one condition');
-					// a property that will not take the list would leave the scan reading the spent source
+					// a property that will not keep the list as read would leave the scan reading the spent source
 					if (
 						!reread &&
 						scanTarget === target &&
-						!(Reflect.set(target, 'conditions', conditions) && (target as any).conditions === conditions)
+						!(
+							Reflect.set(target, 'conditions', conditions) &&
+							(target as any).conditions === conditions &&
+							conditions.length > 0
+						)
 					)
 						throw new ClientError('A delete by an iterator of conditions needs a writable conditions property');
 				}

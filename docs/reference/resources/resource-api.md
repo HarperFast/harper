@@ -187,11 +187,11 @@ Deletes a record from the table.
 await Product.delete(34);
 ```
 
-Given a query, it deletes every record the query selects. With no conditions, or with `conditions: []`, the query selects every record, up to its `limit`. Conditions given as an iterator or a generator are read once.
+Given a query, it deletes every record the query selects. With no conditions, or with `conditions: []`, the query selects every record, up to its `limit`. Conditions given as an iterator, a generator or another iterable that is not a `Set` are read once, and the query's `conditions` is set to the list read.
 
 <VersionBadge type="changed" version="v5.5.0" />
 
-When an iterator, generator or `Set` of conditions yields none, as an iterator already read does, the delete is a `400` and no record is deleted. Before v5.5.0, such a delete read as one with no conditions.
+When an iterator, generator or `Set` of conditions yields none, as an iterator already read does, the delete is a `400` and no record is deleted. Before v5.5.0, such a delete read as one with no conditions. A delete whose `conditions` property cannot be set to the list read, such as a read-only one, is also a `400`.
 
 This is called for HTTP DELETE requests, and can be overridden to implement a custom `DELETE` handler:
 
