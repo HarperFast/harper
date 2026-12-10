@@ -35,7 +35,7 @@ export class BlobCopyImage extends tables.BlobCopyRecord {
 	}
 }
 
-// GET /TouchBlobCopyRecord/{id}?name=... re-puts record {id} under a new name, keeping the blob it stores.
+// The re-put keeps the stored blob, so it replicates the same source blob file as the version it supersedes.
 export class TouchBlobCopyRecord extends Resource {
 	static loadAsInstance = false;
 
