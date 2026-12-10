@@ -870,14 +870,24 @@ export class VariableNamesAnotherCluster extends Error {
 
 // A GitHub-hosted runner carries only its image label. Any other selector, or a label not listed here, reads as unknown,
 // which degrades a verdict that turns on the OS to a "Not verified" note, never a refusal.
-const WINDOWS_IMAGES = new Set(['windows-latest', 'windows-2022', 'windows-2025', 'windows-11-arm']);
+// The labels are the actions/runner-images README's, plus the larger-runner sizes of its macOS images.
+const WINDOWS_IMAGES = new Set([
+	'windows-latest',
+	'windows-2022',
+	'windows-2025',
+	'windows-2025-vs2026',
+	'windows-11-arm',
+	'windows-11-vs2026-arm',
+]);
 const LINUX_OR_MACOS_IMAGES = new Set([
 	'ubuntu-latest',
 	'ubuntu-slim',
 	'ubuntu-22.04',
 	'ubuntu-24.04',
+	'ubuntu-26.04',
 	'ubuntu-22.04-arm',
 	'ubuntu-24.04-arm',
+	'ubuntu-26.04-arm',
 	'macos-latest',
 	'macos-latest-large',
 	'macos-latest-xlarge',
@@ -885,6 +895,10 @@ const LINUX_OR_MACOS_IMAGES = new Set([
 	'macos-15-large',
 	'macos-15-xlarge',
 	'macos-15-intel',
+	'macos-26',
+	'macos-26-large',
+	'macos-26-xlarge',
+	'macos-26-intel',
 ]);
 
 /** Windows runners read env names ignoring case, Linux and macOS ones exactly (`VarUtil.EnvironmentVariableKeyComparer`). */
@@ -909,6 +923,20 @@ const PINNED_DEPLOY_ACTIONS = new Set([
 	'harperfast/deploy-action@a4a8af4e47add946657310b546f9e483d44b5cc5',
 	'harperfast/deploy-action@d4abfe2dc005ddc3a2466695daac2836dbb8836b',
 ]);
+
+// The step kinds other than `uses` and `parallel` (`steps-item` in actions/languageservices' workflow schema). None
+// runs an action; `parallel` holds more steps.
+const ACTIONLESS_STEP_KEYS = ['run', 'wait', 'wait-all', 'cancel'];
+const mayHoldAction = (step: any) =>
+	step !== null && typeof step === 'object' && !('uses' in step) && !ACTIONLESS_STEP_KEYS.some((key) => key in step);
+
+/** The job's steps with each `parallel` group's steps in its place; a group that isn't a list stays as it is. */
+function everyStep(steps: unknown[], seen = new Set<unknown>()): any[] {
+	seen.add(steps);
+	return steps.flatMap((step: any) =>
+		Array.isArray(step?.parallel) && !seen.has(step.parallel) ? everyStep(step.parallel, seen) : [step]
+	);
+}
 
 const literallyFalse = (entry: any) => /^false$/i.test(withoutEnclosingParentheses(jobCondition(entry)));
 const isDeployAction = (step: any) =>
@@ -955,28 +983,28 @@ export function passesTargetToDeployAction(content: string, name: string): boole
 	};
 	let verdict: boolean | undefined = false;
 	const jobs = workflow?.jobs && typeof workflow.jobs === 'object' ? Object.values(workflow.jobs) : [];
-	// The variable by name, or `vars` itself handed over or indexed by a computed name.
-	const named = new RegExp(String.raw`\bvars\s*(?:\.\s*${name}\b|\[\s*'${name}'\s*\]|\[(?!\s*')|[,)])`, 'i');
 	for (const job of jobs as any[]) {
-		// A reusable workflow's steps are in another file: setup can only note a `with:` that hands it the variable.
-		if (typeof job?.uses === 'string' && !literallyFalse(job) && named.test(JSON.stringify(job.with ?? {}))) {
-			verdict = undefined;
-		}
-		if (!Array.isArray(job?.steps) || literallyFalse(job)) continue;
+		if (literallyFalse(job)) continue;
+		// A called workflow's steps are in another file, and it reads `vars` itself, so it may run the action.
+		if (typeof job?.uses === 'string') verdict = undefined;
+		if (!Array.isArray(job?.steps)) continue;
 		const ignoreCase = envNamesIgnoreCase(job);
 		const readings = ignoreCase === undefined ? [exactKey, keyNamed] : [ignoreCase ? keyNamed : exactKey];
 		// What a step inherits holds for the first step that runs, on a GitHub-hosted runner (no job-start hook), in a job
 		// whose actions have no pre hook to run before it.
 		const settled =
 			ignoreCase !== undefined &&
-			job.steps.every((step: any) => typeof step?.uses !== 'string' || isPinnedDeployAction(step));
+			everyStep(job.steps).every((step: any) =>
+				typeof step?.uses === 'string'
+					? isPinnedDeployAction(step)
+					: step !== null && typeof step === 'object' && !('uses' in step) && !mayHoldAction(step)
+			);
 		const firstToRun = job.steps.findIndex((step: any) => !literallyFalse(step));
 		const results = new Set(
 			readings.map((keyOf) => {
 				let reading: boolean | undefined = false;
 				for (const [index, step] of job.steps.entries()) {
-					// An entry with neither `uses` nor `run`, such as a group of steps, could hold the action.
-					if (step && typeof step === 'object' && !('uses' in step) && !('run' in step)) reading = undefined;
+					if (mayHoldAction(step)) reading = undefined;
 					if (!isDeployAction(step) || literallyFalse(step)) continue;
 					const scopes = [step.env, job.env, workflow?.env];
 					const found = opaqueMapping(step.with)

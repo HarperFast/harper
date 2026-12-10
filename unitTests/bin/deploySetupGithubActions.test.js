@@ -1008,7 +1008,14 @@ jobs:
 				['windows-2099', undefined],
 				['macos-latest-intel', undefined],
 				['Ubuntu-24.04', false],
-				['ubuntu-26.04', undefined],
+				['ubuntu-26.04', false],
+				['ubuntu-26.04-arm', false],
+				['macos-26', false],
+				['macos-26-intel', false],
+				['macos-26-large', false],
+				['windows-2025-vs2026', true],
+				['windows-11-vs2026-arm', true],
+				['ubuntu-28.04', undefined],
 				['ubuntu-99.99', undefined],
 				['${{ matrix.os }}', undefined],
 				['deployers', undefined],
@@ -1068,6 +1075,22 @@ jobs:
 			);
 			assert.notStrictEqual(actionAfter, inherited);
 			assert.strictEqual(passesTargetToDeployAction(actionAfter, NAME), undefined);
+			// A parallel group's actions run their pre hooks at job start too; a wait, wait-all or cancel step runs none.
+			const stepAfter = (step) => inherited.replace(/^ {10}preview: true\n/gm, (line) => `${line}${step}`);
+			for (const [step, verdict] of [
+				['      - parallel:\n          - uses: ./.github/actions/notify\n', undefined],
+				['      - parallel:\n          - parallel:\n              - uses: ./.github/actions/notify\n', undefined],
+				['      - parallel: ${{ fromJSON(vars.STEPS) }}\n', undefined],
+				['      - parallel:\n          - run: ./scripts/notify.sh\n', true],
+				[
+					'      - run: ./scripts/notify.sh\n        id: notify\n        background: true\n      - wait: notify\n',
+					true,
+				],
+				['      - wait-all:\n', true],
+				['      - cancel: notify\n', true],
+			]) {
+				assert.strictEqual(passesTargetToDeployAction(stepAfter(step), NAME), verdict, step);
+			}
 			const ownEntry = withStepEnv(withTarget('${{ env.PREVIEW_URL }}'), `PREVIEW_URL: \${{ vars.${NAME} }}`);
 			assert.strictEqual(passesTargetToDeployAction(withStepBefore(ownEntry, checkout), NAME), true);
 			const ownAlias = withStepEnv(inherited, 'PREVIEW_URL: ${{ env.PREVIEW_URL }}');
@@ -1119,12 +1142,27 @@ jobs:
 			assert.strictEqual(passesTargetToDeployAction(stepEnvKey, NAME), undefined);
 		});
 
-		it('cannot tell what a reusable workflow does with the variable it is handed', () => {
+		it('cannot tell what a reusable workflow it calls deploys, whatever it hands it', () => {
 			const reusable = (condition = '') =>
 				`on: pull_request_target\njobs:\n  deploy:\n${condition}    uses: ./.github/workflows/deploy.yaml\n    with:\n      target: \${{ vars.${NAME} }}\n`;
 			assert.strictEqual(passesTargetToDeployAction(reusable(), NAME), undefined);
 			assert.strictEqual(passesTargetToDeployAction(reusable('    if: false\n'), NAME), false);
-			assert.strictEqual(passesTargetToDeployAction(reusable().replace(NAME, 'OTHER_NAME'), NAME), false);
+			// The called workflow can read the variable itself.
+			assert.strictEqual(passesTargetToDeployAction(reusable().replace(NAME, 'OTHER_NAME'), NAME), undefined);
+			const handedNothing = reusable().replace(/ {4}with:\n.*\n/, '');
+			assert.notStrictEqual(handedNothing, reusable());
+			assert.strictEqual(passesTargetToDeployAction(handedNothing, NAME), undefined);
+			const recursive = reusable().replace(/ {4}with:\n.*\n/, '    with: &inputs\n      self: *inputs\n');
+			assert.notStrictEqual(recursive, reusable());
+			assert.strictEqual(passesTargetToDeployAction(recursive, NAME), undefined);
+			assert.strictEqual(
+				passesTargetToDeployAction(`${starter}${reusable().split('jobs:\n')[1].replace('deploy:', 'other:')}`, NAME),
+				true
+			);
+			const cliOnly =
+				'on: push\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npx harper deploy\n' +
+				'        id: deploy\n        background: true\n      - wait: deploy\n      - wait-all: true\n      - cancel: deploy\n';
+			assert.strictEqual(passesTargetToDeployAction(cliOnly, NAME), false);
 			assert.strictEqual(
 				passesTargetToDeployAction(reusable().replace(`vars.${NAME}`, "vars[format('{0}', 'X')]"), NAME),
 				undefined
