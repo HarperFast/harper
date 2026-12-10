@@ -26,8 +26,9 @@ function exchange(port: number, parts: string[], gapMs = 50): Promise<string> {
 	});
 }
 
-// Each case closes a connection from inside a callback uWebSockets is still dispatching, with input or
-// output queued behind it. The address-sanitizer CI leg reports any read of the state closing freed.
+// Each case closes or upgrades a connection from inside a callback uWebSockets is still dispatching, with
+// input or output queued behind it. scripts/asanTest.sh, which CI runs, fails any read of the state that
+// destroyed.
 describe('closing a connection inside its own callback', () => {
 	const app = uws.App();
 	let port: number;
@@ -37,6 +38,7 @@ describe('closing a connection inside its own callback', () => {
 	const opened: Record<string, number> = {};
 	const seen: Record<string, unknown> = {};
 	let routed = 0;
+	let framed = 0;
 	let parked: uws.HttpResponse | undefined;
 	const big = Buffer.alloc(64 * 1024 * 1024, 'a');
 
@@ -54,6 +56,20 @@ describe('closing a connection inside its own callback', () => {
 		res.end('routed');
 	});
 	app.get('/ok', (res) => res.end('ok'));
+	app.post('/framing', (res) => {
+		framed++;
+		res.end('framed');
+	});
+	app.post('/echo', (res) => {
+		let body = '';
+		res.onAborted(() => {});
+		res.onData((chunk, last) => {
+			body += Buffer.from(chunk).toString();
+			if (last) {
+				res.end(body);
+			}
+		});
+	});
 	app.get('/try-end-close', (res) => {
 		res.onAborted(() => {});
 		setTimeout(() => (seen.tryEnd = res.tryEnd('done', 4)), 5);
@@ -91,6 +107,17 @@ describe('closing a connection inside its own callback', () => {
 					setTimeout(() => res.cork(() => res.upgrade({}, key, '', '', context)), 5);
 				},
 				open: (ws: uws.WebSocket<unknown>) => (ws.send('hello'), ws.close()),
+			},
+		],
+		[
+			'/data-upgrade',
+			{
+				upgrade(res: uws.HttpResponse, req: uws.HttpRequest, context: uws.UpgradeContext) {
+					const key = req.getHeader('sec-websocket-key');
+					res.onAborted(() => {});
+					res.onData((_chunk, last) => last && res.upgrade({}, key, '', '', context));
+				},
+				message: (ws: uws.WebSocket<unknown>, message: ArrayBuffer) => ws.send(message),
 			},
 		],
 		[
@@ -140,6 +167,32 @@ describe('closing a connection inside its own callback', () => {
 		await stillServes();
 	});
 
+	it('refuses a chunk with no size rather than ending the body there', async () => {
+		const request = (chunks: string) =>
+			`POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n${chunks}`;
+		assert.match(await exchange(port, [request('4;name=value\r\nabcd\r\n0\r\n\r\n')]), /\r\n\r\nabcd$/);
+		assert.match(await exchange(port, [request('\r\n\r\n') + routedRequest]), /^HTTP\/1.1 400 /);
+		// Fourteen hex digits fill the size bits, which then had no room for the CRLF.
+		assert.match(await exchange(port, [request('ffffffffffffff\r\nab') + routedRequest]), /^HTTP\/1.1 400 /);
+		assert.strictEqual(routed, 0);
+		await stillServes();
+	});
+
+	it('refuses a request whose body framing is invalid before routing it', async () => {
+		for (const framing of [
+			'Content-Length: 1x',
+			'Content-Length: 1\r\nContent-Length: 2',
+			'Transfer-Encoding: gzip',
+			'Transfer-Encoding: xchunked',
+			'Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip',
+		]) {
+			const reply = await exchange(port, [`POST /framing HTTP/1.1\r\nHost: x\r\n${framing}\r\n\r\nx`]);
+			assert.match(reply, /^HTTP\/1.1 400 /, framing);
+		}
+		assert.strictEqual(framed, 0);
+		await stillServes();
+	});
+
 	it('reports a Connection: close response that tryEnd finished and closed', async () => {
 		const reply = await exchange(port, ['GET /try-end-close HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n']);
 		assert.match(reply, /\r\n\r\ndone$/);
@@ -167,6 +220,17 @@ describe('closing a connection inside its own callback', () => {
 			await waitFor(() => closed[pattern] === 1);
 			assert.strictEqual(opened[pattern], 1, pattern);
 		}
+		await stillServes();
+	});
+
+	it('upgrades from inside onData', async () => {
+		const ws = new WebSocket(`ws://127.0.0.1:${port}/data-upgrade`);
+		ws.onopen = () => ws.send('echo');
+		const message = await new Promise<MessageEvent>((resolve) => (ws.onmessage = resolve));
+		assert.strictEqual(message.data instanceof Blob ? await message.data.text() : message.data, 'echo');
+		ws.close();
+		await waitFor(() => closed['/data-upgrade'] === 1);
+		assert.strictEqual(opened['/data-upgrade'], 1);
 		await stillServes();
 	});
 

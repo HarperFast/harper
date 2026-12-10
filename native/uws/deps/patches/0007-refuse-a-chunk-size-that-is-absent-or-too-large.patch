@@ -1,0 +1,63 @@
+A chunk-size line with no digits read as the last chunk, ending the body early and parsing what
+followed as the next request. A size within two of the maximum carried into the parser's state bits
+once its CRLF was added. Both are now refused.
+
+--- a/src/ChunkedEncoding.h
++++ b/src/ChunkedEncoding.h
+@@ -45,6 +45,8 @@ namespace uWS {
+     constexpr uint64_t STATE_SIZE_MASK = ~(0xFFull << (sizeof(uint64_t) * 8 - 8));
+     constexpr uint64_t STATE_IS_ERROR = ~0ull;
+     constexpr uint64_t STATE_SIZE_OVERFLOW = 0x0Full << (sizeof(uint64_t) * 8 - 12);
++    /* Free outside extension mode, where it records that the chunk size has a digit */
++    constexpr uint64_t STATE_SIZE_HAS_DIGIT = STATE_EXTENSION_IN_NAME;
+ 
+     /* Helper: RFC 9110 Section 5.6.2 Token character check */
+     inline bool isValidTokenChar(unsigned char c) {
+@@ -86,22 +88,32 @@ namespace uWS {
+ 
+             if (!(state & STATE_EXTENSION_MODE)) {
+                 if (c == ';') { 
+-                    if (!hasChunkSize(state) && (state & STATE_SIZE_MASK) == 0 && !(state & STATE_IS_CHUNKED)) {
++                    if (!(state & STATE_SIZE_HAS_DIGIT)) {
+                         state = STATE_IS_ERROR;
+                         return;
+                     }
++                    state &= ~STATE_SIZE_HAS_DIGIT;
+                     state |= STATE_EXTENSION_MODE | STATE_EXTENSION_EXPECTS_NAME;
+                     data.remove_prefix(1);
+                     continue;
+                 }
+ 
+                 if (c == '\r') {
++                    if (!(state & STATE_SIZE_HAS_DIGIT)) {
++                        state = STATE_IS_ERROR;
++                        return;
++                    }
++                    state &= ~STATE_SIZE_HAS_DIGIT;
+                     state |= STATE_EXTENSION_MODE | STATE_EXTENSION_EXPECTS_LF;
+                     data.remove_prefix(1);
+                     continue;
+                 }
+ 
+                 if (c == '\n') {
++                    if (!(state & STATE_SIZE_HAS_DIGIT)) {
++                        state = STATE_IS_ERROR;
++                        return;
++                    }
+                     data.remove_prefix(1);
+                     state += 2; 
+                     state |= STATE_HAS_SIZE | STATE_IS_CHUNKED;
+@@ -125,7 +137,12 @@ namespace uWS {
+ 
+                 uint64_t bits = state & STATE_IS_CHUNKED;
+                 state = (state & STATE_SIZE_MASK) * 16ull + number;
+-                state |= bits;
++                /* The size gains the two bytes of its CRLF once it ends, which must not carry into the state bits */
++                if (state > STATE_SIZE_MASK - 2) {
++                    state = STATE_IS_ERROR;
++                    return;
++                }
++                state |= bits | STATE_SIZE_HAS_DIGIT;
+                 data.remove_prefix(1);
+             } else {
+                 if (state & STATE_EXTENSION_EXPECTS_LF) {
