@@ -1,48 +1,46 @@
 /**
- * Reclaims the blob files the replication receive path minted for a record the leading-duplicate fast-skip then
- * dropped. Decode saves a record's blobs before the skip decision is made, and nothing commits a reference to a
- * skipped record's files, so without this every blob-carrying record in a resume tail leaves one file behind.
- *
- * Live transfers are keyed by the source file id, so a later record carrying the same source file while the
- * transfer is in flight gets the same minted blob back. Every taker holds a claim and each skipped record
- * releases its own; a blob is reclaimed only once its save has settled and every claim is released, so a file
- * an applied record or a fetch took is never touched. Untracked blobs (an in-place repair target, a mint outside
- * a resume window) are ignored.
+ * Reclaims the blob files decode minted for a record the leading-duplicate fast-skip dropped. Every taker of a
+ * minted blob holds a claim and each skipped record releases its own; a file goes only once its save has settled,
+ * every claim is released, and its transfer can no longer hand it to another record.
  */
 
-export interface ReclaimableStream<B> {
-	blob?: B;
-}
-
-interface TrackedBlob<B> {
-	stream: ReclaimableStream<B>;
+interface TrackedBlob {
+	stream: object;
+	streamKey: string;
 	claims: number;
 	releases: number;
 	settled: boolean;
 }
 
-export interface SkippedBlobReclaimer<B extends object> {
-	/** `receiveBlobs` minted `blob` from `stream`; the minting record holds the first claim. */
-	track(blob: B, stream: ReclaimableStream<B>): void;
-	/** Another `receiveBlobs` call returned the same minted blob. */
+interface SkippedBlobReclaimer<B extends object> {
+	track(blob: B, stream: object, streamKey: string): void;
 	claim(blob: B): void;
-	/** The fast-skip dropped one record holding a claim on `blob`. */
 	release(blob: B): void;
-	/** The blob's save settled, either way. */
 	settled(blob: B): void;
+	/** Re-check reclaims that were waiting for their transfer to retire. */
+	sweep(): void;
 }
 
 export function createSkippedBlobReclaimer<B extends object>(
 	reclaim: (blob: B) => void,
-	onReclaimError: (blob: B, error: unknown) => void
+	onReclaimError: (blob: B, error: unknown) => void,
+	transferRetired: (stream: object, streamKey: string) => boolean
 ): SkippedBlobReclaimer<B> {
-	const tracked = new WeakMap<B, TrackedBlob<B>>();
-	function reclaimIfUnheld(blob: B, state: TrackedBlob<B>) {
-		if (!state.settled || state.releases < state.claims) return;
+	const tracked = new WeakMap<B, TrackedBlob>();
+	const awaitingRetirement = new Set<B>();
+	function reclaimIfUnheld(blob: B, state: TrackedBlob) {
+		if (!state.settled || state.releases < state.claims) {
+			awaitingRetirement.delete(blob);
+			return;
+		}
+		// A save that failed before its transfer's final chunk leaves the destroyed stream registered, still able to
+		// hand this blob to a later record: that record must adopt the failed save, not a deleted file.
+		if (!transferRetired(state.stream, state.streamKey)) {
+			awaitingRetirement.add(blob);
+			return;
+		}
+		awaitingRetirement.delete(blob);
 		tracked.delete(blob);
-		// A failed save can leave its destroyed stream registered until the transfer's final chunk; a record
-		// arriving meanwhile must mint a fresh blob from it rather than adopt this condemned one.
-		if (state.stream.blob === blob) state.stream.blob = undefined;
 		try {
 			reclaim(blob);
 		} catch (error) {
@@ -50,8 +48,8 @@ export function createSkippedBlobReclaimer<B extends object>(
 		}
 	}
 	return {
-		track(blob, stream) {
-			tracked.set(blob, { stream, claims: 1, releases: 0, settled: false });
+		track(blob, stream, streamKey) {
+			tracked.set(blob, { stream, streamKey, claims: 1, releases: 0, settled: false });
 		},
 		claim(blob) {
 			const state = tracked.get(blob);
@@ -68,6 +66,9 @@ export function createSkippedBlobReclaimer<B extends object>(
 			if (!state) return;
 			state.settled = true;
 			reclaimIfUnheld(blob, state);
+		},
+		sweep() {
+			for (const blob of awaitingRetirement) reclaimIfUnheld(blob, tracked.get(blob)!);
 		},
 	};
 }

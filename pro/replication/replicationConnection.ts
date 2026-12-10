@@ -6914,8 +6914,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	// Blobs whose file was (or is being) repaired IN PLACE (#699): these are files a committed
 	// record already references, so they must never enter a decode-failure/relocation cleanup list.
 	const inPlaceRepairedBlobs = new WeakSet();
-	const skippedBlobReclaimer = createSkippedBlobReclaimer<Blob>(deleteBlob, (blob, error) =>
-		logger.debug?.(connectionId, 'could not reclaim the blob of a fast-skipped record', getFileId(blob), error)
+	const skippedBlobReclaimer = createSkippedBlobReclaimer<Blob>(
+		deleteBlob,
+		(blob, error) =>
+			logger.debug?.(connectionId, 'could not reclaim the blob of a fast-skipped record', getFileId(blob), error),
+		(stream, streamKey) => blobsInFlight.get(streamKey) !== stream
 	);
 	// Latch a resume's leading-duplicate repair window OFF once the resumed stream has passed the
 	// re-delivered span: a run of stored-entry misses means later records are new and the per-record
@@ -12653,7 +12656,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							'table',
 							event.table
 						);
-						// Decode already started saving this record's blobs to fresh files nothing will reference.
 						if (receivedBlobs) for (const blob of receivedBlobs) skippedBlobReclaimer.release(blob);
 						// A skipped record does not affect txn framing: leave `beginTxn` as-is so the first record
 						// we *do* dispatch still correctly opens the transaction.
@@ -13105,6 +13107,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			);
 			logger.debug?.(connectionId, `aborted ${aborted} in-flight blob receive(s) on close for re-request`);
 		}
+		skippedBlobReclaimer.sweep();
 		if (auditSubscription) auditSubscription.emit('close');
 		// Wake queued blob senders and writer waits so they observe wsClosed instead of parking forever
 		while (blobSentCallbacks.length > 0) blobSentCallbacks.shift()?.();
@@ -13612,9 +13615,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							codec: stream.codec,
 						})
 					: createBlob(stream, remoteBlob);
-				// only a record inside its origin's resume window can be fast-skipped
 				if (LEADING_DUP_SKIP_ENABLED && originId !== undefined && leadingDupCursorByNode.has(originId))
-					skippedBlobReclaimer.track(localBlob, stream);
+					skippedBlobReclaimer.track(localBlob, stream, streamKey);
 			}
 			// start the save immediately. TODO: If we could add support for blobs to directly pass on a stream to the consumer
 			// we would skip this
@@ -14971,6 +14973,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			for (const [streamKey, skippedAt] of skippedBlobIds) {
 				if (skippedAt + blobTimeout <= now) skippedBlobIds.delete(streamKey);
 			}
+			skippedBlobReclaimer.sweep();
 			// Sweep more often than the idle threshold: with the interval coupled to blobTimeout (900s
 			// default), an orphaned stream could hold its buffered chunks for up to 2x blobTimeout.
 		},

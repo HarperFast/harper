@@ -1,26 +1,14 @@
 /**
- * A resumed stream's leading-duplicate fast-skip must not leave blob files behind.
- *
- * On resume the source re-streams the tail of records the follower already applied, and the follower drops each
- * identity tie before dispatch. Decode has already saved a blob-carrying record's blobs to fresh local files by
- * then, and nothing references them, so every skipped blob record used to leave one orphan file per blob per
- * resume (QA: 200 after one restart).
- *
- *   1. A -> B only; A seeds N records, each with a 1 MiB blob, and B converges: N blob files on B.
- *   2. A restarts, so B resumes and fast-skips the re-streamed tail. A then seeds one new record.
- *      Oracle: B's blob store settles to exactly N + 1 files, and every blob still reads byte-exact.
- *   3. A restarts again and immediately re-puts every record keeping its stored blob. A live re-put can share
- *      its blob transfer with its own skipped tail duplicate, and then gets the very file the skip minted —
- *      reclaiming that file would leave the applied record pointing at nothing. Oracle: after the retention
- *      window every record reads its blob byte-exact under its new name, and the store again holds one file
- *      per record.
+ * A resumed stream's leading-duplicate fast-skip must not leave blob files behind, and must not reclaim a file a
+ * live record sharing the skipped record's blob transfer took. B's blob store must end with exactly one file per
+ * record, and every blob must read back byte-exact.
  */
 import { suite, test, before, after } from 'node:test';
 import assert from 'node:assert';
 import { setTimeout as delay } from 'node:timers/promises';
 import { readdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { startHarper, getNextAvailableLoopbackAddress, targz } from '@harperfast/integration-testing';
+import { startHarper, killHarper, getNextAvailableLoopbackAddress, targz } from '@harperfast/integration-testing';
 import {
 	fetchWithRetry,
 	logMark,
@@ -261,25 +249,36 @@ suite('leading-duplicate fast-skip leaves no orphan blob files', { timeout: 6000
 	});
 
 	test('a live re-put sharing its tail duplicate blob transfer keeps its file', async () => {
-		const allIds = [...seededIds, RECORD_COUNT];
-		// Re-put every record before the restart so each is in the re-streamed tail, then again right after it so
-		// each tail duplicate is followed by a live version carrying the same source blob file.
-		const beforeRestart = (id) => 'before-restart-' + id;
-		for (const id of allIds)
-			await callUntilAccepted(ctx.source, `/TouchBlobCopyRecord/${id}?name=${beforeRestart(id)}`);
-		await waitForRecords(ctx.follower, allIds, beforeRestart);
+		// Fresh ids, so the resume tail holds exactly one version of each: a tie the skip drops.
+		const freshIds = Array.from({ length: RECORD_COUNT }, (_, i) => 100 + i);
+		for (const id of freshIds) await callUntilAccepted(ctx.source, '/SeedBlobCopyRecord/' + id);
+		await waitForRecords(ctx.follower, freshIds, (id) => 'blob-copy-' + id);
+		const allIds = [...seededIds, RECORD_COUNT, ...freshIds];
 		await waitForBlobFileCount(ctx.follower, allIds.length);
 
+		// Re-put while B is down, so each tail duplicate is followed in B's resumed stream by a live version carrying
+		// the same source blob file, which A sends once for both while the first send is still in flight.
 		const followerMark = await logMark(ctx.follower);
-		await restartNode(ctx.source);
+		await killHarper({ harper: ctx.follower });
 		const sourceMark = await logMark(ctx.source);
-		const afterRestart = (id) => 'after-restart-' + id;
-		for (const id of allIds) await callUntilAccepted(ctx.source, `/TouchBlobCopyRecord/${id}?name=${afterRestart(id)}`);
-		await waitForRecords(ctx.follower, allIds, afterRestart);
+		const touched = (id) => 'touched-' + id;
+		for (const id of freshIds) await callUntilAccepted(ctx.source, `/TouchBlobCopyRecord/${id}?name=${touched(id)}`);
+		ctx.follower = (
+			await startHarper({ name: ctx.name, harper: ctx.follower }, { config: sharedConfig(ctx.follower.hostname) })
+		).harper;
+		await waitForRecords(ctx.follower, freshIds, touched);
 		const skipped = await waitForBlobSkips(ctx.follower, followerMark);
 		const sharedSends = ((await readLogSince(ctx.source, sourceMark)).match(/Blob already being sent/g) ?? []).length;
 		console.log(
 			`[fast-skip blob orphans] B fast-skipped ${skipped.length} blob records; A sent ${sharedSends} blob transfers once for two records`
+		);
+		assert.ok(
+			freshIds.some((id) => skipped.includes(id)),
+			`precondition: B fast-skipped none of the re-put records (skipped ${skipped.join(',')})`
+		);
+		assert.ok(
+			sharedSends > 0,
+			'precondition: A never sent a blob transfer once for two records, so nothing was shared'
 		);
 
 		await delay(RETENTION_SETTLE_MS);
