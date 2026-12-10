@@ -608,12 +608,13 @@ describe('Re-delivered replicated publishes', function () {
 		}
 	});
 
-	it('finds a log reopened after a killed process at the end of its last readable entry', async () => {
+	it('finds a log reopened after a killed process at or past its orphan of an aborted batch', async () => {
 		const { RocksDatabase } = require('../rocksdbBindings.mts').rocksdbBindings();
 		const path = mkdtempSync(join(tmpdir(), 'log-crash-'));
 		const script = `
 			const { RocksDatabase } = require(${JSON.stringify(require.resolve('@harperfast/rocksdb-js'))});
 			(async () => {
+				RocksDatabase.config({ transactionLogAbortMarkers: false });
 				const db = RocksDatabase.open(${JSON.stringify(path)});
 				const log = db.useLog('peer');
 				for (let i = 0; i < 5; i++)
@@ -621,11 +622,19 @@ describe('Re-delivered replicated publishes', function () {
 						log.addEntry(Buffer.from('entry-' + i), txn.id);
 						await db.put('key-' + i, 'value');
 					});
-				await db.transaction(async (txn) => {
-					log.addEntry(Buffer.from('in-flight'), txn.id);
-					await db.put('key-in-flight', 'value');
-					process.kill(process.pid, 'SIGKILL');
-				});
+				// an at-commit conflict after the log write leaves the batch in the log, unmarked
+				try {
+					await db.transaction(
+						async (txn) => {
+							await db.get('contended', { transaction: txn });
+							log.addEntry(Buffer.from('orphan'), txn.id);
+							await db.put('contended', 'mine', { transaction: txn });
+							await db.transaction(async () => db.put('contended', 'theirs'));
+						},
+						{ maxRetries: 0 }
+					);
+				} catch {}
+				process.kill(process.pid, 'SIGKILL');
 			})();`;
 		const child = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 30000 });
 		assert.equal(child.signal, 'SIGKILL', child.stderr);
@@ -635,17 +644,19 @@ describe('Re-delivered replicated publishes', function () {
 			const log = db.useLog('peer');
 			const head = log.getStats().nextLogPosition;
 			const entries = [];
+			let orphans = 0;
 			for (const readUncommitted of [false, true]) {
 				let count = 0;
 				const iterator = log.query({ start: 0, readUncommitted });
-				for (const _entry of iterator) {
+				for (const entry of iterator) {
 					count++;
+					if (entry.data.toString() === 'orphan') orphans++;
 					assert.ok(!endsAfter(iterator.position, head));
 				}
 				entries.push(count);
 			}
-			assert.equal(entries[0], 5);
-			assert.ok(entries[1] >= 5);
+			assert.equal(orphans, 2, 'the orphan is in the log for both readers');
+			assert.deepEqual(entries, [6, 6]);
 		} finally {
 			db?.close();
 			rmSync(path, { recursive: true, force: true });
