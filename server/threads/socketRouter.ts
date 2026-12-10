@@ -232,6 +232,11 @@ type IsolatedSlot = {
 	application?: string;
 };
 const isolatedSlots = new Map<string, IsolatedSlot>();
+
+export function setIsolatedSlotForTests(application: string, slot?: IsolatedSlot): void {
+	if (slot) isolatedSlots.set(application, slot);
+	else isolatedSlots.delete(application);
+}
 const poolSlots: IsolatedSlot[] = [];
 
 /**
@@ -261,7 +266,7 @@ async function readFailedClosedApplications(): Promise<Map<string, Error> | unde
 	}
 }
 
-function reportIsolatedRefusal(name: string, refusal: string) {
+export function reportIsolatedRefusal(name: string, refusal: string) {
 	if (refusedIsolated.has(name)) return;
 	refusedIsolated.add(name);
 	const error = new Error(
@@ -277,7 +282,7 @@ function reportIsolatedRefusal(name: string, refusal: string) {
  * only then has its slot freed, so the next reconcile retries against a worker that has exited.
  * Resolves whether it became ready.
  */
-function watchDedicatedStart(application: string, slot: IsolatedSlot): Promise<boolean> {
+export function watchDedicatedStart(application: string, slot: IsolatedSlot): Promise<boolean> {
 	return Promise.race([
 		slot.ready,
 		new Promise<never>((_, reject) =>

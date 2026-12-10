@@ -93,6 +93,55 @@ describe('availability with drainOnLoadFailure', () => {
 		});
 	});
 
+	describe('dedicated workers, as socketRouter records them', () => {
+		const router = () => require('#src/server/threads/socketRouter');
+		const slot = (ready) => ({
+			ready,
+			finishStartup() {},
+			shutdown: async () => {},
+			setHeapShareCount() {},
+		});
+
+		beforeEach(() => setThreadCount(2));
+
+		it('drains when a dedicated worker fails to start', async () => {
+			const failing = slot(Promise.reject(new Error('worker exited before ready')));
+			router().setIsolatedSlotForTests('iso-start-fails', failing);
+			try {
+				assert.strictEqual(await router().watchDedicatedStart('iso-start-fails', failing), false);
+			} finally {
+				router().setIsolatedSlotForTests('iso-start-fails');
+			}
+			const result = await freshAvailability();
+			assert.strictEqual(result?.status, 'Unavailable');
+			assert.match(result.message, /iso-start-fails/);
+		});
+
+		it('drains when an isolated application is refused a dedicated worker', async () => {
+			router().reportIsolatedRefusal('iso-refused', 'no place left under threads.maxIsolated');
+			const result = await freshAvailability();
+			assert.strictEqual(result?.status, 'Unavailable');
+			assert.match(result.message, /iso-refused/);
+		});
+
+		it('only the current slot coming up clears the failure', async () => {
+			lifecycle.workerFailed('iso-replaced', new Error('first worker failed'));
+			const current = slot(new Promise(() => {}));
+			router().setIsolatedSlotForTests('iso-replaced', current);
+			try {
+				await router().watchDedicatedStart('iso-replaced', slot(Promise.resolve()));
+				assert.strictEqual((await freshAvailability())?.status, 'Unavailable', 'a stale slot does not clear it');
+
+				const ready = slot(Promise.resolve());
+				router().setIsolatedSlotForTests('iso-replaced', ready);
+				await router().watchDedicatedStart('iso-replaced', ready);
+				assert.strictEqual((await freshAvailability())?.status, 'Available');
+			} finally {
+				router().setIsolatedSlotForTests('iso-replaced');
+			}
+		});
+	});
+
 	describe('across threads', () => {
 		let collections = 0;
 		let threadStatuses = [];
