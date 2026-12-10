@@ -3,6 +3,8 @@ import { fork, type ChildProcess } from 'node:child_process';
 import { join } from 'node:path';
 import { ClientError } from '../utility/errors/hdbError.ts';
 import { getHdbBasePath, getConfigOverrides } from '../utility/environment/environmentManager.ts';
+import { getEnvCliRootPath } from '../utility/common_utils.ts';
+import { CONFIG_PARAMS } from '../utility/hdbTerms.ts';
 import { restoreChildLockPath } from './restoreMarker.ts';
 import logger from '../utility/logging/harper_logger.ts';
 
@@ -10,13 +12,16 @@ const RESTORE_CHILD_SLOT_FILE = '.restore-child.lock';
 const OUTPUT_CAP_BYTES = 64 * 1024;
 const DEFAULT_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 const AUTHORIZE_TIMEOUT_MS = 30_000;
+// A child that has reported is only tearing down. RocksDB's exit-time close of a database that failed its
+// close can wait out background-error back-offs, so it gets time, but never the timeout's 24 hours.
+const EXIT_AFTER_OUTCOME_MS = 30_000;
 const DEFAULT_HEAP_MB = 1024;
 // Native budgets for the child's own RocksDB handles. The server's default (25% of memory) is per
 // process, so inheriting it would let one child double the instance's block cache.
 const CHILD_BLOCK_CACHE_BYTES = 64 * 1024 * 1024;
 const CHILD_WRITE_BUFFER_BYTES = 32 * 1024 * 1024;
 
-export type RestoreChildCommand = 'verify' | 'apply-and-prove' | 'pre-restore-backup';
+export type RestoreChildCommand = 'verify' | 'apply-and-prove' | 'pre-restore-backup' | 'prove-staged';
 
 export interface ReceiptAuthorization {
 	databasePath: string;
@@ -57,6 +62,8 @@ export interface RestoreChildOptions {
 	/** When set, the child re-reads the receipt and proceeds only if it still names this attempt. */
 	receipt?: ReceiptAuthorization;
 	timeoutMs?: number;
+	/** How long a child that has reported may take to exit before it is killed. */
+	exitGraceMs?: number;
 	heapMb?: number;
 	/**
 	 * Called when the child is about to destroy the target, before it may; the child waits for it.
@@ -115,12 +122,22 @@ function capped(stream: NodeJS.ReadableStream | null): () => string {
 	return () => text;
 }
 
-function killGroup(child: ChildProcess): void {
+// Each live child with its run. Global, so the unit-test harness sees children of the source and the
+// compiled runner, however loaded.
+const liveRestoreChildren: Map<ChildProcess, Promise<unknown> | undefined> = ((globalThis as any)[
+	Symbol.for('harper.liveRestoreChildren')
+] ??= new Map());
+
+/** Whether the signal was delivered. */
+function killGroup(child: ChildProcess): boolean {
 	try {
-		if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, 'SIGKILL');
-		else child.kill('SIGKILL');
+		if (process.platform !== 'win32' && child.pid) {
+			process.kill(-child.pid, 'SIGKILL');
+			return true;
+		}
+		return child.kill('SIGKILL');
 	} catch {
-		child.kill('SIGKILL');
+		return child.kill('SIGKILL');
 	}
 }
 
@@ -139,8 +156,10 @@ function registerChildGroup(child: ChildProcess): (() => void) | undefined {
 
 /**
  * Runs one command in a bounded child process and returns its result. Child death of any kind —
- * signal, non-zero exit, timeout, refusal — rejects; nothing the child left behind is cleaned up
- * here, because the receipt, marker and pins that protect the target are the parent's, unchanged.
+ * signal, non-zero exit, timeout, refusal — rejects, except the runner's own kill of a child whose
+ * teardown outlived its reported result: every command finishes and checks its work before reporting. Nothing
+ * the child left behind is cleaned up here, because the receipt, marker and pins that protect the
+ * target are the parent's, unchanged.
  */
 export function runRestoreChild<T = any>(
 	command: RestoreChildCommand,
@@ -156,11 +175,18 @@ export function runRestoreChild<T = any>(
 		writeBufferManagerSize: CHILD_WRITE_BUFFER_BYTES,
 	};
 	const execArgv = [...childExecArgv(process.execArgv), `--max-old-space-size=${options.heapMb ?? DEFAULT_HEAP_MB}`];
-	return new Promise<T>((resolve, reject) => {
+	const rootPath = getEnvCliRootPath();
+	let forked: ChildProcess | undefined;
+	const run = new Promise<T>((resolve, reject) => {
 		let child: ChildProcess;
 		try {
 			child = fork(childScriptPath(), [], {
-				env: { ...process.env, HARPER_RESTORE_CHILD_SPEC: JSON.stringify(spec) },
+				env: {
+					...process.env,
+					// the offline CLI can name its installation in argv alone, which a fork does not inherit
+					...(rootPath ? { [CONFIG_PARAMS.ROOTPATH.toUpperCase()]: rootPath } : {}),
+					HARPER_RESTORE_CHILD_SPEC: JSON.stringify(spec),
+				},
 				execArgv,
 				stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
 				detached: process.platform !== 'win32',
@@ -168,6 +194,8 @@ export function runRestoreChild<T = any>(
 		} catch (error) {
 			return reject(new RestoreChildError(`Could not start the restore child for ${command}`, undefined, error));
 		}
+		forked = child;
+		liveRestoreChildren.set(child, undefined);
 		const unregister = registerChildGroup(child);
 		const stdout = capped(child.stdout);
 		const stderr = capped(child.stderr);
@@ -176,24 +204,48 @@ export function runRestoreChild<T = any>(
 		let outcome: ChildToParent | undefined;
 		// a failure is settled from the exit handler, so a retry never races the child it is replacing
 		let failure: Error | undefined;
+		let exitWait: NodeJS.Timeout | undefined;
+		let killed = false;
+		let killing = false;
+		let teardownCut = false;
+		const kill = () => {
+			// a failed group kill falls back to child.kill(), whose failure emits 'error' synchronously
+			if (killed || killing) return false;
+			killing = true;
+			try {
+				return (killed = killGroup(child));
+			} finally {
+				killing = false;
+			}
+		};
 		const settle = (error: Error | undefined, value?: T) => {
 			if (settled) return;
 			settled = true;
 			clearTimeout(timer);
+			clearTimeout(exitWait);
+			liveRestoreChildren.delete(child);
 			unregister?.();
 			if (error) reject(Object.assign(error, { destructionBegan: destructionPermitted }));
 			else resolve(value as T);
 		};
 		const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+		const grace = options.exitGraceMs ?? EXIT_AFTER_OUTCOME_MS;
 		let timedOut = false;
 		const timer = setTimeout(() => {
 			timedOut = true;
-			killGroup(child);
+			if (kill() && outcome) teardownCut = true;
 		}, timeoutMs);
+		const awaitExit = () => {
+			exitWait = setTimeout(() => {
+				logger.warn?.(`The restore child running ${command} reported but had not exited after ${grace}ms; killing it`);
+				if (kill()) teardownCut = true;
+				else if (!killed) awaitExit();
+			}, grace);
+		};
 		child.on('message', (message: ChildToParent) => {
-			// after a timeout or failure the claim may already be released: a late child gets nothing
-			if (settled || timedOut || failure) {
-				if (message?.type === 'ready' || message?.type === 'destroying') killGroup(child);
+			// after a timeout or failure the claim may already be released; after a report there is nothing left to grant
+			if (settled || timedOut || failure || outcome) {
+				if (message?.type === 'ready' || message?.type === 'destroying') kill();
 				return;
 			}
 			if (message?.type === 'ready') {
@@ -206,7 +258,7 @@ export function runRestoreChild<T = any>(
 					child.send({ type: 'proceed' } satisfies ParentToChild);
 				} catch (error) {
 					failure = new RestoreChildError(`Could not mark the target before ${command} destroyed it`, undefined, error);
-					killGroup(child);
+					kill();
 				}
 			} else if (message?.type === 'refused') {
 				outcome = message;
@@ -219,24 +271,23 @@ export function runRestoreChild<T = any>(
 					),
 					{ refused: message.reason }
 				);
+				awaitExit();
 			} else if (message?.type === 'result' || message?.type === 'error') {
 				outcome = message;
+				awaitExit();
 			}
 		});
 		child.on('error', (error) => {
-			failure ??= new RestoreChildError(`The restore child running ${command} failed`, undefined, error);
+			// after a report this is the kill failing, which must not replace what the child reported
+			if (!outcome) failure ??= new RestoreChildError(`The restore child running ${command} failed`, undefined, error);
 			// a child that never spawned emits no exit
 			if (child.pid === undefined) return settle(failure);
-			killGroup(child);
+			kill();
 		});
 		child.on('exit', (code, signal) => {
 			if (failure) return settle(failure);
-			if (timedOut) {
-				return settle(
-					new RestoreChildError(`The restore child running ${command} did not finish within ${timeoutMs}ms`)
-				);
-			}
-			if (outcome?.type === 'result' && code === 0) return settle(undefined, outcome.result);
+			if (outcome?.type === 'result' && (code === 0 || (teardownCut && signal === 'SIGKILL')))
+				return settle(undefined, outcome.result);
 			if (outcome?.type === 'error') {
 				const error: any =
 					outcome.statusCode && outcome.statusCode < 500
@@ -245,13 +296,20 @@ export function runRestoreChild<T = any>(
 				if (outcome.phase) error.phase = outcome.phase;
 				return settle(error);
 			}
+			if (timedOut && !outcome) {
+				return settle(
+					new RestoreChildError(`The restore child running ${command} did not finish within ${timeoutMs}ms`)
+				);
+			}
 			const tail = stderr().trim().split('\n').slice(-5).join('\n');
 			logger.debug?.(`restore child output for ${command}`, { stdout: stdout(), stderr: stderr() });
 			settle(
 				new RestoreChildError(
-					`The restore child running ${command} exited ${signal ? `on ${signal}` : `with code ${code}`} without a result${tail ? `: ${tail}` : ''}`
+					`The restore child running ${command} ${outcome ? 'reported a result, then ' : ''}exited ${signal ? `on ${signal}` : `with code ${code}`} ${outcome ? 'during teardown' : 'without a result'}${tail ? `: ${tail}` : ''}`
 				)
 			);
 		});
 	});
+	if (forked && liveRestoreChildren.has(forked)) liveRestoreChildren.set(forked, run);
+	return run;
 }

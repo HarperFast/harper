@@ -5,8 +5,7 @@ const { setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
 const { setMainIsWorker } = require('#js/server/threads/manageThreads');
 const { RocksDatabase } = require('@harperfast/rocksdb-js');
-const { totalmem } = require('node:os');
-const { resolveRocksMemoryConfig } = require('#src/utility/rocksMemoryConfig');
+const { resolveRocksMemoryConfig, availableMemory } = require('#src/utility/rocksMemoryConfig');
 
 const SCALE = Number(process.env.BENCH_SCALE ?? 1);
 
@@ -85,7 +84,7 @@ async function main() {
 		await measure('block-cache-miss', stridedIds, stridedIds.length, (id) => store.populateVersion(id, 1));
 	} finally {
 		const { blockCacheSize } = resolveRocksMemoryConfig({
-			availableMemory: Math.min(process.constrainedMemory?.() || Infinity, totalmem()),
+			availableMemory: availableMemory(),
 		});
 		RocksDatabase.config({ blockCacheSize });
 	}

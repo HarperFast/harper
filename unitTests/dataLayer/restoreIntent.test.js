@@ -1071,6 +1071,33 @@ describeUnlessLmdb('restore_backup on_restart', function () {
 			await restoreBackup({ ...SU, database: fixture.name, cancel: true });
 		});
 
+		it('goes terminal, taking no rollback copy, when the backup needs more blob paths than this start has', async function () {
+			const fixture = await seededDatabase();
+			const [backupId] = fixture.backupIds;
+			await requestRestore(fixture.name, { on_restart: true, backup_id: backupId });
+			const manifest = await readBackupManifest(fixture.backupDir, backupId);
+			// as though storage.blobPaths lost two entries between the request and the restart
+			const roots = (manifest.producer?.blob_root_count ?? 1) + 2;
+			await writeBackupManifest(fixture.backupDir, backupId, false, {
+				...manifest.producer,
+				blobs: false,
+				blob_root_count: roots,
+			});
+
+			await boot(fixture.name);
+
+			const terminal = receiptOf(fixture.dir);
+			assert.strictEqual(terminal.state, 'terminal', 'another boot under the same configuration would refuse it again');
+			assert.strictEqual(terminal.attempts, 1);
+			assert.match(terminal.last_error, new RegExp(`its database had ${roots} blob root\\(s\\).*resume=true`));
+			assert.strictEqual(restoreMarkerPresent(fixture.dir), false, 'nothing was replaced');
+			assert.deepStrictEqual(
+				(await listBackupsInDir(fixture.backupDir)).map((backup) => backup.backupId),
+				fixture.backupIds,
+				'no rollback copy was taken'
+			);
+		});
+
 		it('goes terminal when the live database cannot be backed up, and replaces it once told to keep no copy', async function () {
 			const fixture = await seededDatabase();
 			const [backupId] = fixture.backupIds;
@@ -1223,6 +1250,36 @@ describeUnlessLmdb('restore_backup on_restart', function () {
 			assert.deepStrictEqual([...(await boot(fixture.name))], [], 'no longer owned, so the sweep may take it');
 
 			assert.strictEqual((await job(jobId)).status, JOB_STATUS_ENUM.ERROR);
+			await restoreBackup({ ...SU, database: fixture.name, cancel: true });
+		});
+
+		it('leaves a deferred job to a receipt that still names it, whatever the sweep was told', async function () {
+			const fixture = await seededDatabase();
+			const { jobId } = await requestRestore(fixture.name, { on_restart: true, retain_previous: false });
+			await closeDatabase(fixture.name);
+			rewriteReceipt(fixture.dir, { state: 'terminal', last_error: 'out of attempts' });
+
+			// the boot whose terminal settle did not land: recovery names no owner, yet the receipt is there
+			await reconcileInterruptedJobs(new Set());
+			assert.strictEqual((await job(jobId)).status, JOB_STATUS_ENUM.IN_PROGRESS, 'not reported as withdrawn');
+
+			await boot(fixture.name);
+			assert.match((await job(jobId)).message, /out of attempts/);
+			await restoreBackup({ ...SU, database: fixture.name, cancel: true });
+		});
+
+		it('does not call a deferred job withdrawn while a restore record cannot be read', async function () {
+			const fixture = await seededDatabase();
+			const { jobId } = await requestRestore(fixture.name, { on_restart: true, retain_previous: false });
+			await closeDatabase(fixture.name);
+			writeFileSync(restoreReceiptPath(fixture.dir), '{"version":1,"state":');
+
+			await reconcileInterruptedJobs(new Set());
+
+			const settled = await job(jobId);
+			assert.strictEqual(settled.status, JOB_STATUS_ENUM.ERROR);
+			assert.match(settled.message, /outcome is unknown/, 'the record it was waiting on may be that one');
+			assert.strictEqual(settled.deferred_to ?? null, null);
 			await restoreBackup({ ...SU, database: fixture.name, cancel: true });
 		});
 
@@ -1788,7 +1845,8 @@ describeUnlessLmdb('restore_backup on_restart', function () {
 			await reconcileInterruptedJobs(await boot(fixture.name));
 			const settled = await job(jobId);
 			assert.strictEqual(settled.status, JOB_STATUS_ENUM.ERROR);
-			assert.match(settled.message, /interrupted/);
+			assert.match(settled.message, /cancelled, or replaced by another restore of the database/);
+			assert.strictEqual(settled.deferred_to ?? null, null);
 			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.live, 'nothing was replaced');
 		});
 
@@ -1891,7 +1949,8 @@ describeUnlessLmdb('restore_backup on_restart', function () {
 
 			const settled = await job(jobId);
 			assert.strictEqual(settled.status, JOB_STATUS_ENUM.ERROR);
-			assert.match(settled.message, /interrupted/);
+			assert.match(settled.message, /cancelled, or replaced by another restore of the database/);
+			assert.strictEqual(settled.deferred_to ?? null, null);
 			assert.deepStrictEqual(await snapshot(loadedItems(fixture.name)), fixture.live, 'nothing was replaced');
 		});
 

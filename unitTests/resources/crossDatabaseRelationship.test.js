@@ -10,7 +10,7 @@ const { getWorkerIndex, setMainIsWorker } = require('#js/server/threads/manageTh
 describe('cross-database relationship search', function () {
 	let Emp, Badge, Org, Vault, Staff, Dept, previousMainIsWorker;
 	const GOLD_IDS = Array.from({ length: 10 }, (_, i) => `e${i * 2}`).sort();
-	const VAULTS = 10_000;
+	const VAULTS = 40_000;
 
 	before(async function () {
 		setupTestDBPath();
@@ -67,8 +67,8 @@ describe('cross-database relationship search', function () {
 				{ name: 'vault', type: 'Vault', relationship: { from: 'vaultId' }, definition: { tableClass: Vault } },
 			],
 		});
-		// many vault names a contains-filter rejects, each yielding an event turn, scanned before the one it
-		// matches (RocksDB only: the monitor case it feeds does not run on LMDB)
+		// enough vault names a contains-filter rejects, scanned before the one it matches, that the scan pauses on the
+		// event-loop budget across several monitor ticks (RocksDB only: the monitor case it feeds does not run on LMDB)
 		if (!Emp.primaryStore.path?.endsWith('.mdb')) {
 			await transaction({}, () => {
 				const puts = [];

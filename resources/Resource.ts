@@ -49,8 +49,26 @@ export const SEARCH_AUTHORIZATION = Symbol.for('harper.searchAuthorization');
 export const SEARCH_OPENING = Symbol.for('harper.searchOpening');
 export const WRITE_CONDITION = Symbol('writeCondition');
 
-export function searchOpening(result: any): Promise<unknown> | undefined {
-	return result?.[SEARCH_OPENING] ?? (result?.headers ? result.data?.[SEARCH_OPENING] : undefined);
+// a result that can not take a property keeps its opening here; created on first use, so other reads skip it
+let sealedOpenings: WeakMap<object, any> | undefined;
+export function searchOpening(result: any): (Promise<unknown> & { release?: () => unknown }) | undefined {
+	return (
+		result?.[SEARCH_OPENING] ??
+		(result?.headers ? result.data?.[SEARCH_OPENING] : undefined) ??
+		sealedOpenings?.get(result?.headers ? result.data : result)
+	);
+}
+
+/** `consumed`: the consumer may have read an operand to its end, and such an operand can refuse a new cursor. */
+export function releaseSearchOpening(opening: any, consumed?: boolean): void {
+	try {
+		opening.release?.(consumed)?.then?.(null, logReleaseFailure);
+	} catch (error) {
+		logReleaseFailure(error);
+	}
+}
+function logReleaseFailure(error: unknown) {
+	logger.error?.('Releasing a search whose opening failed:', error);
 }
 
 const EXTENSION_TYPES = {
@@ -66,6 +84,12 @@ const EXTENSION_TYPES = {
  * `subscribe` are about to run.
  */
 export const PREPARE_DEFAULT_SUBSCRIPTION = Symbol('prepareDefaultSubscription');
+/**
+ * A transport sets this on the request context to learn what the default static `subscribe` dispatches to: it is
+ * called with the resolved instance, the subscription request and the `subscribe` function about to run, so the
+ * transport can tell whose `subscribe` made the subscription it gets back.
+ */
+export const RESOLVED_SUBSCRIBER = Symbol('resolvedSubscriber');
 
 /**
  * This is the main class that can be extended for any resource in Harper and provides the essential reusable
@@ -368,8 +392,10 @@ export class Resource<Record extends object = any> implements ResourceInterface<
 	);
 
 	static subscribe = transactional(
-		function (resource: any, query: RequestTarget, _request: Context, _data: any) {
-			return resource.subscribe ? resource.subscribe(query) : missingMethod(resource, 'subscribe');
+		function (resource: any, query: RequestTarget, context: Context, _data: any) {
+			const subscribe = resource.subscribe;
+			(context as any)?.[RESOLVED_SUBSCRIBER]?.(resource, query, subscribe);
+			return subscribe ? subscribe.call(resource, query) : missingMethod(resource, 'subscribe');
 		},
 		{ type: 'read', method: 'subscribe', syncAllowed: true }
 	);
@@ -898,9 +924,11 @@ function transactional(
 					}
 					if (id.length === 0) id = null;
 					else {
-						if (id.length === 1) id = id[0];
+						const idPartCount = id.length;
+						// `['a']` and `'a'` are one stored key; `[5]` and `5` are two, so only a string unwraps
+						if (idPartCount === 1 && typeof id[0] === 'string') id = id[0];
 						if (query.slice) {
-							query = query.slice(id.length, query.length);
+							query = query.slice(idPartCount, query.length);
 							if (query.length === 0) {
 								query = new RequestTarget();
 								query.id = id;
@@ -1127,8 +1155,8 @@ function authorizeSearchResult(result: any, user: any) {
 							const opening = searchOpening(state.results);
 							const derived = result.headers ? result.data : result;
 							if (opening && derived && typeof derived === 'object') {
-								if (!Object.isExtensible(derived)) return opening.then(() => result);
-								derived[SEARCH_OPENING] ??= opening;
+								if (Object.isExtensible(derived)) derived[SEARCH_OPENING] ??= opening;
+								else if (!derived[SEARCH_OPENING]) (sealedOpenings ??= new WeakMap()).set(derived, opening);
 							}
 						}
 					}

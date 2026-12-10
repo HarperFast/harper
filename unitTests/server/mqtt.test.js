@@ -4,6 +4,7 @@ const testUtils = require('../testUtils.js');
 testUtils.preTestPrep();
 
 const assert = require('assert');
+const { generate } = require('mqtt-packet');
 
 const { handleApplication } = require('#src/server/mqtt');
 
@@ -14,8 +15,6 @@ const { handleApplication } = require('#src/server/mqtt');
 describe('mqtt.ts handleApplication raw-socket registration', () => {
 	function recordingServer() {
 		const calls = [];
-		// handleApplication stores server.socket()'s return value (serverInstances.push(...)), so
-		// the recorder returns an object rather than calls.push()'s length to match that shape.
 		return { socket: (...args) => (calls.push(args), {}), calls };
 	}
 
@@ -73,7 +72,6 @@ describe('mqtt.ts WebSocket listener settles authentication before the session s
 		deferCredentialRejection,
 		markAuthenticationRejectedInPlace,
 	} = require('#src/security/deferredAuthentication');
-	const { generate } = require('mqtt-packet');
 
 	function webSocketListener() {
 		let listener;
@@ -98,6 +96,13 @@ describe('mqtt.ts WebSocket listener settles authentication before the session s
 			send: (message) => sends.push(message),
 			on: (event, handler) => {
 				handlers[event] = handler;
+			},
+			removeListener: (event, handler) => {
+				if (handlers[event] === handler) delete handlers[event];
+			},
+			// closed as soon as close() is called, as a uWS socket is
+			get readyState() {
+				return closes.length ? 3 : 1;
 			},
 		};
 	}
@@ -158,15 +163,14 @@ describe('mqtt.ts WebSocket listener settles authentication before the session s
 		})();
 
 		listener(ws, request, chainCompletion, () => {});
+		// held until the verdict, which must drop it
+		ws.handlers.message(
+			generate({ cmd: 'connect', protocolId: 'MQTT', protocolVersion: 4, clientId: 'held-client', clean: true })
+		);
 		await chainCompletion;
 		await settle();
 
-		ws.handlers.message(
-			generate({ cmd: 'connect', protocolId: 'MQTT', protocolVersion: 4, clientId: 'woo-client', clean: true })
-		);
-		await settle();
-		await settle();
-
+		assert.strictEqual(ws.handlers.message, undefined, 'a refused connection no longer has a message listener');
 		assert.deepStrictEqual(ws.sends, [], 'no CONNACK may be sent for a rejected credential');
 		assert.ok(ws.closes.length > 0, 'the connection must be closed rather than served anonymously');
 	});

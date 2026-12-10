@@ -1,4 +1,9 @@
-import { table } from '../resources/databases.ts';
+import { getDatabases, table } from '../resources/databases.ts';
+import { setTimeout as delay } from 'node:timers/promises';
+import { MAXIMUM_KEY } from 'ordered-binary';
+import { processIncarnation } from './threads/processIncarnation.ts';
+import { listReplicationPeers } from './replicationMembership.ts';
+import { registerShutdownDrain } from '../components/shutdownDrain.ts';
 import { onStartup } from '../utility/lifecycle.ts';
 import { keyArrayToString, resources } from '../resources/Resources.ts';
 import { getNextMonotonicTime } from '../utility/lmdb/commonUtility.ts';
@@ -11,6 +16,9 @@ import { RequestTarget } from '../resources/RequestTarget.ts';
 import { randomBytes } from 'node:crypto';
 import { AsyncResource } from 'node:async_hooks';
 import { IterableEventQueue } from '../resources/IterableEventQueue.ts';
+import { routeByIdPattern } from '../resources/transactionBroadcast.ts';
+import { isTableSubscribe } from '../resources/Table.ts';
+import { Resource, RESOLVED_SUBSCRIBER } from '../resources/Resource.ts';
 import { auditRetention, getDatabaseGeneration, isResumablePosition } from '../resources/auditStore.ts';
 import { exportIdMapping, getNodeNameForId } from '../resources/nodeIdMapping.ts';
 import { getThisNodeName } from './nodeName.ts';
@@ -102,47 +110,125 @@ function getLastWill() {
 	}
 	return _LastWill;
 }
-// Defer to startup so `whenComponentsLoaded` (an `export const` in threadServer.ts)
-// is past TDZ — this module is loaded inside threadServer's static-graph SCC.
-onStartup(() => {
-	if (getWorkerIndex() !== 0) return;
-	(async () => {
-		await whenComponentsLoaded;
-		await new Promise((resolve) => setTimeout(resolve, 2000));
-		for await (const will of getLastWill().search({})) {
+// Each worker caches this word after first opening the process-local native store.
+let replayComplete: Int32Array;
+function replayState() {
+	return (replayComplete ??= new Int32Array(
+		getLastWill().primaryStore.getUserSharedBuffer('mqtt-will-replay-complete', new ArrayBuffer(4))
+	));
+}
+
+async function settleOrphan(id: string | [string, string], publish: boolean, stopping?: () => boolean) {
+	const wills = getLastWill();
+	const store = wills.primaryStore;
+	const key = [Symbol.for('mqtt-recover-will'), ...(Array.isArray(id) ? id : [id])];
+	await new Promise<void>((resolve, reject) => {
+		let expired = false;
+		const timeout = setTimeout(() => {
+			expired = true;
+			reject(new ServerError('Timed out waiting for MQTT will recovery', 503));
+		}, 10_000);
+		function attempt() {
+			if (expired) return;
 			try {
-				await replayLastWill(will);
-			} catch {
-				// One will's publish/delete failure must not abort replay of the rest; the row stays and
-				// is retried on the next restart.
-				warn('Failed to publish will', will.data);
+				if (!store.tryLock(key, attempt)) return;
+				clearTimeout(timeout);
+				resolve();
+			} catch (error) {
+				clearTimeout(timeout);
+				expired = true;
+				reject(error);
 			}
 		}
-	})();
+		attempt();
+	});
+	// Every connection writes a key of its own, so once a process has gone, only holders of this lock
+	// write its rows: a plain delete cannot remove a replacement.
+	try {
+		if (stopping?.()) return false;
+		const row = await wills.get(id, {});
+		if (!row || stopping?.() || row.processIncarnation === processIncarnation) return false;
+		if (publish) await replayLastWill(row, stopping);
+		else await wills.delete(id, {});
+		return true;
+	} finally {
+		store.unlock(key);
+	}
+}
+
+async function cancelOrphanedWills(clientId: string) {
+	if (!clientId || !processIncarnation || (replayComplete && Atomics.load(replayComplete, 0))) return;
+	const wills = getDatabases().system?.hdb_session_will as any;
+	if (!wills || Atomics.load(replayState(), 0)) return;
+	// Finish the native cursor before an asynchronous settlement mutates this range.
+	const ids = [];
+	for (const id of wills.primaryStore.getKeys({ start: clientId, end: [clientId, MAXIMUM_KEY] })) {
+		if ((Array.isArray(id) ? id[0] : id) === clientId) ids.push(id);
+	}
+	for (const id of ids) await settleOrphan(id, false);
+}
+
+onStartup(() => {
+	if (getWorkerIndex() !== 0) return;
+	let stopping = false;
+	const unregister = registerShutdownDrain({
+		hasWork: () => false,
+		drain: async () => {
+			stopping = true;
+		},
+	});
+	(async () => {
+		await whenComponentsLoaded;
+		await delay(2000);
+		if (!stopping && (await replayOrphanedWills(() => stopping))) Atomics.store(replayState(), 0, 1);
+	})()
+		.catch((error) => warn('MQTT will recovery failed', error))
+		.finally(unregister);
 });
 
-export async function replayLastWill(will: any): Promise<void> {
+export async function replayOrphanedWills(stopping = () => false) {
+	if (!processIncarnation) return false;
+	const clustered = listReplicationPeers().length > 0;
+	let dropped = 0;
+	let complete = true;
+	for await (const row of getLastWill().search({})) {
+		if (stopping()) return false;
+		if (row.processIncarnation === processIncarnation) continue;
+		try {
+			if ((await settleOrphan(row.id, !clustered, stopping)) && clustered) dropped++;
+		} catch (error) {
+			complete = false;
+			warn('Failed to recover an MQTT will', error);
+		}
+	}
+	if (dropped) warn(`Dropped ${dropped} leftover MQTT will(s) after restart on a node with replication peers`);
+	return complete && !stopping();
+}
+
+export async function replayLastWill(will: any, stopping?: () => boolean): Promise<void> {
+	if (stopping?.()) return;
 	const data = will.data;
 	const message = { ...will };
 	if (message.user?._scopedToken) {
 		// A scoped token's username is attribution only; never rehydrate it by name (that could
 		// substitute a real principal). The will carries the token's own downgraded role.
 		if (!isWillFromExpiredScopedToken(message)) {
-			await publishMessage(message, data, message);
-		} else warn('Dropping will from an expired scoped token', data);
+			await publishStoredWill(message, data, message);
+		} else warn('Dropping will from an expired scoped token');
 	} else if (isPastBearerExpiry(message.user)) {
-		warn('Dropping will from an expired bearer token', data);
+		warn('Dropping will from an expired bearer token');
 	} else if (isLocalPrincipal(message.user)) {
 		message.user = localPrincipal();
-		await publishMessage(message, data, message);
+		await publishStoredWill(message, data, message);
 	} else {
 		const persistedUser = message.user;
 		if (persistedUser?.username) message.user = await (server as any).getUser(persistedUser.username);
-		// the lookup can outlast a bearer token
-		if (isPastBearerExpiry(persistedUser)) warn('Dropping will from an expired bearer token', data);
-		else await publishMessage(message, data, message);
+		// The lookup can outlast the bearer or the worker.
+		if (stopping?.()) return;
+		if (isPastBearerExpiry(persistedUser)) warn('Dropping will from an expired bearer token');
+		else await publishStoredWill(message, data, message);
 	}
-	await getLastWill().delete(will.id);
+	await getLastWill().delete(will.id, {});
 }
 
 /**
@@ -214,7 +300,9 @@ export async function getSession({
 		}
 		session = new SubscriptionsSession(sessionId, user);
 	}
+	await cancelOrphanedWills(sessionId);
 	if (will) {
+		will.processIncarnation = processIncarnation;
 		// keyed by connection, so a connection that is closing can never publish or delete a newer one's will
 		will.id = [sessionId, session.incarnation];
 		// A scoped-token bearer's will must carry the token's own role and expiry: its username is
@@ -243,6 +331,7 @@ export async function getSession({
 		// reads this same record back to publish the will, finds nothing, and silently drops it.
 		await getLastWill().put(will);
 		session.willId = will.id;
+		session.willDelayMs = (will.properties?.willDelayInterval ?? 0) * 1000;
 	}
 	if (keepalive) {
 		// keep alive is the interval in seconds that the client will send a ping to the server
@@ -322,7 +411,9 @@ function topicLevelFilter(matchingPath: string[], mustMatchLength: boolean) {
 				return false;
 			}
 		}
-		if (mustMatchLength && updatePath.length !== matchingPath.length) return false;
+		// accepts exactly the ids IdPatternGroup.collect matches
+		if (mustMatchLength ? updatePath.length !== matchingPath.length : updatePath.length < matchingPath.length)
+			return false;
 		for (let i = 0; i < matchingPath.length; i++) {
 			if (matchingPath[i] !== '+' && matchingPath[i] !== updatePath[i]) return false;
 		}
@@ -505,6 +596,7 @@ class SubscriptionsSession {
 	terminated = false;
 	incarnation = randomBytes(8).toString('hex');
 	willId: [string, string] | undefined;
+	willDelayMs: number;
 	/** Closes the transport; mqtt.ts supplies it, and sends a v5 DISCONNECT carrying `error` first. */
 	closeConnection?: (error?: Error) => void;
 	/** Hold the packets sent until released, to write them together; mqtt.ts supplies them for a Node socket. */
@@ -512,6 +604,8 @@ class SubscriptionsSession {
 	releaseSends?: () => void;
 	/** While a send waits on the socket or on acknowledgements, the session's ready deliveries wait here. */
 	parked: Delivery[] | null = null;
+	/** Per topic, this connection's last publish that has not settled. */
+	publishing: Map<string, Promise<any>> | undefined;
 	constructor(sessionId, user) {
 		this.sessionId = sessionId;
 		this.user = user;
@@ -556,6 +650,7 @@ class SubscriptionsSession {
 		let url = entry.relativeURL;
 		let isCollection;
 		let onlyChildren;
+		let idPattern: string | undefined;
 		let hashIndex: number;
 		if (url.indexOf('+') > -1 || (hashIndex = url.indexOf('#')) > -1) {
 			const path = url.slice(1); // remove leading slash
@@ -587,7 +682,10 @@ class SubscriptionsSession {
 					matchingPath.length--;
 					mustMatchLength = false;
 				}
-				if (needsFilter) filter = topicLevelFilter(matchingPath, mustMatchLength);
+				if (needsFilter) {
+					idPattern = path;
+					filter = topicLevelFilter(matchingPath, mustMatchLength);
+				}
 				const firstWildcard = matchingPath.indexOf('+');
 				url = '/' + (firstWildcard > -1 ? matchingPath.slice(0, firstWildcard) : matchingPath).concat('').join('/');
 			}
@@ -614,8 +712,21 @@ class SubscriptionsSession {
 		context.topic = topic;
 		context.retainHandling = retainHandling;
 		context.isCollection = request.isCollection;
+		// the subscribe the default static subscribe runs for this request; only its first, as an override's own call to
+		// a table's static subscribe runs another
+		let subscribeMethod: unknown;
+		if (idPattern !== undefined)
+			context[RESOLVED_SUBSCRIBER] = (resolved: any, target: unknown, method: unknown) => {
+				// another dispatch on this context, such as one an allowRead makes, has another target or class
+				if (target !== request || resolved?.constructor !== ((request.isCollection && resource.Collection) || resource))
+					return;
+				context[RESOLVED_SUBSCRIBER] = undefined;
+				subscribeMethod = method;
+			};
 		const subscription = await transaction(context, async () => {
 			const subscription = await resource.subscribe(request, context);
+			// only where it was set: a new key on the context, which the subscription keeps, costs every subscription
+			if (idPattern !== undefined) context[RESOLVED_SUBSCRIBER] = undefined;
 			if (!subscription) {
 				return; // if no subscription, nothing to return
 			}
@@ -625,6 +736,14 @@ class SubscriptionsSession {
 				subscription.end?.();
 				return;
 			}
+			// an override can narrow, filter or rewrite what it hands on, which the pattern would bypass, so only a
+			// subscription the dispatch got from a table's own subscribe() moves
+			if (
+				subscribeMethod !== undefined &&
+				resource.subscribe === Resource.subscribe &&
+				isTableSubscribe(subscribeMethod)
+			)
+				routeByIdPattern(subscription, idPattern);
 			subscription.topic = topic;
 			subscription.qos = subscriptionRequest.qos;
 			// The session reads an event only in sendUpdate, and its one write there (topic, for the acknowledgement)
@@ -965,9 +1084,24 @@ class SubscriptionsSession {
 			return true;
 		}
 	}
+	/** One connection's publishes to a topic commit, and so are delivered, in the order received [MQTT-4.6.0-5]. */
 	async publish(message, data) {
-		// each publish gets it own context so that each publish gets it own transaction
-		return publishMessage(message, data, this.createContext());
+		const topic = message.topic;
+		const context = this.createContext();
+		const previous = this.publishing?.get(topic);
+		const published = previous
+			? this.publishQueued(previous, message, data, context)
+			: publishMessage(message, data, context);
+		(this.publishing ??= new Map()).set(topic, published);
+		try {
+			return await published;
+		} finally {
+			if (this.publishing.get(topic) === published) this.publishing.delete(topic);
+		}
+	}
+	publishQueued(previous: Promise<any>, message, data, context): Promise<any> {
+		const publishNext = () => publishMessage(message, data, context);
+		return previous.then(publishNext, publishNext);
 	}
 	createContext(): any {
 		const context: any = {
@@ -986,15 +1120,15 @@ class SubscriptionsSession {
 	setListener(listener: (topic, message, messageId, subscription, version?, dup?: boolean) => any) {
 		this.listener = listener;
 	}
-	disconnect(clientTerminated) {
+	disconnect(clientTerminated, drainOwnsWill = false) {
 		if (this.keepaliveTimer) {
 			clearTimeout(this.keepaliveTimer);
 			// a packet after this starts a timer of its own, rather than reviving this one
 			this.keepaliveTimer = undefined;
 		}
 		const willId = this.willId;
-		this.willId = undefined;
-		if (willId) {
+		if (willId && !drainOwnsWill) {
+			this.willId = undefined;
 			this.settleWill(willId, !clientTerminated).catch((error) => {
 				warn(`Error publishing MQTT will for ${this.sessionId}`, error);
 			});
@@ -1008,20 +1142,32 @@ class SubscriptionsSession {
 	/** The will row is session bookkeeping on contexts of its own; only the publish runs as the session (server/DESIGN.md). */
 	async settleWill(willId: [string, string], publish: boolean) {
 		try {
-			if (publish) {
-				const will = await getLastWill().get(willId, {});
-				if (will && !isWillFromExpiredScopedToken(will) && !isPastBearerExpiry(will.user)) {
-					const context = this.createContext();
-					// A scoped will authorizes under its own embedded role, never the disconnecting
-					// session's user (which may be a later same-clientId reconnect).
-					if (will.user?._scopedToken) context.user = will.user;
-					else if (isLocalPrincipal(will.user)) context.user = localPrincipal();
-					await publishMessage(will, will.data, context);
-				}
-			}
+			if (publish) await this.publishWill(willId);
 		} finally {
 			await getLastWill().delete(willId, {});
 		}
+	}
+	async publishWill(willId: [string, string], confirmations?: number, signal?: AbortSignal) {
+		const will = await getLastWill().get(willId, {});
+		if (signal?.aborted) return false;
+		if (will && !isWillFromExpiredScopedToken(will) && !isPastBearerExpiry(will.user)) {
+			const contextFor = (replicatedConfirmation?: number) => {
+				const context = this.createContext();
+				if (signal) context.signal = signal;
+				if (replicatedConfirmation !== undefined) context.replicatedConfirmation = replicatedConfirmation;
+				// A scoped will authorizes under its own embedded role, never the disconnecting
+				// session's user (which may be a later same-clientId reconnect).
+				if (will.user?._scopedToken) context.user = will.user;
+				else if (isLocalPrincipal(will.user)) context.user = localPrincipal();
+				return context;
+			};
+			if (confirmations === undefined) await publishMessage(will, will.data, contextFor());
+			else await publishShutdownWill(will, contextFor, confirmations, signal);
+		}
+		return true;
+	}
+	deleteShutdownWill(willId: [string, string]) {
+		return getLastWill().delete(willId, {});
 	}
 	receivedPacket() {
 		if (this.keepalive) {
@@ -1037,6 +1183,33 @@ class SubscriptionsSession {
 		}
 	}
 }
+async function publishStoredWill(message: any, data: any, context: any) {
+	try {
+		await publishMessage(message, data, context);
+	} catch (error) {
+		if (![401, 403, 404].includes(error?.statusCode)) throw error;
+		warn('Dropping MQTT will rejected by its target', error.statusCode);
+	}
+}
+
+async function publishShutdownWill(
+	will: any,
+	contextFor: (confirmations: number) => any,
+	confirmations: number,
+	signal?: AbortSignal
+) {
+	for (let count = confirmations; ; count--) {
+		try {
+			return await publishStoredWill(will, will.data, contextFor(count));
+		} catch (error) {
+			// Only the peers' acknowledgement failed: the will is already published here.
+			if (error?.replicationUnconfirmed) return warn('MQTT will published without replication confirmation');
+			// Replication refuses, before committing, a count above the peers that hold this topic's records.
+			if (count === 0 || error?.statusCode !== 400 || signal?.aborted) throw error;
+		}
+	}
+}
+
 async function publishMessage(message: any, data: any, context: any) {
 	const { topic, retain } = message;
 	message = { ...message, data, async: true };
@@ -1411,6 +1584,9 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 	receiptsReclaimedAt?: number;
 	/** Set while the final save waits for inbound publishes; `sealed` follows once it is taken. */
 	sealing = false;
+	fencedTopics: Set<string> | undefined;
+	/** Packet ids of inbound QoS 2 publishes still waiting behind another publish to their topic. */
+	unstarted: Set<number> | undefined;
 	savesStarted = 0;
 	saveWaiters: { needed: number; resolve: () => void; reject: (error: Error) => void }[] = [];
 	constructor(sessionId, user, record?) {
@@ -1844,6 +2020,42 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 		if (this.terminated) return Promise.reject(this.endedError());
 		return super.receiveExactlyOnce(messageId, publish);
 	}
+	/**
+	 * A QoS 2 publish still waiting its turn when the session ends is not started: another thread may already have
+	 * resumed the session, where the client's retransmission publishes it. The rest of its topic's queue is refused
+	 * with it, so nothing commits ahead of the retransmission.
+	 */
+	publishQueued(previous: Promise<any>, message, data, context): Promise<any> {
+		const exactlyOnce = message.qos === 2;
+		if (exactlyOnce) (this.unstarted ??= new Set()).add(message.messageId);
+		let readRecord = exactlyOnce;
+		const publishNext = () => {
+			// A session resumed on another thread while this socket stayed open is found only by reading its record.
+			// A save in flight does that, so only an idle session reads it here.
+			if (readRecord && !this.saving && !this.hasEnded()) {
+				readRecord = false;
+				return this.endIfClaimed().then(publishNext, publishNext);
+			}
+			if (exactlyOnce) this.unstarted.delete(message.messageId);
+			if (this.hasEnded()) {
+				if (exactlyOnce) (this.fencedTopics ??= new Set()).add(message.topic);
+				if (this.fencedTopics?.has(message.topic)) throw this.endedError();
+			}
+			return publishMessage(message, data, context);
+		};
+		return previous.then(publishNext, publishNext);
+	}
+	async endIfClaimed() {
+		let stored;
+		try {
+			stored = await getDurableSession().get(this.sessionId);
+		} catch (error) {
+			// the publish goes ahead unverified, as it would with a save in flight
+			warn(`Could not read MQTT session ${this.sessionId} before a queued publish`, error);
+			return;
+		}
+		if (stored ? stored.incarnation !== this.incarnation : !this.mayCreate) this.supersede();
+	}
 	/** Settles once a save that read the session after this call has landed: later saves are not waited for. */
 	saveExchanges(): Promise<void> {
 		// an ended session's last save has been taken, so nothing it would acknowledge can be kept
@@ -1858,9 +2070,9 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 	seal(save: boolean) {
 		if (this.sealing || this.sealed) return;
 		const publishing = [];
-		for (const exchange of this.awaitingRelease?.values() ?? []) {
+		for (const [messageId, exchange] of this.awaitingRelease ?? []) {
 			// bounded within the takeover deadline: one that misses it is saved as not published, so a retransmission publishes
-			if (!exchange.published && !exchange.release)
+			if (!exchange.published && !exchange.release && !this.unstarted?.has(messageId))
 				publishing.push(Promise.race([exchange.reply.catch(() => {}), sealWait()]));
 		}
 		if (publishing.length === 0) {
@@ -2358,18 +2570,18 @@ export class DurableSubscriptionsSession extends SubscriptionsSession {
 			warn(`Failed to delete the reset MQTT session ${this.sessionId}`, deleteError)
 		);
 	}
-	disconnect(clientTerminated) {
+	disconnect(clientTerminated, drainOwnsWill = false) {
 		this.stopCheckpoints();
 		// ending a subscription clears its queue, which would read as idle, so positions are taken first
 		const changed = !this.terminated && this.advancePositions();
 		this.terminated = true;
-		super.disconnect(clientTerminated);
+		super.disconnect(clientTerminated, drainOwnsWill);
 		// a SUBSCRIBE still in flight would otherwise save after a reconnect has claimed the record
 		this.seal((changed || this.dirty || this.hasInFlight() || this.receivedCount > 0) && !this.discarded);
 	}
 }
 
-class SessionEndedError extends ClientError {
+export class SessionEndedError extends ClientError {
 	constructor(sessionId: string) {
 		super(`MQTT session ${sessionId} has ended`, 409);
 		this.name = 'SessionEndedError';

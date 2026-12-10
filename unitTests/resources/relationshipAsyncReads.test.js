@@ -539,27 +539,39 @@ describe('Queries read related records asynchronously', () => {
 			// iterator; the transaction releases the read snapshot under it. A scan waiting on a related read
 			// then fails the way a range read over a released snapshot does, with the expired-snapshot error.
 			// RocksDB only: a released LMDB read transaction is not detectable here, and LMDB range reads drain on.
-			async function tearDownAfterFirstNext(Table, query) {
+			async function tearDownAfterFirstNext(Table, query, readsSoFar = () => 0) {
 				const context = {};
 				let pending;
+				let readsAtRelease;
 				await assert.rejects(
-					transaction(context, async () => {
+					transaction(context, async (txn) => {
+						// the snapshot is released here, after the handler's error has propagated
+						const closeOwnedReadIterators = txn.closeOwnedReadIterators;
+						txn.closeOwnedReadIterators = function () {
+							readsAtRelease = readsSoFar();
+							return closeOwnedReadIterators.call(this);
+						};
 						pending = Table.search(query, context)[Symbol.asyncIterator]().next();
 						throw new Error('handler failed');
 					}),
 					/handler failed/
 				);
+				assert.notStrictEqual(readsAtRelease, undefined, 'the teardown released the snapshot');
 				await assert.rejects(pending, { name: 'ReadSnapshotExpiredError', statusCode: 503 });
+				return readsAtRelease;
 			}
 
 			it('a sort by a related attribute reads no more related records', async function () {
 				if (isLMDB) return this.skip();
-				await tearDownAfterFirstNext(ColdParent, {
-					conditions: [firstFourParents],
-					sort: { attribute: ['child', 'label'] },
-					select: ['id'],
-				});
-				assert.equal(childReads.async + childReads.sync, 0, 'no sort key was read after teardown');
+				const childReadCount = () => childReads.async + childReads.sync;
+				const readsAtRelease = await tearDownAfterFirstNext(
+					ColdParent,
+					{ conditions: [firstFourParents], sort: { attribute: ['child', 'label'] }, select: ['id'] },
+					childReadCount
+				);
+				// the first row's key read can start before the teardown's microtasks release the snapshot
+				assert(readsAtRelease <= 1, `${readsAtRelease} sort keys read before the snapshot was released`);
+				assert.equal(childReadCount(), readsAtRelease, 'no sort key was read after the snapshot was released');
 			});
 
 			it('a leading one-to-many join stops scanning', async function () {

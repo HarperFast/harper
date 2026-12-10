@@ -1,21 +1,22 @@
 /**
  * MCP lifecycle handlers — `initialize` and `notifications/initialized`.
  *
- * Spec: https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle
- * v1 supports protocol version `2025-06-18` (preferred) and `2025-03-26`
- * (backcompat). Anything else returns 400 to the client; per the spec, the
- * server SHOULD respond with its preferred supported version so the client
- * can decide whether to connect on the older version or disconnect.
+ * Spec: https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle
  */
 import { createSession, patchSession, type McpSessionRecord } from './session.ts';
-import { GATED_CLIENT_CAPABILITIES } from './serverRequests.ts';
+import { GATED_CLIENT_CAPABILITIES, GATED_CLIENT_SUBCAPABILITIES } from './serverRequests.ts';
 import { packageJson } from '../../utility/packageUtils.js';
 import { applicationInstructions } from './applicationInfo.ts';
 import type { McpProfile } from './transport.ts';
 
-export const PROTOCOL_VERSION_PREFERRED = '2025-06-18';
+export const PROTOCOL_VERSION_PREFERRED = '2025-11-25';
+export const PROTOCOL_VERSION_2025_06_18 = '2025-06-18';
 export const PROTOCOL_VERSION_BACKCOMPAT = '2025-03-26';
-export const SUPPORTED_PROTOCOL_VERSIONS = [PROTOCOL_VERSION_PREFERRED, PROTOCOL_VERSION_BACKCOMPAT] as const;
+export const SUPPORTED_PROTOCOL_VERSIONS = [
+	PROTOCOL_VERSION_PREFERRED,
+	PROTOCOL_VERSION_2025_06_18,
+	PROTOCOL_VERSION_BACKCOMPAT,
+] as const;
 
 export const SERVER_INFO = {
 	name: 'harper-mcp',
@@ -119,16 +120,30 @@ export async function handleInitialize(
 }
 
 /**
- * Keep only presence of the capabilities Harper gates on, so the persisted
- * session row's size does not depend on what an (often anonymous) client sends.
+ * Presence only, so the persisted session row's size does not depend on what an (often anonymous) client sends.
+ * MCP 2025-11-25: an empty `elicitation` is form mode only.
  */
-function pickClientCapabilities(capabilities: unknown): Record<string, unknown> | undefined {
-	if (!capabilities || typeof capabilities !== 'object' || Array.isArray(capabilities)) return undefined;
+export function pickClientCapabilities(capabilities: unknown): Record<string, unknown> | undefined {
+	if (!isRecord(capabilities)) return undefined;
 	let picked: Record<string, unknown> | undefined;
 	for (const name of GATED_CLIENT_CAPABILITIES) {
-		if ((capabilities as Record<string, unknown>)[name]) (picked ??= {})[name] = {};
+		const declared = capabilities[name];
+		if (!isRecord(declared)) continue;
+		const kept: Record<string, unknown> = {};
+		for (const sub of GATED_CLIENT_SUBCAPABILITIES[name] ?? []) {
+			if (isRecord(declared[sub])) kept[sub] = {};
+		}
+		if (name === 'elicitation' && Object.keys(kept).length === 0) {
+			if (Object.keys(declared).length > 0) continue;
+			kept.form = {};
+		}
+		(picked ??= {})[name] = kept;
 	}
 	return picked;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
 /**

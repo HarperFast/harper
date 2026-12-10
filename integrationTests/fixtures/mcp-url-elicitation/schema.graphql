@@ -1,0 +1,4 @@
+type ChangeRequest @table @export {
+	id: ID @primaryKey
+	status: String
+}

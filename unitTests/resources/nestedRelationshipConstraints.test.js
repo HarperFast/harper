@@ -792,7 +792,9 @@ describe('nested relationship constraints', function () {
 	for (const abandonTransaction of [false, true])
 		it(`cancellation at the candidate yield stops upstream FK reads (${abandonTransaction ? 'transaction' : 'parent'})`, async function () {
 			if (!(Child.primaryStore instanceof RocksDatabase)) return this.skip();
-			await Parent.put('p1', { id: 'p1', childIds: Array(4098).fill('c1') });
+			// enough candidates that reading them outlasts the event-loop budget several times over
+			const CANDIDATES = 20_000;
+			await Parent.put('p1', { id: 'p1', childIds: Array(CANDIDATES).fill('c1') });
 			try {
 				await transaction({}, async (txn) => {
 					const results = Parent.search({
@@ -809,7 +811,8 @@ describe('nested relationship constraints', function () {
 						const deadline = Date.now() + 5000;
 						const cancelAtYield = () => {
 							if (Date.now() > deadline) return reject(new Error('Candidate scan never reached its yield'));
-							if (Child.primaryStore.readCount - initialReads < 2048) return setImmediate(cancelAtYield);
+							// the candidate scan only lets this run when it pauses
+							if (Child.primaryStore.readCount === initialReads) return setImmediate(cancelAtYield);
 							Promise.resolve(abandonTransaction ? txn.closeOwnedReadIterators() : iterator.return()).then(() => {
 								readsAtReturn = Child.primaryStore.readCount;
 								resolve();
@@ -821,7 +824,11 @@ describe('nested relationship constraints', function () {
 					await cancelled;
 					await first;
 
-					assert.strictEqual(readsAtReturn - initialReads, 2048, 'must cancel at the first candidate yield');
+					const read = readsAtReturn - initialReads;
+					assert.ok(
+						read > 0 && read < CANDIDATES,
+						`cancelled at a candidate yield after ${read} of ${CANDIDATES} reads`
+					);
 					assert.strictEqual(
 						Child.primaryStore.readCount,
 						readsAtReturn,

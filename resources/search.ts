@@ -7,6 +7,7 @@ import { INVALIDATED, EVICTED, freezeRecord } from './Table.ts';
 import type { DirectCondition, Id } from './ResourceInterface.ts';
 import { RequestTarget } from './RequestTarget.ts';
 import { lastMetadata } from './RecordEncoder.ts';
+import { CHECKS_BUDGET, EventLoopBudget } from '../utility/eventLoopBudget.ts';
 import { writeKeyId, getReadTransactionGuard } from './DatabaseTransaction.ts';
 import { recordAction } from './analytics/write.ts';
 import { RocksDatabase } from '@harperfast/rocksdb-js';
@@ -927,6 +928,7 @@ function distinctRecords(entries: any, primaryKeyOf?: (entry: any) => Id): Async
 			})
 			.iterate(options);
 	};
+	if (entries[CHECKS_BUDGET]) distinct[CHECKS_BUDGET] = true;
 	return distinct as any;
 }
 
@@ -977,6 +979,7 @@ function overflowResolver(
 			record != null ? overflowedValue(record[attributeName], entry.key, attributeName, matches) : undefined;
 		return entry.recovered === undefined ? SKIP : entry;
 	};
+	let budget: EventLoopBudget;
 	return (sync: boolean, entry) => {
 		if (sync) return recover(entry, Table.primaryStore.getEntry(entry.value, { transaction })?.value);
 		const load = () => {
@@ -986,15 +989,8 @@ function overflowResolver(
 			);
 		};
 		if (!filter) return load();
-		return new Promise((resolve, reject) =>
-			setImmediate(() => {
-				try {
-					resolve(load());
-				} catch (error) {
-					reject(error);
-				}
-			})
-		);
+		const pause = (budget ??= new EventLoopBudget()).pause();
+		return pause ? pause.then(load) : load();
 	};
 }
 
@@ -1008,7 +1004,9 @@ function admitCoveredEntries(
 	sorting: boolean,
 	resolveOverflow: (sync: boolean, entry: any) => any
 ) {
-	return range.map(function (entry) {
+	let budget: EventLoopBudget;
+	const admit = (entry) => (filter({ [attributeName]: entry.key }) ? entry : SKIP);
+	const admitted = range.map(function (entry) {
 		const { key, value: primaryKey } = entry;
 		if (negativeZeroShape(key, primaryKey)) entry.uncovered = true;
 		else if (
@@ -1018,17 +1016,12 @@ function admitCoveredEntries(
 		)
 			return resolveOverflow(this?.isSync, entry);
 		if (!filter) return entry;
-		if (this?.isSync) return filter({ [attributeName]: key }) ? entry : SKIP;
-		return new Promise((resolve, reject) =>
-			setImmediate(() => {
-				try {
-					resolve(filter({ [attributeName]: key }) ? entry : SKIP);
-				} catch (error) {
-					reject(error);
-				}
-			})
-		);
+		if (this?.isSync) return admit(entry);
+		const pause = (budget ??= new EventLoopBudget()).pause();
+		return pause ? pause.then(() => admit(entry)) : admit(entry);
 	});
+	if (filter) admitted[CHECKS_BUDGET] = true;
+	return admitted;
 }
 
 function coverIndexEntries(
@@ -1057,7 +1050,7 @@ function coverIndexEntries(
 			: { [primaryKeyName]: id };
 		return entry;
 	};
-	return entries.map(function (entry) {
+	const projected = entries.map(function (entry) {
 		if (resolveOverflow) {
 			if (negativeZeroShape(entry.key, entry.value)) return entry.value;
 			if (coverAttribute && typeof entry.key === 'string' && entry.key.length > MAX_SEARCH_KEY_LENGTH) {
@@ -1067,6 +1060,8 @@ function coverIndexEntries(
 		} else if (entry.uncovered) return entry.value;
 		return project(entry);
 	});
+	if (entries[CHECKS_BUDGET]) projected[CHECKS_BUDGET] = true;
+	return projected;
 }
 
 function overflowedValue(stored: any, key: string, attributeName: string, filter?: (record: any) => boolean) {
@@ -1443,20 +1438,14 @@ export function searchByIndex(
 			recordRead(entry);
 			return entry;
 		};
+		let budget: EventLoopBudget;
 		const results = index.getRange(rangeOptions).map(function (entry) {
 			if (this?.isSync) return toEntry(entry);
-			// we intentionally yield the event turn so that scanning queries do not hog resources
-			return new Promise((resolve, reject) =>
-				setImmediate(() => {
-					try {
-						resolve(toEntry(entry));
-					} catch (error) {
-						reject(error);
-					}
-				})
-			);
+			const pause = (budget ??= new EventLoopBudget()).pause();
+			return pause ? pause.then(() => toEntry(entry)) : toEntry(entry);
 		});
 		results.hasEntries = true;
+		results[CHECKS_BUDGET] = true;
 		return results;
 	} else if (index && !skipIndex) {
 		if (index.customIndex) {
@@ -1607,6 +1596,7 @@ export function searchByIndex(
 		const dedupe = !scansOneIndexedValue && Boolean(findAttribute(Table.attributes, attribute_name)?.elements);
 		const resolveOverflow =
 			coverEntries && overflowResolver(Table, searchCondition, attribute_name, filter, filtered, transaction);
+		let budget: EventLoopBudget;
 		const admit = coverEntries && (filter !== undefined || dedupe);
 		const scanned = coverEntries
 			? admit
@@ -1628,20 +1618,13 @@ export function searchByIndex(
 									recordMatcher = Table.primaryStore.getSync(value);
 								} else recordMatcher = { [attribute_name]: key };
 								if (this.isSync) return filter(recordMatcher) ? value : SKIP;
-								// for filter operations, we intentionally yield the event turn so that scanning queries
-								// do not hog resources
-								return new Promise((resolve, reject) =>
-									setImmediate(() => {
-										try {
-											resolve(filter(recordMatcher) ? value : SKIP);
-										} catch (error) {
-											reject(error);
-										}
-									})
-								);
+								const pause = (budget ??= new EventLoopBudget()).pause();
+								if (pause) return pause.then(() => (filter(recordMatcher) ? value : SKIP));
+								return filter(recordMatcher) ? value : SKIP;
 							}
 						: ({ value }) => value
 				);
+		if (filter && !coverEntries) scanned[CHECKS_BUDGET] = true;
 		// Collapsing AFTER the map is required, not incidental: the condition's own filter tests one
 		// element at a time, so a record whose first entry fails it and whose second passes must
 		// still be reached. Collapsing first would settle that record on the failing entry and drop
@@ -1652,27 +1635,20 @@ export function searchByIndex(
 			? coverIndexEntries(distinct, Table, attribute_name, coverAttribute, covered, admit ? undefined : resolveOverflow)
 			: distinct;
 	} else {
-		return Table.primaryStore
+		let budget: EventLoopBudget;
+		const admit = (entry) => {
+			recordRead(entry);
+			return entry.value && filter(entry.value) ? entry.key : SKIP;
+		};
+		const scanned = Table.primaryStore
 			.getRange(reverse ? { end: true, transaction, reverse: true } : { start: true, transaction })
 			.map(function (entry) {
-				const { key, value } = entry;
-				if (this.isSync) {
-					recordRead(entry);
-					return value && filter(value) ? key : SKIP;
-				}
-				// for filter operations, we intentionally yield the event turn so that scanning queries
-				// do not hog resources
-				return new Promise((resolve, reject) =>
-					setImmediate(() => {
-						try {
-							recordRead(entry);
-							resolve(value && filter(value) ? key : SKIP);
-						} catch (error) {
-							reject(error);
-						}
-					})
-				);
+				if (this.isSync) return admit(entry);
+				const pause = (budget ??= new EventLoopBudget()).pause();
+				return pause ? pause.then(() => admit(entry)) : admit(entry);
 			});
+		scanned[CHECKS_BUDGET] = true;
+		return scanned;
 	}
 	function recordRead(entry) {
 		if ((Table.databaseName !== 'system' || Table.name === 'hdb_analytics') && entry?.value) {

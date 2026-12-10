@@ -21,7 +21,7 @@ Pinned refs live in [`manifest.mjs`](./manifest.mjs).
 ## Layout
 
 ```
-run-smoke.mjs           # runner: globs components/*.smoke.mjs, serial, --component=<name>
+run-smoke.mjs           # runner: components/*.smoke.mjs, serial, --component=<name>, any cwd
 manifest.mjs            # component repo + pinned ref + checkout dir
 lib/                    # cluster, deploy, http, k6, jmeter, mqtt, canary helpers
 components/*.smoke.mjs  # one node:test suite per component (deploy, seed, canary)
@@ -43,7 +43,7 @@ npm run pro:build
 SMOKE_COMPONENTS_ROOT=~/Desktop npm run pro:test:smoke -- --component=risk-query
 ```
 
-Without `SMOKE_COMPONENTS_ROOT`, checkouts are expected in `smokeTests/.components/<dir>` (where
+Without `SMOKE_COMPONENTS_ROOT`, checkouts are expected in `pro/smokeTests/.components/<dir>` (where
 the CI workflow places them). Deps are installed and early-hints is built on demand.
 
 ## How a canary works
@@ -59,7 +59,7 @@ Each `*.smoke.mjs`:
 
 ## CI
 
-[`.github/workflows/smoke-tests.yaml`](../.github/workflows/smoke-tests.yaml) runs nightly and
+[`.github/workflows/pro-smoke-tests.yaml`](../../.github/workflows/pro-smoke-tests.yaml) runs nightly and
 on `workflow_dispatch`. Matrix per component, App-token checkout of the pinned component repos,
 build dist/, install canary tooling, run `run-smoke.mjs --component=<name>`. k6/JMeter output
 appears in the job log; Harper server logs upload on failure.
@@ -75,5 +75,5 @@ The manifest is shared between both tiers, so a new component touches both `smok
 3. Stress: add `stressTests/k6/<name>.stress.js` and `stressTests/components/<name>.stress.mjs`
    following an existing one.
 4. Add a matrix row in both
-   [`smoke-tests.yaml`](../.github/workflows/smoke-tests.yaml) and
-   [`component-stress-tests.yaml`](../.github/workflows/component-stress-tests.yaml).
+   [`pro-smoke-tests.yaml`](../../.github/workflows/pro-smoke-tests.yaml) and
+   [`pro-component-stress-tests.yaml`](../../.github/workflows/pro-component-stress-tests.yaml).
