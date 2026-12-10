@@ -525,14 +525,14 @@ describe('HTTP', () => {
 		}
 	});
 
-	it('reports handler errors to process listeners, closes a rejected batch response, and keeps serving', async () => {
+	it('reports handler errors to process listeners, closes the response a handler failed, and keeps serving', async () => {
 		const fixture = fileURLToPath(new URL('fixtures/uncaught-handler.mts', import.meta.url));
 		const { stdout } = await promisify(execFile)(process.execPath, ['--conditions=uws-checkout', fixture], {
 			timeout: 30_000,
 		});
 		assert.strictEqual(
 			stdout.trim(),
-			'boom,later,getter,subscribe,inert,ended closed,closed,closed,closed,answered then ok'
+			'boom,batch,upgrade,later,getter,subscribe,inert,ended closed,closed,closed,closed,closed,closed,closed,answered then ok'
 		);
 	});
 
