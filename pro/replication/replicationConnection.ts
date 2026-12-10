@@ -251,6 +251,7 @@ const { forComponent, errorToString } = harperLogger;
 import { disconnectedFromNode, connectedToNode, ensureNode } from './subscriptionManager.ts';
 import { materializeOperationResponse, withRequestId } from './materializeOperationResponse.ts';
 import { deferSubscribeUntilSessionForTest, subscribeDeferralAllowedForTest } from './subscribeDeferralForTest.ts';
+import { createSkippedBlobReclaimer } from './skippedBlobReclaimer.ts';
 import {
 	copyStartHoldDatabaseForTest,
 	holdCopyStartForTest,
@@ -7769,6 +7770,9 @@ export function replicateOverWS(
 	// Only files a repair_blob_data answer minted may go in its not-kept cleanup.
 	let sweepMintedBlobs: WeakSet<object> | undefined;
 	let sweepSaves: WeakMap<object, Promise<unknown>> | undefined;
+	const skippedBlobReclaimer = createSkippedBlobReclaimer<Blob>(deleteBlob, (blob, error) =>
+		logger.debug?.(connectionId, 'could not reclaim the blob of a fast-skipped record', getFileId(blob), error)
+	);
 	// Latch a resume's leading-duplicate repair window OFF once the resumed stream has passed the
 	// re-delivered span: a run of stored-entry misses means later records are new and the per-record
 	// getEntry would be a pure miss tax.
@@ -14069,10 +14073,10 @@ export function replicateOverWS(
 							'table',
 							event.table
 						);
-						// A skipped record still carries any blob chunks (delivered as their own BLOB_CHUNK
-						// messages and written independently) and does not affect txn framing: we simply do not
-						// enqueue it for the apply loop. Leave `beginTxn` as-is so the first record we *do*
-						// dispatch still correctly opens the transaction. Advance the decoder past this record.
+						// Decode already started saving this record's blobs to fresh files nothing will reference.
+						if (receivedBlobs) for (const blob of receivedBlobs) skippedBlobReclaimer.release(blob);
+						// A skipped record does not affect txn framing: leave `beginTxn` as-is so the first record
+						// we *do* dispatch still correctly opens the transaction.
 						decoder.position = start + eventLength;
 						continue;
 					}
@@ -15149,16 +15153,22 @@ export function replicateOverWS(
 			if (!localBlob) {
 				if (sweepDelivery && !stream.blob) sweepMinted = true;
 				else if (!sweepDelivery && stream.blob) sweepMintedBlobs?.delete(stream.blob);
-				// the receiver's own compression config does not apply to a stored-codec transfer (no recompress)
-				localBlob =
-					stream.blob ??
-					(stream.codec
+				if (stream.blob) {
+					localBlob = stream.blob;
+					skippedBlobReclaimer.claim(localBlob);
+				} else {
+					// the receiver's own compression config does not apply to a stored-codec transfer (no recompress)
+					localBlob = stream.codec
 						? createBlobFromStoredBody(stream, {
 								type: (remoteBlob as { type?: string }).type,
 								size: (remoteBlob as { size?: number }).size,
 								codec: stream.codec,
 							})
-						: createBlob(stream, remoteBlob));
+						: createBlob(stream, remoteBlob);
+					// only a record inside its origin's resume window can be fast-skipped
+					if (LEADING_DUP_SKIP_ENABLED && originId !== undefined && leadingDupCursorByNode.has(originId))
+						skippedBlobReclaimer.track(localBlob, stream);
+				}
 				// start the save immediately. TODO: If we could add support for blobs to directly pass on a stream to the consumer
 				// we would skip this
 				finished = decodeFromDatabase(
@@ -15364,6 +15374,7 @@ export function replicateOverWS(
 					}
 					logger.debug?.(`Finished receiving blob stream ${blobId}`);
 					unregisterBlobReceiveInFlight(blobId, auditStore?.rootStore);
+					skippedBlobReclaimer.settled(localBlob);
 					if (!saveFailed) {
 						try {
 							settleBlobGapBudget(blobId, id, tableName);
