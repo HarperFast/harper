@@ -2022,7 +2022,6 @@ function catalogPrimary({ primary, attributes }: CatalogTable): any {
 	return primary ?? attributes.find((attribute) => attribute.isPrimaryKey);
 }
 
-/** The tables in this catalogue declared `replicate: false`: rows a copy of the database carries and replication never would. */
 export function nonReplicatingCatalogTables(attributesDbi: any): string[] {
 	const names: string[] = [];
 	for (const [tableName, tableDef] of collectCatalogTables(attributesDbi)) {

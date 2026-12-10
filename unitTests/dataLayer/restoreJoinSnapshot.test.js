@@ -69,7 +69,6 @@ describeUnlessLmdb('Restoring another node’s archive as a joining node’s dat
 		...extra,
 	});
 
-	/** The archive of a database the source node wrote, with the source's database closed again. */
 	async function sourceArchive({ floor = true, replicate } = {}) {
 		useNodeName(SOURCE);
 		const name = `join_source_${process.pid}_${++sequence}`;

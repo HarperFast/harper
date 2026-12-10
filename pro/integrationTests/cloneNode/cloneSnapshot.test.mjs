@@ -1,7 +1,3 @@
-/**
- * harper#5119: a clone restores a `get_backup` snapshot of each eligible database from the leader and joins by
- * resuming from it, instead of copying every row. Runs under writes on the leader and an existing member.
- */
 import { suite, test, before, after } from 'node:test';
 import { deepEqual, equal, ok } from 'node:assert';
 import { createHash } from 'node:crypto';

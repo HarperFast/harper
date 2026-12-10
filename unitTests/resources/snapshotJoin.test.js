@@ -81,7 +81,6 @@ describe('Joining a cluster from a copy of another node’s database', function 
 			.sort();
 	const logNames = (name) => logsAt(resolveDatabasePath(name));
 
-	/** A database the source wrote and received into, with a certified floor, closed as a copy would arrive. */
 	async function sourceCopy({ floor = true, prepare } = {}) {
 		useNodeName(SOURCE);
 		const name = `snapjoin${++sequence}`;
