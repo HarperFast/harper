@@ -286,6 +286,19 @@ describe('Resource-API delete caller shapes', function () {
 				assert.strictEqual(live[0], 1);
 			});
 
+			it('a delete by a Set of conditions keeps its limit through a search override that spreads its target', async () => {
+				class Spreading extends Shapes {
+					search(target) {
+						return super.search({ ...target });
+					}
+				}
+				const conditions = new Set([{ attribute: 'id', comparator: 'greater_than', value: 1 }]);
+				assert.strictEqual(await Spreading.delete({ conditions, limit: 1 }), true);
+				const live = await liveIds();
+				assert.strictEqual(live.length, 2);
+				assert.strictEqual(live[0], 1);
+			});
+
 			it('Table.delete(a Set target of conditions) deletes only the matching records', async () => {
 				assert.strictEqual(await Shapes.delete(collection([{ attribute: 'name', value: 'c' }])), true);
 				assert.deepStrictEqual(await liveIds(), [1, 2]);

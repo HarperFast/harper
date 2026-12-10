@@ -8942,13 +8942,18 @@ export function makeTable(options): TableResourceClass {
 					conditions = Array.from(conditions);
 					if (conditions.length === 0)
 						throw new ClientError('A delete by an iterator of conditions needs at least one condition');
-					if (scanTarget === target)
-						scanTarget =
-							target instanceof URLSearchParams
-								? Object.assign(new RequestTarget(target.toString()), target)
-								: Object.create(target);
+					if (scanTarget === target) {
+						// own options stay own, for a search override that spreads its target; inherited ones stay inherited
+						const prototype = Object.getPrototypeOf(target);
+						scanTarget = Object.assign(
+							target instanceof URLSearchParams ? new RequestTarget(target.toString()) : Object.create(prototype),
+							target
+						);
+						if (Object.getPrototypeOf(scanTarget) !== prototype) Object.setPrototypeOf(scanTarget, prototype);
+					}
 				}
-				// the false-mode copy has neither the target's entries nor inherited conditions
+				// the false-mode copy has neither the target's entries nor inherited conditions; defined, since an
+				// inherited read-only conditions refuses assignment
 				if (scanTarget !== target && conditions)
 					Object.defineProperty(scanTarget, 'conditions', {
 						value: conditions,
