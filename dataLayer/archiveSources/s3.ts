@@ -1,6 +1,6 @@
 import type { Readable } from 'node:stream';
 import { ClientError } from '../../utility/errors/hdbError.ts';
-import { requireAwsSdk } from '../../utility/AWS/awsSdkLoader.ts';
+import { assertAwsSdkInstalled, requireAwsSdk } from '../../utility/AWS/awsSdkLoader.ts';
 import { httpsGet, HttpsGetError } from '../../utility/httpsGet.ts';
 import { pullPolicy, refuseStatus } from './feed.ts';
 import type { AcquisitionScope } from './scope.ts';
@@ -100,8 +100,8 @@ export const s3Source: ArchiveSourceAdapter<S3Spec> = {
 			credentials.session_token === undefined
 				? undefined
 				: requireString(credentials.session_token, 'source.credentials.session_token');
-		// a missing SDK is the request's 501, not a job that fails later
-		requireAwsSdk('@aws-sdk/client-s3');
+		// a missing SDK is the request's 501, not a job that fails later; only the job loads it
+		assertAwsSdkInstalled('@aws-sdk/client-s3');
 		const source: Record<string, unknown> = { type: 's3', bucket, key, region, credentials: { ...credentials } };
 		if (endpoint) source.endpoint = endpoint;
 		return {
@@ -119,8 +119,12 @@ export const s3Source: ArchiveSourceAdapter<S3Spec> = {
 		const { S3Client, GetObjectCommand } = requireAwsSdk('@aws-sdk/client-s3');
 		const client = new S3Client({
 			region: spec.region,
-			// explicit, so AWS_ENDPOINT_URL_S3 and profile endpoints never apply
-			endpoint: spec.endpoint ?? `https://s3.${spec.region}.amazonaws.com`,
+			// the default comes from the SDK's partition rules (amazonaws.com.cn for cn-*); every endpoint
+			// setting is explicit, so AWS_ENDPOINT_URL_S3, AWS_USE_DUALSTACK_ENDPOINT and profiles never apply
+			endpoint: spec.endpoint,
+			ignoreConfiguredEndpointUrls: true,
+			useFipsEndpoint: false,
+			useDualstackEndpoint: false,
 			forcePathStyle: spec.endpoint !== undefined,
 			credentials: spec.credentials,
 			maxAttempts: 1,

@@ -13,6 +13,8 @@ const HOST_NAMES = [
 	'other.test.invalid',
 	's3.test.invalid',
 	'*.s3.test.invalid',
+	// trusted only through the test transport's CA: an S3 source with no endpoint, in the aws-cn partition
+	'*.s3.cn-north-1.amazonaws.com.cn',
 	'acct.blob.test.invalid',
 	'*.blob.test.invalid',
 ];

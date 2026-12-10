@@ -4,7 +4,7 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { requireAwsSdk, MissingAwsSdkError } = require('#src/utility/AWS/awsSdkLoader');
+const { assertAwsSdkInstalled, requireAwsSdk, MissingAwsSdkError } = require('#src/utility/AWS/awsSdkLoader');
 
 const missingSdkMessage = (missing) =>
 	`S3 access requires the optional AWS SDK, and ${missing} is not installed — npm install @aws-sdk/client-s3 @aws-sdk/lib-storage in the Harper instance root, or alongside Harper globally`;
@@ -162,5 +162,34 @@ describe('Test awsSdkLoader module', () => {
 		} finally {
 			fs.rmSync(rootPath, { recursive: true, force: true });
 		}
+	});
+
+	describe('assertAwsSdkInstalled', () => {
+		const missing = () => {
+			throw moduleNotFoundError('@aws-sdk/client-s3', ['/app/dataLayer/archiveSources/s3.js']);
+		};
+
+		it('throws the same 501 as requireAwsSdk when the package resolves nowhere', () => {
+			assert.throws(
+				() => assertAwsSdkInstalled('@aws-sdk/client-s3', missing, null),
+				(err) => err instanceof MissingAwsSdkError && err.message === missingSdkMessage('@aws-sdk/client-s3')
+			);
+		});
+
+		it('accepts a package installed only at the Harper rootPath, resolving it without loading it', () => {
+			const rootPath = fs.mkdtempSync(path.join(os.tmpdir(), 'harper-root-'));
+			try {
+				const pkgDir = path.join(rootPath, 'node_modules', '@aws-sdk', 'client-s3');
+				fs.mkdirSync(pkgDir, { recursive: true });
+				fs.writeFileSync(
+					path.join(pkgDir, 'package.json'),
+					JSON.stringify({ name: '@aws-sdk/client-s3', version: '0.0.0-fixture', main: 'index.js' })
+				);
+				fs.writeFileSync(path.join(pkgDir, 'index.js'), "throw new Error('loaded');");
+				assertAwsSdkInstalled('@aws-sdk/client-s3', missing, rootPath);
+			} finally {
+				fs.rmSync(rootPath, { recursive: true, force: true });
+			}
+		});
 	});
 });

@@ -350,6 +350,39 @@ describeUnlessLmdb('restore_backup_archive pulling from a source', function () {
 			assert.strictEqual(elsewhere.state.tcpConnections ?? 0, 0);
 		});
 
+		it("defaults to the region's partition endpoint, whatever the environment sets", async function () {
+			const fixture = await seededDatabase();
+			const host = 'backups.s3.cn-north-1.amazonaws.com.cn';
+			restoreTransport();
+			restoreTransport = installTestTransport({
+				ports: [double.port, elsewhere.port],
+				extraHosts: { [host]: `127.0.0.1:${double.port}` },
+			});
+			const ambient = {
+				AWS_ENDPOINT_URL_S3: `https://other.test.invalid:${elsewhere.port}`,
+				AWS_ENDPOINT_URL: `https://other.test.invalid:${elsewhere.port}`,
+				AWS_USE_DUALSTACK_ENDPOINT: 'true',
+				AWS_USE_FIPS_ENDPOINT: 'true',
+			};
+			const saved = Object.fromEntries(Object.keys(ambient).map((name) => [name, process.env[name]]));
+			Object.assign(process.env, ambient);
+			const source = { ...sources.s3(), region: 'cn-north-1' };
+			delete source.endpoint;
+			try {
+				serveArchive(fixture.archive, {
+					verify: (req) => verifySigV4(req, { secretAccessKey: S3_SECRET, region: 'cn-north-1' }),
+				});
+				await pullAndRun(fixture.name, source);
+			} finally {
+				for (const [name, value] of Object.entries(saved)) {
+					if (value === undefined) delete process.env[name];
+					else process.env[name] = value;
+				}
+			}
+			assert.strictEqual(double.state.requests.at(-1).headers.host, host);
+			assert.strictEqual(elsewhere.state.tcpConnections ?? 0, 0);
+		});
+
 		it('refuses an endpoint that is not a bare https: origin, without echoing it', async function () {
 			for (const endpoint of [
 				'http://s3.test.invalid',

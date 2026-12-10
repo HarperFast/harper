@@ -2,11 +2,11 @@
 
 import { createRequire } from 'node:module';
 import * as path from 'node:path';
-import { loadNativePackage } from '../packageUtils.js';
+import { loadNativePackage, resolveNativePackage } from '../packageUtils.js';
 import { ServerError } from '../errors/hdbError.ts';
 import { getHdbBasePath } from '../environment/environmentManager.ts';
 
-type RequireLike = (id: string) => any;
+type RequireLike = ((id: string) => any) & { resolve?: (id: string) => string };
 
 const OPTIONAL_S3_PACKAGES = new Set(['@aws-sdk/client-s3', '@aws-sdk/lib-storage']);
 
@@ -32,20 +32,22 @@ function defaultResolveRootRequire(rootPath: string): RequireLike {
 	return createRequire(path.join(rootPath, 'package.json'));
 }
 
-export function requireAwsSdk(
+/** Tries Harper's own resolution, then the instance root's; anything but the SDK itself missing propagates. */
+function fromSdkRoots<T>(
 	packageName: string,
-	requireFn: RequireLike = loadNativePackage,
-	rootPath: string | null | undefined = getHdbBasePath(),
-	resolveRootRequire: (rootPath: string) => RequireLike = defaultResolveRootRequire
-): any {
+	fromHarper: () => T,
+	fromRoot: (rootRequire: RequireLike) => T,
+	rootPath: string | null | undefined,
+	resolveRootRequire: (rootPath: string) => RequireLike
+): T {
 	try {
-		return requireFn(packageName);
+		return fromHarper();
 	} catch (err: any) {
 		const missing = missingModuleName(err);
 		if (!missing || !OPTIONAL_S3_PACKAGES.has(missing)) throw err;
 		if (rootPath) {
 			try {
-				return resolveRootRequire(rootPath)(packageName);
+				return fromRoot(resolveRootRequire(rootPath));
 			} catch (rootErr: any) {
 				const rootMissing = missingModuleName(rootErr);
 				if (!rootMissing || !OPTIONAL_S3_PACKAGES.has(rootMissing)) throw rootErr;
@@ -53,4 +55,35 @@ export function requireAwsSdk(
 		}
 		throw new MissingAwsSdkError(missingSdkMessage(missing, rootPath));
 	}
+}
+
+export function requireAwsSdk(
+	packageName: string,
+	requireFn: RequireLike = loadNativePackage,
+	rootPath: string | null | undefined = getHdbBasePath(),
+	resolveRootRequire: (rootPath: string) => RequireLike = defaultResolveRootRequire
+): any {
+	return fromSdkRoots(
+		packageName,
+		() => requireFn(packageName),
+		(rootRequire) => rootRequire(packageName),
+		rootPath,
+		resolveRootRequire
+	);
+}
+
+/** Throws what `requireAwsSdk` would for a missing SDK, without loading it on a thread that never uses it. */
+export function assertAwsSdkInstalled(
+	packageName: string,
+	resolveFn: (id: string) => string = resolveNativePackage,
+	rootPath: string | null | undefined = getHdbBasePath(),
+	resolveRootRequire: (rootPath: string) => RequireLike = defaultResolveRootRequire
+): void {
+	fromSdkRoots(
+		packageName,
+		() => resolveFn(packageName),
+		(rootRequire) => rootRequire.resolve!(packageName),
+		rootPath,
+		resolveRootRequire
+	);
 }
