@@ -16,6 +16,7 @@ interface AzureSpec {
 
 const AZURE_STORAGE_VERSION = '2023-11-03';
 const DEFAULT_ENDPOINT_SUFFIX = 'core.windows.net';
+const AZURE_CLOUD_SUFFIXES = new Set([DEFAULT_ENDPOINT_SUFFIX, 'core.chinacloudapi.cn', 'core.usgovcloudapi.net']);
 const ACCOUNT = /^[a-z0-9]{3,24}$/;
 const CONTAINER = /^(?:\$root|[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){2,62})$/;
 const ENDPOINT_SUFFIX = /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i;
@@ -140,8 +141,10 @@ export const azureSource: ArchiveSourceAdapter<AzureSpec> = {
 	fromCli(uri, args, env) {
 		const custom = /^azure:\/\/([^/]+)\/([^/]+)\/(.+)$/.exec(uri);
 		const https = /^https:\/\/([a-z0-9]+)\.blob\.([^/?#]+)\/([^/?#]+)\/([^?#]+)$/i.exec(uri);
-		// a blob URL with a SAS in its query is a url source; with the credential in the environment, an azure one
-		if (!custom && !(https && (env.HARPER_SOURCE_ACCOUNT_KEY || env.HARPER_SOURCE_SAS))) return undefined;
+		// a blob URL with a SAS in its query is a url source; with the credential in the environment, an azure
+		// one, but only on an Azure cloud's own suffix, so a stray environment credential never goes elsewhere
+		const azureCloudUrl = https !== null && AZURE_CLOUD_SUFFIXES.has(https[2].toLowerCase());
+		if (!custom && !(azureCloudUrl && (env.HARPER_SOURCE_ACCOUNT_KEY || env.HARPER_SOURCE_SAS))) return undefined;
 		let account: string, container: string, blob: string;
 		try {
 			const [accountName, containerName, blobName] = custom ? custom.slice(1) : [https![1], https![3], https![4]];

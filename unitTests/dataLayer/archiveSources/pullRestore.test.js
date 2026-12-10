@@ -593,6 +593,16 @@ describeUnlessLmdb('restore_backup_archive pulling from a source', function () {
 				...azure,
 				credentials: { account_key: 'a2V5' },
 			});
+			assert.strictEqual(
+				sourceFromCli('https://acct.blob.core.chinacloudapi.cn/backups/x.tar', {}, { HARPER_SOURCE_SAS: 'sv=1&sig=2' })
+					.endpoint_suffix,
+				'core.chinacloudapi.cn'
+			);
+			// a stray environment credential never reaches a host outside an Azure cloud
+			const elsewhere = 'https://acct.blob.example.com/backups/x.tar';
+			for (const env of [{ HARPER_SOURCE_SAS: 'sv=1&sig=2' }, { HARPER_SOURCE_ACCOUNT_KEY: 'a2V5' }]) {
+				assert.deepStrictEqual(sourceFromCli(elsewhere, {}, env), { type: 'url', url: elsewhere });
+			}
 			// both reach the server, which refuses the pair rather than picking one
 			const both = sourceFromCli(blobUrl, {}, { HARPER_SOURCE_SAS: 'sv=1&sig=2', HARPER_SOURCE_ACCOUNT_KEY: 'a2V5' });
 			assert.ok(both.sas && both.credentials);

@@ -283,8 +283,9 @@ that echoes its bearer into the archive it serves gets it recorded (docs: backup
 - **The credential reaches one worker's spawn data, on main.** `executeJob` passes it to
   `startJobWorker`, which registers a workerData provider for that one options object and marks the
   worker `replaceable: false`; `startCopy` reuses options and gets none. So a pull asked of a worker
-  thread is forwarded to main (`chooseOperation`), and a job that loses its worker fails closed in
-  `stagePulledArchive` rather than restoring the latest managed backup or re-fetching.
+  thread is forwarded to main (`chooseOperation`). Job workers run with `autoRestart: false`, so a job
+  that loses its worker is never re-run: `settleAbandonedJob` ends it as an `ERROR`. A copy that did run
+  would fail closed in `stagePulledArchive`, never restoring the latest managed backup or re-fetching.
 - **Every adapter fetches through `httpsGet`,** the S3 SDK included (a structural `requestHandler`), so
   the address policy, deadline and `AcquisitionScope` teardown have one owner. A failure is rebuilt by
   `sourceFailure` from the description and a status or fixed code: a store's or SDK's message can echo

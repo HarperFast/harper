@@ -19,7 +19,7 @@ const MAX_ERROR_BODY_BYTES = 64 * 1024;
 /**
  * Test-only: `{ ca, hosts: { name: 'address' | 'address:port' }, allow: ['address:port'] }`, installed by a
  * test preload so a double on loopback is reachable under a fixed test host name (and, for a source with
- * no port of its own, on the double's port). It only adds trust; it never lifts the policy.
+ * no port of its own, on the double's port). `ca` replaces the trusted roots, and `allow` admits listed address:ports the policy denies.
  */
 const TEST_TRANSPORT = Symbol.for('harper.httpsGet.testTransport');
 interface TestTransport {
