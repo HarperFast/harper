@@ -1,4 +1,4 @@
-// No column is indexed, so `auto` falls back to the legacy engine for every statement here.
+// No filter or sort column is indexed and `sql.allowFullScan` is off, so `auto` falls back to the legacy engine for every statement here.
 
 import { suite, test, before, after } from 'node:test';
 import { strictEqual, deepStrictEqual } from 'node:assert';

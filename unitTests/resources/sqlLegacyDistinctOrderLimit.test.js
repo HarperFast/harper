@@ -234,6 +234,36 @@ describe('legacy SQL: DISTINCT and computed ORDER BY with LIMIT', function () {
 		}
 	});
 
+	it('drops a row that is gone when the final pass reads it, instead of failing the query', async () => {
+		const Expiring = table({
+			table: 'SqlLegacyDistinctOrderLimitExpiring',
+			database: 'test',
+			attributes: [
+				{ name: 'id', isPrimaryKey: true },
+				{ name: 'tag' },
+				{ name: 'secret' },
+				{ name: 'expiresAt', expiresAt: true, indexed: true },
+			],
+		});
+		const future = Date.now() + 600_000;
+		await Expiring.put('live1', { id: 'live1', tag: 'a', secret: 's1', expiresAt: future });
+		await Expiring.put('live2', { id: 'live2', tag: 'b', secret: 's2', expiresAt: future });
+		await Expiring.put('gone', { id: 'gone', tag: 'c', secret: 's3', expiresAt: Date.now() - 10_000 });
+		const scanned = [];
+		for await (const row of Expiring.search({ select: ['id'] })) scanned.push(row.id);
+		assert.ok(scanned.includes('gone'), 'the expired row is still visible to a scan');
+		assert.deepStrictEqual(
+			await sql(
+				'legacy',
+				'SELECT DISTINCT tag, secret FROM test.SqlLegacyDistinctOrderLimitExpiring ORDER BY tag LIMIT 2'
+			),
+			[
+				{ tag: 'a', secret: 's1' },
+				{ tag: 'b', secret: 's2' },
+			]
+		);
+	});
+
 	describe('rows the final pass receives', () => {
 		async function search(text) {
 			const validated = generateMockAST(text);

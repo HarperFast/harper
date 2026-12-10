@@ -421,8 +421,13 @@ class SQLSearch {
 			}
 
 			// An aggregate nested in an expression combines rows as much as a top-level one
-			for (const node of astNodes(col)) {
-				if (node instanceof sqlAst.AggrValue) this.has_aggregator = true;
+			if (!this.has_aggregator && !(col instanceof sqlAst.Column)) {
+				for (const node of astNodes(col)) {
+					if (node instanceof sqlAst.AggrValue) {
+						this.has_aggregator = true;
+						break;
+					}
+				}
 			}
 
 			if (!col.aggregatorid && !col.funcid) {
@@ -1009,7 +1014,7 @@ class SQLSearch {
 	}
 
 	/**
-	 * The first pass may cut rows with LIMIT and OFFSET only when the final pass turns each row it receives into at most
+	 * The first pass may cut rows with LIMIT and OFFSET only when the final pass turns each row it receives into exactly
 	 * one output row and sorts by the table columns the first pass sorts by; otherwise a row the final result needs is
 	 * gone before the final pass runs.
 	 * @private
@@ -1260,6 +1265,11 @@ class SQLSearch {
 					if (pause) await pause;
 					const theId = mergedHashKeys[i];
 					const theRow = searchResult.get(theId);
+					// get() hides a row that expired after the first pass's scan read it, and a row can be deleted between passes
+					if (theRow == null) {
+						delete this.data[schemaTable].__mergedData[theId];
+						continue;
+					}
 					for (let j = 0; j < tableColsLength; j++) {
 						const val = table.columns[j];
 						let attrVal = theRow[val] === undefined ? null : theRow[val];
