@@ -324,17 +324,18 @@ describe('application status across directory scans', function () {
 	it("keeps an application's failure that another application's skipped nested package shares a key with", async () => {
 		const devMode = process.env.DEV_MODE;
 		delete process.env.DEV_MODE;
-		after(() => {
+		try {
+			await application('status-dot.eu', 'branchedDatabases: [data]\n');
+			await scan();
+			assert.equal(statusOf('status-dot.eu'), STATUS.ERROR, 'precondition');
+
+			await application('status-dot', 'eu:\n  package: eu\n  loadComponent: dev-only\n');
+			await scan();
+
+			assert.equal(statusOf('status-dot.eu'), STATUS.ERROR);
+		} finally {
 			if (devMode !== undefined) process.env.DEV_MODE = devMode;
-		});
-		await application('status-dot.eu', 'branchedDatabases: [data]\n');
-		await scan();
-		assert.equal(statusOf('status-dot.eu'), STATUS.ERROR, 'precondition');
-
-		await application('status-dot', 'eu:\n  package: eu\n  loadComponent: dev-only\n');
-		await scan();
-
-		assert.equal(statusOf('status-dot.eu'), STATUS.ERROR);
+		}
 	});
 
 	it("keeps the status of an application that a removed one's nested package shared a key with", async () => {

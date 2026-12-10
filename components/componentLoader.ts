@@ -142,7 +142,7 @@ function recordLoaderReport(application: string | undefined, componentStatusName
 // A load writes where nothing has reported, over its own application's reports, and over load outcomes no other
 // application's load owns; never over what a component reported (`statusForComponent`, logs, health checks), nor over
 // another application's report under a key both can name (`shop.eu` is also `shop`'s nested package `eu`). A root
-// plugin's load has no application to own anything.
+// plugin's load (no application) is exempt from all of this and writes unconditionally.
 function loaderMayWrite(application: string | undefined, componentStatusName: string): boolean {
 	const current = statusForComponent(componentStatusName).get();
 	if (!current || application === undefined) return true;
@@ -565,16 +565,10 @@ export async function loadComponentDirectories(
 	const loadInFlight = (appName: string) =>
 		componentLoadTails.has(appName) ||
 		(hdbAppFolder !== undefined && basename(hdbAppFolder) === appName && componentLoadTails.has(hdbAppFolder));
-	// Before any load, and until none is left: retiring an application can queue another whose status it cleared, which
-	// must load in this same scan wherever the directory lists it.
-	const retried = new Set<string>();
-	for (let queued = [...applicationsToReload]; queued.length > 0;) {
-		for (const appName of queued) {
-			retried.add(appName);
-			// one with a load still in flight retries in its own turn, once that load is done with what it would clear
-			if (applicationsInLastScan.has(appName) && !loadInFlight(appName)) retryIfFailed(appName);
-		}
-		queued = [...applicationsToReload].filter((appName) => !retried.has(appName));
+	// Before any load, so an application a retirement above queued loads in this same scan wherever the directory lists
+	// it; one with a load still in flight retries in its own turn, once that load is done with what it would clear.
+	for (const appName of [...applicationsToReload]) {
+		if (applicationsInLastScan.has(appName) && !loadInFlight(appName)) retryIfFailed(appName);
 	}
 	const loadApplication = (appName: string): Promise<void> | undefined => {
 		if (!placedOnThisThread(appName)) return;
@@ -582,15 +576,18 @@ export async function loadComponentDirectories(
 		const mountResult = tryRootConfigMount(appName);
 		if (!mountResult.ok) return;
 		return serializeComponentLoad(appName, async () => {
-			retryIfFailed(appName);
-			await loadComponent(appFolder, cycleResources, HDB_ROOT_DIR_NAME, {
-				isRoot: false,
-				autoReload: false,
-				appName,
-				mount: mountResult.mount,
-				branchedDatabases: rootConfigBranchedDatabases(appName),
-			});
-			settleCovered(appName);
+			try {
+				retryIfFailed(appName);
+				await loadComponent(appFolder, cycleResources, HDB_ROOT_DIR_NAME, {
+					isRoot: false,
+					autoReload: false,
+					appName,
+					mount: mountResult.mount,
+					branchedDatabases: rootConfigBranchedDatabases(appName),
+				});
+			} finally {
+				settleCovered(appName);
+			}
 		}).catch((error) => {
 			const loadError = error instanceof Error ? error : new Error(String(error));
 			noteBootFailure(appName, appName, loadError);
@@ -632,7 +629,6 @@ export async function loadComponentDirectories(
 						branchedDatabases: rootConfigBranchedDatabases(appName),
 						collectLoadedModules: loadedModules,
 					});
-					settleCovered(appName);
 					if (stillWaiting()) loaderLoaded(appName, appName, `Application '${appName}' loaded`);
 					await readyComponentModules(loadedModules, readyComponentPromises);
 				})
@@ -648,6 +644,7 @@ export async function loadComponentDirectories(
 						);
 					}
 				})
+				.finally(() => settleCovered(appName))
 		);
 		trackDeferredBootLoad(appName, deferredLoad);
 	};
@@ -695,18 +692,21 @@ export async function loadComponentDirectories(
 		if (mountResult.ok && placedOnThisThread(basename(hdbAppFolder))) {
 			cfsLoaded.push(
 				serializeComponentLoad(hdbAppFolder, async () => {
-					retryIfFailed(basename(hdbAppFolder));
-					await loadComponent(hdbAppFolder, cycleResources, hdbAppFolder, {
-						isRoot: false,
-						autoReload: Boolean(process.env.DEV_MODE),
-						// The directory arg above stays the absolute path -- that's a real filesystem
-						// location -- but `appName` here is the branch identity, and a branch path segment
-						// cannot contain `/`; use the same basename the config lookup on the next line uses.
-						appName: basename(hdbAppFolder),
-						mount: mountResult.mount,
-						branchedDatabases: rootConfigBranchedDatabases(basename(hdbAppFolder)),
-					});
-					settleCovered(basename(hdbAppFolder));
+					try {
+						retryIfFailed(basename(hdbAppFolder));
+						await loadComponent(hdbAppFolder, cycleResources, hdbAppFolder, {
+							isRoot: false,
+							autoReload: Boolean(process.env.DEV_MODE),
+							// The directory arg above stays the absolute path -- that's a real filesystem
+							// location -- but `appName` here is the branch identity, and a branch path segment
+							// cannot contain `/`; use the same basename the config lookup on the next line uses.
+							appName: basename(hdbAppFolder),
+							mount: mountResult.mount,
+							branchedDatabases: rootConfigBranchedDatabases(basename(hdbAppFolder)),
+						});
+					} finally {
+						settleCovered(basename(hdbAppFolder));
+					}
 				})
 			);
 		}
