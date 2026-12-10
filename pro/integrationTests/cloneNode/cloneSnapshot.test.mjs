@@ -4,10 +4,18 @@
  */
 import { suite, test, before, after } from 'node:test';
 import { deepEqual, equal, ok } from 'node:assert';
-import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { startHarper, getNextAvailableLoopbackAddress } from '@harperfast/integration-testing';
-import { readLog, sendOperation, stopAndTeardownNodes, waitForCondition } from '../cluster/clusterShared.mjs';
+import {
+	readLog,
+	restartNode,
+	sendOperation,
+	stopAndTeardownNodes,
+	waitForCondition,
+} from '../cluster/clusterShared.mjs';
 
 process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
 	import.meta.dirname,
@@ -23,6 +31,9 @@ process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(
 const DATABASE = 'snap';
 const TABLE = 'Item';
 const SEEDED = 2_000;
+// above the 8 KiB file-storage threshold, so each is a blob file
+const BLOB_PAYLOAD = 'snapshot blob '.repeat(2048);
+const BLOB_IDS = ['blob-0', 'blob-1', 'blob-2'];
 
 const nodeConfig = (hostname) => ({
 	analytics: { aggregatePeriod: -1 },
@@ -83,6 +94,26 @@ async function rows(node) {
 	return new Map(found.map((row) => [row.id, row.value]));
 }
 
+function blobFiles(node) {
+	const root = join(node.dataRootDir, 'blobs', DATABASE);
+	const files = [];
+	const walk = (dir) => {
+		for (const entry of readdirSync(dir, { withFileTypes: true })) {
+			const path = join(dir, entry.name);
+			if (entry.isDirectory()) walk(path);
+			else files.push([relative(root, path), createHash('sha256').update(readFileSync(path)).digest('hex')]);
+		}
+	};
+	if (existsSync(root)) walk(root);
+	return files.sort();
+}
+
+function assertBlobs(node, leader) {
+	const held = blobFiles(leader);
+	equal(held.length, BLOB_IDS.length, 'premise: each payload is a blob file on the leader');
+	deepEqual(blobFiles(node), held);
+}
+
 function waitForSameRows(nodes, expected, description) {
 	return waitForCondition(
 		async () => {
@@ -120,8 +151,13 @@ suite('Clone Node - restores the leader’s snapshot (harper#5119)', { timeout: 
 			attributes: [
 				{ name: 'id', type: 'String' },
 				{ name: 'value', type: 'String', indexed: true },
+				{ name: 'payload', type: 'Blob' },
 			],
 		});
+		await put(
+			ctx.leader,
+			BLOB_IDS.map((id) => ({ ...record(id, 'blob'), payload: BLOB_PAYLOAD + id }))
+		);
 		for (let start = 0; start < SEEDED; start += 500) {
 			await put(
 				ctx.leader,
@@ -174,11 +210,26 @@ suite('Clone Node - restores the leader’s snapshot (harper#5119)', { timeout: 
 		await remove(ctx.clone, ['seed-5']);
 		expected.delete('seed-5');
 		await waitForSameRows([ctx.leader, ctx.member, ctx.clone], expected, 'all three nodes to agree');
+		assertBlobs(ctx.clone, ctx.leader);
 		const status = await sendOperation(ctx.clone, { operation: 'cluster_status' });
 		equal(status.connections.length, 2);
 		deepEqual(
 			(await sendOperation(ctx.clone, { operation: 'describe_table', database: DATABASE, table: TABLE })).record_count,
 			expected.size
 		);
+	});
+
+	test('the clone keeps its identity and its place in every log across a restart', async () => {
+		await restartNode(ctx.clone);
+		await waitForAvailable(ctx.clone);
+		await put(ctx.leader, [record('leader-after-restart', 'leader')]);
+		await put(ctx.member, [record('member-after-restart', 'member')]);
+		await put(ctx.clone, [record('clone-after-restart', 'clone'), record('seed-6', 'clone-overwrote-again')]);
+		await remove(ctx.clone, ['from-member']);
+		expected.delete('from-member');
+		await waitForSameRows([ctx.leader, ctx.member, ctx.clone], expected, 'all three nodes to agree after the restart');
+		const log = await readLog(ctx.clone);
+		equal(log.split(`Requesting full copy of database ${DATABASE} `).length - 1, 0, 'the clone never copied');
+		assertBlobs(ctx.clone, ctx.leader);
 	});
 });
