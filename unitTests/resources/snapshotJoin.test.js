@@ -184,7 +184,10 @@ describe('Joining a cluster from a copy of another node’s database', function 
 				joinerId = getIdOfRemoteNode(JOINER, Node.auditStore);
 				await dbis.put([SEQ, joinerId], { seqId: 1, nodes: [] });
 				const peerRow = await dbis.get([SEQ, getIdOfRemoteNode(PEER, Node.auditStore)]);
-				await dbis.put([SEQ, getIdOfRemoteNode(PEER, Node.auditStore)], { ...peerRow, nodes: [...peerRow.nodes, { id: joinerId }] });
+				await dbis.put([SEQ, getIdOfRemoteNode(PEER, Node.auditStore)], {
+					...peerRow,
+					nodes: [...peerRow.nodes, { id: joinerId }],
+				});
 			},
 		});
 		// the source opens a log for a named peer before anything arrives from it
