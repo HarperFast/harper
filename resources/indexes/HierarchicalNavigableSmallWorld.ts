@@ -2029,7 +2029,7 @@ export class HierarchicalNavigableSmallWorld {
 			const ceiling = Number.isFinite(indexVisits) && indexVisits > QUERY_VISITS_MAX ? indexVisits : QUERY_VISITS_MAX;
 			const requested = budgetEf * filterExpansion;
 			// a request that is not a number, from a schema ef stored before options were checked, gets the ceiling
-			queryVisits = requested < ceiling ? requested : ceiling;
+			queryVisits = Number.isFinite(requested) && requested < ceiling ? requested : ceiling;
 		}
 		const predicateMaxVisits = queryVisits ?? indexVisits;
 		const allowedKeys =

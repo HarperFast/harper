@@ -1306,9 +1306,11 @@ describe('HNSW limit above the resolved search ef', () => {
 		}
 		// so is a schema ef that is not a number: the budget it would buy is not one either
 		const { efConstructionSearch, efSearchConfigured } = customIndex;
-		Object.assign(customIndex, { efConstructionSearch: 'not a number', efSearchConfigured: true });
 		try {
-			assert.deepStrictEqual(budgets({ filterExpansion: 1 }), [ceiling]);
+			for (const legacy of ['not a number', '-Infinity']) {
+				Object.assign(customIndex, { efConstructionSearch: legacy, efSearchConfigured: true });
+				assert.deepStrictEqual(budgets({ filterExpansion: 1 }), [ceiling], legacy);
+			}
 		} finally {
 			Object.assign(customIndex, { efConstructionSearch, efSearchConfigured });
 		}

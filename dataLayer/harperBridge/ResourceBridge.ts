@@ -41,7 +41,7 @@ import { SchemaEventMsg } from '../../server/threads/itc.ts';
 import { asyncSetTimeout } from '../../utility/common_utils.ts';
 import { transaction } from '../../resources/transaction.ts';
 import { searchOpening, releaseSearchOpening } from '../../resources/Resource.ts';
-import { ALTERNATE_COMPARATOR_NAMES, findAttribute } from '../../resources/search.ts';
+import { ALTERNATE_COMPARATOR_NAMES } from '../../resources/search.ts';
 import type {
 	Condition,
 	Query,
@@ -95,7 +95,7 @@ function vectorThreshold(condition: DirectCondition, table: any): 'lt' | 'le' | 
 			'A condition with a target needs a less_than or less_than_equal comparator; order by distance with sort'
 		);
 	const { target, distance, ef, filterExpansion } = condition;
-	if (!(Array.isArray(target) && target.length > 0 && target.every((element) => Number.isFinite(element))))
+	if (!(Array.isArray(target) && target.length > 0 && everyIndex(target, Number.isFinite)))
 		throw new ClientError('A condition target must be a non-empty array of numbers');
 	const value = condition.value !== undefined ? condition.value : condition.search_value;
 	if (typeof value !== 'number' || Number.isNaN(value))
@@ -110,23 +110,35 @@ function vectorThreshold(condition: DirectCondition, table: any): 'lt' | 'le' | 
 		throw new ClientError('A condition filterExpansion must be a positive number');
 	return threshold;
 }
-/** Whether a condition's attribute, resolved as the planner resolves it, has an HNSW index. */
+// A path reaches a table's own HNSW attribute only through relationships: the planner runs such a leaf on
+// the related table's index, and scans a path through an object's properties as plain values.
 function vectorAttribute(table: any, attribute: unknown): boolean {
-	if (!isAttributePath(attribute) || !table?.attributes) return false;
-	return findAttribute(table.attributes, attribute)?.indexed?.type === 'HNSW';
+	if (!isAttributePath(attribute)) return false;
+	const path = typeof attribute === 'string' ? [attribute] : attribute;
+	const owner = path.length > 1 ? relatedTable(table, path.slice(0, -1)) : table;
+	const name = path[path.length - 1];
+	return owner?.attributes?.find((candidate: any) => candidate.name === name)?.indexed?.type === 'HNSW';
 }
-/** The table a relationship group's conditions run on; undefined if its attribute is not a relationship. */
 function relatedTable(table: any, attribute: unknown): any {
-	if (!isAttributePath(attribute) || !table?.attributes) return;
-	const relationship = findAttribute(table.attributes, attribute);
-	if (relationship?.relationship)
-		return relationship.definition?.tableClass || relationship.elements?.definition?.tableClass;
+	if (!isAttributePath(attribute)) return;
+	for (const name of typeof attribute === 'string' ? [attribute] : attribute) {
+		const relationship = table?.attributes?.find((candidate: any) => candidate.name === name);
+		table = relationship?.relationship
+			? relationship.definition?.tableClass || relationship.elements?.definition?.tableClass
+			: undefined;
+	}
+	return table;
 }
 function isAttributePath(attribute: unknown): attribute is string | string[] {
 	return (
 		typeof attribute === 'string' ||
-		(Array.isArray(attribute) && attribute.length > 0 && attribute.every((name) => typeof name === 'string'))
+		(Array.isArray(attribute) && attribute.length > 0 && everyIndex(attribute, (name) => typeof name === 'string'))
 	);
+}
+// unlike Array.prototype.every, this visits holes, which an in-process caller can pass
+function everyIndex(array: unknown[], test: (element: unknown) => boolean): boolean {
+	for (let i = 0; i < array.length; i++) if (!test(array[i])) return false;
+	return true;
 }
 
 function afterOpening(results: any) {

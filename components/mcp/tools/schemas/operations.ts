@@ -221,13 +221,14 @@ export const OPERATION_INPUT_SCHEMAS: Record<string, object> = {
 						search_value: {},
 						...VECTOR_SEARCH_PROPERTIES,
 						operator: { type: 'string', enum: ['and', 'or'] },
-						conditions: { type: 'array', description: 'The conditions of a nested group.' },
+						conditions: { type: 'array', items: { type: 'object' }, description: 'The conditions of a nested group.' },
 					},
 				},
 			},
 			sort: {
 				type: 'object',
-				description: 'Orders the results by `attribute`; on a vector attribute, by distance from `target`.',
+				description:
+					'Orders the results by `attribute`; on a vector attribute, by distance from `target`. The vector keys are checked strictly only on a condition.',
 				properties: {
 					attribute: ATTRIBUTE_PATH,
 					descending: { type: 'boolean' },

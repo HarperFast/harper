@@ -16,6 +16,11 @@ async function ids(results) {
 	return found.sort();
 }
 
+function holed(array, index) {
+	delete array[index];
+	return array;
+}
+
 describe('search_by_conditions on a vector index', () => {
 	let Vectors;
 	const request = (fields) => ({
@@ -37,7 +42,14 @@ describe('search_by_conditions on a vector index', () => {
 				{ name: 'id', isPrimaryKey: true },
 				{ name: 'tag', indexed: true },
 				{ name: 'count', type: 'Int', indexed: true },
-				{ name: 'details', properties: [{ name: 'count', type: 'Int' }] },
+				{
+					name: 'details',
+					properties: [
+						{ name: 'count', type: 'Int' },
+						// an index declared on an embedded property, which the planner never uses
+						{ name: 'score', type: 'Int', indexed: { type: 'HNSW' } },
+					],
+				},
 				{ name: 'vec', type: 'Array', indexed: { type: 'HNSW', distance: 'cosine' } },
 				{ name: 'quantized', type: 'Array', indexed: { type: 'HNSW', distance: 'cosine', quantization: 'int8' } },
 			],
@@ -76,7 +88,6 @@ describe('search_by_conditions on a vector index', () => {
 		const tag = { attribute: 'tag', comparator: 'equals', value: 'even' };
 		const expected = await ids(Vectors.search({ conditions: [threshold(), tag], select: ['id'] }));
 		assert.deepEqual(expected, ['a']);
-		// the operation spells the comparator its own way
 		const conditions = [threshold({ comparator: 'less_than' }), tag];
 		assert.deepEqual(await ids(searchByConditions(request({ conditions }))), expected);
 	});
@@ -183,7 +194,6 @@ describe('search_by_conditions on a vector index', () => {
 		for (const conditions of [
 			[{ attribute: 'books', conditions: [threshold()] }],
 			[threshold({ attribute: ['books', 'vec'] })],
-			// a stray target on the book's scalar score is dropped, and its value coerced
 			[{ attribute: 'books', conditions: [{ attribute: 'score', comparator: 'less_than', value: '8', target: [1] }] }],
 			[{ attribute: ['books', 'score'], comparator: 'less_than', value: '8', target: [1] }],
 		])
@@ -203,6 +213,7 @@ describe('search_by_conditions on a vector index', () => {
 			{ target: [1, '0.1', 0] },
 			{ target: 'apple' },
 			{ target: [] },
+			{ target: holed([1, 0, 0], 1) },
 			{ value: '0.2' },
 			{ value: NaN },
 			{ distance: 'manhattan' },
@@ -249,13 +260,14 @@ describe('search_by_conditions on a vector index', () => {
 				['b'],
 				JSON.stringify(condition)
 			);
-		await Vectors.put('f', { tag: 'counted', count: 7, details: { count: 7 }, vec: [1, 1, 0] });
+		await Vectors.put('f', { tag: 'counted', count: 7, details: { count: 7, score: 7 }, vec: [1, 1, 0] });
 		try {
 			// a stray target does not stop the value's coercion to the attribute's type, under any comparator,
 			// on an object's property as on the record's own
 			for (const condition of [
 				{ attribute: 'count', comparator: 'equals', value: '7', target: [1] },
 				{ attribute: ['details', 'count'], comparator: 'less_than', value: '8', target: [1] },
+				{ attribute: ['details', 'score'], comparator: 'less_than', value: '8', target: [1] },
 				{ attribute: 'count', comparator: 'less_than', value: '8', target: [1] },
 				{ search_attribute: 'count', search_type: 'less_than_equal', search_value: '7', target: 'apple', ef: 1.5 },
 			])

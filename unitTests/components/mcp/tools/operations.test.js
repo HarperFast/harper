@@ -429,7 +429,6 @@ describe('mcp/tools/operations — catalog coverage lint', () => {
 			assert.ok(condition.properties[key], `condition ${key}`);
 			assert.ok(sort.properties[key], `sort ${key}`);
 		}
-		// a path through relationships, as the operation takes one
 		for (const attribute of [
 			condition.properties.attribute,
 			condition.properties.search_attribute,
