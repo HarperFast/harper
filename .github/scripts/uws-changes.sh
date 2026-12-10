@@ -56,9 +56,9 @@ fi
 output build=true
 
 [[ "$event" == pull_request ]] || exit 0
-# The tests are in no package; everything else under native/uws, and the workflow that builds the
-# packages, is.
-shipped=(native/uws ':(exclude)native/uws/test' .github/workflows/uws-build.yml)
+# The tests are in no package; everything else under native/uws is. The build workflow, like the
+# toolchain, changes how the packages build, and only a version bump publishes that.
+shipped=(native/uws ':(exclude)native/uws/test')
 [[ -n $(git diff --name-only "$base" HEAD -- "${shipped[@]}") ]] || exit 0
 version=$(jq -r .version native/uws/package.json) || fail 'could not read native/uws/package.json'
 # The facade and its platform packages (native/uws/scripts/targets.mts): a publish that failed part way

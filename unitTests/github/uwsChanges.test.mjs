@@ -130,6 +130,13 @@ esac
 		assert.strictEqual(result.build, 'true');
 	});
 
+	it('builds a change to the build workflow without asking for a new version', () => {
+		pullRequest({ '.github/workflows/uws-build.yml': 'changed\n' });
+		const result = run('pull_request', 'published');
+		assert.strictEqual(result.status, 0, result.stderr);
+		assert.strictEqual(result.build, 'true');
+	});
+
 	it('refuses a change to what ships under a version built from another commit', () => {
 		pullRequest({ 'native/uws/src/index.ts': 'changed\n' });
 		const result = run('pull_request', 'published');
