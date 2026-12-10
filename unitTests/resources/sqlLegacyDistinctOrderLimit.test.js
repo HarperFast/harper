@@ -138,6 +138,13 @@ const CASES = [
 		],
 	],
 	[
+		`SELECT tag, COUNT(*) AS c FROM ${TABLE} GROUP BY tag HAVING COUNT(*) > 0 ORDER BY COUNT(*) DESC LIMIT 2`,
+		[
+			{ tag: 'alpha', c: 3 },
+			{ tag: 'beta', c: 2 },
+		],
+	],
+	[
 		`SELECT tag, COUNT(*) AS c FROM ${TABLE} GROUP BY tag ORDER BY c * -1 LIMIT 2`,
 		[
 			{ tag: 'alpha', c: 3 },
@@ -201,13 +208,17 @@ describe('legacy SQL: DISTINCT and computed ORDER BY with LIMIT', function () {
 
 	it('refuses an ORDER BY aggregate that the select list does not have', async () => {
 		for (const engine of ['legacy', 'auto']) {
-			for (const order of ['COUNT(*)', 'COUNT(*) * -1']) {
+			for (const query of [
+				`SELECT tag FROM ${TABLE} GROUP BY tag ORDER BY COUNT(*) LIMIT 2`,
+				`SELECT tag FROM ${TABLE} GROUP BY tag ORDER BY COUNT(*) * -1 LIMIT 2`,
+				`SELECT tag FROM ${TABLE} GROUP BY tag HAVING COUNT(*) > 0 ORDER BY COUNT(*) LIMIT 2`,
+			]) {
 				await assert.rejects(
-					sql(engine, `SELECT tag FROM ${TABLE} GROUP BY tag ORDER BY ${order} LIMIT 2`),
+					sql(engine, query),
 					(error) =>
 						error instanceof ClientError &&
 						error.message === 'An aggregate in ORDER BY must also be in the select list',
-					`${engine}: ORDER BY ${order}`
+					`${engine}: ${query}`
 				);
 			}
 		}

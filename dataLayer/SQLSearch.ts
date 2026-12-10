@@ -62,7 +62,6 @@ interface SelectAST {
 	joins?: any[];
 	order?: any[];
 	group?: any[];
-	having?: any;
 	limit?: any;
 	offset?: any;
 	distinct?: boolean;
@@ -985,13 +984,13 @@ class SQLSearch {
 	}
 
 	/**
-	 * The in-memory engine evaluates an aggregate only when the select list or HAVING has the same one, so any other
-	 * aggregate in ORDER BY would sort on nothing.
+	 * The in-memory engine evaluates an ORDER BY aggregate only when the select list has the same one (it keeps a
+	 * HAVING-only aggregate under a name ORDER BY does not look up), so any other would sort on nothing.
 	 * @private
 	 */
 	_assertOrderByAggregatesSelected(expression) {
 		const selected = new Set();
-		for (const node of astNodes([this.statement.columns, this.statement.having])) {
+		for (const node of astNodes(this.statement.columns)) {
 			if (node instanceof sqlAst.AggrValue) selected.add(node.toString());
 		}
 		for (const node of astNodes(expression)) {
@@ -1011,8 +1010,8 @@ class SQLSearch {
 
 	/**
 	 * The first pass may cut rows with LIMIT and OFFSET only when the final pass turns each row it receives into at most
-	 * one output row (no aggregate, GROUP BY, DISTINCT or DISTINCT ON) and sorts by the table columns the first pass
-	 * sorts by; otherwise a row the final result needs is gone before the final pass runs.
+	 * one output row and sorts by the table columns the first pass sorts by; otherwise a row the final result needs is
+	 * gone before the final pass runs.
 	 * @private
 	 */
 	_limitsFirstPass(): boolean {
@@ -1102,8 +1101,8 @@ class SQLSearch {
 		if (this._limitsFirstPass()) {
 			if (this.statement.order) {
 				//because of the alasql bug with orderby (CORE-929), we need to add the ORDER BY column to the select with the
-				// alias to ensure it's available for sorting in the first pass. The alias is positional: a user alias could
-				// repeat another sort key's name or a primary key's `<table>.<key>` name, and a duplicate overwrites it.
+				// alias to ensure it's available for sorting in the first pass. A user alias could repeat another key's name
+				// or a primary key's `<table>.<key>` name, overwriting it, so the alias is positional.
 				const firstPassOrder = this.statement.order.map((ob, index) => {
 					const sortName = generatedName(`order ${index}`);
 					const column = ob.initial_select_column;
