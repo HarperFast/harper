@@ -389,11 +389,81 @@ export function relayedProxiedSubscriptions(database: string, url: string): Prox
 	return relayed;
 }
 
-/** `nodes` plus the relayed subscriptions' nodes it is missing, by name. */
-export function withRelayedNodes(nodes: any[], relayed: readonly ProxiedSubscription[]): any[] {
-	const merged = [...nodes];
-	for (const { node } of relayed) if (!merged.some((existing) => existing?.name === node.name)) merged.push(node);
-	return merged;
+/**
+ * Record a dispatched proxied placement. A predecessor under the same key on another owner is retired only now,
+ * once its replacement is dispatched, so a dispatch that throws leaves the predecessor in place.
+ */
+export function recordProxiedPlacement(placement: ProxiedSubscription, liveWorkers: readonly any[]): void {
+	const key = proxiedSubscriptionKey(placement.database, placement.url, placement.node.url);
+	const previous = proxiedSubscriptions.get(key);
+	proxiedSubscriptions.set(key, placement);
+	if (!previous || previous === placement) return;
+	if (previous.worker !== placement.worker || previous.onMain !== placement.onMain)
+		retireProxiedSubscription(previous, liveWorkers);
+	else clearTimeout(previous.relocateTimer);
+}
+
+/**
+ * The relay a failover moves to: the first connected entry after `fromName` in the sorted node-name order every
+ * node shares, in the same failover shard, that may relay the database. The normal (disconnect) failover and the
+ * hand-off of a removed or disabled relay's origins both choose this way, so they agree on the next relay.
+ */
+export function chooseFailoverRelay(args: {
+	nodeNames: readonly string[];
+	fromName: string;
+	shard: unknown;
+	excluded: ReadonlySet<string>;
+	entryFor: (name: string) => any;
+	canRelay: (name: string) => boolean;
+}): { name: string; entry: any } | undefined {
+	const { nodeNames, fromName, shard, excluded, entryFor, canRelay } = args;
+	const from = nodeNames.indexOf(fromName);
+	for (let step = 1; step <= nodeNames.length; step++) {
+		const name = nodeNames[(from + step) % nodeNames.length];
+		if (excluded.has(name)) continue;
+		const entry = entryFor(name);
+		if (!entry || entry.connected === false || entry.nodes?.[0]?.shard !== shard || !canRelay(name)) continue;
+		return { name, entry };
+	}
+}
+
+/**
+ * Hand relayed proxies to a new relay. Each is placed through its relay before its old record is retired, so no
+ * origin is dropped; one whose placement throws keeps its record. `skip` retires a record without placing it (its
+ * node already moved, or expired), and `retireWithoutRelay` says whether a record with no relay to go to is
+ * retired (its relay is gone) or kept (its relay may come back). Returns how many were placed.
+ */
+export function passRelayedOnward(
+	subscriptions: readonly ProxiedSubscription[],
+	options: {
+		relayFor: (subscription: ProxiedSubscription) => any;
+		place: (node: any, database: string, relayNode: any) => void;
+		skip?: (subscription: ProxiedSubscription) => boolean;
+		retireWithoutRelay: boolean;
+		liveWorkers: readonly any[];
+	}
+): number {
+	const { relayFor, place, skip, retireWithoutRelay, liveWorkers } = options;
+	let placed = 0;
+	for (const subscription of subscriptions) {
+		const { database, node } = subscription;
+		try {
+			if (!skip?.(subscription)) {
+				const relayEntry = relayFor(subscription);
+				if (!relayEntry) {
+					if (retireWithoutRelay) retireProxiedSubscription(subscription, liveWorkers);
+					continue;
+				}
+				if (!relayEntry.nodes.some((existing) => existing?.name === node.name)) relayEntry.nodes.push(node);
+				place(node, database, relayEntry.nodes[0]);
+				placed++;
+			}
+			retireProxiedSubscription(subscription, liveWorkers);
+		} catch (error) {
+			logger.error('Error handing a relayed failover subscription on', database, node.name, error);
+		}
+	}
+	return placed;
 }
 
 /** The proxied subscriptions whose worker is not in `pool`: exited, never placed, or stopped yielding. */
@@ -1591,10 +1661,10 @@ export async function startOnMainThread(options) {
 			const relayedByRemoved = [...proxiedSubscriptions.values()].filter(
 				(subscription) => subscription.connectingNode.name === hostname
 			);
+			handOnward(relayedByRemoved);
 			retireProxiedSubscriptions(
 				(subscription) => subscription.node.name === hostname || subscription.connectingNode.name === hostname
 			);
-			failOverOnward(relayedByRemoved);
 			let url = removedNode ? getNodeURL(removedNode) : undefined;
 			let dbReplicationWorkers = url && connectionReplicationMap.get(url);
 
@@ -1906,13 +1976,13 @@ export async function startOnMainThread(options) {
 				const relayedByDisabled = [...proxiedSubscriptions.values()].filter(
 					(subscription) => subscription.database === databaseName && subscription.connectingNode.name === node.name
 				);
+				// Only a peer that stopped replicating hands its relayed origins on; this node stopping moves nothing.
+				if (selfNodeRow?.replicates) handOnward(relayedByDisabled);
 				retireProxiedSubscriptions(
 					(subscription) =>
 						subscription.database === databaseName &&
 						(subscription.node.name === node.name || subscription.connectingNode.name === node.name)
 				);
-				// Only a peer that stopped replicating hands its relayed origins on; this node stopping moves nothing.
-				if (selfNodeRow?.replicates) failOverOnward(relayedByDisabled);
 				if (existingEntry) {
 					clearTimeout(existingEntry.reDriveTimer);
 					existingEntry.reDriveTimer = undefined;
@@ -1983,30 +2053,21 @@ export async function startOnMainThread(options) {
 				return;
 			}
 			const shard = shardingFailoverShard(connection.database, mainNode.shard);
-			let nextIndex = (existingIndex + 1) % nodeNames.length;
-			while (existingIndex !== nextIndex) {
-				const nextNodeName = nodeNames[nextIndex];
-				const nextNode = nodeMap.get(nextNodeName);
-				dbReplicationWorkers = connectionReplicationMap.get(getNodeURL(nextNode));
-				const failoverWorkerEntry = dbReplicationWorkers?.get(connection.database);
-				if (
-					!failoverWorkerEntry ||
-					failoverWorkerEntry.connected === false ||
-					failoverWorkerEntry.nodes[0].shard !== shard ||
-					!shardingPeerCanRelay(connection.database, nextNodeName)
-				) {
-					// try the next node if this isn't connected or isn't in the same shard
-					nextIndex = (nextIndex + 1) % nodeNames.length;
-					continue;
-				}
+			const existingName = nodeNames[existingIndex];
+			const choice = chooseFailoverRelay({
+				nodeNames,
+				fromName: existingName,
+				shard,
+				excluded: new Set([existingName]),
+				entryFor: (name) => failoverEntryFor(name, connection.database),
+				canRelay: (name) => shardingPeerCanRelay(connection.database, name),
+			});
+			if (choice) {
+				const { name: nextNodeName, entry: failoverWorkerEntry } = choice;
 				const { nodes } = failoverWorkerEntry;
 				// record which node we are now redirecting to
 				let hasMovedNodes = false;
-				// The relay's list loses a proxied node once that proxy connects, so the registry supplies the rest.
-				const relayed = isProxiedReport(connection)
-					? []
-					: relayedProxiedSubscriptions(connection.database, connection.url);
-				for (const node of withRelayedNodes(existingWorkerEntry.nodes, relayed)) {
+				for (const node of existingWorkerEntry.nodes) {
 					if (nodes.some((n) => n.name === node.name)) {
 						logger.info(`Disconnected node is already failing over to ${nextNodeName} for ${connection.database}`);
 						continue;
@@ -2018,7 +2079,17 @@ export async function startOnMainThread(options) {
 					connectToNextWorker(node, connection.database, failoverWorkerEntry.nodes[0]);
 					hasMovedNodes = true;
 				}
-				retireProxiedSubscriptions((subscription) => relayed.includes(subscription));
+				// The relay's list loses a proxied node once that proxy connects, so the registry supplies the rest.
+				if (!isProxiedReport(connection)) {
+					const placed = passRelayedOnward(relayedProxiedSubscriptions(connection.database, connection.url), {
+						relayFor: () => failoverWorkerEntry,
+						place: connectToNextWorker,
+						skip: ({ node }) => nodes.some((n) => n.name === node.name) || node.endTime < Date.now(),
+						retireWithoutRelay: false,
+						liveWorkers: replicationWorkers(),
+					});
+					if (placed > 0) hasMovedNodes = true;
+				}
 				existingWorkerEntry.nodes = [existingWorkerEntry.nodes[0]]; // only keep our own subscription
 				if (!hasMovedNodes) {
 					logger.info(`Disconnected node ${connection.name} has no nodes to fail over to ${nextNodeName}`);
@@ -2095,12 +2166,13 @@ export async function startOnMainThread(options) {
 				const relayed = relayedProxiedSubscriptions(connection.database, failOverConnections.url);
 				for (const node of failOverNodes) connectToNextWorker(node, connection.database);
 				// Each proxy the down relay held moves to the restored peer before it is retired, so no origin is dropped.
-				for (const { node } of relayed) {
-					if (node.url === restoredNode.url) continue;
-					if (!mainWorkerEntry.nodes.some((existing) => existing.name === node.name)) mainWorkerEntry.nodes.push(node);
-					connectToNextWorker(node, connection.database, restoredNode);
-				}
-				retireProxiedSubscriptions((subscription) => relayed.includes(subscription));
+				passRelayedOnward(relayed, {
+					relayFor: () => mainWorkerEntry,
+					place: connectToNextWorker,
+					skip: ({ node }) => node.url === restoredNode.url,
+					retireWithoutRelay: false,
+					liveWorkers: replicationWorkers(),
+				});
 			} else {
 				// remove the restored node from any other connections list of node
 				removeRestoredNodeFromFailoverEntry(failOverConnections, restoredNode, connection.database);
@@ -2117,6 +2189,8 @@ export async function startOnMainThread(options) {
 			);
 	};
 	function connectToNextWorker(node: any, database: string, connectingNode = node) {
+		// The worker keys the connection by nodes[0].url; a row without one would otherwise be unfenced and unregistered.
+		node.url ??= getNodeURL(node);
 		const replicationPool = placementPool();
 		const worker = placeSubscription(database, replicationPool);
 		// not enumerable property, we don't want this to be serialized in the postMessage
@@ -2137,21 +2211,10 @@ export async function startOnMainThread(options) {
 		// Registered, and its predecessor retired, only once dispatched: a throw leaves the predecessor in place.
 		const target = dispatchSubscriptionRequest({ worker }, request, replicationPool, true, subscribeToNode);
 		if (isProxied) {
-			const key = proxiedSubscriptionKey(database, url, node.url);
-			const previous = proxiedSubscriptions.get(key);
-			const proxied = {
-				database,
-				url,
-				node,
-				connectingNode,
-				worker,
-				onMain: target === 'main',
-				assignment: request.assignment,
-			};
-			proxiedSubscriptions.set(key, proxied);
-			if (previous && (previous.worker !== worker || previous.onMain !== proxied.onMain))
-				retireProxiedSubscription(previous, replicationWorkers());
-			else clearTimeout(previous?.relocateTimer);
+			recordProxiedPlacement(
+				{ database, url, node, connectingNode, worker, onMain: target === 'main', assignment: request.assignment },
+				replicationWorkers()
+			);
 			logger.debug?.(
 				`Placed proxied failover subscription ${database}/${node.name} via ${connectingNode.name} on worker ${worker?.threadId}`
 			);
@@ -2159,27 +2222,30 @@ export async function startOnMainThread(options) {
 		if (target === 'deferred')
 			logger.warn('No replication workers available to fail over', database, 'to node', connectingNode.name);
 	}
-	// Moves origins whose relay went away onto another connected peer, as an onward failover does.
-	function failOverOnward(subscriptions: readonly ProxiedSubscription[]) {
-		for (const { database, node, connectingNode } of subscriptions) {
-			if (!nodeMap.has(node.name)) continue;
-			const shard = shardingFailoverShard(database, node.shard);
-			for (const entries of connectionReplicationMap.values()) {
-				const entry = entries.get(database);
-				const relay = entry?.nodes?.[0];
-				if (!relay || entry.connected === false || entry.unsubscribed) continue;
-				if (relay.name === node.name || relay.name === connectingNode.name || !nodeMap.has(relay.name)) continue;
-				if (relay.shard !== shard || !shardingPeerCanRelay(database, relay.name)) continue;
-				if (!entry.nodes.some((existing) => existing.name === node.name)) entry.nodes.push(node);
-				logger.info(`Failing over ${database} for ${node.name} from ${connectingNode.name} to ${relay.name}`);
-				try {
-					connectToNextWorker(node, database, relay);
-				} catch (error) {
-					logger.error('Error failing over a relayed subscription', database, node.name, error);
-				}
-				break;
-			}
-		}
+	function failoverEntryFor(name: string, database: string) {
+		const node = nodeMap.get(name);
+		return node ? connectionReplicationMap.get(getNodeURL(node))?.get(database) : undefined;
+	}
+	// A removed or disabled relay's origins go to the relay a normal failover would pick from it.
+	function handOnward(subscriptions: readonly ProxiedSubscription[]) {
+		const nodeNames = Array.from(nodeMap.keys()).sort();
+		passRelayedOnward(subscriptions, {
+			relayFor: ({ database, node, connectingNode }) =>
+				chooseFailoverRelay({
+					nodeNames,
+					fromName: connectingNode.name,
+					shard: shardingFailoverShard(database, node.shard),
+					excluded: new Set([node.name, connectingNode.name]),
+					entryFor: (name) => failoverEntryFor(name, database),
+					canRelay: (name) => shardingPeerCanRelay(database, name),
+				})?.entry,
+			place: (node, database, relayNode) => {
+				logger.info(`Failing over ${database} for ${node.name} to ${relayNode.name}`);
+				connectToNextWorker(node, database, relayNode);
+			},
+			retireWithoutRelay: true,
+			liveWorkers: replicationWorkers(),
+		});
 	}
 	function liveProxiedFor(report: { database?: string; url?: string; subscriptionUrl?: string }) {
 		if (!isProxiedReport(report)) return undefined;

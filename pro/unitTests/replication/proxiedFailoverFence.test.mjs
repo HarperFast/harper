@@ -9,7 +9,9 @@ import {
 	removeRestoredNodeFromFailoverEntry,
 	retireProxiedSubscription,
 	retireProxiedSubscriptions,
-	withRelayedNodes,
+	chooseFailoverRelay,
+	passRelayedOnward,
+	recordProxiedPlacement,
 } from '#src/pro/replication/subscriptionManager';
 
 const peerUrl = 'wss://peer:9933';
@@ -182,11 +184,192 @@ describe('nodes relayed through a peer', () => {
 		proxiedSubscriptions.set('3', { ...relayedRecord(peerUrl, 'c'), database: 'other' });
 		assert.deepStrictEqual(relayedProxiedSubscriptions(database, peerUrl), [viaPeer]);
 	});
-	it('fill in what the relay’s reset list lost, without duplicating what it kept', () => {
-		const peer = { name: 'peer' };
-		const kept = { name: 'a' };
-		const lost = relayedRecord(peerUrl, 'b');
-		const merged = withRelayedNodes([peer, kept], [relayedRecord(peerUrl, 'a'), lost]);
-		assert.deepStrictEqual(merged, [peer, kept, lost.node]);
+});
+
+describe('chooseFailoverRelay', () => {
+	const entries = {
+		a: { connected: true, nodes: [{ name: 'a', shard: 1 }] },
+		b: { connected: false, nodes: [{ name: 'b', shard: 1 }] },
+		c: { connected: true, nodes: [{ name: 'c', shard: 2 }] },
+		d: { connected: true, nodes: [{ name: 'd', shard: 1 }] },
+	};
+	const choose = (overrides) =>
+		chooseFailoverRelay({
+			nodeNames: ['a', 'b', 'c', 'd', 'e'],
+			fromName: 'b',
+			shard: 1,
+			excluded: new Set(['b']),
+			entryFor: (name) => entries[name],
+			canRelay: () => true,
+			...overrides,
+		})?.name;
+
+	it('walks the shared sorted order from the failed node, skipping a disconnected, other-shard or absent entry', () => {
+		assert.strictEqual(choose(), 'd');
+	});
+	it('wraps around past the end', () => {
+		assert.strictEqual(choose({ fromName: 'd', excluded: new Set(['d']) }), 'a');
+	});
+	it('starts from the first name when the relay is no longer a member', () => {
+		assert.strictEqual(choose({ fromName: 'gone', excluded: new Set(['gone']) }), 'a');
+	});
+	it('skips excluded names and peers that may not relay', () => {
+		assert.strictEqual(choose({ excluded: new Set(['b', 'd']) }), 'a');
+		assert.strictEqual(choose({ canRelay: (name) => name !== 'd' }), 'a');
+		assert.strictEqual(choose({ shard: 3 }), undefined);
+	});
+});
+
+describe('handing relayed proxies on', () => {
+	const database = 'data';
+	const recordingWorker = () => ({
+		posted: [],
+		postMessage(message) {
+			this.posted.push(message);
+		},
+	});
+	const relayedVia = (worker, nodeName) => {
+		const subscription = {
+			database,
+			url: peerUrl,
+			node: { name: nodeName, url: `wss://${nodeName}:9933` },
+			connectingNode: { name: 'peer' },
+			worker,
+			assignment: 1,
+		};
+		proxiedSubscriptions.set(proxiedSubscriptionKey(database, peerUrl, subscription.node.url), subscription);
+		return subscription;
+	};
+	const relayEntry = () => ({ nodes: [{ name: 'next', url: 'wss://next:9933' }] });
+	afterEach(() => proxiedSubscriptions.clear());
+
+	it('places each origin through the new relay before retiring its old record on its registered owner', () => {
+		const owner = recordingWorker();
+		const subscription = relayedVia(owner, 'a');
+		const entry = relayEntry();
+		const order = [];
+		const placed = passRelayedOnward([subscription], {
+			relayFor: () => entry,
+			place: (node, db, relayNode) => order.push(['place', node.name, relayNode.name, proxiedSubscriptions.size]),
+			retireWithoutRelay: true,
+			liveWorkers: [owner],
+		});
+		assert.strictEqual(placed, 1);
+		assert.deepStrictEqual(order, [['place', 'a', 'next', 1]], 'the old record still exists while placing');
+		assert.strictEqual(proxiedSubscriptions.size, 0);
+		assert.deepStrictEqual(
+			owner.posted.map((message) => message.clearStatus),
+			[true]
+		);
+		assert.deepStrictEqual(
+			entry.nodes.map((node) => node.name),
+			['next', 'a']
+		);
+	});
+	it('keeps the old record when placing throws', () => {
+		const owner = recordingWorker();
+		const subscription = relayedVia(owner, 'a');
+		passRelayedOnward([subscription], {
+			relayFor: relayEntry,
+			place: () => {
+				throw new Error('dispatch failed');
+			},
+			retireWithoutRelay: true,
+			liveWorkers: [owner],
+		});
+		assert.strictEqual(proxiedSubscriptions.size, 1);
+		assert.deepStrictEqual(owner.posted, []);
+	});
+	it('retires a record with no relay only when its relay is gone', () => {
+		const kept = relayedVia(undefined, 'a');
+		passRelayedOnward([kept], {
+			relayFor: () => undefined,
+			place: () => {},
+			retireWithoutRelay: false,
+			liveWorkers: [],
+		});
+		assert.strictEqual(proxiedSubscriptions.size, 1);
+		passRelayedOnward([kept], {
+			relayFor: () => undefined,
+			place: () => {},
+			retireWithoutRelay: true,
+			liveWorkers: [],
+		});
+		assert.strictEqual(proxiedSubscriptions.size, 0);
+	});
+	it('retires a skipped record without placing it (moved already, expired, or the restored node itself)', () => {
+		const subscription = relayedVia(undefined, 'a');
+		let placements = 0;
+		passRelayedOnward([subscription], {
+			relayFor: relayEntry,
+			place: () => placements++,
+			skip: () => true,
+			retireWithoutRelay: false,
+			liveWorkers: [],
+		});
+		assert.strictEqual(placements, 0);
+		assert.strictEqual(proxiedSubscriptions.size, 0);
+	});
+	it('moves every relayed proxy to a restored peer, each torn down on its own registered owner', () => {
+		const ownerA = recordingWorker();
+		const ownerB = recordingWorker();
+		const restored = { nodes: [{ name: 'restored', url: 'wss://restored:9933' }] };
+		const subscriptions = [relayedVia(ownerA, 'a'), relayedVia(ownerB, 'b')];
+		const placedThrough = [];
+		passRelayedOnward(subscriptions, {
+			relayFor: () => restored,
+			place: (node, db, relayNode) => placedThrough.push(`${node.name}>${relayNode.name}`),
+			retireWithoutRelay: false,
+			liveWorkers: [ownerA, ownerB],
+		});
+		assert.deepStrictEqual(placedThrough, ['a>restored', 'b>restored']);
+		assert.strictEqual(ownerA.posted.length, 1);
+		assert.strictEqual(ownerB.posted.length, 1);
+		assert.strictEqual(proxiedSubscriptions.size, 0);
+	});
+});
+
+describe('recordProxiedPlacement', () => {
+	const database = 'data';
+	const node = { name: 'failed', url: failedUrl };
+	const recordingWorker = () => ({
+		posted: [],
+		postMessage(message) {
+			this.posted.push(message);
+		},
+	});
+	const placement = (worker, assignment, onMain = false) => ({
+		database,
+		url: peerUrl,
+		node,
+		connectingNode: { name: 'peer' },
+		worker,
+		onMain,
+		assignment,
+	});
+	afterEach(() => proxiedSubscriptions.clear());
+
+	it('registers a first placement', () => {
+		const first = placement(recordingWorker(), 1);
+		recordProxiedPlacement(first, []);
+		assert.strictEqual(proxiedSubscriptions.get(proxiedSubscriptionKey(database, peerUrl, failedUrl)), first);
+	});
+	it('replaces a predecessor on another owner and retires it there', () => {
+		const oldOwner = recordingWorker();
+		recordProxiedPlacement(placement(oldOwner, 1), []);
+		const next = placement(recordingWorker(), 2);
+		recordProxiedPlacement(next, [oldOwner]);
+		assert.strictEqual(proxiedSubscriptions.get(proxiedSubscriptionKey(database, peerUrl, failedUrl)), next);
+		assert.deepStrictEqual(
+			oldOwner.posted.map((message) => message.type),
+			['unsubscribe-from-node']
+		);
+	});
+	it('does not tear down the connection a same-owner re-placement reuses', () => {
+		const owner = recordingWorker();
+		recordProxiedPlacement(placement(owner, 1), [owner]);
+		recordProxiedPlacement(placement(owner, 2), [owner]);
+		assert.deepStrictEqual(owner.posted, []);
+		assert.strictEqual(proxiedSubscriptions.get(proxiedSubscriptionKey(database, peerUrl, failedUrl)).assignment, 2);
 	});
 });
