@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796886909943,
+  "lastUpdate": 1796890998026,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -41653,6 +41653,58 @@ window.BENCHMARK_DATA = {
           {
             "name": "workload E — Short ranges (95% scan / 5% insert)",
             "value": 4035.11,
+            "unit": "ops/sec"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Kris Zyp",
+            "username": "kriszyp",
+            "email": "kriszyp@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "6fe8d66822d2fe6b8e1454188cc60415489937a1",
+          "message": "Base fake WebSockets in mqttPublishOrder and connectionMetricListeners tests on EventEmitter (#5358)\n\n* Base fake WebSockets in mqttPublishOrder and connectionMetricListeners tests on EventEmitter\n\nPR #5321 made the MQTT WebSocket listener swap its pre-verdict holdFrame\nhandler for onMessage via ws.removeListener once authentication settles.\nmqttPublishOrder.test.js (merged in PR #5215 just before #5321) and\nconnectionMetricListeners.test.js used hand-rolled fake sockets with only\n.on(), causing all 11 tests in mqttPublishOrder.test.js to fail on main\nwith ws.removeListener is not a function.\n\nBase both fake sockets on Node's EventEmitter and track readyState so they\nmatch the EventEmitter surface of real ws and UwsWebSocket sockets.\n\nDispatch-Task: harper-main-red-mqtt-publish-order-fake-ws\nCo-Authored-By: Gemini <noreply@google.com>\n\n* Match ws CLOSING readyState transition and single close emission in fake WebSockets\n\nKeep readyState at 2 (CLOSING) on close()/terminate() until the 'close'\nevent sets 3 (CLOSED), and guard terminate() so an already-closed socket\ndoes not emit 'close' a second time.\n\nDispatch-Task: harper-main-red-mqtt-publish-order-fake-ws\nCo-Authored-By: Gemini <noreply@google.com>\n\n---------\n\nCo-authored-by: Gemini <noreply@google.com>",
+          "timestamp": "2026-12-10T00:36:58Z",
+          "url": "https://github.com/HarperFast/harper/commit/6fe8d66822d2fe6b8e1454188cc60415489937a1"
+        },
+        "date": 1796890991329,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "load — bulk insert",
+            "value": 5353.25,
+            "unit": "records/sec"
+          },
+          {
+            "name": "workload C — Read only (100% read)",
+            "value": 18280.2,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload B — Read mostly (95% read / 5% update)",
+            "value": 14829.18,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload A — Update heavy (50% read / 50% update)",
+            "value": 5415.72,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload F — Read-modify-write (50% read / 50% read-modify-write)",
+            "value": 4555.56,
+            "unit": "ops/sec"
+          },
+          {
+            "name": "workload E — Short ranges (95% scan / 5% insert)",
+            "value": 3807.37,
             "unit": "ops/sec"
           }
         ]
