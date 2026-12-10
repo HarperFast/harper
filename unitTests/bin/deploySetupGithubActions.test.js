@@ -1051,6 +1051,14 @@ jobs:
 			const checkout = '      - uses: actions/checkout@v5\n';
 			const inherited = viaWorkflowEnv('${{ env.PREVIEW_URL }}');
 			assert.strictEqual(passesTargetToDeployAction(inherited, NAME), true);
+			const earlierPin = inherited.replaceAll(
+				/deploy-action@[0-9a-f]{40}/g,
+				'deploy-action@a4a8af4e47add946657310b546f9e483d44b5cc5'
+			);
+			assert.notStrictEqual(earlierPin, inherited);
+			assert.strictEqual(passesTargetToDeployAction(earlierPin, NAME), true);
+			const unpinned = inherited.replaceAll(/deploy-action@[0-9a-f]{40}/g, 'deploy-action@v1');
+			assert.strictEqual(passesTargetToDeployAction(unpinned, NAME), undefined);
 			for (const step of ['      - run: ./scripts/choose-endpoint.sh\n', checkout]) {
 				assert.strictEqual(passesTargetToDeployAction(withStepBefore(inherited, step), NAME), undefined, step);
 			}

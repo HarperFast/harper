@@ -899,14 +899,21 @@ function envNamesIgnoreCase(job: any): boolean | undefined {
 const exactKey = (mapping: unknown, name: string) =>
 	mapping && typeof mapping === 'object' && Object.hasOwn(mapping, name) ? name : undefined;
 
-/** The revision the starter workflow pins: a composite action, so it has no pre hook. */
-export const PINNED_DEPLOY_ACTION = 'HarperFast/deploy-action@a4a8af4e47add946657310b546f9e483d44b5cc5';
+/**
+ * The revisions the starter workflow has pinned (v1.0.1, v1.1.0). Both are composite actions, so neither has a pre
+ * hook, and both take the same `target` (https, or http to a loopback host, no userinfo). Add a revision here only
+ * after reading that it is still composite and takes the same target.
+ */
+const PINNED_DEPLOY_ACTIONS = new Set([
+	'harperfast/deploy-action@a4a8af4e47add946657310b546f9e483d44b5cc5',
+	'harperfast/deploy-action@d4abfe2dc005ddc3a2466695daac2836dbb8836b',
+]);
 
 const literallyFalse = (entry: any) => /^false$/i.test(withoutEnclosingParentheses(jobCondition(entry)));
 const isDeployAction = (step: any) =>
 	typeof step?.uses === 'string' && /^HarperFast\/deploy-action@/i.test(step.uses.trim());
 const isPinnedDeployAction = (step: any) =>
-	typeof step?.uses === 'string' && step.uses.trim().toLowerCase() === PINNED_DEPLOY_ACTION.toLowerCase();
+	typeof step?.uses === 'string' && PINNED_DEPLOY_ACTIONS.has(step.uses.trim().toLowerCase());
 
 /**
  * Whether a step of the workflow runs HarperFast/deploy-action with the variable, unchanged, as its `target`: the
