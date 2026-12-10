@@ -81,9 +81,16 @@ describe('authorized write cost', function () {
 				await run('creating PUT, insert-only role, 20 in flight', WRITES / 20, 20, (batch) =>
 					inFlight(20, (index) => Narrow.put(`f-${round}-${index}`, { title: 't' }, authorized(insertOnly)))(batch)
 				);
-			} else for (let index = 0; index < WRITES; index++) await Narrow.put(`n-${round}-${index}`, { title: 't' });
+			} else {
+				for (let index = 0; index < WRITES; index++) {
+					await Narrow.put(`n-${round}-${index}`, { title: 't' });
+					await Narrow.put(`f-${round}-${index}`, { title: 't' });
+				}
+			}
+			// seeded untimed on every build, so this row compares like with like
+			for (let index = 0; index < WRITES; index++) await Narrow.put(`m-${round}-${index}`, { title: 't' });
 			await run('existing-record PATCH, update-only role', WRITES, 1, (index) =>
-				Narrow.patch(`n-${round}-${index}`, { title: 'u' }, authorized(updateOnly))
+				Narrow.patch(`m-${round}-${index}`, { title: 'u' }, authorized(updateOnly))
 			);
 			await run('creating PUT, 20 in flight', WRITES / 20, 20, (batch) =>
 				inFlight(20, (index) => Open.put(`f-${round}-${index}`, { title: 't' }, authorized()))(batch)
