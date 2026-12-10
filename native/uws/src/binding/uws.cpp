@@ -490,7 +490,8 @@ uWS::App *appFromId(napi_env env, napi_value value, uint32_t &id) {
 // returns without responding or attaching an abort handler (HttpContext's request handler).
 void installAbortHandler(Res *res, uint32_t slot, uint32_t gen) {
 	res->onAborted([slot, gen]() {
-		if (slot >= S->res.size() || S->res[slot].gen != gen) return;
+		// A slot retired at the last generation keeps it, with no response.
+		if (slot >= S->res.size() || S->res[slot].gen != gen || !S->res[slot].res) return;
 		freeRes(slot);
 		if (S->tearingDown) return;
 		napi_env env = S->env;
@@ -579,7 +580,7 @@ void refuse(Res *res) {
 // A handler that threw, or one never called, leaves nothing to finish its response, and uWebSockets
 // turns the socket's timeout off while a response is pending: close it, which runs its abort handler.
 void closeUnfinished(Res *res, uint32_t slot, uint32_t gen) {
-	if (S->res[slot].gen == gen) res->close();
+	if (S->res[slot].gen == gen && S->res[slot].res == res) res->close();
 }
 
 void dispatchRequest(uint32_t routeId, int mode, bool includeAddress, Res *res, uWS::HttpRequest *req) {
@@ -1118,9 +1119,9 @@ napi_value ResTryEnd(napi_env env, napi_callback_info info) {
 	if (!d.ok) return nullptr;
 	double totalSize;
 	if (!readInteger(env, a[2], "totalSize", 0, MAX_SAFE_INTEGER, totalSize)) return nullptr;
-	// uWebSockets takes a zero total to mean this chunk is the whole body.
-	uintmax_t total = totalSize ? (uintmax_t)totalSize : d.view.size();
 	uintmax_t partialTotal = S->res[slot].partialTotal;
+	// A zero total is the one a short response already sent, or else this chunk as the whole body.
+	uintmax_t total = totalSize ? (uintmax_t)totalSize : partialTotal ? partialTotal : d.view.size();
 	// uWebSockets completes a response on an empty chunk, or once its offset equals the latest total.
 	if (partialTotal && (d.view.empty() || total != partialTotal || res->getWriteOffset() + d.view.size() > total)) {
 		throwError(env, "tryEnd must finish a short response with the totalSize it first gave");

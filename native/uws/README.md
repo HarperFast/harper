@@ -72,14 +72,18 @@ example with `buffer.slice(0)`.
   Terminate TLS in front of the server.
 - **Not implemented:** HTTP/3, publish/subscribe (`subscribe`, `publish`, topics), WebSocket
   per-message deflate (only the `DISABLED` constant exists), `addServerName`,
-  `getRemoteAddressAsText`, `getProxiedRemoteAddress`, `getParts`, and `setYield` (it throws).
+  `getRemoteAddressAsText`, `getProxiedRemoteAddress`, `getParts`, and `setYield`.
 - **Batched routes.** `app.route(method, pattern, handler, options)` calls
   `handler(res, method, url, query, headers, remoteAddress)` with the request as plain values, so
   the handler may keep them past `await`. `headers` is a flat `[name, value, ...]` array, or with
   `{ headerBlock: true }` one `"name\0value\0..."` string; `{ remoteAddress: true }` adds the address
   bytes. `res.respond(statusAndHeaders, body)` and `res.respondHeaders(status, headers, body)` write
-  a whole response in one native call. If a batched handler returns a promise that rejects, a
-  response it left pending is closed, and the rejection still reaches `unhandledRejection`.
+  a whole response in one native call.
+- **Failed handlers.** Unlike uWebSockets.js, a route or upgrade handler that throws, or returns a
+  promise that rejects, has a response it left pending closed; the error still reaches
+  `uncaughtException` or `unhandledRejection`.
+- **`tryEnd(body, 0)`** takes the total a short response already sent, or else `body` as the whole
+  response.
 
 ## Building from source
 
@@ -98,12 +102,19 @@ package loads only the platform package its version pins.
 
 ## Releasing
 
-1. In a pull request, raise `version` in `native/uws/package.json`. Harper's CI refuses a change to
-   anything that ships in the packages while the current version is already published.
+1. In a pull request, raise `version` in `native/uws/package.json`. Harper's CI refuses a pull request
+   that ships, under a published version, other files than the commit that version was built from.
 2. After it merges, run the **Publish uWS binding** workflow on `main`. It builds and tests every
    target, publishes the platform packages and then this package under a temporary dist-tag,
    installs the release from the registry on every platform, then moves `latest` and tags the commit
    `uws-v<version>`.
+
+The workflow authenticates with npm trusted publishing, which npm adds only to a package that
+exists, so a new package name (a new target, say) is published once by hand: run **Unit Test** on
+the commit with **Run workflow**, publish the archive its run keeps with `npm publish <archive>
+--access public`, and push `uws-v<version>` at that commit. Then trust `uws-publish.yml` in the
+`uws-npm` environment for it, with **Allow npm dist-tag** set on npmjs.com, within two days of its
+next workflow release: a trusted publisher that has not published by then expires.
 
 ## License
 

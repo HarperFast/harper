@@ -312,9 +312,6 @@ export class HttpRequest {
 			cb(headers[index], headers[index + 1]);
 		}
 	}
-	setYield(_yield: boolean): HttpRequest {
-		throw new Error('setYield is not supported by @harperfast/uws');
-	}
 }
 
 export class HttpResponse {
@@ -507,7 +504,6 @@ function liveSocket(h: Handle): WebSocket<unknown> | undefined {
 	return socket !== undefined && socket.handle === h ? socket : undefined;
 }
 
-// A handler that is not a function would throw only when later traffic calls it.
 function requireFunction(handler: unknown, method: string): void {
 	if (typeof handler !== 'function') {
 		throw new TypeError(`${method} requires a function`);
@@ -526,10 +522,13 @@ const callFunction = Reflect.apply(Function.prototype.bind, Function.prototype.c
 
 const promiseThen = Promise.prototype.then;
 
-// A batch handler that rejects has the response it left pending closed, so its client is not left
-// waiting, and the rejection is passed on to unhandledRejection. As with await, a thenable's then
+// A route or upgrade handler that rejects has the response it left pending closed, so its client is
+// not left waiting, and the rejection is passed on to unhandledRejection. As with await, a thenable's then
 // is read once, and a then getter or call that throws counts as a rejection.
-function closeOnRejection(result: object, response: HttpResponse, h: Handle): void {
+function closeOnRejection(result: unknown, response: HttpResponse, h: Handle): void {
+	if ((typeof result !== 'object' || result === null) && typeof result !== 'function') {
+		return;
+	}
 	let then: unknown;
 	try {
 		then = (result as PromiseLike<unknown>).then;
@@ -571,18 +570,18 @@ native.init({
 		const request = new HttpRequest();
 		const previous = activeRequest;
 		activeRequest = request;
+		const response = openResponse(h);
+		let result: unknown;
 		try {
-			routes.handlers[routeId]!(openResponse(h), request);
+			result = routes.handlers[routeId]!(response, request);
 		} finally {
 			activeRequest = previous;
 		}
+		closeOnRejection(result, response, h);
 	},
 	requestBatch(routeId, h, method, url, query, headers, remoteAddress) {
 		const response = openResponse(h);
-		const result = batchRoutes.handlers[routeId]!(response, method, url, query, headers, remoteAddress);
-		if ((typeof result === 'object' && result !== null) || typeof result === 'function') {
-			closeOnRejection(result, response, h);
-		}
+		closeOnRejection(batchRoutes.handlers[routeId]!(response, method, url, query, headers, remoteAddress), response, h);
 	},
 	aborted(h) {
 		const response = liveResponse(h);
@@ -602,11 +601,13 @@ native.init({
 		const request = new HttpRequest();
 		const previous = activeRequest;
 		activeRequest = request;
+		let result: unknown;
 		try {
-			route.upgrade!(response, request, context);
+			result = route.upgrade!(response, request, context);
 		} finally {
 			activeRequest = previous;
 		}
+		closeOnRejection(result, response, h);
 	},
 	wsOpen(routeId, h) {
 		const route = wsRoutes.handlers[routeId]!;

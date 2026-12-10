@@ -146,7 +146,6 @@ jobs:
           read -r name archive < facade.txt
           .github/scripts/release-npm.sh publish "$name" "$VERSION" "$archive"
 
-      # The verify legs install it from the registry the moment this job ends.
       - name: Wait for the registry to serve the facade
         timeout-minutes: 15
         run: |

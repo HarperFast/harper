@@ -41,11 +41,12 @@ try {
 			renameSync(unpacked, join(app, 'node_modules', name));
 		}
 	} else {
-		const npm = run(
-			'npm',
-			['install', '--no-audit', '--no-fund', '--ignore-scripts', `@harperfast/uws@${source}`],
-			app
-		);
+		// The publish job saw the release served, but this runner may reach a registry edge that has not.
+		let npm = run('npm', ['install', '--no-audit', '--no-fund', '--ignore-scripts', `@harperfast/uws@${source}`], app);
+		for (let attempt = 1; npm.status !== 0 && /E404|ETARGET/.test(npm.stderr) && attempt < 10; attempt++) {
+			await new Promise((resolve) => setTimeout(resolve, 15_000));
+			npm = run('npm', ['install', '--no-audit', '--no-fund', '--ignore-scripts', `@harperfast/uws@${source}`], app);
+		}
 		check(npm.status === 0, `npm install @harperfast/uws@${source} failed: ${npm.stderr}`);
 	}
 
@@ -73,8 +74,8 @@ try {
 		app
 	);
 	check(
-		serve.stdout.trim() === 'served',
-		`serving through the installed package failed: ${serve.stdout}${serve.stderr}`
+		serve.status === 0 && serve.stdout.trim() === 'served',
+		`serving through the installed package failed (${serve.status ?? serve.signal}): ${serve.stdout}${serve.stderr}`
 	);
 
 	const checkout = run(process.execPath, ['--conditions=uws-checkout', '-e', "require('@harperfast/uws')"], app);
