@@ -84,15 +84,16 @@ function readPolicyDetails(summary: any, timeout: number): { policy: any } | { r
 function readActionsPolicies(repository: string): { policies: any[] } | { reason: string } {
 	const summaries: any[] = [];
 	let listed = false;
-	const deadline = Date.now() + POLICY_READ_MS;
-	const timeLeft = () => Math.min(GH_TIMEOUT_MS, deadline - Date.now());
+	const deadline = performance.now() + POLICY_READ_MS;
+	const timeLeft = () => Math.floor(Math.min(GH_TIMEOUT_MS, deadline - performance.now()));
 	const tooSlow = { reason: `reading them took over ${POLICY_READ_MS / 1000} seconds` };
 	for (let page = 1; page <= MAX_PAGES && !listed; page++) {
-		if (timeLeft() <= 0) return tooSlow;
+		const timeout = timeLeft();
+		if (timeout < 1) return tooSlow;
 		const result = gh(
 			['-H', API_VERSION_HEADER, `repos/${repository}/actions/policies?per_page=${PAGE_SIZE}&page=${page}`],
 			undefined,
-			timeLeft()
+			timeout
 		);
 		if ('reason' in result) return { reason: policyFailure(result) };
 		let body: any;
@@ -113,8 +114,9 @@ function readActionsPolicies(repository: string): { policies: any[] } | { reason
 	if (!listed) return { reason: `it lists more than ${MAX_PAGES * PAGE_SIZE} policies` };
 	const policies: any[] = [];
 	for (const summary of summaries) {
-		if (timeLeft() <= 0) return tooSlow;
-		const details = readPolicyDetails(summary, timeLeft());
+		const timeout = timeLeft();
+		if (timeout < 1) return tooSlow;
+		const details = readPolicyDetails(summary, timeout);
 		if ('reason' in details) return details;
 		policies.push(details.policy);
 	}
@@ -317,11 +319,12 @@ interface PlannedPolicy {
 	body: ActionsPolicyBody;
 	branch: string;
 	live: string | undefined;
-	patternAllows: boolean;
 }
 
 /** `unknown`: setup could not tell whether a policy allows the event, so neither success nor "blocked" is true. */
-export type PolicyOutcome = 'allowed' | 'blocked' | 'unknown';
+type PolicyOutcome = 'allowed' | 'blocked' | 'unknown';
+const outcomeWithout = (plan: PolicyPlan): PolicyOutcome =>
+	plan.action === 'unknown' || ('patternAllows' in plan && plan.patternAllows) ? 'unknown' : 'blocked';
 
 /**
  * The policy lets every job in the file run on `pull_request_target`, and setup's workflow check covers only the jobs
@@ -331,7 +334,7 @@ export type PolicyOutcome = 'allowed' | 'blocked' | 'unknown';
 function verifiedEvents(
 	setup: ActionsPolicySetup
 ):
-	| { events: string[]; branch: string; live?: string }
+	| { events: string[]; branch: string; live?: string; absent?: boolean }
 	| { reason: string; afterCommit?: boolean; liveUnread?: boolean } {
 	const { repository, workflow, checkoutWorkflow } = setup;
 	if (PATTERN_CHARACTERS.test(workflow)) {
@@ -361,7 +364,7 @@ function verifiedEvents(
 			liveUnread: true,
 		};
 	}
-	if ('absent' in onBranch) return { events, branch };
+	if ('absent' in onBranch) return { events, branch, absent: true };
 	if (normalized(onBranch.content) !== normalized(checkoutWorkflow)) {
 		return {
 			reason:
@@ -383,7 +386,7 @@ export async function prepareActionsPolicy(setup: ActionsPolicySetup): Promise<{
 	pending: boolean;
 	unknown?: 'opted-out' | 'unread';
 	afterCommit?: boolean;
-	live?: 'differs' | 'unread';
+	live?: 'absent' | 'differs' | 'unread';
 	visibilityUnknown?: boolean;
 }> {
 	const { repository, workflow } = setup;
@@ -417,25 +420,26 @@ export async function prepareActionsPolicy(setup: ActionsPolicySetup): Promise<{
 					PULL_REQUEST_TARGET,
 				];
 	const plan = planActionsPolicy(read.policies, repository.fullName, workflow, events);
+	const live =
+		'reason' in verified
+			? verified.afterCommit
+				? 'differs'
+				: verified.liveUnread
+					? 'unread'
+					: undefined
+			: verified.absent
+				? 'absent'
+				: undefined;
+	const onBranch = live ? { live: live as 'absent' | 'differs' | 'unread' } : {};
 	if (plan.action !== 'create') {
 		printPlan(repository, workflow, plan);
 		const unknown = plan.action === 'unknown' || (plan.action === 'conflict' && plan.patternAllows);
-		const live =
-			'reason' in verified && (verified.afterCommit ? 'differs' : verified.liveUnread ? 'unread' : undefined);
-		return {
-			pending: plan.action !== 'allowed',
-			...(unknown && { unknown: 'unread' as const }),
-			...(plan.action === 'allowed' && live && { live }),
-		};
+		return { pending: plan.action !== 'allowed', ...(unknown && { unknown: 'unread' as const }), ...onBranch };
 	}
-	const missing = plan.patternAllows ? { pending: true, unknown: 'unread' as const } : { pending: true };
+	const missing = { pending: true, ...(plan.patternAllows && { unknown: 'unread' as const }), ...onBranch };
 	if ('reason' in verified) {
 		printFallback(repository, workflow, verified.reason);
-		return {
-			pending: true,
-			afterCommit: verified.afterCommit,
-			...(plan.patternAllows && { unknown: 'unread' as const }),
-		};
+		return { ...missing, afterCommit: verified.afterCommit };
 	}
 	const body = previewActionsPolicy(workflow, verified.events);
 	if (repository.canAdminister === false) {
@@ -470,18 +474,17 @@ export async function prepareActionsPolicy(setup: ActionsPolicySetup): Promise<{
 	console.log(chalk.gray(`Setup will create the Actions event policy "${body.name}" once previews are enabled.`));
 	return {
 		...missing,
-		planned: { body, branch: verified.branch, live: verified.live, patternAllows: plan.patternAllows },
+		planned: { body, branch: verified.branch, live: verified.live },
 	};
 }
 
-/** Returns whether a policy now allows the event. */
+/** What the policies show once setup has tried to create one. */
 export function createActionsPolicy(
 	repository: GithubRepository,
 	workflow: string,
 	planned: PlannedPolicy
 ): PolicyOutcome {
 	const { body } = planned;
-	const missing: PolicyOutcome = planned.patternAllows ? 'unknown' : 'blocked';
 	const events = body.rules[0].parameters.allowed_events;
 	const replan = (): PolicyPlan | { readFailure: string } => {
 		const read = readActionsPolicies(repository.fullName);
@@ -496,8 +499,7 @@ export function createActionsPolicy(
 	}
 	if (before.action !== 'create') {
 		printPlan(repository, workflow, before);
-		if (before.action === 'allowed') return 'allowed';
-		return before.action === 'unknown' || before.patternAllows ? 'unknown' : 'blocked';
+		return before.action === 'allowed' ? 'allowed' : outcomeWithout(before);
 	}
 	// The trust policies pin the default branch setup started with, and pull_request_target runs from the current one.
 	const now = readDefaultBranch(repository.fullName);
@@ -510,7 +512,7 @@ export function createActionsPolicy(
 				: `Setup created none: ${repository.fullName}'s default branch changed from ${planned.branch} to ${now.branch} ` +
 						`while setup ran, and the trust policies pin ${planned.branch}. Run harper preview teardown, then setup again.`
 		);
-		return missing;
+		return outcomeWithout(before);
 	}
 	// Consent covered the events of the copy read then; one changed since may run on others.
 	const onBranch = readWorkflowOnBranch(repository.fullName, workflow, planned.branch);
@@ -521,7 +523,7 @@ export function createActionsPolicy(
 			workflow,
 			`Setup created none: ${workflow} on ${planned.branch} ${'reason' in onBranch ? `could not be read again (${onBranch.reason})` : 'changed while setup ran'}. Run setup again.`
 		);
-		return missing;
+		return outcomeWithout(before);
 	}
 	const result = gh(
 		['-H', API_VERSION_HEADER, '--method', 'POST', `repos/${repository.fullName}/actions/policies`, '--input', '-'],
@@ -556,5 +558,5 @@ export function createActionsPolicy(
 		return 'unknown';
 	}
 	printFallback(repository, workflow, why, body);
-	return missing;
+	return 'readFailure' in after ? outcomeWithout(before) : outcomeWithout(after);
 }

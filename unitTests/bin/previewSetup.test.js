@@ -590,9 +590,12 @@ describe('harper preview setup (harper#3609)', () => {
 		it('checks the build workflow that an edited preview workflow names (harper#5205 review)', async () => {
 			const edited = `# ours\n${starterPreviewWorkflow({ app: 'shop', branch: 'main', build: true })}`;
 			await writeFile(WORKFLOW, edited);
-			await assert.rejects(
-				setup({ write_workflow: undefined }),
-				/preview-build\.yaml is not in this checkout, so every preview would wait for a build that never runs\. Add \.github\/workflows\/preview-build\.yaml, or change the build_workflow of \.github\/workflows\/preview\.yaml\./
+			await setup({ write_workflow: undefined });
+			assert.strictEqual(
+				output.join('\n').split('\n').at(-1),
+				'  .github/workflows/preview.yaml deploys what .github/workflows/preview-build.yaml builds, and ' +
+					'.github/workflows/preview-build.yaml is not in this checkout: add it, or change the build_workflow of ' +
+					'.github/workflows/preview.yaml, or every preview waits for a build that never runs.'
 			);
 
 			output.length = 0;
@@ -613,6 +616,28 @@ describe('harper preview setup (harper#3609)', () => {
 			const text = output.join('\n');
 			assert.doesNotMatch(text, /can deploy previews/);
 			assert.match(text, /Setup could not tell which build workflow \.github\/workflows\/preview\.yaml deploys/);
+
+			output.length = 0;
+			await writeNpmApp(directory);
+			await writeFile(BUILD_WORKFLOW, starterBuildWorkflow({ branch: 'main', nvmrc: false }));
+			await writeFile(
+				WORKFLOW,
+				edited.replace(
+					'build_workflow: preview-build.yaml',
+					'build_workflow: preview-build.yaml\n          build_artifact: other-app'
+				)
+			);
+			await setup({ write_workflow: undefined });
+			assert.strictEqual(
+				output.join('\n').split('\n').at(-1),
+				'  .github/workflows/preview.yaml deploys the artifact other-app, and .github/workflows/preview-build.yaml ' +
+					'uploads preview-app: make them match, or every preview waits for an artifact that never comes.'
+			);
+
+			output.length = 0;
+			await writeFile(WORKFLOW, edited);
+			await setup({ write_workflow: undefined });
+			assert.match(output.join('\n').split('\n').at(-1), /✓ acme\/shop can deploy previews of shop to /);
 		});
 
 		it('keeps ending with what to change when it runs again over the build pair it wrote (harper#5205 review)', async () => {
@@ -1102,9 +1127,18 @@ describe('harper preview setup (harper#3609)', () => {
 		});
 
 		it('creates one for a starter written with credential=true when this run passes none', async () => {
-			await writeCheckoutWorkflow(starterPreviewWorkflow({ app: 'shop', branch: 'main', credential: true }));
+			const starter = starterPreviewWorkflow({ app: 'shop', branch: 'main', credential: true });
+			await writeCheckoutWorkflow(starter);
 			await setup({ write_workflow: undefined, actions_policy: true });
 			assert.ok(await wasPosted());
+			assert.strictEqual(
+				printed().split('\n').at(-1),
+				'  .github/workflows/preview.yaml is not on main yet: commit it there, since pull_request_target runs that copy.'
+			);
+
+			output.length = 0;
+			await fakeGh({ contents: starter });
+			await setup({ write_workflow: undefined, actions_policy: true });
 			assert.match(printed(), /✓ acme\/shop can deploy previews of shop to /);
 		});
 
@@ -1706,7 +1740,17 @@ describe('harper preview setup (harper#3609)', () => {
 				);
 
 				listed = held();
-				assert.match((await run()).split('\n').at(-1), /✓ acme\/shop can deploy previews of shop to /);
+				const heldLine = (await run()).split('\n').at(-1);
+				if (fetches) {
+					assert.strictEqual(
+						heldLine,
+						'  acme/shop is private, and setup did not check that .github/workflows/preview.yaml passes ' +
+							"credential: true to deploy-action, which fetches each PR's commit with the credential the cluster " +
+							'holds. Pass credential=false once you have checked it.'
+					);
+				} else {
+					assert.match(heldLine, /✓ acme\/shop can deploy previews of shop to /);
+				}
 			}
 
 			await fs.rm(path.join(directory, WORKFLOW));
