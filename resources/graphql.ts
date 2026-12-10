@@ -288,6 +288,7 @@ async function processGraphQLSchema(
 						// Boolean directive args arrive as actual booleans; tolerate string forms too.
 						if (typeDef.randomAccessFields !== undefined)
 							typeDef.randomAccessFields = typeDef.randomAccessFields === true || typeDef.randomAccessFields === 'true';
+						if (typeDef.sealed !== undefined) typeDef.sealed = typeDef.sealed === true || typeDef.sealed === 'true';
 						typeDef.expiration ??= null;
 						typeDef.eviction ??= null;
 						// schema is authoritative for the TTL and cacheControl: null (vs undefined) clears a removed directive on reload;

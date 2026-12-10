@@ -219,6 +219,24 @@ describe('@table settings re-assert on existing tables', () => {
 		assert.strictEqual(await acceptsUndeclaredProperty(Tbl, 2), true);
 	});
 
+	it('unseals on a quoted sealed: "false", and saves a boolean', async function () {
+		await loadGQLSchema(`
+		type NoPkSealOffQuoted @table(database: "settings_reassert", sealed: true) {
+			value: String
+		}`);
+		const Tbl = databases.settings_reassert.NoPkSealOffQuoted;
+		assert.strictEqual(await acceptsUndeclaredProperty(Tbl, 1), false);
+
+		await loadGQLSchema(`
+		type NoPkSealOffQuoted @table(database: "settings_reassert", sealed: "false") {
+			value: String
+		}`);
+		await commitCatalog(Tbl);
+		assert.strictEqual(primaryDescriptor(Tbl).sealed, false);
+		assert.strictEqual(Tbl.sealed, false);
+		assert.strictEqual(await acceptsUndeclaredProperty(Tbl, 2), true);
+	});
+
 	it('keeps sealed when a re-declaration drops @sealed', async function () {
 		await loadGQLSchema(`
 		type NoPkSealKept @table(database: "settings_reassert") @sealed {
