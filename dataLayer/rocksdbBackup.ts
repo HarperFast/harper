@@ -850,6 +850,26 @@ export async function restoreBackup(request: any) {
 	return restoreOnline(request, onlineOptions);
 }
 
+/** Publishes a proven staged archive as a database with no peers to diverge from: one this node does not have yet. */
+export function restoreStagedOnline(databaseName: string, databaseDir: string, staged: StagedRestoreSource) {
+	return restoreOnline(
+		{},
+		{
+			databaseName,
+			targetDatabase: databaseName,
+			inPlace: true,
+			databaseDir,
+			backupDir: backupDirForDatabase(databaseName),
+			allowEngineOnly: false,
+			acceptIncompatible: false,
+			acceptUnverifiedBlobs: false,
+			immutableSource: false,
+			staged,
+			checkPeers: false,
+		}
+	);
+}
+
 function restoreOnline(
 	request: any,
 	options: {
@@ -864,6 +884,7 @@ function restoreOnline(
 		acceptUnverifiedBlobs: boolean;
 		immutableSource: boolean;
 		staged?: StagedRestoreSource;
+		checkPeers?: boolean;
 	}
 ) {
 	const { databaseName, targetDatabase, inPlace, databaseDir, backupDir, requestedBackupId } = options;
@@ -882,7 +903,7 @@ function restoreOnline(
 		acceptIncompatible,
 		acceptUnverifiedBlobs,
 		immutableSource,
-		checkPeers: true,
+		checkPeers: options.checkPeers ?? true,
 		probeEngineLock: true,
 		jobId: currentJobId(),
 		requestedBy: request.hdb_user?.username,

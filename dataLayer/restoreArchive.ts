@@ -7,9 +7,11 @@ import { createReadStream, existsSync, statSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import type { Readable } from 'node:stream';
 import { ClientError } from '../utility/errors/hdbError.ts';
+import { JobCompletion } from '../server/jobs/deferredJobCompletion.ts';
 import logger from '../utility/logging/harper_logger.ts';
 import { OPERATIONS_ENUM } from '../utility/hdbTerms.ts';
 import { getDatabases, resolveDatabasePath } from '../resources/databases.ts';
+import { readSnapshotJoin, type SnapshotJoinIdentity } from '../resources/auditStore.ts';
 import { getBlobPathsForDatabaseName } from '../resources/blob.ts';
 import { assertNoReplicationPeers } from '../server/replicationMembership.ts';
 import { extractArchiveStream } from './archiveExtraction.ts';
@@ -35,11 +37,13 @@ import {
 import type { BackupArchiveManifest } from './backupArchiveManifest.ts';
 import { interruptedArchiveRestoreReceipt, readRestoreReceipt } from './restoreReceipt.ts';
 import { runRestoreChild } from './restoreChildRunner.ts';
+import { acquireRestoreLock, releaseRestoreLock, type RestoreLock } from './restoreMarker.ts';
 import {
 	admitOverEarlierReceipt,
 	finishOutstandingRestore,
 	publishRestore,
 	type StagedRestoreSource,
+	scanRestoreReceipts,
 } from './restorePublication.ts';
 import {
 	backupDirForDatabase,
@@ -281,7 +285,13 @@ function receiptOwnsStaging(databaseDir: string, stagingDir: string): boolean {
  * before a receipt names the area removes it; once one does, the receipt owns it.
  */
 export async function restoreStagedArchive<T>(
-	target: { databaseName: string; databaseDir: string; stagingId: string; acceptUnverifiedBlobs: boolean },
+	target: {
+		databaseName: string;
+		databaseDir: string;
+		stagingId: string;
+		acceptUnverifiedBlobs: boolean;
+		join?: SnapshotJoinIdentity;
+	},
 	publish: (staged: StagedRestoreSource) => Promise<T>
 ): Promise<T> {
 	const stagingDir = stagingDirFor(target.databaseDir, target.stagingId);
@@ -293,6 +303,7 @@ export async function restoreStagedArchive<T>(
 				stagingDir,
 				databaseName: target.databaseName,
 				acceptUnverifiedBlobs: target.acceptUnverifiedBlobs,
+				join: target.join,
 			});
 		}
 		return await publish({
@@ -403,4 +414,104 @@ export async function resumeArchiveRestoreOffline(databaseName: string) {
 			resume: true,
 		},
 	});
+}
+
+/** The destination is reserved by a restore that did not finish, so nothing else can create the database. */
+export class SnapshotJoinBlocked extends Error {}
+
+const joinArchiveLabel = (identity: SnapshotJoinIdentity) =>
+	`snapshot of ${identity.sourceName} for ${identity.nodeName}`;
+
+/** Databases an unfinished restore reserves. Throws when a receipt cannot be read: it reserves a database it cannot name. */
+export function databasesReservedByRestore(): string[] {
+	const reserved: string[] = [];
+	for (const { file, read } of scanRestoreReceipts()) {
+		if (read.kind === 'unreadable') throw new SnapshotJoinBlocked(`The restore receipt ${file} cannot be read`);
+		if (read.kind === 'valid' && read.receipt.state !== 'committed') reserved.push(read.receipt.database);
+	}
+	return reserved;
+}
+
+function restoreReserves(databaseDir: string): boolean {
+	const read = readRestoreReceipt(databaseDir);
+	return !(read.kind === 'absent' || (read.kind === 'valid' && read.receipt.state === 'committed'));
+}
+
+/**
+ * Only a joining node's bootstrap calls this: no operation reaches it. It keeps a database an earlier attempt
+ * joined from the same node and finishes one interrupted mid-install. A failure that leaves the destination
+ * reserved throws `SnapshotJoinBlocked`; any other leaves nothing there.
+ */
+export async function restoreJoinSnapshot(
+	databaseName: string,
+	archive: () => Readable | Promise<Readable>,
+	identity: SnapshotJoinIdentity
+): Promise<{ adopted: boolean; restart?: () => void }> {
+	const { databaseDir, blobRoots } = archiveTarget(databaseName);
+	const { restoreStagedOnline } = await import('./rocksdbBackup.ts');
+	// Held from the existence check until the publish, which takes the same lock itself and refuses a database
+	// created in the hand-off: a node its cluster already named replicates while the snapshot downloads.
+	let fence: RestoreLock | undefined;
+	const lowerFence = () => {
+		if (fence) releaseRestoreLock(fence);
+		fence = undefined;
+	};
+	const publish = async (staged: StagedRestoreSource) => {
+		try {
+			lowerFence();
+			const published = await restoreStagedOnline(databaseName, databaseDir, staged);
+			return published instanceof JobCompletion ? published.afterRecorded : undefined;
+		} catch (error) {
+			if (!restoreReserves(databaseDir)) throw error;
+			throw new SnapshotJoinBlocked(`The restore of '${databaseName}' did not finish: ${(error as Error).message}`, {
+				cause: error,
+			});
+		}
+	};
+	if (restoreReserves(databaseDir)) {
+		const interrupted = readRestoreReceipt(databaseDir);
+		const earlier = interrupted.kind === 'valid' ? interrupted.receipt : undefined;
+		if (!earlier || !interruptedArchiveRestoreReceipt(earlier) || earlier.restored_from !== joinArchiveLabel(identity))
+			throw new SnapshotJoinBlocked(`Database '${databaseName}' is reserved by a restore this clone did not start`);
+		const restart = await publish({
+			stagingDir: earlier.staging_dir!,
+			restoredFrom: earlier.restored_from,
+			archiveSha256: earlier.archive_sha256 ?? '',
+			resume: true,
+		});
+		return { adopted: true, restart };
+	}
+	const loaded = getDatabases()[databaseName];
+	const table: any = loaded && Object.values(loaded)[0];
+	const joined = table?.auditStore && readSnapshotJoin(table.auditStore);
+	if (joined?.source === identity.sourceName && joined.node === identity.nodeName) return { adopted: true };
+	const exists = () => new ClientError(`Database '${databaseName}' already exists here`, 409);
+	if (table) throw exists();
+	try {
+		fence = acquireRestoreLock(databaseDir);
+	} catch (error: any) {
+		if (error.statusCode === 409)
+			throw new ClientError(`Database '${databaseName}' is being created, restored or dropped here`, 409);
+		throw error;
+	}
+	try {
+		if (existsSync(databaseDir)) throw exists();
+		const stream = await archive();
+		// staging waits for its lock and budgets before it reads; a reset in that wait must not go unhandled
+		stream.on('error', () => {});
+		const { stagingDir } = await stageArchive(stream, {
+			databaseName,
+			databaseDir,
+			blobRoots,
+			acceptIncompatible: false,
+			restoredFrom: joinArchiveLabel(identity),
+		});
+		const restart = await restoreStagedArchive(
+			{ databaseName, databaseDir, stagingId: basename(stagingDir), acceptUnverifiedBlobs: false, join: identity },
+			(staged) => publish({ ...staged, newDatabaseOnly: true })
+		);
+		return { adopted: false, restart };
+	} finally {
+		lowerFence();
+	}
 }

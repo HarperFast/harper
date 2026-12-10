@@ -40,7 +40,7 @@ import {
 	answerMainThreadRequests,
 } from '../../server/threads/manageThreads.ts';
 import * as logger from '../../utility/logging/harper_logger.ts';
-import { exportIdMapping } from '../../resources/nodeIdMapping.ts';
+import { exportIdMapping, getThisNodeId } from '../../resources/nodeIdMapping.ts';
 import { registerShutdownDrain } from '../../components/shutdownDrain.ts';
 import { createBackoff } from './backoff.ts';
 import { cloneAttemptSource } from '../cloneNode/cloneAttempt.ts';
@@ -299,7 +299,7 @@ async function recordedOriginBound(database: string, origin: string): Promise<nu
 					if (isValidFloor(value)) bound = Math.max(bound, value);
 			}
 		}
-		if (id === 0) {
+		if (id === getThisNodeId(auditStore)) {
 			const copiedBound = catalog.getSync([recoveryBoundKey, database]);
 			bound = Math.max(bound, readOriginClosedFloor(auditStore), isValidFloor(copiedBound) ? copiedBound : 0);
 		}
@@ -553,7 +553,7 @@ async function enableOrigin(current: View, priorBound = 0): Promise<void> {
 					.map((Table) => [Table.tableId, Table])
 			);
 			let count = 0;
-			const entries = auditStore.getRange({ log: 0, start: 1 });
+			const entries = auditStore.getRange({ log: getThisNodeId(auditStore), start: 1 });
 			for (const entry of entries) {
 				if (typeof entry.type !== 'string')
 					throw new Error('Sharding origin initialization requires readable audit history');

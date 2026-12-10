@@ -37,6 +37,37 @@ export function assertStoredOwnNodeId(rootStore: any) {
 	const ownNodeId = ownNodeIdOf(record);
 	if (ownNodeId !== 0) refuseNameHeldByAnotherId(record.remoteNameToId, getThisNodeName(), ownNodeId);
 }
+export function mappedNames(stored: any): string[] {
+	return Object.keys((stored ? unpack(stored) : null)?.remoteNameToId ?? {});
+}
+/** Every id the mapping in `stored` names, and 0, which a database with no stored own id reads as its own. */
+export function mappedIds(stored: any): Set<number> {
+	return new Set<number>([0, ...Object.values<number>((stored ? unpack(stored) : null)?.remoteNameToId ?? {})]);
+}
+export function mintedIdOf(stored: any, nodeName: string): number | undefined {
+	const nameToId = (stored ? unpack(stored) : null)?.remoteNameToId;
+	return nameToId && Object.hasOwn(nameToId, nodeName) ? nameToId[nodeName] : undefined;
+}
+/**
+ * The mapping a copy of `sourceName`'s database holds once `nodeName` owns it: every name keeps its id, and
+ * `nodeName` takes the id the source already minted for it (a cluster names a joining node to its members
+ * before it clones), else one nothing in the copy carries. Throws when the copy cannot say which id is the
+ * source's.
+ */
+export function mappingForJoiningNode(stored: any, sourceName: string, nodeName: string) {
+	const record = stored ? unpack(stored) : null;
+	if (!record?.remoteNameToId) throw new Error('The copy has no node id mapping');
+	const sourceId = ownNodeIdOf(record);
+	const nameToId: Record<string, number> = record.remoteNameToId;
+	if (nameToId[sourceName] !== sourceId)
+		throw new Error(`The copy's own node id ${sourceId} is not mapped to ${sourceName}`);
+	const minted = mintedIdOf(stored, nodeName);
+	if (minted === sourceId) throw new Error(`Node name ${nodeName} holds the copy's own node id`);
+	const ownNodeId = minted ?? nextNodeId(nameToId);
+	if (ownNodeId > MAX_OWN_NODE_ID) throw new Error(`The copy has no node id left below ${MAX_OWN_NODE_ID}`);
+	nameToId[nodeName] = ownNodeId;
+	return { sourceId, ownNodeId, mapping: pack({ ...record, ownNodeId, nodeName }) };
+}
 function getIdMappingRecord(auditStore) {
 	const stored = auditStore.getBinary(REMOTE_NODE_IDS);
 	const idMappingRecord = (stored ? unpack(stored) : null) ?? { remoteNameToId: {} };

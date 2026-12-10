@@ -77,3 +77,34 @@ also sets the in-memory config Harper starts on in this process; a second write 
 **Where.** `configEntries.ts` (`cloneRootEntries`, `flatCopiedRoots`), `cloneNode.ts` `cloneConfig`; core
 `createConfigFile` refuses one of Harper's own roots as a root entry. Tests: `unitTests/cloneNode/configEntries.test.mjs`,
 `integrationTests/cloneNode/cloneNode.test.mjs`.
+
+## A clone restores the leader's snapshot only where a copy would have brought the same database
+
+**Invariant.** `cloneSnapshots` restores a `get_backup` archive of a database before `cloneSchemas` would
+create it empty, and only when the snapshot holds exactly what a base copy would deliver: every table
+replicates, the database is not sharded and does not exist here, and no route or node row limits what
+replicates (`routesRestrictReplication`). The restored database keeps the leader's
+node ids and takes a new one for this node (`stampSnapshotJoin`), so this node resumes from the leader below
+the leader's origin-closed floor instead of copying. The stamp writes a plain position and no certification
+mark; a route earns those by receiving. A refusal or failure leaves the database to the base copy, except one
+that leaves the destination reserved (`SnapshotJoinBlocked`): setup then stops before `setNode`, so the next
+start runs it again and finishes that restore.
+
+Nothing else creates a user database on the clone before that decision. `CLONE_SNAPSHOT_HOLD_ENV` is set
+before `main()` starts any worker and cleared right before the worker restart; while a thread holds it the
+`DB_SCHEMA` handler creates no new database (`cloneHoldsNewDatabases`). `restoreJoinSnapshot` also holds the
+database's restore lock from its existence check to the publish, which refuses a database that exists.
+
+**Why.** A base copy sends each row through replication, which for a large database takes hours
+(harper#5119). A snapshot carries `replicate: false` tables and the leader's own state as a node, which a
+copy never sends, so those refuse or are cleared (`LEADER_OWN_KEYS`, `SHARDING_KEYS`). A position this node
+did not earn by receiving proves nothing about what another route covers, so the nodes already in the cluster
+still copy from the clone. A cluster can name a joining node to it before it clones (Fabric does), and its
+workers then replicate at once: a row copy that created the database first would have the restore replace
+it under open sessions.
+
+**Where.** `snapshotClone.ts` (`snapshotCloneRefusal`, `snapshotJoinIdentity`), `cloneNode.ts`
+`cloneSnapshots`, `cloneAttempt.ts` (`cloneHoldsNewDatabases`); core `restoreJoinSnapshot` and
+`stampSnapshotJoin`, which no operation reaches. Tests: `unitTests/cloneNode/snapshotClone.test.mjs`,
+`integrationTests/cloneNode/cloneSnapshot.test.mjs`; core
+`unitTests/resources/snapshotJoin.test.js`, `unitTests/dataLayer/restoreJoinSnapshot.test.js`.

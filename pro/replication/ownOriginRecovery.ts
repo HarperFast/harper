@@ -167,14 +167,15 @@ export function nextEpoch(
 
 function peersWithCursors(dbisDB: any, auditStore: any): string[] {
 	const names = new Set<string>();
+	const ownName = getThisNodeName();
 	for (const { key } of dbisDB.getRange({
 		start: Symbol.for('seq'),
 		end: [Symbol.for('seq'), Buffer.from([0xff])],
 	})) {
 		const id = key?.[1];
-		if (typeof id !== 'number' || id === 0) continue;
+		if (typeof id !== 'number') continue;
 		const name = getNodeNameForId(auditStore, id, true);
-		if (name) names.add(name);
+		if (name && name !== ownName) names.add(name);
 	}
 	return [...names];
 }

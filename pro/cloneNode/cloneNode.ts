@@ -19,7 +19,7 @@ import yaml from 'yaml';
 import * as envMgr from '../../utility/environment/environmentManager.js';
 import * as logger from '../../utility/logging/harper_logger.js';
 import { isHdbInstalled } from '../../utility/installation.js';
-import { PRODUCT_NAME } from '../../utility/packageUtils.js';
+import { PRODUCT_NAME, packageJson } from '../../utility/packageUtils.js';
 import { getConfiguration, flattenConfig, createConfigFile, updateConfigValue } from '../../config/configUtils.js';
 import { composeConfigFromEnv } from '../../config/harperConfigEnvVars.ts';
 import assignCMDENVVariables from '../../utility/assignCmdEnvVariables.js';
@@ -40,12 +40,20 @@ import {
 import { fetchJWTKeyWithRetry } from './jwtKeyClone.ts';
 import { ApplicationCloneError, cloneFilesystemOnlyApplications, streamsPackages } from './applicationClone.ts';
 import { postToLeader, readPackageResponse, type LeaderHTTPTarget } from './leaderHTTP.ts';
+import {
+	leaderSnapshotJoins,
+	requestLeaderSnapshot,
+	routesRestrictReplication,
+	snapshotCloneRefusal,
+	snapshotJoinIdentity,
+} from './snapshotClone.ts';
 import { LEADER_PACKAGE_DEADLINE_MS, LEADER_REQUEST_DEADLINE_MS, requestLeader } from './leaderRequest.ts';
 import { assertResumedShard, chooseCloneShard, CloneShardRefusedError, requireLeaderMaps } from './cloneShard.ts';
 import { cloneSSHKeysFromLeader } from './sshKeyClone.ts';
 import { monitorSyncLoop } from './syncMonitor.ts';
 import {
 	CLONE_COPY_FAILURE_MESSAGE,
+	CLONE_SNAPSHOT_HOLD_ENV,
 	CLONE_COMPLETION_GRACE_MS,
 	CLONE_COMPLETED_AT_ENV,
 	cloneAttemptPath as cloneAttemptFilePath,
@@ -83,6 +91,7 @@ import {
  *   a spare shard owning no slots
  * - CLONE_SSH_KEYS: Clone SSH keys from leader (default: true)
  * - CLONE_JWT_KEYS: Clone JWT keys from leader (default: true)
+ * - CLONE_SKIP_SNAPSHOT: Copy every database row by row instead of restoring the leader's snapshot (default: false)
  * - ALLOW_SELF_SIGNED: Allow self-signed certificates to be used for authentication (default: false)
  * - CLONE_SYNC_TIMEOUT: Sync stall timeout in milliseconds — the clone fails only if no replication
  *   data arrives for this long, not on total elapsed time. Intended for minutes-scale values;
@@ -189,6 +198,7 @@ const replicationPort: string =
 const requestedShard: string | undefined = values['shard'] || process.env.CLONE_SHARD;
 const skipSSHKeys: boolean = values['skip-ssh-keys'] ?? process.env.CLONE_SKIP_SSH_KEYS === 'true';
 const skipJWTKeys: boolean = values['skip-jwt-keys'] ?? process.env.CLONE_SKIP_JWT_KEYS === 'true';
+const skipSnapshot: boolean = process.env.CLONE_SKIP_SNAPSHOT === 'true';
 const forceClone: boolean = values['force-clone'] ?? process.env.FORCE_CLONE === 'true';
 const allowSelfSigned: boolean = values['allow-self-signed'] ?? process.env.ALLOW_SELF_SIGNED === 'true';
 const nodeHostname: string =
@@ -299,6 +309,10 @@ export async function cloneNode(): Promise<void> {
 	// cluster key cloned later by cloneEnvSecretsKeys.
 	const { setCloneBootstrapInProgress } = await import('../security/custodyState.js');
 	setCloneBootstrapInProgress(true);
+
+	// Before any worker exists: one started without it copies a database the snapshot step is still deciding on.
+	if (!usingCertAuth && !skipSnapshot && !(resumeMarker?.replicationEstablished && resumeMarker.shardAware))
+		process.env[CLONE_SNAPSHOT_HOLD_ENV] = '1';
 
 	// Start Harper to prepare for clone operations
 	const { main } = await import('../../bin/run.js');
@@ -497,9 +511,6 @@ async function establishReplicationSetup(syncStartedAt: number, priorMarker?: Sy
 		leaderReplicationURL = refinedLeaderReplicationURL;
 	}
 
-	// Clone applications that are deployed on the leader but not referenced in harper-config
-	await cloneApplications();
-
 	// Pre-create the leader's user databases (and any tables we don't already have locally) on
 	// this clone *before* establishing replication. Replication subscriptions are only set up for
 	// databases that already exist locally — see `forEachReplicatedDatabase` in
@@ -514,9 +525,23 @@ async function establishReplicationSetup(syncStartedAt: number, priorMarker?: Sy
 	// auth has no way to talk to the leader before replication is up, so we skip there and rely on
 	// the existing self-bootstrap (cert-auth users are bootstrapping inside an already-clustered
 	// environment that has the cluster CA chain).
-	if (!usingCertAuth) {
-		await cloneSchemas(shardedDatabases);
-	}
+	// with certificate auth nothing is restored, but a restore an earlier credential attempt left unfinished still stops setup
+	const { getHDBNodeTable } = await import('../replication/knownNodes.ts');
+	const restrictedRoutes =
+		!usingCertAuth &&
+		[
+			leaderConfigData.replication?.routes,
+			envMgr.get(CONFIG_PARAMS.REPLICATION_ROUTES),
+			// every row, not only the nodes the leader is connected to, which is all its status lists
+			await leaderNodeRows(),
+			Array.from(getHDBNodeTable().search([])),
+		].some(routesRestrictReplication);
+	await cloneSnapshots(usingCertAuth ? undefined : leaderStatus?.node_name, shardedDatabases, restrictedRoutes);
+
+	// After the snapshots: an application's schema would create its database first, and a retried attempt
+	// would then find it existing and copy it.
+	await cloneApplications();
+	if (!usingCertAuth) await cloneSchemas(shardedDatabases);
 
 	// Base set node request
 	type SetNodeRequest = {
@@ -561,8 +586,14 @@ async function establishReplicationSetup(syncStartedAt: number, priorMarker?: Sy
 
 	// Restarting workers to ensure new configuration it loaded.
 	log('Restarting workers to apply new configuration');
+	// Not before: a worker started while setup can still fail would create the databases the next start's
+	// snapshot needs absent.
+	delete process.env[CLONE_SNAPSHOT_HOLD_ENV];
 	const { restartWorkers } = await import('../../server/threads/manageThreads.js');
-	await restartWorkers();
+	const restarted = await restartWorkers();
+	// a worker kept from before the restart still holds new databases off, and would after the join
+	if (restarted?.workersKeptOnOldCode || restarted?.replacementsNotStarted)
+		throw new Error('Not every worker restarted after cloning; restart this node to finish the clone');
 
 	// Dynamically importing setNode because it was causing early usage of rootpath var install before it was initialized.
 	const { setNode } = await import('../replication/setNode.js');
@@ -1328,6 +1359,108 @@ async function cloneApplications(): Promise<void> {
 		},
 		log,
 	});
+}
+
+/**
+ * Must run before `cloneSchemas` creates the databases empty. A database it does not restore is left to the base
+ * copy, unless the restore left it reserved: then setup stops, and the next start finishes that restore.
+ */
+/** The leader's `hdb_nodes` rows; a leader that cannot list them reads as restricted, so nothing is restored. */
+async function leaderNodeRows(): Promise<unknown[]> {
+	try {
+		const rows = await leaderRequest({
+			operation: OPERATIONS_ENUM.SEARCH_BY_VALUE,
+			database: SYSTEM_SCHEMA_NAME,
+			table: 'hdb_nodes',
+			search_attribute: 'name',
+			search_value: '*',
+			get_attributes: ['*'],
+		});
+		if (Array.isArray(rows)) return rows;
+	} catch (error) {
+		log(`Could not read the leader's node rows (${error}); copying instead of restoring snapshots`);
+	}
+	return [{ replicates: false }];
+}
+
+async function cloneSnapshots(
+	leaderName: unknown,
+	shardedDatabases: readonly string[],
+	restrictedRoutes: boolean
+): Promise<void> {
+	const { restoreJoinSnapshot, databasesReservedByRestore, SnapshotJoinBlocked } =
+		await import('../../dataLayer/restoreArchive.ts');
+	const { getThisNodeName } = await import('../../server/nodeName.ts');
+	const finish = (dbName: string, restart: (() => void) | undefined) => {
+		if (!restart) return;
+		restart();
+		throw new Error(`Restarting to load the components an interrupted restore of '${dbName}' kept off`);
+	};
+	// before anything below can skip it: nothing else finishes a restore an earlier attempt left reserving a database
+	for (const dbName of databasesReservedByRestore()) {
+		if (typeof leaderName !== 'string' || !leaderName)
+			throw new SnapshotJoinBlocked(`Database '${dbName}' is reserved by an unfinished restore`);
+		const { restart } = await restoreJoinSnapshot(
+			dbName,
+			() => Promise.reject(new SnapshotJoinBlocked(`Database '${dbName}' is reserved by an unfinished restore`)),
+			snapshotJoinIdentity(leaderName, getThisNodeName())
+		);
+		log(`Finished the interrupted restore of database '${dbName}' from the leader's snapshot`);
+		finish(dbName, restart);
+	}
+	if (skipSnapshot || typeof leaderName !== 'string' || !leaderName) return;
+	if ((process.env.HARPER_STORAGE_ENGINE || envMgr.get(CONFIG_PARAMS.STORAGE_ENGINE)) === 'lmdb') return;
+	const version = await leaderVersion();
+	if (!leaderSnapshotJoins(version, packageJson.version)) {
+		log(`Databases are copied, not restored from a snapshot: the leader runs ${version ?? 'an unknown release'}`);
+		return;
+	}
+	let allDb: Record<string, any>;
+	try {
+		allDb = await leaderRequest({ operation: OPERATIONS_ENUM.DESCRIBE_ALL });
+	} catch (err) {
+		log(`Could not describe the leader's databases to clone from a snapshot (${err}); copying instead`);
+		return;
+	}
+	const { databases } = await import('../../resources/databases.ts');
+	const { readSnapshotJoin } = await import('../../resources/auditStore.ts');
+	const identity = snapshotJoinIdentity(leaderName, getThisNodeName());
+	for (const dbName of Object.keys(allDb ?? {})) {
+		const describe = allDb[dbName];
+		if (!describe || typeof describe !== 'object' || dbName === SYSTEM_SCHEMA_NAME) continue;
+		if (!isReplicatedDatabase(dbName)) continue;
+		const refusal = snapshotCloneRefusal({
+			describe,
+			sharded: shardedDatabases.includes(dbName),
+			existsLocally: Object.keys(databases[dbName] ?? {}).length > 0,
+			restrictedRoutes,
+		});
+		const loaded: any = Object.values(databases[dbName] ?? {})[0];
+		const joined = loaded?.auditStore && readSnapshotJoin(loaded.auditStore);
+		if (joined?.source === identity.sourceName && joined.node === identity.nodeName) {
+			log(`Database '${dbName}' was already restored from the leader's snapshot`);
+			continue;
+		}
+		if (refusal) {
+			log(`Database '${dbName}' is not restored from a snapshot: ${refusal}`);
+			continue;
+		}
+		const started = Date.now();
+		let restart: (() => void) | undefined;
+		try {
+			const restored = await restoreJoinSnapshot(
+				dbName,
+				() => requestLeaderSnapshot(leaderHTTPTarget(), dbName),
+				identity
+			);
+			log(`Restored database '${dbName}' from the leader's snapshot in ${Date.now() - started}ms`);
+			restart = restored.restart;
+		} catch (err) {
+			if (err instanceof SnapshotJoinBlocked) throw err;
+			log(`Could not restore database '${dbName}' from the leader's snapshot (${err}); copying instead`, 'error');
+		}
+		finish(dbName, restart);
+	}
 }
 
 /**

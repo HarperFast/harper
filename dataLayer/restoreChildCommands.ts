@@ -6,7 +6,13 @@ import { initSync, setProperty } from '../utility/environment/environmentManager
 import { CONFIG_PARAMS } from '../utility/hdbTerms.ts';
 import { ClientError } from '../utility/errors/hdbError.ts';
 import { isUnsupportedSyncError } from '../utility/fsync.ts';
-import { getDatabaseGeneration, stampDatabaseDirectory } from '../resources/auditStore.ts';
+import {
+	getDatabaseGeneration,
+	SnapshotJoinRefused,
+	stampDatabaseDirectory,
+	stampSnapshotJoin,
+	type SnapshotJoinIdentity,
+} from '../resources/auditStore.ts';
 import {
 	openRestoredGeneration,
 	closeRestoredGeneration,
@@ -442,6 +448,8 @@ interface ProveStagedArgs {
 	stagingDir: string;
 	databaseName: string;
 	acceptUnverifiedBlobs?: boolean;
+	/** The archive is another node's database and this node joins its cluster from it. */
+	join?: SnapshotJoinIdentity;
 }
 
 /**
@@ -460,6 +468,14 @@ async function proveStaged(args: ProveStagedArgs): Promise<Pick<StagedRecord, 'g
 		throw new ClientError('The archive holds no Harper database (it has no RocksDB CURRENT file)');
 	}
 	await validateTransactionLogs(databasePath);
+	if (args.join) {
+		try {
+			await stampSnapshotJoin(databasePath, args.join);
+		} catch (error) {
+			if (error instanceof SnapshotJoinRefused) throw new ClientError(error.message, 409);
+			throw error;
+		}
+	}
 	const generation = await stampDatabaseDirectory(databasePath, { carriesLog: true });
 	const proveArgs: ApplyAndProveArgs = {
 		databaseName: args.databaseName,

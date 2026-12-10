@@ -106,6 +106,8 @@ export interface StagedRestoreSource {
 	resume?: boolean;
 	/** Made with `exclude_blobs`: the swap installs the engine part alone, admitted by `allow_engine_only`. */
 	engineOnly?: boolean;
+	/** Refuse a target that exists: the archive is a database this node joins with, never a replacement. */
+	newDatabaseOnly?: boolean;
 }
 
 /**
@@ -389,6 +391,8 @@ async function claimStagedSource(request: PublishRestoreRequest): Promise<Claime
 			});
 			return;
 		}
+		if (staged.newDatabaseOnly && existsSync(databaseDir))
+			throw new ClientError(`Database '${targetDatabase}' was created while its snapshot was restored`, 409);
 		const earlier = admitOverEarlierReceipt(databaseDir, targetDatabase, request.route);
 		const inherited = new Set(
 			[

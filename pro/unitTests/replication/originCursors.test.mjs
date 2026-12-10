@@ -63,6 +63,26 @@ describe('buildOriginCursorVector', () => {
 		assert.deepStrictEqual(buildOriginCursorVector(rows, 1, nameForId, isMember), { peer: T - 1, relayed: T - 2 });
 	});
 
+	it('leaves out this node by its stored id, and sends the origin that holds id 0', () => {
+		// a node that joined from a copy of `self`'s database: `self` is the peer at id 0, this node is id 4
+		const rows = new Map([
+			[
+				0,
+				{
+					seqId: T,
+					nodes: [
+						{ id: 0, originLogKey: T - 1 },
+						{ id: 2, originLogKey: T - 2 },
+						{ id: 4, originLogKey: T - 3 },
+					],
+				},
+			],
+			[4, { seqId: T, nodes: [{ id: 4, originLogKey: T - 4 }] }],
+		]);
+		const vector = buildOriginCursorVector(rows, 0, nameForId, isMember, false, undefined, undefined, undefined, 4);
+		assert.deepStrictEqual(vector, { self: T - 1, relayed: T - 2 });
+	});
+
 	it("seeds a removed origin from its own connection's row: its own-origin cursor, else seqId", () => {
 		const withOwnCursor = new Map([
 			[1, { seqId: T, nodes: [] }],

@@ -286,6 +286,7 @@ import { FrameWriter } from './frameWriter.ts';
 import { isExplicitDatabaseSubscription, tableReplicates } from './replicatedDatabases.ts';
 import {
 	cloneAttemptSource,
+	cloneHoldsNewDatabases,
 	liveCloneAttempt,
 	reportCloneCopyFailure as postCloneCopyFailure,
 } from '../cloneNode/cloneAttempt.ts';
@@ -4463,7 +4464,8 @@ export function buildOriginCursorVector(
 	/** Called with each origin resumed floor-only (a level-2 row on a level-2 route), its start and generation. */
 	floorOnly?: (originId: number, start: number, generation: string) => void,
 	/** Highest copied record version per origin from an audit-less base copy; a floor at or below it must not resume floor-only. */
-	minFloorOnlyStart?: ReadonlyMap<number, number>
+	minFloorOnlyStart?: ReadonlyMap<number, number>,
+	ownId = 0
 ): Record<string, number> {
 	const cursorOf = (node: any, allowFloorOnly: boolean, member: boolean): number | undefined => {
 		const position = isValidFrameTxnLogKey(node?.originLogKey) ? node.originLogKey : undefined;
@@ -4490,14 +4492,14 @@ export function buildOriginCursorVector(
 	const cursors = new Map<string, number>();
 	const peerNodes = seqRows.get(peerId)?.nodes;
 	for (const node of Array.isArray(peerNodes) ? peerNodes : []) {
-		if (!node || typeof node !== 'object' || node.id === 0 || (admits && !admits(peerId, node.id))) continue;
+		if (!node || typeof node !== 'object' || node.id === ownId || (admits && !admits(peerId, node.id))) continue;
 		const name = nameForId(node.id);
 		if (name === undefined) continue;
 		const cursor = cursorOf(node, true, isMember(name));
 		if (cursor !== undefined) cursors.set(name, cursor);
 	}
 	for (const [id, row] of seqRows) {
-		if (id === peerId || id === 0 || (admits && !admits(id, id))) continue;
+		if (id === peerId || id === ownId || (admits && !admits(id, id))) continue;
 		const name = nameForId(id);
 		if (name === undefined || cursors.has(name) || isMember(name)) continue;
 		const ownNodes = Array.isArray(row.nodes) ? row.nodes : [];
@@ -4547,8 +4549,12 @@ export interface OwnOriginRecoveryRange {
 }
 
 // replication/DESIGN.md note 39: re-applying a held own write would log it again under a fresh local key
-export function isHeldOwnWrite(held: { version?: number; nodeId?: number } | undefined, version: number): boolean {
-	return held !== undefined && held.version === version && !held.nodeId;
+export function isHeldOwnWrite(
+	held: { version?: number; nodeId?: number } | undefined,
+	version: number,
+	ownId = 0
+): boolean {
+	return held !== undefined && held.version === version && (held.nodeId ?? 0) === ownId;
 }
 
 const ownMessageIdentity = (tableId: number, id: any, version: number) =>
@@ -8368,6 +8374,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	// already-applied tail and we drop its entry so nothing newer is ever treated as a duplicate.
 	// Keyed by the *local* node id (matching `event.nodeId` = remoteShortIdToLocalId.get(...)).
 	const leadingDupCursorByNode: Map<number, number> = new Map();
+	let ownNodeIdStore: any;
+	let ownNodeId: number | undefined;
 
 	/**
 	 * Decide whether an incoming record is a *provably-already-applied* leading duplicate that can be
@@ -8847,6 +8855,15 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									frameRetires(pendingMarkers, tableDefinition)
 								) {
 									refuseDeadDefinition(newDatabaseName, tableDefinition, 'DB_SCHEMA');
+									continue;
+								}
+								if (newDatabaseName !== 'system' && !databases[newDatabaseName] && cloneHoldsNewDatabases()) {
+									logger.info?.(
+										connectionId,
+										'Not creating database',
+										newDatabaseName,
+										'until this clone has decided on its snapshot'
+									);
 									continue;
 								}
 								try {
@@ -9690,7 +9707,13 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									nodeId: entry.nodeId,
 									// the writer by name: the reader's retrieval socket has no map for this node's ids, and an
 									// id this node cannot name is left unnamed rather than claimed
-									originNode: entry.nodeId ? getNodeNameForId(table.auditStore, entry.nodeId, true) : server.hostname,
+									originNode:
+										(entry.nodeId ?? 0) ===
+										(ownNodeIdStore === table.auditStore && ownNodeId !== undefined
+											? ownNodeId
+											: getThisNodeId(table.auditStore))
+											? server.hostname
+											: getNodeNameForId(table.auditStore, entry.nodeId ?? 0, true),
 									user: entry.user,
 								};
 								// every uncertified answer encodes as before
@@ -11440,11 +11463,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 																.includes(remoteNodeName)
 														)
 															continue;
-														// same origin normalization as recordNodeId below: undefined means we authored it
-														if (
-															withheldOriginNodeId !== undefined &&
-															(entry.nodeId ?? nodeId) === withheldOriginNodeId
-														) {
+														// same origin normalization as recordNodeId below: a row with no id reads as id 0
+														if (withheldOriginNodeId !== undefined && (entry.nodeId ?? 0) === withheldOriginNodeId) {
 															withheldRecordCount++;
 															continue;
 														}
@@ -11460,8 +11480,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 														// The record's ORIGIN, not ours: stamping a copy with the copier's id
 														// re-attributes every copied record, so it can never tie against its true
 														// origin on the follower. `entry.nodeId` is this node's local id for that
-														// origin (undefined/0 = us) — the same id space the wire uses.
-														const recordNodeId = entry.nodeId ?? nodeId;
+														// origin (absent reads as 0, as the encoder writes it) — the same id space the wire uses.
+														const recordNodeId = entry.nodeId ?? 0;
 														const copyTxnLogKey = getCopyTxnLogKey(entry, auditStore, table.tableId, recordNodeId);
 														const isReplica = Boolean(entry.metadataFlags & REPLICA);
 														const isStub = Boolean(entry.metadataFlags & (INVALIDATED | REPLICA));
@@ -12006,6 +12026,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			// Read only after proving the header is there: a body shorter than its own 8-byte header is
 			// malformed, and getFloat64 would throw a RangeError past every graceful path below.
 			const frameTxnLogKey = body.byteLength >= 8 ? decoder.getFloat64(0) : NaN;
+			if (ownNodeIdStore !== auditStore || ownNodeId === undefined) {
+				ownNodeIdStore = auditStore;
+				ownNodeId = getThisNodeId(auditStore);
+			}
 			if (!isValidFrameTxnLogKey(frameTxnLogKey)) {
 				// Hold rather than skip, as the missing-table-decoder path does: nothing durable or
 				// status-visible has moved yet, so closing leaves the cursor where it was and the peer
@@ -12050,7 +12074,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						continue;
 					}
 					const Table = tableDecoder?.table;
-					if (Table?.residency && origin === 0 && isResidencyRecord(record.type)) {
+					if (Table?.residency && origin === ownNodeId && isResidencyRecord(record.type)) {
 						if (!messageIsCopyFrame || !isValidRecordVersion(record.version)) {
 							recordAction(true, DECODE_HOLD_METRIC, databaseName + '.self-origin');
 							recordShardingWait(databaseName, getThisNodeName(), true);
@@ -12171,6 +12195,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					return;
 				}
 				const localSourceNodeId = translateOrigin(auditRecord.nodeId);
+				const fromThisNode = localSourceNodeId === ownNodeId;
 				if (localSourceNodeId === undefined) {
 					// past the per-connection cap, or not an id at all: hold rather than mint without bound
 					recordAction(true, DECODE_HOLD_METRIC, databaseName + '.origin');
@@ -12379,11 +12404,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					}
 				}
 				if (
-					localSourceNodeId === 0 &&
+					fromThisNode &&
 					ownOriginRecoveryRequested !== undefined &&
 					!messageIsCopyFrame &&
 					!(auditRecord.extendedType & HAS_BLOBS) &&
-					(isHeldOwnWrite(readLocalEntry(tableDecoder, id), auditRecord.version) ||
+					(isHeldOwnWrite(readLocalEntry(tableDecoder, id), auditRecord.version, localSourceNodeId) ||
 						(auditRecord.type === 'message' &&
 							isHeldOwnMessage(
 								(frameOwnMessages ??= ownMessagesLoggedAt(auditStore, frameTxnLogKey)),
@@ -12399,7 +12424,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					messageIsCopyFrame &&
 					copyApplyActive() &&
 					(frameTxnLogKey < copyModeStartTime ||
-						(tableDecoder.table?.residency && localSourceNodeId === 0) ||
+						(tableDecoder.table?.residency && fromThisNode) ||
 						(STORAGE_IS_ROCKSDB && auditRecord.type === 'invalidate'));
 				event = undefined; // reset before each decode attempt
 				let receivedBlobs: any[] | undefined;
@@ -12605,7 +12630,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				// clone Available with rows still uncopied. The watermark is advanced to copyStartTime by the
 				// single end_txn after the whole copy (the REMOTE_SEQUENCE_UPDATE branch above).
 				// this node's own writes returned after a restart carry its clock, not the sender's position
-				if (!inCopyMode && !recordedFrameTxnLogKey && localSourceNodeId !== 0) {
+				if (!inCopyMode && !recordedFrameTxnLogKey && !fromThisNode) {
 					recordedFrameTxnLogKey = true;
 					replicationSharedStatus[RECEIVED_VERSION_POSITION] = Math.max(
 						// the sender's log position, the same domain lastSequenceIdReceived reports
@@ -13909,7 +13934,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							optimisticCertifiedOrigins.set(originId, { start, generation });
 						}
 					: undefined,
-				maxCopiedVersionByOrigin
+				maxCopiedVersionByOrigin,
+				getThisNodeId(store)
 			);
 		} catch (error) {
 			// Without cursors every unlisted origin starts at 0, as it would without the capability.
