@@ -129,18 +129,30 @@ function assertBlobs(node, leader) {
 	deepEqual(blobFiles(node), held);
 }
 
-function waitForSameRows(nodes, expected, description) {
-	return waitForCondition(
-		async () => {
-			for (const node of nodes) {
-				const found = await rows(node).catch(() => undefined);
-				if (!found || found.size !== expected.size) return false;
-				for (const [id, value] of expected) if (found.get(id) !== value) return false;
-			}
-			return true;
-		},
-		{ timeoutMs: 120_000, pollMs: 1_000, description }
-	);
+async function waitForSameRows(nodes, expected, description) {
+	let differences = [];
+	try {
+		await waitForCondition(
+			async () => {
+				differences = [];
+				for (const node of nodes) {
+					const found = await rows(node).catch(() => undefined);
+					if (!found) {
+						differences.push(`${node.hostname}: unreadable`);
+						continue;
+					}
+					for (const [id, value] of expected)
+						if (found.get(id) !== value) differences.push(`${node.hostname}: ${id} is ${found.get(id)}, not ${value}`);
+					for (const id of found.keys())
+						if (!expected.has(id)) differences.push(`${node.hostname}: ${id} is unexpected`);
+				}
+				return differences.length === 0;
+			},
+			{ timeoutMs: 120_000, pollMs: 1_000, description }
+		);
+	} catch (error) {
+		throw new Error(`${error.message}: ${differences.slice(0, 20).join('; ')}`, { cause: error });
+	}
 }
 
 suite('Clone Node - restores the leader’s snapshot (harper#5119)', { timeout: 600_000 }, (ctx) => {
