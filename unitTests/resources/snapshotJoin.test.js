@@ -138,7 +138,13 @@ describe('Joining a cluster from a copy of another node’s database', function 
 	it('gives the joining node its own id and log, and keeps every row and entry the source’s', async () => {
 		const copy = await sourceCopy();
 		const joined = await stampSnapshotJoin(copy.path, identity());
-		assert.deepStrictEqual(joined, { source: SOURCE, sourceId: 0, ownNodeId: copy.peerId + 1, floor: copy.floor });
+		assert.deepStrictEqual(joined, {
+			source: SOURCE,
+			node: JOINER,
+			sourceId: 0,
+			ownNodeId: copy.peerId + 1,
+			floor: copy.floor,
+		});
 		assert.deepStrictEqual(logNames(copy.name), [PEER, SOURCE]);
 		await stampDatabaseDirectory(copy.path, { carriesLog: true });
 
@@ -244,7 +250,7 @@ describe('Joining a cluster from a copy of another node’s database', function 
 		assert.strictEqual(dbis.getSync([NODE_LOCAL, PEER]), undefined);
 	});
 
-	it('is the same join when run again, and refuses another source', async () => {
+	it('is the same join when run again, and refuses a source the copy is not of', async () => {
 		const copy = await sourceCopy();
 		const first = await stampSnapshotJoin(copy.path, identity());
 		assert.deepStrictEqual(await stampSnapshotJoin(copy.path, identity()), first);

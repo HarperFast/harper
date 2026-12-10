@@ -40,8 +40,8 @@ describe('leaderSnapshotJoins', () => {
 	for (const [leader, own, expected] of [
 		['5.5.0', '5.5.0', true],
 		['5.5.0', '5.5.3', true],
-		['5.6.1', '5.5.3', true],
-		['6.0.0', '5.5.3', true],
+		['5.6.1', '5.5.3', false],
+		['6.0.0', '5.5.3', false],
 		['5.5.0-beta.2', '5.5.0', true],
 		['5.4.9', '5.5.0', false],
 		['4.7.39', '5.5.0', false],

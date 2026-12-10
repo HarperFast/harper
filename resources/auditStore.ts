@@ -1991,6 +1991,7 @@ export async function stampDatabaseDirectory(
 		database.close();
 	}
 }
+
 const SNAPSHOT_JOIN_KEY = Symbol.for('snapshot-join');
 const SEQ_KEY = Symbol.for('seq');
 const REMOTE_NODE_IDS_KEY = Symbol.for('remote-ids');
@@ -2008,6 +2009,7 @@ export interface SnapshotJoinIdentity {
 
 export interface SnapshotJoin {
 	source: string;
+	node: string;
 	sourceId: number;
 	ownNodeId: number;
 	floor: number;
@@ -2049,9 +2051,9 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 	try {
 		const catalogue = openCatalogStore(root as any);
 		try {
+			// a marker for another join is the source's own history: it joined its cluster this way too
 			let joined = readSnapshotJoin(root);
-			if (joined && joined.source !== sourceName)
-				throw new SnapshotJoinRefused(`The copy already joined from ${joined.source}`);
+			if (joined?.source !== sourceName || joined.node !== nodeName) joined = undefined;
 			if (!joined) {
 				if (existsSync(handedOver) || existsSync(join(logs, nodeName)))
 					throw new SnapshotJoinRefused(`The copy already holds a log named for ${sourceName} or ${nodeName}`);
@@ -2076,7 +2078,13 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 						} catch (error) {
 							throw new SnapshotJoinRefused((error as Error).message);
 						}
-						joined = { source: sourceName, sourceId: assigned.sourceId, ownNodeId: assigned.ownNodeId, floor };
+						joined = {
+							source: sourceName,
+							node: nodeName,
+							sourceId: assigned.sourceId,
+							ownNodeId: assigned.ownNodeId,
+							floor,
+						};
 						const writes: Array<[symbol, Uint8Array]> = [
 							[REMOTE_NODE_IDS_KEY, assigned.mapping],
 							// the floor was the source's promise about its own log, which is no longer this node's
@@ -2124,6 +2132,7 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 		root.close();
 	}
 }
+
 export function setAuditRetention(retentionTime, defaultDelay = DEFAULT_AUDIT_CLEANUP_DELAY) {
 	auditRetention = retentionTime;
 	DEFAULT_AUDIT_CLEANUP_DELAY = defaultDelay;

@@ -18,7 +18,7 @@ const { getThisNodeId, exportIdMapping } = require('#src/resources/nodeIdMapping
 const { persistOriginClosedFloor, readSnapshotJoin } = require('#src/resources/auditStore');
 const { certifyOriginFloor } = require('#src/resources/originClosedFloor');
 const { backupDirForDatabase, createBackupStream } = require('#src/dataLayer/rocksdbBackup');
-const { restoreJoinSnapshot } = require('#src/dataLayer/restoreArchive');
+const { restoreJoinSnapshot, SnapshotJoinBlocked } = require('#src/dataLayer/restoreArchive');
 const { readRestoreReceipt, restoreReceiptPath } = require('#src/dataLayer/restoreReceipt');
 const { readStagedRecord } = require('#src/dataLayer/archiveStaging');
 const restoreChildRunnerModule = require('#js/dataLayer/restoreChildRunner');
@@ -27,6 +27,7 @@ const { restoringMarkerPath } = require('#src/dataLayer/restoreMarker');
 const describeUnlessLmdb = process.env.HARPER_STORAGE_ENGINE === 'lmdb' ? describe.skip : describe;
 const SOURCE = 'snapshot-source';
 const JOINER = 'snapshot-joiner';
+const SECOND_JOINER = 'snapshot-second-joiner';
 
 describeUnlessLmdb('Restoring another node’s archive as a joining node’s database', function () {
 	this.timeout(180000);
@@ -81,6 +82,9 @@ describeUnlessLmdb('Restoring another node’s archive as a joining node’s dat
 			for (let retry = 0; certified === null && retry < 100; retry++) certified = certifyOriginFloor(rootStore);
 			persistOriginClosedFloor(Items.auditStore, certified);
 		}
+		return archiveOf(Items, name);
+	}
+	async function archiveOf(Items, name) {
 		const chunks = [];
 		for await (const chunk of createBackupStream(Items.primaryStore.rootStore, name, true, false)) chunks.push(chunk);
 		assert.strictEqual(await closeDatabase(name, { requireClosed: true }), true);
@@ -131,6 +135,31 @@ describeUnlessLmdb('Restoring another node’s archive as a joining node’s dat
 		);
 	});
 
+	it('joins from a node that itself joined this way', async function () {
+		const fromSource = await sourceArchive();
+		const first = target();
+		useNodeName(JOINER);
+		await restoreJoinSnapshot(first, () => Readable.from([fromSource]), identity);
+		const Joined = getDatabases()[first].Items;
+		await Joined.put({ id: 'b', label: 'from-joiner' });
+		const rootStore = Joined.auditStore.rootStore;
+		let certified = certifyOriginFloor(rootStore);
+		for (let retry = 0; certified === null && retry < 100; retry++) certified = certifyOriginFloor(rootStore);
+		persistOriginClosedFloor(Joined.auditStore, certified);
+		const archive = await archiveOf(Joined, first);
+
+		const second = target();
+		useNodeName(SECOND_JOINER);
+		const chained = { sourceName: JOINER, nodeName: SECOND_JOINER };
+		assert.strictEqual((await restoreJoinSnapshot(second, () => Readable.from([archive]), chained)).adopted, false);
+		const Items = getDatabases()[second].Items;
+		assert.strictEqual((await Items.get('a')).label, 'from-source');
+		assert.strictEqual((await Items.get('b')).label, 'from-joiner');
+		const joined = readSnapshotJoin(Items.auditStore);
+		assert.strictEqual(joined.source, JOINER);
+		assert.strictEqual(joined.node, SECOND_JOINER);
+	});
+
 	for (const [label, options, pattern] of [
 		['records no origin-closed floor', { floor: false }, /no origin-closed floor/],
 		['holds a table that does not replicate', { replicate: false }, /do not replicate: Items/],
@@ -163,12 +192,19 @@ describeUnlessLmdb('Restoring another node’s archive as a joining node’s dat
 			throw new Error('The restore child running apply-and-prove exited on SIGKILL without a result');
 		};
 		try {
-			await assert.rejects(restoreJoinSnapshot(name, () => Readable.from([archive]), identity));
+			await assert.rejects(
+				restoreJoinSnapshot(name, () => Readable.from([archive]), identity),
+				SnapshotJoinBlocked
+			);
 		} finally {
 			restoreChildRunnerModule.runRestoreChild = original;
 		}
 		assert.strictEqual(readRestoreReceipt(dir).receipt?.state, 'applying');
 		assert.strictEqual(getDatabases()[name], undefined, 'the half-installed database stays blocked');
+		await assert.rejects(
+			restoreJoinSnapshot(name, () => assert.fail('requested'), { ...identity, sourceName: 'another-node' }),
+			SnapshotJoinBlocked
+		);
 
 		const finished = await restoreJoinSnapshot(name, () => assert.fail('requested'), identity);
 		assert.strictEqual(finished.adopted, true);

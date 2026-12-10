@@ -1,5 +1,5 @@
 import type { IncomingMessage } from 'node:http';
-import { coerce, gte } from 'semver';
+import { coerce } from 'semver';
 import type { Readable } from 'node:stream';
 import type { SnapshotJoinIdentity } from '../../resources/auditStore.ts';
 import { OPERATIONS_ENUM } from '../../utility/hdbTerms.ts';
@@ -14,6 +14,7 @@ const LEADER_OWN_KEYS = [
 	'ownOriginDurableFloor',
 	'ownOriginLogVouch',
 	'cloneCopyComplete',
+	'lockEverRecloned',
 ];
 
 /** Catalogue state that marks a database as sharded or mid-conversion, which only a base copy joins correctly. */
@@ -55,17 +56,15 @@ export function snapshotCloneRefusal(database: {
 }
 
 /**
- * Whether the leader's snapshot can become this node's database: its release line must be this node's or newer,
- * since an earlier one writes a database this build's join does not accept, and that is only found after the
- * whole archive has arrived.
+ * Only a leader on this node's release line: an earlier one writes a database this build's join refuses once
+ * the whole archive has arrived, and a later one may keep node state this build does not know to clear.
  */
 export function leaderSnapshotJoins(leaderVersion: string | undefined, ownVersion: string): boolean {
 	const leader = coerce(leaderVersion ?? '');
 	const own = coerce(ownVersion);
-	return leader !== null && own !== null && gte(leader, `${own.major}.${own.minor}.0`);
+	return leader !== null && own !== null && leader.major === own.major && leader.minor === own.minor;
 }
 
-/** The leader's `get_backup` of one database as it streams; rejects with the leader's reason when it refuses. */
 export async function requestLeaderSnapshot(target: LeaderHTTPTarget, database: string): Promise<Readable> {
 	const response: IncomingMessage = await postToLeader(target, { operation: OPERATIONS_ENUM.GET_BACKUP, database });
 	const statusCode = response.statusCode ?? 0;

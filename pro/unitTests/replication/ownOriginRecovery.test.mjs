@@ -204,6 +204,8 @@ describe('isHeldOwnWrite', () => {
 		assert.strictEqual(isHeldOwnWrite({ version: 5, nodeId: 3 }, 5), false, "another node's write at the same version");
 		assert.strictEqual(isHeldOwnWrite({ version: 6 }, 5), false, 'an older own write core may merge out of order');
 		assert.strictEqual(isHeldOwnWrite({ version: 4 }, 5), false, 'a lost write');
+		assert.strictEqual(isHeldOwnWrite({ version: 5, nodeId: 3 }, 5, 3), true, 'this node holds id 3');
+		assert.strictEqual(isHeldOwnWrite({ version: 5 }, 5, 3), false, 'id 0 is another node there');
 		assert.strictEqual(isHeldOwnWrite(undefined, 5), false);
 	});
 });

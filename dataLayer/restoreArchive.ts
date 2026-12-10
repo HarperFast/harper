@@ -414,11 +414,18 @@ export async function resumeArchiveRestoreOffline(databaseName: string) {
 	});
 }
 
+/** The destination is reserved by a restore that did not finish, so nothing else can create the database. */
+export class SnapshotJoinBlocked extends Error {}
+
+const joinArchiveLabel = (identity: SnapshotJoinIdentity) =>
+	`snapshot of ${identity.sourceName} for ${identity.nodeName}`;
+
 /**
  * Restores another node's `get_backup` archive as a database this node does not have yet, as the database of
  * this node joining that node's cluster. Only a joining node's own bootstrap calls it: no operation reaches it.
  * A database an earlier attempt already joined from the same node is kept, and an attempt interrupted while
- * replacing the destination is finished from what it staged.
+ * replacing the destination is finished from what it staged. A failure that leaves the destination reserved
+ * throws `SnapshotJoinBlocked`; any other leaves nothing there.
  */
 export async function restoreJoinSnapshot(
 	databaseName: string,
@@ -427,23 +434,39 @@ export async function restoreJoinSnapshot(
 ): Promise<{ adopted: boolean; restart?: () => void }> {
 	const { databaseDir, blobRoots } = archiveTarget(databaseName);
 	const { restoreStagedOnline } = await import('./rocksdbBackup.ts');
-	const read = readRestoreReceipt(databaseDir);
-	if (read.kind === 'valid' && interruptedArchiveRestoreReceipt(read.receipt)) {
-		const earlier = read.receipt;
-		const finished = await restoreStagedOnline(databaseName, databaseDir, {
+	const blockedBy = () => {
+		const read = readRestoreReceipt(databaseDir);
+		return read.kind === 'absent' || (read.kind === 'valid' && read.receipt.state === 'committed') ? undefined : read;
+	};
+	const publish = async (staged: StagedRestoreSource) => {
+		try {
+			const published = await restoreStagedOnline(databaseName, databaseDir, staged);
+			return published instanceof JobCompletion ? published.afterRecorded : undefined;
+		} catch (error) {
+			if (!blockedBy()) throw error;
+			throw new SnapshotJoinBlocked(`The restore of '${databaseName}' did not finish: ${(error as Error).message}`, {
+				cause: error,
+			});
+		}
+	};
+	const interrupted = blockedBy();
+	if (interrupted) {
+		const earlier = interrupted.kind === 'valid' ? interrupted.receipt : undefined;
+		if (!earlier || !interruptedArchiveRestoreReceipt(earlier) || earlier.restored_from !== joinArchiveLabel(identity))
+			throw new SnapshotJoinBlocked(`Database '${databaseName}' is reserved by a restore this clone did not start`);
+		const restart = await publish({
 			stagingDir: earlier.staging_dir!,
-			restoredFrom: earlier.restored_from ?? 'archive',
+			restoredFrom: earlier.restored_from,
 			archiveSha256: earlier.archive_sha256 ?? '',
 			resume: true,
 		});
-		// this boot started without components because of that restore, and only a restart loads them
-		if (finished instanceof JobCompletion) return { adopted: true, restart: finished.afterRecorded };
+		return { adopted: true, restart };
 	}
 	const loaded = getDatabases()[databaseName];
 	const table: any = loaded && Object.values(loaded)[0];
 	if (table || existsSync(databaseDir)) {
 		const joined = table?.auditStore && readSnapshotJoin(table.auditStore);
-		if (joined?.source === identity.sourceName) return { adopted: true };
+		if (joined?.source === identity.sourceName && joined.node === identity.nodeName) return { adopted: true };
 		throw new ClientError(`Database '${databaseName}' already exists here`, 409);
 	}
 	const { stagingDir } = await stageArchive(await archive(), {
@@ -451,11 +474,11 @@ export async function restoreJoinSnapshot(
 		databaseDir,
 		blobRoots,
 		acceptIncompatible: false,
-		restoredFrom: `snapshot of ${identity.sourceName}`,
+		restoredFrom: joinArchiveLabel(identity),
 	});
-	const restored = await restoreStagedArchive(
+	const restart = await restoreStagedArchive(
 		{ databaseName, databaseDir, stagingId: basename(stagingDir), acceptUnverifiedBlobs: false, join: identity },
-		(staged) => restoreStagedOnline(databaseName, databaseDir, staged)
+		publish
 	);
-	return { adopted: false, restart: restored instanceof JobCompletion ? restored.afterRecorded : undefined };
+	return { adopted: false, restart };
 }

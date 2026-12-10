@@ -4548,8 +4548,12 @@ export interface OwnOriginRecoveryRange {
 }
 
 // replication/DESIGN.md note 39: re-applying a held own write would log it again under a fresh local key
-export function isHeldOwnWrite(held: { version?: number; nodeId?: number } | undefined, version: number): boolean {
-	return held !== undefined && held.version === version && !held.nodeId;
+export function isHeldOwnWrite(
+	held: { version?: number; nodeId?: number } | undefined,
+	version: number,
+	ownId = 0
+): boolean {
+	return held !== undefined && held.version === version && (held.nodeId ?? 0) === ownId;
 }
 
 const ownMessageIdentity = (tableId: number, id: any, version: number) =>
@@ -12007,6 +12011,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			// Read only after proving the header is there: a body shorter than its own 8-byte header is
 			// malformed, and getFloat64 would throw a RangeError past every graceful path below.
 			const frameTxnLogKey = body.byteLength >= 8 ? decoder.getFloat64(0) : NaN;
+			const ownNodeId = getThisNodeId(auditStore);
 			if (!isValidFrameTxnLogKey(frameTxnLogKey)) {
 				// Hold rather than skip, as the missing-table-decoder path does: nothing durable or
 				// status-visible has moved yet, so closing leaves the cursor where it was and the peer
@@ -12051,7 +12056,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						continue;
 					}
 					const Table = tableDecoder?.table;
-					if (Table?.residency && origin === getThisNodeId(auditStore) && isResidencyRecord(record.type)) {
+					if (Table?.residency && origin === ownNodeId && isResidencyRecord(record.type)) {
 						if (!messageIsCopyFrame || !isValidRecordVersion(record.version)) {
 							recordAction(true, DECODE_HOLD_METRIC, databaseName + '.self-origin');
 							recordShardingWait(databaseName, getThisNodeName(), true);
@@ -12172,7 +12177,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					return;
 				}
 				const localSourceNodeId = translateOrigin(auditRecord.nodeId);
-				const fromThisNode = localSourceNodeId === getThisNodeId(auditStore);
+				const fromThisNode = localSourceNodeId === ownNodeId;
 				if (localSourceNodeId === undefined) {
 					// past the per-connection cap, or not an id at all: hold rather than mint without bound
 					recordAction(true, DECODE_HOLD_METRIC, databaseName + '.origin');
@@ -12385,7 +12390,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					ownOriginRecoveryRequested !== undefined &&
 					!messageIsCopyFrame &&
 					!(auditRecord.extendedType & HAS_BLOBS) &&
-					(isHeldOwnWrite(readLocalEntry(tableDecoder, id), auditRecord.version) ||
+					(isHeldOwnWrite(readLocalEntry(tableDecoder, id), auditRecord.version, localSourceNodeId) ||
 						(auditRecord.type === 'message' &&
 							isHeldOwnMessage(
 								(frameOwnMessages ??= ownMessagesLoggedAt(auditStore, frameTxnLogKey)),

@@ -85,7 +85,9 @@ create it empty, and only when the snapshot holds exactly what a base copy would
 replicates, the database is not sharded and does not exist here. The restored database keeps the leader's
 node ids and takes a new one for this node (`stampSnapshotJoin`), so this node resumes from the leader below
 the leader's origin-closed floor instead of copying. The stamp writes a plain position and no certification
-mark; a route earns those by receiving. Every refusal or failure leaves the database to the base copy.
+mark; a route earns those by receiving. A refusal or failure leaves the database to the base copy, except one
+that leaves the destination reserved (`SnapshotJoinBlocked`): setup then stops before `setNode`, so the next
+start runs it again and finishes that restore.
 
 **Why.** A base copy sends each row through replication, which for a large database takes hours
 (harper#5119). A snapshot carries `replicate: false` tables and the leader's own state as a node, which a

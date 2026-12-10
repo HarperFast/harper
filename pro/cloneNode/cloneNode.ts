@@ -1340,29 +1340,12 @@ async function cloneApplications(): Promise<void> {
 }
 
 /**
- * Pre-create the leader's user databases and tables on this clone so the replication subsystem
- * has them registered locally when `setNode` is called. Without this, the v5 clone never sets
- * up an outgoing subscription for the leader's data databases (replication only iterates over
- * databases that already exist in the local `databases` map) and the full-table-copy from the
- * leader silently never starts. This is the only thing standing between cloneNode and a
- * working bootstrap from a v4 leader, where the leader does not push schemas spontaneously.
- *
- * The system database is intentionally skipped — it already exists on this node from
- * `installHarper`, and its tables are managed by harper itself. Tables we already have locally
- * are also left alone so a re-run of cloneNode is safe.
- *
- * A sharded database gets no tables here: describe_all carries no policy, and a plain table can then
- * never take its `@sharded` declaration or the cluster's schema. Its tables come from those two,
- * policy included, and only the database is needed for the subscription to open.
- */
-/**
- * Restores each database the leader's snapshot can stand in for, before `cloneSchemas` would create it empty:
- * the database then joins by resuming from the leader instead of copying every row. Any refusal or failure
- * leaves that database to the base copy.
+ * Must run before `cloneSchemas` creates the databases empty. A database it does not restore is left to the base
+ * copy, unless the restore left it reserved: then setup stops, and the next start finishes that restore.
  */
 async function cloneSnapshots(leaderName: unknown, shardedDatabases: readonly string[]): Promise<void> {
 	if (skipSnapshot || typeof leaderName !== 'string' || !leaderName) return;
-	if (process.env.HARPER_STORAGE_ENGINE === 'lmdb') return;
+	if ((process.env.HARPER_STORAGE_ENGINE || envMgr.get(CONFIG_PARAMS.STORAGE_ENGINE)) === 'lmdb') return;
 	const version = await leaderVersion();
 	if (!leaderSnapshotJoins(version, packageJson.version)) {
 		log(`Databases are copied, not restored from a snapshot: the leader runs ${version ?? 'an unknown release'}`);
@@ -1376,7 +1359,7 @@ async function cloneSnapshots(leaderName: unknown, shardedDatabases: readonly st
 		return;
 	}
 	const { databases } = await import('../../resources/databases.js');
-	const { restoreJoinSnapshot } = await import('../../dataLayer/restoreArchive.ts');
+	const { restoreJoinSnapshot, SnapshotJoinBlocked } = await import('../../dataLayer/restoreArchive.ts');
 	const { getThisNodeName } = await import('../../server/nodeName.ts');
 	const identity = snapshotJoinIdentity(leaderName, getThisNodeName());
 	for (const dbName of Object.keys(allDb ?? {})) {
@@ -1407,16 +1390,32 @@ async function cloneSnapshots(leaderName: unknown, shardedDatabases: readonly st
 			);
 			restart = restored.restart;
 		} catch (err) {
+			if (err instanceof SnapshotJoinBlocked) throw err;
 			log(`Could not restore database '${dbName}' from the leader's snapshot (${err}); copying instead`, 'error');
 		}
 		if (restart) {
 			restart();
-			// the next start replays setup with the database in place
 			throw new Error(`Restarting to load the components an interrupted restore of '${dbName}' kept off`);
 		}
 	}
 }
 
+/**
+ * Pre-create the leader's user databases and tables on this clone so the replication subsystem
+ * has them registered locally when `setNode` is called. Without this, the v5 clone never sets
+ * up an outgoing subscription for the leader's data databases (replication only iterates over
+ * databases that already exist in the local `databases` map) and the full-table-copy from the
+ * leader silently never starts. This is the only thing standing between cloneNode and a
+ * working bootstrap from a v4 leader, where the leader does not push schemas spontaneously.
+ *
+ * The system database is intentionally skipped — it already exists on this node from
+ * `installHarper`, and its tables are managed by harper itself. Tables we already have locally
+ * are also left alone so a re-run of cloneNode is safe.
+ *
+ * A sharded database gets no tables here: describe_all carries no policy, and a plain table can then
+ * never take its `@sharded` declaration or the cluster's schema. Its tables come from those two,
+ * policy included, and only the database is needed for the subscription to open.
+ */
 async function cloneSchemas(shardedDatabases: readonly string[]): Promise<void> {
 	log('Cloning database/table schemas from leader');
 	let allDb: Record<string, any>;
