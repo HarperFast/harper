@@ -730,19 +730,21 @@ describe('restore child exec arguments', function () {
 			'-0',
 		];
 		assert.deepStrictEqual(childExecArgv(parent), parent);
-		const child = spawnSync(
-			process.execPath,
-			[
-				...childExecArgv(parent, 300),
-				'-e',
-				'process.stdout.write(String(require("v8").getHeapStatistics().heap_size_limit))',
-			],
-			// the runner's own NODE_OPTIONS could move the limit this measures
-			{ encoding: 'utf8', timeout: CHILD_START_MS, env: { ...process.env, NODE_OPTIONS: '' } }
-		);
+		// the runner's own NODE_OPTIONS could move the limit this measures
+		const probe = { timeout: CHILD_START_MS, encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: '' } };
+		const heapLimit = 'process.stdout.write(String(require("v8").getHeapStatistics().heap_size_limit))';
+		const child = spawnSync(process.execPath, [...childExecArgv(parent, 300), '-e', heapLimit], probe);
 		assert.strictEqual(child.status, 0, child.stderr);
 		const limit = Number(child.stdout);
 		assert.ok(limit > 0 && limit < 1024 * 1024 * 1024, `heap limit ${child.stdout}`);
+	});
+
+	it('reuses an overwrite allowance the parent left pending instead of spending it on a second one', function () {
+		assert.deepStrictEqual(childExecArgv(['--max-old-space-size=4096', '--allow_overwriting_for_next_flag'], 300), [
+			'--max-old-space-size=4096',
+			'--allow_overwriting_for_next_flag',
+			'--max-old-space-size=300',
+		]);
 	});
 
 	it("takes an escaped script that starts with - as -e's value", function () {

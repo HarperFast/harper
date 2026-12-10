@@ -6,20 +6,20 @@ const { spawnSync } = require('node:child_process');
 const { CONFIG_PARAMS, HDB_SETTINGS_NAMES } = require('#src/utility/hdbTerms');
 
 describe('environmentManager setProperty() of the root path', function () {
-	let originalRoot;
 	let originalBasePath;
-	let captured = false;
+	let restoreRoot;
 
 	beforeEach(function () {
-		originalRoot = env.get(CONFIG_PARAMS.ROOTPATH);
+		const originalRoot = env.get(CONFIG_PARAMS.ROOTPATH);
 		originalBasePath = env.getHdbBasePath();
-		captured = true;
+		restoreRoot = () => {
+			env.setProperty(CONFIG_PARAMS.ROOTPATH, originalRoot);
+			env.setHdbBasePath(originalBasePath);
+		};
 	});
 
 	afterEach(function () {
-		if (!captured) return;
-		env.setProperty(CONFIG_PARAMS.ROOTPATH, originalRoot);
-		env.setHdbBasePath(originalBasePath);
+		restoreRoot?.();
 	});
 
 	for (const alias of [HDB_SETTINGS_NAMES.HDB_ROOT_KEY, CONFIG_PARAMS.ROOTPATH, 'ROOTPATH']) {

@@ -68,9 +68,7 @@ describe('sshKeyOperations sealing', () => {
 	let harperLogger;
 	let warnings;
 	let originalWarn;
-	let originalRoot;
-	let originalBasePath;
-	let rootCaptured = false;
+	let restoreRoot;
 
 	// addSSHKey/updateSSHKey call replicateOperation, which dispatches to `server.nodes`. An empty
 	// peer list exercises the real replication path (including the `req` it would have sent) without
@@ -85,9 +83,13 @@ describe('sshKeyOperations sealing', () => {
 		core = await import('#src/resources/secretDecryptor');
 		custodyModule = await import('#src/pro/security/keyCustody');
 		harperLogger = (await import('#src/utility/logging/harper_logger')).default;
-		originalRoot = envMgr.get(terms.CONFIG_PARAMS.ROOTPATH);
-		originalBasePath = envMgr.getHdbBasePath();
-		rootCaptured = true;
+		// the configured root can be unset here (the Pro preload sets only a storage path), so restore both stores
+		const originalRoot = envMgr.get(terms.CONFIG_PARAMS.ROOTPATH);
+		const originalBasePath = envMgr.getHdbBasePath();
+		restoreRoot = () => {
+			envMgr.setProperty(terms.CONFIG_PARAMS.ROOTPATH, originalRoot);
+			envMgr.setHdbBasePath(originalBasePath);
+		};
 		ops = await import('#src/pro/security/sshKeyOperations');
 		const { generateEd25519SSHKeyPair } = await import('#src/pro/security/sshKeyGeneration');
 		({ privateKey: PRIVATE_KEY, publicKey: PUBLIC_KEY } = await generateEd25519SSHKeyPair('harper:deploy'));
@@ -110,10 +112,7 @@ describe('sshKeyOperations sealing', () => {
 	});
 
 	after(() => {
-		// the configured root can be unset here (the Pro preload sets only a storage path), so restore both stores
-		if (!rootCaptured) return;
-		envMgr.setProperty(terms.CONFIG_PARAMS.ROOTPATH, originalRoot);
-		envMgr.setHdbBasePath(originalBasePath);
+		restoreRoot?.();
 	});
 
 	afterEach(() => {

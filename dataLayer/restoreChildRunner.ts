@@ -121,7 +121,13 @@ export function childExecArgv(parentExecArgv: string[], heapMb?: number): string
 		}
 		if (dropped && equals === -1 && !parentExecArgv[i + 1]?.startsWith('-')) i++;
 	}
-	if (heapMb !== undefined) kept.push('--allow-overwriting-for-next-flag', `--max-old-space-size=${heapMb}`);
+	if (heapMb !== undefined) {
+		// a second allowance would consume one the parent left pending, leaving the child's heap size unprotected
+		if (kept.at(-1)?.replaceAll('_', '-') !== '--allow-overwriting-for-next-flag') {
+			kept.push('--allow-overwriting-for-next-flag');
+		}
+		kept.push(`--max-old-space-size=${heapMb}`);
+	}
 	return kept;
 }
 
