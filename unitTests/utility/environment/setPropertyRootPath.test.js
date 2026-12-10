@@ -14,7 +14,7 @@ describe('environmentManager setProperty() of the root path', function () {
 	});
 
 	afterEach(function () {
-		env.setProperty(HDB_SETTINGS_NAMES.HDB_ROOT_KEY, originalRoot);
+		if (originalRoot) env.setProperty(HDB_SETTINGS_NAMES.HDB_ROOT_KEY, originalRoot);
 	});
 
 	for (const alias of [HDB_SETTINGS_NAMES.HDB_ROOT_KEY, CONFIG_PARAMS.ROOTPATH, 'ROOTPATH']) {

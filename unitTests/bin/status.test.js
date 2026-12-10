@@ -50,7 +50,7 @@ describe('Test status module', () => {
 
 	after(() => {
 		sandbox.restore();
-		env_mgr.setProperty(hdb_terms.CONFIG_PARAMS.ROOTPATH, originalRoot);
+		if (originalRoot) env_mgr.setProperty(hdb_terms.CONFIG_PARAMS.ROOTPATH, originalRoot);
 	});
 
 	afterEach(() => {

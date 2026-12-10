@@ -106,7 +106,7 @@ describe('sshKeyOperations sealing', () => {
 	});
 
 	after(() => {
-		envMgr.setProperty(terms.CONFIG_PARAMS.ROOTPATH, originalRoot);
+		if (originalRoot) envMgr.setProperty(terms.CONFIG_PARAMS.ROOTPATH, originalRoot);
 	});
 
 	afterEach(() => {
