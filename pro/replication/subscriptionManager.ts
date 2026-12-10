@@ -2177,7 +2177,7 @@ export async function startOnMainThread(options) {
 					passRelayedOnward(relayed, {
 						relayFor: () => mainWorkerEntry,
 						place: connectToNextWorker,
-						skip: ({ node }) => node.url === restoredNode.url,
+						skip: (subscription) => subscription.node.url === restoredNode.url || relayedOriginExpired(subscription),
 						retireWithoutRelay: false,
 						liveWorkers: replicationWorkers(),
 					});
@@ -2289,7 +2289,13 @@ export async function startOnMainThread(options) {
 		const key = proxiedSubscriptionKey(database, url, node.url);
 		// Retired, or placed again, while it waited its turn.
 		if (proxiedSubscriptions.get(key) !== subscription) return;
-		if (placementPool().includes(subscription.worker)) return;
+		const pool = placementPool();
+		// Back in the pool, or nowhere to go now: the next reconcile looks again.
+		if (pool.length === 0 || pool.includes(subscription.worker)) return;
+		if (relayedOriginExpired(subscription)) {
+			retireProxiedSubscription(subscription, replicationWorkers());
+			return;
+		}
 		try {
 			connectToNextWorker(node, database, connectingNode);
 		} catch (error) {
