@@ -85,6 +85,12 @@ const MAX_UNEXPECTED_RESTARTS = 50;
 // worker may be disposing a native runtime (e.g. @harperfast/vite's rolldown dev server) and forcing it
 // down mid-disposal crashes the process, so give that teardown more room before the forced backstop.
 let threadTerminationTimeout = process.env.DEV_MODE === 'true' || process.env.DEV_MODE === '1' ? 30000 : 10000;
+// A replacement can start *before* the old worker releases its port only when the OS lets both listen on
+// the same port at once (SO_REUSEPORT). Without that — Windows (no SO_REUSEPORT), macOS (unreliable
+// SO_REUSEPORT, so workers bind exclusively), and Bun — the replacement can't bind a port the old worker
+// still holds: its EADDRINUSE would be swallowed and the port left unbound once the old worker exits (this
+// silently killed worker-owned listeners like MQTT on macOS after every component-reload restart).
+const platformCanPreStartReplacement = process.platform !== 'win32' && process.platform !== 'darwin' && !isBun;
 const RESTART_TYPE = 'restart';
 const RESTART_PROGRESS_HEARTBEAT_MS = 15000;
 const REQUEST_THREAD_INFO = 'request_thread_info';
@@ -217,6 +223,7 @@ export {
 	shutdownWorkersNow,
 	forceWorkerExit,
 	forceUwsWorkersToExit,
+	recycleWorker,
 	workers,
 	setMonitorListener,
 	sampleWorkerELU,
@@ -469,6 +476,49 @@ function forceWorkerExit(worker: any): Promise<unknown> | undefined {
 			terminate();
 		}
 	}));
+}
+
+/**
+ * Replace a worker whose event loop has stopped turning over, without waiting on it (harper#5189). terminate()
+ * cannot interrupt a thread blocked in native code, so its exit may never come: where the platform lets a
+ * replacement share its predecessor's ports, the replacement starts at once; elsewhere it waits for the exit
+ * at most threadTerminationTimeout, then starts anyway. Counted against the unexpected-restart limit and held
+ * behind an armed release, like a crash restart. Refuses a uWebSockets.js worker, which terminating from
+ * outside aborts the process. Returns whether the recycle started.
+ */
+function recycleWorker(worker: any, reason: string): boolean {
+	if (processShuttingDown || !workers.includes(worker) || worker.wasShutdown) return false;
+	if (worker.usesUwsBackend) {
+		harperLogger.warn(`Not recycling worker thread ${worker.threadId} (${reason}): it serves uWebSockets.js sockets`);
+		return false;
+	}
+	if (worker.unexpectedRestarts >= MAX_UNEXPECTED_RESTARTS) {
+		harperLogger
+			.status({ problem: 'threads.restart-limit' })
+			.error(
+				`Not recycling worker thread ${worker.threadId} (${reason}): it has been restarted ${worker.unexpectedRestarts} times`
+			);
+		return false;
+	}
+	// Its exit, whenever it comes, must not start a second replacement.
+	worker.wasShutdown = true;
+	harperLogger.warn(`Recycling worker thread ${worker.threadId}: ${reason}`);
+	if (platformCanPreStartReplacement) worker.startUnexpectedReplacement();
+	else {
+		let started = false;
+		const start = () => {
+			if (started) return;
+			started = true;
+			clearTimeout(fallback);
+			if (!processShuttingDown) worker.startUnexpectedReplacement();
+		};
+		const fallback = setTimeout(start, threadTerminationTimeout).unref();
+		worker.once('exit', start);
+	}
+	Promise.resolve(forceWorkerExit(worker)).catch((error) =>
+		harperLogger.warn(`Terminating recycled worker thread ${worker.threadId} failed`, error)
+	);
+	return true;
 }
 
 /** Main exits on a signal without waiting for workers, and Node's exit tears them down as terminate() does. */
@@ -1638,6 +1688,13 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 		// to die, to ensure there is no loss of service and maximum availability.
 		return startWorker(path, options, copyOptions);
 	};
+	// A crash restart and a recycle (recycleWorker) both count against the unexpected-restart limit and wait
+	// behind an armed release.
+	worker.startUnexpectedReplacement = () => {
+		options.unexpectedRestarts = worker.unexpectedRestarts + 1;
+		const restart = () => startWorker(path, options);
+		if (!deferStartBehindCertification(options, restart)) restart();
+	};
 	worker.on('error', (error) => {
 		// log errors, and it also important that we catch errors so we can recover if a thread dies (in a recoverable
 		// way)
@@ -1661,11 +1718,8 @@ function startWorker(path?: any, options: any = {}, startOptions: any = {}) {
 		// Re-read: the handler may have begun process shutdown.
 		if (exitedUnexpectedly(worker) && options.autoRestart !== false && options.shouldAutoRestart?.(worker) !== false) {
 			// if this wasn't an intentional shutdown, restart now (unless we have tried too many times)
-			if (worker.unexpectedRestarts < MAX_UNEXPECTED_RESTARTS) {
-				options.unexpectedRestarts = worker.unexpectedRestarts + 1;
-				const restart = () => startWorker(path, options);
-				if (!deferStartBehindCertification(options, restart)) restart();
-			} else {
+			if (worker.unexpectedRestarts < MAX_UNEXPECTED_RESTARTS) worker.startUnexpectedReplacement();
+			else {
 				harperLogger
 					.status({ problem: 'threads.restart-limit' })
 					.error(`Thread has been restarted ${worker.unexpectedRestarts} times and will not be restarted`);
@@ -1917,17 +1971,11 @@ async function replaceWorkers(
 		let replacementsNotStarted = 0;
 		let heldReplacementsNotStarted = 0;
 		let replacementsFailedToStart = 0;
-		// We can only start the replacement *before* the old worker releases its port when the OS lets
-		// both listen on the same port at once (SO_REUSEPORT). Without that — Windows (no SO_REUSEPORT),
-		// macOS (unreliable SO_REUSEPORT, so workers bind exclusively), and Bun — the replacement can't
-		// bind a port the old worker still holds: its EADDRINUSE would be swallowed and the port left
-		// unbound once the old worker exits (this silently killed worker-owned listeners like MQTT on
-		// macOS after every component-reload restart). So there we keep the original ordering: shut the
-		// old worker down first (server.close() releases its ports immediately), then start the
-		// replacement — an unavoidable brief gap, but only for worker-owned listeners, since the main
-		// thread keeps serving the HTTP ports throughout. This ordering is also what lets
-		// listenOnPorts() treat a dedicated listener's EADDRINUSE as an external conflict.
-		const platformCanPreStartReplacement = process.platform !== 'win32' && process.platform !== 'darwin' && !isBun;
+		// See platformCanPreStartReplacement: without it the old worker is shut down first (server.close()
+		// releases its ports immediately), then the replacement started — an unavoidable brief gap, but only
+		// for worker-owned listeners, since the main thread keeps serving the HTTP ports throughout. This
+		// ordering is also what lets listenOnPorts() treat a dedicated listener's EADDRINUSE as an external
+		// conflict.
 		if (startReplacementThreads) await untilNoCertificationArmed();
 		const restarting = workers.slice(0);
 		// Worker 0 is replaced first, so its replacement is the canary, and what an application runs only in worker 0

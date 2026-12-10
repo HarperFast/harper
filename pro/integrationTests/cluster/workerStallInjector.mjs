@@ -17,7 +17,8 @@ const threadType = workerData?.name;
 // Longer than the relocation window (silence 30s + two reconcile ticks + reconnect, ~45s) so the stall always
 // outlasts the relocation it is meant to trigger, and short enough that teardown of a failed test does not
 // wait long for the worker to come back. Keep in sync with stalledOwnerRelocation.test.mjs.
-const SELF_RESUME_MS = 75_000;
+// HARPER_TEST_WORKER_STALL_MS overrides it for a test that needs the stall to outlast a worker recycle (120s).
+const SELF_RESUME_MS = Number(process.env.HARPER_TEST_WORKER_STALL_MS) || 75_000;
 
 if (process.env.HARPER_TEST_WORKER_STALL === '1' && !isMainThread) listenForStallCommands();
 
