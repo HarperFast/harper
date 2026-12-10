@@ -7,6 +7,7 @@ const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const { evaluateSQL } = require('#src/sqlTranslator/index');
 const SQLSearch = require('#src/dataLayer/SQLSearch').default;
 const { EngineUnsupportedError } = require('#src/sqlEngine/errors');
+const { ClientError } = require('#src/utility/errors/hdbError');
 const { runWithOperationAuthorizationBypass } = require('#src/server/serverHelpers/operationAuthorizationState');
 const configUtils = require('#src/config/configUtils');
 const { CONFIG_PARAMS } = require('#src/utility/hdbTerms');
@@ -116,13 +117,26 @@ const CASES = [
 		],
 	],
 	[
+		`SELECT t.id, t.score AS s FROM ${TABLE} AS t ORDER BY t.s * -1 LIMIT 2`,
+		[
+			{ id: 'r6', s: 60 },
+			{ id: 'r5', s: 50 },
+		],
+	],
+	[
 		`SELECT id, TRIM(label) AS u FROM ${TABLE} ORDER BY UPPER(u) LIMIT 2`,
 		[
 			{ id: 'r6', u: 'apple' },
 			{ id: 'r4', u: 'beta' },
 		],
 	],
-	[`SELECT tag FROM ${TABLE} GROUP BY tag ORDER BY COUNT(*) DESC LIMIT 2`, [{ tag: 'alpha' }, { tag: 'beta' }]],
+	[
+		`SELECT tag, COUNT(*) AS c FROM ${TABLE} GROUP BY tag ORDER BY COUNT(*) LIMIT 2`,
+		[
+			{ tag: 'gamma', c: 1 },
+			{ tag: 'beta', c: 2 },
+		],
+	],
 	[
 		`SELECT tag, COUNT(*) AS c FROM ${TABLE} GROUP BY tag ORDER BY c * -1 LIMIT 2`,
 		[
@@ -185,6 +199,20 @@ describe('legacy SQL: DISTINCT and computed ORDER BY with LIMIT', function () {
 		}
 	});
 
+	it('refuses an ORDER BY aggregate that the select list does not have', async () => {
+		for (const engine of ['legacy', 'auto']) {
+			for (const order of ['COUNT(*)', 'COUNT(*) * -1']) {
+				await assert.rejects(
+					sql(engine, `SELECT tag FROM ${TABLE} GROUP BY tag ORDER BY ${order} LIMIT 2`),
+					(error) =>
+						error instanceof ClientError &&
+						error.message === 'An aggregate in ORDER BY must also be in the select list',
+					`${engine}: ORDER BY ${order}`
+				);
+			}
+		}
+	});
+
 	it('returns two distinct tags for DISTINCT with LIMIT and no ORDER BY', async () => {
 		for (const engine of ['legacy', 'auto']) {
 			const tags = (await sql(engine, `SELECT DISTINCT tag FROM ${TABLE} LIMIT 2`)).map((row) => row.tag);
@@ -225,6 +253,17 @@ describe('legacy SQL: DISTINCT and computed ORDER BY with LIMIT', function () {
 				],
 			],
 			[`SELECT id FROM ${TABLE} ORDER BY tag DESC, id LIMIT 2`, [{ id: 'r6' }, { id: 'r4' }]],
+			[
+				`SELECT t.id, t.label AS score FROM ${TABLE} AS t ORDER BY score DESC, t.score DESC LIMIT 1`,
+				[{ id: 'r1', score: '  zebra  ' }],
+			],
+			[
+				`SELECT id, score AS [SqlLegacyDistinctOrderLimit.id] FROM ${TABLE} ORDER BY [SqlLegacyDistinctOrderLimit.id] DESC LIMIT 2`,
+				[
+					{ 'id': 'r6', 'SqlLegacyDistinctOrderLimit.id': 60 },
+					{ 'id': 'r5', 'SqlLegacyDistinctOrderLimit.id': 50 },
+				],
+			],
 			[
 				`SELECT id, score AS [sort key] FROM ${TABLE} ORDER BY [sort key] DESC LIMIT 2`,
 				[

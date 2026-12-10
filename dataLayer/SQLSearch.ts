@@ -62,6 +62,7 @@ interface SelectAST {
 	joins?: any[];
 	order?: any[];
 	group?: any[];
+	having?: any;
 	limit?: any;
 	offset?: any;
 	distinct?: boolean;
@@ -883,6 +884,7 @@ class SQLSearch {
 			//We don't need to do anything with the alias if the orderby is an aggregator
 			if (orderBy.expression.aggregatorid) {
 				orderBy.is_aggregator = true;
+				this._assertOrderByAggregatesSelected(orderBy.expression);
 				return;
 			}
 
@@ -897,6 +899,7 @@ class SQLSearch {
 			if (!(orderBy.expression instanceof sqlAst.Column)) {
 				orderBy.is_computed = true;
 				this._bindOrderByAliasOperands(orderBy.expression);
+				this._assertOrderByAggregatesSelected(orderBy.expression);
 				return;
 			}
 
@@ -952,8 +955,9 @@ class SQLSearch {
 
 	/**
 	 * The in-memory engine resolves a select alias only when it is a whole ORDER BY item; an operand inside an
-	 * expression reads the source row. So each operand that names a select alias, and no table column (as in
-	 * `_findColumn`, a column wins), is replaced with the select item it names, in parentheses.
+	 * expression reads the source row. So each operand that names a select alias, and no column of the table it names
+	 * (as in `_findColumn`, a column wins), is replaced with the select item it names, in parentheses. A qualified name
+	 * counts, because `SelectValidator` accepts `t.alias` as the alias.
 	 * @private
 	 */
 	_bindOrderByAliasOperands(expression) {
@@ -962,15 +966,38 @@ class SQLSearch {
 			for (const key in node) {
 				if (!Object.hasOwn(node, key)) continue;
 				const operand = node[key];
-				if (!(operand instanceof sqlAst.Column) || operand.tableid) continue;
+				if (!(operand instanceof sqlAst.Column)) continue;
 				const name = operand.columnid_orig;
-				if (this.all_table_attributes.some((attribute) => attribute.attribute === name)) continue;
+				const tableName = operand.tableid_orig;
+				const namesColumn = this.all_table_attributes.some(
+					(attribute) =>
+						attribute.attribute === name &&
+						(tableName === undefined || attribute.table.as === tableName || attribute.table.tableid === tableName)
+				);
+				if (namesColumn) continue;
 				const selectColumn = this.statement.columns.find((col) => col.as_orig === name);
 				if (selectColumn) replacements.push({ node, key, selectColumn });
 			}
 		}
 		for (const { node, key, selectColumn } of replacements) {
 			node[key] = new sqlAst.UniOp({ right: clone(selectColumn) });
+		}
+	}
+
+	/**
+	 * The in-memory engine evaluates an aggregate only when the select list or HAVING has the same one, so any other
+	 * aggregate in ORDER BY would sort on nothing.
+	 * @private
+	 */
+	_assertOrderByAggregatesSelected(expression) {
+		const selected = new Set();
+		for (const node of astNodes([this.statement.columns, this.statement.having])) {
+			if (node instanceof sqlAst.AggrValue) selected.add(node.toString());
+		}
+		for (const node of astNodes(expression)) {
+			if (node instanceof sqlAst.AggrValue && !node.over && !selected.has(node.toString())) {
+				throw new ClientError('An aggregate in ORDER BY must also be in the select list');
+			}
 		}
 	}
 
@@ -1074,18 +1101,16 @@ class SQLSearch {
 		let offset = '';
 		if (this._limitsFirstPass()) {
 			if (this.statement.order) {
-				orderClause = 'ORDER BY ' + this.statement.order.toString();
 				//because of the alasql bug with orderby (CORE-929), we need to add the ORDER BY column to the select with the
-				// alias to ensure it's available for sorting in the first pass
-				this.statement.order.forEach((ob) => {
-					if (ob.initial_select_column.tableid) {
-						select.push(
-							`${ob.initial_select_column.tableid}.${ob.initial_select_column.columnid} AS ${ob.initial_select_column.as}`
-						);
-					} else {
-						select.push(`${ob.initial_select_column.columnid} AS ${ob.initial_select_column.as}`);
-					}
+				// alias to ensure it's available for sorting in the first pass. The alias is positional: a user alias could
+				// repeat another sort key's name or a primary key's `<table>.<key>` name, and a duplicate overwrites it.
+				const firstPassOrder = this.statement.order.map((ob, index) => {
+					const sortName = generatedName(`order ${index}`);
+					const column = ob.initial_select_column;
+					select.push(`${column.tableid ? column.tableid + '.' : ''}${column.columnid} AS ${sortName}`);
+					return Object.assign(new sqlAst.Expression(), ob, { expression: { toString: () => sortName } });
 				});
+				orderClause = 'ORDER BY ' + firstPassOrder.join(', ');
 			}
 			limit = 'LIMIT ' + this.statement.limit;
 			offset = this.statement.offset ? 'OFFSET ' + this.statement.offset : '';

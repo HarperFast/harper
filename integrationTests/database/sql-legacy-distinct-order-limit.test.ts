@@ -1,7 +1,4 @@
-/**
- * Legacy SQL pages DISTINCT and DISTINCT ON results, and ORDER BY an alias, function or expression with LIMIT, over the
- * whole candidate set. No column is indexed, so `auto` falls back to the legacy engine for every statement here.
- */
+// No column is indexed, so `auto` falls back to the legacy engine for every statement here.
 
 import { suite, test, before, after } from 'node:test';
 import { strictEqual, deepStrictEqual } from 'node:assert';
