@@ -107,6 +107,7 @@ import { isValidFloor, originFloorsDurable } from '../../resources/originClosedF
 import {
 	COPY_BOUND_KEY,
 	type CopyBoundChange,
+	fenceUnfencedCopies,
 	readCopyBounds,
 	readOriginStateEpoch,
 	writeCopyBounds,
@@ -4354,16 +4355,41 @@ async function writeCopyBoundRows(
 	return writeCopyBounds(root, peerId, change);
 }
 
-/** Reserves `bounds` for a pass in progress; resolves true once a raised reservation is committed. */
+/**
+ * Reserves `bounds` for a pass in progress, and raises the peer's copy fence to `fence`, in one commit; resolves true
+ * once a raised reservation or fence is committed.
+ */
 export function persistMergedCopyBounds(
 	dbisDB: DbisStore | undefined,
 	bounds: ReadonlyMap<number, number>,
 	peerId = 0,
 	rootStore?: any,
-	pass: number | string = 0
+	pass: number | string = 0,
+	fence?: number
 ): Promise<boolean> {
-	if (!dbisDB?.put || bounds.size === 0) return Promise.resolve(false);
-	return writeCopyBoundRows(dbisDB, peerId, rootStore, { raise: validBounds(bounds), at: ['reserved', pass] });
+	if (!dbisDB?.put || (bounds.size === 0 && fence === undefined)) return Promise.resolve(false);
+	return writeCopyBoundRows(dbisDB, peerId, rootStore, { raise: validBounds(bounds), at: ['reserved', pass], fence });
+}
+
+/**
+ * Where a copy's skipped log ends: the copy start, or a relayed origin's anchor above it, from which this node resumes
+ * that origin's log (`drainCopyOriginAnchors`).
+ */
+export function copyFenceFor(copyStart: number, originAnchors?: ReadonlyMap<string, number>): number {
+	let fence = copyStart;
+	for (const anchor of originAnchors?.values() ?? []) if (anchor > fence) fence = anchor;
+	return fence;
+}
+
+const fencedRoots = new WeakSet<object>();
+/** Once per process and database: fences the copies a build that kept no fence applied, so their gap is refused. */
+function fenceEarlierCopiesOnce(rootStore: any): void {
+	if (!rootStore || fencedRoots.has(rootStore)) return;
+	fencedRoots.add(rootStore);
+	fenceUnfencedCopies(rootStore, Date.now()).catch((error) => {
+		fencedRoots.delete(rootStore);
+		logger.warn?.('could not fence the copies applied before copy fences were kept', error);
+	});
 }
 
 const HOLE_ROW = 'hole';
@@ -7994,6 +8020,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	 * that pass's settle, so one copied into this row would outlive it.
 	 */
 	const passReservedBounds = new Map<number, number>();
+	/** The copy fence this pass must commit before it applies a row, and the highest one it has committed. */
+	let passFence = 0;
+	let committedFence = 0;
 	/** What is committed in a `[copyBound, *]` row; a copied row above it waits for `persistCopyBounds`. */
 	const committedCopyBounds = new Map<number, number>();
 	/** The exact highest version this pass copied per origin, carried in the copy cursor across a resume. */
@@ -8011,6 +8040,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	function loadPersistedCopyBounds(cursor?: DbisCursor): void {
 		if (!supportsCheckpointFloors()) return;
 		const { dbisDB } = getDatabaseStores();
+		fenceEarlierCopiesOnce((auditStore ?? getDatabaseStores().auditStore)?.rootStore);
 		// a reservation counts as committed only for its own pass, which a later settle may drop
 		if (committedPass !== copyPassToken) {
 			committedCopyBounds.clear();
@@ -8044,6 +8074,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		return copyFromNodeId ?? (remoteNodeName && store ? getIdOfRemoteNode(remoteNodeName, store) : undefined) ?? 0;
 	}
 	const copyBoundsCommitted = () => {
+		if (!(committedFence >= passFence)) return false;
 		for (const [originId, bound] of passReservedBounds) {
 			if (!(committedCopyBounds.get(originId)! >= bound)) return false;
 		}
@@ -8053,8 +8084,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	 * A copy-applied row's frame key is below the copy start, so reserving the start for every known origin covers the
 	 * pass with one commit, the origins it carries no rows for included. A row no committed bound covers waits for it.
 	 */
-	function reserveCopyStartBounds(copyStart: number): void {
+	function reserveCopyStartBounds(copyStart: number, fence: number): void {
 		if (!(copyStart > 0)) return;
+		if (fence > passFence) passFence = fence;
 		const store = auditStore ?? getDatabaseStores().auditStore;
 		const ids = [0, ...Object.values(store ? exportIdMapping(store) : {})];
 		for (const originId of ids) {
@@ -8084,6 +8116,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				while (!copyBoundsCommitted()) {
 					if (connectionSuperseded() || wsClosed) return false;
 					const reserved = new Map(passReservedBounds);
+					const fence = passFence;
 					const pass = copyPassToken;
 					if (!dbisDB) return false;
 					const advanced = await persistMergedCopyBounds(
@@ -8091,10 +8124,12 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						reserved,
 						peerId,
 						store?.rootStore ?? (dbisDB as any).rootStore,
-						pass
+						pass,
+						fence > 0 ? fence : undefined
 					);
 					if (advanced) logger.debug?.(connectionId, 'committed copy bounds for', databaseName, reserved);
 					if (pass !== copyPassToken) continue;
+					if (fence > committedFence) committedFence = fence;
 					loadPersistedCopyBounds();
 					for (const [originId, bound] of reserved) {
 						if (!(committedCopyBounds.get(originId)! >= bound)) committedCopyBounds.set(originId, bound);
@@ -9154,6 +9189,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						copyModeStartTime = data; // copyStartTime anchor chosen by the leader
 						copyPassToken = `${data}:${randomUUID()}`;
 						passReservedBounds.clear();
+						passFence = committedFence = 0;
 						const copyMarkOrigins = new Map<number, string | undefined>();
 						// only an engine that can certify a checkpoint has a route history to mark partial; a sharding
 						// projection publishes no route state (its end_txn carries no remote ids), so there is nothing to mark
@@ -9216,7 +9252,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							)
 						);
 						loadPersistedCopyBounds();
-						if (copyApplyActive() && supportsCheckpointFloors()) reserveCopyStartBounds(copyModeStartTime);
+						if (copyApplyActive() && supportsCheckpointFloors())
+							reserveCopyStartBounds(copyModeStartTime, copyFenceFor(copyModeStartTime, copyOriginAnchors));
 						if (
 							copyStartHoldDatabaseForTest &&
 							copyStartHoldDatabaseForTest === databaseName &&
@@ -12688,7 +12725,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						const version = auditRecord.version;
 						if (!(copiedVersionByOrigin.get(event.nodeId)! >= version))
 							copiedVersionByOrigin.set(event.nodeId, version);
-						const committed = committedCopyBounds.get(event.nodeId)! >= version;
+						// every row waits for the pass's fence, even one an earlier pass's bound already covers
+						const committed = committedCopyBounds.get(event.nodeId)! >= version && committedFence >= passFence;
 						if (!committed && !(passReservedBounds.get(event.nodeId)! >= version)) {
 							const reserved = copyBoundReservation(version, copyModeStartTime);
 							passReservedBounds.set(event.nodeId, reserved);

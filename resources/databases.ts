@@ -1323,6 +1323,27 @@ export function pendingOrRecordedDropTime(databaseName: string, tableName: strin
 	const candidates = [marker?.droppedTime, pending].filter((time) => Number.isFinite(time)) as number[];
 	return candidates.length ? Math.max(...candidates) : undefined;
 }
+/**
+ * Which incarnation of its name a live replicated table is: the newest drop of the name this node knows. A replicated
+ * drop carries the dropping node's time to every peer, and a recreate is stamped after the newest drop it knows, so
+ * nodes that have applied the same drops agree and a node lagging one does not. Undefined when this table is not
+ * shown to postdate that drop (no stamp, a drop still applying, or a class the catalog has since replaced).
+ */
+export function tableIncarnation(table: {
+	databaseName: string;
+	tableName: string;
+	dbisDB: any;
+	primaryKey?: string;
+	createdTime?: number;
+}): string | undefined {
+	const droppedTime = pendingOrRecordedDropTime(table.databaseName, table.tableName);
+	if (droppedTime === undefined) return '0';
+	const row = primaryCatalogRowFor(table)?.value;
+	const createdTime = row?.createdTime;
+	if (!row || row.dropping || !(createdTime > droppedTime)) return;
+	if (Number.isFinite(table.createdTime) && table.createdTime !== createdTime) return;
+	return String(droppedTime);
+}
 /** Right before a completion path removes the live tombstone at `tombstoneKey`; RocksDB callers hold the catalog lock. */
 export function promoteTombstoneToDropMarker(
 	rootStore: RootDatabaseKind,
