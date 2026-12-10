@@ -9,7 +9,14 @@ const YAML = require('yaml');
 const testUtils = require('../testUtils.js');
 testUtils.preTestPrep();
 
-const { createConfigFile, flattenConfig, initConfig, setConfiguration } = require('#src/config/configUtils');
+const {
+	createConfigFile,
+	flattenConfig,
+	initConfig,
+	setConfiguration,
+	stageInstallConfig,
+} = require('#src/config/configUtils');
+const { applyRootConfigEffect } = require('#src/components/rootConfigPublication');
 const { preserveRootConfig, readRootConfig, setRootConfigEntry } = require('../rootConfigFixture.js');
 
 const EXPORTER_PACKAGE = 'git+https://github.com/HarperFast/prometheus-exporter.git#semver:v1.2.0';
@@ -95,6 +102,25 @@ describe('<component>_package / <component>_port config params', () => {
 			assert.deepStrictEqual(written.http_exporter, { port: 9970 });
 		});
 
+		it("nests a port under a package-less entry's settings in an install template, never under Harper's own section", () => {
+			const templatePath = path.join(rootPath, 'template.yaml');
+			fs.writeFileSync(
+				templatePath,
+				YAML.stringify({ myapp: { urlPath: 'app', network: { port: 9000 } }, http: { exporter: { host: 'x' } } })
+			);
+
+			const staged = stageInstallConfig(
+				{ rootpath: rootPath, myapp_network_port: 9001, http_exporter_port: 9970 },
+				templatePath
+			);
+
+			const config = staged.configDoc.toJSON();
+			assert.deepStrictEqual(config.myapp, { urlPath: 'app', network: { port: 9001 } });
+			assert.strictEqual(config.myapp_network, undefined);
+			assert.deepStrictEqual(config.http.exporter, { host: 'x' });
+			assert.deepStrictEqual(config.http_exporter, { port: 9970 });
+		});
+
 		it('still nests registered params that end in _port', () => {
 			const written = writeFlattened({ http: { port: 9931 }, operationsApi: { network: { port: 9935 } } });
 
@@ -126,6 +152,83 @@ describe('<component>_package / <component>_port config params', () => {
 			const config = readRootConfig();
 			assert.deepStrictEqual(config.my_app, { package: 'my-app', network: { port: 9002 } });
 			assert.strictEqual(config.my_app_network, undefined);
+		});
+
+		it('nests a port under a component entry a payload deploy left without a package', async () => {
+			setRootConfigEntry('myapp', { package: 'my-app', urlPath: 'app', network: { port: 9000 } });
+			await applyRootConfigEffect('myapp', { kind: 'unset-package' });
+			assert.deepStrictEqual(readRootConfig().myapp, { urlPath: 'app', network: { port: 9000 } });
+
+			await setConfiguration({ operation: 'set_configuration', myapp_network_port: 9001 });
+
+			const config = readRootConfig();
+			assert.deepStrictEqual(config.myapp, { urlPath: 'app', network: { port: 9001 } });
+			assert.strictEqual(config.myapp_network, undefined);
+		});
+
+		it("nests a port under a package-less entry's existing settings at any depth", async () => {
+			setRootConfigEntry('myapp', { urlPath: 'app', network: { host: '0.0.0.0' } });
+			setRootConfigEntry('my_app', { urlPath: 'app2', admin: { network: { port: 9000 } } });
+
+			await setConfiguration({
+				operation: 'set_configuration',
+				myapp_network_port: 9001,
+				my_app_admin_network_port: 9002,
+			});
+
+			const config = readRootConfig();
+			assert.deepStrictEqual(config.myapp, { urlPath: 'app', network: { host: '0.0.0.0', port: 9001 } });
+			assert.deepStrictEqual(config.my_app, { urlPath: 'app2', admin: { network: { port: 9002 } } });
+			assert.strictEqual(config.myapp_network, undefined);
+			assert.strictEqual(config.my_app_admin_network, undefined);
+		});
+
+		it('writes a port as its own root entry when a package-less entry lacks those settings, or they are not a map', async () => {
+			setRootConfigEntry('newapp', { urlPath: 'app' });
+			setRootConfigEntry('scalarapp', { network: 9000 });
+			setRootConfigEntry('nullapp', { network: null });
+			setRootConfigEntry('listapp', { network: [9000] });
+
+			await setConfiguration({
+				operation: 'set_configuration',
+				newapp_network_port: 9001,
+				scalarapp_network_port: 9002,
+				nullapp_network_port: 9003,
+				listapp_network_port: 9004,
+			});
+
+			const config = readRootConfig();
+			assert.deepStrictEqual(config.newapp, { urlPath: 'app' });
+			assert.deepStrictEqual(config.newapp_network, { port: 9001 });
+			assert.deepStrictEqual(config.scalarapp, { network: 9000 });
+			assert.deepStrictEqual(config.scalarapp_network, { port: 9002 });
+			assert.deepStrictEqual(config.nullapp, { network: null });
+			assert.deepStrictEqual(config.nullapp_network, { port: 9003 });
+			assert.deepStrictEqual(config.listapp, { network: [9000] });
+			assert.deepStrictEqual(config.listapp_network, { port: 9004 });
+		});
+
+		it('never nests a port into a component entry nested inside another', async () => {
+			setRootConfigEntry('myapp', { urlPath: 'app', child: { package: 'old', network: { port: 9000 } } });
+
+			await setConfiguration({ operation: 'set_configuration', myapp_child_network_port: 9001 });
+
+			const config = readRootConfig();
+			assert.deepStrictEqual(config.myapp, { urlPath: 'app', child: { package: 'old', network: { port: 9000 } } });
+			assert.deepStrictEqual(config.myapp_child_network, { port: 9001 });
+		});
+
+		it("writes a port to a component named with the whole prefix, not into another component's settings", async () => {
+			setRootConfigEntry('myapp', { urlPath: 'app', network: { port: 9000 }, admin: { port: 9100 } });
+			setRootConfigEntry('myapp_network', { urlPath: 'net', port: 9002 });
+
+			await setConfiguration({ operation: 'set_configuration', myapp_network_port: 9003 });
+			await setConfiguration({ operation: 'set_configuration', myapp_admin_package: 'admin', myapp_admin_port: 9101 });
+
+			const config = readRootConfig();
+			assert.deepStrictEqual(config.myapp, { urlPath: 'app', network: { port: 9000 }, admin: { port: 9100 } });
+			assert.deepStrictEqual(config.myapp_network, { urlPath: 'net', port: 9003 });
+			assert.deepStrictEqual(config.myapp_admin, { package: 'admin', port: 9101 });
 		});
 
 		it('writes a port-only component as its own root entry, not under a section without a package', async () => {
