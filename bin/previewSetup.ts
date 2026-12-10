@@ -699,7 +699,7 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 			);
 		}
 		for (const gap of npmBuildGaps(root, ownBuild === true)) reminders.push(`${buildWorkflow} ${gap}`);
-		const copy = branchCopy(buildWorkflow, readFileSync(keptBuild, 'utf8'));
+		const copy = branchCopy(buildWorkflow, starterBuildWorkflow({ branch, nvmrc: ownBuild === true }));
 		if (copy !== 'same') {
 			reminders.push(
 				copy === 'absent'
@@ -768,9 +768,13 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 	const wroteStarter = Boolean(starter && workflowWritten);
 	const starterFiles = deploysBuild ? `${workflow} and ${buildWorkflow}` : workflow;
 	const previewCopy =
-		kept === undefined || (policyPending && actionsPolicy.afterCommit)
+		policyPending && actionsPolicy.afterCommit
 			? 'same'
-			: (actionsPolicy.branchCopy ?? branchCopy(workflow, kept));
+			: kept !== undefined
+				? (actionsPolicy.branchCopy ?? branchCopy(workflow, kept))
+				: wroteStarter && actionsPolicy.branchCopy !== 'absent'
+					? (actionsPolicy.branchCopy ?? 'same')
+					: 'same';
 	if (previewCopy !== 'same') {
 		reminders.push(
 			previewCopy === 'absent'

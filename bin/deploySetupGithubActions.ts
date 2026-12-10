@@ -886,16 +886,22 @@ export function deployActionBuild(
 	const named: { workflow: unknown; artifact: unknown }[] = [];
 	const jobs = workflow?.jobs && typeof workflow.jobs === 'object' ? Object.values(workflow.jobs) : [];
 	const neverRuns = (node: any) =>
-		node?.if === false || (typeof node?.if === 'string' && /^\s*(?:\$\{\{\s*)?false\s*(?:\}\})?\s*$/.test(node.if));
+		node?.if === false ||
+		(typeof node?.if === 'string' && /^\s*(?:\$\{\{)?[\s(]*false[\s)]*(?:\}\})?\s*$/i.test(node.if));
+	// Actions matches input names without regard to case.
+	const input = (step: any, name: string) =>
+		step?.with && typeof step.with === 'object'
+			? Object.entries(step.with).find(([key]) => key.toLowerCase() === name)?.[1]
+			: undefined;
 	for (const job of jobs as any[]) {
 		if (neverRuns(job)) continue;
 		for (const step of Array.isArray(job?.steps) ? job.steps : []) {
-			const name = step?.with?.build_workflow;
+			const name = input(step, 'build_workflow');
 			if (neverRuns(step) || typeof step?.uses !== 'string' || !/^HarperFast\/deploy-action@/i.test(step.uses.trim()))
 				continue;
 			if (typeof name === 'string' && name.trim() === '') continue;
 			if (name === undefined || name === null) continue;
-			named.push({ workflow: name, artifact: step.with.build_artifact });
+			named.push({ workflow: name, artifact: input(step, 'build_artifact') });
 		}
 	}
 	if (named.length === 0) return undefined;

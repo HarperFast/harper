@@ -326,7 +326,6 @@ type PolicyOutcome = 'allowed' | 'blocked' | 'unknown';
 const outcomeWithout = (plan: PolicyPlan): PolicyOutcome =>
 	plan.action === 'unknown' || ('patternAllows' in plan && plan.patternAllows) ? 'unknown' : 'blocked';
 
-/** How the default branch's copy of a file compares with this checkout's. */
 export type BranchCopy = 'same' | 'absent' | 'differs' | 'unread';
 
 /**

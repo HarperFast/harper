@@ -640,6 +640,17 @@ describe('harper preview setup (harper#3609)', () => {
 			);
 
 			output.length = 0;
+			await writeFile(
+				WORKFLOW,
+				edited.replace(
+					'build_workflow: preview-build.yaml',
+					'BUILD_WORKFLOW: preview-build.yaml\n          Build_Artifact: other-app'
+				)
+			);
+			await setup({ write_workflow: undefined });
+			assert.match(output.join('\n').split('\n').at(-1), /deploys the artifact other-app/);
+
+			output.length = 0;
 			await fs.rm(path.join(directory, 'package-lock.json'));
 			await setup({ write_workflow: undefined });
 			const both = output.join('\n');
@@ -673,7 +684,7 @@ describe('harper preview setup (harper#3609)', () => {
 				WORKFLOW,
 				edited.replaceAll(
 					'        uses: HarperFast/deploy-action@',
-					'        if: ${{ false }}\n        uses: HarperFast/deploy-action@'
+					'        if: ${{ (FALSE) }}\n        uses: HarperFast/deploy-action@'
 				)
 			);
 			await setup({ write_workflow: undefined });
@@ -1691,6 +1702,14 @@ describe('harper preview setup (harper#3609)', () => {
 			await setup({ write_workflow: undefined });
 			assert.match(printed(), /preview\.yaml on main is not the copy in this checkout/);
 			assert.doesNotMatch(printed(), /can deploy previews/);
+
+			output.length = 0;
+			await fs.rm(path.join(directory, WORKFLOW));
+			await fakeGh({ list: policyList([policy()]), contents: custom });
+			await setup({ write_workflow: true });
+			assert.match(printed(), /preview\.yaml on main is not the copy in this checkout/);
+			assert.doesNotMatch(printed(), /can deploy previews/);
+			await writeCheckoutWorkflow(starter);
 
 			output.length = 0;
 			await fakeGh({ list: { script: forbidden }, contents: custom });
