@@ -509,7 +509,7 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 	const unchecked = keptCustom || (!writeWorkflow && kept === undefined);
 	const checksCredential =
 		repository.private === true &&
-		byReference &&
+		(byReference || unchecked) &&
 		!credential &&
 		((kept !== undefined && isOneOf(kept, credentialStarters)) || (unchecked && args.credential !== false));
 	const credentialHeld = checksCredential ? await previewCredentialHeld(transport, names.components) : undefined;
@@ -546,7 +546,6 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 			: undefined;
 	if (
 		unchecked &&
-		byReference &&
 		repository.private === true &&
 		args.credential !== false &&
 		(credential || credentialHeld === true)
@@ -669,6 +668,16 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 		? `${PREVIEW_ARTIFACT}, which previews deploy`
 		: `the artifact ${workflow} deploys`;
 	let workflowWritten = !(missingBuild && keepsBuildStarter);
+	const remindOfBuildCopy = (copy: BranchCopy) => {
+		if (copy === 'same') return;
+		reminders.push(
+			copy === 'absent'
+				? `${buildWorkflow} is not on ${branch} yet: commit it there, or pull requests opened from ${branch} have no build to deploy.`
+				: copy === 'differs'
+					? `${buildWorkflow} on ${branch} is not the copy in this checkout, which is the one setup checked: commit this one there.`
+					: `Setup could not read ${buildWorkflow} on ${branch}: make sure it is the copy in this checkout, which is the one setup checked.`
+		);
+	};
 	if (keptBuildName === null) {
 		reminders.push(
 			`Setup could not tell which build workflow ${workflow} deploys: make sure the one its build_workflow names runs ` +
@@ -699,16 +708,7 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 			);
 		}
 		for (const gap of npmBuildGaps(root, ownBuild === true)) reminders.push(`${buildWorkflow} ${gap}`);
-		const copy = branchCopy(buildWorkflow, starterBuildWorkflow({ branch, nvmrc: ownBuild === true }));
-		if (copy !== 'same') {
-			reminders.push(
-				copy === 'absent'
-					? `${buildWorkflow} is not on ${branch} yet: commit it there, or pull requests opened from ${branch} have no build to deploy.`
-					: copy === 'differs'
-						? `${buildWorkflow} on ${branch} is not the copy in this checkout, which is the one setup checked: commit this one there.`
-						: `Setup could not read ${buildWorkflow} on ${branch}: make sure it is the copy in this checkout, which is the one setup checked.`
-			);
-		}
+		remindOfBuildCopy(branchCopy(buildWorkflow, starterBuildWorkflow({ branch, nvmrc: ownBuild === true })));
 	}
 	if (starter && checkout) {
 		// The build workflow first: a preview workflow left waiting for builds that never run would fail every PR.
@@ -740,6 +740,8 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 		}
 		if (buildPath && workflowWritten && root) {
 			for (const gap of npmBuildGaps(root, writtenNvmrc)) reminders.push(`${buildWorkflow} ${gap}`);
+			const copy = branchCopy(buildWorkflow, buildContent);
+			if (copy !== 'absent') remindOfBuildCopy(copy);
 		}
 	}
 	for (const note of notes) console.log(chalk.yellow(`  ${note}`));
@@ -772,10 +774,10 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 			? 'same'
 			: kept !== undefined
 				? (actionsPolicy.branchCopy ?? branchCopy(workflow, kept))
-				: wroteStarter && actionsPolicy.branchCopy !== 'absent'
-					? (actionsPolicy.branchCopy ?? 'same')
+				: wroteStarter && starter
+					? (actionsPolicy.branchCopy ?? branchCopy(workflow, starter))
 					: 'same';
-	if (previewCopy !== 'same') {
+	if (previewCopy !== 'same' && !(wroteStarter && previewCopy === 'absent')) {
 		reminders.push(
 			previewCopy === 'absent'
 				? `${workflow} is not on ${branch} yet: commit it there, since pull_request_target runs that copy.`
@@ -791,7 +793,7 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 	const policyReminder = !policyPending
 		? undefined
 		: actionsPolicy.afterCommit
-			? `Commit ${deploysBuild ? `${buildWorkflow} to ${branch}, and ${workflow}` : `${workflow} to ${branch}`} in place of the copy there, then run setup again to create its Actions event policy.`
+			? `Commit ${deploysBuild ? `${buildWorkflow} to ${branch}, and ${workflow}` : `${workflow} to ${branch}`} in place of the copy there, then run setup again to create its Actions event policy.${unknownPolicy ? ` ${unknownPolicy}` : ''}`
 			: unknownPolicy
 				? `${unknownPolicy}${wroteStarter ? ` Commit ${starterFiles} once one does.` : ''}`
 				: wroteStarter

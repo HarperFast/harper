@@ -661,6 +661,13 @@ describe('harper preview setup (harper#3609)', () => {
 			output.length = 0;
 			await writeFile(WORKFLOW, edited);
 			await setup({ write_workflow: undefined });
+			assert.match(
+				output.join('\n').split('\n').at(-1),
+				/setup could not check that the cluster holds a credential to fetch each PR's commit with, if \.github\/workflows\/preview\.yaml has the cluster fetch them/
+			);
+
+			output.length = 0;
+			await setup({ write_workflow: undefined, credential: false });
 			assert.match(output.join('\n').split('\n').at(-1), /✓ acme\/shop can deploy previews of shop to /);
 
 			output.length = 0;
@@ -671,7 +678,7 @@ describe('harper preview setup (harper#3609)', () => {
 					`  *contents/*) ${committedCopy} ;;\n  *) echo '${repository}' ;;\nesac\n`,
 				{ mode: 0o755 }
 			);
-			await setup({ write_workflow: undefined });
+			await setup({ write_workflow: undefined, credential: false });
 			assert.strictEqual(
 				output.join('\n').split('\n').at(-1),
 				'  .github/workflows/preview-build.yaml is not on main yet: commit it there, or pull requests opened from main ' +
@@ -1623,7 +1630,11 @@ describe('harper preview setup (harper#3609)', () => {
 			await setup({ actions_policy: false });
 			const text = printed();
 			assert.deepStrictEqual(await policyCalls(), []);
-			assert.ok((await ghCalls()).every((call) => !call.includes('contents/')));
+			assert.ok(
+				(await ghCalls()).every(
+					(call) => !call.includes('contents/') || call.includes('contents/.github/workflows/preview.yaml?ref=main')
+				)
+			);
 			assert.match(text, /Setup did not check or create one \(actions_policy=false\)\./);
 			assert.doesNotMatch(text, /until then|can deploy previews/);
 			assert.strictEqual(
@@ -1710,6 +1721,37 @@ describe('harper preview setup (harper#3609)', () => {
 			assert.match(printed(), /preview\.yaml on main is not the copy in this checkout/);
 			assert.doesNotMatch(printed(), /can deploy previews/);
 			await writeCheckoutWorkflow(starter);
+
+			output.length = 0;
+			await fs.rm(path.join(directory, WORKFLOW));
+			await fakeGh({
+				repositoryAnswer: { ...publicRepository(), private: true, visibility: 'private' },
+				contents: custom,
+			});
+			await setup({ write_workflow: true, credential: false });
+			assert.match(printed(), /preview\.yaml on main is not the copy in this checkout/);
+			assert.doesNotMatch(printed(), /can deploy previews/);
+
+			output.length = 0;
+			await fs.rm(path.join(directory, WORKFLOW));
+			await setup({ write_workflow: true, build: true });
+			assert.match(
+				printed(),
+				/preview-build\.yaml on main is not the copy in this checkout, which is the one setup checked/
+			);
+			await fs.rm(path.join(directory, '.github', 'workflows', 'preview-build.yaml'));
+			await writeCheckoutWorkflow(starter);
+
+			output.length = 0;
+			const throughPattern = policy({
+				conditions: { workflow_path: { include: ['.github/workflows/*.yaml'], exclude: [] } },
+			});
+			await fakeGh({ list: policyList([throughPattern]), contents: custom });
+			await setup({ write_workflow: undefined, credential: false });
+			assert.match(
+				printed().split('\n').at(-1),
+				/in place of the copy there, then run setup again to create its Actions event policy\. Setup could not tell whether/
+			);
 
 			output.length = 0;
 			await fakeGh({ list: { script: forbidden }, contents: custom });
@@ -1929,7 +1971,11 @@ describe('harper preview setup (harper#3609)', () => {
 			await fakeGh({ repositoryAnswer: { ...publicRepository(), private: true, visibility: 'private' } });
 			await setup({ actions_policy: true });
 			assert.deepStrictEqual(await policyCalls(), []);
-			assert.ok((await ghCalls()).every((call) => !call.includes('contents/')));
+			assert.ok(
+				(await ghCalls()).every(
+					(call) => !call.includes('contents/') || call.includes('contents/.github/workflows/preview.yaml?ref=main')
+				)
+			);
 			assert.doesNotMatch(printed(), /Actions event policy|is public/);
 		});
 
