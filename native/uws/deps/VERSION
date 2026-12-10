@@ -1,2 +1,7 @@
 uWebSockets 05e6c8b55b4d28293cf23570f0f61318f8600560 05e6c8b55b4d28293cf23570f0f61318f8600560
 uSockets 86097c490263ab662d62e8e7b541390bdec7d149
+patch 0001-stop-parsing-once-a-data-handler-closes-the-socket.patch
+patch 0002-leave-a-closed-sockets-extension-alone.patch
+patch 0003-remember-each-sockets-own-paused-events.patch
+patch 0004-close-every-socket-of-a-closing-context.patch
+patch 0005-report-poll-registration-failures.patch

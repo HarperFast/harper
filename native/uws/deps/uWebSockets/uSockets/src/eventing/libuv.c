@@ -18,6 +18,7 @@
 #include "libusockets.h"
 #include "internal/internal.h"
 #include <stdlib.h>
+#include <string.h>
 
 #ifdef LIBUS_USE_LIBUV
 
@@ -82,18 +83,32 @@ void us_poll_free(struct us_poll_t *p, struct us_loop_t *loop) {
     }
 }
 
-void us_poll_start(struct us_poll_t *p, struct us_loop_t *loop, int events) {
-    p->poll_type = us_internal_poll_type(p) | ((events & LIBUS_SOCKET_READABLE) ? POLL_TYPE_POLLING_IN : 0) | ((events & LIBUS_SOCKET_WRITABLE) ? POLL_TYPE_POLLING_OUT : 0);
+int us_poll_start(struct us_poll_t *p, struct us_loop_t *loop, int events) {
+    /* Zeroed, the handle shows after a failure whether libuv had taken it in */
+    memset(p->uv_p, 0, sizeof(uv_poll_t));
+    p->uv_p->data = p;
 
-    uv_poll_init_socket(loop->uv_loop, p->uv_p, p->fd);
-    uv_poll_start(p->uv_p, events, poll_cb);
+    int error = uv_poll_init_socket(loop->uv_loop, p->uv_p, p->fd);
+    if (!error) {
+        error = uv_poll_start(p->uv_p, events, poll_cb);
+    }
+    if (error) {
+        /* A handle libuv took in must be closed, and us_poll_free then frees it in close_cb_free_poll */
+        if (uv_handle_get_type((uv_handle_t *) p->uv_p) == UV_POLL) {
+            p->uv_p->data = 0;
+            uv_close((uv_handle_t *) p->uv_p, close_cb_free_poll);
+        }
+        return error;
+    }
+
+    p->poll_type = us_internal_poll_type(p) | ((events & LIBUS_SOCKET_READABLE) ? POLL_TYPE_POLLING_IN : 0) | ((events & LIBUS_SOCKET_WRITABLE) ? POLL_TYPE_POLLING_OUT : 0);
+    return 0;
 }
 
 void us_poll_change(struct us_poll_t *p, struct us_loop_t *loop, int events) {
-    if (us_poll_events(p) != events) {
+    /* Record the new events only once libuv takes them, so that a retry is not skipped */
+    if (us_poll_events(p) != events && !uv_poll_start(p->uv_p, events, poll_cb)) {
         p->poll_type = us_internal_poll_type(p) | ((events & LIBUS_SOCKET_READABLE) ? POLL_TYPE_POLLING_IN : 0) | ((events & LIBUS_SOCKET_WRITABLE) ? POLL_TYPE_POLLING_OUT : 0);
-
-        uv_poll_start(p->uv_p, events, poll_cb);
     }
 }
 

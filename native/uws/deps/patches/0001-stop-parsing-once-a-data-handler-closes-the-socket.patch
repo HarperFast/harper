@@ -1,0 +1,121 @@
+A data handler that closes the socket destroys the HTTP parser, including the fallback buffer the
+parser may be reading. Each body path now returns as soon as the handler reports the socket closed
+or shut down, before touching parser state.
+
+--- a/src/HttpParser.h
++++ b/src/HttpParser.h
+@@ -611,7 +611,11 @@ private:
+                     /* Go ahead and parse it (todo: better heuristics for emitting FIN to the app level) */
+                     std::string_view dataToConsume(data, length);
+                     for (auto chunk : uWS::ChunkIterator(&dataToConsume, &remainingStreamingBytes, true)) {
+-                        dataHandler(user, chunk, chunk.length() ? UINT64_MAX : 0);
++                        /* A data handler that closed the socket destroyed this parser: touch nothing more */
++                        void *returnedUser = dataHandler(user, chunk, chunk.length() ? UINT64_MAX : 0);
++                        if (returnedUser != user) {
++                            return {consumedTotal, returnedUser};
++                        }
+                     }
+                     if (isParsingInvalidChunkedEncoding(remainingStreamingBytes)) {
+                         return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
+@@ -637,7 +641,10 @@ private:
+ 
+                 if (!CONSUME_MINIMALLY) {
+                     unsigned int emittable = (unsigned int) std::min<uint64_t>(remainingStreamingBytes, length);
+-                    dataHandler(user, std::string_view(data, emittable), remainingStreamingBytes - emittable);
++                    void *returnedUser = dataHandler(user, std::string_view(data, emittable), remainingStreamingBytes - emittable);
++                    if (returnedUser != user) {
++                        return {consumedTotal + emittable, returnedUser};
++                    }
+                     remainingStreamingBytes -= emittable;
+ 
+                     data += emittable;
+@@ -646,7 +653,10 @@ private:
+                 }
+             } else {
+                 /* If we came here without a body; emit an empty data chunk to signal no data */
+-                dataHandler(user, {}, 0);
++                void *returnedUser = dataHandler(user, {}, 0);
++                if (returnedUser != user) {
++                    return {consumedTotal, returnedUser};
++                }
+             }
+ 
+             /* Consume minimally should break as easrly as possible */
+@@ -675,7 +685,10 @@ public:
+                 std::string_view dataToConsume(data, length);
+                 for (auto chunk : uWS::ChunkIterator(&dataToConsume, &remainingStreamingBytes, true)) {
+                     /* If we got the zero size chunk, maxRemainingBodyLength is 0, else it is practically infinity */
+-                    dataHandler(user, chunk, chunk.length() ? UINT64_MAX : 0);
++                    void *returnedUser = dataHandler(user, chunk, chunk.length() ? UINT64_MAX : 0);
++                    if (returnedUser != user) {
++                        return {0, returnedUser};
++                    }
+                 }
+                 if (isParsingInvalidChunkedEncoding(remainingStreamingBytes)) {
+                     return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
+@@ -687,19 +700,21 @@ public:
+                 // todo: refactor this
+                 if (remainingStreamingBytes >= length) {
+                     void *returnedUser = dataHandler(user, std::string_view(data, length), remainingStreamingBytes - length);
++                    if (returnedUser != user) {
++                        return {0, returnedUser};
++                    }
+                     remainingStreamingBytes -= length;
+-                    return {0, returnedUser};
++                    return {0, user};
+                 } else {
+                     void *returnedUser = dataHandler(user, std::string_view(data, remainingStreamingBytes), 0);
++                    if (returnedUser != user) {
++                        return {0, returnedUser};
++                    }
+ 
+                     data += (unsigned int) remainingStreamingBytes;
+                     length -= (unsigned int) remainingStreamingBytes;
+ 
+                     remainingStreamingBytes = 0;
+-
+-                    if (returnedUser != user) {
+-                        return {0, returnedUser};
+-                    }
+                 }
+             }
+ 
+@@ -732,7 +747,10 @@ public:
+                     if (isParsingChunkedEncoding(remainingStreamingBytes)) {
+                         std::string_view dataToConsume(data, length);
+                         for (auto chunk : uWS::ChunkIterator(&dataToConsume, &remainingStreamingBytes, true)) {
+-                            dataHandler(user, chunk, chunk.length() ? UINT64_MAX : 0);
++                            void *returnedUser = dataHandler(user, chunk, chunk.length() ? UINT64_MAX : 0);
++                            if (returnedUser != user) {
++                                return {0, returnedUser};
++                            }
+                         }
+                         if (isParsingInvalidChunkedEncoding(remainingStreamingBytes)) {
+                             return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
+@@ -743,19 +761,21 @@ public:
+                         // this is exactly the same as above!
+                         if (remainingStreamingBytes >= (unsigned int) length) {
+                             void *returnedUser = dataHandler(user, std::string_view(data, length), remainingStreamingBytes - (unsigned int) length);
++                            if (returnedUser != user) {
++                                return {0, returnedUser};
++                            }
+                             remainingStreamingBytes -= length;
+-                            return {0, returnedUser};
++                            return {0, user};
+                         } else {
+                             void *returnedUser = dataHandler(user, std::string_view(data, remainingStreamingBytes), 0);
++                            if (returnedUser != user) {
++                                return {0, returnedUser};
++                            }
+ 
+                             data += (unsigned int) remainingStreamingBytes;
+                             length -= (unsigned int) remainingStreamingBytes;
+ 
+                             remainingStreamingBytes = 0;
+-
+-                            if (returnedUser != user) {
+-                                return {0, returnedUser};
+-                            }
+                         }
+                     }
+                 }

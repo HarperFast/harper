@@ -318,6 +318,11 @@ private:
             /* Uncorking a closed socekt is fine, in fact it is needed */
             asyncSocket->uncork();
 
+            /* A handler that closed the socket destroyed its extension */
+            if (us_socket_is_closed(SSL, (us_socket_t *) s)) {
+                return s;
+            }
+
             /* If uncorking was successful and we are in shutdown state then send TCP FIN */
             if (asyncSocket->getBufferedAmount() == 0) {
                 /* We can now be in shutdown state */

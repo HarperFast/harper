@@ -8,7 +8,16 @@
  * @example node scripts/smokeInstalled.mts --registry 0.1.0
  */
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	writeFileSync,
+} from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -29,6 +38,10 @@ function check(condition: unknown, message: string): asserts condition {
 }
 
 const app = mkdtempSync(join(tmpdir(), 'uws-smoke-'));
+const installedPlatforms = () => {
+	const scope = join(app, 'node_modules', '@harperfast');
+	return existsSync(scope) ? readdirSync(scope).filter((name) => name.startsWith('uws-')) : [];
+};
 try {
 	writeFileSync(join(app, 'package.json'), '{"private":true}\n');
 	if (mode === '--tarballs') {
@@ -41,11 +54,23 @@ try {
 			renameSync(unpacked, join(app, 'node_modules', name));
 		}
 	} else {
-		// The publish job saw the release served, but this runner may reach a registry edge that has not.
-		let npm = run('npm', ['install', '--no-audit', '--no-fund', '--ignore-scripts', `@harperfast/uws@${source}`], app);
-		for (let attempt = 1; npm.status !== 0 && /E404|ETARGET/.test(npm.stderr) && attempt < 10; attempt++) {
+		// The publish job saw the release served, but this runner may reach a registry edge that has not,
+		// which fails the install or, for the optional platform package, silently leaves it out.
+		const install = () => {
+			rmSync(join(app, 'node_modules'), { recursive: true, force: true });
+			rmSync(join(app, 'package-lock.json'), { force: true });
+			const npm = run(
+				'npm',
+				['install', '--no-audit', '--no-fund', '--ignore-scripts', `@harperfast/uws@${source}`],
+				app
+			);
+			const stale = npm.status === 0 ? installedPlatforms().length === 0 : /E404|ETARGET/.test(npm.stderr);
+			return { npm, stale };
+		};
+		let { npm, stale } = install();
+		for (let attempt = 1; stale && attempt < 10; attempt++) {
 			await new Promise((resolve) => setTimeout(resolve, 15_000));
-			npm = run('npm', ['install', '--no-audit', '--no-fund', '--ignore-scripts', `@harperfast/uws@${source}`], app);
+			({ npm, stale } = install());
 		}
 		check(npm.status === 0, `npm install @harperfast/uws@${source} failed: ${npm.stderr}`);
 	}
@@ -53,7 +78,7 @@ try {
 	const { platformPackageName } = createRequire(import.meta.url)(
 		join(app, 'node_modules', '@harperfast', 'uws', 'dist', 'loadBinding.js')
 	);
-	const installed = readdirSync(join(app, 'node_modules', '@harperfast')).filter((name) => name.startsWith('uws-'));
+	const installed = installedPlatforms();
 	check(
 		installed.length === 1 && `@harperfast/${installed[0]}` === platformPackageName(),
 		`expected only ${platformPackageName()} beside the facade, found ${installed.join(', ') || 'none'}`

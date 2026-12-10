@@ -90,7 +90,7 @@ void us_poll_free(struct us_poll_t *p, struct us_loop_t *loop) {
     free(p);
 }
 
-void us_poll_start(struct us_poll_t *p, struct us_loop_t *loop, int events) {
+int us_poll_start(struct us_poll_t *p, struct us_loop_t *loop, int events) {
     p->events = events;
 
     if (events & LIBUS_SOCKET_READABLE) {
@@ -100,6 +100,7 @@ void us_poll_start(struct us_poll_t *p, struct us_loop_t *loop, int events) {
     if (events & LIBUS_SOCKET_WRITABLE) {
         dispatch_resume(p->gcd_write);
     }
+    return 0;
 }
 
 void us_poll_change(struct us_poll_t *p, struct us_loop_t *loop, int events) {

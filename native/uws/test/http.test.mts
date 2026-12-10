@@ -542,8 +542,8 @@ describe('HTTP', () => {
 		});
 		assert.strictEqual(
 			stdout.trim(),
-			'boom,batch,upgrade,later,async,upgrade later,getter,subscribe,inert,ended ' +
-				'closed,closed,closed,closed,closed,closed,closed,closed,closed,answered then ok'
+			'boom,batch,upgrade,later,async,upgrade later,getter,subscribe,inert,ended,writable,data ' +
+				'closed,closed,closed,closed,closed,closed,closed,closed,closed,answered,answered,closed then ok'
 		);
 	});
 

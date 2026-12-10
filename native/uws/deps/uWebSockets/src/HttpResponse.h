@@ -330,6 +330,8 @@ public:
             }
         }
 
+        /* The socket now speaks WebSocket, so ending this response must not close it */
+        getHttpResponseData()->state &= ~HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE;
         internalEnd({nullptr, 0}, 0, false, false);
 
         /* Grab the httpContext from res */
@@ -476,6 +478,10 @@ public:
      * Starts a timeout in some cases. Returns [ok, hasResponded] */
     std::pair<bool, bool> tryEnd(std::string_view data, uintmax_t totalSize = 0, bool closeConnection = false) {
         bool ok = internalEnd(data, totalSize, true, true, closeConnection);
+        /* Ending a Connection: close response can close the socket, which destroys its extension */
+        if (us_socket_is_closed(SSL, (us_socket_t *) this)) {
+            return {ok, true};
+        }
         return {ok, hasResponded()};
     }
 
@@ -561,6 +567,11 @@ public:
             if (this != newCorkedSocket ||
                 us_socket_context(SSL, (struct us_socket_t *) newCorkedSocket) != preCorkContext) {
                 return static_cast<HttpResponse *>(newCorkedSocket);
+            }
+
+            /* The handler may have closed the socket, which destroys its extension */
+            if (us_socket_is_closed(SSL, (us_socket_t *) this)) {
+                return this;
             }
 
             if (failed) {
