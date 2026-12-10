@@ -286,6 +286,7 @@ import { FrameWriter } from './frameWriter.ts';
 import { isExplicitDatabaseSubscription, tableReplicates } from './replicatedDatabases.ts';
 import {
 	cloneAttemptSource,
+	cloneHoldsNewDatabases,
 	liveCloneAttempt,
 	reportCloneCopyFailure as postCloneCopyFailure,
 } from '../cloneNode/cloneAttempt.ts';
@@ -8854,6 +8855,15 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									frameRetires(pendingMarkers, tableDefinition)
 								) {
 									refuseDeadDefinition(newDatabaseName, tableDefinition, 'DB_SCHEMA');
+									continue;
+								}
+								if (newDatabaseName !== 'system' && !databases[newDatabaseName] && cloneHoldsNewDatabases()) {
+									logger.info?.(
+										connectionId,
+										'Not creating database',
+										newDatabaseName,
+										'until this clone has decided on its snapshot'
+									);
 									continue;
 								}
 								try {

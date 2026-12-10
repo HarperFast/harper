@@ -13,6 +13,16 @@ export const CLONE_COMPLETED_AT_ENV = 'HARPER_CLONE_COMPLETED_AT';
 /** Worker to main thread, per failed replication session during a clone attempt: `{ database, message }`. */
 export const CLONE_COPY_FAILURE_MESSAGE = 'clone-copy-failure';
 
+/**
+ * Set while a clone has yet to decide which databases it restores from its leader's snapshot, and inherited by the
+ * workers started meanwhile, so replication creates no database the snapshot would then have to replace. The
+ * clone clears it and restarts its workers once it has decided.
+ */
+export const CLONE_SNAPSHOT_HOLD_ENV = 'HARPER_CLONE_SNAPSHOT_HOLD';
+export function cloneHoldsNewDatabases(): boolean {
+	return Boolean(process.env[CLONE_SNAPSHOT_HOLD_ENV]);
+}
+
 type CopyFailure = { database: string; message: string };
 let copyFailureListener: ((failure: CopyFailure) => void) | undefined;
 

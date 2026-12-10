@@ -52,6 +52,7 @@ import { cloneSSHKeysFromLeader } from './sshKeyClone.ts';
 import { monitorSyncLoop } from './syncMonitor.ts';
 import {
 	CLONE_COPY_FAILURE_MESSAGE,
+	CLONE_SNAPSHOT_HOLD_ENV,
 	CLONE_COMPLETION_GRACE_MS,
 	CLONE_COMPLETED_AT_ENV,
 	cloneAttemptPath as cloneAttemptFilePath,
@@ -308,6 +309,10 @@ export async function cloneNode(): Promise<void> {
 	const { setCloneBootstrapInProgress } = await import('../security/custodyState.js');
 	setCloneBootstrapInProgress(true);
 
+	// Before any worker exists: one started without it copies a database the snapshot step is still deciding on.
+	if (!usingCertAuth && !skipSnapshot && !(resumeMarker?.replicationEstablished && resumeMarker.shardAware))
+		process.env[CLONE_SNAPSHOT_HOLD_ENV] = '1';
+
 	// Start Harper to prepare for clone operations
 	const { main } = await import('../../bin/run.js');
 	await main();
@@ -353,7 +358,19 @@ export async function cloneNode(): Promise<void> {
 			// returns success-with-warning. Replay is cheap and safe — ensureNode upserts by node name,
 			// and a base copy already running resumes from its durable cursor rather than restarting.
 			writeSyncStartedMarker({ startedAt: syncStartedAt, replicationEstablished: false });
-			await establishReplicationSetup(syncStartedAt, resumeMarker);
+			try {
+				await establishReplicationSetup(syncStartedAt, resumeMarker);
+			} catch (error) {
+				// setup stopped before its own worker restart: the workers running still hold new databases off
+				if (process.env[CLONE_SNAPSHOT_HOLD_ENV]) {
+					delete process.env[CLONE_SNAPSHOT_HOLD_ENV];
+					const { restartWorkers } = await import('../../server/threads/manageThreads.js');
+					await restartWorkers().catch((restartError: unknown) =>
+						log(`Could not restart workers after clone setup failed: ${restartError}`, 'error')
+					);
+				}
+				throw error;
+			}
 			writeSyncStartedMarker({
 				startedAt: syncStartedAt,
 				replicationEstablished: true,
@@ -523,7 +540,12 @@ async function establishReplicationSetup(syncStartedAt: number, priorMarker?: Sy
 	// the existing self-bootstrap (cert-auth users are bootstrapping inside an already-clustered
 	// environment that has the cluster CA chain).
 	// with certificate auth nothing is restored, but a restore an earlier credential attempt left unfinished still stops setup
-	await cloneSnapshots(usingCertAuth ? undefined : leaderStatus?.node_name, shardedDatabases);
+	try {
+		await cloneSnapshots(usingCertAuth ? undefined : leaderStatus?.node_name, shardedDatabases);
+	} finally {
+		// the workers restarted below start without it
+		delete process.env[CLONE_SNAPSHOT_HOLD_ENV];
+	}
 	if (!usingCertAuth) await cloneSchemas(shardedDatabases);
 
 	// Base set node request
