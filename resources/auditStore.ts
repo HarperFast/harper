@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
-import { statfsSync } from 'node:fs';
+import { existsSync, renameSync, statfsSync } from 'node:fs';
+import { join } from 'node:path';
 import { readKey, writeKey } from 'ordered-binary';
 import { pack, unpack } from 'msgpackr';
 import { get as envGet } from '../utility/environment/environmentManager.ts';
@@ -36,7 +37,9 @@ import {
 	seedUnresumableThrough,
 	timestampAbove,
 } from './originClosedFloor.ts';
-import { isReadOnlyMode, openRocksDatabase } from './databases.ts';
+import { isReadOnlyMode, openCatalogStore, openRocksDatabase } from './databases.ts';
+import { mappingForJoiningNode } from './nodeIdMapping.ts';
+import { positionBefore } from './subscriptionCheckpoint.ts';
 
 /**
  * This module is responsible for the binary representation of audit records in an efficient form.
@@ -1986,6 +1989,136 @@ export async function stampDatabaseDirectory(
 		return generation;
 	} finally {
 		database.close();
+	}
+}
+const SNAPSHOT_JOIN_KEY = Symbol.for('snapshot-join');
+const SEQ_KEY = Symbol.for('seq');
+const REMOTE_NODE_IDS_KEY = Symbol.for('remote-ids');
+const COPY_BOUND_KEY = Symbol.for('copyBound');
+
+export interface SnapshotJoinIdentity {
+	/** The node the copy was taken from, as that node reported its own name. */
+	sourceName: string;
+	nodeName: string;
+	/** Catalogue symbols holding state of the source node itself: each key and its `[key, …]` rows are removed. */
+	nodeLocalKeys?: string[];
+	/** Catalogue symbols whose presence means work in flight on the source, which a copy cannot take over. */
+	refusedKeys?: string[];
+}
+
+export interface SnapshotJoin {
+	source: string;
+	sourceId: number;
+	ownNodeId: number;
+	floor: number;
+}
+
+/** The copy is intact and unchanged, and cannot become a joining node's database. */
+export class SnapshotJoinRefused extends Error {}
+
+export function readSnapshotJoin(store: any): SnapshotJoin | undefined {
+	const stored = store.getBinarySync ? store.getBinarySync(SNAPSHOT_JOIN_KEY) : store.getBinary(SNAPSHOT_JOIN_KEY);
+	return stored ? unpack(stored) : undefined;
+}
+
+function assertLogName(name: string): void {
+	if (typeof name !== 'string' || !name || name.startsWith('.') || /[\\/:\0]/.test(name) || /^local$/i.test(name))
+		throw new SnapshotJoinRefused(`${JSON.stringify(name)} cannot name a node's transaction log`);
+}
+
+function catalogueRange(key: symbol) {
+	return { start: key, end: [key, Buffer.from([0xff])] };
+}
+
+/**
+ * Makes the copy of `sourceName`'s database at `path`, which nothing has opened, the database of `nodeName`
+ * joining the source's cluster: the source's ids and rows stay as they are, its `local` log becomes the log of
+ * its name, and this node takes an id of its own. The source's sequence row is a plain position below its
+ * origin-closed floor, under which its log is complete in the copy; a route's certification is earned by
+ * receiving, never written here. A refusal leaves the copy unchanged.
+ */
+export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIdentity): Promise<SnapshotJoin> {
+	const { sourceName, nodeName } = identity;
+	assertLogName(sourceName);
+	assertLogName(nodeName);
+	if (sourceName === nodeName) throw new SnapshotJoinRefused(`${nodeName} cannot join from a copy of itself`);
+	const logs = join(path, 'transaction_logs');
+	const local = join(logs, 'local');
+	const handedOver = join(logs, sourceName);
+	const root = openRocksDatabase(path, { disableWAL: false });
+	try {
+		const catalogue = openCatalogStore(root as any);
+		try {
+			let joined = readSnapshotJoin(root);
+			if (joined && joined.source !== sourceName)
+				throw new SnapshotJoinRefused(`The copy already joined from ${joined.source}`);
+			if (!joined) {
+				if (existsSync(handedOver) || existsSync(join(logs, nodeName)))
+					throw new SnapshotJoinRefused(`The copy already holds a log named for ${sourceName} or ${nodeName}`);
+				for (const name of [...(identity.refusedKeys ?? []), 'copyCursor']) {
+					for (const _row of catalogue.getRange(catalogueRange(Symbol.for(name))))
+						throw new SnapshotJoinRefused(`The source had ${name} work in flight`);
+				}
+				for (const { key } of catalogue.getRange(catalogueRange(COPY_BOUND_KEY)))
+					if (Array.isArray(key) && key[2] === 'reserved')
+						throw new SnapshotJoinRefused('The source had a base copy in flight');
+				commitAuditMetadata(
+					root,
+					(read) => {
+						const floor = decodeAuditFloor(read(ORIGIN_CLOSED_FLOOR_KEY));
+						if (!isValidFloor(floor)) throw new SnapshotJoinRefused('The copy records no origin-closed floor');
+						let assigned: ReturnType<typeof mappingForJoiningNode>;
+						try {
+							assigned = mappingForJoiningNode(read(REMOTE_NODE_IDS_KEY), sourceName, nodeName);
+						} catch (error) {
+							throw new SnapshotJoinRefused((error as Error).message);
+						}
+						joined = { source: sourceName, sourceId: assigned.sourceId, ownNodeId: assigned.ownNodeId, floor };
+						const writes: Array<[symbol, Uint8Array]> = [
+							[REMOTE_NODE_IDS_KEY, assigned.mapping],
+							// the floor was the source's promise about its own log, which is no longer this node's
+							[ORIGIN_CLOSED_FLOOR_KEY, encodeAuditFloor(0)],
+							[SNAPSHOT_JOIN_KEY, pack(joined)],
+						];
+						const bounds = read(LOG_PURGE_BOUNDS_KEY);
+						const recorded = bounds === undefined ? undefined : unpack(bounds);
+						if (recorded?.logs || recorded?.positions) {
+							for (const byName of [recorded.logs, recorded.positions]) {
+								if (!byName || !Object.hasOwn(byName, 'local')) continue;
+								byName[sourceName] = byName.local;
+								delete byName.local;
+							}
+							writes.push([LOG_PURGE_BOUNDS_KEY, pack(recorded)]);
+						}
+						return writes;
+					},
+					'snapshot join'
+				);
+			}
+			if (existsSync(local) && !existsSync(handedOver)) {
+				// retired-segment markers sit beside the logs, by log name
+				const boundaries = join(logs, '.append-boundaries');
+				if (existsSync(join(boundaries, 'local'))) renameSync(join(boundaries, 'local'), join(boundaries, sourceName));
+				renameSync(local, handedOver);
+			}
+			const { sourceId, floor } = joined!;
+			catalogue.transactionSync(() => {
+				for (const { key, value } of catalogue.getRange(catalogueRange(SEQ_KEY))) {
+					// what a peer relayed back of the source's own writes was never read while they were its own
+					const kept = value?.nodes?.filter?.((node: any) => node?.id !== sourceId);
+					if (kept && kept.length !== value.nodes.length) catalogue.putSync(key, { seqId: value.seqId, nodes: kept });
+				}
+				catalogue.putSync([SEQ_KEY, sourceId], { seqId: positionBefore(floor), nodes: [] });
+				for (const name of identity.nodeLocalKeys ?? [])
+					for (const { key } of catalogue.getRange(catalogueRange(Symbol.for(name)))) catalogue.removeSync(key);
+			});
+			await root.flush({ allowWriteStall: true });
+			return joined!;
+		} finally {
+			catalogue.close();
+		}
+	} finally {
+		root.close();
 	}
 }
 export function setAuditRetention(retentionTime, defaultDelay = DEFAULT_AUDIT_CLEANUP_DELAY) {

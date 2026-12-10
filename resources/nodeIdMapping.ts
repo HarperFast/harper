@@ -37,6 +37,24 @@ export function assertStoredOwnNodeId(rootStore: any) {
 	const ownNodeId = ownNodeIdOf(record);
 	if (ownNodeId !== 0) refuseNameHeldByAnotherId(record.remoteNameToId, getThisNodeName(), ownNodeId);
 }
+/**
+ * The mapping a copy of `sourceName`'s database holds once `nodeName` owns it: every name keeps its id, and
+ * `nodeName` takes an id nothing in the copy carries. Throws when the copy cannot say which id is the source's.
+ */
+export function mappingForJoiningNode(stored: any, sourceName: string, nodeName: string) {
+	const record = stored ? unpack(stored) : null;
+	if (!record?.remoteNameToId) throw new Error('The copy has no node id mapping');
+	const sourceId = ownNodeIdOf(record);
+	const nameToId: Record<string, number> = record.remoteNameToId;
+	if (nameToId[sourceName] !== sourceId)
+		throw new Error(`The copy's own node id ${sourceId} is not mapped to ${sourceName}`);
+	if (nameToId[nodeName] !== undefined)
+		throw new Error(`Node name ${nodeName} already has node id ${nameToId[nodeName]} in the copy`);
+	const ownNodeId = nextNodeId(nameToId);
+	if (ownNodeId > MAX_OWN_NODE_ID) throw new Error(`The copy has no node id left below ${MAX_OWN_NODE_ID}`);
+	nameToId[nodeName] = ownNodeId;
+	return { sourceId, ownNodeId, mapping: pack({ ...record, ownNodeId, nodeName }) };
+}
 function getIdMappingRecord(auditStore) {
 	const stored = auditStore.getBinary(REMOTE_NODE_IDS);
 	const idMappingRecord = (stored ? unpack(stored) : null) ?? { remoteNameToId: {} };

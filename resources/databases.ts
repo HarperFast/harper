@@ -2061,7 +2061,7 @@ interface InitStoresOptions {
 	openedStores?: StoreOwner;
 }
 
-function openCatalogStore(rootStore: RootDatabaseKind, openedStores?: StoreOwner) {
+export function openCatalogStore(rootStore: RootDatabaseKind, openedStores?: StoreOwner) {
 	let attributesDbi = rootStore.dbisDb;
 	if (!attributesDbi) {
 		const internalDbiInit = createOpenDBIObject(false);
