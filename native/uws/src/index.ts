@@ -628,7 +628,18 @@ native.init({
 		const socket = new WebSocket(h, userData, route.behavior);
 		liveSockets[h % SLOT] = socket;
 		socketRoutes[h % SLOT] = route;
-		route.open?.(socket);
+		// With no upgrade handler, uWebSockets opens the socket while it walks its routes.
+		const inline = route.upgrade === undefined;
+		if (inline) {
+			routing++;
+		}
+		try {
+			route.open?.(socket);
+		} finally {
+			if (inline) {
+				routing--;
+			}
+		}
 	},
 	wsMessage(h, message, isBinary) {
 		const socket = liveSocket(h);
