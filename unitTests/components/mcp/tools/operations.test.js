@@ -1,5 +1,7 @@
 const assert = require('node:assert');
 const { Readable } = require('node:stream');
+const { spawnSync } = require('node:child_process');
+const path = require('node:path');
 const {
 	registerOperationsTools,
 	DEFAULT_ALLOW,
@@ -447,6 +449,9 @@ describe('mcp/tools/operations — catalog coverage lint', () => {
 				'ne',
 				'eq',
 				'in',
+				'not_in',
+				'not_equals',
+				'not_includes',
 				'matches',
 			])
 				assert.ok(condition.properties[field].enum.includes(comparator), `${field} ${comparator}`);
@@ -473,6 +478,24 @@ describe('mcp/tools/operations — catalog coverage lint', () => {
 		// We can't introspect that programmatically without parsing the file; this stub
 		// keeps the requirement visible in the test surface as a reminder for reviewers.
 		assert.ok(Object.keys(OPERATION_DESCRIPTIONS).length >= 45, 'catalog should have authored coverage');
+	});
+});
+
+describe('mcp/tools/operations — module load', () => {
+	// the input schemas load inside search.ts's import cycle, so they may read only what is initialized by then
+	it('loads through the package entry in a fresh process', function () {
+		this.timeout(120000);
+		const result = spawnSync(
+			process.execPath,
+			[...process.execArgv, '-e', "require('#src/index'); console.log('loaded')"],
+			{
+				cwd: path.join(__dirname, '../../../..'),
+				encoding: 'utf8',
+				timeout: 110000,
+			}
+		);
+		// a startup module handles an uncaught error, so the exit status alone does not show that the require threw
+		assert.match(result.stdout, /^loaded$/m, result.stderr);
 	});
 });
 

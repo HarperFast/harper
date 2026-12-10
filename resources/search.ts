@@ -6,6 +6,7 @@ import { SKIP, ExtendedIterable } from '@harperfast/extended-iterable';
 import { INVALIDATED, EVICTED, freezeRecord } from './Table.ts';
 import type { DirectCondition, Id } from './ResourceInterface.ts';
 import { RequestTarget } from './RequestTarget.ts';
+import { ALTERNATE_COMPARATOR_NAMES, NEGATABLE_BASE_COMPARATORS } from './comparatorNames.ts';
 import { lastMetadata } from './RecordEncoder.ts';
 import { CHECKS_BUDGET, EventLoopBudget } from '../utility/eventLoopBudget.ts';
 import { writeKeyId, getReadTransactionGuard } from './DatabaseTransaction.ts';
@@ -14,7 +15,6 @@ import { RocksDatabase } from '@harperfast/rocksdb-js';
 import { appendHeader } from '../server/serverHelpers/Headers.ts';
 import type { FullTextCondition } from './indexes/fullTextQueryIndex.ts';
 import {
-	FULL_TEXT_POSITIVE_COMPARATORS,
 	fullTextComparatorMode,
 	fullTextFuzzyOptions,
 	validateFullTextFuzzyOptions,
@@ -2069,47 +2069,11 @@ function joinFrom(rightIterable, attribute, store, joined: Map<any, any[]>, sear
 	return results;
 }
 
-export const ALTERNATE_COMPARATOR_NAMES = {
-	'eq': 'equals',
-	'greater_than': 'gt',
-	'greaterThan': 'gt',
-	'greater_than_equal': 'ge',
-	'greaterThanEqual': 'ge',
-	'less_than': 'lt',
-	'lessThan': 'lt',
-	'less_than_equal': 'le',
-	'lessThanEqual': 'le',
-	'not_equal': 'ne',
-	'notEqual': 'ne',
-	'equal': 'equals',
-	'sw': 'starts_with',
-	'startsWith': 'starts_with',
-	'ew': 'ends_with',
-	'endsWith': 'ends_with',
-	'ct': 'contains',
-	'includes': 'in',
-	'>': 'gt',
-	'>=': 'ge',
-	'<': 'lt',
-	'<=': 'le',
-	'...': 'between',
-};
+export { ALTERNATE_COMPARATOR_NAMES };
 
 // Canonical comparators whose value is a list (array) of values. Used to recognize the
 // REST `(v1,v2,...)` value syntax during parsing.
 const LIST_VALUE_COMPARATORS = new Set(['in', 'between', 'gele', 'gelt', 'gtlt', 'gtle']);
-
-// Base comparators that accept the `not_` prefix to produce a negated form.
-// `not_equal` is an existing alias for `ne` and keeps its existing semantics.
-const NEGATABLE_BASE_COMPARATORS = new Set([
-	'in',
-	'between',
-	'starts_with',
-	'ends_with',
-	'contains',
-	'equals',
-	...FULL_TEXT_POSITIVE_COMPARATORS,
-]);
 
 /**
  * Resolve a comparator name to a (possibly stripped) base comparator and a

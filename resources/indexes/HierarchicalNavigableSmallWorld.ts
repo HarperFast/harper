@@ -1984,8 +1984,7 @@ export class HierarchicalNavigableSmallWorld {
 		// holds as the table grows.
 		let effectiveEf = this.efConstructionSearch;
 		const explicitEf = ef !== undefined && ef > 0;
-		// a schema value that is not a finite number above the ceiling (one stored before schema options
-		// were checked) leaves the ceiling in place
+		// a schema ef stored before schema options were checked may not be a number
 		if (explicitEf)
 			effectiveEf = Math.min(
 				ef,

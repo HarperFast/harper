@@ -19,7 +19,7 @@
  * — better than silently dropping them from the tool surface.
  */
 import { FULL_TEXT_COMPARATORS } from '../../../../resources/indexes/fullTextQueryProtocol.ts';
-import { ALTERNATE_COMPARATOR_NAMES } from '../../../../resources/search.ts';
+import { ALTERNATE_COMPARATOR_NAMES, NEGATABLE_BASE_COMPARATORS } from '../../../../resources/comparatorNames.ts';
 
 /** Permissive default for any opted-in operation that doesn't have a hand-curated schema yet. */
 export const PERMISSIVE_SCHEMA: object = {
@@ -28,20 +28,26 @@ export const PERMISSIVE_SCHEMA: object = {
 	description: 'Free-form arguments — Harper validates server-side and returns a structured error if invalid.',
 };
 
+const COMPARATOR_SPELLINGS = [
+	'equals',
+	'contains',
+	'starts_with',
+	'ends_with',
+	'between',
+	'in',
+	'lt',
+	'le',
+	'gt',
+	'ge',
+	'ne',
+	...Object.keys(ALTERNATE_COMPARATOR_NAMES),
+];
 const SEARCH_COMPARATORS = [
 	...new Set([
-		'equals',
-		'contains',
-		'starts_with',
-		'ends_with',
-		'between',
-		'in',
-		'lt',
-		'le',
-		'gt',
-		'ge',
-		'ne',
-		...Object.keys(ALTERNATE_COMPARATOR_NAMES),
+		...COMPARATOR_SPELLINGS,
+		...COMPARATOR_SPELLINGS.filter((name) =>
+			NEGATABLE_BASE_COMPARATORS.has(ALTERNATE_COMPARATOR_NAMES[name] ?? name)
+		).map((name) => `not_${name}`),
 		...FULL_TEXT_COMPARATORS,
 	]),
 ];

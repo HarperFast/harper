@@ -41,7 +41,7 @@ import { SchemaEventMsg } from '../../server/threads/itc.ts';
 import { asyncSetTimeout } from '../../utility/common_utils.ts';
 import { transaction } from '../../resources/transaction.ts';
 import { searchOpening, releaseSearchOpening } from '../../resources/Resource.ts';
-import { ALTERNATE_COMPARATOR_NAMES } from '../../resources/search.ts';
+import { ALTERNATE_COMPARATOR_NAMES } from '../../resources/comparatorNames.ts';
 import type {
 	Condition,
 	Query,
@@ -80,11 +80,8 @@ export type SearchByConditionsRequest = Query &
 	};
 
 const DISTANCES = new Set(['cosine', 'euclidean', 'dotProduct']);
-/**
- * The comparator, lt or le, under which a condition on an HNSW attribute keeps its target, distance, ef and
- * filterExpansion, after checking them. A condition on any other attribute drops those keys unchecked, as before: a
- * target would stop the value's coercion to the attribute's type.
- */
+// A condition on an attribute with no HNSW index keeps none of the vector keys: a target would stop the value's
+// coercion to the attribute's type.
 function vectorThreshold(condition: DirectCondition, table: any): 'lt' | 'le' | undefined {
 	if (!vectorAttribute(table, condition.attribute ?? condition.search_attribute)) return;
 	const comparator = condition.comparator ?? condition.search_type;
@@ -120,7 +117,7 @@ function vectorAttribute(table: any, attribute: unknown): boolean {
 	const name = path[path.length - 1];
 	return owner?.attributes?.find((candidate: any) => candidate.name === name)?.indexed?.type === 'HNSW';
 }
-// resolved on first use, since only a leaf with a target needs the table its relationship group runs on
+// only a leaf with a target needs the table its relationship group runs on
 function relatedOwner(owner: () => any, attribute: unknown): () => any {
 	let related: any;
 	let resolved = false;
