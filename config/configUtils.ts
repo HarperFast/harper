@@ -1319,6 +1319,7 @@ function configParamPath(configParam: string, configDoc: _YAML.Document, args: o
 			if (
 				!isReservedComponentName(component) &&
 				!isHarperConfigRoot(component) &&
+				!SET_CONFIGURATION_ONLY_PARAMS.has(component) &&
 				(configDoc.hasIn([component, 'package']) ||
 					Object.hasOwn(args, `${component}_package`) ||
 					Object.hasOwn(args, `${component}_port`) ||
@@ -1333,7 +1334,6 @@ function configParamPath(configParam: string, configDoc: _YAML.Document, args: o
 
 /** A map carrying `package` is a component entry an older `_` split nested (`prometheus.exporter`), not settings. */
 function isComponentSettingsMap(configDoc: _YAML.Document, component: string, nestedKeys: string[]): boolean {
-	if (SET_CONFIGURATION_ONLY_PARAMS.has(component)) return false;
 	let node = configDoc.get(component, true);
 	if (!YAML.isMap(node)) return false;
 	for (const key of nestedKeys) {

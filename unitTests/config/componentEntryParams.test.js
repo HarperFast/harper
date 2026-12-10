@@ -129,12 +129,12 @@ describe('<component>_package / <component>_port config params', () => {
 			);
 
 			const staged = stageInstallConfig(
-				{ rootpath: rootPath, models_generative_port: 9001, seqapp_0_port: 9002 },
+				{ rootpath: rootPath, models_port: 9000, models_generative_port: 9001, seqapp_0_port: 9002 },
 				templatePath
 			);
 
 			const config = staged.configDoc.toJSON();
-			assert.deepStrictEqual(config.models, { generative: { host: 'x' } });
+			assert.deepStrictEqual(config.models.generative, { host: 'x' });
 			assert.deepStrictEqual(config.models_generative, { port: 9001 });
 			assert.deepStrictEqual(config.seqapp, [{ port: 9000 }]);
 			assert.deepStrictEqual(config.seqapp_0, { port: 9002 });
