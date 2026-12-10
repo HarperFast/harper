@@ -168,7 +168,7 @@ function coverage(policy: any, workflow: string): 'every' | 'path' | 'pattern' |
 }
 
 type PolicyPlan =
-	| { action: 'create' }
+	| { action: 'create'; patternAllows: boolean }
 	| { action: 'allowed'; by: string[] }
 	| { action: 'conflict'; problems: string[] }
 	| { action: 'unknown'; reason: string };
@@ -183,6 +183,7 @@ function planActionsPolicy(policies: any[], repository: string, workflow: string
 	const inactive: string[] = [];
 	const unreadable: string[] = [];
 	const allowing: string[] = [];
+	let patternAllows = false;
 	for (const policy of policies) {
 		const covers = coverage(policy, workflow);
 		if (!covers) continue;
@@ -209,6 +210,7 @@ function planActionsPolicy(policies: any[], repository: string, workflow: string
 			);
 		} else if (active) {
 			if (covers !== 'pattern') allowing.push(policyLabel(policy));
+			else patternAllows = true;
 		} else if (ownedForFile) {
 			inactive.push(
 				`Policy "${policy.name}" targets ${workflow} but is ${policy.enforcement === 'evaluate' ? 'in evaluate mode' : 'disabled'}, ` +
@@ -223,7 +225,7 @@ function planActionsPolicy(policies: any[], repository: string, workflow: string
 	}
 	if (allowing.length > 0) return { action: 'allowed', by: allowing };
 	if (inactive.length > 0) return { action: 'conflict', problems: inactive };
-	return { action: 'create' };
+	return { action: 'create', patternAllows };
 }
 
 function previewActionsPolicy(workflow: string, events: string[]): ActionsPolicyBody {
@@ -358,12 +360,18 @@ function verifiedEvents(
 
 /**
  * Runs before anything changes. `pending` is whether the workflow still needs a policy that is not in place, so a
- * starter written in this run should wait for one; `afterCommit`, that setup can create it only once the starter is
- * committed in place of another copy.
+ * starter written in this run should wait for one; `unknown`, that setup did not learn whether one is, either because
+ * it was told not to look (`actions_policy=false`) or because it could not tell; `afterCommit`, that setup can create
+ * it only once the starter is committed in place of another copy. Policies are read before setup decides it will not
+ * create one, so a policy already in place is reported whatever the workflow.
  */
-export async function prepareActionsPolicy(
-	setup: ActionsPolicySetup
-): Promise<{ planned?: PlannedPolicy; pending: boolean; afterCommit?: boolean; visibilityUnknown?: boolean }> {
+export async function prepareActionsPolicy(setup: ActionsPolicySetup): Promise<{
+	planned?: PlannedPolicy;
+	pending: boolean;
+	unknown?: 'opted-out' | 'unread';
+	afterCommit?: boolean;
+	visibilityUnknown?: boolean;
+}> {
 	const { repository, workflow } = setup;
 	if (repository.private === true) return { pending: false };
 	if (repository.private !== false) {
@@ -371,15 +379,14 @@ export async function prepareActionsPolicy(
 		return { pending: false, visibilityUnknown: true };
 	}
 	if (setup.consent === false) {
-		printFallback(repository, workflow, 'Setup did not create one (actions_policy=false).');
-		return { pending: true };
+		printFallback(repository, workflow, 'Setup did not check or create one (actions_policy=false).');
+		return { pending: true, unknown: 'opted-out' };
 	}
 	const verified = verifiedEvents(setup);
-	if ('reason' in verified) {
+	if ('reason' in verified && PATTERN_CHARACTERS.test(workflow)) {
 		printFallback(repository, workflow, verified.reason);
-		return { pending: true, afterCommit: verified.afterCommit };
+		return { pending: true, unknown: 'unread' };
 	}
-	const body = previewActionsPolicy(workflow, verified.events);
 	const read = readActionsPolicies(repository.fullName);
 	if ('reason' in read) {
 		printFallback(
@@ -387,13 +394,28 @@ export async function prepareActionsPolicy(
 			workflow,
 			`Setup could not read its Actions policies (${read.reason}), so it created none.`
 		);
-		return { pending: true };
+		return { pending: true, unknown: 'unread' };
 	}
-	const plan = planActionsPolicy(read.policies, repository.fullName, workflow, verified.events);
+	const events =
+		'events' in verified
+			? verified.events
+			: (setup.checkoutWorkflow !== undefined && workflowTriggerEvents(setup.checkoutWorkflow)) || [
+					PULL_REQUEST_TARGET,
+				];
+	const plan = planActionsPolicy(read.policies, repository.fullName, workflow, events);
 	if (plan.action !== 'create') {
 		printPlan(repository, workflow, plan);
-		return { pending: plan.action !== 'allowed' };
+		return { pending: plan.action !== 'allowed', ...(plan.action === 'unknown' && { unknown: 'unread' as const }) };
 	}
+	if ('reason' in verified) {
+		printFallback(repository, workflow, verified.reason);
+		return {
+			pending: true,
+			afterCommit: verified.afterCommit,
+			...(plan.patternAllows && { unknown: 'unread' as const }),
+		};
+	}
+	const body = previewActionsPolicy(workflow, verified.events);
 	if (repository.canAdminister === false) {
 		printFallback(
 			repository,

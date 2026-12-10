@@ -15,10 +15,17 @@ const {
 	starterPreviewWorkflow,
 } = require('#src/bin/previewSetup');
 const { checkPreviewWorkflowFile, passesTargetToDeployAction } = require('#src/bin/deploySetupGithubActions');
+const { scanPackageDirectory } = require('#src/components/packageComponent');
+const micromatch = require('micromatch');
 const { prompts } = require('#src/utility/interactivePrompts');
 const cliOperationsModule = require('#js/bin/cliOperations');
 
 const TARGET = 'https://cluster.example.com:9925/';
+/** What the build starter's npm ci and npm run build need, so setup has nothing to say about them. */
+const writeNpmApp = async (directory) => {
+	await fs.writeFile(path.join(directory, 'package.json'), JSON.stringify({ scripts: { build: 'next build' } }));
+	await fs.writeFile(path.join(directory, 'package-lock.json'), JSON.stringify({ lockfileVersion: 3 }));
+};
 const WORKFLOW = path.join('.github', 'workflows', 'preview.yaml');
 
 describe('harper preview setup (harper#3609)', () => {
@@ -323,7 +330,8 @@ describe('harper preview setup (harper#3609)', () => {
 				'!.git/',
 				'!**/node_modules/',
 				'!**/.next/cache/',
-				'!**/.env*.local',
+				'!**/.env.local',
+				'!**/.env.?*.local',
 				'!**/.npmrc',
 			]);
 			assert.strictEqual(upload.with['include-hidden-files'], true);
@@ -331,6 +339,37 @@ describe('harper preview setup (harper#3609)', () => {
 				YAML.parse(starterBuildWorkflow({ branch: 'main', nvmrc: true })).jobs.build.steps[1].with['node-version-file'],
 				'.nvmrc'
 			);
+		});
+
+		it('leaves out of its artifact the local env files a directory deploy leaves out (harper#5205 review)', async () => {
+			const files = [
+				'.env',
+				'.env.local',
+				'.envrc',
+				'.envrc.local',
+				'.env.production.local',
+				'production.env',
+				'apps/web/.env.production',
+				'apps/web/.env.local',
+				'apps/web/.env.staging.local',
+				'apps/web/.envrc.local',
+				'.env..local',
+				'index.js',
+			];
+			for (const name of files) await writeFile(name, 'x');
+			const { localEnvFiles } = await scanPackageDirectory(directory, { skip_local_env: true });
+			const upload = YAML.parse(starterBuildWorkflow({ branch: 'main', nvmrc: false })).jobs.build.steps.at(-1);
+			// @actions/glob, which upload-artifact uses, matches dot files with `**`.
+			const excluded = upload.with.path
+				.trim()
+				.split('\n')
+				.filter((line) => line.startsWith('!'))
+				.map((line) => line.slice(1));
+			const dropped = files.filter((name) =>
+				excluded.some((pattern) => micromatch.isMatch(name, pattern, { dot: true }))
+			);
+			assert.deepStrictEqual(dropped.sort(), localEnvFiles.map((name) => name.split(path.sep).join('/')).sort());
+			assert.ok(!dropped.includes('.envrc.local'));
 		});
 
 		it('writes the build workflow and the preview workflow that deploys what it uploads', async () => {
@@ -509,21 +548,88 @@ describe('harper preview setup (harper#3609)', () => {
 			assert.doesNotMatch(output.join('\n'), /can deploy previews/);
 		});
 
-		it('notes a build workflow beside the build starter that is not the one setup writes', async () => {
+		it('ends with a reminder, not success, beside a build workflow that is not the one setup writes (harper#5205 review)', async () => {
 			await writeFile(WORKFLOW, starterPreviewWorkflow({ app: 'shop', branch: 'main', build: true }));
-			await writeFile(BUILD_WORKFLOW, 'name: mine\n');
-			await setup({ write_workflow: undefined });
-			const text = output.join('\n');
-			assert.match(
-				text,
-				/\.github\/workflows\/preview-build\.yaml is not the one setup writes, and setup does not check it: previews deploy what its pull_request runs upload as preview-app\./
-			);
-			assert.match(text, /can deploy previews/);
+			const reminder =
+				'  .github/workflows/preview-build.yaml is not the one setup writes, and setup did not check it: make sure it ' +
+				'runs on each pull request and uploads the application as preview-app, which previews deploy.';
+			for (const content of [
+				'name: mine\n',
+				starterBuildWorkflow({ branch: 'main', nvmrc: false }).replace('npm run build', 'npm run build:preview'),
+			]) {
+				output.length = 0;
+				await writeFile(BUILD_WORKFLOW, content);
+				await setup({ write_workflow: undefined });
+				const lines = output.join('\n').split('\n');
+				assert.doesNotMatch(lines.join('\n'), /can deploy previews/);
+				assert.strictEqual(lines.at(-1), reminder);
+			}
 
 			output.length = 0;
+			await writeNpmApp(directory);
 			await writeFile(BUILD_WORKFLOW, starterBuildWorkflow({ branch: 'main', nvmrc: true }));
 			await setup({ write_workflow: undefined });
-			assert.doesNotMatch(output.join('\n'), /is not the one setup writes/);
+			const lines = output.join('\n').split('\n');
+			assert.doesNotMatch(lines.join('\n'), /is not the one setup writes/);
+			assert.match(lines.at(-1), /✓ acme\/shop can deploy previews of shop to /);
+		});
+
+		it('keeps ending with what to change when it runs again over the build pair it wrote (harper#5205 review)', async () => {
+			await writeFile('package.json', JSON.stringify({ scripts: { build: 'next build' } }));
+			await writeFile('pnpm-lock.yaml', '');
+			await setup({ build: true });
+			for (const extra of [{ write_workflow: undefined }, { write_workflow: undefined, build: true }]) {
+				output.length = 0;
+				await setup(extra);
+				const text = output.join('\n');
+				assert.match(text, /\(it has pnpm-lock\.yaml\): change its install step/, JSON.stringify(extra));
+				assert.doesNotMatch(text, /can deploy previews/, JSON.stringify(extra));
+			}
+			await writeFile('package.json', '{ not json');
+			output.length = 0;
+			await setup({ write_workflow: undefined });
+			assert.match(output.join('\n'), /package\.json has no build script/);
+		});
+
+		it('ends with what to change when the checkout does not install with npm ci or build with npm run build (harper#5205 review)', async () => {
+			const withBuild = JSON.stringify({ scripts: { build: 'next build' } });
+			const cases = [
+				[
+					{ 'package.json': withBuild, 'pnpm-lock.yaml': '' },
+					/no package-lock\.json or npm-shrinkwrap\.json for it to install from \(it has pnpm-lock\.yaml\)/,
+				],
+				[{ 'package.json': withBuild, 'yarn.lock': '', 'bun.lock': '' }, /\(it has yarn\.lock, bun\.lock\)/],
+				[{ 'package.json': withBuild }, /no package-lock\.json or npm-shrinkwrap\.json for it to install from: change/],
+				[
+					{ 'package.json': '{}', 'package-lock.json': '{}' },
+					/runs npm run build, and package\.json has no build script/,
+				],
+				[{ 'package-lock.json': '{}' }, /runs npm run build, and package\.json has no build script/],
+			];
+			for (const [files, expected] of cases) {
+				for (const name of ['package.json', 'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock']) {
+					await fs.rm(path.join(directory, name), { force: true });
+				}
+				await fs.rm(path.join(directory, '.github'), { recursive: true, force: true });
+				for (const [name, content] of Object.entries(files)) await writeFile(name, content);
+				output.length = 0;
+				await setup({ build: true });
+				const text = output.join('\n');
+				assert.strictEqual(await read(BUILD_WORKFLOW), starterBuildWorkflow({ branch: 'main', nvmrc: false }));
+				assert.match(text, expected, JSON.stringify(files));
+				assert.doesNotMatch(text, /can deploy previews/, JSON.stringify(files));
+				assert.match(
+					text.split('\n').at(-1),
+					/^ {2}Commit \.github\/workflows\/preview\.yaml and \.github\/workflows\/preview-build\.yaml to main/
+				);
+			}
+
+			await fs.rm(path.join(directory, '.github'), { recursive: true, force: true });
+			await writeNpmApp(directory);
+			output.length = 0;
+			await setup({ build: true });
+			assert.doesNotMatch(output.join('\n'), /npm ci|npm run build/);
+			assert.match(output.join('\n'), /✓ acme\/shop can deploy previews of shop to /);
 		});
 
 		it('withholds success while the build starter it finds has no build workflow beside it', async () => {
@@ -535,6 +641,7 @@ describe('harper preview setup (harper#3609)', () => {
 			assert.doesNotMatch(output.join('\n'), /can deploy previews|is private/);
 
 			output.length = 0;
+			await writeNpmApp(directory);
 			await writeFile(BUILD_WORKFLOW, starterBuildWorkflow({ branch: 'main', nvmrc: false }));
 			await setup({ write_workflow: undefined });
 			assert.match(output.join('\n'), /can deploy previews/);
@@ -759,6 +866,7 @@ describe('harper preview setup (harper#3609)', () => {
 		});
 
 		it('creates one for the starter that deploys a build, with or without build=true', async () => {
+			await writeNpmApp(directory);
 			await setup({ build: true, actions_policy: true });
 			assert.deepStrictEqual((await posted()).conditions.workflow_path.include, ['.github/workflows/preview.yaml']);
 			assert.deepStrictEqual((await posted()).rules[0].parameters.allowed_events, ['pull_request_target']);
@@ -797,7 +905,7 @@ describe('harper preview setup (harper#3609)', () => {
 				/Setup creates one only for the starter workflow it writes, since the policy lets every job in \.github\/workflows\/preview\.yaml run on pull_request_target\./
 			);
 			assert.doesNotMatch(printed(), /printf/);
-			assert.deepStrictEqual(await policyCalls(), []);
+			assert.ok((await policyCalls()).every((call) => !call.includes('POST')));
 			assert.strictEqual(enabled(), true);
 		});
 
@@ -1376,11 +1484,183 @@ describe('harper preview setup (harper#3609)', () => {
 			});
 		});
 
-		it('reads nothing from GitHub for the policy with actions_policy=false', async () => {
+		it('reads nothing from GitHub for the policy with actions_policy=false, and does not say GitHub blocks the runs (harper#5205 review)', async () => {
+			await fakeGh({ list: policyList([policy()]) });
 			await setup({ actions_policy: false });
+			const text = printed();
 			assert.deepStrictEqual(await policyCalls(), []);
 			assert.ok((await ghCalls()).every((call) => !call.includes('contents/')));
-			assert.match(printed(), /Setup did not create one \(actions_policy=false\)\./);
+			assert.match(text, /Setup did not check or create one \(actions_policy=false\)\./);
+			assert.doesNotMatch(text, /until then|can deploy previews/);
+			assert.strictEqual(
+				text.split('\n').at(-1),
+				'  With actions_policy=false, setup did not check whether an Actions event policy allows pull_request_target ' +
+					'for .github/workflows/preview.yaml: GitHub blocks its runs unless one does, as above. Commit ' +
+					'.github/workflows/preview.yaml once one does.'
+			);
+		});
+
+		it('reports a policy that already allows a workflow other than its starter, and ends with success (harper#5205 review)', async () => {
+			await writeCheckoutWorkflow(dispatchWorkflow());
+			await fakeGh({ list: policyList([policy()]), contents: dispatchWorkflow() });
+			await setup({ write_workflow: undefined, actions_policy: true });
+			const text = printed();
+			assert.strictEqual(await wasPosted(), false);
+			assert.match(
+				text,
+				/✓ The Actions event policy "Previews" on acme\/shop already allows pull_request_target for \.github\/workflows\/preview\.yaml\./
+			);
+			assert.doesNotMatch(text, /blocks its runs|blocks pull_request_target/);
+			assert.match(text.split('\n').at(-1), /✓ acme\/shop can deploy previews of shop to /);
+		});
+
+		it('names a policy that blocks a workflow other than its starter, and says a pattern leaves it unknown (harper#5205 review)', async () => {
+			await writeCheckoutWorkflow(dispatchWorkflow());
+			const blocking = policy({
+				rules: [{ type: 'restrict_action_events', parameters: { allowed_events: ['push'] } }],
+			});
+			await fakeGh({ list: policyList([blocking]), contents: dispatchWorkflow() });
+			await setup({ write_workflow: undefined, actions_policy: true });
+			assert.match(
+				printed(),
+				/Policy "Previews" is Active for \.github\/workflows\/preview\.yaml and its Restrict events leaves out pull_request_target/
+			);
+			assert.match(printed().split('\n').at(-1), /GitHub blocks its runs until then\.$/);
+
+			output.length = 0;
+			const throughPattern = policy({
+				conditions: { workflow_path: { include: ['.github/workflows/*.yaml'], exclude: [] } },
+			});
+			await fakeGh({ list: policyList([throughPattern]), contents: dispatchWorkflow() });
+			await setup({ write_workflow: undefined, actions_policy: true });
+			assert.match(printed().split('\n').at(-1), /^ {2}Setup could not tell whether an Actions event policy allows/);
+			assert.strictEqual(await wasPosted(), false);
+		});
+
+		it('carries what it could not verify in the workflow to the end, even when a policy allows it (harper#5205 review)', async () => {
+			const custom = dispatchWorkflow().replace('    branches: ["main"]', '    branches: ["m*"]');
+			await writeCheckoutWorkflow(custom);
+			await fakeGh({ list: policyList([policy()]), contents: custom });
+			await setup({ write_workflow: undefined, actions_policy: true });
+			const lines = printed().split('\n');
+			assert.match(lines.join('\n'), /already allows pull_request_target/);
+			assert.doesNotMatch(lines.join('\n'), /can deploy previews/);
+			assert.match(
+				lines.at(-1),
+				/^ {2}Not verified from \.github\/workflows\/preview\.yaml: that m\* matches "main"\.$/
+			);
+		});
+
+		it('ends with every reminder that applies, the policy last (harper#5205 review)', async () => {
+			const starter = starterPreviewWorkflow({ app: 'shop', branch: 'main' });
+			await writeCheckoutWorkflow(starter);
+			await fs.writeFile(
+				path.join(directory, 'config.yaml'),
+				"'@harperfast/nextjs':\n  package: '@harperfast/nextjs'\n  prebuilt: true\n"
+			);
+			await fakeGh({ list: { script: forbidden }, contents: starter });
+			await setup({ write_workflow: undefined, build: true });
+			const lines = printed().split('\n');
+			assert.doesNotMatch(lines.join('\n'), /can deploy previews/);
+			assert.match(lines.at(-2), /The application config serves a prebuilt Next\.js app/);
+			assert.match(lines.at(-1), /^ {2}Setup could not tell whether an Actions event policy allows/);
+		});
+
+		it('does not say GitHub blocks the runs when it could not read the policies (harper#5205 review)', async () => {
+			await writeCheckoutWorkflow(dispatchWorkflow());
+			await fakeGh({ list: { script: forbidden }, contents: dispatchWorkflow() });
+			await setup({ write_workflow: undefined, actions_policy: true });
+			const text = printed();
+			assert.doesNotMatch(text, /GitHub blocks its runs until then|can deploy previews/);
+			assert.strictEqual(
+				text.split('\n').at(-1),
+				'  Setup could not tell whether an Actions event policy allows pull_request_target for ' +
+					'.github/workflows/preview.yaml: GitHub blocks its runs unless one does, as above.'
+			);
+		});
+
+		it('checks that the cluster holds the credential a kept workflow fetches with, and ends with what is missing (harper#5205 review)', async () => {
+			const privateRepository = { ...publicRepository(), private: true, visibility: 'private' };
+			const secret = 'deploy.shop-pr-_.git.github.com';
+			let listed;
+			const stub = cliOperationsModule.cliOperations;
+			cliOperationsModule.cliOperations = async (request, ...rest) => {
+				if (request.operation !== 'list_secrets') return stub(request, ...rest);
+				if (listed instanceof Error) throw listed;
+				return listed;
+			};
+			const held = (overrides = {}) => ({
+				secrets: [{ name: secret, grants: ['shop-pr-*'], kid_matches_custody: true, ...overrides }],
+			});
+			const run = async (extra = {}) => {
+				output.length = 0;
+				await setup({ write_workflow: undefined, ...extra });
+				return printed();
+			};
+			for (const [workflow, fetches] of [
+				[starterPreviewWorkflow({ app: 'shop', branch: 'main', credential: true }), ''],
+				[dispatchWorkflow(), ', if .github/workflows/preview.yaml has the cluster fetch them'],
+			]) {
+				await writeCheckoutWorkflow(workflow);
+				await fakeGh({ repositoryAnswer: privateRepository });
+				const missing =
+					"  acme/shop is private, and the cluster holds no credential granted to shop-pr-* to fetch each PR's commit " +
+					`with${fetches}. Run setup again with credential=true to seal one.`;
+				for (const answer of [
+					{ secrets: [] },
+					held({ grants: ['shop'] }),
+					held({ kid_matches_custody: false }),
+					{ secrets: [{ name: 'deploy.shop.git.github.com', grants: ['shop-pr-*'], kid_matches_custody: true }] },
+				]) {
+					listed = answer;
+					const text = await run();
+					assert.doesNotMatch(text, /can deploy previews|until a credential is set up/, JSON.stringify(answer));
+					assert.strictEqual(text.split('\n').at(-1), missing, JSON.stringify(answer));
+				}
+
+				listed = new Error('list_secrets is not an operation on this cluster');
+				assert.strictEqual(
+					(await run()).split('\n').at(-1),
+					"  acme/shop is private, and setup could not check that the cluster holds a credential to fetch each PR's " +
+						`commit with${fetches} (list_secrets is not an operation on this cluster). If no earlier run sealed one, ` +
+						'run setup again with credential=true.'
+				);
+
+				listed = held();
+				assert.match((await run()).split('\n').at(-1), /✓ acme\/shop can deploy previews of shop to /);
+			}
+
+			// credential=false leaves a custom workflow to the operator, but not a starter that asks for the credential.
+			listed = { secrets: [] };
+			assert.match((await run({ credential: false })).split('\n').at(-1), /✓ acme\/shop can deploy previews/);
+			await writeCheckoutWorkflow(starterPreviewWorkflow({ app: 'shop', branch: 'main', credential: true }));
+			assert.match((await run({ credential: false })).split('\n').at(-1), /holds no credential granted to shop-pr-\*/);
+		});
+
+		it('ends with the prebuilt Next.js reminder, not success, unless build=false (harper#5205 review)', async () => {
+			const starter = starterPreviewWorkflow({ app: 'shop', branch: 'main' });
+			await writeCheckoutWorkflow(starter);
+			await fs.writeFile(
+				path.join(directory, 'config.yaml'),
+				"'@harperfast/nextjs':\n  package: '@harperfast/nextjs'\n  prebuilt: true\n"
+			);
+			await fakeGh({ list: policyList([policy()]), contents: starter });
+			for (const build of [true, undefined]) {
+				output.length = 0;
+				await setup({ write_workflow: undefined, build });
+				const text = printed();
+				assert.doesNotMatch(text, /can deploy previews/, String(build));
+				assert.strictEqual(
+					text.split('\n').at(-1),
+					"  The application config serves a prebuilt Next.js app, and .github/workflows/preview.yaml deploys the PR's " +
+						'commit by reference, which has no build. To deploy a build, remove .github/workflows/preview.yaml and run ' +
+						'setup again with write_workflow=true build=true.',
+					String(build)
+				);
+			}
+			output.length = 0;
+			await setup({ write_workflow: undefined, build: false });
+			assert.match(printed().split('\n').at(-1), /✓ acme\/shop can deploy previews of shop to /);
 		});
 
 		it('refuses an actions_policy= that is not true or false before it changes anything', async () => {

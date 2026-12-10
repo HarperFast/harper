@@ -28,7 +28,13 @@ import {
 	VariableNamesAnotherCluster,
 } from './deploySetupGithubActions.ts';
 import { ACTIONS_POLICY_DOCS, createActionsPolicy, prepareActionsPolicy } from './actionsEventPolicy.ts';
-import { fetchSecretsPublicKey, resolveDeployToken, sealDeployCredential, SecretNotGranted } from './deploySetup.ts';
+import {
+	fetchSecretsPublicKey,
+	resolveDeployToken,
+	resolveGitHost,
+	sealDeployCredential,
+	SecretNotGranted,
+} from './deploySetup.ts';
 import {
 	CI_PREVIEW_OPERATIONS,
 	PREVIEW_CLEANUP_ENVIRONMENT,
@@ -39,6 +45,7 @@ import {
 	defaultPreviewDomain,
 	derivePreviewNames,
 } from '../utility/previewIdentity.ts';
+import { deriveGitSecretName } from '../utility/componentNames.ts';
 
 export { ACTIONS_POLICY_DOCS };
 
@@ -144,13 +151,14 @@ const SETUP_NODE_ACTION = 'actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94
 const UPLOAD_ARTIFACT_ACTION = 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2';
 
 /**
- * `pull_request` runs the PR's own copy of this with a read-only token and no secrets, so it holds nothing a PR could
- * misuse. It checks out the head commit because deploy-action finds the run by it.
+ * `pull_request` runs the PR's own copy of this, which as written asks for a read-only token and no secrets; a
+ * same-repository PR can change that copy, but its run cannot act as the preview identity, whose trust policies match
+ * only `pull_request_target`. It checks out the head commit because deploy-action finds the run by it.
  */
 export function starterBuildWorkflow({ branch, nvmrc }: { branch: string; nvmrc: boolean }): string {
 	return [
-		'# Written by `harper preview setup`. It builds each pull request with a read-only token and no secrets, and the',
-		`# Preview workflow deploys the ${PREVIEW_ARTIFACT} artifact it uploads.`,
+		'# Written by `harper preview setup`. As written, it builds each pull request with a read-only token and no secrets,',
+		`# and the Preview workflow deploys the ${PREVIEW_ARTIFACT} artifact it uploads.`,
 		'name: Preview build',
 		'on:',
 		'  pull_request:',
@@ -181,7 +189,8 @@ export function starterBuildWorkflow({ branch, nvmrc }: { branch: string; nvmrc:
 		'            !.git/',
 		'            !**/node_modules/',
 		'            !**/.next/cache/',
-		'            !**/.env*.local',
+		'            !**/.env.local',
+		'            !**/.env.?*.local',
 		'            !**/.npmrc',
 		'          include-hidden-files: true',
 		'          if-no-files-found: error',
@@ -207,6 +216,54 @@ function servesPrebuiltNext(root: string): boolean {
 		([name, entry]: [string, any]) =>
 			entry?.prebuilt === true && /^@harperfast\/nextjs(?:@|$)/.test(String(entry.package ?? name))
 	);
+}
+
+const NPM_LOCKFILES = ['package-lock.json', 'npm-shrinkwrap.json'];
+const OTHER_LOCKFILES = ['pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb'];
+
+function packageBuildScript(root: string): unknown {
+	try {
+		return JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))?.scripts?.build;
+	} catch {
+		return undefined;
+	}
+}
+
+/** What in the checkout fails the build starter's `npm ci` or `npm run build`, each said after the build workflow's name. */
+function npmBuildGaps(root: string): string[] {
+	const gaps: string[] = [];
+	if (!NPM_LOCKFILES.some((name) => isFile(join(root, name)))) {
+		const others = OTHER_LOCKFILES.filter((name) => isFile(join(root, name)));
+		gaps.push(
+			'installs with npm ci, and this checkout has no package-lock.json or npm-shrinkwrap.json for it to install from' +
+				(others.length > 0 ? ` (it has ${others.join(', ')})` : '') +
+				': change its install step, or every preview fails at the build.'
+		);
+	}
+	const build = packageBuildScript(root);
+	if (typeof build !== 'string' || build.trim() === '') {
+		gaps.push(
+			'runs npm run build, and package.json has no build script: add one or change that step, or every preview fails at the build.'
+		);
+	}
+	return gaps;
+}
+
+/**
+ * Whether the cluster holds the GitHub credential setup seals for every preview of the application, granted to them
+ * under its custody key; a string says why setup could not tell.
+ */
+async function previewCredentialHeld(transport: any, components: string, host: unknown): Promise<boolean | string> {
+	const name = deriveGitSecretName(components, resolveGitHost(host ?? 'github.com'));
+	let listed: any;
+	try {
+		listed = await cliOperations({ ...transport, operation: 'list_secrets' }, true, { exit: false });
+	} catch (error) {
+		return (error as Error).message;
+	}
+	if (!Array.isArray(listed?.secrets)) return 'the cluster listed no secrets';
+	const row = listed.secrets.find((secret: any) => secret?.name === name);
+	return Boolean(row?.kid_matches_custody === true && Array.isArray(row.grants) && row.grants.includes(components));
 }
 
 const normalized = (content: string) => content.replace(/\r\n/g, '\n');
@@ -265,6 +322,7 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 	const { audience } = await resolveSetupTarget(transport, { operation: 'get_preview_policy', app });
 
 	const notes: string[] = [];
+	const reminders: string[] = [];
 	const repository = await resolveGithubRepository(args, interactive, notes);
 	const branch = rawStringArg(args, 'branch') ?? repository.defaultBranch ?? 'main';
 	if (repository.defaultBranch && branch !== repository.defaultBranch) {
@@ -314,7 +372,7 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 					'Nothing was changed.'
 			);
 		}
-		for (const item of [...unsafe, ...check.unverified]) notes.push(`Not verified from ${workflow}: ${item}.`);
+		for (const item of [...unsafe, ...check.unverified]) reminders.push(`Not verified from ${workflow}: ${item}.`);
 	}
 	let writeWorkflow = false;
 	if (checkout && checkout.content === undefined) {
@@ -395,6 +453,11 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 				'checked it yourself. Nothing was changed.'
 		);
 	}
+	if (!checkout || (checkout.content === undefined && !writeWorkflow)) {
+		reminders.push(
+			`Setup did not check ${workflow} (allow_unverified=true): make sure it keeps forks and PR code away from the preview identity.`
+		);
+	}
 	let credential = args.credential === true;
 	const deploysBuild = writeWorkflow ? build : keepsBuildStarter;
 	if (deploysBuild && args.credential === true) {
@@ -402,13 +465,6 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 			`\`credential=true\` lets the cluster fetch each PR's commit, and ${workflow} deploys what ${buildWorkflow} ` +
 				'builds instead. Leave credential= out. Nothing was changed.'
 		);
-	}
-	const asksForCredential = !credential && repository.private && args.credential === undefined && !deploysBuild;
-	if (asksForCredential && interactive) {
-		credential = await prompts.confirm({
-			message: `${repository.fullName} is private, so the cluster needs a credential to fetch each PR. Set one up now?`,
-			default: true,
-		});
 	}
 	const [referenceStarters, credentialStarters] = [false, true].map((withCredential) =>
 		[DEPLOY_ACTION, ...EARLIER_DEPLOY_ACTIONS].map((action) =>
@@ -419,13 +475,35 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 	const [credentialStarter] = credentialStarters;
 	const isOneOf = (content: string, starters: string[]) =>
 		starters.some((candidate) => normalized(candidate) === normalized(content));
-	if (prebuiltNext && args.build === undefined && checkout?.content !== undefined) {
-		if (isOneOf(checkout.content, [...referenceStarters, ...credentialStarters])) {
-			notes.push(
-				`The application config serves a prebuilt Next.js app, and ${workflow} deploys the PR's commit by reference, which has ` +
-					`no build. To deploy a build, remove ${workflow} and run setup again with write_workflow=true build=true.`
-			);
-		}
+	const kept = writeWorkflow ? undefined : checkout?.content;
+	const keptCustom = kept !== undefined && !isOneOf(kept, [...referenceStarters, ...credentialStarters, buildStarter]);
+	const checksCredential =
+		repository.private === true &&
+		!deploysBuild &&
+		!credential &&
+		kept !== undefined &&
+		(isOneOf(kept, credentialStarters) || (keptCustom && args.credential !== false));
+	const credentialHeld = checksCredential
+		? await previewCredentialHeld(transport, names.components, args.host)
+		: undefined;
+	const asksForCredential =
+		!credential && repository.private && args.credential === undefined && !deploysBuild && credentialHeld !== true;
+	if (asksForCredential && interactive) {
+		credential = await prompts.confirm({
+			message: `${repository.fullName} is private, so the cluster needs a credential to fetch each PR. Set one up now?`,
+			default: true,
+		});
+	}
+	if (
+		prebuiltNext &&
+		args.build !== false &&
+		kept !== undefined &&
+		isOneOf(kept, [...referenceStarters, ...credentialStarters])
+	) {
+		reminders.push(
+			`The application config serves a prebuilt Next.js app, and ${workflow} deploys the PR's commit by reference, which has ` +
+				`no build. To deploy a build, remove ${workflow} and run setup again with write_workflow=true build=true.`
+		);
 	}
 	const starter =
 		writeWorkflow && checkout ? (build ? buildStarter : credential ? credentialStarter : referenceStarter) : undefined;
@@ -439,7 +517,17 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 				`which it cannot do. Remove ${workflow} and run setup again with write_workflow=true and credential=true, or ` +
 				'build=true for a starter that deploys a build.'
 			: undefined;
-	if (asksForCredential && !interactive && !credentialReminder) {
+	if (!credential && credentialHeld !== undefined && credentialHeld !== true) {
+		const fetches = keptCustom ? `, if ${workflow} has the cluster fetch them` : '';
+		reminders.push(
+			credentialHeld === false
+				? `${repository.fullName} is private, and the cluster holds no credential granted to ${names.components} to fetch ` +
+						`each PR's commit with${fetches}. Run setup again with credential=true to seal one.`
+				: `${repository.fullName} is private, and setup could not check that the cluster holds a credential to fetch ` +
+						`each PR's commit with${fetches} (${credentialHeld}). If no earlier run sealed one, run setup again with credential=true.`
+		);
+	}
+	if (asksForCredential && !interactive && !credentialReminder && !checksCredential) {
 		notes.push(
 			`${repository.fullName} is private: the cluster cannot fetch a PR's commit until a credential is set up (credential=true).`
 		);
@@ -545,10 +633,12 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 		keptBuild &&
 		![false, true].some((nvmrc) => sameFile(keptBuild, starterBuildWorkflow({ branch, nvmrc })))
 	) {
-		notes.push(
-			`${buildWorkflow} is not the one setup writes, and setup does not check it: previews deploy what its ` +
-				`pull_request runs upload as ${PREVIEW_ARTIFACT}.`
+		reminders.push(
+			`${buildWorkflow} is not the one setup writes, and setup did not check it: make sure it runs on each pull ` +
+				`request and uploads the application as ${PREVIEW_ARTIFACT}, which previews deploy.`
 		);
+	} else if ((buildPath || keptBuild) && root) {
+		for (const gap of npmBuildGaps(root)) reminders.push(`${buildWorkflow} ${gap}`);
 	}
 	if (starter && checkout) {
 		// The build workflow first: a preview workflow left waiting for builds that never run would fail every PR.
@@ -601,29 +691,36 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 	}
 	const wroteStarter = Boolean(starter && workflowWritten);
 	const starterFiles = deploysBuild ? `${workflow} and ${buildWorkflow}` : workflow;
+	const unknownPolicy =
+		actionsPolicy.unknown &&
+		`${actionsPolicy.unknown === 'opted-out' ? 'With actions_policy=false, setup did not check' : 'Setup could not tell'} ` +
+			`whether an Actions event policy allows pull_request_target for ${workflow}: GitHub blocks its runs unless one does, as above.`;
 	const policyReminder = !policyPending
 		? undefined
 		: actionsPolicy.afterCommit
 			? `Commit ${deploysBuild ? `${buildWorkflow} to ${branch}, and ${workflow}` : `${workflow} to ${branch}`} in place of the copy there, then run setup again to create its Actions event policy.`
-			: wroteStarter
-				? `Commit ${starterFiles} once an Actions event policy allows pull_request_target for ${deploysBuild ? workflow : 'it'}, as above: GitHub blocks its runs until then.`
-				: `Previews start once an Actions event policy allows pull_request_target for ${workflow}, as above: GitHub blocks its runs until then.`;
+			: unknownPolicy
+				? `${unknownPolicy}${wroteStarter ? ` Commit ${starterFiles} once one does.` : ''}`
+				: wroteStarter
+					? `Commit ${starterFiles} once an Actions event policy allows pull_request_target for ${deploysBuild ? workflow : 'it'}, as above: GitHub blocks its runs until then.`
+					: `Previews start once an Actions event policy allows pull_request_target for ${workflow}, as above: GitHub blocks its runs until then.`;
 	const credentialStep = wroteStarter || !starter ? credentialReminder : undefined;
+	const closing = credentialStep ? [...reminders, credentialStep] : reminders;
 	if (unfinished.length > 0) {
-		if (credentialStep) {
-			unfinished.push(credentialStep);
-		} else if (wroteStarter) {
+		unfinished.push(...closing);
+		if (!credentialStep && wroteStarter) {
 			unfinished.push(
 				`Setup wrote ${starterFiles}: commit ${deploysBuild ? 'them' : 'it'} once the steps above are done${policyPending && !actionsPolicy.afterCommit ? `, and an Actions event policy allows pull_request_target for ${deploysBuild ? workflow : 'it'}` : ''}.`
 			);
-		} else if (policyReminder) {
+		} else if (!credentialStep && policyReminder) {
 			unfinished.push(policyReminder);
 		}
 		throw usageError(unfinished.join('\n'));
 	}
-	const reminder = credentialStep ?? policyReminder;
-	if (reminder) {
-		console.log(chalk.yellow(`  ${reminder}`));
+	for (const line of closing) console.log(chalk.yellow(`  ${line}`));
+	if (credentialStep) return;
+	if (policyReminder) {
+		console.log(chalk.yellow(`  ${policyReminder}`));
 		return;
 	}
 	const commitStep = !wroteStarter
@@ -639,6 +736,10 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 				`  If ${repository.fullName} is public, previews start once an Actions event policy allows pull_request_target for ${workflow}, as above.`
 			)
 		);
+		return;
+	}
+	if (closing.length > 0) {
+		if (commitStep) console.log(chalk.yellow(commitStep));
 		return;
 	}
 	console.log(chalk.green(`✓ ${repository.fullName} can deploy previews of ${app} to ${audience}.`));
