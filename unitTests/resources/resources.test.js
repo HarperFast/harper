@@ -176,6 +176,18 @@ describe('Resources path-conflict detection', () => {
 			assert.strictEqual(branchVsBranch.Resource.error.message, 'Conflicting paths for branched/:id');
 		});
 
+		it('keeps a parameterised conflict ErrorResource visible to all protocols even if the conflicting registration disables one', () => {
+			const BaseItem = makeTableResource('data', 'Item', '/db/data');
+			const BranchItem = makeTableResource('data', 'Item', '/db/`branches`/preview/data');
+
+			resources.set('/pitems/:id', BaseItem, { rest: true });
+			resources.set('/pitems/:id', BranchItem, { rest: false, mqtt: true });
+
+			const match = resources.getMatch('pitems/42', 'rest');
+			assert.ok(match, 'parameterised conflict ErrorResource must remain reachable for REST');
+			assert.ok(match.Resource instanceof ErrorResource);
+		});
+
 		it('keeps same-class re-registration idempotent, including reserved paths', () => {
 			const BranchA = makeTableResource('data', 'Item', '/db/`branches`/preview-a/data');
 
