@@ -295,6 +295,42 @@ describe('application status across directory scans', function () {
 		assert.equal(statusOf('status-shop.eu.statusThrowsProbe'), STATUS.ERROR, 'retiring status-shop leaves it');
 	});
 
+	it('leaves a still-declared component its newer report through a retry', async () => {
+		const dir = await application('status-kept-report', 'statusLoadsProbe: {}\nstatusThrowsProbe: {}\n');
+		await scan();
+		statusForComponent('status-kept-report.statusLoadsProbe').error('reported at runtime');
+
+		await fs.writeFile(path.join(dir, 'config.yaml'), 'statusLoadsProbe: {}\n');
+		await scan();
+
+		const kept = registry.getStatus('status-kept-report.statusLoadsProbe');
+		assert.equal(kept?.status, STATUS.ERROR);
+		assert.equal(kept.message, 'reported at runtime');
+	});
+
+	it('retires what a retried application loaded before but no longer declares', async () => {
+		plugin('statusAlsoLoadsProbe', {});
+		const dir = await application('status-dropped-probe', 'statusLoadsProbe: {}\nstatusThrowsProbe: {}\n');
+		await scan();
+		assert.equal(statusOf('status-dropped-probe.statusLoadsProbe'), STATUS.HEALTHY, 'precondition');
+
+		await fs.writeFile(path.join(dir, 'config.yaml'), 'statusAlsoLoadsProbe: {}\n');
+		await scan();
+
+		assert.equal(registry.getStatus('status-dropped-probe.statusLoadsProbe'), undefined);
+		assert.equal(statusOf('status-dropped-probe.statusAlsoLoadsProbe'), STATUS.HEALTHY);
+	});
+
+	it('keeps a nested package failure that an application with the dotted name would report over', async () => {
+		const shop = await application('status-dot', 'eu:\n  package: eu\n');
+		await nestedPackage(shop, 'eu', 'branchedDatabases: [data]\n');
+		await application('status-dot.eu', 'statusLoadsProbe: {}\n');
+
+		await scan();
+
+		assert.equal(statusOf('status-dot.eu'), STATUS.ERROR);
+	});
+
 	it('retires a removed application and everything under it on the next scan', async () => {
 		const dir = await application('status-retire-probe', 'statusThrowsProbe: {}\n');
 		await scan();
@@ -347,5 +383,48 @@ describe('ComponentStatusRegistry retire and remove', () => {
 
 		assert.equal(registry.getStatus('app'), undefined);
 		assert.equal(registry.getStatus('app.rest').status, STATUS.HEALTHY);
+	});
+});
+
+describe('application status on a thread that has run plugins', function () {
+	this.timeout(20000);
+	const registry = statusInternal.componentStatusRegistry;
+	let componentLoader;
+	let sharedLoader;
+	let dir;
+
+	before(() => {
+		sharedLoader = require.cache[LOADER];
+		delete require.cache[LOADER];
+		componentLoader = require('#src/components/componentLoader');
+	});
+
+	after(async () => {
+		if (dir) await fs.rm(dir, { recursive: true, force: true });
+		if (sharedLoader) require.cache[LOADER] = sharedLoader;
+		else delete require.cache[LOADER];
+		registry.reset();
+	});
+
+	it('does not load a failed application again when a later cycle passes non-worker resources', async () => {
+		componentLoader.TRUSTED_RESOURCE_PLUGINS.statusServedThrowsProbe = {
+			startOnMainThread() {
+				throw new Error('threw at load');
+			},
+		};
+		componentLoader.TRUSTED_RESOURCE_PLUGINS.statusServedLoadsProbe = {};
+		dir = path.join(configUtils.getConfigPath(CONFIG_PARAMS.COMPONENTSROOT), 'status-served-probe');
+		await fs.mkdir(dir, { recursive: true });
+		await fs.writeFile(path.join(dir, 'config.yaml'), 'statusServedThrowsProbe: {}\n');
+		// a node with no worker threads: its main thread runs the plugins it serves
+		await componentLoader.loadComponentDirectories(new Map(), { isWorker: true, set() {} });
+		assert.equal(registry.getStatus('status-served-probe.statusServedThrowsProbe')?.status, STATUS.ERROR);
+
+		await fs.writeFile(path.join(dir, 'config.yaml'), 'statusServedLoadsProbe: {}\n');
+		// an HTTP restart on that node reloads root components with non-worker resources
+		await componentLoader.loadComponentDirectories(new Map(), { isWorker: false, set() {} });
+
+		assert.equal(registry.getStatus('status-served-probe.statusServedLoadsProbe'), undefined, 'not loaded again');
+		assert.equal(registry.getStatus('status-served-probe.statusServedThrowsProbe')?.status, STATUS.ERROR);
 	});
 });
