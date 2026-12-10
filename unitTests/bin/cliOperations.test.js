@@ -574,6 +574,7 @@ describe('cliOperations', () => {
 			packageComponentModule.scanPackageDirectory = async () => ({
 				totalSize: fakeTarball.length,
 				danglingSymlinks: [],
+				localEnvFiles: [],
 			});
 			packageComponentModule.packageDirectory = async () => fakeTarball;
 
@@ -960,7 +961,11 @@ describe('cliOperations', () => {
 			processManagementModule.getHdbPid = () => 12345;
 			configUtilsModule.getConfigPath = () => socketPath;
 
-			packageComponentModule.scanPackageDirectory = async () => ({ totalSize: 0, danglingSymlinks: [] });
+			packageComponentModule.scanPackageDirectory = async () => ({
+				totalSize: 0,
+				danglingSymlinks: [],
+				localEnvFiles: [],
+			});
 
 			consoleErrors = [];
 			console.error = (...args) => consoleErrors.push(args.join(' '));
@@ -1634,7 +1639,11 @@ describe('cliOperations', () => {
 		it('strips auth_username/auth_password from the multipart directory-deploy body fields', async () => {
 			const originalScan = packageComponentModule.scanPackageDirectory;
 			const originalStream = packageComponentModule.streamPackagedDirectory;
-			packageComponentModule.scanPackageDirectory = async () => ({ totalSize: 0, danglingSymlinks: [] });
+			packageComponentModule.scanPackageDirectory = async () => ({
+				totalSize: 0,
+				danglingSymlinks: [],
+				localEnvFiles: [],
+			});
 			packageComponentModule.streamPackagedDirectory = () => Readable.from(Buffer.from('fake-tar-bytes'));
 
 			const sseDoneResponse = (result) =>
@@ -1683,6 +1692,7 @@ describe('cliOperations', () => {
 				totalSize: 0,
 				danglingSymlinks: [],
 				installLinks: [path.join('node_modules', 'plugin', 'node_modules', 'harper')],
+				localEnvFiles: [],
 			};
 			packageComponentModule.scanPackageDirectory = async () => scan;
 			let packedWith;
@@ -1712,6 +1722,70 @@ describe('cliOperations', () => {
 			}
 
 			assert.strictEqual(packedWith[3], scan);
+		});
+
+		it('leaves local env files out of a directory deploy, and says so, unless skip_local_env=false', async () => {
+			const originalStream = packageComponentModule.streamPackagedDirectory;
+			const originalWrite = process.stderr.write;
+			const originalCwd = process.cwd();
+			const project = await fs.mkdtemp(path.join(os.tmpdir(), 'deploy-local-env-'));
+			await fs.outputFile(path.join(project, 'index.js'), 'x\n');
+			await fs.outputFile(path.join(project, '.env'), 'SHIPPED=1\n');
+			await fs.outputFile(path.join(project, '.env.local'), 'LOCAL_ONLY=1\n');
+			await fs.outputFile(path.join(project, 'web', '.env.production.local'), 'LOCAL_ONLY=1\n');
+			let packedWith;
+			let multipartText;
+			let stderr = '';
+			packageComponentModule.streamPackagedDirectory = (...args) => {
+				packedWith = args;
+				return Readable.from(Buffer.from('fake-tar-bytes'));
+			};
+			commonUtilsModule.httpRequest = async (options, body) => {
+				if (body && typeof body.operation === 'string' && body.operation === 'registration_info') {
+					return { statusCode: 200, body: JSON.stringify({ version: '5.1.7' }) };
+				}
+				const chunks = [];
+				for await (const chunk of body) chunks.push(Buffer.from(chunk));
+				multipartText = Buffer.concat(chunks).toString('utf8');
+				return Object.assign(
+					Readable.from([`event: done\ndata: ${JSON.stringify({ result: { success: true } })}\n\n`]),
+					{ statusCode: 200, headers: { 'content-type': 'text/event-stream' } }
+				);
+			};
+			const deploy = async (extra) => {
+				stderr = '';
+				await cliOperationsModule.cliOperations(
+					{ operation: 'deploy_component', project: 'widget', target: 'example.com', ...extra },
+					true
+				);
+			};
+			process.chdir(project);
+			process.stderr.write = (chunk, ...rest) => {
+				stderr += String(chunk);
+				return typeof rest.at(-1) === 'function' ? (rest.at(-1)(), true) : true;
+			};
+			try {
+				await deploy({});
+				assert.strictEqual(packedWith[1].skip_local_env, true);
+				assert.deepStrictEqual([...packedWith[3].localEnvFiles].sort(), [
+					'.env.local',
+					path.join('web', '.env.production.local'),
+				]);
+				assert.match(stderr, /Leaving out 2 local env file\(s\)[^\n]*skip_local_env=false deploys them/);
+				assert.match(stderr, /^ {2}\.env\.local$/m);
+				assert.doesNotMatch(multipartText, /skip_local_env/);
+
+				await deploy({ skip_local_env: false });
+				assert.strictEqual(packedWith[1].skip_local_env, false);
+				assert.deepStrictEqual(packedWith[3].localEnvFiles, []);
+				assert.doesNotMatch(stderr, /local env file/);
+				assert.doesNotMatch(multipartText, /skip_local_env/);
+			} finally {
+				process.stderr.write = originalWrite;
+				process.chdir(originalCwd);
+				packageComponentModule.streamPackagedDirectory = originalStream;
+				await fs.rm(project, { recursive: true, force: true });
+			}
 		});
 
 		// The credentials of the user being created/altered must never outrank the caller's own

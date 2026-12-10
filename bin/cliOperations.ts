@@ -67,6 +67,7 @@ const TRANSPORT_ONLY_FIELDS = new Set([
 	'json',
 	'skip_node_modules',
 	'skip_symlinks',
+	'skip_local_env',
 	// deploy-by-reference opt-in: consumed client-side to build `package` (and derive `credentials`),
 	// never sent to the server. (`credentials`, plural, IS a real operation field and is sent.)
 	'by_ref',
@@ -670,6 +671,7 @@ const PREPARE_OPERATION: any = {
 		const packageOptions = {
 			skip_node_modules: req.skip_node_modules !== false,
 			skip_symlinks: req.skip_symlinks === true,
+			skip_local_env: req.skip_local_env !== false,
 		};
 		// Store path + options for deferred stream creation after the renderer is set up,
 		// so the pre-gzip onBytes callback can be wired directly to renderer.countUploadBytes.
@@ -687,6 +689,13 @@ const PREPARE_OPERATION: any = {
 			process.stderr.write(
 				`warning: skipping ${scan.danglingSymlinks.length} broken symlink(s) — their linked content will NOT be deployed:\n` +
 					scan.danglingSymlinks.map((p) => `  ${p}\n`).join('')
+			);
+		}
+		if (scan.localEnvFiles.length) {
+			process.stderr.write(
+				`Leaving out ${scan.localEnvFiles.length} local env file(s), which are not meant to be deployed ` +
+					'(skip_local_env=false deploys them):\n' +
+					scan.localEnvFiles.map((p) => `  ${p}\n`).join('')
 			);
 		}
 		req._multipart = true;
