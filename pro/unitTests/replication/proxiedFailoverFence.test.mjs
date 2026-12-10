@@ -9,6 +9,10 @@ import {
 	isProxiedReport,
 	isRetiredSessionReport,
 	proxiedSubscriptionKey,
+	proxiedSubscriptions,
+	removeRestoredNodeFromFailoverEntry,
+	retireProxiedSubscription,
+	retireProxiedSubscriptions,
 } from '#src/pro/replication/subscriptionManager';
 
 const peerUrl = 'wss://peer:9933';
@@ -87,5 +91,63 @@ describe('findStrandedProxiedSubscriptions', () => {
 	});
 	it('keeps one on a sole silent worker that the pool had to keep', () => {
 		assert.deepStrictEqual(findStrandedProxiedSubscriptions([subscription(silent, 'b')], [silent]), []);
+	});
+});
+
+describe('proxied subscription retirement', () => {
+	const database = 'data';
+	const record = (worker, nodeName = 'failed') => ({
+		database,
+		url: peerUrl,
+		node: { name: nodeName, url: failedUrl },
+		connectingNode: { name: 'peer' },
+		worker,
+		assignment: 1,
+	});
+	const recordingWorker = () => ({
+		posted: [],
+		postMessage(message) {
+			this.posted.push(message);
+		},
+	});
+	afterEach(() => proxiedSubscriptions.clear());
+
+	it('drops the record, which fences its reports, and has a live owner close it without touching status', () => {
+		const worker = recordingWorker();
+		const subscription = record(worker);
+		proxiedSubscriptions.set(proxiedSubscriptionKey(database, peerUrl, failedUrl), subscription);
+		retireProxiedSubscription(subscription, [worker]);
+		assert.strictEqual(proxiedSubscriptions.size, 0);
+		assert.deepStrictEqual(worker.posted, [
+			{ type: 'unsubscribe-from-node', database, url: peerUrl, nodes: [subscription.node], clearStatus: true },
+		]);
+	});
+	it('posts nothing to an owner that has exited', () => {
+		const worker = recordingWorker();
+		const subscription = record(worker);
+		proxiedSubscriptions.set(proxiedSubscriptionKey(database, peerUrl, failedUrl), subscription);
+		retireProxiedSubscription(subscription, []);
+		assert.strictEqual(proxiedSubscriptions.size, 0);
+		assert.deepStrictEqual(worker.posted, []);
+	});
+	it('leaves a newer placement under the same key in place', () => {
+		const older = record(recordingWorker());
+		const newer = record(recordingWorker());
+		proxiedSubscriptions.set(proxiedSubscriptionKey(database, peerUrl, failedUrl), newer);
+		retireProxiedSubscription(older, []);
+		assert.strictEqual(proxiedSubscriptions.get(proxiedSubscriptionKey(database, peerUrl, failedUrl)), newer);
+	});
+	it('retires only the records that match', () => {
+		const kept = { ...record(undefined, 'kept'), node: { name: 'kept', url: 'wss://kept:9933' } };
+		proxiedSubscriptions.set(proxiedSubscriptionKey(database, peerUrl, failedUrl), record(undefined));
+		proxiedSubscriptions.set(proxiedSubscriptionKey(database, peerUrl, kept.node.url), kept);
+		retireProxiedSubscriptions((subscription) => subscription.node.name === 'failed');
+		assert.deepStrictEqual([...proxiedSubscriptions.values()], [kept]);
+	});
+	it('is dropped when a restored node is removed from its relay’s list', () => {
+		const node = { name: 'failed', url: failedUrl };
+		proxiedSubscriptions.set(proxiedSubscriptionKey(database, peerUrl, failedUrl), record(undefined));
+		removeRestoredNodeFromFailoverEntry({ url: peerUrl, nodes: [{ name: 'peer' }, node] }, node, database, () => {});
+		assert.strictEqual(proxiedSubscriptions.size, 0);
 	});
 });

@@ -1,19 +1,14 @@
 /**
- * Under replication.failover, a peer that drops has its subscription proxied through another peer
- * (connectToNextWorker). That proxied subscription is not a main-thread entry, so before harper#5189 nothing
- * moved it off a worker that stopped yielding, and its old worker's late reports were never fenced. This
- * proves it is re-placed on a responsive worker and that the relaying peer's own link survives the old
- * worker's resume.
+ * Under replication.failover, a peer that drops has its subscription proxied through another peer. That
+ * proxied subscription is not a main-thread entry, so the stale path never moved it off a worker that stopped
+ * yielding (harper#5189). Its placements are read from the subscriber's debug log: no status surface reports
+ * a proxied subscription's worker.
  *
- * Three nodes in a full mesh. The subscriber runs two HTTP workers that own replication (replication.threads:
- * 0), preloads the stall injector and enables failover. Killing peer A makes the subscriber proxy A's
- * subscription through peer B; the test reads which worker it was placed on from the debug log, blocks that
- * worker, and waits for the reconcile to place it again on the other one.
- *
- * Without the fix the proxied subscription is never placed again, so the relocation wait times out.
+ * The retired connection is closed with clearStatus, so it sends no late report to fence; the fence itself is
+ * covered by proxiedFailoverFence.test.mjs.
  */
 import { suite, test, before, after } from 'node:test';
-import { notEqual } from 'node:assert/strict';
+import assert from 'node:assert';
 import {
 	startHarper,
 	teardownHarper,
@@ -128,7 +123,6 @@ suite('Proxied failover subscription relocation (harper#5189)', { timeout: 450_0
 		await waitForReplicated(peerA, subscriber, 'mesh-a', 'a write on A to reach the subscriber');
 		await waitForReplicated(peerB, subscriber, 'mesh-b', 'a write on B to reach the subscriber');
 
-		// Losing A makes the subscriber proxy A's subscription through B.
 		const nodeNames = (await sendOperation(subscriber, { operation: 'cluster_status' })).connections.map(
 			(connection) => connection.name
 		);
@@ -154,7 +148,7 @@ suite('Proxied failover subscription relocation (harper#5189)', { timeout: 450_0
 			async () => {
 				const log = await readLog(subscriber);
 				const placed = placements(log, proxiedOn.name);
-				return placed.length > proxiedOn.count && /Relocated failover subscriptions proxied/.test(log)
+				return placed.length > proxiedOn.count && /Relocating failover subscriptions proxied/.test(log)
 					? placed.at(-1)
 					: false;
 			},
@@ -164,10 +158,9 @@ suite('Proxied failover subscription relocation (harper#5189)', { timeout: 450_0
 				description: 'the proxied subscription to be placed again after its worker stopped yielding',
 			}
 		);
-		notEqual(replacedOn, proxiedOn.threadId, 'the proxied subscription must move off the stalled worker');
+		assert.notStrictEqual(replacedOn, proxiedOn.threadId, 'the proxied subscription must move off the stalled worker');
 
-		// Once the stalled worker resumes, its retired proxied connection's reports must not move B's entry: B
-		// keeps replicating to the subscriber.
+		// The resumed worker drains its retirement; B's own link must be unaffected.
 		const resumeDeadline = stallArmedAt + SELF_RESUME_MS + 3_000;
 		if (Date.now() < resumeDeadline) await new Promise((resolve) => setTimeout(resolve, resumeDeadline - Date.now()));
 		await waitForReplicated(
