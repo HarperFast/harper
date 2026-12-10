@@ -314,6 +314,9 @@ export class HttpRequest {
 	}
 }
 
+let runAborted: (response: HttpResponse) => void;
+let runWritable: (response: HttpResponse, offset: number) => boolean;
+
 export class HttpResponse {
 	readonly #handle: Handle;
 	#onAborted: (() => void) | undefined;
@@ -445,15 +448,18 @@ export class HttpResponse {
 		this.#release();
 	}
 
-	static aborted(response: HttpResponse): void {
-		const handler = response.#onAborted;
-		if (handler !== undefined) {
-			handler();
-		}
-	}
-	static writable(response: HttpResponse, offset: number): boolean {
-		const handler = response.#onWritable;
-		return handler === undefined ? true : handler(offset);
+	static {
+		// The native hooks reach a response's handlers through these, which stay out of the API.
+		runAborted = (response) => {
+			const handler = response.#onAborted;
+			if (handler !== undefined) {
+				handler();
+			}
+		};
+		runWritable = (response, offset) => {
+			const handler = response.#onWritable;
+			return handler === undefined ? true : handler(offset);
+		};
 	}
 }
 
@@ -589,11 +595,11 @@ native.init({
 			return;
 		}
 		liveResponses[h % SLOT] = undefined;
-		HttpResponse.aborted(response);
+		runAborted(response);
 	},
 	writable(h, offset) {
 		const response = liveResponse(h);
-		return response === undefined ? true : HttpResponse.writable(response, offset);
+		return response === undefined ? true : runWritable(response, offset);
 	},
 	wsUpgrade(routeId, h, context) {
 		const response = openResponse(h);
