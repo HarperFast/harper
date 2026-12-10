@@ -38,7 +38,7 @@ import {
 	timestampAbove,
 } from './originClosedFloor.ts';
 import { isReadOnlyMode, nonReplicatingCatalogTables, openCatalogStore, openRocksDatabase } from './databases.ts';
-import { mappedNames, mappingForJoiningNode, mintedIdOf } from './nodeIdMapping.ts';
+import { mappedIds, mappedNames, mappingForJoiningNode, mintedIdOf } from './nodeIdMapping.ts';
 import { positionBefore } from './subscriptionCheckpoint.ts';
 
 /**
@@ -2084,10 +2084,19 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 				if (unproven)
 					throw new SnapshotJoinRefused(`The copy holds rows of an origin it has no name for (${unproven})`);
 				const mintedId = mintedIdOf(storedMapping, nodeName);
-				if (mintedId !== undefined)
-					for (const { key, value } of catalogue.getRange(catalogueRange(SEQ_KEY)))
+				// an id with no name could be handed to this node as its own, with that origin's rows
+				const namedIds = mappedIds(storedMapping);
+				const unnamed = (id: unknown) => {
+					if (typeof id === 'number' && !namedIds.has(id))
+						throw new SnapshotJoinRefused(`The copy holds rows of origin id ${id}, which it has no name for`);
+				};
+				for (const { key, value } of catalogue.getRange(catalogueRange(SEQ_KEY))) {
+					unnamed(key[1]);
+					for (const node of Array.isArray(value?.nodes) ? value.nodes : []) unnamed(node?.id);
+					if (mintedId !== undefined)
 						if (key[1] === mintedId || value?.nodes?.some?.((node: any) => node?.id === mintedId))
 							throw new SnapshotJoinRefused(`The copy holds what the source received from ${nodeName}`);
+				}
 				const nodeLocalTables = nonReplicatingCatalogTables(catalogue);
 				if (nodeLocalTables.length > 0)
 					throw new SnapshotJoinRefused(`The copy holds tables that do not replicate: ${nodeLocalTables.join(', ')}`);
@@ -2098,6 +2107,8 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 				for (const { key, value } of catalogue.getRange(catalogueRange(COPY_BOUND_KEY))) {
 					if (Array.isArray(key) && key[2] === 'reserved')
 						throw new SnapshotJoinRefused('The source holds a base copy that was never settled');
+					if (Array.isArray(key)) unnamed(key[1]);
+					for (const originId of Object.keys(value ?? {})) unnamed(Number(originId));
 					// rows of that name that arrived by copy leave no log and no seq row
 					if (mintedId !== undefined && value && Object.hasOwn(value, mintedId))
 						throw new SnapshotJoinRefused(`The copy holds what the source received from ${nodeName}`);

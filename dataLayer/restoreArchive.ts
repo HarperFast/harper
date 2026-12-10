@@ -496,7 +496,10 @@ export async function restoreJoinSnapshot(
 	}
 	try {
 		if (existsSync(databaseDir)) throw exists();
-		const { stagingDir } = await stageArchive(await archive(), {
+		const stream = await archive();
+		// staging waits for its lock and budgets before it reads; a reset in that wait must not go unhandled
+		stream.on('error', () => {});
+		const { stagingDir } = await stageArchive(stream, {
 			databaseName,
 			databaseDir,
 			blobRoots,

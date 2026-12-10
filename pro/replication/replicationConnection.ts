@@ -9708,7 +9708,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									// the writer by name: the reader's retrieval socket has no map for this node's ids, and an
 									// id this node cannot name is left unnamed rather than claimed
 									originNode:
-										(entry.nodeId ?? 0) === getThisNodeId(table.auditStore)
+										(entry.nodeId ?? 0) ===
+										(ownNodeIdStore === table.auditStore && ownNodeId !== undefined
+											? ownNodeId
+											: getThisNodeId(table.auditStore))
 											? server.hostname
 											: getNodeNameForId(table.auditStore, entry.nodeId ?? 0, true),
 									user: entry.user,

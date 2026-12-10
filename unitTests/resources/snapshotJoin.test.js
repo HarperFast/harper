@@ -351,6 +351,14 @@ describe('Joining a cluster from a copy of another node’s database', function 
 			});
 			await refused(copy, { refusedNamePrefixes: ['unnamed-'] }, /no name for \(unnamed-7@relay\)/);
 		});
+		it('an origin id the copy has no name for', async () => {
+			const copy = await sourceCopy({
+				prepare: async (Node, dbis) => {
+					await dbis.put([Symbol.for('copyBound'), getIdOfRemoteNode(PEER, Node.auditStore)], { 4242: 900 });
+				},
+			});
+			await refused(copy, {}, /origin id 4242, which it has no name for/);
+		});
 		it('a copy with no log of its own', async () => {
 			const copy = await sourceCopy();
 			rmSync(join(copy.path, 'transaction_logs', 'local'), { recursive: true });

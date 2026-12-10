@@ -527,12 +527,15 @@ async function establishReplicationSetup(syncStartedAt: number, priorMarker?: Sy
 	// environment that has the cluster CA chain).
 	// with certificate auth nothing is restored, but a restore an earlier credential attempt left unfinished still stops setup
 	const { getHDBNodeTable } = await import('../replication/knownNodes.ts');
-	const restrictedRoutes = [
-		leaderConfigData.replication?.routes,
-		envMgr.get(CONFIG_PARAMS.REPLICATION_ROUTES),
-		leaderStatus?.connections,
-		Array.from(getHDBNodeTable().search([])),
-	].some(routesRestrictReplication);
+	const restrictedRoutes =
+		!usingCertAuth &&
+		[
+			leaderConfigData.replication?.routes,
+			envMgr.get(CONFIG_PARAMS.REPLICATION_ROUTES),
+			// every row, not only the nodes the leader is connected to, which is all its status lists
+			await leaderNodeRows(),
+			Array.from(getHDBNodeTable().search([])),
+		].some(routesRestrictReplication);
 	await cloneSnapshots(usingCertAuth ? undefined : leaderStatus?.node_name, shardedDatabases, restrictedRoutes);
 
 	// After the snapshots: an application's schema would create its database first, and a retried attempt
@@ -587,7 +590,10 @@ async function establishReplicationSetup(syncStartedAt: number, priorMarker?: Sy
 	// snapshot needs absent.
 	delete process.env[CLONE_SNAPSHOT_HOLD_ENV];
 	const { restartWorkers } = await import('../../server/threads/manageThreads.js');
-	await restartWorkers();
+	const restarted = await restartWorkers();
+	// a worker kept from before the restart still holds new databases off, and would after the join
+	if (restarted?.workersKeptOnOldCode || restarted?.replacementsNotStarted)
+		throw new Error('Not every worker restarted after cloning; restart this node to finish the clone');
 
 	// Dynamically importing setNode because it was causing early usage of rootpath var install before it was initialized.
 	const { setNode } = await import('../replication/setNode.js');
@@ -1359,6 +1365,24 @@ async function cloneApplications(): Promise<void> {
  * Must run before `cloneSchemas` creates the databases empty. A database it does not restore is left to the base
  * copy, unless the restore left it reserved: then setup stops, and the next start finishes that restore.
  */
+/** The leader's `hdb_nodes` rows; a leader that cannot list them reads as restricted, so nothing is restored. */
+async function leaderNodeRows(): Promise<unknown[]> {
+	try {
+		const rows = await leaderRequest({
+			operation: OPERATIONS_ENUM.SEARCH_BY_VALUE,
+			database: SYSTEM_SCHEMA_NAME,
+			table: 'hdb_nodes',
+			search_attribute: 'name',
+			search_value: '*',
+			get_attributes: ['*'],
+		});
+		if (Array.isArray(rows)) return rows;
+	} catch (error) {
+		log(`Could not read the leader's node rows (${error}); copying instead of restoring snapshots`);
+	}
+	return [{ replicates: false }];
+}
+
 async function cloneSnapshots(
 	leaderName: unknown,
 	shardedDatabases: readonly string[],
