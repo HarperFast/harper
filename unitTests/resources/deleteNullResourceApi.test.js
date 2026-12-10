@@ -191,6 +191,11 @@ describe('Resource-API delete caller shapes', function () {
 				assert.deepStrictEqual(await liveIds(), [1, 3]);
 			});
 
+			it('Table.delete({ conditions: [] }) deletes every record', async () => {
+				assert.strictEqual(await Shapes.delete({ conditions: [] }), true);
+				assert.deepStrictEqual(await liveIds(), []);
+			});
+
 			it('CustomResource.delete({}) hands the instance delete a collection target', async () => {
 				const targets = [];
 				class CustomResource extends Resource {
@@ -202,6 +207,102 @@ describe('Resource-API delete caller shapes', function () {
 				assert.strictEqual(await CustomResource.delete({}), true);
 				assert.strictEqual(targets.length, 1);
 				assert.strictEqual(targets[0].isCollection, true);
+			});
+		});
+
+		describe('conditions read through an iterator: refused when it yields none', () => {
+			// before this, the planner read an empty iterator as "no conditions" and the delete removed every record
+			const yieldedNone = (error) => {
+				assert.ok(error instanceof ClientError, `expected a ClientError, got ${error}`);
+				assert.strictEqual(error.statusCode, 400);
+				assert.strictEqual(error.message, 'A delete by an iterator of conditions needs at least one condition');
+				return true;
+			};
+			const collection = (entries, props) => Object.assign(new Set(entries), { isCollection: true }, props);
+
+			it('Table.delete({ isCollection: true, conditions: an empty generator }) rejects with 400 and deletes nothing', async () => {
+				await assert.rejects(Shapes.delete({ isCollection: true, conditions: (function* () {})() }), yieldedNone);
+				assert.deepStrictEqual(await liveIds(), [1, 2, 3]);
+			});
+
+			it('Table.delete({ conditions }) with an iterator already read rejects with 400 and deletes nothing', async () => {
+				const conditions = [{ attribute: 'name', value: 'b' }].values();
+				conditions.next();
+				await assert.rejects(Shapes.delete({ conditions }), yieldedNone);
+				assert.deepStrictEqual(await liveIds(), [1, 2, 3]);
+			});
+
+			it('Table.delete({ conditions: new Set() }) rejects with 400 and deletes nothing', async () => {
+				await assert.rejects(Shapes.delete({ conditions: new Set() }), yieldedNone);
+				assert.deepStrictEqual(await liveIds(), [1, 2, 3]);
+			});
+
+			it('Table.delete(an empty Set target) rejects with 400 and deletes nothing', async () => {
+				await assert.rejects(Shapes.delete(collection([])), yieldedNone);
+				assert.deepStrictEqual(await liveIds(), [1, 2, 3]);
+			});
+
+			it('a permission-checked delete by an empty generator rejects with 400 after allowDelete and deletes nothing', async () => {
+				let allowDeleteCalls = 0;
+				class Gated extends Shapes {
+					static loadAsInstance = false;
+					allowDelete() {
+						allowDeleteCalls++;
+						return true;
+					}
+				}
+				const target = { conditions: (function* () {})(), checkPermission: true };
+				await assert.rejects(Gated.delete(target), yieldedNone);
+				assert.strictEqual(allowDeleteCalls, 1);
+				assert.deepStrictEqual(await liveIds(), [1, 2, 3]);
+			});
+
+			it('Table.delete({ conditions }) with a generator that yields a condition deletes only the matching records', async () => {
+				const conditions = (function* () {
+					yield { attribute: 'name', value: 'b' };
+				})();
+				assert.strictEqual(await Shapes.delete({ conditions }), true);
+				assert.deepStrictEqual(await liveIds(), [1, 3]);
+			});
+
+			it('Table.delete(a Set target of conditions) deletes only the matching records', async () => {
+				assert.strictEqual(await Shapes.delete(collection([{ attribute: 'name', value: 'c' }])), true);
+				assert.deepStrictEqual(await liveIds(), [1, 2]);
+			});
+
+			it('a permission-checked delete by a generator that yields a condition deletes only the matching records', async () => {
+				class Gated extends Shapes {
+					static loadAsInstance = false;
+					allowDelete() {
+						return true;
+					}
+				}
+				const conditions = (function* () {
+					yield { attribute: 'name', value: 'a' };
+				})();
+				assert.strictEqual(await Gated.delete({ conditions, checkPermission: true }), true);
+				assert.deepStrictEqual(await liveIds(), [2, 3]);
+			});
+
+			it('a permission-checked delete of an array or Set target keeps its conditions and deletes only the matching records', async () => {
+				// before this, the scan's copy of the target lost the target's own entries and the delete removed every record
+				class Gated extends Shapes {
+					static loadAsInstance = false;
+					allowDelete() {
+						return true;
+					}
+				}
+				const arrayTarget = Object.assign([{ attribute: 'name', value: 'a' }], {
+					isCollection: true,
+					checkPermission: true,
+				});
+				assert.strictEqual(await Gated.delete(arrayTarget), true);
+				assert.deepStrictEqual(await liveIds(), [2, 3]);
+				assert.strictEqual(
+					await Gated.delete(collection([{ attribute: 'name', value: 'b' }], { checkPermission: true })),
+					true
+				);
+				assert.deepStrictEqual(await liveIds(), [3]);
 			});
 		});
 
