@@ -15977,14 +15977,16 @@ export function makeTable(options): TableResourceClass {
 		const originKey = `${nodeId}:${txnLogKey}`;
 		let read = byOriginKey.get(originKey);
 		if (!read) byOriginKey.set(originKey, (read = {}));
-		// a record vouches on its own, so only a message without one asks which entries to trust
-		if (unvouched && !read.trustResolved) {
+		// only a table that can drop a record sees a message no record vouches for, so only it reads positions,
+		// up front, so that one later in the origin transaction reuses the read
+		const dropsRecords = unvouched || evictsRecords() || !audit;
+		if (dropsRecords && !read.trustResolved) {
 			read.markedFrom = abortMarkedFrom(auditStore, nodeId);
 			read.trustResolved = true;
 		}
 		const { markedFrom } = read;
 		if (unvouched && markedFrom === null) return false;
-		const withPositions = unvouched && Boolean(markedFrom);
+		const withPositions = dropsRecords && Boolean(markedFrom);
 		if (read.logged === undefined || (withPositions && read.logged && !read.withPositions)) {
 			read.logged = loggedMessagesAt(txnLogKey, nodeId, withPositions);
 			read.withPositions = withPositions;

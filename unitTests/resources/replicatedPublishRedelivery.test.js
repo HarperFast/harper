@@ -451,7 +451,7 @@ describe('Re-delivered replicated publishes', function () {
 			assert.deepEqual(deliveries, ['expiring/held:1', 'expiring/4:1', 'expiring/4:1']);
 		});
 
-		it('skips an evicted topic written since the restart after a held one in the same transaction', async () => {
+		it('skips an evicted topic written since the restart after a held one, reading the log once', async () => {
 			restartedAt(writeHead());
 			const logKey = originClock();
 			const frame = [
@@ -472,11 +472,11 @@ describe('Re-delivered replicated publishes', function () {
 				Topics.auditStore.getRange = getRange;
 			}
 			await drainExpiring();
-			assert.deepEqual(read, [false, true]);
+			assert.deepEqual(read, [true]);
 			assert.deepEqual(deliveries, ['expiring/held2:1', 'expiring/7:1']);
 		});
 
-		it('reads positions only for a message no record vouches for, from a log holding pre-restart entries', async () => {
+		it('reads positions only from a log holding pre-restart entries', async () => {
 			const logKey = originClock();
 			await apply(logKey, [{ id: 'expiring/6', n: 1 }]);
 			const read = [];
@@ -505,7 +505,7 @@ describe('Re-delivered replicated publishes', function () {
 			}
 			await drainExpiring();
 			assert.equal(Topics.auditStore.abortMarkedHistory.baseline.size, 0);
-			assert.deepEqual(read, [false, false, true, false]);
+			assert.deepEqual(read, [false, true, true, false]);
 			assert.deepEqual(deliveries, ['expiring/6:1', 'expiring/6:1']);
 		});
 
@@ -656,6 +656,7 @@ describe('Re-delivered replicated publishes', function () {
 				entries.push(count);
 			}
 			assert.equal(orphans, 2, 'the orphan is in the log for both readers');
+			assert.equal(await db.get('contended'), 'theirs', 'the batch that logged the orphan aborted');
 			assert.deepEqual(entries, [6, 6]);
 		} finally {
 			db?.close();

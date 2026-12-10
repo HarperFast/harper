@@ -61,7 +61,6 @@ export type AuditRecord = {
 	txnLogKey: number; // position in the origin's transaction log
 	/** Physical transaction log that yielded this entry, populated only when requested by the reader. */
 	logName?: string;
-	/** Where this entry ends in its log, populated only when requested by the reader. */
 	logPosition?: { sequence: number; offset: number };
 	type: string;
 	encodedRecord?: Buffer;
