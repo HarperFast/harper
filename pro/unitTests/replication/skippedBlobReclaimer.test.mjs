@@ -1,34 +1,31 @@
-/**
- * Coverage for the reclaimer behind the leading-duplicate fast-skip's blob cleanup (see the fast-skip branch
- * and `receiveBlobs` in replicationConnection.ts). Decode saves a record's blobs to fresh files before the skip
- * decision, so a skipped record's files must be reclaimed — but a live transfer is shared by source file id, so a
- * later record can be handed the same minted blob, and deleting it then leaves that record pointing at nothing.
- */
-
 import assert from 'node:assert';
 import { createSkippedBlobReclaimer } from '#src/pro/replication/skippedBlobReclaimer';
 
-function setup() {
+function setup(reclaim) {
 	const reclaimed = [];
 	const errors = [];
+	const blobsInFlight = new Map();
 	const reclaimer = createSkippedBlobReclaimer(
-		(blob) => reclaimed.push(blob),
-		(blob, error) => errors.push({ blob, error })
+		reclaim ?? ((blob) => reclaimed.push(blob)),
+		(blob, error) => errors.push({ blob, error }),
+		(stream, streamKey) => blobsInFlight.get(streamKey) !== stream
 	);
-	return { reclaimer, reclaimed, errors };
-}
-
-function mint(reclaimer) {
-	const blob = { name: 'minted' };
-	const stream = { blob };
-	reclaimer.track(blob, stream);
-	return { blob, stream };
+	let nextKey = 0;
+	function mint({ registered = false } = {}) {
+		const blob = { name: 'minted' };
+		const stream = { blob };
+		const streamKey = 'file:' + nextKey++;
+		if (registered) blobsInFlight.set(streamKey, stream);
+		reclaimer.track(blob, stream, streamKey);
+		return { blob, stream, retire: () => blobsInFlight.delete(streamKey) };
+	}
+	return { reclaimer, reclaimed, errors, mint };
 }
 
 describe('skipped-record blob reclaimer', function () {
 	it('reclaims when the save settles after the skip', function () {
-		const { reclaimer, reclaimed } = setup();
-		const { blob } = mint(reclaimer);
+		const { reclaimer, reclaimed, mint } = setup();
+		const { blob } = mint();
 		reclaimer.release(blob);
 		assert.deepStrictEqual(reclaimed, [], 'must not unlink a file its save is still writing');
 		reclaimer.settled(blob);
@@ -36,8 +33,8 @@ describe('skipped-record blob reclaimer', function () {
 	});
 
 	it('reclaims at the skip when the save already settled', function () {
-		const { reclaimer, reclaimed } = setup();
-		const { blob } = mint(reclaimer);
+		const { reclaimer, reclaimed, mint } = setup();
+		const { blob } = mint();
 		reclaimer.settled(blob);
 		assert.deepStrictEqual(reclaimed, []);
 		reclaimer.release(blob);
@@ -46,8 +43,8 @@ describe('skipped-record blob reclaimer', function () {
 
 	it('never reclaims a blob a later applied record took, in either order', function () {
 		for (const order of ['claim-then-skip', 'skip-then-claim']) {
-			const { reclaimer, reclaimed } = setup();
-			const { blob } = mint(reclaimer);
+			const { reclaimer, reclaimed, mint } = setup();
+			const { blob } = mint();
 			if (order === 'claim-then-skip') {
 				reclaimer.claim(blob);
 				reclaimer.release(blob);
@@ -61,8 +58,8 @@ describe('skipped-record blob reclaimer', function () {
 	});
 
 	it('never reclaims a blob a fetch took after the skip, even once the save settled', function () {
-		const { reclaimer, reclaimed } = setup();
-		const { blob } = mint(reclaimer);
+		const { reclaimer, reclaimed, mint } = setup();
+		const { blob } = mint();
 		reclaimer.release(blob);
 		reclaimer.claim(blob);
 		reclaimer.settled(blob);
@@ -71,9 +68,9 @@ describe('skipped-record blob reclaimer', function () {
 	});
 
 	it('reclaims a blob one skipped record referenced twice', function () {
-		const { reclaimer, reclaimed } = setup();
-		const { blob } = mint(reclaimer);
-		reclaimer.claim(blob); // the record's second reference to the same source file
+		const { reclaimer, reclaimed, mint } = setup();
+		const { blob } = mint();
+		reclaimer.claim(blob);
 		reclaimer.release(blob);
 		reclaimer.settled(blob);
 		assert.deepStrictEqual(reclaimed, [], 'one of the two references is still unreleased');
@@ -82,8 +79,8 @@ describe('skipped-record blob reclaimer', function () {
 	});
 
 	it('reclaims a blob two skipped records shared', function () {
-		const { reclaimer, reclaimed } = setup();
-		const { blob } = mint(reclaimer);
+		const { reclaimer, reclaimed, mint } = setup();
+		const { blob } = mint();
 		reclaimer.release(blob);
 		reclaimer.claim(blob);
 		reclaimer.release(blob);
@@ -91,32 +88,41 @@ describe('skipped-record blob reclaimer', function () {
 		assert.deepStrictEqual(reclaimed, [blob]);
 	});
 
-	it('detaches a reclaimed blob from its stream so a later record cannot adopt it', function () {
-		const { reclaimer } = setup();
-		const { blob, stream } = mint(reclaimer);
-		reclaimer.settled(blob);
+	it('waits for a still-registered transfer to retire, leaving the blob on its stream meanwhile', function () {
+		const { reclaimer, reclaimed, mint } = setup();
+		const { blob, stream, retire } = mint({ registered: true });
 		reclaimer.release(blob);
-		assert.strictEqual(stream.blob, undefined);
+		reclaimer.settled(blob);
+		reclaimer.sweep();
+		assert.deepStrictEqual(reclaimed, [], 'a later record can still be handed this blob from the stream');
+		assert.strictEqual(stream.blob, blob, 'a later record must adopt the failed save, not mint from a dead stream');
+		retire();
+		reclaimer.sweep();
+		assert.deepStrictEqual(reclaimed, [blob]);
+		reclaimer.sweep();
+		assert.deepStrictEqual(reclaimed, [blob]);
 	});
 
-	it('leaves a stream that has moved on to another blob alone', function () {
-		const { reclaimer } = setup();
-		const { blob, stream } = mint(reclaimer);
-		const successor = { name: 'successor' };
-		stream.blob = successor;
-		reclaimer.settled(blob);
+	it('keeps a blob a record adopted while its transfer was waiting to retire', function () {
+		const { reclaimer, reclaimed, mint } = setup();
+		const { blob, retire } = mint({ registered: true });
 		reclaimer.release(blob);
-		assert.strictEqual(stream.blob, successor);
+		reclaimer.settled(blob);
+		reclaimer.claim(blob);
+		retire();
+		reclaimer.sweep();
+		assert.deepStrictEqual(reclaimed, []);
 	});
 
 	it('reclaims at most once', function () {
-		const { reclaimer, reclaimed } = setup();
-		const { blob } = mint(reclaimer);
+		const { reclaimer, reclaimed, mint } = setup();
+		const { blob } = mint();
 		reclaimer.release(blob);
 		reclaimer.settled(blob);
 		reclaimer.settled(blob);
 		reclaimer.release(blob);
 		reclaimer.claim(blob);
+		reclaimer.sweep();
 		assert.deepStrictEqual(reclaimed, [blob]);
 	});
 
@@ -126,20 +132,16 @@ describe('skipped-record blob reclaimer', function () {
 		reclaimer.claim(untracked);
 		reclaimer.release(untracked);
 		reclaimer.settled(untracked);
+		reclaimer.sweep();
 		assert.deepStrictEqual(reclaimed, []);
 	});
 
 	it('contains a reclaim that throws and reports it', function () {
 		const failure = new Error('blob path unavailable');
-		const errors = [];
-		const reclaimer = createSkippedBlobReclaimer(
-			() => {
-				throw failure;
-			},
-			(blob, error) => errors.push({ blob, error })
-		);
-		const blob = { name: 'minted' };
-		reclaimer.track(blob, { blob });
+		const { reclaimer, errors, mint } = setup(() => {
+			throw failure;
+		});
+		const { blob } = mint();
 		reclaimer.release(blob);
 		assert.doesNotThrow(() => reclaimer.settled(blob));
 		assert.deepStrictEqual(errors, [{ blob, error: failure }]);
