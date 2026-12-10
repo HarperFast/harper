@@ -2022,14 +2022,13 @@ export class HierarchicalNavigableSmallWorld {
 		// wanting a deeper filtered search set an explicit ef or filterExpansion, within their ceilings.
 		const budgetEf = explicitEf || this.efSearchConfigured ? resolvedEf : Math.min(resolvedEf, AUTO_EF_MAX);
 		const indexVisits = budgetEf * this.filterExpansion;
-		// A per-query filterExpansion buys at most QUERY_VISITS_MAX visits, or what the index's own
-		// expansion spends at this ef if that is a larger finite number; a per-query 0 still means unset.
+		// a per-query 0 still means unset
 		let queryVisits: number | undefined;
 		if (filterExpansion && filterExpansion > 0) {
 			const ceiling = Number.isFinite(indexVisits) && indexVisits > QUERY_VISITS_MAX ? indexVisits : QUERY_VISITS_MAX;
 			const requested = budgetEf * filterExpansion;
-			// a request that is not a number, from a schema ef stored before options were checked, gets the ceiling
-			queryVisits = Number.isFinite(requested) && requested < ceiling ? requested : ceiling;
+			// a request that is not a positive number, from a schema ef stored before options were checked, gets the ceiling
+			queryVisits = Number.isFinite(requested) && requested > 0 && requested < ceiling ? requested : ceiling;
 		}
 		const predicateMaxVisits = queryVisits ?? indexVisits;
 		const allowedKeys =

@@ -82,8 +82,8 @@ export type SearchByConditionsRequest = Query &
 const DISTANCES = new Set(['cosine', 'euclidean', 'dotProduct']);
 /**
  * The comparator, lt or le, under which a condition on an HNSW attribute keeps its target, distance, ef and
- * filterExpansion, after checking them. Any other condition drops those keys unchecked, as before: a target would
- * stop the value's coercion to the attribute's type.
+ * filterExpansion, after checking them. A condition on any other attribute drops those keys unchecked, as before: a
+ * target would stop the value's coercion to the attribute's type.
  */
 function vectorThreshold(condition: DirectCondition, table: any): 'lt' | 'le' | undefined {
 	if (!vectorAttribute(table, condition.attribute ?? condition.search_attribute)) return;
@@ -95,7 +95,8 @@ function vectorThreshold(condition: DirectCondition, table: any): 'lt' | 'le' | 
 			'A condition with a target needs a less_than or less_than_equal comparator; order by distance with sort'
 		);
 	const { target, distance, ef, filterExpansion } = condition;
-	if (!(Array.isArray(target) && target.length > 0 && everyIndex(target, Number.isFinite)))
+	const length = Array.isArray(target) ? target.length : 0;
+	if (!(length > 0 && everyIndex(target, length, Number.isFinite)))
 		throw new ClientError('A condition target must be a non-empty array of numbers');
 	const value = condition.value !== undefined ? condition.value : condition.search_value;
 	if (typeof value !== 'number' || Number.isNaN(value))
@@ -130,14 +131,14 @@ function relatedTable(table: any, attribute: unknown): any {
 	return table;
 }
 function isAttributePath(attribute: unknown): attribute is string | string[] {
-	return (
-		typeof attribute === 'string' ||
-		(Array.isArray(attribute) && attribute.length > 0 && everyIndex(attribute, (name) => typeof name === 'string'))
-	);
+	if (typeof attribute === 'string') return true;
+	if (!Array.isArray(attribute)) return false;
+	const length = attribute.length;
+	return length > 0 && everyIndex(attribute, length, (name) => typeof name === 'string');
 }
 // unlike Array.prototype.every, this visits holes, which an in-process caller can pass
-function everyIndex(array: unknown[], test: (element: unknown) => boolean): boolean {
-	for (let i = 0; i < array.length; i++) if (!test(array[i])) return false;
+function everyIndex(array: unknown[], length: number, test: (element: unknown) => boolean): boolean {
+	for (let i = 0; i < length; i++) if (!test(array[i])) return false;
 	return true;
 }
 
@@ -178,14 +179,10 @@ export class ResourceBridge extends BridgeMethods {
 				throw new ClientError('Each condition in a group must be an object');
 			if ('conditions' in condition && condition.conditions) {
 				if (!Array.isArray(condition.conditions)) throw new ClientError("A group's conditions must be an array");
-				if (condition.attribute == null) {
-					condition.conditions = condition.conditions.map((child) => mapCondition(child, owner));
-					return condition;
-				}
-				// a relationship group's conditions run on the related table (isRelationshipGroup); it is classified
-				// from a copy of its own keys, so the planner reads the attribute this classified
+				// a copy of the group's own keys, which the planner reads, leaving the caller's group as it was for
+				// any other place it appears; with an attribute, its conditions run on the related table
 				const group: any = { ...condition };
-				const related = relatedTable(owner, group.attribute);
+				const related = group.attribute == null ? owner : relatedTable(owner, group.attribute);
 				group.conditions = condition.conditions.map((child) => mapCondition(child, related));
 				return group;
 			} else {

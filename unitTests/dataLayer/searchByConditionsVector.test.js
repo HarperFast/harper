@@ -205,6 +205,26 @@ describe('search_by_conditions on a vector index', () => {
 		for (const group of [{ attribute: null }, { search_attribute: 'books' }, hidden]) {
 			const conditions = [Object.assign(group, { conditions: [{ attribute: 'id', value: 'near' }, stray] })];
 			assert.deepEqual(await shelves(conditions), [], JSON.stringify(conditions));
+			// the shelf's score is its HNSW attribute, so a threshold there keeps its target (no shelf has a score)
+			const scored = [Object.assign(group, { conditions: [threshold({ attribute: 'score' })] })];
+			assert.deepEqual(await shelves(scored), [], JSON.stringify(scored));
+		}
+		// a group that appears twice is classified where each copy runs, and the caller's group is left as it was
+		const shared = { conditions: [threshold()] };
+		for (const conditions of [
+			[{ attribute: 'books', conditions: [shared] }, shared],
+			[shared, { attribute: 'books', conditions: [shared] }],
+		]) {
+			const request = {
+				operation: 'search_by_conditions',
+				database: 'test',
+				table: 'SBCVShelf',
+				get_attributes: ['id'],
+				operator: 'or',
+				conditions,
+			};
+			assert.deepEqual(await ids(searchByConditions(request)), ['near']);
+			assert.deepEqual(shared.conditions, [threshold()]);
 		}
 	});
 

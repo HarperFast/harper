@@ -233,6 +233,13 @@ export const OPERATION_INPUT_SCHEMAS: Record<string, object> = {
 					attribute: ATTRIBUTE_PATH,
 					descending: { type: 'boolean' },
 					...VECTOR_SEARCH_PROPERTIES,
+					// a sort is forwarded unchecked, and the index reads a 0 as unset
+					ef: { type: 'integer', minimum: 0, description: 'The search exploration budget; 0 means unset.' },
+					filterExpansion: {
+						type: 'number',
+						minimum: 0,
+						description: 'The visit-budget multiplier for a filtered search; 0 means unset.',
+					},
 				},
 			},
 			get_attributes: { type: 'array', items: { type: 'string' } },

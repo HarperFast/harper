@@ -1240,7 +1240,6 @@ describe('HNSW limit above the resolved search ef', () => {
 		assert.strictEqual(results.length, 20, `an explicit ef should bound the result set, got ${results.length}`);
 	});
 
-	// a per-query ef comes from the caller, as a limit does; a schema that pins a larger ef chose that cost
 	it('holds a per-query ef to LIMIT_EF_MAX', async () => {
 		assert.strictEqual(await captureLayer0Ef(T, {}, { ef: 1_000_000 }), 2 * 2048);
 		assert.strictEqual(await captureLayer0Ef(T, {}, { ef: 3000 }), 3000);
@@ -1264,7 +1263,6 @@ describe('HNSW limit above the resolved search ef', () => {
 		}
 	});
 
-	// each visit the filtered-traversal budget allows is a synchronous record load
 	it('holds the visits a per-query filterExpansion buys to LIMIT_EF_MAX at the default expansion', () => {
 		const customIndex = T.indices.vector.customIndex;
 		const originalSearchLayer = customIndex.searchLayer;
@@ -1304,7 +1302,7 @@ describe('HNSW limit above the resolved search ef', () => {
 		// so is a schema ef that is not a number: the budget it would buy is not one either
 		const { efConstructionSearch, efSearchConfigured } = customIndex;
 		try {
-			for (const legacy of ['not a number', '-Infinity']) {
+			for (const legacy of ['not a number', '-Infinity', '-5']) {
 				Object.assign(customIndex, { efConstructionSearch: legacy, efSearchConfigured: true });
 				assert.deepStrictEqual(budgets({ filterExpansion: 1 }), [ceiling], legacy);
 			}
