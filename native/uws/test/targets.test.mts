@@ -1,4 +1,5 @@
 import { platformManifest, publishedFacadeManifest, TARGETS } from '../scripts/targets.mts';
+import { isV8Symbol } from '../scripts/v8Symbols.mts';
 import assert from 'node:assert';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -27,5 +28,23 @@ describe('release manifests', () => {
 			Object.fromEntries(TARGETS.map((target) => [platformManifest(target, facade).name, facade.version]))
 		);
 		assert(!('scripts' in published));
+	});
+});
+
+describe('isV8Symbol', () => {
+	it('recognizes V8 symbols however they are qualified, on ELF and Mach-O', () => {
+		for (const name of [
+			'_ZN2v87Isolate10GetCurrentEv',
+			'_ZNK2v85Value8IsObjectEv',
+			'__ZNK2v85Value8IsObjectEv',
+			'_ZNKR2v85Local4ThisEv',
+			'_ZTVN2v88internal6ObjectE',
+			'_ZThn8_N2v86Object3GetEv',
+		]) {
+			assert.strictEqual(isV8Symbol(name), true, name);
+		}
+		for (const name of ['napi_create_object', '_ZN4node10AsyncWrapE', '__ZNSt3__16vectorIiE', '_ZN3fv8E']) {
+			assert.strictEqual(isV8Symbol(name), false, name);
+		}
 	});
 });

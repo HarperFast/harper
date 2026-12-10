@@ -10,3 +10,5 @@ patch 0007-refuse-malformed-chunk-size-lines.patch
 patch 0008-validate-body-framing-before-dispatch.patch
 patch 0009-finish-an-empty-body-whose-headers-were-split.patch
 patch 0010-ignore-empty-lines-before-a-request-line.patch
+patch 0011-refuse-a-unix-socket-path-that-does-not-fit.patch
+patch 0012-keep-a-paused-socket-paused-through-a-short-write.patch

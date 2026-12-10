@@ -7,6 +7,7 @@
  * @example node scripts/checkBinary.mts linux-x64-glibc build/Release/uws.node
  */
 import { TARGETS, type Target } from './targets.mts';
+import { isV8Symbol } from './v8Symbols.mts';
 import { spawnSync } from 'node:child_process';
 
 const GLIBC_FLOOR = [2, 31];
@@ -30,7 +31,7 @@ const [platform, , libc] = target.split('-');
 
 if (platform === 'linux') {
 	const symbols = run('readelf', ['--dyn-syms', '-W']).split('\n');
-	const undefinedV8 = symbols.filter((line) => / UND /.test(line) && /\b_ZN2v8/.test(line));
+	const undefinedV8 = symbols.filter((line) => / UND /.test(line) && isV8Symbol(line.trim().split(/\s+/)[7] ?? ''));
 	problems.push(...undefinedV8.map((line) => `undefined V8 symbol: ${line.trim()}`));
 	for (const line of symbols) {
 		const [, , , , bind, visibility, section, name] = line.trim().split(/\s+/);
@@ -64,7 +65,7 @@ if (platform === 'linux') {
 } else if (platform === 'darwin') {
 	const undefinedV8 = run('nm', ['-u'])
 		.split('\n')
-		.filter((name) => name.startsWith('__ZN2v8'));
+		.filter((name) => isV8Symbol(name.trim()));
 	problems.push(...undefinedV8.map((name) => `undefined V8 symbol: ${name}`));
 	const allowed = new Set(['/usr/lib/libc++.1.dylib', '/usr/lib/libSystem.B.dylib']);
 	for (const line of run('otool', ['-L']).split('\n').slice(1)) {

@@ -2,6 +2,8 @@ import { listen, rawRequest, uws, waitFor } from './helpers.mts';
 import assert from 'node:assert';
 import { createRequire } from 'node:module';
 import { connect } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
@@ -173,16 +175,51 @@ describe('App lifetime', () => {
 		app.close();
 	});
 
-	it('refuses an exclusive listen on a port another listener holds', async () => {
-		const holder = uws.App();
-		const { port } = await listen(holder);
+	it('shares a port unless a listener asks for it exclusively', async () => {
+		const probe = uws.App();
+		const { port } = await listen(probe);
+		probe.close();
+		// A listener on a given port lets later ones share it, which an exclusive one refuses.
+		const listenOn = (app: uws.TemplatedApp, options: number) =>
+			new Promise((resolve) => app.listen('127.0.0.1', port, options, resolve));
+		const apps = [uws.App(), uws.App(), uws.App()];
+		try {
+			assert(await listenOn(apps[0]!, 0));
+			assert(await listenOn(apps[1]!, 0));
+			assert.strictEqual(await listenOn(apps[2]!, uws.LIBUS_LISTEN_EXCLUSIVE_PORT), false);
+		} finally {
+			for (const app of apps) {
+				app.close();
+			}
+		}
+	});
+
+	it('refuses a Unix socket path too long for the platform', async () => {
+		const path = join(tmpdir(), 'x'.repeat(200) + '.sock');
 		const app = uws.App();
-		const second = await new Promise((resolve) =>
-			app.listen('127.0.0.1', port, uws.LIBUS_LISTEN_EXCLUSIVE_PORT, resolve)
-		);
-		assert.strictEqual(second, false);
+		assert.strictEqual(await new Promise((resolve) => app.listen_unix(resolve, path)), false);
 		app.close();
-		holder.close();
+	});
+
+	it('refuses a route added while a route handler runs, and takes it after', async () => {
+		const app = uws.App();
+		const errors: string[] = [];
+		app.get('/add', async (res) => {
+			res.onAborted(() => {});
+			try {
+				app.get('/added', (res) => res.end('added'));
+			} catch (error) {
+				errors.push((error as Error).message);
+			}
+			await Promise.resolve();
+			app.get('/added', (res) => res.end('added'));
+			res.end('ok');
+		});
+		const { port } = await listen(app);
+		assert.strictEqual(await (await fetch(`http://127.0.0.1:${port}/add`)).text(), 'ok');
+		assert.match(errors[0]!, /cannot add a route while a route handler runs/);
+		assert.strictEqual(await (await fetch(`http://127.0.0.1:${port}/added`)).text(), 'added');
+		app.close();
 	});
 
 	it('keeps no handler from a rejected registration', async () => {
