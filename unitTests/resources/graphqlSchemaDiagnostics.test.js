@@ -70,6 +70,15 @@ describe('graphqlSchema load diagnostics (#1917)', () => {
 			assert.match(warned, /line \d+, column \d+/, 'the warning must locate the directive');
 		});
 
+		it('warns that @expiresAt is deprecated and names the replacement', async () => {
+			await loadGQLSchema('type DeprecatedExpiry @table {\n\tid: ID @primaryKey\n\texpiresAt: Long @expiresAt\n}');
+
+			const warned = warnings.find((line) => line.includes('@expiresAt is deprecated'));
+			assert.ok(warned, `expected a deprecation warning, got: ${JSON.stringify(warnings)}`);
+			assert.match(warned, /line \d+, column \d+/, 'the warning must locate the directive');
+			assert.match(warned, /context\.expiresAt/);
+		});
+
 		it('does not warn for a Harper-registered directive', async () => {
 			await loadGQLSchema('type HarperDirective {\n\tid: ID @indexed\n}');
 			assert.deepStrictEqual(

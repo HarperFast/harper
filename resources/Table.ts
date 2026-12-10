@@ -27,6 +27,7 @@ import {
 	ResidencyPlacementError,
 } from './residencyMaps.ts';
 import { isDeepStrictEqual, types as utilTypes } from 'node:util';
+import { SOURCE_SYMBOL } from 'structon';
 import { createHash, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -55,6 +56,7 @@ import { implicitPrimaryKeyPermission } from '../security/permissionsTranslator.
 import {
 	Resource,
 	SEARCH_AUTHORIZATION,
+	SEARCH_OPENING,
 	WRITE_CONDITION,
 	transformForSelect,
 	nestedSelectTransform,
@@ -68,6 +70,7 @@ import {
 	NOT_HANDLED,
 } from './Resource.ts';
 import { settleBeforeDeadline, when, promiseNormalize } from '../utility/when.ts';
+import { CHECKS_BUDGET, EventLoopBudget, observePending } from '../utility/eventLoopBudget.ts';
 import { assertNestedQueryOptions, hasNestedQueryOptions } from './Resource.ts';
 import {
 	DatabaseTransaction,
@@ -92,14 +95,18 @@ import {
 	instanceWriteInSyncCommitHook,
 	commitHooksRunning,
 	registerStoreTable,
+	requestAbortedError,
 } from './DatabaseTransaction.ts';
 import { readOnlyModeError } from './readOnlyMode.ts';
 import {
 	freshLocalKey,
+	raiseUnresumableThrough,
 	releaseLocalKey,
 	reserveLocalKey,
 	reservedAroundCallerValue,
 	reservedLocalKey,
+	timestampBelow,
+	unresumableThrough,
 } from './originClosedFloor.ts';
 import {
 	acquireRecordKey,
@@ -131,8 +138,10 @@ import {
 	encodeCheckpoint,
 	positionBefore,
 	readOriginStateEpoch,
+	resumeBoundary,
 	validateCheckpoint,
 	withReplacedGeneration,
+	type CertifiedFloors,
 	type MemberBoundary,
 	type ResumePlan,
 	type SubscriptionCheckpoint,
@@ -225,7 +234,6 @@ import {
 	getWorkerIndex,
 	applicationWorkerIndex,
 	ownsStoreMaintenance,
-	ownsStoreExpiration,
 	runsApplicationCodeSingletons,
 	isDedicatedWorker,
 	broadcast,
@@ -234,6 +242,7 @@ import {
 import {
 	HAS_BLOBS,
 	LOCAL_ONLY,
+	ACTION_32_BIT,
 	auditRetention,
 	removeAuditEntry,
 	getAuditFloor,
@@ -272,6 +281,7 @@ import {
 	combineWriteHooks,
 	type WriteHook,
 	createDefaultEmbedder,
+	embedQueryTexts,
 	type EmbedAttribute,
 	type Embedder,
 } from './models/embedHook.ts';
@@ -294,6 +304,10 @@ import {
 	type StructureCounts,
 	entryMap,
 	storedFieldsOnly,
+	decodeStrictly,
+	setNextEncoding,
+	clearNextEncoding,
+	METADATA,
 } from './RecordEncoder.ts';
 import { actionRecorder, recordAction, recordActionBinary } from './analytics/write.ts';
 import {
@@ -414,13 +428,13 @@ const SOURCE_FILL_WAITERS_WARNING = 50;
 const KEY_FOR_LOG = { maxStringLength: 100, maxArrayLength: 4, depth: 1, breakLength: Infinity };
 const UNCACHEABLE_TIMESTAMP = Infinity; // we use this when dynamic content is accessed that we can't safely cache, and this prevents earlier timestamps from change the "last" modification
 const MAX_DATE_TIMESTAMP = 8.64e15;
-const RECORD_PRUNING_INTERVAL = 60000; // one minute
 const ABSENT_ENTRY = Object.freeze({
 	then(callback) {
 		return callback(undefined);
 	},
 });
 const KEEP_STALE = Object.freeze({ allowStaleWhileRevalidate: () => true });
+const sourceInstanceHooks = new WeakMap<object, boolean>();
 // `$distance` is left out: it can fall back to the record
 const ENTRY_SORT_ATTRIBUTES = new Set(['$id', '$updatedtime', '$updatedTime', '$expiresAt', '$score', '$highlights']);
 const MAX_CONCURRENT_HISTORY_REMOVALS = 10;
@@ -448,9 +462,27 @@ const MAX_EXACT_COUNT_MS = 1_000;
 // not a finite, non-negative integer, e.g. `{ limit: Infinity }` / `{ limit: NaN }`) falls through to the normal
 // streaming path with no count, so a count request can't be coerced into buffering an unbounded page.
 const MAX_COUNT_PAGE = 10_000;
-// How often the exact-count drain yields to the macrotask queue (must be a power of two for the bit-mask
-// check). Keeps a large scan from monopolizing the event loop without adding a yield per row.
+/**
+ * The window is bounded as well as the page, since a huge offset would otherwise postpone the exact guardrail until
+ * that offset was scanned.
+ */
+function countPageApplies(target: RequestTarget): boolean {
+	if (!target.count) return false;
+	const pageLimit = target.limit as number;
+	const offset = target.offset || 0;
+	return (
+		Number.isInteger(pageLimit) &&
+		pageLimit >= 0 &&
+		pageLimit <= MAX_COUNT_PAGE &&
+		Number.isInteger(offset) &&
+		offset >= 0 &&
+		offset + pageLimit <= MAX_EXACT_COUNT_SCAN
+	);
+}
 const COUNT_YIELD_INTERVAL = 2_048;
+// past this many rows a sort's own time is worth a clock read on a worker (EventLoopBudget.pauseNow); an
+// index-ordered lead sorts one small group at a time, and the next row's check covers those
+const LONG_SORT_ROWS = 256;
 // Smallest forward sample `getRecordCount` will extrapolate a record rate from; below it the scan runs
 // to completion and reports an exact count.
 const MIN_ESTIMATOR_SAMPLE = 1_000;
@@ -674,6 +706,13 @@ function finishDroppedTableBlobSweep(rootStore: RocksDatabase, primaryStore, lab
 			}
 		});
 }
+function isServableToWaiter(entry: Entry | undefined): boolean {
+	return Boolean(
+		entry?.value &&
+		!(entry.metadataFlags & (INVALIDATED | EVICTED)) &&
+		!(entry.expiresAt != undefined && entry.expiresAt < Date.now())
+	);
+}
 const NOT_FOUND_STATUSES = new Set([404, 410]);
 // Not a thrown Response: REST serves it as the response, reading its body once and merging into its headers.
 function isNotFoundFailure(error: unknown): boolean {
@@ -892,6 +931,32 @@ const UNREACHED_LOG_LIMIT_MS = 5000;
 // buffer the entire backward chain per record, synchronously, on every worker — pinning the JS heap
 // until the worker OOMs (issue #1114). Beyond this depth we fall back to a bounded reconciliation.
 const MAX_OUT_OF_ORDER_AUDIT_DEPTH = 1000;
+// a replay run keeps at most this many log entries from its key scans, all keys together; a log that would pass it at a
+// key is read that far and not used for proof
+const MAX_REPLAY_SCAN_ENTRIES = 100_000;
+// a log's scan at a key that read over REREAD_COUNTED_ENTRIES entries and was evicted this many times in one run is
+// not read again; cheaper scans are re-read freely, and past MAX_REPLAY_COUNTED_EVICTIONS keys the oldest count is dropped
+const MAX_REPLAY_KEY_SCANS = 3;
+const REREAD_COUNTED_ENTRIES = 1000;
+const MAX_REPLAY_COUNTED_EVICTIONS = 10_000;
+/** A log's entries at one key by table id and stored record key; null when they could not all be read. */
+type ReplayLogScan = Map<string, any[]> | null;
+// a struct record (randomAccessFields) keeps its stored fields on accessors; any other record's toJSON may be the
+// table's response serializer, which runs resolvers
+function storedFields(record: any) {
+	return record[SOURCE_SYMBOL] !== undefined && typeof record.toJSON === 'function' ? record.toJSON() : { ...record };
+}
+// one database's replay run: its key scans, least recently used first, how often each large one was evicted, and
+// the ones refused for good
+const replayRunScans = new WeakMap<
+	object,
+	{
+		entries: number;
+		scans: Map<string, { size: number; read: number; records: ReplayLogScan }>;
+		evictions: Map<string, number>;
+		refused: Set<string>;
+	}
+>();
 // Cap on audit records inspected while backfilling a subscription's `previousCount` history,
 // independent of `count` (the number of accepted events collected). `count` only decrements on
 // records that pass a rowFilter, so an all-deny predicate would otherwise force
@@ -903,6 +968,13 @@ const QUEUED_ORIGIN = Symbol('queued-origin');
 const VERSION_CAP_REFUSAL = `More than ${MAX_PREVIOUS_COUNT_SCAN} versions follow this resume position; resubscribe to resynchronize`;
 const RELOAD_REFUSAL =
 	'A bulk reload after this resume position left rows with no history; resubscribe to resynchronize';
+/**
+ * Marks a subscription request whose consumer takes its positions only from the subscription's own events, as a
+ * table's event stream does: a reload re-sends the current records instead of ending a progress report, and the
+ * subscription issues no position after it.
+ */
+export const RESENDS_RELOAD_IN_BAND = Symbol('resendsReloadInBand');
+const RESEND_FAILURE = 'The current records could not be sent again after a bulk reload; resubscribe to resynchronize';
 const UNREADABLE_LOG_REFUSAL =
 	'Part of the transaction log after this resume position could not be read; resubscribe to resynchronize';
 const ID_ALLOCATION_KEY = Symbol.for('id_allocation');
@@ -910,8 +982,20 @@ const STRIP_BATCH_SIZE = 100;
 const STRIP_MAX_ATTEMPTS = 20;
 const STRIP_RETRY_BUDGET_MS = 30_000;
 const ID_ALLOCATION_TRANSACTION_OPTIONS = { retryOnBusy: true };
+const LEGACY_HEADER_COLLISION = 0x42;
+const MAX_ID_REISSUES = 8;
 function isSameIdAllocation(a: any, b: any): boolean {
 	return a?.start === b?.start && a?.end === b?.end && a?.nodeName === b?.nodeName && a?.pid === b?.pid;
+}
+function isIdAllocation(value: any): boolean {
+	return (
+		Number.isSafeInteger(value?.start) &&
+		Number.isSafeInteger(value.end) &&
+		0 <= value.start &&
+		value.start <= value.end &&
+		typeof value.nodeName === 'string' &&
+		Number.isSafeInteger(value.pid)
+	);
 }
 class ConditionLockWait {
 	fullUpdate: boolean;
@@ -932,26 +1016,260 @@ const FULL_TEXT_READ_PERMISSION = Symbol('fullTextReadPermission');
 const ATTRIBUTE_PERMISSION_SELECT = Symbol('attributePermissionSelect');
 const AUTHORIZATION_TRANSFORM_METHODS = ['map', 'filter', 'concat', 'flatMap', 'slice', 'mapError'];
 
-function propagateSearchAuthorization(iterable: any, authorization: Promise<any>, source?: any) {
-	if (!iterable || typeof iterable !== 'object') return iterable;
-	iterable[SEARCH_AUTHORIZATION] = authorization;
-	if (source) {
-		if (source.selectApplied) iterable.selectApplied = true;
-		if (source.getColumns && !iterable.getColumns) iterable.getColumns = source.getColumns;
+const SEARCH_OPENING_TRANSFORMS = Symbol('searchOpeningTransforms');
+const JOINED_OPENING = Symbol('joinedOpening');
+const OPENING_EMBEDDED = Symbol('openingEmbedded');
+const releasedJoins = new WeakSet<object>();
+/** A text search starts its read when its opening is awaited, so a join starts none until every joined model call answers. */
+function startJoinedOpening(joined: any): Promise<undefined> {
+	const openings = [];
+	const pending = [joined];
+	const seen = new Set();
+	while (pending.length) {
+		const opening = pending.pop();
+		if (!opening || seen.has(opening)) continue;
+		seen.add(opening);
+		const part = opening[JOINED_OPENING];
+		if (part) pending.push(part.from, part.other);
+		else openings.push(opening);
 	}
-	if (iterable[SEARCH_AUTHORIZATION_TRANSFORMS]) return iterable;
-	Object.defineProperty(iterable, SEARCH_AUTHORIZATION_TRANSFORMS, { value: true });
+	return Promise.all(openings.map((opening) => opening[OPENING_EMBEDDED]))
+		.then(() => Promise.all(openings))
+		.then(() => undefined);
+}
+function joinOpenings(opening: any, other: any, operand: any) {
+	let started: Promise<undefined> | undefined;
+	const joined: any = {
+		[JOINED_OPENING]: { from: opening, other, operand },
+		then: (onFulfilled?: any, onRejected?: any) =>
+			(started ??= startJoinedOpening(joined)).then(onFulfilled, onRejected),
+		catch: (onRejected?: any) => joined.then(undefined, onRejected),
+		finally: (onFinally?: any) => (started ??= startJoinedOpening(joined)).finally(onFinally),
+	};
+	joined.release = (consumed?: boolean) => {
+		// a recursive walk overflows the stack on a deep chain, and a reused result is reached more than once
+		const pending = [joined];
+		const seen = new Set();
+		while (pending.length) {
+			const opening = pending.pop();
+			if (seen.has(opening)) continue;
+			seen.add(opening);
+			const part = opening?.[JOINED_OPENING];
+			if (!part) {
+				cleanUp(() => opening?.release?.());
+				continue;
+			}
+			if (releasedJoins.has(opening)) continue;
+			releasedJoins.add(opening);
+			pending.push(part.from);
+			if (part.other) pending.push(part.other);
+			else if (!seen.has(part.operand)) {
+				seen.add(part.operand);
+				closeUnread(part.operand, true, consumed);
+			}
+		}
+	};
+	return joined;
+}
+/** A cleanup has no caller left to take its failure, thrown or rejected, so the failure is logged. */
+function cleanUp(close: () => unknown) {
+	try {
+		const closing: any = close();
+		if (closing?.then) closing.then(null, logCleanupFailure);
+	} catch (error) {
+		logCleanupFailure(error);
+	}
+}
+function logCleanupFailure(error: unknown) {
+	harperLogger.warn?.('Closing a search result failed:', error);
+}
+/**
+ * A transform of a search result has no `onDone`; its opening's `release` reaches every search a concatenation
+ * joined, where an iterator's return reaches only the first.
+ */
+function closeUnread(results: any, openIterators = true, consumed = false) {
+	if (!results || typeof results !== 'object') return;
+	cleanUp(() => {
+		if (results.onDone !== undefined) return results.onDone?.();
+		const release = results[SEARCH_OPENING]?.release;
+		if (release) return release();
+		if (!openIterators || !(results.iterate || results[Symbol.asyncIterator] || results[Symbol.iterator])) return;
+		if (!consumed) return openIterator(results, { async: true }).return?.();
+		// a source read to its end can refuse a new cursor (LMDB: its transaction is done), and then holds nothing
+		try {
+			Promise.resolve(openIterator(results, { async: true }).return?.()).catch(() => {});
+		} catch {}
+	});
+}
+function openIterator(results: any, options: any) {
+	return results.iterate
+		? results.iterate(options)
+		: results[Symbol.asyncIterator]
+			? results[Symbol.asyncIterator](options)
+			: results[Symbol.iterator]();
+}
+
+function propagateSearchAuthorization(iterable: any, authorization: Promise<any>) {
+	return carryThroughTransforms(iterable, SEARCH_AUTHORIZATION, authorization, SEARCH_AUTHORIZATION_TRANSFORMS, true);
+}
+
+function carryThroughTransforms(
+	iterable: any,
+	key: symbol,
+	value: any,
+	wrapped: symbol,
+	inheritSelect: boolean,
+	combine?: (value: any, other: any, operand: any) => any
+) {
+	if (!iterable || typeof iterable !== 'object') return iterable;
+	iterable[key] = value;
+	if (iterable[wrapped]) return iterable;
+	Object.defineProperty(iterable, wrapped, { value: true });
 	for (const methodName of AUTHORIZATION_TRANSFORM_METHODS) {
 		const transform = iterable[methodName];
 		if (typeof transform !== 'function') continue;
 		Object.defineProperty(iterable, methodName, {
 			configurable: true,
 			value: function (...args: any[]) {
-				return propagateSearchAuthorization(transform.apply(this, args), authorization, this);
+				const derived = transform.apply(this, args);
+				if (inheritSelect && derived && typeof derived === 'object') {
+					if (this.selectApplied) derived.selectApplied = true;
+					if (this.getColumns && !derived.getColumns) derived.getColumns = this.getColumns;
+				}
+				const other = combine && methodName === 'concat' ? args[0]?.[key] : value;
+				const carried = other !== value ? combine(value, other, args[0]) : value;
+				return carryThroughTransforms(derived, key, carried, wrapped, inheritSelect, combine);
 			},
 		});
 	}
 	return iterable;
+}
+function deferredIterator(
+	options: any,
+	openResults: () => Promise<any>,
+	onFinish: () => void,
+	synchronousIterationMessage: string,
+	acquire: (results: any, options: any, cancelled: () => boolean) => AsyncIterator<any> | undefined = openIterator
+) {
+	const asynchronous = options === true || options?.async;
+	const iterationOptions = options === true ? { async: true } : { ...options, async: true };
+	let returned = false;
+	let completed = false;
+	let iteratorPromise: Promise<AsyncIterator<any>>;
+	let opened: AsyncIterator<any> | undefined;
+	const finish = () => {
+		if (completed) return;
+		completed = true;
+		onFinish();
+	};
+	const failStep = (error: any) => {
+		if (returned) return { value: undefined, done: true };
+		if (!error?.continueIteration) finish();
+		throw error;
+	};
+	const getIterator = () =>
+		(iteratorPromise ||= openResults().then((results: any) => {
+			if (returned) return undefined;
+			const iterator = acquire(results, iterationOptions, () => returned);
+			// a factory can return this reader before it hands over the cursor
+			if (returned) {
+				if (iterator) cleanUp(() => iterator.return?.());
+				return undefined;
+			}
+			return (opened = iterator);
+		}));
+	return {
+		next(value?: any) {
+			if (!asynchronous) {
+				finish();
+				throw new Error(synchronousIterationMessage);
+			}
+			if (returned) return Promise.resolve({ value: undefined, done: true });
+			return getIterator().then(
+				(iterator) => {
+					if (returned) return { value: undefined, done: true };
+					if (!iterator) {
+						finish();
+						return { value: undefined, done: true };
+					}
+					let step;
+					try {
+						step = iterator.next(value);
+					} catch (error) {
+						failStep(error);
+					}
+					return Promise.resolve(step).then((result) => {
+						// a stream destroyed mid-step returns without waiting for that step
+						if (returned) return { value: undefined, done: true };
+						if (result.done) finish();
+						return result;
+					}, failStep);
+				},
+				(error) => {
+					if (returned) return { value: undefined, done: true };
+					finish();
+					throw error;
+				}
+			);
+		},
+		return(value?: any) {
+			returned = true;
+			finish();
+			const inner = opened;
+			if (inner) return Promise.resolve().then(() => inner.return?.(value) ?? { value, done: true });
+			// a model can ignore the abort, so close never waits for the opening
+			return Promise.resolve({ value, done: true });
+		},
+		throw(error: any) {
+			returned = true;
+			finish();
+			const inner = opened;
+			if (inner)
+				return Promise.resolve().then(() => {
+					if (inner.throw) return inner.throw(error);
+					throw error;
+				});
+			return Promise.reject(error);
+		},
+	};
+}
+const MAX_SORT_TEXTS = 8;
+type SortEmbedding = { sort: Promise<any>; abort: () => void; conditions: any[] };
+function copySortChain(sort: any): any {
+	const copy = { ...sort };
+	if (sort.next) copy.next = copySortChain(sort.next);
+	return copy;
+}
+/** Settles as `promise` does, or rejects with the signal's reason once it aborts, for a backend that ignores the abort. */
+function settleOrAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+	if (signal.aborted) {
+		promise.catch(() => {});
+		return Promise.reject(signal.reason);
+	}
+	return new Promise((resolve, reject) => {
+		const onAbort = () => reject(signal.reason);
+		signal.addEventListener('abort', onAbort, { once: true });
+		promise.then(
+			(value) => {
+				signal.removeEventListener('abort', onAbort);
+				resolve(value);
+			},
+			(error) => {
+				signal.removeEventListener('abort', onAbort);
+				reject(error);
+			}
+		);
+	});
+}
+function withEmbeddedTargets(sort: any, vectors: Map<any, number[]>): any {
+	const copy = { ...sort };
+	const vector = vectors.get(sort);
+	if (vector) {
+		copy.target = vector;
+		delete copy.text;
+	}
+	if (sort.next) copy.next = withEmbeddedTargets(sort.next, vectors);
+	return copy;
 }
 type UpdatePermission = boolean | { [attribute: string]: boolean };
 const RESTRICTED_REPLACEMENT = Object.freeze({});
@@ -1419,7 +1737,8 @@ interface TableResourceClass {
 		context: Context,
 		readTxn: any,
 		transformToRecord: Function,
-		canSkip?: boolean
+		canSkip?: boolean,
+		closeScans?: (() => void)[]
 	): any;
 	/**
 	 * This is responsible for select()ing the attributes/properties from returned entries
@@ -1689,6 +2008,12 @@ function copySelection(select) {
 	if (copy.sort && typeof copy.sort === 'object') copy.sort = copySelection(copy.sort);
 	if (copy.next) copy.next = copySelection(copy.next);
 	return copy;
+}
+
+function withIdCondition(conditions: any[], id: any): any[] {
+	return id
+		? [{ attribute: null, comparator: Array.isArray(id) ? 'prefix' : 'starts_with', value: id }].concat(conditions)
+		: conditions;
 }
 
 function searchConditions(target: any): any[] {
@@ -2032,6 +2357,8 @@ type SubscriberState = {
 	/** A re-snapshot waits for the history or snapshot in progress, whose older values would overwrite it. */
 	reloadPending: boolean;
 	reportingProgress: boolean;
+	resendsReloadInBand: boolean;
+	endsAtReload: boolean;
 };
 
 type ProgressState = {
@@ -2043,6 +2370,11 @@ type ProgressState = {
 	planFloor: number | undefined;
 	checkpointScopeId: string;
 	filtersWithoutKey: boolean;
+	/**
+	 * Sampled once the subscription was registered: a reload marker appended before that raised it first, and
+	 * one appended later reaches the listener. No position at or below it is issued.
+	 */
+	unresumableThrough: number;
 	live: boolean;
 	floor: number | undefined;
 	/** A resumed replay left committed entries to live delivery, so its floor stays at the requested start. */
@@ -2057,10 +2389,29 @@ type ProgressState = {
 	highestSent: number;
 	/** The queue's own send(), which the tracking send() hands each event to. */
 	queueSend: (event: any) => boolean;
+	/** With `checkpointInterval`: sends a `checkpoint` event through the queue if a boundary advanced. */
+	emitCheckpoint?: () => void;
 };
 
 function isSubscriptionActive(subscription: any): boolean {
 	return !subscription.closed && Boolean(subscription.subscriptions);
+}
+
+/**
+ * A reload an in-band consumer is re-sent ends its positions: the copy also removed rows without a history, which
+ * the re-send cannot report, so a resume must send the client back to resynchronize rather than pass the marker.
+ */
+function fenceReload(state: SubscriberState, markerKey: number) {
+	if (!state.resendsReloadInBand) return;
+	const { subscription } = state;
+	subscription.unresumableThrough = Infinity;
+	const progress: ProgressState | undefined = subscription.progressState;
+	if (progress) {
+		progress.unresumableThrough = Infinity;
+		progress.emitCheckpoint = undefined;
+		subscription.send = progress.queueSend;
+	}
+	subscription.send({ type: 'checkpoint', reloadedAt: markerKey });
 }
 
 function failSubscription(subscription: any, error: any) {
@@ -2122,7 +2473,11 @@ function unreadableLogRefusal(range: any): Error | undefined {
 	}
 }
 
-function resumeRefusal(auditStore: any, generationId: string, cursor: number): Error | undefined {
+function resumeRefusal(auditStore: any, generationId: string | undefined, cursor: number): Error | undefined {
+	// no generation to compare (checkRetention): every prune raises the audit floor before it removes anything, and
+	// the cursor is exclusive, so a floor on the next key has removed nothing after it
+	if (generationId === undefined)
+		return cursor >= positionBefore(getAuditFloor(auditStore)) ? undefined : new ResumeHistoryUnavailableError();
 	if (isResumablePosition(auditStore, generationId, cursor)) return;
 	return getDatabaseGeneration(auditStore)?.id === generationId
 		? new ResumeHistoryUnavailableError()
@@ -2219,7 +2574,6 @@ export function makeTable(options): TableResourceClass {
 	let sourceFills: Map<unknown, SourceFill> | undefined;
 	let primaryKeyAttribute: Attribute | undefined;
 	let lastEvictionCompletion: Promise<void> = Promise.resolve();
-	let recordExpirationCompletion: Promise<void> = Promise.resolve();
 	const maintenanceCommits = new Set<Promise<unknown>>();
 	let maintenanceClosed = false;
 	let droppingTable = false;
@@ -2266,10 +2620,10 @@ export function makeTable(options): TableResourceClass {
 	let lastCleanupInterval: number | undefined;
 	let cleanupForExpiry = false;
 	let cleanupTimer: NodeJS.Timeout | undefined;
-	let recordExpirationInterval: NodeJS.Timeout | undefined;
 	// a reclamation pass awaits a scheduled cleanup, which only settles from its timer
 	const pendingCleanupResolvers = new Set<() => void>();
 	let disposed = false;
+	let constructed = false;
 	// true once a table-level expiration/eviction/scanInterval has armed the periodic cleanup scan at setup
 	let expirationScanScheduled = false;
 	// rows stamped under a TTL since cleared keep their expiry, so their (daily) scan outlives the TTL
@@ -2277,6 +2631,8 @@ export function makeTable(options): TableResourceClass {
 	// set on the first expiring write so the unscheduled-expiration warning is evaluated at most once per table
 	let expirationWarningChecked = false;
 	let writerResidencyWarned = false;
+	let staleWithoutEvictionWarned = false;
+	let asyncStaleHookWarned = false;
 	let propertyResolvers: any;
 	const warnedUnresolvedComputed = new Set<string>();
 	let hasRelationships = false;
@@ -2305,7 +2661,6 @@ export function makeTable(options): TableResourceClass {
 	// cyclic) entity at runtime regardless of its declared scalar type, and the static edge graph can't see
 	// it, so such a table takes the guarded serialization path rather than the raw fast path.
 	let hasSurfacedComputed = false;
-	let runningRecordExpiration: boolean;
 	const reportedResolverCollisions = new Set<string>();
 	// Reached from record materialization, so it can never be the reason a record fails to load: the
 	// name is marked before the log call, and a throwing log sink is swallowed.
@@ -2520,6 +2875,7 @@ export function makeTable(options): TableResourceClass {
 			const range = auditStore.getRange({
 				start: ref.version,
 				exactStart: true,
+				onlyStartKey: true,
 				log: ref.nodeId,
 				readUncommitted: true,
 			});
@@ -2578,7 +2934,8 @@ export function makeTable(options): TableResourceClass {
 		id: Id,
 		version: number | undefined,
 		nodeId: number | undefined,
-		refs?: Array<{ version: number; nodeId: number }>
+		refs?: Array<{ version: number; nodeId: number }>,
+		lookup?: (key: number, keyNodeId: number | undefined, version: number | undefined) => any
 	) {
 		if (!refs?.length) return { txnLogKey: version, nodeId };
 		const visited = new Set<string>();
@@ -2591,7 +2948,9 @@ export function makeTable(options): TableResourceClass {
 				if (visited.has(identity)) continue;
 				visited.add(identity);
 				yield;
-				const entry = auditStore.getSync(ref.version, tableId, id, ref.nodeId, true);
+				const entry = lookup
+					? lookup(ref.version, ref.nodeId, version)
+					: auditStore.getSync(ref.version, tableId, id, ref.nodeId, true);
 				if (!entry) continue;
 				if (entry.version === version && (nodeId == null || (entry.nodeId ?? 0) === nodeId))
 					return { txnLogKey: ref.version, nodeId: ref.nodeId, entry };
@@ -2605,7 +2964,9 @@ export function makeTable(options): TableResourceClass {
 		if (referencedHead) return referencedHead;
 		if (version != null) {
 			yield;
-			const directHead = auditStore.getSync(version, tableId, id, nodeId, true);
+			const directHead = lookup
+				? lookup(version, nodeId, version)
+				: auditStore.getSync(version, tableId, id, nodeId, true);
 			if (directHead?.version === version && (nodeId == null || (directHead.nodeId ?? 0) === nodeId))
 				return { txnLogKey: version, nodeId, entry: directHead };
 		}
@@ -2722,13 +3083,50 @@ export function makeTable(options): TableResourceClass {
 		);
 	}
 	// Table-scoped, not nested in getNewId(): a nested declaration is instantiated on every call.
+	function readIdAllocation(transaction?: RocksTransaction) {
+		const stored = isRocksDB
+			? (primaryStore as RocksDatabase).getBinarySync(ID_ALLOCATION_KEY, transaction && { transaction })
+			: primaryStore.getBinary(ID_ALLOCATION_KEY);
+		if (stored == null) return undefined;
+		// a range written before #1762 that starts with structure id 0x42 has no header behind that byte, and its
+		// byte 8 is range data, so either reading can be the right one
+		const ambiguous = isRocksDB && stored[0] === LEGACY_HEADER_COLLISION;
+		const legacyFirst = ambiguous && stored[8] !== ACTION_32_BIT;
+		return (
+			decodeIdAllocation(stored, legacyFirst) ?? (ambiguous ? decodeIdAllocation(stored, !legacyFirst) : undefined)
+		);
+	}
+	function isStoredKey(id: number) {
+		return (isRocksDB ? (primaryStore as RocksDatabase).getBinarySync(id) : primaryStore.getBinary(id)) != null;
+	}
+	function decodeIdAllocation(stored: Uint8Array, noMetadata: boolean) {
+		let allocation;
+		try {
+			// strict, so a reading that fails is not reported as a corrupt record when the other reading is right
+			allocation = decodeStrictly(() => primaryStore.encoder.decode(stored, noMetadata ? { noMetadata } : undefined));
+		} catch {
+			return undefined;
+		}
+		if (allocation?.[METADATA] !== undefined) allocation = allocation.value;
+		return isIdAllocation(allocation) ? allocation : undefined;
+	}
+	function writeIdAllocation(allocation, transaction?: RocksTransaction) {
+		if (isRocksDB) {
+			setNextEncoding(transaction.getTimestamp(), LOCAL_ONLY);
+			try {
+				primaryStore.putSync(ID_ALLOCATION_KEY, allocation, { transaction });
+			} finally {
+				// a put that throws before its encode would leave the header for the next write on any store (harper#1307)
+				clearNextEncoding();
+			}
+		} else primaryStore.put(ID_ALLOCATION_KEY, allocation, Date.now());
+	}
 	function replaceIdAllocation(expectedAllocation, nextAllocation) {
 		const storedAllocation = primaryStore.transactionSync(
 			(transaction) => {
-				const options = transaction && { transaction };
-				const storedAllocation = primaryStore.getEntry(ID_ALLOCATION_KEY, options)?.value;
+				const storedAllocation = readIdAllocation(transaction);
 				if (storedAllocation && !isSameIdAllocation(storedAllocation, expectedAllocation)) return storedAllocation;
-				primaryStore.put(ID_ALLOCATION_KEY, nextAllocation, options ?? Date.now());
+				writeIdAllocation(nextAllocation, transaction);
 				return nextAllocation;
 			},
 			isRocksDB ? ID_ALLOCATION_TRANSACTION_OPTIONS : undefined
@@ -3102,7 +3500,7 @@ export function makeTable(options): TableResourceClass {
 		 */
 		static _armCleanupScan() {
 			if (replicaEvictionArmed) armReplicaEviction();
-			if (expirationScanScheduled || evictionMs || retainExpiryScan) scheduleCleanup();
+			armExpiryMaintenance();
 		}
 		static getResidencySlot(id: Id, record?: object): number {
 			return calculateResidencySlot(id, record);
@@ -4080,78 +4478,102 @@ export function makeTable(options): TableResourceClass {
 			if (type === 'String' || type === 'ID') return super.getNewId();
 			if (isReadOnlyMode()) throw readOnlyModeError();
 			if (!idIncrementer) {
-				// if there is no id incrementer yet, we get or create one
-				let idAllocation = primaryStore.getEntry(ID_ALLOCATION_KEY)?.value;
-				let lastKey;
-				if (
-					idAllocation &&
-					idAllocation.nodeName === server.hostname &&
-					(!hasOtherProcesses(primaryStore) || idAllocation.pid === process.pid)
-				) {
-					// the database has an existing id allocation that we can continue from
-					const startingId = idAllocation.start;
-					const endingId = idAllocation.end;
-					lastKey = startingId;
-					// once it is loaded, we need to find the last key in the allocated range and start from there
-					for (const key of primaryStore.getKeys({ start: endingId, end: startingId, limit: 1, reverse: true })) {
-						lastKey = key;
-					}
-				} else {
-					// we need to create a new id allocation
-					idAllocation = createNewAllocation(idAllocation);
-					lastKey = idAllocation.start;
-				}
-				// all threads will use a shared buffer to atomically increment the id
-				// first, we create our proposed incrementer buffer that will be used if we are the first thread to get here
-				// and initialize it with the starting id
-				idIncrementer = new BigInt64Array([BigInt(lastKey) + 1n]) as BigInt64ArrayAndMaxSafeId;
-				// now get the selected incrementer buffer, this is the shared buffer was first registered and that all threads will use
-				idIncrementer = new BigInt64Array(
-					primaryStore.getUserSharedBuffer('id', idIncrementer.buffer)
+				// all threads will use a shared buffer to atomically increment the id; it holds zero until one seeds it
+				const counter = new BigInt64Array(
+					primaryStore.getUserSharedBuffer('id', new ArrayBuffer(8))
 				) as BigInt64ArrayAndMaxSafeId;
-				// and we set the maximum safe id to the end of the allocated range before we check for conflicting ids again
-				idIncrementer.maxSafeId = idAllocation.end;
+				let idAllocation = readIdAllocation();
+				let liveId = Atomics.load(counter, 0);
+				if (liveId === 0n) {
+					let lastKey;
+					if (
+						idAllocation &&
+						idAllocation.nodeName === server.hostname &&
+						(!hasOtherProcesses(primaryStore) || idAllocation.pid === process.pid)
+					) {
+						// the database has an existing id allocation that we can continue from
+						const startingId = idAllocation.start;
+						const endingId = idAllocation.end;
+						lastKey = startingId;
+						// once it is loaded, we need to find the last key in the allocated range and start from there
+						for (const key of primaryStore.getKeys({ start: endingId, end: startingId, limit: 1, reverse: true })) {
+							lastKey = key;
+						}
+					} else {
+						// we need to create a new id allocation
+						idAllocation = createNewAllocation(idAllocation);
+						lastKey = idAllocation.start;
+					}
+					liveId = Atomics.compareExchange(counter, 0, 0n, BigInt(lastKey) + 1n);
+					if (liveId === 0n) liveId = BigInt(lastKey) + 1n;
+					else idAllocation = readIdAllocation();
+				}
+				idIncrementer = counter;
+				// joining a live counter (another thread, or a clear() since) takes a stored end only if it covers the
+				// counter; otherwise the first id extends from it
+				const live = Number(liveId);
+				idIncrementer.maxSafeId =
+					idAllocation && idAllocation.start < live && live <= idAllocation.end ? idAllocation.end : 0;
 			}
 			// this is where we actually do the atomic incrementation. All the threads should be pointing to the same
 			// memory location of this incrementer, so we can be sure that the id is unique and sequential.
-			const nextId = Number(Atomics.add(idIncrementer, 0, 1n));
+			let nextId = Number(Atomics.add(idIncrementer, 0, 1n));
 			const asyncIdExpansionThreshold = type === 'Int' ? 0x200 : 0x100000;
 			if (nextId + asyncIdExpansionThreshold >= idIncrementer.maxSafeId) {
-				const updateEnd = (inTxn) => {
-					// we update the end of the allocation range after verifying we don't have any conflicting ids in front of us
-					idIncrementer.maxSafeId = nextId + (type === 'Int' ? 0x3ff : 0x3fffff);
+				const updateEnd = (inTxn?: boolean) => {
 					let idAfter = (type === 'Int' ? Math.pow(2, 31) : Math.pow(2, 49)) - 1;
 					const readTxn = inTxn ? undefined : primaryStore.useReadTransaction?.();
 					// get the latest id after the read transaction to make sure we aren't reading any new ids that we assigned from this node
 					const newestId = Number(idIncrementer[0]);
-					for (const key of primaryStore.getKeys({
-						start: newestId + 1,
-						end: idAfter,
-						limit: 1,
-						transaction: readTxn,
-					})) {
-						idAfter = key;
+					// from the live counter, not this call's id: a queued extension runs after other ids were issued
+					const proposedEnd = newestId + (type === 'Int' ? 0x3ff : 0x3fffff);
+					try {
+						for (const key of primaryStore.getKeys({
+							start: newestId,
+							end: idAfter,
+							limit: 1,
+							transaction: readTxn,
+						})) {
+							idAfter = key;
+						}
+					} finally {
+						readTxn?.done();
 					}
-					readTxn?.done();
-					const updatedIdAllocation = primaryStore.getEntry(ID_ALLOCATION_KEY).value;
-					if (idIncrementer.maxSafeId < idAfter) {
+					const updatedIdAllocation = readIdAllocation();
+					const liveId = Number(idIncrementer[0]);
+					if (
+						updatedIdAllocation &&
+						!(updatedIdAllocation.start <= newestId && newestId <= updatedIdAllocation.end) &&
+						updatedIdAllocation.start < liveId &&
+						liveId <= updatedIdAllocation.end
+					) {
+						// a sibling relocated the counter into the stored range after this extension read it
+						idIncrementer.maxSafeId = updatedIdAllocation.end;
+						return;
+					}
+					// a range that does not hold the counter (missing, or another range) cannot bound the ids it issues
+					const storedHoldsCounter = updatedIdAllocation?.start <= newestId;
+					if (proposedEnd < idAfter) {
 						// note that this is just a noop/direct callback if we are inside the sync transaction
 						// first check to see if it actually got updated by another thread
-						if (updatedIdAllocation.end > idIncrementer.maxSafeId - 100) {
-							// the allocation was already updated by another thread
+						if (storedHoldsCounter && updatedIdAllocation.end > proposedEnd - 100) {
+							// the allocation was already updated by another thread; its end can lie past the key this scan found
+							idIncrementer.maxSafeId = Math.min(updatedIdAllocation.end, idAfter - 1);
 							return;
 						}
-						logger.info?.('New id allocation', nextId, idIncrementer.maxSafeId);
+						if (!storedHoldsCounter)
+							logger.warn?.(`Id range allocation for table ${tableName} does not hold its counter, storing it again`);
+						logger.info?.('New id allocation', newestId, proposedEnd);
 						idIncrementer.maxSafeId = replaceIdAllocation(updatedIdAllocation, {
-							start: updatedIdAllocation.start,
-							end: idIncrementer.maxSafeId,
+							start: storedHoldsCounter ? updatedIdAllocation.start : newestId,
+							end: proposedEnd,
 							nodeName: server.hostname,
 							pid: process.pid,
 						}).end;
 					} else {
 						// indicate that we have run out of ids in the allocated range, so we need to allocate a new range
 						logger.warn?.(
-							`Id conflict detected, starting new id allocation range, attempting to allocate to ${idIncrementer.maxSafeId}, but id of ${idAfter} detected`
+							`Id conflict detected, starting new id allocation range, attempting to allocate to ${proposedEnd}, but id of ${idAfter} detected`
 						);
 						const idAllocation = createNewAllocation(updatedIdAllocation);
 						// reassign the incrementer to the new range/starting point
@@ -4161,7 +4583,16 @@ export function makeTable(options): TableResourceClass {
 					}
 				};
 				if (nextId + asyncIdExpansionThreshold === idIncrementer.maxSafeId) {
-					setImmediate(updateEnd); // if we are getting kind of close to the end, we try to update it asynchronously
+					// if we are getting kind of close to the end, we try to update it asynchronously
+					setImmediate(() => {
+						if (disposed) return;
+						try {
+							updateEnd();
+						} catch (error) {
+							// the bound is unchanged, so the synchronous extension retries near the end
+							logger.warn?.(`Id range extension for table ${tableName} failed`, error);
+						}
+					});
 				} else if (nextId + 100 >= idIncrementer.maxSafeId) {
 					logger.warn?.(
 						`Synchronous id allocation required on table ${tableName}${
@@ -4171,7 +4602,16 @@ export function makeTable(options): TableResourceClass {
 						}`
 					);
 					// if we are very close to the end, synchronously update
-					primaryStore.transactionSync(() => updateEnd(true));
+					for (let reissues = 0; ; reissues++) {
+						primaryStore.transactionSync(() => updateEnd(true));
+						// the extension scans from the live counter, which is past this id, and a hard kill can lose the range
+						// end that covered stored rows (harper#4609)
+						if (!isStoredKey(nextId)) break;
+						if (reissues === MAX_ID_REISSUES)
+							throw new ServerError(`Unable to allocate a new id in table ${tableName}`, 503);
+						logger.warn?.(`Id ${nextId} in table ${tableName} is already stored, issuing another`);
+						nextId = Number(Atomics.add(idIncrementer, 0, 1n));
+					}
 				}
 				//TODO: Add a check to recordUpdate to check if a new id infringes on the allocated id range
 			}
@@ -4312,12 +4752,7 @@ export function makeTable(options): TableResourceClass {
 				standDownReplicaSweep();
 				if (replicaExpirationMs) armReplicaEviction();
 			} else if (replicaEvictionArmed) armReplicaEviction();
-			// Re-evaluate an existing table-level scan after an ownership-only declaration, but do not
-			// create the default daily cleanup timer for a table that has only an @expiresAt field.
-			if (expirationScanScheduled || evictionMs || retainExpiryScan) scheduleCleanup();
-			// @expiresAt has its own interval rather than the cleanup timer above. Arm it whenever a live
-			// declaration introduces the attribute, including after this application already claimed TTL.
-			if (expiresAtProperty && !recordExpirationInterval) runRecordExpirationEviction();
+			armExpiryMaintenance();
 		}
 
 		static getResidencyRecord(id: Id) {
@@ -4952,7 +5387,7 @@ export function makeTable(options): TableResourceClass {
 									// don't go into the loading from source condition, but HTTP spec says to
 									// return 504 (rather than 404) if there is no content and the cache-control header
 									// dictates not to go to source
-									if (!entry?.value || isHiddenExpiry(entry.expiresAt))
+									if (!entry?.value || isHiddenExpiry(entry?.expiresAt))
 										throw new ServerError('Entry is not cached', 504);
 									if (hasSourceGet) setLoadedFromSource(target, false); // mark it as cached
 								} else if (ensureLoaded) {
@@ -5590,6 +6025,20 @@ export function makeTable(options): TableResourceClass {
 							isRocksDB &&
 							!followsAppliedWrite(write) &&
 							isStubLeftBy(identityBase(write, existingEntry, committedBy), txnLogKey, options?.nodeId)) ||
+						(precedesExisting === 0 &&
+							committedBy?.isReplay &&
+							isRocksDB &&
+							audit &&
+							replayRowHolds(
+								write,
+								existingEntry,
+								committedBy,
+								txnLogKey,
+								options?.nodeId,
+								txnTime,
+								false,
+								'invalidate'
+							)) ||
 						((!priorStagedOp || priorStagedOp.stagedEntry.unchanged) &&
 							precedesExisting === 0 &&
 							existingEntry?.value &&
@@ -5735,7 +6184,12 @@ export function makeTable(options): TableResourceClass {
 							committedBy?.sourceApply &&
 							isRocksDB &&
 							txnLogKey === txnTime &&
-							isHeadIdentity(identityBase(write, existingEntry, committedBy), txnTime, options?.nodeId))
+							isHeadIdentity(identityBase(write, existingEntry, committedBy), txnTime, options?.nodeId)) ||
+						(precedesExisting === 0 &&
+							committedBy?.isReplay &&
+							isRocksDB &&
+							audit &&
+							replayRowHolds(write, existingEntry, committedBy, txnLogKey, options?.nodeId, txnTime))
 					) {
 						write.skipped = true;
 						return;
@@ -5917,8 +6371,8 @@ export function makeTable(options): TableResourceClass {
 					if (entry.value && entry.metadataFlags & HAS_BLOBS) removedRecordWithBlobs = entry.value;
 				}
 				committed = true;
-				// Eviction is best-effort cleanup, run fire-and-forget from the record-expiration sweep and the
-				// read path as well as the concurrency-limited cleanup scan. A concurrent write to the same record
+				// Eviction is best-effort cleanup, run fire-and-forget from the read path as well as the
+				// concurrency-limited cleanup scan. A concurrent write to the same record
 				// makes the commit conflict — that is expected, not a failure: lazy-expiry-on-read keeps queries
 				// correct and the active writer resets the record's expiry/version. So evict() must (a) always
 				// return a thenable (the cleanup scan awaits it for backpressure) and (b) never reject, so a
@@ -7175,6 +7629,24 @@ export function makeTable(options): TableResourceClass {
 								}
 							}
 						}
+						if (
+							replaying &&
+							isRocksDB &&
+							audit &&
+							!replayFloorDecides(precedesExisting, txnTime, fullUpdate, existingRecord, recordUpdate) &&
+							replayRowHolds(
+								write,
+								existingEntry,
+								committedBy,
+								appendedLogKey,
+								options?.nodeId,
+								txnTime,
+								fullUpdate && precedesExisting === 0
+							)
+						) {
+							write.skipped = true;
+							return;
+						}
 						let hasOwnPendingHead = false;
 						let readsOwnStaging = false;
 						let dedupVersionCouldBeRetained: (version: number) => boolean;
@@ -7507,6 +7979,7 @@ export function makeTable(options): TableResourceClass {
 												for (const entry of auditStore.getRange({
 													start: localTime,
 													exactStart: true,
+													onlyStartKey: true,
 													readUncommitted: true,
 												})) {
 													if (entry.txnLogKey !== localTime) break;
@@ -7552,6 +8025,7 @@ export function makeTable(options): TableResourceClass {
 											for (const entry of auditStore.getRange({
 												start: localTime,
 												exactStart: true,
+												onlyStartKey: true,
 												log: nodeId,
 												readUncommitted: true,
 											})) {
@@ -8126,12 +8600,8 @@ export function makeTable(options): TableResourceClass {
 								: residencyStub(recordToStore, id);
 					}
 					if (expiresAt == undefined) {
-						// A schema @expiresAt attribute makes the record field authoritative over the table
-						// default, in both directions: stamp it into the stored expiry metadata that governs
-						// read-hiding and the cleanup sweep, not just the separate index-pruning sweep (which
-						// only removes already-past records and so can never extend past the table default).
-						// Read from recordToStore so the metadata matches exactly what the pruning sweep later
-						// reads back. Falls back to the table default when the field is unset or not a timestamp.
+						// an @expiresAt field overrides the table default in both directions; readers and the cleanup
+						// scan check the header, which is why the field is copied there
 						const fieldDeadline = fieldExpiresAtMs(recordToStore);
 						expiresAt = Number.isFinite(fieldDeadline) ? fieldDeadline : expirationMs ? expirationMs + Date.now() : -1;
 					}
@@ -8227,7 +8697,7 @@ export function makeTable(options): TableResourceClass {
 							expirationWarningChecked = true;
 							if (!evictsRecords()) {
 								logger.warn?.(
-									`A per-record expiresAt was set on table "${tableName}" which has no table-level expiration/eviction, no expiresAt attribute, and no source; expiration will not be reliably enforced (the eviction scan is only armed best-effort on write and does not survive a restart with no writes). Configure a table-level expiration/eviction or an indexed expiresAt attribute for reliable eviction.`
+									`A per-record expiresAt was set on table "${tableName}" which has no table-level expiration/eviction, no expiresAt attribute, and no source; expiration will not be reliably enforced (the eviction scan is only armed best-effort on write and does not survive a restart with no writes). Configure a table-level expiration, eviction or scanInterval for reliable eviction.`
 								);
 							}
 						}
@@ -8547,7 +9017,7 @@ export function makeTable(options): TableResourceClass {
 					(this.constructor as any).source?.delete && !(context as any)?.source
 						? (this.constructor as any).source.delete.bind((this.constructor as any).source, id, undefined, context)
 						: undefined,
-				commit: (txnTime, existingEntry, retry, transaction: any) => {
+				commit: (txnTime, existingEntry, retry, transaction: any, committedBy?: DatabaseTransaction) => {
 					write.stagedEntry = undefined; // reset per round; set below once the removal is applied
 					write.superseded = false; // reset per round, as in the update path
 					write.skipped = false;
@@ -8583,6 +9053,16 @@ export function makeTable(options): TableResourceClass {
 							outranksBoundary(txnTime, options?.nodeId, existingEntry.copiedDeleteBoundary)
 						)
 							rewriteRecordMetadata(id, existingEntry, { version: txnTime, nodeId: options?.nodeId ?? 0 }, transaction);
+						write.skipped = true;
+						return;
+					}
+					if (
+						precedesExisting === 0 &&
+						committedBy?.isReplay &&
+						isRocksDB &&
+						audit &&
+						replayRowHolds(write, existingEntry, committedBy, txnLogKey, options?.nodeId, txnTime, true, 'delete')
+					) {
 						write.skipped = true;
 						return;
 					}
@@ -8687,8 +9167,6 @@ export function makeTable(options): TableResourceClass {
 			if (target.parseError) throw target.parseError; // if there was a parse error, we can throw it now
 			assertNestedQueryOptions(target.select, this.constructor);
 			if (fullTextFieldNames || hasRelationships) assertFullTextSelection(target.select);
-			let effectiveSelect: any;
-			const getColumns = (): ColumnsList => buildSelectColumns(effectiveSelect ?? target.select, attributes) ?? [];
 			if (target.checkPermission) {
 				// Direct instance callers may request the same one-shot operation gate used by the
 				// transactional Resource API. Application row filtering is explicit via target.rowFilter.
@@ -8699,19 +9177,47 @@ export function makeTable(options): TableResourceClass {
 					throw new AccessViolation((context as any).user);
 				}
 				if (allowed != null && typeof (allowed as any).then === 'function') {
+					const getColumns = (): ColumnsList => buildSelectColumns(target.select, attributes) ?? [];
 					const self = this;
 					const gatedResults: any = new ExtendedIterable();
 					let resolvedResults: any;
 					let earlyColumns: ColumnsList | undefined;
+					let gateClosed = false;
+					let acquiring = false;
+					let handedOver = false;
+					let acquireFailed = false;
+					const acquire = (results: any, options: any, cancelled: () => boolean) => {
+						if (gateClosed) return undefined;
+						const held = handedOver;
+						acquiring = true;
+						try {
+							const iterator = openIterator(results, options);
+							if (!iterator) throw new TypeError('A search result returned no iterator');
+							handedOver = true;
+							if (cancelled() && !iterator?.return && !held) closeUnread(results, false);
+							return iterator;
+						} catch (error) {
+							acquireFailed = true;
+							if (gateClosed && !held) closeUnread(results, false);
+							throw error;
+						} finally {
+							acquiring = false;
+						}
+					};
 					gatedResults.pendingAuth = true;
 					const authorization = Promise.resolve(allowed).then(
 						async (resolved) => {
 							if (!resolved) return { allowed: false };
+							if (gateClosed) return { allowed: true, results: [], gate: gatedResults };
 							target.checkPermission = false;
 							try {
 								// Initialize the real search before the static transaction settles so it reserves
 								// the same stable read snapshot as a synchronously-authorized search.
 								resolvedResults = await self.search(target);
+								if (gateClosed) {
+									closeUnread(resolvedResults);
+									return { allowed: true, results: [], gate: gatedResults };
+								}
 								delete gatedResults.pendingAuth;
 								if (earlyColumns) {
 									const resolvedColumns = resolvedResults?.getColumns ? resolvedResults.getColumns() : getColumns();
@@ -8731,74 +9237,30 @@ export function makeTable(options): TableResourceClass {
 					gatedResults.selectApplied = true;
 					gatedResults.getColumns = () =>
 						resolvedResults?.getColumns ? resolvedResults.getColumns() : (earlyColumns ??= getColumns());
+					let readers = 0;
 					gatedResults.iterate = (options: any = {}) => {
-						const asynchronous = options === true || options?.async;
-						const iterationOptions = options === true ? { async: true } : { ...options, async: true };
-						let returned = false;
-						let completed = false;
-						let iteratorPromise: Promise<AsyncIterator<any>>;
-						const finish = () => {
-							if (completed) return;
-							completed = true;
-							gatedResults.onDone?.();
-						};
-						const getIterator = () =>
-							(iteratorPromise ||= authorization.then((state: any) => {
-								if (state.error) throw state.error;
-								if (!state.allowed) throw new AccessViolation((context as any).user);
-								const results = state.results;
-								return results.iterate
-									? results.iterate(iterationOptions)
-									: results[Symbol.asyncIterator]
-										? results[Symbol.asyncIterator](iterationOptions)
-										: results[Symbol.iterator]();
-							}));
-						return {
-							next(value?: any) {
-								if (!asynchronous) {
-									throw new Error('Can not synchronously iterate while allowRead is asynchronous');
-								}
-								if (returned) return Promise.resolve({ value: undefined, done: true });
-								return getIterator().then(
-									(iterator) =>
-										returned
-											? { value: undefined, done: true }
-											: Promise.resolve(iterator.next(value)).then(
-													(result) => {
-														if (result.done) finish();
-														return result;
-													},
-													(error) => {
-														finish();
-														throw error;
-													}
-												),
-									(error) => {
-										finish();
-										throw error;
-									}
-								);
+						const reader = deferredIterator(
+							options,
+							() =>
+								authorization.then((state: any) => {
+									if (state.error) throw state.error;
+									if (!state.allowed) throw new AccessViolation((context as any).user);
+									return state.results;
+								}),
+							// one reader ending leaves a result another reader or a replay can still use
+							() => {
+								if (--readers === 0 && !handedOver) gatedResults.onDone?.();
 							},
-							return(value?: any) {
-								returned = true;
-								finish();
-								return getIterator().then(
-									(iterator) => iterator.return?.(value) ?? { value, done: true },
-									() => ({ value, done: true })
-								);
-							},
-							throw(error: any) {
-								returned = true;
-								finish();
-								return getIterator().then(
-									(iterator) => {
-										if (iterator.throw) return iterator.throw(error);
-										throw error;
-									},
-									() => Promise.reject(error)
-								);
-							},
-						};
+							'Can not synchronously iterate while allowRead is asynchronous',
+							acquire
+						);
+						readers++;
+						return reader;
+					};
+					gatedResults.onDone = () => {
+						gatedResults.onDone = null;
+						gateClosed = true;
+						if (!handedOver && !acquiring) closeUnread(resolvedResults, !acquireFailed);
 					};
 					return propagateSearchAuthorization(gatedResults, authorization);
 				}
@@ -8812,18 +9274,85 @@ export function makeTable(options): TableResourceClass {
 				throw new ClientError('rowFilter must be synchronous');
 			}
 			if (context) context.lastModified = UNCACHEABLE_TIMESTAMP;
-
-			let conditions: any = searchConditions(target);
-			const id = target.id ?? this.getId();
-			if (id) {
-				conditions = [
-					{
-						attribute: null,
-						comparator: Array.isArray(id) ? 'prefix' : 'starts_with',
-						value: id,
-					},
-				].concat(conditions);
+			const sort = typeof target.sort === 'object' && target.sort;
+			if (sort && (sort.text !== undefined || sort.next)) {
+				const embedding = embedSortTexts(sort, context, target, target.id ?? this.getId());
+				if (embedding) return this.#searchAfterEmbedding(target, embedding, context, rowFilter);
 			}
+			return this.#searchSorted(target, sort, context, txn, rowFilter);
+		}
+
+		/** The search starts only after the model call, through `transaction()`: a model call has no deadline, so no read snapshot is reserved across it. */
+		#searchAfterEmbedding(target: RequestTarget, embedding: SortEmbedding, context: any, rowFilter: any): any {
+			const scope = context ?? {};
+			const search = (sort: any) => {
+				if (context?.signal?.aborted) throw Object.assign(requestAbortedError(), { cause: context.signal.reason });
+				return transaction(scope, () =>
+					this.#searchSorted(target, sort, context, txnForContext(scope), rowFilter, embedding.conditions)
+				);
+			};
+			if (target.explain || countPageApplies(target)) return embedding.sort.then(search);
+			const deferred: any = new ExtendedIterable();
+			let results: any;
+			let discarded = false;
+			let started: Promise<any> | undefined;
+			const start = () => {
+				if (started) return started;
+				started = embedding.sort
+					.then(
+						(sort) => (discarded ? [] : search(sort)),
+						(error) => {
+							if (discarded) return [];
+							throw error;
+						}
+					)
+					.then((searched) => {
+						results = searched;
+						if (discarded) searched.onDone?.();
+						return searched;
+					});
+				started.catch(() => {});
+				return started;
+			};
+			embedding.sort.catch(() => {});
+			const opening: any = {
+				[OPENING_EMBEDDED]: embedding.sort,
+				then: (onFulfilled?: any, onRejected?: any) => start().then(onFulfilled, onRejected),
+				catch: (onRejected?: any) => start().catch(onRejected),
+				finally: (onFinally?: any) => start().finally(onFinally),
+			};
+			opening.release = () => cleanUp(() => deferred.onDone?.());
+			carryThroughTransforms(deferred, SEARCH_OPENING, opening, SEARCH_OPENING_TRANSFORMS, false, joinOpenings);
+			deferred.iterate = (options: any = {}) =>
+				deferredIterator(
+					options,
+					() => opening,
+					() => deferred.onDone?.(),
+					'Can not synchronously iterate a search whose sort embeds text'
+				);
+			deferred.onDone = () => {
+				deferred.onDone = null;
+				discarded = true;
+				embedding.abort();
+				results?.onDone?.();
+			};
+			deferred.selectApplied = true;
+			deferred.getColumns = () =>
+				results?.getColumns ? results.getColumns() : (buildSelectColumns(target.select, attributes) ?? []);
+			return deferred;
+		}
+
+		#searchSorted(
+			target: RequestTarget,
+			sort: any,
+			context: any,
+			txn: any,
+			rowFilter: any,
+			conditionList?: any[]
+		): any {
+			let effectiveSelect: any;
+			const getColumns = (): ColumnsList => buildSelectColumns(effectiveSelect ?? target.select, attributes) ?? [];
+			let conditions: any = withIdCondition(conditionList ?? searchConditions(target), target.id ?? this.getId());
 			// Never mutate the caller's conditions in place. Query planning annotates
 			// and restructures conditions as it runs — it pushes a `{ comparator: 'sort' }`
 			// pseudo-condition for index-order alignment, sets `descending`, caches
@@ -8873,7 +9402,6 @@ export function makeTable(options): TableResourceClass {
 			const prepared = TableResource._prepareQueryConditions(conditions, operator, target, context);
 			conditions = prepared.conditions;
 			const includeFullTextHighlights = prepared.includeFullTextHighlights;
-			let sort = typeof target.sort === 'object' && target.sort;
 			if (
 				TableResource.fullTextIndexes.length > 0 &&
 				conditionsContainFullText(conditions, TableResource.fullTextIndexes)
@@ -8886,6 +9414,8 @@ export function makeTable(options): TableResourceClass {
 			}
 			for (let order = sort; order; order = order.next) {
 				if (fullTextFieldNames) assertRecordField(order.attribute);
+				// a condition on the head can stand in for its definition
+				if (order !== sort) assertSortAttribute(order.attribute);
 				if (typeof order.attribute !== 'string') continue;
 				const customIndex = indices[order.attribute]?.customIndex;
 				if (customIndex?.exactDistance) customIndex.exactDistance(order, null);
@@ -9012,6 +9542,7 @@ export function makeTable(options): TableResourceClass {
 				boundRowFilter || typeof target.vectorFilter === 'function'
 					? { rowFilter: boundRowFilter, vectorFilter: target.vectorFilter }
 					: undefined;
+			const closeScans: (() => void)[] = [];
 			try {
 				const coveredAttribute =
 					select !== undefined &&
@@ -9028,7 +9559,8 @@ export function makeTable(options): TableResourceClass {
 					readTxn,
 					target,
 					context,
-					(results: any[], filters: Function[]) => transformToEntries(results, select, context, readTxn, filters),
+					(results: any[], filters: Function[]) =>
+						transformToEntries(results, select, context, readTxn, filters, closeScans),
 					filtered,
 					recordAccess,
 					undefined,
@@ -9050,7 +9582,7 @@ export function makeTable(options): TableResourceClass {
 				// since those never run the ensureLoaded-gated freshness check this transform
 				// otherwise applies unconditionally to every read.
 				const includeExpired = (target as any).includeExpired === true;
-				const transformToRecord = TableResource.transformEntryForSelect(
+				const transformToRecord = (this.constructor as typeof TableResource).transformEntryForSelect(
 					select,
 					context,
 					readTxn,
@@ -9068,7 +9600,8 @@ export function makeTable(options): TableResourceClass {
 					context,
 					readTxn,
 					transformToRecord,
-					true
+					true,
+					closeScans
 				);
 				const offset = target.offset || 0;
 				const end = target.limit !== undefined ? offset + (target.limit as number) : undefined;
@@ -9076,24 +9609,8 @@ export function makeTable(options): TableResourceClass {
 				// count so the HTTP layer can emit a Content-Range. `exact` drains the full matched set once,
 				// windowing the page in the same pass; `estimated` returns just the page plus a cheap planner/
 				// table estimate. Opt-in only — the default streaming path below is untouched.
-				//
-				// Requires a bounded page AND window. Counting is a pagination feature; both the limit and the
-				// offset must be finite, non-negative integers, the limit no larger than MAX_COUNT_PAGE, and the
-				// window (offset + limit) no larger than MAX_EXACT_COUNT_SCAN. Anything else — a missing/
-				// oversized/non-finite/negative limit or offset (a bare collection GET, `{ limit: Infinity }`,
-				// `{ limit: NaN }`, `{ offset: -5, limit: 10 }`) or a deep-page window past the scan budget — falls through to the
-				// normal streaming path with no count. This bounds the offset too: without it a huge offset would
-				// postpone the exact guardrail (which only engages past the page) until that offset was scanned.
 				const pageLimit = target.limit as number;
-				if (
-					target.count &&
-					Number.isInteger(pageLimit) &&
-					pageLimit >= 0 &&
-					pageLimit <= MAX_COUNT_PAGE &&
-					Number.isInteger(offset) &&
-					offset >= 0 &&
-					offset + pageLimit <= MAX_EXACT_COUNT_SCAN
-				) {
+				if (countPageApplies(target)) {
 					const wantExact = target.count === 'exact';
 					const pageEnd = offset + pageLimit;
 					const countStart = performance.now();
@@ -9127,15 +9644,13 @@ export function makeTable(options): TableResourceClass {
 						const page: any = [];
 						let scanned = 0;
 						let exact = true;
+						const budget = results[CHECKS_BUDGET] ? undefined : new EventLoopBudget();
 						try {
 							for await (const record of results) {
 								if (scanned >= offset && scanned < pageEnd) page.push(record);
 								scanned++;
-								// A store whose async iterator settles synchronously (the common indexed-scan case) would
-								// otherwise let this drain spin as one uninterrupted microtask run, blocking the event loop
-								// for the whole count. Yield to the macrotask queue periodically so concurrent requests and
-								// I/O still make progress during a large exact scan.
-								if ((scanned & (COUNT_YIELD_INTERVAL - 1)) === 0) await new Promise((resolve) => setImmediate(resolve));
+								const pause = budget?.pause();
+								if (pause) await pause;
 								// The page window [offset, pageEnd) is always collected in full first — the guardrail
 								// only ever abandons the running TOTAL, never truncates the page body.
 								if (scanned >= pageEnd) {
@@ -9196,9 +9711,14 @@ export function makeTable(options): TableResourceClass {
 					})() as any;
 				}
 				// apply any offset/limit after all the sorting and filtering
-				if (target.offset || target.limit !== undefined) results = results.slice(offset, end);
+				if (target.offset || target.limit !== undefined) {
+					const checked = results[CHECKS_BUDGET];
+					results = results.slice(offset, end);
+					if (checked) results[CHECKS_BUDGET] = true;
+				}
 				results.onDone = () => {
 					results.onDone = null; // ensure that it isn't called twice
+					for (const closeScan of closeScans) closeScan();
 					try {
 						(transformToRecord as any).return?.();
 						txn.unregisterReadIterator(results);
@@ -9272,6 +9792,7 @@ export function makeTable(options): TableResourceClass {
 			let transformReadTxn;
 			const active = new Set<() => void>();
 			let selectionStopped = false;
+			let candidateBudget: EventLoopBudget;
 			const relationshipSelection = (record, entry?, isSync = false) => {
 				if (selectionStopped) return undefined;
 				const filterMap: any = relationshipRestriction(filtered, attribute.name);
@@ -9322,9 +9843,11 @@ export function makeTable(options): TableResourceClass {
 					const readOptions = isSync ? { transaction: readTxn } : { transaction: readTxn, async: true };
 					const checkActive = getReadTransactionGuard(readTxn);
 					const matchCandidate = predicate && (isSync ? predicate : (predicate.maybeAsync ?? predicate));
-					const readCandidate = (candidate) =>
-						when(candidate, (candidate) => {
+					const readCandidate = (pending) =>
+						when(pending, (candidate) => {
 							if (stopped) return SKIP;
+							// a candidate that settled later reads on a snapshot that may have retired meanwhile
+							if (pending !== candidate) checkActive?.();
 							if (candidate == null) return predicate || skipMissing ? SKIP : candidate;
 							const entry =
 								typeof candidate === 'object' && candidate.key !== undefined
@@ -9341,12 +9864,19 @@ export function makeTable(options): TableResourceClass {
 								});
 							});
 						});
-					let examined = 0;
+					const budget = isSync ? undefined : (candidateBudget ??= new EventLoopBudget());
 					candidates = candidates.map((candidate) => {
-						if (!isSync && (++examined & (COUNT_YIELD_INTERVAL - 1)) === 0)
-							return new Promise((resolve) => setImmediate(resolve)).then(() => readCandidate(candidate));
-						return readCandidate(candidate);
+						const pause = budget?.pause();
+						if (!pause) return readCandidate(candidate);
+						// a pending read held across the pause must not reject unobserved if the scan stops meanwhile
+						observePending(candidate);
+						return pause.then(() => {
+							if (stopped) return SKIP;
+							checkActive?.();
+							return readCandidate(candidate);
+						});
 					});
+					if (budget) candidates[CHECKS_BUDGET] = true;
 					let select = attribute.select || (Array.isArray(attribute) ? attribute : undefined);
 					const sort = typeof attribute.sort === 'object' && attribute.sort;
 					let nestedSort = false;
@@ -9738,13 +10268,15 @@ export function makeTable(options): TableResourceClass {
 			context: Context,
 			readTxn: any,
 			transformToRecord: Function,
-			canSkip = false
+			canSkip = false,
+			searchCloseScans?: (() => void)[]
 		) {
 			let results = new ExtendedIterable();
 			if (sort) {
 				const skipInvalidated = canSkip && context?.replicateFrom === false;
 				// there might be some situations where we don't need to transform to entries for sorting, not sure
-				entries = transformToEntries(entries, select, context, readTxn, null);
+				const closeScans: (() => void)[] = searchCloseScans ?? [];
+				entries = transformToEntries(entries, select, context, readTxn, null, closeScans);
 				// Sort keys are resolved as entries are collected, so comparison never dereferences a record: a
 				// cached entry holds its record only weakly, and a re-read per comparison is what this avoids.
 				const clauses: Sort[] = [];
@@ -9828,10 +10360,14 @@ export function makeTable(options): TableResourceClass {
 							return { done: false, value: ordered[sortedPositions[sortedIndex++]] };
 						return { done: true, value: undefined };
 					}
+					const budget = options?.async ? new EventLoopBudget() : undefined;
+					const collectionChecks = !entries[CHECKS_BUDGET];
 					return {
 						async next() {
 							try {
 								for (;;) {
+									const pause = budget?.pause();
+									if (pause) await pause;
 									if (stopped()) return { done: true, value: undefined };
 									let iteration: IteratorResult<any>;
 									if (sortedPositions) {
@@ -9857,6 +10393,10 @@ export function makeTable(options): TableResourceClass {
 									}
 									// need to load all the entries into ordered
 									do {
+										if (collectionChecks) {
+											const pause = budget?.pause();
+											if (pause) await pause;
+										}
 										if (stopped()) return { done: true, value: undefined };
 										iteration = await dbIterator.next();
 										if (stopped()) return { done: true, value: undefined };
@@ -9909,6 +10449,11 @@ export function makeTable(options): TableResourceClass {
 									for (let i = 0; i < ordered.length; i++) sortedPositions.push(i);
 									sortedPositions.sort(comparePositions);
 									sortedIndex = 0;
+									const afterSort = ordered.length > LONG_SORT_ROWS ? budget?.pauseNow() : undefined;
+									if (afterSort) {
+										await afterSort;
+										if (stopped()) return { done: true, value: undefined };
+									}
 									iteration = nextSorted();
 									if (!iteration.done) {
 										const value = await transformToRecord.call(this, iteration.value);
@@ -9933,11 +10478,13 @@ export function makeTable(options): TableResourceClass {
 						},
 						return() {
 							closed = true;
+							for (const closeScan of closeScans) closeScan();
 							if (results.onDone) results.onDone();
 							return dbIterator.return?.() ?? { done: true, value: undefined };
 						},
 						throw(error) {
 							closed = true;
+							for (const closeScan of closeScans) closeScan();
 							if (results.onDone) results.onDone();
 							if (dbIterator.throw) return dbIterator.throw(error);
 							throw error;
@@ -9973,7 +10520,20 @@ export function makeTable(options): TableResourceClass {
 					if (options?.async && entries[Symbol.asyncIterator]) return entries[Symbol.asyncIterator]();
 					else return entries[Symbol.iterator]();
 				};
-				results = results.map(function (entry) {
+				let budget: EventLoopBudget;
+				let checkActive: (() => void) | undefined;
+				const checked = Boolean(entries[CHECKS_BUDGET]);
+				results = results.map(function transformEntry(entry) {
+					if (!checked && !this?.isSync) {
+						const pause = (budget ??= new EventLoopBudget()).pause();
+						if (pause) {
+							checkActive ??= getReadTransactionGuard(readTxn) ?? (() => {});
+							return pause.then(() => {
+								checkActive();
+								return transformEntry.call(this, entry);
+							});
+						}
+					}
 					try {
 						// because this is a part of a stream of results, we will often be continuing to iterate over the results when there are errors,
 						// but to improve the legibility of the error, we attach the primary key to the error
@@ -9991,6 +10551,7 @@ export function makeTable(options): TableResourceClass {
 					}
 				});
 			}
+			results[CHECKS_BUDGET] = true;
 			return results;
 		}
 		/**
@@ -10093,7 +10654,7 @@ export function makeTable(options): TableResourceClass {
 						(!includeExpired && hasSourceGet && !context?.onlyIfCached && hasExpired(entry))
 					) {
 						if (context.onlyIfCached) {
-							if (isHiddenExpiry(entry.expiresAt)) return canSkip ? SKIP : undefined;
+							if (isHiddenExpiry(entry?.expiresAt)) return canSkip ? SKIP : undefined;
 							return {
 								[primaryKey]: entry.key,
 								message: 'This entry has expired',
@@ -10315,8 +10876,17 @@ export function makeTable(options): TableResourceClass {
 					if (!(entry.metadataFlags & (INVALIDATED | EVICTED)) || context?.onlyIfCached) return entry;
 					const id = entry.key;
 					if (hasSourceGet && !context?.noCache && !needsResidentLoad(entry, context)) {
-						const record = (entry.deref ? entry.deref() : entry.value) ?? primaryStore.getEntry(id)?.value;
-						if (record && staleResource(resourceClass, context, entry, record).allowStaleWhileRevalidate?.(entry, id)) {
+						let staleEntry = entry;
+						let record = entry.deref ? entry.deref() : entry.value;
+						if (record == null) {
+							// a collected lazy record: the hook reads the stale record from the entry it is given
+							staleEntry = primaryStore.getEntry(id);
+							record = staleEntry?.value;
+						}
+						if (
+							record &&
+							allowsStale(staleResource(resourceClass, context, entry, record), source, staleEntry, id, context)
+						) {
 							(staleKept ??= new WeakSet()).add(entry);
 							return selectionStopped ? SKIP : entry;
 						}
@@ -10410,10 +10980,16 @@ export function makeTable(options): TableResourceClass {
 				if (!request.reportProgress) throw new ClientError('checkpointInterval requires reportProgress');
 			}
 			const resumeGeneration = request.databaseGeneration;
-			const resuming = resumeGeneration !== undefined;
+			const resuming = resumeGeneration !== undefined || request.checkRetention === true;
 			if (resuming) {
+				// the floor alone cannot tell a replaced database, which a generation does
+				if (resumeGeneration === undefined && isRocksDB) {
+					throw new ClientError(
+						'checkRetention without databaseGeneration is for LMDB; name the generation on RocksDB'
+					);
+				}
 				if (typeof request.startTime !== 'number' || !Number.isFinite(request.startTime)) {
-					throw new ClientError('Resuming in a database generation requires a finite startTime');
+					throw new ClientError('A checked resume requires a finite startTime');
 				}
 				if (request.previousCount != null) {
 					throw new ClientError('previousCount can not be combined with a resume position');
@@ -10422,7 +10998,7 @@ export function makeTable(options): TableResourceClass {
 				const refusal =
 					(request.isCollection ?? thisId == null)
 						? resumeRefusal(auditStore, resumeGeneration, request.startTime)
-						: getDatabaseGeneration(auditStore)?.id === resumeGeneration
+						: resumeGeneration === undefined || getDatabaseGeneration(auditStore)?.id === resumeGeneration
 							? undefined
 							: new DatabaseGenerationChangedError();
 				if (refusal) throw refusal;
@@ -10434,10 +11010,16 @@ export function makeTable(options): TableResourceClass {
 				TableResource.assertSchemaMutable('enable auditing for a subscription');
 				table({ table: tableName, database: databaseName, schemaDefined, attributes, audit: true });
 			}
+			const inBand = (request as any)[RESENDS_RELOAD_IN_BAND] === true;
+			// Only a whole table's re-send covers what a copy changed: a record's cannot report that the copy removed
+			// it, and a prefix's scan range is not its scope (string-path descendants are missed, harper#3481, and other
+			// keys can fall inside it). Those end at a reload, on LMDB too.
+			const isCollection = request.isCollection ?? thisId == null;
+			const resendCoversScope = isCollection && thisId == null;
 			const state: SubscriberState = {
 				subscription: undefined,
 				thisId,
-				isCollection: request.isCollection ?? thisId == null,
+				isCollection,
 				rawEvents: Boolean(request.rawEvents),
 				getFullRecord: !request.rawEvents,
 				includeSuperseded: request.includeSuperseded ?? request.rawEvents ?? false,
@@ -10448,6 +11030,8 @@ export function makeTable(options): TableResourceClass {
 				reloadResnapshotPending: false,
 				reloadPending: false,
 				reportingProgress: false,
+				resendsReloadInBand: inBand && resendCoversScope,
+				endsAtReload: inBand && !resendCoversScope,
 			};
 			const { getFullRecord, includeSuperseded } = state;
 			const resnapshotsReload = !request.rawEvents && databaseName !== 'system';
@@ -10501,7 +11085,8 @@ export function makeTable(options): TableResourceClass {
 					}
 				: undefined;
 			// request.reportProgress, not reportingProgress: an LMDB consumer keeps positions it gets no certificate for
-			const replayRefusesReload = checkResume !== undefined || (resnapshotsReload && request.reportProgress);
+			const replayRefusesReload =
+				checkResume !== undefined || (resnapshotsReload && request.reportProgress && !state.resendsReloadInBand);
 			// Attach the request.listener BEFORE invoking the IIFE so that sync sends from the
 			// IIFE's prologue go directly to the listener via emit('data') instead of accumulating
 			// in subscription.queue. Without this, the IIFE can fill the queue past
@@ -10734,8 +11319,11 @@ export function makeTable(options): TableResourceClass {
 									return;
 								}
 								// a marker is table-wide, as the live broadcast delivers it
-								if (resnapshots) state.reloadPending = true;
-								else if (thisId == null || isReload || isDescendantId(thisId, id)) {
+								if (resnapshots) {
+									state.reloadPending = true;
+									fenceReload(state, auditRecord.txnLogKey);
+									if (!isActive()) return;
+								} else if (thisId == null || isReload || isDescendantId(thisId, id)) {
 									// as live delivery converts it: a live entry dropped during the replay is delivered only here
 									const event = eventFromAudit(
 										state,
@@ -10830,6 +11418,8 @@ export function makeTable(options): TableResourceClass {
 												new ResumeHistoryUnavailableError(RELOAD_REFUSAL)
 											);
 										state.reloadPending = true;
+										fenceReload(state, auditRecord.txnLogKey);
+										if (!isActive()) return;
 										continue;
 									}
 									const historyEntry = eventFromAudit(
@@ -10946,11 +11536,11 @@ export function makeTable(options): TableResourceClass {
 						for (const ref of entry?.additionalAuditRefs ?? [])
 							if (ref.version > newestRefKey) newestRefKey = ref.version;
 					if (startTime < localTime || startTime < newestRefKey) {
-						// start time specified, get the audit history for this record. Set startTime up
+						// start time specified, get the audit history for this record. Raise startTime up
 						// front so the listener gate skips any in-flight 'committed' for this version
 						// during the yields below — otherwise that event would be queued and drained as a
 						// duplicate of the entry send.
-						subscription!.startTime = localTime ?? entry?.version;
+						subscription!.startTime = Math.max(subscription!.startTime, localTime ?? entry?.version ?? 0);
 						const history = [];
 						let inspected = 0;
 						let missingVersion = false;
@@ -11009,7 +11599,7 @@ export function makeTable(options): TableResourceClass {
 								nodeId = previousHead.nodeId;
 								if (isRocksDB) chainTransactions.add(transactionIdentity(nodeId, nextTime));
 							} else {
-								missingVersion = true;
+								missingVersion = auditRecord != null || nextTime > startTime;
 								break;
 							}
 						} while (nextTime > startTime && count !== 0);
@@ -11156,7 +11746,7 @@ export function makeTable(options): TableResourceClass {
 						}
 						// with no entry, a pruned tombstone may have taken the history with it
 					} else if (checkResume && !entry && !checkResume()) return;
-					if (!request.omitCurrent && entry?.value && !isHiddenExpiry(entry.expiresAt)) {
+					if (!request.omitCurrent && entry?.value && !isHiddenExpiry(entry?.expiresAt)) {
 						// if retain and it exists, send the current value first
 						if (!send(currentRecordEvent(thisId, entry))) return;
 					}
@@ -11289,12 +11879,23 @@ export function makeTable(options): TableResourceClass {
 						write.skipped = true;
 						return;
 					}
+					// A reserved handle's admitted key; an unreserved one is a remote apply keyed by its context.
+					const appendedLogKey = reservedLocalKey(transaction) ?? (context as any)?.timestamp ?? txnTime;
+					if (
+						committedBy?.isReplay &&
+						isRocksDB &&
+						audit &&
+						keyed &&
+						precedes <= 0 &&
+						replayRowHolds(write, existingEntry, committedBy, appendedLogKey, options?.nodeId, txnTime)
+					) {
+						write.skipped = true;
+						return;
+					}
 					if (existingEntry === undefined && trackDeletes && !audit) {
 						scheduleCleanup();
 					}
 					logger.trace?.(`Publishing message to id: ${id}, timestamp: ${new Date(txnTime).toISOString()}`);
-					// A reserved handle's admitted key; an unreserved one is a remote apply keyed by its context.
-					const appendedLogKey = reservedLocalKey(transaction) ?? (context as any)?.timestamp ?? txnTime;
 					const priorStagedOp = keyed ? priorStagedWrite(write) : undefined;
 					const base = priorStagedOp?.stagedEntry ?? existingEntry;
 					const value = base?.value ?? null;
@@ -11303,13 +11904,15 @@ export function makeTable(options): TableResourceClass {
 					// a late message is a branch: the record's head stays its first ref, the one the head lookup reads first
 					const ownRefs = late
 						? isRocksDB
-							? withAuditRef(
-									existingEntry.additionalAuditRefs?.length || !audit
-										? existingEntry.additionalAuditRefs
-										: [{ version: existingEntry.version, nodeId: existingEntry.nodeId }],
-									appendedLogKey,
-									options?.nodeId
-								)
+							? audit
+								? withAuditRef(
+										existingEntry.additionalAuditRefs?.length
+											? existingEntry.additionalAuditRefs
+											: [{ version: existingEntry.version, nodeId: existingEntry.nodeId }],
+										appendedLogKey,
+										options?.nodeId
+									)
+								: existingEntry.additionalAuditRefs
 							: undefined
 						: appendedLogKey !== txnTime
 							? [{ version: appendedLogKey, nodeId: options?.nodeId }]
@@ -11404,6 +12007,8 @@ export function makeTable(options): TableResourceClass {
 					requiresExclusiveCommit: Boolean(residencyPolicy) || isResidencyMapTable,
 					skipReplicationConfirmation: true,
 					commit: (txnTime: number, _existingEntry: any, _retry: any, transaction: any) => {
+						// before the marker is staged, so a subscription that registers after the append samples its key
+						if (isRocksDB) raiseUnresumableThrough(auditStore.rootStore, reservedLocalKey(transaction));
 						return updateRecord(
 							null, // recordId: null — a whole-table signal, not a per-row change
 							undefined, // no record to store: this writes the audit entry only
@@ -11843,11 +12448,13 @@ export function makeTable(options): TableResourceClass {
 			let lastKey;
 			let limit: number;
 			let nextCheckAt = start + TIME_LIMIT;
+			const budget = new EventLoopBudget();
 			for (const { key, value } of store.getRange({ start: true, lazy: true, snapshot: false })) {
 				if (value != null) recordCount++;
 				entriesScanned++;
 				lastKey = key;
-				await rest();
+				const pause = budget.pause();
+				if (pause) await pause;
 				// a table too small to reach the floor is small enough to finish exactly
 				if (exactCount || entriesScanned < MIN_ESTIMATOR_SAMPLE) continue;
 				const now = performance.now();
@@ -11958,7 +12565,8 @@ export function makeTable(options): TableResourceClass {
 					}
 					if (value != null) recordCount++;
 					reverseScanned++;
-					await rest();
+					const pause = budget.pause();
+					if (pause) await pause;
 					if (reverseScanned >= reverseLimit) break;
 				}
 				// the samples met, so between them they covered every entry
@@ -12341,7 +12949,11 @@ export function makeTable(options): TableResourceClass {
 			if (!isBranch && computedResolvers.size > 0) requestComputedIndexRepair(TableResource);
 			propertyResolvers = this.propertyResolvers = nextPropertyResolvers;
 			primaryKeyAttribute = nextPrimaryKeyAttribute;
+			const gainedExpiresAt = nextExpiresAtProperty && !expiresAtProperty;
+			// the rows it stamped keep their expiry, so the scan stays
+			if (expiresAtProperty && !nextExpiresAtProperty) retainExpiryScan = true;
 			expiresAtProperty = nextExpiresAtProperty;
+			if (gainedExpiresAt && constructed) armExpiryMaintenance();
 			hasRelationships = nextHasRelationships;
 			this.createdTimeProperty = createdTimeProperty = nextCreatedTimeProperty;
 			this.updatedTimeProperty = updatedTimeProperty = nextUpdatedTimeProperty;
@@ -12821,7 +13433,7 @@ export function makeTable(options): TableResourceClass {
 			const resolvedDeadline = deadline ?? startedAt + timeoutMilliseconds;
 			stopMaintenance();
 			const timeoutError = () => new DatabaseDrainTimeoutError(databaseName, timeoutMilliseconds);
-			await settleBeforeDeadline([lastEvictionCompletion, recordExpirationCompletion], resolvedDeadline, timeoutError);
+			await settleBeforeDeadline([lastEvictionCompletion], resolvedDeadline, timeoutError);
 			for (;;) {
 				const pending = [...maintenanceCommits];
 				if (pending.length === 0) return;
@@ -12832,9 +13444,8 @@ export function makeTable(options): TableResourceClass {
 			if (disposed || !maintenanceClosed) return;
 			maintenanceClosed = false;
 			lastCleanupInterval = undefined;
-			if (expirationScanScheduled || evictionMs || retainExpiryScan) scheduleCleanup();
+			armExpiryMaintenance();
 			if (replicaEvictionArmed) armReplicaEviction();
-			if (expiresAtProperty && !recordExpirationInterval) runRecordExpirationEviction();
 		}
 		static _readTxnForContext(context) {
 			return txnForContext(context).getReadTxn();
@@ -12931,8 +13542,8 @@ export function makeTable(options): TableResourceClass {
 			} finally {
 				ttlFromLoad = false;
 			}
-		} else if (retainExpiryScan) scheduleCleanup();
-		if (expiresAtProperty && !recordExpirationInterval) runRecordExpirationEviction();
+		} else armExpiryMaintenance();
+		constructed = true;
 	} catch (error) {
 		TableResource.cleanup();
 		throw error;
@@ -12945,6 +13556,7 @@ export function makeTable(options): TableResourceClass {
 		if (replicaEvictionArmed) armReplicaEviction();
 	}
 	registerStoreTable(primaryStore, () => isNodeLocalTable(TableResource));
+	tableSubscribeMethods.add(TableResource.prototype.subscribe);
 	return TableResource;
 	/**
 	 * Every subscription's live listener, one function for the table: the commit broadcast calls it with
@@ -12957,7 +13569,9 @@ export function makeTable(options): TableResourceClass {
 			if (isLockControlType(auditRecord.type)) return;
 			if (auditRecord.type === 'reload' && !state.rawEvents && databaseName !== 'system') {
 				// back-filled rows have no history, so a progress certificate cannot pass the marker
-				if (state.reportingProgress) return void this.close(new ResumeHistoryUnavailableError(RELOAD_REFUSAL));
+				if ((state.reportingProgress && !state.resendsReloadInBand) || state.endsAtReload)
+					return void this.close(new ResumeHistoryUnavailableError(RELOAD_REFUSAL));
+				fenceReload(state, txnLogKey);
 				if (state.pendingRealTimeQueue) return void (state.reloadPending = true);
 				return scheduleReloadResnapshot(state);
 			}
@@ -13012,6 +13626,7 @@ export function makeTable(options): TableResourceClass {
 			planFloor,
 			checkpointScopeId,
 			filtersWithoutKey,
+			unresumableThrough: isRocksDB ? unresumableThrough(auditStore.rootStore) : 0,
 			live: false,
 			floor: undefined,
 			replayLeftEntriesToLive: false,
@@ -13021,6 +13636,7 @@ export function makeTable(options): TableResourceClass {
 			queueSend: subscription.send,
 		};
 		subscription.progressState = progress;
+		subscription.unresumableThrough = progress.unresumableThrough;
 		subscription.sentCount = 0;
 		subscription.send = sendTrackingLate;
 		subscription.lowestLateUnconsumed = (consumed: number) => lowestLateUnconsumed(subscription, consumed);
@@ -13030,18 +13646,39 @@ export function makeTable(options): TableResourceClass {
 		subscription.checkpointFloor = (holds?: Map<number, number>) => subscriptionCheckpointFloor(subscription, holds);
 		if (request.checkpointInterval !== undefined) {
 			let lastEmitted: string | undefined;
-			const timer = setInterval(() => {
-				if (!isSubscriptionActive(subscription)) return clearInterval(timer);
+			// What the last checkpoint was computed from. A capture of equal floors keeps their object, and a queue
+			// that nothing entered or left holds what it held, so the same three mean the same checkpoint.
+			let emittedFloors: CertifiedFloors | undefined;
+			let emittedQueued = 0;
+			let emittedSent = 0;
+			progress.emitCheckpoint = () => {
+				// a replay's boundaries can name origins the client's token did not, so they wait for the replay to be verified
+				if (!progress.live) return;
 				try {
+					const floors = certifiedFloors(subscription);
+					const queued = subscription.queue?.length ?? 0;
+					if (
+						floors !== undefined &&
+						floors === emittedFloors &&
+						queued === emittedQueued &&
+						(queued === 0 || subscription.sentCount === emittedSent)
+					)
+						return;
 					const checkpoint = subscription.checkpoint!();
 					if (!checkpoint) return;
 					const encoded = JSON.stringify(checkpoint);
-					if (encoded === lastEmitted) return;
+					if (encoded !== lastEmitted && !subscription.send({ type: 'checkpoint', checkpoint })) return;
 					lastEmitted = encoded;
-					subscription.send({ type: 'checkpoint', checkpoint });
+					emittedFloors = floors;
+					emittedQueued = subscription.queue?.length ?? 0;
+					emittedSent = subscription.sentCount;
 				} catch (error) {
 					failSubscription(subscription, error);
 				}
+			};
+			const timer = setInterval(() => {
+				if (!isSubscriptionActive(subscription) || !progress.emitCheckpoint) return clearInterval(timer);
+				progress.emitCheckpoint();
 			}, request.checkpointInterval);
 			timer.unref?.();
 			subscription.on('close', () => clearInterval(timer));
@@ -13116,6 +13753,8 @@ export function makeTable(options): TableResourceClass {
 		// a certified subscription takes every live entry from here: the key gate would drop a late
 		// lower-key commit that a floor then certifies as delivered
 		subscription.ungated = true;
+		// a consumer that drops before the first interval would otherwise hold no checkpoint
+		progress.emitCheckpoint?.();
 	}
 	function replayBoundaries(progress: ProgressState): Map<string, MemberBoundary> | undefined {
 		if (!progress.plan) return;
@@ -13150,6 +13789,9 @@ export function makeTable(options): TableResourceClass {
 			if (held < boundary) boundary = held;
 			boundaries.set(state.name, { boundary, generation: state.generation! });
 		}
+		// the local log is where a reload marker lies, and a resume reads it from the folded start
+		const localStart = resumeBoundary(boundaries, certified.origins.get(0)?.name);
+		if (!(localStart > subscription.progressState.unresumableThrough)) return;
 		return boundaries;
 	}
 	function currentBoundaries(subscription: any, holds?: Map<number, number>) {
@@ -13283,6 +13925,7 @@ export function makeTable(options): TableResourceClass {
 	// omitCurrent initial-snapshot scan.
 	async function* currentScopeRecords(state: SubscriberState) {
 		const { thisId, subscription } = state;
+		if (!isSubscriptionActive(subscription)) return;
 		if (state.isCollection) {
 			let sinceYield = 0;
 			let now = Date.now();
@@ -13302,13 +13945,14 @@ export function makeTable(options): TableResourceClass {
 				if (isHiddenExpiry(expiresAt, now)) continue;
 				yield { id, localTime, value, version, type: 'put', size, fromScan: true };
 				if (subscription.queue?.length > EVENT_HIGH_WATER_MARK) {
-					if ((await subscription.waitForDrain()) === false) return;
+					// the queue can drain and then close before this resumes
+					if ((await subscription.waitForDrain()) === false || !isSubscriptionActive(subscription)) return;
 					now = Date.now();
 				}
 			}
 		} else {
 			const entry = primaryStore.getEntry(thisId);
-			if (entry?.value && !isHiddenExpiry(entry.expiresAt)) yield currentRecordEvent(thisId, entry);
+			if (entry?.value && !isHiddenExpiry(entry?.expiresAt)) yield currentRecordEvent(thisId, entry);
 		}
 	}
 	// Drain the current scope into the subscription with the same back-pressure as the live path.
@@ -13341,8 +13985,16 @@ export function makeTable(options): TableResourceClass {
 		}
 	}
 	async function sendCurrentScope(state: SubscriberState): Promise<boolean> {
-		for await (const record of currentScopeRecords(state)) {
-			if (!sendSubscriptionEvent(state, record)) return false;
+		try {
+			for await (const record of currentScopeRecords(state)) {
+				if (!sendSubscriptionEvent(state, record)) return false;
+			}
+		} catch (error) {
+			if (!state.resendsReloadInBand) throw error;
+			// An event stream sends its client what the subscription closes with, and a fault's message is the
+			// server's. The client's position is void either way: the records it was owed did not all arrive.
+			logger.error?.(`Error re-sending ${tableName} after a reload:`, error);
+			throw new ResumeHistoryUnavailableError(RESEND_FAILURE);
 		}
 		return isSubscriptionActive(state.subscription);
 	}
@@ -13477,7 +14129,13 @@ export function makeTable(options): TableResourceClass {
 		}
 		// otherwise it is difficult to determine if the key size is too large
 		// without actually attempting to serialize it
-		const length = writeKey(id, TEST_WRITE_KEY_BUFFER, 0);
+		let length: number;
+		try {
+			length = writeKey(id, TEST_WRITE_KEY_BUFFER, 0);
+		} catch (error) {
+			if (error instanceof RangeError) throw new ClientError('Primary key size is too large', 400);
+			throw error;
+		}
 		if (length > MAX_KEY_BYTES) throw new ClientError('Primary key size is too large: ' + id.length, 400);
 		return true;
 	}
@@ -13712,7 +14370,7 @@ export function makeTable(options): TableResourceClass {
 			const newerVersion = entry.version > (context.lastModified || 0);
 			const firstRefresh = entry.localTime && !context.lastRefreshed;
 			// last, because it may read the clock
-			if ((newerVersion || firstRefresh) && !isHiddenExpiry(entry.expiresAt)) {
+			if ((newerVersion || firstRefresh) && !isHiddenExpiry(entry?.expiresAt)) {
 				if (newerVersion) context.lastModified = entry.version;
 				if (firstRefresh) context.lastRefreshed = entry.localTime;
 			}
@@ -14020,6 +14678,15 @@ export function makeTable(options): TableResourceClass {
 		}
 		return false;
 	}
+	function assertSortAttribute(name: any): void {
+		if (name == null || name === '' || (Array.isArray(name) && (name.length === 0 || name.includes(''))))
+			throw new ClientError('Sort requires an attribute');
+		// an open table can store attributes it does not declare, and they order its records
+		if (!sealed) return;
+		const root = String(Array.isArray(name) ? name[0] : name);
+		if (!propertyResolvers?.[root] && !declaredAttributeNames.has(root))
+			throw new ClientError(`${Array.isArray(name) ? name.join('.') : name} is not a defined attribute`, 404);
+	}
 	function assertRecordField(name: unknown): void {
 		const field = Array.isArray(name) ? name[0] : name;
 		if (typeof field === 'string' && fullTextFieldNames?.has(field))
@@ -14249,7 +14916,7 @@ export function makeTable(options): TableResourceClass {
 	}
 	function ensureLoadedFromSource(source: TableResourceClass, id, entry, context, resource?, target?) {
 		if (context?.onlyIfCached) {
-			if (!entry?.value || isHiddenExpiry(entry.expiresAt)) throw new ServerError('Entry is not cached', 504);
+			if (!entry?.value || isHiddenExpiry(entry?.expiresAt)) throw new ServerError('Entry is not cached', 504);
 			return;
 		}
 		if (needsResidentLoad(entry, context))
@@ -14275,7 +14942,8 @@ export function makeTable(options): TableResourceClass {
 				recordActionBinary(!needsSourceData, 'cache-hit', tableName);
 			}
 			if (needsSourceData) {
-				const servesStale = Boolean(entry?.value && resource?.allowStaleWhileRevalidate?.(entry, id));
+				// no resource means a forced load
+				const servesStale = Boolean(entry?.value && resource && allowsStale(resource, source, entry, id, context));
 				if (servesStale) {
 					let acquired: boolean;
 					try {
@@ -14343,6 +15011,154 @@ export function makeTable(options): TableResourceClass {
 			!primaryStore.encoder.resolvedAttributeNames?.has(name)
 		);
 	}
+	/** A leading index's checks run here only when no condition can lead instead (#searchSorted plans the rest). */
+	function embedSortTexts(sort: any, context: any, target: any, id: any): SortEmbedding | undefined {
+		let textsByAttribute: Map<string, { attribute: any; orders: any[] }> | undefined;
+		let texts = 0;
+		for (let order = sort; order; order = order.next) {
+			if (order.text === undefined) continue;
+			if (order !== sort) assertSortAttribute(order.attribute);
+			// every text is billed before the row limit applies
+			if (++texts > MAX_SORT_TEXTS) throw new ClientError(`A sort can embed at most ${MAX_SORT_TEXTS} texts`);
+			const name = Array.isArray(order.attribute) ? order.attribute.join('.') : order.attribute;
+			if (typeof order.text !== 'string' || order.text.trim() === '')
+				throw new ClientError(`The sort text for "${name}" must be a non-empty string`);
+			if (order.target !== undefined) throw new ClientError(`A sort on "${name}" can have text or a target, not both`);
+			if (order.model !== undefined)
+				throw new ClientError(`A sort can not set a model; its text is embedded with the @embed model of "${name}"`);
+			const attributeName =
+				Array.isArray(order.attribute) && order.attribute.length === 1 ? order.attribute[0] : order.attribute;
+			const attribute = typeof attributeName === 'string' ? findAttribute(attributes, attributeName) : undefined;
+			if (!attribute?.embed) {
+				if (typeof attributeName === 'string' && !attribute)
+					throw new ClientError(`${name} is not a defined attribute`, 404);
+				throw new ClientError(`A sort with text requires an @embed attribute of this table, and "${name}" is not one`);
+			}
+			const customIndex = indices[attribute.name]?.customIndex;
+			if (typeof customIndex?.exactDistance !== 'function')
+				throw new ClientError(`A sort with text requires a vector index, and "${name}" has none`);
+			customIndex.exactDistance({ target: [], distance: order.distance }, null);
+			textsByAttribute ??= new Map();
+			let group = textsByAttribute.get(attribute.name);
+			if (!group) textsByAttribute.set(attribute.name, (group = { attribute, orders: [] }));
+			group.orders.push(order);
+		}
+		if (!textsByAttribute) return;
+		// the caller can change its sort objects while the model answers, so the search uses a copy made now
+		const captured = copySortChain(sort);
+		const copies = new Map();
+		for (let order = sort, copy = captured; order; order = order.next, copy = copy.next) copies.set(order, copy);
+		for (const group of textsByAttribute.values()) group.orders = group.orders.map((order) => copies.get(order));
+		for (let order = sort; order; order = order.next) {
+			if (order.text !== undefined) continue;
+			if (fullTextFieldNames) assertRecordField(order.attribute);
+			if (order !== sort) assertSortAttribute(order.attribute);
+			const attribute =
+				Array.isArray(order.attribute) && order.attribute.length === 1 ? order.attribute[0] : order.attribute;
+			if (typeof attribute === 'string') indices[attribute]?.customIndex?.exactDistance?.(order, null);
+		}
+		// read once, so a one-shot iterator gives the preflight and the search the same conditions
+		const conditionList = searchConditions(target);
+		const prepared = TableResource._prepareQueryConditions(
+			cloneConditions(withIdCondition(conditionList, id)),
+			target.operator,
+			target,
+			context
+		).conditions;
+		if (TableResource.fullTextIndexes.length > 0 && conditionsContainFullText(prepared, TableResource.fullTextIndexes))
+			throw new ClientError('Full-text results can only use descending $score order', 400);
+		const head = sort.attribute;
+		const headName = Array.isArray(head) ? head.join('.') : head;
+		if (head == null && target.operator !== 'or') throw new ClientError('Sort requires an attribute');
+		if (
+			head != null &&
+			target.operator !== 'or' &&
+			!findAttribute(attributes, head) &&
+			!prepared.some((condition) => flattenKey(condition.attribute) === flattenKey(head))
+		)
+			throw new ClientError(`${headName} is not a defined attribute`, 404);
+		// a condition on the sort's own attribute would order the search in its place
+		if (
+			sort.text !== undefined &&
+			target.operator !== 'or' &&
+			prepared.some((condition) => flattenKey(condition.attribute) === flattenKey(head))
+		)
+			throw new ClientError(
+				`A sort with text on "${headName}" can not be combined with a condition on "${headName}"; sort by the condition's target`
+			);
+		const headAttribute = head != null && findAttribute(attributes, head);
+		if (
+			prepared.length === 0 &&
+			!target.allowFullScan &&
+			headAttribute &&
+			!headAttribute.indexed &&
+			!headAttribute.isPrimaryKey
+		)
+			throw new ClientError(`${headName} is not indexed and not combined with any other conditions`, 404);
+		if (prepared.length === 0 && !target.explain) {
+			const leading = Array.isArray(head) && head.length === 1 ? head[0] : head;
+			if (typeof leading === 'string')
+				indices[leading]?.customIndex?.searchDistance?.(
+					sort.descending,
+					sort.distance,
+					sort.maxIndexLagMilliseconds,
+					sort.waitForIndexMilliseconds
+				);
+		}
+		const controller = new AbortController();
+		const signal = context?.signal ? AbortSignal.any([controller.signal, context.signal]) : controller.signal;
+		const vectors = new Map<any, number[]>();
+		const embedded = [];
+		for (const [name, { attribute, orders }] of textsByAttribute) {
+			embedded.push(
+				embedQueryTexts(
+					orders.map((order) => order.text),
+					attribute.embed,
+					name,
+					signal
+				).then((embeddings) => orders.forEach((order, index) => vectors.set(order, embeddings[index])))
+			);
+		}
+		return {
+			sort: (context?.signal ? settleOrAbort(Promise.all(embedded), context.signal) : Promise.all(embedded)).then(
+				() => withEmbeddedTargets(captured, vectors),
+				(error) => {
+					controller.abort();
+					if (context?.signal?.aborted && error === context.signal.reason)
+						throw Object.assign(requestAbortedError(), { cause: error });
+					throw error;
+				}
+			),
+			abort: () => controller.abort(),
+			conditions: conditionList,
+		};
+	}
+
+	function clockLink(context: Context): any {
+		if (!isRocksDB || context?.timestamp) return;
+		for (let txn: any = context?.transaction; txn && !isReleasedTransaction(txn); txn = txn.next) {
+			if (txn.db?.path !== primaryStore.path) continue;
+			return txn.open === TRANSACTION_STATE.OPEN ? txn : undefined;
+		}
+	}
+
+	function pinnedClock(link: any): number | undefined {
+		return link && (link.timestamp || reservedLocalKey(link.transaction));
+	}
+
+	// A fill handed to a transaction from outside its snapshot can be versioned above its clock; a clock no write has
+	// pinned yet moves past it, so the transaction's own later write still supersedes the fill. A read never mints
+	// the key: the write's reservation issues and covers it.
+	function advanceClockPast(link: any, version: number): void {
+		if (!pinnedClock(link)) moveClockPast(link?.transaction, version);
+	}
+
+	function moveClockPast(handle: any, version: number): void {
+		if (!handle || !(version > 0) || handle.getTimestamp() > version) return;
+		const clock = (primaryStore as RocksDatabase).getMonotonicTimestamp();
+		if (clock > version) handle.setTimestamp(clock);
+	}
+
 	function txnForContext(context: Context) {
 		let transaction = context?.transaction;
 		if (isReleasedTransaction(transaction)) transaction = undefined;
@@ -14544,6 +15360,54 @@ export function makeTable(options): TableResourceClass {
 		resource.setRecord(record);
 		return resource;
 	}
+	function allowsStale(resource, source, entry: Entry, id: Id, context: Context): boolean {
+		let allowed;
+		if (typeof resource.allowStaleWhileRevalidate === 'function')
+			allowed = resource.allowStaleWhileRevalidate(entry, id);
+		else if (context?.noCache || context?.mustRevalidate) allowed = false;
+		else if (typeof source?.allowStaleWhileRevalidate === 'function')
+			allowed = source.allowStaleWhileRevalidate(entry, id);
+		else if (typeof source === 'function' && sourceDefinesInstanceHook(source)) {
+			const sourceInstance = new source(id, context);
+			// an instance field can shadow an inherited hook
+			if (typeof sourceInstance.allowStaleWhileRevalidate === 'function')
+				allowed = sourceInstance.allowStaleWhileRevalidate(entry, id);
+		}
+		if (typeof allowed?.then === 'function') {
+			allowed.then(undefined, (error) => logger.warn?.(error));
+			allowed = false;
+			if (!asyncStaleHookWarned) {
+				asyncStaleHookWarned = true;
+				logger.warn?.(
+					`allowStaleWhileRevalidate for table "${tableName}" returned a promise, which does not allow serving a stale record; return a boolean synchronously.`
+				);
+			}
+		}
+		if (allowed && entry.expiresAt != undefined && !evictionMs && !staleWithoutEvictionWarned) {
+			staleWithoutEvictionWarned = true;
+			logger.warn?.(
+				`Table "${tableName}" allows stale-while-revalidate but has no eviction time, so its next cleanup scan removes expired records and later reads wait for the source. Set an eviction time (@table(eviction: ...) or the sourcedFrom eviction option) to keep serving stale records.`
+			);
+		}
+		return Boolean(allowed);
+	}
+	function sourceDefinesInstanceHook(source): boolean {
+		let defines = sourceInstanceHooks.get(source);
+		if (defines === undefined) {
+			defines = false;
+			// own properties only: reading through the Proxy at the end of a resource prototype chain runs its get trap
+			for (let prototype = source.prototype; prototype && prototype !== Object.prototype;) {
+				const descriptor = Object.getOwnPropertyDescriptor(prototype, 'allowStaleWhileRevalidate');
+				if (descriptor) {
+					defines = typeof descriptor.value === 'function';
+					break;
+				}
+				prototype = Object.getPrototypeOf(prototype);
+			}
+			sourceInstanceHooks.set(source, defines);
+		}
+		return defines;
+	}
 	function isPrimaryKeyAttribute(attribute) {
 		return (
 			attribute === primaryKey || (Array.isArray(attribute) && attribute.length === 1 && attribute[0] === primaryKey)
@@ -14656,7 +15520,7 @@ export function makeTable(options): TableResourceClass {
 		}
 		return false;
 	}
-	function transformToEntries(ids, select, context, readTxn, filters?) {
+	function transformToEntries(ids, select, context, readTxn, filters?, closeScans?: (() => void)[]) {
 		// TODO: Test and ensure that we break out of these loops when a connection is lost
 		const filtersLength = filters?.length ?? 0;
 		const loadOptions = {
@@ -14664,6 +15528,7 @@ export function makeTable(options): TableResourceClass {
 			lazy: filtersLength > 0 || typeof select === 'string' || select?.length < 4,
 			alwaysPrefetch: true,
 		};
+		let closed = false;
 		// for filter operations, we intentionally use async and yield the event turn so that scanning queries
 		// do not hog resources and give more processing opportunity for more efficient index-driven queries.
 		// this also gives an opportunity to prefetch and ensure any page faults happen in a different thread
@@ -14684,6 +15549,7 @@ export function makeTable(options): TableResourceClass {
 			return entry;
 		}
 		function processEntryMaybeAsync(entry: Entry, id?) {
+			if (closed) return SKIP;
 			const record = entry?.value;
 			if (!record && !(entry?.metadataFlags & (INVALIDATED | EVICTED))) return SKIP;
 			return applyFilters(record, entry, id, id === undefined ? entry.key : id, 0);
@@ -14698,14 +15564,32 @@ export function makeTable(options): TableResourceClass {
 				if (!record) return SKIP;
 				const matches = matchers[i](record, entry);
 				if (matches?.then)
-					return matches.then((matches) => (matches ? applyFilters(record, entry, id, key, i + 1) : SKIP));
+					return matches.then((matches) => (matches && !closed ? applyFilters(record, entry, id, key, i + 1) : SKIP));
 				if (!matches) return SKIP;
 			}
 			if (id !== undefined) entry.key = id;
 			return entry;
 		}
 		if (filtersLength > 0 || !ids.hasEntries) {
-			let results = ids.map(function (this: any, idOrEntry) {
+			// an eager array map would hand the SKIP filter below a promise; with filters this can skip most rows
+			const checked = Array.isArray(ids) || Boolean(ids[CHECKS_BUDGET]);
+			let budget: EventLoopBudget;
+			let checkActive: (() => void) | undefined;
+			let results = ids.map(function admitEntry(this: any, idOrEntry) {
+				if (!checked && !this?.isSync) {
+					const pause = (budget ??= new EventLoopBudget()).pause();
+					if (pause) {
+						checkActive ??= getReadTransactionGuard(readTxn) ?? (() => {});
+						return pause.then(() => {
+							// another iterator can keep the snapshot alive after this one returned
+							if (closed) return SKIP;
+							checkActive();
+							return admitEntry.call(this, idOrEntry);
+						});
+					}
+				}
+				// an in-flight step keeps scanning past rejected rows after the search ended
+				if (closed) return SKIP;
 				const process = matchers && !this?.isSync && !Array.isArray(ids) ? processEntryMaybeAsync : processEntry;
 				if (typeof idOrEntry === 'object' && idOrEntry?.key !== undefined)
 					return filtersLength > 0 ? process(idOrEntry) : idOrEntry; // already an entry
@@ -14722,6 +15606,11 @@ export function makeTable(options): TableResourceClass {
 				return loadLocalRecord(idOrEntry, context, loadOptions, Boolean(this?.isSync), process);
 			});
 			if (Array.isArray(ids)) results = results.filter((entry) => entry !== SKIP);
+			else {
+				results[CHECKS_BUDGET] = true;
+				if (!checked) results.onDone = () => (closed = true);
+				closeScans?.push(() => (closed = true));
+			}
 			results.hasEntries = true;
 			return results;
 		}
@@ -14747,6 +15636,309 @@ export function makeTable(options): TableResourceClass {
 	 */
 	function isStubLeftBy(entry: Partial<Entry> | undefined, txnLogKey: number, nodeId: number | undefined): boolean {
 		return Boolean(entry?.metadataFlags & INVALIDATED) && isAuditEntryWrite(entry, { txnLogKey, nodeId });
+	}
+
+	/** Below the audit floor an older write applies only its commutative ops, so nothing else needs proof. */
+	function replayFloorDecides(
+		precedesExisting: number,
+		txnTime: number,
+		fullUpdate: boolean,
+		existingRecord: any,
+		recordUpdate: any
+	): boolean {
+		if (precedesExisting >= 0) return false;
+		const auditFloor = readAuditFloorForReplay();
+		if (!(Number.isFinite(auditFloor) && txnTime < auditFloor)) return false;
+		return fullUpdate || existingRecord == null || !hasCommutativeOp(recordUpdate);
+	}
+
+	/** Replay finds its own entry in the log either way, so only the committed row can prove it holds the write. */
+	function replayRowHolds(
+		write: any,
+		existingEntry: Entry | undefined,
+		committedBy: DatabaseTransaction,
+		txnLogKey: number,
+		nodeId: number | undefined,
+		version: number,
+		fillsStub = false,
+		ends?: 'delete' | 'invalidate'
+	): boolean {
+		// the store holds a transaction whole: once this record's earlier write in it re-applied, the later ones must
+		if (followsAppliedWrite(write)) return false;
+		const row = identityBase(write, existingEntry, committedBy);
+		if (!row) return false;
+		const origin = nodeId ?? 0;
+		const id = write.key;
+		const recordKey = replayRecordKey(id);
+		if (
+			fillsStub &&
+			needsOwnerBody(id, row) &&
+			frameEnd(committedBy, txnLogKey, origin, recordKey)?.type !== 'invalidate'
+		)
+			return false;
+		// a row the write's own transaction left shows how that transaction ended for the record; live apply logs a
+		// delete or invalidate at a tie with a row that does not, such as a base copy at the same identity
+		const showsFrameEnd = () => {
+			if (!ends) return true;
+			const end = frameEnd(committedBy, txnLogKey, origin, recordKey);
+			if (!end || end.patchedAfter) return false;
+			if (end.type === 'delete') return row.value == null;
+			if (end.type === 'invalidate') return Boolean(row.metadataFlags & INVALIDATED);
+			if (row.value == null || row.metadataFlags & INVALIDATED) return false;
+			try {
+				const put = end.entry.getValue(primaryStore);
+				return put != null && typeof put === 'object' && isDeepStrictEqual(storedFields(row.value), storedFields(put));
+			} catch {
+				return false;
+			}
+		};
+		let atRow = true;
+		const budget = { steps: MAX_OUT_OF_ORDER_AUDIT_DEPTH };
+		let unreadable = false;
+		const lookup = (key: number, keyNodeId: number | undefined, wanted?: number) => {
+			if (keyNodeId == null) {
+				const found = originLessEntry(committedBy, key, recordKey, wanted);
+				if (found === null) unreadable = true;
+				return found ?? undefined;
+			}
+			const entries = replayLoggedEntries(committedBy, key, keyNodeId, recordKey);
+			if (entries === null) unreadable = true;
+			return entries?.find((entry) => entry.version === wanted) ?? entries?.[0];
+		};
+		let refs = row.additionalAuditRefs;
+		let headVersion = row.version;
+		let headNodeId: number | undefined = row.nodeId ?? 0;
+		for (;;) {
+			if (refs?.length && auditRefIndex(refs, txnLogKey, origin) >= 0) return true;
+			const head = boundedAuditHead(id, headVersion, headNodeId, refs, budget, lookup);
+			if (!head || head.txnLogKey == null || unreadable) return false;
+			if (refs?.length && !replayHeadVerified(head, headVersion, headNodeId, refs, recordKey, committedBy, budget))
+				return false;
+			const key = head.txnLogKey;
+			const keyOrigin = head.nodeId;
+			// with no refs the head's key is its version, and the replayed write at that key and version wrote the row:
+			// live apply discards a peer's update or relocate at its own ref-less identity without logging it, and a
+			// local key is minted once, never from a caller's value (reserveLocalKey)
+			if (!refs?.length && key === txnLogKey && keyOrigin === origin && version === headVersion)
+				return !atRow || showsFrameEnd();
+			if (--budget.steps < 0) return false;
+			let entry = head.entry;
+			if (!entry && keyOrigin == null) {
+				entry = originLessEntry(committedBy, key, recordKey, headVersion);
+			} else if (!entry) {
+				entry = replayLoggedEntries(committedBy, key, keyOrigin, recordKey)?.find(
+					(logged) => logged.version === headVersion
+				);
+			}
+			if (!entry) return false;
+			if (key === txnLogKey && (keyOrigin ?? entry.nodeId ?? 0) === origin) return !atRow || showsFrameEnd();
+			if (!(entry.version >= version)) return false;
+			atRow = false;
+			refs = entry.previousAdditionalAuditRefs;
+			headVersion = entry.previousVersion;
+			headNodeId = entry.previousNodeId;
+		}
+	}
+
+	function boundedAuditHead(
+		id: Id,
+		version: number | undefined,
+		nodeId: number | undefined,
+		refs: Array<{ version: number; nodeId: number }> | undefined,
+		budget: { steps: number },
+		lookup: (key: number, keyNodeId: number | undefined, version: number | undefined) => any
+	): { txnLogKey: number | undefined; nodeId: number | undefined; entry?: any } | undefined {
+		const steps = resolveAuditHeadSteps(id, version, nodeId, refs, lookup);
+		let result = steps.next();
+		while (!result.done) {
+			if (--budget.steps < 0) return;
+			result = steps.next();
+		}
+		return result.value;
+	}
+
+	/**
+	 * A head no ref names is the entry logged at the record's version, which stands in for the head only when every
+	 * ref is readable and none of a ref's entries is itself at that version.
+	 */
+	function replayHeadVerified(
+		head: { txnLogKey: number | undefined; nodeId: number | undefined; entry?: any },
+		headVersion: number | undefined,
+		headNodeId: number | undefined,
+		refs: Array<{ version: number; nodeId: number }>,
+		recordKey: string,
+		committedBy: DatabaseTransaction,
+		budget: { steps: number }
+	): boolean {
+		if (!head.entry) return false;
+		if (head.nodeId != null && auditRefIndex(refs, head.txnLogKey, head.nodeId) >= 0) return true;
+		for (const ref of refs) {
+			if (--budget.steps < 0) return false;
+			const entries = replayLoggedEntries(committedBy, ref.version, ref.nodeId ?? 0, recordKey);
+			if (
+				!entries?.length ||
+				entries.some(
+					(entry) => entry.version === headVersion && (headNodeId == null || (entry.nodeId ?? 0) === headNodeId)
+				)
+			)
+				return false;
+		}
+		return true;
+	}
+
+	/**
+	 * The last put, delete or invalidate of the record in a write's transaction, and whether another write followed
+	 * it; null when its log could not be read.
+	 */
+	function frameEnd(
+		committedBy: DatabaseTransaction,
+		txnLogKey: number,
+		origin: number,
+		recordKey: string
+	): { type: string; entry: any; patchedAfter: boolean } | null | undefined {
+		const entries = replayLoggedEntries(committedBy, txnLogKey, origin, recordKey);
+		if (entries === null) return null;
+		let end: { type: string; entry: any; patchedAfter: boolean } | undefined;
+		for (const entry of entries ?? []) {
+			if (entry.type === 'put' || entry.type === 'delete' || entry.type === 'invalidate')
+				end = { type: entry.type, entry, patchedAfter: false };
+			else if (end && entry.type !== 'message') end.patchedAfter = true;
+		}
+		return end;
+	}
+
+	/**
+	 * This record's entries at a log key as `getSync` reads them, from the origin's own log or else its entries in
+	 * `local`; null when that log could not be read there.
+	 */
+	function replayLoggedEntries(
+		committedBy: DatabaseTransaction,
+		txnLogKey: number,
+		origin: number,
+		recordKey: string
+	): any[] | null | undefined {
+		const ownLog = Boolean(auditStore.logById(origin));
+		if (!ownLog && !auditStore.isLocalOrigin(origin)) return;
+		const logId = ownLog ? origin : 0;
+		const scan = replayLogScan(committedBy, txnLogKey, logId);
+		if (scan === null) return null;
+		const entries = scan.get(recordKey);
+		// local also holds the entries of origins without a log of their own
+		if (logId !== 0 || !entries || entries.every((entry) => (entry.nodeId ?? 0) === origin)) return entries;
+		return entries.filter((entry) => (entry.nodeId ?? 0) === origin);
+	}
+
+	function readAuditFloorForReplay(): number {
+		try {
+			return getAuditFloor(auditStore);
+		} catch {
+			return Infinity;
+		}
+	}
+
+	/**
+	 * This record's entry at a log key no origin was recorded for, carrying the version its successor recorded, read
+	 * from every log at once as `getSync` reads such a key. None when two origins logged one there, since either could
+	 * be the predecessor, or below the audit floor, where pruning can have removed the real one; null when a log could
+	 * not be read.
+	 */
+	function originLessEntry(
+		committedBy: DatabaseTransaction,
+		txnLogKey: number,
+		recordKey: string,
+		version: number | undefined
+	): any {
+		if (!(txnLogKey >= readAuditFloorForReplay())) return;
+		const scan = replayLogScan(committedBy, txnLogKey, undefined);
+		if (scan === null) return null;
+		let found: any;
+		for (const entry of scan.get(recordKey) ?? []) {
+			if (entry.version !== version) continue;
+			if (found && (found.nodeId ?? 0) !== (entry.nodeId ?? 0)) return;
+			found ??= entry;
+		}
+		return found;
+	}
+
+	/** One log's transactions at a log key, or every log's, by table and record key, kept for the run within its bound. */
+	function replayLogScan(
+		committedBy: DatabaseTransaction,
+		txnLogKey: number,
+		logId: number | undefined
+	): ReplayLogScan {
+		const run = committedBy.replayRun ?? committedBy;
+		let cache = replayRunScans.get(run);
+		if (!cache)
+			replayRunScans.set(run, (cache = { entries: 0, scans: new Map(), evictions: new Map(), refused: new Set() }));
+		const scanKey = `${logId ?? '*'}:${txnLogKey}`;
+		const cached = cache.scans.get(scanKey);
+		if (cached) {
+			cache.scans.delete(scanKey);
+			cache.scans.set(scanKey, cached);
+			return cached.records;
+		}
+		let records: ReplayLogScan = new Map();
+		let size = 1;
+		let read = 0;
+		// over the bound, a corrupt frame or an undecodable entry stays so for the run; a thrown read may not
+		let permanent = false;
+		if (cache.refused.has(scanKey)) records = null;
+		else {
+			try {
+				const range = auditStore.getRange({ start: txnLogKey, exactStart: true, log: logId, readUncommitted: true });
+				for (const entry of range) {
+					if (entry.txnLogKey !== txnLogKey) break;
+					const recordBytes = entry.tableId === undefined ? undefined : entry.getBinaryRecordId?.();
+					read++;
+					if (!recordBytes || ++size > MAX_REPLAY_SCAN_ENTRIES) {
+						records = null;
+						permanent = true;
+						break;
+					}
+					const recordKey = `${entry.tableId}:${Buffer.from(recordBytes.buffer, recordBytes.byteOffset, recordBytes.byteLength).toString('latin1')}`;
+					const entries = records.get(recordKey);
+					if (entries) entries.push(entry);
+					else records.set(recordKey, [entry]);
+				}
+				// a corrupt frame ends a log's iteration as if it were done
+				if (range.corruptFrameStop?.breaks > 0) permanent = true;
+				if (permanent || range.failedLogs?.size > 0) records = null;
+			} catch {
+				records = null;
+			}
+		}
+		if (records === null) {
+			// a failure that may not last is retried, up to the re-read limit
+			if (!permanent && (cache.evictions.get(scanKey) ?? 0) + 1 < MAX_REPLAY_KEY_SCANS) {
+				cache.evictions.set(scanKey, (cache.evictions.get(scanKey) ?? 0) + 1);
+				return null;
+			}
+			size = 1;
+			cache.evictions.delete(scanKey);
+			cache.refused.add(scanKey);
+		}
+		for (const [key, evicted] of cache.scans) {
+			if (cache.entries + size <= MAX_REPLAY_SCAN_ENTRIES) break;
+			cache.scans.delete(key);
+			cache.entries -= evicted.size;
+			if (evicted.read > REREAD_COUNTED_ENTRIES) {
+				if (cache.evictions.size >= MAX_REPLAY_COUNTED_EVICTIONS && !cache.evictions.has(key))
+					cache.evictions.delete(cache.evictions.keys().next().value);
+				const evictions = (cache.evictions.get(key) ?? 0) + 1;
+				if (evictions >= MAX_REPLAY_KEY_SCANS) {
+					cache.evictions.delete(key);
+					cache.refused.add(key);
+				} else cache.evictions.set(key, evictions);
+			}
+		}
+		cache.scans.set(scanKey, { size, read, records });
+		cache.entries += size;
+		return records;
+	}
+
+	/** A record's key in this table's replay scans: its table id and stored key bytes. */
+	function replayRecordKey(id: Id): string {
+		return `${tableId}:${toBufferKey(id).toString('latin1')}`;
 	}
 
 	/**
@@ -14934,12 +16126,7 @@ export function makeTable(options): TableResourceClass {
 			clearTimeout(timer);
 			if (heldFill) heldFill.waiters--;
 			const entry = primaryStore.getEntry(id);
-			if (
-				!entry ||
-				!entry.value ||
-				entry.metadataFlags & (INVALIDATED | EVICTED) ||
-				(entry.expiresAt != undefined && entry.expiresAt < Date.now())
-			) {
+			if (!isServableToWaiter(entry)) {
 				const outcome = heldFill?.source === source ? heldFill.outcome : undefined;
 				if (
 					outcome &&
@@ -14947,6 +16134,7 @@ export function makeTable(options): TableResourceClass {
 					(outcome.value == null || (heldFill.sharable ??= isSharableRecord(outcome.value)))
 				) {
 					setLoadedFromSource(target, false);
+					advanceClockPast(clockLink(context), outcome.version);
 					return outcome;
 				}
 				if (heldFill?.source === source && heldFill.failure) throw heldFill.failure;
@@ -14955,6 +16143,7 @@ export function makeTable(options): TableResourceClass {
 			} else {
 				// served from cache after waiting for another request to resolve
 				setLoadedFromSource(target, false);
+				advanceClockPast(clockLink(context), entry.version);
 				return entry;
 			}
 		}
@@ -15129,6 +16318,13 @@ export function makeTable(options): TableResourceClass {
 					// a reload can rebind createdTimeProperty before the commit below runs
 					createdTimeToAssign =
 						createdTimeProperty && updatedRecord?.[createdTimeProperty.name] == null ? createdTimeProperty : undefined;
+					// decided at resolve, as a write during the source call can pin the requester's clock
+					const requesterLink = clockLink(context);
+					const requesterPin = pinnedClock(requesterLink);
+					if (requesterPin > 0) {
+						const cap = timestampBelow(requesterPin);
+						if (sourceVersion > cap && !(existingVersion >= cap)) sourceVersion = cap;
+					}
 					resolved = true;
 					const resolvedVersion =
 						isRocksDB && updatedRecord && existingVersion != null
@@ -15162,7 +16358,10 @@ export function makeTable(options): TableResourceClass {
 						Object.setPrototypeOf(updatedRecord, primaryStore.encoder.structPrototype);
 						entryMap.set(updatedRecord, resolvedEntry);
 					}
-					if (!issuanceFailed && !sourceContext.noCacheStore) sharedEntry = resolvedEntry;
+					if (!issuanceFailed && !sourceContext.noCacheStore) {
+						sharedEntry = resolvedEntry;
+						if (!requesterPin) moveClockPast(requesterLink?.transaction, resolvedVersion);
+					}
 					resolve(resolvedEntry);
 				} catch (error) {
 					// A source may reject with anything at all, so deciding how to settle is itself
@@ -15214,6 +16413,7 @@ export function makeTable(options): TableResourceClass {
 					return;
 				}
 				const dbTxn = txnForContext(sourceContext);
+				// no validate hook: the source is the record's source of truth, so a schema it disagrees with is what is wrong
 				const sourceWrite: any = {
 					key: id,
 					store: primaryStore,
@@ -15427,8 +16627,9 @@ export function makeTable(options): TableResourceClass {
 		if (!(waiting >= SOURCE_FILL_WAITERS_WARNING)) return;
 		const now = performance.now();
 		if (now - lastSourceFillWaitersWarn < 60_000) return;
-		lastSourceFillWaitersWarn = now;
 		try {
+			if (isServableToWaiter(primaryStore.getEntry(id))) return;
+			lastSourceFillWaitersWarn = now;
 			const failure =
 				error?.statusCode ??
 				error?.status ??
@@ -15470,8 +16671,6 @@ export function makeTable(options): TableResourceClass {
 		clearTimeout(cleanupTimer);
 		cleanupTimer = undefined;
 		settlePendingCleanup();
-		clearInterval(recordExpirationInterval);
-		recordExpirationInterval = undefined;
 	}
 	// RocksDB-only: coalesces eviction/tombstone removals into shared transactions so the cleanup
 	// scan pays one commit per batch instead of one per record. Descriptors hold only the decoded
@@ -15739,6 +16938,16 @@ export function makeTable(options): TableResourceClass {
 			// the per-record commit cost; LMDB keeps the per-record path (eventTurnBatching already
 			// coalesces async writes per event turn).
 			const batcher = isRocksDB ? createEvictionBatcher() : undefined;
+			let fieldStamps: Id[] = [];
+			const stampFields = async () => {
+				const keys = fieldStamps;
+				fieldStamps = [];
+				try {
+					await stampFieldExpiries(keys);
+				} catch (error) {
+					logger.warn?.(`Error copying @expiresAt fields of ${tableName} into their records' expiry`, error);
+				}
+			};
 			if (!canContinue()) return;
 			const entries = primaryStore
 				.getRange({
@@ -15843,6 +17052,21 @@ export function makeTable(options): TableResourceClass {
 					) {
 						action = 'evict';
 						count++;
+					} else if (
+						expiresAt == undefined &&
+						expiresAtProperty &&
+						record != null &&
+						!(metadataFlags & (INVALIDATED | EVICTED | REPLICA))
+					) {
+						// a header with no expiry (written before 5.2, or with -1) takes the field's here
+						const fieldDeadline = storedFieldExpiresAtMs(record);
+						if (fieldDeadline < Date.now()) {
+							action = 'evict';
+							count++;
+						} else if (Number.isFinite(fieldDeadline)) {
+							fieldStamps.push(key);
+							if (fieldStamps.length >= STRIP_BATCH_SIZE) await stampFields();
+						}
 					}
 					if (action) {
 						// Blob-bearing records stay on the per-record evict() path, which reclaims their blob
@@ -15853,7 +17077,7 @@ export function makeTable(options): TableResourceClass {
 							const resolution =
 								action === 'tombstone'
 									? removeEntry(primaryStore, entry, version)
-									: TableResource.evict(key, record, version, undefined, expiresAt);
+									: TableResource.evict(key, record, version, undefined, expiresAt ?? null);
 							if (resolution) {
 								await outstandingCleanupOperations[cleanupIndex];
 								outstandingCleanupOperations[cleanupIndex] = resolution.catch((error) => {
@@ -15868,6 +17092,7 @@ export function makeTable(options): TableResourceClass {
 			} finally {
 				entries.return?.();
 			}
+			if (fieldStamps.length > 0 && canContinue()) await stampFields();
 			if (!canContinue()) interrupted = true;
 			if (reclaiming && !interrupted) nextReplicaReclaimKey = undefined;
 			await Promise.all(outstandingCleanupOperations.filter(Boolean));
@@ -15910,73 +17135,84 @@ export function makeTable(options): TableResourceClass {
 			return primaryStore.remove(id, version);
 		});
 	}
-	function runRecordExpirationEviction() {
-		if (isReadOnlyMode()) return;
-		// Periodically evict expired records, searching for records who expiresAt timestamp is before now
-		if (ownsStoreExpiration(primaryStore.path) || (ttlOwnedByThread && isDedicatedWorker())) {
-			// we want to run the pruning of expired records on only one thread so we don't have conflicts in evicting
-			recordExpirationInterval = setInterval(() => {
-				// go through each database and table and then search for expired entries
-				// find any entries that are set to expire before now
-				// updatedAttributes() clears expiresAtProperty when a live redeclaration drops the directive,
-				// and there is nothing left for this interval to scan by
-				if (disposed || maintenanceClosed || runningRecordExpiration || !expiresAtProperty) return;
-				runningRecordExpiration = true;
-				recordExpirationCompletion = (async () => {
-					const expiresAtName = expiresAtProperty.name;
-					const index = indices[expiresAtName];
-					if (!index) throw new Error(`expiresAt attribute ${expiresAtProperty} must be indexed`);
-					const inFlight = new Set<Promise<unknown>>();
-					const trackInFlight = (operation: Promise<unknown>) => {
-						const tracked = operation.finally(() => inFlight.delete(tracked));
-						inFlight.add(tracked);
-						if (inFlight.size >= 50) return Promise.race(inFlight);
-					};
-					expirationScan: for (const key of index.getRange({
-						start: true,
-						values: false,
-						end: Date.now(),
-						snapshot: false,
-					})) {
-						for (const id of index.getValues(key)) {
-							if (maintenanceClosed) break expirationScan;
-							const recordEntry = primaryStore.getEntry(id);
-							if (!recordEntry?.value) {
-								// cleanup the index if the record is gone
-								const repair = trackMaintenanceCommit(
-									Promise.resolve(primaryStore.ifVersion(id, recordEntry?.version, () => index.remove(key, id))).catch(
-										(error) => logger.warn?.('Error removing stale expiration index entry', id, error)
-									)
-								);
-								const backpressure = trackInFlight(repair);
-								if (backpressure) await backpressure;
-							} else if (
-								recordEntry.expiresAt != undefined
-									? hasExpired(recordEntry)
-									: recordEntry.value[expiresAtName] < Date.now()
-							) {
-								// make sure the record hasn't changed and won't change while removing
-								const eviction = TableResource.evict(
-									id,
-									recordEntry.value,
-									recordEntry.version,
-									undefined,
-									recordEntry.expiresAt ?? null
-								);
-								if (eviction) {
-									const backpressure = trackInFlight(eviction);
-									if (backpressure) await backpressure;
-								}
-							}
-						}
-						await rest();
-					}
-					await Promise.all(inFlight);
-				})()
-					.catch((error) => logger.error?.('Error in evicting old records', error))
-					.finally(() => (runningRecordExpiration = false));
-			}, RECORD_PRUNING_INTERVAL).unref();
+	/** Whether the cleanup scan has expiries to remove: a TTL, rows a cleared TTL left, or @expiresAt rows. */
+	function expiryScanArmed(): boolean {
+		return Boolean(expirationScanScheduled || evictionMs || retainExpiryScan || expiresAtProperty);
+	}
+	function armExpiryMaintenance() {
+		if (expiryScanArmed()) scheduleCleanup();
+	}
+	/**
+	 * Copies each row's @expiresAt field into its header where the header has none, rereading each row in the
+	 * writing transaction; a field that has passed since the scan queued the row expires it at once. A row whose
+	 * write conflicts is left to the next scan.
+	 */
+	function stampFieldExpiries(keys: Id[], attempt = 1, deadline = Date.now() + STRIP_RETRY_BUDGET_MS): Promise<void> {
+		if (maintenanceClosed || disposed) return Promise.resolve();
+		const completions: Promise<unknown>[] = [];
+		const stampKeys = (transaction?: RocksTransaction) => {
+			completions.length = 0;
+			for (const key of keys) {
+				const entry = primaryStore.getEntry(key, transaction && { transaction, uncachedRead: true });
+				if (!entry?.value || entry.expiresAt !== undefined || entry.metadataFlags & (INVALIDATED | EVICTED | REPLICA))
+					continue;
+				const fieldDeadline = storedFieldExpiresAtMs(entry.value);
+				if (!Number.isFinite(fieldDeadline)) continue;
+				const completion = stampExpiry(key, entry, fieldDeadline, transaction);
+				if (completion?.then) {
+					completion.then(undefined, () => {});
+					completions.push(completion);
+				}
+			}
+		};
+		if (!isRocksDB)
+			return Promise.resolve(
+				primaryStore.transaction(() => {
+					if (!maintenanceClosed && !disposed) stampKeys();
+				})
+			).then(() => Promise.all(completions).then(() => {}));
+		const transaction = new RocksTransaction(primaryStore.store, { coordinatedRetry: true });
+		try {
+			stampKeys(transaction);
+		} catch (error) {
+			(transaction as any).abort();
+			throw error;
 		}
+		return commitRawTransaction(transaction).then((committed) => {
+			if (committed) return Promise.all(completions).then(() => {});
+			if (attempt >= STRIP_MAX_ATTEMPTS || Date.now() > deadline) return;
+			return sleep(Math.ceil(Math.min(attempt * 20, 1000) * Math.random())).then(() =>
+				stampFieldExpiries(keys, attempt + 1, deadline)
+			);
+		});
+	}
+	/**
+	 * Rewrites a row's header with an expiry at the same version, appending no audit entry and replicating nothing.
+	 * The reused version is flagged, so another thread's cache rereads the header, except on a table with full-text
+	 * indexes, whose admission drops a row so flagged: there a cached copy keeps the old header until re-read.
+	 */
+	function stampExpiry(key: Id, entry: Entry, expiresAt: number, transaction?: RocksTransaction) {
+		return updateRecord(
+			key,
+			entry.value,
+			withoutBlobRelease(entry),
+			entry.version,
+			entry.metadataFlags & (LOCAL_ONLY | FULL_WRITE_HEAD),
+			false,
+			{
+				expiresAt,
+				replicaDeadline: entry.replicaDeadline,
+				residencyId: entry.residencyId,
+				recordNodeId: entry.nodeId,
+				additionalAuditRefs: entry.additionalAuditRefs,
+				receivedIdentityRefs: entry.receivedIdentityRefs,
+				copiedDeleteBoundary: entry.copiedDeleteBoundary,
+				unchangedValue: Boolean(TableResource.fullTextIndexes?.length),
+				transaction,
+			},
+			'put',
+			true // on LMDB, keeps the local time while its audit entry exists
+		);
 	}
 	function residencyFromFunction(shardOrResidencyList: ResidencyDefinition): string[] | void {
 		if (shardOrResidencyList == undefined) return;
@@ -16110,6 +17346,15 @@ export function makeTable(options): TableResourceClass {
 			epoch = Number.isFinite(numeric) ? numeric : Date.parse(fieldExpiresAt);
 		}
 		return Number.isFinite(epoch) && epoch >= 0 ? epoch : NaN;
+	}
+	/** fieldExpiresAtMs for maintenance, where a field whose getter throws counts as unset rather than ending the scan. */
+	function storedFieldExpiresAtMs(record: any): number {
+		try {
+			return fieldExpiresAtMs(record);
+		} catch (error) {
+			logger.trace?.(`Could not read the @expiresAt field of a ${tableName} record`, error);
+			return NaN;
+		}
 	}
 	/** The record's own expiry for a replica row: the resident's reported one, else the table's rule. */
 	function rowExpiresAtFor(record: any, residentExpiresAt?: number): number | undefined {
@@ -16575,7 +17820,7 @@ export function makeTable(options): TableResourceClass {
 		if (!ownsCleanup()) return;
 		reclamationRegistered ||= onStorageReclamation(primaryStore.path, reclamationHandler, true);
 		Atomics.store(replicaSweep(), 1, 1);
-		scheduleCleanup(undefined, !(expirationScanScheduled || evictionMs || retainExpiryScan));
+		scheduleCleanup(undefined, !expiryScanArmed());
 	}
 	function replicaPressureCutoff(now: number, priority: number): number {
 		return (
@@ -16718,6 +17963,11 @@ function returnTrue() {
 
 // Compiled from a schema @computed(from:) expression, so every thread, pool workers included, has it.
 const schemaExpressionResolvers = new WeakSet<Function>();
+const tableSubscribeMethods = new WeakSet<Function>();
+/** Whether this is a table's own `subscribe`, rather than an application's override of it. */
+export function isTableSubscribe(method: unknown): boolean {
+	return typeof method === 'function' && tableSubscribeMethods.has(method);
+}
 /**
  * Recreate a computed "from" function from a stored expression string. This is used when a table
  * is loaded from metadata on a thread that hasn't loaded the GraphQL schema, so the computed

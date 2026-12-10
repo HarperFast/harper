@@ -1,0 +1,127 @@
+name: Pro Smoke Tests
+
+# Nightly canaries: deploy each customer-facing component onto an in-process Harper cluster built
+# from this repo's dist/, seed data, and run a short low-load k6/JMeter check. Scheduled nightly to
+# keep CI costs down; also runnable on demand. See smokeTests/README.md.
+
+on:
+  push: # required-check gate: skip job passes immediately; smoke job if: guards against push runs
+  schedule:
+    # Nightly at 06:00 UTC. Offset from Sync Core (07:00) so they don't contend.
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      component:
+        description: 'Which component(s) to smoke test'
+        type: choice
+        default: 'all'
+        options:
+          - all
+          - risk-query
+          - redirector
+      node-version:
+        description: 'Node.js version'
+        type: string
+        default: '26'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: smoke-tests-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # On push events (required-check context) the smoke tests should not run.
+  # This job passes immediately, satisfying the required-check gate.
+  skip:
+    name: Pro skip
+    if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Smoke tests run on schedule/dispatch only — skipping."
+
+  smoke:
+    name: Pro Smoke ${{ matrix.component }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # matrix.component is not available at job-level if:, so filter per-component at the step level.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        # Keep refs in sync with smokeTests/manifest.mjs.
+        include:
+          - component: risk-query
+            repo: HarperFast/risk-query
+            ref: main
+            dir: risk-query
+          - component: redirector
+            repo: HarperFast/template-redirector
+            ref: main
+            dir: template-redirector
+
+    env:
+      NODE_VERSION: ${{ github.event.inputs.node-version || '26' }}
+      HARPER_INTEGRATION_TEST_LOG_DIR: /tmp/harper-smoke-test-logs
+
+    steps:
+      # App token so we can check out the (org-private) component repos.
+      - name: Generate app token
+        id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ secrets.HARPERFAST_AI_CLIENT_ID }}
+          private-key: ${{ secrets.HARPERFAST_AI_APP_PRIVATE_KEY }}
+
+      - name: Checkout harper-pro
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Checkout component (${{ matrix.repo }}@${{ matrix.ref }})
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ matrix.repo }}
+          ref: ${{ matrix.ref }}
+          token: ${{ steps.app-token.outputs.token }}
+          path: pro/smokeTests/.components/${{ matrix.dir }}
+
+      - name: Setup Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run pro:build
+
+      - name: Install k6
+        run: |
+          # apt on Ubuntu 26.04 rejects a GnuPG keybox; the keyring must be a plain OpenPGP export.
+          export GNUPGHOME="$(mktemp -d)"
+          curl -fsSL https://dl.k6.io/key.gpg | gpg --import
+          gpg --export C5AD17C747E3415A3642D57D77C6C491D6AC1D69 \
+            | sudo tee /usr/share/keyrings/k6-archive-keyring.gpg > /dev/null
+          [ -s /usr/share/keyrings/k6-archive-keyring.gpg ] \
+            || { echo "k6 signing key not found in https://dl.k6.io/key.gpg" >&2; exit 1; }
+          echo "deb [signed-by=/usr/share/keyrings/k6-archive-keyring.gpg] https://dl.k6.io/deb stable main" \
+            | sudo tee /etc/apt/sources.list.d/k6.list
+          sudo apt-get update
+          sudo apt-get install -y k6
+
+      - name: Run smoke canary (${{ matrix.component }})
+        if: github.event_name == 'schedule' || github.event.inputs.component == 'all' || github.event.inputs.component == matrix.component
+        run: node pro/smokeTests/run-smoke.mjs --component=${{ matrix.component }}
+
+      - name: Upload Harper server logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: harper-smoke-logs-${{ matrix.component }}
+          path: ${{ env.HARPER_INTEGRATION_TEST_LOG_DIR }}/
+          retention-days: 5
+          if-no-files-found: ignore

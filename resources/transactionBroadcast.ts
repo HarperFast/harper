@@ -7,6 +7,7 @@ import {
 	captureCertifiedFloors,
 	positionBefore,
 	readOriginStateEpoch,
+	sameCertifiedFloors,
 	type CertifiedFloors,
 } from './subscriptionCheckpoint.ts';
 import { keyArrayToString } from './Resources.ts';
@@ -57,7 +58,7 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 	const generationId = table.auditStore?.databaseGeneration?.id ?? null;
 	const current = currentHandles.get(path);
 	const replaced = current !== undefined && table.auditStore?.[HANDLE_TOKEN] !== current.token;
-	if (replaced || table.auditStore?.rootStore?.status === 'closed') {
+	if (replaced || storeStatus(table.auditStore) === 'closed') {
 		if (options?.scope === 'full-database') return;
 		throw replaced && generationChanged(generationId, current.generationId, current.tracksGeneration)
 			? new DatabaseGenerationChangedError()
@@ -71,7 +72,7 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 		startBound = (options.crossThreads === false ? threadStartBound : localStartBound)(table.primaryStore.rootStore);
 	} else if (options?.reportProgress && table.auditStore && !startTime) {
 		// a read during a close flush arms a read-txn reset that throws on the next tick
-		if (table.auditStore.rootStore?.status === 'closing') throw closingError(table.auditStore, path);
+		if (storeStatus(table.auditStore) === 'closing') throw closingError(table.auditStore, path);
 		committedThrough = newestCommittedKey(table.auditStore);
 	}
 	if (options?.crossThreads === false) {
@@ -90,8 +91,7 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 			if (auditStore.reusableIterable) auditStore.subscriptionLogRange = auditStore.getRange({ peekAhead: true });
 			// LMDB passes read from lastTxnTime, which no pass advanced while nothing was subscribed
 			else if (committedThrough !== undefined) databaseSubscriptions.lastTxnTime = committedThrough;
-			else if (auditStore.rootStore?.status !== 'closing' && auditStore.rootStore?.status !== 'closed')
-				databaseSubscriptions.lastTxnTime = newestCommittedKey(auditStore);
+			else if (!storeClosing(auditStore)) databaseSubscriptions.lastTxnTime = newestCommittedKey(auditStore);
 		} else if (!databaseSubscriptions.passYielded && !databaseSubscriptions.dispatching) {
 			notifyFromTransactionData(
 				databaseSubscriptions,
@@ -101,7 +101,6 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 			);
 		}
 		if (!auditStore.hasSubscriptionCommitListener) {
-			auditStore.hasSubscriptionCommitListener = true;
 			// Coalesce 'committed' bursts: instead of iterating the audit log synchronously inside the
 			// commit microtask (which pegs the event loop during replication backlog catch-up), defer
 			// to setImmediate. Multiple commits within the same turn collapse into one notify pass.
@@ -112,13 +111,17 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 					// No per-key listeners; skip the expensive audit-log iteration entirely. But still
 					// rotate the nextTransaction promise so any whenNextTransaction() waiter (used by
 					// outbound replication on databases with no local subscribers) wakes up.
-					if (auditStore.nextTransaction) nextTransaction(auditStore);
+					wakeCommitWaiters(auditStore);
 					return;
 				}
-				if (databaseSubscriptions.notifyScheduled) return;
+				if (databaseSubscriptions.notifyScheduled) {
+					databaseSubscriptions.wakeOwed = true;
+					return;
+				}
 				databaseSubscriptions.notifyScheduled = true;
 				setImmediate(() => notifyFromTransactionData(databaseSubscriptions, auditStore.subscriptionLogRange, true));
 			});
+			auditStore.hasSubscriptionCommitListener = true;
 		}
 	}
 	databaseSubscriptions.auditStore = table.auditStore;
@@ -135,23 +138,14 @@ export function addSubscription(table, key, listener?: (key) => any, startTime?:
 		tableSubscriptions.envs = databaseSubscriptions;
 		tableSubscriptions.tableId = tableId;
 		tableSubscriptions.store = table.primaryStore;
+		tableSubscriptions.idPatterns = undefined;
 	}
 
 	key = keyArrayToString(key);
 	const subscription = new Subscription(listener);
 	subscription.startTime = startTime;
 	subscription.databaseGeneration = table.auditStore?.databaseGeneration?.id;
-	let subscriptions: any = tableSubscriptions.get(key);
-
-	if (subscriptions) subscriptions.push(subscription);
-	else {
-		tableSubscriptions.set(key, (subscriptions = [subscription]));
-		subscriptions.tables = tableSubscriptions;
-		subscriptions.key = key;
-		subscriptions.traversals = 0;
-		subscriptions.hasEnded = false;
-	}
-	subscription.subscriptions = subscriptions;
+	joinKeySubscriptions(tableSubscriptions, key, subscription);
 	databaseSubscriptions.activeCount = (databaseSubscriptions.activeCount || 0) + 1;
 	if (options?.reportProgress && table.auditStore?.reusableIterable) {
 		if (!databaseSubscriptions.progressConsumers) startProgressTracking(databaseSubscriptions, table.auditStore);
@@ -200,7 +194,10 @@ function startOriginTracking(databaseSubscriptions: any, dbisDb: any) {
 			return;
 		}
 		try {
-			databaseSubscriptions.capturedFloors = captureCertifiedFloors(auditStore, dbisDb) ?? null;
+			const captured = captureCertifiedFloors(auditStore, dbisDb);
+			// equal floors keep their object, so a subscription tells an unchanged capture by identity
+			if (!sameCertifiedFloors(captured, databaseSubscriptions.capturedFloors))
+				databaseSubscriptions.capturedFloors = captured ?? null;
 		} catch (error) {
 			warn('Could not read the origin floors for subscription checkpoints', error);
 			databaseSubscriptions.capturedFloors = null;
@@ -434,6 +431,7 @@ class Subscription extends IterableEventQueue {
 	declare resumeVerified?: Promise<boolean>;
 	declare reportsProgress?: boolean;
 	declare registeredThrough?: number;
+	declare unresumableThrough?: number;
 	/**
 	 * With no `registeredThrough`: an exclusive start that skips no local key reserved (LMDB: committed) when it
 	 * registered or later.
@@ -504,7 +502,238 @@ function detachKeySubscriptions(keySubscriptions) {
 	if (tableSubscriptions) {
 		// TODO: Handle cleanup of wildcard
 		tableSubscriptions.delete(keySubscriptions.key);
+		if (typeof keySubscriptions.key === 'symbol') detachIdPattern(tableSubscriptions, keySubscriptions);
 		if (tableSubscriptions.size === 0) delete tableSubscriptions.envs[tableSubscriptions.tableId];
+	}
+}
+function deliverToSubscriptions(
+	keySubscriptions: any,
+	length: number,
+	recordId: Id,
+	auditRecord: any,
+	timestamp: number,
+	txnKey: number,
+	ancestorLevel: number,
+	subscribersWithTxns: any[] | undefined
+): any[] | undefined {
+	keySubscriptions.traversals++;
+	try {
+		for (let i = 0; i < length; i++) {
+			const subscription = keySubscriptions[i];
+			if (!subscription.subscriptions) continue;
+			if (
+				ancestorLevel > 0 && // only ancestors if the subscription is for ancestors (and apply onlyChildren filtering as necessary)
+				!(subscription.includeDescendants && !(subscription.onlyChildren && ancestorLevel > 1))
+			)
+				continue;
+			if (!subscription.ungated && subscription.startTime >= timestamp) {
+				continue;
+			}
+			try {
+				let beginTxn;
+				if (subscription.supportsTransactions && subscription.txnInProgress !== txnKey) {
+					// if the subscriber supports transactions, we mark this as the beginning of a new transaction
+					// tracking the subscription so that we can delimit the transaction on next transaction
+					// (with a beginTxn flag, which may be on an endTxn event)
+					beginTxn = true;
+					if (!subscription.txnInProgress) {
+						// if first txn for subscriber of this cycle, add to the transactional subscribers that we are tracking
+						if (!subscribersWithTxns) subscribersWithTxns = [subscription];
+						else subscribersWithTxns.push(subscription);
+					}
+					subscription.txnInProgress = txnKey;
+				}
+				subscription.listener(recordId, auditRecord, timestamp, beginTxn);
+			} catch (error) {
+				warn(error);
+			}
+		}
+	} finally {
+		endTraversal(keySubscriptions);
+	}
+	return subscribersWithTxns;
+}
+
+function joinKeySubscriptions(tableSubscriptions: any, key: unknown, subscription: Subscription) {
+	let subscriptions: any = tableSubscriptions.get(key);
+	if (subscriptions) subscriptions.push(subscription);
+	else {
+		tableSubscriptions.set(key, (subscriptions = [subscription]));
+		subscriptions.tables = tableSubscriptions;
+		subscriptions.key = key;
+		subscriptions.traversals = 0;
+		subscriptions.hasEnded = false;
+	}
+	subscription.subscriptions = subscriptions;
+	return subscriptions;
+}
+
+/**
+ * Moves a subscription that `addSubscription` returned to delivery by an MQTT-style pattern over the levels of its
+ * record ids (`site/+/temp`, `site/+/temp/#`), so the key walk hands it only the records the pattern matches.
+ * The caller vouches that a table's own `subscribe()` (`isTableSubscribe`) made the subscription for the instance the
+ * dispatch resolved (`RESOLVED_SUBSCRIBER`): that hands on every event as the record it was stored as, which a pattern
+ * over the stored ids matches, while an override may not (a narrowed target, a filter, rewritten events).
+ */
+export function routeByIdPattern(subscription: unknown, pattern: string): boolean {
+	// an event filter would no longer see the records the pattern skips, and could fail the stream on one
+	if (
+		!(subscription instanceof Subscription) ||
+		!subscription.includeDescendants ||
+		subscription.onlyChildren ||
+		subscription.state?.allowsEvent
+	)
+		return false;
+	const from = subscription.subscriptions;
+	// topic levels can not contain U+0000, which keeps the bound values IdPatternGroup joins with it distinct
+	if (!from || from.traversals > 0 || pattern.includes('\0')) return false;
+	const prefixKey = patternPrefixKey(pattern);
+	if (prefixKey === undefined || (from.key ?? null) !== prefixKey) return false;
+	// from the end, where a new subscription was appended; a proxy passes instanceof but is not what the bucket holds
+	const index = from.lastIndexOf(subscription);
+	if (index === -1) return false;
+	const tableSubscriptions = from.tables;
+	const groups: Map<string | null, IdPatternGroup> = (tableSubscriptions.idPatterns ??= new Map());
+	let group = groups.get(prefixKey);
+	if (!group) groups.set(prefixKey, (group = new IdPatternGroup()));
+	const key = group.keyFor(pattern);
+	const added = !tableSubscriptions.has(key);
+	const to = joinKeySubscriptions(tableSubscriptions, key, subscription);
+	if (added) group.add(pattern, to);
+	// joined first, so leaving the last bucket of the table does not drop the table's subscriptions
+	from.splice(index, 1);
+	if (from.length === 0) detachKeySubscriptions(from);
+	return true;
+}
+
+function patternPrefixKey(pattern: string): string | null | undefined {
+	const levels = pattern.split('/');
+	const firstWildcard = levels.indexOf('+');
+	if (firstWildcard === -1) return;
+	return firstWildcard === 0 ? null : levels.slice(0, firstWildcard).join('/') + '/';
+}
+
+function idLevels(id: Id): unknown[] | undefined {
+	if (Array.isArray(id)) return id;
+	if (typeof id === 'string' && id.indexOf('/') > -1) return id.split('/');
+}
+
+interface PatternShape {
+	bound: number[];
+	depth: number;
+	prefix: boolean;
+	buckets: Map<string, any>;
+}
+
+function patternShape(pattern: string) {
+	const levels = pattern.split('/');
+	const prefix = levels[levels.length - 1] === '#';
+	if (prefix) levels.length--;
+	const bound: number[] = [];
+	for (let i = 0; i < levels.length; i++) if (levels[i] !== '+') bound.push(i);
+	return {
+		name: bound.join(',') + '|' + levels.length + (prefix ? '#' : ''),
+		bound,
+		depth: levels.length,
+		prefix,
+		values: bound.map((index) => levels[index]).join('\0'),
+	};
+}
+
+/**
+ * The pattern subscriptions under one fixed prefix, which the key walk visits at that prefix's key. Patterns that
+ * leave the same levels unbound share a shape, which keys them by their bound levels' values, so a record finds the
+ * subscriptions it matches with one Map lookup per shape; filtering every subscriber under the prefix would cost
+ * every one of them per record.
+ */
+class IdPatternGroup {
+	readonly #keys = new Map<string, symbol>();
+	readonly #shapes = new Map<string, PatternShape>();
+
+	/** A Symbol, so no record id's key walk reaches the pattern's subscribers. */
+	keyFor(pattern: string): symbol {
+		let key = this.#keys.get(pattern);
+		if (!key) this.#keys.set(pattern, (key = Symbol(pattern)));
+		return key;
+	}
+
+	add(pattern: string, keySubscriptions: any) {
+		const { name, bound, depth, prefix, values } = patternShape(pattern);
+		let shape = this.#shapes.get(name);
+		if (!shape) this.#shapes.set(name, (shape = { bound, depth, prefix, buckets: new Map() }));
+		shape.buckets.set(values, keySubscriptions);
+	}
+
+	remove(pattern: string, keySubscriptions: any): boolean {
+		if (this.#keys.get(pattern) === keySubscriptions.key) this.#keys.delete(pattern);
+		const { name, values } = patternShape(pattern);
+		const shape = this.#shapes.get(name);
+		if (shape?.buckets.get(values) === keySubscriptions) {
+			shape.buckets.delete(values);
+			if (shape.buckets.size === 0) this.#shapes.delete(name);
+		}
+		return this.#keys.size === 0;
+	}
+
+	/** The buckets the record's levels match, each with its length, held from traversal; deliverMatches releases them. */
+	collect(levels: unknown[]): any[] | undefined {
+		let matched: any[] | undefined;
+		for (const shape of this.#shapes.values()) {
+			if (shape.prefix ? levels.length < shape.depth : levels.length !== shape.depth) continue;
+			let values = '';
+			let comparable = true;
+			for (let i = 0; i < shape.bound.length; i++) {
+				const level = levels[shape.bound[i]];
+				if (typeof level !== 'string') {
+					comparable = false;
+					break;
+				}
+				values = i === 0 ? level : values + '\0' + level;
+			}
+			if (!comparable) continue;
+			const keySubscriptions = shape.buckets.get(values);
+			if (!keySubscriptions) continue;
+			keySubscriptions.traversals++;
+			(matched ??= []).push(keySubscriptions, keySubscriptions.length);
+		}
+		return matched;
+	}
+}
+
+function deliverMatches(
+	matched: any[],
+	recordId: Id,
+	auditRecord: any,
+	timestamp: number,
+	txnKey: number,
+	subscribersWithTxns: any[] | undefined
+): any[] | undefined {
+	try {
+		for (let i = 0; i < matched.length; i += 2) {
+			subscribersWithTxns = deliverToSubscriptions(
+				matched[i],
+				matched[i + 1],
+				recordId,
+				auditRecord,
+				timestamp,
+				txnKey,
+				0,
+				subscribersWithTxns
+			);
+		}
+	} finally {
+		for (let i = 0; i < matched.length; i += 2) endTraversal(matched[i]);
+	}
+	return subscribersWithTxns;
+}
+
+function detachIdPattern(tableSubscriptions: any, keySubscriptions: any) {
+	const pattern = keySubscriptions.key.description;
+	const prefixKey = patternPrefixKey(pattern) ?? null;
+	const groups: Map<string | null, IdPatternGroup> | undefined = tableSubscriptions.idPatterns;
+	if (groups?.get(prefixKey)?.remove(pattern, keySubscriptions)) {
+		groups.delete(prefixKey);
+		if (groups.size === 0) tableSubscriptions.idPatterns = undefined;
 	}
 }
 const ACTIONS_OF_INTEREST = ['put', 'patch', 'delete', 'message', 'invalidate'];
@@ -517,35 +746,34 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 	// If no real subscribers are attached, skip the iteration. The reusable iterator preserves its
 	// position and will pick up from where we left it once a subscriber is added.
 	if (!subscriptions.activeCount) {
+		const continuation = subscriptions.passYielded;
 		subscriptions.pendingTxnSubscribers = null; // discard any carry-over from a yielded run
 		subscriptions.passYielded = false;
 		if (allowYield) subscriptions.notifyScheduled = false;
+		// a continuation's entry already woke for the commit that scheduled it
+		if (!subscriptions.sameThread && (!continuation || subscriptions.wakeOwed)) {
+			subscriptions.wakeOwed = false;
+			wakeCommitWaiters(subscriptions.auditStore);
+		}
 		return;
 	}
 	const auditStore = subscriptions.auditStore;
-	nextTransaction(auditStore);
+	subscriptions.wakeOwed = false;
+	if (auditStore.nextTransaction) wakeCommitWaiters(auditStore);
+	else resetReadSnapshot(auditStore);
 	// A commit notification can arrive while or after its store closes (LMDB flushes pending writes during close and
 	// delivers the notification from native code). This store's subscriptions end when the database reopens; reading
 	// it now throws out of setImmediate, and on LMDB arms a read-txn reset timer that throws again.
-	const status = auditStore.rootStore?.status;
-	if (status === 'closing' || status === 'closed') {
+	if (storeClosing(auditStore)) {
 		subscriptions.pendingTxnSubscribers = null;
 		subscriptions.passYielded = false;
 		if (allowYield) subscriptions.notifyScheduled = false;
 		return;
 	}
-	auditStore.resetReadTxn?.();
 	// subscribersWithTxns is carried across batches so the end_txn signal fires only once the
 	// iterator truly drains, not at each yield point.
 	let subscribersWithTxns = subscriptions.pendingTxnSubscribers;
-	if (!auditLogIterable) {
-		// rocksdb will pass this in, but with lmdb, we have to re-create the iterable
-		auditLogIterable = auditStore.getRange({
-			start: subscriptions.lastTxnTime,
-			exclusiveStart: true,
-		});
-	}
-	const iterator = auditLogIterable[Symbol.iterator]?.() ?? auditLogIterable;
+	let iterator;
 	let processed = 0;
 	let yielded = false;
 	let iteratorFailed = false;
@@ -557,6 +785,19 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 	subscriptions.dispatching = true;
 	subscriptions.passYielded = false;
 	try {
+		try {
+			if (!auditLogIterable)
+				auditLogIterable = auditStore.getRange({
+					start: subscriptions.lastTxnTime,
+					exclusiveStart: true,
+				});
+			iterator = auditLogIterable[Symbol.iterator]?.() ?? auditLogIterable;
+		} catch (error) {
+			if (registrationDrain) throw error;
+			warn('Audit log iterator failed during broadcast; stopping this pass', error);
+			if (trackProgress) stopProgress(subscriptions);
+			return; // before end_txn: open transactions finish in a later pass
+		}
 		if (freshPass) {
 			if (trackProgress) captureCeiling(subscriptions, auditStore);
 			else subscriptions.passCeiling = undefined;
@@ -606,48 +847,43 @@ function notifyFromTransactionData(subscriptions, auditLogIterable?, allowYield 
 					// TODO: How to handle invalidation
 					let matchingKey = keyArrayToString(recordId);
 					let ancestorLevel = 0;
+					const idPatterns: Map<string | null, IdPatternGroup> | undefined = tableSubscriptions.idPatterns;
+					let levels: unknown[] | null | undefined;
 					do {
 						// we iterate through the key hierarchy, notifying all subscribers for each key,
 						// so for an id like resource/foo/bar, we notify subscribers for resource/foo/bar, resource/foo/, resource/, and the root (null)
 						// this allows for efficient subscriptions to children ids/topics
+						// this key's pattern matches are taken before its listeners run, so a pattern one of them registers
+						// starts with the next record, as a subscription one of them adds to this key's bucket does
+						let matched: any[] | undefined;
+						if (idPatterns !== undefined) {
+							const patternGroup = idPatterns.get(matchingKey);
+							if (patternGroup !== undefined && (levels ??= idLevels(recordId) ?? null) !== null) {
+								matched = patternGroup.collect(levels);
+							}
+						}
 						const keySubscriptions = tableSubscriptions.get(matchingKey);
 						if (keySubscriptions) {
-							keySubscriptions.traversals++;
-							try {
-								// a subscriber added during this walk starts with the next record
-								for (let i = 0, length = keySubscriptions.length; i < length; i++) {
-									const subscription = keySubscriptions[i];
-									if (!subscription.subscriptions) continue;
-									if (
-										ancestorLevel > 0 && // only ancestors if the subscription is for ancestors (and apply onlyChildren filtering as necessary)
-										!(subscription.includeDescendants && !(subscription.onlyChildren && ancestorLevel > 1))
-									)
-										continue;
-									if (!subscription.ungated && subscription.startTime >= timestamp) {
-										continue;
-									}
-									try {
-										let beginTxn;
-										if (subscription.supportsTransactions && subscription.txnInProgress !== txnKey) {
-											// if the subscriber supports transactions, we mark this as the beginning of a new transaction
-											// tracking the subscription so that we can delimit the transaction on next transaction
-											// (with a beginTxn flag, which may be on an endTxn event)
-											beginTxn = true;
-											if (!subscription.txnInProgress) {
-												// if first txn for subscriber of this cycle, add to the transactional subscribers that we are tracking
-												if (!subscribersWithTxns) subscribersWithTxns = [subscription];
-												else subscribersWithTxns.push(subscription);
-											}
-											subscription.txnInProgress = txnKey;
-										}
-										subscription.listener(recordId, auditRecord, timestamp, beginTxn);
-									} catch (error) {
-										warn(error);
-									}
-								}
-							} finally {
-								endTraversal(keySubscriptions);
-							}
+							subscribersWithTxns = deliverToSubscriptions(
+								keySubscriptions,
+								keySubscriptions.length,
+								recordId,
+								auditRecord,
+								timestamp,
+								txnKey,
+								ancestorLevel,
+								subscribersWithTxns
+							);
+						}
+						if (matched !== undefined) {
+							subscribersWithTxns = deliverMatches(
+								matched,
+								recordId,
+								auditRecord,
+								timestamp,
+								txnKey,
+								subscribersWithTxns
+							);
 						}
 						if (matchingKey == null) break;
 						const lastSlash = matchingKey.lastIndexOf?.('/', matchingKey.length - 2);
@@ -802,8 +1038,34 @@ function nextTransaction(auditStore) {
 	auditStore.nextTransaction.resolve = nextResolve;
 }
 
+/** A standalone legacy LMDB audit root has no `rootStore`. */
+function storeStatus(auditStore): string | undefined {
+	return auditStore && (auditStore.rootStore ?? auditStore).status;
+}
+
+function storeClosing(auditStore): boolean {
+	const status = storeStatus(auditStore);
+	return status === 'closing' || status === 'closed';
+}
+
+function resetReadSnapshot(auditStore) {
+	if (!auditStore.resetReadTxn || storeClosing(auditStore)) return;
+	// callers are native callbacks and scheduled passes, which must still wake and scan
+	try {
+		auditStore.resetReadTxn();
+	} catch (error) {
+		warn('Could not reset the read snapshot', error);
+	}
+}
+
+function wakeCommitWaiters(auditStore) {
+	if (!auditStore?.nextTransaction) return;
+	resetReadSnapshot(auditStore);
+	nextTransaction(auditStore);
+}
+
 export function whenNextTransaction(auditStore) {
-	if (!auditStore.nextTransaction) {
+	if (!auditStore.hasSubscriptionCommitListener)
 		addSubscription(
 			{
 				primaryStore: auditStore,
@@ -814,6 +1076,10 @@ export function whenNextTransaction(auditStore) {
 			0,
 			{ scope: 'full-database' }
 		);
+	if (!auditStore.hasSubscriptionCommitListener) throw closingError(auditStore, auditStore.path);
+	if (!auditStore.nextTransaction) {
+		// a commit announced before this first wait woke nothing, so nothing reset the snapshot for it
+		resetReadSnapshot(auditStore);
 		nextTransaction(auditStore);
 	}
 	return auditStore.nextTransaction;

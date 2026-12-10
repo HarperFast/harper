@@ -714,8 +714,9 @@ describe('Secondary-index range select', function () {
 			}
 		});
 
-		it('yields between overflow entries a covered scan rejects', async function () {
+		it('yields on the event-loop budget between overflow entries a covered scan rejects', async function () {
 			let scanning = true;
+			const ENTRIES = 3000;
 			const Long = table({
 				table: 'IndexRangeCoveredYieldTest',
 				database: 'test',
@@ -725,7 +726,9 @@ describe('Secondary-index range select', function () {
 				],
 			});
 			try {
-				for (let id = 1; id <= 20; id++) await Long.put(id, { value: ['e'.repeat(300) + id] });
+				let last;
+				for (let id = 1; id <= ENTRIES; id++) last = Long.put(id, { value: ['e'.repeat(300) + id] });
+				await last;
 				let turns = 0;
 				const tick = () => {
 					turns++;
@@ -739,7 +742,9 @@ describe('Secondary-index range select', function () {
 						select,
 					});
 					assert.deepStrictEqual(result, []);
-					assert.ok(turns - before >= 10, `the scan yielded ${turns - before} times across 20 rejected entries`);
+					const yielded = turns - before;
+					assert.ok(yielded >= 2, `the scan yielded ${yielded} times across ${ENTRIES} rejected entries`);
+					assert.ok(yielded < ENTRIES / 10, `the scan yielded ${yielded} times, close to once per rejected entry`);
 				}
 			} finally {
 				scanning = false;

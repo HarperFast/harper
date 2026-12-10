@@ -117,6 +117,53 @@ the bare message until harper#2703, so the same error carried an error code on t
 REST settles a credential rejection _before_ its route lookup, so a rejected client gets the unauthorized
 close rather than `1011 No resource was found` — which would otherwise disclose whether the resource exists.
 
+### A connection the server has not admitted costs only bounded bytes (`webSocketAdmission.ts`)
+
+`server/http.ts` hands a WebSocket to its listeners with the HTTP chain still pending, and frames
+arrive from then on. Until the chain settles they belong to no principal, and `ws` keeps emitting
+`message` after `ws.close()` until the peer answers the close frame or its 30 s close timeout ends.
+A peer that ignored the close therefore filled REST's incoming queue and ended the worker with
+`ERR_WORKER_OUT_OF_MEMORY`. These rules follow, for REST and MQTT-over-WebSocket alike:
+
+- Frames before the verdict are counted by `preVerdictBudget()` and the connection is closed with
+  1009 past it. Both listeners hold them raw (`heldFrames`) and hand them on only at admission: no
+  unauthenticated byte reaches a REST deserializer, and no MQTT packet is parsed into a handler that
+  waits on the verdict, which would cost far more than its bytes. The listener is swapped at
+  admission, so an admitted message pays nothing for the gate. MQTT's `onSocket` is given the
+  principal then (`setUser`), so no packet handler ever waits on it.
+- An admitted MQTT connection is still no session until its CONNECT is accepted, and one message
+  can hold millions of packets. `handlePacket` (`server/mqtt.ts`, TCP and WebSocket alike) refuses
+  before its first `await`, so in the turn that parsed it: any packet with no CONNECT before it, any
+  packet behind a CONNECT that made no session (refused, or still checking its credentials), and a
+  second CONNECT (each would start a credential check). Packets behind a CONNECT whose session is
+  being set up wait on it, at most `MAX_PACKETS_BEFORE_SESSION` of them, and a connection refused
+  meanwhile clears its session so they find none. `refuse()` stops the parser mid-message, so the rest is never parsed, and a CONNECT refused
+  with a CONNACK closes the socket (`refuseWithConnack`). Bytes are counted per read and
+  capped at `MAX_BYTES_BEFORE_CONNECT` until the session is ready. The state is one variable
+  (`admission`).
+- REST chooses a connection's deserializer once, at its first message, so the path extension's type
+  is resolved (`pathExtensionContentType`) before the held frames are decoded: `connect()` parses
+  the path only afterwards.
+- Every close the two listeners start themselves goes through `closeAndStopReading()`, which removes
+  the message listener and terminates a peer that outlasts `REFUSED_CLOSE_GRACE_MS` or sends more
+  than `REFUSED_MAX_DISCARDED_BYTES`. A bare `ws.close()` there reopens the hole. REST also rechecks
+  `refused` wherever it rechecks `closed`: the socket is CLOSING, not closed, until the peer answers.
+  Closes an MQTT session makes (`closeSocket`: a refused CONNECT, a takeover, a DISCONNECT) and the
+  shutdown close in `server/http.ts` stay bare, so a peer that ignores those is read until `ws`'s
+  own close timeout.
+- A REST frame that fails to decode closes its connection with 1007 and a fixed reason; a throw from
+  a `message` listener is an uncaught exception in the worker. MQTT parse failures terminate
+  (`parseFailed`).
+
+On uWS, `close()` ends the server's side at once and delivers no further message, so the helper
+arms nothing there; uWS itself drops a peer that keeps writing, after its shutdown timeout (about
+16 s measured).
+
+Both budgets count complete messages. The transport assembles a fragmented message first, so an
+unfinished one is bounded by `maxPayload` (`server/http.ts`) and, after a close, by the grace timer.
+
+Pinned by `unitTests/server/webSocketFrameAdmission.test.js`.
+
 ## `serverErrorHandler` skips what `handlePostRequest` already logged (`server/serverHelpers/serverHandlers.ts`)
 
 `handlePostRequest` logs every error it throws, at error level or the error's own higher `fatal`/`notify`, and records it against its request; `serverErrorHandler`, which Fastify calls next with the same request, skips that error. Keep the log in `handlePostRequest` rather than moving it to the handler: `serverErrorHandler` logs an error with no `logLevel` of its own at info, below the default `warn`, so most operation errors would disappear from a default log; and a custom-function route that catches `hdbCore.request()`'s rejection never reaches the handler at all. The record is keyed by request, not by error, so an error object that surfaces again in another request is still logged there.
@@ -138,6 +185,10 @@ Both compressor call sites take their parameters from `brotliOptions(contentType
 ## An event-stream field value is one line (`server/serverHelpers/contentTypes.ts`)
 
 SSE has no escape for a field value: a CR or LF ends the field, so an `event`, `id` or `retry` value carrying one would add fields or a whole event. The `text/event-stream` serializer strips CR/LF from `event` and `id`, writes `retry` only when it is all ASCII digits (a client ignores any other value), and splits `data` into one `data:` line per line. Values are still coerced with `'' + value` (`valueOf` first), not `String()`, so an `event` or `id` without a line break serializes exactly as before; `retry` changes only for values a client ignores. Enforced by the SSE tests in `unitTests/server/serverHelpers/contentTypes.test.js` and the `LineBreakFieldsPayload` case in `integrationTests/server/qa702-sse-event-data.test.ts`.
+
+### Table event-stream ids
+
+**An id a table's event stream issues covers every event before it**: a client resumes from the last one it read. **A checkpoint token reaches the stream only as the subscription's in-band `checkpoint` event**, queued behind what it covers: `liveBoundaries` (`resources/Table.ts`) lets a queued snapshot row hold no boundary, so a `subscription.checkpoint()` called from the serializer could pass rows not yet written. `tableEventSerializer` (`eventStreamIds.ts`) issues a log key as the id only while the client holds no token (it would replace the stronger position), never on a `fromScan` row, not before a checked resume is verified, and not for a key at or below the subscription's `unresumableThrough` (a write keyed before a `reload` marker and committed after it; Infinity once a marker reached the open stream). At such a marker the subscription queues `{ type: 'checkpoint', reloadedAt }`, which gives a client holding a log key the marker's key as its id: the key it holds can be above the marker, since another node's clock can run ahead of this one's, and a resume from it would not read the marker. **A `reload` marker is re-sent on the open stream, which then issues no position**: `prepareTableSubscription` requests `RESENDS_RELOAD_IN_BAND` (`resources/DESIGN.md`). **The token is the `id` of a `harper-checkpoint` event that carries `data`**: Firefox and WebKit record an id only from a block that has data, so an id-only frame leaves their `EventSource` holding the weaker position. On RocksDB a log key carries its `logKeyScope` (`eventStreamResume.ts`), the database generation and table incarnation it is a position in, and is admitted only with the current one; it resumes at `positionBefore(key)`, since every record of a RocksDB transaction shares its key. LMDB has no generation, so its bare key resumes with `checkRetention`, which refuses only a position below the audit floor. **A position that cannot be served is refused (400/409/410) or, once the stream started, ends it with `harper-error` and an empty `id`** (`voidsEventId`): an `EventSource` would otherwise reconnect into the same refusal on every retry. A subscription delivers what it closes with as its last event, so the serializer names that value to `transformIterable` (`isFailure`), which keeps a first-step refusal an HTTP status and still sends the frame of one that fails before its first read. **Only the table's own `connect` and `subscribe`, on the resource the request matched, get any of this**: `resumeTableEventStream` installs a one-shot `PREPARE_DEFAULT_SUBSCRIPTION` (`resources/Resource.ts`) that the default `connect()` calls with the resolved instance, and `isTableSubscribe` identifies the table's method. An override declared as a method, a field or a static, or another table's stream opened with the same request, sees no `checkpoint` events and its ids are never parsed (`unitTests/server/eventStreamResume.test.js`). `eventStreamIds.ts` imports no resource module: `contentTypes.ts` loads it inside the storage layer's import cycle.
 
 ## uWS and PROXY v2 peer-address text is Node's `socket.remoteAddress` text (`server/serverHelpers/peerAddress.ts`)
 

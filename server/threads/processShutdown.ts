@@ -1,3 +1,4 @@
+import { drainMqttBeforeProcessExit } from './mqttProcessShutdown.ts';
 import harperLogger from '../../utility/logging/harper_logger.ts';
 import { beginProcessShutdown, stopWorkersForExit, workers } from './manageThreads.ts';
 
@@ -10,8 +11,9 @@ export function registerMainThreadShutdown(shutdown: ThreadShutdown): void {
 }
 
 // storage closes afterwards, in the process 'exit' listeners
-export function shutdownProcess(exitDeadline: number): Promise<unknown> {
+export async function shutdownProcess(exitDeadline: number): Promise<unknown> {
 	beginProcessShutdown();
+	await drainMqttBeforeProcessExit(exitDeadline);
 	return Promise.allSettled([
 		stopWorkersForExit(exitDeadline),
 		Promise.resolve().then(() => mainThreadShutdown?.(exitDeadline)),

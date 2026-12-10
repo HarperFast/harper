@@ -215,7 +215,7 @@ type WsListener = (ws: WebSocket, request: Request, chainCompletion: Promise<voi
 
 | Parameter         | Description                                                                                                               |
 | ----------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `ws`              | [`WebSocket`](https://github.com/websockets/ws/blob/main/doc/ws.md#class-websocket) instance                              |
+| `ws`              | [`WebSocket`](https://github.com/websockets/ws/blob/master/doc/ws.md#class-websocket) instance                            |
 | `request`         | Harper `Request` object from the upgrade event                                                                            |
 | `chainCompletion` | `Promise` that resolves when the HTTP request chain finishes. Await before sending to ensure the HTTP request is handled. |
 | `next`            | Continue chain: `next(ws, request, chainCompletion)`                                                                      |
@@ -319,6 +319,10 @@ server.getUser(username: string): Promise<User>
 Returns the user object for the given username without verifying credentials. Use for authorization checks when the user is already authenticated.
 
 When a client certificate names the user and `server.getUser` is overridden, Harper authenticates the request or MQTT connection with a shallow copy of a plain-object result whose own properties are all enumerable: its own getters are read once, and later changes to the returned object's top-level properties do not reach it. Any other object, such as a class instance, is used as returned and gets no certificate exemption from the live-subscription role check.
+
+An override that returns a user whose `username` has an `hdb_user` record must return it with that record's role. Live subscriptions (MQTT, WebSocket, SSE) and MCP sessions re-authorize such a user by reading its record by name, so from then on the stored role governs them, not the role the override returned. When an override returns a stored name with a different role id on an MQTT, HTTP Basic or Bearer-validator login, Harper logs a warning naming both roles.
+
+To give a user a role of the override's own, return it under a name that no `hdb_user` record has, or had within [`logging.auditRetention`](../logging/configuration.md#loggingauditretention). After an MQTT, HTTP Basic or Bearer-validator login, Harper then keeps that user as the override returned it, unless it was returned for a different login name and either that login name has (or had within the same period) an `hdb_user` record, or `hdb_user` is not audited (see [`logging.auditLog`](../logging/configuration.md#loggingauditlog)).
 
 ---
 

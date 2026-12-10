@@ -14,7 +14,13 @@
  * returns a JSON-RPC `-32700` frame instead. See #1317 S1.)
  */
 import type { ServerResponse } from 'node:http';
-import { handleMcpRequest, type McpProfile, type NormRequest } from '../transport.ts';
+import {
+	handleMcpRequest,
+	mcpOriginRefusal,
+	type McpProfile,
+	type NormRequest,
+	type NormResponse,
+} from '../transport.ts';
 import { toSseStream, type SseFrameSource } from '../sse.ts';
 import { clientAddressOf } from '../../../security/networkAccess.ts';
 
@@ -99,22 +105,38 @@ export function createFastifyHandler(profile: McpProfile) {
 			return;
 		}
 
-		reply.code(res.status);
-		for (const [name, value] of Object.entries(res.headers)) {
-			reply.header(name, value);
-		}
-
-		if (res.jsonBody !== undefined) {
-			if (!res.headers['Content-Type'] && !res.headers['content-type']) {
-				reply.header('Content-Type', 'application/json');
-			}
-			reply.send(res.jsonBody);
-			return;
-		}
-
-		// 202/204/4xx with empty body.
-		reply.send();
+		send(reply, res);
 	};
+}
+
+/**
+ * A route `onRequest` hook that answers a refused Origin with 403. `onRequest` runs before the route's
+ * `preValidation` authentication, so a refused Origin is never answered 401 (MCP 2025-11-25).
+ */
+export function createFastifyOriginGuard(profile: McpProfile) {
+	return function mcpOriginGuard(request: FastifyLikeRequest, reply: FastifyLikeReply, done: () => void): void {
+		const origin = request.headers.origin;
+		const refused = mcpOriginRefusal(profile, Array.isArray(origin) ? origin[0] : origin);
+		if (refused) send(reply, refused);
+		else done();
+	};
+}
+
+function send(reply: FastifyLikeReply, res: NormResponse): void {
+	reply.code(res.status);
+	for (const [name, value] of Object.entries(res.headers)) {
+		reply.header(name, value);
+	}
+
+	if (res.jsonBody !== undefined) {
+		if (!res.headers['Content-Type'] && !res.headers['content-type']) {
+			reply.header('Content-Type', 'application/json');
+		}
+		reply.send(res.jsonBody);
+		return;
+	}
+
+	reply.send();
 }
 
 function normalizeHeaders(headers: Record<string, string | string[] | undefined>): Record<string, string | undefined> {

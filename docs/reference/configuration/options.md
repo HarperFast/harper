@@ -39,7 +39,7 @@ http:
 
 - `sessionAffinity` — Route requests from same client to same worker thread (`ip` or header name)
 - `compressionThreshold` — Response size threshold (bytes) for Brotli compression; `0` disables compression; _Default_: `0`
-- `cors` — Enable CORS; _Default_: `true`
+- `cors` — Enable CORS; _Default_: `false` (`harper install` writes `true` in dev mode and `false` in prod mode)
 - `corsAccessList` — Allowed origins for CORS requests. From v5.4.0, an entry such as `https://*.app.example.com` allows any one label in place of `*`; see [`http.corsAccessList`](../http/configuration.md#httpcorsaccesslist)
 - `corsAccessControlAllowHeaders` — `Access-Control-Allow-Headers` value for OPTIONS preflight
 - `headersTimeout` — Max wait for complete HTTP headers (ms); _Default_: `60000`
@@ -175,7 +175,7 @@ authentication:
   refreshTokenTimeout: 30d
 ```
 
-- `authorizeLocal` — Auto-authorize loopback requests as superuser; _Default_: `true`. From v5.4.0, these requests run as the built-in [`local` user](../security/configuration.md#local-request-identity).
+- `authorizeLocal` — Auto-authorize loopback requests as superuser; _Default_: `false` (`harper install` writes `true` in dev mode and `false` in prod mode; `harper dev` turns it on when the setting is absent). From v5.4.0, these requests run as the built-in [`local` user](../security/configuration.md#local-request-identity).
 - `cacheTTL` — Session cache duration (ms); _Default_: `30000`
 - `enableSessions` — Cookie-based sessions; _Default_: `true`
 - `operationTokenTimeout` — Access token lifetime; _Default_: `1d`
@@ -200,7 +200,7 @@ operationsApi:
 
 - `componentFile.maxSize` — Maximum file size in bytes returned by `get_component_file`. Requests for files larger than this limit are rejected with HTTP 413. _Default_: `5242880` (5 MB)
 - `network.cors` / `network.corsAccessList` — CORS settings. `network.corsAccessList` takes the same entries as [`http.corsAccessList`](../http/configuration.md#httpcorsaccesslist)
-- `network.domainSocket` — Unix socket path for CLI communication; _Default_: `<rootPath>/hdb/operations-server`
+- `network.domainSocket` — Unix socket path for CLI communication; _Default_: `<rootPath>/operations-server`
 - `network.headersTimeout` / `network.keepAliveTimeout` / `network.timeout` — Timeout settings (ms)
 - `network.port` — Operations API port; _Default_: `9925`
 - `network.securePort` — HTTPS port; _Default_: `null`
@@ -431,6 +431,41 @@ Set `enabled: false` or remove the block to stop operator collection and export.
 The interval controls periodic live sampling. Successful handle closes also collect final counters, so it does not cap total snapshot or export frequency. Qualify reader churn as well as index count and sampling cadence.
 
 See [Full-text analytics](../analytics/overview.md#full-text-analytics) for fields, cumulative-counter interpretation and collection costs.
+
+---
+
+## `status`
+
+<VersionBadge version="v5.4.0" />
+
+Health checks that report disk, memory and CPU use as the `system.disk`, `system.memory` and `system.cpu` statuses in [`get_status`](../operations-api/operations.md#component-status). They run on the main thread once the shared HTTP listeners and the shared worker threads are ready, which can be before an isolated application finishes loading. Health checks are on by default; add only the settings you want to change:
+
+```yaml
+status:
+  healthChecks:
+    intervalSeconds: 30
+    thresholds:
+      disk:
+        warning: 70
+```
+
+- `healthChecks.enabled` — Run the health checks; _Default_: `true`
+- `healthChecks.intervalSeconds` — Seconds to wait after one round of checks finishes before starting the next, from `1` to `2147483`; _Default_: `60`
+- `healthChecks.thresholds.disk` — Percent used at which `system.disk` becomes `warning` and `error`; _Default_: `warning: 80`, `error: 95`
+- `healthChecks.thresholds.memory` — The same for `system.memory`; _Default_: `warning: 80`, `error: 95`
+- `healthChecks.thresholds.cpu` — The same for `system.cpu`; _Default_: `warning: 85`, `error: 95`
+
+Each threshold must be from `0` to `100`, and `warning` must not be above `error`, counting the default for a side you leave out. A value that breaks either rule is a configuration error, and Harper does not start. Changes take effect on restart.
+
+Each check measures against the limit described below, and its `warning` or `error` message labels the measurement, such as `Disk (quota) at 84.2% utilization`:
+
+| Check    | Measures                                                                                                                                                                                                                                                                                                                                                |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `disk`   | Space used where the storage path is, against the storage quota when a current one is reported for that path (`quota`), otherwise against the filesystem (`filesystem`)                                                                                                                                                                                 |
+| `memory` | With a memory limit below the host's memory, the cgroup v2 working set (usage less inactive file cache) against that limit (`cgroup working set`). If that accounting cannot be read, Harper's own resident memory against the limit (`process RSS`). With no limit, used memory against the host's total (`Memory`)                                    |
+| `cpu`    | In a cgroup v2 with a CPU quota or a CPU set smaller than the host, use against the smaller of the two, taking the highest across nested cgroups that have such a limit, each against its own; labelled `CPU (cgroup quota)` when any quota is set and `CPU (cgroup affinity)` otherwise. With neither, or under cgroup v1, host CPU use (`CPU (host)`) |
+
+A status returns to `healthy` at the next check below the warning threshold. A check that cannot read its value, or does not finish within the interval (at most 30 seconds), sets its status to `warning` with the message `Health check unavailable` or `Health check timed out`.
 
 ---
 

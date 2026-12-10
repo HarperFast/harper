@@ -2,7 +2,7 @@
 
 require('../testUtils');
 const assert = require('node:assert');
-const alasql = require('alasql');
+const { parse: parseSql } = require('#src/sqlTranslator/parser/parser');
 const { setupTestDBPath } = require('../testUtils');
 const { table } = require('#src/resources/databases');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
@@ -131,9 +131,7 @@ describe('SQL predicates over falsy, blank and NaN values', function () {
 	});
 
 	async function reseed() {
-		let last;
-		for (const record of SEED) last = T.put({ ...record });
-		await last;
+		await Promise.all(SEED.map((record) => T.put({ ...record })));
 		if (T.indexingOperation) await T.indexingOperation;
 	}
 
@@ -394,7 +392,7 @@ describe('SQL join predicates over falsy and NaN values', function () {
 	}
 
 	function joinStrategies(text) {
-		const plan = optimize(buildLogicalPlan(bind(normalizeStatement(alasql.parse(text).statements[0], 'select'), {})));
+		const plan = optimize(buildLogicalPlan(bind(normalizeStatement(parseSql(text).statements[0], 'select'), {})));
 		const strategies = [];
 		(function walk(node) {
 			if (node.kind === 'Join') strategies.push(node.strategy);

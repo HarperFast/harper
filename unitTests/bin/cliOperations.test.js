@@ -574,6 +574,7 @@ describe('cliOperations', () => {
 			packageComponentModule.scanPackageDirectory = async () => ({
 				totalSize: fakeTarball.length,
 				danglingSymlinks: [],
+				localEnvFiles: [],
 			});
 			packageComponentModule.packageDirectory = async () => fakeTarball;
 
@@ -788,6 +789,8 @@ describe('cliOperations', () => {
 
 	describe('"Harper is not running" messaging (harper#658)', () => {
 		const NOT_RUNNING_MESSAGE = 'Harper is not running. Use `harperdb run` (or `harperdb start`) to start it.';
+		const UNREACHABLE_MESSAGE =
+			'Harper is running (pid 12345), but its Operations API domain socket could not be reached; it may be starting or stopping, or `operationsApi.network.domainSocket` is disabled.';
 
 		let originalGetHdbPid;
 		let originalInitConfig;
@@ -840,8 +843,20 @@ describe('cliOperations', () => {
 			assert.ok(consoleErrors.includes(NOT_RUNNING_MESSAGE));
 		});
 
-		it('shows the friendly message (and non-zero exit) when the domain socket file is missing', async () => {
+		it('says a running Harper is unreachable (and exits non-zero) when the domain socket file is missing', async () => {
 			configUtilsModule.getConfigPath = () => path.join(testDir, 'no-such-operations-server.sock');
+
+			await assert.rejects(() => cliOperationsModule.cliOperations({ operation: 'status' }, true), ProcessExitSignal);
+
+			assert.strictEqual(exitCode, 1);
+			assert.ok(consoleErrors.includes(UNREACHABLE_MESSAGE));
+			assert.ok(!consoleErrors.includes(NOT_RUNNING_MESSAGE));
+		});
+
+		it('shows the friendly message when the domain socket file is missing and the pid has exited', async () => {
+			configUtilsModule.getConfigPath = () => path.join(testDir, 'no-such-operations-server.sock');
+			let pidChecks = 0;
+			processManagementModule.getHdbPid = () => (pidChecks++ === 0 ? 12345 : undefined);
 
 			await assert.rejects(() => cliOperationsModule.cliOperations({ operation: 'status' }, true), ProcessExitSignal);
 
@@ -849,7 +864,7 @@ describe('cliOperations', () => {
 			assert.ok(consoleErrors.includes(NOT_RUNNING_MESSAGE));
 		});
 
-		it('shows the friendly message (and non-zero exit) for a local ECONNREFUSED', async () => {
+		it('says a running Harper is unreachable (and exits non-zero) for a local ECONNREFUSED', async () => {
 			commonUtilsModule.httpRequest = async () => {
 				const err = new Error('connect ECONNREFUSED /fake/operations-server.sock');
 				err.code = 'ECONNREFUSED';
@@ -859,11 +874,11 @@ describe('cliOperations', () => {
 			await assert.rejects(() => cliOperationsModule.cliOperations({ operation: 'status' }, true), ProcessExitSignal);
 
 			assert.strictEqual(exitCode, 1);
-			assert.ok(consoleErrors.includes(NOT_RUNNING_MESSAGE));
+			assert.ok(consoleErrors.includes(UNREACHABLE_MESSAGE));
 			assert.ok(!consoleErrors.some((line) => line.includes('ECONNREFUSED')));
 		});
 
-		it('shows the friendly message (and non-zero exit) for a local ENOENT (stale/missing socket)', async () => {
+		it('says a running Harper is unreachable (and exits non-zero) for a local ENOENT (stale/missing socket)', async () => {
 			commonUtilsModule.httpRequest = async () => {
 				const err = new Error('ENOENT: no such file or directory, connect /fake/operations-server.sock');
 				err.code = 'ENOENT';
@@ -873,7 +888,7 @@ describe('cliOperations', () => {
 			await assert.rejects(() => cliOperationsModule.cliOperations({ operation: 'status' }, true), ProcessExitSignal);
 
 			assert.strictEqual(exitCode, 1);
-			assert.ok(consoleErrors.includes(NOT_RUNNING_MESSAGE));
+			assert.ok(consoleErrors.includes(UNREACHABLE_MESSAGE));
 			assert.ok(!consoleErrors.some((line) => line.includes('ENOENT')));
 		});
 
@@ -891,6 +906,7 @@ describe('cliOperations', () => {
 
 			assert.strictEqual(exitCode, 1);
 			assert.ok(!consoleErrors.includes(NOT_RUNNING_MESSAGE));
+			assert.ok(!consoleErrors.includes(UNREACHABLE_MESSAGE));
 			assert.ok(consoleErrors.some((line) => line.includes('error: Failed to connect to Harper (ECONNREFUSED)')));
 		});
 
@@ -915,6 +931,8 @@ describe('cliOperations', () => {
 
 	describe('local packaging errors are not misclassified as "Harper is not running" (PR #1808)', () => {
 		const NOT_RUNNING_MESSAGE = 'Harper is not running. Use `harperdb run` (or `harperdb start`) to start it.';
+		const UNREACHABLE_MESSAGE =
+			'Harper is running (pid 12345), but its Operations API domain socket could not be reached; it may be starting or stopping, or `operationsApi.network.domainSocket` is disabled.';
 
 		let originalGetHdbPid;
 		let originalInitConfig;
@@ -943,7 +961,11 @@ describe('cliOperations', () => {
 			processManagementModule.getHdbPid = () => 12345;
 			configUtilsModule.getConfigPath = () => socketPath;
 
-			packageComponentModule.scanPackageDirectory = async () => ({ totalSize: 0, danglingSymlinks: [] });
+			packageComponentModule.scanPackageDirectory = async () => ({
+				totalSize: 0,
+				danglingSymlinks: [],
+				localEnvFiles: [],
+			});
 
 			consoleErrors = [];
 			console.error = (...args) => consoleErrors.push(args.join(' '));
@@ -1002,8 +1024,8 @@ describe('cliOperations', () => {
 
 			assert.strictEqual(exitCode, 1);
 			assert.ok(
-				!consoleErrors.includes(NOT_RUNNING_MESSAGE),
-				`expected the packaging error not to be shown as "Harper is not running", got: ${JSON.stringify(consoleErrors)}`
+				!consoleErrors.includes(NOT_RUNNING_MESSAGE) && !consoleErrors.includes(UNREACHABLE_MESSAGE),
+				`expected the packaging error not to be shown as a connection failure, got: ${JSON.stringify(consoleErrors)}`
 			);
 			assert.ok(
 				consoleErrors.some((line) => line.includes('Failed to package component directory')),
@@ -1617,7 +1639,11 @@ describe('cliOperations', () => {
 		it('strips auth_username/auth_password from the multipart directory-deploy body fields', async () => {
 			const originalScan = packageComponentModule.scanPackageDirectory;
 			const originalStream = packageComponentModule.streamPackagedDirectory;
-			packageComponentModule.scanPackageDirectory = async () => ({ totalSize: 0, danglingSymlinks: [] });
+			packageComponentModule.scanPackageDirectory = async () => ({
+				totalSize: 0,
+				danglingSymlinks: [],
+				localEnvFiles: [],
+			});
 			packageComponentModule.streamPackagedDirectory = () => Readable.from(Buffer.from('fake-tar-bytes'));
 
 			const sseDoneResponse = (result) =>
@@ -1666,6 +1692,7 @@ describe('cliOperations', () => {
 				totalSize: 0,
 				danglingSymlinks: [],
 				installLinks: [path.join('node_modules', 'plugin', 'node_modules', 'harper')],
+				localEnvFiles: [],
 			};
 			packageComponentModule.scanPackageDirectory = async () => scan;
 			let packedWith;
@@ -1695,6 +1722,70 @@ describe('cliOperations', () => {
 			}
 
 			assert.strictEqual(packedWith[3], scan);
+		});
+
+		it('leaves local env files out of a directory deploy, and says so, unless skip_local_env=false', async () => {
+			const originalStream = packageComponentModule.streamPackagedDirectory;
+			const originalWrite = process.stderr.write;
+			const originalCwd = process.cwd();
+			const project = await fs.mkdtemp(path.join(os.tmpdir(), 'deploy-local-env-'));
+			await fs.outputFile(path.join(project, 'index.js'), 'x\n');
+			await fs.outputFile(path.join(project, '.env'), 'SHIPPED=1\n');
+			await fs.outputFile(path.join(project, '.env.local'), 'LOCAL_ONLY=1\n');
+			await fs.outputFile(path.join(project, 'web', '.env.production.local'), 'LOCAL_ONLY=1\n');
+			let packedWith;
+			let multipartText;
+			let stderr = '';
+			packageComponentModule.streamPackagedDirectory = (...args) => {
+				packedWith = args;
+				return Readable.from(Buffer.from('fake-tar-bytes'));
+			};
+			commonUtilsModule.httpRequest = async (options, body) => {
+				if (body && typeof body.operation === 'string' && body.operation === 'registration_info') {
+					return { statusCode: 200, body: JSON.stringify({ version: '5.1.7' }) };
+				}
+				const chunks = [];
+				for await (const chunk of body) chunks.push(Buffer.from(chunk));
+				multipartText = Buffer.concat(chunks).toString('utf8');
+				return Object.assign(
+					Readable.from([`event: done\ndata: ${JSON.stringify({ result: { success: true } })}\n\n`]),
+					{ statusCode: 200, headers: { 'content-type': 'text/event-stream' } }
+				);
+			};
+			const deploy = async (extra) => {
+				stderr = '';
+				await cliOperationsModule.cliOperations(
+					{ operation: 'deploy_component', project: 'widget', target: 'example.com', ...extra },
+					true
+				);
+			};
+			process.chdir(project);
+			process.stderr.write = (chunk, ...rest) => {
+				stderr += String(chunk);
+				return typeof rest.at(-1) === 'function' ? (rest.at(-1)(), true) : true;
+			};
+			try {
+				await deploy({});
+				assert.strictEqual(packedWith[1].skip_local_env, true);
+				assert.deepStrictEqual([...packedWith[3].localEnvFiles].sort(), [
+					'.env.local',
+					path.join('web', '.env.production.local'),
+				]);
+				assert.match(stderr, /Leaving out 2 local env file\(s\)[^\n]*skip_local_env=false deploys them/);
+				assert.match(stderr, /^ {2}\.env\.local$/m);
+				assert.doesNotMatch(multipartText, /skip_local_env/);
+
+				await deploy({ skip_local_env: false });
+				assert.strictEqual(packedWith[1].skip_local_env, false);
+				assert.deepStrictEqual(packedWith[3].localEnvFiles, []);
+				assert.doesNotMatch(stderr, /local env file/);
+				assert.doesNotMatch(multipartText, /skip_local_env/);
+			} finally {
+				process.stderr.write = originalWrite;
+				process.chdir(originalCwd);
+				packageComponentModule.streamPackagedDirectory = originalStream;
+				await fs.rm(project, { recursive: true, force: true });
+			}
 		});
 
 		// The credentials of the user being created/altered must never outrank the caller's own
@@ -1897,6 +1988,105 @@ describe('cliOperations', () => {
 			);
 			const connecting = consoleErrors.find((line) => line.startsWith('Connecting to'));
 			assert.strictEqual(connecting, 'Connecting to https://example.com:9925/');
+		});
+	});
+
+	describe('a caller that asks it not to exit (harper#3806)', () => {
+		const target = 'https://example.com:9925/';
+		let originalExit;
+		let originalConsoleError;
+		let exits;
+		let errorLines;
+
+		beforeEach(() => {
+			saveCredentials(target, { operation_token: 'valid-token', refresh_token: 'refresh-token' });
+			tokenAuthModule.isJWTExpired = () => false;
+			exits = [];
+			errorLines = [];
+			originalExit = process.exit;
+			process.exit = (code) => {
+				exits.push(code);
+				throw new ProcessExitSignal(code);
+			};
+			originalConsoleError = console.error;
+			console.error = (...args) => errorLines.push(args.join(' '));
+		});
+
+		afterEach(() => {
+			process.exit = originalExit;
+			console.error = originalConsoleError;
+			commonUtilsModule.httpRequest = originalHttpRequest;
+			tokenAuthModule.isJWTExpired = originalIsJWTExpired;
+		});
+
+		const setSecret = (options) =>
+			cliOperationsModule.cliOperations({ target, operation: 'set_secret', name: 'x', envelope: 'e' }, true, options);
+
+		it('throws the failure it would have printed, and neither prints it nor exits', async () => {
+			commonUtilsModule.httpRequest = async () => ({
+				statusCode: 500,
+				body: JSON.stringify({ error: 'the secrets store is read-only' }),
+			});
+			await assert.rejects(setSecret({ exit: false }), (error) => {
+				assert.ok(error instanceof cliOperationsModule.CliOperationFailure);
+				assert.match(error.message, /the secrets store is read-only/);
+				assert.doesNotMatch(error.message, /^error: /);
+				return true;
+			});
+			assert.deepStrictEqual(exits, []);
+			assert.ok(!errorLines.some((line) => /read-only/.test(line)), errorLines.join('\n'));
+
+			await assert.rejects(setSecret(), ProcessExitSignal);
+			assert.deepStrictEqual(exits.slice(0, 1), [1]);
+			assert.ok(
+				errorLines.some((line) => /^error: .*the secrets store is read-only/.test(line)),
+				errorLines.join('\n')
+			);
+		});
+
+		it('throws, rather than exits, when the refresh token has expired', async () => {
+			saveCredentials(target, { operation_token: 'expired-token', refresh_token: 'refresh-token' });
+			tokenAuthModule.isJWTExpired = () => true;
+			commonUtilsModule.httpRequest = async () => ({ statusCode: 401, body: '{}' });
+			await assert.rejects(
+				setSecret({ exit: false }),
+				/Refresh token expired or invalid\. Please run harper login again\./
+			);
+			assert.deepStrictEqual(exits, []);
+		});
+
+		it('throws, rather than exits, when no local Harper is running', async () => {
+			// The block's saved login would make this a remote call; the local path is the one under test.
+			fs.removeSync(path.join(testDir, '.harperdb'));
+			commonUtilsModule.httpRequest = async () => {
+				throw new Error('no request expected');
+			};
+			const original = { initConfig: configUtilsModule.initConfig, getHdbPid: processManagementModule.getHdbPid };
+			configUtilsModule.initConfig = () => {};
+			processManagementModule.getHdbPid = () => undefined;
+			try {
+				await assert.rejects(
+					cliOperationsModule.cliOperations({ operation: 'describe_all' }, true, { exit: false }),
+					(error) => error instanceof cliOperationsModule.CliOperationFailure && /is not running/.test(error.message)
+				);
+				assert.deepStrictEqual(exits, []);
+				await assert.rejects(cliOperationsModule.cliOperations({ operation: 'describe_all' }, true), ProcessExitSignal);
+				assert.deepStrictEqual(exits.slice(0, 1), [1]);
+			} finally {
+				configUtilsModule.initConfig = original.initConfig;
+				processManagementModule.getHdbPid = original.getHdbPid;
+			}
+		});
+
+		it('throws a connection failure in the words it would have printed', async () => {
+			commonUtilsModule.httpRequest = async () => {
+				throw Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' });
+			};
+			await assert.rejects(
+				setSecret({ exit: false }),
+				/Failed to connect to Harper \(ECONNREFUSED\): connect ECONNREFUSED/
+			);
+			assert.deepStrictEqual(exits, []);
 		});
 	});
 

@@ -33,7 +33,7 @@ import { handleHDBError, ClientError, ServerError } from '../utility/errors/hdbE
 import { HTTP_STATUS_CODES, HDB_ERROR_MSGS } from '../utility/errors/commonErrors.ts';
 import { server } from '../server/Server.ts';
 import { getBackupDirPath } from './configHelpers.ts';
-import { PACKAGE_ROOT } from '../utility/packageUtils.js';
+import { defaultConfigFile } from '../utility/packageUtils.js';
 import * as env from '../utility/environment/environmentManager.ts';
 import {
 	prepareRuntimeEnvConfig,
@@ -54,7 +54,6 @@ const UNINIT_GET_CONFIG_ERR = 'Unable to get config value because config is unin
 const CONFIG_INIT_MSG = 'Config successfully initialized';
 const BACKUP_ERR = 'Error backing up config file';
 const EMPTY_GET_VALUE = 'Empty parameter sent to getConfigValue';
-const DEFAULT_CONFIG_FILE_PATH = path.join(PACKAGE_ROOT, 'static', hdbTerms.HDB_DEFAULT_CONFIG_FILE);
 
 const CONFIGURE_SUCCESS_RESPONSE =
 	'Configuration successfully set. You must restart Harper for new config settings to take effect.';
@@ -526,9 +525,15 @@ function composeInstallConfig(
 		baseConfigPath,
 		defaultedArgKeys,
 		argsAreUserAuthored = true,
-	}: { baseConfigPath?: string; defaultedArgKeys?: Set<string>; argsAreUserAuthored?: boolean } = {}
+		rootEntries = {},
+	}: {
+		baseConfigPath?: string;
+		defaultedArgKeys?: Set<string>;
+		argsAreUserAuthored?: boolean;
+		rootEntries?: Record<string, unknown>;
+	} = {}
 ): StagedInstallConfig {
-	const defaultDoc = parseYamlDoc(DEFAULT_CONFIG_FILE_PATH);
+	const defaultDoc = parseYamlDoc(defaultConfigFile());
 	flatDefaultConfigObj = flattenConfig(defaultDoc.toJSON());
 
 	let configDoc = defaultDoc;
@@ -575,7 +580,7 @@ function composeInstallConfig(
 		}
 
 		if (configParam !== undefined) {
-			const splitParam = configParam.split('_');
+			const splitParam = configParamPath(configParam, configDoc, args);
 			let value = castConfigValue(configParam, args[arg]);
 			if (configParam === 'rootPath' && value?.endsWith('/')) value = value.slice(0, -1);
 			try {
@@ -601,6 +606,11 @@ function composeInstallConfig(
 	}
 
 	if (schemasArgs) setSchemasConfig(configDoc, schemasArgs);
+	for (const [name, entry] of Object.entries(rootEntries)) {
+		// A section is written only through its registered params, so callers' per-param filtering cannot be bypassed.
+		if (isHarperConfigRoot(name)) throw new ServerError(`${name} is Harper's own config, not a root entry`);
+		configDoc.set(name, configDoc.createNode(entry));
+	}
 	if (baseConfigPath) {
 		// Originals and $union must see the defaults of sections that install will keep enabled.
 		const introducedRoots = new Set(
@@ -670,11 +680,13 @@ export function writeStagedInstallConfig(
  * Builds the Harper config file using user inputs and default values from defaultConfig.yaml
  * @param args - any args that the user provided
  * @param skipFsValidation - when true, skips filesystem existence checks during config validation.
+ * @param rootEntries - root entries that are not Harper config sections (components, plugin settings), written
+ * verbatim, replacing any entry of the same name; the env config layers still apply over them. A section name throws.
  */
-export function createConfigFile(args, skipFsValidation = false) {
+export function createConfigFile(args, skipFsValidation = false, rootEntries: Record<string, unknown> = {}) {
 	// Callers such as harper-pro's clone pass whole flattened configs, not operator choices, so
 	// HARPER_DEFAULT_CONFIG must keep ownership of the paths it supplies.
-	const staged = composeInstallConfig(args, { argsAreUserAuthored: false });
+	const staged = composeInstallConfig(args, { argsAreUserAuthored: false, rootEntries });
 	writeStagedInstallConfig(staged, undefined, skipFsValidation);
 }
 
@@ -726,7 +738,7 @@ function setSchemasConfig(configDoc, schemaConfJson) {
  */
 export function getDefaultConfig(param: string) {
 	if (flatDefaultConfigObj === undefined) {
-		const configDoc = parseYamlDoc(DEFAULT_CONFIG_FILE_PATH);
+		const configDoc = parseYamlDoc(defaultConfigFile());
 		flatDefaultConfigObj = flattenConfig(configDoc.toJSON());
 	}
 
@@ -1021,7 +1033,7 @@ export function initConfig(force = false) {
 			for (const key in DEPRECATED_CONFIG) {
 				if (flatConfigObj[key])
 					logger.error(
-						`Config ${DEPRECATED_CONFIG[key]} has been deprecated. Please check https://docs.harperdb.io/docs/ for further details.`
+						`Config ${DEPRECATED_CONFIG[key]} has been deprecated. Please check https://docs.harper.fast/ for further details.`
 					);
 			}
 		}
@@ -1252,6 +1264,23 @@ function lookupConfigParam(arg: string): string | undefined {
 	return Object.hasOwn(CONFIG_PARAM_MAP, name) ? CONFIG_PARAM_MAP[name] : undefined;
 }
 
+let configSectionNames: Set<string> | undefined;
+
+/**
+ * Whether a root config key is Harper's own: a registered param's path or a leading part of it, written at the root
+ * (`http`, `operationsApi_network`, `node_hostname`), which boot reads through the param. Other root entries
+ * (components, plugin settings, `models`, `studio`) have no registered params, so a flattened copy cannot carry them.
+ */
+export function isHarperConfigRoot(name: string): boolean {
+	configSectionNames ??= new Set(
+		Object.values(CONFIG_PARAM_MAP).flatMap((param: string) => {
+			const segments = param.toLowerCase().split('_');
+			return segments.map((_segment, index) => segments.slice(0, index + 1).join('_'));
+		})
+	);
+	return configSectionNames.has(name.toLowerCase()) || lookupConfigParam(name) !== undefined;
+}
+
 const COMPONENT_PARAM_SUFFIXES = ['_package', '_port'];
 
 function suffixEscapedComponentName(arg: string): string | undefined {
@@ -1270,6 +1299,34 @@ function suffixEscapedComponentName(arg: string): string | undefined {
 function isSuffixEscapedParam(arg: string): boolean {
 	const component = suffixEscapedComponentName(arg);
 	return component !== undefined && !isReservedComponentName(component);
+}
+
+/**
+ * A component name may itself contain `_`, so the whole prefix is the name. The one exception is a component's own
+ * nested port (`my-app_network_port`): it nests under the longest strict prefix that is a user component, meaning a
+ * root entry with a `package` (built-in sections and plugins have none) or one whose `_package` or `_port` is
+ * written alongside.
+ */
+function configParamPath(configParam: string, configDoc: _YAML.Document, args: object = {}): string[] {
+	const name = lookupConfigParam(configParam) === undefined ? suffixEscapedComponentName(configParam) : undefined;
+	if (name === undefined) return configParam.split('_');
+	const leaf = configParam.slice(name.length + 1);
+	if (leaf === 'port' && !configDoc.has(name) && !Object.hasOwn(args, `${name}_package`)) {
+		const segments = name.split('_');
+		for (let length = segments.length - 1; length > 0; length--) {
+			const component = segments.slice(0, length).join('_');
+			if (
+				!isReservedComponentName(component) &&
+				!isHarperConfigRoot(component) &&
+				(configDoc.hasIn([component, 'package']) ||
+					Object.hasOwn(args, `${component}_package`) ||
+					Object.hasOwn(args, `${component}_port`))
+			) {
+				return [component, ...segments.slice(length), leaf];
+			}
+		}
+	}
+	return [name, leaf];
 }
 
 // Written only by set_configuration, as whole values: kept out of CONFIG_PARAM_MAP so a bare env var or CLI arg of
@@ -1389,7 +1446,7 @@ export function updateConfigValue(
 			}
 		}
 
-		const splitParam = configParam.split('_');
+		const splitParam = configParamPath(configParam, configDoc);
 		const newValue = castConfigValue(configParam, value);
 		clearScalarAncestors(configDoc, splitParam);
 		configDoc.setIn([...splitParam], newValue);
@@ -1429,7 +1486,7 @@ export function updateConfigValue(
 			}
 
 			if (configParam !== undefined) {
-				let splitParam = configParam.split('_');
+				let splitParam = configParamPath(configParam, configDoc, parsedArgs);
 				const legacyParam = hdbTerms.LEGACY_CONFIG_PARAMS[arg.toUpperCase()];
 				if (legacyParam && legacyParam.startsWith('customFunctions') && configDoc.hasIn(legacyParam.split('_'))) {
 					configParam = legacyParam;

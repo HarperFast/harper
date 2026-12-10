@@ -268,7 +268,7 @@ export function prepareBundle(source: string, destination: string) {
 	}
 	writeFileSync(join(stage, 'package.json'), JSON.stringify(manifest, null, 2) + '\n');
 	for (const key of plan.packages) {
-		const original = join(source, key);
+		const original = realpathSync(join(source, key));
 		const entry: Package = readJson(join(original, 'package.json'));
 		if (entry.version !== lock.packages[key].version)
 			throw new Error(`Installed ${key} differs from package-lock.json`);

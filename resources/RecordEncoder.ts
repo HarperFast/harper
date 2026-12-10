@@ -157,10 +157,11 @@ export const RECEIVED_IDENTITY_REF = 0x80000000;
 // copy it into an audit entry's previous refs, where it later reads as missing history. Each degrades that row to
 // the behavior before boundaries existed, and only rows that held a delete under a record-less or later write carry one.
 const COPIED_DELETE_REF = 0x40000000;
-// A resequenced write keeps the (newer) version it merged onto, so one version identifies two
-// different stored values and version equality proves nothing. The metadata word this is set in is
-// the same header word the VerificationTable reads at value offset 8 — ACTION_32_BIT is the tag
-// byte its predicate requires — so the bit is what stops the native layer vouching for the version.
+// A resequenced write keeps the (newer) version it merged onto (RocksDB) or a version no newer than it
+// (LMDB), so one version can identify two different stored values and version equality proves nothing.
+// The metadata word this is set in is the same header word the RocksDB VerificationTable reads at value
+// offset 8 — ACTION_32_BIT is the tag byte its predicate requires — so the bit is what stops the native
+// layer vouching for the version.
 export const VERSION_REUSED = constants.VERSION_NOT_UNIQUE_FLAG;
 // The bit is persisted in every resequenced record, so a rocksdb-js that moved it down onto one of
 // the flags above (or up into the tag byte) would silently change what records already on disk
@@ -180,9 +181,15 @@ if (
 export const FULL_WRITE_HEAD = 0x40000;
 // Primary rows only. createAuditEntry strips this bit when a copy sender forwards row flags.
 export const HAS_REPLICA_DEADLINE = 0x200000;
+const PAYLOAD_FLAGS = HAS_EXPIRATION | HAS_RESIDENCY_ID | HAS_RESIDENCY_SLOT | HAS_NODE_ID | HAS_ADDITIONAL_AUDIT_REFS;
 if (VERSION_REUSED === HAS_REPLICA_DEADLINE) throw new Error('VERSION_REUSED collides with HAS_REPLICA_DEADLINE');
 if (VERSION_REUSED === FULL_WRITE_HEAD)
 	throw new Error(`rocksdb-js VERSION_NOT_UNIQUE_FLAG (${VERSION_REUSED}) collides with FULL_WRITE_HEAD`);
+// storage-format.md, "Primary-record null marker"
+export const NULL_RECORD = 0x80000;
+const MSGPACK_NIL = 0xc0;
+if (VERSION_REUSED === NULL_RECORD)
+	throw new Error(`rocksdb-js VERSION_NOT_UNIQUE_FLAG (${VERSION_REUSED}) collides with NULL_RECORD`);
 function versionIsReused(newVersion: number, existingEntry: { version?: number } | undefined): boolean {
 	return existingEntry?.version != null && newVersion <= existingEntry.version;
 }
@@ -432,12 +439,14 @@ export class RecordEncoder extends StructonEncoder {
 				let auditRefsToEncode = 0;
 				let logKeyRefsToDrop = 0;
 				let identityRefsToDrop = 0;
+				let writtenPayloadFlags = 0;
 				if (metadata >= 0) {
 					valueStart += 4; // make room for metadata bytes
 					metadataInNextEncoding = -1; // reset indicator to mean no metadata
 					if (expiresAt >= 0) {
 						valueStart += 8; // make room for expiration timestamp
 						expiresAtNextEncoding = -1; // reset indicator to mean no expiration
+						writtenPayloadFlags |= HAS_EXPIRATION;
 						if (!(metadata & HAS_EXPIRATION)) {
 							throw new Error('Expiration included, but not in metadata flags');
 						}
@@ -451,6 +460,7 @@ export class RecordEncoder extends StructonEncoder {
 					if (residencyId) {
 						valueStart += 4; // make room for residency id
 						residencyIdAtNextEncoding = 0; // reset indicator to mean no residency id
+						writtenPayloadFlags |= HAS_RESIDENCY_ID;
 						if (!(metadata & HAS_RESIDENCY_ID)) {
 							throw new Error('Residency id included, but not in metadata flags');
 						}
@@ -458,11 +468,13 @@ export class RecordEncoder extends StructonEncoder {
 					if (residencySlot !== undefined) {
 						valueStart += 2;
 						residencySlotAtNextEncoding = undefined;
+						writtenPayloadFlags |= HAS_RESIDENCY_SLOT;
 						if (!(metadata & HAS_RESIDENCY_SLOT)) throw new Error('Residency slot missing its metadata flag');
 					}
 					if (nodeId >= 0) {
 						valueStart += 4; // make room for node id
 						nodeIdAtNextEncoding = -1; // reset indicator to mean no node id
+						writtenPayloadFlags |= HAS_NODE_ID;
 						if (!(metadata & HAS_NODE_ID)) {
 							throw new Error('Node id included, but not in metadata flags');
 						}
@@ -486,7 +498,14 @@ export class RecordEncoder extends StructonEncoder {
 						additionalAuditRefsNextEncoding = undefined;
 						receivedIdentityRefsNextEncoding = undefined;
 						copiedDeleteBoundaryNextEncoding = undefined;
+						writtenPayloadFlags |= HAS_ADDITIONAL_AUDIT_REFS;
 					}
+					// decode reads a payload for each of these flags, so a bare flag would shift the body into the header
+					const missingPayloadFlags = metadata & PAYLOAD_FLAGS & ~writtenPayloadFlags;
+					if (missingPayloadFlags)
+						throw new Error(
+							`Record metadata flags 0x${missingPayloadFlags.toString(16)} are set without their payload`
+						);
 				}
 				const encoded = superEncode.call(this, record, options | 2048 | valueStart); // encode with 8 bytes reserved space for txnId
 				let position = encoded.start || 0;
@@ -509,6 +528,10 @@ export class RecordEncoder extends StructonEncoder {
 				if (blobsWereEncoded) metadata |= HAS_BLOBS;
 				if (auditRefsToEncode > 0) metadata |= HAS_ADDITIONAL_AUDIT_REFS;
 				if (metadata >= 0) {
+					metadata =
+						lastValueEncoding.length === 1 && lastValueEncoding[0] === MSGPACK_NIL
+							? metadata | NULL_RECORD
+							: metadata & ~NULL_RECORD;
 					dataView.setUint32(position, metadata | (ACTION_32_BIT << 24)); // use the extended action byte
 					position += 4;
 					if (position === bodyStart) return encoded;
@@ -719,7 +742,7 @@ export class RecordEncoder extends StructonEncoder {
 					if (nextByte === ACTION_32_BIT) {
 						const dataView =
 							buffer.dataView || (buffer.dataView = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength));
-						metadataFlags = dataView.getUint32(position);
+						metadataFlags = dataView.getUint32(position) & ~NULL_RECORD;
 						position += 4;
 					} else {
 						metadataFlags = nextByte | (buffer[position + 1] << 5);
@@ -1026,9 +1049,15 @@ export function setNextEncoding(
 	nodeId = -1,
 	residencyId = 0,
 	residencySlot?: number,
-	replicaDeadline?: number
+	replicaDeadline?: number,
+	auditRefs?: Pick<Entry, 'additionalAuditRefs' | 'receivedIdentityRefs' | 'copiedDeleteBoundary'>
 ) {
 	replicaDeadlineNextEncoding = replicaDeadline;
+	additionalAuditRefsNextEncoding =
+		auditRefs?.additionalAuditRefs?.length > 0 ? auditRefs.additionalAuditRefs : undefined;
+	receivedIdentityRefsNextEncoding =
+		auditRefs?.receivedIdentityRefs?.length > 0 ? auditRefs.receivedIdentityRefs : undefined;
+	copiedDeleteBoundaryNextEncoding = auditRefs?.copiedDeleteBoundary;
 	timestampNextEncoding = timestamp;
 	metadataInNextEncoding = metadata;
 	expiresAtNextEncoding = expiresAt;
@@ -1112,7 +1141,6 @@ export function recordUpdater(
 		const auditExpiresAt = options?.auditExpiresAt ?? expiresAt;
 		// A rewrite of the unchanged value keeps the row's own answer: its version still identifies that value.
 		if (
-			isRocksDB &&
 			record !== undefined &&
 			(options?.unchangedValue
 				? existingEntry?.metadataFlags & VERSION_REUSED

@@ -6,7 +6,10 @@ const {
 	resolveRocksArenaBlockSize,
 	resolveRecordCacheSize,
 	resolveVerificationTableEntries,
+	availableMemory,
 } = require('#src/utility/rocksMemoryConfig');
+const { totalmem } = require('node:os');
+const { stubMethod } = require('../testUtils');
 
 const GB = 1024 * 1024 * 1024;
 
@@ -241,5 +244,25 @@ describe('resolveVerificationTableEntries', function () {
 		assert.strictEqual(entries(32768, NaN), 131072);
 		assert.strictEqual(entries(32768, 5, NaN), 131072);
 		assert.strictEqual(entries(32768, 5, 0), 131072);
+	});
+});
+
+describe('availableMemory', function () {
+	function withConstrainedMemory(value) {
+		const restore = stubMethod(process, 'constrainedMemory', () => value);
+		try {
+			return availableMemory();
+		} finally {
+			restore();
+		}
+	}
+
+	it('falls back to total memory when no limit is reported', function () {
+		assert.strictEqual(withConstrainedMemory(0), totalmem());
+		assert.strictEqual(withConstrainedMemory(undefined), totalmem());
+	});
+
+	it('uses a memory limit below total memory', function () {
+		assert.strictEqual(withConstrainedMemory(GB), Math.min(GB, totalmem()));
 	});
 });

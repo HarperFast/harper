@@ -1,5 +1,6 @@
 import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import {
 	serialize,
 	serializeMessage,
@@ -14,7 +15,14 @@ import { addAnalyticsListener, recordAction, recordActionBinary } from '../resou
 import * as harperLogger from '../utility/logging/harper_logger.ts';
 import { ServerError, ClientError } from '../utility/errors/hdbError.ts';
 import { Resources } from '../resources/Resources.ts';
-import { Resource, WRITE_CONDITION, missingMethod, allowedMethods } from '../resources/Resource.ts';
+import {
+	Resource,
+	WRITE_CONDITION,
+	missingMethod,
+	allowedMethods,
+	searchOpening,
+	releaseSearchOpening,
+} from '../resources/Resource.ts';
 import { IterableEventQueue } from '../resources/IterableEventQueue.ts';
 import { transaction } from '../resources/transaction.ts';
 import { Headers, mergeHeaders, addVaryHeader } from '../server/serverHelpers/Headers.ts';
@@ -29,7 +37,17 @@ import {
 	settleDeferredCredentialRejection,
 } from '../security/deferredAuthentication.ts';
 import { toCloseReason } from './serverHelpers/webSocketCloseReason.ts';
+import {
+	PRE_VERDICT_LIMIT_REASON,
+	UNDECODABLE_MESSAGE_REASON,
+	WEBSOCKET_INVALID_PAYLOAD,
+	WEBSOCKET_MESSAGE_TOO_BIG,
+	WEBSOCKET_OPEN,
+	preVerdictBudget,
+	closeAndStopReading,
+} from './serverHelpers/webSocketAdmission.ts';
 import { completeMultipartBody, cancelMultipartBody } from './serverHelpers/multipartForm.ts';
+import { resumeTableEventStream } from './serverHelpers/eventStreamResume.ts';
 
 import { Request } from '../server/serverHelpers/Request.ts';
 import { RequestTarget } from '../resources/RequestTarget.ts';
@@ -227,6 +245,27 @@ function conditionRecordId(resource, target: RequestTarget, request) {
 	}
 }
 
+// The content type a `.cbor`/`.msgpack`/`.json` path asks for, parsed as Resource parses a target. `connect()` makes
+// this parse itself, but only after the WebSocket handler has decoded the messages that arrived early, and the first
+// decoded message fixes the connection's deserializer.
+function pathExtensionContentType(resource, target: RequestTarget, request): string | undefined {
+	if (resource.directURLMapping || typeof target.id !== 'string') return;
+	const { requestedContentType } = request;
+	try {
+		request.requestedContentType = undefined;
+		resource.parsePath(target.id, request);
+		return request.requestedContentType;
+	} catch {
+		return;
+	} finally {
+		request.requestedContentType = requestedContentType;
+	}
+}
+
+function logIteratorReturnFailure(error) {
+	harperLogger.warn('Ending the response of a refused WebSocket connection failed:', errorForLog(error));
+}
+
 function unapplied(writeCondition): boolean {
 	return Boolean(writeCondition && !writeCondition.consumed && !writeCondition.optional);
 }
@@ -244,7 +283,9 @@ function isDeferredRead(data): boolean {
 
 function discardReadResponse(response, sourceData) {
 	try {
+		const opening = searchOpening(sourceData);
 		if (typeof sourceData?.onDone === 'function') ownDiscard(sourceData.onDone());
+		else if (opening?.release) releaseSearchOpening(opening);
 		else if (!closesSourceOnDiscard(response.body) && isDeferredRead(sourceData)) {
 			// A serializer that never started never opened the source; return() on a fresh iterator is how one
 			// without onDone (a transform of search results) releases what it holds.
@@ -258,6 +299,42 @@ function discardReadResponse(response, sourceData) {
 	} finally {
 		discardSerializedStream(response.body);
 	}
+}
+
+// An awaited opening started every search a concatenation joined, and its cursor closes only the one it is reading.
+function releaseWithBody(response, opening, serialized: boolean) {
+	let body = response.body;
+	if (typeof body?.then === 'function') {
+		// Node ends the reply with what the promise settles to, so it is left as it is
+		body.then((settled) => watchBody(settled, opening, serialized)).catch(() => releaseSearchOpening(opening));
+		return;
+	}
+	// every transport adapts a non-stream async-iterable body with Readable.from; adapting it here lets the release see it end
+	if (
+		serialized &&
+		body?.[Symbol.asyncIterator] &&
+		typeof body.pipe !== 'function' &&
+		!(body instanceof ReadableStream)
+	)
+		response.body = body = Readable.from(body);
+	watchBody(body, opening, serialized);
+}
+
+function watchBody(body, opening, serialized: boolean) {
+	if (typeof body?.once === 'function') body.once('close', () => releaseSearchOpening(opening, body.readableEnded));
+	// a complete body REST serialized has read whatever it was going to
+	else if (!isProducedBody(body)) releaseSearchOpening(opening, serialized && body != null);
+}
+
+// a stream, a Web stream or another iterable: a transport has yet to produce it
+function isProducedBody(body): boolean {
+	return Boolean(
+		body &&
+		typeof body === 'object' &&
+		!(body instanceof Uint8Array) &&
+		!Array.isArray(body) &&
+		(body[Symbol.asyncIterator] || body[Symbol.iterator] || typeof body.pipe === 'function')
+	);
 }
 
 function ownDiscard(result) {
@@ -340,6 +417,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 	const conditionalRead =
 		preconditionsEnabled && (method === 'GET' || method === 'HEAD') && hasPreconditions(headersObject);
 	let writeCondition;
+	let openedSearch;
 	// declared outside the try so a thrown Response is serialized against the same target
 	let target: RequestTarget;
 	let resource: typeof Resource;
@@ -349,6 +427,10 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 			status: undefined,
 			headers,
 		};
+		const lastEventId = headersObject['last-event-id'];
+		// a repeated header reads as Node joins one, on every server
+		if (lastEventId !== undefined)
+			request.lastEventId = Array.isArray(lastEventId) ? lastEventId.join(', ') : lastEventId;
 		const url = request.url.slice(1);
 
 		if (url !== OPENAPI_DOMAIN) {
@@ -559,6 +641,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 					return completeMultipartBody(request.data, undefined);
 				case 'CONNECT':
 					// websockets? and event-stream
+					if (isSse) resumeTableEventStream(resource, target, request);
 					return completeMultipartBody(
 						request.data,
 						resource.connect ? resource.connect(target, null, request) : missingMethod(resource, 'connect')
@@ -613,6 +696,11 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 			await writeCondition.release();
 			writeCondition.release = undefined;
 		}
+		// a write has committed, and a failure status would deny it
+		if (method === 'GET' || method === 'HEAD' || method === 'QUERY') {
+			openedSearch = searchOpening(responseData);
+			if (openedSearch) await openedSearch;
+		}
 		let status = request.response.status;
 		let lastModification = request.lastModified;
 		let deferredRead = false;
@@ -636,6 +724,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 				target,
 				resource
 			);
+			if (openedSearch) releaseWithBody(response, openedSearch, !responseData.body);
 			const startup = readStreamStartup(response.body, request.method, method);
 			if (startup) await startup;
 			if (deferred) {
@@ -719,6 +808,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 				serializationTarget(method, target, responseObject.status),
 				resource
 			);
+			if (openedSearch) releaseWithBody(responseObject, openedSearch, true);
 			const startup = readStreamStartup(responseObject.body, request.method, method);
 			if (startup) await startup;
 			if (deferredRead) {
@@ -740,6 +830,7 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 		return response;
 	} catch (error) {
 		cancelMultipartBody(request.data);
+		if (openedSearch) releaseSearchOpening(openedSearch);
 		error ??= new Error('Unknown error occurred');
 		// a thrown Response short-circuits as the response, the same as returning one
 		if (error instanceof Response) {
@@ -839,6 +930,14 @@ async function http(request: Request, nextHandler, resources: Resources, httpOpt
 const startedMounts = new Set<string>();
 let addedMetrics;
 let connectionCount = 0;
+function reportConnections(metrics) {
+	if (connectionCount > 0)
+		metrics.push({
+			metric: 'ws-connections',
+			connections: connectionCount,
+			byThread: true,
+		});
+}
 
 export function handleApplication(scope: import('../components/Scope.ts').Scope) {
 	const httpOptions = scope.options.getAll();
@@ -870,14 +969,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 			const incomingMessages = new IterableEventQueue();
 			if (!addedMetrics) {
 				addedMetrics = true;
-				addAnalyticsListener((metrics) => {
-					if (connectionCount > 0)
-						metrics.push({
-							metric: 'ws-connections',
-							connections: connectionCount,
-							byThread: true,
-						});
-				});
+				addAnalyticsListener(reportConnections);
 			}
 			// TODO: We should set a lower keep-alive ws.socket.setKeepAlive(600000);
 			let hasError;
@@ -886,16 +978,48 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				harperLogger.warn(errorForLog(error));
 			});
 			let deserializer;
-			(ws as any).on('message', function message(body) {
-				if (!deserializer)
-					deserializer = getDeserializer(
-						request.requestedContentType ?? request.headers.asObject['content-type'],
-						false
-					);
-				const data = deserializer(body);
+			// the path extension's type once the route is known, which is before any message is decoded
+			let extensionContentType: string | undefined;
+			// undecoded until the verdict: a peer whose upgrade is refused reaches no deserializer
+			let heldFrames: Buffer[] | undefined = [];
+			const withinPreVerdictBudget = preVerdictBudget();
+			let refused = false;
+			const holdFrame = (body) => {
+				if (withinPreVerdictBudget(body.length)) heldFrames?.push(body);
+				else refuse(WEBSOCKET_MESSAGE_TOO_BIG, PRE_VERDICT_LIMIT_REASON);
+			};
+			const deliver = (body) => {
+				let data;
+				try {
+					if (!deserializer)
+						deserializer = getDeserializer(
+							request.requestedContentType ?? extensionContentType ?? request.headers.asObject['content-type'],
+							false
+						);
+					data = deserializer(body);
+				} catch {
+					refuse(WEBSOCKET_INVALID_PAYLOAD, UNDECODABLE_MESSAGE_REASON);
+					// the error stays out of the log: a parser's message quotes the payload
+					harperLogger.info('Closing WebSocket connection, a message could not be decoded');
+					return false;
+				}
 				recordAction(body.length, 'bytes-received', request.handlerPath, 'message', 'ws');
 				incomingMessages.push(data);
-			});
+				return true;
+			};
+			let messageListener = holdFrame;
+			const refuse = (code?: number, reason?: string) => {
+				refused = true;
+				heldFrames = undefined;
+				onDrain();
+				closeAndStopReading(ws, code, reason, messageListener);
+				try {
+					Promise.resolve(iterator?.return?.()).catch(logIteratorReturnFailure);
+				} catch (error) {
+					logIteratorReturnFailure(error);
+				}
+			};
+			(ws as any).on('message', holdFrame);
 			let iterator;
 			const socket = (ws as any)._socket;
 			let closed = false;
@@ -908,6 +1032,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 			};
 			(ws as any).on('close', () => {
 				closed = true;
+				heldFrames = undefined;
 				onDrain();
 				connectionCount--;
 				recordActionBinary(!hasError, 'connection', 'ws', 'disconnect');
@@ -917,7 +1042,8 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 			});
 			try {
 				await chainCompletion;
-				if (closed) return;
+				// a shutdown can start the close before the verdict
+				if (closed || refused || (ws as any).readyState > WEBSOCKET_OPEN) return;
 				// before the route lookup: the same credential is a 401 over HTTP, so a rejected client
 				// must not learn from the close code whether the resource exists
 				assertNoDeferredCredentialRejection(request);
@@ -926,7 +1052,7 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 				recordActionBinary(Boolean(entry), 'connection', 'ws', 'connect');
 				if (!entry) {
 					// TODO: Ideally we would like to have a 404 response before upgrading to WebSocket protocol, probably
-					return ws.close(1011, toCloseReason(`No resource was found to handle ${request.pathname}`));
+					return refuse(1011, toCloseReason(`No resource was found to handle ${request.pathname}`));
 				} else {
 					request.handlerPath = entry.path;
 					recordAction(
@@ -944,22 +1070,30 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					if (entry.params) Object.assign(resourceRequest, entry.params); // bind parameterised path segments
 					resourceRequest.checkPermission = request.user?.role?.permission ?? {};
 					const resource = entry.Resource;
+					extensionContentType = pathExtensionContentType(resource, resourceRequest, request);
+					const admittedFrames = heldFrames;
+					heldFrames = undefined;
+					messageListener = deliver;
+					(ws as any).removeListener('message', holdFrame);
+					(ws as any).on('message', deliver);
+					for (const body of admittedFrames) if (!deliver(body)) return;
 					const responseStream = await transaction(request, () => {
 						return resource.connect(resourceRequest, incomingMessages, request);
 					});
 					iterator = responseStream[Symbol.asyncIterator]();
-					if (closed) {
+					if (closed || refused) {
 						await iterator.return?.();
 						return;
 					}
 
-					let result;
-					while (!closed && !(result = await iterator.next()).done) {
+					while (!closed && !refused) {
+						const result = await iterator.next();
+						if (result.done || closed || refused) break;
 						const messageBinary = await serializeMessage(result.value, request);
-						if (closed) break;
+						if (closed || refused) break;
 						ws.send(messageBinary as string | Buffer<ArrayBuffer>);
 						recordAction(messageBinary.length, 'bytes-sent', request.handlerPath, 'message', 'ws');
-						if (socket?.writableNeedDrain && !closed) {
+						if (socket?.writableNeedDrain && !closed && !refused) {
 							await new Promise<void>((resolve) => {
 								resolveDrain = resolve;
 								socket.once('drain', onDrain);
@@ -972,13 +1106,14 @@ export function handleApplication(scope: import('../components/Scope.ts').Scope)
 					if (error.statusCode === 500) harperLogger.warn(errorForLog(error));
 					else harperLogger.info(errorForLog(error));
 				} else harperLogger.error(errorForLog(error));
-				ws.close(
-					HTTP_TO_WEBSOCKET_CLOSE_CODES[error.statusCode] || // try to return a helpful code
-						1011, // otherwise generic internal error
-					toCloseReason(errorToString(error))
-				);
+				if (!refused && !closed)
+					refuse(
+						HTTP_TO_WEBSOCKET_CLOSE_CODES[error.statusCode] || // try to return a helpful code
+							1011, // otherwise generic internal error
+						toCloseReason(errorToString(error))
+					);
 			}
-			ws.close();
+			if (!refused && !closed) refuse();
 		},
 		{ after: 'authentication', ...(httpOptions as any) }
 	);

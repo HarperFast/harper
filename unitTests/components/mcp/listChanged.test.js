@@ -6,7 +6,11 @@ const {
 	_setUserResolverForTest,
 	_resetListChangedForTest,
 } = require('#src/components/mcp/listChanged');
-const { registerSession, _resetSessionRegistryForTest } = require('#src/components/mcp/sessionRegistry');
+const {
+	pushSessionFrame,
+	registerSession,
+	_resetSessionRegistryForTest,
+} = require('#src/components/mcp/sessionRegistry');
 const { addTool, _resetRegistryForTest } = require('#src/components/mcp/toolRegistry');
 const userModule = require('#src/security/user');
 const { databases } = require('#src/resources/databases');
@@ -194,6 +198,84 @@ describe('mcp/listChanged', () => {
 		// The session's user reference should have been swapped in-place so
 		// subsequent diffs run against current perms too.
 		assert.equal(rec.user, aliceWithFoo, 'record.user updated to the freshly-resolved user');
+	});
+
+	it('announces a change through a GET that resumed the stream, authenticated before the change, while the refresh awaited the user', async () => {
+		addTool({
+			name: 'get_foo_bar',
+			description: 'x',
+			inputSchema: { type: 'object' },
+			profile: 'application',
+			visibleTo: (u) => u?.role?.permission?.foo === true,
+			handler: async () => ({ content: [{ type: 'text', text: '' }] }),
+		});
+		initListChanged();
+		const before = { username: 'alice', role: { permission: {} } };
+		const after = { username: 'alice', role: { permission: { foo: true } } };
+		const old = registerSession('sid', 'application', before);
+		seedSessionSnapshot('sid');
+		pushSessionFrame(old, { event: 'message', data: { method: 'earlier' } });
+		let release;
+		const gate = new Promise((resolve) => (release = resolve));
+		let lookups = 0;
+		_setUserResolverForTest(async () => {
+			lookups++;
+			await gate;
+			return after;
+		});
+		fakeItc._fireUser();
+		await waitFor(() => lookups === 1);
+		const resumed = registerSession('sid', 'application', before, `${old.streamId}-1`);
+		seedSessionSnapshot('sid');
+		assert.deepEqual(resumed.lastTools, [], 'the resumed stream keeps what its client last saw');
+		const seen = [];
+		resumed.queue.on('data', (frame) => seen.push(frame.data.method));
+		release();
+		await waitFor(() => seen.includes('notifications/tools/list_changed'));
+		assert.equal(resumed.user.role, after.role, 'the replacement GET was refreshed too');
+		assert.equal(resumed.replayBuffer.at(-1).id, `${old.streamId}-2`);
+	});
+
+	it('follows every GET that replaces the record while the user lookups await', async () => {
+		addTool({
+			name: 'get_foo_bar',
+			description: 'x',
+			inputSchema: { type: 'object' },
+			profile: 'application',
+			visibleTo: (u) => u?.role?.permission?.foo === true,
+			handler: async () => ({ content: [{ type: 'text', text: '' }] }),
+		});
+		initListChanged();
+		const before = { username: 'alice', role: { permission: {} } };
+		const after = { username: 'alice', role: { permission: { foo: true } } };
+		let record = registerSession('sid', 'application', before);
+		seedSessionSnapshot('sid');
+		const releases = [];
+		_setUserResolverForTest(async () => {
+			await new Promise((resolve) => releases.push(resolve));
+			return after;
+		});
+		fakeItc._fireUser();
+		for (let replaced = 0; replaced < 4; replaced++) {
+			await waitFor(() => releases.length === replaced + 1);
+			record = registerSession('sid', 'application', before);
+			seedSessionSnapshot('sid');
+			releases[replaced]();
+		}
+		const seen = [];
+		record.queue.on('data', (frame) => seen.push(frame.data.method));
+		await waitFor(() => releases.length === 5);
+		releases[4]();
+		await waitFor(() => seen.includes('notifications/tools/list_changed'));
+		assert.equal(record.user.role, after.role, 'the last GET was refreshed');
+	});
+
+	it('seeds each list a refresh has not already set', () => {
+		const record = registerSession('sid', 'operations', SUPER);
+		record.lastResources = [];
+		seedSessionSnapshot('sid');
+		assert.deepEqual(record.lastTools, []);
+		assert.deepEqual(record.lastResources, [], 'kept');
 	});
 
 	it('preserves the GET credential expiry when refreshing its permissions', async () => {

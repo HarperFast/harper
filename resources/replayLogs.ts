@@ -144,6 +144,7 @@ export function replayLogs(
 		// write-free run.
 		let noProgressRun = 0;
 		const replayStartTime = performance.now();
+		const replayRun = {};
 		let lastProgressTime = replayStartTime;
 		// Total wall-clock budget (ms) for replay, configurable via `replication.replayTimeout`;
 		// falls back to the 10-minute default (harper#1316).
@@ -320,6 +321,7 @@ export function replayLogs(
 					// the native transaction isRetry, so replayed writes are never re-appended to the
 					// transaction log being iterated (re-appending would prevent replay convergence).
 					transaction.isReplay = true;
+					transaction.replayRun = replayRun;
 				}
 				context.transaction = transaction;
 				const tableInstance: any = Table.getResource(target, context, {});

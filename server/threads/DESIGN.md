@@ -26,6 +26,22 @@ no longer exists, and the published path is never absent between an unlink and a
 - The uWS mirror (`HARPER_UWS_UDS`) keeps its direct bind: measured on uWebSockets.js 20.68.0,
   `app.close()` never unlinks a `listen_unix` path, so it is not exposed. Bun restarts are
   non-overlapping, so the Bun mirror is not exposed either.
+- A mirror's `.yaml` is published only by the worker whose bind is the socket on disk.
+  `restartWorkers()` never pre-starts an isolated application's worker, so on a certified (rolling
+  or full-restart) redeploy its replacement is held: it loads beside its predecessor and binds only
+  after that predecessor has exited. A yaml written while it loaded was deleted by the predecessor's
+  `cleanupUdsFiles()`, which still saw its own socket, leaving a socket no proxy routes
+  (harper#4436). `publishUdsMetadata()` therefore waits for `recordUdsBindSuccess()` and checks
+  ownership before every write, so `cleanupUdsFiles()`'s socket check also covers the yaml. The
+  check and each write or unlink are separate syscalls, so two workers acting in the same instant
+  can still cross; the crash sweeps (`cleanupSocketsDirectory()`, main's
+  `cleanupApplicationSockets()` once an application has no slot) remove files their writer cannot.
+  Covered by the redeploy suite in `integrationTests/components/isolated-application-lifecycle.test.ts`
+  and the `publishUdsMetadata` cases in `unitTests/server/udsMirror.test.js`.
+
+## A shutdown drain runs while the worker's listeners still accept (`server/threads/threadServer.ts`, `server/mqtt.ts`)
+
+`shutdownServers()` runs `runShutdownDrains()` before `closeServers()`, because a drain needs the worker's open connections (blob sends, will delivery to subscribers). Its listeners keep accepting meanwhile, and with `reusePort` the kernel keeps handing the draining worker a share of new connections while a sibling could serve them. So a drain that stops admitting new work closes its own listeners when it starts: MQTT's `prepareShutdownWills` calls `STOP_ACCEPTING` on what `server.socket()` returned (every listener that call bound, its UDS mirror included), closes an MQTT WebSocket that still arrives on the open HTTP listener with 1001, and answers with CONNACK "server unavailable" a CONNECT that reaches an already admitted connection before the drain closes it. Accepting and then ending a socket before CONNACK looks like a network failure to the client (harper#4675's restart test). Pinned by `unitTests/server/mqttDrainStopsAccepting.test.js`.
 
 ## A worker that misses an ITC ack gets its OS thread state logged (`server/threads/manageThreads.ts`)
 
@@ -122,7 +138,7 @@ An entry that is not a flag fails startup, by design, unlike `threads.maxHeapMem
 
 ## Server starts enable Node's compile cache before their first worker (`server/threads/compileCache.ts`)
 
-`enableCompileCache()` runs right after config init on every path that starts a server process: a foreground start and `harper start`'s parent (`bin/harper.ts`, before `bin/run.ts` loads, while 938 of the main thread's ~1,630 modules are still to compile), a CLI `harper restart` (`bin/restart.ts`), and the operations-only launcher (`launchServiceScripts/startHarperDB.ts`, which can start job workers). The last two run it after their own static imports have compiled; moving it earlier would mean importing their server modules after `initSync()`. `main()` calls it again after `initialize()`, which covers a fresh install (no rootPath until the installer runs) and entries that call `main()` directly (harper-pro's clone path). When `initialize()` moved rootPath (a command-line or env override), that second call moves the workers to the final root; Node cannot move the main thread's cache once enabled, so that one start's main thread writes to the old root, and the override is in the config file from the next start on. It is never enabled at module load or in `initSync()`: `threadServer.ts` imports `run.ts`, and non-server CLI processes call `initSync()`, so a CLI run by another uid would create `<rootPath>/cache/compile` as that uid.
+`enableCompileCache()` runs right after config init on every path that starts a server process: a foreground start and `harper start`'s parent (`bin/cli.ts`, before `bin/run.ts` loads, while 938 of the main thread's ~1,630 modules are still to compile), a CLI `harper restart` (`bin/restart.ts`), and the operations-only launcher (`launchServiceScripts/startHarperDB.ts`, which can start job workers). The last two run it after their own static imports have compiled; moving it earlier would mean importing their server modules after `initSync()`. `main()` calls it again after `initialize()`, which covers a fresh install (no rootPath until the installer runs) and entries that call `main()` directly (harper-pro's clone path). When `initialize()` moved rootPath (a command-line or env override), that second call moves the workers to the final root; Node cannot move the main thread's cache once enabled, so that one start's main thread writes to the old root, and the override is in the config file from the next start on. It is never enabled at module load or in `initSync()`: `threadServer.ts` imports `run.ts`, and non-server CLI processes call `initSync()`, so a CLI run by another uid would create `<rootPath>/cache/compile` as that uid.
 
 Node does not hand an enabled cache to workers; only `NODE_COMPILE_CACHE` in a worker's env does. `startWorker()` sets `env` after `...options`, merging the directory under the caller's env (job workers pass their own). The main thread's `process.env` stays unset, so its spawns, an operations-API deploy's `npm install` included, do not inherit it; processes spawned from a worker (application code, a deploy replicated to this node) do. An operator's `NODE_COMPILE_CACHE` wins even when Node could not use it.
 

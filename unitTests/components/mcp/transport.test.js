@@ -7,6 +7,7 @@ const { handleMcpRequest } = transport_mod;
 const sessionModule = require('#src/components/mcp/session');
 const { _setSessionTableForTest, ensureSessionTable, createSession, loadSession, patchSession } = sessionModule;
 const { waitFor } = require('../../waitFor');
+const { toSseStream } = require('#src/components/mcp/sse');
 const { setupTestDBPath } = require('../../testUtils');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
 const {
@@ -130,13 +131,46 @@ describe('mcp/transport', () => {
 				})
 			);
 			assert.equal(res.status, 200);
-			assert.equal(res.jsonBody.result.protocolVersion, '2025-06-18');
+			assert.equal(res.jsonBody.result.protocolVersion, '2025-11-25');
 			assert.ok(res.headers['Mcp-Session-Id'], 'session created on negotiated version');
 		});
 
 		it('rejects missing protocolVersion with 400', async () => {
 			const res = await handleMcpRequest(makeReq({ body: jsonRpc(1, 'initialize') }));
 			assert.equal(res.status, 400);
+		});
+
+		it('negotiates 2025-11-25 and then holds requests to it (harper#5188)', async () => {
+			const init = await handleMcpRequest(
+				makeReq({ body: jsonRpc(1, 'initialize', { protocolVersion: '2025-11-25' }) })
+			);
+			assert.equal(init.status, 200);
+			assert.equal(init.jsonBody.result.protocolVersion, '2025-11-25');
+			const sid = init.headers['Mcp-Session-Id'];
+			assert.equal((await loadSession(sid)).protocolVersion, '2025-11-25');
+			const send = (version) =>
+				handleMcpRequest(
+					makeReq({
+						body: jsonRpc(2, 'ping'),
+						headers: version ? { 'mcp-session-id': sid, 'mcp-protocol-version': version } : { 'mcp-session-id': sid },
+					})
+				);
+			for (const version of ['2025-11-25', undefined]) {
+				const res = await send(version);
+				assert.equal(res.status, 200, String(version));
+				assert.deepEqual(res.jsonBody.result, {});
+			}
+			const older = await send('2025-06-18');
+			assert.equal(older.status, 400);
+			assert.match(older.jsonBody.error.message, /session negotiated 2025-11-25, request sent 2025-06-18/);
+			const get = await handleMcpRequest(
+				makeReq({
+					method: 'GET',
+					headers: { 'mcp-session-id': sid, 'mcp-protocol-version': '2025-11-25', 'accept': 'text/event-stream' },
+				})
+			);
+			assert.equal(get.status, 200);
+			get.sseIterable.emit('close');
 		});
 
 		it('throttles session creation per client identity with 429, creating no session, until the bucket refills', async () => {
@@ -1076,31 +1110,121 @@ describe('mcp/transport', () => {
 		});
 
 		describe('GET reconnect replay (§3.8 resumability)', () => {
+			const getHeaders = () => ({
+				'mcp-session-id': sessionId,
+				'mcp-protocol-version': '2025-06-18',
+				'accept': 'text/event-stream',
+			});
+
+			async function framesAfterGet(res) {
+				const frames = [];
+				res.sseIterable.on('data', (f) => frames.push(f));
+				await new Promise((r) => setImmediate(r));
+				return frames;
+			}
+
 			it('replays buffered frames after Last-Event-ID on reconnect', async () => {
-				const getHeaders = {
-					'mcp-session-id': sessionId,
-					'mcp-protocol-version': '2025-06-18',
-					'accept': 'text/event-stream',
-				};
 				// Open the stream (registers the session), then push two frames.
-				const get1 = await handleMcpRequest(makeReq({ method: 'GET', headers: getHeaders }));
+				const get1 = await handleMcpRequest(makeReq({ method: 'GET', headers: getHeaders() }));
 				assert.equal(get1.status, 200);
 				const rec = getRegisteredSession(sessionId);
-				pushSessionFrame(rec, { event: 'message', data: { method: 'one' } }); // id 1
-				pushSessionFrame(rec, { event: 'message', data: { method: 'two' } }); // id 2
+				pushSessionFrame(rec, { event: 'message', data: { method: 'one' } });
+				pushSessionFrame(rec, { event: 'message', data: { method: 'two' } });
+				const [firstId, secondId] = rec.replayBuffer.map((f) => f.id);
 
-				// Reconnect echoing Last-Event-ID: 1 → only the id-2 frame should replay.
 				const get2 = await handleMcpRequest(
-					makeReq({ method: 'GET', headers: { ...getHeaders, 'last-event-id': '1' } })
+					makeReq({ method: 'GET', headers: { ...getHeaders(), 'last-event-id': firstId } })
 				);
 				assert.equal(get2.status, 200);
-				const frames = [];
-				get2.sseIterable.on('data', (f) => frames.push(f));
-				await new Promise((r) => setImmediate(r));
+				const frames = await framesAfterGet(get2);
 				const replayed = frames.find((f) => f.data?.method === 'two');
 				assert.ok(replayed, 'frame after Last-Event-ID replayed');
-				assert.equal(replayed.id, '2');
+				assert.equal(replayed.id, secondId);
 				assert.ok(!frames.some((f) => f.data?.method === 'one'), 'frame at/before Last-Event-ID not replayed');
+			});
+
+			it('sends the replay before a frame pushed while the subscription claim is pending, and that frame once', async () => {
+				const get1 = await handleMcpRequest(makeReq({ method: 'GET', headers: getHeaders() }));
+				assert.equal(get1.status, 200);
+				const rec = getRegisteredSession(sessionId);
+				pushSessionFrame(rec, { event: 'message', data: { method: 'one' } });
+				pushSessionFrame(rec, { event: 'message', data: { method: 'two' } });
+				const [firstId] = rec.replayBuffer.map((f) => f.id);
+
+				// The claim reads the session row after the GET registers its record: push a frame on that read.
+				let pushed = false;
+				_setSessionTableForTest(
+					new Proxy(sessionTable, {
+						get(target, prop) {
+							const value = Reflect.get(target, prop, target);
+							if (prop !== 'get') return typeof value === 'function' ? value.bind(target) : value;
+							return (...args) => {
+								const live = getRegisteredSession(sessionId);
+								if (!pushed && live && live !== rec) {
+									pushed = true;
+									pushSessionFrame(live, { event: 'message', data: { method: 'three' } });
+								}
+								return value.apply(target, args);
+							};
+						},
+					})
+				);
+				const get2 = await handleMcpRequest(
+					makeReq({ method: 'GET', headers: { ...getHeaders(), 'last-event-id': firstId } })
+				);
+				assert.equal(get2.status, 200);
+				assert.ok(pushed, 'the frame was pushed while the claim was pending');
+				const frames = await framesAfterGet(get2);
+				assert.deepEqual(
+					frames.map((f) => f.data.method),
+					['two', 'three']
+				);
+			});
+
+			it('streams only the one of two concurrent GETs that holds the registry entry', async () => {
+				const first = handleMcpRequest(makeReq({ method: 'GET', headers: getHeaders() }));
+				const second = handleMcpRequest(makeReq({ method: 'GET', headers: getHeaders() }));
+				const [a, b] = await Promise.all([first, second]);
+				const statuses = [a.status, b.status].sort();
+				assert.deepEqual(statuses, [200, 503], 'only the GET that holds the registry entry streams');
+				const live = a.status === 200 ? a : b;
+				assert.equal(live.sseIterable, getRegisteredSession(sessionId).queue);
+			});
+
+			it('ends the SSE stream of a GET superseded after it returned 200, before its stream attached', async () => {
+				const first = await handleMcpRequest(makeReq({ method: 'GET', headers: getHeaders() }));
+				assert.equal(first.status, 200);
+				// Another GET's registration, before this one's subscription watcher can react to it.
+				const { profile, user } = getRegisteredSession(sessionId);
+				registerSession(sessionId, profile, user);
+				const stream = toSseStream(first.sseIterable);
+				let out = '';
+				let ended = false;
+				stream.on('data', (chunk) => (out += chunk.toString()));
+				stream.once('end', () => (ended = true));
+				await waitFor(() => ended);
+				assert.equal(out, ': mcp stream open\n\n', 'the superseded stream ends instead of hanging open');
+			});
+
+			it('a GET after the stream closed starts a new stream: no replay, no repeated id (MCP 2025-11-25)', async () => {
+				const get1 = await handleMcpRequest(makeReq({ method: 'GET', headers: getHeaders() }));
+				assert.equal(get1.status, 200);
+				pushSessionFrame(getRegisteredSession(sessionId), { event: 'message', data: { method: 'one' } });
+				const [firstId] = getRegisteredSession(sessionId).replayBuffer.map((f) => f.id);
+				get1.sseIterable.emit('close');
+				assert.equal(getRegisteredSession(sessionId), undefined);
+
+				const get2 = await handleMcpRequest(
+					makeReq({ method: 'GET', headers: { ...getHeaders(), 'last-event-id': firstId } })
+				);
+				assert.equal(get2.status, 200);
+				const frames = await framesAfterGet(get2);
+				assert.deepEqual(frames, [], 'a different stream is never replayed');
+				pushSessionFrame(getRegisteredSession(sessionId), { event: 'message', data: { method: 'two' } });
+				await new Promise((r) => setImmediate(r));
+				assert.equal(frames.length, 1);
+				assert.notEqual(frames[0].id, firstId, 'the new stream does not reuse an id');
+				assert.notEqual(frames[0].id.split('-')[0], firstId.split('-')[0], 'the id names the new stream');
 			});
 		});
 
@@ -1123,7 +1247,7 @@ describe('mcp/transport', () => {
 				);
 				const sid = initRes.headers['Mcp-Session-Id'];
 				const saved = await loadSession(sid);
-				assert.deepEqual(saved.clientCapabilities, { elicitation: {} }, 'capabilities persisted');
+				assert.deepEqual(saved.clientCapabilities, { elicitation: { form: {} } }, 'capabilities persisted');
 				const padded = await handleMcpRequest(
 					makeReq({
 						body: jsonRpc(2, 'initialize', {
@@ -1186,6 +1310,71 @@ describe('mcp/transport', () => {
 				const final = frames.find((d) => d.id === 70);
 				assert.ok(final, 'final tool result delivered after the client responded');
 				assert.equal(final.result.content[0].text, 'got Ada');
+			});
+
+			it('refuses an elicitation in a mode the client did not declare, and delivers one it did (harper#5188)', async () => {
+				const initRes = await handleMcpRequest(
+					makeReq({
+						body: jsonRpc(1, 'initialize', {
+							protocolVersion: '2025-11-25',
+							capabilities: { elicitation: { url: {} } },
+						}),
+					})
+				);
+				const sid = initRes.headers['Mcp-Session-Id'];
+				const outcomes = [];
+				addTool({
+					name: 'url-asker',
+					description: 'asks for form input, then sends the person to a URL',
+					inputSchema: { type: 'object' },
+					profile: 'application',
+					visibleTo: () => true,
+					handler: async (args, ctx) => {
+						try {
+							await ctx.serverRequest('elicitation/create', { message: 'name?', requestedSchema: { type: 'object' } });
+						} catch (err) {
+							outcomes.push({ code: err.code, message: err.message });
+						}
+						const answer = await ctx.serverRequest('elicitation/create', {
+							mode: 'url',
+							message: 'approve',
+							url: 'https://example.com/approve',
+							elicitationId: 'e1',
+						});
+						return { content: [{ type: 'text', text: answer.action }] };
+					},
+				});
+				const res = await handleMcpRequest(
+					makeReq({
+						body: jsonRpc(71, 'tools/call', { name: 'url-asker', arguments: {}, _meta: { progressToken: 't' } }),
+						headers: {
+							'mcp-session-id': sid,
+							'mcp-protocol-version': '2025-11-25',
+							'accept': 'application/json, text/event-stream',
+						},
+					})
+				);
+				const frames = [];
+				let reqId;
+				let closed = false;
+				res.sseIterable.once('close', () => (closed = true));
+				res.sseIterable.on('data', (f) => {
+					frames.push(f.data);
+					if (f.data.method === 'elicitation/create') reqId = f.data.id;
+				});
+				for (let i = 0; i < 100 && reqId === undefined; i++) await new Promise((r) => setImmediate(r));
+				assert.deepEqual(outcomes, [{ code: -32602, message: "client did not declare elicitation mode 'form'" }]);
+				const delivered = frames.filter((d) => d.method === 'elicitation/create');
+				assert.equal(delivered.length, 1, 'only the url-mode request reached the stream');
+				assert.equal(delivered[0].params.mode, 'url');
+				await handleMcpRequest(
+					makeReq({
+						body: JSON.stringify({ jsonrpc: '2.0', id: reqId, result: { action: 'accept' } }),
+						headers: { 'mcp-session-id': sid, 'mcp-protocol-version': '2025-11-25' },
+					})
+				);
+				await waitFor(() => closed);
+				assert.equal(frames.find((d) => d.id === 71).result.content[0].text, 'accept');
 			});
 
 			it('a GET stream close does not reject a pending tool server→client request', async () => {
@@ -1667,6 +1856,28 @@ describe('mcp/transport', () => {
 				makeReq({ method: 'DELETE', user: 'mallory', headers: { 'mcp-session-id': session.id } })
 			);
 			assert.equal(res.status, 403);
+		});
+
+		it('returns 400 and keeps the session when MCP-Protocol-Version is unsupported or not the negotiated one', async () => {
+			envOverrides.mcp_session_allowClientDelete = true;
+			const session = await createSession({ user: 'alice', protocolVersion: '2025-11-25' });
+			for (const version of ['1999-01-01', '2025-06-18']) {
+				const res = await handleMcpRequest(
+					makeReq({
+						method: 'DELETE',
+						headers: { 'mcp-session-id': session.id, 'mcp-protocol-version': version },
+					})
+				);
+				assert.equal(res.status, 400, version);
+			}
+			assert.ok(await loadSession(session.id), 'session survives a refused DELETE');
+			const res = await handleMcpRequest(
+				makeReq({
+					method: 'DELETE',
+					headers: { 'mcp-session-id': session.id, 'mcp-protocol-version': '2025-11-25' },
+				})
+			);
+			assert.equal(res.status, 204);
 		});
 	});
 

@@ -1,0 +1,9 @@
+{
+	"replaces": {
+		"pro/build-tools/build-pro.sh": "ea8d16ae35b05a98dd77984e418c96fb19b4efbefa7628b29ffc646a292e6f12",
+		"pro/unitTests/bin/productName.test.mjs": "7e0aa6204a8c885c6695284fa6e5fb175e9b194c2d199e7b2b3967cec5c7459d",
+		"pro/CONTRIBUTING.md": "d4cbcce9cdb1eb6269f09b835e5cb47b7da2ea00f1064bc0304c980c918037a1",
+		"pro/scripts/DESIGN.md": "4a8a8dd662f728e5e9332851339d79885e8614e20c6d1e374bae50081ec86d93",
+		"pro/docs/README.md": "c28c26ad1765c9b689aadf19bde92e26e1e6562b474c0488b7c35c258fea6f1d"
+	}
+}

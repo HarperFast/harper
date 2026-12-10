@@ -5,14 +5,17 @@ import { getTables } from '../resources/databases.ts';
 import {
 	loadComponentDirectories,
 	loadComponent,
+	loadedPaths,
 	readyComponentModules,
 	startSecretCustodyOnMainThread,
 } from '../components/componentLoader.ts';
+import { applyModelsConfig } from '../resources/models/bootstrap.ts';
 import { resetResources } from '../resources/Resources.ts';
 import { getSecretDecryptor } from '../resources/secretDecryptor.ts';
 import { materializeGlobalSecrets } from '../components/componentSecrets.ts';
 import * as configUtils from '../config/configUtils.ts';
 import { dirname } from 'node:path';
+import { realpathSync } from 'node:fs';
 import { loadCertificates } from '../security/keys.ts';
 import { installApplications, recoverInterruptedActivations } from '../components/Application.ts';
 import { failClosedReleases, liveDeploymentId, RejectedReleaseError } from '../components/releaseCertification.ts';
@@ -141,13 +144,19 @@ async function loadRootComponents(isWorkerThread: any = false) {
 	await loadCertificates();
 	// Before the root config's `${NAME}` placeholders are resolved (a model's apiKey).
 	if (isMainThread && !process.env.HARPER_SAFE_MODE && getSecretDecryptor()) await materializeGlobalSecrets();
+	const rootDirectory = dirname(configUtils.getConfigFilePath());
+	const rootReload = isMainThread && loadedPaths.has(realpathSync(rootDirectory));
 	// the Harper root component
-	await loadComponent(dirname(configUtils.getConfigFilePath()), resources, 'hdb', {
+	await loadComponent(rootDirectory, resources, 'hdb', {
 		isRoot: true,
 		providedLoadedComponents: loadedComponents,
 		autoReload: false,
 		failClosed,
 	});
+	// The root component loads once per thread, so a reload (restart_service, a deploy's worker restart) never reaches
+	// its models bootstrap again: main applies the block itself, against the secrets materialized above (harper#4471).
+	// The config was just re-read whole, so a missing block is a removed one, not the partial read the watcher skips.
+	if (rootReload) await applyModelsConfig(configUtils.getConfigObj()?.models ?? {});
 	if (!process.env.HARPER_SAFE_MODE) {
 		// once the global plugins are loaded, we now load all the CF and run applications (and their components)
 		const readyComponentPromises: any = new WeakMap();

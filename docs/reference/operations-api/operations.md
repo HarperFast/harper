@@ -295,6 +295,8 @@ Deletes records by primary key values.
 }
 ```
 
+Each item of `ids` (or its alias `hash_values`) is a primary key value: a string, a number, or, for a composite key, an array of key parts. Any other item, such as `null` or an object, is rejected with a `400` and no record is deleted.
+
 ### `search_by_id`
 
 Returns records matching the given primary key values. Use `"get_attributes": ["*"]` to return all attributes.
@@ -323,6 +325,8 @@ Returns records with a matching value on any attribute. Supports wildcards (e.g.
 	"get_attributes": ["id", "dog_name"]
 }
 ```
+
+Also takes `limit`, `offset`, and `sort`, including a vector sort. <VersionBadge type="changed" version="v5.5.0" /> On an `@embed` attribute, the sort can pass `text` instead of a `target` vector; see [Searching by Text](../database/schema.md#searching-by-text).
 
 ### `search_by_conditions`
 
@@ -1651,7 +1655,7 @@ With `"replicated": true` the response is `{ "nodes": [...] }`, one entry per no
 
 <VersionBadge version="v5.4.0" />
 
-Three operations manage the identity CI deploys an application's pull-request previews as. [`harper preview setup`](../cli/commands.md#harper-preview-setup) and `harper preview teardown` call them, and [Per-PR previews](/learn/developers/deploying-from-ci#per-pr-previews) covers the whole flow.
+Three operations manage the identity CI deploys an application's pull-request previews as. [`harper preview setup`](../cli/commands.md#harper-preview-setup) and `harper preview teardown` call them, and [Per-PR previews](/learn/developers/deploying-from-ci#per-pr-previews) covers the whole flow. A public repository also needs an Actions event policy that allows `pull_request_target` for the preview workflow. `harper preview setup` creates it when you let it; these operations do not: see [Public repositories: allow `pull_request_target`](../cli/commands.md#public-repositories-allow-pull_request_target).
 
 | Operation            | Description                                                                      | Role Required |
 | -------------------- | -------------------------------------------------------------------------------- | ------------- |
@@ -1874,7 +1878,7 @@ Register that `public_key` with your git host (e.g. as a GitHub deploy key) to a
 
 ## Secrets
 
-Operations for managing the encrypted [secrets store](../security/secrets.md) (`system.hdb_secret`). All secret operations are **`super_user` only**. Values are never returned or logged by any of these operations.
+Operations for managing the encrypted [secrets store](../security/secrets.md) (`system.hdb_secret`). They require `super_user`, except that <VersionBadge version="v5.5.0" /> a role's `operations` allowlist can grant `set_secret`, `delete_secret` and `get_secrets_public_key` ([Delegating secret writes](../security/secrets.md#delegating-secret-writes)). Values are never returned or logged by any of these operations.
 
 Detailed documentation: [Secrets](../security/secrets.md)
 
@@ -1884,12 +1888,14 @@ Prefer a UI? [Harper Studio](../studio/overview.md) provides a graphical interfa
 
 | Operation                | Description                                                    | Role Required |
 | ------------------------ | -------------------------------------------------------------- | ------------- |
-| `set_secret`             | Creates or updates a secret and chooses its delivery tier      | super_user    |
+| `set_secret`             | Creates or updates a secret and chooses its delivery tier      | super_user¹   |
 | `grant_secret`           | Adds a component to a scoped secret's grants (idempotent)      | super_user    |
 | `revoke_secret`          | Removes a component from a scoped secret's grants (idempotent) | super_user    |
 | `list_secrets`           | Lists secret metadata — never envelopes or values              | super_user    |
-| `delete_secret`          | Deletes a secret row                                           | super_user    |
-| `get_secrets_public_key` | Returns the cluster public key for client-side encryption      | super_user    |
+| `delete_secret`          | Deletes a secret row                                           | super_user¹   |
+| `get_secrets_public_key` | Returns the cluster public key for client-side encryption      | super_user¹   |
+
+¹ Or a role whose `operations` allowlist names the operation.
 
 ### `set_secret`
 
@@ -1903,6 +1909,8 @@ Creates or updates a secret. Supply exactly one of `value` (plaintext, encrypted
 | `processEnv` | boolean  | `true` delivers the secret via `process.env` (global tier).                     |
 | `grants`     | string[] | Components allowed to read the secret via the `secrets` accessor (scoped tier). |
 | `metadata`   | object   | Optional free-form label object (not a payload store).                          |
+
+A role that is not `super_user` cannot create, rotate, demote or delete a `processEnv: true` secret under a name Harper or the programs it runs read from the environment, such as `PATH`, `NODE_OPTIONS`, or a name starting with `HARPER_` or `AWS_`. The call fails with `403` ([Delegating secret writes](../security/secrets.md#delegating-secret-writes)).
 
 ```json
 {
@@ -2245,11 +2253,87 @@ With an `id`, it returns that one status record:
 | Field              | Description                                                                                                                                                                                                                                                                                                                                         |
 | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `systemStatus`     | Every status record set with `set_status`                                                                                                                                                                                                                                                                                                           |
-| `componentStatus`  | Per-component health, aggregated across threads: `name` plus a `status` of `healthy`, `warning`, `error`, `loading`, or `unknown`                                                                                                                                                                                                                   |
+| `componentStatus`  | Per-component health, aggregated across threads: `name` plus a `status` of `healthy`, `warning`, `error`, `loading`, or `unknown`. An application reports under its own name, and what it loads under `<application>.<component>`, nesting as packages nest                                                                                         |
 | `restartRequired`  | Whether a restart is pending on this node — set by a deploy that did not restart (see [Deploying without a restart](#deploying-without-a-restart)) or by a component install that succeeded after startup stopped waiting for it (v5.3.0; see [`deployment.startupInstallTimeout`](../configuration/options.md#deployment)), and cleared on restart |
 | `middlewareChains` | The resolved HTTP, upgrade, and WebSocket middleware order (v5.2.0). Present only when the request passes `middleware: true`                                                                                                                                                                                                                        |
+| `components`       | The component statuses as a tree (v5.4.0). Present only when the request passes `components: true`; see [Component tree](#component-tree)                                                                                                                                                                                                           |
 
 `restartRequired` is per node: it reports the node that served the request, not the cluster.
+
+#### Component status
+
+Each `componentStatus` entry is one status key: a component, or a key set with [`logger.status()`](../logging/api.md#status) or by Harper itself. Each thread holds its own status for a key, and the entry combines them. `get_status` asks every worker thread (job workers excepted) and waits up to 5 seconds by default; a worker that has not answered by then is left out, so its status is missing from the entry. If the request to the workers fails, only the statuses of the thread that served the request are returned.
+
+`componentStatus` holds the statuses already recorded on the node that served the request: `get_status` runs no checks of its own, and it does not ask other cluster nodes. A key appears only once something has reported it, so an all-`healthy` list does not show that every check your application expects has run, or that the rest of the cluster is healthy.
+
+| Field             | Description                                                                                                                                                                                                                                                                                                                                                           |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`            | The status key. An application's own entries are named `<application>.<plugin>`, such as `my-app.rest`; a plugin configured in Harper's root configuration uses its plugin name alone                                                                                                                                                                                 |
+| `status`          | The worst status on any thread that answered, in the order `error`, `warning`, `loading`, `unknown`, `healthy`                                                                                                                                                                                                                                                        |
+| `latestMessage`   | The message of the most severe report that has a message or error, the most recent among equals. It can come from a less severe report than `status` when the worst one had no message. Never from a `healthy` report                                                                                                                                                 |
+| `error`           | The error recorded with that same report: its message, prefixed with its class name unless that is `Error`                                                                                                                                                                                                                                                            |
+| `lastChecked`     | When each thread last reported, in milliseconds since the epoch: `main`, and `workers` keyed by worker index                                                                                                                                                                                                                                                          |
+| `abnormalities`   | Present only when threads disagree: the threads whose status differs from `status`, one entry per thread label (the worst, when a restarted thread reuses a label), keyed `<name>@<thread>` (`main` or `worker-<n>`), with its `workerIndex` (`-1` for the main thread), `status`, `message` and `error`                                                              |
+| `source`          | How the last collected report that records a source was set, which need not be the report behind `latestMessage`: `log` (a logger `status()` call), `health-check`, or `explicit` (Harper's internal status calls). A load result records none, so a component's own load status has no source unless an earlier report on that key, at the same status, recorded one |
+| `occurrenceCount` | Reports each thread has made at its current status, summed across threads. A thread's count restarts when its status changes, so this is not a lifetime count                                                                                                                                                                                                         |
+| `loadedAt`        | For a component, the most recent time a thread recorded a load result for it, including a failed or skipped load. It can be absent, or left from an earlier load, when the component reported its own status while loading                                                                                                                                            |
+
+`lastChecked` is the time of the last report, not of the last check. Code that reports only when its state changes leaves it old while nothing changes, and an [expiry](../logging/api.md#expiry) updates it too. An application that needs to show how recent its checks are tracks that itself. While a restarted worker and its replacement share a worker index, that index holds the newer of their two times, which need not belong to the thread behind `status`.
+
+Harper reports some keys itself. With [health checks](../configuration/options.md#status) on, the main thread sets `system.disk`, `system.memory` and `system.cpu`. The keys below record a problem in Harper's own operation. These names are what the current release reports; read `componentStatus` for the full set on a running node.
+
+| Key                                                    | Reported when                                                                          | Clears               |
+| ------------------------------------------------------ | -------------------------------------------------------------------------------------- | -------------------- |
+| `threads.worker-error`, `threads.uncaught-exception`   | A worker thread has an error or an uncaught exception                                  | after 120 s          |
+| `threads.cwd`                                          | A worker could not restore its working directory                                       | after 120 s          |
+| `threads.restart-limit`                                | A worker thread stopped restarting after repeated failures                             | on restart           |
+| `server.port-bind`                                     | A Bun server could not bind its port                                                   | on restart           |
+| `database.write-queue-overloaded`                      | A new write arrived while an earlier commit was taking too long                        | after 60 s           |
+| `database.txn-open-too-long`                           | A write transaction stayed open too long and was aborted                               | after 120 s          |
+| `database.read-txn-long`, `database.read-txn-critical` | A read transaction stayed open too long; at `critical` it was ended. LMDB storage only | after 60 s and 120 s |
+| `database.record-decode`                               | A stored record could not be decoded                                                   | after 120 s          |
+| `database.attribute-update`, `database.primary-key`    | A table's attributes or primary key could not be updated                               | on restart           |
+| `custom-functions.routes`                              | A legacy custom-functions route failed to load                                         | on restart           |
+| `system.time-reversal`                                 | The system clock is earlier than the newest audit log entry                            | on restart           |
+
+For worker errors, uncaught exceptions, aborted write transactions and records that fail to decode, the status carries only the key, and the details, which can hold application data, stay in the log. The other keys can carry an error message.
+
+#### Component tree
+
+<VersionBadge version="v5.4.0" />
+
+With `components: true` and no `id`, `get_status` also returns `components`, the same statuses arranged as a tree. A key is split at each dot, so `system.disk` is the `disk` child of `system`. A parent's `status` is the worst status of itself and its children, so a monitor can read the top level alone and follow the parent that is not `healthy` down to the cause.
+
+```json
+{ "operation": "get_status", "components": true }
+```
+
+```json
+{
+	"components": {
+		"system": {
+			"status": "warning",
+			"children": {
+				"disk": {
+					"status": "warning",
+					"message": "Disk (quota) at 84.2% utilization",
+					"source": "health-check",
+					"lastChecked": { "main": 1764864000000, "workers": {} },
+					"occurrenceCount": 3
+				},
+				"memory": {
+					"status": "healthy",
+					"source": "health-check",
+					"lastChecked": { "main": 1764864000000, "workers": {} },
+					"occurrenceCount": 1
+				}
+			}
+		}
+	}
+}
+```
+
+A node where a key ends has `status`, `message` (the entry's `latestMessage`), `error`, `source`, `lastChecked` and `occurrenceCount`; it has no `abnormalities` or `loadedAt`. A node with keys below it has `children`. The flat `componentStatus` list is returned either way.
 
 ---
 
@@ -2493,15 +2577,16 @@ Operations for backing up and restoring databases. Managed backups <VersionBadge
 
 Detailed documentation: [Backup Operations](../backups/operations.md)
 
-| Operation        | Description                                                         | Role Required |
-| ---------------- | ------------------------------------------------------------------- | ------------- |
-| `create_backup`  | Creates a managed, incremental directory backup of a database (job) | super_user    |
-| `list_backups`   | Lists the managed backups for a database                            | super_user    |
-| `verify_backup`  | Verifies a managed backup's integrity (job)                         | super_user    |
-| `delete_backup`  | Deletes a single managed backup                                     | super_user    |
-| `purge_backups`  | Deletes all but the newest `keep_count` managed backups             | super_user    |
-| `restore_backup` | Restores a database from a managed backup (job)                     | super_user    |
-| `get_backup`     | Streams a full snapshot of a database in the response for download  | super_user    |
+| Operation                | Description                                                               | Role Required |
+| ------------------------ | ------------------------------------------------------------------------- | ------------- |
+| `create_backup`          | Creates a managed, incremental directory backup of a database (job)       | super_user    |
+| `list_backups`           | Lists the managed backups for a database                                  | super_user    |
+| `verify_backup`          | Verifies a managed backup's integrity (job)                               | super_user    |
+| `delete_backup`          | Deletes a single managed backup                                           | super_user    |
+| `purge_backups`          | Deletes all but the newest `keep_count` managed backups                   | super_user    |
+| `restore_backup`         | Restores a database from a managed backup or a `get_backup` archive (job) | super_user    |
+| `restore_backup_archive` | Restores a database from an uploaded `get_backup` archive (job)           | super_user    |
+| `get_backup`             | Streams a full snapshot of a database in the response for download        | super_user    |
 
 ### `create_backup`
 
@@ -2545,10 +2630,22 @@ Deletes all but the newest `keep_count` managed backups.
 
 ### `restore_backup`
 
-Restores a database in place from a managed backup, as a background [job](#jobs). `backup_id` defaults to the latest backup. Restoring the `system` database requires the server to be stopped. A database a loaded component keeps open can be restored with the server stopped, or, from v5.4.0, with `"on_restart": true`, which restores it at the next startup — see [when can a database be restored?](../backups/overview.md#when-can-a-database-be-restored)
+Restores a database in place from a managed backup, as a background [job](#jobs). `backup_id` defaults to the latest backup. Restoring the `system` database requires the server to be stopped. A database a loaded component keeps open can be restored with the server stopped, or, from v5.5.0, with `"on_restart": true`, which restores it at the next startup — see [when can a database be restored?](../backups/overview.md#when-can-a-database-be-restored)
+
+From v5.5.0 it also restores a [`get_backup`](#get_backup) archive (`harper restore_backup database=dev file=./dev.tar.gz` from the CLI), which is uploaded with [`restore_backup_archive`](#restore_backup_archive).
 
 ```json
 { "operation": "restore_backup", "database": "dev", "backup_id": 1 }
+```
+
+### `restore_backup_archive`
+
+<VersionBadge version="v5.5.0" />
+
+Restores a database from a [`get_backup`](#get_backup) archive sent as the `payload`, the last part of a `multipart/form-data` request, as a background [job](#jobs). It takes the fields `restore_backup` takes for an archive; `harper restore_backup database=dev file=./dev.tar.gz` sends it. It is an operation of its own because a server without archive restore refuses it, where it would ignore an archive sent with `restore_backup` and restore its latest managed backup — see [restoring a `get_backup` archive](../backups/operations.md#restoring-a-get_backup-archive). A role's `operations` allowlist grants it by listing `restore_backup`, the command that sends it.
+
+```bash
+curl -u admin:password -F operation=restore_backup_archive -F database=dev -F payload=@dev.tar.gz http://localhost:9925/
 ```
 
 ### `get_backup`
@@ -2576,7 +2673,7 @@ Detailed documentation: [Database Jobs](../database/jobs.md)
 
 Returns job status (`CREATED`, `IN_PROGRESS`, `COMPLETE`, `ERROR`), timing, and result message for the specified job ID. Bulk import/export operations return a job ID on initiation, as does a `deploy_component` with `"restart": "rolling"`, as `restartJobId`. [`restart_service`](#restart_service) also returns one; with `"replicated": true`, its job's `status` and `result.replicated` report whether each node restarted, as [`replicated`](#restart_service-replicated) describes.
 
-From v5.4.0, a job whose work is deferred to the next startup stays `IN_PROGRESS` across the restart and names what will settle it in `deferred_to`. A [`restore_backup`](../backups/operations.md#restoring-at-the-next-startup) with `"on_restart": true` reports `"deferred_to": "restore-intent"` until the startup applies the restore.
+From v5.5.0, a job whose work is deferred to the next startup stays `IN_PROGRESS` across the restart and names what will settle it in `deferred_to`. A [`restore_backup`](../backups/operations.md#restoring-at-the-next-startup) with `"on_restart": true` reports `"deferred_to": "restore-intent"` until the startup applies the restore.
 
 ```json
 { "operation": "get_job", "id": "4a982782-929a-4507-8794-26dae1132def" }

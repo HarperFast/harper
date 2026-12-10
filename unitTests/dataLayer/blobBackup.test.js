@@ -5,6 +5,7 @@ const { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writ
 const { dirname, join } = require('node:path');
 const { tmpdir } = require('node:os');
 const {
+	assertBlobSnapshotRestorable,
 	assertEngineOnlyRestoreAllowed,
 	blobSnapshotDir,
 	blobsReadmeContent,
@@ -434,13 +435,64 @@ describe('blobBackup', function () {
 		});
 	});
 
+	describe('assertBlobSnapshotRestorable', function () {
+		const engineOnly = (blobRootCount) => ({ blobs: false, producer: { blob_root_count: blobRootCount } });
+		const refusal = (error) => error.statusCode === 400 && /storage\.blobPaths/.test(error.message);
+
+		it('refuses a snapshot with more roots than the database has', async function () {
+			writeBlob(rootA, 'a/a/a', 'from-a');
+			writeBlob(rootB, 'b/b/b', 'from-b');
+			await snapshotBlobs(backupDir, 1, [rootA, rootB]);
+			await assert.rejects(assertBlobSnapshotRestorable(backupDir, 1, [rootA]), refusal);
+			await assertBlobSnapshotRestorable(backupDir, 1, [rootA, rootB]);
+		});
+
+		it('refuses an engine-only backup whose manifest records more roots than the database has', async function () {
+			await assert.rejects(
+				assertBlobSnapshotRestorable(backupDir, 1, [rootA], engineOnly(2)),
+				(error) => refusal(error) && /its database had 2 blob root\(s\)/.test(error.message)
+			);
+			await assertBlobSnapshotRestorable(backupDir, 1, [rootA, rootB], engineOnly(2));
+			await assertBlobSnapshotRestorable(backupDir, 1, [rootA], engineOnly(1));
+		});
+
+		it('holds a manifest whose blobs flag is missing or not a boolean to its count, as apply treats it as engine-only', async function () {
+			for (const blobs of [null, undefined, 0]) {
+				await assert.rejects(
+					assertBlobSnapshotRestorable(backupDir, 1, [rootA], { blobs, producer: { blob_root_count: 2 } }),
+					refusal
+				);
+			}
+		});
+
+		it('admits an engine-only backup that recorded no count: 0 before it was recorded, or no producer at all', async function () {
+			await assertBlobSnapshotRestorable(backupDir, 1, [rootA], engineOnly(0));
+			await assertBlobSnapshotRestorable(backupDir, 1, [rootA], { blobs: false });
+		});
+
+		it('refuses an engine-only backup whose recorded count is not a count', async function () {
+			const producers = ['2', -1, 1.5, null].map((malformed) => engineOnly(malformed));
+			for (const manifest of [...producers, { blobs: false, producer: {} }]) {
+				await assert.rejects(
+					assertBlobSnapshotRestorable(backupDir, 1, [rootA], manifest),
+					(error) => error.statusCode === 400 && /no valid 'blob_root_count'/.test(error.message)
+				);
+			}
+		});
+
+		it('counts a backup with blobs by its snapshot, not by its manifest', async function () {
+			writeBlob(rootA, 'a/a/a', 'from-a');
+			await snapshotBlobs(backupDir, 1, [rootA]);
+			await assertBlobSnapshotRestorable(backupDir, 1, [rootA], { blobs: true, producer: { blob_root_count: 2 } });
+		});
+	});
+
 	describe('assertEngineOnlyRestoreAllowed', function () {
 		const engineOnly = { backupHasBlobs: false, allowEngineOnly: false };
 
 		it('refuses any blob-excluding backup without the opt-in, whatever the destination holds', function () {
-			// Decided from the manifest alone. Files present is the obvious hazard; empty roots are the
-			// non-obvious one, because getNextFileId re-seeds the per-database id counter by scanning the
-			// roots, so it hands out 1 again -- the id space the restored records already reference.
+			// Decided from the manifest alone: files present can belong to other records, and empty roots
+			// leave every restored reference missing.
 			writeBlob(rootA, '001/002/003', 'alpha');
 			for (const database of ['somedb', 'somedb-copy']) {
 				assert.throws(
@@ -455,8 +507,8 @@ describe('blobBackup', function () {
 				() => assertEngineOnlyRestoreAllowed('somedb', engineOnly),
 				(error) =>
 					/no longer belongs to it/.test(error.message) &&
-					/blob ids restart at 1/.test(error.message) &&
-					/not an escape/.test(error.message)
+					/as a new target database has none, every record's blob is missing/.test(error.message) &&
+					/accept_unverified_blobs/.test(error.message)
 			);
 		});
 

@@ -68,6 +68,10 @@ npx npm-merge-driver install --global
 
 This is optional — contributors who skip it will see standard merge conflict behavior. The driver is not used for server-side PR merges on GitHub.
 
+## Harper Pro
+
+Core is Apache-2.0. The [Pro contribution policy](pro/CONTRIBUTING.md) applies to the Elastic-2.0 sources in `pro/`. Run `npm run pro:build` and `npm run pro:test:unit` from the repository root. Run `npm run check:pro-boundary` to check imports and `npm run check:harper-pack` after the Pro build to check the core package.
+
 ## Repository Structure
 
 Most of the content within this repo is source files. The exceptions are `static` and `test` directories, and various configuration files (such as `eslint.config.mjs`, `prettier.config.mjs`, and `tsconfig.json`).

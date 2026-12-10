@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs';
 import { copyFile, link, mkdir, open, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
 import { ClientError } from '../utility/errors/hdbError.ts';
+import type { BackupManifest } from './backupManifest.ts';
 import logger from '../utility/logging/harper_logger.ts';
 import { isUnsupportedSyncError } from '../utility/fsync.ts';
 import { fsyncDirectoryAsync } from '../utility/durableFile.ts';
@@ -315,25 +316,37 @@ async function snapshotRootIndices(snapshotDir: string): Promise<number[]> {
 }
 
 /**
- * Reject (before any destructive step) a restore whose snapshot has more blob roots than the
- * database is currently configured with. File-backed blob references persist their `storageIndex`,
- * so a record written under root index 1 keeps resolving through `blobRoots[1]`; collapsing the
- * out-of-range index onto another root would preserve the bytes at the wrong address and the restore
- * would "succeed" while reads of those blobs fail. The operator must reconcile `storage.blobPaths`
- * to at least as many roots as the backup before restoring. Callers invoke this ahead of the engine
- * restore so a mismatch never purges the database.
+ * Reject (before any destructive step) a restore whose source had more blob roots than the database
+ * is currently configured with. File-backed blob references persist their `storageIndex`, so a record
+ * written under root index 1 keeps resolving through `blobRoots[1]`; collapsing the out-of-range index
+ * onto another root would preserve the bytes at the wrong address and the restore would "succeed"
+ * while reads of those blobs fail. The operator must reconcile `storage.blobPaths` to at least as many
+ * roots as the backup before restoring. Callers invoke this ahead of the engine restore so a mismatch
+ * never purges the database.
+ *
+ * An engine-only backup made before its manifest recorded the count says 0, or has no `producer`:
+ * unknown, and admitted.
  */
 export async function assertBlobSnapshotRestorable(
 	backupDir: string,
 	backupId: number,
-	blobRoots: string[]
+	blobRoots: string[],
+	manifest?: Pick<BackupManifest, 'blobs' | 'producer'>
 ): Promise<void> {
 	const indices = await snapshotRootIndices(blobSnapshotDir(backupDir, backupId));
-	const maxIndex = indices.length > 0 ? indices[indices.length - 1] : -1;
-	if (maxIndex >= blobRoots.length) {
+	let sourceRoots = indices.length > 0 ? indices[indices.length - 1] + 1 : 0;
+	// the apply step treats any falsy `blobs` as engine-only, so admission must too
+	const producer = manifest && !manifest.blobs ? manifest.producer : undefined;
+	const recorded = producer ? producer.blob_root_count : 0;
+	if (!(Number.isSafeInteger(recorded) && recorded >= 0)) {
+		throw new ClientError(`Cannot restore backup ${backupId}: its manifest has no valid 'blob_root_count'`);
+	}
+	const engineOnly = recorded > sourceRoots;
+	if (engineOnly) sourceRoots = recorded;
+	if (sourceRoots > blobRoots.length) {
 		throw new ClientError(
-			`Cannot restore backup ${backupId}: it captured ${maxIndex + 1} blob root(s) but the database is now configured with ${blobRoots.length}. ` +
-				`Blob references persist their root index, so restoring would mis-address blobs — set 'storage.blobPaths' to at least ${maxIndex + 1} root(s) before restoring.`
+			`Cannot restore backup ${backupId}: ${engineOnly ? 'its database had' : 'it captured'} ${sourceRoots} blob root(s) but the database is now configured with ${blobRoots.length}. ` +
+				`Blob references persist their root index, so restoring would mis-address blobs — set 'storage.blobPaths' to at least ${sourceRoots} root(s) before restoring.`
 		);
 	}
 }
@@ -342,21 +355,17 @@ export async function assertBlobSnapshotRestorable(
  * Refuse an engine-only restore unless the operator has accepted the mixed result.
  *
  * Restoring engine files without the matching blobs produces a mixed generation: records rolled back
- * to the backup point, addressing whichever blobs the roots happen to hold. There are two ways that
- * goes wrong, and the destination being empty rules out only the first:
+ * to the backup point, addressing whichever blobs the roots happen to hold. Either:
  *
  * 1. Blobs are present now, so a restored record can resolve onto a blob that no longer belongs to it,
  *    or onto nothing at all if the blob it referenced was deleted since the backup point.
- * 2. The roots are empty, so nothing collides today -- but blob ids are a per-database counter that
- *    `getNextFileId` (`resources/blob.ts`) re-seeds by scanning the roots. Empty roots re-seed at 1,
- *    which is exactly the id space the restored records already reference, so the *next* blob written
- *    is placed at a path a restored record points at. A brand-new target database is not exempt: its
- *    roots are empty for the same reason.
+ * 2. The roots are empty -- a brand-new target database's always are -- so every reference is missing,
+ *    which the proof refuses unless `accept_unverified_blobs`. The blob id counter, which `getNextFileId`
+ *    (`resources/blob.ts`) seeds from the files in the roots, would then hand out ids the restored
+ *    records already reference, so the proof raises the blob file id floor above them.
  *
  * Purging the roots instead is not the answer -- that strips blobs the restored records still
- * reference -- so the operator has to choose, and the choice is recorded. Case 2 would stop being a
- * hazard if the blob-id high-water mark were persisted with the engine and restored alongside it, so
- * the counter could not fall behind the references it has already handed out.
+ * reference -- so the operator has to choose, and the choice is recorded.
  */
 export function assertEngineOnlyRestoreAllowed(
 	databaseName: string,
@@ -371,7 +380,7 @@ export function assertEngineOnlyRestoreAllowed(
 	// the opt-in is accepting whichever one applies.
 	throw new ClientError(
 		`Cannot restore an engine-only backup over database '${databaseName}': the backup captured no blobs, so the restored records would address whichever blobs are on disk now. ` +
-			`If the database still has blob files, a record can resolve to a blob that no longer belongs to it; if it has none, blob ids restart at 1 and the next blob written lands on a path a restored record already references — so a new target database is not an escape. ` +
+			`If the database still has blob files, a record can resolve to a blob that no longer belongs to it; if it has none, as a new target database has none, every record's blob is missing, and the restore fails unless accept_unverified_blobs is passed too. ` +
 			`Restore a backup that includes blobs, or pass 'allow_engine_only' to accept the mixed result.`
 	);
 }
