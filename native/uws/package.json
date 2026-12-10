@@ -1,0 +1,50 @@
+{
+	"name": "@harperfast/uws",
+	"version": "0.1.0",
+	"description": "Node-API binding for the uWebSockets HTTP and WebSocket server",
+	"homepage": "https://github.com/HarperFast/harper/tree/main/native/uws",
+	"bugs": {
+		"url": "https://github.com/HarperFast/harper/issues"
+	},
+	"license": "Apache-2.0",
+	"author": {
+		"name": "HarperDB, Inc.",
+		"email": "opensource@harperdb.io",
+		"url": "https://harper.fast"
+	},
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/HarperFast/harper.git",
+		"directory": "native/uws"
+	},
+	"files": [
+		"dist",
+		"NOTICE"
+	],
+	"type": "commonjs",
+	"main": "./dist/index.js",
+	"types": "./dist/index.d.ts",
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"default": "./dist/index.js"
+		},
+		"./package.json": "./package.json"
+	},
+	"imports": {
+		"#binding": {
+			"uws-checkout": "./build/Release/uws.node",
+			"default": "./dist/platformBinding.js"
+		}
+	},
+	"scripts": {
+		"build": "npm run build:binding && npm run build:js",
+		"build:binding": "node-gyp rebuild",
+		"build:js": "node scripts/cleanDist.mts && tsc -p tsconfig.build.json",
+		"test": "node --conditions=uws-checkout --test --test-concurrency=1 \"test/**/*.test.mts\"",
+		"typecheck": "tsc -p tsconfig.json"
+	},
+	"engines": {
+		"node": "^22.18.0 || >=24.0.0"
+	}
+}

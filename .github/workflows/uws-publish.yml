@@ -1,0 +1,213 @@
+name: Publish uWS binding
+
+# Publishes @harperfast/uws and its seven platform packages at native/uws/package.json's version, from
+# main. The archives the build stage tested are the release: publishing preflights all of them before
+# uploading any, uploads the platform packages before the facade that pins them, installs the release
+# from the registry on every target before any dist-tag moves, and tags the commit last. A re-run
+# skips what is already published with the same bytes and fails on anything published with others.
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: uws-publish
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Refuse any ref but main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Publish uWS binding runs only on main, not $GITHUB_REF"
+          exit 1
+
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: native/uws/package.json
+          sparse-checkout-cone-mode: false
+
+      - name: Read the version
+        id: version
+        run: echo "version=$(jq -r .version native/uws/package.json)" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build
+    needs: plan
+    permissions:
+      contents: read
+    uses: ./.github/workflows/uws-build.yml
+    with:
+      upload: true
+
+  publish:
+    name: Publish to npm
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: uws-npm
+    permissions:
+      contents: read
+      id-token: write # npm provenance
+    env:
+      NEW_PACKAGE_OK: 1
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            .node-version
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          check-latest: true
+          package-manager-cache: false
+          registry-url: https://registry.npmjs.org
+
+      - name: Download the tested archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: uws-*
+          path: archives
+          merge-multiple: true
+
+      - name: Name the archives
+        run: |
+          count=0
+          for archive in archives/*.tgz; do
+            name=$(tar -xzOf "$archive" package/package.json | jq -r .name)
+            version=$(tar -xzOf "$archive" package/package.json | jq -r .version)
+            [ "$version" = "$VERSION" ] || { echo "::error::$archive is $name@$version, not $VERSION"; exit 1; }
+            if [ "$name" = @harperfast/uws ]; then echo "$name $archive" > facade.txt; else echo "$name $archive" >> platforms.txt; fi
+            count=$((count + 1))
+          done
+          if [ "$count" -ne 8 ] || [ ! -s facade.txt ]; then
+            echo "::error::expected 7 platform archives and the facade, found $count"
+            exit 1
+          fi
+          cat platforms.txt facade.txt
+
+      - name: Preflight every archive
+        run: |
+          while read -r name archive; do
+            .github/scripts/release-npm.sh preflight "$name" "$VERSION" "$archive"
+          done < <(cat platforms.txt facade.txt)
+
+      - name: Publish the platform packages
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_CONFIG_PROVENANCE: true
+        run: |
+          while read -r name archive; do
+            .github/scripts/release-npm.sh publish "$name" "$VERSION" "$archive"
+          done < platforms.txt
+
+      # The facade pins all seven: an install that resolves it must find each of them.
+      - name: Wait for the registry to serve every platform package
+        timeout-minutes: 15
+        run: |
+          while read -r name archive; do
+            integrity=sha512-$(openssl dgst -sha512 -binary "$archive" | base64 -w0)
+            until [ "$(npm view "$name@$VERSION" dist.integrity 2> /dev/null)" = "$integrity" ]; do sleep 10; done
+            echo "the registry serves $name@$VERSION"
+          done < platforms.txt
+
+      - name: Publish the facade
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_CONFIG_PROVENANCE: true
+        run: |
+          read -r name archive < facade.txt
+          .github/scripts/release-npm.sh publish "$name" "$VERSION" "$archive"
+
+  verify:
+    name: Install from the registry
+    needs: [plan, publish]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/uws-build.yml
+    with:
+      registry-version: ${{ needs.plan.outputs.version }}
+
+  promote:
+    name: Move dist-tags
+    needs: [plan, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: uws-npm
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            .node-version
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          check-latest: true
+          package-manager-cache: false
+          registry-url: https://registry.npmjs.org
+
+      - name: Promote every package
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          platforms=$(npm view "@harperfast/uws@$VERSION" optionalDependencies --json | jq -r 'keys[]')
+          [ "$(wc -l <<< "$platforms")" -eq 7 ] || { echo "::error::@harperfast/uws@$VERSION pins: $platforms"; exit 1; }
+          for name in $platforms; do
+            .github/scripts/release-npm.sh promote "$name" "$VERSION"
+          done
+          .github/scripts/release-npm.sh promote @harperfast/uws "$VERSION"
+
+  tag:
+    name: Tag the commit
+    needs: [plan, promote]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      TAG: uws-v${{ needs.plan.outputs.version }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: native/uws/package.json
+          sparse-checkout-cone-mode: false
+
+      - name: Tag uws-v<version>
+        run: |
+          existing=$(git ls-remote origin "refs/tags/$TAG" | cut -f1)
+          if [ -n "$existing" ]; then
+            git fetch --quiet --depth=1 origin "refs/tags/$TAG:refs/tags/$TAG"
+            [ "$(git rev-parse "$TAG^{commit}")" = "$GITHUB_SHA" ] || { echo "::error::$TAG already names another commit"; exit 1; }
+            echo "$TAG already names $GITHUB_SHA"
+            exit 0
+          fi
+          git tag "$TAG" "$GITHUB_SHA"
+          git push origin "refs/tags/$TAG"

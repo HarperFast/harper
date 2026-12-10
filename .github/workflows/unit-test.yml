@@ -384,16 +384,53 @@ jobs:
   # legs, so legs can be added or renamed without touching the ruleset. `always()` rather than
   # `!cancelled()`, because a skipped required check reads as passing. Every job above runs
   # unconditionally, so `success` is the only passing result.
+  # Builds the uWS binding only when a run changes it (or on a schedule or dispatch), and refuses a pull
+  # request that changes what its packages ship under an already published version.
+  uws-changes:
+    name: uWS binding changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      build: ${{ steps.changes.outputs.build }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Decide
+        id: changes
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: .github/scripts/uws-changes.sh "$EVENT" "$BEFORE"
+
+  uws:
+    name: uWS binding
+    needs: uws-changes
+    if: needs.uws-changes.outputs.build == 'true'
+    uses: ./.github/workflows/uws-build.yml
+
   unit-test-result:
     name: Unit Test
     if: always()
-    needs: [unit-test, unit-test-source, unit-test-windows, hnsw-plane, uws-tcp-macos, fulltext-plane]
+    needs: [unit-test, unit-test-source, unit-test-windows, hnsw-plane, uws-tcp-macos, fulltext-plane, uws-changes, uws]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
       - name: Every unit-test job passed
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
+          UWS_BUILD: ${{ needs.uws-changes.outputs.build }}
+          UWS_RESULT: ${{ needs.uws.result }}
+        # The uWS build may be skipped, and only when uws-changes passed and found nothing to build.
         run: |
           echo "$RESULTS"
-          for result in $RESULTS; do [ "$result" = success ] || exit 1; done
+          excused=
+          if [ "$UWS_BUILD" = false ] && [ "$UWS_RESULT" = skipped ]; then excused=1; fi
+          for result in $RESULTS; do
+            if [ "$result" = success ]; then continue; fi
+            if [ "$result" = skipped ] && [ -n "$excused" ]; then excused=; continue; fi
+            exit 1
+          done
