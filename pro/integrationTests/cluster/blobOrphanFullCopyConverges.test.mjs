@@ -183,11 +183,8 @@ suite('Blob orphan × full-copy convergence (#403/#405/#429, harper#1472)', { ti
 			}
 		);
 
-		await fetchWithRetry(nodeA.httpURL + '/SeedBlobAsset/' + (RECORD_COUNT + 1000), { retries: 10 });
-		await waitForHttp200(nodeB, '/BlobAsset/' + (RECORD_COUNT + 1000), 'a post-copy record to replicate to B');
-
-		// Live rows flow while a copy is still unfinalized, so wait out the watchdog for system and data. This
-		// must precede the restarting deploy below, which would clear an unfinalized copy.
+		// Wait out the watchdog on an idle link: a live write's commit can push a stalled finalization through,
+		// and the restarting deploy below would clear one.
 		const copyLog = async () => {
 			const lines = (await readLog(nodeB)).split('\n');
 			const completes = (database) =>
@@ -196,6 +193,7 @@ suite('Blob orphan × full-copy convergence (#403/#405/#429, harper#1472)', { ti
 				system: completes('system'),
 				data: completes('data'),
 				watchdogFires: lines.filter((line) => line.includes('Copy-finalization watchdog')),
+				lines,
 			};
 		};
 		await waitForCondition(
@@ -208,9 +206,27 @@ suite('Blob orphan × full-copy convergence (#403/#405/#429, harper#1472)', { ti
 		// The finalize threshold escalates only after a flush timeout, which re-runs the copy; the per-database
 		// count below catches that second COPY_COMPLETE, so one bound's wait is enough.
 		await delay(COPY_FINALIZE_FIRE_BOUND_MS + 2000);
-		const { system, data, watchdogFires } = await copyLog();
+		const { system, data, watchdogFires, lines } = await copyLog();
 		equal(watchdogFires.length, 0, `B's copy did not finalize:\n${watchdogFires.join('\n')}`);
 		deepEqual({ system, data }, { system: 1, data: 1 }, 'B re-ran a copy after COPY_COMPLETE');
+
+		// A reconnect can log the same skip twice, so count distinct records.
+		const skippedRecords = new Set();
+		for (const line of lines) {
+			const match = / for record (\S+) is unrecoverable at source /.exec(line);
+			if (match) skippedRecords.add(match[1]);
+		}
+		ok(
+			skippedRecords.has(ctx.aDeploymentId),
+			`B never skipped A's orphaned deployment payload (${ctx.aDeploymentId}); skipped: ${[...skippedRecords]}`
+		);
+		ok(
+			skippedRecords.size >= ORPHAN_COUNT + 1,
+			`expected B to skip ${ORPHAN_COUNT} orphaned data records plus the payload, skipped: ${[...skippedRecords]}`
+		);
+
+		await fetchWithRetry(nodeA.httpURL + '/SeedBlobAsset/' + (RECORD_COUNT + 1000), { retries: 10 });
+		await waitForHttp200(nodeB, '/BlobAsset/' + (RECORD_COUNT + 1000), 'a post-copy record to replicate to B');
 
 		await waitForOperationPath(nodeA, nodeB.hostname);
 		const probe = mkdtempSync(join(tmpdir(), 'post-copy-probe-'));
@@ -233,20 +249,5 @@ suite('Blob orphan × full-copy convergence (#403/#405/#429, harper#1472)', { ti
 		const peer = body.replicated?.find((result) => result.node === nodeB.hostname);
 		ok(peer && !peer.error, `B did not report a successful deploy: ${JSON.stringify(body)}`);
 		await waitForHttp200(nodeB, '/PostCopyProbe/', 'the post-copy component to serve on B');
-
-		// Restarts and reconnects can log the same skip twice, so count distinct records.
-		const skippedRecords = new Set();
-		for (const line of (await readLog(nodeB)).split('\n')) {
-			const match = / for record (\S+) is unrecoverable at source /.exec(line);
-			if (match) skippedRecords.add(match[1]);
-		}
-		ok(
-			skippedRecords.has(ctx.aDeploymentId),
-			`B never skipped A's orphaned deployment payload (${ctx.aDeploymentId}); skipped: ${[...skippedRecords]}`
-		);
-		ok(
-			skippedRecords.size >= ORPHAN_COUNT + 1,
-			`expected B to skip ${ORPHAN_COUNT} orphaned data records plus the payload, skipped: ${[...skippedRecords]}`
-		);
 	});
 });
