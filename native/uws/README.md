@@ -60,8 +60,8 @@ total a short response already sent, or else the chunk as the whole body. The ch
 `totalSize` and must not be empty (a
 bodyless response, as for `HEAD`, ends with `endWithoutBody(totalSize)`), a response it left short
 must be finished with `tryEnd` at the same `totalSize`, and an app cannot be changed from a
-callback that its own `close()` runs, and no app can gain a route while a route or upgrade handler
-runs synchronously (uWebSockets is walking its routes then); each throws otherwise.
+callback that its own `close()` runs, and no app can gain a route while a route or upgrade handler,
+or the `open` of a WebSocket route without one, runs synchronously (uWebSockets is walking its routes then); each throws otherwise.
 
 The `ArrayBuffer` passed to a WebSocket `message` or `close` handler, or to an `onData` callback, is
 a copy that stays intact after the call. uWebSockets.js lends its receive memory instead and detaches
