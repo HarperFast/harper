@@ -1,6 +1,25 @@
 A write the kernel took only part of polled for readable as well as writable, so a socket paused to
-hold back an upload started reading again. A short write now adds writable to what the socket polls for.
+hold back an upload started reading again. A short write now adds writable to what the socket polls
+for, and a pause adds to the events an earlier pause saved, so pausing again before that write drains
+keeps the readable interest for the resume.
 
+--- a/src/AsyncSocket.h
++++ b/src/AsyncSocket.h
+@@ -60,11 +60,9 @@ private:
+         AsyncSocketData<SSL> *asyncSocketData = getAsyncSocketData();
+ 
+         if (toggle) {
+-            /* Pause */
+-            int events = us_poll_events(p);
+-            if (events) {
+-                asyncSocketData->pausedEvents = events;
+-            }
++            /* Pause, adding to what an earlier pause saved: a short write since then polls for
++             * writable alone */
++            asyncSocketData->pausedEvents |= us_poll_events(p);
+             us_poll_change(p, loop, 0);
+         } else {
+             /* Resume, keeping any writable interest a failed write added while paused, and keep the
 --- a/uSockets/src/socket.c
 +++ b/uSockets/src/socket.c
 @@ -164,7 +164,7 @@ int us_socket_write2(int ssl, struct us_socket_t *s, const char *header, int hea
