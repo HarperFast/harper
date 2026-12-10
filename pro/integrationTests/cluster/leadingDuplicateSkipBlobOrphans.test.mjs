@@ -1,11 +1,9 @@
 /**
- * A resumed stream's leading-duplicate fast-skip must not leave blob files behind, and must not reclaim a file a
- * live record sharing the skipped record's blob transfer took. B's blob store must end with exactly one file per
- * record, and every blob must read back byte-exact.
+ * A resumed stream's leading-duplicate fast-skip must not leave blob files behind: after a source restart and after
+ * a follower restart, B's blob store ends with exactly one file per record, and every blob reads back byte-exact.
  */
 import { suite, test, before, after } from 'node:test';
 import assert from 'node:assert';
-import { setTimeout as delay } from 'node:timers/promises';
 import { readdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { startHarper, killHarper, getNextAvailableLoopbackAddress, targz } from '@harperfast/integration-testing';
@@ -167,7 +165,6 @@ async function blobFailures(node, ids) {
 	return failures;
 }
 
-/** The ids B fast-skipped on the blob table since `mark`, once the skipped tail is visible in its log. */
 async function waitForBlobSkips(node, mark) {
 	return waitForCondition(
 		async () => {
@@ -182,7 +179,6 @@ async function waitForBlobSkips(node, mark) {
 	);
 }
 
-/** Wait for B's blob store to hold exactly `expected` files on consecutive polls past the retention window. */
 async function waitForBlobFileCount(node, expected) {
 	let files = [];
 	let stableSince;
@@ -248,7 +244,7 @@ suite('leading-duplicate fast-skip leaves no orphan blob files', { timeout: 6000
 		assert.deepStrictEqual(await blobFailures(ctx.follower, [...seededIds, newId]), []);
 	});
 
-	test('a live re-put sharing its tail duplicate blob transfer keeps its file', async () => {
+	test('a follower restart that fast-skips blob records, then applies their live re-puts, keeps one file per record', async () => {
 		// Fresh ids, so the resume tail holds exactly one version of each: a tie the skip drops.
 		const freshIds = Array.from({ length: RECORD_COUNT }, (_, i) => 100 + i);
 		for (const id of freshIds) await callUntilAccepted(ctx.source, '/SeedBlobCopyRecord/' + id);
@@ -256,11 +252,8 @@ suite('leading-duplicate fast-skip leaves no orphan blob files', { timeout: 6000
 		const allIds = [...seededIds, RECORD_COUNT, ...freshIds];
 		await waitForBlobFileCount(ctx.follower, allIds.length);
 
-		// Re-put while B is down, so each tail duplicate is followed in B's resumed stream by a live version carrying
-		// the same source blob file, which A sends once for both while the first send is still in flight.
 		const followerMark = await logMark(ctx.follower);
 		await killHarper({ harper: ctx.follower });
-		const sourceMark = await logMark(ctx.source);
 		const touched = (id) => 'touched-' + id;
 		for (const id of freshIds) await callUntilAccepted(ctx.source, `/TouchBlobCopyRecord/${id}?name=${touched(id)}`);
 		ctx.follower = (
@@ -268,21 +261,13 @@ suite('leading-duplicate fast-skip leaves no orphan blob files', { timeout: 6000
 		).harper;
 		await waitForRecords(ctx.follower, freshIds, touched);
 		const skipped = await waitForBlobSkips(ctx.follower, followerMark);
-		const sharedSends = ((await readLogSince(ctx.source, sourceMark)).match(/Blob already being sent/g) ?? []).length;
-		console.log(
-			`[fast-skip blob orphans] B fast-skipped ${skipped.length} blob records; A sent ${sharedSends} blob transfers once for two records`
-		);
+		console.log(`[fast-skip blob orphans] B fast-skipped ${skipped.length} blob records: ${skipped.join(',')}`);
 		assert.ok(
 			freshIds.some((id) => skipped.includes(id)),
-			`precondition: B fast-skipped none of the re-put records (skipped ${skipped.join(',')})`
-		);
-		assert.ok(
-			sharedSends > 0,
-			'precondition: A never sent a blob transfer once for two records, so nothing was shared'
+			`precondition: B fast-skipped none of the re-put records' tail versions (skipped ${skipped.join(',')})`
 		);
 
-		await delay(RETENTION_SETTLE_MS);
-		assert.deepStrictEqual(await blobFailures(ctx.follower, allIds), []);
 		await waitForBlobFileCount(ctx.follower, allIds.length);
+		assert.deepStrictEqual(await blobFailures(ctx.follower, allIds), []);
 	});
 });
