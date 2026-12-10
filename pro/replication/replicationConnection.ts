@@ -107,8 +107,8 @@ import { isValidFloor, originFloorsDurable } from '../../resources/originClosedF
 import {
 	COPY_BOUND_KEY,
 	type CopyBoundChange,
+	copyFenceAtLeast,
 	fenceUnfencedCopies,
-	highestCopyFence,
 	readCopyBounds,
 	readCopyFence,
 	readOriginStateEpoch,
@@ -4388,14 +4388,14 @@ export function copyFenceFor(
 	return fence;
 }
 
-/** The fence a copy from this node passes on: one it cannot place is taken as no lower than now. */
+/** The fence a copy from this node passes on: one it cannot place is taken as no lower than anything it holds. */
 function leaderCopyFence(dbisDB: DbisStore | undefined): number {
+	if (!dbisDB) return 0;
 	try {
-		const fence = dbisDB ? readCopyFence(dbisDB) : 0;
-		return Number.isFinite(fence) ? fence : Math.max(Date.now(), highestCopyFence(dbisDB));
-	} catch {
-		return Date.now();
-	}
+		const fence = readCopyFence(dbisDB);
+		if (Number.isFinite(fence)) return fence;
+	} catch {}
+	return copyFenceAtLeast(dbisDB, Date.now());
 }
 
 const fencedRoots = new WeakSet<object>();

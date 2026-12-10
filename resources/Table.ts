@@ -137,8 +137,7 @@ import {
 	checkpointScope,
 	encodeCheckpoint,
 	positionBefore,
-	readCopyBounds,
-	readCopyFence,
+	readCopyHistoryStart,
 	readOriginStateEpoch,
 	resumeBoundary,
 	validateCheckpoint,
@@ -2506,9 +2505,8 @@ function portableHistoryStart(table: any): number {
 		// the class on this thread may predate a stamp another thread wrote
 		const createdTime = catalogCreatedTime(table) ?? table.createdTime;
 		if (createdTime > start) start = createdTime;
-		for (const bound of readCopyBounds(table.dbisDB).values()) if (bound > start) start = bound;
-		const fence = readCopyFence(table.dbisDB);
-		if (fence > start) start = fence;
+		const copied = readCopyHistoryStart(table.dbisDB);
+		if (copied > start) start = copied;
 	} catch (error) {
 		harperLogger.warn?.(`Could not read where the history of ${table.tableName} begins on this node`, error);
 		return Infinity;

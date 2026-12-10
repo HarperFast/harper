@@ -111,9 +111,16 @@ export function membersDigest(members: Iterable<[name: string, generation: strin
  * malformed row throws: a bound read as absent would admit.
  */
 export function readCopyBounds(dbisDb: any): Map<number, number> {
+	return scanCopyBounds(dbisDb);
+}
+
+/** Merges every bound row, adding to `peers` each peer a row other than a projection hole's names. */
+function scanCopyBounds(dbisDb: any, peers?: Set<number>): Map<number, number> {
 	const bounds = new Map<number, number>();
-	for (const { value } of dbisDb.getRange({ start: COPY_BOUND_KEY, end: [COPY_BOUND_KEY, Buffer.from([0xff])] })) {
+	for (const { key, value } of dbisDb.getRange({ start: COPY_BOUND_KEY, end: [COPY_BOUND_KEY, Buffer.from([0xff])] })) {
 		mergeCopyBoundRow(bounds, value);
+		// a projection's hole row refuses on its own, through its bound
+		if (peers && typeof key?.[1] === 'number' && key[2] !== 'hole') peers.add(key[1]);
 	}
 	return bounds;
 }
@@ -258,23 +265,45 @@ export async function writeCopyBounds(
  * started is unknown and nothing is complete (`Infinity`) until `fenceUnfencedCopies` records one.
  */
 export function readCopyFence(dbisDb: any): number {
-	const fenced = new Set<number>();
+	const peers = new Set<number>();
+	scanCopyBounds(dbisDb, peers);
+	return fenceOver(dbisDb, peers);
+}
+
+/**
+ * Where a portable position's history on this node can begin as far as copies decide it: above every copy bound and
+ * at or above the copy fence (`readCopyFence`), in one pass over each range.
+ */
+export function readCopyHistoryStart(dbisDb: any): number {
+	const peers = new Set<number>();
+	let start = 0;
+	for (const bound of scanCopyBounds(dbisDb, peers).values()) if (bound > start) start = bound;
+	const fence = fenceOver(dbisDb, peers);
+	return fence > start ? fence : start;
+}
+
+function fenceOver(dbisDb: any, boundedPeers: Set<number>): number {
 	let fence = 0;
 	for (const { key, value } of dbisDb.getRange({ start: COPY_FENCE_KEY, end: [COPY_FENCE_KEY, Buffer.from([0xff])] })) {
 		if (!isCopyBound(value?.fence)) throw unreadableCopyBound();
-		fenced.add(key[1]);
+		boundedPeers.delete(key[1]);
 		if (value.fence > fence) fence = value.fence;
 	}
-	for (const peerId of copyBoundPeers(dbisDb)) if (!fenced.has(peerId)) return Infinity;
-	return fence;
+	return boundedPeers.size > 0 ? Infinity : fence;
 }
 
-/** The highest fence any copy recorded, whether or not every copy has one. */
-export function highestCopyFence(dbisDb: any): number {
-	let fence = 0;
+/**
+ * A fence no lower than any this node can read: every readable fence and copy bound, and `now`. For a node whose own
+ * fence is unknown or unreadable, so a copy from it skips no gap it holds.
+ */
+export function copyFenceAtLeast(dbisDb: any, now: number): number {
+	let fence = now;
 	for (const { value } of dbisDb.getRange({ start: COPY_FENCE_KEY, end: [COPY_FENCE_KEY, Buffer.from([0xff])] })) {
-		if (!isCopyBound(value?.fence)) throw unreadableCopyBound();
-		if (value.fence > fence) fence = value.fence;
+		if (isCopyBound(value?.fence) && value.fence > fence) fence = value.fence;
+	}
+	for (const { key, value } of dbisDb.getRange({ start: COPY_BOUND_KEY, end: [COPY_BOUND_KEY, Buffer.from([0xff])] })) {
+		if (key?.[2] === 'hole' || !value || typeof value !== 'object') continue;
+		for (const bound of Object.values(value)) if (isCopyBound(bound) && bound > fence) fence = bound;
 	}
 	return fence;
 }
@@ -282,7 +311,6 @@ export function highestCopyFence(dbisDb: any): number {
 function copyBoundPeers(dbisDb: any): Set<number> {
 	const peers = new Set<number>();
 	for (const key of dbisDb.getKeys({ start: COPY_BOUND_KEY, end: [COPY_BOUND_KEY, Buffer.from([0xff])] })) {
-		// a projection's hole row refuses on its own, through `readCopyBounds`
 		if (typeof key?.[1] === 'number' && key[2] !== 'hole') peers.add(key[1]);
 	}
 	return peers;
