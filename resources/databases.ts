@@ -1341,7 +1341,7 @@ export function tableIncarnation(table: {
 		if (!row || row.dropping || (Number.isFinite(table.createdTime) && table.createdTime !== row.createdTime)) return;
 		const droppedTime = table.dbisDB.getSync(droppedRowKey(table.tableName))?.droppedTime;
 		if (!Number.isFinite(droppedTime)) return '0';
-		if (!(row.createdTime > droppedTime)) return;
+		if (!(row.createdTime >= droppedTime)) return;
 		return String(droppedTime);
 	} catch (error) {
 		logger.warn(`Could not read which incarnation of ${table.tableName} this node holds`, error);

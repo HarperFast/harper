@@ -282,7 +282,8 @@ export function highestCopyFence(dbisDb: any): number {
 function copyBoundPeers(dbisDb: any): Set<number> {
 	const peers = new Set<number>();
 	for (const key of dbisDb.getKeys({ start: COPY_BOUND_KEY, end: [COPY_BOUND_KEY, Buffer.from([0xff])] })) {
-		if (typeof key?.[1] === 'number') peers.add(key[1]);
+		// a projection's hole row refuses on its own, through `readCopyBounds`
+		if (typeof key?.[1] === 'number' && key[2] !== 'hole') peers.add(key[1]);
 	}
 	return peers;
 }
@@ -299,10 +300,11 @@ export async function fenceUnfencedCopies(rootStore: any, now: number): Promise<
 	for (const peerId of copyBoundPeers(dbisDb)) {
 		if (dbisDb.getSync([COPY_FENCE_KEY, peerId]) !== undefined) continue;
 		let fence = now;
-		for (const { value } of dbisDb.getRange({
-			start: [COPY_BOUND_KEY, peerId],
-			end: [COPY_BOUND_KEY, peerId, Buffer.from([0xff])],
+		for (const { key, value } of dbisDb.getRange({
+			start: COPY_BOUND_KEY,
+			end: [COPY_BOUND_KEY, Buffer.from([0xff])],
 		})) {
+			if (key[1] !== peerId || key[2] === 'hole') continue;
 			for (const bound of Object.values(value ?? {})) if (isCopyBound(bound) && bound > fence) fence = bound;
 		}
 		if (await writeCopyBounds(rootStore, peerId, { fence })) fenced++;

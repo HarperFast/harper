@@ -116,7 +116,7 @@ function connected(node, peers) {
 	}, `${node.hostname} connected to ${peers} peer(s)`);
 }
 
-/** An SSE stream of the table on `node`: the response starts with its first frame, so the table must hold a record. */
+/** An SSE stream of the table on `node`; a stream that is not refused starts with its first frame, so the table must hold a record. */
 async function connect(node, lastEventId) {
 	const controller = new AbortController();
 	const headers = { Authorization: authOf(node), Accept: 'text/event-stream' };
@@ -157,6 +157,8 @@ async function connect(node, lastEventId) {
 			return frameOf(id, type).id;
 		},
 		changes: () => frames.filter((frame) => frame.id).map((frame) => `${frame.data.type}:${frame.data.id}`),
+		// a replay from before the node last started issues no ids
+		received: () => frames.filter((frame) => frame.data?.type).map((frame) => `${frame.data.type}:${frame.data.id}`),
 		close: () => controller.abort(),
 	};
 }
@@ -301,27 +303,38 @@ suite('Event stream position resume across nodes (harper#4676)', { timeout: 900_
 				!(await holds(ctx.nodeC, 'g2', signal)),
 			'the copy to C'
 		);
-		// A takes a copy back from C as well, which ends A's position streams; the next one opens after it
-		await delay(5_000);
-		const later = await connect(ctx.nodeA);
-		equal(later.status, 200);
-		await put(ctx.nodeA, 'g3');
-		const after = await later.idOf('g3');
-		await put(ctx.nodeA, 'g4');
-		await later.idOf('g4');
-		later.close();
-		await until((signal) => holds(ctx.nodeC, 'g4', signal), 'g4 on C');
+		// A takes a copy back from C as well, which ends A's open position streams: retry until a stream outlives it
+		let issued;
+		for (let attempt = 0; !issued && attempt < 6; attempt++) {
+			const later = await connect(ctx.nodeA);
+			const [first, second] = [`g3-${attempt}`, `g4-${attempt}`];
+			try {
+				equal(later.status, 200);
+				await put(ctx.nodeA, first);
+				const id = await later.idOf(first);
+				await put(ctx.nodeA, second);
+				await later.idOf(second);
+				issued = { id, first, second };
+			} catch {
+				await delay(2_000);
+			} finally {
+				later.close();
+			}
+		}
+		ok(issued, 'a stream on A issued two ids after the copies');
+		const { id: after, first, second } = issued;
+		await until((signal) => holds(ctx.nodeC, second, signal), `${second} on C`);
 		async function expectFenced(when) {
 			equal((await connect(ctx.nodeC, skipped)).status, 410, `C holds no log of the put and delete of g2 (${when})`);
 			const resumed = await connect(ctx.nodeC, after);
 			equal(resumed.status, 200, `an id after the copy resumes on C (${when})`);
-			await resumed.idOf('g4');
-			deepEqual(resumed.changes(), ['put:g3', 'put:g4']);
+			await resumed.idOf(second);
+			deepEqual(resumed.received(), [`put:${first}`, `put:${second}`]);
 			resumed.close();
 		}
 		// the copy's bounds have settled to what it copied, leaving the fence alone to cover g2
 		await expectFenced('after the copy settled');
-		// a restart fences a copy that has none at its own time, which would refuse g3's id too
+		// a restart fences a copy that has none at its own time, which would refuse the later id too
 		await restartNode(ctx.nodeC);
 		await restReady(ctx.nodeC);
 		await connected(ctx.nodeC, 1);

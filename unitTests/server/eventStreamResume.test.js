@@ -1040,8 +1040,9 @@ describe('Table event stream resume (harper#515)', function () {
 			const row = T.dbisDB.getSync(catalogKey);
 			assert.ok(Number.isFinite(row?.createdTime), 'precondition: the table carries a creation stamp');
 			await T.dbisDB.put(catalogKey, { ...row, createdTime: key + 1 });
+			// a class loaded before the stamp carries none, so only the catalog's stamp can refuse the position
 			const classStamp = T.createdTime;
-			T.createdTime = key + 1;
+			T.createdTime = undefined;
 			try {
 				for (const path of [url, `${url}a`]) assert.strictEqual((await connect(positions, path, id)).status, 410, path);
 			} finally {
