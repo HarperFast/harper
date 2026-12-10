@@ -2505,7 +2505,7 @@ function portableHistoryStart(table: any): number {
 		// the class on this thread may predate a stamp another thread wrote
 		const createdTime = catalogCreatedTime(table) ?? table.createdTime;
 		if (createdTime > start) start = createdTime;
-		const copied = readCopyHistoryStart(table.dbisDB);
+		const copied = readCopyHistoryStart(table.dbisDB, table.primaryStore?.rootStore);
 		if (copied > start) start = copied;
 	} catch (error) {
 		harperLogger.warn?.(`Could not read where the history of ${table.tableName} begins on this node`, error);

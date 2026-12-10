@@ -4388,14 +4388,22 @@ export function copyFenceFor(
 	return fence;
 }
 
-/** The fence a copy from this node passes on: one it cannot place is taken as no lower than anything it holds. */
-function leaderCopyFence(dbisDB: DbisStore | undefined): number {
+/**
+ * The fence a copy from this node passes on, once any copy it holds with no fence is fenced. One it still cannot place
+ * (an unreadable row) is taken as no lower than anything it can read; a read failure never stops the copy.
+ */
+async function leaderCopyFence(dbisDB: DbisStore | undefined, rootStore: any): Promise<number> {
 	if (!dbisDB) return 0;
 	try {
+		await fenceUnfencedCopies(rootStore, Date.now());
 		const fence = readCopyFence(dbisDB);
 		if (Number.isFinite(fence)) return fence;
 	} catch {}
-	return copyFenceAtLeast(dbisDB, Date.now());
+	try {
+		return copyFenceAtLeast(dbisDB, Date.now());
+	} catch {
+		return Date.now();
+	}
 }
 
 const fencedRoots = new WeakSet<object>();
@@ -11390,7 +11398,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 														: relayedAnchors;
 												const copyStartOptions = {
 													...(sendingProjection && { shardingProjection: true }),
-													copyFence: leaderCopyFence(getDatabaseStores().dbisDB),
+													copyFence: await leaderCopyFence(
+														getDatabaseStores().dbisDB,
+														(auditStore ?? getDatabaseStores().auditStore)?.rootStore
+													),
 												};
 												// Tell the follower a bulk copy is starting, its anchor, and the copy-cursor version, so it tracks
 												// a resume cursor a later leader can validate before trusting the skip or the anchor.
@@ -14861,8 +14872,13 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			peerCapabilitiesLearned && peerSupportsTableLifecycle(peerCapabilities)
 				? getTableDrops(databaseName)
 						.filter((marker) => tableSentToPeer(marker.table))
-						// a receiver keeps the first MAX_DROP_MARKERS_PER_FRAME; the newest are the ones a peer most likely missed
-						.sort((a, b) => b.droppedTime - a.droppedTime)
+						// a receiver keeps the first MAX_DROP_MARKERS_PER_FRAME: a live table's own drop first, since a node's
+						// position ids name it, then the newest, the ones a peer most likely missed
+						.sort(
+							(a, b) =>
+								Number(Boolean(database?.[b.table])) - Number(Boolean(database?.[a.table])) ||
+								b.droppedTime - a.droppedTime
+						)
 						.slice(0, MAX_DROP_MARKERS_PER_FRAME)
 				: [];
 		const frame: any[] = [DB_SCHEMA, tableDefinitions, databaseName, subscriptionSetupRequestId];

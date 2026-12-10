@@ -233,6 +233,8 @@ export async function writeCopyBounds(
 				if (fenceRow) dbisDb.putSync(fenceKey, fenceRow, { transaction });
 				for (const key of removals) dbisDb.removeSync(key, { transaction });
 				await commitTrackedRocksTransaction(transaction, dbisDb, rootStore);
+				// copied rows are applied once this resolves, and they must not outlast the fence that refuses their gap
+				if (fenceRow && typeof rootStore.syncWal === 'function') await rootStore.syncWal();
 			} catch (error) {
 				// a staged or rejected transaction stays open and would pin a snapshot
 				try {
@@ -274,13 +276,20 @@ export function readCopyFence(dbisDb: any): number {
  * Where a portable position's history on this node can begin as far as copies decide it: above every copy bound and
  * at or above the copy fence (`readCopyFence`), in one pass over each range.
  */
-export function readCopyHistoryStart(dbisDb: any): number {
+export function readCopyHistoryStart(dbisDb: any, rootStore?: any): number {
+	// every bound or fence commit bumps the epoch after it lands, so a result read across an unchanged one is current
+	const epoch = rootStore && epochWord(rootStore) ? readOriginStateEpoch(rootStore) : undefined;
+	const cached = copyHistoryStarts.get(dbisDb);
+	if (epoch !== undefined && cached?.epoch === epoch) return cached.start;
 	const peers = new Set<number>();
 	let start = 0;
 	for (const bound of scanCopyBounds(dbisDb, peers).values()) if (bound > start) start = bound;
 	const fence = fenceOver(dbisDb, peers);
-	return fence > start ? fence : start;
+	if (fence > start) start = fence;
+	if (epoch !== undefined && readOriginStateEpoch(rootStore) === epoch) copyHistoryStarts.set(dbisDb, { epoch, start });
+	return start;
 }
+const copyHistoryStarts = new WeakMap<object, { epoch: number; start: number }>();
 
 function fenceOver(dbisDb: any, boundedPeers: Set<number>): number {
 	let fence = 0;
