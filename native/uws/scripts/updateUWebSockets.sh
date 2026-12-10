@@ -1,19 +1,31 @@
 #!/bin/sh
-# Replaces deps/ with a uWebSockets release tag and the uSockets commit that tag pins, keeping only
-# their src directories and both licenses, and records both commits in deps/VERSION.
-# Rerunning it at the recorded tag reproduces deps/ exactly.
+# Replaces deps/uWebSockets with a uWebSockets tag or commit and the uSockets commit it pins, keeping
+# only their src directories and both licenses, then applies deps/patches/*.patch in order and records
+# both commits and the patches in deps/VERSION. Rerunning it at the recorded commit reproduces deps/
+# exactly.
 #
-#   sh scripts/updateUWebSockets.sh v20.78.0
+#   sh scripts/updateUWebSockets.sh v20.81.0
 set -eu
-tag=$1
+ref=$1
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$tag" https://github.com/uNetworking/uWebSockets.git "$work/uWebSockets"
+git init --quiet "$work/uWebSockets"
+git -C "$work/uWebSockets" fetch --quiet --depth 1 https://github.com/uNetworking/uWebSockets.git "$ref"
+git -C "$work/uWebSockets" -c advice.detachedHead=false checkout --quiet FETCH_HEAD
 git -C "$work/uWebSockets" submodule update --quiet --init --depth 1 uSockets
+for patch in "$root"/deps/patches/*.patch; do
+	[ -e "$patch" ] || continue
+	patch --quiet --batch --forward -p1 -d "$work/uWebSockets" < "$patch"
+done
 rm -rf "$root/deps/uWebSockets"
 mkdir -p "$root/deps/uWebSockets/uSockets"
 cp -R "$work/uWebSockets/src" "$work/uWebSockets/LICENSE" "$root/deps/uWebSockets/"
 cp -R "$work/uWebSockets/uSockets/src" "$work/uWebSockets/uSockets/LICENSE" "$root/deps/uWebSockets/uSockets/"
-printf 'uWebSockets %s %s\nuSockets %s\n' "$tag" "$(git -C "$work/uWebSockets" rev-parse HEAD)" \
-	"$(git -C "$work/uWebSockets/uSockets" rev-parse HEAD)" > "$root/deps/VERSION"
+{
+	printf 'uWebSockets %s %s\nuSockets %s\n' "$ref" "$(git -C "$work/uWebSockets" rev-parse HEAD)" \
+		"$(git -C "$work/uWebSockets/uSockets" rev-parse HEAD)"
+	for patch in "$root"/deps/patches/*.patch; do
+		if [ -e "$patch" ]; then printf 'patch %s\n' "$(basename "$patch")"; fi
+	done
+} > "$root/deps/VERSION"
