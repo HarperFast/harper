@@ -312,6 +312,30 @@ describe('Resource-API delete caller shapes', function () {
 				assert.deepStrictEqual(await liveIds(), [1, 3]);
 			});
 
+			it('Table.delete(a query whose conditions property will not take the list read) rejects with 400 and deletes nothing', async () => {
+				const notWritable = (error) => {
+					assert.ok(error instanceof ClientError, `expected a ClientError, got ${error}`);
+					assert.strictEqual(error.statusCode, 400);
+					assert.strictEqual(
+						error.message,
+						'A delete by an iterator of conditions needs a writable conditions property'
+					);
+					return true;
+				};
+				const condition = { attribute: 'name', value: 'b' };
+				const readOnly = Object.defineProperty({}, 'conditions', { value: [condition].values(), enumerable: true });
+				await assert.rejects(Shapes.delete(readOnly), notWritable);
+				const shared = [condition].values();
+				const ignoresWrites = {
+					get conditions() {
+						return shared;
+					},
+					set conditions(value) {},
+				};
+				await assert.rejects(Shapes.delete(ignoresWrites), notWritable);
+				assert.deepStrictEqual(await liveIds(), [1, 2, 3]);
+			});
+
 			it('Table.delete(a query with a non-enumerable limit and a generator of conditions) keeps the limit', async () => {
 				const conditions = (function* () {
 					yield { attribute: 'id', comparator: 'greater_than', value: 1 };
