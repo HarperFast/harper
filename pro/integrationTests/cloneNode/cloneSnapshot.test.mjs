@@ -167,7 +167,7 @@ suite('Clone Node - restores the leader’s snapshot (harper#5119)', { timeout: 
 	});
 
 	after(async () => {
-		await stopAndTeardownNodes([ctx.leader, ctx.member, ctx.clone].filter(Boolean));
+		await stopAndTeardownNodes([ctx.leader, ctx.member, ctx.clone, ctx.second].filter(Boolean));
 	});
 
 	test('a first member joins from the snapshot and both sides replicate', async () => {
@@ -231,5 +231,16 @@ suite('Clone Node - restores the leader’s snapshot (harper#5119)', { timeout: 
 		const log = await readLog(ctx.clone);
 		equal(log.split(`Requesting full copy of database ${DATABASE} `).length - 1, 0, 'the clone never copied');
 		assertBlobs(ctx.clone, ctx.leader);
+	});
+
+	test('a node joins from a member that itself joined by snapshot', async () => {
+		ctx.second = await startClone(ctx, ctx.member);
+		await waitForAvailable(ctx.second);
+		await assertRestoredFromSnapshot(ctx.second);
+		await put(ctx.second, [record('from-second', 'second')]);
+		await put(ctx.leader, [record('leader-after-second', 'leader')]);
+		const nodes = [ctx.leader, ctx.member, ctx.clone, ctx.second];
+		await waitForSameRows(nodes, expected, 'all four nodes to agree');
+		assertBlobs(ctx.second, ctx.leader);
 	});
 });
