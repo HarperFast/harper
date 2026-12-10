@@ -236,6 +236,17 @@ describe('Resource-API delete caller shapes', function () {
 				assert.deepStrictEqual(await liveIds(), [1, 2, 3]);
 			});
 
+			it('Table.delete({ conditions }) with a Set whose iterator yields none rejects with 400 and deletes nothing', async () => {
+				class Hidden extends Set {
+					*[Symbol.iterator]() {}
+				}
+				await assert.rejects(
+					Shapes.delete({ conditions: new Hidden([{ attribute: 'name', value: 'b' }]) }),
+					yieldedNone
+				);
+				assert.deepStrictEqual(await liveIds(), [1, 2, 3]);
+			});
+
 			it('Table.delete(an empty Set target) rejects with 400 and deletes nothing, even with a length property', async () => {
 				await assert.rejects(Shapes.delete(collection([])), yieldedNone);
 				await assert.rejects(Shapes.delete(collection([], { length: 0 })), yieldedNone);

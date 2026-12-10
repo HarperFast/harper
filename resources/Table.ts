@@ -8939,9 +8939,9 @@ export function makeTable(options): TableResourceClass {
 				}
 				if (iterated) {
 					// the scan reads a Set again; reading may spend any other source, so the scan gets its list
-					const reread = conditions instanceof Set;
+					const reread = utilTypes.isSet(conditions);
 					if (!reread) conditions = Array.from(conditions);
-					if ((reread ? conditions.size : conditions.length) === 0)
+					if (reread ? conditions[Symbol.iterator]().next().done : conditions.length === 0)
 						throw new ClientError('A delete by an iterator of conditions needs at least one condition');
 					if (!reread) (scanTarget as any).conditions = conditions;
 				}
