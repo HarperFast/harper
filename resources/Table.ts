@@ -9611,9 +9611,8 @@ export function makeTable(options): TableResourceClass {
 					hasSourceGet && ensure_loaded && fillsUncachedKeys && !context?.onlyIfCached && equatesPrimaryKey(conditions);
 				const offset = target.offset || 0;
 				const end = target.limit !== undefined ? offset + (target.limit as number) : undefined;
-				// opened by pageOnlyFills only for rows the query returns
 				const fillGate =
-					fillsUncachedKeys && (offset > 0 || (target.count === 'exact' && end !== undefined))
+					fillsUncachedKeys && hasRelationships && (offset > 0 || (target.count === 'exact' && end !== undefined))
 						? { open: true }
 						: undefined;
 				let transformToRecord = (this.constructor as typeof TableResource).transformEntryForSelect(
@@ -10708,8 +10707,7 @@ export function makeTable(options): TableResourceClass {
 					if (readTxn?.isDone) return canSkip ? SKIP : undefined;
 					const checkActive = getReadTransactionGuard(readTxn);
 					checkActive?.();
-					// On a table with residency the key is read as get() reads it, so a key another node owns loads from
-					// that node and a baseline hold refuses, before the source is asked
+					// as get() reads it: from the owning node, or refused under a baseline hold, before the source
 					const read: MaybePromise<Entry> =
 						residencyPolicy || TableResource.getResidencyById
 							? loadLocalRecord(
@@ -10724,6 +10722,9 @@ export function makeTable(options): TableResourceClass {
 								: localEntry;
 					return when(
 						when(read, (entry: Entry): MaybePromise<Entry> => {
+							// a resident load or prefetch can outlive the read; no source call for a read that ended
+							if (selectionStopped || readTxn?.isDone) return undefined;
+							checkActive?.();
 							const loading = ensureLoadedFromSource(source, standIn.key, entry ?? undefined, context);
 							return loading === undefined ? entry : (loading as MaybePromise<Entry>);
 						}),
