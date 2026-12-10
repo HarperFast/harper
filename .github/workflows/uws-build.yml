@@ -1,0 +1,177 @@
+name: uWS binding
+
+# Builds, checks and tests the binding in native/uws on every target, and packs and installs each
+# platform package outside the checkout. Unit Test calls it when native/uws changes; Publish uWS
+# binding calls it to build the archives it publishes, then again with `registry-version` to install
+# the published release on every target instead.
+on:
+  workflow_call:
+    inputs:
+      upload:
+        description: Upload each target's platform archive, and the facade archive once
+        type: boolean
+        default: false
+      registry-version:
+        description: Install this published version from the registry on every target instead of building
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  target:
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            runner: macos-15
+          - target: darwin-x64
+            runner: macos-15-intel
+          - target: linux-arm64-glibc
+            runner: ubuntu-24.04-arm
+            image: node:24-bullseye
+            other-nodes: node:22.18.0-bookworm-slim node:26-slim
+          - target: linux-arm64-musl
+            runner: ubuntu-24.04-arm
+            image: node:24-alpine
+            other-nodes: node:22.18.0-alpine node:26-alpine
+          - target: linux-x64-glibc
+            runner: ubuntu-24.04
+            image: node:24-bullseye
+            other-nodes: node:22.18.0-bookworm-slim node:26-slim
+          - target: linux-x64-musl
+            runner: ubuntu-24.04
+            image: node:24-alpine
+            other-nodes: node:22.18.0-alpine node:26-alpine
+          - target: win32-x64
+            runner: windows-2025
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      BUILD: ${{ inputs.registry-version == '' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # node-gyp 13.1.0 needs Node ^22.22.2, ^24.15.0 or >=26; check-latest takes the newest 24.x.
+      - name: Setup Node.js 24
+        if: ${{ !matrix.image }}
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          check-latest: true
+          package-manager-cache: false
+
+      - name: Install the published release
+        if: ${{ env.BUILD != 'true' }}
+        shell: bash
+        env:
+          IMAGE: ${{ matrix.image }}
+          VERSION: ${{ inputs.registry-version }}
+        run: |
+          if [ -n "$IMAGE" ]; then
+            docker run --rm -v "$PWD:/src" -w /src "$IMAGE" node native/uws/scripts/smokeInstalled.mts --registry "$VERSION"
+          else
+            node native/uws/scripts/smokeInstalled.mts --registry "$VERSION"
+          fi
+
+      - name: Build, check, test, pack and install in ${{ matrix.image }}
+        if: ${{ env.BUILD == 'true' && matrix.image }}
+        env:
+          IMAGE: ${{ matrix.image }}
+          TARGET: ${{ matrix.target }}
+        run: docker run --rm -e GITHUB_SHA -v "$PWD:/src" -w /src "$IMAGE" sh native/uws/scripts/ciLinux.sh "$TARGET"
+
+      - name: Test on the other Node.js majors
+        if: ${{ env.BUILD == 'true' && matrix.image }}
+        env:
+          IMAGES: ${{ matrix.other-nodes }}
+        run: |
+          for image in $IMAGES; do
+            echo "::group::$image"
+            docker run --rm -v "$PWD:/src" -w /src/native/uws "$image" npm test
+            echo "::endgroup::"
+          done
+
+      - name: Install dependencies
+        if: ${{ env.BUILD == 'true' && !matrix.image }}
+        run: npm ci --ignore-scripts
+
+      - name: Build
+        if: ${{ env.BUILD == 'true' && !matrix.image }}
+        run: npm run build:uws
+
+      - name: Find dumpbin
+        if: ${{ env.BUILD == 'true' && runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          $dumpbin = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -find 'VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if (-not $dumpbin) { throw 'dumpbin.exe not found' }
+          "DUMPBIN=$dumpbin" >> $env:GITHUB_ENV
+
+      - name: Check the binary
+        if: ${{ env.BUILD == 'true' && !matrix.image }}
+        env:
+          TARGET: ${{ matrix.target }}
+        shell: bash
+        run: node native/uws/scripts/checkBinary.mts "$TARGET" native/uws/build/Release/uws.node
+
+      - name: Test on Node.js 24
+        if: ${{ env.BUILD == 'true' && !matrix.image }}
+        run: npm run test:uws
+
+      - name: Pack and install outside the checkout
+        if: ${{ env.BUILD == 'true' && !matrix.image }}
+        env:
+          TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          node native/uws/scripts/pack.mts "$TARGET" uws-pack
+          node native/uws/scripts/smokeInstalled.mts --tarballs uws-pack
+
+      - name: Setup Node.js 22.18.0
+        if: ${{ env.BUILD == 'true' && !matrix.image }}
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22.18.0
+          package-manager-cache: false
+
+      - name: Test on Node.js 22.18.0
+        if: ${{ env.BUILD == 'true' && !matrix.image }}
+        run: npm run test:uws
+
+      - name: Setup Node.js 26
+        if: ${{ env.BUILD == 'true' && !matrix.image }}
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+          check-latest: true
+          package-manager-cache: false
+
+      - name: Test on Node.js 26
+        if: ${{ env.BUILD == 'true' && !matrix.image }}
+        run: npm run test:uws
+
+      - name: Upload the platform archive
+        if: ${{ env.BUILD == 'true' && inputs.upload }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: uws-${{ matrix.target }}
+          path: uws-pack/harperfast-uws-${{ matrix.target }}-*.tgz
+          if-no-files-found: error
+
+      # The facade is the same JavaScript on every target; publishing installs it on each before promoting it.
+      - name: Upload the facade archive
+        if: ${{ env.BUILD == 'true' && inputs.upload && matrix.target == 'linux-x64-glibc' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: uws-facade
+          path: |
+            uws-pack/harperfast-uws-*.tgz
+            !uws-pack/harperfast-uws-${{ matrix.target }}-*.tgz
+          if-no-files-found: error

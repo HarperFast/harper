@@ -266,11 +266,14 @@ const registry = JSON.parse(fs.readFileSync(file, 'utf8'));
 const args = process.argv.slice(2);
 fs.appendFileSync(file + '.log', args.join(' ') + '\\n');
 const save = () => fs.writeFileSync(file, JSON.stringify(registry));
-const pkg = (name) => registry.packages[name] ?? process.exit((console.error('npm error code E404'), 1));
-if (registry.fail === args[0] + ' ' + args.at(-1) || registry.fail === args[0]) {
-	console.error('npm error code E500');
+// npm reports an error with --json as a JSON object on stdout, as well as on stderr.
+const failWith = (code) => {
+	if (args.includes('--json')) console.log(JSON.stringify({ error: { code } }));
+	console.error('npm error code ' + code);
 	process.exit(1);
-}
+};
+const pkg = (name) => registry.packages[name] ?? failWith('E404');
+if (registry.fail === args[0] + ' ' + args.at(-1) || registry.fail === args[0]) failWith('E500');
 if (args[0] === 'view' && args[2] === 'dist-tags' && registry.race) {
 	registry.reads = (registry.reads ?? 0) + 1;
 	if (registry.reads === registry.race.onRead) {
@@ -291,6 +294,7 @@ if (args[0] === 'view') {
 	const { name, version } = registry.archives[archive];
 	if (registry.publishFails === 'before') process.exit(1);
 	const integrity = 'sha512-' + createHash('sha512').update(fs.readFileSync(archive)).digest('base64');
+	registry.packages[name] ??= { versions: {}, tags: {} };
 	registry.packages[name].versions[version] = integrity;
 	registry.packages[name].tags[tag] = version;
 	save();
@@ -488,6 +492,44 @@ if (args[0] === 'view') {
 				assert.strictEqual(dryRun.status, 0, dryRun.stderr);
 				assert.match(dryRun.stdout, /::warning::harper@5\.5\.0 is already on the registry/);
 				assert.deepStrictEqual(writes(), []);
+			});
+		});
+
+		describe('a package the registry does not have yet', function () {
+			const name = '@harperfast/uws';
+			const newPackage = { env: { NEW_PACKAGE_OK: '1' } };
+			let archive;
+			beforeEach(() => {
+				archive = join(dir, 'uws-0.1.0.tgz');
+				writeFileSync(archive, 'the first archive');
+			});
+			const empty = (extra) => registry({}, { archives: { [archive]: { name, version: '0.1.0' } }, ...extra });
+
+			it('fails as an unreadable registry unless the caller says the package is new', () => {
+				empty();
+				const result = run('release-npm.sh', ['preflight', name, '0.1.0', archive]);
+				assert.notStrictEqual(result.status, 0);
+				assert.match(result.stderr, /could not read the versions of @harperfast\/uws/);
+			});
+
+			it('publishes a new package under the throwaway tag, then gives it latest', () => {
+				empty();
+				const preflight = run('release-npm.sh', ['preflight', name, '0.1.0', archive], newPackage);
+				assert.strictEqual(preflight.status, 0, preflight.stderr);
+				assert.match(preflight.stdout, /@harperfast\/uws@0\.1\.0: absent; a publish now takes dist-tag latest/);
+				const publish = run('release-npm.sh', ['publish', name, '0.1.0', archive], newPackage);
+				assert.strictEqual(publish.status, 0, publish.stderr);
+				assert.deepStrictEqual(current()[name].tags, { 'tmp-publish-0.1.0': '0.1.0' });
+				const promote = run('release-npm.sh', ['promote', name, '0.1.0'], newPackage);
+				assert.strictEqual(promote.status, 0, promote.stderr);
+				assert.deepStrictEqual(current()[name].tags, { latest: '0.1.0' });
+			});
+
+			it('still fails on a registry error that is not a missing package', () => {
+				empty({ fail: 'view' });
+				const result = run('release-npm.sh', ['preflight', name, '0.1.0', archive], newPackage);
+				assert.notStrictEqual(result.status, 0);
+				assert.doesNotMatch(calls(), /^publish/m);
 			});
 		});
 
