@@ -22,6 +22,7 @@ const { acquireRestoreLock, releaseRestoreLock } = require('#src/dataLayer/resto
 const { newRestoreReceipt, writeRestoreReceipt } = require('#src/dataLayer/restoreReceipt');
 const {
 	restoreChildLockPath,
+	childExecArgv,
 	restoreChildSlotLockPath,
 	runRestoreChild,
 } = require('#src/dataLayer/restoreChildRunner');
@@ -430,10 +431,11 @@ describeUnlessLmdb('restore child', function () {
 			const spec = { configOverrides, blockCacheSize: 8 * 1024 * 1024, writeBufferManagerSize: 8 * 1024 * 1024 };
 			const child = spawnSync(
 				process.execPath,
-				[...process.execArgv, require.resolve('./fixtures/restoreChildEnvironment.cjs')],
+				[...childExecArgv(process.execArgv), require.resolve('./fixtures/restoreChildEnvironment.cjs')],
 				{
 					env: { ...process.env, HARPER_RESTORE_CHILD_SPEC: JSON.stringify(spec) },
 					encoding: 'utf8',
+					timeout: CHILD_START_MS,
 				}
 			);
 			assert.strictEqual(child.status, 0, child.stderr);
@@ -720,6 +722,10 @@ describe('restore child exec arguments', function () {
 			]),
 			['--conditions=typestrip', '-r', 'x']
 		);
+	});
+
+	it("takes an escaped script that starts with - as -e's value", function () {
+		assert.deepStrictEqual(childExecArgv(['-e', '\\-1', '--enable-source-maps']), ['--enable-source-maps']);
 	});
 
 	it('reads underscores in a flag name as Node does', function () {

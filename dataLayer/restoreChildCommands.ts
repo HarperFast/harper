@@ -249,7 +249,6 @@ interface ProveOptions {
 
 async function prove(args: ApplyAndProveArgs, options: ProveOptions = {}): Promise<RestoreEvidence> {
 	const generation = openRestoredGeneration(args.databasePath, args.databaseName);
-	// the roots the blobs were written to, never this process's own configuration
 	databasePaths.set(generation.rootStore as any, options.blobRoots ?? args.blobRoots);
 	const staged = options.blobRoots !== undefined;
 	const source = options.source ?? (staged ? 'archive' : 'backup');

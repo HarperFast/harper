@@ -68,6 +68,7 @@ describe('sshKeyOperations sealing', () => {
 	let harperLogger;
 	let warnings;
 	let originalWarn;
+	let originalRoot;
 
 	// addSSHKey/updateSSHKey call replicateOperation, which dispatches to `server.nodes`. An empty
 	// peer list exercises the real replication path (including the `req` it would have sent) without
@@ -82,6 +83,7 @@ describe('sshKeyOperations sealing', () => {
 		core = await import('#src/resources/secretDecryptor');
 		custodyModule = await import('#src/pro/security/keyCustody');
 		harperLogger = (await import('#src/utility/logging/harper_logger')).default;
+		originalRoot = envMgr.get(terms.CONFIG_PARAMS.ROOTPATH);
 		ops = await import('#src/pro/security/sshKeyOperations');
 		const { generateEd25519SSHKeyPair } = await import('#src/pro/security/sshKeyGeneration');
 		({ privateKey: PRIVATE_KEY, publicKey: PUBLIC_KEY } = await generateEd25519SSHKeyPair('harper:deploy'));
@@ -101,6 +103,10 @@ describe('sshKeyOperations sealing', () => {
 		// the file tier is what a real node runs: a cluster-shared keypair every peer holds
 		custodyModule.resetKeyCustodyForTests();
 		core.registerSecretCustody(custodyModule.buildCustody(custodyModule.custodyKeysFromPem(makePem())));
+	});
+
+	after(() => {
+		envMgr.setProperty(terms.CONFIG_PARAMS.ROOTPATH, originalRoot);
 	});
 
 	afterEach(() => {

@@ -2,6 +2,7 @@
 
 const assert = require('node:assert');
 const env = require('#src/utility/environment/environmentManager');
+const configUtils = require('#src/config/configUtils');
 const { CONFIG_PARAMS, HDB_SETTINGS_NAMES } = require('#src/utility/hdbTerms');
 
 describe('environmentManager setProperty() of the root path', function () {
@@ -12,6 +13,8 @@ describe('environmentManager setProperty() of the root path', function () {
 	});
 
 	afterEach(function () {
+		// a clear dropped mocha.init's override; it is recorded again against the configured root, not the cleared one
+		configUtils.updateConfigObject(CONFIG_PARAMS.ROOTPATH, originalRoot);
 		env.setProperty(HDB_SETTINGS_NAMES.HDB_ROOT_KEY, originalRoot);
 	});
 
@@ -36,7 +39,6 @@ describe('environmentManager setProperty() of the root path', function () {
 		env.setProperty(HDB_SETTINGS_NAMES.HDB_ROOT_KEY, '/harper-root-replayed');
 		const overrides = env.getConfigOverrides();
 		env.setProperty(HDB_SETTINGS_NAMES.HDB_ROOT_KEY, originalRoot);
-		// the recorded key is the canonical one, which is what a restore child replays
 		assert.ok(!(HDB_SETTINGS_NAMES.HDB_ROOT_KEY in overrides));
 		for (const [name, value] of Object.entries(overrides)) env.setProperty(name, value);
 		assert.strictEqual(env.getHdbBasePath(), '/harper-root-replayed');

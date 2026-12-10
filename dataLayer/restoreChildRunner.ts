@@ -111,7 +111,6 @@ export function childExecArgv(parentExecArgv: string[]): string[] {
 		const arg = parentExecArgv[i];
 		const equals = arg.indexOf('=');
 		let name = equals === -1 ? arg : arg.slice(0, equals);
-		// as Node reads a long flag's name
 		if (name.startsWith('--')) name = '--' + name.slice(2).replaceAll('_', '-');
 		const dropped = DROPPED_FLAGS.has(name);
 		if (!dropped && !name.startsWith('--inspect')) {
