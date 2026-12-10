@@ -56,6 +56,11 @@ describe('closing a connection inside its own callback', () => {
 		res.end('routed');
 	});
 	app.get('/ok', (res) => res.end('ok'));
+	app.post('/transfer-encoding', (res, req) => {
+		const value = req.getHeader('transfer-encoding');
+		res.onAborted(() => {});
+		res.onData((_chunk, last) => last && res.end(value));
+	});
 	app.post('/framing', (res) => {
 		framed++;
 		res.end('framed');
@@ -172,6 +177,9 @@ describe('closing a connection inside its own callback', () => {
 			`POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n${chunks}`;
 		assert.match(await exchange(port, [request('4;name=value\r\nabcd\r\n0\r\n\r\n')]), /\r\n\r\nabcd$/);
 		assert.match(await exchange(port, [request('\r\n\r\n') + routedRequest]), /^HTTP\/1.1 400 /);
+		// A size line ends in CRLF, after the size or after an extension.
+		assert.match(await exchange(port, [request('4\nabcd\r\n0\r\n\r\n') + routedRequest]), /^HTTP\/1.1 400 /);
+		assert.match(await exchange(port, [request('4;a=b\nabcd\r\n0\r\n\r\n') + routedRequest]), /^HTTP\/1.1 400 /);
 		// Fourteen hex digits fill the size bits, which then had no room for the CRLF.
 		assert.match(await exchange(port, [request('ffffffffffffff\r\nab') + routedRequest]), /^HTTP\/1.1 400 /);
 		assert.strictEqual(routed, 0);
@@ -191,6 +199,21 @@ describe('closing a connection inside its own callback', () => {
 		}
 		assert.strictEqual(framed, 0);
 		await stillServes();
+	});
+
+	it('leaves the Transfer-Encoding value a handler reads as the client sent it', async () => {
+		const reply = await exchange(port, [
+			'POST /transfer-encoding HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: Gzip;Q=X, Chunked\r\nConnection: close\r\n\r\n0\r\n\r\n',
+		]);
+		assert.match(reply, /\r\n\r\nGzip;Q=X, Chunked$/);
+	});
+
+	it('finishes an empty Content-Length body whose headers arrived in two reads', async () => {
+		const reply = await exchange(port, [
+			'POST /echo HTTP/1.1\r\nHost: x\r\n',
+			'Content-Length: 0\r\nConnection: close\r\n\r\n',
+		]);
+		assert.match(reply, /^HTTP\/1.1 200 OK\r\n[^]*\r\n\r\n$/);
 	});
 
 	it('reports a Connection: close response that tryEnd finished and closed', async () => {
@@ -226,9 +249,17 @@ describe('closing a connection inside its own callback', () => {
 	it('upgrades from inside onData', async () => {
 		const ws = new WebSocket(`ws://127.0.0.1:${port}/data-upgrade`);
 		ws.onopen = () => ws.send('echo');
-		const message = await new Promise<MessageEvent>((resolve) => (ws.onmessage = resolve));
-		assert.strictEqual(message.data instanceof Blob ? await message.data.text() : message.data, 'echo');
-		ws.close();
+		try {
+			const message = await new Promise<MessageEvent>((resolve, reject) => {
+				ws.onmessage = resolve;
+				ws.onerror = ws.onclose = () => reject(new Error('the WebSocket closed before it echoed'));
+				setTimeout(() => reject(new Error('no echo within 2 s')), 2000);
+			});
+			assert.strictEqual(message.data instanceof Blob ? await message.data.text() : message.data, 'echo');
+		} finally {
+			ws.onclose = null;
+			ws.close();
+		}
 		await waitFor(() => closed['/data-upgrade'] === 1);
 		assert.strictEqual(opened['/data-upgrade'], 1);
 		await stillServes();

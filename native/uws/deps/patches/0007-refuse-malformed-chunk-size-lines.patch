@@ -1,6 +1,6 @@
 A chunk-size line with no digits read as the last chunk, ending the body early and parsing what
 followed as the next request. A size within two of the maximum carried into the parser's state bits
-once its CRLF was added. Both are now refused.
+once its CRLF was added, and a bare LF ended a size line where CRLF must. All three are now refused.
 
 --- a/src/ChunkedEncoding.h
 +++ b/src/ChunkedEncoding.h
@@ -13,7 +13,7 @@ once its CRLF was added. Both are now refused.
  
      /* Helper: RFC 9110 Section 5.6.2 Token character check */
      inline bool isValidTokenChar(unsigned char c) {
-@@ -86,22 +88,32 @@ namespace uWS {
+@@ -86,29 +88,27 @@ namespace uWS {
  
              if (!(state & STATE_EXTENSION_MODE)) {
                  if (c == ';') { 
@@ -39,15 +39,18 @@ once its CRLF was added. Both are now refused.
                      continue;
                  }
  
-                 if (c == '\n') {
-+                    if (!(state & STATE_SIZE_HAS_DIGIT)) {
-+                        state = STATE_IS_ERROR;
-+                        return;
-+                    }
-                     data.remove_prefix(1);
-                     state += 2; 
-                     state |= STATE_HAS_SIZE | STATE_IS_CHUNKED;
-@@ -125,7 +137,12 @@ namespace uWS {
+-                if (c == '\n') {
+-                    data.remove_prefix(1);
+-                    state += 2; 
+-                    state |= STATE_HAS_SIZE | STATE_IS_CHUNKED;
+-                    state &= ~(STATE_EXTENSION_MODE | STATE_EXTENSION_EXPECTS_NAME | STATE_EXTENSION_IN_NAME | STATE_EXTENSION_QUOTED | STATE_EXTENSION_EXPECTS_LF);
+-                    return;
+-                }
+-
+                 unsigned int number = 0;
+                 if (c >= '0' && c <= '9') number = c - '0';
+                 else if (c >= 'a' && c <= 'f') number = c - 'a' + 10;
+@@ -125,7 +125,12 @@ namespace uWS {
  
                  uint64_t bits = state & STATE_IS_CHUNKED;
                  state = (state & STATE_SIZE_MASK) * 16ull + number;
@@ -61,3 +64,30 @@ once its CRLF was added. Both are now refused.
                  data.remove_prefix(1);
              } else {
                  if (state & STATE_EXTENSION_EXPECTS_LF) {
+@@ -140,7 +145,8 @@ namespace uWS {
+                     return;
+                 }
+ 
+-                if (c == 0x00 || (c < 0x20 && c != '\r' && c != '\n' && c != '\t')) {
++                /* A size line ends in CRLF, so a bare LF is refused with the other control characters */
++                if (c == 0x00 || (c < 0x20 && c != '\r' && c != '\t')) {
+                     state = STATE_IS_ERROR;
+                     return;
+                 }
+@@ -177,16 +183,6 @@ namespace uWS {
+                 }
+ 
+                 data.remove_prefix(1);
+-                if (c == '\n' && !(state & STATE_EXTENSION_QUOTED)) {
+-                    if (state & STATE_EXTENSION_EXPECTS_NAME) {
+-                        state = STATE_IS_ERROR;
+-                        return;
+-                    }
+-                    state += 2; 
+-                    state |= STATE_HAS_SIZE | STATE_IS_CHUNKED;
+-                    state &= ~(STATE_EXTENSION_MODE | STATE_EXTENSION_EXPECTS_NAME | STATE_EXTENSION_IN_NAME | STATE_EXTENSION_QUOTED | STATE_EXTENSION_EXPECTS_LF);
+-                    return;
+-                }
+             }
+         }
+     }
