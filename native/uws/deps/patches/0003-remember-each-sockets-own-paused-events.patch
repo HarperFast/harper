@@ -38,11 +38,10 @@ resume restores them.
  
 --- a/src/AsyncSocketData.h
 +++ b/src/AsyncSocketData.h
-@@ -74,6 +74,9 @@ struct AsyncSocketData {
+@@ -74,6 +74,8 @@ struct AsyncSocketData {
      /* This will do for now */
      BackPressure buffer;
  
-+    /* What this socket polled for when it was paused */
 +    int pausedEvents = 0;
 +
  #ifdef UWS_REMOTE_ADDRESS_USERSPACE

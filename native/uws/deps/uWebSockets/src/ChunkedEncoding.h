@@ -109,18 +109,6 @@ namespace uWS {
                     continue;
                 }
 
-                if (c == '\n') {
-                    if (!(state & STATE_SIZE_HAS_DIGIT)) {
-                        state = STATE_IS_ERROR;
-                        return;
-                    }
-                    data.remove_prefix(1);
-                    state += 2; 
-                    state |= STATE_HAS_SIZE | STATE_IS_CHUNKED;
-                    state &= ~(STATE_EXTENSION_MODE | STATE_EXTENSION_EXPECTS_NAME | STATE_EXTENSION_IN_NAME | STATE_EXTENSION_QUOTED | STATE_EXTENSION_EXPECTS_LF);
-                    return;
-                }
-
                 unsigned int number = 0;
                 if (c >= '0' && c <= '9') number = c - '0';
                 else if (c >= 'a' && c <= 'f') number = c - 'a' + 10;
@@ -157,7 +145,8 @@ namespace uWS {
                     return;
                 }
 
-                if (c == 0x00 || (c < 0x20 && c != '\r' && c != '\n' && c != '\t')) {
+                /* A size line ends in CRLF, so a bare LF is refused with the other control characters */
+                if (c == 0x00 || (c < 0x20 && c != '\r' && c != '\t')) {
                     state = STATE_IS_ERROR;
                     return;
                 }
@@ -194,16 +183,6 @@ namespace uWS {
                 }
 
                 data.remove_prefix(1);
-                if (c == '\n' && !(state & STATE_EXTENSION_QUOTED)) {
-                    if (state & STATE_EXTENSION_EXPECTS_NAME) {
-                        state = STATE_IS_ERROR;
-                        return;
-                    }
-                    state += 2; 
-                    state |= STATE_HAS_SIZE | STATE_IS_CHUNKED;
-                    state &= ~(STATE_EXTENSION_MODE | STATE_EXTENSION_EXPECTS_NAME | STATE_EXTENSION_IN_NAME | STATE_EXTENSION_QUOTED | STATE_EXTENSION_EXPECTS_LF);
-                    return;
-                }
             }
         }
     }

@@ -6,5 +6,6 @@ patch 0003-remember-each-sockets-own-paused-events.patch
 patch 0004-close-every-socket-of-a-closing-context.patch
 patch 0005-report-poll-registration-failures.patch
 patch 0006-stop-parsing-once-a-data-handler-upgrades-the-socket.patch
-patch 0007-refuse-a-chunk-size-that-is-absent-or-too-large.patch
+patch 0007-refuse-malformed-chunk-size-lines.patch
 patch 0008-validate-body-framing-before-dispatch.patch
+patch 0009-finish-an-empty-body-whose-headers-were-split.patch
