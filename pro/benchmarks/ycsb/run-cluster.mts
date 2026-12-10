@@ -10,8 +10,8 @@
  *
  * Build the Pro distribution first (or point HARPER_INTEGRATION_TEST_INSTALL_SCRIPT
  * at a built dist/bin/harper.js), then:
- *   node benchmarks/ycsb/run-cluster.mts --scale=standard
- *   node benchmarks/ycsb/run-cluster.mts --scale=quick --nodes=3
+ *   node pro/benchmarks/ycsb/run-cluster.mts --scale=standard
+ *   node pro/benchmarks/ycsb/run-cluster.mts --scale=quick --nodes=3
  *
  * Default workloads are the lag-safe set C,B,A,F,E. Under round-robin reads with
  * asynchronous replication, workload D (read-latest-after-insert) is dominated by
