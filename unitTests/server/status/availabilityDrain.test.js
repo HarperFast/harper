@@ -12,7 +12,6 @@ const status = require('#src/server/status/index');
 
 const { componentStatusRegistry, crossThreadCollector } = statusInternal;
 const setDrain = (value) => env.setProperty(CONFIG_PARAMS.STATUS_DRAINONLOADFAILURE, value);
-// Main's failures count only when main serves requests itself; this process has no HTTP workers.
 const setThreadCount = (value) => env.setProperty(CONFIG_PARAMS.THREADS_COUNT, value);
 const originalThreadCount = env.get(CONFIG_PARAMS.THREADS_COUNT);
 const availability = () => status.get({ id: 'availability' });
@@ -103,6 +102,9 @@ describe('availability with drainOnLoadFailure', () => {
 		});
 
 		beforeEach(() => setThreadCount(2));
+		afterEach(() => {
+			for (const name of ['iso-start-fails', 'iso-refused', 'iso-replaced']) router().setIsolatedSlotForTests(name);
+		});
 
 		it('drains when a dedicated worker fails to start', async () => {
 			const failing = slot(Promise.reject(new Error('worker exited before ready')));

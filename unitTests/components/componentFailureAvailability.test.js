@@ -167,7 +167,6 @@ describe('availability with drainOnLoadFailure, through the real loader', () => 
 		await loadComponent(dir, resources, 'test-origin', { isRoot: false, appName });
 		assert.strictEqual(componentStatusRegistry.getStatus(appName)?.loadFailed, true, 'fixture guard');
 
-		// As the loader loads a nested package: in its parent's scope, reporting under `parent.package`.
 		await loadComponent(nestedDir, resources, 'test-origin', {
 			isRoot: false,
 			appName: 'other-app',
