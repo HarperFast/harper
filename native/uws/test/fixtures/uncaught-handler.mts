@@ -2,6 +2,7 @@
 import * as uws from '../../dist/index.js';
 import { connect } from 'node:net';
 
+const big = Buffer.alloc(64 * 1024 * 1024, 'a');
 const reported: string[] = [];
 process.on('uncaughtException', (error) => reported.push(error.message));
 process.on('unhandledRejection', (error) => reported.push((error as Error).message));
@@ -53,13 +54,24 @@ const app = uws
 		await Promise.resolve();
 		throw new Error('ended');
 	})
+	.get('/writable-throw', (res) => {
+		res.tryEnd(big, big.length);
+		res.onWritable(() => {
+			throw new Error('writable');
+		});
+	})
+	.post('/data-throw', (res) => {
+		res.onData(() => {
+			throw new Error('data');
+		});
+	})
 	.get('/ok', (res) => res.end('ok'));
 app.listen('127.0.0.1', 0, async (socket) => {
 	const port = uws.us_socket_local_port(socket as uws.ListenSocket);
-	const outcome = (path: string, headers = '') =>
+	const outcome = (path: string, headers = '', method = 'GET') =>
 		new Promise<string>((resolve) => {
 			const client = connect(port, '127.0.0.1', () =>
-				client.write(`GET ${path} HTTP/1.1\r\nHost: x\r\n${headers}\r\n`)
+				client.write(`${method} ${path} HTTP/1.1\r\nHost: x\r\n${headers}\r\n`)
 			);
 			let data = '';
 			client.on('data', (chunk) => (data += chunk));
@@ -71,7 +83,7 @@ app.listen('127.0.0.1', 0, async (socket) => {
 	for (const [path, headers] of [['/throw'], ['/batch-throw'], ['/ws-throw', upgrade]]) {
 		outcomes.push(await outcome(path!, headers));
 	}
-	for (const [path, headers] of [
+	for (const [path, headers, method] of [
 		['/reject'],
 		['/async-reject'],
 		['/ws-reject', upgrade],
@@ -79,10 +91,12 @@ app.listen('127.0.0.1', 0, async (socket) => {
 		['/subscribe'],
 		['/inert-call'],
 		['/ended'],
+		['/writable-throw'],
+		['/data-throw', 'Content-Length: 4\r\n\r\nabcd', 'POST'],
 	]) {
-		outcomes.push(await outcome(path!, headers));
+		outcomes.push(await outcome(path!, headers, method));
 	}
-	while (reported.length < 10) {
+	while (reported.length < 12) {
 		await new Promise((resolve) => setTimeout(resolve, 5));
 	}
 	const body = await (await fetch(`http://127.0.0.1:${port}/ok`)).text();

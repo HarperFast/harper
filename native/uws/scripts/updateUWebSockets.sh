@@ -16,7 +16,7 @@ git -C "$work/uWebSockets" -c advice.detachedHead=false checkout --quiet FETCH_H
 git -C "$work/uWebSockets" submodule update --quiet --init --depth 1 uSockets
 for patch in "$root"/deps/patches/*.patch; do
 	[ -e "$patch" ] || continue
-	patch --quiet --batch --forward -p1 -d "$work/uWebSockets" < "$patch"
+	patch --quiet --batch --forward --fuzz=0 -p1 -d "$work/uWebSockets" < "$patch"
 done
 rm -rf "$root/deps/uWebSockets"
 mkdir -p "$root/deps/uWebSockets/uSockets"

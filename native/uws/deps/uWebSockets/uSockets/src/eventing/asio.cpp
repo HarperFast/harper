@@ -190,7 +190,7 @@ void poll_for_write(struct boost_block_poll_t *boost_block) {
 #endif
 }
 
-void us_poll_start(struct us_poll_t *p, struct us_loop_t *loop, int events) {
+int us_poll_start(struct us_poll_t *p, struct us_loop_t *loop, int events) {
     struct boost_block_poll_t *boost_block = (struct boost_block_poll_t *) p->boost_block;
 
     p->events = events;
@@ -203,6 +203,7 @@ void us_poll_start(struct us_poll_t *p, struct us_loop_t *loop, int events) {
     if (events & LIBUS_SOCKET_WRITABLE) {
         poll_for_write(boost_block);
     }
+    return 0;
 }
 
 void us_poll_change(struct us_poll_t *p, struct us_loop_t *loop, int events) {

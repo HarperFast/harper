@@ -577,8 +577,9 @@ void refuse(Res *res) {
 	res->end({}, true);
 }
 
-// A handler that threw, or one never called, leaves nothing to finish its response, and uWebSockets
-// turns the socket's timeout off while a response is pending: close it, which runs its abort handler.
+// A handler or callback that threw, or a handler never called, leaves nothing to finish its response,
+// and uWebSockets turns the socket's timeout off while a response is pending: close it, which runs its
+// abort handler.
 void closeUnfinished(Res *res, uint32_t slot, uint32_t gen) {
 	if (S->res[slot].gen == gen && S->res[slot].res == res) res->close();
 }
@@ -1311,11 +1312,16 @@ napi_value ResResume(napi_env env, napi_callback_info info) {
 // slot may already be reused.
 napi_value ResOnData(napi_env env, napi_callback_info info) {
 	Args<2> a(env, info);
-	Res *res = resFromHandle(env, a[0]);
+	uint32_t slot;
+	Res *res = resFromHandle(env, a[0], &slot);
 	if (!res || !requireFunction(env, a[1], "onData requires a function")) return nullptr;
 	JsRef ref(env, a[1]);
 	if (!ref.ref) return nullptr;
-	res->onData([ref = std::move(ref)](std::string_view data, bool last) {
+	uint32_t gen = S->res[slot].gen;
+	res->onData([ref = std::move(ref), res, slot, gen](std::string_view data, bool last) {
+		// Closing the response inside fn destroys this callback, so nothing after fn reads a capture.
+		Res *self = res;
+		uint32_t selfSlot = slot, selfGen = gen;
 		napi_env env = S->env;
 		napi_handle_scope scope;
 		napi_open_handle_scope(env, &scope);
@@ -1336,27 +1342,30 @@ napi_value ResOnData(napi_env env, napi_callback_info info) {
 			napi_value err;
 			napi_get_and_clear_last_exception(env, &err);
 			napi_fatal_exception(env, err);
+			closeUnfinished(self, selfSlot, selfGen);
 		}
 		napi_close_handle_scope(env, scope);
 	});
 	return nullptr;
 }
 
-// The callback stays in JavaScript, so no reference is held here.
+// JavaScript finds the callback from the handle on each call, so a stale handle reaches nothing.
 napi_value ResOnWritable(napi_env env, napi_callback_info info) {
 	Args<1> a(env, info);
 	uint32_t slot;
 	Res *res = resFromHandle(env, a[0], &slot);
 	if (!res) return nullptr;
 	uint32_t gen = S->res[slot].gen;
-	res->onWritable([slot, gen](uintmax_t offset) -> bool {
+	res->onWritable([res, slot, gen](uintmax_t offset) -> bool {
 		napi_env env = S->env;
 		napi_handle_scope scope;
 		napi_open_handle_scope(env, &scope);
 		napi_value argv[2] = {num(env, packHandle(slot, gen)), num(env, (double)offset)};
 		napi_value r = callHook(H_WRITABLE, 2, argv);
 		bool ok = true;
-		if (r) {
+		if (!r) {
+			closeUnfinished(res, slot, gen);
+		} else {
 			bool b;
 			if (napi_get_value_bool(env, r, &b) == napi_ok) ok = b;
 		}

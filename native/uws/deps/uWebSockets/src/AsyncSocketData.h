@@ -74,6 +74,9 @@ struct AsyncSocketData {
     /* This will do for now */
     BackPressure buffer;
 
+    /* What this socket polled for when it was paused */
+    int pausedEvents = 0;
+
 #ifdef UWS_REMOTE_ADDRESS_USERSPACE
     /* Cache for remote address, populated on socket open */
     char remoteAddress[16];

@@ -55,8 +55,9 @@ As in uWebSockets.js, an `HttpRequest` is valid only synchronously inside its ha
 response must not be used after it ends or aborts: both throw. `getMethod()` lowercases the method
 in place, so call `getCaseSensitiveMethod()` first when you need both. The `context` an upgrade
 handler receives upgrades only that handler's response. Closing a listen socket, or its app, twice is
-a no-op, and `us_socket_local_port` throws once it is closed. A `totalSize` of 0 makes the `tryEnd`
-chunk the whole body. Otherwise the chunk must fit its `totalSize` and must not be empty (a
+a no-op, and `us_socket_local_port` throws once it is closed. A `tryEnd` `totalSize` of 0 means the
+total a short response already sent, or else the chunk as the whole body. The chunk must fit its
+`totalSize` and must not be empty (a
 bodyless response, as for `HEAD`, ends with `endWithoutBody(totalSize)`), a response it left short
 must be finished with `tryEnd` at the same `totalSize`, and an app cannot be changed from a
 callback that its own `close()` runs; each throws otherwise.
@@ -79,11 +80,9 @@ example with `buffer.slice(0)`.
   `{ headerBlock: true }` one `"name\0value\0..."` string; `{ remoteAddress: true }` adds the address
   bytes. `res.respond(statusAndHeaders, body)` and `res.respondHeaders(status, headers, body)` write
   a whole response in one native call.
-- **Failed handlers.** Unlike uWebSockets.js, a route or upgrade handler that throws, or returns a
-  promise that rejects, has a response it left pending closed; the error still reaches
-  `uncaughtException` or `unhandledRejection`.
-- **`tryEnd(body, 0)`** takes the total a short response already sent, or else `body` as the whole
-  response.
+- **Failed handlers.** Unlike uWebSockets.js, a route or upgrade handler that throws or returns a
+  promise that rejects, or an `onData` or `onWritable` callback that throws, has a response it left
+  pending closed; the error still reaches `uncaughtException` or `unhandledRejection`.
 
 ## Building from source
 
@@ -100,6 +99,12 @@ Building needs node-gyp 13, which supports Node ^22.22.2, ^24.15.0 or >=26.0.0, 
 compiler. The tests load the checkout's own build through the `uws-checkout` condition; an installed
 package loads only the platform package its version pins.
 
+`deps/VERSION` records the uWebSockets commit vendored and the patches in `deps/patches` applied to
+it, which fix closing a socket from inside its own callbacks, pause and resume, `App.close`, and
+libuv refusing a socket. `sh scripts/updateUWebSockets.sh <tag or commit>` replaces `deps/` and
+reapplies the patches; remove a patch once upstream carries its fix. CI also runs the tests under
+AddressSanitizer with `scripts/asanTest.sh`, where reading a closed socket's state fails.
+
 ## Releasing
 
 1. In a pull request, raise `version` in `native/uws/package.json`. Harper's CI refuses a pull request
@@ -110,11 +115,11 @@ package loads only the platform package its version pins.
    `uws-v<version>`.
 
 The workflow authenticates with npm trusted publishing, which npm adds only to a package that
-exists, so a new package name (a new target, say) is published once by hand: run **Unit Test** on
-the commit with **Run workflow**, publish the archive its run keeps with `npm publish <archive>
---access public`, and push `uws-v<version>` at that commit. Then trust `uws-publish.yml` in the
-`uws-npm` environment for it, with **Allow npm dist-tag** set on npmjs.com, within two days of its
-next workflow release: a trusted publisher that has not published by then expires.
+exists. Before the first release that ships a new package name (a new target, say), publish a
+placeholder under that name by hand: a `package.json` holding only the name and version
+`0.0.0-placeholder`, with `npm publish --access public`. Then, within two days of the release, trust
+`uws-publish.yml` in the `uws-npm` environment for it on npmjs.com, with **Allow npm dist-tag** set:
+a trusted publisher that has not published within two days expires.
 
 ## License
 

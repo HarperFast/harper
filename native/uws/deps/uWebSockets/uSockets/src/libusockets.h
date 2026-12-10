@@ -262,8 +262,9 @@ void us_poll_free(struct us_poll_t *p, struct us_loop_t *loop);
 /* Associate this poll with a socket descriptor and poll type */
 void us_poll_init(struct us_poll_t *p, LIBUS_SOCKET_DESCRIPTOR fd, int poll_type);
 
-/* Start, change and stop polling for events */
-void us_poll_start(struct us_poll_t *p, struct us_loop_t *loop, int events);
+/* Start, change and stop polling for events. Starting returns nonzero if the event library refused
+ * the descriptor; the poll is then only to be freed, not stopped */
+int us_poll_start(struct us_poll_t *p, struct us_loop_t *loop, int events);
 void us_poll_change(struct us_poll_t *p, struct us_loop_t *loop, int events);
 void us_poll_stop(struct us_poll_t *p, struct us_loop_t *loop);
 

@@ -317,8 +317,9 @@ private:
                 /* Uncork here as well (note: what if we failed to uncork and we then pub/sub before we even upgraded?) */
                 auto [written, failed] = asyncSocket->uncork();
 
-                /* If we succeeded in uncorking, check if we have sent WebSocket FIN */
-                if (!failed) {
+                /* If we succeeded in uncorking, check if we have sent WebSocket FIN (an open handler may
+                 * instead have closed the socket, which destroys its extension) */
+                if (!failed && !us_socket_is_closed(SSL, (us_socket_t *) asyncSocket)) {
                     WebSocketData *webSocketData = (WebSocketData *) asyncSocket->getAsyncSocketData();
                     if (webSocketData->isShuttingDown) {
                         /* In that case, also send TCP FIN (this is similar to what we have in ws drain handler) */

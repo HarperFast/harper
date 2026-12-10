@@ -51,20 +51,14 @@ void us_listen_socket_close(int ssl, struct us_listen_socket_t *ls) {
 }
 
 void us_socket_context_close(int ssl, struct us_socket_context_t *context) {
-    /* Begin by closing all listen sockets */
-    struct us_listen_socket_t *ls = context->head_listen_sockets;
-    while (ls) {
-        struct us_listen_socket_t *nextLS = (struct us_listen_socket_t *) ls->s.next;
-        us_listen_socket_close(ssl, ls);
-        ls = nextLS;
+    /* Closing unlinks each socket from the context, and a close callback can close others: a socket
+     * it closes moves to the loop's closed list, so take the next one from the context each time */
+    while (context->head_listen_sockets) {
+        us_listen_socket_close(ssl, context->head_listen_sockets);
     }
 
-    /* Then close all regular sockets */
-    struct us_socket_t *s = context->head_sockets;
-    while (s) {
-        struct us_socket_t *nextS = s->next;
-        us_socket_close(ssl, s, 0, 0);
-        s = nextS;
+    while (context->head_sockets) {
+        us_socket_close(ssl, context->head_sockets, 0, 0);
     }
 }
 
@@ -265,7 +259,11 @@ struct us_listen_socket_t *us_socket_context_listen(int ssl, struct us_socket_co
 
     struct us_poll_t *p = us_create_poll(context->loop, 0, sizeof(struct us_listen_socket_t) - sizeof(struct us_poll_t));
     us_poll_init(p, listen_socket_fd, POLL_TYPE_SEMI_SOCKET);
-    us_poll_start(p, context->loop, LIBUS_SOCKET_READABLE);
+    if (us_poll_start(p, context->loop, LIBUS_SOCKET_READABLE)) {
+        us_poll_free(p, context->loop);
+        bsd_close_socket(listen_socket_fd);
+        return 0;
+    }
 
     struct us_listen_socket_t *ls = (struct us_listen_socket_t *) p;
 
@@ -296,7 +294,11 @@ struct us_listen_socket_t *us_socket_context_listen_unix(int ssl, struct us_sock
 
     struct us_poll_t *p = us_create_poll(context->loop, 0, sizeof(struct us_listen_socket_t) - sizeof(struct us_poll_t));
     us_poll_init(p, listen_socket_fd, POLL_TYPE_SEMI_SOCKET);
-    us_poll_start(p, context->loop, LIBUS_SOCKET_READABLE);
+    if (us_poll_start(p, context->loop, LIBUS_SOCKET_READABLE)) {
+        us_poll_free(p, context->loop);
+        bsd_close_socket(listen_socket_fd);
+        return 0;
+    }
 
     struct us_listen_socket_t *ls = (struct us_listen_socket_t *) p;
 
@@ -327,7 +329,11 @@ struct us_socket_t *us_socket_context_connect(int ssl, struct us_socket_context_
     /* Connect sockets are semi-sockets just like listen sockets */
     struct us_poll_t *p = us_create_poll(context->loop, 0, sizeof(struct us_socket_t) - sizeof(struct us_poll_t) + socket_ext_size);
     us_poll_init(p, connect_socket_fd, POLL_TYPE_SEMI_SOCKET);
-    us_poll_start(p, context->loop, LIBUS_SOCKET_WRITABLE);
+    if (us_poll_start(p, context->loop, LIBUS_SOCKET_WRITABLE)) {
+        us_poll_free(p, context->loop);
+        bsd_close_socket(connect_socket_fd);
+        return 0;
+    }
 
     struct us_socket_t *connect_socket = (struct us_socket_t *) p;
 
@@ -356,7 +362,11 @@ struct us_socket_t *us_socket_context_connect_unix(int ssl, struct us_socket_con
     /* Connect sockets are semi-sockets just like listen sockets */
     struct us_poll_t *p = us_create_poll(context->loop, 0, sizeof(struct us_socket_t) - sizeof(struct us_poll_t) + socket_ext_size);
     us_poll_init(p, connect_socket_fd, POLL_TYPE_SEMI_SOCKET);
-    us_poll_start(p, context->loop, LIBUS_SOCKET_WRITABLE);
+    if (us_poll_start(p, context->loop, LIBUS_SOCKET_WRITABLE)) {
+        us_poll_free(p, context->loop);
+        bsd_close_socket(connect_socket_fd);
+        return 0;
+    }
 
     struct us_socket_t *connect_socket = (struct us_socket_t *) p;
 
