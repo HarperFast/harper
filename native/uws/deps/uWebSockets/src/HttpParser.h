@@ -564,28 +564,42 @@ private:
             /* Validate the body framing before dispatch, so the app never sees a request refused for it */
             uint64_t contentLength = 0;
             if (transferEncodingString.data() != nullptr) {
-                /* RFC 9112 6.3: chunked must be the final transfer coding, else respond 400 and close.
-                 * A second Transfer-Encoding field would continue the list, so refuse that too. */
-                std::string_view finalCoding = transferEncodingString;
-                /* RFC 9110 5.6.1: a list's empty elements are ignored */
-                while (finalCoding.length() && (finalCoding.back() == ',' || finalCoding.back() == ' ' || finalCoding.back() == '\t')) {
-                    finalCoding.remove_suffix(1);
-                }
-                size_t lastComma = finalCoding.rfind(',');
-                if (lastComma != std::string_view::npos) {
-                    finalCoding.remove_prefix(lastComma + 1);
-                }
-                while (finalCoding.length() && (finalCoding.front() == ' ' || finalCoding.front() == '\t')) {
-                    finalCoding.remove_prefix(1);
-                }
-                /* Transfer-coding names are case-insensitive (RFC 9112 7); the app still reads the value as sent */
-                if (finalCoding.length() != 7) {
-                    return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
-                }
-                for (unsigned int i = 0; i < 7; i++) {
-                    if ((finalCoding[i] | 32) != "chunked"[i]) {
+                /* RFC 9112 6.1 and 6.3: chunked must be the final transfer coding, applied once, else
+                 * respond 400 and close. A second Transfer-Encoding field would continue the list, so
+                 * refuse that too. Coding names are case-insensitive (RFC 9112 7) and a list's empty
+                 * elements are ignored (RFC 9110 5.6.1); the app still reads the value as sent. */
+                bool chunked = false;
+                for (std::string_view codings = transferEncodingString; codings.length(); ) {
+                    size_t comma = codings.find(',');
+                    std::string_view coding = codings.substr(0, comma);
+                    codings.remove_prefix(comma == std::string_view::npos ? codings.length() : comma + 1);
+                    if (coding.find_first_not_of(" \t") == std::string_view::npos) {
+                        continue;
+                    }
+                    if (chunked) {
                         return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
                     }
+                    std::string_view name = coding.substr(0, coding.find(';'));
+                    while (name.length() && (name.front() == ' ' || name.front() == '\t')) {
+                        name.remove_prefix(1);
+                    }
+                    while (name.length() && (name.back() == ' ' || name.back() == '\t')) {
+                        name.remove_suffix(1);
+                    }
+                    if (!name.length()) {
+                        return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
+                    }
+                    chunked = name.length() == 7;
+                    for (unsigned int i = 0; chunked && i < 7; i++) {
+                        chunked = (name[i] | 32) == "chunked"[i];
+                    }
+                    /* chunked takes no parameters */
+                    if (chunked && coding.find(';') != std::string_view::npos) {
+                        return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
+                    }
+                }
+                if (!chunked) {
+                    return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
                 }
                 for (HttpRequest::Header *h = req->headers; (++h)->key.length(); ) {
                     if (h->key == "transfer-encoding" && h->value.data() != transferEncodingString.data()) {

@@ -3,7 +3,7 @@ finished, so onData never saw its last chunk and the request waited for the idle
 
 --- a/src/HttpParser.h
 +++ b/src/HttpParser.h
-@@ -646,7 +646,8 @@ private:
+@@ -660,7 +660,8 @@ private:
              } else if (contentLengthString.data() != nullptr) {
                  remainingStreamingBytes = contentLength;
  
