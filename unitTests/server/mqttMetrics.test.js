@@ -252,19 +252,23 @@ describe('MQTT lifecycle analytics over TCP', function () {
 	// first: deliveries in later tests can be sampled too
 	it('samples delivery latency from the commit time, skipping snapshot rows and untimed messages', async () => {
 		const since = reports.length;
-		sampleDeliveryLatency({ localTime: Date.now() - 40 });
-		sampleDeliveryLatency({ localTime: Date.now() - 40, fromScan: true });
+		// Other suites' deliveries on this thread are sampled into the same reports, so the sample is told apart by an
+		// age none of them can have rather than by a count.
+		const age = 2 * 60 * 60 * 1000;
+		sampleDeliveryLatency({ localTime: Date.now() - age });
+		sampleDeliveryLatency({ localTime: Date.now() - age, fromScan: true });
 		sampleDeliveryLatency({});
-		await waitFor(() => counted(since, 'mqtt-delivery-latency', undefined, undefined) > 0, 10_000);
+		const summed = () =>
+			reports
+				.slice(since)
+				.flat()
+				.filter((entry) => entry.metric === 'mqtt-delivery-latency')
+				.reduce((sum, entry) => sum + entry.mean * entry.count, 0);
+		await waitFor(() => summed() >= age, 10_000);
 		const settledAt = reports.length;
 		await waitFor(() => reports.length > settledAt + 1, 10_000);
-		const samples = reports
-			.slice(since)
-			.flat()
-			.filter((entry) => entry.metric === 'mqtt-delivery-latency');
-		const total = samples.reduce((sum, entry) => sum + entry.count, 0);
-		assert.strictEqual(total, 1);
-		assert.ok(samples[0].mean >= 40 && samples[0].mean < 5_000, `mean ${samples[0].mean}`);
+		// one sample of that age, not two
+		assert.ok(summed() < 2 * age, `summed latency ${summed()}`);
 	});
 
 	it('counts a refused CONNECT under its reason and not as a disconnect', async () => {
