@@ -77,3 +77,23 @@ also sets the in-memory config Harper starts on in this process; a second write 
 **Where.** `configEntries.ts` (`cloneRootEntries`, `flatCopiedRoots`), `cloneNode.ts` `cloneConfig`; core
 `createConfigFile` refuses one of Harper's own roots as a root entry. Tests: `unitTests/cloneNode/configEntries.test.mjs`,
 `integrationTests/cloneNode/cloneNode.test.mjs`.
+
+## A clone restores the leader's snapshot only where a copy would have brought the same database
+
+**Invariant.** `cloneSnapshots` restores a `get_backup` archive of a database before `cloneSchemas` would
+create it empty, and only when the snapshot holds exactly what a base copy would deliver: every table
+replicates, the database is not sharded and does not exist here. The restored database keeps the leader's
+node ids and takes a new one for this node (`stampSnapshotJoin`), so this node resumes from the leader below
+the leader's origin-closed floor instead of copying. The stamp writes a plain position and no certification
+mark; a route earns those by receiving. Every refusal or failure leaves the database to the base copy.
+
+**Why.** A base copy sends each row through replication, which for a large database takes hours
+(harper#5119). A snapshot carries `replicate: false` tables and the leader's own state as a node, which a
+copy never sends, so those refuse or are cleared (`LEADER_OWN_KEYS`, `SHARDING_KEYS`). A position this node
+did not earn by receiving proves nothing about what another route covers, so the nodes already in the cluster
+still copy from the clone.
+
+**Where.** `snapshotClone.ts` (`snapshotCloneRefusal`, `snapshotJoinIdentity`), `cloneNode.ts`
+`cloneSnapshots`; core `restoreJoinSnapshot` and `stampSnapshotJoin`, which no operation reaches. Tests:
+`unitTests/cloneNode/snapshotClone.test.mjs`, `integrationTests/cloneNode/cloneSnapshot.test.mjs`; core
+`unitTests/resources/snapshotJoin.test.js`, `unitTests/dataLayer/restoreJoinSnapshot.test.js`.
