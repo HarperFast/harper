@@ -11,7 +11,9 @@ tar -C native/uws --exclude=./build --exclude=./node_modules -cf - . | tar -C "$
 cd "$work/deps/uWebSockets/src"
 perl -0pi -e 's|(httpResponseData->~HttpResponseData<SSL>\(\);)|$1 ASAN_POISON_MEMORY_REGION(httpResponseData, sizeof(HttpResponseData<SSL>));|' HttpContext.h
 perl -0pi -e 's|(webSocketData->~WebSocketData\(\);)|$1 ASAN_POISON_MEMORY_REGION(webSocketData, sizeof(WebSocketData));|' WebSocketContext.h
-grep -q ASAN_POISON HttpContext.h && grep -q ASAN_POISON WebSocketContext.h
+# Each destructor call the substitutions anchor on must still exist.
+grep -q 'ASAN_POISON_MEMORY_REGION(httpResponseData' HttpContext.h
+grep -q 'ASAN_POISON_MEMORY_REGION(webSocketData' WebSocketContext.h
 sed -i '1i #include <sanitizer/asan_interface.h>' HttpContext.h WebSocketContext.h
 cd "$work"
 flags='-fsanitize=address -fno-omit-frame-pointer -g'

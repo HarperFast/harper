@@ -1318,9 +1318,10 @@ napi_value ResOnData(napi_env env, napi_callback_info info) {
 	JsRef ref(env, a[1]);
 	if (!ref.ref) return nullptr;
 	uint32_t gen = S->res[slot].gen;
-	res->onData([ref = std::move(ref), res, slot, gen](std::string_view data, bool last) {
-		// Closing the response inside fn destroys this callback, so nothing after fn reads a capture.
-		Res *self = res;
+	// onDataV2, unlike onData, wraps nothing around this callback, whose 16 bytes of captures fit inline.
+	res->onDataV2([ref = std::move(ref), slot, gen](std::string_view data, uint64_t remaining) {
+		// Closing or upgrading the response inside fn destroys this callback, so nothing after fn reads a
+		// capture.
 		uint32_t selfSlot = slot, selfGen = gen;
 		napi_env env = S->env;
 		napi_handle_scope scope;
@@ -1336,13 +1337,13 @@ napi_value ResOnData(napi_env env, napi_callback_info info) {
 			return;
 		}
 		napi_get_global(env, &global);
-		napi_value argv[2] = {chunk, boolean(env, last)};
+		napi_value argv[2] = {chunk, boolean(env, remaining == 0)};
 		napi_status st = napi_make_callback(env, nullptr, global, fn, 2, argv, &result);
 		if (st == napi_pending_exception) {
 			napi_value err;
 			napi_get_and_clear_last_exception(env, &err);
 			napi_fatal_exception(env, err);
-			closeUnfinished(self, selfSlot, selfGen);
+			closeUnfinished(S->res[selfSlot].res, selfSlot, selfGen);
 		}
 		napi_close_handle_scope(env, scope);
 	});

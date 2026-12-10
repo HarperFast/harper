@@ -72,14 +72,18 @@ example with `buffer.slice(0)`.
 - **No TLS.** There is no `SSLApp`, and `App()` throws when given key or certificate files.
   Terminate TLS in front of the server.
 - **Not implemented:** HTTP/3, publish/subscribe (`subscribe`, `publish`, topics), WebSocket
-  per-message deflate (only the `DISABLED` constant exists), `addServerName`,
-  `getRemoteAddressAsText`, `getProxiedRemoteAddress`, `getParts`, and `setYield`.
+  per-message deflate (only the `DISABLED` constant exists), the PROXY protocol (a connection that opens
+  with a PROXY header never reaches a handler, and there is no `getProxiedRemoteAddress`), `addServerName`,
+  `getRemoteAddressAsText`, `getParts`, and `setYield`.
 - **Batched routes.** `app.route(method, pattern, handler, options)` calls
   `handler(res, method, url, query, headers, remoteAddress)` with the request as plain values, so
   the handler may keep them past `await`. `headers` is a flat `[name, value, ...]` array, or with
   `{ headerBlock: true }` one `"name\0value\0..."` string; `{ remoteAddress: true }` adds the address
   bytes. `res.respond(statusAndHeaders, body)` and `res.respondHeaders(status, headers, body)` write
   a whole response in one native call.
+- **Stricter HTTP/1.1 framing.** A request whose `Content-Length` is invalid, or whose final
+  `Transfer-Encoding` is not exactly `chunked`, gets a 400 before any handler sees it, as does a
+  chunk-size line with no digits.
 - **Failed handlers.** Unlike uWebSockets.js, a route or upgrade handler that throws or returns a
   promise that rejects, or an `onData` or `onWritable` callback that throws, has a response it left
   pending closed; the error still reaches `uncaughtException` or `unhandledRejection`.
@@ -100,8 +104,8 @@ compiler. The tests load the checkout's own build through the `uws-checkout` con
 package loads only the platform package its version pins.
 
 `deps/VERSION` records the uWebSockets commit vendored and the patches in `deps/patches` applied to
-it, which fix closing a socket from inside its own callbacks, pause and resume, `App.close`, and
-libuv refusing a socket. `sh scripts/updateUWebSockets.sh <tag or commit>` replaces `deps/` and
+it, which fix closing or upgrading a socket from inside its own callbacks, pause and resume,
+`App.close`, libuv refusing a socket, and parts of request framing. `sh scripts/updateUWebSockets.sh <tag or commit>` replaces `deps/` and
 reapplies the patches; remove a patch once upstream carries its fix. CI also runs the tests under
 AddressSanitizer with `scripts/asanTest.sh`, where reading a closed socket's state fails.
 
@@ -116,8 +120,8 @@ AddressSanitizer with `scripts/asanTest.sh`, where reading a closed socket's sta
 
 The workflow authenticates with npm trusted publishing, which npm adds only to a package that
 exists. Before the first release that ships a new package name (a new target, say), publish a
-placeholder under that name by hand: a `package.json` holding only the name and version
-`0.0.0-placeholder`, with `npm publish --access public`. Then, within two days of the release, trust
+placeholder under that name by hand: a `package.json` holding only the name and version `0.0.0`,
+with `npm publish --access public`. Then, within two days of the release, trust
 `uws-publish.yml` in the `uws-npm` environment for it on npmjs.com, with **Allow npm dist-tag** set:
 a trusted publisher that has not published within two days expires.
 

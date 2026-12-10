@@ -230,7 +230,7 @@ private:
                 /* Continue parsing */
                 return s;
 
-            }, [httpResponseData](void *user, std::string_view data, uint64_t maxRemainingBodyLength) -> void * {
+            }, [httpContextData, httpResponseData](void *user, std::string_view data, uint64_t maxRemainingBodyLength) -> void * {
                 /* We always get an empty chunk even if there is no data */
                 if (httpResponseData->inStream) {
 
@@ -250,6 +250,11 @@ private:
 
                     /* We might respond in the handler, so do not change timeout after this */
                     httpResponseData->inStream(data, maxRemainingBodyLength);
+
+                    /* An upgrade from the data handler adopted the socket and destroyed this response */
+                    if (httpContextData->upgradedWebSocket) {
+                        return nullptr;
+                    }
 
                     /* Was the socket closed? */
                     if (us_socket_is_closed(SSL, (struct us_socket_t *) user)) {

@@ -67,10 +67,13 @@ private:
             }
             us_poll_change(p, loop, 0);
         } else {
-            /* Resume, keeping any writable interest a failed write added while paused */
+            /* Resume, keeping any writable interest a failed write added while paused, and keep the
+             * paused events until a restore takes */
             int events = asyncSocketData->pausedEvents | us_poll_events(p);
-            asyncSocketData->pausedEvents = 0;
             us_poll_change(p, loop, events);
+            if (us_poll_events(p) == events) {
+                asyncSocketData->pausedEvents = 0;
+            }
         }
     }
 

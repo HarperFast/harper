@@ -1,6 +1,6 @@
 {
-	# Mirrors uWebSockets.js's build.c for the plain-HTTP build: uSockets over Node's own libuv loop,
-	# PROXY protocol, userspace remote address. No TLS, QUIC or compression libraries are linked.
+	# Mirrors uWebSockets.js's build.c for the plain-HTTP build, without the PROXY protocol: uSockets over
+	# Node's own libuv loop, userspace remote address. No TLS, QUIC or compression libraries are linked.
 	'target_defaults': {
 		'default_configuration': 'Release',
 		'configurations': {
@@ -40,7 +40,6 @@
 			'defines': [
 				'LIBUS_USE_LIBUV',
 				'LIBUS_NO_SSL',
-				'UWS_WITH_PROXY',
 				'UWS_REMOTE_ADDRESS_USERSPACE',
 			],
 			'cflags_cc!': ['-fno-exceptions', '-fno-rtti', '-std=gnu++17', '-std=gnu++20'],

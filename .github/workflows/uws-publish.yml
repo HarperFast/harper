@@ -61,7 +61,7 @@ jobs:
     environment: uws-npm
     permissions:
       contents: read
-      id-token: write # npm trusted publishing
+      id-token: write
     env:
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
@@ -172,7 +172,7 @@ jobs:
     environment: uws-npm
     permissions:
       contents: read
-      id-token: write # npm trusted publishing
+      id-token: write
     env:
       VERSION: ${{ needs.plan.outputs.version }}
     steps:

@@ -556,6 +556,51 @@ private:
                 return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
             }
 
+            /* Validate the body framing before dispatch, so the app never sees a request refused for it */
+            uint64_t contentLength = 0;
+            if (transferEncodingString.data() != nullptr) {
+                /* Transfer-coding names are case-insensitive (RFC 9112 7), so lowercase the value */
+                for (unsigned int i = 0; i < transferEncodingString.length(); i++) {
+                    char &c = ((char *) transferEncodingString.data())[i];
+                    if (c >= 'A' && c <= 'Z') {
+                        c |= 32;
+                    }
+                }
+
+                /* RFC 9112 6.3: chunked must be the final transfer coding, else respond 400 and close.
+                 * A second Transfer-Encoding field would continue the list, so refuse that too. */
+                std::string_view finalCoding = transferEncodingString;
+                size_t lastComma = finalCoding.rfind(',');
+                if (lastComma != std::string_view::npos) {
+                    finalCoding.remove_prefix(lastComma + 1);
+                }
+                while (finalCoding.length() && (finalCoding.front() == ' ' || finalCoding.front() == '\t')) {
+                    finalCoding.remove_prefix(1);
+                }
+                while (finalCoding.length() && (finalCoding.back() == ' ' || finalCoding.back() == '\t')) {
+                    finalCoding.remove_suffix(1);
+                }
+                if (finalCoding != "chunked") {
+                    return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
+                }
+                for (HttpRequest::Header *h = req->headers; (++h)->key.length(); ) {
+                    if (h->key == "transfer-encoding" && h->value.data() != transferEncodingString.data()) {
+                        return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
+                    }
+                }
+            } else if (contentLengthString.data() != nullptr) {
+                /* Content-Length must be the same */
+                if (!req->areIdentical("content-length", contentLengthString)) {
+                    return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
+                }
+
+                /* The top bits of remainingStreamingBytes are the chunked state, a larger value would be parsed as chunked */
+                contentLength = toUnsignedInteger(contentLengthString);
+                if (contentLength > STATE_SIZE_MASK || contentLengthString.length() == 0) {
+                    return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
+                }
+            }
+
             /* Parse query */
             const char *querySeparatorPtr = (const char *) memchr(req->headers->value.data(), '?', req->headers->value.length());
             req->querySeparator = (unsigned int) ((querySeparatorPtr ? querySeparatorPtr : req->headers->value.data() + req->headers->value.length()) - req->headers->value.data());
@@ -579,32 +624,6 @@ private:
              * If a message is received with both a Transfer-Encoding and a Content-Length header field,
              * the Transfer-Encoding overrides the Content-Length. */
             if (transferEncodingString.data() != nullptr) {
-
-                /* Transfer-coding names are case-insensitive (RFC 9112 7), so lowercase the value */
-                for (unsigned int i = 0; i < transferEncodingString.length(); i++) {
-                    char &c = ((char *) transferEncodingString.data())[i];
-                    if (c >= 'A' && c <= 'Z') {
-                        c |= 32;
-                    }
-                }
-
-                /* The app can support any framing including gzip, deflate, but it always needs to end with chunked */
-                if (transferEncodingString.length() < 7 || transferEncodingString.substr(transferEncodingString.length() - 7) != "chunked") {
-                    return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
-                }
-
-                /* If a proxy sent us the transfer-encoding header that 100% means it must be chunked or else the proxy is
-                 * not RFC 9112 compliant. Therefore it is always better to assume this is the case, since that entirely eliminates 
-                 * all forms of transfer-encoding obfuscation tricks. We just rely on the header. */
-
-                /* RFC 9112 6.3
-                 * If a Transfer-Encoding header field is present in a request and the chunked transfer coding is not the
-                 * final encoding, the message body length cannot be determined reliably; the server MUST respond with the
-                 * 400 (Bad Request) status code and then close the connection. */
-
-                /* In this case we fail later by having the wrong interpretation (assuming chunked).
-                 * This could be made stricter but makes no difference either way, unless forwarding the identical message as a proxy. */
-
                 remainingStreamingBytes = STATE_IS_CHUNKED;
                 /* If consume minimally, we do not want to consume anything but we want to mark this as being chunked */
                 if (!CONSUME_MINIMALLY) {
@@ -626,18 +645,7 @@ private:
                     consumedTotal += consumed;
                 }
             } else if (contentLengthString.data() != nullptr) {
-
-                /* Content-Length must be the same */
-                if (!req->areIdentical("content-length", contentLengthString)) {
-                    return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
-                }
-                
-                /* The top bits of remainingStreamingBytes are the chunked state, a larger value would be parsed as chunked */
-                remainingStreamingBytes = toUnsignedInteger(contentLengthString);
-                if (remainingStreamingBytes > STATE_SIZE_MASK || contentLengthString.length() == 0) {
-                    /* Parser error */
-                    return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
-                }
+                remainingStreamingBytes = contentLength;
 
                 if (!CONSUME_MINIMALLY) {
                     unsigned int emittable = (unsigned int) std::min<uint64_t>(remainingStreamingBytes, length);

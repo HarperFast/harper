@@ -61,7 +61,7 @@ try {
 			rmSync(join(app, 'package-lock.json'), { force: true });
 			const npm = run(
 				'npm',
-				['install', '--no-audit', '--no-fund', '--ignore-scripts', `@harperfast/uws@${source}`],
+				['install', '--prefer-online', '--no-audit', '--no-fund', '--ignore-scripts', `@harperfast/uws@${source}`],
 				app
 			);
 			const stale = npm.status === 0 ? installedPlatforms().length === 0 : /E404|ETARGET/.test(npm.stderr);

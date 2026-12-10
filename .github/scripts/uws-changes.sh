@@ -41,8 +41,16 @@ case "$event" in
 esac
 
 changed=$(git diff --name-only "$base" HEAD) || fail "could not compare HEAD with $base"
+# The binding builds with the root lockfile's node-gyp and TypeScript.
+toolchain() {
+	git show "$1:package-lock.json" | jq -c '[.packages["node_modules/node-gyp"].version, .packages["node_modules/typescript"].version]'
+}
 if ! grep -qE '^(native/uws/|\.github/workflows/uws-build\.yml$)' <<< "$changed"; then
-	output build=false
+	if grep -qx package-lock.json <<< "$changed" && [[ "$(toolchain "$base")" != "$(toolchain HEAD)" ]]; then
+		output build=true
+	else
+		output build=false
+	fi
 	exit 0
 fi
 output build=true
