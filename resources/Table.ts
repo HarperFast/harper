@@ -2015,6 +2015,9 @@ function withIdCondition(conditions: any[], id: any): any[] {
 		: conditions;
 }
 
+/** The built-in Set size, which a subclass's own size getter cannot change. */
+const setSize = Object.getOwnPropertyDescriptor(Set.prototype, 'size').get;
+
 function searchConditions(target: any): any[] {
 	const conditions = target.conditions;
 	if (!conditions) return Array.isArray(target) ? target : target[Symbol.iterator] ? Array.from(target) : [];
@@ -8942,19 +8945,19 @@ export function makeTable(options): TableResourceClass {
 					// reading may spend any other source, so the scan gets the list read
 					const reread = utilTypes.isSet(conditions) && conditions[Symbol.iterator] === Set.prototype[Symbol.iterator];
 					if (!reread) conditions = Array.from(conditions);
-					if (reread ? conditions[Symbol.iterator]().next().done : conditions.length === 0)
+					if ((reread ? setSize.call(conditions) : conditions.length) === 0)
 						throw new ClientError('A delete by an iterator of conditions needs at least one condition');
-					// a property that will not keep the list as read would leave the scan reading the spent source
-					if (
-						!reread &&
-						scanTarget === target &&
-						!(
-							Reflect.set(target, 'conditions', conditions) &&
-							(target as any).conditions === conditions &&
-							conditions.length > 0
+					if (!reread && scanTarget === target) {
+						// the scan reads the property again, so it must hold exactly the list read
+						const read = conditions.slice();
+						if (
+							!Reflect.set(target, 'conditions', conditions) ||
+							(target as any).conditions !== conditions ||
+							conditions.length !== read.length ||
+							!read.every((condition, index) => condition === conditions[index])
 						)
-					)
-						throw new ClientError('A delete by an iterator of conditions needs a writable conditions property');
+							throw new ClientError('A delete by an iterator of conditions needs a writable conditions property');
+					}
 				}
 				// the false-mode copy has neither the target's entries nor inherited conditions
 				if (scanTarget !== target && conditions) (scanTarget as any).conditions = conditions;

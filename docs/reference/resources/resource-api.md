@@ -187,7 +187,7 @@ Deletes a record from the table.
 await Product.delete(34);
 ```
 
-Given a query, it deletes every record the query selects. With no conditions, or with `conditions: []`, the query selects every record, up to its `limit`. Conditions given as an iterator, a generator or another iterable that is not a `Set` are read once, and the query's `conditions` is set to the list read.
+Given a query, it deletes every record the query selects. With no conditions, or with `conditions: []`, the query selects every record, up to its `limit`. Conditions given as an iterator, a generator or another iterable are read once. Unless they are a `Set` on the built-in iterator, or the delete is permission-checked on a resource with `loadAsInstance = false`, the query's `conditions` is then set to the list read.
 
 <VersionBadge type="changed" version="v5.5.0" />
 

@@ -344,6 +344,17 @@ describe('Resource-API delete caller shapes', function () {
 					},
 				};
 				await assert.rejects(Shapes.delete(emptiesWrites), notWritable);
+				let changed = [condition, { attribute: 'id', value: 3 }].values();
+				const changesWrites = {
+					get conditions() {
+						return changed;
+					},
+					set conditions(value) {
+						value.shift();
+						changed = value;
+					},
+				};
+				await assert.rejects(Shapes.delete(changesWrites), notWritable);
 				assert.deepStrictEqual(await liveIds(), [1, 2, 3]);
 			});
 
