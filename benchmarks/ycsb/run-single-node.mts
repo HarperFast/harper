@@ -20,7 +20,8 @@ import { parseOptions, runBenchmark, writeResults, printReport } from './harness
 
 const REPO_ROOT = join(import.meta.dirname, '..', '..');
 const HARPER_BIN = resolve(
-	process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT || join(REPO_ROOT, 'dist', 'bin', 'harper.js')
+	REPO_ROOT,
+	process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT || join('dist', 'bin', 'harper.js')
 );
 const APP_DIR = join(import.meta.dirname, 'app');
 
