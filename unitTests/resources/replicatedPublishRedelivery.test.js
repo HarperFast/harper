@@ -496,7 +496,6 @@ describe('Re-delivered replicated publishes', function () {
 				await apply(logKey, [{ id: 'expiring/6', n: 1 }]);
 				await evict('expiring/6');
 				await apply(logKey, [{ id: 'expiring/6', n: 1 }]);
-				// once the earlier files are gone every entry counts, so no positions are needed
 				await evict('expiring/6');
 				restartedAt({ sequence: 0 });
 				Topics.auditStore.abortMarkedHistory.recheckAt.clear();
@@ -587,7 +586,6 @@ describe('Re-delivered replicated publishes', function () {
 				if (ends[i].sequence === ends[i - 1].sequence) assert.ok(ends[i].offset > ends[i - 1].offset);
 				else assert.equal(ends[i].sequence, ends[i - 1].sequence + 1);
 			}
-			// a file's last entry ends where that file does, not at the start of the next one
 			for (let i = 0; i < ends.length - 1; i++) {
 				if (ends[i + 1].sequence !== ends[i].sequence)
 					assert.equal(ends[i].offset, db.useLog('peer').getLogFileSize(ends[i].sequence));

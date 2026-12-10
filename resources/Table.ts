@@ -410,7 +410,8 @@ const loggedMessagesByTransaction = new WeakMap<
 		string,
 		{
 			logged?: Map<string, LogPosition | undefined> | null;
-			markedFrom: LogPosition | null | undefined;
+			markedFrom?: LogPosition | null;
+			trustResolved?: boolean;
 			withPositions?: boolean;
 		}
 	>
@@ -15975,10 +15976,14 @@ export function makeTable(options): TableResourceClass {
 		if (!byOriginKey) loggedMessagesByTransaction.set(applying, (byOriginKey = new Map()));
 		const originKey = `${nodeId}:${txnLogKey}`;
 		let read = byOriginKey.get(originKey);
-		if (!read) byOriginKey.set(originKey, (read = { markedFrom: abortMarkedFrom(auditStore, nodeId) }));
+		if (!read) byOriginKey.set(originKey, (read = {}));
+		// a record vouches on its own, so only a message without one asks which entries to trust
+		if (unvouched && !read.trustResolved) {
+			read.markedFrom = abortMarkedFrom(auditStore, nodeId);
+			read.trustResolved = true;
+		}
 		const { markedFrom } = read;
 		if (unvouched && markedFrom === null) return false;
-		// a record vouches without positions, so a message with none reads again after a vouched read
 		const withPositions = unvouched && Boolean(markedFrom);
 		if (read.logged === undefined || (withPositions && read.logged && !read.withPositions)) {
 			read.logged = loggedMessagesAt(txnLogKey, nodeId, withPositions);
