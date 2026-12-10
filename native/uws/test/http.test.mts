@@ -210,6 +210,10 @@ describe('HTTP', () => {
 	app.get('/no-body', (res) => {
 		res.endWithoutBody(5);
 	});
+	app.get('/partial-zero', (res) => {
+		res.tryEnd('a', 3);
+		seen.partialZero = res.tryEnd('bc', 0);
+	});
 	app.get('/try-end', (res) => {
 		const [ok, done] = res.tryEnd('whole', 5);
 		seen.tryEnd = [ok, done];
@@ -453,6 +457,12 @@ describe('HTTP', () => {
 		}
 	});
 
+	it('reads a zero tryEnd total as the one a short response sent', async () => {
+		const response = await fetch(`http://127.0.0.1:${port}/partial-zero`);
+		assert.strictEqual(await response.text(), 'abc');
+		assert.deepStrictEqual(seen.partialZero, [true, true]);
+	});
+
 	it('completes a whole body with tryEnd', async () => {
 		const response = await fetch(`http://127.0.0.1:${port}/try-end`);
 		assert.strictEqual(await response.text(), 'whole');
@@ -532,7 +542,8 @@ describe('HTTP', () => {
 		});
 		assert.strictEqual(
 			stdout.trim(),
-			'boom,batch,upgrade,later,getter,subscribe,inert,ended closed,closed,closed,closed,closed,closed,closed,answered then ok'
+			'boom,batch,upgrade,later,async,upgrade later,getter,subscribe,inert,ended ' +
+				'closed,closed,closed,closed,closed,closed,closed,closed,closed,answered then ok'
 		);
 	});
 

@@ -12,6 +12,7 @@ npm ci --ignore-scripts --no-audit --no-fund
 cd native/uws
 npm run build:binding -- -j "$(nproc)"
 npm run build:js
+npm run typecheck
 node scripts/checkBinary.mts "$target" build/Release/uws.node
 npm test
 node scripts/pack.mts "$target" ../../uws-pack

@@ -19,6 +19,16 @@ const app = uws
 			throw new Error('upgrade');
 		},
 	})
+	.get('/async-reject', async () => {
+		await Promise.resolve();
+		throw new Error('async');
+	})
+	.ws('/ws-reject', {
+		async upgrade() {
+			await Promise.resolve();
+			throw new Error('upgrade later');
+		},
+	})
 	.route('get', '/reject', async () => {
 		await Promise.resolve();
 		throw new Error('later');
@@ -61,10 +71,18 @@ app.listen('127.0.0.1', 0, async (socket) => {
 	for (const [path, headers] of [['/throw'], ['/batch-throw'], ['/ws-throw', upgrade]]) {
 		outcomes.push(await outcome(path!, headers));
 	}
-	for (const path of ['/reject', '/getter', '/subscribe', '/inert-call', '/ended']) {
-		outcomes.push(await outcome(path));
+	for (const [path, headers] of [
+		['/reject'],
+		['/async-reject'],
+		['/ws-reject', upgrade],
+		['/getter'],
+		['/subscribe'],
+		['/inert-call'],
+		['/ended'],
+	]) {
+		outcomes.push(await outcome(path!, headers));
 	}
-	while (reported.length < 8) {
+	while (reported.length < 10) {
 		await new Promise((resolve) => setTimeout(resolve, 5));
 	}
 	const body = await (await fetch(`http://127.0.0.1:${port}/ok`)).text();
