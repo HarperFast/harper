@@ -6140,7 +6140,7 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 			(schemaDefinedMismatch ||
 				primaryKeyChanged ||
 				(typeof audit === 'boolean' && audit !== attributeDescriptor.audit) ||
-				(sealed !== undefined && sealed !== attributeDescriptor.sealed) ||
+				(typeof sealed === 'boolean' && sealed !== attributeDescriptor.sealed) ||
 				(replicate !== undefined && replicate !== attributeDescriptor.replicate) ||
 				ttlChanged(expiration, attributeDescriptor.expiration) ||
 				ttlChanged(eviction, attributeDescriptor.eviction) ||
@@ -6181,7 +6181,7 @@ function declareTable<TableResourceType>(target: TableTarget, tableDefinition: T
 				replicaRefreshFractionOf(replicaRefreshFraction);
 				updatedPrimaryAttribute.replicaRefreshFraction = replicaRefreshFraction;
 			}
-			if (sealed !== undefined) updatedPrimaryAttribute.sealed = sealed;
+			if (typeof sealed === 'boolean') updatedPrimaryAttribute.sealed = sealed;
 			if (replicate !== undefined) updatedPrimaryAttribute.replicate = replicate;
 			if (attribute.type) updatedPrimaryAttribute.type = attribute.type;
 			if (attribute.isPrimaryKey) copyFields(updatedPrimaryAttribute, attribute, PRIMARY_KEY_DECLARED_FIELDS);

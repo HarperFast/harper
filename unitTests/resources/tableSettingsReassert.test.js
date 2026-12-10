@@ -269,6 +269,22 @@ describe('@table settings re-assert on existing tables', () => {
 		assert.strictEqual(await acceptsUndeclaredProperty(databases.settings_reassert.NoPkSealNullAfterSealed, 1), false);
 	});
 
+	it('saves only a boolean sealed from a direct table() call', async function () {
+		const declaration = {
+			table: 'SealedDirectCall',
+			database: 'settings_reassert',
+			attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'title' }],
+		};
+		const Tbl = table({ ...declaration, sealed: true });
+		await commitCatalog(Tbl);
+		for (const sealed of [null, 'false']) {
+			table({ ...declaration, sealed });
+			await commitCatalog(Tbl);
+			assert.strictEqual(primaryDescriptor(Tbl).sealed, true);
+			assert.strictEqual(Tbl.sealed, true);
+		}
+	});
+
 	it('keeps sealed when a re-declaration drops @sealed', async function () {
 		await loadGQLSchema(`
 		type NoPkSealKept @table(database: "settings_reassert") @sealed {
