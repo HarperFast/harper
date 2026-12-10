@@ -72,6 +72,16 @@ async function holds(node, id, signal) {
 	return response.status === 200;
 }
 
+/** Through the operations API, which resolves the table a drop replaced, unlike a route loaded before it. */
+async function stores(node, id, signal) {
+	const records = await sendOperation(
+		node,
+		{ operation: 'search_by_id', database: 'data', table: TABLE, ids: [id], get_attributes: ['id'] },
+		{ signal }
+	);
+	return records.length === 1;
+}
+
 function until(probe, description, timeoutMs = 120_000) {
 	return waitForCondition((signal) => Promise.resolve(probe(signal)).catch(() => false), {
 		timeoutMs,
@@ -244,7 +254,7 @@ suite('Event stream position resume across nodes (harper#4676)', { timeout: 900_
 		await start(ctx, 'nodeA');
 		await Promise.all([connected(ctx.nodeA, 1), connected(ctx.nodeB, 1)]);
 		await until(
-			async (signal) => !(await holds(ctx.nodeB, 'p1', signal)) && (await holds(ctx.nodeB, 'n2', signal)),
+			async (signal) => !(await stores(ctx.nodeB, 'p1', signal)) && (await stores(ctx.nodeB, 'n2', signal)),
 			'B to apply the drop and the rows written after the re-create'
 		);
 		// the application's routes bind the table class they loaded with
@@ -277,6 +287,12 @@ suite('Event stream position resume across nodes (harper#4676)', { timeout: 900_
 		await remove(ctx.nodeA, 'g2');
 		await stream.idOf('g2', 'delete');
 
+		const onSource = await connect(ctx.nodeA, skipped);
+		equal(onSource.status, 200, 'the id resumes where the history is complete');
+		await onSource.idOf('g2', 'delete');
+		onSource.close();
+		stream.close();
+
 		await addNode(ctx.nodeC, ctx.nodeA, { isLeader: true });
 		await until(
 			async (signal) =>
@@ -285,15 +301,15 @@ suite('Event stream position resume across nodes (harper#4676)', { timeout: 900_
 				!(await holds(ctx.nodeC, 'g2', signal)),
 			'the copy to C'
 		);
-		const onSource = await connect(ctx.nodeA, skipped);
-		equal(onSource.status, 200, 'the id resumes where the history is complete');
-		await onSource.idOf('g2', 'delete');
-		onSource.close();
+		// A takes a copy back from C as well, which ends A's position streams; the next one opens after it
+		await delay(5_000);
+		const later = await connect(ctx.nodeA);
+		equal(later.status, 200);
 		await put(ctx.nodeA, 'g3');
-		const after = await stream.idOf('g3');
+		const after = await later.idOf('g3');
 		await put(ctx.nodeA, 'g4');
-		await stream.idOf('g4');
-		stream.close();
+		await later.idOf('g4');
+		later.close();
 		await until((signal) => holds(ctx.nodeC, 'g4', signal), 'g4 on C');
 		async function expectFenced(when) {
 			equal((await connect(ctx.nodeC, skipped)).status, 410, `C holds no log of the put and delete of g2 (${when})`);
@@ -303,8 +319,7 @@ suite('Event stream position resume across nodes (harper#4676)', { timeout: 900_
 			deepEqual(resumed.changes(), ['put:g3', 'put:g4']);
 			resumed.close();
 		}
-		// the copy's bounds settle to what it copied once its rows are durable, leaving the fence alone to cover g2
-		await delay(5_000);
+		// the copy's bounds have settled to what it copied, leaving the fence alone to cover g2
 		await expectFenced('after the copy settled');
 		// a restart fences a copy that has none at its own time, which would refuse g3's id too
 		await restartNode(ctx.nodeC);
