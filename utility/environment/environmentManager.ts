@@ -345,7 +345,6 @@ function loadConfig(force: boolean) {
 		// except the ones the re-read itself changed, which the config file wins.
 		if (force) reapplyAllOverrides();
 
-		// a config re-read from disk moves the root too; an override replayed above already did
 		const configHdbRoot = configUtils.getConfigValue(hdbTerms.HDB_SETTINGS_NAMES.HDB_ROOT_KEY);
 		// Only overwrite if we actually got a value from config
 		if (configHdbRoot !== undefined) {

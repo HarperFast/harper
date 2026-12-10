@@ -721,21 +721,28 @@ describe('restore child exec arguments', function () {
 		);
 	});
 
-	it("keeps the parent's heap size wherever its operand is, and the child's own heap size wins", function () {
-		const parent = ['--max_old_space_size', '--conditions=typestrip', '-0'];
+	it("keeps the parent's heap size wherever its operand is, and the child's own wins even where flags may not contradict", function () {
+		const parent = [
+			'--abort-on-contradictory-flags',
+			'--exit-on-contradictory-flags',
+			'--max_old_space_size',
+			'--conditions=typestrip',
+			'-0',
+		];
 		assert.deepStrictEqual(childExecArgv(parent), parent);
 		const child = spawnSync(
 			process.execPath,
 			[
-				...childExecArgv(parent),
-				'--max-old-space-size=300',
+				...childExecArgv(parent, 300),
 				'-e',
 				'process.stdout.write(String(require("v8").getHeapStatistics().heap_size_limit))',
 			],
-			{ encoding: 'utf8', timeout: CHILD_START_MS }
+			// the runner's own NODE_OPTIONS could move the limit this measures
+			{ encoding: 'utf8', timeout: CHILD_START_MS, env: { ...process.env, NODE_OPTIONS: '' } }
 		);
 		assert.strictEqual(child.status, 0, child.stderr);
-		assert.ok(Number(child.stdout) < 1024 * 1024 * 1024, `heap limit ${child.stdout}`);
+		const limit = Number(child.stdout);
+		assert.ok(limit > 0 && limit < 1024 * 1024 * 1024, `heap limit ${child.stdout}`);
 	});
 
 	it("takes an escaped script that starts with - as -e's value", function () {

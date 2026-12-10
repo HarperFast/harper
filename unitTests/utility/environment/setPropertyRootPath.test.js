@@ -7,13 +7,19 @@ const { CONFIG_PARAMS, HDB_SETTINGS_NAMES } = require('#src/utility/hdbTerms');
 
 describe('environmentManager setProperty() of the root path', function () {
 	let originalRoot;
+	let originalBasePath;
+	let captured = false;
 
 	beforeEach(function () {
-		originalRoot = env.getHdbBasePath();
+		originalRoot = env.get(CONFIG_PARAMS.ROOTPATH);
+		originalBasePath = env.getHdbBasePath();
+		captured = true;
 	});
 
 	afterEach(function () {
-		if (originalRoot) env.setProperty(HDB_SETTINGS_NAMES.HDB_ROOT_KEY, originalRoot);
+		if (!captured) return;
+		env.setProperty(CONFIG_PARAMS.ROOTPATH, originalRoot);
+		env.setHdbBasePath(originalBasePath);
 	});
 
 	for (const alias of [HDB_SETTINGS_NAMES.HDB_ROOT_KEY, CONFIG_PARAMS.ROOTPATH, 'ROOTPATH']) {
@@ -25,8 +31,7 @@ describe('environmentManager setProperty() of the root path', function () {
 	}
 
 	it('clears getHdbBasePath() with the configured root, whichever alias clears it', function () {
-		// in a fresh process: a clear here would drop mocha.init's override of the root, which nothing can record again as it was
-		// resolved here, so the child loads the module this run does without this run's conditions
+		// a clear in this process would drop mocha.init's root override for good; the child loads the module this run resolved
 		const script = `
 			const env = require(${JSON.stringify(require.resolve('#src/utility/environment/environmentManager'))});
 			const results = {};
@@ -49,7 +54,7 @@ describe('environmentManager setProperty() of the root path', function () {
 	it('moves getHdbBasePath() when another process replays the recorded overrides', function () {
 		env.setProperty(HDB_SETTINGS_NAMES.HDB_ROOT_KEY, '/harper-root-replayed');
 		const overrides = env.getConfigOverrides();
-		env.setProperty(HDB_SETTINGS_NAMES.HDB_ROOT_KEY, originalRoot);
+		env.setProperty(HDB_SETTINGS_NAMES.HDB_ROOT_KEY, originalBasePath);
 		assert.ok(!(HDB_SETTINGS_NAMES.HDB_ROOT_KEY in overrides));
 		for (const [name, value] of Object.entries(overrides)) env.setProperty(name, value);
 		assert.strictEqual(env.getHdbBasePath(), '/harper-root-replayed');

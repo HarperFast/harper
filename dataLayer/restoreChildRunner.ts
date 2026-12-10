@@ -91,8 +91,9 @@ export function restoreChildSlotLockPath(): string {
 // What the child must not inherit: code to run in place of its script, a heap percentage (which would
 // override the child's own heap size), and its debugger, each with its value. Node takes a value from the
 // next argument only when it does not start with `-` (so `--print --eval <script>` is two flags), and
-// another `--inspect` flag's only after `=`. The parent's `--max-old-space-size` is kept: V8 takes the last
-// one, the child's own, and its operand need not follow it (`--max_old_space_size --conditions=x -0`).
+// another `--inspect` flag's only after `=`. The parent's `--max-old-space-size` is kept, as its operand need
+// not follow it (`--max_old_space_size --conditions=x -0`); the child's own comes last, which V8 lets win
+// even under `--abort-on-contradictory-flags` when `--allow-overwriting-for-next-flag` precedes it.
 const DROPPED_FLAGS = new Set([
 	'-e',
 	'--eval',
@@ -105,8 +106,8 @@ const DROPPED_FLAGS = new Set([
 	'--inspect-publish-uid',
 ]);
 
-/** The parent's runtime flags, minus its heap percentage, debugger, and any code it was told to evaluate. */
-export function childExecArgv(parentExecArgv: string[]): string[] {
+/** The parent's runtime flags, minus its heap percentage, debugger, and any code it was told to evaluate, then the child's heap size when given. */
+export function childExecArgv(parentExecArgv: string[], heapMb?: number): string[] {
 	const kept: string[] = [];
 	for (let i = 0; i < parentExecArgv.length; i++) {
 		const arg = parentExecArgv[i];
@@ -120,6 +121,7 @@ export function childExecArgv(parentExecArgv: string[]): string[] {
 		}
 		if (dropped && equals === -1 && !parentExecArgv[i + 1]?.startsWith('-')) i++;
 	}
+	if (heapMb !== undefined) kept.push('--allow-overwriting-for-next-flag', `--max-old-space-size=${heapMb}`);
 	return kept;
 }
 
@@ -187,7 +189,7 @@ export function runRestoreChild<T = any>(
 		blockCacheSize: CHILD_BLOCK_CACHE_BYTES,
 		writeBufferManagerSize: CHILD_WRITE_BUFFER_BYTES,
 	};
-	const execArgv = [...childExecArgv(process.execArgv), `--max-old-space-size=${options.heapMb ?? DEFAULT_HEAP_MB}`];
+	const execArgv = childExecArgv(process.execArgv, options.heapMb ?? DEFAULT_HEAP_MB);
 	const rootPath = getEnvCliRootPath();
 	let forked: ChildProcess | undefined;
 	const run = new Promise<T>((resolve, reject) => {
