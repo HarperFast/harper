@@ -10,6 +10,7 @@ import { ClientError } from '../utility/errors/hdbError.ts';
 import logger from '../utility/logging/harper_logger.ts';
 import { OPERATIONS_ENUM } from '../utility/hdbTerms.ts';
 import { getDatabases, resolveDatabasePath } from '../resources/databases.ts';
+import { readSnapshotJoin, type SnapshotJoinIdentity } from '../resources/auditStore.ts';
 import { getBlobPathsForDatabaseName } from '../resources/blob.ts';
 import { assertNoReplicationPeers } from '../server/replicationMembership.ts';
 import { extractArchiveStream } from './archiveExtraction.ts';
@@ -281,7 +282,13 @@ function receiptOwnsStaging(databaseDir: string, stagingDir: string): boolean {
  * before a receipt names the area removes it; once one does, the receipt owns it.
  */
 export async function restoreStagedArchive<T>(
-	target: { databaseName: string; databaseDir: string; stagingId: string; acceptUnverifiedBlobs: boolean },
+	target: {
+		databaseName: string;
+		databaseDir: string;
+		stagingId: string;
+		acceptUnverifiedBlobs: boolean;
+		join?: SnapshotJoinIdentity;
+	},
 	publish: (staged: StagedRestoreSource) => Promise<T>
 ): Promise<T> {
 	const stagingDir = stagingDirFor(target.databaseDir, target.stagingId);
@@ -293,6 +300,7 @@ export async function restoreStagedArchive<T>(
 				stagingDir,
 				databaseName: target.databaseName,
 				acceptUnverifiedBlobs: target.acceptUnverifiedBlobs,
+				join: target.join,
 			});
 		}
 		return await publish({
@@ -403,4 +411,48 @@ export async function resumeArchiveRestoreOffline(databaseName: string) {
 			resume: true,
 		},
 	});
+}
+
+/**
+ * Restores another node's `get_backup` archive as a database this node does not have yet, as the database of
+ * this node joining that node's cluster. Only a joining node's own bootstrap calls it: no operation reaches it.
+ * A database an earlier attempt already joined from the same node is kept, and an attempt interrupted while
+ * replacing the destination is finished from what it staged.
+ */
+export async function restoreJoinSnapshot(
+	databaseName: string,
+	archive: () => Readable | Promise<Readable>,
+	identity: SnapshotJoinIdentity
+): Promise<{ adopted: boolean }> {
+	const { databaseDir, blobRoots } = archiveTarget(databaseName);
+	const { restoreStagedOnline } = await import('./rocksdbBackup.ts');
+	const read = readRestoreReceipt(databaseDir);
+	if (read.kind === 'valid' && interruptedArchiveRestoreReceipt(read.receipt)) {
+		const earlier = read.receipt;
+		await restoreStagedOnline(databaseName, databaseDir, {
+			stagingDir: earlier.staging_dir!,
+			restoredFrom: earlier.restored_from ?? 'archive',
+			archiveSha256: earlier.archive_sha256 ?? '',
+			resume: true,
+		});
+	}
+	const loaded = getDatabases()[databaseName];
+	const table: any = loaded && Object.values(loaded)[0];
+	if (table || existsSync(databaseDir)) {
+		const joined = table?.auditStore && readSnapshotJoin(table.auditStore);
+		if (joined?.source === identity.sourceName) return { adopted: true };
+		throw new ClientError(`Database '${databaseName}' already exists here`, 409);
+	}
+	const { stagingDir } = await stageArchive(await archive(), {
+		databaseName,
+		databaseDir,
+		blobRoots,
+		acceptIncompatible: false,
+		restoredFrom: `snapshot of ${identity.sourceName}`,
+	});
+	await restoreStagedArchive(
+		{ databaseName, databaseDir, stagingId: basename(stagingDir), acceptUnverifiedBlobs: false, join: identity },
+		(staged) => restoreStagedOnline(databaseName, databaseDir, staged)
+	);
+	return { adopted: false };
 }

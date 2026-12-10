@@ -40,6 +40,7 @@ import {
 import { fetchJWTKeyWithRetry } from './jwtKeyClone.ts';
 import { ApplicationCloneError, cloneFilesystemOnlyApplications, streamsPackages } from './applicationClone.ts';
 import { postToLeader, readPackageResponse, type LeaderHTTPTarget } from './leaderHTTP.ts';
+import { requestLeaderSnapshot, snapshotCloneRefusal, snapshotJoinIdentity } from './snapshotClone.ts';
 import { LEADER_PACKAGE_DEADLINE_MS, LEADER_REQUEST_DEADLINE_MS, requestLeader } from './leaderRequest.ts';
 import { assertResumedShard, chooseCloneShard, CloneShardRefusedError, requireLeaderMaps } from './cloneShard.ts';
 import { cloneSSHKeysFromLeader } from './sshKeyClone.ts';
@@ -515,6 +516,7 @@ async function establishReplicationSetup(syncStartedAt: number, priorMarker?: Sy
 	// the existing self-bootstrap (cert-auth users are bootstrapping inside an already-clustered
 	// environment that has the cluster CA chain).
 	if (!usingCertAuth) {
+		await cloneSnapshots(leaderStatus?.node_name, shardedDatabases);
 		await cloneSchemas(shardedDatabases);
 	}
 
@@ -1346,6 +1348,56 @@ async function cloneApplications(): Promise<void> {
  * never take its `@sharded` declaration or the cluster's schema. Its tables come from those two,
  * policy included, and only the database is needed for the subscription to open.
  */
+/**
+ * Restores each database the leader's snapshot can stand in for, before `cloneSchemas` would create it empty:
+ * the database then joins by resuming from the leader instead of copying every row. Any refusal or failure
+ * leaves that database to the base copy.
+ */
+async function cloneSnapshots(leaderName: unknown, shardedDatabases: readonly string[]): Promise<void> {
+	if (typeof leaderName !== 'string' || !leaderName) return;
+	if (process.env.HARPER_STORAGE_ENGINE === 'lmdb') return;
+	let allDb: Record<string, any>;
+	try {
+		allDb = await leaderRequest({ operation: OPERATIONS_ENUM.DESCRIBE_ALL });
+	} catch (err) {
+		log(`Could not describe the leader's databases to clone from a snapshot (${err}); copying instead`);
+		return;
+	}
+	const { databases } = await import('../../resources/databases.js');
+	const { restoreJoinSnapshot } = await import('../../dataLayer/restoreArchive.ts');
+	const { getThisNodeName } = await import('../../server/nodeName.ts');
+	const identity = snapshotJoinIdentity(leaderName, getThisNodeName());
+	for (const dbName of Object.keys(allDb ?? {})) {
+		const describe = allDb[dbName];
+		if (!describe || typeof describe !== 'object' || dbName === SYSTEM_SCHEMA_NAME) continue;
+		if (!isReplicatedDatabase(dbName)) continue;
+		const refusal = snapshotCloneRefusal({
+			describe,
+			sharded: shardedDatabases.includes(dbName),
+			existsLocally: Object.keys(databases[dbName] ?? {}).length > 0,
+		});
+		if (refusal) {
+			log(`Database '${dbName}' is copied, not restored from a snapshot: ${refusal}`);
+			continue;
+		}
+		const started = Date.now();
+		try {
+			const { adopted } = await restoreJoinSnapshot(
+				dbName,
+				() => requestLeaderSnapshot(leaderHTTPTarget(), dbName),
+				identity
+			);
+			log(
+				adopted
+					? `Database '${dbName}' was already restored from the leader's snapshot`
+					: `Restored database '${dbName}' from the leader's snapshot in ${Date.now() - started}ms`
+			);
+		} catch (err) {
+			log(`Could not restore database '${dbName}' from the leader's snapshot (${err}); copying instead`, 'error');
+		}
+	}
+}
+
 async function cloneSchemas(shardedDatabases: readonly string[]): Promise<void> {
 	log('Cloning database/table schemas from leader');
 	let allDb: Record<string, any>;

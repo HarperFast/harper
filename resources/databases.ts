@@ -2022,6 +2022,16 @@ function catalogPrimary({ primary, attributes }: CatalogTable): any {
 	return primary ?? attributes.find((attribute) => attribute.isPrimaryKey);
 }
 
+/** The tables in this catalogue declared `replicate: false`: rows a copy of the database carries and replication never would. */
+export function nonReplicatingCatalogTables(attributesDbi: any): string[] {
+	const names: string[] = [];
+	for (const [tableName, tableDef] of collectCatalogTables(attributesDbi)) {
+		if ((tableDef.tombstone ?? tableDef.primary)?.dropping) continue;
+		if (catalogPrimary(tableDef)?.replicate === false) names.push(tableName);
+	}
+	return names;
+}
+
 /**
  * Every column family `initStores` opens for this catalogue, by the same rules it opens them with:
  * a table mid-drop or without a primary-key row is never loaded, and only indexed attributes have a

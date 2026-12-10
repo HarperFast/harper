@@ -37,7 +37,7 @@ import {
 	seedUnresumableThrough,
 	timestampAbove,
 } from './originClosedFloor.ts';
-import { isReadOnlyMode, openCatalogStore, openRocksDatabase } from './databases.ts';
+import { isReadOnlyMode, nonReplicatingCatalogTables, openCatalogStore, openRocksDatabase } from './databases.ts';
 import { mappingForJoiningNode } from './nodeIdMapping.ts';
 import { positionBefore } from './subscriptionCheckpoint.ts';
 
@@ -2055,6 +2055,9 @@ export async function stampSnapshotJoin(path: string, identity: SnapshotJoinIden
 			if (!joined) {
 				if (existsSync(handedOver) || existsSync(join(logs, nodeName)))
 					throw new SnapshotJoinRefused(`The copy already holds a log named for ${sourceName} or ${nodeName}`);
+				const nodeLocalTables = nonReplicatingCatalogTables(catalogue);
+				if (nodeLocalTables.length > 0)
+					throw new SnapshotJoinRefused(`The copy holds tables that do not replicate: ${nodeLocalTables.join(', ')}`);
 				for (const name of [...(identity.refusedKeys ?? []), 'copyCursor']) {
 					for (const _row of catalogue.getRange(catalogueRange(Symbol.for(name))))
 						throw new SnapshotJoinRefused(`The source had ${name} work in flight`);
