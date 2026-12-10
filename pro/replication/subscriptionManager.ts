@@ -1903,7 +1903,9 @@ export async function startOnMainThread(options) {
 				// explicit unsubscribe so restoring membership can schedule subscribe-to-node again.
 				if (existingEntry) existingEntry.unsubscribed = true;
 				subscribeSetupScheduler.cancel(getNodeURL(node), databaseName);
-				const relayedByDisabled = relayedProxiedSubscriptions(databaseName, getNodeURL(node));
+				const relayedByDisabled = [...proxiedSubscriptions.values()].filter(
+					(subscription) => subscription.database === databaseName && subscription.connectingNode.name === node.name
+				);
 				retireProxiedSubscriptions(
 					(subscription) =>
 						subscription.database === databaseName &&
@@ -2092,10 +2094,10 @@ export async function startOnMainThread(options) {
 				// if it is not connected and has extra nodes, grab them
 				const relayed = relayedProxiedSubscriptions(connection.database, failOverConnections.url);
 				for (const node of failOverNodes) connectToNextWorker(node, connection.database);
-				// Ones the relay's reset list lost go through the restored peer rather than to a node that may be down.
-				for (const node of withRelayedNodes(failOverNodes, relayed).slice(failOverNodes.length)) {
+				// Each proxy the down relay held moves to the restored peer before it is retired, so no origin is dropped.
+				for (const { node } of relayed) {
 					if (node.url === restoredNode.url) continue;
-					mainWorkerEntry.nodes.push(node);
+					if (!mainWorkerEntry.nodes.some((existing) => existing.name === node.name)) mainWorkerEntry.nodes.push(node);
 					connectToNextWorker(node, connection.database, restoredNode);
 				}
 				retireProxiedSubscriptions((subscription) => relayed.includes(subscription));
