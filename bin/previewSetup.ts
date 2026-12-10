@@ -28,7 +28,13 @@ import {
 	setupGithubVariable,
 	VariableNamesAnotherCluster,
 } from './deploySetupGithubActions.ts';
-import { ACTIONS_POLICY_DOCS, createActionsPolicy, prepareActionsPolicy } from './actionsEventPolicy.ts';
+import {
+	ACTIONS_POLICY_DOCS,
+	type BranchCopy,
+	createActionsPolicy,
+	prepareActionsPolicy,
+	readFileOnBranch,
+} from './actionsEventPolicy.ts';
 import {
 	fetchSecretsPublicKey,
 	resolveDeployToken,
@@ -262,7 +268,7 @@ async function previewCredentialHeld(transport: any, components: string): Promis
 	try {
 		listed = await cliOperations({ ...transport, operation: 'list_secrets' }, true, { exit: false });
 	} catch (error) {
-		return (error as Error).message;
+		return (error as Error)?.message ?? String(error);
 	}
 	if (!Array.isArray(listed?.secrets)) return 'the cluster listed no secrets';
 	const row = listed.secrets.find((secret: any) => secret?.name === name);
@@ -328,6 +334,12 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 	const reminders: string[] = [];
 	const repository = await resolveGithubRepository(args, interactive, notes);
 	const branch = rawStringArg(args, 'branch') ?? repository.defaultBranch ?? 'main';
+	const branchCopy = (path: string, local: string): BranchCopy => {
+		const read = readFileOnBranch(repository.fullName, path, branch);
+		if ('reason' in read) return 'unread';
+		if ('absent' in read) return 'absent';
+		return normalized(read.content) === normalized(local) ? 'same' : 'differs';
+	};
 	if (repository.defaultBranch && branch !== repository.defaultBranch) {
 		throw usageError(
 			`pull_request_target runs the workflow from the default branch, ${repository.defaultBranch}, so trust policies ` +
@@ -532,7 +544,13 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 				`which it cannot do. Remove ${workflow} and run setup again with write_workflow=true and credential=true, or ` +
 				'build=true for a starter that deploys a build.'
 			: undefined;
-	if (!credential && credentialHeld === true && unchecked) {
+	if (
+		unchecked &&
+		byReference &&
+		repository.private === true &&
+		args.credential !== false &&
+		(credential || credentialHeld === true)
+	) {
 		reminders.push(
 			`${repository.fullName} is private, and setup did not check that ${workflow} passes credential: true to ` +
 				"deploy-action, which fetches each PR's commit with the credential the cluster holds. Pass credential=false " +
@@ -671,15 +689,26 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 			`${buildWorkflow} is not the one setup writes, and setup did not check it: make sure it runs on each pull ` +
 				`request and uploads the application as ${deployedArtifact}.`
 		);
-	} else if (keptBuild && keptArtifact !== PREVIEW_ARTIFACT) {
-		reminders.push(
-			keptArtifact === null
-				? `Setup could not tell which artifact ${workflow} deploys: ${buildWorkflow} uploads ${PREVIEW_ARTIFACT}.`
-				: `${workflow} deploys the artifact ${keptArtifact}, and ${buildWorkflow} uploads ${PREVIEW_ARTIFACT}: make them ` +
-						'match, or every preview waits for an artifact that never comes.'
-		);
 	} else if (keptBuild && root) {
+		if (keptArtifact !== PREVIEW_ARTIFACT) {
+			reminders.push(
+				keptArtifact === null
+					? `Setup could not tell which artifact ${workflow} deploys: ${buildWorkflow} uploads ${PREVIEW_ARTIFACT}.`
+					: `${workflow} deploys the artifact ${keptArtifact}, and ${buildWorkflow} uploads ${PREVIEW_ARTIFACT}: make them ` +
+							'match, or every preview waits for an artifact that never comes.'
+			);
+		}
 		for (const gap of npmBuildGaps(root, ownBuild === true)) reminders.push(`${buildWorkflow} ${gap}`);
+		const copy = branchCopy(buildWorkflow, readFileSync(keptBuild, 'utf8'));
+		if (copy !== 'same') {
+			reminders.push(
+				copy === 'absent'
+					? `${buildWorkflow} is not on ${branch} yet: commit it there, or pull requests opened from ${branch} have no build to deploy.`
+					: copy === 'differs'
+						? `${buildWorkflow} on ${branch} is not the copy in this checkout, which is the one setup checked: commit this one there.`
+						: `Setup could not read ${buildWorkflow} on ${branch}: make sure it is the copy in this checkout, which is the one setup checked.`
+			);
+		}
 	}
 	if (starter && checkout) {
 		// The build workflow first: a preview workflow left waiting for builds that never run would fail every PR.
@@ -738,11 +767,15 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 	}
 	const wroteStarter = Boolean(starter && workflowWritten);
 	const starterFiles = deploysBuild ? `${workflow} and ${buildWorkflow}` : workflow;
-	if (actionsPolicy.live && !wroteStarter && !(policyPending && actionsPolicy.afterCommit)) {
+	const previewCopy =
+		kept === undefined || (policyPending && actionsPolicy.afterCommit)
+			? 'same'
+			: (actionsPolicy.branchCopy ?? branchCopy(workflow, kept));
+	if (previewCopy !== 'same') {
 		reminders.push(
-			actionsPolicy.live === 'absent'
+			previewCopy === 'absent'
 				? `${workflow} is not on ${branch} yet: commit it there, since pull_request_target runs that copy.`
-				: actionsPolicy.live === 'differs'
+				: previewCopy === 'differs'
 					? `${workflow} on ${branch} is not the copy in this checkout, and pull_request_target runs that one: commit this one there.`
 					: `Setup could not read ${workflow} on ${branch}: make sure it is the copy in this checkout, which pull_request_target runs.`
 		);
@@ -766,8 +799,9 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 		unfinished.push(...closing);
 		if (!credentialStep && wroteStarter) {
 			unfinished.push(
-				`Setup wrote ${starterFiles}: commit ${deploysBuild ? 'them' : 'it'} once the steps above are done${policyPending && !actionsPolicy.afterCommit ? `, and an Actions event policy allows pull_request_target for ${deploysBuild ? workflow : 'it'}` : ''}.`
+				`Setup wrote ${starterFiles}: commit ${deploysBuild ? 'them' : 'it'} once the steps above are done${policyPending && !actionsPolicy.afterCommit && !unknownPolicy ? `, and an Actions event policy allows pull_request_target for ${deploysBuild ? workflow : 'it'}` : ''}.`
 			);
+			if (unknownPolicy) unfinished.push(unknownPolicy);
 		} else if (!credentialStep && policyReminder) {
 			unfinished.push(policyReminder);
 		}

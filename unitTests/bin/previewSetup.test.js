@@ -51,10 +51,15 @@ describe('harper preview setup (harper#3609)', () => {
 	const writeGh = (variable, repositoryAnswer = `echo '${repository}'`) =>
 		fs.writeFile(
 			path.join(directory, 'bin', 'gh'),
-			`#!/bin/sh\ncase "$*" in\n  auth*) exit 1 ;;\n  *actions/variables*) ${variable} ;;\n  *) ${repositoryAnswer} ;;\nesac\n`,
+			`#!/bin/sh\ncase "$*" in\n  auth*) exit 1 ;;\n  *actions/variables*) ${variable} ;;\n  *contents/*) ${committedCopy} ;;\n  *) ${repositoryAnswer} ;;\nesac\n`,
 			{ mode: 0o755 }
 		);
 	const absentVariable = 'echo "gh: Not Found (HTTP 404)" >&2; exit 1';
+	const settableVariable = 'case "$*" in *POST*) exit 0 ;; *) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;; esac';
+	// The default branch holds what the checkout holds, as if it were committed.
+	const committedCopy =
+		'for a; do last=$a; done; file=${last#*/contents/}; file=${file%%\\?*}; ' +
+		'if [ -f "$file" ]; then cat "$file"; else echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi';
 
 	beforeEach(async () => {
 		directory = await fs.mkdtemp(path.join(os.tmpdir(), 'preview-setup-'));
@@ -280,7 +285,7 @@ describe('harper preview setup (harper#3609)', () => {
 		beforeEach(async () => {
 			output = [];
 			console.log = (...parts) => output.push(stripVTControlCharacters(parts.join(' ')));
-			await writeGh('case "$*" in *POST*) exit 0 ;; *) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;; esac');
+			await writeGh(settableVariable);
 		});
 
 		it('both starters pass the workflow check, with nothing unverified', () => {
@@ -635,9 +640,49 @@ describe('harper preview setup (harper#3609)', () => {
 			);
 
 			output.length = 0;
+			await fs.rm(path.join(directory, 'package-lock.json'));
+			await setup({ write_workflow: undefined });
+			const both = output.join('\n');
+			assert.match(both, /deploys the artifact other-app/);
+			assert.match(both, /installs with npm ci, and this checkout has no package-lock\.json/);
+			await writeNpmApp(directory);
+
+			output.length = 0;
 			await writeFile(WORKFLOW, edited);
 			await setup({ write_workflow: undefined });
 			assert.match(output.join('\n').split('\n').at(-1), /✓ acme\/shop can deploy previews of shop to /);
+
+			output.length = 0;
+			await fs.writeFile(
+				path.join(directory, 'bin', 'gh'),
+				`#!/bin/sh\ncase "$*" in\n  auth*) exit 1 ;;\n  *actions/variables*) ${settableVariable} ;;\n` +
+					`  *contents/.github/workflows/preview-build.yaml*) ${absentVariable} ;;\n` +
+					`  *contents/*) ${committedCopy} ;;\n  *) echo '${repository}' ;;\nesac\n`,
+				{ mode: 0o755 }
+			);
+			await setup({ write_workflow: undefined });
+			assert.strictEqual(
+				output.join('\n').split('\n').at(-1),
+				'  .github/workflows/preview-build.yaml is not on main yet: commit it there, or pull requests opened from main ' +
+					'have no build to deploy.'
+			);
+
+			output.length = 0;
+			await writeGh(settableVariable);
+			await writeFile(
+				WORKFLOW,
+				edited.replaceAll(
+					'        uses: HarperFast/deploy-action@',
+					'        if: ${{ false }}\n        uses: HarperFast/deploy-action@'
+				)
+			);
+			await setup({ write_workflow: undefined });
+			const inactive = output.join('\n');
+			assert.match(
+				inactive,
+				/setup could not check that the cluster holds a credential to fetch each PR's commit with/
+			);
+			assert.doesNotMatch(inactive, /preview-build\.yaml|can deploy previews/);
 		});
 
 		it('keeps ending with what to change when it runs again over the build pair it wrote (harper#5205 review)', async () => {
@@ -1615,6 +1660,45 @@ describe('harper preview setup (harper#3609)', () => {
 			assert.strictEqual(await wasPosted(), false);
 		});
 
+		it('ends with the copy on the default branch of a workflow setup did not write, and of a private repository (harper#5205 review)', async () => {
+			const custom = dispatchWorkflow();
+			await writeCheckoutWorkflow(custom);
+			await fakeGh({ list: policyList([policy()]) });
+			await setup({ write_workflow: undefined });
+			assert.strictEqual(
+				printed().split('\n').at(-1),
+				'  .github/workflows/preview.yaml is not on main yet: commit it there, since pull_request_target runs that copy.'
+			);
+			assert.ok((await ghCalls()).some((call) => call.includes('contents/.github/workflows/preview.yaml?ref=main')));
+
+			output.length = 0;
+			await fakeGh({ list: policyList([policy()]), contents: starterPreviewWorkflow({ app: 'shop', branch: 'main' }) });
+			await setup({ write_workflow: undefined });
+			assert.match(printed().split('\n').at(-1), /preview\.yaml on main is not the copy in this checkout/);
+
+			output.length = 0;
+			await fakeGh({ list: policyList([policy()]), contents: custom });
+			await setup({ write_workflow: undefined });
+			assert.match(printed().split('\n').at(-1), /✓ acme\/shop can deploy previews of shop to /);
+
+			output.length = 0;
+			const starter = starterPreviewWorkflow({ app: 'shop', branch: 'main', credential: true });
+			await writeCheckoutWorkflow(starter);
+			await fakeGh({
+				repositoryAnswer: { ...publicRepository(), private: true, visibility: 'private' },
+				contents: custom,
+			});
+			await setup({ write_workflow: undefined });
+			assert.match(printed(), /preview\.yaml on main is not the copy in this checkout/);
+			assert.doesNotMatch(printed(), /can deploy previews/);
+
+			output.length = 0;
+			await fakeGh({ list: { script: forbidden }, contents: custom });
+			await setup({ write_workflow: undefined });
+			assert.match(printed(), /Setup could not read its Actions policies/);
+			assert.match(printed(), /preview\.yaml on main is not the copy in this checkout/);
+		});
+
 		it('ends with the copy on the default branch when a policy allows its starter there (harper#5205 review)', async () => {
 			await writeCheckoutWorkflow(starterPreviewWorkflow({ app: 'shop', branch: 'main' }));
 			await fakeGh({ list: policyList([policy()]), contents: 'name: Preview\non:\n  push:\njobs: {}\n' });
@@ -1697,7 +1781,14 @@ describe('harper preview setup (harper#3609)', () => {
 			const secret = 'deploy.shop-pr-_.git.github.com';
 			let listed;
 			const stub = cliOperationsModule.cliOperations;
+			const { publicKey } = generateKeyPairSync('rsa', {
+				modulusLength: 2048,
+				publicKeyEncoding: { type: 'spki', format: 'pem' },
+				privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+			});
 			cliOperationsModule.cliOperations = async (request, ...rest) => {
+				if (request.operation === 'get_secrets_public_key') return { public_key: publicKey, fingerprint: 'kid' };
+				if (request.operation === 'grant_secret') return { grants: ['shop-pr-*'] };
 				if (request.operation !== 'list_secrets') return stub(request, ...rest);
 				if (listed instanceof Error) throw listed;
 				return listed;
@@ -1715,7 +1806,7 @@ describe('harper preview setup (harper#3609)', () => {
 				[dispatchWorkflow(), ', if .github/workflows/preview.yaml has the cluster fetch them'],
 			]) {
 				await writeCheckoutWorkflow(workflow);
-				await fakeGh({ repositoryAnswer: privateRepository });
+				await fakeGh({ repositoryAnswer: privateRepository, contents: workflow });
 				const missing =
 					"  acme/shop is private, and the cluster holds no credential granted to shop-pr-* to fetch each PR's commit " +
 					`with${fetches}. Run setup again with credential=true to seal one.`;
@@ -1769,8 +1860,18 @@ describe('harper preview setup (harper#3609)', () => {
 
 			listed = { secrets: [] };
 			await writeCheckoutWorkflow(dispatchWorkflow());
+			await fakeGh({ repositoryAnswer: privateRepository, contents: dispatchWorkflow() });
 			assert.match((await run({ credential: false })).split('\n').at(-1), /✓ acme\/shop can deploy previews/);
-			await writeCheckoutWorkflow(starterPreviewWorkflow({ app: 'shop', branch: 'main', credential: true }));
+			prompts.password = async () => 'a-token';
+			assert.strictEqual(
+				(await run({ credential: true })).split('\n').at(-1),
+				'  acme/shop is private, and setup did not check that .github/workflows/preview.yaml passes ' +
+					"credential: true to deploy-action, which fetches each PR's commit with the credential the cluster " +
+					'holds. Pass credential=false once you have checked it.'
+			);
+			const starter = starterPreviewWorkflow({ app: 'shop', branch: 'main', credential: true });
+			await writeCheckoutWorkflow(starter);
+			await fakeGh({ repositoryAnswer: privateRepository, contents: starter });
 			assert.match((await run({ credential: false })).split('\n').at(-1), /holds no credential granted to shop-pr-\*/);
 		});
 

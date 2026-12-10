@@ -885,10 +885,14 @@ export function deployActionBuild(
 	const { workflow } = parseWorkflow(content);
 	const named: { workflow: unknown; artifact: unknown }[] = [];
 	const jobs = workflow?.jobs && typeof workflow.jobs === 'object' ? Object.values(workflow.jobs) : [];
+	const neverRuns = (node: any) =>
+		node?.if === false || (typeof node?.if === 'string' && /^\s*(?:\$\{\{\s*)?false\s*(?:\}\})?\s*$/.test(node.if));
 	for (const job of jobs as any[]) {
+		if (neverRuns(job)) continue;
 		for (const step of Array.isArray(job?.steps) ? job.steps : []) {
 			const name = step?.with?.build_workflow;
-			if (typeof step?.uses !== 'string' || !/^HarperFast\/deploy-action@/i.test(step.uses.trim())) continue;
+			if (neverRuns(step) || typeof step?.uses !== 'string' || !/^HarperFast\/deploy-action@/i.test(step.uses.trim()))
+				continue;
 			if (typeof name === 'string' && name.trim() === '') continue;
 			if (name === undefined || name === null) continue;
 			named.push({ workflow: name, artifact: step.with.build_artifact });

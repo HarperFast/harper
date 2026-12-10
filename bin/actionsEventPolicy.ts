@@ -123,7 +123,7 @@ function readActionsPolicies(repository: string): { policies: any[] } | { reason
 	return { policies };
 }
 
-function readWorkflowOnBranch(
+export function readFileOnBranch(
 	repository: string,
 	workflow: string,
 	branch: string
@@ -326,6 +326,9 @@ type PolicyOutcome = 'allowed' | 'blocked' | 'unknown';
 const outcomeWithout = (plan: PolicyPlan): PolicyOutcome =>
 	plan.action === 'unknown' || ('patternAllows' in plan && plan.patternAllows) ? 'unknown' : 'blocked';
 
+/** How the default branch's copy of a file compares with this checkout's. */
+export type BranchCopy = 'same' | 'absent' | 'differs' | 'unread';
+
 /**
  * The policy lets every job in the file run on `pull_request_target`, and setup's workflow check covers only the jobs
  * that hold the preview identity, so setup creates one only for the starter it writes. It has to be what the default
@@ -334,8 +337,8 @@ const outcomeWithout = (plan: PolicyPlan): PolicyOutcome =>
 function verifiedEvents(
 	setup: ActionsPolicySetup
 ):
-	| { events: string[]; branch: string; live?: string; absent?: boolean }
-	| { reason: string; afterCommit?: boolean; liveUnread?: boolean } {
+	| { events: string[]; branch: string; live?: string; copy?: BranchCopy }
+	| { reason: string; afterCommit?: boolean; copy?: BranchCopy } {
 	const { repository, workflow, checkoutWorkflow } = setup;
 	if (PATTERN_CHARACTERS.test(workflow)) {
 		return {
@@ -357,28 +360,29 @@ function verifiedEvents(
 	}
 	const branch = repository.defaultBranch;
 	if (!branch) return { reason: `Setup created none: it did not learn ${repository.fullName}'s default branch.` };
-	const onBranch = readWorkflowOnBranch(repository.fullName, workflow, branch);
+	const onBranch = readFileOnBranch(repository.fullName, workflow, branch);
 	if ('reason' in onBranch) {
 		return {
 			reason: `Setup could not read ${workflow} on ${branch} (${onBranch.reason}), so it created none.`,
-			liveUnread: true,
+			copy: 'unread',
 		};
 	}
-	if ('absent' in onBranch) return { events, branch, absent: true };
+	if ('absent' in onBranch) return { events, branch, copy: 'absent' };
 	if (normalized(onBranch.content) !== normalized(checkoutWorkflow)) {
 		return {
 			reason:
 				`Setup created none: ${workflow} on ${branch} is not the starter it writes. Either commit the starter there in ` +
 				'its place and run setup again, or check every job of the copy there and create the policy yourself.',
 			afterCommit: true,
+			copy: 'differs',
 		};
 	}
-	return { events, branch, live: normalized(onBranch.content) };
+	return { events, branch, live: normalized(onBranch.content), copy: 'same' };
 }
 
 /**
  * Runs before anything changes. What the policies show (`pending`, `unknown`) is kept apart from whether setup may
- * create one (`planned`), which only a verified starter and consent allow; `live` and `afterCommit` describe the copy
+ * create one (`planned`), which only a verified starter and consent allow; `branchCopy` and `afterCommit` describe the copy
  * on the default branch, which is the one pull_request_target runs.
  */
 export async function prepareActionsPolicy(setup: ActionsPolicySetup): Promise<{
@@ -386,7 +390,7 @@ export async function prepareActionsPolicy(setup: ActionsPolicySetup): Promise<{
 	pending: boolean;
 	unknown?: 'opted-out' | 'unread';
 	afterCommit?: boolean;
-	live?: 'absent' | 'differs' | 'unread';
+	branchCopy?: BranchCopy;
 	visibilityUnknown?: boolean;
 }> {
 	const { repository, workflow } = setup;
@@ -400,6 +404,7 @@ export async function prepareActionsPolicy(setup: ActionsPolicySetup): Promise<{
 		return { pending: true, unknown: 'opted-out' };
 	}
 	const verified = verifiedEvents(setup);
+	const onBranch = verified.copy ? { branchCopy: verified.copy } : {};
 	if ('reason' in verified && PATTERN_CHARACTERS.test(workflow)) {
 		printFallback(repository, workflow, verified.reason);
 		return { pending: true, unknown: 'unread' };
@@ -411,7 +416,7 @@ export async function prepareActionsPolicy(setup: ActionsPolicySetup): Promise<{
 			workflow,
 			`Setup could not read its Actions policies (${read.reason}), so it created none.`
 		);
-		return { pending: true, unknown: 'unread' };
+		return { pending: true, unknown: 'unread', ...onBranch };
 	}
 	const events =
 		'events' in verified
@@ -420,17 +425,6 @@ export async function prepareActionsPolicy(setup: ActionsPolicySetup): Promise<{
 					PULL_REQUEST_TARGET,
 				];
 	const plan = planActionsPolicy(read.policies, repository.fullName, workflow, events);
-	const live =
-		'reason' in verified
-			? verified.afterCommit
-				? 'differs'
-				: verified.liveUnread
-					? 'unread'
-					: undefined
-			: verified.absent
-				? 'absent'
-				: undefined;
-	const onBranch = live ? { live: live as 'absent' | 'differs' | 'unread' } : {};
 	if (plan.action !== 'create') {
 		printPlan(repository, workflow, plan);
 		const unknown = plan.action === 'unknown' || (plan.action === 'conflict' && plan.patternAllows);
@@ -478,7 +472,6 @@ export async function prepareActionsPolicy(setup: ActionsPolicySetup): Promise<{
 	};
 }
 
-/** What the policies show once setup has tried to create one. */
 export function createActionsPolicy(
 	repository: GithubRepository,
 	workflow: string,
@@ -515,7 +508,7 @@ export function createActionsPolicy(
 		return outcomeWithout(before);
 	}
 	// Consent covered the events of the copy read then; one changed since may run on others.
-	const onBranch = readWorkflowOnBranch(repository.fullName, workflow, planned.branch);
+	const onBranch = readFileOnBranch(repository.fullName, workflow, planned.branch);
 	const live = 'content' in onBranch ? normalized(onBranch.content) : undefined;
 	if ('reason' in onBranch || live !== planned.live) {
 		printFallback(
@@ -558,5 +551,5 @@ export function createActionsPolicy(
 		return 'unknown';
 	}
 	printFallback(repository, workflow, why, body);
-	return 'readFailure' in after ? outcomeWithout(before) : outcomeWithout(after);
+	return outcomeWithout(after);
 }
