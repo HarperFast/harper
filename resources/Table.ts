@@ -8938,12 +8938,12 @@ export function makeTable(options): TableResourceClass {
 					iterated = !Array.isArray(target);
 				}
 				if (iterated) {
-					const listed = Array.from(conditions);
-					// an empty one, such as an iterator already read, must not read as no conditions
-					if (listed.length === 0)
+					// the scan reads a Set again; reading may spend any other source, so the scan gets its list
+					const reread = conditions instanceof Set;
+					if (!reread) conditions = Array.from(conditions);
+					if ((reread ? conditions.size : conditions.length) === 0)
 						throw new ClientError('A delete by an iterator of conditions needs at least one condition');
-					// that read spends an iterator, so the scan gets the list; a Set it reads again
-					if (typeof conditions.next === 'function') (scanTarget as any).conditions = conditions = listed;
+					if (!reread) (scanTarget as any).conditions = conditions;
 				}
 				// the false-mode copy has neither the target's entries nor inherited conditions
 				if (scanTarget !== target && conditions) (scanTarget as any).conditions = conditions;

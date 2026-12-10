@@ -280,6 +280,12 @@ describe('Resource-API delete caller shapes', function () {
 				assert.deepStrictEqual(await liveIds(), [1, 2]);
 			});
 
+			it('Table.delete({ conditions }) with an iterable that returns the same iterator each time deletes only the matching records', async () => {
+				const iterator = [{ attribute: 'name', value: 'b' }].values();
+				assert.strictEqual(await Shapes.delete({ conditions: { [Symbol.iterator]: () => iterator } }), true);
+				assert.deepStrictEqual(await liveIds(), [1, 3]);
+			});
+
 			it('a query reused with its Set of conditions changed deletes by the current conditions', async () => {
 				const conditions = new Set([{ attribute: 'name', value: 'b' }]);
 				const target = { conditions };
