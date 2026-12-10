@@ -121,12 +121,14 @@ describe('Resources path-conflict detection', () => {
 			const conflictError = resources.get('Item').Resource;
 			assert.ok(conflictError instanceof ErrorResource);
 
+			const versionAfterConflict = resources.registrationVersion;
 			resources.set('Item', PlainResource, { rest: false });
 
 			const entry = resources.get('Item');
 			assert.strictEqual(entry.Resource, conflictError);
 			assert.strictEqual(entry.Resource.error.message, 'Conflicting paths for Item');
 			assert.strictEqual(resources.getMatch('Item', 'rest').Resource, conflictError);
+			assert.strictEqual(resources.registrationVersion, versionAfterConflict);
 		});
 
 		it('preserves an explicit ErrorResource against a later plain Resource without force', () => {
@@ -214,11 +216,13 @@ describe('Resources path-conflict detection', () => {
 			const conflictError = resources.getMatch('pitems/1').Resource;
 			assert.ok(conflictError instanceof ErrorResource);
 
+			const versionAfterConflict = resources.registrationVersion;
 			resources.set('/pitems/:id', PlainResource, { rest: false });
 
 			const match = resources.getMatch('pitems/1', 'rest');
 			assert.ok(match, 'sticky ErrorResource must remain reachable for REST');
 			assert.strictEqual(match.Resource, conflictError);
+			assert.strictEqual(resources.registrationVersion, versionAfterConflict);
 		});
 
 		it('allows force=true to override conflicts and sticky ErrorResources on parameterised paths', () => {

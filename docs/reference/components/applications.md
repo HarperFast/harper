@@ -416,6 +416,8 @@ shop-preview:
 
 The value is a list of database names, or `true` for every database except `system` that exists when the application loads. A database created later is not branched.
 
+<VersionBadge type="changed" version="v5.5.0" /> Non-isolated applications share one export registry in the shared workers regardless of `urlPath` or `host`. When two non-isolated applications export the same table path from different stores (the base database and a fork, or two forks), Harper logs the collision and answers `500` (`Conflicting paths for <path>`) on that path across all mounts and protocols instead of silently routing traffic to one store. Pair `branchedDatabases` with `isolated: true` — or export distinct paths — when running a branched copy alongside another application.
+
 :::warning Known issue in v5.3.0 and v5.3.1
 `branchedDatabases` takes effect only on an entry without `package`. That is an application in the components root, such as one deployed with a payload. On an entry that has `package` (which every `package` and `by_ref` deploy writes), it is ignored. The application then runs on the base databases, and no error is reported ([harper#3071](https://github.com/HarperFast/harper/issues/3071)).
 

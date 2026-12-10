@@ -129,7 +129,7 @@ function resolvePathCollision(
 ): boolean {
 	if (force) return true;
 	if (existingEntry.Resource.isError === true) {
-		if (existingEntry.Resource !== resource) {
+		if (existingEntry.Resource !== resource && resource.isError !== true) {
 			logger.error(new ServerError(`Conflicting paths for ${path}`));
 		}
 		return false;
@@ -173,7 +173,6 @@ export class Resources extends Map<string, ResourceEntry> {
 	// @ts-expect-error override with different signature
 	set(path: string, resource: any, exportTypes?: { [key: string]: boolean }, force?: boolean): void {
 		if (!resource) throw new Error('Must provide a resource');
-		this.registrationVersion++;
 		if (path.startsWith('/')) path = path.replace(/^\/+/, '');
 		const entry = {
 			Resource: resource,
@@ -190,6 +189,7 @@ export class Resources extends Map<string, ResourceEntry> {
 		if (existingEntry && !resolvePathCollision(path, existingEntry, entry, resource, force)) {
 			return;
 		}
+		this.registrationVersion++;
 		super.set(path, entry);
 		// now mark any entries that have sub paths so we can efficiently route forward
 		for (const [path] of this) {
@@ -247,6 +247,7 @@ export class Resources extends Map<string, ResourceEntry> {
 		} else {
 			this.paramRoutes.push(compiled);
 		}
+		this.registrationVersion++;
 		this.paramRoutes.sort((a, b) => {
 			const shared = Math.min(a.segments.length, b.segments.length);
 			for (let i = 0; i < shared; i++) {
