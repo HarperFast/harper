@@ -19,6 +19,7 @@ import {
 	DatabaseClosingError,
 	DatabaseShardingHeldError,
 	hdbErrors,
+	ServerError,
 } from '../utility/errors/hdbError.ts';
 import { getDatabases } from '../resources/databases.ts';
 import { relatedRecordData } from '../resources/Table.ts';
@@ -1220,6 +1221,7 @@ class SQLSearch {
 	 */
 	async _getData(allColumns): Promise<void> {
 		try {
+			const limitsFirstPass = this._limitsFirstPass();
 			const tableSearches = allColumns.reduce((acc, column) => {
 				const tableKey = `${column.table.databaseid}_${column.table.as ? column.table.as : column.table.tableid}`;
 				if (!acc[tableKey]) {
@@ -1265,8 +1267,11 @@ class SQLSearch {
 					if (pause) await pause;
 					const theId = mergedHashKeys[i];
 					const theRow = searchResult.get(theId);
-					// get() hides a row that expired after the first pass's scan read it, and a row can be deleted between passes
+					// get() hides a row that expired after the first pass's scan read it, and a row can be deleted between
+					// passes. Dropping it is right before the page is cut; a page the first pass already cut would come
+					// back short with nothing to refill it, so that still fails.
 					if (theRow == null) {
+						if (limitsFirstPass) throw new ServerError('A row on the first pass page was removed before it was read');
 						delete this.data[schemaTable].__mergedData[theId];
 						continue;
 					}

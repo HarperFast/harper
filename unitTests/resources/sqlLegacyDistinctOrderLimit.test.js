@@ -248,10 +248,13 @@ describe('legacy SQL: DISTINCT and computed ORDER BY with LIMIT', function () {
 		const future = Date.now() + 600_000;
 		await Expiring.put('live1', { id: 'live1', tag: 'a', secret: 's1', expiresAt: future });
 		await Expiring.put('live2', { id: 'live2', tag: 'b', secret: 's2', expiresAt: future });
-		await Expiring.put('gone', { id: 'gone', tag: 'c', secret: 's3', expiresAt: Date.now() - 10_000 });
-		const scanned = [];
-		for await (const row of Expiring.search({ select: ['id'] })) scanned.push(row.id);
-		assert.ok(scanned.includes('gone'), 'the expired row is still visible to a scan');
+		async function expireOne() {
+			await Expiring.put('gone', { id: 'gone', tag: 'c', secret: 's3', expiresAt: Date.now() - 10_000 });
+			const scanned = [];
+			for await (const row of Expiring.search({ select: ['id'] })) scanned.push(row.id);
+			assert.ok(scanned.includes('gone'), 'the expired row is still visible to a scan');
+		}
+		await expireOne();
 		assert.deepStrictEqual(
 			await sql(
 				'legacy',
@@ -261,6 +264,11 @@ describe('legacy SQL: DISTINCT and computed ORDER BY with LIMIT', function () {
 				{ tag: 'a', secret: 's1' },
 				{ tag: 'b', secret: 's2' },
 			]
+		);
+		// A page the first pass already cut cannot be refilled, so it fails rather than come back short
+		await expireOne();
+		await assert.rejects(
+			sql('legacy', 'SELECT id, secret FROM test.SqlLegacyDistinctOrderLimitExpiring ORDER BY tag DESC LIMIT 1')
 		);
 	});
 
