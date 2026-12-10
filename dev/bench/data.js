@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796886906230,
+  "lastUpdate": 1796886909943,
   "repoUrl": "https://github.com/HarperFast/harper",
   "entries": {
     "YCSB Throughput (single-node)": [
@@ -25512,6 +25512,83 @@ window.BENCHMARK_DATA = {
           {
             "name": "E insert p99 — short ranges",
             "value": 110.17,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Kris Zyp",
+            "username": "kriszyp",
+            "email": "kriszyp@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "6fe8d66822d2fe6b8e1454188cc60415489937a1",
+          "message": "Base fake WebSockets in mqttPublishOrder and connectionMetricListeners tests on EventEmitter (#5358)\n\n* Base fake WebSockets in mqttPublishOrder and connectionMetricListeners tests on EventEmitter\n\nPR #5321 made the MQTT WebSocket listener swap its pre-verdict holdFrame\nhandler for onMessage via ws.removeListener once authentication settles.\nmqttPublishOrder.test.js (merged in PR #5215 just before #5321) and\nconnectionMetricListeners.test.js used hand-rolled fake sockets with only\n.on(), causing all 11 tests in mqttPublishOrder.test.js to fail on main\nwith ws.removeListener is not a function.\n\nBase both fake sockets on Node's EventEmitter and track readyState so they\nmatch the EventEmitter surface of real ws and UwsWebSocket sockets.\n\nDispatch-Task: harper-main-red-mqtt-publish-order-fake-ws\nCo-Authored-By: Gemini <noreply@google.com>\n\n* Match ws CLOSING readyState transition and single close emission in fake WebSockets\n\nKeep readyState at 2 (CLOSING) on close()/terminate() until the 'close'\nevent sets 3 (CLOSED), and guard terminate() so an already-closed socket\ndoes not emit 'close' a second time.\n\nDispatch-Task: harper-main-red-mqtt-publish-order-fake-ws\nCo-Authored-By: Gemini <noreply@google.com>\n\n---------\n\nCo-authored-by: Gemini <noreply@google.com>",
+          "timestamp": "2026-12-10T00:36:58Z",
+          "url": "https://github.com/HarperFast/harper/commit/6fe8d66822d2fe6b8e1454188cc60415489937a1"
+        },
+        "date": 1796886909170,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "C read p99 — read only",
+            "value": 6.85,
+            "unit": "ms"
+          },
+          {
+            "name": "B read p99 — read mostly",
+            "value": 7.93,
+            "unit": "ms"
+          },
+          {
+            "name": "B update p99 — read mostly",
+            "value": 11.09,
+            "unit": "ms"
+          },
+          {
+            "name": "A update p99 — update heavy",
+            "value": 16.08,
+            "unit": "ms"
+          },
+          {
+            "name": "A read p99 — update heavy",
+            "value": 11.87,
+            "unit": "ms"
+          },
+          {
+            "name": "F read p99 — read-modify-write",
+            "value": 12.71,
+            "unit": "ms"
+          },
+          {
+            "name": "F rmw p99 — read-modify-write",
+            "value": 26.3,
+            "unit": "ms"
+          },
+          {
+            "name": "D read p99 — read latest",
+            "value": 8.11,
+            "unit": "ms"
+          },
+          {
+            "name": "D insert p99 — read latest",
+            "value": 11.45,
+            "unit": "ms"
+          },
+          {
+            "name": "E scan p99 — short ranges",
+            "value": 86.98,
+            "unit": "ms"
+          },
+          {
+            "name": "E insert p99 — short ranges",
+            "value": 101.61,
             "unit": "ms"
           }
         ]
