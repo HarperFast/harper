@@ -902,7 +902,8 @@ const exactKey = (mapping: unknown, name: string) =>
 /**
  * The revisions the starter workflow has pinned (v1.0.1, v1.1.0). Both are composite actions, so neither has a pre
  * hook, and both take the same `target` (https, or http to a loopback host, no userinfo). Add a revision here only
- * after reading that it is still composite and takes the same target.
+ * after reading that it is still composite and takes the same target. Keep it in step with `DEPLOY_ACTION` and
+ * `EARLIER_DEPLOY_ACTIONS` in `previewSetup.ts`: a pin missing here only turns the proof into a "Not verified" note.
  */
 const PINNED_DEPLOY_ACTIONS = new Set([
 	'harperfast/deploy-action@a4a8af4e47add946657310b546f9e483d44b5cc5',

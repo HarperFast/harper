@@ -1112,6 +1112,11 @@ jobs:
 			);
 			assert.notStrictEqual(withKey, starter);
 			assert.strictEqual(passesTargetToDeployAction(withKey, NAME), undefined);
+			const stepEnvKey = withStepEnv(
+				viaWorkflowEnv('${{ env.PREVIEW_URL }}'),
+				"${{ format('PREVIEW_{0}', 'URL') }}: https://other.example.com/"
+			);
+			assert.strictEqual(passesTargetToDeployAction(stepEnvKey, NAME), undefined);
 		});
 
 		it('takes a step env entry of the same name, even an empty one, over the one it shadows', () => {
