@@ -142,14 +142,19 @@ function recordLoaderReport(application: string | undefined, componentStatusName
 	reports.set(componentStatusName, statusForComponent(componentStatusName).get()!.lastChecked);
 }
 
-// A root plugin's load (no application) keeps writing as it always has.
+// A load writes where nothing has reported, over its own application's reports, and over load outcomes no other
+// application's load owns; never over what a component reported (`statusForComponent`, logs, health checks), nor over
+// another application's report under a key both can name (`shop.eu` is also `shop`'s nested package `eu`). A root
+// plugin's load (no application) keeps writing as it always has.
 function loaderMayWrite(application: string | undefined, componentStatusName: string): boolean {
 	const current = statusForComponent(componentStatusName).get();
-	return (
-		!current ||
-		application === undefined ||
-		loaderReports.get(application)?.get(componentStatusName) === current.lastChecked
-	);
+	if (!current || application === undefined) return true;
+	if (loaderReports.get(application)?.get(componentStatusName) === current.lastChecked) return true;
+	if (current.source !== undefined) return false;
+	for (const [owner, reports] of loaderReports) {
+		if (owner !== application && reports.get(componentStatusName) === current.lastChecked) return false;
+	}
+	return true;
 }
 
 function loaderLoading(application: string | undefined, componentStatusName: string, message?: string): void {
