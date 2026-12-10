@@ -3846,6 +3846,25 @@ describe('Transactions are never aborted once durably written to the transaction
 			assert.strictEqual(AuditedA.primaryStore.getEntry(recordId).value.writer, 'update-only');
 		});
 
+		it('lands a bound create whose commit retries for a conflict on another record', async function () {
+			setAbortMarkersForTests(true);
+			pendingRestores.push(() => setAbortMarkersForTests(false));
+			const recordId = id('bound-retried');
+			const contended = id('bound-retried-other');
+			const tracked = interposeCreate(AuditedA, contended);
+			const context = {};
+			await transaction(context, async () => {
+				await AuditedA.put(
+					recordId,
+					{ writer: 'insert-only', count: 1 },
+					{ ...context, user: insertOnly, authorize: true }
+				);
+				await AuditedA.put({ id: contended, writer: 'trusted', count: 1 }, context);
+			});
+			assert.strictEqual(tracked.firstOutcome, RETRY_NOW_VALUE, 'premise: a real native conflict');
+			assert.strictEqual(AuditedA.primaryStore.getEntry(recordId).value.writer, 'insert-only');
+		});
+
 		it('does not hold a trusted replacement to a later authorization that saw it', async function () {
 			setAbortMarkersForTests(true);
 			pendingRestores.push(() => setAbortMarkersForTests(false));
