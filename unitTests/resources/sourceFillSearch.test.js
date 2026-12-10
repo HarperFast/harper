@@ -425,6 +425,46 @@ describe('Source fills from search', function () {
 		assert.deepEqual(ownerCalls, ['w-cr1']);
 	});
 
+	it('a primary key another node owns loads from that node, as get() does, before the source is asked', async () => {
+		const loads = [];
+		const originCalls = [];
+		const Placed = table({
+			database: 'test',
+			table: 'SourceFillSearchPlaced',
+			attributes: [
+				{ name: 'id', type: 'ID', isPrimaryKey: true },
+				{ name: 'name', type: 'String' },
+			],
+		});
+		Placed.sourcedFrom({
+			get(id) {
+				originCalls.push(id);
+				return { id, name: 'from origin' };
+			},
+			load(entry) {
+				loads.push(entry.key);
+				const held = entry.key === 'owned';
+				return Promise.resolve({ key: entry.key, value: held ? { id: entry.key, name: 'from owner' } : null });
+			},
+		});
+		Placed.setResidencyById(() => ['source-fill-search-peer']);
+		try {
+			const found = [];
+			for await (const record of Placed.search({ conditions: [{ attribute: 'id', value: 'owned' }] }))
+				found.push(record);
+			assert.deepEqual(found, [{ id: 'owned', name: 'from owner' }]);
+			assert.deepEqual(loads, ['owned']);
+			assert.deepEqual(originCalls, [], 'the owner had it, so the origin was not asked');
+			const fallback = [];
+			for await (const record of Placed.search({ conditions: [{ attribute: 'id', value: 'nowhere-held' }] }))
+				fallback.push(record);
+			assert.deepEqual(fallback, [{ id: 'nowhere-held', name: 'from origin' }]);
+			assert.deepEqual(originCalls, ['nowhere-held'], 'a key the owner lacks falls back to the source, as get() does');
+		} finally {
+			Placed.setResidencyById(undefined);
+		}
+	});
+
 	it('a forward relationship to a key the source lacks is empty', async () => {
 		await Node.put('c2', { id: 'c2', name: 'orphan', parentId: 'nowhere' });
 		const query = {
