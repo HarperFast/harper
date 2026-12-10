@@ -40,9 +40,11 @@ const FIXTURE_PATH = join(
 
 const RECORD_COUNT = 20;
 const ORPHAN_COUNT = 3;
-const COPY_FINALIZE_TIMEOUT_MS = 3000;
+// Also bounds B's copy-durability flush, so it matches copyFinalizeWedgeRecovery rather than racing a slow runner.
+const COPY_FINALIZE_TIMEOUT_MS = 5000;
 // A stalled finalization fires within the 4x progress ceiling plus one escalated (2x) threshold detected at
 // up to 2x — 8x in all — after COPY_COMPLETE (COPY_FINALIZE_DEADLINE_MULTIPLE, createCopyFinalizeWatchdog).
+// Escalating further takes a flush timeout, which re-runs the copy and fails the per-database count instead.
 const COPY_FINALIZE_FIRE_BOUND_MS = 8 * COPY_FINALIZE_TIMEOUT_MS;
 
 /** Walk the blob store under {dataRootDir}/blobs/{db}/. */
@@ -203,8 +205,6 @@ suite('Blob orphan × full-copy convergence (#403/#405/#429, harper#1472)', { ti
 			},
 			{ timeoutMs: 30_000, description: 'B to receive COPY_COMPLETE for the system and data databases' }
 		);
-		// The finalize threshold escalates only after a flush timeout, which re-runs the copy; the per-database
-		// count below catches that second COPY_COMPLETE, so one bound's wait is enough.
 		await delay(COPY_FINALIZE_FIRE_BOUND_MS + 2000);
 		const { system, data, watchdogFires, lines } = await copyLog();
 		equal(watchdogFires.length, 0, `B's copy did not finalize:\n${watchdogFires.join('\n')}`);
