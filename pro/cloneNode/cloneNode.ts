@@ -511,9 +511,6 @@ async function establishReplicationSetup(syncStartedAt: number, priorMarker?: Sy
 		leaderReplicationURL = refinedLeaderReplicationURL;
 	}
 
-	// Clone applications that are deployed on the leader but not referenced in harper-config
-	await cloneApplications();
-
 	// Pre-create the leader's user databases (and any tables we don't already have locally) on
 	// this clone *before* establishing replication. Replication subscriptions are only set up for
 	// databases that already exist locally — see `forEachReplicatedDatabase` in
@@ -533,6 +530,10 @@ async function establishReplicationSetup(syncStartedAt: number, priorMarker?: Sy
 		routesRestrictReplication(leaderConfigData.replication?.routes) ||
 		routesRestrictReplication(envMgr.get(CONFIG_PARAMS.REPLICATION_ROUTES));
 	await cloneSnapshots(usingCertAuth ? undefined : leaderStatus?.node_name, shardedDatabases, restrictedRoutes);
+
+	// After the snapshots: an application's schema would create its database first, and a retried attempt
+	// would then find it existing and copy it.
+	await cloneApplications();
 	if (!usingCertAuth) await cloneSchemas(shardedDatabases);
 
 	// Base set node request
