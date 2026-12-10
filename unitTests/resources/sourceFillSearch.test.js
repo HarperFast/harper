@@ -465,6 +465,41 @@ describe('Source fills from search', function () {
 		}
 	});
 
+	it('a query stopped while the owning node loads its key does not then ask the source', async () => {
+		const originCalls = [];
+		let release;
+		const Held = table({
+			database: 'test',
+			table: 'SourceFillSearchHeld',
+			attributes: [
+				{ name: 'id', type: 'ID', isPrimaryKey: true },
+				{ name: 'name', type: 'String' },
+			],
+		});
+		Held.sourcedFrom({
+			get(id) {
+				originCalls.push(id);
+				return { id, name: 'from origin' };
+			},
+			load(entry) {
+				return new Promise((resolve) => (release = () => resolve({ key: entry.key, value: null })));
+			},
+		});
+		Held.setResidencyById(() => ['source-fill-search-peer']);
+		try {
+			const iterator = Held.search({ conditions: [{ attribute: 'id', value: 'stopped' }] })[Symbol.asyncIterator]();
+			const pending = iterator.next();
+			await waitFor(() => release);
+			await iterator.return();
+			release();
+			await pending.catch(() => {});
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			assert.deepEqual(originCalls, []);
+		} finally {
+			Held.setResidencyById(undefined);
+		}
+	});
+
 	it('a forward relationship to a key the source lacks is empty', async () => {
 		await Node.put('c2', { id: 'c2', name: 'orphan', parentId: 'nowhere' });
 		const query = {
