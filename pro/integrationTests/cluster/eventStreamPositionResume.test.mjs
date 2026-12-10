@@ -289,25 +289,27 @@ suite('Event stream position resume across nodes (harper#4676)', { timeout: 900_
 		equal(onSource.status, 200, 'the id resumes where the history is complete');
 		await onSource.idOf('g2', 'delete');
 		onSource.close();
-		// a copy's bounds settle to what it copied once its rows are durable; only the fence still covers g2, and a
-		// restart, which fences any copy that has none, must not be what refuses it
-		await delay(5_000);
-		equal((await connect(ctx.nodeC, skipped)).status, 410, 'C holds no log of the put and delete of g2');
-		await restartNode(ctx.nodeC);
-		await restReady(ctx.nodeC);
-		await connected(ctx.nodeC, 1);
-		equal((await connect(ctx.nodeC, skipped)).status, 410, 'after a restart');
-
 		await put(ctx.nodeA, 'g3');
 		const after = await stream.idOf('g3');
 		await put(ctx.nodeA, 'g4');
 		await stream.idOf('g4');
 		stream.close();
 		await until((signal) => holds(ctx.nodeC, 'g4', signal), 'g4 on C');
-		const resumed = await connect(ctx.nodeC, after);
-		equal(resumed.status, 200);
-		await resumed.idOf('g4');
-		deepEqual(resumed.changes(), ['put:g3', 'put:g4']);
-		resumed.close();
+		async function expectFenced(when) {
+			equal((await connect(ctx.nodeC, skipped)).status, 410, `C holds no log of the put and delete of g2 (${when})`);
+			const resumed = await connect(ctx.nodeC, after);
+			equal(resumed.status, 200, `an id after the copy resumes on C (${when})`);
+			await resumed.idOf('g4');
+			deepEqual(resumed.changes(), ['put:g3', 'put:g4']);
+			resumed.close();
+		}
+		// the copy's bounds settle to what it copied once its rows are durable, leaving the fence alone to cover g2
+		await delay(5_000);
+		await expectFenced('after the copy settled');
+		// a restart fences a copy that has none at its own time, which would refuse g3's id too
+		await restartNode(ctx.nodeC);
+		await restReady(ctx.nodeC);
+		await connected(ctx.nodeC, 1);
+		await expectFenced('after a restart');
 	});
 });

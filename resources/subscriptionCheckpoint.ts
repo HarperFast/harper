@@ -269,6 +269,16 @@ export function readCopyFence(dbisDb: any): number {
 	return fence;
 }
 
+/** The highest fence any copy recorded, whether or not every copy has one. */
+export function highestCopyFence(dbisDb: any): number {
+	let fence = 0;
+	for (const { value } of dbisDb.getRange({ start: COPY_FENCE_KEY, end: [COPY_FENCE_KEY, Buffer.from([0xff])] })) {
+		if (!isCopyBound(value?.fence)) throw unreadableCopyBound();
+		if (value.fence > fence) fence = value.fence;
+	}
+	return fence;
+}
+
 function copyBoundPeers(dbisDb: any): Set<number> {
 	const peers = new Set<number>();
 	for (const key of dbisDb.getKeys({ start: COPY_BOUND_KEY, end: [COPY_BOUND_KEY, Buffer.from([0xff])] })) {
@@ -278,8 +288,9 @@ function copyBoundPeers(dbisDb: any): Set<number> {
 }
 
 /**
- * Fences, at `now`, every copy that has no fence (one applied by a build that kept none): positions from before
- * are refused on this node, and those issued after resume again. Resolves the number of peers fenced.
+ * Fences every copy that has no fence (one applied by a build that kept none) at `now`, or at its highest bound if
+ * a clock ahead of this one stamped that higher: positions from before are refused on this node, and those issued
+ * after resume again. Resolves the number of peers fenced.
  */
 export async function fenceUnfencedCopies(rootStore: any, now: number): Promise<number> {
 	const dbisDb = rootStore?.dbisDb;
@@ -287,7 +298,14 @@ export async function fenceUnfencedCopies(rootStore: any, now: number): Promise<
 	let fenced = 0;
 	for (const peerId of copyBoundPeers(dbisDb)) {
 		if (dbisDb.getSync([COPY_FENCE_KEY, peerId]) !== undefined) continue;
-		if (await writeCopyBounds(rootStore, peerId, { fence: now })) fenced++;
+		let fence = now;
+		for (const { value } of dbisDb.getRange({
+			start: [COPY_BOUND_KEY, peerId],
+			end: [COPY_BOUND_KEY, peerId, Buffer.from([0xff])],
+		})) {
+			for (const bound of Object.values(value ?? {})) if (isCopyBound(bound) && bound > fence) fence = bound;
+		}
+		if (await writeCopyBounds(rootStore, peerId, { fence })) fenced++;
 	}
 	return fenced;
 }

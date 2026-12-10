@@ -1337,10 +1337,11 @@ export function tableIncarnation(table: {
 }): string | undefined {
 	try {
 		const row = primaryCatalogRowFor(table)?.value;
-		if (!row || row.dropping) return;
+		// a class loaded before another thread stamped the row has no stamp of its own
+		if (!row || row.dropping || (Number.isFinite(table.createdTime) && table.createdTime !== row.createdTime)) return;
 		const droppedTime = table.dbisDB.getSync(droppedRowKey(table.tableName))?.droppedTime;
 		if (!Number.isFinite(droppedTime)) return '0';
-		if (!(row.createdTime > droppedTime) || table.createdTime !== row.createdTime) return;
+		if (!(row.createdTime > droppedTime)) return;
 		return String(droppedTime);
 	} catch (error) {
 		logger.warn(`Could not read which incarnation of ${table.tableName} this node holds`, error);

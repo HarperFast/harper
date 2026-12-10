@@ -108,6 +108,7 @@ import {
 	COPY_BOUND_KEY,
 	type CopyBoundChange,
 	fenceUnfencedCopies,
+	highestCopyFence,
 	readCopyBounds,
 	readCopyFence,
 	readOriginStateEpoch,
@@ -4383,15 +4384,15 @@ export function copyFenceFor(
 ): number {
 	let fence = copyStart;
 	for (const anchor of originAnchors?.values() ?? []) if (anchor > fence) fence = anchor;
-	if (typeof leaderFence === 'number' && Number.isFinite(leaderFence) && leaderFence > fence) fence = leaderFence;
+	if (isValidFrameTxnLogKey(leaderFence) && (leaderFence as number) > fence) fence = leaderFence as number;
 	return fence;
 }
 
-/** The fence a copy from this node passes on: an unreadable or unknown one is taken as now. */
+/** The fence a copy from this node passes on: one it cannot place is taken as no lower than now. */
 function leaderCopyFence(dbisDB: DbisStore | undefined): number {
 	try {
 		const fence = dbisDB ? readCopyFence(dbisDB) : 0;
-		return Number.isFinite(fence) ? fence : Date.now();
+		return Number.isFinite(fence) ? fence : Math.max(Date.now(), highestCopyFence(dbisDB));
 	} catch {
 		return Date.now();
 	}

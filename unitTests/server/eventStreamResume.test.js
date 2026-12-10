@@ -1040,9 +1040,12 @@ describe('Table event stream resume (harper#515)', function () {
 			const row = T.dbisDB.getSync(catalogKey);
 			assert.ok(Number.isFinite(row?.createdTime), 'precondition: the table carries a creation stamp');
 			await T.dbisDB.put(catalogKey, { ...row, createdTime: key + 1 });
+			const classStamp = T.createdTime;
+			T.createdTime = key + 1;
 			try {
 				for (const path of [url, `${url}a`]) assert.strictEqual((await connect(positions, path, id)).status, 410, path);
 			} finally {
+				T.createdTime = classStamp;
 				await T.dbisDB.put(catalogKey, row);
 			}
 			assert.strictEqual((await connect(positions, url, id)).status, 200);
@@ -1148,6 +1151,13 @@ describe('Table event stream resume (harper#515)', function () {
 			assert.strictEqual(resumed.status, 200);
 			await waitFor(() => resumed.frameOf('c'));
 			assert.deepStrictEqual(resumed.values(), ['b', 'c']);
+			const classStamp = T.createdTime;
+			T.createdTime = createdTime + 5;
+			try {
+				assert.strictEqual((await connect(positions, url, afterDrop)).status, 409, 'a class the catalog replaced');
+			} finally {
+				T.createdTime = classStamp;
+			}
 			// a drop newer than this generation that has not retired it yet: no other node's id names this table
 			recordTableDrop(T.databaseName, T.tableName, createdTime + 1);
 			await waitFor(() => T.dbisDB.getSync(`/dropped/${T.tableName}`)?.droppedTime === createdTime + 1);
