@@ -20,6 +20,7 @@
 
 /* Independent chunked encoding parser, used by HttpParser. */
 
+#include <cstdint>
 #include <string>
 #include <cstring>
 #include <cstdlib>
@@ -30,69 +31,47 @@
 
 namespace uWS {
 
-    constexpr uint64_t STATE_HAS_SIZE = 1ull << (sizeof(uint64_t) * 8 - 1);//0x80000000;
-    constexpr uint64_t STATE_IS_CHUNKED = 1ull << (sizeof(uint64_t) * 8 - 2);//0x40000000;
-    constexpr uint64_t STATE_SIZE_MASK = ~(3ull << (sizeof(uint64_t) * 8 - 2));//0x3FFFFFFF;
-    constexpr uint64_t STATE_IS_ERROR = ~0ull;//0xFFFFFFFF;
-    constexpr uint64_t STATE_SIZE_OVERFLOW = 0x0Full << (sizeof(uint64_t) * 8 - 8);//0x0F000000;
+    constexpr uint64_t STATE_HAS_SIZE = 1ull << (sizeof(uint64_t) * 8 - 1);
+    constexpr uint64_t STATE_IS_CHUNKED = 1ull << (sizeof(uint64_t) * 8 - 2);
+    
+    // Internal sub-states encoded in top bits reserved for control state
+    constexpr uint64_t STATE_EXTENSION_MODE         = 1ull << (sizeof(uint64_t) * 8 - 3);
+    constexpr uint64_t STATE_TRAILER_MODE           = 1ull << (sizeof(uint64_t) * 8 - 4);
+    constexpr uint64_t STATE_EXTENSION_EXPECTS_NAME = 1ull << (sizeof(uint64_t) * 8 - 5);
+    constexpr uint64_t STATE_EXTENSION_QUOTED       = 1ull << (sizeof(uint64_t) * 8 - 6);
+    constexpr uint64_t STATE_EXTENSION_EXPECTS_LF   = 1ull << (sizeof(uint64_t) * 8 - 7);
+    constexpr uint64_t STATE_EXTENSION_IN_NAME      = 1ull << (sizeof(uint64_t) * 8 - 8);
+    
+    constexpr uint64_t STATE_SIZE_MASK = ~(0xFFull << (sizeof(uint64_t) * 8 - 8));
+    constexpr uint64_t STATE_IS_ERROR = ~0ull;
+    constexpr uint64_t STATE_SIZE_OVERFLOW = 0x0Full << (sizeof(uint64_t) * 8 - 12);
+
+    /* Helper: RFC 9110 Section 5.6.2 Token character check */
+    inline bool isValidTokenChar(unsigned char c) {
+        if (c < 0x20 || c >= 0x7F) return false;
+        switch (c) {
+            case '(': case ')': case '<': case '>': case '@':
+            case ',': case ';': case ':': case '\\': case '"':
+            case '/': case '[': case ']': case '?': case '=':
+            case '{': case '}': case ' ': case '\t':
+                return false;
+            default:
+                return true;
+        }
+    }
 
     inline uint64_t chunkSize(uint64_t state) {
         return state & STATE_SIZE_MASK;
     }
 
-    /* Reads hex number until CR or out of data to consume. Updates state. Returns bytes consumed. */
-    inline void consumeHexNumber(std::string_view &data, uint64_t &state) {
-        /* Consume everything higher than 32 */
-        while (data.length() && data.data()[0] > 32) {
-
-            unsigned char digit = (unsigned char)data.data()[0];
-            if (digit >= 'a') {
-                digit = (unsigned char) (digit - ('a' - ':'));
-            } else if (digit >= 'A') {
-                digit = (unsigned char) (digit - ('A' - ':'));
-            }
-
-            unsigned int number = ((unsigned int) digit - (unsigned int) '0');
-
-            if (number > 16 || (chunkSize(state) & STATE_SIZE_OVERFLOW)) {
-                state = STATE_IS_ERROR;
-                return;
-            }
-
-            // extract state bits
-            uint64_t bits = /*state &*/ STATE_IS_CHUNKED;
-
-            state = (state & STATE_SIZE_MASK) * 16ull + number;
-
-            state |= bits;
-            data.remove_prefix(1);
-        }
-        /* Consume everything not /n */
-        while (data.length() && data.data()[0] != '\n') {
-            data.remove_prefix(1);
-        }
-        /* Now we stand on \n so consume it and enable size */
-        if (data.length()) {
-            state += 2; // include the two last /r/n
-            state |= STATE_HAS_SIZE | STATE_IS_CHUNKED;
-            data.remove_prefix(1);
-        }
-    }
-
     inline void decChunkSize(uint64_t &state, unsigned int by) {
-
-        //unsigned int bits = state & STATE_IS_CHUNKED;
-
         state = (state & ~STATE_SIZE_MASK) | (chunkSize(state) - by);
-
-        //state |= bits;
     }
 
     inline bool hasChunkSize(uint64_t state) {
         return state & STATE_HAS_SIZE;
     }
 
-    /* Are we in the middle of parsing chunked encoding? */
     inline bool isParsingChunkedEncoding(uint64_t state) {
         return state & ~STATE_SIZE_MASK;
     }
@@ -101,26 +80,160 @@ namespace uWS {
         return state == STATE_IS_ERROR;
     }
 
-    /* Returns next chunk (empty or not), or if all data was consumed, nullopt is returned. */
-    static std::optional<std::string_view> getNextChunk(std::string_view &data, uint64_t &state, bool trailer = false) {
-
+    inline void consumeHexNumber(std::string_view &data, uint64_t &state) {
         while (data.length()) {
+            unsigned char c = (unsigned char)data.data()[0];
 
-            // if in "drop trailer mode", just drop up to what we have as size
+            if (!(state & STATE_EXTENSION_MODE)) {
+                if (c == ';') { 
+                    if (!hasChunkSize(state) && (state & STATE_SIZE_MASK) == 0 && !(state & STATE_IS_CHUNKED)) {
+                        state = STATE_IS_ERROR;
+                        return;
+                    }
+                    state |= STATE_EXTENSION_MODE | STATE_EXTENSION_EXPECTS_NAME;
+                    data.remove_prefix(1);
+                    continue;
+                }
+
+                if (c == '\r') {
+                    state |= STATE_EXTENSION_MODE | STATE_EXTENSION_EXPECTS_LF;
+                    data.remove_prefix(1);
+                    continue;
+                }
+
+                if (c == '\n') {
+                    data.remove_prefix(1);
+                    state += 2; 
+                    state |= STATE_HAS_SIZE | STATE_IS_CHUNKED;
+                    state &= ~(STATE_EXTENSION_MODE | STATE_EXTENSION_EXPECTS_NAME | STATE_EXTENSION_IN_NAME | STATE_EXTENSION_QUOTED | STATE_EXTENSION_EXPECTS_LF);
+                    return;
+                }
+
+                unsigned int number = 0;
+                if (c >= '0' && c <= '9') number = c - '0';
+                else if (c >= 'a' && c <= 'f') number = c - 'a' + 10;
+                else if (c >= 'A' && c <= 'F') number = c - 'A' + 10;
+                else {
+                    state = STATE_IS_ERROR;
+                    return;
+                }
+
+                if (chunkSize(state) & STATE_SIZE_OVERFLOW) {
+                    state = STATE_IS_ERROR;
+                    return;
+                }
+
+                uint64_t bits = state & STATE_IS_CHUNKED;
+                state = (state & STATE_SIZE_MASK) * 16ull + number;
+                state |= bits;
+                data.remove_prefix(1);
+            } else {
+                if (state & STATE_EXTENSION_EXPECTS_LF) {
+                    if (c != '\n') {
+                        state = STATE_IS_ERROR;
+                        return;
+                    }
+                    data.remove_prefix(1);
+                    state += 2; 
+                    state |= STATE_HAS_SIZE | STATE_IS_CHUNKED;
+                    state &= ~(STATE_EXTENSION_MODE | STATE_EXTENSION_EXPECTS_NAME | STATE_EXTENSION_IN_NAME | STATE_EXTENSION_QUOTED | STATE_EXTENSION_EXPECTS_LF);
+                    return;
+                }
+
+                if (c == 0x00 || (c < 0x20 && c != '\r' && c != '\n' && c != '\t')) {
+                    state = STATE_IS_ERROR;
+                    return;
+                }
+
+                if (c == '\r') {
+                    if (state & STATE_EXTENSION_EXPECTS_NAME) {
+                        state = STATE_IS_ERROR;
+                        return;
+                    }
+                    state |= STATE_EXTENSION_EXPECTS_LF;
+                    data.remove_prefix(1);
+                    continue;
+                }
+
+                if (state & STATE_EXTENSION_EXPECTS_NAME) {
+                    if (!isValidTokenChar(c)) {
+                        state = STATE_IS_ERROR;
+                        return;
+                    }
+                    state &= ~STATE_EXTENSION_EXPECTS_NAME;
+                    state |= STATE_EXTENSION_IN_NAME;
+                } else if (state & STATE_EXTENSION_IN_NAME) {
+                    if (c == '=') state &= ~STATE_EXTENSION_IN_NAME;
+                    else if (c == ';') {
+                        state &= ~STATE_EXTENSION_IN_NAME;
+                        state |= STATE_EXTENSION_EXPECTS_NAME;
+                    } else if (!isValidTokenChar(c)) {
+                        state = STATE_IS_ERROR;
+                        return;
+                    }
+                } else {
+                    if (c == '"') state ^= STATE_EXTENSION_QUOTED;
+                    if (c == ';' && !(state & STATE_EXTENSION_QUOTED)) state |= STATE_EXTENSION_EXPECTS_NAME;
+                }
+
+                data.remove_prefix(1);
+                if (c == '\n' && !(state & STATE_EXTENSION_QUOTED)) {
+                    if (state & STATE_EXTENSION_EXPECTS_NAME) {
+                        state = STATE_IS_ERROR;
+                        return;
+                    }
+                    state += 2; 
+                    state |= STATE_HAS_SIZE | STATE_IS_CHUNKED;
+                    state &= ~(STATE_EXTENSION_MODE | STATE_EXTENSION_EXPECTS_NAME | STATE_EXTENSION_IN_NAME | STATE_EXTENSION_QUOTED | STATE_EXTENSION_EXPECTS_LF);
+                    return;
+                }
+            }
+        }
+    }
+
+    static std::optional<std::string_view> getNextChunk(std::string_view &data, uint64_t &state, bool trailer = false) {
+        while (data.length()) {
+            
+            // Standard-compliant Trailer parsing state machine
+            if (state & STATE_TRAILER_MODE) {
+                while (data.length()) {
+                    char c = data.data()[0];
+                    data.remove_prefix(1);
+
+                    if (chunkSize(state) == 0) {
+                        // Start of line: \r means final empty line, else it's a trailer header
+                        if (c == '\r') state = (state & ~STATE_SIZE_MASK) | 1;
+                        else if (c == '\n') { state = STATE_IS_ERROR; return std::nullopt; }
+                        else state = (state & ~STATE_SIZE_MASK) | 2;
+                    } else if (chunkSize(state) == 1) {
+                        // Expecting \n of final empty line
+                        if (c == '\n') {
+                            state = 0; 
+                            return std::nullopt;
+                        }
+                        state = STATE_IS_ERROR;
+                        return std::nullopt;
+                    } else if (chunkSize(state) == 2) {
+                        // Inside trailer header, wait for \r
+                        if (c == '\r') state = (state & ~STATE_SIZE_MASK) | 3;
+                        else if (c == '\n') { state = STATE_IS_ERROR; return std::nullopt; }
+                    } else if (chunkSize(state) == 3) {
+                        // Expecting \n to terminate the header line
+                        if (c == '\n') state = (state & ~STATE_SIZE_MASK) | 0;
+                        else if (c != '\r') state = (state & ~STATE_SIZE_MASK) | 2;
+                    }
+                }
+                return std::nullopt;
+            }
+
+            // Drop Trailer Mode (Legacy fallback)
             if (((state & STATE_IS_CHUNKED) == 0) && hasChunkSize(state) && chunkSize(state)) {
-
-                //printf("Parsing trailer now\n");
-
-                while(data.length() && chunkSize(state)) {
+                while (data.length() && chunkSize(state)) {
                     data.remove_prefix(1);
                     decChunkSize(state, 1);
 
                     if (chunkSize(state) == 0) {
-
-                        /* This is an actual place where we need 0 as state */
                         state = 0;
-
-                        /* The parser MUST stop consuming here */
                         return std::nullopt;
                     }
                 }
@@ -133,67 +246,77 @@ namespace uWS {
                     return std::nullopt;
                 }
                 if (hasChunkSize(state) && chunkSize(state) == 2) {
-
-                    //printf("Setting state to trailer-parsing and emitting empty chunk\n");
-
-                    // set trailer state and increase size to 4
                     if (trailer) {
-                        state = 4 /*| STATE_IS_CHUNKED*/ | STATE_HAS_SIZE;
+                        state = STATE_TRAILER_MODE | 0; 
                     } else {
-                        state = 2 /*| STATE_IS_CHUNKED*/ | STATE_HAS_SIZE;
+                        state = 2 | STATE_HAS_SIZE;
                     }
-
                     return std::string_view(nullptr, 0);
                 }
                 continue;
             }
 
-            // do we have data to emit all?
+            // Emit Body Payload Data with strict CRLF enforcement
             if (data.length() >= chunkSize(state)) {
-                // emit all but 2 bytes then reset state to 0 and goto beginning
-                // not fin
                 std::string_view emitSoon;
                 bool shouldEmit = false;
+                
                 if (chunkSize(state) > 2) {
+                    if (data[chunkSize(state) - 2] != '\r' || data[chunkSize(state) - 1] != '\n') {
+                        state = STATE_IS_ERROR;
+                        return std::nullopt;
+                    }
                     emitSoon = std::string_view(data.data(), chunkSize(state) - 2);
                     shouldEmit = true;
+                } else if (chunkSize(state) == 2) {
+                    if (data[0] != '\r' || data[1] != '\n') {
+                        state = STATE_IS_ERROR;
+                        return std::nullopt;
+                    }
+                } else if (chunkSize(state) == 1) {
+                    if (data[0] != '\n') {
+                        state = STATE_IS_ERROR;
+                        return std::nullopt;
+                    }
                 }
+
                 data.remove_prefix(chunkSize(state));
                 state = STATE_IS_CHUNKED;
-                if (shouldEmit) {
-                    return emitSoon;
-                }
+                if (shouldEmit) return emitSoon;
                 continue;
             } else {
-                /* We will consume all our input data */
                 std::string_view emitSoon;
                 if (chunkSize(state) > 2) {
                     uint64_t maximalAppEmit = chunkSize(state) - 2;
                     if (data.length() > maximalAppEmit) {
+                        // Enforce partial CRLF boundary safety limit
+                        if (data[maximalAppEmit] != '\r') {
+                            state = STATE_IS_ERROR;
+                            return std::nullopt;
+                        }
                         emitSoon = data.substr(0, maximalAppEmit);
                     } else {
-                        //cb(data);
                         emitSoon = data;
                     }
+                } else if (chunkSize(state) == 2) {
+                    if (data[0] != '\r') {
+                        state = STATE_IS_ERROR;
+                        return std::nullopt;
+                    }
                 }
+
                 decChunkSize(state, (unsigned int) data.length());
                 state |= STATE_IS_CHUNKED;
-                // new: decrease data by its size (bug)
-                data.remove_prefix(data.length()); // ny bug fix för getNextChunk
-                if (emitSoon.length()) {
-                    return emitSoon;
-                } else {
-                    return std::nullopt;
-                }
+                data.remove_prefix(data.length());
+                if (emitSoon.length()) return emitSoon;
+                else return std::nullopt;
             }
         }
 
         return std::nullopt;
     }
 
-    /* This is really just a wrapper for convenience */
     struct ChunkIterator {
-
         std::string_view *data;
         std::optional<std::string_view> chunk;
         uint64_t *state;
@@ -203,22 +326,13 @@ namespace uWS {
             chunk = uWS::getNextChunk(*data, *state, trailer);
         }
 
-        ChunkIterator() {
+        ChunkIterator() {}
 
-        }
-
-        ChunkIterator begin() {
-            return *this;
-        }
-
-        ChunkIterator end() {
-            return ChunkIterator();
-        }
+        ChunkIterator begin() { return *this; }
+        ChunkIterator end() { return ChunkIterator(); }
 
         std::string_view operator*() {
-            if (!chunk.has_value()) {
-                std::abort();
-            }
+            if (!chunk.has_value()) std::abort();
             return chunk.value();
         }
 
@@ -230,7 +344,6 @@ namespace uWS {
             chunk = uWS::getNextChunk(*data, *state, trailer);
             return *this;
         }
-
     };
 }
 
