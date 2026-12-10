@@ -2022,25 +2022,24 @@ function searchConditions(target: any): any[] {
 	return conditions;
 }
 
-/** Whether a collection target's conditions are its own entries: an array, a Set or an iterator given as the target. A RequestTarget's entries are its query string. */
-function conditionsAreEntries(target: any): boolean {
-	return !target.conditions && !(target instanceof URLSearchParams) && typeof target[Symbol.iterator] === 'function';
-}
+/** The options RequestTarget declares, which a search reads from its target. */
+const REQUEST_TARGET_OPTIONS = (
+	'pathname search id property syncAllowed sync isCollection limit offset operator sort select explain ' +
+	'count enforceExecutionOrder lazy parseError noCacheStore noCache onlyIfCached staleIfError ' +
+	'mustRevalidate replicateTo replicateFrom replicatedConfirmation originatingOperation ' +
+	'previousResidency loadedFromSource createdNewId checkPermission subscribe allowFullScan ' +
+	'allowConditionsOnDynamicAttributes vectorFilter rowFilter snapshot'
+).split(' ');
 
-/** Whether a collection target's conditions are read through an iterator (a generator, an iterator or a Set) rather than by index: such a source is read once, and how many it holds is known only then. */
-function conditionsFromIterator(target: any): boolean {
-	const source = conditionsAreEntries(target) ? target : target.conditions;
-	return (
-		typeof source === 'object' &&
-		source !== null &&
-		source.length === undefined &&
-		typeof source[Symbol.iterator] === 'function'
+/** A private copy of a collection target for a delete's scan. */
+function scanTargetCopy(target: any): RequestTarget {
+	const copy = Object.assign(
+		new RequestTarget(target instanceof URLSearchParams ? target.toString() : undefined),
+		target
 	);
-}
-
-/** A copy of a collection target for a delete's own scan, so the caller's target is not changed. */
-function copyCollectionTarget(target: any): RequestTarget {
-	return Object.assign(new RequestTarget(target instanceof URLSearchParams ? target.toString() : undefined), target);
+	// read from the target itself, so an option it inherits or computes in a getter is the one its own search would read
+	for (const key of REQUEST_TARGET_OPTIONS) if (key in target) (copy as any)[key] = target[key];
+	return copy;
 }
 
 function selectRequestsProperty(select: any, propertyName: string): boolean {
@@ -8944,18 +8943,23 @@ export function makeTable(options): TableResourceClass {
 					if (!allowed) throw new AccessViolation(context?.user);
 					// The delete's internal scan is private dispatch state. Do not mutate or mark the
 					// caller target: another concurrent search using that identity must still run allowRead.
-					scanTarget = copyCollectionTarget(target);
+					scanTarget = scanTargetCopy(target);
 					(scanTarget as any).checkPermission = false;
 				}
-				const iterated = conditionsFromIterator(target);
-				// a property copy loses a target's own entries, and an iterator can not be read twice, so the
-				// conditions are read once, from the caller's target, after any allowDelete, into the scan's copy
-				if (iterated || (scanTarget !== target && conditionsAreEntries(target))) {
+				const listed = (target as any).conditions;
+				// a RequestTarget's own entries are its query string, not conditions
+				const entries =
+					!listed && !(target instanceof URLSearchParams) && typeof (target as any)[Symbol.iterator] === 'function';
+				// as searchConditions reads it: an iterator, a generator or a Set yields its conditions once
+				const iterated = entries
+					? !Array.isArray(target)
+					: listed?.length === undefined && typeof listed?.[Symbol.iterator] === 'function';
+				// a copy loses the target's own entries, and an empty iterator must not read as no conditions
+				if (iterated || (entries && scanTarget !== target)) {
 					const conditions = searchConditions(target);
-					// an iterator that yields nothing, such as one already read, must not read as no conditions and delete every record
 					if (iterated && conditions.length === 0)
 						throw new ClientError('A delete by an iterator of conditions needs at least one condition');
-					if (scanTarget === target) scanTarget = copyCollectionTarget(target);
+					if (scanTarget === target) scanTarget = scanTargetCopy(target);
 					(scanTarget as any).conditions = conditions;
 				}
 				(scanTarget as any).select = ['$id']; // just get the primary key of each record so we can delete them

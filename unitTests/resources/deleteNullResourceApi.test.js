@@ -211,7 +211,6 @@ describe('Resource-API delete caller shapes', function () {
 		});
 
 		describe('conditions read through an iterator: refused when it yields none', () => {
-			// before this, the planner read an empty iterator as "no conditions" and the delete removed every record
 			const yieldedNone = (error) => {
 				assert.ok(error instanceof ClientError, `expected a ClientError, got ${error}`);
 				assert.strictEqual(error.statusCode, 400);
@@ -237,8 +236,9 @@ describe('Resource-API delete caller shapes', function () {
 				assert.deepStrictEqual(await liveIds(), [1, 2, 3]);
 			});
 
-			it('Table.delete(an empty Set target) rejects with 400 and deletes nothing', async () => {
+			it('Table.delete(an empty Set target) rejects with 400 and deletes nothing, even with a length property', async () => {
 				await assert.rejects(Shapes.delete(collection([])), yieldedNone);
+				await assert.rejects(Shapes.delete(collection([], { length: 0 })), yieldedNone);
 				assert.deepStrictEqual(await liveIds(), [1, 2, 3]);
 			});
 
@@ -261,8 +261,21 @@ describe('Resource-API delete caller shapes', function () {
 				const conditions = (function* () {
 					yield { attribute: 'name', value: 'b' };
 				})();
-				assert.strictEqual(await Shapes.delete({ conditions }), true);
+				const target = { conditions };
+				assert.strictEqual(await Shapes.delete(target), true);
 				assert.deepStrictEqual(await liveIds(), [1, 3]);
+				assert.strictEqual(target.conditions, conditions);
+				assert.strictEqual('select' in target, false);
+			});
+
+			it('Table.delete(a target that inherits its limit, with a generator of conditions) keeps the limit', async () => {
+				const conditions = (function* () {
+					yield { attribute: 'id', comparator: 'greater_than', value: 1 };
+				})();
+				assert.strictEqual(await Shapes.delete(Object.assign(Object.create({ limit: 1 }), { conditions })), true);
+				const live = await liveIds();
+				assert.strictEqual(live.length, 2);
+				assert.strictEqual(live[0], 1);
 			});
 
 			it('Table.delete(a Set target of conditions) deletes only the matching records', async () => {
@@ -285,7 +298,6 @@ describe('Resource-API delete caller shapes', function () {
 			});
 
 			it('a permission-checked delete of an array or Set target keeps its conditions and deletes only the matching records', async () => {
-				// before this, the scan's copy of the target lost the target's own entries and the delete removed every record
 				class Gated extends Shapes {
 					static loadAsInstance = false;
 					allowDelete() {
