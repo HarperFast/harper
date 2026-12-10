@@ -874,6 +874,32 @@ export function passesTargetToDeployAction(content: string, name: string): boole
 	);
 }
 
+/**
+ * The file the workflow's HarperFast/deploy-action steps name in `build_workflow`: undefined when none names one, null
+ * when setup cannot tell which (an expression, or steps that disagree).
+ */
+export function deployActionBuildWorkflow(content: string): string | null | undefined {
+	const { workflow } = parseWorkflow(content);
+	const names = new Set<unknown>();
+	const jobs = workflow?.jobs && typeof workflow.jobs === 'object' ? Object.values(workflow.jobs) : [];
+	for (const job of jobs as any[]) {
+		for (const step of Array.isArray(job?.steps) ? job.steps : []) {
+			const name = step?.with?.build_workflow;
+			if (
+				typeof step?.uses === 'string' &&
+				/^HarperFast\/deploy-action@/i.test(step.uses.trim()) &&
+				name !== undefined &&
+				name !== ''
+			) {
+				names.add(typeof name === 'string' ? name.trim() : name);
+			}
+		}
+	}
+	if (names.size === 0) return undefined;
+	const [name] = names;
+	return names.size === 1 && typeof name === 'string' && /^[\w.-]+\.ya?ml$/.test(name) ? name : null;
+}
+
 /** The target rules of the pinned HarperFast/deploy-action (`src/inputs.ts`), which are narrower than the CLI's. */
 function deployActionTakes(target: string): boolean {
 	try {

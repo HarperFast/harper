@@ -18,6 +18,7 @@ import { cliOperations, transportContext } from './cliOperations.ts';
 import {
 	assertGithubVariableSettable,
 	checkPreviewWorkflowFile,
+	deployActionBuildWorkflow,
 	rawStringArg,
 	readCheckoutWorkflow,
 	resolveGithubRepository,
@@ -218,6 +219,7 @@ function servesPrebuiltNext(root: string): boolean {
 	);
 }
 
+const GIT_HOST = 'github.com';
 const NPM_LOCKFILES = ['package-lock.json', 'npm-shrinkwrap.json'];
 const OTHER_LOCKFILES = ['pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb'];
 
@@ -229,9 +231,14 @@ function packageBuildScript(root: string): unknown {
 	}
 }
 
-/** What in the checkout fails the build starter's `npm ci` or `npm run build`, each said after the build workflow's name. */
-function npmBuildGaps(root: string): string[] {
+/** Each gap follows the build workflow's name. */
+function npmBuildGaps(root: string, nvmrc: boolean): string[] {
 	const gaps: string[] = [];
+	if (nvmrc && !isFile(join(root, '.nvmrc'))) {
+		gaps.push(
+			'reads the Node.js version from .nvmrc, and this checkout has none: add one, or every preview fails at the build.'
+		);
+	}
 	if (!NPM_LOCKFILES.some((name) => isFile(join(root, name)))) {
 		const others = OTHER_LOCKFILES.filter((name) => isFile(join(root, name)));
 		gaps.push(
@@ -249,12 +256,9 @@ function npmBuildGaps(root: string): string[] {
 	return gaps;
 }
 
-/**
- * Whether the cluster holds the GitHub credential setup seals for every preview of the application, granted to them
- * under its custody key; a string says why setup could not tell.
- */
-async function previewCredentialHeld(transport: any, components: string, host: unknown): Promise<boolean | string> {
-	const name = deriveGitSecretName(components, resolveGitHost(host ?? 'github.com'));
+/** Whether the cluster holds the credential `harper preview deploy credential=true` uses; a string says why setup could not tell. */
+async function previewCredentialHeld(transport: any, components: string): Promise<boolean | string> {
+	const name = deriveGitSecretName(components, GIT_HOST);
 	let listed: any;
 	try {
 		listed = await cliOperations({ ...transport, operation: 'list_secrets' }, true, { exit: false });
@@ -349,6 +353,11 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 		throw usageError('`actions_policy=` is `true` or `false`');
 	}
 	if (args.build !== undefined && typeof args.build !== 'boolean') throw usageError('`build=` is `true` or `false`');
+	if (args.host !== undefined && resolveGitHost(args.host) !== GIT_HOST) {
+		throw usageError(
+			`Previews fetch each PR's commit from ${GIT_HOST}, so host= can only be ${GIT_HOST}. Nothing was changed.`
+		);
+	}
 	const build = args.build === true;
 	if (build && basename(workflow).toLowerCase() === PREVIEW_BUILD_WORKFLOW) {
 		throw usageError(
@@ -393,8 +402,10 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 		shared: dataMode === 'shared',
 	};
 	const buildStarter = starterPreviewWorkflow({ ...starterOptions, build: true });
-	const keepsBuildStarter =
-		checkout?.content !== undefined && normalized(checkout.content) === normalized(buildStarter);
+	const kept = writeWorkflow ? undefined : checkout?.content;
+	const keepsBuildStarter = kept !== undefined && normalized(kept) === normalized(buildStarter);
+	const keptBuildName =
+		kept === undefined ? undefined : keepsBuildStarter ? PREVIEW_BUILD_WORKFLOW : deployActionBuildWorkflow(kept);
 	// The checkout's root: canonicalWorkflowPath keeps the workflow in .github/workflows/.
 	const root = checkout && join(dirname(checkout.path), '..', '..');
 	const prebuiltNext = root !== undefined && servesPrebuiltNext(root);
@@ -408,7 +419,7 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 	if (build && checkout?.content !== undefined) {
 		notes.push(`build=true changes only the starter setup writes, and ${workflow} is already there.`);
 	}
-	const buildWorkflow = `${dirname(workflow)}/${PREVIEW_BUILD_WORKFLOW}`;
+	const buildWorkflow = `${dirname(workflow)}/${typeof keptBuildName === 'string' ? keptBuildName : PREVIEW_BUILD_WORKFLOW}`;
 	const buildPath =
 		writeWorkflow && build && checkout ? join(dirname(checkout.path), PREVIEW_BUILD_WORKFLOW) : undefined;
 	let buildContent = '';
@@ -459,7 +470,7 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 		);
 	}
 	let credential = args.credential === true;
-	const deploysBuild = writeWorkflow ? build : keepsBuildStarter;
+	const deploysBuild = writeWorkflow ? build : keptBuildName !== undefined;
 	if (deploysBuild && args.credential === true) {
 		throw usageError(
 			`\`credential=true\` lets the cluster fetch each PR's commit, and ${workflow} deploys what ${buildWorkflow} ` +
@@ -475,17 +486,14 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 	const [credentialStarter] = credentialStarters;
 	const isOneOf = (content: string, starters: string[]) =>
 		starters.some((candidate) => normalized(candidate) === normalized(content));
-	const kept = writeWorkflow ? undefined : checkout?.content;
 	const keptCustom = kept !== undefined && !isOneOf(kept, [...referenceStarters, ...credentialStarters, buildStarter]);
+	const unchecked = keptCustom || (!writeWorkflow && kept === undefined);
 	const checksCredential =
 		repository.private === true &&
 		!deploysBuild &&
 		!credential &&
-		kept !== undefined &&
-		(isOneOf(kept, credentialStarters) || (keptCustom && args.credential !== false));
-	const credentialHeld = checksCredential
-		? await previewCredentialHeld(transport, names.components, args.host)
-		: undefined;
+		((kept !== undefined && isOneOf(kept, credentialStarters)) || (unchecked && args.credential !== false));
+	const credentialHeld = checksCredential ? await previewCredentialHeld(transport, names.components) : undefined;
 	const asksForCredential =
 		!credential && repository.private && args.credential === undefined && !deploysBuild && credentialHeld !== true;
 	if (asksForCredential && interactive) {
@@ -518,7 +526,7 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 				'build=true for a starter that deploys a build.'
 			: undefined;
 	if (!credential && credentialHeld !== undefined && credentialHeld !== true) {
-		const fetches = keptCustom ? `, if ${workflow} has the cluster fetch them` : '';
+		const fetches = unchecked ? `, if ${workflow} has the cluster fetch them` : '';
 		reminders.push(
 			credentialHeld === false
 				? `${repository.fullName} is private, and the cluster holds no credential granted to ${names.components} to fetch ` +
@@ -621,24 +629,35 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 			);
 		}
 	}
-	const keptBuild = keepsBuildStarter && checkout ? join(dirname(checkout.path), PREVIEW_BUILD_WORKFLOW) : undefined;
+	const keptBuild =
+		typeof keptBuildName === 'string' && checkout ? join(dirname(checkout.path), keptBuildName) : undefined;
 	const missingBuild = keptBuild !== undefined && !isFile(keptBuild);
+	const ownBuild =
+		keptBuild && [false, true].find((nvmrc) => sameFile(keptBuild, starterBuildWorkflow({ branch, nvmrc })));
+	const deployedArtifact = keepsBuildStarter
+		? `${PREVIEW_ARTIFACT}, which previews deploy`
+		: `the artifact ${workflow} deploys`;
 	let workflowWritten = !missingBuild;
-	if (missingBuild) {
+	if (keptBuildName === null) {
+		reminders.push(
+			`Setup could not tell which build workflow ${workflow} deploys: make sure the one its build_workflow names runs ` +
+				'on each pull request and uploads the application as the artifact it deploys.'
+		);
+	} else if (missingBuild) {
 		unfinished.push(
 			`${workflow} deploys what ${buildWorkflow} builds, and ${buildWorkflow} is not in this checkout, so every preview ` +
-				`would wait for a build that never runs. Remove ${workflow} and run setup again with write_workflow=true build=true to write both.`
+				'would wait for a build that never runs. ' +
+				(keepsBuildStarter
+					? `Remove ${workflow} and run setup again with write_workflow=true build=true to write both.`
+					: `Add ${buildWorkflow}, or change the build_workflow of ${workflow}.`)
 		);
-	} else if (
-		keptBuild &&
-		![false, true].some((nvmrc) => sameFile(keptBuild, starterBuildWorkflow({ branch, nvmrc })))
-	) {
+	} else if (keptBuild && ownBuild === undefined) {
 		reminders.push(
 			`${buildWorkflow} is not the one setup writes, and setup did not check it: make sure it runs on each pull ` +
-				`request and uploads the application as ${PREVIEW_ARTIFACT}, which previews deploy.`
+				`request and uploads the application as ${deployedArtifact}.`
 		);
-	} else if ((buildPath || keptBuild) && root) {
-		for (const gap of npmBuildGaps(root)) reminders.push(`${buildWorkflow} ${gap}`);
+	} else if (keptBuild && root) {
+		for (const gap of npmBuildGaps(root, ownBuild === true)) reminders.push(`${buildWorkflow} ${gap}`);
 	}
 	if (starter && checkout) {
 		// The build workflow first: a preview workflow left waiting for builds that never run would fail every PR.
@@ -668,6 +687,9 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 				break;
 			}
 		}
+		if (buildPath && workflowWritten && root) {
+			for (const gap of npmBuildGaps(root, existsSync(join(root, '.nvmrc')))) reminders.push(`${buildWorkflow} ${gap}`);
+		}
 	}
 	for (const note of notes) console.log(chalk.yellow(`  ${note}`));
 	let anotherCluster = false;
@@ -678,8 +700,11 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 		unfinished.push((error as Error).message);
 	}
 	let policyPending = actionsPolicy.pending;
+	let policyUnknown = actionsPolicy.unknown;
 	if (actionsPolicy.planned && workflowWritten && !anotherCluster) {
-		policyPending = !createActionsPolicy(repository, workflow, actionsPolicy.planned);
+		const outcome = createActionsPolicy(repository, workflow, actionsPolicy.planned);
+		policyPending = outcome !== 'allowed';
+		policyUnknown = outcome === 'unknown' ? 'unread' : undefined;
 	} else if (actionsPolicy.planned) {
 		unfinished.push(
 			anotherCluster
@@ -691,9 +716,16 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 	}
 	const wroteStarter = Boolean(starter && workflowWritten);
 	const starterFiles = deploysBuild ? `${workflow} and ${buildWorkflow}` : workflow;
+	if (actionsPolicy.live && !wroteStarter) {
+		reminders.push(
+			actionsPolicy.live === 'differs'
+				? `${workflow} on ${branch} is not the copy in this checkout, and pull_request_target runs that one: commit this one there.`
+				: `Setup could not read ${workflow} on ${branch}: make sure it is the copy in this checkout, which pull_request_target runs.`
+		);
+	}
 	const unknownPolicy =
-		actionsPolicy.unknown &&
-		`${actionsPolicy.unknown === 'opted-out' ? 'With actions_policy=false, setup did not check' : 'Setup could not tell'} ` +
+		policyUnknown &&
+		`${policyUnknown === 'opted-out' ? 'With actions_policy=false, setup did not check' : 'Setup could not tell'} ` +
 			`whether an Actions event policy allows pull_request_target for ${workflow}: GitHub blocks its runs unless one does, as above.`;
 	const policyReminder = !policyPending
 		? undefined
