@@ -27,9 +27,7 @@ import { parseOptions, runBenchmark, writeResults, printReport } from '../../../
 
 const REPO_ROOT = join(import.meta.dirname, '..', '..');
 const HARPER_BIN = resolve(
-	REPO_ROOT,
-	'..',
-	process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT || join('dist', 'pro', 'bin', 'harper.js')
+	process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT || join(REPO_ROOT, '..', 'dist', 'pro', 'bin', 'harper.js')
 );
 const APP_DIR = join(REPO_ROOT, '..', 'benchmarks', 'ycsb', 'app');
 const REPLICATION_PORT = 9933;

@@ -18,7 +18,7 @@ node pro/benchmarks/ycsb/run-cluster.mts --scale=quick --nodes=3
 
 To run against an already-built distribution elsewhere, set
 `HARPER_INTEGRATION_TEST_INSTALL_SCRIPT` to its `dist/bin/harper.js`. A relative
-path resolves from the repository root.
+path resolves from the current directory.
 
 All core flags apply (see the core README). Cluster-specific defaults:
 
