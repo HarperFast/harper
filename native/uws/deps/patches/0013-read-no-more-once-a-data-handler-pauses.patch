@@ -1,10 +1,20 @@
 A read that filled the receive buffer was followed at once by another, even when the data handler had
-just paused the socket, so a paused upload was still delivered. The loop now reads again only if the
-socket still polls for readable.
+just paused the socket, and a writable handler that paused it was followed by a read of the events
+the poll had reported. The loop now reads only while the socket still polls for readable.
 
 --- a/uSockets/src/loop.c
 +++ b/uSockets/src/loop.c
-@@ -363,8 +363,8 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int events)
+@@ -328,7 +328,8 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int events)
+                 }
+             }
+ 
+-            if (events & LIBUS_SOCKET_READABLE) {
++            /* The writable handler may have paused reading since the poll reported these events */
++            if ((events & LIBUS_SOCKET_READABLE) && (us_poll_events(&s->p) & LIBUS_SOCKET_READABLE)) {
+                 /* Contexts may prioritize down sockets that are currently readable, e.g. when SSL handshake has to be done.
+                  * SSL handshakes are CPU intensive, so we limit the number of handshakes per loop iteration, and move the rest
+                  * to the low-priority queue */
+@@ -363,8 +364,8 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int events)
  
                      /* If we filled the entire recv buffer, we need to immediately read again since otherwise a
                       * pending hangup event in the same even loop iteration can close the socket before we get

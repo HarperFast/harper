@@ -345,6 +345,8 @@ public:
 
         /* Before we adopt and potentially change socket, check if we are corked */
         bool wasCorked = Super::isCorked();
+        HttpContextData<SSL> *httpContextData = httpContext->getSocketContextData();
+        bool wasParsing = httpContextData->parsingSocket == this;
 
         /* Adopting a socket invalidates it, do not rely on it directly to carry any data */
         WebSocket<SSL, true, UserData> *webSocket = (WebSocket<SSL, true, UserData> *) us_socket_context_adopt_socket(SSL,
@@ -359,8 +361,7 @@ public:
         webSocket->init(perMessageDeflate, compressOptions, std::move(backpressure));
 
         /* We should only mark this if inside the parser; if upgrading "async" we cannot set this */
-        HttpContextData<SSL> *httpContextData = httpContext->getSocketContextData();
-        if (httpContextData->isParsingHttp) {
+        if (wasParsing) {
             /* We need to tell the Http parser that we changed socket */
             httpContextData->upgradedWebSocket = webSocket;
         }

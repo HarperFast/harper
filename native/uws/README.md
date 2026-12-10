@@ -60,8 +60,9 @@ total a short response already sent, or else the chunk as the whole body. The ch
 `totalSize` and must not be empty (a
 bodyless response, as for `HEAD`, ends with `endWithoutBody(totalSize)`), a response it left short
 must be finished with `tryEnd` at the same `totalSize`, and an app cannot be changed from a
-callback that its own `close()` runs, and no app can gain a route while a route or upgrade handler,
-or the `open` of a WebSocket route without one, runs synchronously (uWebSockets is walking its routes then); each throws otherwise.
+callback that its own `close()` runs, and no app can gain a route while uWebSockets dispatches a
+request, which lasts until the route or upgrade handler returns and the promise reactions it queued
+have run (add it from a later event loop turn); each throws otherwise.
 
 The `ArrayBuffer` passed to a WebSocket `message` or `close` handler, or to an `onData` callback, is
 a copy that stays intact after the call. uWebSockets.js lends its receive memory instead and detaches
@@ -106,7 +107,7 @@ compiler. The tests load the checkout's own build through the `uws-checkout` con
 package loads only the platform package its version pins.
 
 `deps/VERSION` records the uWebSockets commit vendored and the patches in `deps/patches` applied to
-it, which fix closing or upgrading a socket from inside its own callbacks, pause and resume,
+it, which fix closing or upgrading a socket from inside its own callbacks or another socket's, pause and resume,
 `App.close`, libuv refusing a socket, Unix socket paths too long for the platform, and parts of
 request framing. `sh scripts/updateUWebSockets.sh <tag or commit>` replaces `deps/` and
 reapplies the patches; remove a patch once upstream carries its fix. CI also runs the tests under

@@ -264,8 +264,6 @@ let pendingUserData: unknown;
 // Native code answers for whichever request it is dispatching, and drains microtasks only after
 // the handler returns, so each request gets its own object that stops working when its handler does.
 let activeRequest: HttpRequest | undefined;
-// uWebSockets walks its routes while a route handler runs, and adding one reallocates what it walks.
-let routing = 0;
 
 /** The request; valid only synchronously inside its route handler. */
 export class HttpRequest {
@@ -574,25 +572,16 @@ native.init({
 		activeRequest = request;
 		const response = openResponse(h);
 		let result: unknown;
-		routing++;
 		try {
 			result = routes.handlers[routeId]!(response, request);
 		} finally {
-			routing--;
 			activeRequest = previous;
 		}
 		closeOnRejection(result, response, h);
 	},
 	requestBatch(routeId, h, method, url, query, headers, remoteAddress) {
 		const response = openResponse(h);
-		let result: unknown;
-		routing++;
-		try {
-			result = batchRoutes.handlers[routeId]!(response, method, url, query, headers, remoteAddress);
-		} finally {
-			routing--;
-		}
-		closeOnRejection(result, response, h);
+		closeOnRejection(batchRoutes.handlers[routeId]!(response, method, url, query, headers, remoteAddress), response, h);
 	},
 	aborted(h) {
 		const response = liveResponse(h);
@@ -613,11 +602,9 @@ native.init({
 		const previous = activeRequest;
 		activeRequest = request;
 		let result: unknown;
-		routing++;
 		try {
 			result = route.upgrade!(response, request, context);
 		} finally {
-			routing--;
 			activeRequest = previous;
 		}
 		closeOnRejection(result, response, h);
@@ -628,18 +615,7 @@ native.init({
 		const socket = new WebSocket(h, userData, route.behavior);
 		liveSockets[h % SLOT] = socket;
 		socketRoutes[h % SLOT] = route;
-		// With no upgrade handler, uWebSockets opens the socket while it walks its routes.
-		const inline = route.upgrade === undefined;
-		if (inline) {
-			routing++;
-		}
-		try {
-			route.open?.(socket);
-		} finally {
-			if (inline) {
-				routing--;
-			}
-		}
+		route.open?.(socket);
 	},
 	wsMessage(h, message, isBinary) {
 		const socket = liveSocket(h);
@@ -705,9 +681,6 @@ export function App(options?: AppOptions): TemplatedApp {
 	};
 	const register = <T>(table: HandlerTable<T>, handler: T, registerNative: (index: number) => void) => {
 		assertNotClosing();
-		if (routing) {
-			throw new Error('uWS.App cannot add a route while a route handler runs; add it before or after');
-		}
 		const index = table.free.pop() ?? table.handlers.push(undefined) - 1;
 		try {
 			registerNative(index);

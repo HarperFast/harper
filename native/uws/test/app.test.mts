@@ -201,23 +201,32 @@ describe('App lifetime', () => {
 		app.close();
 	});
 
-	it('refuses a route added while a route handler runs, and takes it after', async () => {
+	it('refuses a route added while a request is dispatched, and takes it in a later turn', async () => {
 		const app = uws.App();
 		const errors: string[] = [];
-		app.get('/add', async (res) => {
-			res.onAborted(() => {});
+		const addRoute = () => {
 			try {
 				app.get('/added', (res) => res.end('added'));
 			} catch (error) {
 				errors.push((error as Error).message);
 			}
+		};
+		app.get('/add', async (res) => {
+			res.onAborted(() => {});
+			addRoute();
+			// A reaction the handler queued runs before uWebSockets finishes dispatching.
 			await Promise.resolve();
-			app.get('/added', (res) => res.end('added'));
+			addRoute();
+			await new Promise(setImmediate);
+			addRoute();
 			res.end('ok');
 		});
 		const { port } = await listen(app);
 		assert.strictEqual(await (await fetch(`http://127.0.0.1:${port}/add`)).text(), 'ok');
-		assert.match(errors[0]!, /cannot add a route while a route handler runs/);
+		assert.strictEqual(errors.length, 2);
+		for (const message of errors) {
+			assert.match(message, /cannot add a route while uWebSockets dispatches a request/);
+		}
 		assert.strictEqual(await (await fetch(`http://127.0.0.1:${port}/added`)).text(), 'added');
 		app.close();
 	});
@@ -238,7 +247,7 @@ describe('App lifetime', () => {
 		const { port } = await listen(app);
 		const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
 		await new Promise((resolve) => (ws.onclose = resolve));
-		assert.match(errors[0]!, /cannot add a route while a route handler runs/);
+		assert.match(errors[0]!, /cannot add a route while uWebSockets dispatches a request/);
 		app.close();
 	});
 
