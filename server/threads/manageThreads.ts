@@ -514,6 +514,7 @@ function recycleWorker(worker: any, reason: string): boolean {
 			worker.startUnexpectedReplacement();
 		} catch (error) {
 			worker.wasShutdown = false;
+			worker.recycled = false;
 			harperLogger.error(`Could not start a replacement for worker thread ${worker.threadId}`, error);
 			return false;
 		}
@@ -534,7 +535,10 @@ function recycleWorker(worker: any, reason: string): boolean {
 			} catch (error) {
 				harperLogger.error(`Could not start a replacement for recycled worker thread ${worker.threadId}`, error);
 				// Still running: its own exit then restarts it like a crash, and it can be recycled again.
-				if (workers.includes(worker)) worker.wasShutdown = false;
+				if (workers.includes(worker)) {
+					worker.wasShutdown = false;
+					worker.recycled = false;
+				}
 				// Already gone, so nothing else will refill its slot.
 				else if (++attempts < RECYCLE_START_ATTEMPTS) setTimeout(attemptStart, threadTerminationTimeout).unref();
 				else

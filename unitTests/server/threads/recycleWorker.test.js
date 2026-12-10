@@ -83,7 +83,10 @@ describe('recycleWorker', () => {
 		const started = recycleWorker(worker, 'test');
 		assert.doesNotThrow(() => worker.emit('exit'));
 		// Where the replacement starts at once, its failure leaves the worker eligible for a later attempt.
-		if (!started) assert.strictEqual(worker.wasShutdown, false);
+		if (!started) {
+			assert.strictEqual(worker.wasShutdown, false);
+			assert.strictEqual(worker.recycled, false, 'a failed recycle must not hold a slot of the never-exited cap');
+		}
 	});
 
 	describe('when the replacement waits for the exit (an isolated application worker, on every platform)', () => {
@@ -124,6 +127,7 @@ describe('recycleWorker', () => {
 			recycleWorker(worker, 'test');
 			await delay(150);
 			assert.strictEqual(worker.wasShutdown, false);
+			assert.strictEqual(worker.recycled, false);
 		});
 
 		it('does not start one for a worker stopped for good while it waited', () => {

@@ -2106,6 +2106,7 @@ export async function startOnMainThread(options) {
 	// The replacement joins the pool, so the next tick moves the silent worker's subscriptions onto it through the
 	// stale path, exactly as when a sibling is responsive; the old worker's exit, if it ever comes, needs nothing.
 	function recycleKeptSilentWorker(replicationPool: any[], now: number) {
+		if (confirmedSilentWorkers.length === 0) return;
 		const worker = pickWorkerToRecycle({
 			confirmedSilent: confirmedSilentWorkers,
 			pool: replicationPool,
@@ -2387,7 +2388,9 @@ export async function startOnMainThread(options) {
 					logger.warn(
 						`Suppressed ${suppressedSilentNoTarget} wedge re-drive(s) for ${url} to a non-yielding owner with no ` +
 							`responsive worker to relocate to (sole replication worker, or every worker silent) — a dedicated ` +
-							`replication worker is recycled after ${WORKER_RECYCLE_SILENCE_MS / 1000}s of silence, otherwise a restart`
+							`replication worker is recycled after ${WORKER_RECYCLE_SILENCE_MS / 1000}s of silence unless that is refused ` +
+							`(restart limit, uWebSockets.js, or ${MAX_RECYCLED_STILL_RUNNING} recycled workers that never exited); ` +
+							`otherwise only a restart recovers it`
 					);
 			}
 			if (stalledDatabases) {
