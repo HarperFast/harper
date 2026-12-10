@@ -138,12 +138,14 @@ const CASES = [
 		],
 	],
 	[
-		`SELECT tag, COUNT(*) AS c FROM ${TABLE} GROUP BY tag HAVING COUNT(*) > 0 ORDER BY COUNT(*) DESC LIMIT 2`,
+		`SELECT tag, COUNT(*) AS c FROM ${TABLE} GROUP BY tag HAVING COUNT(*) > 0 ORDER BY COUNT(*) LIMIT 2`,
 		[
-			{ tag: 'alpha', c: 3 },
+			{ tag: 'gamma', c: 1 },
 			{ tag: 'beta', c: 2 },
 		],
 	],
+	[`SELECT ROUND(AVG(score)) AS a FROM ${TABLE} LIMIT 1`, [{ a: 35 }]],
+	[`SELECT COUNT(*) * 2 AS d FROM ${TABLE} LIMIT 1`, [{ d: 12 }]],
 	[
 		`SELECT tag, COUNT(*) AS c FROM ${TABLE} GROUP BY tag ORDER BY c * 1 LIMIT 2`,
 		[

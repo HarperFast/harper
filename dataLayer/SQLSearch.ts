@@ -420,8 +420,9 @@ class SQLSearch {
 				return;
 			}
 
-			if (col.aggregatorid) {
-				this.has_aggregator = true;
+			// An aggregate nested in an expression combines rows as much as a top-level one
+			for (const node of astNodes(col)) {
+				if (node instanceof sqlAst.AggrValue) this.has_aggregator = true;
 			}
 
 			if (!col.aggregatorid && !col.funcid) {
@@ -954,9 +955,8 @@ class SQLSearch {
 
 	/**
 	 * The in-memory engine resolves a select alias only when it is a whole ORDER BY item; an operand inside an
-	 * expression reads the source row. So each operand that names a select alias, and no column of the table it names
-	 * (as in `_findColumn`, a column wins), is replaced with the select item it names, in parentheses. A qualified name
-	 * counts, because `SelectValidator` accepts `t.alias` as the alias.
+	 * expression reads the source row. A column of the named table wins over an alias, as in `_findColumn`, and a
+	 * qualified name can be an alias because `SelectValidator` accepts `t.alias` as one.
 	 * @private
 	 */
 	_bindOrderByAliasOperands(expression) {
