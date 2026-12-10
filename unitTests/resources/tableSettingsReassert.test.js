@@ -354,3 +354,22 @@ describe('@table settings re-assert on existing tables', () => {
 		assert.strictEqual(auditEntriesFor(Reloaded).length, auditedBefore);
 	});
 });
+
+describe('the shipped @table directive definition', () => {
+	it('accepts every @table setting the re-assert suite declares, including sealed', function () {
+		const { buildSchema, extendSchema, parse } = require('graphql');
+		const shipped = buildSchema(require('node:fs').readFileSync(require.resolve('../../schema.graphql'), 'utf8'));
+		for (const directive of [
+			'@table(audit: false, expiration: 3600, eviction: 7200)',
+			'@table(replicate: false, expiration: 0)',
+			'@table(sealed: true)',
+			'@table(sealed: false)',
+			'@table @sealed',
+		]) {
+			assert.doesNotThrow(
+				() => extendSchema(shipped, parse(`type Declared ${directive} { id: ID @primaryKey }`)),
+				directive
+			);
+		}
+	});
+});
