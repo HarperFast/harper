@@ -1206,7 +1206,8 @@ export function cloneRequestTarget(
 
 // A fan-out admits thousands of subscriptions with the same target (an MQTT topic), and each one keeps its
 // snapshot for its whole life, so the snapshots of recently admitted targets are shared. A shared snapshot is
-// frozen: a recheck clones it (readEvaluator) and _referencesRelationship only reads it. The cache is bounded
+// frozen: a recheck clones it (readEvaluator), and _referencesRelationship reads it without writing as long as
+// string conditions, which it would rewrite in place, stay unshared (admissionKey). The cache is bounded
 // rather than weak, so a workload of distinct targets keeps no more per subscription than one snapshot.
 const sharedSnapshots = new Map<string, RequestTarget>();
 let newestSnapshotKey: string | undefined;
@@ -1316,7 +1317,6 @@ function appendKeyValue(builder: AdmissionKeyBuilder, value: any): boolean {
 	(builder.seen ??= new Set()).add(value);
 	let opening: string;
 	if (Array.isArray(value)) {
-		// an own __proto__ key reached the copy's prototype through the setter, beyond deepFreeze
 		if (Object.getPrototypeOf(value) !== Array.prototype) return false;
 		if (3 * value.length >= MAX_ADMISSION_KEY_LENGTH - builder.length) return false;
 		const stringified = stringifiedStringsLength(value, MAX_ADMISSION_KEY_LENGTH - builder.length);
