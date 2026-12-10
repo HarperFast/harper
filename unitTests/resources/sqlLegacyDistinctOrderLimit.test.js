@@ -1,10 +1,10 @@
 require('../testUtils');
 const assert = require('node:assert');
 const { setupTestDBPath } = require('../testUtils');
-const { generateMockAST } = require('../sqlTestUtils');
 const { table } = require('#src/resources/databases');
 const { setMainIsWorker } = require('#src/server/threads/manageThreads');
-const { evaluateSQL } = require('#src/sqlTranslator/index');
+const { evaluateSQL, convertSQLToAST } = require('#src/sqlTranslator/index');
+const SelectValidator = require('#src/sqlTranslator/SelectValidator').default;
 const SQLSearch = require('#src/dataLayer/SQLSearch').default;
 const { EngineUnsupportedError } = require('#src/sqlEngine/errors');
 const { ClientError } = require('#src/utility/errors/hdbError');
@@ -282,7 +282,8 @@ describe('legacy SQL: DISTINCT and computed ORDER BY with LIMIT', function () {
 
 	describe('rows the final pass receives', () => {
 		async function search(text) {
-			const validated = generateMockAST(text);
+			const validated = new SelectValidator(convertSQLToAST(text).ast.statements[0]);
+			validated.validate();
 			const sqlSearch = new SQLSearch(validated.statement, validated.attributes);
 			const rows = await sqlSearch.search();
 			const [tableData] = Object.values(sqlSearch.data);
