@@ -416,6 +416,113 @@ describe('TTL cleanup scan interval', () => {
 		}
 	});
 
+	// @expiresAt rows carry their expiry in the header, and only this scan removes them
+	describe('an @expiresAt table', () => {
+		const expiresAtTable = (name, options = {}) =>
+			table({
+				table: name,
+				database: databaseName,
+				attributes: [
+					{ name: 'id', isPrimaryKey: true },
+					{ name: 'expiresAt', expiresAt: true },
+				],
+				...options,
+			});
+
+		it('arms the daily scan with no TTL, and no other interval', async () => {
+			const originalSetInterval = global.setInterval;
+			const intervals = [];
+			global.setInterval = (callback, delay, ...args) => {
+				intervals.push(delay);
+				return originalSetInterval(callback, delay, ...args);
+			};
+			let Table;
+			try {
+				const delays = await timersArmedBy(() => (Table = expiresAtTable('ExpiresAtScanArmed')));
+				assert(delays.some(isDailyCadence), `declaring the table armed no scan: ${delays}`);
+			} finally {
+				global.setInterval = originalSetInterval;
+			}
+			try {
+				assert.deepStrictEqual(intervals, [], 'the per-minute field sweep is gone');
+				await Table.closeMaintenance();
+				const resumed = await timersArmedBy(() => Table.resumeMaintenance());
+				assert(resumed.some(isDailyCadence), `resuming maintenance armed no scan: ${resumed}`);
+			} finally {
+				Table.cleanup();
+			}
+		});
+
+		it('keeps the scan through setTTLExpiration(0)', async () => {
+			const Table = expiresAtTable('ExpiresAtTtlZeroed', { expiration: 60 });
+			try {
+				const delays = await timersArmedBy(() => Table.setTTLExpiration(0), 200);
+				assert(delays.some(isDailyCadence), `setTTLExpiration(0) disabled the scan: ${delays}`);
+				await Table.closeMaintenance();
+				const resumed = await timersArmedBy(() => Table.resumeMaintenance());
+				assert(resumed.some(isDailyCadence), `resuming maintenance armed no scan: ${resumed}`);
+			} finally {
+				Table.cleanup();
+			}
+		});
+
+		it('evicts on the configured scanInterval', async () => {
+			const Table = expiresAtTable('ExpiresAtScanInterval', { scanInterval: 0.02 });
+			try {
+				await Table.put(1, { id: 1, expiresAt: Date.now() - 1000 });
+				await Table.put(2, { id: 2, expiresAt: Date.now() + 3_600_000 });
+				await waitFor(() => !stored(Table, 1), { timeout: 5000, message: 'the expired record was never evicted' });
+				assert(stored(Table, 2));
+			} finally {
+				Table.cleanup();
+			}
+		});
+
+		it('arms the scan when a loaded table gains the attribute', async () => {
+			const Plain = table({
+				table: 'ExpiresAtGained',
+				database: databaseName,
+				attributes: [{ name: 'id', isPrimaryKey: true }],
+			});
+			try {
+				assert.deepStrictEqual(await timersArmedBy(() => Plain._armCleanupScan()), []);
+				const delays = await timersArmedBy(() => expiresAtTable('ExpiresAtGained'));
+				assert(delays.some(isDailyCadence), `gaining @expiresAt armed no scan: ${delays}`);
+			} finally {
+				Plain.cleanup();
+			}
+		});
+
+		it('keeps the scan for its stamped rows after the directive is dropped and the node restarts', async () => {
+			const tableName = 'ExpiresAtDropped';
+			const Declared = expiresAtTable(tableName);
+			table({
+				table: tableName,
+				database: databaseName,
+				attributes: [{ name: 'id', isPrimaryKey: true }, { name: 'expiresAt' }],
+			});
+			if (Declared.dbisDB.committed) await Declared.dbisDB.committed;
+			const primaryRow = Declared.dbisDB.getSync(`${tableName}/`) ?? Declared.dbisDB.getSync(`${tableName}/id`);
+			assert.strictEqual(primaryRow.expiryScan, true, JSON.stringify(primaryRow));
+			Declared.cleanup();
+			delete databases[databaseName][tableName];
+			let Restarted;
+			try {
+				setMainIsWorker(false);
+				resetDatabases();
+				Restarted = getDatabases()[databaseName][tableName];
+			} finally {
+				setMainIsWorker(true);
+			}
+			try {
+				const delays = await timersArmedBy(() => Restarted._armCleanupScan());
+				assert(delays.length === 1 && isNextDailySlot(delays[0]), `no daily scan armed: ${delays}`);
+			} finally {
+				Restarted.cleanup();
+			}
+		});
+	});
+
 	it('arms no scan for a table with no TTL', async () => {
 		const Table = table({
 			table: 'TtlNoneToArm',
