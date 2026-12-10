@@ -439,6 +439,23 @@ jobs:
 			);
 			assert.match(problemsOf(grouped), /checks out the pull request's head \(ref: /);
 			assert.match(problemsOf(grouped), /a step checks out the pull request's head/);
+			// A sibling's GITHUB_ENV write shows only after the group, so it cannot change what the checkout reads.
+			const sibling = '          - run: echo "PR_REF=main" >> "$GITHUB_ENV"\n';
+			const groupCheckout =
+				'          - uses: actions/checkout@v5\n            env:\n              PR_REF: ${{ github.event.pull_request.head.sha }}\n' +
+				'            with:\n              ref: ${{ env.PR_REF }}\n';
+			for (const group of [`${sibling}${groupCheckout}`, `${groupCheckout}${sibling}`]) {
+				assert.match(
+					problemsOf(withDeployStep(`      - parallel:\n${group}`)),
+					/checks out the pull request's head \(ref: /
+				);
+			}
+			assert.doesNotMatch(
+				problemsOf(
+					withDeployStep(`      - run: echo "PR_REF=main" >> "$GITHUB_ENV"\n      - parallel:\n${groupCheckout}`)
+				),
+				/\(ref: /
+			);
 			for (const run of ['gh pr checkout "$PR"', 'git fetch origin pull/$PR/head && git checkout FETCH_HEAD']) {
 				assert.match(
 					problemsOf(withDeployStep(`      - run: ${run}\n`)),
@@ -1184,7 +1201,6 @@ jobs:
 			);
 			assert.notStrictEqual(grouped, starter);
 			assert.strictEqual(passesTargetToDeployAction(grouped, NAME), true);
-			// A deploy step inside a group is read where it is, though never as the first step to run.
 			const inGroup = (content) =>
 				content.replace(
 					/^ {6}- name: (?:Deploy|Remove) the preview\n(?: {8,}.*\n)*/gm,
@@ -1200,6 +1216,12 @@ jobs:
 				'on: push\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    steps:\n      - parallel:\n' +
 				'          - run: npm test\n          - run: npx harper deploy\n';
 			assert.strictEqual(passesTargetToDeployAction(runsOnly, NAME), false);
+			const sharedList =
+				runsOnly.replace('      - parallel:\n', '      - parallel: &tests\n') + '      - parallel: *tests\n';
+			assert.strictEqual(passesTargetToDeployAction(sharedList, NAME), false);
+			const selfHolding =
+				runsOnly.replace('      - parallel:\n', '      - &group\n        parallel:\n') + '          - *group\n';
+			assert.strictEqual(passesTargetToDeployAction(selfHolding, NAME), undefined);
 		});
 
 		it('takes a step env entry of the same name, even an empty one, over the one it shadows', () => {
