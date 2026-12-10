@@ -1,0 +1,230 @@
+import { listen, uws, waitFor } from './helpers.mts';
+import assert from 'node:assert';
+import { connect } from 'node:net';
+import { after, before, describe, it } from 'node:test';
+
+const routedRequest = 'GET /routed HTTP/1.1\r\nHost: x\r\n\r\n';
+const upgradeHeaders = (connection: string) =>
+	`Upgrade: websocket\r\nConnection: ${connection}\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n`;
+
+/** Writes each part, pausing between them, and resolves with what arrived once the server closes. */
+function exchange(port: number, parts: string[], gapMs = 50): Promise<string> {
+	return new Promise((resolve) => {
+		const socket = connect(port, '127.0.0.1', async () => {
+			for (const [index, part] of parts.entries()) {
+				if (index) {
+					await new Promise((resolve) => setTimeout(resolve, gapMs));
+				}
+				socket.write(part);
+			}
+		});
+		let data = '';
+		socket.on('data', (chunk) => (data += chunk));
+		// Closing with unread input can reset the connection.
+		socket.on('error', () => {});
+		socket.on('close', () => resolve(data));
+	});
+}
+
+// Each case closes a connection from inside a callback uWebSockets is still dispatching, with input or
+// output queued behind it. The address-sanitizer CI leg reports any read of the state closing freed.
+describe('closing a connection inside its own callback', () => {
+	const app = uws.App();
+	let port: number;
+	let listenSocket: uws.ListenSocket;
+	const chunks: Record<string, number> = {};
+	const closed: Record<string, number> = {};
+	const opened: Record<string, number> = {};
+	const seen: Record<string, unknown> = {};
+	let routed = 0;
+	let parked: uws.HttpResponse | undefined;
+	const big = Buffer.alloc(64 * 1024 * 1024, 'a');
+
+	app.post('/close-on-data', (res, req) => {
+		const key = req.getHeader('x-key');
+		chunks[key] = 0;
+		res.onAborted(() => {});
+		res.onData(() => {
+			chunks[key]++;
+			res.close();
+		});
+	});
+	app.get('/routed', (res) => {
+		routed++;
+		res.end('routed');
+	});
+	app.get('/ok', (res) => res.end('ok'));
+	app.get('/try-end-close', (res) => {
+		res.onAborted(() => {});
+		setTimeout(() => (seen.tryEnd = res.tryEnd('done', 4)), 5);
+	});
+	app.get('/cork-close', (res) => {
+		res.onAborted(() => (seen.corkAborted = true));
+		setTimeout(() =>
+			res.cork(() => {
+				res.writeStatus('200 OK').write('partial');
+				res.close();
+			})
+		);
+	});
+	app.get('/parked', (res) => {
+		res.onAborted(() => (parked = undefined));
+		seen.parkedFirst = res.tryEnd(big, big.length);
+		res.onWritable((offset) => res.tryEnd(big.subarray(offset), big.length)[0]);
+		res.pause();
+		parked = res;
+	});
+	app.get('/pause-resume', (res) => {
+		res.pause();
+		res.resume();
+		res.end('ok');
+	});
+	for (const [pattern, behavior] of [
+		['/open-close', { open: (ws: uws.WebSocket<unknown>) => (ws.send('hello'), ws.close()) }],
+		['/message-close', { message: (ws: uws.WebSocket<unknown>) => (ws.send('echo'), ws.close()) }],
+		[
+			'/corked-upgrade-close',
+			{
+				upgrade(res: uws.HttpResponse, req: uws.HttpRequest, context: uws.UpgradeContext) {
+					const key = req.getHeader('sec-websocket-key');
+					res.onAborted(() => {});
+					setTimeout(() => res.cork(() => res.upgrade({}, key, '', '', context)), 5);
+				},
+				open: (ws: uws.WebSocket<unknown>) => (ws.send('hello'), ws.close()),
+			},
+		],
+		[
+			'/late-upgrade',
+			{
+				upgrade(res: uws.HttpResponse, req: uws.HttpRequest, context: uws.UpgradeContext) {
+					const key = req.getHeader('sec-websocket-key');
+					res.onAborted(() => {});
+					setTimeout(() => res.upgrade({}, key, '', '', context), 5);
+				},
+			},
+		],
+	] as const) {
+		closed[pattern] = 0;
+		opened[pattern] = 0;
+		app.ws(pattern, {
+			...behavior,
+			open(ws) {
+				opened[pattern]++;
+				(behavior as { open?: (ws: uws.WebSocket<unknown>) => void }).open?.(ws);
+			},
+			close() {
+				closed[pattern]++;
+			},
+		});
+	}
+
+	before(async () => {
+		({ port, socket: listenSocket } = await listen(app));
+	});
+	after(() => uws.us_listen_socket_close(listenSocket));
+
+	const stillServes = async () => assert.strictEqual(await (await fetch(`http://127.0.0.1:${port}/ok`)).text(), 'ok');
+	const post = (key: string, framing: string, body: string) =>
+		`POST /close-on-data HTTP/1.1\r\nHost: x\r\nX-Key: ${key}\r\n${framing}\r\n${body}`;
+	const chunked = ['Transfer-Encoding: chunked\r\n', '4\r\nabcd\r\n4\r\nefgh\r\n0\r\n\r\n'];
+
+	it('stops parsing a request whose onData closed its connection', async () => {
+		await exchange(port, [post('length', 'Content-Length: 8\r\n', 'abcdefgh') + routedRequest]);
+		await exchange(port, [post('chunked', chunked[0], chunked[1]) + routedRequest]);
+		// Headers split across reads are parsed from a buffer the close frees.
+		const split = 'POST /close-on-data HTTP/1.1\r\nHost: x\r\n';
+		await exchange(port, [split, 'X-Key: split\r\nContent-Length: 8\r\n\r\nabcdefgh' + routedRequest]);
+		await exchange(port, [split, `X-Key: split-chunked\r\n${chunked[0]}\r\n${chunked[1]}${routedRequest}`]);
+		assert.deepStrictEqual(chunks, { 'length': 1, 'chunked': 1, 'split': 1, 'split-chunked': 1 });
+		assert.strictEqual(routed, 0);
+		await stillServes();
+	});
+
+	it('reports a Connection: close response that tryEnd finished and closed', async () => {
+		const reply = await exchange(port, ['GET /try-end-close HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n']);
+		assert.match(reply, /\r\n\r\ndone$/);
+		assert.deepStrictEqual(seen.tryEnd, [true, true]);
+		await stillServes();
+	});
+
+	it('drops what a cork callback wrote before closing its connection', async () => {
+		assert.strictEqual(await exchange(port, ['GET /cork-close HTTP/1.1\r\nHost: x\r\n\r\n']), '');
+		assert.strictEqual(seen.corkAborted, true);
+		await stillServes();
+	});
+
+	it('closes WebSockets that open or message closed after sending', async () => {
+		for (const [pattern, send] of [
+			['/open-close', false],
+			['/message-close', true],
+			['/corked-upgrade-close', false],
+		] as const) {
+			const ws = new WebSocket(`ws://127.0.0.1:${port}${pattern}`);
+			if (send) {
+				ws.onopen = () => ws.send('x');
+			}
+			await new Promise((resolve) => (ws.onclose = resolve));
+			await waitFor(() => closed[pattern] === 1);
+			assert.strictEqual(opened[pattern], 1, pattern);
+		}
+		await stillServes();
+	});
+
+	it('keeps a WebSocket upgraded outside a cork from a Connection: close request', async () => {
+		const socket = connect(port, '127.0.0.1', () =>
+			socket.write(`GET /late-upgrade HTTP/1.1\r\nHost: x\r\n${upgradeHeaders('close')}\r\n`)
+		);
+		let data = '';
+		let socketClosed = false;
+		socket.on('data', (chunk) => (data += chunk));
+		socket.on('close', () => (socketClosed = true));
+		await waitFor(() => data.includes('\r\n\r\n'));
+		assert.match(data, /^HTTP\/1.1 101 /);
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		assert.strictEqual(socketClosed, false);
+		socket.destroy();
+		await waitFor(() => closed['/late-upgrade'] === 1);
+		assert.strictEqual(opened['/late-upgrade'], 1);
+	});
+
+	it('resumes a paused response with the events it paused with, whatever other sockets paused', async () => {
+		const client = connect(port, '127.0.0.1');
+		client.pause();
+		client.write('GET /parked HTTP/1.1\r\nHost: x\r\n\r\n');
+		await waitFor(() => parked !== undefined);
+		assert.deepStrictEqual(seen.parkedFirst, [false, false], 'expected backpressure');
+		assert.strictEqual(await (await fetch(`http://127.0.0.1:${port}/pause-resume`)).text(), 'ok');
+		parked!.resume();
+		let received = 0;
+		client.on('data', (chunk) => (received += chunk.length));
+		client.resume();
+		await waitFor(() => received >= big.length);
+		client.destroy();
+	});
+});
+
+describe('App.close', () => {
+	it('closes every connection when an abort handler closes another', async () => {
+		const app = uws.App();
+		const responses: uws.HttpResponse[] = [];
+		app.get('/hold', (res) => {
+			const index = responses.length;
+			responses.push(res);
+			// The newest connection is closed first, and closes the one before it.
+			res.onAborted(() => index === 2 && responses[1]!.close());
+		});
+		const { port } = await listen(app);
+		const closings: Promise<unknown>[] = [];
+		for (let index = 0; index < 3; index++) {
+			const socket = connect(port, '127.0.0.1', () => socket.write('GET /hold HTTP/1.1\r\nHost: x\r\n\r\n'));
+			socket.on('error', () => {});
+			closings.push(new Promise((resolve) => socket.on('close', resolve)));
+			await waitFor(() => responses.length === index + 1);
+		}
+		app.close();
+		await Promise.race([
+			Promise.all(closings),
+			new Promise((_, reject) => setTimeout(() => reject(new Error('a connection outlived App.close')), 2000)),
+		]);
+	});
+});

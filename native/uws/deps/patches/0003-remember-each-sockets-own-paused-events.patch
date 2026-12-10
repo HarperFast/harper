@@ -1,0 +1,45 @@
+Pause saved the polled events in two slots shared by every socket on the thread, so a resume could
+restore another socket's events and lose a pending writable. Each socket now keeps its own.
+
+--- a/src/AsyncSocket.h
++++ b/src/AsyncSocket.h
+@@ -55,22 +55,21 @@ struct AsyncSocket {
+ private:
+     /* Helper, do not use directly (todo: move to uSockets or de-crazify) */
+     void throttle_helper(int toggle) {
+-        /* These should be exposed by uSockets */
+-        static thread_local int us_events[2] = {0, 0};
+-
+         struct us_poll_t *p = (struct us_poll_t *) this;
+         struct us_loop_t *loop = us_socket_context_loop(SSL, us_socket_context(SSL, (us_socket_t *) this));
++        AsyncSocketData<SSL> *asyncSocketData = getAsyncSocketData();
+ 
+         if (toggle) {
+             /* Pause */
+             int events = us_poll_events(p);
+             if (events) {
+-                us_events[getBufferedAmount() ? 1 : 0] = events;
++                asyncSocketData->pausedEvents = events;
+             }
+             us_poll_change(p, loop, 0);
+         } else {
+-            /* Resume */
+-            int events = us_events[getBufferedAmount() ? 1 : 0];
++            /* Resume, keeping any writable interest a failed write added while paused */
++            int events = asyncSocketData->pausedEvents | us_poll_events(p);
++            asyncSocketData->pausedEvents = 0;
+             us_poll_change(p, loop, events);
+         }
+     }
+--- a/src/AsyncSocketData.h
++++ b/src/AsyncSocketData.h
+@@ -74,6 +74,9 @@ struct AsyncSocketData {
+     /* This will do for now */
+     BackPressure buffer;
+ 
++    /* What this socket polled for when it was paused */
++    int pausedEvents = 0;
++
+ #ifdef UWS_REMOTE_ADDRESS_USERSPACE
+     /* Cache for remote address, populated on socket open */
+     char remoteAddress[16];

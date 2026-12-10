@@ -42,6 +42,7 @@ jobs:
             runner: ubuntu-24.04
             image: node:24-bullseye
             other-nodes: node:22.18.0-bookworm-slim node:26-slim
+            asan: true
           - target: linux-x64-musl
             runner: ubuntu-24.04
             image: node:24-alpine
@@ -97,6 +98,11 @@ jobs:
             docker run --rm -v "$PWD:/src" -w /src/native/uws "$image" npm test
             echo "::endgroup::"
           done
+
+      # Reading a closed socket's destroyed state, which deps/patches fixes in places, fails only here.
+      - name: Test under AddressSanitizer
+        if: ${{ env.BUILD == 'true' && matrix.asan }}
+        run: docker run --rm -v "$PWD:/src" -w /src node:24-bookworm bash native/uws/scripts/asanTest.sh
 
       - name: Install dependencies
         if: ${{ env.BUILD == 'true' && !matrix.image }}

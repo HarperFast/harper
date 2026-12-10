@@ -55,22 +55,21 @@ struct AsyncSocket {
 private:
     /* Helper, do not use directly (todo: move to uSockets or de-crazify) */
     void throttle_helper(int toggle) {
-        /* These should be exposed by uSockets */
-        static thread_local int us_events[2] = {0, 0};
-
         struct us_poll_t *p = (struct us_poll_t *) this;
         struct us_loop_t *loop = us_socket_context_loop(SSL, us_socket_context(SSL, (us_socket_t *) this));
+        AsyncSocketData<SSL> *asyncSocketData = getAsyncSocketData();
 
         if (toggle) {
             /* Pause */
             int events = us_poll_events(p);
             if (events) {
-                us_events[getBufferedAmount() ? 1 : 0] = events;
+                asyncSocketData->pausedEvents = events;
             }
             us_poll_change(p, loop, 0);
         } else {
-            /* Resume */
-            int events = us_events[getBufferedAmount() ? 1 : 0];
+            /* Resume, keeping any writable interest a failed write added while paused */
+            int events = asyncSocketData->pausedEvents | us_poll_events(p);
+            asyncSocketData->pausedEvents = 0;
             us_poll_change(p, loop, events);
         }
     }
@@ -340,6 +339,12 @@ protected:
 
         if (loopData->corkedSocket == this) {
             loopData->corkedSocket = nullptr;
+
+            /* Closing a socket destroys its extension, which buffers what a write could not send */
+            if (us_socket_is_closed(SSL, (us_socket_t *) this)) {
+                loopData->corkOffset = 0;
+                return {0, false};
+            }
 
             if (loopData->corkOffset) {
                 /* Corked data is already accounted for via its write call */
