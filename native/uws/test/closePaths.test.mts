@@ -41,6 +41,7 @@ describe('closing a connection inside its own callback', () => {
 	let framed = 0;
 	let parked: uws.HttpResponse | undefined;
 	let pausedUpload: uws.HttpResponse | undefined;
+	let pausedOnData: uws.HttpResponse | undefined;
 	const big = Buffer.alloc(64 * 1024 * 1024, 'a');
 
 	app.post('/close-on-data', (res, req) => {
@@ -95,6 +96,23 @@ describe('closing a connection inside its own callback', () => {
 		res.onWritable((offset) => res.tryEnd(big.subarray(offset), big.length)[0]);
 		res.pause();
 		parked = res;
+	});
+	app.post('/pause-on-data', (res) => {
+		res.onAborted(() => (pausedOnData = undefined));
+		let bytes = 0;
+		res.onData((chunk, last) => {
+			bytes += chunk.byteLength;
+			if (pausedOnData !== undefined) {
+				seen.readWhilePaused = ((seen.readWhilePaused as number) ?? 0) + 1;
+			} else if (chunk.byteLength === 512 * 1024) {
+				// A read that fills uSockets' receive buffer is followed at once by another.
+				pausedOnData = res;
+				res.pause();
+			}
+			if (last) {
+				res.end(String(bytes));
+			}
+		});
 	});
 	app.post('/paused-upload', (res) => {
 		res.onAborted(() => (pausedUpload = undefined));
@@ -305,6 +323,28 @@ describe('closing a connection inside its own callback', () => {
 		socket.destroy();
 		await waitFor(() => closed['/late-upgrade'] === 1);
 		assert.strictEqual(opened['/late-upgrade'], 1);
+	});
+
+	it('reads nothing more once onData pauses, even after a read that filled the receive buffer', async (t) => {
+		const body = Buffer.alloc(8 * 1024 * 1024, 'b');
+		const client = connect(port, '127.0.0.1');
+		let reply = '';
+		client.on('data', (chunk) => (reply += chunk));
+		client.on('error', () => {});
+		client.write(`POST /pause-on-data HTTP/1.1\r\nHost: x\r\nContent-Length: ${body.length}\r\n\r\n`);
+		client.write(body);
+		await waitFor(() => pausedOnData !== undefined || reply !== '');
+		if (pausedOnData === undefined) {
+			// Linux's loopback receive buffer never holds a full read.
+			client.destroy();
+			t.skip('no read filled the receive buffer');
+			return;
+		}
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		assert.strictEqual(seen.readWhilePaused, undefined);
+		pausedOnData!.resume();
+		await waitFor(() => reply.endsWith(String(body.length)));
+		client.destroy();
 	});
 
 	it('reads no upload while paused, even after a short write, and reads it once resumed', async () => {

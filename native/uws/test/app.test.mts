@@ -222,6 +222,26 @@ describe('App lifetime', () => {
 		app.close();
 	});
 
+	it('refuses a route added from the open of a WebSocket route with no upgrade handler', async () => {
+		const app = uws.App();
+		const errors: string[] = [];
+		app.ws('/ws', {
+			open: (ws) => {
+				try {
+					app.get('/added', (res) => res.end('added'));
+				} catch (error) {
+					errors.push((error as Error).message);
+				}
+				ws.end(1000);
+			},
+		});
+		const { port } = await listen(app);
+		const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+		await new Promise((resolve) => (ws.onclose = resolve));
+		assert.match(errors[0]!, /cannot add a route while a route handler runs/);
+		app.close();
+	});
+
 	it('keeps no handler from a rejected registration', async () => {
 		const app = uws.App();
 		const refs: WeakRef<object>[] = [];
