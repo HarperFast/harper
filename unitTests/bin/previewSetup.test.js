@@ -1147,6 +1147,14 @@ describe('harper preview setup (harper#3609)', () => {
 			assert.doesNotMatch(printed(), /can deploy previews/);
 		});
 
+		it('keeps the step to commit the starter in place of the copy on the default branch when a later step fails (harper#5205 review)', async () => {
+			await fakeGh({ contents: dispatchWorkflow(), variableCreate: 'echo "gh: HTTP 403" >&2; exit 1' });
+			await assert.rejects(
+				setup({ actions_policy: true }),
+				/repository variable was not set[\s\S]*\nCommit \.github\/workflows\/preview\.yaml to main in place of the copy there, then run setup again to create its Actions event policy\.$/
+			);
+		});
+
 		it('creates none when the default branch has another copy of the workflow than its starter', async () => {
 			await fakeGh({ contents: dispatchWorkflow() });
 			await setup({ actions_policy: true });

@@ -803,9 +803,9 @@ export async function previewSetup(args: Record<string, any>): Promise<void> {
 	const closing = credentialStep ? [...reminders, credentialStep] : reminders;
 	if (unfinished.length > 0) {
 		unfinished.push(...closing);
-		if (!credentialStep && wroteStarter) {
+		if (!credentialStep && wroteStarter && !(policyPending && actionsPolicy.afterCommit)) {
 			unfinished.push(
-				`Setup wrote ${starterFiles}: commit ${deploysBuild ? 'them' : 'it'} once the steps above are done${policyPending && !actionsPolicy.afterCommit && !unknownPolicy ? `, and an Actions event policy allows pull_request_target for ${deploysBuild ? workflow : 'it'}` : ''}.`
+				`Setup wrote ${starterFiles}: commit ${deploysBuild ? 'them' : 'it'} once the steps above are done${policyPending && !unknownPolicy ? `, and an Actions event policy allows pull_request_target for ${deploysBuild ? workflow : 'it'}` : ''}.`
 			);
 			if (unknownPolicy) unfinished.push(unknownPolicy);
 		} else if (!credentialStep && policyReminder) {
