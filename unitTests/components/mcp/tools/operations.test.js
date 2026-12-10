@@ -2,6 +2,7 @@ const assert = require('node:assert');
 const { Readable } = require('node:stream');
 const { spawnSync } = require('node:child_process');
 const path = require('node:path');
+const os = require('node:os');
 const {
 	registerOperationsTools,
 	DEFAULT_ALLOW,
@@ -14,7 +15,7 @@ const {
 } = require('#src/components/mcp/tools/operations');
 const { listTools, getTool, _resetRegistryForTest } = require('#src/components/mcp/toolRegistry');
 const env = require('#js/utility/environment/environmentManager');
-const { existsSync, readFileSync } = require('node:fs');
+const { existsSync, mkdtempSync, readFileSync, rmSync } = require('node:fs');
 const harperLogger = require('#src/utility/logging/harper_logger');
 const { handleHDBError } = require('#src/utility/errors/hdbError');
 const PermissionResponseObject = require('#src/security/data_objects/PermissionResponseObject').default;
@@ -450,6 +451,7 @@ describe('mcp/tools/operations — catalog coverage lint', () => {
 				'eq',
 				'in',
 				'not_in',
+				'gtlt',
 				'not_equals',
 				'not_includes',
 				'matches',
@@ -485,17 +487,26 @@ describe('mcp/tools/operations — module load', () => {
 	// the input schemas load inside search.ts's import cycle, so they may read only what is initialized by then
 	it('loads through the package entry in a fresh process', function () {
 		this.timeout(120000);
-		const result = spawnSync(
-			process.execPath,
-			[...process.execArgv, '-e', "require('#src/index'); console.log('loaded')"],
-			{
-				cwd: path.join(__dirname, '../../../..'),
-				encoding: 'utf8',
-				timeout: 110000,
-			}
-		);
-		// a startup module handles an uncaught error, so the exit status alone does not show that the require threw
-		assert.match(result.stdout, /^loaded$/m, result.stderr);
+		// its own root, so it neither contends for this run's database lock nor writes into it
+		const root = mkdtempSync(path.join(os.tmpdir(), 'mcp-entry-'));
+		try {
+			const result = spawnSync(
+				process.execPath,
+				[...process.execArgv, '-e', "require('#src/index'); console.log('loaded')"],
+				{
+					cwd: path.join(__dirname, '../../../..'),
+					env: { ...process.env, ROOTPATH: root },
+					encoding: 'utf8',
+					timeout: 110000,
+				}
+			);
+			assert.ifError(result.error);
+			assert.strictEqual(result.signal, null, result.stderr);
+			// a startup module handles an uncaught error, so the exit status alone does not show that the require threw
+			assert.match(result.stdout, /^loaded$/m, result.stderr);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
 	});
 });
 

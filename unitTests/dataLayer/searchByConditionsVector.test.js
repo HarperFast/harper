@@ -150,7 +150,6 @@ describe('search_by_conditions on a vector index', () => {
 
 	it('classifies a condition inside a relationship by the related table, not the searched one', async () => {
 		const books = { name: 'books', elements: { type: 'SBCVBook', definition: {} }, relationship: { to: 'shelfId' } };
-		// each attribute name means the opposite on the other table: a scalar vec and a vector score on the shelf
 		const Shelf = table({
 			table: 'SBCVShelf',
 			database: 'test',

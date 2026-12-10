@@ -116,8 +116,8 @@ const ROUTING_EF = 1;
 // `ef` is set by the caller too, so it is held to this ceiling unless the schema pins a larger ef.
 const LIMIT_EF_MAX = 2 * AUTO_EF_CEILING;
 const DEFAULT_FILTER_EXPANSION = 24;
-// Ceiling on the filtered-traversal visits a query's own `filterExpansion` can buy: LIMIT_EF_MAX at
-// the default expansion. Each visit is a synchronous record load and predicate evaluation.
+// Ceiling on the visits a query's own `filterExpansion` can buy: each is a synchronous record load and
+// predicate evaluation.
 const QUERY_VISITS_MAX = LIMIT_EF_MAX * DEFAULT_FILTER_EXPANSION;
 // Rerank candidates per row a bounded nearest-neighbor query consumes, with a floor: each
 // candidate costs a record load and an exact distance, so the rerank must not scale with ef.
