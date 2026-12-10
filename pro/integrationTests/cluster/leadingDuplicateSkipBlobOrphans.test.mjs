@@ -1,7 +1,3 @@
-/**
- * A resumed stream's leading-duplicate fast-skip must not leave blob files behind: after a source restart and after
- * a follower restart, B's blob store ends with exactly one file per record, and every blob reads back byte-exact.
- */
 import { suite, test, before, after } from 'node:test';
 import assert from 'node:assert';
 import { readdirSync, existsSync } from 'node:fs';
@@ -101,7 +97,6 @@ async function deployFixture(node) {
 	);
 }
 
-/** GET a fixture endpoint, retrying until it answers 200 (a restarting node refuses or 503s meanwhile). */
 async function callUntilAccepted(node, path) {
 	let lastStatus;
 	await waitForCondition(
