@@ -178,10 +178,14 @@ export class ResourceBridge extends BridgeMethods {
 				throw new ClientError('Each condition in a group must be an object');
 			if ('conditions' in condition && condition.conditions) {
 				if (!Array.isArray(condition.conditions)) throw new ClientError("A group's conditions must be an array");
-				// classified as the planner reads the group, from a copy of its own enumerable keys: with an attribute,
-				// a relationship group whose conditions are on the related table (isRelationshipGroup)
+				if (condition.attribute == null) {
+					condition.conditions = condition.conditions.map((child) => mapCondition(child, owner));
+					return condition;
+				}
+				// a relationship group's conditions run on the related table (isRelationshipGroup); it is classified
+				// from a copy of its own keys, so the planner reads the attribute this classified
 				const group: any = { ...condition };
-				const related = group.attribute == null ? owner : relatedTable(owner, group.attribute);
+				const related = relatedTable(owner, group.attribute);
 				group.conditions = condition.conditions.map((child) => mapCondition(child, related));
 				return group;
 			} else {

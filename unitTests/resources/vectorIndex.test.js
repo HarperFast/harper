@@ -1240,8 +1240,7 @@ describe('HNSW limit above the resolved search ef', () => {
 		assert.strictEqual(results.length, 20, `an explicit ef should bound the result set, got ${results.length}`);
 	});
 
-	// A per-query ef comes from the caller as a limit does, so it is held to the same ceiling, unless
-	// the schema pins a larger ef: the owner chose that cost.
+	// a per-query ef comes from the caller, as a limit does; a schema that pins a larger ef chose that cost
 	it('holds a per-query ef to LIMIT_EF_MAX', async () => {
 		assert.strictEqual(await captureLayer0Ef(T, {}, { ef: 1_000_000 }), 2 * 2048);
 		assert.strictEqual(await captureLayer0Ef(T, {}, { ef: 3000 }), 3000);
@@ -1265,9 +1264,7 @@ describe('HNSW limit above the resolved search ef', () => {
 		}
 	});
 
-	// Each visit the filtered-traversal budget allows is a synchronous record load, so the visits a
-	// per-query filterExpansion buys are held to LIMIT_EF_MAX at the default expansion (24), unless the
-	// index's own expansion spends more at that ef.
+	// each visit the filtered-traversal budget allows is a synchronous record load
 	it('holds the visits a per-query filterExpansion buys to LIMIT_EF_MAX at the default expansion', () => {
 		const customIndex = T.indices.vector.customIndex;
 		const originalSearchLayer = customIndex.searchLayer;
